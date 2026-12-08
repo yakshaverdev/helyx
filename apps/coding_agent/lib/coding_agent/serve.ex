@@ -166,7 +166,7 @@ defmodule CodingAgent.Serve do
   # a server makes the folder for its `server.log` (`CodingAgent.Attach`).
   @spec mkdir(Path.t()) :: :ok | {:error, String.t()}
   def mkdir(dir) do
-    with :ok <- Helyx.Session.File.mkdir(dir),
+    with :ok <- Helyx.Store.mkdir(dir),
          {:ok, %File.Stat{mode: mode}} when (mode &&& 0o022) == 0 <- File.stat(dir) do
       :ok
     else
@@ -233,8 +233,11 @@ defmodule CodingAgent.Serve do
   @spec read_file(Path.t()) ::
           {:ok, :inet.ip_address(), 1..65_535, (-> String.t()) | nil} | :error
   def read_file(dir) do
-    with {:ok, data} when byte_size(data) <= @max_file_bytes <-
-           Helyx.Session.File.Scan.read_up_to(server_file(dir), @max_file_bytes + 1),
+    path = server_file(dir)
+
+    with {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_file_bytes <-
+           File.stat(path),
+         {:ok, data} when byte_size(data) <= @max_file_bytes <- File.read(path),
          {:ok, %{"address" => text, "port" => port} = json}
          when is_binary(text) and port in 1..65_535 <- Helyx.JSON.decode(data),
          {:ok, ip} <- :inet.parse_address(String.to_charlist(text)) do

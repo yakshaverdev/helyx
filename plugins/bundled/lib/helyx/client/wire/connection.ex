@@ -32,8 +32,8 @@ defmodule Helyx.Client.Wire.Connection do
   alias Helyx.Client.Wire
   alias Helyx.Client.Wire.{Decode, Reader, Subscriptions, Writer}
   alias Helyx.Event
-  alias Helyx.Session.File.Scan
   alias Helyx.Session.Snapshot
+  alias Helyx.Sessions.Summary
   alias Helyx.Transport.WebSocket.{Frame, Ops}
 
   # Past the server deadline: the slot wait, the encode, two Hub calls (hub.md, decision 5).
@@ -110,7 +110,7 @@ defmodule Helyx.Client.Wire.Connection do
 
   @doc "A page of the saved sessions, with the options `cwd`, `after`, and `limit`."
   @spec list_saved(pid(), keyword()) ::
-          {:ok, [Scan.Summary.t()], String.t() | nil} | {:error, error()}
+          {:ok, [Summary.t()], String.t() | nil} | {:error, error()}
   def list_saved(conn, opts \\ []), do: request(conn, "sessions.saved", params(opts))
 
   @doc "The sessions that run in the server, as `Helyx.Sessions.list_live/1`."

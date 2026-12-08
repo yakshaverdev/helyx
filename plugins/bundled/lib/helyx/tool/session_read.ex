@@ -103,12 +103,11 @@ defmodule Helyx.Tool.SessionRead do
     Task.await(task, :infinity)
   end
 
-  # A stopped session is read from its file, as a live idle session is read
+  # A stopped session is read from the store, as a live idle session is read
   # from its snapshot: no turn, the same messages, the same budget.
   defp read_saved(%Session{core: core, id: id}, budget) do
     with dir when is_binary(dir) <- Helyx.Core.config(core, :sessions_dir),
-         {:ok, path, cwd} <- Helyx.Session.File.pick(dir, nil, id: id),
-         {:ok, resumed, _tail, _limits} <- Helyx.Session.File.read_picked(path, cwd, []) do
+         {:ok, resumed} <- Helyx.Store.load_session(Helyx.Core.store(core), id) do
       {:ok, render_body(id, resumed.messages, false, false, budget)}
     else
       {:error, reason} -> {:error, Coordinator.text(reason)}

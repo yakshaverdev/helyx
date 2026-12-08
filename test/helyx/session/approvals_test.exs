@@ -87,11 +87,10 @@ defmodule Helyx.Session.ApprovalsTest do
   end
 
   defp hook_entries(dir) do
-    [path] = Path.wildcard(Path.join([dir, "*", "*.jsonl"]))
-
-    for line <- String.split(File.read!(path), "\n", trim: true),
-        %{"type" => "hook"} = entry <- [JSON.decode!(line)],
-        do: Map.drop(entry, ["id", "parent_id", "ts"])
+    case Helyx.Store.with_db(dir, &Helyx.Store.list_entries/1) do
+      {:ok, {:ok, rows}} -> for %{type: "hook", payload: entry} <- rows, do: entry
+      _ -> []
+    end
   end
 
   test "with no before_tool hook a request is denied at once" do

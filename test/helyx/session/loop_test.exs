@@ -96,8 +96,8 @@ defmodule Helyx.Session.LoopTest do
 
     # No event, and thus no later encode, holds the large integer.
     refute Enum.any?(events, &(:erlang.external_size(&1) > 10_000))
-    [path] = Path.wildcard(Path.join(dir, "**/*.jsonl"))
-    assert File.stat!(path).size < 10_000
+    {:ok, rows} = Helyx.Store.list_entries(Helyx.Core.store(core), session_id: session.id)
+    assert Enum.sum(Enum.map(rows, &byte_size(JSON.encode!(&1.payload)))) < 10_000
     assert Enum.map(events, & &1.seq) == Enum.to_list(1..length(events))
   end
 
@@ -153,7 +153,7 @@ defmodule Helyx.Session.LoopTest do
     :ok = Session.prompt(session, "again")
     collect_until(:turn_end)
 
-    {:ok, restored} = Helyx.Test.SessionFile.resume(dir, File.cwd!())
+    {:ok, restored} = Helyx.Test.SessionFile.resume(core, File.cwd!())
     assert "recovered" in Enum.map(restored.messages, &Helyx.Message.text/1)
   end
 

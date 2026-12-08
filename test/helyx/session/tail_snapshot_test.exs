@@ -133,7 +133,7 @@ defmodule Helyx.Session.TailSnapshotTest do
   test "a page of a resumed session holds the interrupted result of the resume",
        %{core: core, tmp_dir: dir} do
     call = %Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-    {:ok, file} = Session.File.create(dir, "tailpage0000", File.cwd!(), "test/ok")
+    {:ok, file} = Helyx.Test.SessionFile.create(core, "tailpage0000", File.cwd!(), "test/ok")
 
     file
     |> Helyx.Test.SessionFile.append_message(Message.user("push"))

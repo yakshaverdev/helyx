@@ -11,7 +11,7 @@ defmodule Helyx.TUI.LinkTest do
   alias Helyx.Client.Wire.Connection
   alias Helyx.{Event, Message}
   alias Helyx.Provider.Fake
-  alias Helyx.Session.File.Scan
+  alias Helyx.Sessions.Summary
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
   alias Helyx.TUI
@@ -127,9 +127,8 @@ defmodule Helyx.TUI.LinkTest do
   # A saved session of the folder with one prompt, older than the others.
   defp saved_file(c, prompt) do
     id = Helyx.Session.Id.new()
-    {:ok, file} = Helyx.Session.File.create(c.sessions, id, c.cwd, "fake/echo")
-    Helyx.Test.SessionFile.append_message(file, Message.user(prompt))
-    File.touch!(file.path, 1_000)
+    {:ok, handle} = Helyx.Test.SessionFile.create(c.core, id, c.cwd, "fake/echo", nil, now: 1_000)
+    Helyx.Test.SessionFile.append_message(handle, Message.user(prompt), now: 1_000)
   end
 
   defp tool_running?(event),
@@ -367,12 +366,12 @@ defmodule Helyx.TUI.LinkTest do
   end
 
   test "the id of a /resume line, from the server, gets the clean pass" do
-    summary = %Scan.Summary{id: "a\e[2J\nb", cwd: "/w", model: "m", mtime: 0, prompt: "p"}
+    summary = %Summary{id: "a\e[2J\nb", cwd: "/w", model: "m", mtime: 0, prompt: "p"}
     assert SessionList.line(summary, false) =~ ~r/\Aa\?\[2J b  /
   end
 
   test "a /resume line of a time past the year 9999, which the schema allows, has the capped form" do
-    summary = %Scan.Summary{id: "a", cwd: "/w", model: "m", mtime: 0, prompt: "p"}
+    summary = %Summary{id: "a", cwd: "/w", model: "m", mtime: 0, prompt: "p"}
 
     for mtime <- [253_402_300_800, 2 ** 64, 10 ** 1_023] do
       assert SessionList.line(%{summary | mtime: mtime}, false) == "a  >9999-12-31  m  p"

@@ -76,29 +76,19 @@ defmodule Helyx.Session.BoundaryTest do
                  Session.start(core, model: "test/ok", sessions_dir: d)
 
         assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
-        assert File.ls!(d) == ["core.lock"]
+        assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
       end
     end
 
     @tag :tmp_dir
-    test "resume rejects a bad spec before it reads or repairs the file",
-         %{core: core, tmp_dir: dir} do
-      {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-      GenServer.stop(Session.pid(session))
-
-      # A torn last line, which a resume would repair.
-      File.write!(path, ~s({"type":"mess), [:append])
-      before = File.read!(path)
-
+    test "resume rejects a bad spec before loading the session",
+         %{tmp_dir: dir} do
       for {module, _name, _description, _parameters, label} <- @bad_specs do
         d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
         bad = start_core([Helyx.Test.Provider, module], sessions_dir: d)
         assert {:error, {:bad_tool_spec, ^label}} = Session.resume(bad, sessions_dir: d)
         assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(bad)).active == 0
       end
-
-      assert File.read!(path) == before
     end
 
     test "the spec callbacks run once per session, not per provider call" do
@@ -183,7 +173,7 @@ defmodule Helyx.Session.BoundaryTest do
         checked(expected, fn -> Session.start(core, model: "test/ok", sessions_dir: d) end)
 
         assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
-        assert File.ls!(d) == ["core.lock"]
+        assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
       end
     end
 
@@ -195,16 +185,8 @@ defmodule Helyx.Session.BoundaryTest do
     end
 
     @tag :tmp_dir
-    test "resume rejects a failed check before it reads or repairs the file",
-         %{core: core, tmp_dir: dir} do
-      {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-      GenServer.stop(Session.pid(session))
-
-      # A torn last line, which a resume would repair.
-      File.write!(path, ~s({"type":"mess), [:append])
-      before = File.read!(path)
-
+    test "resume rejects a failed check before loading the session",
+         %{tmp_dir: dir} do
       for {module, expected} <- @cases do
         d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
         bad = start_core([Helyx.Test.Provider, module], sessions_dir: d)
@@ -212,8 +194,6 @@ defmodule Helyx.Session.BoundaryTest do
 
         assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(bad)).active == 0
       end
-
-      assert File.read!(path) == before
     end
 
     # With no `:cwd`, the folder comes from the header of the id (#758).
@@ -272,7 +252,7 @@ defmodule Helyx.Session.BoundaryTest do
                  Session.start(core, model: "test/ok", cwd: cwd, sessions_dir: dir)
       end
 
-      assert File.ls!(dir) -- ["core.lock"] == []
+      assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
       assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
     end
 
@@ -283,7 +263,7 @@ defmodule Helyx.Session.BoundaryTest do
         assert {:error, :invalid_cwd} = Session.resume(core, cwd: cwd, sessions_dir: dir)
       end
 
-      assert File.ls!(dir) -- ["core.lock"] == []
+      assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
       assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
     end
   end
@@ -302,7 +282,7 @@ defmodule Helyx.Session.BoundaryTest do
                  Session.resume(core, provider_opts: opts, sessions_dir: dir)
       end
 
-      assert File.ls!(dir) -- ["core.lock"] == []
+      assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
       assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
     end
   end
@@ -401,21 +381,20 @@ defmodule Helyx.Session.BoundaryTest do
     end
 
     @tag :tmp_dir
-    test "a rejected ref leaves the model, the file, and the event stream unchanged", %{
+    test "a rejected ref leaves the model, the store, and the event stream unchanged", %{
       core: core,
       tmp_dir: dir
     } do
       {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
       {:ok, _, _} = Session.subscribe(session)
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-      before = File.read!(path)
+      before = Helyx.Test.SessionFile.entries(core, session.id)
 
       assert {:error, {:unknown_provider, "nope"}} = Session.set_model(session, "nope/model")
       assert {:error, {:invalid_model_ref, "test"}} = Session.set_model(session, "test")
       assert {:error, {:invalid_model_ref, _}} = Session.set_model(session, <<"test/", 255>>)
 
       assert snapshot(session).model == "test/ok"
-      assert File.read!(path) == before
+      assert Helyx.Test.SessionFile.entries(core, session.id) == before
       refute_received {:helyx_event, _}
     end
 
@@ -424,13 +403,8 @@ defmodule Helyx.Session.BoundaryTest do
       {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
       :ok = Session.set_model(session, "other/any")
 
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-
-      entries =
-        path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
-
-      assert [%{"type" => "session", "id" => id}, %{"type" => "model_change"} = entry] = entries
-      assert %{"model" => "other/any", "parent_id" => ^id} = entry
+      entries = Helyx.Test.SessionFile.entries(core, session.id)
+      assert [%{"type" => "model_change", "model" => "other/any"}] = entries
 
       stop_session(session, &GenServer.stop/1)
 
@@ -472,10 +446,8 @@ defmodule Helyx.Session.BoundaryTest do
       assert_receive {:helyx_event, %Event{type: :model_change, data: %{model: "test/ok"}}}
       refute_received {:helyx_event, _}
 
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-      lines = path |> File.read!() |> String.split("\n", trim: true)
-      assert [_header, change] = Enum.map(lines, &JSON.decode!/1)
-      assert %{"type" => "model_change", "model" => "test/ok"} = change
+      assert [%{"type" => "model_change", "model" => "test/ok"}] =
+               Helyx.Test.SessionFile.entries(core, session.id)
     end
 
     test "a ref outside the bounds is rejected at start too", %{core: core} do
@@ -493,19 +465,17 @@ defmodule Helyx.Session.BoundaryTest do
       # 256 bytes, every model byte doubled by the JSON encoding.
       :ok = Session.set_model(session, "test/" <> String.duplicate("\"", 251))
 
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-      [_header, change] = path |> File.read!() |> String.split("\n", trim: true)
-      assert byte_size(change) <= 660
+      [change] = Helyx.Test.SessionFile.entries(core, session.id)
+      assert byte_size(JSON.encode!(change)) <= 660
     end
 
     @tag :tmp_dir
-    test "a switch still works when the file cannot be written", %{core: core, tmp_dir: dir} do
+    test "a switch still works when the store cannot be written", %{core: core, tmp_dir: dir} do
       {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
       {:ok, _, _} = Session.subscribe(session)
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-      header = File.read!(path)
-      File.rm!(path)
-      File.mkdir!(path)
+      store = Helyx.Core.store(core)
+      before = Helyx.Test.SessionFile.entries(core, session.id)
+      :ok = Helyx.Store.execute(store, "PRAGMA query_only = ON")
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
@@ -517,12 +487,11 @@ defmodule Helyx.Session.BoundaryTest do
       assert_receive {:helyx_event, %Event{type: :model_change, turn_id: nil}}
       assert snapshot(session).model == "other/any"
 
-      # Persistence stays off: with the file back, a turn writes nothing.
-      File.rmdir!(path)
-      File.write!(path, header)
+      # Persistence stays off: with writes restored, a turn writes nothing.
+      :ok = Helyx.Store.execute(store, "PRAGMA query_only = OFF")
       :ok = Session.prompt(session, "hello")
       assert final_text(collect_until(:turn_end)) == "from other"
-      assert File.read!(path) == header
+      assert Helyx.Test.SessionFile.entries(core, session.id) == before
     end
   end
 end

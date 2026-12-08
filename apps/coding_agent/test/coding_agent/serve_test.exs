@@ -189,7 +189,7 @@ defmodule CodingAgent.ServeTest do
     assert {:close, _code} = WireClient.until_close(socket)
 
     # The session persists, the lock is free, and the guard is free.
-    assert [_] = Path.wildcard(Path.join([sessions, "*", id <> ".jsonl"]))
+    assert {:ok, {:ok, %{id: ^id}}} = Helyx.Store.with_db(sessions, &Helyx.Store.find(&1, id))
     assert {:ok, lock} = Lock.take(Path.join(sessions, "server"))
     Lock.release(lock)
     free()

@@ -80,15 +80,12 @@ defmodule Helyx.Session.MemoryTest do
       assert [%{role: :user}, %{role: :assistant}] =
                :sys.get_state(Session.pid(session)).transcript
 
-      # The echo reply quotes the block; no entry of the file is the block.
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-
-      entries =
-        path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      # The echo reply quotes the block; no entry of the store is the block.
+      entries = Helyx.Test.SessionFile.entries(core, session.id)
 
       # The system prompt entry records the nil prompt (turn-record.md).
       assert [%{"role" => "user"}, %{"type" => "system_prompt"}, %{"role" => "assistant"}] =
-               tl(entries)
+               entries
 
       assert length(messages(events)) == 2
     end

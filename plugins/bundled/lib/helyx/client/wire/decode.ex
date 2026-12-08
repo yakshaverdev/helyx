@@ -9,8 +9,8 @@ defmodule Helyx.Client.Wire.Decode do
 
   alias Helyx.Client.Wire.UIBlocks
   alias Helyx.{Event, Message, Usage}
-  alias Helyx.Session.File.Scan
   alias Helyx.Session.{Snapshot, Totals}
+  alias Helyx.Sessions.Summary
 
   @event_types ~w(turn_start message_start message_update message_end tool_execution_end
                   turn_end queue_update queue_dropped model_change resume_id
@@ -90,7 +90,7 @@ defmodule Helyx.Client.Wire.Decode do
   defp saved(%{"id" => id, "cwd" => cwd, "model" => model, "mtime" => mtime, "prompt" => prompt})
        when is_binary(id) and is_binary(cwd) and is_binary(model) and count?(mtime) and
               is_binary(prompt),
-       do: %Scan.Summary{id: id, cwd: cwd, model: model, mtime: mtime, prompt: prompt}
+       do: %Summary{id: id, cwd: cwd, model: model, mtime: mtime, prompt: prompt}
 
   # The status is the one of the schema: the server sends no other.
   defp live(%{

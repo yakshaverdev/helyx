@@ -143,8 +143,7 @@ defmodule Helyx.Session.CompactionTest do
     assert_receive {:conn, :turn, ^proc, {:turn, _id, context}}
     assert Helyx.Message.text(List.last(context.messages)) == "f"
 
-    [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-    entries = path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+    entries = Helyx.Test.SessionFile.entries(core, session.id)
 
     assert [%{"trigger" => "manual", "tokens_before" => 9, "tokens_after" => 2}] =
              for(%{"type" => "compaction"} = e <- entries, do: e)
@@ -212,8 +211,7 @@ defmodule Helyx.Session.CompactionTest do
     :ok = Session.prompt(session, "one")
     collect_until(:turn_end)
 
-    [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-    entries = path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+    entries = Helyx.Test.SessionFile.entries(core, session.id)
 
     assert [entry] = for(%{"type" => "compaction"} = e <- entries, do: e)
 
@@ -281,7 +279,7 @@ defmodule Helyx.Session.CompactionTest do
         usage: usage
       }
 
-      {:ok, file} = Helyx.Session.File.create(dir, "open00000000", File.cwd!(), "conn/hang")
+      {:ok, file} = Helyx.Test.SessionFile.create(core, "open00000000", File.cwd!(), "conn/hang")
       Helyx.Test.SessionFile.append_message(file, open)
 
       {:ok, session, _} = Session.resume(core, sessions_dir: dir)

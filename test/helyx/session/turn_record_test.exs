@@ -9,7 +9,7 @@ defmodule Helyx.Session.TurnRecordTest do
 
   @moduletag :tmp_dir
 
-  @cap Helyx.Session.File.max_system_bytes()
+  @cap Helyx.Store.max_system_bytes()
 
   setup %{tmp_dir: dir} do
     %{core: start_core([Helyx.Test.Provider, Helyx.Test.PromptContext], sessions_dir: dir)}
@@ -26,10 +26,7 @@ defmodule Helyx.Session.TurnRecordTest do
     collect_until(:turn_end)
   end
 
-  defp entries(dir, session) do
-    [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-    path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
-  end
+  defp entries(_dir, session), do: Helyx.Test.SessionFile.entries(session.core, session.id)
 
   defp prompts(entries), do: for(%{"type" => "system_prompt"} = e <- entries, do: e)
 
@@ -70,8 +67,6 @@ defmodule Helyx.Session.TurnRecordTest do
         do: assert(text == (system || "no system"))
 
     assert length(pairs) == 7
-    ids = Enum.map(entries, & &1["id"])
-    assert Enum.map(entries, & &1["parent_id"]) == [nil | Enum.drop(ids, -1)]
   end
 
   for {n, stored} <- [{@cap - 1, @cap - 1}, {@cap, @cap}, {@cap + 1, @cap - 1}] do
@@ -106,13 +101,23 @@ defmodule Helyx.Session.TurnRecordTest do
     turn(session, "one")
     stop(session)
 
-    # Entries that the writer never makes: over the cap, and no text field.
-    [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-    leaf = List.last(entries(dir, session))["id"]
-    big = %{"type" => "system_prompt", "id" => "a", "parent_id" => leaf}
-    big = Map.merge(big, %{"system" => String.duplicate("y", @cap + 1), "bytes" => 1})
-    bare = %{"type" => "system_prompt", "id" => "b", "parent_id" => "a", "system" => 7}
-    File.write!(path, [JSON.encode!(big), "\n", JSON.encode!(bare), "\n"], [:append])
+    # Entries that the writer never makes: over the cap, and non-string text field.
+    store = Helyx.Core.store(core)
+
+    :ok =
+      Helyx.Store.append_entry(store, session.id, "system_prompt", %{
+        "type" => "system_prompt",
+        "id" => "a",
+        "system" => String.duplicate("y", @cap + 1),
+        "bytes" => 1
+      })
+
+    :ok =
+      Helyx.Store.append_entry(store, session.id, "system_prompt", %{
+        "type" => "system_prompt",
+        "id" => "b",
+        "system" => 7
+      })
 
     {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
     {:ok, _, _} = Session.subscribe(resumed)
@@ -120,22 +125,6 @@ defmodule Helyx.Session.TurnRecordTest do
 
     assert [%{"system" => "same"}, %{"id" => "a"}, %{"id" => "b"}, %{"system" => "same"}] =
              prompts(entries(dir, resumed))
-  end
-
-  test "a system prompt entry that breaks the chain fails the resume", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    session = start(core, dir)
-    turn(session, "one")
-    stop(session)
-
-    [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-    entry = %{"type" => "system_prompt", "id" => "a", "parent_id" => "other", "system" => "x"}
-    File.write!(path, [JSON.encode!(entry), "\n"], [:append])
-
-    assert {:error, {:invalid_file, text}} = Session.resume(core, sessions_dir: dir)
-    assert text =~ "does not continue the chain"
   end
 
   test "a prompt that is not UTF-8 fails the turn and writes nothing", %{
@@ -163,14 +152,12 @@ defmodule Helyx.Session.TurnRecordTest do
   } do
     session = start(core, dir)
 
-    # The user message is written; the build breaks the file before the
-    # entry.
+    # The user message is written; the build sets the store read-only before the
+    # system_prompt entry.
     events = turn(session, "break")
     assert final_text(events) == "same"
     assert [_notice] = for(%Helyx.Event{type: :notice} = e <- events, do: e)
-    [old] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl.old"))
-    lines = String.split(File.read!(old), "\n", trim: true)
-    assert [_header, %{"role" => "user"}] = Enum.map(lines, &JSON.decode!/1)
+    assert [%{"role" => "user"}] = entries(dir, session)
     assert {:stopped, _} = :sys.get_state(Session.pid(session)).save
   end
 

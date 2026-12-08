@@ -11,7 +11,7 @@ defmodule Helyx.Session.Server.Records do
 
   import Helyx.Session.Server.Events, only: [emit: 3, emit: 4]
 
-  alias Helyx.{Message, ModelRef, Session}
+  alias Helyx.{Message, ModelRef, Session, Store}
   alias Helyx.Session.{HookEntry, Id, Transcript, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Settle, State, UIBlocks}
 
@@ -109,17 +109,17 @@ defmodule Helyx.Session.Server.Records do
     end
   end
 
-  # A model switch records on disk and emits `model_change`. It has no turn.
+  # A model switch records in the store and emits `model_change`. It has no turn.
   def set_model(%State{} = state, %ModelRef{} = ref, provider) do
     model = ModelRef.to_string(ref)
-    state = persist(state, &Helyx.Session.File.append_model_change(&1, model))
+    state = persist(state, &Store.append_model_change(&1, model))
     emit(%{state | model: ref, provider: provider}, nil, :model_change, %{model: model})
   end
 
   # A change of the activated tool names, with the turn of the call that
   # activated, or nil for the cap after a put (docs/features/mcp-client.md).
   def tools_change(%State{} = state, turn_id, activated) do
-    state = persist(state, &Helyx.Session.File.append_tools_change(&1, activated))
+    state = persist(state, &Store.append_tools_change(&1, activated))
     emit(state, turn_id, :tools_change, %{activated: activated})
   end
 
@@ -135,7 +135,7 @@ defmodule Helyx.Session.Server.Records do
         cut
       ) do
     provider = model.provider
-    state = persist(state, &Helyx.Session.File.append_resume_id(&1, provider, id))
+    state = persist(state, &Store.append_resume_id(&1, provider, id))
 
     ids =
       Map.put(state.resume_ids, provider, {id, Transcript.assistant_count(state.transcript), nil})
@@ -158,7 +158,7 @@ defmodule Helyx.Session.Server.Records do
   def compaction(%State{phase: %{turn: %Turn{compact: compact} = turn}} = state, before, after_) do
     trigger = if compact, do: :manual, else: :auto
     provider = turn.model.provider
-    append = &Helyx.Session.File.append_compaction(&1, provider, trigger, before, after_, &2)
+    append = &Store.append_compaction(&1, provider, trigger, before, after_, &2)
     state = persist_compaction(state, append, after_)
     count = Transcript.assistant_count(state.transcript)
     state = %{state | resume_ids: Transcript.compacted(state.resume_ids, provider, count)}
@@ -166,11 +166,11 @@ defmodule Helyx.Session.Server.Records do
     emit(state, :compaction, %{trigger: trigger, tokens_before: before, tokens_after: after_})
   end
 
-  # A Helyx summary (docs/features/summary-compaction.md): the record on
-  # disk, the stored summary, and `:compaction`. A failed write leaves it in
+  # A Helyx summary (docs/features/summary-compaction.md): the record in the
+  # store, the stored summary, and `:compaction`. A failed write leaves it in
   # memory only. One in a compaction turn marks the turn as compacted.
   def summary(%State{phase: %{turn: %Turn{compact: compact}}} = state, summary) do
-    state = persist_compaction(state, &Helyx.Session.File.append_summary(&1, summary, &2), nil)
+    state = persist_compaction(state, &Store.append_summary(&1, summary, &2), nil)
     state = if compact, do: put_in(state.phase.turn.compact, :reported), else: state
     trigger = if compact, do: :manual, else: :auto
     data = %{trigger: trigger, tokens_before: summary.tokens_before, tokens_after: nil}
@@ -178,10 +178,10 @@ defmodule Helyx.Session.Server.Records do
   end
 
   # The system prompt of the provider call that the session sends now: an
-  # entry when it is not the last one that the file holds
+  # entry when it is not the last one that the store holds
   # (docs/features/turn-record.md).
   def system_prompt(state, system),
-    do: persist(state, &Helyx.Session.File.append_system_prompt(&1, system))
+    do: persist(state, &Store.append_system_prompt(&1, system))
 
   # The record on disk of a compaction or a summary with the id of the last
   # message, and the anchor of the estimate (`Helyx.Session.Totals.of/2`).
@@ -199,7 +199,7 @@ defmodule Helyx.Session.Server.Records do
   # of the entry, so it goes through the plain append of the file.
   def hook(state, turn_id, record) do
     entry = HookEntry.entry(turn_id, record)
-    state = persist(state, &Helyx.Session.File.append(&1, entry))
+    state = persist(state, &Store.append_hook(&1, entry))
 
     case {entry, state.phase} do
       {%{"point" => "after_tool", "answer" => "failed", "reason" => reason},
@@ -272,18 +272,21 @@ defmodule Helyx.Session.Server.Records do
 
   # A streamed partial message comes here only when it closes.
   defp append_message(%State{} = state, %Message{} = message) do
-    state = persist(state, &Helyx.Session.File.append_message(&1, message))
+    state = persist(state, &Store.append_message(&1, message))
     %{state | transcript: state.transcript ++ [message]}
   end
 
-  defp persist(%State{save: {:saving, file}} = state, append) do
-    %{state | save: {:saving, append.(file)}}
-  rescue
-    # A disk failure must not take the session down: the turn goes on in
-    # memory, and persistence stays off. Only the disk write is caught, so an
-    # encode error here is a bug and crashes loudly.
-    error in File.Error ->
-      stop_saving(state, "the session file could not be written", Exception.message(error))
+  defp persist(%State{save: {:saving, handle}} = state, append) do
+    case append.(handle) do
+      {:ok, handle} ->
+        %{state | save: {:saving, handle}}
+
+      {:error, reason} ->
+        stop_saving(state, "the session store could not be written", Helyx.Reason.text(reason))
+    end
+  catch
+    :exit, reason ->
+      stop_saving(state, "the session store could not be written", Helyx.Reason.text(reason))
   end
 
   defp persist(state, _append), do: state

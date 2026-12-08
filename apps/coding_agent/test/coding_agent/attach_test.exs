@@ -163,19 +163,22 @@ defmodule CodingAgent.AttachTest do
 
     wait_until(fn -> match?({:ok, "{" <> _}, File.read(file)) end)
 
-    # The server runs a Hub, whose newest session of a folder is the newest
-    # file time, in seconds (docs/features/hub.md, decision 7): the older
-    # file is a minute older.
+    # Seed two saved sessions in the running server's store, one a minute older.
     for {model, age} <- [{"older/m", 60}, {"newest/m", 0}] do
-      {:ok, session} = Helyx.Session.File.create(sessions, Helyx.Session.Id.new(), dir, model)
-      Helyx.Test.SessionFile.append_message(session, Helyx.Message.user("p"))
-      File.touch!(session.path, System.os_time(:second) - age)
+      at = System.os_time(:second) - age
+
+      {:ok, handle} =
+        Helyx.Test.SessionFile.create(Helyx.Core, Helyx.Session.Id.new(), dir, model, nil,
+          now: at
+        )
+
+      Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user("p"), now: at)
     end
 
     # A session with no message is not picked, as for --resume.
     empty = Path.join(dir, "empty")
     File.mkdir_p!(empty)
-    {:ok, _} = Helyx.Session.File.create(sessions, Helyx.Session.Id.new(), empty, "empty/m")
+    {:ok, _} = Helyx.Test.SessionFile.create(Helyx.Core, Helyx.Session.Id.new(), empty, "empty/m")
 
     no_provider = &"helyx: could not start the agent: no provider has the id \"#{&1}\"\n"
 
@@ -191,8 +194,11 @@ defmodule CodingAgent.AttachTest do
     # A newest session that does not resume is not skipped.
     broken = Path.join(dir, "broken")
     File.mkdir_p!(broken)
-    {:ok, session} = Helyx.Session.File.create(sessions, Helyx.Session.Id.new(), broken, "x/m")
-    Helyx.Test.SessionFile.append_message(session, Helyx.Message.user("p"))
+
+    {:ok, handle} =
+      Helyx.Test.SessionFile.create(Helyx.Core, Helyx.Session.Id.new(), broken, "x/m")
+
+    Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user("p"))
 
     assert helyx([broken]) ==
              "helyx: could not reattach to the newest session (helyx --new starts one): " <>
@@ -309,8 +315,11 @@ defmodule CodingAgent.AttachTest do
     :ok = Task.Supervisor.terminate_child(CodingAgent.Servers, Process.whereis(Serve))
     wait_until(fn -> Attach.connect(sessions) == :none end)
     File.rm!(Path.join(dir, "args"))
-    {:ok, saved} = Helyx.Session.File.create(sessions, Helyx.Session.Id.new(), dir, "older/m")
-    Helyx.Test.SessionFile.append_message(saved, Helyx.Message.user("p"))
+
+    Helyx.Test.SessionFile.with_store(sessions, fn store ->
+      {:ok, saved} = Helyx.Test.SessionFile.create(store, Helyx.Session.Id.new(), dir, "older/m")
+      Helyx.Test.SessionFile.append_message(saved, Helyx.Message.user("p"))
+    end)
 
     assert helyx([dir]) ==
              "helyx: could not reattach to the newest session (helyx --new starts one): " <>

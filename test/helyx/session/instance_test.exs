@@ -58,11 +58,10 @@ defmodule Helyx.Session.InstanceTest do
       tmp_dir: dir
     } do
       {:ok, a} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      # A second folder with a link of the file: each folder has its own Core
-      # and its own folder lock (docs/features/session-lock.md).
-      link = link_session(dir, a.id)
-      other = start_core([Helyx.Test.Provider], sessions_dir: link)
-      {:ok, b, _} = Session.resume(other, sessions_dir: link, id: a.id)
+      other_dir = Path.join(dir, "other")
+      other = start_core([Helyx.Test.Provider], sessions_dir: other_dir)
+      {:ok, _} = Helyx.Test.SessionFile.create(other, a.id, File.cwd!(), "test/ok")
+      {:ok, b, _} = Session.resume(other, sessions_dir: other_dir, id: a.id)
       assert a.id == b.id
 
       {:ok, snapshot_a, _} = Session.subscribe(a)

@@ -4,8 +4,8 @@ defmodule Helyx.Client.Wire.DecodeTest do
   alias Helyx.Client.Wire.Decode
   alias Helyx.{Event, Message}
   alias Helyx.Message.{Text, Thinking, ToolCall}
-  alias Helyx.Session.File.Scan
   alias Helyx.Session.{Snapshot, Totals}
+  alias Helyx.Sessions.Summary
   alias Helyx.Transport.WebSocket.Wire
   alias Helyx.TUI.{CallLine, Footer, Link, ViewModel}
   alias Helyx.TUI.Transcript.Item
@@ -174,7 +174,7 @@ defmodule Helyx.Client.Wire.DecodeTest do
   test "the results and the errors of the operations" do
     ok = &ok_res/1
     error = &%{"ok" => false, "error" => %{"code" => &1, "text" => "the text"}}
-    summary = %Scan.Summary{id: "s1", cwd: "/w", model: "fake/echo", mtime: 5, prompt: "hi"}
+    summary = %Summary{id: "s1", cwd: "/w", model: "fake/echo", mtime: 5, prompt: "hi"}
     replay = [event(:notice, %{text: "n"})]
     future = %{wire(Wire.event(event(:notice, %{text: "f"}))) | "type" => "future"}
 

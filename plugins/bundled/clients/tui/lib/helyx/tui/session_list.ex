@@ -8,7 +8,7 @@ defmodule Helyx.TUI.SessionList do
   alias ExRatatui.Style
   alias ExRatatui.Widgets.{Block, Paragraph}
   alias ExRatatui.Widgets.List, as: Rows
-  alias Helyx.Session.File.Scan
+  alias Helyx.Sessions.Summary
   alias Helyx.TUI.{Composer, Link}
   require Link
 
@@ -104,7 +104,7 @@ defmodule Helyx.TUI.SessionList do
   reaches the terminal, then its width; so does the id, which comes from
   the server over the wire.
   """
-  @spec line(Scan.Summary.t(), boolean()) :: String.t()
+  @spec line(Summary.t(), boolean()) :: String.t()
   def line(summary, all?) do
     folder = if all?, do: [folder(summary.cwd)], else: []
     model = summary.model |> one_line() |> take(@model_width)

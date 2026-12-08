@@ -214,13 +214,19 @@ defmodule CodingAgent.CLITest do
       %{sessions: sessions}
     end
 
-    # A session of `cwd` with the prompt `prompt` (nil for none), touched to `mtime`.
+    # A session of `cwd` with the prompt `prompt` (nil for none) at timestamp `mtime`.
     defp session(sessions, cwd, mtime, prompt, model \\ "fake/echo") do
       id = Helyx.Session.Id.new()
-      {:ok, file} = Helyx.Session.File.create(sessions, id, cwd, model)
-      if prompt, do: Helyx.Test.SessionFile.append_message(file, Helyx.Message.user(prompt))
-      File.touch!(file.path, mtime)
-      {id, file.path}
+
+      Helyx.Test.SessionFile.with_store(sessions, fn store ->
+        {:ok, handle} = Helyx.Test.SessionFile.create(store, id, cwd, model, nil, now: mtime)
+
+        if prompt,
+          do:
+            Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user(prompt), now: mtime)
+      end)
+
+      id
     end
 
     defp list(argv) do
@@ -232,14 +238,10 @@ defmodule CodingAgent.CLITest do
     @time ~S(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)
 
     test "--list prints the sessions of the folder, newest first", %{tmp_dir: dir, sessions: s} do
-      {old, _} = session(s, dir, 1_000, "fix the\ntests\e[2J")
-      {new, _} = session(s, dir, 3_000, "second")
+      old = session(s, dir, 1_000, "fix the\ntests\e[2J")
+      new = session(s, dir, 3_000, "second")
       session(s, dir, 4_000, nil)
       session(s, "/elsewhere", 5_000, "other")
-
-      # The older format: no session header.
-      {_, path} = session(s, dir, 6_000, "old format")
-      File.write!(path, ~s({"type":"message","role":"user","content":[]}\n))
 
       assert [first, second] = list([dir])
       assert first =~ ~r/^#{new}  #{@time}  fake\/echo  second$/
@@ -250,7 +252,7 @@ defmodule CodingAgent.CLITest do
       assert Process.whereis(Helyx.Core) == nil
     end
 
-    test "--list --all puts the folder on each line, and the file text has a width",
+    test "--list --all puts the folder on each line, and the stored text has a width",
          %{tmp_dir: dir, sessions: s} do
       folder = "/" <> String.duplicate("é", 79) <> "x"
       model = String.duplicate("m", 40) <> "!"
@@ -261,10 +263,8 @@ defmodule CodingAgent.CLITest do
       marks = "e" <> String.duplicate("\u0301", 1_000)
       session(s, folder, 2_000, marks, String.duplicate("é", 40))
 
-      # An empty session and the older format are left out.
+      # An empty session is left out.
       session(s, dir, 3_000, nil)
-      {_, path} = session(s, dir, 4_000, "old format")
-      File.write!(path, ~s({"type":"message","role":"user","content":[]}\n))
 
       assert [first, second] = list(["--all"])
 
@@ -278,46 +278,33 @@ defmodule CodingAgent.CLITest do
     # The folder of the session comes from the server (`sessions.live`), and
     # the client reads no file of the data folder (revision of 2026-11-11,
     # docs/features/tui-attach.md).
-    test "--session checks the id and the folder of its header", %{tmp_dir: dir, sessions: s} do
-      {id, _} = session(s, Path.join(dir, "gone"), 1_000, "p")
+    test "--session checks the id and the folder of its stored row", %{tmp_dir: dir, sessions: s} do
+      id = session(s, Path.join(dir, "gone"), 1_000, "p")
       gone = String.slice(dir <> "/gone", -80, 80)
       assert error_line(["--session", id]) == ~s(not a directory: "#{gone}")
 
       # About one id in 64 starts with "-". The folder must be absolute, and
       # it is cleaned before it is shown.
       dash = "-" <> String.slice(Helyx.Session.Id.new(), 1, 11)
-      {:ok, _} = Helyx.Session.File.create(s, dash, ".", "fake/echo")
-      assert error_line(["--session", dash]) == ~s(not a directory: ".")
       control = Helyx.Session.Id.new()
-      {:ok, _} = Helyx.Session.File.create(s, control, "/x\t\e[2J", "fake/echo")
+      nul = Helyx.Session.Id.new()
+
+      Helyx.Test.SessionFile.with_store(s, fn store ->
+        {:ok, _} = Helyx.Test.SessionFile.create(store, dash, ".", "fake/echo")
+        {:ok, _} = Helyx.Test.SessionFile.create(store, control, "/x\t\e[2J", "fake/echo")
+        {:ok, _} = Helyx.Test.SessionFile.create(store, nul, "/x\0", "fake/echo")
+      end)
+
+      assert error_line(["--session", dash]) == ~s(not a directory: ".")
       assert error_line(["--session", control]) == ~s(not a directory: "/x ?[2J")
 
       # A folder that a start rejects is rejected by the server.
-      nul = Helyx.Session.Id.new()
-      {:ok, _} = Helyx.Session.File.create(s, nul, "/x\0", "fake/echo")
-
       assert error_line(["--session", nul]) ==
                "could not start the agent: the directory is not UTF-8 or holds a NUL byte"
 
-      # After "--" the words are arguments, and two files with one id give no
-      # session: the Hub of the server has no record of the id, and the
-      # resume of the server refuses it (docs/features/hub.md, decision 8).
-      # The id of an earlier resume here has a record, and a record outlives
-      # its session, so this id is new.
       assert error_line(["--", "--session", dash]) =~ "at most one directory"
-      twice = Helyx.Session.Id.new()
-      {:ok, created} = Helyx.Session.File.create(s, twice, dir, "fake/echo")
-      copy = Path.join([s, "other", twice <> ".jsonl"])
-      File.mkdir_p!(Path.dirname(copy))
-      File.cp!(created.path, copy)
 
-      assert error_line(["--session", twice]) == ~s(no session "#{twice}")
-
-      # A path in the id never reaches the filesystem: the server checks the
-      # format of the id before it builds a path, and names no session.
-      {_, path} = session(s, dir, 1_000, "p")
-      File.cp!(path, Path.join(s, "escaped01.jsonl"))
-
+      # A path in the id is rejected before lookup.
       assert error_line(["--session", "../escaped01"]) == ~s(no session "../escaped01")
 
       missing = Helyx.Session.Id.new()
@@ -330,8 +317,7 @@ defmodule CodingAgent.CLITest do
     # lock test of the client answers first. The value of PATH is not shown
     # on a failure.
     test "with no perl on PATH, helyx prints the lock line", %{tmp_dir: dir, sessions: s} do
-      {id, file} = session(s, dir, 1_000, "p")
-      before = File.read!(file)
+      id = session(s, dir, 1_000, "p")
       empty = Path.join(dir, "no-perl")
       File.mkdir_p!(empty)
       path = System.get_env("PATH")
@@ -348,7 +334,6 @@ defmodule CodingAgent.CLITest do
         assert error_line(["--session", id]) == lock
       end
 
-      assert File.read!(file) == before
       assert Process.whereis(Helyx.Core) == nil
     end
   end

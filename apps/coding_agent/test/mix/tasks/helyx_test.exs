@@ -5,6 +5,9 @@ defmodule Mix.Tasks.HelyxTest do
 
   import ExUnit.CaptureIO
 
+  alias Helyx.Store
+  alias Helyx.Test.SessionFile
+
   describe "a resume error is one line: a sentence for a wire code, a term for any other" do
     @describetag :tmp_dir
 
@@ -18,10 +21,15 @@ defmodule Mix.Tasks.HelyxTest do
           do: Task.Supervisor.terminate_child(CodingAgent.Servers, server)
       end)
 
-      # A session with no message is not resumed, so the file has a prompt.
-      {:ok, file} = Helyx.Session.File.create(dir, Helyx.Session.Id.new(), dir, "fake/echo")
-      file = Helyx.Test.SessionFile.append_message(file, Helyx.Message.user("hi"))
-      %{path: file.path, leaf: file.leaf}
+      # A session with no message is not resumed, so the session has a prompt.
+      id = Helyx.Session.Id.new()
+
+      SessionFile.with_store(dir, fn store ->
+        {:ok, handle} = SessionFile.create(store, id, dir, "fake/echo")
+        SessionFile.append_message(handle, Helyx.Message.user("hi"))
+      end)
+
+      %{id: id}
     end
 
     # The task stops Mix with status 1 after one line on stderr. An open that
@@ -54,57 +62,47 @@ defmodule Mix.Tasks.HelyxTest do
       rest
     end
 
-    test "an atom: no saved session", %{tmp_dir: dir, path: path} do
-      File.rm!(path)
+    test "an atom: no saved session", %{tmp_dir: dir, id: id} do
+      SessionFile.with_store(dir, fn store ->
+        :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [id])
+      end)
 
       assert resume_message(dir) ==
                "no saved session for this directory; start one without --resume"
     end
 
-    test "a tagged text: the too_large sentence is printed as it is", %{tmp_dir: dir, path: path} do
-      # A sparse last line one byte over the limit of one line.
-      at = File.stat!(path).size + 67_108_864
-      File.open!(path, [:read, :write], &:file.pwrite(&1, at, "x"))
+    test "a tagged text: a damaged entry", %{tmp_dir: dir, id: id} do
+      SessionFile.with_store(dir, fn store ->
+        :ok = Store.append_entry(store, id, "bogus", %{"type" => "bogus"})
+      end)
 
-      assert term([dir, "--resume"]) =~ "{:too_large, "
+      assert term([dir, "--resume"]) =~ "{:invalid_entry, "
     end
 
-    # The entries below hang from the prompt, so they are on the branch that
-    # the resume reads.
-    test "a tagged text: a damaged file", %{tmp_dir: dir, path: path, leaf: leaf} do
-      File.write!(path, ~s({"type":"bogus","id":"x","parent_id":"#{leaf}"}\n), [:append])
+    test "a tagged text: an exception message of many lines", %{tmp_dir: dir, id: id} do
+      SessionFile.with_store(dir, fn store ->
+        :ok =
+          Store.append_entry(store, id, "message", %{
+            "type" => "message",
+            "id" => "message00001",
+            "role" => "user",
+            "origin" => %{"kind" => "user", "id" => nil}
+          })
+      end)
 
-      assert term([dir, "--resume"]) =~ "{:invalid_file, "
+      assert term([dir, "--resume"]) =~ "{:invalid_entry, "
     end
 
-    test "a tagged text: an exception message of many lines",
-         %{tmp_dir: dir, path: path, leaf: leaf} do
-      line =
-        ~s({"type":"message","id":"message00001","parent_id":"#{leaf}","role":"user","origin":{"kind":"user","id":null}}\n)
+    test "a saved model ref that is not valid", %{tmp_dir: dir, id: id} do
+      SessionFile.with_store(dir, fn store ->
+        :ok =
+          Store.append_entry(store, id, "model_change", %{
+            "type" => "model_change",
+            "model" => "nope"
+          })
+      end)
 
-      File.write!(path, line, [:append])
-
-      assert term([dir, "--resume"]) =~ "{:invalid_file, "
-    end
-
-    test "a saved model ref that is not valid", %{tmp_dir: dir, path: path, leaf: leaf} do
-      line = ~s({"type":"model_change","id":"m1","parent_id":"#{leaf}","model":"nope"}\n)
-      File.write!(path, line, [:append])
       assert resume_message(dir) == "the model ref is not valid; use provider/model"
-    end
-
-    # --resume skips such a file; --session names it.
-    test "a tagged term: an unknown version", %{path: path} do
-      File.write!(path, String.replace(File.read!(path), ~s("version":1), ~s("version":99)))
-      id = Path.basename(path, ".jsonl")
-      assert term(["--session", id]) =~ "{:unknown_version, 99}"
-    end
-
-    test "a tagged posix code: the repair fails", %{tmp_dir: dir, path: path} do
-      File.write!(path, "torn", [:append])
-      File.chmod!(path, 0o400)
-
-      assert term([dir, "--resume"]) =~ "{:repair_failed, :eacces}"
     end
   end
 end

@@ -39,11 +39,11 @@ defmodule Helyx.Session.Server.Open do
   defp origin({:ok, session}, origin), do: {:ok, session, origin}
   defp origin(error, _origin), do: error
 
-  # The open of `Helyx.Session.resume/2`: the read of the locked file and its
-  # model ref. A repair of a crash may leave tool calls with no result, and
-  # the disk may hold a result with no open call (#269, #417, #584).
-  def load(state, path) do
-    with {:ok, resumed} <- Helyx.Session.File.resume_picked(path, state.cwd),
+  # The open of `Helyx.Session.resume/2`: loads the saved session and resolves
+  # its model ref. A repair of a crash may leave tool calls with no result, and
+  # the store may hold a result with no open call (#269, #417, #584).
+  def load(state, store) do
+    with {:ok, resumed} <- Helyx.Store.load_session(store, state.id, state.cwd),
          {:ok, {ref, provider}} <- Input.model(state.core, resumed.model) do
       {:ok,
        %{
@@ -51,7 +51,7 @@ defmodule Helyx.Session.Server.Open do
          | model: ref,
            provider: provider,
            parent: resumed.parent,
-           save: {:saving, resumed.file},
+           save: {:saving, resumed.handle},
            transcript: Transcript.repair(resumed.messages),
            sync: {:replay, resumed.messages},
            summary: resumed.summary,
@@ -62,16 +62,17 @@ defmodule Helyx.Session.Server.Open do
     end
   end
 
-  # The file of a new session, which the session process makes at its start
-  # (`create/3`), or nil with no sessions dir.
-  def create_spec(nil, _id, _cwd, _model, _parent), do: nil
+  # The store row of a new session, which the session process creates at its
+  # start (`create/3`), or nil with no sessions dir.
+  def create_spec(_core, nil, _id, _cwd, _model, _parent), do: nil
 
-  def create_spec(dir, id, cwd, model, parent) do
-    {Helyx.Session.File.path(dir, cwd, id, parent),
-     fn state ->
-       with {:ok, file} <- Helyx.Session.File.create(dir, id, cwd, model, parent),
-            do: {:ok, %{state | save: {:saving, file}}}
-     end}
+  def create_spec(core, _dir, id, cwd, model, parent) do
+    store = Helyx.Core.store(core)
+
+    fn state ->
+      with {:ok, handle} <- Helyx.Store.create_session(store, id, cwd, model, parent),
+           do: {:ok, %{state | save: {:saving, handle}}}
+    end
   end
 
   # A new id is random, or derived from a parent link, so a process with the
@@ -173,7 +174,7 @@ defmodule Helyx.Session.Server.Open do
   end
 
   defp run_open(state, open, caller, ref, monitor) do
-    case open_file(state, open) do
+    case open_store(state, open) do
       {:ok, state} ->
         receive do
           {:DOWN, ^monitor, :process, _pid, _reason} -> {:stop, :normal, state}
@@ -182,7 +183,7 @@ defmodule Helyx.Session.Server.Open do
             Process.demonitor(monitor, [:flush])
             state = state |> init_hands() |> Sources.start() |> Helyx.Session.Sync.open()
             send(caller, {ref, :ok})
-            # The save fact holds from here: a session with a file and no
+            # The save fact holds from here: a persisted session with no
             # work arms its idle stop (docs/features/idle-unload.md).
             {:noreply, IdleStop.arm(state)}
         end
@@ -194,27 +195,13 @@ defmodule Helyx.Session.Server.Open do
     end
   end
 
-  defp open_file(state, nil), do: {:ok, state}
+  defp open_store(state, nil), do: {:ok, state}
 
-  # The load reads at least this many bytes of the session file in each ms: a
-  # third of the slowest content that a session writes
-  # (docs/features/session-lock.md).
-  @load_bytes_per_ms 1_000
-
-  defp open_file(state, {path, fun}) do
-    killer = Killer.arm(state.deadline_ms.open + div(file_size(path), @load_bytes_per_ms))
+  defp open_store(state, fun) when is_function(fun, 1) do
+    killer = Killer.arm(state.deadline_ms.open)
     result = fun.(state)
     Killer.cancel(killer)
     result
-  end
-
-  # A file that is not there, as for a new session, or not readable, loads
-  # nothing; the load gives its own error for it.
-  defp file_size(path) do
-    case File.stat(path) do
-      {:ok, %File.Stat{size: size}} -> size
-      {:error, _reason} -> 0
-    end
   end
 
   defp init_hands(state) do

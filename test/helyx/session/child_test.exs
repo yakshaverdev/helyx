@@ -7,8 +7,7 @@ defmodule Helyx.Session.ChildTest do
   import Helyx.Test.Events, only: [collect_until: 1]
   import Helyx.Test.SessionCase, only: [start_core: 2, final_text: 1]
 
-  alias Helyx.Session
-  alias Helyx.Session.File.Scan
+  alias Helyx.{Session, Store}
 
   @moduletag :tmp_dir
 
@@ -47,10 +46,10 @@ defmodule Helyx.Session.ChildTest do
       assert start(core, dir, tools: bad) == {:error, :invalid_tools}
     end
 
-    assert File.ls!(dir) -- ["core.lock"] == []
+    assert {:ok, []} = Store.list_sessions(Helyx.Core.store(core))
   end
 
-  test "the header links the parent; the list and the newest pick leave the child out", %{
+  test "the session row links the parent; the list and the newest pick leave the child out", %{
     core: core,
     tmp_dir: dir
   } do
@@ -59,15 +58,16 @@ defmodule Helyx.Session.ChildTest do
     {:ok, child} = start(core, dir, parent: parent("call_1"))
     tool_names(child)
 
-    assert {:ok, path, header} = Scan.find(dir, child.id)
-    assert header["parent"] == %{"session_id" => "parent000000", "call_id" => "call_1"}
-    assert Enum.map(Scan.list(dir, :all), & &1.id) == [top.id]
-    assert {:ok, picked, _cwd} = Session.File.pick(dir, dir, [])
-    assert Path.basename(picked, ".jsonl") == top.id
-    assert Path.basename(path, ".jsonl") == child.id
+    store = Helyx.Core.store(core)
+    assert {:ok, meta} = Store.find(store, child.id)
+    assert meta.parent == %{session_id: "parent000000", call_id: "call_1"}
+    assert {:ok, [summary], nil} = Store.list_saved(store, :all, 50)
+    assert summary.id == top.id
+    assert {:ok, picked_id, _cwd} = Store.pick(store, dir, [])
+    assert picked_id == top.id
   end
 
-  test "a child has the id of its link, in the folder of children, out of the scan count", %{
+  test "a child has the id of its link and is excluded from newest pick", %{
     core: core,
     tmp_dir: dir
   } do
@@ -76,18 +76,17 @@ defmodule Helyx.Session.ChildTest do
     {:ok, child} = start(core, dir, parent: %{session_id: top.id, call_id: "c1"})
     tool_names(child)
 
+    store = Helyx.Core.store(core)
     assert child.id == Helyx.Sessions.child_id(top.id, "c1")
     # The rule of the codec note in docs/features/wire-protocol.md.
     assert Helyx.Sessions.child_id("parent000000", "call_1") == "cq72viQEpSGW"
-    assert {:ok, path, _header} = Scan.find(dir, child.id)
-    assert Path.dirname(path) == Path.join(dir, ".children")
-    # The child is the newest file, and the one file that the scan reads is the parent.
-    File.touch!(path, System.os_time(:second) + 60)
-    assert {:ok, picked, _header} = Scan.most_recent(dir, dir, max_scanned_files: 1)
-    assert Path.basename(picked, ".jsonl") == top.id
+    assert {:ok, %{id: id}} = Store.find(store, child.id)
+    assert id == child.id
+    assert {:ok, picked_id, _cwd} = Store.pick(store, dir, [])
+    assert picked_id == top.id
   end
 
-  test "a second child of one link, in any folder, starts nothing and keeps the first file", %{
+  test "a second child of one link, in any folder, starts nothing and keeps the first session", %{
     core: core,
     tmp_dir: dir
   } do
@@ -95,16 +94,17 @@ defmodule Helyx.Session.ChildTest do
     {:ok, first} = start(core, dir, parent: link)
     tool_names(first)
     :ok = Helyx.Sessions.stop(first)
-    {:ok, path, _header} = Scan.find(dir, first.id)
-    before = File.read!(path)
+    store = Helyx.Core.store(core)
+    {:ok, before} = Store.list_entries(store, session_id: first.id)
 
     assert {:error, {:create_failed, :eexist}} = start(core, dir, parent: link)
     other = Path.join(dir, "other")
     File.mkdir_p!(other)
     opts = [model: "test/tools", cwd: other, sessions_dir: dir, parent: link]
     assert {:error, {:create_failed, :eexist}} = Session.start(core, opts)
-    assert File.read!(path) == before
-    assert {:ok, ^path, _header} = Scan.find(dir, first.id)
+    assert {:ok, ^before} = Store.list_entries(store, session_id: first.id)
+    assert {:ok, %{id: id}} = Store.find(store, first.id)
+    assert id == first.id
   end
 
   test "a second child of one link while the first runs, or at once, gets eexist and no attach",
@@ -144,6 +144,6 @@ defmodule Helyx.Session.ChildTest do
       assert start(core, dir, parent: bad) == {:error, :invalid_parent}
     end
 
-    assert File.ls!(dir) -- ["core.lock"] == []
+    assert {:ok, []} = Store.list_sessions(Helyx.Core.store(core))
   end
 end

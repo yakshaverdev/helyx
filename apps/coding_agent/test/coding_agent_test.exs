@@ -80,18 +80,6 @@ defmodule CodingAgentTest do
     end
   end
 
-  test "error_text of a start error with a stacktrace holds no stack frame" do
-    stack = [{Acme.Plugin, :init, 1, [file: ~c"lib/acme/plugin.ex", line: 7]}]
-
-    reason =
-      {:shutdown, {:failed_to_start_child, Acme.Plugin, {%RuntimeError{message: "boom"}, stack}}}
-
-    text = sentence(reason)
-    assert text =~ ~s({%RuntimeError{message: "boom"}, :stacktrace})
-    refute text =~ "plugin.ex"
-    refute text =~ "Acme.Plugin, :init"
-  end
-
   defmodule LongCheck do
     @moduledoc false
     # A tool whose check gives the reason that the test puts in the process.

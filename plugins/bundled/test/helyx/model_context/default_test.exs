@@ -36,7 +36,7 @@ defmodule Helyx.ModelContext.DefaultTest do
   test "the largest prompt stays under the cap of the session file entry", %{tmp_dir: dir} do
     fixed = byte_size(system(Path.join(dir, "home"), dir))
     largest = fixed + 8 * 4_096 + Helyx.Skills.max_catalog_bytes() + @max_total_bytes + 64
-    assert largest < Helyx.Session.File.max_system_bytes()
+    assert largest < Helyx.Store.max_system_bytes()
   end
 
   test "concatenates one file per folder from the top down to the working directory",

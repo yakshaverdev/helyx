@@ -35,8 +35,8 @@ defmodule Helyx.Session.Server.Prepare do
 
     session_dir =
       case state.save do
-        {:saving, file} -> Path.dirname(file.path)
-        _no_file -> nil
+        {:saving, %Helyx.Store{dir: dir}} -> dir
+        _not_saved -> nil
       end
 
     opts =

@@ -11,7 +11,7 @@ defmodule Helyx.Session.PersistenceTest do
   setup :start_core
 
   @tag :tmp_dir
-  test "a session with a sessions dir writes a header and completed messages", %{
+  test "a session with a sessions dir writes session metadata and completed messages", %{
     core: core,
     tmp_dir: dir
   } do
@@ -21,11 +21,13 @@ defmodule Helyx.Session.PersistenceTest do
     :ok = Session.prompt(session, "hello")
     collect_until(:turn_end)
 
-    [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-    entries = path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+    assert {:ok, %{cwd: cwd, model: "test/blocks"}} =
+             Helyx.Store.find(Helyx.Core.store(core), session.id)
+
+    assert cwd == File.cwd!()
+    entries = Helyx.Test.SessionFile.entries(core, session.id)
 
     assert [
-             %{"type" => "session", "version" => 1, "model" => "test/blocks"},
              %{"type" => "message", "role" => "user"},
              # No ModelContext: the record of a nil prompt (turn-record.md).
              %{"type" => "system_prompt", "system" => nil, "bytes" => 0},
@@ -34,13 +36,8 @@ defmodule Helyx.Session.PersistenceTest do
              %{"type" => "message", "role" => "assistant"}
            ] = entries
 
-    assert Enum.at(entries, 0)["cwd"] == File.cwd!()
-
     assert [%{"type" => "thinking"}, %{"type" => "text"}, %{"type" => "tool_call"}] =
-             Enum.at(entries, 3)["content"]
-
-    ids = Enum.map(entries, & &1["id"])
-    assert Enum.map(entries, & &1["parent_id"]) == [nil | Enum.drop(ids, -1)]
+             Enum.at(entries, 2)["content"]
   end
 
   # The sessions folder holds prompts and tool output (#683).
@@ -141,9 +138,8 @@ defmodule Helyx.Session.PersistenceTest do
       {:ok, snapshot, _ref} = Session.subscribe(session)
       assert [_user, %{stop_reason: unquote(stop)}] = snapshot.messages
 
-      [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-      last = path |> File.read!() |> String.split("\n", trim: true) |> List.last()
-      assert %{"role" => "assistant", "stop_reason" => unquote("#{stop}")} = JSON.decode!(last)
+      last = List.last(Helyx.Test.SessionFile.entries(core, session.id))
+      assert %{"role" => "assistant", "stop_reason" => unquote("#{stop}")} = last
 
       :ok = Session.set_model(session, "test/transcript")
       :ok = Session.prompt(session, "next")
@@ -168,11 +164,12 @@ defmodule Helyx.Session.PersistenceTest do
     # is about 7 MB there, and the margin is 1 MB.
     @describetag :tmp_dir
 
-    setup %{core: core, tmp_dir: dir} do
-      {:ok, file} = Helyx.Session.File.create(dir, "big000000000", File.cwd!(), "test/transcript")
+    setup %{core: core} do
+      {:ok, handle} =
+        Helyx.Test.SessionFile.create(core, "big000000000", File.cwd!(), "test/transcript")
 
-      Enum.reduce(1..20_000, file, fn i, file ->
-        Helyx.Test.SessionFile.append_message(file, Helyx.Message.user("m#{i}"))
+      Enum.reduce(1..20_000, handle, fn i, handle ->
+        Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user("m#{i}"))
       end)
 
       sup = Process.whereis(Helyx.Core.session_supervisor(core))
@@ -232,14 +229,16 @@ defmodule Helyx.Session.PersistenceTest do
   test "a resume writes nothing, and each open call gets its interrupted result right after it, once",
        %{core: core, tmp_dir: dir} do
     call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-    {:ok, file} = Helyx.Session.File.create(dir, "reuse0000000", File.cwd!(), "test/transcript")
+
+    {:ok, handle} =
+      Helyx.Test.SessionFile.create(core, "reuse0000000", File.cwd!(), "test/transcript")
 
     [
       %Helyx.Message{role: :assistant, stop_reason: :tool_use, content: [call]},
       Helyx.Message.tool_result(call, {:ok, "first answer"}),
       %Helyx.Message{role: :assistant, stop_reason: :tool_use, content: [call]}
     ]
-    |> Enum.reduce(file, &Helyx.Test.SessionFile.append_message(&2, &1))
+    |> Enum.reduce(handle, &Helyx.Test.SessionFile.append_message(&2, &1))
 
     answered = [
       {:assistant, ""},
@@ -248,9 +247,9 @@ defmodule Helyx.Session.PersistenceTest do
       {:tool_result, @interrupted}
     ]
 
-    written = File.read!(file.path)
+    written = Helyx.Test.SessionFile.entries(core, "reuse0000000")
     {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    assert File.read!(file.path) == written
+    assert Helyx.Test.SessionFile.entries(core, "reuse0000000") == written
 
     # The provider request has the result of the reused id, right after it.
     {:ok, _, _} = Session.subscribe(session)
@@ -263,9 +262,9 @@ defmodule Helyx.Session.PersistenceTest do
 
     # The turn appended after the open call; the next resume puts the
     # result right after the call again, not at the end, and only once.
-    written = File.read!(file.path)
+    written = Helyx.Test.SessionFile.entries(core, "reuse0000000")
     {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    assert File.read!(file.path) == written
+    assert Helyx.Test.SessionFile.entries(core, "reuse0000000") == written
     {:ok, snapshot, _} = Session.subscribe(session)
     roles_texts = Enum.map(snapshot.messages, &{&1.role, Helyx.Message.text(&1)})
     assert Enum.take(roles_texts, 4) == answered
@@ -278,12 +277,14 @@ defmodule Helyx.Session.PersistenceTest do
     tmp_dir: dir
   } do
     call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-    {:ok, file} = Helyx.Session.File.create(dir, "counts000000", File.cwd!(), "test/transcript")
 
-    file
+    {:ok, handle} =
+      Helyx.Test.SessionFile.create(core, "counts000000", File.cwd!(), "test/transcript")
+
+    handle
     |> Helyx.Test.SessionFile.append_message(%Helyx.Message{role: :assistant, content: [call]})
     |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("next"))
-    |> Helyx.Session.File.append_resume_id("claude-code", "h1")
+    |> Helyx.Test.SessionFile.append_resume_id("claude-code", "h1")
 
     {:ok, session, _} = Session.resume(core, sessions_dir: dir)
     state = :sys.get_state(Session.pid(session))
@@ -296,9 +297,11 @@ defmodule Helyx.Session.PersistenceTest do
        %{core: core, tmp_dir: dir} do
     call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
     stray = %Helyx.Message.ToolCall{id: "x", name: "slow", arguments: %{}}
-    {:ok, file} = Helyx.Session.File.create(dir, "orphan000000", File.cwd!(), "test/transcript")
 
-    file
+    {:ok, handle} =
+      Helyx.Test.SessionFile.create(core, "orphan000000", File.cwd!(), "test/transcript")
+
+    handle
     |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("hi"))
     |> Helyx.Test.SessionFile.append_message(%Helyx.Message{role: :assistant, content: [call]})
     |> Helyx.Test.SessionFile.append_message(Helyx.Message.tool_result(stray, {:ok, "unknown"}))
@@ -306,13 +309,13 @@ defmodule Helyx.Session.PersistenceTest do
     |> Helyx.Test.SessionFile.append_message(Helyx.Message.tool_result(call, {:ok, "second"}))
     |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("next"))
     |> Helyx.Test.SessionFile.append_message(Helyx.Message.tool_result(call, {:ok, "late"}))
-    |> Helyx.Session.File.append_resume_id("claude-code", "h1")
+    |> Helyx.Test.SessionFile.append_resume_id("claude-code", "h1")
 
     repaired = [{:user, "hi"}, {:assistant, ""}, {:tool_result, "answer"}, {:user, "next"}]
 
-    written = File.read!(file.path)
+    written = Helyx.Test.SessionFile.entries(core, "orphan000000")
     {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    assert File.read!(file.path) == written
+    assert Helyx.Test.SessionFile.entries(core, "orphan000000") == written
     assert :sys.get_state(Session.pid(session)).resume_ids == %{"claude-code" => {"h1", 1, nil}}
 
     # A client mounts from the snapshot: no result there lacks its call.
@@ -355,11 +358,11 @@ defmodule Helyx.Session.PersistenceTest do
     alias Helyx.Test.Connected
     Process.register(self(), Connected.controller(core))
     call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-    {:ok, file} = Helyx.Session.File.create(dir, "label0000000", File.cwd!(), "conn/hang")
+    {:ok, handle} = Helyx.Test.SessionFile.create(core, "label0000000", File.cwd!(), "conn/hang")
 
-    file
+    handle
     |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("push"))
-    |> Helyx.Session.File.append_resume_id("conn", "L")
+    |> Helyx.Test.SessionFile.append_resume_id("conn", "L")
     |> Helyx.Test.SessionFile.append_message(%Helyx.Message{
       role: :assistant,
       model: "conn/hang",
@@ -390,12 +393,12 @@ defmodule Helyx.Session.PersistenceTest do
     {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
     {:ok, _, _} = Session.subscribe(session)
 
-    File.rm_rf!(dir)
+    :ok = Helyx.Store.execute(Helyx.Core.store(core), "PRAGMA query_only = ON")
 
     :ok = Session.prompt(session, "hello")
     events = collect_until(:turn_end)
     assert stop_reason(events) == :end_turn
-    assert [%{text: "the session file could not be written" <> _}] = notices(events)
+    assert [%{text: "the session store could not be written" <> _}] = notices(events)
 
     # The notice goes out once: persistence stays off.
     :ok = Session.prompt(session, "again")

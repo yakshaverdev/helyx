@@ -8,7 +8,7 @@ defmodule Helyx.TUI.Link do
 
   alias Helyx.Client.Wire
   alias Helyx.Client.Wire.Connection
-  alias Helyx.Session.File.Scan
+  alias Helyx.Sessions.Summary
 
   require Wire
 
@@ -132,9 +132,8 @@ defmodule Helyx.TUI.Link do
     end
   end
 
-  # The saved sessions of `cwd` for `/resume`, all of them: a scan reads at
-  # most 256 files (`Scan.list/2`), and 256 is the largest page of the wire.
-  @spec saved(t(), Path.t()) :: {:ok, [Scan.Summary.t()]} | {:error, atom()}
+  # The saved sessions of `cwd` for `/resume` (up to the 256-item page limit).
+  @spec saved(t(), Path.t()) :: {:ok, [Summary.t()]} | {:error, atom()}
   def saved(%__MODULE__{conn: conn}, cwd) do
     with {:ok, items, _next} <- Connection.list_saved(conn, cwd: cwd, limit: 256),
          do: {:ok, items}

@@ -11,7 +11,7 @@ defmodule Helyx.Tool.AgentTest do
   alias Helyx.{Message, Session}
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
-  alias Helyx.Session.File.Scan
+  alias Helyx.Store
 
   @moduletag :tmp_dir
 
@@ -179,14 +179,16 @@ defmodule Helyx.Tool.AgentTest do
     assert Message.text(result) == "child answer"
     assert child_pid(core, id) == nil
 
-    assert {:ok, _path, header} = Scan.find(dir, id)
-    assert header["parent"] == %{"session_id" => session.id, "call_id" => "c1"}
+    store = Helyx.Core.store(core)
+    assert {:ok, meta} = Store.find(store, id)
+    assert meta.parent == %{session_id: session.id, call_id: "c1"}
 
-    assert header["model"] ==
+    assert meta.model ==
              :sys.get_state(Session.pid(session)).model |> Helyx.ModelRef.to_string()
 
-    assert header["cwd"] == dir
-    assert Enum.map(Scan.list(dir, :all), & &1.id) == [session.id]
+    assert meta.cwd == dir
+    assert {:ok, [summary], nil} = Store.list_saved(store, :all, 50)
+    assert summary.id == session.id
   end
 
   test "a child has no agent tool, so it cannot start a child", %{core: core, tmp_dir: dir} do
@@ -194,8 +196,8 @@ defmodule Helyx.Tool.AgentTest do
     [result] = results(collect_until(:turn_end))
     assert Message.text(result) == "no agent"
 
-    {:ok, path, _header} = Scan.find(dir, child_id(session, "c1"))
-    assert File.read!(path) =~ "unknown tool: agent"
+    {:ok, jsonl} = Store.export_jsonl(Helyx.Core.store(core), child_id(session, "c1"))
+    assert jsonl =~ "unknown tool: agent"
   end
 
   test "a child has no question tool: no user watches it", %{core: core, tmp_dir: dir} do
@@ -204,8 +206,8 @@ defmodule Helyx.Tool.AgentTest do
     [result] = results(collect_until(:turn_end))
     assert Message.text(result) == "no question"
 
-    {:ok, path, _header} = Scan.find(dir, child_id(session, "c1"))
-    assert File.read!(path) =~ "unknown tool: question"
+    {:ok, jsonl} = Store.export_jsonl(Helyx.Core.store(core), child_id(session, "c1"))
+    assert jsonl =~ "unknown tool: question"
   end
 
   test "a child has no tool_search: it opens no tool source", %{core: core, tmp_dir: dir} do
@@ -214,8 +216,8 @@ defmodule Helyx.Tool.AgentTest do
     [result] = results(collect_until(:turn_end))
     assert Message.text(result) == "no search"
 
-    {:ok, path, _header} = Scan.find(dir, child_id(session, "c1"))
-    assert File.read!(path) =~ "unknown tool: tool_search"
+    {:ok, jsonl} = Store.export_jsonl(Helyx.Core.store(core), child_id(session, "c1"))
+    assert jsonl =~ "unknown tool: tool_search"
   end
 
   # #797: the `init/3` of a child gets the provider options of the parent
@@ -294,8 +296,8 @@ defmodule Helyx.Tool.AgentTest do
     [result] = results(collect_until(:turn_end))
     assert Message.text(result) == "no read"
 
-    {:ok, path, _header} = Scan.find(dir, child_id(session, "c1"))
-    assert File.read!(path) =~ "unknown tool: read"
+    {:ok, jsonl} = Store.export_jsonl(Helyx.Core.store(core), child_id(session, "c1"))
+    assert jsonl =~ "unknown tool: read"
   end
 
   test "a second call with the call id of an earlier child gets an error result", %{
@@ -311,8 +313,8 @@ defmodule Helyx.Tool.AgentTest do
     assert second.is_error
     assert Message.text(second) =~ "eexist"
 
-    {:ok, path, _header} = Scan.find(dir, child_id(session, "c1"))
-    assert File.read!(path) =~ "first"
+    {:ok, jsonl} = Store.export_jsonl(Helyx.Core.store(core), child_id(session, "c1"))
+    assert jsonl =~ "first"
   end
 
   test "a failed child turn gives an error result with the reason", %{core: core, tmp_dir: dir} do
@@ -346,7 +348,8 @@ defmodule Helyx.Tool.AgentTest do
              {true, "aborted"}
            ]
 
-    for id <- [one, two], do: assert({:ok, _path, %{"parent" => _}} = Scan.find(dir, id))
+    for id <- [one, two],
+        do: assert({:ok, %{parent: %{}}} = Store.find(Helyx.Core.store(core), id))
   end
 
   test "a stop of the parent session ends the child", %{core: core, tmp_dir: dir} do

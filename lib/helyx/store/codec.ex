@@ -1,6 +1,6 @@
-defmodule Helyx.Session.File.Codec do
+defmodule Helyx.Store.Codec do
   @moduledoc false
-  # The message format of the session file. `encode/1` turns a `Message` into
+  # The message format of the session store. `encode/1` turns a `Message` into
   # an entry map; `decode/1` turns an entry map into a `Message`. A bad
   # required field raises; the caller rescues it.
 
@@ -8,14 +8,14 @@ defmodule Helyx.Session.File.Codec do
 
   alias Helyx.{Message, UIBlock}
 
-  # The entry id is the message id (`Helyx.Session.File.append_message/2`).
+  # The entry id is the message id (`Helyx.Store.append_message/2`).
   def encode(%Message{id: id} = message) when is_binary(id) do
     message |> Message.JSON.to_map() |> Map.put("type", "message")
   end
 
   # A bad value of a field that Core needs (role, content, origin,
   # tool_call_id, tool_name, is_error) misses its decode clause; the rescue in
-  # `Helyx.Session.File` turns that into a rejected file. A bad model, stop
+  # `Helyx.Store` turns that into a rejected session. A bad model, stop
   # reason, or usage decodes as a missing one, so it does not lose the chat.
   # A message over the block limit of the live path raises too (#673).
   def decode(entry) do
@@ -71,7 +71,7 @@ defmodule Helyx.Session.File.Codec do
   defp drop_log(id, what),
     do:
       Logger.warning(
-        "session file: message #{inspect(id, printable_limit: 64, limit: 8)}: dropped #{what}"
+        "session store: message #{inspect(id, printable_limit: 64, limit: 8)}: dropped #{what}"
       )
 
   @max_message_blocks Helyx.Session.Turn.max_message_blocks()
@@ -86,7 +86,7 @@ defmodule Helyx.Session.File.Codec do
   defp decode_content(content, role),
     do: Enum.map(content, &(&1 |> decode_block() |> cut_text(role)))
 
-  # A tool result text from the disk gets the cut of a live one, so every tool
+  # A tool result text from disk gets the cut of a live one, so every tool
   # result keeps the bound after a resume.
   defp cut_text(%Message.Text{text: text}, :tool_result),
     do: %Message.Text{text: Message.cut_result(text)}
@@ -116,7 +116,7 @@ defmodule Helyx.Session.File.Codec do
 
   # The clauses are built at compile time from `Message.stop_reasons/0`, so
   # the atoms are interned here: a fresh VM that has loaded no provider still
-  # decodes a saved file. Any value outside the set is no stop reason; an
+  # decodes a saved session. Any value outside the set is no stop reason; an
   # encode of one raises, in `Message.JSON.to_map/1`.
   for reason <- Message.stop_reasons() do
     defp decode_stop_reason(unquote(Atom.to_string(reason))), do: unquote(reason)
@@ -133,10 +133,6 @@ defmodule Helyx.Session.File.Codec do
   defp decode_model(value) when is_binary(value), do: value
   defp decode_model(_value), do: nil
 
-  # The reader takes only the known keys and checks the struct with
-  # `Helyx.Usage.valid?/1`, as `Helyx.Session.Stream.check/1` does: a usage
-  # that fails, such as the provider's own keys of a file from before #557, is
-  # the unknown usage, and the message stays.
   @usage_keys Map.keys(%Helyx.Usage{}) -- [:__struct__]
 
   defp decode_usage(:error), do: nil
@@ -164,17 +160,12 @@ defmodule Helyx.Session.File.Codec do
   defp decode_block(%{"type" => "text", "text" => text}) when is_binary(text),
     do: %Message.Text{text: text}
 
-  # A block this module no longer writes, an image or a thinking signature,
-  # misses its clause, so the file is rejected and nothing is dropped.
   defp decode_block(%{"type" => "thinking", "thinking" => thinking} = block)
        when is_binary(thinking) and not is_map_key(block, "signature"),
        do: %Message.Thinking{thinking: thinking}
 
   defp decode_block(%{"type" => "tool_call", "id" => id, "name" => name, "arguments" => args})
        when is_binary(id) and is_binary(name) and is_map(args) do
-    # A file from before #79, or a file that a person changed, can hold an
-    # integer over the digit limit, and every later provider request would pay
-    # the quadratic JSON encode for it.
     %Message.ToolCall{id: id, name: name, arguments: Message.cap_integers(args)}
   end
 end

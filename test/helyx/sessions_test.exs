@@ -5,9 +5,8 @@ defmodule Helyx.SessionsTest do
   import Helyx.Test.Events
   import Helyx.Test.SessionCase
 
-  alias Helyx.{Message, Session, Sessions}
-  alias Helyx.Session.File.Scan.Summary
-  alias Helyx.Sessions.Live
+  alias Helyx.{Message, Session, Sessions, Store}
+  alias Helyx.Sessions.{Live, Summary}
 
   @moduletag :tmp_dir
 
@@ -33,7 +32,7 @@ defmodule Helyx.SessionsTest do
   end
 
   describe "start and resume" do
-    test "start takes the folder and the model of the Core", %{core: core, tmp_dir: dir} do
+    test "start takes the folder and the model of the Core", %{core: core} do
       {:ok, session} = Sessions.start(core, cwd: "/repo")
       turn(session, "hi")
 
@@ -41,7 +40,9 @@ defmodule Helyx.SessionsTest do
                Sessions.list_live(core)
 
       assert id == session.id
-      assert [_file] = Path.wildcard(Path.join([dir, "*", id <> ".jsonl"]))
+
+      assert {:ok, %{id: ^id, cwd: "/repo", model: "test/ok"}} =
+               Store.find(Helyx.Core.store(core), id)
     end
 
     test "a start with no model and no default model is an invalid model ref", %{tmp_dir: dir} do
@@ -63,14 +64,9 @@ defmodule Helyx.SessionsTest do
       assert [%Live{cwd: "/elsewhere"}] = Sessions.list_live(core)
     end
 
-    test "a header folder is checked as a given cwd", %{core: core, tmp_dir: dir} do
+    test "a stored folder is checked as a given cwd", %{core: core} do
       id = Helyx.Session.Id.new()
-      File.mkdir_p!(Path.join(dir, "p"))
-
-      header =
-        ~s({"type":"session","version":1,"id":"#{id}","cwd":"/a\\u0000b","model":"test/ok"})
-
-      File.write!(Path.join([dir, "p", id <> ".jsonl"]), header <> "\n")
+      {:ok, _} = Store.create_session(Helyx.Core.store(core), id, "/a\0b", "test/ok")
 
       assert Sessions.resume(core, id: id) == {:error, :invalid_cwd}
     end
@@ -144,20 +140,18 @@ defmodule Helyx.SessionsTest do
 
   # Two starts of one id: the open of the first waits for the test, and the
   # second is in the mailbox of the session process before the go.
-  defp held_pair(core, dir) do
+  defp held_pair(core, _dir) do
     test = self()
     {state, tools} = start_args(core)
 
-    open =
-      {Path.join(dir, state.id <> ".jsonl"),
-       fn state ->
-         send(test, {:in_open, self()})
+    open = fn state ->
+      send(test, {:in_open, self()})
 
-         receive do
-           {:go, :ok} -> {:ok, state}
-           {:go, error} -> error
-         end
-       end}
+      receive do
+        {:go, :ok} -> {:ok, state}
+        {:go, error} -> error
+      end
+    end
 
     start = fn ->
       spawn(fn ->
@@ -315,12 +309,11 @@ defmodule Helyx.SessionsTest do
   end
 
   describe "list_saved/2" do
-    # A saved session with one user message, its file touched to `mtime`.
-    defp saved(dir, cwd, mtime) do
+    # A saved session with one user message and explicit updated_at `mtime`.
+    defp saved(core, cwd, mtime) do
       id = Session.Id.new()
-      {:ok, file} = Session.File.create(dir, id, cwd, "test/ok")
-      Helyx.Test.SessionFile.append_message(file, Message.user("p" <> id))
-      File.touch!(file.path, mtime)
+      {:ok, handle} = Helyx.Test.SessionFile.create(core, id, cwd, "test/ok", nil, now: mtime)
+      Helyx.Test.SessionFile.append_message(handle, Message.user("p" <> id), now: mtime)
       id
     end
 
@@ -329,18 +322,15 @@ defmodule Helyx.SessionsTest do
       {Enum.map(items, & &1.id), next}
     end
 
-    test "pages newest first by a cursor, and a new file moves no item", %{
-      core: core,
-      tmp_dir: dir
-    } do
-      # Two files in one second: the id breaks the tie.
-      [a, b] = Enum.sort([saved(dir, "/repo", 1_000), saved(dir, "/repo", 1_000)])
-      c = saved(dir, "/other", 2_000)
-      d = saved(dir, "/repo", 3_000)
+    test "pages newest first by a cursor, and a new session moves no item", %{core: core} do
+      # Two sessions in one second: the id breaks the tie.
+      [a, b] = Enum.sort([saved(core, "/repo", 1_000), saved(core, "/repo", 1_000)])
+      c = saved(core, "/other", 2_000)
+      d = saved(core, "/repo", 3_000)
 
       {[^d, ^c], next} = page(core, limit: 2)
       # A session saved between two pages comes before the cursor.
-      saved(dir, "/repo", 4_000)
+      saved(core, "/repo", 4_000)
       assert {[^b, ^a], nil} = page(core, limit: 2, after: next)
 
       assert {[_new, ^d, ^b, ^a], nil} = page(core, cwd: "/repo")
@@ -351,15 +341,16 @@ defmodule Helyx.SessionsTest do
                Sessions.list_saved(core, cwd: "/repo", limit: 1, after: next)
     end
 
-    test "the limit is from 1 to 256, with 50 by default", %{core: core, tmp_dir: dir} do
-      for i <- 1..257, do: saved(dir, "/repo", i)
+    test "the limit is from 1 to 256, with 50 by default", %{core: core} do
+      for i <- 1..257, do: saved(core, "/repo", i)
 
       assert {items, next} = page(core, [])
       assert length(items) == 50 and is_binary(next)
       assert {[_], _} = page(core, limit: 1)
-      # The scan reads the 256 newest files.
-      assert {items, nil} = page(core, limit: 256)
-      assert length(items) == 256
+      # SQLite paginates past 256 sessions cleanly.
+      assert {items, next} = page(core, limit: 256)
+      assert length(items) == 256 and is_binary(next)
+      assert {[_last], nil} = page(core, limit: 256, after: next)
 
       for bad <- [0, 257, -1, "1", nil] do
         assert Sessions.list_saved(core, limit: bad) == {:error, :invalid_limit}

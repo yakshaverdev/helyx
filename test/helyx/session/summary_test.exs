@@ -32,10 +32,7 @@ defmodule Helyx.Session.SummaryTest do
 
   defp state(session), do: :sys.get_state(Session.pid(session))
 
-  defp entries(dir, session) do
-    [path] = Path.wildcard(Path.join(dir, "**/#{session.id}.jsonl"))
-    path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
-  end
+  defp entries(_dir, session), do: Helyx.Test.SessionFile.entries(session.core, session.id)
 
   # The summary call's process ends after its `done`; the next call of the
   # session comes after its `provider_down`.

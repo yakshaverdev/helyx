@@ -16,20 +16,8 @@ defmodule Mix.Tasks.Helyx.StatsTest do
     now = DateTime.utc_now()
     ts = now |> DateTime.add(-3_600, :second) |> DateTime.to_iso8601()
 
-    header = %{
-      "id" => "h1",
-      "parent_id" => nil,
-      "ts" => ts,
-      "type" => "session",
-      "version" => 1,
-      "cwd" => dir,
-      "model" => "m/x"
-    }
-
     message = %{
       "id" => "m1",
-      "parent_id" => "h1",
-      "ts" => ts,
       "type" => "message",
       "role" => "assistant",
       "model" => "m/x",
@@ -38,10 +26,10 @@ defmodule Mix.Tasks.Helyx.StatsTest do
       "content" => [%{"type" => "text", "text" => "hi"}]
     }
 
-    path = Path.join([dir, "p", "session00001.jsonl"])
-    File.mkdir_p!(Path.dirname(path))
-    File.write!(path, JSON.encode!(header) <> "\n" <> JSON.encode!(message) <> "\n")
-    path
+    Helyx.Test.SessionFile.with_store(dir, fn store ->
+      {:ok, _} = Helyx.Store.create_session(store, "session00001", dir, "m/x")
+      :ok = Helyx.Store.append_entry(store, "session00001", "message", message, timestamp: ts)
+    end)
   end
 
   defp error(args) do

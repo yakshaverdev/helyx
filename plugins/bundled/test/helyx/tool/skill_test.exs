@@ -141,10 +141,9 @@ defmodule Helyx.Tool.SkillTest do
     assert Message.text(result()) == Skills.text(skill)
     assert Message.text(result()) == "child answer"
 
-    {:ok, path, _header} =
-      Helyx.Session.File.Scan.find(sessions, Helyx.Sessions.child_id(session.id, "a1"))
+    {:ok, child} =
+      Helyx.Store.export_jsonl(Helyx.Core.store(core), Helyx.Sessions.child_id(session.id, "a1"))
 
-    child = File.read!(path)
     assert child =~ "Do it."
     refute child =~ "is already loaded"
   end

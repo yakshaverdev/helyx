@@ -210,9 +210,16 @@ defmodule CodingAgent.PrintSignalTest do
   # start, so this wait holds the rest of the boot. A run that ends first
   # gives its own line, and the answer cannot come after it.
   defp await_answer(dir) do
+    sessions_dir = Path.join(dir, ".helyx/sessions")
+
     answered = fn ->
-      Path.wildcard(Path.join(dir, ".helyx/sessions/**/*.jsonl"))
-      |> Enum.any?(&(File.read!(&1) =~ "assistant"))
+      case Helyx.Store.with_db(sessions_dir, &Helyx.Store.list_entries/1) do
+        {:ok, {:ok, rows}} ->
+          Enum.any?(rows, &(&1.type == "message" and &1.payload["role"] == "assistant"))
+
+        _ ->
+          false
+      end
     end
 
     await(run_ms(), fn -> answered.() or File.exists?(Path.join(dir, "status")) end)

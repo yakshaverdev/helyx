@@ -15,8 +15,8 @@ defmodule Helyx.TUI.FooterUsageTest do
   alias Helyx.Provider.ClaudeCode.Meter
   alias Helyx.Provider.Codex.Items
   alias Helyx.Provider.OpenAI.Events
-  alias Helyx.Session.File.Codec
   alias Helyx.Session.Snapshot
+  alias Helyx.Store.Codec
   alias Helyx.TUI.{Footer, ViewModel}
 
   @model "m/x"

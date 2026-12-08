@@ -74,8 +74,7 @@ defmodule Helyx.Session do
          id = if(parent, do: Id.child(parent.session_id, parent.call_id), else: Id.new()),
          {:ok, tools, sources} <- Input.tools(core, only),
          concurrent = Helyx.Tool.concurrent(tools),
-         {:ok, {ref, provider}} <- Input.model(core, Keyword.fetch!(opts, :model), limit),
-         :ok <- mkdir(dir, cwd, parent) do
+         {:ok, {ref, provider}} <- Input.model(core, Keyword.fetch!(opts, :model), limit) do
       state = %State{
         id: id,
         core: core,
@@ -91,19 +90,16 @@ defmodule Helyx.Session do
       Server.create(
         %{state | init: init, plugins: %{state.plugins | model_context: model_context}},
         {tools, concurrent, sources},
-        Server.Open.create_spec(dir, id, cwd, ModelRef.to_string(ref), parent)
+        Server.Open.create_spec(core, dir, id, cwd, ModelRef.to_string(ref), parent)
       )
     end
   end
 
-  defp mkdir(nil, _cwd, _parent), do: :ok
-  defp mkdir(dir, cwd, parent), do: Helyx.Session.File.mkdir(dir, cwd, parent)
-
   @doc """
-  Resumes from `:sessions_dir` the session `Helyx.Session.File.pick/3` picks:
+  Resumes from `:sessions_dir` the session `Helyx.Store.pick/3` picks:
   the newest of the working directory, or with `:id` that session. `:cwd`,
-  the tool checks, the model ref, `:provider_opts`, the cap, and the read
-  bounds are as in `start/2`. `:sessions_dir` is the folder of the Core.
+  the tool checks, the model ref, `:provider_opts`, and the cap are as in
+  `start/2`. `:sessions_dir` is the folder of the Core.
   The result tells whether a process ran already (`:attached`) or this call
   started it (`:started`); other `:provider_opts` to a running session give
   `{:error, :provider_opts_differ}` (docs/features/server-management.md).
@@ -120,9 +116,8 @@ defmodule Helyx.Session do
          {:ok, provider_opts} <- Input.provider_opts(opts),
          {:ok, tools, sources} <- Input.tools(core, nil),
          concurrent = Helyx.Tool.concurrent(tools),
-         {:ok, path, cwd} <- Helyx.Session.File.pick(dir, cwd, Keyword.take(opts, [:id])) do
-      id = Path.basename(path, ".jsonl")
-
+         store = if(dir, do: Helyx.Core.store(core)),
+         {:ok, id, cwd} <- pick_session(store, cwd, Keyword.take(opts, [:id])) do
       state = %State{
         id: id,
         core: core,
@@ -133,9 +128,12 @@ defmodule Helyx.Session do
       }
 
       state = %{state | init: %{state.init | provider_opts: provider_opts}}
-      Server.start(state, {tools, concurrent, sources}, {path, &Server.Open.load(&1, path)})
+      Server.start(state, {tools, concurrent, sources}, &Server.Open.load(&1, store))
     end
   end
+
+  defp pick_session(nil, _cwd, _opts), do: {:error, :not_found}
+  defp pick_session(store, cwd, opts), do: Helyx.Store.pick(store, cwd, opts)
 
   @doc """
   Subscribes the caller to the session's events, delivered as

@@ -2,8 +2,8 @@ defmodule Helyx.UsageTest do
   use ExUnit.Case, async: true
 
   alias Helyx.Message
-  alias Helyx.Session.File.Codec
   alias Helyx.Session.Stream, as: SessionStream
+  alias Helyx.Store.Codec
   alias Helyx.Usage
 
   @max_tokens 10 ** 15

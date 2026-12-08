@@ -1126,11 +1126,9 @@ defmodule Helyx.Session.UIBlocksTest do
       collect_until(:tool_execution_end)
       finish(turn)
 
-      [path] = Path.wildcard(Path.join([dir, "*", turn.session.id <> ".jsonl"]))
-
       entries =
-        for line <- String.split(File.read!(path), "\n", trim: true),
-            %{"role" => "tool_result"} = entry <- [JSON.decode!(line)],
+        for %{"role" => "tool_result"} = entry <-
+              Helyx.Test.SessionFile.entries(core, turn.session.id),
             do: entry
 
       assert [%{"ui_blocks" => [written]}, second] = entries

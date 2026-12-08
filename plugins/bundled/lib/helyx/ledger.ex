@@ -1,26 +1,18 @@
 defmodule Helyx.Ledger do
   @moduledoc """
-  The usage ledger of a sessions folder: the fold of the session files over a
+  The usage ledger of a sessions folder: folds stored session entries over a
   window into totals, days, models, projects, sessions, replies, tools, hooks,
-  denies, compactions, and skips. Nothing new is stored: the report derives
-  from the session files, which are the record of truth. The rules, the
-  bounds, and the known ceiling are in `docs/features/usage-ledger.md`.
+  denies, compactions, and skips. Reads `<sessions_dir>/helyx.db` directly via
+  `Helyx.Store` in read-only WAL mode.
   """
 
   import Bitwise
 
-  alias Helyx.Ledger.Lines
-  alias Helyx.Message
-  alias Helyx.Session.File.Codec
-  alias Helyx.Session.HookEntry
-  alias Helyx.Session.Id
-  alias Helyx.Session.Totals
+  alias Helyx.{Message, Store}
+  alias Helyx.Session.{HookEntry, Totals}
+  alias Helyx.Store.Codec
 
-  # The report reads every byte of every kept file; more than this is a job
-  # for the indexed store of a later slice.
   @max_files 10_000
-
-  # 2^40 ms is about 35 years. Every larger wall time goes into this bucket.
   @max_bucket 40
 
   defstruct since: nil,
@@ -41,7 +33,7 @@ defmodule Helyx.Ledger do
             denies: %{},
             compactions: 0
 
-  @typedoc "One session of the ledger, keyed by the base name of its file."
+  @typedoc "One session of the ledger, keyed by its session id."
   @type session :: %{
           cwd: String.t(),
           prompt: String.t() | nil,
@@ -78,26 +70,21 @@ defmodule Helyx.Ledger do
         }
 
   @doc """
-  Reads the session files under `dir` and folds the entries of the window
+  Reads the sessions store under `dir` and folds the entries of the window
   from `:since` up to `:until` into a ledger.
 
   `:since` and `:until` are UTC `DateTime`s with `since < until`; any other
   value is `{:error, :invalid_window}`. `:cwd` is an absolute folder path that
-  keeps one project after `Path.expand/1` of it and of each header `cwd`; a
+  keeps one project after `Path.expand/1` of it and of each session `cwd`; a
   relative path is `{:error, :invalid_cwd}` and an absent one reads every
-  folder. `:max_files` lowers the file count for a test.
-
-  A file counts in `:skipped_files` when its folder cannot be listed, when it
-  is not regular, when it is over the file bound, when it cannot be opened,
-  or when its first entry is not a header with a string `cwd`. A file whose
-  header `cwd` does not match `:cwd` is left out and is not counted.
+  folder. `:max_files` lowers the session count limit for a test.
   """
   @spec read(Path.t(), keyword()) :: {:ok, t()} | {:error, :invalid_window | :invalid_cwd}
   def read(dir, opts) do
     with {:ok, since, until} <- window(opts),
          {:ok, cwd} <- cwd(opts) do
       max_files = opts |> Keyword.get(:max_files, @max_files) |> max(0)
-      {:ok, fold_dir(dir, since, until, cwd, max_files)}
+      {:ok, fold_store(dir, since, until, cwd, max_files)}
     end
   end
 
@@ -151,136 +138,71 @@ defmodule Helyx.Ledger do
     end
   end
 
-  defp fold_dir(dir, since, until, cwd, max_files) do
-    {paths, skipped} = list_files(dir)
+  defp fold_store(dir, since, until, cwd, max_files) do
+    empty = %__MODULE__{since: since, until: until}
+
+    case Store.with_db(dir, &fold_db(&1, empty, since, cwd, max_files)) do
+      {:ok, ledger} -> ledger
+      {:error, :not_found} -> empty
+      {:error, _reason} -> %{empty | skipped_files: 1}
+    end
+  end
+
+  defp fold_db(db, ledger, since, cwd, max_files) do
     since_unix = DateTime.to_unix(since)
 
-    {kept, skipped} =
-      Enum.reduce(paths, {[], skipped}, fn path, {kept, skipped} ->
-        case File.stat(path, time: :posix) do
-          {:ok, %File.Stat{type: :regular, mtime: mtime}} when mtime >= since_unix ->
-            {[{mtime, path} | kept], skipped}
+    case Store.list_sessions(db, since: since_unix, include_children: true) do
+      {:ok, sessions} ->
+        matched = Enum.filter(sessions, &match_cwd?(cwd, &1.cwd))
+        {kept, over} = Enum.split(matched, max_files)
+        ledger = %{ledger | skipped_files: ledger.skipped_files + length(over)}
+        Enum.reduce(kept, ledger, &fold_session(db, &1, &2))
 
-          {:ok, %File.Stat{type: :regular}} ->
-            {kept, skipped}
-
-          {:ok, _stat} ->
-            {kept, skipped + 1}
-
-          {:error, _reason} ->
-            {kept, skipped + 1}
-        end
-      end)
-
-    {kept, over} = kept |> Enum.sort(:desc) |> Enum.split(max_files)
-
-    ledger = %__MODULE__{since: since, until: until, skipped_files: skipped + length(over)}
-    Enum.reduce(kept, ledger, fn {_mtime, path}, ledger -> read_file(path, ledger, cwd) end)
-  end
-
-  defp list_files(dir) do
-    case File.ls(dir) do
-      {:ok, names} -> Enum.reduce(names, {[], 0}, &list_folder(dir, &1, &2))
-      {:error, _reason} -> {[], 1}
+      {:error, _reason} ->
+        %{ledger | skipped_files: ledger.skipped_files + 1}
     end
   end
 
-  defp list_folder(dir, name, acc) do
-    folder = Path.join(dir, name)
+  defp fold_session(db, meta, ledger) do
+    case Store.list_entries(db, session_id: meta.id) do
+      {:ok, entries} ->
+        parent_id = meta.parent && meta.parent.session_id
+        session = %{cwd: meta.cwd, prompt: nil, totals: %Totals{}, parent: parent_id}
 
-    case File.stat(folder) do
-      {:ok, %File.Stat{type: :directory}} -> list_folder_files(folder, acc)
-      _other -> acc
+        ledger = %{
+          ledger
+          | files: ledger.files + 1,
+            sessions: Map.put(ledger.sessions, meta.id, session)
+        }
+
+        acc = %{ledger: ledger, session_id: meta.id, cwd: meta.cwd, calls: %{}}
+        Enum.reduce(entries, acc, &fold_row/2).ledger
+
+      {:error, _reason} ->
+        %{ledger | skipped_files: ledger.skipped_files + 1}
     end
   end
 
-  defp list_folder_files(folder, {paths, skipped}) do
-    case File.ls(folder) do
-      {:ok, files} -> {jsonl(files, folder) ++ paths, skipped}
-      {:error, _reason} -> {paths, skipped + 1}
-    end
-  end
-
-  defp jsonl(names, folder) do
-    for name <- names,
-        Path.extname(name) == ".jsonl",
-        Id.valid?(Path.basename(name, ".jsonl")),
-        do: Path.join(folder, name)
-  end
-
-  defp read_file(path, ledger, cwd) do
-    file = %{id: Path.basename(path, ".jsonl"), header: :pending, calls: %{}}
-    acc = %{ledger: ledger, file: file, cwd: cwd}
-
-    case Lines.fold(path, acc, &fold/2) do
-      {:ok, acc} -> finish(acc)
-      {:error, _reason} -> %{ledger | skipped_files: ledger.skipped_files + 1}
-    end
-  end
-
-  defp finish(%{file: %{header: header}} = acc) when is_map(header),
-    do: %{acc.ledger | files: acc.ledger.files + 1}
-
-  defp finish(%{file: %{header: :mismatch}} = acc), do: acc.ledger
-  defp finish(acc), do: %{acc.ledger | skipped_files: acc.ledger.skipped_files + 1}
-
-  # The first decodable entry decides the file. A torn line before it is a
-  # skip, as a resume treats it.
-  defp fold({:entry, entry}, %{file: %{header: :pending}} = acc) do
-    case header(entry) do
-      {:ok, header} -> start_file(acc, header)
-      :error -> %{acc | file: %{acc.file | header: :invalid}}
-    end
-  end
-
-  defp fold({:entry, _entry}, %{file: %{header: header}} = acc)
-       when header in [:invalid, :mismatch],
-       do: acc
-
-  defp fold({:entry, entry}, %{file: %{header: header}} = acc) when is_map(header) do
-    case timestamp(entry) do
-      {:ok, dt} -> fold_entry(entry, dt, acc)
+  defp fold_row(%{type: type, timestamp: ts, payload: payload}, acc) do
+    case parse_timestamp(ts) do
+      {:ok, dt} -> fold_entry(type, payload, dt, acc)
       :error -> bump(acc, :skipped_entries)
     end
   end
 
-  defp fold({:skip, _kind}, %{file: %{header: header}} = acc)
-       when header in [:invalid, :mismatch],
-       do: acc
-
-  defp fold({:skip, :torn}, acc), do: bump(acc, :torn)
-  defp fold({:skip, :too_large}, acc), do: bump(acc, :too_large)
-
-  defp start_file(acc, header) do
-    if match_cwd?(acc.cwd, header["cwd"]) do
-      session = %{cwd: header["cwd"], prompt: nil, totals: %Totals{}, parent: parent(header)}
-
-      acc = put_in(acc.ledger.sessions[acc.file.id], session)
-      %{acc | file: %{acc.file | header: header}}
-    else
-      %{acc | file: %{acc.file | header: :mismatch}}
-    end
-  end
-
-  defp header(%{"type" => "session", "cwd" => cwd} = entry) when is_binary(cwd), do: {:ok, entry}
-  defp header(_entry), do: :error
-
-  defp parent(%{"parent" => %{"session_id" => id}}) when is_binary(id), do: id
-  defp parent(_header), do: nil
-
   defp match_cwd?(nil, _cwd), do: true
 
-  defp match_cwd?(cwd, header_cwd) when is_binary(header_cwd),
-    do: Path.expand(header_cwd) == cwd
+  defp match_cwd?(cwd, session_cwd) when is_binary(session_cwd),
+    do: Path.expand(session_cwd) == cwd
 
-  defp timestamp(%{"ts" => ts}) when is_binary(ts) do
+  defp parse_timestamp(ts) when is_binary(ts) do
     case DateTime.from_iso8601(ts) do
       {:ok, dt, _offset} -> {:ok, dt}
       {:error, _reason} -> :error
     end
   end
 
-  defp timestamp(_entry), do: :error
+  defp parse_timestamp(_ts), do: :error
 
   defp bump(acc, field), do: %{acc | ledger: Map.update!(acc.ledger, field, &(&1 + 1))}
 
@@ -288,15 +210,14 @@ defmodule Helyx.Ledger do
     DateTime.compare(dt, since) != :lt and DateTime.compare(dt, until) == :lt
   end
 
-  defp fold_entry(%{"type" => "message"} = entry, dt, acc) do
+  defp fold_entry("message", entry, dt, acc) do
     case decode(entry) do
       :skip -> bump(acc, :skipped_entries)
       %Message{} = message -> fold_message(message, dt, acc)
     end
   end
 
-  # The hook answer is a count of the window; a bad hook entry is a skip.
-  defp fold_entry(%{"type" => "hook"} = entry, dt, acc) do
+  defp fold_entry("hook", entry, dt, acc) do
     if HookEntry.valid?(entry) do
       if in_window?(dt, acc.ledger), do: add_hook(acc, entry) |> add_deny(entry), else: acc
     else
@@ -304,11 +225,11 @@ defmodule Helyx.Ledger do
     end
   end
 
-  defp fold_entry(%{"type" => "compaction"}, dt, acc) do
+  defp fold_entry("compaction", _entry, dt, acc) do
     if in_window?(dt, acc.ledger), do: bump(acc, :compactions), else: acc
   end
 
-  defp fold_entry(_entry, _dt, acc), do: acc
+  defp fold_entry(_type, _entry, _dt, acc), do: acc
 
   defp decode(entry) do
     Codec.decode(entry)
@@ -334,10 +255,10 @@ defmodule Helyx.Ledger do
   end
 
   defp add_prompt(acc, message) do
-    case acc.ledger.sessions[acc.file.id] do
+    case acc.ledger.sessions[acc.session_id] do
       %{prompt: nil} ->
         prompt = message |> Message.text() |> String.slice(0, 60)
-        put_in(acc.ledger.sessions[acc.file.id].prompt, prompt)
+        put_in(acc.ledger.sessions[acc.session_id].prompt, prompt)
 
       _session ->
         acc
@@ -350,18 +271,18 @@ defmodule Helyx.Ledger do
     ts = DateTime.to_unix(dt, :millisecond)
 
     calls =
-      Enum.reduce(content, acc.file.calls, fn
+      Enum.reduce(content, acc.calls, fn
         %Message.ToolCall{id: id, name: name}, calls -> Map.put(calls, id, {name, ts})
         _block, calls -> calls
       end)
 
-    %{acc | file: %{acc.file | calls: calls}}
+    %{acc | calls: calls}
   end
 
   defp add_assistant(acc, message, dt) do
     model = message.model || "unknown"
-    project = acc.file.header["cwd"]
-    id = acc.file.id
+    project = acc.cwd
+    id = acc.session_id
 
     ledger = %{acc.ledger | totals: Totals.add(acc.ledger.totals, message)}
     ledger = add_count(ledger, :by_day, day(dt), message)
@@ -445,7 +366,7 @@ defmodule Helyx.Ledger do
 
   # A negative wall time is a clock step, not a duration.
   defp wall_ms(acc, %Message{tool_call_id: id}, dt) do
-    case Map.fetch(acc.file.calls, id) do
+    case Map.fetch(acc.calls, id) do
       {:ok, {_name, call_ms}} ->
         ms = DateTime.to_unix(dt, :millisecond) - call_ms
         if ms >= 0, do: ms

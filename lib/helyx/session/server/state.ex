@@ -109,7 +109,7 @@ defmodule Helyx.Session.Server.State do
           background_dir: Path.t() | nil,
           save:
             :never
-            | {:saving, Helyx.Session.File.t()}
+            | {:saving, Helyx.Store.t()}
             | {:stopped, non_neg_integer()},
           plugins: %{
             model_context: module() | nil,

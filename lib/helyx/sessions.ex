@@ -20,7 +20,6 @@ defmodule Helyx.Sessions do
   """
 
   alias Helyx.Session
-  alias Helyx.Session.File.Scan
   alias Helyx.Session.{Id, Input}
 
   # The timeout of each call of `Helyx.Session` but `abort/1`.
@@ -50,6 +49,24 @@ defmodule Helyx.Sessions do
             model: String.t(),
             status: :idle | :running,
             parent: parent()
+          }
+  end
+
+  defmodule Summary do
+    @moduledoc """
+    One saved session of `Helyx.Sessions.list_saved/2`. `mtime` is the POSIX
+    time (in seconds) of the last update, 0 or more. `prompt` is the text of
+    the first user message, or `""`.
+    """
+    @enforce_keys [:id, :cwd, :model, :mtime, :prompt]
+    defstruct @enforce_keys
+
+    @type t :: %__MODULE__{
+            id: String.t(),
+            cwd: String.t(),
+            model: String.t(),
+            mtime: non_neg_integer(),
+            prompt: String.t()
           }
   end
 
@@ -186,36 +203,23 @@ defmodule Helyx.Sessions do
   defdelegate max_feed_queue, to: Helyx.Session.Server.Feed, as: :max_queue
 
   @doc """
-  One page of the saved sessions of the `:sessions_dir` of `core`, newest
-  first by the modification time of the file, then by id. `:cwd` is a
-  folder, or absent for every folder. `:limit` is from 1 to #{@max_page},
-  default #{@default_page}. `:after` is the `next` of the page before: the
-  page holds the sessions after it in this order, so a session saved
-  between two pages moves no item. `next` is nil on the last page. The
-  items and their bounds are those of `Helyx.Session.File.Scan.list/2`.
+  One page of the saved sessions of `core`, newest first by update time, then
+  by id. `:cwd` is a folder, or absent for every folder. `:limit` is from 1 to
+  #{@max_page}, default #{@default_page}. `:after` is the `next` of the page
+  before: the page holds the sessions after it in this order, so a session saved
+  between two pages moves no item. `next` is nil on the last page.
   """
   @spec list_saved(Helyx.Core.name(), keyword()) ::
-          {:ok, [Scan.Summary.t()], String.t() | nil}
+          {:ok, [Summary.t()], String.t() | nil}
           | {:error, :invalid_cwd | :invalid_limit | :invalid_cursor}
   def list_saved(core, opts) do
     with {:ok, scope} <- scope(opts),
          {:ok, limit} <- limit(Keyword.get(opts, :limit, @default_page)),
          {:ok, cursor} <- cursor(Keyword.fetch(opts, :after)) do
-      {page, rest} =
-        core
-        |> saved(scope)
-        |> Enum.sort_by(&key/1, :desc)
-        |> Enum.drop_while(&(cursor && key(&1) >= cursor))
-        |> Enum.split(limit)
-
-      {:ok, page, if(rest != [], do: next(List.last(page)))}
-    end
-  end
-
-  defp saved(core, scope) do
-    case Helyx.Core.config(core, :sessions_dir) do
-      nil -> []
-      dir -> Scan.list(dir, scope)
+      case Helyx.Core.config(core, :sessions_dir) do
+        nil -> {:ok, [], nil}
+        _dir -> Helyx.Store.list_saved(Helyx.Core.store(core), scope, limit, cursor)
+      end
     end
   end
 
@@ -228,10 +232,6 @@ defmodule Helyx.Sessions do
 
   defp limit(limit) when is_integer(limit) and limit in 1..@max_page, do: {:ok, limit}
   defp limit(_limit), do: {:error, :invalid_limit}
-
-  defp key(%Scan.Summary{mtime: mtime, id: id}), do: {mtime, id}
-
-  defp next(summary), do: "#{summary.mtime}:#{summary.id}"
 
   defp cursor(:error), do: {:ok, nil}
 
@@ -274,12 +274,12 @@ defmodule Helyx.Sessions do
   @doc """
   Resumes a session as `Helyx.Session.resume/2` does, from the
   `:sessions_dir` of `core`: the session `:id`, in the folder that its
-  header names when `opts` names no `:cwd`, or the newest session of
+  stored row names when `opts` names no `:cwd`, or the newest session of
   `:cwd`. A Core with no `:sessions_dir` gives `{:error, :not_found}`. The
   result tells whether a process ran already (`:attached`) or this call
-  started it (`:started`). The errors of the find of an id are those of
-  `Helyx.Session.File.Scan.find/2`, and `:invalid_cwd` for a header folder
-  that a start would reject. They come after the tool checks.
+  started it (`:started`). The errors of the lookup are those of
+  `Helyx.Store.pick/3`, and `:invalid_cwd` for a stored folder that a start
+  would reject. They come after the tool checks.
   """
   @spec resume(Helyx.Core.name(), keyword()) ::
           {:ok, Session.t(), :started | :attached} | {:error, term()}

@@ -599,11 +599,13 @@ defmodule Helyx.Transport.WebSocketTest do
 
   @tag :tmp_dir
   test "a saved session from before 1970 is listed with mtime 0", %{tmp_dir: dir} = context do
-    %{port: port} = serve(context, [], sessions_dir: dir)
+    %{core: core, port: port} = serve(context, [], sessions_dir: dir)
     id = Helyx.Session.Id.new()
-    {:ok, file} = Helyx.Session.File.create(dir, id, "/repo", "fake/echo")
-    Helyx.Test.SessionFile.append_message(file, Helyx.Message.user("old"))
-    File.touch!(file.path, -86_400)
+
+    {:ok, handle} =
+      Helyx.Test.SessionFile.create(core, id, "/repo", "fake/echo", nil, now: -86_400)
+
+    Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user("old"), now: -86_400)
 
     assert %{"ok" => true, "result" => %{"items" => [%{"id" => ^id, "mtime" => 0}]}} =
              Client.request(Client.open(port), "1", "sessions.saved", %{})

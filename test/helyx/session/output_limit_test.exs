@@ -71,7 +71,7 @@ defmodule Helyx.Session.OutputLimitTest do
              inspect(bad)
     end
 
-    assert File.ls!(dir) -- ["core.lock"] == []
+    assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
   end
 
   test "a provider that cannot apply the limit starts nothing", %{core: core, tmp_dir: dir} do
@@ -82,7 +82,7 @@ defmodule Helyx.Session.OutputLimitTest do
     assert start(core, dir, "conn/echo", max_output_tokens: 7) ==
              {:error, {:max_output_tokens_unsupported, "conn"}}
 
-    assert File.ls!(dir) -- ["core.lock"] == []
+    assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
 
     # Without the limit both start.
     assert {:ok, _} = start(core, dir, "other/x", [])

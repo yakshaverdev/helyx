@@ -30,6 +30,7 @@ defmodule Helyx.MixProject do
 
   defp deps do
     [
+      {:exqlite, "~> 0.42"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:stream_data, "~> 1.2", only: :test}

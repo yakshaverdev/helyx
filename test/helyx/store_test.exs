@@ -1,0 +1,267 @@
+defmodule Helyx.StoreTest do
+  use ExUnit.Case, async: true
+
+  alias Exqlite.Sqlite3
+  alias Helyx.{Message, Store, Summary}
+  alias Helyx.Session.Id
+  alias Helyx.Sessions.Summary, as: SessionSummary
+  alias Helyx.Test.SessionFile
+
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    store = start_supervised!({Store, dir: dir})
+    %{store: store, dir: dir}
+  end
+
+  describe "WAL setup and schema version" do
+    test "opens helyx.db in WAL mode with schema version 1", %{dir: dir} do
+      assert File.regular?(Store.db_path(dir))
+
+      {:ok, {:ok, mode, version}} =
+        Store.with_db(dir, fn db ->
+          {:ok, stmt1} = Sqlite3.prepare(db, "PRAGMA journal_mode")
+          {:ok, [[mode]]} = Sqlite3.fetch_all(db, stmt1)
+          :ok = Sqlite3.release(db, stmt1)
+
+          {:ok, stmt2} = Sqlite3.prepare(db, "PRAGMA user_version")
+          {:ok, [[version]]} = Sqlite3.fetch_all(db, stmt2)
+          :ok = Sqlite3.release(db, stmt2)
+
+          {:ok, mode, version}
+        end)
+
+      assert mode == "wal"
+      assert version == 1
+    end
+
+    test "rejects a database with an unknown schema version", %{tmp_dir: tmp} do
+      other = Path.join(tmp, "future")
+      File.mkdir_p!(other)
+      {:ok, db} = Sqlite3.open(Store.db_path(other))
+      :ok = Sqlite3.execute(db, "PRAGMA user_version = 99;")
+      :ok = Sqlite3.close(db)
+
+      Process.flag(:trap_exit, true)
+      assert {:error, {:unknown_version, 99}} = Store.start_link(dir: other)
+    end
+  end
+
+  describe "create_session and uniqueness" do
+    test "creates a session and rejects duplicate ids with eexist", %{store: store} do
+      id = Id.new()
+      assert {:ok, %Store{session_id: ^id}} = Store.create_session(store, id, "/repo", "test/ok")
+
+      assert {:error, {:create_failed, :eexist}} =
+               Store.create_session(store, id, "/other", "test/ok")
+
+      assert {:ok, %{id: ^id, cwd: "/repo", model: "test/ok", parent: nil}} =
+               Store.find(store, id)
+    end
+
+    test "persists parent links for child sessions", %{store: store} do
+      parent = %{session_id: Id.new(), call_id: "call_1"}
+      child_id = Id.child(parent.session_id, parent.call_id)
+
+      assert {:ok, _} = Store.create_session(store, child_id, "/repo", "test/ok", parent)
+      assert {:ok, %{parent: ^parent}} = Store.find(store, child_id)
+    end
+  end
+
+  describe "entries and load_session" do
+    test "round-trips messages, model changes, tools, resume ids, compaction, and summary", %{
+      store: store
+    } do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/v1")
+
+      u1 = %{Message.user("hello") | id: Id.new(), origin: %{kind: :user, id: nil}}
+      call = %Message.ToolCall{id: "c1", name: "bash", arguments: %{"cmd" => "ls"}}
+
+      a1 = %Message{
+        id: Id.new(),
+        role: :assistant,
+        model: "test/v1",
+        stop_reason: :tool_use,
+        content: [%Message.Thinking{thinking: "hmm"}, %Message.Text{text: "running"}, call],
+        usage: %Helyx.Usage{input: 10, output: 5}
+      }
+
+      tr = %{Message.tool_result(call, {:ok, "done"}) | id: Id.new()}
+
+      u2 = %{Message.user("next") | id: Id.new(), origin: %{kind: :user, id: nil}}
+
+      {:ok, handle} = Store.append_message(handle, u1)
+      {:ok, handle} = Store.append_system_prompt(handle, "sys v1")
+      {:ok, handle} = Store.append_system_prompt(handle, "sys v1")
+      {:ok, handle} = Store.append_message(handle, a1)
+      {:ok, handle} = Store.append_message(handle, tr)
+      {:ok, handle} = Store.append_model_change(handle, "test/v2")
+      {:ok, handle} = Store.append_tools_change(handle, ["bash", "read"])
+      {:ok, handle} = Store.append_resume_id(handle, "claude-code", "res_1")
+      {:ok, handle} = Store.append_compaction(handle, "claude-code", :auto, 500, 120, tr.id)
+      {:ok, handle} = Store.append_message(handle, u2)
+
+      summary = %Summary{text: "recap", first_kept_id: u2.id, tokens_before: 800}
+      {:ok, _handle} = Store.append_summary(handle, summary, u2.id)
+
+      # Deduplicated identical system prompt wrote only one entry.
+      {:ok, entries} = Store.list_entries(store, session_id: id)
+      assert Enum.count(entries, &(&1.type == "system_prompt")) == 1
+
+      assert {:ok, resumed} = Store.load_session(store, id, "/repo")
+      assert resumed.id == id
+      assert resumed.cwd == "/repo"
+      assert resumed.model == "test/v2"
+      assert Enum.map(resumed.messages, & &1.id) == [u1.id, a1.id, tr.id, u2.id]
+      assert resumed.activated == ["bash", "read"]
+      assert resumed.resume_ids == %{"claude-code" => {"res_1", 1, 1}}
+      assert resumed.summary == summary
+      assert resumed.compacted == {u2.id, nil}
+
+      # Mismatched cwd returns :not_found.
+      assert {:error, :not_found} = Store.load_session(store, id, "/other")
+      assert {:error, :invalid_id} = Store.load_session(store, "../bad")
+    end
+
+    test "rejects duplicate message ids and unknown entry types on load", %{store: store} do
+      id = Id.new()
+      {:ok, _} = Store.create_session(store, id, "/repo", "test/ok")
+      msg_id = Id.new()
+      m = %{Message.user("dup") | id: msg_id, origin: %{kind: :user, id: nil}}
+      payload = Helyx.Store.Codec.encode(m)
+      :ok = Store.append_entry(store, id, "message", payload)
+      :ok = Store.append_entry(store, id, "message", payload)
+
+      assert {:error, {:invalid_entry, reason}} = Store.load_session(store, id)
+      assert reason =~ "repeats the id"
+
+      id2 = Id.new()
+      {:ok, _} = Store.create_session(store, id2, "/repo", "test/ok")
+      :ok = Store.append_entry(store, id2, "bogus", %{"type" => "bogus"})
+      assert {:error, {:invalid_entry, reason2}} = Store.load_session(store, id2)
+      assert reason2 =~ "never produces"
+    end
+  end
+
+  describe "pick and list_saved" do
+    test "skips empty and child sessions, paginates stably by (updated_at, id)", %{store: store} do
+      # Empty session (no messages) — excluded from list_saved and pick.
+      empty = Id.new()
+      {:ok, _} = Store.create_session(store, empty, "/repo", "test/ok", nil, now: 9_999)
+
+      # Child session with messages — excluded from list_saved and pick.
+      child = Id.child(empty, "c1")
+      parent = %{session_id: empty, call_id: "c1"}
+      {:ok, ch} = Store.create_session(store, child, "/repo", "test/ok", parent, now: 9_999)
+
+      SessionFile.append_message(ch, Message.user("child prompt"), now: 9_999)
+
+      # Real top-level sessions.
+      s1 = Id.new()
+      {:ok, h1} = Store.create_session(store, s1, "/repo", "test/a", nil, now: 1_000)
+      SessionFile.append_message(h1, Message.user("first"), now: 1_000)
+
+      s2 = Id.new()
+      {:ok, h2} = Store.create_session(store, s2, "/other", "test/b", nil, now: 2_000)
+      SessionFile.append_message(h2, Message.user("second"), now: 2_000)
+
+      s3 = Id.new()
+      {:ok, h3} = Store.create_session(store, s3, "/repo", "test/c", nil, now: 3_000)
+      SessionFile.append_message(h3, Message.user("third"), now: 3_000)
+      {:ok, _} = Store.append_model_change(h3, "test/c2")
+
+      assert {:ok, ^s3, "/repo"} = Store.pick(store, "/repo")
+      assert {:ok, ^child, "/repo"} = Store.pick(store, nil, id: child)
+
+      assert {:ok,
+              [
+                %SessionSummary{id: ^s3, model: "test/c2", prompt: "third"},
+                %SessionSummary{id: ^s2}
+              ], next} =
+               Store.list_saved(store, :all, 2)
+
+      assert is_binary(next)
+      [mtime_str, cursor_id] = String.split(next, ":")
+      cursor = {String.to_integer(mtime_str), cursor_id}
+
+      assert {:ok, [%SessionSummary{id: ^s1, prompt: "first"}], nil} =
+               Store.list_saved(store, :all, 2, cursor)
+
+      assert {:ok, [%{id: ^s3}, %{id: ^s1}], nil} = Store.list_saved(store, "/repo", 10)
+    end
+  end
+
+  describe "export_jsonl and export_markdown" do
+    test "exports a session to valid JSONL and Markdown", %{store: store} do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+      handle = SessionFile.append_message(handle, Message.user("hello world"))
+
+      assistant = %Message{
+        id: Id.new(),
+        role: :assistant,
+        model: "test/ok",
+        stop_reason: :end_turn,
+        content: [%Message.Text{text: "hi there"}]
+      }
+
+      {:ok, _} = Store.append_message(handle, assistant)
+
+      assert {:ok, jsonl} = Store.export_jsonl(store, id)
+      lines = jsonl |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+
+      assert [
+               %{
+                 "type" => "session",
+                 "version" => 1,
+                 "id" => ^id,
+                 "cwd" => "/repo",
+                 "model" => "test/ok"
+               },
+               %{"type" => "message", "role" => "user"},
+               %{"type" => "message", "role" => "assistant"}
+             ] = lines
+
+      assert {:ok, md} = Store.export_markdown(store, id)
+      assert md =~ "# Session #{id}"
+      assert md =~ "## User"
+      assert md =~ "hello world"
+      assert md =~ "## Assistant"
+      assert md =~ "hi there"
+
+      assert {:error, :not_found} = Store.export_jsonl(store, Id.new())
+      assert {:error, :not_found} = Store.export_markdown(store, Id.new())
+    end
+  end
+
+  describe "concurrent WAL reads" do
+    test "with_db reads concurrently while store writes", %{store: store, dir: dir} do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+      SessionFile.append_message(handle, Message.user("seed"))
+
+      writer =
+        Task.async(fn ->
+          Enum.each(1..20, fn i ->
+            SessionFile.append_message(handle, Message.user("msg #{i}"))
+          end)
+        end)
+
+      readers =
+        for _ <- 1..4 do
+          Task.async(fn ->
+            Enum.each(1..10, fn _ ->
+              assert {:ok, {:ok, sessions}} = Store.with_db(dir, &Store.list_sessions/1)
+              assert Enum.any?(sessions, &(&1.id == id))
+            end)
+          end)
+        end
+
+      Task.await_many([writer | readers], 10_000)
+
+      {:ok, entries} = Store.list_entries(store, session_id: id)
+      assert length(entries) == 21
+    end
+  end
+end

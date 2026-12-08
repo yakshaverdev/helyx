@@ -37,14 +37,13 @@ defmodule Helyx.ModelContext.DefaultIntegrationTest do
     :ok = Session.prompt(session, "hello")
 
     text = Helyx.Message.text(List.last(messages(collect_until(:turn_end))))
-    session_dir = Helyx.Session.File.Scan.project_dir(sessions, dir)
     assert text =~ "Working directory: #{Path.expand(dir)}\n"
     assert text =~ "Model: fake/system\n"
     assert text =~ "Session id: #{session.id}\n"
-    assert text =~ "Session directory: #{session_dir}\n"
+    assert text =~ "Session directory: #{sessions}\n"
 
     # A write failure turns persistence off: the session is not saved.
-    File.rm_rf!(Path.join(dir, "sessions"))
+    :ok = Helyx.Store.execute(Helyx.Core.store(core), "PRAGMA query_only = ON")
     :ok = Session.prompt(session, "again")
     collect_until(:turn_end)
     :ok = Session.prompt(session, "and again")

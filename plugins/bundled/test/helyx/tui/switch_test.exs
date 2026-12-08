@@ -27,7 +27,7 @@ defmodule Helyx.TUI.SwitchTest do
   alias ExRatatui.Widgets.Paragraph
   alias Helyx.{Event, Message, Session}
   alias Helyx.Provider.Fake
-  alias Helyx.Session.File.Scan
+  alias Helyx.Store
   alias Helyx.TUI
   alias Helyx.TUI.{Command, Composer, Link, SessionList, Switch, ViewModel}
 
@@ -159,7 +159,7 @@ defmodule Helyx.TUI.SwitchTest do
   end
 
   test "/new detaches from the session and starts one in the folder with the current model",
-       %{core: core, dir: dir, sessions: sessions, opts: opts} do
+       %{core: core, dir: dir, opts: opts} do
     {:ok, old} = start(core, opts)
     old_pid = Session.pid(old)
     state = mount!(old, opts)
@@ -187,7 +187,7 @@ defmodule Helyx.TUI.SwitchTest do
     assert state.session.id != old.id
     assert state.vm.model == "fake/other"
     assert ViewModel.cells(state.vm) == [{:infos, ["new session"]}]
-    assert File.exists?(Helyx.Session.File.path(sessions, dir, state.session.id))
+    assert {:ok, _} = Store.find(Helyx.Core.store(core), state.session.id)
 
     # An event of the sub that the switch left, still in the mailbox, goes.
     event = %Event{
@@ -340,15 +340,17 @@ defmodule Helyx.TUI.SwitchTest do
   end
 
   test "/resume lists the other sessions, and Enter resumes the selected one",
-       %{core: core, dir: dir, sessions: sessions, opts: opts} do
+       %{core: core, dir: dir, opts: opts} do
     first = saved(core, opts, "first prompt")
     second = saved(core, opts, "second prompt")
     {:ok, current} = start(core, opts)
     current_pid = Session.pid(current)
     state = current |> mount!(opts) |> command("/resume") |> listed()
 
+    {:ok, saved_items, _} = Store.list_saved(Helyx.Core.store(core), dir, 256)
+
     expected =
-      for s <- Scan.list(sessions, dir), s.id != current.id do
+      for s <- saved_items, s.id != current.id do
         {s.id, SessionList.line(s, false)}
       end
 
@@ -423,12 +425,18 @@ defmodule Helyx.TUI.SwitchTest do
   end
 
   test "a failed resume shows the error and stays on the current session",
-       %{core: core, sessions: sessions, opts: opts} do
+       %{core: core, opts: opts} do
     # The saved session names a provider that its Core does not have, so a
     # resume of it fails (#657).
     broken = saved(core, opts, "still open")
-    [path] = Path.wildcard(Path.join([sessions, "**", broken.id <> ".jsonl"]))
-    File.write!(path, String.replace(File.read!(path), ~s("fake/echo"), ~s("gone/echo")))
+
+    :ok =
+      Store.execute(
+        Helyx.Core.store(core),
+        "UPDATE sessions SET model = 'gone/echo' WHERE id = ?1",
+        [broken.id]
+      )
+
     {:ok, current} = start(core, opts)
     state = current |> mount!(opts) |> command("/resume") |> listed()
     link = state.session

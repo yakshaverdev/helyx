@@ -133,12 +133,12 @@ defmodule Helyx.Session.BeforeSettleTest do
 
   defp idle(session), do: wait_until(fn -> status(session) == :idle end)
 
-  # The `hook` entries of the session files in `dir`.
+  # The `hook` entries of the session store in `dir`.
   defp hook_entries(dir) do
-    for path <- Path.wildcard(Path.join([dir, "*", "*.jsonl"])),
-        line <- String.split(File.read!(path), "\n", trim: true),
-        %{"type" => "hook"} = entry <- [JSON.decode!(line)],
-        do: Map.drop(entry, ["id", "parent_id", "ts"])
+    case Helyx.Store.with_db(dir, &Helyx.Store.list_entries/1) do
+      {:ok, {:ok, rows}} -> for %{type: "hook", payload: entry} <- rows, do: entry
+      _ -> []
+    end
   end
 
   defp notices(events), do: for(%{text: text} <- of_type(events, :notice), do: text)

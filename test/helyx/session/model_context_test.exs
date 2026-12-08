@@ -87,7 +87,7 @@ defmodule Helyx.Session.ModelContextTest do
       assert start(core, dir, model_context: bad) == {:error, :invalid_model_context}
     end
 
-    assert File.ls!(dir) -- ["core.lock"] == []
+    assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
     assert Helyx.Sessions.list_live(core) == []
   end
 

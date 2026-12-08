@@ -71,11 +71,10 @@ defmodule Helyx.Session.HooksTest do
   end
 
   defp hook_entries(dir) do
-    [path] = Path.wildcard(Path.join([dir, "*", "*.jsonl"]))
-
-    for line <- String.split(File.read!(path), "\n", trim: true),
-        %{"type" => "hook"} = entry <- [JSON.decode!(line)],
-        do: Map.drop(entry, ["id", "parent_id", "ts"])
+    case Helyx.Store.with_db(dir, &Helyx.Store.list_entries/1) do
+      {:ok, {:ok, rows}} -> for %{type: "hook", payload: entry} <- rows, do: entry
+      _ -> []
+    end
   end
 
   describe "before_tool" do
@@ -234,13 +233,8 @@ defmodule Helyx.Session.HooksTest do
       transcript = snapshot(session).messages
       stop_session(session, &GenServer.stop/1)
 
-      [path] = Path.wildcard(Path.join([dir, "*", "*.jsonl"]))
-
-      last =
-        path |> File.read!() |> String.split("\n", trim: true) |> List.last() |> JSON.decode!()
-
-      bad = %{"type" => "hook", "id" => "badhookentry", "parent_id" => last["id"], "point" => 1}
-      File.write!(path, JSON.encode!(bad) <> "\n", [:append])
+      bad = %{"type" => "hook", "point" => 1}
+      :ok = Helyx.Store.append_entry(Helyx.Core.store(core), session.id, "hook", bad)
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
@@ -251,7 +245,7 @@ defmodule Helyx.Session.HooksTest do
 
       assert_received {:messages, messages}
       assert Enum.map(messages, & &1.id) == Enum.map(transcript, & &1.id)
-      assert log =~ "a hook entry of the session file is not valid"
+      assert log =~ "a hook entry of the session store is not valid"
     end
   end
 

@@ -1566,9 +1566,7 @@ defmodule Helyx.Test.PromptContext do
   end
 
   defp break(opts) do
-    path = Path.join(opts[:session_dir], opts[:session_id] <> ".jsonl")
-    File.rename!(path, path <> ".old")
-    File.mkdir!(path)
+    :ok = Helyx.Store.execute(Helyx.Core.store(opts[:core]), "PRAGMA query_only = ON")
   end
 
   defp system("prompt:" <> text), do: text

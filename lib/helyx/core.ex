@@ -47,14 +47,10 @@ defmodule Helyx.Core do
   Several Core instances can run in one node under different names. Sessions
   and their subscribers are scoped to the Core that started them.
 
-  With `:sessions_dir`, Core makes the folder and takes the lock of the data
-  folder at its start (`docs/features/session-lock.md`). A second Core on the
-  folder gives `{:error, {:data_folder_locked, dir}}`; other errors are
-  `{:error, {:lock_failed, text}}` and `{:error, {:create_failed, reason}}`.
-  A failed start reaches a caller that does not trap exits as an exit signal,
-  so a caller that wants `{:error, {:data_folder_locked, dir}}` must trap
-  exits or start Core under a supervisor. If the lock ends while Core runs,
-  Core stops. Perl is required when `:sessions_dir` is given.
+  With `:sessions_dir`, Core creates the folder and supervises a `Helyx.Store`
+  backed by `<sessions_dir>/helyx.db` in SQLite WAL mode. Start failures of
+  the store (such as `{:error, {:create_failed, reason}}` or
+  `{:error, {:unknown_version, v}}`) are returned from `start_link/1`.
   """
 
   use Supervisor
@@ -104,7 +100,7 @@ defmodule Helyx.Core do
       ]
 
       case Supervisor.start_link(__MODULE__, {name, plugins, meta}, name: name) do
-        {:error, {:shutdown, {:failed_to_start_child, Helyx.Core.FolderLock, reason}}} ->
+        {:error, {:shutdown, {:failed_to_start_child, Helyx.Store, reason}}} ->
           {:error, reason}
 
         result ->
@@ -160,24 +156,15 @@ defmodule Helyx.Core do
         plugin.child_spec(core: name)
       end
 
-    # The lock is first, so it is taken before any session and released after
-    # all of them; its end stops Core (docs/features/session-lock.md).
-    lock =
+    # The store starts first and stops last, after every session has finished.
+    store_child =
       case Keyword.fetch!(meta, :sessions_dir) do
-        nil ->
-          []
-
-        dir ->
-          [
-            Supervisor.child_spec({Helyx.Core.FolderLock, {dir, name}},
-              restart: :temporary,
-              significant: true
-            )
-          ]
+        nil -> []
+        dir -> [{Helyx.Store, name: store(name), dir: dir}]
       end
 
     children =
-      lock ++
+      store_child ++
         [
           # The child spec holds the plugin table, the provider ids, the recall
           # limit, and the server configuration, so a restart keeps them.
@@ -199,7 +186,7 @@ defmodule Helyx.Core do
            name: session_supervisor(name), strategy: :one_for_one, max_children: @max_sessions}
         ] ++ plugin_children
 
-    Supervisor.init(children, strategy: :one_for_one, auto_shutdown: :any_significant)
+    Supervisor.init(children, strategy: :one_for_one)
   end
 
   @doc "Returns the plugins registered for an interface, in registration order."
@@ -245,6 +232,10 @@ defmodule Helyx.Core do
       :error -> raise ArgumentError, "the Core #{inspect(name)} holds no #{key}"
     end
   end
+
+  @doc "The registered name of the `Helyx.Store` process of `name`."
+  @spec store(name()) :: atom()
+  def store(name), do: Module.concat(name, Store)
 
   @doc false
   def max_sessions, do: @max_sessions
