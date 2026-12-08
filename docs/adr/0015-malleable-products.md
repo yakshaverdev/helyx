@@ -9,7 +9,7 @@ User story: a developer runs `helyx new alyxa --platforms macos,ios --plugins ..
 - A product is independent software built on Helyx that selects plugins and owns its domain code (`CONTEXT.md`, "Product"). Today the products live in the Helyx repo, under `apps/<name>/`, one Mix project each (`AGENTS.md`, "Repository layout").
 - `Helyx.Hub` is a bundled module that a product starts beside the transport, and it owns identity, records, routing, wake-ups, and, later, executor assignment (ADR 0010).
 - A tool can return UI blocks of a typed vocabulary, which a client renders natively with no client build for a new mode (ADR 0011).
-- Remote hands run the tools and the provider process of a session on a runner, such as a laptop, over the wire (ADR 0012). Nothing built yet assigns a session to a runner (#928).
+- Cross-machine execution follows [ADR 0016](0016-simplification-reset.md) (§2), which superseded ADR 0012 remote hands: paired companion devices expose remote tools over the wire via Device Nodes (`node.invoke`), and remote workspaces run Linked Helyx Servers co-located with their repos and toolchains.
 - The client kit is a shared Rust core, `helyx-client-core` (`clients/rust/core`), and a GPUI desktop app, `helyx-desktop` (`clients/rust/app`); the mobile apps were left for later (#860, `docs/features/client-kit.md`). #860 replaced the shared client core in KMP that the roadmap #853 planned (2026-11-06).
 - The approval gate, `Helyx.Hook.Approval`, allows, denies, or asks the user about a tool call by a rule on its tool name and provider (#882, `docs/features/approval-gate.md`). Its question goes to a client through `Helyx.Hook.ask/1`, and a client answers with the `answer` operation of the wire; no bundled tool answers an ask.
 - The coordinator plugins let a session start and drive child sessions (#859, `docs/features/coordinator.md`).
@@ -61,9 +61,9 @@ Reason: GPUI keeps one desktop codebase for macOS, Linux, and Windows. SwiftUI i
 ### 7. The build flow
 
 - The Helyx server runs on a Linux VPS. The VPS holds the product repo, which is the source of truth, and the agent session.
-- For a native change, the main agent commits, and the coordinator (#859) starts a child session whose hands are the owner's Mac: remote hands (ADR 0012, #927) on a runner that Hub assigns (#928).
-- The Mac session builds the commit (#929). For iOS it signs an ad hoc `.ipa` and uploads it to the VPS. The VPS serves it over HTTPS for an `itms-services` over-the-air install, which an **Install** button in the app starts (#930). For macOS it builds and restarts the desktop app.
-- When no Mac runner is connected, the build fails at once with a clear message ("Mac offline"). The agent starts the build again when the Mac connects. There is no queue.
+- For a native change, the main agent commits and invokes build tools on the owner's Mac via [ADR 0016](0016-simplification-reset.md) (§2): either as a paired Device Node exposing remote build tools over `node.invoke`, or by forwarding a build session to a Linked Helyx Server running on the Mac.
+- The Mac builds the commit (#929). For iOS it signs an ad hoc `.ipa` and uploads it to the VPS. The VPS serves it over HTTPS for an `itms-services` over-the-air install, which an **Install** button in the app starts (#930). For macOS it builds and restarts the desktop app.
+- When no Mac Device Node or Linked Helyx Server is connected, the build fails at once with a clear message ("Mac offline"). The agent starts the build again when the Mac connects. There is no queue.
 
 Reason: only a Mac builds and signs an iOS app, and a laptop is not always on. The session and the repo stay on the VPS, so a closed laptop stops only a build, not the agent. A build that fails at once tells the agent and the developer the state; a queue would hold work for a machine that may not come back.
 
@@ -86,7 +86,7 @@ Reason: the developer reaches the agent only through the app and the server, and
 Templates, platforms, builds, the product repo, eject, safe mode, the bare and full layers, and the last known good build are not Core constructs. Core code does not name them (`AGENTS.md`: Core knows only interface constructs).
 
 - A mode is a list of plugins that the product passes to Core; Core sees plugins.
-- The build tools are tools of a runner (#929). The assignment of a session to a runner is Hub (#928, ADR 0010 §2). The build store, the install route, and the last known good record are outside Core (#930).
+- The build tools run on the Mac via a Device Node (`node.invoke`) or a Linked Helyx Server (ADR 0016 §2, #929). The build store, the install route, and the last known good record are outside Core (#930).
 - The edit guard and the eject approval are rules of the approval hook plugin.
 - Server safe mode starts Core with the bare plugins and adds the product plugins under their own supervisor. If that needs a Core change, the feature doc of #932 states it in terms of plugins and supervision, never as a product or a safe mode.
 - `helyx new` and the templates belong to the CLI (#933).
@@ -97,7 +97,7 @@ Templates, platforms, builds, the product repo, eject, safe mode, the bare and f
 |---|---|---|
 | launches that crash before the app is healthy | 2; then the app starts in the bare shell | app shell (#932) |
 | healthy build | the app connects, shows the chat, and runs 30 seconds without a crash | app shell and server (#930) |
-| a build with no Mac runner connected | fails at once; no queue | Hub assignment (#928) |
+| a build with no Mac Device Node / Linked Helyx Server connected | fails at once; no queue | build dispatch (ADR 0016 §2) |
 
 The feature docs of the follow-up tickets state the other bounds: the build time, the size of the build output and of the `.ipa` (#929), and the number of builds that the server keeps for each product (#930).
 
@@ -114,17 +114,16 @@ The feature docs of the follow-up tickets state the other bounds: the build time
 
 ## Consequences
 
-- `CONTEXT.md` gets the terms product (revised to the four layers), mode, template, bare layer, full layer, eject, safe mode, and runner.
+- `CONTEXT.md` gets the terms product (revised to the four layers), mode, template, bare layer, full layer, eject, and safe mode (and under ADR 0016 §2, Device node and Linked Helyx server in place of runner).
 - The extension surface does not change.
 - Accepted hole: the edit guard and the eject approval do not stop a hostile agent. The agent runs as the same OS user as the server, so its commands can reach what that user can, the server's credentials included.
-- Accepted hole: a native change needs a rebuild and a reinstall; until a Mac runner connects, no native change reaches the app.
+- Accepted hole: a native change needs a rebuild and a reinstall; until the Mac connects (as a Device Node or Linked Helyx Server), no native change reaches the app.
 - Accepted hole: an ejected piece is product code, and safe mode no longer covers it.
 
-The follow-up tickets build it, each with its own feature doc from `docs/features/TEMPLATE.md` before its build. #927 to #930 are the build path, in this order; #931 is needed by #919.
+The follow-up tickets build it, each with its own feature doc from `docs/features/TEMPLATE.md` before its build (#927/#928 remote-hands runner tickets were superseded by ADR 0016 §2 Device Nodes + Linked Helyx Servers; #931 is needed by #919):
 
-1. #927: remote hands, the feature doc `docs/features/remote-hands.md` and the build of ADR 0012.
-2. #928: executor assignment in Hub, a session on a named runner or on a runner that reports a tool.
-3. #929: the `ios_build` and `desktop_build` tools of a Mac runner.
+1. Device Nodes (`node.invoke`) and Linked Helyx Servers (ADR 0016 §2, replacing #927/#928).
+2. #929: the `ios_build` and `desktop_build` tools exposed by the Mac.
 4. #930: over-the-air install of iOS builds, and the last known good build.
 5. #931: the network layer in a shared crate, and UniFFI bindings for Swift.
 6. #932: the bare and full layers, safe mode, the edit guard, and eject.

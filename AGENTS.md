@@ -22,7 +22,6 @@ CONTEXT.md         Domain glossary
 docs/
   adr/             Architecture decision records: NNNN-<slug>.md
   agents/          Review checklist and tracker conventions
-  devlogs/         Dated work logs
   features/        Feature design docs
   research/        External source research
 lib/helyx/         Helyx core, interfaces, session, and message shapes

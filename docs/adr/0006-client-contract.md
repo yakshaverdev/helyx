@@ -1,5 +1,7 @@
 # The client contract
 
+> **Status: Partially superseded by [ADR 0008](0008-client-server-wire.md) and [ADR 0016](0016-simplification-reset.md) (§4).** Data-only contract values, snapshot + event rendering, and the closed operation model still hold; local-only/HTTP+SSE transport choices were replaced by the WebSocket wire (ADR 0008), and native clients now share a lean Rust core (`clients/rust/core` + `net` + `ffi`) with `u64` sequence numbers and `serde_json::Value` (ADR 0016 §4).
+
 A client shows a session and sends operations to it: the TUI now, and a SwiftUI app for macOS and iOS later. The server owns all session state, and a client only renders it (README). This ADR defines the contract between a client and a session. Every client uses the same operations, snapshot, and events, through different transports: function calls and OTP messages in one node, or a Transport plugin across devices.
 
 The research is in `docs/research/agent-client-protocols.md`, `docs/research/agent-ui-protocols.md`, and `docs/research/swiftui-client.md` (2026-09-26).

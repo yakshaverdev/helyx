@@ -1,5 +1,7 @@
 # Remote hands: one serializable hands protocol, first on one runner
 
+> **Status: Superseded by [ADR 0016](0016-simplification-reset.md) (§2).** Split-session `Hands.Term` remote hands serialization and dual-clock leases were dropped in favor of Device Nodes (`node.invoke`) for companion devices and Linked Helyx Servers for remote workspaces.
+
 Ticket #856, part of the roadmap #853. Owner decision of 2026-11-06: the hands use the same wire. The other points stand as the ticket proposes them. This ADR revises the update of 2026-10-12 of ADR 0003 for every hands, local and remote. The codec, the numbers, and the ownership table go in a feature doc, `docs/features/remote-hands.md`, which the first build ticket writes.
 
 User story: `helyx serve` runs on a server. On a laptop, `helyx hands --connect <address>` registers as the hands of a folder. A client starts a session for that folder. The session runs on the server; every tool call runs on the laptop, and so does the harness program (Claude Code, Codex). The laptop disconnects: the running calls get their release, the turn fails as a Core stop fails it, and the session file stays. The laptop connects again: a client resumes the session, and it runs with the same hands.

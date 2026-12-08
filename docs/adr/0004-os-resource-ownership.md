@@ -1,6 +1,6 @@
 # Every resource has a release path that works when its owner dies
 
-Ticket #4 took six review rounds on PR #22 (`docs/reviews/2026-09-17-abort-cleanup.md`). The internal three-axis review found nothing; Greptile, Codex, and a human review then found five more windows of one weakness: the process group id lived only inside the tool Task. A Task dies with its state, so every path that killed the Task before delivery took the only reference to the group with it, and each patch left a sibling window open.
+Ticket #4 took six review rounds on PR #22. The internal three-axis review found nothing; Greptile, Codex, and a human review then found five more windows of one weakness: the process group id lived only inside the tool Task. A Task dies with its state, so every path that killed the Task before delivery took the only reference to the group with it, and each patch left a sibling window open.
 
 ## Decision
 

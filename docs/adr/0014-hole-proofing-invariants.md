@@ -1,7 +1,5 @@
 # Hole-proofing invariants
 
-Review: `docs/reviews/2026-11-07-accepted-holes.md`.
-
 ## Context
 
 The docs hold many accepted holes. Most are honest: an OS signal, a stale file, a FIFO inside

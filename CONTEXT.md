@@ -47,7 +47,7 @@ _Avoid_: fork, vendor
 ## Runtime
 
 **Session**:
-One conversation with one agent, named by its session id. When it is saved to disk, its session file stores it. Each start of its process is a session instance.
+One conversation with one agent, named by its session id. When it is persisted, `Helyx.Store` stores it in SQLite WAL (`helyx.db`). Each start of its process is a session instance.
 _Avoid_: conversation, chat, thread, agent
 
 **Session instance**:
@@ -71,12 +71,16 @@ The notices that a Core sends to a watcher of it: the `Live` of each session at 
 _Avoid_: subscription, broadcast, observer
 
 **Hands**:
-The process that owns a working directory, runs tools for a session, and hosts the provider process. In local mode it lives on the same node as the session. It may live on another node.
+The local process on the session's node that owns a working directory, runs tools for a session, and hosts the provider process (ADR 0003, ADR 0016 §2).
 _Avoid_: sandbox, executor, worker
 
-**Runner**:
-A program outside the server, such as on a laptop or in a container, that connects to the server over the wire and runs the hands of its sessions there (ADR 0012).
-_Avoid_: agent, worker, executor
+**Device node**:
+A paired companion device connected over the wire that exposes remote tools via `node.invoke`; to Core those tools run as normal `Helyx.Tool` calls while the session and model stay on the server (ADR 0016 §2).
+_Avoid_: runner, remote hands
+
+**Linked Helyx server**:
+A remote Helyx server co-located with a remote workspace (repos, worktrees, and providers) to which cross-machine session operations are forwarded over the wire (ADR 0016 §2).
+_Avoid_: runner, remote hands
 
 **Client**:
 Anything that renders a session from its snapshot and events and sends prompts to it. A client holds only a rendered copy of the session state. A bundled client, such as the TUI, implements no interface.
@@ -137,7 +141,7 @@ One request to the model and its answer. A turn of a model provider makes zero o
 _Avoid_: turn, round, step
 
 **Harness provider**:
-A provider that drives an external agent program, such as Claude Code or Codex. The external program runs its own loop and its own tools, and can ask Helyx to run Helyx tools. Helyx records the result.
+A thin control-plane adapter that drives an external CLI agent program, such as Claude Code or Codex. The external program runs its own loop, native tools, and compaction; Helyx wraps it for unified sessions, approvals, UI blocks, and persistence, and may expose optional Helyx tools alongside native tools via standard MCP (ADR 0016 §3).
 _Avoid_: subprocess provider, CLI provider, wrapper
 
 **Stream event**:
@@ -161,7 +165,7 @@ The provider part of an abort: the session asks the provider to end the turn.
 _Avoid_: cancel, stop
 
 **Resume id**:
-The id that a provider gives for its own conversation state. Helyx keeps it with the session, and in the session file when there is one. It gives the id to a later provider process when the transcript shows that the process can continue that state. Otherwise the process starts fresh.
+The id that a provider gives for its own conversation state. Helyx keeps it with the session, and in `Helyx.Store` (`helyx.db`) when persistence is enabled. It gives the id to a later provider process when the transcript shows that the process can continue that state. Otherwise the process starts fresh.
 _Avoid_: harness session, thread, external session
 
 **Resume label**:
@@ -173,7 +177,7 @@ The string that names a model for a session, in the form `provider/model`. The p
 _Avoid_: model id, model name, model string
 
 **Provider id**:
-The prefix of a model ref, which selects the provider plugin. It is durable: the session file keys resume ids by it.
+The prefix of a model ref, which selects the provider plugin. It is durable: `Helyx.Store` keys resume ids by it.
 _Avoid_: provider name, provider key
 
 **Model**:
@@ -195,7 +199,7 @@ One of text, thinking, or tool call. The provider-neutral unit of message conten
 _Avoid_: part, chunk, segment
 
 **Entry**:
-One line of a session file. A message or a session entry such as a model change. Every entry has an id and a parent id.
+One persisted row of a session in `Helyx.Store` (`session_entries` in SQLite WAL `helyx.db`): a message or a session entry such as a model change, compaction, resume id, or hook record, ordered by sequence number.
 _Avoid_: record, row, event
 
 **Context**:

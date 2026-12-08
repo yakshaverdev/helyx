@@ -20,7 +20,7 @@ erl_crash.dump
 # ExUnit tmp_dir
 tmp/
 
-# Output of `mix precommit`, see AGENTS.md
+# Output of mix precommit
 precommit.log
 
 # Cargo (clients/rust)

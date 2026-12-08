@@ -19,25 +19,26 @@ Helyx has four kinds of components.
 | Plugin | `<Root>.<Interface>.<Name>` | Implements an interface or adds behaviour through an extension point. Bundled plugins use the `Helyx` root, for example `Helyx.Provider.OpenAI`. External plugins use their own root, for example `Acme.Provider.Bedrock`. |
 | Product | `<ProductName>` | Uses Helyx, selects plugins, and owns domain code. |
 
-Core stays small. It contains only plugin registration, OTP supervision, and interface dispatch.
-Everything else, including memory, tools, model context, compaction, and hooks, is a plugin.
-The interfaces are `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, `Helyx.Memory` (`docs/adr/0009-memory-interface.md`), and `Helyx.Hook` (`docs/adr/0013-hooks.md`, `docs/features/hooks.md`).
-A transport, such as the planned `Helyx.Transport.WebSocket`, is a client of the session API in the same node, not a plugin (`docs/adr/0008-client-server-wire.md`).
-A user interface, such as the TUI, is a client host: it uses the session API and is not registered as a Core plugin.
+Core stays small. It contains plugin registration, OTP supervision, clean session/turn/event execution, durable storage (`Helyx.Store`, SQLite WAL in `helyx.db`), and interface dispatch.
+Everything else, including providers, tools, model context, compaction, memory, and hooks, is a plugin.
+The six interfaces are `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, `Helyx.Memory` (`docs/adr/0009-memory-interface.md`), and `Helyx.Hook` (`docs/adr/0013-hooks.md`, `docs/features/hooks.md`).
+Bundled server modules beside Core — `Helyx.Transport.WebSocket` (`docs/adr/0008-client-server-wire.md`) and `Helyx.Hub` (identity, projects, records, schedules, webhooks; `docs/adr/0010-hub.md`) — are started in a product's supervision tree and use the public session API rather than registering as Core plugins.
+A user interface, such as the TUI, is a client host: it attaches over the wire (`Helyx.Client.Wire`) and is not registered as a Core plugin.
 
-The plugins that ship with Helyx live in one Mix project, `plugins/bundled` (app `helyx_plugins`). A product depends on it and registers the modules it wants. The project also holds client code that is not a Core plugin, such as the TUI in `plugins/bundled/clients/tui` (`docs/adr/0005-one-project-for-bundled-plugins.md`). External plugins are separate packages under their own module root.
+The plugins that ship with Helyx live in one Mix project, `plugins/bundled` (app `helyx_plugins`). A product depends on it and registers the modules it wants. The project also holds bundled server/client code that is not a Core plugin, including `Helyx.Transport.WebSocket`, `Helyx.Hub`, `Helyx.Client.Wire`, and the TUI in `plugins/bundled/clients/tui` (`docs/adr/0005-one-project-for-bundled-plugins.md`). External plugins are separate packages under their own module root.
 
 ## Architecture
 
-The server owns agent and session state. A client holds a rendered copy of it, built from the event stream. The end state is one long-running server that owns the sessions; the TUI, web and native apps, and bots are its clients over one wire: WebSocket with JSON frames (`docs/features/wire-protocol.md`, planned). Today a local client and the server run in one BEAM node and use OTP messages.
+One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 15; `docs/features/wire-protocol.md`). Shipped clients include the bundled TUI (via `Helyx.Client.Wire`), the GPUI desktop app (`clients/rust/app`), and the SwiftUI iOS app (`clients/ios`), with the native apps sharing `clients/rust/core` + `net` + `ffi`.
 
 ```text
-Clients (TUI, web, native)
-  ↕ the wire: WebSocket, JSON frames (planned)
-Server
-  ├── Agent processes (OTP supervised)
-  ├── Plugins (provider, tools, model context, compaction, memory)
-  └── Event stream (every client renders from events)
+Clients (TUI via Helyx.Client.Wire, GPUI desktop, SwiftUI iOS)
+  ↕ the wire: WebSocket, JSON frames (protocol 15)
+Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
+  ├── Session processes (OTP supervised)
+  ├── Helyx.Store (SQLite WAL)
+  ├── Plugins (provider, tools, model context, compaction, memory, hooks)
+  └── Event stream (every client renders from snapshots & events)
 ```
 
 ## License

@@ -1,5 +1,7 @@
 # The client-server wire
 
+> **Status: Partially superseded by [ADR 0016](0016-simplification-reset.md) (§1, §2, §4).** The single WebSocket JSON wire (`Helyx.Transport.WebSocket`), challenge-proof auth, replay ring, credits, and tail snapshots still hold; file-based storage bounds and external-proxy-only TLS have evolved (`Helyx.Store` SQLite WAL, built-in `--public` TLS + pairing), and the Rust client core adopts ADR 0016 §4 simplifications.
+
 One long-running Helyx server owns the sessions. The TUI, a web app, native apps, and bots are clients of that server through one wire contract. Local one-node mode is a step to this end state, not the end state. Ticket #656 (owner decisions of 2026-10-17).
 
 User stories:

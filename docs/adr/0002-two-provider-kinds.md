@@ -1,5 +1,7 @@
 # Two provider kinds: model and harness
 
+> **Status: Partially superseded by [ADR 0016](0016-simplification-reset.md) (§3).** The single `Helyx.Provider` process boundary (`Helyx.Provider.Loop` for direct API providers; long-lived harness adapters) and concurrent tool execution still hold; the 2026-10-17 `#651`/`#754` forced harness tool-parity rules (disabling native harness tools) were replaced by thin control-plane adapters running native tools with optional Helyx tools via standard MCP.
+
 The user has Claude and Codex subscriptions and no API keys. Anthropic does not permit third-party programs to call its API with subscription credentials, but it does permit a user to sign in to the unmodified Claude Code binary. OpenAI documents the Codex app server for third-party clients. So the Provider interface admits two kinds. A model provider calls a model API, and Helyx runs the turn and the tools. A harness provider drives an external agent program over stdio and records what it did. Both write into the same transcript and emit the same events.
 
 ## Consequences

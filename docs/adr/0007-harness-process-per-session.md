@@ -1,5 +1,7 @@
 # A harness program lives for the session, not for the turn
 
+> **Status: Partially superseded by [ADR 0016](0016-simplification-reset.md) (§3).** Long-lived provider processes per session, steer/interrupt/idle-close lifecycle, and approval hook routing still hold; the 2026-10-17 `#651` rule disabling native harness tools in favor of forced Helyx tool parity was replaced by thin control-plane adapters running native tools.
+
 Status: accepted on 2026-09-27, ticket #192.
 
 ADR 0002 made Claude Code and Codex harness providers, and its revision made the provider flag `turn: :external`. Each external turn started the program, resumed the harness session, and ended the program. A harness could not take a message inside a turn, so a steer aborted the turn and sent it again. An abort killed the program's group. Helyx tools were not visible to the harness, because that needed an MCP server.

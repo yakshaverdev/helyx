@@ -1,5 +1,7 @@
 # Transcript shape and session file format
 
+> **Status: Partially superseded by [ADR 0016](0016-simplification-reset.md) (§1).** The provider-neutral transcript shape (user/assistant/tool result messages, text/thinking/tool call blocks, and `ui_blocks` on tool results) still holds; append-only JSONL session files and the chain reader were replaced by SQLite WAL persistence in `Helyx.Store` (`helyx.db`).
+
 Helyx needs one transcript shape that both model providers and harness providers can write into, and one file format that survives restarts. We use a provider-neutral message shape with three message kinds (user, assistant, tool result) and three content blocks (text, thinking, tool call), and we store sessions as append-only JSONL where every entry has an id and a parent id. Helyx chose this shape because its blocks can hold the content of both the Anthropic and the OpenAI message formats: text, thinking, and tool calls. The parent id costs one field now and allows branching later without a format change.
 
 The image block and the thinking signature were removed on 2026-10-16 (#634). No bundled path wrote them, and none of 46 real session files held one. The reader rejects a file that holds one, so no content is dropped in silence. A feature that needs images or signatures adds them back with a writer.
