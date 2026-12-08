@@ -182,9 +182,8 @@ defmodule Helyx.TUI.FooterUsageTest do
       assert row([assistant(unknown, model)], model) == "codex/gpt-6.1-sol · idle · $?"
     end
 
-    # No chunk of the gateway is recorded (`docs/research/opencode-usage.md`):
-    # the chunk has the shape of the feature doc. No window and no price
-    # source until #559, so neither the context % nor a cost shows.
+    # Synthetic OpenAI-compatible usage chunk with no window or price source,
+    # so neither the context % nor a cost shows.
     test "opencode-go/kimi-k2: one call, no window, no cost" do
       usage = %{
         prompt_tokens: 120,

@@ -176,7 +176,7 @@ defmodule Helyx.Session.Stream do
   def check(other), do: {:bad, malformed(other)}
 
   # The one place where tool call arguments enter the session from a provider
-  # (on resume, Session.File caps them). Arguments with an integer over the digit
+  # (on resume, Helyx.Store caps them). Arguments with an integer over the digit
   # limit are found here, before the first JSON encode, which is quadratic in the
   # digits (#79). An empty id is malformed: the next request names a result by
   # the id of its call.

@@ -1,15 +1,14 @@
 defmodule Helyx.Session.Lock do
   @moduledoc false
-  # The `flock` of a file, held by a perl program on a port
-  # (docs/features/session-lock.md). Its users: the data folder of a Core
-  # (`Helyx.Core.FolderLock`, `<sessions_dir>/core.lock`), `server.lock` of
-  # `helyx serve`, and `hub.db.lock` of the Hub store. When the owner of the
-  # port ends, the port closes, perl exits, and the kernel releases the lock.
+  # The `flock` of a file, held by a perl program on a port. Used for
+  # `server.lock` of `CodingAgent.Serve` / `CodingAgent.Attach`
+  # (`docs/features/serve.md`). When the owner of the port ends, the port
+  # closes, perl exits, and the kernel releases the lock.
 
   # The program writes `<nonce> ok`, `<nonce> locked`, or `<nonce> error
   # <reason>`, then reads commands on stdin and answers `done` or `fail
-  # <reason>` (docs/features/session-lock.md). The nonce reaches it in its
-  # arguments only, so no startup warning of perl passes for the answer.
+  # <reason>`. The nonce reaches it in its arguments only, so no startup
+  # warning of perl passes for the answer.
   @program ~S"""
   use Fcntl qw(:DEFAULT :flock);
   my ($nonce, $path) = @ARGV;

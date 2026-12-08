@@ -6,8 +6,8 @@ defmodule Helyx.ModelRef do
   unchanged. A session parses it once per start, resume, and switch;
   everything after that works with the struct.
 
-  A ref is user input: the `--model` option, the `/model` command, a saved
-  session file. It is valid UTF-8 of at most 256 bytes, with no whitespace
+  A ref is user input: the `--model` option, the `/model` command, or a
+  persisted session in `Helyx.Store`. It is valid UTF-8 of at most 256 bytes, with no whitespace
   and no control, format, or unassigned characters (Unicode category C), so
   a printed ref cannot carry a terminal control sequence. Characters that
   show as nothing, a Hangul filler for example, are accepted: two refs that

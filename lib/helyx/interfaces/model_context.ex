@@ -6,9 +6,9 @@ defmodule Helyx.ModelContext do
   `Helyx.Context` with the transcript and the tools, and `build/2` returns
   the context to send. `opts` carries
   `:core`, `:session_id`, `:turn_id`, `:cwd`, `:model` (the
-  `Helyx.ModelRef` of the turn), `:session_dir` (the folder of the
-  session file, under the `:sessions_dir` of the Core, or nil when the
-  session is not saved), `:summary` (the stored `Helyx.Summary`, or nil),
+  `Helyx.ModelRef` of the turn), `:session_dir` (the session's storage
+  folder under the `:sessions_dir` of the Core for `Helyx.Store`, or nil when
+  the session is not saved), `:summary` (the stored `Helyx.Summary`, or nil),
   and `:deadline`. A message that the plugin adds has no id, so the
   Compaction plugin can tell it from a message of the transcript
   (`docs/features/summary-compaction.md`).
@@ -24,8 +24,7 @@ defmodule Helyx.ModelContext do
   after it.
 
   A Core can register several. A session uses the one that its start
-  names with `:model_context`, or the first one registered
-  (`docs/features/session-model-context.md`).
+  names with `:model_context`, or the first one registered.
 
   The optional `user_text/2` replaces the checked text of a user message (`docs/features/skills.md`).
   """

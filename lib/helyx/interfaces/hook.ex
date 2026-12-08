@@ -20,7 +20,7 @@ defmodule Helyx.Hook do
   rules of `Helyx.Tool`. A `before_settle` hook gets the context of a
   call of the ended turn with `tool` and `call_id` nil. Each answer of a
   `before_tool` hook, and each replace, continue, or failure of the other
-  points, is a `hook` entry of the session file; a keep and a settle
+  points, is recorded as a `hook` entry in `Helyx.Store`; a keep and a settle
   change nothing and are not written.
   """
 

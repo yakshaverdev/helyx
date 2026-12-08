@@ -2,8 +2,8 @@ defmodule Helyx.Message do
   @moduledoc """
   One message in a conversation: from the user, from the assistant, or a tool
   result. Content is a list of blocks. The shape is provider neutral and
-  follows ADR 0001; the field names are those of the session file
-  (`docs/features/coding-agent.md`).
+  follows ADR 0001 and ADR 0016; the field names are those stored in
+  `Helyx.Store` (`docs/features/coding-agent.md`).
 
   A tool result links to its call with `tool_call_id` and `tool_name`, flags
   a failed call with `is_error`, and holds the UI blocks for the clients in
@@ -110,13 +110,13 @@ defmodule Helyx.Message do
     }
   end
 
-  # A closed set: the session file encodes it. Only the session gives
+  # A closed set: `Helyx.Store` encodes it. Only the session gives
   # `:aborted` and `:error`, to the partial message of an aborted or a
   # failed turn that has no tool call. A provider normalizes its wire
   # protocol into the rest, and the session guards stream events with the
   # rest; the session also closes a message with `:end_turn` or
   # `:tool_use` by itself, as at a steer. `:refused` is a
-  # filtered or a refused answer. A session file reader decodes a stop
+  # filtered or a refused answer. `Helyx.Store` decodes a stop
   # reason outside the set as nil, so an older reader reads a new stop
   # reason as no stop reason.
   @stop_reasons [:end_turn, :tool_use, :max_tokens, :refused, :aborted, :error]
@@ -155,7 +155,7 @@ defmodule Helyx.Message do
   Whether `origin` is a valid origin of a new user message: `:user` with a
   nil id, or `:background`, `:product`, or `:hook` with an id of valid
   UTF-8 of 1 to #{@origin_id_max_bytes} bytes. The session API admits only `:product`
-  from product code; the session file reader checks a stored origin with it.
+  from product code; `Helyx.Store` checks a stored origin with it.
   """
   @spec origin?(term()) :: boolean()
   def origin?(%{kind: :user, id: nil} = origin) when map_size(origin) == 2, do: true
@@ -184,7 +184,7 @@ defmodule Helyx.Message do
 
   @doc """
   The byte size of the JSON encode of the value, or `:error` for a value
-  that does not round-trip to the session file, which holds only JSON:
+  that does not round-trip through JSON in `Helyx.Store`:
   text that is not valid UTF-8, or a term JSON cannot encode, such as a
   tuple, a pid, or a non-string, non-atom map key.
   """

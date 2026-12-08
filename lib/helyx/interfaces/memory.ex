@@ -15,10 +15,10 @@ defmodule Helyx.Memory do
   `:cwd`, and `:turn_id`.
 
   Core calls `sync/2` off the session process, one chunk at a time, in order
-  for one session instance: at a resume, every message of the session file;
-  then, at each turn end, the messages that joined the transcript in the
-  turn. `persisted` is true when the append of the message to the session
-  file succeeded. A message can come twice, also in two calls at once, so
+  for one session instance: at a resume, every message loaded from
+  `Helyx.Store`; then, at each turn end, the messages that joined the
+  transcript in the turn. `persisted` is true when persisting the message to
+  `Helyx.Store` succeeded. A message can come twice, also in two calls at once, so
   the plugin removes duplicates by message id. Content is raw: a plugin
   redacts by its own policy. `opts` carries `:core`, `:session_id`,
   `:instance_id`, and `:cwd`.

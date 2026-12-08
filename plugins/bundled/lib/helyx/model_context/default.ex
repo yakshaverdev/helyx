@@ -15,24 +15,34 @@ defmodule Helyx.ModelContext.Default do
                "tools, providers, TUI, sessions, or compaction. Use your normal tools to read them."
   # The topic map, relative to the root. A test checks that each file exists.
   @docs_map [
-    {"plugins", ["README.md", "docs/adr/0005-one-project-for-bundled-plugins.md"]},
+    {"architecture and plugins",
+     [
+       "README.md",
+       "docs/adr/0016-simplification-reset.md",
+       "docs/adr/0005-one-project-for-bundled-plugins.md"
+     ]},
     {"providers",
      [
        "docs/adr/0002-two-provider-kinds.md",
-       "docs/features/provider-parity.md",
+       "docs/features/one-provider-path.md",
        "docs/features/openai-compatible.md"
      ]},
     {"tools",
      [
        "docs/features/coding-agent.md",
-       "docs/features/tool-text-out-of-core.md",
        "docs/adr/0003-hands-process.md"
      ]},
-    {"TUI", ["docs/adr/0006-client-contract.md", "docs/features/tui-session-switch.md"]},
-    {"sessions",
+    {"TUI and clients",
+     [
+       "docs/adr/0006-client-contract.md",
+       "docs/features/wire-protocol.md",
+       "docs/features/tui-session-switch.md"
+     ]},
+    {"sessions and hub",
      [
        "docs/features/session-lifecycle.md",
        "docs/features/session-list.md",
+       "docs/features/hub.md",
        "docs/adr/0001-transcript-shape-and-session-file.md"
      ]},
     {"compaction", ["docs/features/harness-compaction.md"]},

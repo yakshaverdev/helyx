@@ -306,10 +306,6 @@ defmodule CodingAgent do
 
   defp sentence(:invalid_cwd), do: "the directory is not UTF-8 or holds a NUL byte"
 
-  # Another Core, in this node or in another OS process, holds the folder.
-  defp sentence({:data_folder_locked, dir}),
-    do: "another Helyx process holds the data folder #{dir}"
-
   # The errors of a start or a resume over the wire.
   defp sentence(:too_many_sessions), do: "the server runs as many sessions as it can"
   defp sentence({:start_failed, text}), do: text

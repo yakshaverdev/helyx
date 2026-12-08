@@ -25,8 +25,7 @@ defmodule Helyx.Core do
   `{:invalid_hook_limit, plugin}`, `{:invalid_hook_name, plugin}`, and
   `{:invalid_tool_plugin, plugin}`. The bounds behind them are in
   `docs/features/coding-agent.md`, "Bounds", `docs/features/hooks.md`,
-  `docs/features/before-settle.md`, `docs/features/output-limit.md`, and
-  `docs/features/mcp-client.md`. A plugin callback that raises, throws, or
+  `docs/features/before-settle.md`, and `docs/features/mcp-client.md`. A plugin callback that raises, throws, or
   exits at start is not contained: the error goes to the caller.
 
   A plugin that exports `child_spec/1` gets its process tree started under
@@ -35,8 +34,9 @@ defmodule Helyx.Core do
   `recall_ms` is the limit of a `Helyx.Memory` recall, an integer from 1 to
   9,000, default #{@recall_ms}; any other value stops the start with
   `{:invalid_recall_ms, value}` (`docs/features/memory.md`). The server
-  configuration of `Helyx.Sessions` adds `:sessions_dir`, the folder of the
-  session files, and `:model`, the default model ref; a path that is not
+  configuration of `Helyx.Sessions` adds `:sessions_dir`, the data folder for
+  `Helyx.Store` (`<sessions_dir>/helyx.db`), and `:model`, the default model
+  ref; a path that is not
   absolute and valid, or a model that does not parse, refuses the start with
   `{:invalid_option, key}`. `:idle_stop_ms` is the time with no work after
   which a session of the Core stops, a positive integer or nil, default nil;

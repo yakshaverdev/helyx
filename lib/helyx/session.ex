@@ -9,12 +9,11 @@ defmodule Helyx.Session do
       :ok = Helyx.Session.prompt(session, "hello")
       # then {:helyx_event, %Helyx.Event{}}, and a :DOWN at the end
 
-  The turn and the late calls are in `docs/features/session-lifecycle.md`; the
-  subscription is in `docs/features/session-subscribers.md`; every message has
-  an id and every user message an origin
+  The turn and the late calls are in `docs/features/session-lifecycle.md`;
+  every message has an id and every user message an origin
   (`docs/features/message-identity.md`). A session that no client watches and
   that has no work stops for idleness after the Core option `:idle_stop_ms`,
-  and its file resumes it (`docs/features/idle-unload.md`).
+  and `Helyx.Store` resumes it (`docs/features/idle-unload.md`).
   """
 
   alias Helyx.ModelRef
@@ -49,11 +48,10 @@ defmodule Helyx.Session do
   tools, all if nil; `:parent` links a child to a tool call
   (docs/features/agent-tool.md); `:model_context` names a ModelContext plugin,
   the first if nil; `:provider_opts` goes to each `init/3`; `:max_output_tokens`
-  limits each assistant message (docs/features/output-limit.md). With
-  `:sessions_dir` the session is written to disk
-  (docs/features/session-lock.md, docs/features/server-management.md).
+  limits each assistant message. With `:sessions_dir` the session is persisted
+  to `Helyx.Store` (docs/features/server-management.md).
 
-  `:sessions_dir` is absent (no file) or the folder of the Core. Errors:
+  `:sessions_dir` is absent (in-memory only) or the folder of the Core. Errors:
   `{:error, :invalid_cwd}`, `{:error, :invalid_parent}`,
   `{:error, :invalid_tools}`, `{:error, :invalid_model_context}`,
   `{:error, :invalid_provider_opts}`, `{:error, :invalid_max_output_tokens}`,
@@ -144,8 +142,7 @@ defmodule Helyx.Session do
   messages only, and with `after: {instance_id, seq}` the result is
   `{:ok, {:replay, events}, ref}` when the ring serves the interval, else the
   snapshot. Errors: `{:error, :session_not_found}`, `{:error, :invalid_after}`,
-  and `{:error, :invalid_limit}` (docs/features/session-subscribers.md,
-  docs/features/replay-ring.md).
+  and `{:error, :invalid_limit}` (docs/features/replay-ring.md).
   """
   @spec subscribe(t(), keyword()) ::
           {:ok, Snapshot.t() | {:replay, [Helyx.Event.t()]}, reference()}
@@ -343,9 +340,8 @@ defmodule Helyx.Session do
   @doc """
   Switches the session's model. The ref is parsed and its provider resolved like
   the `:model` of `start/2`, and each error is a `t:model_error/0`: the model
-  stays as it was. The switch goes out as a `:model_change` event and is written
-  to the session file. A running turn keeps the model it started with
-  (docs/features/output-limit.md).
+  stays as it was. The switch goes out as a `:model_change` event and is
+  persisted in `Helyx.Store`. A running turn keeps the model it started with.
   """
   @spec set_model(t(), String.t()) :: :ok | {:error, model_error() | :session_not_found}
   def set_model(%__MODULE__{core: core} = session, string) when is_binary(string) do
