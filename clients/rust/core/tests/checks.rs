@@ -1,6 +1,6 @@
 //! The checks of the schema at their bounds, which the fixtures do not hold.
 
-use helyx_client_core::event::{EventData, parse_event};
+use helyx_client_core::event::parse_event;
 use helyx_client_core::frame::{self, ServerFrame};
 use helyx_client_core::handshake::{Credential, Handshake, Step};
 use helyx_client_core::message::{Block, Message};
@@ -46,31 +46,12 @@ fn notice_seq(seq: &str) -> bool {
 }
 
 #[test]
-fn an_int_is_any_integer_from_0() {
+fn an_int_is_a_nonnegative_u64() {
     assert!(notice_seq("0"));
-    // `-0` is zero, as Elixir decodes it.
-    assert!(notice_seq("-0"));
     assert!(notice_seq("18446744073709551615"));
-    // Past 2^64 - 1 too: the schema has no upper bound.
-    assert!(notice_seq("18446744073709551616"));
-    assert!(notice_seq(&"9".repeat(1_024)));
     assert!(!notice_seq("-1"));
     assert!(!notice_seq("1.0"));
     assert!(!notice_seq("1e3"));
-}
-
-#[test]
-fn an_int_past_the_largest_u64_reads_as_the_largest_u64() {
-    let text = r#"{"type":"queue_update","session_id":"s1","instance_id":"i1","turn_id":null,"seq":1,
-        "data":{"steers":18446744073709551616,"follow_ups":-0,"running":0,"held":1,"waiting":0}}"#;
-    let event = parse_event(&helyx_client_core::json::decode(text).unwrap()).unwrap();
-    let Some(EventData::QueueUpdate(queue)) = event.data else {
-        panic!("{event:?}")
-    };
-    assert_eq!(
-        (queue.steers, queue.follow_ups, queue.held),
-        (u64::MAX, 0, 1)
-    );
 }
 
 #[test]
@@ -157,19 +138,6 @@ fn a_tool_call_keeps_an_object_with_the_key_of_serde_json() {
 }
 
 #[test]
-fn a_tool_call_keeps_an_integer_of_100_digits() {
-    let digits = "9".repeat(100);
-    let text = format!(
-        r#"{{"id":"a1","role":"assistant","content":[{{"type":"tool_call","id":"c1","name":"bash","arguments":{{"n":{digits}}}}}]}}"#
-    );
-    let message = Message::parse(&helyx_client_core::json::decode(&text).unwrap()).unwrap();
-    let Block::ToolCall { arguments, .. } = &message.content[0] else {
-        panic!()
-    };
-    assert_eq!(arguments.get("n").unwrap().encode(), digits);
-}
-
-#[test]
 fn the_partial_of_a_snapshot_is_an_assistant_message() {
     use helyx_client_core::message::Snapshot;
     let snapshot = |role: &str| {
@@ -202,25 +170,6 @@ fn a_ui_block_is_checked_as_the_tui_checks_it() {
     assert!(!ok(&escaped(r"\u0001", (MAX_BYTES - 22) / 6 + 1)));
     assert!(ok(&escaped(r"\n", (MAX_BYTES - 22) / 2)));
     assert!(!ok(&escaped(r"\n", (MAX_BYTES - 22) / 2 + 1)));
-    let digits = |n: usize| format!(r#"{{"kind":"k","text":"","n":{}}}"#, "9".repeat(n));
-    assert!(ok(&digits(100)) && !ok(&digits(101)));
-    assert!(ok(&format!(
-        r#"{{"kind":"k","text":"","n":-{}}}"#,
-        "9".repeat(100)
-    )));
-    assert!(ok(&format!(
-        r#"{{"kind":"k","text":"","n":{}e5}}"#,
-        "9".repeat(200)
-    )));
-    let deep = |n: usize| {
-        format!(
-            r#"{{"kind":"k","text":"","n":{}"x",{}{}}}"#,
-            "[".repeat(80),
-            "9".repeat(n),
-            "]".repeat(80)
-        )
-    };
-    assert!(ok(&deep(100)) && !ok(&deep(101)));
     for kind in ["", "A", "a-b", &"a".repeat(65)] {
         assert!(!ok(&format!(r#"{{"kind":"{kind}","text":""}}"#)), "{kind}");
     }

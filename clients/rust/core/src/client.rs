@@ -412,7 +412,7 @@ impl Client {
                     .get_mut(&session)
                     .expect("a subscribed session")
                     .state;
-                let from = state.seq.clone();
+                let from = state.seq;
                 state.apply(*event)?;
                 let mut outputs = ack_output(&sub, &from, &state.seq);
                 outputs.push(Output::Changed(session));
@@ -484,10 +484,10 @@ impl Client {
                 // that the server replaced never serves again.
                 c.answers.remove(&session);
                 let snapshot = matches!(subscribed, Subscribed::Snapshot(_));
-                let from = s.state.seq.clone();
+                let from = s.state.seq;
                 s.state.subscribed(subscribed)?;
                 // A snapshot is the credit base of the server: no ack for it.
-                let from = if snapshot { s.state.seq.clone() } else { from };
+                let from = if snapshot { s.state.seq } else { from };
                 let mut outputs = ack_output(&sub, &from, &s.state.seq);
                 c.subs.insert(sub, session.clone());
                 outputs.push(Output::Changed(session));

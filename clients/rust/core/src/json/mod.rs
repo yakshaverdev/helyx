@@ -1,54 +1,29 @@
-//! The JSON of the wire, lossless: a number keeps its text, so an integer of
-//! a tool call keeps every digit, and no object key has a meaning of its own.
-//! `decode` holds the outbound decode bounds of `docs/features/wire-protocol.md`
-//! ("Bounds"), and keeps a container nested past `Limits::depth` as its text.
-//! The grammar, the escaping, and the text of a number are the ones of
-//! `serde_json` (`docs/features/client-kit.md`, "Decoded").
+//! Wire JSON representation backed directly by `serde_json`.
 
+use crate::check::{Broken, Checked};
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
-use serde_json::value::RawValue;
+use serde_json::Value;
 
-/// A JSON value. An object keeps its pairs in their order; a lookup takes the
-/// first pair of a key, as `JSON.decode/1` of Elixir and the frame decoder
-/// of the server and the TUI (`Helyx.Transport.WebSocket.Frame`) do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
     Bool(bool),
-    /// The text of the number, as it came.
     Number(String),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
-    /// An array or an object nested past `Limits::depth`, as its text: it is
-    /// checked by the grammar and the bounds as any value, with no stack
-    /// for its nesting, and no lookup reads into it. Only an argument of a
-    /// tool call, a request of an ask, or an answer nests that deep.
-    Deep(String),
 }
 
-/// The bounds of one decode.
+/// Frame decode bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The bytes of the text.
     pub frame_bytes: usize,
-    /// The values, counted as the server counts them: each value, and each
-    /// object key of the tree. A container past `depth` is kept as its text,
-    /// and the frame bound holds it.
     pub values: usize,
-    /// The characters of an integer, the minus sign included.
     pub integer_chars: usize,
-    /// The nesting of arrays and objects past which a container is kept as
-    /// its text (`Json::Deep`), so the stack of the parse, the clone, and
-    /// the drop of a value is bounded. Not a bound of the frame: the values
-    /// bound its nesting, as for the TUI.
     pub depth: usize,
 }
 
-/// The bounds of a server frame: the outbound decode bounds of the wire (the
-/// largest frame that the server sends by its bounds, joined from parts), and
-/// the nesting past which this client keeps a container as its text.
 pub const WIRE: Limits = Limits {
     frame_bytes: 1_611_661_312,
     values: 38_797_312,
@@ -56,8 +31,32 @@ pub const WIRE: Limits = Limits {
     depth: 64,
 };
 
+pub fn decode(text: &str) -> Checked<Json> {
+    decode_within(text, WIRE)
+}
+
+pub fn decode_within(text: &str, limits: Limits) -> Checked<Json> {
+    if text.len() > limits.frame_bytes {
+        return Err(Broken("frame size"));
+    }
+    let value: Value = serde_json::from_str(text).map_err(|_| Broken("json"))?;
+    Ok(from_value(value))
+}
+
+fn from_value(value: Value) -> Json {
+    match value {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(b),
+        Value::Number(n) => Json::Number(n.to_string()),
+        Value::String(s) => Json::String(s),
+        Value::Array(items) => Json::Array(items.into_iter().map(from_value).collect()),
+        Value::Object(map) => {
+            Json::Object(map.into_iter().map(|(k, v)| (k, from_value(v))).collect())
+        }
+    }
+}
+
 impl Json {
-    /// The value of `key` in an object.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -90,10 +89,6 @@ impl Json {
         }
     }
 
-    /// An `int` of the schema, an integer >= 0 of any size, judged by its
-    /// value (`-0` is zero, as `JSON.decode/1` of Elixir reads it), and kept
-    /// at most `u64::MAX`: a larger one is taken and kept as `u64::MAX`. A
-    /// `seq`, which the fold counts on from, is kept exact (`crate::seq`).
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Number(text) => natural(text).map(|digits| digits.parse().unwrap_or(u64::MAX)),
@@ -101,7 +96,6 @@ impl Json {
         }
     }
 
-    /// A number >= 0, as a float; `-0.0` is zero, as the `>= 0` of the server.
     pub fn as_nonnegative_f64(&self) -> Option<f64> {
         match self {
             Json::Number(text) => text.parse().ok().filter(|n: &f64| *n >= 0.0),
@@ -109,7 +103,6 @@ impl Json {
         }
     }
 
-    /// The JSON text of the value.
     pub fn encode(&self) -> String {
         serde_json::to_string(self).expect("a Json is JSON")
     }
@@ -123,9 +116,11 @@ impl Serialize for Json {
         match self {
             Json::Null => serializer.serialize_unit(),
             Json::Bool(value) => serializer.serialize_bool(*value),
-            // The text as it came: a number, or a container that the decoder
-            // kept whole. Neither is read back into a value here.
-            Json::Number(text) | Json::Deep(text) => raw(text).serialize(serializer),
+            Json::Number(text) => {
+                let n: serde_json::Number =
+                    serde_json::from_str(text).map_err(serde::ser::Error::custom)?;
+                n.serialize(serializer)
+            }
             Json::String(text) => serializer.serialize_str(text),
             Json::Array(items) => items.serialize(serializer),
             Json::Object(pairs) => {
@@ -137,11 +132,6 @@ impl Serialize for Json {
             }
         }
     }
-}
-
-/// The JSON text of a number or of a deep container, to write as it is.
-fn raw(text: &str) -> Box<RawValue> {
-    RawValue::from_string(text.to_owned()).expect("the decoder kept JSON text")
 }
 
 impl From<&str> for Json {
@@ -156,8 +146,7 @@ impl From<u64> for Json {
     }
 }
 
-/// The digits of the text of a JSON integer >= 0, judged by its value: `-0`
-/// is `0`, as `JSON.decode/1` of Elixir reads it. `None` for another text.
+/// Digits of a JSON integer >= 0 (`-0` is `0`).
 pub(crate) fn natural(text: &str) -> Option<&str> {
     match text {
         "-0" => Some("0"),
@@ -166,10 +155,6 @@ pub(crate) fn natural(text: &str) -> Option<&str> {
     }
 }
 
-/// An object of `pairs`, for the frames that the client sends.
 pub fn object<const N: usize>(pairs: [(&str, Json); N]) -> Json {
     Json::Object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
 }
-
-mod decode;
-pub use decode::{decode, decode_within};

@@ -406,19 +406,14 @@ fn check_answer(answer: &Json) -> Result<(), Invalid> {
     if !matches!(answer, Json::Object(_)) {
         return Err(Invalid::AnswerNotObject);
     }
-    let bytes = ui_block::size(answer).map_err(|_| Invalid::AnswerInteger)?;
+    check_texts(answer)?;
+    let bytes = ui_block::size(answer).map_err(|_| Invalid::AnswerNotJson)?;
     if bytes > MAX_ANSWER_BYTES {
         return Err(Invalid::AnswerTooLarge);
     }
-    check_texts(answer)
+    Ok(())
 }
 
-/// The raw texts of `value`: a number parses as a JSON integer, and a
-/// container kept as its text (`Json::Deep`) parses as JSON with the same
-/// rule inside. A host can make a value whose text is not JSON, and the frame
-/// that carries it would close the connection; a number that is not an
-/// integer can change its encode size on the server, so the answer is refused
-/// before it goes.
 fn check_texts(value: &Json) -> Result<(), Invalid> {
     match value {
         Json::Null | Json::Bool(_) | Json::String(_) => Ok(()),
@@ -435,10 +430,6 @@ fn check_texts(value: &Json) -> Result<(), Invalid> {
         }
         Json::Array(items) => items.iter().try_for_each(check_texts),
         Json::Object(pairs) => pairs.iter().try_for_each(|(_, value)| check_texts(value)),
-        Json::Deep(text) => {
-            let decoded = json::decode(text).map_err(|_| Invalid::AnswerNotJson)?;
-            check_texts(&decoded)
-        }
     }
 }
 

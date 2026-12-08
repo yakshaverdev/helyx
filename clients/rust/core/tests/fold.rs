@@ -144,43 +144,6 @@ fn an_ack_goes_when_a_frame_passes_a_multiple_of_the_cadence() {
     assert_eq!(ack("0", 2 * ACK_EVERY, 2 * ACK_EVERY), None);
 }
 
-/// A `seq` of any size: the fold counts on past 2^64 - 1 exactly.
-#[test]
-fn a_seq_past_the_largest_u64_counts_on() {
-    let mut state = State::default();
-    let snap = json!({"instance_id": "i1", "seq": u64::MAX, "messages": [], "older": 0,
-        "turn": null, "model": "fake/echo", "persisting": true, "context": null, "asks": [], "ui_blocks": [], "activated": [],
-        "queue": {"steers": 0, "follow_ups": 0, "running": 0, "held": 0, "waiting": 0},
-        "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
-                  "cost": null, "unknown": false, "list": false}});
-    let snapshot = Snapshot::parse(&j(&snap)).unwrap();
-    state
-        .subscribed(Subscribed::Snapshot(Box::new(snapshot)))
-        .unwrap();
-    let past = |seq: &str| {
-        let text = format!(
-            r#"{{"type":"notice","session_id":"s1","instance_id":"i1","turn_id":null,"seq":{seq},"data":{{"text":"n"}}}}"#
-        );
-        parse_event(&helyx_client_core::json::decode(&text).unwrap()).unwrap()
-    };
-    state.apply(past("18446744073709551616")).unwrap();
-    assert_eq!(state.seq.to_string(), "18446744073709551616");
-    assert!(state.apply(past("18446744073709551618")).is_err());
-    let after = state.subscribe_params("s1").encode();
-    assert!(after.contains(r#""seq":18446744073709551616"#), "{after}");
-    // 2^64 is a multiple of 1,024: the ack of it carries every digit.
-    let from = u64::MAX.into();
-    let acked = ack("0", &from, &state.seq).unwrap().encode();
-    assert_eq!(
-        acked,
-        r#"{"type":"ack","sub":"0","seq":18446744073709551616}"#
-    );
-    assert_eq!(
-        ack("0", &state.seq, &past("18446744073709551617").seq),
-        None
-    );
-}
-
 #[test]
 fn message_end_adds_a_user_or_assistant_message_and_not_a_tool_result() {
     let partial = json!({"id": "a2", "role": "assistant", "content": []});

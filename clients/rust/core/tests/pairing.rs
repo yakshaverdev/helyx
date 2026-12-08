@@ -217,18 +217,21 @@ fn the_signature_text_is_the_bytes_of_the_server() {
 
 #[test]
 fn the_hello_of_a_token_and_of_no_token() {
-    let frame = hello(Credential::token("secret"));
-    assert_eq!(
-        frame,
-        decode(&format!(
+    let eq = |a: Json, b: &str| {
+        let left: serde_json::Value = serde_json::from_str(&a.encode()).unwrap();
+        let right: serde_json::Value = serde_json::from_str(b).unwrap();
+        assert_eq!(left, right);
+    };
+    eq(
+        hello(Credential::token("secret")),
+        &format!(
             r#"{{"type":"hello","protocol":15,"proof":"{}"}}"#,
             proof("secret", &NONCE)
-        ))
-        .unwrap()
+        ),
     );
-    assert_eq!(
+    eq(
         hello(Credential::none()),
-        decode(r#"{"type":"hello","protocol":15}"#).unwrap()
+        r#"{"type":"hello","protocol":15}"#,
     );
 }
 
