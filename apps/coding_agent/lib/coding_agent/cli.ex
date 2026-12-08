@@ -38,9 +38,9 @@ defmodule CodingAgent.CLI do
   alias CodingAgent.CLI.Pair
   alias CodingAgent.Lease
   alias CodingAgent.Print
+  alias Helyx.Client.Wire.Connection
   alias Helyx.Tool.Bash
   alias Helyx.TUI.SessionList
-  alias Helyx.TUI.Wire.Connection
 
   # Each switch once, with its type, its form, and its help line: the parse,
   # the option list of an error, and `--help` read this list.
@@ -123,19 +123,20 @@ defmodule CodingAgent.CLI do
   def main(argv, halt \\ &:erlang.halt(&1, flush: false)) do
     release_version = System.get_env("RELEASE_VSN")
     launcher = System.get_env("HELYX_LAUNCHER")
+    server_log = System.get_env("HELYX_SERVER_LOG")
 
     case Lease.acquire(System.get_env()) do
       {:ok, lease} ->
         System.put_env(command_env(System.get_env()))
         # Print mode ends the VM itself, so the lease goes before its halt;
-        # every other end returns from `start/4` and runs the `after`.
+        # every other end returns from `start/5` and runs the `after`.
         halt = fn status ->
           Lease.release(lease)
           halt.(status)
         end
 
         try do
-          result(start(argv, release_version, launcher, halt))
+          result(start(argv, release_version, launcher, server_log, halt))
         after
           Lease.release(lease)
         end
@@ -166,7 +167,7 @@ defmodule CodingAgent.CLI do
     deleted =
       for {name, _value} <- env,
           String.starts_with?(name, "RELEASE_") or
-            name in ~w(ROOTDIR BINDIR EMU PROGNAME HELYX_LAUNCHER),
+            name in ~w(ROOTDIR BINDIR EMU PROGNAME HELYX_LAUNCHER HELYX_SERVER_LOG),
           do: {name, nil}
 
     [{"PATH", command_path(env)} | deleted]
@@ -186,7 +187,7 @@ defmodule CodingAgent.CLI do
 
   # `serve` and `pair` are the first argument only, as in the
   # launcher of the release.
-  defp start(argv, release_version, launcher, halt) do
+  defp start(argv, release_version, launcher, server_log, halt) do
     {command, argv} =
       case argv do
         [command | rest] when command in ["serve", "pair"] -> {command, rest}
@@ -197,7 +198,7 @@ defmodule CodingAgent.CLI do
       cond do
         opts[:help] -> IO.write(@help)
         opts[:version] -> IO.puts("helyx " <> version(release_version))
-        command == "serve" -> serve(opts, args)
+        command == "serve" -> serve(opts, args, server_log)
         command == "pair" -> Pair.run(opts, args, sessions_dir())
         true -> start_agent(opts, args, launcher, halt)
       end
@@ -237,13 +238,13 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  defp serve(opts, []) do
+  defp serve(opts, [], server_log) do
     with :ok <- serve_switches(opts),
          {:ok, ip} <- ip(Keyword.get(opts, :host, "127.0.0.1")),
          {:ok, port} <- port(Keyword.get(opts, :port, 0)),
          {:ok, public} <- Pair.public_option(opts[:public]),
          {:ok, _apps} <- Application.ensure_all_started(:coding_agent) do
-      result =
+      run = fn ->
         CodingAgent.Serve.run(
           sessions_dir: sessions_dir(),
           model: Keyword.get(opts, :model, @default_model),
@@ -251,13 +252,19 @@ defmodule CodingAgent.CLI do
           port: port,
           public: public
         )
+      end
+
+      result =
+        if server_log,
+          do: CodingAgent.LogFile.run(server_log, fn _held -> run.() end),
+          else: run.()
 
       # The folder in a line comes from the configuration.
       with {:error, text} <- result, do: {:error, CodingAgent.clean_line(text)}
     end
   end
 
-  defp serve(_opts, args),
+  defp serve(_opts, args, _server_log),
     do: {:error, "serve takes no directory argument, got: #{inspect(args)}"}
 
   defp serve_switches(opts) do

@@ -1,7 +1,7 @@
-defmodule Helyx.TUI.Wire.UIBlocks do
+defmodule Helyx.Client.Wire.UIBlocks do
   @moduledoc false
   # The UI blocks of the wire as Core values (`docs/features/wire-protocol.md`,
-  # `docs/features/ui-blocks.md`), for `Helyx.TUI.Wire.Decode`. A block is
+  # `docs/features/ui-blocks.md`), for `Helyx.Client.Wire.Decode`. A block is
   # checked as Core admits it: the envelope, a JSON object of at most
   # 65,536 bytes of JSON, and integers of at most 100 digits
   # (`Helyx.UIBlock.check/1`). The kind is not read for its meaning: a kind

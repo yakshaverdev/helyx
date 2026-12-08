@@ -1,6 +1,6 @@
-defmodule Helyx.TUI.Wire.Writer do
+defmodule Helyx.Client.Wire.Writer do
   @moduledoc false
-  # The writer of `Helyx.TUI.Wire.Connection` (docs/features/tui-attach.md,
+  # The writer of `Helyx.Client.Wire.Connection` (docs/features/tui-attach.md,
   # decision 15): it sends the frames in their order on the socket of the
   # connection, which stays the controlling process and reads, so the
   # connection reads while a frame goes out. It answers each batch with its

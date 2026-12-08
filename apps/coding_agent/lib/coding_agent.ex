@@ -7,10 +7,11 @@ defmodule CodingAgent do
   `helyx` release or `mix helyx`. The server is `CodingAgent.Serve`.
   """
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.Connection
   alias Helyx.TUI.Link
-  alias Helyx.TUI.Wire.Connection
 
-  require Link
+  require Wire
 
   @plugins [
     Helyx.Provider.OpenAI.Go,
@@ -136,7 +137,7 @@ defmodule CodingAgent do
   Runs the TUI over the wire until the user quits
   (`docs/features/tui-attach.md`, decisions 8 and 9). `socket` and `ws` are
   from `CodingAgent.Attach.connect/1`, which the caller owns and gives to
-  the connection (`Helyx.TUI.Wire.Connection`); the TUI takes the connection
+  the connection (`Helyx.Client.Wire.Connection`); the TUI takes the connection
   and ends it at its quit. The options are `:cwd`, `:resume`, and `:model`
   as for `print/3` with no `:prompt`; `:model` is optional: with none, a new
   session gets the default model of the server; `resume: id` takes no
@@ -252,7 +253,7 @@ defmodule CodingAgent do
   its sentence; any other error is a failed start, and its sentence comes
   after `could not start the agent: `; `{:not_a_directory, cwd}`,
   `{:attach, text}`, and `{:connection_down, reason}` are whole lines with
-  no prefix. The errors of the wire are texts of `Helyx.TUI.Link`, and
+  no prefix. The errors of the wire are texts of `Helyx.Client.Wire`, and
   `{:start_failed, text}` is the text of the server. An error with no
   clause prints through `Helyx.Reason.text/1`, so it holds no stacktrace.
   Every result gets the clean pass of `clean_line/1`.
@@ -276,7 +277,7 @@ defmodule CodingAgent do
   # A line of `CodingAgent.Attach.connect/1`, and the end of the connection
   # of a TUI over the wire: whole lines, with no prefix.
   defp line({:attach, text}), do: text
-  defp line({:connection_down, reason}), do: Link.down_text(reason)
+  defp line({:connection_down, reason}), do: Wire.down_text(reason)
 
   # The way out comes first: the cut of the line keeps it.
   defp line({:reattach, reason}),
@@ -312,7 +313,7 @@ defmodule CodingAgent do
   # The errors of a start or a resume over the wire.
   defp sentence(:too_many_sessions), do: "the server runs as many sessions as it can"
   defp sentence({:start_failed, text}), do: text
-  defp sentence(reason) when Link.wire_error?(reason), do: Link.error_text(reason)
+  defp sentence(reason) when Wire.wire_error?(reason), do: Wire.error_text(reason)
 
   # The exit of the TUI when its session ends, or of print mode when the
   # session ends under it.

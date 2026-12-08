@@ -1,17 +1,17 @@
-defmodule Helyx.TUI.Wire do
+defmodule Helyx.Client.Wire do
   @moduledoc """
-  The wire client of the TUI: a WebSocket connection to `helyx serve` over
-  TCP and the handshake of `docs/features/wire-protocol.md` (O1). The rules
-  of the client are in `docs/features/tui-attach.md`.
+  Shared WebSocket wire client for `helyx serve` over TCP and the handshake of
+  `docs/features/wire-protocol.md` (O1). Used by the TUI, print mode, `serve`,
+  `attach`, and `pair`.
 
   Mint upgrades the connection and encodes and decodes the WebSocket frames
   (`Mint.WebSocket`); the socket stays a raw `:gen_tcp` socket that the
   connection process reads and the writer process writes (decision 15).
   """
 
+  alias Helyx.Client.Wire.Reader
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
-  alias Helyx.TUI.Wire.Reader
 
   # Mint.WebSocket.recv/3 types the connection of its error as its opaque
   # WebSocket type, and Reader.read/2 takes that opaque type, so Dialyzer
@@ -50,8 +50,43 @@ defmodule Helyx.TUI.Wire do
     IO.iodata_length(JSON.encode_to_iodata!(frame)) <= Frame.max_request()
   end
 
-  @doc "Whether a frame of the TUI can carry the server string `s`, a sub id of an ack."
+  @doc "Whether a frame of the wire client can carry the server string `s`, a sub id of an ack."
   defguard carries?(s) when byte_size(s) <= @max_carried
+
+  # Wire error codes that come from the transport or Hub rather than Core.
+  @wire_errors ~w(timeout busy closed failed too_large forbidden too_many_records
+                  too_many_projects unknown_project unknown_token too_many_schedules
+                  unknown_schedule)a
+
+  @doc "Whether `reason` is a wire-level error code."
+  defguard wire_error?(reason) when reason in @wire_errors
+
+  @doc "Human-readable text for a wire-level error code (at most 27 bytes)."
+  @spec error_text(atom()) :: String.t()
+  def error_text(:timeout), do: "no answer from the server"
+  def error_text(:busy), do: "too many requests wait"
+  def error_text(:closed), do: "no connection to the server"
+  def error_text(:failed), do: "the server failed"
+  def error_text(:too_large), do: "over the request bound"
+  def error_text(:forbidden), do: "not allowed for this user"
+  def error_text(:too_many_records), do: "too many sessions of a user"
+  def error_text(:too_many_projects), do: "too many projects"
+  def error_text(:unknown_project), do: "no such project"
+  def error_text(:unknown_token), do: "no such token"
+  def error_text(:too_many_schedules), do: "too many schedules"
+  def error_text(:unknown_schedule), do: "no such schedule"
+
+  @doc "Human-readable text for a wire connection termination reason."
+  @spec down_text(term()) :: String.t()
+  def down_text({:shutdown, :broken}), do: "the server broke the wire contract"
+  def down_text({:shutdown, {:closed, 4408}}), do: "the server closed a slow connection"
+  def down_text({:shutdown, {:closed, _code}}), do: "the server closed the connection"
+
+  def down_text(reason) when wire_error?(reason),
+    do: "could not subscribe to the session: " <> error_text(reason)
+
+  def down_text({:reconnect, text}), do: "lost the connection to the server: " <> text
+  def down_text(_reason), do: "the connection to the server ended"
 
   @doc """
   Connects to the server at `ip` and `port`, upgrades the connection, and

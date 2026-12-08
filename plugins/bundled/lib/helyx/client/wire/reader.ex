@@ -1,4 +1,4 @@
-defmodule Helyx.TUI.Wire.Reader do
+defmodule Helyx.Client.Wire.Reader do
   @moduledoc false
   # The messages of the server in the bytes that arrive on the socket,
   # decoded by `Mint.WebSocket.decode/2`: complete texts, oldest first, and

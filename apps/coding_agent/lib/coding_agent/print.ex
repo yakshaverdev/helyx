@@ -8,11 +8,11 @@ defmodule CodingAgent.Print do
   ends the session first. The design is in `docs/features/print-mode.md`.
   """
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.Connection
   alias Helyx.{Event, Message, Reason}
-  alias Helyx.TUI.Link
-  alias Helyx.TUI.Wire.Connection
 
-  require Link
+  require Wire
 
   defmodule Wait do
     @moduledoc false
@@ -182,7 +182,7 @@ defmodule CodingAgent.Print do
 
   # A wire error has the text of the footer of the TUI; any other error is
   # the term as inspect/1 shows it.
-  defp prompt_error(reason) when Link.wire_error?(reason), do: Link.error_text(reason)
+  defp prompt_error(reason) when Wire.wire_error?(reason), do: Wire.error_text(reason)
   defp prompt_error(reason), do: inspect(reason)
 
   defp wait(ref, sub, state) do

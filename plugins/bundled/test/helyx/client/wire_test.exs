@@ -1,4 +1,4 @@
-defmodule Helyx.TUI.WireTest do
+defmodule Helyx.Client.WireTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.WireClient,
@@ -13,9 +13,9 @@ defmodule Helyx.TUI.WireTest do
       client_frame: 1
     ]
 
+  alias Helyx.Client.Wire
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
-  alias Helyx.TUI.Wire
 
   @token "the-token"
   @loopback {127, 0, 0, 1}

@@ -7,7 +7,7 @@ defmodule CodingAgent.PrintTest do
   import Helyx.Test.Events, only: [wait_until: 1]
 
   alias CodingAgent.{Attach, CLI, Print}
-  alias Helyx.TUI.Wire.Connection
+  alias Helyx.Client.Wire.Connection
 
   @moduletag :tmp_dir
 
@@ -186,7 +186,7 @@ defmodule CodingAgent.PrintTest do
     Print.main(
       fn ->
         {:ok, socket, ws} =
-          Helyx.TUI.Wire.connect(
+          Helyx.Client.Wire.connect(
             {127, 0, 0, 1},
             server.port,
             fn -> "token" end,

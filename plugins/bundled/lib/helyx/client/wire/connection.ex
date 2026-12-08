@@ -1,7 +1,7 @@
-defmodule Helyx.TUI.Wire.Connection do
+defmodule Helyx.Client.Wire.Connection do
   @moduledoc """
   The wire session of a client of the server (`docs/features/tui-attach.md`, decision 7): one process that owns
-  the socket of `Helyx.TUI.Wire.connect/4` after `welcome`, sends the requests of the TUI and
+  the socket of `Helyx.Client.Wire.connect/4` after `welcome`, sends requests and
   matches their replies by id, decodes each frame with the bounds and the schema of the wire
   (decisions 13 and 14), turns the events of a subscription into `Helyx.Event` structs, sends
   the acks, and answers the pings.
@@ -24,17 +24,17 @@ defmodule Helyx.TUI.Wire.Connection do
   writer; one more gives `{:error, :busy}` and sends nothing. After the end of the connection an
   operation gives `{:error, :closed}`. A request over the request bound of the server gives
   `{:error, :too_large}` and sends nothing; a sub id that no frame carries is not acked, and its
-  detach drops it with no request (`Helyx.TUI.Wire`).
+  detach drops it with no request (`Helyx.Client.Wire`).
   """
 
   use GenServer
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.{Decode, Reader, Subscriptions, Writer}
   alias Helyx.Event
   alias Helyx.Session.File.Scan
   alias Helyx.Session.Snapshot
   alias Helyx.Transport.WebSocket.{Frame, Ops}
-  alias Helyx.TUI.Wire
-  alias Helyx.TUI.Wire.{Decode, Reader, Subscriptions, Writer}
 
   # Past the server deadline: the slot wait, the encode, two Hub calls (hub.md, decision 5).
   @margin_ms 5_000 + 2 * 5_000
@@ -52,7 +52,7 @@ defmodule Helyx.TUI.Wire.Connection do
           status: :idle | :running
         }
 
-  @doc "Starts the connection on `socket` and the WebSocket state of `Helyx.TUI.Wire.connect/4`. Returns the connection and the caller's monitor of it."
+  @doc "Starts the connection on `socket` and the WebSocket state of `Helyx.Client.Wire.connect/4`. Returns the connection and the caller's monitor of it."
   @spec open(:gen_tcp.socket(), term()) :: {:ok, pid(), reference()}
   def open(socket, ws) do
     {:ok, conn} = GenServer.start(__MODULE__, {self(), socket, ws})

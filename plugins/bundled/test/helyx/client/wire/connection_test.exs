@@ -1,4 +1,4 @@
-defmodule Helyx.TUI.Wire.ConnectionTest do
+defmodule Helyx.Client.Wire.ConnectionTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.WireClient,
@@ -13,14 +13,16 @@ defmodule Helyx.TUI.Wire.ConnectionTest do
 
   import Helyx.Test.Events, only: [wait_until: 1]
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.Connection
   alias Helyx.{Event, Message}
   alias Helyx.Session.Snapshot
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
   alias Helyx.Transport.WebSocket.Wire, as: ServerWire
-  alias Helyx.TUI.{Link, Wire}
-  require Helyx.TUI.{Link, Wire}
-  alias Helyx.TUI.Wire.Connection
+  alias Helyx.TUI.Link
+  require Helyx.Client.Wire
+  require Helyx.TUI.Link
 
   @loopback {127, 0, 0, 1}
   @max_joined 26_214_400

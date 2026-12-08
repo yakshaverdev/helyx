@@ -6,8 +6,8 @@ defmodule CodingAgent.CLI.Pair do
   # folder as a second start does, makes one link with `pair.create`, and
   # prints it.
 
+  alias Helyx.Client.Wire.Connection
   alias Helyx.Transport.WebSocket.Pairing
-  alias Helyx.TUI.Wire.Connection
 
   # The command, for the data folder `dir`.
   def run(opts, [], dir) do

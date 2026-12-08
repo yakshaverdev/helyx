@@ -553,19 +553,19 @@ defmodule CodingAgent.ServeTest do
     assert length(times) in 2..50
 
     # A program on the port that never answers: each connect gets the bound
-    # of 5,000 ms, which `Helyx.TUI.Wire.connect/4` keeps (its tests).
+    # of 5,000 ms, which `Helyx.Client.Wire.connect/4` keeps (its tests).
     {:ok, mute} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
     {:ok, port} = :inet.port(mute)
     write_file(file, port)
     start = System.monotonic_time(:millisecond)
 
-    {result, traces} = calls([{Helyx.TUI.Wire, :connect, 4}], fn -> run([]) end)
+    {result, traces} = calls([{Helyx.Client.Wire, :connect, 4}], fn -> run([]) end)
 
     elapsed = System.monotonic_time(:millisecond) - start
     assert {1, "", ^line} = result
 
     timeouts =
-      for {:trace, _pid, :call, {Helyx.TUI.Wire, :connect, [_ip, ^port, _token, timeout]}} <-
+      for {:trace, _pid, :call, {Helyx.Client.Wire, :connect, [_ip, ^port, _token, timeout]}} <-
             traces,
           do: timeout
 

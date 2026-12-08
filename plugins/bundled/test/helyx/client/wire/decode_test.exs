@@ -1,6 +1,7 @@
-defmodule Helyx.TUI.Wire.DecodeTest do
+defmodule Helyx.Client.Wire.DecodeTest do
   use ExUnit.Case, async: true
 
+  alias Helyx.Client.Wire.Decode
   alias Helyx.{Event, Message}
   alias Helyx.Message.{Text, Thinking, ToolCall}
   alias Helyx.Session.File.Scan
@@ -9,7 +10,6 @@ defmodule Helyx.TUI.Wire.DecodeTest do
   alias Helyx.TUI.{CallLine, Footer, Link, ViewModel}
   alias Helyx.TUI.Transcript.Item
   alias Helyx.TUI.ViewModel.Cut
-  alias Helyx.TUI.Wire.Decode
 
   require Link
 

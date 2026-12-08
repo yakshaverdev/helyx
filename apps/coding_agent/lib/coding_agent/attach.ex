@@ -2,16 +2,16 @@ defmodule CodingAgent.Attach do
   @moduledoc """
   The client side of `helyx serve`: finds the server of a data folder by its
   server file and its lock, or waits for one that the launcher or this VM
-  starts, and connects to it over the wire (`Helyx.TUI.Wire`). The rules
+  starts, and connects to it over the wire (`Helyx.Client.Wire`). The rules
   are in `docs/features/tui-attach.md`.
   """
 
   import Bitwise
 
   alias CodingAgent.Serve
+  alias Helyx.Client.Wire
   alias Helyx.Session.Lock
   alias Helyx.Transport.WebSocket
-  alias Helyx.TUI.Wire
 
   # An attempt while the server is starting, once each poll, as a second
   # start reads the server file (`Serve.wait_ms/0`).
@@ -39,7 +39,7 @@ defmodule CodingAgent.Attach do
   @doc """
   Connects to the server of the data folder `dir`. Returns
   `{:ok, socket, ws}` after `welcome`, with the socket owned by the caller
-  and the WebSocket state for `Helyx.TUI.Wire.Connection.open/2`, `:none`
+  and the WebSocket state for `Helyx.Client.Wire.Connection.open/2`, `:none`
   when no server runs, or `{:error, text}` with one line. While the lock is
   held, a missing or invalid server file and a failed connect mean that the
   server is starting: the attempt runs again every #{@poll_ms} ms, and none
@@ -60,8 +60,7 @@ defmodule CodingAgent.Attach do
   (`docs/features/tui-attach.md`, decision 10). The server runs in a
   session of its own, so no signal of the terminal reaches it, with stdin
   on `/dev/null` and its output added to `<dir>/server.log`, which must be
-  a regular file or not there. perl must be on the PATH: `CodingAgent.CLI`
-  checks it before a start. Returns `{:ok, socket, ws}` or `{:error, text}`.
+  a regular file or not there. Returns `{:ok, socket, ws}` or `{:error, text}`.
   """
   @spec start(Path.t(), Path.t()) ::
           {:ok, :gen_tcp.socket(), term()} | {:error, String.t()}
@@ -120,86 +119,75 @@ defmodule CodingAgent.Attach do
   # The last attempt that starts, and the bound that the line names.
   defp deadline(ms), do: %{at: System.monotonic_time(:millisecond) + ms, ms: ms}
 
-  # perl forks the server and exits at once; the child leaves the session
-  # of the terminal (`setsid`), so it is in a new process group too, and
-  # execs the launcher. The open does not wait, as the lock does not: a
-  # FIFO at the path of the log fails it, or the check of a regular file.
-  # A second child is the one sink of the log: the server writes to a
-  # pipe, and the sink appends to `server.log`, starts a new file before a
-  # write would pass the cap of `CodingAgent.LogFile.max_bytes/0`, and
-  # keeps one older file as `server.log.0`. Its stdout and stderr go to
-  # `/dev/null`, so the port of the caller closes with its own process.
-  @spawn ~S"""
-  use POSIX ();
-  use Fcntl qw(O_WRONLY O_APPEND O_CREAT O_NONBLOCK);
-  my ($launcher, $log, $cap) = @ARGV;
-  $cap = int($cap);
-  sysopen(my $check, $log, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0600) or die "$log: $!\n";
-  -f $check or die "$log: not a regular file\n";
-  close($check);
-  pipe(my $read, my $write) or die "helyx: pipe: $!\n";
-  my $drain = fork // die "fork: $!\n";
-  if (!$drain) {
-    close($write);
-    POSIX::setsid();
-    open(STDOUT, ">", "/dev/null") or exit 1;
-    open(STDERR, ">&", STDOUT) or exit 1;
-    sysopen(my $out, $log, O_WRONLY | O_APPEND | O_CREAT, 0600) or exit 1;
-    my $size = -s $log;
-    my $rotate = sub {
-      close($out);
-      rename($log, "$log.0");
-      sysopen($out, $log, O_WRONLY | O_APPEND | O_CREAT, 0600) or exit 1;
-      $size = 0;
-    };
-    $rotate->() if $size >= $cap;
-    my $buf;
-    while (my $n = sysread($read, $buf, 65536)) {
-      my $off = 0;
-      while ($off < $n) {
-        my $nl = index($buf, "\n", $off);
-        my $end = $nl < 0 ? $n : $nl + 1;
-        my $piece = substr($buf, $off, $end - $off);
-        $off = $end;
-        while (length $piece) {
-          $rotate->() if $size >= $cap;
-          my $room = $cap - $size;
-          my $part = length($piece) > $room ? substr($piece, 0, $room) : $piece;
-          syswrite($out, $part);
-          $size += length($part);
-          $piece = substr($piece, length($part));
-        }
-      }
-    }
-    close($out);
-    exit 0;
-  }
-  close($read);
-  my $pid = fork // die "fork: $!\n";
-  exit 0 if $pid;
-  POSIX::setsid();
-  open(STDIN, "<", "/dev/null") && open(STDOUT, ">&", $write) && open(STDERR, ">&", $write)
-    or die "helyx: $!\n";
-  close($write);
-  exec { $launcher } $launcher, "serve" or die "helyx: $launcher: $!\n";
+  # Detaches `launcher serve` into its own session (or process group on systems
+  # without `setsid`), with stdin on `/dev/null` and stdout/stderr appended to
+  # `server.log`. Runtime logs from `helyx serve` rotate via OTP `:logger_std_h`
+  # (`CodingAgent.LogFile`) when `HELYX_SERVER_LOG` is set.
+  @detach ~S"""
+  if command -v setsid >/dev/null 2>&1; then
+    setsid /bin/sh -c 'exec "$1" serve' helyx "$1" </dev/null >>"$2" 2>&1 &
+  else
+    set -m
+    trap '' HUP
+    /bin/sh -c 'exec "$1" serve' helyx "$1" </dev/null >>"$2" 2>&1 &
+  fi
   """
 
-  # `CodingAgent.CLI` starts a server only with perl on the PATH. `--`
-  # keeps a launcher path that starts with `-` an argument.
   defp spawn_server(launcher, log) do
-    cap = Integer.to_string(CodingAgent.LogFile.max_bytes())
-    args = ["-e", @spawn, "--", launcher, log, cap]
+    with :ok <- prepare_log(log, CodingAgent.LogFile.max_bytes()) do
+      env = [{"HELYX_SERVER_LOG", log}]
 
-    case System.cmd("perl", args, stderr_to_stdout: true) do
-      {_out, 0} -> :ok
-      {out, _status} -> {:error, "could not start a server: " <> last_line(out)}
+      case System.cmd("/bin/sh", ["-c", @detach, "helyx", launcher, log],
+             stderr_to_stdout: true,
+             env: env
+           ) do
+        {_out, 0} -> :ok
+        {out, _status} -> {:error, "could not start a server: " <> String.trim(out)}
+      end
     end
   end
 
-  # perl dies with one line, after any warning of its own, such as one of
-  # a locale that is not there.
-  defp last_line(out) do
-    out |> String.trim() |> String.split("\n") |> List.last()
+  # Verifies `log` is a regular file (or absent) without blocking on a FIFO,
+  # rotates it to `<log>.0` if already at or over `cap`, and checks it opens
+  # for append (creating it with mode 0600 when absent).
+  defp prepare_log(log, cap) do
+    case File.lstat(log) do
+      {:ok, %File.Stat{type: :regular, size: size}} ->
+        with :ok <- maybe_rotate(log, size, cap), do: open_log(log, false)
+
+      {:error, :enoent} ->
+        open_log(log, true)
+
+      {:ok, %File.Stat{}} ->
+        {:error, "could not start a server: #{log}: not a regular file"}
+
+      {:error, reason} ->
+        {:error, "could not start a server: #{log}: #{:file.format_error(reason)}"}
+    end
+  end
+
+  defp maybe_rotate(log, size, cap) when size >= cap do
+    case File.rename(log, log <> ".0") do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        {:error, "could not start a server: #{log}: #{:file.format_error(reason)}"}
+    end
+  end
+
+  defp maybe_rotate(_log, _size, _cap), do: :ok
+
+  defp open_log(log, new?) do
+    case File.open(log, [:append, :raw, :binary]) do
+      {:ok, fd} ->
+        _ = File.close(fd)
+        if new?, do: _ = File.chmod(log, 0o600)
+        :ok
+
+      {:error, reason} ->
+        {:error, "could not start a server: #{log}: #{:file.format_error(reason)}"}
+    end
   end
 
   # A user who can write the data folder could write a server file that

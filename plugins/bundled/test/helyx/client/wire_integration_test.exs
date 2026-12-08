@@ -1,15 +1,15 @@
-defmodule Helyx.TUI.WireIntegrationTest do
+defmodule Helyx.Client.WireIntegrationTest do
   # The wire client against the real `Helyx.Transport.WebSocket` server: the
   # upgrade, a large text in parts, a ping and its pong, a close with 1000,
   # a close with 4400, and an abrupt close.
   use ExUnit.Case, async: true
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.{Connection, Reader}
   alias Helyx.Provider.Fake
   alias Helyx.Test.{Events, WireClient}
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
-  alias Helyx.TUI.Wire
-  alias Helyx.TUI.Wire.{Connection, Reader}
 
   @loopback {127, 0, 0, 1}
 
@@ -118,7 +118,7 @@ defmodule Helyx.TUI.WireIntegrationTest do
     end
   end
 
-  # The next close of the server, by `Helyx.TUI.Wire.Reader`.
+  # The next close of the server, by `Helyx.Client.Wire.Reader`.
   defp read(socket, ws) do
     case Reader.read(ws, next_bytes(socket)) do
       {:ok, messages, ws} ->

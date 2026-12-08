@@ -1,12 +1,12 @@
-defmodule Helyx.TUI.Wire.UIBlocksTest do
+defmodule Helyx.Client.Wire.UIBlocksTest do
   # The decode of the UI blocks of the wire in the client of the TUI
   # (`docs/features/wire-protocol.md`, `docs/features/ui-blocks.md`).
   use ExUnit.Case, async: true
 
+  alias Helyx.Client.Wire.Decode
   alias Helyx.{Event, Message, UIBlock}
   alias Helyx.Session.{Snapshot, Totals}
   alias Helyx.Transport.WebSocket.{Frame, Wire}
-  alias Helyx.TUI.Wire.Decode
 
   @call %Message.ToolCall{id: "c1", name: "bash", arguments: %{}}
   @block %{"kind" => "progress", "text" => "1 of 3", "done" => 1, "of" => 3}

@@ -1,4 +1,4 @@
-defmodule Helyx.TUI.Wire.Subscriptions do
+defmodule Helyx.Client.Wire.Subscriptions do
   @moduledoc false
   # The subscriptions of one connection (`docs/features/tui-attach.md`,
   # decisions 7, 11, and 18): which `sub` is live or dropped, what the owner
@@ -7,7 +7,7 @@ defmodule Helyx.TUI.Wire.Subscriptions do
   # sub that no frame carries is dropped, with no request, until the server
   # ends it (wire-protocol.md, O4).
 
-  require Helyx.TUI.Wire, as: Wire
+  require Helyx.Client.Wire, as: Wire
 
   alias Helyx.Event
 

@@ -9,9 +9,10 @@ defmodule Helyx.Test.TUIWire do
 
   import ExUnit.Callbacks, only: [start_supervised!: 2]
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.Connection
   alias Helyx.Transport.WebSocket
-  alias Helyx.TUI.{Link, Wire}
-  alias Helyx.TUI.Wire.Connection
+  alias Helyx.TUI.Link
 
   # `session` of Core over a new connection of the caller, which the TUI
   # takes at its mount.

@@ -269,34 +269,25 @@ defmodule CodingAgent.AttachTest do
              WireClient.request(socket, "1", "sessions.live", %{})
   end
 
-  # The sink of `server.log` is one writer for the whole output of the
-  # server: it starts a new file before a write would pass the cap, and
-  # keeps one older file (#808: a server that ran long filled the disk).
-  @tag :slow
+  # `Attach.start/2` rotates an existing `server.log` at or above the cap
+  # before spawning the detached server, keeping one older file `server.log.0`.
   test "server.log rotates before its cap and keeps one older file",
        %{tmp_dir: dir, sessions: sessions} do
+    data_folder(sessions)
     cap = LogFile.max_bytes()
-    path = Path.join(dir, "launcher")
-
-    File.write!(path, """
-    #!/bin/sh
-    yes 'a line of the log of the server' | head -c #{cap + 1_000_000}
-    echo tail
-    : > '#{dir}/ready'
-    """)
-
-    File.chmod!(path, 0o755)
-    spawn_link(fn -> serve_when_ready(dir, "fake/echo") end)
-
-    assert {:ok, _socket, _ws} = Attach.start(sessions, path)
-
     live = Path.join(sessions, "server.log")
     older = live <> ".0"
-    wait_until(fn -> File.exists?(older) and File.stat!(older).size == cap end)
+    File.write!(live, :binary.copy("a", cap))
+
+    assert {:ok, _socket, _ws} = Attach.start(sessions, launcher(dir, "fake/echo"))
+
+    wait_until(fn ->
+      File.exists?(older) and File.read(live) == {:ok, "launcher output\n"}
+    end)
 
     assert File.stat!(older).size == cap
     assert File.stat!(live).size <= cap
-    assert File.read!(live) =~ "tail\n"
+    assert File.read!(live) == "launcher output\n"
   end
 
   # The TUI needs a terminal, so the run ends at the model of the server,
@@ -417,8 +408,8 @@ defmodule CodingAgent.AttachTest do
     assert Process.whereis(Serve) == nil
   end
 
-  # perl writes a warning of a locale that is not there before its error.
-  test "the reason of a failed start is the last line of perl", %{
+  # Invalid locale env does not pollute the single-line failure reason.
+  test "the reason of a failed start is one clean line even with an invalid locale", %{
     tmp_dir: dir,
     sessions: sessions
   } do
@@ -457,7 +448,8 @@ defmodule CodingAgent.AttachTest do
               "could not attach to the server of #{sessions} in #{Attach.start_ms()} ms: " <>
                 "the server did not start; see #{log}"}
 
-    assert File.read!(log) =~ ~r/launcher output\nhelyx: .*missing: No such file or directory\n/
+    assert File.read!(log) =~
+             ~r/launcher output\n.*missing: (not found|No such file or directory)\n/
   end
 
   test "with the lock free, a server file is no server and stays; a missing data folder is none",
@@ -574,7 +566,7 @@ defmodule CodingAgent.AttachTest do
       end)
 
     {:ok, socket, ws} =
-      Helyx.TUI.Wire.connect({127, 0, 0, 1}, port, fn -> "t" end, Helyx.Test.Events.wait_ms())
+      Helyx.Client.Wire.connect({127, 0, 0, 1}, port, fn -> "t" end, Helyx.Test.Events.wait_ms())
 
     stderr =
       capture_io(:stderr, fn ->

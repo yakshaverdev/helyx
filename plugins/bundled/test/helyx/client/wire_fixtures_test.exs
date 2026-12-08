@@ -1,4 +1,4 @@
-defmodule Helyx.TUI.WireFixturesTest do
+defmodule Helyx.Client.WireFixturesTest do
   # The server frames and the folds of the conformance fixtures against the
   # client of the TUI (`test/fixtures/wire/README.md`).
   use ExUnit.Case, async: true
@@ -6,12 +6,13 @@ defmodule Helyx.TUI.WireFixturesTest do
   import Helyx.Test.WireClient,
     only: [fake_server: 1, fake_upgrade: 1, fake_challenge: 1, server_frame: 3, client_frame: 1]
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.Connection
   alias Helyx.{Event, Message}
   alias Helyx.Session.Snapshot
   alias Helyx.Test.{Events, WireFixtures}
   alias Helyx.Transport.WebSocket
-  alias Helyx.TUI.{ViewModel, Wire}
-  alias Helyx.TUI.Wire.Connection
+  alias Helyx.TUI.ViewModel
 
   @loopback {127, 0, 0, 1}
 

@@ -52,7 +52,7 @@ defmodule Helyx.TUI do
   Starts the TUI for a session and blocks until the user quits.
 
   The options are `:session`, a `Helyx.TUI.Link` with the connection that the caller
-  opened (`Helyx.TUI.Wire.Connection`), which the TUI takes; `:resumed` (true when the
+  opened (`Helyx.Client.Wire.Connection`), which the TUI takes; `:resumed` (true when the
   session was resumed: an information cell "resumed session" follows the history),
   `:cwd` (the directory that the footer shows and the folder of `/new` and `/resume`,
   default `File.cwd!/0`), `:home` (the folder of the user skills that the mount scans,

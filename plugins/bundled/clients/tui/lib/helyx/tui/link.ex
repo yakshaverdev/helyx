@@ -6,8 +6,11 @@ defmodule Helyx.TUI.Link do
   # the server, with the errors of `wire_error?/1`, which `error_text/1`
   # names.
 
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.Connection
   alias Helyx.Session.File.Scan
-  alias Helyx.TUI.Wire.Connection
+
+  require Wire
 
   @enforce_keys [:conn, :id]
   defstruct @enforce_keys
@@ -24,29 +27,9 @@ defmodule Helyx.TUI.Link do
   # reject the text at the composer.
   @max_text_bytes Helyx.Session.max_text_bytes()
 
-  # The errors of a request of the wire that no call of Core gives, with
-  # the codes of a Hub (docs/features/hub.md): the TUI, the default owner,
-  # gets none of these for its operations, but the schema allows them.
-  @wire_errors ~w(timeout busy closed failed too_large forbidden too_many_records
-                  too_many_projects unknown_project unknown_token too_many_schedules
-                  unknown_schedule)a
-  defguard wire_error?(reason) when reason in @wire_errors
+  defguard wire_error?(reason) when Wire.wire_error?(reason)
 
-  # The texts of the wire errors, at most 27 bytes: the footer shows them
-  # as a reason too (docs/features/coding-agent.md, "TUI").
-  @spec error_text(atom()) :: String.t()
-  def error_text(:timeout), do: "no answer from the server"
-  def error_text(:busy), do: "too many requests wait"
-  def error_text(:closed), do: "no connection to the server"
-  def error_text(:failed), do: "the server failed"
-  def error_text(:too_large), do: "over the request bound"
-  def error_text(:forbidden), do: "not allowed for this user"
-  def error_text(:too_many_records), do: "too many sessions of a user"
-  def error_text(:too_many_projects), do: "too many projects"
-  def error_text(:unknown_project), do: "no such project"
-  def error_text(:unknown_token), do: "no such token"
-  def error_text(:too_many_schedules), do: "too many schedules"
-  def error_text(:unknown_schedule), do: "no such schedule"
+  defdelegate error_text(reason), to: Wire
 
   @spec own(t()) :: t()
   def own(%__MODULE__{conn: conn} = session) do
@@ -87,7 +70,7 @@ defmodule Helyx.TUI.Link do
   defp not_sent(:queue_full), do: "not sent: the queue is full"
   # A paste has no bound of its own: `Helyx.Session.max_text_bytes/0` is
   # the text bound of Core, and the joined request is the wire bound
-  # (`Helyx.TUI.Wire.fits?/2`, which `Connection` checks).
+  # (`Helyx.Client.Wire.fits?/2`, which `Connection` checks).
   defp not_sent(:text_too_large), do: "not sent: over 4 MiB"
   defp not_sent(:too_large), do: "not sent: over 25 MiB of wire text"
   # The end signal of the session ends the TUI next.
@@ -157,18 +140,5 @@ defmodule Helyx.TUI.Link do
          do: {:ok, items}
   end
 
-  @spec down_text(term()) :: String.t()
-  def down_text({:shutdown, :broken}), do: "the server broke the wire contract"
-  # A slow client: past its credits, its outbound queue, or its silence
-  # (wire-protocol.md, "Close codes").
-  def down_text({:shutdown, {:closed, 4408}}), do: "the server closed a slow connection"
-  def down_text({:shutdown, {:closed, _code}}), do: "the server closed the connection"
-
-  def down_text(reason) when wire_error?(reason),
-    do: "could not subscribe to the session: " <> error_text(reason)
-
-  def down_text({:reconnect, text}), do: "lost the connection to the server: " <> text
-
-  # A connection that ended before the take, or crashed.
-  def down_text(_reason), do: "the connection to the server ended"
+  defdelegate down_text(reason), to: Wire
 end

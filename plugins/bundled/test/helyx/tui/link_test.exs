@@ -7,14 +7,15 @@ defmodule Helyx.TUI.LinkTest do
   import Helyx.Test.Events, only: [wait_ms: 0, wait_until: 1]
 
   alias ExRatatui.Event.{Key, Paste}
+  alias Helyx.Client.Wire
+  alias Helyx.Client.Wire.Connection
   alias Helyx.{Event, Message}
   alias Helyx.Provider.Fake
   alias Helyx.Session.File.Scan
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
   alias Helyx.TUI
-  alias Helyx.TUI.{Link, SessionList, Switch, ViewModel, Wire}
-  alias Helyx.TUI.Wire.Connection
+  alias Helyx.TUI.{Link, SessionList, Switch, ViewModel}
 
   @moduletag :tmp_dir
 
@@ -286,7 +287,7 @@ defmodule Helyx.TUI.LinkTest do
   end
 
   # The acceptance of #821. On this machine the old write in the connection
-  # process passed it too; the tests of `Helyx.TUI.Wire.Connection` with a
+  # process passed it too; the tests of `Helyx.Client.Wire.Connection` with a
   # server that does not read while it writes show the reads during a write.
   test "a plain text at the bound, then a follow-up: the connection stays open", c do
     {conn, ref} = connect(c.port)

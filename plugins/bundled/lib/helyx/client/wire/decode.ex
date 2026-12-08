@@ -1,17 +1,16 @@
-defmodule Helyx.TUI.Wire.Decode do
+defmodule Helyx.Client.Wire.Decode do
   @moduledoc false
-  # The JSON values of the server as the Core values that `Helyx.TUI.ViewModel` folds
+  # The JSON values of the server decoded as Core values
   # (`docs/features/wire-protocol.md`, "Codec"). Each is checked strictly against the schema
   # before it becomes a Core value (`docs/features/tui-attach.md`, decision 14); the tolerant
   # decoder of the session file is not used. A key that it does not know is ignored, and an event
   # of a type that it does not know is nil. A known value with a broken shape raises, and each
   # public function gives `:error` for it: the connection ends on a contract break.
 
+  alias Helyx.Client.Wire.UIBlocks
   alias Helyx.{Event, Message, Usage}
   alias Helyx.Session.File.Scan
   alias Helyx.Session.{Snapshot, Totals}
-  alias Helyx.TUI.ViewModel
-  alias Helyx.TUI.Wire.UIBlocks
 
   @event_types ~w(turn_start message_start message_update message_end tool_execution_end
                   turn_end queue_update queue_dropped model_change resume_id
@@ -359,7 +358,7 @@ defmodule Helyx.TUI.Wire.Decode do
     older = Map.fetch!(wire, "older")
     true = count?(older)
 
-    snapshot = %Snapshot{
+    %Snapshot{
       instance_id: instance_id,
       seq: seq,
       messages: Enum.map(messages, &message!/1),
@@ -374,10 +373,6 @@ defmodule Helyx.TUI.Wire.Decode do
       ui_blocks: Enum.map(ui_blocks, &UIBlocks.shown!/1),
       activated: activated!(activated)
     }
-
-    # A snapshot that the fold cannot take raises here, not in the owner.
-    ViewModel.from_snapshot(snapshot)
-    snapshot
   end
 
   defp turn(nil), do: nil
