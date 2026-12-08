@@ -10,19 +10,15 @@ struct AskView: View {
     @EnvironmentObject private var store: Store
     let ask: Ask
 
-    /// The truth of the ask, read once: the ask is a value of a snapshot.
-    @State private var block: BlockView
     @State private var picks: [Int: String] = [:]
     @State private var marks: [Int: Set<String>] = [:]
     @State private var others: [Int: String] = [:]
 
     init(ask: Ask) {
         self.ask = ask
-        let block = readBlock(json: ask.request)
-        _block = State(initialValue: block)
         // A single pick starts on its first option, as the cursor of the
         // desktop ask does: one row of the list is checked.
-        if case .form(_, let questions) = block {
+        if case .form(_, let questions) = ask.request {
             _picks = State(
                 initialValue: questions.indices.reduce(into: [:]) { picks, index in
                     let question = questions[index]
@@ -36,7 +32,7 @@ struct AskView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            switch block {
+            switch ask.request {
             case .approval(_, let tool, let provider, let arguments):
                 Text("Allow \(tool)?").font(.headline)
                 if let provider {
@@ -47,11 +43,11 @@ struct AskView: View {
                 BoundedText(text: arguments)
                 HStack {
                     Button("Allow") {
-                        store.answer(ask.askId, approvalAnswer(allow: true))
+                        store.answer(ask.askId, .approval(allow: true))
                     }
                     .buttonStyle(.borderedProminent)
                     Button("Deny") {
-                        store.answer(ask.askId, approvalAnswer(allow: false))
+                        store.answer(ask.askId, .approval(allow: false))
                     }
                     .buttonStyle(.bordered)
                 }
@@ -207,6 +203,6 @@ struct AskView: View {
 
     private func send(_ questions: [FormQuestion]) {
         let items = questions.indices.map { item($0, questions[$0]) }
-        store.answer(ask.askId, formAnswer(items: items))
+        store.answer(ask.askId, .form(items: items))
     }
 }

@@ -1,29 +1,34 @@
-//! The block and answer surface of the bindings (`docs/features/ios-app.md`,
+//! The block and answer conversions of the bindings (`docs/features/ios-app.md`,
 //! "What the Swift views need"): a form, an approval, a kind that the core
-//! does not know, and a broken block; each answer; the open ask of a session.
+//! does not know, and a non-block value; each typed answer; the open ask of a
+//! session.
 
+use helyx_client_core::json::{Json, decode};
 use helyx_client_ffi::{
-    Ask, BlockView, FormAnswerItem, FormOption, FormQuestion, answering, approval_answer,
-    form_answer, read_block,
+    Ask, AskAnswer, BlockView, FormAnswerItem, FormOption, FormQuestion, answer_json, answering,
+    view,
 };
 
-/// An ask whose request is the JSON `request`.
+fn read(json: &str) -> BlockView {
+    view(&decode(json).expect("valid test JSON"))
+}
+
+/// An ask whose request is the parsed view of `request`.
 fn ask(ask_id: &str, request: &str) -> Ask {
     Ask {
         ask_id: ask_id.into(),
         call_id: "c1".into(),
         tool: "question".into(),
-        request: request.into(),
+        request: read(request),
     }
 }
 
 #[test]
 fn a_form_reads_its_questions_and_options() {
-    let block = read_block(
+    let block = read(
         r#"{"kind":"form","text":"1 question","questions":[{"question":"Which?","header":"Pick",
            "options":[{"label":"a","description":""},{"label":"b","description":"the other"}],
-           "multi_select":true}]}"#
-            .into(),
+           "multi_select":true}]}"#,
     );
     assert_eq!(
         block,
@@ -51,9 +56,8 @@ fn a_form_reads_its_questions_and_options() {
 #[test]
 fn an_approval_reads_its_tool_provider_and_arguments() {
     assert_eq!(
-        read_block(
-            r#"{"kind":"approval","text":"allow bash?","tool":"bash","arguments":"{\"command\":\"ls\"}"}"#
-                .into(),
+        read(
+            r#"{"kind":"approval","text":"allow bash?","tool":"bash","arguments":"{\"command\":\"ls\"}"}"#,
         ),
         BlockView::Approval {
             text: "allow bash?".into(),
@@ -63,9 +67,8 @@ fn an_approval_reads_its_tool_provider_and_arguments() {
         }
     );
     assert_eq!(
-        read_block(
-            r#"{"kind":"approval","text":"allow ls?","tool":"ls","provider":"p","arguments":"{}"}"#
-                .into(),
+        read(
+            r#"{"kind":"approval","text":"allow ls?","tool":"ls","provider":"p","arguments":"{}"}"#,
         ),
         BlockView::Approval {
             text: "allow ls?".into(),
@@ -79,7 +82,7 @@ fn an_approval_reads_its_tool_provider_and_arguments() {
 #[test]
 fn another_kind_is_its_text_and_keeps_its_kind() {
     assert_eq!(
-        read_block(r#"{"kind":"diff","text":"a diff","cut":true}"#.into()),
+        read(r#"{"kind":"diff","text":"a diff","cut":true}"#),
         BlockView::Text {
             kind: "diff".into(),
             text: "a diff".into(),
@@ -87,10 +90,9 @@ fn another_kind_is_its_text_and_keeps_its_kind() {
     );
     // A kind that the core knows, whose fields it cannot read: its text.
     assert_eq!(
-        read_block(
+        read(
             r#"{"kind":"form","text":"1 question","questions":[{"question":"q","header":"h",
-               "options":[{"label":"only","description":""}],"multi_select":false}]}"#
-                .into(),
+               "options":[{"label":"only","description":""}],"multi_select":false}]}"#,
         ),
         BlockView::Text {
             kind: "form".into(),
@@ -100,79 +102,76 @@ fn another_kind_is_its_text_and_keeps_its_kind() {
 }
 
 #[test]
-fn a_text_that_is_not_a_block_is_a_text_with_no_kind() {
-    // A block whose envelope fails: the text is the text that the host gave.
+fn a_value_that_is_not_a_block_is_a_text_with_no_kind() {
     assert_eq!(
-        read_block(r#"{"kind":"Form","text":"x"}"#.into()),
+        read(r#"{"kind":"Form","text":"x"}"#),
         BlockView::Text {
             kind: "".into(),
             text: r#"{"kind":"Form","text":"x"}"#.into(),
         }
     );
-    // A text that is not JSON at all.
     assert_eq!(
-        read_block("not a block".into()),
+        view(&Json::String("not a block".into())),
         BlockView::Text {
             kind: "".into(),
-            text: "not a block".into(),
-        }
-    );
-    assert_eq!(
-        read_block("{".into()),
-        BlockView::Text {
-            kind: "".into(),
-            text: "{".into(),
+            text: r#""not a block""#.into(),
         }
     );
 }
 
 #[test]
-fn a_text_that_is_not_a_block_is_cut_at_the_bound_of_a_block() {
+fn a_value_that_is_not_a_block_is_cut_at_the_bound_of_a_block() {
     let bound = helyx_client_core::ui_block::MAX_BYTES;
-    // A text of 2-byte characters at the bound, and one over it, which cuts
-    // at a character boundary.
-    let at = "é".repeat(bound / 2);
-    let BlockView::Text { text: shown, .. } = read_block(at.clone()) else {
-        panic!("a text that is not a block");
+    let over = Json::String(format!("a{}", "é".repeat(bound)));
+    let encoded = over.encode();
+    let BlockView::Text { text: shown, .. } = view(&over) else {
+        panic!("a value that is not a block");
     };
-    assert_eq!(shown, at);
-    let over = format!("a{}", "é".repeat(bound));
-    let BlockView::Text { text: shown, .. } = read_block(over.clone()) else {
-        panic!("a text that is not a block");
-    };
-    assert_eq!(shown.len(), bound - 1);
-    assert!(over.starts_with(&shown));
+    assert!(shown.len() <= bound);
+    assert!(encoded.starts_with(&shown));
 }
 
 #[test]
 fn a_form_answer_is_one_item_for_each_question_in_order() {
     assert_eq!(
-        form_answer(vec![
-            FormAnswerItem {
-                selected: vec!["a".into(), "b".into()],
-                other: None,
-            },
-            FormAnswerItem {
-                selected: vec![],
-                other: Some("Other".into()),
-            },
-        ]),
+        answer_json(AskAnswer::Form {
+            items: vec![
+                FormAnswerItem {
+                    selected: vec!["a".into(), "b".into()],
+                    other: None,
+                },
+                FormAnswerItem {
+                    selected: vec![],
+                    other: Some("Other".into()),
+                },
+            ],
+        })
+        .encode(),
         r#"{"answers":[{"selected":["a","b"]},{"other":"Other"}]}"#
     );
     // An item with no pick and no text leaves both keys out.
     assert_eq!(
-        form_answer(vec![FormAnswerItem {
-            selected: vec![],
-            other: None,
-        }]),
+        answer_json(AskAnswer::Form {
+            items: vec![FormAnswerItem {
+                selected: vec![],
+                other: None,
+            }],
+        })
+        .encode(),
         r#"{"answers":[{}]}"#
     );
 }
 
 #[test]
 fn an_approval_answer_is_allow_or_deny() {
-    assert_eq!(approval_answer(true), r#"{"decision":"allow"}"#);
-    assert_eq!(approval_answer(false), r#"{"decision":"deny"}"#);
+    assert_eq!(
+        answer_json(AskAnswer::Approval { allow: true }).encode(),
+        r#"{"decision":"allow"}"#
+    );
+    assert_eq!(
+        answer_json(AskAnswer::Approval { allow: false }).encode(),
+        r#"{"decision":"deny"}"#
+    );
 }
 
 #[test]

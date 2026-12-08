@@ -1,27 +1,21 @@
-//! The block and answer surface of the bindings (`docs/features/ios-app.md`,
-//! "What the Swift views need"): a block read into an owned view, the answers
-//! of a `form` and an `approval`, and the open ask of a session. Each rule is
-//! the rule of `helyx_client_core`, so the host parses no JSON and builds no
-//! answer itself.
+//! UI block and ask-answer conversions directly between `helyx_client_core`
+//! values and owned UniFFI types, with no intermediate JSON string round-trips.
 
-use crate::types::{Ask, BlockView, FormAnswerItem, FormOption, FormQuestion};
+use crate::types::{Ask, AskAnswer, BlockView, FormOption, FormQuestion};
+use helyx_client_core::json::Json;
 use helyx_client_core::operation::{self, FormAnswer};
 use helyx_client_core::ui_block;
 use helyx_client_core::vocabulary::{self, View};
 
-/// Reads the JSON text of a UI block into the view that a host draws: the
-/// view of `vocabulary::UiBlock::read`, with the fields of the core.
+/// Converts a core JSON UI block directly into the owned `BlockView` that a
+/// host draws, without encoding or re-parsing JSON.
 ///
-/// It never fails. A text that is not a block gives a `Text` view with an
-/// empty kind and the text itself, cut to `ui_block::MAX_BYTES` at a character
-/// boundary, so a text that no block bounds cannot fill the view.
-#[uniffi::export]
-pub fn read_block(json: String) -> BlockView {
-    let block = helyx_client_core::json::decode(&json)
-        .ok()
-        .and_then(|value| vocabulary::UiBlock::read(&value).ok());
-    match block {
-        Some(block) => match block.view {
+/// A value that is not a UI block envelope gives a `Text` view with an empty
+/// kind and its encoded text, cut to `ui_block::MAX_BYTES` at a character
+/// boundary.
+pub fn view(value: &Json) -> BlockView {
+    match vocabulary::UiBlock::read(value) {
+        Ok(block) => match block.view {
             View::Form(form) => BlockView::Form {
                 text: cut(block.text),
                 questions: form.questions.into_iter().map(question).collect(),
@@ -39,52 +33,42 @@ pub fn read_block(json: String) -> BlockView {
                 text: cut(block.text),
             },
         },
-        None => BlockView::Text {
+        Err(_) => BlockView::Text {
             kind: String::new(),
-            text: cut(json),
+            text: cut(value.encode()),
         },
     }
 }
 
-/// The answer of a `form` as its JSON text, from one item for each question
-/// in order: the builder of `core::operation`, which the desktop app uses.
-#[uniffi::export]
-pub fn form_answer(items: Vec<FormAnswerItem>) -> String {
-    let items: Vec<FormAnswer> = items
-        .into_iter()
-        .map(|item| FormAnswer {
-            selected: item.selected,
-            other: item.other,
-        })
-        .collect();
-    operation::form_answer(&items).encode()
-}
-
-/// The answer of an `approval` as its JSON text: allow or deny.
-#[uniffi::export]
-pub fn approval_answer(allow: bool) -> String {
-    operation::approval_answer(allow).encode()
+/// Converts a typed `AskAnswer` directly into the wire `Json` payload of
+/// `Operation::answer`.
+pub fn answer_json(answer: AskAnswer) -> Json {
+    match answer {
+        AskAnswer::Approval { allow } => operation::approval_answer(allow),
+        AskAnswer::Form { items } => {
+            let items: Vec<FormAnswer> = items
+                .into_iter()
+                .map(|item| FormAnswer {
+                    selected: item.selected,
+                    other: item.other,
+                })
+                .collect();
+            operation::form_answer(&items)
+        }
+    }
 }
 
 /// The id of the ask that the host answers now: the oldest open ask of a kind
-/// that the host reads, `form` or `approval`.
-///
-/// The desktop app follows the same rule (`app/src/ask.rs`,
-/// `Panel::answering`); a later ticket makes it call this function, so the two
-/// hosts decide the open ask in one place.
+/// that the host reads (`Form` or `Approval`).
 pub fn answering(asks: &[Ask]) -> Option<String> {
-    (asks.iter())
-        .find(|ask| answers(ask))
+    asks.iter()
+        .find(|ask| {
+            matches!(
+                ask.request,
+                BlockView::Form { .. } | BlockView::Approval { .. }
+            )
+        })
         .map(|ask| ask.ask_id.clone())
-}
-
-/// Whether the host can answer `ask`: its request has a kind whose fields the
-/// core reads.
-fn answers(ask: &Ask) -> bool {
-    matches!(
-        read_block(ask.request.clone()),
-        BlockView::Form { .. } | BlockView::Approval { .. }
-    )
 }
 
 /// `text` cut to the bound of a block, at a character boundary.

@@ -154,22 +154,17 @@ impl Store for FileStore {
         }
         self.folder()?;
         let bytes = state.to_bytes();
-        let temp = self.temp(&path)?;
-        let written = (|| {
-            let mut file = temp.open()?;
-            file.write_all(&bytes)?;
-            file.sync_all()
-        })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&temp.1);
+        let (mut file, temp_path) = self.temp(&path)?;
+        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            let _ = std::fs::remove_file(&temp_path);
             return Err(format!(
                 "could not write the state file {}: {e}",
                 path.display()
             ));
         }
         // A rename leaves the old file or the new one, never a half of each.
-        std::fs::rename(&temp.1, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&temp.1);
+        std::fs::rename(&temp_path, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&temp_path);
             format!("could not save the state file {}: {e}", path.display())
         })
     }
@@ -211,18 +206,10 @@ impl Store for FileStore {
     }
 }
 
-/// The temp file of a save and its path: created here, so a write never
-/// follows a link that another user left at its name.
-struct Temp(std::fs::File, PathBuf);
-
-impl Temp {
-    fn open(&self) -> std::io::Result<std::fs::File> {
-        self.0.try_clone()
-    }
-}
-
 impl FileStore {
-    fn temp(&self, path: &Path) -> Result<Temp, String> {
+    /// Creates a new temp file for an atomic save, refusing to follow an
+    /// existing link at its name.
+    fn temp(&self, path: &Path) -> Result<(std::fs::File, PathBuf), String> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
         for try_ in 0..TEMP_TRIES {
             let temp = self
@@ -236,7 +223,7 @@ impl FileStore {
                 options.mode(FILE_MODE);
             }
             match options.open(&temp) {
-                Ok(file) => return Ok(Temp(file, temp)),
+                Ok(file) => return Ok((file, temp)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(format!(

@@ -7,7 +7,7 @@
 
 use helyx_client_core::json::{Json, decode};
 use helyx_client_ffi::{
-    Connection, NetError, NetListener, RequestState, SendOutcome, Snapshot, Status,
+    AskAnswer, Connection, NetError, NetListener, RequestState, SendOutcome, Snapshot, Status,
 };
 use helyx_client_net::stub;
 use std::net::TcpStream;
@@ -131,6 +131,16 @@ fn the_surface_connects_lists_and_takes_a_result() {
             Some(&decode(r#"{"session":"s1","text":"a text"}"#).unwrap())
         );
         ok(&mut ws, &id_of(&prompt), "{}");
+        // A typed approval answer sent directly without JSON string ping-pong.
+        let answer = request(&mut ws);
+        assert_eq!(answer.get("op").and_then(Json::as_str), Some("answer"));
+        assert_eq!(
+            answer.get("params"),
+            Some(
+                &decode(r#"{"session":"s1","ask_id":"a1","answer":{"decision":"allow"}}"#).unwrap()
+            )
+        );
+        ok(&mut ws, &id_of(&answer), "{}");
         // The drop of the object ends the connection: the socket goes.
         assert!(ws.read().is_err());
     });
@@ -167,6 +177,17 @@ fn the_surface_connects_lists_and_takes_a_result() {
         .find(|line| line.op == "prompt")
         .unwrap();
     assert_eq!(line.label, "prompt \"a text\"");
+    // A typed approval answer goes directly on the wire.
+    connection
+        .answer(
+            "s1".into(),
+            "a1".into(),
+            AskAnswer::Approval { allow: true },
+        )
+        .unwrap();
+    until(&snapshots, |snapshot| {
+        (snapshot.requests.iter()).any(|line| line.op == "answer" && line.state == RequestState::Ok)
+    });
     // A prompt over its bound is refused before it goes.
     let over = "a".repeat(helyx_client_core::operation::MAX_TEXT_BYTES + 1);
     let refused = connection.prompt("s1".into(), over).unwrap_err();

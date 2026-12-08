@@ -52,7 +52,7 @@ fn state(state: &State) -> ffi::SessionState {
     let answering = crate::blocks::answering(&asks);
     ffi::SessionState {
         instance_id: state.instance_id.clone(),
-        seq: state.seq.to_u64(),
+        seq: state.seq.as_u64(),
         model: state.model.clone(),
         running: state.running,
         more: state.more,
@@ -72,7 +72,7 @@ fn state(state: &State) -> ffi::SessionState {
     }
 }
 
-pub fn live(live: &LiveSession) -> ffi::LiveSession {
+fn live(live: &LiveSession) -> ffi::LiveSession {
     ffi::LiveSession {
         id: live.id.clone(),
         instance_id: live.instance_id.clone(),
@@ -82,7 +82,7 @@ pub fn live(live: &LiveSession) -> ffi::LiveSession {
     }
 }
 
-pub fn saved(saved: &SavedSession) -> ffi::SavedSession {
+fn saved(saved: &SavedSession) -> ffi::SavedSession {
     ffi::SavedSession {
         id: saved.id.clone(),
         cwd: saved.cwd.clone(),
@@ -110,7 +110,7 @@ fn record(record: &records::Record) -> ffi::Record {
     }
 }
 
-pub fn request_line(line: &RequestLine) -> ffi::RequestLine {
+fn request_line(line: &RequestLine) -> ffi::RequestLine {
     ffi::RequestLine {
         id: line.id.clone(),
         op: line.op.to_owned(),
@@ -141,7 +141,7 @@ fn ask(ask: &Ask) -> ffi::Ask {
         ask_id: ask.ask_id.clone(),
         call_id: ask.call_id.clone(),
         tool: ask.tool.clone(),
-        request: ask.request.encode(),
+        request: crate::blocks::view(&ask.request),
     }
 }
 
@@ -149,7 +149,7 @@ fn shown(shown: &Shown) -> ffi::Shown {
     ffi::Shown {
         call_id: shown.call_id.clone(),
         key: shown.key.clone(),
-        block: shown.block.encode(),
+        block: crate::blocks::view(&shown.block),
     }
 }
 
@@ -182,7 +182,7 @@ fn message(message: &Message) -> ffi::Message {
         tool_call_id: message.tool_call_id.clone(),
         tool_name: message.tool_name.clone(),
         is_error: message.is_error,
-        ui_blocks: message.ui_blocks.iter().map(|b| b.encode()).collect(),
+        ui_blocks: message.ui_blocks.iter().map(crate::blocks::view).collect(),
     }
 }
 

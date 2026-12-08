@@ -9,7 +9,7 @@ final class FakeConnection: ConnectionLike {
     var steered: [String] = []
     var followedUp: [String] = []
     var aborted: [String] = []
-    var answers: [(askId: String, answer: String)] = []
+    var answers: [(askId: String, answer: AskAnswer)] = []
     var becameActiveCount = 0
     private var nextSend: UInt64 = 1
 
@@ -49,7 +49,7 @@ final class FakeConnection: ConnectionLike {
         return next()
     }
 
-    func answer(session: String, askId: String, answer: String) throws -> UInt64 {
+    func answer(session: String, askId: String, answer: AskAnswer) throws -> UInt64 {
         answers.append((askId, answer))
         return next()
     }

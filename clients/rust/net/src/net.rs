@@ -14,7 +14,7 @@
 
 use crate::send::{SendId, SendOutcome};
 use crate::server::Server;
-use crate::socket::{Tap, Transport, WAITS, Waits, Watchdog};
+use crate::socket::{Transport, WAITS, Waits, Watchdog};
 use crate::state::Store;
 use helyx_client_core::client::{Client, Follow, Hold, Next, Output, Refusal, UNAUTHORIZED, Wait};
 use helyx_client_core::frame::{LiveSession, Reply, SavedSession};
@@ -427,7 +427,7 @@ pub fn run_with(
     }
 }
 
-type Socket = WebSocket<Tap<Transport>>;
+type Socket = WebSocket<Transport>;
 
 /// The kind of a connection, for the line of a refusal.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -492,12 +492,9 @@ fn connection(
     let mut records_request: Option<String> = None;
     let mut records_at: Option<Instant> = None;
 
-    // The end of the connection after an error: a break when the server
-    // sent a binary frame, whatever error ended it, else a lost connection.
-    let ended = |ws: &mut Socket, welcomed: bool| {
-        if ws.get_ref().binary() {
-            return broken(shared, ws);
-        }
+    // The end of the connection after an I/O or deadline error: a lost
+    // connection that reconnects if the handshake already completed.
+    let ended = |welcomed: bool| {
         let next = close(shared, None);
         let line = match (watchdog.fired(), welcomed, next) {
             (true, false, _) => format!(
@@ -519,43 +516,30 @@ fn connection(
                 records_request = Some(id);
                 records_wanted = false;
                 if send(&mut ws, &watchdog, waits, frames).is_err() {
-                    let (next, line) = ended(&mut ws, welcomed);
+                    let (next, line) = ended(welcomed);
                     return (next, line, stored);
                 }
             }
         }
-        // After a failed write, the commands wait for the next connection.
-        while !ws.get_ref().write_failed() {
-            let Ok(command) = commands.try_recv() else {
-                break;
-            };
+        while let Ok(command) = commands.try_recv() {
             // A socket that a suspend of the host left dead ends as a lost
             // connection does, once the server answered the handshake: a
             // wake-up before it names no dead socket, so it is dropped.
             if command == Command::BecameActive {
                 if welcomed {
-                    let (next, line) = ended(&mut ws, welcomed);
+                    let (next, line) = ended(welcomed);
                     return (next, line, stored);
                 }
                 continue;
             }
             let frames = apply(&mut shared.lock().unwrap(), command);
             if send(&mut ws, &watchdog, waits, frames).is_err() {
-                let (next, line) = ended(&mut ws, welcomed);
+                let (next, line) = ended(welcomed);
                 return (next, line, stored);
             }
         }
-        // A binary frame at its first byte, or a write that failed: the tap
-        // gave the bytes before it, which the reads take frame by frame, and
-        // then fails the read with an I/O error, which ends the connection
-        // below; a frame that the WebSocket refuses is a break.
         let text = match ws.read() {
             Ok(Message::Text(text)) => text,
-            // After a binary frame, a close ends the connection as a break.
-            Ok(Message::Close(_)) if ws.get_ref().binary() => {
-                let (next, line) = broken(shared, &mut ws);
-                return (next, line, stored);
-            }
             Ok(Message::Close(frame)) => {
                 let code = frame.map(|f| u16::from(f.code));
                 let next = close(shared, code);
@@ -568,10 +552,9 @@ fn connection(
             }
             // A reset with no close frame is a lost connection, not a break.
             Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
-                let (next, line) = ended(&mut ws, welcomed);
+                let (next, line) = ended(welcomed);
                 return (next, line, stored);
             }
-            // A binary message: the tap stops it at its first frame first.
             Ok(Message::Binary(_))
             | Err(Error::Capacity(_) | Error::Protocol(_) | Error::Utf8(_)) => {
                 let (next, line) = broken(shared, &mut ws);
@@ -589,7 +572,7 @@ fn connection(
                 continue;
             }
             Err(_) => {
-                let (next, line) = ended(&mut ws, welcomed);
+                let (next, line) = ended(welcomed);
                 return (next, line, stored);
             }
         };
@@ -743,7 +726,7 @@ fn connection(
         drop(guard);
         notify();
         if send(&mut ws, &watchdog, waits, frames).is_err() {
-            let (next, line) = ended(&mut ws, welcomed);
+            let (next, line) = ended(welcomed);
             return (next, line, stored);
         }
     }
@@ -778,9 +761,8 @@ fn open(server: &Server, waits: Waits) -> Result<(Socket, Watchdog), String> {
     stream
         .set_write_timeout(Some(waits.send))
         .map_err(|e| e.to_string())?;
-    let watched = stream.try_clone().map_err(|e| e.to_string())?;
     let watchdog =
-        Watchdog::start(&watched, waits.welcome, waits.poll).map_err(|e| e.to_string())?;
+        Watchdog::start(&stream, waits.welcome, waits.poll).map_err(|e| e.to_string())?;
     let transport = match server {
         Server::Local { .. } => Transport::Plain(stream),
         Server::Remote { state, .. } => {
@@ -801,7 +783,7 @@ fn open(server: &Server, waits: Waits) -> Result<(Socket, Watchdog), String> {
     // A read of the upgrade that times out is retried until the watchdog
     // shuts the socket down.
     let mut handshake =
-        tungstenite::client::client_with_config(server.url(), Tap::new(transport), Some(config));
+        tungstenite::client::client_with_config(server.url(), transport, Some(config));
     loop {
         match handshake {
             Ok((ws, _)) => return Ok((ws, watchdog)),
@@ -1015,16 +997,14 @@ fn close(shared: &Mutex<Shared>, code: Option<u16>) -> Next {
 
 /// Sends `frames` within the send wait in all. The read deadline does not
 /// move: the silence counts from the last message read, however many frames
-/// go. A write that the tap keeps is no error here: the connection ends at
-/// the next read, after the frames that `tungstenite` read before it, and
-/// no frame goes after it.
+/// go.
 fn send(
     ws: &mut Socket,
     watchdog: &Watchdog,
     waits: Waits,
     frames: Vec<String>,
 ) -> Result<(), Error> {
-    if frames.is_empty() || ws.get_ref().write_failed() {
+    if frames.is_empty() {
         return Ok(());
     }
     watchdog.sending(waits.send);
@@ -1032,12 +1012,7 @@ fn send(
         .into_iter()
         .try_for_each(|frame| ws.send(Message::text(frame)));
     watchdog.sent();
-    match sent {
-        Err(Error::Io(e)) if e.kind() == ErrorKind::WouldBlock && ws.get_ref().write_failed() => {
-            Ok(())
-        }
-        sent => sent,
-    }
+    sent
 }
 
 fn broken(shared: &Mutex<Shared>, ws: &mut Socket) -> (Next, String) {

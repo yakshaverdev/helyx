@@ -25,7 +25,7 @@ struct TranscriptView: View {
                                 MessageView(message: partial, expanded: $expanded, calls: true)
                             }
                             ForEach(Array(state.uiBlocks.enumerated()), id: \.offset) { _, shown in
-                                UiBlockView(json: shown.block)
+                                UiBlockView(block: shown.block)
                             }
                             ForEach(Array(store.pending.enumerated()), id: \.offset) { _, send in
                                 if !send.text.isEmpty {
@@ -162,8 +162,8 @@ private struct MessageView: View {
             ForEach(Array(message.content.enumerated()), id: \.offset) { index, block in
                 blockView(block, at: index)
             }
-            ForEach(Array(message.uiBlocks.enumerated()), id: \.offset) { _, json in
-                UiBlockView(json: json)
+            ForEach(Array(message.uiBlocks.enumerated()), id: \.offset) { _, block in
+                UiBlockView(block: block)
             }
             if message.isError {
                 Text("error").font(.caption).foregroundStyle(.red)

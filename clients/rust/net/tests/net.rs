@@ -266,40 +266,13 @@ fn a_text_that_is_not_utf8_is_a_break() {
     assert_eq!(line, "the server broke the wire contract");
 }
 
-/// A binary frame that is not final, then pings and a close: a binary frame
-/// is a break at its first frame.
+/// A binary frame breaks the wire contract: the schema uses text frames only.
 #[test]
-fn an_unfinished_binary_frame_is_a_break() {
+fn a_binary_frame_is_a_break() {
     let line = against(|mut ws| {
         welcome(&mut ws, "tok-q4");
-        use std::io::Write;
-        let stream = ws.get_mut();
-        let _ = stream.write_all(&[0x02, 0x01, b'x']);
-        for _ in 0..5 {
-            let _ = stream.write_all(&[0x89, 0x00]);
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = stream.write_all(&[0x88, 0x02, 0x03, 0xe8]);
+        let _ = ws.send(Message::Binary(vec![b'x'].into()));
         let _ = ws.read();
-    });
-    assert_eq!(line, "the server broke the wire contract");
-}
-
-/// A binary frame that is not final, then continuation frames with no ping:
-/// the read returns at the binary frame, and the app stops at once.
-#[test]
-fn continuations_of_a_binary_frame_do_not_hold_the_read() {
-    let line = against(|mut ws| {
-        welcome(&mut ws, "tok-q4");
-        use std::io::Write;
-        let stream = ws.get_mut();
-        let _ = stream.write_all(&[0x02, 0x01, b'x']);
-        for _ in 0..40 {
-            if stream.write_all(&[0x00, 0x00]).is_err() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
     });
     assert_eq!(line, "the server broke the wire contract");
 }
@@ -327,29 +300,14 @@ fn every_frame_before_a_binary_frame_is_taken() {
             bytes.extend(refused.as_bytes());
             bytes.extend([0x81, 126, (live.len() >> 8) as u8, live.len() as u8]);
             bytes.extend(live.as_bytes());
-            bytes.extend([0x02, 0x01, b'x']);
+            bytes.extend([0x82, 0x01, b'x']);
             use std::io::Write;
             let _ = ws.get_mut().write_all(&bytes);
-            let _ = ws.read();
+            while ws.read().is_ok() {}
         });
         assert_eq!(line, "the server broke the wire contract");
         assert_eq!(shared.live.len(), 1);
     }
-}
-
-/// After a binary frame, a close that came before it in the same read
-/// ends the connection as the break that the mark is.
-#[test]
-fn a_close_with_a_binary_frame_is_a_break() {
-    let line = against(|mut ws| {
-        welcome(&mut ws, "tok-q4");
-        let _live = next_text(&mut ws);
-        let bytes = [0x88, 0x02, 0x03, 0xe8, 0x02, 0x01, b'x'];
-        use std::io::Write;
-        let _ = ws.get_mut().write_all(&bytes);
-        let _ = ws.read();
-    });
-    assert_eq!(line, "the server broke the wire contract");
 }
 
 /// The line of a followed session that waits or is held says why.

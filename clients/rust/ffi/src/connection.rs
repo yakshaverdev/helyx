@@ -3,9 +3,9 @@
 //! implements (`docs/features/client-kit.md`, "Bindings for Swift" and "A
 //! remote server").
 
+use crate::blocks;
 use crate::convert;
-use crate::types::{NetError, Snapshot};
-use helyx_client_core::json;
+use crate::types::{AskAnswer, NetError, Snapshot};
 use helyx_client_core::link::Link;
 use helyx_client_core::operation::{Invalid, Operation};
 use helyx_client_net::{self, Command, Server, Shared, State, Store};
@@ -99,12 +99,7 @@ impl Connection {
         state: Vec<u8>,
         listener: Arc<dyn NetListener>,
     ) -> Result<Arc<Connection>, NetError> {
-        let text = String::from_utf8(state).map_err(|_| NetError::Invalid {
-            reason: "the state is not valid".to_owned(),
-        })?;
-        let state = State::from_bytes(&text).ok_or_else(|| NetError::Invalid {
-            reason: "the state is not valid".to_owned(),
-        })?;
+        let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
         Ok(start(Server::paired(state), None, listener))
     }
 
@@ -180,14 +175,19 @@ impl Connection {
         self.perform(Operation::compact(&session, &text))
     }
 
-    /// Answers the ask `ask_id` of `session`. `answer` is the answer as a JSON
-    /// text, which the core checks before it goes. Gives the number of the
-    /// send, whose outcome comes in the snapshot.
-    pub fn answer(&self, session: String, ask_id: String, answer: String) -> Result<u64, NetError> {
-        let answer = json::decode(&answer).map_err(|_| NetError::Invalid {
-            reason: "the answer is not JSON".to_owned(),
-        })?;
-        self.perform(Operation::answer(&session, &ask_id, answer))
+    /// Answers the ask `ask_id` of `session`. Gives the number of the send,
+    /// whose outcome comes in the snapshot.
+    pub fn answer(
+        &self,
+        session: String,
+        ask_id: String,
+        answer: AskAnswer,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::answer(
+            &session,
+            &ask_id,
+            blocks::answer_json(answer),
+        ))
     }
 
     /// Tells the network layer that the app is active again: a socket that a
@@ -261,15 +261,16 @@ impl Store for CallbackStore {
     }
 
     fn load(&self, name: &str) -> Result<Option<State>, String> {
-        let bytes = self.0.load(name.to_owned()).map_err(|e| e.to_string())?;
-        let Some(bytes) = bytes else {
+        let Some(bytes) = self.0.load(name.to_owned()).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let text = String::from_utf8(bytes).map_err(|_| "the state is not valid".to_owned())?;
-        State::from_bytes(&text)
-            .map(Some)
-            .ok_or_else(|| "the state is not valid".to_owned())
+        parse_state(bytes).map(Some)
     }
+}
+
+fn parse_state(bytes: Vec<u8>) -> Result<State, String> {
+    let text = String::from_utf8(bytes).map_err(|_| "the state is not valid".to_owned())?;
+    State::from_bytes(&text).ok_or_else(|| "the state is not valid".to_owned())
 }
 
 /// Starts the network thread of `server`, with `store` for the state of a
@@ -295,13 +296,7 @@ fn start(
         // A binding host gives one server: every connection of the thread
         // reaches it.
         let source = move || Ok::<_, String>(server.clone());
-        let source: &helyx_client_net::Source = &source;
-        match store {
-            Some(store) => {
-                helyx_client_net::run(source, Some(store.as_ref()), &shared, &receive, &notify)
-            }
-            None => helyx_client_net::run(source, None, &shared, &receive, &notify),
-        };
+        helyx_client_net::run(&source, store.as_deref(), &shared, &receive, &notify);
     });
     Arc::new(Connection {
         commands: Mutex::new(Some(commands)),

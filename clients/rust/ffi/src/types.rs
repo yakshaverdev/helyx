@@ -165,8 +165,8 @@ pub struct Outcome {
 pub struct SessionState {
     /// The instance of the last snapshot.
     pub instance_id: Option<String>,
-    /// The `seq` of the last event applied, when it fits 64 bits.
-    pub seq: Option<u64>,
+    /// The `seq` of the last event applied.
+    pub seq: u64,
     pub model: String,
     /// True from a snapshot with a turn or a `turn_start`, until a `turn_end`.
     pub running: bool,
@@ -199,14 +199,14 @@ pub struct Queue {
     pub waiting: u64,
 }
 
-/// An ask of the session: a question of a tool, with its request.
+/// An ask of the session: a question of a tool, with its parsed UI block view.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Ask {
     pub ask_id: String,
     pub call_id: String,
     pub tool: String,
-    /// The request of the ask, as a JSON text.
-    pub request: String,
+    /// The request of the ask, already decoded into a view by the core.
+    pub request: BlockView,
 }
 
 /// How a host draws a UI block: the view that `vocabulary::View` reads from a
@@ -259,14 +259,21 @@ pub struct FormAnswerItem {
     pub other: Option<String>,
 }
 
+/// The answer to an open ask, passed directly without a JSON string round-trip.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum AskAnswer {
+    Approval { allow: bool },
+    Form { items: Vec<FormAnswerItem> },
+}
+
 /// A UI block that the session shows: of a tool call, or of the turn when
 /// `call_id` is none.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Shown {
     pub call_id: Option<String>,
     pub key: String,
-    /// The block, as a JSON text: a kind of the client shows its `text`.
-    pub block: String,
+    /// The block, already decoded into a view by the core.
+    pub block: BlockView,
 }
 
 /// One row of the transcript.
@@ -294,8 +301,8 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     pub tool_name: Option<String>,
     pub is_error: bool,
-    /// The UI blocks of a tool result, each as a JSON text.
-    pub ui_blocks: Vec<String>,
+    /// The UI blocks of a tool result, already decoded into views by the core.
+    pub ui_blocks: Vec<BlockView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

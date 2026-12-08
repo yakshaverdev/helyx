@@ -24,10 +24,10 @@ struct BoundedText: View {
 /// text. The open ask takes the place of the composer instead
 /// (`docs/features/ios-app.md`, "The session").
 struct UiBlockView: View {
-    let json: String
+    let block: BlockView
 
     var body: some View {
-        switch readBlock(json: json) {
+        switch block {
         case .text(_, let text):
             BoundedText(text: text)
         case .form(let text, _):

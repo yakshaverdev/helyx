@@ -13,7 +13,7 @@ protocol ConnectionLike: AnyObject {
     func steer(session: String, text: String) throws -> UInt64
     func followUp(session: String, text: String) throws -> UInt64
     func abort(session: String) throws -> UInt64
-    func answer(session: String, askId: String, answer: String) throws -> UInt64
+    func answer(session: String, askId: String, answer: AskAnswer) throws -> UInt64
     func becameActive() throws
 }
 
@@ -229,9 +229,8 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Sends the answer of the ask `askId`; `answer` is the JSON text that
-    /// `formAnswer` or `approvalAnswer` built.
-    func answer(_ askId: String, _ answer: String) {
+    /// Sends the typed answer of the ask `askId`.
+    func answer(_ askId: String, _ answer: AskAnswer) {
         guard let session = snapshot?.followed, let connection else { return }
         do {
             let send = try connection.answer(

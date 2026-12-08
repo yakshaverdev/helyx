@@ -21,6 +21,10 @@ impl Seq {
         to.0 / step > from.0 / step
     }
 
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
     pub fn to_u64(self) -> Option<u64> {
         Some(self.0)
     }
