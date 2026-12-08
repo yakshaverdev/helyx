@@ -18,14 +18,6 @@ defmodule Helyx.Session.FileTest do
 
   defp texts(resumed), do: Enum.map(resumed.messages, &Message.text/1)
 
-  defp call_message(id, args) do
-    %Message{
-      role: :assistant,
-      content: [%Message.ToolCall{id: id, name: "bash", arguments: args}],
-      stop_reason: :tool_use
-    }
-  end
-
   # A session with a first prompt. The resume of the newest session leaves
   # out a session with a header and no message, and a file whose name is not
   # a session id: the literal ids here are padded to its 12 characters.
@@ -1069,103 +1061,6 @@ defmodule Helyx.Session.FileTest do
 
     assert_receive {:DOWN, ^ref, :process, ^pid, {:result, {:ok, resumed}}}
     assert resumed.messages == []
-  end
-
-  describe "the heap cap of the decode" do
-    test "a file whose decode passes the cap is rejected and not mutated", %{tmp_dir: dir} do
-      {:ok, file} = Session.File.create(dir, "sess00000001", "/repo", "test/ok")
-      SessionFile.append_message(file, Message.user("hi"))
-      assert {:ok, _} = SessionFile.resume(dir, "/repo", max_heap_bytes: 16 * 1024 * 1024)
-
-      # 1 MiB of `[` with a torn last line: the decode of deep nesting takes
-      # tens of bytes of heap per file byte. The torn tail would be repaired
-      # on an accepted file; here it must stay.
-      File.write!(file.path, String.duplicate("[", 1024 * 1024), [:append])
-      before = File.read!(file.path)
-
-      assert {:error, {:too_large, text}} =
-               SessionFile.resume(dir, "/repo", max_heap_bytes: 16 * 1024 * 1024)
-
-      assert text =~ "line 3 of the session file needs more than #{16 * 1024 * 1024} bytes"
-      assert text =~ "start a new session"
-      assert File.read!(file.path) == before
-    end
-
-    test "the cap holds for one line: lines whose decodes pass it together resume",
-         %{tmp_dir: dir} do
-      {:ok, file} = Session.File.create(dir, "sess00000001", "/repo", "test/ok")
-      # About 200 KiB of `0,` each: a decode heap of several MiB per line.
-      # The whole-file cap before #834 rejected this file at 16 MiB.
-      args = %{"a" => List.duplicate(0, 100_000)}
-
-      file =
-        Enum.reduce(1..10, file, fn n, file ->
-          SessionFile.append_message(file, call_message("c#{n}", args))
-        end)
-
-      cap = 16 * 1024 * 1024
-      assert {:ok, resumed} = SessionFile.resume(dir, "/repo", max_heap_bytes: cap)
-      assert length(resumed.messages) == 10
-      assert File.stat!(file.path).size > 1_000_000
-    end
-
-    # A session writes this file through the live bounds: an assistant text
-    # of 8 MiB in its worst JSON form (`\u0001`, 6 bytes for each byte), and
-    # a tool call of 8 MiB of nested arrays `[[[...]]]`, the content with the
-    # most heap for each byte (row "Session file on resume"). The file is
-    # over 64 MiB, and the nested call needs more heap than a call of `0,`.
-    @tag :slow
-    test "a file of the largest entries that the live bounds allow resumes", %{tmp_dir: dir} do
-      {:ok, file} = Session.File.create(dir, "sess00000001", "/repo", "test/ok")
-      max = Helyx.Session.Turn.max_message_bytes()
-      text = String.duplicate(<<1>>, max)
-      # `["c1","bash",{"a":[[...]]}]` within the 8 MiB the live path counts.
-      nested = %{"a" => Enum.reduce(1..div(max - 32, 2), [], fn _, acc -> [acc] end)}
-      flat = %{"a" => List.duplicate(0, div(max - 64, 2))}
-
-      for args <- [nested, flat] do
-        {:ok, bytes} = Message.encoded_size(["c1", "bash", args])
-        assert bytes in (max - 64)..max
-      end
-
-      file =
-        file
-        |> SessionFile.append_message(%Message{
-          role: :assistant,
-          content: [%Message.Text{text: text}],
-          stop_reason: :end_turn
-        })
-        |> SessionFile.append_message(call_message("c1", nested))
-        |> SessionFile.append_message(call_message("c2", flat))
-
-      assert File.stat!(file.path).size > 64 * 1024 * 1024
-      assert {:ok, resumed} = SessionFile.resume(dir, "/repo")
-      assert [%Message{content: [%Message.Text{text: ^text}]}, first, second] = resumed.messages
-      assert [%Message.ToolCall{arguments: ^nested}] = first.content
-      assert [%Message.ToolCall{arguments: ^flat}] = second.content
-
-      # The nested call is the heavy line: 384 MiB, enough for the call of
-      # `0,`, is not enough for it (line 3).
-      assert {:error, {:too_large, reason}} =
-               SessionFile.resume(dir, "/repo", max_heap_bytes: 384 * 1024 * 1024)
-
-      assert reason =~ "line 3 "
-    end
-
-    test "the caller's heap does not hold the decode", %{tmp_dir: dir} do
-      {:ok, file} = Session.File.create(dir, "sess00000001", "/repo", "test/ok")
-      File.write!(file.path, String.duplicate("[", 1024 * 1024) <> "\n", [:append])
-
-      # The caller dies if its heap passes 16 MiB; the decode alone needs more.
-      {pid, ref} =
-        spawn_monitor(fn ->
-          Process.flag(:max_heap_size, %{size: div(16 * 1024 * 1024, 8), kill: true})
-          exit({:result, SessionFile.resume(dir, "/repo")})
-        end)
-
-      assert_receive {:DOWN, ^ref, :process, ^pid, {:result, result}}
-      assert {:ok, %{messages: []}} = result
-    end
   end
 
   describe "the file count of the header scan" do

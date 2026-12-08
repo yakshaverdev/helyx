@@ -81,14 +81,8 @@ defmodule Helyx.Session.Sync do
     {:ok, %__MODULE__{memory: memory, opts: opts, session: session}}
   end
 
-  # Every callback but `init/1` runs in `Helyx.Reason.no_args/1`, so a crash
-  # report shows no state and no message
-  # (docs/features/session-lifecycle.md).
   @impl true
-  def handle_info(message, state), do: Helyx.Reason.no_args(fn -> info(message, state) end)
-
-  @impl true
-  def format_status(status), do: Helyx.Reason.crash_status(status)
+  def handle_info(message, state), do: info(message, state)
 
   defp info({:sync, kind, entries}, state) do
     chunks = chunks(entries)
@@ -148,7 +142,7 @@ defmodule Helyx.Session.Sync do
   # Every stop with a queue left logs it: the drain limit, the drain cap, and a
   # Core stop.
   @impl true
-  def terminate(_reason, state), do: Helyx.Reason.no_args(fn -> stop(state) end)
+  def terminate(_reason, state), do: stop(state)
 
   defp stop(state) do
     if state.task, do: Process.exit(state.task.pid, :kill)

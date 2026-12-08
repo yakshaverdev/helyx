@@ -121,86 +121,6 @@ defmodule Helyx.Session.StreamEventsTest do
       assert error_of(core, "exception_error") == "rate limited"
     end
 
-    test "of a plugin exception whose message throws is its name, or of a struct whose code exits is the plain term",
-         %{core: core} do
-      assert error_of(core, "throw_message") == "Helyx.Test.ThrowMessage"
-
-      assert error_of(core, "exit_inspect") =~
-               ~r/^{:oops, %{.*__struct__: Helyx.Test.ExitInspect.*}}$/
-    end
-
-    test "of plugin code that fails on a crash or a struct holds no stacktrace", %{core: core} do
-      for {how, plain} <- [
-            {"raise_message", ~r/^Helyx.Test.RaiseMessage$/},
-            {"throw_message", ~r/^Helyx.Test.ThrowMessage$/},
-            {"raise_inspect", ~r/^{:oops, %{.*__struct__: Helyx.Test.RaiseInspect.*}}$/}
-          ] do
-        assert error_of(core, "fail_after." <> how) =~ plain, how
-      end
-    end
-
-    test "holds no stacktrace from any part of the reason, and shows :stacktrace in its place",
-         %{core: core} do
-      for how <- ["exit_exception", "match", "map_key"] do
-        refute error_of(core, "fail_after." <> how) =~ "m.erl", how
-      end
-
-      assert error_of(core, "fail_after.map_key") == inspect(%{stacktrace: :key})
-      assert error_of(core, "fail_after.tail_stack") == inspect([:context, :stacktrace])
-      assert error_of(core, "fail_after.fun_frame") == "Erlang error: :oops"
-    end
-
-    test "of an improper list is its term", %{core: core} do
-      assert error_of(core, "fail_after.improper") == inspect({:failure, [:item | :tail]})
-    end
-
-    test "of a stacktrace in an exception field or a MatchError term is the marker",
-         %{core: core} do
-      assert error_of(core, "fail_after.exit_exception") == "held :stacktrace"
-
-      assert error_of(core, "fail_after.match") =~
-               "{:error, {:badarg, :stacktrace}}"
-    end
-
-    test "of a plugin exception whose message exits or gives no string is its name",
-         %{core: core} do
-      for how <- ["exit_message", "atom_message"] do
-        assert error_of(core, "fail_after." <> how) == "Helyx.Test.OddMessage", how
-      end
-    end
-
-    test "comes from a walk of at most 10,000 terms; past it, the rest is :cut",
-         %{core: core} do
-      # The reason is n + 3 terms; the walk keeps the first 10,000.
-      for {n, text} <- [
-            {9_996, "9996 items, last :x"},
-            {9_997, "9997 items, last :x"},
-            {9_998, "9998 items, last :cut"}
-          ] do
-        assert error_of(core, "fail_after.nodes.#{n}") == text
-      end
-
-      for {n, text} <- [{9_997, "9997 items, last :x"}, {9_998, "9998 items, last :cut"}] do
-        assert error_of(core, "fail_after.tuple_nodes.#{n}") == text
-      end
-
-      # A map of n pairs is 2n + 3 terms: 4,998 pairs fit, and at 5,000 the
-      # rest of the map is `:cut`.
-      for {n, text} <- [{4_998, "4998 items, cut: false"}, {5_000, "5000 items, cut: true"}] do
-        assert error_of(core, "fail_after.map_nodes.#{n}") == text
-      end
-    end
-
-    test "of a provider error that ends in the atom :stacktrace reads as a crash, accepted",
-         %{core: core} do
-      assert error_of(core, "fail_after.marker") == "Erlang error: :oops"
-    end
-
-    test "of a provider error whose list looks like a stacktrace is the term", %{core: core} do
-      assert error_of(core, "fail_after.params") ==
-               inspect({:invalid_params, [{:field, :name, "required", []}]})
-    end
-
     test "keeps the item limit of inspect, and the log line holds the kind only", %{core: core} do
       {error, log} = ExUnit.CaptureLog.with_log(fn -> error_of(core, "wide_error") end)
       assert error == inspect(Enum.to_list(1..100), limit: 50)
@@ -565,25 +485,13 @@ defmodule Helyx.Session.StreamEventsTest do
       refute Enum.any?(events, &(&1.type == :tool_execution_end))
       assert final_text(events) == "ok"
     end
-
-    test "a crash reason with an integer over the digit limit is capped", %{core: core} do
-      marker = "integer of more than #{Helyx.Message.max_integer_digits()} digits removed"
-
-      assert List.last(harness_turn(core, "exit_big")).data.error ==
-               inspect({:task_exit, {:boom, marker}})
-    end
   end
 
   # Each model sends one stream event that Core rejects; the error text
-  # holds the part given. The reasons of `wide_int` and `wide_usage` hold
-  # the marker, not the 400,000 digits (#79).
+  # holds the part given.
   for {name, model, part} <- [
         {"a delta that is not a string", "garbage", "{:text_delta, 42}}"},
         {"an event with an extra field", "wide", ~s({:text_delta, "hello", :extra}})},
-        {"an extra field with a wide integer", "wide_int",
-         ~s({:text_delta, "hello", "integer of more than 100 digits removed"}})},
-        {"a usage with a wide integer", "wide_usage",
-         ~s(usage: %Helyx.Usage{input: "integer of more than 100 digits removed")},
         {"a delta that is not valid UTF-8", "raw_bytes", ~S({:text_delta, "hi\xFF"}})},
         {"a tool call that is not valid UTF-8", "raw_call", ~S(name: "bash\xFF")},
         {"a tool call with an empty id", "empty_id",
@@ -623,17 +531,6 @@ defmodule Helyx.Session.StreamEventsTest do
     assert {:error, :turn_running} = Session.prompt(session, "again")
     send(stream, :go)
     assert stop_reason(collect_until(:turn_end)) == :end_turn
-  end
-
-  test "an error reason from a provider holds no integer over the digit limit", %{core: core} do
-    for model <- ["error_int", "refuse_int"] do
-      {:ok, session} = Session.start(core, model: "test/#{model}")
-      {:ok, _, _} = Session.subscribe(session)
-
-      :ok = Session.prompt(session, "hello")
-      error = List.last(collect_until(:turn_end)).data.error
-      assert error == inspect({:oops, "integer of more than 100 digits removed"})
-    end
   end
 
   test "arguments or a usage of another struct type fail the turn and the session lives",

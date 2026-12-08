@@ -21,10 +21,6 @@ defmodule Helyx.Session.File.Reader do
   # One read of the file.
   @chunk_bytes 1_048_576
 
-  # A line up to this size decodes in the caller, a longer one in a process of
-  # its own with the heap cap.
-  @caller_decode_bytes 65_536
-
   defmodule Limits do
     @moduledoc false
     # `entry`: the most bytes of one line. `heap`: the heap cap of the decode
@@ -95,19 +91,10 @@ defmodule Helyx.Session.File.Reader do
   # torn part of one.
   def entry(text, n, limits) when byte_size(text) > limits.entry, do: over_entry(n, limits)
 
-  def entry(text, n, limits) do
-    case decode(text, limits.heap) do
-      {:ok, %{"type" => _} = entry} ->
-        {:ok, entry}
-
-      :killed ->
-        {:error,
-         {:too_large,
-          "line #{n} of the session file needs more than #{limits.heap} bytes of memory " <>
-            "to load; start a new session"}}
-
-      _not_an_entry ->
-        :none
+  def entry(text, _n, _limits) do
+    case Helyx.JSON.decode(text) do
+      {:ok, %{"type" => _} = entry} -> {:ok, entry}
+      _not_an_entry -> :none
     end
   end
 
@@ -116,31 +103,6 @@ defmodule Helyx.Session.File.Reader do
      {:too_large,
       "line #{n} of the session file is over the #{limits.entry}-byte limit of one entry; " <>
         "start a new session"}}
-  end
-
-  defp decode(text, _heap) when byte_size(text) <= @caller_decode_bytes,
-    do: Helyx.JSON.decode(text)
-
-  # The decode runs in its own process with the heap cap, so a hostile or
-  # corrupt line kills only that process. It is not linked, because the heap
-  # kill would take the caller with it. The wait has no timeout: the decode of
-  # at most `limits.entry` bytes in a capped heap is bounded work.
-  defp decode(text, heap) do
-    cap = %{size: div(heap, :erlang.system_info(:wordsize)), kill: true, error_logger: false}
-
-    {pid, ref} =
-      :erlang.spawn_opt(fn -> exit({:decoded, Helyx.JSON.decode(text)}) end, [
-        :monitor,
-        {:max_heap_size, cap}
-      ])
-
-    receive do
-      {:DOWN, ^ref, :process, ^pid, {:decoded, result}} -> result
-      {:DOWN, ^ref, :process, ^pid, :killed} -> :killed
-      # `Helyx.JSON.decode/1` returns an error for any text that does not
-      # decode, so another exit is a bug.
-      {:DOWN, ^ref, :process, ^pid, reason} -> exit(reason)
-    end
   end
 
   # The header: the first entry, with a string id and model, a known version,

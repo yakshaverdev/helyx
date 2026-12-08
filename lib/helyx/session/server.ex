@@ -3,7 +3,6 @@ defmodule Helyx.Session.Server do
   # The session process: the GenServer callbacks. The turn lifecycle is in
   # `Helyx.Session.Server.TurnLoop`; the client API is in `Helyx.Session`.
 
-  alias Helyx.Reason
   alias Helyx.Session.{ApprovalChains, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Calls, Events, Feed, Flow, IdleStop, Open, Records}
   alias Helyx.Session.Server.Flow.Up
@@ -19,22 +18,18 @@ defmodule Helyx.Session.Server do
     GenServer.start_link(__MODULE__, args, name: via(core, id))
   end
 
-  # Each callback runs in `Reason.no_args/1`, so a crash report shows no
-  # state and no message (docs/features/session-lifecycle.md).
   @impl true
-  def init(args), do: Reason.no_args(fn -> Open.init(args) end)
+  def init(args), do: Open.init(args)
 
   @impl true
-  def handle_continue(continue, state),
-    do: Reason.no_args(fn -> Open.handle_continue(continue, state) |> synced() end)
+  def handle_continue(continue, state), do: Open.handle_continue(continue, state) |> synced()
 
   # The calls of the client API, with their deadline (`Calls`).
   @impl true
-  def handle_call(request, from, state),
-    do: Reason.no_args(fn -> Calls.handle(request, from, state) |> synced() end)
+  def handle_call(request, from, state), do: Calls.handle(request, from, state) |> synced()
 
   @impl true
-  def handle_info(message, state), do: Reason.no_args(fn -> info(message, state) |> synced() end)
+  def handle_info(message, state), do: info(message, state) |> synced()
 
   # The status can change with no event, as at the end of a wait, so the feed
   # compares at the end of each callback too. A stop sends nothing: the
@@ -42,9 +37,6 @@ defmodule Helyx.Session.Server do
   defp synced({:noreply, state}), do: {:noreply, Feed.sync(state)}
   defp synced({:reply, reply, state}), do: {:reply, reply, Feed.sync(state)}
   defp synced(stop) when elem(stop, 0) == :stop, do: stop
-
-  @impl true
-  def format_status(status), do: Reason.crash_status(status)
 
   # The summary call's messages come before every other clause, because its
   # turn is no longer the current one (`Summary.handle/2`).
@@ -238,7 +230,7 @@ defmodule Helyx.Session.Server do
   # the hands with it. The hands end before the session (#219): their release
   # Tasks run under the task supervisor, which Core stops after the session.
   @impl true
-  def terminate(_reason, state), do: Reason.no_args(fn -> stop(state) end)
+  def terminate(_reason, state), do: stop(state)
 
   # A session with no hands ended in its open: it holds nothing.
   defp stop(%State{hands: nil}), do: :ok

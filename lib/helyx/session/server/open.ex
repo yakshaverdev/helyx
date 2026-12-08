@@ -201,21 +201,11 @@ defmodule Helyx.Session.Server.Open do
   # (docs/features/session-lock.md).
   @load_bytes_per_ms 1_000
 
-  # A file edit of the id in this Core refuses the open. The session is in
-  # the Registry under its id from before its `init/1`, and the edit
-  # registers `{:edit, id}` before it looks up the id, so at least one of
-  # the two sees the other (`Helyx.Session.File.Edit`).
   defp open_file(state, {path, fun}) do
-    if Registry.lookup(Helyx.Core.sessions_registry(state.core), {:edit, state.id}) == [] do
-      # A kill ends the open at its deadline, also when the caller is gone.
-      # The deadline grows with the file.
-      killer = Killer.arm(state.deadline_ms.open + div(file_size(path), @load_bytes_per_ms))
-      result = fun.(state)
-      Killer.cancel(killer)
-      result
-    else
-      {:error, :editing}
-    end
+    killer = Killer.arm(state.deadline_ms.open + div(file_size(path), @load_bytes_per_ms))
+    result = fun.(state)
+    Killer.cancel(killer)
+    result
   end
 
   # A file that is not there, as for a new session, or not readable, loads

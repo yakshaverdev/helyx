@@ -318,14 +318,6 @@ defmodule Helyx.Session.HandsTest do
     end
   end
 
-  # No boundary caps a thrown value, so the text caps it: `inspect` of
-  # this integer takes seconds. The log has its kind only.
-  test "a tool that throws a huge integer gives the digit marker", %{core: core} do
-    {result, log} = odd(start_hands(core), "huge")
-    assert result == "{:throw, \"integer of more than 100 digits removed\"}"
-    assert log =~ "tool odd failed: :throw\n"
-  end
-
   # Waits until the hands got `n` hold calls, then until they handled them,
   # and asserts that they hold the handles, so cancel finds them.
   defp await_held(hands, n) do

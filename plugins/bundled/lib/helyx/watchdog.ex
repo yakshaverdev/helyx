@@ -77,7 +77,7 @@ defmodule Helyx.Watchdog do
     exe = Keyword.get(opts, :watchdog_exe, exe)
     env = for({name, value} <- env, do: {to_charlist(name), chars(value)})
     options = [{:env, unset ++ env} | options]
-    port = Helyx.Reason.no_args(fn -> Port.open({:spawn_executable, exe}, options) end)
+    port = Port.open({:spawn_executable, exe}, options)
     values = opts |> Keyword.get(:env, []) |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
     handshake(port, nonce, values, Keyword.get(opts, :deadline))
   end

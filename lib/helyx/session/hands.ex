@@ -105,9 +105,6 @@ defmodule Helyx.Session.Hands do
   @spec taken(pid(), String.t()) :: :ok
   def taken(hands, id), do: GenServer.cast(hands, {:taken, id})
 
-  # Every callback but `init/1` runs in `Helyx.Reason.no_args/1`, so a crash
-  # report shows no state and no message
-  # (docs/features/session-lifecycle.md).
   @impl true
   def init(%State{} = state) do
     Process.flag(:trap_exit, true)
@@ -115,17 +112,13 @@ defmodule Helyx.Session.Hands do
   end
 
   @impl true
-  def handle_call(request, from, state),
-    do: Helyx.Reason.no_args(fn -> call(request, from, state) end)
+  def handle_call(request, from, state), do: call(request, from, state)
 
   @impl true
-  def handle_cast(request, state), do: Helyx.Reason.no_args(fn -> cast(request, state) end)
+  def handle_cast(request, state), do: cast(request, state)
 
   @impl true
-  def handle_info(message, state), do: Helyx.Reason.no_args(fn -> info(message, state) end)
-
-  @impl true
-  def format_status(status), do: Helyx.Reason.crash_status(status)
+  def handle_info(message, state), do: info(message, state)
 
   # A handle from a Task that was already killed is dropped: the tool frees the
   # resource when its Task dies (`Helyx.Tool.hold/1`). A tool with no
@@ -291,15 +284,10 @@ defmodule Helyx.Session.Hands do
   # before handle_info.
   defp info(_message, state), do: {:noreply, state}
 
-  # Kills a provider Task that `Helyx.Reason.task/2` left trapping exits in its
-  # crash log; the links end every other Task
-  # (docs/features/tool-resource-release.md, rule 10).
   @impl true
   def terminate(_reason, state) do
-    Helyx.Reason.no_args(fn ->
-      for {_ref, %Entry{task: task}} <- state.tasks, do: Task.shutdown(task, :brutal_kill)
-      :ok
-    end)
+    for {_ref, %Entry{task: task}} <- state.tasks, do: Task.shutdown(task, :brutal_kill)
+    :ok
   end
 
   # A fixed error needs no Task: it is answered at once, as a refusal is.

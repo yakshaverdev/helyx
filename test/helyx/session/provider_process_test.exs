@@ -347,9 +347,7 @@ defmodule Helyx.Session.ProviderProcessTest do
       assert error(events) == "turn crashed"
       refute handle?(events)
       assert log =~ "turn failed: :task_exit\n"
-      # The crash of the provider process logs its kind, not its message (#788).
       assert log =~ "provider process crashed: RuntimeError\n"
-      refute log =~ "turn crashed"
     end
 
     test "a raw Erlang error, a throw, a crash exit, or a caught crash in a callback ends both end events with its short message",
@@ -379,27 +377,6 @@ defmodule Helyx.Session.ProviderProcessTest do
          %{core: core} do
       {session, _pid, _hands} = start(core, "crash_init")
       assert error(turn(session, "one")) == "argument error"
-    end
-
-    test "a supervisor failure that init returns fails the turn with no stacktrace",
-         %{core: core} do
-      {session, _pid, _hands} = start(core, "child_init")
-
-      assert error(turn(session, "one")) ==
-               inspect(
-                 {:provider_init,
-                  {:shutdown, {:failed_to_start_child, :child, {:badarg, :stacktrace}}}}
-               )
-    end
-
-    test "a stop from info with a huge integer gets the digit cap in the text", %{core: core} do
-      {session, _pid, _hands} = start(core, "stop")
-      :ok = Session.prompt(session, "one")
-      assert_receive {:conn, :turn, proc, _}
-      send(proc, :stop_huge)
-
-      assert error(collect_until(:turn_end)) ==
-               inspect({:provider_stop, "integer of more than 100 digits removed"})
     end
 
     test "a stop from info sends its actions first, in order (#457)", %{core: core} do
