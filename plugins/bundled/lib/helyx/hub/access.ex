@@ -12,11 +12,8 @@ defmodule Helyx.Hub.Access do
   alias Helyx.Hub
   alias Helyx.Hub.{Params, Saved}
 
-  # The deadline of the find of the existence check (decision 8).
-  @find_ms 5_000
   # The deadline of a `hub.*` operation on the wire, 6,000 ms, less 500 ms
-  # for the reply: a write of the op commits before it or not at all. The
-  # find of the existence check takes up to 5,000 ms of it.
+  # for the reply: a write of the op commits before it or not at all.
   @run_ms 6_000 - 500
 
   @read_ops ~w(subscribe history)
@@ -276,14 +273,25 @@ defmodule Helyx.Hub.Access do
   # nothing. A parent link that does not pass its check is dropped, as at a
   # resume of the session.
   defp found(%{dir: nil} = arg, id), do: checked(live(arg, id))
-  defp found(arg, id), do: checked(file(arg.dir, id) || running(arg, id))
+  defp found(arg, id), do: checked(stored(arg.core, arg.dir, id) || running(arg, id))
 
-  defp file(dir, id) do
-    task = Task.async(fn -> Helyx.Session.File.Scan.find(dir, id) end)
+  defp stored(core, dir, id) do
+    result =
+      case Helyx.Core.store(core) do
+        nil ->
+          with {:ok, found} <- Helyx.Store.with_db(dir, &Helyx.Store.find(&1, id)), do: found
 
-    case Task.yield(task, @find_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {:ok, _path, %{"cwd" => cwd} = header}} ->
-        %{cwd: cwd, model: header["model"], parent: parent(header["parent"])}
+        store ->
+          try do
+            Helyx.Store.find(store, id)
+          catch
+            :exit, _ -> {:error, :not_found}
+          end
+      end
+
+    case result do
+      {:ok, %{cwd: cwd, model: model, parent: parent}} ->
+        %{cwd: cwd, model: model, parent: parent}
 
       _ ->
         nil
@@ -300,13 +308,6 @@ defmodule Helyx.Hub.Access do
       _ ->
         nil
     end)
-  end
-
-  defp parent(link) do
-    case Helyx.Session.Input.header_parent(link) do
-      {:ok, checked} -> checked
-      {:error, :invalid_parent} -> nil
-    end
   end
 
   # The `cwd` and `model` of a record hold their bounds, else the find finds

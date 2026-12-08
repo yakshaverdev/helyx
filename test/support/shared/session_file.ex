@@ -47,7 +47,13 @@ defmodule Helyx.Test.SessionFile do
     Enum.map(rows, & &1.payload)
   end
 
-  def resume(core_or_store, cwd, opts \\ []) do
+  def resume(dir, cwd, opts \\ [])
+
+  def resume(dir, cwd, opts) when is_binary(dir) do
+    with_store(dir, &resume(&1, cwd, opts))
+  end
+
+  def resume(core_or_store, cwd, opts) do
     s = store(core_or_store)
     with {:ok, id, cwd} <- Store.pick(s, cwd, opts), do: Store.load_session(s, id, cwd)
   end

@@ -155,7 +155,7 @@ defmodule CodingAgent.AttachTest do
   # The server logs the failed resume of the locked session.
   @tag :capture_log
   test "helyx reattaches to the newest session of its folder; --new and --model start one",
-       %{tmp_dir: dir, sessions: sessions, server_file: file} do
+       %{tmp_dir: dir, sessions: _sessions, server_file: file} do
     task =
       Task.async(fn ->
         with_io(:stderr, fn -> with_io(fn -> CLI.main(["serve", "--model", "none/m"]) end) end)

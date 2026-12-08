@@ -159,7 +159,7 @@ defmodule Helyx.TUI.SwitchTest do
   end
 
   test "/new detaches from the session and starts one in the folder with the current model",
-       %{core: core, dir: dir, opts: opts} do
+       %{core: core, opts: opts} do
     {:ok, old} = start(core, opts)
     old_pid = Session.pid(old)
     state = mount!(old, opts)

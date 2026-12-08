@@ -730,6 +730,12 @@ defmodule Helyx.Store do
         nil ->
           {clauses, args}
 
+        {mtime, _id} when mtime > 9_223_372_036_854_775_807 ->
+          {clauses, args}
+
+        {mtime, _id} when mtime < -9_223_372_036_854_775_808 ->
+          {clauses ++ ["0 = 1"], args}
+
         {mtime, id} ->
           {clauses ++ ["(s.updated_at < ? OR (s.updated_at = ? AND s.id < ?))"],
            args ++ [mtime, mtime, id]}

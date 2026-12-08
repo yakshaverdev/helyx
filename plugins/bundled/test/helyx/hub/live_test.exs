@@ -157,7 +157,10 @@ defmodule Helyx.Hub.LiveTest do
     :ok = Helyx.Session.prompt(other, "hi")
 
     Events.wait_until(fn ->
-      Path.wildcard(Path.join([context.tmp_dir, "data", "*", other.id <> ".jsonl"])) != []
+      match?(
+        {:ok, [_ | _]},
+        Helyx.Store.list_entries(Helyx.Core.store(context.core), session_id: other.id)
+      )
     end)
 
     other_id = other.id

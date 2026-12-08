@@ -7,8 +7,7 @@ defmodule Helyx.Hub.Records do
 
   alias Helyx.Hub.Live, as: HubLive
   alias Helyx.Hub.{Params, Rules}
-  alias Helyx.Session.File.Scan.Summary
-  alias Helyx.Sessions.Live
+  alias Helyx.Sessions.{Live, Summary}
 
   # The cap of Bounds.
   @max_projects 256

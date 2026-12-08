@@ -410,23 +410,39 @@ defmodule Helyx.Hub.RecordsTest do
     end
   end
 
-  # A file of the session `id` beside the file of `real`, with only the
-  # header of that file, changed by `changes`. Gives the path of the file
-  # of `real`.
-  defp copy_header(context, real, id, changes) do
-    [path] = Path.wildcard(Path.join([context.tmp_dir, "data", "*", real <> ".jsonl"]))
-    [line | _] = path |> File.read!() |> String.split("\n")
-    header = line |> JSON.decode!() |> Map.merge(Map.put(changes, "id", id))
-    File.write!(Path.join(Path.dirname(path), id <> ".jsonl"), JSON.encode!(header) <> "\n")
-    path
+  # Inserts a session row directly in `helyx.db` with `id` and `model` (used to
+  # test how Hub's existence check handles invalid stored metadata).
+  defp seed_session_row(context, id, cwd, model) do
+    {:ok, db} = Exqlite.Sqlite3.open(Helyx.Store.db_path(Path.join(context.tmp_dir, "data")))
+    now = System.os_time(:second)
+
+    {:ok, stmt} =
+      Exqlite.Sqlite3.prepare(
+        db,
+        "INSERT INTO sessions (id, cwd, model, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)"
+      )
+
+    :ok = Exqlite.Sqlite3.bind(stmt, [id, cwd, model, now])
+    :done = Exqlite.Sqlite3.step(db, stmt)
+    :ok = Exqlite.Sqlite3.release(db, stmt)
+    :ok = Exqlite.Sqlite3.close(db)
+  end
+
+  defp delete_session_row(context, id) do
+    {:ok, db} = Exqlite.Sqlite3.open(Helyx.Store.db_path(Path.join(context.tmp_dir, "data")))
+    {:ok, stmt} = Exqlite.Sqlite3.prepare(db, "DELETE FROM sessions WHERE id = ?1")
+    :ok = Exqlite.Sqlite3.bind(stmt, [id])
+    :done = Exqlite.Sqlite3.step(db, stmt)
+    :ok = Exqlite.Sqlite3.release(db, stmt)
+    :ok = Exqlite.Sqlite3.close(db)
   end
 
   describe "the existence check" do
-    test "a file whose header a record cannot hold finds nothing; the Hub runs on",
+    test "a stored session whose model a record cannot hold finds nothing; the Hub runs on",
          context do
       owner = open(context.port)
-      # A header with a model that is not a text.
-      copy_header(context, start(owner), "DAMAGEDxxxxx", %{"model" => %{}})
+      _ = start(owner)
+      seed_session_row(context, "DAMAGEDxxxxx", File.cwd!(), "")
 
       missing = req(owner, "hub.records.update", %{"session" => @missing, "title" => "t"})
       damaged = req(owner, "hub.records.update", %{"session" => "DAMAGEDxxxxx", "title" => "t"})
@@ -434,13 +450,13 @@ defmodule Helyx.Hub.RecordsTest do
       assert {:ok, [_ | _]} = Hub.users(context.hub)
     end
 
-    test "a running session whose file is gone exists; a header model with a control character does not",
+    test "a running session whose stored row is gone exists; a model with a control character does not",
          context do
       owner = open(context.port)
       running = start(owner)
       id = "CONTROLxxxxx"
-      path = copy_header(context, running, id, %{"model" => "fake/\u0007echo"})
-      File.rm!(path)
+      seed_session_row(context, id, File.cwd!(), "fake/\u0007echo")
+      delete_session_row(context, running)
 
       assert %{"result" => %{"record" => %{"session" => ^running}}} =
                req(owner, "hub.records.get", %{"session" => running})
