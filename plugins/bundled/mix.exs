@@ -64,8 +64,8 @@ defmodule Helyx.Plugins.MixProject do
       {:telemetry, "~> 1.0"},
       # The SQLite store of Helyx.Hub (docs/features/hub.md, decision 9).
       {:exqlite, "~> 0.42"},
+      {:yaml_elixir, "~> 2.12"},
       {:stream_data, "~> 1.2", only: :test},
-      {:yaml_elixir, "~> 2.12", only: :test},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
   end
