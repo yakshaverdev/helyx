@@ -22,7 +22,7 @@ A product checks the work at the end of each turn, and when the check fails the 
 
 ### The origin kind `:hook`
 
-`Helyx.Message.origin()` gets the kind `:hook`, with the name of the hook module as its id (1 to 256 bytes of valid UTF-8, as `:background` and `:product`). `Helyx.Message.origin?/1` takes it, so the session file reader reads it back. The session API still admits only `:product` from product code (`Helyx.Session.Input.origin/1`).
+`Helyx.Message.origin()` gets the kind `:hook`, with the name of the hook module as its id (1 to 256 bytes of valid UTF-8, as `:background` and `:product`). `Helyx.Message.origin?/1` takes it, so `Helyx.Store.Codec` reads it back. The session API still admits only `:product` from product code (`Helyx.Session.Input.origin/1`).
 
 ### The wire
 
@@ -38,7 +38,7 @@ The chain is the last part of the wait after the turn (`docs/features/session-li
 
 ### Where it runs
 
-The session asks the hands with a cast (`Helyx.Session.Hands.Settle.request/4`) and a ref of its own. The hands start one chain Task under the turn id of the ended turn; it runs no plugin code. For each hook in plugin order it asks the hands for a hook Task, as the call Task of a tool call does (`docs/features/hooks.md`, "Hook Tasks of the hands"), with the same limit, kill, hold, release, and refusal after an unconfirmed release. The first `{:continue, text}` ends the chain; a `:settle` and a failed hook go on to the next hook. When the chain Task ends, the hands send the session `{:settle_answer, ref, answer}`: `:settle`, or `{:continue, module, text}`.
+The session asks the hands with a cast (`Helyx.Session.Hands.Hooks`) and a ref of its own. The hands start one chain Task under the turn id of the ended turn; it runs no plugin code. For each hook in plugin order it asks the hands for a hook Task, as the call Task of a tool call does (`docs/features/hooks.md`, "Hook Tasks of the hands"), with the same limit, kill, hold, release, and refusal after an unconfirmed release. The first `{:continue, text}` ends the chain; a `:settle` and a failed hook go on to the next hook. When the chain Task ends, the hands send the session `{:settle_answer, ref, answer}`: `:settle`, or `{:continue, module, text}`.
 
 - The hook gets `%{session_id, turn_id, stop_reason, cwd}`, where `cwd` is the session's folder, the folder of its tool calls (decision of 2026-11-08 for #883: a check such as a test command runs in the project; prior art cited with the decision: Claude Code passes `cwd` in every hook input, `Stop` included). Its context (`Helyx.Tool.context/0`) is the one of a call of the ended turn with `tool` and `call_id` nil: the Core, the session id, the tool names, the model of the turn, the provider options, and the ModelContext plugin.
 - `Helyx.Hook.ask/1` from a `before_settle` hook gets `{:error, :not_running}` (ADR 0013 §3, "a `before_settle` hook too in the first version"): the session runs no turn, and keeps no record of the Task.
@@ -67,7 +67,7 @@ The `hook` entry of `docs/features/hooks.md` gets the point `before_settle` and 
 1. The end of a wait (`TurnLoop.progress/1`): with no part left, it replied to the abort callers and took the queues. Now a wait after a done turn that is not a compaction gets one more part, the chain, when a hook exports `before_settle/1`; with none, nothing changes. The answer comes as a message of the hands, `{:settle_answer, ref, answer}`, matched by its ref, so a late answer after an abort cannot end another wait.
 2. The next turn (`TurnLoop.start_queued/1`): a waiting compaction, else the queue. Now a waiting compaction, then the queue, where a waiting continue comes first (`Helyx.Session.Queue.drain/1`). The queue holds the continue and the count of turns in a row (`continue`, `hook_turns`): it is the state that a turn start and an abort already change, and the session state has no room for a field more (Credo's struct field bound).
 3. The abort in a wait (`Wait.abort/2`) and the end of a turn at an abort or a failure (`Queue.abort/1`): they gave the queued texts back. They now also drop a waiting continue, and while the chain is due or runs, an abort revokes the Tasks and background runs of the ended turn (`Hands.request_revoke/2`, ADR 0014 invariant 4), which holds the wait as at the abort of a turn. With a hands request of the wait pending, the wait sets `:revoke` for the chain, and the revoke goes after that request answers. A wait with no chain keeps the done turn's background runs.
-4. The origin kinds: `:user`, `:background`, `:product`, and `:unknown`; now also `:hook`. A session file with a `hook` origin does not read on an older Helyx: its reader refuses the origin.
+4. The origin kinds: `:user`, `:background`, `:product`, and `:unknown`; now also `:hook`. Stored entries with a `hook` origin do not decode on an older Helyx: its codec refuses the origin.
 5. The wire protocol 3 becomes 4. A client of protocol 3 gets `refused` and the close `4426`.
 6. Tests: the hook tests of #879 keep their hooks on the tool points; the tests of this doc use hooks on `before_settle` only (`test/support/hooks.ex`).
 

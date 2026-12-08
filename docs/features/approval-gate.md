@@ -4,7 +4,7 @@ Ticket #882, follow-up 4 of ADR 0013 (`docs/adr/0013-hooks.md`, §7); it replace
 
 ## Goal
 
-A product adds `Helyx.Hook.Approval` to its plugin list, and each tool call, a Helyx tool call or a call of a provider's own tool that the provider asks about (#881), is allowed, denied, or sent to the user by a rule of the config. The TUI shows the call and the user allows or denies it; with no client that can answer, the call is denied at once and the model reads why. Every answer is a `hook` entry of the session file (ADR 0013 §6), so the user can later see what was allowed and why.
+A product adds `Helyx.Hook.Approval` to its plugin list, and each tool call, a Helyx tool call or a call of a provider's own tool that the provider asks about (#881), is allowed, denied, or sent to the user by a rule of the config. The TUI shows the call and the user allows or denies it; with no client that can answer, the call is denied at once and the model reads why. Every answer is a `hook` entry in `Helyx.Store` (ADR 0013 §6), so the user can later see what was allowed and why.
 
 ## Interface changes
 

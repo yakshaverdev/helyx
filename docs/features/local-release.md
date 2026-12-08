@@ -68,12 +68,14 @@ helyx --version                         # helyx 0.1.0+<commit>
 
 ## Manual checks
 
-A real terminal is necessary for these; the devlog of #506 lists them for a person:
+These require a real terminal. Install with `(cd apps/coding_agent && mix helyx.install)`, then run:
 
-- The Erlang VM does not read stdin while the TUI runs, so every key reaches the TUI.
-- The terminal is restored after a quit, after a failed start, and after a crash.
-- After a failed start the status is non-zero and the error is one line on stderr.
-- Mouse capture is off after a quit.
+1. Run `helyx` in a project folder. Type text, use the arrows, Ctrl+J, Escape, PgUp, and PgDn. Every key must reach the TUI; the Erlang VM must not read stdin.
+2. Quit with Ctrl+C twice. The terminal must be restored: the cursor shows, typed text echoes, and the shell prompt is normal.
+3. Run `helyx /tmp --model nope`. The exit status (`echo $?`) must be non-zero, the error must be one line on stderr, and the terminal must be restored.
+4. While the TUI runs, stop the VM from another terminal with `kill <pid of beam.smp>` (SIGTERM, a graceful stop). The terminal must be restored. Then start it again and send `kill -USR1 <pid of beam.smp>` (which writes `erl_crash.dump` and halts with no cleanup). Verify and record whether the terminal is restored after each.
+5. After a quit, move and click the mouse in the terminal. No escape sequences must appear; mouse capture must be off.
+6. Run `helyx --version` and compare the commit with `git rev-parse --short HEAD`.
 
 ## Out of scope
 

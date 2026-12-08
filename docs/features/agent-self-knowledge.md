@@ -4,9 +4,9 @@ Status: the current contract since #470.
 
 ## Goal
 
-The agent can answer questions about Helyx and about its own session. It knows where the Helyx docs are and which file covers a topic, and it reads a file with its normal tools only when the user asks about Helyx. It knows its working directory, its model, its session id, and the folder of its session file.
+The agent can answer questions about Helyx and about its own session. It knows where the Helyx docs are and which file covers a topic, and it reads a file with its normal tools only when the user asks about Helyx. It knows its working directory, its model, its session id, and its sessions directory.
 
-User story: in a Helyx session I ask "which model are you, and where is this session saved?". The agent answers `anthropic/claude-sonnet-5-5` and `/home/me/.helyx/sessions/<project>/`, the absolute path. I ask "how do I add a tool to Helyx?". The agent reads the tools file of the docs map and answers from it.
+User story: in a Helyx session I ask "which model are you, and where is this session saved?". The agent answers `anthropic/claude-sonnet-5-5` and `/home/me/.helyx/sessions`, the absolute path. I ask "how do I add a tool to Helyx?". The agent reads the tools file of the docs map and answers from it.
 
 ## Interface changes
 
@@ -21,11 +21,11 @@ User story: in a Helyx session I ask "which model are you, and where is this ses
 
 **Docs missing.** Each build checks that `README.md` at the root is a regular file. If it is not (a release build, a moved checkout), the docs section is left out, and the session section stays.
 
-**Session section.** Exactly four values: the working directory, the model ref (`provider/model`), the session id, and the session directory, the folder of the session file. A session that is not saved (no `:sessions_dir`, or a write failed) shows `not saved` as its session directory. Nothing else goes in the section: no environment, no home directory, no token, no config value.
+**Session section.** Exactly four values: the working directory, the model ref (`provider/model`), the session id, and the session directory (the `:sessions_dir` holding `helyx.db`). A session that is not saved (no `:sessions_dir`, or a write failed) shows `not saved` as its session directory. Nothing else goes in the section: no environment, no home directory, no token, no config value.
 
-**Core.** The session adds two values that it holds to the `opts` of `build/2`: `:model`, the `Helyx.ModelRef` of the turn, and `:session_dir`, the folder of the session file (`Path.dirname/1` of its path, under `:sessions_dir` as the caller gave it; the prepare makes no other path call) or nil. The coding agent gives an absolute `:sessions_dir` (`~/.helyx/sessions`, expanded). Accepted hole: a relative `:sessions_dir` in the config shows a relative folder. Reason: each way to make it absolute calls `File.cwd/0`, which fails when the node's working directory is removed, and three review rounds found a defect in each place that made the call (#470 rounds 1 to 4). The `@moduledoc` of `Helyx.ModelContext` lists them. They go to `build/2` and `compact/2`, which get one `opts`, not to the provider process. Core gets no new construct.
+**Core.** The session adds two values that it holds to the `opts` of `build/2`: `:model`, the `Helyx.ModelRef` of the turn, and `:session_dir`, the `dir` of `%Helyx.Store{dir: dir}` (under `:sessions_dir` as the caller gave it; the prepare makes no other path call) or nil. The coding agent gives an absolute `:sessions_dir` (`~/.helyx/sessions`, expanded). Accepted hole: a relative `:sessions_dir` in the config shows a relative folder. Reason: each way to make it absolute calls `File.cwd/0`, which fails when the node's working directory is removed, and three review rounds found a defect in each place that made the call (#470 rounds 1 to 4). The `@moduledoc` of `Helyx.ModelContext` lists them. They go to `build/2` and `compact/2`, which get one `opts`, not to the provider process. Core gets no new construct.
 
-**Prompt stability.** The sections change only when a value changes: a model switch, a resume in another folder, a session that stops saving, or a `README.md` at the root that appears or goes away. So the two sections are the same for the turns of one session and one model. The system prompt then changes only when they change or when a context file changes (`docs/features/context-files.md`). This keeps the provider prompt cache, and a harness provider does not restart its program: `Helyx.Provider.ClaudeCode.Program.turn/2` and the Codex thread start a new one only when the system prompt or the tools change, and Claude Code also around a compaction, for its flags. No date or time goes in the sections for this reason.
+**Prompt stability.** The sections change only when a value changes: a model switch, a resume in another folder, a session that stops saving, or a `README.md` at the root that appears or goes away. So the two sections are the same for the turns of one session and one model. The system prompt then changes only when they change or when a context file changes (`docs/features/context-files.md`), preserving model-provider prompt caching. No date or time goes in the sections for this reason.
 
 ## Replaced mechanism
 
@@ -46,7 +46,7 @@ Accepted:
 - A path with a line break shows a space in its place, so the agent sees a wrong path. Such paths are rare, and the alternative is an unbounded or multi-line value.
 - A value cut at 4,096 bytes is a wrong path. A path that long is rare; the cut keeps the prompt bounded.
 - The map is fixed text. A docs file that is renamed leaves a stale entry; a test checks that every file of the map exists.
-- A session that stops saving changes its session section once, so a harness provider starts a new program at the next turn.
+- A session that stops saving changes its session section once (`not saved`), busting the model-provider prompt cache for the next turn.
 - The headings of the context files still show their raw path, so a folder name with a line break adds a line there (`docs/features/context-files.md`). The one-line rule covers only the docs and session sections.
 - The root is the source path at compile time. A copy of `helyx_plugins` compiled under another project would point at that project, and its own `README.md` would pass the check. Every product uses a path dependency today.
 

@@ -8,13 +8,13 @@ User story: I run `mix helyx --resume`. I see the earlier messages and tool call
 
 ## Interface
 
-`Helyx.Session.subscribe/2` returns `{:ok, snapshot, ref}` (`end-signal.md`). `Helyx.Session.Snapshot` lists its fields.
+`Helyx.Session.subscribe/2` returns `{:ok, snapshot, ref}` (`docs/features/session-lifecycle.md`). `Helyx.Session.Snapshot` lists its fields.
 
 The order that makes it gap-free:
 
-1. `subscribe/2` makes one call to the session. The session adds the caller to its subscribers and builds the snapshot in the same handler (`session-subscribers.md`, S1).
+1. `subscribe/2` makes one call to the session. The session adds the caller to its subscribers and builds the snapshot in the same handler (`docs/features/replay-ring.md`).
 2. The session sends its events from its own process in `seq` order, so each event after the snapshot has a larger `seq` and reaches the client.
-3. A client that reconnects drops the events that the snapshot already holds (`session-instance.md`).
+3. A client that reconnects drops the events that the snapshot already holds (`docs/features/session-lifecycle.md`, "Instance identity").
 
 `Helyx.TUI.ViewModel.from_snapshot/1` folds the snapshot messages through the live fold, so the live and snapshot paths share one pairing rule.
 

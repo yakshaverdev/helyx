@@ -34,6 +34,7 @@ The block:
 ### The tools
 
 - `Helyx.Tool.Edit.run/2` returns `{:ok, "Edited <path>", [block]}`. The text is byte for byte the text of today. An error result keeps `{:error, text}` and gets no block.
+  - **Exact + fuzzy matching (#480):** `Edit` tries an exact match first (searching the file as-is including any BOM; multiple exact matches fail immediately without running the fuzzy pass). If there is no exact match, it runs one normalized pass per grapheme cluster: Unicode NFKC, curly single quotes (`U+2018..U+201B`) → `'`, curly double quotes (`U+201C..U+201F`) → `"`, Unicode dashes (`U+2010..U+2015`, `U+2212`) → `-`, CRLF → LF, and stripping trailing spaces/tabs per line (after NFKC, so `U+00A0` and `U+3000` count; leading indentation is never normalized). The normalized match must be unique (counting overlaps), non-empty, and cannot start or end inside the normalized expansion of a single grapheme cluster; it maps back to the smallest original byte range and preserves CRLF line endings in `new_text` when the file's first line ending is CRLF.
 - `Helyx.Tool.Write.run/2` reads the old file with `Helyx.Text.read_file/2` after `regular_or_missing/1` and before the write, then returns `{:ok, "Wrote <path>", [block]}`. A missing file is an empty old text, so every line is a `+`. A file that the read refuses keeps the write, and the block of `unreadable/2` names the reason. An error result gets no block.
 
 ### The edit window

@@ -6,7 +6,7 @@ Ticket #958, part of #853.
 
 A session that nobody watches and that has no work leaves memory after a
 time. Its record stays in the list as stopped. When a client opens it or
-sends it a message, it loads from its file and continues.
+sends it a message, it loads from `Helyx.Store` and continues.
 
 Before this, a Core holds at most 64 live sessions and removes none
 (`docs/features/server-management.md`, "Bounds"). A user who starts many
@@ -14,10 +14,10 @@ background sessions reaches the limit, and the next start fails, although
 most of the sessions do nothing.
 
 The rule is in Core, because only the session knows all of the facts: the
-phase, the subscribers, the queue, the asks, the file, and the live
+phase, the subscribers, the queue, the asks, the store handle, and the live
 background runs. No watcher and no Hub sees them together. A session that
-stops for idleness stops through the normal stop path, so its file is
-complete and a resume continues from it.
+stops for idleness stops through the normal stop path, so its stored entries are
+complete and a resume continues from `Helyx.Store`.
 
 The timer is the pattern of the provider idle close
 (`docs/features/session-lifecycle.md`, "Idle close"): `:erlang.start_timer/3`
@@ -48,8 +48,8 @@ A session holds the timer while all six facts hold, and only then:
    no background end that no turn took, and no sent steer that waits for its
    answer (`Helyx.Session.Queue.empty?/1`).
 4. No ask is open (`Helyx.Session.Server.Asks.snapshot/1`).
-5. `save` is `{:saving, file}`, so the session has a file. A session with no
-   file never unloads, because it cannot come back.
+5. `save` is `{:saving, %Helyx.Store{}}`, so the session is persisted. An
+   unsaved session never unloads, because it cannot come back.
 6. Its hands hold no live background run
    (`Helyx.Session.Hands.live_runs/2`). Only the hands know a run that left
    its turn.
@@ -73,8 +73,8 @@ failed check leaves the timer unarmed; the next change of a fact arms it
 again.
 
 The stop runs the normal stop path (`Helyx.Session.Server.Stop`), so the
-provider process closes, the hands release their Tasks and handles, and the
-file is complete before the exit. `Helyx.Session.end_reason/1` maps
+provider process closes, the hands release their Tasks and handles, and
+stored entries are committed before the exit. `Helyx.Session.end_reason/1` maps
 `{:shutdown, :idle}` to `:stopped` for a client, and the session feed sends
 no notice: its watchers have the `:DOWN` of the session process. The Hub
 drops the entry of the live set at that `:DOWN` and keeps its record row,
@@ -94,7 +94,7 @@ which reads `stored: true` (`docs/features/hub.md`, decisions 8 and 14).
 | `Helyx.Session.Server.Calls`, `{:prompt, _, _}`, `{:steer, _, _}`, `{:follow_up, _, _}` | a turn starts or a text queues |
 | `Helyx.Session.Server.Calls`, `{:answer, _, _}` | an ask ends |
 | `Helyx.Session.Server.Calls`, `{:attach, _}` | a client attaches: a full wait again, so the client has it for its subscribe |
-| `Helyx.Session.Server.Open.run_open/4` | the session has its hands and its file |
+| `Helyx.Session.Server.Open.run_open/4` | the session has its hands and its store handle |
 
 `Helyx.Session.Server.Calls` for `{:set_model, ...}` needs no site of its
 own: `TurnLoop.settle/1` runs the model change, and arms or cancels from
@@ -124,7 +124,7 @@ whether it resumes a stopped session first:
 
 | Path | Resumes first |
 | ---- | ------------- |
-| the wire ops `prompt`, `steer`, and `follow_up` | yes: the authority's `load/4`, `Helyx.Hub.Access.load/4` under a Hub, runs before the operation and its deadline, in the worker of `Helyx.Transport.WebSocket.Connection` and in `Helyx.Transport.WebSocket.Authorize.checked/8`, through `Helyx.Hub.Access.resume/3`. The text check counts a session with a file as existing, so a session that stopped before its Hub saw it, one with a file and no row, loads too. A running session gives a Registry lookup. Without an authority that exports `load/4`, `Helyx.Transport.WebSocket.Ops.load/3` resumes the id. A missing file answers `session_not_found`; another resume error answers `failed` |
+| the wire ops `prompt`, `steer`, and `follow_up` | yes: the authority's `load/4`, `Helyx.Hub.Access.load/4` under a Hub, runs before the operation and its deadline, in the worker of `Helyx.Transport.WebSocket.Connection` and in `Helyx.Transport.WebSocket.Authorize.checked/8`, through `Helyx.Hub.Access.resume/3`. The text check counts a session stored in `Helyx.Store` as existing, so a session that stopped before its Hub saw it loads too. A running session gives a Registry lookup. Without an authority that exports `load/4`, `Helyx.Transport.WebSocket.Ops.load/3` resumes the id. A missing session answers `session_not_found`; another resume error answers `failed` |
 | the Hub `Helyx.Hub.Delivery` | yes: `Delivery.running/4` takes a place of the live set, resumes the id, and records the starter before it sends (`docs/features/hub.md`, decision 12); a send that proves the session took nothing and then finds it stopped loads it once more (`Helyx.Send.text/3`) |
 | a schedule | yes: a schedule sends through `Helyx.Hub.Delivery` |
 | a webhook | yes: a webhook writes a delivery row that `Helyx.Hub.Delivery` sends |
@@ -133,7 +133,7 @@ whether it resumes a stopped session first:
 
 A send can meet a stop that comes first: the idle timer message is in the
 front of the session's mailbox, the session stops, and the call answers
-`{:error, {:stopped, {:shutdown, :idle}}}` while its file is complete. One
+`{:error, {:stopped, {:shutdown, :idle}}}` while its stored entries are complete. One
 sender, `Helyx.Send.text/3`, sends again only when the first send proves
 that the session took nothing: no process held its id (`{:error, {:stopped,
 :noproc}}`), or it stopped for idleness (the reason above). Then it loads
@@ -145,8 +145,8 @@ written the user message of its turn can die before its reply, and a second
 send would repeat work that changes files (`docs/features/hub.md`,
 decision 12). So a caller sees the second send's own error (`:turn_running`,
 `:queue_full`, ...), the load's error when the load fails
-(`session_not_found` for a missing file, `failed` for another cause on the
-wire), and not `session_not_found` for a session that its file brings back
+(`session_not_found` for a missing session, `failed` for another cause on the
+wire), and not `session_not_found` for a session that `Helyx.Store` brings back
 and that took nothing. A wire client that subscribes to a stopped session
 gets `session_not_found`, as before. The TUI ends with `{:session_down,
 :session_not_found}` (`Helyx.TUI.Switch.subscribe!/2`), and the Rust app
@@ -230,7 +230,7 @@ bound a Core whose sessions all have work.
 | ---- | ----- | -------------- | -------------- |
 | the time with no turn, no subscriber, and no work before the stop | `idle_stop_ms` of the Core, a positive integer up to `Helyx.Session.Server.IdleStop.max_ms/0`; nil turns the rule off | a larger value is `{:error, {:invalid_option, :idle_stop_ms}}` at the Core start; the session checks the facts again and stops with `{:shutdown, :idle}` | `Helyx.Core.start_link/1`, `Helyx.Session.Server.IdleStop` |
 | the check of the live background runs | `@live_runs_ms` in `Helyx.Session.Server.IdleStop`: 1,000 ms for a call that reads one map of the hands; a map read takes well under a millisecond | the check is inconclusive: the session does not arm the timer and does not stop; the next change of a fact arms it again | `Helyx.Session.Hands.live_runs/2` |
-| a resume of a wire text op | the read bound of a session open, `deadline_ms.open` in `Helyx.Session.Server.State`, which grows with the file | `{:error, :open_timeout}`, and the wire answers `failed` | `Helyx.Session.Server.Open` |
+| a resume of a wire text op | the read bound of a session open, `deadline_ms.open` in `Helyx.Session.Server.State` | `{:error, :open_timeout}`, and the wire answers `failed` | `Helyx.Session.Server.Open` |
 | the load of a wire text op under a Hub | the find of the existence check, `@find_ms` in `Helyx.Hub.Access`, 5,000 ms, and the Hub call bounds of `hub.md`, decision 5 | the find finds nothing, and the text op answers `session_not_found`; another failure answers `failed`, and a revoked credential closes the connection | `Helyx.Hub.Access.load/4` |
 | live sessions per Core | 64, as before (`docs/features/server-management.md`) | `{:error, :too_many_sessions}` | the session supervisor |
 | the timers of a session | one idle stop timer, in `state.idle_stop`, plus the one provider idle timer | an old timer message has an old ref and is dropped | the session process |

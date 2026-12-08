@@ -30,7 +30,7 @@ Reasons:
 | `:background` | Core, for the end of a background run, a lost end too | the run id |
 | `:product` | product code, with the `:origin` option | the product's id, unique per occurrence |
 | `:hook` | Core, for the continue of a `before_settle` hook (#880, `docs/features/before-settle.md`) | the name of the hook module |
-| `:unknown` | the file reader only, for a user message of a file from before #649 | nil |
+| `:unknown` | `Helyx.Store.Codec` only, for a legacy user message entry with no `origin` field | nil |
 
 `Helyx.Session.prompt/3`, `steer/3`, and `follow_up/3` take `origin: %{kind: :product, id: id}`. Any other option list, or a product id that fails the bound below, is `{:error, :invalid_origin}`, and nothing is queued. `:user`, `:background`, and `:hook` are for Core only.
 
@@ -42,12 +42,12 @@ The id stays with the message:
 - `message_start`, `message_end`, `tool_execution_end`, the snapshot messages, and the partial message of the snapshot turn carry the message with its id. Provider wire ids (tool call ids, steer ids, resume ids) are separate.
 - `turn_start` does not change: one turn can open with several queued user messages, so provenance belongs on each message.
 
-Session file:
+Session store (`Helyx.Store` / `Helyx.Store.Codec`):
 
-- The version stays 1: the fields are additive. The entry id of a message is the message id: `Helyx.Session.File.append_message/2` writes the id of the message and makes none. A message with no id raises (`Codec.encode/1`): the session sets the id of every message that it appends.
+- The entry id of a message in `session_entries` is the message id (`Helyx.Store.append_message/3` stores `message.id` and makes none). A message with no id raises (`Helyx.Store.Codec.encode/1`): the session sets the id of every message that it appends.
 - A user entry has `"origin": {"kind": "user" | "background" | "product" | "hook", "id": ...}`, with `"id": null` for `:user`.
-- The reader decodes the entry id as the message id. A user entry with no `origin` key is `:unknown`. A present origin that is malformed (null, an unknown kind, a missing or bad id, an extra key), or an origin on another role, rejects the file as the other bad fields do.
-- A message entry id that repeats an earlier message entry id, or that does not have the format of `Helyx.Session.Id.new/0` (`Id.valid?/1`), rejects the file (`Helyx.Session.File.Reader`): a client must not get two messages with one id, and an id of another format could hold `:`, the separator of the derived ids below. Core never writes either: every entry id since the first session file came from `Id.new/0`. The ids of the other entries reach no client and are not checked.
+- `Helyx.Store.Codec` decodes the entry id as the message id. A user entry with no `origin` key decodes as `:unknown`. A present origin that is malformed (null, an unknown kind, a missing or bad id, an extra key), or an origin on another role, rejects the entry as the other bad fields do.
+- A message entry id that repeats an earlier message entry id, or that does not match `Helyx.Session.Id.valid?/1`, fails session load (`Helyx.Store`): a client must not get two messages with one id, and an id of another format could hold `:`, the separator of the derived ids below. Core never writes either: every message entry id comes from `Id.new/0`. The ids of non-message entries reach no client and are not checked.
 
 Repair results: `Helyx.Session.Transcript.repair/1` writes nothing, so each resume derives the id of an interrupted result again: `<assistant id>:<n>`, where `n` is the place of the call among the tool calls of its assistant message, from 0. A provider call id can repeat in a message, so the place, not the call id, names the call. `:` is not in the alphabet of `Helyx.Session.Id.new/0`, and the reader rejects a stored message id of another format, so a derived id never equals another message id.
 
@@ -55,7 +55,7 @@ Repair results: `Helyx.Session.Transcript.repair/1` writes nothing, so each resu
 
 1. The queues and the steer ledger held texts, and an end of a background run as `{:end, text}`. They now hold the user messages, and an end as `{:end, message}`. `Queue` treats the item as opaque, so its rules do not change. The run id of an end came from its text (`Background.id/1`); the hands now get it from the origin.
 2. `Records.append_user/2` built a new user message from a text. It now appends the message that it gets. The submit path built new messages from the steer texts (`Message.user/1`); it now uses the same messages.
-3. `Helyx.Session.File.append/2` made a new entry id for each entry. It still does for the header, a model change, a resume id, and a compaction; a message entry has the message id.
+3. `Helyx.Store` generates an entry id for non-message entries (model change, resume id, summary, system prompt, tools change, hook); a message entry carries the message id.
 4. No reply is removed. No test property is deleted; the tests that compared whole messages now ignore or check the new fields.
 
 ## Bounds
@@ -64,9 +64,9 @@ Repair results: `Helyx.Session.Transcript.repair/1` writes nothing, so each resu
 | --- | --- | --- | --- |
 | origin id from product code | non-empty, valid UTF-8, at most 256 bytes (`Helyx.Message.origin?/1`, its own limit) | `Helyx.Session.prompt/3`, `steer/3`, `follow_up/3`, before the call | `{:error, :invalid_origin}` |
 | origin kind | closed set; `:product` only from product code | same | `{:error, :invalid_origin}` |
-| origin in the file | the same check | `Helyx.Session.File.Codec` | the file is rejected |
-| message entry ids of a file | each once, each of 12 characters of the alphabet of `Id.new/0` | `Helyx.Session.File.Reader` | the file is rejected |
-| the message ids that the reader keeps for that check | one per message entry, as the transcript has one message per id; the file has no size limit (#834, row "Session file on resume" of `coding-agent.md`), so they follow the transcript | `Helyx.Session.File.Reader` | none: they are held with the transcript |
+| origin in stored entries | the same check | `Helyx.Store.Codec` | the load fails |
+| message entry ids of a session | each once, each of 12 characters of the alphabet of `Id.new/0` | `Helyx.Store` | the load fails |
+| the message ids checked on load | one per message entry, following the transcript | `Helyx.Store` | none: held with the transcript |
 | derived ids | one per open call of a resumed transcript | `Transcript.repair/1` | n/a |
 
 The queues keep their bounds (32 steers, 32 follow-ups); the message adds a 12-byte id and an origin of at most 256 bytes to each entry.

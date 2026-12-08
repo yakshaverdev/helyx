@@ -2,15 +2,15 @@
 
 ## Goal
 
-A session stops while a tool call runs: a crash, a kill, a node stop. The session file then holds the call and no result. At resume, the model must see that the call may have run, so that it checks before it repeats a call with effects, such as a `git push`.
+A session stops while a tool call runs: a crash, a kill, a node stop. `Helyx.Store` then holds the call and no result. At resume, the model must see that the call may have run, so that it checks before it repeats a call with effects, such as a `git push`.
 
 User story: a session crashes while bash runs `git push`. I resume it. The model sees that the call was interrupted and may have run, and it checks (for example with `git log`) before it repeats the call.
 
 Decisions (owner, 2026-10-14):
 
-1. The resume read gives each open call one error result with a fixed text. No new session-file entry: the result is derived on read, as before (#269). A write before every tool call ("never started") would spare only one check, and it adds a write and its failure paths.
+1. The resume read gives each open call one error result with a fixed text. No new store entry is written: the result is derived on read, as before (#269). A write before every tool call ("never started") would spare only one check, and it adds a write and its failure paths.
 2. A user abort keeps `aborted` (`Helyx.Session.aborted_result/0`). Only the read of a stopped session uses the new text.
-3. The session doc states the durability of the session file, once: `docs/features/coding-agent.md`, section "Session file", rule "Durability".
+3. The session doc states the durability of session storage, once: `docs/features/coding-agent.md`, section "Session storage".
 
 ## Interface changes
 
@@ -22,7 +22,7 @@ The session stopped while this tool call ran, and its result was lost. The call 
 
 The value is `Helyx.Session.Transcript.interrupted_result/0`, an internal module: no client matches the value, and `test/helyx/session/transcript_test.exs` pins the text. The repair runs only in `Helyx.Session.resume/2`. The live end paths (abort, failure, steer, a harness turn end) still write `aborted`.
 
-The file is unchanged: it keeps the open call, and every resume derives the same result at the same place. A result that the file holds, `aborted` included, is kept.
+The stored entries are unchanged: `Helyx.Store` keeps the open call, and every resume derives the same result at the same place. A result that `Helyx.Store` holds, `aborted` included, is kept.
 
 ### Clients
 
@@ -30,7 +30,7 @@ No client matches the value of `aborted_result/0` or of the new result; each one
 
 - TUI: the tool cell shows the text in the error style (`Helyx.TUI.Transcript.Item`, `result_rows/3`), wrapped, in the four-line preview. The text is one line of 165 bytes, so the preview shows all of it. The `aborted` notice of a turn end comes from `turn_end` with `outcome: :aborted`, not from a tool result, and a resume sends no `turn_end`.
 - Print mode (`CodingAgent.Print`): it prints the final answer, not tool results. A print run that resumes a session (#574) gives the model the new text in the replay.
-- Harness providers: the Claude Code replay sends the text as a `tool_result` with `is_error: true`, and the Codex replay as a `function_call_output`. Both read `Helyx.Message.text/1`. A harness gets the replay only when it starts fresh, so an interrupted result of the last assistant message makes `Transcript.resumable/3` give no resume id that the harness gave before that message: the harness never got the result, and a resumed harness session would not get it either. The cost is one replay after a crash in a tool call. An id that the fresh harness gives after the resume came with the replay, so the result does not block it: it resumes after a later message of the fresh session or a compaction under it, as any id does.
+- Harness providers: under ADR 0016 §3, Claude Code and Codex run their own native tools rather than Core-executed tools; if a resumed transcript still carries an interrupted Core tool call in its last assistant message (e.g., after switching from a model provider), `Transcript.resumable/3` gives no harness resume id from before that message so the harness starts fresh with the replay containing the interrupted result.
 
 ### Background runs (#577)
 
@@ -54,7 +54,7 @@ The delivery rules of #577 do not change.
 
 | What | Bound | Over the bound |
 | ---- | ----- | -------------- |
-| interrupted results at resume | one per open call of the transcript, and at most 1,024 after one assistant message (its block limit); the file has no size limit (#834), so the count follows the transcript | the block limit of `Helyx.Session.File.Codec` |
+| interrupted results at resume | one per open call of the transcript, and at most 1,024 after one assistant message (its block limit); the count follows the transcript | the block limit of `Helyx.Store.Codec` |
 | text of one result | fixed, 165 bytes of ASCII, under the result cut of 65,536 bytes | cannot pass |
 
 ## Ownership
@@ -63,8 +63,8 @@ None: the change adds no resource.
 
 ## Accepted holes
 
-- A call whose live result the session could not write gets the interrupted text at resume, though the session did not stop while it ran: a write failure turns persistence off (`docs/features/coding-agent.md`, write failure rule), so nothing after it reaches the file. The text still holds: the call may have run.
-- A file written before #269 holds its `aborted` results, and they stay.
+- A call whose live result the session could not write gets the interrupted text at resume, though the session did not stop while it ran: a write failure turns persistence off (`docs/features/coding-agent.md`), so nothing after it reaches `Helyx.Store`. The text still holds: the call may have run.
+- Stored transcripts written before #269 hold their `aborted` results, and they stay.
 - The replay of a fresh harness has a bound of 400,000 bytes (`Helyx.HarnessIO.cap_replay/3`, `docs/features/long-lived-harness.md`). The cut applies to closed history only: the last assistant message, its calls, and their results always travel, so the interrupted result of the open turn reaches the model. An open turn that alone passes the bound fails the turn with a `Helyx.ProviderError` of kind `:replay_over_limit`, so the resume or the print run reads the error; no cut is silent. The TUI shows the notice "<provider> got the transcript without its N oldest messages"; print mode shows no notice for a cut.
 - The rule takes an id whose label is at or after the last assistant message as an id of a fresh start that read the replay. Both bundled harnesses send their id only at the first turn of a fresh program, before any message (`Helyx.Provider.ClaudeCode`, `Helyx.Provider.Codex`). A provider that sent the id it resumed again after a message, then compacted under it, would resume without the interrupted result. The provider contract does not forbid that order.
 - `Transcript.resumable/3` finds an interrupted result by its value: an error result with the exact text. A tool that returns that exact text as an error makes the next start of a harness fresh, at the cost of one replay.

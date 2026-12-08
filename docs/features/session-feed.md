@@ -89,8 +89,8 @@ makes no ask, so an open ask has a client already.
 `Helyx.Sessions.Live` also carries `parent`: nil, or the session id and call
 id of the tool call that started a child session
 (`docs/features/agent-tool.md`). A start takes it from its `:parent` option,
-and a resume from the `parent` of the session file's header; a link that does
-not pass its check is dropped, so a damaged header link costs the session no
+and a resume from `parent_session_id` / `parent_call_id` in `Helyx.Store`; a link that does
+not pass its check is dropped, so a damaged link costs the session no
 resume. `Helyx.Hub` writes it into the record of the session
 (`hub.md`, decision 8). The wire `live_session` does not carry it.
 

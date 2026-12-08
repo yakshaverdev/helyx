@@ -151,8 +151,8 @@ which tells whether the notice is that start's.
   A scan of `sessions.saved` and the scan of a `resume` of a folder send the
   full list to the default owner, since each can write 256 rows at once, and
   a project delete sends the full list to its owner, since its records lose
-  the project. No one place wraps every write: the writes go through the
-  `Helyx.Hub.Store` behaviour from `Helyx.Hub.Records`, `Helyx.Hub.Rules`,
+  the project. No one place wraps every write: the writes go through
+  `Helyx.Hub.Store.SQLite` from `Helyx.Hub.Records`, `Helyx.Hub.Rules`,
   `Helyx.Hub.Wake`, and the server, and the feed needs the row before a
   delete, the two owners of a move, and whether a row existed for the kind of
   its change, which a store wrapper cannot give without reading the row on
@@ -184,9 +184,9 @@ which tells whether the notice is that start's.
   Task, no read bound, and no touched set: the state and every later notice of
   a session come from the session process, in send order
   (`docs/features/session-feed.md`).
-- `Helyx.Hub.Store` gains `owned/3` (the rows of an owner, newest
+- `Helyx.Hub.Store.SQLite` gains `owned/3` (the rows of an owner, newest
   `active_at` first, at most a limit) and `rows/2` (the rows of a list of
-  session ids). `Helyx.Hub.Store.SQLite` implements them.
+  session ids).
 - `Helyx.Hub.Records` gains `views/3` (the public form of its batch view) and
   `wire/1` (a record as the wire shows it), so every answer of a record uses
   one shape.
