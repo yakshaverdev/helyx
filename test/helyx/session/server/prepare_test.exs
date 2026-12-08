@@ -83,7 +83,6 @@ defmodule Helyx.Session.Server.PrepareTest do
     assert is_integer(deadline)
     # The Task starts after `before` and before the read in the build: an
     # order of two instants, which load cannot break.
-    # credo:disable-for-next-line Helyx.Credo.WallClockUpperBound
     assert deadline >= before + Session.Server.State.prepare_ms()
     assert deadline <= read + Session.Server.State.prepare_ms()
     assert final_text(collect_until(:turn_end)) == "built"
@@ -93,7 +92,6 @@ defmodule Helyx.Session.Server.PrepareTest do
     :ok = Session.prompt(session, "two")
     assert_receive {:build, next, _read}
     assert_receive {:compact, ^next}
-    # credo:disable-for-next-line Helyx.Credo.WallClockUpperBound
     assert next >= before + Session.Server.State.prepare_ms()
     assert final_text(collect_until(:turn_end)) == "built"
   end
