@@ -122,14 +122,6 @@ defmodule Helyx.HubTest do
       assert {:ok, [_, _]} = Hub.users(hub)
     end
 
-    @tag :slow
-    test "a second Hub on the store file fails its start with :store_locked", %{tmp_dir: dir} do
-      start_hub(dir)
-
-      assert start(Path.join(dir, "hub.db")) ==
-               {:error, :store_locked}
-    end
-
     test "a Core that does not run is a bad :core" do
       assert Hub.start_link(core: :not_running, default_owner: "o") ==
                {:error, {:invalid_option, :core}}
@@ -262,28 +254,6 @@ defmodule Helyx.HubTest do
       assert mode(folder) == 0o755
     end
 
-    test "a :path with a second name, or a link beside it, is refused", %{tmp_dir: dir} do
-      path = Path.join(dir, "hub.db")
-      other = Path.join(dir, "other.db")
-      File.write!(other, "")
-      File.chmod!(other, 0o644)
-      File.ln!(other, path)
-
-      assert start(path) ==
-               {:error, {:invalid_option, :path}}
-
-      assert mode(other) == 0o644
-      assert File.read!(other) == ""
-
-      File.rm!(path)
-      File.ln_s!(other, path <> "-wal")
-
-      assert start(path) ==
-               {:error, {:invalid_option, :path}}
-
-      assert mode(other) == 0o644
-    end
-
     test "an existing file and its WAL file get mode 0600", %{tmp_dir: dir} do
       path = Path.join(dir, "hub.db")
       {:ok, hub} = start(path)
@@ -301,24 +271,7 @@ defmodule Helyx.HubTest do
     end
 
     test "a refused start changes nothing on the disk", %{tmp_dir: dir} do
-      # A new path: no file is made.
-      fresh = Path.join(dir, "fresh.db")
-      File.ln_s!(Path.join(dir, "nowhere"), fresh <> "-journal")
-      assert start(fresh) == {:error, {:invalid_option, :path}}
-      assert File.ls!(dir) == ["fresh.db-journal"]
-
-      # An existing file keeps its mode.
-      path = Path.join(dir, "hub.db")
-      {:ok, hub} = start(path)
-      GenServer.stop(hub)
-      File.chmod!(path, 0o644)
-      File.mkdir!(path <> "-shm")
-      bytes = File.read!(path)
-      assert start(path) == {:error, {:invalid_option, :path}}
-      assert mode(path) == 0o644
-      assert File.read!(path) == bytes
-
-      # A file of another version: refused after the lock, with no write.
+      # A file of another version: refused with no write.
       other = Path.join(dir, "other.db")
       {:ok, db} = Exqlite.Sqlite3.open(other)
       :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 7")
@@ -342,39 +295,6 @@ defmodule Helyx.HubTest do
       assert File.read!(foreign) == bytes
     end
 
-    test "the second name that a killed create left is removed by the next start", %{
-      tmp_dir: dir
-    } do
-      path = Path.join(dir, "hub.db")
-      {:ok, hub} = start(path)
-      GenServer.stop(hub)
-      left = Path.join(dir, ".hub-killed")
-      File.mkdir!(left)
-      File.ln!(path, Path.join(left, "hub.db"))
-
-      assert {:ok, hub} = start(path)
-      refute File.exists?(left)
-      GenServer.stop(hub)
-    end
-
-    @tag :slow
-    test "starts at once on a new path: one starts, the others get :store_locked", %{
-      tmp_dir: dir
-    } do
-      path = Path.join(dir, "hub.db")
-      core = core()
-
-      results =
-        1..8
-        |> Enum.map(fn _ -> Task.async(fn -> start_unlinked(core, path) end) end)
-        |> Task.await_many(30_000)
-
-      assert Enum.count(results, &match?({:ok, _}, &1)) == 1, inspect(results)
-      assert Enum.count(results, &(&1 == {:error, :store_locked})) == 7
-      for {:ok, pid} <- results, do: GenServer.stop(pid)
-      assert dir |> File.ls!() |> Enum.reject(&String.starts_with?(&1, "hub.db")) == []
-    end
-
     test "a new file has mode 0600 and leaves no other file behind", %{tmp_dir: dir} do
       start_hub(dir)
       assert mode(Path.join(dir, "hub.db")) == 0o600
@@ -384,50 +304,12 @@ defmodule Helyx.HubTest do
 
   # A store whose add_user reaches its commit at the deadline of the call.
   defmodule SlowStore do
-    @behaviour Helyx.Hub.Store
     alias Helyx.Hub.Store.SQLite
-    defdelegate open(opts), to: SQLite
-    defdelegate close(db), to: SQLite
-    defdelegate users(db), to: SQLite
-    defdelegate remove_user(db, id, deadline), to: SQLite
-    defdelegate token(db, id), to: SQLite
-    defdelegate tokens(db, id), to: SQLite
-    defdelegate add_token(db, token, max, deadline), to: SQLite
-    defdelegate revoke_token(db, user, id, deadline), to: SQLite
-    defdelegate user(db, id), to: SQLite
-    defdelegate record(db, id), to: SQLite
-    defdelegate records(db, ids), to: SQLite
-    defdelegate count_records(db, owner), to: SQLite
-    defdelegate put_record(db, record, max, deadline), to: SQLite
-    defdelegate seen_record(db, record, deadline), to: SQLite
-    defdelegate ensure_records(db, records, deadline), to: SQLite
-    defdelegate touch_record(db, id, at, prompt, deadline), to: SQLite
-    defdelegate labels(db, ids), to: SQLite
-    defdelegate update_record(db, id, changes, deadline), to: SQLite
-    defdelegate delete_record(db, id, deadline), to: SQLite
-    defdelegate search(db, user, filters), to: SQLite
-    defdelegate projects(db, owner), to: SQLite
-    defdelegate project(db, owner, id), to: SQLite
-    defdelegate put_project(db, project, max, deadline), to: SQLite
-    defdelegate rename_project(db, owner, id, name, deadline), to: SQLite
-    defdelegate delete_project(db, owner, id, deadline), to: SQLite
-    defdelegate saved(db, user, cwd, cursor, limit), to: SQLite
-    defdelegate newest(db, owner, cwd), to: SQLite
-    defdelegate hub_records?(db, owner), to: SQLite
-    defdelegate owned(db, owner, limit), to: SQLite
-    defdelegate rows(db, ids), to: SQLite
-    defdelegate schedules(db, owner, session_id), to: SQLite
-    defdelegate schedule(db, id), to: SQLite
-    defdelegate put_schedule(db, schedule, per_session, per_user, deadline), to: SQLite
-    defdelegate delete_schedule(db, owner, id, deadline), to: SQLite
-    defdelegate due(db, now, limit), to: SQLite
-    defdelegate update_schedule(db, id, expect, changes, deadline), to: SQLite
-    defdelegate put_delivery(db, row, per_pending, per_hour, window_s, now, deadline), to: SQLite
-    defdelegate put_subscription(db, row, per_session, per_user, deadline), to: SQLite
-    defdelegate subscriptions(db, owner, session_id), to: SQLite
-    defdelegate subscription(db, id), to: SQLite
-    defdelegate delete_subscription(db, owner, id, deadline), to: SQLite
-    defdelegate subscription_sent(db, id, at, outcome, deadline), to: SQLite
+
+    for {name, arity} <- SQLite.__info__(:functions), name != :add_user do
+      args = Macro.generate_arguments(arity, __MODULE__)
+      def unquote(name)(unquote_splicing(args)), do: SQLite.unquote(name)(unquote_splicing(args))
+    end
 
     def add_user(db, user, max, :infinity), do: SQLite.add_user(db, user, max, :infinity)
 
@@ -518,14 +400,6 @@ defmodule Helyx.HubTest do
   end
 
   defp start(path), do: Hub.start_link(core: core(), default_owner: "o", path: path)
-
-  # A start whose Hub outlives the Task that started it.
-  defp start_unlinked(core, path) do
-    with {:ok, pid} = ok <- Hub.start_link(core: core, default_owner: "o", path: path) do
-      Process.unlink(pid)
-      ok
-    end
-  end
 
   defp mode(path), do: Bitwise.band(File.stat!(path).mode, 0o777)
 

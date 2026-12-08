@@ -55,8 +55,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     assert SQLite.peers(db) == {:ok, []}
 
-    %{db: connection} = db
-    assert {:ok, [4]} = Helyx.Hub.Store.SQLite.Query.one(connection, "PRAGMA user_version", [])
+    assert {:ok, [4]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     row = %{
       session_id: "NEWxxxxxxxxx",
@@ -98,8 +97,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
     assert SQLite.peers(db) == {:ok, []}
 
-    %{db: connection} = db
-    assert {:ok, [4]} = Helyx.Hub.Store.SQLite.Query.one(connection, "PRAGMA user_version", [])
+    assert {:ok, [4]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     :ok = SQLite.close(db)
   end
@@ -258,114 +256,38 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert SQLite.remove_user(db, user("a").id, :infinity) == {:error, :not_found}
   end
 
-  @tag :slow
-  test "a second store on a held file in this node fails after the busy wait", %{tmp_dir: dir} do
-    path = Path.join(dir, "hub.db")
-    {:ok, db} = SQLite.open(path: path)
-    assert SQLite.open(path: path) == {:error, :store_locked}
-    :ok = SQLite.close(db)
-    {:ok, db} = SQLite.open(path: path)
-    :ok = SQLite.close(db)
+  test "opens in WAL mode with NORMAL sync, foreign keys, busy timeout, and concurrent opens", %{
+    tmp_dir: dir
+  } do
+    path = Path.join([dir, "nested", "hub.db"])
+    {:ok, db1} = SQLite.open(path: path)
+
+    assert {:ok, ["wal"]} = SQLite.Query.one(db1, "PRAGMA journal_mode", [])
+    assert {:ok, [1]} = SQLite.Query.one(db1, "PRAGMA synchronous", [])
+    assert {:ok, [1]} = SQLite.Query.one(db1, "PRAGMA foreign_keys", [])
+    assert {:ok, [5_000]} = SQLite.Query.one(db1, "PRAGMA busy_timeout", [])
+    assert {:ok, ["normal"]} = SQLite.Query.one(db1, "PRAGMA locking_mode", [])
+    refute File.exists?(path <> ".lock")
+
+    # Concurrent WAL connection can read what db1 writes.
+    {:ok, db2} = SQLite.open(path: path)
+    :ok = SQLite.add_user(db1, user("ann"), 64, :infinity)
+    assert {:ok, [%{name: "ann"}]} = SQLite.users(db2)
+
+    :ok = SQLite.close(db2)
+    :ok = SQLite.close(db1)
   end
 
-  # The open that loses waits the 5,000 ms of the open.
-  @tag :slow
-  test "two opens that wait for a lock: one takes it when the holder lets go", %{tmp_dir: dir} do
-    path = Path.join(dir, "hub.db")
-    {:ok, db} = SQLite.open(path: path)
-    :ok = SQLite.close(db)
+  test "concurrent opens on a brand-new path all succeed", %{tmp_dir: dir} do
+    path = Path.join(dir, "concurrent.db")
 
-    # A writer of another program holds the file for a moment.
-    {:ok, holder} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(holder, "BEGIN IMMEDIATE")
-    opens = for _ <- 1..2, do: Task.async(fn -> SQLite.open(path: path) end)
-    Process.sleep(200)
-    :ok = Exqlite.Sqlite3.execute(holder, "ROLLBACK")
-    :ok = Exqlite.Sqlite3.close(holder)
+    results =
+      1..8
+      |> Enum.map(fn _ -> Task.async(fn -> SQLite.open(path: path) end) end)
+      |> Task.await_many(10_000)
 
-    results = Task.await_many(opens, 10_000)
-    assert Enum.count(results, &match?({:ok, _}, &1)) == 1, inspect(results)
-    assert Enum.count(results, &(&1 == {:error, :store_locked})) == 1
-    for {:ok, db} <- results, do: SQLite.close(db)
-  end
-
-  @tag :slow
-  test "a file that another OS process holds fails the open", %{tmp_dir: dir} do
-    path = Path.join(dir, "hub.db")
-
-    # The holder is a second VM with the code paths of this one. It opens the
-    # store, says so, and holds it until its stdin closes.
-    paths = Enum.flat_map(:code.get_path(), &["-pa", to_string(&1)])
-
-    script =
-      "{:ok, _} = Helyx.Hub.Store.SQLite.open(path: #{inspect(path)}); " <>
-        "IO.puts(\"held\"); IO.read(:line)"
-
-    elixir = System.find_executable("elixir")
-
-    port =
-      Port.open({:spawn_executable, elixir}, [
-        :binary,
-        :exit_status,
-        args: paths ++ ["-e", script]
-      ])
-
-    held(port, "")
-
-    assert SQLite.open(path: path) == {:error, :store_locked}
-
-    Port.close(port)
-  end
-
-  # A POSIX lock of a file belongs to the OS process, so any open and close of
-  # `hub.db` in this VM drops the lock that SQLite holds on it: the `read` tool
-  # on the path is enough. The store's lock is an `flock` on another file,
-  # which a close of a descriptor of the database does not drop.
-  @tag :slow
-  test "an open and close of the file in this VM does not drop the lock", %{tmp_dir: dir} do
-    path = Path.join(dir, "hub.db")
-    {:ok, db} = SQLite.open(path: path)
-
-    File.close(File.open!(path, [:read, :binary]))
-
-    assert open_elsewhere(path) == :store_locked
-
-    :ok = SQLite.close(db)
-    assert open_elsewhere(path) == :opened
-  end
-
-  # The store of a second OS process, which takes the lock of the path: its
-  # answer is the one that a held file gives.
-  defp open_elsewhere(path) do
-    paths = Enum.flat_map(:code.get_path(), &["-pa", to_string(&1)])
-
-    script = """
-    case Helyx.Hub.Store.SQLite.open(path: #{inspect(path)}) do
-      {:ok, _store} -> IO.puts("opened")
-      {:error, :store_locked} -> IO.puts("store_locked")
-      other -> IO.puts(inspect(other))
-    end
-    """
-
-    {out, 0} =
-      System.cmd(System.find_executable("elixir"), paths ++ ["-e", script],
-        stderr_to_stdout: true
-      )
-
-    case out |> String.split("\n", trim: true) |> List.last() do
-      "opened" -> :opened
-      "store_locked" -> :store_locked
-    end
-  end
-
-  # The output of the holder can come in parts; it holds the lock once it says so.
-  defp held(port, seen) do
-    if seen =~ "held\n" do
-      :ok
-    else
-      assert_receive {^port, {:data, data}}, 30_000
-      held(port, seen <> data)
-    end
+    assert Enum.all?(results, &match?({:ok, _}, &1)), inspect(results)
+    for {:ok, db} <- results, do: :ok = SQLite.close(db)
   end
 
   describe "the row of a session of the feed" do

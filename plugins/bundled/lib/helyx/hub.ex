@@ -10,11 +10,9 @@ defmodule Helyx.Hub do
   server token text), `:path` (the store file, default
   `<sessions_dir>/hub.db`, memory for a Core with no data folder), `:store` (default SQLite),
   `:max_live_sessions` (1 to 64, default 64), and `:name`. A bad option, a
-  `:core` that names no running Core, and a `:path` (or a WAL, SHM, or
-  journal file beside it) that is not a regular file with one name or nothing give
-  `{:error, {:invalid_option, key}}`, a store file that another Hub holds
-  `{:error, :store_locked}`, and a folder of the file that its group or other users can write
-  `{:error, :unsafe_folder}`.
+  `:core` that names no running Core, and a `:path` that is not a regular file
+  or missing give `{:error, {:invalid_option, key}}`, and a folder of the file
+  that its group or other users can write `{:error, :unsafe_folder}`.
   Every user and token function here is a Hub call (decision 5): `{:error,
   :busy}` at once when the mailbox of Hub is full, and a caller that got a
   timeout gets no late change of state.
@@ -395,10 +393,12 @@ defmodule Helyx.Hub do
 
   defp name_option?(name), do: is_atom(name)
 
-  defp store?(mod), do: loaded?(mod) and Helyx.Hub.Store in behaviours(mod)
-
-  defp behaviours(mod),
-    do: mod.module_info(:attributes) |> Keyword.get_values(:behaviour) |> List.flatten()
+  defp store?(mod) do
+    loaded?(mod) and
+      function_exported?(mod, :open, 1) and
+      function_exported?(mod, :close, 1) and
+      function_exported?(mod, :users, 1)
+  end
 
   defp loaded?(mod), do: is_atom(mod) and Code.ensure_loaded?(mod)
 

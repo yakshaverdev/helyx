@@ -4,10 +4,6 @@ defmodule Helyx.Hub.Store.SQLite.Query do
   # `{:error, :failed}`, a held lock `{:error, :busy}`, and a transaction
   # that reaches its commit at or past the deadline of its Hub call rolls
   # back with `{:error, :timeout}` (`docs/features/hub.md`, decision 5).
-  #
-  # The handle of a file store also holds the port of the lock of its file; a
-  # query runs on its connection, which the first clause of `exec/2`,
-  # `all/3`, and `changed/1` takes.
 
   alias Exqlite.Sqlite3
 

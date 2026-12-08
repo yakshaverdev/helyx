@@ -72,21 +72,16 @@ defmodule Helyx.Hub.RecordsTest do
   # A store whose writes of the row of a session fail, as a busy store or a
   # deadline does. Each read works, so the Hub runs.
   defmodule NoRowWrite do
-    @behaviour Helyx.Hub.Store
     alias Helyx.Hub.Store.SQLite
 
-    for {name, arity} <-
-          Helyx.Hub.Store.behaviour_info(:callbacks),
+    for {name, arity} <- SQLite.__info__(:functions),
         name not in [:seen_record, :ensure_records] do
       args = Macro.generate_arguments(arity, __MODULE__)
-      @impl true
       def unquote(name)(unquote_splicing(args)), do: SQLite.unquote(name)(unquote_splicing(args))
     end
 
-    @impl true
     def seen_record(_db, _record, _deadline), do: {:error, :busy}
 
-    @impl true
     def ensure_records(_db, _records, _deadline), do: {:error, :busy}
   end
 

@@ -253,16 +253,13 @@ defmodule Helyx.Hub.SavedTest do
   # A store whose touch of a record at a resume (no text) answers that its
   # deadline passed.
   defmodule LateTouch do
-    @behaviour Helyx.Hub.Store
     alias Helyx.Hub.Store.SQLite
 
-    for {name, arity} <- Helyx.Hub.Store.behaviour_info(:callbacks), name != :touch_record do
+    for {name, arity} <- SQLite.__info__(:functions), name != :touch_record do
       args = Macro.generate_arguments(arity, __MODULE__)
-      @impl true
       def unquote(name)(unquote_splicing(args)), do: SQLite.unquote(name)(unquote_splicing(args))
     end
 
-    @impl true
     def touch_record(_db, _id, _at, nil, _deadline), do: {:error, :timeout}
 
     def touch_record(db, id, at, prompt, deadline),

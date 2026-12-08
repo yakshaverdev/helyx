@@ -134,16 +134,13 @@ defmodule Helyx.Hub.ConnectionsTest do
 
   # A store that fails one read of a record after the flag of the test is set.
   defmodule FailOnce do
-    @behaviour Helyx.Hub.Store
     alias Helyx.Hub.Store.SQLite
 
-    for {name, arity} <- Helyx.Hub.Store.behaviour_info(:callbacks), name != :record do
+    for {name, arity} <- SQLite.__info__(:functions), name != :record do
       args = Macro.generate_arguments(arity, __MODULE__)
-      @impl true
       def unquote(name)(unquote_splicing(args)), do: SQLite.unquote(name)(unquote_splicing(args))
     end
 
-    @impl true
     def record(db, id) do
       if :persistent_term.get({__MODULE__, db}, false) do
         :persistent_term.erase({__MODULE__, db})
