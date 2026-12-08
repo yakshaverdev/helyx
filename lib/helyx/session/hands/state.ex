@@ -1,3 +1,28 @@
+defmodule Helyx.Session.Hands.Entry do
+  @moduledoc false
+  @enforce_keys [:task, :kind]
+  defstruct [:task, :kind, :turn_id, :tool, handles: []]
+
+  @type kind ::
+          {:call, String.t()}
+          | {:placed, String.t(), String.t()}
+          | {:run, String.t()}
+          | {:hook, term(), map()}
+          | {:settle, reference()}
+          | {:approval, String.t()}
+          | :provider
+          | {:source, module()}
+          | {:server, pid(), reference()}
+
+  @type t :: %__MODULE__{
+          task: Task.t(),
+          kind: kind(),
+          turn_id: String.t() | nil,
+          tool: module() | nil,
+          handles: [term()]
+        }
+end
+
 defmodule Helyx.Session.Hands.State do
   @moduledoc false
 

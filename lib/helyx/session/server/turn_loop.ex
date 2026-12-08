@@ -390,3 +390,107 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def fail_turn(reason, state), do: Wait.finish(state, {:error, reason})
 end
+
+defmodule Helyx.Session.Server.Connect do
+  @moduledoc false
+
+  alias Helyx.Session.{Hands, ProviderProcess, Transcript, Turn}
+  alias Helyx.Session.Server.Flow.{Connecting, Idle, Preparing, Up}
+  alias Helyx.Session.Server.State
+
+  @spec run(State.t(), :reuse | :restart) :: State.t()
+  def run(state, mode \\ :reuse)
+
+  def run(
+        %State{phase: %Preparing{turn: %Turn{model: model}, provider: %kind{model: model}}} =
+          state,
+        :reuse
+      )
+      when kind in [Connecting, Up],
+      do: state
+
+  def run(%State{phase: %Preparing{turn: turn} = phase} = state, _mode),
+    do: start(state, phase, turn)
+
+  defp start(state, phase, turn) do
+    history = Enum.take(state.transcript, turn.start)
+    {resumed, usage} = Transcript.resume(history, state.resume_ids, turn.model.provider)
+
+    args = %{
+      provider: turn.provider,
+      model: turn.model.model,
+      tools: state.registry.specs,
+      opts: State.init_opts(state, resumed, usage),
+      session: self()
+    }
+
+    start = Hands.start_provider(state.hands, turn.provider, ProviderProcess.run(args))
+    provider = %Connecting{start: start, model: turn.model, turn: turn.id, resumed: resumed}
+
+    %{state | phase: %{phase | provider: provider}}
+  end
+
+  @spec arm_idle(State.t()) :: State.t()
+  def arm_idle(%State{phase: %Idle{provider: %Up{}}} = state) do
+    if state.idle, do: :erlang.cancel_timer(state.idle)
+    %{state | idle: :erlang.start_timer(state.provider_ms.idle, self(), :idle_close)}
+  end
+
+  def arm_idle(state), do: state
+end
+
+defmodule Helyx.Session.Server.Compaction do
+  @moduledoc false
+
+  import Helyx.Session.Server.State, only: [ask: 4]
+  import Helyx.Session.Server.Events, only: [emit: 3]
+
+  alias Helyx.Session.Server.Flow.{Idle, Preparing, Sending, Up, Waiting}
+  alias Helyx.Session.Server.{State, TurnLoop, Wait}
+  alias Helyx.Session.Turn
+
+  @unsupported "this provider keeps no history of its own, and the compaction plugin " <>
+                 "made no summary, so there is nothing to compact"
+
+  @spec admit(String.t(), State.t()) :: {:ok | {:error, :turn_running}, State.t()}
+  def admit(_text, %State{phase: %{turn: %Turn{compact: compact}}} = state) when compact != nil,
+    do: {{:error, :turn_running}, state}
+
+  def admit(_text, %State{pending_compact: compact} = state) when compact != nil,
+    do: {{:error, :turn_running}, state}
+
+  def admit(text, %State{phase: %Idle{}} = state),
+    do: {:ok, TurnLoop.settle(%{state | pending_compact: text})}
+
+  def admit(text, %State{phase: %{turn: %Turn{}}} = state),
+    do: {:ok, %{Wait.finish(state, :aborted) | pending_compact: text}}
+
+  def admit(text, %State{phase: %Waiting{}} = state), do: {:ok, %{state | pending_compact: text}}
+
+  @spec submit(State.t()) :: State.t()
+  def submit(
+        %State{
+          phase: %Preparing{
+            turn: %Turn{compact: text} = turn,
+            provider: %Up{pid: pid} = provider
+          }
+        } = state
+      )
+      when is_binary(text) do
+    from = ask(state, pid, {:compact, turn.id, text}, :reply)
+    %{state | phase: %Sending{turn: turn, provider: provider, pending: from}}
+  end
+
+  def submit(state), do: state
+
+  @spec unsupported(State.t()) :: State.t()
+  def unsupported(state),
+    do: state |> emit(:notice, %{text: @unsupported}) |> Wait.finish({:done, :end_turn, %{}})
+
+  @spec outcome(State.t(), {:done, Helyx.Message.stop_reason(), map()}) ::
+          {:done, Helyx.Message.stop_reason(), map()} | {:error, String.t()}
+  def outcome(%State{phase: %{turn: %Turn{compact: text}}}, _done) when is_binary(text),
+    do: {:error, "the provider reported no compaction"}
+
+  def outcome(_state, done), do: done
+end

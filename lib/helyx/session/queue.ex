@@ -1,3 +1,27 @@
+defmodule Helyx.Session.Queue.Ends do
+  @moduledoc false
+  defstruct items: [], running: 0, wake: :on, steer: :open
+
+  @type t :: %__MODULE__{
+          items: [Helyx.Message.t()],
+          running: non_neg_integer(),
+          wake: :on | :off,
+          steer: :open | :closed
+        }
+end
+
+defmodule Helyx.Session.Queue.Sent do
+  @moduledoc false
+  defstruct [:from, :id, :item, status: :pending]
+
+  @type t :: %__MODULE__{
+          from: reference(),
+          id: String.t(),
+          item: {:steer, Helyx.Message.t()} | {:end, Helyx.Message.t()},
+          status: :pending | {:ended, String.t()} | :accepted | :taken | :resolved
+        }
+end
+
 defmodule Helyx.Session.Queue do
   @moduledoc false
   # The steer state of a session, for its whole life: the queued steers and
