@@ -11,7 +11,8 @@ defmodule Helyx.Tool.MCP.Server do
   # with no response (decision 14). Either end is of this Task only; the
   # hands release its groups (decision 15).
 
-  alias Helyx.Tool.MCP.{Config, Launch, Lines, Listing, Result}
+  alias Helyx.HarnessIO.Stream
+  alias Helyx.Tool.MCP.{Config, Launch, Listing, Result}
 
   @protocol "2025-06-18"
   @versions ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
@@ -30,7 +31,7 @@ defmodule Helyx.Tool.MCP.Server do
     :wait_ms,
     :call_ms,
     phase: :initializing,
-    buffer: Lines.new(),
+    stream: %Stream{},
     next_id: 1,
     pending: %{},
     list: nil,
@@ -131,9 +132,15 @@ defmodule Helyx.Tool.MCP.Server do
   # Lines
 
   defp data(state, data) do
-    case Lines.add(state.buffer, data) do
-      {lines, buffer} -> Enum.reduce(lines, %{state | buffer: buffer}, &line/2)
-      :too_long -> fail(state, "a line over #{Lines.max_bytes()} bytes")
+    case Stream.next_line(state.stream, data) do
+      {:error, :line_over_limit} ->
+        fail(state, "a line over #{Stream.line_max_bytes()} bytes")
+
+      {:more, stream} ->
+        %{state | stream: stream}
+
+      {:line, text, rest, stream} ->
+        text |> line(%{state | stream: stream}) |> data(rest)
     end
   end
 

@@ -14,6 +14,7 @@ my $child = fork() // fail("fork failed");
 if ($child == 0) {
   close($w); close($iw) if $iw;
   setpgrp(0, 0);
+  $SIG{TERM} = "DEFAULT"; $SIG{HUP} = "DEFAULT";
   sysread($r, my $go, 1) or exit 0;
   if ($ir) { open(STDIN, "<&", $ir) } else { open(STDIN, "<", "/dev/null") }
   exec(@ARGV) or syswrite(STDOUT, "cannot run $ARGV[0]: $!\n");

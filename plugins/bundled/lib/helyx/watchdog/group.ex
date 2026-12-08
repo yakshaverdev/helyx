@@ -1,31 +1,28 @@
 defmodule Helyx.Watchdog.Group do
   @moduledoc false
-  # The release of the handles of `Helyx.Watchdog`: `{:command, group, record}`
+  # Releases the process-group handles of `Helyx.Watchdog`: `{:command, group, record}`
   # for the command's process group and `{:watchdog, os_pid, record}` for the
-  # watchdog, which is its own group. Returns the handles whose group still
-  # has a process. The order, the modes, the deadline, and the release
-  # record are in docs/features/tool-resource-release.md, "Interface changes"
-  # and "The release record".
-  # Command groups go first, then the watchdogs: a KILLed watchdog cannot
-  # reap its command, and where PID 1 does not reap orphans the zombie
-  # would hold its group forever.
-
-  alias Helyx.Watchdog.Record
+  # watchdog. Returns the handles whose group still has a process.
+  #
+  # Command groups go first, then watchdogs: a KILLed watchdog cannot reap its
+  # command, and where PID 1 does not reap orphans the zombie would hold its
+  # group forever. Each handle carries a 1-slot `:atomics` flag (0 = live,
+  # 1 = confirmed gone) so a confirmed-gone handle never signals a recycled PGID.
 
   @wait_ms 5_000
 
+  # Backoff poll intervals when waiting for an OS process group to empty.
+  @initial_poll_ms 25
+  @max_poll_ms 100
+
   @doc false
-  # A new release record, for a handle of `Helyx.Watchdog.start/4`.
-  defdelegate record, to: Helyx.Watchdog.Record, as: :new
+  # A new gone-flag reference for a handle of `Helyx.Watchdog.start/4`.
+  def record, do: :atomics.new(1, signed: false)
 
   @doc false
   # The longest `release/4` of a cancel with the default grace: the grace,
   # the KILL wait of the commands, and the two waits of the watchdogs.
   def max_cancel_ms, do: Helyx.Watchdog.grace_ms() + 3 * @wait_ms
-
-  # The poll interval of a wait for an empty group: no OS event says that a
-  # process group is empty.
-  @poll_ms 20
 
   @doc false
   # Options: `:grace_ms`, the TERM grace of a cancel; `:kill`, which runs
@@ -33,71 +30,51 @@ defmodule Helyx.Watchdog.Group do
   def release(handles, mode, deadline, opts \\ []) do
     kill = until_deadline(deadline, Keyword.get(opts, :kill, &kill_cmd/1))
     grace = Keyword.get(opts, :grace_ms, Helyx.Watchdog.grace_ms())
+
     # `group > 1` is a deliberate safety lock: `kill -- -1` would signal
-    # every process the user may signal. No caller makes such a handle
-    # (`parse_marker/2` in `Helyx.Watchdog`, `Port.info(port, :os_pid)`).
+    # every process the user may signal.
     groups =
       for {kind, group, record} = handle <- handles,
           kind in [:command, :watchdog] and is_integer(group) and group > 1 and
             is_reference(record),
           do: handle
 
-    # Copies of a handle carry one record: it is taken once, and they get
-    # its one outcome.
-    taken =
+    live =
       groups
       |> Enum.uniq_by(&elem(&1, 2))
-      |> Enum.group_by(&Record.take(elem(&1, 2), deadline))
+      |> Enum.reject(&confirmed_gone?(elem(&1, 2)))
 
-    alive = sweep_taken(Map.get(taken, :taken, []), mode, deadline, grace, kill)
-    records = MapSet.new(alive ++ Map.get(taken, :held, []), &elem(&1, 2))
-    Enum.filter(groups, &(elem(&1, 2) in records))
-  end
+    commands = for {:command, _group, _record} = handle <- live, do: handle
+    watchdogs = for {:watchdog, _group, _record} = handle <- live, do: handle
 
-  # Releases the groups of the taken handles and returns the handles whose
-  # group still has a process. Each record ends gone or not confirmed, also
-  # when the release raises.
-  defp sweep_taken(taken, mode, deadline, grace, kill) do
-    commands = for {:command, _group, _record} = handle <- taken, do: handle
-    watchdogs = for {:watchdog, _group, _record} = handle <- taken, do: handle
-    # A probe first: a group that stays to the deadline must not keep the
-    # handles of groups that are gone already, which the waits would not
-    # reach.
-    {commands, watchdogs} =
-      sweep(alive(commands, kill), alive(watchdogs, kill), mode, deadline, grace, kill)
+    # Probe first so already-gone groups do not wait behind a stuck group.
+    commands = alive(commands, kill)
+    watchdogs = alive(watchdogs, kill)
 
-    alive = commands ++ watchdogs
-    Enum.each(alive, &Record.unconfirmed(elem(&1, 2), deadline))
-    alive
-  catch
-    kind, reason ->
-      Enum.each(taken, &Record.unconfirmed(elem(&1, 2), deadline))
-      :erlang.raise(kind, reason, __STACKTRACE__)
-  end
-
-  defp sweep(commands, watchdogs, mode, deadline, grace, kill) do
     left = if mode == :cancel, do: term(commands, within(deadline, grace), kill), else: commands
-    {kill_and_wait(left, deadline, kill), sweep_watchdogs(watchdogs, deadline, kill)}
+    _ = kill_and_wait(left, deadline, kill)
+    _ = sweep_watchdogs(watchdogs, deadline, kill)
+
+    Enum.reject(groups, &confirmed_gone?(elem(&1, 2)))
   end
 
   defp term(commands, until, kill) do
     signal(commands, "TERM", kill)
-    poll_gone(commands, until, kill)
+    poll_gone(commands, until, kill, @initial_poll_ms)
   end
 
   defp sweep_watchdogs(watchdogs, deadline, kill) do
-    waiting = poll_gone(watchdogs, within(deadline, @wait_ms), kill)
+    waiting = poll_gone(watchdogs, within(deadline, @wait_ms), kill, @initial_poll_ms)
     kill_and_wait(waiting, deadline, kill)
   end
 
   defp kill_and_wait(groups, deadline, kill) do
     signal(groups, "KILL", kill)
-    poll_gone(groups, within(deadline, @wait_ms), kill)
+    poll_gone(groups, within(deadline, @wait_ms), kill, @initial_poll_ms)
   end
 
   defp within(deadline, ms), do: min(System.monotonic_time(:millisecond) + ms, deadline)
 
-  # One kill(1) run signals the whole set.
   defp signal([], _name, _kill), do: :ok
 
   defp signal(handles, name, kill) do
@@ -105,10 +82,7 @@ defmodule Helyx.Watchdog.Group do
     :ok
   end
 
-  # Polls until every group is empty or the monotonic time `until` passes.
-  # No sleep passes `until`. Returns the handles whose group still has a
-  # process.
-  defp poll_gone(groups, until, kill) do
+  defp poll_gone(groups, until, kill, interval) do
     case alive(groups, kill) do
       [] ->
         []
@@ -119,22 +93,24 @@ defmodule Helyx.Watchdog.Group do
         if left_ms <= 0 do
           alive
         else
-          Process.sleep(min(@poll_ms, left_ms))
-          poll_gone(alive, until, kill)
+          Process.sleep(min(interval, left_ms))
+          poll_gone(alive, until, kill, min(interval * 2, @max_poll_ms))
         end
     end
   end
 
-  # The handles whose group still has a process; a group confirmed gone
-  # has its record written gone at once.
   defp alive(handles, kill) do
     Enum.reject(handles, fn {_kind, group, record} ->
-      gone?(kill.(["-0", "--", "-#{group}"])) and Record.gone(record) == :ok
+      confirmed_gone?(record) or
+        (esrch?(kill.(["-0", "--", "-#{group}"])) and mark_gone(record) == :ok)
     end)
   end
 
-  defp gone?({text, status}) when status != 0, do: String.contains?(text, "No such process")
-  defp gone?(_alive_or_skipped), do: false
+  defp confirmed_gone?(record), do: :atomics.get(record, 1) == 1
+  defp mark_gone(record), do: :atomics.put(record, 1, 1)
+
+  defp esrch?({text, status}) when status != 0, do: String.contains?(text, "No such process")
+  defp esrch?(_alive_or_skipped), do: false
 
   defp until_deadline(deadline, kill) do
     fn args ->

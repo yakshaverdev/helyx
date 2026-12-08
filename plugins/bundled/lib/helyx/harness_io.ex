@@ -6,7 +6,7 @@ defmodule Helyx.HarnessIO do
 
   alias Helyx.HarnessIO.Stream
 
-  @line_max_bytes 16 * 1024 * 1024
+  @line_max_bytes Stream.line_max_bytes()
   @replay_max_bytes 400_000
   # The TERM grace of the watchdog and the release: claude and codex end
   # their own commands on TERM, but a KILL leaves them running (research
@@ -165,16 +165,15 @@ defmodule Helyx.HarnessIO do
       do: {[], state}
 
   def lines(data, %{stream: %Stream{} = stream} = state, decode) do
-    case :binary.split(data, "\n") do
-      [part | _] when stream.size + byte_size(part) > @line_max_bytes ->
+    case Stream.next_line(stream, data) do
+      {:error, :line_over_limit} ->
         {[], update(state, terminal: {:error, {:line_over_limit, @line_max_bytes}})}
 
-      [part] ->
-        {[], update(state, buffer: [stream.buffer, part], size: stream.size + byte_size(part))}
+      {:more, stream} ->
+        {[], %{state | stream: stream}}
 
-      [part, rest] ->
-        line = IO.iodata_to_binary([stream.buffer, part])
-        state = update(state, buffer: [], size: 0)
+      {:line, line, rest, stream} ->
+        state = %{state | stream: stream}
 
         {events, state} =
           case Helyx.JSON.decode(line) do

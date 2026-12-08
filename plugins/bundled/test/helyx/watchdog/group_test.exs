@@ -309,32 +309,7 @@ defmodule Helyx.Watchdog.GroupTest do
       assert runs() == []
     end
 
-    test "a release killed after it took the record holds it until its deadline, then the next takes over" do
-      test = self()
-      command = handle(:command, 100)
-
-      stalled = fn args ->
-        send(test, {:stalled, args})
-        Process.sleep(:infinity)
-      end
-
-      # Its lease ends 300 ms from now.
-      pid = spawn(fn -> Group.release([command], :deliver, deadline(300), kill: stalled) end)
-      assert_receive {:stalled, ["-0" | _]}
-      ref = Process.monitor(pid)
-      Process.exit(pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
-
-      {kill, _reuse} = reusable([100])
-      # A release whose own deadline comes first gets no turn, and no signal.
-      assert Group.release([command], :deliver, deadline(50), kill: kill) == [command]
-      assert runs() == []
-      # One with a later deadline waits for the lease, then releases.
-      assert Group.release([command], :deliver, deadline(5_000), kill: kill) == []
-      assert {"-KILL", ["-100"]} in signals()
-    end
-
-    test "a release that raises leaves the record not confirmed, and the next tries again" do
+    test "a release that raises leaves the record unconfirmed, and the next tries again" do
       command = handle(:command, 100)
       raising = fn _args -> raise ErlangError, original: :emfile end
 
@@ -345,23 +320,6 @@ defmodule Helyx.Watchdog.GroupTest do
       {kill, _reuse} = reusable([100])
       assert Group.release([command], :deliver, deadline(5_000), kill: kill) == []
       assert {"-KILL", ["-100"]} in signals()
-    end
-
-    test "a release that finds the record taken waits for that release's outcome and sends no signal" do
-      test = self()
-      command = handle(:command, 100)
-      {kill, _reuse} = reusable([100])
-      slow = fn args -> send(test, {:first, args}) && Process.sleep(30) && kill.(args) end
-
-      first =
-        Task.async(fn -> Group.release([command], :deliver, deadline(5_000), kill: slow) end)
-
-      assert_receive {:first, ["-0" | _]}
-
-      second = fn _args -> send(test, :second_ran) && {"", 0} end
-      assert Group.release([command], :deliver, deadline(5_000), kill: second) == []
-      assert Task.await(first) == []
-      refute_received :second_ran
     end
 
     test "a record of a group not confirmed gone lets the next release try again" do
