@@ -51,30 +51,24 @@ defmodule Helyx.Provider.Codex.NoStateTest do
     assert [{:resume_id, _, 0} | _] = events
   end
 
-  test "a prompt change starts a fresh ephemeral thread with the replay in a new program",
-       %{bin: bin, work: work} do
+  test "subsequent turns stay in the same ephemeral thread", %{bin: bin, work: work} do
     ephemeral(bin, 1, reply(tid(), "one"))
-    ephemeral(bin, 2, reply(tid(), "two"))
+    on(bin, 1, "turn/start", as_turn(turn(tid(), reply(tid(), "two")), "turn2"), "", 2)
 
     {:ok, state} = connect(work, persist: false)
     {_events, state} = run(state, "A", [Message.user("x")])
     {events, state} = run(state, "B", [Message.user("x"), answer("one"), Message.user("y")])
     close(state)
 
-    assert runs(bin) == "2"
-    assert request(bin, 2, "thread/resume") == nil
-
-    assert %{"params" => %{"ephemeral" => true, "baseInstructions" => "B"}} =
-             request(bin, 2, "thread/start")
-
-    assert %{"params" => %{"items" => [_x, _one]}} = request(bin, 2, "thread/inject_items")
-    refute Enum.any?(events, &match?({:resume_id, _, _}, &1))
+    assert runs(bin) == "1"
+    assert request(bin, 1, "thread/resume") == nil
+    assert [{:text_delta, "two"} | _] = events
   end
 
   test "a thread that the program does not report as ephemeral stops the provider",
        %{bin: bin, work: work} do
     fresh(bin, 1, tid(), reply(tid(), "one"))
-    assert opening_stop(work, [], persist: false) == {:stop, {:malformed, "thread/start"}}
+    assert opening_stop(work, persist: false) == {:stop, {:malformed, "thread/start"}}
   end
 
   test "a resume id fails the init, and so does a persist that is not a boolean",

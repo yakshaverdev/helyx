@@ -18,13 +18,12 @@ defmodule Helyx.Provider.ClaudeCodeRealTest do
   # A turn of the real program over the network.
   @real_turn_ms 120_000
 
-  test "a command runs on the Helyx bash, and the hands release it on abort (#478)", %{
+  test "a command runs on Claude Code's native bash, and abort ends it (#478)", %{
     tmp_dir: tmp
   } do
     core = :"core_#{System.unique_integer([:positive])}"
 
-    plugins = [ClaudeCode, Helyx.Tool.Read, Helyx.Tool.Bash, Helyx.Tool.Edit, Helyx.Tool.Write]
-    start_supervised!({Helyx.Core, name: core, plugins: plugins})
+    start_supervised!({Helyx.Core, name: core, plugins: [ClaudeCode]})
 
     {:ok, session} =
       Session.start(core,
@@ -54,7 +53,7 @@ defmodule Helyx.Provider.ClaudeCodeRealTest do
           %Message.ToolCall{name: name} <- blocks,
           do: name
 
-    assert names == ["bash"]
+    assert names == ["Bash"]
 
     GenServer.stop(Session.pid(session))
   end

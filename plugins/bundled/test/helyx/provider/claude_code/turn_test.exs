@@ -69,6 +69,9 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     assert "--permission-mode" in args(bin, 1)
     assert "bypassPermissions" in args(bin, 1)
     assert "--model=haiku" in args(bin, 1)
+    refute "--tools=" in args(bin, 1)
+    refute "--strict-mcp-config" in args(bin, 1)
+    refute "--disable-slash-commands" in args(bin, 1)
     refute "-p" in args(bin, 1)
     refute resume_flag?(bin, 1)
 
@@ -154,7 +157,6 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
 
     assert "--resume=#{bare(old)}" in args(bin, 2)
     refute resume_flag?(bin, 3)
-    assert "--disable-slash-commands" in args(bin, 3)
 
     assert [
              %{
@@ -478,5 +480,20 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
 
     assert [%{outcome: :error, error: ~s({:claude_code, "error_during_execution", ""})}] =
              of_type(prompt(start(ctx), "go"), :turn_end)
+  end
+
+  test "the usage of a stored session that is not resumed is no cost mark", %{work: work} do
+    usage = %Helyx.Usage{cost: 0.1}
+    assert harness(work, resume_id: sid(), resume_usage: usage).meter == harness(work).meter
+    assert harness(work, resume_id: stored(sid()), resume_usage: usage).meter.mark == 0.1
+  end
+
+  test "a stored id with another digest, or with none, starts a fresh harness session",
+       %{work: work} do
+    stored = stored(sid())
+    assert harness(work, resume_id: stored).resume == sid()
+
+    for other <- [sid(), sid() <> "#0000000000000000"],
+        do: assert(harness(work, resume_id: other).resume == nil)
   end
 end

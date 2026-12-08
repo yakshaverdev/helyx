@@ -16,8 +16,6 @@ defmodule Helyx.Provider.ClaudeCode.EnvTest do
 
   @value "a b=c é"
 
-  defp answer(text), do: %Message{role: :assistant, content: [%Message.Text{text: text}]}
-
   # Program `n` writes `env.n`: `map` when it has the value of the map,
   # `home` when it has `home` in place of the inherited HOME, `folder`
   # when its state folder is `home`, and `inherited` when it has the PATH
@@ -42,23 +40,21 @@ defmodule Helyx.Provider.ClaudeCode.EnvTest do
 
   test "every launch gets the map on top of the inherited environment",
        %{bin: bin, work: work} do
-    # Program 1 has lost the stored harness session, program 2 is the fresh
-    # one in its place, and program 3 resumes it after a prompt change.
+    # Program 1 has lost the stored harness session, and program 2 is the fresh
+    # one in its place.
     script(bin, "lost", [lost(sid())], "exit 1\n")
     check(bin, 1, work, ~s(. "$d/lost"))
-    for n <- [2, 3], do: check(bin, n, work)
+    check(bin, 2, work)
     turn(bin, 2, 1, reply("two"))
-    turn(bin, 3, 1, reply("three"))
 
     env = %{"HELYX_TEST_751" => @value, "HOME" => work, "CLAUDE_CONFIG_DIR" => work}
     state = harness(work, env: env, resume_id: stored(sid()))
-    {_events, state} = run(state, "A", [Message.user("x")])
-    {events, state} = run(state, "B", [Message.user("x"), answer("two"), Message.user("y")])
+    {events, state} = run(state, "A", [Message.user("x")])
     closed(state)
 
-    assert [{:text_delta, "three"} | _] = events
-    assert programs(bin) == "3"
-    for n <- 1..3, do: assert(seen(bin, n) == ["map", "home", "folder", "inherited"])
+    assert [{:resume_id, _, 0}, {:text_delta, "two"} | _] = events
+    assert programs(bin) == "2"
+    for n <- 1..2, do: assert(seen(bin, n) == ["map", "home", "folder", "inherited"])
   end
 
   test "a name that is not a shell identifier or a value that is empty, not UTF-8, or has a NUL fails the init with the option only",

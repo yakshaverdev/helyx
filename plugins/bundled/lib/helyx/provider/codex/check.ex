@@ -3,7 +3,8 @@ defmodule Helyx.Provider.Codex.Check do
   # The shape check of the lines of `Helyx.Provider.Codex`. It reads the
   # provider state as a map: `due`, `thread`, `resume`, and `persist?`.
 
-  alias Helyx.Provider.Codex.{Items, Tools}
+  alias Helyx.{HarnessIO, Message}
+  alias Helyx.Provider.Codex.Items
 
   @lost "no rollout found for thread id "
 
@@ -14,7 +15,6 @@ defmodule Helyx.Provider.Codex.Check do
     "commandExecution" => ~w(completed failed declined),
     "fileChange" => ~w(completed failed declined),
     "mcpToolCall" => ~w(completed failed),
-    "dynamicToolCall" => ~w(completed failed),
     "collabAgentToolCall" => ~w(completed failed interrupted)
   }
   # The notifications that clear or confirm turn state, and the statuses
@@ -70,7 +70,7 @@ defmodule Helyx.Provider.Codex.Check do
   # ephemeral is safe (docs/features/harness-no-state.md).
   defp answer?("thread/start", %{"result" => %{"thread" => %{"id" => thread} = t}}, state)
        when is_binary(thread) and thread != "",
-       do: Tools.storable?(thread) and (state.persist? or t["ephemeral"] == true)
+       do: storable?(thread) and (state.persist? or t["ephemeral"] == true)
 
   defp answer?("turn/start", %{"result" => %{"turn" => %{"id" => turn}}}, _state),
     do: is_binary(turn)
@@ -115,4 +115,8 @@ defmodule Helyx.Provider.Codex.Check do
     do: false
 
   defp ended?(_item), do: true
+
+  # The stored id of the thread (`HarnessIO.session_id/2`) must pass
+  # `Message.resume_id?/1`.
+  defp storable?(thread), do: Message.resume_id?(HarnessIO.session_id(thread, []))
 end

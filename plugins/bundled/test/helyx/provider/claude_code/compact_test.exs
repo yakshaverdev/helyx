@@ -57,7 +57,7 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
   test "/compact gives one compaction event and no message in the transcript",
        %{bin: bin} = ctx do
     turn(bin, 1, 1, reply("Hi."))
-    turn(bin, 2, 1, compaction(29_557, 3_926))
+    turn(bin, 1, 2, compaction(29_557, 3_926))
 
     session = start(ctx)
     prompt(session, "hello")
@@ -75,7 +75,7 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
     assert List.last(events).data == %{outcome: :done}
     assert messages(events) == []
 
-    assert [%{"type" => "user", "uuid" => uuid, "message" => message}] = stdin(bin, 2)
+    assert [_hello, %{"type" => "user", "uuid" => uuid, "message" => message}] = stdin(bin, 1)
     assert is_binary(uuid)
     assert %{"content" => [%{"type" => "text", "text" => "/compact keep it short"}]} = message
 
@@ -90,46 +90,20 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
     {events_of(actions), state}
   end
 
-  test "a compaction's program keeps the tools of the running program", %{bin: bin, work: work} do
-    list = mcp_request("l1", %{jsonrpc: "2.0", id: 1, method: "tools/list"})
-    tools = [%{name: "docs__search", description: "Search.", parameters: %{"type" => "object"}}]
+  test "a compaction runs in the same program, and the next turn stays in it",
+       %{bin: bin, work: work} do
     turn(bin, 1, 1, reply("one"))
-    turn(bin, 2, 1, [list | compaction(9, 2)])
-    context = %Helyx.Context{messages: [Helyx.Message.user("x")], tools: tools}
+    turn(bin, 1, 2, compaction(9, 2))
+    turn(bin, 1, 3, reply("two"))
+    context = %Helyx.Context{messages: [Helyx.Message.user("x")]}
 
     {_events, state} = run(harness(work), {:turn, "t1", context})
     assert {[{:compaction, 9, 2}, {:done, _}], state} = run(state, {:compact, "t2", ""})
-    assert state.tools == tools
+    assert {[{:text_delta, "two"}, {:done, _}], state} = run(state, {:turn, "t3", context})
     closed(state)
 
-    assert %{"l1" => %{"result" => %{"tools" => [%{"name" => "docs__search"}]}}} =
-             answers(bin, 2)
-  end
-
-  # `--disable-slash-commands` also takes out `/compact` (research note,
-  # #754): the compaction resumes the harness session in a program without
-  # the flag, with the prompt of the running program, and the next turn in
-  # one with the flag and its own prompt.
-  test "a compaction's program has the running program's prompt, no --disable-slash-commands, and its session; the next turn's has its own prompt and the flag",
-       %{bin: bin, work: work} do
-    turn(bin, 1, 1, reply("one"))
-    turn(bin, 2, 1, compaction(9, 2))
-    turn(bin, 3, 1, reply("two"))
-    context = &%Helyx.Context{system: &1, messages: [Helyx.Message.user("x")]}
-
-    {_events, state} = run(harness(work), {:turn, "t1", context.("Be brief.")})
-    assert {[{:compaction, 9, 2}, {:done, _}], state} = run(state, {:compact, "t2", ""})
-
-    assert {[{:text_delta, "two"}, {:done, _}], state} =
-             run(state, {:turn, "t3", context.("Be long.")})
-
-    closed(state)
-
-    assert programs(bin) == "3"
-    assert for(n <- 1..3, do: initialize(bin, n)) == ["Be brief.", "Be brief.", "Be long."]
-    assert for(n <- 1..3, do: "--disable-slash-commands" in args(bin, n)) == [true, false, true]
-    assert ["--session-id=" <> id] = Enum.filter(args(bin, 1), &(&1 =~ "--session-id"))
-    for n <- [2, 3], do: assert(("--resume=" <> id) in args(bin, n))
+    assert programs(bin) == "1"
+    refute "--disable-slash-commands" in args(bin, 1)
   end
 
   # A `result` line with the process total `total` (research note, "The
@@ -140,12 +114,10 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
     line |> JSON.decode!() |> Map.merge(fields) |> j()
   end
 
-  # The compaction's program and the next turn's resume the harness
-  # session, and report its totals.
   test "the cost of the compaction call goes into the next done", %{bin: bin} = ctx do
     turn(bin, 1, 1, begin() ++ [delta("a"), costed(result("a"), 0.1)])
-    turn(bin, 2, 1, List.update_at(compaction(9, 2), -1, &costed(&1, 0.15)))
-    turn(bin, 3, 1, begin() ++ [delta("b"), costed(result("b"), 0.25)])
+    turn(bin, 1, 2, List.update_at(compaction(9, 2), -1, &costed(&1, 0.15)))
+    turn(bin, 1, 3, begin() ++ [delta("b"), costed(result("b"), 0.25)])
 
     session = start(ctx)
     assert [_user, %{usage: %{cost: 0.1}}] = messages(prompt(session, "one"))
@@ -160,8 +132,8 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
   test "after a compaction and a reconnect, the first done has the compaction's cost",
        %{bin: bin} = ctx do
     turn(bin, 1, 1, begin() ++ [delta("a"), costed(result("a"), 0.1)])
-    turn(bin, 2, 1, List.update_at(compaction(9, 2), -1, &costed(&1, 0.15)))
-    turn(bin, 3, 1, begin() ++ [delta("b"), costed(result("b"), 0.25)])
+    turn(bin, 1, 2, List.update_at(compaction(9, 2), -1, &costed(&1, 0.15)))
+    turn(bin, 2, 1, begin() ++ [delta("b"), costed(result("b"), 0.25)])
 
     session = start(ctx)
     prompt(session, "one")
@@ -173,22 +145,24 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
     {:ok, _, _} = Session.subscribe(session)
     assert [_user, %{usage: %{cost: cost}}] = messages(prompt(session, "two"))
     assert_in_delta cost, 0.15, 1.0e-12
-    assert ["--resume=" <> _] = Enum.filter(args(bin, 3), &String.starts_with?(&1, "--resume"))
+    assert ["--resume=" <> _] = Enum.filter(args(bin, 2), &String.starts_with?(&1, "--resume"))
   end
 
   # A done, an interrupt while a call streams (that call is in no total),
   # and a compaction. The cost of the next done is not known, live and
   # after a reconnect: the cut message has no usage, so the resumed mark
-  # is not known either (`Transcript.resume/3`). The next turn runs in a
-  # third program either way, which resumes the harness session.
+  # is not known either (`Transcript.resume/3`).
   defp after_cut(%{bin: bin} = ctx, reconnect?) do
     cut = %{"terminal_reason" => "aborted_streaming", "usage" => %{"input_tokens" => 1}}
     cut = aborted() |> JSON.decode!() |> Map.merge(cut) |> j() |> costed(0.1)
     turn(bin, 1, 1, begin() ++ [delta("a"), costed(result("a"), 0.1)])
     turn(bin, 1, 2, begin() ++ [delta("so far")])
     script(bin, "ctl.1", [interrupted(), cut])
-    turn(bin, 2, 1, List.update_at(compaction(9, 2), -1, &costed(&1, 0.15)))
-    turn(bin, 3, 1, begin() ++ [delta("c"), costed(result("c"), 0.25)])
+    turn(bin, 1, 3, List.update_at(compaction(9, 2), -1, &costed(&1, 0.15)))
+
+    if reconnect?,
+      do: turn(bin, 2, 1, begin() ++ [delta("c"), costed(result("c"), 0.25)]),
+      else: turn(bin, 1, 4, begin() ++ [delta("c"), costed(result("c"), 0.25)])
 
     session = start(ctx)
     prompt(session, "one")
@@ -202,7 +176,7 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
     if reconnect?, do: Helyx.Test.SessionFile.stop(session)
     session = if reconnect?, do: resume(ctx), else: session
     assert [_user, %{usage: usage}] = messages(prompt(session, "three"))
-    assert resume_flag?(bin, 3)
+    if reconnect?, do: assert(resume_flag?(bin, 2))
     usage.cost
   end
 
@@ -230,9 +204,12 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
     ]
 
     turn(bin, 1, 1, begin() ++ [delta("a"), costed(result("a"), 0.1)])
-    turn(bin, 2, 1, begin() ++ [status(%{status: "compacting"})])
-    script(bin, "ctl.2", ctl)
-    turn(bin, 3, 1, begin() ++ [delta("c"), costed(result("c"), 0.25)])
+    turn(bin, 1, 2, begin() ++ [status(%{status: "compacting"})])
+    script(bin, "ctl.1", ctl)
+
+    if reconnect?,
+      do: turn(bin, 2, 1, begin() ++ [delta("c"), costed(result("c"), 0.25)]),
+      else: turn(bin, 1, 3, begin() ++ [delta("c"), costed(result("c"), 0.25)])
 
     session = start(ctx)
     prompt(session, "one")
@@ -243,7 +220,7 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
     if reconnect?, do: Helyx.Test.SessionFile.stop(session)
     session = if reconnect?, do: resume(ctx), else: session
     assert [_user, %{usage: usage}] = messages(prompt(session, "three"))
-    assert resume_flag?(bin, 3)
+    if reconnect?, do: assert(resume_flag?(bin, 2))
     usage.cost
   end
 

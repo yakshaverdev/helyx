@@ -22,26 +22,18 @@ defmodule Helyx.Provider.Codex.SandboxTest do
   defp trust(request),
     do: Map.take(request["params"], ~w(sandbox approvalPolicy approvalsReviewer))
 
-  test "the thread start and the resume of a prompt change send the values",
-       %{bin: bin, work: work} do
+  test "the thread start sends the values", %{bin: bin, work: work} do
     fresh(bin, 1, tid(), reply(tid(), "one"))
-    initialize(bin, 2)
-    on(bin, 2, "thread/resume", [j(%{id: "@", result: %{thread: thread(tid())}})])
-    on(bin, 2, "turn/start", turn(tid(), reply(tid(), "two")))
 
     opts = [codex_sandbox: "read-only", codex_approval_policy: "on-request"]
     {:ok, state} = connect(work, opts)
-    close(run(run(state, "A", "x"), "B", "y"))
+    close(run(state, "A", "x"))
 
-    asked = %{
-      "sandbox" => "read-only",
-      "approvalPolicy" => "on-request",
-      "approvalsReviewer" => "user"
-    }
-
-    assert runs(bin) == "2"
-    assert trust(request(bin, 1, "thread/start")) == asked
-    assert trust(request(bin, 2, "thread/resume")) == asked
+    assert trust(request(bin, 1, "thread/start")) == %{
+             "sandbox" => "read-only",
+             "approvalPolicy" => "on-request",
+             "approvalsReviewer" => "user"
+           }
   end
 
   test "a stored id resumes with the values of the new start", %{bin: bin, work: work} do

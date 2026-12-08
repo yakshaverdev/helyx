@@ -41,37 +41,17 @@ defmodule Helyx.Provider.ClaudeCode.NoStateTest do
     closed(state)
   end
 
-  test "a prompt change starts a fresh harness session with the replay and a new meter",
-       %{bin: bin, work: work} do
-    # A cost of 0.2 that a meter with the old program's mark of 0.5 would
-    # not give.
-    costed =
-      Map.merge(JSON.decode!(result("two")), %{
-        "total_cost_usd" => 0.2,
-        "modelUsage" => %{"m" => %{"costBasis" => "list"}}
-      })
-
+  test "subsequent turns stay in the same no-state program", %{bin: bin, work: work} do
     turn(bin, 1, 1, reply("one"))
-    turn(bin, 2, 1, begin() ++ [delta("two"), j(costed)])
+    turn(bin, 1, 2, reply("two"))
 
     {_events, state} = run(harness(work, persist: false), "A", [Message.user("x")])
-    first = state.session_id
-    meter = %{state.meter | mark: 0.5}
-
     history = [Message.user("x"), answer("one"), Message.user("y")]
-    {events, state} = run(%{state | meter: meter}, "B", history)
+    {events, state} = run(state, "B", history)
 
-    assert programs(bin) == "2"
-    args = args(bin, 2)
-    assert @flag in args and ("--session-id=" <> state.session_id) in args
-    refute Enum.any?(args, &String.starts_with?(&1, "--resume"))
-    assert state.session_id != first
-    assert initialize(bin, 2) == "B"
+    assert programs(bin) == "1"
+    assert @flag in args(bin, 1)
     assert [{:text_delta, "two"} | _] = events
-    # The replay, then the prompt.
-    assert [%{"shouldQuery" => false}, %{"type" => "assistant"}, prompt] = stdin(bin, 2)
-    assert %{"type" => "user", "message" => %{"content" => [%{"text" => "y"}]}} = prompt
-    assert {:done, %{usage: %{cost: 0.2}}} = List.last(events)
     closed(state)
   end
 
@@ -93,18 +73,20 @@ defmodule Helyx.Provider.ClaudeCode.NoStateTest do
              ClaudeCode.init("haiku", [], cwd: work, persist: true, resume_id: sid())
   end
 
-  test "a compaction fails at once and keeps the program", %{bin: bin, work: work} do
+  test "a compaction runs in the running no-state program without restarting",
+       %{bin: bin, work: work} do
+    meta = %{trigger: "manual", pre_tokens: 9, post_tokens: 2, duration_ms: 100}
+    boundary = j(%{type: "system", subtype: "compact_boundary", compact_metadata: meta})
+    done = replayed() |> JSON.decode!() |> Map.put("queued_turn_count", 0) |> j()
     turn(bin, 1, 1, reply("one"))
+    turn(bin, 1, 2, begin() ++ [boundary, done])
+
     {_events, state} = run(harness(work, persist: false), "A", [Message.user("x")])
+    {_from, actions, state} = request(state, {:compact, "t2", ""})
+    {actions, state} = pump(ClaudeCode, state, actions, &ended?/1)
 
-    assert {from, [{:reply, from, :ok}, {:event, "t2", {:error, error}}], state} =
-             request(state, {:compact, "t2", ""})
-
-    assert %Helyx.ProviderError{kind: :compaction_failed, text: "no stored state to compact"} =
-             error
-
-    assert state.stream.port != nil
-    closed(state)
+    assert [{:compaction, 9, 2}, {:done, _}] = events_of(actions)
     assert programs(bin) == "1"
+    closed(state)
   end
 end

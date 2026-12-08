@@ -21,12 +21,12 @@ defmodule Helyx.Test.CodexFake do
   # The thread ids are macros, so that a pattern can use them.
   defmacro tid, do: "019a0000-0000-7000-8000-000000000001"
   defmacro fresh_tid, do: "019a0000-0000-7000-8000-000000000002"
-  # Their stored ids with no tools, for a pattern too.
-  defmacro stored_tid, do: Codex.Program.stored_id(tid(), [])
-  defmacro stored_fresh_tid, do: Codex.Program.stored_id(fresh_tid(), [])
+  # Their stored ids, for a pattern too.
+  defmacro stored_tid, do: Codex.Program.stored_id(tid())
+  defmacro stored_fresh_tid, do: Codex.Program.stored_id(fresh_tid())
 
-  # The stored id of thread `tid` with the tools `specs`.
-  def stored(tid, specs \\ []), do: Codex.Program.stored_id(tid, specs)
+  # The stored id of thread `tid`.
+  def stored(tid), do: Codex.Program.stored_id(tid)
 
   def done, do: %{status: "completed", aggregatedOutput: "out", exitCode: 0}
 
@@ -202,9 +202,8 @@ defmodule Helyx.Test.CodexFake do
     {from, actions, state}
   end
 
-  # A turn with the tools of the provider, as a session's turn has.
   def turn_on(state, id \\ "t1") do
-    context = %Helyx.Context{messages: [Message.user("go")], tools: state.tools.specs}
+    context = %Helyx.Context{messages: [Message.user("go")]}
     ask(state, {:turn, id, context})
   end
 
@@ -229,8 +228,8 @@ defmodule Helyx.Test.CodexFake do
   end
 
   # The stop of the first turn on a new program: the thread opens at it.
-  def opening_stop(work, tools \\ [], opts \\ []) do
-    {:ok, state} = Codex.init("m", tools, [cwd: work] ++ opts)
+  def opening_stop(work, opts \\ []) do
+    {:ok, state} = Codex.init("m", [], [cwd: work] ++ opts)
     {_from, actions, state} = turn_on(state)
     {actions, _state} = pump(Codex, state, actions, &match?({:stop, _}, List.last(&1)))
     List.last(actions)

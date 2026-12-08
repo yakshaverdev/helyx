@@ -1,19 +1,15 @@
 defmodule Helyx.Provider.ClaudeCode do
   @moduledoc """
-  A connected harness provider (ADR 0007) that drives the unmodified
-  Claude Code program, `claude`, with stream-json input and output. The
-  model ref is `claude-code/<model>`, where `<model>` is what `claude
-  --model` takes.
+  A connected harness control-plane adapter (ADR 0007, ADR 0016) that drives
+  the unmodified Claude Code program, `claude`, with stream-json input and
+  output. The model ref is `claude-code/<model>`, where `<model>` is what
+  `claude --model` takes.
 
-  One `claude` at a time serves the session. A turn is one user line with a
-  `uuid`, and a steer is one more user line. The model gets the turn's
-  system prompt in place of the program's own, and exactly the session's
-  tools, as an SDK MCP server named `helyx`; the program's tools and the
-  user's config are off, except the managed settings (ADR 0002).
+  One `claude` at a time serves the session, running its own native tools,
+  settings, and compaction. A turn is one user line with a `uuid`, and a steer
+  is one more user line.
 
-  The full contract is in `docs/features/long-lived-harness.md`, section
-  "Claude Code", and `docs/features/provider-parity.md`. The protocol facts
-  are in `docs/research/claude-code-stream-json.md`.
+  The protocol facts are in `docs/research/claude-code-stream-json.md`.
   """
 
   @behaviour Helyx.Provider
@@ -24,7 +20,7 @@ defmodule Helyx.Provider.ClaudeCode do
   @steer_wait_ms 5_000
 
   alias Helyx.{HarnessIO, Message, ModelInfo, ProviderError}
-  alias Helyx.Provider.ClaudeCode.{Mcp, Meter, Program, Replay, State, Turn}
+  alias Helyx.Provider.ClaudeCode.{Meter, Program, Replay, State, Turn}
 
   import Turn, only: [started?: 1]
   import Program, only: [uuid: 0]
@@ -41,9 +37,9 @@ defmodule Helyx.Provider.ClaudeCode do
   @impl true
   defdelegate release(handles, mode, deadline), to: HarnessIO
 
-  # The program starts at the first turn: it needs the turn's prompt.
+  # The program starts at the first turn.
   @impl true
-  def init(model, tools, opts) do
+  def init(model, _tools, opts) do
     with {:ok, info} <- ModelInfo.lookup(id(), "anthropic", model),
          {:ok, options, resume} <- Program.resume(opts),
          {:ok, exe} <- HarnessIO.find("claude") do
@@ -51,7 +47,6 @@ defmodule Helyx.Provider.ClaudeCode do
       state = %State{
         exe: exe,
         model: model,
-        tools: tools,
         cwd: Keyword.fetch!(opts, :cwd),
         resume: resume,
         meter: Meter.start(resume && opts[:resume_usage], info.context_window)
@@ -66,7 +61,7 @@ defmodule Helyx.Provider.ClaudeCode do
   @impl true
   def request({kind, id, arg}, from, %State{turn: turn} = state)
       when kind in [:turn, :compact] and (turn.phase == :idle or turn.phase == :program) do
-    case program(state, kind, arg) do
+    case program(state, kind) do
       %State{stream: %{terminal: nil}} = state ->
         case write_turn(%{state | turn: Turn.new(kind, id, uuid(), arg)}) do
           {:ok, events, state} -> {:ok, [{:reply, from, :ok} | events], state}
@@ -106,9 +101,6 @@ defmodule Helyx.Provider.ClaudeCode do
 
   # The turn already ended.
   def request({:interrupt, _id}, from, state), do: {:ok, [{:reply, from, :ok}], state}
-
-  def request({:tool_result, _id, call_id, {status, text}}, from, state),
-    do: {:ok, [{:reply, from, :ok}], Mcp.result(state, call_id, status, text)}
 
   def request(:idle_close, from, %State{tasks: [], notified?: false, turn: turn} = state)
       when turn.phase == :idle,
@@ -152,13 +144,10 @@ defmodule Helyx.Provider.ClaudeCode do
   defp read(actions, %State{stream: %{terminal: {:error, reason}}} = state),
     do: {:stop, reason, actions, state}
 
-  # A turn's program has its prompt and no commands; a compaction's has the
-  # commands for `/compact`. A differing one is replaced by one that resumes the
-  # harness session; a fresh one, or one with no state, has nothing to compact.
-  defp program(%State{resume: nil, sent?: false} = state, :compact, _text), do: state
-  defp program(%State{persist?: false} = state, :compact, _text), do: state
-  defp program(state, :compact, _text), do: Program.compaction(state)
-  defp program(state, :turn, context), do: Program.turn(state, context)
+  # A fresh session with no turns yet has nothing to compact, so no program
+  # starts for a compaction; otherwise the running (or resumed) program handles it.
+  defp program(%State{resume: nil, sent?: false} = state, :compact), do: state
+  defp program(state, _kind), do: Program.ensure(state)
 
   # The program of a lost session exits by itself, with nothing run (research
   # note). A fresh one takes its place, and a turn written to the lost one goes
@@ -168,7 +157,7 @@ defmodule Helyx.Provider.ClaudeCode do
     turn = %{state.turn | steers: %{}}
     fresh = Program.replace(state, turn: turn, meter: Meter.start(nil, state.meter.config_window))
 
-    case Program.start(fresh, state.system) do
+    case Program.start(fresh) do
       %State{stream: %{terminal: {:error, reason}}} = state ->
         {:stop, reason, actions, state}
 
@@ -183,9 +172,9 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # A compaction with no program of its own (`program/3`) fails and writes nothing.
-  defp write_turn(%State{turn: %Turn{compact: :asked}, commands?: false} = state),
-    do: {:ok, [{:event, state.turn.id, Program.no_compaction(state)}], %{state | turn: %Turn{}}}
+  # A compaction with no history in the program yet fails and writes nothing.
+  defp write_turn(%State{turn: %Turn{compact: :asked}, resume: nil, sent?: false} = state),
+    do: {:ok, [{:event, state.turn.id, HarnessIO.no_history(id())}], %{state | turn: %Turn{}}}
 
   # The prompt is the user messages at the end of the transcript; a resumed
   # harness session, or one that took a turn, has the rest. An open turn over
@@ -305,23 +294,6 @@ defmodule Helyx.Provider.ClaudeCode do
        when is_map_key(steers, uuid),
        do: emit(state, Turn.steer_start(turn, uuid))
 
-  # The answer to the prompt (`Program.start/2`). With an error the program would
-  # run without the product's prompt, so the provider process stops.
-  defp translate(
-         %{
-           "type" => "control_response",
-           "response" => %{"request_id" => "initialize"} = response
-         },
-         state
-       ) do
-    if response["subtype"] == "success" do
-      {[], state}
-    else
-      error = ProviderError.reason(id(), :initialize, response["error"], {:initialize, ""})
-      {[], HarnessIO.update(state, terminal: {:error, error})}
-    end
-  end
-
   defp translate(
          %{"type" => "control_response", "response" => %{"request_id" => id} = response},
          %State{turn: %Turn{uuid: uuid, interrupt: {:sent, _from, id, _seen}}} = state
@@ -345,23 +317,7 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # The Helyx MCP server (research note, "The SDK MCP server shapes").
-  defp translate(
-         %{
-           "type" => "control_request",
-           "request_id" => request_id,
-           "request" => %{
-             "subtype" => "mcp_message",
-             "server_name" => "helyx",
-             "message" => %{} = message
-           }
-         },
-         state
-       )
-       when is_binary(request_id),
-       do: Mcp.message(message, request_id, state)
-
-  # Every other request gets an error. The program runs with
+  # Every control request gets an error. The program runs with
   # `bypassPermissions` and no `--permission-prompt-tool`, so no approval
   # comes (research note); one that comes is refused (ADR 0007).
   defp translate(%{"type" => "control_request", "request_id" => id}, state)

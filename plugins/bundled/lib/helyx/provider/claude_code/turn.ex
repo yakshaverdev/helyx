@@ -11,7 +11,7 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
 
   alias Helyx.{Message, ProviderError}
   alias Helyx.Provider.ClaudeCode
-  alias Helyx.Provider.ClaudeCode.{Mcp, Meter}
+  alias Helyx.Provider.ClaudeCode.Meter
 
   def new(:turn, id, uuid, %Helyx.Context{messages: messages}),
     do: %__MODULE__{id: id, uuid: uuid, phase: {:queued, messages, [], false}}
@@ -128,16 +128,8 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
   # The text of an assistant line already came as deltas; only its tool
   # calls are new.
   def assistant(blocks) do
-    # The model sees a Helyx tool as `mcp__helyx__<name>`; the transcript
-    # has its Helyx name, as with any provider.
     for %{"type" => "tool_use", "id" => id, "name" => name, "input" => %{} = input} <- blocks,
-        do:
-          {:tool_call,
-           %Message.ToolCall{
-             id: id,
-             name: Mcp.helyx_name(name),
-             arguments: input
-           }}
+        do: {:tool_call, %Message.ToolCall{id: id, name: name, arguments: input}}
   end
 
   # The tool results of a user line. The session closes the assistant

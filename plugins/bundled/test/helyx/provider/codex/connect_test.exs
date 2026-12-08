@@ -23,7 +23,7 @@ defmodule Helyx.Provider.Codex.ConnectTest do
     assert {[{:reply, ^from, :ok}], _state} = pump(Codex, state, [], replied?(from))
   end
 
-  test "the connect ends at the initialize answer; the first turn opens the thread with its prompt",
+  test "the connect ends at the initialize answer; the first turn opens the thread",
        %{bin: bin, work: work} do
     fresh(bin, 1, tid(), reply(tid(), "Hi."))
     {:ok, state} = connect(work)
@@ -36,16 +36,11 @@ defmodule Helyx.Provider.Codex.ConnectTest do
     assert ["initialize", "initialized", "thread/start" | _] =
              Enum.map(stdin(bin, 1), & &1["method"])
 
-    assert request(bin, 1, "thread/start")["params"]["baseInstructions"] == "Be brief."
-  end
-
-  test "a nil system is the empty prompt, never the program's own", %{bin: bin, work: work} do
-    fresh(bin, 1, tid(), reply(tid(), "Hi."))
-    {:ok, state} = connect(work)
-    {_from, actions, state} = turn_on(state)
-    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
-    close(state)
-    assert request(bin, 1, "thread/start")["params"]["baseInstructions"] == ""
+    args = bin |> Path.join("args.1") |> File.read!() |> String.split("\n", trim: true)
+    assert args == ["app-server"]
+    params = request(bin, 1, "thread/start")["params"]
+    refute Map.has_key?(params, "baseInstructions")
+    refute Map.has_key?(params, "dynamicTools")
   end
 
   test "a response error fails the first turn with the method and the message",
@@ -93,7 +88,7 @@ defmodule Helyx.Provider.Codex.ConnectTest do
         assert {:error, {:malformed, ^method}} = connect(work, opts)
       else
         initialize(bin, n)
-        assert {:stop, {:malformed, ^method}} = opening_stop(work, [], opts)
+        assert {:stop, {:malformed, ^method}} = opening_stop(work, opts)
       end
     end
   end

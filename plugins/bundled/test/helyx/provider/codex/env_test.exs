@@ -40,22 +40,18 @@ defmodule Helyx.Provider.Codex.EnvTest do
     state
   end
 
-  test "every launch gets the map on top of the inherited environment",
+  test "the launch gets the map on top of the inherited environment",
        %{bin: bin, work: work} do
     fresh(bin, 1, tid(), reply(tid(), "one"))
-    on(bin, 2, "thread/resume", [j(%{id: "@", result: %{thread: thread(tid())}})])
-    on(bin, 2, "turn/start", turn(tid(), reply(tid(), "two")))
-    for n <- [1, 2], do: check(bin, n, work)
+    check(bin, 1, work)
 
     env = %{"HELYX_TEST_751" => @value, "HOME" => work, "CODEX_HOME" => work}
     {:ok, state} = connect(work, env: env)
-    # A prompt change: a new program resumes the thread.
-    state = run(run(state, "A", "x"), "B", "y")
+    state = run(state, "A", "x")
     close(state)
 
-    assert runs(bin) == "2"
+    assert runs(bin) == "1"
     assert seen(bin, 1) == ["map", "home", "folder", "inherited"]
-    assert seen(bin, 2) == ["map", "home", "folder", "inherited"]
   end
 
   test "a name that is not a shell identifier or a value that is empty, not UTF-8, or has a NUL fails the init with the option only",

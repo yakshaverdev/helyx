@@ -1,23 +1,20 @@
 defmodule Helyx.Provider.Codex do
   @moduledoc """
-  A connected harness provider (ADR 0007) that drives the unmodified Codex
-  program, with its shell off, by JSON-RPC lines of `codex app-server` on stdio.
-  The model ref is `codex/<model>`, where `<model>` is a model id of `codex`.
+  A connected harness control-plane adapter (ADR 0007, ADR 0016) that drives
+  the unmodified Codex program via JSON-RPC lines of `codex app-server` on
+  stdio. The model ref is `codex/<model>`, where `<model>` is a model id of
+  `codex`.
 
-  One program serves the session's provider process. The first request opens
-  the thread with the turn's system prompt as `baseInstructions`, and the
-  session's tools go to it as `dynamicTools`. The user's config is off where
-  the program lets it be.
+  One program serves the session's provider process, running Codex's own
+  native tools, settings, and compaction.
 
-  The full contract is in `docs/features/long-lived-harness.md`, section
-  "Codex", and `docs/features/provider-parity.md`. The protocol facts are in
-  `docs/research/codex-app-server.md`.
+  The protocol facts are in `docs/research/codex-app-server.md`.
   """
 
   @behaviour Helyx.Provider
 
   alias Helyx.{HarnessIO, ModelInfo}
-  alias Helyx.Provider.Codex.{Approvals, Check, Items, Program, State, Tools, Turn}
+  alias Helyx.Provider.Codex.{Approvals, Check, Items, Program, State, Turn}
 
   import Helyx.Provider.Codex.Wire
 
@@ -28,7 +25,7 @@ defmodule Helyx.Provider.Codex do
   defdelegate release(handles, mode, deadline), to: HarnessIO
 
   @impl true
-  def init(model, tools, opts) do
+  def init(model, _tools, opts) do
     with {:ok, info} <- ModelInfo.lookup(id(), "openai", model),
          {:ok, options} <- Program.options(opts),
          {:ok, exe} <- HarnessIO.find("codex") do
@@ -36,9 +33,8 @@ defmodule Helyx.Provider.Codex do
         exe: exe,
         model: model,
         items: %Items{info: info},
-        tools: %Tools{specs: tools},
         cwd: Keyword.fetch!(opts, :cwd),
-        resume: Program.resumable(opts[:resume_id], tools)
+        resume: Program.resumable(opts[:resume_id])
       }
 
       case Program.launch(struct!(state, options)) do
@@ -67,24 +63,23 @@ defmodule Helyx.Provider.Codex do
 
   @impl true
   def request(
-        {:turn, id, %Helyx.Context{messages: messages, system: system, tools: tools}},
+        {:turn, id, %Helyx.Context{messages: messages}},
         from,
         %State{phase: :idle} = state
       ) do
     {prompt, history} = HarnessIO.split_prompt(messages)
     state = %{state | phase: {:opening, id, from, prompt, history}}
-    actions(thread(state, system || "", tools))
+    actions(thread(state))
   end
 
-  # A fresh thread has no history yet. No instructions: a compaction keeps
-  # the thread's prompt, and a stored thread opens with the empty one.
+  # A fresh thread has no history yet.
   def request({:compact, id, _text}, from, %State{phase: :idle} = state)
       when state.thread == nil and state.resume == nil,
       do: {:ok, [{:reply, from, :ok}, {:event, id, HarnessIO.no_history(id())}], state}
 
   def request({:compact, id, _text}, from, %State{phase: :idle} = state) do
     state = %{state | phase: {:compacting, id, from}}
-    actions(thread(state, state.system || "", state.tools.specs))
+    actions(thread(state))
   end
 
   # An open command, and a child thread's work, outlive `turn/interrupt`
@@ -127,14 +122,6 @@ defmodule Helyx.Provider.Codex do
       do: actions(reply(state, from, :busy))
 
   def request(:idle_close, from, state), do: request(:close, from, state)
-
-  # The result of a Helyx tool call. Core gives a result only for a call
-  # that this provider requested, once.
-  def request({:tool_result, _turn_id, call_id, {status, text}}, from, state) do
-    {rpc_id, requests} = Map.pop!(state.tools.requests, call_id)
-    tool_answer(state, rpc_id, status, text)
-    actions(reply(%{state | tools: %{state.tools | requests: requests}}, from, :ok))
-  end
 
   def request({:approval, _turn_id, approval_id, decision}, from, state),
     do: actions(reply(Approvals.answer(state, approval_id, decision), from, :ok))
@@ -200,15 +187,6 @@ defmodule Helyx.Provider.Codex do
     end
   end
 
-  # A Helyx tool call. The request only runs the tool, so it goes out at once.
-  defp dispatch(%{"id" => rpc_id, "method" => "item/tool/call", "params" => params}, state)
-       when is_map(params) do
-    case Tools.call(state, rpc_id, params) do
-      {{:ok, request}, tools} -> {[], push(%{state | tools: tools}, [request])}
-      {{:error, text}, tools} -> {[], tool_answer(%{state | tools: tools}, rpc_id, :error, text)}
-    end
-  end
-
   # A request of the server (it has an id and a method): an approval goes to Core (`Approvals`).
   defp dispatch(%{"id" => _, "method" => _} = request, state),
     do: Approvals.dispatch(request, state)
@@ -228,10 +206,9 @@ defmodule Helyx.Provider.Codex do
 
   defp dispatch(_object, state), do: {[], state}
 
-  # A program of a prompt change has a waiting request: its thread opens now.
   defp answered("initialize", %{"result" => _}, state) do
     send_line(state, %{method: "initialized"})
-    {[], if(State.turn_id(state), do: Program.open_thread(state), else: state)}
+    {[], state}
   end
 
   # The program has no such thread: a fresh one starts on the same run.
@@ -372,19 +349,6 @@ defmodule Helyx.Provider.Codex do
 
   # Input
 
-  # The thread of a request runs with its prompt and its tools
-  # (`docs/features/provider-parity.md`, `mcp-client.md` decision 10).
-  defp thread(%State{thread: nil, tools: %{specs: specs}} = state, system, specs),
-    do: Program.open_thread(%{state | system: system})
-
-  defp thread(%{system: system, tools: %{specs: specs}} = state, system, specs),
-    do: Turn.opened(state)
-
-  defp thread(state, system, specs), do: Program.replace(state, system, specs)
-
-  defp tool_answer(state, rpc_id, status, text) do
-    result = %{contentItems: [%{type: "inputText", text: text}], success: status == :ok}
-    send_line(state, %{id: rpc_id, result: result})
-    state
-  end
+  defp thread(%State{thread: nil} = state), do: Program.open_thread(state)
+  defp thread(state), do: Turn.opened(state)
 end

@@ -25,7 +25,6 @@ defmodule Helyx.Provider.ClaudeCode.ProgramTurnTest do
       init(),
       delta("program"),
       tool_use("p1", %{command: "ls"}),
-      call("n1", 1, "p1"),
       tool_result("p1", "out"),
       program_result("program"),
       lifecycle("started"),
@@ -44,9 +43,7 @@ defmodule Helyx.Provider.ClaudeCode.ProgramTurnTest do
     {actions, state} = pump(ClaudeCode, state, actions, &ended?/1)
 
     assert [{:text_delta, "mine"}, {:done, _}] = events_of(actions)
-    # A Helyx tool call of the program turn runs nothing.
     :ok = closed(state)
-    assert %{"result" => %{"isError" => true}} = answers(bin, 1)["n1"]
   end
 
   # #240: an `init` with no Helyx turn starts a program turn.

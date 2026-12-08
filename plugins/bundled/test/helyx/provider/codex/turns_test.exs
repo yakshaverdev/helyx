@@ -333,8 +333,6 @@ defmodule Helyx.Provider.Codex.TurnsTest do
            ] = answers
   end
 
-  # The type of the item binds the request to a call of the program's own
-  # tools: a Helyx tool call (`dynamicToolCall`) gets no approval.
   test "an approval request for an item of another type, or for no open item, is declined at once",
        %{bin: bin, work: work} do
     approval = fn id, method, item ->
@@ -345,18 +343,19 @@ defmodule Helyx.Provider.Codex.TurnsTest do
       })
     end
 
-    dynamic = %{
-      type: "dynamicToolCall",
-      id: "call_d",
-      tool: "read",
+    mcp_call = %{
+      type: "mcpToolCall",
+      id: "call_m",
+      server: "docs",
+      tool: "search",
       arguments: %{},
       status: "inProgress"
     }
 
     fresh(bin, 1, tid(), [
-      started(tid(), dynamic),
+      started(tid(), mcp_call),
       started(tid(), %{type: "fileChange", id: "call_f", changes: [], status: "inProgress"}),
-      approval.(1, "item/fileChange/requestApproval", "call_d"),
+      approval.(1, "item/fileChange/requestApproval", "call_m"),
       approval.(2, "item/commandExecution/requestApproval", "call_f"),
       approval.(3, "item/fileChange/requestApproval", "call_x"),
       j(%{id: 4, method: "item/fileChange/requestApproval"}),
