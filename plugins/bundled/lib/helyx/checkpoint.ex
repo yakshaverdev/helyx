@@ -1,0 +1,286 @@
+defmodule Helyx.Checkpoint do
+  @moduledoc """
+  Turn checkpoints: snapshots of a work tree kept as hidden git refs
+  `refs/helyx/checkpoints/<session_id>/<turn_id>`, so branches and `git log`
+  stay clean. A snapshot holds the tracked files and the untracked files that
+  `.gitignore` does not exclude. It is built in a temporary index, so the
+  index of the user and `HEAD` never change.
+
+  Each git command runs on the bounded runner of `Helyx.Worktree`; every
+  function takes `:hold` (with `hold: false` each process group is released
+  at its end, ADR 0004).
+  """
+
+  alias Helyx.Worktree
+
+  @prefix "refs/helyx/checkpoints/"
+  @git_ms 30_000
+  @diff_bytes 524_288
+  @list_bytes 262_144
+  @output_bytes 4_096
+  @id ~r/\A[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\z/
+  @identity [
+    {"GIT_AUTHOR_NAME", "Helyx"},
+    {"GIT_AUTHOR_EMAIL", "helyx@localhost"},
+    {"GIT_COMMITTER_NAME", "Helyx"},
+    {"GIT_COMMITTER_EMAIL", "helyx@localhost"}
+  ]
+
+  @typedoc "One checkpoint of a session."
+  @type checkpoint :: %{
+          turn_id: String.t(),
+          ref: String.t(),
+          sha: String.t(),
+          created_at: DateTime.t()
+        }
+
+  @doc false
+  def diff_bytes, do: @diff_bytes
+
+  @doc """
+  Snapshots the work tree of the repository of `cwd` as the checkpoint of
+  `turn_id` in `session_id`, replacing an earlier one of the same turn.
+  The snapshot commit has `HEAD` as its parent when `HEAD` exists.
+  """
+  @spec capture(Path.t(), String.t(), String.t(), keyword()) ::
+          {:ok, %{ref: String.t(), sha: String.t()}} | {:error, String.t()}
+  def capture(cwd, session_id, turn_id, opts \\ []) do
+    with :ok <- check_id(session_id),
+         :ok <- check_id(turn_id),
+         ref = ref(session_id, turn_id),
+         {:ok, repo} <- repository(cwd, opts),
+         {:ok, tree} <- snapshot(repo, opts),
+         {:ok, sha} <- commit(repo.top, tree, opts),
+         {:ok, _out} <- run(repo.top, ["update-ref", ref, sha], opts) do
+      {:ok, %{ref: ref, sha: sha}}
+    end
+  end
+
+  @doc "The checkpoints of `session_id`, the newest first."
+  @spec list(Path.t(), String.t(), keyword()) :: {:ok, [checkpoint()]} | {:error, String.t()}
+  def list(cwd, session_id, opts \\ []) do
+    with :ok <- check_id(session_id),
+         {:ok, repo} <- repository(cwd, opts) do
+      refs(repo.top, session_id, opts)
+    end
+  end
+
+  @doc """
+  The unified diff from the checkpoint `ref_a` to the checkpoint `ref_b`,
+  or to the current work tree when `ref_b` is nil, at most `diff_bytes/0`.
+  `truncated` is true when the diff was cut.
+  """
+  @spec diff(Path.t(), String.t(), String.t() | nil, keyword()) ::
+          {:ok, %{diff: String.t(), truncated: boolean()}} | {:error, String.t()}
+  def diff(cwd, ref_a, ref_b, opts \\ []) do
+    with :ok <- check_ref(ref_a),
+         :ok <- if(ref_b, do: check_ref(ref_b), else: :ok),
+         {:ok, repo} <- repository(cwd, opts),
+         {:ok, _sha} <- resolve(repo.top, ref_a, opts),
+         {:ok, to} <- target(repo, ref_b, opts),
+         {:ok, patch} <-
+           run(
+             repo.top,
+             ["diff", "--no-color", "--no-ext-diff", "--no-renames", ref_a, to, "--"],
+             opts,
+             keep: {:head, @diff_bytes + 1}
+           ) do
+      {:ok,
+       %{
+         diff: Helyx.Text.cap(patch, @diff_bytes, :head),
+         truncated: byte_size(patch) > @diff_bytes
+       }}
+    end
+  end
+
+  @doc """
+  Restores the work tree to the checkpoint of `turn_id` in `session_id`:
+  each file of the snapshot gets its content back, and each untracked or
+  tracked file that is not ignored and not in the snapshot is deleted. The
+  index and `HEAD` do not change.
+  """
+  @spec restore(Path.t(), String.t(), String.t(), keyword()) :: :ok | {:error, String.t()}
+  def restore(cwd, session_id, turn_id, opts \\ []) do
+    with :ok <- check_id(session_id),
+         :ok <- check_id(turn_id),
+         ref = ref(session_id, turn_id),
+         {:ok, repo} <- repository(cwd, opts),
+         {:ok, sha} <- resolve(repo.top, ref, opts),
+         {:ok, current} <- snapshot(repo, opts),
+         {:ok, extra} <-
+           run(
+             repo.top,
+             ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A"] ++
+               [sha, current],
+             opts,
+             keep: {:head, @list_bytes}
+           ),
+         :ok <- delete(repo.top, extra) do
+      with_index(repo, opts, fn env ->
+        with {:ok, _out} <- run(repo.top, ["read-tree", sha], env),
+             {:ok, _out} <- run(repo.top, ["checkout-index", "--all", "--force"], env),
+             do: :ok
+      end)
+    end
+  end
+
+  @doc "Deletes every checkpoint ref of `session_id`."
+  @spec prune(Path.t(), String.t(), keyword()) :: :ok | {:error, String.t()}
+  def prune(cwd, session_id, opts \\ []) do
+    with :ok <- check_id(session_id),
+         {:ok, repo} <- repository(cwd, opts),
+         {:ok, checkpoints} <- refs(repo.top, session_id, opts) do
+      Enum.reduce_while(checkpoints, :ok, fn %{ref: ref}, :ok ->
+        case run(repo.top, ["update-ref", "-d", ref], opts) do
+          {:ok, _out} -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      end)
+    end
+  end
+
+  defp ref(session_id, turn_id), do: @prefix <> "#{session_id}/#{turn_id}"
+
+  defp check_id(id) when is_binary(id) do
+    if Regex.match?(@id, id) and not String.contains?(id, "..") and
+         not String.ends_with?(id, [".", ".lock"]),
+       do: :ok,
+       else:
+         {:error,
+          "a checkpoint id must be 1 to 128 bytes of letters, digits, '.', '_', and '-', " <>
+            "start with a letter, digit, or '_', and have no '..'"}
+  end
+
+  defp check_id(_id), do: {:error, "a checkpoint id must be a string"}
+
+  defp check_ref(@prefix <> rest) do
+    case String.split(rest, "/") do
+      [session_id, turn_id] ->
+        with :ok <- check_id(session_id), do: check_id(turn_id)
+
+      _other ->
+        {:error, "a checkpoint ref is #{@prefix}<session_id>/<turn_id>"}
+    end
+  end
+
+  defp check_ref(_ref), do: {:error, "a checkpoint ref is #{@prefix}<session_id>/<turn_id>"}
+
+  defp repository(cwd, opts) do
+    cwd = Path.expand(cwd)
+    args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index"]
+
+    if File.dir?(cwd) do
+      case run(cwd, args, opts) do
+        {:ok, out} ->
+          case String.split(out, "\n", trim: true) do
+            [top, index] -> {:ok, %{top: top, index: index}}
+            _other -> {:error, "the folder is not in a git work tree"}
+          end
+
+        {:error, _text} ->
+          {:error, "the folder is not in a git work tree"}
+      end
+    else
+      {:error, "the folder #{cwd} does not exist"}
+    end
+  end
+
+  defp resolve(top, ref, opts) do
+    case run(top, ["rev-parse", "--verify", "--quiet", ref <> "^{commit}"], opts) do
+      {:ok, sha} -> {:ok, String.trim(sha)}
+      {:error, _text} -> {:error, "the checkpoint #{ref} does not exist"}
+    end
+  end
+
+  defp target(repo, nil, opts), do: snapshot(repo, opts)
+  defp target(_repo, ref_b, _opts), do: {:ok, ref_b}
+
+  # The tree of the work tree, built in a copy of the user's index (the copy
+  # keeps its stat cache) so the real index never changes.
+  defp snapshot(repo, opts) do
+    with_index(repo, opts, fn env ->
+      with {:ok, _out} <- run(repo.top, ["add", "--all", "--", "."], env),
+           {:ok, tree} <- run(repo.top, ["write-tree"], env),
+           do: {:ok, String.trim(tree)}
+    end)
+  end
+
+  defp with_index(repo, opts, fun) do
+    tmp = repo.index <> ".helyx-#{System.unique_integer([:positive])}"
+
+    env = [{"GIT_INDEX_FILE", tmp} | Keyword.get(opts, :env, [])]
+
+    try do
+      case File.cp(repo.index, tmp) do
+        copied when copied in [:ok, {:error, :enoent}] -> fun.(Keyword.put(opts, :env, env))
+        {:error, reason} -> {:error, "the index was not copied: #{:file.format_error(reason)}"}
+      end
+    after
+      File.rm(tmp)
+    end
+  end
+
+  defp commit(top, tree, opts) do
+    parent =
+      case run(top, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], opts) do
+        {:ok, head} -> ["-p", String.trim(head)]
+        {:error, _text} -> []
+      end
+
+    message = "helyx checkpoint #{System.os_time(:millisecond)}"
+    args = ["commit-tree", "--no-gpg-sign", tree | parent] ++ ["-m", message]
+
+    case run(top, args, Keyword.update(opts, :env, @identity, &(@identity ++ &1))) do
+      {:ok, sha} -> {:ok, String.trim(sha)}
+      error -> error
+    end
+  end
+
+  defp refs(top, session_id, opts) do
+    format = "%(refname)%09%(objectname)%09%(contents:subject)"
+    args = ["for-each-ref", "--format=" <> format, @prefix <> session_id <> "/"]
+
+    with {:ok, out} <- run(top, args, opts, keep: {:head, @list_bytes}) do
+      checkpoints =
+        for line <- String.split(out, "\n", trim: true),
+            [ref, sha, "helyx checkpoint " <> ms] <- [String.split(line, "\t")],
+            {ms, ""} <- [Integer.parse(ms)] do
+          %{
+            turn_id: Path.basename(ref),
+            ref: ref,
+            sha: sha,
+            created_at: DateTime.from_unix!(ms, :millisecond)
+          }
+        end
+
+      {:ok, Enum.sort_by(checkpoints, & &1.created_at, {:desc, DateTime})}
+    end
+  end
+
+  defp delete(top, out) do
+    out
+    |> String.split(<<0>>, trim: true)
+    |> Enum.each(&File.rm(Path.join(top, &1)))
+  end
+
+  defp run(cwd, [command | _] = args, opts, run_opts \\ []) do
+    env = [{"GIT_TERMINAL_PROMPT", "0"} | Keyword.get(opts, :env, [])]
+    git_opts = [env: env] ++ Keyword.take(opts, [:hold]) ++ Keyword.take(run_opts, [:keep])
+
+    case Worktree.git(["-C", cwd | args], cwd, @git_ms, git_opts) do
+      {:ok, out, 0} ->
+        {:ok, out}
+
+      {:ok, out, status} ->
+        {:error, "git #{command} failed with the exit status #{status}: " <> tail(out)}
+
+      {:timeout, out} ->
+        {:error, "git #{command} did not finish in time: the group was released: " <> tail(out)}
+
+      {:error, text} ->
+        {:error, text}
+    end
+  end
+
+  defp tail(out), do: Helyx.Text.cap(out, @output_bytes, :tail)
+end
