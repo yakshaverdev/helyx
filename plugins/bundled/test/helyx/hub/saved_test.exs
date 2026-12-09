@@ -136,6 +136,27 @@ defmodule Helyx.Hub.SavedTest do
     assert MapSet.new(ids) == MapSet.new(owners ++ [shared])
   end
 
+  test "sessions.search: a user finds the sessions it may read, and none of another", context do
+    [one, two] = context.folders
+    ann = user(context, "ann")
+    bob = user(context, "bob")
+    owner = open(context.port)
+
+    bobs = for cwd <- [one, two], do: session(bob, cwd)
+    anns = session(ann, one)
+    owners = session(owner, one)
+
+    found = fn socket, params ->
+      %{"result" => %{"items" => items}} = req(socket, "sessions.search", params)
+      MapSet.new(items, & &1["id"])
+    end
+
+    assert found.(bob, %{"query" => "hello"}) == MapSet.new(bobs)
+    assert found.(bob, %{"query" => "hello", "cwd" => one}) == MapSet.new([hd(bobs)])
+    assert found.(ann, %{"query" => "hello"}) == MapSet.new([anns])
+    assert found.(owner, %{"query" => "hello"}) == MapSet.new([owners])
+  end
+
   # Access tests (hub.md): the pages of a user do not depend on the private
   # sessions of another user. The 257 rows of ann, newer than every session
   # of bob, are written to the store as the result of a start writes them.

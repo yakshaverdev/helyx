@@ -66,6 +66,9 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `sessions.live` | `{}` | `{sessions: [live_session]}`, at most 64 | |
 | `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog | `bad_params` |
 | `sessions.saved` | `{cwd?, after?, limit?}`: `cwd` is a folder, or absent for every folder; `after` is the `next` of the page before; `limit` from 1 to 256, default 50 | `{items: [saved_session], next}`, newest first; `next` is null on the last page | `bad_params` |
+| `sessions.search` | `{query, cwd?, limit?}`: `query` is 1 to 1,000 bytes with at least one word; every word must appear in the text of a user or assistant message (SQLite FTS5, `Helyx.Store.search/3`); `cwd` is a folder, or absent for every folder; `limit` from 1 to 100, default 20 | `{items: [search_hit]}`: saved top-level sessions, best match first, one per session; under a Hub only the sessions that the user may read | `bad_params`, `invalid_cwd` |
+| `session.aside` | `{session, text, model?}`: a `/btw` side question, at most 65,536 bytes; `model` is a model ref (default: the model of the session), of a provider that is not a harness | `{text}`: the answer of one `Helyx.UtilityModel` call on the saved transcript of the session (`Helyx.Aside`). A running turn goes on, and the transcript does not change | `session_not_found`, `text_too_large`, `invalid_model_ref`, `unknown_provider`, `failed`, and under a Hub `forbidden` |
+| `session.handoff` | `{session, goal?, model?}`: `goal`, at most 65,536 bytes, is what the new session is to do; `model` as for `session.aside` | `{prompt, source_session}`: a draft of the first prompt of a fresh session, for the user to edit (`Helyx.Handoff`); the source session does not change | as for `session.aside` |
 | `start` | `{cwd, model?, worktree?, permission_mode?, interaction_mode?}`; no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
 | `worktrees.list` | `{cwd}` | `{worktrees: [worktree]}`: the worktrees of the repository of `cwd`, the main checkout first; `ahead` and `behind` count against the upstream, null with none | `failed`, with the reason as `text` |
@@ -140,6 +143,7 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `git.commit` | 95,000 ms | a `git add` of 15,000 ms, a `git commit` of 60,000 ms with its hooks, and a `git rev-parse` of 15,000 ms; and a margin of 5,000 ms |
 | `git.push` | 80,000 ms | the check of the upstream, 15,000 ms, and a `git push` of 60,000 ms; and a margin of 5,000 ms |
 | `voice.transcribe` | 155,000 ms | the transcriber, at most 120,000 ms by default (`Helyx.Voice.Transcriber.Local`; `Cloud` takes 60,000 ms), the cleanup, at most 30,000 ms (`Helyx.UtilityModel`), and a margin of 5,000 ms |
+| `session.aside`, `session.handoff` | 35,000 ms | one `Helyx.UtilityModel` call, at most 30,000 ms, and a margin of 5,000 ms |
 | `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
 | `subscribe` | the call timeout of 5,000 ms (`lib/helyx/session.ex`, `@call_timeout_ms`) | the subscription process answers the exit as `timeout` |
 | every other operation | 6,000 ms | an operation on one session is one session call with the call timeout of 5,000 ms, whose exit the worker answers as `timeout`; `sessions.live` (`Helyx.Sessions.list_live/1`, #657) answers within the same deadline; the 1,000 ms margin is for load |
@@ -235,6 +239,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "worktrees.list" | "worktrees.remove"
    | "git.diff" | "git.commit" | "git.push"
    | "voice.transcribe"
+   | "sessions.search" | "session.aside" | "session.handoff"
 
 params.sessions.live   = {}
 params.providers.list  = {}
@@ -301,6 +306,9 @@ params.git.commit           = {cwd: string, message: string, paths?: [string]}
 params.git.push             = {cwd: string}
 params.voice.transcribe     = {audio: string, mime?: string, language?: string,
                                draft?: string, cleanup_model?: string}
+params.sessions.search      = {query: string, cwd?: string, limit?: int}
+params.session.aside        = {session: string, text: string, model?: string}
+params.session.handoff      = {session: string, goal?: string, model?: string}
 
 result.sessions.live  = {sessions: [live_session]}
 result.providers.list = {providers: [provider]}
@@ -337,10 +345,14 @@ result.git.diff            = {diff: string, truncated: bool, files: [git_file]}
 result.git.commit          = {sha: string}
 result.git.push            = {output: string}
 result.voice.transcribe    = {text: string}
+result.sessions.search     = {items: [search_hit]}
+result.session.aside       = {text: string}
+result.session.handoff     = {prompt: string, source_session: string}
 
 live_session  = {id: string, instance_id: string, cwd: string, model: string,
                  status: "idle" | "running"}
 saved_session = {id: string, cwd: string, model: string, mtime: int, prompt: string}
+search_hit    = {id: string, cwd: string, model: string, mtime: int, snippet: string}
 provider      = {id: string, kind: "api" | "harness", available: bool, models: [string]}
 peer          = {kind: "hands" | "client", name: name, created_at: int, connected: bool}
 worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
@@ -503,7 +515,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; and `voice.transcribe` with the error code `unavailable` (#983). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
+23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
 
 ## Bounds
 
@@ -544,6 +556,8 @@ What this doc does not pin down for an implementation that does not run on the B
 | a UI block, in `ui_blocks` of a message and in a `ui_block` event | 65,536 bytes of JSON, and integers of at most 100 digits; at most 8 blocks in a tool result, 8 keys of `ui_block` for one call and for `call_id` null in one turn, and 72 blocks of `ui_block` events that a turn holds, so at most 72 in the snapshot `ui_blocks` (`docs/features/ui-blocks.md`) | Core cuts a block over the byte bound to `{kind, text, cut: true}` and refuses any other break at its carrier, so a client never gets one: for a client it is a contract break | Core (`Helyx.UIBlock.check/1`) |
 | request `id` | 1 to 64 bytes | `bad_params`; with no readable `id`, close `4400` | transport |
 | `sessions.saved` page | 1 to 256 items, default 50 | `bad_params` | Core (`Helyx.Sessions.list_saved/2`) |
+| `sessions.search` | a `query` of at most 1,000 bytes; 1 to 100 items, default 20 | `bad_params` | `Helyx.Store.search/3` |
+| `session.aside` question, `session.handoff` goal | 65,536 bytes; the newest 98,304 bytes of the transcript go to the model | `text_too_large` | `Helyx.Aside`, `Helyx.Handoff` |
 | live list | 64 items | | the live-session cap |
 | webhook request body | 1,048,576 bytes | HTTP 413, and the authority sees no body | transport |
 | webhook requests handled at once | 16 per server, and each holds one body of at most 1,048,576 bytes | HTTP 503 | transport (a gate of its own) |

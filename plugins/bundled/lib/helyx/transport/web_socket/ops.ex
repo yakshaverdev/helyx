@@ -33,6 +33,28 @@ defmodule Helyx.Transport.WebSocket.Ops do
            slot: true,
            run: true
          ],
+         "sessions.search" => [
+           params: %{
+             "query" => {:required, :string},
+             "cwd" => {:optional, :string},
+             "limit" => {:optional, :int}
+           },
+           result: true
+         ],
+         "session.aside" => [
+           params: %{
+             "session" => {:required, :string},
+             "text" => {:required, :string},
+             "model" => {:optional, :string}
+           }
+         ],
+         "session.handoff" => [
+           params: %{
+             "session" => {:required, :string},
+             "goal" => {:optional, :string},
+             "model" => {:optional, :string}
+           }
+         ],
          "start" => [
            params: %{
              "cwd" => {:required, :string},
@@ -276,6 +298,31 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, "sessions.saved", values),
     do: fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end
+
+  defp call(core, "sessions.search", values) do
+    store = if Helyx.Core.config(core, :sessions_dir), do: Helyx.Core.store(core)
+    opts = values |> Map.take(~w(cwd limit)) |> keyword()
+    fn -> store |> Helyx.Store.search(values["query"], opts) |> searched() end
+  end
+
+  defp call(core, "session.aside", values) do
+    fn ->
+      core
+      |> Helyx.Aside.ask(values["session"], values["text"], model(values))
+      |> utility("session.aside", &%{"text" => &1})
+    end
+  end
+
+  defp call(core, "session.handoff", values) do
+    fn ->
+      session = values["session"]
+      opts = model(values) ++ if goal = values["goal"], do: [goal: goal], else: []
+
+      core
+      |> Helyx.Handoff.draft(session, opts)
+      |> utility("session.handoff", &%{"prompt" => &1, "source_session" => session})
+    end
+  end
 
   defp call(core, "providers.list", _values) do
     fn ->
@@ -619,6 +666,41 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp transcribed({:error, reason}) do
     Helyx.Reason.log_term("wire voice.transcribe failed", reason)
+    Outbound.error("failed")
+  end
+
+  defp searched({:ok, hits}), do: {:ok, %{"items" => Enum.map(hits, &search_hit/1)}}
+  defp searched({:error, :invalid_cwd} = error), do: error
+  defp searched({:error, reason}) when reason in [:invalid_query, :invalid_limit], do: :bad_params
+
+  defp searched({:error, reason}) do
+    Helyx.Reason.log_term("wire sessions.search failed", reason)
+    Outbound.error("failed")
+  end
+
+  defp search_hit(hit) do
+    %{
+      "id" => hit.session_id,
+      "cwd" => hit.cwd,
+      "model" => hit.model,
+      "snippet" => hit.snippet,
+      "mtime" => hit.updated_at
+    }
+  end
+
+  defp model(%{"model" => model}) when is_binary(model), do: [model: model]
+  defp model(_values), do: []
+
+  defp utility({:ok, text}, _op, reply), do: {:ok, reply.(text)}
+  defp utility({:error, :not_found}, _op, _reply), do: {:error, :session_not_found}
+  defp utility({:error, :text_too_large} = error, _op, _reply), do: error
+
+  defp utility({:error, {code, _text}} = error, _op, _reply)
+       when code in [:invalid_model_ref, :unknown_provider],
+       do: error
+
+  defp utility({:error, reason}, op, _reply) do
+    Helyx.Reason.log_term("wire #{op} failed", reason)
     Outbound.error("failed")
   end
 
