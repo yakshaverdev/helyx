@@ -1,5 +1,5 @@
 {
-  "protocol": 15,
+  "protocol": 16,
   "handshake": [
     {
       "name": "challenge, then welcome",
@@ -10,7 +10,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 15
+          "protocol": 16
         }
       ],
       "expect": "welcome"
@@ -24,7 +24,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 15
+          "protocol": 16
         }
       ],
       "expect": "broken"
@@ -34,7 +34,7 @@
       "frames": [
         {
           "type": "welcome",
-          "protocol": 15
+          "protocol": 16
         }
       ],
       "expect": "broken"
@@ -80,7 +80,7 @@
         {
           "type": "refused",
           "code": "protocol",
-          "server_protocol": 15
+          "server_protocol": 16
         }
       ],
       "expect": "broken"

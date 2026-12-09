@@ -21,6 +21,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   @ops Map.new(@hub_ops, &{&1, [run: true]})
        |> Map.merge(%{
          "sessions.live" => [params: nil, result: true],
+         "providers.list" => [params: %{}],
          "sessions.saved" => [
            params: %{
              "cwd" => {:optional, :string},
@@ -219,6 +220,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp call(core, "sessions.saved", values),
     do: fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end
 
+  defp call(core, "providers.list", _values) do
+    fn ->
+      providers = Enum.map(Helyx.Core.plugins(core, Helyx.Provider), &provider/1)
+      {:ok, %{"providers" => providers}}
+    end
+  end
+
   defp call(core, "start", values),
     do: fn -> core |> Helyx.Sessions.start(keyword(values)) |> started() end
 
@@ -368,6 +376,21 @@ defmodule Helyx.Transport.WebSocket.Ops do
       "cwd" => live.cwd,
       "model" => live.model,
       "status" => Atom.to_string(live.status)
+    }
+  end
+
+  # A provider with no `status/0` (a test or product plugin) is an API provider that needs no key.
+  defp provider(module) do
+    status =
+      if function_exported?(module, :status, 0),
+        do: module.status(),
+        else: %{kind: :api, available: true, models: []}
+
+    %{
+      "id" => module.id(),
+      "kind" => Atom.to_string(status.kind),
+      "available" => status.available,
+      "models" => status.models
     }
   end
 

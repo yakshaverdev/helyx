@@ -1,9 +1,10 @@
-//! The server frames of protocol 15 after the handshake: `res`, `event`,
+//! The server frames of protocol 16 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`.
 use crate::check::{
     Broken, Checked, boolean, field, id, int_key, list_of, object, one_of, string, string_or_null,
+    strings,
 };
 use crate::event::{Event, parse_event};
 use crate::json::Json;
@@ -34,6 +35,17 @@ pub struct LiveSession {
     pub running: bool,
 }
 
+/// A provider plugin of the server, from `providers.list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provider {
+    pub id: String,
+    /// A harness runs its own program (`"harness"`); else an API (`"api"`).
+    pub harness: bool,
+    /// The local check of the server: its key or its program is there.
+    pub available: bool,
+    pub models: Vec<String>,
+}
+
 /// The result of a request, by its op.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -43,6 +55,7 @@ pub enum Reply {
     },
     Session(String),
     SessionsLive(Vec<LiveSession>),
+    Providers(Vec<Provider>),
     SessionsSaved {
         items: Vec<SavedSession>,
         next: Option<String>,
@@ -84,6 +97,7 @@ pub enum ServerFrame {
 
 pub const OPS: &[&str] = &[
     "sessions.live",
+    "providers.list",
     "sessions.saved",
     "start",
     "resume",
@@ -214,6 +228,17 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
                     model: string(item, "model", "live session")?.to_owned(),
                     running: one_of(item, "status", &["idle", "running"], "live session")?
                         == "running",
+                })
+            })?)
+        }
+        "providers.list" => {
+            Reply::Providers(list_of(map, "providers", "providers.list", |value| {
+                let item = object(value, "provider")?;
+                Ok(Provider {
+                    id: string(item, "id", "provider")?.to_owned(),
+                    harness: one_of(item, "kind", &["api", "harness"], "provider")? == "harness",
+                    available: boolean(item, "available", "provider")?,
+                    models: strings(item, "models", "provider")?,
                 })
             })?)
         }

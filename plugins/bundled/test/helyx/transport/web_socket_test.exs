@@ -385,6 +385,30 @@ defmodule Helyx.Transport.WebSocketTest do
       end
     end
 
+    test "providers.list gives each provider plugin with its kind, availability, and models" do
+      core = :"core_#{System.unique_integer([:positive])}"
+      plugins = [Fake, Helyx.Provider.Codex, Helyx.Provider.OpenAI.Go]
+      start_supervised!({Helyx.Core, name: core, plugins: plugins}, id: :providers_core)
+      transport = start_supervised!({WebSocket, core: core, port: 0}, id: :providers_transport)
+      socket = Client.open(WebSocket.port(transport))
+
+      assert %{"ok" => true, "result" => %{"providers" => [fake, codex, go]}} =
+               Client.request(socket, "1", "providers.list", %{})
+
+      assert fake == %{"id" => "fake", "kind" => "api", "available" => true, "models" => []}
+
+      assert %{"id" => "codex", "kind" => "harness", "available" => available, "models" => []} =
+               codex
+
+      assert available ==
+               (System.find_executable("codex") != nil and
+                  System.find_executable("perl") != nil)
+
+      assert %{"id" => "opencode-go", "kind" => "api", "available" => go_available} = go
+      assert is_boolean(go_available)
+      assert go["models"] != [] and go["models"] == Enum.sort(go["models"])
+    end
+
     test "a session starts, takes a prompt, is live, and stops", %{port: port} do
       socket = Client.open(port)
 

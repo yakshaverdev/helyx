@@ -57,7 +57,7 @@ defmodule Helyx.Hub.Access do
   end
 
   @impl true
-  def check(arg, auth, "sessions.live", params),
+  def check(arg, auth, op, params) when op in ["sessions.live", "providers.list"],
     do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
   def check(arg, auth, "start", %{"cwd" => cwd} = params),

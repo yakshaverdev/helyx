@@ -25,7 +25,7 @@ defmodule Helyx.Hub.RefusalTest do
   # The ops whose params name no object of a user: a list, a create, the
   # user itself, or a sub of the connection. `sessions.saved` and `resume`
   # of a folder filter by access: `saved_test.exs` checks them.
-  @no_object ~w(sessions.live sessions.saved start unsubscribe hub.me hub.projects.list
+  @no_object ~w(sessions.live providers.list sessions.saved start unsubscribe hub.me hub.projects.list
                 hub.projects.create hub.tokens.list
                 pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)

@@ -47,6 +47,7 @@ User stories:
    | Operation | Rule under a Hub |
    |---|---|
    | `sessions.live` | the live sessions that the user may read |
+   | `providers.list` | any user: the providers of the Core, with no filter |
    | `sessions.saved` | made by the authority (decision 5, `run`), in the caller, from one source, filtered by access before the page and the cursor are made, so `items` and `next` hold only sessions that the user may read. **The records**, for every user: one Hub call reads the records that the user may read (its own, and the `"hub"` records of other users), of the folder `cwd` when the request names one, newest `active_at` first, then by session id, after the client's `after`, at most `limit` + 1 rows. The owner and the visibility are columns of the query, so the sessions of another user take no place in the page of a user and push none of its sessions out. An item of a record is its `cwd`, `model`, and `prompt` and its `active_at` as `mtime` (Store schema). **The sync**, for the default owner only and before the Hub call: one call of `Helyx.Sessions.list_saved/2` (backed by `Helyx.Store`) with the `cwd` of the request and `limit: 256`; the Hub call writes the row of each session that has none, with its `updated_at` as `active_at` and its stored `prompt` (decision 8), so the page reads one source. The page is the first `limit` after `after`, and `next` is `<active_at>:<session id>` of its last item, null when the query holds no more. An `after` of the client is parsed with the rule of Core (an integer, `:`, a session id; else `bad_params`) and only compared, so a cursor that a client makes tells it nothing. The transport gives this `run` the deadline of 15,000 ms (the Core call of 10,000 ms and the Hub call of 5,000 ms), and it takes the encoder slot of the connection as `sessions.saved` does (`wire-protocol.md`, Bounds, "request results per connection") |
    | `start` | any user, within the caps (Bounds); `result` writes the record when the user is not the default owner (decision 8) |
    | `resume` `{id}` | the owner; any other user gets `not_found`, the answer of `resume` for a session that does not exist. A session that runs is attached, as today, also at the cap of decision 14 |
@@ -62,7 +63,7 @@ User stories:
    | `start` | `too_many_records` (`too_many_sessions` is there already and also answers the cap of decision 14) |
    | `resume` | none: the cap of decision 14 answers `too_many_sessions`, a refusal `not_found` |
    | `prompt`, `steer`, `follow_up`, `abort`, `set_model`, `compact`, `answer`, `stop` | `forbidden` |
-   | `sessions.live`, `sessions.saved`, `subscribe`, `history`, `unsubscribe` | none |
+   | `sessions.live`, `providers.list`, `sessions.saved`, `subscribe`, `history`, `unsubscribe` | none |
 
    Every operation can also answer `busy` when the mailbox of Hub is at its admission bound (decision 5); `busy` is in the list of every operation already.
 

@@ -1,9 +1,9 @@
 //! The operations that a host sends to a session, typed (`docs/features/
 //! wire-protocol.md`, "Operations"): `prompt`, `steer`, `follow_up`, `abort`,
 //! `stop`, `set_model`, `compact`, the answer of an ask, `start`, `resume`,
-//! and `sessions.saved`. A constructor checks its input, so an `Operation` is
-//! one that the server takes; `params` gives the params of the schema, and
-//! `name` the op. The deadline of each op is the table of the wire,
+//! `sessions.saved`, and `providers.list`. A constructor checks its input, so
+//! an `Operation` is one that the server takes; `params` gives the params of
+//! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
 //! request, not a timer.
 //!
@@ -85,6 +85,8 @@ enum Request {
         cwd: String,
     },
     Saved(Saved),
+    /// The provider plugins of the server.
+    Providers,
     /// The records feed of the user (`docs/features/live-records.md`).
     RecordsSubscribe,
     RecordsUnsubscribe,
@@ -258,6 +260,12 @@ impl Operation {
         Ok(Operation(Request::Saved(saved)))
     }
 
+    /// A `providers.list`: the provider plugins of the server, with their
+    /// kind, their local availability, and their models.
+    pub fn providers_list() -> Operation {
+        Operation(Request::Providers)
+    }
+
     /// The records feed of the user (`docs/features/live-records.md`).
     pub fn records_subscribe() -> Operation {
         Operation(Request::RecordsSubscribe)
@@ -282,6 +290,7 @@ impl Operation {
             Request::Start { .. } => "start",
             Request::Resume { .. } | Request::ResumeFolder { .. } => "resume",
             Request::Saved(_) => "sessions.saved",
+            Request::Providers => "providers.list",
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
         }
@@ -302,6 +311,7 @@ impl Operation {
             | Request::Resume { .. }
             | Request::ResumeFolder { .. }
             | Request::Saved(_)
+            | Request::Providers
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe => None,
         }
@@ -374,7 +384,9 @@ impl Operation {
                 }
                 Json::Object(pairs)
             }
-            Request::RecordsSubscribe | Request::RecordsUnsubscribe => object([]),
+            Request::Providers | Request::RecordsSubscribe | Request::RecordsUnsubscribe => {
+                object([])
+            }
         }
     }
 }
