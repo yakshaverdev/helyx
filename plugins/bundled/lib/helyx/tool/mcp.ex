@@ -28,16 +28,10 @@ defmodule Helyx.Tool.MCP do
       else: {:error, "perl not found: MCP servers run under a perl watchdog"}
   end
 
-  # The TERM grace of a server's groups (`docs/features/mcp-client.md`).
   @grace_ms 2_000
 
-  # The groups of a server Task, and `{:mcp_call, handles}`, the copies of
-  # its server's handles that a call Task holds. A delivered call stops no
-  # group: the server Task still runs its server. An aborted one stops the
-  # server's groups, which share their release records with the server
-  # Task's handles, so the later release of those sends no signal. A
-  # delivery of a server Task's groups TERMs first too, as the end of a
-  # provider process does (`Helyx.HarnessIO`).
+  # Only release `:mcp_call` handles on `:cancel` (aborted call); delivered calls leave the server running.
+  # Always TERM first so MCP servers can clean up child processes.
   @impl true
   def release(handles, mode, deadline) do
     {calls, groups} = Enum.split_with(handles, &match?({:mcp_call, _handles}, &1))

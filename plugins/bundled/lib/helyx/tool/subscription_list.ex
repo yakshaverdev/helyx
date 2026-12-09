@@ -12,7 +12,6 @@ defmodule Helyx.Tool.SubscriptionList do
   alias Helyx.Coordinator
   alias Helyx.Tool.Args
 
-  # The template bytes of one line, before `inspect` escapes them.
   @template_bytes 256
 
   @impl true

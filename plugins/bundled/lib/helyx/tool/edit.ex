@@ -64,9 +64,7 @@ defmodule Helyx.Tool.Edit do
     Helyx.Diff.block(path, old_window, new_window, first)
   end
 
-  # The whole lines of the changed range with the context lines around them:
-  # a whole-file diff of a large file costs more than the change it shows,
-  # and the window keeps the hunk starts as file line numbers.
+  # Diff only the changed lines + context window rather than the whole file.
   defp window(text, from, to, new) do
     {start, line, starts} = start_of_line(text, from)
     stop = next_line(text, if(to > from, do: to - 1, else: from))
@@ -78,9 +76,6 @@ defmodule Helyx.Tool.Edit do
      line - length(starts)}
   end
 
-  # The byte offset of the start of the line that holds `p`, its line number,
-  # and the starts of the context lines before it, newest first. One walk
-  # from the start holds no offset table.
   defp start_of_line(text, p) do
     p = min(p, max(byte_size(text) - 1, 0))
     start_of_line(text, 0, 1, p, [])
@@ -101,7 +96,6 @@ defmodule Helyx.Tool.Edit do
       else: {start, line, starts}
   end
 
-  # The offset after the next line end at or after `offset`.
   defp next_line(text, offset) do
     case :binary.match(text, "\n", scope: {offset, byte_size(text) - offset}) do
       {at, 1} -> at + 1
@@ -120,8 +114,6 @@ defmodule Helyx.Tool.Edit do
     end
   end
 
-  # The exact match writes the new text as it is. The normalized match
-  # gives the new text the file's line ends: it matched LF against CRLF.
   defp locate(text, old, new, path) do
     case find(text, old) do
       {:one, pos, len} -> {:ok, pos, pos + len, new}
@@ -130,7 +122,6 @@ defmodule Helyx.Tool.Edit do
     end
   end
 
-  # A file whose first line end is CRLF gets CRLF in the new text too.
   defp line_ends(new, text) do
     case next_line(text) do
       {_line, 2, _rest} -> String.replace(new, ["\r\n", "\n"], "\r\n")
@@ -147,7 +138,6 @@ defmodule Helyx.Tool.Edit do
       {:ok, from, to, new}
     else
       :many -> ambiguous(path)
-      # An empty normalized old_text, no match, or a match inside a cluster.
       _not_found -> {:error, "old_text not found in #{path}"}
     end
   end
@@ -161,8 +151,7 @@ defmodule Helyx.Tool.Edit do
         :none
 
       {pos, len} ->
-        # A second match may overlap the first, so the search restarts one
-        # byte after the start of the first match, not after its end.
+        # Restart at `pos + 1` (not `pos + len`) to catch overlapping duplicate matches.
         scope = {pos + 1, byte_size(haystack) - pos - 1}
 
         if :binary.match(haystack, needle, scope: scope) == :nomatch,
@@ -174,8 +163,6 @@ defmodule Helyx.Tool.Edit do
   defp splice(text, from, to, new),
     do: binary_part(text, 0, from) <> new <> binary_part(text, to, byte_size(text) - to)
 
-  # Lines collect in a chunk that moves to a list past 64 KiB; see the
-  # bounds of `docs/features/fuzzy-edit.md`.
   defp normalize(text), do: normalize(text, <<>>, [])
 
   defp normalize(text, chunk, chunks) when byte_size(chunk) > 65_536,
@@ -191,8 +178,6 @@ defmodule Helyx.Tool.Edit do
     end
   end
 
-  # The first line without its end, the byte size of the end (LF 1, CRLF 2),
-  # and the rest, nil after the last line. A lone CR is text.
   defp next_line(text) do
     case :binary.match(text, "\n") do
       :nomatch ->
@@ -221,8 +206,7 @@ defmodule Helyx.Tool.Edit do
     end
   end
 
-  # An ASCII byte before another ASCII byte is a grapheme cluster alone (a
-  # line holds no CR LF), so most text skips the Unicode segmentation.
+  # Fast-path consecutive ASCII bytes (no CRLF inside a line) to avoid grapheme segmentation.
   defp next_grapheme(<<a, b, _::binary>> = line) when a < 128 and b < 128,
     do: {<<a>>, binary_part(line, 1, byte_size(line) - 1)}
 
@@ -244,11 +228,8 @@ defmodule Helyx.Tool.Edit do
   defp kept(s, n) when n > 0 and binary_part(s, n - 1, 1) in [" ", "\t"], do: kept(s, n - 1)
   defp kept(_s, n), do: n
 
-  # The original byte offset of normalized offset `target`, from a walk over
-  # the lines of the text and of its normalized form `norm` in step, so no
-  # offset table is held. A start takes the last such offset and an end the
-  # first, so trailing spaces next to the match stay. An offset inside the
-  # normalized form of one grapheme cluster is :error.
+  # Map normalized byte offset back to original bytes without holding an offset table;
+  # `:start` takes the last matching offset and `:end` the first to preserve adjacent trailing whitespace.
   defp offset(text, norm, o, n, target, side) do
     {line, end_size, rest} = next_line(text)
 

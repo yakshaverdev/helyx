@@ -13,7 +13,6 @@ defmodule Helyx.Tool.Skill do
   alias Helyx.Skills
   alias Helyx.Tool.Args
 
-  # The bytes of an unknown name that its error echoes.
   @max_echo_bytes 64
 
   @impl true

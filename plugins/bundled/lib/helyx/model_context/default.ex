@@ -1,19 +1,11 @@
 defmodule Helyx.ModelContext.Default do
-  # The global context file, relative to the home directory.
   @global_file ".helyx/AGENTS.md"
-  # The names a folder can give, in order of preference.
   @file_names ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
-  # The cap of the text after the base prompt, in bytes: one file at the
-  # per-file cap, with its heading and notice, always fits, so the nearest
-  # file is never left out.
   @max_total_bytes 2 * Helyx.Text.max_bytes()
-  # The Helyx source root: this file is at plugins/bundled/lib/helyx/model_context.
   @docs_root Path.expand("../../../../..", __DIR__)
-  # The cap of one value line of the docs and session sections, in bytes.
   @max_value_bytes 4_096
   @docs_rule "You run in Helyx. Read these files only when the user asks about Helyx itself: its plugins, " <>
                "tools, providers, TUI, sessions, or compaction. Use your normal tools to read them."
-  # The topic map, relative to the root. A test checks that each file exists.
   @docs_map [
     {"architecture and plugins",
      [
@@ -90,8 +82,6 @@ defmodule Helyx.ModelContext.Default do
     %{context | system: system, messages: carry_skills(context.messages, opts[:summary])}
   end
 
-  # The skills loaded before the cut of the summary, as one message in
-  # front of the first kept message, so it comes after the summary.
   defp carry_skills(messages, nil), do: messages
 
   defp carry_skills(messages, summary) do
@@ -104,8 +94,6 @@ defmodule Helyx.ModelContext.Default do
     end
   end
 
-  # The text of a user command `/name args` of a skill of cwd, else the text
-  # as it is (`Helyx.Skills.expand/3`, docs/features/skills.md).
   @impl true
   def user_text(text, opts) do
     cwd = Path.expand(Keyword.fetch!(opts, :cwd))
@@ -129,7 +117,6 @@ defmodule Helyx.ModelContext.Default do
     """
   end
 
-  # The catalog only when the model can load a skill.
   defp skills_section(context, cwd, home) do
     if Enum.any?(context.tools, &(&1.name == Helyx.Skills.tool())),
       do: List.wrap(Helyx.Skills.scan(cwd, home).catalog),
@@ -147,22 +134,16 @@ defmodule Helyx.ModelContext.Default do
     """
   end
 
-  # One value on one line, so a value cannot add lines to these sections or
-  # grow them without bound. The cap comes first: it drops invalid UTF-8,
-  # which the Unicode regex rejects, and the replace never adds bytes. `\R`
-  # is every Unicode line break, CRLF as one.
+  # Cap first so `Text.cap/3` strips invalid UTF-8 before running the `/u` regex.
   defp line(label, value) do
     "#{label}: " <> String.replace(Helyx.Text.cap(value, @max_value_bytes, :head), ~r/\R/u, " ")
   end
 
-  # The folders from the filesystem root down to cwd, both included.
   defp folders(cwd) do
     [root | below] = Path.split(cwd)
     [root | Enum.scan(below, root, &Path.join(&2, &1))]
   end
 
-  # The first path that is a regular file, with the identity of the file it
-  # reaches, or none.
   defp first_regular(paths) do
     Enum.find_value(paths, [], fn path ->
       case File.stat(path) do
@@ -172,9 +153,6 @@ defmodule Helyx.ModelContext.Default do
     end)
   end
 
-  # The sections of the files nearest the end that fit in the cap, in their
-  # order. Files are read nearest first and lazily, so a file past the cap is
-  # never read. Each section costs its bytes plus the separator before it.
   defp nearest_within_cap(files) do
     files
     |> Enum.reverse()

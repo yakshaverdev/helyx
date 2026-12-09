@@ -14,9 +14,7 @@ defmodule Helyx.Tool.SessionWait do
   alias Helyx.{Coordinator, Event, Session}
   alias Helyx.Tool.Args
 
-  # The ids of one wait, the Core cap of live sessions.
   @max_ids 64
-  # The wait in seconds: the default, and the most (decision 6).
   @default_s 300
   @max_s 3_600
 
@@ -76,9 +74,6 @@ defmodule Helyx.Tool.SessionWait do
       else: {:error, "each id must be a session id"}
   end
 
-  # Each session in turn: the check, then a subscription whose snapshot
-  # tells whether a turn runs. The subscriptions end with the Task of the
-  # call.
   defp subscribed(env, ids, seconds, until) do
     result =
       Enum.reduce_while(ids, {:ok, %{}}, fn id, {:ok, refs} ->
@@ -96,9 +91,6 @@ defmodule Helyx.Tool.SessionWait do
     end
   end
 
-  # A tail of one message keeps the snapshot small. A session that a stop
-  # unloaded has no turn either, so it answers at once as a live idle session
-  # does (docs/features/idle-unload.md).
   defp subscribe(env, id) do
     case Helyx.Hub.authorize(env.hub, env.user, "subscribe", %{"session" => id}) do
       :ok -> subscribe_session(Coordinator.session(env, id), id)
@@ -119,10 +111,7 @@ defmodule Helyx.Tool.SessionWait do
     end
   end
 
-  # Every event is acked, so no session ends the subscription as slow.
-  # The Task of the call subscribes only to these sessions, so each event
-  # is of one of them. A stream of events with no gap never fires `after`,
-  # so each event checks the deadline too.
+  # Re-check `until` on each event because a busy event stream can prevent `after` from firing.
   defp await(env, refs, seconds, until) do
     receive do
       {:helyx_event, %Event{session_id: id} = event} ->

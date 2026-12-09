@@ -1,25 +1,11 @@
 defmodule Helyx.Worktree do
   @moduledoc false
-  # A new git worktree on its own branch for one session, and the setup
-  # script that runs in it (`docs/features/worktree-sessions.md`). A helper
-  # of `plugins/bundled` (ADR 0005): no interface and no registration entry.
 
-  # Each worktree is a full checkout on disk and this feature has no
-  # automatic cleanup, so the count for one repository is capped.
   @max_worktrees 32
-  # git reads local refs only, so a slow disk is the worst case. A setup
-  # script can install dependencies, which takes minutes.
   @git_ms 30_000
   @setup_ms 600_000
-  # The tail of a git command's output and of the setup output that an
-  # error result keeps, and the setup text that a success keeps.
   @output_bytes 4_096
-  # A base that the model gives: a commit name, not an option.
   @max_base_bytes 256
-
-  # A branch name without the `helyx/` prefix: at most 64 bytes, and the
-  # first byte is a letter or a digit. `..` is refused with it, and
-  # `git check-ref-format --branch` checks the rest, such as `.lock`.
   @name ~r/\A[a-z0-9][a-z0-9._\/-]{0,63}\z/
 
   @doc false
@@ -72,9 +58,6 @@ defmodule Helyx.Worktree do
            "'.', '_', '/', and '-', with no '..'"}
   end
 
-  # A folder that the model gives: a path in a git work tree. The three
-  # answers prove it: a plain folder, a bare repository, and a folder in
-  # `.git` fail at least one of them.
   defp repository(folder) do
     case rev_parse(folder, ["--show-toplevel", "--git-common-dir", "--show-prefix"]) do
       {:ok, [top, _common, prefix]} ->
@@ -91,8 +74,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # `--show-prefix` is git's own answer for the folder, so a folder reached
-  # through a symlink still maps inside the new worktree.
   defp rel(""), do: "."
   defp rel(prefix), do: String.trim_trailing(prefix, "/")
 
@@ -112,8 +93,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # One line for each option that `rev-parse` answered, with the newline
-  # that ends the last one dropped.
   defp lines(out), do: out |> String.split("\n") |> Enum.drop(-1)
 
   defp check_git_name(folder, branch) do
@@ -125,8 +104,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # A branch that exists is never reset: the worktree would move a branch
-  # that another checkout holds.
   defp check_new_branch(top, branch) do
     case git(
            ["-C", top, "rev-parse", "--verify", "--quiet", "refs/heads/helyx/" <> branch],
@@ -194,8 +171,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # Parents that do not exist yet are made with mode 0700, the one of the
-  # worktree root; an existing parent keeps its mode.
   defp make_dirs(path) do
     if File.dir?(path), do: :ok, else: mkdir(path)
   end
@@ -210,7 +185,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # Two calls can make one folder: `:eexist` is safe only for a folder.
   defp made(path) do
     if File.dir?(path), do: :ok, else: {:error, :eexist}
   end
@@ -222,8 +196,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # The root, then one folder for each repository: a short name and a hash
-  # of the top-level path, so two checkouts of one name do not mix.
   defp root do
     Application.get_env(:helyx_plugins, :worktree_root) ||
       Path.join(System.user_home!(), ".helyx/worktrees")
@@ -255,10 +227,7 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # A released add can leave a part of the checkout and its branch. Nothing
-  # ran in it, so it is no evidence: it is removed, and a retry with the same
-  # name works. The double force removes a worktree that the add left locked.
-  # git refuses to delete a branch that another worktree has checked out.
+  # Double `--force` removes a worktree left locked by a timed-out `git worktree add`.
   defp partial(top, path, branch) do
     name = "helyx/" <> branch
     _ = git(["-C", top, "worktree", "remove", "--force", "--force", path], top, git_ms())
@@ -271,8 +240,7 @@ defmodule Helyx.Worktree do
       else: "a part of the worktree #{path} or of the branch #{name} can remain"
   end
 
-  # The script that runs is the one checked in at the base commit, in the new
-  # worktree; an untracked file of the source checkout never runs.
+  # Run only the setup script committed at the base commit (inside `path`), never untracked source files.
   defp setup(top, path, branch, opts) do
     script = Path.join([path, ".helyx", "worktree-setup"])
 
@@ -307,9 +275,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # A git process, and the setup script, run under the watchdog with their
-  # group held by the hands, so an abort of the call releases them. `limit`
-  # is in ms, counted from before the start.
   defp git(args, cwd, limit) do
     case System.find_executable("git") do
       nil -> {:error, "git is not on PATH: a worktree needs git"}
@@ -332,8 +297,7 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # Reads until the exit status, or the monotonic deadline. The deadline is
-  # checked before each receive: a message in the mailbox wins over `after`.
+  # Check the deadline before receiving so queued port messages cannot starve the timeout.
   defp read(port, out, deadline) do
     case deadline - System.monotonic_time(:millisecond) do
       left when left <= 0 ->
@@ -349,9 +313,6 @@ defmodule Helyx.Worktree do
     end
   end
 
-  # The release of a deadline, as the bash tool's: TERM, a grace, KILL, with
-  # a read beside it so that output still goes through the tail. The hands
-  # hold the same handles, and release them again at delivery.
   defp stop(port, handles, out) do
     deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
     release = Task.async(fn -> Helyx.Watchdog.Group.release(handles, :cancel, deadline) end)
@@ -371,8 +332,6 @@ defmodule Helyx.Worktree do
     out
   end
 
-  # The copy stays at twice the bound, and the cut runs once at the end, so
-  # a chunk of output costs no cut and a multibyte character is cut once.
   defp add(out, data) when byte_size(out) + byte_size(data) <= 2 * @output_bytes,
     do: out <> data
 

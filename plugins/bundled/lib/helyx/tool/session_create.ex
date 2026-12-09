@@ -72,8 +72,6 @@ defmodule Helyx.Tool.SessionCreate do
 
   @impl true
   def run(args, _cwd) do
-    # The checks that cost nothing come first: a call that they refuse makes
-    # no worktree.
     with {:ok, args} <- Args.check(args, parameters()),
          :ok <- folder(args["folder"]),
          {:ok, env} <- Coordinator.setup(),
@@ -85,12 +83,9 @@ defmodule Helyx.Tool.SessionCreate do
     end
   end
 
-  # The hands release the groups of git and of the setup script through this
-  # plugin: `Helyx.Worktree` holds them with `Helyx.Watchdog.start/4`.
   @impl true
   defdelegate release(handles, mode, deadline), to: Helyx.Watchdog.Group
 
-  # A folder that the model gives: an absolute path of a folder that exists.
   defp folder(folder) do
     if Path.type(folder) == :absolute and File.dir?(folder),
       do: :ok,
@@ -116,7 +111,6 @@ defmodule Helyx.Tool.SessionCreate do
     end
   end
 
-  # The same subfolder of the new worktree, when the base commit has it.
   defp cwd(nil, folder), do: folder
 
   defp cwd(worktree, _folder) do
@@ -124,9 +118,6 @@ defmodule Helyx.Tool.SessionCreate do
     if File.dir?(nested), do: nested, else: worktree.path
   end
 
-  # The model of the mode, else the model of the calling turn. The thread
-  # link names the calling session: a thread is a coordinator concept, so it
-  # lives in the Hub row and in no header (docs/features/coordinator.md).
   defp start(env, cwd, mode_opts) do
     opts = [
       cwd: cwd,
@@ -136,8 +127,7 @@ defmodule Helyx.Tool.SessionCreate do
       thread_of: env.context.session_id
     ]
 
-    # The start and its record run in a process that a kill of the call
-    # does not end, so a session never runs with no record of its user.
+    # Run `Hub.start_session/3` unlinked so aborting this tool call cannot leave an unrecorded session.
     task =
       Task.Supervisor.async_nolink(Helyx.Core.task_supervisor(env.core), fn ->
         Helyx.Hub.start_session(env.hub, env.user, opts)
@@ -159,8 +149,6 @@ defmodule Helyx.Tool.SessionCreate do
       if(worktree.setup, do: " (setup ran)", else: "")
   end
 
-  # A worktree that a failed call made stays: its files and its output are
-  # the evidence, and the model can retry in that folder with no worktree.
   defp error(text, nil), do: "session_create: " <> text
 
   defp error(text, worktree) do
@@ -171,7 +159,6 @@ defmodule Helyx.Tool.SessionCreate do
 
   defp sent(_env, _session, "", started, _worktree), do: {:ok, started <> "."}
 
-  # The prompt takes the check of the wire, which moves the record.
   defp sent(env, session, prompt, started, worktree) do
     params = %{"session" => session.id, "text" => prompt}
 
@@ -179,7 +166,6 @@ defmodule Helyx.Tool.SessionCreate do
          :ok <- Session.prompt(session, prompt, Coordinator.origin(env)) do
       {:ok, started <> ", and it got the prompt."}
     else
-      # A session that got no prompt takes no place of the cap.
       {:error, reason} ->
         _ = Helyx.Sessions.stop(session)
 

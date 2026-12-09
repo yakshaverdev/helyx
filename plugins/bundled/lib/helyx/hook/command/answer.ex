@@ -1,8 +1,5 @@
 defmodule Helyx.Hook.Command.Answer do
   @moduledoc false
-  # The JSON on standard input of `Helyx.Hook.Command`, and the answer of
-  # a point from the exit and the output of its command
-  # (docs/features/command-hook.md).
 
   alias Helyx.Hook.Command.{Error, Run}
 
@@ -17,9 +14,6 @@ defmodule Helyx.Hook.Command.Answer do
   @spec fail(String.t()) :: no_return()
   def fail(text), do: raise(Error, message: text)
 
-  # The ended turn, or the call, in the field names of the Claude Code hook
-  # format. The result text is cut as the hands cut it, so the command
-  # reads what the model reads, and the input has a bound.
   def input(point, input) do
     %{
       "hook_event_name" => event(point),
@@ -76,8 +70,6 @@ defmodule Helyx.Hook.Command.Answer do
 
   defp valid(text), do: if(String.valid?(text), do: text, else: String.replace_invalid(text))
 
-  # A deny or a continue with the first text, or the result with each text
-  # added.
   defp block(:before_tool, _input, [reason | _]), do: {:deny, reason}
   defp block(:before_settle, _input, [text | _]), do: {:continue, text}
   defp block(:after_tool, _input, []), do: :keep
@@ -85,10 +77,7 @@ defmodule Helyx.Hook.Command.Answer do
   defp block(:after_tool, %{result: {status, text}}, texts),
     do: {:replace, {status, IO.iodata_to_binary([valid(text) | Enum.map(texts, &[@added, &1])])}}
 
-  # Standard output at exit 0: only an object, first byte `{` after the
-  # white space that JavaScript's `trim()` drops, is an answer, as Claude
-  # Code reads its hook output (docs/research/claude-code-hooks.md). A kept
-  # head whose rest was dropped cannot be read whole.
+  # Match Claude Code hook output semantics: exit-0 stdout is JSON only if it begins with `{` after JS whitespace.
   defp stdout(stdout, cut?, point, input) do
     text = trim_leading(stdout)
 
@@ -104,21 +93,17 @@ defmodule Helyx.Hook.Command.Answer do
     end
   end
 
-  # One incomplete UTF-8 sequence and nothing after it: the start of a
-  # character that the cut split. An incomplete sequence cannot be told
-  # apart from the start of another character, white space or not.
+  # Detect a trailing truncated UTF-8 lead sequence that could have been JS whitespace before the cap cut.
   defp split?(text),
     do: byte_size(text) < 4 and match?({:incomplete, "", _}, :unicode.characters_to_binary(text))
 
-  # The white space of `String.prototype.trim()`: ECMAScript's WhiteSpace
-  # and LineTerminator, the byte-order mark included, NUL not.
+  # ECMAScript `String.prototype.trim()` code points (includes BOM, excludes NUL).
   @js_space [?\t, ?\n, ?\v, ?\f, ?\r, ?\s, 0xA0, 0x1680] ++
               Enum.to_list(0x2000..0x200A) ++ [0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF]
 
   defp trim_leading(<<c::utf8, rest::binary>>) when c in @js_space, do: trim_leading(rest)
   defp trim_leading(text), do: text
 
-  # Text that is not valid UTF-8 does not decode, trimmed or not.
   defp trim_trailing(text) do
     if String.valid?(text),
       do:
@@ -171,8 +156,6 @@ defmodule Helyx.Hook.Command.Answer do
     end
   end
 
-  # `continue: false` stops the agent in the Claude Code format, ahead of a
-  # block: at `before_settle` that is the settle.
   defp shape(:before_settle, object) do
     with {:ok, _specific} <- specific(object),
          {:ok, continue?} <- continue(object),
@@ -185,8 +168,6 @@ defmodule Helyx.Hook.Command.Answer do
   defp settle(true, "block", reason), do: {:continue, reason || @no_text}
   defp settle(_continue?, _decision, _reason), do: :settle
 
-  # A deny in either field wins, with the reason of the first field that
-  # denies and has one; an allow takes the reason of its field.
   defp permission("deny", why, _old, _reason) when why != nil, do: {:deny, why}
   defp permission(_decision, _why, "block", reason), do: {:deny, reason || @no_reason}
   defp permission("deny", _why, _old, _reason), do: {:deny, @no_reason}
@@ -202,8 +183,6 @@ defmodule Helyx.Hook.Command.Answer do
     end
   end
 
-  # `continue: false` stops the agent in the Claude Code format; a hook of
-  # a call answers for that call only.
   defp no_stop(object) do
     case continue(object) do
       {:ok, true} -> :ok
@@ -231,7 +210,6 @@ defmodule Helyx.Hook.Command.Answer do
     end
   end
 
-  # An empty text counts as missing.
   defp text(map, key) do
     case map[key] do
       value when value in [nil, ""] -> {:ok, nil}

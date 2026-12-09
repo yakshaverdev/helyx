@@ -1,15 +1,5 @@
 defmodule Helyx.Tool.MCP.Server do
   @moduledoc false
-  # The server Task of one MCP server (`docs/features/mcp-client.md`,
-  # "Helyx.Tool.MCP"): it starts the server (`Helyx.Tool.MCP.Launch`), owns
-  # its port, and speaks JSON-RPC 2.0 lines on its stdio: the handshake,
-  # the paged `tools/list`, calls, the answers to the server's requests,
-  # and a listing again at each `list_changed`. It sends its source
-  # `{:handles, pid, handles}` after the start, `{:listed, pid, entries,
-  # notices}` for each listing, `{:failed, pid, text}` before it ends on a
-  # failure, and `{:restart, pid}` before it ends for a call that ended
-  # with no response (decision 14). Either end is of this Task only; the
-  # hands release its groups (decision 15).
 
   alias Helyx.HarnessIO.Stream
   alias Helyx.Tool.MCP.{Config, Launch, Listing, Result}
@@ -17,13 +7,8 @@ defmodule Helyx.Tool.MCP.Server do
   @protocol "2025-06-18"
   @versions ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
   @max_pages 16
-  # The least time from the start of one listing to the next.
   @list_gap_ms 1_000
 
-  # The phases of one server: the handshake (`:initializing`), the first
-  # listing inside the same start bound (`:listing`), then the calls and
-  # the later listings (`:serving`). One loop runs all three; the phase
-  # decides what an exit and the start timer mean.
   defstruct [
     :config,
     :source,
@@ -40,9 +25,6 @@ defmodule Helyx.Tool.MCP.Server do
     names: %{}
   ]
 
-  # The whole life of the server: start, handshake, listing, then serve.
-  # `opts`: `:wait_ms`, the bound of a start and of a listing; `:call_ms`,
-  # the time limit of a call, for its text; `:watchdog_exe`, for tests.
   def run(%Config{} = config, source, cwd, deadline, opts) do
     state = %__MODULE__{
       config: config,
@@ -62,8 +44,6 @@ defmodule Helyx.Tool.MCP.Server do
     end
   end
 
-  # The watchdog start waits until the same deadline, so a start that ends
-  # past it is the start bound, whichever read ended last.
   defp start_error(state, reason, deadline) do
     if now() >= deadline,
       do: "did not start in #{div(state.wait_ms, 1000)} s",
@@ -81,9 +61,6 @@ defmodule Helyx.Tool.MCP.Server do
     %{state | pending: Map.put(state.pending, id, :initialize)}
   end
 
-  # One loop for every phase. A message that a phase cannot get waits for no
-  # clause, as each loop of a phase did before; the start timer and the
-  # listing timer are the only bounds, and `@wait_ms` is their whole.
   defp serve(state) do
     receive do
       {port, {:data, data}} when port == state.port ->
@@ -129,8 +106,6 @@ defmodule Helyx.Tool.MCP.Server do
 
   defp list_timeout(state, _ref), do: serve(state)
 
-  # Lines
-
   defp data(state, data) do
     case Stream.next_line(state.stream, data) do
       {:error, :line_over_limit} ->
@@ -144,7 +119,6 @@ defmodule Helyx.Tool.MCP.Server do
     end
   end
 
-  # A line that is not a JSON object is skipped, as `Helyx.HarnessIO` does.
   defp line(text, state) do
     case Helyx.JSON.decode(text) do
       {:ok, %{} = message} -> message(message, state)
@@ -204,19 +178,12 @@ defmodule Helyx.Tool.MCP.Server do
 
   defp answer(:list, _id, {:error, text}, state), do: fail(state, "tools/list: " <> text)
 
-  # Listing
-
-  # The first listing: the start timer ends it, so it holds no timer of its
-  # own.
   defp list(state) do
     state = %{state | list: %{pages: 0, tools: []}, listed_at: now()}
     request_page(state, nil)
   end
 
-  # A change: a listing at once, or one queued after the running one, at
-  # least `@list_gap_ms` after the start of the last; more changes fold
-  # into the queued one.
-  # A change before the first listing starts is in that listing.
+  # Coalesce `list_changed` notifications and rate-limit relists to `@list_gap_ms`.
   defp changed(%{listed_at: nil} = state), do: state
 
   defp changed(%{list: nil, queued?: false} = state) do
@@ -274,11 +241,6 @@ defmodule Helyx.Tool.MCP.Server do
       else: state
   end
 
-  # Calls
-
-  # A call runs until the deadline of its call Task. The server Task
-  # monitors that Task: an abort that kills it ends the call as a time
-  # limit does.
   defp call(state, {pid, ref} = from, name, args, deadline) do
     case Map.fetch(state.names, name) do
       {:ok, mcp_name} ->
@@ -293,8 +255,7 @@ defmodule Helyx.Tool.MCP.Server do
     end
   end
 
-  # The answers already in the mailbox go first: a call that the server
-  # answered by its deadline is not cancelled.
+  # Drain queued port data first so a reply that beat the deadline isn't timed out.
   defp call_timeout(state, id) do
     state = drain(state)
 
@@ -330,8 +291,7 @@ defmodule Helyx.Tool.MCP.Server do
     end
   end
 
-  # The server exited. With a call whose Task is gone, an abort's release
-  # stopped it: that call ended with no response, as at a time limit.
+  # If a pending call's Task already died, treat the exit as a restart triggered by abort release.
   @spec exited(%__MODULE__{}) :: no_return()
   defp exited(state) do
     gone =
@@ -345,11 +305,7 @@ defmodule Helyx.Tool.MCP.Server do
     end
   end
 
-  # A call ended with no response (decision 14): MCP gives no confirmation
-  # that a cancelled request stopped, so the server stops, and the source
-  # starts a new one after the hands released this Task's groups. The
-  # source learns it first: the write of the cancel can end this Task with
-  # the port's `:epipe`.
+  # Notify `source` before writing cancel, since writing to a dying port can exit this Task via `:epipe`.
   defp restart(state, id) do
     for {_id, {:call, {pid, ref}, _timer, _monitor}} <- state.pending,
         do:
@@ -370,8 +326,6 @@ defmodule Helyx.Tool.MCP.Server do
     exit(:normal)
   end
 
-  # Output
-
   defp request(state, method, params) do
     id = state.next_id
     send_json(state, %{jsonrpc: "2.0", id: id, method: method, params: params})
@@ -380,13 +334,10 @@ defmodule Helyx.Tool.MCP.Server do
 
   defp notify(state, method), do: send_json(state, %{jsonrpc: "2.0", method: method})
 
-  # JSON escapes every control character, so no line holds a raw NUL,
-  # which would end the server's input (`Helyx.Watchdog`).
+  # JSON escapes control chars, so encoded lines never contain raw NUL (the watchdog EOF sentinel).
   defp send_json(state, message),
     do: Helyx.Watchdog.write(state.port, [JSON.encode!(message), "\n"])
 
-  # The open calls get an error result; the source learns the failure, and
-  # the Task ends.
   defp fail(state, text) do
     for {_id, {:call, {pid, ref}, _timer, _monitor}} <- state.pending,
         do: send(pid, {ref, {:error, "the MCP server ended during the call: " <> text}})

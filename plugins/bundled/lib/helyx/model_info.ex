@@ -1,12 +1,6 @@
 defmodule Helyx.ModelInfo do
   @moduledoc false
-  # The context window and the prices of a model, by steps 2 to 4 of the
-  # source rule: config, the catalog (`Helyx.ModelInfo.Catalog`), nothing.
-  # The serving side (step 1) wins in the provider. Each value comes whole
-  # from the first source that has it. The providers share it; it is not a
-  # plugin (ADR 0005). Config is a boundary: `lookup/4` checks the entry of
-  # the ref in use and names the first bad key. A price is USD per million
-  # tokens (docs/features/usage-and-limits.md, "`Helyx.ModelInfo`").
+  # Resolves model context window and USD-per-1M-token pricing from config, falling back to `Catalog`.
 
   import Helyx.Usage, only: [wire_cost?: 1, wire_window?: 1]
 
@@ -45,8 +39,6 @@ defmodule Helyx.ModelInfo do
   end
 
   @doc false
-  # The usage of one model call, priced: the cost from `prices`, and the
-  # window from `info` when the serving side gave none.
   @spec price(Helyx.Usage.t(), t()) :: Helyx.Usage.t()
   def price(usage, info) do
     {cost, kind} = cost(usage, info.prices) || {nil, nil}
@@ -60,9 +52,6 @@ defmodule Helyx.ModelInfo do
   end
 
   @doc false
-  # The list cost of one model call, or nil when a count above 0 has no
-  # price. The tier with the largest size under the prompt of the call
-  # gives the whole price set.
   @spec cost(Helyx.Usage.t(), prices() | nil) :: {float(), :list} | nil
   def cost(_counts, nil), do: nil
 
@@ -83,8 +72,6 @@ defmodule Helyx.ModelInfo do
     sum && {sum, :list}
   end
 
-  # Config
-
   defp entry(config, ref) when is_map(config) do
     case Map.fetch(config, ref) do
       :error -> {:ok, []}
@@ -99,13 +86,9 @@ defmodule Helyx.ModelInfo do
   defp entry_key(_key, _value), do: :error
 
   @doc false
-  # The check of a config price set, which the catalog shares: the price
-  # set as a map, or an error.
   @spec check_prices(term()) :: {:ok, prices()} | {:error, term()}
   def check_prices(prices), do: price_set(prices, true)
 
-  # A price set: `input` and `output`, and the optional cache prices; the
-  # top set also has `tiers`. A tier's set is whole.
   defp price_set(prices, tiers?) do
     with {:ok, keys} <- check(prices, [], &price_key(&1, &2, tiers?)),
          :ok <- need(keys, :input),
@@ -120,7 +103,6 @@ defmodule Helyx.ModelInfo do
   defp price_key(:tiers, tiers, true), do: tiers(tiers)
   defp price_key(_key, _value, _tiers?), do: :error
 
-  # A tier is `{size, prices}`, with the size from 1 to 10^9 tokens.
   defp tiers(tiers) when is_list(tiers) and length(tiers) <= @max_tiers do
     sets =
       for {size, prices} <- tiers,
@@ -134,9 +116,6 @@ defmodule Helyx.ModelInfo do
   defp tiers(_tiers), do: :error
 
   @doc false
-  # A keyword list whose every value passes `fun`, else the path of the
-  # first bad key: `[:models, ref, key, ...]`. The catalog checks its
-  # config with it.
   @spec check(term(), [term()], (atom(), term() -> {:ok, term()} | :error | {:error, term()})) ::
           {:ok, keyword()} | {:error, {:bad_config, [term()]}}
   def check(list, path, fun) do

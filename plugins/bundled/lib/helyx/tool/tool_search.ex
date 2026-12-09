@@ -19,13 +19,9 @@ defmodule Helyx.Tool.ToolSearch do
   @max_query_bytes 1_024
   @max_limit 10
   @default_limit 5
-  # The bytes of a description in the answer.
   @max_description_bytes 1_024
-  # The bytes of a failure text, so the answer stays below the result cut.
   @max_failure_bytes 512
-  # The wait of a search with no match, from its first look.
   @wait_ms 30_000
-  # The common BM25 parameters: term frequency saturation and length norm.
   @k1 1.2
   @b 0.75
 
@@ -75,8 +71,6 @@ defmodule Helyx.Tool.ToolSearch do
     look(Helyx.Tool.deferred(nil, 0), parse(query, limit), deadline, %{})
   end
 
-  # Ranks the entries of `view`. `known` holds the counts of the last look,
-  # so a look after a change reads only the entries that are new.
   defp look(view, query, deadline, known) do
     counts = counts(view.entries, query.terms, known)
 
@@ -86,8 +80,6 @@ defmodule Helyx.Tool.ToolSearch do
     end
   end
 
-  # No match: while a group is starting or a source is pending, waits for
-  # the next change within the deadline and looks again.
   defp wait(view, query, deadline, counts) do
     time_left = deadline - System.monotonic_time(:millisecond)
 
@@ -96,8 +88,6 @@ defmodule Helyx.Tool.ToolSearch do
         %{version: version} = next when version != view.version ->
           look(next, query, deadline, counts)
 
-        # The same version: the wait ended, or 32 callers wait and the
-        # session answered at once. Either way the matches stay none.
         same ->
           no_match(same)
       end
@@ -111,10 +101,7 @@ defmodule Helyx.Tool.ToolSearch do
 
   defp no_match(view), do: {:ok, lines(["No tool matches the query." | state_lines(view)])}
 
-  # A match is loaded when one view after the activation holds it in its
-  # entries and in its activated list: the list keeps the names of a group
-  # that emptied, and a put after the activation can drop a name by the
-  # cap, so the list that `activate/1` returns does not show it.
+  # Re-read `deferred` after activation so tools dropped by the cap or emptied groups are reported accurately.
   defp load(matches) do
     Helyx.Tool.activate(Enum.map(matches, & &1.name))
     view = Helyx.Tool.deferred(nil, 0)
@@ -151,7 +138,6 @@ defmodule Helyx.Tool.ToolSearch do
       )
   end
 
-  # The labels of pending sources are `inspect/1` output, on one line.
   defp pending_line(view), do: joined("Tool sources still starting: ", view.pending)
 
   defp joined(_head, []), do: []
@@ -175,25 +161,18 @@ defmodule Helyx.Tool.ToolSearch do
 
   defp one_line(text), do: text |> flat() |> Helyx.Text.cap(@max_description_bytes, :head)
 
-  # A text of a source on one line of the answer: each run of line breaks,
-  # of any kind that Unicode names, becomes a space.
   defp flat(text), do: String.replace(text, ~r/\R+/u, " ")
 
   @doc false
-  # The entries that match `query`, best first, at most `limit` (`best/2`).
   @spec rank([map()], String.t(), pos_integer()) :: [map()]
   def rank(entries, query, limit) do
     query = parse(query, limit)
     entries |> counts(query.terms, %{}) |> best(query)
   end
 
-  # A query: its words split at whitespace, each of which can name an entry;
-  # its terms for BM25; and the limit.
   defp parse(query, limit),
     do: %{names: Enum.uniq(String.split(query)), terms: MapSet.new(words(query)), limit: limit}
 
-  # By entry, the count of each query term that the entry holds and the
-  # count of its words; an entry that `known` holds keeps its counts.
   defp counts(entries, terms, known) do
     Map.new(entries, fn entry ->
       {entry, Map.get_lazy(known, entry, fn -> count(entry, terms) end)}
@@ -205,9 +184,6 @@ defmodule Helyx.Tool.ToolSearch do
     {words |> Enum.filter(&MapSet.member?(terms, &1)) |> Enum.frequencies(), length(words)}
   end
 
-  # Each entry whose name is a word of the query, in the order of the query;
-  # then each other entry with a positive BM25 score, highest first, then by
-  # name; at most the limit.
   defp best(counts, query) do
     by_name = Map.new(counts, fn {entry, _counts} -> {entry.name, entry} end)
     exact = for name <- query.names, is_map_key(by_name, name), do: by_name[name]
@@ -223,13 +199,9 @@ defmodule Helyx.Tool.ToolSearch do
     Enum.take(exact ++ ranked, query.limit)
   end
 
-  # The BM25 score of each entry that holds a query term, over all the
-  # entries. Each term that an entry holds adds a positive score, so these
-  # are the entries with a positive score.
   defp scores(counts) do
     total = map_size(counts)
     lengths = Enum.sum_by(counts, fn {_entry, {_freq, length}} -> length end)
-    # Each count at least 1, so the mean length divides by no zero.
     average = max(lengths, 1) / max(total, 1)
 
     with_term =
@@ -250,16 +222,12 @@ defmodule Helyx.Tool.ToolSearch do
     end
   end
 
-  # The words of a text: runs of letters and digits, split where a lower
-  # case letter meets an upper case one, in lower case.
   defp words(text) do
     text
     |> String.split(~r/[^\p{L}\p{N}]+|(?<=\p{Ll})(?=\p{Lu})/u, trim: true)
     |> Enum.map(&String.downcase/1)
   end
 
-  # The words of the property names and the descriptions of a JSON schema,
-  # at any depth.
   defp schema_words(%{} = schema) do
     Enum.flat_map(schema, fn
       {"properties", %{} = properties} ->

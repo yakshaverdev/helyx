@@ -1,30 +1,18 @@
 defmodule Helyx.Tool.WebFetch.Text do
   @moduledoc false
-  # The text of an HTML page, for `Helyx.Tool.WebFetch`
-  # (`docs/features/web-fetch.md`). A scanner, not a parser: it keeps the
-  # text and the link targets, turns a block tag and `br` into a new line,
-  # and drops the elements that hold no text for the model. It builds no
-  # tree, so a tag that never closes costs one step and no memory. The
-  # result is never longer than the page that it reads.
+  # Single-pass HTML-to-text scanner for `Helyx.Tool.WebFetch`.
 
-  # The elements that are dropped with their content. A skip ends at the
-  # first close tag of the same name, so a `script` that holds `</div>`
-  # holds it to its own end.
-  # `head` is not one of them: a page may leave out its close tag, and the
-  # skip would then take the whole body. Its `title` is a line of the text.
+  # Exclude `head` because omitting `</head>` is common and would swallow the body.
   @skip ~w(noscript script style svg)
 
   @closing for name <- @skip,
                into: %{},
                do: {name, Regex.compile!("</\\s*" <> name <> "\\b", "i")}
 
-  # The elements that start a new line: a block, and `br`.
   @block ~w(address article aside blockquote br dd details div dl dt fieldset
             figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol
             p pre section summary table tbody td tfoot th thead title tr ul)
 
-  # The entities that a page writes for a character, and the numeric form
-  # `&#39;` or `&#x27;`. Another entity is kept as the text it is.
   @named %{
     "amp" => "&",
     "apos" => "'",
@@ -34,8 +22,6 @@ defmodule Helyx.Tool.WebFetch.Text do
     "quot" => "\""
   }
 
-  # The most bytes between the `&` and the `;` that an entity may hold:
-  # `&#x10FFFF;` has 8, and a leading zero takes one more.
   @entity_bytes 10
 
   @spaces ~r/[ \t\r\f\v]+/
@@ -46,9 +32,6 @@ defmodule Helyx.Tool.WebFetch.Text do
     html |> scan([], nil) |> Enum.reverse() |> IO.iodata_to_binary() |> tidy()
   end
 
-  # `out` holds the tokens, newest first; `link` is nil, or the `href` of the
-  # open anchor and whether it has text. Every step reads the head of the
-  # rest, so the scan is one loop whatever the page holds.
   defp scan(<<>>, out, _link), do: out
 
   defp scan(<<"<!--", rest::binary>>, out, link), do: scan(comment(rest), out, link)
@@ -88,8 +71,6 @@ defmodule Helyx.Tool.WebFetch.Text do
     end
   end
 
-  # An anchor with no target keeps the text as it is, and the one around it,
-  # if any.
   defp anchor(nil, link), do: link
   defp anchor(href, _link), do: %{href: href, text: false}
 
@@ -132,8 +113,6 @@ defmodule Helyx.Tool.WebFetch.Text do
     end
   end
 
-  # The tag name ends at a space, a `/`, a `>`, or the end. It is lowercased
-  # so that `<P>` and `</p>` are one element.
   defp name(rest), do: name(rest, [])
 
   defp name(<<c, rest::binary>>, acc)
@@ -142,7 +121,6 @@ defmodule Helyx.Tool.WebFetch.Text do
 
   defp name(rest, acc), do: {String.downcase(IO.iodata_to_binary(acc)), rest}
 
-  # The attributes of a start tag, read only for the `href` of an anchor.
   defp attributes(<<>>, href), do: {href, <<>>}
   defp attributes(<<">", rest::binary>>, href), do: {href, rest}
   defp attributes(<<"/", ">", rest::binary>>, href), do: {href, rest}
@@ -229,8 +207,6 @@ defmodule Helyx.Tool.WebFetch.Text do
   defp char("#" <> decimal), do: code(decimal, 10)
   defp char(name), do: Map.get(@named, name)
 
-  # A code point of a surrogate pair or above the last character is not a
-  # character, so the entity stays as text.
   defp code(digits, base) do
     case Integer.parse(digits, base) do
       {code, ""} when code > 0 and code <= 0x10FFFF and code not in 0xD800..0xDFFF ->
@@ -241,9 +217,6 @@ defmodule Helyx.Tool.WebFetch.Text do
     end
   end
 
-  # One line per line: spaces inside it are one space, and its ends are
-  # trimmed. A run of blank lines becomes one, and the text has none at
-  # its ends.
   defp tidy(text) do
     text
     |> String.split("\n")

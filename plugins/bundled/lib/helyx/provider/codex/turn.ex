@@ -8,7 +8,6 @@ defmodule Helyx.Provider.Codex.Turn do
   alias Helyx.Provider.Codex.{Items, Program, Replay, State}
 
   def opened(%State{phase: {:compacting, _id, from}, fresh?: true} = state) do
-    # An interrupt of the compaction waits for its turn, and none comes.
     state = interrupted(push(reply(state, from, :ok), [HarnessIO.no_history(Codex.id())]))
     %{state | phase: :idle}
   end
@@ -22,8 +21,6 @@ defmodule Helyx.Provider.Codex.Turn do
   def opened(%State{phase: {:opening, id, from, prompt, _history}} = state),
     do: start_turn(state, id, from, prompt)
 
-  # The program's turn id comes with the answer, before `turn/started`
-  # (research note); a pending interrupt goes out then.
   def answer("turn/start", %{"result" => %{"turn" => %{"id" => turn}}}, state) do
     phase = {:running, State.turn_id(state), turn, :model}
     send_interrupt(reply(%{state | phase: phase}, State.from(state), :ok))
@@ -50,13 +47,9 @@ defmodule Helyx.Provider.Codex.Turn do
       ),
       do: reply(%{state | interrupt: nil}, from, {:error, failure("turn/interrupt", response)})
 
-  # The turn's end, not this answer, ends an interrupt. An error after the
-  # turn's end, such as `no active turn to interrupt` (research note),
-  # belongs to no interrupt, also when a later turn's interrupt is sent.
+  # `turn/completed` finishes the interrupt; ignore late or success responses to `turn/interrupt`.
   def answer("turn/interrupt", _response, state), do: state
 
-  # An error answer to `turn/start` or `thread/inject_items` fails the turn,
-  # and the provider process stops.
   def answer(method, response, state),
     do: reply(State.clear_from(state), State.from(state), {:error, failure(method, response)})
 
@@ -65,7 +58,6 @@ defmodule Helyx.Provider.Codex.Turn do
     ProviderError.reason(Codex.id(), method, text, {:codex, method, ""})
   end
 
-  # A pending interrupt goes out when the turn id is known.
   def send_interrupt(
         %State{interrupt: {:pending, from}, phase: {:running, _id, turn, _mode}} = state
       ) do
@@ -82,8 +74,6 @@ defmodule Helyx.Provider.Codex.Turn do
 
   def send_interrupt(state), do: state
 
-  # The interrupt ends with the turn. A later answer to a sent request is
-  # not due, and is dropped.
   def interrupted(%State{interrupt: {:pending, from}} = state),
     do: reply(%{state | interrupt: nil}, from, :ok)
 

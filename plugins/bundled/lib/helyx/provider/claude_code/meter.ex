@@ -1,9 +1,6 @@
 defmodule Helyx.Provider.ClaudeCode.Meter do
   @moduledoc false
-  # The usage of one `claude` program since the `result` of its last
-  # `done` (`docs/features/usage-and-limits.md`, "Per provider"). `mark` is
-  # the `total_cost_usd` at the last `done`, and `known?` is false after a
-  # part whose cost is not known.
+  # Tracks per-turn usage deltas from `claude`'s cumulative `total_cost_usd`.
 
   import Helyx.Usage, only: [wire_tokens?: 1, wire_cost?: 1, wire_window?: 1]
 
@@ -18,14 +15,9 @@ defmodule Helyx.Provider.ClaudeCode.Meter do
             context: nil,
             model: nil
 
-  # The meter of a new program. A resumed program reports the totals of
-  # its harness session: the mark is the sum of the costs that the session
-  # stored for it, nil when one is not known.
   def start(nil, window), do: %__MODULE__{config_window: window}
   def start(%Helyx.Usage{cost: cost}, window), do: %__MODULE__{mark: cost, config_window: window}
 
-  # The context of the next call: the four counts of the line's usage. A
-  # bad usage or model keeps the ones before.
   def assistant(meter, message) do
     context =
       case counts(message["usage"]) do
@@ -33,21 +25,18 @@ defmodule Helyx.Provider.ClaudeCode.Meter do
         :error -> meter.context
       end
 
-    # A copy: the decoded line can hold the whole line as one binary.
+    # Copy so the stored model string does not retain the full decoded JSON line binary.
     model = if is_binary(message["model"]), do: :binary.copy(message["model"]), else: meter.model
     %{meter | context: context, model: model}
   end
 
-  # An `assistant` line of the main loop, also of no Helyx turn: its calls
-  # are in the totals.
   def line(meter, %{"type" => "assistant", "message" => %{"content" => blocks} = message})
       when is_list(blocks),
       do: assistant(meter, message)
 
   def line(meter, _object), do: meter
 
-  # A call cut while it streamed is in no total (research note,
-  # 2026-10-13), so its result sets the flag.
+  # Calls aborted mid-stream are omitted from `total_cost_usd`, so mark cost unknown.
   def result(meter, result) do
     cut? = result["terminal_reason"] == "aborted_streaming"
 
@@ -63,8 +52,6 @@ defmodule Helyx.Provider.ClaudeCode.Meter do
     end
   end
 
-  # The usage of a `done` at the last `result`, and a new sum. The cost is
-  # the total of the process now minus the total at the last `done`.
   def done(meter) do
     %{sum: sum, mark: mark, total: total} = meter
     cost = if meter.known? && mark && total && total >= mark, do: total - mark
@@ -87,10 +74,6 @@ defmodule Helyx.Provider.ClaudeCode.Meter do
 
   defp counts(_usage), do: :error
 
-  # The window of the entry of the model: the only key, or the key of the
-  # last `assistant` line's model. The cost is a list price only when the
-  # `costBasis` of every entry is "list". A replayed line's result has an
-  # empty map: no model call, so no entry to price.
   defp model_usage(%{} = entries, model) do
     values = Map.values(entries)
     entry = if map_size(entries) == 1, do: hd(values), else: entries[model]

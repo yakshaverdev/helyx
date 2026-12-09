@@ -1,17 +1,11 @@
 defmodule Helyx.Coordinator do
   @moduledoc false
-  # What the coordinator tools share (`docs/features/coordinator.md`), a
-  # helper of `plugins/bundled` (ADR 0005).
 
   alias Helyx.Session
 
-  # The bound of an id that the model gives, the frame rule of an id on the
-  # wire; a session id has 12 characters.
   @max_id_bytes 64
   @mode_keys [:model, :model_context, :tools]
 
-  # The context of the call, its Hub, and the user of its session
-  # (`Helyx.Hub.actor/2`, decision 3).
   def setup do
     context = Helyx.Tool.context()
 
@@ -21,8 +15,6 @@ defmodule Helyx.Coordinator do
     end
   end
 
-  # The Hub of a Core: the application env `:coordinator_hubs` of
-  # `helyx_plugins`, a map of a Core name to its Hub (decision 1).
   def hub(core) do
     case Application.get_env(:helyx_plugins, :coordinator_hubs, %{}) do
       %{^core => hub} when is_atom(hub) or is_pid(hub) -> {:ok, hub}
@@ -44,9 +36,6 @@ defmodule Helyx.Coordinator do
     end
   end
 
-  # The options of a mode: the application env `:coordinator_modes`, a map
-  # of a mode name to a keyword list of `:model`, `:model_context`, and
-  # `:tools` (decision 2). Core checks the values at the start.
   def mode(name) do
     modes = Application.get_env(:helyx_plugins, :coordinator_modes, %{})
 
@@ -62,8 +51,6 @@ defmodule Helyx.Coordinator do
     end
   end
 
-  # The names of the modes, sorted, for the error text and the system
-  # prompt; none when the env is not a map.
   def mode_names do
     case Application.get_env(:helyx_plugins, :coordinator_modes, %{}) do
       %{} = modes -> modes |> Map.keys() |> Enum.filter(&is_binary/1) |> Enum.sort()
@@ -79,14 +66,10 @@ defmodule Helyx.Coordinator do
   defp text_or_nil?(value), do: is_nil(value) or is_binary(value)
   defp tools?(tools), do: is_nil(tools) or (is_list(tools) and Enum.all?(tools, &is_binary/1))
 
-  # A session id that the model gives: a string of 1 to 64 bytes.
   def id?(id), do: is_binary(id) and byte_size(id) in 1..@max_id_bytes
 
   def session(env, id), do: %Session{id: id, core: env.core}
 
-  # The origin of a text that a tool sends: a product origin whose id the
-  # coordinator session and the call id derive, unique per call
-  # (`docs/features/message-identity.md`).
   def origin(env),
     do: [
       origin: %{
@@ -95,7 +78,6 @@ defmodule Helyx.Coordinator do
       }
     ]
 
-  # The text of an error for the model.
   def text(:too_many_sessions),
     do: "you run as many sessions as you may; wait for one to end or stop one"
 
@@ -123,8 +105,6 @@ defmodule Helyx.Coordinator do
   def text(:bad_params), do: "a value is out of its range"
   def text(reason), do: Helyx.Reason.text(reason)
 
-  # The lines of `items`, under a budget below the result bound
-  # (`Helyx.Message.max_result_bytes/0`), and a last line that counts the rest.
   @budget_bytes Helyx.Message.max_result_bytes() - 5_536
   def lines(items, line_fun, more_text) do
     {shown, _bytes} =
@@ -145,7 +125,6 @@ defmodule Helyx.Coordinator do
     end
   end
 
-  # `text` cut to `bytes`, quoted, and its full size when cut.
   def excerpt(text, bytes) do
     cut = Helyx.Text.cap(text, bytes, :head)
     note = if cut == text, do: "", else: " (cut, #{byte_size(text)} bytes)"

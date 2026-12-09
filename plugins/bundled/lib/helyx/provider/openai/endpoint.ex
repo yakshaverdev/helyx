@@ -1,8 +1,5 @@
 defmodule Helyx.Provider.OpenAI.Endpoint do
   @moduledoc false
-  # The constants of one endpoint of `Helyx.Provider.OpenAI`, checked when
-  # the endpoint module compiles. The options and their bounds:
-  # `docs/features/openai-compatible.md`.
 
   @enforce_keys [:id, :base_url]
   defstruct [
@@ -26,12 +23,9 @@ defmodule Helyx.Provider.OpenAI.Endpoint do
   @max_headers 16
   @max_name_bytes 256
   @max_value_bytes 4_096
-  # The engine sets these; an endpoint cannot replace them.
   @reserved ~w(authorization user-agent)
 
   @doc false
-  # The endpoint of the `use` options; a bad option raises with its name,
-  # so the compile of the endpoint module fails.
   @spec new!(keyword()) :: t()
   def new!(opts) do
     unless Keyword.keyword?(opts),
@@ -77,8 +71,7 @@ defmodule Helyx.Provider.OpenAI.Endpoint do
 
   defp value?(_value), do: false
 
-  # A valid UTF-8 string first: `URI.new/1` raises on other binaries. The
-  # engine appends the path, so a query or a fragment would end before it.
+  # Check `String.valid?/1` before `URI.new/1` (which raises on invalid UTF-8); forbid query/fragment since paths append.
   defp http?(url) do
     is_binary(url) and String.valid?(url) and
       match?(

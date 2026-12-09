@@ -1,24 +1,9 @@
 defmodule Helyx.Provider.OpenAI.Events do
-  # The SSE parser of `Helyx.Provider.OpenAI`: body chunks in, provider
-  # stream events out.
   @moduledoc false
 
-  # No gateway sends an SSE line near 1 MiB; a line past this is a broken or
-  # hostile peer, and the buffer must not grow without bound.
   @max_line_bytes 1_048_576
-
-  # The bytes the tool calls of one response hold: arguments, ids, and
-  # names. Room for a Write of a large file; past this the model is looping
-  # or the peer is hostile. The source is the bounds table of
-  # docs/features/coding-agent.md.
   @max_tool_call_bytes 10_485_760
-  # An index is a map key. The range bounds the number of calls, which the
-  # byte count does not see, and keeps a bignum out of the keys.
   @max_call_index 10_000
-
-  # `buffer` holds a partial SSE line across chunks, and `calls` assembles
-  # tool calls by index with `tool_bytes` their size. A stream with no usage
-  # chunk gives the unknown usage.
   @acc %{buffer: "", calls: %{}, tool_bytes: 0, finish: nil, usage: %Helyx.Usage{}}
 
   import Helyx.Usage, only: [wire_tokens?: 1]
@@ -31,23 +16,17 @@ defmodule Helyx.Provider.OpenAI.Events do
     Stream.transform(chunks, Map.put(@acc, :info, info), &handle/2)
   end
 
-  # A bad chunk ended the stream; drop the rest and cancel the request.
   defp handle(_chunk, :halted), do: {:halt, :halted}
 
   defp handle({:error, reason}, acc), do: {[{:error, reason}], acc}
 
-  # buffer <> chunk re-copies the carried partial line per chunk; the line
-  # cap bounds each copy.
   defp handle(chunk, acc) when is_binary(chunk) do
     {lines, buffer} = split_lines(acc.buffer <> chunk)
 
     Enum.flat_map_reduce(lines, %{acc | buffer: buffer}, &line/2)
   end
 
-  # Complete lines and the trailing partial one. SSE delimits with \n or
-  # \r\n. A partial past the limit is promoted to a complete line so the one
-  # guard in `line/2` errors now, before any terminator, and the buffer never
-  # grows past the limit by more than one chunk.
+  # Promote an oversized partial line immediately so `line/2` halts without buffering unbounded chunks.
   defp split_lines(data) do
     {partial, complete} = data |> :binary.split(["\r\n", "\n"], [:global]) |> List.pop_at(-1)
 
@@ -67,20 +46,14 @@ defmodule Helyx.Provider.OpenAI.Events do
   defp data("[DONE]", acc), do: flush(acc)
   defp data("", acc), do: {[], acc}
 
-  # A chunk that does not parse or has the wrong shape ends the stream with
-  # one error event; nothing after it is processed, so no `done` follows.
   defp data(payload, acc) do
     case Helyx.JSON.decode(payload) do
-      # A gateway reports a mid-stream failure as an error object in the data.
       {:ok, %{"error" => error}} when error != nil -> {[{:error, {:api_error, error}}], acc}
       {:ok, chunk} -> chunk |> fields(acc.info) |> chunk_events(payload, acc)
       {:error, _} -> {[{:error, {:bad_chunk, payload}}], :halted}
     end
   end
 
-  # The one shape check, of the documented chunk (OpenAI chat completions
-  # streaming). Each field can be missing or null, except the index. Core
-  # checks the text and thinking deltas.
   defp fields(%{} = chunk, info) do
     with {:ok, choice} <- first_choice(chunk["choices"]),
          %{} = delta <- field(choice, "delta", %{}),
@@ -107,11 +80,6 @@ defmodule Helyx.Provider.OpenAI.Events do
 
   defp call?(_call), do: false
 
-  # The usage of one model call (`docs/features/usage-and-limits.md`, "Per
-  # provider"). The prompt count includes the cached tokens, so a cached
-  # count above it is outside the wire bound. A missing or null
-  # `prompt_tokens` or `completion_tokens` counts 0, and the call has no
-  # cost: a count is not known.
   defp usage(nil, _info), do: {:ok, nil}
 
   defp usage(%{} = usage, info) do
@@ -141,11 +109,8 @@ defmodule Helyx.Provider.OpenAI.Events do
 
   defp usage(_usage, _info), do: :error
 
-  # A missing or null field passes this.
   defp string?(value), do: value == nil or is_binary(value)
 
-  # A missing or null field takes the default; `false` is a value and fails
-  # the shape check.
   defp field(map, key, default) do
     case map[key] do
       nil -> default
@@ -155,8 +120,7 @@ defmodule Helyx.Provider.OpenAI.Events do
 
   defp chunk_events({:ok, choice, delta, calls, usage}, _payload, acc) do
     acc = Enum.reduce(calls, acc, &put_call/2)
-    # Normalizing here, not at flush, releases the decoded chunk: a raw
-    # `finish_reason` is a sub-binary that pins its whole parent.
+    # Normalize immediately so the raw `finish_reason` sub-binary does not pin the decoded chunk.
     finish = choice["finish_reason"]
 
     acc = %{
@@ -172,8 +136,6 @@ defmodule Helyx.Provider.OpenAI.Events do
 
   defp chunk_events(_bad, payload, _acc), do: {[{:error, {:bad_chunk, payload}}], :halted}
 
-  # Thinking arrives as `reasoning_content`, text as `content`. Empty and
-  # missing ones emit nothing.
   defp delta_events(delta) do
     for {kind, text} <- [
           thinking_delta: delta["reasoning_content"],
@@ -183,14 +145,10 @@ defmodule Helyx.Provider.OpenAI.Events do
         do: {kind, text}
   end
 
-  # The first delta of a call carries its id and name; later ones append
-  # argument fragments to the call of their index.
   defp put_call(delta, acc) do
     function = field(delta, "function", %{})
     call = Map.get(acc.calls, delta["index"], %{id: "", name: "", arguments: ""})
 
-    # The copies release the decoded chunk, which a sub-binary would pin;
-    # the append copies the fragment.
     new = %{
       id: keep_first(call.id, delta["id"]),
       name: keep_first(call.name, function["name"]),
@@ -204,14 +162,13 @@ defmodule Helyx.Provider.OpenAI.Events do
     }
   end
 
+  # Copy first values so sub-binaries don't pin the parent decoded chunk.
   defp keep_first("", value) when is_binary(value), do: :binary.copy(value)
   defp keep_first(kept, _value), do: kept
 
   defp call_bytes(call), do: byte_size(call.id) + byte_size(call.name) + byte_size(call.arguments)
 
-  # Emits the assembled tool calls and the terminal `done` at `[DONE]`. A
-  # stream that dropped before `[DONE]` emits nothing here, so the session
-  # fails the turn with `:stream_ended` and keeps no partial message.
+  # Emit assembled tool calls and `:done` only on `[DONE]`; premature EOF surfaces as `:stream_ended`.
   defp flush(%{finish: nil} = acc), do: {[], acc}
 
   defp flush(acc) do
@@ -228,8 +185,7 @@ defmodule Helyx.Provider.OpenAI.Events do
     end
   end
 
-  # Arguments that are not a JSON object go on as their raw text. Core
-  # fails the turn at the call and drops the text (`Helyx.Provider`).
+  # Pass non-object JSON through as raw text so Core rejects the invalid tool call.
   defp decode_arguments(call, json) do
     case Helyx.JSON.decode(json) do
       {:ok, arguments} when is_map(arguments) -> {:tool_call, %{call | arguments: arguments}}
@@ -237,7 +193,6 @@ defmodule Helyx.Provider.OpenAI.Events do
     end
   end
 
-  # The wire values: docs/research/stop-reasons.md.
   defp stop_reason("tool_calls"), do: :tool_use
   defp stop_reason("length"), do: :max_tokens
   defp stop_reason("content_filter"), do: :refused

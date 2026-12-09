@@ -280,8 +280,7 @@ defmodule Helyx.Ledger.Report do
   defp iso(nil), do: nil
   defp iso(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
 
-  # A file cannot write escape codes or invalid bytes to the terminal. The
-  # JSON form gets the same replacement, so its encode never fails.
+  # Strip invalid UTF-8 and control bytes so stored data cannot emit terminal escape codes or break JSON.
   defp clean(text) when is_binary(text) do
     text
     |> String.replace_invalid("?")

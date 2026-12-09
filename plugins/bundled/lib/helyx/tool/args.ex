@@ -1,23 +1,11 @@
 defmodule Helyx.Tool.Args do
   @moduledoc false
-  # The check of a tool's arguments at its entry, from the JSON schema that
-  # the tool declares in `parameters/0`. `check/2` answers `{:ok, args}`
-  # with the defaults filled in, or `{:error, text}` for the first argument
-  # that does not fit.
-  #
-  # A property whose value is `null` is the same as an absent one, so its
-  # default applies; a required property that is `null` is an error.
-  # `minLength` and `maxLength` count bytes, as the tool
-  # descriptions state, not the code points of JSON Schema. Another keyword
-  # raises, so a new tool cannot use a keyword that nothing checks.
-  # `additionalProperties: false` refuses a key that `properties` does not
-  # name, with `"<key> is not an argument"`.
+  # Validates tool args against `parameters/0` JSON schema (`minLength`/`maxLength` count bytes; `null` acts as absent).
 
   @keywords ~w(type properties required additionalProperties enum minimum maximum
                minLength maxLength items minItems maxItems default description)
   @types ~w(object array string integer number boolean)
 
-  # Each keyword that states a rule, and the types that it fits.
   @constrained %{
     "properties" => ~w(object),
     "required" => ~w(object),
@@ -38,10 +26,7 @@ defmodule Helyx.Tool.Args do
     value(schema, args, nil)
   end
 
-  # The whole schema is read before any value is: a keyword that this module
-  # does not know, a type that it does not know, and a rule on a type that
-  # it does not fit raise at the first call, even on a property that this
-  # call leaves out. An unchecked keyword would pass in silence.
+  # Validate the entire schema up front so unsupported keywords raise immediately rather than silently passing.
   defp validate(schema, path) do
     keywords(schema, path)
 
@@ -139,7 +124,6 @@ defmodule Helyx.Tool.Args do
     end
   end
 
-  # Which bound `n` breaks: `:both` names the two bounds of a schema that has both.
   defp side(nil, nil, _n), do: :ok
   defp side(min, nil, n), do: if(n < min, do: :min, else: :ok)
   defp side(nil, max, n), do: if(n > max, do: :max, else: :ok)
@@ -184,8 +168,6 @@ defmodule Helyx.Tool.Args do
     end)
   end
 
-  # A key that the schema does not name is an error only when the schema
-  # says so, so a tool that keeps its unknown keys does not change.
   defp extra(%{"additionalProperties" => false}, value, properties, path) do
     case Enum.find(Enum.sort(Map.keys(value)), &(not Map.has_key?(properties, &1))) do
       nil -> :ok

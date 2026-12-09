@@ -1,10 +1,5 @@
 defmodule Helyx.Tool.MCP.Config do
   @moduledoc false
-  # The MCP config of `Helyx.Tool.MCP`: the read of the user file, the
-  # checks of each server, and the tool name of each MCP tool, with no
-  # process (`docs/features/mcp-client.md`, decisions 1, 2, 8, and 13, and
-  # "Bounds"). A server is this struct; `read/1` gives the servers that
-  # start and the notice texts.
 
   import Bitwise, only: [&&&: 2]
 
@@ -27,17 +22,12 @@ defmodule Helyx.Tool.MCP.Config do
   @text_rule "of at most #{@max_text_bytes} bytes with no NUL"
   @env_rule "a name outside ^[A-Za-z_][A-Za-z0-9_]{0,127}$, " <>
               "or a value that is no string #{@text_rule}"
-  # A notice text from a source (`mcp-client.md`, "Bounds").
   @max_notice_bytes 2_000
-  # The bytes of a name of the file that a notice shows.
   @max_echo_bytes 64
   @max_tool_name_bytes 52
-  # A long tool name keeps this many bytes, then `_` and 8 hex digits.
   @kept_bytes 43
 
   @doc false
-  # The file: the app env `:mcp_config` of `helyx_plugins`, else
-  # `~/.helyx/mcp.json`.
   @spec path() :: Path.t()
   def path,
     do:
@@ -45,9 +35,6 @@ defmodule Helyx.Tool.MCP.Config do
         Path.join(System.user_home!(), ".helyx/mcp.json")
 
   @doc false
-  # The servers that start, in name order, and the notice texts. A missing
-  # file names no server and gives no notice; a file that fails a check
-  # names no server and gives one notice.
   @spec read(Path.t()) :: {[t()], [String.t()]}
   def read(path) do
     case file(path) do
@@ -58,14 +45,10 @@ defmodule Helyx.Tool.MCP.Config do
         check_servers(servers)
 
       {:error, reason} ->
-        # The reason first: the path, escaped, can be long, and the cut keeps the head.
         {[], [notice("MCP config #{reason}; no MCP server starts: #{inspect(path)}")]}
     end
   end
 
-  # A regular file of at most 64 KiB without the group or other write bit,
-  # and JSON with no repeated key at any depth, whose `mcpServers` is an
-  # object, or absent.
   defp file(path) do
     with :ok <- stat(path),
          {:ok, text} <- read_text(path),
@@ -103,10 +86,6 @@ defmodule Helyx.Tool.MCP.Config do
   defp servers_of(%{}), do: {:ok, %{}}
   defp servers_of(_config), do: {:error, "is no JSON object"}
 
-  # A disabled server takes no place among the 16; the first 16 others by
-  # name order are checked, and the rest skipped with one notice. The sort
-  # and the notice see every server of the file, at most some thousands in
-  # its 64 KiB.
   defp check_servers(servers) do
     {checked, skipped} =
       servers
@@ -188,7 +167,7 @@ defmodule Helyx.Tool.MCP.Config do
   defp args(%{"args" => _}), do: {:error, "args that are no list of at most #{@max_args} strings"}
   defp args(_server), do: {:ok, []}
 
-  # A value never goes into a notice.
+  # Never echo env values in notices.
   defp env(%{"env" => %{} = env}) when map_size(env) <= @max_env do
     case Enum.find(env, fn {name, value} -> not env_pair?(name, value) end) do
       nil -> {:ok, env}
@@ -202,19 +181,13 @@ defmodule Helyx.Tool.MCP.Config do
   defp env_pair?(name, value),
     do: Regex.match?(@env_name, name) and is_binary(value) and text?(value)
 
-  # JSON gives valid UTF-8.
   defp text?(text), do: byte_size(text) <= @max_text_bytes and not String.contains?(text, <<0>>)
 
-  # A name of the file as the notice shows it: escaped, and cut.
   defp echo(name), do: name |> Helyx.Text.cap(@max_echo_bytes, :head) |> inspect()
 
   defp notice(text), do: Helyx.Text.cap(text, @max_notice_bytes, :head)
 
   @doc false
-  # The tool name of the MCP tool `tool` of the server `server`:
-  # `<server>__<tool>`, each character of `tool` outside `[A-Za-z0-9_-]` as
-  # `_`; past 52 bytes, its first 43 bytes, `_`, and the first 8 hex digits
-  # of the SHA-256 of `tool` (`mcp-client.md`, decision 8).
   @spec tool_name(String.t(), String.t()) :: String.t()
   def tool_name(server, tool) do
     name = server <> "__" <> String.replace(tool, ~r/[^A-Za-z0-9_-]/u, "_")

@@ -1,6 +1,4 @@
 defmodule Helyx.Tool.WebFetch do
-  # The bounds of a call. Each has one holder, named in the doc and read by
-  # a test (`docs/features/web-fetch.md`, "Bounds").
   @max_url_bytes 2_048
   @download_bytes 2 * 1_048_576
   @max_redirects 5
@@ -8,12 +6,9 @@ defmodule Helyx.Tool.WebFetch do
   @max_type_bytes 200
   @max_error_bytes 2_000
 
-  # The result text: the bound of a tool result of the other tools, so the
-  # first line and the text fit `Helyx.Message.max_result_bytes/0` together.
   @max_bytes Helyx.Text.max_bytes()
   @cut_marker "\n[… cut …]"
 
-  # The longest first line, the longest note of a cut body, and the marker.
   @head_bytes @max_url_bytes + @max_type_bytes + 32
   @note_bytes 96
 
@@ -134,8 +129,7 @@ defmodule Helyx.Tool.WebFetch do
       deadline = now() + @deadline_ms
       task = Task.async(fn -> hop(url, args["max_bytes"], options, @max_redirects, deadline) end)
 
-      # The limits of a hop do not bound a connect, so the call has one hard
-      # limit too: the kill closes the connection of the Task.
+      # Hard outer deadline because per-hop Req timeouts don't cover TCP connect.
       case Task.yield(task, @deadline_ms) || Task.shutdown(task, :brutal_kill) do
         {:ok, result} -> result
         nil -> {:error, @timeout_error}
@@ -143,7 +137,6 @@ defmodule Helyx.Tool.WebFetch do
     end
   end
 
-  # Config is a boundary: a keyword list, and a resolver of two arguments.
   defp options do
     options = Application.get_env(:helyx_plugins, :web_fetch_req_options, [])
 
@@ -155,14 +148,11 @@ defmodule Helyx.Tool.WebFetch do
 
   defp resolver(options), do: Keyword.get(options, :resolver, &default_resolver/2)
 
-  # The resolver reaches `Req` as our own key only; every other key is its.
   defp req_options(options), do: Keyword.delete(options, :resolver)
 
   defp default_resolver(host, family), do: :inet.getaddrs(String.to_charlist(host), family)
 
-  # A URL from the model or from a redirect: the same rules for both. The
-  # arguments are checked against the schema at the entry, but a redirect
-  # target never is, so the byte bound is checked here too.
+  # Re-enforce `@max_url_bytes` here because redirect `Location` targets bypass schema validation.
   defp url(text) when byte_size(text) > @max_url_bytes,
     do: {:error, "url must be a string of 1 to #{@max_url_bytes} bytes"}
 
@@ -179,8 +169,6 @@ defmodule Helyx.Tool.WebFetch do
     end
   end
 
-  # One hop of the chain. The address of every host is checked before its
-  # request, and a redirect target goes through the same check.
   defp hop(url, max_bytes, options, redirects, deadline) do
     with {:ok, url} <- public(url, resolver(options), deadline),
          {:ok, response, body} <- request(url, req_options(options), deadline) do
@@ -219,8 +207,6 @@ defmodule Helyx.Tool.WebFetch do
 
   defp location(_response), do: :none
 
-  # The lookup and the request share the one deadline of the call: each gets
-  # the time that is left.
   defp request(url, options, deadline) do
     with {:ok, left} <- left(deadline) do
       request =
@@ -256,9 +242,6 @@ defmodule Helyx.Tool.WebFetch do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  # The body is read as a stream and stops at the download bound, so a larger
-  # body never sits in memory. The state rides in the response, which is new
-  # for each request.
   defp collect({:data, data}, {request, response}) do
     state = Map.get(response.private, :web_fetch_body, @empty)
     room = @download_bytes - state.size
@@ -278,9 +261,6 @@ defmodule Helyx.Tool.WebFetch do
     {state.chunks |> Enum.reverse() |> IO.iodata_to_binary(), state.cut?}
   end
 
-  # The content type decides whether the body is text at all, then the
-  # charset, and the status last: a body that the tool cannot read as text is
-  # an error whatever its status.
   defp answer(url, response, {bytes, cut?}, max_bytes) do
     status = response.status
 
@@ -348,7 +328,6 @@ defmodule Helyx.Tool.WebFetch do
   defp charset_text(bytes, "utf-8", cut?), do: utf8(bytes, cut?)
 
   defp charset_text(bytes, charset, _cut?) when charset in ["latin1", "iso-8859-1"] do
-    # Every latin1 byte is a character, so the conversion always gives text.
     text = :unicode.characters_to_binary(bytes, :latin1, :utf8)
     true = is_binary(text)
     {:ok, text}
@@ -357,9 +336,7 @@ defmodule Helyx.Tool.WebFetch do
   defp charset_text(_bytes, charset, _cut?),
     do: {:error, "the charset #{charset} is not supported"}
 
-  # The download bound can split a character: only a body that was cut drops
-  # the incomplete character at its end. A body that is not valid UTF-8 on
-  # its own is an error.
+  # Allow a trailing incomplete UTF-8 sequence only when the download cap truncated the body.
   defp utf8(bytes, true) do
     case :unicode.characters_to_binary(bytes, :utf8, :utf8) do
       text when is_binary(text) -> {:ok, text}
@@ -381,9 +358,6 @@ defmodule Helyx.Tool.WebFetch do
   defp note(true), do: "\n[the body is over the #{@download_bytes}-byte download bound]"
   defp note(false), do: ""
 
-  # The host is resolved once, in a Task with the time that is left, and
-  # every address is checked. A name that answers with one private address
-  # is refused: the request can take either answer.
   defp public(url, resolver, deadline) do
     with {:ok, addresses} <- resolve(url.host, resolver, deadline) do
       if Enum.all?(addresses, &public?/1),
@@ -402,7 +376,6 @@ defmodule Helyx.Tool.WebFetch do
     end
   end
 
-  # An address literal is its own answer; a name goes to both families.
   defp lookup(host, resolver) do
     case :inet.parse_address(String.to_charlist(host)) do
       {:ok, address} -> {:ok, [address]}
@@ -426,11 +399,11 @@ defmodule Helyx.Tool.WebFetch do
   defp public?({172, second, _, _}) when second in 16..31, do: false
   defp public?({192, 168, _, _}), do: false
   defp public?({169, 254, _, _}), do: false
-  # The shared range of a carrier NAT, which an overlay network also uses.
+  # CGNAT / RFC 6598
   defp public?({100, second, _, _}) when second in 64..127, do: false
   defp public?({192, 0, 0, _}), do: false
   defp public?({198, second, _, _}) when second in 18..19, do: false
-  # Multicast, reserved, and broadcast.
+  # Multicast, reserved, broadcast
   defp public?({first, _, _, _}) when first >= 224, do: false
   defp public?({_, _, _, _}), do: true
 
@@ -438,7 +411,7 @@ defmodule Helyx.Tool.WebFetch do
   defp public?({0, 0, 0, 0, 0, 0, 0, 1}), do: false
   defp public?({0, 0, 0, 0, 0, 0xFFFF, high, low}), do: public?(ipv4(high, low))
   defp public?({0, 0, 0, 0, 0, 0, high, low}), do: public?(ipv4(high, low))
-  # An IPv4 address in the NAT64 and the 6to4 form.
+  # NAT64 and 6to4 embedded IPv4
   defp public?({0x64, 0xFF9B, 0, 0, 0, 0, high, low}), do: public?(ipv4(high, low))
   defp public?({0x2002, high, low, _, _, _, _, _}), do: public?(ipv4(high, low))
   defp public?({first, _, _, _, _, _, _, _}) when first >= 0xFF00, do: false

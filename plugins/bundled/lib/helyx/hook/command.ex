@@ -21,9 +21,7 @@ defmodule Helyx.Hook.Command do
 
   @points [:before_tool, :after_tool, :before_settle]
 
-  # A `limit_ms` that is there is given as it is, so Core refuses a bad
-  # one, nil included, at its start; a broken top or entry gets the
-  # default here and fails at each run, where the error names its path.
+  # Return a present `:limit_ms` raw so Core rejects invalid values at startup.
   @impl true
   def limit(point) do
     env = env()
@@ -53,8 +51,6 @@ defmodule Helyx.Hook.Command do
   defp env, do: Application.get_env(:helyx_plugins, :command_hook)
 
   @doc false
-  # The run of `point` on `input` with the config `env`; public for the
-  # tests, which pass the config and run in the fake hands.
   def run(point, input, env) do
     case command(env, point, input) do
       {:ok, nil} ->
@@ -68,9 +64,6 @@ defmodule Helyx.Hook.Command do
     end
   end
 
-  # The config is a boundary (AGENTS.md): at each run, the top and the
-  # entry of the point are checked, the smallest unit that the run reads,
-  # and the error names the path of the first bad value.
   defp command(nil, _point, _input), do: {:ok, nil}
 
   defp command(env, point, input) do
@@ -83,8 +76,6 @@ defmodule Helyx.Hook.Command do
     end
   end
 
-  # nil for a valid entry, else `{:error, path}` of its first bad value.
-  # A key that is there has a value of its type: nil is no value.
   defp point_error(point, config) do
     path = [:command_hook, point]
 
@@ -103,15 +94,12 @@ defmodule Helyx.Hook.Command do
     end
   end
 
-  # A `before_settle` runs for no tool, so its entry has no `tools`.
   defp keys(:before_settle), do: [:command, :limit_ms]
   defp keys(_tool_point), do: [:command, :limit_ms, :tools]
 
-  # A proper keyword list of the known keys, each at most once: `--`
-  # removes one of each known key, so a key left over is unknown or repeated.
+  # `--` removes each allowed key once, catching both unknown and duplicate keys.
   defp keyword?(value, keys), do: Keyword.keyword?(value) and Keyword.keys(value) -- keys == []
 
-  # A NUL would cut the port argument (`Helyx.Tool.Bash`).
   defp valid?(:command, command) do
     is_binary(command) and command != "" and String.valid?(command) and
       not String.contains?(command, <<0>>)
@@ -122,7 +110,6 @@ defmodule Helyx.Hook.Command do
   defp valid?(:tools, tools),
     do: is_list(tools) and not List.improper?(tools) and Enum.all?(tools, &is_binary/1)
 
-  # Only the entry of a tool point has `tools`, and its input names the tool.
   defp tool?(nil, _input), do: true
   defp tool?(tools, input), do: input.tool in tools
 end

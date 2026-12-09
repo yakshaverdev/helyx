@@ -18,10 +18,6 @@ defmodule Helyx.Tool.Todo do
   alias Helyx.Tool.Args
 
   @statuses ~w(pending in_progress done)
-  # The most items of one plan, and the most bytes of one item. A longer
-  # plan does not help the user at a glance, and a plan item is one short
-  # line. At both bounds the block stays under
-  # `Helyx.UIBlock.max_bytes/0`.
   @max_items 50
   @max_item_bytes 500
 
@@ -84,15 +80,10 @@ defmodule Helyx.Tool.Todo do
   def run(args, _cwd) do
     with {:ok, args} <- Args.check(args, parameters()),
          {:ok, items} <- checked(args["items"]) do
-      # A client shows the result text and the text of a block that it cannot
-      # render, so the block text is the count only.
       {:ok, text(items), [%{"kind" => "todo", "text" => count(items), "items" => items}]}
     end
   end
 
-  # The rules that the schema cannot state, in the order of the items: an
-  # item of exactly its two keys, and a text of one line. The block shows a
-  # line for each item, so a new line in a text breaks its format.
   defp checked(items) do
     with :ok <- each(items, 0), do: progress(items)
   end
@@ -117,14 +108,12 @@ defmodule Helyx.Tool.Todo do
       else: :ok
   end
 
-  # The user reads one item as the current one, so the plan marks one.
   defp progress(items) do
     if Enum.count(items, &(&1["status"] == "in_progress")) > 1,
       do: {:error, "items: at most one item is in_progress"},
       else: {:ok, items}
   end
 
-  # The lines that the model reads.
   defp text(items) do
     lines = Enum.map(items, &"#{mark(&1["status"])} #{&1["text"]}")
     Enum.join(lines ++ [count(items)], "\n")

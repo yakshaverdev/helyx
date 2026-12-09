@@ -6,20 +6,11 @@ defmodule Helyx.Provider.Codex.Program do
   alias Helyx.HarnessIO
   alias Helyx.Provider.Codex.State
 
-  # The string values of `SandboxMode` and `AskForApproval` in the schema
-  # of codex 0.163.0 (research note, "Sandbox and approval values").
   @sandboxes ~w(read-only workspace-write danger-full-access)
   @approval_policies ~w(untrusted on-request never)
-
-  # Codex runs its own native tools, settings, and prompt (ADR 0016).
-  # The stored id holds the digest of these args.
   @args ~w(app-server)
 
-  # The options of `init/3`: those of `HarnessIO.options/1`, and the trust
-  # of the thread from `codex_sandbox` and `codex_approval_policy`. The
-  # reviewer `user` sends each approval request to Helyx, not to one that
-  # the user's config names (docs/features/long-lived-harness.md, "Sandbox
-  # and approvals").
+  # `approvalsReviewer: "user"` routes approvals to Helyx rather than user-configured reviewers.
   def options(opts) do
     with {:ok, options} <- HarnessIO.options(opts),
          {:ok, sandbox} <- pick(opts, :codex_sandbox, "danger-full-access", @sandboxes),
@@ -38,12 +29,9 @@ defmodule Helyx.Provider.Codex.Program do
 
   def stored_id(thread), do: HarnessIO.session_id(thread, @args)
 
-  # The resume id of a fresh thread; none for an ephemeral thread, which
-  # has nothing to resume (docs/features/harness-no-state.md).
   def resume_events(%State{persist?: false}, _cut), do: []
   def resume_events(state, cut), do: [{:resume_id, stored_id(state.thread), cut}]
 
-  # The program, with its `initialize` sent.
   def launch(state) do
     state = HarnessIO.launch(state.exe, @args, state.cwd, state)
 
@@ -63,8 +51,6 @@ defmodule Helyx.Provider.Codex.Program do
         Map.merge(params(state), %{threadId: state.resume, excludeTurns: true})
       )
 
-  # A thread with no stored state is ephemeral. It is never resumed, so
-  # `thread/resume` never gets the option.
   defp params(state) do
     params = Map.merge(state.trust, %{model: state.model, cwd: state.cwd})
     if state.persist?, do: params, else: Map.put(params, :ephemeral, true)

@@ -13,7 +13,6 @@ defmodule Mix.Tasks.Helyx do
 
   @impl true
   def run(argv) do
-    # The arguments are checked before the applications start.
     Mix.Task.run("app.config")
 
     case CodingAgent.CLI.main(argv) do

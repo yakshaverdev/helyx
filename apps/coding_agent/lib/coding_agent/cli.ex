@@ -1,7 +1,6 @@
 defmodule CodingAgent.CLI do
   @default_model "opencode-go/kimi-k2"
 
-  # The usage lines, for the moduledoc and `--help`.
   @usage """
   helyx [directory] [--model provider/model] [--new | --resume]
   helyx [directory] [--model provider/model | --resume] -p prompt
@@ -42,8 +41,6 @@ defmodule CodingAgent.CLI do
   alias Helyx.Tool.Bash
   alias Helyx.TUI.SessionList
 
-  # Each switch once, with its type, its form, and its help line: the parse,
-  # the option list of an error, and `--help` read this list.
   @switches [
     model: {:string, "--model provider/model", "the model, default #{@default_model}"},
     resume:
@@ -83,8 +80,6 @@ defmodule CodingAgent.CLI do
   folder or runs in the VM, or when the server stops by a failure or a closed output.
   """
 
-  # The options that do not combine, with the reason. `:directory` is the
-  # directory argument.
   @conflicts [
     {:model, :resume, "; a resumed session keeps its saved model"},
     {:model, :session, "; a resumed session keeps its saved model"},
@@ -100,8 +95,6 @@ defmodule CodingAgent.CLI do
     {:directory, :all, ""}
   ]
 
-  # A switch that needs another switch, or a command, which this path never
-  # has (`serve` and `pair` run before the check).
   @needs [
     all: :list,
     host: :serve,
@@ -128,8 +121,7 @@ defmodule CodingAgent.CLI do
     case Lease.acquire(System.get_env()) do
       {:ok, lease} ->
         System.put_env(command_env(System.get_env()))
-        # Print mode ends the VM itself, so the lease goes before its halt;
-        # every other end returns from `start/5` and runs the `after`.
+        # Release before halting because print mode halts the VM directly, bypassing `after`.
         halt = fn status ->
           Lease.release(lease)
           halt.(status)
@@ -150,8 +142,7 @@ defmodule CodingAgent.CLI do
   defp result(status) when is_integer(status), do: status
 
   defp result({:error, text}) do
-    # An argument can be a pairing link in the wrong place; its token never
-    # reaches a printed line.
+    # Redact pairing links in case a user passed one in the wrong argument position.
     IO.puts(:stderr, "helyx: " <> hide_pair_links(text))
     1
   end
@@ -160,8 +151,7 @@ defmodule CodingAgent.CLI do
     do: String.replace(text, ~r/helyx-pair:[^\s"']{16,}/, "helyx-pair:...")
 
   @doc false
-  # The changes, for System.put_env/1, that give a command of the agent the
-  # environment of the user's shell (docs/features/local-release.md).
+  # Strip Elixir release variables so child commands see the user's shell environment.
   @spec command_env(%{String.t() => String.t()}) :: [{String.t(), String.t() | nil}]
   def command_env(env) do
     deleted =
@@ -185,8 +175,6 @@ defmodule CodingAgent.CLI do
 
   defp command_path(env), do: env["PATH"]
 
-  # `serve` and `pair` are the first argument only, as in the
-  # launcher of the release.
   defp start(argv, release_version, launcher, server_log, halt) do
     {command, argv} =
       case argv do
@@ -259,7 +247,6 @@ defmodule CodingAgent.CLI do
           do: CodingAgent.LogFile.run(server_log, fn _held -> run.() end),
           else: run.()
 
-      # The folder in a line comes from the configuration.
       with {:error, text} <- result, do: {:error, CodingAgent.clean_line(text)}
     end
   end
@@ -287,9 +274,6 @@ defmodule CodingAgent.CLI do
   defp switch(:pair), do: "pair"
   defp switch(name), do: "--#{name}"
 
-  # `--session` runs in the folder of the session header, which the resume
-  # finds after the tool checks (docs/features/server-management.md, "Order
-  # of the checks").
   defp run_opts(opts, args) do
     if opts[:session],
       do: {:ok, []},
@@ -304,15 +288,11 @@ defmodule CodingAgent.CLI do
     if File.dir?(cwd), do: {:ok, cwd}, else: {:error, "not a directory: #{inspect(cwd)}"}
   end
 
-  # The list is one page of the server of the data folder: 256 is the most
-  # that a scan reads, and the largest page of the wire
-  # (docs/features/session-list.md).
   defp list(all?, args, launcher) do
     result =
       with {:ok, scope} <- list_scope(all?, args),
            {:ok, _apps} <- Application.ensure_all_started(:coding_agent) do
-        # The log of a server of this VM goes to stderr, so stdout holds
-        # only the list lines.
+        # Keep stdout clean for session list lines when running an in-VM server.
         _ = log_to_stderr()
         opts = [limit: 256] ++ if(scope == :all, do: [], else: [cwd: scope])
 
@@ -340,11 +320,9 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  # Application env so that a test points the agent at its own directory.
   defp sessions_dir,
     do: Application.get_env(:coding_agent, :sessions_dir) || Path.expand("~/.helyx/sessions")
 
-  # The piped input is read before any application starts.
   defp print(opts, args, launcher) do
     with {:ok, run} <- run_opts(opts, args),
          {:ok, prompt} <- Print.prompt(opts[:print]),
@@ -364,16 +342,12 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  # Both commands are clients of the server of the data folder
-  # (docs/features/tui-attach.md, and docs/features/print-mode.md).
   defp start_or_attach(opts, run, launcher) do
     if run[:prompt],
       do: print_over_wire(opts, run, launcher),
       else: find_server(opts, run, launcher)
   end
 
-  # With no `--model`, print mode sends no model, and the server gives its
-  # default one, as for the TUI.
   defp print_over_wire(opts, run, launcher),
     do: with_server(run, launcher, &answer(opts, run, &1))
 
@@ -382,11 +356,7 @@ defmodule CodingAgent.CLI do
 
   defp answer(_opts, _run, {:error, text}), do: {:error, {:attach, text}}
 
-  # The TUI holds the log of the VM in `tui.log` while it runs, and while a
-  # server of this VM runs with it (docs/features/tui-attach.md, decisions 9
-  # and 12). The hold makes the data folder for its log file, so the look
-  # for a server, and the tool check, come first: a folder that the hold
-  # made is no evidence of a server.
+  # Probe for an existing server before `LogFile.run/2` creates the data directory.
   defp find_server(opts, run, launcher) do
     dir = run[:sessions_dir]
 
@@ -396,19 +366,12 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  # One VM has one set of log handlers: the log of the VM, and of a server
-  # that it runs, goes to `tui.log` while the TUI runs.
   defp held_server(found, dir, launcher, opts, run) do
     CodingAgent.LogFile.run(Path.join(dir, "tui.log"), fn held ->
       server(found, dir, launcher, &attach(opts, [held: held] ++ run, &1))
     end)
   end
 
-  # The one way to the server of the data folder for print mode and the
-  # list: a running one (decision 1), one that the launcher starts in the
-  # background (decision 10), or, with no launcher, one in this VM until
-  # `fun` returns (decision 12). `fun` gets `{:ok, socket, ws}` or
-  # `{:error, text}` and returns the result of the command.
   defp with_server(run, launcher, fun) do
     dir = run[:sessions_dir]
 
@@ -427,10 +390,7 @@ defmodule CodingAgent.CLI do
   defp server(:none, dir, nil, fun), do: CodingAgent.Attach.serve(dir, @default_model, fun)
   defp server(:none, dir, launcher, fun), do: fun.(CodingAgent.Attach.start(dir, launcher))
 
-  # A server needs perl, as the tools do: with none on the PATH, no server
-  # starts and the line is that of the tool check
-  # (docs/features/tui-attach.md, decision 12). A server that runs needs no
-  # check: the start of its own process made it.
+  # Only check for perl before launching a new server; a running server already checked.
   defp perl(:none), do: available()
   defp perl(_found), do: :ok
 
@@ -439,9 +399,6 @@ defmodule CodingAgent.CLI do
          do: {:error, {:tool_unavailable, Bash.name(), reason}}
   end
 
-  # The `:default` handler of a server of this VM writes on stdout, which
-  # holds only the list lines. Print mode sends the log to stderr as its
-  # first step (`CodingAgent.Print`).
   defp log_to_stderr do
     with {:ok, log} <- :logger.get_handler_config(:default) do
       :ok = :logger.remove_handler(:default)
@@ -454,24 +411,18 @@ defmodule CodingAgent.CLI do
 
   defp attach(_opts, _run, {:error, text}), do: {:error, {:attach, text}}
 
-  # On a server, `helyx` reattaches to the newest session of its folder;
-  # `--new` and `--model` start one (docs/features/tui-attach.md, decision 16).
   defp reattach(opts, run) do
     if opts[:new] || opts[:model] || run[:resume],
       do: run,
       else: Keyword.put(run, :resume, :reattach)
   end
 
-  # A find that the server does not accept names the id on its own line.
   defp error_text(:not_found, id) when is_binary(id),
     do: CodingAgent.clean_line("no session #{inspect(id)}")
 
   defp error_text(reason, _id), do: CodingAgent.error_text(reason)
 
-  # The command line is a boundary: every argument in an error shows through
-  # inspect/1, and parse!/2 would put the raw switch name in its error. The
-  # UTF-8 check keeps inspect/1 output readable and stops the
-  # UnicodeConversionError that OptionParser raises on such a short switch.
+  # Validate UTF-8 first because OptionParser raises UnicodeConversionError on non-UTF-8 switches.
   defp parse(argv) do
     if bad = Enum.find(argv, &(not String.valid?(&1))) do
       {:error, "an argument is not UTF-8: #{inspect(bad, binaries: :as_strings)}"}
@@ -487,12 +438,11 @@ defmodule CodingAgent.CLI do
       end
     end
   rescue
-    # OptionParser raises on some UTF-8 switches too, such as "-=".
+    # OptionParser also raises on malformed UTF-8 switches such as "-=".
     ArgumentError -> {:error, "bad option in #{inspect(argv)}; #{@options}"}
   end
 
-  # A session id and a prompt can start with "-", and OptionParser reads a
-  # value that starts with "-" as switches. The joined form keeps it a value.
+  # Join `--session` and `-p`/`--print` values with `=` so leading "-" values aren't parsed as switches.
   defp join_values(["--" | _] = rest), do: rest
   defp join_values(["--session", id | rest]), do: ["--session=" <> id | join_values(rest)]
 

@@ -4,10 +4,7 @@ defmodule Helyx.Provider.ClaudeCode.Replay do
   alias Helyx.HarnessIO
   alias Helyx.Message
 
-  # One line per assistant message, and one `shouldQuery: false` user line
-  # for each run of user messages and tool results between them. The
-  # replay may start at an assistant line or at a user line with no tool
-  # result, because the call of every kept result is then kept too.
+  # Cut only before an assistant message or a tool_result-free user message so call/result pairs stay intact.
   def chunks(history, last, provider) do
     entries =
       history
@@ -53,8 +50,7 @@ defmodule Helyx.Provider.ClaudeCode.Replay do
       line(%{type: "user", shouldQuery: false, message: %{role: "user", content: content}})
   end
 
-  # Thinking is not replayed: the model accepts only thinking that it
-  # signed, and Helyx keeps no signature.
+  # Omit thinking blocks because Anthropic requires signatures that Helyx does not retain.
   defp assistant_block(%Message.Text{text: text}) when text != "", do: %{type: "text", text: text}
 
   defp assistant_block(%Message.ToolCall{} = call),

@@ -74,7 +74,6 @@ defmodule Helyx.Provider.Fake do
   defp to_event(%Helyx.Message.ToolCall{} = call), do: {:tool_call, call}
   defp to_event(text) when is_binary(text), do: {:text_delta, text}
 
-  # Splits "hello there" into ["hello", " there"], keeping the spaces.
   defp words(text) do
     Regex.scan(~r/\s*\S+/, text) |> List.flatten()
   end

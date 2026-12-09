@@ -1,12 +1,9 @@
 defmodule Helyx.ModelInfo.Catalog do
   @moduledoc false
-  # Step 3 of the source rule: the window and the prices of a model from the
-  # models.dev catalog. `docs/features/usage-and-limits.md`, "The catalog",
-  # "Bounds", and "Ownership". Not a plugin (ADR 0005).
+  # Loads and daily-refreshes the bundled/cached models.dev pricing and context-window catalog.
 
   import Helyx.Usage, only: [wire_window?: 1]
 
-  # The catalog ids that a provider can name; `slim/1` keeps only these.
   @catalog_ids ~w(anthropic openai opencode-go)
   @defaults %{
     dir: "~/.helyx/cache",
@@ -17,9 +14,7 @@ defmodule Helyx.ModelInfo.Catalog do
   @max_bytes 16 * 1024 * 1024
   @chunk_ms 30_000
   @day_s 86_400
-  # A fetch longer than the day would overlap the next attempt.
   @max_fetch_ms @day_s * 1000
-  # The bound of a model ref (`Helyx.ModelRef`).
   @max_id_bytes 256
   @max_etag_bytes 256
   @price_keys %{
@@ -30,9 +25,6 @@ defmodule Helyx.ModelInfo.Catalog do
   }
 
   @doc false
-  # The window and the price set of the catalog entry of the model, each
-  # nil when the catalog has none. A catalog id of nil has none, and starts
-  # no refresh.
   @spec lookup(String.t() | nil, String.t()) ::
           {:ok, Helyx.ModelInfo.t()} | {:error, {:bad_config, [term()]}}
   def lookup(catalog_id, model) do
@@ -53,8 +45,6 @@ defmodule Helyx.ModelInfo.Catalog do
   @spec ids() :: [String.t()]
   def ids, do: @catalog_ids
 
-  # Config is a boundary: a keyword list of the known keys, else the path
-  # of the first bad key, `[:model_catalog, key]`.
   defp config do
     env = Application.get_env(:helyx_plugins, :model_catalog, [])
 
@@ -74,7 +64,7 @@ defmodule Helyx.ModelInfo.Catalog do
 
   defp config_key(_key, _value), do: :error
 
-  # A valid UTF-8 string first: `URI.new/1` raises on other binaries.
+  # Check `String.valid?/1` before `URI.new/1`, which raises on non-UTF-8 binaries.
   defp http?(url) do
     String.valid?(url) and
       match?(
@@ -83,14 +73,7 @@ defmodule Helyx.ModelInfo.Catalog do
       )
   end
 
-  # Slim
-
   @doc false
-  # The catalog ids of a models.dev `api.json`, each model with only
-  # its window and its price set, each checked alone. An entry whose id is
-  # not 1 to 256 bytes is dropped. A window outside the wire bound is
-  # dropped (0 is unknown). A tier that is not of type `context` fails the
-  # price check.
   @spec slim(term()) :: %{String.t() => %{String.t() => Helyx.ModelInfo.t()}}
   def slim(api) when is_map(api) do
     for id <- @catalog_ids,
@@ -130,7 +113,6 @@ defmodule Helyx.ModelInfo.Catalog do
     end
   end
 
-  # A price set of `api.json` as a config price set.
   defp keywords(cost) when is_map(cost) do
     prices = for {key, price} <- cost, atom = @price_keys[key], do: {atom, price}
     if Map.has_key?(cost, "tiers"), do: prices ++ [tiers: tiers(cost["tiers"])], else: prices
@@ -147,8 +129,6 @@ defmodule Helyx.ModelInfo.Catalog do
   defp tier(_tier), do: :not_a_context_tier
 
   @doc false
-  # The data of `slim/1` in the shape of `api.json`, as the snapshot and
-  # the cache file hold it. `slim(json(data)) == data`.
   @spec json(map()) :: map()
   def json(data) do
     Map.new(data, fn {id, models} ->
@@ -174,10 +154,6 @@ defmodule Helyx.ModelInfo.Catalog do
   defp json_tier({size, set}),
     do: Map.put(json_prices(set), "tier", %{"type" => "context", "size" => size})
 
-  # Load
-
-  # The first load of a node reads and puts. A first load that ends after
-  # a refresh can put older data until the next refresh.
   defp load(dir) do
     :persistent_term.get({__MODULE__, dir}, nil) ||
       put(dir, read(cache(dir)) || %{etag: nil, data: snapshot()})
@@ -188,9 +164,6 @@ defmodule Helyx.ModelInfo.Catalog do
     loaded
   end
 
-  # The cache file, at most 16 MB, with its ETag; nil when it is missing,
-  # not a regular file, too large, or has no good entry. The open of a FIFO
-  # blocks.
   defp read(path) do
     with true <- File.regular?(path),
          {:ok, bytes} when is_binary(bytes) and byte_size(bytes) <= @max_bytes <-
@@ -203,8 +176,6 @@ defmodule Helyx.ModelInfo.Catalog do
     end
   end
 
-  # The snapshot ships with the package: a snapshot that does not decode is
-  # a bug, and crashes.
   defp snapshot do
     path = Application.app_dir(:helyx_plugins, "priv/models_dev.json")
     {:ok, json} = path |> File.read!() |> Helyx.JSON.decode()
@@ -213,8 +184,6 @@ defmodule Helyx.ModelInfo.Catalog do
 
   defp cache(dir), do: Path.join(dir, "models.dev.json")
   defp marker(dir), do: Path.join(dir, "models.dev.attempt")
-
-  # Refresh
 
   defp refresh(%{url: nil}), do: :ok
 
@@ -225,23 +194,19 @@ defmodule Helyx.ModelInfo.Catalog do
 
   defp stale?(dir) do
     case File.stat(marker(dir), time: :posix) do
-      # A marker a day in the future (a clock set back) is also stale.
+      # `abs/1` treats future-dated markers (clock set back) as stale too.
       {:ok, %{mtime: mtime}} -> abs(System.os_time(:second) - mtime) > @day_s
       {:error, _reason} -> true
     end
   end
 
-  # The registered name keeps one refresh for each node.
   defp register do
     Process.register(self(), __MODULE__)
   rescue
     ArgumentError -> false
   end
 
-  # The marker is touched before the fetch, so a refresh that fails or
-  # crashes also counts as the attempt of the day. A lookup that saw the old
-  # marker before this refresh touched it starts no second fetch: the check
-  # runs again under the name.
+  # Re-check `stale?/1` under the registered name and touch the marker before fetching so failures rate-limit too.
   defp run(config) do
     with true <- stale?(config.dir),
          :ok <- File.mkdir_p(config.dir),
@@ -254,8 +219,6 @@ defmodule Helyx.ModelInfo.Catalog do
     end
   end
 
-  # The fetch runs in a linked Task under the whole-fetch deadline, so a
-  # stalled server never keeps the refresh process past it.
   defp fetch(config, etag) do
     task = Task.async(fn -> get(config, etag) end)
     result = Task.yield(task, config.fetch_ms) || Task.shutdown(task, :brutal_kill)
@@ -270,9 +233,6 @@ defmodule Helyx.ModelInfo.Catalog do
     end
   end
 
-  # An ETag from the network or the disk: kept when it is 1 to 256 bytes
-  # of printable ASCII, so the header and the cache file can hold it; else
-  # nil, and the next fetch sends no `If-None-Match`.
   defp etag(etag) when is_binary(etag) and byte_size(etag) in 1..@max_etag_bytes do
     if etag =~ ~r/\A[\x20-\x7e]+\z/, do: etag
   end
@@ -282,7 +242,7 @@ defmodule Helyx.ModelInfo.Catalog do
   defp get(config, etag) do
     headers = if etag, do: [{"if-none-match", etag}], else: []
 
-    # The options of this module come last, so config cannot undo the caps.
+    # Put our options last so user `req_options` cannot override timeout, retry, or body cap.
     Req.get(
       config.url,
       config.req_options ++
@@ -290,8 +250,6 @@ defmodule Helyx.ModelInfo.Catalog do
     )
   end
 
-  # The body cap counts the bytes as the chunks arrive. Over the cap the
-  # fetch stops, and a body that is not a list is no catalog.
   defp collect({:data, data}, {req, resp}) do
     resp = Req.Response.update_private(resp, :bytes, byte_size(data), &(&1 + byte_size(data)))
 
@@ -300,13 +258,10 @@ defmodule Helyx.ModelInfo.Catalog do
       else: {:cont, {req, %{resp | body: [resp.body, data]}}}
   end
 
-  # A temporary file, then the rename, so a reader finds the old or the new
-  # cache file, never a part of one.
   defp write(dir, loaded) do
     tmp = "#{cache(dir)}.#{System.pid()}.#{System.unique_integer([:positive])}"
     json = JSON.encode!(Map.put(json(loaded.data), "etag", loaded.etag))
 
-    # The encode can be longer than the body; the cache file keeps the cap.
     with true <- byte_size(json) <= @max_bytes,
          :ok <- File.write(tmp, json),
          :ok <- File.rename(tmp, cache(dir)) do

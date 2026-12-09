@@ -1,26 +1,11 @@
 defmodule Helyx.Tool.MCP.Source do
   @moduledoc false
-  # The source process of `Helyx.Tool.MCP` (`docs/features/mcp-client.md`):
-  # it reads the config, announces one group per server that passed the
-  # checks, and launches one server Task per kept server with
-  # `Helyx.Tool.launch/1`. It holds no port: each server Task owns its own,
-  # so one server's failure stays with that server.
-  #
-  # The source traps exits. An `{:EXIT, pid, reason}` of a pid that is no
-  # server Task of its own ends it, once the hands answered every open
-  # launch: a server Task's exit and the hands' answer come from two
-  # senders and have no order (`Helyx.Tool`, `launch/1`).
+  # Coordinates MCP server Tasks via `Helyx.Tool.launch/1`; each server Task owns its own port.
 
   alias Helyx.Tool.MCP.{Config, Server}
 
-  # The bound of a start, from the launch request to the last page of
-  # `tools/list`, and of a later listing. The app env `:mcp_wait_ms` of
-  # `helyx_plugins` sets it for tests only.
   @wait_ms 30_000
-  # The time limit of a call, from the start of its call Task's call. The
-  # app env `:mcp_call_ms` sets it for tests only.
   @call_ms 60_000
-  # The starts again of one server after a call with no response.
   @max_restarts 3
 
   defstruct [:cwd, :wait_ms, servers: %{}, launches: %{}, tasks: %{}]
@@ -41,9 +26,6 @@ defmodule Helyx.Tool.MCP.Source do
     |> loop()
   end
 
-  # A server Task of `name`, with the start bound from the request. The
-  # Task enforces that bound for its whole start, the handshake and the
-  # first listing, so the source holds no timer of its own.
   defp launch(state, name) do
     %{config: config} = server = state.servers[name]
     deadline = System.monotonic_time(:millisecond) + state.wait_ms
@@ -60,7 +42,6 @@ defmodule Helyx.Tool.MCP.Source do
     }
   end
 
-  # For tests only: the program in place of perl for a server's watchdog.
   defp watchdog_exe(name) do
     case Application.get_env(:helyx_plugins, :mcp_watchdog_exe, %{}) do
       %{^name => exe} -> [watchdog_exe: exe]
@@ -122,8 +103,7 @@ defmodule Helyx.Tool.MCP.Source do
          })}
   end
 
-  # The hands released the groups of a server Task that ended for a
-  # restart: only now a new one starts, so two never hold one server.
+  # Wait for process-group release before relaunching so two instances never overlap.
   defp handle({ref, :released, outcome}, state) do
     case Enum.find(state.servers, fn {_name, server} -> server[:ref] == ref end) do
       {name, %{status: :restarting}} when outcome == :ok ->
@@ -156,8 +136,7 @@ defmodule Helyx.Tool.MCP.Source do
       else: :stop
   end
 
-  # A server Task's message can come before the hands' answer that names
-  # its pid: two senders, no order. The open launches are answered first.
+  # A server Task's message or EXIT can arrive before the launch reply from Hands; resolve open launches first.
   defp handle(message, state) when map_size(state.launches) > 0 do
     case task_pid(message) do
       pid when is_pid(pid) and not is_map_key(state.tasks, pid) -> handle(message, answers(state))
@@ -172,7 +151,6 @@ defmodule Helyx.Tool.MCP.Source do
   defp task_pid({:restart, pid}), do: pid
   defp task_pid(_message), do: nil
 
-  # The hands' answers to the open launches, before an exit decides.
   defp answers(state) do
     receive do
       {ref, {:ok, pid}} when is_map_key(state.launches, ref) ->
@@ -189,9 +167,6 @@ defmodule Helyx.Tool.MCP.Source do
     update(state, name, &%{&1 | pid: pid})
   end
 
-  # The server is failed: its tools leave the session, a search names it
-  # with `text` (decision 9), the calls that wait for it get the text, and
-  # its Task is killed if it still runs.
   defp fail(state, name, text) do
     server = state.servers[name]
     if server.pid, do: Process.exit(server.pid, :kill)
@@ -205,9 +180,6 @@ defmodule Helyx.Tool.MCP.Source do
 
   defp update(state, name, fun), do: %{state | servers: Map.update!(state.servers, name, fun)}
 
-  # The server Task and the handles of a tool's server, by the part of its
-  # name before the first `__` (decision 8). A call of a server that starts,
-  # or starts again, waits for it within its own time limit.
   defp route(state, tool, caller, ref) do
     [name | _] = String.split(tool, "__", parts: 2)
 
@@ -216,7 +188,6 @@ defmodule Helyx.Tool.MCP.Source do
         send(caller, {ref, {:ok, pid, handles}})
         state
 
-      # A waiter whose call Task ended (its time limit passed) leaves.
       %{status: status} when status in [:starting, :restarting] ->
         waiting = fn waiting ->
           [{caller, ref} | Enum.filter(waiting, &Process.alive?(elem(&1, 0)))]
@@ -230,7 +201,7 @@ defmodule Helyx.Tool.MCP.Source do
     end
   end
 
-  # Room past the call's deadline for the server Task's own answer at it.
+  # Margin past the call deadline so the server Task's own timeout reply arrives first.
   @answer_ms 5_000
 
   def call(args) do
@@ -242,7 +213,6 @@ defmodule Helyx.Tool.MCP.Source do
       {:error,
        "timed out after #{div(call_ms, 1000)} s: the MCP server did not start, the call did not run"}
 
-    # The wait for the route ends at the deadline: past it, the call is not sent.
     case ask(source, {:route, tool}, deadline, 0) do
       {:ok, pid, handles} ->
         if System.monotonic_time(:millisecond) >= deadline,

@@ -1,18 +1,9 @@
 defmodule Helyx.Subagent do
   @moduledoc false
-  # A child session that one tool call starts, prompts once, and stops: the
-  # child of the agent tool (`docs/features/agent-tool.md`), shared with
-  # `Helyx.Tool.SessionRead` (`docs/features/coordinator.md`). The tool that
-  # calls `run/3` holds the child, and its `release/3` gives the handles to
-  # `release/2` here.
 
   alias Helyx.{Event, Message, Session}
 
   @doc false
-  # Starts the child with the model, provider options and ModelContext of
-  # the call `context`, the folder `cwd` and `tools` (`Helyx.Sessions.start/2`), sends `prompt`,
-  # and gives the text of its last assistant message. A start that fails
-  # gives `{:error, {:start, reason}}`, any other failure `{:error, text}`.
   @spec run(map(), String.t(), [String.t()], String.t()) ::
           {:ok, String.t()} | {:error, String.t() | {:start, term()}}
   def run(context, cwd, tools, prompt) do
@@ -34,7 +25,6 @@ defmodule Helyx.Subagent do
         handle = {child, owner}
         :ok = Helyx.Tool.hold(handle)
         result = ask(child, prompt)
-        # A child whose stop left a handle held stays held (`release/2`).
         if report(owner, monitor) == :ok, do: :ok = Helyx.Tool.unhold([handle])
         result
 
@@ -47,8 +37,6 @@ defmodule Helyx.Subagent do
   end
 
   @doc false
-  # Asks the owner of each child for the report of its stop. A child whose
-  # report is not `:ok`, or that has none at the deadline, stays held.
   @spec release([{Session.t(), pid()}], integer()) :: [{Session.t(), pid()}]
   def release(children, deadline) do
     timeout = max(deadline - System.monotonic_time(:millisecond), 0)
@@ -63,8 +51,7 @@ defmodule Helyx.Subagent do
     for {report, child} <- Enum.zip(reports, children), report != {:ok, :ok}, do: child
   end
 
-  # The owner starts the child, so no kill of the Task between the start
-  # and the hold leaves a child that no process stops (ADR 0004).
+  # Spawn a separate owner process to start and stop the child so a kill between start and hold cannot leak it.
   defp start_owner(core, opts, parent) do
     task = self()
 
@@ -83,12 +70,7 @@ defmodule Helyx.Subagent do
     {owner, Process.monitor(owner)}
   end
 
-  # The child is stopped once, at the first ask for the report, at the end of
-  # the Task, or at the end of the parent session, and every ask gets that
-  # report. A Task that returns did not always ask: the hands turn a raise,
-  # a throw, or an exit of `run/2` into its result. The stop acts on the
-  # process that the call started, never on a later instance of its id
-  # (docs/features/agent-tool.md, "The cleanup").
+  # Stop by pid (not id) at most once, caching the stop report for both the task and release/2.
   defp own(pid, {task, task_ref, parent_ref} = watch, report) do
     receive do
       {:report, from, ref} ->
@@ -107,9 +89,6 @@ defmodule Helyx.Subagent do
     end
   end
 
-  # The report of the child's stop from its owner, which `monitor` watches.
-  # An owner that is gone gave its report to the call, which kept the child
-  # held, or it never owned a child.
   defp report(owner, monitor) do
     send(owner, {:report, self(), monitor})
 
@@ -123,9 +102,7 @@ defmodule Helyx.Subagent do
     end
   end
 
-  # The child can end before the subscribe or the prompt reaches it. The task
-  # is a text of the model, not of a user, so it has a product origin and no
-  # user command of it is expanded (`docs/features/skills.md`, decision 9).
+  # Product origin prevents skill/command expansion on model-authored prompts.
   defp ask(child, prompt) do
     with {:ok, _snapshot, ref} <- Session.subscribe(child),
          :ok <- Session.prompt(child, prompt, origin: %{kind: :product, id: child.id}) do
@@ -136,8 +113,6 @@ defmodule Helyx.Subagent do
     end
   end
 
-  # The events of the child's one turn: its last assistant message, or nil,
-  # then its end. Each event is acked, so the child keeps the subscription.
   defp await(child, ref, last) do
     receive do
       {:helyx_event, %Event{} = event} ->

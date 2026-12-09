@@ -1,11 +1,5 @@
 defmodule Helyx.Skills do
   @moduledoc false
-  # The skills of a working directory in the Agent Skills format: the scan
-  # of the `.agents/skills` folders, the catalog of the system prompt, the
-  # load text of the skill tool and of a user command, and the derived
-  # "already loaded" check. A helper module (ADR 0005), called by
-  # `Helyx.ModelContext.Default`, `Helyx.Tool.Skill`, the TUI, and print
-  # mode. The rules and the bounds are in docs/features/skills.md.
 
   defmodule Skill do
     @moduledoc false
@@ -21,21 +15,15 @@ defmodule Helyx.Skills do
   end
 
   @folder ".agents/skills"
-  # The tool name that the catalog tells the model to call.
   @tool "skill"
-  # The skill folders of one scan, in precedence order.
   @max_skills 200
   @max_file_bytes 65_536
   @max_catalog_bytes 16_384
   @max_name_chars 64
   @max_description_chars 1_024
-  # The folder line is capped so that the load text stays under
-  # `Helyx.Message.max_result_bytes/0`: the hands never cut it, and its
-  # first line, which `loaded?/2` reads, stays first.
+  # Cap folder path so load text stays under `max_result_bytes` and Hands never strips the `<skill>` header.
   @max_folder_bytes 4_096
   @max_notice_bytes 1_024
-  # The skills that a summary carries: the bodies, and the bytes of the
-  # whole message.
   @max_carried 5
   @max_carried_bytes 32_768
   @carried_intro "These skills were loaded before the summary above, newest first. " <>
@@ -46,9 +34,6 @@ defmodule Helyx.Skills do
                      "When a task matches a skill, load it with the skill tool before you start, " <>
                      "and follow it."
 
-  # The load text: the cut of `Helyx.Text.truncate/2` with its newline and
-  # notice (at most 257 bytes), the header and the closing line (with a
-  # name of at most 64 bytes), and the folder line.
   if Helyx.Text.max_bytes() + 257 + 2 * (@max_name_chars + 20) + @max_folder_bytes + 80 >
        Helyx.Message.max_result_bytes(),
      do: raise("the skill load text does not fit Helyx.Message.max_result_bytes/0")
@@ -58,8 +43,6 @@ defmodule Helyx.Skills do
   def tool, do: @tool
   def max_catalog_bytes, do: @max_catalog_bytes
 
-  # The skills that the catalog lists, in precedence order, the catalog
-  # section (nil with no skill), and the notices of the scan, in order.
   @spec scan(String.t(), String.t()) :: scan()
   def scan(cwd, home \\ System.user_home!()) do
     {candidates, rest} = cwd |> Path.expand() |> folders(Path.expand(home)) |> candidates()
@@ -85,7 +68,6 @@ defmodule Helyx.Skills do
     }
   end
 
-  # A skill name that a nearer skill holds is hidden and not read.
   defp take(dir, {skills, notices}) do
     name = Path.basename(dir)
 
@@ -101,10 +83,7 @@ defmodule Helyx.Skills do
     end
   end
 
-  # The `.agents/skills` folders that exist, in precedence order: from cwd
-  # up to the git root (or `/`), then the user folder. A folder reached
-  # twice loads once, at its first place, except that the user folder keeps
-  # its own place.
+  # Deduplicate by `(major_device, inode)` while keeping `~/.agents/skills` last in precedence.
   defp folders(cwd, home) do
     user = Path.join(home, @folder)
     user_id = id(user)
@@ -117,8 +96,7 @@ defmodule Helyx.Skills do
     |> Enum.map(fn {path, _id} -> path end)
   end
 
-  # The folders from `dir` up to the first that holds a `.git` entry of any
-  # type (a worktree's `.git` is a file), or up to `/`.
+  # Use `lstat` because a git worktree's `.git` is a regular file, not a directory.
   defp up_to_root(dir) do
     parent = Path.dirname(dir)
 
@@ -127,7 +105,6 @@ defmodule Helyx.Skills do
       else: [dir | up_to_root(parent)]
   end
 
-  # The identity of a folder, or nil when the path is no folder.
   defp id(path) do
     case File.stat(path) do
       {:ok, %File.Stat{type: :directory} = stat} -> {stat.major_device, stat.inode}
@@ -135,9 +112,6 @@ defmodule Helyx.Skills do
     end
   end
 
-  # The skill folders with a `SKILL.md` entry, in order, at most
-  # @max_skills, and the count of the rest. Nothing below a skill folder is
-  # listed; `File.stat/1` follows a symlinked skill folder.
   defp candidates(folders) do
     all =
       for folder <- folders,
@@ -177,9 +151,6 @@ defmodule Helyx.Skills do
     end
   end
 
-  # The skills whose lines fit the cap in order, and the section. From the
-  # first line that does not fit, that skill and every later one are left
-  # out.
   defp catalog(skills) do
     {kept, lines, _left} =
       Enum.reduce_while(skills, {[], [], @max_catalog_bytes - byte_size(@catalog_heading) - 1}, fn
@@ -200,7 +171,6 @@ defmodule Helyx.Skills do
     end
   end
 
-  # The text of a first load, by the skill tool or by a user command.
   @spec text(Skill.t()) :: String.t()
   def text(%Skill{} = skill) do
     folder = Helyx.Text.cap(skill.folder, @max_folder_bytes, :head)
@@ -214,21 +184,15 @@ defmodule Helyx.Skills do
     """
   end
 
-  # The text of a second load.
   @spec note(Skill.t()) :: String.t()
   def note(%Skill{} = skill) do
     "The skill #{skill.name} is already loaded in this session: follow the text of the earlier load. " <>
       "If that text is no longer in your context, read #{Path.join(skill.folder, "SKILL.md")}."
   end
 
-  # True when a user message, or a result of the skill tool that is not an
-  # error, starts with the first line of the load text of `name`.
   @spec loaded?([Helyx.Message.t()], String.t()) :: boolean()
   def loaded?(messages, name), do: Enum.any?(messages, &(load_name(&1) == [name]))
 
-  # The text of the message that carries the skills loaded in `before`, the
-  # messages that a summary covers, and not loaded again in `kept`
-  # (`docs/features/skills.md`, "Bounds"). Nil with no such skill.
   @spec carried([Helyx.Message.t()], [Helyx.Message.t()]) :: String.t() | nil
   def carried(before, kept) do
     loads =
@@ -237,8 +201,6 @@ defmodule Helyx.Skills do
 
     kept_names = MapSet.new(Enum.flat_map(kept, &load_name/1))
 
-    # Each part costs its bytes and the two bytes before it, so the sum is
-    # the size of the joined text.
     {bodies, lines, _left} =
       loads
       |> Enum.reject(fn {name, _message} -> name in kept_names end)
@@ -267,9 +229,6 @@ defmodule Helyx.Skills do
     end
   end
 
-  # The skill name of a load in a list, or []: a user message, or a result
-  # of the skill tool that is not an error, whose text starts with the
-  # header line of the load text.
   defp load_name(%Helyx.Message{content: [%Helyx.Message.Text{text: text} | _]} = message)
        when is_binary(text) do
     with true <- load?(message),
@@ -286,8 +245,7 @@ defmodule Helyx.Skills do
   defp load?(%Helyx.Message{role: :tool_result, tool_name: @tool, is_error: false}), do: true
   defp load?(_message), do: false
 
-  # The text of a load. A user command ends at the last `</skill>` line, so
-  # its arguments stay out.
+  # Strip trailing command args after the closing `</skill>` tag when carrying a `/skill` load.
   defp body(%Helyx.Message{role: :user, content: [%Helyx.Message.Text{text: text} | _]}) do
     case :binary.matches(text, "\n</skill>") do
       [] ->
@@ -301,9 +259,6 @@ defmodule Helyx.Skills do
 
   defp body(%Helyx.Message{content: [%Helyx.Message.Text{text: text} | _]}), do: text
 
-  # The text of a user command `/name args` when `name` is a known skill:
-  # the load text, then a blank line and the arguments when there are any.
-  # nil when the text is no such command.
   @spec expand(String.t(), String.t(), String.t()) :: String.t() | nil
   def expand(text, cwd, home \\ System.user_home!()) do
     with [_, name, args] <- Regex.run(~r/\A\s*\/([a-z0-9-]+)(\s.*|)\z/su, text),
@@ -317,7 +272,6 @@ defmodule Helyx.Skills do
     end
   end
 
-  # The skill of the scan with that name, or nil.
   @spec find(scan(), String.t()) :: Skill.t() | nil
   def find(%{skills: skills}, name), do: Enum.find(skills, &(&1.name == name))
 end

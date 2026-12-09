@@ -1,10 +1,6 @@
 defmodule CodingAgent.Application do
   @moduledoc false
-  # The supervisor of `helyx serve` (`CodingAgent.Serve`). The stop of the
-  # VM (`init:stop/0`, the OTP answer to SIGTERM) stops the application,
-  # and with it the server, in order (docs/features/serve.md). The children
-  # stop in reverse order, so the server stops before the recorder: the
-  # events of its last attempts reach the file.
+  # Start Recorder before Servers so reverse-order shutdown drains telemetry before the recorder stops.
   use Application
 
   @impl true

@@ -5,9 +5,6 @@ defmodule Helyx.Provider.ClaudeCode.Program do
   alias Helyx.HarnessIO.Stream
   alias Helyx.Provider.ClaudeCode.State
 
-  # The `=` form keeps a value that starts with a dash a value (#478).
-  # Claude Code runs with its own native tools, settings, and prompt
-  # (ADR 0016). The stored id holds the digest of these flags.
   @flags ~w(--output-format stream-json --verbose --include-partial-messages --input-format
             stream-json --permission-mode bypassPermissions)
 
@@ -18,8 +15,6 @@ defmodule Helyx.Provider.ClaudeCode.Program do
 
   def stored_id(id), do: HarnessIO.session_id(id, @flags)
 
-  # The resume id event of a fresh harness session; none with no stored
-  # state, which has nothing to resume.
   def resume_events(%State{persist?: false}, _turn_id, _cut), do: []
 
   def resume_events(state, turn_id, cut),
@@ -42,7 +37,7 @@ defmodule Helyx.Provider.ClaudeCode.Program do
     struct!(State, Keyword.merge(keep, fields))
   end
 
-  # `--no-session-persistence` has no stored id, so it is not in the digest.
+  # Use `=` flag syntax so values starting with `-` are not parsed as options.
   def start(state) do
     id = state.resume || uuid()
     session = if state.resume, do: "--resume=" <> id, else: "--session-id=" <> id
@@ -51,7 +46,6 @@ defmodule Helyx.Provider.ClaudeCode.Program do
     HarnessIO.launch(state.exe, flags, state.cwd, %{state | session_id: id})
   end
 
-  # A random version 4 UUID: `--session-id` takes only a UUID.
   def uuid do
     <<a::48, _::4, b::12, _::2, c::62>> = :crypto.strong_rand_bytes(16)
     hex = Base.encode16(<<a::48, 4::4, b::12, 2::2, c::62>>, case: :lower)

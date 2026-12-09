@@ -1,36 +1,15 @@
 defmodule Helyx.Diff do
   @moduledoc false
-  # The `diff` UI block of `edit` and `write` (`docs/features/diff-blocks.md`).
-  # A helper module (ADR 0005): no interface and no registration entry.
 
   alias Helyx.Text
 
-  # The lines around a change that a hunk shows, on each side. Three lines
-  # are enough to place a change in its function or block.
   @context_lines 3
-  # One line of a block, in bytes. A shorter line keeps the block readable
-  # and bounds what one long line adds twice, to `text` and to `hunks`.
   @line_bytes 1_000
-  # The lines of one block, in bytes as `text` writes them, line ends
-  # included and counted once although each line is in `text` and in `hunks`:
-  # the block stays near 50 KB, under the 65,536-byte bound of
-  # `Helyx.UIBlock.check/1` unless JSON escapes many characters.
+  # Each line appears in both `text` and `hunks`, so 24 KiB keeps the UIBlock under 64 KiB.
   @budget_bytes 24_576
-  # The most lines of one middle that the diff searches, on either side. The
-  # search costs O((N+M)·D), so the common first and last lines are taken off
-  # before it. A middle at this count, with every line different, measured
-  # 0.8 s for a block on a 10-core machine with a load average near 18, and
-  # 0.4 s in an earlier run at a lower load; a larger count multiplies that
-  # time, and a tool call is abortable. A middle over this count is not shown.
+  # Cap Myers O((N+M)*D) work after stripping common prefix/suffix lines.
   @max_diff_lines 2_000
-  # The largest text that is split into lines, in bytes: the read bound of the
-  # tools (`Helyx.Text.max_file_bytes/0`), so a file that a tool reads always
-  # splits. A `write` whose provider does not bound the tool arguments can
-  # bring a larger text; it is not split, and the block holds the line counts,
-  # which cost one walk of the text.
   @max_text_bytes Text.max_file_bytes()
-  # The path of the call as the model gave it, cut so that the two header
-  # lines of the text stay bounded.
   @max_path_bytes 1_024
   @cut_marker " …"
 
@@ -76,8 +55,7 @@ defmodule Helyx.Diff do
       else: path |> changed(lines(old_text), lines(new_text), first) |> ends(old_text, new_text)
   end
 
-  # `lines/1` drops the line ends, so a change of only a line end or of the
-  # final newline gives no hunk. The text says so: the file did change.
+  # `lines/1` strips line endings, so flag EOL-only edits explicitly when hunks are empty.
   defp ends(%{"hunks" => [], "path" => path} = block, old_text, new_text)
        when old_text != new_text and not is_map_key(block, "cut"),
        do: %{block | "text" => "#{path}: only the line ends or the final newline changed"}
@@ -102,8 +80,6 @@ defmodule Helyx.Diff do
     }
   end
 
-  # A diff over a bound is not shown, and the text says which count stopped
-  # it. The counts of the changed lines are absent: no search found them.
   defp long(path, written) do
     %{
       "kind" => "diff",
@@ -138,10 +114,6 @@ defmodule Helyx.Diff do
     end
   end
 
-  # The common first and last lines of the two texts. The search runs on the
-  # middle alone, so a large file with a small change costs a walk of its
-  # lines, not a search over all of them. The suffix is taken from what the
-  # prefix left, so the two never overlap.
   defp split(old, new) do
     {prefix, old, new} = prefix(old, new, [])
     {suffix, old, new} = suffix(Enum.reverse(old), Enum.reverse(new), [])
@@ -159,15 +131,12 @@ defmodule Helyx.Diff do
   defp context([]), do: []
   defp context(lines), do: [eq: lines]
 
-  # One side empty has the answer without a search: the myers search costs
-  # O((N+M)²) even then, and those cases are a new file and an emptied one.
+  # Fast-path empty sides to avoid O((N+M)^2) Myers on new or emptied files.
   defp difference([], []), do: []
   defp difference([], new), do: [ins: new]
   defp difference(old, []), do: [del: old]
   defp difference(old, new), do: List.myers_difference(old, new)
 
-  # One row for each line of the two texts, in order, with the old and the
-  # new line number before the row.
   defp rows([], _old, _new, acc), do: Enum.reverse(acc)
 
   defp rows([{:eq, lines} | rest], old, new, acc),
@@ -194,9 +163,6 @@ defmodule Helyx.Diff do
   defp inserted([line | rest], old, new, acc),
     do: inserted(rest, old, new + 1, [{:ins, old, new, line} | acc])
 
-  # The row ranges of the hunks: a change and its context, and two changes
-  # in one hunk when the equal lines between them are at most twice the
-  # context.
   defp ranges(rows) do
     count = length(rows)
 
@@ -222,9 +188,6 @@ defmodule Helyx.Diff do
   defp range({_row, _at}, {ranges, nil, last, gap}), do: {ranges, nil, last, gap}
   defp range({_row, _at}, {ranges, start, last, gap}), do: {ranges, start, last, gap + 1}
 
-  # The hunks of the ranges, in order, until the byte budget is spent. A
-  # hunk that the budget stops is kept with the lines that fit, and every
-  # line after it is left out.
   defp hunks(ranges, rows) do
     rows = List.to_tuple(rows)
     last = tuple_size(rows) - 1
@@ -278,7 +241,6 @@ defmodule Helyx.Diff do
     }
   end
 
-  # A hunk of no line is nil: the budget ran out before its first line.
   defp to_block(%{lines: []}), do: nil
 
   defp to_block(hunk) do
@@ -291,8 +253,6 @@ defmodule Helyx.Diff do
     }
   end
 
-  # A line is its sign and its content, without the line end. A content
-  # over the line bound is cut at a character boundary and marked.
   defp render({tag, _old, _new, line}) do
     {sign(tag) <> display(line), byte_size(line) > @line_bytes}
   end
@@ -329,8 +289,6 @@ defmodule Helyx.Diff do
     ]
   end
 
-  # The lines of a text, without the line ends. A trailing newline ends the
-  # last line and starts no blank one.
   defp lines(""), do: []
 
   defp lines(text) do

@@ -53,9 +53,6 @@ defmodule Helyx.Tool.Write do
   defp diff(path, {:ok, old}, content), do: Helyx.Diff.block(path, old, content)
   defp diff(path, {:error, reason}, _content), do: Helyx.Diff.unreadable(path, reason)
 
-  # The old text is read before the write, so the block shows what changed.
-  # A missing file is an empty old text; a file that the read refuses keeps
-  # the write, and the block says why the diff is absent.
   defp old_text(full) do
     case File.stat(full) do
       {:error, :enoent} -> {:ok, ""}
@@ -64,8 +61,7 @@ defmodule Helyx.Tool.Write do
     end
   end
 
-  # The open of a FIFO or a device blocks or has side effects, so only a
-  # regular file is replaced. Another error of the stat is left to the write.
+  # Reject non-regular files (FIFOs, devices) before opening to avoid blocking or side effects.
   defp regular_or_missing(full) do
     case File.stat(full) do
       {:ok, %File.Stat{type: :regular}} -> :ok

@@ -11,8 +11,6 @@ defmodule CodingAgent.Lease do
   `RELEASE_VSN`, and `mix helyx` sets neither.
   """
 
-  # The build takes one marker for each VM, so that two VMs of one build do
-  # not overwrite or remove each other's lease.
   @prefix ".helyx-lease-"
 
   @typedoc "The lease of a VM: its marker path, or `:none` outside a release."
@@ -81,9 +79,6 @@ defmodule CodingAgent.Lease do
 
   defp live_marker?(_entry), do: false
 
-  # Signal 0 checks for the process and sends nothing. A pid of another user
-  # answers EPERM, so the marker reads as stale; a build of the install has
-  # the user's pids.
   defp live?(pid) do
     case System.cmd("kill", ["-0", Integer.to_string(pid)], stderr_to_stdout: true) do
       {_, 0} -> true

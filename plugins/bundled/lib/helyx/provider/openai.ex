@@ -35,14 +35,10 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  # The longest wait for the next body chunk (Req's `receive_timeout`).
   @chunk_idle_ms 120_000
   @max_key_bytes 4_096
 
   @doc false
-  # The `stream/3` of an endpoint module. The window and the prices of the
-  # model come from `Helyx.ModelInfo`; a bad config entry fails the call
-  # with its key.
   @spec stream(Endpoint.t(), String.t(), Helyx.Context.t(), keyword()) ::
           {:ok, Enumerable.t()} | {:error, term()}
   def stream(endpoint, model, context, opts) do
@@ -57,11 +53,7 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  # An error text comes from the HTTP status and the `type` and `code` of an
-  # error object. The message, the body, and the payload never reach it: a
-  # gateway can echo the key there, also as a copy that overlaps another,
-  # and a mask cannot prove it gone (`docs/adr/0014-hole-proofing-invariants.md`,
-  # invariant 2). Every other event is masked, for an echo in the content.
+  # Never pass raw HTTP bodies/messages/payloads into errors (gateways can echo API keys); redact other events.
   defp text_error({:error, {:http_status, status, body}}, id, key, _mask) do
     {:error,
      ProviderError.reason(
@@ -76,18 +68,11 @@ defmodule Helyx.Provider.OpenAI do
     do:
       {:error, ProviderError.reason(id, :api_error, ErrorText.api(error, key), {:api_error, ""})}
 
-  # The payload of a bad chunk is raw body text, so it does not reach the
-  # text; the tag names the failure.
   defp text_error({:error, {:bad_chunk, _payload}}, _id, _key, _mask),
     do: {:error, {:bad_chunk, ""}}
 
   defp text_error(event, _id, _key, mask), do: redact(event, mask)
 
-  # The environment is a boundary. The key is a bearer token (RFC 6750,
-  # `b64token`). Many JSON encoders escape none of its characters but `/`,
-  # so the mask covers the key as it is and with `\/`. JSON also allows
-  # `\uXXXX` for any character, and some encoders write `+` or `=` that
-  # way; that form is not masked.
   defp key(nil), do: {:ok, nil}
 
   defp key(name) do
@@ -101,8 +86,6 @@ defmodule Helyx.Provider.OpenAI do
   defp key?(key),
     do: byte_size(key) <= @max_key_bytes and key =~ ~r/\A[A-Za-z0-9\-._~+\/]+=*\z/
 
-  # Config is a boundary: a keyword list. The names and the values are
-  # Req's to check.
   defp req_options do
     options = Application.get_env(:helyx_plugins, :openai_req_options, [])
 
@@ -110,8 +93,6 @@ defmodule Helyx.Provider.OpenAI do
       do: {:ok, options},
       else: {:error, {:bad_config, [:openai_req_options]}}
   end
-
-  # Request
 
   defp request(endpoint, model, context, opts, key, req_options) do
     Req.new(
@@ -123,8 +104,7 @@ defmodule Helyx.Provider.OpenAI do
         json: body(endpoint, model, context, opts[:max_output_tokens]),
         into: :self,
         receive_timeout: @chunk_idle_ms,
-        # `post/2` owns the retries and the error responses, a 3xx too;
-        # these override Req's `:default_options`.
+        # Override Req defaults; `post/3` owns retries, redirects, and error responses.
         retry: false,
         redirect: false,
         http_errors: :return
@@ -132,7 +112,6 @@ defmodule Helyx.Provider.OpenAI do
     )
   end
 
-  # Nil also replaces an `auth` of Req's `:default_options`.
   defp auth(nil), do: [auth: nil]
   defp auth(key), do: [auth: {:bearer, key}]
 
@@ -177,9 +156,7 @@ defmodule Helyx.Provider.OpenAI do
     %{role: "tool", tool_call_id: message.tool_call_id, content: Helyx.Message.text(message)}
   end
 
-  # Thinking goes back as `reasoning_content`: Kimi's thinking models need
-  # the reasoning of the tool-call loop replayed to keep their chain, and
-  # models that do not think produce no thinking blocks to send.
+  # Replay thinking as `reasoning_content` for thinking models (e.g. Kimi) across tool-call turns.
   defp message(%Helyx.Message{role: :assistant} = message) do
     %{role: "assistant", content: Helyx.Message.text(message)}
     |> put_reasoning(message)
@@ -210,23 +187,12 @@ defmodule Helyx.Provider.OpenAI do
     }
   end
 
-  # Transport: one lazy stream of body chunks. The request runs when the
-  # session's turn Task consumes the stream, so the async body lands in that
-  # Task's mailbox. `Req.Response.Async` is enumerable, applies
-  # `receive_timeout` between chunks, and cancels the request when the
-  # consumer halts. A transport error while streaming raises, which fails the
-  # turn as `{:task_exit, reason}`. Elements are binaries or one
-  # `{:error, reason}` tuple.
+  # Defer `Req.post/1` until stream consumption so `into: :self` delivers chunks to the turn Task.
   defp chunks(req, meta), do: Stream.flat_map([req], &post(&1, 0, meta))
 
-  # Only a 200 yields body chunks, so no chunk reaches the session before a
-  # retry. The wait runs in the model Task, so an abort kills it at once.
   @max_retries 3
   @max_server_delay_ms 60_000
 
-  # One attempt event per call of `Req.post/1`: the attempt number, the
-  # status or the transport error, the time to the headers, and the retry
-  # decision. The event goes after the decision and before any wait.
   defp post(req, retries, meta) do
     started = System.monotonic_time()
     result = Req.post(req)
@@ -252,12 +218,10 @@ defmodule Helyx.Provider.OpenAI do
         Process.sleep(ms)
         post(req, retries + 1, meta)
 
-      # Fails at once: the body is not read, so it cannot stall the error.
       {:too_long, status, ms} ->
         cancel(result)
         [{:error, {:retry_after_over_limit, status, ms}}]
 
-      # The retries are used up.
       {:wait, _} ->
         [{:error, reason(result)}]
 
@@ -266,14 +230,11 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  # The decision of a delay result, and the wait that it takes. A wait with
-  # no retries left is the give-up: no wait follows it.
   defp decision({:wait, ms}, retries) when retries < @max_retries, do: {:wait, ms}
   defp decision({:wait, _ms}, _retries), do: {:give_up, nil}
   defp decision({:too_long, _status, ms}, _retries), do: {:too_long, ms}
   defp decision(:none, _retries), do: {:fail, nil}
 
-  # No content: ids, counts, and codes only.
   defp emit(meta, attempt, result, duration, decision, wait_ms) do
     :telemetry.execute(
       [:helyx, :provider, :attempt],
@@ -310,18 +271,12 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  # `Req.post/1` returns at the response headers, so a transport error here
-  # comes before any body chunk.
   defp delay({:error, %Req.TransportError{}}, retries), do: {:wait, backoff(retries)}
   defp delay(_result, _retries), do: :none
 
   defp backoff(retries),
     do: round(min(500 * 2 ** retries, 8_000) * (1 - 0.25 * :rand.uniform()))
 
-  # The server's delay in ms: the first valid `retry-after-ms`, else the
-  # first valid `retry-after` in whole seconds or as an HTTP date. A value
-  # that does not parse, is negative, or is longer than `@max_delay_bytes`
-  # bytes is skipped, so the delay in an error term stays small.
   @max_delay_bytes 12
 
   defp server_delay(resp) do
@@ -341,8 +296,6 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  # `Req.Utils` is internal to Req: if an update removes the function, the
-  # compile in precommit fails on the warning.
   defp date_ms(value) do
     with {:ok, date} <- Req.Utils.parse_http_date(value),
          ms when ms >= 0 <- DateTime.diff(date, DateTime.utc_now(), :millisecond) do
@@ -352,11 +305,7 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  # The error body is read only for the structured fields of an error
-  # object, never as text. The read stops past the text bound, so a body
-  # that a server sends without end cannot grow; a body cut there does not
-  # decode, and the text is the status alone. Halting the reduce cancels
-  # the rest of the response.
+  # Bound error body reads so an endless server response cannot stall; halting cancels the stream.
   defp drain(resp) do
     resp.body
     |> Enum.reduce_while("", fn chunk, body ->
@@ -369,17 +318,10 @@ defmodule Helyx.Provider.OpenAI do
     |> String.replace_invalid()
   end
 
-  # The key and its JSON form with `\/`.
+  # Match both raw key and JSON-escaped `\/` form.
   defp mask(nil), do: nil
   defp mask(key), do: :binary.compile_pattern(Enum.uniq([key, String.replace(key, "/", "\\/")]))
 
-  # In every string of every event that is not an error, so in every error
-  # that Core builds from one, each copy of the key and of its `\/` form
-  # becomes `*` of the same length, so no bound on a text changes. A key has
-  # no `*`, so a mask cannot make a new copy. A copy that overlaps one before
-  # it is masked only where the earlier one ends; the moduledoc names the
-  # other holes. An error text does not come through here: it is built from
-  # the status and two structured fields.
   defp redact(term, nil), do: term
 
   defp redact(binary, mask) when is_binary(binary),
@@ -387,7 +329,6 @@ defmodule Helyx.Provider.OpenAI do
 
   defp redact(list, mask) when is_list(list), do: Enum.map(list, &redact(&1, mask))
 
-  # A struct too: `__struct__` is an atom, so it stays.
   defp redact(map, mask) when is_map(map),
     do: map |> Map.to_list() |> redact(mask) |> Map.new()
 

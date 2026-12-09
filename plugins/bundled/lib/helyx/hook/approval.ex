@@ -21,7 +21,7 @@ defmodule Helyx.Hook.Approval do
 
   @behaviour Helyx.Hook
 
-  # Strictest first: of the actions of the rules that match, the first wins.
+  # Strictest first so the highest-priority matching action wins.
   @actions [:deny, :ask, :allow]
 
   @no_client "no user can approve the call in this run: no client that can answer is " <>
@@ -33,9 +33,7 @@ defmodule Helyx.Hook.Approval do
   @doc false
   def max_arguments_bytes, do: @max_arguments_bytes
 
-  # A `limit_ms` that is there is given as it is, so Core refuses a bad
-  # one, nil included, at its start; a broken top gets the default here
-  # and fails at each run, where the error names its path.
+  # Return a present `:limit_ms` raw so Core rejects invalid values at startup.
   @impl true
   def limit(:before_tool) do
     env = env()
@@ -54,8 +52,6 @@ defmodule Helyx.Hook.Approval do
   defp env, do: Application.get_env(:helyx_plugins, :approval_hook)
 
   @doc false
-  # The answer for `call` with the config `env`; public for the tests,
-  # which pass the config.
   def decide(call, env) do
     case action(env, call) do
       {:ok, action, source} ->
@@ -79,7 +75,6 @@ defmodule Helyx.Hook.Approval do
   defp name(%{tool: tool, provider: provider}), do: "#{tool} of #{provider}"
 
   @doc false
-  # The answer for the reply of `Helyx.Hook.ask/1`; public for the tests.
   def asked({:ok, answer}) when answer == %{"decision" => "allow"},
     do: {:allow, "the user allowed the call"}
 
@@ -91,7 +86,6 @@ defmodule Helyx.Hook.Approval do
   def asked({:error, :not_running}), do: {:deny, "the call no longer runs"}
 
   @doc false
-  # The `approval` UI block of `call` (docs/features/ui-blocks.md).
   def request(%{tool: tool, provider: provider, arguments: arguments}) do
     {tool, tool_cut?} = cut(tool, @max_name_bytes)
     {provider, provider_cut?} = cut(provider, @max_name_bytes)
@@ -112,10 +106,6 @@ defmodule Helyx.Hook.Approval do
   defp cut(text, max) when byte_size(text) <= max, do: {text, false}
   defp cut(text, max), do: {Helyx.Text.cap(text, max, :head), true}
 
-  # The action for `call` and whether a rule or the default gave it, or
-  # `{:error, path}` of the first bad value of the config. The config is a
-  # boundary (AGENTS.md): it is checked whole at each run, as it is small
-  # and of the config, not of the model.
   defp action(nil, call), do: action([], call)
 
   defp action(env, call) do
@@ -179,11 +169,9 @@ defmodule Helyx.Hook.Approval do
   end
 
   defp rule?(:tool, tool), do: is_binary(tool)
-  # nil names a Helyx tool: the `provider` of a Helyx tool call.
   defp rule?(:provider, provider), do: is_nil(provider) or is_binary(provider)
   defp rule?(:action, action), do: action in @actions
 
-  # A proper keyword list of the known keys, each at most once: `--`
-  # removes one of each known key, so a key left over is unknown or repeated.
+  # `--` removes each allowed key once, catching both unknown and duplicate keys.
   defp keyword?(value, keys), do: Keyword.keyword?(value) and Keyword.keys(value) -- keys == []
 end

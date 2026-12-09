@@ -1,20 +1,12 @@
 defmodule Helyx.Hook.Command.Run do
   @moduledoc false
-  # Runs the command of `Helyx.Hook.Command` (docs/features/command-hook.md):
-  # `bash -c <command>` under `Helyx.Watchdog`, in its own process group that
-  # the hook Task holds before the command runs, with `input` on standard input
-  # followed by end of file. Standard output and standard error are redirected
-  # to private temp files so the two streams stay separate and a background
-  # child keeping them open does not delay the exit status.
+  # Runs hook commands under `Helyx.Watchdog`, redirecting stdout/stderr to private temp files
+  # so streams stay separate and background children don't delay exit.
 
-  # The bytes kept of each stream: four times the result bound, so a
-  # reason at that bound fits with JSON escapes.
   @max_output_bytes 4 * Helyx.Message.max_result_bytes()
 
   def max_output_bytes, do: @max_output_bytes
 
-  # Returns `{:exit, status, stdout, stdout_cut?, stderr}`,
-  # `{:not_started, reason}`, or `:unreadable`.
   def run(input, command, cwd) do
     with {:ok, _perl} <- find_perl(),
          {:ok, dir} <- make_temp_dir() do
@@ -35,7 +27,7 @@ defmodule Helyx.Hook.Command.Run do
       try do
         case Helyx.Watchdog.start(argv, cwd, :open) do
           {:started, port, _pre, _handles} ->
-            # JSON holds no raw NUL, so the NUL ends the input (`Helyx.Watchdog`).
+            # JSON contains no raw NUL, so `<<0>>` safely signals watchdog stdin EOF.
             Helyx.Watchdog.write(port, [input, <<0>>])
             status = await_exit(port)
             read_result(status, out_path, err_path)
@@ -51,8 +43,6 @@ defmodule Helyx.Hook.Command.Run do
     end
   end
 
-  # `Helyx.Watchdog.start/4` needs perl; the hook has no `check/0` that
-  # reports it at the start of a session, as the bash tool has.
   defp find_perl do
     case System.find_executable("perl") do
       nil -> {:error, "perl not found: the command runs under a perl watchdog"}

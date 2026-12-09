@@ -1,16 +1,12 @@
 defmodule Helyx.Tool.Bash do
   @keep_bytes 4 * Helyx.Text.max_bytes()
 
-  # The time limit of a call, in seconds: the default, and the most that the
-  # `timeout` argument may ask, in the foreground and in the background.
   @default_timeout_s 120
   @max_timeout_s 600
   @default_background_s 3_600
   @max_background_s 86_400
 
-  # The most bytes that a background run writes to its output file.
   @max_output_bytes 64 * 1_048_576
-  # The most bytes of the command in the end of a background run.
   @max_command_bytes 200
 
   @workdir_error "workdir must be a string with no NUL byte"
@@ -88,11 +84,7 @@ defmodule Helyx.Tool.Bash do
     end
   end
 
-  # Port arguments are NUL-terminated C strings: a command with a NUL would
-  # be cut there silently and the result would report success for something
-  # that did not run as given. JSON strings can carry an escaped NUL, so the
-  # model can send one. The session checks its folder at start; the
-  # watchdog enters the folder of the call, so a bad `workdir` fails there.
+  # Reject NUL bytes explicitly because port argv entries are NUL-terminated C strings.
   @impl true
   def run(args, cwd) do
     with {:ok, args} <- Args.check(args, parameters()),
@@ -111,8 +103,6 @@ defmodule Helyx.Tool.Bash do
       else: :ok
   end
 
-  # The schema holds the most of a background run; a foreground run takes
-  # less, which only the tool can say: it depends on `background`.
   defp timeout(nil, true), do: {:ok, @default_background_s}
   defp timeout(nil, false), do: {:ok, @default_timeout_s}
 
@@ -121,9 +111,6 @@ defmodule Helyx.Tool.Bash do
 
   defp timeout(s, _background), do: {:ok, s}
 
-  # A NUL would cut the port argument, as in the command. The watchdog
-  # enters the folder before the command runs, so a folder that is not
-  # there fails the start.
   defp workdir(nil, cwd), do: {:ok, cwd}
 
   defp workdir(path, cwd) do
@@ -135,9 +122,6 @@ defmodule Helyx.Tool.Bash do
   @impl true
   defdelegate release(handles, mode, deadline), to: Helyx.Watchdog.Group
 
-  # The limit is in ms and is whole seconds, as the result gives it in s.
-  # The limit counts from before the start, so it counts the time of the
-  # hold and the marker, but it cannot end those waits.
   defp run_command(command, cwd, limit_ms) do
     deadline = System.monotonic_time(:millisecond) + limit_ms
 
@@ -145,9 +129,6 @@ defmodule Helyx.Tool.Bash do
          do: result(port, add(%Out{}, pre), handles, deadline, limit_ms)
   end
 
-  # A background run takes its place and makes its file before the start,
-  # so a run over the limit, or with no file, starts nothing. The limit
-  # counts from before the start, as in the foreground.
   defp run_background(command, cwd, limit_ms) do
     deadline = System.monotonic_time(:millisecond) + limit_ms
 
@@ -168,7 +149,7 @@ defmodule Helyx.Tool.Bash do
     end
   end
 
-  # `:exclusive`: the file is new, so a link at its path is never followed.
+  # `:exclusive` ensures a new file so symlinks at `path` are never followed.
   defp open(path) do
     case File.open(path, [:write, :exclusive, :raw, :binary]) do
       {:ok, file} ->
@@ -184,7 +165,6 @@ defmodule Helyx.Tool.Bash do
     Helyx.Text.cap(line, @max_command_bytes, :head)
   end
 
-  # `Helyx.Watchdog.start/4` cuts the reason of a failed start.
   defp start(command, cwd) do
     bash = System.find_executable("bash") || "/bin/bash"
 
@@ -194,7 +174,6 @@ defmodule Helyx.Tool.Bash do
     end
   end
 
-  # `out` holds `pre`, perl's own startup output, in front of the output.
   defp result(port, out, handles, deadline, limit_ms) do
     case collect(port, out, deadline) do
       {:timeout, out} ->
@@ -212,14 +191,7 @@ defmodule Helyx.Tool.Bash do
     end
   end
 
-  # The release of an abort, and beside it the read of what the command
-  # writes while it stops (a TERM trap), so that output still goes through
-  # `keep_tail/1` and not into the mailbox unread. The read ends at the exit
-  # status, which needs stdout closed, or at the one deadline of the longest
-  # release. The one deadline bounds every wait here: at it the port closes,
-  # so no more output arrives, and a release still running is killed, as
-  # the hands do, since a kill(1) run has no timeout of its own. The hands
-  # release again at delivery what is still held.
+  # Drain output concurrently with group release so TERM-trap output is bounded instead of piling up in the mailbox.
   defp stop(port, handles, out) do
     deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
     release = Task.async(fn -> release(handles, :cancel, deadline) end)
@@ -240,7 +212,6 @@ defmodule Helyx.Tool.Bash do
   end
 
   @doc false
-  # Public for the direct test of the file bound.
   def render(%Out{} = out) do
     text =
       case out.tail do
@@ -258,10 +229,7 @@ defmodule Helyx.Tool.Bash do
     IO.iodata_to_binary([for(note <- notes, note, do: note), text])
   end
 
-  # Reads until `{:exit, out, status}`, or `{:timeout, out}` at the
-  # monotonic `deadline`. The deadline is checked before each receive: a
-  # message in the mailbox wins over `after`, so a command that keeps
-  # output queued would otherwise never reach the limit.
+  # Check the deadline before receiving so queued port output cannot starve the timeout.
   defp collect(port, out, deadline) do
     case deadline - System.monotonic_time(:millisecond) do
       left when left <= 0 ->
@@ -278,10 +246,6 @@ defmodule Helyx.Tool.Bash do
   end
 
   @doc false
-  # Public for the direct test of the file bound. Keeps the tail in memory
-  # and, for a background run, writes `data` to the file up to
-  # `@max_output_bytes`; `written` counts every byte that the command wrote.
-  # A write that fails ends the writes, and the end says why.
   def add(%Out{} = out, data) do
     {tail, cut?} = keep_tail(out.tail <> data)
     write(%{out | tail: tail, dropped?: out.dropped? or cut?}, data)
@@ -301,11 +265,8 @@ defmodule Helyx.Tool.Bash do
     end
   end
 
-  # Cuts at twice the cap so the copy is amortised, not once per chunk.
-  # The cut can land inside a character; the hands repair the partial
-  # character at the start of the result.
+  # Trim at 2x the cap to amortize copies; any split UTF-8 char at the start is repaired on output.
   @doc false
-  # Public for the direct test of the cut.
   def keep_tail(acc) when byte_size(acc) <= 2 * @keep_bytes, do: {acc, false}
   def keep_tail(acc), do: {binary_part(acc, byte_size(acc) - @keep_bytes, @keep_bytes), true}
 end

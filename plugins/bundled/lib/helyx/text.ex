@@ -1,25 +1,14 @@
 defmodule Helyx.Text do
   @moduledoc false
-  # The text helpers of the bundled plugins: a bounded file read and the
-  # cut of a tool result. A helper module (ADR 0005): no interface and no
-  # registration entry.
 
-  # The cut of a tool result, in lines and in bytes of line content (50
-  # KiB): the defaults measured in `docs/research/coding-tools.md`.
   @max_lines 2000
   @max_bytes 51_200
-  # A notice holds 79 bytes of fixed text and at most six numbers. Each is a
-  # line or byte position within the text, so it has at most 20 digits.
   @max_notice_bytes 256
 
-  # The output of `truncate/2` is at most @max_bytes of lines, one trailing
-  # newline, and one notice line, after the UTF-8 repair. It fits the Core
-  # limit, so Core never cuts the output of `truncate/2` a second time.
+  # Ensure truncated output + notice fits Core's limit so Core never truncates twice.
   if @max_bytes + 1 + @max_notice_bytes > Helyx.Message.max_result_bytes(),
     do: raise("the Helyx.Text cut does not fit Helyx.Message.max_result_bytes/0")
 
-  # The default bound of `read_file/2`, the largest file a tool reads, in
-  # bytes (10 MiB): room for any source file, and small enough to load whole.
   @max_file_bytes 10_485_760
 
   @doc "The line limit of `truncate/2` and `truncate/3`."
@@ -122,26 +111,16 @@ defmodule Helyx.Text do
     end
   end
 
-  # Only a cut last line is truncated with no line after it; an offset past
-  # it returns nothing, so the notice names none.
   defp offset_note(total, total), do: ""
   defp offset_note(last, _total), do: "; read again with offset #{last + 1}"
 
-  # The cut line is always the one at the kept edge: the first line of a
-  # head window, the last line of a tail.
   defp cut_note(nil, _line_number), do: ""
   defp cut_note(bytes, line_number), do: ", line #{line_number} cut at #{bytes} bytes"
 
-  # Valid text, the common case, is returned without a copy.
   defp repair(text), do: if(String.valid?(text), do: text, else: String.replace_invalid(text))
 
-  # One trailing newline ends the last line; more are blank lines that count.
   defp lines(text), do: text |> String.replace_suffix("\n", "") |> String.split("\n")
 
-  # Returns `:all` when every line fits, else the lines within the limits in
-  # the given order, their count, and `nil`. A first line over the byte limit
-  # is cut to the limit from the end kept; the third element is then the
-  # bytes shown of it.
   defp take_within_limits([first | _], keep) when byte_size(first) > @max_bytes do
     shown = cap(first, @max_bytes, keep)
     {[shown], 1, byte_size(shown)}

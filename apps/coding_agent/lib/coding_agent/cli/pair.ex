@@ -1,15 +1,9 @@
 defmodule CodingAgent.CLI.Pair do
   @moduledoc false
-  # The `pair` command and the `--public` address of `serve`
-  # (`docs/features/remote-hands.md`, "Pairing and the public listener").
-  # The command runs on the server machine: it finds the server of the data
-  # folder as a second start does, makes one link with `pair.create`, and
-  # prints it.
 
   alias Helyx.Client.Wire.Connection
   alias Helyx.Transport.WebSocket.Pairing
 
-  # The command, for the data folder `dir`.
   def run(opts, [], dir) do
     with :ok <- switches(opts),
          {:ok, kind, name} <- peer_name(opts),
@@ -23,9 +17,6 @@ defmodule CodingAgent.CLI.Pair do
   def run(_opts, args, _dir),
     do: {:error, "pair takes no directory argument, got: #{inspect(args)}"}
 
-  # `--public host:port`: the host is the address that a link carries, a DNS
-  # name or an IP address; the listener binds every interface, and port 0 is
-  # refused.
   def public_option(nil), do: {:ok, nil}
 
   def public_option(value) when is_binary(value) do
@@ -65,9 +56,7 @@ defmodule CodingAgent.CLI.Pair do
     end
   end
 
-  # The listener binds every interface of both families with one dual-stack
-  # socket when the host has IPv6, and every IPv4 interface otherwise
-  # (`docs/features/remote-hands.md`, "Public listener").
+  # Prefer dual-stack IPv6 unspecified address when the host supports IPv6.
   defp public_ip do
     case :inet.getaddr(~c"::1", :inet6) do
       {:ok, _loopback} -> {0, 0, 0, 0, 0, 0, 0, 0}
@@ -75,7 +64,6 @@ defmodule CodingAgent.CLI.Pair do
     end
   end
 
-  # Exactly one of `--runner` and `--client`.
   defp switches(opts) do
     case Enum.find(Keyword.keys(opts), &(&1 not in [:runner, :client])) do
       nil -> :ok

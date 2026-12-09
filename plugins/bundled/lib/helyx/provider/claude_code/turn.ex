@@ -1,12 +1,5 @@
 defmodule Helyx.Provider.ClaudeCode.Turn do
   @moduledoc false
-  # The turn of `Helyx.Provider.ClaudeCode`, and what reads and writes only
-  # the turn. The functions give the turn's stream events, which the
-  # provider sends with the turn id, and the new turn.
-  # The phases and the interrupt are in
-  # docs/features/long-lived-harness.md, "Turn phases"; the `compact` field
-  # in docs/features/harness-compaction.md. `steers` maps the `uuid` of each
-  # written steer line that the program did not start yet to its `steer_id`.
   defstruct [:id, :uuid, :interrupt, phase: :idle, steers: %{}, compact: nil]
 
   alias Helyx.{Message, ProviderError}
@@ -27,16 +20,12 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
     }
   end
 
-  # The program started the turn's line. A program turn has no
-  # `command_lifecycle`, so a start line of its own uuid keeps its phase;
-  # so does one of a turn whose line started before.
   def start(%__MODULE__{phase: :program} = turn), do: turn
   def start(%__MODULE__{phase: :started} = turn), do: turn
   def start(%__MODULE__{phase: {:steer_wait, _ref}} = turn), do: turn
   def start(%__MODULE__{phase: {:queued, _, _, _}} = turn), do: %{turn | phase: :started}
 
-  # A steer during a held replay goes out after the turn's line, so it
-  # extends the last held chunk.
+  # While replay chunks are still buffered, append steers to the last chunk so they follow the prompt.
   def steer(%__MODULE__{phase: {:queued, _messages, [], _replay?}} = turn, _line),
     do: {true, turn}
 
@@ -47,7 +36,6 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
 
   def steer(turn, _line), do: {true, turn}
 
-  # A pending interrupt now waits for the next `result`.
   def steer_start(%__MODULE__{phase: :program} = turn, uuid),
     do: steer_start(turn, uuid, :program)
 
@@ -60,7 +48,7 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
     {[{:user_message, steer_id}], %{turn | steers: steers, phase: phase, interrupt: interrupt}}
   end
 
-  # A turn that waits for a steer already gave its `result`.
+  # In `:steer_wait`, the prior result already arrived, so pre-mark `:result` as seen.
   def interrupt(%__MODULE__{phase: {:steer_wait, _ref}} = turn, from),
     do: %{turn | interrupt: {:pending, from, MapSet.new([:result])}}
 
@@ -69,9 +57,6 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
   def interrupt_seen(%__MODULE__{interrupt: interrupt} = turn, key),
     do: %{turn | interrupt: seen(interrupt, key)}
 
-  # The interrupt is done when its control response and the turn's `result`
-  # came, or, before its write, when the turn's `result` came: the turn
-  # ended before Helyx wrote the interrupt.
   def interrupt_done?(%__MODULE__{interrupt: {:pending, _from, seen}}),
     do: MapSet.member?(seen, :result)
 
@@ -92,14 +77,10 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
   defp interrupt_unseen({:sent, from, id, seen}, key),
     do: {:sent, from, id, MapSet.delete(seen, key)}
 
-  # The program started the turn's line (`command_lifecycle` `started`).
-  # The atom phases fail `elem/2`, so only `{:steer_wait, ref}` reaches it.
   defguard started?(turn)
            when turn.phase == :started or turn.phase == :program or
                   elem(turn.phase, 0) == :steer_wait
 
-  # A `compact_boundary` gives the compaction event, in any turn
-  # (docs/features/harness-compaction.md, "Stream event").
   def compaction(turn, %{"subtype" => "compact_boundary", "compact_metadata" => %{} = meta}) do
     compact = if turn.compact, do: :compacted
     event = {:compaction, tokens(meta["pre_tokens"]), tokens(meta["post_tokens"])}
@@ -112,7 +93,6 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
 
   def compaction(turn, _line), do: {[], turn}
 
-  # The wire bound of a token count; a count outside it is not known.
   defp tokens(n) when is_integer(n) and n >= 0 and n <= 1_000_000_000, do: n
   defp tokens(_n), do: nil
 
@@ -125,15 +105,12 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
 
   def delta(_delta), do: []
 
-  # The text of an assistant line already came as deltas; only its tool
-  # calls are new.
+  # Assistant text already arrived via deltas; extract only tool calls here.
   def assistant(blocks) do
     for %{"type" => "tool_use", "id" => id, "name" => name, "input" => %{} = input} <- blocks,
         do: {:tool_call, %Message.ToolCall{id: id, name: name, arguments: input}}
   end
 
-  # The tool results of a user line. The session closes the assistant
-  # message at the first result of one of its calls.
   def results(blocks) do
     for %{"type" => "tool_result", "tool_use_id" => id} = block <- blocks do
       status = if block["is_error"] == true, do: :error, else: :ok
@@ -144,11 +121,7 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
   def errors(%{"errors" => errors}) when is_list(errors), do: Enum.filter(errors, &is_binary/1)
   def errors(_result), do: []
 
-  # The terminal of the turn, and the meter after it: a `done` starts a
-  # new usage sum, and an error keeps it for the next `done`. A compaction
-  # turn keeps it too: no message holds its usage, so the cost of the
-  # compaction call goes into the next `done` of the program
-  # (docs/features/harness-compaction.md).
+  # Preserve accumulated meter across compaction turns so compaction cost rolls into the next `:done`.
   def terminal(%{"is_error" => false, "subtype" => "success"}, %{compact: error}, meter)
       when is_binary(error) do
     empty = {:compaction_failed, ""}
@@ -169,14 +142,10 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
     {{:error, error}, meter}
   end
 
-  # The wire values: docs/research/stop-reasons.md.
   defp stop_reason("max_tokens"), do: :max_tokens
   defp stop_reason("refusal"), do: :refused
   defp stop_reason(_stop), do: :end_turn
 
-  # The content of a tool result: a string, or a list of blocks, with a
-  # placeholder for a block that is not text. Any other shape is a contract
-  # break: the clause match fails, the provider stops, and the turn fails.
   defp result_text(text) when is_binary(text), do: text
   defp result_text(blocks) when is_list(blocks), do: Enum.map_join(blocks, "\n", &block_text/1)
 

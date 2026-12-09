@@ -1,41 +1,27 @@
 defmodule Helyx.Provider.Codex.Check do
   @moduledoc false
-  # The shape check of the lines of `Helyx.Provider.Codex`. It reads the
-  # provider state as a map: `due`, `thread`, `resume`, and `persist?`.
+  # Validates state-mutating Codex JSON-RPC frames before dispatch; malformed frames stop the provider.
 
   alias Helyx.{HarnessIO, Message}
   alias Helyx.Provider.Codex.Items
 
   @lost "no rollout found for thread id "
 
-  # The statuses that end a tool item, from the schema of codex 0.157.1
-  # (research note). `imageGeneration` has a free string: every value but
-  # `inProgress` ends it. A type with no status ends at its `item/completed`.
   @ended %{
     "commandExecution" => ~w(completed failed declined),
     "fileChange" => ~w(completed failed declined),
     "mcpToolCall" => ~w(completed failed),
     "collabAgentToolCall" => ~w(completed failed interrupted)
   }
-  # The notifications that clear or confirm turn state, and the statuses
-  # that end a turn.
   @turn_lines ~w(turn/started turn/completed item/started item/completed)
   @turn_ends ~w(completed failed interrupted)
-  # The kinds of a `subAgentActivity` item in the schema of codex 0.157.1.
   @agent_kinds ~w(started interacted interrupted completed)
-  # The one check of every line that changes turn or thread state, before
-  # any state changes: the answers to the due requests, and the turn and
-  # item notifications of this program's thread. Gives nil, or the method of a
-  # line without its full shape (the schema of codex 0.157.1, research
-  # note); that line stops the provider process.
-  # A turn or item notification is never a request, on any thread: such a
-  # line is a protocol fault of the program.
+
   def malformed(%{"id" => _, "method" => method}, _state) when method in @turn_lines,
     do: method
 
   def malformed(%{"id" => _, "method" => _}, _state), do: nil
 
-  # An answer to a due request. Any other answer is dropped.
   def malformed(%{"id" => id} = answer, %{due: due} = state) when is_map_key(due, id),
     do: if(answer?(due[id], answer, state), do: nil, else: due[id])
 
@@ -43,8 +29,6 @@ defmodule Helyx.Provider.Codex.Check do
       when method in @turn_lines and thread == state.thread and is_binary(thread),
       do: if(line?(method, params), do: nil, else: method)
 
-  # A turn or item line of another thread. With no string thread id (the
-  # schema requires one), it can be a line of this thread.
   def malformed(%{"method" => method, "params" => %{"threadId" => thread}}, _state)
       when method in @turn_lines and is_binary(thread),
       do: nil
@@ -53,9 +37,6 @@ defmodule Helyx.Provider.Codex.Check do
 
   def malformed(_object, _state), do: nil
 
-  # An answer is an error object or a result, never both. A resume fails
-  # only with the lost-thread error of the research note, and succeeds only
-  # for the thread it asked for.
   defp answer?(_method, %{"error" => _, "result" => _}, _state), do: false
 
   defp answer?("thread/resume", %{"error" => %{"code" => -32_600, "message" => message}}, state),
@@ -66,8 +47,7 @@ defmodule Helyx.Provider.Codex.Check do
 
   defp answer?("thread/resume", _answer, _state), do: false
 
-  # With no stored state, only a thread that the program reports as
-  # ephemeral is safe (docs/features/harness-no-state.md).
+  # Require Codex to confirm `ephemeral: true` when `persist?: false`.
   defp answer?("thread/start", %{"result" => %{"thread" => %{"id" => thread} = t}}, state)
        when is_binary(thread) and thread != "",
        do: storable?(thread) and (state.persist? or t["ephemeral"] == true)
@@ -97,7 +77,6 @@ defmodule Helyx.Provider.Codex.Check do
 
   defp line?(_method, %{"item" => %{"type" => "subAgentActivity"}}), do: false
 
-  # A tool item leaves the open work only with a status that ends it.
   defp line?(method, %{"turnId" => turn, "item" => %{"type" => type, "id" => id} = item})
        when method in ["item/started", "item/completed"] and is_binary(turn) and is_binary(type) and
               is_binary(id),
@@ -116,7 +95,5 @@ defmodule Helyx.Provider.Codex.Check do
 
   defp ended?(_item), do: true
 
-  # The stored id of the thread (`HarnessIO.session_id/2`) must pass
-  # `Message.resume_id?/1`.
   defp storable?(thread), do: Message.resume_id?(HarnessIO.session_id(thread, []))
 end

@@ -18,8 +18,6 @@ defmodule Helyx.Tool.Question do
                "your answer, and go on."
   @bad_answer "question: the answer of the client did not fit the questions"
 
-  # The most code points of a header. A code point takes at most 4 bytes, so
-  # the byte bound of the schema keeps the count over a short text.
   @header_chars 12
   @header_bytes @header_chars * 4
 
@@ -109,17 +107,12 @@ defmodule Helyx.Tool.Question do
     end
   end
 
-  # The text is a short line, not a copy of the questions, so the largest
-  # request stays under the ask bound.
   defp form([_] = questions),
     do: %{"kind" => "form", "text" => "1 question", "questions" => questions}
 
   defp form(questions),
     do: %{"kind" => "form", "text" => "#{length(questions)} questions", "questions" => questions}
 
-  # Each question in order, or the error of the first bad one. The schema
-  # states the types and the sizes; the rules that it cannot state stay
-  # here: the code points of a header and labels that differ.
   defp checked(questions) do
     questions
     |> Enum.with_index(1)
@@ -131,8 +124,6 @@ defmodule Helyx.Tool.Question do
     end)
   end
 
-  # The fields of a question and of its options, with no other key that the
-  # model sent.
   defp shape(item) do
     options = Enum.map(item["options"], &Map.take(&1, ["label", "description"]))
     item |> Map.take(~w(question header options multi_select)) |> Map.put("options", options)
@@ -154,7 +145,6 @@ defmodule Helyx.Tool.Question do
       else: {:error, "the option labels must differ"}
   end
 
-  # The answer comes from a client, so it is checked against the questions.
   defp result(questions, %{"answers" => answers})
        when is_list(answers) and length(answers) == length(questions) do
     pairs = Enum.zip(questions, answers)

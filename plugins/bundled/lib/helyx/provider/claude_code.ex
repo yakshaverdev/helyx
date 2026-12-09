@@ -14,9 +14,6 @@ defmodule Helyx.Provider.ClaudeCode do
 
   @behaviour Helyx.Provider
 
-  # The wait for the start of an unresolved steer after a `result` that
-  # could not end the turn (`docs/features/long-lived-harness.md`,
-  # "Bounds"). Observed: 0 to 10 ms.
   @steer_wait_ms 5_000
 
   alias Helyx.{HarnessIO, Message, ModelInfo, ProviderError}
@@ -26,9 +23,6 @@ defmodule Helyx.Provider.ClaudeCode do
   import Program, only: [uuid: 0]
 
   @lost "No conversation found with session ID"
-
-  # Every observed `init` lists both (research note): the interrupt needs
-  # `cancel_queued`, and the turn needs `command_lifecycle` `started`.
   @required_caps ["interrupt_cancel_queued_v1", "msg_lifecycle_v1"]
 
   @impl true
@@ -37,13 +31,11 @@ defmodule Helyx.Provider.ClaudeCode do
   @impl true
   defdelegate release(handles, mode, deadline), to: HarnessIO
 
-  # The program starts at the first turn.
   @impl true
   def init(model, _tools, opts) do
     with {:ok, info} <- ModelInfo.lookup(id(), "anthropic", model),
          {:ok, options, resume} <- Program.resume(opts),
          {:ok, exe} <- HarnessIO.find("claude") do
-      # A stored session that is not resumed gives no cost mark.
       state = %State{
         exe: exe,
         model: model,
@@ -56,8 +48,6 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # A program turn that the session did not open gives way: the program
-  # queues the turn's line after it, and drops its lines as before a start.
   @impl true
   def request({kind, id, arg}, from, %State{turn: turn} = state)
       when kind in [:turn, :compact] and (turn.phase == :idle or turn.phase == :program) do
@@ -73,14 +63,10 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # A steer is a user line with a `uuid` of its own. `claude` never
-  # refuses a user line, so the answer is `:ok` at the write, and the steer
-  # is unresolved until the start of its line.
   def request({:steer, id, steer_id, text}, from, %State{turn: %Turn{id: id} = turn} = state) do
     uuid = uuid()
     steer = Replay.user_line(uuid, Replay.user_content(Message.user(text)))
 
-    # A steer during a held replay goes out after the turn's line.
     {write?, turn} = Turn.steer(turn, steer)
     if write?, do: HarnessIO.write(state, steer)
 
@@ -88,28 +74,21 @@ defmodule Helyx.Provider.ClaudeCode do
     {:ok, [{:reply, from, :ok}], %{state | turn: turn}}
   end
 
-  # The terminal of the turn went out first: nothing reached the program.
   def request({:steer, _id, _steer_id, _text}, from, state),
     do: {:ok, [{:reply, from, :rejected}], state}
 
-  # A `result` that the turn holds for an unresolved steer counts as the
-  # turn's `result` for the interrupt, until a steer starts.
   def request({:interrupt, id}, from, %State{turn: %Turn{id: id} = turn} = state) do
     {actions, state} = interrupt(%{state | turn: Turn.interrupt(turn, from)})
     {:ok, actions, state}
   end
 
-  # The turn already ended.
   def request({:interrupt, _id}, from, state), do: {:ok, [{:reply, from, :ok}], state}
 
   def request(:idle_close, from, %State{tasks: [], notified?: false, turn: turn} = state)
       when turn.phase == :idle,
       do: request(:close, from, state)
 
-  # A program turn starts 100 to 150 ms after the `task_notification`, with
-  # `tasks` already empty (research note): one `:busy` waits for it. A
-  # program turn that runs, which the session did not open, also keeps the
-  # program: the session is idle, so no Helyx turn is open here.
+  # Stay open across a `task_notification` gap (~100-150ms before a program turn starts) or active program turn.
   def request(:idle_close, from, state),
     do: {:ok, [{:reply, from, :busy}], %{state | notified?: false}}
 
@@ -118,8 +97,6 @@ defmodule Helyx.Provider.ClaudeCode do
 
   def request(:close, from, state), do: {:ok, [], HarnessIO.close(state, from)}
 
-  # Helyx does not know whether the program will start the steer, so the
-  # program stops.
   @impl true
   def info({:timeout, ref, :steer_wait}, %State{turn: %Turn{phase: {:steer_wait, ref}}} = state),
     do: {:stop, :steer_not_started, state}
@@ -129,13 +106,12 @@ defmodule Helyx.Provider.ClaudeCode do
       {:lines, actions, state} -> read(actions, state)
       {:closed, from} -> {:ok, [{:reply, from, :ok}], HarnessIO.update(state, port: nil)}
       {:exit, status} -> {:stop, {:claude_code_exit, status}, state}
-      # A message of a closed port, such as the port of a lost session.
       :other -> {:ok, [], state}
     end
   end
 
   defp read(actions, %State{stream: %{terminal: nil}} = state), do: {:ok, actions, state}
-  # A close waits for the lost program's exit, which answers it.
+
   defp read(actions, %State{stream: %{terminal: :lost, closing: nil}} = state),
     do: relaunch(actions, state)
 
@@ -144,15 +120,11 @@ defmodule Helyx.Provider.ClaudeCode do
   defp read(actions, %State{stream: %{terminal: {:error, reason}}} = state),
     do: {:stop, reason, actions, state}
 
-  # A fresh session with no turns yet has nothing to compact, so no program
-  # starts for a compaction; otherwise the running (or resumed) program handles it.
+  # Avoid spawning a program just to fail compaction on an empty session.
   defp program(%State{resume: nil, sent?: false} = state, :compact), do: state
   defp program(state, _kind), do: Program.ensure(state)
 
-  # The program of a lost session exits by itself, with nothing run (research
-  # note). A fresh one takes its place, and a turn written to the lost one goes
-  # to it with the replay. The steers are dropped, not written again, and each
-  # gets a notice; the new session starts a meter with the window of config.
+  # Lost resumed sessions exit without running; relaunch fresh and replay the transcript.
   defp relaunch(actions, state) do
     turn = %{state.turn | steers: %{}}
     fresh = Program.replace(state, turn: turn, meter: Meter.start(nil, state.meter.config_window))
@@ -172,13 +144,9 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # A compaction with no history in the program yet fails and writes nothing.
   defp write_turn(%State{turn: %Turn{compact: :asked}, resume: nil, sent?: false} = state),
     do: {:ok, [{:event, state.turn.id, HarnessIO.no_history(id())}], %{state | turn: %Turn{}}}
 
-  # The prompt is the user messages at the end of the transcript; a resumed
-  # harness session, or one that took a turn, has the rest. An open turn over
-  # the replay bound fails the turn with a typed error, not a silent cut.
   defp write_turn(%State{turn: %Turn{phase: {:queued, messages, _, _}} = turn} = state) do
     {prompt, history} = HarnessIO.split_prompt(messages)
     content = Enum.flat_map(prompt, &Replay.user_content/1)
@@ -196,14 +164,7 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # Interrupt
-
-  # A fresh program lists its capabilities only in the `init` line of its
-  # first query, after the start of the turn's line: the interrupt waits
-  # for it, within the interrupt bound. After a replay it also waits for the
-  # start of the turn's line, because `cancel_queued` could drop replay lines
-  # and leave a harness session with part of the history
-  # (docs/features/long-lived-harness.md, "The interrupt").
+  # Defer interrupt until `init` (caps verified) and past replay (`cancel_queued` would drop replay lines).
   defp interrupt(%State{init?: false} = state), do: {[], state}
   defp interrupt(%State{turn: %Turn{phase: {:queued, _, _, true}}} = state), do: {[], state}
 
@@ -219,15 +180,10 @@ defmodule Helyx.Provider.ClaudeCode do
     {[], %{state | turn: %{turn | interrupt: {:sent, from, id, seen}}}}
   end
 
-  # The interrupt is done when both its control response and the turn's
-  # `result` came, in either order: a turn that ended just before the
-  # interrupt gives its `result` first. A response that cancelled the
-  # turn's line is the end of the turn: no `result` comes for a cancelled
-  # line (research note).
+  # Interrupt completes once both control_response and turn result arrive (in either order).
   defp interrupt_progress(%State{turn: turn} = state, key) do
     turn = Turn.interrupt_seen(turn, key)
 
-    # A turn that ended before Helyx wrote the interrupt gets no interrupt.
     if Turn.interrupt_done?(turn),
       do: answer_interrupt(%{state | turn: turn}, :ok),
       else: {[], %{state | turn: turn}}
@@ -241,23 +197,16 @@ defmodule Helyx.Provider.ClaudeCode do
   defp answer_interrupt(%State{turn: turn} = state, answer),
     do: {[{:reply, Turn.interrupt_from(turn), answer}], %{state | turn: %Turn{}}}
 
-  # Output
-
-  # The set of live background tasks, sent whole at each change, also
-  # between turns (research note).
   defp translate(%{"type" => "system", "subtype" => "background_tasks_changed"} = line, state),
     do: {[], %{state | tasks: line["tasks"]}}
 
   defp translate(%{"type" => "system", "subtype" => "task_notification"}, state),
     do: {[], %{state | notified?: true}}
 
-  # A sub-agent's own messages stay inside the harness.
+  # Drop sub-agent events; only top-level harness messages surface to Helyx.
   defp translate(%{"parent_tool_use_id" => parent}, state) when parent != nil, do: {[], state}
 
-  # Each query of the program repeats the init line. An `init` with no
-  # Helyx turn starts a program turn (#240): every user line that Helyx
-  # writes belongs to a turn until its start, so the program started this
-  # query by itself.
+  # An `init` while idle means `claude` started an unsolicited program turn (e.g. background task completion).
   defp translate(%{"type" => "system", "subtype" => "init"} = init, state) do
     caps = if is_list(init["capabilities"]), do: init["capabilities"], else: []
     missing = @required_caps -- caps
@@ -283,10 +232,6 @@ defmodule Helyx.Provider.ClaudeCode do
        ),
        do: resume_interrupt(%{state | turn: Turn.start(turn)})
 
-  # The program took a steer: in the running model call after a tool
-  # result, or as a program turn of its own after a `result`. That turn
-  # stays in the Helyx turn, so a pending interrupt now waits for its
-  # `result`.
   defp translate(
          %{"type" => "command_lifecycle", "state" => "started", "command_uuid" => uuid},
          %State{turn: %Turn{steers: steers} = turn} = state
@@ -299,9 +244,7 @@ defmodule Helyx.Provider.ClaudeCode do
          %State{turn: %Turn{uuid: uuid, interrupt: {:sent, _from, id, _seen}}} = state
        )
        when is_binary(id) do
-    # Only `still_queued` exactly `[]` confirms that no queued work
-    # remains; a missing or other value answers an error (ADR 0007). A
-    # `cancelled` that is not a list stops the provider.
+    # Require `still_queued: []` explicitly; a cancelled turn emits no `result`.
     case response do
       %{"subtype" => "success", "response" => %{"still_queued" => []} = body} ->
         if :lists.member(uuid, body["cancelled"]),
@@ -317,9 +260,7 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # Every control request gets an error. The program runs with
-  # `bypassPermissions` and no `--permission-prompt-tool`, so no approval
-  # comes (research note); one that comes is refused (ADR 0007).
+  # Refuse any unexpected control_request explicitly so `claude` does not hang waiting.
   defp translate(%{"type" => "control_request", "request_id" => id}, state)
        when is_binary(id) do
     response = %{subtype: "error", request_id: id, error: "not supported by Helyx"}
@@ -327,10 +268,6 @@ defmodule Helyx.Provider.ClaudeCode do
     {[], state}
   end
 
-  # A result before `started` of the turn's line is not the turn's: the
-  # result of a replayed line, of a program turn that the program started
-  # by itself, or of the turn's own line (#246). The result of a lost
-  # session comes before any `init` and before `started`.
   defp translate(%{"type" => "result"} = result, state) do
     state = %{state | meter: Meter.result(state.meter, result)}
 
@@ -342,13 +279,10 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
-  # The model lines before `started` of the turn's line belong to no Helyx
-  # turn, as between turns: a program turn has no `command_lifecycle`. The
-  # meter still reads them: their calls are in the program's totals.
+  # Ignore events before our turn starts, but still meter assistant lines for program totals.
   defp translate(object, %State{turn: turn} = state) when not started?(turn),
     do: {[], %{state | meter: Meter.line(state.meter, object)}}
 
-  # Compaction lines; a compaction turn's model lines stay in the program.
   defp translate(%{"type" => type} = line, %State{turn: turn} = state)
        when type == "system" or (turn.compact != nil and type in ~w(stream_event assistant user)),
        do: emit(state, Turn.compaction(turn, line))
@@ -378,11 +312,7 @@ defmodule Helyx.Provider.ClaudeCode do
 
   defp translate(_object, state), do: {[], state}
 
-  # A result before `started` while replay chunks are held answers the
-  # replayed user line that ends the last written chunk, so the next chunk
-  # goes out. Only a result with `num_turns` exactly 0 can be one: a
-  # replayed line makes no model call, and a program turn makes one
-  # (research note, "Program turns").
+  # Only `num_turns: 0` results acknowledge a `shouldQuery: false` replay chunk; advance to the next chunk.
   defp release(
          %{"num_turns" => 0},
          %State{turn: %Turn{phase: {:queued, messages, [next | chunks], replay?}} = turn} = state
@@ -396,10 +326,7 @@ defmodule Helyx.Provider.ClaudeCode do
   defp emit(state, {events, turn}),
     do: {for(event <- events, do: {:event, turn.id, event}), %{state | turn: turn}}
 
-  # Only `queued_turn_count` exactly 0 ends the turn: a positive count keeps
-  # it open, and any other value stops the program, because it does not
-  # confirm that no queued work remains (ADR 0007). The count comes before
-  # the interrupt, so a pending interrupt never answers `:ok` on it.
+  # Require `queued_turn_count: 0` before ending or completing an interrupt; any other shape stops the provider.
   defp turn_result(%{"queued_turn_count" => n}, state) when is_integer(n) and n > 0,
     do: {[], state}
 
@@ -410,10 +337,7 @@ defmodule Helyx.Provider.ClaudeCode do
        when is_tuple(interrupt),
        do: interrupt_progress(state, :result)
 
-  # An unresolved steer keeps the turn: `claude` reads a line that came
-  # before this `result` after it and runs it as a turn of its own
-  # (research note). The turn waits #{@steer_wait_ms} ms for its start,
-  # then for the next `result`.
+  # Keep the turn open while a written steer hasn't started yet; `claude` runs it after this result.
   defp turn_result(
          %{"queued_turn_count" => 0},
          %State{turn: %Turn{steers: steers, phase: phase} = turn} = state
@@ -428,7 +352,6 @@ defmodule Helyx.Provider.ClaudeCode do
     {[], %{state | turn: %{turn | phase: phase}}}
   end
 
-  # The session closes the open assistant message at the terminal.
   defp turn_result(%{"queued_turn_count" => 0} = result, state) do
     {terminal, meter} = Turn.terminal(result, state.turn, state.meter)
     {[{:event, state.turn.id, terminal}], %{state | turn: %Turn{}, meter: meter}}
@@ -437,8 +360,6 @@ defmodule Helyx.Provider.ClaudeCode do
   defp turn_result(_result, state),
     do: {[], HarnessIO.update(state, terminal: {:error, :no_queued_turn_count})}
 
-  # Only the first line of a resumed program can say that the session is
-  # lost; it comes before any `init`.
   defp lost?(result, state) do
     state.resume != nil and not state.init? and
       Enum.any?(Turn.errors(result), &String.starts_with?(&1, @lost))

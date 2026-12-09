@@ -60,7 +60,6 @@ defmodule Helyx.Tool.Schedule do
     end
   end
 
-  # The Hub checks each value with the rules of `hub.schedules.create`.
   defp params(args) do
     Map.merge(
       %{"session" => args["id"], "at" => args["at"], "prompt" => args["prompt"]},
@@ -78,7 +77,6 @@ defmodule Helyx.Tool.Schedule do
 
   defp made({:error, reason}), do: {:error, Coordinator.text(reason)}
 
-  # The Hub owns the bounds (`Helyx.Hub.Params`); the text reads them.
   defp bounds, do: Helyx.Hub.Params.schedule_bounds()
   defp days, do: div(bounds().max_ahead_s, 86_400)
   defp every, do: "#{bounds().every_s.first} to #{bounds().every_s.last}"

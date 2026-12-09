@@ -13,13 +13,8 @@ defmodule Helyx.Tool.SessionRead do
   alias Helyx.{Coordinator, Message, Session}
   alias Helyx.Tool.Args
 
-  # The newest messages that a read takes, the most of a snapshot tail.
   @tail 1_000
-  # The bytes of transcript that a child reads with the question; the result
-  # without a question has the bound of every tool result.
   @child_bytes 262_144
-  # The bound of a question: the text of a child prompt is the question and
-  # the transcript, far under `Helyx.Session.max_text_bytes/0`.
   @max_question_bytes 16_384
   @left_out "[earlier messages left out]\n\n"
 
@@ -65,7 +60,6 @@ defmodule Helyx.Tool.SessionRead do
     end
   end
 
-  # The child stays held while its owner reports no stop (`Helyx.Subagent`).
   @impl true
   def release(children, _mode, deadline), do: Helyx.Subagent.release(children, deadline)
 
@@ -85,11 +79,7 @@ defmodule Helyx.Tool.SessionRead do
   defp budget(""), do: Message.max_result_bytes()
   defp budget(_question), do: @child_bytes
 
-  # The snapshot is read and rendered in a process of its own: its
-  # subscription ends with it, so no event of the session reaches the Task
-  # of the call, and the Task holds only the text within the budget. A
-  # session that a stop unloaded is read from its file, with no process
-  # (docs/features/idle-unload.md).
+  # Subscribe in a short-lived Task so the subscription drops immediately and doesn't flood our mailbox.
   defp read(session, budget) do
     task =
       Task.async(fn ->
@@ -103,8 +93,6 @@ defmodule Helyx.Tool.SessionRead do
     Task.await(task, :infinity)
   end
 
-  # A stopped session is read from the store, as a live idle session is read
-  # from its snapshot: no turn, the same messages, the same budget.
   defp read_saved(%Session{core: core, id: id}, budget) do
     with dir when is_binary(dir) <- Helyx.Core.config(core, :sessions_dir),
          {:ok, resumed} <- Helyx.Store.load_session(Helyx.Core.store(core), id) do
@@ -122,7 +110,6 @@ defmodule Helyx.Tool.SessionRead do
       "Answer the question from the transcript of a session below. Give only the answer.\n\n" <>
         "Question: " <> question <> "\n\nTranscript:\n\n" <> text
 
-    # The child reads the text of its prompt and runs no tool.
     case Helyx.Subagent.run(env.context, cwd, [], prompt) do
       {:error, {:start, reason}} ->
         {:error, "session_read: the helper agent did not start: " <> Coordinator.text(reason)}
@@ -135,16 +122,11 @@ defmodule Helyx.Tool.SessionRead do
     end
   end
 
-  # The newest messages that fit in `budget` bytes with the head line, in
-  # order. A message that does not fit is cut to its end and is the last
-  # one kept, so the text never passes the budget.
   @doc false
   def render(id, snapshot, budget) do
     render_body(id, snapshot.messages, snapshot.turn != nil, snapshot.older > 0, budget)
   end
 
-  # The text of the messages, with the head line and a note when messages are
-  # left out.
   defp render_body(id, messages, turn?, older?, budget) do
     state = if turn?, do: "a turn runs", else: "no turn runs"
     head = "session #{id}, #{state}\n\n"

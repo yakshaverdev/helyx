@@ -44,9 +44,7 @@ defmodule Helyx.Provider.Codex do
     end
   end
 
-  # Reads the program's lines until `initialize` has its answer. The connect kill of Core
-  # bounds the wait. Only the port's messages are taken: any other stays for the provider
-  # loop.
+  # Receive only port messages during `initialize` so non-port messages stay queued for the main loop.
   defp handshake(%State{stream: %{port: port}} = state) do
     message =
       receive do
@@ -72,7 +70,6 @@ defmodule Helyx.Provider.Codex do
     actions(thread(state))
   end
 
-  # A fresh thread has no history yet.
   def request({:compact, id, _text}, from, %State{phase: :idle} = state)
       when state.thread == nil and state.resume == nil,
       do: {:ok, [{:reply, from, :ok}, {:event, id, HarnessIO.no_history(id())}], state}
@@ -82,16 +79,12 @@ defmodule Helyx.Provider.Codex do
     actions(thread(state))
   end
 
-  # An open command, and a child thread's work, outlive `turn/interrupt`
-  # (#198, #226), so the abort stops the program instead.
   def request({:interrupt, id}, from, state) do
     if State.turn_id(state) == id,
       do: interrupt(state, from),
       else: actions(reply(state, from, :ok))
   end
 
-  # A steer of the running turn goes out as `turn/steer`; the server checks
-  # `expectedTurnId`. After `turn/completed` nothing goes out.
   def request(
         {:steer, id, steer_id, text},
         from,
@@ -116,7 +109,6 @@ defmodule Helyx.Provider.Codex do
   def request({:steer, _id, _steer_id, _text}, from, state),
     do: actions(reply(state, from, :rejected))
 
-  # No tool item outlives a turn; a child thread's work belongs to the program.
   def request(:idle_close, from, %State{agents: agents} = state)
       when map_size(agents) > 0,
       do: actions(reply(state, from, :busy))
@@ -139,13 +131,7 @@ defmodule Helyx.Provider.Codex do
     end
   end
 
-  # Output
-
-  # At `turn/completed`: the terminal, the answer to an interrupt, and the
-  # phase back to idle. A tool item still open outlives its turn (#198),
-  # whatever the status, and so does a child thread of an aborted turn, so
-  # the provider process stops instead: the release TERMs the program, which
-  # ends its commands, before a next turn starts.
+  # Stop the provider if a tool item or aborted child agent outlives `turn/completed` so release TERMs it.
   defp end_turn(%State{} = state, result) do
     compact? = State.compaction?(state)
 
@@ -158,7 +144,6 @@ defmodule Helyx.Provider.Codex do
     end
   end
 
-  # Why the turn's work can outlive its end, or nil.
   defp outlives(state) do
     cond do
       command?(state) -> :command_running
@@ -170,12 +155,9 @@ defmodule Helyx.Provider.Codex do
 
   defp command?(state), do: "commandExecution" in Map.values(state.items.open)
 
-  # A child thread of the running turn has open work. Every turn id in
-  # `agents` is a string (`Check`), so a turn with no program turn has none.
   defp agent?(state), do: State.program(state) in Map.values(state.agents)
 
-  # Puts the line's events in `out`, in order with the replies of the same
-  # chunk; the events list of `HarnessIO.lines/3` stays empty.
+  # Buffer events into `state.out` to preserve ordering with replies emitted in the same chunk.
   defp translate(object, state) do
     case Check.malformed(object, state) do
       nil ->
@@ -187,7 +169,6 @@ defmodule Helyx.Provider.Codex do
     end
   end
 
-  # A request of the server (it has an id and a method): an approval goes to Core (`Approvals`).
   defp dispatch(%{"id" => _, "method" => _} = request, state),
     do: Approvals.dispatch(request, state)
 
@@ -199,7 +180,6 @@ defmodule Helyx.Provider.Codex do
   defp dispatch(%{"method" => "thread/tokenUsage/updated"} = line, state),
     do: {[], %{state | items: Items.usage(line, state.thread, State.program(state), state.items)}}
 
-  # Only this program's thread counts: a sub-agent's stays in the harness.
   defp dispatch(%{"method" => method, "params" => %{"threadId" => thread} = params}, state)
        when thread == state.thread and is_binary(thread),
        do: turn_notification(method, params, state)
@@ -211,11 +191,9 @@ defmodule Helyx.Provider.Codex do
     {[], state}
   end
 
-  # The program has no such thread: a fresh one starts on the same run.
   defp answered("thread/resume", %{"error" => _}, state),
     do: {[], Program.open_thread(%{state | resume: nil})}
 
-  # The thread's digest is the session's (`HarnessIO.resumable/2`).
   defp answered("thread/resume", _response, state),
     do: {[], Turn.opened(%{state | thread: state.resume})}
 
@@ -231,9 +209,7 @@ defmodule Helyx.Provider.Codex do
             ],
        do: {[], Turn.answer(method, response, state)}
 
-  # Only the exact error of a steer that crossed the turn's end confirms
-  # that the program did not take it (research note). The error of a turn
-  # id mismatch has no verified exact form, so it is unknown, as any other.
+  # Only this exact RPC error guarantees Codex did not consume the steer; other errors stay ambiguous.
   defp answered("turn/steer", %{"id" => id} = response, state) do
     {from, asked} = Map.pop!(state.asked, id)
     state = %{state | asked: asked}
@@ -253,7 +229,6 @@ defmodule Helyx.Provider.Codex do
   defp answered(method, response, state),
     do: {[], HarnessIO.update(state, terminal: {:error, Turn.failure(method, response)})}
 
-  # Only the turn of the `turn/start` answer, which comes first.
   defp turn_notification(
          "turn/started",
          %{"turn" => %{"id" => turn}},
@@ -280,14 +255,10 @@ defmodule Helyx.Provider.Codex do
        ),
        do: {[], end_turn(state, result)}
 
-  # The end of a turn that did not start, or that already ended.
   defp turn_notification("turn/completed", _params, state),
     do: {[], HarnessIO.update(state, terminal: {:error, :turn_not_asked})}
 
-  # A child thread's work outlives its turn: its `completed` item can come
-  # with the id of an ended turn (#226), and only it confirms that the work
-  # ended. An item of another kind belongs to the running turn; one of any
-  # other turn stops the provider process as an item of an ended turn.
+  # Sub-agent completion may arrive referencing an ended turn; accept it on any turn.
   defp turn_notification(
          method,
          %{"item" => %{"type" => "subAgentActivity", "kind" => "completed"} = item},
@@ -314,15 +285,12 @@ defmodule Helyx.Provider.Codex do
        when is_binary(turn),
        do: notification(method, params, state)
 
-  # An item of a turn that is not the running one, such as the late
-  # `item/completed` of a command that `turn/interrupt` left running.
   defp turn_notification("item/" <> _, %{"turnId" => turn}, state) when is_binary(turn),
     do: {[], HarnessIO.update(state, terminal: {:error, :item_of_ended_turn})}
 
   defp turn_notification(_method, _params, state), do: {[], state}
 
-  # The interrupt of the open turn: an open command or a child thread's work
-  # answers an error, and Core then stops the program.
+  # Open commands and child agents outlive `turn/interrupt`, so fail interrupt and let Core stop the program.
   defp interrupt(state, from) do
     cond do
       command?(state) -> actions(reply(state, from, {:error, :command_running}))
@@ -331,9 +299,6 @@ defmodule Helyx.Provider.Codex do
     end
   end
 
-  # The program took a steer: its `userMessage` item carries the steer id. The session
-  # drops an id that is not a sent steer of its turn, and a repeated one
-  # (`Helyx.Provider`). The prompt's item has `clientId` null (research note).
   defp notification(
          "item/started",
          %{"item" => %{"type" => "userMessage", "clientId" => id}},
@@ -346,8 +311,6 @@ defmodule Helyx.Provider.Codex do
     {events, items} = Items.notification(method, params, state.items)
     {events, %{state | items: items}}
   end
-
-  # Input
 
   defp thread(%State{thread: nil} = state), do: Program.open_thread(state)
   defp thread(state), do: Turn.opened(state)

@@ -46,8 +46,6 @@ defmodule Mix.Tasks.Helyx.Stats do
     end
   end
 
-  # The rule of CodingAgent.CLI: application env so that a test points the
-  # report at its own directory.
   defp sessions_dir do
     Application.get_env(:coding_agent, :sessions_dir) || Path.expand("~/.helyx/sessions")
   end

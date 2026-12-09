@@ -79,8 +79,6 @@ defmodule Helyx.Tool.SessionSend do
     end
   end
 
-  # The text to the loaded session; a stop in flight loads it once more
-  # (`Helyx.Send`, docs/features/idle-unload.md).
   defp sent(env, id, text, disposition, session) do
     result =
       Helyx.Send.text(
@@ -100,10 +98,6 @@ defmodule Helyx.Tool.SessionSend do
     end
   end
 
-  # A session that its idle stop unloaded loads first, through the Hub, as a
-  # wire client does: the place of the user's live sessions and the starter
-  # (docs/features/idle-unload.md). The sender loads it again if it stops
-  # while the text is in flight.
   defp loaded(env, id) do
     session = Coordinator.session(env, id)
 

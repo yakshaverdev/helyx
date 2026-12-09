@@ -1,12 +1,6 @@
 defmodule Helyx.Send do
   @moduledoc false
-  # The one path of a text to a session that a stop may unload
-  # (docs/features/idle-unload.md). The session can stop between the check
-  # that it runs and the text: its idle timer message comes first in its
-  # mailbox, and the call then gets no reply while its file is complete. A
-  # sender loads the session once and sends again, so no sender repeats that
-  # retry. It sends again only when the first send proves that the session
-  # took nothing; any other end may have taken the text.
+  # Reloads and retries once only when `:noproc` or `{:shutdown, :idle}` proves the send wasn't delivered.
 
   alias Helyx.Session
 

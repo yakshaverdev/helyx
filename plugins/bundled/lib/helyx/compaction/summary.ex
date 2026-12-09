@@ -1,9 +1,6 @@
 defmodule Helyx.Compaction.Summary do
-  # The recent tokens that a summary keeps, and the reserve under the
-  # window that starts an automatic summary.
   @keep_tokens 20_000
   @reserve_tokens 16_384
-  # The bytes of one tool result in the input of the summary call.
   @max_result_bytes 2_000
 
   @moduledoc """
@@ -68,8 +65,6 @@ defmodule Helyx.Compaction.Summary do
     end
   end
 
-  # The summary, then the messages from its first kept message on, or all
-  # of them when the ModelContext removed that message.
   defp with_summary(context, nil), do: context
 
   defp with_summary(context, summary) do
@@ -79,8 +74,7 @@ defmodule Helyx.Compaction.Summary do
 
     {before, kept} = Enum.split(context.messages, start(context.messages, summary))
 
-    # A message that the ModelContext added has no id: the summary does not
-    # cover it, so it stays after the summary.
+    # Preserve synthetic ModelContext-injected messages (`id == nil`) after the summary.
     added = Enum.filter(before, &is_nil(&1.id))
     %{context | messages: [Message.user(framed) | added ++ kept]}
   end
@@ -108,15 +102,8 @@ defmodule Helyx.Compaction.Summary do
     end
   end
 
-  # The index of the first kept message: the first user or assistant
-  # message with an id after `start`, at or after the last index from which the
-  # messages to the end hold the keep, else the last such message. Nil
-  # when the messages from `start` on hold less than the keep, or no
-  # message can start the kept part.
   defp cut(messages, start) do
-    # Only the messages from `start` on count: the part before it is
-    # summarized already (#838). `keep_from` counts down from the last
-    # index of `messages`, so `from` stays an index into `messages`.
+    # Count only unsummarized messages from `start` onward; `keep_from` counts down from the tail index.
     sizes = messages |> Enum.drop(start) |> Enum.map(&div(Message.bytes(&1), 4))
 
     with from when from != nil <- keep_from(Enum.reverse(sizes), length(messages) - 1, 0) do
@@ -169,9 +156,7 @@ defmodule Helyx.Compaction.Summary do
   defp block(_label, %Message.ToolCall{name: name, arguments: args}),
     do: "[Assistant tool call]: #{name} #{JSON.encode!(args)}"
 
-  # The estimate of #488 with no summary; with one, the usages in the
-  # kept messages count the context from before it. The rule is
-  # `Helyx.Session.Totals`, which the snapshot carries.
+  # With a summary present, stored message usages reflect pre-compaction context, so estimate from `sent`.
   defp estimate(context, sent, nil) do
     case Totals.of(context.messages) do
       {_totals, nil} -> size(sent)
@@ -184,9 +169,6 @@ defmodule Helyx.Compaction.Summary do
   defp size(%Context{system: system, messages: messages}),
     do: div(byte_size(system || "") + Enum.sum_by(messages, &Message.bytes/1), 4)
 
-  # The window of the last usage of this model, which the provider fills
-  # from the serving side or `Helyx.ModelInfo`; else of config, as only the
-  # provider names its catalog; nil when no source has it.
   defp window(messages, %ModelRef{} = model) do
     ref = ModelRef.to_string(model)
 

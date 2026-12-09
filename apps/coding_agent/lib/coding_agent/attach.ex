@@ -13,23 +13,9 @@ defmodule CodingAgent.Attach do
   alias Helyx.Session.Lock
   alias Helyx.Transport.WebSocket
 
-  # An attempt while the server is starting, once each poll, as a second
-  # start reads the server file (`Serve.wait_ms/0`).
   @poll_ms 100
-  # The TCP connect and the handshake of one attempt.
   @connect_ms 5_000
-
-  # The wait of a start that this client makes, for the file of the server
-  # and its handshake. A server that runs answers within `Serve.wait_ms/0`,
-  # the read of its file, but a start runs first the boot of a VM and of
-  # Core (a launcher) or of Core, the Hub, and the transport (this VM). On
-  # the precommit host of 2026-11-11, under the load of the other projects,
-  # the server of a print run in this VM wrote its file 4.7 s after the
-  # start, and 2.7 s in a second run: the 5,000 ms of `Serve.wait_ms/0`
-  # failed the attach at random, and the print run ended before its turn.
-  # This bound is three times that, and holds the steps of a start, each
-  # 5,000 ms (`docs/features/serve.md`, Bounds): the lock, the remove of a
-  # stale file, and the write of the file.
+  # Longer than `Serve.wait_ms/0` to allow VM + Core/Hub/transport boot under load.
   @start_ms 15_000
 
   @doc "The bound of the wait for a server that this client starts, in milliseconds."
@@ -91,11 +77,7 @@ defmodule CodingAgent.Attach do
         ) :: result
         when result: term()
   def serve(dir, model, fun) do
-    # The data folder comes first: the lock test of the wait needs it.
     case Serve.mkdir(dir) do
-      # One VM has one set of log handlers, so the log of the server goes
-      # to the file of the TUI (decision 9), and a failed start prints one
-      # line.
       :ok ->
         run_server(dir, model, fun)
 
@@ -116,13 +98,9 @@ defmodule CodingAgent.Attach do
     end
   end
 
-  # The last attempt that starts, and the bound that the line names.
   defp deadline(ms), do: %{at: System.monotonic_time(:millisecond) + ms, ms: ms}
 
-  # Detaches `launcher serve` into its own session (or process group on systems
-  # without `setsid`), with stdin on `/dev/null` and stdout/stderr appended to
-  # `server.log`. Runtime logs from `helyx serve` rotate via OTP `:logger_std_h`
-  # (`CodingAgent.LogFile`) when `HELYX_SERVER_LOG` is set.
+  # Detach `launcher serve` into its own session (or process group without `setsid`) so terminal signals skip it.
   @detach ~S"""
   if command -v setsid >/dev/null 2>&1; then
     setsid /bin/sh -c 'exec "$1" serve' helyx "$1" </dev/null >>"$2" 2>&1 &
@@ -147,9 +125,7 @@ defmodule CodingAgent.Attach do
     end
   end
 
-  # Verifies `log` is a regular file (or absent) without blocking on a FIFO,
-  # rotates it to `<log>.0` if already at or over `cap`, and checks it opens
-  # for append (creating it with mode 0600 when absent).
+  # Use `lstat` so a FIFO is rejected before open can block.
   defp prepare_log(log, cap) do
     case File.lstat(log) do
       {:ok, %File.Stat{type: :regular, size: size}} ->
@@ -190,8 +166,7 @@ defmodule CodingAgent.Attach do
     end
   end
 
-  # A user who can write the data folder could write a server file that
-  # sends the prompts of the user to another server: the rule of serve.
+  # Refuse group/world-writable data folders so another user cannot spoof `server.json`.
   defp folder(dir) do
     case File.stat(dir) do
       {:ok, %File.Stat{type: :directory, mode: mode}} when (mode &&& 0o022) == 0 ->
@@ -211,10 +186,6 @@ defmodule CodingAgent.Attach do
     end
   end
 
-  # `free` is the answer to a free lock: `:none`, or for a server that the
-  # client started `{:starting, reason}`, an attempt again, and for the
-  # server of this VM `{:serving, task}`, an attempt again while it runs.
-  # `wait` is the last attempt that starts and the bound that a line names.
   defp attempt(dir, wait, free) do
     case {test_lock(dir), free} do
       {true, _free} -> read(dir, wait, free)
@@ -225,14 +196,12 @@ defmodule CodingAgent.Attach do
     end
   end
 
-  # The server of this VM gives its line when it ended: no server comes.
   defp serving(dir, wait, free, nil),
     do: again(dir, wait, free, "the server did not start")
 
   defp serving(_dir, _wait, _free, {:ok, {:error, text}}),
     do: {:error, "could not start a server: " <> text}
 
-  # The stop of the VM, or of the supervisor, ends a server with `:ok`.
   defp serving(_dir, _wait, _free, {:ok, :ok}),
     do: {:error, "could not start a server: the server stopped"}
 
@@ -267,7 +236,6 @@ defmodule CodingAgent.Attach do
     end
   end
 
-  # The deadline is checked after the sleep, so no attempt starts past it.
   defp again(dir, %{at: at, ms: ms} = wait, free, text) do
     Process.sleep(@poll_ms)
 
@@ -276,11 +244,7 @@ defmodule CodingAgent.Attach do
       else: {:error, "could not attach to the server of #{dir} in #{ms} ms: #{text}"}
   end
 
-  # A non-blocking take of the lock: `true` when a server holds it. A take
-  # that gets it means that no server runs, and it releases the lock at once.
-  # The take runs in a Task, so the port and its messages end with it. The
-  # Task traps exits, as `Lock.take/1` needs: a perl that ends with no answer
-  # is seen at the exit of its port.
+  # Run `Lock.take/1` in a trap_exit task so its port and EXIT messages stay isolated.
   defp test_lock(dir) do
     task =
       Task.async(fn ->
@@ -299,7 +263,6 @@ defmodule CodingAgent.Attach do
         end
       end)
 
-    # The take and the release have their own bounds.
     Task.await(task, :infinity)
   end
 end

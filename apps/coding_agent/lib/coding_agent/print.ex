@@ -16,20 +16,10 @@ defmodule CodingAgent.Print do
 
   defmodule Wait do
     @moduledoc false
-    # The state of the wait of `run/5`: `last` is the last assistant message
-    # of the turn, `queue` the last counts of the session (`queue_update`),
-    # and `idle?` true from a normal turn end that leaves the wait to the
-    # next turn. `conn` and `sub` get the acks.
     defstruct [:conn, :sub, :last, :queue, idle?: false]
   end
 
-  # About 250,000 tokens, more than the context window of the models Helyx
-  # runs, and far under the 64 MiB of one line of a session file.
   @max_stdin_bytes 1_048_576
-
-  # The end of the session releases the provider and the tools, or reports
-  # them as not confirmed; a turn that does not end in this time is cut by
-  # the halt.
   @abort_ms 3_000
 
   @typedoc "The exit status that `run/5` returns; a signal halts with 129 or 143."
@@ -69,8 +59,6 @@ defmodule CodingAgent.Print do
 
     :ok = :os.set_signal(:sighup, :handle)
 
-    # From here this process runs no code that can raise: every way the run
-    # ends is a `:DOWN`, and every `:DOWN` reaches the halt.
     {_pid, ref} = spawn_monitor(fn -> exit({:shutdown, run_process(fun)}) end)
 
     status =
@@ -79,7 +67,6 @@ defmodule CodingAgent.Print do
         {:DOWN, ^ref, :process, _pid, _reason} -> 1
       end
 
-    # The handler answers `:stopping` once a signal has started its stop.
     case :gen_event.call(:erl_signal_server, __MODULE__.Signal, :finish) do
       :ok -> halt.(status)
       :stopping -> Process.sleep(:infinity)
@@ -87,8 +74,7 @@ defmodule CodingAgent.Print do
   end
 
   defp run_process(fun) do
-    # The type of the handler is fixed when it is added. Under `mix helyx`
-    # Logger starts before the app config loads, so config cannot set it.
+    # Re-add `:default` on stderr since under `mix helyx` Logger starts before app config loads.
     {:ok, log} = :logger.get_handler_config(:default)
     :ok = :logger.remove_handler(:default)
     :ok = :logger.add_handler(:default, :logger_std_h, put_in(log.config.type, :standard_error))
@@ -117,9 +103,7 @@ defmodule CodingAgent.Print do
       else: add_input(text, read_stdin())
   end
 
-  # In unicode mode the device counts characters and changes the bytes. In
-  # latin1 mode a latin1 read (`:file.read/2`) returns the raw bytes, as
-  # probed on OTP 28. One byte over the bound shows a longer input.
+  # Switch to latin1 so `:file.read/2` returns raw bytes rather than decoded characters; read +1 to detect overflow.
   defp read_stdin do
     :ok = :io.setopts(:standard_io, encoding: :latin1)
 
@@ -171,7 +155,6 @@ defmodule CodingAgent.Print do
 
     with {:ok, snapshot, sub} <- Connection.subscribe(conn, id),
          stderr("session " <> id),
-         # A stop of the saving before the subscribe sent its notice to no client.
          if(not snapshot.persisting, do: stderr(Reason.text(:not_saved))),
          :ok <- Connection.prompt(conn, id, prompt) do
       wait(ref, sub, %Wait{conn: conn, sub: sub, queue: snapshot.queue})
@@ -180,8 +163,6 @@ defmodule CodingAgent.Print do
     end
   end
 
-  # A wire error has the text of the footer of the TUI; any other error is
-  # the term as inspect/1 shows it.
   defp prompt_error(reason) when Wire.wire_error?(reason), do: Wire.error_text(reason)
   defp prompt_error(reason), do: inspect(reason)
 
@@ -191,7 +172,6 @@ defmodule CodingAgent.Print do
         :ok = Connection.ack(state.conn, sub, event)
         on_event(event, ref, sub, state)
 
-      # The session of the subscription ended: stopped, or crashed.
       {:helyx_end, ^sub, reason} ->
         fail({:session_down, reason})
 
@@ -208,8 +188,6 @@ defmodule CodingAgent.Print do
        ),
        do: wait(ref, sub, %{state | last: m})
 
-  # While idle, a turn opens after the `queue_update` of its ends, so
-  # the counts alone end the wait only with an end that holds.
   defp on_event(%Event{type: :queue_update, data: queue}, ref, sub, state) do
     if queue.held > 0 and state.idle?,
       do: settle(ref, sub, %{state | queue: queue}),
@@ -230,9 +208,7 @@ defmodule CodingAgent.Print do
   defp on_event(%Event{type: :turn_end, data: data}, _ref, _sub, _state), do: finish(data)
   defp on_event(%Event{}, ref, sub, state), do: wait(ref, sub, state)
 
-  # After a normal turn end: a running run, or an end that waits for a
-  # turn, holds the wait; a held end never opens a turn, as no user sends a
-  # prompt.
+  # Held background runs will never trigger a new turn in print mode since no user can prompt.
   defp settle(ref, sub, %Wait{queue: queue, last: last} = state) do
     case {queue.running + queue.waiting, queue.held} do
       {0, 0} ->
@@ -276,15 +252,10 @@ defmodule CodingAgent.Print do
 
   defp fail(reason), do: fail(CodingAgent.error_text(reason))
 
-  # Every line of print mode gets the clean pass and the cap here.
   defp stderr(line), do: IO.puts(:stderr, "helyx: " <> CodingAgent.clean_line(line))
 
   defmodule Signal do
     @moduledoc false
-    # The handler in `:erl_signal_server` from the first step of print mode
-    # to the halt. The first SIGTERM or SIGHUP starts the stop; the handler
-    # ignores later ones. The stop runs in its own process, so the signal
-    # server never waits on it.
     @behaviour :gen_event
 
     @statuses %{sigterm: 143, sighup: 129}
@@ -301,13 +272,9 @@ defmodule CodingAgent.Print do
       {:ok, %{state | phase: {:stopping, status}}}
     end
 
-    # The stop owns the result. A later signal must not reach the OTP default
-    # and halt the VM with its own status before the stop halts with the
-    # first one.
+    # Ignore later signals while stopping so OTP's default handler cannot preempt our exit status.
     def handle_event(_signal, %{phase: {:stopping, _status}} = state), do: {:ok, state}
 
-    # A signal that print mode does not own keeps the OTP default: SIGUSR1
-    # and SIGQUIT halt the VM, the rest are ignored.
     def handle_event(signal, state) when not is_map_key(@statuses, signal) do
       {:ok, otp} = :erl_signal_handler.init([])
       {:ok, _otp} = :erl_signal_handler.handle_event(signal, otp)
@@ -318,16 +285,12 @@ defmodule CodingAgent.Print do
 
     @impl true
     def handle_call({:session, stop}, state), do: {:ok, :ok, %{state | stop: stop}}
-    # `{:stopping, status}`: a signal started the stop. `:running`: the run
-    # finished first, and only one call happens.
+
     def handle_call(:finish, %{phase: {:stopping, _status}} = state),
       do: {:ok, :stopping, state}
 
     def handle_call(:finish, state), do: {:ok, :ok, %{state | phase: :finished}}
 
-    # The request runs unlinked: a session that is gone, or one that does not
-    # answer, holds the halt for at most the bound. `stop` is nil before
-    # `run/5` names it.
     defp stop(nil, status, halt), do: halt.(status)
 
     defp stop(stop, status, halt) do

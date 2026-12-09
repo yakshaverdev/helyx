@@ -1,13 +1,5 @@
 defmodule Helyx.Provider.Codex.Items do
   @moduledoc false
-  # The item translation of `Helyx.Provider.Codex` for the running turn.
-  # `open` maps the open tool items to their types, and `streamed` holds the
-  # ids of the messages whose text came as deltas. `usage` sums the thread's
-  # model calls since the last `done` and outlives a turn that ends with no
-  # `done`, because no message holds the usage of a compaction
-  # (docs/features/usage-and-limits.md, "Per provider"). `lost?` is set when
-  # a call since the last `done` may be in no sum, so the cost of the next
-  # `done` is nil.
   defstruct open: %{},
             streamed: MapSet.new(),
             usage: nil,
@@ -19,18 +11,14 @@ defmodule Helyx.Provider.Codex.Items do
   alias Helyx.{Message, ModelInfo, ProviderError}
   alias Helyx.Provider.Codex
 
-  # Item types that run something (see the research note).
   @tool_item_types ~w(commandExecution fileChange mcpToolCall collabAgentToolCall
             webSearch imageView imageGeneration)
 
   @counts ~w(inputTokens cachedInputTokens cacheWriteInputTokens outputTokens)
-  # A missing cache count is 0; a missing input or output count is a bad
-  # shape.
   @cache_counts %{"cachedInputTokens" => 0, "cacheWriteInputTokens" => 0}
 
   def tool_item?(type), do: type in @tool_item_types
 
-  # A notification of the running turn. Gives its events and the items.
   def notification("item/agentMessage/delta", %{"delta" => text, "itemId" => id}, items)
       when is_binary(text) and text != "" do
     {[{:text_delta, text}], %{items | streamed: MapSet.put(items.streamed, id)}}
@@ -46,7 +34,7 @@ defmodule Helyx.Provider.Codex.Items do
     {[tool_call(item)], %{items | open: Map.put(items.open, id, type)}}
   end
 
-  # A message whose text came with no delta gives it whole.
+  # Emit full text on completion only if no deltas were streamed for this item.
   def notification(
         "item/completed",
         %{"item" => %{"type" => "agentMessage", "id" => id, "text" => text}},
@@ -58,24 +46,16 @@ defmodule Helyx.Provider.Codex.Items do
       else: {[{:text_delta, text}], items}
   end
 
-  # The session closes the assistant message at the first result of one of
-  # its calls.
   def notification("item/completed", %{"item" => %{"type" => type, "id" => id} = item}, items)
       when type in @tool_item_types,
       do: {[{:tool_result, id, tool_result(item)}], %{items | open: Map.delete(items.open, id)}}
 
-  # The program compacted the thread's history. It gives no token counts.
   def notification("item/completed", %{"item" => %{"type" => "contextCompaction"}}, items),
     do: {[{:compaction, nil, nil}], items}
 
   def notification(_method, _params, items), do: {[], items}
 
-  # A good line of another thread is a child thread's, in no sum (the
-  # sub-agent ceiling). A line of the running turn of `thread` is priced
-  # alone and added. Any other line, a count outside the wire bound, and a
-  # cached count above the input add nothing and set the flag. Whether
-  # `inputTokens` holds the cache writes is not seen (research note), so a
-  # call with cache writes has no cost.
+  # Ignore child-thread usage; drop pricing if `cacheWriteInputTokens > 0` since `inputTokens` inclusion is unverified.
   def usage(
         %{"params" => %{"threadId" => other, "tokenUsage" => %{"last" => %{}}}},
         thread,
@@ -112,8 +92,6 @@ defmodule Helyx.Provider.Codex.Items do
     end
   end
 
-  # The terminal of the turn. A compaction turn (`compact?`) gives no
-  # usage: no message holds its call.
   def terminal(%{"status" => "completed"}, _items, true),
     do: {:done, %{stop_reason: :end_turn, usage: nil}}
 
@@ -125,9 +103,7 @@ defmodule Helyx.Provider.Codex.Items do
       {:error,
        ProviderError.reason(Codex.id(), status, error_message(result), {:codex, status, ""})}
 
-  # The items of the next turn. Only a `done` starts a new usage sum; a
-  # turn that ended `interrupted` or `failed` sets the flag, and so does a
-  # compaction, whose call belongs to the next sum.
+  # Preserve accumulated usage across compaction/failed turns so it rolls into the next `:done`.
   def next({:done, _}, items, false), do: %__MODULE__{info: items.info}
 
   def next({:done, _}, items, true),
@@ -136,8 +112,7 @@ defmodule Helyx.Provider.Codex.Items do
   def next(_terminal, items, _compact?),
     do: %__MODULE__{usage: items.usage, lost?: true, info: items.info}
 
-  # A turn that started a sub-agent: the calls of the child thread are in
-  # no usage of this thread (research note), so the flag is set.
+  # Child-thread usage is omitted from parent totals, so mark cost incomplete.
   def sub_agent(items), do: %{items | lost?: true}
 
   defp usage(%{usage: nil}), do: %Helyx.Usage{}
@@ -158,7 +133,6 @@ defmodule Helyx.Provider.Codex.Items do
       |> Map.drop(["id", "type", "status"])
       |> Map.reject(fn {_key, value} -> value == nil end)
 
-  # A command gives its output; any other tool item gives its fields as JSON.
   defp tool_result(item) do
     text =
       case item do

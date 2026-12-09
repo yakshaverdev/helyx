@@ -237,12 +237,10 @@ defmodule Helyx.Ledger do
     _ -> :skip
   end
 
-  # The prompt is the session's first user message, whether it is inside the
-  # window or not: it names the session in the report.
+  # Capture the session's first user prompt even if it precedes the window.
   defp fold_message(%Message{role: :user, origin: %{kind: :user}} = message, _dt, acc),
     do: add_prompt(acc, message)
 
-  # A text of a product, a background run, or a hook is not the user's prompt.
   defp fold_message(%Message{role: :user}, _dt, acc), do: acc
 
   defp fold_message(%Message{role: :assistant} = message, dt, acc) do
@@ -265,8 +263,7 @@ defmodule Helyx.Ledger do
     end
   end
 
-  # A call outside the window still joins `calls`, so a result inside the
-  # window finds it.
+  # Index calls outside the window too so in-window tool results can compute wall time.
   defp add_calls(acc, %Message{content: content}, dt) do
     ts = DateTime.to_unix(dt, :millisecond)
 
@@ -364,7 +361,6 @@ defmodule Helyx.Ledger do
   defp error_count(true), do: 1
   defp error_count(false), do: 0
 
-  # A negative wall time is a clock step, not a duration.
   defp wall_ms(acc, %Message{tool_call_id: id}, dt) do
     case Map.fetch(acc.calls, id) do
       {:ok, {_name, call_ms}} ->
@@ -389,8 +385,7 @@ defmodule Helyx.Ledger do
     end)
   end
 
-  # Bucket k holds 2^(k - 1) <= v < 2^k ms, and bucket 0 holds 0. The
-  # histogram has a fixed size for any number of calls.
+  # Log2 buckets: 0 holds 0ms, k holds [2^(k-1), 2^k) ms.
   defp bucket(0), do: 0
   defp bucket(ms), do: min(bit_length(ms, 0), @max_bucket)
 

@@ -48,8 +48,7 @@ defmodule Helyx.Tool.Agent do
     with {:ok, args} <- Args.check(args, parameters()) do
       context = Helyx.Tool.context()
 
-      # No user watches a child, so it gets no question tool either; it
-      # opens no tool source, so `tool_search` would find nothing.
+      # Subagents have no interactive user (`question`) and open no tool sources (`tool_search`).
       tools = context.tools -- [name(), "question", "tool_search"]
 
       case Helyx.Subagent.run(context, cwd, tools, args["prompt"]) do
@@ -59,7 +58,6 @@ defmodule Helyx.Tool.Agent do
     end
   end
 
-  # The child stays held while its owner reports no stop (`Helyx.Subagent`).
   @impl true
   def release(children, _mode, deadline), do: Helyx.Subagent.release(children, deadline)
 

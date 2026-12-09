@@ -1,17 +1,11 @@
 defmodule CodingAgent.LogFile do
   @moduledoc """
   Holds the log of the VM while the TUI owns the terminal: no log line
-  reaches the terminal, and the lines go to a file
-  (`docs/features/coding-agent.md`, "TUI", #832).
+  reaches the terminal, and the lines go to a file.
   """
 
-  # The id of the drop filter on `:default`, and of the file handler.
   @filter :helyx_tui_log
   @handler :helyx_tui_log
-
-  # The rotation threshold of a log file: the sink of the TUI holds at this
-  # size, and the sink of `server.log` starts a new file before a write
-  # would pass it. One path a product writes gets one cap.
   @max_log_bytes 10_485_760
 
   @typedoc "`:ok` when the lines go to the file, or the notice of a run with no file log."
@@ -39,10 +33,8 @@ defmodule CodingAgent.LogFile do
   @spec run(Path.t(), (held() -> result)) :: result when result: term()
   def run(path, fun) do
     held = path |> check() |> open(path) |> notice(path)
-    # A call inside the hold reads the holder and `held` here.
+
     try do
-      # From here on no new line reaches the terminal. Before, a line goes
-      # to the terminal and to the file.
       hush()
       drain()
       fun.(held)
@@ -52,10 +44,6 @@ defmodule CodingAgent.LogFile do
     end
   end
 
-  # A config can turn `:default` off (`:default_handler` false), and the
-  # logger removes it while it restarts it after an overload kill: then
-  # there is no terminal handler to filter. The restart adds it back with
-  # the filters it had at the kill, so it can have the drop filter.
   defp hush do
     case :logger.add_handler_filter(:default, @filter, {&__MODULE__.drop/2, :held}) do
       :ok -> :ok
@@ -64,11 +52,7 @@ defmodule CodingAgent.LogFile do
     end
   end
 
-  # The lines that `:default` queued before the filter, and its notice of
-  # a mode change, go to the terminal before the TUI owns it: the call
-  # returns after the handler process wrote them, or gives `handler_busy`
-  # after 5,000 ms. A `:default` of another module has no such process
-  # and is not drained.
+  # Flush events queued on `:default` before the TUI takes over the terminal.
   defp drain do
     case :logger.get_handler_config(:default) do
       {:ok, %{module: :logger_std_h}} -> sync(:default)
@@ -76,16 +60,11 @@ defmodule CodingAgent.LogFile do
     end
   end
 
-  # A line between the removal of the drop filter and the close goes to
-  # both. The filter can be gone already.
   defp release do
     _ = :logger.remove_handler_filter(:default, @filter)
     :ok
   end
 
-  # A handler process that ends during the call has nothing more to
-  # write: an overload kill of `:default`, or a file handler whose file
-  # failed, which the logger removes.
   defp sync(handler) do
     _ = :logger_std_h.filesync(handler)
     :ok
@@ -94,14 +73,10 @@ defmodule CodingAgent.LogFile do
   end
 
   @doc false
-  # The filter of the hold on `:default`, and the one that closes the file
-  # handler.
   @spec drop(:logger.log_event(), term()) :: :stop
   def drop(_event, _args), do: :stop
 
-  # The file handler stays open, so its buffer goes to the file here: the
-  # VM can halt right after the TUI. With no handler, or one that is
-  # closed already, there is nothing to write.
+  # Flush before exit because the VM may halt right after the TUI returns.
   defp close do
     case :logger.add_handler_filter(@handler, @filter, {&__MODULE__.drop/2, :closed}) do
       :ok -> sync(@handler)
@@ -109,8 +84,7 @@ defmodule CodingAgent.LogFile do
     end
   end
 
-  # `lstat` opens nothing and follows no link: a FIFO is refused before an
-  # open could block the logger.
+  # Use `lstat` so a FIFO or symlink is rejected before opening can block the logger.
   defp check(path) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :regular}} -> :ok
@@ -122,16 +96,10 @@ defmodule CodingAgent.LogFile do
     end
   end
 
-  # The file handler of an earlier hold on `path` opens again. One on
-  # another path goes first: a process that logs at that moment can get
-  # `removed_failing_handler` on the terminal, but the CLI holds one path.
   defp open(:ok, path) do
-    # `logger_std_h` keeps the absolute name.
     file = path |> Path.absname() |> String.to_charlist()
 
     case :logger.get_handler_config(@handler) do
-      # No closing filter is there when the process of the last hold was
-      # killed.
       {:ok, %{config: %{file: ^file}}} ->
         _ = :logger.remove_handler_filter(@handler, @filter)
         :ok
@@ -157,9 +125,7 @@ defmodule CodingAgent.LogFile do
     end
   end
 
-  # The file handler writes as `:default` does; the drop filter of a
-  # killed holder is not copied. With no `:default`, it writes in the
-  # format of the Elixir logger.
+  # Mirror `:default` config while stripping any leftover drop filter from a killed holder.
   defp settings do
     case :logger.get_handler_config(:default) do
       {:ok, default} ->

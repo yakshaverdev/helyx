@@ -10,9 +10,7 @@ defmodule Helyx.ModelContext.Coordinator do
 
   @behaviour Helyx.ModelContext
 
-  # The cap of one value line, as in `Helyx.ModelContext.Default`.
   @max_value_bytes 4_096
-  # The names of the modes in the section, sorted; the rest are left out.
   @max_modes 32
 
   @base_prompt """

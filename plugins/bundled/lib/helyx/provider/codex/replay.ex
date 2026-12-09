@@ -4,9 +4,6 @@ defmodule Helyx.Provider.Codex.Replay do
   alias Helyx.HarnessIO
   alias Helyx.Message
 
-  # The replay may start at any message but a tool result, so every kept
-  # result keeps its call. Thinking is not replayed. An open turn that alone
-  # passes the replay bound fails (`Helyx.HarnessIO.cap_replay/3`).
   def items(history, provider) do
     entries = for message <- history, do: {message, 1, message.role != :tool_result}
 
@@ -54,12 +51,9 @@ defmodule Helyx.Provider.Codex.Replay do
 
   defp block_item(_role, _block), do: nil
 
-  # Each item is encoded once, so the cap counts its bytes.
   defp item(map), do: JSON.encode!(map)
 
-  # The model API takes a tool name of `[a-zA-Z0-9_-]` only (see the
-  # research note). The length is kept: no limit is known for
-  # `thread/inject_items`, and the replay budget bounds the bytes.
+  # Sanitize cross-provider tool names to `[a-zA-Z0-9_-]` required by the API.
   defp tool_name(name) do
     case String.replace(name, ~r/[^a-zA-Z0-9_-]/u, "_") do
       "" -> "_"

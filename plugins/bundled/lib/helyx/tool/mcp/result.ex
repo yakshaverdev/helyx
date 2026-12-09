@@ -1,12 +1,6 @@
 defmodule Helyx.Tool.MCP.Result do
   @moduledoc false
-  # The text of the result of an MCP `tools/call` (`docs/features/mcp-client.md`,
-  # "Helyx.Tool.MCP", step 4): each text block as is, a binary block as a
-  # line that names it, an embedded resource as its text; with no content
-  # block, the JSON of `structuredContent`. Blocks join with a newline.
-  # `isError: true` gives `{:error, text}`. The hands cut the text.
 
-  # A JSON-RPC answer: its result, or its error text, cut.
   def reply(%{"result" => result}), do: {:ok, result}
 
   def reply(%{"error" => %{"message" => text}}) when is_binary(text),
@@ -14,7 +8,6 @@ defmodule Helyx.Tool.MCP.Result do
 
   def reply(_message), do: {:error, "an answer with no result"}
 
-  # The result of a call from the answer to its `tools/call`.
   def call({:ok, result}), do: text(result)
   def call({:error, text}), do: {:error, "the MCP server answered an error: " <> text}
 
@@ -54,7 +47,6 @@ defmodule Helyx.Tool.MCP.Result do
   defp string(value) when is_binary(value), do: value
   defp string(_value), do: "?"
 
-  # The bytes of base64 data, or of the text when it is not base64.
   defp decoded_size(data) do
     case Base.decode64(data) do
       {:ok, bytes} -> byte_size(bytes)

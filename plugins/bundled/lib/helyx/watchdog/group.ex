@@ -1,38 +1,24 @@
 defmodule Helyx.Watchdog.Group do
   @moduledoc false
-  # Releases the process-group handles of `Helyx.Watchdog`: `{:command, group, record}`
-  # for the command's process group and `{:watchdog, os_pid, record}` for the
-  # watchdog. Returns the handles whose group still has a process.
-  #
-  # Command groups go first, then watchdogs: a KILLed watchdog cannot reap its
-  # command, and where PID 1 does not reap orphans the zombie would hold its
-  # group forever. Each handle carries a 1-slot `:atomics` flag (0 = live,
-  # 1 = confirmed gone) so a confirmed-gone handle never signals a recycled PGID.
+  # Releases command PGIDs before watchdogs so watchdogs can reap children;
+  # `:atomics` gone-flags prevent signaling recycled PGIDs.
 
   @wait_ms 5_000
-
-  # Backoff poll intervals when waiting for an OS process group to empty.
   @initial_poll_ms 25
   @max_poll_ms 100
 
   @doc false
-  # A new gone-flag reference for a handle of `Helyx.Watchdog.start/4`.
   def record, do: :atomics.new(1, signed: false)
 
   @doc false
-  # The longest `release/4` of a cancel with the default grace: the grace,
-  # the KILL wait of the commands, and the two waits of the watchdogs.
   def max_cancel_ms, do: Helyx.Watchdog.grace_ms() + 3 * @wait_ms
 
   @doc false
-  # Options: `:grace_ms`, the TERM grace of a cancel; `:kill`, which runs
-  # kill(1), for tests.
   def release(handles, mode, deadline, opts \\ []) do
     kill = until_deadline(deadline, Keyword.get(opts, :kill, &kill_cmd/1))
     grace = Keyword.get(opts, :grace_ms, Helyx.Watchdog.grace_ms())
 
-    # `group > 1` is a deliberate safety lock: `kill -- -1` would signal
-    # every process the user may signal.
+    # Guard against `kill -- -1`, which would signal every process the user can signal.
     groups =
       for {kind, group, record} = handle <- handles,
           kind in [:command, :watchdog] and is_integer(group) and group > 1 and
@@ -118,7 +104,7 @@ defmodule Helyx.Watchdog.Group do
     end
   end
 
-  # The C locale keeps the error text of kill(1) in English.
+  # Force C locale so `kill(1)` error strings match `"No such process"`.
   defp kill_cmd(args),
     do: System.cmd("kill", args, stderr_to_stdout: true, env: [{"LC_ALL", "C"}])
 end

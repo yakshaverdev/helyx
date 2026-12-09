@@ -1,39 +1,20 @@
 defmodule Helyx.HarnessIO do
   @moduledoc false
-  # What the harness providers share (ADR 0005). It is not a plugin.
-  # Only the field `stream` (`Helyx.HarnessIO.Stream`) of a provider's
-  # state is read and written here.
 
   alias Helyx.HarnessIO.Stream
 
   @line_max_bytes Stream.line_max_bytes()
   @replay_max_bytes 400_000
-  # The TERM grace of the watchdog and the release: claude and codex end
-  # their own commands on TERM, but a KILL leaves them running (research
-  # notes).
+  # Claude/Codex clean up their own subprocesses on TERM, whereas KILL orphans them.
   @term_grace_ms 5_000
-  # The wait for the exit of a program that another one replaces, after
-  # the end of its input. A Helyx close of Claude took 615 and 628 ms
-  # (`docs/research/claude-code-stream-json.md`, "Processes"). The wait is
-  # part of the 2,000 ms reply bound of the turn.
   @end_wait_ms 1_000
-  # The release of the groups of a program that ended, at the launch of
-  # the next one. The groups of a program that exited are gone, so the
-  # release only confirms it. At a turn start it is part of the reply
-  # bound; a lost-session relaunch in a turn makes the turn longer.
   @let_go_ms 500
-
-  # The hex digits of the digest in a stored id.
   @digest_hex 16
 
   def line_max_bytes, do: @line_max_bytes
   def let_go_ms, do: @let_go_ms
 
-  # The stored id of a harness session: its id, `#`, and the digest of the
-  # JSON of `fixed`, what the program fixes at the start of the session and
-  # keeps on a resume. A stored id with another digest is not resumed: a
-  # fresh harness session starts with the replay
-  # (`docs/features/provider-parity.md`, "Resume eligibility").
+  # Embed a digest of session-fixed settings so mismatched configs start fresh instead of resuming.
   def session_id(id, fixed), do: id <> "#" <> hex_digest(JSON.encode!(fixed), @digest_hex)
 
   def resumable(nil, _fixed), do: nil
@@ -43,9 +24,6 @@ defmodule Helyx.HarnessIO do
     if session_id(id, fixed) == stored, do: id
   end
 
-  # The lookup of the harness program, with the check for perl: the
-  # watchdog needs perl, so without it the error names perl, not the exit
-  # of a run that never started.
   def find(program) do
     case {System.find_executable(program), System.find_executable("perl")} do
       {nil, _} -> {:error, program <> " not found on PATH"}
@@ -54,10 +32,6 @@ defmodule Helyx.HarnessIO do
     end
   end
 
-  # Runs `argv` under the watchdog with `input` and puts the port in the
-  # state. What came before the marker is perl's own output: the program
-  # runs only after the go-ahead. A program that did not start gives the
-  # terminal error.
   defp start(argv, cwd, input, state, opts) do
     state = let_go(state)
     %{stream: %Stream{handles: held}} = state
@@ -71,11 +45,7 @@ defmodule Helyx.HarnessIO do
     end
   end
 
-  # The hands hold the handles of one program, not of every program of
-  # the provider process: before a launch, the groups of the program
-  # before are released, and the hands drop the handles that the release
-  # confirmed. A group that is not gone by the deadline stays held, for
-  # the next launch or the end of the provider process.
+  # Release prior program handles before launching a replacement so holds don't accumulate.
   defp let_go(%{stream: %Stream{handles: []}} = state), do: state
 
   defp let_go(%{stream: %Stream{handles: handles}} = state) do
@@ -85,16 +55,9 @@ defmodule Helyx.HarnessIO do
     update(state, handles: left)
   end
 
-  # The state with the `fields` of its stream replaced. `struct!` rejects a
-  # field that the shared shape does not have.
   def update(%{stream: stream} = state, fields),
     do: %{state | stream: struct!(stream, fields)}
 
-  # Runs `exe` with `args` under the watchdog, with open input and stderr
-  # dropped. The port stays linked to the caller: a write to a watchdog
-  # that died closes the port with `:epipe`, and that exit ends the caller
-  # (#390). The closed port makes the watchdog end the group (ADR 0004).
-  # The program gets `state.stream.env` on top of the inherited environment.
   def launch(exe, args, cwd, %{stream: %Stream{env: env}} = state) do
     ["/bin/sh", "-c", ~S(exec "$0" "$@" 2>/dev/null), exe | args]
     |> start(cwd, :open, state, grace_ms: @term_grace_ms, env: env)
@@ -102,9 +65,7 @@ defmodule Helyx.HarnessIO do
 
   def stop(%{stream: %Stream{port: port}}), do: Helyx.Watchdog.close(port)
 
-  # Ends the input of a program that another one replaces and waits for its
-  # exit: two programs must not run one harness session at once. A program
-  # that has not exited in time is stopped, and the turn fails.
+  # Wait for the old process to exit before launching a replacement on the same harness session.
   def finish(%{stream: %Stream{port: port}} = state) do
     end_input(state)
 
@@ -119,8 +80,6 @@ defmodule Helyx.HarnessIO do
 
   def write(%{stream: %Stream{port: port}}, data), do: Helyx.Watchdog.write(port, data)
 
-  # The provider's `:close`: the NUL asks the watchdog to end the program,
-  # and the port's exit answers `from` (`port_message/3`).
   def close(state, from) do
     end_input(state)
     update(state, closing: from)
@@ -128,10 +87,7 @@ defmodule Helyx.HarnessIO do
 
   defp end_input(state), do: write(state, <<0>>)
 
-  # The provider's `release/3`. See `Helyx.Watchdog.Group`. A delivery
-  # TERMs first too: the provider process can end (an error answer, a line
-  # over the cap, a stop) while the program still runs a command, and a
-  # KILL would leave the command running.
+  # Always TERM first (even on `:deliver`) so the harness can terminate its own child commands.
   def release(handles, :deliver, deadline), do: release(handles, :cancel, deadline)
 
   def release(handles, mode, deadline),
@@ -154,12 +110,6 @@ defmodule Helyx.HarnessIO do
   defp exited(status, %{stream: %Stream{closing: nil}}), do: {:exit, status}
   defp exited(_status, %{stream: %Stream{closing: from}}), do: {:closed, from}
 
-  # Reads a chunk of stdout: `decode` gets each complete line that is a
-  # JSON object, and the state; other lines (perl's own text) are skipped.
-  # Once the state has a terminal, output is not read. Only the new chunk
-  # is searched for a newline, so a long line costs one pass over its
-  # bytes. A line over the cap, with its newline in this chunk or not, ends
-  # the stream with an error.
   def lines(_data, %{stream: %Stream{terminal: terminal}} = state, _decode)
       when terminal != nil,
       do: {[], state}
@@ -192,9 +142,6 @@ defmodule Helyx.HarnessIO do
          do: {:ok, [persist?: persist?, stream: %Stream{env: env}]}
   end
 
-  # The `:persist` option of a harness provider, true by default. A harness
-  # session with no stored state cannot be resumed, so a `:resume_id` with
-  # `persist: false` fails (docs/features/harness-no-state.md).
   def persist(opts) do
     case {Keyword.get(opts, :persist, true), opts[:resume_id]} do
       {false, nil} -> {:ok, false}
@@ -204,23 +151,14 @@ defmodule Helyx.HarnessIO do
     end
   end
 
-  # The names that the `/bin/sh` of the launch or the OS is known to set
-  # itself: the POSIX shell ones, and each one that the review probes saw
-  # changed by the bash of macOS, dash, bash 5.3, or macOS itself.
+  # Variables `/bin/sh` or macOS overwrite during launch, rejected from `:env`.
   @shell_names ~w(BASH BASHOPTS BASHPID BASH_ARGV0 BASH_COMMAND BASH_EXECUTION_STRING
                   BASH_MONOSECONDS BASH_SUBSHELL BASH_VERSINFO BASH_VERSION CDPATH COMP_WORDBREAKS
                   ENV EPOCHREALTIME EPOCHSECONDS HISTCMD IFS LINENO OLDPWD OPTERR OPTIND
                   POSIXLY_CORRECT PPID PS1 PS2 PS4 PWD RANDOM SHELLOPTS SHLVL SRANDOM XPC_FLAGS
                   XPC_SERVICE_NAME)
 
-  # The `:env` option of a harness provider, `%{}` by default: the map that
-  # each launch sets on top of the inherited environment, as the name and
-  # value pairs of `Helyx.Watchdog.start/4`. A name is a shell identifier,
-  # since dash, a `/bin/sh` of the launch, drops any other name, and not
-  # one of `@shell_names`; a shell or an OS can set other names of its own.
-  # A value is non-empty valid UTF-8 with no NUL: the port unsets a
-  # variable with an empty value and raises for a NUL. The error names no
-  # value (docs/features/harness-no-state.md).
+  # Reject empty values (Port.open treats them as unset) and NUL bytes (Port.open raises).
   def env(opts) do
     with env when is_map(env) <- Keyword.get(opts, :env, %{}),
          entries = Map.to_list(env),
@@ -237,29 +175,16 @@ defmodule Helyx.HarnessIO do
       not String.contains?(value, <<0>>)
   end
 
-  # A compaction in a program with no history yet: the replay of the
-  # transcript comes only with its first turn
-  # (docs/features/harness-compaction.md).
   def no_history(provider), do: compaction_failed(provider, "no history in the program yet")
 
   def compaction_failed(provider, text),
     do: {:error, %Helyx.ProviderError{provider: provider, kind: :compaction_failed, text: text}}
 
-  # The prompt is the user messages at the end of the transcript; the
-  # history is the rest. Both keep their order.
   def split_prompt(messages) do
     {prompt, history} = messages |> Enum.reverse() |> Enum.split_while(&(&1.role == :user))
     {Enum.reverse(prompt), Enum.reverse(history)}
   end
 
-  # The cut of docs/features/long-lived-harness.md, "Replay". An entry is
-  # {group, messages, start?};
-  # `encode` gives a group's iodata or false. Returns {:ok, kept, cut},
-  # where kept is {group, iodata} for each kept iodata, oldest first, and
-  # cut is the number of messages left out of `total`. When the open turn
-  # alone passes the cap the answer is {:error, {:replay_over_limit, bytes}},
-  # a typed turn error, not a silent cut
-  # (docs/adr/0014-hole-proofing-invariants.md, invariant 3).
   def cap_replay(entries, total, encode) do
     {closed, open} = Enum.split(entries, open_start(entries))
     open = encode_entries(open, encode)
@@ -279,8 +204,6 @@ defmodule Helyx.HarnessIO do
 
   defp entry_bytes({_group, data, _n, _start?}), do: bytes(data)
 
-  # Keeps closed history from the newest while it fits under the cap,
-  # encoding each entry once.
   defp keep_closed(entries, bytes, encode) do
     Enum.reduce_while(entries, {[], bytes}, fn {group, n, start?}, {kept, bytes} ->
       data = encode.(group)
@@ -294,8 +217,6 @@ defmodule Helyx.HarnessIO do
 
   defp iodata(kept), do: for({group, data, _n, _start?} <- kept, data, do: {group, data})
 
-  # The index of the last entry at which the replay may start: the message
-  # with the open calls. A history with none is all open, so nothing is cut.
   defp open_start(entries) do
     entries
     |> Enum.with_index()
@@ -307,8 +228,6 @@ defmodule Helyx.HarnessIO do
   defp bytes(false), do: 0
   defp bytes(data), do: IO.iodata_length(data)
 
-  # The turn error of a replay whose open turn alone passes the bound
-  # (docs/adr/0014-hole-proofing-invariants.md, invariant 3).
   def replay_error(provider, {:replay_over_limit, bytes}) do
     %Helyx.ProviderError{
       provider: provider,
@@ -318,17 +237,13 @@ defmodule Helyx.HarnessIO do
     }
   end
 
-  # The model APIs take a tool call id of `[a-zA-Z0-9_-]`, at most 64
-  # characters; another provider's id can be longer or have other
-  # characters. Such an id becomes a digest, the same for a call and its
-  # result, so two ids stay two.
+  # Normalize cross-provider tool call IDs to the `[a-zA-Z0-9_-]{1,64}` API constraint.
   def wire_id(id) do
     if id =~ ~r/\A[a-zA-Z0-9_-]{1,64}\z/,
       do: id,
       else: "h_" <> hex_digest(id, 62)
   end
 
-  # The first `size` hex digits of the SHA-256 of `data`.
   def hex_digest(data, size),
     do: binary_part(Base.encode16(:crypto.hash(:sha256, data), case: :lower), 0, size)
 end

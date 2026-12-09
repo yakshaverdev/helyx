@@ -19,17 +19,9 @@ defmodule Helyx.Telemetry.Recorder do
   use GenServer
   require Logger
 
-  # The longest that a provider call waits on a write: past it the line is
-  # dropped and the call goes on.
   @call_ms 1_000
-
-  # The range of a file cap. A cap under a kilobyte holds no useful history,
-  # and a cap over a gibibyte is not a log file.
   @min_max_bytes 4_096
   @max_max_bytes 1_073_741_824
-
-  # The keys of an event that the recorder writes. A key outside the list is
-  # not written: the recorder writes only what the contract names.
   @keys ~w(provider model attempt status error decision wait_ms)a
 
   @typedoc "The name of the recorder that a caller uses."
@@ -76,8 +68,6 @@ defmodule Helyx.Telemetry.Recorder do
   def path(server \\ __MODULE__), do: GenServer.call(server, :path)
 
   @doc false
-  # One JSON object and a newline: the time with milliseconds, the event
-  # name, the duration in milliseconds, then the keys of the contract.
   @spec line([atom()], map(), map()) :: iodata()
   def line(event, measurements, metadata) do
     event
@@ -89,8 +79,7 @@ defmodule Helyx.Telemetry.Recorder do
   end
 
   @doc false
-  # A handler must never raise: `:telemetry` detaches a handler that raises.
-  # The line is built in the caller, which keeps the call short.
+  # Catch exits so `:telemetry` never detaches the handler if the recorder is stopped or busy.
   @spec handle_event([atom()], map(), map(), %{server: server()}) :: :ok
   def handle_event(event, measurements, metadata, %{server: server}) do
     line = line(event, measurements, metadata)
@@ -101,8 +90,6 @@ defmodule Helyx.Telemetry.Recorder do
 
   @impl true
   def init(name) do
-    # The supervisor stops the recorder with a shutdown exit, and the file
-    # and the handler go with it.
     Process.flag(:trap_exit, true)
 
     :ok =
@@ -153,7 +140,6 @@ defmodule Helyx.Telemetry.Recorder do
 
   defp put_ms(object, _measurements), do: object
 
-  # Every key of the contract is written, and nil goes as JSON null.
   defp put_meta(object, metadata) do
     Enum.reduce(@keys, object, fn key, object ->
       Map.put(object, Atom.to_string(key), text(Map.get(metadata, key)))
@@ -175,8 +161,7 @@ defmodule Helyx.Telemetry.Recorder do
 
   defp check_max_bytes(_max_bytes), do: {:error, :einval}
 
-  # The stat opens nothing, so a FIFO or a folder is refused before an
-  # append could block. `:enoent` is the file that the append makes.
+  # `File.stat/1` rejects FIFOs/directories before opening for append.
   defp size(path) do
     case File.stat(path) do
       {:ok, %File.Stat{type: :regular, size: size}} -> {:ok, size}
@@ -206,9 +191,6 @@ defmodule Helyx.Telemetry.Recorder do
     end
   end
 
-  # One older file, as the log of the app keeps. The rename replaces an
-  # older `.0`; a rename that fails ends the recording with the warning, so
-  # the file stays at the cap.
   defp rotate(%{file: file, path: path} = state) do
     _ = :file.close(file)
 
@@ -220,7 +202,6 @@ defmodule Helyx.Telemetry.Recorder do
     end
   end
 
-  # One warning for each open, not one for each line that fails.
   defp drop(%{warned: true} = state, _path, _reason), do: state
 
   defp drop(state, path, reason) do

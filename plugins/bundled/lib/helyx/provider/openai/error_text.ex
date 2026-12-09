@@ -1,11 +1,7 @@
 defmodule Helyx.Provider.OpenAI.ErrorText do
-  # The text of an error of the engine. It is built from the HTTP status and
-  # the `type` and `code` of an error object. The message, the body, and the
-  # payload never reach it, so no copy of the key can, not even one that
-  # overlaps another (`docs/adr/0014-hole-proofing-invariants.md`, 2).
   @moduledoc false
+  # Formats HTTP/API errors using only status + safe identifier `type`/`code` fields so echoed API keys cannot leak.
 
-  # A field is a short identifier, not a text.
   @max_field_bytes 64
   @field ~r/\A[a-z][a-z0-9_.-]*\z/
 
@@ -16,8 +12,6 @@ defmodule Helyx.Provider.OpenAI.ErrorText do
   def api(%{} = error, key), do: text("API error", fields(error, key))
   def api(_error, _key), do: "API error"
 
-  # `: ` and `(` are not bearer token characters, so a key cannot span two
-  # fields; each field is checked against the key on its own.
   defp text(label, {nil, nil}), do: label
   defp text(label, {nil, code}), do: label <> " (code: " <> code <> ")"
   defp text(label, {type, nil}), do: label <> " (" <> type <> ")"
