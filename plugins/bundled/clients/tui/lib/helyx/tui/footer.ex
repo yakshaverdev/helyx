@@ -4,9 +4,7 @@ defmodule Helyx.TUI.Footer do
   hints but the one of a first Ctrl+C. Row 1 is the location: the working
   directory, with the home directory as `~`, and the git branch. Row 2 is
   the model, the turn state, and the session counts, with the reason of a
-  rejected input first and in red. The rules and the bounds are in
-  `docs/features/coding-agent.md`, "TUI", and the usage values and their
-  capped forms in `docs/features/usage-and-limits.md`, "The footer".
+  rejected input first and in red.
   """
 
   alias ExRatatui.Style
@@ -14,7 +12,6 @@ defmodule Helyx.TUI.Footer do
   alias ExRatatui.Widgets.Paragraph
   alias Helyx.TUI.ViewModel
 
-  # The bytes of a model ref (`Helyx.ModelRef`).
   @model_bytes 256
   @dim %Style{modifiers: [:dim]}
   @bad %Style{fg: :red}
@@ -23,22 +20,13 @@ defmodule Helyx.TUI.Footer do
 
   @rows 2
 
-  # The busy indicator: one frame per tick while a turn runs.
   @tick_ms 100
   @frames List.to_tuple(~w(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏))
 
-  # `git branch --show-current` gets this long, then it is killed, and
-  # this many bytes of its output are kept: a name of a branch is short.
   @git_ms 2000
   @branch_bytes 256
 
-  # sh sends its own stderr and that of git to /dev/null: on the terminal
-  # it would draw over the TUI, and sh reports a killed job there. sh
-  # kills git when its own stdin, the port, reaches its end: when the
-  # port closes at the deadline, or when the task or the VM ends. Only
-  # builtins of sh, so no `PATH` lookup. `-C` and not the `:cd` option of
-  # the port, which writes its own error to the terminal for a missing
-  # directory.
+  # Silence stderr (avoid corrupting TUI), use `-C` instead of port `:cd`, and kill git on stdin EOF.
   @run_git ~S"""
   exec 3<&0 2>/dev/null
   "$0" -C "$1" branch --show-current </dev/null &
@@ -79,7 +67,6 @@ defmodule Helyx.TUI.Footer do
   def branch(cwd), do: branch(cwd, System.find_executable("git"), @git_ms)
 
   @doc false
-  # Public for the tests, which give a fake git and a short timeout.
   def branch(_cwd, nil, _timeout_ms), do: nil
 
   def branch(cwd, git, timeout_ms) do
@@ -92,12 +79,10 @@ defmodule Helyx.TUI.Footer do
 
     collect(port, "", System.monotonic_time(:millisecond) + timeout_ms)
   rescue
-    # No port left, or no file descriptor: no branch.
     _no_port in [ErlangError, SystemLimitError] -> nil
   end
 
-  # The deadline is checked before each receive: a message in the mailbox
-  # wins over `after`.
+  # Re-check deadline before `receive` since queued messages take precedence over `after`.
   defp collect(port, acc, deadline) do
     case deadline - System.monotonic_time(:millisecond) do
       left when left <= 0 ->
@@ -123,8 +108,6 @@ defmodule Helyx.TUI.Footer do
     end
   end
 
-  # The close ends the stdin of sh, and sh kills git (see `@run_git`).
-  # A port that closed at the deadline, as git exited, raises.
   defp kill(port) do
     Port.close(port)
     nil
@@ -156,8 +139,7 @@ defmodule Helyx.TUI.Footer do
   @doc """
   The two rows: `location`, then the state of `vm` and the queue counts, with
   the `hint` after the reason. A true `loading`, while a switch opens a
-  session, puts "loading the session" first (`docs/features/tui-attach.md`,
-  decision 17). A row does not wrap.
+  session, puts "loading the session" first. A row does not wrap.
   """
   @spec widget(
           String.t(),
@@ -191,8 +173,7 @@ defmodule Helyx.TUI.Footer do
       |> Enum.map(&span/1)
       |> Enum.intersperse(%Span{content: " · ", style: @dim})
 
-    # The reason is a fixed text of `Helyx.TUI`, never input. It comes
-    # first: the row does not wrap, and a model can be 256 bytes.
+    # Put reason first so a long model name on a non-wrapping row cannot hide it.
     reason = if vm.reason, do: [%Span{content: "✕ #{vm.reason} ", style: @bad}], else: []
     hint = if hint, do: [%Span{content: "#{hint} ", style: @bold}], else: []
 
@@ -207,8 +188,6 @@ defmodule Helyx.TUI.Footer do
   defp span({text, style}), do: %Span{content: text, style: style}
   defp span(text), do: %Span{content: text, style: @dim}
 
-  # The usage values (`docs/features/usage-and-limits.md`, "The footer"),
-  # each in its capped form: the totals have no bound of their own.
   defp usage(%ViewModel{usage: totals} = vm) do
     prompt = totals.input + totals.cache_read + totals.cache_write
 
@@ -221,8 +200,7 @@ defmodule Helyx.TUI.Footer do
     tokens ++ cache ++ cost(totals) ++ context(vm)
   end
 
-  # At most 6 columns. The tenths are cut, not rounded, so 999,999 is
-  # `999.9k` and never `1000.0k`.
+  # Truncate tenths so 999,999 formats as `999.9k`, never `1000.0k`.
   defp tokens(n) when n < 1_000, do: "#{n}"
   defp tokens(n) when n < 1_000_000, do: tenths(n, 1_000, "k")
   defp tokens(n) when n < 1_000_000_000, do: tenths(n, 1_000_000, "M")
@@ -234,16 +212,13 @@ defmodule Helyx.TUI.Footer do
     "#{div(tenths, 10)}.#{rem(tenths, 10)}#{suffix}"
   end
 
-  # No usage, no field; only unknown costs, `$?`; a known sum with an
-  # unknown part is a lower bound, `≥`. At most 10 columns before ` list`.
   defp cost(%{cost: nil, unknown: false}), do: []
   defp cost(%{cost: nil}), do: ["$?"]
 
   defp cost(%{cost: cost, unknown: unknown, list: list}),
     do: [if(unknown, do: "≥", else: "") <> dollars(cost) <> if(list, do: " list", else: "")]
 
-  # Each form is chosen on the rounded value: 0.00999 is `$0.01`, not
-  # `$0.0100`, and 99,999.995 is `>$99999`, never `$100000.00`.
+  # Choose format from rounded value so 0.00999 is `$0.01` and 99,999.995 is `>$99999`.
   defp dollars(cost) do
     case {round(cost * 10_000), round(cost * 100)} do
       {small, _cents} when small < 100 -> "$" <> decimals(small, 10_000, 4)
@@ -256,7 +231,6 @@ defmodule Helyx.TUI.Footer do
     do:
       "#{div(n, unit)}.#{n |> rem(unit) |> Integer.to_string() |> String.pad_leading(places, "0")}"
 
-  # At most 5 columns.
   defp context(%ViewModel{model: model, context: context}) do
     case context_percent(context, model) do
       nil -> []
@@ -267,10 +241,7 @@ defmodule Helyx.TUI.Footer do
     end
   end
 
-  # The context %: the estimate, `tokens` plus a quarter of the bytes after
-  # it, over the window. Nil unless both counts are known and the message of
-  # the estimate is of `model`, the current model: after a switch, the old
-  # window is not the window of the new model.
+  # Require matching model so a stale window after `/model` is not shown.
   defp context_percent(%{model: model} = context, model)
        when is_integer(context.tokens) and is_integer(context.window),
        do: div((context.tokens + div(context.bytes, 4)) * 100, context.window)
@@ -286,7 +257,6 @@ defmodule Helyx.TUI.Footer do
 
   defp tilde(path, nil), do: path
 
-  # `Path.relative_to/2` gives a path outside the home unchanged, so absolute.
   defp tilde(path, home) do
     case Path.relative_to(path, home) do
       "." -> "~"

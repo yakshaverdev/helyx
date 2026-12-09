@@ -1,7 +1,5 @@
 defmodule Helyx.TUI.Approval do
   @moduledoc false
-  # The picker of an `approval` UI block (docs/features/approval-gate.md,
-  # "The TUI renderer").
 
   alias ExRatatui.Event.Key
   alias ExRatatui.Style
@@ -9,20 +7,11 @@ defmodule Helyx.TUI.Approval do
   alias ExRatatui.Widgets.{Block, Paragraph}
   alias Helyx.TUI.{Link, Question, SessionList, ViewModel, Wrap}
 
-  # The bytes of the arguments that the picker keeps: the bound of the
-  # gate's own request, so a block of another emitter, up to the 64 KiB of
-  # an ask, wraps no more in a frame.
+  # Cap text/title before sanitizing/wrapping so 64 KiB asks cannot slow rendering.
   @max_text_bytes 16_384
-  # The rows of the arguments that the picker shows, so the transcript
-  # keeps its room; the title is one row.
   @max_rows 8
-  # The title is one row on the border, so a longer text, up to the 64 KiB
-  # of an ask, is cut before its clean pass.
   @max_title_bytes 1_024
-  # The least rows of the picker: two borders, the row of what is left
-  # out, and the two options.
   @min_rows 5
-  # The label, the decision of the answer, and the key that sends it.
   @options [{"Allow", "allow", "y"}, {"Deny", "deny", "n"}]
 
   @dim %Style{modifiers: [:dim]}
@@ -41,8 +30,6 @@ defmodule Helyx.TUI.Approval do
           sent?: boolean()
         }
 
-  # Whether the TUI can read the fields of an approval request
-  # (docs/features/ui-blocks.md, "approval").
   @spec readable?(map()) :: boolean()
   def readable?(%{"tool" => tool, "arguments" => arguments} = request)
       when is_binary(tool) and is_binary(arguments),
@@ -50,8 +37,6 @@ defmodule Helyx.TUI.Approval do
 
   def readable?(_request), do: false
 
-  # The title gets its clean pass once, not in each frame; the arguments
-  # get theirs in `Wrap.rows/2`.
   @spec new(Helyx.Session.Snapshot.ask()) :: t()
   def new(%{ask_id: id, request: request}) do
     arguments = request["arguments"]
@@ -64,12 +49,9 @@ defmodule Helyx.TUI.Approval do
     }
   end
 
-  # The answer of `Helyx.TUI.handle_event/2` to a key or a paste while the
-  # picker shows. After the answer went, it takes no other input.
   @spec handle(struct(), map()) :: {:noreply, map()}
   def handle(_event, %{question: %__MODULE__{sent?: true}} = state), do: {:noreply, state}
 
-  # A repeat moves the cursor and sends nothing.
   def handle(%Key{kind: kind, modifiers: modifiers, code: code}, state)
       when modifiers in [[], ["shift"]] and
              (kind == "press" or (kind == "repeat" and code in ["up", "down"])),
@@ -99,16 +81,12 @@ defmodule Helyx.TUI.Approval do
     end
   end
 
-  # The rows of the picker with its two borders in `room` rows: the rule of
-  # the composer (`Helyx.TUI.Composer.fit/2`) with a least of 5 rows, so
-  # the row of what is left out and both options always have their room.
   @spec rows(t(), integer(), integer()) :: pos_integer()
   def rows(%__MODULE__{} = a, width, room) do
     wanted = length(body(a, width, @max_rows + 1 + length(@options))) + 2
     min(wanted, max(room - 1, @min_rows))
   end
 
-  # The picker in `area`. A row does not wrap.
   @spec widgets(t(), ExRatatui.Layout.Rect.t()) :: [{Paragraph.t(), ExRatatui.Layout.Rect.t()}]
   def widgets(%__MODULE__{sent?: true} = a, area),
     do: [{%Paragraph{text: [@sent], block: box(a)}, area}]
@@ -116,12 +94,7 @@ defmodule Helyx.TUI.Approval do
   def widgets(%__MODULE__{} = a, area),
     do: [{%Paragraph{text: body(a, area.width, area.height - 2), block: box(a)}, area}]
 
-  # The lines in `inner` rows: every arguments row and the options when they
-  # fit, else the arguments rows that fit beside the row of what is left
-  # out and the options, then that row, then the options. The trim of the
-  # room comes first, so a part that it hides is marked too. In fewer than
-  # 3 rows, as when the screen squeezes the picker, the options share one
-  # line, and in one row the row of what is left out joins it.
+  # Fold options onto one line under 3 inner rows (and prepend `@more` at 1 row).
   defp body(a, width, inner) do
     rows = Wrap.rows(a.text, max(width - 2, 1))
     options = options(a, inner)

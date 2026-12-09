@@ -1,8 +1,5 @@
 defmodule Helyx.TUI.Search do
   @moduledoc false
-  # Find text in the loaded transcript (#668, docs/features/tui-search.md).
-  # Ctrl+F opens the search line in the place of the composer, and one
-  # match cursor moves the view.
 
   alias ExRatatui.Event.{Key, Paste}
   alias ExRatatui.Layout.Rect
@@ -17,8 +14,6 @@ defmodule Helyx.TUI.Search do
   @cursor %Style{modifiers: [:reversed]}
   @mark %Style{fg: :black, bg: :yellow}
 
-  # `regex` is nil for an empty query; `match` is nil with no match; `note`
-  # is a fixed text of the last search, or nil.
   defstruct query: "", regex: nil, match: nil, note: nil
 
   @type t :: %__MODULE__{
@@ -28,17 +23,11 @@ defmodule Helyx.TUI.Search do
           note: String.t() | nil
         }
 
-  # Ctrl+F, or a key or a paste while the search is open. `Helyx.TUI` gives
-  # Ctrl+C, PgUp, PgDn, and Ctrl+O their usual rule before this check.
   defguard handles?(search, event)
            when (is_struct(event, Key) and event.code == "f" and event.modifiers == ["ctrl"]) or
                   (search != nil and is_struct(event, Key)) or
                   (search != nil and is_struct(event, Paste))
 
-  # The answer of `Helyx.TUI.handle_event/2` to an event that `handles?/2`
-  # accepts. `state` is the TUI state; `rects` are the transcript,
-  # composer, and footer rects, nil when the terminal has no size. With no
-  # size there is no screen to move to, so only Escape acts.
   @spec handle(struct(), map(), [Rect.t()] | nil) :: {:noreply, map()}
   def handle(event, state, rects), do: answer(event, state, rects && hd(rects))
 
@@ -52,10 +41,7 @@ defmodule Helyx.TUI.Search do
        when kind in ["press", "repeat"],
        do: {:noreply, key(state, key, area)}
 
-  # The query is one line: a new line of a paste is a space, and the rest
-  # is cleaned as the transcript draws it (`Wrap.sanitize/1`: a tab is two
-  # spaces). The cut comes first, so a long paste costs no more than the
-  # bound.
+  # Cap before replacing/sanitizing so huge pastes cost at most `@max_bytes`.
   defp answer(%Paste{content: content}, %{search: %__MODULE__{}} = state, %Rect{} = area) do
     text =
       content |> Helyx.Text.cap(@max_bytes, :head) |> String.replace(["\r\n", "\r", "\n"], " ")
@@ -65,7 +51,6 @@ defmodule Helyx.TUI.Search do
 
   defp answer(_event, state, _area), do: {:noreply, state}
 
-  # A key with Ctrl or Alt does nothing.
   defp key(state, %Key{modifiers: modifiers}, _area) when modifiers not in [[], ["shift"]],
     do: state
 
@@ -77,18 +62,13 @@ defmodule Helyx.TUI.Search do
   defp key(state, %Key{code: "backspace"}, area),
     do: edit(state, String.slice(state.search.query, 0..-2//1), area)
 
-  # A named key, such as "tab" or "f1", has more than one code point. The
-  # control rule is the one of the composer.
   defp key(state, %Key{code: code}, area) do
     if String.length(code) == 1 and Wrap.drop_controls(code) == code,
       do: edit(state, state.search.query <> code, area),
       else: state
   end
 
-  # A new query looks for the nearest match at or before the cursor, and
-  # else for the nearest match after it, so a longer query stays near the
-  # match the user reads. The cut drops a character that would pass the
-  # bound.
+  # Search backward from current match first (then forward) so refining a query stays near the current hit.
   defp edit(state, text, area) do
     text = Helyx.Text.cap(text, @max_bytes, :head)
     regex = if text != "", do: Regex.compile!(Regex.escape(text), "iu")
@@ -103,8 +83,6 @@ defmodule Helyx.TUI.Search do
     end
   end
 
-  # From no match, Enter and Up look from the newest item: the session can
-  # have added one since the query changed.
   defp move(%{search: %{regex: nil}} = state, _direction, _area), do: state
   defp move(%{search: %{match: nil}} = state, :newer, _area), do: state
 
@@ -121,8 +99,6 @@ defmodule Helyx.TUI.Search do
   defp find(state, from, direction, area),
     do: Transcript.find(state.vm, state.search.regex, from, direction, area.width)
 
-  # The view starts at the row of the match, held by `Transcript.hold/4`,
-  # so a match near the end shows in the follow view.
   defp show(state, {index, row}, area) do
     %{
       state
@@ -131,12 +107,6 @@ defmodule Helyx.TUI.Search do
     }
   end
 
-  # The search line in `area`, the rect of the composer, so an open or a
-  # close does not change the transcript height: the query, a
-  # reversed space as the cursor. The notes are the title of the box, on
-  # its border, so a long query cannot push them past the edge. `marks` are
-  # those of the frame: a match with none on the screen says so, also after
-  # an end note. A row does not wrap, so a long query is cut at the edge.
   @spec widgets(t(), [{Block.t(), Rect.t()}], Rect.t()) :: [{Paragraph.t(), Rect.t()}]
   def widgets(%__MODULE__{} = search, marks, area) do
     shown = if search.match && marks == [], do: "match not shown"
@@ -164,10 +134,7 @@ defmodule Helyx.TUI.Search do
     [{%Paragraph{text: %Line{spans: spans}, block: box}, area}]
   end
 
-  # A yellow mark over each place of the query in the search text of the
-  # drawn rows of the matched item, so a sign of a row is never marked.
-  # Only the rows on the screen are scanned. The columns follow the width
-  # rule of `Helyx.TUI.Wrap`, as the selection does.
+  # Scan only visible rows of the matched item; search text excludes line prefixes.
   @spec marks(t() | nil, [Transcript.row()], Rect.t()) :: [{Block.t(), Rect.t()}]
   def marks(%__MODULE__{regex: %Regex{} = regex, match: index}, rows, area)
       when is_integer(index) do

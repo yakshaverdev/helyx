@@ -1,11 +1,5 @@
 defmodule Helyx.Client.Wire.Decode do
   @moduledoc false
-  # The JSON values of the server decoded as Core values
-  # (`docs/features/wire-protocol.md`, "Codec"). Each is checked strictly against the schema
-  # before it becomes a Core value (`docs/features/tui-attach.md`, decision 14); the tolerant
-  # decoder of the session file is not used. A key that it does not know is ignored, and an event
-  # of a type that it does not know is nil. A known value with a broken shape raises, and each
-  # public function gives `:error` for it: the connection ends on a contract break.
 
   alias Helyx.Client.Wire.UIBlocks
   alias Helyx.{Event, Message, Usage}
@@ -18,7 +12,6 @@ defmodule Helyx.Client.Wire.Decode do
   @types Map.new(@event_types, &{Atom.to_string(&1), &1})
 
   @codes Map.new(Helyx.Transport.WebSocket.Bounds.error_codes(), &{Atom.to_string(&1), &1})
-  # The codes whose text names the value: the TUI shows it.
   @texts ~w(invalid_model_ref unknown_provider start_failed)a
 
   @stop_reasons Map.new(Message.stop_reasons(), &{Atom.to_string(&1), &1})
@@ -27,16 +20,12 @@ defmodule Helyx.Client.Wire.Decode do
   defguardp count?(value) when is_integer(value) and value >= 0
   defguardp count_or_nil?(value) when is_nil(value) or count?(value)
   defguardp cost_or_nil?(value) when is_nil(value) or (is_number(value) and value >= 0)
-  # A cost of the totals over 10^300 counts as 10^300: the footer shows `>$99999` for both, and
-  # adding a message cost of at most 10^12 to it stays in the float range (usage-and-limits.md,
-  # "session totals").
+  # Clamp total cost so adding a message cost stays within IEEE-754 float range.
   @max_total_cost 1.0e300
 
   @spec event(term()) :: {:ok, Event.t() | nil} | :error
   def event(value), do: decoded(fn -> event!(value) end)
 
-  # The result of a request of `op`: `{:ok, result}` as the operation of Core gives it, or
-  # `{:error, code}`, with `{code, text}` for the codes of `@texts`.
   @spec result(String.t(), term()) :: {:ok, term()} | :error
   def result(op, value), do: decoded(fn -> result!(op, value) end)
 
@@ -70,7 +59,6 @@ defmodule Helyx.Client.Wire.Decode do
   defp ok("sessions.live", %{"sessions" => sessions}) when is_list(sessions),
     do: {:ok, Enum.map(sessions, &live/1)}
 
-  # The pairing of a peer of the public listener (`docs/features/remote-hands.md`).
   defp ok("pair.create", %{"link" => link, "expires_ms" => expires_ms})
        when is_binary(link) and count?(expires_ms),
        do: {:ok, %{"link" => link, "expires_ms" => expires_ms}}
@@ -92,7 +80,6 @@ defmodule Helyx.Client.Wire.Decode do
               is_binary(prompt),
        do: %Summary{id: id, cwd: cwd, model: model, mtime: mtime, prompt: prompt}
 
-  # The status is the one of the schema: the server sends no other.
   defp live(%{
          "id" => id,
          "instance_id" => instance_id,
@@ -142,11 +129,9 @@ defmodule Helyx.Client.Wire.Decode do
 
   defp data(:message_start, %{"message" => message}), do: %{message: message!(message)}
 
-  # The roles that the fold takes for each event.
   defp data(:tool_execution_end, %{"message" => message}),
     do: %{message: message!(message, :tool_result)}
 
-  # One delta key, as Core sends it.
   defp data(:message_update, data) do
     case Map.take(data, ["text_delta", "thinking_delta", "tool_call"]) do
       %{"text_delta" => delta} = one when map_size(one) == 1 and is_binary(delta) ->
@@ -166,8 +151,6 @@ defmodule Helyx.Client.Wire.Decode do
   defp data(:turn_end, %{"outcome" => "done"}), do: %{outcome: :done}
   defp data(:turn_end, %{"outcome" => "aborted"}), do: %{outcome: :aborted}
 
-  # A text for a person that becomes a notice gets the cut of the error text of a failed turn,
-  # 4,000 bytes (`Helyx.Reason.text/1`, coding-agent.md), once.
   defp data(:turn_end, %{"outcome" => "error", "error" => error}) when is_binary(error),
     do: %{outcome: :error, error: Helyx.Reason.text(error)}
 
@@ -243,14 +226,10 @@ defmodule Helyx.Client.Wire.Decode do
          waiting: waiting
        }
 
-  # An integer of any size: the call line shows it as its text, cut with the line
-  # (`Helyx.TUI.CallLine`).
   defp tool_call(%{"type" => "tool_call", "id" => id, "name" => name, "arguments" => %{} = args})
        when is_binary(id) and is_binary(name),
        do: %Message.ToolCall{id: id, name: name, arguments: args}
 
-  # Any count of blocks: a cell keeps the first 1,024 and a cut of the others
-  # (`Helyx.TUI.ViewModel.Cut`).
   defp message!(%{"id" => id, "role" => role, "content" => content} = message)
        when is_binary(id) and is_list(content) do
     role = role!(role)
@@ -277,9 +256,6 @@ defmodule Helyx.Client.Wire.Decode do
 
   defp role!(role) when role in ~w(user assistant tool_result), do: String.to_existing_atom(role)
 
-  # An origin of the schema. A user message keeps one that Core makes, so it decodes as Core holds
-  # it; any other is dropped, as the TUI shows no
-  # origin.
   defp origin!(_role, nil), do: nil
 
   defp origin!(role, %{"kind" => kind, "id" => id}) when is_binary(id) or is_nil(id) do
@@ -290,8 +266,6 @@ defmodule Helyx.Client.Wire.Decode do
   defp origin_kind!(kind) when kind in ~w(user background product hook),
     do: String.to_existing_atom(kind)
 
-  # A text of a tool result gets the cut of Core at each boundary of tool text
-  # (`Helyx.Message.cut_result/1`), once, so no frame draws more.
   defp block!(%{"type" => "text", "text" => text}, :tool_result) when is_binary(text),
     do: %Message.Text{text: Message.cut_result(text)}
 
@@ -312,9 +286,6 @@ defmodule Helyx.Client.Wire.Decode do
   defp flag!(nil), do: false
   defp flag!(value) when is_boolean(value), do: value
 
-  # The known keys of a usage, checked by the schema. A usage that Core would not make
-  # (`Helyx.Usage.valid?/1`) is the unknown usage `%Usage{}`, the usage of a message whose
-  # accounting is missing.
   defp usage!(nil), do: nil
 
   defp usage!(%{} = object) do
@@ -334,7 +305,6 @@ defmodule Helyx.Client.Wire.Decode do
 
   defp activated!(names) when is_list(names), do: Enum.map(names, &(<<_::binary>> = &1))
 
-  # Any string: the footer and a model change line draw it cut and cleaned (`Helyx.TUI.Footer`).
   defp model!(model) when is_binary(model), do: model
 
   defp snapshot!(
@@ -408,7 +378,7 @@ defmodule Helyx.Client.Wire.Decode do
 
   defp context(nil), do: nil
 
-  # A window of 0 is no window: the footer shows no context % for it.
+  # Window of 0 means unknown; treat as nil so the footer omits context %.
   defp context(%{"tokens" => tokens, "window" => window, "model" => model, "bytes" => bytes})
        when count_or_nil?(tokens) and count_or_nil?(window) and
               (is_nil(model) or is_binary(model)) and count?(bytes),

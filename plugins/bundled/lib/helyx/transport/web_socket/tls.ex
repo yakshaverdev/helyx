@@ -1,7 +1,6 @@
 defmodule Helyx.Transport.WebSocket.TLS do
   @moduledoc """
-  The key, the certificate, and the pin of the public listener of the wire
-  (`docs/features/remote-hands.md`, "Pairing and the public listener").
+  The key, the certificate, and the pin of the public listener of the wire.
 
   `ensure/1` makes an ECDSA P-256 key and a self-signed certificate on the
   first start with `--public`, under `<data folder>/tls/`, and reads them on
@@ -16,8 +15,6 @@ defmodule Helyx.Transport.WebSocket.TLS do
   certificate with that pin and checks nothing else of it.
   """
 
-  # The curve and the object identifiers of a P-256 key, its public key, and
-  # its ECDSA signature with SHA-256.
   @curve :secp256r1
   @ec_public_key {1, 2, 840, 10_045, 2, 1}
   @p256 {1, 2, 840, 10_045, 3, 1, 7}
@@ -27,8 +24,6 @@ defmodule Helyx.Transport.WebSocket.TLS do
   @key_file "key.pem"
   @cert_file "cert.pem"
 
-  # The wait of the TLS handshake of a connection
-  # (`docs/features/remote-hands.md`, "Public listener").
   @handshake_ms 5_000
 
   @typedoc "The files of the listener and the pin of its certificate."
@@ -98,9 +93,7 @@ defmodule Helyx.Transport.WebSocket.TLS do
     end
   end
 
-  # The pair is missing only when both files are missing. One file alone is
-  # an error: a new key would change the pin and leave the certificate of
-  # the other file.
+  # Require both files missing before generating; a partial pair errors to avoid silently changing the pin.
   defp present(%{keyfile: keyfile, certfile: certfile}) do
     case {File.stat(keyfile), File.stat(certfile)} do
       {{:error, :enoent}, {:error, :enoent}} ->
@@ -166,16 +159,13 @@ defmodule Helyx.Transport.WebSocket.TLS do
     end
   end
 
-  # `pem_decode/1` raises on a cut armor; that is the same error as a file
-  # that it does not read.
   defp pem_entries(pem), do: decoded(fn -> :public_key.pem_decode(pem) end)
 
   defp decode_entry(entry) do
     decoded(fn -> :public_key.pem_entry_decode(entry) end)
   end
 
-  # A valid armor with bad content raises in `:public_key`; it is the same
-  # error as a file that `pem_decode/1` does not read.
+  # `:public_key` raises on malformed PEM/DER; normalize to `:error`.
   defp decoded(fun) do
     case fun.() do
       {:error, _reason} -> :error
@@ -187,8 +177,6 @@ defmodule Helyx.Transport.WebSocket.TLS do
     _kind, _reason -> :error
   end
 
-  # The certificate must belong to the key: a mismatch would serve a pin
-  # that no peer can use with this key.
   defp match(path, key, cert) do
     if key_point(key) == cert_point(cert), do: :ok, else: {:error, {:tls_file, path, :mismatch}}
   end
@@ -219,8 +207,7 @@ defmodule Helyx.Transport.WebSocket.TLS do
     end
   end
 
-  # The key file is 0600 before its first byte: the chmod runs on the open
-  # file, which holds no key yet.
+  # Chmod to 0600 before writing the first byte so the key is never readable by others.
   defp write_key(path, data) do
     case File.open(path, [:write, :exclusive, :binary]) do
       {:ok, device} ->
@@ -247,8 +234,6 @@ defmodule Helyx.Transport.WebSocket.TLS do
     end
   end
 
-  # A self-signed certificate of the key: one name, one serial, and a life
-  # that a peer ignores (it checks the pin only).
   defp certificate(key) do
     point = elem(key, 4)
     algorithm = {:PublicKeyAlgorithm, @ec_public_key, {:namedCurve, @p256}}
@@ -268,7 +253,6 @@ defmodule Helyx.Transport.WebSocket.TLS do
   defp signature_algorithm,
     do: {:SignatureAlgorithm, @ecdsa_sha256, :asn1_NOVALUE}
 
-  # The folder and its files: no other user reads the key.
   defp mkdir(dir) do
     with :ok <- File.mkdir_p(dir),
          :ok <- File.chmod(dir, 0o700) do

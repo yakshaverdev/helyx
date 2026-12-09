@@ -1,7 +1,6 @@
 defmodule Helyx.Transport.WebSocket do
   @moduledoc """
-  The WebSocket server of the wire contract (ADR 0008,
-  `docs/features/wire-protocol.md`). A product starts it in its own
+  The WebSocket server of the wire contract. A product starts it in its own
   supervision tree; it uses only the public session and server API.
 
       {Helyx.Transport.WebSocket, core: MyApp.Core, port: 4040, token: token}
@@ -22,52 +21,43 @@ defmodule Helyx.Transport.WebSocket do
   or `4403` (its access changed, also through `close/2`). With no authority,
   an operation whose name starts with `hub.` and the records feed's
   `records.subscribe` answer `unknown_op`, and `records.unsubscribe` answers
-  `unknown_sub` (no subscription exists). An
-  authority may also export `webhook/3`: the server then answers
-  `POST /hooks/<id>` with the status that the authority decides, after it
-  read the body within 1,048,576 bytes; with no authority, or one without
-  the callback, every path under `/hooks` answers 404
-  (`docs/features/hub.md`, decision 17).
-  `:origins` lists the allowed values of the `Origin` header, none
-  by default: an upgrade with an `Origin` outside the list gets HTTP 403,
-  and an upgrade over the 64 connections of the server HTTP 503.
+  `unknown_sub` (no subscription exists). An authority may also export
+  `webhook/3`: the server then answers `POST /hooks/<id>` with the status that
+  the authority decides, after reading the body within 1,048,576 bytes; with
+  no authority, or one without the callback, every path under `/hooks` answers
+  404.
+  `:origins` lists the allowed values of the `Origin` header, none by default:
+  an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
+  over the 64 connections of the server HTTP 503.
 
   `:public` is a second listener of the same wire, with TLS on every
-  interface (`docs/features/remote-hands.md`, "Pairing and the public
-  listener"): `[ip: ip, port: port, address: "host:port"]`, where
-  `address` is the text a pairing link carries. It needs `:tls`, the value
-  of `Helyx.Transport.WebSocket.TLS.ensure/1`, and `:pairing`, the Hub
-  whose store holds the peers; the start fails with
-  `{:error, :pairing_required}` without a Hub. The public listener accepts
-  no server token: a `hello` there proves a pairing link or a paired key of
-  a runner or a client, and a `hello` with the proof of the server token
-  closes with `4401`. A paired client acts as the default owner of the Hub.
-  The loopback listener serves `pair.create`, `pair.revoke`, and `pair.list`;
-  without `:public` they answer `no_public_listener`. `:hands_lease_ms` is
-  the lease of a hands connection, from 30,000 to 120,000 ms, default
-  `hands_lease_ms/0`.
+  interface: `[ip: ip, port: port, address: "host:port"]`, where `address` is
+  the text a pairing link carries. It needs `:tls`, the value of
+  `Helyx.Transport.WebSocket.TLS.ensure/1`, and `:pairing`, the Hub whose
+  store holds the peers; the start fails with `{:error, :pairing_required}`
+  without a Hub. The public listener accepts no server token: a `hello` there
+  proves a pairing link or a paired key of a runner or a client, and a `hello`
+  with the proof of the server token closes with `4401`. A paired client acts
+  as the default owner of the Hub. The loopback listener serves `pair.create`,
+  `pair.revoke`, and `pair.list`; without `:public` they answer
+  `no_public_listener`. `:hands_lease_ms` is the lease of a hands connection,
+  from 30,000 to 120,000 ms, default `hands_lease_ms/0`.
 
-  The stop takes at most 20,000 ms (`docs/features/wire-protocol.md`,
-  Bounds): a connection that has not finished its upgrade closes at once,
-  and each WebSocket connection gets close `1000`. After a crash of the gate
-  or of the listener, every connection stops within 15,000 ms.
+  Shutdown takes at most 20,000 ms: a connection that has not finished its
+  upgrade closes at once, and each WebSocket connection gets close `1000`.
+  After a crash of the gate or of the listener, every connection stops within
+  15,000 ms.
   """
 
   @behaviour Plug
 
-  # The protocol number and the SHA-256 of the schema in
-  # `docs/features/wire-protocol.md`; a schema change needs a new number.
   @protocol 15
   @schema_sha256 "21275cebe45ee80ed963b2e1feb4d91f023f246484db3157dbef0de89123deb3"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
-  # The webhook endpoint of a Hub (decision 17): one request reads at most
-  # one payload, and at most 16 requests handle theirs at once.
   @max_webhooks 16
   @max_payload 1_048_576
 
-  # The default lease of a hands connection, and the range of its option
-  # (`docs/features/remote-hands.md`, "The lease setting").
   @lease_ms 45_000
   @min_lease_ms 30_000
   @max_lease_ms 120_000
@@ -95,8 +85,7 @@ defmodule Helyx.Transport.WebSocket do
   @spec schema_sha256() :: String.t()
   def schema_sha256, do: @schema_sha256
 
-  # The supervisor of the product keeps the start arguments in its state and
-  # its reports, so a binary token goes in a closure there; a closure stays.
+  # Wrap binary token in a closure so supervisor state and crash reports never print it.
   @doc false
   def child_spec(opts) do
     opts =
@@ -124,11 +113,9 @@ defmodule Helyx.Transport.WebSocket do
     with :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
          :ok <- lease_option(lease) do
-      # The key is in a closure: `inspect/1` of a closure, and so a log of
-      # the options or of a process state, does not print it.
+      # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
 
-      # The public listener listens over TLS.
       if tls, do: {:ok, _apps} = Application.ensure_all_started(:ssl)
 
       config = %{
@@ -147,9 +134,7 @@ defmodule Helyx.Transport.WebSocket do
     end
   end
 
-  # A crash of the gate or of the listener ends the transport, and its
-  # supervisor in the product starts both again with a new gate. The drain
-  # starts last, so it is the first step of the stop.
+  # Start Drain last so it stops first on shutdown.
   defp start(config, ip, port, public, tls, hub) do
     {:ok, sup} = Supervisor.start_link([], strategy: :one_for_all, max_restarts: 0)
 
@@ -212,9 +197,7 @@ defmodule Helyx.Transport.WebSocket do
     )
   end
 
-  # Each listener has its own gate of `max_connections/0`
-  # (`docs/features/remote-hands.md`, "Public listener"): a public connection
-  # never takes a place of the loopback listener, in any state.
+  # Separate gate so public connections never exhaust loopback slots.
   defp public_parts(_sup, _config, nil, _tls, _pairing, _gate), do: {:ok, []}
 
   defp public_parts(sup, config, public, tls, pairing, _gate) do
@@ -240,13 +223,6 @@ defmodule Helyx.Transport.WebSocket do
     end
   end
 
-  # Bandit closes a WebSocket frame over the bound with 1009 before it reads
-  # the payload; 14 bytes are the frame header. A message of fragments has
-  # the same bound.
-  #
-  # The server speaks only the one HTTP/1.1 upgrade of a connection, so a
-  # refused upgrade closes and the bytes after it are not read as the next
-  # request, and it logs no protocol error.
   defp listener(config, ip, port, id, tls \\ nil) do
     options = [
       plug: {__MODULE__, config},
@@ -258,22 +234,17 @@ defmodule Helyx.Transport.WebSocket do
       http_options: [log_protocol_errors: false],
       thousand_island_options:
         [
-          # A stop on an error logs no crash report, which would hold the bytes
-          # of the frame; a socket error that comes as a message still logs one.
+          # Suppress crash reports that would log raw frame bytes.
           silent_terminate_on_error: true,
-          # Thousand Island stops its acceptor groups one after another, each
-          # within the shutdown of its connections, so one group gives the stop
-          # one bound (`docs/features/wire-protocol.md`, Bounds).
+          # Single acceptor group keeps Thousand Island's sequential shutdown within one timeout.
           num_acceptors: 1,
-          # A TCP connection that sends nothing before the upgrade is bounded
-          # here; the gate bounds the upgraded ones.
           num_connections: tcp_connections(),
           shutdown_timeout: 15_000
         ] ++ tls_options(tls, ip) ++ read_options(tls),
       websocket_options: [
         max_frame_size: Helyx.Transport.WebSocket.Frame.max_frame() + 14,
         max_fragmented_message_size: Helyx.Transport.WebSocket.Frame.max_frame(),
-        # The decode of `Frame` checks UTF-8 once; a bad text closes with 4400.
+        # `Frame.decode/2` validates UTF-8 once and closes with 4400 on failure.
         validate_text_frames: false,
         log_protocol_errors: false
       ]
@@ -298,10 +269,7 @@ defmodule Helyx.Transport.WebSocket do
     ]
   end
 
-  # The HTTP request of the upgrade gets the bound of the TLS handshake, so
-  # a TLS connection that sends no request does not hold a place. The read
-  # timeout of an upgraded WebSocket connection is the ping and the lease,
-  # not this value (`docs/features/remote-hands.md`, "Public listener").
+  # Bound HTTP upgrade reads; upgraded WebSockets override timeout to `:infinity` and rely on ping/lease.
   defp read_options(nil), do: []
 
   defp read_options(_tls),
@@ -321,7 +289,6 @@ defmodule Helyx.Transport.WebSocket do
     port
   end
 
-  # The token of `child_spec/1` comes in a closure.
   defp token(closure) when is_function(closure, 0), do: closure.()
   defp token(token), do: token
 
@@ -338,8 +305,6 @@ defmodule Helyx.Transport.WebSocket do
     end
   end
 
-  # The public listener needs its TLS files and a Hub for its peers
-  # (`docs/features/remote-hands.md`, "Pairing and the public listener").
   defp public_options(nil, _tls, _hub), do: :ok
 
   defp public_options(_public, _tls, nil), do: {:error, :pairing_required}
@@ -369,7 +334,6 @@ defmodule Helyx.Transport.WebSocket do
   defp ip?({_, _, _, _, _, _, _, _}), do: true
   defp ip?(_ip), do: false
 
-  # One credential rule: the server token or the authority, not both.
   defp valid?(token, origins, authority),
     do:
       token?(token) and origins?(origins) and authority?(authority) and
@@ -392,7 +356,7 @@ defmodule Helyx.Transport.WebSocket do
   @doc """
   Closes a connection with `code` 4403, after the frames that it took
   before: the authority calls it when the access of the user of the
-  connection changes (`docs/features/hub.md`, decision 13).
+  connection changes.
   """
   @spec close(pid(), 4403) :: :ok
   def close(connection, 4403 = code) when is_pid(connection) do
@@ -407,9 +371,7 @@ defmodule Helyx.Transport.WebSocket do
   @impl Plug
   def init(config), do: config
 
-  # The public listener serves no webhook (`docs/features/remote-hands.md`,
-  # "Public listener"): the endpoint of an event subscription is of the
-  # loopback listener, and a public path answers 404 before any other work.
+  # Public listener never serves webhooks.
   @impl Plug
   def call(conn, %{listener: :public} = config) do
     if webhook_path?(conn) do
@@ -427,10 +389,6 @@ defmodule Helyx.Transport.WebSocket do
     end
   end
 
-  # The endpoint of an event subscription (decision 17): `POST /hooks/<id>`
-  # goes to the authority, which owns the signature, the prompt, and the
-  # delivery. Anything else on the path is 404, and so is the whole path
-  # under an authority without the callback.
   defp webhook(conn, config) do
     with "POST" <- conn.method,
          ["hooks", id] <- conn.path_info,
@@ -458,8 +416,6 @@ defmodule Helyx.Transport.WebSocket do
 
   defp webhook_authority(_config), do: :error
 
-  # The body within the payload bound; a longer one is 413 before the
-  # authority sees it.
   defp read_body(conn) do
     case Plug.Conn.read_body(conn,
            length: @max_payload,
@@ -504,9 +460,6 @@ defmodule Helyx.Transport.WebSocket do
         conn |> Plug.Conn.send_resp(503, "") |> Plug.Conn.halt()
 
       true ->
-        # The upgraded WebSocket of the public listener keeps no read
-        # timeout of the listener: its idle rule is the ping and the lease
-        # (`docs/features/remote-hands.md`, "Public listener").
         options =
           if config.listener == :public, do: [timeout: :infinity], else: []
 

@@ -6,26 +6,21 @@ defmodule Helyx.TUI.ViewModel do
   renders from the result, so the fold is testable with scripted event lists.
 
   `cells` is an ordered `:array` of every cell, open or closed; a cell is a message, a tool
-  cell, a stop, a notice, or a run of information lines (`docs/features/session-snapshot.md`).
-  `reason` and `expanded?` are client-local (`docs/features/tui-tool-output-toggle.md`).
-  `streaming` is the open assistant message as a reversed block list, newest first. `usage` and
-  `context` are the totals and the context state of row 2 of the footer: they start from the
-  snapshot, and each message of the live path adds to them, a snapshot message does not. `asks`
-  and `ui_blocks` are as the snapshot and the `:ask` and `:ui_block` events give them
-  (`docs/features/ui-blocks.md`).
+  cell, a stop, a notice, or a run of information lines. `reason` and `expanded?` are
+  client-local. `streaming` is the open assistant message as a reversed block list, newest first.
+  `usage` and `context` are the totals and context state of footer row 2: they start from the
+  snapshot, and each live message adds to them. `asks` and `ui_blocks` reflect the snapshot and
+  live `:ask`/`:ui_block` events.
 
-  `seq` is the `seq` of the snapshot or of the last event that the fold applied: the fold
-  applies an event only once, by its `seq` (`docs/features/tui-attach.md`, decision 11).
-  `instance_id` is the id of that instance; a reconnect asks for the events after it, and
-  `Helyx.TUI` drops an event of another subscription before it reaches the fold.
+  `seq` is the `seq` of the snapshot or of the last event applied: events at or below `seq` are
+  ignored. `instance_id` identifies the session instance for reconnect replay.
   """
 
   alias Helyx.{Event, Message}
   alias Helyx.Session.{Snapshot, Totals}
   alias Helyx.TUI.{CallLine, Footer, ViewModel.Cut, ViewModel.UIBlocks}
 
-  # `cells` is set at run time in `from_snapshot/2`: an `:array` literal in
-  # the struct default breaks the opaque type for Dialyzer.
+  # Initialize `cells` at runtime; an `:array` literal in `defstruct` breaks Dialyzer's opaque type.
   defstruct model: nil,
             session_id: nil,
             instance_id: nil,
@@ -77,14 +72,11 @@ defmodule Helyx.TUI.ViewModel do
   @delta_keys [:text_delta, :thinking_delta, :tool_call]
 
   @doc """
-  Folds one event into the view model, a tolerant reader of one Helyx
-  version (ADR 0006, revision of 2026-10-03). A known type with a broken
-  payload, such as a `message_start` with no message, and a role or a
-  delta kind that the TUI does not know, is a bug in Core and crashes the
-  TUI. An event at or below `seq` leaves the view model unchanged; an event
-  of a type that no clause names changes only `seq`. A block kind that the
-  TUI does not render stays in the message, and `Helyx.TUI.Transcript` shows
-  a placeholder for it.
+  Folds one event into the view model. A known type with a broken payload,
+  such as a `message_start` with no message, or an unknown role or delta kind,
+  is a bug in Core and crashes. Events at or below `seq` leave the view model
+  unchanged; unknown event types advance only `seq`. Unknown block kinds stay
+  in the message and render as placeholders in `Helyx.TUI.Transcript`.
   """
   @spec apply(t(), Event.t()) :: t()
   def apply(%__MODULE__{seq: last} = vm, %Event{seq: seq}) when seq <= last, do: vm
@@ -109,8 +101,6 @@ defmodule Helyx.TUI.ViewModel do
     if role == :assistant, do: %{vm | streaming: []}, else: vm
   end
 
-  # Core sends one delta key for each update. No known key, a known key
-  # with another value, or two known keys, is a bug in Core and crashes.
   defp fold(vm, %Event{type: :message_update, data: data}) do
     case Map.to_list(Map.take(data, @delta_keys)) do
       [{:text_delta, delta}] when is_binary(delta) -> stream(vm, {:text_delta, delta})
@@ -119,7 +109,6 @@ defmodule Helyx.TUI.ViewModel do
     end
   end
 
-  # A tool result shows in its call's cell at `tool_execution_end`.
   defp fold(vm, %Event{type: :message_end, data: data}) do
     case data do
       %{message: %Message{role: :tool_result}} ->
@@ -133,7 +122,6 @@ defmodule Helyx.TUI.ViewModel do
     end
   end
 
-  # A result of another role would leave its cell open, so it crashes.
   defp fold(vm, %Event{type: :tool_execution_end, data: data}) do
     %{message: %Message{role: :tool_result, tool_call_id: id} = result} = data
     add_message(%{vm | ui_blocks: UIBlocks.drop_call(vm.ui_blocks, id)}, result)
@@ -146,8 +134,6 @@ defmodule Helyx.TUI.ViewModel do
     add_info(%{vm | model: model}, "model: " <> Footer.model(model))
   end
 
-  # One line per compaction: `compacted: 30k → 4k tokens`, `compacted`
-  # with no counts, and ` (auto)` after one that the provider started.
   defp fold(vm, %Event{type: :compaction, data: data}) do
     %{trigger: trigger, tokens_before: before, tokens_after: after_} = data
     counts = if before && after_, do: ": #{tokens(before)} → #{tokens(after_)} tokens", else: ""
@@ -191,26 +177,21 @@ defmodule Helyx.TUI.ViewModel do
   defp fold(vm, %Event{type: :ui_block, data: data}),
     do: %{vm | ui_blocks: UIBlocks.put(vm.ui_blocks, data)}
 
-  # A type that this client does not know.
   defp fold(vm, %Event{}), do: vm
 
-  # The five counts of the snapshot and of `queue_update`; another field
-  # from a newer Core is dropped.
   defp queue(%{steers: _, follow_ups: _, running: _, held: _, waiting: _} = counts),
     do: Map.take(counts, [:steers, :follow_ups, :running, :held, :waiting])
 
-  # In integers: a count of the schema passes the float range (decode bound: 1,024 digits).
+  # Integer arithmetic avoids float overflow on large schema counts.
   defp tokens(n) when n < 1000, do: Integer.to_string(n)
   defp tokens(n), do: "#{div(n + 500, 1000)}k"
 
   @doc """
-  The view model of the session `session_id` from its snapshot; the id
-  goes into the line of an agent call (`Helyx.TUI.CallLine.line/2`). The
-  snapshot messages go through the fold in order, so the live and the
-  snapshot paths share one pairing rule (ADR 0006, revision of
-  2026-10-03). A tail snapshot whose `older` is not zero starts with the
-  cell `<older> older messages`, and one with `persisting: false` ends with
-  the notice `Helyx.Reason.text(:not_saved)`.
+  The view model of `session_id` from its snapshot; `session_id` goes into
+  agent call lines (`Helyx.TUI.CallLine.line/2`). Snapshot messages fold in
+  order so live and snapshot paths share one pairing rule. A tail snapshot
+  with nonzero `older` prepends `<older> older messages`, and `persisting: false`
+  appends the `Helyx.Reason.text(:not_saved)` notice.
   """
   @spec from_snapshot(Snapshot.t(), String.t() | nil) :: t()
   def from_snapshot(%Snapshot{messages: messages, turn: turn} = snapshot, session_id \\ nil) do
@@ -304,21 +285,16 @@ defmodule Helyx.TUI.ViewModel do
 
   defp stream(vm, delta), do: %{vm | streaming: Message.add_block(vm.streaming || [], delta)}
 
-  # A block of the streaming message; a tool call is an open tool cell, not
-  # the block of `Message.add_block/2`, so a frame does not make its line.
   defp add_streamed(streaming, %Message.ToolCall{} = call, session_id),
     do: [tool_cell(call, nil, session_id) | streaming]
 
   defp add_streamed(streaming, block, _session_id), do: [block | streaming]
 
-  # Every message of the live path comes here once.
   defp add_message(vm, message) do
     vm = add_cells(vm, message)
     %{vm | usage: Totals.add(vm.usage, message), context: Totals.context(vm.context, message)}
   end
 
-  # A message as a transcript cell. Each call of an assistant message gets
-  # an open cell; its result comes later.
   defp add_cells(vm, %Message{role: :user} = message), do: add_cell(vm, Cut.message(message))
 
   defp add_cells(vm, %Message{role: :assistant, content: content} = message) do
@@ -337,10 +313,7 @@ defmodule Helyx.TUI.ViewModel do
       else: vm
   end
 
-  # The result closes the oldest open cell with its call id, wherever it is: a notice can
-  # arrive while the tool runs. The first result answers the first of two calls with one id,
-  # as in the session. The session pairs each result with its call, so the client does not
-  # enforce it: a result with no open cell, or no call id, is an orphan cell (client-kit.md).
+  # Close the oldest open cell matching `id`; unmatched results render as orphan cells.
   defp add_cells(vm, %Message{role: :tool_result, tool_call_id: id} = result)
        when is_map_key(vm.open, id) do
     {{:value, position}, queue} = :queue.out(Map.fetch!(vm.open, id))
@@ -355,7 +328,6 @@ defmodule Helyx.TUI.ViewModel do
   defp add_cells(vm, %Message{role: :tool_result} = result),
     do: add_cell(vm, {:tool, nil, "a tool result with no call", Cut.message(result)})
 
-  # The next free position is the array size: no cell is ever removed.
   defp add_cell(vm, cell), do: %{vm | cells: :array.set(:array.size(vm.cells), cell, vm.cells)}
 
   defp add_info(vm, text) do

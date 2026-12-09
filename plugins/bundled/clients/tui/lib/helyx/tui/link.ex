@@ -1,10 +1,5 @@
 defmodule Helyx.TUI.Link do
   @moduledoc false
-  # The session of the TUI over the wire
-  # (`docs/features/tui-attach.md`, slice 3): each operation of the TUI on
-  # its session goes through here and gives the result of the Core call of
-  # the server, with the errors of `wire_error?/1`, which `error_text/1`
-  # names.
 
   alias Helyx.Client.Wire
   alias Helyx.Client.Wire.Connection
@@ -17,14 +12,6 @@ defmodule Helyx.TUI.Link do
 
   @type t :: %__MODULE__{conn: pid(), id: String.t()}
 
-  # Three bounds, three layers. The text bound of Core is 4 MiB of source
-  # bytes. The wire carries a request of any size in one text frame or in
-  # parts (`Helyx.Transport.WebSocket.Frame.encode/1`), and the server joins
-  # the parts up to 25 MiB: the worst JSON form of a legal text, 4 MiB of
-  # `\u0001`, is about 24 MiB (25,165,901 bytes), so it fits. The outbound
-  # queue of the server is 64 MiB, and a client that reads the events of
-  # such a turn late can pass it and get 4408; that is not a reason to
-  # reject the text at the composer.
   @max_text_bytes Helyx.Session.max_text_bytes()
 
   defguard wire_error?(reason) when Wire.wire_error?(reason)
@@ -51,8 +38,6 @@ defmodule Helyx.TUI.Link do
   @spec ack(t(), String.t(), Helyx.Event.t()) :: :ok
   def ack(%__MODULE__{conn: conn}, sub, event), do: Connection.ack(conn, sub, event)
 
-  # A steer, or a follow-up with `follow_up?`: `:ok`, or the reason that
-  # the footer shows. A rejected message stays in the composer.
   @spec send_text(t(), String.t(), boolean()) :: :ok | {:reject, String.t()}
   def send_text(session, text, follow_up?) do
     result =
@@ -65,20 +50,12 @@ defmodule Helyx.TUI.Link do
     with {:error, reason} <- result, do: {:reject, not_sent(reason)}
   end
 
-  # ExRatatui gives event text as a Rust `String`, so the composer holds
-  # only valid UTF-8 and the session never answers `:invalid_utf8`.
   defp not_sent(:queue_full), do: "not sent: the queue is full"
-  # A paste has no bound of its own: `Helyx.Session.max_text_bytes/0` is
-  # the text bound of Core, and the joined request is the wire bound
-  # (`Helyx.Client.Wire.fits?/2`, which `Connection` checks).
   defp not_sent(:text_too_large), do: "not sent: over 4 MiB"
   defp not_sent(:too_large), do: "not sent: over 25 MiB of wire text"
-  # The end signal of the session ends the TUI next.
   defp not_sent(:session_not_found), do: "not sent: the session ended"
   defp not_sent(reason) when wire_error?(reason), do: error_text(reason)
 
-  # The abort of Escape, in a Task, so the frame loop does not wait. A wire
-  # error comes back to the caller as `{Link, :abort, text}` for the footer.
   @spec abort_async(t()) :: {:ok, pid()}
   def abort_async(%__MODULE__{conn: conn, id: id}) do
     tui = self()
@@ -105,8 +82,7 @@ defmodule Helyx.TUI.Link do
   def answer(%__MODULE__{conn: conn, id: id}, ask_id, answer),
     do: Connection.answer(conn, id, ask_id, answer)
 
-  # The model of the server can be any string; one over the text bound
-  # would pass the request bound of the server, which ends the connection.
+  # Cap model before sending so an oversized server model string cannot trip the 4413 wire bound.
   @spec open(t(), :new | {:resume, String.t()}, map()) :: {:ok, t()} | {:error, term()}
   def open(%__MODULE__{}, :new, %{model: model}) when byte_size(model) > @max_text_bytes,
     do: {:error, :text_too_large}
@@ -121,9 +97,7 @@ defmodule Helyx.TUI.Link do
     with {:ok, id} <- result, do: {:ok, %__MODULE__{conn: conn, id: id}}
   end
 
-  # The end of the session that a switch leaves: a detach, not a stop
-  # (docs/features/tui-attach.md, decision 18). The session runs on for its
-  # other clients and for a later resume.
+  # Detach rather than stop so the session stays alive for other clients or later resume.
   @spec unsubscribe(t(), String.t()) :: :ok | {:error, term()}
   def unsubscribe(%__MODULE__{conn: conn}, sub) do
     case Connection.unsubscribe(conn, sub) do
@@ -132,7 +106,6 @@ defmodule Helyx.TUI.Link do
     end
   end
 
-  # The saved sessions of `cwd` for `/resume` (up to the 256-item page limit).
   @spec saved(t(), Path.t()) :: {:ok, [Summary.t()]} | {:error, atom()}
   def saved(%__MODULE__{conn: conn}, cwd) do
     with {:ok, items, _next} <- Connection.list_saved(conn, cwd: cwd, limit: 256),

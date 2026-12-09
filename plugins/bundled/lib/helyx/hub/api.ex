@@ -1,24 +1,14 @@
 defmodule Helyx.Hub.Api do
   @moduledoc false
-  # The Elixir API of the session for a product and for the coordinator
-  # tools (`docs/features/hub.md`, decision 5, Interface changes;
-  # `docs/features/coordinator.md`): the `check`, the Core call, and the
-  # `result` of the wire, in the caller, for a user with no token. An exit
-  # of a Hub call is `:timeout`, as on the wire.
 
   alias Helyx.Hub.Access
   alias Helyx.Hub.{Params, Subscriptions}
 
-  # The session operations that `authorize/4` checks, with the rules of
-  # `Helyx.Hub.Access.check/4`.
   @ops ~w(subscribe history prompt steer follow_up abort set_model compact answer stop)
 
   def start_session(arg, user_id, opts) do
     auth = %{user: user_id, token: nil}
 
-    # `thread_of` is the link of a thread, a coordinator concept that the
-    # wire does not carry: the `result` writes it into the row (hub.md,
-    # decision 8).
     params = %{
       "cwd" => opts[:cwd],
       "model" => opts[:model],
@@ -30,11 +20,6 @@ defmodule Helyx.Hub.Api do
          do: core_start(arg, auth, params, opts)
   end
 
-  # The resume of a session as the wire `resume` does, for a user with no
-  # token: the place of the live sessions, the Core resume, and the starter
-  # (docs/features/idle-unload.md). The load is the one of the wire
-  # authority, `Helyx.Hub.Access.resume/3`; this edge maps its error to the
-  # atoms of the Elixir API.
   def resume(arg, user_id, session_id) do
     auth = %{user: user_id, token: nil}
 
@@ -51,14 +36,12 @@ defmodule Helyx.Hub.Api do
         started(arg, auth, params, session)
 
       {:error, _} = error ->
-        # The place of decision 14 goes back at once.
         _ = safe(fn -> Access.release(arg, auth, "start", params) end)
         error
     end
   end
 
-  # A start whose record the Hub did not write stops its session: the
-  # caller gets no id of it, and the default owner would own it.
+  # Stop the session if Hub failed to record it; otherwise the default owner would inherit it.
   defp started(arg, auth, params, session) do
     case answer(
            safe(fn -> Access.result(arg, auth, "start", params, %{"session" => session.id}) end)
@@ -93,8 +76,6 @@ defmodule Helyx.Hub.Api do
     revoked(safe(fn -> Helyx.Hub.call(arg.hub, request) end))
   end
 
-  # `Helyx.Hub.subscribe/3`: `hub.subscriptions.create` for the user
-  # `user_id`, with the same checks in the same order as the wire.
   def subscribe(arg, user_id, params) do
     case Params.check("hub.subscriptions.create", params) do
       {:ok, {id, fields}} -> subscribed(arg, user_id, id, fields)
@@ -119,7 +100,6 @@ defmodule Helyx.Hub.Api do
     end
   end
 
-  # `Helyx.Hub.subscriptions/3`: `hub.subscriptions.list`.
   def subscriptions(arg, user_id, session_id) do
     case revoked(
            safe(fn ->
@@ -131,7 +111,6 @@ defmodule Helyx.Hub.Api do
     end
   end
 
-  # `Helyx.Hub.unsubscribe/3`: `hub.subscriptions.delete`.
   def unsubscribe(arg, user_id, subscription_id) do
     request = {:subscription_delete, %{user: user_id, token: nil}, subscription_id}
     revoked(safe(fn -> Helyx.Hub.call(arg.hub, request) end))
@@ -140,7 +119,6 @@ defmodule Helyx.Hub.Api do
   defp revoked(:revoked), do: {:error, :unknown_user}
   defp revoked(other), do: other
 
-  # Core checks the rest of the `cwd` at its start; the record needs a text.
   defp cwd(cwd) when is_binary(cwd), do: :ok
   defp cwd(_cwd), do: {:error, :invalid_cwd}
 

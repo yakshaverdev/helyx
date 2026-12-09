@@ -1,28 +1,9 @@
 defmodule Helyx.Hub.RecordFeed do
   @moduledoc false
-  # The records feed of a user (`docs/features/live-records.md`), in the state
-  # of the Hub process.
-  #
-  # `records`: monitor ref => `%{pid, user, pending, dropped}`, one entry for
-  # each records subscription of a connection. `pending` holds the ids of the
-  # changes that wait for the process to drain, so many changes of one record
-  # become one, the newest, and `dropped` says that the process passed the
-  # bound, or a store read failed, and gets the full list at the next poll.
-  #
-  # `silent`: the session ids whose first record row was written while a start
-  # of another user was in flight, so no client of the default owner was told
-  # of it. Its removal goes to no client of that owner (`docs/features/
-  # live-records.md`, "A start of another user").
-  #
-  # `asks`: session id => the ids of its open asks, from the `:ask` and
-  # `:ask_end` notices of the feed, and from the full state of a `Sync`.
 
   alias Helyx.Hub.{Live, Records}
   alias Helyx.Transport.WebSocket.Bounds
 
-  # The rows of the first reply, the live records beside them, the waiting
-  # changes of one subscriber, and the subscriptions of a Hub
-  # (live-records.md, "Bounds").
   def page, do: Bounds.get("record_page")
   def max_live, do: Bounds.get("record_live")
   def max_pending, do: Bounds.get("record_pending")
@@ -33,8 +14,6 @@ defmodule Helyx.Hub.RecordFeed do
 
   def init(state), do: Map.merge(state, %{records: %{}, asks: %{}, silent: MapSet.new()})
 
-  # One subscriber, with a monitor of its process. At most the 64 connections
-  # of the transport, one records subscription each.
   def subscribe(state, user, pid) when is_pid(pid) do
     if map_size(state.records) < max_subscribers() do
       ref = Process.monitor(pid)
@@ -47,18 +26,10 @@ defmodule Helyx.Hub.RecordFeed do
 
   def down(state, ref), do: %{state | records: Map.delete(state.records, ref)}
 
-  # The first reply or a full list: the page of the order, and every live
-  # record of the user that the page cuts, so a live record is never left out.
-  # `more` is true when the user owns more than the page. The reply holds at
-  # most `max_reply/0` records.
-  #
-  # A row is visible to the user when the store names the user as its owner and
-  # no start of another user is in flight for it (`silent`). The live frames and
-  # every full list ask the same rule here, so a silent row is in no list.
+  # Over-read to skip silent rows and append any live records cut by the page limit.
   def list(state, user) do
     %{store: mod, db: db} = state
 
-    # The silent rows are skipped, so read that many more of the page.
     taken = page() + 1 + MapSet.size(state.silent)
 
     with {:ok, newest} <- mod.owned(db, user, taken),
@@ -94,17 +65,13 @@ defmodule Helyx.Hub.RecordFeed do
 
   defp silent?(state, row), do: MapSet.member?(state.silent, row.session_id)
 
-  # Waiting first, then `active_at` newest first, then the session id.
   defp order(rows, state) do
     Enum.sort_by(rows, fn row ->
       {Live.status(state, row.session_id) != "waiting", -row.active_at, row.session_id}
     end)
   end
 
-  # Whether a session has a row now, for the kind of its change (`:unknown`
-  # with no subscriber and no start in flight, which needs no kind). A start of
-  # another user in flight can write a row of the default owner, and a later
-  # subscriber must not see it, so the row is read then.
+  # Still check the store during an in-flight start so silent rows stay hidden from future subscribers.
   def row?(%{records: records} = state, session_id) when map_size(records) == 0 do
     if Live.start_in_flight?(state), do: row_of(state, session_id), else: :unknown
   end
@@ -118,8 +85,6 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # The owner of a record now, or nil when it has none or no subscriber of the
-  # feed needs the answer.
   def owner(%{records: records}, _session_id) when map_size(records) == 0, do: nil
 
   def owner(state, session_id) do
@@ -129,21 +94,11 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # A row whose first notice goes to no client: a `Live` or a `Sync` of a
-  # session with no row, while a start of another user is in flight. The mark
-  # is set with or without a subscriber, so a subscriber that arrives before
-  # the start's end never gets the row in a list. `flush_silent/1` clears it
-  # when the last start of another user in flight ends.
+  # Suppress notices while another user's start is in flight; `flush_silent/1` releases them when none remain.
   def silent(state, session_id), do: %{state | silent: MapSet.put(state.silent, session_id)}
 
-  # The session ended: its silent mark and its change wait for no one.
   def forget(state, session_id), do: %{state | silent: MapSet.delete(state.silent, session_id)}
 
-  # No start of another user is in flight: a mark lives while a start that
-  # could own the row is in flight, so every id that is still marked is
-  # unmarked, and its record goes to the feed of the owner that its row names
-  # (the default owner). A session of the default owner that started during
-  # another user's start shows when that start ends (live-records.md).
   def flush_silent(%{reserved: reserved} = state) do
     if Enum.any?(reserved, fn {_caller, place} -> place.record? end) do
       state
@@ -155,7 +110,6 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # With no subscriber the marks end and nothing is read.
   defp flush_row(%{records: records} = state, _session_id) when map_size(records) == 0, do: state
 
   defp flush_row(state, session_id) do
@@ -167,9 +121,6 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # A change of a record that has a row. A user owns its rows only, so a
-  # record of another user reaches none of its clients. A failed read marks
-  # every subscriber, and the next poll sends the full list.
   def changed(%{records: records} = state, _session_id, _kind) when map_size(records) == 0,
     do: state
 
@@ -189,10 +140,6 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # A start of a user who is not the default owner moves the owner of the row
-  # that the feed may have written: the new owner gets the record, and the
-  # owner before it gets the removal, unless that row was silent. No other
-  # user is told of the id.
   def moved(%{records: records} = state, session_id, _prior_owner) when map_size(records) == 0,
     do: forget(state, session_id)
 
@@ -217,8 +164,6 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # A record that is gone: the subscribers of the owner that it had drop it.
-  # A client that never held it is not told of the id.
   def removed(%{records: records} = state, session_id, _owner) when map_size(records) == 0,
     do: forget(state, session_id)
 
@@ -231,8 +176,6 @@ defmodule Helyx.Hub.RecordFeed do
       else: state
   end
 
-  # A new list for the subscribers of `user`, after a scan wrote rows that a
-  # client was not told of one by one.
   def refresh(%{records: records} = state, _user) when map_size(records) == 0, do: state
 
   def refresh(state, user) do
@@ -248,8 +191,6 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # A store read failed: every subscriber gets the full list at the next poll,
-  # so no change is lost.
   def failed(state) do
     Enum.reduce(state.records, state, fn {ref, _sub}, state -> drop(state, ref) end)
   end
@@ -261,8 +202,6 @@ defmodule Helyx.Hub.RecordFeed do
     end)
   end
 
-  # -- The open asks ---------------------------------------------------------
-
   def ask(state, session_id, ask_id) do
     set = state.asks |> Map.get(session_id, MapSet.new()) |> MapSet.put(ask_id)
     %{state | asks: Map.put(state.asks, session_id, set)}
@@ -273,18 +212,11 @@ defmodule Helyx.Hub.RecordFeed do
     %{state | asks: put_set(state.asks, session_id, set)}
   end
 
-  # The `:DOWN` of a session: its asks end with it.
   def clear_asks(state, session_id), do: %{state | asks: Map.delete(state.asks, session_id)}
 
-  # The full state of a session from a `Sync`: its open asks at the send
-  # replace the set. A notice of the session after the Sync is newer, so it
-  # applies on top.
   def set_asks(state, session_id, ask_ids),
     do: %{state | asks: put_set(state.asks, session_id, MapSet.new(ask_ids))}
 
-  # The poll of the Hub: a subscriber that passed the bound gets the full
-  # list, and the changes that wait for a drained subscriber go, one for each
-  # record, with the newest value.
   def repaired(state) do
     Enum.reduce(state.records, state, fn {ref, sub}, state ->
       cond do
@@ -339,8 +271,6 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  # The newest value of a record for a subscriber: its record, or its removal
-  # when it is gone or no longer the user's.
   defp current(state, session_id, user) do
     case state.store.record(state.db, session_id) do
       {:ok, %{owner: ^user} = row} ->
@@ -363,9 +293,6 @@ defmodule Helyx.Hub.RecordFeed do
   defp change("removed", session_id), do: %{"kind" => "removed", "session" => session_id}
   defp change(kind, view), do: %{"kind" => kind, "record" => Records.wire(view)}
 
-  # A change goes to the subscribers of the owner, unless its row is silent:
-  # a silent row is in no list and in no change, and the start's result tells
-  # its owner (`moved/3`). `moved/3` clears the mark before it sends.
   defp send_row(state, user, change) do
     if MapSet.member?(state.silent, change_id(change)) do
       state
@@ -382,9 +309,7 @@ defmodule Helyx.Hub.RecordFeed do
   defp change_id(%{"record" => %{"session" => session_id}}), do: session_id
   defp change_id(%{"session" => session_id}), do: session_id
 
-  # A change goes at once when the process drained, waits as one id when
-  # another message waits, and is dropped for the full list when the process
-  # passed the bound.
+  # Coalesce updates while the subscriber mailbox is non-empty; fall back to full refresh past `max_pending`.
   defp send_change(state, ref, session_id, change) do
     sub = Map.fetch!(state.records, ref)
 

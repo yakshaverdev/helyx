@@ -11,13 +11,10 @@ defmodule Helyx.TUI.CallLine do
   @doc """
   The line of a tool call: its name, then each argument as `key=value`,
   with the key raw and the value through `inspect/1`, cut at
-  #{@render_max_bytes} bytes. The fold makes the line
-  with the tool cell, and not on each frame. A call of the agent tool with a
-  string `description` is `⚙ agent <child id>: <description>`, with the
-  same cuts; the child id comes from the id of the session and of the call
-  (`Helyx.Sessions.child_id/2`, `docs/features/agent-tool.md`), and with
-  no session id the line has none. A call of the skill tool with a string
-  `name` is `⚙ skill: <name>`, with the same cuts (`docs/features/skills.md`).
+  #{@render_max_bytes} bytes. Built once with the tool cell rather than per
+  frame. Agent calls with a string `description` format as
+  `⚙ agent <child id>: <description>` (omitting child id when `session_id` is
+  nil), and skill calls with a string `name` format as `⚙ skill: <name>`.
   """
   @spec line(Message.ToolCall.t(), String.t() | nil) :: String.t()
   def line(call, session_id \\ nil)
@@ -41,17 +38,12 @@ defmodule Helyx.TUI.CallLine do
 
   defp one_line(line), do: line |> cut_line() |> String.replace("\n", "␤") |> cut_line()
 
-  # `:maps.next/1` walks the map lazily, so a call of many keys costs no
-  # more than the keys up to the cut.
+  # Walk lazily via `:maps.next/1` so large argument maps stop at `@render_max_bytes`.
   defp join_arguments(line, :none), do: line
   defp join_arguments(line, _next) when byte_size(line) > @render_max_bytes, do: line
 
   defp join_arguments(line, {key, value, iterator}),
     do: join_arguments("#{line} #{cut_line("#{key}")}=#{inspect(value)}", :maps.next(iterator))
 
-  # A tool call line holds model text, and `inspect/1` escapes a character
-  # to up to four times its bytes (a control or invalid byte renders as
-  # `\x01`), so the line is cut at `@render_max_bytes`; a character cut in
-  # half is dropped (`Helyx.Text.cap/3`).
   defp cut_line(text), do: Helyx.Text.cap(text, @render_max_bytes, :head)
 end

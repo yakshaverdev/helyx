@@ -1,41 +1,30 @@
 defmodule Helyx.Hub do
   @moduledoc """
-  Users, credentials, and session records beside a Core and its transport
-  (ADR 0010, `docs/features/hub.md`). A bundled module, not a plugin: a
-  product starts it in its own tree, and Core never names it.
+  Users, credentials, and session records beside a Core and its transport.
+  A bundled module, not a plugin: a product starts it in its own tree, and
+  Core never names it.
 
   Options of `start_link/1`: `:core` (required, the name of the Core),
-  `:default_owner` (required, a user name; made at the start when the store
-  does not hold it), `:server_token` (a 0-arity closure that returns the
-  server token text), `:path` (the store file, default
-  `<sessions_dir>/hub.db`, memory for a Core with no data folder), `:store` (default SQLite),
-  `:max_live_sessions` (1 to 64, default 64), and `:name`. A bad option, a
-  `:core` that names no running Core, and a `:path` that is not a regular file
-  or missing give `{:error, {:invalid_option, key}}`, and a folder of the file
-  that its group or other users can write `{:error, :unsafe_folder}`.
-  Every user and token function here is a Hub call (decision 5): `{:error,
-  :busy}` at once when the mailbox of Hub is full, and a caller that got a
-  timeout gets no late change of state.
+  `:default_owner` (required, a user name; made at start when missing),
+  `:server_token` (a 0-arity closure returning the server token text),
+  `:path` (store file, default `<sessions_dir>/hub.db`, or in-memory when Core
+  has no data folder), `:store` (default SQLite), `:max_live_sessions` (1 to
+  64, default 64), and `:name`. Invalid options, a `:core` that names no
+  running Core, or an invalid `:path` return `{:error, {:invalid_option, key}}`;
+  a group- or world-writable parent folder returns `{:error, :unsafe_folder}`.
+  Every user and token call returns `{:error, :busy}` immediately when the Hub
+  mailbox is full, and a timed-out caller causes no late state change.
   """
 
   import Bitwise
 
-  # The Hub call (decision 5): its timeout, and the mailbox length at which a
-  # caller sends nothing.
   @call_ms 5_000
-  # The wait of the caller past the deadline of the call, within @call_ms:
-  # the answer of a write that committed just before the deadline still
-  # comes within it.
+  # Grace window past the commit deadline so replies from late commits arrive within @call_ms.
   @commit_margin_ms 1_000
   @admission 1_024
-  # The bound of a user or token name (Bounds).
   @max_name_bytes 64
-  # The Core cap of live sessions, the default and the top of the option.
   @max_live 64
-  # The cap of the peers of the public listener (`docs/features/
-  # remote-hands.md`, "Peers").
   @max_peers 64
-  # The stop of Hub (decision 16).
   @shutdown_ms 5_000
 
   @typedoc "A Hub: its pid or its registered name."
@@ -132,8 +121,7 @@ defmodule Helyx.Hub do
     do: call(hub, {:peer, kind, name})
 
   @doc false
-  # Deletes the row of a peer. The one revoke path that also closes the
-  # connection is `Helyx.Transport.WebSocket.Pairing.revoke/3`.
+  # Deletes the row only; use `Helyx.Transport.WebSocket.Pairing.revoke/3` to also close active connections.
   @spec revoke_peer(hub(), String.t(), String.t()) ::
           :ok | {:error, :not_found | :busy | :timeout | :failed}
   def revoke_peer(hub, kind, name) when is_binary(kind) and is_binary(name),
@@ -144,9 +132,8 @@ defmodule Helyx.Hub do
   def peers(hub), do: call(hub, :peers)
 
   @doc """
-  Saves a prompt that Hub sends to a session of the user `user_id` at a
-  time, with the rules of `hub.schedules.create` (`docs/features/hub.md`,
-  decisions 11 and 12); `params` is the params map of the wire.
+  Saves a prompt that Hub sends to a session of `user_id` at a scheduled time,
+  using the wire params map of `hub.schedules.create`.
   """
   @spec schedule(hub(), String.t(), map()) ::
           {:ok, map()}
@@ -165,7 +152,7 @@ defmodule Helyx.Hub do
          do: Helyx.Hub.Access.Schedules.schedule(Map.put(config, :hub, hub), user_id, params)
   end
 
-  @doc "Creates an event subscription; the reply holds its secret once (decision 17)."
+  @doc "Creates an event subscription; the reply holds its secret once."
   @spec subscribe(hub(), String.t(), map()) ::
           {:ok, map()}
           | {:error,
@@ -182,7 +169,7 @@ defmodule Helyx.Hub do
     with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.subscribe(arg, user_id, params)
   end
 
-  @doc "The event subscriptions of a user, of one session or all (decision 17)."
+  @doc "The event subscriptions of a user, of one session or all."
   @spec subscriptions(hub(), String.t(), String.t() | nil) ::
           {:ok, [map()]}
           | {:error, :session_not_found | :unknown_user | :busy | :timeout | :failed}
@@ -191,7 +178,7 @@ defmodule Helyx.Hub do
     with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.subscriptions(arg, user_id, session_id)
   end
 
-  @doc "Deletes an event subscription of a user (decision 17)."
+  @doc "Deletes an event subscription of a user."
   @spec unsubscribe(hub(), String.t(), String.t()) ::
           :ok | {:error, :unknown_subscription | :unknown_user | :busy | :timeout | :failed}
   def unsubscribe(hub, user_id, id) when is_binary(user_id) and is_binary(id) do
@@ -199,10 +186,9 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  The schedules of the user `user_id`, all of them when `session_id` is nil
-  or only those of that session, with the rules of `hub.schedules.list`
-  (`docs/features/hub.md`, decisions 11 and 12). A session that the user may
-  not read gives `:session_not_found`, as a missing one.
+  The schedules of `user_id`, all of them when `session_id` is nil or only
+  those of that session. A session the user may not read returns
+  `:session_not_found`, as for a missing one.
   """
   @spec schedules(hub(), String.t(), String.t() | nil) ::
           {:ok, [map()]}
@@ -213,9 +199,8 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  Deletes a schedule of the user `user_id`, with the rules of
-  `hub.schedules.delete` (`docs/features/hub.md`, decisions 11 and 12). A
-  schedule of another user gives `:unknown_schedule`, as a missing one.
+  Deletes a schedule of `user_id`. A schedule of another user returns
+  `:unknown_schedule`, as for a missing one.
   """
   @spec delete_schedule(hub(), String.t(), String.t()) ::
           :ok | {:error, :unknown_schedule | :unknown_user | :busy | :timeout | :failed}
@@ -225,17 +210,12 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  Starts a session for the user `user_id` as the `start` of the wire does:
-  the `check` with the caps of the user (`too_many_sessions`,
-  `too_many_records`), `Helyx.Sessions.start/2` with `opts`, and the
-  `result`, which writes the record of a user who is not the default owner
-  (`docs/features/hub.md`, decisions 5 and 14). `opts` needs `:cwd`, a
-  string, else `{:error, :invalid_cwd}`; the option `:thread_of`, the id of
-  the calling session, makes the record a thread of it
-  (`docs/features/coordinator.md`). A Core error comes back as Core
-  gives it; a `result` that fails stops the session and gives its code. A
-  user that no longer exists gives `{:error, :unknown_user}`, and an exit of
-  a Hub call `{:error, :timeout}`.
+  Starts a session for `user_id` enforcing user caps (`too_many_sessions`,
+  `too_many_records`) and recording ownership. `opts` requires `:cwd` (a
+  string), else `{:error, :invalid_cwd}`; `:thread_of` links the record as a
+  thread of the calling session. Core errors pass through; if recording fails,
+  the session is stopped. Returns `{:error, :unknown_user}` if the user no
+  longer exists, and `{:error, :timeout}` on a Hub call exit.
   """
   @spec start_session(hub(), String.t(), keyword()) ::
           {:ok, Helyx.Session.t()} | {:error, atom() | term()}
@@ -244,15 +224,11 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  Resumes the session `session_id` for the user `user_id` as the wire `resume`
-  does: the place of the live sessions of the user, `Helyx.Sessions.resume/2`,
-  and the starter that the coordinator tools act for (`docs/features/hub.md`,
-  decision 14, `docs/features/coordinator.md`, decision 3). A resume at the
-  cap gives `{:error, :too_many_sessions}`. A file that the resume does not
-  find gives `{:error, :session_not_found}`. A user that no longer exists
-  gives `{:error, :unknown_user}`, and an exit of a Hub call
-  `{:error, :timeout}`. A coordinator tool loads a stopped session so
-  (`docs/features/idle-unload.md`).
+  Resumes `session_id` for `user_id`, enforcing the live-session cap and
+  binding the acting user for coordinator tools. Returns
+  `{:error, :too_many_sessions}` at cap, `{:error, :session_not_found}` when
+  missing, `{:error, :unknown_user}` if the user no longer exists, and
+  `{:error, :timeout}` on a Hub call exit.
   """
   @spec resume(hub(), String.t(), String.t()) :: {:ok, Helyx.Session.t()} | {:error, term()}
   def resume(hub, user_id, session_id)
@@ -261,15 +237,12 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  The `check` of a session operation of the wire for the user `user_id`,
-  for a caller that then calls `Helyx.Session` itself (decision 5). `op` is
-  one of `subscribe`, `history`, `prompt`, `steer`, `follow_up`, `abort`,
-  `set_model`, `compact`, `answer`, and `stop`; `params` the params map of
-  the wire, `%{"session" => id}`, with `"text"` for the three text
-  operations, whose check moves the record as on the wire. `:ok`, or the
-  code of the wire as an atom: `:session_not_found` for a session that the
-  user may not read, as a missing one, and `:forbidden` for one that it
-  reads but does not own.
+  Authorizes a session operation for `user_id` before calling `Helyx.Session`
+  directly. `op` is one of `subscribe`, `history`, `prompt`, `steer`,
+  `follow_up`, `abort`, `set_model`, `compact`, `answer`, and `stop`; `params`
+  is `%{"session" => id}` (with `"text"` for text ops, which also touches the
+  record). Returns `:ok`, `:session_not_found` when unreadable/missing, or
+  `:forbidden` when readable but not owned.
   """
   @spec authorize(hub(), String.t(), String.t(), map()) ::
           :ok
@@ -279,10 +252,9 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  The owner of a session: the owner of its record, or the default owner for
-  a session with no record that runs or has a file (decision 8). A tool
-  finds the user of its own session so. `{:error, :session_not_found}` for
-  an id with no session.
+  The owner of a session: its record owner, or the default owner for a session
+  with no record that is running or stored. Returns `{:error, :session_not_found}`
+  when no session exists for `session_id`.
   """
   @spec owner(hub(), String.t()) ::
           {:ok, String.t()} | {:error, :session_not_found | :busy | :timeout | :failed}
@@ -292,13 +264,9 @@ defmodule Helyx.Hub do
 
   @doc """
   The user for whom a running session acts: the user whose start or resume
-  through Hub made or attached to its running process (`start_session/3`,
-  the wire `start` and `resume`, a wake-up), while that user exists and
-  owns the session. A session that Hub did not start or resume, one whose
-  record was deleted or whose user was removed, and one of a Hub that
-  restarted since its start give `{:error, :session_not_found}`. The
-  coordinator tools act for this user (`docs/features/coordinator.md`,
-  decision 3).
+  through Hub created or attached to its running process, while that user
+  exists and owns the session. Returns `{:error, :session_not_found}` if Hub
+  did not start/resume it, its record or user was removed, or Hub restarted.
   """
   @spec actor(hub(), String.t()) ::
           {:ok, String.t()} | {:error, :session_not_found | :busy | :timeout | :failed}
@@ -318,10 +286,9 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  The value of the option `:authority` of `Helyx.Transport.WebSocket` for
-  this Hub (decision 5). It asks the Hub, so the product starts the
-  transport after the Hub: a Hub that does not answer raises. Give the Hub
-  a registered name, so the authority reaches it after a restart.
+  Returns the `:authority` option value for `Helyx.Transport.WebSocket`. Calls
+  the Hub, so the transport must start after it; give the Hub a registered
+  name so the authority survives restarts.
   """
   @spec authority(hub()) :: {module(), map()}
   def authority(hub) do
@@ -333,11 +300,7 @@ defmodule Helyx.Hub do
   @spec call_ms() :: pos_integer()
   def call_ms, do: @call_ms
 
-  # A Hub call (decision 5). No counter: the admission count is the mailbox.
-  # `until`, a monotonic time in ms, is a deadline of the caller that can
-  # come before the one of the call: a wire operation whose deadline holds
-  # the existence check and the Hub call gives it, so no write commits after
-  # the wire answered `timeout`.
+  # Uses mailbox length for admission; `until` caps commit deadline to the caller's.
   @doc false
   @spec call(hub(), term(), integer() | :infinity) :: term()
   def call(hub, request, until \\ :infinity) do
@@ -356,8 +319,6 @@ defmodule Helyx.Hub do
         GenServer.call(pid, {:hub, deadline, request}, deadline - now + @commit_margin_ms)
     end
   end
-
-  # -- Options --------------------------------------------------------------
 
   defp options(opts) do
     with {:ok, core} <- required(opts, :core, &is_atom/1),
@@ -383,8 +344,7 @@ defmodule Helyx.Hub do
 
   defp live_cap?(n), do: is_integer(n) and n in 1..@max_live
 
-  # The admission check reads the mailbox of a local pid only; a global name
-  # can name a pid of another node.
+  # Admission check reads a local pid's mailbox; reject global names.
   defp name_option?({:global, _}), do: false
   defp name_option?({:via, :global, _}), do: false
 
@@ -420,7 +380,6 @@ defmodule Helyx.Hub do
     if valid?.(value), do: {:ok, value}, else: {:error, {:invalid_option, key}}
   end
 
-  # The store file: `:path`, else the data folder of the Core, else memory.
   defp path(opts, sessions_dir) do
     case {Keyword.fetch(opts, :path), sessions_dir} do
       {{:ok, path}, _} when is_binary(path) and path != "" -> safe_folder(Path.expand(path))
@@ -430,16 +389,13 @@ defmodule Helyx.Hub do
     end
   end
 
-  # Every session id routes to this Core (decision 10). Core.config/2 raises
-  # for a name that names no running Core.
   defp sessions_dir(core) do
     {:ok, Helyx.Core.config(core, :sessions_dir)}
   rescue
     ArgumentError -> {:error, {:invalid_option, :core}}
   end
 
-  # The trust boundary of the session files (decision 9): a folder that its
-  # group or other users can write could swap the file.
+  # Reject group/world-writable directories that could allow swapping the DB file.
   defp safe_folder(path) do
     case File.stat(Path.dirname(path)) do
       {:ok, %File.Stat{type: :directory, mode: mode}} when (mode &&& 0o022) == 0 -> {:ok, path}
@@ -448,7 +404,6 @@ defmodule Helyx.Hub do
     end
   end
 
-  # 1 to 64 bytes of UTF-8 with no control character (C0, DEL, C1).
   @doc false
   @spec name?(term()) :: boolean()
   def name?(name), do: Helyx.Hub.Params.text?(name, 1, @max_name_bytes)

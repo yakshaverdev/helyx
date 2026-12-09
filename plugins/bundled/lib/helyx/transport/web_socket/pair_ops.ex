@@ -1,19 +1,13 @@
 defmodule Helyx.Transport.WebSocket.PairOps do
   @moduledoc false
-  # The pairing operations of the loopback listener in the connection
-  # (`docs/features/remote-hands.md`, "Make a link", "Revoke"). The worker
-  # runs in its own process, so a Hub call in it does not hold the socket.
 
   alias Helyx.Transport.WebSocket.{Ops, Outbound, Pairing}
 
-  # The server token, or no authority, and nothing else, may pair a peer.
   def allowed?(%{authority: nil}), do: true
   def allowed?(%{auth: %{token: nil}}), do: true
   def allowed?(_state), do: false
 
-  # The kind client needs an authority that knows a paired peer: the paired
-  # handshake asks its `paired/4` for the credential, and a link made without
-  # one never works.
+  # Pairing a client requires an authority with `paired/4`; otherwise its handshake can never succeed.
   def client?("pair.create", %{"kind" => "client"}, state), do: paired?(state.authority)
   def client?(_op, _params, _state), do: true
 
@@ -22,8 +16,6 @@ defmodule Helyx.Transport.WebSocket.PairOps do
 
   defp paired?(_authority), do: false
 
-  # Starts the linked worker of one request; the connection records it as a
-  # writer.
   def start(out, id, op, params, pairing) do
     spawn_link(worker(out, id, op, params, pairing))
   end

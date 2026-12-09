@@ -7,8 +7,7 @@ defmodule Helyx.TUI.Selection do
 
   The copy is one write of the whole OSC 52 sequence, never a part of it,
   of at most 75,000 bytes of text, which is 100,000 bytes of base64; a
-  longer text is not copied, and the footer says so. The design is in
-  `docs/features/coding-agent.md`, "TUI".
+  longer text is not copied, and the footer says so.
   """
 
   alias ExRatatui.Event.Mouse
@@ -45,8 +44,7 @@ defmodule Helyx.TUI.Selection do
     end
   end
 
-  # The clear compares with the state as it came in, so a press that only
-  # clears the reason still draws.
+  # Clear reason before returning so a click that only clears the banner still triggers a render.
   defp mouse(state, %Mouse{kind: "down"} = mouse, area) do
     state = %{state | vm: ViewModel.clear_reason(state.vm)}
     if mouse.button == "left", do: %{state | selection: press(state, mouse, area)}, else: state
@@ -54,7 +52,6 @@ defmodule Helyx.TUI.Selection do
 
   defp mouse(state, _mouse, nil), do: state
 
-  # A transcript of no rows has nothing to scroll.
   defp mouse(state, %Mouse{kind: kind}, area)
        when kind in ["scroll_up", "scroll_down"] and area.height > 0,
        do: %{
@@ -96,7 +93,6 @@ defmodule Helyx.TUI.Selection do
 
   defp mouse(state, _mouse, _area), do: state
 
-  # A new selection at the press, nil outside the transcript.
   defp press(_state, _mouse, nil), do: nil
 
   defp press(state, %Mouse{x: x, y: y}, area) do
@@ -107,8 +103,7 @@ defmodule Helyx.TUI.Selection do
     point && %__MODULE__{anchor: point, head: point}
   end
 
-  # The rows joined by new lines, or :too_large as soon as the text passes
-  # the bound, so a long selection is not wrapped to its end.
+  # Halt once over `@max_bytes` so huge selections avoid wrapping to the end.
   defp join_bounded(rows) do
     rows
     |> Enum.reduce_while({[], -1}, fn row, {kept, bytes} ->
@@ -121,8 +116,6 @@ defmodule Helyx.TUI.Selection do
     end
   end
 
-  # The address and column under the mouse, moved into the drawn rows: a
-  # drag past an edge selects to that edge. nil when no row is drawn.
   defp point(state, x, y, area) do
     case Transcript.screen(state.vm, state.scroll, area) do
       [] ->
@@ -134,7 +127,6 @@ defmodule Helyx.TUI.Selection do
     end
   end
 
-  # The ends in transcript order: a drag can go up.
   defp ends(anchor, head), do: Enum.min_max([anchor, head])
 
   @doc """
@@ -156,7 +148,6 @@ defmodule Helyx.TUI.Selection do
     rows
     |> Enum.with_index()
     |> Enum.flat_map(fn {{address, _line, _search}, y} ->
-      # A frame before the check of a new width can be narrower.
       {from, to} = Transcript.columns(address, first_point, last_point, area.width)
 
       if address >= first and address <= last and to >= from,

@@ -1,21 +1,11 @@
 defmodule Helyx.Hub.Subscriptions do
   @moduledoc false
-  # The event subscription operations that the Hub process decides
-  # (`docs/features/hub.md`, decision 17): `hub.subscriptions.create`,
-  # `hub.subscriptions.list`, and `hub.subscriptions.delete`. The caller
-  # checked the params and ran the existence check of decision 8; each
-  # request first checks the credential, as `Helyx.Hub.Rules`.
-  #
-  # The secret leaves the Hub process only as the text of the create reply,
-  # and into `Helyx.Hub.Webhook`; no listing and no log carries it.
 
   alias Helyx.Hub.Rules
 
-  # The caps of Bounds.
   @per_session 16
   @per_user 256
 
-  # A subscription of a session that the user owns.
   def handle({:subscription_create, auth, session_id, exists?, fields}, deadline, state) do
     %{store: mod, db: db} = state
 
@@ -39,8 +29,6 @@ defmodule Helyx.Hub.Subscriptions do
     end
   end
 
-  # The subscriptions of the user; of one session only when the user may
-  # read it.
   def handle({:subscription_list, auth, nil, _exists?}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state), do: mod.subscriptions(db, auth.user, nil)
   end
@@ -63,7 +51,7 @@ defmodule Helyx.Hub.Subscriptions do
     end
   end
 
-  # A subscription as the API shows it: no secret (decision 17).
+  # Never expose the signing secret in views.
   def view(row) do
     %{
       id: row.id,
@@ -77,11 +65,7 @@ defmodule Helyx.Hub.Subscriptions do
     }
   end
 
-  # The endpoint path of a subscription: the id is the path.
   def path(row), do: "/hooks/" <> row.id
 
-  # The secret of a new subscription: 43 characters, the base64url of 32
-  # random bytes with no padding. The sender signs with this text; the store
-  # keeps it.
   defp secret, do: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
 end

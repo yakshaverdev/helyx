@@ -1,9 +1,5 @@
 defmodule Helyx.TUI.SessionList do
   @moduledoc false
-  # The list of `/resume` (docs/features/tui-session-switch.md): the
-  # other sessions of the folder, its keys, and its widget. It owns the
-  # line of a session, which `helyx --list` prints too
-  # (docs/features/session-list.md).
 
   alias ExRatatui.Style
   alias ExRatatui.Widgets.{Block, Paragraph}
@@ -12,9 +8,8 @@ defmodule Helyx.TUI.SessionList do
   alias Helyx.TUI.{Composer, Link}
   require Link
 
-  # The widths of the file text on a line, in code points.
   @prompt_width 60
-  # 9999-12-31 23:59:59 UTC.
+  # 9999-12-31 23:59:59 UTC; `:calendar` raises far past year 9999.
   @last_second 253_402_300_799
   @model_width 40
   @folder_width 80
@@ -25,8 +20,6 @@ defmodule Helyx.TUI.SessionList do
   @enforce_keys [:items]
   defstruct [:items, :task, selected: 0, empty: @empty]
 
-  # `items` is nil while the `task` of the scan runs. `empty` is the text
-  # of a list with no item.
   @type t :: %__MODULE__{
           items: [{String.t(), String.t()}] | nil,
           task: Task.t() | nil,
@@ -34,10 +27,6 @@ defmodule Helyx.TUI.SessionList do
           empty: String.t()
         }
 
-  # The other sessions of `cwd` than `session`. The list is a request of
-  # the wire, and the scan of a full folder takes more than one frame
-  # (#667), so it runs in a Task: `Helyx.TUI` hands its answer to
-  # `read/2`, and `close/1` stops it.
   @spec new(Link.t(), Path.t()) :: t()
   def new(session, cwd),
     do: %__MODULE__{items: nil, task: Task.async(fn -> items(session, cwd) end)}
@@ -47,7 +36,6 @@ defmodule Helyx.TUI.SessionList do
          do: for(s <- summaries, s.id != session.id, do: {s.id, line(s, false)})
   end
 
-  # A request that the wire refused shows as the text of an empty list.
   @spec read(t(), [{String.t(), String.t()}] | {:error, atom()}) :: t()
   def read(list, {:error, reason}) when Link.wire_error?(reason),
     do: %{list | items: [], empty: "could not list the sessions: " <> Link.error_text(reason)}
@@ -75,8 +63,6 @@ defmodule Helyx.TUI.SessionList do
   def key(_list, "esc"), do: :close
   def key(_list, _code), do: :none
 
-  # The rows in `room` rows that the list shares with the transcript, with
-  # the two borders, by the rule of the composer.
   @spec rows(t(), integer()) :: pos_integer()
   def rows(%__MODULE__{items: items}, room),
     do: Composer.fit(max(length(items || []), 1) + 2, room)
@@ -131,12 +117,9 @@ defmodule Helyx.TUI.SessionList do
     |> String.replace(~r/\p{C}/u, "?")
   end
 
-  # A width counts code points, not graphemes: one grapheme can hold any
-  # number of combining marks. A negative count takes the end.
+  # Count code points (not graphemes) so combining-mark runs cannot blow width.
   defp take(text, count), do: text |> String.to_charlist() |> Enum.take(count) |> List.to_string()
 
-  # The schema bounds no `mtime`, and the local time of the calendar raises
-  # far past the year 9999: a later time shows in the capped form.
   defp time(mtime) when mtime > @last_second, do: ">9999-12-31"
 
   defp time(mtime) do

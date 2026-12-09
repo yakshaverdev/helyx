@@ -1,9 +1,5 @@
 defmodule Helyx.Transport.WebSocket.Handshake do
   @moduledoc false
-  # The `hello` of the public listener (`docs/features/remote-hands.md`,
-  # "Pairing and the public listener"). The pairing proves the link or the
-  # key of a peer; a paired client gets the credential of the default owner
-  # from the authority.
 
   alias Helyx.Transport.WebSocket.{Authorize, Pairing}
 

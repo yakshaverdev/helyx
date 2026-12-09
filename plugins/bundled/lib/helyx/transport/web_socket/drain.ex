@@ -1,11 +1,6 @@
 defmodule Helyx.Transport.WebSocket.Drain do
   @moduledoc false
-  # The first step of the stop of the transport (`docs/features/wire-protocol.md`,
-  # Bounds), one for each transport. It closes the listener and the gate,
-  # then kills each connection that is not inside the gate: such a
-  # connection holds no session, and one inside its HTTP headers would hold
-  # the stop of Thousand Island for its `shutdown_timeout`. The supervisor
-  # kills the step past its shutdown.
+  # Suspends listener and kills pre-upgrade sockets on shutdown so Thousand Island stops promptly.
 
   use GenServer, shutdown: 5_000
 
@@ -19,9 +14,7 @@ defmodule Helyx.Transport.WebSocket.Drain do
     {:ok, state}
   end
 
-  # After a crash of the gate or of the listener, nothing tells the
-  # WebSocket connections from the others, and the stop of Thousand Island
-  # alone ends them.
+  # Skip if gate or listener already crashed; Thousand Island stops remaining connections.
   @impl true
   def terminate(_reason, {bandit, gate}) do
     if Process.alive?(bandit) and Process.alive?(gate) do

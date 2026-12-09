@@ -4,9 +4,7 @@ defmodule Helyx.TUI.Transcript do
   screen rows, and the rule for the scroll position. An item is a cell; a
   run of information lines is one cell and shows as one dim row. A position is
   nil, which follows the newest output, or `{item, row}`, the first row on
-  the screen: an item index and a row in that item. The cost bound is in
-  `docs/features/coding-agent.md`, "Transcript scrollback", and the look in
-  its "TUI" section.
+  the screen: an item index and a row in that item.
   """
 
   alias ExRatatui.Layout.Rect
@@ -17,14 +15,7 @@ defmodule Helyx.TUI.Transcript do
 
   @type position :: {non_neg_integer(), non_neg_integer()} | nil
 
-  # The rows of one wheel or trackpad step.
   @wheel_rows 3
-
-  # A scrolled view starts at an item and a row in it. The items before the
-  # open message only grow in number, so new output does not move the view.
-  # No line cache: no operation wraps all items. A frame wraps the items it
-  # shows, and a page or a hold wraps the items it passes, a small count of
-  # screens.
 
   @typedoc "A row of the transcript: an item index and a row in that item."
   @type address :: {non_neg_integer(), non_neg_integer()}
@@ -39,7 +30,7 @@ defmodule Helyx.TUI.Transcript do
   @typedoc """
   A drawn row: its address, its line, and its search text, a column and
   the text there. The signs of the row, such as the bar or the fill, are not
-  search text (`docs/features/tui-search.md`).
+  search text.
   """
   @type row :: {address(), Line.t(), Item.search()}
 
@@ -96,9 +87,7 @@ defmodule Helyx.TUI.Transcript do
     end
   end
 
-  # The last `height` rows, from a walk that starts at the newest item and
-  # stops at the screen, so a frame that follows the newest output wraps
-  # each item that it shows once and passes no other item (#667).
+  # Walk backward from newest item so follow-mode frames wrap only visible items.
   defp tail(newest, last, width, height) do
     {rows, room, _index} =
       Enum.reduce_while(newest, {[], height, last}, fn item, {rows, room, index} ->
@@ -111,7 +100,6 @@ defmodule Helyx.TUI.Transcript do
     Enum.drop(rows, max(-room, 0))
   end
 
-  # The item count, and the items newest first, lazily: a cell is an item.
   defp newest(%ViewModel{cells: cells, expanded?: expanded?} = vm) do
     placed = UIBlocks.placed(vm)
     open = vm |> streaming_items(placed) |> Enum.reverse()
@@ -171,7 +159,6 @@ defmodule Helyx.TUI.Transcript do
   defp step("scroll_up", _height), do: -@wheel_rows
   defp step("scroll_down", _height), do: @wheel_rows
 
-  # Down by `rows` when it is positive, else up.
   defp move(_vm, nil, rows, _width, _height) when rows > 0, do: nil
 
   defp move(vm, {index, row}, rows, width, height) when rows > 0,
@@ -184,14 +171,12 @@ defmodule Helyx.TUI.Transcript do
     hold_items(items, top, width, height)
   end
 
-  # `before` is the items above the position, nearest first.
   defp back(_before, {index, row}, count, _width) when row >= count, do: {index, row - count}
   defp back([], _position, _count, _width), do: {0, 0}
 
   defp back([item | before], {index, row}, count, width),
     do: back(before, {index - 1, length(Item.rows(item, width))}, count - row, width)
 
-  # Moves a row number that is past its item into the items that follow.
   defp forward([], {index, _row}, _width), do: {index, 0}
 
   defp forward([item | rest], {index, row}, width) do
@@ -201,10 +186,7 @@ defmodule Helyx.TUI.Transcript do
     end
   end
 
-  # The rows from a position on, each with its address. The row skip stays
-  # in the first item: a row past that item shows its last row. A frame can
-  # come before the check of a new width, and a skip over all rows would
-  # wrap every item that the old row number passes.
+  # Clamp row skip to the first item so a stale scroll offset before resize doesn't wrap everything.
   defp rows_from(items, {index, row}, width) do
     case Enum.drop(items, index) do
       [] ->
@@ -228,7 +210,7 @@ defmodule Helyx.TUI.Transcript do
   @doc """
   The nearest item before (`:older`) or after (`:newer`) `from` (nil: past
   the newest) that matches `regex`, as `{item, row}` with the first matching
-  row at `width`, else row 0; nil with no match (`docs/features/tui-search.md`).
+  row at `width`, else row 0; nil with no match.
   """
   @spec find(ViewModel.t(), Regex.t(), non_neg_integer() | nil, :older | :newer, integer()) ::
           {non_neg_integer(), non_neg_integer()} | nil
@@ -254,13 +236,6 @@ defmodule Helyx.TUI.Transcript do
     end
   end
 
-  # The items in position order, one O(n) fold of the array, and the open
-  # assistant message as the last one. A cell is an item: a run of
-  # information lines is one cell. With the Ctrl+O toggle on, a tool cell is
-  # an item with `true` at its end; an open tool cell with UI blocks of the
-  # running turn has them after the toggle. The UI blocks of the turn that
-  # no cell shows are the last item (`UIBlocks.placed/1`). The items before
-  # the open message only grow in number; an open tool cell can grow rows.
   defp items(%ViewModel{cells: cells, expanded?: expanded?} = vm) do
     placed = UIBlocks.placed(vm)
 
@@ -279,7 +254,6 @@ defmodule Helyx.TUI.Transcript do
 
   defp streaming_items(%ViewModel{streaming: nil} = vm, placed), do: turn_item(vm, placed)
 
-  # Its calls show as open tool cells after it, as when it ends.
   defp streaming_items(%ViewModel{streaming: streaming, expanded?: expanded?} = vm, placed) do
     {calls, blocks} =
       streaming |> Enum.reverse() |> Enum.split_with(&match?({:tool, _, _, _}, &1))

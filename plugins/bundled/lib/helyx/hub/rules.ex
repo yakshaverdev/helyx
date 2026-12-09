@@ -1,19 +1,10 @@
 defmodule Helyx.Hub.Rules do
   @moduledoc false
-  # The rules of access that the Hub process decides for its authority
-  # (`Helyx.Hub.Access`; `docs/features/hub.md`, decisions 3, 4, 7, 8). Each
-  # request is one Hub call; each first checks that the credential of the
-  # connection still holds, and answers `:revoked` when it does not.
 
   alias Helyx.Hub.Params
 
-  # The cap of the records of a user (decision 14).
   @max_records 10_000
 
-  # The key of the token of a `hello`, or the closure of the server token
-  # for a `hello` with no token id, which the caller runs and checks;
-  # `:error` when there is none. The caller computes the proof. A store that
-  # fails answers `:busy`: the client connects again later.
   def handle({:hello, nil}, _deadline, state) do
     case state.server_token do
       nil -> :error
@@ -48,9 +39,6 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  # A start of a user who is not the default owner writes a record at its
-  # result, so it needs a `cwd` that a record holds; its place among the
-  # records of its user is a place of the start (`Helyx.Hub.Live`).
   def handle({:start, auth, cwd_bytes}, _deadline, state) do
     with :ok <- credential(auth, state) do
       if auth.user == state.default_owner_id or cwd_bytes in 1..Params.max_cwd_bytes(),
@@ -59,8 +47,6 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  # `exists?`: the existence check of the caller (decision 8), which counts
-  # only for a session with no row.
   def handle({:session, auth, kind, session_id, exists?, touch}, deadline, state) do
     with :ok <- credential(auth, state),
          {:ok, access} <- access(session_id, exists?, state),
@@ -77,8 +63,6 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  # The owner of a session for `Helyx.Hub.owner/2`, after the existence
-  # check of the caller.
   def handle({:owner, session_id, exists?}, _deadline, state) do
     case access(session_id, exists?, state) do
       {:ok, :missing} -> {:error, :session_not_found}
@@ -87,10 +71,6 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  # The starter of a running session acts for it only while the starter
-  # exists and owns the session: a record delete or a remove of the user
-  # gives the session to the default owner, and the starter none of its
-  # rights (`docs/features/coordinator.md`, decision 3).
   def handle({:actor, _session_id, nil}, _deadline, _state), do: {:error, :session_not_found}
 
   def handle({:actor, session_id, user}, _deadline, state) do
@@ -111,12 +91,9 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  # The record and project operations.
   def handle(request, deadline, state), do: Helyx.Hub.Records.handle(request, deadline, state)
 
-  # A start of the default owner writes no row, because the feed writes it;
-  # a thread link is in no `Live`, so that start writes its row. The rows of
-  # the default owner have no cap: the session files bound them (decision 8).
+  # Default owner's normal starts are recorded by the feed; thread starts write directly with no cap.
   defp record(owner, start, deadline, %{store: mod, db: db} = state) do
     with {:ok, model} <- model(start.model, state.core) do
       now = System.os_time(:second)
@@ -136,8 +113,6 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  # A start with no model has the default model of the Core; a Core that
-  # stopped since the start has none to read.
   defp model(nil, core) do
     {:ok, Helyx.Core.config(core, :model)}
   rescue
@@ -150,9 +125,6 @@ defmodule Helyx.Hub.Rules do
     with {:ok, _user} <- holder(auth, state), do: :ok
   end
 
-  # The user of a credential that still holds: the user exists, and its
-  # token, when it has one, is not revoked (decision 5, `check`). The server
-  # token has no row.
   defp holder(%{user: user, token: token}, %{store: mod, db: db}) do
     with {:ok, found} <- mod.user(db, user),
          :ok <- token_holds(mod, db, user, token) do
@@ -173,13 +145,9 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  # The cap of the stored records of a user, which the row of a start of that
-  # user (`Helyx.Hub.Rules`) keeps too.
   def max_records, do: @max_records
 
-  # The access of a session: its row; for a session with no row that the
-  # existence check confirmed, the derived record of the default owner
-  # (decision 8); else `:missing`, which every rule refuses.
+  # Sessions without a row default to private records owned by the default owner when `exists?` holds.
   def access(session_id, exists?, %{store: mod, db: db} = state) do
     case mod.record(db, session_id) do
       {:ok, row} -> {:ok, %{owner: row.owner, visibility: row.visibility}}
@@ -195,8 +163,6 @@ defmodule Helyx.Hub.Rules do
   defp readable?(%{owner: user}, user), do: true
   defp readable?(%{visibility: visibility}, _user), do: visibility == "hub"
 
-  # Decisions 4 and 7: a reader reads, only the owner writes or resumes; a
-  # missing session is refused as one that the user may not read.
   def allowed(:resume, :missing, _user), do: {:error, :not_found}
 
   def allowed(:read, access, user),
@@ -210,8 +176,6 @@ defmodule Helyx.Hub.Rules do
   def allowed(:write, access, user),
     do: if(readable?(access, user), do: {:error, :forbidden}, else: {:error, :session_not_found})
 
-  # A resume or a user text that Hub authorized moves `active_at`, and the
-  # first text sets `prompt` (Store schema).
   def touch(_session_id, nil, _deadline, _state), do: :ok
 
   def touch(session_id, {:touch, prompt}, deadline, %{store: mod, db: db}),

@@ -1,8 +1,5 @@
 defmodule Helyx.Hub.Store.SQLite.Projects do
   @moduledoc false
-  # The project queries of the SQLite store (`docs/features/hub.md`, "Store
-  # schema", `hub.projects.*`). A project belongs to its owner: a project id
-  # of another user answers as a missing one.
 
   import Helyx.Hub.Store.SQLite.Query
 
@@ -17,7 +14,6 @@ defmodule Helyx.Hub.Store.SQLite.Projects do
 
   defp row(values), do: Tables.row(:projects, values)
 
-  # A new project, unless its owner holds `max` or has one of that name.
   def put_project(db, project, max, deadline) do
     transaction(db, deadline, fn ->
       with {:ok, [count, taken]} <- counts(db, project.owner, project.name),
@@ -39,7 +35,6 @@ defmodule Helyx.Hub.Store.SQLite.Projects do
   defp insert(db, p, true, true),
     do: run(db, Tables.insert(:projects), [p.id, p.owner, p.name, p.created_at])
 
-  # A new name, unless another project of the owner has it.
   def rename_project(db, owner, project_id, name, deadline) do
     args = [owner, project_id, name]
     taken = "SELECT count(*) FROM projects WHERE owner = ?1 AND id != ?2 AND name = ?3"
@@ -55,13 +50,11 @@ defmodule Helyx.Hub.Store.SQLite.Projects do
   defp free(0), do: :ok
   defp free(_taken), do: {:error, :name_taken}
 
-  # The records of the project lose it (`ON DELETE SET NULL`).
   def delete_project(db, owner, project_id, deadline) do
     sql = "DELETE FROM projects WHERE owner = ?1 AND id = ?2"
     delete(db, deadline, sql, [owner, project_id])
   end
 
-  # The project row of `project_id` when `owner` owns it.
   def project(db, owner, project_id) do
     case one(db, @select <> " WHERE owner = ?1 AND id = ?2", [owner, project_id]) do
       {:ok, nil} -> {:error, :not_found}

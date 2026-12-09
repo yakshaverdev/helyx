@@ -1,7 +1,5 @@
 defmodule Helyx.Hub.Store.SQLite.Records do
   @moduledoc false
-  # The record queries of the SQLite store (`docs/features/hub.md`, "Store
-  # schema", decisions 7 and 8).
 
   import Helyx.Hub.Store.SQLite.Query
 
@@ -19,8 +17,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
 
   defp row(values), do: Tables.row(:records, values)
 
-  # The owner and the visibility of the ids that have a row; at most 256
-  # ids, bound by the caller (Bounds).
   def records(_db, []), do: {:ok, %{}}
 
   def records(db, session_ids) do
@@ -40,8 +36,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   def put_record(db, record, max, deadline),
     do: transaction(db, deadline, fn -> put_new(db, record, max) end)
 
-  # A new row, unless its owner holds `max` rows; none for nil, and no cap for
-  # `:none` (the rows of the default owner).
   defp put_new(_db, nil, _max), do: :ok
   defp put_new(db, record, :none), do: insert(db, record)
 
@@ -52,10 +46,7 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   defp insert(_db, _record, false = _room), do: {:error, :too_many_records}
   defp insert(db, record, true), do: insert(db, record)
 
-  # The id is new: Core made it for this start, so the only row it can have is
-  # the feed row of the same start, which can come first (hub.md, decision 8).
-  # A thread link goes in the upsert; a start with no link keeps the parent
-  # that the feed wrote, such as the child link of the header.
+  # Feed row may arrive before start completes; preserve its parent link if start has none.
   defp insert(db, r) do
     run(
       db,
@@ -80,9 +71,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     )
   end
 
-  # The row of a Live of the feed: a new row of the default owner, or the
-  # model and `active_at` of the row that the session has. The owner, title,
-  # labels, project, prompt, `created_at`, and parent of a row stay.
   def seen_record(db, record, deadline) do
     transaction(db, deadline, fn ->
       run(
@@ -105,9 +93,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end)
   end
 
-  # The rows of the sessions that a scan found, each with its own prompt and
-  # time; a session that has a row keeps it. At most 256 rows, the bound of
-  # the caller.
   def ensure_records(db, records, deadline),
     do: transaction(db, deadline, fn -> ensure_all(db, records) end)
 
@@ -141,9 +126,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     )
   end
 
-  # The time of a start, resume, or user text that Hub authorized, and the
-  # first such text when the row has none. A session with no row gets no
-  # write.
   def touch_record(db, session_id, at, prompt, deadline) do
     transaction(db, deadline, fn ->
       run(
@@ -155,7 +137,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end)
   end
 
-  # The labels of the ids, at most 256 ids, bound by the caller.
   def labels(_db, []), do: {:ok, %{}}
 
   def labels(db, session_ids) do
@@ -168,8 +149,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end
   end
 
-  # One step: the changes, each checked against the row: a project must be
-  # one of the owner of the row.
   def update_record(db, session_id, changes, deadline) do
     transaction(db, deadline, fn ->
       with {:ok, owner} <- owner(db, session_id),
@@ -197,7 +176,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end
   end
 
-  # The columns of a change are the keys of `changes`.
   @fields ~w(title visibility archived project_id)a
 
   defp set(db, session_id, changes) do
@@ -217,7 +195,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
          do: insert_labels(db, session_id, labels)
   end
 
-  # One insert of the set, at most 16 labels (Params).
   defp insert_labels(_db, _session_id, []), do: :ok
 
   defp insert_labels(db, session_id, labels) do
@@ -229,11 +206,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   def delete_record(db, session_id, deadline),
     do: delete(db, deadline, "DELETE FROM records WHERE session_id = ?1", [session_id])
 
-  # The stored records that `user` may read (its own; with `mine` false also
-  # the "hub" records of others), newest `updated_at` first, then by session
-  # id, after the cursor, at most `limit` + 1 rows. Access is a column of
-  # the query, so the page holds only readable rows.
-  # Each clause binds its args with `?`, in the order of the clauses.
   def search(db, user, filters) do
     clauses =
       Enum.reject(
@@ -260,8 +232,7 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   defp access(user, true), do: {"owner = ?", [user]}
   defp access(user, false), do: {"(owner = ? OR visibility = 'hub')", [user]}
 
-  # A substring of the title, ASCII case folded: `lower` of SQLite folds
-  # ASCII only, and `instr` has no wildcard.
+  # Use `instr` instead of `LIKE` to avoid wildcards; SQLite `lower` folds ASCII only.
   defp query(nil), do: nil
   defp query(""), do: nil
   defp query(text), do: {"instr(lower(title), lower(?)) > 0", [text]}
@@ -282,13 +253,8 @@ defmodule Helyx.Hub.Store.SQLite.Records do
       {"EXISTS (SELECT 1 FROM labels WHERE labels.session_id = records.session_id AND label = ?)",
        [label]}
 
-  # The placeholders of an `IN` list of ids.
   defp marks(ids), do: Enum.map_join(ids, ", ", fn _ -> "?" end)
 
-  # The stored records that `user` may read for `sessions.saved` (decision
-  # 7): its own and the "hub" records of others, of the folder `cwd` when
-  # given, newest `active_at` first, then by session id, both descending as
-  # the list of Core, after the cursor `{time, id}`, at most `limit` rows.
   def saved(db, user, cwd, cursor, limit) do
     clauses = Enum.reject([access(user, false), cwd(cwd), saved_after(cursor)], &is_nil/1)
 
@@ -304,8 +270,7 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   defp cwd(nil), do: nil
   defp cwd(cwd), do: {"cwd = ?", [cwd]}
 
-  # A time past the integers of SQLite, which it cannot bind, is past every
-  # row: a later one keeps every row, an earlier one none.
+  # SQLite cannot bind integers outside signed 64-bit range.
   @max_time 2 ** 63 - 1
   @min_time -(2 ** 63)
 
@@ -316,7 +281,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   defp saved_after({time, id}),
     do: {"(active_at < ? OR (active_at = ? AND session_id < ?))", [time, time, id]}
 
-  # The newest record that `owner` owns of the folder `cwd`.
   def newest(db, owner, cwd) do
     sql =
       @select <>
@@ -330,14 +294,11 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end
   end
 
-  # Whether `owner` owns a "hub" record.
   def hub_records?(db, owner) do
     sql = "SELECT EXISTS (SELECT 1 FROM records WHERE owner = ?1 AND visibility = 'hub')"
     with {:ok, [found]} <- one(db, sql, [owner]), do: {:ok, found == 1}
   end
 
-  # The rows of `owner`, newest `active_at` first, then by session id, at
-  # most `limit` (`docs/features/live-records.md`).
   def owned(db, owner, limit) do
     sql =
       @select <>
@@ -346,7 +307,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     with {:ok, rows} <- all(db, sql, [owner, limit]), do: {:ok, Enum.map(rows, &row/1)}
   end
 
-  # The rows of the ids, at most 256, bound by the caller.
   def rows(_db, []), do: {:ok, []}
 
   def rows(db, session_ids) do

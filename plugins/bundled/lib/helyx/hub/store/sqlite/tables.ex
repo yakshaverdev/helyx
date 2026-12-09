@@ -1,9 +1,5 @@
 defmodule Helyx.Hub.Store.SQLite.Tables do
   @moduledoc false
-  # The columns of each table of the store, stated once, in the order of the
-  # row of that table (`docs/features/hub.md`, "Store schema"). The `SELECT`,
-  # the `INSERT` of a full row, and the map of a result row are built from
-  # the list, so a column costs one entry here and one in the schema.
 
   @columns %{
     users: ~w(id name created_at)a,
@@ -18,10 +14,6 @@ defmodule Helyx.Hub.Store.SQLite.Tables do
     peers: ~w(name kind public_key created_at)a
   }
 
-  # The conversion of each column that the store returns as another type than
-  # the file holds: `archived` is 0 or 1 in the file and a boolean in a record.
-  # `visibility` and `last_outcome` stay the text of the schema and of the
-  # wire, and the `key` of a token the blob of its hash.
   @conversions %{archived: :boolean}
 
   @doc "The columns of `table`, in the order of its rows."

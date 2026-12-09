@@ -1,18 +1,11 @@
 defmodule Helyx.Hub.Schedules do
   @moduledoc false
-  # The `hub.schedules.*` operations that the Hub process decides
-  # (`docs/features/hub.md`, decision 11). The caller checked the params and
-  # ran the existence check of decision 8; each request first checks the
-  # credential, as `Helyx.Hub.Rules`.
 
   alias Helyx.Hub.Rules
 
-  # The caps of Bounds.
   @per_session 16
   @per_user 256
 
-  # A schedule of a session that the user owns; its first pending wake-up
-  # is due at `at` (decision 12).
   def handle({:schedule_create, auth, session_id, exists?, fields}, deadline, state) do
     %{store: mod, db: db} = state
 
@@ -40,7 +33,6 @@ defmodule Helyx.Hub.Schedules do
     end
   end
 
-  # The schedules of the user; of one session only when the user may read it.
   def handle({:schedule_list, auth, nil, _exists?}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state), do: mod.schedules(db, auth.user, nil)
   end
@@ -63,8 +55,6 @@ defmodule Helyx.Hub.Schedules do
     end
   end
 
-  # A schedule as the API shows it: `pending` while the row holds a pending
-  # wake-up; its delivery id is not shown (decision 12).
   def view(row) do
     %{
       id: row.id,
@@ -78,7 +68,5 @@ defmodule Helyx.Hub.Schedules do
     }
   end
 
-  # A random id of 12 characters: a schedule id, and the delivery id of a
-  # pending wake-up, which names no schedule and no run (decision 12).
   def new_id, do: Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
 end

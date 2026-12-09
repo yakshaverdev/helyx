@@ -1,11 +1,9 @@
 defmodule Helyx.TUI.Wrap do
   @moduledoc """
-  The width rule of the TUI: text to screen rows of at most a given number
-  of columns. Pure. The bound is in `docs/features/coding-agent.md`, "Transcript row width".
+  The width rule of the TUI: wraps text to screen rows of at most a given
+  number of columns. Pure.
   """
 
-  # East Asian Wide and Fullwidth blocks, the emoji blocks, and other ranges
-  # that ExRatatui draws as two columns.
   @wide_ranges [
     0x1100..0x115F,
     0x2329..0x232A,
@@ -33,7 +31,6 @@ defmodule Helyx.TUI.Wrap do
     0x20000..0x3FFFD
   ]
 
-  # The emoji outside the emoji blocks that are two columns with no selector.
   @wide_symbols Enum.concat([
                   [0x231A, 0x231B, 0x23F0, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615],
                   [0x267F, 0x2693, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4],
@@ -57,11 +54,7 @@ defmodule Helyx.TUI.Wrap do
         do: row
   end
 
-  # Model text and tool output reach the terminal raw through span content,
-  # so an ESC, OSC, or CSI sequence in a file could retitle the terminal or
-  # move the cursor. Tabs become spaces; other control characters drop.
-  # Core makes the text valid UTF-8 at its boundaries, so the /u regex
-  # does not raise, and a CSI can only be U+009B, which drops.
+  # Strip ESC/CSI/OSC controls so untrusted output cannot inject terminal escape sequences.
   @doc "The text as `rows/2` shows it: tabs as two spaces, other controls dropped."
   @spec sanitize(String.t()) :: String.t()
   def sanitize(text), do: text |> String.replace("\t", "  ") |> drop_controls()
@@ -71,12 +64,6 @@ defmodule Helyx.TUI.Wrap do
   def drop_controls(text),
     do: String.replace(text, ~r/[\x00-\x08\x0B-\x1F\x7F\x{80}-\x{9F}]/u, "")
 
-  # The wrap is one pure function from a line and a width to its rows. It
-  # breaks at a space, and inside a word only when the word is wider than
-  # the row. The space at a break drops, and so do the spaces that start a
-  # row after the first. No row is wider than `width` columns, with one
-  # exception: a glyph wider than the whole width gets a row of its own, so
-  # that the wrap always ends.
   @doc """
   The rows of one line of `sanitize/1` output with no new line, as `rows/2`
   wraps it, each with the byte offset of its start in the line. A row is a
@@ -84,8 +71,7 @@ defmodule Helyx.TUI.Wrap do
   wrap drops, and the caller knows their owner. An empty row starts at 0.
   """
   @spec line_slices(String.t(), integer()) :: [{non_neg_integer(), String.t()}]
-  # Fast path: no code point has more columns than bytes, so a line of
-  # `width` bytes or less is one row. This also covers the empty line.
+  # Fast path: no code point occupies more columns than UTF-8 bytes.
   def line_slices(line, width) when byte_size(line) <= width, do: [{0, line}]
 
   def line_slices(line, width) do
@@ -94,7 +80,6 @@ defmodule Helyx.TUI.Wrap do
     {rows, row, _used, _at} =
       line |> String.graphemes() |> Enum.reduce({[], [], 0, 0}, &place(&1, &2, width))
 
-    # A line of spaces alone keeps one row.
     rows = with [] <- emit(row, rows), do: [row]
 
     for row <- Enum.reverse(rows), do: slice(line, row)
@@ -107,8 +92,6 @@ defmodule Helyx.TUI.Wrap do
     {start, binary_part(line, start, at + byte_size(last) - start)}
   end
 
-  # A row is a reversed list of graphemes with their columns and byte
-  # offsets. `at` is the offset of the grapheme that is placed.
   defp place(" ", {[_ | _] = rows, [], 0, at}, _width), do: {rows, [], 0, at + 1}
 
   defp place(grapheme, {rows, row, used, at}, width) do
@@ -126,11 +109,6 @@ defmodule Helyx.TUI.Wrap do
     end
   end
 
-  # The word after the last space of the row moves to the next row and
-  # takes the grapheme again, which breaks inside the word when it is still
-  # too wide. A row with no space breaks at the grapheme.
-  # `List.keymember?/3` is a BIF: a row with no space costs no closure
-  # call for each grapheme.
   defp break(grapheme, rows, row, at, width) do
     if List.keymember?(row, " ", 0) do
       {word, [_space | before]} = Enum.split_while(row, fn {g, _columns, _at} -> g != " " end)
@@ -140,8 +118,6 @@ defmodule Helyx.TUI.Wrap do
     end
   end
 
-  # A row of spaces alone is never a row of its own: an indent too wide
-  # for the row is cut, and a space at the end makes no row.
   defp emit(row, rows) do
     if Enum.all?(row, &match?({" ", _columns, _at}, &1)), do: rows, else: [row | rows]
   end
@@ -153,22 +129,11 @@ defmodule Helyx.TUI.Wrap do
   def columns(text),
     do: text |> String.graphemes() |> Enum.reduce(0, &(grapheme_columns(&1) + &2))
 
-  # ponytail: a short width rule, not the Unicode tables (ticket #90).
-  # ExRatatui has no width function in Elixir, and OTP has no
-  # `:string.width/1`. The rule must never count less than ExRatatui draws,
-  # because ExRatatui cuts a row at the edge. So it has no rule for an emoji
-  # sequence: ExRatatui draws an emoji with a skin tone, a joiner sequence, or
-  # a flag as two columns, and this rule counts each emoji in it. Such a row
-  # is shorter than it could be. Replace this with a width function of
-  # ExRatatui when it has one.
-  #
-  # Fast path: the clause below gives the same result for ASCII.
+  # Conservative upper bound on ExRatatui display width (never under-count or rows clip).
+  # Replace if ExRatatui exposes a native width function.
   defp grapheme_columns(<<byte>>) when byte < 0x80, do: 1
   defp grapheme_columns(grapheme), do: sum_columns(grapheme, 0)
 
-  # ExRatatui adds the code points of a grapheme: a Devanagari cluster can be
-  # four columns. The emoji selector U+FE0F makes the code point before it
-  # two columns.
   defp sum_columns(<<code::utf8, 0xFE0F::utf8, rest::binary>>, sum),
     do: sum_columns(rest, sum + max(code_point_columns(code), 2))
 
@@ -177,26 +142,20 @@ defmodule Helyx.TUI.Wrap do
 
   defp sum_columns(<<>>, sum), do: sum
 
-  # Combining marks, zero-width spaces, joiners and direction marks, variation
-  # selectors, emoji tags, and the Hangul vowels and finals that join the
-  # syllable before them. Marks of other scripts count as one column.
   defp code_point_columns(code)
        when code in 0x0300..0x036F or code in 0x1160..0x11FF or code in 0x200B..0x200F or
               code in 0x20D0..0x20F0 or code in 0xFE00..0xFE0F or code in 0xFE20..0xFE2F or
               code in 0xE0000..0xE0FFF,
        do: 0
 
-  # Two Khmer code points that ExRatatui draws as the letters they stand for.
+  # Khmer code points that ExRatatui renders at multi-column widths.
   defp code_point_columns(0x17A4), do: 2
   defp code_point_columns(0x17D8), do: 3
   defp code_point_columns(code), do: if(wide?(code), do: 2, else: 1)
 
-  # East Asian Wide and Fullwidth, and the emoji that are wide by default.
-  # No code point below U+1100 is wide.
   defp wide?(code) when code < 0x1100, do: false
 
-  # One guard clause for each range: `in` on a range that is not a literal
-  # goes through a protocol for each code point.
+  # Expand ranges into guard clauses so `in` compiles to BIF checks instead of Enumerable.
   for first..last//_ <- @wide_ranges do
     defp wide?(code) when code in unquote(first)..unquote(last), do: true
   end

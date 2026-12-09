@@ -1,35 +1,16 @@
 defmodule Helyx.Client.Wire.Reader do
   @moduledoc false
-  # The messages of the server in the bytes that arrive on the socket,
-  # decoded by `Mint.WebSocket.decode/2`: complete texts, oldest first, and
-  # pings, pongs, and closes. Mint joins the fragments of a text and keeps a
-  # partial frame in its state, so the caller keeps the
-  # `Mint.WebSocket.t/0` that each call returns.
-  #
-  # A text over the frame bound of the wire, a control frame over 125 bytes
-  # (RFC 6455, section 5.5), a binary frame, or a frame that Mint cannot
-  # decode ends the messages: the call gives the messages before it as
-  # `{:partial, ...}`, and the next call gives `:broken`. Mint allocates a
-  # whole frame before it returns it, so the bounds are checked after the
-  # decode; `@max_buffer` bounds the bytes before it.
 
   alias Helyx.Transport.WebSocket.Frame
 
   @max_frame Frame.max_frame()
 
-  # The most bytes of one message that Mint has not decoded yet, four times
-  # the message bound: the bound alone leaves no room for a frame header, a
-  # chunk boundary, or the JSON around a text at the bound. It stops the read
-  # before a frame over the bound can be allocated.
+  # Bound unread bytes before Mint allocates a full frame (4x leaves headroom for headers and chunking).
   @max_buffer 4 * @max_frame
 
   @type message ::
           {:text, binary()} | {:ping, binary()} | {:close, non_neg_integer() | nil, binary()}
 
-  # `{:ok, messages, websocket}`: the whole messages, oldest first, and the
-  # WebSocket state to pass to the next call. `{:partial, messages, socket}`
-  # is the messages before a frame that the contract does not allow, which
-  # the next call reports as `:broken`; only such a frame gives `:broken`.
   def read(ws, bytes) do
     case read(ws, bytes, 0) do
       {:ok, messages, ws, _pending} -> {:ok, messages, ws}
@@ -74,7 +55,5 @@ defmodule Helyx.Client.Wire.Reader do
   defp message({:ping, data}) when byte_size(data) <= 125, do: {:ping, data}
   defp message({:pong, data}) when byte_size(data) <= 125, do: :skip
   defp message({:close, code, reason}), do: {:close, code, reason}
-  # A binary frame, a text or control frame over its bound, and an error of
-  # Mint, such as a reserved bit or an insular continuation.
   defp message(_frame), do: :broken
 end

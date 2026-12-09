@@ -1,11 +1,5 @@
 defmodule Helyx.TUI.Switch do
   @moduledoc false
-  # The session of the TUI: the bind to one session at mount, a switch
-  # to another one for `/new` and `/resume`
-  # (docs/features/tui-session-switch.md), and the bind again after a lost
-  # connection (`reconnect/2`, docs/features/tui-attach.md, decision 11).
-  # The new session opens first, so a failed open leaves the
-  # old one as it was.
 
   alias Helyx.Event
   alias Helyx.TUI.{Composer, Link, Question, ViewModel}
@@ -16,10 +10,7 @@ defmodule Helyx.TUI.Switch do
 
   @type target :: :new | {:resume, String.t()}
 
-  # `down` is `{:down, reason}` when the end signal of the old session came
-  # during the switch, `reason` that of its `session_end`.
   @type down :: {:down, :stopped | :crashed} | nil
-  # `dropped` is the `queue_dropped` events of the switch, newest first.
   @type t :: %__MODULE__{
           task: Task.t(),
           target: target(),
@@ -33,30 +24,23 @@ defmodule Helyx.TUI.Switch do
     show(state, session, snapshot, ref, info)
   end
 
-  # `question` is the picker to keep when the snapshot holds its ask
-  # (`Question.sync/1`): a reconnect keeps the answers so far, the
-  # position, and the text of the Other line. A switch keeps none.
+  # Reconnect passes `question` to preserve picker progress; switches pass nil.
   defp show(state, session, snapshot, ref, info, question \\ nil) do
     vm = ViewModel.subscribed(state.vm, snapshot, session.id)
 
     Question.sync(%{
       state
       | session: session,
-        # The sub of the subscribe: its `session_end` is the end signal.
         session_ref: ref,
         vm: if(info, do: ViewModel.info(vm, info), else: vm),
         busy: busy(snapshot.turn),
         scroll: nil,
         selection: nil,
-        # The cursor of a search is an item of the session it leaves.
         search: nil,
         question: question
     })
   end
 
-  # A session that is not running leaves nothing to render, nor does a
-  # subscribe that the wire refused. A subscribe with no `after` gets a
-  # snapshot.
   defp subscribe!(session, opts) do
     case Link.subscribe(session, opts) do
       {:ok, snapshot, ref} -> {snapshot, ref}
@@ -65,9 +49,6 @@ defmodule Helyx.TUI.Switch do
     end
   end
 
-  # The end of the connection over the wire (decision 11). A contract
-  # break, a lost connection during a switch, and a failed reconnect end
-  # the TUI.
   @spec reconnect(map(), term()) :: map()
   def reconnect(%{switch: nil, reconnect: reconnect} = state, {:shutdown, {:closed, _}})
       when is_function(reconnect, 0) do
@@ -92,15 +73,11 @@ defmodule Helyx.TUI.Switch do
     end
   end
 
-  # A client that joins a running turn takes its start from the snapshot,
-  # which the session makes, so every client shows the same time.
   defp busy(nil), do: nil
 
   defp busy(%{elapsed_ms: elapsed}),
     do: %{started: System.monotonic_time(:millisecond) - elapsed, elapsed: elapsed}
 
-  # The Task opens `target` in the folder of the TUI, with the current
-  # model for `/new`.
   @spec start(map(), target(), down()) :: map()
   def start(state, target, down \\ nil) do
     opts = %{model: state.vm.model, cwd: state.cwd}
@@ -109,30 +86,23 @@ defmodule Helyx.TUI.Switch do
     %{state | switch: %__MODULE__{task: task, target: target, down: down}}
   end
 
-  # A switch detaches from the old session and leaves it running
-  # (`docs/features/tui-attach.md`, decision 18).
   defp run(target, old, opts, sub) do
     with {:ok, new} <- Link.open(old, target, opts),
          :ok <- Link.unsubscribe(old, sub),
          do: {:ok, new}
   end
 
-  # A dead session leaves nothing to render: the exit surfaces the reason
-  # through `Helyx.TUI.run/1`. During a switch, the result of the switch decides.
   @spec down(map(), :stopped | :crashed) :: map()
   def down(%{switch: nil}, reason), do: exit({:session_down, reason})
   def down(state, reason), do: put_in(state.switch.down, {:down, reason})
 
-  # The fold leaves its view model unchanged for an event at or below its seq (decision 11).
   @spec apply_event(map(), Event.t()) :: map()
   def apply_event(state, event) do
     :ok = Link.ack(state.session, state.session_ref, event)
     event(Question.sync(%{state | vm: ViewModel.apply(state.vm, event)}), event)
   end
 
-  # An event of the current session for the composer. During a switch the
-  # composer takes the texts of a `queue_dropped` only when the switch
-  # fails; after a switch they go with the old session.
+  # Buffer `queue_dropped` during a switch and apply only if the switch fails.
   defp event(%{switch: nil} = state, event),
     do: update_in(state.composer, &Composer.apply(&1, event))
 
@@ -143,8 +113,6 @@ defmodule Helyx.TUI.Switch do
 
   @spec done(map(), {:ok, Link.t()} | {:error, term()}) :: map()
   def done(%{switch: switch} = state, {:ok, session}) do
-    # The old session ended in the Task; the TUI drops the `session_end` of
-    # a sub that is not its own.
     info = if switch.target == :new, do: "new session", else: "resumed session"
     state = bind(%{state | switch: nil}, session, info)
     %{state | composer: Composer.end_recall(state.composer)}
@@ -157,8 +125,6 @@ defmodule Helyx.TUI.Switch do
 
   defp failed(_state, :new, {:down, reason}), do: exit({:session_down, reason})
 
-  # The old session is gone: its end signal stays with the new switch, and
-  # its queue comes back, because the composer stays with the TUI.
   defp failed(state, _target, down), do: start(give_back(state), :new, down)
 
   defp give_back(%{switch: switch} = state),
@@ -166,8 +132,7 @@ defmodule Helyx.TUI.Switch do
 
   defp text(reason), do: "could not switch: " <> reason(reason)
 
-  # A fixed text for each known reason of Core or of the wire, and one for
-  # any other, so the notice holds no term (the review of #807).
+  # Use fixed strings so notices never interpolate arbitrary error terms.
   defp reason(reason) when Link.wire_error?(reason), do: Link.error_text(reason)
   defp reason(:too_many_sessions), do: "too many sessions on the server"
   defp reason(:not_found), do: "no saved session with this id"

@@ -1,11 +1,6 @@
 defmodule Helyx.TUI.ViewModel.Cut do
   @moduledoc false
-  # The blocks of a message that its cell keeps (`docs/features/tui-attach.md`,
-  # row "a value of the schema past the bounds of Core"): the first 1,024,
-  # the count that Core makes, and in place of the others one cut, which the
-  # transcript draws as `[+N more blocks]`. A tool call past them is not
-  # counted: it has a tool cell of its own. The cut walks the message once,
-  # when it becomes a cell, so no frame walks more than 1,025 blocks.
+  # Caps rendered message blocks to `@max_blocks` once per cell to bound per-frame work.
 
   alias Helyx.Message
 

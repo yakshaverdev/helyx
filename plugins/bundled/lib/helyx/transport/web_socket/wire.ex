@@ -1,7 +1,5 @@
 defmodule Helyx.Transport.WebSocket.Wire do
   @moduledoc false
-  # Core values as the JSON values of the wire schema
-  # (`docs/features/wire-protocol.md`, "Codec").
 
   alias Helyx.Message
 
@@ -33,14 +31,10 @@ defmodule Helyx.Transport.WebSocket.Wire do
     |> Map.put("ui_blocks", Enum.map(blocks, &ui_block/1))
   end
 
-  # A UI block is a JSON object with string keys already (`Helyx.UIBlock`):
-  # it goes as it is.
   defp ui_block(%{call_id: call_id, key: key, block: block}),
     do: %{"call_id" => call_id, "key" => key, "block" => block}
 
-  # The shape of a message entry of the session file without its `type`.
-  # `Helyx.Message.JSON.to_map/1` owns it. A `message_update` event carries a
-  # bare block, so the block clauses stay.
+  # `message_update` events carry bare blocks, so keep block clauses alongside `Message`.
   def value(%Message{} = message), do: Message.JSON.to_map(message)
 
   def value(%Message.Text{} = block), do: Message.JSON.block_to_map(block)

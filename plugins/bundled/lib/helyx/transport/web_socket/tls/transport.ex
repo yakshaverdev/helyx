@@ -1,10 +1,6 @@
 defmodule Helyx.Transport.WebSocket.TLS.Transport do
   @moduledoc false
-  # The TLS transport of the public listener (`docs/features/remote-hands.md`,
-  # "Public listener"). It is the transport of Thousand Island, except that
-  # the handshake ends at `Helyx.Transport.WebSocket.TLS.handshake_ms/0`, so a
-  # TCP connection that sends no ClientHello does not hold a place until the
-  # default of `:ssl` ends it.
+  # Wraps ThousandIsland SSL transport to bound `:ssl.handshake/2` by `TLS.handshake_ms/0`.
 
   @behaviour ThousandIsland.Transport
 

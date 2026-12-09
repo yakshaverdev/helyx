@@ -1,20 +1,12 @@
 defmodule Helyx.TUI.Quit do
   @moduledoc false
-  # The double Ctrl+C of the TUI (#486, docs/features/coding-agent.md,
-  # "TUI"): a first Ctrl+C clears the composer and arms the quit for
-  # @window_ms; a second one while armed quits.
 
   alias ExRatatui.Event.{Key, Paste}
 
   @window_ms 500
 
-  # nil while disarmed, or the ref of the armed window and whether the
-  # composer was empty when it was armed. The footer shows the hint only
-  # while that flag holds and the composer is still empty.
   @type t :: nil | {reference(), armed_on_empty? :: boolean()}
 
-  # A Ctrl+C press, or an event that disarms an armed quit: a key press
-  # other than Ctrl+C, or a paste. A release or a repeat is not a new key.
   defguard handles?(quit, event)
            when (is_struct(event, Key) and event.kind == "press" and
                    (quit != nil or {event.code, event.modifiers} == {"c", ["ctrl"]})) or

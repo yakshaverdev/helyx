@@ -1,8 +1,7 @@
 defmodule Helyx.TUI.Composer do
   @moduledoc """
   The composer of the TUI: the input widget and the paste markers that
-  stand for long pastes. A marker is one unit for every key. The rules
-  and their bounds are in `docs/features/multiline-composer.md`.
+  stand for long pastes. A marker is one unit for every key.
 
   The input widget is a mutable `ExRatatui` resource: a composer that a
   function returns shares it with the one it got.
@@ -16,11 +15,7 @@ defmodule Helyx.TUI.Composer do
   alias Helyx.TUI.{Command, ViewModel, Wrap}
   alias Helyx.TUI.Composer.Paste
 
-  # The composer shows at most this many lines inside its two borders.
   @composer_lines 8
-
-  # The column of the first character of the composer text: after the
-  # border, a space, the `›` mark, and a space.
   @text_column 4
 
   @word_moves %{
@@ -30,13 +25,6 @@ defmodule Helyx.TUI.Composer do
     {"right", ["ctrl"]} => :forward
   }
 
-  # `pastes` maps the text of each live marker to the full paste it
-  # stands for. `count` is the id of the last marker. Both are emptied
-  # with the composer, so a marker id is not used twice before then.
-  # `recall` is nil while the user edits the draft. While an earlier
-  # prompt shows, it holds the position of that prompt's cell, the text
-  # that shows for it, so an edit is seen, and the draft with its pastes,
-  # so Down or a send can bring the draft back.
   @enforce_keys [:input]
   defstruct [:input, pastes: %{}, count: 0, recall: nil]
 
@@ -70,8 +58,7 @@ defmodule Helyx.TUI.Composer do
   def press(composer, "a", ["ctrl"]), do: widget_key(composer, "home")
   def press(composer, "e", ["ctrl"]), do: widget_key(composer, "end")
 
-  # A marker is one word: a word move from inside a marker, or one that ends
-  # inside it (the widget moves in the `case`), stops at the first end it passes.
+  # Treat each paste marker as one word; snap to its boundary if landing inside.
   def press(composer, code, mods) when is_map_key(@word_moves, {code, mods}) do
     from = ExRatatui.textarea_cursor(composer.input)
 
@@ -127,7 +114,7 @@ defmodule Helyx.TUI.Composer do
   Up or Down: recalls an earlier prompt of the session when the cursor is on
   the first row or the last one, and Down past the newest prompt brings back
   the draft. Otherwise the key moves the cursor. A key that leaves an edited
-  recalled prompt first makes it the draft (`docs/features/multiline-composer.md`).
+  recalled prompt first makes it the draft.
   """
   @spec recall(t(), ViewModel.t(), String.t()) :: t()
   def recall(%__MODULE__{} = composer, vm, code) when code in ["up", "down"] do
@@ -206,7 +193,6 @@ defmodule Helyx.TUI.Composer do
 
     textarea = %Textarea{state: input, cursor_style: %Style{modifiers: [:reversed]}, block: box}
 
-    # The mark is drawn only inside a whole box, never on its border.
     marks =
       if area.width >= @text_column and area.height >= 3,
         do: [{mark, %Rect{x: area.x + @text_column - 2, y: area.y + 1, width: 1, height: 1}}],
@@ -225,16 +211,12 @@ defmodule Helyx.TUI.Composer do
   defp direction("up"), do: :older
   defp direction("down"), do: :newer
 
-  # The draft stays the same while the prompts change.
   defp recalled(%{recall: {_at, _shown, draft, pastes}}, at, text),
     do: {at, text, draft, pastes}
 
   defp recalled(composer, at, text),
     do: {at, text, ExRatatui.textarea_get_value(composer.input), composer.pastes}
 
-  # A recalled prompt that differs from the text that showed for it is an
-  # edit, and it becomes the draft. The cursor stays on the same character
-  # of the edit, which comes after the waiting draft and its new line.
   defp keep_edit(%{recall: {_at, shown, _draft, _pastes}} = composer) do
     value = ExRatatui.textarea_get_value(composer.input)
 
@@ -249,26 +231,16 @@ defmodule Helyx.TUI.Composer do
     end
   end
 
-  # The key leaves the recalled prompt: Down at the edge goes to a newer
-  # prompt or past the newest, and Up at the edge leaves only when an
-  # older prompt exists.
   defp leaves?(%{recall: {at, _shown, _draft, _pastes}} = composer, vm, code),
     do: edge?(composer, code) and (code == "down" or ViewModel.prompt(vm, at, :older) != nil)
 
   defp leaves?(_composer, _vm, _code), do: false
 
-  # What the user typed, in order: the draft that waits behind a recalled
-  # prompt, then `value`, the composer text, which is the draft or the
-  # recalled prompt. Empty texts drop, so a join adds one new line between
-  # two texts and no other bytes. The pastes of both merge: their marker
-  # ids differ, because `count` grows until the composer empties.
   defp draft_parts(composer, value) do
     {_at, _shown, waiting, pastes} = composer.recall || {nil, nil, "", %{}}
     {Enum.reject([waiting, value], &(&1 == "")), Map.merge(pastes, composer.pastes)}
   end
 
-  # `textarea_set_value/2` leaves the cursor at the start; `cut/4` of
-  # nothing at the end leaves it at the end.
   defp show(composer, code, text, pastes, recall) do
     if code == "up",
       do: ExRatatui.textarea_set_value(composer.input, text),
@@ -277,17 +249,12 @@ defmodule Helyx.TUI.Composer do
     %{composer | pastes: pastes, recall: recall}
   end
 
-  # Text never goes inside a marker: it goes after it.
   defp insert(composer, text) do
     composer = out_of_marker(composer)
     ExRatatui.textarea_insert_str(composer.input, text)
     composer
   end
 
-  # A marker is one unit for every key. Backspace in a marker or right
-  # after it, and Delete at a marker or in it, remove the whole marker.
-  # Left and Right pass over it in one step. Any other key with the cursor
-  # inside a marker acts at its end.
   defp widget_key(composer, code) when code in ["backspace", "delete", "left", "right"] do
     case marker_at(composer, code) do
       nil ->
@@ -305,9 +272,7 @@ defmodule Helyx.TUI.Composer do
     end
   end
 
-  # A key code with a control character could forge the end of a marker
-  # (`Composer.Paste`): the kitty keyboard sequence `ESC [ 1 u` reaches here as the key code
-  # U+0001 with no modifier.
+  # Drop control characters (e.g. kitty `ESC [ 1 u` -> U+0001) so keystrokes cannot forge marker sentinels.
   defp widget_key(composer, code) do
     if Wrap.drop_controls(code) == code,
       do: composer |> out_of_marker() |> key(code),
@@ -339,20 +304,13 @@ defmodule Helyx.TUI.Composer do
     composer
   end
 
-  # The composer becomes `value` without the bytes from `from` to `to`,
-  # with the cursor at `from`. ExRatatui has no call to set the cursor or to
-  # delete a range, and its Right key stops short of zero-width characters
-  # at the end of a line. `textarea_insert_str/2` leaves the cursor exactly
-  # at the end of the text it inserts, so `cut/4` sets the text after the
-  # cursor and inserts the text before it. Linear in the composer text.
+  # ExRatatui lacks set-cursor/delete-range APIs; set suffix then insert prefix so cursor lands at `from`.
   defp cut(composer, value, from, to) do
     ExRatatui.textarea_set_value(composer.input, binary_part(value, to, byte_size(value) - to))
     ExRatatui.textarea_insert_str(composer.input, binary_part(value, 0, from))
     composer
   end
 
-  # The composer text and the byte span of the live marker that `hit?/3` finds
-  # for the cursor, or nil: one read and one search, linear in the text.
   defp marker_at(%{pastes: pastes}, _code) when map_size(pastes) == 0, do: nil
 
   defp marker_at(composer, code) do
@@ -368,8 +326,6 @@ defmodule Helyx.TUI.Composer do
     end
   end
 
-  # The byte offset in `value`, the composer text, of a cursor: one walk of
-  # the cursor line turns its column, which counts code points, into bytes.
   defp offset(value, {row, column}) do
     {above, [line | _]} = value |> String.split("\n", parts: row + 2) |> Enum.split(row)
     line_start = Enum.reduce(above, 0, &(byte_size(&1) + 1 + &2))

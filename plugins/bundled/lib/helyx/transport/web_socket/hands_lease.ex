@@ -1,20 +1,11 @@
 defmodule Helyx.Transport.WebSocket.HandsLease do
   @moduledoc false
-  # The registration of a hands connection and its lease
-  # (`docs/features/remote-hands.md`, "Registration and lease"). One
-  # connection holds one registration: its lease timer chain starts once.
 
   alias Helyx.Transport.WebSocket.{Frame, Outbound, Pairing}
 
-  # The id of the liveness request that the server sends a hands connection
-  # (`docs/features/remote-hands.md`, "Registration and lease"). The request
-  # id carries its sequence, so an answer of an older request does not renew
-  # the lease.
+  # Sequence in request ID ensures stale replies cannot renew the lease.
   @live_prefix "hands.live:"
 
-  # The folder of a session on a runner is the folder of the runner
-  # (`docs/features/remote-hands.md`, decision 5). One connection holds one
-  # registration: its lease timer chain starts once.
   def register(id, _params, %{lease_ms: lease_ms} = state) when is_integer(lease_ms),
     do: error(id, "bad_params", state)
 
@@ -36,8 +27,6 @@ defmodule Helyx.Transport.WebSocket.HandsLease do
 
   def register(id, _params, state), do: error(id, "bad_params", state)
 
-  # The lease runs on the server's clock: one liveness request each third,
-  # and a close when its answer came no later than one lease before.
   def live(%{lease_ms: lease_ms} = state) when is_integer(lease_ms) do
     Process.send_after(self(), :hands_live, div(lease_ms, 3))
 

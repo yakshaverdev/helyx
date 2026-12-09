@@ -1,13 +1,8 @@
 defmodule Helyx.Hub.Store.SQLite.Query do
   @moduledoc false
-  # How the SQLite store runs a query and a transaction: a failed query is
-  # `{:error, :failed}`, a held lock `{:error, :busy}`, and a transaction
-  # that reaches its commit at or past the deadline of its Hub call rolls
-  # back with `{:error, :timeout}` (`docs/features/hub.md`, decision 5).
 
   alias Exqlite.Sqlite3
 
-  # A delete and its count of rows in one step; no row is :not_found.
   def delete(db, deadline, sql, args) do
     transaction(db, deadline, fn ->
       with :ok <- run(db, sql, args), do: changed(db)
@@ -24,10 +19,7 @@ defmodule Helyx.Hub.Store.SQLite.Query do
     end
   end
 
-  # One step: the body and its writes commit together or not at all. Any
-  # answer but :ok or {:ok, _} rolls back, and so does a body that ends at or
-  # past the deadline of its Hub call, so its caller, which waits the
-  # deadline and a margin, gets the answer of every write that committed.
+  # Roll back on non-ok result or elapsed deadline so timed-out callers cause no late writes.
   def transaction(db, deadline, body) do
     case exec(db, "BEGIN IMMEDIATE") do
       :ok -> finish(db, deadline, body.())
@@ -93,7 +85,6 @@ defmodule Helyx.Hub.Store.SQLite.Query do
     end
   end
 
-  # SQLite names a held lock "database is locked"; the rest is a failed query.
   defp error("database is locked" <> _), do: :busy
   defp error(_), do: :failed
 end

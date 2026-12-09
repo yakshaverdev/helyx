@@ -1,10 +1,10 @@
 defmodule Helyx.Client.Wire.Connection do
   @moduledoc """
-  The wire session of a client of the server (`docs/features/tui-attach.md`, decision 7): one process that owns
-  the socket of `Helyx.Client.Wire.connect/4` after `welcome`, sends requests and
-  matches their replies by id, decodes each frame with the bounds and the schema of the wire
-  (decisions 13 and 14), turns the events of a subscription into `Helyx.Event` structs, sends
-  the acks, and answers the pings.
+  The wire session of a client of the server: one process that owns the socket
+  of `Helyx.Client.Wire.connect/4` after `welcome`, sends requests and matches
+  their replies by id, decodes each frame with the bounds and schema of the
+  wire, turns subscription events into `Helyx.Event` structs, sends acks, and
+  answers pings.
 
   The process that calls `open/1` owns the connection, which ends with it; `take/1` makes another
   process the owner. The owner gets the events of its subscriptions as a client in the node gets
@@ -16,15 +16,13 @@ defmodule Helyx.Client.Wire.Connection do
 
   An operation gives the result of the Core call of the server, or `{:error, code}` with the error
   code of the wire as an atom; for `invalid_model_ref`, `unknown_provider`, and `start_failed`,
-  `{code, text}`. It waits for its reply at most the deadline of the server for the operation
-  under a Hub and @margin_ms more from the moment that the connection takes it, its wait for the
-  writer included (decision 15), then gives `{:error, :timeout}`: the outcome is unknown, and the
-  late reply is dropped; `start` and `resume` wait while the connection lives (decision 17). At
-  most 16 requests wait for a reply, late ones too, and at most 16 request frames wait for the
-  writer; one more gives `{:error, :busy}` and sends nothing. After the end of the connection an
-  operation gives `{:error, :closed}`. A request over the request bound of the server gives
-  `{:error, :too_large}` and sends nothing; a sub id that no frame carries is not acked, and its
-  detach drops it with no request (`Helyx.Client.Wire`).
+  `{code, text}`. It waits for its reply at most the server deadline under a Hub plus `@margin_ms`
+  from when the connection takes it (including writer wait), then returns `{:error, :timeout}`
+  and drops any late reply; `start` and `resume` wait while the connection lives. At most 16
+  requests wait for a reply (including late ones) and at most 16 request frames wait for the
+  writer; excess requests return `{:error, :busy}` without sending. After the connection ends,
+  operations return `{:error, :closed}`. Requests exceeding the server bound return
+  `{:error, :too_large}` without sending; an uncarriable sub id is not acked and detaches locally.
   """
 
   use GenServer
@@ -36,9 +34,8 @@ defmodule Helyx.Client.Wire.Connection do
   alias Helyx.Sessions.Summary
   alias Helyx.Transport.WebSocket.{Frame, Ops}
 
-  # Past the server deadline: the slot wait, the encode, two Hub calls (hub.md, decision 5).
+  # Margin above server deadline for slot wait, encoding, and two Hub calls.
   @margin_ms 5_000 + 2 * 5_000
-  # The requests in flight of one connection of the server.
   @max_waiting 16
 
   @type error :: atom() | {atom(), String.t()}
@@ -70,7 +67,6 @@ defmodule Helyx.Client.Wire.Connection do
   @spec take(pid()) :: reference()
   def take(conn) do
     ref = Process.monitor(conn)
-    # A connection that ended gives its `:DOWN` to the monitor.
     _ = call(conn, :take)
     ref
   end
@@ -79,8 +75,8 @@ defmodule Helyx.Client.Wire.Connection do
   Subscribes to `session` with `answers: true`; `sub` names the
   subscription. With `after: %{instance_id: id, seq: seq}` of the last
   event that the owner applied, the server answers with the events after
-  it, `{:replay, events}`, or with a snapshot (`docs/features/tui-attach.md`,
-  decision 11); with no `after`, a replay is a contract break.
+  it, `{:replay, events}`, or with a snapshot; with no `after`, a replay
+  is a contract break.
   """
   @spec subscribe(pid(), String.t(), after: %{instance_id: String.t(), seq: non_neg_integer()}) ::
           {:ok, Snapshot.t() | {:replay, [Event.t()]}, String.t()} | {:error, error()}
@@ -117,10 +113,7 @@ defmodule Helyx.Client.Wire.Connection do
   @spec list_live(pid()) :: {:ok, [live()]} | {:error, error()}
   def list_live(conn), do: request(conn, "sessions.live", %{})
 
-  @doc """
-  Makes a pairing link for a peer of the public listener
-  (`docs/features/remote-hands.md`): `{link, expires_ms}`.
-  """
+  @doc "Makes a pairing link for a peer of the public listener: `{link, expires_ms}`."
   @spec pair(pid(), String.t(), String.t()) ::
           {:ok, %{String.t() => term()}} | {:error, error()}
   def pair(conn, kind, name), do: request(conn, "pair.create", %{"kind" => kind, "name" => name})
@@ -149,7 +142,7 @@ defmodule Helyx.Client.Wire.Connection do
   @spec abort(pid(), String.t()) :: :ok | {:error, error()}
   def abort(conn, session), do: request(conn, "abort", %{"session" => session})
 
-  @doc "Ends the subscription `sub`; the session runs on (decision 18)."
+  @doc "Ends the subscription `sub`; the session runs on."
   @spec unsubscribe(pid(), String.t()) :: :ok | {:error, error()}
   def unsubscribe(conn, sub), do: call(conn, {:unsubscribe, sub})
 
@@ -180,10 +173,6 @@ defmodule Helyx.Client.Wire.Connection do
 
   @impl true
   def init({owner, socket, ws}) do
-    # `waiting` maps the id of a request to its op and `{from, timer}`, or
-    # `:late` after the timer; `unwritten` counts the request frames that
-    # wait for the writer, and `control` and `pong` hold the next batch of a
-    # pong and acks.
     {:ok,
      %{
        owner: owner,
@@ -275,7 +264,7 @@ defmodule Helyx.Client.Wire.Connection do
 
   def handle_info(:sent, state), do: control(%{state | control: :idle})
 
-  # gen_tcp drops the bytes that wait to be read at a failed send: no close code (decision 15).
+  # `:gen_tcp` drops unread bytes on send failure, so close without a code.
   def handle_info(:write_failed, state), do: closed(nil, state)
 
   def handle_info({:DOWN, _ref, :process, owner, _reason}, %{owner: owner} = state),
@@ -310,7 +299,6 @@ defmodule Helyx.Client.Wire.Connection do
     end
   end
 
-  # Every reply is checked, a late one too.
   defp frame(%{"type" => "res", "id" => id} = res, state) when is_map_key(state.waiting, id) do
     {{op, caller}, waiting} = Map.pop(state.waiting, id)
     replay? = MapSet.member?(state.replays, id)
@@ -367,8 +355,6 @@ defmodule Helyx.Client.Wire.Connection do
   defp register(state, id, op, caller),
     do: %{state | next: state.next + 1, waiting: Map.put(state.waiting, id, {op, caller})}
 
-  # The request of an op, or of a detach, whose `pending` op is `{:unsub, sub}`. An id is never
-  # used again, so a late reply is told apart.
   defp start_request(state, op, params, pending, from) do
     id = Integer.to_string(state.next)
     state = if params["after"], do: update_in(state.replays, &MapSet.put(&1, id)), else: state
@@ -386,9 +372,7 @@ defmodule Helyx.Client.Wire.Connection do
     {:noreply, %{state | unwritten: state.unwritten + 1}}
   end
 
-  # At most one batch of a pong and acks waits for the writer, so pings and events that come
-  # faster than it writes do not grow its queue. The next batch holds the latest ping (RFC 6455,
-  # section 5.5.3) and the latest seq of each live sub: an ack covers the events before it.
+  # Keep at most one in-flight pong/ack batch so fast pings/events cannot grow the writer queue.
   defp control(%{control: :idle} = state) do
     {acks, subs} = Subscriptions.take_acks(state.subs)
     pong = if state.pong, do: [{:pong, state.pong}], else: []
@@ -403,8 +387,7 @@ defmodule Helyx.Client.Wire.Connection do
 
   defp control(state), do: {:noreply, state}
 
-  # The writer ends with the connection, also in a send: a `:normal` end does not pass the link.
-  # The unlink comes first, so that the `:killed` of the writer is not the reason of the connection.
+  # Unlink before killing so normal shutdown does not propagate `:killed` back.
   @impl true
   def terminate(_reason, state), do: state.writer |> tap(&Process.unlink/1) |> Process.exit(:kill)
 

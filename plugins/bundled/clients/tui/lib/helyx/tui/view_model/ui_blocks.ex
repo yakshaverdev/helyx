@@ -1,11 +1,5 @@
 defmodule Helyx.TUI.ViewModel.UIBlocks do
   @moduledoc false
-  # The UI blocks of the running turn in `Helyx.TUI.ViewModel`, and where
-  # the transcript shows them (`docs/features/ui-blocks.md`, "Rendering in
-  # the TUI"). The list holds the data of each `:ui_block` event, `%{call_id,
-  # key, block}`, in the order of the first event of each pair of call id and
-  # key; Core holds at most 72 blocks in a turn
-  # (`Helyx.UIBlock.max_turn_blocks/0`), so the list stays short.
 
   alias Helyx.TUI.{Question, ViewModel}
 
@@ -22,8 +16,6 @@ defmodule Helyx.TUI.ViewModel.UIBlocks do
           turn: [map()]
         }
 
-  # A later block with the same call id and key replaces the earlier one in
-  # its place.
   @spec put([shown()], shown()) :: [shown()]
   def put(shown, %{call_id: id, key: key, block: _block} = data) do
     case Enum.find_index(shown, &(&1.call_id == id and &1.key == key)) do
@@ -32,15 +24,9 @@ defmodule Helyx.TUI.ViewModel.UIBlocks do
     end
   end
 
-  # The result of a call drops its blocks.
   @spec drop_call([shown()], String.t()) :: [shown()]
   def drop_call(shown, id), do: Enum.reject(shown, &(&1.call_id == id))
 
-  # The blocks of a call show under its oldest open cell, which its result
-  # closes, or under its call in the streaming message. An ask of a kind
-  # that the TUI does not render shows its request as a block of its call:
-  # its text, and no answer. A block with call id nil, or of a call that
-  # the transcript does not show, shows at the end of the turn.
   @spec placed(ViewModel.t()) :: placed()
   def placed(%ViewModel{ui_blocks: shown, asks: asks, open: open, streaming: streaming}) do
     fallback = for ask <- asks, unknown?(ask), do: %{call_id: ask.call_id, block: ask.request}
@@ -50,7 +36,7 @@ defmodule Helyx.TUI.ViewModel.UIBlocks do
 
     empty = %{cells: %{}, calls: %{}, turn: []}
 
-    # Newest first, so each block goes to the head of its list in order.
+    # Reverse-reduce so prepending preserves original block order.
     (shown ++ fallback)
     |> Enum.reverse()
     |> Enum.reduce(empty, fn %{call_id: id, block: block}, placed ->

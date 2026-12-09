@@ -1,8 +1,5 @@
 defmodule Helyx.Hub.Access.Schedules do
   @moduledoc false
-  # The schedule part of the authority of a Hub (`docs/features/hub.md`,
-  # decision 11): `hub.schedules.*` on the wire and the Elixir API that
-  # `Helyx.Hub.schedule/3` uses. `Helyx.Hub.Access` delegates them to it.
 
   alias Helyx.Hub
   alias Helyx.Hub.{Params, Schedules}
@@ -21,15 +18,11 @@ defmodule Helyx.Hub.Access.Schedules do
     end
   end
 
-  # `hub.schedules.list`, also for `Helyx.Hub.schedules/3`: the schedules of
-  # one session need the existence check; all need none.
   def rows(arg, auth, id) do
     exists? = id != nil and Helyx.Hub.Access.found?(arg, id)
     Hub.call(arg.hub, {:schedule_list, auth, id, exists?}, Map.get(arg, :until, :infinity))
   end
 
-  # `Helyx.Hub.schedule/3`: `hub.schedules.create` for the user `user_id`,
-  # with the same checks in the same order.
   def schedule(arg, user_id, params) do
     case Params.check("hub.schedules.create", params) do
       {:ok, {id, fields}} ->

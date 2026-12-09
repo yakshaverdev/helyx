@@ -1,10 +1,5 @@
 defmodule Helyx.Transport.WebSocket.Connection do
   @moduledoc false
-  # One WebSocket connection (`docs/features/wire-protocol.md`, "Connection").
-  # This process owns the socket and writes the frames that its writers add
-  # to the outbound queue. Each request runs in a linked worker, and each
-  # subscription is a linked process, so a call that waits does not stop
-  # the socket.
 
   @behaviour WebSock
 
@@ -34,8 +29,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     Process.send_after(self(), :ping, @ping_ms)
     Process.send_after(self(), :idle, @idle_ms)
 
-    # `writers` holds one entry for each writer; `waiting` is the order of the
-    # writers that wait for the slot; `nonce` is the one challenge.
     nonce = :crypto.strong_rand_bytes(32)
 
     {:push, texts(%{"type" => "challenge", "nonce" => Base.encode64(nonce)}),
@@ -66,8 +59,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
     case Frame.decode(text, state.parts) do
       {:frame, frame} -> frame(frame, state)
       {:close, code} -> close(code, state)
-      # A hello is small: a client that did not prove the key gets no
-      # buffer of parts.
+      # Reject multi-part frames before auth so unauthenticated clients cannot buffer parts.
       {tag, _} when tag in [:joined, :more] and state.phase == :hello -> close(4400, state)
       {:joined, frame} -> frame(frame, %{state | parts: nil})
       {:more, parts} -> {:ok, %{state | parts: parts}}
@@ -98,7 +90,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp frame(%{"type" => "ack", "sub" => sub, "seq" => seq} = ack, %{phase: :open} = state)
        when map_size(ack) == 3 and is_binary(sub) and is_integer(seq) and seq >= 0 do
-    # An ack of a sub that ended is ignored.
     case sub_writer(state, sub) do
       nil -> {:ok, state}
       {pid, _writer} -> {:ok, ack(state, pid, seq)}
@@ -117,18 +108,11 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp frame(_frame, state), do: close(4400, state)
 
-  # A pairing operation runs in a worker of `PairOps`, so a Hub call in it
-  # does not hold the socket.
   defp pair_request(id, op, params, pairing, state) do
     pid = PairOps.start(state.out, id, op, params, pairing)
     {:ok, put_writer(state, pid, {:worker, id, :none})}
   end
 
-  # The pairing operations of the loopback listener, and the registration of
-  # a hands connection (`docs/features/remote-hands.md`, "Pairing and the
-  # public listener", "Registration and lease"). A client operation on a
-  # hands connection, and a hands operation on a client connection, are
-  # `unknown_op`.
   defp request(id, "pair." <> _op = op, params, %{listener: :loopback} = state) do
     cond do
       state.pairing == nil ->
@@ -148,9 +132,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp request(id, "pair." <> _op, _params, %{listener: :public} = state),
     do: error(id, "unknown_op", state)
 
-  # A hands role over the loopback listener proved the server token, and it
-  # has no pairing to register with (`docs/features/remote-hands.md`,
-  # "The pairing handshake").
   defp request(_id, "hands.register", _params, %{role: "hands", pairing: nil} = state),
     do: close(4401, state)
 
@@ -178,8 +159,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp request(id, "unsubscribe", %{"sub" => sub} = params, state)
        when map_size(params) == 1 and is_binary(sub) do
     case sub_writer(state, sub) do
-      # The sub leaves the active map at once, so it gets one unsubscribe,
-      # and a later ack of it is ignored.
+      # Mark unsubscribing immediately so duplicate unsubscribes fail and late acks are ignored.
       nil ->
         error(id, "unknown_sub", state)
 
@@ -191,8 +171,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp request(id, "unsubscribe", _params, state), do: error(id, "bad_params", state)
 
-  # One records subscription of the connection (`docs/features/live-records.md`).
-  # A server with no authority answers as it answers a `hub.*` op.
   defp request(id, "records.subscribe", params, state) when map_size(params) == 0 do
     cond do
       state.authority == nil ->
@@ -222,12 +200,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp request(id, "records.unsubscribe", _params, state), do: error(id, "bad_params", state)
 
-  # The params are checked here, before the worker: a worker holds only the
-  # checked values, not the decoded frame (`docs/features/wire-protocol.md`,
-  # "Bounds").
-  #
-  # Under an authority the worker holds the params too: its `check` and
-  # `run` get them (`Helyx.Transport.WebSocket.Authority`).
   defp request(id, op, params, state) do
     case worker(id, op, params, state) do
       {:ok, work} ->
@@ -242,7 +214,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
     end
   end
 
-  # The closure of the worker holds only the values it needs, not the state.
+  # Capture only needed values so workers do not retain connection state.
   defp worker(id, op, params, %{authority: nil} = state) do
     {conn, out} = {self(), state.out}
 
@@ -255,8 +227,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp worker(id, op, params, state),
     do: Authorize.worker(self(), state.out, id, op, params, state)
 
-  # A text op loads a session that a stop unloaded before its deadline
-  # (`Ops.load/3`, docs/features/idle-unload.md).
   defp loaded(core, conn, out, id, op, params, reply) do
     fn ->
       case Ops.load(core, op, params) do
@@ -266,8 +236,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     end
   end
 
-  # A sub holds at most one ack, and none before its subscribe reply
-  # (`docs/features/wire-protocol.md`, "Subscriptions").
   defp ack(state, pid, seq) do
     case Map.fetch!(state.writers, pid) do
       {:sub, sub, req, unsub, nil, slot} ->
@@ -279,8 +247,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     end
   end
 
-  # The sub handled its ack or its subscribe reply went: it gets the ack
-  # that waits.
   defp next_ack(state, pid) do
     case Map.fetch(state.writers, pid) do
       {:ok, {:sub, _, _, _, nil, _}} ->
@@ -323,10 +289,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   def handle_info({:acked, pid}, state), do: {:ok, next_ack(state, pid)}
 
-  # The records process sent `records_end` (its Hub ended): the connection
-  # holds no records subscription from here, and every request that the writer
-  # still owes gets its answer, so a subscribe that follows the frame finds a
-  # free place and an unsubscribe that was in flight gets its `res` (O2).
   def handle_info({:records_ended, pid}, state) do
     {texts, state} = records_closed(state, pid)
     {:push, texts, state}
@@ -357,7 +319,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     end
   end
 
-  # A writer ends and frees its place in flight and the slot.
   def handle_info({:EXIT, pid, reason}, state) do
     writer = Map.get(state.writers, pid)
     state = release(state, pid)
@@ -372,13 +333,10 @@ defmodule Helyx.Transport.WebSocket.Connection do
     in_flight? = writer != nil and in_flight?(writer)
 
     cond do
-      # A subscription after its reply answers its unsubscribe: it is gone;
-      # one before its reply fails.
       ids != [] ->
         answer = if in_flight?, do: Outbound.error("failed"), else: {:ok, %{}}
         {:push, Enum.flat_map(ids, &texts(Outbound.res(&1, answer))), state}
 
-      # A writer that ended, or a worker that crashed after its reply.
       reason == :normal or in_flight? ->
         {:ok, state}
 
@@ -390,13 +348,11 @@ defmodule Helyx.Transport.WebSocket.Connection do
   def handle_info(:hello_timeout, %{phase: :hello} = state), do: close(4401, state)
   def handle_info(:hello_timeout, state), do: {:ok, state}
 
-  # The writers end with the connection, at any close: a normal exit does
-  # not end its links.
+  # Normal exits do not propagate to linked writers, so kill them explicitly.
   @impl true
   def terminate(_reason, state),
     do: Enum.each(Map.keys(state.writers), &Process.exit(&1, :kill))
 
-  # The slot goes to the next waiter when its holder replied or ended.
   defp release(state, pid) do
     case Map.fetch(state.writers, pid) do
       {:ok, writer} ->
@@ -427,9 +383,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  # The reply of request `id` went. A worker counts against the requests in
-  # flight until it ends; a subscription until its subscribe reply, and it
-  # gets the acks that came before it.
   defp replied(state, pid, id) do
     case Map.fetch!(state.writers, pid) do
       {:worker, ^id, slot} ->
@@ -444,8 +397,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
         next_ack(state, pid)
 
       {:records, nil, ^id, _slot} ->
-        # The unsubscribe reply: the subscription is gone, so a subscribe
-        # that follows the reply finds no records writer.
         %{state | writers: Map.delete(state.writers, pid)}
 
       {:records, ^id, unsub, slot} ->
@@ -457,11 +408,9 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp texts(frame), do: Enum.map(Frame.encode(frame), &{:text, &1})
 
-  # Not `:normal`: after a normal stop Bandit keeps the process and hands it
-  # the later frames of the client.
+  # Use `{:shutdown, :closed}` rather than `:normal`; Bandit keeps `:normal` connections open.
   defp close(code, state), do: {:stop, {:shutdown, :closed}, code, state}
 
-  # The writers, and the facts of one writer.
   defp put_writer(state, pid, writer), do: %{state | writers: Map.put(state.writers, pid, writer)}
 
   defp owed?(state, id), do: Enum.any?(state.writers, fn {_pid, writer} -> id in owed(writer) end)
@@ -484,7 +433,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp in_flight?({:sub, _sub, req, _unsub, _ack, _slot}), do: req != nil
   defp in_flight?({:records, req, _unsub, _slot}), do: req != nil
 
-  # The active subscriptions: a sub that is unsubscribing does not count.
   defp subs(state), do: Enum.count(state.writers, &match?({_, {:sub, _, _, nil, _, _}}, &1))
 
   defp sub_writer(state, sub) do
@@ -503,9 +451,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp put_slot({:sub, sub, req, unsub, ack, _}, slot), do: {:sub, sub, req, unsub, ack, slot}
   defp put_slot({:records, req, unsub, _}, slot), do: {:records, req, unsub, slot}
 
-  # The records writer that is not unsubscribing, with its tuple. A writer
-  # whose process is gone is not one: its `:EXIT` is on the way, and a
-  # subscribe that follows `records_end` or an unsubscribe reply must pass.
+  # Ignore dead writers whose `:EXIT` is still in flight so a subsequent subscribe succeeds.
   defp records_writer(state) do
     Enum.find_value(state.writers, fn
       {pid, {:records, _req, nil, _slot} = writer} ->
@@ -516,10 +462,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     end)
   end
 
-  # The one way a records writer goes: free its place and its slot, and answer
-  # every id that it owes. The feed is gone, which is the answer of an
-  # unsubscribe that waits; a records writer never owes its subscribe, because
-  # the monitor comes after that reply.
   defp records_closed(state, pid) do
     writer = Map.get(state.writers, pid)
     state = release(state, pid)

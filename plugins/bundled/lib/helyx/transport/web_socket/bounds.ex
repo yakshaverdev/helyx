@@ -1,10 +1,5 @@
 defmodule Helyx.Transport.WebSocket.Bounds do
   @moduledoc false
-  # The numbers and the error codes of the wire, read at compile time from
-  # `test/fixtures/wire/bounds.json`, the one place that holds them
-  # (`docs/features/wire-protocol.md`, "Bounds", gives the reason of each).
-  # The server and the client of the TUI take them from here; the Rust
-  # client checks its constants against the same file.
 
   @path Path.expand("../../../../../../test/fixtures/wire/bounds.json", __DIR__)
   @external_resource @path

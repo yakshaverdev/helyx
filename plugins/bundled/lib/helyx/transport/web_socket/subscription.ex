@@ -1,17 +1,8 @@
 defmodule Helyx.Transport.WebSocket.Subscription do
   @moduledoc false
-  # One subscription of a connection (`docs/features/wire-protocol.md`,
-  # "Subscriptions"). It owns the Core subscription and its end monitor,
-  # encodes the events, and hands them to the connection in order: the
-  # `subscribe` reply, the live events, then `session_end` or the
-  # `unsubscribe` reply. It writes the `subscribe` reply itself, a `timeout`
-  # too.
 
   alias Helyx.Transport.WebSocket.{Authorize, Outbound, Wire}
 
-  # `access` is nil, or the authority and credential of the connection, the
-  # Core, and the params of the subscribe: its `check` runs before the Core
-  # call, and the subscription uses the params that it gave.
   def start_link(out, sub, req_id, session, opts, access),
     do: spawn_link(fn -> start(out, sub, req_id, session, opts, access) end)
 
@@ -41,7 +32,6 @@ defmodule Helyx.Transport.WebSocket.Subscription do
           {:ok, %{"sub" => sub, "replay" => Enum.map(events, &Wire.event/1)}}
         )
 
-        # The credits start at the seq of `after`.
         base = elem(opts[:after], 1)
         seq = if events == [], do: base, else: List.last(events).seq
         loop(Map.merge(state, %{ref: ref, seq: seq, acked: base}))
@@ -65,8 +55,7 @@ defmodule Helyx.Transport.WebSocket.Subscription do
       {:ack, seq} when seq > state.seq ->
         Outbound.close(state.out, 4400)
 
-      # Only an ack above the credit base goes to the session. The
-      # connection sends the next ack after this one.
+      # Only forward acks above the credit base to the session.
       {:ack, seq} ->
         if seq > state.acked, do: Helyx.Session.ack(state.session, seq)
         Outbound.acked(state.out)

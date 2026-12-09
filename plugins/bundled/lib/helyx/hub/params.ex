@@ -1,13 +1,7 @@
 defmodule Helyx.Hub.Params do
   @moduledoc false
-  # The params of the `hub.*` operations, checked in the caller at the entry
-  # of Hub before it reads any object that they name (`docs/features/hub.md`,
-  # decision 5, "The order of the checks"; Bounds). The bounds of Hub live
-  # here, and a module that reads one asks for it.
 
   @max_cwd_bytes 4_096
-  # The bound of the `model` of a stored record: the bound of a model ref
-  # (Bounds).
   @max_model_bytes 256
   @max_title_bytes 256
   @max_labels 16
@@ -16,24 +10,15 @@ defmodule Helyx.Hub.Params do
   @max_query_bytes 256
   @max_limit 256
   @default_limit 50
-  # The bound of a prompt of a schedule and of the template of a subscription.
   @max_text_bytes 16_384
   @max_ahead_s 31_622_400
   @max_hook_label_bytes 64
   @placeholder "{{payload}}"
   @every_s 300..2_678_400
-  # The bound of the `prompt` of a record (Store schema).
   @max_record_prompt_bytes 1_024
-  # The largest integer that SQLite binds.
+  # SQLite signed 64-bit integer bound.
   @max_cursor_time 2 ** 63 - 1
 
-  # One row for each operation. A param is `{key, field, type, presence}`:
-  # the key on the wire, the field that its checked value takes when that is
-  # not the key, its type with its bound (the types are those of `value/2`),
-  # and `:required`, `:optional` (an absent key stays out of the checked
-  # map), or `{:default, value}`. `answer` states the shape of `{:ok, value}`;
-  # `across` names the rule of the row that runs after every param passed, or
-  # nil.
   @ops %{
     "hub.records.get" => %{
       params: [{"session", :session, :id, :required}],
@@ -45,8 +30,6 @@ defmodule Helyx.Hub.Params do
       across: nil,
       answer: {:only, :session}
     },
-    # At least one field; `labels` replaces the set, with duplicates removed;
-    # `project: nil` clears the project.
     "hub.records.update" => %{
       params: [
         {"session", :session, :id, :required},
@@ -90,8 +73,6 @@ defmodule Helyx.Hub.Params do
       across: nil,
       answer: {:only, :project_id}
     },
-    # A schedule (decision 11): `at` from now to 366 days on, `every` absent
-    # or a period of 300 s to 31 days, and a prompt of UTF-8.
     "hub.schedules.create" => %{
       params: [
         {"session", :session, :id, :required},
@@ -112,9 +93,6 @@ defmodule Helyx.Hub.Params do
       across: nil,
       answer: {:only, :schedule}
     },
-    # An event subscription (decision 17): a template of 1 to 16,384 bytes of
-    # UTF-8 that holds `{{payload}}` exactly once, and an optional label of 0
-    # to 64 bytes with no control character.
     "hub.subscriptions.create" => %{
       params: [
         {"session", :session, :id, :required},
@@ -136,11 +114,9 @@ defmodule Helyx.Hub.Params do
     }
   }
 
-  # The operations that take params, in a guard.
   def ops, do: Map.keys(@ops)
 
   @doc false
-  # The bounds of a schedule, for the text of the `schedule` tool.
   def schedule_bounds,
     do: %{max_ahead_s: @max_ahead_s, every_s: @every_s, max_prompt_bytes: @max_text_bytes}
 
@@ -158,9 +134,6 @@ defmodule Helyx.Hub.Params do
   def max_model_bytes, do: @max_model_bytes
 
   @doc false
-  # The `cwd` and `model` of a record: a `cwd` of 1 to `max_cwd_bytes/0` of
-  # UTF-8, and a model of 1 to `max_model_bytes/0` bytes of text. A session
-  # whose header holds another value gets no row (hub.md, decision 8).
   def record_fields?(cwd, model) do
     is_binary(cwd) and byte_size(cwd) in 1..@max_cwd_bytes//1 and String.valid?(cwd) and
       text?(model, 1, @max_model_bytes)
@@ -172,6 +145,7 @@ defmodule Helyx.Hub.Params do
 
   def default_limit, do: @default_limit
 
+  # Defer `:text_too_large` until all other params and cross-field rules pass.
   defp run(row, params) do
     with :ok <- keys(params, row.params),
          {:ok, checked, large} <- values(params, row.params),
@@ -180,15 +154,12 @@ defmodule Helyx.Hub.Params do
     end
   end
 
-  # A key that no param of the row names is `:bad_params`.
   defp keys(params, specs) do
     named = Enum.map(specs, &elem(&1, 0))
 
     if Enum.all?(Map.keys(params), &(&1 in named)), do: :ok, else: :bad_params
   end
 
-  # Each param in the order of the row; `large` is set by a text over the
-  # bytes of its type, whose answer comes after every other param passed.
   defp values(params, specs) do
     Enum.reduce_while(specs, {:ok, %{}, nil}, fn {key, field, type, presence},
                                                  {:ok, acc, large} ->
@@ -228,8 +199,6 @@ defmodule Helyx.Hub.Params do
     end
   end
 
-  # The rule of a row that a param cannot state: it runs after every param
-  # passed, so a text over its bytes is `:text_too_large` only then.
   defp across(nil, _checked), do: :ok
   defp across(:one_change, checked) when map_size(checked) > 1, do: :ok
   defp across(:one_change, _checked), do: :bad_params
@@ -291,8 +260,6 @@ defmodule Helyx.Hub.Params do
 
   defp value(_type, _value), do: :bad_params
 
-  # `<updated_at>:<session id>`, a time that SQLite can bind (0 to 2^63 - 1),
-  # parsed and only compared.
   defp cursor(cursor) do
     case Regex.run(~r/\A(0|[1-9][0-9]{0,18}):([A-Za-z0-9_-]{12})\z/, cursor) do
       [_, time, id] -> bounded(String.to_integer(time), id)
@@ -303,7 +270,6 @@ defmodule Helyx.Hub.Params do
   defp bounded(at, id) when at <= @max_cursor_time, do: {:ok, {at, id}}
   defp bounded(_at, _id), do: :bad_params
 
-  # `at`: from now to 366 days on.
   defp at(at) do
     now = System.os_time(:second)
 
@@ -320,9 +286,7 @@ defmodule Helyx.Hub.Params do
 
   defp labels(_labels), do: :bad_params
 
-  # The first 1,024 bytes of a text, cut on a UTF-8 boundary, for the
-  # `prompt` of a record: the caller cuts it, so no Hub call carries more of
-  # a text (Store schema).
+  # Cut on a UTF-8 boundary in the caller so Hub calls never carry full prompts.
   def cut(text) do
     head = binary_part(text, 0, min(byte_size(text), @max_record_prompt_bytes))
     Enum.find([head | trims(head)], &String.valid?/1)
@@ -332,7 +296,6 @@ defmodule Helyx.Hub.Params do
     for n <- 1..3, byte_size(head) > n, do: binary_part(head, 0, byte_size(head) - n)
   end
 
-  # `min` to `max` bytes of UTF-8 with no control character (C0, DEL, C1).
   def text?(text, min, max) do
     is_binary(text) and byte_size(text) in min..max//1 and String.valid?(text) and
       not String.match?(text, ~r/[\x{0}-\x{1f}\x{7f}-\x{9f}]/u)

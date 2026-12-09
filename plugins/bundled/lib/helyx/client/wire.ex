@@ -1,27 +1,20 @@
 defmodule Helyx.Client.Wire do
   @moduledoc """
-  Shared WebSocket wire client for `helyx serve` over TCP and the handshake of
-  `docs/features/wire-protocol.md` (O1). Used by the TUI, print mode, `serve`,
-  `attach`, and `pair`.
+  Shared WebSocket wire client for `helyx serve` over TCP. Used by the TUI,
+  print mode, `serve`, `attach`, and `pair`.
 
   Mint upgrades the connection and encodes and decodes the WebSocket frames
   (`Mint.WebSocket`); the socket stays a raw `:gen_tcp` socket that the
-  connection process reads and the writer process writes (decision 15).
+  connection process reads and the writer process writes.
   """
 
   alias Helyx.Client.Wire.Reader
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
 
-  # Mint.WebSocket.recv/3 types the connection of its error as its opaque
-  # WebSocket type, and Reader.read/2 takes that opaque type, so Dialyzer
-  # drops both branches. They run: recv delegates to Mint.HTTP.recv/3 before
-  # new/5, and decode returns the same state it takes.
+  # Mint.WebSocket opaque types cause false-positive unmatched-branch warnings in these functions.
   @dialyzer {:nowarn_function, [reply: 5, recv_reply: 6, early: 2, next: 5]}
 
-  # The head of the upgrade reply, in all: Mint refuses a larger head and a
-  # longer status line or header. The old client capped each line at 8,192
-  # bytes and the lines at 64, which Mint does not.
   @max_head 64 * 8_192
 
   @typedoc """
@@ -31,18 +24,15 @@ defmodule Helyx.Client.Wire do
   """
   @type error :: {:refused, non_neg_integer()} | :broken | String.t()
 
-  # The longest id of a request: a count of the connection.
   @longest_id Integer.to_string(2 ** 64 - 1)
-  # A server string of at most these bytes fits any frame of the TUI that
-  # carries it, in its worst JSON form (each byte 6 bytes of JSON), with a
-  # `seq` of 1,024 characters and the rest of the frame.
+  # Worst-case 6x JSON escaping plus frame overhead and seq.
   @max_carried div(Frame.max_request() - 2_048, 6)
 
   @doc """
   Whether the frame of a request of `op` with `params` fits the request
   bound of the server (`Helyx.Transport.WebSocket.Frame.max_request/0`),
-  which closes the connection with `4413` over it. A request over it is
-  refused before the send (#860).
+  which closes the connection with `4413` over it. Requests exceeding the
+  bound are refused before sending.
   """
   @spec fits?(String.t(), map()) :: boolean()
   def fits?(op, params) do
@@ -53,7 +43,6 @@ defmodule Helyx.Client.Wire do
   @doc "Whether a frame of the wire client can carry the server string `s`, a sub id of an ack."
   defguard carries?(s) when byte_size(s) <= @max_carried
 
-  # Wire error codes that come from the transport or Hub rather than Core.
   @wire_errors ~w(timeout busy closed failed too_large forbidden too_many_records
                   too_many_projects unknown_project unknown_token too_many_schedules
                   unknown_schedule)a
@@ -106,8 +95,6 @@ defmodule Helyx.Client.Wire do
       protocols: [:http1],
       mode: :passive,
       hostname: host(ip),
-      # The conventional casing of the handshake headers, as the old client
-      # sent them.
       case_sensitive_headers: true,
       max_header_list_size: @max_head,
       transport_opts: [timeout: left(deadline), send_timeout: timeout]
@@ -148,9 +135,6 @@ defmodule Helyx.Client.Wire do
     end
   end
 
-  # The reply by its lines: the status, the headers, and any bytes of the
-  # frames that came after them. A status that is not `101` ends the read at
-  # once, as the old client did, not at the end of a body.
   defp reply(conn, ref, deadline, timeout, acc \\ {nil, [], []}) do
     case left(deadline) do
       0 -> {:error, conn, "no welcome from the server in #{timeout} ms"}
@@ -215,11 +199,6 @@ defmodule Helyx.Client.Wire do
     end
   end
 
-  # The challenge, the hello with the proof of the token, and the welcome.
-  # The frames that came with the `101` reply go first; anything after
-  # `welcome` came before a request, so a close ends the handshake, and a
-  # text or a broken frame is a contract break. A ping is skipped, as it was
-  # before the rewrite.
   defp handshake(socket, ws, early, token, deadline, timeout) do
     with {:ok, ws, queue} <- early(ws, early),
          {:ok, nonce, ws, queue} <- challenge(socket, ws, queue, deadline, timeout),
@@ -235,7 +214,6 @@ defmodule Helyx.Client.Wire do
   defp settle([{:close, code, _reason} | _rest]), do: {:error, close_text(code)}
   defp settle([_text_or_broken | _rest]), do: {:error, :broken}
 
-  # The frames that came with the `101` reply, decoded before the reads.
   defp early(ws, ""), do: {:ok, ws, []}
 
   defp early(ws, bytes) do
@@ -246,9 +224,6 @@ defmodule Helyx.Client.Wire do
     end
   end
 
-  # The next text of the server, decoded with the decode bounds of the wire
-  # (`Helyx.Transport.WebSocket.Frame`): a JSON map, or `:broken`. A ping
-  # between the frames is skipped, as it was before the rewrite.
   defp text(socket, ws, queue, deadline, timeout) do
     case next(socket, ws, queue, deadline, timeout) do
       {:ok, {:text, text}, ws, queue} ->
@@ -313,8 +288,6 @@ defmodule Helyx.Client.Wire do
     end
   end
 
-  # The proof is the HMAC-SHA256 of the nonce with the SHA-256 of the token
-  # as the key (wire-protocol.md, O1); the token stays in its closure.
   defp hello(nonce, token) do
     proof = :crypto.mac(:hmac, :sha256, :crypto.hash(:sha256, token.()), nonce)
     %{"type" => "hello", "protocol" => WebSocket.protocol(), "proof" => Base.encode64(proof)}
@@ -353,8 +326,7 @@ defmodule Helyx.Client.Wire do
     end
   end
 
-  # The deadline is checked before each read, so bytes that wait in the
-  # socket do not keep the handshake past it.
+  # Re-check remaining time before each read so buffered bytes cannot exceed the deadline.
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   defp host(ip) when tuple_size(ip) == 4, do: ip |> :inet.ntoa() |> to_string()

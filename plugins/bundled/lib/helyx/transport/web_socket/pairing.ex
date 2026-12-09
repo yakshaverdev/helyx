@@ -1,7 +1,7 @@
 defmodule Helyx.Transport.WebSocket.Pairing do
   @moduledoc """
   The pairing of a runner of the public listener, and the hands registrations
-  on it (`docs/features/remote-hands.md`, "Pairing and the public listener").
+  on it.
 
   This process owns the pending links, as a closure of the SHA-256 of their
   bootstrap tokens, the connection of each paired runner, and the lease of
@@ -21,29 +21,17 @@ defmodule Helyx.Transport.WebSocket.Pairing do
 
   alias Helyx.Hub
 
-  # A link waits 10 minutes for its one pairing, and at most 16 wait.
   @link_ms 600_000
   @max_links 16
-
-  # The prefix of a link and its version.
   @prefix "helyx-pair:1:"
-
-  # The kinds of peer that a link pairs.
   @kinds ["hands", "client"]
-
-  # The bytes of a base64 value of a 32-byte or a 64-byte part.
   @b64_32 44
   @b64_64 88
-  # The bytes of the context text of the signature.
   @context "helyx-handshake-v1"
-
-  # The bounds of a name and of the folder of a runner.
   @name_bytes 64
   @folder_bytes 4_096
 
-  # The margin that a caller of this process adds to the wait of its Hub
-  # call, so the caller gets the `4503` answer instead of its own timeout
-  # (`docs/features/remote-hands.md`, "A Hub that does not answer").
+  # Exceeds Hub call timeout so `4503` reaches the connection before our caller times out.
   @call_margin_ms 1_000
 
   @doc "How long a link is valid, in milliseconds."
@@ -81,10 +69,9 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   def name?(_name), do: false
 
   @doc """
-  The bytes that a peer signs for a paired `hello`
-  (`docs/features/remote-hands.md`, "The handshake of a paired peer"): the
-  context text, the nonce, the pin, the kind, and the name, each preceded by
-  its length as a 32-bit big-endian integer.
+  The bytes that a peer signs for a paired `hello`: the context text, the
+  nonce, the pin, the kind, and the name, each preceded by its length as a
+  32-bit big-endian integer.
   """
   @spec signature_text(String.t(), String.t(), String.t(), binary()) :: binary()
   def signature_text(pin, kind, name, nonce),
@@ -249,9 +236,7 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   end
 
   def handle_call({:revoke, kind, name}, _from, state) do
-    # The row may be gone already; the connection is the part that still
-    # closes, so a second revoke is not an error (`docs/features/
-    # remote-hands.md`, "Revoke").
+    # Treat missing row as `:ok` so revoking idempotently still closes any active connection.
     case hub(fn -> Hub.revoke_peer(state.hub, kind, name) end) do
       :ok -> {:reply, :ok, close(state, {kind, name})}
       {:error, :not_found} -> {:reply, :ok, close(state, {kind, name})}
@@ -307,23 +292,15 @@ defmodule Helyx.Transport.WebSocket.Pairing do
     {:noreply, %{state | connections: connections}}
   end
 
-  # The two handshakes: a pairing with a link, or the key of a paired peer.
-  # The validator holds the shape; these clauses read it.
   defp handshake(state, nonce, %{"pair" => pair} = hello, connection, caller),
     do: pair(state, nonce, hello["role"], peer_name(hello), pair, connection, caller)
 
   defp handshake(state, nonce, %{"signature" => signature} = hello, connection, _caller),
     do: paired(state, nonce, hello["role"], peer_name(hello), signature, connection)
 
-  # The name of the peer, in the field of its role.
   defp peer_name(%{"role" => "hands", "runner" => name}), do: name
   defp peer_name(%{"role" => "client", "client" => name}), do: name
 
-  # The pairing of a link: the proof, the signature, the peer row, and the
-  # consumed link. A wrong proof or signature, an expired link, another
-  # kind or name, and a full store close with 4401, and the link stays. The
-  # Hub errors that pass close with 4503, as the authority of the loopback
-  # listener does.
   defp pair(state, nonce, kind, name, pair, connection, caller) do
     with {:ok, proof} <- decode(pair["proof"]),
          {:ok, public_key} <- decode(pair["public_key"]),
@@ -349,9 +326,6 @@ defmodule Helyx.Transport.WebSocket.Pairing do
     end
   end
 
-  # The handshake of a paired peer: the signature of the shared bytes with
-  # the key of its row. No row, or a wrong signature, closes with 4401; a
-  # Hub that does not answer closes with 4503.
   defp paired(state, nonce, kind, name, signature, connection) do
     with {:ok, signature} <- decode(signature),
          true <- byte_size(signature) == 64,
@@ -374,8 +348,6 @@ defmodule Helyx.Transport.WebSocket.Pairing do
     )
   end
 
-  # The one pending link whose key makes the proof. The validated name and
-  # kind are not in the hello again; the link entry holds them.
   defp link_entry(state, nonce, proof) do
     Enum.find_value(prune(state.links, state), :error, fn entry ->
       if Plug.Crypto.secure_compare(proof_text(entry.key.(), nonce), Base.encode64(proof)),
@@ -403,8 +375,7 @@ defmodule Helyx.Transport.WebSocket.Pairing do
     end
   end
 
-  # One connection for each peer of a kind and name: a new one closes the
-  # old one.
+  # One connection per `{kind, name}`; a new connection replaces the old one.
   defp register(state, kind, name, connection) do
     key = {kind, name}
     state = close(state, key)
@@ -436,8 +407,6 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   defp ok({:ok, value}), do: {:ok, value}
   defp ok(:error), do: :error
 
-  # A Hub call that exits (a timeout, a Hub that is down) is a passing error,
-  # the same as `{:error, :timeout}`.
   defp hub(fun) do
     fun.()
   catch

@@ -1,12 +1,10 @@
 defmodule Helyx.TUI.Markdown do
   @moduledoc """
-  The Markdown of an assistant reply as screen rows (#487): headings, bullet
-  and numbered items, bold, italic, inline code, fenced code, and links as
+  The Markdown of an assistant reply as screen rows: headings, bullet and
+  numbered items, bold, italic, inline code, fenced code, and links as
   their text and address. A row is a list of `{text, tags}` whose text is
-  the text of a row of `Helyx.TUI.Wrap.line_slices/2`, so the width rule holds. The
-  tag `:sign` marks the prefix of an item or a code line. Pure.
-  The rules are in
-  `docs/features/coding-agent.md`, "TUI".
+  the text of a row of `Helyx.TUI.Wrap.line_slices/2`, so the width rule
+  holds. The tag `:sign` marks the prefix of an item or a code line. Pure.
   """
 
   alias Helyx.TUI.Wrap
@@ -19,9 +17,7 @@ defmodule Helyx.TUI.Markdown do
   @heading ~r/^ {0,3}\#{1,6}(?: +(.*))?$/
   @item ~r/^( *)([-*+]|\d{1,9}[.)]) +(.*)$/
   @code_split ~r/`+/
-  # A backslash escape comes first, so an escaped sign is never a delimiter.
-  # No class of the link takes a bracket, so a scan for a link stops at the
-  # next bracket and the split stays linear.
+  # Escape comes first so escaped delimiters don't split; excluding brackets inside links keeps scanning linear.
   @inline_split ~r/\\[[:punct:]]|\[[^\[\]]*\]\([^()\[\] ]*\)|\*+|_+/
   @link ~r/^\[(.*)\]\((.*)\)$/
   @signs ["*", "_", "`", "[", "\\"]
@@ -42,7 +38,6 @@ defmodule Helyx.TUI.Markdown do
     |> Enum.map(&whole/1)
   end
 
-  # A fence with no closing line is plain text from its line to the end.
   defp blocks([], acc), do: Enum.reverse(acc)
 
   defp blocks([line | rest], acc) do
@@ -68,8 +63,7 @@ defmodule Helyx.TUI.Markdown do
     end
   end
 
-  # Most lines start with a letter: the first sign after the indent decides
-  # whether a block rule can match, so such a line runs no block regex.
+  # Pre-check leading punctuation so plain prose skips block regexes.
   defp sign?(line, signs) do
     case String.trim_leading(line, " ") do
       <<sign, _rest::binary>> -> sign in signs
@@ -95,10 +89,6 @@ defmodule Helyx.TUI.Markdown do
     end
   end
 
-  # A prefix starts the first row and its width in spaces starts the rows
-  # after it. A row with a glyph wider than the rest of the width gets no
-  # prefix, so that it stays within the width when the glyph does. A prefix
-  # as wide as the width wraps as text.
   defp layout(segments, "", width) do
     plain = Enum.map_join(segments, &elem(&1, 0))
     align(segments, Wrap.line_slices(plain, width))
@@ -121,8 +111,7 @@ defmodule Helyx.TUI.Markdown do
     end
   end
 
-  # The whole row counts: a mark at the start of the row joins the last
-  # space of the prefix into one grapheme.
+  # Measure prefix + row together since a leading combining mark merges with the trailing space.
   defp start(row, start, width) do
     shown = start <> Enum.map_join(row, &elem(&1, 0))
 
@@ -131,7 +120,6 @@ defmodule Helyx.TUI.Markdown do
       else: row
   end
 
-  # A row is the bytes of the line at its start: a dropped space keeps its owner.
   defp align(segments, rows) do
     rows
     |> Enum.map_reduce({segments, 0}, fn {start, row}, {segments, at} ->
@@ -142,7 +130,6 @@ defmodule Helyx.TUI.Markdown do
     |> elem(0)
   end
 
-  # The first `n` bytes of the segments, which can end inside a grapheme.
   defp take(segments, 0, []), do: {[{"", []}], segments}
   defp take(segments, 0, acc), do: {Enum.reverse(acc), segments}
   defp take([{"", _tags} | segments], n, acc), do: take(segments, n, acc)
@@ -155,10 +142,7 @@ defmodule Helyx.TUI.Markdown do
     {Enum.reverse(acc, [{shown, tags}]), [{text, tags} | segments]}
   end
 
-  # Code spans first, then escapes, links and emphasis signs, which pair as
-  # a stack, so a line costs time linear in its length.
   defp inline(text, base) do
-    # Fast path: a line with no sign is one segment.
     case :binary.match(text, @signs) do
       :nomatch -> [{text, base}]
       _sign -> parse(text, base)
@@ -175,11 +159,7 @@ defmodule Helyx.TUI.Markdown do
     |> merge()
   end
 
-  # A run of backticks opens a code span when a later run has its size. The
-  # pass from the end marks those runs, so no run scans the line ahead. A
-  # backslash before a run escapes it outside a code span, not inside one.
-  # Even parts are text and odd parts are runs, so a text part comes before
-  # each run.
+  # Pre-mark matching closing backtick runs from the right so code span matching stays O(n).
   defp code_spans(text) do
     {parts, _sizes} =
       @code_split
@@ -242,9 +222,6 @@ defmodule Helyx.TUI.Markdown do
     end)
   end
 
-  # A sign opens when no space follows it and closes when no space comes
-  # before it; `_` also not inside a word. Three signs are both styles, in
-  # the order that nests; more stay text.
   defp flank([]), do: []
 
   defp flank(tokens) do
@@ -271,7 +248,6 @@ defmodule Helyx.TUI.Markdown do
     end
   end
 
-  # `_` opens or closes only at a word edge.
   defp flanks("*", before, next), do: {next != :space, before != :space}
 
   defp flanks("_", before, next),
@@ -287,8 +263,6 @@ defmodule Helyx.TUI.Markdown do
   defp char_kind(<<byte>>) when byte < 0x80, do: :punct
   defp char_kind(char), do: if(String.match?(char, @word), do: :word, else: :punct)
 
-  # A closer pairs with the nearest opener of its kind on the stack; the
-  # openers above it stay text. Each opener goes on and off the stack once.
   defp pair(tokens) do
     {roles, _stack, _open} =
       tokens |> Enum.with_index() |> Enum.reduce({%{}, [], %{}}, &pair_step/2)
@@ -358,10 +332,7 @@ defmodule Helyx.TUI.Markdown do
   defp merge([segment | rest]), do: [segment | merge(rest)]
   defp merge([]), do: []
 
-  # A segment boundary inside a grapheme moves to the end of the grapheme,
-  # so each grapheme has one style. It runs on the finished row, prefix
-  # included. One pass: `owed` is the bytes that the piece before took from
-  # this segment, and the rest of the row always starts at a grapheme.
+  # Snap segment boundaries to grapheme ends so each grapheme gets a single style.
   defp whole([_segment] = row), do: row
 
   defp whole(row), do: cut(row, Enum.map_join(row, &elem(&1, 0)), 0, [])
@@ -380,8 +351,7 @@ defmodule Helyx.TUI.Markdown do
     end
   end
 
-  # The first grapheme end at or after `need` bytes. Fast path: two ASCII
-  # bytes are two graphemes (CR LF cannot occur after `Wrap.sanitize/1`).
+  # Fast path: adjacent ASCII bytes are distinct graphemes (CR LF stripped by sanitize).
   defp grapheme_end(line, need) do
     case line do
       <<_::binary-size(need - 1), last, next, _::binary>> when last < 0x80 and next < 0x80 -> need

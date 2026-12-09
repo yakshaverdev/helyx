@@ -1,17 +1,11 @@
 defmodule Helyx.Transport.WebSocket.Frame do
   @moduledoc false
-  # The JSON codec of the wire frames and their parts
-  # (`docs/features/wire-protocol.md`, "Parts").
 
   alias Helyx.Transport.WebSocket.Bounds
 
   @max_frame Bounds.get("frame_bytes")
   @max_piece Bounds.get("part_bytes")
   @max_digits Bounds.get("integer_chars")
-  # The bytes of a frame joined from parts and its values, by the direction
-  # of the frame: an inbound frame of a client, and an outbound frame of the
-  # server, which a client reads (`docs/features/wire-protocol.md`, "Bounds";
-  # the derivation in `docs/features/tui-attach.md`, decision 13).
   @bounds %{
     inbound: {Bounds.get("request_bytes"), Bounds.get("request_values")},
     outbound: {Bounds.get("server_frame_bytes"), Bounds.get("server_frame_values")}
@@ -23,8 +17,6 @@ defmodule Helyx.Transport.WebSocket.Frame do
   @spec max_request() :: pos_integer()
   def max_request, do: elem(@bounds.inbound, 0)
 
-  # A frame as the WebSocket texts that carry it, as iodata: one text, or
-  # its parts.
   def encode(frame) do
     json = JSON.encode_to_iodata!(frame)
 
@@ -40,16 +32,10 @@ defmodule Helyx.Transport.WebSocket.Frame do
     [part(n, false, piece) | parts(rest, n + 1)]
   end
 
-  # Base64 needs no JSON escape, so the part goes as iodata with no encode
-  # of its data.
+  # Base64 needs no JSON escaping, so emit iodata directly.
   defp part(n, last, piece),
     do: [~s({"type":"part","n":#{n},"last":#{last},"data":"), Base.encode64(piece), ~s("})]
 
-  # One text of `direction` with the parts joined so far: nil, or the next
-  # `n` and the joined bytes, one binary, so an empty part keeps nothing.
-  # Gives `{:frame, map}`, `{:joined, map}` from parts, `{:more, parts}`, or
-  # `{:close, code}`. `json/2` refuses a text that is not UTF-8, or that is
-  # over the decode bounds.
   def decode(text, parts, direction \\ :inbound) do
     {_max_joined, max_values} = bounds = Map.fetch!(@bounds, direction)
 
@@ -87,12 +73,7 @@ defmodule Helyx.Transport.WebSocket.Frame do
     end
   end
 
-  # `JSON.decode/1` with each string a copy: a decoded string of more than
-  # 64 bytes is otherwise a part of the frame text, up to the joined bound, and keeps
-  # it alive in each process that the string reaches. The decode stops at
-  # the first value over `max_values` or the first integer over
-  # `@max_digits`: the decode bounds of the memory and the work of one
-  # decode (`docs/features/wire-protocol.md`, "Bounds").
+  # Copy strings so sub-binaries do not pin large frame buffers in other processes.
   defp json(text, max_values) do
     decoders = [
       string: &:binary.copy/1,
@@ -116,11 +97,7 @@ defmodule Helyx.Transport.WebSocket.Frame do
   defp integer(digits) when byte_size(digits) <= @max_digits, do: String.to_integer(digits)
   defp integer(_digits), do: throw(:over)
 
-  # The accumulator is `{left, items}` in an array and `{left, pairs,
-  # :object}` in an object: the values and keys that the whole text may
-  # still decode, and the items of the open array or object. An array or an
-  # object counts at its start, with its key, so a nesting counts before its
-  # end.
+  # Charge container openings up front so deeply nested inputs fail before closing.
   defp array_start(parent), do: {opened(parent), []}
   defp object_start(parent), do: {opened(parent), [], :object}
 
@@ -140,7 +117,7 @@ defmodule Helyx.Transport.WebSocket.Frame do
 
   defp array({left, items}, parent), do: {:lists.reverse(items), put_elem(parent, 0, left)}
 
-  # The first of two equal keys wins, as in `JSON.decode/1`.
+  # Preserve first-key-wins semantics of `JSON.decode/1`.
   defp object({left, pairs, :object}, parent),
     do: {:maps.from_list(pairs), put_elem(parent, 0, left)}
 

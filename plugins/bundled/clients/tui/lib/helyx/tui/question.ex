@@ -1,9 +1,5 @@
 defmodule Helyx.TUI.Question do
   @moduledoc false
-  # The picker of a `form` UI block in the place of the composer
-  # (docs/features/question-tool.md, "The TUI picker";
-  # docs/features/ui-blocks.md), and the handoff of an `approval` to
-  # `Helyx.TUI.Approval` (docs/features/approval-gate.md).
 
   alias ExRatatui.Event.{Key, Paste}
   alias ExRatatui.Style
@@ -12,17 +8,11 @@ defmodule Helyx.TUI.Question do
   alias Helyx.TUI.{Approval, Composer, Link, SessionList, ViewModel, Wrap}
   require Link
 
-  # A longer text cannot pass the answer bound of Core, so the line keeps
-  # no more.
   @max_answer_bytes Helyx.Session.max_answer_bytes()
 
   @dim %Style{modifiers: [:dim]}
   @cursor %Style{modifiers: [:reversed]}
 
-  # `at` is the index of the shown question; `cursor` is an option index,
-  # or the option count for the "Other" line; `marks` are the marked labels
-  # of a multi-select question; `answers` are those of the questions before
-  # `at`, in order; `sent?` is true once the answer went.
   @enforce_keys [:ask_id, :questions]
   defstruct [
     :ask_id,
@@ -48,26 +38,16 @@ defmodule Helyx.TUI.Question do
 
   @too_large "not sent: the answers are over #{div(@max_answer_bytes, 1024)} KiB"
 
-  # A key or a paste while the picker shows. `Helyx.TUI` gives Ctrl+C,
-  # PgUp, PgDn, Ctrl+O, Escape, and the open `/resume` list their usual
-  # rule first.
   defguard handles?(question, event)
            when question != nil and (is_struct(event, Key) or is_struct(event, Paste))
 
-  # The picker of the oldest ask in the view model that `picker?/1` accepts:
-  # the one that shows keeps its progress, and none shows when no such ask
-  # is open.
   @spec sync(map()) :: map()
   def sync(%{vm: %ViewModel{asks: asks}, question: question} = state) do
     ask = Enum.find(asks, &picker?/1)
     %{state | question: picker(question, ask)}
   end
 
-  # Whether the picker shows the ask: by the kind of its request, and by the
-  # tool name for a request with no kind (ADR 0011 §4), when the TUI can
-  # read its fields. Any tool can send a form, so the fields are checked
-  # here against the `form` entry of `docs/features/ui-blocks.md`, its
-  # bounds too: the picker renders them. A form that fails shows its text.
+  # Validate form fields and bounds here since any tool can emit a `form` block.
   @spec picker?(Helyx.Session.Snapshot.ask()) :: boolean()
   def picker?(%{request: %{"kind" => "form"} = request}), do: form?(request)
   def picker?(%{request: %{"kind" => "approval"} = request}), do: Approval.readable?(request)
@@ -100,7 +80,6 @@ defmodule Helyx.TUI.Question do
   defp picker(%{ask_id: id} = question, %{ask_id: id}), do: question
   defp picker(_question, %{request: %{"kind" => "approval"}} = ask), do: Approval.new(ask)
 
-  # The question text gets its clean pass once, not in each frame.
   defp picker(_question, %{ask_id: id, request: %{"questions" => questions}}) do
     questions =
       Enum.map(questions, &Map.update!(&1, "question", fn t -> SessionList.one_line(t) end))
@@ -108,8 +87,6 @@ defmodule Helyx.TUI.Question do
     %__MODULE__{ask_id: id, questions: questions}
   end
 
-  # The answer of `Helyx.TUI.handle_event/2` to an event that `handles?/2`
-  # accepts. After the answer went, the picker takes no other input.
   @spec handle(struct(), map()) :: {:noreply, map()}
   def handle(event, %{question: %Approval{}} = state), do: Approval.handle(event, state)
   def handle(_event, %{question: %__MODULE__{sent?: true}} = state), do: {:noreply, state}
@@ -117,8 +94,6 @@ defmodule Helyx.TUI.Question do
   def handle(%Key{kind: kind} = key, state) when kind in ["press", "repeat"],
     do: {:noreply, key(state, key)}
 
-  # A paste goes to the "Other" line as one line, cleaned as the search
-  # line cleans it.
   def handle(%Paste{content: content}, state) do
     text =
       content
@@ -130,7 +105,6 @@ defmodule Helyx.TUI.Question do
 
   def handle(_event, state), do: {:noreply, state}
 
-  # A key with Ctrl or Alt does nothing.
   defp key(state, %Key{modifiers: modifiers}) when modifiers not in [[], ["shift"]], do: state
 
   defp key(%{question: q} = state, %Key{code: "up"}),
@@ -149,8 +123,6 @@ defmodule Helyx.TUI.Question do
     end
   end
 
-  # Space marks an option of a multi-select question; on the "Other" line
-  # it is a space.
   defp key(%{question: q} = state, %Key{code: " "}) do
     case Enum.at(options(q), q.cursor) do
       nil -> other(state, q.other <> " ")
@@ -158,8 +130,6 @@ defmodule Helyx.TUI.Question do
     end
   end
 
-  # A typed character goes to the "Other" line, which takes the cursor. The
-  # control rule is the one of the composer.
   defp key(state, %Key{code: code}) do
     if String.length(code) == 1 and Wrap.drop_controls(code) == code,
       do: other(state, state.question.other <> code),
@@ -176,9 +146,6 @@ defmodule Helyx.TUI.Question do
     if multi?(q), do: %{state | question: %{q | marks: marks}}, else: state
   end
 
-  # The answer of the shown question at Enter, or nil when it has none: an
-  # empty "Other" line. On a multi-select option, Enter takes the marks, or
-  # the option under the cursor when none is marked.
   defp answer(%__MODULE__{} = q) do
     options = options(q)
     labels = for %{"label" => label} <- options, do: label
@@ -199,11 +166,7 @@ defmodule Helyx.TUI.Question do
     end
   end
 
-  # The next question, or the send after the last one. An answer goes on
-  # only while the answers so far and the longest option of each question
-  # after it fit the bound of Core, so each later question can still be
-  # answered; else the question stays, and the footer says why. A rejected
-  # send keeps the last question too.
+  # Ensure accumulated answers plus worst-case remaining options fit Core's answer byte bound.
   defp next(%{question: q} = state, answer) do
     answers = q.answers ++ [answer]
 
@@ -220,7 +183,6 @@ defmodule Helyx.TUI.Question do
     end
   end
 
-  # Each later answer adds its JSON and a comma.
   defp fits?(questions, answers) do
     later = for question <- Enum.drop(questions, length(answers)), do: longest(question) + 1
     {:ok, size} = Helyx.Message.encoded_size(%{"answers" => answers})
@@ -244,9 +206,6 @@ defmodule Helyx.TUI.Question do
     end
   end
 
-  # The footer text of a rejected answer, of this picker and of
-  # `Helyx.TUI.Approval`. The labels and the terminal give valid UTF-8, so
-  # only the size fails.
   @spec reject(term()) :: String.t()
   def reject(:invalid_answer), do: @too_large
 
@@ -259,9 +218,6 @@ defmodule Helyx.TUI.Question do
   defp options(q), do: question(q)["options"]
   defp multi?(q), do: question(q)["multi_select"] == true
 
-  # The rows of the picker with its two borders, in `room` rows by the rule
-  # of the composer: the question text at `width`, the options, and the
-  # "Other" line.
   @spec rows(t() | Approval.t(), integer(), integer()) :: pos_integer()
   def rows(%Approval{} = a, width, room), do: Approval.rows(a, width, room)
 
@@ -271,11 +227,6 @@ defmodule Helyx.TUI.Question do
   defp text_rows(q, width),
     do: Wrap.rows(question(q)["question"], max(width - 2, 1))
 
-  # The picker in `area`. The header and the place in the questions are the
-  # title on the border. The question rows are cut first, so the options
-  # and the "Other" line show in the room; a row does not wrap, so a long
-  # option is cut at the edge. The texts come from the model, so each gets
-  # the clean pass.
   @spec widgets(t() | Approval.t(), ExRatatui.Layout.Rect.t()) ::
           [{Paragraph.t(), ExRatatui.Layout.Rect.t()}]
   def widgets(%Approval{} = a, area), do: Approval.widgets(a, area)
@@ -310,9 +261,7 @@ defmodule Helyx.TUI.Question do
     }
   end
 
-  # The end of the text that fits the row, so the typed end shows. Only the
-  # last 4 bytes for each column are read: a row of text with no zero-width
-  # marks.
+  # Bound tail scan to 4 bytes/column so long inputs stay O(width).
   defp other_line(q, width) do
     pointer = if q.cursor == length(options(q)), do: "› ", else: "  "
     columns = max(width - 12, 1)

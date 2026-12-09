@@ -1,9 +1,5 @@
 defmodule Helyx.TUI.Command do
   @moduledoc false
-  # The slash commands of the composer, in `@commands`
-  # (docs/features/coding-agent.md, "TUI",
-  # docs/features/harness-compaction.md, and
-  # docs/features/tui-session-switch.md).
 
   alias Helyx.TUI.Link
   require Link
@@ -11,8 +7,6 @@ defmodule Helyx.TUI.Command do
   @type name :: :model | :compact | :new | :resume | :help
   @type t :: {name(), String.t()} | {:usage, name()}
 
-  # Each command and its usage: the one list of names that `parse/1`
-  # matches and `/help` shows.
   @commands [
     model: "/model provider/model",
     compact: "/compact [instructions]",
@@ -21,16 +15,9 @@ defmodule Helyx.TUI.Command do
     help: "/help"
   ]
   @names Enum.map_join(@commands, "|", fn {name, _usage} -> name end)
-  # A command whose usage is its name alone takes no argument.
   @bare for {name, usage} <- @commands, usage == "/#{name}", do: name
 
-  # The rule is on bytes, not on looks. A paste keeps tabs and new lines, so
-  # `/model<tab>a/b` has a separator. A command name with no separator
-  # after it, as in `/models`, is a message as typed: the client does not
-  # know the skills of the server, so the word can be a skill command
-  # (docs/features/skills.md). The ref goes to `Helyx.ModelRef` unsplit,
-  # which owns its bounds. The text holds only valid UTF-8 (a Rust
-  # `String`); the `u` flag raises on anything else.
+  # Require a separator after the command name so unknown words like `/models` pass through (e.g. to skills).
   @spec parse(String.t()) :: t() | {:message, String.t()}
   def parse(text) do
     case Regex.run(~r/\A\s*\/(#{@names})([\s\p{C}]*)/u, text, return: :index) do
@@ -60,8 +47,6 @@ defmodule Helyx.TUI.Command do
 
   defp usage(name), do: Keyword.fetch!(@commands, name)
 
-  # The text of `/help`: the usage of each command, then the keys of
-  # `Helyx.TUI`, one line each.
   @spec help([{String.t(), String.t()}]) :: String.t()
   def help(keys) do
     commands = Enum.map_join(@commands, ", ", fn {_name, usage} -> usage end)
@@ -72,11 +57,9 @@ defmodule Helyx.TUI.Command do
     )
   end
 
-  # A notice shows at most the provider id, which the ref bounds cap.
   defp error({:unknown_provider, id}), do: "unknown provider: #{id}"
   defp error({:invalid_model_ref, _ref}), do: "invalid model ref: use provider/model"
   defp error(:turn_running), do: "not sent: a compaction already runs"
-  # The bound is `Session.max_text_bytes/0`.
   defp error(:text_too_large), do: "not sent: over 4 MiB"
   defp error(:session_not_found), do: "the session ended"
   defp error(reason) when Link.wire_error?(reason), do: Link.error_text(reason)

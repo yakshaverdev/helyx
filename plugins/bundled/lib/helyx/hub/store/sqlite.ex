@@ -1,12 +1,5 @@
 defmodule Helyx.Hub.Store.SQLite do
   @moduledoc false
-  # The SQLite store of `Helyx.Hub` (`docs/features/hub.md`, decision 9 and
-  # "Store schema"), backed by `exqlite` in standard WAL mode (`journal_mode = WAL`,
-  # `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`).
-  #
-  # File stores require a regular file (or missing path) and set mode `0o600` on
-  # the DB file and any existing WAL/SHM/journal sidecars. With `path: nil` the
-  # store is an in-memory database that ends with its connection.
 
   import Helyx.Hub.Store.SQLite.Query
 
@@ -112,8 +105,6 @@ defmodule Helyx.Hub.Store.SQLite do
     end
   end
 
-  # The version of the file: a new file, and a file that `schema/1` moves to
-  # the current version. A file of another version is refused (decision 9).
   defp version(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [0]} -> empty(db)
@@ -123,10 +114,7 @@ defmodule Helyx.Hub.Store.SQLite do
     end
   end
 
-  # SQLite cannot add a table check, so the pair rule of `parent_id` and
-  # `parent_kind` holds in the store code here and in the schema of a new
-  # file; every write sets both. A file of version 2 holds no peers table, so
-  # the upgrade adds it too, in one step.
+  # SQLite cannot add table-level CHECK constraints via ALTER TABLE; pair invariant is enforced in code.
   defp upgrade_2(db) do
     with :ok <- exec(db, "ALTER TABLE records ADD COLUMN parent_id TEXT"),
          :ok <-
@@ -139,14 +127,11 @@ defmodule Helyx.Hub.Store.SQLite do
          do: set_version(db)
   end
 
-  # A file of version 3 holds no peers table; the upgrade adds it and moves
-  # the version, in one step.
   defp upgrade_3(db) do
     with :ok <- exec(db, Schema.peers_sql()), do: set_version(db)
   end
 
-  # A file of version 0 is new only when it holds no schema: a database of
-  # another program is refused before the store changes it.
+  # Refuse version-0 databases that already contain another application's schema.
   defp empty(db) do
     case one(db, "SELECT count(*) FROM sqlite_schema", []) do
       {:ok, [0]} -> :ok
@@ -224,8 +209,6 @@ defmodule Helyx.Hub.Store.SQLite do
     end
   end
 
-  # The listing of a user's tokens leaves the key in the store: no listing
-  # carries it (decision 2).
   def tokens(db, user_id) do
     sql = @tokens <> " WHERE user_id = ?1 ORDER BY created_at, rowid"
 
@@ -296,7 +279,6 @@ defmodule Helyx.Hub.Store.SQLite do
   defdelegate delete_subscription(db, owner, id, deadline), to: Subscriptions
   defdelegate subscription_sent(db, id, at, outcome, deadline), to: Subscriptions
 
-  # The peers of the public listener (protocol 14; both kinds, protocol 15).
   def peers(db) do
     with {:ok, rows} <- all(db, Tables.select_sql(:peers) <> " ORDER BY kind, name", []) do
       {:ok, Enum.map(rows, &Tables.row(:peers, &1))}
@@ -325,9 +307,6 @@ defmodule Helyx.Hub.Store.SQLite do
 
   defp insert_peer(_db, _peer, true, false), do: {:error, :too_many_peers}
 
-  # A pairing of a name that already has a row replaces its key: the new
-  # key wins, and the old connection closes (`docs/features/remote-hands.md`,
-  # "Make a link").
   defp insert_peer(db, peer, _full, _taken) do
     sql = """
     INSERT INTO peers (name, kind, public_key, created_at) VALUES (?1, ?2, ?3, ?4)

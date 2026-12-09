@@ -1,11 +1,5 @@
 defmodule Helyx.Transport.WebSocket.Ops do
   @moduledoc false
-  # The operations of the wire on the public session and server API
-  # (`docs/features/wire-protocol.md`, "Operations", "Deadlines"). One
-  # table holds the facts of each op; `check/3` checks its params, so a
-  # worker holds only the checked values; `run/1` runs the call in the
-  # worker of one request and returns `{:ok, result}` or
-  # `{:error, code, text}`.
 
   alias Helyx.Session
   alias Helyx.Transport.WebSocket.{Bounds, Outbound, Wire}
@@ -24,13 +18,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
               hub.schedules.list hub.schedules.create hub.schedules.delete
               hub.subscriptions.list hub.subscriptions.create hub.subscriptions.delete)
 
-  # The facts of one operation of the wire: `params` is a map from a key to
-  # `{required | optional, type}`, nil when the op checks its own params in
-  # its `check/3` clause; `deadline` overrides `Bounds.deadline/1`; `slot`
-  # says that the result takes the encoder slot of the connection; `result`,
-  # `release`, and `run` are the facts of an authority
-  # (`Helyx.Transport.WebSocket.Authorize`). Every `hub.*` op is the `run` of
-  # an authority.
   @ops Map.new(@hub_ops, &{&1, [run: true]})
        |> Map.merge(%{
          "sessions.live" => [params: nil, result: true],
@@ -88,13 +75,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
                   invalid_origin queue_full turn_running text_too_large instance_changed
                   unknown_message invalid_answer not_waiting)a
 
-  # The atoms of the params that reach a Core call as a keyword list
-  # (`subscribe_params/2`, `sessions.saved`, `start`). The table names them,
-  # so this module holds the atom of every key that `keyword/1` converts:
-  # `String.to_existing_atom/1` made the atom the business of whichever
-  # module the VM had loaded, and in the fresh VM of a print run the
-  # connection process died on `:answers` before the session server loaded
-  # one that holds it (2026-11-11). A key with no entry here is a bug.
+  # Explicit atom table so fresh VMs never crash on `String.to_existing_atom/1` before session modules load.
   @option_atoms %{
     "after" => :after,
     "answer" => :answer,
@@ -117,27 +98,18 @@ defmodule Helyx.Transport.WebSocket.Ops do
   @spec deadline(String.t()) :: pos_integer() | :infinity
   def deadline(op), do: Keyword.get(facts(op), :deadline, Bounds.deadline(op))
 
-  # An operation whose result can be large takes the encoder slot of the
-  # connection before it reads from Core.
   def slot?(op), do: fact(op, :slot)
 
-  # Under an authority, `sessions.saved` is the `run` of the authority: the
-  # scan of Core and one Hub call (docs/features/hub.md, decision 7).
   @saved_run_ms 10_000 + 5_000
   @spec deadline(String.t(), boolean()) :: pos_integer() | :infinity
   def deadline("sessions.saved", true), do: @saved_run_ms
   def deadline(op, _authority?), do: deadline(op)
 
-  # Whether the `result/5` of the authority answers the op, whether the op
-  # frees a reserved place with `release/4` when its Core call fails, and
-  # whether the authority runs the op in place of a Core call.
   def result?(op), do: fact(op, :result)
   def release?(op), do: fact(op, :release)
   def run?(op), do: fact(op, :run)
 
-  # Runs `body` in the worker of request `id` within `ms`. The deadline of
-  # a request with a large result starts at its slot. An open has no
-  # deadline here: the session bounds it (#834).
+  # Large-result ops acquire the encoder slot before starting the deadline timer.
   def within(conn, out, id, op, ms, body) do
     if slot?(op), do: Outbound.slot(out)
     timer = ms != :infinity && Process.send_after(conn, {:deadline, self(), id}, ms)
@@ -145,15 +117,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
     try do
       body.()
     after
-      # The timer ends with its worker, so the timers are at most the
-      # requests in flight.
       if timer, do: Process.cancel_timer(timer)
     end
   end
 
-  # The error of `code` for `op`, with the text that the op gives when Core
-  # answers it, so a refusal of the authority reads as the answer of a
-  # missing object.
   def error(op, code) do
     if Outbound.transport_code?(code) and (op == "subscribe" or code not in @core_codes),
       do: Outbound.error(code),
@@ -166,11 +133,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     :exit, {:timeout, _call} -> Outbound.error("timeout")
   end
 
-  # A text op to a session that a stop unloaded loads it before the deadline
-  # of the op, as a `resume` does: a load of a file has the bound of the
-  # session open (#834). The sender uses the same load when the session stops
-  # while the text is in flight (`Helyx.Send`). A missing file answers
-  # `session_not_found`, and any other error answers `failed`.
   @spec load(Helyx.Core.name(), String.t(), map()) ::
           :ok | {:error, String.t(), String.t()}
   def load(core, op, %{"session" => id}) when op in ~w(prompt steer follow_up) do
@@ -188,9 +150,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   def load(_core, _op, _params), do: :ok
 
-  # The Core resume of a text op that is not running, in the shape of the
-  # wire. It is the load of a transport with no authority, and the retry of a
-  # sender that met a stopped session.
   defp plain_load(core, op, %Session{id: id}) do
     case Helyx.Sessions.resume(core, id: id) do
       {:ok, session, _origin} -> {:ok, session}
@@ -199,8 +158,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  # The Core call of a request as a closure of its checked params, run by
-  # `run/1`, or `:bad_params` or `:unknown_op`.
   def check(core, "sessions.live", params) do
     with :ok <- keys(params, [], []) do
       {:ok, fn -> {:ok, %{"sessions" => Enum.map(Helyx.Sessions.list_live(core), &live/1)}} end}
@@ -219,10 +176,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
          do: {:ok, fn -> Session.compact(session, text) end}
   end
 
-  # An answer is an object. Core checks it here, before the worker, with a
-  # walk that stops past its bound, so no worker holds an answer over it
-  # (`Helyx.Session.check_answer/1`); a refused one gives the worker only
-  # its error.
+  # Validate answer bounds before spawning the worker so oversized answers are never retained.
   def check(core, "answer", params) do
     with :ok <- keys(params, ~w(session ask_id answer), []),
          {:ok, session} <- session(core, params),
@@ -235,8 +189,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  # Every other op reads its params from the table: the typed values then
-  # build its Core call.
   def check(core, op, params) do
     with {:ok, spec} <- params_spec(op),
          {:ok, values} <- typed(core, spec, params) do
@@ -244,8 +196,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  # A text op whose sender loads the session itself on a stop in flight, with
-  # the load of its transport (`Helyx.Send`, docs/features/idle-unload.md).
   def check(core, op, params, _load) when op in ~w(sessions.live resume compact answer),
     do: check(core, op, params)
 
@@ -256,14 +206,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  # The session and the options of a `subscribe`, or `:bad_params`.
   def subscribe_params(core, params) do
     with {:ok, spec} <- params_spec("subscribe"),
          {:ok, values} <- typed(core, spec, params) do
       opts = values |> Map.take(["tail", "answers"]) |> keyword()
       opts = if after_ = values["after"], do: Keyword.put(opts, :after, after_), else: opts
-      # A subscribe with no tail gets the default tail of the wire, not the
-      # full transcript of a client in the node.
+      # Default wire tail avoids sending the full transcript when omitted.
       {:ok, values["session"], Keyword.put_new(opts, :tail, @default_tail)}
     end
   end
@@ -298,8 +246,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp call(_core, "stop", values),
     do: fn -> stopped(Helyx.Sessions.stop(values["session"])) end
 
-  # A text op sends to the session, and loads it once with `load` when it met
-  # a stop in flight (`Helyx.Send`, docs/features/idle-unload.md).
   defp call(_core, op, values, load) when op in ~w(prompt steer follow_up) do
     fn ->
       session = values["session"]
@@ -316,7 +262,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, op, values, _load), do: call(core, op, values)
 
-  # The params of a common op, or `:unknown_op` for an op that has none.
   defp params_spec(op) do
     case Map.fetch(@ops, op) do
       {:ok, facts} ->
@@ -330,9 +275,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  # The checked values of `params` for `spec`, or `:bad_params`. Every key
-  # of `spec` that is required is present, no key outside `spec` is, and
-  # each value has its type.
   defp typed(core, spec, params) do
     if Enum.all?(spec, fn {key, {need, _}} -> need == :optional or Map.has_key?(params, key) end) and
          Enum.all?(Map.keys(params), &Map.has_key?(spec, &1)) do
@@ -373,8 +315,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp cast(_core, _type, _value), do: :bad_params
 
-  # The checked values as a keyword list for an option list. The values hold
-  # only the keys of the params of the op, and `@option_atoms` names each.
   defp keyword(values),
     do: Enum.map(values, fn {key, value} -> {Map.fetch!(@option_atoms, key), value} end)
 
@@ -392,7 +332,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp resume_opts(_params), do: :bad_params
 
-  # Every key of `required`, and no key outside `required` and `optional`.
   defp keys(params, required, optional) do
     if Enum.all?(required, &Map.has_key?(params, &1)) and
          Enum.all?(Map.keys(params), &(&1 in required or &1 in optional)),
@@ -448,7 +387,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     }
   end
 
-  # The session ended: the wire does not carry the stop report (#752).
   defp stopped({:error, {:not_released, _handles}}), do: :ok
   defp stopped(result), do: result
 
@@ -466,8 +404,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp result({:error, {code, text}}) when code in [:invalid_model_ref, :unknown_provider],
     do: {:error, Atom.to_string(code), text}
 
-  # The wire has no code for it: no wire start sets the limit
-  # (docs/features/output-limit.md).
   defp result({:error, {:max_output_tokens_unsupported, _id}}), do: Outbound.error("failed")
 
   defp result({:error, code}) when code in @core_errors,

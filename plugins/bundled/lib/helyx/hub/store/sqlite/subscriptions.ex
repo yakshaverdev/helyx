@@ -1,9 +1,5 @@
 defmodule Helyx.Hub.Store.SQLite.Subscriptions do
   @moduledoc false
-  # The event subscription queries of the SQLite store (`docs/features/hub.md`,
-  # decision 17, "Store schema"). A subscription belongs to its owner, but
-  # the webhook endpoint finds it by its id alone: the id is the secret path,
-  # and the signature of the payload is the check.
 
   import Helyx.Hub.Store.SQLite.Query
 
@@ -20,8 +16,6 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
 
   defp row(values), do: Tables.row(:subscriptions, values)
 
-  # The subscriptions of `owner`, of one session or all, oldest first, with
-  # whether each holds a pending delivery.
   def subscriptions(db, owner, session_id) do
     {where, args} =
       if session_id,
@@ -46,10 +40,6 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
     Map.put(row(values), :pending, pending == 1)
   end
 
-  # A new row, unless its session holds `per_session` rows or its owner
-  # `per_user`: the cap check and the insert are one step. The rows of the
-  # session are those of every user, as for schedules, so a session that
-  # changes owner keeps its cap.
   def put_subscription(db, subscription, per_session, per_user, deadline) do
     sql =
       "SELECT (SELECT count(*) FROM subscriptions WHERE session_id = ?1), " <>
@@ -75,10 +65,7 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
     do:
       delete(db, deadline, "DELETE FROM subscriptions WHERE id = ?1 AND owner = ?2", [id, owner])
 
-  # Only a final outcome moves the delivery state (`Wake.settle/5`); a
-  # put-back never calls this. Once `refused` is stored, no later outcome
-  # replaces it: the endpoint of the subscription stays gone until a delete
-  # (decision 17).
+  # Keep `refused` sticky so the webhook endpoint stays inactive until deleted.
   def subscription_sent(db, id, at, outcome, deadline) do
     transaction(db, deadline, fn ->
       run(
