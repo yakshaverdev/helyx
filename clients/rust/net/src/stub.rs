@@ -54,7 +54,10 @@ pub const LIVE: &str = r#"{"type":"res","id":"0","ok":true,"result":{"sessions":
 pub fn next_text<S: Read + Write>(ws: &mut WebSocket<S>) -> String {
     loop {
         match ws.read().unwrap() {
-            Message::Text(text) => return text.to_string(),
+            // Each welcome asks `providers.list`, which no test answers.
+            Message::Text(text) if !text.contains(r#""op":"providers.list""#) => {
+                return text.to_string();
+            }
             _ => continue,
         }
     }

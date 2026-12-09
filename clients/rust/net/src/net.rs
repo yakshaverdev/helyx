@@ -17,7 +17,7 @@ use crate::server::Server;
 use crate::socket::{Transport, WAITS, Waits, Watchdog};
 use crate::state::Store;
 use helyx_client_core::client::{Client, Follow, Hold, Next, Output, Refusal, UNAUTHORIZED, Wait};
-use helyx_client_core::frame::{LiveSession, Reply, SavedSession};
+use helyx_client_core::frame::{LiveSession, Provider, Reply, SavedSession, Worktree};
 use helyx_client_core::json::object;
 use helyx_client_core::link::Link;
 use helyx_client_core::operation::{MAX_LIMIT, Operation, Saved};
@@ -60,6 +60,9 @@ const NOT_SENT: &str = "not sent";
 const MAX_OUTCOMES: usize = 64;
 /// The git replies that wait for the host (`Shared::git`).
 const MAX_GIT_REPLIES: usize = 8;
+/// The worktrees that the host keeps (`Shared::worktrees`): an older one
+/// drops first.
+const MAX_WORKTREES: usize = 256;
 
 /// What the host asks.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +84,10 @@ pub enum Command {
     /// connection with no records feed does. With a feed the list comes from
     /// the feed, and this command sends nothing.
     Live,
+    /// The worktrees of the repository of this folder, with no request line:
+    /// the host asks them for the badges of its rows, and the reply fills
+    /// `Shared::worktrees`.
+    Worktrees(String),
     /// The host is active again: a socket that a suspend left dead is
     /// dropped, and the next connection starts on the path of a lost
     /// connection (`became_active`).
@@ -177,6 +184,12 @@ pub struct Shared {
     /// them into its Diff & Git drawer. An error comes as the outcome of the
     /// numbered send.
     pub git: Vec<Reply>,
+    /// The provider plugins of the server and their models, from the
+    /// `providers.list` that each welcome asks.
+    pub providers: Vec<Provider>,
+    /// The worktrees of the `worktrees.list` replies, one for each path, at
+    /// most `MAX_WORKTREES`.
+    pub worktrees: Vec<Worktree>,
     /// The host asked for the saved sessions on this run.
     saved_asked: bool,
     /// The page of saved sessions on its way: the id of its request, and
@@ -198,6 +211,8 @@ impl Shared {
             requests: vec![],
             outcomes: vec![],
             git: vec![],
+            providers: vec![],
+            worktrees: vec![],
             saved_asked: false,
             saved_page: None,
         }
@@ -297,6 +312,17 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Takes the worktrees of a `worktrees.list`: each replaces the one of
+    /// its path, within the bound.
+    fn keep_worktrees(&mut self, worktrees: Vec<Worktree>) {
+        for worktree in worktrees {
+            self.worktrees.retain(|old| old.path != worktree.path);
+            self.worktrees.push(worktree);
+        }
+        let over = self.worktrees.len().saturating_sub(MAX_WORKTREES);
+        self.worktrees.drain(..over);
     }
 
     /// Drops the oldest answered line past `MAX_LINES`; a pending one stays.
@@ -635,6 +661,12 @@ fn connection(
                         guard.saved_asked = true;
                         frames.extend(saved(&mut guard, None));
                     }
+                    // The providers and their models, with no line: the
+                    // host did not ask, and a refusal waits for the next
+                    // welcome.
+                    if let Ok((_, providers)) = guard.client.perform(Operation::providers_list()) {
+                        frames.extend(providers);
+                    }
                 }
                 Output::Refused(n) => {
                     drop(guard);
@@ -705,9 +737,11 @@ fn connection(
                         }
                         // A start or a resume: the host follows the session
                         // that the server made or attached.
-                        Ok(Reply::Session(session)) => {
+                        Ok(Reply::Session(session) | Reply::WorktreeSession { session, .. }) => {
                             frames.extend(follow(&mut guard, &session));
                         }
+                        Ok(Reply::Providers(providers)) => guard.providers = providers,
+                        Ok(Reply::Worktrees(worktrees)) => guard.keep_worktrees(worktrees),
                         Ok(
                             reply @ (Reply::GitDiff { .. }
                             | Reply::GitCommit(_)
@@ -877,6 +911,7 @@ fn apply(shared: &mut Shared, command: Command) -> Vec<String> {
         Command::Operation { send, operation } => perform(shared, send, operation),
         Command::Saved { after } => saved(shared, after),
         Command::Live => live(shared),
+        Command::Worktrees(cwd) => worktrees(shared, &cwd),
         // Both callers handle it: a connection ends, and a thread between
         // connections has no socket to drop.
         Command::BecameActive => vec![],
@@ -897,6 +932,14 @@ fn live(shared: &mut Shared) -> Vec<String> {
         None,
         requested,
     )
+}
+
+/// The `worktrees.list` of `cwd`, with no line: a refusal sends nothing, and
+/// the host asks again at the next activity of the folder.
+fn worktrees(shared: &mut Shared, cwd: &str) -> Vec<String> {
+    (Operation::worktrees_list(cwd).ok())
+        .and_then(|operation| shared.client.perform(operation).ok())
+        .map_or_else(Vec::new, |(_, frames)| frames)
 }
 
 /// The records subscription of the user, with no line of the host: the host

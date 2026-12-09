@@ -17,6 +17,7 @@
 
 use crate::ask::{Key as AskKey, Outcome, Panel};
 use crate::composer::{Composer, Send, SendId, SendOutcome, Text, clean_paste};
+use crate::shell::NewSession;
 use helyx_client_core::json::Json;
 use helyx_client_core::message::Ask;
 use helyx_client_core::operation::{Invalid, MAX_CWD_BYTES, MAX_MODEL_BYTES, Operation};
@@ -45,6 +46,8 @@ pub enum Focus {
     Cwd,
     /// The model ref of the followed session.
     Model,
+    /// A text option of a new session, by its id (`shell::SessionOption`).
+    Option(&'static str),
 }
 
 /// One key press, as the window gives it to the input. `text` is the
@@ -99,6 +102,8 @@ pub struct Input {
     pub cwd: Text,
     /// The model ref of the followed session: at most `MAX_MODEL_BYTES`.
     pub model: Text,
+    /// The options of a new session, such as its worktree.
+    pub options: NewSession,
     pub focus: Focus,
     /// The ask that takes the keys, the oldest open one that the window can
     /// read (`Panel::settle`).
@@ -127,6 +132,7 @@ impl Default for Input {
             composer: Composer::new(),
             cwd: Text::bounded(MAX_CWD_BYTES),
             model: Text::bounded(MAX_MODEL_BYTES),
+            options: NewSession::default(),
             focus: Focus::Composer,
             ask: None,
             notice: None,
@@ -339,6 +345,9 @@ impl Input {
             Focus::Model => {
                 self.model.insert(&one_line(&text));
             }
+            Focus::Option(id) => {
+                self.options.text(id).insert(&one_line(&text));
+            }
         }
     }
 
@@ -353,6 +362,7 @@ impl Input {
             Focus::Composer => self.composer.text.text().to_owned(),
             Focus::Cwd => self.cwd.text().to_owned(),
             Focus::Model => self.model.text().to_owned(),
+            Focus::Option(id) => self.options.get(id).to_owned(),
         }
     }
 
@@ -385,6 +395,7 @@ impl Input {
             Focus::Composer => self.composer_press(press, session, running),
             Focus::Cwd => self.cwd_press(press),
             Focus::Model => self.model_press(press, session),
+            Focus::Option(id) => self.option_press(id, press),
         }
     }
 
@@ -438,10 +449,7 @@ impl Input {
             return Intent::None;
         }
         match press.key {
-            "enter" => self.start().map_or(Intent::None, |operation| Intent::Send {
-                send: None,
-                operation,
-            }),
+            "enter" => self.start_intent(),
             // Escape leaves the field; the composer takes the keys again.
             "escape" => {
                 self.focus = Focus::Composer;
@@ -452,6 +460,32 @@ impl Input {
                 Intent::None
             }
         }
+    }
+
+    /// A key of a text option of a new session: Enter starts it, as in the
+    /// folder field.
+    fn option_press(&mut self, id: &'static str, press: Press<'_>) -> Intent {
+        if press.control || press.platform {
+            return Intent::None;
+        }
+        match press.key {
+            "enter" => self.start_intent(),
+            "escape" => {
+                self.focus = Focus::Composer;
+                Intent::None
+            }
+            _ => {
+                edit(self.options.text(id), press);
+                Intent::None
+            }
+        }
+    }
+
+    fn start_intent(&mut self) -> Intent {
+        self.start().map_or(Intent::None, |operation| Intent::Send {
+            send: None,
+            operation,
+        })
     }
 
     fn model_press(&mut self, press: Press<'_>, session: Option<&str>) -> Intent {
@@ -480,10 +514,28 @@ impl Input {
         }
     }
 
-    /// The `start` of the folder field, when it has a folder.
-    pub fn start(&self) -> Option<Operation> {
-        (!self.cwd.is_empty())
-            .then(|| Operation::start(self.cwd.text(), None).expect("a folder within its bound"))
+    /// The `start` of the folder field, when it has a folder: in a new
+    /// worktree when its toggle is on. The core checks the branch and the
+    /// base, so a mistake shows before a round trip.
+    pub fn start(&mut self) -> Option<Operation> {
+        if self.cwd.is_empty() {
+            return None;
+        }
+        let cwd = self.cwd.text();
+        let start = match self.options.worktree() {
+            Some(worktree) => Operation::start_worktree(cwd, None, worktree),
+            None => Operation::start(cwd, None),
+        };
+        match start {
+            Ok(operation) => {
+                self.notice = None;
+                Some(operation)
+            }
+            Err(invalid) => {
+                self.notice = Some(not_sent(invalid));
+                None
+            }
+        }
     }
 
     /// The `set_model` of the ref in the field. The core checks the ref, so a
@@ -646,7 +698,7 @@ mod tests {
     use crate::composer::SendOutcome;
     use helyx_client_core::json::decode;
     use helyx_client_core::message::Ask;
-    use helyx_client_core::operation::{MAX_CWD_BYTES, MAX_TEXT_BYTES, Operation};
+    use helyx_client_core::operation::{MAX_CWD_BYTES, MAX_TEXT_BYTES, NewWorktree, Operation};
 
     fn press<'a>(key: &'a str, text: Option<&'a str>) -> Press<'a> {
         Press {
@@ -1298,6 +1350,37 @@ mod tests {
             Intent::None
         );
         assert_eq!(input.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn a_worktree_option_starts_the_session_in_a_new_worktree() {
+        let mut input = Input::new();
+        input.cwd.set("/r");
+        input.options.toggle("worktree");
+        // An empty branch is not one: the line says why, and nothing goes.
+        assert_eq!(input.start(), None);
+        assert!(
+            input
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("not sent: the branch")
+        );
+        input.focus = Focus::Option("branch");
+        input.press(typed("one"), None, false);
+        let worktree = NewWorktree {
+            branch: "one".into(),
+            base: None,
+            start_from_origin: true,
+        };
+        assert_eq!(
+            input.press(enter(), None, false),
+            Intent::Send {
+                send: None,
+                operation: Operation::start_worktree("/r", None, worktree).unwrap(),
+            }
+        );
+        assert_eq!(input.notice, None);
     }
 
     #[test]
