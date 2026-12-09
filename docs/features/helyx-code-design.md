@@ -40,7 +40,7 @@ Supports **System** (follows macOS appearance), **Dark**, and **Light** themes.
 |---|---|---|---|
 | `text_primary` | `#ECEEF2` | `#111318` | Primary content, headings, active labels |
 | `text_secondary` | `#9CA3AF` | `#4B5563` | Branch pills, timestamps, secondary descriptions |
-| `text_muted` | `#6B7280` | `#6B7280` | Placeholders, shortcut hints, dim metadata |
+| `text_muted` | `#8B93A1` | `#5A6270` | Placeholders, shortcut hints, dim metadata (≥ 4.5:1) |
 | `accent` | `#5B8DEF` | `#2563EB` | Primary CTA, active selection indicator, unread dot |
 | `status_working` | `#60A5FA` | `#2563EB` | Active turn spinner / pulse |
 | `status_waiting` | `#F59E0B` | `#D97706` | Needs approval / user question |
@@ -57,6 +57,18 @@ Supports **System** (follows macOS appearance), **Dark**, and **Light** themes.
 - **Radii:** `6px` buttons/inputs/rows, `8px` cards/popovers, `12px` floating composer & modals, `999px` status dots & compact pills.
 
 ---
+
+## 2b. Canonical Dimensions, Responsive Rules & Key Precedence
+
+- **Canonical dimensions:** Titlebar `38px`, Sidebar `260px`, Transcript & Composer max width `720px`, Welcome max width `580px`, Right Drawer `400px`, Command Palette `540px`.
+- **Responsive rules:**
+  - Window width `< 1200px`: Right Drawer overlays the transcript (with subtle left shadow, no backdrop blur) instead of squeezing the transcript below readable width.
+  - Window width `< 900px`: Sidebar auto-collapses (toggleable via `Cmd+B`).
+- **Key precedence (resolving conflicts):**
+  - `Esc`: (1) close topmost overlay (Command Palette → Settings → Diff Filter) → (2) dismiss focused composer input → (3) interrupt running turn. Never silently denies an approval while closing a modal.
+  - `Cmd+Z`: when any text input is focused, editor undo; otherwise sidebar triage undo (`UndoStack`, 5s window).
+  - `Cmd+F`: when Diff Drawer is open and focused, focuses diff filter; otherwise focuses transcript find.
+- **GPUI 0.2.2 guardrails:** No backdrop blur; static status dots (use existing turn spinner for active turns); Markdown limited to headings, lists, inline code, and plain monospace fenced code blocks (syntax highlighting, QR canvas, and inline diff comments deferred to v2).
 
 ## 3. Window Chrome & Native macOS Menus
 
@@ -75,20 +87,20 @@ Supports **System** (follows macOS appearance), **Dark**, and **Light** themes.
 
 ## 4. Core Surfaces
 
-### A. First-Run Onboarding & Welcome View (Empty State)
-- Shown whenever no thread is selected (or on first launch).
-- **Zero-terminal startup:** `helyx --app code` (and the app launcher) automatically ensures `helyx serve` is running for `~/.helyx/sessions` before connecting — never asks the user to start a server in a terminal.
-- **Centered, calm layout (`max-width: 600px`):**
-  - Clean `Helyx Code` title + subtle one-line subtitle.
-  - **Quick Start bar:** Project folder picker (shows recent folders + native macOS folder picker) + Worktree toggle (`branch` / `base`) + centered Composer ready to type immediately.
-  - **Provider Readiness Strip:** Compact row showing auto-detected providers from `providers.list` (e.g., `Claude Code ●`, `Codex ●`, `OpenCode ●`, `Antigravity ○`, `OpenAI ○`) — clicking any unconfigured provider jumps straight to Settings → Providers.
+### A. First-Run Onboarding, Server Lifecycle & Welcome View
+- **Server lifecycle states:** Full-window calm state for `Starting Helyx server…`, `Server unavailable` (with Retry button + log file path), and `Protocol mismatch` (upgrade instructions). Never drop the user into an empty broken shell.
+- **Zero-terminal startup:** `helyx --app code` (and the app launcher) automatically ensures `helyx serve` is running for `~/.helyx/sessions` before connecting.
+- **0-Provider state:** If `providers.list` reports zero available providers, replace the Welcome composer with setup cards listing install/auth commands (`claude`, `codex`, `opencode`, `OPENAI_API_KEY`) and Copy buttons.
+- **First folder & safe default mode:** Pick project folder via `cx.prompt_for_paths` (or recent folders). Disable the Worktree toggle with an inline reason when the selected folder is not a Git repository. Default permission mode for new threads is `Auto-accept edits` (user-changeable in Composer & Settings).
+- **Centered layout (`max-width: 580px`):** Clean `Helyx Code` heading, project + worktree bar, composer, and Provider Readiness strip.
 
-### B. Inbox Sidebar (`260px` default, collapsible via `Cmd+B`)
-- **Top bar:** Search trigger (`Search…  ⌘K`) + `+` New Thread button.
+### B. Inbox Sidebar (`260px` default, auto-collapses `< 900px`, toggle `Cmd+B`)
+- **Top bar:** Search trigger (`Search…  ⌘K`) + `+` New Thread button (compact icon buttons in titlebar, no duplicate text+shortcut chrome).
 - **Sections:**
-  1. **Pinned** (only shown when non-empty)
-  2. **Inbox** (Active, Waiting, Working — Waiting rows surface with amber indicator; Working rows show subtle animated indicator)
-  3. **Settled** (collapsed by default with count badge; expands cleanly)
+  1. **Waiting** (pinned to top of Inbox whenever any thread needs approval or input; Ask card automatically takes focus over the composer when that thread is selected)
+  2. **Pinned** (shown when non-empty)
+  3. **Inbox** (Active & Working)
+  4. **Settled** (collapsed by default with count badge; expands cleanly)
 - **Thread Row (2 compact lines, 52px height, 6px radius):**
   - Line 1: Status indicator (blue unread dot / amber waiting dot / animated working dot) + truncated title (`13px` medium) + relative time (`11px` muted, right-aligned).
   - Line 2: Repo basename + git branch pill (`11px` mono muted) + dirty count if any.
@@ -100,7 +112,7 @@ Supports **System** (follows macOS appearance), **Dark**, and **Light** themes.
 - **Message hierarchy (`max-width: 760px` centered):**
   - **User message:** Subtle right-tinted or full-width elevated card (`bg_elevated`, `1px border_subtle`, `10px` radius) with crisp typography.
   - **Assistant message:** Clean borderless prose (`14px`, `1.55` line-height) with styled headings, bullets, inline code pills, and fenced code blocks (header bar with language + Copy button).
-  - **Tool calls:** Compact single-line collapsible rows (`Read lib/helyx/session.ex · 42 lines`, `Bash mix test · 0.8s ✓`) — click to expand full args/output. Never dump raw JSON inline.
+  - **Tool calls:** Group consecutive tool calls into one collapsible summary row (e.g. `Worked · 4 tools ✓`, with explicit running spinner / `✓` / `✕` failed states) — click to expand individual calls (`Read`, `Bash`, etc.). Never dump raw JSON inline.
   - **Asks (Approval / Question):** Elevated focused card right above the composer with clear `Allow` / `Deny` or option picker buttons and keyboard hints (`Enter` / `Esc`).
 
 ### D. Elevated Floating Composer
