@@ -1,21 +1,30 @@
 defmodule CodingAgent.AppLauncher do
   @moduledoc """
-  `helyx --app code` and `helyx code`: opens Helyx Code, the desktop app of
-  `clients/rust/app`, on the server of the data folder
+  `helyx --app code` and `helyx code`: opens Helyx Code, the Tauri desktop app
+  of `clients/desktop` (ADR 0017), on the server of the data folder
   (`docs/features/helyx-code-design.md`, section 5). The binary is the first
-  executable of `$HELYX_DESKTOP_BIN`, `~/.helyx/bin/helyx-desktop`,
-  `clients/rust/target/release/helyx-desktop` and
-  `clients/rust/target/debug/helyx-desktop` of the source tree, and
-  `helyx-desktop` on the `PATH`. The app gets the data folder as its one
-  argument and runs in the given directory.
+  executable `helyx-code` of `$HELYX_DESKTOP_BIN`,
+  `/Applications/Helyx Code.app/Contents/MacOS/helyx-code`,
+  `~/.helyx/bin/helyx-code`, `clients/desktop/src-tauri/target/release` and
+  `target/debug` of the source tree, and the `PATH`. Without one, it is the
+  older `helyx-desktop` of `clients/rust/app`: `~/.helyx/bin`,
+  `clients/rust/target/release` and `target/debug`, and the `PATH`.
+
+  The app gets the data folder as its one argument and as `HELYX_DATA_DIR`,
+  the directory as `HELYX_INITIAL_CWD`, and runs in that directory, so its New
+  Thread stage opens on the folder of `helyx code [dir]`.
   """
 
   import Bitwise
 
   @apps ["code"]
-  @binary "helyx-desktop"
+  @binary "helyx-code"
+  @legacy "helyx-desktop"
+  @bundle "Helyx Code.app/Contents/MacOS/helyx-code"
+  @applications "/Applications"
   @root Path.expand("../../../..", __DIR__)
-  @hint "no #{@binary} found; build it with: cd clients/rust && cargo build --release -p #{@binary}"
+  @hint "no #{@binary} found; build Helyx Code with: " <>
+          "cd clients/desktop && npm install && npm run tauri build"
 
   # Detach the app into its own session (or a nohup child without `setsid`) so it outlives `helyx`.
   @detach ~S"""
@@ -37,8 +46,9 @@ defmodule CodingAgent.AppLauncher do
   spawns the app in its callback. With `wait: true` the app runs in the
   foreground until it exits, for a server that lives in this VM; otherwise it
   is detached and its output goes to `<dir>/desktop.log`. An unknown app
-  prints one line on stderr and returns 2. `:env` and `:root` replace the OS
-  environment and the root of the source tree in tests.
+  prints one line on stderr and returns 2. `:env`, `:root`, and
+  `:applications` replace the OS environment, the root of the source tree,
+  and the `/Applications` folder in tests.
   """
   @spec run(String.t(), Path.t(), Path.t(), server(), keyword()) ::
           :ok | 2 | {:error, String.t()}
@@ -46,8 +56,9 @@ defmodule CodingAgent.AppLauncher do
 
   def run(app, dir, cwd, server, opts) when app in @apps do
     env = Keyword.get(opts, :env, System.get_env())
+    root = Keyword.get(opts, :root, @root)
 
-    case resolve(env, Keyword.get(opts, :root, @root)) do
+    case resolve(env, root, Keyword.get(opts, :applications, @applications)) do
       {:ok, bin} -> server.(fn :ok -> open(bin, dir, cwd, opts[:wait] == true) end)
       :error -> {:error, @hint}
     end
@@ -58,23 +69,30 @@ defmodule CodingAgent.AppLauncher do
     2
   end
 
-  @doc "The first executable `helyx-desktop` for the environment `env` and source tree `root`."
-  @spec resolve(%{String.t() => String.t()}, Path.t()) :: {:ok, Path.t()} | :error
-  def resolve(env, root) do
-    home = if env["HOME"], do: [Path.join([env["HOME"], ".helyx", "bin", @binary])], else: []
-    target = Path.join([root, "clients", "rust", "target"])
+  @doc """
+  The first executable app binary for the environment `env`, the source tree
+  `root`, and the applications folder `applications`: a `helyx-code`, else a
+  `helyx-desktop`.
+  """
+  @spec resolve(%{String.t() => String.t()}, Path.t(), Path.t()) :: {:ok, Path.t()} | :error
+  def resolve(env, root, applications \\ @applications) do
+    tauri = Path.join([root, "clients", "desktop", "src-tauri", "target"])
+    rust = Path.join([root, "clients", "rust", "target"])
 
-    path =
-      for dir <- String.split(env["PATH"] || "", ":", trim: true), do: Path.join(dir, @binary)
-
-    ([env["HELYX_DESKTOP_BIN"]] ++
-       home ++
-       [Path.join([target, "release", @binary]), Path.join([target, "debug", @binary])] ++ path)
+    ([env["HELYX_DESKTOP_BIN"], Path.join(applications, @bundle)] ++
+       candidates(env, tauri, @binary) ++ candidates(env, rust, @legacy))
     |> Enum.find(&executable?/1)
     |> case do
       nil -> :error
       bin -> {:ok, bin}
     end
+  end
+
+  # `~/.helyx/bin`, the release and debug builds of `target`, and the `PATH`.
+  defp candidates(env, target, binary) do
+    home = if env["HOME"], do: [Path.join([env["HOME"], ".helyx", "bin", binary])], else: []
+    path = for dir <- String.split(env["PATH"] || "", ":", trim: true), do: Path.join(dir, binary)
+    home ++ [Path.join([target, "release", binary]), Path.join([target, "debug", binary])] ++ path
   end
 
   defp executable?(path) when path in [nil, ""], do: false
@@ -87,9 +105,14 @@ defmodule CodingAgent.AppLauncher do
   end
 
   defp open(bin, dir, cwd, true) do
-    case System.cmd(bin, [dir], cd: cwd, into: IO.stream(), stderr_to_stdout: true) do
+    case System.cmd(bin, [dir],
+           cd: cwd,
+           env: app_env(dir, cwd),
+           into: IO.stream(),
+           stderr_to_stdout: true
+         ) do
       {_out, 0} -> :ok
-      {_out, status} -> {:error, "#{@binary} exited with status #{status}"}
+      {_out, status} -> {:error, "#{Path.basename(bin)} exited with status #{status}"}
     end
   end
 
@@ -98,10 +121,13 @@ defmodule CodingAgent.AppLauncher do
 
     case System.cmd("/bin/sh", ["-c", @detach, "helyx", log, bin, dir],
            cd: cwd,
+           env: app_env(dir, cwd),
            stderr_to_stdout: true
          ) do
       {_out, 0} -> :ok
-      {out, _status} -> {:error, "could not start #{@binary}: " <> String.trim(out)}
+      {out, _status} -> {:error, "could not start #{Path.basename(bin)}: " <> String.trim(out)}
     end
   end
+
+  defp app_env(dir, cwd), do: [{"HELYX_DATA_DIR", dir}, {"HELYX_INITIAL_CWD", cwd}]
 end
