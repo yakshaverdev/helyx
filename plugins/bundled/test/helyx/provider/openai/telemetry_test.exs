@@ -5,8 +5,6 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   # telemetry handler is global.
   use ExUnit.Case, async: false
 
-  alias Helyx.Provider.OpenAI
-
   defmodule Gateway do
     @moduledoc false
     use Helyx.Provider.OpenAI,
