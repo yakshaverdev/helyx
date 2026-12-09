@@ -18,6 +18,7 @@ defmodule CodingAgent do
     Helyx.Provider.Fake,
     Helyx.Provider.ClaudeCode,
     Helyx.Provider.Codex,
+    Helyx.Provider.OpenCode,
     Helyx.ModelContext.Default,
     Helyx.Compaction.Summary,
     Helyx.Tool.Read,
