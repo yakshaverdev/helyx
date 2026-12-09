@@ -411,46 +411,14 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp call(core, "checkpoints.list", values) do
-    fn ->
-      session = values["session"]
+  defp call(core, "checkpoints.list", values),
+    do: fn -> checkpoints_list(core, values["session"]) end
 
-      with {:ok, cwd} <- session_cwd(core, session) do
-        case Checkpoint.list(cwd, session, hold: false) do
-          {:ok, items} -> {:ok, %{"checkpoints" => Enum.map(items, &checkpoint/1)}}
-          {:error, text} -> {:error, "failed", text}
-        end
-      end
-    end
-  end
+  defp call(core, "checkpoints.diff", values),
+    do: fn -> checkpoints_diff(core, values) end
 
-  defp call(core, "checkpoints.diff", values) do
-    fn ->
-      session = values["session"]
-
-      with {:ok, from} <- checkpoint_ref(session, values["from"]),
-           {:ok, to} <- checkpoint_ref(session, values["to"]),
-           {:ok, cwd} <- session_cwd(core, session) do
-        case Checkpoint.diff(cwd, from, to, hold: false) do
-          {:ok, diff} -> {:ok, Wire.value(diff)}
-          {:error, text} -> {:error, "failed", text}
-        end
-      end
-    end
-  end
-
-  defp call(core, "checkpoints.restore", values) do
-    fn ->
-      %{"session" => session, "turn_id" => turn_id} = values
-
-      with {:ok, cwd} <- session_cwd(core, session) do
-        case Checkpoint.restore(cwd, session, turn_id, hold: false) do
-          :ok -> {:ok, %{"restored" => true, "turn_id" => turn_id}}
-          {:error, text} -> {:error, "failed", text}
-        end
-      end
-    end
-  end
+  defp call(core, "checkpoints.restore", values),
+    do: fn -> checkpoints_restore(core, values) end
 
   defp call(core, "voice.transcribe", values) do
     fn ->
@@ -511,6 +479,37 @@ defmodule Helyx.Transport.WebSocket.Ops do
   end
 
   defp call(core, op, values, _load), do: call(core, op, values)
+
+  defp checkpoints_list(core, session) do
+    with {:ok, cwd} <- session_cwd(core, session) do
+      case Checkpoint.list(cwd, session, hold: false) do
+        {:ok, items} -> {:ok, %{"checkpoints" => Enum.map(items, &checkpoint/1)}}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
+
+  defp checkpoints_diff(core, values) do
+    session = values["session"]
+
+    with {:ok, from} <- checkpoint_ref(session, values["from"]),
+         {:ok, to} <- checkpoint_ref(session, values["to"]),
+         {:ok, cwd} <- session_cwd(core, session) do
+      case Checkpoint.diff(cwd, from, to, hold: false) do
+        {:ok, diff} -> {:ok, Wire.value(diff)}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
+
+  defp checkpoints_restore(core, %{"session" => session, "turn_id" => turn_id}) do
+    with {:ok, cwd} <- session_cwd(core, session) do
+      case Checkpoint.restore(cwd, session, turn_id, hold: false) do
+        :ok -> {:ok, %{"restored" => true, "turn_id" => turn_id}}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
 
   defp params_spec(op) do
     case Map.fetch(@ops, op) do

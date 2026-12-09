@@ -35,23 +35,28 @@ defmodule Helyx.Voice.Transcriber.Local do
 
     with {:ok, model} <-
            Helyx.Voice.ModelCache.find(Keyword.fetch!(opts, :model), opts[:cache] || []) do
-      Command.with_temp([opts[:format] || "wav"], fn [file] ->
-        File.write!(file, audio)
-
-        argv =
-          Enum.map(
-            command,
-            &(&1 |> String.replace("{model}", model) |> String.replace("{audio}", file))
-          )
-
-        with {:ok, out} <-
-               Command.run(
-                 argv ++ language(opts),
-                 Keyword.get(opts, :timeout_ms, @default_timeout_ms)
-               ),
-             do: {:ok, String.trim(out)}
-      end)
+      Command.with_temp(
+        [opts[:format] || "wav"],
+        &run_transcribe(&1, audio, command, model, opts)
+      )
     end
+  end
+
+  defp run_transcribe([file], audio, command, model, opts) do
+    File.write!(file, audio)
+
+    argv =
+      Enum.map(
+        command,
+        &(&1 |> String.replace("{model}", model) |> String.replace("{audio}", file))
+      )
+
+    with {:ok, out} <-
+           Command.run(
+             argv ++ language(opts),
+             Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+           ),
+         do: {:ok, String.trim(out)}
   end
 
   defp language(opts) do

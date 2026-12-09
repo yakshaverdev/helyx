@@ -20,7 +20,7 @@ defmodule Helyx.Files do
   @sniff_bytes 8_192
   @skip_dirs ~w(.git .hg .svn _build deps node_modules target)
 
-  @typedoc "One entry of a tree: `type` is `\"file\"`, `\"symlink\"`, or `\"directory\"` (a submodule)."
+  @typedoc ~s[One entry of a tree: `type` is `"file"`, `"symlink"`, or `"directory"` (a submodule).]
   @type entry :: %{path: String.t(), type: String.t(), size: non_neg_integer()}
 
   @typedoc "One file read by `read/3`; `content` is nil for a binary file."

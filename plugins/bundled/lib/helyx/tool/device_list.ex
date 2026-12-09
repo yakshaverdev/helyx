@@ -43,7 +43,7 @@ defmodule Helyx.Tool.DeviceList do
   defp text(nodes), do: Enum.map_join(nodes, "\n", &node_text/1)
 
   defp node_text(node) do
-    tools = node.tools |> Enum.map(& &1.name) |> Enum.join(", ")
+    tools = Enum.map_join(node.tools, ", ", & &1.name)
     tools = if tools == "", do: "no tools", else: "tools: " <> tools
     "#{node.id} (#{node.name}): #{tools}"
   end

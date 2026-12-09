@@ -44,15 +44,16 @@ defmodule Helyx.Voice.Synthesizer.Local do
     with {:ok, mime} <- mime(format),
          {:ok, model} <-
            Helyx.Voice.ModelCache.find(Keyword.fetch!(opts, :model), opts[:cache] || []) do
-      Command.with_temp(["txt", format], fn [input, output] ->
-        File.write!(input, text)
-        argv = Enum.map(command, &fill(&1, model, input, output))
+      Command.with_temp(["txt", format], &run_synth(&1, text, command, model, mime, opts))
+    end
+  end
 
-        with {:ok, _out} <-
-               Command.run(argv, Keyword.get(opts, :timeout_ms, @default_timeout_ms)) do
-          Command.read_audio(output, mime)
-        end
-      end)
+  defp run_synth([input, output], text, command, model, mime, opts) do
+    File.write!(input, text)
+    argv = Enum.map(command, &fill(&1, model, input, output))
+
+    with {:ok, _out} <- Command.run(argv, Keyword.get(opts, :timeout_ms, @default_timeout_ms)) do
+      Command.read_audio(output, mime)
     end
   end
 

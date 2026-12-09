@@ -118,12 +118,14 @@ defmodule Helyx.Checkpoint do
              keep: {:head, @list_bytes}
            ),
          :ok <- delete(repo.top, extra) do
-      with_index(repo, opts, fn env ->
-        with {:ok, _out} <- run(repo.top, ["read-tree", sha], env),
-             {:ok, _out} <- run(repo.top, ["checkout-index", "--all", "--force"], env),
-             do: :ok
-      end)
+      with_index(repo, opts, &checkout_snapshot(repo.top, sha, &1))
     end
+  end
+
+  defp checkout_snapshot(top, sha, env) do
+    with {:ok, _out} <- run(top, ["read-tree", sha], env),
+         {:ok, _out} <- run(top, ["checkout-index", "--all", "--force"], env),
+         do: :ok
   end
 
   @doc "Deletes every checkpoint ref of `session_id`."
@@ -132,12 +134,14 @@ defmodule Helyx.Checkpoint do
     with :ok <- check_id(session_id),
          {:ok, repo} <- repository(cwd, opts),
          {:ok, checkpoints} <- refs(repo.top, session_id, opts) do
-      Enum.reduce_while(checkpoints, :ok, fn %{ref: ref}, :ok ->
-        case run(repo.top, ["update-ref", "-d", ref], opts) do
-          {:ok, _out} -> {:cont, :ok}
-          error -> {:halt, error}
-        end
-      end)
+      Enum.reduce_while(checkpoints, :ok, &delete_ref(repo.top, &1, &2, opts))
+    end
+  end
+
+  defp delete_ref(top, %{ref: ref}, :ok, opts) do
+    case run(top, ["update-ref", "-d", ref], opts) do
+      {:ok, _out} -> {:cont, :ok}
+      error -> {:halt, error}
     end
   end
 
@@ -172,18 +176,18 @@ defmodule Helyx.Checkpoint do
     args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index"]
 
     if File.dir?(cwd) do
-      case run(cwd, args, opts) do
-        {:ok, out} ->
-          case String.split(out, "\n", trim: true) do
-            [top, index] -> {:ok, %{top: top, index: index}}
-            _other -> {:error, "the folder is not in a git work tree"}
-          end
-
-        {:error, _text} ->
-          {:error, "the folder is not in a git work tree"}
-      end
+      resolve_repository(cwd, args, opts)
     else
       {:error, "the folder #{cwd} does not exist"}
+    end
+  end
+
+  defp resolve_repository(cwd, args, opts) do
+    with {:ok, out} <- run(cwd, args, opts),
+         [top, index] <- String.split(out, "\n", trim: true) do
+      {:ok, %{top: top, index: index}}
+    else
+      _other -> {:error, "the folder is not in a git work tree"}
     end
   end
 

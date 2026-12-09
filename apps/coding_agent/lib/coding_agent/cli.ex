@@ -182,21 +182,26 @@ defmodule CodingAgent.CLI do
   defp command_path(env), do: env["PATH"]
 
   defp start(argv, release_version, launcher, server_log, halt) do
-    {command, argv} =
-      case argv do
-        [command | rest] when command in ["serve", "pair", "code"] -> {command, rest}
-        argv -> {nil, argv}
-      end
+    {command, argv} = split_command(argv)
 
     with {:ok, opts, args} <- parse(argv) do
-      cond do
-        opts[:help] -> IO.write(@help)
-        opts[:version] -> IO.puts("helyx " <> version(release_version))
-        command == "serve" -> serve(opts, args, server_log)
-        command == "pair" -> Pair.run(opts, args, sessions_dir())
-        command == "code" or opts[:app] -> app(opts[:app] || "code", opts, args, launcher)
-        true -> start_agent(opts, args, launcher, halt)
-      end
+      dispatch(command, opts, args, release_version, launcher, server_log, halt)
+    end
+  end
+
+  defp split_command([command | rest]) when command in ["serve", "pair", "code"],
+    do: {command, rest}
+
+  defp split_command(argv), do: {nil, argv}
+
+  defp dispatch(command, opts, args, release_version, launcher, server_log, halt) do
+    cond do
+      opts[:help] -> IO.write(@help)
+      opts[:version] -> IO.puts("helyx " <> version(release_version))
+      command == "serve" -> serve(opts, args, server_log)
+      command == "pair" -> Pair.run(opts, args, sessions_dir())
+      command == "code" or opts[:app] -> app(opts[:app] || "code", opts, args, launcher)
+      true -> start_agent(opts, args, launcher, halt)
     end
   end
 
@@ -272,15 +277,14 @@ defmodule CodingAgent.CLI do
     with :ok <- app_switches(opts),
          {:ok, cwd} <- cwd(args) do
       dir = sessions_dir()
-
-      server = fn fun ->
-        with {:ok, _apps} <- Application.ensure_all_started(:coding_agent),
-             do: with_server([sessions_dir: dir], launcher, &server_ready(&1, fun))
-      end
-
       # Without a launcher the server lives in this VM, so the app runs in the foreground.
-      AppLauncher.run(name, dir, cwd, server, wait: launcher == nil)
+      AppLauncher.run(name, dir, cwd, &start_app_server(dir, launcher, &1), wait: launcher == nil)
     end
+  end
+
+  defp start_app_server(dir, launcher, fun) do
+    with {:ok, _apps} <- Application.ensure_all_started(:coding_agent),
+         do: with_server([sessions_dir: dir], launcher, &server_ready(&1, fun))
   end
 
   defp app_switches(opts) do
