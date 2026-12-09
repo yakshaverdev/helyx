@@ -11,7 +11,7 @@ Key design principles:
 - **Keep essential complexity, remove accidental complexity.** Prefer small, cohesive modules and standard libraries over hand-rolled parsers, custom protocols, or speculative abstractions.
 - **Core stays small.** Core contains plugin registration, OTP supervision, clean session/turn/event execution, and interface dispatch. Product-specific logic belongs in plugins or apps.
 - **Extension surface:** `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, `Helyx.Memory`, and `Helyx.Hook`. Event is data, not an interface.
-- **Server owns state; native clients stay thin.** One server owns sessions and durable state; native GPUI (desktop) and SwiftUI (iOS) clients share `clients/rust/core` over the WebSocket wire.
+- **Server owns state; native clients stay thin.** One server owns sessions and durable state; desktop (Tauri v2 in `clients/desktop`) and iOS (SwiftUI in `clients/ios`) clients share `clients/rust/core` + `net` over the WebSocket wire (ADR 0017).
 - **Validate at real boundaries, trust inner code.** Validate network input, model tool arguments, external subprocess output, and user config at entry. Do not add defensive layers or tests against in-VM bugs or constructed adversaries — let bugs crash.
 
 ## Repository layout
@@ -29,7 +29,8 @@ test/              Core tests (mirrors lib/)
 plugins/bundled/   Bundled plugins (`helyx_plugins`, path dep on root)
   clients/tui/lib/ Bundled TUI client sources
 apps/<name>/       Products, one Mix project each
-clients/rust/      Shared Rust client kit (`core`, `net`, `ffi`, GPUI `app`)
+clients/rust/      Shared Rust client kit (`core`, `net`, `ffi`)
+clients/desktop/   Tauri v2 desktop app (`src/` React/TS UI, `src-tauri/` Rust bridge)
 clients/ios/       SwiftUI iOS client
 ```
 
