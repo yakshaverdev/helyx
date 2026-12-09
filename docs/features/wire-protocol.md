@@ -73,6 +73,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `git.diff` | `{cwd, scope?, base?}`: `scope` is `"uncommitted"` (default: the work tree and the index against `HEAD`) or `"branch"` (the commits since the merge base of `HEAD` with `base`; with no `base`, `origin/HEAD`, else the upstream, else `HEAD`); `base` needs `"branch"` | `{diff, truncated, files: [git_file]}`: the unified diff, at most 524,288 bytes, and at most 1,000 files; `"uncommitted"` lists the untracked files too, with no lines in `diff`; `added` and `removed` are null for a binary or untracked file; `truncated` is true when either was cut | `failed`, with the reason as `text` |
 | `git.commit` | `{cwd, message, paths?}`: with no `paths`, every change of the work tree, untracked files too; with `paths`, only those | `{sha}`: the new commit | `failed`, with the reason as `text` (also nothing to commit) |
 | `git.push` | `{cwd}` | `{output}`: the end of the git output, at most 4,096 bytes. A branch with no upstream pushes to `origin` with `--set-upstream` | `failed`, with the reason as `text` |
+| `voice.transcribe` | `{audio, mime?, language?, draft?, cleanup_model?}`: `audio` is the base64 (RFC 4648, with padding) of at most 26,214,400 audio bytes (`Helyx.Voice.max_audio_bytes/0`), checked before the decode; the request size holds it to about 18 MiB of audio in practice. `mime` (`audio/*` or `video/*`, parameters ignored) names the format; `language` overrides detection; `draft` is the composer text around the cursor, and `cleanup_model` a model ref, for `Helyx.Voice.Cleanup` | `{text}`: the transcript of `Helyx.Voice.transcribe/2` with the transcriber options of the server (`config :helyx_plugins, :voice`); a failed cleanup keeps the raw transcript | `bad_params` (also empty audio or bad base64), `unavailable` (the server has no transcriber), `failed` |
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
@@ -138,6 +139,7 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `git.diff` | 65,000 ms | at most four git commands of 15,000 ms each (`Helyx.Git`): the base of `"branch"` (at most two) or the untracked files of `"uncommitted"`, the diff, and its file list; and a margin of 5,000 ms |
 | `git.commit` | 95,000 ms | a `git add` of 15,000 ms, a `git commit` of 60,000 ms with its hooks, and a `git rev-parse` of 15,000 ms; and a margin of 5,000 ms |
 | `git.push` | 80,000 ms | the check of the upstream, 15,000 ms, and a `git push` of 60,000 ms; and a margin of 5,000 ms |
+| `voice.transcribe` | 155,000 ms | the transcriber, at most 120,000 ms by default (`Helyx.Voice.Transcriber.Local`; `Cloud` takes 60,000 ms), the cleanup, at most 30,000 ms (`Helyx.UtilityModel`), and a margin of 5,000 ms |
 | `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
 | `subscribe` | the call timeout of 5,000 ms (`lib/helyx/session.ex`, `@call_timeout_ms`) | the subscription process answers the exit as `timeout` |
 | every other operation | 6,000 ms | an operation on one session is one session call with the call timeout of 5,000 ms, whose exit the worker answers as `timeout`; `sessions.live` (`Helyx.Sessions.list_live/1`, #657) answers within the same deadline; the 1,000 ms margin is for load |
@@ -216,6 +218,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "too_many_schedules" | "unknown_schedule"
            | "too_many_event_subscriptions" | "unknown_subscription"
            | "too_many_links" | "no_public_listener" | "dirty_worktree"
+           | "unavailable"
 
 op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" | "subscribe"
    | "unsubscribe" | "history" | "prompt" | "steer" | "follow_up"
@@ -231,6 +234,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "records.subscribe" | "records.unsubscribe"
    | "worktrees.list" | "worktrees.remove"
    | "git.diff" | "git.commit" | "git.push"
+   | "voice.transcribe"
 
 params.sessions.live   = {}
 params.providers.list  = {}
@@ -295,6 +299,8 @@ params.worktrees.remove     = {path: string, force?: bool}
 params.git.diff             = {cwd: string, scope?: "uncommitted" | "branch", base?: string}
 params.git.commit           = {cwd: string, message: string, paths?: [string]}
 params.git.push             = {cwd: string}
+params.voice.transcribe     = {audio: string, mime?: string, language?: string,
+                               draft?: string, cleanup_model?: string}
 
 result.sessions.live  = {sessions: [live_session]}
 result.providers.list = {providers: [provider]}
@@ -330,6 +336,7 @@ result.worktrees.remove    = {}
 result.git.diff            = {diff: string, truncated: bool, files: [git_file]}
 result.git.commit          = {sha: string}
 result.git.push            = {output: string}
+result.voice.transcribe    = {text: string}
 
 live_session  = {id: string, instance_id: string, cwd: string, model: string,
                  status: "idle" | "running"}
@@ -496,7 +503,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; and `git.diff`, `git.commit`, and `git.push` with `git_file`. A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
+23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; and `voice.transcribe` with the error code `unavailable` (#983). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
 
 ## Bounds
 

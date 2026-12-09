@@ -2,8 +2,8 @@
 //! wire-protocol.md`, "Operations"): `prompt`, `steer`, `follow_up`, `abort`,
 //! `stop`, `set_model`, `set_mode`, `compact`, the answer of an ask, `start`,
 //! `resume`, `sessions.saved`, `providers.list`, `worktrees.list`,
-//! `worktrees.remove`, `git.diff`, `git.commit`, `git.push`, and
-//! `session.organize`. A constructor checks its input, so
+//! `worktrees.remove`, `git.diff`, `git.commit`, `git.push`,
+//! `voice.transcribe`, and `session.organize`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
@@ -34,6 +34,10 @@ pub const MAX_CWD_BYTES: usize = 1_024;
 pub const MAX_BRANCH_BYTES: usize = 64;
 /// The largest base of a new worktree (`Helyx.Worktree`).
 pub const MAX_BASE_BYTES: usize = 256;
+/// The largest base64 of the audio of a `voice.transcribe`: that of
+/// 25 MiB of audio (`Helyx.Voice.max_audio_bytes/0`). The request size of
+/// the wire holds a request to less in practice.
+pub const MAX_AUDIO_BASE64_BYTES: usize = (25 * 1_048_576_usize).div_ceil(3) * 4;
 
 /// An operation that the host sends, with its checks done. Its fields are
 /// private, so the only way to make one is a constructor, which checks its
@@ -133,6 +137,11 @@ enum Request {
     /// The records feed of the user (`docs/features/live-records.md`).
     RecordsSubscribe,
     RecordsUnsubscribe,
+    /// A transcription of base64 audio with the transcriber of the server.
+    VoiceTranscribe {
+        audio: String,
+        options: Transcribe,
+    },
 }
 
 /// How a harness asks before it acts (`docs/features/harness-modes.md`).
@@ -194,6 +203,17 @@ pub struct NewWorktree {
     pub branch: String,
     pub base: Option<String>,
     pub start_from_origin: bool,
+}
+
+/// The options of a `voice.transcribe`: the `mime` of the audio (such as
+/// `audio/webm`), a `language` code, the `draft` text around the cursor, and
+/// the `cleanup_model` ref that cleans the transcript.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Transcribe {
+    pub mime: Option<String>,
+    pub language: Option<String>,
+    pub draft: Option<String>,
+    pub cleanup_model: Option<String>,
 }
 
 /// The scope of a `git.diff`: the work tree and the index against `HEAD`,
@@ -287,6 +307,8 @@ pub enum Invalid {
     /// A list of commit paths that is empty, or a path that is empty or has
     /// a NUL byte.
     Paths,
+    /// Audio whose base64 is empty or over `MAX_AUDIO_BASE64_BYTES`.
+    Audio,
 }
 
 impl Invalid {
@@ -308,6 +330,7 @@ impl Invalid {
             Invalid::Base => "the base must be a commit name of at most 256 bytes",
             Invalid::Message => "the commit message is blank or too large",
             Invalid::Paths => "the paths must be a list of names that are not empty",
+            Invalid::Audio => "the audio is empty or over 25 MiB",
         }
     }
 }
@@ -550,6 +573,18 @@ impl Operation {
         Operation(Request::RecordsUnsubscribe)
     }
 
+    /// A `voice.transcribe` of `audio_base64`, the base64 (RFC 4648, with
+    /// padding) of the audio bytes.
+    pub fn voice_transcribe(audio_base64: &str, options: Transcribe) -> Result<Operation, Invalid> {
+        if audio_base64.is_empty() || audio_base64.len() > MAX_AUDIO_BASE64_BYTES {
+            return Err(Invalid::Audio);
+        }
+        Ok(Operation(Request::VoiceTranscribe {
+            audio: audio_base64.to_owned(),
+            options,
+        }))
+    }
+
     /// The op of the schema.
     pub fn name(&self) -> &'static str {
         match &self.0 {
@@ -574,6 +609,7 @@ impl Operation {
             Request::Organize { .. } => "session.organize",
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
+            Request::VoiceTranscribe { .. } => "voice.transcribe",
         }
     }
 
@@ -601,7 +637,8 @@ impl Operation {
             | Request::GitCommit { .. }
             | Request::GitPush { .. }
             | Request::RecordsSubscribe
-            | Request::RecordsUnsubscribe => None,
+            | Request::RecordsUnsubscribe
+            | Request::VoiceTranscribe { .. } => None,
         }
     }
 
@@ -737,6 +774,21 @@ impl Operation {
                 }
                 Json::Object(pairs)
             }
+            Request::VoiceTranscribe { audio, options } => {
+                let mut pairs: Vec<(String, Json)> =
+                    vec![("audio".to_owned(), audio.as_str().into())];
+                for (key, value) in [
+                    ("mime", &options.mime),
+                    ("language", &options.language),
+                    ("draft", &options.draft),
+                    ("cleanup_model", &options.cleanup_model),
+                ] {
+                    if let Some(value) = value {
+                        pairs.push((key.to_owned(), value.as_str().into()));
+                    }
+                }
+                Json::Object(pairs)
+            }
             Request::Providers | Request::RecordsSubscribe | Request::RecordsUnsubscribe => {
                 object([])
             }
@@ -762,6 +814,7 @@ pub fn deadline(op: &str) -> Option<Duration> {
         "git.diff" => 65_000,
         "git.commit" => 95_000,
         "git.push" => 80_000,
+        "voice.transcribe" => 155_000,
         "subscribe" => 5_000,
         _ => 6_000,
     };

@@ -11,9 +11,9 @@ use helyx_client_core::frame::{GitFile, Provider, Reply, StartedWorktree, Worktr
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
-    DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT,
-    MAX_MODEL_BYTES, MAX_TEXT_BYTES, NewWorktree, Operation, Organize, PermissionMode, Saved,
-    approval_answer, deadline, form_answer,
+    DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_AUDIO_BASE64_BYTES,
+    MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
+    PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -134,6 +134,26 @@ fn each_operation_gives_the_params_of_the_schema() {
             "{}",
         ),
         (Operation::providers_list(), "providers.list", "{}"),
+        (
+            Operation::voice_transcribe("AAAA", Transcribe::default()).unwrap(),
+            "voice.transcribe",
+            r#"{"audio":"AAAA"}"#,
+        ),
+        (
+            Operation::voice_transcribe(
+                "AAAA",
+                Transcribe {
+                    mime: Some("audio/webm".into()),
+                    language: Some("en".into()),
+                    draft: Some("hi".into()),
+                    cleanup_model: Some("openai/gpt-5-mini".into()),
+                },
+            )
+            .unwrap(),
+            "voice.transcribe",
+            r#"{"audio":"AAAA","mime":"audio/webm","language":"en","draft":"hi",
+                "cleanup_model":"openai/gpt-5-mini"}"#,
+        ),
         (
             Operation::start_worktree(
                 "/r",
@@ -536,6 +556,63 @@ fn a_providers_list_reply_gives_each_provider() {
     ]}})
     .to_string();
     assert!(client.receive(&reply).is_err());
+}
+
+#[test]
+fn voice_audio_is_checked_by_its_base64_bytes() {
+    let at = "A".repeat(MAX_AUDIO_BASE64_BYTES);
+    assert!(Operation::voice_transcribe(&at, Transcribe::default()).is_ok());
+    let over = "A".repeat(MAX_AUDIO_BASE64_BYTES + 1);
+    for audio in ["", over.as_str()] {
+        assert_eq!(
+            Operation::voice_transcribe(audio, Transcribe::default()),
+            Err(Invalid::Audio)
+        );
+    }
+    assert_eq!(MAX_AUDIO_BASE64_BYTES, 34_952_536);
+    assert_eq!(
+        deadline("voice.transcribe"),
+        Some(Duration::from_millis(155_000))
+    );
+}
+
+#[test]
+fn a_voice_transcribe_reply_gives_the_transcript() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let operation = Operation::voice_transcribe("AAAA", Transcribe::default()).unwrap();
+    assert_eq!(operation.session(), None);
+    let (id, _) = client.perform(operation).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"text": "hello"}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Transcript("hello".into()))
+        }]
+    );
+    // A server with no transcriber answers `unavailable`.
+    let (id, _) = client
+        .perform(Operation::voice_transcribe("AAAA", Transcribe::default()).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": false,
+        "error": {"code": "unavailable", "text": "no voice transcriber is configured"}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Err((
+                "unavailable".into(),
+                "no voice transcriber is configured".into()
+            ))
+        }]
+    );
+    // A result with no text is a break.
+    let (id, _) = client
+        .perform(Operation::voice_transcribe("AAAA", Transcribe::default()).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {}});
+    assert!(client.receive(&reply.to_string()).is_err());
 }
 
 #[test]
