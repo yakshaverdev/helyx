@@ -785,7 +785,10 @@ fn connection(
                             reply @ (Reply::Aside(_)
                             | Reply::Handoff { .. }
                             | Reply::SessionsSearch(_)
-                            | Reply::Transcript(_)),
+                            | Reply::Transcript(_)
+                            | Reply::CheckpointsList(_)
+                            | Reply::CheckpointsDiff { .. }
+                            | Reply::CheckpointsRestore { .. }),
                         ) => {
                             if guard.replies.len() == MAX_REPLIES {
                                 guard.replies.remove(0);
