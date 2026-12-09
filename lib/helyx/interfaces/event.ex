@@ -28,7 +28,8 @@ defmodule Helyx.Event do
     * `:compaction` – `%{trigger: :manual | :auto, tokens_before: non_neg_integer | nil, tokens_after: non_neg_integer | nil}`
     * `:notice` – `%{text: String.t()}`, not in the transcript
     * `:ask` – `%{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map}`
-    * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`
+    * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`, and
+      `actor: Helyx.Message.actor()` when the answer named one
     * `:ui_block` – `%{call_id: String.t() | nil, key: String.t(), block: Helyx.UIBlock.t()}`,
       not in the transcript; a later block with the same call id and key replaces it
       (`docs/features/ui-blocks.md`)

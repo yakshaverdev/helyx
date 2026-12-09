@@ -33,7 +33,7 @@ defmodule Helyx.Hub.RefusalTest do
   @session_ops ~w(subscribe history prompt steer follow_up abort set_model compact answer stop
                   hub.records.get hub.records.update hub.records.delete
                   hub.schedules.create hub.schedules.list
-                  hub.subscriptions.create hub.subscriptions.list)
+                  hub.subscriptions.create hub.subscriptions.list session.organize)
   @project_ops ~w(hub.projects.update hub.projects.delete hub.records.update hub.records.search)
   @token_ops ~w(hub.tokens.revoke)
   @schedule_ops ~w(hub.schedules.delete)
@@ -140,7 +140,9 @@ defmodule Helyx.Hub.RefusalTest do
             %{"text" => over},
             %{"text" => "hi", "origin" => origin.("")},
             %{"text" => "hi", "origin" => origin.(String.duplicate("o", 300))},
-            %{"text" => 1}
+            %{"text" => 1},
+            %{"text" => "hi", "actor" => %{"id" => "u1", "name" => "Ada"}},
+            %{"text" => "hi", "actor" => %{"id" => ""}}
           ],
           do: {op, params}
 
@@ -165,6 +167,9 @@ defmodule Helyx.Hub.RefusalTest do
         {"stop", %{"x" => 1}},
         {"resume", %{}},
         {"resume", %{"x" => 1}},
+        {"session.organize", %{"action" => "pin"}},
+        {"session.organize", %{"action" => "nope"}},
+        {"session.organize", %{}},
         {"hub.records.get", %{}},
         {"hub.records.get", %{"x" => 1}},
         {"hub.records.update", %{"title" => "t"}},

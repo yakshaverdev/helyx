@@ -5,8 +5,8 @@
 //! row in place, and a full list replaces the whole state.
 
 use crate::check::{
-    Broken, Checked, boolean, field, id, int_key, list_of, object, one_of, string, string_or_null,
-    strings,
+    Broken, Checked, boolean, field, id, int_key, int_or_null, list_of, object, one_of, string,
+    string_or_null, strings,
 };
 use crate::json::Json;
 
@@ -49,6 +49,32 @@ pub enum Status {
     Stopped,
 }
 
+/// The derived inbox state of a record (`docs/features/hub.md`, "Inbox"):
+/// archived first, then waiting, working, settled, and else active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InboxState {
+    Working,
+    Waiting,
+    #[default]
+    Active,
+    Settled,
+    Archived,
+}
+
+/// The inbox triage of a record: its stored fields, each time in Unix
+/// seconds, and the derived `state` and `unread`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inbox {
+    pub pinned: bool,
+    pub snoozed_until: Option<u64>,
+    pub settled_at: Option<u64>,
+    pub archived_at: Option<u64>,
+    pub last_read_seq: u64,
+    pub state: InboxState,
+    /// A turn of the session ended after the seq that the user read.
+    pub unread: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub session: String,
@@ -66,6 +92,7 @@ pub struct Record {
     pub active_at: u64,
     pub parent: Option<Parent>,
     pub status: Status,
+    pub inbox: Inbox,
 }
 
 /// One change of a record: its new value, or its removal.
@@ -213,6 +240,30 @@ pub fn parse_record(value: &Json) -> Checked<Record> {
             "waiting" => Status::Waiting,
             _ => Status::Stopped,
         },
+        inbox: parse_inbox(map)?,
+    })
+}
+
+fn parse_inbox(map: &Json) -> Checked<Inbox> {
+    Ok(Inbox {
+        pinned: boolean(map, "pinned", "record")?,
+        snoozed_until: int_or_null(map, "snoozed_until", "record")?,
+        settled_at: int_or_null(map, "settled_at", "record")?,
+        archived_at: int_or_null(map, "archived_at", "record")?,
+        last_read_seq: int_key(map, "last_read_seq", "record")?,
+        state: match one_of(
+            map,
+            "inbox",
+            &["working", "waiting", "active", "settled", "archived"],
+            "record",
+        )? {
+            "working" => InboxState::Working,
+            "waiting" => InboxState::Waiting,
+            "active" => InboxState::Active,
+            "settled" => InboxState::Settled,
+            _ => InboxState::Archived,
+        },
+        unread: boolean(map, "unread", "record")?,
     })
 }
 

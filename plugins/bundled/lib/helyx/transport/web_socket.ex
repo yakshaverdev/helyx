@@ -52,7 +52,7 @@ defmodule Helyx.Transport.WebSocket do
   @behaviour Plug
 
   @protocol 17
-  @schema_sha256 "544df58352e8cfab5e91990d5f5c9b877f3bb087aa5eb14cf15e54a5dc0ee945"
+  @schema_sha256 "3fd84bc96c74bd2a131998de2e07d83825b1aa190cc15ff078421d9c59cac083"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_webhooks 16

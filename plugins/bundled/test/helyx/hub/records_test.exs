@@ -437,6 +437,115 @@ defmodule Helyx.Hub.RecordsTest do
     :ok = Exqlite.Sqlite3.close(db)
   end
 
+  describe "session.organize" do
+    defp organize(socket, session, params),
+      do: req(socket, "session.organize", Map.put(params, "session", session))
+
+    test "each action sets its field and the derived inbox; its bounds and its access",
+         context do
+      {_ann_id, ann} = user(context, "ann")
+      {_bob_id, bob} = user(context, "bob")
+      session = start(ann)
+      at = System.os_time(:second) + 3_600
+
+      ok = fn params ->
+        assert %{"result" => %{"record" => record}} = organize(ann, session, params)
+        record
+      end
+
+      assert %{"pinned" => true, "inbox" => "active", "unread" => false, "last_read_seq" => 0} =
+               ok.(%{"action" => "pin"})
+
+      assert %{"pinned" => false} = ok.(%{"action" => "unpin"})
+
+      assert %{"snoozed_until" => ^at} =
+               ok.(%{"action" => "snooze", "snoozed_until" => at})
+
+      assert %{"snoozed_until" => nil} = ok.(%{"action" => "unsnooze"})
+      assert %{"settled_at" => settled, "inbox" => "settled"} = ok.(%{"action" => "settle"})
+      assert is_integer(settled)
+
+      assert %{"archived" => true, "archived_at" => archived, "inbox" => "archived"} =
+               ok.(%{"action" => "archive"})
+
+      assert is_integer(archived)
+
+      assert %{
+               "archived" => false,
+               "archived_at" => nil,
+               "settled_at" => nil,
+               "inbox" => "active"
+             } =
+               ok.(%{"action" => "reopen"})
+
+      assert %{"last_read_seq" => 5} = ok.(%{"action" => "mark_read", "seq" => 5})
+
+      for params <- [
+            %{},
+            %{"action" => "nope"},
+            %{"action" => "snooze"},
+            %{"action" => "snooze", "snoozed_until" => System.os_time(:second) - 10},
+            %{"action" => "snooze", "snoozed_until" => at, "seq" => 1},
+            %{"action" => "pin", "snoozed_until" => at},
+            %{"action" => "pin", "seq" => 1},
+            %{"action" => "mark_read", "seq" => -1},
+            %{"action" => "mark_read", "snoozed_until" => at},
+            %{"action" => "pin", "other" => 1}
+          ] do
+        assert %{"error" => %{"code" => "bad_params"}} = organize(ann, session, params),
+               inspect(params)
+      end
+
+      assert %{"error" => %{"code" => "session_not_found"}} =
+               organize(bob, session, %{"action" => "pin"})
+
+      update(ann, session, %{"visibility" => "hub"})
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               organize(bob, session, %{"action" => "pin"})
+
+      assert %{"error" => %{"code" => "session_not_found"}} =
+               organize(ann, @missing, %{"action" => "pin"})
+    end
+
+    test "a turn end makes the record unread until a mark read; the feed sends the change",
+         context do
+      feed = open(context.port)
+      assert %{"ok" => true} = req(feed, "records.subscribe", %{})
+      owner = open(context.port)
+      session = start(owner)
+      assert %{"ok" => true} = req(owner, "prompt", %{"session" => session, "text" => "hi"})
+
+      Events.wait_until(fn ->
+        %{"result" => %{"record" => record}} =
+          req(owner, "hub.records.get", %{"session" => session})
+
+        record["unread"] and record["status"] == "idle"
+      end)
+
+      assert %{"result" => %{"record" => %{"unread" => false, "last_read_seq" => seq}}} =
+               organize(owner, session, %{"action" => "mark_read"})
+
+      assert seq > 0
+      assert %{"ok" => true} = organize(owner, session, %{"action" => "pin"})
+      assert pinned_change(feed, session)
+    end
+
+    defp pinned_change(socket, session) do
+      case Client.recv(socket) do
+        {:frame,
+         %{
+           "type" => "record",
+           "change" => %{"record" => %{"session" => ^session, "pinned" => true}}
+         }} ->
+          true
+
+        {tag, _other} when tag in [:frame, :ping] ->
+          pinned_change(socket, session)
+      end
+    end
+  end
+
   describe "the existence check" do
     test "a stored session whose model a record cannot hold finds nothing; the Hub runs on",
          context do

@@ -73,11 +73,11 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
-| `prompt`, `steer`, `follow_up` | `{session, text, origin?}`; `origin` is `{kind: "product", id}` | `{}` | `session_not_found`, `text_too_large`, `invalid_utf8`, `invalid_origin`, `queue_full`, and for `prompt` also `turn_running`, and under a Hub `forbidden` |
+| `prompt`, `steer`, `follow_up` | `{session, text, origin?, actor?}`; `origin` is `{kind: "product", id}`; `actor` is `{id, name}`, each 1 to 256 bytes of UTF-8, the person of a product who sent the text, kept on the user message as metadata | `{}` | `session_not_found`, `text_too_large`, `invalid_utf8`, `invalid_origin`, `queue_full`, and for `prompt` also `turn_running`, and under a Hub `forbidden` |
 | `abort` | `{session}` | `{}`; a failed cleanup still gives `{}`, and the `notice` event "abort cleanup failed" tells the clients. The events that the session sent before the abort still come to each subscription, then `turn_end` with `aborted`; no event of the turn follows it. The `{}` and these events have no order (O6) | `session_not_found`, and under a Hub `forbidden` |
 | `set_model` | `{session, model}` | `{}`; the next turn uses it, a running turn keeps its model | `session_not_found`, `invalid_model_ref`, `unknown_provider`, and under a Hub `forbidden` |
 | `compact` | `{session, text?}`: the instructions, default `""` | `{}`; a provider that keeps no history gives a `notice` event | `session_not_found`, `text_too_large`, `invalid_utf8`, `turn_running`, and under a Hub `forbidden` |
-| `answer` | `{session, ask_id, answer}`: `ask_id` is the id of an `ask` event; `answer` is a JSON object of at most 16,384 bytes; a frame over the decode bounds ("Bounds") closes with `4400` before the op is known | `{}`; the first answer to an open ask goes to its call, and every client gets `ask_end`; an id that is not open gets `not_waiting` | `session_not_found`, `invalid_answer`, `not_waiting`, and under a Hub `forbidden` |
+| `answer` | `{session, ask_id, answer, actor?}`: `ask_id` is the id of an `ask` event; `actor` is as in `prompt`, and `ask_end` carries it; `answer` is a JSON object of at most 16,384 bytes; a frame over the decode bounds ("Bounds") closes with `4400` before the op is known | `{}`; the first answer to an open ask goes to its call, and every client gets `ask_end`; an id that is not open gets `not_waiting` | `session_not_found`, `invalid_answer`, `not_waiting`, and under a Hub `forbidden` |
 | `stop` | `{session}` | `{}` after the session ended: a running turn aborts first, as at `abort`, then the session stops and every subscription of it gets `session_end` with `stopped`. A stopped session frees its place in the live-session cap and can be resumed from `Helyx.Store`. The answer is `{}` also when a handle of the session was not released: the wire does not carry the stop report of `Helyx.Sessions.stop/1` (#752) | `session_not_found`, and under a Hub `forbidden` |
 | `pair.create` | `{kind, name}`: `kind` is `"hands"` or `"client"`, `name` a name | `{link, expires_ms}`; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `too_many_links`, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
 | `pair.revoke` | `{kind, name}`: `kind` is `"hands"` or `"client"` | `{}`; deletes the peer and closes its connection; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
@@ -220,6 +220,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "hub.tokens.revoke"
    | "hub.schedules.list" | "hub.schedules.create" | "hub.schedules.delete"
    | "hub.subscriptions.list" | "hub.subscriptions.create" | "hub.subscriptions.delete"
+   | "session.organize"
    | "records.subscribe" | "records.unsubscribe"
    | "worktrees.list" | "worktrees.remove"
 
@@ -235,14 +236,15 @@ params.subscribe       = {session: string, tail?: int,
 params.unsubscribe     = {sub: string}
 params.history         = {session: string, instance_id: string,
                           before: string, limit?: int}
-params.prompt          = {session: string, text: string, origin?: product_origin}
+params.prompt          = {session: string, text: string, origin?: product_origin,
+                          actor?: actor}
 params.steer           = params.prompt
 params.follow_up       = params.prompt
 params.abort           = {session: string}
 params.set_model       = {session: string, model: string}
 params.compact         = {session: string, text?: string}
 params.stop            = {session: string}
-params.answer          = {session: string, ask_id: string, answer: object}
+params.answer          = {session: string, ask_id: string, answer: object, actor?: actor}
 params.pair.create     = {kind: "hands" | "client", name: name}
 params.pair.revoke     = {kind: "hands" | "client", name: name}
 params.pair.list       = {}
@@ -267,6 +269,11 @@ params.hub.schedules.delete = {schedule: string}
 params.hub.subscriptions.list   = {session?: string}
 params.hub.subscriptions.create = {session: string, prompt: string, label?: string}
 params.hub.subscriptions.delete = {subscription: string}
+# snoozed_until with "snooze" only, and required there; seq with "mark_read" only
+params.session.organize = {session: string,
+                           action: "pin" | "unpin" | "snooze" | "unsnooze" | "settle"
+                                 | "reopen" | "archive" | "mark_read",
+                           snoozed_until?: int, seq?: int}
 params.records.subscribe    = {}
 params.records.unsubscribe  = {}
 params.worktrees.list       = {cwd: string}
@@ -297,6 +304,7 @@ result.hub.schedules.delete = {}
 result.hub.subscriptions.list   = {subscriptions: [subscription]}
 result.hub.subscriptions.create = {subscription: subscription, secret: string, path: string}
 result.hub.subscriptions.delete = {}
+result.session.organize    = {record: record}
 result.records.subscribe   = {records: [record], more: bool}
 result.records.unsubscribe = {}
 result.worktrees.list      = {worktrees: [worktree]}
@@ -316,7 +324,11 @@ record   = {session: string, owner: user, project: string | null, title: string,
             labels: [string], visibility: "private" | "hub", archived: bool,
             created_at: int, updated_at: int, cwd: string, model: string,
             prompt: string, active_at: int, parent: parent | null,
-            status: "idle" | "running" | "waiting" | "stopped"}
+            status: "idle" | "running" | "waiting" | "stopped",
+            pinned: bool, snoozed_until: int | null, settled_at: int | null,
+            archived_at: int | null, last_read_seq: int,
+            inbox: "working" | "waiting" | "active" | "settled" | "archived",
+            unread: bool}
 # the link of a child to the call that started it, or of a thread to its session
 parent   = {session: string, kind: "child" | "thread"}
 record_change = {kind: "new" | "changed", record: record}
@@ -367,12 +379,12 @@ data.compaction         = {trigger: "manual" | "auto", tokens_before: int | null
                            tokens_after: int | null}
 data.notice             = {text: string}
 data.ask                = ask
-data.ask_end            = {ask_id: string, outcome: "answered" | "ended"}
+data.ask_end            = {ask_id: string, outcome: "answered" | "ended", actor?: actor}
 data.ui_block           = shown_block
 data.tools_change       = {activated: [string]}
 
 message = {id: string, role: "user" | "assistant" | "tool_result",
-           content: [block], origin?: origin, model?: string,
+           content: [block], origin?: origin, actor?: actor, model?: string,
            stop_reason?: stop_reason, tool_call_id?: string, tool_name?: string,
            is_error?: bool, usage?: usage, ui_blocks?: [ui_block]}
 block     = {type: "text", text: string} | {type: "thinking", thinking: string}
@@ -380,6 +392,7 @@ block     = {type: "text", text: string} | {type: "thinking", thinking: string}
 tool_call = {type: "tool_call", id: string, name: string, arguments: object}
 origin    = {kind: "user" | "background" | "product" | "hook",
              id: string | null}
+actor     = {id: string, name: string}
 stop_reason = "end_turn" | "tool_use" | "max_tokens" | "refused" | "aborted" | "error"
 usage = {input: int, output: int, cache_read: int, cache_write: int,
          cost?: number, cost_kind?: "list" | "billed",
@@ -460,7 +473,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, `docs/features/worktree-sessions.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, the operations `worktrees.list` and `worktrees.remove` with the shape `worktree`, and the error code `dirty_worktree`. Nothing else changes. A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
+23. **Protocol 16** (#981, #979, `docs/features/worktree-sessions.md`, `docs/features/hub.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, the operations `worktrees.list` and `worktrees.remove` with the shape `worktree`, and the error code `dirty_worktree`. It also adds the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, and derived `inbox` and `unread`), the operation `session.organize`, and the optional `actor` of `prompt`, `steer`, `follow_up`, and `answer` (kept on the user message and on `ask_end`). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
 
 ## Bounds
 

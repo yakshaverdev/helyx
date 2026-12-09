@@ -148,12 +148,22 @@ defmodule Helyx.Session.Input do
   def limit(false, id), do: {:error, {:max_output_tokens_unsupported, id}}
 
   @spec origin(keyword()) :: {:ok, Message.origin()} | {:error, :invalid_origin}
-  def origin([]), do: {:ok, %{kind: :user, id: nil}}
+  def origin(opts), do: opts |> Keyword.delete(:actor) |> only_origin()
 
-  def origin(origin: %{kind: :product} = origin),
+  defp only_origin([]), do: {:ok, %{kind: :user, id: nil}}
+
+  defp only_origin(origin: %{kind: :product} = origin),
     do: if(Message.origin?(origin), do: {:ok, origin}, else: {:error, :invalid_origin})
 
-  def origin(_opts), do: {:error, :invalid_origin}
+  defp only_origin(_opts), do: {:error, :invalid_origin}
+
+  @spec actor(keyword()) :: {:ok, Message.actor() | nil} | {:error, :invalid_actor}
+  def actor(opts) do
+    case Keyword.get(opts, :actor) do
+      nil -> {:ok, nil}
+      actor -> if Message.actor?(actor), do: {:ok, actor}, else: {:error, :invalid_actor}
+    end
+  end
 
   # Check byte size before scanning UTF-8.
   @spec text(binary()) :: :ok | {:error, :text_too_large | :invalid_utf8}

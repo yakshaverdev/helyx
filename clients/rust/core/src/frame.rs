@@ -101,6 +101,8 @@ pub enum Reply {
         records: Vec<Record>,
         more: bool,
     },
+    /// The record after a `session.organize`.
+    Record(Box<Record>),
     Empty,
 }
 
@@ -141,6 +143,7 @@ pub const OPS: &[&str] = &[
     "compact",
     "stop",
     "answer",
+    "session.organize",
     "records.subscribe",
     "records.unsubscribe",
     "worktrees.list",
@@ -321,6 +324,11 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             records: list_of(map, "records", "records.subscribe", records::parse_record)?,
             more: boolean(map, "more", "records.subscribe more")?,
         },
+        "session.organize" => Reply::Record(Box::new(records::parse_record(field(
+            map,
+            "record",
+            "session.organize",
+        )?)?)),
         _ => Reply::Empty,
     })
 }

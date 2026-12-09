@@ -18,6 +18,15 @@ defmodule Helyx.Hub.Params do
   @max_record_prompt_bytes 1_024
   # SQLite signed 64-bit integer bound.
   @max_cursor_time 2 ** 63 - 1
+  @plain_actions %{
+    "pin" => :pin,
+    "unpin" => :unpin,
+    "unsnooze" => :unsnooze,
+    "settle" => :settle,
+    "reopen" => :reopen,
+    "archive" => :archive
+  }
+  @organize_actions ["snooze", "mark_read" | Map.keys(@plain_actions)]
 
   @ops %{
     "hub.records.get" => %{
@@ -41,6 +50,16 @@ defmodule Helyx.Hub.Params do
       ],
       across: :one_change,
       answer: {:changes, :session}
+    },
+    "session.organize" => %{
+      params: [
+        {"session", :session, :id, :required},
+        {"action", :action, :organize_action, :required},
+        {"snoozed_until", :snoozed_until, :at, :optional},
+        {"seq", :seq, :seq, :optional}
+      ],
+      across: :organize,
+      answer: :organize
     },
     "hub.records.search" => %{
       params: [
@@ -203,6 +222,20 @@ defmodule Helyx.Hub.Params do
   defp across(:one_change, checked) when map_size(checked) > 1, do: :ok
   defp across(:one_change, _checked), do: :bad_params
 
+  # `snoozed_until` goes with `snooze` only, and is required there; `seq` with `mark_read` only.
+  defp across(:organize, %{action: "snooze"} = checked) do
+    if Map.has_key?(checked, :snoozed_until) and not Map.has_key?(checked, :seq),
+      do: :ok,
+      else: :bad_params
+  end
+
+  defp across(:organize, %{action: action} = checked) do
+    if Map.has_key?(checked, :snoozed_until) or
+         (action != "mark_read" and Map.has_key?(checked, :seq)),
+       do: :bad_params,
+       else: :ok
+  end
+
   defp across(:placeholder, %{template: template}) do
     if length(String.split(template, @placeholder)) == 2, do: :ok, else: :bad_params
   end
@@ -222,6 +255,15 @@ defmodule Helyx.Hub.Params do
 
   defp answer({:or_nil, field}, checked), do: {:ok, Map.get(checked, field)}
 
+  defp answer(:organize, %{session: session, action: "snooze", snoozed_until: at}),
+    do: {:ok, {session, {:snooze, at}}}
+
+  defp answer(:organize, %{session: session, action: "mark_read"} = checked),
+    do: {:ok, {session, {:mark_read, Map.get(checked, :seq)}}}
+
+  defp answer(:organize, %{session: session, action: action}),
+    do: {:ok, {session, Map.fetch!(@plain_actions, action)}}
+
   defp value(:id, value) when is_binary(value), do: {:ok, value}
 
   defp value(:visibility, value) when value in ["private", "hub"], do: {:ok, value}
@@ -230,6 +272,11 @@ defmodule Helyx.Hub.Params do
   defp value(:project, value) when is_binary(value), do: {:ok, value}
 
   defp value(:boolean, value) when is_boolean(value), do: {:ok, value}
+
+  defp value(:organize_action, value) when value in @organize_actions, do: {:ok, value}
+
+  defp value(:seq, value) when is_integer(value) and value in 0..@max_cursor_time//1,
+    do: {:ok, value}
 
   defp value(:limit, value) when is_integer(value) and value in 1..@max_limit, do: {:ok, value}
 

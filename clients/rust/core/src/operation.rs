@@ -1,8 +1,8 @@
 //! The operations that a host sends to a session, typed (`docs/features/
 //! wire-protocol.md`, "Operations"): `prompt`, `steer`, `follow_up`, `abort`,
 //! `stop`, `set_model`, `compact`, the answer of an ask, `start`, `resume`,
-//! `sessions.saved`, `providers.list`, `worktrees.list`, and
-//! `worktrees.remove`. A constructor checks its input, so
+//! `sessions.saved`, `providers.list`, `worktrees.list`, `worktrees.remove`,
+//! and `session.organize`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
@@ -102,6 +102,11 @@ enum Request {
         path: String,
         force: bool,
     },
+    /// An inbox triage of a record of a Hub (`docs/features/hub.md`, "Inbox").
+    Organize {
+        session: String,
+        action: Organize,
+    },
     /// The records feed of the user (`docs/features/live-records.md`).
     RecordsSubscribe,
     RecordsUnsubscribe,
@@ -126,6 +131,38 @@ pub struct NewWorktree {
     pub start_from_origin: bool,
 }
 
+/// The action of a `session.organize`. A time is in Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Organize {
+    Pin,
+    Unpin,
+    /// Hides the record until the time, at most 366 days ahead.
+    Snooze(u64),
+    Unsnooze,
+    Settle,
+    /// Ends a settle or an archive.
+    Reopen,
+    Archive,
+    /// Marks the session read up to the seq of its instance, or up to its
+    /// last turn end that the server knows when none.
+    MarkRead(Option<u64>),
+}
+
+impl Organize {
+    /// The `action` of the params.
+    pub fn name(self) -> &'static str {
+        match self {
+            Organize::Pin => "pin",
+            Organize::Unpin => "unpin",
+            Organize::Snooze(_) => "snooze",
+            Organize::Unsnooze => "unsnooze",
+            Organize::Settle => "settle",
+            Organize::Reopen => "reopen",
+            Organize::Archive => "archive",
+            Organize::MarkRead(_) => "mark_read",
+        }
+    }
+}
 /// Why the core did not make an operation: its input is not one that the
 /// server takes, so nothing goes on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +378,13 @@ impl Operation {
         }))
     }
 
+    /// A `session.organize` of the record of `session` under a Hub.
+    pub fn session_organize(session: &str, action: Organize) -> Operation {
+        Operation(Request::Organize {
+            session: session.to_owned(),
+            action,
+        })
+    }
     /// The records feed of the user (`docs/features/live-records.md`).
     pub fn records_subscribe() -> Operation {
         Operation(Request::RecordsSubscribe)
@@ -368,6 +412,7 @@ impl Operation {
             Request::Providers => "providers.list",
             Request::WorktreesList { .. } => "worktrees.list",
             Request::WorktreesRemove { .. } => "worktrees.remove",
+            Request::Organize { .. } => "session.organize",
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
         }
@@ -383,7 +428,8 @@ impl Operation {
             | Request::Stop { session }
             | Request::SetModel { session, .. }
             | Request::Compact { session, .. }
-            | Request::Answer { session, .. } => Some(session),
+            | Request::Answer { session, .. }
+            | Request::Organize { session, .. } => Some(session),
             Request::Start { .. }
             | Request::Resume { .. }
             | Request::ResumeFolder { .. }
@@ -472,6 +518,18 @@ impl Operation {
                 }
                 if let Some(limit) = saved.limit {
                     pairs.push(("limit".to_owned(), limit.into()));
+                }
+                Json::Object(pairs)
+            }
+            Request::Organize { session, action } => {
+                let mut pairs: Vec<(String, Json)> = vec![
+                    ("session".to_owned(), session.as_str().into()),
+                    ("action".to_owned(), action.name().into()),
+                ];
+                match action {
+                    Organize::Snooze(at) => pairs.push(("snoozed_until".to_owned(), (*at).into())),
+                    Organize::MarkRead(Some(seq)) => pairs.push(("seq".to_owned(), (*seq).into())),
+                    _ => {}
                 }
                 Json::Object(pairs)
             }

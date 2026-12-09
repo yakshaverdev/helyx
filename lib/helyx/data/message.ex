@@ -12,7 +12,8 @@ defmodule Helyx.Message do
   Core sets `id` on every message that joins a session, and `origin` on
   every user message: `%{kind: :user | :background | :product | :hook, id:
   id}` (`docs/features/message-identity.md`). A message that a provider builds
-  for its own wire has neither.
+  for its own wire has neither. A user message may also carry an `actor`, the
+  person of a product who sent it (`actor?/1`), as metadata for clients.
 
   The module also defines the rules of the values in a message and in a
   turn: the stop reason set, the resume id, the JSON round trip,
@@ -47,6 +48,7 @@ defmodule Helyx.Message do
     :content,
     :id,
     :origin,
+    :actor,
     :model,
     :stop_reason,
     :tool_call_id,
@@ -63,6 +65,8 @@ defmodule Helyx.Message do
           kind: :user | :background | :product | :hook,
           id: String.t() | nil
         }
+  @typedoc "The person who sent a user message (`actor?/1`)."
+  @type actor :: %{id: String.t(), name: String.t()}
   @typedoc "A stream event that `add_block/2` adds to assistant content."
   @type block_event ::
           {:text_delta, String.t()} | {:thinking_delta, String.t()} | {:tool_call, ToolCall.t()}
@@ -71,6 +75,7 @@ defmodule Helyx.Message do
           content: [block()],
           id: String.t() | nil,
           origin: origin() | nil,
+          actor: actor() | nil,
           model: String.t() | nil,
           stop_reason: stop_reason() | nil,
           tool_call_id: String.t() | nil,
@@ -86,7 +91,12 @@ defmodule Helyx.Message do
 
   @doc "Builds a user message of the session with a new id and `origin`."
   @spec user(String.t(), origin()) :: t()
-  def user(text, origin), do: %{user(text) | id: Helyx.Session.Id.new(), origin: origin}
+  def user(text, origin), do: user(text, origin, nil)
+
+  @doc "Builds a user message of the session with a new id, `origin`, and `actor`."
+  @spec user(String.t(), origin(), actor() | nil) :: t()
+  def user(text, origin, actor),
+    do: %{user(text) | id: Helyx.Session.Id.new(), origin: origin, actor: actor}
 
   @doc """
   Builds the tool result message for a call from `{:ok, text}` or
@@ -150,6 +160,16 @@ defmodule Helyx.Message do
       do: text_id?(id, @origin_id_max_bytes)
 
   def origin?(_origin), do: false
+
+  @doc """
+  Whether `actor` is a valid actor of a user message or an answer: an `id`
+  and a `name`, each valid UTF-8 of 1 to #{@origin_id_max_bytes} bytes.
+  """
+  @spec actor?(term()) :: boolean()
+  def actor?(%{id: id, name: name} = actor) when map_size(actor) == 2,
+    do: text_id?(id, @origin_id_max_bytes) and text_id?(name, @origin_id_max_bytes)
+
+  def actor?(_actor), do: false
 
   @doc """
   The origin of the continue message of the hook plugin `module`: the kind

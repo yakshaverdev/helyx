@@ -5,7 +5,7 @@
 
 use helyx_client_core::frame::{self, Reply, ServerFrame};
 use helyx_client_core::json::{self, Json, object};
-use helyx_client_core::records::{self, Feed, Record, RecordFrame, Status};
+use helyx_client_core::records::{self, Feed, InboxState, Record, RecordFrame, Status};
 
 mod common;
 use common::{at, load, matches};
@@ -28,6 +28,16 @@ fn status(status: Status) -> &'static str {
     }
 }
 
+fn inbox(state: InboxState) -> &'static str {
+    match state {
+        InboxState::Working => "working",
+        InboxState::Waiting => "waiting",
+        InboxState::Active => "active",
+        InboxState::Settled => "settled",
+        InboxState::Archived => "archived",
+    }
+}
+
 /// The state of the feed in the shape of an `expect` of the fixture.
 fn observe(feed: &Feed) -> Json {
     let strings = |items: Vec<&str>| Json::Array(items.into_iter().map(Json::from).collect());
@@ -41,9 +51,29 @@ fn observe(feed: &Feed) -> Json {
             "statuses",
             strings(feed.rows().iter().map(|row| status(row.status)).collect()),
         ),
+        (
+            "inboxes",
+            strings(
+                feed.rows()
+                    .iter()
+                    .map(|row| inbox(row.inbox.state))
+                    .collect(),
+            ),
+        ),
+        ("unread", flags(feed, |row| row.inbox.unread)),
+        ("pinned", flags(feed, |row| row.inbox.pinned)),
         ("more", Json::Bool(feed.more())),
         ("ended", Json::Bool(feed.ended())),
     ])
+}
+
+fn flags(feed: &Feed, flag: fn(&Record) -> bool) -> Json {
+    Json::Array(
+        feed.rows()
+            .iter()
+            .map(|row| Json::Bool(flag(row)))
+            .collect(),
+    )
 }
 
 fn apply(feed: &mut Feed, parsed: ServerFrame) {
@@ -172,6 +202,7 @@ fn record(session: &str, status: Status, active_at: u64) -> Record {
         active_at,
         parent: None,
         status,
+        inbox: Default::default(),
     }
 }
 

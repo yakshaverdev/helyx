@@ -15,7 +15,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     %{name: name, kind: kind, public_key: key || :crypto.strong_rand_bytes(32), created_at: 1}
   end
 
-  test "a new file gets mode 0600, schema version 4, and opens again after a close", %{
+  test "a new file gets mode 0600, schema version 5, and opens again after a close", %{
     tmp_dir: dir
   } do
     path = Path.join(dir, "hub.db")
@@ -35,10 +35,10 @@ defmodule Helyx.Hub.Store.SQLiteTest do
   test "a file of another schema version stops the open", %{tmp_dir: dir} do
     path = Path.join(dir, "hub.db")
     {:ok, db} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 5")
+    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 6")
     :ok = Exqlite.Sqlite3.close(db)
 
-    assert SQLite.open(path: path) == {:error, {:store_version, 5}}
+    assert SQLite.open(path: path) == {:error, {:store_version, 6}}
   end
 
   test "a store of version 2 opens with its rows and gets the parents and the peers table", %{
@@ -55,7 +55,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [4]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [5]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     row = %{
       session_id: "NEWxxxxxxxxx",
@@ -85,6 +85,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     {:ok, raw} = Exqlite.Sqlite3.open(path)
     :ok = Exqlite.Sqlite3.execute(raw, "DROP TABLE peers")
+    drop_inbox(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 3")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -97,7 +98,60 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [4]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [5]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+
+    :ok = SQLite.close(db)
+  end
+
+  # A file of version 4, the schema before the inbox columns, with an archived row.
+  defp version_4(path) do
+    {:ok, db} = SQLite.open(path: path)
+    :ok = SQLite.add_user(db, user("ann"), 64, :infinity)
+    :ok = SQLite.put_record(db, record("OLDxxxxxxxxx", "annxxxxxxxxx"), :none, :infinity)
+    :ok = SQLite.update_record(db, "OLDxxxxxxxxx", %{archived: true}, :infinity)
+    :ok = SQLite.close(db)
+
+    {:ok, raw} = Exqlite.Sqlite3.open(path)
+    drop_inbox(raw)
+    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 4")
+    :ok = Exqlite.Sqlite3.close(raw)
+  end
+
+  defp drop_inbox(raw) do
+    for column <- ~w(pinned snoozed_until settled_at archived_at last_read_seq),
+        do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE records DROP COLUMN #{column}")
+  end
+
+  test "a store of version 4 gets the inbox columns; an archived row gets archived_at", %{
+    tmp_dir: dir
+  } do
+    path = Path.join(dir, "hub.db")
+    version_4(path)
+
+    {:ok, db} = SQLite.open(path: path)
+    assert {:ok, [5]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+
+    assert {:ok, %{archived: true, archived_at: at, updated_at: at} = row} =
+             SQLite.record(db, "OLDxxxxxxxxx")
+
+    assert %{pinned: false, snoozed_until: nil, settled_at: nil, last_read_seq: 0} = row
+    :ok = SQLite.close(db)
+  end
+
+  test "organize sets the inbox columns and leaves updated_at; a missing row is not_found" do
+    {:ok, db} = SQLite.open(path: nil)
+    :ok = SQLite.add_user(db, user("ann"), 64, :infinity)
+    :ok = SQLite.put_record(db, record("Sxxxxxxxxxxx", "annxxxxxxxxx"), :none, :infinity)
+    changes = %{pinned: true, snoozed_until: 900, settled_at: 50, last_read_seq: 7}
+
+    assert :ok = SQLite.organize_record(db, "Sxxxxxxxxxxx", changes, :infinity)
+    assert {:ok, %{updated_at: 10} = row} = SQLite.record(db, "Sxxxxxxxxxxx")
+    assert Map.take(row, Map.keys(changes)) == changes
+
+    assert :ok = SQLite.organize_record(db, "Sxxxxxxxxxxx", %{}, :infinity)
+
+    assert SQLite.organize_record(db, "AAAAAAAAAAAA", %{pinned: true}, :infinity) ==
+             {:error, :not_found}
 
     :ok = SQLite.close(db)
   end

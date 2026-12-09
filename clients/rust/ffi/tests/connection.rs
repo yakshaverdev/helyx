@@ -70,7 +70,7 @@ fn record(session: &str, title: &str, status: &str, parent: Option<&str>) -> Str
         Some(id) => format!(r#"{{"session":"{id}","kind":"child"}}"#),
     };
     format!(
-        r#"{{"session":"{session}","owner":{{"id":"u1","name":"ada"}},"project":null,"title":"{title}","labels":[],"visibility":"private","archived":false,"created_at":1,"updated_at":1,"cwd":"/r/{session}","model":"fake/echo","prompt":"the prompt","active_at":1,"parent":{parent},"status":"{status}"}}"#
+        r#"{{"session":"{session}","owner":{{"id":"u1","name":"ada"}},"project":null,"title":"{title}","labels":[],"visibility":"private","archived":false,"created_at":1,"updated_at":1,"cwd":"/r/{session}","model":"fake/echo","prompt":"the prompt","active_at":1,"parent":{parent},"status":"{status}","pinned":false,"snoozed_until":null,"settled_at":null,"archived_at":null,"last_read_seq":0,"inbox":"active","unread":false}}"#
     )
 }
 

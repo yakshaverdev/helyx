@@ -23,6 +23,7 @@ pub mod records;
 pub mod seq;
 pub mod transcript;
 pub mod ui_block;
+pub mod undo;
 pub mod usage;
 pub mod vocabulary;
 

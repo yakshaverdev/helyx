@@ -439,6 +439,41 @@ defmodule Helyx.Transport.WebSocketTest do
                Client.request(socket, "5", "abort", %{"session" => id})
     end
 
+    test "a prompt with an actor keeps it on its user message; a bad actor is bad_params",
+         %{port: port} do
+      socket = Client.open(port)
+      actor = %{"id" => "u1", "name" => "Ada"}
+
+      %{"result" => %{"session" => id}} =
+        Client.request(socket, "1", "start", %{"cwd" => File.cwd!(), "model" => "fake/echo"})
+
+      for bad <- [
+            %{"id" => "u1"},
+            %{"id" => "", "name" => "Ada"},
+            "u1",
+            %{"id" => 1, "name" => "a"}
+          ] do
+        assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
+                 Client.request(socket, "2", "prompt", %{
+                   "session" => id,
+                   "text" => "hi",
+                   "actor" => bad
+                 })
+      end
+
+      assert %{"ok" => true} =
+               Client.request(socket, "3", "prompt", %{
+                 "session" => id,
+                 "text" => "hi",
+                 "actor" => actor
+               })
+
+      assert %{"result" => %{"snapshot" => %{"messages" => [user | _]}}} =
+               Client.request(socket, "4", "subscribe", %{"session" => id})
+
+      assert %{"role" => "user", "actor" => ^actor, "origin" => %{"kind" => "user"}} = user
+    end
+
     # The wire does not carry the stop report of `Helyx.Sessions.stop/1` (#752).
     test "a stop with a handle that is not released answers {}", %{core: core, port: port} do
       socket = Client.open(port)
