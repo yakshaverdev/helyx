@@ -287,6 +287,40 @@ defmodule Helyx.Hub.AccessTest do
       assert %{"ok" => true} = Client.request(ann, "3", "abort", %{"session" => session})
     end
 
+    test "the checkpoints of a session are its owner's; another user's are a missing session",
+         context do
+      repo = Path.join(context.tmp_dir, "repo")
+      File.mkdir_p!(repo)
+      {_out, 0} = System.cmd("git", ["init", "--quiet", repo], stderr_to_stdout: true)
+      {_ann, token} = user(context.hub, "ann")
+      ann = open(context.port, token)
+      start = %{"cwd" => repo, "model" => "fake/echo"}
+      %{"result" => %{"session" => session}} = Client.request(ann, "1", "start", start)
+      {:ok, _made} = Helyx.Checkpoint.capture(repo, session, "t1", hold: false)
+
+      assert %{"result" => %{"checkpoints" => [%{"turn_id" => "t1"}]}} =
+               Client.request(ann, "2", "checkpoints.list", %{"session" => session})
+
+      assert %{"result" => %{"restored" => true}} =
+               Client.request(ann, "3", "checkpoints.restore", %{
+                 "session" => session,
+                 "turn_id" => "t1"
+               })
+
+      owner = open(context.port)
+
+      for {op, params} <- [
+            {"checkpoints.list", %{}},
+            {"checkpoints.diff", %{"from" => "t1"}},
+            {"checkpoints.restore", %{"turn_id" => "t1"}}
+          ] do
+        refused = Client.request(owner, "r", op, Map.put(params, "session", session))
+        missing = Client.request(owner, "m", op, Map.put(params, "session", @missing))
+        assert refused["error"] == missing["error"], op
+        assert refused["error"]["code"] == "session_not_found"
+      end
+    end
+
     test "a start of a user with a cwd of 0 or over 4,096 bytes is bad_params", context do
       {_ann, token} = user(context.hub, "ann")
       ann = open(context.port, token)

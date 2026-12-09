@@ -36,7 +36,8 @@ defmodule Helyx.Hub.RefusalTest do
                   hub.records.get hub.records.update hub.records.delete
                   hub.schedules.create hub.schedules.list
                   hub.subscriptions.create hub.subscriptions.list session.organize
-                  session.aside session.handoff)
+                  session.aside session.handoff
+                  checkpoints.list checkpoints.diff checkpoints.restore)
   @project_ops ~w(hub.projects.update hub.projects.delete hub.records.update hub.records.search)
   @token_ops ~w(hub.tokens.revoke)
   @schedule_ops ~w(hub.schedules.delete)
@@ -177,6 +178,13 @@ defmodule Helyx.Hub.RefusalTest do
         {"session.handoff", %{}},
         {"session.handoff", %{"goal" => String.duplicate("a", 65_537)}},
         {"session.handoff", %{"goal" => 1}},
+        {"checkpoints.list", %{}},
+        {"checkpoints.list", %{"x" => 1}},
+        {"checkpoints.diff", %{"from" => "t1"}},
+        {"checkpoints.diff", %{"from" => "refs/helyx/checkpoints/other/t1"}},
+        {"checkpoints.diff", %{}},
+        {"checkpoints.restore", %{"turn_id" => "t1"}},
+        {"checkpoints.restore", %{}},
         {"resume", %{}},
         {"resume", %{"x" => 1}},
         {"session.organize", %{"action" => "pin"}},

@@ -9,7 +9,7 @@ defmodule Helyx.Hub.Access do
   # 6s wire deadline minus 500ms reply margin so writes commit before timeout or not at all.
   @run_ms 6_000 - 500
 
-  @read_ops ~w(subscribe history session.aside session.handoff)
+  @read_ops ~w(subscribe history session.aside session.handoff checkpoints.list checkpoints.diff)
   @text_ops ~w(prompt steer follow_up)
   @write_ops ~w(abort set_model set_mode compact answer stop)
   @param_ops Params.ops()
@@ -88,6 +88,10 @@ defmodule Helyx.Hub.Access do
         ),
         params
       )
+
+  # A restore writes the folder of the session, not the session process.
+  def check(arg, auth, "checkpoints.restore", %{"session" => id} = params),
+    do: passed(Hub.call(arg.hub, {:session, auth, :write, id, exists?(arg, id), nil}), params)
 
   def check(arg, auth, op, %{"session" => id} = params) when op in @write_ops,
     do: passed(Hub.call(arg.hub, {:session, auth, :write, id, running?(arg, id), nil}), params)

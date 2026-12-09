@@ -7,7 +7,9 @@
 mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
-use helyx_client_core::frame::{GitFile, Provider, Reply, SearchHit, StartedWorktree, Worktree};
+use helyx_client_core::frame::{
+    CheckpointInfo, GitFile, Provider, Reply, SearchHit, StartedWorktree, Worktree,
+};
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
@@ -222,6 +224,26 @@ fn each_operation_gives_the_params_of_the_schema() {
             Operation::git_push("/r").unwrap(),
             "git.push",
             r#"{"cwd":"/r"}"#,
+        ),
+        (
+            Operation::checkpoints_list("s1"),
+            "checkpoints.list",
+            r#"{"session":"s1"}"#,
+        ),
+        (
+            Operation::checkpoints_diff("s1", "t1", None).unwrap(),
+            "checkpoints.diff",
+            r#"{"session":"s1","from":"t1"}"#,
+        ),
+        (
+            Operation::checkpoints_diff("s1", "refs/helyx/checkpoints/s1/t1", Some("t2")).unwrap(),
+            "checkpoints.diff",
+            r#"{"session":"s1","from":"refs/helyx/checkpoints/s1/t1","to":"t2"}"#,
+        ),
+        (
+            Operation::checkpoints_restore("s1", "t1"),
+            "checkpoints.restore",
+            r#"{"session":"s1","turn_id":"t1"}"#,
         ),
         (
             Operation::session_organize("s1", Organize::Pin),
@@ -473,6 +495,10 @@ fn the_deadline_is_the_table_of_the_wire() {
     assert_eq!(deadline("git.diff"), ms(65_000));
     assert_eq!(deadline("git.commit"), ms(95_000));
     assert_eq!(deadline("git.push"), ms(80_000));
+    // Git commands of 30 s: two to list, five to diff, seven to restore.
+    assert_eq!(deadline("checkpoints.list"), ms(70_000));
+    assert_eq!(deadline("checkpoints.diff"), ms(160_000));
+    assert_eq!(deadline("checkpoints.restore"), ms(220_000));
     // The server bounds the open of a session itself.
     assert_eq!(deadline("start"), None);
     assert_eq!(deadline("resume"), None);
@@ -828,6 +854,99 @@ fn the_git_replies_give_the_diff_the_sha_and_the_output() {
     ]}})
     .to_string();
     assert!(client.receive(&reply).is_err());
+}
+
+#[test]
+fn a_checkpoints_diff_takes_only_checkpoints_of_its_session() {
+    for (from, to) in [
+        ("", None),
+        ("t1", Some("")),
+        ("refs/helyx/checkpoints/s2/t1", None),
+        ("refs/helyx/checkpoints/s1x/t1", None),
+        ("refs/helyx/checkpoints/s1", None),
+        ("t1", Some("refs/helyx/checkpoints/other/t2")),
+    ] {
+        assert_eq!(
+            Operation::checkpoints_diff("s1", from, to),
+            Err(Invalid::Checkpoint),
+            "{from:?} {to:?}"
+        );
+    }
+    let operation = Operation::checkpoints_diff("s1", "t1", None).unwrap();
+    assert_eq!(operation.session(), Some("s1"));
+    assert_eq!(
+        Operation::checkpoints_restore("s1", "t1").session(),
+        Some("s1")
+    );
+}
+
+#[test]
+fn the_checkpoint_replies_give_the_list_the_diff_and_the_restore() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client.perform(Operation::checkpoints_list("s1")).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"checkpoints": [
+        {"turn_id": "t2", "ref": "refs/helyx/checkpoints/s1/t2", "sha": "b", "created_at": 2},
+        {"turn_id": "t1", "ref": "refs/helyx/checkpoints/s1/t1", "sha": "a", "created_at": 1}
+    ]}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::CheckpointsList(vec![
+                CheckpointInfo {
+                    turn_id: "t2".into(),
+                    ref_name: "refs/helyx/checkpoints/s1/t2".into(),
+                    sha: "b".into(),
+                    created_at: 2,
+                },
+                CheckpointInfo {
+                    turn_id: "t1".into(),
+                    ref_name: "refs/helyx/checkpoints/s1/t1".into(),
+                    sha: "a".into(),
+                    created_at: 1,
+                },
+            ]))
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::checkpoints_diff("s1", "t1", Some("t2")).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true,
+        "result": {"diff": "-a\n+b\n", "truncated": true}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::CheckpointsDiff {
+                diff: "-a\n+b\n".into(),
+                truncated: true
+            })
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::checkpoints_restore("s1", "t1"))
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true,
+        "result": {"restored": true, "turn_id": "t1"}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::CheckpointsRestore {
+                turn_id: "t1".into()
+            })
+        }]
+    );
+
+    // A checkpoint with no created_at is a break.
+    let (id, _) = client.perform(Operation::checkpoints_list("s1")).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"checkpoints": [
+        {"turn_id": "t1", "ref": "r", "sha": "a"}
+    ]}});
+    assert!(client.receive(&reply.to_string()).is_err());
 }
 
 #[test]

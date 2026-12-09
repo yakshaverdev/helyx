@@ -1,7 +1,7 @@
 defmodule Helyx.Transport.WebSocket.Ops do
   @moduledoc false
 
-  alias Helyx.{Git, Session, Worktree}
+  alias Helyx.{Checkpoint, Git, Session, Worktree}
   alias Helyx.Transport.WebSocket.{Bounds, Outbound, Wire}
 
   @default_tail 200
@@ -88,6 +88,18 @@ defmodule Helyx.Transport.WebSocket.Ops do
            }
          ],
          "git.push" => [params: %{"cwd" => {:required, :string}}],
+         "checkpoints.list" => [params: %{"session" => {:required, :string}}],
+         "checkpoints.diff" => [
+           params: %{
+             "session" => {:required, :string},
+             "from" => {:required, :string},
+             "to" => {:optional, :string}
+           },
+           slot: true
+         ],
+         "checkpoints.restore" => [
+           params: %{"session" => {:required, :string}, "turn_id" => {:required, :string}}
+         ],
          "voice.transcribe" => [
            params: %{
              "audio" => {:required, :audio},
@@ -399,6 +411,47 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  defp call(core, "checkpoints.list", values) do
+    fn ->
+      session = values["session"]
+
+      with {:ok, cwd} <- session_cwd(core, session) do
+        case Checkpoint.list(cwd, session, hold: false) do
+          {:ok, items} -> {:ok, %{"checkpoints" => Enum.map(items, &checkpoint/1)}}
+          {:error, text} -> {:error, "failed", text}
+        end
+      end
+    end
+  end
+
+  defp call(core, "checkpoints.diff", values) do
+    fn ->
+      session = values["session"]
+
+      with {:ok, from} <- checkpoint_ref(session, values["from"]),
+           {:ok, to} <- checkpoint_ref(session, values["to"]),
+           {:ok, cwd} <- session_cwd(core, session) do
+        case Checkpoint.diff(cwd, from, to, hold: false) do
+          {:ok, diff} -> {:ok, Wire.value(diff)}
+          {:error, text} -> {:error, "failed", text}
+        end
+      end
+    end
+  end
+
+  defp call(core, "checkpoints.restore", values) do
+    fn ->
+      %{"session" => session, "turn_id" => turn_id} = values
+
+      with {:ok, cwd} <- session_cwd(core, session) do
+        case Checkpoint.restore(cwd, session, turn_id, hold: false) do
+          :ok -> {:ok, %{"restored" => true, "turn_id" => turn_id}}
+          {:error, text} -> {:error, "failed", text}
+        end
+      end
+    end
+  end
+
   defp call(core, "voice.transcribe", values) do
     fn ->
       opts = Application.get_env(:helyx_plugins, :voice, [])
@@ -657,6 +710,41 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
     opts = Keyword.merge(opts, Enum.reject(wire, fn {_key, value} -> is_nil(value) end))
     if opts[:cleanup_model], do: Keyword.put(opts, :core, core), else: opts
+  end
+
+  @checkpoint_prefix "refs/helyx/checkpoints/"
+
+  # A turn id names a checkpoint of the session; a full ref must be one of it.
+  defp checkpoint_ref(_session, nil), do: {:ok, nil}
+
+  defp checkpoint_ref(session, @checkpoint_prefix <> rest = ref) do
+    if String.starts_with?(rest, session <> "/"), do: {:ok, ref}, else: :bad_params
+  end
+
+  defp checkpoint_ref(session, turn_id),
+    do: {:ok, @checkpoint_prefix <> session <> "/" <> turn_id}
+
+  # The folder of a saved session, else of a live one when the Core keeps no store.
+  defp session_cwd(core, id) do
+    with dir when dir != nil <- Helyx.Core.config(core, :sessions_dir),
+         {:ok, %{cwd: cwd}} <- Helyx.Store.find(Helyx.Core.store(core), id) do
+      {:ok, cwd}
+    else
+      _missing ->
+        case Enum.find(Helyx.Sessions.list_live(core), &(&1.id == id)) do
+          %{cwd: cwd} -> {:ok, cwd}
+          nil -> {:error, :session_not_found}
+        end
+    end
+  end
+
+  defp checkpoint(item) do
+    %{
+      "turn_id" => item.turn_id,
+      "ref" => item.ref,
+      "sha" => item.sha,
+      "created_at" => DateTime.to_unix(item.created_at, :millisecond)
+    }
   end
 
   defp transcribed({:ok, text}), do: {:ok, %{"text" => text}}

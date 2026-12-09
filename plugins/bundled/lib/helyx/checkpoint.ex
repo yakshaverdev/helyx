@@ -18,7 +18,9 @@ defmodule Helyx.Checkpoint do
   @diff_bytes 524_288
   @list_bytes 262_144
   @output_bytes 4_096
-  @id ~r/\A[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\z/
+  # A session or turn id is base64url (`Helyx.Session.Id`), so it can start
+  # with '-'; it only ever goes to git inside a ref, never as an argument.
+  @id ~r/\A[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}\z/
   @identity [
     {"GIT_AUTHOR_NAME", "Helyx"},
     {"GIT_AUTHOR_EMAIL", "helyx@localhost"},
@@ -148,7 +150,7 @@ defmodule Helyx.Checkpoint do
        else:
          {:error,
           "a checkpoint id must be 1 to 128 bytes of letters, digits, '.', '_', and '-', " <>
-            "start with a letter, digit, or '_', and have no '..'"}
+            "not start with '.', and have no '..'"}
   end
 
   defp check_id(_id), do: {:error, "a checkpoint id must be a string"}
@@ -212,12 +214,27 @@ defmodule Helyx.Checkpoint do
 
     try do
       case File.cp(repo.index, tmp) do
-        copied when copied in [:ok, {:error, :enoent}] -> fun.(Keyword.put(opts, :env, env))
-        {:error, reason} -> {:error, "the index was not copied: #{:file.format_error(reason)}"}
+        :ok ->
+          keep_mtime(repo.index, tmp)
+          fun.(Keyword.put(opts, :env, env))
+
+        {:error, :enoent} ->
+          fun.(Keyword.put(opts, :env, env))
+
+        {:error, reason} ->
+          {:error, "the index was not copied: #{:file.format_error(reason)}"}
       end
     after
       File.rm(tmp)
     end
+  end
+
+  # Git trusts a stat entry only when the file is older than the index; a copy
+  # with a new mtime would hide a same-size edit made in the second of the
+  # index. The copy gets the index's mtime, cut to the second (no later).
+  defp keep_mtime(index, copy) do
+    with {:ok, %File.Stat{mtime: mtime}} <- File.stat(index, time: :posix),
+         do: File.touch(copy, mtime)
   end
 
   defp commit(top, tree, opts) do

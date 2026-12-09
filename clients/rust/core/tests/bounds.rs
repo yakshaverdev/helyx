@@ -29,6 +29,9 @@ fn the_client_has_the_bounds_of_the_file() {
         ("git.diff", "git.diff"),
         ("git.commit", "git.commit"),
         ("git.push", "git.push"),
+        ("checkpoints.list", "checkpoints.list"),
+        ("checkpoints.diff", "checkpoints.diff"),
+        ("checkpoints.restore", "checkpoints.restore"),
         ("voice.transcribe", "voice.transcribe"),
     ] {
         let ms = operation::deadline(op).unwrap().as_millis() as u64;
