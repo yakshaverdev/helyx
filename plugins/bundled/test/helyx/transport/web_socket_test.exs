@@ -397,8 +397,14 @@ defmodule Helyx.Transport.WebSocketTest do
 
       assert fake == %{"id" => "fake", "kind" => "api", "available" => true, "models" => []}
 
-      assert %{"id" => "codex", "kind" => "harness", "available" => available, "models" => []} =
-               codex
+      assert %{
+               "id" => "codex",
+               "kind" => "harness",
+               "available" => available,
+               "models" => codex_models
+             } = codex
+
+      assert codex_models != [] and codex_models == Enum.sort(codex_models)
 
       assert available ==
                (System.find_executable("codex") != nil and

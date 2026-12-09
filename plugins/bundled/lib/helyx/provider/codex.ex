@@ -25,7 +25,7 @@ defmodule Helyx.Provider.Codex do
   defdelegate release(handles, mode, deadline), to: HarnessIO
 
   @doc false
-  def status, do: HarnessIO.status("codex")
+  def status, do: HarnessIO.status("codex", "openai")
 
   @impl true
   def init(model, _tools, opts) do

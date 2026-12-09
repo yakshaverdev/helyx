@@ -32,7 +32,7 @@ defmodule Helyx.Provider.ClaudeCode do
   defdelegate release(handles, mode, deadline), to: HarnessIO
 
   @doc false
-  def status, do: HarnessIO.status("claude")
+  def status, do: HarnessIO.status("claude", "anthropic")
 
   @impl true
   def init(model, _tools, opts) do
