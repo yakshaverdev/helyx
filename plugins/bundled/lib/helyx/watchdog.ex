@@ -35,7 +35,7 @@ defmodule Helyx.Watchdog do
     options = [{:env, unset ++ env} | options]
     port = Port.open({:spawn_executable, exe}, options)
     values = opts |> Keyword.get(:env, []) |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
-    handshake(port, nonce, values, Keyword.get(opts, :deadline))
+    handshake(port, nonce, values, Keyword.get(opts, :deadline), Keyword.get(opts, :hold, true))
   end
 
   @late "the perl watchdog gave no marker before the deadline"
@@ -47,13 +47,14 @@ defmodule Helyx.Watchdog do
       else: :binary.bin_to_list(value)
   end
 
-  defp handshake(port, nonce, values, deadline) do
+  # `hold: false` leaves the handles with the caller, which has no tool hands and releases them itself.
+  defp handshake(port, nonce, values, deadline, hold?) do
     # Hold the watchdog as `:watchdog` so release waits for it to reap the command before KILLing it.
     watchdog =
       case Port.info(port, :os_pid) do
         {:os_pid, os_pid} ->
           handle = {:watchdog, os_pid, Helyx.Watchdog.Group.record()}
-          Helyx.Tool.hold(handle)
+          hold(handle, hold?)
           [handle]
 
         nil ->
@@ -62,31 +63,34 @@ defmodule Helyx.Watchdog do
 
     case read_marker(port, nonce, "", "", deadline) do
       :deadline ->
-        let_go(port, watchdog)
+        let_go(port, watchdog, hold?)
         {:error, @late}
 
       {:not_started, acc} ->
         case read_to_exit(port, acc, deadline) do
           :deadline ->
-            let_go(port, watchdog)
+            let_go(port, watchdog, hold?)
             {:error, @late}
 
           reason ->
-            let_go(port, watchdog)
+            let_go(port, watchdog, hold?)
             {:error, Helyx.Text.cap(Mask.mask(reason, values), @reason_max_bytes, :tail)}
         end
 
       {:no_marker, text} ->
-        let_go(port, watchdog)
+        let_go(port, watchdog, hold?)
         reason = "the perl watchdog gave no marker: " <> preamble(text, values)
         {:error, Helyx.Text.cap(reason, @reason_max_bytes, :head)}
 
       {group, pre} ->
         handle = {:command, group, Helyx.Watchdog.Group.record()}
-        Helyx.Tool.hold(handle)
+        hold(handle, hold?)
         go(port, pre, [handle | watchdog], deadline)
     end
   end
+
+  defp hold(handle, true), do: Helyx.Tool.hold(handle)
+  defp hold(_handle, false), do: :ok
 
   # Skip the go-ahead write if the deadline passed while holding the command group.
   defp go(port, pre, handles, deadline) do
@@ -102,10 +106,10 @@ defmodule Helyx.Watchdog do
   @gone_ms 100
 
   # Failed starts return no handles, so release and unhold the watchdog if confirmed gone.
-  defp let_go(port, watchdog) do
+  defp let_go(port, watchdog, hold?) do
     close(port)
     gone = watchdog -- release(watchdog)
-    if gone != [], do: Helyx.Tool.unhold(gone)
+    if hold? and gone != [], do: Helyx.Tool.unhold(gone)
   end
 
   defp release(watchdog) do

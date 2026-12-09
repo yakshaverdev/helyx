@@ -1,7 +1,7 @@
 defmodule Helyx.Transport.WebSocket.Ops do
   @moduledoc false
 
-  alias Helyx.Session
+  alias Helyx.{Session, Worktree}
   alias Helyx.Transport.WebSocket.{Bounds, Outbound, Wire}
 
   @default_tail 200
@@ -32,12 +32,20 @@ defmodule Helyx.Transport.WebSocket.Ops do
            run: true
          ],
          "start" => [
-           params: %{"cwd" => {:required, :string}, "model" => {:optional, :string}},
+           params: %{
+             "cwd" => {:required, :string},
+             "model" => {:optional, :string},
+             "worktree" => {:optional, :worktree}
+           },
            deadline: :infinity,
            result: true,
            release: true
          ],
          "resume" => [params: nil, deadline: :infinity, result: true, release: true],
+         "worktrees.list" => [params: %{"cwd" => {:required, :string}}],
+         "worktrees.remove" => [
+           params: %{"path" => {:required, :string}, "force" => {:optional, :bool}}
+         ],
          "prompt" => [params: @prompt_params],
          "steer" => [params: @prompt_params],
          "follow_up" => [params: @prompt_params],
@@ -227,8 +235,42 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  defp call(core, "start", %{"worktree" => worktree} = values) do
+    fn ->
+      opts = [start_from_origin: worktree.start_from_origin, hold: false]
+
+      case Worktree.create(values["cwd"], worktree.branch, worktree.base, opts) do
+        {:ok, made} ->
+          values = values |> Map.delete("worktree") |> Map.put("cwd", Worktree.cwd(made))
+          core |> Helyx.Sessions.start(keyword(values)) |> started() |> in_worktree(made)
+
+        {:error, text} ->
+          {:error, "start_failed", text}
+      end
+    end
+  end
+
   defp call(core, "start", values),
     do: fn -> core |> Helyx.Sessions.start(keyword(values)) |> started() end
+
+  defp call(_core, "worktrees.list", values) do
+    fn ->
+      case Worktree.list(values["cwd"], hold: false) do
+        {:ok, items} -> {:ok, %{"worktrees" => Enum.map(items, &Wire.value/1)}}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
+
+  defp call(_core, "worktrees.remove", values) do
+    fn ->
+      case Worktree.remove(values["path"], force: Map.get(values, "force", false), hold: false) do
+        :ok -> :ok
+        {:error, :dirty_worktree} -> {:error, "dirty_worktree", "the worktree has changes"}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
 
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
     do: call(core, op, values, &plain_load(core, op, &1))
@@ -309,6 +351,16 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp cast(core, :session, id) when is_binary(id),
     do: {:ok, %Session{id: id, core: core}}
 
+  defp cast(_core, :worktree, %{"branch" => branch} = worktree) when is_binary(branch) do
+    base = Map.get(worktree, "base")
+    origin = Map.get(worktree, "start_from_origin", false)
+
+    if Enum.all?(Map.keys(worktree), &(&1 in ~w(branch base start_from_origin))) and
+         (is_nil(base) or is_binary(base)) and is_boolean(origin),
+       do: {:ok, %{branch: branch, base: base, start_from_origin: origin}},
+       else: :bad_params
+  end
+
   defp cast(_core, :origin, nil), do: {:ok, nil}
 
   defp cast(_core, :origin, %{"kind" => "product", "id" => id} = origin)
@@ -368,6 +420,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
     Helyx.Reason.log_term("wire start failed", reason)
     {:error, "start_failed", Helyx.Reason.text(reason)}
   end
+
+  defp in_worktree({:ok, result}, made),
+    do: {:ok, Map.put(result, "worktree", %{"path" => made.path, "branch" => made.branch})}
+
+  # The worktree stays after a failed start: `worktrees.list` shows it.
+  defp in_worktree(error, _made), do: error
 
   defp live(%Helyx.Sessions.Live{} = live) do
     %{

@@ -113,10 +113,7 @@ defmodule Helyx.Tool.SessionCreate do
 
   defp cwd(nil, folder), do: folder
 
-  defp cwd(worktree, _folder) do
-    nested = Path.expand(worktree.rel, worktree.path)
-    if File.dir?(nested), do: nested, else: worktree.path
-  end
+  defp cwd(worktree, _folder), do: Worktree.cwd(worktree)
 
   defp start(env, cwd, mode_opts) do
     opts = [

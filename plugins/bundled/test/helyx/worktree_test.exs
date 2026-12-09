@@ -208,6 +208,75 @@ defmodule Helyx.WorktreeTest do
     assert String.ends_with?(setup, "END")
   end
 
+  test "start_from_origin fetches the remote default branch and starts on it", %{
+    repo: repo,
+    tmp_dir: dir
+  } do
+    clone = Path.join(dir, "clone")
+    git!(dir, ["clone", "--quiet", repo, clone])
+    File.write!(Path.join(repo, "later"), "")
+    commit(repo, "later")
+    remote_head = git(repo, ["rev-parse", "HEAD"])
+
+    assert {:ok, %{path: path}} = Worktree.create(clone, "fresh", nil, start_from_origin: true)
+    assert git(path, ["rev-parse", "HEAD"]) == remote_head
+
+    assert {:ok, %{branch: "helyx/fresh", head: ^remote_head, ahead: 0, behind: 0, dirty: 0}} =
+             Worktree.status(path)
+  end
+
+  test "start_from_origin with no remote starts at HEAD", %{repo: repo} do
+    assert {:ok, %{path: path}} = Worktree.create(repo, "local", nil, start_from_origin: true)
+    assert git(path, ["rev-parse", "HEAD"]) == git(repo, ["rev-parse", "HEAD"])
+    assert {:ok, %{ahead: nil, behind: nil}} = Worktree.status(path)
+  end
+
+  test "list gives the main checkout first, then each worktree with its status", %{repo: repo} do
+    assert {:ok, %{path: path}} = Worktree.create(repo, "listed", nil)
+    File.write!(Path.join(path, "new"), "")
+
+    assert {:ok, [main, listed]} = Worktree.list(repo)
+    assert %{path: ^repo, dirty: 0} = main
+    assert %{path: ^path, branch: "helyx/listed", dirty: 1, ahead: nil} = listed
+    assert listed.head == git(repo, ["rev-parse", "HEAD"])
+  end
+
+  test "remove refuses a dirty worktree unless forced, and keeps the branch", %{repo: repo} do
+    assert {:ok, %{path: path}} = Worktree.create(repo, "gone", nil)
+    File.write!(Path.join(path, "new"), "")
+
+    assert {:error, :dirty_worktree} = Worktree.remove(path)
+    assert File.dir?(path)
+
+    assert :ok = Worktree.remove(path, force: true)
+    refute File.exists?(path)
+    assert {:ok, [_main]} = Worktree.list(repo)
+    assert git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/helyx/gone"]) != ""
+  end
+
+  test "remove refuses the main checkout and a path outside the root", %{repo: repo, root: root} do
+    assert {:error, text} = Worktree.remove(repo)
+    assert text =~ "not a worktree that Helyx made"
+
+    inside = Path.join(root, "x")
+    File.mkdir_p!(inside)
+    assert {:error, text} = Worktree.remove(inside)
+    assert text =~ "not"
+  end
+
+  test "with hold: false, a caller with no hands makes, lists, and removes a worktree", %{
+    repo: repo
+  } do
+    task =
+      Task.async(fn ->
+        with {:ok, %{path: path}} <- Worktree.create(repo, "free", nil, hold: false),
+             {:ok, [_main, %{path: ^path}]} <- Worktree.list(repo, hold: false),
+             do: Worktree.remove(path, hold: false)
+      end)
+
+    assert Task.await(task, 60_000) == :ok
+  end
+
   defp repo(dir) do
     File.mkdir_p!(dir)
     git!(dir, ["init"])

@@ -29,11 +29,11 @@ The plugins that ship with Helyx live in one Mix project, `plugins/bundled` (app
 
 ## Architecture
 
-One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 16; `docs/features/wire-protocol.md`). Shipped clients include the bundled TUI (via `Helyx.Client.Wire`), the GPUI desktop app (`clients/rust/app`), and the SwiftUI iOS app (`clients/ios`), with the native apps sharing `clients/rust/core` + `net` + `ffi`.
+One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 17; `docs/features/wire-protocol.md`). Shipped clients include the bundled TUI (via `Helyx.Client.Wire`), the GPUI desktop app (`clients/rust/app`), and the SwiftUI iOS app (`clients/ios`), with the native apps sharing `clients/rust/core` + `net` + `ffi`.
 
 ```text
 Clients (TUI via Helyx.Client.Wire, GPUI desktop, SwiftUI iOS)
-  ↕ the wire: WebSocket, JSON frames (protocol 16)
+  ↕ the wire: WebSocket, JSON frames (protocol 17)
 Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
   ├── Session processes (OTP supervised)
   ├── Helyx.Store (SQLite WAL)

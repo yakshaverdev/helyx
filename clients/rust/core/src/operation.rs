@@ -1,7 +1,8 @@
 //! The operations that a host sends to a session, typed (`docs/features/
 //! wire-protocol.md`, "Operations"): `prompt`, `steer`, `follow_up`, `abort`,
 //! `stop`, `set_model`, `compact`, the answer of an ask, `start`, `resume`,
-//! `sessions.saved`, and `providers.list`. A constructor checks its input, so
+//! `sessions.saved`, `providers.list`, `worktrees.list`, and
+//! `worktrees.remove`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
@@ -28,6 +29,10 @@ pub const MAX_LIMIT: u64 = 256;
 /// The bytes of a folder that a `start` or a `resume` takes: the longest
 /// path of macOS (`PATH_MAX`), so a field cannot grow past a path.
 pub const MAX_CWD_BYTES: usize = 1_024;
+/// The largest branch name of a new worktree (`Helyx.Worktree`).
+pub const MAX_BRANCH_BYTES: usize = 64;
+/// The largest base of a new worktree (`Helyx.Worktree`).
+pub const MAX_BASE_BYTES: usize = 256;
 
 /// An operation that the host sends, with its checks done. Its fields are
 /// private, so the only way to make one is a constructor, which checks its
@@ -75,6 +80,7 @@ enum Request {
     Start {
         cwd: String,
         model: Option<String>,
+        worktree: Option<NewWorktree>,
     },
     /// A `resume` of a session id.
     Resume {
@@ -87,6 +93,15 @@ enum Request {
     Saved(Saved),
     /// The provider plugins of the server.
     Providers,
+    /// The worktrees of the repository of a folder.
+    WorktreesList {
+        cwd: String,
+    },
+    /// The removal of a worktree that the server made.
+    WorktreesRemove {
+        path: String,
+        force: bool,
+    },
     /// The records feed of the user (`docs/features/live-records.md`).
     RecordsSubscribe,
     RecordsUnsubscribe,
@@ -99,6 +114,16 @@ pub struct Saved {
     pub cwd: Option<String>,
     pub after: Option<String>,
     pub limit: Option<u64>,
+}
+
+/// The worktree of a `start`: the session runs in a new git worktree on the
+/// branch `helyx/<branch>`, at `base` (`HEAD` when none), or at the remote
+/// default branch with `start_from_origin` and no `base`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewWorktree {
+    pub branch: String,
+    pub base: Option<String>,
+    pub start_from_origin: bool,
 }
 
 /// Why the core did not make an operation: its input is not one that the
@@ -128,6 +153,13 @@ pub enum Invalid {
     /// A model ref over `MAX_MODEL_BYTES`, with whitespace or a control
     /// character, or with an empty provider or model.
     ModelRef,
+    /// A branch that is not 1 to `MAX_BRANCH_BYTES` bytes of lowercase
+    /// letters, digits, `.`, `_`, `/`, and `-`, with a letter or a digit
+    /// first and no `..`.
+    Branch,
+    /// A base that is empty, over `MAX_BASE_BYTES`, starts with `-`, or has
+    /// a NUL byte.
+    Base,
 }
 
 impl Invalid {
@@ -143,6 +175,10 @@ impl Invalid {
             Invalid::Limit => "the limit of a page is 1 to 256",
             Invalid::CwdTooLarge => "the folder is over 1024 bytes",
             Invalid::ModelRef => "not a model ref: use provider/model",
+            Invalid::Branch => {
+                "the branch must be 1 to 64 bytes of a-z, 0-9, '.', '_', '/', and '-'"
+            }
+            Invalid::Base => "the base must be a commit name of at most 256 bytes",
         }
     }
 }
@@ -231,6 +267,26 @@ impl Operation {
         Ok(Operation(Request::Start {
             cwd: cwd.to_owned(),
             model: model.map(str::to_owned),
+            worktree: None,
+        }))
+    }
+
+    /// A `start` of a new session in a new git worktree of `cwd`, with the
+    /// checks of `Helyx.Worktree` on its branch and its base.
+    pub fn start_worktree(
+        cwd: &str,
+        model: Option<&str>,
+        worktree: NewWorktree,
+    ) -> Result<Operation, Invalid> {
+        folder(cwd)?;
+        branch(&worktree.branch)?;
+        if let Some(base) = &worktree.base {
+            commit(base)?;
+        }
+        Ok(Operation(Request::Start {
+            cwd: cwd.to_owned(),
+            model: model.map(str::to_owned),
+            worktree: Some(worktree),
         }))
     }
 
@@ -266,6 +322,25 @@ impl Operation {
         Operation(Request::Providers)
     }
 
+    /// A `worktrees.list`: the worktrees of the repository of `cwd`, the
+    /// main checkout first, each with its branch, head, and changes.
+    pub fn worktrees_list(cwd: &str) -> Result<Operation, Invalid> {
+        folder(cwd)?;
+        Ok(Operation(Request::WorktreesList {
+            cwd: cwd.to_owned(),
+        }))
+    }
+
+    /// A `worktrees.remove` of the worktree at `path`; the server refuses a
+    /// worktree with changes (`dirty_worktree`) unless `force`.
+    pub fn worktrees_remove(path: &str, force: bool) -> Result<Operation, Invalid> {
+        folder(path)?;
+        Ok(Operation(Request::WorktreesRemove {
+            path: path.to_owned(),
+            force,
+        }))
+    }
+
     /// The records feed of the user (`docs/features/live-records.md`).
     pub fn records_subscribe() -> Operation {
         Operation(Request::RecordsSubscribe)
@@ -291,6 +366,8 @@ impl Operation {
             Request::Resume { .. } | Request::ResumeFolder { .. } => "resume",
             Request::Saved(_) => "sessions.saved",
             Request::Providers => "providers.list",
+            Request::WorktreesList { .. } => "worktrees.list",
+            Request::WorktreesRemove { .. } => "worktrees.remove",
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
         }
@@ -312,6 +389,8 @@ impl Operation {
             | Request::ResumeFolder { .. }
             | Request::Saved(_)
             | Request::Providers
+            | Request::WorktreesList { .. }
+            | Request::WorktreesRemove { .. }
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe => None,
         }
@@ -362,12 +441,24 @@ impl Operation {
                 ("ask_id", ask_id.as_str().into()),
                 ("answer", answer.clone()),
             ]),
-            Request::Start { cwd, model } => match model {
-                None => object([("cwd", cwd.as_str().into())]),
-                Some(model) => object([
-                    ("cwd", cwd.as_str().into()),
-                    ("model", model.as_str().into()),
-                ]),
+            Request::Start {
+                cwd,
+                model,
+                worktree,
+            } => {
+                let mut pairs: Vec<(String, Json)> = vec![("cwd".to_owned(), cwd.as_str().into())];
+                if let Some(model) = model {
+                    pairs.push(("model".to_owned(), model.as_str().into()));
+                }
+                if let Some(worktree) = worktree {
+                    pairs.push(("worktree".to_owned(), new_worktree(worktree)));
+                }
+                Json::Object(pairs)
+            }
+            Request::WorktreesList { cwd } => object([("cwd", cwd.as_str().into())]),
+            Request::WorktreesRemove { path, force } => match force {
+                false => object([("path", path.as_str().into())]),
+                true => object([("path", path.as_str().into()), ("force", Json::Bool(true))]),
             },
             Request::Resume { id } => object([("id", id.as_str().into())]),
             Request::ResumeFolder { cwd } => object([("cwd", cwd.as_str().into())]),
@@ -404,6 +495,8 @@ pub fn deadline(op: &str) -> Option<Duration> {
         "abort" => 46_000,
         "stop" => 77_000,
         "sessions.saved" => 15_000,
+        "worktrees.list" => 30_000,
+        "worktrees.remove" => 95_000,
         "subscribe" => 5_000,
         _ => 6_000,
     };
@@ -513,6 +606,38 @@ fn model_ref(model: &str) -> Result<(), Invalid> {
     } else {
         Err(Invalid::ModelRef)
     }
+}
+
+fn new_worktree(worktree: &NewWorktree) -> Json {
+    let mut pairs: Vec<(String, Json)> =
+        vec![("branch".to_owned(), worktree.branch.as_str().into())];
+    if let Some(base) = &worktree.base {
+        pairs.push(("base".to_owned(), base.as_str().into()));
+    }
+    if worktree.start_from_origin {
+        pairs.push(("start_from_origin".to_owned(), Json::Bool(true)));
+    }
+    Json::Object(pairs)
+}
+
+/// The check of the branch name of `Helyx.Worktree`; git checks the rest.
+fn branch(name: &str) -> Result<(), Invalid> {
+    let bytes = name.as_bytes();
+    let valid = (1..=MAX_BRANCH_BYTES).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase() | bytes[0].is_ascii_digit()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._/-".contains(byte)
+        })
+        && !name.contains("..");
+    if valid { Ok(()) } else { Err(Invalid::Branch) }
+}
+
+fn commit(base: &str) -> Result<(), Invalid> {
+    let valid = !base.is_empty()
+        && base.len() <= MAX_BASE_BYTES
+        && !base.starts_with('-')
+        && !base.contains('\0');
+    if valid { Ok(()) } else { Err(Invalid::Base) }
 }
 
 fn folder(cwd: &str) -> Result<(), Invalid> {

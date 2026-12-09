@@ -24,6 +24,8 @@ fn the_client_has_the_bounds_of_the_file() {
         ("subscribe", "subscribe"),
         ("abort", "abort"),
         ("stop", "stop"),
+        ("worktrees.list", "worktrees.list"),
+        ("worktrees.remove", "worktrees.remove"),
     ] {
         let ms = operation::deadline(op).unwrap().as_millis() as u64;
         assert_eq!(ms, int(deadlines, key), "{op}");
