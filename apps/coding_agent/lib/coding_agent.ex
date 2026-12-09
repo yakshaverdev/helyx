@@ -40,6 +40,12 @@ defmodule CodingAgent do
     Helyx.Tool.SessionRead,
     Helyx.Tool.SessionSend,
     Helyx.Tool.SessionWait,
+    Helyx.Tool.RequestSecret,
+    Helyx.Tool.NodeInvoke,
+    Helyx.Tool.DeviceList,
+    Helyx.Tool.DeviceOpen,
+    Helyx.Tool.DeviceScreenshot,
+    Helyx.Tool.Preview,
     Helyx.Hook.Checkpoint
   ]
 
