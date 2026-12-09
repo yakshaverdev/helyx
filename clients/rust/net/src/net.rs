@@ -59,6 +59,9 @@ const NOT_SENT: &str = "not sent";
 const MAX_OUTCOMES: usize = 64;
 /// The git replies that wait for the host (`Shared::git`).
 const MAX_GIT_REPLIES: usize = 8;
+/// The tool/helper replies (`aside`, `handoff`, `sessions.search`, `voice.transcribe`)
+/// that wait for the host (`Shared::replies`).
+const MAX_REPLIES: usize = 16;
 /// The worktrees that the host keeps (`Shared::worktrees`): an older one
 /// drops first.
 const MAX_WORKTREES: usize = 256;
@@ -183,6 +186,11 @@ pub struct Shared {
     /// them into its Diff & Git drawer. An error comes as the outcome of the
     /// numbered send.
     pub git: Vec<Reply>,
+    /// The `ok` replies of helper ops (`session.aside`, `session.handoff`,
+    /// `sessions.search`, `voice.transcribe`), oldest first, at most
+    /// `MAX_REPLIES`: the host drains them to show side chats, handoff drafts,
+    /// search hits, or transcripts.
+    pub replies: Vec<Reply>,
     /// The provider plugins of the server and their models, from the
     /// `providers.list` that each welcome asks.
     pub providers: Vec<Provider>,
@@ -210,6 +218,7 @@ impl Shared {
             requests: vec![],
             outcomes: vec![],
             git: vec![],
+            replies: vec![],
             providers: vec![],
             worktrees: vec![],
             saved_asked: false,
@@ -771,6 +780,17 @@ fn connection(
                                 guard.git.remove(0);
                             }
                             guard.git.push(reply);
+                        }
+                        Ok(
+                            reply @ (Reply::Aside(_)
+                            | Reply::Handoff { .. }
+                            | Reply::SessionsSearch(_)
+                            | Reply::Transcript(_)),
+                        ) => {
+                            if guard.replies.len() == MAX_REPLIES {
+                                guard.replies.remove(0);
+                            }
+                            guard.replies.push(reply);
                         }
                         _ => {}
                     }
