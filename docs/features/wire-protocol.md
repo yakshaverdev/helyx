@@ -76,6 +76,9 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `git.diff` | `{cwd, scope?, base?}`: `scope` is `"uncommitted"` (default: the work tree and the index against `HEAD`) or `"branch"` (the commits since the merge base of `HEAD` with `base`; with no `base`, `origin/HEAD`, else the upstream, else `HEAD`); `base` needs `"branch"` | `{diff, truncated, files: [git_file]}`: the unified diff, at most 524,288 bytes, and at most 1,000 files; `"uncommitted"` lists the untracked files too, with no lines in `diff`; `added` and `removed` are null for a binary or untracked file; `truncated` is true when either was cut | `failed`, with the reason as `text` |
 | `git.commit` | `{cwd, message, paths?}`: with no `paths`, every change of the work tree, untracked files too; with `paths`, only those | `{sha}`: the new commit | `failed`, with the reason as `text` (also nothing to commit) |
 | `git.push` | `{cwd}` | `{output}`: the end of the git output, at most 4,096 bytes. A branch with no upstream pushes to `origin` with `--set-upstream` | `failed`, with the reason as `text` |
+| `checkpoints.list` | `{session}` | `{checkpoints: [checkpoint]}`: the turn checkpoints of the session in the git repository of its folder (`Helyx.Checkpoint`, captured by `Helyx.Hook.Checkpoint` when a turn ends `done`), newest first | `session_not_found`, `failed`, with the reason as `text` (also a folder that is not in a git work tree) |
+| `checkpoints.diff` | `{session, from, to?}`: `from` and `to` are each a turn id of the session or its full ref `refs/helyx/checkpoints/<session>/<turn_id>`; a ref of another session is `bad_params`. With no `to`, the diff goes to the current work tree | `{diff, truncated}`: the unified diff, at most 524,288 bytes; `truncated` is true when it was cut | `bad_params`, `session_not_found`, `failed`, with the reason as `text` (also a checkpoint that does not exist) |
+| `checkpoints.restore` | `{session, turn_id}` | `{restored: true, turn_id}`: the work tree of the folder is as at the checkpoint; a file that is not ignored and not in the checkpoint is deleted. The index and `HEAD` do not change | `session_not_found`, `failed`, with the reason as `text`, and under a Hub `forbidden` |
 | `voice.transcribe` | `{audio, mime?, language?, draft?, cleanup_model?}`: `audio` is the base64 (RFC 4648, with padding) of at most 26,214,400 audio bytes (`Helyx.Voice.max_audio_bytes/0`), checked before the decode; the request size holds it to about 18 MiB of audio in practice. `mime` (`audio/*` or `video/*`, parameters ignored) names the format; `language` overrides detection; `draft` is the composer text around the cursor, and `cleanup_model` a model ref, for `Helyx.Voice.Cleanup` | `{text}`: the transcript of `Helyx.Voice.transcribe/2` with the transcriber options of the server (`config :helyx_plugins, :voice`); a failed cleanup keeps the raw transcript | `bad_params` (also empty audio or bad base64), `unavailable` (the server has no transcriber), `failed` |
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
@@ -142,6 +145,9 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `git.diff` | 65,000 ms | at most four git commands of 15,000 ms each (`Helyx.Git`): the base of `"branch"` (at most two) or the untracked files of `"uncommitted"`, the diff, and its file list; and a margin of 5,000 ms |
 | `git.commit` | 95,000 ms | a `git add` of 15,000 ms, a `git commit` of 60,000 ms with its hooks, and a `git rev-parse` of 15,000 ms; and a margin of 5,000 ms |
 | `git.push` | 80,000 ms | the check of the upstream, 15,000 ms, and a `git push` of 60,000 ms; and a margin of 5,000 ms |
+| `checkpoints.list` | 70,000 ms | two git commands of 30,000 ms each (`Helyx.Checkpoint`): the repository check and the `git for-each-ref`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
+| `checkpoints.diff` | 160,000 ms | at most five git commands of 30,000 ms each: the repository check, the check of `from`, the snapshot of the work tree (two) with no `to`, and the diff; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
+| `checkpoints.restore` | 220,000 ms | at most seven git commands of 30,000 ms each: the repository check, the check of the checkpoint, the snapshot of the work tree (two), the list of the files to delete, `git read-tree`, and `git checkout-index`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `voice.transcribe` | 155,000 ms | the transcriber, at most 120,000 ms by default (`Helyx.Voice.Transcriber.Local`; `Cloud` takes 60,000 ms), the cleanup, at most 30,000 ms (`Helyx.UtilityModel`), and a margin of 5,000 ms |
 | `session.aside`, `session.handoff` | 35,000 ms | one `Helyx.UtilityModel` call, at most 30,000 ms, and a margin of 5,000 ms |
 | `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
@@ -238,6 +244,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "records.subscribe" | "records.unsubscribe"
    | "worktrees.list" | "worktrees.remove"
    | "git.diff" | "git.commit" | "git.push"
+   | "checkpoints.list" | "checkpoints.diff" | "checkpoints.restore"
    | "voice.transcribe"
    | "sessions.search" | "session.aside" | "session.handoff"
 
@@ -304,6 +311,10 @@ params.worktrees.remove     = {path: string, force?: bool}
 params.git.diff             = {cwd: string, scope?: "uncommitted" | "branch", base?: string}
 params.git.commit           = {cwd: string, message: string, paths?: [string]}
 params.git.push             = {cwd: string}
+# from and to: a turn id of the session, or its ref refs/helyx/checkpoints/<session>/<turn_id>
+params.checkpoints.list     = {session: string}
+params.checkpoints.diff     = {session: string, from: string, to?: string}
+params.checkpoints.restore  = {session: string, turn_id: string}
 params.voice.transcribe     = {audio: string, mime?: string, language?: string,
                                draft?: string, cleanup_model?: string}
 params.sessions.search      = {query: string, cwd?: string, limit?: int}
@@ -344,6 +355,9 @@ result.worktrees.remove    = {}
 result.git.diff            = {diff: string, truncated: bool, files: [git_file]}
 result.git.commit          = {sha: string}
 result.git.push            = {output: string}
+result.checkpoints.list    = {checkpoints: [checkpoint]}
+result.checkpoints.diff    = {diff: string, truncated: bool}
+result.checkpoints.restore = {restored: true, turn_id: string}
 result.voice.transcribe    = {text: string}
 result.sessions.search     = {items: [search_hit]}
 result.session.aside       = {text: string}
@@ -359,6 +373,8 @@ worktree      = {path: string, branch: string | null, head: string | null, dirty
                  ahead: int | null, behind: int | null}
 git_file      = {path: string, status: "added" | "modified" | "deleted" | "untracked",
                  added: int | null, removed: int | null}
+# created_at in POSIX milliseconds
+checkpoint    = {turn_id: string, ref: string, sha: string, created_at: int}
 
 user     = {id: string, name: string}
 # project: null for a user who does not own the record (the project is the owner's)
@@ -515,7 +531,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
+23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
 
 ## Bounds
 

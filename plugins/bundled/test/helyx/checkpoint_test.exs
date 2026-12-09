@@ -106,10 +106,14 @@ defmodule Helyx.CheckpointTest do
   end
 
   test "bad ids, missing refs, and non-git folders give errors", %{repo: repo, tmp_dir: dir} do
-    for id <- ["", "..", "a..b", "-x", ".x", "a/b", "x.lock", "a b", "x."] do
+    for id <- ["", "..", "a..b", ".x", "a/b", "x.lock", "a b", "x."] do
       assert {:error, _text} = Checkpoint.capture(repo, id, "t1", hold: false), id
       assert {:error, _text} = Checkpoint.capture(repo, "s1", id, hold: false), id
     end
+
+    # A base64url session id can start with '-'.
+    assert {:ok, %{ref: "refs/helyx/checkpoints/-AbC_12345xy/-t"}} =
+             Checkpoint.capture(repo, "-AbC_12345xy", "-t", hold: false)
 
     assert {:error, _text} = Checkpoint.restore(repo, "s1", "../t1", hold: false)
     assert {:error, _text} = Checkpoint.diff(repo, "refs/heads/main", nil, hold: false)

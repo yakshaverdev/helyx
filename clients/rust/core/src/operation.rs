@@ -3,6 +3,7 @@
 //! `stop`, `set_model`, `set_mode`, `compact`, the answer of an ask, `start`,
 //! `resume`, `sessions.saved`, `providers.list`, `worktrees.list`,
 //! `worktrees.remove`, `git.diff`, `git.commit`, `git.push`,
+//! `checkpoints.list`, `checkpoints.diff`, `checkpoints.restore`,
 //! `voice.transcribe`, `session.organize`, `sessions.search`, `session.aside`,
 //! and `session.handoff`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
@@ -26,6 +27,8 @@ pub const MAX_MODEL_BYTES: usize = 256;
 /// The largest answer of an ask, as its JSON encode
 /// (`Helyx.Session.max_answer_bytes/0`).
 pub const MAX_ANSWER_BYTES: usize = 16_384;
+/// The prefix of the ref of a turn checkpoint (`Helyx.Checkpoint`).
+const CHECKPOINT_PREFIX: &str = "refs/helyx/checkpoints/";
 /// The largest `limit` of a `sessions.saved` page.
 pub const MAX_LIMIT: u64 = 256;
 /// The bytes of a folder that a `start` or a `resume` takes: the longest
@@ -136,6 +139,21 @@ enum Request {
     /// A push of the current branch.
     GitPush {
         cwd: String,
+    },
+    /// The turn checkpoints of a session.
+    CheckpointsList {
+        session: String,
+    },
+    /// The diff from a checkpoint to another, or to the work tree.
+    CheckpointsDiff {
+        session: String,
+        from: String,
+        to: Option<String>,
+    },
+    /// A restore of the work tree of a session to a checkpoint.
+    CheckpointsRestore {
+        session: String,
+        turn_id: String,
     },
     /// An inbox triage of a record of a Hub (`docs/features/hub.md`, "Inbox").
     Organize {
@@ -342,6 +360,9 @@ pub enum Invalid {
     /// A question of a `session.aside` or a goal of a `session.handoff`
     /// over `MAX_ASIDE_BYTES`.
     AsideTooLarge,
+    /// A checkpoint of a `checkpoints.diff` that is empty, or a full ref of
+    /// another session.
+    Checkpoint,
 }
 
 impl Invalid {
@@ -367,6 +388,7 @@ impl Invalid {
             Invalid::Query => "the search has no word or is over 1000 bytes",
             Invalid::SearchLimit => "the limit of a search is 1 to 100",
             Invalid::AsideTooLarge => "the text is over 64 KiB",
+            Invalid::Checkpoint => "the checkpoint is not one of the session",
         }
     }
 }
@@ -592,6 +614,40 @@ impl Operation {
         }))
     }
 
+    /// A `checkpoints.list` of the turn checkpoints of `session`, newest
+    /// first.
+    pub fn checkpoints_list(session: &str) -> Operation {
+        Operation(Request::CheckpointsList {
+            session: session.to_owned(),
+        })
+    }
+
+    /// A `checkpoints.diff` of `session` from the checkpoint `from` to `to`,
+    /// or to the work tree with no `to`. Each is a turn id or the full ref
+    /// `refs/helyx/checkpoints/<session>/<turn_id>` of the session.
+    pub fn checkpoints_diff(
+        session: &str,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<Operation, Invalid> {
+        checkpoint(session, from)?;
+        to.map(|to| checkpoint(session, to)).transpose()?;
+        Ok(Operation(Request::CheckpointsDiff {
+            session: session.to_owned(),
+            from: from.to_owned(),
+            to: to.map(str::to_owned),
+        }))
+    }
+
+    /// A `checkpoints.restore` of the work tree of `session` to the
+    /// checkpoint of `turn_id`.
+    pub fn checkpoints_restore(session: &str, turn_id: &str) -> Operation {
+        Operation(Request::CheckpointsRestore {
+            session: session.to_owned(),
+            turn_id: turn_id.to_owned(),
+        })
+    }
+
     /// A `session.organize` of the record of `session` under a Hub.
     pub fn session_organize(session: &str, action: Organize) -> Operation {
         Operation(Request::Organize {
@@ -701,6 +757,9 @@ impl Operation {
             Request::GitDiff { .. } => "git.diff",
             Request::GitCommit { .. } => "git.commit",
             Request::GitPush { .. } => "git.push",
+            Request::CheckpointsList { .. } => "checkpoints.list",
+            Request::CheckpointsDiff { .. } => "checkpoints.diff",
+            Request::CheckpointsRestore { .. } => "checkpoints.restore",
             Request::Organize { .. } => "session.organize",
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
@@ -724,6 +783,9 @@ impl Operation {
             | Request::Compact { session, .. }
             | Request::Answer { session, .. }
             | Request::Organize { session, .. }
+            | Request::CheckpointsList { session }
+            | Request::CheckpointsDiff { session, .. }
+            | Request::CheckpointsRestore { session, .. }
             | Request::Aside { session, .. }
             | Request::Handoff { session, .. } => Some(session),
             Request::Start { .. }
@@ -848,6 +910,18 @@ impl Operation {
                 Json::Object(pairs)
             }
             Request::GitPush { cwd } => object([("cwd", cwd.as_str().into())]),
+            Request::CheckpointsList { session } => object([("session", session.as_str().into())]),
+            Request::CheckpointsDiff { session, from, to } => with_optional(
+                vec![
+                    ("session".to_owned(), session.as_str().into()),
+                    ("from".to_owned(), from.as_str().into()),
+                ],
+                [("to", to)],
+            ),
+            Request::CheckpointsRestore { session, turn_id } => object([
+                ("session", session.as_str().into()),
+                ("turn_id", turn_id.as_str().into()),
+            ]),
             Request::Resume { id } => object([("id", id.as_str().into())]),
             Request::ResumeFolder { cwd } => object([("cwd", cwd.as_str().into())]),
             Request::Saved(saved) => {
@@ -945,6 +1019,9 @@ pub fn deadline(op: &str) -> Option<Duration> {
         "git.diff" => 65_000,
         "git.commit" => 95_000,
         "git.push" => 80_000,
+        "checkpoints.list" => 70_000,
+        "checkpoints.diff" => 160_000,
+        "checkpoints.restore" => 220_000,
         "voice.transcribe" => 155_000,
         "session.aside" | "session.handoff" => 35_000,
         "subscribe" => 5_000,
@@ -1108,6 +1185,21 @@ fn with_optional<const N: usize>(
         }
     }
     Json::Object(pairs)
+}
+
+/// A checkpoint of `session`: a turn id, or a full ref of the session.
+fn checkpoint(session: &str, checkpoint: &str) -> Result<(), Invalid> {
+    let own = match checkpoint.strip_prefix(CHECKPOINT_PREFIX) {
+        Some(rest) => rest
+            .strip_prefix(session)
+            .is_some_and(|turn| turn.starts_with('/')),
+        None => !checkpoint.is_empty(),
+    };
+    if own {
+        Ok(())
+    } else {
+        Err(Invalid::Checkpoint)
+    }
 }
 
 fn folder(cwd: &str) -> Result<(), Invalid> {

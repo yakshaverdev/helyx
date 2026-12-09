@@ -91,6 +91,17 @@ pub struct GitFile {
     pub removed: Option<u64>,
 }
 
+/// A turn checkpoint of a session, from `checkpoints.list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckpointInfo {
+    pub turn_id: String,
+    /// `refs/helyx/checkpoints/<session>/<turn_id>`.
+    pub ref_name: String,
+    pub sha: String,
+    /// POSIX milliseconds.
+    pub created_at: u64,
+}
+
 /// The result of a request, by its op.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -116,6 +127,19 @@ pub enum Reply {
     GitCommit(String),
     /// A `git.push`: the end of the git output.
     GitPush(String),
+    /// A `checkpoints.list`: the checkpoints of the session, newest first.
+    CheckpointsList(Vec<CheckpointInfo>),
+    /// A `checkpoints.diff`: the unified diff; `truncated` when the server
+    /// cut it.
+    CheckpointsDiff {
+        diff: String,
+        truncated: bool,
+    },
+    /// A `checkpoints.restore`: the turn whose checkpoint the work tree has
+    /// now.
+    CheckpointsRestore {
+        turn_id: String,
+    },
     /// A `voice.transcribe`: the transcript.
     Transcript(String),
     /// A `sessions.search`: the hits, best match first.
@@ -196,6 +220,9 @@ pub const OPS: &[&str] = &[
     "git.diff",
     "git.commit",
     "git.push",
+    "checkpoints.list",
+    "checkpoints.diff",
+    "checkpoints.restore",
     "voice.transcribe",
     "sessions.search",
     "session.aside",
@@ -349,6 +376,29 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
         },
         "git.commit" => Reply::GitCommit(string(map, "sha", "git.commit")?.to_owned()),
         "git.push" => Reply::GitPush(string(map, "output", "git.push")?.to_owned()),
+        "checkpoints.list" => {
+            Reply::CheckpointsList(list_of(map, "checkpoints", "checkpoints.list", |value| {
+                let item = object(value, "checkpoint")?;
+                Ok(CheckpointInfo {
+                    turn_id: string(item, "turn_id", "checkpoint")?.to_owned(),
+                    ref_name: string(item, "ref", "checkpoint")?.to_owned(),
+                    sha: string(item, "sha", "checkpoint")?.to_owned(),
+                    created_at: int_key(item, "created_at", "checkpoint")?,
+                })
+            })?)
+        }
+        "checkpoints.diff" => Reply::CheckpointsDiff {
+            diff: string(map, "diff", "checkpoints.diff")?.to_owned(),
+            truncated: boolean(map, "truncated", "checkpoints.diff")?,
+        },
+        "checkpoints.restore" => {
+            if !boolean(map, "restored", "checkpoints.restore")? {
+                return Err(Broken("checkpoints.restore restored"));
+            }
+            Reply::CheckpointsRestore {
+                turn_id: string(map, "turn_id", "checkpoints.restore")?.to_owned(),
+            }
+        }
         "voice.transcribe" => {
             Reply::Transcript(string(map, "text", "voice.transcribe")?.to_owned())
         }

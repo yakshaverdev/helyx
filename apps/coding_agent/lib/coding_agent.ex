@@ -39,7 +39,8 @@ defmodule CodingAgent do
     Helyx.Tool.SessionCreate,
     Helyx.Tool.SessionRead,
     Helyx.Tool.SessionSend,
-    Helyx.Tool.SessionWait
+    Helyx.Tool.SessionWait,
+    Helyx.Hook.Checkpoint
   ]
 
   @doc "The plugins the agent runs with."
