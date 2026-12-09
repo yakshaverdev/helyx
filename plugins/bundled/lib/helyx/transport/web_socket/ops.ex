@@ -394,6 +394,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
       :error -> :bad_params
     end
   end
+
   defp cast(_core, :origin, nil), do: {:ok, nil}
 
   defp cast(_core, :origin, %{"kind" => "product", "id" => id} = origin)
