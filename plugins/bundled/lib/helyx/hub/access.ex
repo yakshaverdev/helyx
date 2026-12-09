@@ -9,7 +9,7 @@ defmodule Helyx.Hub.Access do
   # 6s wire deadline minus 500ms reply margin so writes commit before timeout or not at all.
   @run_ms 6_000 - 500
 
-  @read_ops ~w(subscribe history)
+  @read_ops ~w(subscribe history session.aside session.handoff)
   @text_ops ~w(prompt steer follow_up)
   @write_ops ~w(abort set_model set_mode compact answer stop)
   @param_ops Params.ops()
@@ -59,7 +59,7 @@ defmodule Helyx.Hub.Access do
   @impl true
   def check(arg, auth, op, params)
       when op in ~w(sessions.live providers.list worktrees.list worktrees.remove
-                    git.diff git.commit git.push voice.transcribe),
+                    git.diff git.commit git.push voice.transcribe sessions.search),
       do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
   def check(arg, auth, "start", %{"cwd" => cwd} = params),
@@ -426,16 +426,11 @@ defmodule Helyx.Hub.Access do
   end
 
   @impl true
-  def result(arg, auth, "sessions.live", _params, %{"sessions" => lines} = result) do
-    case Hub.call(arg.hub, {:readable, auth, Enum.map(lines, & &1["id"])}) do
-      {:ok, ids} ->
-        readable = MapSet.new(ids)
-        {:ok, %{result | "sessions" => Enum.filter(lines, &(&1["id"] in readable))}}
+  def result(arg, auth, "sessions.live", _params, result),
+    do: readable(arg, auth, result, "sessions")
 
-      other ->
-        refused(other)
-    end
-  end
+  def result(arg, auth, "sessions.search", _params, result),
+    do: readable(arg, auth, result, "items")
 
   def result(arg, auth, "start", params, %{"session" => id} = result) do
     start = %{
@@ -453,6 +448,19 @@ defmodule Helyx.Hub.Access do
 
   def result(arg, auth, "resume", _params, %{"session" => id} = result),
     do: passed(Hub.call(arg.hub, {:resumed, auth, id, session_pid(arg, id)}), result)
+
+  defp readable(arg, auth, result, key) do
+    lines = Map.fetch!(result, key)
+
+    case Hub.call(arg.hub, {:readable, auth, Enum.map(lines, & &1["id"])}) do
+      {:ok, ids} ->
+        readable = MapSet.new(ids)
+        {:ok, %{result | key => Enum.filter(lines, &(&1["id"] in readable))}}
+
+      other ->
+        refused(other)
+    end
+  end
 
   # A worktree start runs in the worktree, not in the `cwd` of the request.
   defp started_cwd(arg, id, _params, %{"worktree" => %{"path" => path}}) do

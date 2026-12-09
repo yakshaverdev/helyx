@@ -54,6 +54,17 @@ pub struct StartedWorktree {
     pub branch: String,
 }
 
+/// A saved session that a `sessions.search` found, with the text around its
+/// best match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub id: String,
+    pub cwd: String,
+    pub model: String,
+    pub mtime: u64,
+    pub snippet: String,
+}
+
 /// A worktree of a repository, from `worktrees.list`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Worktree {
@@ -107,6 +118,15 @@ pub enum Reply {
     GitPush(String),
     /// A `voice.transcribe`: the transcript.
     Transcript(String),
+    /// A `sessions.search`: the hits, best match first.
+    SessionsSearch(Vec<SearchHit>),
+    /// A `session.aside`: the answer to the side question.
+    Aside(String),
+    /// A `session.handoff`: the draft prompt and the session it came from.
+    Handoff {
+        prompt: String,
+        source_session: String,
+    },
     SessionsLive(Vec<LiveSession>),
     Providers(Vec<Provider>),
     SessionsSaved {
@@ -177,6 +197,9 @@ pub const OPS: &[&str] = &[
     "git.commit",
     "git.push",
     "voice.transcribe",
+    "sessions.search",
+    "session.aside",
+    "session.handoff",
 ];
 
 /// The statuses of a `git_file`.
@@ -329,6 +352,23 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
         "voice.transcribe" => {
             Reply::Transcript(string(map, "text", "voice.transcribe")?.to_owned())
         }
+        "sessions.search" => {
+            Reply::SessionsSearch(list_of(map, "items", "sessions.search", |value| {
+                let item = object(value, "search hit")?;
+                Ok(SearchHit {
+                    id: string(item, "id", "search hit")?.to_owned(),
+                    cwd: string(item, "cwd", "search hit")?.to_owned(),
+                    model: string(item, "model", "search hit")?.to_owned(),
+                    mtime: int_key(item, "mtime", "search hit")?,
+                    snippet: string(item, "snippet", "search hit")?.to_owned(),
+                })
+            })?)
+        }
+        "session.aside" => Reply::Aside(string(map, "text", "session.aside")?.to_owned()),
+        "session.handoff" => Reply::Handoff {
+            prompt: string(map, "prompt", "session.handoff")?.to_owned(),
+            source_session: string(map, "source_session", "session.handoff")?.to_owned(),
+        },
         "sessions.live" => {
             Reply::SessionsLive(list_of(map, "sessions", "sessions.live", |value| {
                 let item = object(value, "live session")?;

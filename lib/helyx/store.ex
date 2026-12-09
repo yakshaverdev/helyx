@@ -19,7 +19,11 @@ defmodule Helyx.Store do
   alias Helyx.Sessions.Summary
   alias Helyx.Store.Codec
 
-  @schema_version 1
+  @schema_version 2
+  @export_version 1
+  @default_search_limit 20
+  @max_search_limit 100
+  @max_query_bytes 1_000
   @max_system_bytes 262_144
   @max_summary_bytes Helyx.Summary.max_bytes()
 
@@ -59,7 +63,38 @@ defmodule Helyx.Store do
   CREATE INDEX IF NOT EXISTS idx_session_entries_session_seq
     ON session_entries (session_id, seq);
 
-  PRAGMA user_version = #{@schema_version};
+  PRAGMA user_version = 1;
+  """
+
+  # Version 2: a full-text index of the text of user and assistant messages,
+  # one row per entry (rowid = seq), kept in sync by triggers.
+  @message_text """
+  (SELECT group_concat(json_extract(c.value, '$.text'), ' ')
+     FROM json_each(NEW.payload, '$.content') c
+    WHERE json_extract(c.value, '$.type') = 'text')
+  """
+
+  @search_sql """
+  CREATE VIRTUAL TABLE session_search USING fts5(text, session_id UNINDEXED);
+
+  CREATE TRIGGER session_search_insert AFTER INSERT ON session_entries
+  WHEN NEW.type = 'message' AND json_extract(NEW.payload, '$.role') IN ('user', 'assistant')
+  BEGIN
+    INSERT INTO session_search (rowid, text, session_id)
+    VALUES (NEW.seq, #{@message_text}, NEW.session_id);
+  END;
+
+  CREATE TRIGGER session_search_delete AFTER DELETE ON session_entries
+  BEGIN
+    DELETE FROM session_search WHERE rowid = OLD.seq;
+  END;
+
+  INSERT INTO session_search (rowid, text, session_id)
+  SELECT NEW.seq, #{@message_text}, NEW.session_id
+    FROM session_entries NEW
+   WHERE NEW.type = 'message' AND json_extract(NEW.payload, '$.role') IN ('user', 'assistant');
+
+  PRAGMA user_version = 2;
   """
 
   @enforce_keys [:store, :dir, :session_id]
@@ -90,6 +125,14 @@ defmodule Helyx.Store do
           type: String.t(),
           timestamp: String.t(),
           payload: map()
+        }
+
+  @type search_hit :: %{
+          session_id: String.t(),
+          cwd: String.t(),
+          model: String.t(),
+          snippet: String.t(),
+          updated_at: integer()
         }
 
   defmodule Resumed do
@@ -393,6 +436,31 @@ defmodule Helyx.Store do
   def list_entries(db, opts) when is_reference(db), do: do_list_entries(db, opts)
   def list_entries(store, opts), do: GenServer.call(store, {:list_entries, opts}, :infinity)
 
+  @doc """
+  Searches the text of the user and assistant messages of saved top-level
+  sessions with SQLite FTS5. Each word of `query` must appear; the best match
+  per session comes first. Options: `:cwd` (one folder), and `:limit` from 1
+  to #{@max_search_limit} (default #{@default_search_limit}). A `nil` store,
+  of a Core with no `:sessions_dir`, checks the arguments and finds nothing.
+
+  Errors: `:invalid_query` (no word, or over #{@max_query_bytes} bytes),
+  `:invalid_cwd`, and `:invalid_limit`.
+  """
+  @spec search(server_or_db() | nil, String.t(), keyword()) ::
+          {:ok, [search_hit()]}
+          | {:error, :invalid_query | :invalid_cwd | :invalid_limit | term()}
+  def search(store, query, opts \\ []) do
+    with {:ok, match} <- match_query(query),
+         {:ok, cwd} <- search_cwd(Keyword.get(opts, :cwd)),
+         {:ok, limit} <- search_limit(Keyword.get(opts, :limit, @default_search_limit)) do
+      cond do
+        store == nil -> {:ok, []}
+        is_reference(store) -> do_search(store, match, cwd, limit)
+        true -> GenServer.call(store, {:search, match, cwd, limit}, :infinity)
+      end
+    end
+  end
+
   @doc "Exports a session as JSONL (header line followed by entry lines)."
   @spec export_jsonl(GenServer.server(), String.t()) :: {:ok, String.t()} | {:error, term()}
   def export_jsonl(store, session_id) do
@@ -401,7 +469,7 @@ defmodule Helyx.Store do
       header =
         %{
           "type" => "session",
-          "version" => @schema_version,
+          "version" => @export_version,
           "id" => meta.id,
           "cwd" => meta.cwd,
           "model" => meta.model,
@@ -500,6 +568,10 @@ defmodule Helyx.Store do
     {:reply, do_list_entries(state.db, opts), state}
   end
 
+  def handle_call({:search, match, cwd, limit}, _from, state) do
+    {:reply, do_search(state.db, match, cwd, limit), state}
+  end
+
   def handle_call({:execute, sql, []}, _from, state) do
     {:reply, Sqlite3.execute(state.db, sql), state}
   end
@@ -543,7 +615,11 @@ defmodule Helyx.Store do
     end
   end
 
-  defp migrate(db, 0), do: Sqlite3.execute(db, @schema_sql)
+  defp migrate(db, 0) do
+    with :ok <- Sqlite3.execute(db, @schema_sql), do: migrate(db, 1)
+  end
+
+  defp migrate(db, 1), do: transaction(db, fn -> Sqlite3.execute(db, @search_sql) end)
   defp migrate(_db, @schema_version), do: :ok
   defp migrate(_db, version), do: {:error, {:unknown_version, version}}
 
@@ -820,6 +896,57 @@ defmodule Helyx.Store do
     case Helyx.JSON.decode(payload) do
       {:ok, %{} = map} -> map
       _ -> %{}
+    end
+  end
+
+  # Each word becomes an FTS5 string, so no input is parsed as query syntax.
+  defp match_query(query) when is_binary(query) and byte_size(query) <= @max_query_bytes do
+    case String.split(query) do
+      [] -> {:error, :invalid_query}
+      words -> {:ok, Enum.map_join(words, " ", &~s("#{String.replace(&1, ~s("), ~s(""))}"))}
+    end
+  end
+
+  defp match_query(_query), do: {:error, :invalid_query}
+
+  defp search_cwd(nil), do: {:ok, nil}
+  defp search_cwd(cwd), do: Input.cwd(cwd)
+
+  defp search_limit(limit) when is_integer(limit) and limit in 1..@max_search_limit,
+    do: {:ok, limit}
+
+  defp search_limit(_limit), do: {:error, :invalid_limit}
+
+  defp do_search(db, match, cwd, limit) do
+    {cwd_sql, args} = if cwd, do: {"AND s.cwd = ?2", [match, cwd]}, else: {"", [match]}
+
+    sql = """
+    WITH matches AS MATERIALIZED (
+      SELECT session_id, snippet(session_search, 0, '', '', '…', 16) AS snippet, rank
+      FROM session_search
+      WHERE session_search MATCH ?1
+    ),
+    hits AS (
+      SELECT *, row_number() OVER (PARTITION BY session_id ORDER BY rank) AS n FROM matches
+    )
+    SELECT s.id, s.cwd, s.model, h.snippet, s.updated_at
+    FROM hits h JOIN sessions s ON s.id = h.session_id
+    WHERE h.n = 1 AND s.parent_session_id IS NULL #{cwd_sql}
+    ORDER BY h.rank, s.updated_at DESC, s.id DESC
+    LIMIT #{limit}
+    """
+
+    with {:ok, rows} <- query_all(db, sql, args) do
+      {:ok,
+       Enum.map(rows, fn [id, cwd, model, snippet, updated_at] ->
+         %{
+           session_id: id,
+           cwd: cwd,
+           model: model,
+           snippet: snippet,
+           updated_at: max(updated_at, 0)
+         }
+       end)}
     end
   end
 

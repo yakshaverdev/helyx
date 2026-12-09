@@ -678,6 +678,45 @@ defmodule Helyx.Transport.WebSocketTest do
              Client.request(Client.open(port), "1", "sessions.saved", %{})
   end
 
+  # A side question and a handoff read the saved transcript while the turn
+  # runs: the turn stays blocked, and search finds the saved prompt.
+  @tag :tmp_dir
+  test "sessions.search, session.aside, and session.handoff during a running turn",
+       %{tmp_dir: dir} = context do
+    %{core: core, port: port} = serve(context, [], sessions_dir: dir)
+    _holder = block_holder(core, "block")
+    socket = Client.open(port)
+
+    %{"ok" => true, "result" => %{"session" => id}} =
+      Client.request(socket, "1", "start", %{"cwd" => File.cwd!(), "model" => "fake/block"})
+
+    %{"ok" => true} =
+      Client.request(socket, "2", "prompt", %{"session" => id, "text" => "fix the flaky test"})
+
+    assert_receive {:blocked, ^id}
+
+    assert %{"ok" => true, "result" => %{"items" => [%{"id" => ^id, "snippet" => snippet}]}} =
+             Client.request(socket, "3", "sessions.search", %{"query" => "flaky"})
+
+    assert snippet =~ "fix the flaky test"
+
+    aside = %{"session" => id, "text" => "which test?", "model" => "fake/echo"}
+
+    assert %{"ok" => true, "result" => %{"text" => answer}} =
+             Client.request(socket, "4", "session.aside", aside)
+
+    assert answer =~ "fix the flaky test"
+
+    handoff = %{"session" => id, "goal" => "only the auth test", "model" => "fake/echo"}
+
+    assert %{"ok" => true, "result" => %{"prompt" => prompt, "source_session" => ^id}} =
+             Client.request(socket, "5", "session.handoff", handoff)
+
+    assert prompt =~ "only the auth test"
+
+    assert [%{id: ^id, status: :running}] = Helyx.Sessions.list_live(core)
+  end
+
   # A text op loads a session that a stop unloaded; a subscribe does not
   # (docs/features/idle-unload.md). The loaded turn is held by a blocked
   # call, so the live check does not race the idle stop.

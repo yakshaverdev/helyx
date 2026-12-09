@@ -7,13 +7,14 @@
 mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
-use helyx_client_core::frame::{GitFile, Provider, Reply, StartedWorktree, Worktree};
+use helyx_client_core::frame::{GitFile, Provider, Reply, SearchHit, StartedWorktree, Worktree};
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
-    DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_AUDIO_BASE64_BYTES,
-    MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
-    PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
+    DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_ASIDE_BYTES,
+    MAX_AUDIO_BASE64_BYTES, MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES, MAX_QUERY_BYTES,
+    MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize, PermissionMode, Saved,
+    Transcribe, approval_answer, deadline, form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -945,4 +946,145 @@ fn a_break_ends_the_connection_and_its_requests() {
     let closed = client.closed(None);
     assert_eq!(closed.next, Next::Stop);
     assert_eq!(closed.unknown, [(id, "abort")]);
+}
+
+/// The params of `operation` as JSON, to compare with `json!`.
+fn params(operation: &Operation) -> serde_json::Value {
+    serde_json::from_str(&operation.params().encode()).unwrap()
+}
+
+#[test]
+fn a_sessions_search_checks_its_query_limit_and_folder() {
+    let search = Operation::sessions_search("flaky test", Some("/repo"), Some(5)).unwrap();
+    assert_eq!(search.name(), "sessions.search");
+    assert_eq!(search.session(), None);
+    assert_eq!(
+        params(&search),
+        json!({"query": "flaky test", "cwd": "/repo", "limit": 5})
+    );
+    assert_eq!(
+        params(&Operation::sessions_search("x", None, None).unwrap()),
+        json!({"query": "x"})
+    );
+    let long = "a".repeat(MAX_QUERY_BYTES + 1);
+    for query in ["", " \t", long.as_str()] {
+        assert_eq!(
+            Operation::sessions_search(query, None, None),
+            Err(Invalid::Query)
+        );
+    }
+    for limit in [0, MAX_SEARCH_LIMIT + 1] {
+        assert_eq!(
+            Operation::sessions_search("x", None, Some(limit)),
+            Err(Invalid::SearchLimit)
+        );
+    }
+    let cwd = "a".repeat(MAX_CWD_BYTES + 1);
+    assert_eq!(
+        Operation::sessions_search("x", Some(&cwd), None),
+        Err(Invalid::CwdTooLarge)
+    );
+    assert_eq!(
+        deadline("sessions.search"),
+        Some(Duration::from_millis(6_000))
+    );
+}
+
+#[test]
+fn a_session_aside_and_a_handoff_check_their_text_and_model() {
+    let aside = Operation::session_aside("s1", "why?", Some("fake/echo")).unwrap();
+    assert_eq!(aside.name(), "session.aside");
+    assert_eq!(aside.session(), Some("s1"));
+    assert_eq!(
+        params(&aside),
+        json!({"session": "s1", "text": "why?", "model": "fake/echo"})
+    );
+    let handoff = Operation::session_handoff("s1", Some("the tests"), None).unwrap();
+    assert_eq!(handoff.name(), "session.handoff");
+    assert_eq!(handoff.session(), Some("s1"));
+    assert_eq!(
+        params(&handoff),
+        json!({"session": "s1", "goal": "the tests"})
+    );
+    assert_eq!(
+        params(&Operation::session_handoff("s1", None, None).unwrap()),
+        json!({"session": "s1"})
+    );
+
+    let at = "a".repeat(MAX_ASIDE_BYTES);
+    let over = "a".repeat(MAX_ASIDE_BYTES + 1);
+    assert!(Operation::session_aside("s1", &at, None).is_ok());
+    assert_eq!(
+        Operation::session_aside("s1", &over, None),
+        Err(Invalid::AsideTooLarge)
+    );
+    assert_eq!(
+        Operation::session_handoff("s1", Some(&over), None),
+        Err(Invalid::AsideTooLarge)
+    );
+    assert_eq!(
+        Operation::session_aside("s1", "why?", Some("no ref")),
+        Err(Invalid::ModelRef)
+    );
+    assert_eq!(
+        Operation::session_handoff("s1", None, Some("no ref")),
+        Err(Invalid::ModelRef)
+    );
+    for op in ["session.aside", "session.handoff"] {
+        assert_eq!(deadline(op), Some(Duration::from_millis(35_000)));
+    }
+}
+
+#[test]
+fn the_replies_of_search_aside_and_handoff_are_typed() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+
+    let (id, _) = client
+        .perform(Operation::sessions_search("flaky", None, None).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"items": [
+        {"id": "s1", "cwd": "/repo", "model": "fake/echo", "mtime": 7, "snippet": "the flaky test"}
+    ]}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::SessionsSearch(vec![SearchHit {
+                id: "s1".into(),
+                cwd: "/repo".into(),
+                model: "fake/echo".into(),
+                mtime: 7,
+                snippet: "the flaky test".into(),
+            }]))
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::session_aside("s1", "why?", None).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"text": "because"}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Aside("because".into()))
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::session_handoff("s1", None, None).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true,
+        "result": {"prompt": "Continue.", "source_session": "s1"}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Handoff {
+                prompt: "Continue.".into(),
+                source_session: "s1".into()
+            })
+        }]
+    );
 }

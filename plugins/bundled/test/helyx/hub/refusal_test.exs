@@ -24,16 +24,19 @@ defmodule Helyx.Hub.RefusalTest do
 
   # The ops whose params name no object of a user: a list, a create, the
   # user itself, or a sub of the connection. `sessions.saved` and `resume`
-  # of a folder filter by access: `saved_test.exs` checks them.
+  # of a folder and `sessions.search` filter by access: `saved_test.exs`
+  # checks them.
   @no_object ~w(sessions.live providers.list sessions.saved start unsubscribe hub.me hub.projects.list
                 worktrees.list worktrees.remove git.diff git.commit git.push voice.transcribe
+                sessions.search
                 hub.projects.create hub.tokens.list
                 pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)
   @session_ops ~w(subscribe history prompt steer follow_up abort set_model set_mode compact answer stop
                   hub.records.get hub.records.update hub.records.delete
                   hub.schedules.create hub.schedules.list
-                  hub.subscriptions.create hub.subscriptions.list session.organize)
+                  hub.subscriptions.create hub.subscriptions.list session.organize
+                  session.aside session.handoff)
   @project_ops ~w(hub.projects.update hub.projects.delete hub.records.update hub.records.search)
   @token_ops ~w(hub.tokens.revoke)
   @schedule_ops ~w(hub.schedules.delete)
@@ -167,6 +170,13 @@ defmodule Helyx.Hub.RefusalTest do
         {"answer", %{"ask_id" => "a"}},
         {"stop", %{}},
         {"stop", %{"x" => 1}},
+        {"session.aside", %{"text" => "why?"}},
+        {"session.aside", %{"text" => String.duplicate("a", 65_537)}},
+        {"session.aside", %{"text" => "why?", "model" => "not a model ref"}},
+        {"session.aside", %{}},
+        {"session.handoff", %{}},
+        {"session.handoff", %{"goal" => String.duplicate("a", 65_537)}},
+        {"session.handoff", %{"goal" => 1}},
         {"resume", %{}},
         {"resume", %{"x" => 1}},
         {"session.organize", %{"action" => "pin"}},

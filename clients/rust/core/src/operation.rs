@@ -3,7 +3,8 @@
 //! `stop`, `set_model`, `set_mode`, `compact`, the answer of an ask, `start`,
 //! `resume`, `sessions.saved`, `providers.list`, `worktrees.list`,
 //! `worktrees.remove`, `git.diff`, `git.commit`, `git.push`,
-//! `voice.transcribe`, and `session.organize`. A constructor checks its input, so
+//! `voice.transcribe`, `session.organize`, `sessions.search`, `session.aside`,
+//! and `session.handoff`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
@@ -38,6 +39,13 @@ pub const MAX_BASE_BYTES: usize = 256;
 /// 25 MiB of audio (`Helyx.Voice.max_audio_bytes/0`). The request size of
 /// the wire holds a request to less in practice.
 pub const MAX_AUDIO_BASE64_BYTES: usize = (25 * 1_048_576_usize).div_ceil(3) * 4;
+/// The largest query of a `sessions.search`, in bytes (`Helyx.Store.search/3`).
+pub const MAX_QUERY_BYTES: usize = 1_000;
+/// The largest `limit` of a `sessions.search`.
+pub const MAX_SEARCH_LIMIT: u64 = 100;
+/// The largest question of a `session.aside` or goal of a `session.handoff`
+/// (`Helyx.Aside`, `Helyx.Handoff`).
+pub const MAX_ASIDE_BYTES: usize = 65_536;
 
 /// An operation that the host sends, with its checks done. Its fields are
 /// private, so the only way to make one is a constructor, which checks its
@@ -141,6 +149,24 @@ enum Request {
     VoiceTranscribe {
         audio: String,
         options: Transcribe,
+    },
+    /// A full-text search of the saved sessions.
+    SessionsSearch {
+        query: String,
+        cwd: Option<String>,
+        limit: Option<u64>,
+    },
+    /// A `/btw` side question about a session; the session does not change.
+    Aside {
+        session: String,
+        text: String,
+        model: Option<String>,
+    },
+    /// A draft of the first prompt of a fresh session from a session.
+    Handoff {
+        session: String,
+        goal: Option<String>,
+        model: Option<String>,
     },
 }
 
@@ -309,6 +335,13 @@ pub enum Invalid {
     Paths,
     /// Audio whose base64 is empty or over `MAX_AUDIO_BASE64_BYTES`.
     Audio,
+    /// A search query with no word, or over `MAX_QUERY_BYTES`.
+    Query,
+    /// A `limit` of a `sessions.search` outside 1 to `MAX_SEARCH_LIMIT`.
+    SearchLimit,
+    /// A question of a `session.aside` or a goal of a `session.handoff`
+    /// over `MAX_ASIDE_BYTES`.
+    AsideTooLarge,
 }
 
 impl Invalid {
@@ -331,6 +364,9 @@ impl Invalid {
             Invalid::Message => "the commit message is blank or too large",
             Invalid::Paths => "the paths must be a list of names that are not empty",
             Invalid::Audio => "the audio is empty or over 25 MiB",
+            Invalid::Query => "the search has no word or is over 1000 bytes",
+            Invalid::SearchLimit => "the limit of a search is 1 to 100",
+            Invalid::AsideTooLarge => "the text is over 64 KiB",
         }
     }
 }
@@ -585,6 +621,65 @@ impl Operation {
         }))
     }
 
+    /// A `sessions.search` of the text of the saved sessions: every word of
+    /// `query` must appear. `cwd` keeps one folder; `limit` is 1 to
+    /// `MAX_SEARCH_LIMIT`, default 20.
+    pub fn sessions_search(
+        query: &str,
+        cwd: Option<&str>,
+        limit: Option<u64>,
+    ) -> Result<Operation, Invalid> {
+        if query.len() > MAX_QUERY_BYTES || query.split_whitespace().next().is_none() {
+            return Err(Invalid::Query);
+        }
+        if let Some(limit) = limit
+            && !(1..=MAX_SEARCH_LIMIT).contains(&limit)
+        {
+            return Err(Invalid::SearchLimit);
+        }
+        if let Some(cwd) = cwd {
+            folder(cwd)?;
+        }
+        Ok(Operation(Request::SessionsSearch {
+            query: query.to_owned(),
+            cwd: cwd.map(str::to_owned),
+            limit,
+        }))
+    }
+
+    /// A `session.aside`: a `/btw` question about `session`, answered by one
+    /// call of `model` (default: the model of the session). A running turn
+    /// goes on, and the transcript does not change.
+    pub fn session_aside(
+        session: &str,
+        text: &str,
+        model: Option<&str>,
+    ) -> Result<Operation, Invalid> {
+        aside_text(text)?;
+        model.map(model_ref).transpose()?;
+        Ok(Operation(Request::Aside {
+            session: session.to_owned(),
+            text: text.to_owned(),
+            model: model.map(str::to_owned),
+        }))
+    }
+
+    /// A `session.handoff`: a draft of the first prompt of a fresh session
+    /// that goes on from `session`, focused on `goal` when it has one.
+    pub fn session_handoff(
+        session: &str,
+        goal: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Operation, Invalid> {
+        goal.map(aside_text).transpose()?;
+        model.map(model_ref).transpose()?;
+        Ok(Operation(Request::Handoff {
+            session: session.to_owned(),
+            goal: goal.map(str::to_owned),
+            model: model.map(str::to_owned),
+        }))
+    }
+
     /// The op of the schema.
     pub fn name(&self) -> &'static str {
         match &self.0 {
@@ -610,6 +705,9 @@ impl Operation {
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
             Request::VoiceTranscribe { .. } => "voice.transcribe",
+            Request::SessionsSearch { .. } => "sessions.search",
+            Request::Aside { .. } => "session.aside",
+            Request::Handoff { .. } => "session.handoff",
         }
     }
 
@@ -625,7 +723,9 @@ impl Operation {
             | Request::SetMode { session, .. }
             | Request::Compact { session, .. }
             | Request::Answer { session, .. }
-            | Request::Organize { session, .. } => Some(session),
+            | Request::Organize { session, .. }
+            | Request::Aside { session, .. }
+            | Request::Handoff { session, .. } => Some(session),
             Request::Start { .. }
             | Request::Resume { .. }
             | Request::ResumeFolder { .. }
@@ -638,7 +738,8 @@ impl Operation {
             | Request::GitPush { .. }
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe
-            | Request::VoiceTranscribe { .. } => None,
+            | Request::VoiceTranscribe { .. }
+            | Request::SessionsSearch { .. } => None,
         }
     }
 
@@ -789,6 +890,36 @@ impl Operation {
                 }
                 Json::Object(pairs)
             }
+            Request::SessionsSearch { query, cwd, limit } => {
+                let mut pairs: Vec<(String, Json)> =
+                    vec![("query".to_owned(), query.as_str().into())];
+                if let Some(cwd) = cwd {
+                    pairs.push(("cwd".to_owned(), cwd.as_str().into()));
+                }
+                if let Some(limit) = limit {
+                    pairs.push(("limit".to_owned(), (*limit).into()));
+                }
+                Json::Object(pairs)
+            }
+            Request::Aside {
+                session,
+                text,
+                model,
+            } => with_optional(
+                vec![
+                    ("session".to_owned(), session.as_str().into()),
+                    ("text".to_owned(), text.as_str().into()),
+                ],
+                [("model", model)],
+            ),
+            Request::Handoff {
+                session,
+                goal,
+                model,
+            } => with_optional(
+                vec![("session".to_owned(), session.as_str().into())],
+                [("goal", goal), ("model", model)],
+            ),
             Request::Providers | Request::RecordsSubscribe | Request::RecordsUnsubscribe => {
                 object([])
             }
@@ -815,6 +946,7 @@ pub fn deadline(op: &str) -> Option<Duration> {
         "git.commit" => 95_000,
         "git.push" => 80_000,
         "voice.transcribe" => 155_000,
+        "session.aside" | "session.handoff" => 35_000,
         "subscribe" => 5_000,
         _ => 6_000,
     };
@@ -956,6 +1088,26 @@ fn commit(base: &str) -> Result<(), Invalid> {
         && !base.starts_with('-')
         && !base.contains('\0');
     if valid { Ok(()) } else { Err(Invalid::Base) }
+}
+
+fn aside_text(text: &str) -> Result<(), Invalid> {
+    if text.len() > MAX_ASIDE_BYTES {
+        return Err(Invalid::AsideTooLarge);
+    }
+    Ok(())
+}
+
+/// `pairs`, then each optional string that is present.
+fn with_optional<const N: usize>(
+    mut pairs: Vec<(String, Json)>,
+    optional: [(&str, &Option<String>); N],
+) -> Json {
+    for (key, value) in optional {
+        if let Some(value) = value {
+            pairs.push((key.to_owned(), value.as_str().into()));
+        }
+    }
+    Json::Object(pairs)
 }
 
 fn folder(cwd: &str) -> Result<(), Invalid> {

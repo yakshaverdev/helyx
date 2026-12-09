@@ -30,7 +30,9 @@
     "git.diff": 65000,
     "git.commit": 95000,
     "git.push": 80000,
-    "voice.transcribe": 155000
+    "voice.transcribe": 155000,
+    "session.aside": 35000,
+    "session.handoff": 35000
   },
   "error_codes": [
     "unknown_op",

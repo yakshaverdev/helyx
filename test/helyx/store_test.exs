@@ -15,7 +15,7 @@ defmodule Helyx.StoreTest do
   end
 
   describe "WAL setup and schema version" do
-    test "opens helyx.db in WAL mode with schema version 1", %{dir: dir} do
+    test "opens helyx.db in WAL mode with schema version 2", %{dir: dir} do
       assert File.regular?(Store.db_path(dir))
 
       {:ok, {:ok, mode, version}} =
@@ -32,7 +32,7 @@ defmodule Helyx.StoreTest do
         end)
 
       assert mode == "wal"
-      assert version == 1
+      assert version == 2
     end
 
     test "rejects a database with an unknown schema version", %{tmp_dir: tmp} do
@@ -232,6 +232,77 @@ defmodule Helyx.StoreTest do
 
       assert {:error, :not_found} = Store.export_jsonl(store, Id.new())
       assert {:error, :not_found} = Store.export_markdown(store, Id.new())
+    end
+  end
+
+  describe "search" do
+    defp assistant(text),
+      do: %Message{
+        id: Id.new(),
+        role: :assistant,
+        model: "test/ok",
+        stop_reason: :end_turn,
+        content: [%Message.Text{text: text}]
+      }
+
+    test "finds sessions by the words of their messages, one hit per session", %{store: store} do
+      s1 = Id.new()
+      {:ok, h1} = Store.create_session(store, s1, "/repo", "test/a", nil, now: 1_000)
+      h1 = SessionFile.append_message(h1, Message.user("fix the flaky websocket test"))
+      {:ok, _} = Store.append_message(h1, assistant("the websocket reconnects too early"))
+
+      s2 = Id.new()
+      {:ok, h2} = Store.create_session(store, s2, "/other", "test/b", nil, now: 2_000)
+      SessionFile.append_message(h2, Message.user("rename the websocket module"))
+
+      s3 = Id.new()
+      {:ok, h3} = Store.create_session(store, s3, "/repo", "test/c")
+      call = %Message.ToolCall{id: "c1", name: "bash", arguments: %{}}
+
+      {:ok, h3} =
+        Store.append_message(h3, %{Message.tool_result(call, {:ok, "websocket"}) | id: Id.new()})
+
+      SessionFile.append_message(h3, Message.user("unrelated"))
+
+      assert {:ok, hits} = Store.search(store, "websocket")
+      assert hits |> Enum.map(& &1.session_id) |> Enum.sort() == Enum.sort([s1, s2])
+
+      assert {:ok, [%{session_id: ^s1, cwd: "/repo", model: "test/a", snippet: snippet}]} =
+               Store.search(store, "WebSocket flaky", cwd: "/repo")
+
+      assert snippet =~ "flaky websocket"
+      assert {:ok, [_]} = Store.search(store, "websocket", limit: 1)
+      assert {:ok, []} = Store.search(store, ~s(missing "quote" AND -x*))
+    end
+
+    test "rejects an empty query and a limit out of range", %{store: store} do
+      assert {:error, :invalid_query} = Store.search(store, "  ")
+      assert {:error, :invalid_query} = Store.search(store, String.duplicate("a", 1_001))
+      assert {:error, :invalid_limit} = Store.search(store, "x", limit: 0)
+      assert {:error, :invalid_limit} = Store.search(store, "x", limit: 101)
+    end
+
+    test "a version 1 database gains the index of its saved messages", %{store: store, dir: dir} do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+      SessionFile.append_message(handle, Message.user("before the migration"))
+
+      stop_supervised!(Store)
+
+      {:ok, db} = Sqlite3.open(Store.db_path(dir))
+
+      :ok =
+        Sqlite3.execute(db, """
+        DROP TRIGGER session_search_insert;
+        DROP TRIGGER session_search_delete;
+        DROP TABLE session_search;
+        PRAGMA user_version = 1;
+        """)
+
+      :ok = Sqlite3.close(db)
+
+      store = start_supervised!({Store, dir: dir})
+      assert {:ok, [%{session_id: ^id}]} = Store.search(store, "migration")
     end
   end
 
