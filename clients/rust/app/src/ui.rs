@@ -1,78 +1,86 @@
-//! The window of the app on macOS (`docs/features/client-kit.md`, slice 4):
-//! the live and saved sessions on the left, the transcript of the followed
-//! one on the right, and the composer, the request lines, and the ask under
-//! it. The rows come from `transcript::rows`; the list draws only the rows in
-//! view. A UI block draws by its model of `vocabulary`
-//! (`docs/features/ui-blocks.md`, "Rendering in the client kit"): under its
-//! tool result, under the oldest open call of its call id, or at the end of
-//! the turn. A `form` or an `approval` of an ask is answered here
-//! (`ask::Panel`), by its keys or its buttons.
+//! The window of Helyx Code on macOS (`docs/features/helyx-code-design.md`):
+//! the unified titlebar and the native menus, the full-window states of the
+//! server, the Welcome view of a new thread, the waiting-first inbox on the
+//! left, the transcript and the floating composer of the followed thread,
+//! the Diff & Git drawer, and the Settings and command palette overlays.
+//!
+//! The state of the chrome is `chrome`, the tokens are `theme`, and the input
+//! of the keys is `input`; this file and its submodules draw them and turn
+//! each click, key, and menu action into a call on them. The transcript rows
+//! come from `transcript::rows`; the list draws only the rows in view. A UI
+//! block draws by its model of `vocabulary` (`docs/features/ui-blocks.md`).
 
 mod diff;
 mod drawer;
+mod palette;
+mod settings;
+mod sidebar;
+mod titlebar;
+mod transcript;
+mod welcome;
+mod widgets;
 
 use gpui::{
-    AnyElement, App, Application, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
-    KeyDownEvent, ListAlignment, ListState, SharedString, Window, WindowBounds, WindowOptions, div,
-    list, prelude::*, px, rgb, size,
+    App, Application, Bounds, ClipboardItem, Context, FocusHandle, KeyBinding, KeyDownEvent,
+    ListAlignment, ListState, Menu, MenuItem, MouseButton, OsAction, PathPromptOptions,
+    PromptLevel, SystemMenuType, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowOptions, actions, div, point, prelude::*, px, rgb, size,
 };
 use helyx_client_core::attention::{Seen, attention};
-use helyx_client_core::fold::State;
-use helyx_client_core::frame::{LiveSession, Reply, SavedSession, Worktree};
+use helyx_client_core::frame::{LiveSession, Provider, Reply, SavedSession, Worktree};
 use helyx_client_core::json::Json;
-use helyx_client_core::message::{Ask, Block, Message, Role};
+use helyx_client_core::message::Ask;
 use helyx_client_core::operation::{DiffScope, Operation, Organize};
 use helyx_client_core::records::{Record, Status};
-use helyx_client_core::transcript::{Row, open_calls, rows};
-use helyx_client_core::ui_block::MAX_BYTES;
-use helyx_client_core::undo::UndoStack;
-use helyx_client_core::vocabulary::{
-    Approval, Form, MAX_ARGUMENTS_BYTES, MAX_NAME_BYTES, MAX_TITLE_BYTES, UiBlock, View, head,
+use helyx_client_core::undo::{UNDO_WINDOW, UndoStack};
+use helyx_desktop::ask::Kind;
+use helyx_desktop::chrome::{
+    self, AppCommand, Esc, EscContext, Expanded, FindTarget, Lifecycle, Overlay, PaletteEntry,
+    ServerState, UndoTarget,
 };
-use helyx_desktop::ask::{FormState, Kind, Outcome, Panel};
-use helyx_desktop::composer::{SendId, SendOutcome};
-use helyx_desktop::controls::confirm_stop;
-use helyx_desktop::diff_drawer::{self, DiffDrawer};
+use helyx_desktop::composer::{SendId, SendOutcome, Text};
+use helyx_desktop::diff_drawer::{self, DiffDrawer, Field};
 use helyx_desktop::input::{Focus, Input, Intent, Press};
 use helyx_desktop::net::{self, Command, RequestLine, RequestState, Shared};
 use helyx_desktop::notify;
-use helyx_desktop::records::{saved_only, texts};
+use helyx_desktop::records::texts;
 use helyx_desktop::settings::Server;
-use helyx_desktop::shell::{Card, Coding, DIFF_TAB, SessionOption, Slots, Tone, models_of};
+use helyx_desktop::shell::{Coding, SessionOption, Slots, models_of};
+use helyx_desktop::theme::{Palette, ThemeMode, UI_FONT};
 use helyx_desktop::triage;
 use std::collections::HashMap;
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+actions!(
+    helyx_code,
+    [
+        About,
+        Quit,
+        Hide,
+        OpenSettings,
+        NewThread,
+        NewWorktreeThread,
+        OpenFolder,
+        Undo,
+        CopyText,
+        PasteText,
+        Find,
+        ToggleSidebar,
+        ToggleDrawer,
+        OpenPalette,
+        CycleTheme,
+        Interrupt,
+        CompactSession,
+        SettleThread,
+    ]
+);
+
 /// How often the window takes the changes of the network thread.
 const REDRAW: Duration = Duration::from_millis(50);
-const DIM: u32 = 0x9a9a9a;
-const OK: u32 = 0x8fce8f;
-const FAILED: u32 = 0xd06060;
-const UNKNOWN: u32 = 0xc0a060;
-/// The mark of a row that waits for the user.
-const WAITING: u32 = 0xffc857;
-/// The lines of the composer that the window shows, as the TUI.
-const COMPOSER_LINES: usize = 8;
-/// The request lines that the window shows; the rest are counted.
-const SHOWN_REQUESTS: usize = 4;
-/// The room of the body of an ask, in pixels, before it scrolls.
-const ASK_HEIGHT: f32 = 420.;
-/// The mark of an unread row.
-const UNREAD: u32 = 0x7fb2ff;
-
-/// One item of the transcript list.
-#[derive(Clone)]
-enum Item {
-    Text(SharedString, u32),
-    /// A UI block, with the line of an ask: this window answers the oldest
-    /// open ask that it reads, and the others wait for it.
-    Block {
-        block: UiBlock,
-        note: Option<&'static str>,
-    },
-}
+/// The bound of the transcript find field.
+const MAX_FIND_BYTES: usize = 256;
 
 struct Desktop {
     shared: Arc<Mutex<Shared>>,
@@ -110,6 +118,42 @@ struct Desktop {
     /// The folders whose worktrees were asked, and the activity then
     /// (`triage::worktrees_due`).
     worktrees_asked: HashMap<String, u64>,
+    /// The theme that the user chose, and its palette for this frame.
+    theme: ThemeMode,
+    t: &'static Palette,
+    lifecycle: Lifecycle,
+    /// Where the server is, for the Remote & Pairing settings.
+    server_label: String,
+    overlay: Overlay,
+    /// The choice of Cmd+B, once the user made one.
+    sidebar: Option<bool>,
+    /// The width of the window at the last frame.
+    width: f32,
+    expanded: Expanded,
+    /// The sidebar row under the mouse, which shows its actions.
+    hovered: Option<String>,
+    /// The toast of the last triage action, and when it came.
+    toast: Option<(String, Instant)>,
+    show_settled: bool,
+    /// The find field of the transcript while it is open.
+    find: Option<Text>,
+    find_focused: bool,
+    /// The last click was in the drawer, so Cmd+F filters the diff.
+    drawer_focused: bool,
+    /// The Welcome view of a new thread is up, over the followed thread.
+    composing: bool,
+    /// A start is on its way: the session that the window followed when it
+    /// went. The next followed session is the new thread.
+    starting: Option<Option<String>>,
+    /// The composer text goes as the first prompt of the new thread.
+    first_prompt: bool,
+    /// The count and the size of the last item of the transcript list, and
+    /// the query of its find bar.
+    transcript_sig: (usize, usize, String),
+    /// The failed request whose notice the user closed.
+    dismissed_request: Option<String>,
+    /// The folder field whose worktrees were asked last.
+    asked_cwd: Option<String>,
 }
 
 /// Opens the window and runs the network thread. `server` is the first
@@ -123,6 +167,7 @@ pub fn run(folder: Option<std::path::PathBuf>, server: Server, store: Option<Arc
     // One slot: a change that finds it full is in the next redraw anyway.
     let (changed, changes) = sync_channel::<()>(1);
     let thread_shared = shared.clone();
+    let server_label = server.url();
     let notify = {
         let changed = changed.clone();
         move || {
@@ -165,21 +210,35 @@ pub fn run(folder: Option<std::path::PathBuf>, server: Server, store: Option<Arc
         }
     });
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.bind_keys(key_bindings());
+        cx.set_menus(menus());
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Helyx Code".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(12.))),
+            }),
+            window_min_size: Some(size(px(720.), px(480.))),
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
             let focus = cx.focus_handle();
+            let theme = ThemeMode::default();
+            let t = theme.palette(is_dark(window.appearance()));
             let view = cx.new(|cx| {
+                cx.observe_window_appearance(window, |_: &mut Desktop, _, cx| cx.notify())
+                    .detach();
                 cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor().timer(REDRAW).await;
-                        if changes.try_iter().count() > 0
-                            && this
-                                .update(cx, |view: &mut Desktop, cx| view.changed(cx))
-                                .is_err()
+                        let changed = changes.try_iter().count() > 0;
+                        if this
+                            .update(cx, |view: &mut Desktop, cx| view.tick(changed, cx))
+                            .is_err()
                         {
                             break;
                         }
@@ -201,6 +260,26 @@ pub fn run(folder: Option<std::path::PathBuf>, server: Server, store: Option<Arc
                     undo: UndoStack::new(),
                     coding: Coding::default(),
                     worktrees_asked: HashMap::new(),
+                    theme,
+                    t,
+                    lifecycle: Lifecycle::default(),
+                    server_label,
+                    overlay: Overlay::None,
+                    sidebar: None,
+                    width: 1280.,
+                    expanded: Expanded::default(),
+                    hovered: None,
+                    toast: None,
+                    show_settled: false,
+                    find: None,
+                    find_focused: false,
+                    drawer_focused: false,
+                    composing: false,
+                    starting: None,
+                    first_prompt: false,
+                    transcript_sig: (0, 0, String::new()),
+                    dismissed_request: None,
+                    asked_cwd: None,
                 }
             });
             window.focus(&focus);
@@ -211,11 +290,160 @@ pub fn run(folder: Option<std::path::PathBuf>, server: Server, store: Option<Arc
     });
 }
 
+fn is_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+/// The shortcuts of the menus; Esc, Enter, and the keys of the fields go
+/// through the key handler of the window.
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-n", NewThread, None),
+        KeyBinding::new("cmd-shift-n", NewWorktreeThread, None),
+        KeyBinding::new("cmd-o", OpenFolder, None),
+        KeyBinding::new("cmd-z", Undo, None),
+        KeyBinding::new("cmd-c", CopyText, None),
+        KeyBinding::new("cmd-v", PasteText, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-d", ToggleDrawer, None),
+        KeyBinding::new("cmd-k", OpenPalette, None),
+        KeyBinding::new("cmd-.", Interrupt, None),
+        KeyBinding::new("cmd-e", SettleThread, None),
+    ]
+}
+
+/// The native menu bar of macOS.
+fn menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "Helyx Code".into(),
+            items: vec![
+                MenuItem::action("About Helyx Code", About),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide Helyx Code", Hide),
+                MenuItem::action("Quit Helyx Code", Quit),
+            ],
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Thread", NewThread),
+                MenuItem::action("New Worktree Thread", NewWorktreeThread),
+                MenuItem::separator(),
+                MenuItem::action("Open Project Folder…", OpenFolder),
+            ],
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::action("Undo Sidebar Action", Undo),
+                MenuItem::separator(),
+                MenuItem::os_action("Copy", CopyText, OsAction::Copy),
+                MenuItem::os_action("Paste", PasteText, OsAction::Paste),
+                MenuItem::separator(),
+                MenuItem::action("Find", Find),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Diff & Git Drawer", ToggleDrawer),
+                MenuItem::action("Command Palette", OpenPalette),
+                MenuItem::separator(),
+                MenuItem::action("Cycle Theme", CycleTheme),
+            ],
+        },
+        Menu {
+            name: "Session".into(),
+            items: vec![
+                MenuItem::action("Interrupt Turn", Interrupt),
+                MenuItem::action("Compact Context", CompactSession),
+                MenuItem::action("Settle Thread", SettleThread),
+            ],
+        },
+    ]
+}
+
+/// The state of the shared thread that one frame draws, as one snapshot.
+struct Snapshot {
+    feed: bool,
+    records: Vec<Record>,
+    more: bool,
+    worktrees: Vec<Worktree>,
+    live: Vec<LiveSession>,
+    followed: Option<String>,
+    line: String,
+    running: bool,
+    saved: Vec<SavedSession>,
+    saved_next: Option<String>,
+    requests: Vec<RequestLine>,
+    providers: Vec<Provider>,
+}
+
+impl Snapshot {
+    /// The folder of the followed session.
+    fn followed_cwd(&self) -> Option<&str> {
+        let followed = self.followed.as_deref()?;
+        (self.records.iter())
+            .find(|record| record.session == followed)
+            .map(|record| record.cwd.as_str())
+            .or_else(|| {
+                (self.live.iter())
+                    .find(|session| session.id == followed)
+                    .map(|session| session.cwd.as_str())
+            })
+    }
+
+    /// The title of the followed session.
+    fn followed_title(&self) -> Option<String> {
+        let followed = self.followed.as_deref()?;
+        (self.records.iter())
+            .find(|record| record.session == followed)
+            .map(|record| texts(record, &self.records).title)
+            .or_else(|| {
+                (self.saved.iter())
+                    .find(|session| session.id == followed)
+                    .map(|session| session.prompt.clone())
+            })
+    }
+}
+
 impl Desktop {
+    /// One beat of the redraw timer: the changes of the network thread, and
+    /// the end of the toast.
+    fn tick(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if changed {
+            self.changed(cx);
+        } else if !self.lifecycle.ever_ready() {
+            // The full-window state of the server shows the end of a retry.
+            cx.notify();
+        } else if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > UNDO_WINDOW)
+        {
+            self.toast = None;
+            cx.notify();
+        }
+    }
+
     /// The network thread changed the state.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.settle();
         self.default_cwd();
+        self.ask_worktrees();
         self.refresh_live();
         self.sync_coding();
         cx.notify();
@@ -223,7 +451,8 @@ impl Desktop {
 
     /// The models of the providers, the followed session and its model for
     /// the composer controls, and the worktrees that the card badges of the
-    /// feed need.
+    /// feed need. A new thread of this window takes the default permission
+    /// mode, and its first prompt.
     fn sync_coding(&mut self) {
         let due = {
             // The guard borrows the field, so the other fields change under it.
@@ -243,10 +472,26 @@ impl Desktop {
         for cwd in due {
             self.send_command(Command::Worktrees(cwd));
         }
+        let followed = self.coding.session.clone();
+        if let Some(before) = &self.starting
+            && followed.is_some()
+            && followed != *before
+        {
+            self.starting = None;
+            self.composing = false;
+            self.expanded.clear();
+            if let Some(operation) = self.coding.set_permission(chrome::DEFAULT_PERMISSION) {
+                self.send(operation);
+            }
+            if std::mem::take(&mut self.first_prompt) {
+                self.send_composer();
+            }
+        }
     }
 
-    /// A triage action on the row of `session`, from a click: it is sent, and
-    /// Cmd+Z within `undo::UNDO_WINDOW` sends its inverse.
+    /// A triage action on the row of `session`, from a click: it is sent, a
+    /// toast offers its undo, and Cmd+Z within `undo::UNDO_WINDOW` sends its
+    /// inverse.
     fn organize(&mut self, session: &str, action: Organize) {
         let record = (self.shared().client.records().rows().iter())
             .find(|record| record.session == session)
@@ -254,6 +499,7 @@ impl Desktop {
         if let Some(record) = record {
             let operation = triage::organize(&mut self.undo, &record, action, Instant::now());
             self.send(operation);
+            self.toast = Some((chrome::triage_toast(action), Instant::now()));
         }
     }
 
@@ -360,6 +606,7 @@ impl Desktop {
     /// folder field, and asks its diff; or closes it.
     fn toggle_drawer(&mut self) {
         if self.drawer.take().is_some() {
+            self.drawer_focused = false;
             return;
         }
         let cwd = {
@@ -383,6 +630,7 @@ impl Desktop {
         let mut drawer = DiffDrawer::new(cwd);
         let intent = drawer.refresh();
         self.drawer = Some(drawer);
+        self.drawer_focused = true;
         self.drawer_intent(intent);
     }
 
@@ -437,18 +685,329 @@ impl Desktop {
         }
     }
 
-    /// The items of the followed session.
-    fn items(&self) -> Vec<Item> {
-        let shared = self.shared();
-        shared
-            .followed
-            .as_deref()
-            .and_then(|session| shared.client.state(session))
-            .map_or_else(Vec::new, items)
+    /// The id of the worktree toggle of a new session, from the slot.
+    fn worktree_toggle(&self) -> Option<&'static str> {
+        (self.coding.new_session().into_iter()).find_map(|option| match option {
+            SessionOption::Toggle { id, .. } => Some(id),
+            SessionOption::Text { .. } => None,
+        })
     }
 
-    /// One key of the window: the abort, the ask, or the field that the keys
-    /// act on.
+    /// The Welcome view of a new thread; with `worktree`, in a new worktree
+    /// when the folder is a Git repository.
+    fn new_thread(&mut self, worktree: bool) {
+        self.overlay.close();
+        self.composing = true;
+        self.starting = None;
+        self.input.focus = Focus::Composer;
+        if let Some(id) = self.worktree_toggle() {
+            let allowed = {
+                let shared = self.shared();
+                chrome::worktree_guard(self.input.cwd.text(), &shared.worktrees).is_ok()
+            };
+            if (worktree && allowed) != self.input.options.on(id) {
+                self.input.options.toggle(id);
+            }
+        }
+    }
+
+    /// The native folder picker; the folder goes in the folder field.
+    fn open_folder(&mut self, cx: &mut Context<Self>) {
+        self.overlay.close();
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view: &mut Desktop, cx| {
+                    view.choose_folder(&path.to_string_lossy());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The folder of the next thread: the Welcome view shows it, and its
+    /// worktrees are asked, so the worktree toggle knows a Git repository.
+    fn choose_folder(&mut self, cwd: &str) {
+        self.input.cwd.set(cwd);
+        self.composing = true;
+        self.input.focus = Focus::Composer;
+        if let Some(id) = self.worktree_toggle()
+            && self.input.options.on(id)
+        {
+            self.input.options.toggle(id);
+        }
+        self.ask_worktrees();
+    }
+
+    /// Asks the worktrees of the folder field once it changed, so the
+    /// worktree toggle of the Welcome view knows a Git repository.
+    fn ask_worktrees(&mut self) {
+        let cwd = self.input.cwd.text();
+        if cwd.is_empty() || self.asked_cwd.as_deref() == Some(cwd) {
+            return;
+        }
+        let cwd = cwd.to_owned();
+        self.asked_cwd = Some(cwd.clone());
+        self.send_command(Command::Worktrees(cwd));
+    }
+
+    /// Starts a thread in the folder of the Welcome view; the composer text
+    /// goes as its first prompt once the thread is followed.
+    fn start_thread(&mut self) {
+        if self.input.cwd.is_empty() {
+            self.input.notice = Some("Choose a project folder to start a thread".into());
+            return;
+        }
+        if let Some(start) = self.input.start() {
+            self.starting = Some(self.followed().0);
+            self.first_prompt = !self.input.composer.text.is_empty();
+            self.send(start);
+        }
+    }
+
+    /// Enter in the composer, from the Send button or a new thread.
+    fn send_composer(&mut self) {
+        let (session, running) = self.followed();
+        let enter = Press {
+            key: "enter",
+            shift: false,
+            alt: false,
+            platform: false,
+            control: false,
+            text: None,
+        };
+        self.input.focus = Focus::Composer;
+        if let Intent::Send { send, operation } =
+            self.input.press(enter, session.as_deref(), running)
+        {
+            self.send_operation(send, operation);
+        }
+    }
+
+    /// The Send button: a new thread in the Welcome view, else the composer.
+    fn submit(&mut self) {
+        let session = self.followed().0;
+        if self.composing || session.is_none() {
+            self.start_thread();
+        } else {
+            self.send_composer();
+        }
+    }
+
+    /// Interrupts the running turn of the followed session.
+    fn interrupt(&mut self) {
+        let (session, running) = self.followed();
+        if let (Some(session), true) = (session, running) {
+            self.send(Operation::abort(&session));
+        }
+    }
+
+    /// Follows the session of a row or a palette entry; a stopped one is
+    /// resumed, and its reply follows it.
+    fn open_thread(&mut self, session: &str, stopped: bool) {
+        self.composing = false;
+        self.starting = None;
+        self.expanded.clear();
+        self.find = None;
+        self.find_focused = false;
+        match stopped {
+            true => self.send(Operation::resume(session)),
+            false => self.send_command(Command::Follow(session.to_owned())),
+        }
+    }
+
+    /// An app command of the menus or the palette.
+    fn command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
+        self.overlay.close();
+        match command {
+            AppCommand::NewThread => self.new_thread(false),
+            AppCommand::NewWorktreeThread => self.new_thread(true),
+            AppCommand::OpenFolder => self.open_folder(cx),
+            AppCommand::ToggleDrawer => self.toggle_drawer(),
+            AppCommand::ToggleSidebar => {
+                self.sidebar = chrome::toggle_sidebar(self.width, self.sidebar);
+            }
+            AppCommand::Settings => self.overlay.open_settings(None),
+            AppCommand::CycleTheme => self.theme = self.theme.next(),
+            AppCommand::Compact => {
+                let session = self.followed().0;
+                self.compact(session.as_deref());
+            }
+        }
+        cx.notify();
+    }
+
+    /// The entry of the palette that Enter or a click runs.
+    fn run_entry(&mut self, entry: PaletteEntry, cx: &mut Context<Self>) {
+        match entry {
+            PaletteEntry::Command(command) => self.command(command, cx),
+            PaletteEntry::Thread { session, .. } => {
+                self.overlay.close();
+                let stopped = {
+                    let shared = self.shared();
+                    let record = (shared.client.records().rows().iter())
+                        .find(|record| record.session == session)
+                        .map(|record| record.status == Status::Stopped);
+                    record.unwrap_or(true)
+                };
+                self.open_thread(&session, stopped);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The threads that the palette lists: the feed, then the saved sessions
+    /// that it does not hold.
+    fn palette_threads(&self) -> Vec<(String, String)> {
+        let shared = self.shared();
+        let rows = shared.client.records().rows();
+        let feed = (rows.iter()).map(|record| (record.session.clone(), texts(record, rows).title));
+        let saved = (shared.saved.iter())
+            .filter(|session| !rows.iter().any(|row| row.session == session.id))
+            .map(|session| (session.id.clone(), session.prompt.clone()));
+        feed.chain(saved).collect()
+    }
+
+    /// Cmd+Z: the focused field while it holds text, else the last triage.
+    fn undo(&mut self) -> bool {
+        let field_has_text = match self.input.focus {
+            Focus::Composer => !self.input.composer.text.is_empty(),
+            Focus::Cwd => !self.input.cwd.is_empty(),
+            Focus::Model => !self.input.model.is_empty(),
+            Focus::Option(id) => !self.input.options.get(id).is_empty(),
+        };
+        match chrome::undo_target(field_has_text || self.find_focused) {
+            UndoTarget::Text => false,
+            UndoTarget::Triage => match self.undo.undo(Instant::now()) {
+                Some(operation) => {
+                    self.send(operation);
+                    self.toast = None;
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Cmd+F: the diff filter of a focused drawer, else the transcript find.
+    fn find(&mut self) {
+        match chrome::find_target(self.drawer.is_some(), self.drawer_focused) {
+            FindTarget::DiffFilter => {
+                if let Some(drawer) = self.drawer.as_mut() {
+                    drawer.set_focus(Some(Field::Search));
+                }
+            }
+            FindTarget::Transcript => {
+                self.find
+                    .get_or_insert_with(|| Text::bounded(MAX_FIND_BYTES));
+                self.find_focused = true;
+            }
+        }
+    }
+
+    /// Esc, in the order of `chrome::esc`. False when the input takes it.
+    fn escape(&mut self, press: Press<'_>) -> bool {
+        let (session, running) = self.followed();
+        let context = EscContext {
+            overlay: self.overlay.is_open(),
+            drawer_field: (self.drawer.as_ref()).is_some_and(|drawer| drawer.focus().is_some()),
+            find: self.find.is_some(),
+            field: self.input.focus != Focus::Composer,
+            running,
+        };
+        match chrome::esc(context) {
+            Esc::CloseOverlay => self.overlay.close(),
+            Esc::CloseDrawerField => {
+                if let Some(drawer) = self.drawer.as_mut() {
+                    drawer.press(press);
+                }
+            }
+            Esc::CloseFind => {
+                self.find = None;
+                self.find_focused = false;
+            }
+            Esc::BlurField => self.input.focus = Focus::Composer,
+            Esc::Interrupt => self.interrupt(),
+            Esc::Pass => {
+                // An approval takes Esc as Deny; a new thread goes back to
+                // the followed one.
+                if let Some(panel) = &self.input.ask
+                    && let Kind::Approval(_) = panel.kind
+                {
+                    let answer = panel.approval(false);
+                    self.answer_with(session.as_deref(), answer);
+                    return true;
+                }
+                if self.composing && session.is_some() {
+                    self.composing = false;
+                    return true;
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A key while the palette is open: its query and its selection.
+    fn palette_key(&mut self, press: Press<'_>, cx: &mut Context<Self>) {
+        let Overlay::Palette { query, selected } = &self.overlay else {
+            return;
+        };
+        let entries = chrome::palette_entries(query, &self.palette_threads());
+        let selected = *selected;
+        match press.key {
+            "up" => self.overlay.move_selection(-1, entries.len()),
+            "down" => self.overlay.move_selection(1, entries.len()),
+            "enter" => {
+                if let Some(entry) = entries.into_iter().nth(selected) {
+                    self.run_entry(entry, cx);
+                }
+            }
+            "backspace" => self.overlay.backspace(),
+            _ if press.platform || press.control => {}
+            _ => {
+                if let Some(text) = press.text.filter(|t| !t.chars().any(char::is_control)) {
+                    self.overlay.type_text(text);
+                }
+            }
+        }
+    }
+
+    /// A key of the transcript find field.
+    fn find_key(&mut self, press: Press<'_>) {
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        match press.key {
+            "backspace" => {
+                find.backspace();
+            }
+            "left" => {
+                find.left();
+            }
+            "right" => {
+                find.right();
+            }
+            "enter" | "tab" => self.find_focused = false,
+            _ if press.platform || press.control => {}
+            _ => {
+                if let Some(text) = press.text.filter(|t| !t.chars().any(char::is_control)) {
+                    find.insert(text);
+                }
+            }
+        }
+    }
+
+    /// One key of the window, in the order of the overlays, the find field,
+    /// the drawer, the ask, and the input.
     fn key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let press = Press {
             key: &event.keystroke.key,
@@ -459,19 +1018,24 @@ impl Desktop {
             text: event.keystroke.key_char.as_deref(),
         };
         self.settle();
-        // Cmd+Z, or Ctrl+Z, undoes the last triage of the left column within
-        // its window; with none, the key goes on.
-        if triage::undo_key(press)
-            && let Some(operation) = self.undo.undo(Instant::now())
-        {
-            self.send(operation);
+        // Ctrl+Z undoes the last triage too; Cmd+Z is the Undo action.
+        if triage::undo_key(press) && self.undo() {
             cx.notify();
             return;
         }
-        // Cmd+D opens and closes the drawer; an open drawer takes Cmd+F and
-        // the keys of its focused field.
-        if press.platform && press.key == "d" {
-            self.toggle_drawer();
+        if press.key == "escape" && self.escape(press) {
+            cx.notify();
+            return;
+        }
+        if self.overlay.is_open() {
+            if matches!(self.overlay, Overlay::Palette { .. }) {
+                self.palette_key(press, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.find_focused {
+            self.find_key(press);
             cx.notify();
             return;
         }
@@ -483,19 +1047,55 @@ impl Desktop {
             return;
         }
         let (session, running) = self.followed();
+        let plain_enter = press.key == "enter" && !press.shift && !press.alt && !press.platform;
+        // An approval takes Enter as Allow.
+        if plain_enter
+            && let Some(panel) = &self.input.ask
+            && let Kind::Approval(_) = panel.kind
+        {
+            let answer = panel.approval(true);
+            self.answer_with(session.as_deref(), answer);
+            cx.notify();
+            return;
+        }
+        // Enter in the composer or a field of the Welcome view starts the
+        // thread.
+        if plain_enter
+            && self.input.ask.is_none()
+            && self.input.focus != Focus::Model
+            && (self.composing || session.is_none())
+        {
+            self.start_thread();
+            cx.notify();
+            return;
+        }
         match self.input.press(press, session.as_deref(), running) {
             Intent::None => {}
             Intent::Send { send, operation } => self.send_operation(send, operation),
-            Intent::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.input.paste(&text);
-                }
-            }
-            Intent::Copy => {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.input.copy()));
-            }
+            Intent::Paste => self.paste(cx),
+            Intent::Copy => self.copy(cx),
         }
         cx.notify();
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let line = text.lines().next().unwrap_or_default();
+        if matches!(self.overlay, Overlay::Palette { .. }) {
+            self.overlay.type_text(line);
+        } else if self.find_focused
+            && let Some(find) = self.find.as_mut()
+        {
+            find.insert(line);
+        } else {
+            self.input.paste(&text);
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.input.copy()));
     }
 
     /// Sends an operation of the window to the network thread. `send` is the
@@ -513,16 +1113,8 @@ impl Desktop {
         self.send_operation(None, operation);
     }
 
-    /// The `set_model` of the ref in the field, from a click: the same path as
-    /// Enter in the field.
-    fn model(&mut self, session: Option<&str>) {
-        if let Intent::Send { send, operation } = self.input.set_model(session) {
-            self.send_operation(send, operation);
-        }
-    }
-
-    /// The `compact` of the composer text, from a click: a numbered send, so
-    /// `ok` empties the composer as a send does.
+    /// The `compact` of the composer text: a numbered send, so `ok` empties
+    /// the composer as a send does.
     fn compact(&mut self, session: Option<&str>) {
         if let Intent::Send { send, operation } = self.input.compact(session) {
             self.send_operation(send, operation);
@@ -539,131 +1131,25 @@ impl Desktop {
     /// The answer of the open ask, from a click: the same path as the keys.
     fn answer(&mut self, answer: Json, cx: &mut Context<Self>) {
         let session = self.followed().0;
-        if let Intent::Send { send, operation } = self.input.answer(session.as_deref(), answer) {
-            self.send_operation(send, operation);
-        }
+        self.answer_with(session.as_deref(), answer);
         cx.notify();
     }
-}
 
-/// The items of `state`: each row, each tool result with its UI blocks, and
-/// the shown blocks and the asks of a call under the oldest open call of its
-/// id; the partial, the blocks and asks with no open call, and the notices
-/// at the end.
-fn items(state: &State) -> Vec<Item> {
-    let rows = rows(&state.messages);
-    let open = open_calls(&rows);
-    let mut under: HashMap<usize, Vec<Item>> = HashMap::new();
-    let mut end = vec![];
-    let mut place = |call_id: Option<&str>, item| match call_id.and_then(|id| open.get(id)) {
-        Some(at) => under.entry(*at).or_default().push(item),
-        None => end.push(item),
-    };
-    for shown in &state.ui_blocks {
-        let block = UiBlock::read(&shown.block).expect("the core checked the block");
-        place(shown.call_id.as_deref(), Item::Block { block, note: None });
-    }
-    // The window answers the oldest open ask that it reads; a later one
-    // waits for it, and one that it cannot read waits for another client.
-    let answering = Panel::answering(&state.asks);
-    for ask in &state.asks {
-        if let Some(block) = ask.block() {
-            let note = Panel::note(ask, answering);
-            place(Some(&ask.call_id), Item::Block { block, note });
+    fn answer_with(&mut self, session: Option<&str>, answer: Json) {
+        if let Intent::Send { send, operation } = self.input.answer(session, answer) {
+            self.send_operation(send, operation);
         }
     }
-    let mut items = Vec::with_capacity(rows.len() + end.len());
-    for (at, shown) in rows.iter().enumerate() {
-        items.push(row(shown));
-        if let Row::Call {
-            result: Some(result),
-            ..
-        } = shown
-        {
-            items.extend(result.ui_blocks.iter().map(|value| Item::Block {
-                block: UiBlock::read(value).expect("the core checked the block"),
-                note: None,
-            }));
-        }
-        items.extend(under.remove(&at).unwrap_or_default());
-    }
-    if let Some(partial) = &state.partial {
-        items.push(Item::Text(text(partial).into(), DIM));
-    }
-    items.extend(end);
-    items.extend(
-        (state.notices.iter()).map(|n| Item::Text(SharedString::from(format!("✕ {n}")), FAILED)),
-    );
-    items
-}
 
-fn row(row: &Row<'_>) -> Item {
-    match row {
-        Row::Message(m) if m.role == Role::User => {
-            Item::Text(format!("› {}", text(m)).into(), 0xffffff)
-        }
-        Row::Message(m) => Item::Text(text(m).into(), 0xdddddd),
-        Row::Call {
-            call: Block::ToolCall { name, .. },
-            result,
-        } => {
-            let shown = result.map_or("awaiting result".to_owned(), text);
-            Item::Text(format!("⏺ {name}\n{shown}").into(), 0x8fb8de)
-        }
-        Row::Call { .. } => unreachable!("a call row holds a tool call"),
-        Row::Orphan(result) => Item::Text(
-            format!("a tool result with no call\n{}", text(result)).into(),
-            UNKNOWN,
-        ),
-    }
-}
-
-/// The text of a message, with a placeholder for each block that is not
-/// text: a block kind that the app does not know shows its kind.
-fn text(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            Block::Text(text) => Some(text.clone()),
-            Block::Thinking(text) => Some(format!("({text})")),
-            Block::ToolCall { .. } => None,
-            Block::Unknown(kind) => Some(format!("[{kind}]")),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-impl Render for Desktop {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.settle();
-        self.default_cwd();
-        let (
-            records_feed,
-            record_rows,
-            records_more,
-            worktrees,
-            live,
-            followed,
-            line,
-            running,
-            saved,
-            saved_next,
-            requests,
-            seen,
-            posted,
-        ) = {
+    /// The state of the shared thread for one frame, and the notification of
+    /// a change while the window is not active.
+    fn snapshot(&mut self, window: &Window) -> Snapshot {
+        let (snapshot, seen, posted) = {
             let shared = self.shared();
             let state = shared
                 .followed
                 .as_deref()
                 .and_then(|session| shared.client.state(session));
-            // A follow that waits or is held says why, derived on read.
-            let line = shared
-                .followed
-                .as_deref()
-                .and_then(|session| net::follow_line(session, &shared.client.follow(session)?))
-                .unwrap_or_else(|| shared.line.clone());
             // The facts of the state and the attention of its change are read
             // under the lock; the notification goes after it.
             let seen = state.map(Seen::of);
@@ -673,42 +1159,207 @@ impl Render for Desktop {
                 }
                 _ => None,
             };
-            (
-                shared.records,
-                shared.client.records().rows().to_vec(),
-                shared.client.records().more(),
-                shared.worktrees.clone(),
-                shared.live.clone(),
-                shared.followed.clone(),
-                line,
-                state.is_some_and(|state| state.running),
-                shared.saved.clone(),
-                shared.saved_next.clone(),
-                shared.requests.clone(),
-                seen,
-                posted,
-            )
+            let snapshot = Snapshot {
+                feed: shared.records,
+                records: shared.client.records().rows().to_vec(),
+                more: shared.client.records().more(),
+                worktrees: shared.worktrees.clone(),
+                live: shared.live.clone(),
+                followed: shared.followed.clone(),
+                line: shared.line.clone(),
+                running: state.is_some_and(|state| state.running),
+                saved: shared.saved.clone(),
+                saved_next: shared.saved_next.clone(),
+                requests: shared.requests.clone(),
+                providers: shared.providers.clone(),
+            };
+            (snapshot, seen, posted)
         };
         self.seen = seen;
         if let Some(posted) = posted {
             notify::post(&posted);
         }
-        // The count of the list and the rows that it draws are one snapshot.
-        let shown = self.items();
-        if shown.len() != self.transcript.item_count() {
-            self.transcript.reset(shown.len());
+        snapshot
+    }
+
+    /// The last failed request that the user did not close.
+    fn failed_request<'a>(&self, requests: &'a [RequestLine]) -> Option<&'a RequestLine> {
+        requests.last().filter(|line| {
+            matches!(line.state, RequestState::Error { .. })
+                && self.dismissed_request.as_deref() != Some(line.id.as_str())
+        })
+    }
+
+    /// The thread, the composer, and the drawer, beside the sidebar.
+    fn workspace(
+        &mut self,
+        snapshot: &Snapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = self.t;
+        let layout = chrome::layout(self.width, self.sidebar);
+        let welcome = self.composing || snapshot.followed.is_none();
+        let main = match welcome {
+            true => self.welcome_view(snapshot, cx).into_any_element(),
+            false => self.thread_view(snapshot, window, cx).into_any_element(),
+        };
+        let notice = chrome::connection_notice(&snapshot.line);
+        let drawer = (self.drawer.as_ref()).map(|drawer| self.drawer_view(drawer, cx));
+        let mut center = div()
+            .id("center")
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(t.bg_canvas))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drawer_focused = false),
+            )
+            .when_some(notice, |d, notice| {
+                d.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .py_1()
+                        .bg(rgb(t.bg_elevated))
+                        .border_b_1()
+                        .border_color(rgb(t.border_subtle))
+                        .text_size(px(12.))
+                        .text_color(rgb(t.status_waiting))
+                        .child(notice),
+                )
+            })
+            .child(main);
+        let mut beside = None;
+        if let Some(drawer) = drawer {
+            match layout.drawer_overlay {
+                true => {
+                    center = center.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .h_full()
+                            .shadow_lg()
+                            .child(drawer),
+                    );
+                }
+                false => beside = Some(drawer),
+            }
         }
-        let asked = self.input.ask.clone();
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .when(layout.sidebar_visible, |d| {
+                d.child(self.sidebar_view(snapshot, cx))
+            })
+            .child(center)
+            .children(beside)
+    }
+}
+
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.t = self.theme.palette(is_dark(window.appearance()));
+        self.width = f32::from(window.viewport_size().width);
+        self.settle();
+        self.default_cwd();
+        let snapshot = self.snapshot(window);
+        let t = self.t;
+        let state = self.lifecycle.observe(&snapshot.line, Instant::now());
+        let ready = state == ServerState::Ready;
+        let body = match ready {
+            true => self.workspace(&snapshot, window, cx).into_any_element(),
+            false => self.server_view(&state, cx).into_any_element(),
+        };
+        let overlay = match &self.overlay {
+            Overlay::None => None,
+            Overlay::Palette { query, selected } => {
+                Some(self.palette_view(query, *selected, cx).into_any_element())
+            }
+            Overlay::Settings(tab) => {
+                Some(self.settings_view(*tab, &snapshot, cx).into_any_element())
+            }
+        };
+        let toast = (self.toast.as_ref()).map(|(text, _)| self.toast_view(text, cx));
         div()
             .id("window")
+            .relative()
             .flex()
+            .flex_col()
             .size_full()
-            .bg(rgb(0x1e1e24))
-            .text_color(rgb(0xdddddd))
+            .bg(rgb(t.bg_canvas))
+            .text_color(rgb(t.text_primary))
+            .font_family(UI_FONT)
+            .text_size(px(13.))
             .track_focus(&self.focus)
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, window, cx| this.key(event, window, cx)),
             )
+            .on_action(cx.listener(|_, _: &About, window, cx| {
+                let detail = format!("Version {}", env!("CARGO_PKG_VERSION"));
+                // The answer is not needed: the prompt has one button.
+                drop(window.prompt(PromptLevel::Info, "Helyx Code", Some(&detail), &["OK"], cx));
+            }))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, _, cx| this.command(AppCommand::Settings, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NewThread, _, cx| this.command(AppCommand::NewThread, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NewWorktreeThread, _, cx| {
+                this.command(AppCommand::NewWorktreeThread, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &OpenFolder, _, cx| this.command(AppCommand::OpenFolder, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleDrawer, _, cx| {
+                this.command(AppCommand::ToggleDrawer, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.command(AppCommand::ToggleSidebar, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &CycleTheme, _, cx| this.command(AppCommand::CycleTheme, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CompactSession, _, cx| {
+                    this.command(AppCommand::Compact, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| {
+                this.overlay.toggle_palette();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                this.undo();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &PasteText, _, cx| {
+                this.paste(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Find, _, cx| {
+                this.find();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Interrupt, _, cx| {
+                this.interrupt();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SettleThread, _, cx| {
+                if let Some(session) = this.followed().0 {
+                    this.organize(&session, Organize::Settle);
+                }
+                cx.notify();
+            }))
             // Any click that the stop control does not take clears its armed
             // state.
             .on_click(cx.listener(|this, _, _, cx| {
@@ -716,1073 +1367,9 @@ impl Render for Desktop {
                     cx.notify();
                 }
             }))
-            .child(self.sidebar(
-                Sidebar {
-                    feed: records_feed,
-                    records: &record_rows,
-                    more: records_more,
-                    worktrees: &worktrees,
-                    live: &live,
-                    saved: &saved,
-                    saved_next: saved_next.as_deref(),
-                    followed: followed.as_deref(),
-                },
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .child(
-                        div()
-                            .p_2()
-                            .child(format!("{line}{}", if running { " · running" } else { "" })),
-                    )
-                    .child(
-                        list(self.transcript.clone(), move |ix, _, _| match &shown[ix] {
-                            Item::Text(text, color) => div()
-                                .p_2()
-                                .text_color(rgb(*color))
-                                .child(text.clone())
-                                .into_any_element(),
-                            Item::Block { block, note } => ui_block(block, *note),
-                        })
-                        .flex_1(),
-                    )
-                    .child(self.status(&requests))
-                    .child(match &asked {
-                        Some(panel) => self.ask_panel(panel, cx),
-                        None => {
-                            // The model ref and the two controls of the
-                            // followed session sit above its composer.
-                            let mut column = div().flex().flex_col();
-                            if followed.is_some() {
-                                column = column.child(self.controls(cx));
-                            }
-                            column.child(self.composer(running, cx)).into_any_element()
-                        }
-                    }),
-            )
-            .children((self.drawer.as_ref()).map(|drawer| self.drawer_view(drawer, cx)))
+            .child(self.titlebar_view(&snapshot, ready, cx))
+            .child(body)
+            .children(toast)
+            .children(overlay)
     }
-}
-
-/// What a click on a row does.
-enum Click {
-    /// Follow the session of the row.
-    Follow(String),
-    /// Resume the stopped session of the row: its reply follows it.
-    Resume(String),
-}
-
-/// The state that the left column draws, as one snapshot.
-struct Sidebar<'a> {
-    /// Whether the connection has a records feed.
-    feed: bool,
-    records: &'a [Record],
-    more: bool,
-    /// The worktrees that the card badges of the feed read.
-    worktrees: &'a [Worktree],
-    live: &'a [LiveSession],
-    saved: &'a [SavedSession],
-    saved_next: Option<&'a str>,
-    followed: Option<&'a str>,
-}
-
-impl Desktop {
-    fn sidebar(&self, state: Sidebar<'_>, cx: &mut Context<Self>) -> impl IntoElement {
-        let Sidebar {
-            feed,
-            records,
-            more,
-            worktrees,
-            live,
-            saved,
-            saved_next,
-            followed,
-        } = state;
-        // The core holds the order of the feed; the triage splits it into the
-        // active rows, pinned first, and the settled or archived ones.
-        let rows: Vec<AnyElement> = if feed {
-            let (active, done) = triage::sections(records);
-            let mut rows: Vec<AnyElement> = (active.into_iter())
-                .map(|record| self.record_row(record, records, worktrees, followed, cx))
-                .collect();
-            if !done.is_empty() {
-                rows.push(dim_row("settled").into_any_element());
-                rows.extend(
-                    (done.into_iter())
-                        .map(|record| self.record_row(record, records, worktrees, followed, cx)),
-                );
-            }
-            rows
-        } else {
-            (live.iter())
-                .map(|session| {
-                    let id = session.id.clone();
-                    let chosen = followed == Some(id.as_str());
-                    let armed = self.armed.as_ref().is_some_and(|(row, _)| row == &id);
-                    let stop = vec![self.stop_control(&id, armed, cx)];
-                    self.row_view(
-                        format!("live-{id}"),
-                        format!("{} · {}", session.cwd, session.model),
-                        None,
-                        None,
-                        None,
-                        0xdddddd,
-                        chosen,
-                        stop,
-                        Click::Follow(id),
-                        cx,
-                    )
-                    .into_any_element()
-                })
-                .collect()
-        };
-        // With a feed a session shows in one list only.
-        let shown: Vec<&SavedSession> = match feed {
-            true => saved_only(saved, records),
-            false => saved.iter().collect(),
-        };
-        let saved_rows: Vec<AnyElement> = (shown.into_iter())
-            .map(|session| {
-                let id = session.id.clone();
-                self.row_view(
-                    format!("saved-{id}"),
-                    session.prompt.clone(),
-                    Some(session.cwd.clone()),
-                    None,
-                    None,
-                    0xdddddd,
-                    false,
-                    vec![],
-                    Click::Resume(id),
-                    cx,
-                )
-                .into_any_element()
-            })
-            .collect();
-        let records_more = (feed && more).then(|| {
-            div().px_2().text_color(rgb(DIM)).child(
-                "the owner has more sessions than this list shows; the saved list below holds them",
-            )
-        });
-        let more = saved_next.map(|next| {
-            let next = next.to_owned();
-            div()
-                .id("saved-more")
-                .p_2()
-                .cursor_pointer()
-                .text_color(rgb(DIM))
-                .child("more sessions…")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.send_command(Command::Saved {
-                        after: Some(next.clone()),
-                    });
-                    cx.notify();
-                }))
-        });
-        let cwd = self.input.cwd.display();
-        let cwd_color = match self.input.focus {
-            Focus::Cwd => 0xffffff,
-            _ => DIM,
-        };
-        div()
-            .flex()
-            .flex_col()
-            .w(px(280.))
-            .border_r_1()
-            .border_color(rgb(0x3a3a3a))
-            // One scroll area for both lists: the rows of the feed have no
-            // small bound, and the field of a new session stays in view.
-            .child(
-                div()
-                    .id("session-lists")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(dim_row(if feed { "sessions" } else { "live" }))
-                    .children(rows)
-                    .when_some(records_more, |d, line| d.child(line))
-                    .child(dim_row("saved"))
-                    .children(saved_rows)
-                    .when_some(more, |d, more| d.child(more)),
-            )
-            .child(
-                div()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(rgb(0x3a3a3a))
-                    .child(dim("new session in"))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("cwd")
-                                    .flex_1()
-                                    .p_1()
-                                    .bg(rgb(0x26262e))
-                                    .text_color(rgb(cwd_color))
-                                    .font_family("Menlo")
-                                    .child(cwd)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.input.focus = Focus::Cwd;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("start")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(0x2f4a2f))
-                                    .cursor_pointer()
-                                    .child("start")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(start) = this.input.start() {
-                                            this.send(start);
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .children(self.session_options(cx))
-                    .child(
-                        div()
-                            .id("refresh-saved")
-                            .p_1()
-                            .cursor_pointer()
-                            .text_color(rgb(DIM))
-                            .child("refresh saved sessions")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_command(Command::Saved { after: None });
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
-
-    /// One row of the left column: the lines of `title`, `detail`, and
-    /// `parent`, the line of its `badges`, the highlight of the followed row,
-    /// and its `controls`, such as the stop. A click does `click`.
-    #[allow(clippy::too_many_arguments)]
-    fn row_view(
-        &self,
-        key: String,
-        title: String,
-        detail: Option<String>,
-        parent: Option<String>,
-        badges: Option<AnyElement>,
-        color: u32,
-        chosen: bool,
-        controls: Vec<AnyElement>,
-        click: Click,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut lines = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .flex_1()
-            .child(div().text_color(rgb(color)).child(title));
-        // The parent of a child is the second line, dim; the folder, the
-        // model, and the status follow.
-        if let Some(parent) = parent {
-            lines = lines.child(dim(&parent));
-        }
-        if let Some(detail) = detail {
-            lines = lines.child(dim(&detail));
-        }
-        if let Some(badges) = badges {
-            lines = lines.child(badges);
-        }
-        let row = div()
-            .id(SharedString::from(key))
-            .p_2()
-            .flex()
-            .gap_2()
-            .items_center()
-            .cursor_pointer()
-            .when(chosen, |d| d.bg(rgb(0x3a3a4a)))
-            .child(lines)
-            .children(controls);
-        row.on_click(cx.listener(move |this, _, _, cx| {
-            match &click {
-                Click::Follow(id) => this.send_command(Command::Follow(id.clone())),
-                Click::Resume(id) => this.send(Operation::resume(id)),
-            }
-            cx.notify();
-        }))
-    }
-
-    /// One row of the feed: its texts, its badges and the card badges of its
-    /// worktree, its triage actions, and its stop while it is live.
-    fn record_row(
-        &self,
-        record: &Record,
-        records: &[Record],
-        worktrees: &[Worktree],
-        followed: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = record.session.clone();
-        let chosen = followed == Some(id.as_str());
-        let armed = self.armed.as_ref().is_some_and(|(row, _)| row == &id);
-        let mut controls = self.triage_actions(record, cx);
-        if record.status != Status::Stopped {
-            controls.push(self.stop_control(&id, armed, cx));
-        }
-        let click = match record.status {
-            Status::Stopped => Click::Resume(id.clone()),
-            _ => Click::Follow(id.clone()),
-        };
-        let texts = texts(record, records);
-        let badges = self.badges(record, worktrees, cx);
-        let color = match (texts.waiting, record.inbox.unread) {
-            (true, _) => WAITING,
-            (false, true) => UNREAD,
-            (false, false) => 0xffffff,
-        };
-        self.row_view(
-            format!("record-{id}"),
-            texts.title,
-            Some(texts.detail),
-            texts.parent,
-            badges,
-            color,
-            chosen,
-            controls,
-            click,
-            cx,
-        )
-        .into_any_element()
-    }
-
-    /// The badges of a row of the feed, then the card badges of its
-    /// worktree; none when it has neither. A card badge with the Diff & Git
-    /// action opens the drawer on the folder of the row.
-    fn badges(
-        &self,
-        record: &Record,
-        worktrees: &[Worktree],
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let inbox = (triage::badges(record).into_iter()).map(|badge| {
-            let color = match badge {
-                "waiting" => WAITING,
-                "working" => OK,
-                "unread" => UNREAD,
-                _ => DIM,
-            };
-            chip(badge).text_color(rgb(color)).into_any_element()
-        });
-        let card = Card {
-            cwd: &record.cwd,
-            worktree: triage::worktree_of(&record.cwd, worktrees),
-        };
-        let cards = (self.coding.card(card).into_iter().enumerate()).map(|(at, badge)| {
-            let color = match badge.tone {
-                Tone::Dim => DIM,
-                Tone::Ok => OK,
-                Tone::Warn => UNKNOWN,
-            };
-            let text = chip(&badge.text).text_color(rgb(color));
-            match badge.action {
-                Some(DIFF_TAB) => {
-                    let cwd = record.cwd.clone();
-                    text.id(SharedString::from(format!("card-{}-{at}", record.session)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_drawer(&cwd);
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                }
-                _ => text.into_any_element(),
-            }
-        });
-        let badges: Vec<AnyElement> = inbox.chain(cards).collect();
-        (!badges.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .children(badges)
-                .into_any_element()
-        })
-    }
-
-    /// The triage actions of a row of the feed: pin, settle, archive, or
-    /// reopen. Each one takes its click, so the row does not follow.
-    fn triage_actions(&self, record: &Record, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        (triage::actions(record).into_iter())
-            .map(|(label, action)| {
-                let session = record.session.clone();
-                div()
-                    .id(SharedString::from(format!("{label}-{session}")))
-                    .px_1()
-                    .rounded_md()
-                    .bg(rgb(0x2f3a4a))
-                    .text_size(px(11.))
-                    .cursor_pointer()
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.organize(&session, action);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    /// The options of a new session from the `new_session` slot: a toggle,
-    /// and a text field that shows while the toggle that it needs is on.
-    fn session_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let options = &self.input.options;
-        (self.coding.new_session().into_iter())
-            .filter_map(|option| match option {
-                SessionOption::Toggle { id, label } => {
-                    let mark = if options.on(id) { "☑" } else { "☐" };
-                    Some(
-                        div()
-                            .id(SharedString::from(format!("option-{id}")))
-                            .p_1()
-                            .cursor_pointer()
-                            .text_color(rgb(DIM))
-                            .child(format!("{mark} {label}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.input.options.toggle(id);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    )
-                }
-                SessionOption::Text {
-                    id,
-                    label,
-                    placeholder,
-                    needs,
-                } => {
-                    if needs.is_some_and(|needs| !options.on(needs)) {
-                        return None;
-                    }
-                    let focused = self.input.focus == Focus::Option(id);
-                    let value = options.get(id);
-                    let (text, color) = match (value.is_empty(), focused) {
-                        (true, false) => (placeholder.to_owned(), DIM),
-                        (_, true) => (format!("{value}▏"), 0xffffff),
-                        (false, false) => (value.to_owned(), 0xdddddd),
-                    };
-                    Some(
-                        div()
-                            .id(SharedString::from(format!("option-{id}")))
-                            .flex()
-                            .gap_2()
-                            .p_1()
-                            .bg(rgb(0x26262e))
-                            .font_family("Menlo")
-                            .cursor_text()
-                            .child(dim(label))
-                            .child(div().text_color(rgb(color)).child(text))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.input.focus = Focus::Option(id);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    )
-                }
-            })
-            .collect()
-    }
-
-    /// The **stop** control of a row: one click arms it as **stop?**, and a
-    /// second click inside `controls::STOP_CONFIRM` sends the stop.
-    fn stop_control(&self, session: &str, armed: bool, cx: &mut Context<Self>) -> AnyElement {
-        let stop_row = session.to_owned();
-        div()
-            .id(SharedString::from(format!("stop-{stop_row}")))
-            .px_1()
-            .rounded_md()
-            .bg(rgb(0x5a3030))
-            .cursor_pointer()
-            .child(if armed { "stop?" } else { "stop" })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // The stop control takes the click, so the row below does not
-                // follow it and the root does not clear it.
-                cx.stop_propagation();
-                let now = Instant::now();
-                match confirm_stop(this.armed.as_ref(), &stop_row, now) {
-                    true => {
-                        this.armed = None;
-                        let send = this.input.send_number();
-                        this.stop_send = Some(send);
-                        this.send_operation(Some(send), Operation::stop(&stop_row));
-                    }
-                    false => this.armed = Some((stop_row.clone(), now)),
-                }
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
-    fn status(&self, requests: &[RequestLine]) -> gpui::Div {
-        use helyx_client_core::usage::{Level, context_percent, cost_text, level, tokens_text};
-
-        // The usage of the followed session, as its fold holds it.
-        let (usage, context, model) = {
-            let shared = self.shared();
-            match shared
-                .followed
-                .as_deref()
-                .and_then(|session| shared.client.state(session))
-            {
-                Some(state) => (
-                    state.usage.clone(),
-                    state.context.clone(),
-                    state.model.clone(),
-                ),
-                None => (Default::default(), None, String::new()),
-            }
-        };
-        let prompt = usage
-            .input
-            .saturating_add(usage.cache_read)
-            .saturating_add(usage.cache_write);
-        let mut parts: Vec<(String, u32)> = Vec::new();
-        if prompt.saturating_add(usage.output) > 0 {
-            parts.push((
-                format!(
-                    "in {} out {}",
-                    tokens_text(prompt),
-                    tokens_text(usage.output)
-                ),
-                DIM,
-            ));
-        }
-        if prompt > 0 {
-            let percent = u128::from(usage.cache_read) * 100 / u128::from(prompt);
-            parts.push((format!("cache {percent}%"), DIM));
-        }
-        if let Some(cost) = cost_text(&usage) {
-            parts.push((cost, DIM));
-        }
-        if let Some(context) = context.as_ref()
-            && let Some(percent) = context_percent(context, &model)
-        {
-            // The display caps the percent; the level follows the exact one.
-            let text = if percent > 999 {
-                ">999%".to_owned()
-            } else {
-                format!("{percent}%")
-            };
-            let color = match level(percent) {
-                Level::Normal => DIM,
-                Level::Warn => 0xffb000,
-                Level::Bad => FAILED,
-            };
-            parts.push((text, color));
-        }
-        let followed = (!parts.is_empty()).then(|| {
-            div()
-                .flex()
-                .gap_1()
-                .px_2()
-                .text_size(px(11.))
-                .text_color(rgb(DIM))
-                .children(
-                    parts
-                        .into_iter()
-                        .map(|(text, color)| div().text_color(rgb(color)).child(text)),
-                )
-        });
-
-        let shown = &requests[requests.len().saturating_sub(SHOWN_REQUESTS)..];
-        let older = requests.len() - shown.len();
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .children((shown.iter()).map(|line| {
-                let color = match line.state {
-                    RequestState::Pending => DIM,
-                    RequestState::Ok => OK,
-                    RequestState::Error { .. } => FAILED,
-                    RequestState::Unknown => UNKNOWN,
-                };
-                div()
-                    .text_color(rgb(color))
-                    .text_size(px(11.))
-                    .child(line.text())
-            }))
-            .when_some(followed, |d, row| d.child(row))
-            .when_some(self.input.notice.as_ref(), |d, notice| {
-                d.child(
-                    div()
-                        .text_color(rgb(FAILED))
-                        .text_size(px(11.))
-                        .child(notice.clone()),
-                )
-            })
-            .when(older > 0, |d| {
-                d.child(dim(&format!("{older} earlier requests")))
-            })
-    }
-
-    /// The composer, and the abort of a running turn.
-    fn composer(&self, running: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let (text, cut) = self.input.composer.text.window(COMPOSER_LINES);
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .border_t_1()
-            .border_color(rgb(0x3a3a3a))
-            .when(running, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child(dim("Enter steers · Option+Enter follows up"))
-                        .child(
-                            div()
-                                .id("abort")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(0x5a3030))
-                                .child("abort")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(session) = this.followed().0 {
-                                        this.send(Operation::abort(&session));
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("composer")
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0x26262e))
-                    .font_family("Menlo")
-                    .text_size(px(13.))
-                    .max_h(px(20. * (COMPOSER_LINES as f32 + 1.)))
-                    .overflow_hidden()
-                    .cursor_text()
-                    .when(cut, |d| d.child(dim("…")))
-                    .child(text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.input.focus = Focus::Composer;
-                        cx.notify();
-                    })),
-            )
-            .child(dim(if running {
-                "Shift+Enter a new line · Esc or Cmd+. aborts the turn · Cmd+V pastes"
-            } else {
-                "Enter sends · Shift+Enter a new line · Cmd+V pastes"
-            }))
-    }
-
-    /// The controls of the followed session above its composer: the model ref
-    /// of its next turn, a switch to it, and a compaction with the composer
-    /// text.
-    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let model_color = match self.input.focus {
-            Focus::Model => 0xffffff,
-            _ => DIM,
-        };
-        // The controls of the `composer` slot: a click takes the next choice.
-        let slot: Vec<AnyElement> = (self.coding.composer().into_iter())
-            .map(|control| {
-                let id = control.id;
-                let choice = (control.selected)
-                    .and_then(|at| control.choices.get(at))
-                    .map_or("—", String::as_str);
-                div()
-                    .id(SharedString::from(format!("control-{id}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x2f3a4a))
-                    .cursor_pointer()
-                    .child(format!("{}: {choice}", control.label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.choose(id);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .px_2()
-                    .pt_1()
-                    .children(slot),
-            )
-            .child(self.model_controls(model_color, cx))
-    }
-
-    /// The model ref of the followed session, a switch to it, and a
-    /// compaction with the composer text.
-    fn model_controls(&self, model_color: u32, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .gap_2()
-            .items_center()
-            .px_2()
-            .py_1()
-            .border_t_1()
-            .border_color(rgb(0x3a3a3a))
-            .child(
-                div()
-                    .id("model-ref")
-                    .flex_1()
-                    .p_1()
-                    .bg(rgb(0x26262e))
-                    .text_color(rgb(model_color))
-                    .font_family("Menlo")
-                    .child(self.input.model.display())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.input.focus = Focus::Model;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("model")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x2f4a2f))
-                    .cursor_pointer()
-                    .child("model")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let session = this.followed().0;
-                        this.model(session.as_deref());
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("compact")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x2f4a2f))
-                    .cursor_pointer()
-                    .child("compact")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let session = this.followed().0;
-                        this.compact(session.as_deref());
-                        cx.notify();
-                    })),
-            )
-    }
-
-    /// The ask that takes the keys, in the place of the composer: a form with
-    /// its options and its Other line, or an approval with Allow and Deny.
-    fn ask_panel(&self, panel: &Panel, cx: &mut Context<Self>) -> AnyElement {
-        let body = match &panel.kind {
-            Kind::Form(form) => self.form(panel, form, cx),
-            Kind::Approval(approval) => self.approval(panel, approval, cx),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .border_t_1()
-            .border_color(rgb(0x3a3a4a))
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .child(head(&panel.block.text, MAX_TITLE_BYTES).0.to_owned()),
-            )
-            // A form of four questions can be taller than the window: the
-            // body scrolls, and the window keeps a row for the transcript.
-            .child(
-                div()
-                    .id("ask-body")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .max_h(px(ASK_HEIGHT))
-                    .overflow_y_scroll()
-                    .child(body),
-            )
-            .when_some(panel.error().map(str::to_owned), |d, error| {
-                d.child(div().text_color(rgb(FAILED)).child(error))
-            })
-            .into_any_element()
-    }
-
-    fn form(&self, panel: &Panel, form: &FormState, cx: &mut Context<Self>) -> gpui::Div {
-        let current = form.current;
-        let questions: Vec<AnyElement> = (form.questions.iter().enumerate())
-            .map(|(at, question)| {
-                // The marks belong to the current question only.
-                let marks = panel.marked(at);
-                let options = (question.options.iter().enumerate()).map(|(option, choice)| {
-                    // A single pick has no mark: it is the option under the
-                    // cursor at Enter.
-                    let mark = match (question.multi_select, marks.get(option) == Some(&true)) {
-                        (true, true) => "☑",
-                        (true, false) => "☐",
-                        (false, _) => "○",
-                    };
-                    let cursor = at == current && form.option == option;
-                    div()
-                        .id(SharedString::from(format!("ask-{at}-{option}")))
-                        .flex()
-                        .gap_2()
-                        .px_1()
-                        .rounded_md()
-                        .when(cursor, |d| d.bg(rgb(0x3a3a4a)))
-                        .cursor_pointer()
-                        .child(format!("{mark} {}", choice.label))
-                        .child(dim(&choice.description))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(panel) = this.input.ask.as_mut()
-                                && let Outcome::Answer(answer) = panel.choose(at, option)
-                            {
-                                this.answer(answer, cx);
-                            }
-                            cx.notify();
-                        }))
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .px_1()
-                                    .bg(rgb(0x3a3a4a))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(question.header.clone()),
-                            )
-                            .child(question.question.clone())
-                            .when(at != current, |d| d.text_color(rgb(DIM))),
-                    )
-                    .children(options)
-                    .when(at == current, |d| {
-                        // The Other line is a cursor position after the
-                        // options, as in the TUI.
-                        let on_other = form.option == question.options.len();
-                        d.child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .px_1()
-                                .rounded_md()
-                                .when(on_other, |d| d.bg(rgb(0x3a3a4a)))
-                                .child(dim("other"))
-                                .child(div().font_family("Menlo").child(
-                                    panel.other().map_or(String::new(), |text| text.display()),
-                                )),
-                        )
-                    })
-                    .into_any_element()
-            })
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(questions)
-            .child(dim(if form.current + 1 < form.questions.len() {
-                "Enter answers this question · ↑↓ move · Space marks"
-            } else {
-                "Enter sends the answers · ↑↓ move · Space marks"
-            }))
-    }
-
-    fn approval(&self, panel: &Panel, approval: &Approval, cx: &mut Context<Self>) -> gpui::Div {
-        let answer = |allow: bool| {
-            let answer = panel.approval(allow);
-            move |this: &mut Desktop,
-                  _: &gpui::ClickEvent,
-                  _: &mut Window,
-                  cx: &mut Context<Desktop>| {
-                this.answer(answer.clone(), cx);
-                cx.notify();
-            }
-        };
-        approval_body(&panel.block.text, approval).child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    div()
-                        .id("allow")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x2f4a2f))
-                        .cursor_pointer()
-                        .child("Allow")
-                        .on_click(cx.listener(answer(true))),
-                )
-                .child(
-                    div()
-                        .id("deny")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x4a2f2f))
-                        .cursor_pointer()
-                        .child("Deny")
-                        .on_click(cx.listener(answer(false))),
-                ),
-        )
-    }
-}
-
-/// A UI block: a `form`, an `approval`, and a `diff` natively, any other
-/// kind, and a known kind whose fields the app cannot read, as its fallback
-/// text; a mark when it was cut. `note` is the line of an ask: whether this
-/// window answers it now, later, or not at all, since an ask that it cannot
-/// read stays open for another client (ADR 0011 §4).
-fn ui_block(block: &UiBlock, note: Option<&'static str>) -> AnyElement {
-    // The text of an ask has no size check in the client: the bound of a
-    // block holds when it is drawn.
-    let (text, more) = head(&block.text, MAX_BYTES);
-    let body = match &block.view {
-        View::Form(form) => form_body(form),
-        View::Approval(approval) => approval_body(&block.text, approval),
-        View::Diff(diff) => diff::body(diff, &block.text),
-        View::Text => div().child(format!("▪ {text}")),
-    };
-    let cut = block.cut || (block.view == View::Text && more);
-    div()
-        .p_2()
-        .child(
-            div()
-                .ml_4()
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .border_1()
-                .border_color(rgb(0x3a3a4a))
-                .rounded_md()
-                .text_color(rgb(0xcccccc))
-                .child(body)
-                .when(cut, |d| d.child(dim("[cut]")))
-                .when_some(note, |d, note| d.child(dim(note))),
-        )
-        .into_any_element()
-}
-
-fn form_body(form: &Form) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .children(form.questions.iter().map(|q| {
-            let mark = if q.multi_select { "☐" } else { "○" };
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .px_1()
-                                .bg(rgb(0x3a3a4a))
-                                .font_weight(FontWeight::BOLD)
-                                .child(q.header.clone()),
-                        )
-                        .child(q.question.clone()),
-                )
-                .children(q.options.iter().map(move |option| {
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(format!("{mark} {}", option.label))
-                        .child(dim(&option.description))
-                }))
-        }))
-}
-
-/// An approval within the bounds of the TUI picker: the title on one line
-/// of at most 1,024 bytes, the tool and the provider at most 256 bytes
-/// each, the arguments at most 16,384 bytes.
-fn approval_body(title: &str, approval: &Approval) -> gpui::Div {
-    let title = head(title, MAX_TITLE_BYTES).0.replace(['\n', '\r'], " ");
-    let (arguments, more) = head(&approval.arguments, MAX_ARGUMENTS_BYTES);
-    let of = approval
-        .provider
-        .as_ref()
-        .map_or(String::new(), |provider| {
-            format!(" of {}", head(provider, MAX_NAME_BYTES).0)
-        });
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().font_weight(FontWeight::BOLD).child(title))
-        .child(dim(&format!(
-            "{}{of}",
-            head(&approval.tool, MAX_NAME_BYTES).0
-        )))
-        .child(
-            div()
-                .p_1()
-                .bg(rgb(0x26262e))
-                .font_family("Menlo")
-                .child(arguments.to_owned()),
-        )
-        .when(more, |d| d.child(dim("… more arguments")))
-}
-
-fn dim_row(title: &str) -> gpui::Div {
-    div()
-        .px_2()
-        .pt_2()
-        .text_color(rgb(DIM))
-        .child(title.to_owned())
-}
-
-/// A small badge of a row.
-fn chip(text: &str) -> gpui::Div {
-    div()
-        .px_1()
-        .rounded_md()
-        .bg(rgb(0x2a2a32))
-        .text_size(px(10.))
-        .child(text.to_owned())
-}
-
-fn dim(text: &str) -> gpui::Div {
-    div().text_color(rgb(DIM)).child(text.to_owned())
 }

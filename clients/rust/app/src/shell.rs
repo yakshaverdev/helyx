@@ -241,6 +241,17 @@ impl Coding {
             .unwrap_or_default()
     }
 
+    /// Sets `mode` as the permission of the followed session, as Helyx Code
+    /// does for a thread that it starts, and the operation that sends it.
+    /// None with no session.
+    pub fn set_permission(&mut self, mode: PermissionMode) -> Option<Operation> {
+        let session = self.session.clone()?;
+        let at = PERMISSIONS.iter().position(|(m, _)| *m == mode)?;
+        let (_, interaction) = self.modes();
+        self.modes.insert(session.clone(), (at, interaction));
+        Some(Operation::set_mode(&session, Some(mode), None))
+    }
+
     /// A click on the control `id`: its next choice for the followed
     /// session, and the operation that sets it. None with no session, or
     /// with no other choice.
@@ -370,6 +381,31 @@ mod tests {
             ahead: None,
             behind: None,
         }
+    }
+
+    #[test]
+    fn a_set_permission_shows_in_the_composer_control() {
+        let mut coding = Coding::default();
+        assert!(
+            coding
+                .set_permission(PermissionMode::AutoAcceptEdits)
+                .is_none()
+        );
+        coding.follow(Some("s1"), None);
+        let operation = coding.set_permission(PermissionMode::AutoAcceptEdits);
+        assert_eq!(
+            operation,
+            Some(Operation::set_mode(
+                "s1",
+                Some(PermissionMode::AutoAcceptEdits),
+                None
+            ))
+        );
+        let control = (coding.composer().into_iter())
+            .find(|control| control.id == PERMISSION)
+            .expect("a permission control");
+        let selected = control.selected.expect("a choice");
+        assert_eq!(control.choices[selected], "Auto-accept edits");
     }
 
     #[test]
