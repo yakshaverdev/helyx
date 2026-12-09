@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Seeds locked Mix deps and prebuilt Dialyzer PLTs from the primary worktree
+# into a newly created worktree so parallel builds don't re-fetch or rebuild PLTs.
+
+SRC="${HELYX_SOURCE_REPO:-$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2; exit}')}"
+DST="$(pwd)"
+
+if [ -z "$SRC" ] || [ "$SRC" = "$DST" ]; then
+  exit 0
+fi
+
+for proj in . plugins/bundled apps/coding_agent; do
+  if [ -d "$SRC/$proj/deps" ] && [ ! -d "$DST/$proj/deps" ]; then
+    mkdir -p "$DST/$proj"
+    cp -a --reflink=auto "$SRC/$proj/deps" "$DST/$proj/deps" 2>/dev/null || true
+  fi
+
+  if compgen -G "$SRC/$proj/_build/dev/dialyxir_*.plt*" >/dev/null 2>&1; then
+    mkdir -p "$DST/$proj/_build/dev"
+    for plt in "$SRC/$proj/_build/dev"/dialyxir_*.plt*; do
+      base="$(basename "$plt")"
+      if [ ! -e "$DST/$proj/_build/dev/$base" ]; then
+        cp -a --reflink=auto "$plt" "$DST/$proj/_build/dev/$base" 2>/dev/null || true
+      fi
+    done
+  fi
+done

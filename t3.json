@@ -1,0 +1,10 @@
+{
+  "scripts": [
+    {
+      "id": "worktree-setup",
+      "name": "Seed Mix deps & Dialyzer PLT",
+      "command": "bash .helyx/worktree-setup",
+      "runOnWorktreeCreate": true
+    }
+  ]
+}
