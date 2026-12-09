@@ -8,6 +8,7 @@ defmodule CodingAgent.CLI do
   helyx --list [--all] [directory]
   helyx serve [--host ip] [--port n] [--public host:port] [--model provider/model]
   helyx pair (--runner name | --client name)
+  helyx --app code [directory] | helyx code [directory]
   helyx --version | --help
   """
 
@@ -28,12 +29,15 @@ defmodule CodingAgent.CLI do
   the `helyx` of the release starts `helyx serve` in the background and
   attaches to it; `mix helyx` runs the server in its own VM. `-p`
   (`--print`) runs one prompt over the wire with no TUI, and `serve` runs the
-  headless server. The design is in `docs/features/local-release.md`, and
+  headless server. `--app code` (or `code`) opens Helyx Code, the desktop
+  app, on the server of the data folder, which it starts when none runs
+  (`CodingAgent.AppLauncher`). The design is in `docs/features/local-release.md`, and
   the rest in `docs/features/session-list.md`, `docs/features/print-mode.md`,
   `docs/features/serve.md`, `docs/features/remote-hands.md`, and
   `docs/features/tui-attach.md`.
   """
 
+  alias CodingAgent.AppLauncher
   alias CodingAgent.CLI.Pair
   alias CodingAgent.Lease
   alias CodingAgent.Print
@@ -61,6 +65,7 @@ defmodule CodingAgent.CLI do
     client:
       {:string, "--client name",
        "with pair, the name of a client app, 1 to 64 bytes of a-z, 0-9, and _"},
+    app: {:string, "--app name", "open a desktop app on the server; code is Helyx Code"},
     version: {:boolean, "--version", "print the version"},
     help: {:boolean, "--help", "print this help (-h)"}
   ]
@@ -73,8 +78,9 @@ defmodule CodingAgent.CLI do
   usage: #{String.replace(@usage, "\nhelyx", "\n       helyx")}
   options:
   #{for {_name, {_type, form, text}} <- @switches, into: "", do: "  #{String.pad_trailing(form, 24)}#{text}\n"}
-  exit status: 0 on success and 1 on an error. With -p, 0 when the turn ends normally,
-  1 when it fails, is aborted, or stops at the output limit, 143 on SIGTERM, and 129 on SIGHUP.
+  exit status: 0 on success, 1 on an error, and 2 for an unknown --app. With -p, 0 when the
+  turn ends normally, 1 when it fails, is aborted, or stops at the output limit, 143 on
+  SIGTERM, and 129 on SIGHUP.
   serve runs until SIGTERM (or, through the launcher, any signal that ends a process but a
   fault signal) and then exits 0; 1 when it does not start, when a server holds the data
   folder or runs in the VM, or when the server stops by a failure or a closed output.
@@ -178,7 +184,7 @@ defmodule CodingAgent.CLI do
   defp start(argv, release_version, launcher, server_log, halt) do
     {command, argv} =
       case argv do
-        [command | rest] when command in ["serve", "pair"] -> {command, rest}
+        [command | rest] when command in ["serve", "pair", "code"] -> {command, rest}
         argv -> {nil, argv}
       end
 
@@ -188,6 +194,7 @@ defmodule CodingAgent.CLI do
         opts[:version] -> IO.puts("helyx " <> version(release_version))
         command == "serve" -> serve(opts, args, server_log)
         command == "pair" -> Pair.run(opts, args, sessions_dir())
+        command == "code" or opts[:app] -> app(opts[:app] || "code", opts, args, launcher)
         true -> start_agent(opts, args, launcher, halt)
       end
     end
@@ -260,6 +267,35 @@ defmodule CodingAgent.CLI do
       name -> {:error, "#{switch(name)} does not combine with serve"}
     end
   end
+
+  defp app(name, opts, args, launcher) do
+    with :ok <- app_switches(opts),
+         {:ok, cwd} <- cwd(args) do
+      dir = sessions_dir()
+
+      server = fn fun ->
+        with {:ok, _apps} <- Application.ensure_all_started(:coding_agent),
+             do: with_server([sessions_dir: dir], launcher, &server_ready(&1, fun))
+      end
+
+      # Without a launcher the server lives in this VM, so the app runs in the foreground.
+      AppLauncher.run(name, dir, cwd, server, wait: launcher == nil)
+    end
+  end
+
+  defp app_switches(opts) do
+    case Enum.find(Keyword.keys(opts), &(&1 != :app)) do
+      nil -> :ok
+      name -> {:error, "#{switch(name)} does not combine with --app"}
+    end
+  end
+
+  defp server_ready({:ok, socket, _ws}, fun) do
+    :ok = :gen_tcp.close(socket)
+    fun.(:ok)
+  end
+
+  defp server_ready({:error, text}, _fun), do: {:error, text}
 
   defp ip(host) do
     with {:error, _} <- :inet.parse_address(String.to_charlist(host)),

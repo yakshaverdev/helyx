@@ -63,7 +63,7 @@ defmodule CodingAgent.CLITest do
     assert help =~ "usage: helyx [directory]"
     assert help =~ "exit status"
 
-    for switch <- ~w(--model --resume --new --session --list --all -p --version --help),
+    for switch <- ~w(--model --resume --new --session --list --all -p --app --version --help),
         do: assert(help =~ ~r/^  #{switch} /m, switch)
 
     # The help wins over every other switch and argument.
@@ -71,6 +71,22 @@ defmodule CodingAgent.CLITest do
         do: assert(capture_io(fn -> assert CLI.main(argv) == 0 end) == help)
 
     assert error_line(["--help", "--bogus"]) =~ "--help"
+    assert Process.whereis(Helyx.Core) == nil
+  end
+
+  test "--app and code refuse an unknown app with 2 and other switches with 1, and start nothing" do
+    assert help = capture_io(fn -> assert CLI.main(["--help"]) == 0 end)
+    assert help =~ "helyx --app code [directory] | helyx code [directory]"
+
+    for argv <- [["--app", "bogus"], ["code", "--app=bogus"], ["--app", "bogus", "."]] do
+      stderr = capture_io(:stderr, fn -> assert CLI.main(argv) == 2 end)
+      assert stderr == "helyx: unknown app \"bogus\"; the apps are code\n"
+    end
+
+    assert error_line(["code", "--model", "fake/echo"]) =~ "--model does not combine with --app"
+    assert error_line(["--app", "code", "--list"]) =~ "--list does not combine with --app"
+    assert error_line(["code", "a", "b"]) =~ "at most one directory"
+    assert error_line(["code", "/nonexistent/helyx-test-dir"]) =~ "not a directory"
     assert Process.whereis(Helyx.Core) == nil
   end
 
