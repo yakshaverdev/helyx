@@ -58,6 +58,8 @@ const NOT_SENT: &str = "not sent";
 /// host reads them all at each change. A host that never reads stops the
 /// queue at this bound.
 const MAX_OUTCOMES: usize = 64;
+/// The git replies that wait for the host (`Shared::git`).
+const MAX_GIT_REPLIES: usize = 8;
 
 /// What the host asks.
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +172,11 @@ pub struct Shared {
     /// The outcome of each numbered send that the client took, answered, or
     /// lost: the host drains it and settles its composer or its ask.
     pub outcomes: Vec<(SendId, SendOutcome)>,
+    /// The `ok` replies of the git ops (`git.diff`, `git.commit`,
+    /// `git.push`), oldest first, at most `MAX_GIT_REPLIES`: the host drains
+    /// them into its Diff & Git drawer. An error comes as the outcome of the
+    /// numbered send.
+    pub git: Vec<Reply>,
     /// The host asked for the saved sessions on this run.
     saved_asked: bool,
     /// The page of saved sessions on its way: the id of its request, and
@@ -190,6 +197,7 @@ impl Shared {
             saved_next: None,
             requests: vec![],
             outcomes: vec![],
+            git: vec![],
             saved_asked: false,
             saved_page: None,
         }
@@ -699,6 +707,16 @@ fn connection(
                         // that the server made or attached.
                         Ok(Reply::Session(session)) => {
                             frames.extend(follow(&mut guard, &session));
+                        }
+                        Ok(
+                            reply @ (Reply::GitDiff { .. }
+                            | Reply::GitCommit(_)
+                            | Reply::GitPush(_)),
+                        ) => {
+                            if guard.git.len() == MAX_GIT_REPLIES {
+                                guard.git.remove(0);
+                            }
+                            guard.git.push(reply);
                         }
                         _ => {}
                     }

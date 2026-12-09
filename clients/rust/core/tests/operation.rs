@@ -7,11 +7,11 @@
 mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
-use helyx_client_core::frame::{Provider, Reply, StartedWorktree, Worktree};
+use helyx_client_core::frame::{GitFile, Provider, Reply, StartedWorktree, Worktree};
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
-    FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT,
+    DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT,
     MAX_MODEL_BYTES, MAX_TEXT_BYTES, NewWorktree, Operation, Organize, PermissionMode, Saved,
     approval_answer, deadline, form_answer,
 };
@@ -176,6 +176,31 @@ fn each_operation_gives_the_params_of_the_schema() {
             Operation::worktrees_remove("/w", true).unwrap(),
             "worktrees.remove",
             r#"{"path":"/w","force":true}"#,
+        ),
+        (
+            Operation::git_diff("/r", DiffScope::Uncommitted, None).unwrap(),
+            "git.diff",
+            r#"{"cwd":"/r","scope":"uncommitted"}"#,
+        ),
+        (
+            Operation::git_diff("/r", DiffScope::Branch, Some("main")).unwrap(),
+            "git.diff",
+            r#"{"cwd":"/r","scope":"branch","base":"main"}"#,
+        ),
+        (
+            Operation::git_commit("/r", "fix", None).unwrap(),
+            "git.commit",
+            r#"{"cwd":"/r","message":"fix"}"#,
+        ),
+        (
+            Operation::git_commit("/r", "fix", Some(vec!["a.rs".into()])).unwrap(),
+            "git.commit",
+            r#"{"cwd":"/r","message":"fix","paths":["a.rs"]}"#,
+        ),
+        (
+            Operation::git_push("/r").unwrap(),
+            "git.push",
+            r#"{"cwd":"/r"}"#,
         ),
         (
             Operation::session_organize("s1", Organize::Pin),
@@ -423,6 +448,10 @@ fn the_deadline_is_the_table_of_the_wire() {
     // A list runs a git status of each worktree; a removal three git commands.
     assert_eq!(deadline("worktrees.list"), ms(30_000));
     assert_eq!(deadline("worktrees.remove"), ms(95_000));
+    // At most four git commands of 15 s; a commit and a push run 60 s.
+    assert_eq!(deadline("git.diff"), ms(65_000));
+    assert_eq!(deadline("git.commit"), ms(95_000));
+    assert_eq!(deadline("git.push"), ms(80_000));
     // The server bounds the open of a session itself.
     assert_eq!(deadline("start"), None);
     assert_eq!(deadline("resume"), None);
@@ -619,6 +648,105 @@ fn the_worktree_replies_give_the_worktree_and_the_list() {
         .unwrap();
     let reply = json!({"type": "res", "id": id, "ok": true, "result": {"worktrees": [
         {"path": "/r", "branch": "main", "head": "abc", "dirty": "0", "ahead": null, "behind": null}
+    ]}})
+    .to_string();
+    assert!(client.receive(&reply).is_err());
+}
+
+#[test]
+fn the_git_operations_check_their_input() {
+    let diff = |scope, base| Operation::git_diff("/r", scope, base);
+    assert_eq!(
+        diff(DiffScope::Uncommitted, Some("main")),
+        Err(Invalid::Base)
+    );
+    assert_eq!(diff(DiffScope::Branch, Some("-x")), Err(Invalid::Base));
+    for message in ["", " \n", "a\0b"] {
+        assert_eq!(
+            Operation::git_commit("/r", message, None),
+            Err(Invalid::Message),
+            "{message:?}"
+        );
+    }
+    for paths in [vec![], vec![String::new()], vec!["a\0".to_owned()]] {
+        assert_eq!(
+            Operation::git_commit("/r", "m", Some(paths)),
+            Err(Invalid::Paths)
+        );
+    }
+    assert_eq!(
+        Operation::git_push(&"a".repeat(MAX_CWD_BYTES + 1)),
+        Err(Invalid::CwdTooLarge)
+    );
+}
+
+#[test]
+fn the_git_replies_give_the_diff_the_sha_and_the_output() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client
+        .perform(Operation::git_diff("/r", DiffScope::Uncommitted, None).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {
+    "diff": "diff --git a/a b/a\n", "truncated": false, "files": [
+        {"path": "a", "status": "modified", "added": 1, "removed": 2},
+        {"path": "n", "status": "untracked", "added": null, "removed": null}
+    ]}})
+    .to_string();
+    assert_eq!(
+        client.receive(&reply).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::GitDiff {
+                diff: "diff --git a/a b/a\n".into(),
+                truncated: false,
+                files: vec![
+                    GitFile {
+                        path: "a".into(),
+                        status: "modified".into(),
+                        added: Some(1),
+                        removed: Some(2),
+                    },
+                    GitFile {
+                        path: "n".into(),
+                        status: "untracked".into(),
+                        added: None,
+                        removed: None,
+                    },
+                ],
+            })
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::git_commit("/r", "m", None).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"sha": "abc"}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::GitCommit("abc".into()))
+        }]
+    );
+
+    let (id, _) = client.perform(Operation::git_push("/r").unwrap()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"output": "done"}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::GitPush("done".into()))
+        }]
+    );
+
+    // A status that the schema does not name is a break.
+    let (id, _) = client
+        .perform(Operation::git_diff("/r", DiffScope::Branch, None).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {
+    "diff": "", "truncated": false, "files": [
+        {"path": "a", "status": "renamed", "added": 1, "removed": 2}
     ]}})
     .to_string();
     assert!(client.receive(&reply).is_err());

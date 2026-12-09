@@ -1,7 +1,7 @@
 defmodule Helyx.Transport.WebSocket.Ops do
   @moduledoc false
 
-  alias Helyx.{Session, Worktree}
+  alias Helyx.{Git, Session, Worktree}
   alias Helyx.Transport.WebSocket.{Bounds, Outbound, Wire}
 
   @default_tail 200
@@ -50,6 +50,22 @@ defmodule Helyx.Transport.WebSocket.Ops do
          "worktrees.remove" => [
            params: %{"path" => {:required, :string}, "force" => {:optional, :bool}}
          ],
+         "git.diff" => [
+           params: %{
+             "cwd" => {:required, :string},
+             "scope" => {:optional, :scope},
+             "base" => {:optional, :string}
+           },
+           slot: true
+         ],
+         "git.commit" => [
+           params: %{
+             "cwd" => {:required, :string},
+             "message" => {:required, :string},
+             "paths" => {:optional, :strings}
+           }
+         ],
+         "git.push" => [params: %{"cwd" => {:required, :string}}],
          "prompt" => [params: @prompt_params],
          "steer" => [params: @prompt_params],
          "follow_up" => [params: @prompt_params],
@@ -293,6 +309,37 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  defp call(_core, "git.diff", values) do
+    fn ->
+      opts = [scope: Map.get(values, "scope", "uncommitted"), base: values["base"], hold: false]
+
+      case Git.diff(values["cwd"], opts) do
+        {:ok, diff} -> {:ok, Wire.value(diff)}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
+
+  defp call(_core, "git.commit", values) do
+    fn ->
+      opts = [paths: values["paths"], hold: false]
+
+      case Git.commit(values["cwd"], values["message"], opts) do
+        {:ok, sha} -> {:ok, %{"sha" => sha}}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
+
+  defp call(_core, "git.push", values) do
+    fn ->
+      case Git.push(values["cwd"], hold: false) do
+        {:ok, output} -> {:ok, %{"output" => output}}
+        {:error, text} -> {:error, "failed", text}
+      end
+    end
+  end
+
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
     do: call(core, op, values, &plain_load(core, op, &1))
 
@@ -374,6 +421,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp cast(_core, :int, value) when is_integer(value), do: {:ok, value}
   defp cast(_core, :bool, value) when is_boolean(value), do: {:ok, value}
   defp cast(_core, :object, value) when is_map(value), do: {:ok, value}
+
+  defp cast(_core, :scope, scope) when scope in ~w(uncommitted branch), do: {:ok, scope}
+
+  defp cast(_core, :strings, list) when is_list(list) do
+    if Enum.all?(list, &is_binary/1), do: {:ok, list}, else: :bad_params
+  end
 
   defp cast(core, :session, id) when is_binary(id),
     do: {:ok, %Session{id: id, core: core}}

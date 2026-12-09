@@ -9,6 +9,7 @@
 //! (`ask::Panel`), by its keys or its buttons.
 
 mod diff;
+mod drawer;
 
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
@@ -17,10 +18,10 @@ use gpui::{
 };
 use helyx_client_core::attention::{Seen, attention};
 use helyx_client_core::fold::State;
-use helyx_client_core::frame::{LiveSession, SavedSession};
+use helyx_client_core::frame::{LiveSession, Reply, SavedSession};
 use helyx_client_core::json::Json;
 use helyx_client_core::message::{Ask, Block, Message, Role};
-use helyx_client_core::operation::Operation;
+use helyx_client_core::operation::{DiffScope, Operation};
 use helyx_client_core::records::{Record, Status};
 use helyx_client_core::transcript::{Row, open_calls, rows};
 use helyx_client_core::ui_block::MAX_BYTES;
@@ -30,6 +31,7 @@ use helyx_client_core::vocabulary::{
 use helyx_desktop::ask::{FormState, Kind, Outcome, Panel};
 use helyx_desktop::composer::{SendId, SendOutcome};
 use helyx_desktop::controls::confirm_stop;
+use helyx_desktop::diff_drawer::{self, DiffDrawer};
 use helyx_desktop::input::{Focus, Input, Intent, Press};
 use helyx_desktop::net::{self, Command, RequestLine, RequestState, Shared};
 use helyx_desktop::notify;
@@ -90,6 +92,11 @@ struct Desktop {
     seen: Option<Seen>,
     /// The window holds the keys, so the root takes every press.
     focus: FocusHandle,
+    /// The right-side Diff & Git drawer of the followed folder, when open
+    /// (Cmd+D).
+    drawer: Option<DiffDrawer>,
+    /// The sends of the drawer that wait for their outcome.
+    drawer_sends: Vec<SendId>,
 }
 
 /// Opens the window and runs the network thread. `server` is the first
@@ -176,6 +183,8 @@ pub fn run(folder: Option<std::path::PathBuf>, server: Server, store: Option<Arc
                     live_due: false,
                     seen: None,
                     focus: focus.clone(),
+                    drawer: None,
+                    drawer_sends: vec![],
                 }
             });
             window.focus(&focus);
@@ -237,6 +246,7 @@ impl Desktop {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcomes = std::mem::take(&mut shared.outcomes);
+        let git = std::mem::take(&mut shared.git);
         let session = shared.followed.clone();
         let asks: &[Ask] = shared
             .followed
@@ -263,6 +273,85 @@ impl Desktop {
         }
         self.input.settle_outcomes(&outcomes);
         self.input.sync(asks, session.as_deref());
+        drop(shared);
+        self.drawer_settle(&outcomes, &git);
+    }
+
+    /// The git replies and the outcomes of the sends of the drawer.
+    fn drawer_settle(&mut self, outcomes: &[(SendId, SendOutcome)], git: &[Reply]) {
+        for (send, outcome) in outcomes {
+            if !self.drawer_sends.contains(send) || *outcome == SendOutcome::Pending {
+                continue;
+            }
+            self.drawer_sends.retain(|id| id != send);
+            if let (SendOutcome::Failed(text), Some(drawer)) = (outcome, self.drawer.as_mut()) {
+                drawer.failed(text);
+            }
+        }
+        for reply in git {
+            if let Some(drawer) = self.drawer.as_mut() {
+                let intent = drawer.apply(reply);
+                self.drawer_intent(intent);
+            }
+        }
+    }
+
+    /// Opens the drawer on the folder of the followed session, else of the
+    /// folder field, and asks its diff; or closes it.
+    fn toggle_drawer(&mut self) {
+        if self.drawer.take().is_some() {
+            return;
+        }
+        let cwd = {
+            let shared = self.shared();
+            let followed = shared.followed.as_deref();
+            (shared.live.iter())
+                .find(|session| Some(session.id.as_str()) == followed)
+                .map(|session| session.cwd.clone())
+                .or_else(|| {
+                    (shared.client.records().rows().iter())
+                        .find(|record| Some(record.session.as_str()) == followed)
+                        .map(|record| record.cwd.clone())
+                })
+        };
+        let cwd = cwd.unwrap_or_else(|| self.input.cwd.text().to_owned());
+        let mut drawer = DiffDrawer::new(&cwd);
+        let intent = drawer.refresh();
+        self.drawer = Some(drawer);
+        self.drawer_intent(intent);
+    }
+
+    fn drawer_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+        if let Some(drawer) = self.drawer.as_mut() {
+            let intent = drawer.set_scope(scope);
+            self.drawer_intent(intent);
+        }
+        cx.notify();
+    }
+
+    /// Acts on what the drawer asks: a numbered send, whose failure the
+    /// drawer shows, or text for the composer.
+    fn drawer_intent(&mut self, intent: diff_drawer::Intent) {
+        match intent {
+            diff_drawer::Intent::None => {}
+            diff_drawer::Intent::Send(operation) => {
+                let send = self.input.send_number();
+                self.drawer_sends.push(send);
+                let command = Command::Operation {
+                    send: Some(send),
+                    operation,
+                };
+                if self.commands.send(command).is_err()
+                    && let Some(drawer) = self.drawer.as_mut()
+                {
+                    drawer.failed("not sent: the network thread stopped");
+                }
+            }
+            diff_drawer::Intent::Attach(text) => {
+                self.input.focus = Focus::Composer;
+                self.input.paste(&text);
+            }
+        }
     }
 
     /// The folder of a new session, until the user gives one: the newest
@@ -305,6 +394,20 @@ impl Desktop {
             text: event.keystroke.key_char.as_deref(),
         };
         self.settle();
+        // Cmd+D opens and closes the drawer; an open drawer takes Cmd+F and
+        // the keys of its focused field.
+        if press.platform && press.key == "d" {
+            self.toggle_drawer();
+            cx.notify();
+            return;
+        }
+        if let Some(drawer) = self.drawer.as_mut()
+            && let Some(intent) = drawer.press(press)
+        {
+            self.drawer_intent(intent);
+            cx.notify();
+            return;
+        }
         let (session, running) = self.followed();
         match self.input.press(press, session.as_deref(), running) {
             Intent::None => {}
@@ -584,6 +687,7 @@ impl Render for Desktop {
                         }
                     }),
             )
+            .children((self.drawer.as_ref()).map(|drawer| self.drawer_view(drawer, cx)))
     }
 }
 

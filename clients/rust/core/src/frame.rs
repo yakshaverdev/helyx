@@ -69,6 +69,17 @@ pub struct Worktree {
     pub behind: Option<u64>,
 }
 
+/// A changed file of a `git.diff`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GitFile {
+    pub path: String,
+    /// `added`, `modified`, `deleted`, or `untracked`.
+    pub status: String,
+    /// None for a binary or an untracked file.
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
 /// The result of a request, by its op.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -83,6 +94,17 @@ pub enum Reply {
         worktree: StartedWorktree,
     },
     Worktrees(Vec<Worktree>),
+    /// A `git.diff`: the unified diff text and its files; `truncated` when
+    /// the server cut either.
+    GitDiff {
+        diff: String,
+        truncated: bool,
+        files: Vec<GitFile>,
+    },
+    /// A `git.commit`: the sha of the new commit.
+    GitCommit(String),
+    /// A `git.push`: the end of the git output.
+    GitPush(String),
     SessionsLive(Vec<LiveSession>),
     Providers(Vec<Provider>),
     SessionsSaved {
@@ -149,7 +171,13 @@ pub const OPS: &[&str] = &[
     "records.unsubscribe",
     "worktrees.list",
     "worktrees.remove",
+    "git.diff",
+    "git.commit",
+    "git.push",
 ];
+
+/// The statuses of a `git_file`.
+const GIT_STATUSES: &[&str] = &["added", "modified", "deleted", "untracked"];
 
 /// The error codes of the wire (`test/fixtures/wire/bounds.json`).
 pub const ERROR_CODES: &[&str] = &[
@@ -278,6 +306,21 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
                 })
             })?)
         }
+        "git.diff" => Reply::GitDiff {
+            diff: string(map, "diff", "git.diff")?.to_owned(),
+            truncated: boolean(map, "truncated", "git.diff")?,
+            files: list_of(map, "files", "git.diff", |value| {
+                let item = object(value, "git file")?;
+                Ok(GitFile {
+                    path: string(item, "path", "git file")?.to_owned(),
+                    status: one_of(item, "status", GIT_STATUSES, "git file")?.to_owned(),
+                    added: int_or_null(item, "added", "git file")?,
+                    removed: int_or_null(item, "removed", "git file")?,
+                })
+            })?,
+        },
+        "git.commit" => Reply::GitCommit(string(map, "sha", "git.commit")?.to_owned()),
+        "git.push" => Reply::GitPush(string(map, "output", "git.push")?.to_owned()),
         "sessions.live" => {
             Reply::SessionsLive(list_of(map, "sessions", "sessions.live", |value| {
                 let item = object(value, "live session")?;

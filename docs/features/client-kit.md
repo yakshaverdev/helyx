@@ -57,6 +57,8 @@ The ticket is built in this order. Each slice passes the gate; slices 1 and 2 ar
 | `helyx-client-ffi` | `ffi` | the bindings of the network layer for Swift, through UniFFI |
 | `helyx-desktop` | `app` | the GPUI window on macOS, over the network layer |
 
+`helyx-desktop` keeps its state in modules with no drawing, which test on every host, and draws them on macOS only. `shell` holds the four extension slots of the bare shell (ADR 0015): the badges of a session card, the options of a new session, the controls of the composer bar, and the tabs of the right-side drawer; `shell::Coding` fills them for a coding agent. `diff_drawer` holds the Diff & Git drawer (#982): the scope (`Uncommitted` or `Branch`) of `git.diff`, the files with expand and collapse, a `Mod+F` search across the lines, review comments that attach to the composer as chips, and the commit message with Commit (`git.commit`) and Push (`git.push`). `Cmd+D` opens the drawer on the folder of the followed session; the network layer keeps the `ok` git replies in `Shared::git` for it, and an error is the outcome of its numbered send.
+
 The network layer is a crate of its own, not a module of the core: the core still holds no socket, thread, or file. A host that is not the desktop app drives the same layer, and the bindings are one such host.
 
 ## The network layer

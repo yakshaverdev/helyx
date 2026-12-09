@@ -26,7 +26,10 @@
     "abort": 46000,
     "stop": 77000,
     "worktrees.list": 30000,
-    "worktrees.remove": 95000
+    "worktrees.remove": 95000,
+    "git.diff": 65000,
+    "git.commit": 95000,
+    "git.push": 80000
   },
   "error_codes": [
     "unknown_op",
