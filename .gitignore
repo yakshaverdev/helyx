@@ -31,6 +31,7 @@ clients/rust/ffi/generated/
 # The iOS app: the Xcode project, the Rust library, the copied bindings, the
 # build products, and the logs (clients/ios/build.sh, clients/ios/test.sh)
 clients/ios/Helyx.xcodeproj/
+clients/ios/Helyx/Info.plist
 clients/ios/Bindings/
 clients/ios/Rust/
 clients/ios/build/

@@ -13,7 +13,7 @@
 //! composer on `ok` and shows an ask again when its answer failed.
 
 use crate::send::{SendId, SendOutcome};
-use crate::server::Server;
+use crate::server::{Route, Server};
 use crate::socket::{Transport, WAITS, Waits, Watchdog};
 use crate::state::Store;
 use helyx_client_core::client::{Client, Follow, Hold, Next, Output, Refusal, UNAUTHORIZED, Wait};
@@ -24,7 +24,6 @@ use helyx_client_core::operation::{MAX_LIMIT, Operation, Saved};
 use helyx_client_core::parts::FRAME_BYTES;
 use helyx_client_core::vocabulary::head;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Instant;
@@ -422,12 +421,26 @@ pub fn run_with(
     let mut saved = false;
     loop {
         let (next, line) = match source() {
+            // Each route of the server in turn, until one opens: a route that
+            // does not open (no TCP connect, no TLS, no upgrade) costs no
+            // pause, and the lines of the routes that failed join in one.
             Ok(server) => {
-                let pairing = server.is_pairing() && !saved;
-                let (next, line, stored) =
-                    connection(&server, store, pairing, shared, commands, notify, waits);
-                saved |= stored;
-                (next, line)
+                let mut failed = vec![];
+                let mut last = (Next::Stop, String::new());
+                for route in server.routes() {
+                    let pairing = server.is_pairing() && !saved;
+                    let (next, line, stored, opened) = connection(
+                        &server, &route, store, pairing, shared, commands, notify, waits,
+                    );
+                    saved |= stored;
+                    if opened {
+                        last = (next, line);
+                        break;
+                    }
+                    failed.push(line);
+                    last = (next, failed.join("; "));
+                }
+                last
             }
             // A server that is down has no file, or a stale one: the error of
             // the read is the line, and the thread waits the pause and asks
@@ -487,27 +500,33 @@ impl Kind {
     }
 }
 
-/// One connection, and whether its `welcome` saved the state of a pairing.
+/// One connection at `route`: what comes next, its line, whether its
+/// `welcome` saved the state of a pairing, and whether it opened.
+#[allow(clippy::too_many_arguments)]
 fn connection(
     server: &Server,
+    route: &Route,
     store: Option<&dyn Store>,
     pairing: bool,
     shared: &Mutex<Shared>,
     commands: &Receiver<Command>,
     notify: &dyn Fn(),
     waits: Waits,
-) -> (Next, String, bool) {
+) -> (Next, String, bool, bool) {
     let kind = match (server, pairing) {
         (Server::Local { .. }, _) => Kind::Local,
         (Server::Remote { .. }, true) => Kind::Pairing,
         (Server::Remote { .. }, false) => Kind::Paired,
     };
-    let (mut ws, watchdog) = match open(server, waits) {
+    let (mut ws, watchdog) = match open(server, route, waits) {
         Ok(opened) => opened,
         Err(text) => {
             let next = close(shared, None);
-            let line = format!("could not connect to {}: {text}", server.url());
-            return (next, line, false);
+            let line = format!(
+                "could not connect to {}: {text}",
+                server.url_at(&route.0, route.1)
+            );
+            return (next, line, false, false);
         }
     };
     shared
@@ -551,7 +570,7 @@ fn connection(
                 records_wanted = false;
                 if send(&mut ws, &watchdog, waits, frames).is_err() {
                     let (next, line) = ended(welcomed);
-                    return (next, line, stored);
+                    return (next, line, stored, true);
                 }
             }
         }
@@ -562,14 +581,14 @@ fn connection(
             if command == Command::BecameActive {
                 if welcomed {
                     let (next, line) = ended(welcomed);
-                    return (next, line, stored);
+                    return (next, line, stored, true);
                 }
                 continue;
             }
             let frames = apply(&mut shared.lock().unwrap(), command);
             if send(&mut ws, &watchdog, waits, frames).is_err() {
                 let (next, line) = ended(welcomed);
-                return (next, line, stored);
+                return (next, line, stored, true);
             }
         }
         let text = match ws.read() {
@@ -582,17 +601,17 @@ fn connection(
                     (_, Next::Reconnect) => "reconnecting",
                     (_, Next::Stop) => "the connection ended",
                 };
-                return (next, line.into(), stored);
+                return (next, line.into(), stored, true);
             }
             // A reset with no close frame is a lost connection, not a break.
             Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
                 let (next, line) = ended(welcomed);
-                return (next, line, stored);
+                return (next, line, stored, true);
             }
             Ok(Message::Binary(_))
             | Err(Error::Capacity(_) | Error::Protocol(_) | Error::Utf8(_)) => {
                 let (next, line) = broken(shared, &mut ws);
-                return (next, line, stored);
+                return (next, line, stored, true);
             }
             Ok(_) => {
                 heard(&watchdog, welcomed, waits);
@@ -607,7 +626,7 @@ fn connection(
             }
             Err(_) => {
                 let (next, line) = ended(welcomed);
-                return (next, line, stored);
+                return (next, line, stored, true);
             }
         };
         heard(&watchdog, welcomed, waits);
@@ -615,7 +634,7 @@ fn connection(
         let Ok(outputs) = guard.client.receive(text.as_str()) else {
             drop(guard);
             let (next, line) = broken(shared, &mut ws);
-            return (next, line, stored);
+            return (next, line, stored, true);
         };
         let mut frames = vec![];
         for output in outputs {
@@ -642,7 +661,7 @@ fn connection(
                                 let line = format!(
                                     "the link is used; make a new link and pair again: {reason}"
                                 );
-                                return (Next::Stop, line, false);
+                                return (Next::Stop, line, false, true);
                             }
                         }
                     }
@@ -676,6 +695,7 @@ fn connection(
                         next,
                         format!("the server speaks protocol {n}: update the app"),
                         stored,
+                        true,
                     );
                 }
                 Output::Failed {
@@ -779,7 +799,7 @@ fn connection(
         notify();
         if send(&mut ws, &watchdog, waits, frames).is_err() {
             let (next, line) = ended(welcomed);
-            return (next, line, stored);
+            return (next, line, stored, true);
         }
     }
 }
@@ -796,8 +816,9 @@ fn heard(watchdog: &Watchdog, welcomed: bool, waits: Waits) {
 /// or the plain socket of a local one, then the upgrade. The watchdog's first
 /// read deadline is the wait for `welcome`, and it covers the TLS handshake,
 /// the upgrade, and the wait for `welcome` in all.
-fn open(server: &Server, waits: Waits) -> Result<(Socket, Watchdog), String> {
-    let stream = tcp(server, waits)?;
+fn open(server: &Server, route: &Route, waits: Waits) -> Result<(Socket, Watchdog), String> {
+    let (host, port) = route;
+    let stream = crate::tls::connect(host, *port, waits.connect)?;
     // The OS can buffer a batch of several MiB whole, and then no write waits
     // on the peer; a test that its batch outlasts its deadline caps the
     // buffer here.
@@ -817,25 +838,26 @@ fn open(server: &Server, waits: Waits) -> Result<(Socket, Watchdog), String> {
         Watchdog::start(&stream, waits.welcome, waits.poll).map_err(|e| e.to_string())?;
     let transport = match server {
         Server::Local { .. } => Transport::Plain(stream),
-        Server::Remote { state, .. } => {
-            match crate::tls::handshake(stream, &state.host, &state.pin) {
-                Ok(tls) => Transport::Tls(Box::new(tls)),
-                Err(text) => {
-                    return Err(match watchdog.fired() {
-                        true => format!("the upgrade took over {} ms", waits.welcome.as_millis()),
-                        false => text,
-                    });
-                }
+        Server::Remote { state, .. } => match crate::tls::handshake(stream, host, &state.pin) {
+            Ok(tls) => Transport::Tls(Box::new(tls)),
+            Err(text) => {
+                return Err(match watchdog.fired() {
+                    true => format!("the upgrade took over {} ms", waits.welcome.as_millis()),
+                    false => text,
+                });
             }
-        }
+        },
     };
     let config = WebSocketConfig::default()
         .max_message_size(Some(FRAME_BYTES))
         .max_frame_size(Some(FRAME_BYTES));
     // A read of the upgrade that times out is retried until the watchdog
     // shuts the socket down.
-    let mut handshake =
-        tungstenite::client::client_with_config(server.url(), transport, Some(config));
+    let mut handshake = tungstenite::client::client_with_config(
+        server.url_at(host, *port),
+        transport,
+        Some(config),
+    );
     loop {
         match handshake {
             Ok((ws, _)) => return Ok((ws, watchdog)),
@@ -847,17 +869,6 @@ fn open(server: &Server, waits: Waits) -> Result<(Socket, Watchdog), String> {
                 });
             }
         }
-    }
-}
-
-/// The TCP socket of `server` within its connect wait.
-fn tcp(server: &Server, waits: Waits) -> Result<TcpStream, String> {
-    match server {
-        Server::Local { address, port, .. } => {
-            TcpStream::connect_timeout(&SocketAddr::new(*address, *port), waits.connect)
-                .map_err(|e| e.to_string())
-        }
-        Server::Remote { state, .. } => crate::tls::connect(&state.host, state.port, waits.connect),
     }
 }
 

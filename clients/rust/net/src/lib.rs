@@ -22,5 +22,5 @@ pub use net::{
     BUSY, Command, MAX_LINES, MAX_PROMPT_BYTES, RequestLine, RequestState, Shared, Source,
     became_active, follow_line, run, run_pair, run_pair_with, run_with,
 };
-pub use server::Server;
+pub use server::{Route, Server};
 pub use state::{FileStore, State, Store};

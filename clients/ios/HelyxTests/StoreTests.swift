@@ -227,6 +227,9 @@ final class StoreTests: XCTestCase {
         )
         XCTAssertEqual(fakes().count, 2)
         XCTAssertTrue(store.connection === fakes().last)
-        XCTAssertEqual(store.settings?.port, 4001)
+        XCTAssertEqual(
+            store.settings,
+            ServerSettings(address: "127.0.0.1", port: 4001, token: "tok-2")
+        )
     }
 }

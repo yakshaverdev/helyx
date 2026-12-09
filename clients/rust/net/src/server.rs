@@ -1,7 +1,10 @@
 //! The server that a connection reaches (`docs/features/client-kit.md`, "A
 //! remote server"): the local server of today, with the token of its
 //! handshake, or a remote server over TLS with the pin of its certificate.
-//! `Debug` holds no token and no key byte.
+//! `Debug` holds no token and no key byte. A server may hold fallback routes
+//! (another host and port of the same server, such as its Tailscale address
+//! after its LAN one): a connection that fails to open tries the next route
+//! before the pause of the reconnect.
 
 use crate::state::{State, Store};
 use helyx_client_core::handshake::{Credential, Token};
@@ -18,12 +21,21 @@ pub enum Server {
         address: IpAddr,
         port: u16,
         token: String,
+        fallbacks: Vec<Route>,
     },
     /// A remote server over TLS: the state of a paired client, and the
     /// bootstrap token of a pairing that has not finished. No token is a
     /// paired client.
-    Remote { state: State, token: Option<Token> },
+    Remote {
+        state: State,
+        token: Option<Token>,
+        fallbacks: Vec<Route>,
+    },
 }
+
+/// One route to a server: a host (a DNS name or an IP address, without
+/// brackets) and a port.
+pub type Route = (String, u16);
 
 impl Server {
     /// The local server at `address`:`port`, which proves `token`.
@@ -32,12 +44,17 @@ impl Server {
             address,
             port,
             token: token.into(),
+            fallbacks: vec![],
         }
     }
 
     /// The paired client of a saved state.
     pub fn paired(state: State) -> Server {
-        Server::Remote { state, token: None }
+        Server::Remote {
+            state,
+            token: None,
+            fallbacks: vec![],
+        }
     }
 
     /// The pairing of `link`, with the key that the pairing made.
@@ -51,6 +68,7 @@ impl Server {
                 key,
             },
             token: Some(link.token.clone()),
+            fallbacks: vec![],
         }
     }
 
@@ -70,18 +88,57 @@ impl Server {
         }
     }
 
-    /// The URL of the WebSocket: `ws://` for a local server, `wss://` for a
-    /// remote one.
+    /// This server with `routes` to try, in order, after its own address
+    /// when a connection fails to open. The pin, the key, and the token stay
+    /// those of the server: a route is only another way to reach it.
+    pub fn with_fallbacks(mut self, routes: impl IntoIterator<Item = Route>) -> Server {
+        match &mut self {
+            Server::Local { fallbacks, .. } | Server::Remote { fallbacks, .. } => {
+                fallbacks.extend(routes);
+            }
+        }
+        self
+    }
+
+    /// The routes of a connection, in the order that it tries them: the
+    /// address of the server, then its fallbacks, each once.
+    pub fn routes(&self) -> Vec<Route> {
+        let (first, fallbacks) = match self {
+            Server::Local {
+                address,
+                port,
+                fallbacks,
+                ..
+            } => ((address.to_string(), *port), fallbacks),
+            Server::Remote {
+                state, fallbacks, ..
+            } => ((state.host.clone(), state.port), fallbacks),
+        };
+        let mut routes = vec![first];
+        for route in fallbacks {
+            if !routes.contains(route) {
+                routes.push(route.clone());
+            }
+        }
+        routes
+    }
+
+    /// The URL of the WebSocket at the address of the server.
     pub fn url(&self) -> String {
-        match self {
-            Server::Local { address, port, .. } => match address {
-                IpAddr::V4(ip) => format!("ws://{ip}:{port}"),
-                IpAddr::V6(ip) => format!("ws://[{ip}]:{port}"),
-            },
-            Server::Remote { state, .. } => match state.host.parse::<Ipv6Addr>() {
-                Ok(ip) => format!("wss://[{ip}]:{}", state.port),
-                Err(_) => format!("wss://{}:{}", state.host, state.port),
-            },
+        let (host, port) = self.routes().swap_remove(0);
+        self.url_at(&host, port)
+    }
+
+    /// The URL of the WebSocket at `host`:`port`: `ws://` for a local server,
+    /// `wss://` for a remote one.
+    pub fn url_at(&self, host: &str, port: u16) -> String {
+        let scheme = match self {
+            Server::Local { .. } => "ws",
+            Server::Remote { .. } => "wss",
+        };
+        match host.parse::<Ipv6Addr>() {
+            Ok(ip) => format!("{scheme}://[{ip}]:{port}"),
+            Err(_) => format!("{scheme}://{host}:{port}"),
         }
     }
 
@@ -90,7 +147,7 @@ impl Server {
     pub fn credential(&self, pairing: bool) -> Credential {
         match self {
             Server::Local { token, .. } => Credential::token(token.clone()),
-            Server::Remote { state, token } => match (pairing, token) {
+            Server::Remote { state, token, .. } => match (pairing, token) {
                 (true, Some(token)) => Credential::Pair {
                     token: token.clone(),
                     pin: state.pin.clone(),
@@ -127,6 +184,7 @@ impl Server {
                 address,
                 port,
                 token,
+                ..
             } => Some((*address, *port, token)),
             Server::Remote { .. } => None,
         }
