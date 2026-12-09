@@ -6,6 +6,7 @@
 use net::stub;
 
 use helyx_client_core::json::{Json, decode};
+use helyx_client_core::operation::{NewWorktree, Operation};
 use helyx_client_core::records::Status;
 use helyx_client_net as net;
 use net::Server;
@@ -189,7 +190,7 @@ fn a_frame_over_the_bound_is_a_break() {
         welcome(&mut ws, "tok-q4");
         let big = format!("\"{}\"", "a".repeat(helyx_client_core::parts::FRAME_BYTES));
         let _ = ws.send(Message::text(big));
-        let _ = ws.read();
+        while ws.read().is_ok() {}
     });
     assert_eq!(line, "the server broke the wire contract");
 }
@@ -261,7 +262,7 @@ fn a_text_that_is_not_utf8_is_a_break() {
         welcome(&mut ws, "tok-q4");
         use std::io::Write;
         let _ = ws.get_mut().write_all(&[0x81, 0x02, 0xff, 0xfe]);
-        let _ = ws.read();
+        while ws.read().is_ok() {}
     });
     assert_eq!(line, "the server broke the wire contract");
 }
@@ -272,7 +273,7 @@ fn a_binary_frame_is_a_break() {
     let line = against(|mut ws| {
         welcome(&mut ws, "tok-q4");
         let _ = ws.send(Message::Binary(vec![b'x'].into()));
-        let _ = ws.read();
+        while ws.read().is_ok() {}
     });
     assert_eq!(line, "the server broke the wire contract");
 }
@@ -292,9 +293,9 @@ fn every_frame_before_a_binary_frame_is_taken() {
                 r#"{{"type":"res","id":"{}","ok":false,"error":{{"code":"unknown_op","text":"x"}}}}"#,
                 id_of(&records)
             );
-            // The live request takes id 2: the records subscription is 0 and
-            // the saved list is 1.
-            let live = LIVE.replace(r#""id":"0""#, r#""id":"2""#);
+            // The live request takes id 3: the records subscription is 0,
+            // the saved list is 1, and the providers are 2.
+            let live = LIVE.replace(r#""id":"0""#, r#""id":"3""#);
             let mut bytes = ping;
             bytes.extend([0x81, 126, (refused.len() >> 8) as u8, refused.len() as u8]);
             bytes.extend(refused.as_bytes());
@@ -451,6 +452,7 @@ fn an_active_app_replaces_a_dead_socket_without_the_silence() {
         welcome(&mut ws, "tok-q4");
         let _live = ws.read();
         let _saved = ws.read();
+        let _providers = ws.read();
         welcomed.send(()).unwrap();
         // Only the wake-up ends it: the server sends nothing.
         assert!(ws.read().is_err());
@@ -653,7 +655,13 @@ fn record(
 /// before the end of it.
 fn silent(ws: &mut WebSocket<TcpStream>) -> bool {
     ws.get_mut().set_read_timeout(Some(QUIET_MARGIN)).unwrap();
-    let quiet = matches!(ws.read(), Err(tungstenite::Error::Io(_)));
+    let quiet = loop {
+        match ws.read() {
+            // Each welcome asks `providers.list`, which no test answers.
+            Ok(Message::Text(text)) if text.contains(r#""op":"providers.list""#) => continue,
+            read => break matches!(read, Err(tungstenite::Error::Io(_))),
+        }
+    };
     ws.get_mut().set_read_timeout(None).unwrap();
     quiet
 }
@@ -1736,4 +1744,50 @@ fn a_host_that_goes_while_the_source_fails_ends_the_loop() {
         "{:?}",
         dropped.elapsed()
     );
+}
+
+/// Each welcome asks the providers, which fill `Shared::providers`, and the
+/// reply of a `start` with a worktree is followed as a plain `start` is.
+#[test]
+fn the_welcome_asks_the_providers_and_a_worktree_start_is_followed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (commands, changes) = drive(stub::local(port), shared.clone());
+    let mut ws = accept(listener.accept().unwrap().0).unwrap();
+    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
+    welcome(&mut ws, "tok-q4");
+    // `next_text` skips the providers request, so the raw read finds it.
+    let providers = loop {
+        if let Message::Text(text) = ws.read().unwrap()
+            && text.contains(r#""op":"providers.list""#)
+        {
+            break decode(&text).unwrap();
+        }
+    };
+    let list = r#"{"providers":[{"id":"fake","kind":"api","available":true,"models":["echo"]}]}"#;
+    ok(&mut ws, id_of(&providers), list);
+    until(&changes, &shared, |s| s.providers.len() == 1);
+    assert_eq!(shared.lock().unwrap().providers[0].models, ["echo"]);
+
+    let worktree = NewWorktree {
+        branch: "one".into(),
+        base: None,
+        start_from_origin: true,
+    };
+    commands
+        .send(Command::Operation {
+            send: None,
+            operation: Operation::start_worktree("/r", None, worktree).unwrap(),
+        })
+        .unwrap();
+    let start = request(&mut ws, "start");
+    let started = r#"{"session":"s9","worktree":{"path":"/w/one","branch":"helyx/one"}}"#;
+    ok(&mut ws, id_of(&start), started);
+    let subscribe = request(&mut ws, "subscribe");
+    assert!(
+        subscribe.encode().contains(r#""session":"s9""#),
+        "{subscribe:?}"
+    );
+    until(&changes, &shared, |s| s.followed.as_deref() == Some("s9"));
 }

@@ -18,13 +18,14 @@ use gpui::{
 };
 use helyx_client_core::attention::{Seen, attention};
 use helyx_client_core::fold::State;
-use helyx_client_core::frame::{LiveSession, Reply, SavedSession};
+use helyx_client_core::frame::{LiveSession, Reply, SavedSession, Worktree};
 use helyx_client_core::json::Json;
 use helyx_client_core::message::{Ask, Block, Message, Role};
-use helyx_client_core::operation::{DiffScope, Operation};
+use helyx_client_core::operation::{DiffScope, Operation, Organize};
 use helyx_client_core::records::{Record, Status};
 use helyx_client_core::transcript::{Row, open_calls, rows};
 use helyx_client_core::ui_block::MAX_BYTES;
+use helyx_client_core::undo::UndoStack;
 use helyx_client_core::vocabulary::{
     Approval, Form, MAX_ARGUMENTS_BYTES, MAX_NAME_BYTES, MAX_TITLE_BYTES, UiBlock, View, head,
 };
@@ -37,6 +38,8 @@ use helyx_desktop::net::{self, Command, RequestLine, RequestState, Shared};
 use helyx_desktop::notify;
 use helyx_desktop::records::{saved_only, texts};
 use helyx_desktop::settings::Server;
+use helyx_desktop::shell::{Card, Coding, DIFF_TAB, SessionOption, Slots, Tone, models_of};
+use helyx_desktop::triage;
 use std::collections::HashMap;
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -56,6 +59,8 @@ const COMPOSER_LINES: usize = 8;
 const SHOWN_REQUESTS: usize = 4;
 /// The room of the body of an ask, in pixels, before it scrolls.
 const ASK_HEIGHT: f32 = 420.;
+/// The mark of an unread row.
+const UNREAD: u32 = 0x7fb2ff;
 
 /// One item of the transcript list.
 #[derive(Clone)]
@@ -97,6 +102,14 @@ struct Desktop {
     drawer: Option<DiffDrawer>,
     /// The sends of the drawer that wait for their outcome.
     drawer_sends: Vec<SendId>,
+    /// The triage actions of the left column that Cmd+Z undoes.
+    undo: UndoStack,
+    /// The slots of the coding agent: the card badges, the worktree of a
+    /// new session, and the model and the modes of the composer.
+    coding: Coding,
+    /// The folders whose worktrees were asked, and the activity then
+    /// (`triage::worktrees_due`).
+    worktrees_asked: HashMap<String, u64>,
 }
 
 /// Opens the window and runs the network thread. `server` is the first
@@ -185,6 +198,9 @@ pub fn run(folder: Option<std::path::PathBuf>, server: Server, store: Option<Arc
                     focus: focus.clone(),
                     drawer: None,
                     drawer_sends: vec![],
+                    undo: UndoStack::new(),
+                    coding: Coding::default(),
+                    worktrees_asked: HashMap::new(),
                 }
             });
             window.focus(&focus);
@@ -201,7 +217,51 @@ impl Desktop {
         self.settle();
         self.default_cwd();
         self.refresh_live();
+        self.sync_coding();
         cx.notify();
+    }
+
+    /// The models of the providers, the followed session and its model for
+    /// the composer controls, and the worktrees that the card badges of the
+    /// feed need.
+    fn sync_coding(&mut self) {
+        let due = {
+            // The guard borrows the field, so the other fields change under it.
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.coding.models = models_of(&shared.providers);
+            let followed = shared.followed.as_deref();
+            let model = followed
+                .and_then(|session| shared.client.state(session))
+                .map(|state| state.model.as_str())
+                .filter(|model| !model.is_empty());
+            self.coding.follow(followed, model);
+            triage::worktrees_due(shared.client.records().rows(), &mut self.worktrees_asked)
+        };
+        for cwd in due {
+            self.send_command(Command::Worktrees(cwd));
+        }
+    }
+
+    /// A triage action on the row of `session`, from a click: it is sent, and
+    /// Cmd+Z within `undo::UNDO_WINDOW` sends its inverse.
+    fn organize(&mut self, session: &str, action: Organize) {
+        let record = (self.shared().client.records().rows().iter())
+            .find(|record| record.session == session)
+            .cloned();
+        if let Some(record) = record {
+            let operation = triage::organize(&mut self.undo, &record, action, Instant::now());
+            self.send(operation);
+        }
+    }
+
+    /// A click on the composer control `id`: its next choice.
+    fn choose(&mut self, id: &str) {
+        if let Some(operation) = self.coding.choose(id) {
+            self.send(operation);
+        }
     }
 
     /// Asks the live sessions again after the server answered a `stop` with
@@ -315,7 +375,12 @@ impl Desktop {
                 })
         };
         let cwd = cwd.unwrap_or_else(|| self.input.cwd.text().to_owned());
-        let mut drawer = DiffDrawer::new(&cwd);
+        self.open_drawer(&cwd);
+    }
+
+    /// Opens the drawer on `cwd` and asks its diff.
+    fn open_drawer(&mut self, cwd: &str) {
+        let mut drawer = DiffDrawer::new(cwd);
         let intent = drawer.refresh();
         self.drawer = Some(drawer);
         self.drawer_intent(intent);
@@ -394,6 +459,15 @@ impl Desktop {
             text: event.keystroke.key_char.as_deref(),
         };
         self.settle();
+        // Cmd+Z, or Ctrl+Z, undoes the last triage of the left column within
+        // its window; with none, the key goes on.
+        if triage::undo_key(press)
+            && let Some(operation) = self.undo.undo(Instant::now())
+        {
+            self.send(operation);
+            cx.notify();
+            return;
+        }
         // Cmd+D opens and closes the drawer; an open drawer takes Cmd+F and
         // the keys of its focused field.
         if press.platform && press.key == "d" {
@@ -568,6 +642,7 @@ impl Render for Desktop {
             records_feed,
             record_rows,
             records_more,
+            worktrees,
             live,
             followed,
             line,
@@ -602,6 +677,7 @@ impl Render for Desktop {
                 shared.records,
                 shared.client.records().rows().to_vec(),
                 shared.client.records().more(),
+                shared.worktrees.clone(),
                 shared.live.clone(),
                 shared.followed.clone(),
                 line,
@@ -645,6 +721,7 @@ impl Render for Desktop {
                     feed: records_feed,
                     records: &record_rows,
                     more: records_more,
+                    worktrees: &worktrees,
                     live: &live,
                     saved: &saved,
                     saved_next: saved_next.as_deref(),
@@ -705,6 +782,8 @@ struct Sidebar<'a> {
     feed: bool,
     records: &'a [Record],
     more: bool,
+    /// The worktrees that the card badges of the feed read.
+    worktrees: &'a [Worktree],
     live: &'a [LiveSession],
     saved: &'a [SavedSession],
     saved_next: Option<&'a str>,
@@ -717,50 +796,38 @@ impl Desktop {
             feed,
             records,
             more,
+            worktrees,
             live,
             saved,
             saved_next,
             followed,
         } = state;
-        // The core holds the order of the feed: the window draws it as it
-        // comes.
+        // The core holds the order of the feed; the triage splits it into the
+        // active rows, pinned first, and the settled or archived ones.
         let rows: Vec<AnyElement> = if feed {
-            (records.iter())
-                .map(|record| {
-                    let id = record.session.clone();
-                    let chosen = followed == Some(id.as_str());
-                    let armed = self.armed.as_ref().is_some_and(|(row, _)| row == &id);
-                    let stop = (record.status != Status::Stopped)
-                        .then(|| self.stop_control(&id, armed, cx));
-                    let click = match record.status {
-                        Status::Stopped => Click::Resume(id.clone()),
-                        _ => Click::Follow(id.clone()),
-                    };
-                    let texts = texts(record, records);
-                    self.row_view(
-                        format!("record-{id}"),
-                        texts.title,
-                        Some(texts.detail),
-                        texts.parent,
-                        if texts.waiting { WAITING } else { 0xffffff },
-                        chosen,
-                        stop,
-                        click,
-                        cx,
-                    )
-                    .into_any_element()
-                })
-                .collect()
+            let (active, done) = triage::sections(records);
+            let mut rows: Vec<AnyElement> = (active.into_iter())
+                .map(|record| self.record_row(record, records, worktrees, followed, cx))
+                .collect();
+            if !done.is_empty() {
+                rows.push(dim_row("settled").into_any_element());
+                rows.extend(
+                    (done.into_iter())
+                        .map(|record| self.record_row(record, records, worktrees, followed, cx)),
+                );
+            }
+            rows
         } else {
             (live.iter())
                 .map(|session| {
                     let id = session.id.clone();
                     let chosen = followed == Some(id.as_str());
                     let armed = self.armed.as_ref().is_some_and(|(row, _)| row == &id);
-                    let stop = Some(self.stop_control(&id, armed, cx));
+                    let stop = vec![self.stop_control(&id, armed, cx)];
                     self.row_view(
                         format!("live-{id}"),
                         format!("{} · {}", session.cwd, session.model),
+                        None,
                         None,
                         None,
                         0xdddddd,
@@ -786,9 +853,10 @@ impl Desktop {
                     session.prompt.clone(),
                     Some(session.cwd.clone()),
                     None,
+                    None,
                     0xdddddd,
                     false,
-                    None,
+                    vec![],
                     Click::Resume(id),
                     cx,
                 )
@@ -887,6 +955,7 @@ impl Desktop {
                                     })),
                             ),
                     )
+                    .children(self.session_options(cx))
                     .child(
                         div()
                             .id("refresh-saved")
@@ -903,8 +972,8 @@ impl Desktop {
     }
 
     /// One row of the left column: the lines of `title`, `detail`, and
-    /// `parent`, the highlight of the followed row, and the control of the
-    /// stop when the row has one. A click does `click`.
+    /// `parent`, the line of its `badges`, the highlight of the followed row,
+    /// and its `controls`, such as the stop. A click does `click`.
     #[allow(clippy::too_many_arguments)]
     fn row_view(
         &self,
@@ -912,9 +981,10 @@ impl Desktop {
         title: String,
         detail: Option<String>,
         parent: Option<String>,
+        badges: Option<AnyElement>,
         color: u32,
         chosen: bool,
-        stop: Option<AnyElement>,
+        controls: Vec<AnyElement>,
         click: Click,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -932,7 +1002,10 @@ impl Desktop {
         if let Some(detail) = detail {
             lines = lines.child(dim(&detail));
         }
-        let mut row = div()
+        if let Some(badges) = badges {
+            lines = lines.child(badges);
+        }
+        let row = div()
             .id(SharedString::from(key))
             .p_2()
             .flex()
@@ -940,10 +1013,8 @@ impl Desktop {
             .items_center()
             .cursor_pointer()
             .when(chosen, |d| d.bg(rgb(0x3a3a4a)))
-            .child(lines);
-        if let Some(stop) = stop {
-            row = row.child(stop);
-        }
+            .child(lines)
+            .children(controls);
         row.on_click(cx.listener(move |this, _, _, cx| {
             match &click {
                 Click::Follow(id) => this.send_command(Command::Follow(id.clone())),
@@ -951,6 +1022,188 @@ impl Desktop {
             }
             cx.notify();
         }))
+    }
+
+    /// One row of the feed: its texts, its badges and the card badges of its
+    /// worktree, its triage actions, and its stop while it is live.
+    fn record_row(
+        &self,
+        record: &Record,
+        records: &[Record],
+        worktrees: &[Worktree],
+        followed: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = record.session.clone();
+        let chosen = followed == Some(id.as_str());
+        let armed = self.armed.as_ref().is_some_and(|(row, _)| row == &id);
+        let mut controls = self.triage_actions(record, cx);
+        if record.status != Status::Stopped {
+            controls.push(self.stop_control(&id, armed, cx));
+        }
+        let click = match record.status {
+            Status::Stopped => Click::Resume(id.clone()),
+            _ => Click::Follow(id.clone()),
+        };
+        let texts = texts(record, records);
+        let badges = self.badges(record, worktrees, cx);
+        let color = match (texts.waiting, record.inbox.unread) {
+            (true, _) => WAITING,
+            (false, true) => UNREAD,
+            (false, false) => 0xffffff,
+        };
+        self.row_view(
+            format!("record-{id}"),
+            texts.title,
+            Some(texts.detail),
+            texts.parent,
+            badges,
+            color,
+            chosen,
+            controls,
+            click,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// The badges of a row of the feed, then the card badges of its
+    /// worktree; none when it has neither. A card badge with the Diff & Git
+    /// action opens the drawer on the folder of the row.
+    fn badges(
+        &self,
+        record: &Record,
+        worktrees: &[Worktree],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let inbox = (triage::badges(record).into_iter()).map(|badge| {
+            let color = match badge {
+                "waiting" => WAITING,
+                "working" => OK,
+                "unread" => UNREAD,
+                _ => DIM,
+            };
+            chip(badge).text_color(rgb(color)).into_any_element()
+        });
+        let card = Card {
+            cwd: &record.cwd,
+            worktree: triage::worktree_of(&record.cwd, worktrees),
+        };
+        let cards = (self.coding.card(card).into_iter().enumerate()).map(|(at, badge)| {
+            let color = match badge.tone {
+                Tone::Dim => DIM,
+                Tone::Ok => OK,
+                Tone::Warn => UNKNOWN,
+            };
+            let text = chip(&badge.text).text_color(rgb(color));
+            match badge.action {
+                Some(DIFF_TAB) => {
+                    let cwd = record.cwd.clone();
+                    text.id(SharedString::from(format!("card-{}-{at}", record.session)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_drawer(&cwd);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                _ => text.into_any_element(),
+            }
+        });
+        let badges: Vec<AnyElement> = inbox.chain(cards).collect();
+        (!badges.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(badges)
+                .into_any_element()
+        })
+    }
+
+    /// The triage actions of a row of the feed: pin, settle, archive, or
+    /// reopen. Each one takes its click, so the row does not follow.
+    fn triage_actions(&self, record: &Record, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        (triage::actions(record).into_iter())
+            .map(|(label, action)| {
+                let session = record.session.clone();
+                div()
+                    .id(SharedString::from(format!("{label}-{session}")))
+                    .px_1()
+                    .rounded_md()
+                    .bg(rgb(0x2f3a4a))
+                    .text_size(px(11.))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.organize(&session, action);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The options of a new session from the `new_session` slot: a toggle,
+    /// and a text field that shows while the toggle that it needs is on.
+    fn session_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let options = &self.input.options;
+        (self.coding.new_session().into_iter())
+            .filter_map(|option| match option {
+                SessionOption::Toggle { id, label } => {
+                    let mark = if options.on(id) { "☑" } else { "☐" };
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("option-{id}")))
+                            .p_1()
+                            .cursor_pointer()
+                            .text_color(rgb(DIM))
+                            .child(format!("{mark} {label}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.input.options.toggle(id);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    )
+                }
+                SessionOption::Text {
+                    id,
+                    label,
+                    placeholder,
+                    needs,
+                } => {
+                    if needs.is_some_and(|needs| !options.on(needs)) {
+                        return None;
+                    }
+                    let focused = self.input.focus == Focus::Option(id);
+                    let value = options.get(id);
+                    let (text, color) = match (value.is_empty(), focused) {
+                        (true, false) => (placeholder.to_owned(), DIM),
+                        (_, true) => (format!("{value}▏"), 0xffffff),
+                        (false, false) => (value.to_owned(), 0xdddddd),
+                    };
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("option-{id}")))
+                            .flex()
+                            .gap_2()
+                            .p_1()
+                            .bg(rgb(0x26262e))
+                            .font_family("Menlo")
+                            .cursor_text()
+                            .child(dim(label))
+                            .child(div().text_color(rgb(color)).child(text))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.input.focus = Focus::Option(id);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    )
+                }
+            })
+            .collect()
     }
 
     /// The **stop** control of a row: one click arms it as **stop?**, and a
@@ -1155,6 +1408,46 @@ impl Desktop {
             Focus::Model => 0xffffff,
             _ => DIM,
         };
+        // The controls of the `composer` slot: a click takes the next choice.
+        let slot: Vec<AnyElement> = (self.coding.composer().into_iter())
+            .map(|control| {
+                let id = control.id;
+                let choice = (control.selected)
+                    .and_then(|at| control.choices.get(at))
+                    .map_or("—", String::as_str);
+                div()
+                    .id(SharedString::from(format!("control-{id}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x2f3a4a))
+                    .cursor_pointer()
+                    .child(format!("{}: {choice}", control.label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose(id);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_2()
+                    .pt_1()
+                    .children(slot),
+            )
+            .child(self.model_controls(model_color, cx))
+    }
+
+    /// The model ref of the followed session, a switch to it, and a
+    /// compaction with the composer text.
+    fn model_controls(&self, model_color: u32, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .gap_2()
@@ -1478,6 +1771,16 @@ fn dim_row(title: &str) -> gpui::Div {
         .pt_2()
         .text_color(rgb(DIM))
         .child(title.to_owned())
+}
+
+/// A small badge of a row.
+fn chip(text: &str) -> gpui::Div {
+    div()
+        .px_1()
+        .rounded_md()
+        .bg(rgb(0x2a2a32))
+        .text_size(px(10.))
+        .child(text.to_owned())
 }
 
 fn dim(text: &str) -> gpui::Div {

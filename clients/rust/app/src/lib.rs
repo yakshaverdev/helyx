@@ -15,3 +15,4 @@ pub use helyx_client_net as net;
 pub mod notify;
 pub mod settings;
 pub mod shell;
+pub mod triage;
