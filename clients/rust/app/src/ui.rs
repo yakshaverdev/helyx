@@ -38,14 +38,16 @@ use helyx_desktop::chrome::{
     self, AppCommand, Esc, EscContext, Expanded, FindTarget, Lifecycle, Overlay, PaletteEntry,
     ServerState, UndoTarget,
 };
-use helyx_desktop::composer::{SendId, SendOutcome, Text};
+use helyx_desktop::composer::{SendId, SendOutcome, Text, clean_paste};
 use helyx_desktop::diff_drawer::{self, DiffDrawer, Field};
 use helyx_desktop::input::{Focus, Input, Intent, Press};
 use helyx_desktop::net::{self, Command, RequestLine, RequestState, Shared};
 use helyx_desktop::notify;
+use helyx_desktop::paste::{self, PasteOutcome};
 use helyx_desktop::records::texts;
 use helyx_desktop::settings::Server;
 use helyx_desktop::shell::{Coding, SessionOption, Slots, models_of};
+use helyx_desktop::stash::{self, PromptStash, Toggle};
 use helyx_desktop::theme::{Palette, ThemeMode, UI_FONT};
 use helyx_desktop::triage;
 use std::collections::HashMap;
@@ -74,6 +76,7 @@ actions!(
         Interrupt,
         CompactSession,
         SettleThread,
+        StashPrompt,
     ]
 );
 
@@ -134,6 +137,11 @@ struct Desktop {
     hovered: Option<String>,
     /// The toast of the last triage action, and when it came.
     toast: Option<(String, Instant)>,
+    /// A click on the toast undoes the last triage action: a toast of the
+    /// stash only tells.
+    toast_undo: bool,
+    /// The drafts that Cmd+S put aside, by session.
+    stash: PromptStash,
     show_settled: bool,
     /// The find field of the transcript while it is open.
     find: Option<Text>,
@@ -270,6 +278,8 @@ pub fn run(folder: Option<std::path::PathBuf>, server: Server, store: Option<Arc
                     expanded: Expanded::default(),
                     hovered: None,
                     toast: None,
+                    toast_undo: false,
+                    stash: PromptStash::new(),
                     show_settled: false,
                     find: None,
                     find_focused: false,
@@ -316,6 +326,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-k", OpenPalette, None),
         KeyBinding::new("cmd-.", Interrupt, None),
         KeyBinding::new("cmd-e", SettleThread, None),
+        KeyBinding::new("cmd-s", StashPrompt, None),
     ]
 }
 
@@ -351,6 +362,8 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::os_action("Copy", CopyText, OsAction::Copy),
                 MenuItem::os_action("Paste", PasteText, OsAction::Paste),
+                MenuItem::separator(),
+                MenuItem::action("Stash or Restore Draft", StashPrompt),
                 MenuItem::separator(),
                 MenuItem::action("Find", Find),
             ],
@@ -500,6 +513,7 @@ impl Desktop {
             let operation = triage::organize(&mut self.undo, &record, action, Instant::now());
             self.send(operation);
             self.toast = Some((chrome::triage_toast(action), Instant::now()));
+            self.toast_undo = true;
         }
     }
 
@@ -802,6 +816,25 @@ impl Desktop {
         }
     }
 
+    /// Cmd+S: the composer text goes to the stash of the thread, or an
+    /// empty composer takes its last draft back. The Welcome view of a new
+    /// thread has a stash of its own. A text whose send waits stays.
+    fn toggle_stash(&mut self) {
+        if !self.input.composer_editable() {
+            return;
+        }
+        let session = self.followed().0.filter(|_| !self.composing);
+        let key = session.as_deref().unwrap_or_default();
+        let toast = match self.stash.toggle(key, &mut self.input.composer.text) {
+            Toggle::Stashed => stash::STASHED_TOAST,
+            Toggle::Restored => stash::RESTORED_TOAST,
+            Toggle::Nothing => return,
+        };
+        self.input.focus = Focus::Composer;
+        self.toast = Some((toast.into(), Instant::now()));
+        self.toast_undo = false;
+    }
+
     /// Interrupts the running turn of the followed session.
     fn interrupt(&mut self) {
         let (session, running) = self.followed();
@@ -1089,6 +1122,16 @@ impl Desktop {
             && let Some(find) = self.find.as_mut()
         {
             find.insert(line);
+        } else if self.input.pastes_into_composer() {
+            // A large paste goes to a file, and the composer takes its
+            // reference.
+            match paste::prepare_paste(clean_paste(&text), &paste::default_dir()) {
+                Ok(PasteOutcome::Inline(text)) => self.input.paste(&text),
+                Ok(PasteOutcome::SavedFile { reference, .. }) => self.input.paste(&reference),
+                Err(error) => {
+                    self.input.notice = Some(format!("The paste could not be saved: {error}"));
+                }
+            }
         } else {
             self.input.paste(&text);
         }
@@ -1352,6 +1395,10 @@ impl Render for Desktop {
             }))
             .on_action(cx.listener(|this, _: &Interrupt, _, cx| {
                 this.interrupt();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &StashPrompt, _, cx| {
+                this.toggle_stash();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SettleThread, _, cx| {

@@ -473,9 +473,10 @@ impl Desktop {
     /// undo.
     pub(super) fn toast_view(&self, text: &str, cx: &mut Context<Self>) -> Div {
         let t = self.t;
-        // The whole pill is the undo, as its line says.
-        div().absolute().bottom(px(16.)).left(px(16.)).child(
-            toast(text.to_owned(), t)
+        let pill = toast(text.to_owned(), t);
+        // The whole pill of a triage toast is the undo, as its line says.
+        let pill = match self.toast_undo {
+            true => pill
                 .id("toast-undo")
                 .cursor_pointer()
                 .hover(move |s| s.border_color(rgb(t.border_focus)))
@@ -485,8 +486,11 @@ impl Desktop {
                     }
                     this.toast = None;
                     cx.notify();
-                })),
-        )
+                }))
+                .into_any_element(),
+            false => pill.into_any_element(),
+        };
+        div().absolute().bottom(px(16.)).left(px(16.)).child(pill)
     }
 }
 
