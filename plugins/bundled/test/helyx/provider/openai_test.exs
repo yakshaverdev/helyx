@@ -15,6 +15,17 @@ defmodule Helyx.Provider.OpenAITest do
     use Helyx.Provider.OpenAI, id: "local", base_url: "http://localhost:11434/v1"
   end
 
+  # A test endpoint with a key, session header, and catalog.
+  defmodule Gateway do
+    @moduledoc false
+    use Helyx.Provider.OpenAI,
+      id: "opencode-go",
+      base_url: "https://opencode.ai/zen/go/v1",
+      key_env: "OPENCODE_API_KEY",
+      headers: [{"x-opencode-session", :session_id}],
+      catalog: "opencode-go"
+  end
+
   defp user_agent, do: "helyx/#{Application.spec(:helyx, :vsn)}"
 
   setup do
@@ -62,9 +73,9 @@ defmodule Helyx.Provider.OpenAITest do
 
   test "each endpoint module is a plugin with its ref prefix; opencode is no longer one" do
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [OpenAI.Go, Local]})
+    start_supervised!({Helyx.Core, name: core, plugins: [Gateway, Local]})
 
-    assert {:ok, OpenAI.Go} = Helyx.Provider.find(core, "opencode-go")
+    assert {:ok, Gateway} = Helyx.Provider.find(core, "opencode-go")
     assert {:ok, Local} = Helyx.Provider.find(core, "local")
     assert {:error, {:unknown_provider, "opencode"}} = Helyx.Provider.find(core, "opencode")
   end
@@ -95,7 +106,7 @@ defmodule Helyx.Provider.OpenAITest do
   end
 
   test "status gives the sorted catalog models, and an endpoint with no key is available" do
-    assert %{kind: :api, available: true, models: models} = OpenAI.Go.status()
+    assert %{kind: :api, available: true, models: models} = Gateway.status()
     assert models != [] and models == Enum.sort(models)
     assert Local.status() == %{kind: :api, available: true, models: []}
   end
@@ -114,7 +125,7 @@ defmodule Helyx.Provider.OpenAITest do
     context = %Helyx.Context{system: "Be brief.", messages: [Helyx.Message.user("hi")]}
     opts = [session_id: "s123", turn_id: "t1"]
 
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2", context, opts)
+    assert {:ok, stream} = Gateway.stream("kimi-k2", context, opts)
 
     assert Enum.to_list(stream) == [
              {:thinking_delta, "hmm"},
@@ -154,7 +165,7 @@ defmodule Helyx.Provider.OpenAITest do
       "[DONE]"
     ])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s", turn_id: "t")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s", turn_id: "t")
 
     assert Enum.to_list(stream) == [
              {:text_delta, 42},
@@ -283,7 +294,7 @@ defmodule Helyx.Provider.OpenAITest do
 
   test "a tool result with invalid bytes from the hands encodes and sends" do
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [OpenAI.Go, BinaryTool]})
+    start_supervised!({Helyx.Core, name: core, plugins: [Gateway, BinaryTool]})
     {:ok, tools} = Helyx.Tool.specs(core)
     tools = Map.new(tools, fn {tool, spec} -> {spec.name, tool} end)
 
@@ -310,7 +321,7 @@ defmodule Helyx.Provider.OpenAITest do
       ]
     }
 
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2", context, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("kimi-k2", context, session_id: "s")
 
     assert List.last(Enum.to_list(stream)) ==
              {:done, %{stop_reason: :end_turn, usage: %Helyx.Usage{}}}
@@ -326,7 +337,7 @@ defmodule Helyx.Provider.OpenAITest do
   test "a transport error on every attempt is an error event after 3 retries" do
     sequence([&Req.Test.transport_error(&1, :econnrefused)])
 
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("kimi-k2", %Helyx.Context{}, session_id: "s")
     assert [{:error, %Req.TransportError{reason: :econnrefused}}] = Enum.to_list(stream)
     assert attempts() == 4
   end
@@ -336,7 +347,7 @@ defmodule Helyx.Provider.OpenAITest do
     stub([delta(%{content: "Hel"}), delta(%{}, "stop")])
     context = %Helyx.Context{messages: [Helyx.Message.user("hi")]}
 
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2", context, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("kimi-k2", context, session_id: "s")
     assert Enum.to_list(stream) == [{:text_delta, "Hel"}]
     assert_received {:request, _, _}
     refute_received {:request, _, _}
@@ -352,7 +363,7 @@ defmodule Helyx.Provider.OpenAITest do
       test "a #{status} is retried and the stream after it reaches the session" do
         sequence([error_reply(unquote(status), @no_wait), ok()])
 
-        assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+        assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
         assert Enum.to_list(stream) == @streamed
         assert attempts() == 2
       end
@@ -362,7 +373,7 @@ defmodule Helyx.Provider.OpenAITest do
       test "a #{status} is not retried" do
         sequence([error_reply(unquote(status), @no_wait)])
 
-        assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+        assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
         assert Enum.to_list(stream) == [status_error(unquote(status))]
         assert attempts() == 1
       end
@@ -371,7 +382,7 @@ defmodule Helyx.Provider.OpenAITest do
     test "a 307 is not followed: one request, and the status is the error" do
       sequence([error_reply(307, [{"location", "/again"}]), ok()])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == [status_error(307)]
       assert attempts() == 1
     end
@@ -379,7 +390,7 @@ defmodule Helyx.Provider.OpenAITest do
     test "at most 3 retries, then the last status is the error" do
       sequence([error_reply(429, @no_wait)])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == [status_error(429)]
       assert attempts() == 4
     end
@@ -391,7 +402,7 @@ defmodule Helyx.Provider.OpenAITest do
         ok()
       ])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == @streamed
       assert attempts() == 3
     end
@@ -404,7 +415,7 @@ defmodule Helyx.Provider.OpenAITest do
         ok()
       ])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == @streamed
       assert attempts() == 4
     end
@@ -412,7 +423,7 @@ defmodule Helyx.Provider.OpenAITest do
     test "a server delay over 60 s ends the turn with the status and the delay" do
       sequence([error_reply(429, [{"retry-after-ms", "60001"}])])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == [{:error, {:retry_after_over_limit, 429, 60_001}}]
       assert attempts() == 1
     end
@@ -421,7 +432,7 @@ defmodule Helyx.Provider.OpenAITest do
       for ms <- ["-1", "1e306", "1.5", "soon", String.duplicate("9", 13)] do
         sequence([error_reply(429, [{"retry-after-ms", ms}, {"retry-after", "120"}])])
 
-        assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+        assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
         assert Enum.to_list(stream) == [{:error, {:retry_after_over_limit, 429, 120_000}}]
       end
     end
@@ -429,7 +440,7 @@ defmodule Helyx.Provider.OpenAITest do
     test "a 12-digit delay parses and goes over the limit" do
       sequence([error_reply(429, [{"retry-after", String.duplicate("9", 12)}])])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
 
       assert Enum.to_list(stream) == [
                {:error, {:retry_after_over_limit, 429, 999_999_999_999_000}}
@@ -444,7 +455,7 @@ defmodule Helyx.Provider.OpenAITest do
         error_reply(429, [{"retry-after", "120"}])
       ])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == [{:error, {:retry_after_over_limit, 429, 120_000}}]
       assert attempts() == 4
     end
@@ -459,7 +470,7 @@ defmodule Helyx.Provider.OpenAITest do
       on_exit(fn -> Application.delete_env(:req, :default_options) end)
       sequence([error_reply(429, @no_wait)])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == [status_error(429)]
       assert attempts() == 4
     end
@@ -475,7 +486,7 @@ defmodule Helyx.Provider.OpenAITest do
 
       sequence([error_reply(503, [{"retry-after", date}])])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert [{:error, {:retry_after_over_limit, 503, ms}}] = Enum.to_list(stream)
       assert ms in (120_000 - @load_ms)..120_000
     end
@@ -484,7 +495,7 @@ defmodule Helyx.Provider.OpenAITest do
       sequence([error_reply(503, [{"retry-after", "soon"}]), ok()])
       started = System.monotonic_time(:millisecond)
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == @streamed
       assert System.monotonic_time(:millisecond) - started >= @min_backoff_ms
       assert attempts() == 2
@@ -493,7 +504,7 @@ defmodule Helyx.Provider.OpenAITest do
     test "a transport error before the response is retried" do
       sequence([&Req.Test.transport_error(&1, :closed), ok()])
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == @streamed
       assert attempts() == 2
     end
@@ -502,15 +513,15 @@ defmodule Helyx.Provider.OpenAITest do
     test "an interrupt during a wait ends the turn at once" do
       sequence([error_reply(429, [{"retry-after", "60"}]), ok()])
 
-      {:ok, state} = OpenAI.Go.init("m", [], session_id: "s")
-      {:ok, _, state} = OpenAI.Go.request({:turn, "t1", %Helyx.Context{}}, :from, state)
+      {:ok, state} = Gateway.init("m", [], session_id: "s")
+      {:ok, _, state} = Gateway.request({:turn, "t1", %Helyx.Context{}}, :from, state)
       assert_receive {:attempt, 1}, Helyx.Test.Events.wait_ms()
       {:calling, "t1", task, false, []} = state.phase
       ref = task.ref
       # The Task is still in its wait: it sent no result.
       refute_receive {^ref, _}, 100
 
-      assert {:ok, [{:reply, :r, :ok}], _} = OpenAI.Go.request({:interrupt, "t1"}, :r, state)
+      assert {:ok, [{:reply, :r, :ok}], _} = Gateway.request({:interrupt, "t1"}, :r, state)
       refute Process.alive?(task.pid)
       refute_received {:attempt, 2}
     end
@@ -555,9 +566,9 @@ defmodule Helyx.Provider.OpenAITest do
       "[DONE]"
     ])
 
-    {:ok, state} = OpenAI.Go.init("kimi-k2", [], session_id: "s1")
+    {:ok, state} = Gateway.init("kimi-k2", [], session_id: "s1")
     context = %Helyx.Context{messages: [Helyx.Message.user("hi")]}
-    {:ok, [{:reply, :from, :ok}], state} = OpenAI.Go.request({:turn, "t1", context}, :from, state)
+    {:ok, [{:reply, :from, :ok}], state} = Gateway.request({:turn, "t1", context}, :from, state)
     {events, state} = loop_events(state, [])
 
     assert [
@@ -571,13 +582,13 @@ defmodule Helyx.Provider.OpenAITest do
            ] = events
 
     {:ok, [{:reply, :r3, :ok}], state} =
-      OpenAI.Go.request({:tool_result, "t1", "c3", {:ok, "three"}}, :r3, state)
+      Gateway.request({:tool_result, "t1", "c3", {:ok, "three"}}, :r3, state)
 
     {:ok, [{:reply, :r2, :ok}], state} =
-      OpenAI.Go.request({:tool_result, "t1", "c2", {:error, "two"}}, :r2, state)
+      Gateway.request({:tool_result, "t1", "c2", {:error, "two"}}, :r2, state)
 
     {:ok, [{:reply, :r1, :ok} | actions], _state} =
-      OpenAI.Go.request({:tool_result, "t1", "c1", {:ok, "one"}}, :r1, state)
+      Gateway.request({:tool_result, "t1", "c1", {:ok, "one"}}, :r1, state)
 
     assert actions == [
              {:event, "t1", {:tool_result, "c1", {:ok, "one"}}},
@@ -594,7 +605,7 @@ defmodule Helyx.Provider.OpenAITest do
         loop_events(state, acc)
 
       message ->
-        {:ok, actions, state} = OpenAI.Go.info(message, state)
+        {:ok, actions, state} = Gateway.info(message, state)
         acc = acc ++ for {:event, "t1", event} <- actions, do: event
 
         if Enum.any?(acc, &match?({:message_end, _, _}, &1)),
@@ -618,14 +629,14 @@ defmodule Helyx.Provider.OpenAITest do
     entry = [context_window: 262_144, prices: [input: 0.6, output: 2.5]]
     models(%{"opencode-go/no-catalog-model" => entry})
 
-    assert {:ok, stream} = OpenAI.Go.stream("no-catalog-model", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("no-catalog-model", %Helyx.Context{}, session_id: "s")
     assert {:done, %{usage: priced}} = List.last(Enum.to_list(stream))
     assert %Helyx.Usage{context_window: 262_144, cost_kind: :list} = priced
     assert_in_delta priced.cost, 3.1, 1.0e-9
 
     # With no config entry, the `catalog:` of the endpoint gives the window
     # and the prices: the bundled snapshot (`test_helper.exs`).
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2.7-code", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("kimi-k2.7-code", %Helyx.Context{}, session_id: "s")
     assert {:done, %{usage: priced}} = List.last(Enum.to_list(stream))
     assert %Helyx.Usage{context_window: 262_144, cost_kind: :list} = priced
     assert_in_delta priced.cost, 4.95, 1.0e-9
@@ -639,7 +650,7 @@ defmodule Helyx.Provider.OpenAITest do
 
     models(%{"opencode-go/no-catalog-model" => [context_window: 0]})
 
-    assert OpenAI.Go.stream("no-catalog-model", %Helyx.Context{}, session_id: "s") ==
+    assert Gateway.stream("no-catalog-model", %Helyx.Context{}, session_id: "s") ==
              {:error, {:bad_config, [:models, "opencode-go/no-catalog-model", :context_window]}}
   end
 
@@ -649,7 +660,7 @@ defmodule Helyx.Provider.OpenAITest do
     for value <- [:plug, %{plug: nil}, [1], [{"plug", nil}], [{:plug, nil} | :tail]] do
       Application.put_env(:helyx_plugins, :openai_req_options, value)
 
-      assert OpenAI.Go.stream("kimi-k2", %Helyx.Context{}, session_id: "s") ==
+      assert Gateway.stream("kimi-k2", %Helyx.Context{}, session_id: "s") ==
                {:error, {:bad_config, [:openai_req_options]}}
     end
   end
@@ -672,7 +683,7 @@ defmodule Helyx.Provider.OpenAITest do
       plug: pass
     )
 
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("kimi-k2", %Helyx.Context{}, session_id: "s")
     assert {:text_delta, "Hi"} in Enum.to_list(stream)
     assert_received {:header, ["1"]}
     # The env comes after the options of the provider, so it replaces the key.
@@ -694,7 +705,7 @@ defmodule Helyx.Provider.OpenAITest do
 
     on_exit(fn -> Application.delete_env(:helyx_plugins, :openai_req_options) end)
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert {:text_delta, "Hi"} in Enum.to_list(stream)
     assert_received {:user_agent, ["other"]}
   end
@@ -705,12 +716,12 @@ defmodule Helyx.Provider.OpenAITest do
     System.delete_env("OPENCODE_API_KEY")
 
     assert {:error, {:missing_env, "OPENCODE_API_KEY"}} =
-             OpenAI.Go.stream("kimi-k2", context, session_id: "s")
+             Gateway.stream("kimi-k2", context, session_id: "s")
 
     System.put_env("OPENCODE_API_KEY", "")
 
     assert {:error, {:missing_env, "OPENCODE_API_KEY"}} =
-             OpenAI.Go.stream("kimi-k2", context, session_id: "s")
+             Gateway.stream("kimi-k2", context, session_id: "s")
   end
 
   @max_key_bytes 4_096
@@ -725,7 +736,7 @@ defmodule Helyx.Provider.OpenAITest do
 
     key = String.duplicate("k", @max_key_bytes - 8) <> "-._~+/=="
     System.put_env("OPENCODE_API_KEY", key)
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert {:text_delta, "Hi"} in Enum.to_list(stream)
     assert_received {:auth, ["Bearer " <> ^key]}
 
@@ -746,7 +757,7 @@ defmodule Helyx.Provider.OpenAITest do
         ] do
       System.put_env("OPENCODE_API_KEY", bad)
 
-      assert OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s") ==
+      assert Gateway.stream("m", %Helyx.Context{}, session_id: "s") ==
                {:error, {:bad_env, "OPENCODE_API_KEY"}}
     end
 
@@ -762,7 +773,7 @@ defmodule Helyx.Provider.OpenAITest do
 
     plug(&Plug.Conn.send_resp(&1, 401, body))
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
 
     assert Enum.to_list(stream) ==
              [http_error(401, "HTTP 401 (authentication_error: invalid_api_key)")]
@@ -778,7 +789,7 @@ defmodule Helyx.Provider.OpenAITest do
         ] do
       plug(&Plug.Conn.send_resp(&1, 401, body))
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == [http_error(401, "HTTP 401")]
 
       # With no key too, the body is not text.
@@ -804,25 +815,25 @@ defmodule Helyx.Provider.OpenAITest do
         ] do
       plug(&Plug.Conn.send_resp(&1, 400, JSON.encode!(%{error: fields})))
 
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert Enum.to_list(stream) == [http_error(400, text)]
     end
   end
 
   test "an error text shows the provider id and the text" do
     plug(&Plug.Conn.send_resp(&1, 401, "bad key"))
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert [{:error, reason}] = Enum.to_list(stream)
     assert Helyx.Reason.text(reason) == "opencode-go: HTTP 401"
 
     plug(&Plug.Conn.send_resp(&1, 401, ""))
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert [{:error, reason}] = Enum.to_list(stream)
     assert Helyx.Reason.text(reason) == "opencode-go: HTTP 401"
 
     for error <- [%{code: 1}, %{message: ""}, %{message: 1}, "rate limited"] do
       stub([%{error: error}])
-      assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+      assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
       assert [{:error, reason}] = Enum.to_list(stream)
       assert Helyx.Reason.text(reason) == "opencode-go: API error"
     end
@@ -833,7 +844,7 @@ defmodule Helyx.Provider.OpenAITest do
       %{error: %{type: "rate_limit_error", code: "rate_limit_exceeded", message: "bad test-key"}}
     ])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
 
     assert Enum.to_list(stream) ==
              [
@@ -848,14 +859,14 @@ defmodule Helyx.Provider.OpenAITest do
 
   test "an api_error with no type or code gives a generic text" do
     stub([%{error: %{message: "bad test-key " <> String.duplicate("a", 2_000)}}])
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert [{:error, reason}] = Enum.to_list(stream)
     assert Helyx.Reason.text(reason) == "opencode-go: API error"
   end
 
   test "an api_error with a large object drops it" do
     stub([%{error: %{type: "overloaded_error", details: List.duplicate(0, 10_001)}}])
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert [{:error, reason}] = Enum.to_list(stream)
     assert Helyx.Reason.text(reason) == "opencode-go: API error (overloaded_error)"
   end
@@ -872,11 +883,11 @@ defmodule Helyx.Provider.OpenAITest do
       }
     ])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert [{:error, %ProviderError{kind: :api_error, text: "API error"}}] = Enum.to_list(stream)
 
     stub(["not json test-key"])
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert Enum.to_list(stream) == [{:error, {:bad_chunk, ""}}]
   end
 
@@ -888,7 +899,7 @@ defmodule Helyx.Provider.OpenAITest do
       "[DONE]"
     ])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
 
     assert [{:text_delta, %{"x" => "********"}}, {:text_delta, "say ********"}, {:done, _}] =
              Enum.to_list(stream)
@@ -911,7 +922,7 @@ defmodule Helyx.Provider.OpenAITest do
       "[DONE]"
     ])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
 
     assert [{:tool_call, call}, {:done, _}] = Enum.to_list(stream)
 
@@ -928,7 +939,7 @@ defmodule Helyx.Provider.OpenAITest do
     System.put_env("OPENCODE_API_KEY", "sk-ab/cd")
     plug(&Plug.Conn.send_resp(&1, 401, ~S({"error":{"message":"bad sk-ab\/cd or sk-ab/cd"}})))
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
 
     assert Enum.to_list(stream) == [http_error(401, "HTTP 401")]
   end
@@ -950,7 +961,7 @@ defmodule Helyx.Provider.OpenAITest do
     body = String.duplicate("a", @max_text_bytes + 1)
     plug(&Plug.Conn.send_resp(&1, 400, body))
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert Enum.to_list(stream) == [http_error(400, "HTTP 400")]
   end
 
@@ -961,7 +972,7 @@ defmodule Helyx.Provider.OpenAITest do
 
     plug(&Plug.Conn.send_resp(&1, 400, body))
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
 
     assert Enum.to_list(stream) ==
              [http_error(400, "HTTP 400 (invalid_request_error: context_length_exceeded)")]
@@ -1038,7 +1049,7 @@ defmodule Helyx.Provider.OpenAITest do
     body = String.duplicate("a", @max_text_bytes - 2) <> "😀😀"
     plug(&Plug.Conn.send_resp(&1, 400, body))
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", %Helyx.Context{}, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", %Helyx.Context{}, session_id: "s")
     assert Enum.to_list(stream) == [http_error(400, "HTTP 400")]
   end
 end

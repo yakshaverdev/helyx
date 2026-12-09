@@ -14,7 +14,8 @@ defmodule CodingAgent do
   require Wire
 
   @plugins [
-    Helyx.Provider.OpenAI.Go,
+    Helyx.Provider.OpenAI.API,
+    Helyx.Provider.OpenRouter,
     Helyx.Provider.Fake,
     Helyx.Provider.ClaudeCode,
     Helyx.Provider.Codex,

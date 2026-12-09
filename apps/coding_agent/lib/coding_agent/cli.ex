@@ -1,5 +1,5 @@
 defmodule CodingAgent.CLI do
-  @default_model "opencode-go/kimi-k2"
+  @default_model "claude-code/sonnet"
 
   @usage """
   helyx [directory] [--model provider/model] [--new | --resume]

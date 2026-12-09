@@ -14,7 +14,7 @@ end
 
 A product owner adds one such module under the product root and registers it, and a session runs on `local/<model>`. No Helyx code changes. Registration does not change: Core registers modules and calls `id/0` of each (`lib/helyx/core/plugins.ex`). An endpoint made at run time needs a change to registration, so it stays out of scope.
 
-The bundled endpoints are `Helyx.Provider.OpenAI.Go`, `Helyx.Provider.OpenAI.API` (`openai/<model>`, key in `OPENAI_API_KEY`), and `Helyx.Provider.OpenRouter` (`openrouter/<model>`, key in `OPENROUTER_API_KEY`) (#978); `opencode-go/kimi-k2` stays the default of the coding agent. OpenCode Zen is removed. It needs no special code, so it comes back as one endpoint module when someone needs it, and the `opencode` prefix is free for a future harness provider (#651).
+The bundled endpoints are `Helyx.Provider.OpenAI.API` (`openai/<model>`, key in `OPENAI_API_KEY`) and `Helyx.Provider.OpenRouter` (`openrouter/<model>`, key in `OPENROUTER_API_KEY`) (#978). `Helyx.Provider.OpenAI.Go` and OpenCode Zen are removed; OpenCode is tracked as its own harness provider (#988).
 
 ## Interface changes
 

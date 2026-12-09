@@ -387,12 +387,12 @@ defmodule Helyx.Transport.WebSocketTest do
 
     test "providers.list gives each provider plugin with its kind, availability, and models" do
       core = :"core_#{System.unique_integer([:positive])}"
-      plugins = [Fake, Helyx.Provider.Codex, Helyx.Provider.OpenAI.Go]
+      plugins = [Fake, Helyx.Provider.Codex, Helyx.Provider.OpenAI.API]
       start_supervised!({Helyx.Core, name: core, plugins: plugins}, id: :providers_core)
       transport = start_supervised!({WebSocket, core: core, port: 0}, id: :providers_transport)
       socket = Client.open(WebSocket.port(transport))
 
-      assert %{"ok" => true, "result" => %{"providers" => [fake, codex, go]}} =
+      assert %{"ok" => true, "result" => %{"providers" => [fake, codex, openai]}} =
                Client.request(socket, "1", "providers.list", %{})
 
       assert fake == %{"id" => "fake", "kind" => "api", "available" => true, "models" => []}
@@ -410,9 +410,9 @@ defmodule Helyx.Transport.WebSocketTest do
                (System.find_executable("codex") != nil and
                   System.find_executable("perl") != nil)
 
-      assert %{"id" => "opencode-go", "kind" => "api", "available" => go_available} = go
-      assert is_boolean(go_available)
-      assert go["models"] != [] and go["models"] == Enum.sort(go["models"])
+      assert %{"id" => "openai", "kind" => "api", "available" => openai_available} = openai
+      assert is_boolean(openai_available)
+      assert openai["models"] != [] and openai["models"] == Enum.sort(openai["models"])
     end
 
     test "a session starts, takes a prompt, is live, and stops", %{port: port} do
