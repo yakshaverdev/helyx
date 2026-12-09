@@ -66,6 +66,15 @@ defmodule Helyx.Transport.WebSocket.Ops do
            }
          ],
          "git.push" => [params: %{"cwd" => {:required, :string}}],
+         "voice.transcribe" => [
+           params: %{
+             "audio" => {:required, :audio},
+             "mime" => {:optional, :mime},
+             "language" => {:optional, :string},
+             "draft" => {:optional, :string},
+             "cleanup_model" => {:optional, :string}
+           }
+         ],
          "prompt" => [params: @prompt_params],
          "steer" => [params: @prompt_params],
          "follow_up" => [params: @prompt_params],
@@ -132,6 +141,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
   }
 
   @core_codes Enum.map(@core_errors, &Atom.to_string/1)
+
+  # The base64 of the largest audio of `Helyx.Voice`, checked before the decode.
+  @max_audio_base64 div(Helyx.Voice.max_audio_bytes() + 2, 3) * 4
 
   @modes %{
     permission_mode: Map.new(Helyx.Session.Input.permission_modes(), &{Atom.to_string(&1), &1}),
@@ -340,6 +352,20 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  defp call(core, "voice.transcribe", values) do
+    fn ->
+      opts = Application.get_env(:helyx_plugins, :voice, [])
+
+      with {:transcriber, true} <- {:transcriber, Keyword.has_key?(opts, :transcriber)},
+           {:ok, audio} <- Base.decode64(values["audio"]) do
+        audio |> Helyx.Voice.transcribe(voice_opts(core, opts, values)) |> transcribed()
+      else
+        {:transcriber, false} -> {:error, "unavailable", "no voice transcriber is configured"}
+        :error -> :bad_params
+      end
+    end
+  end
+
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
     do: call(core, op, values, &plain_load(core, op, &1))
 
@@ -421,6 +447,18 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp cast(_core, :int, value) when is_integer(value), do: {:ok, value}
   defp cast(_core, :bool, value) when is_boolean(value), do: {:ok, value}
   defp cast(_core, :object, value) when is_map(value), do: {:ok, value}
+
+  defp cast(_core, :audio, audio) when is_binary(audio) and byte_size(audio) <= @max_audio_base64,
+    do: {:ok, audio}
+
+  defp cast(_core, :mime, mime) when is_binary(mime) do
+    case Regex.run(~r"^(?:audio|video)/(?:x-)?([a-z0-9]{1,8})\s*(?:;.*)?$", mime) do
+      [_, "mpeg"] -> {:ok, "mp3"}
+      [_, "wave"] -> {:ok, "wav"}
+      [_, format] -> {:ok, format}
+      nil -> :bad_params
+    end
+  end
 
   defp cast(_core, :scope, scope) when scope in ~w(uncommitted branch), do: {:ok, scope}
 
@@ -556,6 +594,32 @@ defmodule Helyx.Transport.WebSocket.Ops do
       "available" => status.available,
       "models" => status.models
     }
+  end
+
+  # `mime` names the format: `:filename` for `Cloud`, `:format` for `Local`.
+  defp voice_opts(core, opts, values) do
+    format = values["mime"]
+
+    wire =
+      [
+        language: values["language"],
+        draft: values["draft"],
+        cleanup_model: values["cleanup_model"]
+      ] ++
+        if format, do: [filename: "audio." <> format, format: format], else: []
+
+    opts = Keyword.merge(opts, Enum.reject(wire, fn {_key, value} -> is_nil(value) end))
+    if opts[:cleanup_model], do: Keyword.put(opts, :core, core), else: opts
+  end
+
+  defp transcribed({:ok, text}), do: {:ok, %{"text" => text}}
+
+  defp transcribed({:error, reason}) when reason in [:empty_audio, :audio_too_large],
+    do: :bad_params
+
+  defp transcribed({:error, reason}) do
+    Helyx.Reason.log_term("wire voice.transcribe failed", reason)
+    Outbound.error("failed")
   end
 
   defp saved_page({:ok, items, next}),

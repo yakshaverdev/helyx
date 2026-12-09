@@ -29,7 +29,8 @@
     "worktrees.remove": 95000,
     "git.diff": 65000,
     "git.commit": 95000,
-    "git.push": 80000
+    "git.push": 80000,
+    "voice.transcribe": 155000
   },
   "error_codes": [
     "unknown_op",
@@ -66,6 +67,7 @@
     "unknown_subscription",
     "too_many_links",
     "no_public_listener",
-    "dirty_worktree"
+    "dirty_worktree",
+    "unavailable"
   ]
 }

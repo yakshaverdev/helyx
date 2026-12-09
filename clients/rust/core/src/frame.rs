@@ -105,6 +105,8 @@ pub enum Reply {
     GitCommit(String),
     /// A `git.push`: the end of the git output.
     GitPush(String),
+    /// A `voice.transcribe`: the transcript.
+    Transcript(String),
     SessionsLive(Vec<LiveSession>),
     Providers(Vec<Provider>),
     SessionsSaved {
@@ -174,6 +176,7 @@ pub const OPS: &[&str] = &[
     "git.diff",
     "git.commit",
     "git.push",
+    "voice.transcribe",
 ];
 
 /// The statuses of a `git_file`.
@@ -221,6 +224,8 @@ pub const ERROR_CODES: &[&str] = &[
     "no_public_listener",
     // The code of the worktrees (protocol 17, #981).
     "dirty_worktree",
+    // The code of a server with no voice transcriber (protocol 17, #983).
+    "unavailable",
 ];
 
 /// Checks a frame after `welcome`. `op_of` gives the op of the request with
@@ -321,6 +326,9 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
         },
         "git.commit" => Reply::GitCommit(string(map, "sha", "git.commit")?.to_owned()),
         "git.push" => Reply::GitPush(string(map, "output", "git.push")?.to_owned()),
+        "voice.transcribe" => {
+            Reply::Transcript(string(map, "text", "voice.transcribe")?.to_owned())
+        }
         "sessions.live" => {
             Reply::SessionsLive(list_of(map, "sessions", "sessions.live", |value| {
                 let item = object(value, "live session")?;

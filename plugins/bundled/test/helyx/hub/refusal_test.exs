@@ -26,7 +26,7 @@ defmodule Helyx.Hub.RefusalTest do
   # user itself, or a sub of the connection. `sessions.saved` and `resume`
   # of a folder filter by access: `saved_test.exs` checks them.
   @no_object ~w(sessions.live providers.list sessions.saved start unsubscribe hub.me hub.projects.list
-                worktrees.list worktrees.remove git.diff git.commit git.push
+                worktrees.list worktrees.remove git.diff git.commit git.push voice.transcribe
                 hub.projects.create hub.tokens.list
                 pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)
