@@ -20,8 +20,9 @@ defmodule Helyx.Provider.Loop do
       the call finished
     * `{:error, term}`: the call failed
 
-  `opts` carry `:core`, `:session_id`, `:turn_id`, `:cwd`, and
-  `:max_output_tokens`, the session's limit or nil: a provider that applies
+  `opts` carry `:core`, `:session_id`, `:turn_id`, `:cwd`, `:provider_id`
+  (the prefix of the ref), and `:max_output_tokens`, the session's limit
+  or nil: a provider that applies
   it defines `max_output_tokens?/0` (`docs/features/output-limit.md`). Any
   event other than these, or a call whose id repeats in the message, ends
   the provider process with `{:bad_stream_event, event}`. A stream faster
@@ -80,7 +81,7 @@ defmodule Helyx.Provider.Loop do
     do: %__MODULE__{
       provider: provider,
       model: model,
-      opts: Keyword.take(opts, ~w(core session_id cwd max_output_tokens)a)
+      opts: Keyword.take(opts, ~w(core session_id cwd max_output_tokens provider_id)a)
     }
 
   @doc "The `request/3` callback of `Helyx.Provider`."

@@ -22,7 +22,7 @@ From the TUI, prompt the agent about a repository. It reads, edits, and runs she
 
 | Interface | Plugins in this checkpoint |
 |---|---|
-| Provider | `OpenAI` (the engine of the OpenAI wire format; bundled endpoints `OpenAI.API` for `openai/<model>` and `OpenRouter` for `openrouter/<model>`, `openai-compatible.md`), `ClaudeCode` (one `claude` per session, stream-json over stdio, ADR 0007), `Codex` (one `codex app-server` per session, JSON-RPC over stdio), `Fake` (scripted, for tests) |
+| Provider | `OpenAI` (the OpenAI wire format; serves the endpoints of `:openai_endpoints`, by default `openai/<model>` and `openrouter/<model>`, `openai-compatible.md`), `ClaudeCode` (one `claude` per session, stream-json over stdio, ADR 0007), `Codex` (one `codex app-server` per session, JSON-RPC over stdio), `Fake` (scripted, for tests) |
 | Tool | `Read`, `Bash`, `Edit`, `Write` |
 | ModelContext | `Default`: base prompt plus the global `~/.helyx/AGENTS.md`, then for each folder from the filesystem root down to the working directory the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md` (`context-files.md`) |
 | Compaction | `Summary`: a summary of the older part of the transcript when the context is almost full, and `/compact` (`summary-compaction.md`) |

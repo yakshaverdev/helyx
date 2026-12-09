@@ -1,7 +1,9 @@
 defmodule Helyx.Provider do
   @moduledoc """
   Produces assistant messages for a session. `id/0` is the prefix in a model
-  ref such as `fake/echo`.
+  ref such as `fake/echo`. A provider that serves several prefixes defines
+  `ids/0` in place of `id/0`; Core calls it once at start. Every `init/3`
+  gets the prefix of the ref in the `:provider_id` option.
 
   The protocol is in `docs/features/one-provider-path.md`, "The provider
   protocol"; ADR 0002 and ADR 0007 decide the provider process.
@@ -85,6 +87,7 @@ defmodule Helyx.Provider do
   end
 
   @callback id() :: String.t()
+  @callback ids() :: [String.t(), ...]
   @callback max_output_tokens?() :: boolean()
   @callback release(
               handles :: [term()],
@@ -101,5 +104,5 @@ defmodule Helyx.Provider do
               | {:stop, reason :: term(), term()}
               | {:stop, reason :: term(), [action()], term()}
 
-  @optional_callbacks release: 3, max_output_tokens?: 0
+  @optional_callbacks id: 0, ids: 0, release: 3, max_output_tokens?: 0
 end

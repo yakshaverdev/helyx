@@ -42,6 +42,7 @@ defmodule Helyx.UtilityModel do
 
       stream_opts = [
         core: core,
+        provider_id: ref.provider,
         session_id: Helyx.Session.Id.new(),
         turn_id: "utility",
         cwd: File.cwd!(),

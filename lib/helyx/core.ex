@@ -10,7 +10,7 @@ defmodule Helyx.Core do
 
   Core checks that the plugins value is a proper list of atoms that name
   loadable Elixir modules, listed once, then groups the plugins by interface
-  and checks each interface's mode. It calls `id/0` of each provider once,
+  and checks each interface's mode. It calls `ids/0` or `id/0` of each provider once,
   the optional `max_output_tokens?/0` once, `limit/1` of each hook plugin
   once for each point that the plugin exports, and checks each Tool plugin.
   Any check that fails refuses the start with its error tuple:

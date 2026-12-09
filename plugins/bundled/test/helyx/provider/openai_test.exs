@@ -80,29 +80,73 @@ defmodule Helyx.Provider.OpenAITest do
     assert {:error, {:unknown_provider, "opencode"}} = Helyx.Provider.find(core, "opencode")
   end
 
-  test "the OpenAI and OpenRouter endpoints send to their base URL with their key" do
+  test "the default endpoints send to their base URL with their key" do
     on_exit(fn -> Enum.each(~w(OPENAI_API_KEY OPENROUTER_API_KEY), &System.delete_env/1) end)
     context = %Helyx.Context{messages: [Helyx.Message.user("hi")]}
+    assert OpenAI.ids() == ["openai", "openrouter"]
 
-    for {module, id, env, host, path, model} <- [
-          {OpenAI.API, "openai", "OPENAI_API_KEY", "api.openai.com", "/v1", "gpt-5"},
-          {Helyx.Provider.OpenRouter, "openrouter", "OPENROUTER_API_KEY", "openrouter.ai",
-           "/api/v1", "openai/gpt-5"}
+    for {id, env, host, path, model} <- [
+          {"openai", "OPENAI_API_KEY", "api.openai.com", "/v1", "gpt-5"},
+          {"openrouter", "OPENROUTER_API_KEY", "openrouter.ai", "/api/v1", "openai/gpt-5"}
         ] do
-      assert module.id() == id
       System.delete_env(env)
-      assert %{kind: :api, available: false} = module.status()
+      assert %{kind: :api, available: false} = OpenAI.status(id)
       System.put_env(env, "#{id}-key")
-      assert %{available: true} = module.status()
+      assert %{available: true} = OpenAI.status(id)
 
       stub([delta(%{content: "ok"}), delta(%{}, "stop"), "[DONE]"])
-      assert {:ok, stream} = module.stream(model, context, session_id: "s", turn_id: "t")
+      opts = [provider_id: id, session_id: "s", turn_id: "t"]
+      assert {:ok, stream} = OpenAI.stream(model, context, opts)
       assert {:text_delta, "ok"} in Enum.to_list(stream)
       assert_received {:request, conn, %{"model" => ^model}}
       assert conn.host == host
       assert conn.request_path == path <> "/chat/completions"
       assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer #{id}-key"]
     end
+  end
+
+  test "configured endpoints are the ref prefixes of the plugin, read at Core start" do
+    Application.put_env(:helyx_plugins, :openai_endpoints, [
+      [id: "ollama", base_url: "http://localhost:11434/v1"],
+      [id: "groq", base_url: "https://api.groq.com/openai/v1", key_env: "GROQ_API_KEY"]
+    ])
+
+    on_exit(fn -> Application.delete_env(:helyx_plugins, :openai_endpoints) end)
+    core = :"core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [OpenAI, Local]})
+
+    assert {:ok, OpenAI} = Helyx.Provider.find(core, "ollama")
+    assert {:ok, OpenAI} = Helyx.Provider.find(core, "groq")
+    assert {:ok, Local} = Helyx.Provider.find(core, "local")
+    assert {:error, {:unknown_provider, "openai"}} = Helyx.Provider.find(core, "openai")
+    assert OpenAI.status("ollama") == %{kind: :api, available: true, models: []}
+
+    stub([delta(%{content: "hi"}), delta(%{}, "stop"), "[DONE]"])
+    assert {:ok, "hi"} = Helyx.UtilityModel.complete(core, "ollama/llama3", prompt: "p")
+    assert_received {:request, conn, %{"model" => "llama3"}}
+    assert conn.host == "localhost" and conn.port == 11_434
+
+    assert {:error, {:unknown_provider, "gone"}} =
+             OpenAI.stream("m", %Helyx.Context{}, provider_id: "gone", session_id: "s")
+  end
+
+  test "a bad or duplicate configured endpoint refuses the Core start" do
+    on_exit(fn -> Application.delete_env(:helyx_plugins, :openai_endpoints) end)
+
+    for entries <- [
+          :x,
+          [[id: "a/b", base_url: "http://h"]],
+          [[id: "a", base_url: "http://h"], [id: "a", base_url: "http://g"]]
+        ] do
+      Application.put_env(:helyx_plugins, :openai_endpoints, entries)
+      assert_raise ArgumentError, fn -> OpenAI.ids() end
+    end
+
+    Application.put_env(:helyx_plugins, :openai_endpoints, [])
+    core = :"core_#{System.unique_integer([:positive])}"
+
+    assert {:error, {:invalid_provider_id, OpenAI}} =
+             Helyx.Core.start_link(name: core, plugins: [OpenAI])
   end
 
   test "status gives the sorted catalog models, and an endpoint with no key is available" do

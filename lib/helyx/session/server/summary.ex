@@ -31,7 +31,7 @@ defmodule Helyx.Session.Server.Summary do
       model: turn.model.model,
       tools: [],
       # Summary is not an assistant message, so omit max_output_tokens.
-      opts: State.init_opts(put_in(state.init.max_output_tokens, nil), nil, nil),
+      opts: State.init_opts(put_in(state.init.max_output_tokens, nil), turn.model, nil, nil),
       session: self()
     }
 

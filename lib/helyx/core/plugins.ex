@@ -66,20 +66,20 @@ defmodule Helyx.Core.Plugins do
   defp not_a_plugin({plugin, []}), do: {:not_a_plugin, plugin}
   defp not_a_plugin(_implemented), do: nil
 
-  @doc "Maps each provider id to its plugin, after one call of `id/0` of each provider."
+  @doc "Maps each provider id to its plugin, after one call of `ids/0` or `id/0` of each provider."
   @spec provider_ids([module()]) :: {:ok, %{String.t() => module()}} | {:error, term()}
   def provider_ids(providers) do
-    Enum.reduce_while(providers, {:ok, %{}}, fn plugin, {:ok, ids} ->
-      case checked_id(plugin) do
-        {:ok, id} when is_map_key(ids, id) ->
-          {:halt, {:error, {:duplicate_provider_id, id, [ids[id], plugin]}}}
+    pairs = for plugin <- providers, id <- checked_ids(plugin), do: {id, plugin}
 
-        {:ok, id} ->
-          {:cont, {:ok, Map.put(ids, id, plugin)}}
+    Enum.reduce_while(pairs, {:ok, %{}}, fn
+      {:error, plugin}, _acc ->
+        {:halt, {:error, {:invalid_provider_id, plugin}}}
 
-        :error ->
-          {:halt, {:error, {:invalid_provider_id, plugin}}}
-      end
+      {id, plugin}, {:ok, ids} when is_map_key(ids, id) ->
+        {:halt, {:error, {:duplicate_provider_id, id, [ids[id], plugin]}}}
+
+      {id, plugin}, {:ok, ids} ->
+        {:cont, {:ok, Map.put(ids, id, plugin)}}
     end)
   end
 
@@ -153,9 +153,13 @@ defmodule Helyx.Core.Plugins do
       )
   end
 
-  defp checked_id(plugin) do
-    id = plugin.id()
-    if is_binary(id), do: {:ok, id}, else: :error
+  # A bad id list maps to `:error`, which `provider_ids/1` refuses with the plugin.
+  defp checked_ids(plugin) do
+    ids = if function_exported?(plugin, :ids, 0), do: plugin.ids(), else: [plugin.id()]
+
+    if is_list(ids) and ids != [] and Enum.all?(ids, &is_binary/1),
+      do: ids,
+      else: [:error]
   end
 
   defp check_mode({interface, [_, _ | _] = plugins}) do

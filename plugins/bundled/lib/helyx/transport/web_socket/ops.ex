@@ -230,7 +230,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, "providers.list", _values) do
     fn ->
-      providers = Enum.map(Helyx.Core.plugins(core, Helyx.Provider), &provider/1)
+      providers = Enum.flat_map(Helyx.Core.plugins(core, Helyx.Provider), &providers/1)
       {:ok, %{"providers" => providers}}
     end
   end
@@ -437,15 +437,24 @@ defmodule Helyx.Transport.WebSocket.Ops do
     }
   end
 
+  # A provider of several ids gives the `status/1` of each.
   # A provider with no `status/0` (a test or product plugin) is an API provider that needs no key.
-  defp provider(module) do
-    status =
-      if function_exported?(module, :status, 0),
-        do: module.status(),
-        else: %{kind: :api, available: true, models: []}
+  defp providers(module) do
+    cond do
+      function_exported?(module, :ids, 0) ->
+        for id <- module.ids(), do: provider(id, module.status(id))
 
+      function_exported?(module, :status, 0) ->
+        [provider(module.id(), module.status())]
+
+      true ->
+        [provider(module.id(), %{kind: :api, available: true, models: []})]
+    end
+  end
+
+  defp provider(id, status) do
     %{
-      "id" => module.id(),
+      "id" => id,
       "kind" => Atom.to_string(status.kind),
       "available" => status.available,
       "models" => status.models
