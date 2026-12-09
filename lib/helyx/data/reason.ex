@@ -79,9 +79,6 @@ defmodule Helyx.Reason do
   defp crash(_reason), do: :error
 
   defp error_message(error) do
-    case Exception.normalize(:error, error, []) do
-      %_{__exception__: true} = exception -> Exception.message(exception)
-      other -> inspect(other, @text_opts)
-    end
+    :error |> Exception.normalize(error, []) |> Exception.message()
   end
 end

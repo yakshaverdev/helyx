@@ -587,7 +587,7 @@ mod tests {
             panic!("the last question sends the answer");
         };
         assert_eq!(
-            answers(&json),
+            answers(&decode(&json.encode()).unwrap()),
             &decode(r#"[{"selected":["Yes"],"other":"also"}]"#).unwrap()
         );
     }
