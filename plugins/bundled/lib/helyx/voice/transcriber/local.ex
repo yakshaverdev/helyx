@@ -25,10 +25,9 @@ defmodule Helyx.Voice.Transcriber.Local do
 
   @behaviour Helyx.Voice.Transcriber
 
-  alias Helyx.Watchdog.Group
+  alias Helyx.Voice.Command
 
   @default_timeout_ms 120_000
-  @output_max_bytes 1024 * 1024
 
   @impl true
   def transcribe(audio, opts) do
@@ -36,9 +35,7 @@ defmodule Helyx.Voice.Transcriber.Local do
 
     with {:ok, model} <-
            Helyx.Voice.ModelCache.find(Keyword.fetch!(opts, :model), opts[:cache] || []) do
-      file = Path.join(System.tmp_dir!(), "helyx-voice-#{random()}.#{opts[:format] || "wav"}")
-
-      try do
+      Command.with_temp([opts[:format] || "wav"], fn [file] ->
         File.write!(file, audio)
 
         argv =
@@ -47,10 +44,13 @@ defmodule Helyx.Voice.Transcriber.Local do
             &(&1 |> String.replace("{model}", model) |> String.replace("{audio}", file))
           )
 
-        run(argv ++ language(opts), Keyword.get(opts, :timeout_ms, @default_timeout_ms))
-      after
-        File.rm(file)
-      end
+        with {:ok, out} <-
+               Command.run(
+                 argv ++ language(opts),
+                 Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+               ),
+             do: {:ok, String.trim(out)}
+      end)
     end
   end
 
@@ -60,57 +60,4 @@ defmodule Helyx.Voice.Transcriber.Local do
       language -> [Keyword.get(opts, :language_flag, "-l"), language]
     end
   end
-
-  defp run(argv, timeout_ms) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-
-    case Helyx.Watchdog.start(argv, System.tmp_dir!(), nil, deadline: deadline, hold: false) do
-      {:error, reason} ->
-        {:error, {:start, reason}}
-
-      {:started, port, pre, handles} ->
-        case read(port, pre, deadline) do
-          {:exit, out, 0} ->
-            release(handles, :deliver)
-            {:ok, String.trim(out)}
-
-          {:exit, out, status} ->
-            release(handles, :deliver)
-            {:error, {:exit_status, status, Helyx.Text.cap(out, 2_000, :tail)}}
-
-          {:stop, reason} ->
-            release(handles, :cancel)
-            Helyx.Watchdog.close(port)
-            {:error, reason}
-        end
-    end
-  end
-
-  # Check the deadline before receiving so queued port messages cannot starve the timeout.
-  defp read(port, out, deadline) do
-    case deadline - System.monotonic_time(:millisecond) do
-      left when left <= 0 ->
-        {:stop, :timeout}
-
-      _left when byte_size(out) > @output_max_bytes ->
-        {:stop, :output_too_large}
-
-      left ->
-        receive do
-          {^port, {:data, data}} -> read(port, out <> data, deadline)
-          {^port, {:exit_status, status}} -> {:exit, out, status}
-        after
-          left -> {:stop, :timeout}
-        end
-    end
-  end
-
-  defp release(handles, mode) do
-    _held =
-      Group.release(handles, mode, System.monotonic_time(:millisecond) + Group.max_cancel_ms())
-
-    :ok
-  end
-
-  defp random, do: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 end
