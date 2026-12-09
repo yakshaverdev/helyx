@@ -16,7 +16,7 @@ mod convert;
 mod types;
 
 pub use blocks::{answer_json, answering, view};
-pub use connection::{Connection, NetListener, PairingStorage};
+pub use connection::{Connection, NetListener, PairingStorage, pairing_name};
 pub use types::{
     Ask, AskAnswer, Block, BlockView, FormAnswerItem, FormOption, FormQuestion, LiveSession,
     Message, NetError, Outcome, Queue, Record, RequestLine, RequestState, Role, Row, SavedSession,

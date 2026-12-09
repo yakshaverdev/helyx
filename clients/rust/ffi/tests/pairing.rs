@@ -4,7 +4,7 @@
 //! Swift").
 
 use helyx_client_core::key::Key;
-use helyx_client_ffi::{Connection, NetError, NetListener, PairingStorage, Snapshot};
+use helyx_client_ffi::{Connection, NetError, NetListener, PairingStorage, Snapshot, pairing_name};
 use helyx_client_net::state::State;
 use helyx_client_net::stub;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -180,4 +180,45 @@ fn a_link_that_does_not_parse_and_a_state_that_is_not_valid_are_refused() {
         .err()
         .unwrap();
     assert_eq!(refused.to_string(), "the state is not valid");
+}
+
+/// The `helyx://pair?link=` URL of an app that carries `link`, with its
+/// colons percent-encoded as a URL builder writes them.
+fn pair_url(link: &str) -> String {
+    format!("helyx://pair?v=1&link={}", link.replace(':', "%3A"))
+}
+
+#[test]
+fn a_pair_url_names_the_client_and_pairs_as_its_link_does() {
+    let (token, name) = ("boot-url", "tablet");
+    let (changes, _snapshots) = channel();
+    let listener = Arc::new(Collect {
+        changes: Mutex::new(changes),
+    });
+    let (saved, at_save) = channel();
+    let storage = Arc::new(Storage {
+        state: Mutex::new(None),
+        saved,
+    });
+    let stub_pin = stub::pin();
+    let (port, stub_thread) = stub::tls_one(move |mut ws| {
+        stub::pairing(&mut ws, token, &stub_pin, name);
+        // The drop of the object after the save ends the connection.
+        while ws.read().is_ok() {}
+    });
+    let link = stub::link_text(port, name, token);
+    assert_eq!(pairing_name(link.clone()).unwrap(), name);
+    assert_eq!(pairing_name(pair_url(&link)).unwrap(), name);
+    let connection = Connection::pair(pair_url(&link), storage, listener).unwrap();
+    at_save.recv_timeout(LOAD_MARGIN).expect("the save");
+    drop(connection);
+    stub_thread.join().unwrap();
+
+    let refused = |text: &str| pairing_name(text.into()).err().unwrap().to_string();
+    assert_eq!(refused("helyx://pair?v=1"), "the URL has no link");
+    assert_eq!(refused("helyx://pair?link=%zz"), "the link is not valid");
+    assert_eq!(
+        refused("helyx://pair?link=helyx-pair%3A1%3A!!!!"),
+        "the link body is not base64url"
+    );
 }

@@ -23,6 +23,14 @@ targets:
     sources:
       - path: Helyx
       - path: Bindings/helyx_client_ffi.swift
+    # The `helyx://pair?link=` URL of a pairing link opens the app
+    # (`Store.openURL`).
+    info:
+      path: Helyx/Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.helyx.app.pair
+            CFBundleURLSchemes: [helyx]
     settings:
       base:
         PRODUCT_NAME: Helyx

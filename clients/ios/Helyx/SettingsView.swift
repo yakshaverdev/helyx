@@ -1,13 +1,15 @@
 import SwiftUI
 
-/// The server of the app: its address, its port, and its token. With no
-/// settings, the app starts here; a wrong address shows the text of the error
-/// that the bindings threw (`docs/features/ios-app.md`, "The settings").
+/// The server of the app: the address, the port, and the token of a local
+/// server, or a pairing link of a remote one. With no settings, the app
+/// starts here; a wrong address or link shows the text of the error that the
+/// bindings threw (`docs/features/ios-app.md`, "The settings").
 struct SettingsView: View {
     @EnvironmentObject private var store: Store
     @State private var address = ""
     @State private var port = ""
     @State private var token = ""
+    @State private var link = ""
     @State private var failure: String?
 
     var body: some View {
@@ -25,7 +27,22 @@ struct SettingsView: View {
             }
             Section {
                 Button("Connect") { connect() }
-                if store.settings != nil {
+            }
+            Section {
+                // A link is a one-time secret, as the token is.
+                SecureField("helyx-pair:1:…", text: $link)
+                    .textContentType(.oneTimeCode)
+                Button("Pair") { pair() }
+                    .disabled(link.isEmpty)
+            } header: {
+                Text("Pair with Link")
+            } footer: {
+                if case let .paired(name) = store.settings {
+                    Text("Paired as \(name).")
+                }
+            }
+            if store.settings != nil {
+                Section {
                     Button("Cancel") { store.cancelSettings() }
                 }
             }
@@ -40,10 +57,23 @@ struct SettingsView: View {
     }
 
     private func fill() {
-        address = store.settings?.address ?? "127.0.0.1"
-        port = store.settings.map { String($0.port) } ?? ""
-        token = store.settings?.token ?? ""
+        if case let .local(address, port, token) = store.settings {
+            self.address = address
+            self.port = String(port)
+            self.token = token
+        } else {
+            address = "127.0.0.1"
+            port = ""
+            token = ""
+        }
+        link = ""
         failure = nil
+    }
+
+    private func pair() {
+        failure = nil
+        store.pair(link)
+        link = ""
     }
 
     private func connect() {

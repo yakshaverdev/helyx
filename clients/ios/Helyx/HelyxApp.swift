@@ -9,6 +9,7 @@ struct HelyxApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(store)
+                .onOpenURL { url in store.openURL(url) }
         }
         .onChange(of: scenePhase) { _, phase in
             store.scenePhase(phase)

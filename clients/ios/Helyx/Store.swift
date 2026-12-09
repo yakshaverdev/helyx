@@ -93,27 +93,43 @@ final class Store: ObservableObject {
 
     private(set) var connection: ConnectionLike?
     private let make: (ServerSettings, NetListener) throws -> ConnectionLike
+    private let pairing: (String, NetListener) throws -> ConnectionLike
     private let save: (ServerSettings) -> Bool
     private let mailbox = SnapshotMailbox()
     /// True after a background, until the next active: one `becameActive` for
     /// one return from the background.
     private var backgrounded = false
 
-    /// `make` and `save` are seams of the tests: the app uses `Connection` and
-    /// the storage of `SettingsStorage`.
+    /// `make`, `pairing`, and `save` are seams of the tests: the app uses
+    /// `Connection`, the Keychain of `KeychainPairing`, and the storage of
+    /// `SettingsStorage`.
     init(
         settings: ServerSettings? = SettingsStorage.load(),
         make: ((ServerSettings, NetListener) throws -> ConnectionLike)? = nil,
+        pairing: ((String, NetListener) throws -> ConnectionLike)? = nil,
         save: ((ServerSettings) -> Bool)? = nil
     ) {
         self.settings = settings
         self.make = make ?? { settings, listener in
-            try Connection(
-                address: settings.address,
-                port: settings.port,
-                token: settings.token,
-                listener: listener
-            )
+            switch settings {
+            case let .local(address, port, token):
+                return try Connection(
+                    address: address,
+                    port: port,
+                    token: token,
+                    listener: listener
+                )
+            case let .paired(name):
+                guard let state = KeychainPairing.state(name) else {
+                    throw NetError.Invalid(
+                        reason: "the pairing \(name) has no saved state; pair again"
+                    )
+                }
+                return try Connection.paired(state: state, listener: listener)
+            }
+        }
+        self.pairing = pairing ?? { link, listener in
+            try Connection.pair(link: link, storage: KeychainPairing(), listener: listener)
         }
         self.save = save ?? SettingsStorage.save
         if let settings {
@@ -127,15 +143,47 @@ final class Store: ObservableObject {
     func use(_ settings: ServerSettings) {
         connection = nil
         let saved = save(settings)
-        self.settings = settings
-        snapshot = nil
-        pending = []
-        notice = nil
-        listShown = true
+        reset(settings)
         settingsShown = !open(settings)
         if !saved, notice == nil {
             notice = "the token was not saved; the next launch asks for it again"
         }
+    }
+
+    /// Pairs with the server of `link`: the text of a pairing link, or a
+    /// `helyx://pair?link=` URL that carries it. The bindings parse it, save
+    /// the state of the pairing in the Keychain at its welcome, and go on as
+    /// a paired client; a link that does not parse keeps the server in use.
+    func pair(_ link: String) {
+        let name: String
+        do {
+            name = try pairingName(link: link)
+        } catch {
+            notice = error.localizedDescription
+            settingsShown = true
+            return
+        }
+        connection = nil
+        let settings = ServerSettings.paired(name: name)
+        let saved = save(settings)
+        reset(settings)
+        do {
+            connection = try pairing(link, Listener(store: self))
+            settingsShown = false
+        } catch {
+            notice = error.localizedDescription
+            settingsShown = true
+        }
+        if !saved, notice == nil {
+            notice = "the server was not saved; the next launch asks for it again"
+        }
+    }
+
+    /// Takes a URL that the system opened the app with: a `helyx://pair` URL
+    /// pairs; any other is not the app's.
+    func openURL(_ url: URL) {
+        guard url.scheme == "helyx", url.host == "pair" else { return }
+        pair(url.absoluteString)
     }
 
     func showSettings() {
@@ -289,6 +337,15 @@ final class Store: ObservableObject {
         default:
             break
         }
+    }
+
+    /// A new server: the state of the old one goes.
+    private func reset(_ settings: ServerSettings) {
+        self.settings = settings
+        snapshot = nil
+        pending = []
+        notice = nil
+        listShown = true
     }
 
     private func open(_ settings: ServerSettings) -> Bool {
