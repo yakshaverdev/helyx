@@ -10,13 +10,50 @@ defmodule Helyx.Provider.Codex.Program do
   @approval_policies ~w(untrusted on-request never)
   @args ~w(app-server)
 
-  # `approvalsReviewer: "user"` routes approvals to Helyx rather than user-configured reviewers.
-  def options(opts) do
+  # {approvalPolicy, sandbox, approvalsReviewer} of each permission mode (t3code `CR:515-587`).
+  @modes %{
+    supervised: {"untrusted", "read-only", "user"},
+    auto_accept_edits: {"on-request", "workspace-write", "user"},
+    auto: {"on-request", "workspace-write", "auto_review"},
+    full_access: {"never", "danger-full-access", "user"}
+  }
+
+  # `approvalsReviewer: "user"` routes approvals to Helyx rather than user-configured reviewers;
+  # `codex_sandbox` and `codex_approval_policy` override the permission mode.
+  def options(opts, tools) do
+    {policy, sandbox, reviewer} =
+      Map.fetch!(@modes, Keyword.get(opts, :permission_mode, :full_access))
+
     with {:ok, options} <- HarnessIO.options(opts),
-         {:ok, sandbox} <- pick(opts, :codex_sandbox, "danger-full-access", @sandboxes),
-         {:ok, policy} <- pick(opts, :codex_approval_policy, "never", @approval_policies) do
-      trust = %{sandbox: sandbox, approvalPolicy: policy, approvalsReviewer: "user"}
-      {:ok, [trust: trust] ++ options}
+         {:ok, sandbox} <- pick(opts, :codex_sandbox, sandbox, @sandboxes),
+         {:ok, policy} <- pick(opts, :codex_approval_policy, policy, @approval_policies) do
+      trust = %{sandbox: sandbox, approvalPolicy: policy, approvalsReviewer: reviewer}
+      plan? = opts[:interaction_mode] == :plan
+      {:ok, [trust: trust, plan?: plan?] ++ mcp(opts, tools, options)}
+    end
+  end
+
+  # The `/mcp` server of the Helyx tools, with its token in the environment of the program.
+  defp mcp(opts, tools, options) do
+    case Helyx.MCPServer.grant(opts[:core], tools) do
+      {:ok, url, token} ->
+        env = Helyx.MCPServer.token_env()
+        key = "mcp_servers." <> Helyx.MCPServer.server()
+
+        args = [
+          "-c",
+          "#{key}.url=#{JSON.encode!(url)}",
+          "-c",
+          "#{key}.bearer_token_env_var=#{env}"
+        ]
+
+        stream = options[:stream]
+
+        [args: args, stream: %{stream | env: stream.env ++ [{env, token}]}] ++
+          Keyword.delete(options, :stream)
+
+      :none ->
+        options
     end
   end
 
@@ -32,13 +69,23 @@ defmodule Helyx.Provider.Codex.Program do
   def resume_events(%State{persist?: false}, _cut), do: []
   def resume_events(state, cut), do: [{:resume_id, stored_id(state.thread), cut}]
 
+  # Plan mode is a `collaborationMode` of `turn/start`, an experimental field.
   def launch(state) do
-    state = HarnessIO.launch(state.exe, @args, state.cwd, state)
+    state = HarnessIO.launch(state.exe, @args ++ state.args, state.cwd, state)
+    params = %{clientInfo: %{name: "helyx", version: "0"}}
+
+    params =
+      if state.plan?, do: Map.put(params, :capabilities, %{experimentalApi: true}), else: params
 
     if state.stream.port,
-      do: rpc(state, "initialize", %{clientInfo: %{name: "helyx", version: "0"}}),
+      do: rpc(state, "initialize", params),
       else: state
   end
+
+  def collaboration(%State{plan?: true} = state),
+    do: %{collaborationMode: %{mode: "plan", settings: %{model: state.model}}}
+
+  def collaboration(_state), do: %{}
 
   def open_thread(%State{resume: nil} = state),
     do: rpc(state, "thread/start", params(state))

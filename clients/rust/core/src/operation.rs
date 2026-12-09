@@ -1,8 +1,8 @@
 //! The operations that a host sends to a session, typed (`docs/features/
 //! wire-protocol.md`, "Operations"): `prompt`, `steer`, `follow_up`, `abort`,
-//! `stop`, `set_model`, `compact`, the answer of an ask, `start`, `resume`,
-//! `sessions.saved`, `providers.list`, `worktrees.list`, `worktrees.remove`,
-//! and `session.organize`. A constructor checks its input, so
+//! `stop`, `set_model`, `set_mode`, `compact`, the answer of an ask, `start`,
+//! `resume`, `sessions.saved`, `providers.list`, `worktrees.list`,
+//! `worktrees.remove`, and `session.organize`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
@@ -67,6 +67,12 @@ enum Request {
         session: String,
         model: String,
     },
+    /// A `set_mode` of a session: an absent mode stays as it is.
+    SetMode {
+        session: String,
+        permission: Option<PermissionMode>,
+        interaction: Option<InteractionMode>,
+    },
     /// A `compact` of a session, with its instructions when it has them.
     Compact {
         session: String,
@@ -110,6 +116,48 @@ enum Request {
     /// The records feed of the user (`docs/features/live-records.md`).
     RecordsSubscribe,
     RecordsUnsubscribe,
+}
+
+/// How a harness asks before it acts (`docs/features/harness-modes.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Asks before each tool that changes anything.
+    Supervised,
+    /// Takes file edits without asking.
+    AutoAcceptEdits,
+    /// Lets the harness decide.
+    Auto,
+    /// Asks nothing: the default of the server.
+    FullAccess,
+}
+
+impl PermissionMode {
+    /// The value of the schema.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermissionMode::Supervised => "supervised",
+            PermissionMode::AutoAcceptEdits => "auto_accept_edits",
+            PermissionMode::Auto => "auto",
+            PermissionMode::FullAccess => "full_access",
+        }
+    }
+}
+
+/// Whether a harness plans, read-only, before it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionMode {
+    Default,
+    Plan,
+}
+
+impl InteractionMode {
+    /// The value of the schema.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InteractionMode::Default => "default",
+            InteractionMode::Plan => "plan",
+        }
+    }
 }
 
 /// The params of a `sessions.saved` page: `cwd` for one folder, `after` the
@@ -274,6 +322,21 @@ impl Operation {
         }))
     }
 
+    /// A `set_mode` of `session`: a harness program of other modes closes
+    /// once it is idle, so the next turn runs with the new modes. A `None`
+    /// keeps that mode.
+    pub fn set_mode(
+        session: &str,
+        permission: Option<PermissionMode>,
+        interaction: Option<InteractionMode>,
+    ) -> Operation {
+        Operation(Request::SetMode {
+            session: session.to_owned(),
+            permission,
+            interaction,
+        })
+    }
+
     /// A `compact` of `session`, with `text` as its instructions. An empty
     /// text sends none, so the default of the server holds.
     pub fn compact(session: &str, text: &str) -> Result<Operation, Invalid> {
@@ -404,6 +467,7 @@ impl Operation {
             Request::Abort { .. } => "abort",
             Request::Stop { .. } => "stop",
             Request::SetModel { .. } => "set_model",
+            Request::SetMode { .. } => "set_mode",
             Request::Compact { .. } => "compact",
             Request::Answer { .. } => "answer",
             Request::Start { .. } => "start",
@@ -427,6 +491,7 @@ impl Operation {
             | Request::Abort { session }
             | Request::Stop { session }
             | Request::SetModel { session, .. }
+            | Request::SetMode { session, .. }
             | Request::Compact { session, .. }
             | Request::Answer { session, .. }
             | Request::Organize { session, .. } => Some(session),
@@ -470,6 +535,21 @@ impl Operation {
                 ("session", session.as_str().into()),
                 ("model", model.as_str().into()),
             ]),
+            Request::SetMode {
+                session,
+                permission,
+                interaction,
+            } => {
+                let mut pairs: Vec<(String, Json)> =
+                    vec![("session".to_owned(), session.as_str().into())];
+                if let Some(mode) = permission {
+                    pairs.push(("permission_mode".to_owned(), mode.as_str().into()));
+                }
+                if let Some(mode) = interaction {
+                    pairs.push(("interaction_mode".to_owned(), mode.as_str().into()));
+                }
+                Json::Object(pairs)
+            }
             Request::Compact { session, text } => {
                 let mut pairs: Vec<(String, Json)> =
                     vec![("session".to_owned(), session.as_str().into())];

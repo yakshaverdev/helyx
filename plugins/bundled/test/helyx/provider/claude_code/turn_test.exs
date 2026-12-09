@@ -66,8 +66,8 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
 
     assert id == stored(bare(id))
     assert "--session-id=#{bare(id)}" in args(bin, 1)
-    assert "--permission-mode" in args(bin, 1)
-    assert "bypassPermissions" in args(bin, 1)
+    assert "--permission-mode=bypassPermissions" in args(bin, 1)
+    refute "--permission-prompt-tool=stdio" in args(bin, 1)
     assert "--model=haiku" in args(bin, 1)
     refute "--tools=" in args(bin, 1)
     refute "--strict-mcp-config" in args(bin, 1)
@@ -86,7 +86,11 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
              },
              %{
                "type" => "control_response",
-               "response" => %{"subtype" => "error", "request_id" => "p1"}
+               "response" => %{
+                 "subtype" => "success",
+                 "request_id" => "p1",
+                 "response" => %{"behavior" => "deny"}
+               }
              },
              %{
                "type" => "control_response",

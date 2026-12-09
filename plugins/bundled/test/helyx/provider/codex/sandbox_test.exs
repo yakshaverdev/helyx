@@ -79,7 +79,7 @@ defmodule Helyx.Provider.Codex.SandboxTest do
     for sandbox <- ~w(read-only workspace-write danger-full-access),
         policy <- ~w(untrusted on-request never) do
       opts = [codex_sandbox: sandbox, codex_approval_policy: policy]
-      assert {:ok, options} = Codex.Program.options(opts)
+      assert {:ok, options} = Codex.Program.options(opts, [])
 
       assert options[:trust] == %{
                sandbox: sandbox,

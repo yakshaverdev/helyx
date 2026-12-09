@@ -4,7 +4,7 @@ defmodule Helyx.Hub.Api do
   alias Helyx.Hub.Access
   alias Helyx.Hub.{Params, Subscriptions}
 
-  @ops ~w(subscribe history prompt steer follow_up abort set_model compact answer stop)
+  @ops ~w(subscribe history prompt steer follow_up abort set_model set_mode compact answer stop)
 
   def start_session(arg, user_id, opts) do
     auth = %{user: user_id, token: nil}

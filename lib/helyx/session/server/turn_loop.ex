@@ -265,13 +265,14 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def settle(state), do: state
 
-  defp close_switched(
-         %State{model: model, phase: %Idle{provider: %{pid: pid, model: other} = provider}} =
-           state
-       )
-       when other != model do
-    ask(state, pid, :close, :close)
-    %{state | phase: %Waiting{wait: %Wait{}, provider: Flow.dying(provider)}}
+  # A provider started with another model or other modes closes, so the next turn starts one anew.
+  defp close_switched(%State{phase: %Idle{provider: %{pid: pid} = provider}} = state) do
+    if provider.model != state.model or provider.modes != State.modes(state) do
+      ask(state, pid, :close, :close)
+      %{state | phase: %Waiting{wait: %Wait{}, provider: Flow.dying(provider)}}
+    else
+      state
+    end
   end
 
   defp close_switched(state), do: state
@@ -335,7 +336,14 @@ defmodule Helyx.Session.Server.Connect do
     }
 
     start = Hands.start_provider(state.hands, turn.provider, ProviderProcess.run(args))
-    provider = %Connecting{start: start, model: turn.model, turn: turn.id, resumed: resumed}
+
+    provider = %Connecting{
+      start: start,
+      model: turn.model,
+      turn: turn.id,
+      resumed: resumed,
+      modes: State.modes(state)
+    }
 
     %{state | phase: %{phase | provider: provider}}
   end

@@ -11,9 +11,9 @@ use helyx_client_core::frame::{Provider, Reply, StartedWorktree, Worktree};
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
-    FormAnswer, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
-    MAX_TEXT_BYTES, NewWorktree, Operation, Organize, Saved, approval_answer, deadline,
-    form_answer,
+    FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT,
+    MAX_MODEL_BYTES, MAX_TEXT_BYTES, NewWorktree, Operation, Organize, PermissionMode, Saved,
+    approval_answer, deadline, form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -70,6 +70,21 @@ fn each_operation_gives_the_params_of_the_schema() {
             Operation::set_model("s1", "fake/echo").unwrap(),
             "set_model",
             r#"{"session":"s1","model":"fake/echo"}"#,
+        ),
+        (
+            Operation::set_mode(
+                "s1",
+                Some(PermissionMode::AutoAcceptEdits),
+                Some(InteractionMode::Plan),
+            ),
+            "set_mode",
+            r#"{"session":"s1","permission_mode":"auto_accept_edits","interaction_mode":"plan"}"#,
+        ),
+        (
+            // An absent mode stays as it is on the server.
+            Operation::set_mode("s1", None, Some(InteractionMode::Default)),
+            "set_mode",
+            r#"{"session":"s1","interaction_mode":"default"}"#,
         ),
         (
             Operation::compact("s1", "trim").unwrap(),
@@ -194,6 +209,7 @@ fn each_operation_gives_the_params_of_the_schema() {
         Operation::abort("s1"),
         Operation::stop("s1"),
         Operation::set_model("s1", "fake/echo").unwrap(),
+        Operation::set_mode("s1", Some(PermissionMode::Supervised), None),
         Operation::compact("s1", "").unwrap(),
         Operation::session_organize("s1", Organize::Archive),
     ] {

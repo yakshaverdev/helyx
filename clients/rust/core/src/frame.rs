@@ -140,6 +140,7 @@ pub const OPS: &[&str] = &[
     "follow_up",
     "abort",
     "set_model",
+    "set_mode",
     "compact",
     "stop",
     "answer",

@@ -40,6 +40,17 @@ defmodule Helyx.Session do
   @spec max_text_bytes() :: pos_integer()
   defdelegate max_text_bytes, to: Input
 
+  @typedoc """
+  How a harness provider asks before it acts (`docs/features/harness-modes.md`):
+  `:supervised` asks before each tool that changes anything, `:auto_accept_edits`
+  takes file edits without asking, `:auto` lets the harness decide, and
+  `:full_access` asks nothing (the default).
+  """
+  @type permission_mode :: :supervised | :auto_accept_edits | :auto | :full_access
+
+  @typedoc "`:plan` makes a harness plan, read-only, before it acts; `:default` does not."
+  @type interaction_mode :: :default | :plan
+
   @typedoc "An error that stops a model ref from resolving to a provider plugin."
   @type model_error ::
           {:invalid_model_ref, String.t()}
@@ -52,14 +63,16 @@ defmodule Helyx.Session do
   tools, all if nil; `:parent` links a child to a tool call
   (docs/features/agent-tool.md); `:model_context` names a ModelContext plugin,
   the first if nil; `:provider_opts` goes to each `init/3`; `:max_output_tokens`
-  limits each assistant message. With `:sessions_dir` the session is persisted
+  limits each assistant message. `:permission_mode` and `:interaction_mode`
+  (`t:permission_mode/0`, `t:interaction_mode/0`) go to each `init/3` too, and
+  `set_mode/2` changes them. With `:sessions_dir` the session is persisted
   to `Helyx.Store` (docs/features/server-management.md).
 
   `:sessions_dir` is absent (in-memory only) or the folder of the Core. Errors:
   `{:error, :invalid_cwd}`, `{:error, :invalid_parent}`,
   `{:error, :invalid_tools}`, `{:error, :invalid_model_context}`,
   `{:error, :invalid_provider_opts}`, `{:error, :invalid_max_output_tokens}`,
-  the model errors of `t:model_error/0`,
+  `{:error, :invalid_mode}`, the model errors of `t:model_error/0`,
   `{:error, {:invalid_option, :sessions_dir}}`, `{:error, :editing}`,
   `{:error, :open_timeout}`, `{:error, {:create_failed, reason}}`, and
   `{:error, :too_many_sessions}`.
@@ -70,6 +83,7 @@ defmodule Helyx.Session do
     with {:ok, dir} <- Input.sessions_dir(core, opts),
          {:ok, cwd} <- Input.cwd_option(opts),
          {:ok, provider_opts} <- Input.provider_opts(opts),
+         {:ok, modes} <- Input.modes(opts),
          {:ok, parent, only, model_context, limit} <- Input.start_options(core, opts),
          id = if(parent, do: Id.child(parent.session_id, parent.call_id), else: Id.new()),
          {:ok, tools, sources} <- Input.tools(core, only),
@@ -85,7 +99,7 @@ defmodule Helyx.Session do
         deadline_ms: State.deadline_ms(core)
       }
 
-      init = %{provider_opts: provider_opts, max_output_tokens: limit}
+      init = Map.merge(modes, %{provider_opts: provider_opts, max_output_tokens: limit})
 
       Server.create(
         %{state | init: init, plugins: %{state.plugins | model_context: model_context}},
@@ -98,8 +112,9 @@ defmodule Helyx.Session do
   @doc """
   Resumes from `:sessions_dir` the session `Helyx.Store.pick/3` picks:
   the newest of the working directory, or with `:id` that session. `:cwd`,
-  the tool checks, the model ref, `:provider_opts`, and the cap are as in
-  `start/2`. `:sessions_dir` is the folder of the Core.
+  the tool checks, the model ref, `:provider_opts`, the modes, and the cap are
+  as in `start/2`; like `:provider_opts`, the modes are not stored, so a resume
+  gives its own, and an attach keeps those of the running session. `:sessions_dir` is the folder of the Core.
   The result tells whether a process ran already (`:attached`) or this call
   started it (`:started`); other `:provider_opts` to a running session give
   `{:error, :provider_opts_differ}` (docs/features/server-management.md).
@@ -113,6 +128,7 @@ defmodule Helyx.Session do
     with {:ok, dir} <- Input.sessions_dir(core, opts),
          {:ok, cwd} <- if(header?, do: {:ok, nil}, else: Input.cwd_option(opts)),
          {:ok, provider_opts} <- Input.provider_opts(opts),
+         {:ok, modes} <- Input.modes(opts),
          {:ok, tools, sources} <- Input.tools(core, nil),
          concurrent = Helyx.Tool.concurrent(tools),
          store = if(dir, do: Helyx.Core.store(core)),
@@ -126,7 +142,11 @@ defmodule Helyx.Session do
         deadline_ms: State.deadline_ms(core)
       }
 
-      state = %{state | init: %{state.init | provider_opts: provider_opts}}
+      state = %{
+        state
+        | init: Map.merge(state.init, Map.put(modes, :provider_opts, provider_opts))
+      }
+
       Server.start(state, {tools, concurrent, sources}, &Server.Open.load(&1, store))
     end
   end
@@ -348,6 +368,30 @@ defmodule Helyx.Session do
   rescue
     # The plugin table is gone with its Core, and so is the session.
     ArgumentError -> {:error, :session_not_found}
+  end
+
+  @doc """
+  Sets the `:permission_mode` and the `:interaction_mode` of the session; an
+  absent key keeps its mode. A harness provider that runs with other modes
+  closes once it is idle, so a running turn keeps its modes and the next turn
+  starts the program again with the new ones (`docs/features/harness-modes.md`).
+  Errors: `{:error, :invalid_mode}` and `{:error, :session_not_found}`.
+  """
+  @spec set_mode(t(), keyword()) :: :ok | {:error, :invalid_mode | :session_not_found}
+  def set_mode(%__MODULE__{} = session, opts) when is_list(opts) do
+    with {:ok, modes} <- mode_changes(opts), do: call(session, {:set_mode, modes})
+  end
+
+  defp mode_changes(opts) do
+    keys = [:permission_mode, :interaction_mode]
+    base = %{permission_mode: :full_access, interaction_mode: :default}
+
+    with true <- Keyword.keyword?(opts) and Enum.all?(Keyword.keys(opts), &(&1 in keys)),
+         {:ok, _modes} <- Input.modes(opts, base) do
+      {:ok, Map.new(opts)}
+    else
+      _invalid -> {:error, :invalid_mode}
+    end
   end
 
   @doc """

@@ -66,7 +66,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `sessions.live` | `{}` | `{sessions: [live_session]}`, at most 64 | |
 | `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog | `bad_params` |
 | `sessions.saved` | `{cwd?, after?, limit?}`: `cwd` is a folder, or absent for every folder; `after` is the `next` of the page before; `limit` from 1 to 256, default 50 | `{items: [saved_session], next}`, newest first; `next` is null on the last page | `bad_params` |
-| `start` | `{cwd, model?, worktree?}`; no `model` takes the default of the server. `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
+| `start` | `{cwd, model?, worktree?, permission_mode?, interaction_mode?}`; no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
 | `worktrees.list` | `{cwd}` | `{worktrees: [worktree]}`: the worktrees of the repository of `cwd`, the main checkout first; `ahead` and `behind` count against the upstream, null with none | `failed`, with the reason as `text` |
 | `worktrees.remove` | `{path, force?}`: a worktree under the worktree root of the server | `{}`; the branch stays | `dirty_worktree` for a changed or untracked file with no `force`; `failed`, with the reason as `text` |
@@ -76,6 +76,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `prompt`, `steer`, `follow_up` | `{session, text, origin?, actor?}`; `origin` is `{kind: "product", id}`; `actor` is `{id, name}`, each 1 to 256 bytes of UTF-8, the person of a product who sent the text, kept on the user message as metadata | `{}` | `session_not_found`, `text_too_large`, `invalid_utf8`, `invalid_origin`, `queue_full`, and for `prompt` also `turn_running`, and under a Hub `forbidden` |
 | `abort` | `{session}` | `{}`; a failed cleanup still gives `{}`, and the `notice` event "abort cleanup failed" tells the clients. The events that the session sent before the abort still come to each subscription, then `turn_end` with `aborted`; no event of the turn follows it. The `{}` and these events have no order (O6) | `session_not_found`, and under a Hub `forbidden` |
 | `set_model` | `{session, model}` | `{}`; the next turn uses it, a running turn keeps its model | `session_not_found`, `invalid_model_ref`, `unknown_provider`, and under a Hub `forbidden` |
+| `set_mode` | `{session, permission_mode?, interaction_mode?}`; an absent mode stays as it is | `{}`; a harness program of other modes closes once it is idle, so a running turn keeps its modes and the next turn starts with the new ones (`docs/features/harness-modes.md`) | `session_not_found`, and under a Hub `forbidden` |
 | `compact` | `{session, text?}`: the instructions, default `""` | `{}`; a provider that keeps no history gives a `notice` event | `session_not_found`, `text_too_large`, `invalid_utf8`, `turn_running`, and under a Hub `forbidden` |
 | `answer` | `{session, ask_id, answer, actor?}`: `ask_id` is the id of an `ask` event; `actor` is as in `prompt`, and `ask_end` carries it; `answer` is a JSON object of at most 16,384 bytes; a frame over the decode bounds ("Bounds") closes with `4400` before the op is known | `{}`; the first answer to an open ask goes to its call, and every client gets `ask_end`; an id that is not open gets `not_waiting` | `session_not_found`, `invalid_answer`, `not_waiting`, and under a Hub `forbidden` |
 | `stop` | `{session}` | `{}` after the session ended: a running turn aborts first, as at `abort`, then the session stops and every subscription of it gets `session_end` with `stopped`. A stopped session frees its place in the live-session cap and can be resumed from `Helyx.Store`. The answer is `{}` also when a handle of the session was not released: the wire does not carry the stop report of `Helyx.Sessions.stop/1` (#752) | `session_not_found`, and under a Hub `forbidden` |
@@ -212,7 +213,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
 
 op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" | "subscribe"
    | "unsubscribe" | "history" | "prompt" | "steer" | "follow_up"
-   | "abort" | "set_model" | "compact" | "stop" | "answer"
+   | "abort" | "set_model" | "set_mode" | "compact" | "stop" | "answer"
    | "pair.create" | "pair.revoke" | "pair.list"
    | "hub.me" | "hub.records.get" | "hub.records.update" | "hub.records.delete"
    | "hub.records.search" | "hub.projects.list" | "hub.projects.create"
@@ -229,7 +230,9 @@ params.providers.list  = {}
 params.sessions.saved  = {cwd?: string, after?: string, limit?: int}
 params.start           = {cwd: string, model?: string,
                           worktree?: {branch: string, base?: string,
-                                      start_from_origin?: bool}}
+                                      start_from_origin?: bool},
+                          permission_mode?: permission_mode,
+                          interaction_mode?: interaction_mode}
 params.resume          = {id: string} | {cwd: string}
 params.subscribe       = {session: string, tail?: int,
                           after?: {instance_id: string, seq: int}, answers?: bool}
@@ -242,6 +245,10 @@ params.steer           = params.prompt
 params.follow_up       = params.prompt
 params.abort           = {session: string}
 params.set_model       = {session: string, model: string}
+params.set_mode        = {session: string, permission_mode?: permission_mode,
+                          interaction_mode?: interaction_mode}
+permission_mode        = "supervised" | "auto_accept_edits" | "auto" | "full_access"
+interaction_mode       = "default" | "plan"
 params.compact         = {session: string, text?: string}
 params.stop            = {session: string}
 params.answer          = {session: string, ask_id: string, answer: object, actor?: actor}
@@ -287,7 +294,8 @@ result.resume         = {session: string}
 result.subscribe      = {sub: string, replay: [event]} | {sub: string, snapshot: snapshot}
 result.history        = {messages: [message], older: int, next: string | null}
 result.unsubscribe, result.prompt, result.steer, result.follow_up,
-result.abort, result.set_model, result.compact, result.stop, result.answer = {}
+result.abort, result.set_model, result.set_mode, result.compact, result.stop,
+result.answer = {}
 result.pair.create         = {link: string, expires_ms: int}
 result.pair.revoke         = {}
 result.pair.list           = {peers: [peer]}
@@ -473,7 +481,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, #979, `docs/features/worktree-sessions.md`, `docs/features/hub.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, the operations `worktrees.list` and `worktrees.remove` with the shape `worktree`, and the error code `dirty_worktree`. It also adds the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, and derived `inbox` and `unread`), the operation `session.organize`, and the optional `actor` of `prompt`, `steer`, `follow_up`, and `answer` (kept on the user message and on `ask_end`). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
+23. **Protocol 16** (#981, #979, #980, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; and `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`. A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
 
 ## Bounds
 

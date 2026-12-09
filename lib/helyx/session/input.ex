@@ -44,6 +44,26 @@ defmodule Helyx.Session.Input do
       else: {:error, :invalid_provider_opts}
   end
 
+  @permission_modes [:supervised, :auto_accept_edits, :auto, :full_access]
+  @interaction_modes [:default, :plan]
+
+  @doc false
+  def permission_modes, do: @permission_modes
+
+  @doc false
+  def interaction_modes, do: @interaction_modes
+
+  # Absent keys keep `base`, so a start gives the defaults and `set_mode` keeps the current modes.
+  @spec modes(keyword(), map()) :: {:ok, map()} | {:error, :invalid_mode}
+  def modes(opts, base \\ %{permission_mode: :full_access, interaction_mode: :default}) do
+    permission = Keyword.get(opts, :permission_mode, base.permission_mode)
+    interaction = Keyword.get(opts, :interaction_mode, base.interaction_mode)
+
+    if permission in @permission_modes and interaction in @interaction_modes,
+      do: {:ok, %{permission_mode: permission, interaction_mode: interaction}},
+      else: {:error, :invalid_mode}
+  end
+
   @spec start_options(Helyx.Core.name(), keyword()) ::
           {:ok, map() | nil, [String.t()] | nil, module() | nil, pos_integer() | nil}
           | {:error,

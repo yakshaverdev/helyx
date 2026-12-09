@@ -9,6 +9,11 @@ defmodule Helyx.Provider.ClaudeCode do
   settings, and compaction. A turn is one user line with a `uuid`, and a steer
   is one more user line.
 
+  The session's permission and interaction modes pick `--permission-mode`;
+  every mode but full access answers `can_use_tool` requests as approvals,
+  and a running transport gives the program the `/mcp` server of the Helyx
+  tools (`docs/features/harness-modes.md`).
+
   The protocol facts are in `docs/research/claude-code-stream-json.md`.
   """
 
@@ -16,7 +21,7 @@ defmodule Helyx.Provider.ClaudeCode do
 
   @steer_wait_ms 5_000
 
-  alias Helyx.{HarnessIO, Message, ModelInfo, ProviderError}
+  alias Helyx.{HarnessIO, MCPServer, Message, ModelInfo, ProviderError}
   alias Helyx.Provider.ClaudeCode.{Meter, Program, Replay, State, Turn}
 
   import Turn, only: [started?: 1]
@@ -35,15 +40,16 @@ defmodule Helyx.Provider.ClaudeCode do
   def status, do: HarnessIO.status("claude", "anthropic")
 
   @impl true
-  def init(model, _tools, opts) do
+  def init(model, tools, opts) do
     with {:ok, info} <- ModelInfo.lookup(id(), "anthropic", model),
-         {:ok, options, resume} <- Program.resume(opts),
+         {:ok, options, resume} <- Program.resume(opts, tools),
          {:ok, exe} <- HarnessIO.find("claude") do
       state = %State{
         exe: exe,
         model: model,
         cwd: Keyword.fetch!(opts, :cwd),
         resume: resume,
+        permission: Program.permission(opts),
         meter: Meter.start(resume && opts[:resume_usage], info.context_window)
       }
 
@@ -81,6 +87,7 @@ defmodule Helyx.Provider.ClaudeCode do
     do: {:ok, [{:reply, from, :rejected}], state}
 
   def request({:interrupt, id}, from, %State{turn: %Turn{id: id} = turn} = state) do
+    state = settle(state)
     {actions, state} = interrupt(%{state | turn: Turn.interrupt(turn, from)})
     {:ok, actions, state}
   end
@@ -98,11 +105,33 @@ defmodule Helyx.Provider.ClaudeCode do
   def request(:close, from, %State{stream: %{port: nil}} = state),
     do: {:ok, [{:reply, from, :ok}], state}
 
-  def request(:close, from, state), do: {:ok, [], HarnessIO.close(state, from)}
+  def request(:close, from, state), do: {:ok, [], HarnessIO.close(settle(state), from)}
+
+  def request({:approval, _turn_id, approval_id, decision}, from, state) do
+    state =
+      case Map.pop(state.approvals, approval_id) do
+        {nil, _approvals} ->
+          state
+
+        {request, approvals} ->
+          answer(%{state | approvals: approvals}, approval_id, request, decision)
+      end
+
+    {:ok, [{:reply, from, :ok}], state}
+  end
+
+  def request({:tool_result, _turn_id, call_id, result}, from, state),
+    do: {:ok, [{:reply, from, :ok}], %{state | mcp: MCPServer.result(state.mcp, call_id, result)}}
 
   @impl true
   def info({:timeout, ref, :steer_wait}, %State{turn: %Turn{phase: {:steer_wait, ref}}} = state),
     do: {:stop, :steer_not_started, state}
+
+  def info({:mcp_call, _caller, _ref, _name, _arguments} = call, %State{turn: turn} = state) do
+    turn_id = if started?(turn), do: turn.id
+    {actions, mcp} = MCPServer.request(state.mcp, turn_id, call)
+    {:ok, actions, %{state | mcp: mcp}}
+  end
 
   def info(message, state) do
     case HarnessIO.port_message(message, state, &translate/2) do
@@ -263,6 +292,33 @@ defmodule Helyx.Provider.ClaudeCode do
     end
   end
 
+  # A permission request of the turn's own call is an approval of the session.
+  defp translate(
+         %{
+           "type" => "control_request",
+           "request_id" => id,
+           "request" => %{"subtype" => "can_use_tool", "tool_use_id" => call} = request
+         },
+         %State{turn: turn} = state
+       )
+       when is_binary(id) and is_binary(call) and started?(turn) do
+    approvals = Map.put(state.approvals, id, request)
+    {[{:event, turn.id, {:approval, id, call}}], %{state | approvals: approvals}}
+  end
+
+  defp translate(
+         %{
+           "type" => "control_request",
+           "request_id" => id,
+           "request" => %{"subtype" => "can_use_tool"}
+         },
+         state
+       )
+       when is_binary(id) do
+    deny(state, id, "no turn of Helyx is running")
+    {[], state}
+  end
+
   # Refuse any unexpected control_request explicitly so `claude` does not hang waiting.
   defp translate(%{"type" => "control_request", "request_id" => id}, state)
        when is_binary(id) do
@@ -362,6 +418,44 @@ defmodule Helyx.Provider.ClaudeCode do
 
   defp turn_result(_result, state),
     do: {[], HarnessIO.update(state, terminal: {:error, :no_queued_turn_count})}
+
+  # Settle each open permission request before an interrupt or a close, so `claude` waits on none.
+  defp settle(state) do
+    for {id, _request} <- state.approvals, do: deny(state, id, "the turn was interrupted")
+    %{state | approvals: %{}}
+  end
+
+  defp answer(state, id, request, :allow) do
+    response = %{behavior: "allow", updatedInput: request["input"] || %{}}
+
+    # An approved plan leaves plan mode for the mode of the session.
+    response =
+      if request["tool_name"] == "ExitPlanMode" do
+        mode = Program.exit_plan_mode(state.permission)
+
+        Map.put(response, :updatedPermissions, [
+          %{type: "setMode", mode: mode, destination: "session"}
+        ])
+      else
+        response
+      end
+
+    permission_response(state, id, response)
+  end
+
+  defp answer(state, id, _request, {:deny, reason}) do
+    deny(state, id, reason)
+    state
+  end
+
+  defp deny(state, id, reason),
+    do: permission_response(state, id, %{behavior: "deny", message: reason})
+
+  defp permission_response(state, id, response) do
+    body = %{subtype: "success", request_id: id, response: response}
+    HarnessIO.write(state, Replay.line(%{type: "control_response", response: body}))
+    state
+  end
 
   defp lost?(result, state) do
     state.resume != nil and not state.init? and

@@ -54,7 +54,7 @@ User stories:
    | `resume` `{id}` | the owner; any other user gets `not_found`, the answer of `resume` for a session that does not exist. A session that runs is attached, as today, also at the cap of decision 14 |
    | `resume` `{cwd}` | the `check`, in the caller, makes it the `resume` of the newest session of the folder that the user owns: one Hub call reads the record of the user with that `cwd` and the newest `active_at`; for the default owner, one call of `Helyx.Sessions.list_saved/2` for the folder with the limit 256 goes first, and the Hub call writes the row of each saved session that has none, so every session of the folder has a record and the newest `active_at` wins. None gives `not_found`. Newest is the order of `sessions.saved` under a Hub, not the `started_at` order of Core's `Helyx.Store.pick/3` |
    | `subscribe`, `history` | a user who may read; any other gets `session_not_found` |
-   | `prompt`, `steer`, `follow_up`, `abort`, `set_model`, `compact`, `answer`, `stop` | the owner; a reader gets `forbidden`, any other user `session_not_found` |
+   | `prompt`, `steer`, `follow_up`, `abort`, `set_model`, `set_mode`, `compact`, `answer`, `stop` | the owner; a reader gets `forbidden`, any other user `session_not_found` |
    | `unsubscribe` | no check |
 
    The check before `subscribe` guards the event stream with the same rule as the record (ADR 0010 §3). The error codes that the session operations gain under a Hub, for the op table of `wire-protocol.md`:
@@ -63,7 +63,7 @@ User stories:
    |---|---|
    | `start` | `too_many_records` (`too_many_sessions` is there already and also answers the cap of decision 14) |
    | `resume` | none: the cap of decision 14 answers `too_many_sessions`, a refusal `not_found` |
-   | `prompt`, `steer`, `follow_up`, `abort`, `set_model`, `compact`, `answer`, `stop` | `forbidden` |
+   | `prompt`, `steer`, `follow_up`, `abort`, `set_model`, `set_mode`, `compact`, `answer`, `stop` | `forbidden` |
    | `sessions.live`, `providers.list`, `worktrees.list`, `worktrees.remove`, `sessions.saved`, `subscribe`, `history`, `unsubscribe` | none |
 
    Every operation can also answer `busy` when the mailbox of Hub is at its admission bound (decision 5); `busy` is in the list of every operation already.

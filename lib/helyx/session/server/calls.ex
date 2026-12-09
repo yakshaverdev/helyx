@@ -61,6 +61,9 @@ defmodule Helyx.Session.Server.Calls do
     end
   end
 
+  def handle({:set_mode, modes}, _from, %State{} = state),
+    do: {:reply, :ok, TurnLoop.settle(%{state | init: Map.merge(state.init, modes)})}
+
   def handle({:announce, _groups} = request, from, %State{} = state),
     do: source_call(request, from, state)
 

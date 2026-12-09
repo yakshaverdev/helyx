@@ -26,6 +26,10 @@ defmodule Helyx.Transport.WebSocket do
   the authority decides, after reading the body within 1,048,576 bytes; with
   no authority, or one without the callback, every path under `/hooks` answers
   404.
+  The loopback listener also serves `/mcp` (`Helyx.MCPServer`,
+  `docs/features/harness-modes.md`): the Helyx tools of each harness provider
+  process, for the per-process bearer token that the provider gives its
+  program; the public listener answers 404 there.
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the 64 connections of the server HTTP 503.
@@ -52,7 +56,7 @@ defmodule Helyx.Transport.WebSocket do
   @behaviour Plug
 
   @protocol 17
-  @schema_sha256 "3fd84bc96c74bd2a131998de2e07d83825b1aa190cc15ff078421d9c59cac083"
+  @schema_sha256 "6bf693204de9556a3f15cbb9ee4f823639571c43a5384be43f63d75764d67d73"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_webhooks 16
@@ -174,6 +178,12 @@ defmodule Helyx.Transport.WebSocket do
           )
         end
 
+        # The first transport of a Core holds the grants; each one serves `/mcp`.
+        case Supervisor.start_child(sup, {Helyx.MCPServer, {config.core, mcp_url(ip, bandit)}}) do
+          {:ok, _mcp} -> :ok
+          {:error, {:already_started, _mcp}} -> :ok
+        end
+
         Supervisor.start_child(
           sup,
           Supervisor.child_spec({Helyx.Transport.WebSocket.Drain, {bandit, gate}}, id: :drain)
@@ -185,6 +195,20 @@ defmodule Helyx.Transport.WebSocket do
         Supervisor.stop(sup)
         error
     end
+  end
+
+  defp mcp_url(ip, bandit) do
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+
+    host =
+      case ip do
+        {0, 0, 0, 0} -> "127.0.0.1"
+        {0, 0, 0, 0, 0, 0, 0, 0} -> "[::1]"
+        {_, _, _, _} -> to_string(:inet.ntoa(ip))
+        _ipv6 -> "[#{:inet.ntoa(ip)}]"
+      end
+
+    "http://#{host}:#{port}/mcp"
   end
 
   defp start_pairing(_sup, _config, nil, _tls, _hub), do: {:ok, nil}
@@ -371,15 +395,18 @@ defmodule Helyx.Transport.WebSocket do
   @impl Plug
   def init(config), do: config
 
-  # Public listener never serves webhooks.
+  # Public listener never serves webhooks or `/mcp`.
   @impl Plug
   def call(conn, %{listener: :public} = config) do
-    if webhook_path?(conn) do
+    if webhook_path?(conn) or conn.path_info == ["mcp"] do
       conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
     else
       websocket(conn, config)
     end
   end
+
+  def call(%Plug.Conn{path_info: ["mcp"]} = conn, config),
+    do: Helyx.MCPServer.call(conn, config.core)
 
   def call(conn, config) do
     if webhook_path?(conn) do
