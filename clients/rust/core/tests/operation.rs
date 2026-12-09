@@ -11,15 +11,16 @@ use helyx_client_core::frame::{Provider, Reply};
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
-    FormAnswer, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
-    MAX_TEXT_BYTES, Operation, Saved, approval_answer, deadline, form_answer,
+    FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT,
+    MAX_MODEL_BYTES, MAX_TEXT_BYTES, Operation, PermissionMode, Saved, approval_answer, deadline,
+    form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":16}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":17}"#;
 
 /// The frames that the client sends among `outputs`, decoded.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -69,6 +70,21 @@ fn each_operation_gives_the_params_of_the_schema() {
             Operation::set_model("s1", "fake/echo").unwrap(),
             "set_model",
             r#"{"session":"s1","model":"fake/echo"}"#,
+        ),
+        (
+            Operation::set_mode(
+                "s1",
+                Some(PermissionMode::AutoAcceptEdits),
+                Some(InteractionMode::Plan),
+            ),
+            "set_mode",
+            r#"{"session":"s1","permission_mode":"auto_accept_edits","interaction_mode":"plan"}"#,
+        ),
+        (
+            // An absent mode stays as it is on the server.
+            Operation::set_mode("s1", None, Some(InteractionMode::Default)),
+            "set_mode",
+            r#"{"session":"s1","interaction_mode":"default"}"#,
         ),
         (
             Operation::compact("s1", "trim").unwrap(),
@@ -130,6 +146,7 @@ fn each_operation_gives_the_params_of_the_schema() {
         Operation::abort("s1"),
         Operation::stop("s1"),
         Operation::set_model("s1", "fake/echo").unwrap(),
+        Operation::set_mode("s1", Some(PermissionMode::Supervised), None),
         Operation::compact("s1", "").unwrap(),
     ] {
         assert_eq!(operation.session(), Some("s1"), "{}", operation.name());

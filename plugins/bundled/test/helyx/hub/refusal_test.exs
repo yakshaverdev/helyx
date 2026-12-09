@@ -29,7 +29,7 @@ defmodule Helyx.Hub.RefusalTest do
                 hub.projects.create hub.tokens.list
                 pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)
-  @session_ops ~w(subscribe history prompt steer follow_up abort set_model compact answer stop
+  @session_ops ~w(subscribe history prompt steer follow_up abort set_model set_mode compact answer stop
                   hub.records.get hub.records.update hub.records.delete
                   hub.schedules.create hub.schedules.list
                   hub.subscriptions.create hub.subscriptions.list)
@@ -155,6 +155,8 @@ defmodule Helyx.Hub.RefusalTest do
         {"set_model", %{"model" => "fake/echo"}},
         {"set_model", %{"model" => "not a model ref"}},
         {"set_model", %{}},
+        {"set_mode", %{"permission_mode" => "auto"}},
+        {"set_mode", %{"interaction_mode" => "spec"}},
         {"compact", %{}},
         {"compact", %{"text" => over}},
         {"answer", %{"ask_id" => "a", "answer" => %{}}},

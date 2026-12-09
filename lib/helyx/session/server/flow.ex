@@ -4,7 +4,7 @@ defmodule Helyx.Session.Server.Flow do
   defmodule Connecting do
     @moduledoc false
     @enforce_keys [:start, :model, :turn]
-    defstruct [:pid, :start, :model, :turn, :resumed]
+    defstruct [:pid, :start, :model, :turn, :resumed, :modes]
 
     @type t :: %__MODULE__{}
   end
@@ -12,14 +12,14 @@ defmodule Helyx.Session.Server.Flow do
   defmodule Up do
     @moduledoc false
     @enforce_keys [:pid, :start, :model, :turn]
-    defstruct [:pid, :start, :model, :turn, :resumed]
+    defstruct [:pid, :start, :model, :turn, :resumed, :modes]
 
     @type t :: %__MODULE__{}
   end
 
   defmodule Dying do
     @moduledoc false
-    defstruct [:pid, :start, :model, :turn, :resumed]
+    defstruct [:pid, :start, :model, :turn, :resumed, :modes]
 
     @type t :: %__MODULE__{}
   end
@@ -89,7 +89,8 @@ defmodule Helyx.Session.Server.Flow do
       start: provider.start,
       model: provider.model,
       turn: provider.turn,
-      resumed: provider.resumed
+      resumed: provider.resumed,
+      modes: provider.modes
     })
   end
 end

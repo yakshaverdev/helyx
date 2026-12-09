@@ -6,12 +6,59 @@ defmodule Helyx.Provider.ClaudeCode.Program do
   alias Helyx.Provider.ClaudeCode.State
 
   @flags ~w(--output-format stream-json --verbose --include-partial-messages --input-format
-            stream-json --permission-mode bypassPermissions)
+            stream-json)
 
-  def resume(opts) do
-    with {:ok, options} <- HarnessIO.options(opts),
-         do: {:ok, options, HarnessIO.resumable(opts[:resume_id], @flags)}
+  @modes %{
+    supervised: "manual",
+    auto_accept_edits: "acceptEdits",
+    auto: "auto",
+    full_access: "bypassPermissions"
+  }
+
+  # The modes and the `/mcp` grant are not in the stored id, so a change of either resumes.
+  def resume(opts, tools) do
+    with {:ok, options} <- HarnessIO.options(opts) do
+      {flags, options} = launch(opts, tools, options)
+      {:ok, [flags: flags] ++ options, HarnessIO.resumable(opts[:resume_id], @flags)}
+    end
   end
+
+  def permission(opts), do: Keyword.get(opts, :permission_mode, :full_access)
+
+  defp launch(opts, tools, options) do
+    flags = mode_flags(permission(opts), opts[:interaction_mode])
+
+    case Helyx.MCPServer.grant(opts[:core], tools) do
+      {:ok, url, token} ->
+        env = Helyx.MCPServer.token_env()
+        header = %{"Authorization" => "Bearer ${#{env}}"}
+        server = %{type: "http", url: url, headers: header}
+        config = JSON.encode!(%{mcpServers: %{Helyx.MCPServer.server() => server}})
+        stream = options[:stream]
+        stream = %{stream | env: stream.env ++ [{env, token}]}
+        {flags ++ ["--mcp-config=" <> config], Keyword.put(options, :stream, stream)}
+
+      :none ->
+        {flags, options}
+    end
+  end
+
+  # Every mode but full access asks Helyx through `can_use_tool`; a plan of full access may
+  # leave plan mode for `bypassPermissions` (`exit_plan_mode/1`).
+  def mode_flags(permission, interaction) do
+    mode = if interaction == :plan, do: "plan", else: Map.fetch!(@modes, permission)
+    ask = if mode == "bypassPermissions", do: [], else: ["--permission-prompt-tool=stdio"]
+
+    skip =
+      if mode == "plan" and permission == :full_access,
+        do: ["--allow-dangerously-skip-permissions"],
+        else: []
+
+    ["--permission-mode=" <> mode | ask] ++ skip
+  end
+
+  # The mode that an approved `ExitPlanMode` sets for the rest of the program.
+  def exit_plan_mode(permission), do: Map.fetch!(@modes, permission)
 
   def stored_id(id), do: HarnessIO.session_id(id, @flags)
 
@@ -31,6 +78,8 @@ defmodule Helyx.Provider.ClaudeCode.Program do
       model: state.model,
       cwd: state.cwd,
       persist?: state.persist?,
+      flags: state.flags,
+      permission: state.permission,
       stream: %Stream{handles: state.stream.handles, env: state.stream.env}
     ]
 
@@ -42,7 +91,7 @@ defmodule Helyx.Provider.ClaudeCode.Program do
     id = state.resume || uuid()
     session = if state.resume, do: "--resume=" <> id, else: "--session-id=" <> id
     persist = if state.persist?, do: [], else: ["--no-session-persistence"]
-    flags = @flags ++ persist ++ ["--model=" <> state.model, session]
+    flags = @flags ++ state.flags ++ persist ++ ["--model=" <> state.model, session]
     HarnessIO.launch(state.exe, flags, state.cwd, %{state | session_id: id})
   end
 

@@ -30,10 +30,23 @@ defmodule Helyx.Provider.Codex.Approvals do
     {[], state}
   end
 
+  # A request settled before an interrupt or a close takes no later answer.
   def answer(state, approval_id, decision) do
-    {rpc_id, approvals} = Map.pop!(state.approvals, approval_id)
-    send_line(state, %{id: rpc_id, result: %{decision: decision(decision)}})
-    %{state | approvals: approvals}
+    case Map.pop(state.approvals, approval_id) do
+      {nil, _approvals} ->
+        state
+
+      {rpc_id, approvals} ->
+        send_line(state, %{id: rpc_id, result: %{decision: decision(decision)}})
+        %{state | approvals: approvals}
+    end
+  end
+
+  def settle(state) do
+    for {_id, rpc_id} <- state.approvals,
+        do: send_line(state, %{id: rpc_id, result: %{decision: "cancel"}})
+
+    %{state | approvals: %{}}
   end
 
   defp decision(:allow), do: "accept"

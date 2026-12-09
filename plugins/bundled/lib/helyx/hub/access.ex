@@ -11,7 +11,7 @@ defmodule Helyx.Hub.Access do
 
   @read_ops ~w(subscribe history)
   @text_ops ~w(prompt steer follow_up)
-  @write_ops ~w(abort set_model compact answer stop)
+  @write_ops ~w(abort set_model set_mode compact answer stop)
   @param_ops Params.ops()
   @bad_params {:error, "bad_params", "a param is missing, of the wrong type, or unknown"}
 

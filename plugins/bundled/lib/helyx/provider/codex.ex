@@ -8,12 +8,18 @@ defmodule Helyx.Provider.Codex do
   One program serves the session's provider process, running Codex's own
   native tools, settings, and compaction.
 
+  The session's permission mode picks the `approvalPolicy`, `sandbox`, and
+  `approvalsReviewer` of every `thread/start` and `thread/resume`, plan mode
+  sends `collaborationMode` on each `turn/start`, and a running transport
+  gives the program the `/mcp` server of the Helyx tools
+  (`docs/features/harness-modes.md`).
+
   The protocol facts are in `docs/research/codex-app-server.md`.
   """
 
   @behaviour Helyx.Provider
 
-  alias Helyx.{HarnessIO, ModelInfo}
+  alias Helyx.{HarnessIO, MCPServer, ModelInfo}
   alias Helyx.Provider.Codex.{Approvals, Check, Items, Program, State, Turn}
 
   import Helyx.Provider.Codex.Wire
@@ -28,9 +34,9 @@ defmodule Helyx.Provider.Codex do
   def status, do: HarnessIO.status("codex", "openai")
 
   @impl true
-  def init(model, _tools, opts) do
+  def init(model, tools, opts) do
     with {:ok, info} <- ModelInfo.lookup(id(), "openai", model),
-         {:ok, options} <- Program.options(opts),
+         {:ok, options} <- Program.options(opts, tools),
          {:ok, exe} <- HarnessIO.find("codex") do
       state = %State{
         exe: exe,
@@ -84,7 +90,7 @@ defmodule Helyx.Provider.Codex do
 
   def request({:interrupt, id}, from, state) do
     if State.turn_id(state) == id,
-      do: interrupt(state, from),
+      do: interrupt(Approvals.settle(state), from),
       else: actions(reply(state, from, :ok))
   end
 
@@ -121,9 +127,18 @@ defmodule Helyx.Provider.Codex do
   def request({:approval, _turn_id, approval_id, decision}, from, state),
     do: actions(reply(Approvals.answer(state, approval_id, decision), from, :ok))
 
-  def request(:close, from, state), do: actions(HarnessIO.close(state, from))
+  def request(:close, from, state), do: actions(HarnessIO.close(Approvals.settle(state), from))
+
+  def request({:tool_result, _turn_id, call_id, result}, from, state),
+    do: actions(reply(%{state | mcp: MCPServer.result(state.mcp, call_id, result)}, from, :ok))
 
   @impl true
+  def info({:mcp_call, _caller, _ref, _name, _arguments} = call, state) do
+    turn_id = if State.program(state), do: State.turn_id(state)
+    {events, mcp} = MCPServer.request(state.mcp, turn_id, call)
+    {:ok, events, %{state | mcp: mcp}}
+  end
+
   def info(message, state) do
     case HarnessIO.port_message(message, state, &translate/2) do
       {:lines, _, %State{stream: %{terminal: {:error, reason}}} = state} -> stop(reason, state)

@@ -32,7 +32,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
            run: true
          ],
          "start" => [
-           params: %{"cwd" => {:required, :string}, "model" => {:optional, :string}},
+           params: %{
+             "cwd" => {:required, :string},
+             "model" => {:optional, :string},
+             "permission_mode" => {:optional, :permission_mode},
+             "interaction_mode" => {:optional, :interaction_mode}
+           },
            deadline: :infinity,
            result: true,
            release: true
@@ -64,6 +69,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
          "set_model" => [
            params: %{"session" => {:required, :session}, "model" => {:required, :string}}
          ],
+         "set_mode" => [
+           params: %{
+             "session" => {:required, :session},
+             "permission_mode" => {:optional, :permission_mode},
+             "interaction_mode" => {:optional, :interaction_mode}
+           }
+         ],
          "compact" => [],
          "stop" => [params: %{"session" => {:required, :session}}],
          "answer" => [],
@@ -86,15 +98,22 @@ defmodule Helyx.Transport.WebSocket.Ops do
     "cwd" => :cwd,
     "id" => :id,
     "instance_id" => :instance_id,
+    "interaction_mode" => :interaction_mode,
     "limit" => :limit,
     "model" => :model,
     "origin" => :origin,
+    "permission_mode" => :permission_mode,
     "session" => :session,
     "tail" => :tail,
     "text" => :text
   }
 
   @core_codes Enum.map(@core_errors, &Atom.to_string/1)
+
+  @modes %{
+    permission_mode: Map.new(Helyx.Session.Input.permission_modes(), &{Atom.to_string(&1), &1}),
+    interaction_mode: Map.new(Helyx.Session.Input.interaction_modes(), &{Atom.to_string(&1), &1})
+  }
 
   @spec deadline(String.t()) :: pos_integer() | :infinity
   def deadline(op), do: Keyword.get(facts(op), :deadline, Bounds.deadline(op))
@@ -251,6 +270,11 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp call(_core, "set_model", values),
     do: fn -> Session.set_model(values["session"], values["model"]) end
 
+  defp call(_core, "set_mode", values) do
+    {session, modes} = Map.pop(values, "session")
+    fn -> Session.set_mode(session, keyword(modes)) end
+  end
+
   defp call(_core, "stop", values),
     do: fn -> stopped(Helyx.Sessions.stop(values["session"])) end
 
@@ -308,6 +332,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp cast(core, :session, id) when is_binary(id),
     do: {:ok, %Session{id: id, core: core}}
+
+  defp cast(_core, kind, mode) when is_map_key(@modes, kind) do
+    case Map.fetch(@modes[kind], mode) do
+      {:ok, mode} -> {:ok, mode}
+      :error -> :bad_params
+    end
+  end
 
   defp cast(_core, :origin, nil), do: {:ok, nil}
 

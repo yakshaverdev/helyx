@@ -29,7 +29,12 @@ defmodule Helyx.Session.Server.State do
     plugins: %{model_context: nil, compaction: nil, memory: nil},
     registry: %Helyx.Session.ToolRegistry{},
     sources: %{},
-    init: %{provider_opts: [], max_output_tokens: nil},
+    init: %{
+      provider_opts: [],
+      max_output_tokens: nil,
+      permission_mode: :full_access,
+      interaction_mode: :default
+    },
     transcript: [],
     subscribers: %{},
     ring: %Helyx.Session.Ring{},
@@ -74,7 +79,12 @@ defmodule Helyx.Session.Server.State do
           sync: pid() | {:replay, [Helyx.Message.t()]} | nil,
           registry: Helyx.Session.ToolRegistry.t(),
           sources: %{pid() => module()},
-          init: %{provider_opts: keyword(), max_output_tokens: pos_integer() | nil},
+          init: %{
+            provider_opts: keyword(),
+            max_output_tokens: pos_integer() | nil,
+            permission_mode: Helyx.Session.permission_mode(),
+            interaction_mode: Helyx.Session.interaction_mode()
+          },
           transcript: [Helyx.Message.t()],
           subscribers: %{pid() => {reference(), reference(), non_neg_integer(), boolean()}},
           ring: Helyx.Session.Ring.t(),
@@ -115,11 +125,13 @@ defmodule Helyx.Session.Server.State do
     }
   end
 
+  def modes(state), do: Map.take(state.init, [:permission_mode, :interaction_mode])
+
   # Core options come first so user provider_opts cannot shadow them.
   def init_opts(state, resume_id, resume_usage) do
     %{provider_opts: provider_opts, max_output_tokens: limit} = state.init
 
     [resume_id: resume_id, resume_usage: resume_usage, max_output_tokens: limit] ++
-      base_opts(state) ++ provider_opts
+      Map.to_list(modes(state)) ++ base_opts(state) ++ provider_opts
   end
 end
