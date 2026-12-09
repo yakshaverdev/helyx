@@ -1,11 +1,5 @@
 defmodule Helyx.Session.Server.Records do
   @moduledoc false
-  # The records of a session: the only writer of `transcript`, `save`, `model`,
-  # `provider`, `resume_ids`, `summary`, and `compacted` in
-  # `Helyx.Session.Server.State`. Each operation changes the open assistant
-  # message, the transcript, and the session file, and emits its events
-  # together. The rule: no message goes between a call and its result
-  # (docs/features/session-lifecycle.md).
 
   require Logger
 
@@ -21,10 +15,6 @@ defmodule Helyx.Session.Server.Records do
     |> emit(:message_end, %{message: user})
   end
 
-  # Adds one stream event to the open assistant message and emits its
-  # message_update; the first event opens the message. An event over the
-  # bound of `Turn.add_block/3` adds nothing: `{:error, reason, state}`, with
-  # the message open.
   def delta(state, {:tool_call, call, bytes}), do: add(state, {:tool_call, call}, bytes)
   def delta(state, {_kind, text} = event), do: add(state, event, byte_size(text))
 
@@ -42,17 +32,11 @@ defmodule Helyx.Session.Server.Records do
     end
   end
 
-  # Closes the open assistant message at its `message_end`
-  # (`close_assistant/3`).
   def end_assistant(state, stop_reason, usage) do
     state = close_assistant(state, stop_reason, usage)
     %{state | phase: %{state.phase | turn: Turn.close_partial(state.phase.turn)}}
   end
 
-  # The first result of a call in the open message closes the message
-  # (docs/features/session-lifecycle.md, "Message close"). A result goes to
-  # the first open call with its id, so the transcript, the file, and the
-  # replay agree; one for no open call is dropped.
   def tool_result(state, call_id, result) do
     state = close_if(state, &match?(%Message.ToolCall{id: ^call_id}, &1))
 
@@ -62,8 +46,6 @@ defmodule Helyx.Session.Server.Records do
     end
   end
 
-  # The provider took a steer. The open assistant message closes first, as at
-  # a `message_end`, and each call still open gets its `aborted` result.
   def take_steer(%State{phase: %{turn: %Turn{partial: nil}}} = state, user),
     do: state |> abort_open_calls() |> append_user(user)
 
@@ -72,14 +54,8 @@ defmodule Helyx.Session.Server.Records do
     take_steer(end_assistant(state, stop, nil), user)
   end
 
-  # The close at the end of a turn, at `outcome`: `{:done, stop_reason,
-  # usage}`, `:aborted`, or `{:error, text}`. Each open call gets its
-  # `aborted` result afterwards. An open message with no block gets its
-  # message_end and is not stored.
   def finish(state, outcome), do: state |> close_last(outcome) |> abort_open_calls()
 
-  # A compaction turn has no message of its own: after its compaction, or
-  # after the session's notice that the provider has nothing to compact.
   defp close_last(
          %State{phase: %{turn: %Turn{compact: compact, partial: nil}}} = state,
          {:done, _, _}
@@ -98,8 +74,7 @@ defmodule Helyx.Session.Server.Records do
       %State{phase: %{turn: %Turn{partial: nil}}} = state ->
         state
 
-      # Opened by an event over the bound, with no block: it ends for the
-      # clients and is not stored.
+      # Opened by an over-bound event with no blocks: emit message_end but do not persist.
       %State{phase: %{turn: %Turn{partial: []} = turn}} = state ->
         message = Turn.assistant_message(turn, stop_reason: stop)
         emit(state, :message_end, %{message: message, error: reason})
@@ -109,25 +84,18 @@ defmodule Helyx.Session.Server.Records do
     end
   end
 
-  # A model switch records in the store and emits `model_change`. It has no turn.
   def set_model(%State{} = state, %ModelRef{} = ref, provider) do
     model = ModelRef.to_string(ref)
     state = persist(state, &Store.append_model_change(&1, model))
     emit(%{state | model: ref, provider: provider}, nil, :model_change, %{model: model})
   end
 
-  # A change of the activated tool names, with the turn of the call that
-  # activated, or nil for the cap after a put (docs/features/mcp-client.md).
   def tools_change(%State{} = state, turn_id, activated) do
     state = persist(state, &Store.append_tools_change(&1, activated))
     emit(state, turn_id, :tools_change, %{activated: activated})
   end
 
-  # A resume id of the provider process, with the number of assistant
-  # messages now. The provider id is the prefix of the process's model ref,
-  # so the session runs no plugin code for it. Only the first resume id
-  # after the start of the process can say that it lost the id of its start,
-  # so this clears it.
+  # Only the first resume_id after provider start can report lost=true; clear resumed after.
   def resume_id(
         %State{phase: %{provider: %{model: model, resumed: resumed}} = phase} = state,
         turn_id,
@@ -151,10 +119,6 @@ defmodule Helyx.Session.Server.Records do
     emit(state, turn_id, :resume_id, data)
   end
 
-  # A compaction of the provider's own history. One in a compaction turn is
-  # the one it asked for (`manual`) and marks the turn as compacted; any
-  # other is `auto`. The label of the provider's resume id gets the
-  # assistant count of this compaction (`Transcript.resumable/3`).
   def compaction(%State{phase: %{turn: %Turn{compact: compact} = turn}} = state, before, after_) do
     trigger = if compact, do: :manual, else: :auto
     provider = turn.model.provider
@@ -166,9 +130,6 @@ defmodule Helyx.Session.Server.Records do
     emit(state, :compaction, %{trigger: trigger, tokens_before: before, tokens_after: after_})
   end
 
-  # A Helyx summary (docs/features/summary-compaction.md): the record in the
-  # store, the stored summary, and `:compaction`. A failed write leaves it in
-  # memory only. One in a compaction turn marks the turn as compacted.
   def summary(%State{phase: %{turn: %Turn{compact: compact}}} = state, summary) do
     state = persist_compaction(state, &Store.append_summary(&1, summary, &2), nil)
     state = if compact, do: put_in(state.phase.turn.compact, :reported), else: state
@@ -177,26 +138,15 @@ defmodule Helyx.Session.Server.Records do
     emit(%{state | summary: summary}, :compaction, data)
   end
 
-  # The system prompt of the provider call that the session sends now: an
-  # entry when it is not the last one that the store holds
-  # (docs/features/turn-record.md).
   def system_prompt(state, system),
     do: persist(state, &Store.append_system_prompt(&1, system))
 
-  # The record on disk of a compaction or a summary with the id of the last
-  # message, and the anchor of the estimate (`Helyx.Session.Totals.of/2`).
-  # With no message there is no anchor: the compaction changes no estimate.
   defp persist_compaction(state, append, tokens_after) do
     last_id = with %Message{id: id} <- List.last(state.transcript), do: id
     state = persist(state, &append.(&1, last_id))
     %{state | compacted: last_id && {last_id, tokens_after}}
   end
 
-  # An answer of a hook (docs/features/hooks.md): a `hook` entry of the file,
-  # whatever the turn, and a notice for a failed `after_tool` hook of the
-  # current turn, and for a failed `before_settle` hook of the current chain,
-  # with no turn id: its turn ended. `Helyx.Session.HookEntry` owns the shape
-  # of the entry, so it goes through the plain append of the file.
   def hook(state, turn_id, record) do
     entry = HookEntry.entry(turn_id, record)
     state = persist(state, &Store.append_hook(&1, entry))
@@ -222,7 +172,6 @@ defmodule Helyx.Session.Server.Records do
     end
   end
 
-  # The message gets its id here, so its message_start carries it.
   defp start_assistant_message(%State{phase: %{turn: %Turn{partial: nil} = turn} = phase} = state) do
     state = %{state | phase: %{phase | turn: %{turn | partial: [], message_id: Id.new()}}}
     emit(state, :message_start, %{message: Turn.assistant_message(state.phase.turn, [])})
@@ -230,8 +179,6 @@ defmodule Helyx.Session.Server.Records do
 
   defp start_assistant_message(state), do: state
 
-  # The calls still open get their aborted results before the message joins,
-  # and a later result is dropped.
   defp close_assistant(state, stop_reason, usage, data \\ %{}) do
     state = state |> abort_open_calls() |> start_assistant_message()
     assistant = Turn.assistant_message(state.phase.turn, stop_reason: stop_reason, usage: usage)
@@ -245,10 +192,6 @@ defmodule Helyx.Session.Server.Records do
 
   defp close_if(state, _block?), do: state
 
-  # No block or ask of the call comes after its result: the UI blocks leave
-  # the turn (`UIBlocks.call_end/2`), the records of its Tasks end with their
-  # asks (`Asks.result_joined/2`), and its owner can go
-  # (`Approvals.drop/2`).
   defp record_result(call, result, state, blocks \\ []) do
     message = %{Message.tool_result(call, result) | id: Id.new(), ui_blocks: blocks}
 
@@ -260,8 +203,6 @@ defmodule Helyx.Session.Server.Records do
     |> emit(:tool_execution_end, %{message: message})
   end
 
-  # Each open call gets an `aborted` error result, so the next provider call
-  # sees a complete pair.
   defp abort_open_calls(%State{} = state) do
     Enum.reduce(
       Transcript.open_calls(state.transcript),
@@ -270,7 +211,6 @@ defmodule Helyx.Session.Server.Records do
     )
   end
 
-  # A streamed partial message comes here only when it closes.
   defp append_message(%State{} = state, %Message{} = message) do
     state = persist(state, &Store.append_message(&1, message))
     %{state | transcript: state.transcript ++ [message]}
@@ -291,10 +231,7 @@ defmodule Helyx.Session.Server.Records do
 
   defp persist(state, _append), do: state
 
-  # Persistence goes off for the rest of the session after a disk failure.
-  # One notice tells the clients, the snapshot says `persisting: false`, and
-  # the log has the detail.
-
+  # Disable persistence for the rest of the session after a store write failure.
   defp stop_saving(%State{save: {:saving, _file}} = state, cause, detail) do
     Logger.warning("#{cause}, persistence off: #{detail}")
     text = cause <> "; the rest of this session is not saved"
@@ -302,10 +239,6 @@ defmodule Helyx.Session.Server.Records do
     emit(state, turn_id(state.phase), :notice, %{text: text})
   end
 
-  # The messages that joined the transcript in the turn, each with whether
-  # the file holds it, for the sync of the Memory plugin. A session that
-  # never had a file holds none; one that stopped saving holds those before
-  # `unsaved_from`.
   def turn_entries(%State{phase: %{turn: %Turn{start: start}}} = state) do
     unsaved =
       case state.save do

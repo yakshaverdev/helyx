@@ -40,8 +40,6 @@ defmodule Helyx.Provider.Loop do
   @callback stream(model :: String.t(), context :: Helyx.Context.t(), opts :: keyword()) ::
               {:ok, Enumerable.t()} | {:error, term()}
 
-  # The phases and the fields: docs/features/one-provider-path.md,
-  # "`Helyx.Provider.Loop`".
   @enforce_keys [:provider, :model, :opts]
   defstruct [
     :provider,
@@ -88,8 +86,7 @@ defmodule Helyx.Provider.Loop do
   @doc "The `request/3` callback of `Helyx.Provider`."
   @spec request(Helyx.Provider.request(), Helyx.Provider.from(), %__MODULE__{}) ::
           {:ok, [Helyx.Provider.action()], %__MODULE__{}}
-  # A turn starts in `:idle`, or replaces a turn that the session ended
-  # while it waited for a context (e.g. `:context_timeout`).
+  # Accepts a new turn from :context if the session timed out waiting for context.
   def request({:turn, turn_id, context}, from, %{phase: :idle} = state),
     do: {:ok, [{:reply, from, :ok}], model_call(%{state | steers: []}, context, turn_id)}
 
@@ -102,16 +99,13 @@ defmodule Helyx.Provider.Loop do
       else: {:ok, [{:reply, from, :rejected}], state}
   end
 
-  # The `:ok` goes out only after the model Task is dead (L3).
+  # Reply :ok only after the model Task has exited.
   def request({:interrupt, turn_id}, from, state) do
     if live?(state.phase, turn_id),
       do: {:ok, [{:reply, from, :ok}], stop(state)},
       else: {:ok, [{:reply, from, :ok}], state}
   end
 
-  # The session sends one result for each request. The `aborted` results
-  # that it sends at an interrupt end the calls too; the events after them
-  # are of a turn that the session ended, and it drops them.
   def request(
         {:tool_result, turn_id, id, result},
         from,
@@ -128,8 +122,7 @@ defmodule Helyx.Provider.Loop do
 
   def request({:context, turn_id, result}, from, %{phase: {:context, turn_id}} = state) do
     case result do
-      # A steer held while the context was built goes out first, and the
-      # model gets a context with it (C2).
+      # Flush queued steers before sending the model a context.
       {:ok, _context} when state.steers != [] ->
         request_context([{:reply, from, :ok}], turn_id, state)
 
@@ -141,21 +134,16 @@ defmodule Helyx.Provider.Loop do
     end
   end
 
-  # The context of a model provider is the session's transcript: it keeps
-  # no history to compact.
   def request({:compact, _turn_id, _instructions}, from, state),
     do: {:ok, [{:reply, from, :unsupported}], state}
 
-  # An answer that is still in flight when the session ends the turn: the
-  # `aborted` results of an interrupt, and the context answer.
+  # In-flight answers arriving after the turn ended.
   def request({:tool_result, _turn_id, _id, _result}, from, %{phase: :idle} = state),
     do: {:ok, [{:reply, from, :ok}], state}
 
   def request({:context, _turn_id, _result}, from, %{phase: :idle} = state),
     do: {:ok, [{:reply, from, :ok}], state}
 
-  # A close, an idle close, and an approval that a model provider never
-  # asks for.
   def request({:approval, _turn_id, _approval_id, _answer}, from, state),
     do: {:ok, [{:reply, from, :ok}], state}
 
@@ -177,21 +165,17 @@ defmodule Helyx.Provider.Loop do
     terminal(result, state)
   end
 
-  # A signal that ends the Task with `:normal` passes the catch of `run/5`
-  # and the link.
+  # Catches :normal exit signals that bypass run/5's catch and link.
   def info(
         {:DOWN, ref, :process, _, reason},
         %{phase: {:calling, _, %Task{ref: ref}, _, _}} = state
       ),
       do: terminal({:failed, reason}, state)
 
-  # A message of an old model Task, or any other message.
   def info(_message, state), do: {:ok, [], state}
 
   defp event({:tool_call, %Message.ToolCall{} = call}, state), do: call(call, state)
 
-  # Core checks the payload. A `{:tool_call, term}` that is not a
-  # `%Message.ToolCall{}` is a contract break, as the moduledoc says.
   defp event(
          {tag, _} = event,
          %{phase: {:calling, turn, task, _, calls}} = state
@@ -201,9 +185,7 @@ defmodule Helyx.Provider.Loop do
 
   defp event(event, _state), do: bad(event)
 
-  # A call id names its result, so a call id that repeats in one message
-  # breaks the contract, whether the session answered the first call or not.
-  # The reason names the call with `%{}`, as the errors of Core do.
+  # Duplicate call ids break result matching; redact arguments in exit reason.
   defp call(call, %{phase: {:calling, turn, task, _, calls}} = state) do
     if Enum.any?(calls, fn {%{id: id}, _} -> id == call.id end),
       do: bad({:tool_call, %{call | arguments: %{}}})
@@ -214,7 +196,7 @@ defmodule Helyx.Provider.Loop do
 
   defp bad(event), do: exit({:shutdown, {:bad_stream_event, event}})
 
-  # A usage that is not valid goes to Core in the done, which Core rejects.
+  # Pass invalid usage through so Core rejects the done event.
   defp terminal({:done, %{stop_reason: _, usage: usage} = fields} = done, state) do
     if usage == nil or Helyx.Usage.valid?(usage),
       do: called(fields, state),
@@ -224,7 +206,6 @@ defmodule Helyx.Provider.Loop do
   defp terminal({:failed, reason}, state), do: terminal({:error, {:task_exit, reason}}, state)
   defp terminal(:stream_ended, state), do: terminal({:error, :stream_ended}, state)
   defp terminal({:error, _} = error, state), do: finish(error, %{state | lost?: true})
-  # A malformed done, which Core rejects.
   defp terminal({:done, _} = done, state), do: finish(done, state)
 
   defp called(
@@ -236,8 +217,7 @@ defmodule Helyx.Provider.Loop do
     message_end = {:event, turn, {:message_end, stop, usage}}
     state = %{state | usage: nil, lost?: state.lost? and usage == nil}
 
-    # A call sets `content?`. No call of a reply cut at the token limit
-    # runs (#494).
+    # Never execute tool calls from a reply truncated at max_tokens.
     cond do
       calls == [] and state.steers == [] ->
         finish(done, state)
@@ -265,7 +245,6 @@ defmodule Helyx.Provider.Loop do
   defp finish(terminal, %{phase: {:calling, turn, _, _, _}} = state),
     do: {:ok, [{:event, turn, terminal}], end_turn(state)}
 
-  # Every call of the message goes to the session at once, in call order.
   defp dispatch(actions, turn, calls, state) do
     requests =
       for {call, _} <- calls,
@@ -274,8 +253,6 @@ defmodule Helyx.Provider.Loop do
     send_ready(actions ++ requests, turn, calls, state)
   end
 
-  # The results that every call before them has, in call order. With no
-  # call left, the held steers and the context request (C2).
   defp send_ready(actions, turn, calls, state) do
     {done, open} = Enum.split_while(calls, fn {_, result} -> result != nil end)
 
@@ -296,10 +273,7 @@ defmodule Helyx.Provider.Loop do
 
   defp end_turn(state), do: %{state | phase: :idle, steers: []}
 
-  # The turn ends while its model Task may run (an interrupt, a new turn):
-  # `Task.shutdown/2` unlinks, kills, waits for the `:DOWN`, and flushes the
-  # reply. Events that the Task sent before stay in the mailbox; `info/2`
-  # drops them by the pid. The killed call reports no usage: the flag.
+  # Task.shutdown/2 kills and flushes :DOWN; stale events are dropped by pid in info/2.
   defp stop(%{phase: {:calling, _, task, _, _}} = state) do
     Task.shutdown(task, :brutal_kill)
     %{state | phase: :idle, steers: [], lost?: true}
@@ -307,8 +281,7 @@ defmodule Helyx.Provider.Loop do
 
   defp stop(state), do: end_turn(state)
 
-  # `Task.async/1` links and monitors the model Task. The provider process
-  # never ends with `:normal`, so the link ends the Task with it (L1, L2).
+  # Linked via Task.async so provider process exits take down the model Task.
   defp model_call(state, context, turn) do
     %{provider: provider, model: model} = state
     opts = [turn_id: turn] ++ state.opts
@@ -317,8 +290,7 @@ defmodule Helyx.Provider.Loop do
     %{state | phase: {:calling, turn, task, false, []}}
   end
 
-  # A raise, a throw, or an exit of the model call is its result, so the
-  # provider process stays for the next turn (L2).
+  # Catch failures as results so the provider process survives for the next turn.
   defp run(provider, model, context, opts, parent) do
     case provider.stream(model, context, opts) do
       {:ok, stream} -> consume(stream, parent)
@@ -335,9 +307,7 @@ defmodule Helyx.Provider.Loop do
       {:failed, {Exception.normalize(:error, error, __STACKTRACE__), __STACKTRACE__}}
   end
 
-  # Each event goes to the provider process with the mailbox check of a
-  # session send, so a stream faster than that process stops at the bound,
-  # and an interrupt waits behind at most that many messages.
+  # Bound mailbox growth so interrupts do not wait behind unbounded stream deltas.
   defp consume(stream, parent) do
     Enum.reduce_while(stream, :stream_ended, fn
       {tag, _} = terminal, _acc when tag in [:done, :error] ->

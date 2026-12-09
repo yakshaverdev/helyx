@@ -1,7 +1,5 @@
 defmodule Helyx.Session.Server do
   @moduledoc false
-  # The session process: the GenServer callbacks. The turn lifecycle is in
-  # `Helyx.Session.Server.TurnLoop`; the client API is in `Helyx.Session`.
 
   alias Helyx.Session.{ApprovalChains, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Calls, Events, Feed, Flow, IdleStop, Open, Records}
@@ -24,22 +22,18 @@ defmodule Helyx.Session.Server do
   @impl true
   def handle_continue(continue, state), do: Open.handle_continue(continue, state) |> synced()
 
-  # The calls of the client API, with their deadline (`Calls`).
   @impl true
   def handle_call(request, from, state), do: Calls.handle(request, from, state) |> synced()
 
   @impl true
   def handle_info(message, state), do: info(message, state) |> synced()
 
-  # The status can change with no event, as at the end of a wait, so the feed
-  # compares at the end of each callback too. A stop sends nothing: the
-  # watcher has its `:DOWN` (docs/features/session-feed.md).
+  # Sync feed after every callback since status can change without an event; stops rely on :DOWN.
   defp synced({:noreply, state}), do: {:noreply, Feed.sync(state)}
   defp synced({:reply, reply, state}), do: {:reply, reply, Feed.sync(state)}
   defp synced(stop) when elem(stop, 0) == :stop, do: stop
 
-  # The summary call's messages come before every other clause, because its
-  # turn is no longer the current one (`Summary.handle/2`).
+  # Summary call clauses come first because its turn id is no longer the active turn.
   defp info(
          {:provider_ready, pid} = message,
          %State{summary_call: %Summary{pid: pid}} = state
@@ -65,17 +59,12 @@ defmodule Helyx.Session.Server do
        ),
        do: {:noreply, Summary.handle(message, state)}
 
-  # A turn that the provider started by itself (#240) comes before the
-  # events of the current turn.
   defp info({:stream_event, _turn_id, :turn_start} = message, state),
     do: {:noreply, TurnLoop.handle(message, state)}
 
   defp info({:stream_event, turn_id, event}, %State{phase: %{turn: %Turn{id: turn_id}}} = state),
     do: {:noreply, event(state, event)}
 
-  # A Helyx tool request (`ToolRuns`). The call and its result join the
-  # transcript from the provider's own events, not from here. A request of a
-  # turn that is not current gets `aborted`.
   defp info(
          {:tool_request, _pid, turn_id, call, bytes, rejection},
          %State{phase: %{turn: %Turn{id: turn_id}}} = state
@@ -89,8 +78,6 @@ defmodule Helyx.Session.Server do
   defp info({:tool_request, pid, turn_id, call, _bytes, _rejection}, state),
     do: {:noreply, ToolRuns.late(state, pid, turn_id, call.id)}
 
-  # An approval request for a call of the provider's own tools
-  # (`Approvals`). One of a turn that is not current is denied.
   defp info(
          {:approval, _pid, turn_id, approval_id, call_id},
          %State{phase: %{turn: %Turn{id: turn_id}}} = state
@@ -104,8 +91,6 @@ defmodule Helyx.Session.Server do
   defp info({:approval, pid, turn_id, approval_id, _call_id}, state),
     do: {:noreply, Approvals.late(state, pid, turn_id, approval_id)}
 
-  # The decision of a running approval chain; one of a turn that ended is
-  # dropped, because the turn's end denied its request.
   defp info(
          {:approval_result, turn_id, call_id, decision},
          %State{phase: %{turn: %Turn{id: turn_id, approval_chains: chains}}} = state
@@ -117,8 +102,6 @@ defmodule Helyx.Session.Server do
 
   defp info({:approval_result, _turn_id, _call_id, _decision}, state), do: {:noreply, state}
 
-  # The live provider's resume id, for its turn or for the turn that the
-  # wait ended (#518). Other pids and other turns record nothing.
   defp info(
          {:resume_id, pid, turn_id, id, cut},
          %State{phase: %{turn: %Turn{id: turn_id}, provider: %Up{pid: pid}}} = state
@@ -134,9 +117,6 @@ defmodule Helyx.Session.Server do
 
   defp info({:resume_id, _pid, _turn_id, _id, _cut}, state), do: {:noreply, state}
 
-  # The hands' start answer of a background run: the run counts from here,
-  # also when its call is no longer current. Its call Task leaves the turn,
-  # then the run goes on (`Asks.started/3`).
   defp info({:tool_result, turn_id, call_id, {:started, result, pid}}, state),
     do:
       info(
@@ -144,7 +124,6 @@ defmodule Helyx.Session.Server do
         Asks.started(Steering.started(state), call_id, pid)
       )
 
-  # The hands' result of a running Helyx tool.
   defp info(
          {:tool_result, turn_id, call_id, result},
          %State{phase: %{turn: %Turn{id: turn_id, tool_queue: %{running: running}}}} = state
@@ -152,49 +131,33 @@ defmodule Helyx.Session.Server do
        when is_map_key(running, call_id),
        do: {:noreply, ToolRuns.result(state, call_id, result)}
 
-  # The end of a background run (docs/features/background-bash.md): a steer
-  # in a submitted turn, else it waits; an idle session starts a turn for it.
   defp info({:background_end, message}, state),
     do: {:noreply, state |> Steering.push_end(message) |> TurnLoop.settle()}
 
-  # A message for a turn or a call that is no longer current.
   defp info({:tool_result, _turn_id, _call_id, _result}, state), do: {:noreply, state}
   defp info({:stream_event, _turn_id, _event}, state), do: {:noreply, state}
 
-  # A call or hook Task that the hands started: the session stores its
-  # record, then lets it run (`Asks.asker/4`).
   defp info({:asker, turn_id, pid, kind}, state),
     do: {:noreply, Asks.asker(state, turn_id, pid, kind)}
 
-  # An answer of a hook (`Records.hook/3`). Its Task ended, so an ask that it
-  # left open ends before the next hook of the chain can ask.
   defp info({:hook_answer, turn_id, record}, state),
     do: {:noreply, state |> Records.hook(turn_id, record) |> Asks.ended(record.pid)}
 
-  # The answer of the `before_settle` chain of a wait (`Settle.answer/3`).
   defp info({:settle_answer, ref, answer}, state),
     do: {:noreply, Settle.answer(state, ref, answer)}
 
-  # A source process that the hands started, and its end.
   defp info({:source, pid, plugin}, state), do: {:noreply, Sources.started(state, pid, plugin)}
   defp info({:source_down, pid}, state), do: {:noreply, Sources.down(state, pid)}
 
-  # The timer of a caller of `Helyx.Tool.deferred/2` (`Sources.deferred/4`).
   defp info({:timeout, _timer, {:deferred, ref}}, state),
     do: {:noreply, Sources.timeout(state, ref)}
 
-  # The idle stop of a session that no one watches and that has no work
-  # (docs/features/idle-unload.md). A timer that a fact change cancelled has
-  # an old ref and is dropped; the facts decide again at the fire.
   defp info({:timeout, ref, :idle_stop}, %State{idle_stop: ref} = state),
     do: IdleStop.fired(state)
 
-  # A notice of the sync worker of this instance.
   defp info({:memory_notice, pid, text}, %State{sync: pid} = state),
     do: {:noreply, Events.emit(state, nil, :notice, %{text: text})}
 
-  # A failed subscribe, an ack, and the end of a subscriber: only the monitor
-  # of its entry removes the entry.
   defp info({:unsubscribe, pid}, %State{} = state),
     do: {:noreply, Events.unsubscribe(state, pid)}
 
@@ -204,7 +167,6 @@ defmodule Helyx.Session.Server do
        when elem(:erlang.map_get(pid, subscribers), 0) == ref,
        do: {:noreply, Events.subscriber_down(state, pid)}
 
-  # The end of a call or hook Task; any other `:DOWN` is a lifecycle input.
   defp info({:DOWN, ref, :process, pid, _reason} = message, state) do
     case Asks.down(state, ref, pid) do
       {:ok, state} -> {:noreply, state}
@@ -212,27 +174,18 @@ defmodule Helyx.Session.Server do
     end
   end
 
-  # An exit from a linked process is vital. A session that outlived its entry
-  # in the sessions Registry would keep working where no client can reach it.
+  # Stop on linked exits so a session never outlives its Registry entry.
   defp info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
 
-  # `Helyx.Sessions.sync/1`: the full state to one watcher of the feed. The
-  # message comes from `sync/1` only, so it checks nothing; the feed sends only
-  # to a watcher that it finds in its Registry.
   defp info({:helyx_sync, watcher}, state), do: {:noreply, Feed.reply(state, watcher)}
 
-  # The lifecycle inputs (`TurnLoop.handle/2`). If the hands die, their
-  # request's `:DOWN` is dropped and their `:EXIT` stops the session. Any
-  # other message is a bug and crashes the session.
   defp info(message, state), do: {:noreply, TurnLoop.handle(message, state)}
 
-  # The session stops only for a trapped reason; an untrappable kill takes
-  # the hands with it. The hands end before the session (#219): their release
-  # Tasks run under the task supervisor, which Core stops after the session.
+  # Hands must finish before session terminates; release Tasks run under task_supervisor,
+  # which Core stops after sessions.
   @impl true
   def terminate(_reason, state), do: stop(state)
 
-  # A session with no hands ended in its open: it holds nothing.
   defp stop(%State{hands: nil}), do: :ok
 
   defp stop(state) do
@@ -247,13 +200,9 @@ defmodule Helyx.Session.Server do
 
   defp event(state, {:compaction, before, after_}), do: Records.compaction(state, before, after_)
 
-  # A tool result event of the provider: it closes the open message and
-  # joins its open call (`Records.tool_result/3`).
   defp event(state, {:tool_result, call_id, result}),
     do: Records.tool_result(state, call_id, result)
 
-  # A UI block of the provider: a new key past the count stops the provider
-  # process (`UIBlocks.provider_block/4`).
   defp event(state, {:ui_block, call_id, key, block}) do
     case UIBlocks.provider_block(state, call_id, key, block) do
       {:ok, state} -> state
@@ -261,12 +210,8 @@ defmodule Helyx.Session.Server do
     end
   end
 
-  # The provider took a steer of this turn: its text, checked at the client
-  # call, joins the transcript here (`Queue.take/2`).
   defp event(state, {:user_message, steer_id}), do: Steering.take(state, steer_id)
 
-  # An event that breaks the bound of the open message stops the provider
-  # process (`Records.delta/2`).
   defp event(state, event) do
     case Records.delta(state, event) do
       {:ok, state} -> state

@@ -40,7 +40,6 @@ defmodule Helyx.ModelRef do
   @spec to_string(t()) :: String.t()
   def to_string(%__MODULE__{provider: provider, model: model}), do: provider <> "/" <> model
 
-  # True when the string is within the bounds in the module doc.
   defp bounded?(string) do
     byte_size(string) <= @max_bytes and String.valid?(string) and
       not String.match?(string, ~r/[\s\p{C}]/u)

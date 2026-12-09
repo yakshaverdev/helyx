@@ -1,15 +1,9 @@
 defmodule Helyx.Session.Server.Feed do
   @moduledoc false
-  # The session feed of a Core (docs/features/session-feed.md): the Live of
-  # a session at its open and at each change of status or model, and each
-  # event to the watchers of its type. It runs in the session process, a send
-  # never blocks, and the session keeps no state for each watcher.
 
   alias Helyx.{Event, ModelRef}
   alias Helyx.Session.Server.{Asks, Flow, State}
 
-  # The mailbox length of a watcher at which the session drops a notice and
-  # counts it (session-feed.md, "Bounds").
   @max_queue 256
   def max_queue, do: @max_queue
 
@@ -24,8 +18,6 @@ defmodule Helyx.Session.Server.Feed do
     }
   end
 
-  # Before the open the session has no instance and sends nothing. The key
-  # holds the ModelRef, not its text, so the compare builds nothing.
   def sync(%State{instance_id: nil} = state), do: state
 
   def sync(%State{} = state) do
@@ -41,10 +33,7 @@ defmodule Helyx.Session.Server.Feed do
 
   def event(core, %Event{type: type} = event), do: dispatch(core, type, event)
 
-  # The answer of `Helyx.Sessions.sync/1`: the full state at this send to one
-  # watcher, through the deliver rule of the feed. The Live goes in the Sync,
-  # so `fed` takes its key and no second Live follows. A session before its
-  # open has no state to send.
+  # Update fed key after sending Sync so the next sync/1 does not emit a duplicate Live.
   def reply(%State{instance_id: nil} = state, _watcher), do: state
 
   def reply(%State{} = state, watcher) do
@@ -68,8 +57,6 @@ defmodule Helyx.Session.Server.Feed do
     end)
   end
 
-  # The count of the drops is the counter that `Helyx.Sessions.watch/2` gave
-  # the watcher; a watcher that is gone leaves its entries to the Registry.
   defp deliver(pid, dropped, message) do
     case Process.info(pid, :message_queue_len) do
       {:message_queue_len, n} when n < @max_queue -> send(pid, message)

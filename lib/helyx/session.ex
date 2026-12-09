@@ -23,7 +23,6 @@ defmodule Helyx.Session do
   @enforce_keys [:id, :core]
   defstruct [:id, :core]
 
-  # The timeout of each call of the contract but `abort/1`.
   @call_timeout_ms 5_000
 
   @type t :: %__MODULE__{id: String.t(), core: Helyx.Core.name()}
@@ -62,9 +61,7 @@ defmodule Helyx.Session do
   """
   @spec start(Helyx.Core.name(), keyword()) :: {:ok, t()} | {:error, model_error() | term()}
   def start(core \\ Helyx.Core, opts) do
-    # The file is created only after the plugins resolve, which narrows the
-    # window for an orphan file from a failed start. A crash of the session's
-    # open after the create still leaves one.
+    # Resolve plugins before creating the store row to minimize orphan rows on failed starts.
     with {:ok, dir} <- Input.sessions_dir(core, opts),
          {:ok, cwd} <- Input.cwd_option(opts),
          {:ok, provider_opts} <- Input.provider_opts(opts),
@@ -105,7 +102,6 @@ defmodule Helyx.Session do
   @spec resume(Helyx.Core.name(), keyword()) ::
           {:ok, t(), :started | :attached} | {:error, model_error() | term()}
   def resume(core \\ Helyx.Core, opts) do
-    # The option is required; the check of the folder of the Core follows.
     _ = Keyword.fetch!(opts, :sessions_dir)
     header? = Keyword.has_key?(opts, :id) and not Keyword.has_key?(opts, :cwd)
 
@@ -290,16 +286,11 @@ defmodule Helyx.Session do
     do:
       with(
         {:ok, origin} <- Input.origin(opts),
-        # The plugin gets a checked text; its return gets the check again.
         :ok <- Input.text(text),
         {:ok, text} <- user_text(session, origin, text, &Call.call/3),
         do: send_text(session, {op, text, origin}, text)
       )
 
-  # The ModelContext plugin replaces the text of a user message before the
-  # checks; product code keeps its own text (`Helyx.ModelContext.user_text/2`).
-  # `call` is the call of the caller's contract: a session that does not run
-  # answers as its text call does.
   defp user_text(_session, %{kind: :product}, text, _call), do: {:ok, text}
 
   defp user_text(session, %{kind: :user}, text, call) do
@@ -317,20 +308,13 @@ defmodule Helyx.Session do
     do: with(:ok <- Input.text(text), do: call(session, request))
 
   @doc false
-  # A prompt, steer, or follow-up whose missing session tells whether it took
-  # nothing: `{:error, {:stopped, reason}}`, where `reason` is `:noproc` for
-  # no process, or the exit reason of a call that got no reply. `Helyx.Send`
-  # sends again only for `:noproc` and the idle stop; the other callers keep
-  # `prompt/3` and its `{:error, :session_not_found}`
-  # (docs/features/idle-unload.md).
+  # Like prompt/steer/follow_up, but returns {:error, {:stopped, reason}} so Helyx.Send can retry.
   @spec send_text(t(), :prompt | :steer | :follow_up, String.t(), keyword()) ::
           :ok | {:error, {:stopped, term()}} | {:error, send_error()}
   def send_text(%__MODULE__{} = session, op, text, opts)
       when op in [:prompt, :steer, :follow_up] and is_binary(text) and is_list(opts) do
     with {:ok, origin} <- Input.origin(opts),
          :ok <- Input.text(text),
-         # The context call takes no text, so a session that stopped at it
-         # took nothing (`Call.send/3`).
          {:ok, text} <- user_text(session, origin, text, &Call.send/3),
          :ok <- Input.text(text) do
       Call.send(session, {op, text, origin}, @call_timeout_ms)

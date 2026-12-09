@@ -1,20 +1,11 @@
 defmodule Helyx.Session.ProviderProcess do
   @moduledoc false
-  # The Core loop of a provider process (ADR 0007): a long-lived Task of the
-  # hands that runs the callbacks of a provider. The loop checks every action at
-  # the boundary, sends each event and reply to the session, and ends itself on
-  # a bad action, a stop, or an error answer to `{:turn, ...}` or
-  # `{:interrupt, ...}`. It never ends with `:normal`, so every process linked
-  # to it ends with it: it exits with `{:shutdown, reason}`, and the hands
-  # report `reason` after its release. Every session request has an armed kill
-  # (`ProviderRequest`). The session owns the turn and its Helyx tool calls; the
-  # loop keeps no turn state (docs/features/one-provider-path.md).
+  # Runs provider callbacks in a hands Task and validates actions at the boundary.
+  # Always exits with {:shutdown, reason} (never :normal) so linked helper Tasks die with it.
 
   alias Helyx.Message
   alias Helyx.Session.{ProviderRequest, Stream}
 
-  # The loop state: the provider and its state, the session, and `open` (see
-  # `loop/1`).
   @enforce_keys [:provider, :state, :session]
   defstruct [:provider, :state, :session, open: %{}]
 
@@ -36,8 +27,7 @@ defmodule Helyx.Session.ProviderProcess do
   @dialyzer {:nowarn_function, run: 1}
   def run(args) do
     fn tref ->
-      # The answer of the hands and `{:provider_ready, pid}` have two senders,
-      # so they have no order (#677).
+      # Wait for :start so {:provider_ready, pid} cannot race ahead of hands registration.
       receive do
         :start -> :ok
       end
@@ -46,7 +36,7 @@ defmodule Helyx.Session.ProviderProcess do
         try do
           start(args, tref)
         catch
-          # A callback's `exit(:normal)` must not end the process normally (L1).
+          # Convert callback exit(:normal) so linked processes still terminate.
           :exit, :normal -> {:stop, {:exit, :normal}}
         end
 
@@ -69,9 +59,6 @@ defmodule Helyx.Session.ProviderProcess do
     end
   end
 
-  # `open` holds the kind and the kill of each request without a reply, by its
-  # `from`. The session bounds each kind of request, so the loop does not
-  # (docs/features/session-lifecycle.md).
   defp loop(proc) do
     step =
       receive do
@@ -93,7 +80,7 @@ defmodule Helyx.Session.ProviderProcess do
     end
   end
 
-  # A contract break in an action wins over the stop.
+  # Action contract violations take precedence over provider stop reasons.
   defp stop(reason, {:ok, _proc}), do: {:stop, {:provider_stop, reason}}
   defp stop(_reason, result), do: result
 
@@ -107,7 +94,6 @@ defmodule Helyx.Session.ProviderProcess do
     end
   end
 
-  # An improper list stops at its tail, as a bad return.
   defp act([], proc), do: {:ok, proc}
 
   defp act([action | rest], proc) do
@@ -119,24 +105,16 @@ defmodule Helyx.Session.ProviderProcess do
 
   defp act(other, _proc), do: {:stop, {:bad_return, other}}
 
-  # A turn that the provider started by itself (#240). Its id is the provider's,
-  # with the checks of a resume id; the session opens or drops it.
   defp action({:event, turn_id, :turn_start} = action, proc) do
     if Message.resume_id?(turn_id),
       do: sent(Stream.send_checked(proc.session, {:stream_event, turn_id, :turn_start}), proc),
       else: {:stop, {:bad_action, action}}
   end
 
-  # An empty text or thinking delta adds nothing: no block and no event.
   defp action({:event, turn_id, {kind, ""}}, proc)
        when is_binary(turn_id) and kind in [:text_delta, :thinking_delta],
        do: {:ok, proc}
 
-  # A tool request goes to the session with this pid and its rejection reason,
-  # and the session answers it, also after its turn; so does an approval
-  # request. A resume id goes with this pid too: the session records it also in
-  # the wait after its turn. A malformed event stops the loop: the provider's
-  # turn is then in an unknown state.
   defp action({:event, turn_id, event}, proc) when is_binary(turn_id) do
     case Stream.check(event) do
       {:send, {:tool_request, call, bytes}, rejection} ->
@@ -161,8 +139,6 @@ defmodule Helyx.Session.ProviderProcess do
     end
   end
 
-  # A fresh context, after the events before it: the session checks it against
-  # its turn (C2, C3).
   defp action({:need_context, turn_id} = action, proc) when is_binary(turn_id),
     do: sent(Stream.send_checked(proc.session, action), proc)
 

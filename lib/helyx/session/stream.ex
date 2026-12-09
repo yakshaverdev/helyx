@@ -1,24 +1,15 @@
 defmodule Helyx.Session.Stream do
   @moduledoc false
-  # The boundary of provider output: the context build of the prepare Task, the
-  # check of each provider event, and the bounded send to the session. It holds
-  # no resource and makes no decision of the turn.
 
   require Helyx.Usage
 
   alias Helyx.Message
 
-  # `:aborted` and `:error` are the stop reasons of a turn that the session cut;
-  # a provider does not send them.
   @stop_reasons Message.stop_reasons() -- [:aborted, :error]
 
-  # The most messages that may wait in the session mailbox before a send. A
-  # count, not bytes: Core cuts a tool result before the send and caps the open
-  # message that the session keeps, not the size of one waiting delta.
+  # Cap mailbox length to prevent unbounded growth from fast unacked provider streams.
   @max_session_queue 10_000
 
-  # A token count of a compaction: the wire bound of a token count
-  # (`docs/features/usage-and-limits.md`), or nil.
   defguardp is_token_count(n) when is_nil(n) or (is_integer(n) and n >= 0 and n <= 1_000_000_000)
 
   @integer_reason "an integer in the arguments has more than " <>
@@ -66,18 +57,13 @@ defmodule Helyx.Session.Stream do
 
   defp compacted(context, _messages, _trigger), do: checked_context(context, :compaction)
 
-  # The size check rejects a struct that a plugin forged by removing or adding
-  # keys. An improper list is rejected too: the session appends to the messages,
-  # and Core and the providers walk both lists. The elements are not checked.
+  # map_size rejects forged structs; Store JSON-encodes system so it must be valid UTF-8.
   defp checked_context(
          %Helyx.Context{system: system, messages: messages, tools: tools} = context,
          plugin
        )
        when map_size(context) == 4 and (is_nil(system) or is_binary(system)) and
               is_list(messages) and is_list(tools) do
-    # The session file stores the system prompt
-    # (docs/features/turn-record.md), and its JSON encode raises on bytes that
-    # are not UTF-8.
     if List.improper?(messages) or List.improper?(tools) or
          not (is_nil(system) or String.valid?(system)),
        do: {:error, {:bad_context, plugin}},
@@ -108,11 +94,7 @@ defmodule Helyx.Session.Stream do
 
   def check({:tool_call, call}), do: tool_call(call)
 
-  # The stop reason set is closed (`@stop_reasons`), and the session file holds
-  # only JSON. A terminal outside them fails the turn here, before the message
-  # exists, instead of raising in persist and silently turning persistence off
-  # for the rest of the session. A new plain map: the pattern also matches a
-  # struct and a map with more keys.
+  # Rebuild a plain map to strip extra keys or forged structs from the provider.
   def check({:done, %{stop_reason: reason, usage: usage}} = terminal)
       when reason in @stop_reasons do
     if valid_usage?(usage),
@@ -129,34 +111,23 @@ defmodule Helyx.Session.Stream do
     end
   end
 
-  # The session looks the steer up by its id and appends its own text, the text
-  # that it checked at the client call.
   def check({:user_message, steer_id} = event) when is_binary(steer_id), do: {:send, event, nil}
 
-  # A provider asks the session to run a Helyx tool. The arguments get the checks
-  # of a tool call; a call with a rejection reason gets it, and the session
-  # answers it with an error result (`Helyx.Session.Server.ToolRuns`).
   def check({:tool_request, id, name, args}) do
     case tool_call(%Message.ToolCall{id: id, name: name, arguments: args}) do
       {:send, {:tool_call, call, bytes}, rejection} ->
         {:send, {:tool_request, call, bytes}, rejection}
 
-      # The call of the error, so no raw argument text is in it.
       {:bad, {:error, {:bad_stream_event, {:tool_call, call}}}} ->
         {:bad, malformed({:tool_request, call.id, call.name, call.arguments})}
     end
   end
 
-  # An approval request of the provider for its open call `call_id`. The check
-  # holds no turn state: the shape and the bytes of the id only (ADR 0013 §4).
   def check({:approval, approval_id, call_id} = event)
       when is_binary(approval_id) and is_binary(call_id) do
     if Message.approval_id?(approval_id), do: {:send, event, nil}, else: {:bad, malformed(event)}
   end
 
-  # A UI block of the provider (docs/features/ui-blocks.md): its key and its
-  # block are checked here, and a block over the bound is cut. The session checks
-  # the call id against the open calls of the turn.
   def check({:ui_block, call_id, key, block} = event)
       when is_nil(call_id) or (is_binary(call_id) and call_id != "") do
     with true <- Helyx.UIBlock.key?(key),
@@ -167,29 +138,20 @@ defmodule Helyx.Session.Stream do
     end
   end
 
-  # A compaction of the provider's own history, with its token counts before and
-  # after, each nil when the provider does not know it.
   def check({:compaction, before, after_} = event)
       when is_token_count(before) and is_token_count(after_),
       do: {:send, event, nil}
 
   def check(other), do: {:bad, malformed(other)}
 
-  # The one place where tool call arguments enter the session from a provider
-  # (on resume, Helyx.Store caps them). Arguments with an integer over the digit
-  # limit are found here, before the first JSON encode, which is quadratic in the
-  # digits (#79). An empty id is malformed: the next request names a result by
-  # the id of its call.
+  # Reject big integers before encoded_size/1 (quadratic in digit count); pass size to Turn.
   defp tool_call(%Message.ToolCall{id: id, name: name, arguments: args} = call)
        when is_binary(id) and id != "" and is_binary(name) and is_non_struct_map(args) do
     if Message.big_integer?(args) do
       rejected(call, @integer_reason)
     else
-      # A new struct: the pattern also matches a call with one more key.
       checked = %Message.ToolCall{id: id, name: name, arguments: args}
 
-      # The size of the encode goes with the call: the session counts it in the
-      # bound of the open message (`Helyx.Session.Turn`), with no encode.
       case Message.encoded_size([id, name, args]) do
         {:ok, bytes} -> {:send, {:tool_call, checked, bytes}, nil}
         :error -> {:bad, malformed({:tool_call, checked})}
@@ -197,35 +159,26 @@ defmodule Helyx.Session.Stream do
     end
   end
 
-  # Arguments that did not decode to a JSON object can come as their raw text.
-  # The error drops the text, so the log and the client never get it.
+  # Redact raw argument text so logs and clients never receive malformed payloads.
   defp tool_call(%Message.ToolCall{arguments: args} = call) when is_binary(args),
     do: {:bad, malformed({:tool_call, %{call | arguments: %{}}})}
 
   defp tool_call(call), do: {:bad, malformed({:tool_call, call})}
 
-  # A call that must not run goes on with `%{}` and its rejection reason.
   defp rejected(call, reason) do
     with {:send, event, nil} <- tool_call(%{call | arguments: %{}}),
          do: {:send, event, reason}
   end
 
-  # The events that close a message, carry a result, a resume id, or a taken
-  # steer. A result text is made valid UTF-8 and cut to the tool result limit, so
-  # a large result never fails the turn: this is the boundary of a provider
-  # result, as the hands are for a tool of the session.
   defp provider_event({:message_end, reason, usage} = event) when reason in @stop_reasons do
     if valid_usage?(usage), do: {:ok, {:message_end, reason, usage}}, else: malformed(event)
   end
 
-  # The session uses the id only to find an open call, so an id that is not
-  # valid UTF-8 is dropped there like an unknown id.
   defp provider_event({:tool_result, id, {status, text}})
        when is_binary(id) and status in [:ok, :error] and is_binary(text),
        do: {:ok, {:tool_result, id, {status, Message.cut_result(text)}}}
 
   defp provider_event({:resume_id, id, cut} = event) when is_integer(cut) and cut >= 0 do
-    # No integer over the digit limit reaches the session.
     if Message.resume_id?(id) and not Message.big_integer?(cut),
       do: {:ok, event},
       else: malformed(event)
@@ -235,8 +188,6 @@ defmodule Helyx.Session.Stream do
 
   defp malformed(event), do: {:error, {:bad_stream_event, event}}
 
-  # Range checks only, with no encode: they also keep every integer under the
-  # digit limit of `Helyx.Message`.
   defp valid_usage?(usage), do: usage == nil or Helyx.Usage.valid?(usage)
 
   @doc "The error text of a tool call that does not run, from its rejection reason."
@@ -247,7 +198,7 @@ defmodule Helyx.Session.Stream do
   Sends a message to the session, or to a provider process. Every send of a
   provider event to the session goes through here. The check before it bounds
   the receiver's mailbox: the sends have no ack, so a provider that is faster
-  than the session would grow it with no limit (#197). Over
+  than the session would grow it with no limit. Over
   #{@max_session_queue} waiting messages nothing is sent, and the result is
   `{:error, {behind, length, #{@max_session_queue}}}`.
   """
@@ -258,7 +209,6 @@ defmodule Helyx.Session.Stream do
       {:message_queue_len, len} when len > @max_session_queue ->
         {:error, {behind, len, @max_session_queue}}
 
-      # A dead session (nil) gets the send like a live one: nothing reads it.
       _ ->
         send(pid, message)
         :ok

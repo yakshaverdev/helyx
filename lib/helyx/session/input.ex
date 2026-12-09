@@ -1,21 +1,14 @@
 defmodule Helyx.Session.Input do
   @moduledoc false
-  # The checks of client input at the session API: the cwd, the model, and the
-  # provider options of a start or a resume, the other options of a start, the
-  # origin and the text of a send, and the JSON object of an answer, which also
-  # checks the request of a tool (docs/features/coding-agent.md,
-  # docs/features/message-identity.md). Inner code trusts them.
 
   alias Helyx.Message
 
-  # The most bytes of a user text (#672).
   @max_text_bytes 4 * 1_048_576
 
   @spec max_text_bytes() :: pos_integer()
   def max_text_bytes, do: @max_text_bytes
 
-  # The cwd goes into the session file as JSON, into the system prompt, and to
-  # programs, which cut a string at a NUL byte.
+  # Reject NUL bytes because cwd is passed to OS subprocesses.
   @spec cwd(term()) :: {:ok, String.t()} | {:error, :invalid_cwd}
   def cwd(cwd) when is_binary(cwd) do
     if String.valid?(cwd) and not String.contains?(cwd, <<0>>),
@@ -28,8 +21,6 @@ defmodule Helyx.Session.Input do
   @spec cwd_option(keyword()) :: {:ok, String.t()} | {:error, :invalid_cwd}
   def cwd_option(opts), do: opts |> Keyword.get_lazy(:cwd, &File.cwd!/0) |> cwd()
 
-  # The folder of the session file: none, or the folder of the Core, whose
-  # lock covers it (docs/features/session-lock.md).
   @spec sessions_dir(Helyx.Core.name(), keyword()) ::
           {:ok, String.t() | nil} | {:error, {:invalid_option, :sessions_dir}}
   def sessions_dir(core, opts) do
@@ -44,8 +35,6 @@ defmodule Helyx.Session.Input do
     end
   end
 
-  # Every `init/3` of the session gets them as they are: a provider checks the
-  # keys that it reads (docs/features/harness-no-state.md).
   @spec provider_opts(keyword()) :: {:ok, keyword()} | {:error, :invalid_provider_opts}
   def provider_opts(opts) do
     provider_opts = Keyword.get(opts, :provider_opts, [])
@@ -55,11 +44,6 @@ defmodule Helyx.Session.Input do
       else: {:error, :invalid_provider_opts}
   end
 
-  # The start options that a resume does not take: `:parent`, the link to the
-  # call that started a child, for the header, `:tools`, the names of the tools,
-  # nil for all (docs/features/agent-tool.md), `:model_context`, nil for the
-  # first (docs/features/session-model-context.md), and `:max_output_tokens`,
-  # nil for none (docs/features/output-limit.md).
   @spec start_options(Helyx.Core.name(), keyword()) ::
           {:ok, map() | nil, [String.t()] | nil, module() | nil, pos_integer() | nil}
           | {:error,
@@ -75,13 +59,9 @@ defmodule Helyx.Session.Input do
          do: {:ok, parent, names, model_context, limit}
   end
 
-  # The call id bound keeps the header far under the head that a scan reads.
   @max_call_id_bytes 256
 
   @doc false
-  # The parent link of a start: `%{session_id:, call_id:}`. The option takes
-  # only this map, so a header map is refused here and read by
-  # `header_parent/1` (docs/features/agent-tool.md).
   @spec parent(term()) :: {:ok, Helyx.Sessions.Live.parent()} | {:error, :invalid_parent}
   def parent(nil), do: {:ok, nil}
 
@@ -92,9 +72,6 @@ defmodule Helyx.Session.Input do
   def parent(_parent), do: {:error, :invalid_parent}
 
   @doc false
-  # The parent link of the header of a session file, which has string keys:
-  # `%{"session_id" => id, "call_id" => id}`. A caller drops a link that
-  # fails, so a damaged header link costs the session no resume.
   def header_parent(nil), do: {:ok, nil}
 
   def header_parent(%{"session_id" => session_id, "call_id" => call_id} = header)
@@ -122,8 +99,6 @@ defmodule Helyx.Session.Input do
 
   defp tools(_names), do: {:error, :invalid_tools}
 
-  # nil stays nil: the session resolves it to the first one at its start
-  # (`Helyx.Session.Server.Open`).
   defp model_context(_core, nil), do: {:ok, nil}
 
   defp model_context(core, module) do
@@ -132,12 +107,9 @@ defmodule Helyx.Session.Input do
       else: {:error, :invalid_model_context}
   end
 
-  # The largest signed 32-bit integer: a server that reads the field as an
-  # integer takes it (docs/features/output-limit.md).
   @max_output_tokens 2_147_483_647
 
   @doc false
-  # The largest signed 32-bit integer, the bound of `:max_output_tokens`.
   @spec max_output_tokens() :: pos_integer()
   def max_output_tokens, do: @max_output_tokens
 
@@ -148,9 +120,6 @@ defmodule Helyx.Session.Input do
 
   defp max_output_tokens(_limit), do: {:error, :invalid_max_output_tokens}
 
-  # The tools of a start or a resume: the checked specs of `Helyx.Tool.specs/2`,
-  # the tool sources, none with a list `only` (docs/features/mcp-client.md), and
-  # the `check/0` of both.
   def tools(core, only) do
     plugins = Helyx.Core.plugins(core, Helyx.Tool)
     sources = if only, do: [], else: Enum.filter(plugins, &Helyx.Tool.source?/1)
@@ -161,9 +130,6 @@ defmodule Helyx.Session.Input do
          do: {:ok, tools, sources}
   end
 
-  # A model ref string to its parsed ref and its provider plugin, for a start, a
-  # resume, and a switch alike. With a limit, the provider must apply it
-  # (docs/features/output-limit.md).
   @spec model(Helyx.Core.name(), String.t(), pos_integer() | nil) ::
           {:ok, {Helyx.ModelRef.t(), module()}} | {:error, Helyx.Session.model_error()}
   def model(core, string, limit \\ nil) do
@@ -173,17 +139,14 @@ defmodule Helyx.Session.Input do
          do: {:ok, {ref, provider}}
   end
 
-  # Core read the callback at start, so no plugin code runs here.
   @spec limit_supported?(Helyx.Core.name(), module()) :: boolean()
   def limit_supported?(core, provider), do: provider in Helyx.Core.limit_providers(core)
 
-  # Whether a session's limit allows the provider of the ref prefix `id`.
   @spec limit(boolean(), String.t()) ::
           :ok | {:error, {:max_output_tokens_unsupported, String.t()}}
   def limit(true, _id), do: :ok
   def limit(false, id), do: {:error, {:max_output_tokens_unsupported, id}}
 
-  # Product code may set only `:product`.
   @spec origin(keyword()) :: {:ok, Message.origin()} | {:error, :invalid_origin}
   def origin([]), do: {:ok, %{kind: :user, id: nil}}
 
@@ -192,16 +155,11 @@ defmodule Helyx.Session.Input do
 
   def origin(_opts), do: {:error, :invalid_origin}
 
-  # The size first, so the UTF-8 check reads at most the bound.
+  # Check byte size before scanning UTF-8.
   @spec text(binary()) :: :ok | {:error, :text_too_large | :invalid_utf8}
   def text(text) when byte_size(text) > @max_text_bytes, do: {:error, :text_too_large}
   def text(text), do: if(String.valid?(text), do: :ok, else: {:error, :invalid_utf8})
 
-  # A JSON object as a JSON decoder gives it: string keys, values that are
-  # strings, numbers, booleans, nil, lists, and such objects, every string valid
-  # UTF-8, and no integer over the digit limit, whose encode is quadratic. Its
-  # JSON encode is at most `max` bytes. One walk counts the bytes of the encode
-  # and stops past `max` (docs/features/question-tool.md).
   @spec json_object(term(), pos_integer()) :: :ok | :error
   def json_object(value, max) when is_map(value) do
     case size(value, max) do
@@ -212,24 +170,20 @@ defmodule Helyx.Session.Input do
 
   def json_object(_value, _max), do: :error
 
-  # `left` less the bytes of the encode of `value`, or :error. A negative
-  # `left` stops the walk at the next value.
   defp size(_value, left) when left < 0, do: :error
   defp size(value, _left) when is_struct(value), do: :error
 
-  # A string is at least its bytes and two quotes: one past the bound is
-  # neither read nor encoded.
+  # Short-circuit before scanning or encoding strings already over the remaining budget.
   defp size(value, left) when is_binary(value) do
     if byte_size(value) + 2 <= left and String.valid?(value),
       do: left - byte_size(JSON.encode!(value)),
       else: :error
   end
 
-  # An integer over the digit limit is not encoded: its encode is quadratic.
+  # Reject big integers before encoding (quadratic in digit count).
   defp size(value, left) when is_number(value) or is_boolean(value) or is_nil(value),
     do: if(Message.big_integer?(value), do: :error, else: left - byte_size(JSON.encode!(value)))
 
-  # The brackets, then each item, with a comma before each but the first.
   defp size(value, left) when is_list(value), do: items(value, left - 2, 0)
 
   defp size(value, left) when is_map(value),
@@ -245,7 +199,7 @@ defmodule Helyx.Session.Input do
 
   defp items(_improper_tail, _left, _comma), do: :error
 
-  # The map is read one key at a time, so a large map is never listed.
+  # Stream map via iterator to avoid allocating a pair list.
   defp pairs(:none, left, _comma), do: left
 
   defp pairs({key, value, next}, left, comma) when is_binary(key) do

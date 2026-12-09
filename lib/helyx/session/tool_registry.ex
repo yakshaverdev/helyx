@@ -1,10 +1,6 @@
 defmodule Helyx.Session.ToolRegistry do
   @moduledoc false
-  # The tools of one session: its fixed tools, and the groups of entries that
-  # its tool sources put (docs/features/mcp-client.md). Pure: the session keeps
-  # it, sends the tool map to the hands, and emits the notices that each change
-  # gives. `specs` and `tools` follow from the rest at each change
-  # (`derive/1`).
+  # Pure registry of fixed tools and dynamic source tool groups for one session.
 
   alias Helyx.Session.ToolSpecs
 
@@ -30,7 +26,6 @@ defmodule Helyx.Session.ToolRegistry do
           tools: %{String.t() => {module(), boolean()}}
         }
 
-  # The bounds of the "Bounds" table of docs/features/mcp-client.md.
   @max_groups 64
   @max_group_bytes 64
   @max_entries 1_024
@@ -47,13 +42,9 @@ defmodule Helyx.Session.ToolRegistry do
     derive(%__MODULE__{fixed: fixed, sources: sources})
   end
 
-  # The tool map of the hands: each tool module by name.
   def modules(%__MODULE__{} = registry),
     do: Map.new(registry.tools, fn {name, {tool, _concurrent?}} -> {name, tool} end)
 
-  # The specs of the fixed tools, the direct entries, and the activated
-  # deferred entries, sorted by name: a source entry runs on its source's
-  # module and is never concurrent.
   defp derive(registry) do
     fixed = for {_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec
     activated = MapSet.new(registry.activated)
@@ -78,10 +69,6 @@ defmodule Helyx.Session.ToolRegistry do
     %{registry | specs: Enum.sort_by(fixed ++ entries, & &1.name), tools: tools}
   end
 
-  # The first announce of `source`: each group starts as `:starting`. A call
-  # that is not a proper list of distinct group names of 1 to 64 bytes of
-  # UTF-8, or a second call, is a contract break: `:error`. Past the cap of the
-  # session, the first groups by name order are kept.
   def announce(%__MODULE__{} = registry, source, groups) do
     if is_map_key(registry.announced, source) or not group_names?(groups) do
       :error
@@ -111,26 +98,17 @@ defmodule Helyx.Session.ToolRegistry do
 
   defp left_out([]), do: []
 
-  # The names that fit in the notice and a count of all: the work is bounded by
-  # the cut, not by the list.
   defp left_out(groups) do
     head = "#{length(groups)} tool groups over the cap of #{@max_groups} were left out: "
-    # The first name has no separator: 2 bytes of room more.
     room = @max_text_bytes - byte_size(head) + 2
     [cap(head <> Enum.join(fitting(groups, room, []), ", "))]
   end
 
-  # A whole name or none: the list stops at the first name that does not fit
-  # with its separator.
   defp fitting([name | rest], room, acc) when byte_size(name) + 2 <= room,
     do: fitting(rest, room - byte_size(name) - 2, [name | acc])
 
   defp fitting(_names, _room, acc), do: Enum.reverse(acc)
 
-  # A put of a group that the source announced and kept. `:starting` and
-  # `{:error, text}` remove the group's entries; `{:ok, entries}` replaces them
-  # with the entries that pass the checks. Any other value, or a group that the
-  # source did not keep, is a contract break: `:error`.
   def put(%__MODULE__{} = registry, source, group, value) do
     with true <- group in Map.get(registry.announced, source, []),
          {:ok, registry, notices} <- put_group(registry, {source, group}, value) do
@@ -146,7 +124,6 @@ defmodule Helyx.Session.ToolRegistry do
   defp put_group(registry, key, {:error, text}) when is_binary(text),
     do: {:ok, set(registry, key, {:error, cap(text)}, []), []}
 
-  # The cap counts the entries that pass the checks.
   defp put_group(registry, {_source, group} = key, {:ok, entries}) when is_list(entries) do
     if List.improper?(entries) do
       :error
@@ -171,8 +148,7 @@ defmodule Helyx.Session.ToolRegistry do
         | groups: Map.put(registry.groups, key, %{state: state, entries: entries})
       })
 
-  # A change of the groups: the next version, and the cap of the activated
-  # list, whose names can hold more spec bytes now.
+  # Re-cap activated list after group changes because spec byte sizes may have grown.
   defp changed(registry) do
     registry = %{registry | version: registry.version + 1}
     derive(%{registry | activated: capped(registry, registry.activated)})
@@ -181,8 +157,6 @@ defmodule Helyx.Session.ToolRegistry do
   defp others(registry, key),
     do: Enum.sum(for {other, group} <- registry.groups, other != key, do: length(group.entries))
 
-  # The names that an entry of `key` cannot take: the fixed tools and the
-  # entries of every other group.
   defp taken(registry, key) do
     entries =
       for {other, group} <- registry.groups, other != key, entry <- group.entries, do: entry.name
@@ -240,7 +214,6 @@ defmodule Helyx.Session.ToolRegistry do
     [cap("tool group #{group}: #{length(rejected)} tools were left out: " <> reasons)]
   end
 
-  # The end of a source: its groups leave, one notice each.
   def remove(%__MODULE__{} = registry, source) do
     {gone, groups} =
       Map.split_with(registry.groups, fn {{owner, _group}, _} -> owner == source end)
@@ -253,9 +226,7 @@ defmodule Helyx.Session.ToolRegistry do
      notices}
   end
 
-  # `names`, in rank order, best first: the deferred names among them move to
-  # the end of the activated list in reverse rank, so the best leaves last; then
-  # the cap. A name that is no registered deferred tool is ignored.
+  # Reverse batch so highest-ranked names sit at the tail and are evicted last.
   def activate(%__MODULE__{} = registry, names) do
     deferred = Map.new(deferred(registry))
     batch = names |> Enum.uniq() |> Enum.filter(&is_map_key(deferred, &1))
@@ -263,13 +234,8 @@ defmodule Helyx.Session.ToolRegistry do
     derive(%{registry | activated: capped(registry, list)})
   end
 
-  # The list of a resume: its names stay until the cap after a put.
   def restore(%__MODULE__{} = registry, activated), do: derive(%{registry | activated: activated})
 
-  # Drops from the front of `list`, the oldest first, while it holds more than
-  # 32 names or more than 65,536 bytes of the spec JSON that the registry holds
-  # for them; a name with no entry counts no byte. Only the names of `list` are
-  # encoded.
   defp capped(registry, list) do
     deferred = Map.new(deferred(registry))
     sizes = Map.new(list, &{&1, spec_bytes(deferred[&1])})
@@ -291,16 +257,12 @@ defmodule Helyx.Session.ToolRegistry do
 
   defp spec(entry), do: Map.take(entry, [:name, :description, :parameters])
 
-  # Each registered deferred entry by name, with its group.
   defp deferred(registry) do
     for {{_source, group}, %{entries: entries}} <- registry.groups,
         %{exposure: :deferred} = entry <- entries,
         do: {entry.name, Map.put(entry, :group, group)}
   end
 
-  # The answer of `Helyx.Tool.deferred/2`: the version, the deferred entries
-  # with their groups, the activated names, the state and tool count of each
-  # group, and the label of each source that has not announced (`pending`).
   def view(%__MODULE__{} = registry, pending) do
     entries = for {_name, entry} <- deferred(registry), do: Map.delete(entry, :exposure)
 
@@ -317,15 +279,12 @@ defmodule Helyx.Session.ToolRegistry do
     }
   end
 
-  # `Helyx.Tool.notice/1`: a text of valid UTF-8, cut, as a notice; any other
-  # value is a contract break.
   def notice(registry, text) when is_binary(text) do
     if String.valid?(text), do: {:ok, registry, [cap(text)], :ok}, else: :error
   end
 
   def notice(_registry, _text), do: :error
 
-  # A notice is valid UTF-8 of at most 2,000 bytes.
   defp cap(text) do
     text = String.replace_invalid(text)
     text |> binary_part(0, min(@max_text_bytes, byte_size(text))) |> String.replace_invalid("")

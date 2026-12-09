@@ -260,7 +260,6 @@ defmodule Helyx.Tool do
   def background do
     with {:ok, _place} = place <-
            GenServer.call(Process.get(:helyx_hands), :background, :infinity) do
-      # The `after_tool` hooks of `started/1` run only with a place.
       Process.put(:helyx_place, true)
       place
     end
@@ -278,12 +277,9 @@ defmodule Helyx.Tool do
   """
   @spec started(String.t()) :: :ok
   def started(text) when is_binary(text) do
-    # The `after_tool` hooks run on the start answer, in the call Task
-    # (docs/features/hooks.md).
     result = Helyx.Session.Hands.Chain.after_start({:ok, text})
 
     case GenServer.call(Process.get(:helyx_hands), {:started, result}, :infinity) do
-      # The session took the start answer before it lets the run go on.
       :ok -> Helyx.Session.Ask.await_go()
       :no_place -> raise ArgumentError, "started/1 needs a place from background/0"
     end

@@ -1,24 +1,12 @@
 defmodule Helyx.Session.Server.Asks do
   @moduledoc false
-  # The asks of the tool calls of the running turn
-  # (docs/features/question-tool.md): the only writer of `asks` in
-  # `Helyx.Session.Turn`. An ask takes a new random id, so a late answer
-  # never reaches another ask. The session takes an ask only from a Task in
-  # `askers`, of the kind that its call names: the call Task for
-  # `Helyx.Tool.ask/1`, a hook Task for `Helyx.Hook.ask/1`
-  # (docs/features/hooks.md). A Task is recorded only while its call has no
-  # result, so an ask never comes after the call's result
-  # (docs/features/ui-blocks.md).
 
   import Helyx.Session.Server.Events, only: [emit: 3]
 
   alias Helyx.Session.{Id, Transcript, Turn}
   alias Helyx.Session.Server.State
 
-  # The record of a call or hook Task of the current turn, with a monitor: at
-  # most one for each live Task. A Task of a turn that is no longer current
-  # gets none, and neither does a Task of a call that the transcript answered
-  # already. The session sends the go after it handled the record.
+  # Send :helyx_go only after registering the Task so asks cannot race ahead of registration.
   def asker(
         %State{phase: %{turn: %Turn{id: turn_id} = turn}} = state,
         turn_id,
@@ -40,25 +28,18 @@ defmodule Helyx.Session.Server.Asks do
     state
   end
 
-  # A call Task `pid` that went on in the background is no call of the turn:
-  # its record goes, and the hands take it out of the turn's cancel. The run
-  # waits in `Helyx.Tool.started/1` for this go, so an ask comes after the
-  # drop.
+  # Drop asker before sending :helyx_go so a backgrounded Task cannot ask after started/1 returns.
   def started(%State{phase: %{turn: %Turn{}}} = state, call_id, pid),
     do: go(drop_askers(state, fn {_pid, {_ref, kind}} -> kind == {:tool, call_id} end), pid)
 
   def started(state, _call_id, pid), do: go(state, pid)
 
-  # Whether `pid` is a Task of the turn whose record has `kind`, for a call
-  # that runs, or for a hook Task whose approval chain runs.
   defguard caller?(turn, pid, kind)
            when (is_map_key(turn.tool_queue.running, elem(kind, 1)) or
                    (elem(kind, 0) == :hook and
                       is_map_key(turn.approval_chains.running, elem(kind, 1)))) and
                   elem(:erlang.map_get(pid, turn.askers), 1) == kind
 
-  # An ask of a Task whose record has the kind, when a subscriber can answer.
-  # The reply waits for the answer.
   def ask(
         %State{phase: %{turn: %Turn{} = turn}} = state,
         {pid, _tag} = from,
@@ -82,16 +63,12 @@ defmodule Helyx.Session.Server.Asks do
     state
   end
 
-  # A call or hook Task of the turn ended: its record goes, and its ask ends,
-  # whatever the cause. `:error` for a monitor of no record.
   def down(%State{phase: %{turn: %Turn{askers: %{} = askers}}} = state, monitor, pid)
       when :erlang.map_get(pid, askers) |> elem(0) == monitor,
       do: {:ok, ended(state, pid)}
 
   def down(_state, _monitor, _pid), do: :error
 
-  # The Task `pid` ended: at its `:DOWN`, or at its answer from the hands,
-  # which comes before the record of the next hook of the chain.
   def ended(%State{phase: %{turn: %Turn{askers: askers}}} = state, pid)
       when is_map_key(askers, pid) do
     {{monitor, _kind}, askers} = Map.pop!(askers, pid)
@@ -103,8 +80,6 @@ defmodule Helyx.Session.Server.Asks do
 
   def ended(state, _pid), do: state
 
-  # The first answer to an open ask goes to its caller; any other answer
-  # finds no ask.
   def answer(state, ask_id, answer) do
     case List.keytake(asks(state), ask_id, 0) do
       {{^ask_id, from, _ask, _pid}, rest} ->
@@ -116,8 +91,6 @@ defmodule Helyx.Session.Server.Asks do
     end
   end
 
-  # A call whose result came while it asked, such as a Task that died, has no
-  # caller left for an answer.
   def call_end(state, call_id) do
     {ended, rest} =
       Enum.split_with(asks(state), fn {_id, _from, ask, _pid} -> ask.call_id == call_id end)
@@ -125,9 +98,7 @@ defmodule Helyx.Session.Server.Asks do
     state |> put_asks(rest) |> end_asks(ended)
   end
 
-  # The result of the call joined the transcript: the records of its Tasks
-  # and each open ask of the call end. Its caller, a Task that can still run
-  # as after an `aborted` result, gets `{:error, :not_running}`.
+  # Reply :not_running to in-flight asks whose call result already joined (e.g. after abort).
   def result_joined(%State{phase: %{turn: %Turn{}}} = state, call_id) do
     for {_id, from, %{call_id: ^call_id}, _pid} <- asks(state),
         do: GenServer.reply(from, {:error, :not_running})
@@ -137,14 +108,12 @@ defmodule Helyx.Session.Server.Asks do
 
   defp of_call?({_pid, {_ref, {_kind, id}}}, call_id), do: id == call_id
 
-  # The records that `drop?` picks go, with their monitors.
   defp drop_askers(%State{phase: %{turn: %Turn{askers: askers}}} = state, drop?) do
     {gone, kept} = Map.split_with(askers, drop?)
     Enum.each(gone, fn {_pid, {monitor, _kind}} -> Process.demonitor(monitor, [:flush]) end)
     put_turn(state, askers: kept)
   end
 
-  # The end of the turn: its calls get no answer, and the hands kill them.
   def finish(state) do
     open = asks(state)
 
@@ -163,7 +132,6 @@ defmodule Helyx.Session.Server.Asks do
     end)
   end
 
-  # Only a running turn has asks.
   defp asks(%State{phase: %{turn: %Turn{asks: asks}}}), do: asks
   defp asks(_state), do: []
 

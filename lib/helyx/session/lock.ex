@@ -1,14 +1,8 @@
 defmodule Helyx.Session.Lock do
   @moduledoc false
-  # The `flock` of a file, held by a perl program on a port. Used for
-  # `server.lock` of `CodingAgent.Serve` / `CodingAgent.Attach`
-  # (`docs/features/serve.md`). When the owner of the port ends, the port
-  # closes, perl exits, and the kernel releases the lock.
+  # Holds an OS flock via a perl port so the kernel releases the lock when the owner exits.
 
-  # The program writes `<nonce> ok`, `<nonce> locked`, or `<nonce> error
-  # <reason>`, then reads commands on stdin and answers `done` or `fail
-  # <reason>`. The nonce reaches it in its arguments only, so no startup
-  # warning of perl passes for the answer.
+  # Nonce is passed via argv so stray perl startup warnings cannot forge a reply.
   @program ~S"""
   use Fcntl qw(:DEFAULT :flock);
   my ($nonce, $path) = @ARGV;
@@ -52,19 +46,12 @@ defmodule Helyx.Session.Lock do
   }
   """
 
-  # perl answers in a few ms; the rest is the margin for load.
   @reply_ms 5_000
-  # The output before the answer line, such as a locale warning of about 400
-  # bytes.
   @max_output_bytes 4096
-  # The wait for perl's exit at a release: it exits on the byte at once.
   @release_ms 1_000
 
   def release_ms, do: @release_ms
 
-  # Takes the lock of `<path without extension>.lock` and returns the port
-  # that holds it; the caller owns the port. The folder of the lock file must
-  # exist.
   def take(path) do
     with {:ok, perl} <- find_perl() do
       nonce = Base.encode16(:crypto.strong_rand_bytes(8))
@@ -112,21 +99,14 @@ defmodule Helyx.Session.Lock do
     end
   end
 
-  # Writes `path` with mode 0600 through `<path>.tmp` and a rename, in the
-  # perl process that holds the lock `port`. `data` is a closure, so its
-  # text, a secret for example, is in no frame and no argument but the one
-  # call that sends it. The owner traps exits, as for `take/1`.
+  # data is a closure so secrets do not sit in call frames or stacktraces.
   def write_file(port, path, data) when is_function(data, 0),
     do: command(port, fn -> ["w", field(path), field(data.())] end)
 
-  # Removes `path` in the perl process that holds the lock `port`; a file that
-  # is not there counts as removed.
   def remove_file(port, path), do: command(port, fn -> ["r", field(path)] end)
 
   defp field(text), do: [<<IO.iodata_length(text)::32>>, text]
 
-  # The command goes in one call; a port that closed with its lock gets none.
-  # The answer has the bound and the deadline of the take.
   defp command(port, frame) do
     if send_bytes(port, frame) do
       with {:error, text} <- read_answer(port, &reply/1),
@@ -143,11 +123,7 @@ defmodule Helyx.Session.Lock do
   defp read_answer(port, parse),
     do: read_answer(port, parse, "", System.monotonic_time(:millisecond) + @reply_ms)
 
-  # Reads lines until the answer line that `parse` knows, within the output
-  # bound and the deadline. `pre` holds the output read past, and it and the
-  # line in hand count in the bound. The last bytes of an output with no line
-  # end come after the exit status, so the read goes on to the trapped exit of
-  # the port.
+  # Keep reading after :exit_status until port :EXIT so trailing non-EOL bytes are not lost.
   defp read_answer(port, parse, pre, deadline) do
     case deadline - System.monotonic_time(:millisecond) do
       wait when wait > 0 ->
@@ -182,9 +158,6 @@ defmodule Helyx.Session.Lock do
 
   defp no_answer, do: {:error, "perl gave no answer in #{@reply_ms} ms"}
 
-  # Sends perl the byte that ends it and waits for its exit, so the lock is
-  # free when this returns, or unconfirmed past `@release_ms`: then the port
-  # closes, and perl frees it when it ends.
   def release(nil), do: :ok
 
   def release(port) do
@@ -200,9 +173,7 @@ defmodule Helyx.Session.Lock do
     :ok
   end
 
-  # A port that closed already gets nothing. The bytes come from `frame` here,
-  # and the rescue drops the stacktrace, whose top frame would hold them as an
-  # argument.
+  # Evaluate frame inside rescue so failed writes drop stacktraces containing secrets.
   defp send_bytes(port, frame) do
     Port.command(port, frame.())
   rescue

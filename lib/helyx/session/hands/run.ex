@@ -1,9 +1,5 @@
 defmodule Helyx.Session.Hands.Run do
   @moduledoc false
-  # The run of one tool call or one hook in its Task of `Helyx.Session.Hands`:
-  # the return checked against its contract, the UI blocks of a tool's return
-  # with `Helyx.UIBlock.check_list/1` (docs/features/ui-blocks.md), and a raise,
-  # a throw, or an exit caught. The log gets the kind of the term.
 
   alias Helyx.Message.ToolCall
 
@@ -31,8 +27,6 @@ defmodule Helyx.Session.Hands.Run do
       {:error, Helyx.Reason.text(caught)}
   end
 
-  # A hook at `point` (docs/features/hooks.md): `{:answer, answer}` for an
-  # answer of the point, else `{:failed, how}`.
   @spec hook(module(), Helyx.Hook.point(), map()) :: {:answer, term()} | {:failed, String.t()}
   def hook(module, point, input) do
     answer = apply(module, point, [input])
@@ -60,8 +54,6 @@ defmodule Helyx.Session.Hands.Run do
 
   defp answer?(:before_settle, :settle), do: true
 
-  # The text of a continue is a user message: the bound of a client text,
-  # checked before its UTF-8.
   defp answer?(:before_settle, {:continue, text}) when is_binary(text),
     do: Helyx.Session.Input.text(text) == :ok
 
@@ -74,8 +66,6 @@ defmodule Helyx.Session.Hands.Run do
     {:error, "the tool returned a value outside its contract"}
   end
 
-  # A raise is a crash, which gives the message of its exception; a throw or an
-  # exit gives its kind and its value.
   defp caught(:error, reason, stacktrace), do: {reason, stacktrace}
   defp caught(kind, reason, _stacktrace), do: {kind, reason}
 end

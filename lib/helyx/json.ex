@@ -1,10 +1,7 @@
 defmodule Helyx.JSON do
   @moduledoc false
-  # The JSON decode of every boundary. `JSON.decode/1` raises
-  # `SystemLimitError` for an integer over the largest integer of the BEAM
-  # (`docs/features/wire-protocol.md`, "Bounds"); here that text is an
-  # error, as any other text that does not decode.
 
+  # JSON.decode/1 raises SystemLimitError on huge integers; normalize to {:error, :system_limit}.
   @spec decode(binary()) :: {:ok, term()} | {:error, term()}
   def decode(text) do
     JSON.decode(text)
@@ -12,11 +9,8 @@ defmodule Helyx.JSON do
     SystemLimitError -> {:error, :system_limit}
   end
 
-  # As `decode/1`, and an object with a repeated key, at any depth, is
-  # `{:error, :duplicate_key}`: a reader that accepts a stated subset fails
-  # closed (docs/agents/review-checklist.md), where `decode/1` keeps the
-  # first value and a JavaScript reader the last. The second pass runs only
-  # on text that the first decoded, so it cannot raise on an integer.
+  # Reject duplicate keys at any depth (JSON.decode/1 keeps first; JS keeps last).
+  # Second pass runs only after decode/1 succeeds, so it cannot hit SystemLimitError.
   @spec decode(binary(), :unique_keys) :: {:ok, term()} | {:error, term()}
   def decode(text, :unique_keys) do
     with {:ok, value} <- decode(text) do

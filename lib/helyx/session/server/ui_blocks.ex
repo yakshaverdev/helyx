@@ -1,8 +1,5 @@
 defmodule Helyx.Session.Server.UIBlocks do
   @moduledoc false
-  # The UI blocks of the running turn (docs/features/ui-blocks.md): the only
-  # writer of `ui_blocks`, `held_results`, `helyx_calls`, and
-  # `helyx_calls_refused` in `Helyx.Session.Turn`.
 
   import Helyx.Session.Server.Events, only: [emit: 3]
 
@@ -16,17 +13,11 @@ defmodule Helyx.Session.Server.UIBlocks do
 
   @max_keys Helyx.UIBlock.max_keys()
   @max_turn_blocks Helyx.UIBlock.max_turn_blocks()
-  # A call id has no bound of its own, so the set has a count and a total of
-  # bytes. A provider id is about 30 bytes, so 256 ids of 256 bytes each fit.
+  # Bound helyx_calls by count and bytes since call ids have no length limit.
   @max_calls 256
   @max_call_bytes 65_536
 
-  # A Helyx tool request of the turn: its id joins `helyx_calls`. A call with
-  # blocks that is not in the set has blocks of the provider, so the provider
-  # ran it itself: a contract break (`:shown`) that stops the provider. A
-  # second request for a call in the set runs (#369). A request past the
-  # bound of the set runs with its id out of the set: its Task shows no block
-  # and its result keeps none.
+  # Reject tool_request if provider already emitted UI blocks for this call_id.
   def request(%State{phase: %{turn: %Turn{helyx_calls: calls} = turn}} = state, call_id) do
     cond do
       is_map_key(calls, call_id) ->
@@ -45,15 +36,8 @@ defmodule Helyx.Session.Server.UIBlocks do
     end
   end
 
-  # Whether a Helyx tool request of the turn named `call_id`, within the bound
-  # of the set (docs/features/hooks.md).
   def helyx_call?(%Turn{helyx_calls: calls}, call_id), do: is_map_key(calls, call_id)
 
-  # The blocks wait for the provider's result event when they fit the blocks
-  # of the turn, else the result keeps none, as it keeps none for a call whose
-  # id is out of `helyx_calls`. A second run of the call replaces the entry of
-  # the first (#369). A call that the transcript answered already keeps
-  # nothing.
   def result(%State{phase: %{turn: %Turn{} = turn}} = state, call_id, blocks) do
     turn = %{turn | held_results: Map.delete(turn.held_results, call_id)}
 
@@ -79,12 +63,6 @@ defmodule Helyx.Session.Server.UIBlocks do
     })
   end
 
-  # A block of a Helyx call (`Helyx.Tool.show/2`) from the Task `pid`, which
-  # waits for the reply: `:ok`, `{:error, :not_running}`,
-  # `{:error, :too_many_blocks}` for a new block past the blocks of the turn
-  # and for any block of a call whose id is out of `helyx_calls`, or
-  # `:too_many` for a new key past the count. The session takes a block only
-  # from the call's own Task while it has a record, as it takes an ask.
   def tool_block(%State{phase: %{turn: %Turn{} = turn}} = state, pid, call_id, _key, _block)
       when Asks.caller?(turn, pid, {:tool, call_id}) and not is_map_key(turn.helyx_calls, call_id),
       do: {:reply, {:error, :too_many_blocks}, state}
@@ -101,11 +79,6 @@ defmodule Helyx.Session.Server.UIBlocks do
   def tool_block(state, _pid, _call_id, _key, _block),
     do: {:reply, {:error, :not_running}, state}
 
-  # A block of the provider of the turn. A call id that does not name an open
-  # call of the turn that the provider runs itself drops the block: it can be
-  # on its way when its call ends. A new block past the blocks of the turn is
-  # dropped. A new key past the count is a contract break, and the session
-  # stops the provider.
   def provider_block(%State{} = state, call_id, key, block) do
     if call_id == nil or provider_call?(state, call_id) do
       case put(state, call_id, key, block) do
@@ -123,9 +96,6 @@ defmodule Helyx.Session.Server.UIBlocks do
       Transcript.open_call?(state.transcript, turn.partial, call_id)
   end
 
-  # A new pair past the keys of its call id is `:too_many`, and past the
-  # blocks of the turn `:full`; a block that replaces the block of its pair is
-  # neither.
   defp put(%State{phase: %{turn: %Turn{ui_blocks: blocks} = turn}} = state, call_id, key, block) do
     pair = {call_id, key}
     new? = not List.keymember?(blocks, pair, 0)
@@ -148,11 +118,9 @@ defmodule Helyx.Session.Server.UIBlocks do
 
   defp of_call?({{id, _key}, _block}, call_id), do: id == call_id
 
-  # The blocks of the turn: of its events, and of the results it holds.
   defp count(%Turn{ui_blocks: blocks, held_results: held}),
     do: length(blocks) + Enum.sum_by(held, fn {_id, blocks} -> length(blocks) end)
 
-  # The blocks of a snapshot, each as the data of its event.
   def snapshot(%State{phase: %{turn: %Turn{ui_blocks: blocks}}}), do: data(blocks)
 
   def snapshot(%State{phase: %Flow.Waiting{wait: %Wait{running: %{ui_blocks: blocks}}}}),

@@ -1,9 +1,5 @@
 defmodule Helyx.Session.Server.Stop do
   @moduledoc false
-  # The stop of a session (`terminate/2` of `Helyx.Session.Server`). `run/1`
-  # returns the stop report (docs/features/session-lifecycle.md, "Session
-  # stop"). Each wait has a margin for load, so the supervisor does not kill it
-  # first: `shutdown_ms/0` is the shutdown of the session process.
 
   import Helyx.Session.Server.State, only: [ask: 4]
 
@@ -16,10 +12,7 @@ defmodule Helyx.Session.Server.Stop do
   @hands_stop_ms Hands.State.release_ms() + @load_hands_stop_ms
   def shutdown_ms, do: State.provider_close_ms() + @hands_stop_ms + @load_shutdown_ms
 
-  # The prepare Task runs under the task supervisor, not linked: it is killed
-  # here. Each provider process gets a close after any request it has open: a
-  # `:busy` answer to an idle close does not keep it. The armed close kills
-  # bound the waits, which run in parallel.
+  # Prepare Task is unlinked under task_supervisor so kill it explicitly; close providers in parallel.
   def run(%State{} = state) do
     %{kill: kill, close: close} = work(state)
     Enum.each(kill, &Process.exit(&1, :kill))
@@ -38,20 +31,15 @@ defmodule Helyx.Session.Server.Stop do
     end
 
     left = stop_hands(state.hands)
-    # A stop in a turn has no turn end: the sync gets the messages of the
-    # turn here, before the worker sees the session end.
+    # Push in-flight turn messages before sync sees session :DOWN.
     Helyx.Session.Sync.push_turn(state)
 
-    # After the hands: no background Task writes to the folder any more.
+    # Remove temp dir only after hands stop so no background Task writes to it.
     File.rm_rf(state.background_dir)
     if left == [], do: :ok, else: {:error, {:not_released, left}}
   end
 
-  # The end of a closed provider process must reach the hands before its
-  # `:DOWN` reaches the session, so the hands release its handles and do not
-  # kill it with `:cancel`. The releases end by one release deadline from
-  # here; over `@hands_stop_ms` the hands are killed, and the handles left are
-  # unknown. Hands that are already gone answer no call.
+  # Wait for hands exit; if Hands.stop times out, kill hands and report :unknown.
   defp stop_hands(hands) do
     ref = Process.monitor(hands)
     deadline = System.monotonic_time(:millisecond) + Hands.State.release_ms()
@@ -70,14 +58,9 @@ defmodule Helyx.Session.Server.Stop do
     end
   end
 
-  # In a turn, its prepare Task, to kill; the hands take its provider
-  # process and a summary process (`Helyx.Session.Server.Summary`). With no
-  # turn, the provider process, also one that ends, to close. A start with no
-  # answer yet has no pid: its process ends with the hands.
   defp work(%State{phase: %{turn: %Turn{prepare: {_ref, pid, _messages}}}}),
     do: %{kill: [pid], close: []}
 
-  # A turn with no prepare Task: the hands take its provider process.
   defp work(%State{phase: %{turn: %Turn{}}}), do: %{kill: [], close: []}
 
   defp work(%State{phase: %{provider: %{pid: pid}}}) when pid != nil,

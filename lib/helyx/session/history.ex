@@ -1,8 +1,5 @@
 defmodule Helyx.Session.History do
   @moduledoc false
-  # The tail of a snapshot and the history pages: the limit check of the client
-  # options and the cut of the transcript
-  # (docs/features/session-snapshot.md, "Tail", "Cut", "History").
 
   alias Helyx.Message
 
@@ -16,10 +13,6 @@ defmodule Helyx.Session.History do
           next: String.t() | nil
         }
 
-  # The option list of `Helyx.Session.subscribe/2`: `tail`, `after`, and
-  # `answers`, each at most once (docs/features/replay-ring.md,
-  # docs/features/question-tool.md). `length/1` fails the guard of an improper
-  # list.
   def subscribe(opts) when is_list(opts) and length(opts) <= 3 do
     {after_opts, opts} = Enum.split_with(opts, &match?({:after, _}, &1))
     {answers_opts, tail_opts} = Enum.split_with(opts, &match?({:answers, _}, &1))
@@ -43,18 +36,14 @@ defmodule Helyx.Session.History do
   defp answers([{:answers, answers?}]) when is_boolean(answers?), do: {:ok, answers?}
   defp answers(_opts), do: {:error, :invalid_limit}
 
-  # The option list of `Helyx.Session.history/4`: none, or `limit`.
   def limit(opts), do: count(opts, :limit, @default_count)
 
   defp count([], _key, default), do: {:ok, default}
   defp count([{key, n}], key, _default) when n in 1..@max_count//1, do: {:ok, n}
   defp count(_opts, _key, _default), do: {:error, :invalid_limit}
 
-  # The newest messages of `transcript`, at most `count` of them, as a page.
   def cut(transcript, count), do: cut_newest(Enum.reverse(transcript), count)
 
-  # The page before the message `before` of the live transcript, with the id of
-  # its first message as the next cursor while older messages exist.
   def page(transcript, before, count) do
     case newest_before(transcript, before, []) do
       {:ok, newest} -> {:ok, with_next(cut_newest(newest, count))}
@@ -62,7 +51,6 @@ defmodule Helyx.Session.History do
     end
   end
 
-  # The messages before the one with id `before`, newest first, in one pass.
   defp newest_before([%Message{id: before} | _], before, newest), do: {:ok, newest}
 
   defp newest_before([message | rest], before, newest),
@@ -75,9 +63,7 @@ defmodule Helyx.Session.History do
 
   defp with_next(page), do: Map.put(page, :next, nil)
 
-  # `newest` is newest first. The run stops at `count` messages or before the
-  # message that passes the bytes; then it starts at a user or an assistant
-  # message, or it is the newest group alone.
+  # Never split a tool_result from its preceding user/assistant message; fall back to the newest group.
   defp cut_newest(newest, count) do
     {run, _older} = take(newest, count, @max_bytes, [])
 
@@ -85,13 +71,11 @@ defmodule Helyx.Session.History do
       {_dropped, []} ->
         group(newest)
 
-      # A dropped result has its call in `older`, so `older` is not empty then.
       {_dropped, messages} ->
         %{messages: messages, older: length(newest) - length(messages)}
     end
   end
 
-  # `run` is oldest first.
   defp take([message | older] = newest, count, bytes, run) when count > 0 do
     size = :erlang.external_size(message)
 
@@ -102,10 +86,6 @@ defmodule Helyx.Session.History do
 
   defp take(newest, _count, _bytes, run), do: {run, newest}
 
-  # The last user or assistant message and the messages after it. A transcript
-  # has a user or an assistant message before each tool result
-  # (`Helyx.Session.Transcript.repair/1`, `Records`), so only an empty one has
-  # none.
   defp group([]), do: %{messages: [], older: 0}
 
   defp group(newest) do

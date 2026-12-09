@@ -7,10 +7,7 @@ defmodule Helyx.Message do
 
   A tool result links to its call with `tool_call_id` and `tool_name`, flags
   a failed call with `is_error`, and holds the UI blocks for the clients in
-  `ui_blocks`, never for the model (`docs/features/ui-blocks.md`). Core sets
-  `id` on every message that joins a session and `origin` on every user
-  message (`docs/features/message-identity.md`); a message that a provider
-  builds for its own wire has neither.
+  `ui_blocks`, never for the model (`docs/features/ui-blocks.md`).
 
   Core sets `id` on every message that joins a session, and `origin` on
   every user message: `%{kind: :user | :background | :product | :hook, id:
@@ -110,19 +107,10 @@ defmodule Helyx.Message do
     }
   end
 
-  # A closed set: `Helyx.Store` encodes it. Only the session gives
-  # `:aborted` and `:error`, to the partial message of an aborted or a
-  # failed turn that has no tool call. A provider normalizes its wire
-  # protocol into the rest, and the session guards stream events with the
-  # rest; the session also closes a message with `:end_turn` or
-  # `:tool_use` by itself, as at a steer. `:refused` is a
-  # filtered or a refused answer. `Helyx.Store` decodes a stop
-  # reason outside the set as nil, so an older reader reads a new stop
-  # reason as no stop reason.
+  # Closed set encoded by Store; :aborted and :error are set only by the session on partial turns.
+  # Unknown values decode as nil for forward compatibility.
   @stop_reasons [:end_turn, :tool_use, :max_tokens, :refused, :aborted, :error]
 
-  # The bundled providers give a UUID as the resume id, alone or with a
-  # short suffix; 256 bytes leaves room for the ids of another provider.
   @resume_id_max_bytes 256
 
   @typedoc "A stop reason of a message end, one of `stop_reasons/0`."
@@ -142,12 +130,9 @@ defmodule Helyx.Message do
   @spec resume_id?(term()) :: boolean()
   def resume_id?(id), do: text_id?(id, @resume_id_max_bytes)
 
-  # A product id names one occurrence, such as a job id and a run number.
   @origin_id_max_bytes 256
 
   @doc false
-  # The byte bound of an origin id, and of a registration id that is a module
-  # name: 256.
   @spec max_origin_id_bytes() :: pos_integer()
   def max_origin_id_bytes, do: @origin_id_max_bytes
 
@@ -195,19 +180,13 @@ defmodule Helyx.Message do
     _ -> :error
   end
 
-  # 100 digits is far above every integer a tool can use: a 64-bit value has
-  # at most 20 digits. The JSON encode of an integer is quadratic in its
-  # digits (185 ms for 100,000 digits, 18.7 s for 1,000,000). With this limit
-  # the worst arguments that the 10 MiB limit on tool call bytes permits,
-  # 103,819 integers of 100 digits, encode in about 50 ms (#79).
+  # Cap integer digits before JSON encoding, which is quadratic in digit count.
   @max_integer_digits 100
   @integer_limit 10 ** @max_integer_digits
-  # Two compares copy no part of a large integer; `abs/1` copies a negative one.
+  # Two comparisons avoid copying large negative integers (unlike abs/1).
   @integer_floor -@integer_limit
   @integer_marker "integer of more than #{@max_integer_digits} digits removed"
 
-  # The one limit of a tool result text (64 KiB), for every tool and every
-  # provider.
   @max_result_bytes 65_536
   @cut_marker "\n[… cut …]\n"
 
@@ -234,7 +213,6 @@ defmodule Helyx.Message do
   and never makes digit text, so its time is linear in the size of the value.
   """
   @spec cap_integers(term()) :: term()
-  # `@integer_limit` is the first integer over the digit limit.
   def cap_integers(value)
       when is_integer(value) and (value >= @integer_limit or value <= @integer_floor),
       do: @integer_marker
@@ -296,20 +274,18 @@ defmodule Helyx.Message do
 
   defp cut(text) do
     total = byte_size(text)
-    # The kept count is at most the limit, so the notice with the limit in
-    # its place is the longest that the cut can make.
+    # Use @max_result_bytes in notice sizing as an upper bound on kept-digit width.
     room =
       @max_result_bytes - byte_size(notice(@max_result_bytes, total)) -
         byte_size(@cut_marker)
 
-    # The text is valid, so only a character that the cut splits is invalid.
+    # Input is valid UTF-8, so replace_invalid only strips a split boundary rune.
     head_room = div(room, 2)
     tail_room = room - head_room
     head = text |> binary_part(0, head_room) |> String.replace_invalid("")
     tail = text |> binary_part(total - tail_room, tail_room) |> String.replace_invalid("")
     kept = byte_size(head) + byte_size(tail)
-    # One copy of the exact size: appends leave spare capacity in the binary,
-    # which a stored result would keep.
+    # Exact-sized binary avoids retaining spare append capacity in stored results.
     IO.iodata_to_binary([notice(kept, total), head, @cut_marker, tail])
   end
 

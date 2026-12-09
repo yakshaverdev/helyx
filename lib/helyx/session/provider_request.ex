@@ -1,7 +1,5 @@
 defmodule Helyx.Session.ProviderRequest do
   @moduledoc false
-  # A request of Core to the provider process, with its armed kill (ADR 0007,
-  # docs/features/session-lifecycle.md, "Deadlines").
 
   @type t :: Helyx.Provider.request()
 
@@ -53,9 +51,7 @@ defmodule Helyx.Session.ProviderRequest do
   The stop of the provider process that a reply gives, or nil when the process
   goes on.
   """
-  # After an error answer to a turn, a compaction, or an interrupt Helyx does
-  # not know the state of the provider, so the loop ends. An error answer to a
-  # steer leaves only that steer unknown, so the loop goes on.
+  # Non-steer error replies leave provider state unknown, so terminate the provider process.
   @spec stop_after(atom(), term()) :: {:stop, term()} | nil
   def stop_after(kind, :ok) when kind in [:close, :idle_close], do: {:stop, :closed}
 

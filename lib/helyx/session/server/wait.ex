@@ -1,9 +1,5 @@
 defmodule Helyx.Session.Server.Wait do
   @moduledoc false
-  # The turn cleanup (docs/features/session-lifecycle.md, "Turn end"): the end
-  # of a turn, and the wait before the next turn. Each part is bounded: the
-  # hands by their release deadlines, a reply by its armed kill. `callers` get
-  # their reply at the end. Every message of a client queues until the end.
 
   require Logger
 
@@ -31,9 +27,6 @@ defmodule Helyx.Session.Server.Wait do
           callers: [GenServer.from()]
         }
 
-  # The end of the turn, at `outcome`: `{:done, stop_reason, usage}`,
-  # `:aborted`, or `{:error, reason}`. The steps and their order are in
-  # docs/features/session-lifecycle.md, "Turn end".
   @spec finish(
           State.t(),
           {:done, Helyx.Message.stop_reason(), map()} | :aborted | {:error, term()}
@@ -41,8 +34,6 @@ defmodule Helyx.Session.Server.Wait do
           State.t()
   def finish(state, outcome), do: finish(state, outcome, state.phase.provider)
 
-  # `provider` is `:none` when it ended before the turn did, so no request
-  # goes to it (`TurnLoop.provider_down/3`).
   @spec finish(
           State.t(),
           {:done, Helyx.Message.stop_reason(), map()} | :aborted | {:error, term()},
@@ -84,8 +75,7 @@ defmodule Helyx.Session.Server.Wait do
     Settle.finish(%{state | phase: %Flow.Waiting{wait: wait, provider: provider}}, turn, outcome)
   end
 
-  # The turn still runs for a client while its `turn_end` waits for the hands
-  # (#595). Its records are closed, so it has no partial message.
+  # Keep turn visible in snapshots while turn_end waits for hands cleanup.
   @spec snapshot_turn(:idle | t()) :: Helyx.Session.Snapshot.turn() | nil
   def snapshot_turn(%__MODULE__{turn: id, running: %{started_ms: started}}),
     do: %{id: id, partial: nil, elapsed_ms: Turn.elapsed_ms(started)}
@@ -96,8 +86,6 @@ defmodule Helyx.Session.Server.Wait do
   defp end_data(:aborted), do: %{outcome: :aborted}
   defp end_data({:error, text}), do: %{outcome: :error, error: text}
 
-  # The wait holds the answer to the interrupt of a turn that sent its
-  # request.
   defp interrupt(state, %Flow.Sending{turn: %Turn{id: id}}, %Flow.Up{pid: pid}),
     do: %__MODULE__{reply: ask(state, pid, {:interrupt, id}, :reply)}
 
@@ -106,14 +94,10 @@ defmodule Helyx.Session.Server.Wait do
 
   defp interrupt(_state, _phase, _provider), do: %__MODULE__{}
 
-  # Its late `{ref, {:prepared, ...}}` and `:DOWN` match no `Turn.prepare`,
-  # also of a new turn with the same id, and are dropped.
   defp kill_prepare(%Turn{prepare: nil}), do: :ok
   defp kill_prepare(%Turn{prepare: {_ref, pid, _messages}}), do: Process.exit(pid, :kill)
 
-  # The loop ends itself after an answer that stops it
-  # (`ProviderRequest.stop_after/2`), and the wait then lasts until its
-  # `:provider_down`. If a `:DOWN` came first, the process is dying already.
+  # Mark provider Dying when reply triggers stop so Wait holds until :provider_down.
   @spec answered(State.t(), atom(), term()) :: State.t()
   def answered(%State{phase: %Flow.Waiting{wait: wait} = phase} = state, kind, reply) do
     state = %{state | phase: %{phase | wait: %{wait | reply: nil}}}
@@ -123,7 +107,6 @@ defmodule Helyx.Session.Server.Wait do
       else: state
   end
 
-  # Any other message is a bug and crashes the session.
   def cleanup(
         %State{phase: %Flow.Waiting{wait: %__MODULE__{hands: request} = wait} = phase} = state,
         message
@@ -134,14 +117,9 @@ defmodule Helyx.Session.Server.Wait do
     %{cleanup_notice(result, state) | phase: %{phase | wait: %{wait | hands: nil, running: nil}}}
   end
 
-  # The runs that the abort or the failure revoked delivered no end, so the
-  # session drops their count (ADR 0014, invariant 4).
   defp revoke({:revoked, ids, _error}, state), do: Steering.revoked(state, ids)
   defp revoke(_result, state), do: state
 
-  # The abort still replies `:ok` (ADR 0006 §2); a failed cleanup is a notice
-  # with a fixed text, and the log has the reason. The turn has ended, so the
-  # notice has no turn id.
   defp cleanup_notice(:ok, state), do: state
   defp cleanup_notice({:revoked, _ids, nil}, state), do: state
   defp cleanup_notice({:revoked, _ids, error}, state), do: cleanup_notice(error, state)
@@ -157,8 +135,6 @@ defmodule Helyx.Session.Server.Wait do
     Helyx.Reason.text(reason)
   end
 
-  # It drops a compaction and a continue that wait, and ends the
-  # `before_settle` chain (`Settle.abort/1`).
   @spec abort(State.t(), GenServer.from()) :: State.t()
   def abort(%State{phase: %Flow.Waiting{wait: wait} = phase} = state, from) do
     wait = %{wait | callers: [from | wait.callers]}

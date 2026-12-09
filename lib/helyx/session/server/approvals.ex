@@ -1,12 +1,5 @@
 defmodule Helyx.Session.Server.Approvals do
   @moduledoc false
-  # The approval requests of the provider for calls of its own tools
-  # (ADR 0013 §4, docs/features/hooks.md): the only writer of
-  # `approval_chains` and `owners` in `Helyx.Session.Turn`. The `before_tool`
-  # chain of the call decides it in a Task of the hands, and the session
-  # answers the provider with `{:approval, turn_id, approval_id, decision}`.
-  # Every request of a provider process that the session did not stop gets
-  # exactly one answer.
 
   import Helyx.Session.Server.State, only: [ask: 4, tool_context: 2]
 
@@ -19,11 +12,6 @@ defmodule Helyx.Session.Server.Approvals do
   @no_call "the approval request names no open call of the provider's own tools in the turn"
   @ended "the turn ended before the approval was decided"
 
-  # A request of the current turn. A pending approval id stops the provider
-  # process: `{:stop, reason}`. A request with no open call that the provider
-  # runs itself, or with no `before_tool` hook, is denied at once, with no
-  # entry (ADR 0013 §6). A call that a Helyx tool request named is a Helyx
-  # call, also when it opened after Core answered the request.
   def request(%State{phase: %{turn: %Turn{} = turn}} = state, approval_id, call_id) do
     chains = turn.approval_chains
     call = open_call(state, call_id)
@@ -46,18 +34,13 @@ defmodule Helyx.Session.Server.Approvals do
     end
   end
 
-  # The owner of the open call `call_id`: `:tool` or `:approval`. The first
-  # owner stays; a request of the other owner is denied or stops the provider
-  # before it gets here.
   def own(%State{phase: %{turn: %Turn{owners: owners}}} = state, call_id, owner) do
     if is_map_key(owners, call_id) or open_call(state, call_id) == nil,
       do: state,
       else: put_owner(state, call_id, owner)
   end
 
-  # A result of `call_id` joined the transcript (`Records`). Its owner goes
-  # when no open call keeps the id: two calls of one message can share an id,
-  # and a result answers the first open one.
+  # Keep owner until no open call shares call_id (a single message can have duplicate call ids).
   def drop(%State{phase: %{turn: %Turn{owners: owners} = turn} = phase} = state, call_id)
       when is_map_key(owners, call_id) do
     if open_call(state, call_id),
@@ -67,20 +50,14 @@ defmodule Helyx.Session.Server.Approvals do
 
   def drop(%State{phase: %{turn: %Turn{}}} = state, _call_id), do: state
 
-  # A request of a turn that is not current, from the provider process
-  # `pid`: denied, as a late tool request gets `aborted`.
   def late(state, pid, turn_id, approval_id) do
     ask(state, pid, {:approval, turn_id, approval_id, {:deny, @ended}}, :reply)
     state
   end
 
-  # The decision of the running chain of `call_id`.
   def result(%State{phase: %{turn: %Turn{approval_chains: chains}}} = state, call_id, decision),
     do: apply_step(state, ApprovalChains.result(chains, call_id, decision))
 
-  # The turn ended: each pending request is denied now, before an interrupt.
-  # No request goes to a provider that is not `%Up{}`. The hands kill the
-  # running chains.
   def end_turn(%State{phase: %{provider: %Up{}}} = state, %Turn{} = turn) do
     Enum.reduce(ApprovalChains.pending(turn.approval_chains), state, fn approval_id, state ->
       answer(state, turn.id, approval_id, {:deny, @ended})
@@ -89,7 +66,6 @@ defmodule Helyx.Session.Server.Approvals do
 
   def end_turn(state, _turn), do: state
 
-  # The transcript is read only when the open message has no such call.
   defp open_call(%State{phase: %{turn: %Turn{partial: partial}}} = state, call_id) do
     Enum.find(partial || [], &match?(%Message.ToolCall{id: ^call_id}, &1)) ||
       Enum.find(Transcript.open_calls(state.transcript), &(&1.id == call_id))

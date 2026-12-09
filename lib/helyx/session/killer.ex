@@ -1,21 +1,11 @@
 defmodule Helyx.Session.Killer do
   @moduledoc false
-  # A kill of a process at a deadline that can be cancelled: the deadline of
-  # the open of a session (docs/features/session-lock.md) and of a removal
-  # from a session file (docs/features/session-edit.md).
-  # `:timer.kill_after/1` cannot be cancelled once it fires: its kill can reach
-  # the process after the cancel. `cancel/1` and `disarm/1` wait for the end of
-  # the killer, and a signal of a process comes before its `:DOWN`, so no kill
-  # comes after they return. A killer that fired ends with the reason `:fired`,
-  # after its kill; any other end of it is `:normal`.
+  # Cancellable deadline killer: unlike :timer.kill_after/1, cancel/1 and disarm/1
+  # wait for killer exit so no kill signal can arrive after they return.
 
-  # The longest wait of a `receive`: a longer `after` crashes the killer, and the
-  # deadline would be lost. A deadline that grows with the size of a file reaches
-  # it only at terabytes.
+  # BEAM receive timeout limit; clamp longer values so the killer never crashes.
   @max_wait_ms 4_294_967_295
 
-  # Arms a kill of `target`, the caller by default. Gives the pid of the killer
-  # and the monitor of the caller on it.
   def arm(target \\ self(), ms),
     do: spawn_monitor(fn -> kill_at(target, Process.monitor(target), ms) end)
 
@@ -27,8 +17,6 @@ defmodule Helyx.Session.Killer do
     end
   end
 
-  # The cancel of a process that did not arm the killer, such as its target: it
-  # waits on a monitor of its own.
   def disarm(pid) do
     monitor = Process.monitor(pid)
     send(pid, :cancel)

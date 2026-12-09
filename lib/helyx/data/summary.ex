@@ -7,7 +7,6 @@ defmodule Helyx.Summary do
   (`docs/features/summary-compaction.md`).
   """
 
-  # The most bytes of a summary, in the session and on the disk.
   @max_bytes 65_536
 
   @enforce_keys [:text, :first_kept_id, :tokens_before]

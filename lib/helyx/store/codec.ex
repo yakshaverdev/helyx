@@ -1,23 +1,15 @@
 defmodule Helyx.Store.Codec do
   @moduledoc false
-  # The message format of the session store. `encode/1` turns a `Message` into
-  # an entry map; `decode/1` turns an entry map into a `Message`. A bad
-  # required field raises; the caller rescues it.
 
   require Logger
 
   alias Helyx.{Message, UIBlock}
 
-  # The entry id is the message id (`Helyx.Store.append_message/2`).
   def encode(%Message{id: id} = message) when is_binary(id) do
     message |> Message.JSON.to_map() |> Map.put("type", "message")
   end
 
-  # A bad value of a field that Core needs (role, content, origin,
-  # tool_call_id, tool_name, is_error) misses its decode clause; the rescue in
-  # `Helyx.Store` turns that into a rejected session. A bad model, stop
-  # reason, or usage decodes as a missing one, so it does not lose the chat.
-  # A message over the block limit of the live path raises too (#673).
+  # Required fields raise on bad values (rejecting the session); optional metadata degrades to nil.
   def decode(entry) do
     role = decode_role(entry["role"])
 
@@ -36,11 +28,7 @@ defmodule Helyx.Store.Codec do
     }
   end
 
-  # The model never saw a UI block, so a bad one costs only itself: the first
-  # `UIBlock.max_result_blocks/0` blocks are read, each that fails the check
-  # is dropped and each over the bound is cut, and a value that is not a list,
-  # or one on a message that is not a tool result, is dropped whole
-  # (docs/features/ui-blocks.md). Each drop is logged.
+  # UI blocks are never sent to the model, so invalid or excess blocks are logged and dropped.
   @max_result_blocks UIBlock.max_result_blocks()
 
   defp decode_ui_blocks(_role, :error, _id), do: []
@@ -76,8 +64,6 @@ defmodule Helyx.Store.Codec do
 
   @max_message_blocks Helyx.Session.Turn.max_message_blocks()
 
-  # `length/1` fails the guard on a content that is not a list, so the second
-  # clause decodes it.
   defp decode_content(content, _role) when length(content) > @max_message_blocks do
     raise ArgumentError,
           "a message has #{length(content)} content blocks, over the limit of #{@max_message_blocks}"
@@ -86,15 +72,11 @@ defmodule Helyx.Store.Codec do
   defp decode_content(content, role),
     do: Enum.map(content, &(&1 |> decode_block() |> cut_text(role)))
 
-  # A tool result text from disk gets the cut of a live one, so every tool
-  # result keeps the bound after a resume.
   defp cut_text(%Message.Text{text: text}, :tool_result),
     do: %Message.Text{text: Message.cut_result(text)}
 
   defp cut_text(block, _role), do: block
 
-  # A user entry has an origin that passes `Message.origin?/1`; no other entry
-  # has one.
   defp decode_origin(:user, {:ok, %{"kind" => kind, "id" => id} = object})
        when map_size(object) == 2 do
     origin = %{kind: decode_origin_kind(kind), id: id}
@@ -104,7 +86,6 @@ defmodule Helyx.Store.Codec do
 
   defp decode_origin(role, :error) when role != :user, do: nil
 
-  # Literal atoms, so a fresh VM that has loaded no other module decodes them.
   defp decode_origin_kind("user"), do: :user
   defp decode_origin_kind("background"), do: :background
   defp decode_origin_kind("product"), do: :product
@@ -114,10 +95,7 @@ defmodule Helyx.Store.Codec do
   defp decode_role("assistant"), do: :assistant
   defp decode_role("tool_result"), do: :tool_result
 
-  # The clauses are built at compile time from `Message.stop_reasons/0`, so
-  # the atoms are interned here: a fresh VM that has loaded no provider still
-  # decodes a saved session. Any value outside the set is no stop reason; an
-  # encode of one raises, in `Message.JSON.to_map/1`.
+  # Compile-time clauses intern atoms; unknown stop reasons decode as nil.
   for reason <- Message.stop_reasons() do
     defp decode_stop_reason(unquote(Atom.to_string(reason))), do: unquote(reason)
   end

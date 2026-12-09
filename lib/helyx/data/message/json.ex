@@ -1,10 +1,6 @@
 defmodule Helyx.Message.JSON do
   @moduledoc false
-  # The JSON map of a message: the session file entry without its `type`, and
-  # the wire message (`docs/features/wire-protocol.md`, "Codec"). One owner
-  # for the shape, so a new field reaches both. `from_map/1` reads the wire
-  # shape, which a context of a provider request uses: it allows a message
-  # with no id and a user message with no origin.
+  # Shared JSON shape for Store entries and wire messages.
 
   alias Helyx.{Message, UIBlock, Usage}
 
@@ -30,7 +26,6 @@ defmodule Helyx.Message.JSON do
     if role == :tool_result, do: result_to_map(encoded, message), else: encoded
   end
 
-  # A tool result has `is_error` always, and `ui_blocks` when it has any.
   defp result_to_map(encoded, %Message{ui_blocks: []} = message),
     do: Map.put(encoded, "is_error", message.is_error)
 
@@ -38,9 +33,6 @@ defmodule Helyx.Message.JSON do
     do: Map.merge(encoded, %{"is_error" => message.is_error, "ui_blocks" => message.ui_blocks})
 
   @doc false
-  # The message of the wire shape. A missing `id` and a missing `origin` are
-  # nil: a context message that a plugin built has neither. A key that the
-  # shape does not know is ignored; a known key with a bad value is `:error`.
   @spec from_map(term()) :: {:ok, Message.t()} | :error
   def from_map(%{"role" => role, "content" => content} = map)
       when is_binary(role) and is_list(content) do
@@ -75,8 +67,6 @@ defmodule Helyx.Message.JSON do
   def from_map(_map), do: :error
 
   @doc false
-  # The JSON map of a usage: string keys, no nil field, and `cost_kind` as its
-  # name, so the map is JSON data as it is.
   @spec usage_to_map(Usage.t()) :: map()
   def usage_to_map(%Usage{} = usage) do
     for {key, value} <- Map.from_struct(usage), value != nil, into: %{} do
@@ -86,8 +76,6 @@ defmodule Helyx.Message.JSON do
   end
 
   @doc false
-  # The usage of its JSON map, or nil. A field that is missing is nil; the
-  # struct bound is `Helyx.Usage.valid?/1`.
   @spec from_usage(term()) :: {:ok, Usage.t() | nil} | :error
   def from_usage(nil), do: {:ok, nil}
 
@@ -195,8 +183,6 @@ defmodule Helyx.Message.JSON do
     do: %{"kind" => Atom.to_string(kind), "id" => id}
 
   @doc false
-  # The JSON map of one content block. The wire sends a bare block in a
-  # `message_update` event, so the shape has one owner here.
   @spec block_to_map(Message.block()) :: map()
   def block_to_map(%Message.Text{text: text}), do: %{"type" => "text", "text" => text}
 
@@ -206,10 +192,7 @@ defmodule Helyx.Message.JSON do
   def block_to_map(%Message.ToolCall{id: id, name: name, arguments: arguments}),
     do: %{"type" => "tool_call", "id" => id, "name" => name, "arguments" => arguments}
 
-  # The atoms are interned here, so a fresh VM that has loaded no provider
-  # still writes and checks a stop reason. A reason outside the set raises,
-  # so the file writer and the wire reject it instead of writing an entry
-  # that a later reader would see as no stop reason.
+  # Compile-time clauses intern stop_reason atoms; raise on unknown reasons rather than silently dropping them.
   defp check_stop_reason(nil), do: :ok
   for reason <- Message.stop_reasons(), do: defp(check_stop_reason(unquote(reason)), do: :ok)
 

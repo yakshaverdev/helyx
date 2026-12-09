@@ -22,7 +22,6 @@ defmodule Helyx.Sessions do
   alias Helyx.Session
   alias Helyx.Session.{Id, Input}
 
-  # The timeout of each call of `Helyx.Session` but `abort/1`.
   @call_timeout_ms 5_000
 
   @max_page 256
@@ -92,8 +91,7 @@ defmodule Helyx.Sessions do
   """
   @spec list_live(Helyx.Core.name()) :: [Live.t()]
   def list_live(core) do
-    # The Registry also holds `{:edit, id}` keys of file edits; a session key
-    # is a binary.
+    # Registry also holds {:edit, id} keys; session keys are binaries.
     pids =
       Registry.select(Helyx.Core.sessions_registry(core), [
         {{:"$1", :"$2", :_}, [{:is_binary, :"$1"}], [:"$2"]}
@@ -111,7 +109,6 @@ defmodule Helyx.Sessions do
     ArgumentError -> []
   end
 
-  # A late answer goes to the Task, which ended.
   defp live(pid) do
     GenServer.call(pid, :live, @call_timeout_ms)
   catch
@@ -322,18 +319,16 @@ defmodule Helyx.Sessions do
     ref = Process.monitor(pid)
     report = stop_pid(pid)
 
-    # `terminate/2` replies; the session ends after it.
+    # Wait for actual process exit; terminate/2 replies before exit completes.
     receive do
       {:DOWN, ^ref, :process, _pid, _reason} -> report
     end
   end
 
-  # The abort and the stop go to the one pid that ran at the call.
   defp stop_pid(pid) do
     :ok = GenServer.call(pid, :abort, :infinity)
     GenServer.call(pid, :stop, :infinity)
   catch
-    # Another end came first: the session ended with no report.
     :exit, {_reason, {GenServer, :call, _args}} -> {:error, {:not_released, :unknown}}
   end
 end

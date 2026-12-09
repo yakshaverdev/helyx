@@ -15,18 +15,11 @@ defmodule Helyx.UIBlock do
   @type t :: %{required(String.t()) => term()}
 
   @max_bytes Message.max_result_bytes()
-  # The blocks of one tool result, and the keys of `:ui_block` events for
-  # one call id or for nil in one turn (`docs/features/ui-blocks.md`).
   @max_result_blocks 8
   @max_keys 8
-  # The blocks of `:ui_block` events that one turn holds at once, as the
-  # snapshot gives them: the keys of 8 calls and of nil.
   @max_turn_blocks 72
   @max_kind_bytes 64
   @max_key_bytes 64
-  # The bytes that the JSON encode escapes, as the pattern of
-  # `:binary.matches/2`: the quote, the backslash, and the control
-  # characters, as two bytes or as six (`\u00XX`).
   @escaped Enum.map([?", ?\\ | Enum.to_list(0..31)], &<<&1>>)
   @short [?", ?\\, ?\b, ?\f, ?\n, ?\r, ?\t]
   @cut_marker "\n[… cut …]\n"
@@ -109,13 +102,11 @@ defmodule Helyx.UIBlock do
 
   defp kind?(_kind), do: false
 
-  # The bytes of the JSON encode of a value, or :error. It walks the whole
-  # value: a value past the bound is still checked.
   defp size(value) when is_binary(value) do
     if String.valid?(value), do: {:ok, string_bytes(value)}, else: :error
   end
 
-  # An integer over the digit limit is not encoded: its encode is quadratic.
+  # Reject big integers before encoding (quadratic in digit count).
   defp size(value) when is_integer(value) do
     if Message.big_integer?(value),
       do: :error,
@@ -127,13 +118,12 @@ defmodule Helyx.UIBlock do
   defp size(false), do: {:ok, 5}
   defp size(nil), do: {:ok, 4}
   defp size(value) when is_list(value), do: items(value, 2, 0)
-  # The map is read one key at a time, so the walk makes no list of it.
+  # Stream map via iterator to avoid allocating a pair list.
   defp size(value) when is_map(value) and not is_struct(value),
     do: pairs(:maps.next(:maps.iterator(value)), 2, 0)
 
   defp size(_value), do: :error
 
-  # The brackets, then each item, with a comma before each but the first.
   defp items([], acc, _comma), do: {:ok, acc}
 
   defp items([value | rest], acc, comma) do
@@ -152,8 +142,6 @@ defmodule Helyx.UIBlock do
 
   defp pairs(_pairs, _acc, _comma), do: :error
 
-  # The bytes of the JSON string of valid UTF-8, quotes included, with no
-  # escaped copy: the encode keeps every other character as it is.
   defp string_bytes(string),
     do: byte_size(string) + 2 + extra(string, :binary.matches(string, @escaped))
 
@@ -163,23 +151,19 @@ defmodule Helyx.UIBlock do
   defp extra_of(char) when char in @short, do: 1
   defp extra_of(_char), do: 5
 
-  # The replacement of a block over the bound: its fallback text cut so that
-  # the JSON encode of the whole replacement is within the bound.
   defp cut(%{"kind" => kind, "text" => text}) do
     empty = %{"kind" => kind, "text" => "", "cut" => true}
     {:ok, overhead} = size(empty)
     %{empty | "text" => cut_text(text, @max_bytes - overhead)}
   end
 
-  # `room` is the bytes of the JSON string of the text, quotes included.
   defp cut_text(text, room) do
     if string_bytes(text) <= room, do: text, else: cut_long(text, room - 2)
   end
 
   defp cut_long(text, room) do
     total = byte_size(text)
-    # The kept count is at most the total, so the notice with the total in
-    # its place is the longest that the cut can make.
+    # Sizing notice with total gives an upper bound on kept-digit width.
     fixed = escaped(notice(total, total)) + escaped(@cut_marker)
     head_room = div(room - fixed, 2)
     tail_room = room - fixed - head_room
@@ -192,12 +176,9 @@ defmodule Helyx.UIBlock do
 
   defp notice(kept, total), do: "[cut to #{kept} of #{total} bytes, start and end kept]\n"
 
-  # The escaped bytes of a string, without the quotes.
   defp escaped(string), do: string_bytes(string) - 2
 
-  # The most bytes from the start of `text` whose escaped bytes fit `room`.
-  # The escaped bytes are at least the raw bytes, so only the first `room`
-  # bytes are read.
+  # Escaped length >= raw length, so only the first/last room bytes need scanning.
   defp prefix(text, room) do
     window = min(byte_size(text), room)
     part = binary_part(text, 0, window)
@@ -217,7 +198,6 @@ defmodule Helyx.UIBlock do
     end
   end
 
-  # The most bytes from the end of `text` whose escaped bytes fit `room`.
   defp suffix(text, room) do
     window = min(byte_size(text), room)
     part = binary_part(text, byte_size(text) - window, window)
@@ -228,7 +208,6 @@ defmodule Helyx.UIBlock do
   defp walk_suffix(_part, [], extra, window, room), do: min(window, room - extra)
 
   defp walk_suffix(part, [{pos, 1} | rest], extra, window, room) do
-    # The bytes from `pos` to the end of the window, the escaped one included.
     dist = window - pos
     e = extra_of(:binary.at(part, pos))
 

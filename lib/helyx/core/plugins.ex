@@ -1,7 +1,5 @@
 defmodule Helyx.Core.Plugins do
   @moduledoc false
-  # Resolves the plugin table for one Core instance. Core keeps the table in
-  # the meta of its sessions Registry.
 
   @type table :: %{module() => [module()]}
 
@@ -17,9 +15,6 @@ defmodule Helyx.Core.Plugins do
     end
   end
 
-  # The plugins value is config: this is its boundary check (AGENTS.md). The
-  # checks after it trust the shape: each entry is an Elixir module, listed
-  # once.
   defp check_shape(plugins) do
     if is_list(plugins) and not List.improper?(plugins),
       do: Enum.find_value(plugins, &invalid_plugin/1) || check_unique(plugins),
@@ -88,9 +83,6 @@ defmodule Helyx.Core.Plugins do
     end)
   end
 
-  # The providers whose optional `max_output_tokens?/0` returns `true`; any
-  # other return than a boolean fails the start
-  # (docs/features/output-limit.md, decision 3).
   @spec limit_providers([module()]) ::
           {:ok, [module()]} | {:error, {:invalid_max_output_tokens, module()}}
   def limit_providers(providers) do
@@ -135,7 +127,6 @@ defmodule Helyx.Core.Plugins do
     end
   end
 
-  # The name of a hook is the origin id of its continue message.
   defp name?(plugin), do: Helyx.Message.origin?(Helyx.Message.hook_origin(plugin))
 
   defp limit(plugin, point),

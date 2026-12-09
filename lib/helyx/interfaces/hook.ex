@@ -1,5 +1,4 @@
 defmodule Helyx.Hook do
-  # The most ms of a hook at one point (ADR 0013 §3).
   @max_limit_ms 600_000
 
   @moduledoc """
@@ -83,8 +82,6 @@ defmodule Helyx.Hook do
   def max_limit_ms, do: @max_limit_ms
 
   @doc false
-  # The points: those of a call in the order that its chain runs them,
-  # then the one of the session.
   @spec points() :: [point()]
   def points, do: [:before_tool, :after_tool, :before_settle]
 

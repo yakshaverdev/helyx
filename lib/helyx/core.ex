@@ -1,6 +1,4 @@
 defmodule Helyx.Core do
-  # The default limit of a recall. The most is the prepare budget less the
-  # reserve that the prepare Task keeps after it (`Helyx.Session.Recall`).
   @recall_ms 2_000
 
   @moduledoc """
@@ -57,7 +55,6 @@ defmodule Helyx.Core do
 
   @type name :: atom()
 
-  # The live sessions of one Core (server-management.md, "Bounds").
   @max_sessions 64
 
   @doc "Child spec for a product's supervision tree. Takes `name:`, `plugins:`, `recall_ms:`, `sessions_dir:`, `model:`, and `idle_stop_ms:`."
@@ -115,8 +112,6 @@ defmodule Helyx.Core do
       else: {:error, {:invalid_recall_ms, ms}}
   end
 
-  # The idle stop of a session, in ms: a positive integer up to the largest
-  # time that the timer takes, or nil for no rule (docs/features/idle-unload.md).
   defp check_idle_stop_ms(nil), do: :ok
 
   defp check_idle_stop_ms(ms) when is_integer(ms) and ms > 0 do
@@ -127,8 +122,7 @@ defmodule Helyx.Core do
 
   defp check_idle_stop_ms(_ms), do: {:error, {:invalid_option, :idle_stop_ms}}
 
-  # The folder goes into file paths, as the cwd of a session does. A
-  # relative folder would move with the working directory of the node.
+  # Sessions dir must be absolute so paths do not drift with the node's cwd.
   defp check(_key, nil), do: :ok
 
   defp check(:model, model) when is_binary(model) do
@@ -145,7 +139,6 @@ defmodule Helyx.Core do
 
   defp check(key, _value), do: {:error, {:invalid_option, key}}
 
-  # A session needs a provider. The table holds no empty list.
   defp providers(%{Helyx.Provider => providers}), do: {:ok, providers}
   defp providers(_table), do: {:error, {:missing_plugin, Helyx.Provider}}
 
@@ -156,7 +149,7 @@ defmodule Helyx.Core do
         plugin.child_spec(core: name)
       end
 
-    # The store starts first and stops last, after every session has finished.
+    # Start store first so it stops last, after all sessions finish.
     store_child =
       case Keyword.fetch!(meta, :sessions_dir) do
         nil -> []
@@ -166,22 +159,14 @@ defmodule Helyx.Core do
     children =
       store_child ++
         [
-          # The child spec holds the plugin table, the provider ids, the recall
-          # limit, and the server configuration, so a restart keeps them.
+          # Meta lives in the child spec so Registry restarts preserve it.
           {Registry, keys: :unique, name: sessions_registry(name), meta: meta},
-          # The watchers of the session feed, one entry for each type that a
-          # watcher names (docs/features/session-feed.md). The supervisor stops
-          # its children in reverse order, so the feed outlives the sessions.
+          # Before session_supervisor so the feed outlives stopping sessions.
           {Registry, keys: :duplicate, name: feed_registry(name)},
           {Task.Supervisor, name: task_supervisor(name)},
-          # The memory sync workers, apart from the sessions so that the cap
-          # counts sessions only (#707). It is before the session supervisor, so
-          # it stops after the sessions and takes the batches of their stops.
+          # Separate from session_supervisor so max_children counts only sessions,
+          # and stops after sessions to drain final memory sync batches.
           {DynamicSupervisor, name: sync_supervisor(name), strategy: :one_for_one},
-          # The session process loads a resumed transcript, so the start
-          # message holds no transcript for the supervisor to keep (#103, #589).
-          # The supervisor counts its children one start at a time, so
-          # concurrent starts cannot pass the cap.
           {DynamicSupervisor,
            name: session_supervisor(name), strategy: :one_for_one, max_children: @max_sessions}
         ] ++ plugin_children
@@ -196,36 +181,27 @@ defmodule Helyx.Core do
   end
 
   @doc false
-  # The provider id to module map that Core built at start.
   @spec provider_ids(name()) :: %{String.t() => module()}
   def provider_ids(name), do: meta!(name, :provider_ids)
 
   @doc false
-  # The providers that apply a session's `:max_output_tokens`, which Core
-  # found at start.
   @spec limit_providers(name()) :: [module()]
   def limit_providers(name), do: meta!(name, :limit_providers)
 
   @doc false
-  # The hook modules and their limits of each point, in plugin order.
   @spec hooks(name()) :: %{Helyx.Hook.point() => [{module(), pos_integer()}]}
   def hooks(name), do: meta!(name, :hooks)
 
   @doc false
-  # The limit of a recall, in ms.
   @spec recall_ms(name()) :: pos_integer()
   def recall_ms(name), do: meta!(name, :recall_ms)
 
   @doc false
-  # An option of the server configuration, or nil.
   @spec config(name(), :sessions_dir | :model | :idle_stop_ms) :: String.t() | pos_integer() | nil
   def config(name, key), do: meta!(name, key)
 
-  # Every Core sets these meta keys at start, so `:error` gets the answer of a
-  # missing table, `ArgumentError`, which `Session.set_model/2` rescues. A
-  # Registry start creates its table before it inserts the keys, so a read in
-  # that window gets `:error`. The #462 precommit saw `:error` once after
-  # `Supervisor.stop/1` (#465).
+  # Raise ArgumentError (matching a missing ETS table) so callers like
+  # Session.set_model/2 handle Registry startup/shutdown races uniformly.
   defp meta!(name, key) do
     case Registry.meta(sessions_registry(name), key) do
       {:ok, value} -> value

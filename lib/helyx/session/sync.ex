@@ -1,12 +1,6 @@
 defmodule Helyx.Session.Sync do
   @moduledoc false
-  # The sync worker of one session instance (docs/features/memory.md): a
-  # temporary child of Core's sync supervisor that the session starts with its
-  # instance, and that monitors the session. It calls `sync/2` of the Memory
-  # plugin one chunk at a time, each call in a linked Task with a limit. A
-  # failed call drops its chunk with a notice. After the session ends it
-  # drains the queue for at most `@drain_ms`, within the worker cap below. A
-  # stop with a queue left logs the chunks it drops.
+  # Temporary per-session memory sync worker under Core's sync_supervisor.
 
   use GenServer, restart: :temporary, shutdown: 1_000
 
@@ -16,20 +10,14 @@ defmodule Helyx.Session.Sync do
 
   @chunk_messages 64
   @chunk_bytes 1_048_576
-  # The bounds of the queue; a live batch over them is dropped, a replay never
-  # is.
   @max_chunks 1_024
   @max_bytes 64 * 1_048_576
   @call_ms 30_000
   @drain_ms 30_000
-  # A drain starts only while the sync supervisor runs at most the session cap
-  # plus this many workers.
   @drain_room 64
 
   defstruct [:memory, :opts, :session, :task, queue: :queue.new(), bytes: 0]
 
-  # Starts the worker of the calling session at its instance start. The worker
-  # gets the replay of a resume first, before any turn can start.
   @spec open(State.t()) :: State.t()
   def open(%State{plugins: %{memory: nil}} = state), do: %{state | sync: nil}
 
@@ -53,8 +41,6 @@ defmodule Helyx.Session.Sync do
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
-  # A batch of `%{message:, persisted:}` entries, `:replay` or `:live`. The
-  # send does not wait: the session never blocks on its memory.
   @spec push(pid(), :replay | :live, [Helyx.Memory.entry()]) :: :ok
   def push(_pid, _kind, []), do: :ok
 
@@ -63,7 +49,6 @@ defmodule Helyx.Session.Sync do
     :ok
   end
 
-  # The messages of the turn of the session, at its end or at a stop in it.
   @spec push_turn(State.t()) :: :ok
   def push_turn(%State{sync: nil}), do: :ok
 
@@ -72,8 +57,7 @@ defmodule Helyx.Session.Sync do
 
   def push_turn(_state), do: :ok
 
-  # The trap makes the exit of a sync Task a message, and runs `terminate/2`,
-  # which kills the Task, at a stop of the supervisor.
+  # Trap exits so sync Task exits arrive as messages and terminate/2 kills the Task on shutdown.
   @impl true
   def init({memory, opts, session}) do
     Process.flag(:trap_exit, true)
@@ -111,15 +95,12 @@ defmodule Helyx.Session.Sync do
        do: next(failed(state, reason))
 
   defp info({:call_timeout, ref}, %__MODULE__{task: %Task{ref: ref} = task} = state) do
-    # A reply that came at the limit counts.
     case Task.shutdown(task, :brutal_kill) do
       {:ok, result} -> next(result(state, result))
       _killed -> next(failed(state, :timeout))
     end
   end
 
-  # The session ended: the queue drains, within a bound of time and of draining
-  # workers.
   defp info({:DOWN, _ref, :process, pid, _reason}, %__MODULE__{session: pid} = state) do
     state = %{state | session: nil}
 
@@ -134,13 +115,9 @@ defmodule Helyx.Session.Sync do
 
   defp info(:drain_end, state), do: {:stop, :normal, state}
 
-  # The exit of a sync Task, whose `:DOWN` or reply counts, and the timer of an
-  # ended call, which is left to fire.
   defp info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
   defp info({:call_timeout, _ref}, state), do: {:noreply, state}
 
-  # Every stop with a queue left logs it: the drain limit, the drain cap, and a
-  # Core stop.
   @impl true
   def terminate(_reason, state), do: stop(state)
 
@@ -158,8 +135,7 @@ defmodule Helyx.Session.Sync do
     end
   end
 
-  # The supervisor links each child and its own parent; a call to it could wait
-  # for its stop.
+  # Read supervisor links instead of calling it to avoid deadlocking during supervisor shutdown.
   defp workers(state) do
     sup = Process.whereis(Helyx.Core.sync_supervisor(state.opts[:core]))
     {:links, links} = Process.info(sup, :links)
@@ -192,7 +168,6 @@ defmodule Helyx.Session.Sync do
   defp result(state, {:error, text}) when is_binary(text), do: failed(state, text)
   defp result(state, other), do: failed(state, {:bad_sync, other})
 
-  # The chunk of the ended call leaves the queue.
   defp done(state) do
     {{:value, {_chunk, bytes}}, queue} = :queue.out(state.queue)
     %{state | queue: queue, bytes: state.bytes - bytes, task: nil}
@@ -205,8 +180,6 @@ defmodule Helyx.Session.Sync do
     done(state)
   end
 
-  # The notice is always a log line, and goes to the session until the worker
-  # handles its end.
   defp notice(state, what, entries) do
     count = length(entries)
 
@@ -222,8 +195,6 @@ defmodule Helyx.Session.Sync do
 
   defp unsaved(entries), do: Enum.count(entries, &(not &1.persisted))
 
-  # Chunks of at most @chunk_messages entries and @chunk_bytes, with their
-  # bytes; an entry over @chunk_bytes goes alone.
   defp chunks(entries) do
     entries
     |> Enum.chunk_while(

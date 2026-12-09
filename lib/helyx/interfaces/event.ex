@@ -59,8 +59,6 @@ defmodule Helyx.Event do
           | :ask_end
           | :ui_block
 
-  # Every type of `type/0`, in the order above. A watcher of the session feed
-  # names some of them (`Helyx.Sessions.watch/2`).
   @types [
     :turn_start,
     :turn_end,

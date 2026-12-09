@@ -120,9 +120,7 @@ defmodule Helyx.Session.Hands do
   @impl true
   def handle_info(message, state), do: info(message, state)
 
-  # A handle from a Task that was already killed is dropped: the tool frees the
-  # resource when its Task dies (`Helyx.Tool.hold/1`). A tool with no
-  # `release/3` gets `:no_release`, and `Helyx.Tool.hold/1` raises in its Task.
+  # Drop holds from already-killed Tasks; plugins clean up on Task exit.
   defp call({:hold, handle}, {pid, _tag}, state) do
     case State.holding(state, pid) do
       nil ->
@@ -137,7 +135,6 @@ defmodule Helyx.Session.Hands do
     end
   end
 
-  # The caller released these handles itself (`Helyx.Tool.unhold/1`).
   defp call({:unhold, handles}, {pid, _tag}, state) do
     case State.task(state, pid) do
       nil ->
@@ -148,8 +145,7 @@ defmodule Helyx.Session.Hands do
     end
   end
 
-  # The live runs are the other Tasks with a place: a second call of the Task
-  # keeps its own place, so the limit does not count it.
+  # Exclude this Task's ref so repeated background/0 calls reuse its slot.
   defp call(:background, {pid, _tag}, state) do
     with {ref, %Entry{kind: kind} = entry} <- State.tool_call(state, pid),
          {:ok, id} <-
@@ -162,13 +158,8 @@ defmodule Helyx.Session.Hands do
     end
   end
 
-  # The idle stop of the session counts the live background runs before it
-  # unloads (docs/features/idle-unload.md).
   defp call(:live_runs, _from, state), do: {:reply, State.live_runs(state), state}
 
-  # The start answer of a background run: the result of its call. The Task
-  # leaves its turn but keeps its id, so the abort or the failure of the turn
-  # can revoke the run. A Task that a cancel killed gets no reply.
   defp call({:started, {status, text}}, {pid, _tag}, state) do
     case State.tool_call(state, pid) do
       {ref, %Entry{kind: {:placed, _call_id, id}} = entry} ->
@@ -181,12 +172,10 @@ defmodule Helyx.Session.Hands do
     end
   end
 
-  # A hook of the chain of the calling call or chain Task (`Hooks`); the answer
-  # comes after the release of the hook's handles.
   defp call({:hook, request}, {pid, _tag} = from, state),
     do: {:noreply, Hooks.start(state, from, pid, request)}
 
-  # The background runs of the turn keep their lease for a revoke.
+  # Keep background runs alive across normal turn cancel; only :revoke kills them.
   defp call({:cancel, turn_id}, _from, state) do
     refs =
       for {ref, %Entry{turn_id: ^turn_id, kind: kind}} <- state.tasks,
@@ -197,11 +186,6 @@ defmodule Helyx.Session.Hands do
     {:reply, Release.error(left) || :ok, state}
   end
 
-  # The abort or the failure of the turn revokes the lease of its background
-  # runs: each Task ends, its handles get a release with `:cancel`, and its end
-  # never arrives, so no later turn takes it (ADR 0014, invariant 4). The ids
-  # are the runs that gave their start answer, the ones the session counts; a
-  # Task that a release left unconfirmed is still answered.
   defp call({:revoke, turn_id}, _from, state) do
     refs = for {ref, %Entry{turn_id: ^turn_id}} <- state.tasks, do: ref
     ids = for {_ref, %Entry{turn_id: ^turn_id, kind: {:run, id}}} <- state.tasks, do: id
@@ -209,16 +193,13 @@ defmodule Helyx.Session.Hands do
     {:reply, {:revoked, ids, Release.error(left)}, state}
   end
 
-  # The stop of the session: no Task outlives the hands unreleased.
   defp call({:stop, deadline}, _from, state) do
     ms = max(deadline - System.monotonic_time(:millisecond), 0)
     {left, state} = End.finish(state, Map.keys(state.tasks), :cancel, ms, true)
-    # The log gets each handle that stays held; the stop answers them.
     Release.error(left)
     {:stop, :shutdown, state.unconfirmed, state}
   end
 
-  # The kind of a call Task that took its place from `background/0`.
   defp placed({:call, call_id}, id), do: {:placed, call_id, id}
   defp placed({:placed, call_id, _place}, id), do: {:placed, call_id, id}
 
@@ -236,8 +217,7 @@ defmodule Helyx.Session.Hands do
       if state.unconfirmed != [] do
         {{:error, Outcome.refusal()}, state}
       else
-        # The kill is armed at the OTP timer server as the Task's first act;
-        # `fun` gets the timer ref, before any plugin code runs.
+        # Arm connect kill inside the Task before running any plugin code.
         ms = state.connect_ms
 
         body = fn ->
@@ -278,10 +258,7 @@ defmodule Helyx.Session.Hands do
     {:noreply, End.deliver(ref, {:exit, reason}, state)}
   end
 
-  # A Task's exit signal (its reply or :DOWN carries the outcome), or a reply or
-  # :DOWN for a Task that was already delivered. The session's exit never lands
-  # here: it is the parent, and a trapped parent exit stops the GenServer
-  # before handle_info.
+  # Ignore Task EXIT signals (handled via reply/:DOWN); trapped parent exits stop GenServer before handle_info.
   defp info(_message, state), do: {:noreply, state}
 
   @impl true
@@ -290,7 +267,6 @@ defmodule Helyx.Session.Hands do
     :ok
   end
 
-  # A fixed error needs no Task: it is answered at once, as a refusal is.
   defp start(state, turn_id, %ToolCall{} = call, context) do
     cwd = state.cwd
     hooks = state.hooks
@@ -321,10 +297,6 @@ defmodule Helyx.Session.Hands do
   end
 
   @doc false
-  # Spawns the Task of `kind` (`Helyx.Session.Hands.Entry`) for the turn
-  # `turn_id`, which is nil for the three Tasks that no turn owns, and the
-  # plugin `tool` whose `release/3` gets its handles, which is nil for a chain
-  # Task.
   def spawn_task(state, kind, turn_id, tool, fun) do
     hands = self()
     session = state.session
@@ -332,13 +304,10 @@ defmodule Helyx.Session.Hands do
     task =
       Task.Supervisor.async(Helyx.Core.task_supervisor(state.core), fn ->
         Process.put(:helyx_hands, hands)
-        # For `Helyx.Tool.transcript/0`.
         Process.put(:helyx_session, session)
         fun.()
       end)
 
-    # A call or hook Task waits for the session's go, which the session sends
-    # once it handled this record (`Helyx.Session.Ask.await_go/0`).
     if asker = Ask.asker(kind), do: send(session, {:asker, turn_id, task.pid, asker})
 
     entry = %Entry{task: task, kind: kind, turn_id: turn_id, tool: tool}
