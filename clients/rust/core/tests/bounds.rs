@@ -26,6 +26,9 @@ fn the_client_has_the_bounds_of_the_file() {
         ("stop", "stop"),
         ("worktrees.list", "worktrees.list"),
         ("worktrees.remove", "worktrees.remove"),
+        ("git.diff", "git.diff"),
+        ("git.commit", "git.commit"),
+        ("git.push", "git.push"),
     ] {
         let ms = operation::deadline(op).unwrap().as_millis() as u64;
         assert_eq!(ms, int(deadlines, key), "{op}");

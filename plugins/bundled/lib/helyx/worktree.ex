@@ -535,7 +535,13 @@ defmodule Helyx.Worktree do
     end
   end
 
-  defp git(args, cwd, limit, opts) do
+  @doc false
+  # The bounded git runner, shared with `Helyx.Git`: the output is kept by
+  # `:keep` (`{:head, bytes}` or `{:tail, bytes}`), and `hold: false`
+  # releases each group at its end (ADR 0004).
+  @spec git([String.t()], Path.t(), pos_integer(), keyword()) ::
+          {:ok, binary(), non_neg_integer()} | {:timeout, binary()} | {:error, String.t()}
+  def git(args, cwd, limit, opts) do
     case System.find_executable("git") do
       nil -> {:error, "git is not on PATH: a worktree needs git"}
       exe -> run([exe | args], cwd, limit, Keyword.take(opts, [:hold, :env, :keep]))

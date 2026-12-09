@@ -71,6 +71,29 @@ defmodule Helyx.Transport.WebSocketWorktreeTest do
     assert text =~ "helyx/taken exists already"
   end
 
+  test "git.diff shows a change, git.commit commits it, and git.push without origin fails",
+       %{repo: repo, socket: socket} do
+    git!(repo, ["config", "user.name", "t"])
+    git!(repo, ["config", "user.email", "t@t"])
+    File.write!(Path.join(repo, "a.txt"), "a\n")
+
+    assert %{"ok" => true, "result" => %{"diff" => "", "truncated" => false, "files" => files}} =
+             Client.request(socket, "1", "git.diff", %{"cwd" => repo})
+
+    assert [%{"path" => "a.txt", "status" => "untracked", "added" => nil}] = files
+
+    assert %{"ok" => true, "result" => %{"sha" => sha}} =
+             Client.request(socket, "2", "git.commit", %{"cwd" => repo, "message" => "add a"})
+
+    assert byte_size(sha) == 40
+
+    assert %{"ok" => true, "result" => %{"files" => []}} =
+             Client.request(socket, "3", "git.diff", %{"cwd" => repo})
+
+    assert %{"ok" => false, "error" => %{"code" => "failed"}} =
+             Client.request(socket, "4", "git.push", %{"cwd" => repo})
+  end
+
   defp git!(dir, args) do
     {_out, 0} =
       System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t" | args],

@@ -2,6 +2,7 @@
 //! wire-protocol.md`, "Operations"): `prompt`, `steer`, `follow_up`, `abort`,
 //! `stop`, `set_model`, `compact`, the answer of an ask, `start`, `resume`,
 //! `sessions.saved`, `providers.list`, `worktrees.list`, `worktrees.remove`,
+//! `git.diff`, `git.commit`, `git.push`,
 //! and `session.organize`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
@@ -102,6 +103,22 @@ enum Request {
         path: String,
         force: bool,
     },
+    /// The diff of the repository of a folder.
+    GitDiff {
+        cwd: String,
+        scope: DiffScope,
+        base: Option<String>,
+    },
+    /// A commit of every change, or of `paths` only.
+    GitCommit {
+        cwd: String,
+        message: String,
+        paths: Option<Vec<String>>,
+    },
+    /// A push of the current branch.
+    GitPush {
+        cwd: String,
+    },
     /// An inbox triage of a record of a Hub (`docs/features/hub.md`, "Inbox").
     Organize {
         session: String,
@@ -129,6 +146,25 @@ pub struct NewWorktree {
     pub branch: String,
     pub base: Option<String>,
     pub start_from_origin: bool,
+}
+
+/// The scope of a `git.diff`: the work tree and the index against `HEAD`,
+/// or the commits of the branch since its base.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiffScope {
+    #[default]
+    Uncommitted,
+    Branch,
+}
+
+impl DiffScope {
+    /// The `scope` of the params.
+    pub fn name(self) -> &'static str {
+        match self {
+            DiffScope::Uncommitted => "uncommitted",
+            DiffScope::Branch => "branch",
+        }
+    }
 }
 
 /// The action of a `session.organize`. A time is in Unix seconds.
@@ -195,8 +231,14 @@ pub enum Invalid {
     /// first and no `..`.
     Branch,
     /// A base that is empty, over `MAX_BASE_BYTES`, starts with `-`, or has
-    /// a NUL byte.
+    /// a NUL byte; or a base of a `git.diff` whose scope is not `Branch`.
     Base,
+    /// A commit message that is blank, has a NUL byte, or is over
+    /// `MAX_TEXT_BYTES`.
+    Message,
+    /// A list of commit paths that is empty, or a path that is empty or has
+    /// a NUL byte.
+    Paths,
 }
 
 impl Invalid {
@@ -216,6 +258,8 @@ impl Invalid {
                 "the branch must be 1 to 64 bytes of a-z, 0-9, '.', '_', '/', and '-'"
             }
             Invalid::Base => "the base must be a commit name of at most 256 bytes",
+            Invalid::Message => "the commit message is blank or too large",
+            Invalid::Paths => "the paths must be a list of names that are not empty",
         }
     }
 }
@@ -378,6 +422,54 @@ impl Operation {
         }))
     }
 
+    /// A `git.diff` of the repository of `cwd`; a `base` needs
+    /// `DiffScope::Branch`.
+    pub fn git_diff(cwd: &str, scope: DiffScope, base: Option<&str>) -> Result<Operation, Invalid> {
+        folder(cwd)?;
+        if let Some(base) = base {
+            commit(base)?;
+            if scope != DiffScope::Branch {
+                return Err(Invalid::Base);
+            }
+        }
+        Ok(Operation(Request::GitDiff {
+            cwd: cwd.to_owned(),
+            scope,
+            base: base.map(str::to_owned),
+        }))
+    }
+
+    /// A `git.commit` of every change of `cwd`, or of `paths` only.
+    pub fn git_commit(
+        cwd: &str,
+        message: &str,
+        paths: Option<Vec<String>>,
+    ) -> Result<Operation, Invalid> {
+        folder(cwd)?;
+        if message.trim().is_empty() || message.contains('\0') || message.len() > MAX_TEXT_BYTES {
+            return Err(Invalid::Message);
+        }
+        if let Some(paths) = &paths {
+            let bad = |path: &String| path.is_empty() || path.contains('\0');
+            if paths.is_empty() || paths.iter().any(bad) {
+                return Err(Invalid::Paths);
+            }
+        }
+        Ok(Operation(Request::GitCommit {
+            cwd: cwd.to_owned(),
+            message: message.to_owned(),
+            paths,
+        }))
+    }
+
+    /// A `git.push` of the current branch of `cwd`.
+    pub fn git_push(cwd: &str) -> Result<Operation, Invalid> {
+        folder(cwd)?;
+        Ok(Operation(Request::GitPush {
+            cwd: cwd.to_owned(),
+        }))
+    }
+
     /// A `session.organize` of the record of `session` under a Hub.
     pub fn session_organize(session: &str, action: Organize) -> Operation {
         Operation(Request::Organize {
@@ -412,6 +504,9 @@ impl Operation {
             Request::Providers => "providers.list",
             Request::WorktreesList { .. } => "worktrees.list",
             Request::WorktreesRemove { .. } => "worktrees.remove",
+            Request::GitDiff { .. } => "git.diff",
+            Request::GitCommit { .. } => "git.commit",
+            Request::GitPush { .. } => "git.push",
             Request::Organize { .. } => "session.organize",
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
@@ -437,6 +532,9 @@ impl Operation {
             | Request::Providers
             | Request::WorktreesList { .. }
             | Request::WorktreesRemove { .. }
+            | Request::GitDiff { .. }
+            | Request::GitCommit { .. }
+            | Request::GitPush { .. }
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe => None,
         }
@@ -506,6 +604,32 @@ impl Operation {
                 false => object([("path", path.as_str().into())]),
                 true => object([("path", path.as_str().into()), ("force", Json::Bool(true))]),
             },
+            Request::GitDiff { cwd, scope, base } => {
+                let mut pairs: Vec<(String, Json)> = vec![
+                    ("cwd".to_owned(), cwd.as_str().into()),
+                    ("scope".to_owned(), scope.name().into()),
+                ];
+                if let Some(base) = base {
+                    pairs.push(("base".to_owned(), base.as_str().into()));
+                }
+                Json::Object(pairs)
+            }
+            Request::GitCommit {
+                cwd,
+                message,
+                paths,
+            } => {
+                let mut pairs: Vec<(String, Json)> = vec![
+                    ("cwd".to_owned(), cwd.as_str().into()),
+                    ("message".to_owned(), message.as_str().into()),
+                ];
+                if let Some(paths) = paths {
+                    let paths = paths.iter().map(|path| path.as_str().into()).collect();
+                    pairs.push(("paths".to_owned(), Json::Array(paths)));
+                }
+                Json::Object(pairs)
+            }
+            Request::GitPush { cwd } => object([("cwd", cwd.as_str().into())]),
             Request::Resume { id } => object([("id", id.as_str().into())]),
             Request::ResumeFolder { cwd } => object([("cwd", cwd.as_str().into())]),
             Request::Saved(saved) => {
@@ -555,6 +679,9 @@ pub fn deadline(op: &str) -> Option<Duration> {
         "sessions.saved" => 15_000,
         "worktrees.list" => 30_000,
         "worktrees.remove" => 95_000,
+        "git.diff" => 65_000,
+        "git.commit" => 95_000,
+        "git.push" => 80_000,
         "subscribe" => 5_000,
         _ => 6_000,
     };

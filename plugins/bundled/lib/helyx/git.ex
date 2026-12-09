@@ -1,0 +1,236 @@
+defmodule Helyx.Git do
+  @moduledoc false
+  # The git of the diff drawer: the ops `git.diff`, `git.commit`, and
+  # `git.push` (`docs/features/wire-protocol.md`). Each command runs on the
+  # bounded runner of `Helyx.Worktree`; with `hold: false` it releases its
+  # process group at its end (ADR 0004).
+
+  alias Helyx.Worktree
+
+  @git_ms 15_000
+  # A commit runs its hooks, and a push its network: both get longer.
+  @long_ms 60_000
+  @diff_bytes 524_288
+  @list_bytes 262_144
+  @output_bytes 4_096
+  @max_files 1_000
+  @max_paths 1_000
+  @max_base_bytes 256
+
+  @doc false
+  def diff_bytes, do: @diff_bytes
+
+  @doc false
+  def max_files, do: @max_files
+
+  @typedoc "A changed file; `added` and `removed` are nil for a binary or untracked file."
+  @type file :: %{
+          path: String.t(),
+          status: String.t(),
+          added: non_neg_integer() | nil,
+          removed: non_neg_integer() | nil
+        }
+
+  @doc """
+  The unified diff of the repository of `cwd`, at most `diff_bytes/0`, and
+  its changed files, at most `max_files/0`. `truncated` is true when either
+  was cut.
+
+  The option `:scope` is `"uncommitted"` (the default: the work tree and the
+  index against `HEAD`, and the untracked files in the list) or `"branch"`
+  (the commits of `HEAD` since its merge base with `:base`; with no base,
+  `origin/HEAD`, else the upstream, else `HEAD`). Takes `:hold`.
+  """
+  @spec diff(Path.t(), keyword()) ::
+          {:ok, %{diff: String.t(), truncated: boolean(), files: [file()]}}
+          | {:error, String.t()}
+  def diff(cwd, opts \\ []) do
+    cwd = Path.expand(cwd)
+    scope = Keyword.get(opts, :scope, "uncommitted")
+
+    with {:ok, range} <- range(cwd, scope, Keyword.get(opts, :base), opts),
+         {:ok, patch} <-
+           run(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-renames", range, "--"], opts,
+             keep: {:head, @diff_bytes + 1}
+           ),
+         {:ok, stat} <-
+           run(cwd, ["diff", "--no-renames", "--raw", "--numstat", "-z", range, "--"], opts,
+             keep: {:head, @list_bytes}
+           ),
+         {:ok, untracked} <- untracked(cwd, scope, opts) do
+      {files, cut} = files(stat, untracked)
+
+      {:ok,
+       %{
+         diff: Helyx.Text.cap(patch, @diff_bytes, :head),
+         truncated: byte_size(patch) > @diff_bytes or cut,
+         files: files
+       }}
+    end
+  end
+
+  @doc """
+  Stages every change, or only `:paths`, and commits it with `message`.
+  Answers the sha of the new commit. Takes `:hold`.
+  """
+  @spec commit(Path.t(), String.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def commit(cwd, message, opts \\ []) do
+    cwd = Path.expand(cwd)
+
+    with :ok <- check_message(message),
+         {:ok, paths} <- check_paths(Keyword.get(opts, :paths)),
+         {:ok, _out} <- run(cwd, ["add", "-A", "--" | paths], opts),
+         {:ok, _out} <-
+           run(cwd, ["commit", "--quiet", "-m", message, "--" | paths], opts, limit: @long_ms),
+         {:ok, sha} <- run(cwd, ["rev-parse", "HEAD"], opts) do
+      {:ok, String.trim(sha)}
+    end
+  end
+
+  @doc """
+  Pushes the current branch to its upstream, or to `origin` with
+  `--set-upstream` when it has none. Answers the end of the git output.
+  Takes `:hold`.
+  """
+  @spec push(Path.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def push(cwd, opts \\ []) do
+    cwd = Path.expand(cwd)
+
+    args =
+      if verified?(cwd, "@{upstream}", opts),
+        do: ["push"],
+        else: ["push", "--set-upstream", "origin", "HEAD"]
+
+    with {:ok, out} <- run(cwd, args, opts, limit: @long_ms) do
+      {:ok, tail(out)}
+    end
+  end
+
+  defp range(_cwd, "uncommitted", nil, _opts), do: {:ok, "HEAD"}
+  defp range(_cwd, "uncommitted", _base, _opts), do: {:error, "a base needs the scope branch"}
+
+  defp range(cwd, "branch", nil, opts) do
+    base = Enum.find(["origin/HEAD", "@{upstream}"], "HEAD", &verified?(cwd, &1, opts))
+    {:ok, base <> "...HEAD"}
+  end
+
+  defp range(_cwd, "branch", base, _opts) do
+    cond do
+      base == "" -> {:error, "the base must be a commit name"}
+      byte_size(base) > @max_base_bytes -> {:error, "the base is over #{@max_base_bytes} bytes"}
+      String.starts_with?(base, "-") -> {:error, "the base must not start with '-'"}
+      String.contains?(base, <<0>>) -> {:error, "the base must have no NUL byte"}
+      true -> {:ok, base <> "...HEAD"}
+    end
+  end
+
+  defp verified?(cwd, ref, opts) do
+    args = ["-C", cwd, "rev-parse", "--verify", "--quiet", ref]
+    match?({:ok, _out, 0}, Worktree.git(args, cwd, @git_ms, Keyword.take(opts, [:hold])))
+  end
+
+  defp untracked(cwd, "uncommitted", opts),
+    do:
+      run(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], opts,
+        keep: {:head, @list_bytes}
+      )
+
+  defp untracked(_cwd, _scope, _opts), do: {:ok, ""}
+
+  # `--raw --numstat -z` gives `:<modes> <shas> <status>\0<path>\0` per file,
+  # then `<added>\t<removed>\t<path>\0`; a binary file counts `-`.
+  defp files(stat, untracked) do
+    {raw, counts} = parse(tokens(stat), [], %{})
+
+    files =
+      Enum.map(raw, fn {status, path} ->
+        {added, removed} = Map.get(counts, path, {nil, nil})
+        %{path: clean(path), status: status, added: added, removed: removed}
+      end) ++
+        Enum.map(
+          tokens(untracked),
+          &%{path: clean(&1), status: "untracked", added: nil, removed: nil}
+        )
+
+    cut = byte_size(stat) >= @list_bytes or byte_size(untracked) >= @list_bytes
+    {Enum.take(files, @max_files), cut or length(files) > @max_files}
+  end
+
+  defp tokens(out), do: String.split(out, <<0>>, trim: true)
+
+  defp parse([":" <> raw, path | rest], files, counts),
+    do: parse(rest, [{status(raw), path} | files], counts)
+
+  defp parse([numstat | rest], files, counts) do
+    case String.split(numstat, "\t", parts: 3) do
+      [added, removed, path] ->
+        parse(rest, files, Map.put(counts, path, {count(added), count(removed)}))
+
+      _other ->
+        parse(rest, files, counts)
+    end
+  end
+
+  defp parse([], files, counts), do: {Enum.reverse(files), counts}
+
+  defp status(raw) do
+    case raw |> String.split(" ") |> List.last() do
+      "A" <> _ -> "added"
+      "D" <> _ -> "deleted"
+      _other -> "modified"
+    end
+  end
+
+  defp count("-"), do: nil
+
+  defp count(text) do
+    case Integer.parse(text) do
+      {n, ""} -> n
+      _other -> nil
+    end
+  end
+
+  defp clean(path), do: String.replace_invalid(path)
+
+  defp check_message(message) do
+    cond do
+      String.trim(message) == "" -> {:error, "the commit message is empty"}
+      String.contains?(message, <<0>>) -> {:error, "the commit message has a NUL byte"}
+      true -> :ok
+    end
+  end
+
+  defp check_paths(nil), do: {:ok, []}
+  defp check_paths([]), do: {:error, "the paths are empty: leave them out to commit every change"}
+
+  defp check_paths(paths) when length(paths) > @max_paths,
+    do: {:error, "over #{@max_paths} paths"}
+
+  defp check_paths(paths) do
+    if Enum.all?(paths, &(&1 != "" and not String.contains?(&1, <<0>>))),
+      do: {:ok, paths},
+      else: {:error, "a path is empty or has a NUL byte"}
+  end
+
+  defp run(cwd, [command | _] = args, opts, run_opts \\ []) do
+    limit = Keyword.get(run_opts, :limit, @git_ms)
+    env = [env: [{"GIT_TERMINAL_PROMPT", "0"}]]
+    git_opts = Keyword.take(opts, [:hold]) ++ Keyword.take(run_opts, [:keep]) ++ env
+
+    case Worktree.git(["-C", cwd | args], cwd, limit, git_opts) do
+      {:ok, out, 0} ->
+        {:ok, out}
+
+      {:ok, out, status} ->
+        {:error, "git #{command} failed with the exit status #{status}: " <> tail(out)}
+
+      {:timeout, out} ->
+        {:error, "git #{command} did not finish in time: the group was released: " <> tail(out)}
+
+      {:error, text} ->
+        {:error, text}
+    end
+  end
+
+  defp tail(out), do: Helyx.Text.cap(out, @output_bytes, :tail)
+end

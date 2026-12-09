@@ -70,6 +70,9 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
 | `worktrees.list` | `{cwd}` | `{worktrees: [worktree]}`: the worktrees of the repository of `cwd`, the main checkout first; `ahead` and `behind` count against the upstream, null with none | `failed`, with the reason as `text` |
 | `worktrees.remove` | `{path, force?}`: a worktree under the worktree root of the server | `{}`; the branch stays | `dirty_worktree` for a changed or untracked file with no `force`; `failed`, with the reason as `text` |
+| `git.diff` | `{cwd, scope?, base?}`: `scope` is `"uncommitted"` (default: the work tree and the index against `HEAD`) or `"branch"` (the commits since the merge base of `HEAD` with `base`; with no `base`, `origin/HEAD`, else the upstream, else `HEAD`); `base` needs `"branch"` | `{diff, truncated, files: [git_file]}`: the unified diff, at most 524,288 bytes, and at most 1,000 files; `"uncommitted"` lists the untracked files too, with no lines in `diff`; `added` and `removed` are null for a binary or untracked file; `truncated` is true when either was cut | `failed`, with the reason as `text` |
+| `git.commit` | `{cwd, message, paths?}`: with no `paths`, every change of the work tree, untracked files too; with `paths`, only those | `{sha}`: the new commit | `failed`, with the reason as `text` (also nothing to commit) |
+| `git.push` | `{cwd}` | `{output}`: the end of the git output, at most 4,096 bytes. A branch with no upstream pushes to `origin` with `--set-upstream` | `failed`, with the reason as `text` |
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
@@ -131,6 +134,9 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `start`, `resume` | none (#834, decision of the owner of 2026-11-06) | the open runs in `Helyx.Sessions.start/2` or `resume/2` against `Helyx.Store` SQLite, and the client waits for the answer while the connection lives (`docs/features/tui-attach.md`, decision 17). Before the open, the tool checks run in the worker (`Helyx.Tool.check_available/1`, no timeout of its own): accepted hole, a check that blocks holds the request until the connection closes. The worker counts against the 16 requests in flight until it ends. A close of the connection kills the workers, which are linked to it; a session whose caller ended during its open stops after the open. |
 | `worktrees.list` | 30,000 ms | one `git worktree list`, then one `git status` of each worktree, at most 64; a repository with more or slower worktrees answers `timeout` |
 | `worktrees.remove` | 95,000 ms | at most three git commands of `Helyx.Worktree.git_ms/0`, 30,000 ms each: a `git status`, the `git worktree remove`, and the `git worktree prune`; and a margin of 5,000 ms |
+| `git.diff` | 65,000 ms | at most four git commands of 15,000 ms each (`Helyx.Git`): the base of `"branch"` (at most two) or the untracked files of `"uncommitted"`, the diff, and its file list; and a margin of 5,000 ms |
+| `git.commit` | 95,000 ms | a `git add` of 15,000 ms, a `git commit` of 60,000 ms with its hooks, and a `git rev-parse` of 15,000 ms; and a margin of 5,000 ms |
+| `git.push` | 80,000 ms | the check of the upstream, 15,000 ms, and a `git push` of 60,000 ms; and a margin of 5,000 ms |
 | `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
 | `subscribe` | the call timeout of 5,000 ms (`lib/helyx/session.ex`, `@call_timeout_ms`) | the subscription process answers the exit as `timeout` |
 | every other operation | 6,000 ms | an operation on one session is one session call with the call timeout of 5,000 ms, whose exit the worker answers as `timeout`; `sessions.live` (`Helyx.Sessions.list_live/1`, #657) answers within the same deadline; the 1,000 ms margin is for load |
@@ -223,6 +229,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "session.organize"
    | "records.subscribe" | "records.unsubscribe"
    | "worktrees.list" | "worktrees.remove"
+   | "git.diff" | "git.commit" | "git.push"
 
 params.sessions.live   = {}
 params.providers.list  = {}
@@ -278,6 +285,9 @@ params.records.subscribe    = {}
 params.records.unsubscribe  = {}
 params.worktrees.list       = {cwd: string}
 params.worktrees.remove     = {path: string, force?: bool}
+params.git.diff             = {cwd: string, scope?: "uncommitted" | "branch", base?: string}
+params.git.commit           = {cwd: string, message: string, paths?: [string]}
+params.git.push             = {cwd: string}
 
 result.sessions.live  = {sessions: [live_session]}
 result.providers.list = {providers: [provider]}
@@ -309,6 +319,9 @@ result.records.subscribe   = {records: [record], more: bool}
 result.records.unsubscribe = {}
 result.worktrees.list      = {worktrees: [worktree]}
 result.worktrees.remove    = {}
+result.git.diff            = {diff: string, truncated: bool, files: [git_file]}
+result.git.commit          = {sha: string}
+result.git.push            = {output: string}
 
 live_session  = {id: string, instance_id: string, cwd: string, model: string,
                  status: "idle" | "running"}
@@ -317,6 +330,8 @@ provider      = {id: string, kind: "api" | "harness", available: bool, models: [
 peer          = {kind: "hands" | "client", name: name, created_at: int, connected: bool}
 worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
                  ahead: int | null, behind: int | null}
+git_file      = {path: string, status: "added" | "modified" | "deleted" | "untracked",
+                 added: int | null, removed: int | null}
 
 user     = {id: string, name: string}
 # project: null for a user who does not own the record (the project is the owner's)
@@ -473,7 +488,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, #979, `docs/features/worktree-sessions.md`, `docs/features/hub.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, the operations `worktrees.list` and `worktrees.remove` with the shape `worktree`, and the error code `dirty_worktree`. It also adds the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, and derived `inbox` and `unread`), the operation `session.organize`, and the optional `actor` of `prompt`, `steer`, `follow_up`, and `answer` (kept on the user message and on `ask_end`). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
+23. **Protocol 16** (#981, #979, `docs/features/worktree-sessions.md`, `docs/features/hub.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, the operations `worktrees.list` and `worktrees.remove` with the shape `worktree`, and the error code `dirty_worktree`. It also adds the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, and derived `inbox` and `unread`), the operation `session.organize`, the operations `git.diff`, `git.commit`, and `git.push` with the shape `git_file` (#982), and the optional `actor` of `prompt`, `steer`, `follow_up`, and `answer` (kept on the user message and on `ask_end`). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
 
 ## Bounds
 
