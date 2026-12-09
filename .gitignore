@@ -36,3 +36,7 @@ clients/ios/Bindings/
 clients/ios/Rust/
 clients/ios/build/
 clients/ios/*.log
+
+# The Tauri desktop app (clients/desktop)
+clients/desktop/node_modules/
+clients/desktop/dist/

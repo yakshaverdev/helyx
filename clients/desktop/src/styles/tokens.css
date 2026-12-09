@@ -1,0 +1,139 @@
+/* Design tokens of Helyx Code (docs/features/helyx-code-design.md §2).
+   Dark is the default; light follows the system unless `data-theme` pins one.
+   Every text/background pair used for body or secondary text is >= 4.5:1. */
+
+:root {
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --fs-micro: 11px;
+  --fs-small: 12px;
+  --fs-ui: 13px;
+  --fs-body: 14px;
+  --fs-section: 16px;
+  --fs-title: 20px;
+  --lh-body: 1.55;
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+
+  --r-control: 6px;
+  --r-card: 8px;
+  --r-float: 12px;
+  --r-pill: 999px;
+
+  --titlebar-h: 38px;
+  --sidebar-w: 260px;
+  --drawer-w: 400px;
+  --stage-w: 720px;
+  --welcome-w: 580px;
+  --palette-w: 540px;
+  --traffic-light-inset: 76px;
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+
+  --bg-canvas: #111214;
+  --bg-sidebar: #16171a;
+  --bg-titlebar: #141518;
+  --bg-elevated: #1c1e22;
+  --bg-hover: #23262b;
+  --bg-selected: #272b33;
+  --border-subtle: #262930;
+  --border-strong: #343842;
+  --border-focus: #5b8def;
+
+  --text-primary: #eceef2;
+  --text-secondary: #9ca3af;
+  --text-muted: #8b93a1;
+  --text-on-accent: #0b1220;
+
+  --accent: #5b8def;
+  --accent-soft: rgba(91, 141, 239, 0.16);
+  --status-working: #60a5fa;
+  --status-waiting: #f59e0b;
+  --status-waiting-soft: rgba(245, 158, 11, 0.14);
+  --status-success: #34d399;
+  --status-error: #f87171;
+  --status-error-soft: rgba(248, 113, 113, 0.14);
+  --diff-add-bg: #132b21;
+  --diff-del-bg: #31181c;
+  --diff-add-text: #7ee2b4;
+  --diff-del-text: #fca5a5;
+
+  --shadow-float: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-drawer: -12px 0 32px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.5);
+
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg-canvas: #ffffff;
+    --bg-sidebar: #f6f7f9;
+    --bg-titlebar: #f3f4f6;
+    --bg-elevated: #ffffff;
+    --bg-hover: #eceef2;
+    --bg-selected: #e4e8f0;
+    --border-subtle: #e2e5ec;
+    --border-strong: #cdd2dc;
+    --border-focus: #2563eb;
+    --text-primary: #111318;
+    --text-secondary: #4b5563;
+    --text-muted: #5a6270;
+    --text-on-accent: #ffffff;
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.1);
+    --status-working: #2563eb;
+    --status-waiting: #b45309;
+    --status-waiting-soft: rgba(217, 119, 6, 0.12);
+    --status-success: #047857;
+    --status-error: #dc2626;
+    --status-error-soft: rgba(220, 38, 38, 0.08);
+    --diff-add-bg: #dcfce7;
+    --diff-del-bg: #fee2e2;
+    --diff-add-text: #065f46;
+    --diff-del-text: #991b1b;
+    --shadow-float: 0 12px 32px rgba(17, 19, 24, 0.12), 0 2px 6px rgba(17, 19, 24, 0.08);
+    --shadow-drawer: -12px 0 32px rgba(17, 19, 24, 0.12);
+    --scrim: rgba(17, 19, 24, 0.28);
+    color-scheme: light;
+  }
+}
+
+:root[data-theme="light"] {
+  --bg-canvas: #ffffff;
+  --bg-sidebar: #f6f7f9;
+  --bg-titlebar: #f3f4f6;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eceef2;
+  --bg-selected: #e4e8f0;
+  --border-subtle: #e2e5ec;
+  --border-strong: #cdd2dc;
+  --border-focus: #2563eb;
+  --text-primary: #111318;
+  --text-secondary: #4b5563;
+  --text-muted: #5a6270;
+  --text-on-accent: #ffffff;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --status-working: #2563eb;
+  --status-waiting: #b45309;
+  --status-waiting-soft: rgba(217, 119, 6, 0.12);
+  --status-success: #047857;
+  --status-error: #dc2626;
+  --status-error-soft: rgba(220, 38, 38, 0.08);
+  --diff-add-bg: #dcfce7;
+  --diff-del-bg: #fee2e2;
+  --diff-add-text: #065f46;
+  --diff-del-text: #991b1b;
+  --shadow-float: 0 12px 32px rgba(17, 19, 24, 0.12), 0 2px 6px rgba(17, 19, 24, 0.08);
+  --shadow-drawer: -12px 0 32px rgba(17, 19, 24, 0.12);
+  --scrim: rgba(17, 19, 24, 0.28);
+  color-scheme: light;
+}
