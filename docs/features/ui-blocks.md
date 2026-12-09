@@ -83,9 +83,47 @@ The plan of the current task. The `todo` tool sends the block with its result, n
 - Fallback: a client that cannot render a `todo` shows `text`, which reads as the checklist.
 - No answer: the block rides on a result, so no client sends anything back.
 
+### `secret`
+
+An input block: the request of an ask (ADR 0011 §4). The `request_secret` tool, `Helyx.Tool.RequestSecret`, sends it; `Helyx.UIBlocks.secret/2` builds it (#984).
+
+- Fields: `label`, what the secret is, 1 to 120 bytes; `hint`, where the user finds it, at most 500 bytes, or absent; `delivery`, `"file"`, `"env"`, or `"inline"`, default `"file"`.
+- `text`: `secret: <label>`. It never holds a value.
+- Fallback: a client that cannot render a secret shows `text` and gives no answer; the ask stays open for another client.
+- Answer: `%{"value" => value}`, a string, or `%{"cancelled" => true}`.
+- Delivery: with `"file"`, the tool writes the value to a new temporary file, sets mode 0600 before it writes, and returns only the path; with `"env"`, the value goes to an ephemeral environment of the run and the result is only a confirmation; with `"inline"`, the value is the result. With `"file"` and `"env"`, the value never enters the transcript or the tool result. `request_secret` accepts `"file"` and `"inline"`; `"env"` is reserved for an emitter that owns a per-run environment, as the environment of the VM is shared by all sessions.
+
+### `plan`
+
+A result or event block: a plan for the user to read and decide on. `Helyx.UIBlocks.plan/2` builds it (#984).
+
+- Fields: `title`, a string; `status`, `"draft"`, `"approved"`, or `"rejected"`; `body`, the plan as markdown; `steps`, a list of items of `title` and `status`, or absent.
+- `text`: the markdown plan: `# <title> (<status>)`, the body, then a line `- [<status>] <title>` for each step.
+- `cut`: a block over the bound is cut to `{kind, text, cut: true}` by `Helyx.UIBlock.check/1`, so a client then shows the markdown.
+- Fallback: a client that cannot render a `plan` shows `text`.
+- No answer: an approval of the plan, when a product needs one, is a separate ask.
+
+### `diagram`
+
+A result or event block: a diagram from its source. `Helyx.UIBlocks.diagram/3` builds it (#984).
+
+- Fields: `format`, `"mermaid"`, `"svg"`, or `"dot"`; `source`, the source text; `title`, a string, or absent.
+- `text`: a fenced code block of `source`, with `format` as its language.
+- Fallback: a client that cannot render the format, or the kind, shows `text`.
+- No answer.
+
+### `media`
+
+A result or event block: an image or a video. `Helyx.UIBlocks.media/2` builds it (#984).
+
+- Fields: `mime`, the MIME type, such as `"image/png"`, `"image/jpeg"`, or `"video/mp4"`; `path`, a local path, or absent; `url`, a URL, or absent; `alt`, a caption, or absent; `width` and `height`, integers, or absent. The block carries a reference, never the bytes.
+- `text`: `[media: <alt or mime>] <path or url>`.
+- Fallback: a client that cannot render the kind, or cannot reach the path or the URL, shows `text`.
+- No answer.
+
 ### Later kinds
 
-The candidates after `form`, `approval`, `diff`, and `todo` are `choice`, `table`, `progress`, and `link`. Each gets its entry here with the ticket that builds it.
+The candidates after `form`, `approval`, `diff`, `todo`, `secret`, `plan`, `diagram`, and `media` are `choice`, `table`, `progress`, and `link`. Each gets its entry here with the ticket that builds it.
 
 ### Rendering in the TUI
 
