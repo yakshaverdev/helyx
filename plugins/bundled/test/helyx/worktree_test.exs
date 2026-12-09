@@ -158,6 +158,73 @@ defmodule Helyx.WorktreeTest do
     assert git(repo, ["rev-parse", "--verify", "refs/heads/helyx/fails"]) != ""
   end
 
+  test "project scripts with runOnWorktreeCreate replace the setup script", %{repo: repo} do
+    script(repo, "echo legacy > legacy.txt\n")
+
+    project(repo, [
+      %{
+        "id" => "one",
+        "name" => "One",
+        "command" => "echo \"$HELYX_SOURCE_REPO\" > source.txt",
+        "runOnWorktreeCreate" => true
+      },
+      %{"id" => "skip", "name" => "Skip", "command" => "touch skip.txt"},
+      %{
+        "id" => "two",
+        "name" => "Two",
+        "command" => "cat source.txt > two.txt; echo done",
+        "runOnWorktreeCreate" => true
+      }
+    ])
+
+    commit(repo, "project")
+
+    assert {:ok, %{path: path, setup: setup}} = Worktree.create(repo, "project", nil)
+    assert setup =~ "done"
+    assert File.read!(Path.join(path, "two.txt")) == repo <> "\n"
+    refute File.exists?(Path.join(path, "skip.txt"))
+    refute File.exists?(Path.join(path, "legacy.txt"))
+  end
+
+  test "a project config with no create scripts keeps the setup script", %{repo: repo} do
+    script(repo, "echo legacy > legacy.txt\n")
+    project(repo, [%{"id" => "dev", "name" => "Dev", "command" => "touch dev.txt"}])
+    commit(repo, "project")
+
+    assert {:ok, %{path: path}} = Worktree.create(repo, "legacy", nil)
+    assert File.exists?(Path.join(path, "legacy.txt"))
+    refute File.exists?(Path.join(path, "dev.txt"))
+  end
+
+  test "a failing project script keeps the worktree and names it", %{repo: repo, root: root} do
+    project(repo, [
+      %{
+        "id" => "bad",
+        "name" => "Bad",
+        "command" => "echo boom; exit 5",
+        "runOnWorktreeCreate" => true
+      }
+    ])
+
+    commit(repo, "project")
+    path = Path.join([root, repo_dir(repo), "bad"])
+
+    assert {:error, text} = Worktree.create(repo, "bad", nil)
+    assert text =~ "project script bad"
+    assert text =~ "helyx/bad"
+    assert text =~ "exit status 5"
+    assert File.dir?(path)
+  end
+
+  test "an invalid project config is an error", %{repo: repo} do
+    File.mkdir_p!(Path.join(repo, ".helyx"))
+    File.write!(Path.join(repo, ".helyx/project.json"), "{")
+    commit(repo, "project")
+
+    assert {:error, text} = Worktree.create(repo, "invalid", nil)
+    assert text =~ "not valid UTF-8 JSON"
+  end
+
   # The add gets this long to start under load before its release.
   @load_add_ms 5_000
 
@@ -287,6 +354,11 @@ defmodule Helyx.WorktreeTest do
   defp script(repo, text) do
     File.mkdir_p!(Path.join(repo, ".helyx"))
     File.write!(Path.join(repo, ".helyx/worktree-setup"), text)
+  end
+
+  defp project(repo, scripts) do
+    File.mkdir_p!(Path.join(repo, ".helyx"))
+    File.write!(Path.join(repo, ".helyx/project.json"), JSON.encode!(%{"scripts" => scripts}))
   end
 
   defp commit(repo, message) do

@@ -26,7 +26,9 @@ defmodule Helyx.Worktree do
   @doc """
   Creates the worktree at `<root>/<repo>-<hash>/<branch>`, on the new branch
   `helyx/<branch>` at `base` (`HEAD` when nil), and runs the setup script
-  when the base commit has one. The result holds the worktree `path`, its
+  when the base commit has one: the `runOnWorktreeCreate` scripts of
+  `.helyx/project.json` (`Helyx.ProjectConfig`), else
+  `.helyx/worktree-setup`. The result holds the worktree `path`, its
   `branch`, the `setup` output (`nil` when no script ran), and `rel`, the
   folder of `folder` inside the worktree. The caller owns the worktree: a
   failure after the add keeps it. See `docs/features/worktree-sessions.md`.
@@ -359,14 +361,77 @@ defmodule Helyx.Worktree do
       else: "a part of the worktree #{path} or of the branch #{name} can remain"
   end
 
-  # Run only the setup script committed at the base commit (inside `path`), never untracked source files.
+  # Run only the setup committed at the base commit (inside `path`), never untracked source files.
+  # Project scripts with `runOnWorktreeCreate` replace `.helyx/worktree-setup`.
   defp setup(top, path, branch, opts) do
+    case Helyx.ProjectConfig.load(path) do
+      {:ok, config} ->
+        case Enum.filter(config.scripts, & &1.run_on_worktree_create) do
+          [] -> setup_script(top, path, branch, opts)
+          scripts -> run_project_setup(top, path, branch, scripts, opts)
+        end
+
+      {:error, text} ->
+        {:error,
+         "the project config of the worktree #{path} on the branch helyx/#{branch}: " <> text}
+    end
+  end
+
+  defp setup_script(top, path, branch, opts) do
     script = Path.join([path, ".helyx", "worktree-setup"])
 
     case File.stat(script) do
       {:ok, %File.Stat{type: :regular}} -> run_setup(top, path, branch, script, opts)
       _other -> {:ok, nil}
     end
+  end
+
+  defp run_project_setup(top, path, branch, scripts, opts) do
+    limit = Keyword.get(opts, :setup_ms, setup_ms())
+    env = [env: [{"HELYX_SOURCE_REPO", top}]]
+
+    case run_scripts(scripts, path, limit, Keyword.take(opts, [:hold]) ++ env) do
+      {:ok, out} -> {:ok, out}
+      {:error, text} -> {:error, text <> " (the branch helyx/#{branch})"}
+    end
+  end
+
+  @doc """
+  Runs each project script in order with `bash -c` in `path`, all under one
+  deadline `limit` in milliseconds, through `Helyx.Watchdog` as the setup
+  script runs. Takes the options `:hold` and `:env`. The first failure
+  stops the run and names the script and `path`. The result is the output
+  tail of the scripts, `nil` when the list is empty.
+  """
+  @spec run_scripts([Helyx.ProjectConfig.Script.t()], Path.t(), non_neg_integer(), keyword()) ::
+          {:ok, String.t() | nil} | {:error, String.t()}
+  def run_scripts([], _path, _limit, _opts), do: {:ok, nil}
+
+  def run_scripts(scripts, path, limit, opts) do
+    bash = System.find_executable("bash") || "/bin/bash"
+    deadline = System.monotonic_time(:millisecond) + limit
+    opts = Keyword.take(opts, [:hold, :env])
+
+    Enum.reduce_while(scripts, {:ok, ""}, fn script, {:ok, acc} ->
+      left = max(deadline - System.monotonic_time(:millisecond), 0)
+      name = "the project script #{script.id} in the worktree #{path}"
+
+      case run([bash, "-c", script.command], path, left, opts) do
+        {:ok, out, 0} ->
+          {:cont, {:ok, tail(acc <> out)}}
+
+        {:ok, out, status} ->
+          {:halt, {:error, "#{name} failed with the exit status #{status}: #{tail(out)}"}}
+
+        {:timeout, out} ->
+          {:halt,
+           {:error,
+            "#{name} did not finish in #{div(limit, 1000)} s: the group was released: #{tail(out)}"}}
+
+        {:error, text} ->
+          {:halt, {:error, "#{name} did not start: " <> text}}
+      end
+    end)
   end
 
   defp run_setup(top, path, branch, script, opts) do
