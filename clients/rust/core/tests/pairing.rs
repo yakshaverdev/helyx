@@ -225,13 +225,13 @@ fn the_hello_of_a_token_and_of_no_token() {
     eq(
         hello(Credential::token("secret")),
         &format!(
-            r#"{{"type":"hello","protocol":16,"proof":"{}"}}"#,
+            r#"{{"type":"hello","protocol":17,"proof":"{}"}}"#,
             proof("secret", &NONCE)
         ),
     );
     eq(
         hello(Credential::none()),
-        r#"{"type":"hello","protocol":16}"#,
+        r#"{"type":"hello","protocol":17}"#,
     );
 }
 
@@ -247,7 +247,7 @@ fn the_pairing_hello_is_the_frame_of_the_server() {
     let expected = format!(
         concat!(
             r#"{{"client":"phone","pair":{{"proof":"{}","public_key":"{}","signature":"{}"}},"#,
-            r#""protocol":16,"role":"client","type":"hello"}}"#
+            r#""protocol":17,"role":"client","type":"hello"}}"#
         ),
         proof("bootstrap-token-fixed", &NONCE),
         PUBLIC_KEY,
@@ -266,7 +266,7 @@ fn the_hello_of_a_paired_client_is_the_frame_of_the_server() {
     });
     let expected = format!(
         concat!(
-            r#"{{"client":"phone","protocol":16,"role":"client","signature":"{}","#,
+            r#"{{"client":"phone","protocol":17,"role":"client","signature":"{}","#,
             r#""type":"hello"}}"#
         ),
         SIGNATURE

@@ -50,7 +50,13 @@ defmodule Helyx.Client.Wire.Decode do
        when is_binary(sub) and is_list(events),
        do: {:ok, {:replay, events |> Enum.map(&event!/1) |> Enum.reject(&is_nil/1)}, sub}
 
-  defp ok(op, %{"session" => id}) when op in ["start", "resume"] and is_binary(id), do: {:ok, id}
+  defp ok("start", %{"session" => id, "worktree" => %{"path" => path, "branch" => branch}})
+       when is_binary(id) and is_binary(path) and is_binary(branch),
+       do: {:ok, id}
+
+  defp ok(op, %{"session" => id} = result)
+       when op in ["start", "resume"] and is_binary(id) and not is_map_key(result, "worktree"),
+       do: {:ok, id}
 
   defp ok("sessions.saved", %{"items" => items, "next" => next})
        when is_list(items) and (is_binary(next) or is_nil(next)),

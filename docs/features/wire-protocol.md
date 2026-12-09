@@ -66,8 +66,10 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `sessions.live` | `{}` | `{sessions: [live_session]}`, at most 64 | |
 | `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog | `bad_params` |
 | `sessions.saved` | `{cwd?, after?, limit?}`: `cwd` is a folder, or absent for every folder; `after` is the `next` of the page before; `limit` from 1 to 256, default 50 | `{items: [saved_session], next}`, newest first; `next` is null on the last page | `bad_params` |
-| `start` | `{cwd, model?}`; no `model` takes the default of the server | `{session}` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed`, and under a Hub `too_many_records` |
+| `start` | `{cwd, model?, worktree?}`; no `model` takes the default of the server. `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
+| `worktrees.list` | `{cwd}` | `{worktrees: [worktree]}`: the worktrees of the repository of `cwd`, the main checkout first; `ahead` and `behind` count against the upstream, null with none | `failed`, with the reason as `text` |
+| `worktrees.remove` | `{path, force?}`: a worktree under the worktree root of the server | `{}`; the branch stays | `dirty_worktree` for a changed or untracked file with no `force`; `failed`, with the reason as `text` |
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
@@ -127,6 +129,8 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `abort` | 46,000 ms | the hands release of the cancel, at most 20,000 ms (`Helyx.Session.Hands.State.release_ms/0`, `lib/helyx/session/hands/state.ex`, `@release_ms`); then the delivery of the provider process, which releases its handles in the same hands process, at most 20,000 ms more (`hands.ex:297`); an abort that comes during an idle close also waits for the armed kill of the close, 5,000 ms (`State.provider_close_ms/0`, `lib/helyx/session/server/state.ex`, `@provider_close_ms`); and a margin of 1,000 ms. `Helyx.Session.abort/1` itself waits with no timeout (`lib/helyx/session.ex`, `abort/1`). A test of the transport compares the constant with the two functions. A hands process with more releases queued takes longer: the client gets `timeout`, accepted |
 | `stop` | 77,000 ms | the `abort` deadline, then the stop of the session process, at most `Stop.shutdown_ms/0`, 30,000 ms (`lib/helyx/session/server/stop.ex`, `shutdown_ms/0`): the close of a provider process that is left (5,000 ms), the stop of the hands, which can finish one release (22,000 ms), and 3,000 ms for load. The wire deadline is 1,000 ms above the sum. The test of the `abort` deadline compares this constant with `Stop.shutdown_ms/0` too. The Core call is `Helyx.Sessions.stop/1` (#657) |
 | `start`, `resume` | none (#834, decision of the owner of 2026-11-06) | the open runs in `Helyx.Sessions.start/2` or `resume/2` against `Helyx.Store` SQLite, and the client waits for the answer while the connection lives (`docs/features/tui-attach.md`, decision 17). Before the open, the tool checks run in the worker (`Helyx.Tool.check_available/1`, no timeout of its own): accepted hole, a check that blocks holds the request until the connection closes. The worker counts against the 16 requests in flight until it ends. A close of the connection kills the workers, which are linked to it; a session whose caller ended during its open stops after the open. |
+| `worktrees.list` | 30,000 ms | one `git worktree list`, then one `git status` of each worktree, at most 64; a repository with more or slower worktrees answers `timeout` |
+| `worktrees.remove` | 95,000 ms | at most three git commands of `Helyx.Worktree.git_ms/0`, 30,000 ms each: a `git status`, the `git worktree remove`, and the `git worktree prune`; and a margin of 5,000 ms |
 | `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
 | `subscribe` | the call timeout of 5,000 ms (`lib/helyx/session.ex`, `@call_timeout_ms`) | the subscription process answers the exit as `timeout` |
 | every other operation | 6,000 ms | an operation on one session is one session call with the call timeout of 5,000 ms, whose exit the worker answers as `timeout`; `sessions.live` (`Helyx.Sessions.list_live/1`, #657) answers within the same deadline; the 1,000 ms margin is for load |
@@ -162,7 +166,7 @@ The schema below is the contract. The test of #660 computes the SHA-256 of the l
 
 <!-- wire-schema:start -->
 ```text
-protocol 16
+protocol 17
 
 notation: {k: T} an object; k? may be absent (absent = null or false);
   T | U either; [T] a list; "x" that string; int a JSON integer >= 0;
@@ -204,7 +208,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "unknown_project" | "unknown_token"
            | "too_many_schedules" | "unknown_schedule"
            | "too_many_event_subscriptions" | "unknown_subscription"
-           | "too_many_links" | "no_public_listener"
+           | "too_many_links" | "no_public_listener" | "dirty_worktree"
 
 op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" | "subscribe"
    | "unsubscribe" | "history" | "prompt" | "steer" | "follow_up"
@@ -217,11 +221,14 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "hub.schedules.list" | "hub.schedules.create" | "hub.schedules.delete"
    | "hub.subscriptions.list" | "hub.subscriptions.create" | "hub.subscriptions.delete"
    | "records.subscribe" | "records.unsubscribe"
+   | "worktrees.list" | "worktrees.remove"
 
 params.sessions.live   = {}
 params.providers.list  = {}
 params.sessions.saved  = {cwd?: string, after?: string, limit?: int}
-params.start           = {cwd: string, model?: string}
+params.start           = {cwd: string, model?: string,
+                          worktree?: {branch: string, base?: string,
+                                      start_from_origin?: bool}}
 params.resume          = {id: string} | {cwd: string}
 params.subscribe       = {session: string, tail?: int,
                           after?: {instance_id: string, seq: int}, answers?: bool}
@@ -262,11 +269,13 @@ params.hub.subscriptions.create = {session: string, prompt: string, label?: stri
 params.hub.subscriptions.delete = {subscription: string}
 params.records.subscribe    = {}
 params.records.unsubscribe  = {}
+params.worktrees.list       = {cwd: string}
+params.worktrees.remove     = {path: string, force?: bool}
 
 result.sessions.live  = {sessions: [live_session]}
 result.providers.list = {providers: [provider]}
 result.sessions.saved = {items: [saved_session], next: string | null}
-result.start          = {session: string}
+result.start          = {session: string, worktree?: {path: string, branch: string}}
 result.resume         = {session: string}
 result.subscribe      = {sub: string, replay: [event]} | {sub: string, snapshot: snapshot}
 result.history        = {messages: [message], older: int, next: string | null}
@@ -290,12 +299,16 @@ result.hub.subscriptions.create = {subscription: subscription, secret: string, p
 result.hub.subscriptions.delete = {}
 result.records.subscribe   = {records: [record], more: bool}
 result.records.unsubscribe = {}
+result.worktrees.list      = {worktrees: [worktree]}
+result.worktrees.remove    = {}
 
 live_session  = {id: string, instance_id: string, cwd: string, model: string,
                  status: "idle" | "running"}
 saved_session = {id: string, cwd: string, model: string, mtime: int, prompt: string}
 provider      = {id: string, kind: "api" | "harness", available: bool, models: [string]}
 peer          = {kind: "hands" | "client", name: name, created_at: int, connected: bool}
+worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
+                 ahead: int | null, behind: int | null}
 
 user     = {id: string, name: string}
 # project: null for a user who does not own the record (the project is the owner's)
@@ -413,7 +426,7 @@ Notes on the codec:
 
 ## Conformance fixtures
 
-`test/fixtures/wire/` holds fixtures of protocol 16 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
+`test/fixtures/wire/` holds fixtures of protocol 17 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
 
 What this doc does not pin down for an implementation that does not run on the BEAM. Each is open, not decided here:
 
@@ -447,6 +460,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
+23. **Protocol 16** (#981, `docs/features/worktree-sessions.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, the operations `worktrees.list` and `worktrees.remove` with the shape `worktree`, and the error code `dirty_worktree`. Nothing else changes. A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
 
 ## Bounds
 

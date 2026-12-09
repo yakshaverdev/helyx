@@ -1,10 +1,10 @@
-//! The server frames of protocol 16 after the handshake: `res`, `event`,
+//! The server frames of protocol 17 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`.
 use crate::check::{
-    Broken, Checked, boolean, field, id, int_key, list_of, object, one_of, string, string_or_null,
-    strings,
+    Broken, Checked, boolean, field, id, int_key, int_or_null, list_of, object, one_of, string,
+    string_or_null, strings,
 };
 use crate::event::{Event, parse_event};
 use crate::json::Json;
@@ -46,6 +46,29 @@ pub struct Provider {
     pub models: Vec<String>,
 }
 
+/// The worktree that a `start` with a worktree made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartedWorktree {
+    pub path: String,
+    /// `helyx/<branch>`.
+    pub branch: String,
+}
+
+/// A worktree of a repository, from `worktrees.list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Worktree {
+    pub path: String,
+    /// None when the head is detached.
+    pub branch: Option<String>,
+    /// None before the first commit.
+    pub head: Option<String>,
+    /// The changed and untracked files.
+    pub dirty: u64,
+    /// The commits ahead of and behind the upstream; None with no upstream.
+    pub ahead: Option<u64>,
+    pub behind: Option<u64>,
+}
+
 /// The result of a request, by its op.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -54,6 +77,12 @@ pub enum Reply {
         subscribed: Subscribed,
     },
     Session(String),
+    /// A `start` with a worktree: the session and its worktree.
+    WorktreeSession {
+        session: String,
+        worktree: StartedWorktree,
+    },
+    Worktrees(Vec<Worktree>),
     SessionsLive(Vec<LiveSession>),
     Providers(Vec<Provider>),
     SessionsSaved {
@@ -114,6 +143,8 @@ pub const OPS: &[&str] = &[
     "answer",
     "records.subscribe",
     "records.unsubscribe",
+    "worktrees.list",
+    "worktrees.remove",
 ];
 
 /// The error codes of the wire (`test/fixtures/wire/bounds.json`).
@@ -156,6 +187,8 @@ pub const ERROR_CODES: &[&str] = &[
     // The codes of the pairing of a runner (protocol 15, #927).
     "too_many_links",
     "no_public_listener",
+    // The code of the worktrees (protocol 17, #981).
+    "dirty_worktree",
 ];
 
 /// Checks a frame after `welcome`. `op_of` gives the op of the request with
@@ -217,7 +250,30 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             };
             Reply::Subscribe { sub, subscribed }
         }
+        "start" if map.get("worktree").is_some() => {
+            let worktree = object(field(map, "worktree", "worktree")?, "worktree")?;
+            Reply::WorktreeSession {
+                session: string(map, "session", "session")?.to_owned(),
+                worktree: StartedWorktree {
+                    path: string(worktree, "path", "worktree")?.to_owned(),
+                    branch: string(worktree, "branch", "worktree")?.to_owned(),
+                },
+            }
+        }
         "start" | "resume" => Reply::Session(string(map, "session", "session")?.to_owned()),
+        "worktrees.list" => {
+            Reply::Worktrees(list_of(map, "worktrees", "worktrees.list", |value| {
+                let item = object(value, "worktree")?;
+                Ok(Worktree {
+                    path: string(item, "path", "worktree")?.to_owned(),
+                    branch: string_or_null(item, "branch", "worktree")?.map(str::to_owned),
+                    head: string_or_null(item, "head", "worktree")?.map(str::to_owned),
+                    dirty: int_key(item, "dirty", "worktree")?,
+                    ahead: int_or_null(item, "ahead", "worktree")?,
+                    behind: int_or_null(item, "behind", "worktree")?,
+                })
+            })?)
+        }
         "sessions.live" => {
             Reply::SessionsLive(list_of(map, "sessions", "sessions.live", |value| {
                 let item = object(value, "live session")?;

@@ -2,9 +2,12 @@ defmodule Helyx.Worktree do
   @moduledoc false
 
   @max_worktrees 32
+  @max_listed 64
   @git_ms 30_000
   @setup_ms 600_000
   @output_bytes 4_096
+  @list_bytes 262_144
+  @status_bytes 1_048_576
   @max_base_bytes 256
   @name ~r/\A[a-z0-9][a-z0-9._\/-]{0,63}\z/
 
@@ -28,8 +31,15 @@ defmodule Helyx.Worktree do
   folder of `folder` inside the worktree. The caller owns the worktree: a
   failure after the add keeps it. See `docs/features/worktree-sessions.md`.
 
-  The options `:setup_ms` and `:add_ms` replace the deadline of the setup
-  and of the add, for tests only.
+  With `start_from_origin: true` and no `base`, the worktree starts at the
+  remote default branch `origin/HEAD` names, after one fetch of that branch;
+  a failed fetch keeps the local ref, and a repository with no `origin/HEAD`
+  starts at `HEAD`. A `base` wins over it.
+
+  With `hold: false`, the caller is not a tool call: each git process group
+  is released when its command ends, as the hands would (ADR 0004). The
+  options `:setup_ms` and `:add_ms` replace the deadline of the setup and of
+  the add, for tests only.
   """
   @spec create(Path.t(), String.t(), String.t() | nil, keyword()) ::
           {:ok, %{path: Path.t(), branch: String.t(), setup: String.t() | nil, rel: Path.t()}}
@@ -38,14 +48,93 @@ defmodule Helyx.Worktree do
     folder = Path.expand(folder)
 
     with :ok <- check_name(branch),
-         {:ok, repo} <- repository(folder),
-         :ok <- check_git_name(folder, branch),
-         :ok <- check_new_branch(repo.top, branch),
-         :ok <- check_base(base, repo.top),
+         {:ok, repo} <- repository(folder, opts),
+         :ok <- check_git_name(folder, branch, opts),
+         :ok <- check_new_branch(repo.top, branch, opts),
+         {:ok, base} <- origin(base, repo.top, opts),
+         :ok <- check_base(base, repo.top, opts),
          {:ok, path} <- path(repo, branch),
          :ok <- add(repo.top, path, branch, base, opts),
          {:ok, setup} <- setup(repo.top, path, branch, opts) do
       {:ok, %{path: path, branch: "helyx/" <> branch, setup: setup, rel: repo.rel}}
+    end
+  end
+
+  @doc """
+  The folder of a session in the worktree that `create/4` made: the
+  subfolder of the source folder when the base commit has it, else the root.
+  """
+  @spec cwd(%{:path => Path.t(), :rel => Path.t(), optional(atom()) => term()}) :: Path.t()
+  def cwd(%{path: path, rel: rel}) do
+    nested = Path.expand(rel, path)
+    if File.dir?(nested), do: nested, else: path
+  end
+
+  @typedoc "The state of one worktree: `ahead` and `behind` count against its upstream."
+  @type status :: %{
+          branch: String.t() | nil,
+          head: String.t() | nil,
+          dirty: non_neg_integer(),
+          ahead: non_neg_integer() | nil,
+          behind: non_neg_integer() | nil
+        }
+
+  @doc """
+  The worktrees of the repository of `folder`, the main checkout first, each
+  with its `path` and its `status/2`. A bare or prunable entry is left out.
+  Takes the option `:hold` of `create/4`.
+  """
+  @spec list(Path.t(), keyword()) ::
+          {:ok, [%{:path => Path.t(), optional(atom()) => term()}]} | {:error, String.t()}
+  def list(folder, opts \\ []) do
+    folder = Path.expand(folder)
+
+    with {:ok, repo} <- repository(folder, opts),
+         {:ok, paths} <- worktrees(repo.top, opts),
+         do: statuses(paths, opts)
+  end
+
+  @doc """
+  The branch (nil when detached), the head commit (nil before the first
+  commit), the count of changed and untracked files, and the commits ahead
+  of and behind the upstream (nil with no upstream) of the worktree at
+  `path`. Takes the option `:hold` of `create/4`.
+  """
+  @spec status(Path.t(), keyword()) :: {:ok, status()} | {:error, String.t()}
+  def status(path, opts \\ []) do
+    path = Path.expand(path)
+    args = ["--no-optional-locks", "-C", path, "status", "--porcelain=v2", "--branch"]
+
+    case git(args, path, git_ms(), Keyword.put(opts, :keep, {:head, @status_bytes})) do
+      {:ok, out, 0} ->
+        {:ok, out |> String.split("\n", trim: true) |> Enum.reduce(new_status(), &status_line/2)}
+
+      {:ok, out, status} ->
+        {:error, "git status failed with the exit status #{status}: " <> tail(out)}
+
+      {:timeout, out} ->
+        {:error, "git status did not finish in time: the group was released: " <> tail(out)}
+
+      {:error, text} ->
+        {:error, text}
+    end
+  end
+
+  @doc """
+  Removes the worktree that `create/4` made at `path`, then prunes the
+  worktree records of its repository. The branch stays. A worktree with a
+  changed or untracked file gives `{:error, :dirty_worktree}` unless
+  `force: true`. Takes the option `:hold` of `create/4`.
+  """
+  @spec remove(Path.t(), keyword()) :: :ok | {:error, :dirty_worktree | String.t()}
+  def remove(path, opts \\ []) do
+    path = Path.expand(path)
+
+    with :ok <- check_owned(path),
+         {:ok, common} <- linked(path, opts),
+         :ok <- check_clean(path, opts),
+         :ok <- remove_worktree(common, path, opts) do
+      prune(common, opts)
     end
   end
 
@@ -58,8 +147,8 @@ defmodule Helyx.Worktree do
            "'.', '_', '/', and '-', with no '..'"}
   end
 
-  defp repository(folder) do
-    case rev_parse(folder, ["--show-toplevel", "--git-common-dir", "--show-prefix"]) do
+  defp repository(folder, opts) do
+    case rev_parse(folder, ["--show-toplevel", "--git-common-dir", "--show-prefix"], opts) do
       {:ok, [top, _common, prefix]} ->
         {:ok, %{top: top, rel: rel(prefix)}}
 
@@ -77,8 +166,8 @@ defmodule Helyx.Worktree do
   defp rel(""), do: "."
   defp rel(prefix), do: String.trim_trailing(prefix, "/")
 
-  defp rev_parse(folder, args) do
-    case git(["-C", folder, "rev-parse" | args], folder, git_ms()) do
+  defp rev_parse(folder, args, opts) do
+    case git(["-C", folder, "rev-parse" | args], folder, git_ms(), opts) do
       {:ok, out, 0} ->
         {:ok, lines(out)}
 
@@ -95,8 +184,8 @@ defmodule Helyx.Worktree do
 
   defp lines(out), do: out |> String.split("\n") |> Enum.drop(-1)
 
-  defp check_git_name(folder, branch) do
-    case git(["check-ref-format", "--branch", branch], folder, git_ms()) do
+  defp check_git_name(folder, branch, opts) do
+    case git(["check-ref-format", "--branch", branch], folder, git_ms(), opts) do
       {:ok, _out, 0} -> :ok
       {:ok, _out, _status} -> {:error, "helyx/#{branch} is not a valid git branch name"}
       {:timeout, _out} -> {:error, "git did not check the branch name in time"}
@@ -104,11 +193,12 @@ defmodule Helyx.Worktree do
     end
   end
 
-  defp check_new_branch(top, branch) do
+  defp check_new_branch(top, branch, opts) do
     case git(
            ["-C", top, "rev-parse", "--verify", "--quiet", "refs/heads/helyx/" <> branch],
            top,
-           git_ms()
+           git_ms(),
+           opts
          ) do
       {:ok, _out, 0} -> {:error, "the branch helyx/#{branch} exists already"}
       {:ok, _out, _status} -> :ok
@@ -117,9 +207,36 @@ defmodule Helyx.Worktree do
     end
   end
 
-  defp check_base(nil, _top), do: :ok
+  # A failed fetch keeps the local ref of the remote default branch.
+  defp origin(nil, top, opts) do
+    if Keyword.get(opts, :start_from_origin, false) do
+      args = ["-C", top, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]
 
-  defp check_base(base, top) do
+      case git(args, top, git_ms(), opts) do
+        {:ok, out, 0} -> fetched(top, String.trim(out), opts)
+        {:ok, _out, _status} -> {:ok, nil}
+        {:timeout, _out} -> {:error, "git did not read origin/HEAD in time"}
+        {:error, text} -> {:error, text}
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp origin(base, _top, _opts), do: {:ok, base}
+
+  defp fetched(top, "origin/" <> branch = ref, opts) do
+    env = [env: [{"GIT_TERMINAL_PROMPT", "0"}]]
+    args = ["-C", top, "fetch", "--quiet", "--no-tags", "origin", branch]
+    _ = git(args, top, git_ms(), opts ++ env)
+    {:ok, ref}
+  end
+
+  defp fetched(_top, _ref, _opts), do: {:ok, nil}
+
+  defp check_base(nil, _top, _opts), do: :ok
+
+  defp check_base(base, top, opts) do
     cond do
       base == "" ->
         {:error, "the base must be a commit name"}
@@ -134,12 +251,14 @@ defmodule Helyx.Worktree do
         {:error, "the base must have no NUL byte"}
 
       true ->
-        resolve_base(base, top)
+        resolve_base(base, top, opts)
     end
   end
 
-  defp resolve_base(base, top) do
-    case git(["-C", top, "rev-parse", "--verify", "--quiet", base <> "^{commit}"], top, git_ms()) do
+  defp resolve_base(base, top, opts) do
+    args = ["-C", top, "rev-parse", "--verify", "--quiet", base <> "^{commit}"]
+
+    case git(args, top, git_ms(), opts) do
       {:ok, _out, 0} -> :ok
       {:ok, _out, _status} -> {:error, "the base #{base} does not resolve to a commit"}
       {:timeout, _out} -> {:error, "git did not resolve the base #{base} in time"}
@@ -210,7 +329,7 @@ defmodule Helyx.Worktree do
     name = "helyx/" <> branch
     limit = Keyword.get(opts, :add_ms, git_ms())
 
-    case git(["-C", top, "worktree", "add", "-b", name, path, base || "HEAD"], top, limit) do
+    case git(["-C", top, "worktree", "add", "-b", name, path, base || "HEAD"], top, limit, opts) do
       {:ok, _out, 0} ->
         :ok
 
@@ -220,7 +339,7 @@ defmodule Helyx.Worktree do
       {:timeout, out} ->
         {:error,
          "git worktree add did not finish in time: the group was released; " <>
-           partial(top, path, branch) <> ": " <> tail(out)}
+           partial(top, path, branch, opts) <> ": " <> tail(out)}
 
       {:error, text} ->
         {:error, "git worktree add did not start: " <> text}
@@ -228,14 +347,14 @@ defmodule Helyx.Worktree do
   end
 
   # Double `--force` removes a worktree left locked by a timed-out `git worktree add`.
-  defp partial(top, path, branch) do
+  defp partial(top, path, branch, opts) do
     name = "helyx/" <> branch
-    _ = git(["-C", top, "worktree", "remove", "--force", "--force", path], top, git_ms())
+    _ = git(["-C", top, "worktree", "remove", "--force", "--force", path], top, git_ms(), opts)
     _ = File.rm_rf(path)
-    _ = git(["-C", top, "worktree", "prune"], top, git_ms())
-    _ = git(["-C", top, "branch", "-D", name], top, git_ms())
+    _ = git(["-C", top, "worktree", "prune"], top, git_ms(), opts)
+    _ = git(["-C", top, "branch", "-D", name], top, git_ms(), opts)
 
-    if not File.exists?(path) and check_new_branch(top, branch) == :ok,
+    if not File.exists?(path) and check_new_branch(top, branch, opts) == :ok,
       do: "its partial worktree was removed",
       else: "a part of the worktree #{path} or of the branch #{name} can remain"
   end
@@ -254,7 +373,9 @@ defmodule Helyx.Worktree do
     limit = Keyword.get(opts, :setup_ms, setup_ms())
     bash = System.find_executable("bash") || "/bin/bash"
 
-    case run([bash, script], path, limit, env: [{"HELYX_SOURCE_REPO", top}]) do
+    env = [env: [{"HELYX_SOURCE_REPO", top}]]
+
+    case run([bash, script], path, limit, Keyword.take(opts, [:hold]) ++ env) do
       {:ok, out, 0} ->
         {:ok, tail(out)}
 
@@ -275,37 +396,189 @@ defmodule Helyx.Worktree do
     end
   end
 
-  defp git(args, cwd, limit) do
-    case System.find_executable("git") do
-      nil -> {:error, "git is not on PATH: a worktree needs git"}
-      exe -> run([exe | args], cwd, limit, [])
+  defp worktrees(top, opts) do
+    args = ["-C", top, "worktree", "list", "--porcelain"]
+
+    case git(args, top, git_ms(), Keyword.put(opts, :keep, {:head, @list_bytes})) do
+      {:ok, out, 0} when byte_size(out) < @list_bytes ->
+        listed(out)
+
+      {:ok, _out, 0} ->
+        {:error, "the worktree list is over #{@list_bytes} bytes"}
+
+      {:ok, out, status} ->
+        {:error, "git worktree list failed with the exit status #{status}: " <> tail(out)}
+
+      {:timeout, out} ->
+        {:error,
+         "git worktree list did not finish in time: the group was released: " <> tail(out)}
+
+      {:error, text} ->
+        {:error, text}
     end
   end
 
+  defp statuses(paths, opts) do
+    paths
+    |> Enum.reduce_while([], fn path, acc ->
+      case status(path, opts) do
+        {:ok, status} -> {:cont, [Map.put(status, :path, path) | acc]}
+        {:error, _text} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:error, _text} = error -> error
+      items -> {:ok, Enum.reverse(items)}
+    end
+  end
+
+  defp listed(out) do
+    paths =
+      for block <- String.split(out, "\n\n", trim: true),
+          lines = String.split(block, "\n", trim: true),
+          "bare" not in lines and not Enum.any?(lines, &String.starts_with?(&1, "prunable")),
+          "worktree " <> path <- lines,
+          do: path
+
+    if length(paths) > @max_listed,
+      do: {:error, "the repository has over #{@max_listed} worktrees"},
+      else: {:ok, paths}
+  end
+
+  defp new_status, do: %{branch: nil, head: nil, dirty: 0, ahead: nil, behind: nil}
+
+  defp status_line("# branch.oid (initial)", status), do: status
+  defp status_line("# branch.oid " <> oid, status), do: %{status | head: oid}
+  defp status_line("# branch.head (detached)", status), do: status
+  defp status_line("# branch.head " <> name, status), do: %{status | branch: name}
+
+  defp status_line("# branch.ab " <> counts, status) do
+    case Regex.run(~r/\A\+(\d+) -(\d+)\z/, counts) do
+      [_all, ahead, behind] ->
+        %{status | ahead: String.to_integer(ahead), behind: String.to_integer(behind)}
+
+      nil ->
+        status
+    end
+  end
+
+  defp status_line("#" <> _header, status), do: status
+  defp status_line(_entry, status), do: %{status | dirty: status.dirty + 1}
+
+  defp check_owned(path) do
+    if String.starts_with?(path, Path.expand(root()) <> "/"),
+      do: :ok,
+      else: {:error, "the path is not a worktree that Helyx made under #{root()}"}
+  end
+
+  # A linked worktree has its own git dir apart from the common one; the main checkout has not.
+  defp linked(path, opts) do
+    args = ["--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir"]
+
+    case rev_parse(path, args, opts) do
+      {:ok, [^path, common, git_dir]} when common != git_dir -> {:ok, common}
+      {:ok, _other} -> {:error, "the path is not the root of a linked worktree"}
+      {:exit, _out} -> {:error, "the path is not a git worktree"}
+      {:error, text} -> {:error, text}
+    end
+  end
+
+  defp check_clean(path, opts) do
+    if Keyword.get(opts, :force, false) do
+      :ok
+    else
+      case status(path, opts) do
+        {:ok, %{dirty: 0}} -> :ok
+        {:ok, _dirty} -> {:error, :dirty_worktree}
+        {:error, text} -> {:error, text}
+      end
+    end
+  end
+
+  defp remove_worktree(common, path, opts) do
+    force = if Keyword.get(opts, :force, false), do: ["--force"], else: []
+
+    case git(
+           ["--git-dir", common, "worktree", "remove" | force] ++ [path],
+           common,
+           git_ms(),
+           opts
+         ) do
+      {:ok, _out, 0} ->
+        :ok
+
+      {:ok, out, status} ->
+        {:error, "git worktree remove failed with the exit status #{status}: " <> tail(out)}
+
+      {:timeout, out} ->
+        {:error,
+         "git worktree remove did not finish in time: the group was released: " <> tail(out)}
+
+      {:error, text} ->
+        {:error, text}
+    end
+  end
+
+  defp prune(common, opts) do
+    case git(["--git-dir", common, "worktree", "prune"], common, git_ms(), opts) do
+      {:ok, _out, 0} ->
+        :ok
+
+      {:ok, out, status} ->
+        {:error, "git worktree prune failed with the exit status #{status}: " <> tail(out)}
+
+      {:timeout, _out} ->
+        {:error, "git worktree prune did not finish in time"}
+
+      {:error, text} ->
+        {:error, text}
+    end
+  end
+
+  defp git(args, cwd, limit, opts) do
+    case System.find_executable("git") do
+      nil -> {:error, "git is not on PATH: a worktree needs git"}
+      exe -> run([exe | args], cwd, limit, Keyword.take(opts, [:hold, :env, :keep]))
+    end
+  end
+
+  # With `hold: false` no hands hold the handles, so the command releases its own groups at its end.
   defp run(argv, cwd, limit, opts) do
     deadline = System.monotonic_time(:millisecond) + limit
+    {keep, opts} = Keyword.pop(opts, :keep, {:tail, 2 * @output_bytes})
+    hold = Keyword.get(opts, :hold, true)
 
     case Helyx.Watchdog.start(argv, cwd, nil, [deadline: deadline] ++ opts) do
       {:error, reason} ->
         {:error, reason}
 
       {:started, port, pre, handles} ->
-        case read(port, pre, deadline) do
-          {:exit, out, status} -> {:ok, out, status}
-          {:timeout, out} -> {:timeout, stop(port, handles, out)}
-        end
+        result =
+          case read(port, pre, deadline, keep) do
+            {:exit, out, status} -> {:ok, out, status}
+            {:timeout, out} -> {:timeout, stop(port, handles, out, keep)}
+          end
+
+        if not hold, do: release(handles)
+        result
     end
   end
 
+  defp release(handles) do
+    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
+    _held = Helyx.Watchdog.Group.release(handles, :deliver, deadline)
+    :ok
+  end
+
   # Check the deadline before receiving so queued port messages cannot starve the timeout.
-  defp read(port, out, deadline) do
+  defp read(port, out, deadline, keep) do
     case deadline - System.monotonic_time(:millisecond) do
       left when left <= 0 ->
         {:timeout, out}
 
       left ->
         receive do
-          {^port, {:data, data}} -> read(port, add(out, data), deadline)
+          {^port, {:data, data}} -> read(port, keep(out, data, keep), deadline, keep)
           {^port, {:exit_status, status}} -> {:exit, out, status}
         after
           left -> {:timeout, out}
@@ -313,12 +586,12 @@ defmodule Helyx.Worktree do
     end
   end
 
-  defp stop(port, handles, out) do
+  defp stop(port, handles, out, keep) do
     deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
     release = Task.async(fn -> Helyx.Watchdog.Group.release(handles, :cancel, deadline) end)
 
     out =
-      case read(port, out, deadline) do
+      case read(port, out, deadline, keep) do
         {:exit, out, _status} ->
           out
 
@@ -332,13 +605,18 @@ defmodule Helyx.Worktree do
     out
   end
 
-  defp add(out, data) when byte_size(out) + byte_size(data) <= 2 * @output_bytes,
+  defp keep(out, data, {:tail, cap}) when byte_size(out) + byte_size(data) <= cap,
     do: out <> data
 
-  defp add(out, data) do
+  defp keep(out, data, {:tail, cap}) do
     all = out <> data
-    binary_part(all, byte_size(all) - 2 * @output_bytes, 2 * @output_bytes)
+    binary_part(all, byte_size(all) - cap, cap)
   end
+
+  defp keep(out, _data, {:head, cap}) when byte_size(out) >= cap, do: out
+
+  defp keep(out, data, {:head, cap}),
+    do: binary_part(out <> data, 0, min(byte_size(out) + byte_size(data), cap))
 
   defp tail(out), do: Helyx.Text.cap(out, setup_output_bytes(), :tail)
 end

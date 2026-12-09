@@ -7,19 +7,19 @@
 mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
-use helyx_client_core::frame::{Provider, Reply};
+use helyx_client_core::frame::{Provider, Reply, StartedWorktree, Worktree};
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
     FormAnswer, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
-    MAX_TEXT_BYTES, Operation, Saved, approval_answer, deadline, form_answer,
+    MAX_TEXT_BYTES, NewWorktree, Operation, Saved, approval_answer, deadline, form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":16}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":17}"#;
 
 /// The frames that the client sends among `outputs`, decoded.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -118,6 +118,49 @@ fn each_operation_gives_the_params_of_the_schema() {
             "{}",
         ),
         (Operation::providers_list(), "providers.list", "{}"),
+        (
+            Operation::start_worktree(
+                "/r",
+                None,
+                NewWorktree {
+                    branch: "one".into(),
+                    ..NewWorktree::default()
+                },
+            )
+            .unwrap(),
+            "start",
+            r#"{"cwd":"/r","worktree":{"branch":"one"}}"#,
+        ),
+        (
+            Operation::start_worktree(
+                "/r",
+                Some("fake/echo"),
+                NewWorktree {
+                    branch: "one".into(),
+                    base: Some("main".into()),
+                    start_from_origin: true,
+                },
+            )
+            .unwrap(),
+            "start",
+            r#"{"cwd":"/r","model":"fake/echo",
+                "worktree":{"branch":"one","base":"main","start_from_origin":true}}"#,
+        ),
+        (
+            Operation::worktrees_list("/r").unwrap(),
+            "worktrees.list",
+            r#"{"cwd":"/r"}"#,
+        ),
+        (
+            Operation::worktrees_remove("/w", false).unwrap(),
+            "worktrees.remove",
+            r#"{"path":"/w"}"#,
+        ),
+        (
+            Operation::worktrees_remove("/w", true).unwrap(),
+            "worktrees.remove",
+            r#"{"path":"/w","force":true}"#,
+        ),
     ];
     for (operation, name, params) in cases {
         assert_eq!(operation.name(), name);
@@ -339,6 +382,9 @@ fn the_deadline_is_the_table_of_the_wire() {
     // 10,000 ms, or 15,000 ms under a Hub: the client knows the larger.
     assert_eq!(deadline("sessions.saved"), ms(15_000));
     assert_eq!(deadline("subscribe"), ms(5_000));
+    // A list runs a git status of each worktree; a removal three git commands.
+    assert_eq!(deadline("worktrees.list"), ms(30_000));
+    assert_eq!(deadline("worktrees.remove"), ms(95_000));
     // The server bounds the open of a session itself.
     assert_eq!(deadline("start"), None);
     assert_eq!(deadline("resume"), None);
@@ -420,6 +466,121 @@ fn a_providers_list_reply_gives_each_provider() {
     let (id, _) = client.perform(Operation::providers_list()).unwrap();
     let reply = json!({"type": "res", "id": id, "ok": true, "result": {"providers": [
         {"id": "x", "kind": "local", "available": true, "models": []}
+    ]}})
+    .to_string();
+    assert!(client.receive(&reply).is_err());
+}
+
+#[test]
+fn a_worktree_branch_and_base_are_checked_as_the_server_checks_them() {
+    let start = |branch: &str, base: Option<&str>| {
+        Operation::start_worktree(
+            "/r",
+            None,
+            NewWorktree {
+                branch: branch.into(),
+                base: base.map(str::to_owned),
+                start_from_origin: false,
+            },
+        )
+    };
+    assert!(start(&"a".repeat(64), None).is_ok());
+    assert!(start("feat/one-2.x_y", Some("origin/main")).is_ok());
+    for name in ["", &"a".repeat(65), "Upper", "-lead", "a..b", "a b"] {
+        assert_eq!(start(name, None), Err(Invalid::Branch), "{name}");
+    }
+    for base in ["", "-x", "a\0b", &"a".repeat(257)] {
+        assert_eq!(start("one", Some(base)), Err(Invalid::Base), "{base}");
+    }
+    assert_eq!(
+        Operation::worktrees_list(&"a".repeat(MAX_CWD_BYTES + 1)),
+        Err(Invalid::CwdTooLarge)
+    );
+}
+
+#[test]
+fn the_worktree_replies_give_the_worktree_and_the_list() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let new = NewWorktree {
+        branch: "one".into(),
+        ..NewWorktree::default()
+    };
+    let (id, _) = client
+        .perform(Operation::start_worktree("/r", None, new).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {
+        "session": "AAAAAAAAAAAA",
+        "worktree": {"path": "/w/one", "branch": "helyx/one"}
+    }})
+    .to_string();
+    assert_eq!(
+        client.receive(&reply).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::WorktreeSession {
+                session: "AAAAAAAAAAAA".into(),
+                worktree: StartedWorktree {
+                    path: "/w/one".into(),
+                    branch: "helyx/one".into(),
+                },
+            })
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::worktrees_list("/r").unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"worktrees": [
+        {"path": "/r", "branch": "main", "head": "abc", "dirty": 0, "ahead": 1, "behind": 2},
+        {"path": "/w/one", "branch": null, "head": null, "dirty": 3, "ahead": null, "behind": null}
+    ]}})
+    .to_string();
+    assert_eq!(
+        client.receive(&reply).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Worktrees(vec![
+                Worktree {
+                    path: "/r".into(),
+                    branch: Some("main".into()),
+                    head: Some("abc".into()),
+                    dirty: 0,
+                    ahead: Some(1),
+                    behind: Some(2),
+                },
+                Worktree {
+                    path: "/w/one".into(),
+                    branch: None,
+                    head: None,
+                    dirty: 3,
+                    ahead: None,
+                    behind: None,
+                },
+            ]))
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::worktrees_remove("/w/one", false).unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": false,
+        "error": {"code": "dirty_worktree", "text": "the worktree has changes"}})
+    .to_string();
+    assert_eq!(
+        client.receive(&reply).unwrap(),
+        [Output::Reply {
+            id,
+            result: Err(("dirty_worktree".into(), "the worktree has changes".into()))
+        }]
+    );
+
+    // A dirty count that is not an integer is a break.
+    let (id, _) = client
+        .perform(Operation::worktrees_list("/r").unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"worktrees": [
+        {"path": "/r", "branch": "main", "head": "abc", "dirty": "0", "ahead": null, "behind": null}
     ]}})
     .to_string();
     assert!(client.receive(&reply).is_err());

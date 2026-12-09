@@ -57,8 +57,9 @@ defmodule Helyx.Hub.Access do
   end
 
   @impl true
-  def check(arg, auth, op, params) when op in ["sessions.live", "providers.list"],
-    do: passed(Hub.call(arg.hub, {:credential, auth}), params)
+  def check(arg, auth, op, params)
+      when op in ["sessions.live", "providers.list", "worktrees.list", "worktrees.remove"],
+      do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
   def check(arg, auth, "start", %{"cwd" => cwd} = params),
     do: passed(Hub.call(arg.hub, {:start, auth, byte_size(cwd)}), params)
@@ -435,7 +436,7 @@ defmodule Helyx.Hub.Access do
   def result(arg, auth, "start", params, %{"session" => id} = result) do
     start = %{
       session_id: id,
-      cwd: params["cwd"],
+      cwd: started_cwd(arg, id, params, result),
       model: Map.get(params, "model"),
       thread_of: Map.get(params, "thread_of")
     }
@@ -448,6 +449,16 @@ defmodule Helyx.Hub.Access do
 
   def result(arg, auth, "resume", _params, %{"session" => id} = result),
     do: passed(Hub.call(arg.hub, {:resumed, auth, id, session_pid(arg, id)}), result)
+
+  # A worktree start runs in the worktree, not in the `cwd` of the request.
+  defp started_cwd(arg, id, _params, %{"worktree" => %{"path" => path}}) do
+    case live(arg, id) do
+      %{cwd: cwd} -> cwd
+      nil -> path
+    end
+  end
+
+  defp started_cwd(_arg, _id, params, _result), do: params["cwd"]
 
   @impl true
   def release(arg, _auth, _op, _params) do

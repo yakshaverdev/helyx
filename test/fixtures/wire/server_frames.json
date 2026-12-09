@@ -1,5 +1,5 @@
 {
-  "protocol": 16,
+  "protocol": 17,
   "handshake": [
     {
       "name": "challenge, then welcome",
@@ -10,7 +10,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 16
+          "protocol": 17
         }
       ],
       "expect": "welcome"
@@ -24,7 +24,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 16
+          "protocol": 17
         }
       ],
       "expect": "broken"
@@ -34,7 +34,7 @@
       "frames": [
         {
           "type": "welcome",
-          "protocol": 16
+          "protocol": 17
         }
       ],
       "expect": "broken"
@@ -80,7 +80,7 @@
         {
           "type": "refused",
           "code": "protocol",
-          "server_protocol": 16
+          "server_protocol": 17
         }
       ],
       "expect": "broken"
@@ -629,6 +629,40 @@
         "ok": true,
         "result": {
           "session": "AAAAAAAAAAAA"
+        }
+      }
+    },
+    {
+      "name": "start in a worktree",
+      "op": "start",
+      "expect": "valid",
+      "frame": {
+        "type": "res",
+        "id": "1",
+        "ok": true,
+        "result": {
+          "session": "AAAAAAAAAAAA",
+          "worktree": {
+            "path": "/w/repo-0123abcd/one",
+            "branch": "helyx/one"
+          }
+        }
+      }
+    },
+    {
+      "name": "start in a worktree: a branch that is not a string",
+      "op": "start",
+      "expect": "broken",
+      "frame": {
+        "type": "res",
+        "id": "1",
+        "ok": true,
+        "result": {
+          "session": "AAAAAAAAAAAA",
+          "worktree": {
+            "path": "/w/repo-0123abcd/one",
+            "branch": 1
+          }
         }
       }
     },

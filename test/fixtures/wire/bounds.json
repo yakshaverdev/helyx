@@ -1,5 +1,5 @@
 {
-  "protocol": 16,
+  "protocol": 17,
   "frame_bytes": 1048576,
   "part_bytes": 786000,
   "integer_chars": 1024,
@@ -24,7 +24,9 @@
     "sessions.saved": 10000,
     "subscribe": 5000,
     "abort": 46000,
-    "stop": 77000
+    "stop": 77000,
+    "worktrees.list": 30000,
+    "worktrees.remove": 95000
   },
   "error_codes": [
     "unknown_op",
@@ -60,6 +62,7 @@
     "too_many_event_subscriptions",
     "unknown_subscription",
     "too_many_links",
-    "no_public_listener"
+    "no_public_listener",
+    "dirty_worktree"
   ]
 }
