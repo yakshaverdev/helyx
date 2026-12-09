@@ -351,6 +351,17 @@ impl Input {
         }
     }
 
+    /// Whether a paste goes into the composer: no ask is open, the
+    /// composer has the keys, and no send of it waits.
+    pub fn pastes_into_composer(&self) -> bool {
+        self.ask.is_none() && self.focus == Focus::Composer && self.composer_send.is_none()
+    }
+
+    /// Whether the composer text may change: no send of it waits.
+    pub fn composer_editable(&self) -> bool {
+        self.composer_send.is_none()
+    }
+
     /// The text that `Copy` takes: the field that the keys act on.
     pub fn copy(&self) -> String {
         if let Some(ask) = &self.ask {
@@ -753,6 +764,22 @@ mod tests {
             panic!("a numbered send");
         };
         (send, operation)
+    }
+
+    #[test]
+    fn a_paste_goes_into_the_composer_only_while_it_is_free() {
+        let mut input = Input::new();
+        assert!(input.pastes_into_composer());
+        input.focus = Focus::Cwd;
+        assert!(!input.pastes_into_composer());
+        input.focus = Focus::Composer;
+        input.press(typed("hi"), Some("s1"), false);
+        let (send, _) = send_of(input.press(enter(), Some("s1"), false));
+        assert!(!input.pastes_into_composer());
+        assert!(!input.composer_editable());
+        input.settle_outcomes(&[(send, SendOutcome::Ok)]);
+        assert!(input.pastes_into_composer());
+        assert!(input.composer_editable());
     }
 
     #[test]

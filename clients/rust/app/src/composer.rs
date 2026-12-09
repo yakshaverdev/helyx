@@ -4,11 +4,15 @@
 //! new line, and a text over 4 MiB is not sent. While a turn runs, Enter
 //! sends `steer` and Option+Enter sends `follow_up`, as in the TUI; with no
 //! turn it sends `prompt`. A send that the network takes leaves the
-//! composer, and a send that it refuses keeps its text.
+//! composer, and a send that it refuses keeps its text. A text of a
+//! composer command (`crate::cite::parse_composer_command`) sends its own
+//! operation: `/btw <question>` a `session.aside`, and `/handoff [goal]` a
+//! `session.handoff`, also while a turn runs.
 //!
 //! This module holds no GPUI: it is compiled and tested on every platform, so
 //! the iOS app can use the same rules.
 
+use crate::cite::{ComposerCommand, parse_composer_command};
 use helyx_client_core::operation::Operation;
 
 /// The character that marks the cursor in a drawn text: a thin bar at the
@@ -185,12 +189,18 @@ impl Composer {
             return Send::Empty;
         }
         let text = self.text.text();
-        let operation = match (running, follow_up) {
-            (false, _) => Operation::prompt(session, text),
-            (true, false) => Operation::steer(session, text),
-            (true, true) => Operation::follow_up(session, text),
+        let operation = match (parse_composer_command(text), running, follow_up) {
+            (ComposerCommand::Aside(question), _, _) => {
+                Operation::session_aside(session, &question, None)
+            }
+            (ComposerCommand::Handoff(goal), _, _) => {
+                Operation::session_handoff(session, goal.as_deref(), None)
+            }
+            (ComposerCommand::Prompt(_), false, _) => Operation::prompt(session, text),
+            (ComposerCommand::Prompt(_), true, false) => Operation::steer(session, text),
+            (ComposerCommand::Prompt(_), true, true) => Operation::follow_up(session, text),
         };
-        // The only refusal of a message is its size.
+        // With no model ref, the only refusal of a text is its size.
         operation.map_or(Send::TooLarge, Send::Operation)
     }
 }
@@ -243,6 +253,34 @@ mod tests {
         assert_eq!(
             composer.send(Some("s1"), true, true),
             Send::Operation(Operation::follow_up("s1", "hello").unwrap())
+        );
+    }
+
+    #[test]
+    fn btw_and_handoff_send_their_operations_idle_and_while_running() {
+        for running in [false, true] {
+            assert_eq!(
+                typed("/btw why is this slow?").send(Some("s1"), running, false),
+                Send::Operation(Operation::session_aside("s1", "why is this slow?", None).unwrap())
+            );
+            assert_eq!(
+                typed("/handoff").send(Some("s1"), running, true),
+                Send::Operation(Operation::session_handoff("s1", None, None).unwrap())
+            );
+            assert_eq!(
+                typed("/handoff ship it").send(Some("s1"), running, false),
+                Send::Operation(Operation::session_handoff("s1", Some("ship it"), None).unwrap())
+            );
+        }
+        assert_eq!(typed("/btw hi").send(None, false, false), Send::NoSession);
+    }
+
+    #[test]
+    fn an_aside_over_its_bound_is_not_sent() {
+        let question = "q".repeat(helyx_client_core::operation::MAX_ASIDE_BYTES + 1);
+        assert_eq!(
+            typed(&format!("/btw {question}")).send(Some("s1"), false, false),
+            Send::TooLarge
         );
     }
 
