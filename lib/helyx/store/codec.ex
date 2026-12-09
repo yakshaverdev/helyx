@@ -17,6 +17,7 @@ defmodule Helyx.Store.Codec do
       role: role,
       id: entry["id"],
       origin: decode_origin(role, Map.fetch(entry, "origin")),
+      actor: decode_actor(entry["actor"]),
       content: decode_content(entry["content"], role),
       model: decode_model(entry["model"]),
       stop_reason: decode_stop_reason(entry["stop_reason"]),
@@ -85,6 +86,13 @@ defmodule Helyx.Store.Codec do
   end
 
   defp decode_origin(role, :error) when role != :user, do: nil
+
+  defp decode_actor(value) do
+    case Message.JSON.actor(value) do
+      {:ok, actor} -> actor
+      :error -> nil
+    end
+  end
 
   defp decode_origin_kind("user"), do: :user
   defp decode_origin_kind("background"), do: :background

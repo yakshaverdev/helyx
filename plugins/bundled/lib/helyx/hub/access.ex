@@ -331,6 +331,9 @@ defmodule Helyx.Hub.Access do
   defp hub_op(arg, auth, "hub.records.update", {id, changes}),
     do: record(Hub.call(arg.hub, {:record_update, auth, id, found(arg, id), changes}, arg.until))
 
+  defp hub_op(arg, auth, "session.organize", {id, action}),
+    do: record(Hub.call(arg.hub, {:record_organize, auth, id, found(arg, id), action}, arg.until))
+
   defp hub_op(arg, auth, "hub.records.delete", id),
     do: empty(Hub.call(arg.hub, {:record_delete, auth, id, found(arg, id)}, arg.until))
 

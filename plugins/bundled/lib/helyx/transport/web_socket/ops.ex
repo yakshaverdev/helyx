@@ -9,14 +9,16 @@ defmodule Helyx.Transport.WebSocket.Ops do
   @prompt_params %{
     "session" => {:required, :session},
     "text" => {:required, :string},
-    "origin" => {:optional, :origin}
+    "origin" => {:optional, :origin},
+    "actor" => {:optional, :actor}
   }
 
   @hub_ops ~w(hub.me hub.records.get hub.records.update hub.records.delete
               hub.records.search hub.projects.list hub.projects.create
               hub.projects.update hub.projects.delete hub.tokens.list hub.tokens.revoke
               hub.schedules.list hub.schedules.create hub.schedules.delete
-              hub.subscriptions.list hub.subscriptions.create hub.subscriptions.delete)
+              hub.subscriptions.list hub.subscriptions.create hub.subscriptions.delete
+              session.organize)
 
   @ops Map.new(@hub_ops, &{&1, [run: true]})
        |> Map.merge(%{
@@ -179,12 +181,15 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   # Validate answer bounds before spawning the worker so oversized answers are never retained.
   def check(core, "answer", params) do
-    with :ok <- keys(params, ~w(session ask_id answer), []),
+    with :ok <- keys(params, ~w(session ask_id answer), ~w(actor)),
          {:ok, session} <- session(core, params),
          {:ok, ask_id} <- string(params["ask_id"]),
-         {:ok, answer} <- object(params["answer"]) do
+         {:ok, answer} <- object(params["answer"]),
+         {:ok, actor} <- cast(core, :actor, params["actor"]) do
+      opts = if actor, do: [actor: actor], else: []
+
       case Session.check_answer(answer) do
-        :ok -> {:ok, fn -> Session.answer(session, ask_id, answer) end}
+        :ok -> {:ok, fn -> Session.answer(session, ask_id, answer, opts) end}
         error -> {:ok, fn -> error end}
       end
     end
@@ -261,7 +266,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
       Helyx.Send.text(
         session,
         fn current ->
-          Session.send_text(current, String.to_existing_atom(op), values["text"], origin(values))
+          opts = origin(values) ++ actor(values)
+          Session.send_text(current, String.to_existing_atom(op), values["text"], opts)
         end,
         fn -> load.(session) end
       )
@@ -315,6 +321,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
        when map_size(origin) == 2 and is_binary(id),
        do: {:ok, %{kind: :product, id: id}}
 
+  defp cast(_core, :actor, nil), do: {:ok, nil}
+
+  defp cast(_core, :actor, %{"id" => id, "name" => name} = actor) when map_size(actor) == 2 do
+    actor = %{id: id, name: name}
+    if Helyx.Message.actor?(actor), do: {:ok, actor}, else: :bad_params
+  end
+
   defp cast(_core, :after, nil), do: {:ok, nil}
 
   defp cast(_core, :after, %{"instance_id" => instance_id, "seq" => seq} = after_)
@@ -328,6 +341,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp origin(%{"origin" => origin}) when origin != nil, do: [origin: origin]
   defp origin(_values), do: []
+
+  defp actor(%{"actor" => actor}) when actor != nil, do: [actor: actor]
+  defp actor(_values), do: []
 
   defp limit(%{"limit" => limit}), do: [limit: limit]
   defp limit(_values), do: []

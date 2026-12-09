@@ -176,16 +176,43 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end
   end
 
-  @fields ~w(title visibility archived project_id)a
+  @fields ~w(title visibility archived archived_at project_id)a
 
   defp set(db, session_id, changes) do
+    now = System.os_time(:second)
+    changes = archived_at(changes, now)
     sets = for key <- @fields, Map.has_key?(changes, key), do: {key, value(key, changes[key])}
     columns = Enum.map_join(sets, fn {key, _} -> ", #{key} = ?" end)
     sql = "UPDATE records SET updated_at = ?#{columns} WHERE session_id = ?"
-    run(db, sql, [System.os_time(:second) | Enum.map(sets, &elem(&1, 1))] ++ [session_id])
+    run(db, sql, [now | Enum.map(sets, &elem(&1, 1))] ++ [session_id])
   end
 
-  defp value(:archived, archived), do: if(archived, do: 1, else: 0)
+  defp archived_at(%{archived: true} = changes, now), do: Map.put(changes, :archived_at, now)
+  defp archived_at(%{archived: false} = changes, _now), do: Map.put(changes, :archived_at, nil)
+  defp archived_at(changes, _now), do: changes
+
+  @inbox ~w(pinned snoozed_until settled_at archived archived_at last_read_seq)a
+
+  # Inbox triage leaves `updated_at` alone, so it does not reorder a search.
+  def organize_record(db, session_id, changes, deadline) do
+    transaction(db, deadline, fn ->
+      with {:ok, _owner} <- owner(db, session_id), do: organize(db, session_id, changes)
+    end)
+  end
+
+  defp organize(db, session_id, changes) do
+    case for(key <- @inbox, Map.has_key?(changes, key), do: {key, value(key, changes[key])}) do
+      [] ->
+        :ok
+
+      sets ->
+        columns = Enum.map_join(sets, ", ", fn {key, _} -> "#{key} = ?" end)
+        sql = "UPDATE records SET #{columns} WHERE session_id = ?"
+        run(db, sql, Enum.map(sets, &elem(&1, 1)) ++ [session_id])
+    end
+  end
+
+  defp value(key, flag) when key in [:archived, :pinned], do: if(flag, do: 1, else: 0)
   defp value(_key, value), do: value
 
   defp set_labels(_db, _session_id, nil), do: :ok

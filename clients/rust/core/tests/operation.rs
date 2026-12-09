@@ -12,14 +12,14 @@ use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
     FormAnswer, Invalid, MAX_ANSWER_BYTES, MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
-    MAX_TEXT_BYTES, Operation, Saved, approval_answer, deadline, form_answer,
+    MAX_TEXT_BYTES, Operation, Organize, Saved, approval_answer, deadline, form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":16}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":17}"#;
 
 /// The frames that the client sends among `outputs`, decoded.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -118,6 +118,26 @@ fn each_operation_gives_the_params_of_the_schema() {
             "{}",
         ),
         (Operation::providers_list(), "providers.list", "{}"),
+        (
+            Operation::session_organize("s1", Organize::Pin),
+            "session.organize",
+            r#"{"session":"s1","action":"pin"}"#,
+        ),
+        (
+            Operation::session_organize("s1", Organize::Snooze(4_000_000_000)),
+            "session.organize",
+            r#"{"session":"s1","action":"snooze","snoozed_until":4000000000}"#,
+        ),
+        (
+            Operation::session_organize("s1", Organize::MarkRead(Some(7))),
+            "session.organize",
+            r#"{"session":"s1","action":"mark_read","seq":7}"#,
+        ),
+        (
+            Operation::session_organize("s1", Organize::MarkRead(None)),
+            "session.organize",
+            r#"{"session":"s1","action":"mark_read"}"#,
+        ),
     ];
     for (operation, name, params) in cases {
         assert_eq!(operation.name(), name);
@@ -131,6 +151,7 @@ fn each_operation_gives_the_params_of_the_schema() {
         Operation::stop("s1"),
         Operation::set_model("s1", "fake/echo").unwrap(),
         Operation::compact("s1", "").unwrap(),
+        Operation::session_organize("s1", Organize::Archive),
     ] {
         assert_eq!(operation.session(), Some("s1"), "{}", operation.name());
     }
@@ -423,6 +444,34 @@ fn a_providers_list_reply_gives_each_provider() {
     ]}})
     .to_string();
     assert!(client.receive(&reply).is_err());
+}
+
+#[test]
+fn a_session_organize_reply_gives_the_record() {
+    let record = json!({"session": "s1", "owner": {"id": "u1", "name": "ada"},
+        "project": null, "title": "", "labels": [], "visibility": "private",
+        "archived": false, "created_at": 1, "updated_at": 1, "cwd": "/r",
+        "model": "fake/echo", "prompt": "", "active_at": 1, "parent": null,
+        "status": "idle", "pinned": true, "snoozed_until": null, "settled_at": null,
+        "archived_at": null, "last_read_seq": 0, "inbox": "active", "unread": false});
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client
+        .perform(Operation::session_organize("s1", Organize::Pin))
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"record": record}});
+    let outputs = client.receive(&reply.to_string()).unwrap();
+    let [
+        Output::Reply {
+            result: Ok(Reply::Record(record)),
+            ..
+        },
+    ] = outputs.as_slice()
+    else {
+        panic!("{outputs:?}")
+    };
+    assert!(record.inbox.pinned);
+    assert_eq!(record.session, "s1");
 }
 
 #[test]

@@ -27,7 +27,7 @@ defmodule Helyx.Hub.Server do
       case default_owner(config.store, store, config.default_owner) do
         {:ok, owner_id} ->
           # Watch before sync so sessions starting during sync are not missed.
-          {:ok, dropped} = Helyx.Sessions.watch(config.core, [:ask, :ask_end])
+          {:ok, dropped} = Helyx.Sessions.watch(config.core, [:ask, :ask_end, :turn_end])
           :ok = Helyx.Sessions.sync(config.core)
 
           state =
@@ -237,6 +237,13 @@ defmodule Helyx.Hub.Server do
      if(match?({:ok, _}, reply), do: RecordFeed.changed(state, id, "changed"), else: state)}
   end
 
+  defp serve({:record_organize, _auth, id, _found, _action} = request, _caller, deadline, state) do
+    reply = handle(request, deadline, state)
+
+    {reply,
+     if(match?({:ok, _}, reply), do: RecordFeed.changed(state, id, "changed"), else: state)}
+  end
+
   defp serve({:project_delete, auth, _project} = request, _caller, deadline, state) do
     reply = handle(request, deadline, state)
     {reply, if(reply == :ok, do: RecordFeed.refresh(state, auth.user), else: state)}
@@ -395,6 +402,21 @@ defmodule Helyx.Hub.Server do
     if Live.running?(state, id),
       do: {:noreply, state |> ask(type, id, ask_id) |> RecordFeed.changed(id, "changed")},
       else: {:noreply, state}
+  end
+
+  def handle_info({:helyx_feed, _pid, %Helyx.Event{type: :turn_end} = event}, state) do
+    %Helyx.Event{session_id: id, instance_id: instance_id, seq: seq} = event
+
+    if Live.running?(state, id) do
+      deadline = System.monotonic_time(:millisecond) + @seen_ms
+
+      {:noreply,
+       state
+       |> Records.turn_end(id, instance_id, seq, deadline)
+       |> RecordFeed.changed(id, "changed")}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do

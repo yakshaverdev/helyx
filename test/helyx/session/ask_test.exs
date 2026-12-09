@@ -50,6 +50,19 @@ defmodule Helyx.Session.AskTest do
     assert snapshot(session).asks == []
   end
 
+  test "an answer with an actor gives an ask_end that names it", %{core: core} do
+    session = start(core, "ask")
+    assert %Event{data: %{ask_id: id}} = List.last(collect_until(:ask))
+    actor = %{id: "u1", name: "Ada"}
+
+    assert Session.answer(session, id, %{"pick" => ["x"]}, actor: %{id: ""}) ==
+             {:error, :invalid_actor}
+
+    assert Session.answer(session, id, %{"pick" => ["x"]}, actor: actor) == :ok
+    events = collect_until(:turn_end)
+    assert of_type(events, :ask_end) == [%{ask_id: id, outcome: :answered, actor: actor}]
+  end
+
   test "with no subscriber that can answer, the ask returns at once", %{core: core} do
     start(core, "ask", [])
     events = collect_until(:turn_end)

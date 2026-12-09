@@ -21,7 +21,7 @@ defmodule Helyx.Session.LateCallTest do
     {:ok, session} = Session.start(core, model: "test/ok")
     {:ok, _snapshot, _ref} = Session.subscribe(session)
     pid = Session.pid(session)
-    prompt = {:prompt, "hi", %{kind: :user, id: nil}}
+    prompt = {:prompt, "hi", %{kind: :user, id: nil}, nil}
 
     # No client cleanup follows the late subscribe, so only the drop keeps
     # `other` out.

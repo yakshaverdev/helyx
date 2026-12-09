@@ -155,4 +155,27 @@ defmodule Helyx.Session.MessageIdentityTest do
     assert snapshot.messages == live.messages
     assert [%{kind: :product, id: "p1"} | _] = Enum.map(snapshot.messages, & &1.origin)
   end
+
+  @tag :tmp_dir
+  test "an actor stays on the user message across a resume; a bad one is :invalid_actor",
+       %{core: core, tmp_dir: dir} do
+    {:ok, session} = Session.start(core, model: "test/loop", sessions_dir: dir)
+    {:ok, _, _} = Session.subscribe(session)
+    actor = %{id: "u1", name: "Ada"}
+    :ok = Session.prompt(session, "hello", actor: actor)
+    collect_until(:turn_end)
+
+    for bad <- [%{id: "", name: "Ada"}, %{id: "u1"}, %{id: "u1", name: <<0xFF>>}, "u1"] do
+      assert Session.follow_up(session, "x", actor: bad) == {:error, :invalid_actor}
+    end
+
+    stop_session(session, &GenServer.stop/1)
+    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
+    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+
+    assert [%Message{role: :user, actor: ^actor, origin: %{kind: :user}} | rest] =
+             snapshot.messages
+
+    assert Enum.all?(rest, &(&1.actor == nil))
+  end
 end

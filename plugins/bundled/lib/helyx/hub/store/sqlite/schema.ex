@@ -27,8 +27,22 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
   ) STRICT;
   """
 
+  # Inbox triage columns of a record (docs/features/hub.md, "Inbox"); times are Unix seconds.
+  @inbox """
+  ALTER TABLE records ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
+  ALTER TABLE records ADD COLUMN snoozed_until INTEGER;
+  ALTER TABLE records ADD COLUMN settled_at INTEGER;
+  ALTER TABLE records ADD COLUMN archived_at INTEGER;
+  ALTER TABLE records ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0);
+  UPDATE records SET archived_at = updated_at WHERE archived = 1;
+  """
+
   @doc false
-  def version, do: 4
+  def version, do: 5
+
+  @doc "The SQL that adds the inbox columns to the records of an older file."
+  @spec inbox_sql() :: String.t()
+  def inbox_sql, do: @inbox
 
   @doc "The SQL of the peers table, for a new file and for the upgrade."
   @spec peers_sql() :: String.t()
@@ -75,6 +89,11 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
       updated_at INTEGER NOT NULL,
       parent_id TEXT,
       parent_kind TEXT CHECK (parent_kind IN ('child', 'thread')),
+      pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+      snoozed_until INTEGER,
+      settled_at INTEGER,
+      archived_at INTEGER,
+      last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
       CHECK ((parent_id IS NULL) = (parent_kind IS NULL))
     ) STRICT;
     CREATE INDEX records_owner ON records (owner, updated_at);

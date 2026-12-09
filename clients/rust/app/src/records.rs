@@ -118,6 +118,7 @@ mod tests {
             active_at: 1,
             parent: None,
             status,
+            inbox: Default::default(),
         }
     }
 

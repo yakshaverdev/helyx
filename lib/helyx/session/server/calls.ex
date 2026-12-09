@@ -20,9 +20,9 @@ defmodule Helyx.Session.Server.Calls do
     end
   end
 
-  def handle({op, text, origin}, _from, %State{} = state)
+  def handle({op, text, origin, actor}, _from, %State{} = state)
       when op in [:prompt, :steer, :follow_up] do
-    {reply, state} = TurnLoop.admit(op, Message.user(text, origin), state)
+    {reply, state} = TurnLoop.admit(op, Message.user(text, origin, actor), state)
     {:reply, reply, IdleStop.arm(state)}
   end
 
@@ -42,8 +42,8 @@ defmodule Helyx.Session.Server.Calls do
   def handle({:ui_block, call_id, key, block}, {pid, _tag}, %State{} = state),
     do: UIBlocks.tool_block(state, pid, call_id, key, block)
 
-  def handle({:answer, ask_id, answer}, _from, %State{} = state) do
-    {reply, state} = Asks.answer(state, ask_id, answer)
+  def handle({:answer, ask_id, answer, actor}, _from, %State{} = state) do
+    {reply, state} = Asks.answer(state, ask_id, answer, actor)
     {:reply, reply, IdleStop.arm(state)}
   end
 

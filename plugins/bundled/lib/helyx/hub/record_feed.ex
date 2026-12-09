@@ -12,7 +12,8 @@ defmodule Helyx.Hub.RecordFeed do
   @doc "The most records of one reply: the page and the live records beside it."
   def max_reply, do: page() + max_live()
 
-  def init(state), do: Map.merge(state, %{records: %{}, asks: %{}, silent: MapSet.new()})
+  def init(state),
+    do: Map.merge(state, %{records: %{}, asks: %{}, ends: %{}, silent: MapSet.new()})
 
   def subscribe(state, user, pid) when is_pid(pid) do
     if map_size(state.records) < max_subscribers() do

@@ -14,6 +14,7 @@ defmodule Helyx.Message.JSON do
         "id" => message.id,
         "role" => Atom.to_string(role),
         "origin" => message.origin && origin_to_map(message.origin),
+        "actor" => message.actor && actor_to_map(message.actor),
         "content" => Enum.map(message.content, &block_to_map/1),
         "model" => message.model,
         "stop_reason" => stop_reason && Atom.to_string(stop_reason),
@@ -39,6 +40,7 @@ defmodule Helyx.Message.JSON do
     with {:ok, role} <- role(role),
          {:ok, blocks} <- blocks(content),
          {:ok, origin} <- origin(role, map["origin"]),
+         {:ok, actor} <- actor(map["actor"]),
          {:ok, usage} <- from_usage(map["usage"]),
          {:ok, ui_blocks} <- ui_blocks(role, map["ui_blocks"]),
          :ok <- optional_text(map["id"]),
@@ -52,6 +54,7 @@ defmodule Helyx.Message.JSON do
          role: role,
          id: map["id"],
          origin: origin,
+         actor: actor,
          content: blocks,
          model: map["model"],
          stop_reason: stop_reason,
@@ -150,6 +153,17 @@ defmodule Helyx.Message.JSON do
   defp origin(_role, nil), do: {:ok, nil}
   defp origin(_role, _origin), do: :error
 
+  @doc false
+  @spec actor(term()) :: {:ok, Message.actor() | nil} | :error
+  def actor(nil), do: {:ok, nil}
+
+  def actor(%{"id" => id, "name" => name} = map) when map_size(map) == 2 do
+    actor = %{id: id, name: name}
+    if Message.actor?(actor), do: {:ok, actor}, else: :error
+  end
+
+  def actor(_actor), do: :error
+
   defp origin_kind("user"), do: {:ok, :user}
   defp origin_kind("background"), do: {:ok, :background}
   defp origin_kind("product"), do: {:ok, :product}
@@ -181,6 +195,10 @@ defmodule Helyx.Message.JSON do
 
   defp origin_to_map(%{kind: kind, id: id}),
     do: %{"kind" => Atom.to_string(kind), "id" => id}
+
+  @doc false
+  @spec actor_to_map(Message.actor()) :: map()
+  def actor_to_map(%{id: id, name: name}), do: %{"id" => id, "name" => name}
 
   @doc false
   @spec block_to_map(Message.block()) :: map()

@@ -26,6 +26,18 @@ defmodule Helyx.Hub.Records do
          do: row_view(session_id, auth.user, state)
   end
 
+  def handle({:record_organize, auth, session_id, found, action}, deadline, state) do
+    %{store: mod, db: db} = state
+
+    with :ok <- Rules.credential(auth, state),
+         :ok <- ensure(session_id, found, deadline, state),
+         {:ok, access} <- Rules.access(session_id, found != nil, state),
+         :ok <- Rules.allowed(:write, access, auth.user),
+         changes = organize(action, session_id, state),
+         :ok <- mod.organize_record(db, session_id, changes, deadline),
+         do: row_view(session_id, auth.user, state)
+  end
+
   def handle({:record_delete, auth, session_id, found}, deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state),
          {:ok, access} <- Rules.access(session_id, found != nil, state),
@@ -118,6 +130,42 @@ defmodule Helyx.Hub.Records do
     end
   end
 
+  defp organize(:pin, _id, _state), do: %{pinned: true}
+  defp organize(:unpin, _id, _state), do: %{pinned: false}
+  defp organize({:snooze, at}, _id, _state), do: %{snoozed_until: at}
+  defp organize(:unsnooze, _id, _state), do: %{snoozed_until: nil}
+  defp organize(:settle, _id, _state), do: %{settled_at: System.os_time(:second)}
+  defp organize(:reopen, _id, _state), do: %{settled_at: nil, archived: false, archived_at: nil}
+
+  defp organize(:archive, _id, _state),
+    do: %{archived: true, archived_at: System.os_time(:second)}
+
+  defp organize({:mark_read, nil}, id, state), do: read_to(ended_seq(state, id))
+  defp organize({:mark_read, seq}, _id, _state), do: %{last_read_seq: seq}
+
+  defp read_to(nil), do: %{}
+  defp read_to(seq), do: %{last_read_seq: seq}
+
+  @doc """
+  Notes the `seq` of a turn end of a session. The seq counts again in each session
+  instance, so the first turn end that the Hub sees of an instance resets the read mark.
+  """
+  def turn_end(state, session_id, instance_id, seq, deadline) do
+    case Map.get(state.ends, session_id) do
+      {^instance_id, _seq} -> :ok
+      _new -> _ = state.store.organize_record(state.db, session_id, %{last_read_seq: 0}, deadline)
+    end
+
+    %{state | ends: Map.put(state.ends, session_id, {instance_id, seq})}
+  end
+
+  defp ended_seq(state, session_id) do
+    case Map.get(Map.get(state, :ends, %{}), session_id) do
+      {_instance_id, seq} -> seq
+      nil -> nil
+    end
+  end
+
   defp ensure(_session_id, nil, _deadline, _state), do: :ok
 
   defp ensure(session_id, found, deadline, %{store: mod, db: db} = state) do
@@ -196,7 +244,7 @@ defmodule Helyx.Hub.Records do
     end
   end
 
-  # Expose `project` only to the record's owner; `status` is derived from live state.
+  # Expose `project` only to the record's owner; `status`, `inbox`, and `unread` are derived.
   @doc false
   def views(rows, user, %{store: mod, db: db} = state) do
     with {:ok, labels} <- mod.labels(db, Enum.map(rows, & &1.session_id)),
@@ -205,6 +253,8 @@ defmodule Helyx.Hub.Records do
 
       {:ok,
        Enum.map(rows, fn row ->
+         status = HubLive.status(state, row.session_id)
+
          %{
            session: row.session_id,
            owner: %{id: row.owner, name: Map.fetch!(names, row.owner)},
@@ -220,7 +270,14 @@ defmodule Helyx.Hub.Records do
            prompt: row.prompt,
            active_at: row.active_at,
            parent: parent_link(row),
-           status: HubLive.status(state, row.session_id)
+           status: status,
+           pinned: row.pinned,
+           snoozed_until: row.snoozed_until,
+           settled_at: row.settled_at,
+           archived_at: row.archived_at,
+           last_read_seq: row.last_read_seq,
+           inbox: inbox(row, status),
+           unread: (ended_seq(state, row.session_id) || 0) > row.last_read_seq
          }
        end)}
     end
@@ -248,9 +305,23 @@ defmodule Helyx.Hub.Records do
       "prompt" => view.prompt,
       "active_at" => view.active_at,
       "parent" => wire_parent(view.parent),
-      "status" => view.status
+      "status" => view.status,
+      "pinned" => view.pinned,
+      "snoozed_until" => view.snoozed_until,
+      "settled_at" => view.settled_at,
+      "archived_at" => view.archived_at,
+      "last_read_seq" => view.last_read_seq,
+      "inbox" => view.inbox,
+      "unread" => view.unread
     }
   end
+
+  # Live work outranks a settle, so a settled session that runs again shows as working.
+  defp inbox(%{archived: true}, _status), do: "archived"
+  defp inbox(_row, "waiting"), do: "waiting"
+  defp inbox(_row, "running"), do: "working"
+  defp inbox(%{settled_at: at}, _status) when at != nil, do: "settled"
+  defp inbox(_row, _status), do: "active"
 
   defp wire_parent(nil), do: nil
   defp wire_parent({session, kind}), do: %{"session" => session, "kind" => kind}

@@ -1,5 +1,5 @@
 {
-  "protocol": 16,
+  "protocol": 17,
   "reply": [
     {
       "name": "a reply orders the waiting record first, then the newest activity",
@@ -28,7 +28,14 @@
               "prompt": "",
               "active_at": 200,
               "parent": null,
-              "status": "idle"
+              "status": "idle",
+              "pinned": false,
+              "snoozed_until": null,
+              "settled_at": null,
+              "archived_at": null,
+              "last_read_seq": 0,
+              "inbox": "active",
+              "unread": false
             },
             {
               "session": "s1",
@@ -53,7 +60,14 @@
                 "session": "s0",
                 "kind": "child"
               },
-              "status": "waiting"
+              "status": "waiting",
+              "pinned": false,
+              "snoozed_until": null,
+              "settled_at": null,
+              "archived_at": null,
+              "last_read_seq": 0,
+              "inbox": "waiting",
+              "unread": false
             }
           ]
         }
@@ -97,7 +111,14 @@
               "prompt": "old",
               "active_at": 300,
               "parent": null,
-              "status": "stopped"
+              "status": "stopped",
+              "pinned": false,
+              "snoozed_until": null,
+              "settled_at": null,
+              "archived_at": 1,
+              "last_read_seq": 0,
+              "inbox": "archived",
+              "unread": false
             }
           ]
         }
@@ -138,7 +159,14 @@
               "model": "fake/echo",
               "active_at": 100,
               "parent": null,
-              "status": "waiting"
+              "status": "waiting",
+              "pinned": false,
+              "snoozed_until": null,
+              "settled_at": null,
+              "archived_at": null,
+              "last_read_seq": 0,
+              "inbox": "waiting",
+              "unread": false
             }
           ]
         }
@@ -168,7 +196,14 @@
           "prompt": "",
           "active_at": 100,
           "parent": null,
-          "status": "waiting"
+          "status": "waiting",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "waiting",
+          "unread": false
         },
         {
           "session": "s2",
@@ -188,7 +223,14 @@
           "prompt": "",
           "active_at": 200,
           "parent": null,
-          "status": "idle"
+          "status": "idle",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "active",
+          "unread": false
         }
       ],
       "frame": {
@@ -213,7 +255,14 @@
             "prompt": "go",
             "active_at": 400,
             "parent": null,
-            "status": "running"
+            "status": "running",
+            "pinned": false,
+            "snoozed_until": null,
+            "settled_at": null,
+            "archived_at": null,
+            "last_read_seq": 0,
+            "inbox": "working",
+            "unread": false
           }
         }
       },
@@ -250,7 +299,14 @@
           "prompt": "",
           "active_at": 200,
           "parent": null,
-          "status": "idle"
+          "status": "idle",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "active",
+          "unread": false
         }
       ],
       "frame": {
@@ -275,7 +331,14 @@
             "prompt": "",
             "active_at": 100,
             "parent": null,
-            "status": "idle"
+            "status": "idle",
+            "pinned": false,
+            "snoozed_until": null,
+            "settled_at": null,
+            "archived_at": null,
+            "last_read_seq": 0,
+            "inbox": "active",
+            "unread": false
           }
         }
       },
@@ -290,6 +353,131 @@
         ],
         "more": false
       }
+    },
+    {
+      "name": "a settled record carries its inbox fields",
+      "start": [
+        {
+          "session": "s2",
+          "owner": {
+            "id": "u1",
+            "name": "ada"
+          },
+          "project": null,
+          "title": "",
+          "labels": [],
+          "visibility": "private",
+          "archived": false,
+          "created_at": 1,
+          "updated_at": 1,
+          "cwd": "/tmp",
+          "model": "fake/echo",
+          "prompt": "",
+          "active_at": 200,
+          "parent": null,
+          "status": "idle",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "active",
+          "unread": false
+        }
+      ],
+      "frame": {
+        "type": "record",
+        "change": {
+          "kind": "new",
+          "record": {
+            "session": "s1",
+            "owner": {
+              "id": "u1",
+              "name": "ada"
+            },
+            "project": null,
+            "title": "",
+            "labels": [],
+            "visibility": "private",
+            "archived": false,
+            "created_at": 2,
+            "updated_at": 2,
+            "cwd": "/tmp",
+            "model": "fake/echo",
+            "prompt": "",
+            "active_at": 100,
+            "parent": null,
+            "status": "idle",
+            "pinned": true,
+            "snoozed_until": 4000000000,
+            "settled_at": 150,
+            "archived_at": null,
+            "last_read_seq": 7,
+            "inbox": "settled",
+            "unread": true
+          }
+        }
+      },
+      "expect": {
+        "rows": [
+          "s2",
+          "s1"
+        ],
+        "statuses": [
+          "idle",
+          "idle"
+        ],
+        "more": false,
+        "inboxes": [
+          "active",
+          "settled"
+        ],
+        "unread": [
+          false,
+          true
+        ],
+        "pinned": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "a record with an inbox that the schema does not name is a break",
+      "frame": {
+        "type": "record",
+        "change": {
+          "kind": "new",
+          "record": {
+            "session": "s1",
+            "owner": {
+              "id": "u1",
+              "name": "ada"
+            },
+            "project": null,
+            "title": "",
+            "labels": [],
+            "visibility": "private",
+            "archived": false,
+            "created_at": 2,
+            "updated_at": 2,
+            "cwd": "/tmp",
+            "model": "fake/echo",
+            "prompt": "",
+            "active_at": 100,
+            "parent": null,
+            "status": "idle",
+            "pinned": false,
+            "snoozed_until": null,
+            "settled_at": null,
+            "archived_at": null,
+            "last_read_seq": 0,
+            "inbox": "snoozed",
+            "unread": false
+          }
+        }
+      },
+      "expect": "broken"
     },
     {
       "name": "a removed record leaves the list",
@@ -317,7 +505,14 @@
             "session": "s0",
             "kind": "child"
           },
-          "status": "waiting"
+          "status": "waiting",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "waiting",
+          "unread": false
         },
         {
           "session": "s2",
@@ -337,7 +532,14 @@
           "prompt": "",
           "active_at": 200,
           "parent": null,
-          "status": "idle"
+          "status": "idle",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "active",
+          "unread": false
         }
       ],
       "frame": {
@@ -378,7 +580,14 @@
           "prompt": "",
           "active_at": 100,
           "parent": null,
-          "status": "idle"
+          "status": "idle",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "active",
+          "unread": false
         }
       ],
       "frame": {
@@ -403,7 +612,14 @@
             "prompt": "",
             "active_at": 200,
             "parent": null,
-            "status": "waiting"
+            "status": "waiting",
+            "pinned": false,
+            "snoozed_until": null,
+            "settled_at": null,
+            "archived_at": null,
+            "last_read_seq": 0,
+            "inbox": "waiting",
+            "unread": false
           }
         ]
       },
@@ -441,7 +657,14 @@
             "prompt": "",
             "active_at": 100,
             "parent": null,
-            "status": "gone"
+            "status": "gone",
+            "pinned": false,
+            "snoozed_until": null,
+            "settled_at": null,
+            "archived_at": null,
+            "last_read_seq": 0,
+            "inbox": "active",
+            "unread": false
           }
         }
       },
@@ -497,7 +720,14 @@
           "prompt": "",
           "active_at": 100,
           "parent": null,
-          "status": "idle"
+          "status": "idle",
+          "pinned": false,
+          "snoozed_until": null,
+          "settled_at": null,
+          "archived_at": null,
+          "last_read_seq": 0,
+          "inbox": "active",
+          "unread": false
         }
       ],
       "frame": {
@@ -552,7 +782,14 @@
                   "prompt": "",
                   "active_at": 200,
                   "parent": null,
-                  "status": "idle"
+                  "status": "idle",
+                  "pinned": false,
+                  "snoozed_until": null,
+                  "settled_at": null,
+                  "archived_at": null,
+                  "last_read_seq": 0,
+                  "inbox": "active",
+                  "unread": false
                 },
                 {
                   "session": "s1",
@@ -577,7 +814,14 @@
                     "session": "s0",
                     "kind": "child"
                   },
-                  "status": "waiting"
+                  "status": "waiting",
+                  "pinned": false,
+                  "snoozed_until": null,
+                  "settled_at": null,
+                  "archived_at": null,
+                  "last_read_seq": 0,
+                  "inbox": "waiting",
+                  "unread": false
                 }
               ]
             }
@@ -619,7 +863,14 @@
                 "prompt": "go",
                 "active_at": 400,
                 "parent": null,
-                "status": "waiting"
+                "status": "waiting",
+                "pinned": false,
+                "snoozed_until": null,
+                "settled_at": null,
+                "archived_at": null,
+                "last_read_seq": 0,
+                "inbox": "waiting",
+                "unread": false
               }
             }
           }
@@ -680,7 +931,14 @@
                 "prompt": "",
                 "active_at": 300,
                 "parent": null,
-                "status": "idle"
+                "status": "idle",
+                "pinned": false,
+                "snoozed_until": null,
+                "settled_at": null,
+                "archived_at": null,
+                "last_read_seq": 0,
+                "inbox": "active",
+                "unread": false
               }
             ]
           }

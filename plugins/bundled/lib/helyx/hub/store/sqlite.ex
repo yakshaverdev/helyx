@@ -108,7 +108,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defp version(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [0]} -> empty(db)
-      {:ok, [n]} when n in [2, 3, @version] -> :ok
+      {:ok, [n]} when n in [2, 3, 4, @version] -> :ok
       {:ok, [n]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
@@ -124,11 +124,15 @@ defmodule Helyx.Hub.Store.SQLite do
                "CHECK (parent_kind IN ('child', 'thread'))"
            ),
          :ok <- exec(db, Schema.peers_sql()),
-         do: set_version(db)
+         do: upgrade_4(db)
   end
 
   defp upgrade_3(db) do
-    with :ok <- exec(db, Schema.peers_sql()), do: set_version(db)
+    with :ok <- exec(db, Schema.peers_sql()), do: upgrade_4(db)
+  end
+
+  defp upgrade_4(db) do
+    with :ok <- exec(db, Schema.inbox_sql()), do: set_version(db)
   end
 
   # Refuse version-0 databases that already contain another application's schema.
@@ -154,6 +158,7 @@ defmodule Helyx.Hub.Store.SQLite do
       {:ok, [0]} -> create_schema(db)
       {:ok, [2]} -> upgrade_2(db)
       {:ok, [3]} -> upgrade_3(db)
+      {:ok, [4]} -> upgrade_4(db)
       {:ok, [n]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
@@ -254,6 +259,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defdelegate touch_record(db, session_id, at, prompt, deadline), to: Records
   defdelegate labels(db, session_ids), to: Records
   defdelegate update_record(db, session_id, changes, deadline), to: Records
+  defdelegate organize_record(db, session_id, changes, deadline), to: Records
   defdelegate delete_record(db, session_id, deadline), to: Records
   defdelegate search(db, user, filters), to: Records
   defdelegate projects(db, owner), to: Projects

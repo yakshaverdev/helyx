@@ -1,4 +1,4 @@
-//! The server frames of protocol 16 after the handshake: `res`, `event`,
+//! The server frames of protocol 17 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`.
@@ -72,6 +72,8 @@ pub enum Reply {
         records: Vec<Record>,
         more: bool,
     },
+    /// The record after a `session.organize`.
+    Record(Box<Record>),
     Empty,
 }
 
@@ -112,6 +114,7 @@ pub const OPS: &[&str] = &[
     "compact",
     "stop",
     "answer",
+    "session.organize",
     "records.subscribe",
     "records.unsubscribe",
 ];
@@ -265,6 +268,11 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             records: list_of(map, "records", "records.subscribe", records::parse_record)?,
             more: boolean(map, "more", "records.subscribe more")?,
         },
+        "session.organize" => Reply::Record(Box::new(records::parse_record(field(
+            map,
+            "record",
+            "session.organize",
+        )?)?)),
         _ => Reply::Empty,
     })
 }

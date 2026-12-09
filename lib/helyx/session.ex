@@ -29,7 +29,12 @@ defmodule Helyx.Session do
 
   @typedoc "An error of `prompt/3`, `steer/3`, and `follow_up/3`."
   @type send_error ::
-          :text_too_large | :invalid_utf8 | :invalid_origin | :queue_full | :session_not_found
+          :text_too_large
+          | :invalid_utf8
+          | :invalid_origin
+          | :invalid_actor
+          | :queue_full
+          | :session_not_found
 
   @doc "The most bytes of a text to `prompt/3`, `steer/3`, `follow_up/3`, and `compact/2`: 4 MiB."
   @spec max_text_bytes() :: pos_integer()
@@ -190,12 +195,16 @@ defmodule Helyx.Session do
   Gives an answer that passes `check_answer/1` to the open ask `ask_id`; the
   session emits `:ask_end`. Any other id, as of an answered ask or one whose
   call or turn ended, gets `{:error, :not_waiting}`
-  (docs/features/question-tool.md).
+  (docs/features/question-tool.md). An optional `actor: %{id: id, name: name}`
+  names the person who answered; the `:ask_end` event carries it.
   """
-  @spec answer(t(), String.t(), map()) ::
-          :ok | {:error, :invalid_answer | :not_waiting | :session_not_found}
-  def answer(%__MODULE__{} = session, ask_id, answer) when is_binary(ask_id) do
-    with :ok <- check_answer(answer), do: call(session, {:answer, ask_id, answer})
+  @spec answer(t(), String.t(), map(), keyword()) ::
+          :ok | {:error, :invalid_answer | :invalid_actor | :not_waiting | :session_not_found}
+  def answer(%__MODULE__{} = session, ask_id, answer, opts \\ [])
+      when is_binary(ask_id) and is_list(opts) do
+    with :ok <- check_answer(answer),
+         {:ok, actor} <- Input.actor(opts),
+         do: call(session, {:answer, ask_id, answer, actor})
   end
 
   @doc """
@@ -241,7 +250,9 @@ defmodule Helyx.Session do
   `{:error, :text_too_large}`, `{:error, :invalid_utf8}`, and
   `{:error, :queue_full}`. Its message has the origin `:user`; product code
   passes `origin: %{kind: :product, id: id}`, else `{:error, :invalid_origin}`.
-  `steer/3` and `follow_up/3` take it too (docs/features/message-identity.md).
+  An optional `actor: %{id: id, name: name}` names the person who sent it
+  (`Helyx.Message.actor?/1`), else `{:error, :invalid_actor}`.
+  `steer/3` and `follow_up/3` take both too (docs/features/message-identity.md).
   The ModelContext plugin of the session can replace a text of the user
   origin (`Helyx.ModelContext.user_text/2`).
   """
@@ -286,9 +297,10 @@ defmodule Helyx.Session do
     do:
       with(
         {:ok, origin} <- Input.origin(opts),
+        {:ok, actor} <- Input.actor(opts),
         :ok <- Input.text(text),
         {:ok, text} <- user_text(session, origin, text, &Call.call/3),
-        do: send_text(session, {op, text, origin}, text)
+        do: send_text(session, {op, text, origin, actor}, text)
       )
 
   defp user_text(_session, %{kind: :product}, text, _call), do: {:ok, text}
@@ -314,10 +326,11 @@ defmodule Helyx.Session do
   def send_text(%__MODULE__{} = session, op, text, opts)
       when op in [:prompt, :steer, :follow_up] and is_binary(text) and is_list(opts) do
     with {:ok, origin} <- Input.origin(opts),
+         {:ok, actor} <- Input.actor(opts),
          :ok <- Input.text(text),
          {:ok, text} <- user_text(session, origin, text, &Call.send/3),
          :ok <- Input.text(text) do
-      Call.send(session, {op, text, origin}, @call_timeout_ms)
+      Call.send(session, {op, text, origin, actor}, @call_timeout_ms)
     end
   end
 

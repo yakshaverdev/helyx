@@ -80,16 +80,20 @@ defmodule Helyx.Session.Server.Asks do
 
   def ended(state, _pid), do: state
 
-  def answer(state, ask_id, answer) do
+  def answer(state, ask_id, answer, actor) do
     case List.keytake(asks(state), ask_id, 0) do
       {{^ask_id, from, _ask, _pid}, rest} ->
         GenServer.reply(from, {:ok, answer})
-        {:ok, state |> put_asks(rest) |> emit(:ask_end, %{ask_id: ask_id, outcome: :answered})}
+        data = with_actor(%{ask_id: ask_id, outcome: :answered}, actor)
+        {:ok, state |> put_asks(rest) |> emit(:ask_end, data)}
 
       nil ->
         {{:error, :not_waiting}, state}
     end
   end
+
+  defp with_actor(data, nil), do: data
+  defp with_actor(data, actor), do: Map.put(data, :actor, actor)
 
   def call_end(state, call_id) do
     {ended, rest} =
