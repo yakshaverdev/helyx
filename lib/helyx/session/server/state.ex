@@ -128,10 +128,14 @@ defmodule Helyx.Session.Server.State do
   def modes(state), do: Map.take(state.init, [:permission_mode, :interaction_mode])
 
   # Core options come first so user provider_opts cannot shadow them.
-  def init_opts(state, resume_id, resume_usage) do
+  def init_opts(state, model, resume_id, resume_usage) do
     %{provider_opts: provider_opts, max_output_tokens: limit} = state.init
 
-    [resume_id: resume_id, resume_usage: resume_usage, max_output_tokens: limit] ++
-      Map.to_list(modes(state)) ++ base_opts(state) ++ provider_opts
+    [
+      provider_id: model.provider,
+      resume_id: resume_id,
+      resume_usage: resume_usage,
+      max_output_tokens: limit
+    ] ++ Map.to_list(modes(state)) ++ base_opts(state) ++ provider_opts
   end
 end

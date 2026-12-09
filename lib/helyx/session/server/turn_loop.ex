@@ -331,7 +331,7 @@ defmodule Helyx.Session.Server.Connect do
       provider: turn.provider,
       model: turn.model.model,
       tools: state.registry.specs,
-      opts: State.init_opts(state, resumed, usage),
+      opts: State.init_opts(state, turn.model, resumed, usage),
       session: self()
     }
 

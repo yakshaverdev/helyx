@@ -1,21 +1,50 @@
 defmodule Helyx.Provider.OpenAI do
   @moduledoc """
-  The engine of a model provider that speaks the OpenAI chat completions
-  wire format with server-sent event streaming. It names no vendor: each
-  endpoint is a module that gives its constants with `use`, and that module
-  is the plugin.
+  A model provider that speaks the OpenAI chat completions wire format with
+  server-sent event streaming. It names no vendor: each endpoint is data, a
+  `Helyx.Provider.OpenAI.Endpoint`, and its id is the prefix of the model
+  ref.
+
+  Registered as a plugin, this module serves every endpoint of the
+  `:openai_endpoints` application env of `:helyx_plugins`, a list of
+  keyword lists, read once by Core at start:
+
+      config :helyx_plugins, :openai_endpoints, [
+        [id: "openai", base_url: "https://api.openai.com/v1", key_env: "OPENAI_API_KEY"],
+        [id: "ollama", base_url: "http://localhost:11434/v1"]
+      ]
+
+  With no such env it serves `openai/<model>` and `openrouter/<model>`.
+  A module can also serve one endpoint fixed at compile time:
 
       defmodule Acme.Provider.Local do
         use Helyx.Provider.OpenAI, id: "local", base_url: "http://localhost:11434/v1"
       end
 
-  The options of `use`, the key, the mask, and the retries are in
-  `docs/features/openai-compatible.md`. A bad option fails the compile of
-  the endpoint module, and every request sends `User-Agent: helyx/<version>`.
+  The endpoint options, the key, the mask, and the retries are in
+  `docs/features/openai-compatible.md`. A bad endpoint raises, and every
+  request sends `User-Agent: helyx/<version>`.
   """
+
+  use Helyx.Provider.Loop
 
   alias Helyx.Provider.OpenAI.{Endpoint, ErrorText, Events}
   alias Helyx.ProviderError
+
+  @default_endpoints [
+    [
+      id: "openai",
+      base_url: "https://api.openai.com/v1",
+      key_env: "OPENAI_API_KEY",
+      catalog: "openai"
+    ],
+    [
+      id: "openrouter",
+      base_url: "https://openrouter.ai/api/v1",
+      key_env: "OPENROUTER_API_KEY",
+      catalog: "openrouter"
+    ]
+  ]
 
   defmacro __using__(opts) do
     quote do
@@ -37,6 +66,44 @@ defmodule Helyx.Provider.OpenAI do
       def status, do: Helyx.Provider.OpenAI.endpoint_status(@helyx_endpoint)
     end
   end
+
+  @doc "The configured endpoints, checked; a bad entry raises `ArgumentError`."
+  @spec endpoints() :: [Endpoint.t()]
+  def endpoints do
+    entries = Application.get_env(:helyx_plugins, :openai_endpoints, @default_endpoints)
+
+    unless is_list(entries),
+      do: raise(ArgumentError, "bad :openai_endpoints: #{inspect(entries)}")
+
+    endpoints = Enum.map(entries, &Endpoint.new!/1)
+    ids = Enum.map(endpoints, & &1.id)
+
+    if ids != Enum.uniq(ids),
+      do:
+        raise(ArgumentError, "duplicate :openai_endpoints id: #{inspect(ids -- Enum.uniq(ids))}")
+
+    endpoints
+  end
+
+  @impl Helyx.Provider
+  def ids, do: Enum.map(endpoints(), & &1.id)
+
+  @impl Helyx.Provider
+  def max_output_tokens?, do: true
+
+  @impl Helyx.Provider.Loop
+  def stream(model, context, opts) do
+    id = Keyword.fetch!(opts, :provider_id)
+
+    case Enum.find(endpoints(), &(&1.id == id)) do
+      nil -> {:error, {:unknown_provider, id}}
+      endpoint -> stream(endpoint, model, context, opts)
+    end
+  end
+
+  @doc false
+  @spec status(String.t()) :: %{kind: :api, available: boolean(), models: [String.t()]}
+  def status(id), do: endpoints() |> Enum.find(&(&1.id == id)) |> endpoint_status()
 
   @chunk_idle_ms 120_000
   @max_key_bytes 4_096
@@ -254,7 +321,7 @@ defmodule Helyx.Provider.OpenAI do
       %{duration: duration},
       Map.merge(meta, %{
         attempt: attempt,
-        status: status(result),
+        status: http_status(result),
         error: error(result),
         decision: decision,
         wait_ms: wait_ms
@@ -262,8 +329,8 @@ defmodule Helyx.Provider.OpenAI do
     )
   end
 
-  defp status({:ok, %Req.Response{status: status}}), do: status
-  defp status(_result), do: nil
+  defp http_status({:ok, %Req.Response{status: status}}), do: status
+  defp http_status(_result), do: nil
 
   defp error({:error, %Req.TransportError{reason: reason}}) when is_atom(reason), do: reason
   defp error({:error, _reason}), do: :other

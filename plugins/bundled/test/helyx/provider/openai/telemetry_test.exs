@@ -7,6 +7,16 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
 
   alias Helyx.Provider.OpenAI
 
+  defmodule Gateway do
+    @moduledoc false
+    use Helyx.Provider.OpenAI,
+      id: "opencode-go",
+      base_url: "https://opencode.ai/zen/go/v1",
+      key_env: "OPENCODE_API_KEY",
+      headers: [{"x-opencode-session", :session_id}],
+      catalog: "opencode-go"
+  end
+
   @event [:helyx, :provider, :attempt]
   @keys [:attempt, :decision, :error, :model, :provider, :status, :wait_ms]
 
@@ -74,7 +84,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   test "a 200 emits one event: the first attempt, the status, the decision, and the time" do
     sequence([ok()])
 
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2", context(), session_id: "s")
+    assert {:ok, stream} = Gateway.stream("kimi-k2", context(), session_id: "s")
     assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
 
     assert {%{duration: duration}, metadata} = attempt()
@@ -94,7 +104,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   test "a 429 with a server wait, then a 200: a wait event and then the attempt after it" do
     sequence([error_reply(429, [{"retry-after-ms", "1"}]), ok()])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", context(), session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
     assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
 
     assert {_measurements, first} = attempt()
@@ -114,7 +124,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   test "a server wait over the limit ends the turn, and the event says too_long" do
     sequence([error_reply(429, [{"retry-after-ms", "60001"}])])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", context(), session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
     assert Enum.to_list(stream) == [{:error, {:retry_after_over_limit, 429, 60_001}}]
 
     assert {_measurements, metadata} = attempt()
@@ -127,7 +137,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   test "four 503 answers: four events, and the last one gives up on attempt 3" do
     sequence([error_reply(503, [{"retry-after-ms", "0"}])])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", context(), session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
     assert [{:error, _reason}] = Enum.to_list(stream)
 
     events = for _ <- 1..4, do: attempt()
@@ -146,7 +156,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   test "a 400 is not retried, and the event says fail" do
     sequence([error_reply(400, [])])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", context(), session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
     assert [{:error, _reason}] = Enum.to_list(stream)
 
     assert {_measurements, metadata} = attempt()
@@ -159,7 +169,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   test "a transport error, then a 200: no status, the reason, and a wait" do
     sequence([&Req.Test.transport_error(&1, :econnrefused), ok()])
 
-    assert {:ok, stream} = OpenAI.Go.stream("m", context(), session_id: "s")
+    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
     assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
 
     assert {_measurements, first} = attempt()
@@ -178,7 +188,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
     context = %Helyx.Context{system: marker, messages: [Helyx.Message.user(marker)]}
     sequence([ok()])
 
-    assert {:ok, stream} = OpenAI.Go.stream("kimi-k2", context, session_id: "s")
+    assert {:ok, stream} = Gateway.stream("kimi-k2", context, session_id: "s")
     assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
 
     assert {_measurements, metadata} = attempt()
