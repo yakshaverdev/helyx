@@ -32,6 +32,10 @@ defmodule Helyx.HarnessIO do
     end
   end
 
+  # The fast local check of `providers.list`: a harness needs its program and perl on PATH.
+  def status(program),
+    do: %{kind: :harness, available: match?({:ok, _exe}, find(program)), models: []}
+
   defp start(argv, cwd, input, state, opts) do
     state = let_go(state)
     %{stream: %Stream{handles: held}} = state

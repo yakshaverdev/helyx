@@ -1,6 +1,6 @@
 # Wire conformance fixtures
 
-Fixtures of the wire protocol 15 (`docs/features/wire-protocol.md`) as plain JSON, for a client or a server in any language. They describe protocol 15 as it is, for a server with no authority; a server under a Hub (`docs/features/hub.md`) has no case here (see "Rules in prose only"), but the records feed of a user has its own file. Each file names its `protocol`; a protocol change fails the Elixir tests until the fixtures follow it.
+Fixtures of the wire protocol 16 (`docs/features/wire-protocol.md`) as plain JSON, for a client or a server in any language. They describe protocol 16 as it is, for a server with no authority; a server under a Hub (`docs/features/hub.md`) has no case here (see "Rules in prose only"), but the records feed of a user has its own file. Each file names its `protocol`; a protocol change fails the Elixir tests until the fixtures follow it.
 
 The Elixir code runs every case: `plugins/bundled/test/helyx/transport/web_socket_fixtures_test.exs` runs `client_frames.json` against the server, and `plugins/bundled/test/helyx/client/wire_fixtures_test.exs` runs `server_frames.json` against `Helyx.Client.Wire` and `folds.json` against the TUI view model. The runners are in the bundled project and read this folder by its path in the repository. In the Rust client kit, `clients/rust/core/tests/fixtures.rs` runs `server_frames.json` and `folds.json` against `helyx-client-core`, and `clients/rust/core/tests/records.rs` runs `records.json`.
 
@@ -19,7 +19,7 @@ Each case runs on its own connection to a server with no live session and no sav
 - `expect.close`: the close code that the server ends the connection with, next after those frames.
 - With no `expect.close`, the connection stays open: the reply to a next request is the next frame. The Elixir run sends `sessions.live`.
 
-The case of a valid op names a session that does not exist, so the reply shows that the params passed their check: `session_not_found`, `unknown_sub`, or `not_found` for a well-formed session id. The `start` case has a `cwd` with a NUL byte, so the reply is `invalid_cwd` and no session starts.
+The case of a valid op names a session that does not exist, so the reply shows that the params passed their check: `session_not_found`, `unknown_sub`, or `not_found` for a well-formed session id. The `start` case has a `cwd` with a NUL byte, so the reply is `invalid_cwd` and no session starts. The `providers.list` case runs on a server whose one provider plugin is `Helyx.Provider.Fake`.
 
 ## `server_frames.json`: a client must pass every case
 

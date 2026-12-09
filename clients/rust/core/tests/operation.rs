@@ -7,7 +7,7 @@
 mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
-use helyx_client_core::frame::Reply;
+use helyx_client_core::frame::{Provider, Reply};
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":15}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":16}"#;
 
 /// The frames that the client sends among `outputs`, decoded.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -117,6 +117,7 @@ fn each_operation_gives_the_params_of_the_schema() {
             "sessions.saved",
             "{}",
         ),
+        (Operation::providers_list(), "providers.list", "{}"),
     ];
     for (operation, name, params) in cases {
         assert_eq!(operation.name(), name);
@@ -138,6 +139,7 @@ fn each_operation_gives_the_params_of_the_schema() {
         Operation::resume("abc"),
         Operation::resume_folder("/r").unwrap(),
         Operation::saved(Saved::default()).unwrap(),
+        Operation::providers_list(),
     ] {
         assert_eq!(other.session(), None, "{}", other.name());
     }
@@ -379,6 +381,47 @@ fn a_request_is_in_flight_until_its_reply_matches_it() {
     let mut client = Client::new();
     welcomed(&mut client);
     let reply = json!({"type": "res", "id": "0", "ok": true, "result": {}}).to_string();
+    assert!(client.receive(&reply).is_err());
+}
+
+#[test]
+fn a_providers_list_reply_gives_each_provider() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client.perform(Operation::providers_list()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"providers": [
+        {"id": "openai", "kind": "api", "available": false, "models": ["gpt-5", "o3"]},
+        {"id": "codex", "kind": "harness", "available": true, "models": []}
+    ]}})
+    .to_string();
+    assert_eq!(
+        client.receive(&reply).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Providers(vec![
+                Provider {
+                    id: "openai".into(),
+                    harness: false,
+                    available: false,
+                    models: vec!["gpt-5".into(), "o3".into()],
+                },
+                Provider {
+                    id: "codex".into(),
+                    harness: true,
+                    available: true,
+                    models: vec![],
+                },
+            ]))
+        }]
+    );
+    // A kind that the schema does not name is a break.
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client.perform(Operation::providers_list()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"providers": [
+        {"id": "x", "kind": "local", "available": true, "models": []}
+    ]}})
+    .to_string();
     assert!(client.receive(&reply).is_err());
 }
 

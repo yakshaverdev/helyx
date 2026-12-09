@@ -64,6 +64,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `op` | `params` | `result` | errors |
 |---|---|---|---|
 | `sessions.live` | `{}` | `{sessions: [live_session]}`, at most 64 | |
+| `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog | `bad_params` |
 | `sessions.saved` | `{cwd?, after?, limit?}`: `cwd` is a folder, or absent for every folder; `after` is the `next` of the page before; `limit` from 1 to 256, default 50 | `{items: [saved_session], next}`, newest first; `next` is null on the last page | `bad_params` |
 | `start` | `{cwd, model?}`; no `model` takes the default of the server | `{session}` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed`, and under a Hub `too_many_records` |
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
@@ -161,7 +162,7 @@ The schema below is the contract. The test of #660 computes the SHA-256 of the l
 
 <!-- wire-schema:start -->
 ```text
-protocol 15
+protocol 16
 
 notation: {k: T} an object; k? may be absent (absent = null or false);
   T | U either; [T] a list; "x" that string; int a JSON integer >= 0;
@@ -205,7 +206,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "too_many_event_subscriptions" | "unknown_subscription"
            | "too_many_links" | "no_public_listener"
 
-op = "sessions.live" | "sessions.saved" | "start" | "resume" | "subscribe"
+op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" | "subscribe"
    | "unsubscribe" | "history" | "prompt" | "steer" | "follow_up"
    | "abort" | "set_model" | "compact" | "stop" | "answer"
    | "pair.create" | "pair.revoke" | "pair.list"
@@ -218,6 +219,7 @@ op = "sessions.live" | "sessions.saved" | "start" | "resume" | "subscribe"
    | "records.subscribe" | "records.unsubscribe"
 
 params.sessions.live   = {}
+params.providers.list  = {}
 params.sessions.saved  = {cwd?: string, after?: string, limit?: int}
 params.start           = {cwd: string, model?: string}
 params.resume          = {id: string} | {cwd: string}
@@ -262,6 +264,7 @@ params.records.subscribe    = {}
 params.records.unsubscribe  = {}
 
 result.sessions.live  = {sessions: [live_session]}
+result.providers.list = {providers: [provider]}
 result.sessions.saved = {items: [saved_session], next: string | null}
 result.start          = {session: string}
 result.resume         = {session: string}
@@ -291,6 +294,7 @@ result.records.unsubscribe = {}
 live_session  = {id: string, instance_id: string, cwd: string, model: string,
                  status: "idle" | "running"}
 saved_session = {id: string, cwd: string, model: string, mtime: int, prompt: string}
+provider      = {id: string, kind: "api" | "harness", available: bool, models: [string]}
 peer          = {kind: "hands" | "client", name: name, created_at: int, connected: bool}
 
 user     = {id: string, name: string}
@@ -409,7 +413,7 @@ Notes on the codec:
 
 ## Conformance fixtures
 
-`test/fixtures/wire/` holds fixtures of protocol 15 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
+`test/fixtures/wire/` holds fixtures of protocol 16 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
 
 What this doc does not pin down for an implementation that does not run on the BEAM. Each is open, not decided here:
 
@@ -442,6 +446,7 @@ What this doc does not pin down for an implementation that does not run on the B
 19. **Protocol 12** (review of 2026-11-12, `docs/features/live-records.md`). Protocol 13 adds `records_end`, the last frame of a records feed when the Hub process behind it ends, such as a restart of Hub under its supervisor: the client subscribes again and gets the list. It also lets `records.unsubscribe` answer `unknown_sub` on a server with no Hub, as a client that never subscribed has no subscription. A client of protocol 12 gets `refused` and the close `4426`, and the fixtures name protocol 13.
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
+22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
 
 ## Bounds
 

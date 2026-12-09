@@ -4,7 +4,7 @@ defmodule Helyx.ModelInfo.Catalog do
 
   import Helyx.Usage, only: [wire_window?: 1]
 
-  @catalog_ids ~w(anthropic openai opencode-go)
+  @catalog_ids ~w(anthropic openai opencode-go openrouter)
   @defaults %{
     dir: "~/.helyx/cache",
     url: "https://models.dev/api.json",
@@ -39,6 +39,22 @@ defmodule Helyx.ModelInfo.Catalog do
     data = load(config.dir).data
     refresh(config)
     get_in(data, [id, model]) || %Helyx.ModelInfo{}
+  end
+
+  @doc false
+  @spec model_ids(String.t() | nil) :: [String.t()]
+  def model_ids(nil), do: []
+
+  def model_ids(catalog_id) do
+    case config() do
+      {:ok, config} ->
+        data = load(config.dir).data
+        refresh(config)
+        data |> Map.get(catalog_id, %{}) |> Map.keys() |> Enum.sort()
+
+      {:error, _reason} ->
+        []
+    end
   end
 
   @doc false

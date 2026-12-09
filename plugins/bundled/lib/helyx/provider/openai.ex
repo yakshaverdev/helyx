@@ -32,6 +32,9 @@ defmodule Helyx.Provider.OpenAI do
       @impl Helyx.Provider.Loop
       def stream(model, context, opts),
         do: Helyx.Provider.OpenAI.stream(@helyx_endpoint, model, context, opts)
+
+      @doc false
+      def status, do: Helyx.Provider.OpenAI.endpoint_status(@helyx_endpoint)
     end
   end
 
@@ -51,6 +54,16 @@ defmodule Helyx.Provider.OpenAI do
       events = request |> chunks(meta) |> Events.events(info)
       {:ok, Stream.map(events, &text_error(&1, endpoint.id, key, mask))}
     end
+  end
+
+  @doc false
+  @spec endpoint_status(Endpoint.t()) :: %{kind: :api, available: boolean(), models: [String.t()]}
+  def endpoint_status(endpoint) do
+    %{
+      kind: :api,
+      available: match?({:ok, _key}, key(endpoint.key_env)),
+      models: Helyx.ModelInfo.Catalog.model_ids(endpoint.catalog)
+    }
   end
 
   # Never pass raw HTTP bodies/messages/payloads into errors (gateways can echo API keys); redact other events.

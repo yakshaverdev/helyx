@@ -69,6 +69,37 @@ defmodule Helyx.Provider.OpenAITest do
     assert {:error, {:unknown_provider, "opencode"}} = Helyx.Provider.find(core, "opencode")
   end
 
+  test "the OpenAI and OpenRouter endpoints send to their base URL with their key" do
+    on_exit(fn -> Enum.each(~w(OPENAI_API_KEY OPENROUTER_API_KEY), &System.delete_env/1) end)
+    context = %Helyx.Context{messages: [Helyx.Message.user("hi")]}
+
+    for {module, id, env, host, path, model} <- [
+          {OpenAI.API, "openai", "OPENAI_API_KEY", "api.openai.com", "/v1", "gpt-5"},
+          {Helyx.Provider.OpenRouter, "openrouter", "OPENROUTER_API_KEY", "openrouter.ai",
+           "/api/v1", "openai/gpt-5"}
+        ] do
+      assert module.id() == id
+      System.delete_env(env)
+      assert %{kind: :api, available: false} = module.status()
+      System.put_env(env, "#{id}-key")
+      assert %{available: true} = module.status()
+
+      stub([delta(%{content: "ok"}), delta(%{}, "stop"), "[DONE]"])
+      assert {:ok, stream} = module.stream(model, context, session_id: "s", turn_id: "t")
+      assert {:text_delta, "ok"} in Enum.to_list(stream)
+      assert_received {:request, conn, %{"model" => ^model}}
+      assert conn.host == host
+      assert conn.request_path == path <> "/chat/completions"
+      assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer #{id}-key"]
+    end
+  end
+
+  test "status gives the sorted catalog models, and an endpoint with no key is available" do
+    assert %{kind: :api, available: true, models: models} = OpenAI.Go.status()
+    assert models != [] and models == Enum.sort(models)
+    assert Local.status() == %{kind: :api, available: true, models: []}
+  end
+
   test "a streamed text response yields deltas, thinking, usage, and done" do
     stub([
       delta(%{role: "assistant", content: ""}),
