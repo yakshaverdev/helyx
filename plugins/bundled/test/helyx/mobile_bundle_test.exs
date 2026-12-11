@@ -1,0 +1,292 @@
+defmodule Helyx.MobileBundleTest do
+  # Signed JS bundles of the mobile app (ADR 0015 §8, ADR 0018).
+  use ExUnit.Case, async: true
+
+  alias Helyx.MobileBundle
+  alias Helyx.Transport.WebSocket
+
+  @moduletag :tmp_dir
+
+  defp start(dir, opts \\ [], id \\ make_ref()) do
+    start_supervised!({MobileBundle, [dir: dir] ++ opts}, id: id)
+  end
+
+  defp publish(server, version, opts \\ []) do
+    MobileBundle.publish(server, %{
+      version: version,
+      runtime_version: Keyword.get(opts, :runtime_version, "0.1.0"),
+      notes: Keyword.get(opts, :notes, "notes of #{version}"),
+      platform: Keyword.get(opts, :platform, "all"),
+      bundle_binary: Keyword.get(opts, :bundle, "console.log(#{inspect(version)});")
+    })
+  end
+
+  describe "publish and verify" do
+    test "a manifest in the client shape, signed by the public key", %{tmp_dir: dir} do
+      server = start(dir)
+      assert MobileBundle.manifest(server) == :none
+
+      {:ok, _entry} = publish(server, "0.1.2", notes: "Fix swipe gesture")
+      {:ok, manifest} = MobileBundle.manifest(server)
+
+      assert %{
+               "version" => "0.1.2",
+               "runtimeVersion" => "0.1.0",
+               "notes" => "Fix swipe gesture",
+               "platform" => "all",
+               "url" => "/mobile/bundles/0.1.2",
+               "publishedAt" => published
+             } = manifest
+
+      assert is_integer(published)
+      assert manifest["publicKey"] == MobileBundle.public_key(server)
+      assert {:ok, bytes, _entry} = MobileBundle.bundle_bytes(server, "0.1.2")
+      assert manifest["sha256"] == Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+      assert MobileBundle.verify_signature(manifest, bytes, manifest["publicKey"])
+    end
+
+    test "tampered bytes, a tampered manifest, or another key fail", %{tmp_dir: dir} do
+      server = start(dir)
+      {:ok, _entry} = publish(server, "1.0.0")
+      {:ok, manifest} = MobileBundle.manifest(server)
+      {:ok, bytes, _entry} = MobileBundle.bundle_bytes(server, "1.0.0")
+      key = manifest["publicKey"]
+
+      refute MobileBundle.verify_signature(manifest, bytes <> " ", key)
+      refute MobileBundle.verify_signature(%{manifest | "version" => "9.9.9"}, bytes, key)
+      refute MobileBundle.verify_signature(%{manifest | "platform" => "ios"}, bytes, key)
+
+      tampered = "alert(1);"
+      sha = Base.encode16(:crypto.hash(:sha256, tampered), case: :lower)
+      refute MobileBundle.verify_signature(%{manifest | "sha256" => sha}, tampered, key)
+
+      {other, _private} = :crypto.generate_key(:eddsa, :ed25519)
+
+      refute MobileBundle.verify_signature(
+               manifest,
+               bytes,
+               Base.url_encode64(other, padding: false)
+             )
+
+      refute MobileBundle.verify_signature(manifest, bytes, "not a key")
+      refute MobileBundle.verify_signature(%{}, bytes, key)
+    end
+
+    test "invalid input is refused", %{tmp_dir: dir} do
+      server = start(dir, max_bundle_bytes: 16)
+
+      for version <- ["", "../etc", "a/b", ".hidden", "1|2", String.duplicate("1", 65), nil] do
+        assert publish(server, version) == {:error, :invalid_version}
+      end
+
+      assert publish(server, "1.0.0", platform: "web") == {:error, :invalid_platform}
+
+      assert publish(server, "1.0.0", runtime_version: "a|b") ==
+               {:error, :invalid_runtime_version}
+
+      assert publish(server, "1.0.0", bundle: "") == {:error, :invalid_bundle}
+      assert publish(server, "1.0.0", bundle: String.duplicate("x", 17)) == {:error, :too_large}
+      assert {:ok, _entry} = publish(server, "1.0.0", bundle: String.duplicate("x", 16))
+      assert publish(server, "1.0.0", bundle: "y") == {:error, :exists}
+      assert File.ls!(Path.join(dir, "bundles")) == ["1.0.0.js"]
+    end
+
+    test "a platform filter", %{tmp_dir: dir} do
+      server = start(dir)
+      {:ok, _entry} = publish(server, "1.0.0", platform: "ios")
+      assert {:ok, %{"platform" => "ios"}} = MobileBundle.manifest(server, platform: "ios")
+      assert MobileBundle.manifest(server, platform: "android") == :none
+      assert {:ok, _manifest} = MobileBundle.manifest(server)
+    end
+  end
+
+  describe "persistence" do
+    test "the key, the bundles, and the last known good survive a restart", %{tmp_dir: dir} do
+      server = start(dir, [], :first)
+      key = MobileBundle.public_key(server)
+      {:ok, _entry} = publish(server, "1.0.0")
+      {:ok, _status} = MobileBundle.report_health(server, "1.0.0", :healthy)
+      {:ok, _entry} = publish(server, "1.1.0")
+      stop_supervised!(:first)
+
+      assert File.stat!(Path.join(dir, "signing.key")).mode |> Bitwise.band(0o777) == 0o600
+
+      again = start(dir)
+      assert MobileBundle.public_key(again) == key
+
+      assert %{active: "1.1.0", last_known_good: "1.0.0", versions: ["1.0.0", "1.1.0"]} =
+               MobileBundle.status(again)
+
+      {:ok, manifest} = MobileBundle.manifest(again)
+      {:ok, bytes, _entry} = MobileBundle.bundle_bytes(again, "1.1.0")
+      assert MobileBundle.verify_signature(manifest, bytes, key)
+    end
+  end
+
+  describe "retention" do
+    test "the oldest bundles go, but never the active or last known good", %{tmp_dir: dir} do
+      server = start(dir, max_bundles: 3)
+      {:ok, _entry} = publish(server, "1.0.0")
+      {:ok, _status} = MobileBundle.report_health(server, "1.0.0", :healthy)
+
+      for v <- ~w(1.1.0 1.2.0 1.3.0 1.4.0), do: {:ok, _entry} = publish(server, v)
+
+      assert %{versions: ["1.0.0", "1.3.0", "1.4.0"], active: "1.4.0", last_known_good: "1.0.0"} =
+               MobileBundle.status(server)
+
+      assert Enum.sort(File.ls!(Path.join(dir, "bundles"))) ==
+               ["1.0.0.js", "1.3.0.js", "1.4.0.js"]
+
+      assert MobileBundle.bundle_bytes(server, "1.1.0") == {:error, :not_found}
+    end
+  end
+
+  describe "health and rollback" do
+    test "healthy promotes, a failed active bundle rolls back", %{tmp_dir: dir} do
+      server = start(dir)
+      {:ok, _entry} = publish(server, "1.0.0")
+
+      assert {:ok, %{last_known_good: "1.0.0"}} =
+               MobileBundle.report_health(server, "1.0.0", :healthy)
+
+      {:ok, _entry} = publish(server, "1.1.0")
+      assert %{active: "1.1.0"} = MobileBundle.status(server)
+
+      assert {:ok, %{active: "1.0.0", failures: %{"1.1.0" => "crash at boot"}}} =
+               MobileBundle.report_health(server, "1.1.0", {:failed, "crash at boot"})
+
+      assert {:ok, %{"version" => "1.0.0"}} = MobileBundle.manifest(server)
+      assert MobileBundle.report_health(server, "2.0.0", :healthy) == {:error, :not_found}
+    end
+
+    test "a failure with no last known good keeps the active bundle", %{tmp_dir: dir} do
+      server = start(dir)
+      {:ok, _entry} = publish(server, "1.0.0")
+
+      assert {:ok, %{active: "1.0.0", last_known_good: nil, failures: %{"1.0.0" => "boom"}}} =
+               MobileBundle.report_health(server, "1.0.0", {:failed, "boom"})
+
+      assert MobileBundle.rollback(server) == {:error, :no_known_good}
+    end
+
+    test "an explicit rollback", %{tmp_dir: dir} do
+      server = start(dir)
+      {:ok, _entry} = publish(server, "1.0.0")
+      {:ok, _status} = MobileBundle.report_health(server, "1.0.0", :healthy)
+      assert MobileBundle.rollback(server) == {:error, :no_known_good}
+
+      {:ok, _entry} = publish(server, "1.1.0")
+      assert MobileBundle.rollback(server) == {:ok, "1.0.0"}
+      assert %{active: "1.0.0"} = MobileBundle.status(server)
+    end
+  end
+
+  describe "HTTP" do
+    setup %{tmp_dir: dir} do
+      core = :"core_#{System.unique_integer([:positive])}"
+      start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake]})
+      %{core: core, server: start(dir)}
+    end
+
+    defp listen(core, opts) do
+      transport = start_supervised!({WebSocket, [core: core, port: 0] ++ opts}, id: make_ref())
+      "http://127.0.0.1:#{WebSocket.port(transport)}"
+    end
+
+    defp get(url), do: Req.get!(url, retry: false, decode_body: false, receive_timeout: 5_000)
+
+    defp health(url, body, token \\ nil) do
+      headers = if token, do: [authorization: "Bearer " <> token], else: []
+
+      Req.post!(url <> "/mobile/health",
+        json: body,
+        headers: headers,
+        retry: false,
+        receive_timeout: 5_000
+      )
+    end
+
+    test "no bundle service answers 404", %{core: core} do
+      url = listen(core, [])
+      assert get(url <> "/mobile/manifest.json").status == 404
+      assert get(url <> "/mobile/bundles/1.0.0").status == 404
+    end
+
+    test "manifest and bundle", %{core: core, server: server} do
+      url = listen(core, mobile_bundle: server)
+      assert get(url <> "/mobile/manifest.json").status == 404
+
+      {:ok, _entry} = publish(server, "1.0.0", platform: "ios")
+      response = get(url <> "/mobile/manifest.json")
+      assert response.status == 200
+      manifest = JSON.decode!(response.body)
+      assert manifest["version"] == "1.0.0"
+
+      assert get(url <> "/mobile/manifest.json?platform=ios").status == 200
+      assert get(url <> "/mobile/manifest.json?platform=android").status == 404
+      assert get(url <> "/mobile/manifest.json?platform=web").status == 400
+
+      bundle = get(url <> manifest["url"])
+      assert bundle.status == 200
+      assert ["application/javascript" <> _] = bundle.headers["content-type"]
+      assert bundle.headers["x-helyx-sha256"] == [manifest["sha256"]]
+      assert bundle.headers["x-helyx-signature"] == [manifest["signature"]]
+      assert MobileBundle.verify_signature(manifest, bundle.body, manifest["publicKey"])
+
+      assert get(url <> "/mobile/bundles/9.9.9").status == 404
+      assert get(url <> "/mobile/bundles/..%2Fstate.json").status == 404
+      assert get(url <> "/mobile/other").status == 404
+      assert get(url <> "/mobile/health").status == 405
+    end
+
+    test "health reports promote and roll back", %{core: core, server: server} do
+      url = listen(core, mobile_bundle: server)
+      {:ok, _entry} = publish(server, "1.0.0")
+
+      response = health(url, %{version: "1.0.0", status: "healthy"})
+      assert response.status == 200
+      assert response.body["last_known_good"] == "1.0.0"
+
+      {:ok, _entry} = publish(server, "1.1.0")
+      response = health(url, %{version: "1.1.0", status: "failed", reason: "red screen"})
+      assert response.status == 200
+      assert response.body["active"] == "1.0.0"
+      assert response.body["failures"] == %{"1.1.0" => "red screen"}
+
+      assert health(url, %{version: "2.0.0", status: "healthy"}).status == 404
+      assert health(url, %{version: "1.0.0", status: "fine"}).status == 400
+      assert health(url, %{version: "1.0.0", status: "failed", reason: 1}).status == 400
+      assert health(url, %{version: "1.0.0", reason: String.duplicate("x", 5_000)}).status == 413
+    end
+
+    test "a health token guards the reports", %{core: core, server: server} do
+      url = listen(core, mobile_bundle: server, mobile_bundle_token: "secret")
+      {:ok, _entry} = publish(server, "1.0.0")
+
+      assert health(url, %{version: "1.0.0", status: "healthy"}).status == 401
+      assert health(url, %{version: "1.0.0", status: "healthy"}, "wrong").status == 401
+      assert health(url, %{version: "1.0.0", status: "healthy"}, "secret").status == 200
+      assert get(url <> "/mobile/manifest.json").status == 200
+    end
+
+    test "the public listener with no health token refuses reports", %{server: server} do
+      {:ok, _entry} = publish(server, "1.0.0")
+      body = JSON.encode!(%{version: "1.0.0", status: "healthy"})
+
+      conn =
+        Plug.Test.conn(:post, "/mobile/health", body)
+        |> MobileBundle.Plug.call(%{server: server, key: nil, listener: :public})
+
+      assert conn.status == 401
+      assert %{last_known_good: nil} = MobileBundle.status(server)
+    end
+
+    test "invalid options", %{core: core} do
+      assert WebSocket.start_link(core: core, port: 0, mobile_bundle_token: "t") ==
+               {:error, :invalid_options}
+
+      assert WebSocket.start_link(core: core, port: 0, mobile_bundle: "x") ==
+               {:error, :invalid_options}
+    end
+  end
+end

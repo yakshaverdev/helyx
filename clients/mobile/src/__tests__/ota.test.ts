@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HEALTHY_MS, OtaController, checkManifest, compareVersions, parseManifest, type KeyValue, type UpdatesRuntime } from "../lib/ota";
+import { HEALTHY_MS, OtaController, checkManifest, compareVersions, healthUrlOf, manifestUrlOf, parseManifest, type KeyValue, type UpdatesRuntime } from "../lib/ota";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -96,5 +96,86 @@ describe("the manifest", () => {
       throw new Error("offline");
     });
     expect(await ota.checkForUpdate()).toEqual({ state: "error", reason: "offline" });
+  });
+});
+
+describe("signed manifests and health reports", () => {
+  it("keeps the signature fields of a Helyx manifest", () => {
+    const m = parseManifest({
+      version: "0.1.2",
+      runtimeVersion: "0.1.0",
+      notes: "Fix swipe gesture",
+      sha256: "ab",
+      signature: "sig",
+      publicKey: "key",
+      url: "/mobile/bundles/0.1.2",
+      publishedAt: 1,
+    });
+    expect(m).toEqual({
+      version: "0.1.2",
+      runtimeVersion: "0.1.0",
+      notes: "Fix swipe gesture",
+      sha256: "ab",
+      signature: "sig",
+      publicKey: "key",
+      url: "/mobile/bundles/0.1.2",
+    });
+    expect(parseManifest({ version: "1.0.0", sha256: 1 })).toEqual({ version: "1.0.0", runtimeVersion: null, notes: null });
+  });
+
+  function reporting(storage = memory()) {
+    const posts: { url: string; body: unknown }[] = [];
+    const ota = new OtaController({
+      storage,
+      updates: runtime(),
+      manifestUrl: () => manifestUrlOf("studio", 7878),
+      fetchJson: async () => ({}),
+      healthUrl: () => healthUrlOf("studio", 7878),
+      postJson: async (url, body) => void posts.push({ url, body }),
+      setTimer: () => 0,
+      clearTimer: () => {},
+    });
+    return { ota, posts };
+  }
+
+  it("reports a healthy bundle", async () => {
+    const { ota, posts } = reporting();
+    await ota.markHealthy();
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({ url: "https://studio:7878/mobile/health", body: { version: "1.0.0", status: "healthy" } });
+  });
+
+  it("reports a failed bundle when safe mode starts", async () => {
+    const storage = memory();
+    await reporting(storage).ota.boot();
+    await reporting(storage).ota.boot();
+    const { ota, posts } = reporting(storage);
+    expect((await ota.boot()).safeMode).toBe(true);
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({ version: "1.0.0", status: "failed", reason: "2 launches did not get healthy" });
+  });
+
+  it("does not report a roll back as healthy, and never throws", async () => {
+    const { ota, posts } = reporting();
+    await ota.rollBack();
+    expect(posts).toEqual([]);
+    const offline = new OtaController({
+      storage: memory(),
+      updates: runtime(),
+      manifestUrl: () => null,
+      fetchJson: async () => ({}),
+      healthUrl: () => "https://studio:7878/mobile/health",
+      postJson: async () => {
+        throw new Error("offline");
+      },
+      setTimer: () => 0,
+      clearTimer: () => {},
+    });
+    expect(await offline.reportHealth("healthy")).toBe(false);
+    expect(await controller().ota.reportHealth("healthy")).toBe(false);
+  });
+
+  it("serves the manifest and the health report under /mobile", () => {
+    expect(manifestUrlOf("::1", 7878)).toBe("https://[::1]:7878/mobile/manifest.json");
   });
 });

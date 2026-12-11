@@ -278,7 +278,7 @@ defmodule Helyx.Transport.WebSocketTest do
       # The first fragment waits in the fragment buffer of the WebSocket server.
       :ok = :gen_tcp.send(socket, Client.masked_frame(0, 1, JSON.encode!(hello), <<0::32>>))
       [connection] = connections(context.transport)
-      Events.wait_until(fn -> inspect(:sys.get_state(connection)) =~ proof end)
+      Events.wait_until(fn -> inspect(:sys.get_state(connection), limit: :infinity) =~ proof end)
       {raw_socket, _state} = :sys.get_state(connection)
 
       capture_log(fn ->

@@ -35,7 +35,18 @@ export interface Manifest {
   version: string;
   runtimeVersion: string | null;
   notes: string | null;
+  /** The SHA-256 of the bundle, in lower-case hex (Helyx.MobileBundle). */
+  sha256?: string;
+  /** The Ed25519 signature of `version|runtimeVersion|platform|sha256`, base64url. */
+  signature?: string;
+  /** The Ed25519 public key of the server, base64url. */
+  publicKey?: string;
+  /** The path of the bundle on the server. */
+  url?: string;
 }
+
+/** What the app tells the server about the running bundle. */
+export type HealthStatus = "healthy" | "failed";
 
 export type UpdateCheck =
   | { state: "current"; version: string | null }
@@ -57,13 +68,18 @@ export function compareVersions(a: string, b: string): number {
 /** Reads a manifest from the JSON of the server; anything else is refused. */
 export function parseManifest(value: unknown): Manifest | null {
   if (typeof value !== "object" || value === null) return null;
-  const v = value as { version?: unknown; runtimeVersion?: unknown; notes?: unknown };
+  const v = value as Record<string, unknown>;
   if (typeof v.version !== "string" || !v.version.trim()) return null;
-  return {
+  const manifest: Manifest = {
     version: v.version,
     runtimeVersion: typeof v.runtimeVersion === "string" ? v.runtimeVersion : null,
     notes: typeof v.notes === "string" ? v.notes : null,
   };
+  for (const key of ["sha256", "signature", "publicKey", "url"] as const) {
+    const field = v[key];
+    if (typeof field === "string") manifest[key] = field;
+  }
+  return manifest;
 }
 
 /** What a manifest means for the running bundle. */
@@ -79,6 +95,9 @@ export interface OtaDeps {
   /** The manifest endpoint of the paired server, or null before a pairing. */
   manifestUrl: () => string | null;
   fetchJson: (url: string) => Promise<unknown>;
+  /** The health endpoint of the paired server, or null before a pairing. */
+  healthUrl?: () => string | null;
+  postJson?: (url: string, body: unknown) => Promise<unknown>;
   setTimer: (fn: () => void, ms: number) => unknown;
   clearTimer: (timer: unknown) => void;
 }
@@ -101,7 +120,10 @@ export class OtaController {
   async boot(): Promise<BootState> {
     const failed = Number.parseInt((await this.deps.storage.get(LAUNCHES)) ?? "0", 10) || 0;
     await this.deps.storage.set(LAUNCHES, String(failed + 1));
-    return { safeMode: failed >= SAFE_AFTER, failedLaunches: failed };
+    const safeMode = failed >= SAFE_AFTER;
+    // The server rolls its active bundle back to the last known good one.
+    if (safeMode) void this.reportHealth("failed", `${failed} launches did not get healthy`);
+    return { safeMode, failedLaunches: failed };
   }
 
   /** Clears the count once the app has stayed up for 30 seconds. */
@@ -118,7 +140,29 @@ export class OtaController {
     this.timer = null;
   }
 
+  /** Clears the count and tells the server that the bundle is good. */
   async markHealthy(): Promise<void> {
+    await this.clearCount();
+    void this.reportHealth("healthy");
+  }
+
+  /**
+   * Tells the server the health of the running bundle (POST /mobile/health).
+   * False when there is no server, no version, or no answer; it never throws.
+   */
+  async reportHealth(status: HealthStatus, reason?: string): Promise<boolean> {
+    const url = this.deps.healthUrl?.();
+    const version = this.deps.updates.currentVersion();
+    if (!url || !version || !this.deps.postJson) return false;
+    try {
+      await this.deps.postJson(url, reason === undefined ? { version, status } : { version, status, reason });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async clearCount(): Promise<void> {
     await this.deps.storage.set(LAUNCHES, "0");
   }
 
@@ -143,19 +187,28 @@ export class OtaController {
 
   /** The one tap of the safe mode banner: back to the embedded bundle, with a clean count. */
   async rollBack(): Promise<void> {
-    await this.markHealthy();
+    await this.clearCount();
     await this.deps.updates.rollBack();
   }
 
   /** Leaves safe mode on the same bundle: the next launch counts from zero. */
   async leaveSafeMode(): Promise<void> {
-    await this.markHealthy();
+    await this.clearCount();
     await this.deps.updates.reload();
   }
 }
 
+function originOf(host: string, port: number): string {
+  const h = host.includes(":") ? `[${host}]` : host;
+  return `https://${h}:${port}`;
+}
+
 /** The manifest endpoint of a server reached at `host:port`. */
 export function manifestUrlOf(host: string, port: number): string {
-  const h = host.includes(":") ? `[${host}]` : host;
-  return `https://${h}:${port}/ota/manifest`;
+  return `${originOf(host, port)}/mobile/manifest.json`;
+}
+
+/** The health endpoint of a server reached at `host:port`. */
+export function healthUrlOf(host: string, port: number): string {
+  return `${originOf(host, port)}/mobile/health`;
 }

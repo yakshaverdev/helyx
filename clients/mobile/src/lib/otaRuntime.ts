@@ -4,7 +4,7 @@
 import Constants from "expo-constants";
 import * as Updates from "expo-updates";
 import { createContext, useContext } from "react";
-import { manifestUrlOf, OtaController, type BootState, type UpdatesRuntime } from "./ota";
+import { healthUrlOf, manifestUrlOf, OtaController, type BootState, type UpdatesRuntime } from "./ota";
 import { secureStorage } from "./secureStorage";
 import type { ServerConfig } from "./store";
 
@@ -40,6 +40,19 @@ export function createOta(server: () => ServerConfig | null): OtaController {
     },
     fetchJson: async (url) => {
       const response = await fetch(url, { headers: { accept: "application/json" } });
+      if (!response.ok) throw new Error(`The server answered ${response.status}.`);
+      return response.json();
+    },
+    healthUrl: () => {
+      const route = server()?.routes[0];
+      return route ? healthUrlOf(route.host, route.port) : null;
+    },
+    postJson: async (url, body) => {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
       if (!response.ok) throw new Error(`The server answered ${response.status}.`);
       return response.json();
     },

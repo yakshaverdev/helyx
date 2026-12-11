@@ -30,6 +30,11 @@ defmodule Helyx.Transport.WebSocket do
   `docs/features/harness-modes.md`): the Helyx tools of each harness provider
   process, for the per-process bearer token that the provider gives its
   program; the public listener answers 404 there.
+  `:mobile_bundle`, a `Helyx.MobileBundle` server, adds the `/mobile` routes
+  of `Helyx.MobileBundle.Plug` to both listeners; without it every path under
+  `/mobile` answers 404. `:mobile_bundle_token` is the bearer token of
+  `POST /mobile/health`; without it only the loopback listener accepts a
+  health report. The transport keeps only the SHA-256 of that token.
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the 64 connections of the server HTTP 503.
@@ -92,13 +97,15 @@ defmodule Helyx.Transport.WebSocket do
   # Wrap binary token in a closure so supervisor state and crash reports never print it.
   @doc false
   def child_spec(opts) do
-    opts =
-      Keyword.replace_lazy(opts, :token, fn
-        closure when is_function(closure, 0) -> closure
-        token -> fn -> token end
-      end)
-
+    opts = opts |> hide(:token) |> hide(:mobile_bundle_token)
     %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, type: :supervisor}
+  end
+
+  defp hide(opts, key) do
+    Keyword.replace_lazy(opts, key, fn
+      closure when is_function(closure, 0) -> closure
+      token -> fn -> token end
+    end)
   end
 
   @doc "Starts the server; see the moduledoc for the options."
@@ -113,10 +120,12 @@ defmodule Helyx.Transport.WebSocket do
     tls = Keyword.get(opts, :tls)
     hub = Keyword.get(opts, :pairing)
     lease = Keyword.get(opts, :hands_lease_ms, @lease_ms)
+    mobile_token = token(Keyword.get(opts, :mobile_bundle_token))
 
     with :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
-         :ok <- lease_option(lease) do
+         :ok <- lease_option(lease),
+         {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle), mobile_token) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
 
@@ -131,7 +140,8 @@ defmodule Helyx.Transport.WebSocket do
         pairing: nil,
         lease_ms: lease,
         gate: nil,
-        webhook_gate: nil
+        webhook_gate: nil,
+        mobile: mobile
       }
 
       start(config, ip, Keyword.fetch!(opts, :port), public, tls, hub)
@@ -388,6 +398,17 @@ defmodule Helyx.Transport.WebSocket do
     :ok
   end
 
+  defp mobile_option(nil, nil), do: {:ok, nil}
+
+  defp mobile_option(server, token)
+       when (is_pid(server) or is_atom(server)) and server != nil and
+              (token == nil or (is_binary(token) and token != "")) do
+    key = token && :crypto.hash(:sha256, token)
+    {:ok, %{server: server, key: key && fn -> key end}}
+  end
+
+  defp mobile_option(_server, _token), do: {:error, :invalid_options}
+
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
   defp loopback?(_ip), do: false
@@ -395,8 +416,10 @@ defmodule Helyx.Transport.WebSocket do
   @impl Plug
   def init(config), do: config
 
-  # Public listener never serves webhooks or `/mcp`.
   @impl Plug
+  def call(%Plug.Conn{path_info: ["mobile" | _]} = conn, config), do: mobile(conn, config)
+
+  # Public listener never serves webhooks or `/mcp`.
   def call(conn, %{listener: :public} = config) do
     if webhook_path?(conn) or conn.path_info == ["mcp"] do
       conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
@@ -415,6 +438,11 @@ defmodule Helyx.Transport.WebSocket do
       websocket(conn, config)
     end
   end
+
+  defp mobile(conn, %{mobile: nil}), do: conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
+
+  defp mobile(conn, %{mobile: mobile, listener: listener}),
+    do: Helyx.MobileBundle.Plug.call(conn, Map.put(mobile, :listener, listener))
 
   defp webhook(conn, config) do
     with "POST" <- conn.method,
