@@ -15,7 +15,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     %{name: name, kind: kind, public_key: key || :crypto.strong_rand_bytes(32), created_at: 1}
   end
 
-  test "a new file gets mode 0600, schema version 6, and opens again after a close", %{
+  test "a new file gets mode 0600, schema version 7, and opens again after a close", %{
     tmp_dir: dir
   } do
     path = Path.join(dir, "hub.db")
@@ -35,10 +35,10 @@ defmodule Helyx.Hub.Store.SQLiteTest do
   test "a file of another schema version stops the open", %{tmp_dir: dir} do
     path = Path.join(dir, "hub.db")
     {:ok, db} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 7")
+    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 8")
     :ok = Exqlite.Sqlite3.close(db)
 
-    assert SQLite.open(path: path) == {:error, {:store_version, 7}}
+    assert SQLite.open(path: path) == {:error, {:store_version, 8}}
   end
 
   test "a store of version 2 opens with its rows and gets the parents and the peers table", %{
@@ -55,7 +55,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     row = %{
       session_id: "NEWxxxxxxxxx",
@@ -87,6 +87,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = Exqlite.Sqlite3.execute(raw, "DROP TABLE peers")
     drop_inbox(raw)
     drop_icon(raw)
+    drop_schedule_rule(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 3")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -99,7 +100,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     :ok = SQLite.close(db)
   end
@@ -115,6 +116,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     {:ok, raw} = Exqlite.Sqlite3.open(path)
     drop_inbox(raw)
     drop_icon(raw)
+    drop_schedule_rule(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 4")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -127,6 +129,11 @@ defmodule Helyx.Hub.Store.SQLiteTest do
   defp drop_icon(raw),
     do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE projects DROP COLUMN icon")
 
+  defp drop_schedule_rule(raw) do
+    for column <- ~w(timezone local_time weekdays),
+        do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN #{column}")
+  end
+
   # A file of version 5, the schema before the icon of a project, with a project.
   defp version_5(path) do
     {:ok, db} = SQLite.open(path: path)
@@ -137,6 +144,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     {:ok, raw} = Exqlite.Sqlite3.open(path)
     drop_icon(raw)
+    drop_schedule_rule(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 5")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -148,7 +156,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     version_5(path)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
     owner = "annxxxxxxxxx"
     assert {:ok, [%{id: "Pxxxxxxxxxxx", name: "web", icon: nil}]} = SQLite.projects(db, owner)
 
@@ -190,7 +198,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     version_4(path)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     assert {:ok, %{archived: true, archived_at: at, updated_at: at} = row} =
              SQLite.record(db, "OLDxxxxxxxxx")
@@ -288,6 +296,22 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         name TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         UNIQUE (owner, name)
+      ) STRICT;
+      CREATE TABLE schedules (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        every INTEGER,
+        run INTEGER NOT NULL DEFAULT 0,
+        delivery_id TEXT,
+        due_at INTEGER,
+        next_try_at INTEGER,
+        last_at INTEGER,
+        last_outcome TEXT,
+        created_at INTEGER NOT NULL,
+        subscription_id TEXT
       ) STRICT;
       INSERT INTO users VALUES ('ann', 'ann', 1);
       INSERT INTO records (session_id, owner, cwd, model, active_at, created_at, updated_at)

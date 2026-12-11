@@ -80,6 +80,11 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `checkpoints.diff` | `{session, from, to?}`: `from` and `to` are each a turn id of the session or its full ref `refs/helyx/checkpoints/<session>/<turn_id>`; a ref of another session is `bad_params`. With no `to`, the diff goes to the current work tree | `{diff, truncated}`: the unified diff, at most 524,288 bytes; `truncated` is true when it was cut | `bad_params`, `session_not_found`, `failed`, with the reason as `text` (also a checkpoint that does not exist) |
 | `checkpoints.restore` | `{session, turn_id}` | `{restored: true, turn_id}`: the work tree of the folder is as at the checkpoint; a file that is not ignored and not in the checkpoint is deleted. The index and `HEAD` do not change | `session_not_found`, `failed`, with the reason as `text`, and under a Hub `forbidden` |
 | `voice.transcribe` | `{audio, mime?, language?, draft?, cleanup_model?}`: `audio` is the base64 (RFC 4648, with padding) of at most 26,214,400 audio bytes (`Helyx.Voice.max_audio_bytes/0`), checked before the decode; the request size holds it to about 18 MiB of audio in practice. `mime` (`audio/*` or `video/*`, parameters ignored) names the format; `language` overrides detection; `draft` is the composer text around the cursor, and `cleanup_model` a model ref, for `Helyx.Voice.Cleanup` | `{text}`: the transcript of `Helyx.Voice.transcribe/2` with the transcriber options of the server (`config :helyx_plugins, :voice`); a failed cleanup keeps the raw transcript | `bad_params` (also empty audio or bad base64), `unavailable` (the server has no transcriber), `failed` |
+| `voice.synthesize` | `{text, voice?, format?}`: `text` is 1 to 4,096 bytes (`Helyx.Voice.max_speech_bytes/0`); `voice` and `format`, each 1 to 64 bytes of `A`-`Z`, `a`-`z`, `0`-`9`, `_`, `.`, and `-`, override the synthesizer options of the server | `{audio, mime_type}`: `audio` is the base64 of the speech of `Helyx.Voice.synthesize/2` with the synthesizer options of the server (`config :helyx_plugins, :voice`, `:synthesizer`) | `bad_params`, `unavailable` (the server has no synthesizer), `failed` |
+| `push.register` | `{device_id, token, platform?}`: `token` is an Expo push token; `platform` is `"ios"`, `"android"`, or `"web"` | `{}`: `Helyx.Push.register/4` with the `:push` server of the transport, in place of the old token of the device | `bad_params` (also a token or platform that `Helyx.Push` refuses), `unavailable` (the transport has no `:push`), `failed` (also a full device list), and under a Hub `forbidden` for a user that is not the default owner: a device gets the alerts of every session |
+| `push.unregister` | `{device_id}` | `{}`, also for a device that is not registered | `bad_params`, `unavailable`, `failed`, and under a Hub `forbidden` as for `push.register` |
+| `files.tree` | `{cwd, prefix?, max_entries?}`: `cwd` is an absolute folder; `prefix` a folder under it to list alone; `max_entries` is clamped to 1..5,000, default 2,000 | `{entries: [file_entry], truncated}`: `Helyx.Files.tree/2`, sorted by path; in a git work tree `.gitignore` holds | `bad_params` (also a `prefix` that leaves `cwd` or is not a folder), `invalid_cwd`, `failed`, with the reason as `text` |
+| `files.read` | `{cwd, path, offset?, limit?}`: `path` is relative to `cwd`; `offset` is a byte offset, default 0; `limit` the most bytes, clamped to 1..4,194,304, default 262,144 | `{path, binary, size, content, truncated}`: `Helyx.Files.read/3`; `content` is cut at UTF-8 character boundaries, and null for a binary file | `bad_params` (also a path that leaves `cwd` by `..`, an absolute path, or a symlink), `invalid_cwd`, `not_found` (also a path that is not a regular file), `failed` |
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
@@ -149,6 +154,8 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `checkpoints.diff` | 160,000 ms | at most five git commands of 30,000 ms each: the repository check, the check of `from`, the snapshot of the work tree (two) with no `to`, and the diff; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `checkpoints.restore` | 220,000 ms | at most seven git commands of 30,000 ms each: the repository check, the check of the checkpoint, the snapshot of the work tree (two), the list of the files to delete, `git read-tree`, and `git checkout-index`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `voice.transcribe` | 155,000 ms | the transcriber, at most 120,000 ms by default (`Helyx.Voice.Transcriber.Local`; `Cloud` takes 60,000 ms), the cleanup, at most 30,000 ms (`Helyx.UtilityModel`), and a margin of 5,000 ms |
+| `voice.synthesize` | 65,000 ms | the synthesizer, at most 60,000 ms by default (`Helyx.Voice.Synthesizer.Cloud`), and a margin of 5,000 ms |
+| `files.tree`, `files.read` | 20,000 ms | at most one git command of 15,000 ms (`Helyx.Files`), and a margin of 5,000 ms |
 | `session.aside`, `session.handoff` | 35,000 ms | one `Helyx.UtilityModel` call, at most 30,000 ms, and a margin of 5,000 ms |
 | `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
 | `subscribe` | the call timeout of 5,000 ms (`lib/helyx/session.ex`, `@call_timeout_ms`) | the subscription process answers the exit as `timeout` |
@@ -245,7 +252,9 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "worktrees.list" | "worktrees.remove"
    | "git.diff" | "git.commit" | "git.push"
    | "checkpoints.list" | "checkpoints.diff" | "checkpoints.restore"
-   | "voice.transcribe"
+   | "voice.transcribe" | "voice.synthesize"
+   | "push.register" | "push.unregister"
+   | "files.tree" | "files.read"
    | "sessions.search" | "session.aside" | "session.handoff"
 
 params.sessions.live   = {}
@@ -295,7 +304,9 @@ params.hub.projects.delete = {project: string}
 params.hub.tokens.list     = {}
 params.hub.tokens.revoke   = {token: string}
 params.hub.schedules.list   = {session?: string}
-params.hub.schedules.create = {session: string, at: int, every?: int, prompt: string}
+# at with no rule; timezone with local_time, and no every; at, with a rule, the earliest run
+params.hub.schedules.create = {session: string, at?: int, every?: int, prompt: string,
+                               timezone?: string, local_time?: string, weekdays?: [int]}
 params.hub.schedules.delete = {schedule: string}
 params.hub.subscriptions.list   = {session?: string}
 params.hub.subscriptions.create = {session: string, prompt: string, label?: string}
@@ -318,6 +329,12 @@ params.checkpoints.diff     = {session: string, from: string, to?: string}
 params.checkpoints.restore  = {session: string, turn_id: string}
 params.voice.transcribe     = {audio: string, mime?: string, language?: string,
                                draft?: string, cleanup_model?: string}
+params.voice.synthesize     = {text: string, voice?: string, format?: string}
+params.push.register        = {device_id: string, token: string,
+                               platform?: "ios" | "android" | "web"}
+params.push.unregister      = {device_id: string}
+params.files.tree           = {cwd: string, prefix?: string, max_entries?: int}
+params.files.read           = {cwd: string, path: string, offset?: int, limit?: int}
 params.sessions.search      = {query: string, cwd?: string, limit?: int}
 params.session.aside        = {session: string, text: string, model?: string}
 params.session.handoff      = {session: string, goal?: string, model?: string}
@@ -360,6 +377,11 @@ result.checkpoints.list    = {checkpoints: [checkpoint]}
 result.checkpoints.diff    = {diff: string, truncated: bool}
 result.checkpoints.restore = {restored: true, turn_id: string}
 result.voice.transcribe    = {text: string}
+result.voice.synthesize    = {audio: string, mime_type: string}
+result.push.register, result.push.unregister = {}
+result.files.tree          = {entries: [file_entry], truncated: bool}
+result.files.read          = {path: string, binary: bool, size: int,
+                              content: string | null, truncated: bool}
 result.sessions.search     = {items: [search_hit]}
 result.session.aside       = {text: string}
 result.session.handoff     = {prompt: string, source_session: string}
@@ -380,6 +402,7 @@ git_file      = {path: string, status: "added" | "modified" | "deleted" | "untra
                  added: int | null, removed: int | null}
 # created_at in POSIX milliseconds
 checkpoint    = {turn_id: string, ref: string, sha: string, created_at: int}
+file_entry    = {path: string, type: "file" | "symlink" | "directory", size: int}
 
 user     = {id: string, name: string}
 # project: null for a user who does not own the record (the project is the owner's)
@@ -398,9 +421,11 @@ record_change = {kind: "new" | "changed", record: record}
               | {kind: "removed", session: string}
 project  = {id: string, name: string, icon: string | null, created_at: int}
 token    = {id: string, name: string, created_at: int}
+# timezone: an IANA name; local_time: "HH:MM"; weekdays: 1 is Monday to 7 Sunday
 schedule = {id: string, session: string, at: int, every: int | null, prompt: string,
             pending: bool, last_at: int | null,
-            last_outcome: "delivered" | "missed" | "refused" | "unconfirmed" | null}
+            last_outcome: "delivered" | "missed" | "refused" | "unconfirmed" | null,
+            timezone: string | null, local_time: string | null, weekdays: [int] | null}
 # an event subscription: `path` is `/hooks/<id>`; no item of a list holds its secret
 subscription = {id: string, session: string, label: string, template: string,
                 created_at: int, pending: bool, last_at: int | null,
@@ -536,7 +561,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17. Protocol 17 later adds, with no new number, fields that a client may ignore or leave out: `model_info` of `provider`, the `effort` param of `start` and `set_model`, and the `icon` of a Hub project.
+23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17. Protocol 17 later adds, with no new number, fields that a client may ignore or leave out: `model_info` of `provider`, the `effort` param of `start` and `set_model`, and the `icon` of a Hub project; and the operations `voice.synthesize`, `push.register`, `push.unregister`, `files.tree`, and `files.read` (#984, #985), and the local wall-clock rule of a Hub schedule, `timezone`, `local_time`, and `weekdays` (#915), which a server before them answers with `unknown_op` and `bad_params`.
 
 ## Bounds
 

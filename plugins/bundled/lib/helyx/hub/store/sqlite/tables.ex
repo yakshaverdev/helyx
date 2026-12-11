@@ -10,12 +10,12 @@ defmodule Helyx.Hub.Store.SQLite.Tables do
          last_read_seq)a,
     labels: ~w(session_id label)a,
     schedules: ~w(id owner session_id prompt at every run delivery_id due_at next_try_at last_at
-         last_outcome created_at subscription_id)a,
+         last_outcome created_at subscription_id timezone local_time weekdays)a,
     subscriptions: ~w(id owner session_id template label secret created_at last_at last_outcome)a,
     peers: ~w(name kind public_key created_at)a
   }
 
-  @conversions %{archived: :boolean, pinned: :boolean}
+  @conversions %{archived: :boolean, pinned: :boolean, weekdays: :weekdays}
 
   @doc "The columns of `table`, in the order of its rows."
   def columns(table), do: Map.fetch!(@columns, table)
@@ -38,6 +38,15 @@ defmodule Helyx.Hub.Store.SQLite.Tables do
 
   defp cell({column, value}), do: {column, convert(Map.get(@conversions, column), value)}
 
+  @doc "The stored value of `value` in `column`, the reverse of the conversion of `row/2`."
+  def stored(:weekdays, days) when is_list(days), do: Enum.join(days, ",")
+  def stored(_column, value), do: value
+
   defp convert(:boolean, value), do: value == 1
+  defp convert(:weekdays, nil), do: nil
+
+  defp convert(:weekdays, days),
+    do: days |> String.split(",") |> Enum.map(&String.to_integer/1)
+
   defp convert(nil, value), do: value
 end

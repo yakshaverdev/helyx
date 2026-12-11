@@ -55,7 +55,8 @@ defmodule Helyx.Files do
 
   @doc """
   Reads `rel_path` under `cwd`: at most `:max_bytes` (default #{@max_bytes},
-  clamped to 1..#{@bytes_limit}), cut at a UTF-8 character boundary. A file
+  clamped to 1..#{@bytes_limit}) from the byte `:offset` (default 0), cut at
+  UTF-8 character boundaries; a cut character at the offset is skipped. A file
   with a NUL byte in its first #{@sniff_bytes} bytes is binary and has no
   content. A path that is absolute, or that leaves `cwd` by `..` or a
   symlink, is `{:error, :outside_root}`.
@@ -64,25 +65,37 @@ defmodule Helyx.Files do
   def read(cwd, rel_path, opts \\ []) do
     cwd = Path.expand(cwd)
     max = opts |> Keyword.get(:max_bytes, @max_bytes) |> clamp(1, @bytes_limit)
+    offset = max(Keyword.get(opts, :offset, 0), 0)
 
     with {:ok, safe} <- inside(cwd, rel_path),
          path = Path.join(cwd, safe),
          {:ok, %File.Stat{type: :regular, size: size}} <- regular(path),
-         {:ok, data} <- head(path, max + 1) do
-      {:ok, file(rel_path, size, data, max)}
+         {:ok, data} <- head(path, offset, max + 1) do
+      text = boundary(data, offset)
+      {:ok, file(rel_path, size, offset + byte_size(data) - byte_size(text), text, max)}
     end
   end
 
-  defp file(rel_path, size, data, max) do
-    if String.contains?(binary_part(data, 0, min(byte_size(data), @sniff_bytes)), <<0>>),
-      do: %{path: rel_path, binary: true, size: size, content: nil, truncated: false},
-      else: %{
+  # Drop the continuation bytes of a character that starts before the offset.
+  defp boundary(data, 0), do: data
+  defp boundary(<<2::2, _::6, rest::binary>>, offset), do: boundary(rest, offset)
+  defp boundary(data, _offset), do: data
+
+  # `start` is the byte of the file where `data` starts.
+  defp file(rel_path, size, start, data, max) do
+    if String.contains?(binary_part(data, 0, min(byte_size(data), @sniff_bytes)), <<0>>) do
+      %{path: rel_path, binary: true, size: size, content: nil, truncated: false}
+    else
+      content = Helyx.Text.cap(data, max, :head)
+
+      %{
         path: rel_path,
         binary: false,
         size: size,
-        content: Helyx.Text.cap(data, max, :head),
-        truncated: byte_size(data) > max
+        content: content,
+        truncated: start + byte_size(content) < size
       }
+    end
   end
 
   defp regular(path) do
@@ -93,8 +106,10 @@ defmodule Helyx.Files do
     end
   end
 
-  defp head(path, bytes) do
+  defp head(path, offset, bytes) do
     File.open(path, [:read, :binary], fn io ->
+      {:ok, _position} = :file.position(io, offset)
+
       case IO.binread(io, bytes) do
         :eof -> ""
         data -> data

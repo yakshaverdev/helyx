@@ -35,6 +35,8 @@ defmodule Helyx.Transport.WebSocket do
   `/mobile` answers 404. `:mobile_bundle_token` is the bearer token of
   `POST /mobile/health`; without it only the loopback listener accepts a
   health report. The transport keeps only the SHA-256 of that token.
+  `:push`, a `Helyx.Push` server, serves `push.register` and
+  `push.unregister`; without it they answer `unavailable`.
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the 64 connections of the server HTTP 503.
@@ -61,7 +63,7 @@ defmodule Helyx.Transport.WebSocket do
   @behaviour Plug
 
   @protocol 17
-  @schema_sha256 "fceea27d60e70cf542448419b115de5b4ce45b980896ef593aa36c3d7bffc53d"
+  @schema_sha256 "219805d0aa12590bdf8adf8aca43de064e1478e1c633615c7b71e3e6ae6432bb"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_webhooks 16
@@ -138,6 +140,7 @@ defmodule Helyx.Transport.WebSocket do
         authority: authority,
         listener: :loopback,
         pairing: nil,
+        push: Keyword.get(opts, :push),
         lease_ms: lease,
         gate: nil,
         webhook_gate: nil,

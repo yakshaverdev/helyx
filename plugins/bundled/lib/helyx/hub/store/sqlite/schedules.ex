@@ -66,12 +66,13 @@ defmodule Helyx.Hub.Store.SQLite.Schedules do
 
   defp insert(_db, _schedule, false = _room), do: {:error, :too_many_schedules}
 
+  # A delivery of a subscription has no local rule, so its rule columns are NULL.
   defp insert(db, schedule, true),
     do:
       run(
         db,
         Tables.insert(:schedules),
-        Enum.map(Tables.columns(:schedules), &Map.fetch!(schedule, &1))
+        Enum.map(Tables.columns(:schedules), &Tables.stored(&1, Map.get(schedule, &1)))
       )
 
   def delete_schedule(db, owner, id, deadline) do

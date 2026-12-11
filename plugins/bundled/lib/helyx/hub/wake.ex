@@ -88,15 +88,23 @@ defmodule Helyx.Hub.Wake do
   def outcome(row, outcome, now) do
     last = %{run: row.run + 1, last_at: now, last_outcome: outcome}
 
-    case row.every do
+    case next_at(row, now) do
       nil ->
         Map.merge(last, %{delivery_id: nil, due_at: nil, next_try_at: nil})
 
-      every ->
-        at = row.at + every * max(div(now - row.at, every) + 1, 1)
+      at ->
         Map.merge(last, %{at: at, delivery_id: Schedules.new_id(), due_at: at, next_try_at: at})
     end
   end
+
+  # A local wall-clock rule gives the next run in its zone, not a fixed UTC period.
+  defp next_at(%{timezone: timezone} = row, now) when is_binary(timezone),
+    do: Schedules.next_local_run(max(now, row.at), Schedules.rule(row), Schedules.tz_db())
+
+  defp next_at(%{every: nil}, _now), do: nil
+
+  defp next_at(%{every: every} = row, now),
+    do: row.at + every * max(div(now - row.at, every) + 1, 1)
 
   defp refused(row, now),
     do: %{

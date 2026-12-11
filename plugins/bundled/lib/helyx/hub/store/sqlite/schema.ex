@@ -40,8 +40,22 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
   # A short icon name or glyph of a project, at most 64 bytes (`Helyx.Hub.Params`).
   @project_icon "icon TEXT CHECK (length(CAST(icon AS BLOB)) BETWEEN 1 AND 64)"
 
+  # The local wall-clock rule of a schedule (`Helyx.Hub.Schedules.next_local_run/3`): an IANA
+  # zone, an "HH:MM" time, and the ISO weekdays as "1,3,5", or NULL for every day. The zone and
+  # the time go together; the code holds that, as SQLite cannot add a table CHECK to an old file.
+  @schedule_rule [
+    "timezone TEXT CHECK (length(CAST(timezone AS BLOB)) BETWEEN 1 AND 64)",
+    "local_time TEXT CHECK (local_time GLOB '[0-2][0-9]:[0-5][0-9]')",
+    "weekdays TEXT CHECK (weekdays GLOB '[1-7]*')"
+  ]
+
   @doc false
-  def version, do: 6
+  def version, do: 7
+
+  @doc "The SQL that adds the local wall-clock rule columns to the schedules of an older file."
+  @spec schedule_rule_sql() :: String.t()
+  def schedule_rule_sql,
+    do: Enum.map_join(@schedule_rule, "\n", &"ALTER TABLE schedules ADD COLUMN #{&1};")
 
   @doc "The SQL that adds the icon column to the projects of an older file."
   @spec project_icon_sql() :: String.t()
@@ -133,7 +147,8 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
       last_at INTEGER,
       last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed')),
       created_at INTEGER NOT NULL,
-      subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE
+      subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE,
+      #{Enum.join(@schedule_rule, ",\n      ")}
     ) STRICT;
     CREATE INDEX schedules_at ON schedules (at);
     CREATE INDEX schedules_next_try ON schedules (next_try_at);

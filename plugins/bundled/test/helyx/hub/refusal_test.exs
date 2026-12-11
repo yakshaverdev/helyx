@@ -28,7 +28,8 @@ defmodule Helyx.Hub.RefusalTest do
   # checks them.
   @no_object ~w(sessions.live providers.list sessions.saved start unsubscribe hub.me hub.projects.list
                 worktrees.list worktrees.remove git.diff git.commit git.push voice.transcribe
-                sessions.search
+                sessions.search voice.synthesize push.register push.unregister
+                files.tree files.read
                 hub.projects.create hub.tokens.list
                 pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)

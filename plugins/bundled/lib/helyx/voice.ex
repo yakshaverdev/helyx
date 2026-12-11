@@ -13,12 +13,35 @@ defmodule Helyx.Voice do
           dictionary: [project: ["Helyx", "GenServer"]]
         )
 
-  Text-to-speech backends implement `Helyx.Voice.Synthesizer`.
+  Text-to-speech backends implement `Helyx.Voice.Synthesizer`, and
+  `synthesize/2` reads text aloud through one of them.
   """
 
   require Logger
 
   @max_audio_bytes 25 * 1024 * 1024
+  @max_speech_bytes 4_096
+
+  @doc "The largest text that `synthesize/2` takes, in bytes."
+  @spec max_speech_bytes() :: pos_integer()
+  def max_speech_bytes, do: @max_speech_bytes
+
+  @doc """
+  Reads `text` aloud with the module in `:synthesizer` (required), which
+  gets all of `opts`, and returns the audio and its MIME type.
+
+  Errors: `:empty_text`, `:text_too_large` (over #{@max_speech_bytes}
+  bytes), and the errors of the synthesizer.
+  """
+  @spec synthesize(String.t(), keyword()) ::
+          {:ok, %{audio: binary(), mime: String.t()}} | {:error, term()}
+  def synthesize(text, _opts) when byte_size(text) == 0, do: {:error, :empty_text}
+
+  def synthesize(text, _opts) when byte_size(text) > @max_speech_bytes,
+    do: {:error, :text_too_large}
+
+  def synthesize(text, opts) when is_binary(text),
+    do: Keyword.fetch!(opts, :synthesizer).synthesize(text, opts)
 
   @doc "The largest audio that `transcribe/2` takes, in bytes."
   @spec max_audio_bytes() :: pos_integer()

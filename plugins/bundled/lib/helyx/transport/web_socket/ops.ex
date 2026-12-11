@@ -6,6 +6,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @default_tail 200
   @max_effort_bytes Bounds.get("effort_bytes")
+  @push_ops ~w(push.register push.unregister)
+  # The `Cloud` synthesizer takes at most 60,000 ms by default, plus a margin.
+  @synthesize_ms 65_000
+  # The git runner of `Helyx.Files` takes at most 15,000 ms, plus a margin.
+  @files_ms 20_000
+  @max_name_bytes 64
+  @max_speech_bytes Helyx.Voice.max_speech_bytes()
 
   @prompt_params %{
     "session" => {:required, :session},
@@ -110,6 +117,41 @@ defmodule Helyx.Transport.WebSocket.Ops do
              "draft" => {:optional, :string},
              "cleanup_model" => {:optional, :string}
            }
+         ],
+         "voice.synthesize" => [
+           params: %{
+             "text" => {:required, :speech},
+             "voice" => {:optional, :name},
+             "format" => {:optional, :name}
+           },
+           deadline: @synthesize_ms
+         ],
+         "push.register" => [
+           params: %{
+             "device_id" => {:required, :string},
+             "token" => {:required, :string},
+             "platform" => {:optional, :string}
+           }
+         ],
+         "push.unregister" => [params: %{"device_id" => {:required, :string}}],
+         "files.tree" => [
+           params: %{
+             "cwd" => {:required, :string},
+             "prefix" => {:optional, :string},
+             "max_entries" => {:optional, :int}
+           },
+           slot: true,
+           deadline: @files_ms
+         ],
+         "files.read" => [
+           params: %{
+             "cwd" => {:required, :string},
+             "path" => {:required, :string},
+             "offset" => {:optional, :int},
+             "limit" => {:optional, :int}
+           },
+           slot: true,
+           deadline: @files_ms
          ],
          "prompt" => [params: @prompt_params],
          "steer" => [params: @prompt_params],
@@ -251,6 +293,44 @@ defmodule Helyx.Transport.WebSocket.Ops do
       {:ok, session, _origin} -> {:ok, session}
       {:error, reason} when reason in [:not_found, :invalid_id] -> error(op, "session_not_found")
       {:error, _reason} -> Outbound.error("failed")
+    end
+  end
+
+  @doc """
+  The checked call of `op` for a connection of `env`, `%{core: core, push:
+  push}`: the push ops go to the `Helyx.Push` server of the transport, and
+  every other op to `check/3` or `check/4`.
+  """
+  def bind(env, op, params) when op in @push_ops, do: push(env.push, op, params)
+  def bind(env, op, params), do: check(env.core, op, params)
+
+  def bind(env, op, params, _load) when op in @push_ops, do: push(env.push, op, params)
+  def bind(env, op, params, load), do: check(env.core, op, params, load)
+
+  defp push(server, op, params) do
+    with {:ok, spec} <- params_spec(op),
+         {:ok, values} <- typed(nil, spec, params),
+         do: {:ok, fn -> push_call(server, op, values) end}
+  end
+
+  defp push_call(nil, _op, _values),
+    do: {:error, "unavailable", "no push server is configured"}
+
+  defp push_call(server, "push.register", values) do
+    opts = if platform = values["platform"], do: [platform: platform], else: []
+
+    case Helyx.Push.register(server, values["device_id"], values["token"], opts) do
+      :ok -> :ok
+      {:error, reason} when reason in [:device_id, :token, :platform] -> :bad_params
+      {:error, :full} -> {:error, "failed", "the server holds as many devices as it may"}
+      {:error, reason} -> {:error, "failed", Helyx.Reason.text(reason)}
+    end
+  end
+
+  defp push_call(server, "push.unregister", values) do
+    case Helyx.Push.unregister(server, values["device_id"]) do
+      :ok -> :ok
+      {:error, reason} -> {:error, "failed", Helyx.Reason.text(reason)}
     end
   end
 
@@ -441,6 +521,30 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  defp call(_core, "voice.synthesize", values),
+    do: fn -> synthesize(Application.get_env(:helyx_plugins, :voice, []), values) end
+
+  defp call(_core, "files.tree", values) do
+    fn ->
+      opts =
+        [prefix: values["prefix"], max_entries: values["max_entries"], hold: false]
+        |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+
+      with {:ok, cwd} <- folder(values["cwd"]), do: files(Helyx.Files.tree(cwd, opts))
+    end
+  end
+
+  defp call(_core, "files.read", values) do
+    fn ->
+      opts =
+        [offset: values["offset"], max_bytes: values["limit"]]
+        |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+
+      with {:ok, cwd} <- folder(values["cwd"]),
+           do: files(Helyx.Files.read(cwd, values["path"], opts))
+    end
+  end
+
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
     do: call(core, op, values, &plain_load(core, op, &1))
 
@@ -566,6 +670,14 @@ defmodule Helyx.Transport.WebSocket.Ops do
       [_, format] -> {:ok, format}
       nil -> :bad_params
     end
+  end
+
+  defp cast(_core, :speech, text)
+       when is_binary(text) and byte_size(text) in 1..@max_speech_bytes,
+       do: {:ok, text}
+
+  defp cast(_core, :name, name) when is_binary(name) and byte_size(name) in 1..@max_name_bytes do
+    if name =~ ~r/\A[A-Za-z0-9_.-]+\z/, do: {:ok, name}, else: :bad_params
   end
 
   defp cast(_core, :effort, effort)
@@ -781,6 +893,46 @@ defmodule Helyx.Transport.WebSocket.Ops do
     Helyx.Reason.log_term("wire voice.transcribe failed", reason)
     Outbound.error("failed")
   end
+
+  # The wire `voice` and `format` take the place of the server options.
+  defp synthesize(opts, values) do
+    if Keyword.has_key?(opts, :synthesizer) do
+      wire = [voice: values["voice"], format: values["format"]]
+      opts = Keyword.merge(opts, Enum.reject(wire, fn {_key, value} -> is_nil(value) end))
+      values["text"] |> Helyx.Voice.synthesize(opts) |> synthesized()
+    else
+      {:error, "unavailable", "no voice synthesizer is configured"}
+    end
+  end
+
+  defp synthesized({:ok, %{audio: audio, mime: mime}}),
+    do: {:ok, %{"audio" => Base.encode64(audio), "mime_type" => mime}}
+
+  defp synthesized({:error, reason}) do
+    Helyx.Reason.log_term("wire voice.synthesize failed", reason)
+    Outbound.error("failed")
+  end
+
+  # An absolute folder that exists; `Helyx.Files` keeps every path under it.
+  defp folder(cwd) do
+    if Path.type(cwd) == :absolute and File.dir?(cwd),
+      do: {:ok, cwd},
+      else: {:error, :invalid_cwd}
+  end
+
+  defp files({:ok, result}), do: {:ok, Wire.value(result)}
+
+  defp files({:error, :outside_root}),
+    do: {:error, "bad_params", "the path leaves the folder"}
+
+  defp files({:error, :not_directory}),
+    do: {:error, "bad_params", "the prefix is not a folder"}
+
+  defp files({:error, reason}) when reason in [:enoent, :not_regular, :enotdir],
+    do: {:error, :not_found}
+
+  defp files({:error, text}) when is_binary(text), do: {:error, "failed", text}
+  defp files({:error, reason}), do: {:error, "failed", Helyx.Reason.text(reason)}
 
   defp searched({:ok, hits}), do: {:ok, %{"items" => Enum.map(hits, &search_hit/1)}}
   defp searched({:error, :invalid_cwd} = error), do: error

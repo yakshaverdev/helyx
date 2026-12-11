@@ -79,11 +79,14 @@ defmodule Helyx.Hub.SchedulesTest do
              "pending" => true,
              "last_at" => nil,
              "last_outcome" => nil,
+             "timezone" => nil,
+             "local_time" => nil,
+             "weekdays" => nil,
              "id" => id
            } = schedule
 
     # The delivery id of the pending wake-up is not shown.
-    assert map_size(schedule) == 8
+    assert map_size(schedule) == 11
 
     assert %{"result" => %{"schedules" => [^schedule]}} = req(ann, "hub.schedules.list", %{})
 

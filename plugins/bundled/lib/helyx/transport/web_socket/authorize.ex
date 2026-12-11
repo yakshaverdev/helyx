@@ -58,12 +58,14 @@ defmodule Helyx.Transport.WebSocket.Authorize do
 
   def proof?(_key, _nonce, _given), do: false
 
-  def worker(conn, out, id, op, params, %{core: core, authority: authority, auth: auth}) do
+  def worker(conn, out, id, op, params, %{authority: authority, auth: auth} = state) do
+    env = Map.take(state, [:core, :push])
+
     if Ops.run?(op) do
       {:ok, fn -> run(conn, out, id, op, params, authority, auth) end}
     else
-      with {:ok, _call} <- Ops.check(core, op, params),
-           do: {:ok, fn -> checked(conn, out, id, op, params, core, authority, auth) end}
+      with {:ok, _call} <- Ops.bind(env, op, params),
+           do: {:ok, fn -> checked(conn, out, id, op, params, env, authority, auth) end}
     end
   end
 
@@ -73,10 +75,10 @@ defmodule Helyx.Transport.WebSocket.Authorize do
     end)
   end
 
-  defp checked(conn, out, id, op, params, core, {mod, arg} = authority, auth) do
+  defp checked(conn, out, id, op, params, %{core: core} = env, {mod, arg} = authority, auth) do
     case call(fn -> mod.check(arg, auth, op, params) end) do
       {:ok, params} ->
-        {:ok, call} = Ops.check(core, op, params, loader(core, op, params, authority, auth))
+        {:ok, call} = Ops.bind(env, op, params, loader(core, op, params, authority, auth))
 
         case load(core, op, params, authority, auth) do
           :ok -> loaded(conn, out, id, op, params, call, authority, auth)

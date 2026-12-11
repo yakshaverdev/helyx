@@ -218,7 +218,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp worker(id, op, params, %{authority: nil} = state) do
     {conn, out} = {self(), state.out}
 
-    with {:ok, call} <- Ops.check(state.core, op, params) do
+    with {:ok, call} <- Ops.bind(state, op, params) do
       reply = fn -> Outbound.reply(out, id, Ops.run(call)) end
       {:ok, loaded(state.core, conn, out, id, op, params, reply)}
     end

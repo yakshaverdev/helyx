@@ -108,7 +108,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defp version(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [0]} -> empty(db)
-      {:ok, [n]} when n in [2, 3, 4, 5, @version] -> :ok
+      {:ok, [n]} when n in [2, 3, 4, 5, 6, @version] -> :ok
       {:ok, [n]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
@@ -136,7 +136,11 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   defp upgrade_5(db) do
-    with :ok <- exec(db, Schema.project_icon_sql()), do: set_version(db)
+    with :ok <- exec(db, Schema.project_icon_sql()), do: upgrade_6(db)
+  end
+
+  defp upgrade_6(db) do
+    with :ok <- exec(db, Schema.schedule_rule_sql()), do: set_version(db)
   end
 
   # Refuse version-0 databases that already contain another application's schema.
@@ -159,15 +163,18 @@ defmodule Helyx.Hub.Store.SQLite do
   defp migrate(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [@version]} -> :ok
-      {:ok, [0]} -> create_schema(db)
-      {:ok, [2]} -> upgrade_2(db)
-      {:ok, [3]} -> upgrade_3(db)
-      {:ok, [4]} -> upgrade_4(db)
-      {:ok, [5]} -> upgrade_5(db)
-      {:ok, [n]} -> {:error, {:store_version, n}}
+      {:ok, [n]} -> upgrade(db, n)
       {:error, _} = error -> error
     end
   end
+
+  defp upgrade(db, 0), do: create_schema(db)
+  defp upgrade(db, 2), do: upgrade_2(db)
+  defp upgrade(db, 3), do: upgrade_3(db)
+  defp upgrade(db, 4), do: upgrade_4(db)
+  defp upgrade(db, 5), do: upgrade_5(db)
+  defp upgrade(db, 6), do: upgrade_6(db)
+  defp upgrade(_db, n), do: {:error, {:store_version, n}}
 
   defp create_schema(db) do
     with :ok <- exec(db, Schema.sql()), do: set_version(db)

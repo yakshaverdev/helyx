@@ -4,8 +4,10 @@ defmodule Helyx.ModelContext.Coordinator do
   no working folder that starts, steers, reads, waits for, and schedules
   other sessions with the coordinator tools, then a section with the modes
   of the product, the session id, the model, and the time in UTC to the
-  minute, which `schedule` needs. It reads no context file. Each value is one
-  line of at most 4,096 bytes (`docs/features/coordinator.md`).
+  minute, which `schedule` needs. With the option `:timezone`, an IANA zone
+  name, the section also gives the local wall-clock time in that zone. It
+  reads no context file. Each value is one line of at most 4,096 bytes
+  (`docs/features/coordinator.md`).
   """
 
   @behaviour Helyx.ModelContext
@@ -45,9 +47,19 @@ defmodule Helyx.ModelContext.Coordinator do
     #{line("Model", Helyx.ModelRef.to_string(Keyword.fetch!(opts, :model)))}
     #{line("Session id", Keyword.fetch!(opts, :session_id))}
     #{line("Time", "#{DateTime.to_iso8601(now)}, POSIX #{DateTime.to_unix(now)}")}\
+    #{local(now, opts[:timezone])}\
     """
 
     %{context | system: @base_prompt <> "\n\n" <> section}
+  end
+
+  defp local(now, timezone) do
+    if Helyx.Hub.Schedules.timezone?(timezone) do
+      {:ok, at} = DateTime.shift_zone(now, timezone, Helyx.Hub.Schedules.tz_db())
+      "\n" <> line("Local time", "#{DateTime.to_iso8601(at)} #{timezone}")
+    else
+      ""
+    end
   end
 
   defp line(label, value) do

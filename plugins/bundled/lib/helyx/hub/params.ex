@@ -1,6 +1,8 @@
 defmodule Helyx.Hub.Params do
   @moduledoc false
 
+  alias Helyx.Hub.Schedules
+
   @max_cwd_bytes 4_096
   @max_model_bytes 256
   @max_title_bytes 256
@@ -16,6 +18,7 @@ defmodule Helyx.Hub.Params do
   @max_hook_label_bytes 64
   @placeholder "{{payload}}"
   @every_s 300..2_678_400
+  @rule_keys [:timezone, :local_time, :weekdays]
   @max_record_prompt_bytes 1_024
   # SQLite signed 64-bit integer bound.
   @max_cursor_time 2 ** 63 - 1
@@ -100,12 +103,15 @@ defmodule Helyx.Hub.Params do
     "hub.schedules.create" => %{
       params: [
         {"session", :session, :id, :required},
-        {"at", :at, :at, :required},
+        {"at", :at, :at, :optional},
         {"every", :every, {:range, @every_s}, :optional},
-        {"prompt", :prompt, {:long_text, 1, @max_text_bytes}, :required}
+        {"prompt", :prompt, {:long_text, 1, @max_text_bytes}, :required},
+        {"timezone", :timezone, :timezone, :optional},
+        {"local_time", :local_time, :local_time, :optional},
+        {"weekdays", :weekdays, :weekdays, :optional}
       ],
-      across: nil,
-      answer: {:nested, :session, [:at, :every, :prompt]}
+      across: :schedule,
+      answer: :schedule
     },
     "hub.schedules.list" => %{
       params: [{"session", :session, :id, :optional}],
@@ -241,6 +247,21 @@ defmodule Helyx.Hub.Params do
        else: :ok
   end
 
+  # A plain schedule needs `at`. A local wall-clock rule needs its zone and time, takes no
+  # `every`, and treats `at`, when given, as the earliest run.
+  defp across(:schedule, checked) do
+    case Map.take(checked, @rule_keys) do
+      rule when map_size(rule) == 0 ->
+        if Map.has_key?(checked, :at), do: :ok, else: :bad_params
+
+      %{timezone: _, local_time: _} ->
+        if Map.has_key?(checked, :every), do: :bad_params, else: :ok
+
+      _partial ->
+        :bad_params
+    end
+  end
+
   defp across(:placeholder, %{template: template}) do
     if length(String.split(template, @placeholder)) == 2, do: :ok, else: :bad_params
   end
@@ -259,6 +280,11 @@ defmodule Helyx.Hub.Params do
     do: {:ok, {Map.fetch!(checked, field), Map.new(fields, &{&1, Map.get(checked, &1)})}}
 
   defp answer({:or_nil, field}, checked), do: {:ok, Map.get(checked, field)}
+
+  defp answer(:schedule, checked) do
+    fields = Map.new([:at, :every, :prompt | @rule_keys], &{&1, Map.get(checked, &1)})
+    {:ok, {Map.fetch!(checked, :session), first_run(fields)}}
+  end
 
   defp answer(:organize, %{session: session, action: "snooze", snoozed_until: at}),
     do: {:ok, {session, {:snooze, at}}}
@@ -295,6 +321,20 @@ defmodule Helyx.Hub.Params do
 
   defp value(:labels, value), do: labels(value)
 
+  defp value(:timezone, value) do
+    if Schedules.timezone?(value), do: {:ok, value}, else: :bad_params
+  end
+
+  defp value(:local_time, value) when is_binary(value) do
+    if value =~ ~r/\A([01][0-9]|2[0-3]):[0-5][0-9]\z/, do: {:ok, value}, else: :bad_params
+  end
+
+  defp value(:weekdays, [_ | _] = days) do
+    if Enum.all?(days, &(is_integer(&1) and &1 in 1..7)),
+      do: {:ok, days |> Enum.uniq() |> Enum.sort()},
+      else: :bad_params
+  end
+
   defp value({:range, range}, value) when is_integer(value) do
     if value in range, do: {:ok, value}, else: :bad_params
   end
@@ -315,6 +355,14 @@ defmodule Helyx.Hub.Params do
   end
 
   defp value(_type, _value), do: :bad_params
+
+  # The first run of a local rule: at `at` or after it, else after now.
+  defp first_run(%{timezone: nil} = fields), do: fields
+
+  defp first_run(fields) do
+    from = if fields.at, do: fields.at - 1, else: System.os_time(:second)
+    %{fields | at: Schedules.next_local_run(from, Schedules.rule(fields), Schedules.tz_db())}
+  end
 
   defp cursor(cursor) do
     case Regex.run(~r/\A(0|[1-9][0-9]{0,18}):([A-Za-z0-9_-]{12})\z/, cursor) do

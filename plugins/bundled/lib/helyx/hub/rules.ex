@@ -22,6 +22,14 @@ defmodule Helyx.Hub.Rules do
 
   def handle({:credential, auth}, _deadline, state), do: credential(auth, state)
 
+  # The push devices of a server get the alerts of every session, so only the default owner
+  # (the server token, or a paired client) registers one.
+  def handle({:operator, auth}, _deadline, state) do
+    with :ok <- credential(auth, state) do
+      if auth.user == state.default_owner_id, do: :ok, else: {:error, :forbidden}
+    end
+  end
+
   def handle({:me, auth}, _deadline, state) do
     with {:ok, user} <- holder(auth, state), do: {:ok, Map.take(user, [:id, :name])}
   end

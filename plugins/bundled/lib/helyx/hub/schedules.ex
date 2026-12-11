@@ -5,6 +5,8 @@ defmodule Helyx.Hub.Schedules do
 
   @per_session 16
   @per_user 256
+  @tz_db Tz.TimeZoneDatabase
+  @max_timezone_bytes 64
 
   def handle({:schedule_create, auth, session_id, exists?, fields}, deadline, state) do
     %{store: mod, db: db} = state
@@ -19,6 +21,9 @@ defmodule Helyx.Hub.Schedules do
         prompt: fields.prompt,
         at: fields.at,
         every: fields.every,
+        timezone: fields[:timezone],
+        local_time: fields[:local_time],
+        weekdays: fields[:weekdays],
         run: 0,
         delivery_id: new_id(),
         due_at: fields.at,
@@ -61,11 +66,63 @@ defmodule Helyx.Hub.Schedules do
       session: row.session_id,
       at: row.at,
       every: row.every,
+      timezone: row.timezone,
+      local_time: row.local_time,
+      weekdays: row.weekdays,
       prompt: row.prompt,
       pending: row.delivery_id != nil,
       last_at: row.last_at,
       last_outcome: row.last_outcome
     }
+  end
+
+  @doc """
+  The rule of a local wall-clock schedule: an IANA `timezone`, a
+  `local_time` `"HH:MM"`, and the ISO `weekdays` (1 is Monday, 7 is Sunday),
+  or nil for every day.
+  """
+  def rule(row), do: Map.take(row, [:timezone, :local_time, :weekdays])
+
+  @doc "The time zone database of the local schedules."
+  def tz_db, do: @tz_db
+
+  @doc "Tells if `name` is an IANA time zone name that the database knows."
+  def timezone?(name) when is_binary(name) and byte_size(name) in 1..@max_timezone_bytes,
+    do: match?({:ok, _now}, DateTime.now(name, @tz_db))
+
+  def timezone?(_name), do: false
+
+  @doc """
+  The next run of `rule` strictly after `from_unix`, in POSIX seconds: the
+  first day on or after the local date of `from_unix` in the zone of the
+  rule, of one of its weekdays, whose local time is later.
+
+  A local time in a spring-forward gap runs at the first instant after the
+  gap. A local time that occurs twice at a fall-back runs once, at the first
+  of the two.
+  """
+  def next_local_run(from_unix, rule, tz_db) do
+    time = Time.from_iso8601!(rule.local_time <> ":00")
+    {:ok, from} = from_unix |> DateTime.from_unix!() |> DateTime.shift_zone(rule.timezone, tz_db)
+
+    from
+    |> DateTime.to_date()
+    |> Stream.iterate(&Date.add(&1, 1))
+    |> Stream.take(8)
+    |> Stream.filter(&day?(&1, rule.weekdays))
+    |> Stream.map(&(&1 |> NaiveDateTime.new!(time) |> local(rule.timezone, tz_db)))
+    |> Enum.find(&(&1 > from_unix))
+  end
+
+  defp day?(_date, nil), do: true
+  defp day?(date, weekdays), do: Date.day_of_week(date) in weekdays
+
+  defp local(naive, timezone, tz_db) do
+    case DateTime.from_naive(naive, timezone, tz_db) do
+      {:ok, at} -> DateTime.to_unix(at)
+      {:ambiguous, first, _second} -> DateTime.to_unix(first)
+      {:gap, _just_before, just_after} -> DateTime.to_unix(just_after)
+    end
   end
 
   def new_id, do: Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)

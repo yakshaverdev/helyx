@@ -59,8 +59,12 @@ defmodule Helyx.Hub.Access do
   @impl true
   def check(arg, auth, op, params)
       when op in ~w(sessions.live providers.list worktrees.list worktrees.remove
-                    git.diff git.commit git.push voice.transcribe sessions.search),
+                    git.diff git.commit git.push voice.transcribe sessions.search
+                    voice.synthesize files.tree files.read),
       do: passed(Hub.call(arg.hub, {:credential, auth}), params)
+
+  def check(arg, auth, op, params) when op in ~w(push.register push.unregister),
+    do: passed(Hub.call(arg.hub, {:operator, auth}), params)
 
   def check(arg, auth, "start", %{"cwd" => cwd} = params),
     do: passed(Hub.call(arg.hub, {:start, auth, byte_size(cwd)}), params)

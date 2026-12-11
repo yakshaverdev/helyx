@@ -20,7 +20,8 @@ defmodule Helyx.Tool.ScheduleList do
   @impl true
   def description do
     "List the schedules of the user: all of them, or those of one session. " <>
-      "Each line holds its id, session, next time, period, pending state, the outcome of " <>
+      "Each line holds its id, session, next time, period or local time and zone, " <>
+      "pending state, the outcome of " <>
       "its last run, and the first 256 bytes of its prompt, with the full size when cut."
   end
 
@@ -75,10 +76,10 @@ defmodule Helyx.Tool.ScheduleList do
     do: Coordinator.lines(schedules, &line/1, "list the schedules of one session")
 
   defp line(schedule) do
-    every = if schedule.every, do: " each #{schedule.every} s", else: " once"
     pending = if schedule.pending, do: "pending", else: "ended"
 
-    "schedule #{schedule.id}: session #{schedule.session} at #{schedule.at}#{every}, " <>
+    "schedule #{schedule.id}: session #{schedule.session} at #{schedule.at}" <>
+      "#{Helyx.Tool.Schedule.period(schedule)}, " <>
       "#{pending}#{last(schedule)}, prompt #{Coordinator.excerpt(schedule.prompt, 256)}"
   end
 
