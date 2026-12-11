@@ -8,15 +8,16 @@ mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
 use helyx_client_core::frame::{
-    CheckpointInfo, GitFile, ModelInfo, Provider, Reply, SearchHit, StartedWorktree, Worktree,
+    CheckpointInfo, GitFile, ModelInfo, PairedPeer, Provider, Reply, SearchHit, StartedWorktree,
+    Worktree,
 };
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
     DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_ASIDE_BYTES,
     MAX_AUDIO_BASE64_BYTES, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
-    MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
-    PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
+    MAX_PEER_NAME_BYTES, MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation,
+    Organize, PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -1258,4 +1259,131 @@ fn the_replies_of_search_aside_and_handoff_are_typed() {
             })
         }]
     );
+}
+
+#[test]
+fn the_pair_ops_check_their_kind_and_name() {
+    let create = Operation::pair_create("client", "iphone_2").unwrap();
+    assert_eq!(create.name(), "pair.create");
+    assert_eq!(create.session(), None);
+    assert_eq!(
+        params(&create),
+        json!({"kind": "client", "name": "iphone_2"})
+    );
+
+    let revoke = Operation::pair_revoke("hands", "box").unwrap();
+    assert_eq!(revoke.name(), "pair.revoke");
+    assert_eq!(params(&revoke), json!({"kind": "hands", "name": "box"}));
+
+    let list = Operation::pair_list();
+    assert_eq!(list.name(), "pair.list");
+    assert_eq!(params(&list), json!({}));
+
+    assert_eq!(
+        Operation::pair_create("owner", "phone"),
+        Err(Invalid::PeerKind)
+    );
+    assert_eq!(Operation::pair_revoke("", "phone"), Err(Invalid::PeerKind));
+    let at = "a".repeat(MAX_PEER_NAME_BYTES);
+    let over = "a".repeat(MAX_PEER_NAME_BYTES + 1);
+    assert!(Operation::pair_create("client", &at).is_ok());
+    for name in ["", over.as_str(), "iPhone", "my-phone", "my phone", "telé"] {
+        assert_eq!(
+            Operation::pair_create("client", name),
+            Err(Invalid::PeerName),
+            "{name}"
+        );
+        assert_eq!(
+            Operation::pair_revoke("client", name),
+            Err(Invalid::PeerName),
+            "{name}"
+        );
+    }
+    for op in ["pair.create", "pair.list", "pair.revoke"] {
+        assert_eq!(deadline(op), Some(Duration::from_millis(6_000)));
+    }
+}
+
+#[test]
+fn the_replies_of_the_pair_ops_are_typed() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+
+    let (id, _) = client
+        .perform(Operation::pair_create("client", "iphone").unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {
+        "link": "helyx-pair:1:eyJhIjoiaG9zdDo0MzE3In0", "expires_ms": 600_000
+    }});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::PairCreated {
+                link: "helyx-pair:1:eyJhIjoiaG9zdDo0MzE3In0".into(),
+                expires_ms: 600_000,
+            })
+        }]
+    );
+
+    let (id, _) = client.perform(Operation::pair_list()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"peers": [
+        {"kind": "client", "name": "iphone", "created_at": 1_765_000_000, "connected": true},
+        {"kind": "hands", "name": "box", "created_at": 1_764_000_000, "connected": false}
+    ]}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::PairList {
+                peers: vec![
+                    PairedPeer {
+                        kind: "client".into(),
+                        name: "iphone".into(),
+                        created_at: 1_765_000_000,
+                        connected: true,
+                    },
+                    PairedPeer {
+                        kind: "hands".into(),
+                        name: "box".into(),
+                        created_at: 1_764_000_000,
+                        connected: false,
+                    },
+                ]
+            })
+        }]
+    );
+
+    let (id, _) = client
+        .perform(Operation::pair_revoke("client", "iphone").unwrap())
+        .unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {}});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::PairRevoked)
+        }]
+    );
+
+    let (id, _) = client.perform(Operation::pair_list()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": false, "error": {
+        "code": "no_public_listener", "text": "the server has no public listener"
+    }});
+    assert_eq!(
+        client.receive(&reply.to_string()).unwrap(),
+        [Output::Reply {
+            id,
+            result: Err((
+                "no_public_listener".into(),
+                "the server has no public listener".into()
+            ))
+        }]
+    );
+
+    let (id, _) = client.perform(Operation::pair_list()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"peers": [
+        {"kind": "owner", "name": "x", "created_at": 1, "connected": false}
+    ]}});
+    assert!(client.receive(&reply.to_string()).is_err());
 }

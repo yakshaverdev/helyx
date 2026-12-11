@@ -245,6 +245,21 @@ fn checkpoints_restore(
 }
 
 #[tauri::command]
+fn pair_create(desktop: State<'_, Desktop>, name: String) -> Result<SendId, String> {
+    desktop.perform(ops::pair_create(&name)?)
+}
+
+#[tauri::command]
+fn pair_list(desktop: State<'_, Desktop>) -> Result<SendId, String> {
+    desktop.perform(Operation::pair_list())
+}
+
+#[tauri::command]
+fn pair_revoke(desktop: State<'_, Desktop>, kind: String, name: String) -> Result<SendId, String> {
+    desktop.perform(ops::pair_revoke(&kind, &name)?)
+}
+
+#[tauri::command]
 fn save_large_paste(text: String) -> Result<SavedPaste, String> {
     let dir = state::paste_dir(std::env::var_os("HOME"));
     state::save_large_paste(&text, &dir)
@@ -410,6 +425,9 @@ fn main() {
             checkpoints_list,
             checkpoints_diff,
             checkpoints_restore,
+            pair_create,
+            pair_list,
+            pair_revoke,
             save_large_paste,
             open_in_finder,
         ])

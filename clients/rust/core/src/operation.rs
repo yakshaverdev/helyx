@@ -5,7 +5,7 @@
 //! `worktrees.remove`, `git.diff`, `git.commit`, `git.push`,
 //! `checkpoints.list`, `checkpoints.diff`, `checkpoints.restore`,
 //! `voice.transcribe`, `session.organize`, `sessions.search`, `session.aside`,
-//! and `session.handoff`. A constructor checks its input, so
+//! `session.handoff`, `pair.create`, `pair.list`, and `pair.revoke`. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
@@ -51,6 +51,9 @@ pub const MAX_SEARCH_LIMIT: u64 = 100;
 /// The largest question of a `session.aside` or goal of a `session.handoff`
 /// (`Helyx.Aside`, `Helyx.Handoff`).
 pub const MAX_ASIDE_BYTES: usize = 65_536;
+/// The largest name of a paired peer, in bytes
+/// (`Helyx.Transport.WebSocket.Pairing.name_bytes/0`).
+pub const MAX_PEER_NAME_BYTES: usize = 64;
 
 /// An operation that the host sends, with its checks done. Its fields are
 /// private, so the only way to make one is a constructor, which checks its
@@ -189,6 +192,44 @@ enum Request {
         goal: Option<String>,
         model: Option<String>,
     },
+    /// A link that pairs a peer of the public listener.
+    PairCreate {
+        kind: PeerKind,
+        name: String,
+    },
+    /// The paired peers of the server.
+    PairList,
+    /// The end of the pairing of a peer.
+    PairRevoke {
+        kind: PeerKind,
+        name: String,
+    },
+}
+
+/// The kind of a paired peer: a client app or a runner of remote hands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerKind {
+    Client,
+    Hands,
+}
+
+impl PeerKind {
+    /// The kind of the wire, or `Invalid::PeerKind` for another text.
+    pub fn parse(kind: &str) -> Result<PeerKind, Invalid> {
+        match kind {
+            "client" => Ok(PeerKind::Client),
+            "hands" => Ok(PeerKind::Hands),
+            _ => Err(Invalid::PeerKind),
+        }
+    }
+
+    /// The value of the schema.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerKind::Client => "client",
+            PeerKind::Hands => "hands",
+        }
+    }
 }
 
 /// How a harness asks before it acts (`docs/features/harness-modes.md`).
@@ -369,6 +410,11 @@ pub enum Invalid {
     /// An effort that is not 1 to `MAX_EFFORT_BYTES` bytes of lowercase
     /// letters, digits, `_`, and `-`.
     Effort,
+    /// A peer kind that is not `client` or `hands`.
+    PeerKind,
+    /// A peer name that is not 1 to `MAX_PEER_NAME_BYTES` bytes of a-z,
+    /// 0-9, and `_`.
+    PeerName,
 }
 
 impl Invalid {
@@ -396,6 +442,8 @@ impl Invalid {
             Invalid::AsideTooLarge => "the text is over 64 KiB",
             Invalid::Checkpoint => "the checkpoint is not one of the session",
             Invalid::Effort => "the effort must be 1 to 32 bytes of a-z, 0-9, '_', and '-'",
+            Invalid::PeerKind => "the kind of a peer must be client or hands",
+            Invalid::PeerName => "the name must be 1 to 64 bytes of a-z, 0-9, and '_'",
         }
     }
 }
@@ -758,6 +806,34 @@ impl Operation {
         }))
     }
 
+    /// A `pair.create`: a link that pairs a peer of `kind` (`client` or
+    /// `hands`) named `name`, 1 to `MAX_PEER_NAME_BYTES` bytes of a-z, 0-9,
+    /// and `_`.
+    pub fn pair_create(kind: &str, name: &str) -> Result<Operation, Invalid> {
+        let kind = PeerKind::parse(kind)?;
+        peer_name(name)?;
+        Ok(Operation(Request::PairCreate {
+            kind,
+            name: name.to_owned(),
+        }))
+    }
+
+    /// A `pair.list` of the paired peers of the server.
+    pub fn pair_list() -> Operation {
+        Operation(Request::PairList)
+    }
+
+    /// A `pair.revoke`: the peer forgets its pairing, and its connection
+    /// closes.
+    pub fn pair_revoke(kind: &str, name: &str) -> Result<Operation, Invalid> {
+        let kind = PeerKind::parse(kind)?;
+        peer_name(name)?;
+        Ok(Operation(Request::PairRevoke {
+            kind,
+            name: name.to_owned(),
+        }))
+    }
+
     /// The op of the schema.
     pub fn name(&self) -> &'static str {
         match &self.0 {
@@ -789,6 +865,9 @@ impl Operation {
             Request::SessionsSearch { .. } => "sessions.search",
             Request::Aside { .. } => "session.aside",
             Request::Handoff { .. } => "session.handoff",
+            Request::PairCreate { .. } => "pair.create",
+            Request::PairList => "pair.list",
+            Request::PairRevoke { .. } => "pair.revoke",
         }
     }
 
@@ -823,7 +902,10 @@ impl Operation {
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe
             | Request::VoiceTranscribe { .. }
-            | Request::SessionsSearch { .. } => None,
+            | Request::SessionsSearch { .. }
+            | Request::PairCreate { .. }
+            | Request::PairList
+            | Request::PairRevoke { .. } => None,
         }
     }
 
@@ -1026,9 +1108,14 @@ impl Operation {
                 vec![("session".to_owned(), session.as_str().into())],
                 [("goal", goal), ("model", model)],
             ),
-            Request::Providers | Request::RecordsSubscribe | Request::RecordsUnsubscribe => {
-                object([])
-            }
+            Request::PairCreate { kind, name } | Request::PairRevoke { kind, name } => object([
+                ("kind", kind.as_str().into()),
+                ("name", name.as_str().into()),
+            ]),
+            Request::Providers
+            | Request::RecordsSubscribe
+            | Request::RecordsUnsubscribe
+            | Request::PairList => object([]),
         }
     }
 }
@@ -1239,6 +1326,19 @@ fn checkpoint(session: &str, checkpoint: &str) -> Result<(), Invalid> {
         Ok(())
     } else {
         Err(Invalid::Checkpoint)
+    }
+}
+
+/// The check of a peer name, as `Pairing.name?/1` makes it.
+fn peer_name(name: &str) -> Result<(), Invalid> {
+    let valid = (1..=MAX_PEER_NAME_BYTES).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(Invalid::PeerName)
     }
 }
 

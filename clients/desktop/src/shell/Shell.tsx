@@ -23,7 +23,7 @@ import { Composer, type ComposerHandle } from "./Composer";
 import { ContextStrip } from "./ContextStrip";
 import { InspectorCard, InspectorPane, InspectorProbes, type InspectorRow } from "./Inspector";
 import { Palette } from "./Palette";
-import { QrCode } from "./QrCode";
+import { Devices } from "./Devices";
 import {
   INSPECTOR_ROWS,
   applyStrip,
@@ -253,7 +253,6 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
         catalog,
         commands: registry.commands,
         preview: bridge.preview,
-        now: Math.floor(now / 1000),
         copy: (text, done) => copyText(text).then(() => toast(done), fail),
         reveal: (path) => bridge.openInFinder(path).catch(fail),
       }),
@@ -726,7 +725,7 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
             page={settings}
             setPage={setSettings}
             api={{ state, pref, setPref, run }}
-            extras={{ devices: state.pairing ? <div className="pairing"><QrCode text={state.pairing.link} /></div> : null }}
+            extras={{ devices: <Devices bridge={bridge} copy={(text, done) => void copyText(text).then(() => toast(done), fail)} /> }}
             onClose={() => setSettings(null)}
           />
         ) : (

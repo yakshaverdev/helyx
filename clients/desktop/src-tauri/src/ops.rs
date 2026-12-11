@@ -151,6 +151,16 @@ pub fn git_push(cwd: &str) -> Result<Operation, String> {
     Operation::git_push(cwd).map_err(invalid)
 }
 
+/// A `pair.create` of a link that pairs a client app named `name`.
+pub fn pair_create(name: &str) -> Result<Operation, String> {
+    Operation::pair_create("client", name).map_err(invalid)
+}
+
+/// A `pair.revoke` of the peer `kind` and `name`.
+pub fn pair_revoke(kind: &str, name: &str) -> Result<Operation, String> {
+    Operation::pair_revoke(kind, name).map_err(invalid)
+}
+
 /// A `sessions.search` for `query`.
 pub fn search(query: &str, limit: Option<u32>) -> Result<Operation, String> {
     Operation::sessions_search(query, None, limit.map(u64::from)).map_err(invalid)

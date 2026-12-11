@@ -4,6 +4,7 @@
 
 import type { Bridge } from "./bridge";
 import { parseUnifiedDiff } from "./diff";
+import { validPeerName } from "./pairing";
 import type {
   Ask,
   Checkpoint,
@@ -12,6 +13,7 @@ import type {
   Inbox,
   Message,
   OrganizeAction,
+  PairedPeer,
   SessionView,
   Thread,
   UiBlock,
@@ -443,8 +445,25 @@ function seed(): { threads: Thread[]; facts: Record<string, WorkspaceFacts>; vie
   return { threads, facts, views };
 }
 
+/** A link of the shape of `Helyx.Transport.WebSocket.Pairing`: `helyx-pair:1:` and the base64url of `{a, t, p, k, n}`. */
+function mockPairLink(name: string): string {
+  const token = Array.from({ length: 32 }, () => Math.floor(Math.random() * 256));
+  const json = JSON.stringify({
+    a: "192.168.1.20:4317",
+    t: btoa(String.fromCharCode(...token)),
+    p: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    k: "client",
+    n: name,
+  });
+  return "helyx-pair:1:" + btoa(json).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 export function createMockBridge(): Bridge {
   const { threads, facts, views } = seed();
+  const peers: PairedPeer[] = [
+    { kind: "client", name: "iphone", created_at: now() - 12 * 86_400, connected: true },
+    { kind: "hands", name: "build_box", created_at: now() - 3 * 86_400, connected: false },
+  ];
   const full = ["Low", "Medium", "High", "Max"];
   const mid = ["Low", "Medium", "High"];
   const state: DesktopState = {
@@ -510,11 +529,6 @@ export function createMockBridge(): Bridge {
     projects: PROJECTS.map((p) => ({ ...p })),
     threads,
     followed: null,
-    pairing: {
-      link: "helyx://pair?host=192.168.1.20:4317&fp=sha256:9f86d081884c7d65&token=prev-7Q2M",
-      pin: "482 913",
-      devices: [{ name: "Phone of dev", paired_at: now() - 12 * 86_400 }],
-    },
     workspaces: {
       threads: facts,
       projects: Object.fromEntries(PROJECTS.map((p) => [p.id, { path: p.id, git: true }])),
@@ -796,6 +810,20 @@ export function createMockBridge(): Bridge {
     },
     async checkpointsRestore() {
       await delay(300);
+    },
+    async pairCreate(name) {
+      await delay(150);
+      if (!validPeerName(name)) throw new Error("bad_params: a param is missing, of the wrong type, or unknown");
+      return { link: mockPairLink(name), expires_ms: 600_000 };
+    },
+    async pairList() {
+      await delay(100);
+      return peers.map((p) => ({ ...p }));
+    },
+    async pairRevoke(kind, name) {
+      await delay(150);
+      const i = peers.findIndex((p) => p.kind === kind && p.name === name);
+      if (i >= 0) peers.splice(i, 1);
     },
     async saveLargePaste(text) {
       await delay(100);

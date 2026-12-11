@@ -5,8 +5,8 @@
 
 use helyx_client_core::fold::State as SessionState;
 use helyx_client_core::frame::{
-    CheckpointInfo, GitFile, LiveSession, ModelInfo, Provider, Reply, SavedSession, SearchHit,
-    Worktree,
+    CheckpointInfo, GitFile, LiveSession, ModelInfo, PairedPeer, Provider, Reply, SavedSession,
+    SearchHit, Worktree,
 };
 use helyx_client_core::json::Json;
 use helyx_client_core::message::{Block, Message, Role};
@@ -380,6 +380,14 @@ pub enum ReplyView {
     CheckpointsRestore {
         turn_id: String,
     },
+    PairCreated {
+        link: String,
+        expires_ms: u64,
+    },
+    PairList {
+        peers: Vec<PeerView>,
+    },
+    PairRevoked,
 }
 
 impl ReplyView {
@@ -416,6 +424,11 @@ impl ReplyView {
                 ReplyView::CheckpointsDiff { diff, truncated }
             }
             Reply::CheckpointsRestore { turn_id } => ReplyView::CheckpointsRestore { turn_id },
+            Reply::PairCreated { link, expires_ms } => ReplyView::PairCreated { link, expires_ms },
+            Reply::PairList { peers } => ReplyView::PairList {
+                peers: peers.iter().map(PeerView::from).collect(),
+            },
+            Reply::PairRevoked => ReplyView::PairRevoked,
             _ => return None,
         })
     }
@@ -479,6 +492,27 @@ impl From<&CheckpointInfo> for CheckpointView {
             ref_name: info.ref_name.clone(),
             sha: info.sha.clone(),
             created_at: info.created_at,
+        }
+    }
+}
+
+/// A paired peer of `pair.list`; `created_at` is in POSIX seconds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerView {
+    pub kind: String,
+    pub name: String,
+    pub created_at: u64,
+    pub connected: bool,
+}
+
+impl From<&PairedPeer> for PeerView {
+    fn from(peer: &PairedPeer) -> PeerView {
+        PeerView {
+            kind: peer.kind.clone(),
+            name: peer.name.clone(),
+            created_at: peer.created_at,
+            connected: peer.connected,
         }
     }
 }
@@ -1397,6 +1431,41 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({"seq": 1, "kind": "handoff", "prompt": "p", "sourceSession": "s"})
+        );
+    }
+
+    #[test]
+    fn the_pair_replies_serialize_in_camel_case() {
+        let entry = |reply| {
+            serde_json::to_value(ReplyEntry {
+                seq: 2,
+                reply: ReplyView::of(reply).unwrap(),
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            entry(Reply::PairCreated {
+                link: "helyx-pair:1:abc".into(),
+                expires_ms: 600_000,
+            }),
+            serde_json::json!({"seq": 2, "kind": "pair_created", "link": "helyx-pair:1:abc", "expiresMs": 600_000})
+        );
+        assert_eq!(
+            entry(Reply::PairList {
+                peers: vec![PairedPeer {
+                    kind: "client".into(),
+                    name: "iphone".into(),
+                    created_at: 7,
+                    connected: true,
+                }],
+            }),
+            serde_json::json!({"seq": 2, "kind": "pair_list", "peers": [
+                {"kind": "client", "name": "iphone", "createdAt": 7, "connected": true}
+            ]})
+        );
+        assert_eq!(
+            entry(Reply::PairRevoked),
+            serde_json::json!({"seq": 2, "kind": "pair_revoked"})
         );
     }
 }

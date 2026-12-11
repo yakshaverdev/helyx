@@ -188,16 +188,24 @@ export interface DesktopState {
   projects: Project[];
   threads: Thread[];
   followed: SessionView | null;
-  /** The pairing of a mobile device, when the server offers one. */
-  pairing: Pairing | null;
   workspaces: Workspaces;
 }
 
-export interface Pairing {
-  /** `helyx://pair?...`, also drawn as a QR code. */
+/** A phone, a computer, or a runner of remote hands that is paired with the server, from `pair.list`. */
+export interface PairedPeer {
+  kind: "client" | "hands";
+  name: string;
+  /** POSIX seconds. */
+  created_at: number;
+  /** The peer has a connection to the server now. */
+  connected: boolean;
+}
+
+/** A link of `pair.create`, which pairs one device within `expires_ms`. */
+export interface PairLink {
+  /** `helyx-pair:1:...`. */
   link: string;
-  pin: string;
-  devices: { name: string; paired_at: number }[];
+  expires_ms: number;
 }
 
 export interface GitFile {

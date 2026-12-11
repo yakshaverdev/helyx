@@ -131,6 +131,18 @@ pub struct CheckpointInfo {
     pub created_at: u64,
 }
 
+/// A paired peer of the public listener, from `pair.list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairedPeer {
+    /// `client` or `hands`.
+    pub kind: String,
+    pub name: String,
+    /// POSIX seconds.
+    pub created_at: u64,
+    /// The peer has a connection to the server now.
+    pub connected: bool,
+}
+
 /// The result of a request, by its op.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -200,6 +212,17 @@ pub enum Reply {
     },
     /// The record after a `session.organize`.
     Record(Box<Record>),
+    /// A `pair.create`: the link, and how long it stays valid.
+    PairCreated {
+        link: String,
+        expires_ms: u64,
+    },
+    /// A `pair.list`: the paired peers, by kind and name.
+    PairList {
+        peers: Vec<PairedPeer>,
+    },
+    /// A `pair.revoke`: the peer is no longer paired.
+    PairRevoked,
     Empty,
 }
 
@@ -256,6 +279,9 @@ pub const OPS: &[&str] = &[
     "sessions.search",
     "session.aside",
     "session.handoff",
+    "pair.create",
+    "pair.list",
+    "pair.revoke",
 ];
 
 /// The statuses of a `git_file`.
@@ -504,6 +530,22 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             "record",
             "session.organize",
         )?)?)),
+        "pair.create" => Reply::PairCreated {
+            link: string(map, "link", "pair.create")?.to_owned(),
+            expires_ms: int_key(map, "expires_ms", "pair.create")?,
+        },
+        "pair.list" => Reply::PairList {
+            peers: list_of(map, "peers", "pair.list", |value| {
+                let item = object(value, "peer")?;
+                Ok(PairedPeer {
+                    kind: one_of(item, "kind", &["client", "hands"], "peer")?.to_owned(),
+                    name: string(item, "name", "peer")?.to_owned(),
+                    created_at: int_key(item, "created_at", "peer")?,
+                    connected: boolean(item, "connected", "peer")?,
+                })
+            })?,
+        },
+        "pair.revoke" => Reply::PairRevoked,
         _ => Reply::Empty,
     })
 }

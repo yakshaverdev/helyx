@@ -22,6 +22,8 @@ import type {
   Message,
   ModelInfo,
   OrganizeAction,
+  PairedPeer,
+  PairLink,
   Project,
   Provider,
   ProviderLimit,
@@ -64,6 +66,12 @@ export interface Bridge {
   /** The diff from the checkpoint of `from` to that of `to`, or to the work tree. */
   checkpointsDiff(session: string, from: string, to?: string | null): Promise<{ diff: string; truncated: boolean }>;
   checkpointsRestore(session: string, turnId: string): Promise<void>;
+  /** A link that pairs a client app named `name` (1 to 64 of a-z, 0-9, and `_`). */
+  pairCreate(name: string): Promise<PairLink>;
+  /** The peers paired with the server, by kind and name. */
+  pairList(): Promise<PairedPeer[]>;
+  /** Ends the pairing of a peer and closes its connection. */
+  pairRevoke(kind: PairedPeer["kind"], name: string): Promise<void>;
   /** Writes a large paste to a file and gives back its path. */
   saveLargePaste(text: string): Promise<string>;
   openInFinder(path: string): Promise<void>;
@@ -172,7 +180,14 @@ export type RawReplyEntry =
       checkpoints: { turnId: string; refName: string; sha: string; createdAt: number }[];
     }
   | { seq: number; kind: "checkpoints_diff"; diff: string; truncated: boolean }
-  | { seq: number; kind: "checkpoints_restore"; turnId: string };
+  | { seq: number; kind: "checkpoints_restore"; turnId: string }
+  | { seq: number; kind: "pair_created"; link: string; expiresMs: number }
+  | {
+      seq: number;
+      kind: "pair_list";
+      peers: { kind: PairedPeer["kind"]; name: string; createdAt: number; connected: boolean }[];
+    }
+  | { seq: number; kind: "pair_revoked" };
 
 const MENU_MAP: Record<string, MenuId> = {
   "app.settings": "settings",
@@ -440,7 +455,6 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     projects,
     threads,
     followed,
-    pairing: null,
     workspaces: { threads: facts, projects: folders, initial: raw.initialCwd },
   };
 }
@@ -706,6 +720,23 @@ export function createTauriBridge(): Bridge {
         turnId,
       });
       await waitReply(send, "checkpoints_restore", seq);
+    },
+    pairCreate: async (name) => {
+      const seq = lastReplySeq;
+      const send = await invoke<number>("pair_create", { name });
+      const rep = await waitReply(send, "pair_created", seq);
+      return { link: rep.link, expires_ms: rep.expiresMs };
+    },
+    pairList: async () => {
+      const seq = lastReplySeq;
+      const send = await invoke<number>("pair_list");
+      const rep = await waitReply(send, "pair_list", seq);
+      return rep.peers.map((p): PairedPeer => ({ kind: p.kind, name: p.name, created_at: p.createdAt, connected: p.connected }));
+    },
+    pairRevoke: async (kind, name) => {
+      const seq = lastReplySeq;
+      const send = await invoke<number>("pair_revoke", { kind, name });
+      await waitReply(send, "pair_revoked", seq);
     },
     saveLargePaste: async (text) => {
       const saved = await invoke<{ path: string; bytes: number; reference: string }>(

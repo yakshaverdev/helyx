@@ -23,7 +23,6 @@ export function state(partial: Partial<DesktopState> = {}, facts: Record<string,
     projects: [],
     threads: [],
     followed: null,
-    pairing: null,
     workspaces: {
       threads: Object.fromEntries(Object.entries(facts).map(([session, f]) => [session, { cwd: "/code/helyx", branch: "main", worktree: false, dirty: 0, ...f }])),
       projects: { "/code/helyx": { path: "/code/helyx", git: true } },

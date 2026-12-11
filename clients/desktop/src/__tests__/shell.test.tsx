@@ -83,7 +83,7 @@ describe("the bare shell", () => {
   });
 
   it("has the shell settings groups only", () => {
-    const groups = shellSettings({ state: STATE, catalog: [], commands: [], preview: false, now: NOW, copy: noop, reveal: noop });
+    const groups = shellSettings({ state: STATE, catalog: [], commands: [], preview: false, copy: noop, reveal: noop });
     expect(groups.map((g) => g.name)).toEqual(["General", "Agent", "Server"]);
   });
 });
@@ -143,7 +143,7 @@ describe("the provider logos", () => {
 
   it("is on each provider row of Settings", () => {
     const providers = [{ id: "claude-code", harness: true, available: true, models: ["m"] }];
-    const groups = shellSettings({ state: { ...STATE, providers }, catalog: [], commands: [], preview: false, now: NOW, copy: noop, reveal: noop });
+    const groups = shellSettings({ state: { ...STATE, providers }, catalog: [], commands: [], preview: false, copy: noop, reveal: noop });
     const rows = groups.flatMap((g) => g.pages).find((p) => p.id === "providers")!.rows;
     expect(rows.map((r) => r.provider)).toEqual(["claude-code"]);
   });

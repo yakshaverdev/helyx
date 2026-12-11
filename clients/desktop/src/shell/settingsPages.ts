@@ -2,7 +2,6 @@
 // one title, one sentence, and one control. A product adds one more group
 // through the Settings region.
 
-import { relativeTime } from "../lib/attention";
 import type { ModelEntry } from "../lib/models";
 import { providerName, visibleProviders } from "../lib/models";
 import type { DesktopState } from "../lib/types";
@@ -55,15 +54,13 @@ interface Input {
   /** The command groups of the products, for the Shortcuts page. */
   commands: CommandGroup[];
   preview: boolean;
-  now: number;
   copy: (text: string, done: string) => void;
   reveal: (path: string) => void;
 }
 
-export function shellSettings({ state, catalog, commands, preview, now, copy, reveal }: Input): ShellGroup[] {
+export function shellSettings({ state, catalog, commands, preview, copy, reveal }: Input): ShellGroup[] {
   const efforts = [...new Set(catalog.flatMap((m) => m.efforts))];
   const server = state?.server;
-  const pairing = state?.pairing ?? null;
 
   const providerRows = visibleProviders(state?.providers ?? []).map((p): ShellRow => {
     const ready = p.available && p.models.length > 0;
@@ -157,13 +154,8 @@ export function shellSettings({ state, catalog, commands, preview, now, copy, re
           id: "devices",
           name: "Devices",
           lede: "The phones and computers paired with this server.",
-          rows: pairing
-            ? [
-                { title: "Pair a device", sentence: "Scan the code with the Helyx app, then enter this PIN.", control: { kind: "value", text: pairing.pin } },
-                { title: "Pairing link", sentence: "The same link as the code, for a device that cannot scan.", control: { kind: "action", label: "Copy the link", run: () => copy(pairing.link, "The pairing link is on the clipboard") } },
-                ...pairing.devices.map((d): ShellRow => ({ title: d.name, sentence: "This device can read and answer your threads.", control: { kind: "value", text: `Paired ${relativeTime(d.paired_at, now)} ago` } })),
-              ]
-            : [{ title: "Pair a device", sentence: "This server does not offer pairing.", control: { kind: "value", text: "Not available" } }],
+          // The Devices panel of the shell draws the pairing code and the peers under this page.
+          rows: [],
         },
       ],
     },

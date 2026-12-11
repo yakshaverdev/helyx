@@ -51,6 +51,8 @@ Reason: one user accepts a native rebuild for each native change, so the first v
 
 ### 6. The client stack
 
+> Superseded in part by [ADR 0017](0017-desktop-shell-tauri.md) (desktop: Tauri v2) and [ADR 0018](0018-mobile-shell-expo-rn.md) (mobile: Expo/React Native over UniFFI).
+
 - A shared Rust core, `helyx-client-core`, GPUI for the desktop, and SwiftUI for iOS. UniFFI connects the Rust core to Swift (#931).
 - Logic that both apps need goes into Rust, not into the views: the composer state, the operations, the network layer and its reconnect rules (#920, #931).
 - Linux and Windows desktop apps come later, on GPUI.

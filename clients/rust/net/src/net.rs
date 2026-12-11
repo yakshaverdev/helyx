@@ -187,7 +187,8 @@ pub struct Shared {
     /// numbered send.
     pub git: Vec<Reply>,
     /// The `ok` replies of helper ops (`session.aside`, `session.handoff`,
-    /// `sessions.search`, `voice.transcribe`), oldest first, at most
+    /// `sessions.search`, `voice.transcribe`, the checkpoint ops, and the
+    /// pair ops), oldest first, at most
     /// `MAX_REPLIES`: the host drains them to show side chats, handoff drafts,
     /// search hits, or transcripts.
     pub replies: Vec<Reply>,
@@ -788,7 +789,10 @@ fn connection(
                             | Reply::Transcript(_)
                             | Reply::CheckpointsList(_)
                             | Reply::CheckpointsDiff { .. }
-                            | Reply::CheckpointsRestore { .. }),
+                            | Reply::CheckpointsRestore { .. }
+                            | Reply::PairCreated { .. }
+                            | Reply::PairList { .. }
+                            | Reply::PairRevoked),
                         ) => {
                             if guard.replies.len() == MAX_REPLIES {
                                 guard.replies.remove(0);

@@ -436,8 +436,15 @@ button.sbtn:hover { background: var(--hover); color: var(--ink); }
 .swatch i { width: 10px; height: 10px; border-radius: 50%; }
 .swatch .y { background: var(--move-you); box-shadow: 0 0 0 1px var(--move-you-line); }
 .swatch .a { background: var(--move-agent); }
-.pairing { padding: 16px 0; }
-.qr { border-radius: 10px; display: block; }
+.pairing { padding: 16px 0; display: flex; align-items: center; gap: 20px; }
+.pairing[data-expired="true"] .qr { opacity: 0.35; }
+.pairing-facts { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.pairing-facts .st { font-weight: 500; font-size: 13.5px; }
+.pairing-facts .ss { color: var(--ink-2); font-size: 12.5px; }
+.qr { border-radius: 10px; display: block; flex: none; }
+.devices-create { display: flex; align-items: center; gap: 8px; }
+.devices-note { margin: 4px 0 8px; color: var(--ink-2); font-size: 12.5px; }
+.devices-head { margin: 20px 0 2px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
 
 /* Stage view, and the thread that docks on its right. */
 .threaddock { grid-column: 3; width: 340px; min-height: 0; display: flex; flex-direction: column; background: var(--shell); }
