@@ -49,6 +49,7 @@ const config: ExpoConfig = {
     "expo-secure-store",
     "expo-font",
     "expo-updates",
+    "expo-notifications",
     ["expo-camera", { cameraPermission: "Helyx Code uses the camera to scan the pairing code of your server.", recordAudioAndroid: false }],
     ["expo-audio", { microphonePermission: "Helyx Code records your voice to dictate a prompt." }],
   ],

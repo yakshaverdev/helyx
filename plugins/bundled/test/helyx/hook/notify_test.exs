@@ -60,6 +60,8 @@ defmodule Helyx.Hook.NotifyTest do
           {[url: "https://h/x", headers: [{"a", 1}]], ":headers"},
           {[url: "https://h/x", events: [:other]], ":events"},
           {[url: "https://h/x", nope: 1], ":notify_hook"},
+          {[headers: []], ":url"},
+          {[url: "https://h/x", push: "name"], ":push"},
           {%{url: "https://h/x"}, ":notify_hook"}
         ] do
       log = capture_log(fn -> assert Notify.notify(:turn_end, @input, "x", env) == :skip end)
@@ -90,5 +92,76 @@ defmodule Helyx.Hook.NotifyTest do
     assert Notify.after_tool(Map.put(@input, :result, {:ok, "fine"})) == :keep
     assert Notify.before_settle(Map.put(@input, :stop_reason, :done)) == :settle
     assert Notify.limit(:before_tool) == 1_000
+  end
+
+  describe "with a push server" do
+    setup context do
+      dir =
+        Path.join(System.tmp_dir!(), "helyx_notify_push_#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(dir) end)
+      test = self()
+      name = {__MODULE__, context.test}
+
+      Req.Test.stub(name, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(test, {:pushed, JSON.decode!(body)})
+        Req.Test.json(conn, %{"data" => [%{"status" => "ok"}]})
+      end)
+
+      push = start_supervised!({Helyx.Push, dir: dir, req_options: [plug: {Req.Test, name}]})
+      Req.Test.allow(name, self(), push)
+      :ok = Helyx.Push.register(push, "phone", "ExponentPushToken[abc]")
+      {:ok, push: push}
+    end
+
+    test "an open ask pushes Needs you with the question and the deep link", %{push: push} do
+      call =
+        Map.merge(@input, %{
+          tool: "question",
+          arguments: %{"questions" => [%{"question" => "Ship it?"}]}
+        })
+
+      assert Notify.notify(:ask, call, "the user is asked: Ship it?", push: push) == :pushed
+
+      assert_receive {:pushed, [message]}
+
+      assert %{
+               "title" => "Needs you",
+               "body" => "Ship it?",
+               "categoryId" => "ask",
+               "data" => %{"kind" => "ask", "session_id" => "s1", "url" => "helyx://thread/s1"}
+             } = message
+    end
+
+    test "a turn end pushes the folder and the stop reason, next to the webhook", %{push: push} do
+      settle = Map.put(@input, :stop_reason, :done)
+
+      assert {:ok, _pid} =
+               Notify.notify(:turn_end, settle, "the turn ended: done", env(push: push))
+
+      assert_receive {:posted, "POST", _headers, %{"event" => "turn_end"}}
+      assert_receive {:pushed, [message]}
+
+      assert %{"title" => "r · done", "body" => "The turn ended: done.", "categoryId" => "turn"} =
+               message
+
+      assert message["data"]["kind"] == "turn_end"
+    end
+
+    test "a tool error and a filtered event push nothing", %{push: push} do
+      assert Notify.notify(:tool_error, @input, "bash failed", push: push) == :skip
+      assert Notify.notify(:ask, @input, "asked", push: push, events: [:turn_end]) == :skip
+      refute_receive {:pushed, _}, 50
+    end
+  end
+
+  test "a push server that is not running is a warning" do
+    log =
+      capture_log(fn ->
+        assert Notify.notify(:ask, @input, "asked", push: :no_such_push_server) == :pushed
+      end)
+
+    assert log =~ "the push server :no_such_push_server is not available"
   end
 end

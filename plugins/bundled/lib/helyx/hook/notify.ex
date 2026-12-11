@@ -2,7 +2,8 @@ defmodule Helyx.Hook.Notify do
   @max_text_bytes 1_024
   @timeout_ms 5_000
   @events [:turn_end, :tool_error, :ask]
-  @keys [:url, :headers, :events, :req_options]
+  @keys [:url, :push, :headers, :events, :req_options]
+  @push_events [:ask, :turn_end]
 
   @moduledoc """
   A webhook of the events that a user waits for: a hook plugin that posts a
@@ -15,8 +16,16 @@ defmodule Helyx.Hook.Notify do
   The config is the env key `:notify_hook` of `helyx_plugins`: `:url`, an
   `http` or `https` URL; `:headers`, a list of `{name, value}` strings;
   `:events`, the events to post, of `#{inspect(@events)}` (default all); and
-  `:req_options`, more `Req` options (a test seam). With no config nothing
-  goes; a config of another shape logs a warning and nothing goes.
+  `:req_options`, more `Req` options (a test seam); and `:push`, the pid or
+  name of a `Helyx.Push` server. A config needs `:url`, `:push`, or both.
+  With no config nothing goes; a config of another shape logs a warning and
+  nothing goes.
+
+  With `:push`, an ask and a turn end also go as a push alert to the paired
+  phones: an ask has the title "Needs you" and the question as its body; a
+  turn end has the folder of the session and the stop reason as its title.
+  The alert links to `helyx://thread/<session_id>`. A push server that is not
+  running logs a warning.
 
   The body is `%{"event", "session_id", "turn_id", "tool", "text"}`, with
   `text` cut at #{@max_text_bytes} bytes. The post runs in a Task of its own
@@ -61,11 +70,11 @@ defmodule Helyx.Hook.Notify do
   defp question(_arguments), do: "the user is asked a question"
 
   @doc false
-  @spec notify(atom(), map(), String.t(), term()) :: {:ok, pid()} | :skip
+  @spec notify(atom(), map(), String.t(), term()) :: {:ok, pid()} | :pushed | :skip
   def notify(event, input, text, env) do
     case config(env) do
       {:ok, config} ->
-        if event in config.events, do: {:ok, post(config, body(event, input, text))}, else: :skip
+        if event in config.events, do: send_all(config, event, input, text), else: :skip
 
       :none ->
         :skip
@@ -75,6 +84,58 @@ defmodule Helyx.Hook.Notify do
         :skip
     end
   end
+
+  defp send_all(config, event, input, text) do
+    pushed = push(config[:push], event, input)
+
+    cond do
+      config[:url] -> {:ok, post(config, body(event, input, text))}
+      pushed -> :pushed
+      true -> :skip
+    end
+  end
+
+  defp push(server, event, input) when server != nil and event in @push_events do
+    Helyx.Push.notify(server, alert(event, input))
+    true
+  catch
+    :exit, reason ->
+      Logger.warning(
+        "the push server #{inspect(server)} is not available: #{inspect(reason, limit: 5)}"
+      )
+
+      true
+  end
+
+  defp push(_server, _event, _input), do: false
+
+  defp alert(:ask, input) do
+    %{
+      title: "Needs you",
+      body: ask_body(input[:arguments]),
+      session_id: input.session_id,
+      kind: :ask,
+      data: %{turn_id: input[:turn_id]}
+    }
+  end
+
+  defp alert(:turn_end, input) do
+    label = if is_binary(input[:cwd]), do: Path.basename(input.cwd), else: "Helyx"
+
+    %{
+      title: "#{label} · #{input[:stop_reason]}",
+      body: turn_body(input[:stop_reason]),
+      session_id: input.session_id,
+      kind: :turn_end,
+      data: %{turn_id: input[:turn_id]}
+    }
+  end
+
+  defp ask_body(%{"questions" => [%{"question" => text} | _]}) when is_binary(text), do: text
+  defp ask_body(_arguments), do: "A question waits for your answer."
+
+  defp turn_body(:error), do: "The turn stopped with an error."
+  defp turn_body(reason), do: "The turn ended: #{reason}."
 
   defp body(event, input, text) do
     %{
@@ -125,8 +186,11 @@ defmodule Helyx.Hook.Notify do
 
   defp check(config) do
     cond do
-      not url?(config[:url]) ->
+      not target?(config[:url], config[:push]) ->
         {:error, :url}
+
+      not push?(config[:push]) ->
+        {:error, :push}
 
       not (is_list(config.headers) and Enum.all?(config.headers, &header?/1)) ->
         {:error, :headers}
@@ -139,6 +203,10 @@ defmodule Helyx.Hook.Notify do
     end
   end
 
+  # A webhook URL, a push server, or both.
+  defp target?(nil, push), do: push != nil
+  defp target?(url, _push), do: url?(url)
+
   defp url?(url) when is_binary(url) do
     match?(
       %URI{scheme: scheme, host: host} when scheme in ["http", "https"] and host not in [nil, ""],
@@ -147,6 +215,9 @@ defmodule Helyx.Hook.Notify do
   end
 
   defp url?(_url), do: false
+
+  defp push?(server),
+    do: server == nil or is_pid(server) or is_atom(server) or match?({:via, _, _}, server)
 
   defp header?({name, value}), do: is_binary(name) and is_binary(value)
   defp header?(_header), do: false
