@@ -9,6 +9,7 @@ defmodule CodingAgent.CLI do
   helyx serve [--host ip] [--port n] [--public host:port] [--model provider/model]
   helyx pair (--runner name | --client name)
   helyx --app code [directory] | helyx code [directory]
+  helyx new name [--dir path] [--platforms list] [--plugins list]
   helyx --version | --help
   """
 
@@ -31,7 +32,9 @@ defmodule CodingAgent.CLI do
   (`--print`) runs one prompt over the wire with no TUI, and `serve` runs the
   headless server. `--app code` (or `code`) opens Helyx Code, the desktop
   app, on the server of the data folder, which it starts when none runs
-  (`CodingAgent.AppLauncher`). The design is in `docs/features/local-release.md`, and
+  (`CodingAgent.AppLauncher`). `new` creates a product repo in `--dir`,
+  default `./name`, with `Helyx.Product.Scaffold` (ADR 0015, §2); a folder
+  named `new` is `./new`. The design is in `docs/features/local-release.md`, and
   the rest in `docs/features/session-list.md`, `docs/features/print-mode.md`,
   `docs/features/serve.md`, `docs/features/remote-hands.md`, and
   `docs/features/tui-attach.md`.
@@ -42,6 +45,7 @@ defmodule CodingAgent.CLI do
   alias CodingAgent.Lease
   alias CodingAgent.Print
   alias Helyx.Client.Wire.Connection
+  alias Helyx.Product.Scaffold
   alias Helyx.Tool.Bash
   alias Helyx.TUI.SessionList
 
@@ -66,6 +70,13 @@ defmodule CodingAgent.CLI do
       {:string, "--client name",
        "with pair, the name of a client app, 1 to 64 bytes of a-z, 0-9, and _"},
     app: {:string, "--app name", "open a desktop app on the server; code is Helyx Code"},
+    dir: {:string, "--dir path", "with new, the folder of the product repo, default ./name"},
+    platforms:
+      {:string, "--platforms list",
+       "with new, of server, desktop, and mobile, comma-separated; default all"},
+    plugins:
+      {:string, "--plugins list",
+       "with new, bundled plugins by short name, comma-separated, as memory,skills"},
     version: {:boolean, "--version", "print the version"},
     help: {:boolean, "--help", "print this help (-h)"}
   ]
@@ -107,7 +118,10 @@ defmodule CodingAgent.CLI do
     port: :serve,
     public: :serve,
     runner: :pair,
-    client: :pair
+    client: :pair,
+    dir: :new_product,
+    platforms: :new_product,
+    plugins: :new_product
   ]
 
   @doc """
@@ -189,7 +203,7 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  defp split_command([command | rest]) when command in ["serve", "pair", "code"],
+  defp split_command([command | rest]) when command in ["serve", "pair", "code", "new"],
     do: {command, rest}
 
   defp split_command(argv), do: {nil, argv}
@@ -198,11 +212,23 @@ defmodule CodingAgent.CLI do
     cond do
       opts[:help] -> IO.write(@help)
       opts[:version] -> IO.puts("helyx " <> version(release_version))
-      command == "serve" -> serve(opts, args, server_log)
-      command == "pair" -> Pair.run(opts, args, sessions_dir())
-      command == "code" or opts[:app] -> app(opts[:app] || "code", opts, args, launcher)
-      true -> start_agent(opts, args, launcher, halt)
+      true -> run_command(command, opts, args, launcher, server_log, halt)
     end
+  end
+
+  defp run_command("serve", opts, args, _launcher, server_log, _halt),
+    do: serve(opts, args, server_log)
+
+  defp run_command("pair", opts, args, _launcher, _server_log, _halt),
+    do: Pair.run(opts, args, sessions_dir())
+
+  defp run_command("new", opts, args, _launcher, _server_log, _halt),
+    do: new_product(opts, args)
+
+  defp run_command(command, opts, args, launcher, _server_log, halt) do
+    if command == "code" or opts[:app],
+      do: app(opts[:app] || "code", opts, args, launcher),
+      else: start_agent(opts, args, launcher, halt)
   end
 
   defp version(nil), do: "#{Application.spec(:coding_agent, :vsn)} (source)"
@@ -273,6 +299,36 @@ defmodule CodingAgent.CLI do
     end
   end
 
+  defp new_product(opts, [name]) do
+    platforms = if text = opts[:platforms], do: [platforms: names(text)], else: []
+    scaffold = [name: name, plugins: names(opts[:plugins] || "")] ++ platforms
+    target = Path.expand(opts[:dir] || name)
+
+    with :ok <- new_switches(opts),
+         {:ok, _files} <- Scaffold.generate(target, scaffold) do
+      IO.puts("""
+      Created the product #{name} in #{target}.
+
+          cd #{target}
+          mix deps.get
+          mix test\
+      """)
+    end
+  end
+
+  defp new_product(_opts, args),
+    do: {:error, "new takes one product name, got: #{inspect(args)}"}
+
+  defp new_switches(opts) do
+    case Enum.find(Keyword.keys(opts), &(&1 not in [:dir, :platforms, :plugins])) do
+      nil -> :ok
+      name -> {:error, "#{switch(name)} does not combine with new"}
+    end
+  end
+
+  defp names(text),
+    do: for(name <- String.split(text, ","), name = String.trim(name), name != "", do: name)
+
   defp app(name, opts, args, launcher) do
     with :ok <- app_switches(opts),
          {:ok, cwd} <- cwd(args) do
@@ -312,6 +368,7 @@ defmodule CodingAgent.CLI do
   defp switch(:directory), do: "a directory argument"
   defp switch(:serve), do: "serve"
   defp switch(:pair), do: "pair"
+  defp switch(:new_product), do: "new"
   defp switch(name), do: "--#{name}"
 
   defp run_opts(opts, args) do

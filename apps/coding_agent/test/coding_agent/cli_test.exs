@@ -353,4 +353,82 @@ defmodule CodingAgent.CLITest do
       assert Process.whereis(Helyx.Core) == nil
     end
   end
+
+  describe "new" do
+    test "creates a product repo in --dir with the picked platforms and plugins",
+         %{tmp_dir: dir} do
+      target = Path.join(dir, "crm")
+
+      out =
+        capture_io(fn ->
+          assert CLI.main(
+                   ~w(new crm --dir #{target} --platforms server,mobile --plugins memory,skills)
+                 ) == 0
+        end)
+
+      assert out =~ "Created the product crm in #{target}."
+      assert out =~ "mix deps.get"
+      assert File.regular?(Path.join(target, "lib/crm.ex"))
+      assert File.regular?(Path.join(target, "ui/mobile/product.ts"))
+      refute File.exists?(Path.join(target, "ui/desktop"))
+
+      assert {:ok, manifest} = Helyx.ProductAgent.read_manifest(target)
+      assert manifest.platforms == ["server", "mobile"]
+      assert manifest.plugins == ["memory", "skills"]
+      assert File.read!(Path.join(target, "mix.exs")) =~ ~s({:helyx, "~> 0.1"})
+      assert Process.whereis(Helyx.Core) == nil
+    end
+
+    test "defaults to ./name, every platform, and no plugin", %{tmp_dir: dir} do
+      File.cd!(dir, fn ->
+        capture_io(fn -> assert CLI.main(["new", "notes", "--plugins", " memory , "]) == 0 end)
+      end)
+
+      target = Path.join(dir, "notes")
+      assert {:ok, manifest} = Helyx.ProductAgent.read_manifest(target)
+      assert manifest.platforms == ["server", "desktop", "mobile"]
+      assert manifest.plugins == ["memory"]
+      assert File.regular?(Path.join(target, "ui/desktop/product.ts"))
+    end
+
+    test "bad input prints one line, returns 1, and writes nothing", %{tmp_dir: dir} do
+      target = Path.join(dir, "out")
+
+      assert error_line(["new"]) =~ "new takes one product name, got: []"
+      assert error_line(["new", "a", "b"]) =~ ~s(new takes one product name, got: ["a", "b"])
+      assert error_line(["new", "Bad-Name", "--dir", target]) =~ "not a valid app name"
+      assert error_line(["new", "helyx", "--dir", target]) =~ "taken by Helyx"
+
+      assert error_line(["new", "crm", "--dir", target, "--platforms", "ios"]) =~
+               ~s(unknown platform "ios")
+
+      assert error_line(["new", "crm", "--dir", target, "--platforms", ","]) =~
+               "pick at least one platform"
+
+      assert error_line(["new", "crm", "--dir", target, "--plugins", "bogus"]) =~
+               ~s(unknown plugin "bogus")
+
+      assert error_line(["new", "crm", "--dir", target, "--model", "fake/echo"]) =~
+               "--model does not combine with new"
+
+      refute File.exists?(target)
+
+      File.mkdir_p!(target)
+      File.write!(Path.join(target, "keep"), "")
+      assert error_line(["new", "crm", "--dir", target]) =~ "is not empty"
+      assert File.ls!(target) == ["keep"]
+    end
+
+    test "its switches need new, and the help lists them" do
+      assert error_line(["--dir", "x"]) =~ "--dir needs new"
+      assert error_line(["--platforms", "server"]) =~ "--platforms needs new"
+      assert error_line(["--plugins", "memory"]) =~ "--plugins needs new"
+
+      help = capture_io(fn -> assert CLI.main(["new", "--help"]) == 0 end)
+      assert help =~ "helyx new name [--dir path] [--platforms list] [--plugins list]"
+
+      for switch <- ~w(--dir --platforms --plugins),
+          do: assert(help =~ ~r/^  #{switch} /m, switch)
+    end
+  end
 end

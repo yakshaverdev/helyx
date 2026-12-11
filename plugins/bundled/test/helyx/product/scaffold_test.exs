@@ -1,0 +1,219 @@
+defmodule Helyx.Product.ScaffoldTest do
+  use ExUnit.Case, async: true
+
+  alias Helyx.Product.Scaffold
+
+  @moduletag :tmp_dir
+
+  @common [
+    ".formatter.exs",
+    ".gitignore",
+    ".helyx/product.json",
+    "README.md",
+    "config/config.exs",
+    "mix.exs",
+    "test/test_helper.exs"
+  ]
+
+  defp app_files(name),
+    do: [
+      "lib/#{name}.ex",
+      "lib/#{name}/application.ex",
+      "lib/#{name}/plugin.ex",
+      "test/#{name}_test.exs"
+    ]
+
+  defp listed(root) do
+    Path.wildcard(Path.join(root, "**/*"), match_dot: true)
+    |> Enum.filter(&File.regular?/1)
+    |> Enum.map(&Path.relative_to(&1, root))
+    |> Enum.sort()
+  end
+
+  describe "bad input" do
+    test "refuses a bad name before it writes a file", %{tmp_dir: dir} do
+      target = Path.join(dir, "out")
+
+      for name <- ["", "1abc", "Abc", "a-b", "a b", String.duplicate("a", 64), "_a", "café"] do
+        assert {:error, text} = Scaffold.generate(target, name: name)
+        assert text =~ "not a valid app name", name
+      end
+
+      for name <- ["helyx", "helyx_plugins", "elixir", "kernel", "test"],
+          do: assert({:error, "the name " <> _} = Scaffold.generate(target, name: name))
+
+      assert {:error, "a product needs a name"} = Scaffold.generate(target, [])
+      assert {:error, "the name must be a string" <> _} = Scaffold.generate(target, name: :crm)
+      assert {:ok, _} = Scaffold.name(String.duplicate("a", 63))
+      refute File.exists?(target)
+    end
+
+    test "refuses unknown platforms and plugins, and a bad Helyx dependency", %{tmp_dir: dir} do
+      target = Path.join(dir, "out")
+
+      assert {:error,
+              "unknown platform \"ios\"; the platforms are \"server\", \"desktop\", \"mobile\""} =
+               Scaffold.generate(target, name: "crm", platforms: ["server", "ios"])
+
+      assert {:error, "pick at least one platform" <> _} =
+               Scaffold.generate(target, name: "crm", platforms: [])
+
+      assert {:error, "unknown plugin \"bogus\"; the plugins are " <> names} =
+               Scaffold.generate(target, name: "crm", plugins: ["memory", "bogus"])
+
+      assert names =~ ~s("memory")
+
+      assert {:error, "the Helyx path must be absolute" <> _} =
+               Scaffold.generate(target, name: "crm", helyx_dep: {:path, "rel/helyx"})
+
+      assert {:error, "not a version requirement" <> _} =
+               Scaffold.generate(target, name: "crm", helyx_dep: {:hex, "soon"})
+
+      assert {:error, "bad Helyx dependency" <> _} =
+               Scaffold.generate(target, name: "crm", helyx_dep: :git)
+
+      refute File.exists?(target)
+    end
+
+    test "refuses a folder that is not empty, and a file", %{tmp_dir: dir} do
+      File.write!(Path.join(dir, "keep.txt"), "mine")
+      assert {:error, text} = Scaffold.generate(dir, name: "crm")
+      assert text =~ "is not empty"
+      assert File.ls!(dir) == ["keep.txt"]
+
+      file = Path.join(dir, "keep.txt")
+      assert {:error, text} = Scaffold.generate(file, name: "crm")
+      assert text =~ "is a file"
+    end
+  end
+
+  describe "the generated repo" do
+    test "has every file for all platforms, and accepts an empty folder", %{tmp_dir: dir} do
+      assert {:ok, files} = Scaffold.generate(dir, name: "crm")
+
+      expected =
+        Enum.sort(
+          @common ++ app_files("crm") ++ ["ui/desktop/product.ts", "ui/mobile/product.ts"]
+        )
+
+      assert files == expected
+      assert listed(dir) == expected
+    end
+
+    test "writes the client contribution of each picked platform only", %{tmp_dir: dir} do
+      for {platforms, ui} <- [
+            {["server"], []},
+            {["desktop"], ["ui/desktop/product.ts"]},
+            {["mobile", "server"], ["ui/mobile/product.ts"]},
+            {["mobile", "desktop", "mobile"], ["ui/desktop/product.ts", "ui/mobile/product.ts"]}
+          ] do
+        target = Path.join(dir, Enum.join(platforms, "_"))
+        assert {:ok, files} = Scaffold.generate(target, name: "notes", platforms: platforms)
+        assert files == Enum.sort(@common ++ app_files("notes") ++ ui)
+      end
+    end
+
+    test "writes the manifest that the product agent reads", %{tmp_dir: dir} do
+      assert {:ok, _} =
+               Scaffold.generate(dir,
+                 name: "crm",
+                 platforms: ["mobile", "server"],
+                 plugins: ["push", "memory", "push"]
+               )
+
+      assert {:ok, manifest} = Helyx.ProductAgent.read_manifest(dir)
+      assert manifest.name == "crm"
+      assert manifest.platforms == ["server", "mobile"]
+      assert manifest.plugins == ["push", "memory"]
+      assert manifest.helyx_version == to_string(Application.spec(:helyx, :vsn))
+      assert Helyx.ProductAgent.find_root(Path.join(dir, "lib")) == dir
+
+      system =
+        Helyx.ModelContext.ProductAgent.build(%Helyx.Context{},
+          cwd: dir,
+          home: dir,
+          model: %Helyx.ModelRef{provider: "fake", model: "m"},
+          session_id: "s1"
+        ).system
+
+      assert system =~ "Product: crm\n"
+      assert system =~ "Plugins: push, memory\n"
+    end
+
+    test "depends on the bare layer as versioned or path dependencies, never source",
+         %{tmp_dir: dir} do
+      hex = Path.join(dir, "hex")
+      assert {:ok, files} = Scaffold.generate(hex, name: "crm")
+      mix = File.read!(Path.join(hex, "mix.exs"))
+      assert mix =~ ~s({:helyx, "~> 0.1"})
+      assert mix =~ ~s({:helyx_plugins, "~> 0.1"})
+      refute Enum.any?(files, &String.starts_with?(&1, ["lib/helyx", "deps/", "plugins/"]))
+
+      path = Path.join(dir, "path")
+      assert {:ok, _} = Scaffold.generate(path, name: "crm", helyx_dep: {:path, "/src/helyx"})
+      mix = File.read!(Path.join(path, "mix.exs"))
+      assert mix =~ ~s({:helyx, path: "/src/helyx"})
+      assert mix =~ ~s({:helyx_plugins, path: "/src/helyx/plugins/bundled"})
+    end
+
+    test "every Elixir file parses and is formatted", %{tmp_dir: dir} do
+      assert {:ok, files} = Scaffold.generate(dir, name: "crm", plugins: ["skills", "memory"])
+
+      for file <- files, Path.extname(file) in [".ex", ".exs"] do
+        code = File.read!(Path.join(dir, file))
+        assert {:ok, _} = Code.string_to_quoted(code, file: file), file
+        assert code == IO.iodata_to_binary([Code.format_string!(code), "\n"]), file
+      end
+    end
+
+    test "the client contributions are typed against the shell registries", %{tmp_dir: dir} do
+      assert {:ok, _} = Scaffold.generate(dir, name: "crm")
+      desktop = File.read!(Path.join(dir, "ui/desktop/product.ts"))
+      mobile = File.read!(Path.join(dir, "ui/mobile/product.ts"))
+
+      assert desktop =~ ~s(from "../../shell/regions")
+      assert desktop =~ "export const product: Product = {"
+      assert desktop =~ "stageView: [overview]"
+      assert desktop =~ "commands: [askAgent]"
+      assert desktop =~ ~s(id: "crm.overview")
+
+      assert mobile =~ ~s(from "../../shell/contributions")
+      assert mobile =~ "export const product: Product = {"
+      assert mobile =~ ~s(word: "Crm")
+      assert mobile =~ "tabular-nums"
+    end
+
+    # Compiles the generated code into this VM and boots its application: the
+    # same check as `mix test` in the product, with no dependency fetch.
+    test "the product compiles and boots the bare Core and the product supervisor",
+         %{tmp_dir: dir} do
+      name = "scaffold_smoke_#{System.unique_integer([:positive])}"
+      mod = Module.concat([Macro.camelize(name)])
+      assert {:ok, _} = Scaffold.generate(dir, name: name, plugins: ["skills"])
+
+      # The order of a Mix build: the root module before the application that calls it.
+      for file <- ["#{name}/plugin.ex", "#{name}.ex", "#{name}/application.ex"],
+          do: Code.compile_file(Path.join([dir, "lib", file]))
+
+      app = String.to_atom(name)
+      Application.put_env(app, :providers, [Helyx.Provider.Fake])
+      on_exit(fn -> Application.delete_env(app, :providers) end)
+
+      assert mod.root() == dir
+      assert mod.mode().model_context_opts == [product_root: dir]
+      assert Helyx.Tool.Skill in mod.plugins()
+
+      assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])
+      assert is_pid(Process.whereis(Module.concat(mod, Core)))
+      assert is_pid(Process.whereis(Module.concat(mod, ProductSupervisor)))
+
+      plugin = Module.concat(mod, Plugin)
+      assert {:ok, "Hello, Ada, from Scaffold Smoke " <> _} = plugin.run(%{"name" => "Ada"}, dir)
+
+      # The product supervisor is temporary: its stop leaves the bare Core up.
+      :ok = Supervisor.terminate_child(sup, Module.concat(mod, ProductSupervisor))
+      assert is_pid(Process.whereis(Module.concat(mod, Core)))
+      Supervisor.stop(sup)
+    end
+  end
+end
