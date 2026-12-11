@@ -1,0 +1,392 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-11T14:13:17Z",
+  "title": "Design System: Helyx",
+  "extensions": {
+    "colorMeta": {
+      "you": {
+        "role": "primary",
+        "displayName": "Marigold",
+        "canonical": "oklch(0.8 0.155 72)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
+      },
+      "you-dark": {
+        "role": "primary",
+        "displayName": "Marigold (dark)",
+        "canonical": "oklch(0.8 0.155 72)"
+      },
+      "you-ink": {
+        "role": "primary",
+        "displayName": "Marigold Ink",
+        "canonical": "oklch(0.5 0.118 58)"
+      },
+      "you-ink-dark": {
+        "role": "primary",
+        "displayName": "Marigold Ink (dark)",
+        "canonical": "oklch(0.83 0.14 78)"
+      },
+      "you-line": {
+        "role": "primary",
+        "displayName": "Marigold Edge",
+        "canonical": "oklch(0.66 0.15 62)"
+      },
+      "you-line-dark": {
+        "role": "primary",
+        "displayName": "Marigold Edge (dark)",
+        "canonical": "oklch(0.6 0.12 72)"
+      },
+      "agent": {
+        "role": "primary",
+        "displayName": "Ultramarine",
+        "canonical": "oklch(0.44 0.21 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
+      },
+      "agent-dark": {
+        "role": "primary",
+        "displayName": "Ultramarine (dark)",
+        "canonical": "oklch(0.76 0.11 270)"
+      },
+      "agent-line": {
+        "role": "primary",
+        "displayName": "Ultramarine Edge",
+        "canonical": "oklch(0.62 0.15 270)"
+      },
+      "agent-line-dark": {
+        "role": "primary",
+        "displayName": "Ultramarine Edge (dark)",
+        "canonical": "oklch(0.55 0.15 270)"
+      },
+      "stage": {
+        "role": "neutral",
+        "displayName": "Sheet",
+        "canonical": "oklch(0.992 0.001 85)"
+      },
+      "stage-dark": {
+        "role": "neutral",
+        "displayName": "Sheet (dark)",
+        "canonical": "oklch(0.208 0.002 85)"
+      },
+      "shell": {
+        "role": "neutral",
+        "displayName": "Frame",
+        "canonical": "oklch(0.966 0.002 85)"
+      },
+      "shell-dark": {
+        "role": "neutral",
+        "displayName": "Frame (dark)",
+        "canonical": "oklch(0.174 0.002 85)"
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "oklch(0.21 0.003 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "ink-dark": {
+        "role": "neutral",
+        "displayName": "Ink (dark)",
+        "canonical": "oklch(0.94 0.002 85)"
+      },
+      "ink-2": {
+        "role": "neutral",
+        "displayName": "Ink Two",
+        "canonical": "oklch(0.4 0.003 85)"
+      },
+      "ink-2-dark": {
+        "role": "neutral",
+        "displayName": "Ink Two (dark)",
+        "canonical": "oklch(0.79 0.003 85)"
+      },
+      "ink-3": {
+        "role": "neutral",
+        "displayName": "Ink Three",
+        "canonical": "oklch(0.5 0.003 85)"
+      },
+      "ink-3-dark": {
+        "role": "neutral",
+        "displayName": "Ink Three (dark)",
+        "canonical": "oklch(0.69 0.003 85)"
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Float Line",
+        "canonical": "oklch(0.87 0.002 85)"
+      },
+      "line-dark": {
+        "role": "neutral",
+        "displayName": "Float Line (dark)",
+        "canonical": "oklch(0.36 0.003 85)"
+      }
+    },
+    "typographyMeta": {
+      "heading": {
+        "displayName": "Heading",
+        "purpose": "The title of a Stage view and of a settings page."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Transcript prose and the composer."
+      },
+      "ui": {
+        "displayName": "UI",
+        "purpose": "Rows, menus, settings."
+      },
+      "meta": {
+        "displayName": "Meta",
+        "purpose": "Times, counts, and each number that changes. Tabular figures."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Code blocks and inline code."
+      },
+      "diff": {
+        "displayName": "Diff",
+        "purpose": "Diff lines, paths, tool arguments, branch names."
+      }
+    },
+    "shadows": [
+      {
+        "name": "float",
+        "value": "0 1px 2px rgba(25,24,23,0.06), 0 10px 28px -8px rgba(25,24,23,0.18)",
+        "purpose": "Each floating surface, light theme."
+      },
+      {
+        "name": "float-dark",
+        "value": "0 1px 2px rgba(0,0,0,0.4), 0 12px 30px -8px rgba(0,0,0,0.65)",
+        "purpose": "Each floating surface, dark theme."
+      },
+      {
+        "name": "composer",
+        "value": "0 1px 2px rgba(0,0,0,0.05)",
+        "purpose": "The composer at rest on the stage."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease",
+        "value": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+        "purpose": "Each state transition."
+      },
+      {
+        "name": "fast",
+        "value": "120ms",
+        "purpose": "Hover and press."
+      },
+      {
+        "name": "base",
+        "value": "160ms",
+        "purpose": "Popover, menu, switch, toast."
+      },
+      {
+        "name": "slow",
+        "value": "180ms",
+        "purpose": "The Inspector pane."
+      },
+      {
+        "name": "ring",
+        "value": "0.9s linear infinite",
+        "purpose": "The ring of a turn in work. Still with reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "two-columns",
+        "value": "900px"
+      },
+      {
+        "name": "stage-card-gutter",
+        "value": "1210px (stage container)"
+      },
+      {
+        "name": "stage-card-rest",
+        "value": "780px (stage container)"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Thread row",
+      "kind": "nav",
+      "refersTo": "thread-row",
+      "description": "One line: mark, title, time. The dot means your move.",
+      "html": "<button class=\"ds-row\"><span class=\"ds-dot\"></span><span class=\"ds-t\">Fix auth race in pairing</span><span class=\"ds-m\">2m</span></button>",
+      "css": ".ds-row{display:grid;grid-template-columns:14px 1fr auto;align-items:center;gap:6px;width:240px;height:30px;padding:0 8px;border:0;border-radius:7px;background:none;color:#484746;font:400 13px/1.4 'Hanken Grotesk',system-ui,sans-serif;text-align:left;cursor:pointer}.ds-row:hover{background:#ecebea;color:#191817}.ds-row:focus-visible{outline:2px solid #191817;outline-offset:1px}.ds-dot{width:7px;height:7px;border-radius:50%;background:#faab35;box-shadow:0 0 0 1px #d27908}.ds-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ds-m{font-size:11.5px;color:#646361;font-variant-numeric:tabular-nums}"
+    },
+    {
+      "name": "Your-move button",
+      "kind": "button",
+      "refersTo": "button-your-move",
+      "description": "The primary answer of an ask. The only marigold fill in the window.",
+      "html": "<button class=\"ds-btn-you\">Approve</button>",
+      "css": ".ds-btn-you{height:30px;padding:0 12px;border:0;border-radius:8px;background:#faab35;color:#25170c;box-shadow:inset 0 0 0 1px #d27908;font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer;transition:transform 120ms cubic-bezier(.2,.8,.2,1)}.ds-btn-you:active{transform:scale(.98)}.ds-btn-you:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+    },
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-send",
+      "description": "Ink fill. One for each surface: Send, Commit.",
+      "html": "<button class=\"ds-btn-ink\">Commit</button>",
+      "css": ".ds-btn-ink{height:30px;padding:0 12px;border:0;border-radius:8px;background:#191817;color:#fcfcfb;font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer;transition:transform 120ms cubic-bezier(.2,.8,.2,1)}.ds-btn-ink:active{transform:scale(.98)}.ds-btn-ink:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+    },
+    {
+      "name": "Quiet button",
+      "kind": "button",
+      "refersTo": "button-quiet",
+      "description": "A second action on a floating surface.",
+      "html": "<button class=\"ds-btn-quiet\">Push</button>",
+      "css": ".ds-btn-quiet{height:30px;padding:0 12px;border:0;border-radius:8px;background:#f1f0ef;color:#191817;font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer}.ds-btn-quiet:hover{background:#e7e6e5}.ds-btn-quiet:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+    },
+    {
+      "name": "Chip",
+      "kind": "chip",
+      "refersTo": "chip",
+      "description": "Text with a chevron. No outline. Model and Effort.",
+      "html": "<button class=\"ds-chip\">Kestrel Large 4 <svg viewBox=\"0 0 16 16\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3.5 6 8 10.5 12.5 6\"/></svg></button>",
+      "css": ".ds-chip{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 7px;border:0;border-radius:7px;background:none;color:#191817;font:500 12.5px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer}.ds-chip svg{color:#646361}.ds-chip:hover{background:#f1f0ef}.ds-chip:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+    },
+    {
+      "name": "Field",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "Tonal fill, no border. Focus is a marigold edge: your move.",
+      "html": "<input class=\"ds-field\" placeholder=\"Paste the key\">",
+      "css": ".ds-field{height:32px;width:240px;padding:0 10px;border:0;border-radius:8px;background:#f4f4f2;color:#191817;font:400 13px/1 'Hanken Grotesk',system-ui,sans-serif;caret-color:#d27908;box-shadow:inset 0 0 0 1px transparent;transition:box-shadow 120ms}.ds-field::placeholder{color:#646361}.ds-field:focus{outline:none;box-shadow:inset 0 0 0 1px #d27908}"
+    },
+    {
+      "name": "Working signal",
+      "kind": "custom",
+      "refersTo": "button-stop",
+      "description": "The agent's move: a ring that turns, and a tabular timer.",
+      "html": "<span class=\"ds-work\"><span class=\"ds-ring\"></span>Working 18s</span>",
+      "css": ".ds-work{display:inline-flex;align-items:center;gap:6px;color:#2c3ac3;font:500 12px/1 'Hanken Grotesk',system-ui,sans-serif;font-variant-numeric:tabular-nums}.ds-ring{width:10px;height:10px;border-radius:50%;border:1.5px solid #647ee0;border-top-color:#2c3ac3;animation:ds-spin .9s linear infinite}@keyframes ds-spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ds-ring{animation:none;border-style:dotted;border-color:#2c3ac3}}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Board",
+    "overview": "A thread is a game with two players: the person and the agent. At each moment, one of them has the move. The interface is the board. A board takes no side, so the ground has no hue. Two inks show whose move it is. Marigold is your move. Ultramarine is the agent's move. All other things are ink on the ground.\n\nThe surface is an Operate surface. A person comes to it to give work, to answer, and to check results. The design uses known controls in known places, and it puts its character into four things only: the type, the palette, the density, and the whose-move signal. The reference theme is light. The dark theme has the same roles and the same care. The default follows the system.\n\nThe shell is one product-neutral frame with six named regions. A product fills a region with contributions. A region with no contribution draws nothing: no header, no empty box, no disabled control. Thus the bare shell is calm, and Helyx Code and a personal CRM are the same shell with different contributions.",
+    "keyCharacteristics": [
+      "A neutral ground with two signal inks. Marigold: your move. Ultramarine: the agent's move.",
+      "Tonal ground steps divide the docked regions. A border is only on a surface that floats.",
+      "One-line rows. A second line shows only a fact that differs from the default of its group.",
+      "One refined grotesque with tabular figures. One monospace for code, paths, and diffs only.",
+      "Motion shows a change of state in 120 to 180 ms. No motion decorates.",
+      "No third-party logo in the chrome. Providers and models are text."
+    ],
+    "rules": [
+      {
+        "name": "The Whose-Move Rule",
+        "body": "Marigold means that the move is yours. Ultramarine means that the move is the agent's. A hue never has a second meaning. If a thing is not a move, it is ink.",
+        "section": "colors"
+      },
+      {
+        "name": "The Neutral Ground Rule",
+        "body": "The ground has a chroma of 0.002 or less. It has no blue-grey tint, no teal, and no cream. The ground does not take a side.",
+        "section": "colors"
+      },
+      {
+        "name": "The Idle Rule",
+        "body": "An idle thread has no dot, no badge, and no color. Absence of a signal is the signal.",
+        "section": "colors"
+      },
+      {
+        "name": "The Elevated Permission Rule",
+        "body": "A permission mode at its default is quiet `ink-3` text. An elevated mode is `you-ink` text with a filled shield, because the risk is yours. It has no fill and no banner.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Rule",
+        "body": "Each number that can change or that is in a column uses tabular figures: times, counts, diff counts, percentages, money.",
+        "section": "typography"
+      },
+      {
+        "name": "The Mono Rule",
+        "body": "Monospace is for code, paths, branches, commands, and identifiers. It is never a style for labels.",
+        "section": "typography"
+      },
+      {
+        "name": "The Sentence Case Rule",
+        "body": "Labels are sentence case at their normal tracking. There are no uppercase tracked labels.",
+        "section": "typography"
+      },
+      {
+        "name": "The Zero Rule",
+        "body": "A region with no contribution draws nothing. Test each region with an empty registry.",
+        "section": "layout"
+      },
+      {
+        "name": "The Stage view contract",
+        "body": "A Stage view owns the center of the window. It gets the full stage: a heading row, then its content. It does not draw its own sidebar, titlebar, or composer. While a Stage view is open, the current thread docks to its right as a column in `shell`: a 40 px head with the title and the whose-move signal, the transcript, and the same composer with its context strip. The Stage view can contribute its selection to the context strip (`Contacts \u00b7 2 selected`), so the next prompt has that context. A record that the agent writes shows the ultramarine ring in its cell until the write ends. The proof is the Personal CRM view of the comp.",
+        "section": "layout"
+      },
+      {
+        "name": "The Floating Border Rule",
+        "body": "A border encloses a surface that floats: the composer, a popover, a menu, the ask card, the Inspector card, the palette. A docked region never has a border.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Rule Line",
+        "body": "A `rule` line divides rows of data inside one surface: settings rows, table rows of prose, the head and foot of a popover. It never encloses a thing.",
+        "section": "elevation"
+      },
+      {
+        "name": "The No Blur Rule",
+        "body": "No backdrop blur and no glass. A floating surface is opaque.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** use marigold only for your move and ultramarine only for the agent's move.",
+      "**Do** keep an idle thread free of marks and color.",
+      "**Do** divide docked regions by tone: `shell` around `stage`.",
+      "**Do** give a border and the float shadow to a surface that floats, and to no other thing.",
+      "**Do** keep a thread row to one line, and add a second line only for a facet that differs from the default of its group.",
+      "**Do** draw each contribution with the shell components, so each product looks like Helyx.",
+      "**Do** make a region with no contribution draw nothing.",
+      "**Do** use tabular figures for each number that changes or that is in a column.",
+      "**Do** pair each color signal with a shape or a word: dot and `Your move`, ring and `Working`.",
+      "**Do** check each new text pair for 4.5:1 in the two themes."
+    ],
+    "donts": [
+      "**Don't** tint the ground blue-grey, teal, or cream.",
+      "**Don't** put a third-party logo in the chrome. A provider is text.",
+      "**Don't** use a backdrop blur or a glass surface.",
+      "**Don't** put a border between docked regions or around a tonal block.",
+      "**Don't** make a row of outlined pills. A chip is text with a chevron.",
+      "**Don't** add a mode toggle, a welcome box, recent chips, a footer button, or a provider strip to the sidebar.",
+      "**Don't** add a status bar or labeled toggles to the titlebar.",
+      "**Don't** open the Inspector card and the pane together.",
+      "**Don't** put permissions in the model popover.",
+      "**Don't** add a `More` or `Advanced` page to Settings.",
+      "**Don't** use monospace or uppercase tracking as a style for labels.",
+      "**Don't** animate a thing that did not change state.",
+      "**Don't** copy the look of another product. The signal of Helyx is whose move it is."
+    ]
+  }
+}

@@ -47,8 +47,8 @@ _Avoid_: fork, vendor
 ## Runtime
 
 **Session**:
-One conversation with one agent, named by its session id. When it is persisted, `Helyx.Store` stores it in SQLite WAL (`helyx.db`). Each start of its process is a session instance.
-_Avoid_: conversation, chat, thread, agent
+One conversation with one agent, named by its session id. When it is persisted, `Helyx.Store` stores it in SQLite WAL (`helyx.db`). Each start of its process is a session instance. Core, the wire, and each plugin say session. A person sees a session as a thread.
+_Avoid_: conversation, chat, agent
 
 **Session instance**:
 One start of a session process. It owns the transcript, the queues, and the current turn. A resume keeps the session id and makes a new instance, and two Cores can hold one session id with two instances. An event and a snapshot carry the instance id.
@@ -122,6 +122,68 @@ _Avoid_: parked end
 The end that a resume makes for a background run whose start answer is in the transcript with no end: the session stopped while the run ran. It tells the model that the run may have run in full or in part. A resume holds its lost ends.
 _Avoid_: orphan end
 
+## Threads and shell
+
+**Thread**:
+What a person sees of one session in a client: its Hub record (title, project, marks) and its attention state. One thread names one session id. A client's interface and the Hub record say thread. Core says session. A session that `session_create` started is a thread with a parent (`parent.kind` `"thread"` in its record), and it is in the list.
+_Avoid_: conversation, chat, task, inbox item
+
+**Ask**:
+A question that a session puts to a person and waits for, such as an approval, a question with options, or a secret. A client answers it with the `answer` operation.
+_Avoid_: prompt, request, dialog
+
+**Attention state**:
+What a thread asks of the person now: `Needs you`, `Working`, or `Idle`. A client derives it from the session, and nothing stores it. It is `Needs you` while an ask is open, `Working` while a turn is open and no ask is open, and `Idle` in all other cases.
+_Avoid_: status, inbox state, unread
+
+**Mark**:
+A fact that a person puts on a thread and that the Hub record stores: `Pinned`, `Snoozed`, `Settled`, or `Archived`. A mark changes where the thread is in the list. It does not change the session.
+_Avoid_: status, state, flag, label
+
+**Project**:
+A named group of threads in Hub. It holds an id, an owner, a name, and an icon, and no other field. It has no untyped metadata. A product that needs more facts for a project keeps them in its own record.
+_Avoid_: workspace, folder, repo
+
+**Workspace**:
+What the coding product adds to a project on one server: the folder path, the Git facts, and the worktree policy. Hub does not know it.
+_Avoid_: project, repo, checkout
+
+**Subagent**:
+A session that a tool call of another session started. Its record has a parent link of the kind `"child"`. A client shows it inside its parent thread, never in the thread list.
+_Avoid_: child thread, sub-thread, worker
+
+**Shell**:
+The part of a native client that the bare layer ships: the thread list, the transcript, the composer, the asks, and the settings. It owns the six regions. With no contribution it is the bare shell.
+_Avoid_: chrome, frame, host app
+
+**Region**:
+A named place in the shell that a product can fill. There are six: Stage view, Thread facets, Context strip, Inspector, Settings, and Commands. A region with no contribution draws nothing.
+_Avoid_: slot, extension slot, panel, zone
+
+**Contribution**:
+What a product gives to one region. A contribution is data that the shell draws, such as a facet, a settings row, or a command. Only a Stage view and an Inspector detail can carry view code of the product. A contribution is not a plugin: it implements no interface of Core.
+_Avoid_: plugin, widget, extension, slot fill
+
+**Stage view**:
+A full view of a product that owns the center of the window, such as a table of contacts. A person opens it from the sidebar. While it is open, the current thread docks on its right.
+_Avoid_: page, screen, tab, product view
+
+**Thread facet**:
+A typed fact of a thread that a product declares, such as its branch. A thread row shows a facet only when its value differs from the default of the group of the row.
+_Avoid_: badge, tag, label, metadata
+
+**Context strip**:
+The row under the composer that shows what the next prompt runs with, such as the project, the Workspace facts, and the permission mode. A session that declares no permission mode shows none.
+_Avoid_: status bar, toolbar, footer
+
+**Inspector**:
+The right side of a thread. Its index is a floating card of at most 8 rows. A row opens its detail in a pane. The card and the pane are never open together.
+_Avoid_: drawer, side panel, right sidebar
+
+**Command**:
+An action that a person starts from the palette, a menu, or a key. A tool is not a command: a session runs a tool, and a person runs a command.
+_Avoid_: action, shortcut
+
 ## Providers
 
 **Provider**:
@@ -166,7 +228,7 @@ _Avoid_: cancel, stop
 
 **Resume id**:
 The id that a provider gives for its own conversation state. Helyx keeps it with the session, and in `Helyx.Store` (`helyx.db`) when persistence is enabled. It gives the id to a later provider process when the transcript shows that the process can continue that state. Otherwise the process starts fresh.
-_Avoid_: harness session, thread, external session
+_Avoid_: harness session, provider thread, external session
 
 **Resume label**:
 What Helyx keeps for the last resume id of a provider: the resume id, the number of assistant messages before the provider gave it, and the number at the last compaction of the provider under that id, if any. The label and the transcript decide if a later provider process gets the id.
