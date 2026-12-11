@@ -136,8 +136,12 @@ export interface RawProvider {
 
 export interface RawModelInfo {
   name?: string | null;
+  displayName?: string | null;
+  billing?: string | null;
   contextWindow?: number | null;
   efforts?: string[] | null;
+  effortLevels?: string[] | null;
+  defaultEffort?: string | null;
 }
 
 interface RawMessage {
@@ -239,18 +243,21 @@ function mapMessage(m: RawMessage): Message {
 function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> | undefined {
   if (!raw) return undefined;
   const entries: [string, RawModelInfo][] = Array.isArray(raw) ? raw.map((m) => [m.id, m]) : Object.entries(raw);
+  if (entries.length === 0) return undefined;
   const out: Record<string, ModelInfo> = {};
   for (const [id, info] of entries) {
+    const efforts = info.effortLevels?.length ? info.effortLevels : info.efforts?.length ? info.efforts : undefined;
     out[id] = {
-      name: info.name ?? undefined,
+      name: info.displayName ?? info.name ?? undefined,
       context_window: info.contextWindow ?? undefined,
-      efforts: info.efforts?.length ? info.efforts : undefined,
+      efforts,
     };
   }
   return out;
 }
 
 function mapProvider(p: RawProvider): Provider {
+  const firstInfo = Array.isArray(p.modelInfo) ? p.modelInfo[0] : undefined;
   return {
     id: p.id,
     name: p.name ?? undefined,
@@ -258,7 +265,7 @@ function mapProvider(p: RawProvider): Provider {
     available: p.available,
     models: p.models,
     model_info: mapModelInfo(p.modelInfo),
-    billing: p.billing ?? undefined,
+    billing: p.billing ?? firstInfo?.billing ?? undefined,
     limit: p.limit ?? undefined,
   };
 }
