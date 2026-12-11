@@ -1,0 +1,91 @@
+// The regions that a product fills on the phone. The shell is product
+// neutral: it knows a region and draws each contribution in it. A region with
+// no contribution draws nothing. With an empty registry (the bare shell, and
+// safe mode) the thread list shows `Working` and `Idle`, and a thread shows
+// no pill, no strip, and no footer facts.
+
+import { createContext, useContext, type ComponentType } from "react";
+import type { Grouping, Thread } from "../lib/attention";
+import type { AppState, Store } from "../lib/store";
+import type { TurnSummary } from "../lib/transcript";
+import type { BlockView, StartRequest } from "../lib/types";
+import type { MenuItem } from "./ui";
+
+/** What a contribution reads: the store, its state, and the open thread. */
+export interface ShellContext {
+  store: Store;
+  state: AppState;
+  thread: Thread | null;
+}
+
+/** A pill in the bar of a thread that opens a sheet of the product. */
+export interface InspectorContribution {
+  id: string;
+  /** The text of the pill, or null to draw no pill. */
+  pill: (ctx: ShellContext) => string | null;
+  /** The sheet. `focus` is the hint of a footer fact that opened it. */
+  Sheet: ComponentType<{ ctx: ShellContext; visible: boolean; onClose: () => void; focus: string | null }>;
+}
+
+/** One fact of a turn footer, after `Turn 1 · 42s`. */
+export interface TurnFact {
+  key: string;
+  text: string;
+  /** Opens the inspector `id` with a focus hint. */
+  opens?: { inspector: string; focus: string };
+  /** A menu of the fact, with one sentence for each row. */
+  menu?: { title: string; items: MenuItem[] };
+}
+
+/** The extra fields of the New thread sheet, as opaque values. */
+export interface StartContribution {
+  initial: (ctx: ShellContext, cwd: string) => { [key: string]: string };
+  Fields: ComponentType<{ ctx: ShellContext; cwd: string; values: { [key: string]: string }; onChange: (values: { [key: string]: string }) => void }>;
+  apply: (values: { [key: string]: string }, request: StartRequest) => StartRequest;
+}
+
+export interface Product {
+  id: string;
+  /** The word of the wordmark: `Helyx` `Code`. */
+  word: string;
+  /** Groups the open threads in place of `Working` and `Idle`. */
+  grouping?: Grouping;
+  /** The second line of a row, for a facet that differs from the default of its group. */
+  rowFacet?: (thread: Thread, state: AppState) => string | null;
+  /** Called when a thread opens, to ask for what the product shows. */
+  onOpenThread?: (ctx: ShellContext) => void;
+  inspector?: InspectorContribution[];
+  turnFacts?: (turn: TurnSummary, ctx: ShellContext) => TurnFact[];
+  /** The quiet row under the composer. */
+  ContextStrip?: ComponentType<{ ctx: ShellContext }>;
+  start?: StartContribution;
+  /** Views of UI blocks by their `type`, in place of their fallback text. */
+  blockViews?: { [type: string]: ComponentType<{ block: BlockView }> };
+  /** The last group of the Settings sheet. */
+  Settings?: ComponentType<{ ctx: ShellContext }>;
+}
+
+const ProductsContext = createContext<Product[]>([]);
+
+export const ProductsProvider = ProductsContext.Provider;
+
+export function useProducts(): Product[] {
+  return useContext(ProductsContext);
+}
+
+/** The first grouping of the registry, or null for the bare shell. */
+export function groupingOf(products: Product[]): Grouping | null {
+  return products.find((p) => p.grouping)?.grouping ?? null;
+}
+
+export function inspectorsOf(products: Product[]): InspectorContribution[] {
+  return products.flatMap((p) => p.inspector ?? []);
+}
+
+export function blockViewOf(products: Product[], type: string): ComponentType<{ block: BlockView }> | null {
+  for (const p of products) {
+    const view = p.blockViews?.[type];
+    if (view) return view;
+  }
+  return null;
+}

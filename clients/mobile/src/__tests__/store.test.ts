@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MOCK_LINK, MockServer } from "../lib/mock";
+import type { KeyValue } from "../lib/ota";
+import { Store, UNDO_MS } from "../lib/store";
+
+const NOW_MS = 1_800_000_000_000;
+
+function memory(seed: { [k: string]: string } = {}): KeyValue & { data: Map<string, string> } {
+  const data = new Map(Object.entries(seed));
+  return { data, get: async (k) => data.get(k) ?? null, set: async (k, v) => void data.set(k, v) };
+}
+
+async function setup(seed?: { [k: string]: string }) {
+  const bridge = new MockServer({ now: () => Math.floor(Date.now() / 1000), pace: 1 });
+  const storage = memory(seed);
+  const store = new Store({ bridge, storage });
+  await store.boot();
+  return { bridge, storage, store };
+}
+
+const settle = (ms = 200) => vi.advanceTimersByTimeAsync(ms);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW_MS);
+});
+afterEach(() => vi.useRealTimers());
+
+describe("connect", () => {
+  it("shows the gate with no saved server", async () => {
+    const { store } = await setup();
+    expect(store.getState().phase).toBe("unpaired");
+  });
+
+  it("pairs with a link, saves the server, and receives the threads", async () => {
+    const { store, storage } = await setup();
+    const paired = store.pair(`helyx://pair?link=${encodeURIComponent(MOCK_LINK)}`);
+    await settle();
+    expect(await paired).toBe(true);
+    const state = store.getState();
+    expect(state.phase).toBe("ready");
+    expect(state.server).toMatchObject({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20" }, { host: "100.101.7.3" }] });
+    expect(JSON.parse(storage.data.get("helyx.server")!).name).toBe("studio");
+    expect(store.threads().length).toBeGreaterThan(3);
+  });
+
+  it("refuses a bad link before any native call", async () => {
+    const { store, bridge } = await setup();
+    const spy = vi.spyOn(bridge, "connectPair");
+    expect(await store.pair("helyx-pair:1:nope")).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    expect(store.getState().connectError).toMatch(/damaged/);
+  });
+
+  it("connects again to the saved server at boot", async () => {
+    const server = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20", port: 7878 }], pairedAt: 1 });
+    const { store } = await setup({ "helyx.server": server });
+    await settle();
+    expect(store.getState().phase).toBe("ready");
+    expect(store.getState().snapshot.recordsFeed).toBe(true);
+  });
+
+  it("tells the bridge when the app comes to the foreground", async () => {
+    const server = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "h", port: 1 }], pairedAt: 1 });
+    const { store, bridge } = await setup({ "helyx.server": server });
+    const spy = vi.spyOn(bridge, "becameActive");
+    store.appStateChanged("background");
+    store.appStateChanged("active");
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+async function connected() {
+  const ctx = await setup();
+  const paired = ctx.store.pair(MOCK_LINK);
+  await settle();
+  await paired;
+  return ctx;
+}
+
+describe("send", () => {
+  it("clears the draft, keeps the send pending, and drops it at its outcome", async () => {
+    const { store } = await connected();
+    await store.openThread("s-docs");
+    await settle();
+    store.setDraft("s-docs", "Add a table of gestures");
+    const send = await store.send("s-docs", "Add a table of gestures", false);
+    expect(send).not.toBeNull();
+    expect(store.getState().drafts["s-docs"]).toBe("");
+    expect(store.getState().pending).toHaveLength(1);
+    await settle();
+    expect(store.getState().pending).toHaveLength(0);
+    expect(store.getState().snapshot.session?.running).toBe(true);
+  });
+
+  it("restores the draft when the server refuses the send", async () => {
+    const { store } = await connected();
+    await store.openThread("s-docs");
+    await settle();
+    store.setDraft("s-docs", "");
+    await store.send("s-docs", "please /fail", false);
+    await settle();
+    expect(store.getState().drafts["s-docs"]).toBe("please /fail");
+    expect(store.getState().toast?.text).toMatch(/Not sent/);
+  });
+
+  it("steers while a turn runs, or queues a follow-up", async () => {
+    const { store, bridge } = await connected();
+    await store.openThread("s-ffi");
+    await settle();
+    const steer = vi.spyOn(bridge, "steer");
+    const followUp = vi.spyOn(bridge, "followUp");
+    await store.send("s-ffi", "Also run clippy", false);
+    await store.send("s-ffi", "Then update the doc", true);
+    expect(steer).toHaveBeenCalledWith("s-ffi", "Also run clippy");
+    expect(followUp).toHaveBeenCalledWith("s-ffi", "Then update the doc");
+  });
+
+  it("times a turn from start to end and asks its checkpoints", async () => {
+    const { store, bridge } = await connected();
+    await store.openThread("s-hero");
+    await settle();
+    const list = vi.spyOn(bridge, "checkpointsList");
+    await store.send("s-hero", "Again", false);
+    await settle(4_000);
+    const durations = Object.values(store.getState().durations);
+    expect(durations).toHaveLength(1);
+    expect(durations[0]).toBeGreaterThan(2_000);
+    expect(list).toHaveBeenCalledWith("s-hero");
+  });
+});
+
+describe("asks", () => {
+  it("approves an approval and the thread leaves Needs you", async () => {
+    const { store } = await connected();
+    await store.openThread("s-pairing");
+    await settle();
+    expect(store.getState().snapshot.session?.answering).toBe("ask-approval");
+    await store.answer("s-pairing", "ask-approval", { type: "approval", allow: true });
+    await settle();
+    expect(store.getState().snapshot.session?.asks).toEqual([]);
+    expect(store.threads().find((t) => t.id === "s-pairing")?.status).toBe("running");
+  });
+
+  it("answers a form with a pick and an Other line", async () => {
+    const { store, bridge } = await connected();
+    const spy = vi.spyOn(bridge, "answer");
+    await store.openThread("s-store");
+    await settle();
+    await store.answer("s-store", "ask-form", { type: "form", items: [{ selected: ["The Hub database"], other: null }] });
+    await settle();
+    expect(spy).toHaveBeenCalledWith("s-store", "ask-form", { type: "form", items: [{ selected: ["The Hub database"], other: null }] });
+    expect(store.getState().snapshot.session?.asks).toEqual([]);
+  });
+
+  it("submits a secret, and a cancel ends the turn", async () => {
+    const { store } = await connected();
+    await store.openThread("s-preview");
+    await settle();
+    expect(store.getState().snapshot.session?.asks[0].request.type).toBe("secret");
+    await store.answer("s-preview", "ask-secret", { type: "cancel" });
+    await settle();
+    expect(store.getState().snapshot.session?.outcome).toEqual({ type: "aborted" });
+  });
+});
+
+describe("triage", () => {
+  it("settles at once, offers Undo for 5 seconds, and Undo reopens", async () => {
+    const { store, bridge } = await connected();
+    const spy = vi.spyOn(bridge, "organizeSession");
+    await store.organize("s-hero", { type: "settle" }, "Thread settled");
+    expect(store.threads().find((t) => t.id === "s-hero")?.inbox.state).toBe("settled");
+    expect(store.getState().toast).toMatchObject({ text: "Thread settled", undo: true });
+    await settle();
+    expect(store.undo()).toBe(true);
+    expect(spy).toHaveBeenLastCalledWith("s-hero", { type: "reopen" });
+    await settle();
+    expect(store.threads().find((t) => t.id === "s-hero")?.inbox.state).toBe("active");
+  });
+
+  it("drops the Undo after 5 seconds", async () => {
+    const { store } = await connected();
+    await store.organize("s-hero", { type: "pin" }, "Thread pinned");
+    await settle(UNDO_MS + 10);
+    expect(store.getState().toast).toBeNull();
+    expect(store.undo()).toBe(false);
+  });
+
+  it("replaces the toast with a new triage action", async () => {
+    const { store, bridge } = await connected();
+    const spy = vi.spyOn(bridge, "organizeSession");
+    await store.organize("s-hero", { type: "pin" }, "Thread pinned");
+    await store.organize("s-docs", { type: "snooze", until: 1 }, "Thread snoozed");
+    expect(store.getState().toast?.text).toBe("Thread snoozed");
+    store.undo();
+    expect(spy).toHaveBeenLastCalledWith("s-docs", { type: "unsnooze" });
+  });
+
+  it("restores a checkpoint and Undo restores the newest one", async () => {
+    const { store, bridge } = await connected();
+    await store.openThread("s-docs");
+    await settle();
+    expect(store.getState().checkpoints["s-docs"].map((c) => c.turnId)).toEqual(["turn-docs-2", "turn-docs-1"]);
+    const spy = vi.spyOn(bridge, "checkpointsRestore");
+    await store.restore("s-docs", "turn-docs-1");
+    expect(store.getState().toast).toMatchObject({ text: "Files restored", undo: true });
+    store.undo();
+    expect(spy).toHaveBeenLastCalledWith("s-docs", "turn-docs-2");
+  });
+});
+
+describe("replies", () => {
+  it("puts a voice transcript into the draft of the composer", async () => {
+    const { store } = await connected();
+    store.setDraft("s-docs", "Then");
+    await store.transcribe("s-docs", "AAAA", "audio/mp4");
+    await settle(800);
+    expect(store.getState().drafts["s-docs"]).toBe("Then Run the tests again and fix the failure.");
+    expect(store.getState().dictating).toBeNull();
+  });
+
+  it("keeps the changes of a diff, then the sha of a commit", async () => {
+    const { store } = await connected();
+    await store.requestChanges("/home/dev/helyx", "uncommitted");
+    await settle(400);
+    expect(store.getState().changes?.files.map((f) => f.path)).toEqual(["clients/rust/net/src/pair.rs", "clients/rust/net/tests/pair.rs"]);
+    await store.commit("/home/dev/helyx", "Guard the reconnect");
+    await settle(400);
+    expect(store.getState().lastCommit).toBe("c0ffee1d");
+  });
+
+  it("keeps the hits of a search", async () => {
+    const { store } = await connected();
+    await store.search("pairing");
+    await settle();
+    expect(store.getState().searchHits?.map((h) => h.id)).toEqual(["s-pairing"]);
+  });
+});

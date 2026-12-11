@@ -1,0 +1,161 @@
+// Over-the-wire updates and safe mode (ADR 0015, section 8). The JS bundle
+// of the app comes from the Helyx server that the phone pairs with. A bundle
+// that crashes must not lock the person out: each launch counts itself before
+// it runs, and a launch that stays up for 30 seconds clears the count. After
+// two launches in a row that did not get healthy, the app starts in safe
+// mode: the bare shell with no product, and a banner with one tap to roll
+// back or to open a repair chat.
+
+export const SAFE_AFTER = 2;
+export const HEALTHY_MS = 30_000;
+const LAUNCHES = "helyx.ota.failedLaunches";
+
+/** A small async key-value store (SecureStore on a device, a map in tests). */
+export interface KeyValue {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+}
+
+/** The runtime of the update system (expo-updates on a device). */
+export interface UpdatesRuntime {
+  /** The version of the running bundle, or null for the embedded bundle. */
+  currentVersion(): string | null;
+  /** The runtime version that a bundle must match. */
+  runtimeVersion(): string | null;
+  /** Downloads the newest bundle of the configured server. */
+  fetchUpdate(): Promise<boolean>;
+  /** Starts the JS again on the newest downloaded bundle. */
+  reload(): Promise<void>;
+  /** Drops downloaded bundles and starts the JS again on the embedded one. */
+  rollBack(): Promise<void>;
+}
+
+/** The manifest of the newest bundle that the server offers. */
+export interface Manifest {
+  version: string;
+  runtimeVersion: string | null;
+  notes: string | null;
+}
+
+export type UpdateCheck =
+  | { state: "current"; version: string | null }
+  | { state: "available"; manifest: Manifest }
+  | { state: "incompatible"; manifest: Manifest }
+  | { state: "error"; reason: string };
+
+/** Compares dotted versions part by part as numbers: -1, 0, or 1. */
+export function compareVersions(a: string, b: string): number {
+  const pa = a.split(/[.+-]/).map((x) => Number.parseInt(x, 10) || 0);
+  const pb = b.split(/[.+-]/).map((x) => Number.parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+/** Reads a manifest from the JSON of the server; anything else is refused. */
+export function parseManifest(value: unknown): Manifest | null {
+  if (typeof value !== "object" || value === null) return null;
+  const v = value as { version?: unknown; runtimeVersion?: unknown; notes?: unknown };
+  if (typeof v.version !== "string" || !v.version.trim()) return null;
+  return {
+    version: v.version,
+    runtimeVersion: typeof v.runtimeVersion === "string" ? v.runtimeVersion : null,
+    notes: typeof v.notes === "string" ? v.notes : null,
+  };
+}
+
+/** What a manifest means for the running bundle. */
+export function checkManifest(manifest: Manifest, current: string | null, runtime: string | null): UpdateCheck {
+  if (manifest.runtimeVersion && runtime && manifest.runtimeVersion !== runtime) return { state: "incompatible", manifest };
+  if (current && compareVersions(manifest.version, current) <= 0) return { state: "current", version: current };
+  return { state: "available", manifest };
+}
+
+export interface OtaDeps {
+  storage: KeyValue;
+  updates: UpdatesRuntime;
+  /** The manifest endpoint of the paired server, or null before a pairing. */
+  manifestUrl: () => string | null;
+  fetchJson: (url: string) => Promise<unknown>;
+  setTimer: (fn: () => void, ms: number) => unknown;
+  clearTimer: (timer: unknown) => void;
+}
+
+export interface BootState {
+  safeMode: boolean;
+  /** The launches before this one that did not get healthy. */
+  failedLaunches: number;
+}
+
+export class OtaController {
+  private timer: unknown = null;
+  private deps: OtaDeps;
+
+  constructor(deps: OtaDeps) {
+    this.deps = deps;
+  }
+
+  /** Counts this launch before the product runs. Safe mode after two failed launches. */
+  async boot(): Promise<BootState> {
+    const failed = Number.parseInt((await this.deps.storage.get(LAUNCHES)) ?? "0", 10) || 0;
+    await this.deps.storage.set(LAUNCHES, String(failed + 1));
+    return { safeMode: failed >= SAFE_AFTER, failedLaunches: failed };
+  }
+
+  /** Clears the count once the app has stayed up for 30 seconds. */
+  startHeartbeat(onHealthy?: () => void): void {
+    this.stopHeartbeat();
+    this.timer = this.deps.setTimer(() => {
+      this.timer = null;
+      void this.markHealthy().then(() => onHealthy?.());
+    }, HEALTHY_MS);
+  }
+
+  stopHeartbeat(): void {
+    if (this.timer !== null) this.deps.clearTimer(this.timer);
+    this.timer = null;
+  }
+
+  async markHealthy(): Promise<void> {
+    await this.deps.storage.set(LAUNCHES, "0");
+  }
+
+  async checkForUpdate(): Promise<UpdateCheck> {
+    const url = this.deps.manifestUrl();
+    if (!url) return { state: "error", reason: "Pair with a server first." };
+    try {
+      const manifest = parseManifest(await this.deps.fetchJson(url));
+      if (!manifest) return { state: "error", reason: "The server sent no valid manifest." };
+      return checkManifest(manifest, this.deps.updates.currentVersion(), this.deps.updates.runtimeVersion());
+    } catch (error) {
+      return { state: "error", reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** Downloads the new bundle and starts on it. */
+  async applyUpdate(): Promise<boolean> {
+    if (!(await this.deps.updates.fetchUpdate())) return false;
+    await this.deps.updates.reload();
+    return true;
+  }
+
+  /** The one tap of the safe mode banner: back to the embedded bundle, with a clean count. */
+  async rollBack(): Promise<void> {
+    await this.markHealthy();
+    await this.deps.updates.rollBack();
+  }
+
+  /** Leaves safe mode on the same bundle: the next launch counts from zero. */
+  async leaveSafeMode(): Promise<void> {
+    await this.markHealthy();
+    await this.deps.updates.reload();
+  }
+}
+
+/** The manifest endpoint of a server reached at `host:port`. */
+export function manifestUrlOf(host: string, port: number): string {
+  const h = host.includes(":") ? `[${host}]` : host;
+  return `https://${h}:${port}/ota/manifest`;
+}

@@ -1,0 +1,37 @@
+// The Expo module over the UniFFI bindings of clients/rust/ffi. The Kotlin
+// bindings and the .so files come from scripts/build-rust.sh into Generated/
+// (never committed).
+apply plugin: 'com.android.library'
+
+group = 'dev.helyx.ffi'
+version = '0.1.0'
+
+def expoModulesCorePlugin = new File(project(":expo-modules-core").projectDir.absolutePath, "ExpoModulesCorePlugin.gradle")
+apply from: expoModulesCorePlugin
+applyKotlinExpoModulesCorePlugin()
+useCoreDependencies()
+useExpoPublishing()
+
+android {
+  namespace "dev.helyx.ffi"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  sourceSets {
+    main {
+      java.srcDirs += ["Generated/kotlin"]
+      jniLibs.srcDirs += ["Generated/jniLibs"]
+    }
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+dependencies {
+  // The UniFFI Kotlin bindings call the Rust library through JNA.
+  implementation "net.java.dev.jna:jna:5.14.0@aar"
+  // The state of each pairing, encrypted with a key of the Android Keystore.
+  implementation "androidx.security:security-crypto:1.1.0-alpha06"
+}

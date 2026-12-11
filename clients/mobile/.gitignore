@@ -1,0 +1,9 @@
+node_modules/
+.expo/
+dist/
+web-build/
+/ios/
+/android/
+modules/helyx-ffi/ios/Generated/
+modules/helyx-ffi/android/Generated/
+*.log
