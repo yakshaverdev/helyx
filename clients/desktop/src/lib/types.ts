@@ -1,12 +1,9 @@
 // The data that crosses the Tauri bridge. The Rust side (`src-tauri`) folds
-// the wire of `clients/rust/core` into these shapes; field names stay in the
-// snake_case of the wire so a frame needs no renaming on either side.
+// the wire of `clients/rust/core` into a snapshot; `bridge.ts` maps it to
+// these shapes. Field names stay in the snake_case of the wire.
 
-export type PermissionMode = "supervised" | "auto_accept_edits" | "auto" | "full_access";
-export type InteractionMode = "default" | "plan";
 export type InboxState = "working" | "waiting" | "active" | "settled" | "archived";
 export type RecordStatus = "idle" | "running" | "waiting" | "stopped";
-export type DiffScope = "uncommitted" | "branch" | "last_turn";
 export type Delivery = "prompt" | "steer" | "follow_up" | "aside" | "handoff";
 
 export type ServerStatus =
@@ -15,16 +12,35 @@ export type ServerStatus =
   | { kind: "reconnecting" }
   | { kind: "error"; reason: string; log_path: string | null };
 
+/** What `providers.list` says of one model, when the bridge gives it. */
+export interface ModelInfo {
+  name?: string;
+  context_window?: number;
+  /** The effort levels of the model, lowest first. None: the model has no effort. */
+  efforts?: string[];
+}
+
+export interface ProviderLimit {
+  text: string;
+  reached: boolean;
+}
+
 export interface Provider {
   id: string;
+  name?: string;
   /** A harness runs its own program; else the provider is an API. */
   harness: boolean;
   available: boolean;
   models: string[];
+  model_info?: Record<string, ModelInfo>;
+  /** The billing kind, as `Subscription`. */
+  billing?: string;
+  limit?: ProviderLimit;
   /** The command that installs or signs in to the provider, when unavailable. */
   setup_command?: string;
 }
 
+/** The marks of a thread, with the inbox state that the server derives. */
 export interface Inbox {
   pinned: boolean;
   snoozed_until: number | null;
@@ -34,19 +50,24 @@ export interface Inbox {
   unread: boolean;
 }
 
-/** One Hub record of a session: a thread of the sidebar. */
+/** A named group of threads. */
+export interface Project {
+  id: string;
+  name: string;
+}
+
+/** One record of a session: a thread of the sidebar. */
 export interface Thread {
   session: string;
   title: string;
+  /** The id of its project, or null. */
   project: string | null;
-  cwd: string;
-  branch: string | null;
-  worktree: boolean;
+  /** `child`: a subagent. It shows inside its parent thread, never in the list. */
+  parent: { session: string; kind: "thread" | "child" } | null;
   model: string;
   status: RecordStatus;
   /** Unix seconds. */
   active_at: number;
-  dirty: number;
   inbox: Inbox;
 }
 
@@ -134,23 +155,42 @@ export interface SessionView {
   asks: Ask[];
   queue: Queue;
   model: string;
-  permission_mode: PermissionMode;
-  interaction_mode: InteractionMode;
+  /** The effort level of the session, when its model has levels. */
+  effort: string | null;
+  /** The modes that the session declares, by key (`permission`, `interaction`). */
+  modes: Record<string, string>;
   usage: Usage | null;
+  /** How long each finished turn ran, by the id of its first message, when known. */
+  durations: Record<string, number>;
+}
+
+/** What Helyx Code adds to a thread on one server. The shell does not read it. */
+export interface WorkspaceFacts {
+  cwd: string;
+  branch: string | null;
+  worktree: boolean;
+  /** The count of changed files. */
+  dirty: number;
+}
+
+/** The Workspace facts of the snapshot, for the coding product only. */
+export interface Workspaces {
+  threads: Record<string, WorkspaceFacts>;
+  /** The folder of each project, by project id. */
+  projects: Record<string, { path: string; git: boolean }>;
+  /** The project of `helyx code [dir]`. */
+  initial: string | null;
 }
 
 export interface DesktopState {
   server: ServerStatus;
   providers: Provider[];
+  projects: Project[];
   threads: Thread[];
-  /** The folder of `helyx code [dir]`, pre-selected on the Welcome stage. */
-  initial_cwd: string | null;
-  recent_projects: string[];
-  /** Whether each recent project is a git repository, by path. */
-  git_projects: Record<string, boolean>;
   followed: SessionView | null;
   /** The pairing of a mobile device, when the server offers one. */
   pairing: Pairing | null;
+  workspaces: Workspaces;
 }
 
 export interface Pairing {
@@ -173,14 +213,13 @@ export interface GitDiff {
   files: GitFile[];
 }
 
+/** The work tree of a session as it was when a turn ended. */
 export interface Checkpoint {
   turn_id: string;
   ref_name: string;
   sha: string;
   /** POSIX milliseconds. */
   created_at: number;
-  /** The prompt of the turn, when the bridge knows it. */
-  label?: string;
 }
 
 export interface SearchHit {
@@ -206,13 +245,20 @@ export type SendResult =
   | { kind: "aside"; answer: string }
   | { kind: "handoff"; prompt: string; source_session: string };
 
+/**
+ * The start of a session. The shell gives the prompt, the model, the effort,
+ * and the modes. A product adds the rest through its Context strip. With no
+ * `cwd`, the bridge uses the folder of the server.
+ */
 export interface StartRequest {
-  cwd: string;
   prompt: string;
   model: string;
-  permissionMode: PermissionMode;
-  interactionMode: InteractionMode;
-  worktree: { branch: string; base: string | null } | null;
+  effort?: string | null;
+  modes?: Record<string, string>;
+  project?: string | null;
+  cwd?: string | null;
+  /** Starts the session in a new worktree, from `base` or from the default branch. */
+  worktree?: { base: string | null } | null;
 }
 
 /** A native menu item id, sent on `helyx:menu`. */

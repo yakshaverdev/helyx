@@ -1,139 +1,186 @@
-/* Design tokens of Helyx Code (docs/features/helyx-code-design.md §2).
-   Dark is the default; light follows the system unless `data-theme` pins one.
-   Every text/background pair used for body or secondary text is >= 4.5:1. */
+/*
+ * The tokens of Helyx (`DESIGN.md`). Light is the reference. Dark has the
+ * same roles at equal quality. The app sets `data-theme` on the root from the
+ * Theme setting, which follows the system by default.
+ *
+ * The whose-move signal has two layers. A preset sets only the `--move-*`
+ * parameters. Each component reads only the role tokens (`--you`, `--agent`),
+ * so Settings can offer accent presets and no component changes.
+ */
 
 :root {
-  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  /* Ground: neutral, chroma 0.002 or less. */
+  --stage: #fdfcfc;
+  --shell: #f4f4f2;
+  --block: #f4f4f2;
+  --float: #ffffff;
+  --hover: #ecebea;
+  --selected: #e3e3e1;
+  --hover-f: #f1f0ef;
+  --selected-f: #e7e6e5;
+  --line: #d5d4d3;
+  --rule: #e2e1e0;
 
-  --fs-micro: 11px;
-  --fs-small: 12px;
-  --fs-ui: 13px;
-  --fs-body: 14px;
-  --fs-section: 16px;
-  --fs-title: 20px;
-  --lh-body: 1.55;
+  /* Ink. */
+  --ink: #191817;
+  --ink-2: #484746;
+  --ink-3: #646361;
+  --on-ink: #fcfcfb;
 
-  --sp-1: 4px;
-  --sp-2: 8px;
-  --sp-3: 12px;
-  --sp-4: 16px;
-  --sp-5: 24px;
+  /* The move parameters. Marigold: your move. Ultramarine: the agent's move. */
+  --move-you: #faab35;
+  --move-you-ink: #944f04;
+  --move-you-soft: #fdefd1;
+  --move-you-line: #d27908;
+  --move-you-on: #25170c;
+  --move-agent: #2c3ac3;
+  --move-agent-soft: #ebf0fe;
+  --move-agent-line: #647ee0;
+  --move-agent-on: #f9fafd;
 
-  --r-control: 6px;
-  --r-card: 8px;
-  --r-float: 12px;
-  --r-pill: 999px;
+  /* The role tokens of the two signal inks. */
+  --you: var(--move-you);
+  --you-ink: var(--move-you-ink);
+  --you-soft: var(--move-you-soft);
+  --you-line: var(--move-you-line);
+  --on-you: var(--move-you-on);
+  --agent: var(--move-agent);
+  --agent-soft: var(--move-agent-soft);
+  --agent-line: var(--move-agent-line);
+  --on-agent: var(--move-agent-on);
 
-  --titlebar-h: 38px;
-  --sidebar-w: 260px;
-  --drawer-w: 400px;
-  --stage-w: 720px;
-  --welcome-w: 580px;
-  --palette-w: 540px;
-  --traffic-light-inset: 76px;
+  /* Added and removed lines only. */
+  --add-ink: #15632f;
+  --add-bg: #daf8df;
+  --del-ink: #ac2724;
+  --del-bg: #fee9e6;
 
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --dur-fast: 120ms;
-  --dur-base: 180ms;
+  --shadow: 0 1px 2px rgba(25, 24, 23, 0.06), 0 10px 28px -8px rgba(25, 24, 23, 0.18);
+  --shadow-composer: 0 1px 2px rgba(0, 0, 0, 0.05);
 
-  --bg-canvas: #111214;
-  --bg-sidebar: #16171a;
-  --bg-titlebar: #141518;
-  --bg-elevated: #1c1e22;
-  --bg-hover: #23262b;
-  --bg-selected: #272b33;
-  --border-subtle: #262930;
-  --border-strong: #343842;
-  --border-focus: #5b8def;
+  --sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --mono: "Commit Mono", ui-monospace, "SF Mono", Menlo, monospace;
 
-  --text-primary: #eceef2;
-  --text-secondary: #9ca3af;
-  --text-muted: #8b93a1;
-  --text-on-accent: #0b1220;
+  /* The setting `Text size` moves Body and Code only. */
+  --body-size: 14.5px;
+  --code-size: 12px;
 
-  --accent: #5b8def;
-  --accent-soft: rgba(91, 141, 239, 0.16);
-  --status-working: #60a5fa;
-  --status-waiting: #f59e0b;
-  --status-waiting-soft: rgba(245, 158, 11, 0.14);
-  --status-success: #34d399;
-  --status-error: #f87171;
-  --status-error-soft: rgba(248, 113, 113, 0.14);
-  --diff-add-bg: #132b21;
-  --diff-del-bg: #31181c;
-  --diff-add-text: #7ee2b4;
-  --diff-del-text: #fca5a5;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --fast: 120ms;
+  --base: 160ms;
+  --slow: 180ms;
 
-  --shadow-float: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
-  --shadow-drawer: -12px 0 32px rgba(0, 0, 0, 0.35);
-  --scrim: rgba(0, 0, 0, 0.5);
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --stage: #181817;
+  --shell: #11100f;
+  --block: #21201f;
+  --float: #222121;
+  --hover: #222121;
+  --selected: #2c2b2a;
+  --hover-f: #2c2b2a;
+  --selected-f: #323130;
+  --line: #3e3d3b;
+  --rule: #31302f;
+
+  --ink: #ecebea;
+  --ink-2: #bbbab8;
+  --ink-3: #9c9b99;
+  --on-ink: #161615;
+
+  --move-you: #faab35;
+  --move-you-ink: #f9bb51;
+  --move-you-soft: #3d290e;
+  --move-you-line: #ac731a;
+  --move-you-on: #25170c;
+  --move-agent: #96aef7;
+  --move-agent-soft: #1e284e;
+  --move-agent-line: #5069c8;
+  --move-agent-on: #0f1528;
+
+  --add-ink: #75d78d;
+  --add-bg: #122d19;
+  --del-ink: #fc928a;
+  --del-bg: #3f1917;
+
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 30px -8px rgba(0, 0, 0, 0.65);
 
   color-scheme: dark;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    --bg-canvas: #ffffff;
-    --bg-sidebar: #f6f7f9;
-    --bg-titlebar: #f3f4f6;
-    --bg-elevated: #ffffff;
-    --bg-hover: #eceef2;
-    --bg-selected: #e4e8f0;
-    --border-subtle: #e2e5ec;
-    --border-strong: #cdd2dc;
-    --border-focus: #2563eb;
-    --text-primary: #111318;
-    --text-secondary: #4b5563;
-    --text-muted: #5a6270;
-    --text-on-accent: #ffffff;
-    --accent: #2563eb;
-    --accent-soft: rgba(37, 99, 235, 0.1);
-    --status-working: #2563eb;
-    --status-waiting: #b45309;
-    --status-waiting-soft: rgba(217, 119, 6, 0.12);
-    --status-success: #047857;
-    --status-error: #dc2626;
-    --status-error-soft: rgba(220, 38, 38, 0.08);
-    --diff-add-bg: #dcfce7;
-    --diff-del-bg: #fee2e2;
-    --diff-add-text: #065f46;
-    --diff-del-text: #991b1b;
-    --shadow-float: 0 12px 32px rgba(17, 19, 24, 0.12), 0 2px 6px rgba(17, 19, 24, 0.08);
-    --shadow-drawer: -12px 0 32px rgba(17, 19, 24, 0.12);
-    --scrim: rgba(17, 19, 24, 0.28);
-    color-scheme: light;
-  }
+/*
+ * Accent presets. Each one keeps the two jobs: a warm ink for your move and a
+ * cool ink for the agent's move. Each text pair is 4.5:1 or more, and each
+ * edge is 3:1 or more, in the two themes. No preset uses the green or the red
+ * of the diff. An element with `data-accent` shows a preset on its own, as a
+ * swatch of Settings does.
+ */
+
+[data-accent="violet"] {
+  --move-agent: #681eb2;
+  --move-agent-soft: #f2edfc;
+  --move-agent-line: #956ed2;
+  --move-agent-on: #faf9fc;
+}
+[data-theme="dark"][data-accent="violet"],
+[data-theme="dark"] [data-accent="violet"] {
+  --move-agent: #bca1ed;
+  --move-agent-soft: #312249;
+  --move-agent-line: #8059bb;
+  --move-agent-on: #191125;
 }
 
-:root[data-theme="light"] {
-  --bg-canvas: #ffffff;
-  --bg-sidebar: #f6f7f9;
-  --bg-titlebar: #f3f4f6;
-  --bg-elevated: #ffffff;
-  --bg-hover: #eceef2;
-  --bg-selected: #e4e8f0;
-  --border-subtle: #e2e5ec;
-  --border-strong: #cdd2dc;
-  --border-focus: #2563eb;
-  --text-primary: #111318;
-  --text-secondary: #4b5563;
-  --text-muted: #5a6270;
-  --text-on-accent: #ffffff;
-  --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, 0.1);
-  --status-working: #2563eb;
-  --status-waiting: #b45309;
-  --status-waiting-soft: rgba(217, 119, 6, 0.12);
-  --status-success: #047857;
-  --status-error: #dc2626;
-  --status-error-soft: rgba(220, 38, 38, 0.08);
-  --diff-add-bg: #dcfce7;
-  --diff-del-bg: #fee2e2;
-  --diff-add-text: #065f46;
-  --diff-del-text: #991b1b;
-  --shadow-float: 0 12px 32px rgba(17, 19, 24, 0.12), 0 2px 6px rgba(17, 19, 24, 0.08);
-  --shadow-drawer: -12px 0 32px rgba(17, 19, 24, 0.12);
-  --scrim: rgba(17, 19, 24, 0.28);
-  color-scheme: light;
+[data-accent="azure"] {
+  --move-you: #fe9b5b;
+  --move-you-ink: #9a472d;
+  --move-you-soft: #ffeddc;
+  --move-you-line: #dc6e41;
+  --move-you-on: #271610;
+  --move-agent: #02578b;
+  --move-agent-soft: #e6f2fd;
+  --move-agent-line: #168dd9;
+  --move-agent-on: #f8fafd;
+}
+[data-theme="dark"][data-accent="azure"],
+[data-theme="dark"] [data-accent="azure"] {
+  --move-you-ink: #feb57d;
+  --move-you-soft: #412615;
+  --move-you-line: #b76935;
+  --move-agent: #72b8f2;
+  --move-agent-soft: #032e4b;
+  --move-agent-line: #0177bc;
+  --move-agent-on: #051827;
+}
+
+[data-accent="indigo"] {
+  --move-you: #e9d347;
+  --move-you-ink: #765901;
+  --move-you-soft: #f0f4d4;
+  --move-you-line: #a48203;
+  --move-you-on: #201a09;
+  --move-agent: #4a2fc0;
+  --move-agent-soft: #eeeffe;
+  --move-agent-line: #7a78dd;
+  --move-agent-on: #f9fafd;
+}
+[data-theme="dark"][data-accent="indigo"],
+[data-theme="dark"] [data-accent="indigo"] {
+  --move-you-ink: #d3cd56;
+  --move-you-soft: #342e0d;
+  --move-you-line: #918112;
+  --move-agent: #a6a8f5;
+  --move-agent-soft: #26264d;
+  --move-agent-line: #6662c5;
+  --move-agent-on: #131328;
+}
+
+:root[data-text="small"] {
+  --body-size: 13.5px;
+  --code-size: 11.5px;
+}
+:root[data-text="large"] {
+  --body-size: 16px;
+  --code-size: 13px;
 }

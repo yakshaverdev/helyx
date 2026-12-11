@@ -1,5 +1,5 @@
 // A small Markdown reader for assistant prose: headings, paragraphs, lists,
-// block quotes, rules, fenced code, and inline code, bold, italic, and links.
+// block quotes, rules, fenced code, tables, and inline code, bold, italic, and links.
 // It returns a tree that `Markdown.tsx` draws; it never produces HTML, so no
 // text of a model reaches the DOM as markup.
 
@@ -16,6 +16,7 @@ export type MdBlock =
   | { type: "list"; ordered: boolean; start: number; items: Inline[][] }
   | { type: "quote"; children: Inline[] }
   | { type: "code"; lang: string; text: string }
+  | { type: "table"; head: Inline[][]; rows: Inline[][][] }
   | { type: "rule" };
 
 const FENCE = /^(\s*)(```+|~~~+)\s*([\w+#.-]*)\s*$/;
@@ -24,6 +25,18 @@ const BULLET = /^\s*[-*+]\s+(.*)$/;
 const ORDERED = /^\s*(\d{1,9})[.)]\s+(.*)$/;
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const QUOTE = /^\s*>\s?(.*)$/;
+const TABLE_RULE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+const isTableStart = (lines: string[], i: number) => lines[i].includes("|") && i + 1 < lines.length && TABLE_RULE.test(lines[i + 1]);
+
+function tableCells(line: string): Inline[][] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => parseInline(cell.trim()));
+}
 
 export function parseMarkdown(source: string): MdBlock[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
@@ -49,6 +62,14 @@ export function parseMarkdown(source: string): MdBlock[] {
     if (heading) {
       blocks.push({ type: "heading", level: heading[1].length, children: parseInline(heading[2]) });
       i++;
+      continue;
+    }
+    if (isTableStart(lines, i)) {
+      const head = tableCells(line);
+      const rows: Inline[][][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") rows.push(tableCells(lines[i++]));
+      blocks.push({ type: "table", head, rows });
       continue;
     }
     if (RULE.test(line)) {
@@ -83,7 +104,7 @@ export function parseMarkdown(source: string): MdBlock[] {
       continue;
     }
     const body: string[] = [];
-    while (i < lines.length && lines[i].trim() !== "" && !startsBlock(lines[i])) body.push(lines[i++].trim());
+    while (i < lines.length && lines[i].trim() !== "" && !startsBlock(lines[i]) && !(body.length && isTableStart(lines, i))) body.push(lines[i++].trim());
     blocks.push({ type: "paragraph", children: parseInline(body.join(" ")) });
   }
   return blocks;
@@ -138,4 +159,25 @@ export function parseInline(text: string): Inline[] {
   }
   flush();
   return out;
+}
+
+const FILE_PATH = /^(?:[\w.@~+-]+\/)*[\w.@+-]+\.([A-Za-z0-9]{1,8})(?::\d+(?:-\d+)?)?$/;
+const FILE_TYPES = new Set(
+  "c cc cpp css csv ex exs go h heex html java js json jsx kt lock md mdx mjs py rb rs sh sql svg swift toml ts tsx txt xml yaml yml".split(" "),
+);
+
+/**
+ * True for inline code that names a file, as `lib/helyx/session.ex` or
+ * `session.ex:21`. A name with no folder must have a known file type, so
+ * `Checkpoint.restore` is not a file.
+ */
+export function isFilePath(text: string): boolean {
+  const match = FILE_PATH.exec(text);
+  if (!match) return false;
+  return text.includes("/") || FILE_TYPES.has(match[1].toLowerCase());
+}
+
+/** The path of a file reference, with no `:line` part. */
+export function pathOf(text: string): string {
+  return text.replace(/:\d+(?:-\d+)?$/, "");
 }
