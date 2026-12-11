@@ -126,6 +126,171 @@ defmodule Helyx.Hook.ApprovalTest do
     end
   end
 
+  describe "the edit guard" do
+    setup %{tmp_dir: dir} do
+      root = Path.join(dir, "repo")
+      File.mkdir_p!(Path.join(root, "lib"))
+      outside = Path.join(dir, "bare")
+      File.mkdir_p!(outside)
+      %{root: root, outside: outside, env: [repo_root: root, default: :allow]}
+    end
+
+    @path_deny {:deny, "edit guard: path is outside the product repository"}
+    @cwd_deny {:deny, "edit guard: the command runs outside the product repository"}
+    @ask_raise "context/0 runs only in a tool call"
+
+    defp at(call, cwd), do: %{call | cwd: cwd}
+
+    test "an edit inside the repo is allowed", %{root: root, env: env} do
+      for tool <- ["write", "edit"],
+          path <- ["lib/a.ex", "./lib/../a.ex", Path.join(root, "b.ex")] do
+        assert {:allow, _} = Approval.decide(at(call(tool, nil, %{"path" => path}), root), env)
+      end
+
+      assert {:allow, _} =
+               Approval.decide(at(call("patch", "x", %{"file_path" => "c.ex"}), root), env)
+    end
+
+    test "a relative cwd resolves against the repo root", %{root: root, env: env} do
+      assert {:allow, _} =
+               Approval.decide(at(call("write", nil, %{"path" => "a.ex"}), "lib"), env)
+
+      assert Approval.decide(at(call("write", nil, %{"path" => "../../x"}), "lib"), env) ==
+               @path_deny
+
+      assert {:allow, _} = Approval.decide(at(call("write"), root), env)
+    end
+
+    test "a ../ traversal out of the repo is denied", %{root: root, env: env} do
+      for path <- ["../bare/x.ex", "lib/../../x.ex", "lib/../.."] do
+        assert Approval.decide(at(call("edit", nil, %{"path" => path}), root), env) == @path_deny
+      end
+    end
+
+    test "an absolute path outside the repo is denied", ctx do
+      path = Path.join(ctx.outside, "approval.ex")
+
+      for key <- ["path", "file_path"] do
+        assert Approval.decide(at(call("write", nil, %{key => path}), ctx.root), ctx.env) ==
+                 @path_deny
+      end
+
+      assert Approval.decide(
+               at(call("fileChange", "codex", %{"path" => path}), ctx.root),
+               ctx.env
+             ) ==
+               @path_deny
+    end
+
+    test "a path through a symlink that leaves the repo is denied", ctx do
+      File.ln_s!(ctx.outside, Path.join(ctx.root, "link"))
+      File.ln_s!(Path.join(ctx.outside, "file.ex"), Path.join(ctx.root, "file.ex"))
+      File.ln_s!("lib", Path.join(ctx.root, "inner"))
+
+      for path <- ["link/x.ex", "file.ex", "link/../x.ex"] do
+        assert Approval.decide(at(call("write", nil, %{"path" => path}), ctx.root), ctx.env) ==
+                 @path_deny
+      end
+
+      assert {:allow, _} =
+               Approval.decide(
+                 at(call("write", nil, %{"path" => "inner/x.ex"}), ctx.root),
+                 ctx.env
+               )
+    end
+
+    test "a symlink loop does not hang the guard", ctx do
+      File.ln_s!("b", Path.join(ctx.root, "a"))
+      File.ln_s!("a", Path.join(ctx.root, "b"))
+      assert {_, _} = Approval.decide(at(call("write", nil, %{"path" => "a"}), ctx.root), ctx.env)
+    end
+
+    test "the read-only Helyx tools are exempt", ctx do
+      path = Path.join(ctx.outside, "approval.ex")
+
+      for tool <- ["read", "find", "grep"] do
+        assert {:allow, _} =
+                 Approval.decide(at(call(tool, nil, %{"path" => path}), ctx.root), ctx.env)
+      end
+    end
+
+    test "bash with a cwd or workdir outside the repo is denied", ctx do
+      bash = call("bash", nil, %{"command" => "ls"})
+      assert Approval.decide(at(bash, ctx.outside), ctx.env) == @cwd_deny
+
+      bash = call("shell", nil, %{"command" => "ls", "workdir" => "../bare"})
+      assert Approval.decide(at(bash, ctx.root), ctx.env) == @cwd_deny
+
+      for env <- [ctx.env, [rules: [[tool: "bash", action: :allow]], repo_root: ctx.root]] do
+        assert Approval.decide(at(call("bash", nil, %{"command" => "ls"}), ctx.outside), env) ==
+                 @cwd_deny
+      end
+    end
+
+    test "bash in the repo on repo paths is allowed", ctx do
+      for command <- [
+            "ls lib",
+            "mix test > out.txt 2>/dev/null",
+            "cat lib/a.ex | wc -l",
+            "echo $HOME"
+          ] do
+        assert {:allow, _} =
+                 Approval.decide(
+                   at(call("bash", nil, %{"command" => command}), ctx.root),
+                   ctx.env
+                 )
+      end
+    end
+
+    test "bash that names a path outside the repo asks, or denies by config", ctx do
+      commands = [
+        "cd ..",
+        "cd lib && cd ../..",
+        "rm -rf #{ctx.outside}",
+        "echo x > #{ctx.outside}/a",
+        "cp a.ex --target=#{ctx.outside}",
+        "mv a ~/b",
+        ~s(echo "unclosed)
+      ]
+
+      for command <- commands do
+        bash = at(call("bash", nil, %{"command" => command}), ctx.root)
+
+        assert_raise ArgumentError, @ask_raise, fn -> Approval.decide(bash, ctx.env) end
+
+        assert Approval.decide(bash, ctx.env ++ [bash_outside_repo: :deny]) ==
+                 {:deny, "edit guard: the command names a path outside the product repository"}
+      end
+    end
+
+    test "a deny rule wins over the ask of the guard", ctx do
+      bash = at(call("bash", nil, %{"command" => "cd .."}), ctx.root)
+      env = [rules: [[tool: "bash", action: :deny]], repo_root: ctx.root]
+      assert Approval.decide(bash, env) == {:deny, "the rule for bash denies the call"}
+    end
+
+    test "the ask of the guard says why" do
+      block = Approval.request(call("bash", nil, %{"command" => "cd .."}), "edit guard: why")
+      assert block["text"] == "allow bash? edit guard: why"
+    end
+
+    test "with no repo_root nothing is guarded", ctx do
+      path = Path.join(ctx.outside, "x")
+      assert {:allow, _} = Approval.decide(call("write", nil, %{"path" => path}), default: :allow)
+    end
+
+    test "a bad repo_root or bash_outside_repo fails the hook" do
+      for {env, key} <- [
+            {[repo_root: "relative"], :repo_root},
+            {[repo_root: nil], :repo_root},
+            {[repo_root: "/r", bash_outside_repo: :allow], :bash_outside_repo}
+          ] do
+        message = "its config :approval_hook is invalid: #{inspect([:approval_hook, key])}"
+        assert_raise ArgumentError, message, fn -> Approval.decide(call("read"), env) end
+      end
+    end
+  end
+
   describe "the request" do
     test "an approval block of the call" do
       assert Approval.request(call("bash", nil, %{"command" => "mix test"})) == %{
