@@ -15,9 +15,10 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource/commit-mono": "^5.3.1",
+    "@fontsource/hanken-grotesk": "^5.3.1",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.0.1",
-    "lucide-react": "^0.460.0",
     "qrcode-generator": "^1.4.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

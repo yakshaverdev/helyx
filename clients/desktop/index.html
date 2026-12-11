@@ -3,9 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="light dark" />
     <title>Helyx Code</title>
     <link rel="icon" href="data:," />
+    <script>
+      // The theme before the first paint: the Theme setting, else the system.
+      (function () {
+        var pref = "system";
+        try {
+          pref = JSON.parse(localStorage.getItem("helyx:prefs") || "{}")["appearance.theme"] || "system";
+        } catch (e) {}
+        var dark = pref === "dark" || (pref !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

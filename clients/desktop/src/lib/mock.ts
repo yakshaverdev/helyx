@@ -1,132 +1,120 @@
 // Browser Preview Mode: an in-memory Helyx server with realistic threads, so
-// the whole UI runs and can be checked in any browser without Tauri.
+// the whole UI runs and can be checked in any browser without Tauri. All data
+// here is demo data.
 
 import type { Bridge } from "./bridge";
+import { parseUnifiedDiff } from "./diff";
 import type {
   Ask,
   Checkpoint,
   DesktopState,
+  GitDiff,
   Inbox,
   Message,
   OrganizeAction,
   SessionView,
   Thread,
   UiBlock,
+  WorkspaceFacts,
 } from "./types";
 
 const now = () => Math.floor(Date.now() / 1000);
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const UNCOMMITTED_DIFF = `diff --git a/lib/helyx/auth/token.ex b/lib/helyx/auth/token.ex
+const ROOT = "/Users/dev/code";
+const PROJECTS = ["helyx", "ledger-api", "field-notes"].map((name) => ({ id: `${ROOT}/${name}`, name }));
+
+const CHECKPOINT_EX = `diff --git a/lib/helyx/checkpoint.ex b/lib/helyx/checkpoint.ex
 index 3f2a1c0..8b9d4e2 100644
---- a/lib/helyx/auth/token.ex
-+++ b/lib/helyx/auth/token.ex
-@@ -14,12 +14,19 @@ defmodule Helyx.Auth.Token do
-   @refresh_margin_s 60
-
--  def refresh(%__MODULE__{} = token) do
--    if expired?(token), do: fetch_new(token), else: {:ok, token}
-+  @doc "Refreshes the token once, even when many callers ask at the same time."
-+  def refresh(%__MODULE__{} = token) do
-+    :global.trans({__MODULE__, token.subject}, fn ->
-+      case expired?(token) do
-+        true -> fetch_new(token)
-+        false -> {:ok, token}
-+      end
-+    end)
+--- a/lib/helyx/checkpoint.ex
++++ b/lib/helyx/checkpoint.ex
+@@ -38,5 +38,12 @@ defmodule Helyx.Checkpoint
+   @doc "Restores the files of a turn, the conversation, or both."
+-  def restore(%Turn{} = turn) do
+-    Git.reset!(turn.ref)
++  def restore(%Turn{} = turn, scope \\\\ :files_and_conversation)
++
++  def restore(%Turn{ref: ref} = turn, :files_and_conversation) do
++    with :ok <- Git.reset(ref),
++         :ok <- Session.rewind(turn.session, turn.seq) do
++      {:ok, turn}
++    end
    end
+ 
++  def restore(%Turn{} = turn, :conversation),
++    do: Session.rewind(turn.session, turn.seq)
+@@ -71,3 +76,5 @@ defp ref_name(turn)
+   defp ref_name(%Turn{session: id, seq: seq}),
+-    do: "refs/helyx/#{id}/#{seq}"
++    do: "refs/helyx/checkpoints/#{id}/#{seq}"
+ 
++  defp short(ref), do: binary_part(ref, 0, 7)
+`;
 
-   defp expired?(%__MODULE__{expires_at: at}) do
--    DateTime.compare(at, DateTime.utc_now()) == :lt
-+    margin = DateTime.add(DateTime.utc_now(), @refresh_margin_s)
-+    DateTime.compare(at, margin) == :lt
+const SESSION_EX = `diff --git a/lib/helyx/session.ex b/lib/helyx/session.ex
+index 4444444..5555555 100644
+--- a/lib/helyx/session.ex
++++ b/lib/helyx/session.ex
+@@ -212,3 +212,6 @@ def handle_call({:rewind, seq}, _from, state)
+   def handle_call({:rewind, seq}, _from, state) do
+-    {:reply, :ok, drop_after(state, seq)}
++    case state.turn do
++      nil -> {:reply, :ok, drop_after(state, seq)}
++      _open -> {:reply, {:error, :turn_open}, state}
++    end
    end
- end
-diff --git a/test/helyx/auth/token_test.exs b/test/helyx/auth/token_test.exs
+`;
+
+const CHECKPOINT_TEST = `diff --git a/test/helyx/checkpoint_test.exs b/test/helyx/checkpoint_test.exs
 new file mode 100644
 index 0000000..a1b2c3d
 --- /dev/null
-+++ b/test/helyx/auth/token_test.exs
-@@ -0,0 +1,14 @@
-+defmodule Helyx.Auth.TokenTest do
-+  use ExUnit.Case, async: true
-+
-+  alias Helyx.Auth.Token
-+
-+  test "concurrent refreshes fetch one new token" do
-+    token = Token.new(subject: "u1", expires_at: ~U[2020-01-01 00:00:00Z])
-+
-+    results = Task.async_stream(1..20, fn _ -> Token.refresh(token) end) |> Enum.to_list()
-+
-+    assert length(Enum.uniq(results)) == 1
-+  end
++++ b/test/helyx/checkpoint_test.exs
+@@ -0,0 +1,5 @@
++test "restore/2 with :conversation keeps the files", %{turn: turn} do
++  File.write!(turn.cwd <> "/note.md", "kept")
++  assert :ok = Checkpoint.restore(turn, :conversation)
++  assert File.read!(turn.cwd <> "/note.md") == "kept"
 +end
-diff --git a/README.md b/README.md
-index 1111111..2222222 100644
---- a/README.md
-+++ b/README.md
-@@ -40,7 +40,7 @@ Helyx is a BEAM-native substrate for malleable software.
-
- ## Auth
-
--Tokens refresh on expiry.
-+Tokens refresh 60 seconds before expiry, once per subject.
-
- ## Sessions
-
 `;
 
+const WORK_DIFF = CHECKPOINT_EX + SESSION_EX + CHECKPOINT_TEST;
 const BRANCH_DIFF =
-  UNCOMMITTED_DIFF +
-  `diff --git a/lib/helyx/auth/session.ex b/lib/helyx/auth/session.ex
-index 4444444..5555555 100644
---- a/lib/helyx/auth/session.ex
-+++ b/lib/helyx/auth/session.ex
-@@ -8,6 +8,8 @@ defmodule Helyx.Auth.Session do
-   def start(user) do
-     token = Token.issue(user)
-+    # The session keeps the token; refresh reads it under a lock.
-+    :ok = Registry.register(user.id, token)
-     {:ok, %__MODULE__{user: user, token: token}}
-   end
+  WORK_DIFF +
+  `diff --git a/docs/features/turn-record.md b/docs/features/turn-record.md
+index 1111111..2222222 100644
+--- a/docs/features/turn-record.md
++++ b/docs/features/turn-record.md
+@@ -40,3 +40,3 @@ Each turn has one record.
+ 
+-A restore puts the files back.
++A restore puts back the files, the conversation, or both.
+ 
 `;
 
-const CHECKPOINT_DIFF = `diff --git a/lib/helyx/auth/token.ex b/lib/helyx/auth/token.ex
-index 3f2a1c0..8b9d4e2 100644
---- a/lib/helyx/auth/token.ex
-+++ b/lib/helyx/auth/token.ex
-@@ -16,4 +16,9 @@ defmodule Helyx.Auth.Token do
--    if expired?(token), do: fetch_new(token), else: {:ok, token}
-+    :global.trans({__MODULE__, token.subject}, fn ->
-+      case expired?(token) do
-+        true -> fetch_new(token)
-+        false -> {:ok, token}
-+      end
-+    end)
-`;
-
-function thread(partial: Omit<Partial<Thread>, "inbox"> & Pick<Thread, "session" | "title" | "cwd"> & { inbox?: Partial<Inbox> }): Thread {
-  const { inbox, ...rest } = partial;
+function gitDiff(diff: string): GitDiff {
   return {
-    project: partial.cwd,
-    branch: "main",
-    worktree: false,
-    model: "claude-code/sonnet",
-    status: "idle",
-    active_at: now() - 600,
-    dirty: 0,
-    ...rest,
-    inbox: {
-      pinned: false,
-      snoozed_until: null,
-      settled_at: null,
-      archived_at: null,
-      state: "active",
-      unread: false,
-      ...inbox,
-    },
+    diff,
+    truncated: false,
+    files: parseUnifiedDiff(diff).map((f) => ({
+      path: f.path,
+      status: f.removed === 0 && f.hunks[0]?.old_start === 0 ? "added" : "modified",
+      added: f.added,
+      removed: f.removed,
+    })),
   };
 }
+
+function diffBlock(diff: string): UiBlock {
+  const [file] = parseUnifiedDiff(diff);
+  return { kind: "diff", text: `diff: ${file.path}`, path: file.path, added: file.added, removed: file.removed, hunks: file.hunks };
+}
+
+type Seed = Pick<Thread, "session" | "title"> & {
+  project?: string;
+  inbox?: Partial<Inbox>;
+  facts?: Partial<WorkspaceFacts>;
+} & Partial<Pick<Thread, "status" | "model" | "active_at" | "parent">>;
 
 function user(id: string, text: string): Message {
   return { id, role: "user", content: [{ type: "text", text }] };
@@ -147,6 +135,14 @@ function result(id: string, callId: string, name: string, text: string, ui_block
   return { id, role: "tool_result", tool_call_id: callId, tool_name: name, is_error, content: [{ type: "text", text }], ui_blocks };
 }
 
+/** One assistant message with its tool calls, and one result for each call. */
+function work(prefix: string, text: string, calls: [name: string, args: Record<string, unknown>, output: string, blocks?: UiBlock[]][]): Message[] {
+  return [
+    assistant(`${prefix}-a`, text, calls.map(([name, args], i) => ({ id: `${prefix}-c${i}`, name, args }))),
+    ...calls.map(([name, , output, blocks], i) => result(`${prefix}-r${i}`, `${prefix}-c${i}`, name, output, blocks)),
+  ];
+}
+
 function view(session: string, messages: Message[], extra: Partial<SessionView> = {}): SessionView {
   return {
     session,
@@ -154,368 +150,440 @@ function view(session: string, messages: Message[], extra: Partial<SessionView> 
     turn: null,
     asks: [],
     queue: { steers: 0, follow_ups: 0 },
-    model: "claude-code/sonnet",
-    permission_mode: "auto_accept_edits",
-    interaction_mode: "default",
-    usage: { context_tokens: 41_200, context_window: 200_000 },
+    model: "kestrel/large-4",
+    effort: "High",
+    modes: { permission: "supervised", interaction: "default" },
+    usage: { context_tokens: 152_000, context_window: 400_000 },
+    durations: {},
     ...extra,
   };
 }
 
-const TOKEN_DIFF_BLOCK: UiBlock = {
-  kind: "diff",
-  text: "diff: lib/helyx/auth/token.ex",
-  path: "lib/helyx/auth/token.ex",
-  added: 8,
-  removed: 2,
-  hunks: [
-    {
-      header: "@@ -16,4 +16,10 @@",
-      old_start: 16,
-      new_start: 16,
-      lines: [
-        { kind: "context", text: "  def refresh(%__MODULE__{} = token) do", old: 16, new: 16 },
-        { kind: "removed", text: "    if expired?(token), do: fetch_new(token), else: {:ok, token}", old: 17, new: null },
-        { kind: "added", text: "    :global.trans({__MODULE__, token.subject}, fn ->", old: null, new: 17 },
-        { kind: "added", text: "      case expired?(token) do", old: null, new: 18 },
-        { kind: "added", text: "        true -> fetch_new(token)", old: null, new: 19 },
-        { kind: "added", text: "        false -> {:ok, token}", old: null, new: 20 },
-        { kind: "added", text: "      end", old: null, new: 21 },
-        { kind: "added", text: "    end)", old: null, new: 22 },
-        { kind: "context", text: "  end", old: 18, new: 23 },
-      ],
-    },
-  ],
-};
+const REGIONS_TS = `/** The six named regions of the shell. */
+export const REGIONS = [
+  "stageView",
+  "threadFacets",
+  "contextStrip",
+  "inspector",
+  "settings",
+  "commands",
+] as const;
 
-function seed(): { threads: Thread[]; views: Map<string, SessionView> } {
+export type Region = (typeof REGIONS)[number];
+
+/** A region with no contribution draws nothing. */
+export function isEmpty(reg: Registry, region: Region) {
+  return reg[region].length === 0;
+}`;
+
+const PLAN_STEPS = [
+  "Name the six regions in one module",
+  "Move the diff drawer to an Inspector contribution",
+  "Make an empty region draw nothing",
+  "Test the shell with zero contributions",
+  "Delete the four old slot types",
+];
+
+const plan = (done: number): UiBlock => ({ kind: "plan", text: "plan", steps: PLAN_STEPS.map((text, i) => ({ text, done: i < done })) });
+
+const STREAM = [
+  "The registry now returns an empty list for a region with no contribution, ",
+  "and the shell draws no frame for it. ",
+  "I removed the three placeholder headers that showed in the bare shell.\n\n",
+  "```ts\nexport function isEmpty(reg: Registry, region: Region) {\n  return reg[region].length === 0;\n}\n```\n\n",
+  "The new test mounts the shell with zero contributions and checks each region:\n\n",
+  "- `Inspector` draws no card and no titlebar toggle.\n",
+  "- `Context strip` draws no row under the composer.\n",
+  "- `Stage view` adds no item to the sidebar.\n\n",
+  "I am running the suite now.",
+];
+
+function seed(): { threads: Thread[]; facts: Record<string, WorkspaceFacts>; views: Map<string, SessionView> } {
   const t = now();
-  const threads: Thread[] = [
-    thread({
-      session: "s-auth",
-      title: "Fix auth token refresh race",
-      cwd: "/Users/dev/code/helyx-v3",
-      branch: "helyx/auth-race",
-      worktree: true,
-      status: "waiting",
-      active_at: t - 40,
-      dirty: 3,
-      inbox: { state: "waiting", unread: true },
-    }),
-    thread({
-      session: "s-release",
-      title: "Release checklist v0.9",
-      cwd: "/Users/dev/code/helyx-v3",
-      status: "waiting",
-      active_at: t - 300,
-      inbox: { pinned: true, state: "waiting" },
-    }),
-    thread({
-      session: "s-ux",
-      title: "Redesign Helyx Code UX",
-      cwd: "/Users/dev/code/helyx-v3",
-      branch: "t3/helyx-code-desktop",
-      status: "running",
-      active_at: t - 5,
-      dirty: 12,
-      inbox: { state: "working" },
-    }),
-    thread({
-      session: "s-db",
-      title: "Pick a store for usage metrics",
-      cwd: "/Users/dev/code/api-server",
-      model: "codex/gpt-5.5-codex",
-      status: "waiting",
-      active_at: t - 900,
-      inbox: { state: "waiting" },
-    }),
-    thread({
-      session: "s-ckpt",
-      title: "Wire checkpoints into the drawer",
-      cwd: "/Users/dev/code/helyx-v3",
-      active_at: t - 3_600,
-      inbox: { unread: true },
-    }),
-    thread({
-      session: "s-oauth",
-      title: "OAuth callback handler",
-      cwd: "/Users/dev/code/api-server",
-      branch: "helyx/oauth-callback",
-      worktree: true,
-      model: "codex/gpt-5.5-codex",
-      active_at: t - 7_200,
-      dirty: 2,
-    }),
-    thread({
-      session: "s-pin",
-      title: "Pinned: design tokens audit",
-      cwd: "/Users/dev/code/helyx-v3",
-      active_at: t - 86_400,
-      inbox: { pinned: true },
-    }),
-    thread({
-      session: "s-old1",
-      title: "Bump Req to 0.5",
-      cwd: "/Users/dev/code/api-server",
-      active_at: t - 3 * 86_400,
-      inbox: { state: "settled", settled_at: t - 3 * 86_400 },
-    }),
-    thread({
-      session: "s-old2",
-      title: "Flaky websocket reconnect test",
-      cwd: "/Users/dev/code/helyx-v3",
-      active_at: t - 5 * 86_400,
-      inbox: { state: "settled", settled_at: t - 5 * 86_400 },
-    }),
+  const helyx = PROJECTS[0].id;
+  const ledger = PROJECTS[1].id;
+  const notes = PROJECTS[2].id;
+  const seeds: Seed[] = [
+    { session: "s-regions", title: "Split the shell into six regions", project: helyx, status: "running", active_at: t - 5, facts: { branch: "wt/shell-regions", dirty: 3 }, inbox: { state: "working" } },
+    { session: "s-pairing", title: "Fix auth race in pairing", project: helyx, status: "waiting", active_at: t - 120, facts: { branch: "wt/pairing-race", dirty: 2 }, inbox: { state: "waiting" } },
+    { session: "s-checkpoints", title: "Wire turn checkpoints", project: helyx, active_at: t - 3_600, facts: { branch: "wt/turn-checkpoints", dirty: 3 }, inbox: { unread: true } },
+    { session: "s-replay", title: "Replay ring bounds", project: helyx, active_at: t - 3 * 3_600, facts: { branch: "wt/replay-ring" }, inbox: { pinned: true } },
+    { session: "s-oauth", title: "OAuth callback retries", project: ledger, model: "orrery/flash-2", active_at: t - 86_400, facts: { branch: "main", worktree: false } },
+    { session: "s-secrets", title: "Rotate webhook secrets", project: ledger, status: "waiting", active_at: t - 540, facts: { branch: "wt/rotate-secrets" }, inbox: { state: "waiting" } },
+    { session: "s-store", title: "Pick a store for usage metrics", project: ledger, model: "orrery/pro-2", status: "waiting", active_at: t - 900, facts: { branch: "wt/usage-store" }, inbox: { state: "waiting" } },
+    { session: "s-settlement", title: "Document the settlement job", project: ledger, active_at: t - 2 * 86_400, facts: { branch: "wt/settlement-docs" } },
+    { session: "s-notebooks", title: "Import 2025 notebooks", project: notes, model: "local/halcyon-14b", active_at: t - 4 * 86_400, facts: { branch: "wt/import-2025" } },
+    { session: "s-snooze1", title: "Upgrade the release workflow", project: helyx, active_at: t - 5 * 86_400, facts: { branch: "wt/release-flow" }, inbox: { snoozed_until: t + 86_400 } },
+    { session: "s-snooze2", title: "Audit the webhook retries", project: ledger, active_at: t - 6 * 86_400, facts: { branch: "wt/webhook-audit" }, inbox: { snoozed_until: t + 3 * 86_400 } },
+    { session: "s-old1", title: "Bump the HTTP client", project: ledger, active_at: t - 8 * 86_400, facts: { branch: "main", worktree: false }, inbox: { state: "settled", settled_at: t - 7 * 86_400 } },
+    { session: "s-old2", title: "Flaky reconnect test", project: helyx, active_at: t - 9 * 86_400, facts: { branch: "wt/reconnect-test" }, inbox: { state: "settled", settled_at: t - 8 * 86_400 } },
+    { session: "s-old3", title: "Index the 2024 notebooks", project: notes, active_at: t - 12 * 86_400, facts: { branch: "wt/index-2024" }, inbox: { state: "settled", settled_at: t - 11 * 86_400 } },
+    { session: "s-sub1", title: "Find every call site of the old slots", project: helyx, status: "running", active_at: t - 20, parent: { session: "s-regions", kind: "child" }, facts: { branch: "wt/shell-regions" }, inbox: { state: "working" } },
+    { session: "s-sub2", title: "Review the zero-contribution test", project: helyx, active_at: t - 200, parent: { session: "s-regions", kind: "child" }, facts: { branch: "wt/shell-regions" } },
   ];
+
+  const facts: Record<string, WorkspaceFacts> = {};
+  const threads = seeds.map((s): Thread => {
+    const worktree = s.facts?.worktree ?? true;
+    facts[s.session] = {
+      cwd: worktree ? `${s.project}/.worktrees/${(s.facts?.branch ?? "wt/x").replace("wt/", "")}` : s.project!,
+      branch: s.facts?.branch ?? "main",
+      worktree,
+      dirty: s.facts?.dirty ?? 0,
+    };
+    return {
+      session: s.session,
+      title: s.title,
+      project: s.project ?? null,
+      parent: s.parent ?? null,
+      model: s.model ?? "kestrel/large-4",
+      status: s.status ?? "idle",
+      active_at: s.active_at ?? t - 600,
+      inbox: { pinned: false, snoozed_until: null, settled_at: null, archived_at: null, state: "active", unread: false, ...s.inbox },
+    };
+  });
 
   const views = new Map<string, SessionView>();
 
-  const authAsk: Ask = {
-    ask_id: "ask-1",
-    call_id: "c-auth-3",
+  views.set(
+    "s-regions",
+    view(
+      "s-regions",
+      [
+        user("g1", "Split the desktop shell into the six named regions. Move the diff drawer behind an Inspector contribution."),
+        ...work("g2", "", [
+          ["read", { path: "clients/desktop/src/shell/slots.ts" }, "// The 4 extension slots of the bare shell…"],
+          ["grep", { pattern: "drawerTabs" }, "src/App.tsx:479\nsrc/shell/slots.ts:92"],
+          ["read", { path: "clients/desktop/src/App.tsx" }, "export function App() {…}"],
+          ["write", { path: "clients/desktop/src/shell/regions.ts" }, REGIONS_TS, [plan(2)]],
+          ["edit", { path: "clients/desktop/src/shell/codingAgent.tsx" }, "Edited clients/desktop/src/shell/codingAgent.tsx"],
+          ["edit", { path: "clients/desktop/src/App.tsx" }, "Edited clients/desktop/src/App.tsx"],
+          ["bash", { command: "npm run typecheck" }, "> helyx-code@0.1.0 typecheck\n> tsc --noEmit\n"],
+        ]),
+        assistant(
+          "g3",
+          "The shell now has six named regions in `clients/desktop/src/shell/regions.ts`. The diff drawer is one Inspector contribution of Helyx Code. The bare shell does not know that it exists.\n\n- `Stage view`, `Thread facets`, `Context strip`, `Inspector`, `Settings`, `Commands`\n- A contribution is data first. Only `Stage view` and the Inspector detail take a component.",
+        ),
+        user("g4", "Good. Now make a region with no contribution render nothing, and add a test."),
+        assistant("g5-a", "", [
+          { id: "g5-c0", name: "read", args: { path: "clients/desktop/src/shell/regions.ts" } },
+          { id: "g5-c1", name: "grep", args: { pattern: "isEmpty\\(" } },
+          { id: "g5-c2", name: "edit", args: { path: "clients/desktop/src/shell/regions.ts" } },
+          { id: "g5-c3", name: "bash", args: { command: "npm test -- regions" } },
+        ]),
+        result("g5-r0", "g5-c0", "read", REGIONS_TS),
+        result("g5-r1", "g5-c1", "grep", "src/shell/regions.ts:14"),
+        result("g5-r2", "g5-c2", "edit", "Edited clients/desktop/src/shell/regions.ts", [plan(3)]),
+      ],
+      { turn: { id: "turn-regions-2", partial: null, elapsed_ms: 18_000 }, durations: { g1: 42_000 }, usage: { context_tokens: 152_000, context_window: 400_000 } },
+    ),
+  );
+
+  const pairingAsk: Ask = {
+    ask_id: "ask-pairing",
+    call_id: "p3-c0",
     tool: "bash",
     request: {
       kind: "approval",
-      text: "Run mix test test/helyx/auth",
+      text: "A shell loop is outside the rules of this permission mode. It runs in wt/pairing-race and changes no file.",
       tool: "bash",
       provider: null,
-      arguments: JSON.stringify({ command: "mix test test/helyx/auth --trace", timeout: 120 }, null, 2),
+      arguments: "for i in $(seq 1 200); do mix test test/helyx/pairing_test.exs --seed $i || break; done",
     },
   };
   views.set(
-    "s-auth",
+    "s-pairing",
     view(
-      "s-auth",
+      "s-pairing",
       [
-        user("a1", "Two requests that refresh the same expired token at once both call the provider. Make refresh single-flight and add a test."),
-        {
-          id: "a2",
-          role: "assistant",
-          content: [
-            { type: "thinking", thinking: "The race is in `Token.refresh/1`: both callers see `expired?` true. A per-subject lock with `:global.trans` keeps it simple and works across nodes." },
-            { type: "text", text: "I'll look at the token module and its callers first." },
-            { type: "tool_call", id: "c-auth-1", name: "read", arguments: { path: "lib/helyx/auth/token.ex" } },
-            { type: "tool_call", id: "c-auth-2", name: "grep", arguments: { pattern: "Token.refresh", path: "lib/" } },
-          ],
-        },
-        result("a3", "c-auth-1", "read", "defmodule Helyx.Auth.Token do\n  ...\nend"),
-        result("a4", "c-auth-2", "grep", "lib/helyx/auth/session.ex:21\nlib/helyx/auth/plug.ex:44"),
-        assistant("a5", "", [{ id: "c-auth-4", name: "edit", args: { path: "lib/helyx/auth/token.ex" } }]),
-        result("a6", "c-auth-4", "edit", "Edited lib/helyx/auth/token.ex", [TOKEN_DIFF_BLOCK]),
+        user("p1", "Two phones that pair at the same moment sometimes both get the token. Find the race and fix it."),
+        ...work("p2", "", [
+          ["read", { path: "plugins/bundled/lib/helyx/pairing.ex" }, "defmodule Helyx.Pairing do…"],
+          ["grep", { pattern: "claim_code" }, "plugins/bundled/lib/helyx/pairing.ex:41"],
+          ["edit", { path: "plugins/bundled/lib/helyx/pairing.ex" }, "Edited plugins/bundled/lib/helyx/pairing.ex"],
+          ["edit", { path: "plugins/bundled/test/helyx/pairing_test.exs" }, "Edited plugins/bundled/test/helyx/pairing_test.exs"],
+        ]),
         assistant(
-          "a7",
-          "The refresh now takes a **per-subject lock**, so only the first caller fetches a new token; the others read it.\n\nI added `test/helyx/auth/token_test.exs` and want to run the auth tests:",
-          [{ id: "c-auth-3", name: "bash", args: { command: "mix test test/helyx/auth --trace" } }],
+          "p3",
+          "The race is in `claim_code/2`. Two calls read the code as unclaimed before the first call writes. I moved the read and the write into one `GenServer.call`, and I added a test that claims one code from 50 tasks.\n\nI want to run the pairing tests 200 times with different seeds to make sure the fix holds.",
+          [{ id: "p3-c0", name: "bash", args: { command: pairingAsk.request.kind === "approval" ? pairingAsk.request.arguments : "" } }],
         ),
       ],
-      { asks: [authAsk] },
+      { asks: [pairingAsk], turn: { id: "turn-pairing-1", partial: null, elapsed_ms: 72_000 } },
     ),
   );
 
   views.set(
-    "s-release",
+    "s-secrets",
     view(
-      "s-release",
+      "s-secrets",
       [
-        user("r1", "Run the release checklist for v0.9 and publish the Hex package."),
-        {
-          id: "r2",
-          role: "assistant",
-          content: [
-            { type: "text", text: "The changelog, version bump, and docs build are done. Publishing needs your Hex API key." },
-            { type: "tool_call", id: "c-rel-1", name: "request_secret", arguments: { label: "HEX_API_KEY", delivery: "file" } },
-          ],
-        },
-      ],
-      {
-        asks: [
-          {
-            ask_id: "ask-2",
-            call_id: "c-rel-1",
-            tool: "request_secret",
-            request: { kind: "secret", text: "secret: HEX_API_KEY", label: "HEX_API_KEY", hint: "hex.pm → Dashboard → Keys → Generate (api:write)", delivery: "file" },
-          },
-        ],
-      },
-    ),
-  );
-
-  views.set(
-    "s-db",
-    view(
-      "s-db",
-      [user("d1", "We need to store per-request usage metrics. Propose a store and wire it in.")],
-      {
-        model: "codex/gpt-5.5-codex",
-        interaction_mode: "plan",
-        asks: [
-          {
-            ask_id: "ask-3",
-            call_id: "c-db-1",
-            tool: "question",
-            request: {
-              kind: "form",
-              text: "Two choices before I plan the store",
-              questions: [
-                {
-                  header: "Store",
-                  question: "Where should usage metrics live?",
-                  multi_select: false,
-                  options: [
-                    { label: "SQLite (Hub)", description: "Same file as the Hub records; no new service" },
-                    { label: "Postgres", description: "The api-server database; needs a migration" },
-                    { label: "ClickHouse", description: "Columnar; best for large volumes, a new service" },
-                  ],
-                },
-                {
-                  header: "Keep",
-                  question: "Which dimensions do you need?",
-                  multi_select: true,
-                  options: [
-                    { label: "Model", description: "Provider and model ref" },
-                    { label: "Tokens", description: "Input, output, and cache tokens" },
-                    { label: "Cost", description: "Cost in USD at the time of the call" },
-                  ],
-                },
-              ],
-            },
-          },
-        ],
-      },
-    ),
-  );
-
-  views.set(
-    "s-ux",
-    view(
-      "s-ux",
-      [
-        user("u1", "Build the v1 desktop shell: sidebar inbox, transcript, composer, and the diff drawer."),
-        {
-          id: "u2",
-          role: "assistant",
-          content: [
-            { type: "thinking", thinking: "Start from the design tokens, then the shell layout, then each surface." },
-            { type: "text", text: "## Plan\n\nI'll build the shell in three passes:\n\n1. **Tokens** — dark and light palettes, type scale\n2. **Layout** — titlebar, sidebar, stage, drawer\n3. **Surfaces** — transcript, composer, asks\n\nFirst I read the scope docs." },
-            { type: "tool_call", id: "c-ux-1", name: "read", arguments: { path: "docs/features/helyx-code-ux-scope.md" } },
-            { type: "tool_call", id: "c-ux-2", name: "read", arguments: { path: "docs/features/helyx-code-design.md" } },
-            { type: "tool_call", id: "c-ux-3", name: "bash", arguments: { command: "ls clients/desktop/src" } },
-            { type: "tool_call", id: "c-ux-4", name: "write", arguments: { path: "clients/desktop/src/styles/tokens.css" } },
-          ],
-        },
-        result("u3", "c-ux-1", "read", "# Helyx Code — Product UX…"),
-        result("u4", "c-ux-2", "read", "# Helyx Code — Desktop UX…"),
-        result("u5", "c-ux-3", "bash", "ls: clients/desktop/src: No such file or directory", undefined, true),
-        result("u6", "c-ux-4", "write", "Wrote 212 lines", [
-          { kind: "plan", text: "plan", steps: [
-            { text: "Design tokens (dark + light)", done: true },
-            { text: "Shell layout and titlebar", done: true },
-            { text: "Transcript and composer", done: false },
-            { text: "Diff & Git drawer", done: false },
-          ] },
-          { kind: "todo", text: "todo", items: [
-            { text: "Contrast check every text pair", status: "done" },
-            { text: "Keyboard shortcuts table", status: "in_progress" },
-            { text: "Browser preview mode", status: "pending" },
-          ] },
+        user("w1", "Rotate the webhook signing key for ledger-api and update the staging config."),
+        ...work("w2", "", [
+          ["read", { path: "config/runtime.exs" }, "import Config…"],
+          ["grep", { pattern: "WEBHOOK_SIGNING_KEY" }, "config/runtime.exs:18"],
+          ["edit", { path: "config/runtime.exs" }, "Edited config/runtime.exs"],
         ]),
-        assistant("u7", "Tokens are in. A quick sketch of the layout:\n\n```text\n┌ titlebar ───────────────────────────┐\n│ sidebar │ transcript      │ drawer  │\n│         │ composer        │         │\n└─────────────────────────────────────┘\n```\n\nNow the shell component:\n\n```tsx\nexport function Shell({ children }: { children: ReactNode }) {\n  return <div className=\"shell\">{children}</div>;\n}\n```\n\nSee [the design doc](https://example.com/design) for the measures."),
+        assistant("w3", "The config now reads the key from the server keychain and accepts the old key for 24 hours. I need the new key value to finish.", [
+          { id: "w3-c0", name: "request_secret", args: { label: "WEBHOOK_SIGNING_KEY", delivery: "file" } },
+        ]),
       ],
       {
-        turn: { id: "turn-ux-2", partial: null, elapsed_ms: 18_000 },
-        usage: { context_tokens: 96_400, context_window: 200_000 },
+        turn: { id: "turn-secrets-1", partial: null, elapsed_ms: 24_000 },
+        asks: [
+          {
+            ask_id: "ask-secret",
+            call_id: "w3-c0",
+            tool: "request_secret",
+            request: { kind: "secret", text: "secret: WEBHOOK_SIGNING_KEY", label: "WEBHOOK_SIGNING_KEY", hint: "For ledger-api staging. The value goes to a file that only the agent process reads. The model does not see it.", delivery: "file" },
+          },
+        ],
       },
     ),
   );
 
   views.set(
-    "s-ckpt",
-    view("s-ckpt", [
-      user("k1", "Add the checkpoints timeline to the drawer."),
-      assistant("k2", "Done. The drawer lists turn checkpoints newest first; **Restore** asks for confirmation and then resets the work tree.\n\n- `checkpoints_list` feeds the timeline\n- `checkpoints_diff` previews against the work tree\n- `checkpoints_restore` restores files"),
-    ]),
+    "s-store",
+    view("s-store", [user("d1", "We need to store usage metrics for each request. Propose a store and wire it in.")], {
+      model: "orrery/pro-2",
+      effort: "High",
+      modes: { permission: "supervised", interaction: "plan" },
+      turn: { id: "turn-store-1", partial: null, elapsed_ms: 9_000 },
+      asks: [
+        {
+          ask_id: "ask-form",
+          call_id: "d2-c0",
+          tool: "question",
+          request: {
+            kind: "form",
+            text: "Two choices before I plan the store",
+            questions: [
+              {
+                header: "Store",
+                question: "Where do the usage metrics live?",
+                multi_select: false,
+                options: [
+                  { label: "SQLite", description: "The file of the server. No new service." },
+                  { label: "Postgres", description: "The database of ledger-api. Needs a migration." },
+                  { label: "A column store", description: "Best for large volumes. A new service." },
+                ],
+              },
+              {
+                header: "Keep",
+                question: "Which dimensions do you need?",
+                multi_select: true,
+                options: [
+                  { label: "Model", description: "The provider and the model ref." },
+                  { label: "Tokens", description: "Input, output, and cache tokens." },
+                  { label: "Cost", description: "The cost at the time of the call." },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    }),
   );
-  for (const t of threads) if (!views.has(t.session)) views.set(t.session, view(t.session, [user(t.session + "-1", t.title), assistant(t.session + "-2", `Finished: ${t.title}.`)], { model: t.model }));
-  return { threads, views };
+
+  views.set(
+    "s-checkpoints",
+    view(
+      "s-checkpoints",
+      [
+        user("k1", "Let a turn restore its files, its conversation, or both. Refuse while a turn is open."),
+        ...work("k2", "", [
+          ["read", { path: "lib/helyx/checkpoint.ex" }, "defmodule Helyx.Checkpoint do…"],
+          ["read", { path: "lib/helyx/session.ex" }, "defmodule Helyx.Session do…"],
+          ["edit", { path: "lib/helyx/checkpoint.ex" }, "Edited lib/helyx/checkpoint.ex", [diffBlock(CHECKPOINT_EX), plan(5)]],
+          ["edit", { path: "lib/helyx/session.ex" }, "Edited lib/helyx/session.ex", [diffBlock(SESSION_EX)]],
+          ["write", { path: "test/helyx/checkpoint_test.exs" }, "Wrote 5 lines", [diffBlock(CHECKPOINT_TEST)]],
+          ["bash", { command: "mix test test/helyx/checkpoint_test.exs" }, "..............\n\nFinished in 0.4 seconds\n14 tests, 0 failures"],
+        ]),
+        assistant(
+          "k3",
+          "`Checkpoint.restore/2` now takes a scope. The default restores the files and the conversation. `:conversation` keeps the files. A session with an open turn answers `{:error, :turn_open}`.\n\nThe change is in `lib/helyx/checkpoint.ex` and `lib/helyx/session.ex`. 14 tests pass.",
+        ),
+      ],
+      { durations: { k1: 125_000 }, usage: { context_tokens: 88_000, context_window: 400_000 } },
+    ),
+  );
+
+  views.set(
+    "s-replay",
+    view(
+      "s-replay",
+      [
+        user("y1", "What bounds the replay ring, and what does a client get when it falls behind?"),
+        ...work("y2", "", [
+          ["read", { path: "docs/features/replay-ring.md" }, "# Replay ring…"],
+          ["read", { path: "lib/helyx/session/ring.ex" }, "defmodule Helyx.Session.Ring do\n  @max_events 2_048\n  @max_bytes 4 * 1024 * 1024\nend"],
+          ["grep", { pattern: "@max_events" }, "lib/helyx/session/ring.ex:2"],
+        ]),
+        assistant(
+          "y3",
+          "The ring holds the last 2,048 events of a session instance. A client that asks for a sequence number older than the ring gets a fresh snapshot, not an error.\n\n| Bound | Value | Where |\n|---|---|---|\n| Events held | 2,048 | `ring.ex` |\n| Bytes held | 4 MiB | `ring.ex` |\n| On overflow | Snapshot | `session.ex` |",
+        ),
+      ],
+      { model: "kestrel/medium-4", effort: "Medium", durations: { y1: 11_000 }, usage: { context_tokens: 24_000, context_window: 200_000 } },
+    ),
+  );
+
+  for (const th of threads) {
+    if (views.has(th.session)) continue;
+    const efforts: Record<string, string | null> = { "orrery/flash-2": "Low", "local/halcyon-14b": null };
+    views.set(
+      th.session,
+      view(th.session, [user(`${th.session}-1`, `${th.title}.`), assistant(`${th.session}-2`, `Done: ${th.title.toLowerCase()}.`)], {
+        model: th.model,
+        effort: th.model in efforts ? efforts[th.model] : "High",
+        durations: { [`${th.session}-1`]: 14_000 },
+      }),
+    );
+  }
+  return { threads, facts, views };
 }
 
-const UX_STREAM = [
-  "Writing the shell component now. ",
-  "The titlebar keeps a 76px inset for the traffic lights, ",
-  "the sidebar is 260px, ",
-  "and the drawer overlays the transcript below 1200px.\n\n",
-  "Next: the composer with its model, permission, and plan controls.",
-];
-
 export function createMockBridge(): Bridge {
-  const { threads, views } = seed();
+  const { threads, facts, views } = seed();
+  const full = ["Low", "Medium", "High", "Max"];
+  const mid = ["Low", "Medium", "High"];
   const state: DesktopState = {
     server: { kind: "starting" },
     providers: [
-      { id: "claude-code", harness: true, available: true, models: ["sonnet", "opus", "haiku"] },
-      { id: "codex", harness: true, available: true, models: ["gpt-5.5-codex", "gpt-5.5-mini"] },
-      { id: "opencode", harness: true, available: false, models: [], setup_command: "curl -fsSL https://opencode.ai/install | bash && opencode auth login" },
-      { id: "antigravity", harness: true, available: false, models: [], setup_command: "npm i -g @google/antigravity && antigravity login" },
-      { id: "grok", harness: true, available: false, models: [], setup_command: "npm i -g @xai/grok-build && grok login" },
+      {
+        id: "kestrel",
+        name: "Kestrel",
+        harness: true,
+        available: true,
+        billing: "Subscription",
+        limit: { text: "62% of weekly limit", reached: false },
+        models: ["large-4", "medium-4", "small-4"],
+        model_info: {
+          "large-4": { name: "Kestrel Large 4", context_window: 400_000, efforts: full },
+          "medium-4": { name: "Kestrel Medium 4", context_window: 200_000, efforts: mid },
+          "small-4": { name: "Kestrel Small 4", context_window: 200_000 },
+        },
+      },
+      {
+        id: "orrery",
+        name: "Orrery",
+        harness: false,
+        available: true,
+        billing: "Pay per token",
+        limit: { text: "$4.18 this month", reached: false },
+        models: ["pro-2", "flash-2", "flash-lite"],
+        model_info: {
+          "pro-2": { name: "Orrery Pro 2", context_window: 1_000_000, efforts: ["Low", "High"] },
+          "flash-2": { name: "Orrery Flash 2", context_window: 1_000_000, efforts: ["Off", "Low", "High"] },
+          "flash-lite": { name: "Orrery Flash Lite", context_window: 128_000 },
+        },
+      },
+      {
+        id: "tessera",
+        name: "Tessera",
+        harness: true,
+        available: true,
+        billing: "Subscription",
+        limit: { text: "Limit reached, resets 14:00", reached: true },
+        models: ["code-3", "code-mini"],
+        model_info: {
+          "code-3": { name: "Tessera Code 3", context_window: 256_000, efforts: mid },
+          "code-mini": { name: "Tessera Code Mini", context_window: 128_000 },
+        },
+      },
+      {
+        id: "local",
+        name: "On this machine",
+        harness: false,
+        available: true,
+        billing: "Free",
+        limit: { text: "2 models loaded", reached: false },
+        models: ["halcyon-14b", "finch-4b"],
+        model_info: {
+          "halcyon-14b": { name: "Halcyon 14B", context_window: 32_000 },
+          "finch-4b": { name: "Finch 4B", context_window: 16_000 },
+        },
+      },
+      { id: "lumen", name: "Lumen", harness: true, available: false, models: [], setup_command: "lumen auth login" },
       { id: "fake", harness: false, available: true, models: ["echo"] },
     ],
+    projects: PROJECTS.map((p) => ({ ...p })),
     threads,
-    initial_cwd: "/Users/dev/code/helyx-v3",
-    recent_projects: ["/Users/dev/code/helyx-v3", "/Users/dev/code/api-server", "/Users/dev/notes"],
-    git_projects: { "/Users/dev/code/helyx-v3": true, "/Users/dev/code/api-server": true, "/Users/dev/notes": false },
     followed: null,
     pairing: {
       link: "helyx://pair?host=192.168.1.20:4317&fp=sha256:9f86d081884c7d65&token=prev-7Q2M",
       pin: "482 913",
-      devices: [{ name: "iPhone 17 Pro", paired_at: now() - 12 * 86_400 }],
+      devices: [{ name: "Phone of dev", paired_at: now() - 12 * 86_400 }],
+    },
+    workspaces: {
+      threads: facts,
+      projects: Object.fromEntries(PROJECTS.map((p) => [p.id, { path: p.id, git: true }])),
+      initial: PROJECTS[0].id,
     },
   };
   const stateListeners = new Set<(s: DesktopState) => void>();
+  const committed = new Set<string>();
   let followed: string | null = null;
   let streamTimer: ReturnType<typeof setInterval> | null = null;
+  const started = new Map<string, number>();
 
+  const snapshot = () => {
+    const v = followed ? views.get(followed) ?? null : null;
+    if (v?.turn && started.has(v.session)) v.turn.elapsed_ms = Date.now() - started.get(v.session)!;
+    state.followed = v;
+    return structuredClone(state);
+  };
   const emit = () => {
-    state.followed = followed ? views.get(followed) ?? null : null;
-    const snapshot = structuredClone(state);
-    stateListeners.forEach((l) => l(snapshot));
+    const s = snapshot();
+    stateListeners.forEach((l) => l(s));
   };
   const threadOf = (session: string) => state.threads.find((t) => t.session === session);
   const touch = (session: string, patch: Partial<Thread>) => {
     const t = threadOf(session);
     if (t) Object.assign(t, patch, { active_at: now() });
   };
+  const lastPrompt = (v: SessionView) => [...v.messages].reverse().find((m) => m.role === "user")?.id ?? "";
 
   // The server comes up a moment after launch, like `helyx serve` would.
   setTimeout(() => {
     state.server = { kind: "connected", remote: null };
     emit();
-  }, 700);
+  }, 300);
 
-  function streamTurn(session: string, chunks: string[], then?: () => void) {
+  function endTurn(session: string) {
+    const v = views.get(session)!;
+    if (!v.turn) return;
+    if (v.turn.partial) v.messages.push(v.turn.partial);
+    const key = lastPrompt(v);
+    if (key) v.durations = { ...v.durations, [key]: Date.now() - (started.get(session) ?? Date.now()) };
+    started.delete(session);
+    v.turn = null;
+    v.queue = { steers: 0, follow_ups: 0 };
+    const t = threadOf(session)!;
+    touch(session, { status: "idle", inbox: { ...t.inbox, state: "active", unread: followed !== session } });
+  }
+
+  function streamTurn(session: string, chunks: string[], elapsed = 0, hold = 0) {
     const v = views.get(session)!;
     const turnId = `turn-${Date.now()}`;
     const partial: Message = { id: `${turnId}-m`, role: "assistant", content: [{ type: "text", text: "" }] };
-    v.turn = { id: turnId, partial, elapsed_ms: 0 };
+    v.turn = { id: turnId, partial, elapsed_ms: elapsed };
+    started.set(session, Date.now() - elapsed);
     touch(session, { status: "running", inbox: { ...threadOf(session)!.inbox, state: "working" } });
     let i = 0;
+    let held = 0;
     if (streamTimer) clearInterval(streamTimer);
     streamTimer = setInterval(() => {
       if (!v.turn) {
         clearInterval(streamTimer!);
         return;
       }
-      v.turn.elapsed_ms += 450;
       if (i < chunks.length) {
         (partial.content[0] as { text: string }).text += chunks[i++];
-      } else {
+      } else if (held++ >= hold) {
         clearInterval(streamTimer!);
         streamTimer = null;
-        v.messages.push(partial);
-        v.turn = null;
-        const t = threadOf(session)!;
-        touch(session, { status: "idle", inbox: { ...t.inbox, state: "active", unread: followed !== session } });
-        then?.();
+        endTurn(session);
       }
       emit();
     }, 450);
@@ -524,8 +592,7 @@ export function createMockBridge(): Bridge {
   const bridge: Bridge = {
     preview: true,
     async getSnapshot() {
-      state.followed = followed ? views.get(followed) ?? null : null;
-      return structuredClone(state);
+      return snapshot();
     },
     async onState(handler) {
       stateListeners.add(handler);
@@ -539,34 +606,43 @@ export function createMockBridge(): Bridge {
       const t = threadOf(session);
       if (t) t.inbox.unread = false;
       const v = views.get(session);
-      if (session === "s-ux" && v?.turn && !v.turn.partial) streamTurn(session, UX_STREAM);
+      // The test run of this thread goes on for a while after the text ends.
+      if (session === "s-regions" && v?.turn && !v.turn.partial) streamTurn(session, STREAM, v.turn.elapsed_ms, 60);
       emit();
     },
     async startSession(r) {
       await delay(250);
       const session = `s-${Date.now().toString(36)}`;
       const title = r.prompt.split("\n")[0].slice(0, 60) || "New thread";
-      state.threads.push(
-        thread({
-          session,
-          title,
-          cwd: r.cwd,
-          branch: r.worktree ? `helyx/${r.worktree.branch}` : state.git_projects[r.cwd] ? "main" : null,
+      state.threads.push({
+        session,
+        title,
+        project: r.project ?? null,
+        parent: null,
+        model: r.model,
+        status: "idle",
+        active_at: now(),
+        inbox: { pinned: false, snoozed_until: null, settled_at: null, archived_at: null, state: "active", unread: false },
+      });
+      if (r.cwd) {
+        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 28) || session;
+        state.workspaces.threads[session] = {
+          cwd: r.worktree ? `${r.cwd}/.worktrees/${slug}` : r.cwd,
+          branch: r.worktree ? `wt/${slug}` : "main",
           worktree: !!r.worktree,
-          model: r.model,
-          active_at: now(),
-        }),
-      );
-      views.set(session, view(session, [user(`${session}-u`, r.prompt)], { model: r.model, permission_mode: r.permissionMode, interaction_mode: r.interactionMode }));
+          dirty: 0,
+        };
+      }
+      views.set(session, view(session, [user(`${session}-u`, r.prompt)], { model: r.model, effort: r.effort ?? null, modes: r.modes ?? {}, usage: null }));
       followed = session;
       emit();
       streamTurn(session, [
         "Sure. ",
-        "Here is how I would start:\n\n",
+        "Here is how I start:\n\n",
         "1. Read the relevant modules\n",
         "2. Write a failing test\n",
         "3. Make the change and run the suite\n\n",
-        "I am in **preview mode**, so this reply is canned.",
+        "This is **Browser Preview Mode**, so this answer is canned.",
       ]);
       return { session };
     },
@@ -578,14 +654,14 @@ export function createMockBridge(): Bridge {
       await delay(200);
       if (delivery === "aside") {
         await delay(500);
-        return { kind: "aside", answer: `Short answer, from the fast utility model: **${text.slice(0, 80)}** — the main turn keeps running; nothing here enters its context.` };
+        return { kind: "aside", answer: `A short answer from the utility model: **${text.slice(0, 80)}**. The turn goes on. Nothing here enters its context.` };
       }
       if (delivery === "handoff") {
         const t = threadOf(session);
         return {
           kind: "handoff",
           source_session: session,
-          prompt: `Continue "${t?.title ?? session}" in a fresh thread.\n\n## Goal\n${text || "Finish the remaining work."}\n\n## Where we are\n- The token refresh takes a per-subject lock\n- A concurrency test covers it\n\n## Next\n- Run the auth suite\n- Commit and open a PR`,
+          prompt: `Continue "${t?.title ?? session}" in a new thread.\n\n## Goal\n${text || "Finish the remaining work."}\n\n## Where we are\n- The change is made and the tests pass\n\n## Next\n- Review the diff\n- Commit and push the branch`,
         };
       }
       const v = views.get(session)!;
@@ -596,7 +672,7 @@ export function createMockBridge(): Bridge {
         return { kind: "queued" };
       }
       emit();
-      streamTurn(session, ["Got it. ", "Working on: ", text.slice(0, 120), "\n\nThis is a canned reply of **Browser Preview Mode**."]);
+      streamTurn(session, ["Got it. ", "I am working on: ", text.slice(0, 120), "\n\nThis is a canned answer of **Browser Preview Mode**."]);
       return { kind: "queued" };
     },
     async answerAsk(session, askId, answer) {
@@ -604,35 +680,32 @@ export function createMockBridge(): Bridge {
       const ask = v.asks.find((a) => a.ask_id === askId);
       v.asks = v.asks.filter((a) => a.ask_id !== askId);
       const t = threadOf(session)!;
+      v.turn = null;
+      started.delete(session);
       touch(session, { status: "idle", inbox: { ...t.inbox, state: "active" } });
       if (ask) {
         const denied = answer === null;
-        v.messages.push(
-          result(`res-${askId}`, ask.call_id, ask.tool, denied ? "Denied by the user" : ask.request.kind === "secret" ? "Wrote the secret to /tmp/helyx-secret-8f2a (0600)" : "ok", undefined, denied),
-        );
+        v.messages.push(result(`res-${askId}`, ask.call_id, ask.tool, denied ? "Denied by the user" : ask.request.kind === "secret" ? "Wrote the secret to a file of mode 0600" : "ok", undefined, denied));
       }
       emit();
-      if (answer !== null) streamTurn(session, ["Thanks. ", "Continuing with your answer."]);
+      if (answer !== null) streamTurn(session, ["Thanks. ", "I continue with your answer."]);
     },
     async abortTurn(session) {
-      const v = views.get(session)!;
       if (streamTimer) clearInterval(streamTimer);
       streamTimer = null;
-      if (v.turn?.partial) v.messages.push(v.turn.partial);
-      v.turn = null;
-      v.queue = { steers: 0, follow_ups: 0 };
-      touch(session, { status: "idle", inbox: { ...threadOf(session)!.inbox, state: "active" } });
+      endTurn(session);
       emit();
     },
-    async setModel(session, model) {
-      views.get(session)!.model = model;
+    async setModel(session, model, effort) {
+      const v = views.get(session)!;
+      v.model = model;
+      v.effort = effort ?? null;
       touch(session, { model });
       emit();
     },
-    async setMode(session, mode) {
+    async setMode(session, modes) {
       const v = views.get(session)!;
-      if (mode.permissionMode) v.permission_mode = mode.permissionMode;
-      if (mode.interactionMode) v.interaction_mode = mode.interactionMode;
+      v.modes = { ...v.modes, ...modes };
       emit();
     },
     async organizeSession(session, action: OrganizeAction) {
@@ -683,51 +756,43 @@ export function createMockBridge(): Bridge {
           .join(" ");
         const at = text.toLowerCase().indexOf(q);
         if (q && at >= 0) {
-          hits.push({ id: t.session, cwd: t.cwd, model: t.model, mtime: t.active_at, snippet: "…" + text.slice(Math.max(0, at - 30), at + q.length + 50) + "…" });
+          hits.push({ id: t.session, cwd: state.workspaces.threads[t.session]?.cwd ?? "", model: t.model, mtime: t.active_at, snippet: "…" + text.slice(Math.max(0, at - 30), at + q.length + 50) + "…" });
         }
       }
       return hits;
     },
-    async gitDiff(_cwd, scope) {
+    async gitDiff(cwd, scope) {
       await delay(150);
-      return {
-        diff: scope === "branch" ? BRANCH_DIFF : UNCOMMITTED_DIFF,
-        truncated: false,
-        files: [
-          { path: "lib/helyx/auth/token.ex", status: "modified", added: 9, removed: 2 },
-          { path: "test/helyx/auth/token_test.exs", status: "untracked", added: null, removed: null },
-          { path: "README.md", status: "modified", added: 1, removed: 1 },
-          ...(scope === "branch" ? [{ path: "lib/helyx/auth/session.ex", status: "modified" as const, added: 2, removed: 0 }] : []),
-        ],
-      };
+      const dirty = Object.values(state.workspaces.threads).some((f) => f.cwd === cwd && f.dirty > 0);
+      if (scope === "branch") return gitDiff(dirty || committed.has(cwd) ? BRANCH_DIFF : "");
+      return gitDiff(dirty ? WORK_DIFF : "");
     },
-    async gitCommit() {
+    async gitCommit(cwd) {
       await delay(300);
-      return "8b9d4e2";
+      committed.add(cwd);
+      for (const [session, f] of Object.entries(state.workspaces.threads)) if (f.cwd === cwd) state.workspaces.threads[session] = { ...f, dirty: 0 };
+      emit();
+      return "4be1d07a9c2e";
     },
     async gitPush() {
       await delay(500);
-      return "To github.com:helyx/helyx.git\n   3f2a1c0..8b9d4e2  helyx/auth-race -> helyx/auth-race";
+      return "To origin\n   3f2a1c0..4be1d07  wt/turn-checkpoints -> wt/turn-checkpoints";
     },
     async checkpointsList(session) {
       await delay(100);
-      const t = Date.now();
       const v = views.get(session);
-      const prompts = (v?.messages ?? []).filter((m) => m.role === "user").map((m) => (m.content[0] as { text: string }).text);
-      const labels = prompts.length ? prompts : ["Initial prompt"];
-      return labels
-        .map((label, i): Checkpoint => ({
-          turn_id: `turn-${i + 1}`,
-          ref_name: `refs/helyx/checkpoints/${session}/turn-${i + 1}`,
-          sha: (0x3f2a1c0 + i * 0x1111).toString(16).slice(0, 7),
-          created_at: t - (labels.length - i) * 6 * 60_000,
-          label,
-        }))
-        .reverse();
+      const prompts = (v?.messages ?? []).filter((m) => m.role === "user").length - (v?.turn ? 1 : 0);
+      const t = Date.now();
+      return Array.from({ length: Math.max(0, prompts) }, (_, i): Checkpoint => ({
+        turn_id: `turn-${i + 1}`,
+        ref_name: `refs/helyx/checkpoints/${session}/turn-${i + 1}`,
+        sha: (0x9f2c41a + i * 0x1a4d3 + session.length * 0x2b1).toString(16).slice(0, 7).padEnd(7, "0"),
+        created_at: t - (prompts - i) * 6 * 60_000,
+      })).reverse();
     },
     async checkpointsDiff() {
       await delay(120);
-      return { diff: CHECKPOINT_DIFF, truncated: false };
+      return { diff: WORK_DIFF, truncated: false };
     },
     async checkpointsRestore() {
       await delay(300);
@@ -738,11 +803,20 @@ export function createMockBridge(): Bridge {
     },
     async openInFinder() {},
     async pickFolder(defaultPath) {
-      const picked = window.prompt("Browser Preview Mode: type a folder path", defaultPath ?? "/Users/dev/code");
+      const picked = window.prompt("Browser Preview Mode: type a folder path", defaultPath ?? ROOT);
       return picked?.trim() || null;
     },
+    async addProject(path) {
+      const name = path.replace(/\/+$/, "").split("/").pop() || path;
+      if (!state.projects.some((p) => p.id === path)) {
+        state.projects.push({ id: path, name });
+        state.workspaces.projects[path] = { path, git: true };
+        emit();
+      }
+      return { id: path, name };
+    },
     async pickFiles() {
-      return ["/Users/dev/code/helyx-v3/docs/features/helyx-code-ux-scope.md"];
+      return [`${PROJECTS[0].id}/docs/features/helyx-design-comp.html`];
     },
   };
   return bridge;

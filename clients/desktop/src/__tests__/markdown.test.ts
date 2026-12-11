@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseInline, parseMarkdown } from "../lib/markdown";
+import { isFilePath, parseInline, parseMarkdown, pathOf } from "../lib/markdown";
 
 describe("parseMarkdown", () => {
   it("reads headings, paragraphs, and rules", () => {
@@ -61,5 +61,43 @@ describe("parseInline", () => {
 
   it("does not read markup inside inline code", () => {
     expect(parseInline("`**x**`")).toEqual([{ type: "code", text: "**x**" }]);
+  });
+});
+
+describe("tables and paths", () => {
+  it("reads a table with its head and its rows", () => {
+    const [intro, table] = parseMarkdown("The bounds:\n\n| Bound | Value |\n|---|---|\n| Events held | 2,048 |\n| On overflow | `snapshot` |\n\nAfter.");
+    expect(intro.type).toBe("paragraph");
+    expect(table).toEqual({
+      type: "table",
+      head: [[{ type: "text", text: "Bound" }], [{ type: "text", text: "Value" }]],
+      rows: [
+        [[{ type: "text", text: "Events held" }], [{ type: "text", text: "2,048" }]],
+        [[{ type: "text", text: "On overflow" }], [{ type: "code", text: "snapshot" }]],
+      ],
+    });
+  });
+
+  it("reads a table that follows a paragraph with no empty line", () => {
+    const blocks = parseMarkdown("The bounds:\n| A | B |\n|---|---|\n| 1 | 2 |");
+    expect(blocks.map((b) => b.type)).toEqual(["paragraph", "table"]);
+  });
+
+  it("keeps a line with a bar as prose when no rule line follows", () => {
+    expect(parseMarkdown("a | b\nc").map((b) => b.type)).toEqual(["paragraph"]);
+  });
+
+  it("knows inline code that names a file", () => {
+    for (const path of ["lib/helyx/session.ex", "clients/desktop/src/shell/regions.ts", "session.ex:21", "README.md", "src/App.tsx:10-24", "bin/helyx"]) {
+      expect(isFilePath(path), path).toBe(path !== "bin/helyx");
+    }
+    for (const code of ["Checkpoint.restore/2", "claim_code/2", "{:error, :turn_open}", "mix test", "Stage view", "GenServer.call", "1.2.3", ":conversation"]) {
+      expect(isFilePath(code), code).toBe(false);
+    }
+  });
+
+  it("drops the line part of a file reference", () => {
+    expect(pathOf("lib/helyx/session.ex:21-40")).toBe("lib/helyx/session.ex");
+    expect(pathOf("README.md")).toBe("README.md");
   });
 });

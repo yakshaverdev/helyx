@@ -1,83 +1,314 @@
-import { describe, expect, it } from "vitest";
-import { mapMenuId, mapSnapshot, type RawAppSnapshot } from "../lib/bridge";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createClientMemory, createTauriBridge, mapMenuId, mapSnapshot, observeTurn, type RawAppSnapshot } from "../lib/bridge";
+import { createMockBridge } from "../lib/mock";
 
-describe("bridge adapter", () => {
-  it("maps native src-tauri menu IDs to frontend MenuIds", () => {
-    expect(mapMenuId("file.new_thread")).toBe("new_thread");
+const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
+let raw: RawAppSnapshot;
+
+vi.mock("@tauri-apps/api/core", () => ({
+  // Each command gives a send id; the next snapshot says that each send is done.
+  invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "get_snapshot") return raw;
+    calls.push({ command, args });
+    const send = calls.length;
+    raw.outcomes.push({ send, state: "ok", reason: null });
+    return send;
+  }),
+}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(async () => null) }));
+
+const INBOX = { pinned: false, snoozedUntil: null, settledAt: null, archivedAt: null, unread: false, state: "active" as const };
+
+function snapshot(partial: Partial<RawAppSnapshot> = {}): RawAppSnapshot {
+  return {
+    revision: 1,
+    dataDir: "/tmp/helyx",
+    initialCwd: "/Users/dev/code/helyx",
+    connection: "connected",
+    hasRecords: true,
+    followed: null,
+    providers: [{ id: "kestrel", harness: true, available: true, models: ["large-4"] }],
+    records: [
+      { session: "s1", project: null, title: "Test Thread", cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", prompt: "Hello", activeAt: 1000, status: "idle", inbox: INBOX },
+      { session: "s2", project: "ledger", title: "", cwd: "/Users/dev/code/ledger-api/.worktrees/x", model: "kestrel/large-4", prompt: "Fix it", activeAt: 900, status: "waiting", parent: { session: "s1", kind: "child" }, inbox: { ...INBOX, pinned: true, state: "waiting" } },
+    ],
+    live: [],
+    saved: [],
+    worktrees: [
+      { path: "/Users/dev/code/helyx", branch: "main", dirty: 2 },
+      { path: "/Users/dev/code/ledger-api/.worktrees/x", branch: "wt/x", dirty: 0 },
+    ],
+    outcomes: [],
+    replies: [],
+    session: null,
+    ...partial,
+  };
+}
+
+const session = (running: boolean): NonNullable<RawAppSnapshot["session"]> => ({
+  id: "s1",
+  model: "kestrel/large-4",
+  running,
+  asks: [],
+  messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "Hello" }] }],
+  partial: null,
+  queue: { steers: 1, followUps: 2 },
+  usage: { contextTokens: 1000, contextWindow: 200_000 },
+});
+
+describe("mapMenuId", () => {
+  it("maps the native menu ids of src-tauri", () => {
     expect(mapMenuId("app.settings")).toBe("settings");
+    expect(mapMenuId("file.new_thread")).toBe("new_thread");
+    expect(mapMenuId("edit.search_threads")).toBe("command_palette");
     expect(mapMenuId("view.diff_drawer")).toBe("diff_drawer");
-    expect(mapMenuId("thread.settle")).toBe("settle");
+    expect(mapMenuId("thread.aside")).toBe("side_chat");
     expect(mapMenuId("unknown.item")).toBeNull();
   });
+});
 
-  it("maps RawAppSnapshot to DesktopState cleanly", () => {
-    const raw: RawAppSnapshot = {
-      revision: 3,
-      dataDir: "/tmp/helyx",
-      initialCwd: "/Users/dev/helyx",
-      connection: "connected",
-      hasRecords: true,
-      followed: "s1",
-      providers: [
-        { id: "claude-code", harness: true, available: true, models: ["claude-code/sonnet"] },
-      ],
-      records: [
-        {
-          session: "s1",
-          project: "helyx",
-          title: "Fix race",
-          cwd: "/Users/dev/helyx",
-          model: "claude-code/sonnet",
-          prompt: "Fix race",
-          activeAt: 1700000000,
-          status: "waiting",
-          inbox: {
-            pinned: true,
-            snoozedUntil: null,
-            settledAt: null,
-            archivedAt: null,
-            unread: true,
-            state: "waiting",
-          },
-        },
-      ],
-      live: [],
-      saved: [],
-      worktrees: [{ path: "/Users/dev/helyx", branch: "main", dirty: 3 }],
-      outcomes: [],
-      replies: [],
-      session: {
-        id: "s1",
-        model: "claude-code/sonnet",
-        running: true,
-        asks: [],
-        messages: [
-          {
-            id: "m1",
-            role: "assistant",
-            content: [
-              { type: "thinking", text: "Checking state" },
-              { type: "text", text: "Done." },
-            ],
-          },
-        ],
-        partial: null,
-        queue: { steers: 1, followUps: 0 },
-        usage: { contextTokens: 1200, contextWindow: 200000 },
-      },
-    };
+describe("mapSnapshot", () => {
+  it("keeps the Workspace facts out of the thread", () => {
+    const state = mapSnapshot(snapshot(), createClientMemory());
+    expect(Object.keys(state.threads[0]).sort()).toEqual(["active_at", "inbox", "model", "parent", "project", "session", "status", "title"]);
+    expect(state.workspaces.threads.s1).toEqual({ cwd: "/Users/dev/code/helyx", branch: "main", worktree: false, dirty: 2 });
+    expect(state.workspaces.threads.s2).toMatchObject({ branch: "wt/x", worktree: true });
+    expect(state.workspaces.initial).toBe("/Users/dev/code/helyx");
+  });
 
-    const state = mapSnapshot(raw, new Map());
+  it("maps the records to threads with their marks", () => {
+    const state = mapSnapshot(snapshot(), createClientMemory());
     expect(state.server).toEqual({ kind: "connected", remote: null });
-    expect(state.initial_cwd).toBe("/Users/dev/helyx");
-    expect(state.threads).toHaveLength(1);
-    expect(state.threads[0].branch).toBe("main");
-    expect(state.threads[0].dirty).toBe(3);
-    expect(state.followed?.messages[0].content[0]).toEqual({
-      type: "thinking",
-      thinking: "Checking state",
-    });
-    expect(state.followed?.queue.steers).toBe(1);
-    expect(state.followed?.usage).toEqual({ context_tokens: 1200, context_window: 200000 });
+    expect(state.threads[0]).toMatchObject({ session: "s1", title: "Test Thread", parent: null, status: "idle" });
+    expect(state.threads[1]).toMatchObject({ title: "Fix it", status: "waiting", parent: { session: "s1", kind: "child" }, inbox: { pinned: true, state: "waiting" } });
+  });
+
+  it("names the project of a thread: the project of the record, else its folder", () => {
+    const state = mapSnapshot(snapshot(), createClientMemory(["/Users/dev/notes"]));
+    expect(state.threads.map((t) => t.project)).toEqual(["/Users/dev/code/helyx", "ledger"]);
+    expect(state.projects).toEqual([
+      { id: "/Users/dev/code/helyx", name: "helyx" },
+      { id: "/Users/dev/notes", name: "notes" },
+      { id: "ledger", name: "ledger" },
+    ]);
+    expect(state.workspaces.projects.ledger.path).toBe("/Users/dev/code/ledger-api/.worktrees/x");
+  });
+
+  it("maps live and saved sessions when the server gives no records", () => {
+    const state = mapSnapshot(
+      snapshot({ hasRecords: false, records: [], live: [{ id: "l1", cwd: "/a", model: "m", running: true }], saved: [{ id: "l1", cwd: "/a", model: "m", mtime: 5, prompt: "dup" }, { id: "v1", cwd: "/b", model: "m", mtime: 7, prompt: "Saved" }] }),
+      createClientMemory(),
+    );
+    expect(state.threads.map((t) => [t.session, t.status, t.title])).toEqual([
+      ["l1", "running", "l1"],
+      ["v1", "stopped", "Saved"],
+    ]);
+  });
+
+  it("maps a provider with no model info", () => {
+    const [provider] = mapSnapshot(snapshot(), createClientMemory()).providers;
+    expect(provider).toEqual({ id: "kestrel", name: undefined, harness: true, available: true, models: ["large-4"], model_info: undefined, billing: undefined, limit: undefined });
+  });
+
+  it("maps the optional model info, as a record or as a list", () => {
+    const info = { name: "Kestrel Large 4", contextWindow: 400_000, efforts: ["Low", "High"] };
+    const expected = { "large-4": { name: "Kestrel Large 4", context_window: 400_000, efforts: ["Low", "High"] } };
+    const base = { id: "kestrel", harness: true, available: true, models: ["large-4"], name: "Kestrel", billing: "Subscription", limit: { text: "62%", reached: false } };
+    const asRecord = mapSnapshot(snapshot({ providers: [{ ...base, modelInfo: { "large-4": info } }] }), createClientMemory()).providers[0];
+    const asList = mapSnapshot(snapshot({ providers: [{ ...base, modelInfo: [{ id: "large-4", ...info }] }] }), createClientMemory()).providers[0];
+    expect(asRecord.model_info).toEqual(expected);
+    expect(asList.model_info).toEqual(expected);
+    expect(asRecord).toMatchObject({ name: "Kestrel", billing: "Subscription", limit: { text: "62%", reached: false } });
+    const noEfforts = mapSnapshot(snapshot({ providers: [{ ...base, modelInfo: { "large-4": { efforts: [] } } }] }), createClientMemory()).providers[0];
+    expect(noEfforts.model_info?.["large-4"].efforts).toBeUndefined();
+  });
+
+  it("maps the followed session with its modes and its effort from the client memory", () => {
+    const memory = createClientMemory();
+    const plain = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
+    expect(plain).toMatchObject({ session: "s1", turn: null, effort: null, modes: { permission: "auto_accept_edits", interaction: "default" }, queue: { steers: 1, follow_ups: 2 }, usage: { context_tokens: 1000, context_window: 200_000 } });
+    memory.modes.set("s1", { permission: "full_access", interaction: "plan" });
+    memory.efforts.set("s1", "High");
+    const set = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
+    expect(set.modes).toEqual({ permission: "full_access", interaction: "plan" });
+    expect(set.effort).toBe("High");
+  });
+
+  it("times a turn from the moment the client sees it run", () => {
+    const memory = createClientMemory();
+    observeTurn(snapshot({ session: session(true) }), memory, 10_000);
+    const running = mapSnapshot(snapshot({ session: session(true) }), memory, 14_000).followed!;
+    expect(running.turn).toMatchObject({ partial: null, elapsed_ms: 4_000 });
+    observeTurn(snapshot({ session: session(false) }), memory, 52_000);
+    const done = mapSnapshot(snapshot({ session: session(false) }), memory, 53_000).followed!;
+    expect(done.turn).toBeNull();
+    expect(done.durations).toEqual({ u1: 42_000 });
+  });
+
+  it("maps the connection line to the server status", () => {
+    expect(mapSnapshot(snapshot({ connection: "connecting to 127.0.0.1" }), createClientMemory()).server.kind).toBe("starting");
+    expect(mapSnapshot(snapshot({ connection: "reconnecting in 2 s" }), createClientMemory()).server.kind).toBe("reconnecting");
+    expect(mapSnapshot(snapshot({ connection: "the server stopped" }), createClientMemory()).server).toEqual({ kind: "error", reason: "the server stopped", log_path: "/tmp/helyx/server.log" });
+  });
+});
+
+describe("the Tauri bridge", () => {
+  beforeEach(() => {
+    calls.length = 0;
+    raw = snapshot({ followed: "s1", session: session(false) });
+  });
+  const last = () => calls[calls.length - 1];
+
+  it("sends each session command of src-tauri with its arguments", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    await bridge.followSession("s1");
+    expect(last()).toEqual({ command: "follow_session", args: { sessionId: "s1" } });
+    await bridge.resumeSession("s1");
+    expect(last()).toEqual({ command: "resume_session", args: { sessionId: "s1" } });
+    await bridge.sendMessage("s1", "Hi", "steer");
+    expect(last()).toEqual({ command: "send_message", args: { sessionId: "s1", text: "Hi", kind: "steer" } });
+    await bridge.answerAsk("s1", "a1", { decision: "allow" });
+    expect(last()).toEqual({ command: "answer_ask", args: { sessionId: "s1", askId: "a1", answer: { decision: "allow" } } });
+    await bridge.abortTurn("s1");
+    expect(last()).toEqual({ command: "abort_turn", args: { sessionId: "s1" } });
+    await bridge.organizeSession("s1", { action: "snooze", until: 99 });
+    expect(last()).toEqual({ command: "organize_session", args: { sessionId: "s1", action: "snooze", snoozedUntil: 99 } });
+    await bridge.openInFinder("/tmp/x");
+    expect(last()).toEqual({ command: "open_in_finder", args: { path: "/tmp/x" } });
+  });
+
+  it("sends `effort` with set_model only when it is set", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    await bridge.setModel("s1", "kestrel/large-4");
+    expect(last()).toEqual({ command: "set_model", args: { sessionId: "s1", model: "kestrel/large-4" } });
+    await bridge.setModel("s1", "kestrel/large-4", "High");
+    expect(last()).toEqual({ command: "set_model", args: { sessionId: "s1", model: "kestrel/large-4", effort: "High" } });
+    expect((await bridge.getSnapshot()).followed?.effort).toBe("High");
+    await bridge.setModel("s1", "kestrel/small-4", null);
+    expect((await bridge.getSnapshot()).followed?.effort).toBeNull();
+  });
+
+  it("sends the modes of a session by their key", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    await bridge.setMode("s1", { permission: "full_access" });
+    expect(last()).toEqual({ command: "set_mode", args: { sessionId: "s1", permissionMode: "full_access", interactionMode: null } });
+    await bridge.setMode("s1", { interaction: "plan" });
+    expect(last()).toEqual({ command: "set_mode", args: { sessionId: "s1", permissionMode: null, interactionMode: "plan" } });
+    expect((await bridge.getSnapshot()).followed?.modes).toEqual({ permission: "full_access", interaction: "plan" });
+  });
+
+  it("starts a session with a folder, a worktree, and modes", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    const started = bridge.startSession({ prompt: "Go", model: "kestrel/large-4", effort: "High", modes: { permission: "auto" }, cwd: "/code/x", worktree: { base: "main" } });
+    await vi.waitFor(() => expect(last()?.command).toBe("start_session"));
+    expect(last().args).toEqual({ cwd: "/code/x", model: "kestrel/large-4", worktree: true, base: "main", permissionMode: "auto", interactionMode: null, prompt: "Go", effort: "High" });
+    raw.followed = "s9";
+    await expect(started).resolves.toEqual({ session: "s9" });
+  });
+
+  it("never refuses a thread with no folder: it uses the folder of the server", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    void bridge.startSession({ prompt: "Go", model: "kestrel/large-4" });
+    await vi.waitFor(() => expect(last()?.command).toBe("start_session"));
+    expect(last().args).toEqual({ cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", worktree: false, base: null, permissionMode: null, interactionMode: null, prompt: "Go" });
+  });
+
+  it("sends the Git and checkpoint commands and reads their replies", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    const reply = (entry: RawAppSnapshot["replies"][number]) => raw.replies.push(entry);
+
+    reply({ seq: 1, kind: "git_diff", diff: "", truncated: false, files: [] });
+    await expect(bridge.gitDiff("/code/x", "branch")).resolves.toEqual({ diff: "", truncated: false, files: [] });
+    expect(last()).toEqual({ command: "git_diff", args: { cwd: "/code/x", scope: "branch", base: null } });
+
+    reply({ seq: 2, kind: "git_commit", sha: "4be1d07" });
+    await expect(bridge.gitCommit("/code/x", "feat: x")).resolves.toBe("4be1d07");
+    expect(last()).toEqual({ command: "git_commit", args: { cwd: "/code/x", message: "feat: x", paths: null } });
+
+    reply({ seq: 3, kind: "git_push", output: "pushed" });
+    await expect(bridge.gitPush("/code/x")).resolves.toBe("pushed");
+    expect(last()).toEqual({ command: "git_push", args: { cwd: "/code/x" } });
+
+    reply({ seq: 4, kind: "checkpoints_list", checkpoints: [{ turnId: "t1", refName: "refs/helyx/checkpoints/s1/t1", sha: "9f2c41a", createdAt: 5 }] });
+    await expect(bridge.checkpointsList("s1")).resolves.toEqual([{ turn_id: "t1", ref_name: "refs/helyx/checkpoints/s1/t1", sha: "9f2c41a", created_at: 5 }]);
+    expect(last()).toEqual({ command: "checkpoints_list", args: { sessionId: "s1" } });
+
+    reply({ seq: 5, kind: "checkpoints_diff", diff: "d", truncated: false });
+    await bridge.checkpointsDiff("s1", "t1", "t2");
+    expect(last()).toEqual({ command: "checkpoints_diff", args: { sessionId: "s1", from: "t1", to: "t2" } });
+    reply({ seq: 6, kind: "checkpoints_diff", diff: "d", truncated: false });
+    await bridge.checkpointsDiff("s1", "t1");
+    expect(last().args).toEqual({ sessionId: "s1", from: "t1", to: null });
+
+    reply({ seq: 7, kind: "checkpoints_restore", turnId: "t1" });
+    await bridge.checkpointsRestore("s1", "t1");
+    expect(last()).toEqual({ command: "checkpoints_restore", args: { sessionId: "s1", turnId: "t1" } });
+
+    reply({ seq: 8, kind: "sessions_search", hits: [] });
+    await expect(bridge.searchSessions("race")).resolves.toEqual([]);
+    expect(last()).toEqual({ command: "search_sessions", args: { query: "race", limit: 25 } });
+  });
+
+  it("reads the answer of /btw and the prompt of /handoff from the replies", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    raw.replies.push({ seq: 1, kind: "aside", text: "Short answer" });
+    await expect(bridge.sendMessage("s1", "Why?", "aside")).resolves.toEqual({ kind: "aside", answer: "Short answer" });
+    expect(last().args).toEqual({ sessionId: "s1", text: "Why?", kind: "aside" });
+    raw.replies.push({ seq: 2, kind: "handoff", prompt: "Continue", sourceSession: "s1" });
+    await expect(bridge.sendMessage("s1", "", "handoff")).resolves.toEqual({ kind: "handoff", prompt: "Continue", source_session: "s1" });
+  });
+
+  it("denies an approval and cancels a form with a null answer", async () => {
+    raw.session!.asks = [
+      { askId: "a1", callId: "c1", tool: "bash", request: { kind: "approval", text: "", tool: "bash", provider: null, arguments: "ls" } },
+      { askId: "a2", callId: "c2", tool: "question", request: { kind: "form", text: "", questions: [] } },
+    ];
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    await bridge.answerAsk("s1", "a1", null);
+    expect(last().args?.answer).toEqual({ decision: "deny" });
+    await bridge.answerAsk("s1", "a2", null);
+    expect(last().args?.answer).toEqual({ cancelled: true });
+  });
+
+  it("keeps an added folder as a project", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    await expect(bridge.addProject("/Users/dev/notes")).resolves.toEqual({ id: "/Users/dev/notes", name: "notes" });
+    expect((await bridge.getSnapshot()).projects.map((p) => p.name)).toContain("notes");
+  });
+});
+
+describe("Browser Preview Mode", () => {
+  it("serves threads, projects, providers with effort levels, and Workspace facts", async () => {
+    const state = await createMockBridge().getSnapshot();
+    expect(state.threads.length).toBeGreaterThan(8);
+    expect(state.projects.map((p) => p.name)).toEqual(["helyx", "ledger-api", "field-notes"]);
+    expect(state.providers.some((p) => Object.values(p.model_info ?? {}).some((m) => m.efforts?.length))).toBe(true);
+    expect(state.threads.every((t) => state.workspaces.threads[t.session])).toBe(true);
+    expect(state.threads.some((t) => t.parent?.kind === "child")).toBe(true);
+  });
+
+  it("keeps the model, the effort, and the modes of a session", async () => {
+    const bridge = createMockBridge();
+    await bridge.followSession("s-replay");
+    await bridge.setModel("s-replay", "kestrel/large-4", "Max");
+    await bridge.setMode("s-replay", { permission: "full_access" });
+    const view = (await bridge.getSnapshot()).followed!;
+    expect(view).toMatchObject({ model: "kestrel/large-4", effort: "Max", modes: { permission: "full_access", interaction: "default" } });
+  });
+
+  it("gives one checkpoint for each finished turn", async () => {
+    const bridge = createMockBridge();
+    expect(await bridge.checkpointsList("s-checkpoints")).toHaveLength(1);
+    expect(await bridge.checkpointsList("s-regions")).toHaveLength(1);
   });
 });

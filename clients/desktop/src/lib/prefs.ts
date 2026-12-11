@@ -1,53 +1,17 @@
-import type { PermissionMode } from "./types";
-import { DEFAULT_PERMISSION_MODE } from "./providers";
+// The preferences of this client: a flat map of keys, kept in local storage.
+// A settings row declares its key and its default, so a product adds a
+// preference with data and no code in the shell.
 
-/** The client preferences of Settings, kept in local storage. */
-export interface Prefs {
-  appearance: "system" | "dark" | "light";
-  grouping: "inbox" | "projects";
-  notifyOnApproval: boolean;
-  notifyOnFinish: boolean;
-  defaultModel: string | null;
-  utilityModel: string | null;
-  defaultPermission: PermissionMode;
-  worktreeBase: string;
-  branchPrefix: string;
-  cleanupOnSettle: boolean;
-  dictationMode: "auto" | "hold" | "toggle";
-  sttBackend: "local" | "cloud";
-  language: string;
-  dictionary: string;
-  cleanupTranscript: boolean;
-  ttsVoice: string;
-}
+export type Prefs = Record<string, unknown>;
 
-export const DEFAULT_PREFS: Prefs = {
-  appearance: "system",
-  grouping: "inbox",
-  notifyOnApproval: true,
-  notifyOnFinish: false,
-  defaultModel: null,
-  utilityModel: null,
-  defaultPermission: DEFAULT_PERMISSION_MODE,
-  worktreeBase: "main",
-  branchPrefix: "helyx/",
-  cleanupOnSettle: true,
-  dictationMode: "auto",
-  sttBackend: "local",
-  language: "auto",
-  dictionary: "",
-  cleanupTranscript: true,
-  ttsVoice: "system",
-};
-
-const KEY = "helyx-code:prefs";
+const KEY = "helyx:prefs";
 
 export function loadPrefs(): Prefs {
   try {
-    const raw = localStorage.getItem(KEY);
-    return raw ? { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<Prefs>) } : DEFAULT_PREFS;
+    const raw = JSON.parse(localStorage.getItem(KEY) ?? "{}") as unknown;
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Prefs) : {};
   } catch {
-    return DEFAULT_PREFS;
+    return {};
   }
 }
 
@@ -57,4 +21,17 @@ export function savePrefs(prefs: Prefs): void {
   } catch {
     // Storage is a convenience; the app works without it.
   }
+}
+
+/** The stored value when it has the type of the default, else the default. */
+export function readPref<T>(prefs: Prefs, defaults: Prefs, key: string): T {
+  const fallback = defaults[key];
+  const value = prefs[key];
+  return (value !== undefined && typeof value === typeof fallback ? value : fallback) as T;
+}
+
+export type ThemePref = "system" | "light" | "dark";
+
+export function resolveTheme(pref: ThemePref, systemDark: boolean): "light" | "dark" {
+  return pref === "system" ? (systemDark ? "dark" : "light") : pref;
 }

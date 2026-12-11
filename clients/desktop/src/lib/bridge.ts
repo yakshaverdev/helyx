@@ -18,11 +18,13 @@ import type {
   GitDiff,
   GitFile,
   InboxState,
-  InteractionMode,
   MenuId,
   Message,
+  ModelInfo,
   OrganizeAction,
-  PermissionMode,
+  Project,
+  Provider,
+  ProviderLimit,
   RecordStatus,
   SearchHit,
   SendResult,
@@ -31,6 +33,7 @@ import type {
   StartRequest,
   Thread,
   UiBlock,
+  WorkspaceFacts,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -48,21 +51,25 @@ export interface Bridge {
   /** `answer` null denies an approval or cancels a form or a secret. */
   answerAsk(session: string, askId: string, answer: unknown | null): Promise<void>;
   abortTurn(session: string): Promise<void>;
-  setModel(session: string, model: string): Promise<void>;
-  setMode(session: string, mode: { permissionMode?: PermissionMode; interactionMode?: InteractionMode }): Promise<void>;
+  /** `effort` is one of the effort levels of the model, when it has levels. */
+  setModel(session: string, model: string, effort?: string | null): Promise<void>;
+  /** Sets modes of the session by key, as `{ permission: "auto" }`. */
+  setMode(session: string, modes: Record<string, string>): Promise<void>;
   organizeSession(session: string, action: OrganizeAction): Promise<void>;
   searchSessions(query: string): Promise<SearchHit[]>;
-  /** `uncommitted` or `branch`; the drawer reads `last_turn` from checkpoints. */
   gitDiff(cwd: string, scope: "uncommitted" | "branch"): Promise<GitDiff>;
   gitCommit(cwd: string, message: string): Promise<string>;
   gitPush(cwd: string): Promise<string>;
   checkpointsList(session: string): Promise<Checkpoint[]>;
-  checkpointsDiff(session: string, turnId: string): Promise<{ diff: string; truncated: boolean }>;
+  /** The diff from the checkpoint of `from` to that of `to`, or to the work tree. */
+  checkpointsDiff(session: string, from: string, to?: string | null): Promise<{ diff: string; truncated: boolean }>;
   checkpointsRestore(session: string, turnId: string): Promise<void>;
   /** Writes a large paste to a file and gives back its path. */
   saveLargePaste(text: string): Promise<string>;
   openInFinder(path: string): Promise<void>;
   pickFolder(defaultPath?: string | null): Promise<string | null>;
+  /** Keeps a folder as a project of this client, and gives back its project. */
+  addProject(path: string): Promise<Project>;
   /** The native file picker, for attaching files to the composer. */
   pickFiles(): Promise<string[]>;
 }
@@ -78,7 +85,7 @@ export interface RawAppSnapshot {
   connection: string;
   hasRecords: boolean;
   followed: string | null;
-  providers: { id: string; harness: boolean; available: boolean; models: string[] }[];
+  providers: RawProvider[];
   records: {
     session: string;
     project: string | null;
@@ -88,6 +95,7 @@ export interface RawAppSnapshot {
     prompt: string;
     activeAt: number;
     status: RecordStatus;
+    parent?: { session: string; kind: string } | null;
     inbox: {
       pinned: boolean;
       snoozedUntil: number | null;
@@ -112,6 +120,24 @@ export interface RawAppSnapshot {
     queue: { steers: number; followUps: number };
     usage: { contextTokens: number | null; contextWindow: number | null };
   } | null;
+}
+
+/** `modelInfo`, `name`, `billing`, and `limit` are optional: a server that does not send them still maps. */
+export interface RawProvider {
+  id: string;
+  harness: boolean;
+  available: boolean;
+  models: string[];
+  name?: string | null;
+  billing?: string | null;
+  limit?: ProviderLimit | null;
+  modelInfo?: Record<string, RawModelInfo> | (RawModelInfo & { id: string })[] | null;
+}
+
+export interface RawModelInfo {
+  name?: string | null;
+  contextWindow?: number | null;
+  efforts?: string[] | null;
 }
 
 interface RawMessage {
@@ -210,49 +236,124 @@ function mapMessage(m: RawMessage): Message {
   };
 }
 
-export function mapSnapshot(
-  raw: RawAppSnapshot,
-  modes: Map<string, { permission: PermissionMode; interaction: InteractionMode }>,
-): DesktopState {
+function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> | undefined {
+  if (!raw) return undefined;
+  const entries: [string, RawModelInfo][] = Array.isArray(raw) ? raw.map((m) => [m.id, m]) : Object.entries(raw);
+  const out: Record<string, ModelInfo> = {};
+  for (const [id, info] of entries) {
+    out[id] = {
+      name: info.name ?? undefined,
+      context_window: info.contextWindow ?? undefined,
+      efforts: info.efforts?.length ? info.efforts : undefined,
+    };
+  }
+  return out;
+}
+
+function mapProvider(p: RawProvider): Provider {
+  return {
+    id: p.id,
+    name: p.name ?? undefined,
+    harness: p.harness,
+    available: p.available,
+    models: p.models,
+    model_info: mapModelInfo(p.modelInfo),
+    billing: p.billing ?? undefined,
+    limit: p.limit ?? undefined,
+  };
+}
+
+/** What the client keeps of its own, because the snapshot does not hold it. */
+export interface ClientMemory {
+  modes: Map<string, Record<string, string>>;
+  efforts: Map<string, string>;
+  /** The folders that the person added as projects. */
+  folders: string[];
+  /** The open turn of a session: the id of its first message, and when the client saw it start. */
+  turns: Map<string, { key: string; started: number }>;
+  durations: Map<string, Record<string, number>>;
+}
+
+export function createClientMemory(folders: string[] = []): ClientMemory {
+  return { modes: new Map(), efforts: new Map(), folders, turns: new Map(), durations: new Map() };
+}
+
+const DEFAULT_MODES: Record<string, string> = { permission: "auto_accept_edits", interaction: "default" };
+
+function folderName(path: string): string {
+  const parts = path.replace(/\/+$/, "").split("/");
+  return parts[parts.length - 1] || path;
+}
+
+/** Times the followed turn: the snapshot says only that it runs. */
+export function observeTurn(raw: RawAppSnapshot, memory: ClientMemory, now: number): void {
+  const s = raw.session;
+  if (!s) return;
+  const open = memory.turns.get(s.id);
+  if (s.running && !open) {
+    const first = [...s.messages].reverse().find((m) => m.role === "user");
+    memory.turns.set(s.id, { key: first?.id ?? "", started: now });
+  } else if (!s.running && open) {
+    memory.turns.delete(s.id);
+    if (open.key) memory.durations.set(s.id, { ...memory.durations.get(s.id), [open.key]: now - open.started });
+  }
+}
+
+export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Date.now()): DesktopState {
   const wtByPath = new Map(raw.worktrees.map((w) => [w.path, w]));
+  const facts: Record<string, WorkspaceFacts> = {};
+  const folders: Record<string, { path: string; git: boolean }> = {};
+  const projects: Project[] = [];
+  const addProject = (id: string, path: string) => {
+    if (folders[id]) return;
+    folders[id] = { path, git: true };
+    projects.push({ id, name: folderName(id) });
+  };
+  if (raw.initialCwd) addProject(raw.initialCwd, raw.initialCwd);
+  for (const path of memory.folders) addProject(path, path);
+
+  const workspace = (session: string, cwd: string, hubProject: string | null): string | null => {
+    if (!cwd) return hubProject;
+    const wt = wtByPath.get(cwd);
+    facts[session] = {
+      cwd,
+      branch: wt?.branch ?? null,
+      worktree: Boolean(wt && wt.path.includes("worktree")),
+      dirty: wt?.dirty ?? 0,
+    };
+    const id = hubProject ?? cwd;
+    addProject(id, cwd);
+    return id;
+  };
+
   const threads: Thread[] = raw.hasRecords
-    ? raw.records.map((r) => {
-        const wt = wtByPath.get(r.cwd);
-        return {
-          session: r.session,
-          title: r.title || r.prompt || r.session,
-          project: r.project,
-          cwd: r.cwd,
-          branch: wt?.branch ?? null,
-          worktree: Boolean(wt && wt.path.includes("worktree")),
-          model: r.model,
-          status: r.status,
-          active_at: r.activeAt,
-          dirty: wt?.dirty ?? 0,
-          inbox: {
-            pinned: r.inbox.pinned,
-            snoozed_until: r.inbox.snoozedUntil,
-            settled_at: r.inbox.settledAt,
-            archived_at: r.inbox.archivedAt,
-            state: r.inbox.state,
-            unread: r.inbox.unread,
-          },
-        };
-      })
+    ? raw.records.map((r) => ({
+        session: r.session,
+        title: r.title || r.prompt || r.session,
+        project: workspace(r.session, r.cwd, r.project),
+        parent: r.parent ? { session: r.parent.session, kind: r.parent.kind === "child" ? "child" : "thread" } : null,
+        model: r.model,
+        status: r.status,
+        active_at: r.activeAt,
+        inbox: {
+          pinned: r.inbox.pinned,
+          snoozed_until: r.inbox.snoozedUntil,
+          settled_at: r.inbox.settledAt,
+          archived_at: r.inbox.archivedAt,
+          state: r.inbox.state,
+          unread: r.inbox.unread,
+        },
+      }))
     : [
-        ...raw.live.map((l): Thread => {
-          const wt = wtByPath.get(l.cwd);
-          return {
+        ...raw.live.map(
+          (l): Thread => ({
             session: l.id,
             title: l.id,
-            project: null,
-            cwd: l.cwd,
-            branch: wt?.branch ?? null,
-            worktree: false,
+            project: workspace(l.id, l.cwd, null),
+            parent: null,
             model: l.model,
             status: l.running ? "running" : "idle",
-            active_at: Math.floor(Date.now() / 1000),
-            dirty: wt?.dirty ?? 0,
+            active_at: Math.floor(now / 1000),
             inbox: {
               pinned: false,
               snoozed_until: null,
@@ -261,23 +362,19 @@ export function mapSnapshot(
               state: l.running ? "working" : "active",
               unread: false,
             },
-          };
-        }),
+          }),
+        ),
         ...raw.saved
           .filter((s) => !raw.live.some((l) => l.id === s.id))
-          .map((s): Thread => {
-            const wt = wtByPath.get(s.cwd);
-            return {
+          .map(
+            (s): Thread => ({
               session: s.id,
               title: s.prompt || s.id,
-              project: null,
-              cwd: s.cwd,
-              branch: wt?.branch ?? null,
-              worktree: false,
+              project: workspace(s.id, s.cwd, null),
+              parent: null,
               model: s.model,
               status: "stopped",
               active_at: s.mtime,
-              dirty: wt?.dirty ?? 0,
               inbox: {
                 pinned: false,
                 snoozed_until: null,
@@ -286,26 +383,13 @@ export function mapSnapshot(
                 state: "active",
                 unread: false,
               },
-            };
-          }),
+            }),
+          ),
       ];
-
-  const projects = new Set<string>();
-  if (raw.initialCwd) projects.add(raw.initialCwd);
-  for (const t of threads) {
-    if (t.cwd) projects.add(t.cwd);
-  }
-  const gitProjects: Record<string, boolean> = {};
-  for (const p of projects) {
-    gitProjects[p] = true;
-  }
 
   let followed: SessionView | null = null;
   if (raw.session) {
-    const mode = modes.get(raw.session.id) ?? {
-      permission: "auto_accept_edits" as PermissionMode,
-      interaction: "default" as InteractionMode,
-    };
+    const id = raw.session.id;
     const asks: Ask[] = raw.session.asks.map((a) => ({
       ask_id: a.askId,
       call_id: a.callId,
@@ -319,14 +403,15 @@ export function mapSnapshot(
             context_window: raw.session.usage.contextWindow,
           }
         : null;
+    const open = memory.turns.get(id);
     followed = {
-      session: raw.session.id,
+      session: id,
       messages: raw.session.messages.map(mapMessage),
       turn: raw.session.running
         ? {
             id: "active",
             partial: raw.session.partial ? mapMessage(raw.session.partial) : null,
-            elapsed_ms: 0,
+            elapsed_ms: open ? Math.max(0, now - open.started) : 0,
           }
         : null,
       asks,
@@ -335,37 +420,58 @@ export function mapSnapshot(
         follow_ups: raw.session.queue.followUps,
       },
       model: raw.session.model,
-      permission_mode: mode.permission,
-      interaction_mode: mode.interaction,
+      effort: memory.efforts.get(id) ?? null,
+      modes: memory.modes.get(id) ?? DEFAULT_MODES,
       usage,
+      durations: memory.durations.get(id) ?? {},
     };
   }
 
   return {
     server: mapConnection(raw.connection, raw.dataDir),
-    providers: raw.providers,
+    providers: raw.providers.map(mapProvider),
+    projects,
     threads,
-    initial_cwd: raw.initialCwd,
-    recent_projects: Array.from(projects),
-    git_projects: gitProjects,
     followed,
     pairing: null,
+    workspaces: { threads: facts, projects: folders, initial: raw.initialCwd },
   };
+}
+
+const FOLDERS_KEY = "helyx:folders";
+
+function loadFolders(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FOLDERS_KEY) ?? "[]") as unknown;
+    return Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-function createTauriBridge(): Bridge {
-  const modes = new Map<string, { permission: PermissionMode; interaction: InteractionMode }>();
+/** The bridge over the commands and the events of `src-tauri`. */
+export function createTauriBridge(): Bridge {
+  const memory = createClientMemory(loadFolders());
   let latestRaw: RawAppSnapshot | null = null;
   let lastReplySeq = 0;
   const waiters: Array<(raw: RawAppSnapshot) => void> = [];
+  const handlers = new Set<(state: DesktopState) => void>();
+
+  /** Sends the last snapshot again, after a change of the client memory. */
+  function emitLocal(): void {
+    if (!latestRaw) return;
+    const state = mapSnapshot(latestRaw, memory);
+    handlers.forEach((h) => h(state));
+  }
 
   async function refresh(): Promise<RawAppSnapshot> {
     const raw = await invoke<RawAppSnapshot>("get_snapshot");
     latestRaw = raw;
+    observeTurn(raw, memory, Date.now());
     for (const r of raw.replies) {
       if (r.seq > lastReplySeq) lastReplySeq = r.seq;
     }
@@ -427,15 +533,21 @@ function createTauriBridge(): Bridge {
 
   return {
     preview: false,
-    getSnapshot: async () => mapSnapshot(await refresh(), modes),
-    onState: (handler) =>
-      listen<number>("helyx:state", async () => {
+    getSnapshot: async () => mapSnapshot(await refresh(), memory),
+    onState: async (handler) => {
+      handlers.add(handler);
+      const off = await listen<number>("helyx:state", async () => {
         try {
-          handler(mapSnapshot(await refresh(), modes));
+          handler(mapSnapshot(await refresh(), memory));
         } catch {
           // ignore transient snapshot read errors
         }
-      }),
+      });
+      return () => {
+        handlers.delete(handler);
+        off();
+      };
+    },
     onMenu: (handler) =>
       listen<string>("helyx:menu", (e) => {
         const mapped = mapMenuId(e.payload);
@@ -444,20 +556,25 @@ function createTauriBridge(): Bridge {
     followSession: (session) => invoke("follow_session", { sessionId: session }),
     startSession: async (r) => {
       const before = latestRaw?.followed ?? null;
+      // The server needs a folder for the hands. A request with none runs in
+      // the folder of `helyx code [dir]`, or in the data folder.
+      const cwd = r.cwd ?? latestRaw?.initialCwd ?? latestRaw?.dataDir ?? ".";
       const send = await invoke<number>("start_session", {
-        cwd: r.cwd,
+        cwd,
         model: r.model || null,
         worktree: Boolean(r.worktree),
         base: r.worktree?.base ?? null,
-        permissionMode: r.permissionMode,
-        interactionMode: r.interactionMode,
+        permissionMode: r.modes?.permission ?? null,
+        interactionMode: r.modes?.interaction ?? null,
         prompt: r.prompt || null,
+        ...(r.effort ? { effort: r.effort } : {}),
       });
       await waitOutcome(send);
       const next = await waitFor((raw) =>
         raw.followed && raw.followed !== before ? raw.followed : undefined,
       );
-      modes.set(next, { permission: r.permissionMode, interaction: r.interactionMode });
+      memory.modes.set(next, { ...DEFAULT_MODES, ...r.modes });
+      if (r.effort) memory.efforts.set(next, r.effort);
       return { session: next };
     },
     resumeSession: async (session) => {
@@ -500,25 +617,27 @@ function createTauriBridge(): Bridge {
       const send = await invoke<number>("abort_turn", { sessionId: session });
       await waitOutcome(send);
     },
-    setModel: async (session, model) => {
-      const send = await invoke<number>("set_model", { sessionId: session, model });
-      await waitOutcome(send);
-    },
-    setMode: async (session, mode) => {
-      const prev = modes.get(session) ?? {
-        permission: "auto_accept_edits" as PermissionMode,
-        interaction: "default" as InteractionMode,
-      };
-      modes.set(session, {
-        permission: mode.permissionMode ?? prev.permission,
-        interaction: mode.interactionMode ?? prev.interaction,
+    setModel: async (session, model, effort) => {
+      // `effort` goes only when it is set: a server that does not know it ignores it.
+      const send = await invoke<number>("set_model", {
+        sessionId: session,
+        model,
+        ...(effort ? { effort } : {}),
       });
+      if (effort) memory.efforts.set(session, effort);
+      else memory.efforts.delete(session);
+      await waitOutcome(send);
+      emitLocal();
+    },
+    setMode: async (session, modes) => {
+      memory.modes.set(session, { ...(memory.modes.get(session) ?? DEFAULT_MODES), ...modes });
       const send = await invoke<number>("set_mode", {
         sessionId: session,
-        permissionMode: mode.permissionMode ?? null,
-        interactionMode: mode.interactionMode ?? null,
+        permissionMode: modes.permission ?? null,
+        interactionMode: modes.interaction ?? null,
       });
       await waitOutcome(send);
+      emitLocal();
     },
     organizeSession: async (session, action) => {
       const send = await invoke<number>("organize_session", {
@@ -556,19 +675,19 @@ function createTauriBridge(): Bridge {
       const seq = lastReplySeq;
       const send = await invoke<number>("checkpoints_list", { sessionId: session });
       const rep = await waitReply(send, "checkpoints_list", seq);
-      return rep.checkpoints.map((c) => ({
+      return rep.checkpoints.map((c): Checkpoint => ({
         turn_id: c.turnId,
         ref_name: c.refName,
         sha: c.sha,
         created_at: c.createdAt,
       }));
     },
-    checkpointsDiff: async (session, turnId) => {
+    checkpointsDiff: async (session, from, to) => {
       const seq = lastReplySeq;
       const send = await invoke<number>("checkpoints_diff", {
         sessionId: session,
-        from: turnId,
-        to: null,
+        from,
+        to: to ?? null,
       });
       const rep = await waitReply(send, "checkpoints_diff", seq);
       return { diff: rep.diff, truncated: rep.truncated };
@@ -596,6 +715,18 @@ function createTauriBridge(): Bridge {
         defaultPath: defaultPath ?? undefined,
       });
       return typeof picked === "string" ? picked : null;
+    },
+    addProject: async (path) => {
+      if (!memory.folders.includes(path)) {
+        memory.folders.push(path);
+        try {
+          localStorage.setItem(FOLDERS_KEY, JSON.stringify(memory.folders));
+        } catch {
+          // The folder stays for this run of the app.
+        }
+      }
+      emitLocal();
+      return { id: path, name: folderName(path) };
     },
     pickFiles: async () => {
       const picked = await open({ multiple: true });
