@@ -5,6 +5,7 @@ import { formatContext, type ModelEntry, type ModelMemory, type ProviderEntry } 
 import type { Usage } from "../lib/types";
 import { Icon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
+import { ProviderIcon } from "./providerIcons";
 import { Menu, isMac, keys, useDismiss } from "./ui";
 
 export interface ComposerHandle {
@@ -153,6 +154,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             aria-label={`Model: ${p.model?.name ?? "none"}`}
             onClick={() => (p.catalog.length ? p.setPickerOpen(!p.pickerOpen) : p.onProviders())}
           >
+            {p.model && <ProviderIcon id={p.model.provider} />}
             <b>{p.model?.name ?? "No model is ready"}</b>
             <Icon name="chevD" small />
           </button>

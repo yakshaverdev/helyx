@@ -7,7 +7,10 @@ import { describe, expect, it } from "vitest";
 import { sidebarSections } from "../lib/attention";
 import { codingAgent } from "../products/coding_agent";
 import { ContextStrip } from "../shell/ContextStrip";
+import { BrandMark } from "../shell/BrandMark";
 import { InspectorCard } from "../shell/Inspector";
+import { ModelPicker } from "../shell/ModelPicker";
+import { ProviderIcon } from "../shell/providerIcons";
 import { createRegistry, rowFacets, threadFacts, visibleCommands } from "../shell/regions";
 import { shellSettings } from "../shell/settingsPages";
 import { Sidebar } from "../shell/Sidebar";
@@ -104,6 +107,57 @@ describe("the sidebar", () => {
     const queue = html.slice(html.indexOf("Needs you"), html.indexOf("grp-wrap"));
     expect(queue).toContain("Fix the race");
     expect(queue).toContain(">helyx<");
+  });
+});
+
+describe("the provider logos", () => {
+  const logo = (id: string) => renderToStaticMarkup(<ProviderIcon id={id} />);
+
+  it("shows the official logo of the vendor for a harness and for its API", () => {
+    expect(logo("claude-code")).toContain("#D97757");
+    expect(logo("claude-code")).toBe(logo("anthropic"));
+    expect(logo("codex")).toBe(logo("openai"));
+    expect(logo("grok-build")).toBe(logo("grok"));
+    const logos = ["claude-code", "codex", "antigravity", "grok-build", "opencode", "openrouter"].map(logo);
+    expect(new Set(logos).size).toBe(6);
+    logos.forEach((html) => expect(html).not.toContain("plug"));
+  });
+
+  it("shows a plug for a provider with no known logo", () => {
+    expect(logo("custom")).toContain("plug");
+    expect(logo("local")).toBe(logo("custom"));
+  });
+
+  it("shows in the rail of the model popover, on rows of one line with no billing text", () => {
+    const entry = (id: string, name: string) => ({ id, name, count: 1, billing: "Subscription", limit: null, limited: false });
+    const providers = [entry("claude-code", "Claude Code"), entry("codex", "Codex"), { ...entry("custom", "My server"), limit: "Limit reached", limited: true }];
+    const html = renderToStaticMarkup(<ModelPicker catalog={[]} providers={providers} memory={{ pinned: [], recent: [] }} current={null} onPick={noop} onPin={noop} onProviders={noop} onClose={noop} />);
+    expect(html.match(/class="plogo/g)).toHaveLength(3);
+    expect(html.slice(html.indexOf('<div class="rail'), html.indexOf('<div class="mlist')).replace(/<[^>]+>/g, "")).toBe("Recent and pinnedClaude Code1Codex1My server1");
+  });
+
+  it("stays out of the sidebar and the titlebar", () => {
+    expect(sidebar(CODE)).not.toContain("plogo");
+    expect(titlebar(null)).not.toContain("plogo");
+  });
+
+  it("is on each provider row of Settings", () => {
+    const providers = [{ id: "claude-code", harness: true, available: true, models: ["m"] }];
+    const groups = shellSettings({ state: { ...STATE, providers }, catalog: [], commands: [], preview: false, now: NOW, copy: noop, reveal: noop });
+    const rows = groups.flatMap((g) => g.pages).find((p) => p.id === "providers")!.rows;
+    expect(rows.map((r) => r.provider)).toEqual(["claude-code"]);
+  });
+});
+
+describe("the mark of Helyx", () => {
+  it("is one ink in the chrome and two inks on a brand surface", () => {
+    expect(renderToStaticMarkup(<BrandMark />)).toContain('class="brandmark ink"');
+    expect(renderToStaticMarkup(<BrandMark tone="brand" />)).toContain('class="brandmark brand"');
+  });
+
+  it("uses the micro drawing below 20 px", () => {
+    expect(renderToStaticMarkup(<BrandMark size={16} />)).toContain('viewBox="0 0 16 16"');
+    expect(renderToStaticMarkup(<BrandMark size={24} />)).toContain('viewBox="0 0 24 24"');
   });
 });
 

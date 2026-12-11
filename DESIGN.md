@@ -203,7 +203,7 @@ The shell is one product-neutral frame with six named regions. A product fills a
 - One-line rows. A second line shows only a fact that differs from the default of its group.
 - One refined grotesque with tabular figures. One monospace for code, paths, and diffs only.
 - Motion shows a change of state in 120 to 180 ms. No motion decorates.
-- No third-party logo in the chrome. Providers and models are text.
+- One mark for Helyx: Twin Turn. A provider shows its official logo in three places only: the provider rail, the Model chip, and Settings → Providers.
 
 ## Colors
 
@@ -434,6 +434,31 @@ The whose-move marks are shapes and colors together, so the signal does not depe
 
 Icons are 16 px line icons with a 1.5 px stroke and round ends. A 12 px size sits in chips and labels. There are no filled icons, except a mark that is on (a pinned pin, an elevated shield). A pill shape is only for the switch.
 
+## Brand
+
+### The mark: Twin Turn
+
+Twin Turn is the official mark of Helyx and of Helyx Code. Two stems change sides in one crossing: one turn of a helix. The stems at the top and at the bottom are an H. The crossing is an X. The front strand is the person. The back strand is the agent. The front strand cuts the back strand at the crossing, and this cut is the part that Helyx owns.
+
+- **Drawings:** two. The full mark is on a 24 unit box: 3 unit stems with round ends, and a 6.6 unit cut. The micro mark is on the 16 px grid: 2 px stems on whole pixels, and a 4.3 px cut. Below 20 px, use the micro mark.
+- **One ink, in the chrome:** the mark is `ink` (`currentColor`). It shows at 24 px on the gate, above `Starting the server`. The Whose-Move Rule holds: no hue gets a second meaning in the window.
+- **Two inks, on a brand surface:** the front strand is marigold `#faab35`. The back strand is ultramarine `#2c3ac3` (`#96aef7` on a dark ground). These are the fixed brand inks. They do not follow the Accent setting. The brand surfaces are the app icon and the head of the Settings nav.
+- **Wordmark:** `Helyx` in weight 600. A product adds its word in weight 400: `Helyx` `Code`.
+- **App icon:** the two-ink mark on the light tile `#fdfcfc`, a macOS superellipse. The tile is 824 px on a 1024 px canvas. The mark takes 50 of the 72 units of the tile. The source is `clients/desktop/src-tauri/icons/icon.svg`. The PNG files and `icon.icns` in the same folder are drawn from it.
+- **Component:** `BrandMark` in `clients/desktop/src/shell/BrandMark.tsx`, with `tone="ink"` or `tone="brand"`.
+- **Don't** turn, stretch, outline, or recolor the mark. **Don't** use the two inks in the chrome.
+
+### Provider logos
+
+A provider shows the official logo of its vendor. Helyx does not draw its own glyph for a vendor.
+
+- **Where:** three places only: the provider rail of the model popover, the Model chip of the composer, and the rows of Settings → Providers. A thread row, the titlebar, and the transcript show no provider logo, so the sidebar stays calm.
+- **Size:** 14 px, before the name.
+- **Color:** a logo with a brand color keeps it: Claude is `#D97757`, and Antigravity keeps its gradient. A logo with no color of its own (OpenAI, Grok, OpenCode, OpenRouter) takes the ink of the text, so it reads in the two themes.
+- **Map:** `claude-code` and `anthropic` show Claude. `codex` and `openai` show OpenAI. `antigravity` shows Antigravity. `grok-build` and `grok` show Grok. `opencode` shows OpenCode. `openrouter` shows OpenRouter.
+- **No logo:** a provider with no known logo (a custom endpoint, a local server) shows a plug: a 16 unit line icon with a 1.5 px stroke.
+- **Source:** the paths are inline in `clients/desktop/src/shell/providerIcons.tsx`. No icon pack is a dependency. A logo is always next to the name of the provider or of the model, so it never is the only label.
+
 ## Components
 
 ### Titlebar
@@ -480,7 +505,7 @@ Each finished turn ends with one quiet line at 12 px in `ink-3`: `Turn 1 · 42s 
 ### Composer and context strip
 
 - **Composer:** a floating surface: `float`, 1 px `line`, 12 px radius. A text area that grows from 1 to 6 lines, then a bar.
-- **Bar, left:** the Model chip, then the Effort chip. A chip is text with a 12 px chevron: no outline, no fill at rest, `hover-f` on hover.
+- **Bar, left:** the Model chip, then the Effort chip. A chip is text with a 12 px chevron: no outline, no fill at rest, `hover-f` on hover. The Model chip starts with the 14 px logo of the provider of the model.
 - **Bar, right:** the context meter (`38% of 400k`, tabular, `ink-3`), then Send: a 28 px `ink` square with an up arrow. With no text, Send is `hover-f` and disabled.
 - **Your move:** when the composer has focus, its border is `you-line` and its caret is marigold. Text selection is `you-soft`.
 - **Agent's move:** while a turn runs, the border is `agent-line` when the composer has no focus, the placeholder reads `Steer this turn, or queue a follow-up`, and Send becomes Stop: the same square in `agent`.
@@ -493,9 +518,10 @@ Each finished turn ends with one quiet line at 12 px in `ink-3`: `Turn 1 · 42s 
 - **Open:** a click on the Model chip opens a popover above the composer, 570 by 372 px at most. The search field has focus at once.
 - **Default view:** `Recent and pinned`. Pinned models first, then recent models. The server stores the list, so each client shows the same list.
 - **Search:** it filters as the person types. It matches model names and provider names. `⌘1` to `⌘9` pick a row. Enter picks the first row.
-- **Provider rail:** a text rail on the left: the provider name, the model count, the billing kind, and the limit state. With two providers or fewer, the rail hides and the list shows all models under `Pinned`, `Recent`, and `All models`.
+- **Provider rail:** a rail on the left of 30 px one-line rows: the 14 px logo of the provider, its name, and the model count. `Recent and pinned` has a clock in the logo column. With two providers or fewer, the rail hides and the list shows all models under `Pinned`, `Recent`, and `All models`.
+- **List head:** when a provider is open, one line above its models: the provider name, the billing kind, and the limit state, 12 px, `ink-3`.
 - **Row:** 32 px: a check for the current model, the name, the provider and the context size in `ink-3`, a pin button on hover, and the key hint. A model of a provider at its limit is `ink-3` and reads `Limit reached`.
-- **No logos:** providers are text. No third-party mark is in the chrome.
+- **Logos:** the rail shows the official logo of each provider (see Provider logos). A model row shows no logo: the provider is text there.
 - **Effort chip:** its own chip, next to the Model chip. Its menu lists the levels that `providers.list` gives for the current model. A model with no levels shows no chip.
 - **Permissions are not here.** They are in the context strip.
 
@@ -521,9 +547,9 @@ The right side has one model: an index, then a detail. The two are never open to
 ### Settings
 
 - Settings takes the body of the window. The titlebar reads `Settings`.
-- **Nav:** a search field (the `/` key gives it focus), then groups with plain labels: `General`, `Agent`, `Server`, then one group for each product, with the name of the product (`Helyx Code`). `Close settings` is at the foot.
+- **Nav:** the two-ink Twin Turn mark at 16 px with the wordmark and the version, then a search field (the `/` key gives it focus), then groups with plain labels: `General`, `Agent`, `Server`, then one group for each product, with the name of the product (`Helyx Code`). `Close settings` is at the foot.
 - **Page:** a 20 px heading, one sentence under it, then rows.
-- **Row:** one title (13.5 px, 500), one sentence (12.5 px, `ink-2`), one control on the right. A `rule` line divides rows.
+- **Row:** one title (13.5 px, 500), one sentence (12.5 px, `ink-2`), one control on the right. A `rule` line divides rows. A provider row has the 14 px logo of the provider before its title.
 - **Controls:** a switch, a select (opens a menu), a segmented control, a text field (mono), a key cap, a quiet button.
 - **Search:** results are rows from all pages, each with its `Group · Page` above the title.
 - There is no `More`, `Advanced`, or `Other` page. A setting that has no clear group does not ship.
@@ -565,7 +591,7 @@ The right side has one model: an index, then a detail. The two are never open to
 ### Don't:
 
 - **Don't** tint the ground blue-grey, teal, or cream.
-- **Don't** put a third-party logo in the chrome. A provider is text.
+- **Don't** put a provider logo in a sidebar row, the titlebar, or the transcript, and do not draw a glyph in place of the official logo of a vendor.
 - **Don't** use a backdrop blur or a glass surface.
 - **Don't** put a border between docked regions or around a tonal block.
 - **Don't** make a row of outlined pills. A chip is text with a chevron.

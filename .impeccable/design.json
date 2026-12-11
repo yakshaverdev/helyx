@@ -297,7 +297,7 @@
       "One-line rows. A second line shows only a fact that differs from the default of its group.",
       "One refined grotesque with tabular figures. One monospace for code, paths, and diffs only.",
       "Motion shows a change of state in 120 to 180 ms. No motion decorates.",
-      "No third-party logo in the chrome. Providers and models are text."
+      "One mark for Helyx: Twin Turn. A provider shows its official logo in three places only: the provider rail, the Model chip, and Settings → Providers."
     ],
     "rules": [
       {
@@ -375,7 +375,7 @@
     ],
     "donts": [
       "**Don't** tint the ground blue-grey, teal, or cream.",
-      "**Don't** put a third-party logo in the chrome. A provider is text.",
+      "**Don't** put a provider logo in a sidebar row, the titlebar, or the transcript, and do not draw a glyph in place of the official logo of a vendor.",
       "**Don't** use a backdrop blur or a glass surface.",
       "**Don't** put a border between docked regions or around a tonal block.",
       "**Don't** make a row of outlined pills. A chip is text with a chevron.",

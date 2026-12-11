@@ -15,6 +15,8 @@ export interface ShellRow {
   title: string;
   sentence: string;
   control: ShellControl;
+  /** The id of a provider: the row shows its logo before the title. */
+  provider?: string;
 }
 
 export interface ShellPage {
@@ -68,6 +70,7 @@ export function shellSettings({ state, catalog, commands, preview, now, copy, re
     const billing = p.billing ?? (p.harness ? "Subscription" : "Pay per token");
     const setup = p.setup_command;
     return {
+      provider: p.id,
       title: providerName(p),
       sentence: ready ? `${billing}.${p.limit ? ` ${p.limit.text}.` : ""}` : setup ? "Not set up. Run the setup command in a terminal, then start Helyx again." : "Not set up on this server.",
       control: ready

@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { version } from "../../package.json";
+import { BrandMark } from "./BrandMark";
 import { Icon } from "./icons";
+import { ProviderIcon } from "./providerIcons";
 import { searchSettings, type ShellApi, type StripOption } from "./regions";
 import type { ShellControl, ShellGroup, ShellPage, ShellRow } from "./settingsPages";
 import { Menu, keys, useDismiss } from "./ui";
 
 interface SettingsProps {
+  /** The name of the app: `Helyx`, or the name of its product. */
+  name: string;
   groups: ShellGroup[];
   page: string;
   setPage: (id: string) => void;
@@ -14,8 +19,8 @@ interface SettingsProps {
   onClose: () => void;
 }
 
-/** Settings takes the body of the window: a grouped nav, a search, and pages of rows. */
-export function Settings({ groups, page, setPage, api, extras, onClose }: SettingsProps) {
+/** Settings takes the body of the window: the mark of the app, a grouped nav, a search, and pages of rows. */
+export function Settings({ name, groups, page, setPage, api, extras, onClose }: SettingsProps) {
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
 
@@ -40,6 +45,11 @@ export function Settings({ groups, page, setPage, api, extras, onClose }: Settin
   return (
     <div className="settings">
       <nav className="set-nav" aria-label="Settings">
+        <div className="set-brand">
+          <BrandMark tone="brand" />
+          <span className="wordmark">{name.startsWith("Helyx") ? <><b>Helyx</b>{name.slice(5)}</> : name}</span>
+          <span className="num">{version}</span>
+        </div>
         <label className="field">
           <Icon name="search" />
           <input ref={search} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search settings" aria-label="Search settings" autoComplete="off" />
@@ -100,7 +110,10 @@ function Row({ row, where, api }: { row: ShellRow; where?: string; api: Settings
     <div className="srow">
       <div>
         {where && <div className="where">{where}</div>}
-        <div className="st">{row.title}</div>
+        <div className="st">
+          {row.provider && <ProviderIcon id={row.provider} />}
+          {row.title}
+        </div>
         <div className="ss">{row.sentence}</div>
       </div>
       <Control control={row.control} label={row.title} api={api} />

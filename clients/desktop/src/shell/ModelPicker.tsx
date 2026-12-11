@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { RECENT_TAB, formatContext, pickerSections, showRail, type ModelEntry, type ModelMemory, type ProviderEntry } from "../lib/models";
 import { Icon } from "./icons";
+import { ProviderIcon } from "./providerIcons";
 import { IconButton, isMac, keys } from "./ui";
 
 interface ModelPickerProps {
@@ -16,8 +17,9 @@ interface ModelPickerProps {
 
 /**
  * The model popover: recent and pinned models first, a search over model and
- * provider names, and a text rail of providers. Providers are text; no logo
- * is in the chrome. Permissions are not here: they are in the Context strip.
+ * provider names, and a rail of providers, each with its logo. The head of the
+ * list gives the billing and the limit of the open provider. Permissions are
+ * not here: they are in the Context strip.
  */
 export function ModelPicker({ catalog, providers, memory, current, onPick, onPin, onProviders, onClose }: ModelPickerProps) {
   const [query, setQuery] = useState("");
@@ -29,6 +31,7 @@ export function ModelPicker({ catalog, providers, memory, current, onPick, onPin
   const rows = sections.flatMap((s) => s.models);
   // An empty recent list opens on the first provider, so the list is never blank.
   const blank = rows.length === 0 && !query.trim() && tab === RECENT_TAB && rail;
+  const open = rail && !query.trim() ? providers.find((p) => p.id === tab) : undefined;
 
   useEffect(() => input.current?.focus(), []);
   useEffect(() => setActive(0), [query, tab]);
@@ -71,21 +74,26 @@ export function ModelPicker({ catalog, providers, memory, current, onPick, onPin
         {rail && (
           <div className="rail scroll">
             <button type="button" className="rail-item" aria-current={!query.trim() && tab === RECENT_TAB} onClick={() => (setTab(RECENT_TAB), setQuery(""), input.current?.focus())}>
+              <Icon name="clock" small />
               <span className="n">Recent and pinned</span>
             </button>
             {providers.map((p) => (
               <button key={p.id} type="button" className="rail-item" aria-current={!query.trim() && tab === p.id} onClick={() => (setTab(p.id), setQuery(""), input.current?.focus())}>
+                <ProviderIcon id={p.id} />
                 <span className="n">{p.name}</span>
                 <span className="c num">{p.count}</span>
-                <span className="b">
-                  {p.billing}
-                  {p.limit && <><br /><span className={p.limited ? "limited" : undefined}>{p.limit}</span></>}
-                </span>
               </button>
             ))}
           </div>
         )}
         <div className="mlist scroll">
+          {open && (
+            <div className="mhead">
+              <b>{open.name}</b>
+              <span>{open.billing}</span>
+              {open.limit && <span className={open.limited ? "limited" : undefined}>{open.limit}</span>}
+            </div>
+          )}
           {rows.length === 0 && (
             <div className="mp-empty">
               {query.trim() ? <>No model matches “{query}”.<br />Search covers model names and provider names.</> : "No model is ready. Add a provider in Settings."}

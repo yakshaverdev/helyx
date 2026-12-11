@@ -17,6 +17,7 @@ import { assignCheckpoints, foldTurns, type TurnCheckpoint, type TurnView } from
 import { UNDO_WINDOW_MS, UndoStack, type Undoable } from "../lib/undo";
 import type { Checkpoint, DesktopState, MenuId, OrganizeAction, Thread } from "../lib/types";
 import { AskCard } from "./AskCard";
+import { BrandMark } from "./BrandMark";
 import { HandoffCard, SideChatCard } from "./Cards";
 import { Composer, type ComposerHandle } from "./Composer";
 import { ContextStrip } from "./ContextStrip";
@@ -128,7 +129,7 @@ export function Shell({ bridge, products }: ShellProps) {
     return (
       <div className="app" data-sb="0">
         <header className="titlebar" data-tauri-drag-region />
-        <div className="body"><main className="stage"><div className="gate"><span className="move agent"><Ring />Starting</span></div></main></div>
+        <div className="body"><main className="stage"><div className="gate"><BrandMark size={24} /><span className="move agent"><Ring />Starting</span></div></main></div>
       </div>
     );
   }
@@ -682,6 +683,7 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
 
   const gate = (
     <div className="gate">
+      <BrandMark size={24} />
       {state.server.kind === "error" ? (
         <>
           <p className="gate-title">The server stopped</p>
@@ -719,6 +721,7 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
       <div className="body">
         {settings ? (
           <Settings
+            name={products[0]?.name ?? SHELL_NAME}
             groups={settingsGroups}
             page={settings}
             setPage={setSettings}
