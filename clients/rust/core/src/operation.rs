@@ -24,6 +24,8 @@ use std::time::Duration;
 pub const MAX_TEXT_BYTES: usize = 4 * 1_048_576;
 /// The largest model ref of a `set_model`, in bytes (`Helyx.ModelRef`).
 pub const MAX_MODEL_BYTES: usize = 256;
+/// The largest effort of a `set_model`, in bytes (`effort_bytes` of the wire).
+pub const MAX_EFFORT_BYTES: usize = 32;
 /// The largest answer of an ask, as its JSON encode
 /// (`Helyx.Session.max_answer_bytes/0`).
 pub const MAX_ANSWER_BYTES: usize = 16_384;
@@ -82,6 +84,7 @@ enum Request {
     SetModel {
         session: String,
         model: String,
+        effort: Option<String>,
     },
     /// A `set_mode` of a session: an absent mode stays as it is.
     SetMode {
@@ -363,6 +366,9 @@ pub enum Invalid {
     /// A checkpoint of a `checkpoints.diff` that is empty, or a full ref of
     /// another session.
     Checkpoint,
+    /// An effort that is not 1 to `MAX_EFFORT_BYTES` bytes of lowercase
+    /// letters, digits, `_`, and `-`.
+    Effort,
 }
 
 impl Invalid {
@@ -389,6 +395,7 @@ impl Invalid {
             Invalid::SearchLimit => "the limit of a search is 1 to 100",
             Invalid::AsideTooLarge => "the text is over 64 KiB",
             Invalid::Checkpoint => "the checkpoint is not one of the session",
+            Invalid::Effort => "the effort must be 1 to 32 bytes of a-z, 0-9, '_', and '-'",
         }
     }
 }
@@ -440,10 +447,25 @@ impl Operation {
     /// A `set_model` of `session`: the next turn uses `model`, and a running
     /// turn keeps its own. The ref takes the bounds of `Helyx.ModelRef`.
     pub fn set_model(session: &str, model: &str) -> Result<Operation, Invalid> {
+        Operation::set_model_with_effort(session, model, None)
+    }
+
+    /// A `set_model` with the reasoning `effort` of the model, such as one of
+    /// its `effort_levels` in `providers.list`; `None` is the default of the
+    /// provider.
+    pub fn set_model_with_effort(
+        session: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<Operation, Invalid> {
         model_ref(model)?;
+        if let Some(effort) = effort {
+            effort_level(effort)?;
+        }
         Ok(Operation(Request::SetModel {
             session: session.to_owned(),
             model: model.to_owned(),
+            effort: effort.map(str::to_owned),
         }))
     }
 
@@ -829,10 +851,20 @@ impl Operation {
             Request::Abort { session } | Request::Stop { session } => {
                 object([("session", session.as_str().into())])
             }
-            Request::SetModel { session, model } => object([
-                ("session", session.as_str().into()),
-                ("model", model.as_str().into()),
-            ]),
+            Request::SetModel {
+                session,
+                model,
+                effort,
+            } => {
+                let mut pairs: Vec<(String, Json)> = vec![
+                    ("session".to_owned(), session.as_str().into()),
+                    ("model".to_owned(), model.as_str().into()),
+                ];
+                if let Some(effort) = effort {
+                    pairs.push(("effort".to_owned(), effort.as_str().into()));
+                }
+                Json::Object(pairs)
+            }
             Request::SetMode {
                 session,
                 permission,
@@ -1133,6 +1165,14 @@ fn model_ref(model: &str) -> Result<(), Invalid> {
     } else {
         Err(Invalid::ModelRef)
     }
+}
+
+fn effort_level(effort: &str) -> Result<(), Invalid> {
+    let valid = (1..=MAX_EFFORT_BYTES).contains(&effort.len())
+        && effort
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if valid { Ok(()) } else { Err(Invalid::Effort) }
 }
 
 fn new_worktree(worktree: &NewWorktree) -> Json {

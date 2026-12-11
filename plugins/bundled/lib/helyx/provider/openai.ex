@@ -102,7 +102,12 @@ defmodule Helyx.Provider.OpenAI do
   end
 
   @doc false
-  @spec status(String.t()) :: %{kind: :api, available: boolean(), models: [String.t()]}
+  @spec status(String.t()) :: %{
+          kind: :api,
+          available: boolean(),
+          models: [String.t()],
+          model_info: [map()]
+        }
   def status(id), do: endpoints() |> Enum.find(&(&1.id == id)) |> endpoint_status()
 
   @chunk_idle_ms 120_000
@@ -123,13 +128,22 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
+  # The chat completions request sends no reasoning effort, so no model has effort levels.
   @doc false
-  @spec endpoint_status(Endpoint.t()) :: %{kind: :api, available: boolean(), models: [String.t()]}
+  @spec endpoint_status(Endpoint.t()) :: %{
+          kind: :api,
+          available: boolean(),
+          models: [String.t()],
+          model_info: [map()]
+        }
   def endpoint_status(endpoint) do
+    models = Helyx.ModelInfo.Catalog.entries(endpoint.catalog)
+
     %{
       kind: :api,
       available: match?({:ok, _key}, key(endpoint.key_env)),
-      models: Helyx.ModelInfo.Catalog.model_ids(endpoint.catalog)
+      models: Enum.map(models, &elem(&1, 0)),
+      model_info: Helyx.ModelInfo.listing(models, :api)
     }
   end
 

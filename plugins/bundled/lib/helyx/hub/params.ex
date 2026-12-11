@@ -7,6 +7,7 @@ defmodule Helyx.Hub.Params do
   @max_labels 16
   @max_label_bytes 64
   @max_project_name_bytes 128
+  @max_project_icon_bytes Helyx.Transport.WebSocket.Bounds.get("project_icon_bytes")
   @max_query_bytes 256
   @max_limit 256
   @default_limit 50
@@ -75,17 +76,21 @@ defmodule Helyx.Hub.Params do
       answer: :filters
     },
     "hub.projects.create" => %{
-      params: [{"name", :name, {:text, 1, @max_project_name_bytes}, :required}],
+      params: [
+        {"name", :name, {:text, 1, @max_project_name_bytes}, :required},
+        {"icon", :icon, :icon, :optional}
+      ],
       across: nil,
-      answer: {:only, :name}
+      answer: :filters
     },
     "hub.projects.update" => %{
       params: [
         {"project", :project_id, :id, :required},
-        {"name", :name, {:text, 1, @max_project_name_bytes}, :required}
+        {"name", :name, {:text, 1, @max_project_name_bytes}, :optional},
+        {"icon", :icon, :icon, :optional}
       ],
-      across: nil,
-      answer: {:tuple, [:project_id, :name]}
+      across: :one_change,
+      answer: {:changes, :project_id}
     },
     "hub.projects.delete" => %{
       params: [{"project", :project_id, :id, :required}],
@@ -272,6 +277,10 @@ defmodule Helyx.Hub.Params do
   defp value(:project, value) when is_binary(value), do: {:ok, value}
 
   defp value(:boolean, value) when is_boolean(value), do: {:ok, value}
+
+  # A null icon clears it.
+  defp value(:icon, nil), do: {:ok, nil}
+  defp value(:icon, value), do: value({:text, 1, @max_project_icon_bytes}, value)
 
   defp value(:organize_action, value) when value in @organize_actions, do: {:ok, value}
 

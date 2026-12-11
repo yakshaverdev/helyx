@@ -58,11 +58,21 @@ defmodule Helyx.Session.Input do
   def modes(opts, base \\ %{permission_mode: :full_access, interaction_mode: :default}) do
     permission = Keyword.get(opts, :permission_mode, base.permission_mode)
     interaction = Keyword.get(opts, :interaction_mode, base.interaction_mode)
+    effort = Keyword.get(opts, :effort, Map.get(base, :effort))
 
-    if permission in @permission_modes and interaction in @interaction_modes,
-      do: {:ok, %{permission_mode: permission, interaction_mode: interaction}},
+    if permission in @permission_modes and interaction in @interaction_modes and effort?(effort),
+      do: {:ok, %{permission_mode: permission, interaction_mode: interaction, effort: effort}},
       else: {:error, :invalid_mode}
   end
+
+  @max_effort_bytes 32
+
+  @doc false
+  @spec effort?(term()) :: boolean()
+  def effort?(nil), do: true
+
+  def effort?(effort),
+    do: is_binary(effort) and byte_size(effort) in 1..@max_effort_bytes and String.valid?(effort)
 
   @spec start_options(Helyx.Core.name(), keyword()) ::
           {:ok, map() | nil, [String.t()] | nil, module() | nil, pos_integer() | nil}

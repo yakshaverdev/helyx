@@ -15,7 +15,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     %{name: name, kind: kind, public_key: key || :crypto.strong_rand_bytes(32), created_at: 1}
   end
 
-  test "a new file gets mode 0600, schema version 5, and opens again after a close", %{
+  test "a new file gets mode 0600, schema version 6, and opens again after a close", %{
     tmp_dir: dir
   } do
     path = Path.join(dir, "hub.db")
@@ -35,10 +35,10 @@ defmodule Helyx.Hub.Store.SQLiteTest do
   test "a file of another schema version stops the open", %{tmp_dir: dir} do
     path = Path.join(dir, "hub.db")
     {:ok, db} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 6")
+    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 7")
     :ok = Exqlite.Sqlite3.close(db)
 
-    assert SQLite.open(path: path) == {:error, {:store_version, 6}}
+    assert SQLite.open(path: path) == {:error, {:store_version, 7}}
   end
 
   test "a store of version 2 opens with its rows and gets the parents and the peers table", %{
@@ -55,7 +55,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [5]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     row = %{
       session_id: "NEWxxxxxxxxx",
@@ -86,6 +86,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     {:ok, raw} = Exqlite.Sqlite3.open(path)
     :ok = Exqlite.Sqlite3.execute(raw, "DROP TABLE peers")
     drop_inbox(raw)
+    drop_icon(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 3")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -98,7 +99,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [5]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     :ok = SQLite.close(db)
   end
@@ -113,6 +114,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     {:ok, raw} = Exqlite.Sqlite3.open(path)
     drop_inbox(raw)
+    drop_icon(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 4")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -122,6 +124,65 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE records DROP COLUMN #{column}")
   end
 
+  defp drop_icon(raw),
+    do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE projects DROP COLUMN icon")
+
+  # A file of version 5, the schema before the icon of a project, with a project.
+  defp version_5(path) do
+    {:ok, db} = SQLite.open(path: path)
+    :ok = SQLite.add_user(db, user("ann"), 64, :infinity)
+    project = %{id: "Pxxxxxxxxxxx", owner: "annxxxxxxxxx", name: "web", icon: nil, created_at: 1}
+    :ok = SQLite.put_project(db, project, 64, :infinity)
+    :ok = SQLite.close(db)
+
+    {:ok, raw} = Exqlite.Sqlite3.open(path)
+    drop_icon(raw)
+    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 5")
+    :ok = Exqlite.Sqlite3.close(raw)
+  end
+
+  test "a store of version 5 gets the icon of a project, null for an old project", %{
+    tmp_dir: dir
+  } do
+    path = Path.join(dir, "hub.db")
+    version_5(path)
+
+    {:ok, db} = SQLite.open(path: path)
+    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    owner = "annxxxxxxxxx"
+    assert {:ok, [%{id: "Pxxxxxxxxxxx", name: "web", icon: nil}]} = SQLite.projects(db, owner)
+
+    assert :ok = SQLite.update_project(db, owner, "Pxxxxxxxxxxx", %{icon: "globe"}, :infinity)
+    assert {:ok, %{name: "web", icon: "globe"}} = SQLite.project(db, owner, "Pxxxxxxxxxxx")
+    :ok = SQLite.close(db)
+  end
+
+  test "a project keeps its icon; an update changes the name, the icon, or both" do
+    {:ok, db} = SQLite.open(path: nil)
+    :ok = SQLite.add_user(db, user("ann"), 64, :infinity)
+    owner = "annxxxxxxxxx"
+    a = %{id: "Axxxxxxxxxxx", owner: owner, name: "a", icon: "🚀", created_at: 1}
+    b = %{id: "Bxxxxxxxxxxx", owner: owner, name: "b", icon: nil, created_at: 1}
+    :ok = SQLite.put_project(db, a, 64, :infinity)
+    :ok = SQLite.put_project(db, b, 64, :infinity)
+    assert {:ok, [%{name: "a", icon: "🚀"}, %{name: "b", icon: nil}]} = SQLite.projects(db, owner)
+
+    assert :ok = SQLite.update_project(db, owner, a.id, %{name: "c"}, :infinity)
+    assert {:ok, %{name: "c", icon: "🚀"}} = SQLite.project(db, owner, a.id)
+    assert :ok = SQLite.update_project(db, owner, a.id, %{name: "d", icon: nil}, :infinity)
+    assert {:ok, %{name: "d", icon: nil}} = SQLite.project(db, owner, a.id)
+
+    assert SQLite.update_project(db, owner, a.id, %{name: "b", icon: "x"}, :infinity) ==
+             {:error, :name_taken}
+
+    assert {:ok, %{name: "d", icon: nil}} = SQLite.project(db, owner, a.id)
+
+    assert SQLite.update_project(db, owner, "AAAAAAAAAAAA", %{icon: "x"}, :infinity) ==
+             {:error, :not_found}
+
+    :ok = SQLite.close(db)
+  end
+
   test "a store of version 4 gets the inbox columns; an archived row gets archived_at", %{
     tmp_dir: dir
   } do
@@ -129,7 +190,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     version_4(path)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [5]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [6]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     assert {:ok, %{archived: true, archived_at: at, updated_at: at} = row} =
              SQLite.record(db, "OLDxxxxxxxxx")
@@ -220,6 +281,13 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (owner, name)
       ) STRICT;
       INSERT INTO users VALUES ('ann', 'ann', 1);
       INSERT INTO records (session_id, owner, cwd, model, active_at, created_at, updated_at)

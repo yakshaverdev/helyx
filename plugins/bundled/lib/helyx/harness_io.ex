@@ -33,11 +33,15 @@ defmodule Helyx.HarnessIO do
   end
 
   # The fast local check of `providers.list`: a harness needs its program and perl on PATH.
-  def status(program, catalog_id \\ nil) do
+  # A harness runs on the plan of the user's login, so its models bill as `:subscription`.
+  def status(program, catalog_id \\ nil, effort \\ nil) do
+    models = Helyx.ModelInfo.Catalog.entries(catalog_id)
+
     %{
       kind: :harness,
       available: match?({:ok, _exe}, find(program)),
-      models: Helyx.ModelInfo.Catalog.model_ids(catalog_id)
+      models: Enum.map(models, &elem(&1, 0)),
+      model_info: Helyx.ModelInfo.listing(models, :subscription, effort)
     }
   end
 

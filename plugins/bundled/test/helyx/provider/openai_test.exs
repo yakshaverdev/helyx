@@ -119,7 +119,7 @@ defmodule Helyx.Provider.OpenAITest do
     assert {:ok, OpenAI} = Helyx.Provider.find(core, "groq")
     assert {:ok, Local} = Helyx.Provider.find(core, "local")
     assert {:error, {:unknown_provider, "openai"}} = Helyx.Provider.find(core, "openai")
-    assert OpenAI.status("ollama") == %{kind: :api, available: true, models: []}
+    assert OpenAI.status("ollama") == %{kind: :api, available: true, models: [], model_info: []}
 
     stub([delta(%{content: "hi"}), delta(%{}, "stop"), "[DONE]"])
     assert {:ok, "hi"} = Helyx.UtilityModel.complete(core, "ollama/llama3", prompt: "p")
@@ -150,9 +150,17 @@ defmodule Helyx.Provider.OpenAITest do
   end
 
   test "status gives the sorted catalog models, and an endpoint with no key is available" do
-    assert %{kind: :api, available: true, models: models} = Gateway.status()
+    assert %{kind: :api, available: true, models: models, model_info: info} = Gateway.status()
     assert models != [] and models == Enum.sort(models)
-    assert Local.status() == %{kind: :api, available: true, models: []}
+    assert Enum.map(info, & &1.id) == models
+
+    assert Enum.all?(
+             info,
+             &match?(%{billing: :api, effort_levels: [], default_effort: nil}, &1)
+           )
+
+    assert Enum.any?(info, &is_integer(&1.context_window))
+    assert Local.status() == %{kind: :api, available: true, models: [], model_info: []}
   end
 
   test "a streamed text response yields deltas, thinking, usage, and done" do

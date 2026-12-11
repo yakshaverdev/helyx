@@ -353,11 +353,11 @@ defmodule Helyx.Hub.Access do
     end
   end
 
-  defp hub_op(arg, auth, "hub.projects.create", name),
-    do: project_answer(Hub.call(arg.hub, {:project_create, auth, name}, arg.until))
+  defp hub_op(arg, auth, "hub.projects.create", fields),
+    do: project_answer(Hub.call(arg.hub, {:project_create, auth, fields}, arg.until))
 
-  defp hub_op(arg, auth, "hub.projects.update", {id, name}),
-    do: project_answer(Hub.call(arg.hub, {:project_update, auth, id, name}, arg.until))
+  defp hub_op(arg, auth, "hub.projects.update", {id, changes}),
+    do: project_answer(Hub.call(arg.hub, {:project_update, auth, id, changes}, arg.until))
 
   defp hub_op(arg, auth, "hub.projects.delete", id),
     do: empty(Hub.call(arg.hub, {:project_delete, auth, id}, arg.until))
@@ -395,7 +395,8 @@ defmodule Helyx.Hub.Access do
   @doc false
   def wire(map), do: Map.new(map, fn {key, value} -> {Atom.to_string(key), value} end)
 
-  defp project(p), do: %{"id" => p.id, "name" => p.name, "created_at" => p.created_at}
+  defp project(p),
+    do: %{"id" => p.id, "name" => p.name, "icon" => p.icon, "created_at" => p.created_at}
 
   defp record_wire(view), do: Helyx.Hub.Records.wire(view)
 

@@ -33,7 +33,8 @@ defmodule Helyx.Session.Server.State do
       provider_opts: [],
       max_output_tokens: nil,
       permission_mode: :full_access,
-      interaction_mode: :default
+      interaction_mode: :default,
+      effort: nil
     },
     transcript: [],
     subscribers: %{},
@@ -83,7 +84,8 @@ defmodule Helyx.Session.Server.State do
             provider_opts: keyword(),
             max_output_tokens: pos_integer() | nil,
             permission_mode: Helyx.Session.permission_mode(),
-            interaction_mode: Helyx.Session.interaction_mode()
+            interaction_mode: Helyx.Session.interaction_mode(),
+            effort: String.t() | nil
           },
           transcript: [Helyx.Message.t()],
           subscribers: %{pid() => {reference(), reference(), non_neg_integer(), boolean()}},
@@ -125,7 +127,7 @@ defmodule Helyx.Session.Server.State do
     }
   end
 
-  def modes(state), do: Map.take(state.init, [:permission_mode, :interaction_mode])
+  def modes(state), do: Map.take(state.init, [:permission_mode, :interaction_mode, :effort])
 
   # Core options come first so user provider_opts cannot shadow them.
   def init_opts(state, model, resume_id, resume_usage) do

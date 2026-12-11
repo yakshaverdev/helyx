@@ -479,6 +479,7 @@ mod tests {
             harness: false,
             available,
             models: models.iter().map(|m| (*m).to_owned()).collect(),
+            model_info: vec![],
         };
         let providers = [
             provider("fake", true, &["echo", "other"]),

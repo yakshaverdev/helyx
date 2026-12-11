@@ -37,8 +37,15 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
   UPDATE records SET archived_at = updated_at WHERE archived = 1;
   """
 
+  # A short icon name or glyph of a project, at most 64 bytes (`Helyx.Hub.Params`).
+  @project_icon "icon TEXT CHECK (length(CAST(icon AS BLOB)) BETWEEN 1 AND 64)"
+
   @doc false
-  def version, do: 5
+  def version, do: 6
+
+  @doc "The SQL that adds the icon column to the projects of an older file."
+  @spec project_icon_sql() :: String.t()
+  def project_icon_sql, do: "ALTER TABLE projects ADD COLUMN #{@project_icon};"
 
   @doc "The SQL that adds the inbox columns to the records of an older file."
   @spec inbox_sql() :: String.t()
@@ -71,6 +78,7 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
       owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       created_at INTEGER NOT NULL,
+      #{@project_icon},
       UNIQUE (owner, name)
     ) STRICT;
 

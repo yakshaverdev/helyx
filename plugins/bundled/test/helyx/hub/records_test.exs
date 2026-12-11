@@ -739,6 +739,40 @@ defmodule Helyx.Hub.RecordsTest do
       assert %{"ok" => true} = req(ann, "hub.projects.delete", %{"project" => id})
     end
 
+    test "the icon of a project: create, update, clear, list, and its bounds", context do
+      {_ann_id, ann} = user(context, "ann")
+      icon = String.duplicate("i", 62) <> "é"
+
+      assert %{"result" => %{"project" => %{"id" => id, "name" => "web", "icon" => ^icon}}} =
+               req(ann, "hub.projects.create", %{"name" => "web", "icon" => icon})
+
+      assert %{"result" => %{"project" => %{"icon" => nil}}} =
+               req(ann, "hub.projects.create", %{"name" => "plain"})
+
+      assert %{"result" => %{"project" => %{"name" => "web", "icon" => "🚀"}}} =
+               req(ann, "hub.projects.update", %{"project" => id, "icon" => "🚀"})
+
+      assert %{"result" => %{"project" => %{"name" => "site", "icon" => "🚀"}}} =
+               req(ann, "hub.projects.update", %{"project" => id, "name" => "site"})
+
+      assert %{"result" => %{"projects" => [%{"name" => "plain"}, %{"icon" => "🚀"}]}} =
+               req(ann, "hub.projects.list", %{})
+
+      assert %{"result" => %{"project" => %{"icon" => nil}}} =
+               req(ann, "hub.projects.update", %{"project" => id, "icon" => nil})
+
+      for bad <- [String.duplicate("i", 65), String.duplicate("i", 63) <> "é", "", "a\nb", 7] do
+        assert %{"error" => %{"code" => "bad_params"}} =
+                 req(ann, "hub.projects.create", %{"name" => "x", "icon" => bad})
+
+        assert %{"error" => %{"code" => "bad_params"}} =
+                 req(ann, "hub.projects.update", %{"project" => id, "icon" => bad})
+      end
+
+      assert %{"error" => %{"code" => "bad_params"}} =
+               req(ann, "hub.projects.update", %{"project" => id})
+    end
+
     test "a user holds at most 256 projects", context do
       {_ann_id, ann} = user(context, "ann")
       for n <- 1..256, do: %{"ok" => true} = req(ann, "hub.projects.create", %{"name" => "p#{n}"})

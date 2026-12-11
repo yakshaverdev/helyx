@@ -156,9 +156,10 @@ pub fn search(query: &str, limit: Option<u32>) -> Result<Operation, String> {
     Operation::sessions_search(query, None, limit.map(u64::from)).map_err(invalid)
 }
 
-/// A `set_model` of `session`.
-pub fn set_model(session: &str, model: &str) -> Result<Operation, String> {
-    Operation::set_model(session, model).map_err(invalid)
+/// A `set_model` of `session`, with the reasoning `effort` of the model or
+/// the default of the provider.
+pub fn set_model(session: &str, model: &str, effort: Option<&str>) -> Result<Operation, String> {
+    Operation::set_model_with_effort(session, model, effort).map_err(invalid)
 }
 
 /// A `checkpoints.diff` of `session` from the turn `from` to `to`, or to the

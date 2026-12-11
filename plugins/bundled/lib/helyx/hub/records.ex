@@ -81,11 +81,12 @@ defmodule Helyx.Hub.Records do
     with :ok <- Rules.credential(auth, state), do: mod.projects(db, auth.user)
   end
 
-  def handle({:project_create, auth, name}, deadline, %{store: mod, db: db} = state) do
+  def handle({:project_create, auth, fields}, deadline, %{store: mod, db: db} = state) do
     project = %{
       id: Helyx.Hub.Schedules.new_id(),
       owner: auth.user,
-      name: name,
+      name: fields.name,
+      icon: Map.get(fields, :icon),
       created_at: System.os_time(:second)
     }
 
@@ -94,9 +95,11 @@ defmodule Helyx.Hub.Records do
          do: {:ok, Map.delete(project, :owner)}
   end
 
-  def handle({:project_update, auth, project_id, name}, deadline, %{store: mod, db: db} = state) do
+  def handle({:project_update, auth, project_id, changes}, deadline, state) do
+    %{store: mod, db: db} = state
+
     with :ok <- Rules.credential(auth, state),
-         :ok <- mod.rename_project(db, auth.user, project_id, name, deadline) |> unknown(),
+         :ok <- mod.update_project(db, auth.user, project_id, changes, deadline) |> unknown(),
          do: mod.project(db, auth.user, project_id)
   end
 

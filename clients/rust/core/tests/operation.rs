@@ -8,15 +8,15 @@ mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
 use helyx_client_core::frame::{
-    CheckpointInfo, GitFile, Provider, Reply, SearchHit, StartedWorktree, Worktree,
+    CheckpointInfo, GitFile, ModelInfo, Provider, Reply, SearchHit, StartedWorktree, Worktree,
 };
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
     DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_ASIDE_BYTES,
-    MAX_AUDIO_BASE64_BYTES, MAX_CWD_BYTES, MAX_LIMIT, MAX_MODEL_BYTES, MAX_QUERY_BYTES,
-    MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize, PermissionMode, Saved,
-    Transcribe, approval_answer, deadline, form_answer,
+    MAX_AUDIO_BASE64_BYTES, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
+    MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
+    PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -73,6 +73,11 @@ fn each_operation_gives_the_params_of_the_schema() {
             Operation::set_model("s1", "fake/echo").unwrap(),
             "set_model",
             r#"{"session":"s1","model":"fake/echo"}"#,
+        ),
+        (
+            Operation::set_model_with_effort("s1", "fake/echo", Some("high")).unwrap(),
+            "set_model",
+            r#"{"session":"s1","model":"fake/echo","effort":"high"}"#,
         ),
         (
             Operation::set_mode(
@@ -321,6 +326,30 @@ fn a_text_is_checked_by_its_bytes() {
 }
 
 #[test]
+fn an_effort_is_checked_by_its_bytes_and_its_characters() {
+    let at = "x".repeat(MAX_EFFORT_BYTES);
+    assert!(Operation::set_model_with_effort("s1", "p/m", Some(&at)).is_ok());
+    assert!(Operation::set_model_with_effort("s1", "p/m", Some("x_high-2")).is_ok());
+    assert_eq!(
+        Operation::set_model_with_effort("s1", "p/m", None),
+        Operation::set_model("s1", "p/m")
+    );
+    let over = format!("{at}x");
+    for bad in [over.as_str(), "", "High", "lo w", "é"] {
+        assert_eq!(
+            Operation::set_model_with_effort("s1", "p/m", Some(bad)),
+            Err(Invalid::Effort),
+            "{bad:?}"
+        );
+    }
+    // The model ref is checked as at `set_model`.
+    assert_eq!(
+        Operation::set_model_with_effort("s1", "pm", Some("high")),
+        Err(Invalid::ModelRef)
+    );
+}
+
+#[test]
 fn a_model_ref_is_checked_by_its_bytes_and_its_slash() {
     // A ref of exactly the bound is accepted, and one byte more is refused.
     let at = format!("p/{}", "a".repeat(MAX_MODEL_BYTES - 2));
@@ -551,7 +580,10 @@ fn a_providers_list_reply_gives_each_provider() {
     let (id, _) = client.perform(Operation::providers_list()).unwrap();
     let reply = json!({"type": "res", "id": id, "ok": true, "result": {"providers": [
         {"id": "openai", "kind": "api", "available": false, "models": ["gpt-5", "o3"]},
-        {"id": "codex", "kind": "harness", "available": true, "models": []}
+        {"id": "codex", "kind": "harness", "available": true, "models": ["gpt-5"],
+         "model_info": [{"id": "gpt-5", "display_name": "gpt-5", "billing": "subscription",
+                         "context_window": 400000, "effort_levels": ["low", "high"],
+                         "default_effort": "low"}]}
     ]}})
     .to_string();
     assert_eq!(
@@ -564,12 +596,21 @@ fn a_providers_list_reply_gives_each_provider() {
                     harness: false,
                     available: false,
                     models: vec!["gpt-5".into(), "o3".into()],
+                    model_info: vec![],
                 },
                 Provider {
                     id: "codex".into(),
                     harness: true,
                     available: true,
-                    models: vec![],
+                    models: vec!["gpt-5".into()],
+                    model_info: vec![ModelInfo {
+                        id: "gpt-5".into(),
+                        display_name: "gpt-5".into(),
+                        subscription: true,
+                        context_window: Some(400_000),
+                        effort_levels: vec!["low".into(), "high".into()],
+                        default_effort: Some("low".into()),
+                    }],
                 },
             ]))
         }]
@@ -580,6 +621,17 @@ fn a_providers_list_reply_gives_each_provider() {
     let (id, _) = client.perform(Operation::providers_list()).unwrap();
     let reply = json!({"type": "res", "id": id, "ok": true, "result": {"providers": [
         {"id": "x", "kind": "local", "available": true, "models": []}
+    ]}})
+    .to_string();
+    assert!(client.receive(&reply).is_err());
+    // A billing that the schema does not name is a break.
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client.perform(Operation::providers_list()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"providers": [
+        {"id": "x", "kind": "api", "available": true, "models": ["m"],
+         "model_info": [{"id": "m", "display_name": "m", "billing": "free",
+                         "context_window": null, "effort_levels": [], "default_effort": null}]}
     ]}})
     .to_string();
     assert!(client.receive(&reply).is_err());

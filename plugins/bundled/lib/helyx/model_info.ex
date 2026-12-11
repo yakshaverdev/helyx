@@ -38,6 +38,29 @@ defmodule Helyx.ModelInfo do
     end
   end
 
+  @typedoc "The billing of a model: a plan of the user (a harness login) or metered API calls."
+  @type billing :: :subscription | :api
+
+  @typedoc "The effort levels of a model and the one it uses by default; `nil` for none."
+  @type effort :: {[String.t()], String.t()} | nil
+
+  @doc "The `providers.list` entries of `models`, each with `billing` and `effort`."
+  @spec listing([{String.t(), t()}], billing(), effort()) :: [map()]
+  def listing(models, billing, effort \\ nil) do
+    {levels, default} = effort || {[], nil}
+
+    for {id, info} <- models do
+      %{
+        id: id,
+        display_name: id,
+        billing: billing,
+        context_window: info.context_window,
+        effort_levels: levels,
+        default_effort: default
+      }
+    end
+  end
+
   @doc false
   @spec price(Helyx.Usage.t(), t()) :: Helyx.Usage.t()
   def price(usage, info) do

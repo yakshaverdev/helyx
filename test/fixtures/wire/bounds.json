@@ -19,6 +19,8 @@
   "record_pending": 256,
   "record_subscribers": 64,
   "record_rows": 1024,
+  "effort_bytes": 32,
+  "project_icon_bytes": 64,
   "deadlines_ms": {
     "default": 6000,
     "sessions.saved": 10000,

@@ -5,7 +5,8 @@
 
 use helyx_client_core::fold::State as SessionState;
 use helyx_client_core::frame::{
-    CheckpointInfo, GitFile, LiveSession, Provider, Reply, SavedSession, SearchHit, Worktree,
+    CheckpointInfo, GitFile, LiveSession, ModelInfo, Provider, Reply, SavedSession, SearchHit,
+    Worktree,
 };
 use helyx_client_core::json::Json;
 use helyx_client_core::message::{Block, Message, Role};
@@ -73,6 +74,38 @@ pub struct ProviderView {
     pub harness: bool,
     pub available: bool,
     pub models: Vec<String>,
+    /// The facts of each of `models`; empty from a server that sends none.
+    pub model_info: Vec<ModelInfoView>,
+}
+
+/// The facts of one model: its name, billing, context window, and efforts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfoView {
+    pub id: String,
+    pub display_name: String,
+    /// `"subscription"` or `"api"`.
+    pub billing: &'static str,
+    pub context_window: Option<u64>,
+    pub effort_levels: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+impl ModelInfoView {
+    fn new(info: &ModelInfo) -> ModelInfoView {
+        ModelInfoView {
+            id: info.id.clone(),
+            display_name: info.display_name.clone(),
+            billing: if info.subscription {
+                "subscription"
+            } else {
+                "api"
+            },
+            context_window: info.context_window,
+            effort_levels: info.effort_levels.clone(),
+            default_effort: info.default_effort.clone(),
+        }
+    }
 }
 
 impl ProviderView {
@@ -85,6 +118,7 @@ impl ProviderView {
                 harness: provider.harness,
                 available: provider.available,
                 models: provider.models.clone(),
+                model_info: provider.model_info.iter().map(ModelInfoView::new).collect(),
             })
             .collect()
     }
@@ -1031,6 +1065,7 @@ mod tests {
             harness: false,
             available: true,
             models: vec![format!("{id}/m")],
+            model_info: vec![],
         }
     }
 
@@ -1040,6 +1075,31 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].id, "anthropic");
         assert_eq!(shown[0].models, vec!["anthropic/m".to_owned()]);
+    }
+
+    #[test]
+    fn a_provider_gives_the_webview_its_model_info_in_camel_case() {
+        let mut claude = provider("claude-code");
+        claude.model_info = vec![ModelInfo {
+            id: "claude-code/m".into(),
+            display_name: "M".into(),
+            subscription: true,
+            context_window: Some(200_000),
+            effort_levels: vec!["low".into(), "high".into()],
+            default_effort: Some("high".into()),
+        }];
+        let shown = serde_json::to_value(ProviderView::visible(&[claude])).unwrap();
+        assert_eq!(
+            shown[0]["modelInfo"],
+            serde_json::json!([{
+                "id": "claude-code/m",
+                "displayName": "M",
+                "billing": "subscription",
+                "contextWindow": 200_000,
+                "effortLevels": ["low", "high"],
+                "defaultEffort": "high"
+            }])
+        );
     }
 
     #[test]

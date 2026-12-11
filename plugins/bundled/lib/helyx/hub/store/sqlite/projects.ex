@@ -33,22 +33,36 @@ defmodule Helyx.Hub.Store.SQLite.Projects do
   defp insert(_db, _project, true, false = _free), do: {:error, :name_taken}
 
   defp insert(db, p, true, true),
-    do: run(db, Tables.insert(:projects), [p.id, p.owner, p.name, p.created_at])
+    do: run(db, Tables.insert(:projects), [p.id, p.owner, p.name, p.created_at, p.icon])
 
-  def rename_project(db, owner, project_id, name, deadline) do
-    args = [owner, project_id, name]
-    taken = "SELECT count(*) FROM projects WHERE owner = ?1 AND id != ?2 AND name = ?3"
+  # `changes` holds `:name`, `:icon`, or both; the keys come from `Helyx.Hub.Params`.
+  def update_project(db, owner, project_id, changes, deadline) do
+    {sets, values} =
+      changes
+      |> Enum.with_index(3)
+      |> Enum.map(fn {{column, value}, n} -> {"#{column} = ?#{n}", value} end)
+      |> Enum.unzip()
+
+    sql = "UPDATE projects SET #{Enum.join(sets, ", ")} WHERE owner = ?1 AND id = ?2"
 
     transaction(db, deadline, fn ->
-      with {:ok, [n]} <- one(db, taken, args),
-           :ok <- free(n),
-           :ok <- run(db, "UPDATE projects SET name = ?3 WHERE owner = ?1 AND id = ?2", args),
+      with :ok <- name_free(db, owner, project_id, changes),
+           :ok <- run(db, sql, [owner, project_id | values]),
            do: changed(db)
     end)
   end
 
-  defp free(0), do: :ok
-  defp free(_taken), do: {:error, :name_taken}
+  defp name_free(db, owner, project_id, %{name: name}) do
+    taken = "SELECT count(*) FROM projects WHERE owner = ?1 AND id != ?2 AND name = ?3"
+
+    case one(db, taken, [owner, project_id, name]) do
+      {:ok, [0]} -> :ok
+      {:ok, [_taken]} -> {:error, :name_taken}
+      error -> error
+    end
+  end
+
+  defp name_free(_db, _owner, _project_id, _changes), do: :ok
 
   def delete_project(db, owner, project_id, deadline) do
     sql = "DELETE FROM projects WHERE owner = ?1 AND id = ?2"

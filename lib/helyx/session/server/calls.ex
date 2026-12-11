@@ -54,10 +54,18 @@ defmodule Helyx.Session.Server.Calls do
   def handle({:history, _instance_id, before, limit}, _from, %State{} = state),
     do: {:reply, History.page(state.transcript, before, limit), state}
 
-  def handle({:set_model, %ModelRef{} = ref, provider, supported?}, _from, %State{} = state) do
+  def handle(
+        {:set_model, %ModelRef{} = ref, provider, supported?, effort},
+        _from,
+        %State{} = state
+      ) do
     case Input.limit(supported? or state.init.max_output_tokens == nil, ref.provider) do
-      :ok -> {:reply, :ok, TurnLoop.settle(Records.set_model(state, ref, provider))}
-      error -> {:reply, error, state}
+      :ok ->
+        state = put_in(state.init.effort, effort)
+        {:reply, :ok, TurnLoop.settle(Records.set_model(state, ref, provider))}
+
+      error ->
+        {:reply, error, state}
     end
   end
 

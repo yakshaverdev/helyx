@@ -43,14 +43,18 @@ defmodule Helyx.ModelInfo.Catalog do
 
   @doc false
   @spec model_ids(String.t() | nil) :: [String.t()]
-  def model_ids(nil), do: []
+  def model_ids(catalog_id), do: catalog_id |> entries() |> Enum.map(&elem(&1, 0))
 
-  def model_ids(catalog_id) do
+  @doc "The models of the catalog `catalog_id` with their entries, sorted by id."
+  @spec entries(String.t() | nil) :: [{String.t(), Helyx.ModelInfo.t()}]
+  def entries(nil), do: []
+
+  def entries(catalog_id) do
     case config() do
       {:ok, config} ->
         data = load(config.dir).data
         refresh(config)
-        data |> Map.get(catalog_id, %{}) |> Map.keys() |> Enum.sort()
+        data |> Map.get(catalog_id, %{}) |> Enum.sort()
 
       {:error, _reason} ->
         []

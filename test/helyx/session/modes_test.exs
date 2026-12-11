@@ -75,6 +75,38 @@ defmodule Helyx.Session.ModesTest do
     refute_received {:conn, :init, _, _}
   end
 
+  test "the effort of a start and of set_model goes to init; a change starts a new provider",
+       %{core: core} do
+    {:ok, session} = Session.start(core, model: "conn/echo", effort: "high")
+    {:ok, _, _} = Session.subscribe(session)
+    turn(session, "one")
+    assert_receive {:conn, :init, first, {"echo", _tools, opts}}
+    assert opts[:effort] == "high"
+
+    ref = Process.monitor(first)
+    assert Session.set_model(session, "conn/echo", effort: "low") == :ok
+    assert_receive {:DOWN, ^ref, :process, ^first, _reason}
+    turn(session, "two")
+    assert_receive {:conn, :init, _second, {"echo", _tools, opts}}
+    assert opts[:effort] == "low"
+
+    # A set_model with no effort goes back to the default of the provider.
+    assert Session.set_model(session, "conn/echo") == :ok
+    turn(session, "three")
+    assert_receive {:conn, :init, _third, {"echo", _tools, opts}}
+    assert opts[:effort] == nil
+  end
+
+  test "a bad effort fails the start and the set_model", %{core: core} do
+    for bad <- ["", String.duplicate("e", 33), :high, <<0xFF>>] do
+      assert Session.start(core, model: "conn/echo", effort: bad) == {:error, :invalid_mode}
+    end
+
+    {:ok, session} = Session.start(core, model: "conn/echo")
+    assert Session.set_model(session, "conn/echo", effort: "") == {:error, :invalid_mode}
+    assert Session.set_model(session, "conn/echo", effort: String.duplicate("e", 32)) == :ok
+  end
+
   test "set_mode checks its options", %{core: core} do
     {:ok, session} = Session.start(core, model: "conn/echo")
 

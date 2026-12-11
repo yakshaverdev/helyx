@@ -94,7 +94,7 @@ User stories:
    - **Outside `helyx serve`** (a product that starts Hub itself): the option `:path`, default `<sessions_dir>/hub.db`. File stores require a regular file (or missing path, created with mode `0600`) and enforce mode `0600` on the DB file and any existing `-wal`, `-shm`, or `-journal` sidecars; non-regular paths fail with `{:error, {:invalid_option, :path}}`. Standard SQLite WAL + `busy_timeout = 5000` handles concurrency without a separate Perl `flock` daemon or `locking_mode = EXCLUSIVE` dance.
    - **A Core with no data folder** (`:sessions_dir` nil, and no `:path`): the store is an in-memory SQLite database (`:memory:`), which ends with the Hub process. A product that wants lasting users passes `:path`.
 
-   The schema version is stored in `PRAGMA user_version`; older versions upgrade in one transaction at open (adding parent columns, the `peers` table, and the inbox columns), and unknown versions stop startup with `{:error, {:store_version, n}}`.
+   The schema version is stored in `PRAGMA user_version`; older versions upgrade in one transaction at open (adding parent columns, the `peers` table, the inbox columns, and the icon of a project), and unknown versions stop startup with `{:error, {:store_version, n}}`.
 
 10. **Routing.** A Hub serves one Core, its option `:core`, and every session id routes to that Core. A product with several Cores in one node starts one Hub and one transport for each, each Hub with its own store: two Cores can hold one id with two instances (`CONTEXT.md`, "Session instance"), and one record over two instances would give one owner to two sessions. A client reaches one Core through the transport that it connects to. The map across nodes waits for a deployment with more than one node (ADR 0010 §2).
 
@@ -148,7 +148,7 @@ User stories:
 - `Helyx.Hub.Store.SQLite`: Hub's SQLite store module (decision 9, backed by `exqlite` in WAL mode), providing `open/1`, `close/1`, and all user, token, record, project, schedule, subscription, delivery, and peer queries (`owned/3`, `rows/2`, `put_peer/4`, `peer/3`, `delete_peer/4`, `peers/1`, etc.).
 - `Helyx.Hub.Subscriptions` and `Helyx.Hub.Webhook` (new, internal): the event subscription operations of decision 17 and the acceptance of a webhook. `Helyx.Hub.Access` delegates them to `Helyx.Hub.Access.Subscriptions`, and its schedule operations to `Helyx.Hub.Access.Schedules`.
 
-### Store schema (SQLite, `user_version` 5)
+### Store schema (SQLite, `user_version` 6)
 
 ```sql
 CREATE TABLE users (
@@ -170,6 +170,7 @@ CREATE TABLE projects (
   owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name TEXT NOT NULL,                -- 1 to 128 bytes
   created_at INTEGER NOT NULL,
+  icon TEXT CHECK (length(CAST(icon AS BLOB)) BETWEEN 1 AND 64),  -- null, or 1 to 64 bytes
   UNIQUE (owner, name)
 ) STRICT;
 
@@ -253,7 +254,7 @@ CREATE TABLE peers (
 ) STRICT;
 ```
 
-The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store is version 5; a store of version 2 gets `parent_id` and `parent_kind` of `records` at the open, then the `peers` table, a store of version 3 gets the `peers` table, and each of them and a store of version 4 then gets the inbox columns of decision 19, with `archived_at` from `updated_at` for an archived row, each in one transaction, before Hub serves. SQLite cannot add a table check with `ALTER`, so the pair rule of `parent_id` and `parent_kind` holds in the schema of a new file and in the store code of every write, which sets both or neither. A store of any other version stops the start with `{:error, {:store_version, n}}`.
+The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store is version 6; a store of version 2 gets `parent_id` and `parent_kind` of `records` at the open, then the `peers` table, a store of version 3 gets the `peers` table, and each of them and a store of version 4 then gets the inbox columns of decision 19, with `archived_at` from `updated_at` for an archived row, and each of them and a store of version 5 then gets the nullable `icon` of `projects`, each in one transaction, before Hub serves. SQLite cannot add a table check with `ALTER`, so the pair rule of `parent_id` and `parent_kind` holds in the schema of a new file and in the store code of every write, which sets both or neither. A store of any other version stops the start with `{:error, {:store_version, n}}`.
 
 The columns of a listing (decision 7): the feed writes `cwd` and `model` at the start of a session and at each change of model, and the `active_at` of each start and status change; the first `hub.records.update` of a session with no row writes them from the check of decision 8; a scan of `sessions.saved` writes the `cwd`, `model`, and `prompt` of a file that has no row, with the `mtime` of the file as `active_at`. The Hub call of the `check` of `resume`, `prompt`, `steer`, and `follow_up` of a session with a row, and the write of a delivered wake-up, set `active_at` to the time of the call, and set `prompt` when it is empty: the caller cuts the text to 1,024 bytes on a UTF-8 boundary before the Hub call, so no Hub call carries more of a text. A session with no row gets no write. So `mtime` of a record is the last time that Hub saw the session start, resume, change status, or take a text, not the file time, except for the row that a scan writes, whose `mtime` is the file time until Hub sees the session again; a text that reached the session around Hub (a tool, print mode) does not move them.
 
@@ -294,8 +295,9 @@ params.hub.records.delete  = {session: string}
 params.hub.records.search  = {query?: string, labels?: [string], project?: string,
                               archived?: bool, mine?: bool, after?: string, limit?: int}
 params.hub.projects.list   = {}
-params.hub.projects.create = {name: string}
-params.hub.projects.update = {project: string, name: string}
+params.hub.projects.create = {name: string, icon?: string | null}
+# at least one of name and icon; icon: null clears it
+params.hub.projects.update = {project: string, name?: string, icon?: string | null}
 params.hub.projects.delete = {project: string}
 params.hub.tokens.list     = {}
 params.hub.tokens.revoke   = {token: string}
@@ -332,7 +334,7 @@ record   = {session: string, owner: user, project: string | null, title: string,
             status: "idle" | "running" | "stopped"}
 # the link of a child to the call that started it, or of a thread to its session
 parent   = {session: string, kind: "child" | "thread"}
-project  = {id: string, name: string, created_at: int}
+project  = {id: string, name: string, icon: string | null, created_at: int}
 token    = {id: string, name: string, created_at: int}
 schedule = {id: string, session: string, at: int, every: int | null, prompt: string,
             pending: bool, last_at: int | null,
@@ -354,7 +356,7 @@ subscription = {id: string, session: string, label: string, template: string,
 | `session.organize` | `session_not_found`, `forbidden`, `bad_params` | decision 19; `snoozed_until` goes with `snooze` only and is required there, `seq` with `mark_read` only; the reply is the record |
 | `hub.records.delete` | `session_not_found`, `forbidden` | the row goes; the session falls under decision 8; its schedules go at their next run (decision 11) |
 | `hub.records.search` | `unknown_project`, `bad_params` | the records that the user may read (`mine: true`: only its own), newest `updated_at` first, then by session id; `query` matches the title as a substring, ASCII case folded; `labels` must all be on the record; `project` is a project of the user, else `unknown_project`; `limit` 1 to 256, default 50. The query filters by access before it pages, so `next` is `<updated_at>:<session id>` of the last record of the page, a readable one, null on the last page; `after` is that `next`, parsed and only compared. A session that has no row yet is in no search until the repair path, the feed, or a get or update writes it |
-| `hub.projects.*` | `too_many_projects`, `unknown_project`, `bad_params` | the projects of the user; a project id of another user gives `unknown_project`, as a missing one, here and in `hub.records.update`; a name taken by another project of the user is `bad_params`; a delete clears the project of its records |
+| `hub.projects.*` | `too_many_projects`, `unknown_project`, `bad_params` | the projects of the user; a project id of another user gives `unknown_project`, as a missing one, here and in `hub.records.update`; a name taken by another project of the user is `bad_params`; an update changes `name`, `icon`, or both, and `icon: null` clears it; a delete clears the project of its records |
 | `hub.tokens.list` | | the tokens of the user, never a key or a text |
 | `hub.tokens.revoke` | `unknown_token` | a token of the user; a token of another user gives `unknown_token`, as a missing one; its connections close with `4403` |
 | `hub.schedules.create` | `session_not_found`, `forbidden`, `too_many_schedules`, `text_too_large`, `bad_params` | the user owns the session; `at` from now to now + 31,622,400 s (366 days), and a past `at` is `bad_params`; `prompt` of 1 to 16,384 bytes |
@@ -395,6 +397,7 @@ The authorization of a connection, when the transport has an authority. A transp
 | label | 1 to 64 bytes of UTF-8, no control character | `bad_params` | Hub |
 | projects of a user | 256 | `too_many_projects` | Hub |
 | project name | 1 to 128 bytes of UTF-8, no control character | `bad_params` | Hub |
+| project icon | null, or 1 to 64 bytes of UTF-8 (`project_icon_bytes`), no control character: a short icon name or a glyph | `bad_params` | Hub |
 | search `query` | 0 to 256 bytes | `bad_params` | Hub |
 | search page | 1 to 256 records, default 50; the scan reads at most the 640,000 rows of the Hub through the indexes on owner and visibility | `bad_params` | Hub |
 | the ids of one `records/2` call | 256, the scan of `sessions.saved` for the default owner; `sessions.live` is at most 64 | n/a | Hub |

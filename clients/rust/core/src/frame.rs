@@ -3,8 +3,8 @@
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`.
 use crate::check::{
-    Broken, Checked, boolean, field, id, int_key, int_or_null, list_of, object, one_of, string,
-    string_or_null, strings,
+    Broken, Checked, boolean, field, id, int_key, int_or_null, list_of, object, one_of, optional,
+    string, string_or_null, strings,
 };
 use crate::event::{Event, parse_event};
 use crate::json::Json;
@@ -44,6 +44,35 @@ pub struct Provider {
     /// The local check of the server: its key or its program is there.
     pub available: bool,
     pub models: Vec<String>,
+    /// The facts of each of `models`, in their order; empty from a server
+    /// that sends no `model_info`.
+    pub model_info: Vec<ModelInfo>,
+}
+
+/// The facts of one model of a provider, from `providers.list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    /// The plan of a harness login (`"subscription"`), else metered calls.
+    pub subscription: bool,
+    pub context_window: Option<u64>,
+    /// The efforts of `set_model` and `start` for the model; empty for none.
+    pub effort_levels: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+fn parse_model_info(value: &Json) -> Checked<ModelInfo> {
+    let item = object(value, "model info")?;
+    Ok(ModelInfo {
+        id: string(item, "id", "model info")?.to_owned(),
+        display_name: string(item, "display_name", "model info")?.to_owned(),
+        subscription: one_of(item, "billing", &["subscription", "api"], "model info")?
+            == "subscription",
+        context_window: int_or_null(item, "context_window", "model info")?,
+        effort_levels: strings(item, "effort_levels", "model info")?,
+        default_effort: string_or_null(item, "default_effort", "model info")?.map(str::to_owned),
+    })
 }
 
 /// The worktree that a `start` with a worktree made.
@@ -440,6 +469,10 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
                     harness: one_of(item, "kind", &["api", "harness"], "provider")? == "harness",
                     available: boolean(item, "available", "provider")?,
                     models: strings(item, "models", "provider")?,
+                    model_info: match optional(item, "model_info") {
+                        Some(_) => list_of(item, "model_info", "provider", parse_model_info)?,
+                        None => Vec::new(),
+                    },
                 })
             })?)
         }

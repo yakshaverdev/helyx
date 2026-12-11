@@ -4,7 +4,7 @@ defmodule Helyx.Hub.Store.SQLite.Tables do
   @columns %{
     users: ~w(id name created_at)a,
     tokens: ~w(id user_id name key created_at)a,
-    projects: ~w(id owner name created_at)a,
+    projects: ~w(id owner name created_at icon)a,
     records: ~w(session_id owner project_id title cwd model prompt active_at visibility archived
          created_at updated_at parent_id parent_kind pinned snoozed_until settled_at archived_at
          last_read_seq)a,

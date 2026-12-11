@@ -395,7 +395,13 @@ defmodule Helyx.Transport.WebSocketTest do
       assert %{"ok" => true, "result" => %{"providers" => [fake, codex, openai, openrouter]}} =
                Client.request(socket, "1", "providers.list", %{})
 
-      assert fake == %{"id" => "fake", "kind" => "api", "available" => true, "models" => []}
+      assert fake == %{
+               "id" => "fake",
+               "kind" => "api",
+               "available" => true,
+               "models" => [],
+               "model_info" => []
+             }
 
       assert %{
                "id" => "codex",
@@ -405,6 +411,15 @@ defmodule Helyx.Transport.WebSocketTest do
              } = codex
 
       assert codex_models != [] and codex_models == Enum.sort(codex_models)
+      assert Enum.map(codex["model_info"], & &1["id"]) == codex_models
+
+      assert %{
+               "display_name" => _,
+               "billing" => "subscription",
+               "context_window" => _,
+               "effort_levels" => ["low", "medium", "high", "xhigh"],
+               "default_effort" => "medium"
+             } = hd(codex["model_info"])
 
       assert available ==
                (System.find_executable("codex") != nil and
@@ -413,6 +428,10 @@ defmodule Helyx.Transport.WebSocketTest do
       assert %{"id" => "openai", "kind" => "api", "available" => openai_available} = openai
       assert is_boolean(openai_available)
       assert openai["models"] != [] and openai["models"] == Enum.sort(openai["models"])
+
+      assert %{"billing" => "api", "effort_levels" => [], "default_effort" => nil} =
+               hd(openai["model_info"])
+
       assert %{"id" => "openrouter", "kind" => "api", "models" => models} = openrouter
       assert models == Enum.sort(models)
     end

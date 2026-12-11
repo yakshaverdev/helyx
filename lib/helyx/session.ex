@@ -65,7 +65,8 @@ defmodule Helyx.Session do
   the first if nil; `:provider_opts` goes to each `init/3`; `:max_output_tokens`
   limits each assistant message. `:permission_mode` and `:interaction_mode`
   (`t:permission_mode/0`, `t:interaction_mode/0`) go to each `init/3` too, and
-  `set_mode/2` changes them. With `:sessions_dir` the session is persisted
+  `set_mode/2` changes them. `:effort`, as at `set_model/3`, goes to each
+  `init/3` too. With `:sessions_dir` the session is persisted
   to `Helyx.Store` (docs/features/server-management.md).
 
   `:sessions_dir` is absent (in-memory only) or the folder of the Core. Errors:
@@ -359,11 +360,20 @@ defmodule Helyx.Session do
   the `:model` of `start/2`, and each error is a `t:model_error/0`: the model
   stays as it was. The switch goes out as a `:model_change` event and is
   persisted in `Helyx.Store`. A running turn keeps the model it started with.
+
+  `:effort` in `opts` is the reasoning effort of the new model, 1 to 32 bytes
+  such as `"high"`, or nil (the default) for the default of the provider. It
+  goes to each `init/3` as `:effort`, as at `start/2`, and is not persisted.
+  A bad effort gives `{:error, :invalid_mode}`.
   """
-  @spec set_model(t(), String.t()) :: :ok | {:error, model_error() | :session_not_found}
-  def set_model(%__MODULE__{core: core} = session, string) when is_binary(string) do
-    with {:ok, {ref, provider}} <- Input.model(core, string) do
-      call(session, {:set_model, ref, provider, Input.limit_supported?(core, provider)})
+  @spec set_model(t(), String.t(), keyword()) ::
+          :ok | {:error, model_error() | :invalid_mode | :session_not_found}
+  def set_model(%__MODULE__{core: core} = session, string, opts \\ []) when is_binary(string) do
+    effort = Keyword.get(opts, :effort)
+
+    with true <- Input.effort?(effort) || {:error, :invalid_mode},
+         {:ok, {ref, provider}} <- Input.model(core, string) do
+      call(session, {:set_model, ref, provider, Input.limit_supported?(core, provider), effort})
     end
   rescue
     # The plugin table is gone with its Core, and so is the session.

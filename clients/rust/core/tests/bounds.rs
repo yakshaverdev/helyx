@@ -17,6 +17,10 @@ fn the_client_has_the_bounds_of_the_file() {
     assert_eq!(WIRE.values as u64, int(&bounds, "server_frame_values"));
     assert_eq!(WIRE.integer_chars as u64, int(&bounds, "integer_chars"));
     assert_eq!(records::MAX_ROWS as u64, int(&bounds, "record_rows"));
+    assert_eq!(
+        operation::MAX_EFFORT_BYTES as u64,
+        int(&bounds, "effort_bytes")
+    );
 
     let deadlines = bounds.get("deadlines_ms").unwrap();
     for (key, op) in [

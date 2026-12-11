@@ -888,6 +888,7 @@ mod tests {
             harness: true,
             available,
             models: vec![],
+            model_info: vec![],
         };
         assert_eq!(readiness(&[]), Readiness::Unknown);
         assert_eq!(

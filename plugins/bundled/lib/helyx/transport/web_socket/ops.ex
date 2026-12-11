@@ -5,6 +5,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   alias Helyx.Transport.WebSocket.{Bounds, Outbound, Wire}
 
   @default_tail 200
+  @max_effort_bytes Bounds.get("effort_bytes")
 
   @prompt_params %{
     "session" => {:required, :session},
@@ -59,6 +60,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
            params: %{
              "cwd" => {:required, :string},
              "model" => {:optional, :string},
+             "effort" => {:optional, :effort},
              "worktree" => {:optional, :worktree},
              "permission_mode" => {:optional, :permission_mode},
              "interaction_mode" => {:optional, :interaction_mode}
@@ -133,7 +135,11 @@ defmodule Helyx.Transport.WebSocket.Ops do
          ],
          "abort" => [params: %{"session" => {:required, :session}}],
          "set_model" => [
-           params: %{"session" => {:required, :session}, "model" => {:required, :string}}
+           params: %{
+             "session" => {:required, :session},
+             "model" => {:required, :string},
+             "effort" => {:optional, :effort}
+           }
          ],
          "set_mode" => [
            params: %{
@@ -162,6 +168,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     "ask_id" => :ask_id,
     "before" => :before,
     "cwd" => :cwd,
+    "effort" => :effort,
     "id" => :id,
     "instance_id" => :instance_id,
     "interaction_mode" => :interaction_mode,
@@ -452,8 +459,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(_core, "abort", values), do: fn -> Session.abort(values["session"]) end
 
-  defp call(_core, "set_model", values),
-    do: fn -> Session.set_model(values["session"], values["model"]) end
+  defp call(_core, "set_model", values) do
+    opts = values |> Map.take(["effort"]) |> keyword()
+    fn -> Session.set_model(values["session"], values["model"], opts) end
+  end
 
   defp call(_core, "set_mode", values) do
     {session, modes} = Map.pop(values, "session")
@@ -557,6 +566,11 @@ defmodule Helyx.Transport.WebSocket.Ops do
       [_, format] -> {:ok, format}
       nil -> :bad_params
     end
+  end
+
+  defp cast(_core, :effort, effort)
+       when is_binary(effort) and byte_size(effort) in 1..@max_effort_bytes do
+    if effort =~ ~r/\A[a-z0-9_-]+\z/, do: {:ok, effort}, else: :bad_params
   end
 
   defp cast(_core, :scope, scope) when scope in ~w(uncommitted branch), do: {:ok, scope}
@@ -691,7 +705,19 @@ defmodule Helyx.Transport.WebSocket.Ops do
       "id" => id,
       "kind" => Atom.to_string(status.kind),
       "available" => status.available,
-      "models" => status.models
+      "models" => status.models,
+      "model_info" => status |> Map.get(:model_info, []) |> Enum.map(&model_info/1)
+    }
+  end
+
+  defp model_info(info) do
+    %{
+      "id" => info.id,
+      "display_name" => info.display_name,
+      "billing" => Atom.to_string(info.billing),
+      "context_window" => info.context_window,
+      "effort_levels" => info.effort_levels,
+      "default_effort" => info.default_effort
     }
   end
 

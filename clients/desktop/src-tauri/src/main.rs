@@ -155,8 +155,9 @@ fn set_model(
     desktop: State<'_, Desktop>,
     session_id: String,
     model: String,
+    effort: Option<String>,
 ) -> Result<SendId, String> {
-    desktop.perform(ops::set_model(&session_id, &model)?)
+    desktop.perform(ops::set_model(&session_id, &model, effort.as_deref())?)
 }
 
 #[tauri::command]

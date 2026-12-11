@@ -64,12 +64,12 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `op` | `params` | `result` | errors |
 |---|---|---|---|
 | `sessions.live` | `{}` | `{sessions: [live_session]}`, at most 64 | |
-| `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog | `bad_params` |
+| `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog; `model_info` has one `model_info` for each of `models`, in the same order: `billing` is `"subscription"` for a harness (the plan of its login) and `"api"` for an API provider, `context_window` is that of the catalog or null, and `effort_levels` are the efforts that `start` and `set_model` take for the model, `[]` for none, with `default_effort` the one the provider uses with no effort (null with none). A server of protocol 17 before `model_info` sends no such key | `bad_params` |
 | `sessions.saved` | `{cwd?, after?, limit?}`: `cwd` is a folder, or absent for every folder; `after` is the `next` of the page before; `limit` from 1 to 256, default 50 | `{items: [saved_session], next}`, newest first; `next` is null on the last page | `bad_params` |
 | `sessions.search` | `{query, cwd?, limit?}`: `query` is 1 to 1,000 bytes with at least one word; every word must appear in the text of a user or assistant message (SQLite FTS5, `Helyx.Store.search/3`); `cwd` is a folder, or absent for every folder; `limit` from 1 to 100, default 20 | `{items: [search_hit]}`: saved top-level sessions, best match first, one per session; under a Hub only the sessions that the user may read | `bad_params`, `invalid_cwd` |
 | `session.aside` | `{session, text, model?}`: a `/btw` side question, at most 65,536 bytes; `model` is a model ref (default: the model of the session), of a provider that is not a harness | `{text}`: the answer of one `Helyx.UtilityModel` call on the saved transcript of the session (`Helyx.Aside`). A running turn goes on, and the transcript does not change | `session_not_found`, `text_too_large`, `invalid_model_ref`, `unknown_provider`, `failed`, and under a Hub `forbidden` |
 | `session.handoff` | `{session, goal?, model?}`: `goal`, at most 65,536 bytes, is what the new session is to do; `model` as for `session.aside` | `{prompt, source_session}`: a draft of the first prompt of a fresh session, for the user to edit (`Helyx.Handoff`); the source session does not change | as for `session.aside` |
-| `start` | `{cwd, model?, worktree?, permission_mode?, interaction_mode?}`; no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
+| `start` | `{cwd, model?, effort?, worktree?, permission_mode?, interaction_mode?}`; no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `effort` is as in `set_model`. `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
 | `worktrees.list` | `{cwd}` | `{worktrees: [worktree]}`: the worktrees of the repository of `cwd`, the main checkout first; `ahead` and `behind` count against the upstream, null with none | `failed`, with the reason as `text` |
 | `worktrees.remove` | `{path, force?}`: a worktree under the worktree root of the server | `{}`; the branch stays | `dirty_worktree` for a changed or untracked file with no `force`; `failed`, with the reason as `text` |
@@ -85,7 +85,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
 | `prompt`, `steer`, `follow_up` | `{session, text, origin?, actor?}`; `origin` is `{kind: "product", id}`; `actor` is `{id, name}`, each 1 to 256 bytes of UTF-8, the person of a product who sent the text, kept on the user message as metadata | `{}` | `session_not_found`, `text_too_large`, `invalid_utf8`, `invalid_origin`, `queue_full`, and for `prompt` also `turn_running`, and under a Hub `forbidden` |
 | `abort` | `{session}` | `{}`; a failed cleanup still gives `{}`, and the `notice` event "abort cleanup failed" tells the clients. The events that the session sent before the abort still come to each subscription, then `turn_end` with `aborted`; no event of the turn follows it. The `{}` and these events have no order (O6) | `session_not_found`, and under a Hub `forbidden` |
-| `set_model` | `{session, model}` | `{}`; the next turn uses it, a running turn keeps its model | `session_not_found`, `invalid_model_ref`, `unknown_provider`, and under a Hub `forbidden` |
+| `set_model` | `{session, model, effort?}`: `effort` is the reasoning effort of the model, 1 to 32 bytes of `a`-`z`, `0`-`9`, `_`, and `-`, such as one of the `effort_levels` of `providers.list`; no `effort` is the default of the provider. The session gives it to the provider as `:effort` and does not store it | `{}`; the next turn uses it, a running turn keeps its model and its effort | `session_not_found`, `invalid_model_ref`, `unknown_provider`, and under a Hub `forbidden` |
 | `set_mode` | `{session, permission_mode?, interaction_mode?}`; an absent mode stays as it is | `{}`; a harness program of other modes closes once it is idle, so a running turn keeps its modes and the next turn starts with the new ones (`docs/features/harness-modes.md`) | `session_not_found`, and under a Hub `forbidden` |
 | `compact` | `{session, text?}`: the instructions, default `""` | `{}`; a provider that keeps no history gives a `notice` event | `session_not_found`, `text_too_large`, `invalid_utf8`, `turn_running`, and under a Hub `forbidden` |
 | `answer` | `{session, ask_id, answer, actor?}`: `ask_id` is the id of an `ask` event; `actor` is as in `prompt`, and `ask_end` carries it; `answer` is a JSON object of at most 16,384 bytes; a frame over the decode bounds ("Bounds") closes with `4400` before the op is known | `{}`; the first answer to an open ask goes to its call, and every client gets `ask_end`; an id that is not open gets `not_waiting` | `session_not_found`, `invalid_answer`, `not_waiting`, and under a Hub `forbidden` |
@@ -251,7 +251,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
 params.sessions.live   = {}
 params.providers.list  = {}
 params.sessions.saved  = {cwd?: string, after?: string, limit?: int}
-params.start           = {cwd: string, model?: string,
+params.start           = {cwd: string, model?: string, effort?: string,
                           worktree?: {branch: string, base?: string,
                                       start_from_origin?: bool},
                           permission_mode?: permission_mode,
@@ -267,7 +267,7 @@ params.prompt          = {session: string, text: string, origin?: product_origin
 params.steer           = params.prompt
 params.follow_up       = params.prompt
 params.abort           = {session: string}
-params.set_model       = {session: string, model: string}
+params.set_model       = {session: string, model: string, effort?: string}
 params.set_mode        = {session: string, permission_mode?: permission_mode,
                           interaction_mode?: interaction_mode}
 permission_mode        = "supervised" | "auto_accept_edits" | "auto" | "full_access"
@@ -288,8 +288,9 @@ params.hub.records.delete  = {session: string}
 params.hub.records.search  = {query?: string, labels?: [string], project?: string,
                               archived?: bool, mine?: bool, after?: string, limit?: int}
 params.hub.projects.list   = {}
-params.hub.projects.create = {name: string}
-params.hub.projects.update = {project: string, name: string}
+params.hub.projects.create = {name: string, icon?: string | null}
+# at least one of name and icon; icon: null clears it
+params.hub.projects.update = {project: string, name?: string, icon?: string | null}
 params.hub.projects.delete = {project: string}
 params.hub.tokens.list     = {}
 params.hub.tokens.revoke   = {token: string}
@@ -367,7 +368,11 @@ live_session  = {id: string, instance_id: string, cwd: string, model: string,
                  status: "idle" | "running"}
 saved_session = {id: string, cwd: string, model: string, mtime: int, prompt: string}
 search_hit    = {id: string, cwd: string, model: string, mtime: int, snippet: string}
-provider      = {id: string, kind: "api" | "harness", available: bool, models: [string]}
+provider      = {id: string, kind: "api" | "harness", available: bool, models: [string],
+                 model_info?: [model_info]}
+model_info    = {id: string, display_name: string, billing: "subscription" | "api",
+                 context_window: int | null, effort_levels: [string],
+                 default_effort: string | null}
 peer          = {kind: "hands" | "client", name: name, created_at: int, connected: bool}
 worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
                  ahead: int | null, behind: int | null}
@@ -391,7 +396,7 @@ record   = {session: string, owner: user, project: string | null, title: string,
 parent   = {session: string, kind: "child" | "thread"}
 record_change = {kind: "new" | "changed", record: record}
               | {kind: "removed", session: string}
-project  = {id: string, name: string, created_at: int}
+project  = {id: string, name: string, icon: string | null, created_at: int}
 token    = {id: string, name: string, created_at: int}
 schedule = {id: string, session: string, at: int, every: int | null, prompt: string,
             pending: bool, last_at: int | null,
@@ -531,7 +536,7 @@ What this doc does not pin down for an implementation that does not run on the B
 20. **Protocol 13** (#927, `docs/features/pairing.md`). Protocol 14 adds the peer roles and pairing: the fields `role`, `runner`, `pair`, and `signature` of `hello`; the operations `pair.create`, `pair.revoke`, and `pair.list` with the shape `peer`; `hands.register` and `hands.live`; the public listener with TLS of `helyx serve --public`; and the error codes `too_many_links` and `no_public_listener`. A server with no `--public` answers the three `pair.*` operations with `no_public_listener`, and a client of protocol 13 gets `refused` and the close `4426`, and the fixtures name protocol 14.
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
-23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17.
+23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17. Protocol 17 later adds, with no new number, fields that a client may ignore or leave out: `model_info` of `provider`, the `effort` param of `start` and `set_model`, and the `icon` of a Hub project.
 
 ## Bounds
 
@@ -572,6 +577,7 @@ What this doc does not pin down for an implementation that does not run on the B
 | a UI block, in `ui_blocks` of a message and in a `ui_block` event | 65,536 bytes of JSON, and integers of at most 100 digits; at most 8 blocks in a tool result, 8 keys of `ui_block` for one call and for `call_id` null in one turn, and 72 blocks of `ui_block` events that a turn holds, so at most 72 in the snapshot `ui_blocks` (`docs/features/ui-blocks.md`) | Core cuts a block over the byte bound to `{kind, text, cut: true}` and refuses any other break at its carrier, so a client never gets one: for a client it is a contract break | Core (`Helyx.UIBlock.check/1`) |
 | request `id` | 1 to 64 bytes | `bad_params`; with no readable `id`, close `4400` | transport |
 | `sessions.saved` page | 1 to 256 items, default 50 | `bad_params` | Core (`Helyx.Sessions.list_saved/2`) |
+| `effort` of `start` and `set_model` | 1 to 32 bytes of `a`-`z`, `0`-`9`, `_`, and `-` (`effort_bytes`) | `bad_params` | transport; Core takes 1 to 32 bytes of UTF-8, else `invalid_mode` |
 | `sessions.search` | a `query` of at most 1,000 bytes; 1 to 100 items, default 20 | `bad_params` | `Helyx.Store.search/3` |
 | `session.aside` question, `session.handoff` goal | 65,536 bytes; the newest 98,304 bytes of the transcript go to the model | `text_too_large` | `Helyx.Aside`, `Helyx.Handoff` |
 | live list | 64 items | | the live-session cap |

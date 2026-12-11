@@ -108,7 +108,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defp version(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [0]} -> empty(db)
-      {:ok, [n]} when n in [2, 3, 4, @version] -> :ok
+      {:ok, [n]} when n in [2, 3, 4, 5, @version] -> :ok
       {:ok, [n]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
@@ -132,7 +132,11 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   defp upgrade_4(db) do
-    with :ok <- exec(db, Schema.inbox_sql()), do: set_version(db)
+    with :ok <- exec(db, Schema.inbox_sql()), do: upgrade_5(db)
+  end
+
+  defp upgrade_5(db) do
+    with :ok <- exec(db, Schema.project_icon_sql()), do: set_version(db)
   end
 
   # Refuse version-0 databases that already contain another application's schema.
@@ -159,6 +163,7 @@ defmodule Helyx.Hub.Store.SQLite do
       {:ok, [2]} -> upgrade_2(db)
       {:ok, [3]} -> upgrade_3(db)
       {:ok, [4]} -> upgrade_4(db)
+      {:ok, [5]} -> upgrade_5(db)
       {:ok, [n]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
@@ -265,7 +270,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defdelegate projects(db, owner), to: Projects
   defdelegate project(db, owner, project_id), to: Projects
   defdelegate put_project(db, project, max, deadline), to: Projects
-  defdelegate rename_project(db, owner, project_id, name, deadline), to: Projects
+  defdelegate update_project(db, owner, project_id, changes, deadline), to: Projects
   defdelegate delete_project(db, owner, project_id, deadline), to: Projects
   defdelegate saved(db, user, cwd, cursor, limit), to: Records
   defdelegate newest(db, owner, cwd), to: Records
