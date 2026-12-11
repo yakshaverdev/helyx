@@ -74,6 +74,32 @@ defmodule Helyx.Provider.Codex.ModesTest do
              request(bin, 1, "turn/start")["params"]["collaborationMode"]
   end
 
+  test "the session's effort is the effort of each turn; without one no effort is sent",
+       %{bin: bin, work: work} do
+    for {n, opts} <- [{1, [effort: "high"]}, {2, []}] do
+      fresh(bin, n, tid(), reply(tid(), "ok"))
+      {:ok, state} = connect(work, opts)
+      {_from, actions, state} = turn_on(state)
+      {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
+      close(state)
+    end
+
+    assert request(bin, 1, "turn/start")["params"]["effort"] == "high"
+    refute Map.has_key?(request(bin, 2, "turn/start")["params"], "effort")
+  end
+
+  test "plan mode carries the effort in its settings", %{bin: bin, work: work} do
+    fresh(bin, 1, tid(), reply(tid(), "a plan"))
+
+    {:ok, state} = connect(work, interaction_mode: :plan, effort: "low")
+    {_from, actions, state} = turn_on(state)
+    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
+    close(state)
+
+    assert %{"mode" => "plan", "settings" => %{"model" => "m", "reasoning_effort" => "low"}} =
+             request(bin, 1, "turn/start")["params"]["collaborationMode"]
+  end
+
   test "an open approval is cancelled before the interrupt; a later answer writes nothing",
        %{bin: bin, work: work} do
     fresh(bin, 1, tid(), [

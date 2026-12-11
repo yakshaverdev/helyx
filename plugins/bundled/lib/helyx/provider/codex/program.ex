@@ -29,7 +29,7 @@ defmodule Helyx.Provider.Codex.Program do
          {:ok, policy} <- pick(opts, :codex_approval_policy, policy, @approval_policies) do
       trust = %{sandbox: sandbox, approvalPolicy: policy, approvalsReviewer: reviewer}
       plan? = opts[:interaction_mode] == :plan
-      {:ok, [trust: trust, plan?: plan?] ++ mcp(opts, tools, options)}
+      {:ok, [trust: trust, plan?: plan?, effort: opts[:effort]] ++ mcp(opts, tools, options)}
     end
   end
 
@@ -82,10 +82,17 @@ defmodule Helyx.Provider.Codex.Program do
       else: state
   end
 
-  def collaboration(%State{plan?: true} = state),
-    do: %{collaborationMode: %{mode: "plan", settings: %{model: state.model}}}
+  # The modes and effort of each `turn/start`. A `collaborationMode` takes precedence over
+  # `effort`, so plan mode carries the effort in its settings.
+  def turn_params(%State{plan?: true} = state) do
+    settings = effort(%{model: state.model}, :reasoning_effort, state.effort)
+    %{collaborationMode: %{mode: "plan", settings: settings}}
+  end
 
-  def collaboration(_state), do: %{}
+  def turn_params(state), do: effort(%{}, :effort, state.effort)
+
+  defp effort(params, _key, nil), do: params
+  defp effort(params, key, effort), do: Map.put(params, key, effort)
 
   def open_thread(%State{resume: nil} = state),
     do: rpc(state, "thread/start", params(state))

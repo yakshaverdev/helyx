@@ -76,6 +76,19 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     refute Enum.any?(args(bin, 1), &String.starts_with?(&1, "--mcp-config"))
   end
 
+  test "the session's effort is --effort; without one the program gets no effort flag",
+       %{bin: bin, work: work} do
+    for {n, opts} <- [{1, [effort: "max"]}, {2, []}] do
+      turn(bin, n, 1, reply("ok"))
+      context = %Helyx.Context{messages: [Message.user("x")]}
+      {_from, actions, state} = request(harness(work, opts), {:turn, "t1", context})
+      {_actions, _state} = pump(ClaudeCode, state, actions, &ended?/1)
+    end
+
+    assert "--effort=max" in args(bin, 1)
+    refute Enum.any?(args(bin, 2), &String.starts_with?(&1, "--effort"))
+  end
+
   test "a can_use_tool request is an approval; an allow answers with the input",
        %{bin: bin, work: work} do
     input = %{"command" => "touch a"}

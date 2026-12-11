@@ -10,7 +10,8 @@ defmodule Helyx.Provider.Codex do
 
   The session's permission mode picks the `approvalPolicy`, `sandbox`, and
   `approvalsReviewer` of every `thread/start` and `thread/resume`, plan mode
-  sends `collaborationMode` on each `turn/start`, and a running transport
+  sends `collaborationMode` on each `turn/start`, the session's `:effort` is
+  the `effort` of each `turn/start`, and a running transport
   gives the program the `/mcp` server of the Helyx tools
   (`docs/features/harness-modes.md`).
 

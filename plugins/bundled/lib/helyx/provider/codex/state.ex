@@ -9,6 +9,7 @@ defmodule Helyx.Provider.Codex.State do
     :thread,
     :interrupt,
     :trust,
+    :effort,
     fresh?: false,
     plan?: false,
     args: [],

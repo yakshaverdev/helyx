@@ -12,7 +12,8 @@ defmodule Helyx.Provider.ClaudeCode do
   The session's permission and interaction modes pick `--permission-mode`;
   every mode but full access answers `can_use_tool` requests as approvals,
   and a running transport gives the program the `/mcp` server of the Helyx
-  tools (`docs/features/harness-modes.md`).
+  tools (`docs/features/harness-modes.md`). The session's `:effort` is
+  `--effort`; a change of it starts a new program that resumes the session.
 
   The protocol facts are in `docs/research/claude-code-stream-json.md`.
   """

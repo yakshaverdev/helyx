@@ -15,7 +15,7 @@ defmodule Helyx.Provider.ClaudeCode.Program do
     full_access: "bypassPermissions"
   }
 
-  # The modes and the `/mcp` grant are not in the stored id, so a change of either resumes.
+  # The modes, the effort, and the `/mcp` grant are not in the stored id, so a change of any resumes.
   def resume(opts, tools) do
     with {:ok, options} <- HarnessIO.options(opts) do
       {flags, options} = launch(opts, tools, options)
@@ -26,7 +26,7 @@ defmodule Helyx.Provider.ClaudeCode.Program do
   def permission(opts), do: Keyword.get(opts, :permission_mode, :full_access)
 
   defp launch(opts, tools, options) do
-    flags = mode_flags(permission(opts), opts[:interaction_mode])
+    flags = mode_flags(permission(opts), opts[:interaction_mode]) ++ effort_flags(opts[:effort])
 
     case Helyx.MCPServer.grant(opts[:core], tools) do
       {:ok, url, token} ->
@@ -56,6 +56,10 @@ defmodule Helyx.Provider.ClaudeCode.Program do
 
     ["--permission-mode=" <> mode | ask] ++ skip
   end
+
+  # The session's reasoning effort; without one, `claude` keeps its own default.
+  def effort_flags(nil), do: []
+  def effort_flags(effort), do: ["--effort=" <> effort]
 
   # The mode that an approved `ExitPlanMode` sets for the rest of the program.
   def exit_plan_mode(permission), do: Map.fetch!(@modes, permission)

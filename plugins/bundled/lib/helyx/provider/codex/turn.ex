@@ -116,7 +116,7 @@ defmodule Helyx.Provider.Codex.Turn do
           text != "",
           do: %{type: "text", text: text}
 
-    params = Map.merge(%{threadId: state.thread, input: input}, Program.collaboration(state))
+    params = Map.merge(%{threadId: state.thread, input: input}, Program.turn_params(state))
     rpc(%{state | phase: {:starting, id, from}}, "turn/start", params)
   end
 end
