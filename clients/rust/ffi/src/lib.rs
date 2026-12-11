@@ -5,7 +5,9 @@
 //! the state of a paired server, sends the operations that it exposes, and
 //! receives the state on each change through its `NetListener` with UI blocks
 //! already decoded into `BlockView`s and ask answers passed as typed
-//! `AskAnswer`s. One rule is of a mobile host: `Connection::became_active`
+//! `AskAnswer`s. The snapshot also carries the providers, the worktrees, the
+//! inbox of each record, and, once each, the replies of the git, checkpoint,
+//! search, aside, handoff, and voice ops. One rule is of a mobile host: `Connection::became_active`
 //! drops a socket that a suspend killed and connects again.
 
 uniffi::setup_scaffolding!();
@@ -17,8 +19,12 @@ mod types;
 
 pub use blocks::{answer_json, answering, view};
 pub use connection::{Connection, NetListener, PairingStorage, pairing_name};
+pub use convert::HIDDEN_PROVIDER;
 pub use types::{
-    Ask, AskAnswer, Block, BlockView, FormAnswerItem, FormOption, FormQuestion, LiveSession,
-    Message, NetError, Outcome, Queue, Record, RequestLine, RequestState, Role, Row, SavedSession,
-    SendOutcome, SessionState, Shown, Snapshot, Status,
+    Ask, AskAnswer, Block, BlockView, Checkpoint, DiffHunk, DiffLine, DiffLineKind, DiffScope,
+    FormAnswerItem, FormOption, FormQuestion, GitFile, Inbox, InboxState, InteractionMode,
+    LiveSession, Message, ModelInfo, NetError, NewWorktree, OrganizeAction, Outcome, ParentKind,
+    PermissionMode, Provider, Queue, Record, RequestLine, RequestState, Role, Route, Row,
+    SavedSession, SearchHit, SendOutcome, SessionState, Shown, Snapshot, Status, Transcribe,
+    TurnOutcome, Usage, WireReply, Worktree,
 };

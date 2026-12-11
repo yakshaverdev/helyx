@@ -1,12 +1,12 @@
 //! The block and answer conversions of the bindings (`docs/features/ios-app.md`,
-//! "What the Swift views need"): a form, an approval, a kind that the core
-//! does not know, and a non-block value; each typed answer; the open ask of a
-//! session.
+//! "What the Swift views need"): a form, an approval, a diff, a secret, a
+//! kind that the core does not know, and a non-block value; each typed
+//! answer; the open ask of a session.
 
 use helyx_client_core::json::{Json, decode};
 use helyx_client_ffi::{
-    Ask, AskAnswer, BlockView, FormAnswerItem, FormOption, FormQuestion, answer_json, answering,
-    view,
+    Ask, AskAnswer, BlockView, DiffHunk, DiffLine, DiffLineKind, FormAnswerItem, FormOption,
+    FormQuestion, answer_json, answering, view,
 };
 
 fn read(json: &str) -> BlockView {
@@ -195,4 +195,133 @@ fn the_open_ask_is_the_oldest_of_a_kind_that_the_host_reads() {
     assert_eq!(answering(&asks[3..]), Some("a4".into()));
     assert_eq!(answering(&asks[..2]), None);
     assert_eq!(answering(&[]), None);
+}
+
+#[test]
+fn a_diff_reads_its_shown_lines_and_counts_the_rest() {
+    let block = read(
+        r#"{"kind":"diff","text":"lib/a.ex +1 -1","path":"lib/a.ex","added":1,"removed":1,
+           "hunks":[{"old_start":3,"old_lines":2,"new_start":3,"new_lines":2,
+                     "lines":[" keep","-old","+new"]}]}"#,
+    );
+    assert_eq!(
+        block,
+        BlockView::Diff {
+            text: "lib/a.ex +1 -1".into(),
+            path: "lib/a.ex".into(),
+            added: 1,
+            removed: 1,
+            hunks: vec![DiffHunk {
+                old_start: 3,
+                old_lines: 2,
+                new_start: 3,
+                new_lines: 2,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        text: "keep".into(),
+                        old: Some(3),
+                        new: Some(3),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Removed,
+                        text: "old".into(),
+                        old: Some(4),
+                        new: None,
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        text: "new".into(),
+                        old: None,
+                        new: Some(4),
+                    },
+                ],
+            }],
+            omitted_lines: 0,
+            cut: false,
+        }
+    );
+}
+
+#[test]
+fn a_long_diff_shows_the_lines_of_the_core_and_counts_the_rest() {
+    let shown = helyx_client_core::vocabulary::SHOWN_DIFF_LINES;
+    let lines: Vec<String> = (0..shown + 5).map(|n| format!(r#""+l{n}""#)).collect();
+    let block = read(&format!(
+        r#"{{"kind":"diff","text":"big","cut":true,"path":"a","added":{},"removed":0,
+            "hunks":[{{"old_start":0,"old_lines":0,"new_start":1,"new_lines":{},"lines":[{}]}}]}}"#,
+        shown + 5,
+        shown + 5,
+        lines.join(",")
+    ));
+    let BlockView::Diff {
+        hunks,
+        omitted_lines,
+        cut,
+        ..
+    } = block
+    else {
+        panic!("a diff");
+    };
+    assert_eq!(hunks[0].lines.len(), shown);
+    assert_eq!(omitted_lines, 5);
+    assert!(cut);
+}
+
+#[test]
+fn a_secret_reads_its_label_hint_and_delivery() {
+    assert_eq!(
+        read(
+            r#"{"kind":"secret","text":"secret: API token","label":"API token","hint":"in the dashboard","delivery":"inline"}"#
+        ),
+        BlockView::Secret {
+            text: "secret: API token".into(),
+            label: "API token".into(),
+            hint: Some("in the dashboard".into()),
+            delivery: "inline".into(),
+        }
+    );
+    // With no hint and no delivery: the default of the tool, a file.
+    assert_eq!(
+        read(r#"{"kind":"secret","text":"secret: pw","label":"pw"}"#),
+        BlockView::Secret {
+            text: "secret: pw".into(),
+            label: "pw".into(),
+            hint: None,
+            delivery: "file".into(),
+        }
+    );
+    // A secret with no label is its text.
+    assert_eq!(
+        read(r#"{"kind":"secret","text":"secret: ?"}"#),
+        BlockView::Text {
+            kind: "secret".into(),
+            text: "secret: ?".into(),
+        }
+    );
+}
+
+#[test]
+fn a_secret_answer_is_its_value_and_a_cancel_is_cancelled() {
+    assert_eq!(
+        answer_json(AskAnswer::Secret {
+            value: "s3cr\"t".into()
+        })
+        .encode(),
+        r#"{"value":"s3cr\"t"}"#
+    );
+    assert_eq!(
+        answer_json(AskAnswer::Cancel).encode(),
+        r#"{"cancelled":true}"#
+    );
+}
+
+#[test]
+fn a_secret_ask_is_one_that_the_host_answers() {
+    let secret = r#"{"kind":"secret","text":"secret: pw","label":"pw"}"#;
+    let diff = r#"{"kind":"diff","text":"a diff"}"#;
+    assert_eq!(
+        answering(&[ask("a1", diff), ask("a2", secret)]),
+        Some("a2".into())
+    );
 }

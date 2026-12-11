@@ -5,9 +5,12 @@
 
 use crate::blocks;
 use crate::convert;
-use crate::types::{AskAnswer, NetError, Snapshot};
+use crate::types::{
+    AskAnswer, DiffScope, InteractionMode, NetError, NewWorktree, OrganizeAction, PermissionMode,
+    Route, Snapshot, Transcribe,
+};
 use helyx_client_core::link::Link;
-use helyx_client_core::operation::{Invalid, Operation};
+use helyx_client_core::operation::{self, Invalid, Operation};
 use helyx_client_net::{self, Command, Server, Shared, State, Store};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +75,23 @@ impl Connection {
         Ok(start(Server::local(address, port, token), None, listener))
     }
 
+    /// As `new`, with `fallbacks` to try in order after `address` when a
+    /// connection fails to open.
+    #[uniffi::constructor]
+    pub fn new_with_fallbacks(
+        address: String,
+        port: u16,
+        token: String,
+        fallbacks: Vec<Route>,
+        listener: Arc<dyn NetListener>,
+    ) -> Result<Arc<Connection>, NetError> {
+        let address: IpAddr = address.parse().map_err(|_| NetError::Invalid {
+            reason: "the address is not an IP address".to_owned(),
+        })?;
+        let server = Server::local(address, port, token).with_fallbacks(routes(fallbacks)?);
+        Ok(start(server, None, listener))
+    }
+
     /// Pairs with the server of `link`, saves the state through `storage` at
     /// the `welcome`, and goes on with the same connection as a paired client.
     /// `link` is the text of the link or a `helyx://pair?link=` URL that
@@ -100,6 +120,21 @@ impl Connection {
     ) -> Result<Arc<Connection>, NetError> {
         let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
         Ok(start(Server::paired(state), None, listener))
+    }
+
+    /// As `paired`, with `fallbacks` to try in order after the address of the
+    /// state when a connection fails to open, such as the Tailscale address
+    /// of the server after its LAN one. The pin and the key stay those of the
+    /// state: a route is only another way to reach the same server.
+    #[uniffi::constructor]
+    pub fn paired_with_fallbacks(
+        state: Vec<u8>,
+        fallbacks: Vec<Route>,
+        listener: Arc<dyn NetListener>,
+    ) -> Result<Arc<Connection>, NetError> {
+        let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
+        let server = Server::paired(state).with_fallbacks(routes(fallbacks)?);
+        Ok(start(server, None, listener))
     }
 
     /// Follows `session`, and stops following the one before.
@@ -186,6 +221,232 @@ impl Connection {
             &session,
             &ask_id,
             blocks::answer_json(answer),
+        ))
+    }
+
+    /// Starts a session in `cwd` with `model` (the default of the server when
+    /// none), in a new git worktree of `cwd` when `worktree` is some, and
+    /// follows the session that the server makes. The wire `start` takes no
+    /// mode: a host sends `set_mode` once the new session is followed. Gives
+    /// the number of the send, whose outcome comes in the snapshot.
+    pub fn start_session_with(
+        &self,
+        cwd: String,
+        model: Option<String>,
+        worktree: Option<NewWorktree>,
+    ) -> Result<u64, NetError> {
+        let model = model.as_deref();
+        self.perform(match worktree {
+            None => Operation::start(&cwd, model),
+            Some(worktree) => Operation::start_worktree(
+                &cwd,
+                model,
+                operation::NewWorktree {
+                    branch: worktree.branch,
+                    base: worktree.base,
+                    start_from_origin: worktree.start_from_origin,
+                },
+            ),
+        })
+    }
+
+    /// Resumes the newest session of `cwd`, and follows it. Gives the number
+    /// of the send, whose outcome comes in the snapshot.
+    pub fn resume_folder(&self, cwd: String) -> Result<u64, NetError> {
+        self.perform(Operation::resume_folder(&cwd))
+    }
+
+    /// Switches `session` to `model` with the reasoning `effort`, one of the
+    /// `effort_levels` of the model, or the default of the provider when
+    /// none. Gives the number of the send, whose outcome comes in the
+    /// snapshot.
+    pub fn set_model_with_effort(
+        &self,
+        session: String,
+        model: String,
+        effort: Option<String>,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::set_model_with_effort(
+            &session,
+            &model,
+            effort.as_deref(),
+        ))
+    }
+
+    /// Sets the modes of the harness of `session`; a none keeps that mode.
+    /// Gives the number of the send, whose outcome comes in the snapshot.
+    pub fn set_mode(
+        &self,
+        session: String,
+        permission: Option<PermissionMode>,
+        interaction: Option<InteractionMode>,
+    ) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::set_mode(
+            &session,
+            permission.map(permission_mode),
+            interaction.map(interaction_mode),
+        )))
+    }
+
+    /// Triages the record of `session` in the inbox of a Hub. The changed
+    /// record comes on the records feed. Gives the number of the send, whose
+    /// outcome comes in the snapshot.
+    pub fn organize_session(
+        &self,
+        session: String,
+        action: OrganizeAction,
+    ) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::session_organize(&session, organize(action))))
+    }
+
+    /// Asks the provider plugins of the server again; the reply replaces
+    /// `Snapshot::providers`. Each welcome asks them already. Gives the
+    /// number of the send, whose outcome comes in the snapshot.
+    pub fn list_providers(&self) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::providers_list()))
+    }
+
+    /// Asks the worktrees of the repository of `cwd`, with no request line,
+    /// for the badges of a host's rows; the reply fills
+    /// `Snapshot::worktrees`, and a refusal sends nothing.
+    pub fn list_worktrees(&self, cwd: String) -> Result<(), NetError> {
+        self.send(Command::Worktrees(cwd))
+    }
+
+    /// Removes the worktree at `path` that the server made; the server
+    /// refuses one with changes unless `force`. Gives the number of the send,
+    /// whose outcome comes in the snapshot.
+    pub fn remove_worktree(&self, path: String, force: bool) -> Result<u64, NetError> {
+        self.perform(Operation::worktrees_remove(&path, force))
+    }
+
+    /// Asks the diff of the repository of `cwd`; a `base` needs
+    /// `DiffScope::Branch`. The reply comes once as `WireReply::GitDiff`.
+    /// Gives the number of the send, whose outcome comes in the snapshot.
+    pub fn git_diff(
+        &self,
+        cwd: String,
+        scope: DiffScope,
+        base: Option<String>,
+    ) -> Result<u64, NetError> {
+        let scope = match scope {
+            DiffScope::Uncommitted => operation::DiffScope::Uncommitted,
+            DiffScope::Branch => operation::DiffScope::Branch,
+        };
+        self.perform(Operation::git_diff(&cwd, scope, base.as_deref()))
+    }
+
+    /// Commits every change of `cwd` with `message`, or `paths` only. The
+    /// reply comes once as `WireReply::GitCommit`. Gives the number of the
+    /// send, whose outcome comes in the snapshot.
+    pub fn git_commit(
+        &self,
+        cwd: String,
+        message: String,
+        paths: Option<Vec<String>>,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::git_commit(&cwd, &message, paths))
+    }
+
+    /// Pushes the current branch of `cwd`. The reply comes once as
+    /// `WireReply::GitPush`. Gives the number of the send, whose outcome
+    /// comes in the snapshot.
+    pub fn git_push(&self, cwd: String) -> Result<u64, NetError> {
+        self.perform(Operation::git_push(&cwd))
+    }
+
+    /// Searches the text of the saved sessions: every word of `query` must
+    /// appear. `cwd` keeps one folder; `limit` is 1 to 100, default 20. The
+    /// reply comes once as `WireReply::SessionsSearch`. Gives the number of
+    /// the send, whose outcome comes in the snapshot.
+    pub fn search_sessions(
+        &self,
+        query: String,
+        cwd: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::sessions_search(
+            &query,
+            cwd.as_deref(),
+            limit.map(u64::from),
+        ))
+    }
+
+    /// Asks a side question about `session`, answered by one call of `model`
+    /// (the model of the session when none); the session does not change.
+    /// The reply comes once as `WireReply::Aside`. Gives the number of the
+    /// send, whose outcome comes in the snapshot.
+    pub fn aside(
+        &self,
+        session: String,
+        text: String,
+        model: Option<String>,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::session_aside(&session, &text, model.as_deref()))
+    }
+
+    /// Drafts the first prompt of a fresh session that goes on from
+    /// `session`, focused on `goal` when it has one. The reply comes once as
+    /// `WireReply::Handoff`. Gives the number of the send, whose outcome
+    /// comes in the snapshot.
+    pub fn handoff(
+        &self,
+        session: String,
+        goal: Option<String>,
+        model: Option<String>,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::session_handoff(
+            &session,
+            goal.as_deref(),
+            model.as_deref(),
+        ))
+    }
+
+    /// Asks the turn checkpoints of `session`, newest first. The reply comes
+    /// once as `WireReply::CheckpointsList`. Gives the number of the send,
+    /// whose outcome comes in the snapshot.
+    pub fn checkpoints_list(&self, session: String) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::checkpoints_list(&session)))
+    }
+
+    /// Asks the diff of `session` from the checkpoint `from` to `to`, or to
+    /// the work tree with no `to`. Each is a turn id or the full ref of a
+    /// checkpoint of the session. The reply comes once as
+    /// `WireReply::CheckpointsDiff`. Gives the number of the send, whose
+    /// outcome comes in the snapshot.
+    pub fn checkpoints_diff(
+        &self,
+        session: String,
+        from: String,
+        to: Option<String>,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::checkpoints_diff(&session, &from, to.as_deref()))
+    }
+
+    /// Restores the work tree of `session` to the checkpoint of `turn_id`.
+    /// The reply comes once as `WireReply::CheckpointsRestore`. Gives the
+    /// number of the send, whose outcome comes in the snapshot.
+    pub fn checkpoints_restore(&self, session: String, turn_id: String) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::checkpoints_restore(&session, &turn_id)))
+    }
+
+    /// Transcribes `audio_base64`, the base64 (RFC 4648, with padding) of
+    /// the audio bytes, with the transcriber of the server. The reply comes
+    /// once as `WireReply::Transcript`. Gives the number of the send, whose
+    /// outcome comes in the snapshot.
+    pub fn voice_transcribe(
+        &self,
+        audio_base64: String,
+        options: Transcribe,
+    ) -> Result<u64, NetError> {
+        self.perform(Operation::voice_transcribe(
+            &audio_base64,
+            operation::Transcribe {
+                mime: options.mime,
+                language: options.language,
+                draft: options.draft,
+                cleanup_model: options.cleanup_model,
+            },
         ))
     }
 
@@ -318,6 +579,48 @@ impl Store for CallbackStore {
             return Ok(None);
         };
         parse_state(bytes).map(Some)
+    }
+}
+
+/// The routes of the network layer; a route with no host is refused, so
+/// nothing goes on the wire.
+fn routes(fallbacks: Vec<Route>) -> Result<Vec<helyx_client_net::Route>, NetError> {
+    (fallbacks.into_iter())
+        .map(|route| match route.host.trim() {
+            "" => Err(NetError::Invalid {
+                reason: "a fallback route has no host".to_owned(),
+            }),
+            host => Ok((host.to_owned(), route.port)),
+        })
+        .collect()
+}
+
+fn permission_mode(mode: PermissionMode) -> operation::PermissionMode {
+    match mode {
+        PermissionMode::Supervised => operation::PermissionMode::Supervised,
+        PermissionMode::AutoAcceptEdits => operation::PermissionMode::AutoAcceptEdits,
+        PermissionMode::Auto => operation::PermissionMode::Auto,
+        PermissionMode::FullAccess => operation::PermissionMode::FullAccess,
+    }
+}
+
+fn interaction_mode(mode: InteractionMode) -> operation::InteractionMode {
+    match mode {
+        InteractionMode::Default => operation::InteractionMode::Default,
+        InteractionMode::Plan => operation::InteractionMode::Plan,
+    }
+}
+
+fn organize(action: OrganizeAction) -> operation::Organize {
+    match action {
+        OrganizeAction::Pin => operation::Organize::Pin,
+        OrganizeAction::Unpin => operation::Organize::Unpin,
+        OrganizeAction::Snooze { until } => operation::Organize::Snooze(until),
+        OrganizeAction::Unsnooze => operation::Organize::Unsnooze,
+        OrganizeAction::Settle => operation::Organize::Settle,
+        OrganizeAction::Reopen => operation::Organize::Reopen,
+        OrganizeAction::Archive => operation::Organize::Archive,
+        OrganizeAction::MarkRead { seq } => operation::Organize::MarkRead(seq),
     }
 }
 

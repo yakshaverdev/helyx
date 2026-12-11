@@ -67,6 +67,17 @@ pub struct Snapshot {
     pub outcomes: Vec<Outcome>,
     /// The folded state of the followed session, when the client holds it.
     pub session: Option<SessionState>,
+    /// The provider plugins of the server and their models, from the
+    /// `providers.list` of each welcome, without the test provider `fake`
+    /// that a host never offers.
+    pub providers: Vec<Provider>,
+    /// The worktrees of the `worktrees.list` replies, one for each path, the
+    /// newest reply last.
+    pub worktrees: Vec<Worktree>,
+    /// The `ok` replies of the git and helper ops since the snapshot before,
+    /// oldest first: the git replies, then the others. Each comes once. An
+    /// error comes as the outcome of its numbered send.
+    pub replies: Vec<WireReply>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -90,8 +101,241 @@ pub struct Record {
     pub status: Status,
     /// The session of the parent, when the record has one.
     pub parent: Option<String>,
+    /// The kind of the link to `parent`, when the record has one.
+    pub parent_kind: Option<ParentKind>,
     /// The last activity, as the server counts it.
     pub active_at: u64,
+    /// The project of the record under a Hub, when it has one.
+    pub project: Option<String>,
+    pub labels: Vec<String>,
+    pub archived: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// The name of the owner of the record.
+    pub owner: String,
+    /// The inbox triage of the record (`docs/features/hub.md`, "Inbox").
+    pub inbox: Inbox,
+}
+
+/// How a record links to its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ParentKind {
+    Child,
+    Thread,
+}
+
+/// The inbox triage of a record: its stored fields, each time in Unix
+/// seconds, and the derived `state` and `unread`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Inbox {
+    pub pinned: bool,
+    pub snoozed_until: Option<u64>,
+    pub settled_at: Option<u64>,
+    pub archived_at: Option<u64>,
+    pub last_read_seq: u64,
+    pub state: InboxState,
+    /// A turn of the session ended after the seq that the user read.
+    pub unread: bool,
+}
+
+/// The derived inbox state of a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InboxState {
+    Working,
+    Waiting,
+    Active,
+    Settled,
+    Archived,
+}
+
+/// A provider plugin of the server, from `providers.list`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Provider {
+    pub id: String,
+    /// A harness runs its own program; else the provider is an API.
+    pub harness: bool,
+    /// The local check of the server: its key or its program is there.
+    pub available: bool,
+    pub models: Vec<String>,
+    /// The facts of each of `models`; empty from a server that sends none.
+    pub model_info: Vec<ModelInfo>,
+}
+
+/// The facts of one model of a provider.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    /// The plan of a harness login, else metered calls.
+    pub subscription: bool,
+    pub context_window: Option<u64>,
+    /// The efforts that `set_model_with_effort` takes for the model.
+    pub effort_levels: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+/// A worktree of a repository, from `worktrees.list`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Worktree {
+    pub path: String,
+    /// None when the head is detached.
+    pub branch: Option<String>,
+    /// None before the first commit.
+    pub head: Option<String>,
+    /// The changed and untracked files.
+    pub dirty: u64,
+    /// The commits ahead of and behind the upstream; none with no upstream.
+    pub ahead: Option<u64>,
+    pub behind: Option<u64>,
+}
+
+/// The `ok` reply of a git or helper op, which the host takes once.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum WireReply {
+    /// A `git.diff`: the unified diff text and its files; `truncated` when
+    /// the server cut either.
+    GitDiff {
+        diff: String,
+        truncated: bool,
+        files: Vec<GitFile>,
+    },
+    /// A `git.commit`: the sha of the new commit.
+    GitCommit { sha: String },
+    /// A `git.push`: the end of the git output.
+    GitPush { output: String },
+    /// A `session.aside`: the answer to the side question.
+    Aside { text: String },
+    /// A `session.handoff`: the draft prompt and the session it came from.
+    Handoff {
+        prompt: String,
+        source_session: String,
+    },
+    /// A `sessions.search`: the hits, best match first.
+    SessionsSearch { hits: Vec<SearchHit> },
+    /// A `voice.transcribe`: the transcript.
+    Transcript { text: String },
+    /// A `checkpoints.list`: the checkpoints of the session, newest first.
+    CheckpointsList { checkpoints: Vec<Checkpoint> },
+    /// A `checkpoints.diff`: the unified diff; `truncated` when the server
+    /// cut it.
+    CheckpointsDiff { diff: String, truncated: bool },
+    /// A `checkpoints.restore`: the turn whose checkpoint the work tree has
+    /// now.
+    CheckpointsRestore { turn_id: String },
+}
+
+/// A changed file of a `git.diff`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GitFile {
+    pub path: String,
+    /// `added`, `modified`, `deleted`, or `untracked`.
+    pub status: String,
+    /// None for a binary or an untracked file.
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+/// A saved session that a `sessions.search` found, with the text around its
+/// best match.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SearchHit {
+    pub id: String,
+    pub cwd: String,
+    pub model: String,
+    pub mtime: u64,
+    pub snippet: String,
+}
+
+/// A turn checkpoint of a session.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Checkpoint {
+    pub turn_id: String,
+    /// `refs/helyx/checkpoints/<session>/<turn_id>`.
+    pub ref_name: String,
+    pub sha: String,
+    /// POSIX milliseconds.
+    pub created_at: u64,
+}
+
+/// One more route to a server: another host and port of the same server,
+/// such as its Tailscale address after its LAN one. A connection that fails
+/// to open tries the next route before the pause of the reconnect.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Route {
+    /// A DNS name or an IP address, without brackets.
+    pub host: String,
+    pub port: u16,
+}
+
+/// How a harness asks before it acts (`docs/features/harness-modes.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PermissionMode {
+    /// Asks before each tool that changes anything.
+    Supervised,
+    /// Takes file edits without asking.
+    AutoAcceptEdits,
+    /// Lets the harness decide.
+    Auto,
+    /// Asks nothing: the default of the server.
+    FullAccess,
+}
+
+/// Whether a harness plans, read-only, before it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InteractionMode {
+    Default,
+    Plan,
+}
+
+/// The inbox triage of `Connection::organize_session`. A time is in Unix
+/// seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OrganizeAction {
+    Pin,
+    Unpin,
+    /// Hides the record until the time, at most 366 days ahead.
+    Snooze {
+        until: u64,
+    },
+    Unsnooze,
+    Settle,
+    /// Ends a settle or an archive.
+    Reopen,
+    Archive,
+    /// Marks the session read up to the seq of its instance, or up to its
+    /// last turn end that the server knows when none.
+    MarkRead {
+        seq: Option<u64>,
+    },
+}
+
+/// The scope of a `git.diff`: the work tree and the index against `HEAD`,
+/// or the commits of the branch since its base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DiffScope {
+    Uncommitted,
+    Branch,
+}
+
+/// The worktree of a start: the session runs in a new git worktree on the
+/// branch `helyx/<branch>`, at `base` (`HEAD` when none), or at the remote
+/// default branch with `start_from_origin` and no `base`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NewWorktree {
+    pub branch: String,
+    pub base: Option<String>,
+    pub start_from_origin: bool,
+}
+
+/// The options of a `voice.transcribe`: the MIME type of the audio (such as
+/// `audio/mp4`), a language code, the draft text around the cursor, and the
+/// model ref that cleans the transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct Transcribe {
+    pub mime: Option<String>,
+    pub language: Option<String>,
+    pub draft: Option<String>,
+    pub cleanup_model: Option<String>,
 }
 
 /// The derived status of a record: `waiting` while the session has an open
@@ -188,6 +432,35 @@ pub struct SessionState {
     pub partial: Option<Message>,
     /// The UI blocks that the session shows, in their order.
     pub ui_blocks: Vec<Shown>,
+    /// The outcome of the last turn that ended after the snapshot, none
+    /// before one ends.
+    pub outcome: Option<TurnOutcome>,
+    /// The usage totals over every message of the transcript, with the
+    /// context estimate.
+    pub usage: Usage,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum TurnOutcome {
+    Done,
+    Aborted,
+    Error { text: String },
+}
+
+/// The usage totals of a session and its context estimate.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// The sum of the known costs, none when no cost is known.
+    pub cost: Option<f64>,
+    /// The tokens of the last usage that had them; none before one.
+    pub context_tokens: Option<u64>,
+    /// The context window of the model of that usage.
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Record)]
@@ -229,9 +502,61 @@ pub enum BlockView {
         provider: Option<String>,
         arguments: String,
     },
+    /// A `diff` of an `edit` or a `write` result: the lines that a view
+    /// draws, at most `vocabulary::SHOWN_DIFF_LINES` in the order of the
+    /// hunks, and the count of the lines left out, so every client shows the
+    /// same. `added` and `removed` count the whole change. `cut` says that
+    /// the server or the emitter cut the block.
+    Diff {
+        text: String,
+        path: String,
+        added: u64,
+        removed: u64,
+        hunks: Vec<DiffHunk>,
+        omitted_lines: u64,
+        cut: bool,
+    },
+    /// A `secret`, the request of an ask of `request_secret`: the label of
+    /// the value, a hint of where to find it, and its delivery (`file` or
+    /// `inline`). The answer is `AskAnswer::Secret` or `AskAnswer::Cancel`.
+    Secret {
+        text: String,
+        label: String,
+        hint: Option<String>,
+        delivery: String,
+    },
     /// Any other kind, or a block whose fields the core cannot read: the host
     /// shows `text`. A text that is not a block at all has an empty `kind`.
     Text { kind: String, text: String },
+}
+
+/// A hunk of a `diff`, with the lines of it that a view draws.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DiffHunk {
+    pub old_start: u64,
+    pub old_lines: u64,
+    pub new_start: u64,
+    pub new_lines: u64,
+    pub lines: Vec<DiffLine>,
+}
+
+/// One line of a hunk, its line numbers read from the start of its hunk.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    /// The line without its sign.
+    pub text: String,
+    /// The line number in the old text: none for an added line.
+    pub old: Option<u64>,
+    /// The line number in the new text: none for a removed line.
+    pub new: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DiffLineKind {
+    Context,
+    Removed,
+    Added,
 }
 
 /// One question of a `form`.
@@ -262,8 +587,18 @@ pub struct FormAnswerItem {
 /// The answer to an open ask, passed directly without a JSON string round-trip.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum AskAnswer {
-    Approval { allow: bool },
-    Form { items: Vec<FormAnswerItem> },
+    Approval {
+        allow: bool,
+    },
+    Form {
+        items: Vec<FormAnswerItem>,
+    },
+    /// The value of a `secret`.
+    Secret {
+        value: String,
+    },
+    /// Cancels a `form` or a `secret`, as the desktop app does.
+    Cancel,
 }
 
 /// A UI block that the session shows: of a tool call, or of the turn when
