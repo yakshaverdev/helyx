@@ -1,0 +1,1236 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helyx Code Desktop v2 comp</title>
+<!--
+  Helyx Code Desktop v2: an interactive design comp, not product code.
+  Tokens and rules: DESIGN.md (The Quiet Board). Spec: docs/features/helyx-desktop-v2-design.md.
+  The Twin Turn mark is the drawing of clients/desktop/src/shell/BrandMark.tsx.
+  The provider logos are the official vendor marks of clients/desktop/src/shell/providerIcons.tsx.
+  The Gemini mark comes from the same MIT icon source and version that the file names.
+  All data here is demo data. The fonts load from the network when it is there, else the system fonts show.
+-->
+<style>
+@import url("https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&display=swap");
+@font-face { font-family: "Commit Mono"; font-weight: 400; font-style: normal; font-display: swap; src: local("Commit Mono"), local("CommitMono-400-Regular"), url("https://cdn.jsdelivr.net/fontsource/fonts/commit-mono@latest/latin-400-normal.woff2") format("woff2"); }
+
+/* Tokens: the Quiet Board. `tray`, `live`, `seg-on`, and `scrim` are new in v2. */
+:root, .t-light {
+  --stage: #fdfcfc; --shell: #f4f4f2; --block: #f4f4f2; --float: #ffffff; --tray: #f9f8f7;
+  --hover: #ecebea; --selected: #e3e3e1; --hover-f: #f1f0ef; --selected-f: #e7e6e5; --desk: #e7e6e5;
+  --line: #d5d4d3; --rule: #e2e1e0;
+  --ink: #191817; --ink-2: #484746; --ink-3: #646361; --on-ink: #fcfcfb;
+  --you: #faab35; --you-ink: #944f04; --you-soft: #fdefd1; --you-line: #d27908; --on-you: #25170c;
+  --agent: #2c3ac3; --agent-soft: #ebf0fe; --agent-line: #647ee0; --on-agent: #f9fafd;
+  --add-ink: #15632f; --add-bg: #daf8df; --del-ink: #ac2724; --del-bg: #fee9e6;
+  --live: #1c8a4a; --seg-on: #ffffff; --scrim: rgba(25, 24, 23, 0.28); --dot: rgba(25, 24, 23, 0.16); --slot: #b0269b;
+  --mark-back: #2c3ac3;
+  --shadow: 0 1px 2px rgba(25, 24, 23, 0.06), 0 10px 28px -8px rgba(25, 24, 23, 0.18);
+  --shadow-rest: 0 1px 2px rgba(25, 24, 23, 0.05);
+  --shadow-hero: 0 1px 2px rgba(25, 24, 23, 0.05), 0 14px 36px -14px rgba(25, 24, 23, 0.2);
+  --shadow-win: 0 1px 2px rgba(25, 24, 23, 0.08), 0 24px 60px -20px rgba(25, 24, 23, 0.28);
+  color-scheme: light;
+}
+:root[data-theme="dark"], .t-dark {
+  --stage: #181817; --shell: #11100f; --block: #21201f; --float: #222121; --tray: #1c1b1b;
+  --hover: #222121; --selected: #2c2b2a; --hover-f: #2c2b2a; --selected-f: #323130; --desk: #080707;
+  --line: #3e3d3b; --rule: #31302f;
+  --ink: #ecebea; --ink-2: #bbbab8; --ink-3: #9c9b99; --on-ink: #161615;
+  --you: #faab35; --you-ink: #f9bb51; --you-soft: #3d290e; --you-line: #ac731a; --on-you: #25170c;
+  --agent: #96aef7; --agent-soft: #1e284e; --agent-line: #5069c8; --on-agent: #0f1528;
+  --add-ink: #75d78d; --add-bg: #122d19; --del-ink: #fc928a; --del-bg: #3f1917;
+  --live: #4fcf86; --seg-on: #3a3938; --scrim: rgba(0, 0, 0, 0.44); --dot: rgba(236, 235, 234, 0.13); --slot: #f08be0;
+  --mark-back: #96aef7;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 30px -8px rgba(0, 0, 0, 0.65);
+  --shadow-rest: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-hero: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -14px rgba(0, 0, 0, 0.7);
+  --shadow-win: 0 1px 2px rgba(0, 0, 0, 0.5), 0 24px 60px -20px rgba(0, 0, 0, 0.8);
+  color-scheme: dark;
+}
+:root {
+  --sans: "Hanken Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Commit Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --fast: 120ms; --base: 160ms; --slow: 180ms;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--desk); color: var(--ink); font: 400 13px/1.4 var(--sans); font-feature-settings: "kern", "calt"; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+button, input, textarea { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+p { margin: 0; }
+::selection { background: var(--you-soft); color: var(--ink); }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; border-radius: 6px; }
+input:focus-visible, textarea:focus-visible { outline: none; }
+.num { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--mono); font-size: 0.92em; letter-spacing: -0.01em; }
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.i.s { width: 12px; height: 12px; }
+.i.fill { fill: currentColor; }
+.pl { width: 14px; height: 14px; flex: none; fill: currentColor; }
+.pl.s { width: 12px; height: 12px; }
+.brandmark { flex: none; fill: none; stroke: currentColor; stroke-linecap: round; }
+.brandmark.brand .front { stroke: #faab35; }
+.brandmark.brand .back { stroke: var(--mark-back); }
+kbd { font: 500 11px/1 var(--sans); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.scroll { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.grow { flex: 1; min-width: 0; }
+.add { color: var(--add-ink); } .del { color: var(--del-ink); }
+.live { width: 7px; height: 7px; border-radius: 50%; background: var(--live); box-shadow: 0 0 0 3px color-mix(in srgb, var(--live) 22%, transparent); flex: none; }
+.dot-you { width: 7px; height: 7px; border-radius: 50%; background: var(--you); box-shadow: 0 0 0 1px var(--you-line); flex: none; }
+.ring { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--agent-line); border-top-color: var(--agent); flex: none; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.move { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+.move.you { color: var(--you-ink); } .move.agent { color: var(--agent); }
+
+/* The comp bar: outside the app window. */
+.comp { max-width: 1280px; margin: 0 auto; padding: 12px 16px 16px; overflow-x: auto; }
+.comp-bar { height: 36px; margin-bottom: 10px; display: flex; align-items: center; gap: 14px; min-width: 900px; }
+.comp-name { display: flex; align-items: center; gap: 7px; font-weight: 600; white-space: nowrap; }
+.comp-name span { font-weight: 400; } .comp-name em { font-style: normal; font-weight: 400; color: var(--ink-3); margin-left: 3px; }
+.comp-tabs { display: flex; gap: 2px; flex: 1; justify-content: center; }
+.comp-tab { height: 26px; padding: 0 10px; border-radius: 7px; color: var(--ink-2); white-space: nowrap; transition: background var(--fast), color var(--fast); }
+.comp-tab:hover { background: var(--hover); color: var(--ink); }
+.comp-tab[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); font-weight: 500; }
+.comp-side { display: flex; align-items: center; gap: 8px; flex: none; }
+.seg { display: inline-flex; background: color-mix(in srgb, var(--ink) 8%, transparent); border-radius: 8px; padding: 2px; flex: none; }
+.seg button { height: 22px; padding: 0 9px; border-radius: 6px; color: var(--ink-2); font-size: 12px; display: flex; align-items: center; gap: 5px; white-space: nowrap; transition: background var(--fast), color var(--fast); }
+.seg button:hover { color: var(--ink); }
+.seg button[aria-pressed="true"] { background: var(--seg-on); color: var(--ink); font-weight: 500; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 0 0 1px var(--rule); }
+.slot-btn { white-space: nowrap; flex: none; height: 26px; padding: 0 9px; border-radius: 7px; color: var(--ink-2); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+.slot-btn::before { content: ""; width: 10px; height: 10px; border-radius: 3px; border: 1px dashed var(--slot); }
+.slot-btn:hover { background: var(--hover); color: var(--ink); }
+.slot-btn[aria-pressed="true"] { background: var(--selected); color: var(--ink); font-weight: 500; }
+
+/* The app window. An explicit height: no viewport units. */
+.win { height: 760px; min-width: 900px; position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: 38px minmax(0, 1fr); background: var(--shell); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; box-shadow: var(--shadow-win); container: win / inline-size; }
+.win.slots [data-own="product"] { outline: 1px dashed var(--slot); outline-offset: 1px; }
+.titlebar { grid-column: 1 / -1; display: grid; grid-template-columns: 244px minmax(0, 1fr) 244px; align-items: center; padding: 0 8px 0 14px; }
+.tb-left, .tb-right { display: flex; align-items: center; gap: 2px; }
+.tb-right { justify-content: flex-end; }
+.lights { display: flex; gap: 8px; margin-right: 14px; }
+.lights i { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.18); }
+.lights i:nth-child(1) { background: #ff5f57; } .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
+.tb-title { display: flex; align-items: center; justify-content: center; gap: 10px; min-width: 0; font-weight: 500; }
+.tb-title .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-title .q { color: var(--ink-3); font-weight: 400; }
+.ib { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--ink-2); flex: none; transition: background var(--fast), color var(--fast), transform var(--fast); }
+.ib:hover { background: var(--hover); color: var(--ink); }
+.ib:active { transform: scale(0.96); }
+.ib[aria-pressed="true"] { background: var(--selected); color: var(--ink); }
+.ib:disabled { color: var(--ink-3); opacity: 0.45; cursor: default; background: none; }
+.ib.sm { width: 22px; height: 22px; border-radius: 6px; }
+
+/* Sidebar: grounded at the top and at the foot. */
+.sidebar { width: 260px; overflow: hidden; transition: width var(--slow) var(--ease), opacity var(--base); }
+.win.sb-off .sidebar { width: 0; opacity: 0; }
+.sb-in { width: 260px; height: 100%; display: flex; flex-direction: column; padding: 2px 8px 8px; }
+.new-btn { width: 100%; height: 32px; border-radius: 8px; background: var(--float); border: 1px solid var(--line); box-shadow: var(--shadow-rest); display: flex; align-items: center; gap: 8px; padding: 0 9px; font-weight: 500; transition: background var(--fast), transform var(--fast); }
+.new-btn:hover { background: var(--hover-f); }
+.new-btn:active { transform: scale(0.985); }
+.sb-nav { padding: 8px 0 4px; }
+.nav-item { width: 100%; height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 9px; border-radius: 7px; color: var(--ink-2); transition: background var(--fast), color var(--fast); }
+.nav-item:hover { background: var(--hover); color: var(--ink); }
+.nav-item .i { color: var(--ink-3); }
+.nav-item:hover .i { color: var(--ink-2); }
+.badge { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; background: color-mix(in srgb, var(--ink) 9%, transparent); color: var(--ink-2); font-size: 11px; font-weight: 500; display: grid; place-items: center; }
+.sb-list { flex: 1; min-height: 0; margin: 0 -8px; padding: 0 8px; }
+.sb-label { height: 28px; display: flex; align-items: center; gap: 2px; padding: 0 3px 0 9px; margin-top: 6px; font-size: 12px; font-weight: 500; color: var(--ink-3); }
+.sb-label .ib[aria-pressed="true"] { color: var(--ink); }
+.add-proj { width: 100%; height: 34px; margin-top: 2px; border-radius: 8px; border: 1px dashed var(--line); display: flex; align-items: center; gap: 8px; padding: 0 9px; color: var(--ink-2); font-weight: 500; transition: background var(--fast), color var(--fast), border-color var(--fast); }
+.add-proj:hover { background: var(--hover); color: var(--ink); border-color: var(--ink-3); }
+.sb-hint { padding: 8px 9px 0; font-size: 12px; color: var(--ink-3); }
+.grp { width: 100%; height: 28px; display: flex; align-items: center; gap: 5px; padding: 0 4px 0 6px; border-radius: 7px; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
+.grp:hover { color: var(--ink); }
+.grp .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grp .chev { color: var(--ink-3); transition: transform var(--fast) var(--ease); }
+.grp[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.grp .n { font-size: 11.5px; font-weight: 400; color: var(--ink-3); padding-right: 5px; }
+.grp-wrap + .grp-wrap { margin-top: 6px; }
+.grp-none { padding: 2px 9px 4px 27px; font-size: 12px; color: var(--ink-3); }
+.row { width: 100%; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; column-gap: 7px; row-gap: 2px; padding: 6px 8px 7px 6px; border-radius: 7px; color: var(--ink-2); transition: background var(--fast); }
+.row:hover { background: var(--hover); color: var(--ink); }
+.row[aria-current="true"] { background: var(--selected); color: var(--ink); }
+.row[aria-current="true"] .title { font-weight: 500; }
+.row.unread .title { color: var(--ink); font-weight: 600; }
+.row .glyph { display: grid; place-items: center; color: var(--ink-3); }
+.row .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .st { font-size: 11.5px; color: var(--ink-3); }
+.row .st.agent { color: var(--agent); font-weight: 500; } .row .st.you { color: var(--you-ink); font-weight: 500; }
+.row .facet { grid-column: 2 / 4; display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink-3); min-width: 0; white-space: nowrap; }
+.row .host { height: 16px; padding: 0 5px; border-radius: 4px; background: color-mix(in srgb, var(--ink) 7%, transparent); font-size: 11px; line-height: 16px; overflow: hidden; text-overflow: ellipsis; }
+.row .ds { display: flex; gap: 4px; }
+.sb-links { margin-top: 10px; }
+.sb-links .nav-item { height: 28px; font-size: 12.5px; }
+.sb-links .n { font-size: 11.5px; color: var(--ink-3); }
+.sb-foot { display: flex; align-items: center; gap: 4px; padding-top: 8px; }
+.srv { flex: 1; min-width: 0; height: 42px; border-radius: 9px; display: flex; align-items: center; gap: 11px; padding: 0 8px 0 12px; transition: background var(--fast); }
+.srv:hover, .srv[aria-expanded="true"] { background: var(--hover); }
+.srv .tx { flex: 1; min-width: 0; display: grid; line-height: 1.3; }
+.srv .nm { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srv .q { color: var(--ink-3); font-size: 11.5px; white-space: nowrap; }
+.srv .i { color: var(--ink-3); }
+.sb-foot .ib { width: 36px; height: 36px; border-radius: 9px; }
+
+/* Stage: the sheet. */
+.main { display: grid; grid-template-columns: minmax(0, 1fr) auto; min-height: 0; min-width: 0; }
+.stage { background: var(--stage); border-top-left-radius: 10px; min-height: 0; min-width: 0; position: relative; overflow: hidden; transition: border-radius var(--base); }
+.win.sb-off .stage { border-top-left-radius: 0; }
+.win.rail-on .stage { border-top-right-radius: 10px; }
+.stage[data-view="hero"] .thread, .stage[data-view="thread"] .hero { display: none; }
+.measure { width: min(680px, 100%); margin: 0 auto; }
+
+/* The hero: the new-thread stage. */
+.hero { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 0 28px 28px; position: relative; }
+.hero::before { content: ""; position: absolute; inset: 0; background-image: radial-gradient(var(--dot) 1px, transparent 1.2px); background-size: 22px 22px; background-position: center; -webkit-mask-image: radial-gradient(ellipse 58% 62% at 50% 46%, #000 0%, transparent 72%); mask-image: radial-gradient(ellipse 58% 62% at 50% 46%, #000 0%, transparent 72%); pointer-events: none; }
+.hero-in { width: min(680px, 100%); position: relative; display: flex; flex-direction: column; align-items: center; }
+.hero h1 { margin: 14px 0 24px; font: 600 26px/1.2 var(--sans); letter-spacing: -0.02em; text-wrap: balance; text-align: center; }
+#hero-slot { width: 100%; }
+.quick { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 6px; margin-top: 14px; }
+.quick button { height: 28px; padding: 0 9px; border-radius: 7px; display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-3); transition: background var(--fast), color var(--fast); }
+.quick button:hover { background: var(--hover); color: var(--ink); }
+
+/* Composer: one floating card with a bar and a target strip. */
+.composer { background: var(--float); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-rest); transition: border-color var(--fast), box-shadow var(--base); container: composer / inline-size; }
+.hero .composer { box-shadow: var(--shadow-hero); }
+.composer:focus-within { border-color: var(--you-line); }
+.composer.running:not(:focus-within) { border-color: var(--agent-line); }
+.composer textarea { display: block; width: 100%; border: 0; background: none; resize: none; padding: 14px 16px 4px; font: 400 14.5px/1.45 var(--sans); caret-color: var(--you-line); height: 50px; }
+.hero .composer textarea { height: 76px; }
+.composer textarea::placeholder { color: var(--ink-3); }
+.c-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px 8px; }
+.c-bar .ib:hover { background: var(--hover-f); }
+.mchip { height: 28px; padding: 0 7px 0 8px; border-radius: 7px; display: flex; align-items: center; gap: 7px; font-size: 12.5px; white-space: nowrap; min-width: 0; transition: background var(--fast); }
+.mchip:hover, .mchip[aria-expanded="true"] { background: var(--hover-f); }
+.mchip[aria-expanded="true"] { background: var(--selected-f); }
+.mchip .n { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.mchip .e { color: var(--ink-3); }
+.mchip .i { color: var(--ink-3); }
+.elev { height: 28px; padding: 0 7px; border-radius: 7px; display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: var(--you-ink); white-space: nowrap; }
+.elev:hover { background: var(--hover-f); }
+.send { width: 28px; height: 28px; border-radius: 8px; background: var(--ink); color: var(--on-ink); display: grid; place-items: center; flex: none; margin-left: 2px; transition: transform var(--fast), background var(--fast), color var(--fast); }
+.send:active { transform: scale(0.96); }
+.send:disabled { background: var(--hover-f); color: var(--ink-3); cursor: default; }
+.send.stop { background: var(--agent); color: var(--on-agent); }
+.c-target { display: flex; align-items: center; gap: 2px; min-height: 37px; padding: 5px 7px; border-top: 1px solid var(--rule); background: var(--tray); border-radius: 0 0 13px 13px; font-size: 12px; }
+.chip { height: 26px; padding: 0 6px 0 7px; border-radius: 7px; display: flex; align-items: center; gap: 6px; color: var(--ink-2); font-weight: 500; white-space: nowrap; min-width: 0; transition: background var(--fast), color var(--fast); }
+.chip:hover, .chip[aria-expanded="true"] { background: var(--hover-f); color: var(--ink); }
+.chip[aria-expanded="true"] { background: var(--selected-f); }
+.chip > .i:first-child { color: var(--ink-3); }
+.chip .k, .chip .sub { color: var(--ink-3); font-weight: 400; }
+.chip .v { overflow: hidden; text-overflow: ellipsis; }
+.chip .i.s { color: var(--ink-3); }
+.chip:disabled { cursor: default; color: var(--ink-3); background: none; opacity: 0.62; }
+.fact { height: 26px; padding: 0 7px; display: flex; align-items: center; gap: 6px; color: var(--ink-3); white-space: nowrap; min-width: 0; }
+.fact .v { overflow: hidden; text-overflow: ellipsis; }
+.ctx { color: var(--ink-3); padding: 0 8px; white-space: nowrap; }
+@container composer (max-width: 600px) { .chip .sub, .chip .k, .fact.opt { display: none; } }
+
+/* Menus and popovers: floating surfaces. */
+.menu { position: absolute; z-index: 70; min-width: 232px; max-width: 320px; background: var(--float); border: 1px solid var(--line); border-radius: 10px; padding: 4px; box-shadow: var(--shadow); animation: pop var(--base) var(--ease); }
+@keyframes pop { from { opacity: 0; transform: translateY(4px); } }
+.menu-label { padding: 6px 8px 3px; font-size: 11.5px; color: var(--ink-3); }
+.menu-sep { height: 1px; margin: 4px -4px; background: var(--rule); }
+.mi { width: 100%; min-height: 30px; display: grid; grid-template-columns: 16px minmax(0, 1fr) 16px; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; color: var(--ink); }
+.mi:hover { background: var(--hover-f); }
+.mi .ico { display: grid; place-items: center; color: var(--ink-3); }
+.mi .sub { display: block; font-size: 11.5px; color: var(--ink-3); white-space: normal; }
+.mi .ck { color: var(--ink); }
+.mi.elevated .lb, .mi.elevated .ico { color: var(--you-ink); }
+.mi.plain { grid-template-columns: minmax(0, 1fr) 16px; }
+
+/* Transcript. */
+.thread { height: 100%; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.t-scroll { padding: 22px 28px 12px; }
+.dock { padding: 0 28px 16px; }
+.prompt { margin: 0 0 16px auto; width: fit-content; max-width: 86%; background: var(--block); border-radius: 10px; padding: 9px 12px; font-size: 14.5px; line-height: 1.5; }
+.prose { font-size: 14.5px; line-height: 1.6; margin-bottom: 10px; max-width: 70ch; }
+.prose code, .ask code { font: 400 12px/1.4 var(--mono); background: var(--block); border-radius: 4px; padding: 1px 5px; }
+.caret { display: inline-block; width: 7px; height: 15px; margin-left: 2px; vertical-align: -2px; background: var(--agent); border-radius: 1px; animation: blink 1s steps(2, start) infinite; }
+@keyframes blink { to { visibility: hidden; } }
+.work { display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 8px 0 6px; margin: 0 0 8px -6px; border-radius: 7px; font-size: 12.5px; color: var(--ink-3); }
+.work:hover { background: var(--hover); color: var(--ink-2); }
+.work.on { color: var(--agent); font-weight: 500; cursor: default; }
+.work.on:hover { background: none; color: var(--agent); }
+.work .chev { transition: transform var(--fast) var(--ease); }
+.work[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.tools { margin: -2px 0 12px; padding: 4px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.tools div { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; gap: 10px; font: 400 11.5px/22px var(--mono); color: var(--ink-3); }
+.tools b { font-weight: 400; color: var(--ink-2); }
+.tools span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet { background: var(--block); border-radius: 10px; margin: 4px 0 12px; overflow: hidden; }
+.sheet-h { display: flex; align-items: center; gap: 8px; padding: 7px 12px; font: 400 11.5px/20px var(--mono); color: var(--ink-2); }
+.sheet-h .ds { margin-left: auto; display: flex; gap: 6px; }
+.dl { display: grid; grid-template-columns: 34px 34px 16px minmax(0, 1fr); font: 400 11.5px/20px var(--mono); white-space: pre; }
+.dl > span:nth-child(-n+2) { text-align: right; color: var(--ink-3); padding-right: 6px; }
+.dl > span:nth-child(3) { text-align: center; }
+.dl.a { background: var(--add-bg); } .dl.a > span:nth-child(3) { color: var(--add-ink); }
+.dl.d { background: var(--del-bg); } .dl.d > span:nth-child(3) { color: var(--del-ink); }
+.dl > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.tfoot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12px; color: var(--ink-3); margin: 2px 0 22px; }
+.tfoot button { color: var(--ink-2); border-radius: 4px; }
+.tfoot button:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+.ask { background: var(--float); border: 1px solid var(--you-line); border-radius: 12px; box-shadow: var(--shadow); padding: 12px 14px; margin-bottom: 10px; }
+.ask h3 { margin: 6px 0 8px; font: 600 14.5px/1.35 var(--sans); }
+.ask pre { margin: 0 0 8px; background: var(--block); border-radius: 7px; padding: 7px 10px; font: 400 12px/1.5 var(--mono); }
+.ask p { font-size: 12.5px; color: var(--ink-2); margin-bottom: 12px; }
+.ask-acts { display: flex; gap: 6px; }
+.btn { height: 30px; padding: 0 12px; border-radius: 8px; font-weight: 500; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; transition: background var(--fast), transform var(--fast); }
+.btn:active { transform: scale(0.98); }
+.btn.you { background: var(--you); color: var(--on-you); box-shadow: inset 0 0 0 1px var(--you-line); }
+.btn.you kbd { color: inherit; opacity: 0.7; }
+.btn.quiet { background: var(--hover-f); } .btn.quiet:hover { background: var(--selected-f); }
+.btn.ghost { color: var(--ink-2); } .btn.ghost:hover { background: var(--hover-f); color: var(--ink); }
+.btn.primary { background: var(--ink); color: var(--on-ink); }
+.btn.sm { height: 26px; padding: 0 9px; font-size: 12px; border-radius: 7px; }
+
+/* Inspector rail: docked, in shell tone, with sheets in stage tone. */
+.rail { width: 0; overflow: hidden; transition: width var(--slow) var(--ease); }
+.win.rail-on .rail { width: 264px; }
+.rail-in { width: 264px; height: 100%; padding: 0 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+.card { background: var(--stage); border-radius: 10px; padding: 10px 12px 11px; }
+.card-h { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 500; color: var(--ink-3); margin-bottom: 7px; }
+.card-h .i { color: var(--ink-3); }
+.card-h .r { margin-left: auto; font-weight: 400; display: flex; gap: 5px; }
+.kv { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 3px 8px; font-size: 12.5px; }
+.kv dt { color: var(--ink-3); } .kv dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srv-pill { display: flex; align-items: center; gap: 9px; font-size: 12.5px; }
+.srv-pill b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .srv-pill .q { color: var(--ink-3); margin-left: auto; white-space: nowrap; font-size: 12px; }
+.frow { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; height: 24px; align-items: center; font: 400 11.5px/1 var(--mono); color: var(--ink-2); border-radius: 5px; }
+.frow:hover { color: var(--ink); }
+.frow span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.frow .ds { display: flex; gap: 5px; }
+.card .btn { margin-top: 8px; width: 100%; justify-content: center; }
+.step { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: center; min-height: 24px; font-size: 12.5px; color: var(--ink-3); }
+.step.done { color: var(--ink-2); } .step.cur { color: var(--ink); font-weight: 500; }
+.step .g { display: grid; place-items: center; }
+.step .o { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--line); }
+.bar { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--ink) 10%, transparent); overflow: hidden; }
+.bar i { display: block; height: 100%; border-radius: 3px; background: var(--ink); }
+.use { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-3); margin-top: 7px; }
+@container win (max-width: 1100px) { .rail { display: none; } .win.rail-on .stage { border-top-right-radius: 0; } }
+
+/* Model popover: rail, models, thinking level, and a foot. */
+.mp { position: absolute; z-index: 30; width: 462px; height: 348px; display: grid; grid-template-columns: 44px 250px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 38px; background: var(--float); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); opacity: 0; visibility: hidden; transform: translateY(4px); transform-origin: 80% 100%; transition: opacity var(--base) var(--ease), transform var(--base) var(--ease), visibility 0s var(--base); }
+.mp.open { opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
+.mp-rail { grid-row: 1 / 3; background: var(--tray); border-right: 1px solid var(--rule); border-radius: 11px 0 0 11px; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 0; }
+.rb { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; color: var(--ink-2); position: relative; transition: background var(--fast), color var(--fast); }
+.rb .pl { width: 16px; height: 16px; }
+.rb:hover { background: var(--hover-f); color: var(--ink); }
+.rb.on { background: var(--selected-f); color: var(--ink); }
+.rb::before { content: ""; position: absolute; left: -6px; top: 8px; width: 2.5px; height: 16px; border-radius: 0 2px 2px 0; background: var(--ink); transform: scaleY(0); transition: transform var(--base) var(--ease); }
+.rb.on::before { transform: none; }
+.rb::after { content: attr(data-tip); position: absolute; left: calc(100% + 10px); top: 50%; transform: translateY(-50%); background: var(--ink); color: var(--on-ink); font: 500 11.5px/1 var(--sans); padding: 5px 7px; border-radius: 6px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity var(--fast); z-index: 5; }
+.rb:hover::after, .rb:focus-visible::after { opacity: 1; transition-delay: 350ms; }
+.mp-rail hr { width: 20px; height: 1px; border: 0; background: var(--rule); margin: 4px 0; }
+.mp-mid { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--rule); }
+.mp-search { height: 32px; margin: 8px 8px 2px; background: var(--block); border-radius: 7px; display: flex; align-items: center; gap: 7px; padding: 0 9px; color: var(--ink-3); box-shadow: inset 0 0 0 1px transparent; transition: box-shadow var(--fast); }
+.mp-search:focus-within { box-shadow: inset 0 0 0 1px var(--you-line); }
+.mp-search input { flex: 1; min-width: 0; border: 0; background: none; color: var(--ink); caret-color: var(--you-line); }
+.mp-search input::placeholder { color: var(--ink-3); }
+.mp-head { padding: 7px 12px 4px; font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mp-list { flex: 1; min-height: 0; padding: 0 4px 6px; }
+.mr { height: 32px; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; padding: 0 7px 0 8px; border-radius: 6px; cursor: pointer; transition: background var(--fast); }
+.mr:hover { background: var(--hover-f); }
+.mr.cur { background: var(--selected-f); }
+.mr.cur .mn { font-weight: 500; }
+.mr .mn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mr .mq { font-size: 11.5px; color: var(--ink-3); }
+.mr kbd { min-width: 22px; text-align: right; }
+.star { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; color: var(--ink-3); opacity: 0; transition: opacity var(--fast), background var(--fast), color var(--fast), transform var(--fast); }
+.mr:hover .star, .star:focus-visible, .star.on { opacity: 1; }
+.star.on { color: var(--ink); }
+.star:hover { background: var(--selected-f); color: var(--ink); }
+.mr.cur .star:hover { background: var(--line); }
+.star:active { transform: scale(0.88); }
+.mp-more { height: 28px; margin: 2px 0 0; padding: 0 8px; border-radius: 6px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-3); width: 100%; }
+.mp-more:hover { background: var(--hover-f); color: var(--ink); }
+.mp-more .i { transition: transform var(--base) var(--ease); }
+.mp-more[aria-expanded="true"] .i { transform: rotate(180deg); }
+.mp-older { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--slow) var(--ease); }
+.mp-older.open { grid-template-rows: 1fr; }
+.mp-older > div { overflow: hidden; min-height: 0; }
+.mp-older .mn { color: var(--ink-2); }
+.mp-empty { padding: 18px 12px; font-size: 12.5px; color: var(--ink-3); line-height: 1.5; }
+.mp-right { display: flex; flex-direction: column; min-height: 0; padding: 0 4px 6px; }
+.mp-rh { height: 42px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 8px 0; font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
+.mp-rh b { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+.lv { height: 30px; width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 0 8px; border-radius: 6px; color: var(--ink-2); transition: background var(--fast); }
+.lv:hover { background: var(--hover-f); color: var(--ink); }
+.lv .i { opacity: 0; }
+.lv.on { color: var(--ink); font-weight: 500; } .lv.on .i { opacity: 1; }
+.lv-d { padding: 8px 8px 0; font-size: 11.5px; line-height: 1.45; color: var(--ink-3); }
+.mp-facts { margin-top: auto; padding: 0 8px 2px; font-size: 11.5px; color: var(--ink-3); }
+.mp-foot { grid-column: 2 / 4; border-top: 1px solid var(--rule); display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 5px 0 12px; font-size: 11.5px; color: var(--ink-3); border-radius: 0 0 11px 0; }
+.perm { height: 26px; padding: 0 6px 0 8px; border-radius: 7px; display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--ink-2); }
+.perm:hover, .perm[aria-expanded="true"] { background: var(--hover-f); color: var(--ink); }
+.perm.elevated { color: var(--you-ink); }
+
+/* Settings: a floating modal over a dim window. */
+.scrim { position: absolute; inset: 0; z-index: 50; background: var(--scrim); display: grid; place-items: center; opacity: 0; visibility: hidden; transition: opacity var(--base), visibility 0s var(--base); }
+.scrim.open { opacity: 1; visibility: visible; transition-delay: 0s; }
+.dialog { width: min(820px, calc(100% - 48px)); height: min(560px, calc(100% - 48px)); display: grid; grid-template-columns: 216px minmax(0, 1fr); background: var(--stage); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-win); overflow: hidden; transform: translateY(6px) scale(0.985); transition: transform var(--slow) var(--ease); position: relative; }
+.scrim.open .dialog { transform: none; }
+.sm-nav { background: var(--shell); padding: 12px 8px 8px; display: flex; flex-direction: column; min-height: 0; }
+.sm-brand { display: flex; align-items: center; gap: 7px; padding: 2px 8px 10px; font-weight: 600; }
+.sm-brand span { font-weight: 400; } .sm-brand em { font-style: normal; font-weight: 400; color: var(--ink-3); font-size: 11.5px; margin-left: auto; }
+.sm-search { height: 30px; flex: none; background: color-mix(in srgb, var(--ink) 6%, transparent); border-radius: 7px; display: flex; align-items: center; gap: 7px; padding: 0 9px; color: var(--ink-3); box-shadow: inset 0 0 0 1px transparent; transition: box-shadow var(--fast); }
+.sm-search:focus-within { box-shadow: inset 0 0 0 1px var(--you-line); }
+.sm-search input { flex: 1; min-width: 0; border: 0; background: none; color: var(--ink); caret-color: var(--you-line); }
+.sm-search input::placeholder { color: var(--ink-3); }
+.sm-groups { flex: 1; min-height: 0; margin: 4px -8px 0; padding: 0 8px; }
+.sm-g { padding: 10px 9px 3px; font-size: 11.5px; color: var(--ink-3); }
+.sm-item { width: 100%; height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 9px; border-radius: 7px; color: var(--ink-2); transition: background var(--fast), color var(--fast); }
+.sm-item .i { color: var(--ink-3); }
+.sm-item:hover { background: var(--hover); color: var(--ink); }
+.sm-item[aria-current="true"] { background: var(--selected); color: var(--ink); font-weight: 500; }
+.sm-item[aria-current="true"] .i { color: var(--ink); }
+.sm-none { padding: 14px 9px; font-size: 12.5px; color: var(--ink-3); }
+.sm-page { min-height: 0; padding: 22px 28px 24px; }
+.sm-x { position: absolute; top: 10px; right: 10px; }
+.sm-page h2 { margin: 0; font: 600 20px/1.25 var(--sans); letter-spacing: -0.01em; }
+.lede { color: var(--ink-2); margin: 3px 0 16px; }
+.srow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--rule); }
+.srow.top { align-items: start; }
+.srow .tt { font-size: 13.5px; font-weight: 500; display: flex; align-items: center; gap: 8px; }
+.srow .ss { font-size: 12.5px; color: var(--ink-2); margin-top: 1px; }
+.srow .wide { grid-column: 1 / -1; }
+.s-sub { font-size: 12px; font-weight: 500; color: var(--ink-3); margin: 18px 0 8px; }
+.s-note { font-size: 12px; color: var(--ink-3); margin-top: 14px; line-height: 1.5; }
+.s-note code { font: 400 11.5px var(--mono); }
+.sw { width: 30px; height: 18px; border-radius: 9px; background: var(--line); position: relative; flex: none; transition: background var(--base) var(--ease); }
+.sw::after { content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--float); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); transition: transform var(--base) var(--ease), background var(--base); }
+.sw[aria-checked="true"] { background: var(--ink); }
+.sw[aria-checked="true"]::after { transform: translateX(12px); background: var(--on-ink); }
+.sel { height: 28px; padding: 0 7px 0 10px; border-radius: 7px; background: var(--block); display: inline-flex; align-items: center; gap: 8px; font-weight: 500; white-space: nowrap; transition: background var(--fast); }
+.sel:hover, .sel[aria-expanded="true"] { background: var(--hover); }
+.sel .i { color: var(--ink-3); }
+.field { height: 28px; width: 150px; padding: 0 9px; border: 0; border-radius: 7px; background: var(--block); font: 400 12px var(--mono); box-shadow: inset 0 0 0 1px transparent; transition: box-shadow var(--fast); caret-color: var(--you-line); }
+.field:focus { box-shadow: inset 0 0 0 1px var(--you-line); }
+textarea.field { width: 100%; height: 64px; padding: 8px 10px; resize: none; line-height: 1.5; margin-top: 8px; display: block; }
+.keycap { height: 24px; min-width: 24px; padding: 0 7px; border-radius: 6px; background: var(--block); box-shadow: inset 0 -1px 0 var(--line), inset 0 0 0 1px var(--rule); display: inline-grid; place-items: center; font: 500 11.5px var(--sans); color: var(--ink-2); }
+.stepper { display: inline-flex; align-items: center; gap: 2px; background: var(--block); border-radius: 7px; padding: 2px; }
+.stepper .ib { width: 24px; height: 24px; border-radius: 5px; }
+.stepper span { min-width: 44px; text-align: center; font-weight: 500; }
+.state { font-size: 12.5px; color: var(--ink-3); display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.tag { font-size: 11.5px; color: var(--ink-3); }
+
+.meters { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.meter { background: var(--block); border-radius: 10px; padding: 13px 14px 12px; }
+.m-l { font-size: 12px; font-weight: 500; color: var(--ink-3); }
+.m-v { font-size: 24px; font-weight: 600; letter-spacing: -0.02em; margin: 2px 0 0; }
+.m-v small { font-size: 12.5px; font-weight: 400; color: var(--ink-3); letter-spacing: 0; }
+.m-s { font-size: 12px; color: var(--ink-2); margin: 1px 0 11px; }
+.m-f { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--ink-3); margin-top: 7px; white-space: nowrap; }
+.days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; align-items: end; height: 92px; }
+.day { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; height: 100%; font-size: 11px; color: var(--ink-3); }
+.day i { width: 100%; max-width: 44px; border-radius: 4px 4px 2px 2px; background: color-mix(in srgb, var(--ink) 16%, transparent); min-height: 2px; }
+.day.today i { background: var(--ink); } .day.today span { color: var(--ink); font-weight: 500; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.tbl td { padding: 7px 0; border-top: 1px solid var(--rule); }
+.tbl td span { display: flex; align-items: center; gap: 8px; }
+.tbl td:not(:first-child) { text-align: right; color: var(--ink-2); width: 90px; }
+
+.pv-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 4px 0 14px; }
+.pv-wrap { border-radius: 12px; padding: 3px; box-shadow: inset 0 0 0 1px transparent; transition: box-shadow var(--base); display: block; width: 100%; }
+.pv-wrap[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--ink); }
+.pv { display: block; background: var(--stage); color: var(--ink); border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+.pv-h { display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: var(--shell); font: 400 11px/18px var(--mono); color: var(--ink-2); }
+.pv-h .ds { margin-left: auto; display: flex; gap: 5px; }
+.pv .dl { grid-template-columns: 26px 26px 14px minmax(0, 1fr); font-family: var(--pv-font, var(--mono)); font-size: var(--pv-size, 11.5px); line-height: 1.7; }
+.pv-f { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-top: 1px solid var(--rule); font: 500 12px var(--sans); color: var(--ink-2); }
+.pv-f .i { opacity: 0; } .pv-wrap[aria-pressed="true"] .pv-f .i { opacity: 1; }
+
+.srv-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 11px 0; border-top: 1px solid var(--rule); }
+.srv-row .av { width: 30px; height: 30px; border-radius: 8px; background: var(--block); display: grid; place-items: center; color: var(--ink-2); }
+.pair { margin-bottom: 6px; display: grid; grid-template-columns: 124px minmax(0, 1fr); gap: 18px; align-items: center; background: var(--block); border-radius: 10px; padding: 14px; }
+.qr { width: 124px; height: 124px; border-radius: 8px; background: #fdfcfc; padding: 9px; }
+.qr svg { display: block; width: 100%; height: 100%; }
+.pair h4 { margin: 0 0 3px; font: 500 13.5px var(--sans); }
+.pair p { font-size: 12.5px; color: var(--ink-2); line-height: 1.5; }
+.code { display: inline-flex; align-items: center; gap: 10px; margin-top: 10px; font: 400 13px var(--mono); letter-spacing: 0.04em; }
+.code span { font: 400 11.5px var(--sans); color: var(--ink-3); letter-spacing: 0; }
+
+.toast { position: absolute; left: 50%; bottom: 18px; z-index: 80; transform: translate(-50%, 8px); background: var(--ink); color: var(--on-ink); font-size: 12.5px; padding: 8px 12px; border-radius: 8px; box-shadow: var(--shadow); opacity: 0; pointer-events: none; transition: opacity var(--base), transform var(--base) var(--ease); max-width: 440px; text-align: center; }
+.toast.on { opacity: 1; transform: translate(-50%, 0); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; }
+  .ring { animation: none; border-style: dotted; }
+  .caret { animation: none; }
+}
+</style>
+</head>
+<body>
+
+<div class="comp">
+  <div class="comp-bar" role="toolbar" aria-label="Comp controls">
+    <div class="comp-name"><span data-mark="16,brand"></span>Helyx <span>Code</span><em>Desktop v2 comp</em></div>
+    <div class="comp-tabs" id="presets">
+      <button class="comp-tab" data-act="preset" data-v="empty">Empty stage · 0 threads</button>
+      <button class="comp-tab" data-act="preset" data-v="active">Active workspace</button>
+      <button class="comp-tab" data-act="preset" data-v="picker">Model picker open</button>
+      <button class="comp-tab" data-act="preset" data-v="settings">Settings modal open</button>
+    </div>
+    <div class="comp-side">
+      <button class="slot-btn" id="slot-btn" data-act="slots" aria-pressed="false" title="Outlines each part that the Helyx Code product contributes. All other parts are the neutral shell.">Product slots</button>
+      <div class="seg" id="theme-seg">
+        <button data-act="theme" data-v="light" aria-pressed="false"><svg class="i s"><use href="#i-sun"/></svg>Light</button>
+        <button data-act="theme" data-v="dark" aria-pressed="true"><svg class="i s"><use href="#i-moon"/></svg>Dark</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="win rail-on" id="win">
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+        <button class="ib" data-act="sb" id="sb-btn" aria-pressed="true" title="Sidebar ⌘B" aria-label="Sidebar"><svg class="i"><use href="#i-sidebar"/></svg></button>
+        <button class="ib" data-act="back" id="back" title="Back ⌘[" aria-label="Back" disabled><svg class="i"><use href="#i-chevL"/></svg></button>
+        <button class="ib" data-act="fwd" id="fwd" title="Forward ⌘]" aria-label="Forward" disabled><svg class="i"><use href="#i-chevR"/></svg></button>
+      </div>
+      <div class="tb-title" id="tb-title"></div>
+      <div class="tb-right" id="tb-right"></div>
+    </header>
+
+    <aside class="sidebar" aria-label="Threads">
+      <div class="sb-in">
+        <button class="new-btn" data-act="new"><svg class="i"><use href="#i-plus"/></svg><span class="grow">New thread</span><kbd>⌘N</kbd></button>
+        <nav class="sb-nav" id="sb-nav"></nav>
+        <div class="sb-list scroll" id="sb-list"></div>
+        <div class="sb-foot" id="sb-foot"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <section class="stage" id="stage" data-view="hero">
+        <div class="hero">
+          <div class="hero-in">
+            <span data-mark="40,brand"></span>
+            <h1>What should we build?</h1>
+            <div id="hero-slot"></div>
+            <div class="quick">
+              <button data-act="add-project"><svg class="i s"><use href="#i-plus"/></svg>Add a project folder</button>
+              <button data-act="settings" data-page="servers"><svg class="i s"><use href="#i-link"/></svg>Pair a remote server</button>
+              <button data-act="settings" data-page="scheduled"><svg class="i s"><use href="#i-clock"/></svg>Schedule a recurring task</button>
+            </div>
+          </div>
+        </div>
+        <div class="thread">
+          <div class="scroll t-scroll" id="t-scroll"><div class="measure" id="transcript"></div></div>
+          <div class="dock"><div class="measure"><div id="ask-slot"></div><div id="dock-slot"></div></div></div>
+        </div>
+      </section>
+      <aside class="rail" aria-label="Inspector"><div class="rail-in scroll" id="rail"></div></aside>
+    </main>
+
+    <div class="composer" id="composer">
+      <textarea id="ta" aria-label="Prompt" spellcheck="false"></textarea>
+      <div class="c-bar">
+        <button class="ib" data-act="attach" title="Attach or cite" aria-label="Attach or cite"><svg class="i"><use href="#i-plus"/></svg></button>
+        <span class="grow"></span>
+        <span id="elev-slot"></span>
+        <button class="mchip" id="mchip" data-act="picker" aria-haspopup="dialog" aria-expanded="false"></button>
+        <button class="ib" data-act="mic" title="Dictation ⌘⇧D" aria-label="Dictation"><svg class="i"><use href="#i-mic"/></svg></button>
+        <button class="send" id="send" data-act="send" aria-label="Send" disabled><svg class="i"><use href="#i-up"/></svg></button>
+      </div>
+      <div class="c-target" id="target"></div>
+    </div>
+
+    <div class="mp" id="mp" role="dialog" aria-label="Model and thinking level">
+      <div class="mp-rail" id="mp-rail"></div>
+      <div class="mp-mid">
+        <label class="mp-search"><svg class="i s"><use href="#i-search"/></svg><input id="mp-q" type="text" placeholder="Search models..." autocomplete="off" spellcheck="false"></label>
+        <div class="mp-head" id="mp-head"></div>
+        <div class="mp-list scroll" id="mp-list" role="listbox"></div>
+      </div>
+      <div class="mp-right" id="mp-right"></div>
+      <div class="mp-foot"><span id="mp-hint"></span><span id="perm-slot" data-own="product"></span></div>
+    </div>
+
+    <div class="scrim" id="scrim">
+      <div class="dialog" role="dialog" aria-label="Settings" aria-modal="true">
+        <div class="sm-nav">
+          <div class="sm-brand"><span data-mark="16,brand"></span>Helyx <span>Code</span><em class="num">0.9.2</em></div>
+          <label class="sm-search"><svg class="i s"><use href="#i-search"/></svg><input id="sm-q" type="text" placeholder="Search settings" autocomplete="off" spellcheck="false"></label>
+          <div class="sm-groups scroll" id="sm-groups"></div>
+        </div>
+        <div class="sm-page scroll" id="sm-page"></div>
+        <button class="ib sm-x" data-act="close-settings" title="Close esc" aria-label="Close settings"><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" role="status"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+"use strict";
+
+// ---------- Icons: the 16 px line set of the shell, plus the v2 additions ----------
+const ICONS = {
+  search: '<circle cx="7" cy="7" r="4.25"/><path d="M10.2 10.2 13.5 13.5"/>',
+  plus: '<path d="M8 3.25v9.5M3.25 8h9.5"/>',
+  folder: '<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.4 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/>',
+  folderPlus: '<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.4 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5zM8 7.25v3.5M6.25 9h3.5"/>',
+  chevR: '<path d="M6 3.5 10.5 8 6 12.5"/>',
+  chevL: '<path d="M10 3.5 5.5 8l4.5 4.5"/>',
+  chevD: '<path d="M3.5 6 8 10.5 12.5 6"/>',
+  sort: '<path d="M5.25 6.25 8 3.5l2.75 2.75M5.25 9.75 8 12.5l2.75-2.75"/>',
+  sidebar: '<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3v10"/>',
+  panel: '<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/>',
+  x: '<path d="M4 4l8 8M12 4l-8 8"/>',
+  up: '<path d="M8 12.75V3.5M4 7.5l4-4 4 4"/>',
+  stop: '<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>',
+  check: '<path d="M3.5 8.5 6.5 11.5 12.5 4.5"/>',
+  clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/>',
+  settle: '<circle cx="8" cy="8" r="5.5"/><path d="M5.5 8.2 7.3 10l3.3-3.8"/>',
+  branch: '<circle cx="4.5" cy="4" r="1.5"/><circle cx="4.5" cy="12" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5.5v5M11.5 7v.5A2.5 2.5 0 0 1 9 10H4.5"/>',
+  shield: '<path d="M8 2 13 4v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4z"/>',
+  diff: '<path d="M5 2.75v4.5M2.75 5h4.5M9 11h4.5M12 3 4 13"/>',
+  list: '<path d="M6.5 4.5h7M6.5 8h7M6.5 11.5h7"/><path d="M3 4.5h.01M3 8h.01M3 11.5h.01" stroke-width="2"/>',
+  file: '<path d="M4.5 2h4.5l3 3v8a1 1 0 0 1-1 1h-6.5a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM9 2v3h3"/>',
+  archive: '<rect x="2" y="3" width="12" height="3.5" rx="1"/><path d="M3.25 6.5v5A1.5 1.5 0 0 0 4.75 13h6.5a1.5 1.5 0 0 0 1.5-1.5v-5M6.5 9.25h3"/>',
+  plug: '<path d="M5.5 2v3M10.5 2v3M3.5 5h9v2.5a4.5 4.5 0 0 1-9 0zM8 12v2.5"/>',
+  // v2 additions
+  mic: '<rect x="6" y="2" width="4" height="7.5" rx="2"/><path d="M3.75 7.5a4.25 4.25 0 0 0 8.5 0M8 11.75V14"/>',
+  server: '<rect x="2.5" y="2.5" width="11" height="4.5" rx="1.25"/><rect x="2.5" y="9" width="11" height="4.5" rx="1.25"/><path d="M5 4.75h.01M5 11.25h.01" stroke-width="2"/>',
+  laptop: '<rect x="3" y="3" width="10" height="7.25" rx="1.25"/><path d="M1.5 12.75h13"/>',
+  star: '<path d="M8 2.5 9.47 6.28 13.52 6.51 10.38 9.07 11.41 12.99 8 10.8 4.59 12.99 5.62 9.07 2.48 6.51 6.53 6.28Z"/>',
+  starF: '<path fill="currentColor" d="M8 2.5 9.47 6.28 13.52 6.51 10.38 9.07 11.41 12.99 8 10.8 4.59 12.99 5.62 9.07 2.48 6.51 6.53 6.28Z"/>',
+  shieldF: '<path fill="currentColor" d="M8 2 13 4v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4z"/>',
+  blocks: '<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/><path d="M11.25 2.5V7M9 4.75h4.5"/>',
+  filter: '<path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3"/>',
+  phone: '<rect x="4.5" y="1.75" width="7" height="12.5" rx="1.75"/><path d="M7.25 12h1.5"/>',
+  bell: '<path d="M4 11V7.5a4 4 0 0 1 8 0V11l1.25 1.5H2.75zM6.75 14h2.5"/>',
+  monitor: '<rect x="2" y="2.75" width="12" height="8" rx="1.5"/><path d="M5.75 13.5h4.5M8 10.75v2.75"/>',
+  contrast: '<circle cx="8" cy="8" r="5.5"/><path fill="currentColor" stroke="none" d="M8 2.5a5.5 5.5 0 0 1 0 11z"/>',
+  chart: '<path d="M3.5 13V8.5M8 13V3M12.5 13V6"/>',
+  link: '<path d="M6.75 9.25a2.75 2.75 0 0 0 3.9 0l2-2a2.75 2.75 0 0 0-3.9-3.9l-.75.75M9.25 6.75a2.75 2.75 0 0 0-3.9 0l-2 2a2.75 2.75 0 0 0 3.9 3.9l.75-.75"/>',
+  book: '<path d="M3 3.25A1.25 1.25 0 0 1 4.25 2H13v9.5H4.25A1.25 1.25 0 0 0 3 12.75zM3 12.75A1.25 1.25 0 0 0 4.25 14H13v-2.5"/>',
+  code: '<path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/>',
+  sun: '<circle cx="8" cy="8" r="2.75"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M3.6 12.4l1.05-1.05M11.35 4.65l1.05-1.05"/>',
+  moon: '<path d="M13.25 9.4A5.6 5.6 0 0 1 6.6 2.75 5.6 5.6 0 1 0 13.25 9.4z"/>',
+  minus: '<path d="M3.5 8h9"/>',
+  at: '<circle cx="8" cy="8" r="2.5"/><path d="M10.5 5.5v3.25a1.75 1.75 0 0 0 3.25.9A6 6 0 1 0 11 13.2"/>',
+  image: '<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M2.5 11l3-3 2.5 2.5 2-2 3.5 3.5"/><path d="M10.5 6h.01" stroke-width="2"/>',
+};
+const GEAR = '<symbol id="i-gear" viewBox="0 0 24 24"><g stroke-width="2.2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></g></symbol>';
+
+// ---------- Provider logos: the official vendor marks, on a 24 unit box ----------
+const GEMINI = "M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z";
+const LOGOS = {
+  anthropic: '<path fill="#D97757" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/>',
+  openai: '<path fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/>',
+  opencode: '<path fill-rule="evenodd" d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/><path fill-opacity="0.3" d="M8 10h8v8H8z"/>',
+  openrouter: '<path fill-rule="evenodd" d="M18.654 3.87a5.087 5.087 0 110 10.174L23.7 19.09c.64.641.187 1.737-.72 1.737H8.48a8.479 8.479 0 010-16.958h10.175zM8.479 7.26a5.087 5.087 0 100 10.176 5.087 5.087 0 000-10.175z"/>',
+  google: `<path d="${GEMINI}" fill="#3186FF"/><path d="${GEMINI}" fill="url(#gm0)"/><path d="${GEMINI}" fill="url(#gm1)"/><path d="${GEMINI}" fill="url(#gm2)"/>`,
+};
+const GRADS = '<linearGradient gradientUnits="userSpaceOnUse" id="gm0" x1="7" x2="11" y1="15.5" y2="12"><stop stop-color="#08B962"/><stop offset="1" stop-color="#08B962" stop-opacity="0"/></linearGradient><linearGradient gradientUnits="userSpaceOnUse" id="gm1" x1="8" x2="11.5" y1="5.5" y2="11"><stop stop-color="#F94543"/><stop offset="1" stop-color="#F94543" stop-opacity="0"/></linearGradient><linearGradient gradientUnits="userSpaceOnUse" id="gm2" x1="3.5" x2="17.5" y1="13.5" y2="12"><stop stop-color="#FABC12"/><stop offset=".46" stop-color="#FABC12" stop-opacity="0"/></linearGradient>';
+document.body.insertAdjacentHTML("afterbegin", `<svg class="sprite" aria-hidden="true"><defs>${GRADS}</defs>${Object.entries(ICONS).map(([k, v]) => `<symbol id="i-${k}" viewBox="0 0 16 16">${v}</symbol>`).join("")}${GEAR}${Object.entries(LOGOS).map(([k, v]) => `<symbol id="p-${k}" viewBox="0 0 24 24">${v}</symbol>`).join("")}</svg>`);
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const ic = (n, c = "") => `<svg class="i ${c}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+const pl = (p, c = "") => `<svg class="pl ${c}" aria-hidden="true"><use href="#p-${p}"/></svg>`;
+
+// Twin Turn: the two drawings of BrandMark.tsx.
+let uid = 0;
+function mark(size, tone) {
+  const d = size < 20
+    ? { box: 16, sw: 2, cut: 4.3, f: "M4.5 2.5V4.5C4.5 7.25 11.5 8.75 11.5 11.5V13.5", b: "M11.5 2.5V4.5C11.5 7.25 4.5 8.75 4.5 11.5V13.5" }
+    : { box: 24, sw: 3, cut: 6.6, f: "M7.5 3V6.25C7.5 10.5 16.5 13.5 16.5 17.75V21", b: "M16.5 3V6.25C16.5 10.5 7.5 13.5 7.5 17.75V21" };
+  const id = "tt" + ++uid;
+  return `<svg class="brandmark ${tone}" width="${size}" height="${size}" viewBox="0 0 ${d.box} ${d.box}" stroke-width="${d.sw}" aria-hidden="true"><mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${d.box}" height="${d.box}"><rect width="${d.box}" height="${d.box}" fill="#fff"/><path d="${d.f}" stroke="#000" stroke-width="${d.cut}" stroke-linecap="butt"/></mask><path class="back" d="${d.b}" mask="url(#${id})"/><path class="front" d="${d.f}"/></svg>`;
+}
+$$("[data-mark]").forEach((el) => { const [s, t] = el.dataset.mark.split(","); el.outerHTML = mark(+s, t); });
+
+// ---------- Demo data ----------
+const HOSTS = {
+  local: { name: "Local", sub: "This Mac", state: "Ready", addr: "127.0.0.1:4410" },
+  vps: { name: "terminator-silver", sub: "VPS", state: "Connected", addr: "terminator-silver.tail:4410" },
+};
+const FOLDERS = { "helyx-v3": "~/code/helyx-v3", "personal-crm": "~/code/personal-crm", "field-notes": "~/notes/field-notes" };
+const PROVIDERS = [
+  { id: "openai", name: "OpenAI", billing: "Subscription" },
+  { id: "anthropic", name: "Anthropic", billing: "Subscription" },
+  { id: "opencode", name: "OpenCode", billing: "Pay per token" },
+  { id: "google", name: "Google", billing: "Pay per token" },
+];
+const E4 = ["Low", "Medium", "High", "Extra"], E3 = ["Low", "Medium", "High"], E2 = ["Low", "Medium"];
+const EFFORT = { Low: "Fast answers with the least thinking.", Medium: "A balance for daily work.", High: "Thinks longer on the hard steps.", Extra: "The most thinking. The slowest level." };
+// [id, name, short name, provider, older generation, thinking levels, context]
+const MODELS = [
+  ["astra63", "GPT-6.3-Astra", "6.3-Astra", "openai", 0, E4, "1M"],
+  ["sol62", "GPT-6.2-Sol", "6.2-Sol", "openai", 0, E4, "1M"],
+  ["astra62", "GPT-6.2-Astra", "6.2-Astra", "openai", 0, E4, "400k"],
+  ["terra61", "GPT-6.1 Terra", "6.1 Terra", "openai", 0, E3, "400k"],
+  ["gpt51", "GPT-5.1", "GPT-5.1", "openai", 1, E3, "400k"],
+  ["o3mini", "o3-mini", "o3-mini", "openai", 1, E3, "200k"],
+  ["gpt41", "GPT-4.1", "GPT-4.1", "openai", 1, [], "1M"],
+  ["fable", "Claude Fable 5.2", "Fable 5.2", "anthropic", 0, E4, "400k"],
+  ["opus55", "Claude Opus 5.5", "Opus 5.5", "anthropic", 0, E4, "400k"],
+  ["sonnet55", "Claude Sonnet 5.5", "Sonnet 5.5", "anthropic", 0, E4, "1M"],
+  ["haiku55", "Claude Haiku 5.5", "Haiku 5.5", "anthropic", 0, E3, "200k"],
+  ["opus41", "Claude Opus 4.1", "Opus 4.1", "anthropic", 1, E3, "200k"],
+  ["sonnet4", "Claude Sonnet 4", "Sonnet 4", "anthropic", 1, E3, "200k"],
+  ["sonnet37", "Claude 3.7 Sonnet", "3.7 Sonnet", "anthropic", 1, E2, "200k"],
+  ["dsflash", "DeepSeek V4.1 Flash", "V4.1 Flash", "opencode", 0, E2, "256k"],
+  ["dsv41", "DeepSeek V4.1", "DeepSeek V4.1", "opencode", 0, E3, "256k"],
+  ["kimi3", "Kimi K3", "Kimi K3", "opencode", 0, E3, "512k"],
+  ["qwen4", "Qwen4 Coder", "Qwen4 Coder", "opencode", 0, E2, "512k"],
+  ["dsv32", "DeepSeek V3.2", "DeepSeek V3.2", "opencode", 1, E2, "128k"],
+  ["kimi2", "Kimi K2", "Kimi K2", "opencode", 1, [], "256k"],
+  ["glm46", "GLM-4.6", "GLM-4.6", "opencode", 1, [], "200k"],
+  ["neon", "Gemini 4 Neon", "4 Neon", "google", 0, E4, "2M"],
+  ["g4pro", "Gemini 4 Pro", "4 Pro", "google", 0, E4, "2M"],
+  ["g4flash", "Gemini 4 Flash", "4 Flash", "google", 0, E3, "1M"],
+  ["g3pro", "Gemini 3 Pro", "3 Pro", "google", 1, E3, "1M"],
+  ["g25flash", "Gemini 2.5 Flash", "2.5 Flash", "google", 1, E2, "1M"],
+].map(([id, name, short, p, old, eff, ctx]) => ({ id, name, short, p, old, eff, ctx }));
+const byId = (id) => MODELS.find((m) => m.id === id);
+const pname = (id) => PROVIDERS.find((p) => p.id === id).name;
+const PERMS = {
+  ask: { name: "Ask before edits", sub: "Helyx asks before each edit and each command." },
+  accept: { name: "Accept edits", sub: "Edits apply. A command that is not on the allow list asks." },
+  full: { name: "Full access", sub: "Nothing asks. Use it in a worktree.", elevated: true },
+};
+
+function demoThreads() {
+  const now = Date.now();
+  return [
+    { id: "th1", title: "Usage meter in Settings", project: "helyx-v3", host: "vps", model: "fable", effort: "High", status: "running", add: 14, del: 3, time: "now", t0: now - 18000,
+      branch: "helyx/usage-meter", work: "New worktree", ctx: 38, cost: "$0.84",
+      files: [["lib/helyx/ledger.ex", 9, 2], ["clients/desktop/src/shell/Settings.tsx", 5, 1]],
+      plan: [["Read the Ledger fold", 2], ["Add a window sum", 2], ["Draw the session and week meters", 2], ["Start the week on Monday", 1], ["Run the Ledger tests", 0]],
+      turns: [
+        { prompt: "Add a weekly usage meter to Settings. Read the totals from Helyx.Ledger and show the session and the week side by side.",
+          work: { label: "Worked 42s · 7 tools", tools: [["Read", "plugins/bundled/lib/helyx/ledger.ex", "0.2s"], ["Grep", "by_day", "0.4s"], ["Read", "clients/desktop/src/shell/Settings.tsx", "0.2s"], ["Edit", "plugins/bundled/lib/helyx/ledger.ex", "1.1s"], ["Edit", "clients/desktop/src/shell/Settings.tsx", "0.9s"], ["Bash", "mix test test/helyx/ledger_test.exs", "31s"], ["Bash", "mix format", "2.4s"]] },
+          answer: "The Ledger already folds one row for each turn, so the meter needs no new table. I added <code>Helyx.Ledger.window/2</code>, which sums the tokens and the cost from a start time. The Usage page now reads two windows: this session and this week.",
+          diff: { path: "lib/helyx/ledger.ex", add: 9, del: 2, lines: [[" ", 41, 41, '  @doc "Sums tokens and cost since `from`."'], ["-", 42, "", "  def total(session_id) do"], ["+", "", 42, "  def window(scope, from) do"], ["+", "", 43, "    scope"], ["+", "", 44, "    |> rows_since(from)"], [" ", 43, 45, "    |> Enum.reduce(%Totals{}, &Totals.add/2)"], [" ", 44, 46, "  end"]] },
+          foot: "Turn 1 · 42s", files: 2, restore: "9f2c41a" },
+        { prompt: "Good. Start the week on Monday and show when it resets.", live: { tools: 3, text: "The week now starts on Monday at 00:00 in the time zone of the server. I am adding the reset line under the bar" } },
+      ] },
+    { id: "th2", title: "Fix replay ring off-by-one", project: "helyx-v3", host: "vps", model: "astra63", effort: "High", status: "waiting", add: 6, del: 2, time: "4m",
+      branch: "helyx/replay-ring", work: "New worktree", ctx: 21, cost: "$0.31",
+      files: [["lib/helyx/session/replay_ring.ex", 6, 2]],
+      ask: { title: "Run the full precommit?", cmd: "mix precommit", why: "The fix changes the bound of the ring. The precommit runs dialyzer and all tests across the projects. It takes about 3 minutes." },
+      turns: [{ prompt: "The replay ring drops the newest event when it is full. Find the bug and fix it.", work: { label: "Worked 1m 12s · 9 tools", tools: [["Read", "lib/helyx/session/replay_ring.ex", "0.2s"], ["Bash", "mix test test/helyx/session/replay_ring_test.exs", "8.2s"], ["Edit", "lib/helyx/session/replay_ring.ex", "0.8s"]] }, answer: "The ring compared the write index with <code>size</code>, not with <code>size - 1</code>, so the last slot was never written. I fixed the bound and added a test that fills the ring exactly. I want to run the full precommit before I finish.", foot: "Turn 1 · 1m 12s", files: 1, restore: "41c07be" }] },
+    { id: "th3", title: "Draft ADR for the push relay", project: "helyx-v3", host: "local", model: "dsflash", effort: "Medium", status: "done", unread: true, add: 88, del: 0, time: "1h",
+      branch: "helyx/adr-push-relay", work: "New worktree", ctx: 12, cost: "$0.04",
+      files: [["docs/adr/0019-push-relay.md", 88, 0]],
+      turns: [{ prompt: "Draft an ADR for the push relay. Keep the device token on the server only.", work: { label: "Worked 58s · 5 tools", tools: [["Read", "docs/adr/0018-mobile-shell-expo-rn.md", "0.2s"], ["Write", "docs/adr/0019-push-relay.md", "1.4s"]] }, answer: "The draft is in <code>docs/adr/0019-push-relay.md</code>. It keeps the device token on the server, and the relay sees only an opaque id. Two questions are open at the end of the file.", foot: "Turn 1 · 58s", files: 1, restore: "c2d9e10" }] },
+    { id: "th4", title: "Tidy the session list queries", project: "helyx-v3", host: "vps", model: "fable", effort: "Medium", status: "idle", add: 31, del: 40, time: "3h",
+      branch: "helyx/session-list", work: "New worktree", ctx: 44, cost: "$1.12",
+      files: [["lib/helyx/store.ex", 31, 40]],
+      turns: [{ prompt: "The session list runs three queries. Make it one.", work: { label: "Worked 2m 04s · 11 tools", tools: [["Read", "lib/helyx/store.ex", "0.3s"], ["Edit", "lib/helyx/store.ex", "1.6s"], ["Bash", "mix test test/helyx/store_test.exs", "12s"]] }, answer: "One query now gives the list. It joins the last entry of each session, so the two follow-up reads are gone. All 48 tests of the store pass.", foot: "Turn 1 · 2m 04s", files: 1, restore: "7aa31f4" }] },
+    { id: "th5", title: "Import contacts from CSV", project: "personal-crm", host: "local", model: "neon", effort: "Medium", status: "done", add: 212, del: 8, time: "1d",
+      branch: "helyx/csv-import", work: "Main checkout", ctx: 29, cost: "$0.47",
+      files: [["lib/crm/import.ex", 180, 0], ["lib/crm/contact.ex", 32, 8]],
+      turns: [{ prompt: "Add a CSV import for contacts. Skip rows with no email.", work: { label: "Worked 3m 10s · 14 tools", tools: [["Write", "lib/crm/import.ex", "2.1s"], ["Bash", "mix test", "19s"]] }, answer: "The import reads the file as a stream and skips each row with no email. It reports the count of the rows that it skipped.", foot: "Turn 1 · 3m 10s", files: 2, restore: "0be4d72" }] },
+    { id: "th6", title: "Weekly pipeline digest", project: "personal-crm", host: "vps", model: "sonnet55", effort: "Low", status: "idle", add: 0, del: 0, time: "2d",
+      branch: "", work: "Main checkout", ctx: 8, cost: "$0.09", files: [],
+      turns: [{ prompt: "Each Monday, write a digest of the pipeline: new deals, stuck deals, and the next steps.", answer: "I scheduled the digest for Mondays at 09:00. The first run is on 14 December. You can change it in Scheduled.", foot: "Turn 1 · 9s" }] },
+  ];
+}
+
+// ---------- State ----------
+const S = {
+  data: "empty", view: "hero", threads: [], projects: [], collapsed: {}, activity: false,
+  host: "vps", project: null, from: "current", work: "worktree", mode: "build",
+  model: "fable", effort: "High", perm: "accept", favs: ["astra63", "fable", "dsflash", "neon"],
+  picker: false, tab: "fav", q: "", more: {}, settings: null, sq: "",
+  hist: ["hero"], hi: 0,
+};
+const P = { // settings values
+  themePref: "dark", codeFont: "Commit Mono", codeSize: 12, textSize: "Default", motion: true, plug: "all",
+  nApprovals: true, nQuestions: true, nDone: false, sound: "Soft chime",
+  login: true, menubar: true, awake: true, voice: "On this device",
+  worktree: "worktree", base: "Auto — current branch", view: "normal", memory: true, warn: true,
+  s1: true, s2: true, s3: false, c1: true, c2: true, c3: true, c4: false, k1: true, k2: true, k3: true, k4: false,
+};
+const win = $("#win"), ta = $("#ta"), composer = $("#composer"), mp = $("#mp");
+const thread = () => S.threads.find((t) => t.id === S.view) || null;
+const model = () => byId(S.model);
+
+// ---------- Titlebar ----------
+function signal(t) {
+  if (t.status === "running") return `<span class="move agent"><span class="ring"></span>Working <span class="num" data-timer="${t.id}">${since(t)}</span></span>`;
+  if (t.status === "waiting") return `<span class="move you"><span class="dot-you"></span>Your move</span>`;
+  return "";
+}
+const since = (t) => { const s = Math.max(0, Math.round((Date.now() - t.t0) / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`; };
+function rTitle() {
+  const t = thread();
+  $("#tb-title").innerHTML = t ? `<span class="t">${esc(t.title)}</span>${signal(t)}` : `<span class="t q">New thread</span>`;
+  $("#tb-right").innerHTML = t ? `<button class="ib" data-act="rail" aria-pressed="${win.classList.contains("rail-on")}" title="Inspector ⌘I" aria-label="Inspector">${ic("panel")}</button>` : "";
+  $("#back").disabled = S.hi <= 0; $("#fwd").disabled = S.hi >= S.hist.length - 1;
+}
+
+// ---------- Sidebar ----------
+const ST = { running: ["Running", "agent"], waiting: ["Waiting", "you"], done: ["Done", ""], idle: ["", ""] };
+function glyph(t) {
+  if (t.status === "running") return '<span class="ring"></span>';
+  if (t.status === "waiting") return '<span class="dot-you"></span>';
+  if (t.status === "done") return ic("check", "s");
+  return "";
+}
+function rowHtml(t) {
+  const [word, tone] = ST[t.status];
+  const diff = t.add || t.del ? `<span class="ds num"><span class="add">+${t.add}</span>${t.del ? `<span class="del">−${t.del}</span>` : ""}</span>` : "";
+  return `<button class="row ${t.unread ? "unread" : ""}" data-act="open" data-id="${t.id}" aria-current="${S.view === t.id}">
+    <span class="glyph">${glyph(t)}</span><span class="title">${esc(t.title)}</span><span class="st ${tone}">${word || t.time}</span>
+    <span class="facet">${pl(byId(t.model).p, "s")}<span class="host">${HOSTS[t.host].name === "Local" ? "local" : HOSTS[t.host].name}</span>${diff}<span class="grow"></span>${word ? `<span class="num">${t.time}</span>` : ""}</span>
+  </button>`;
+}
+function rSidebar() {
+  const sched = S.data === "active" ? 3 : 0;
+  $("#sb-nav").innerHTML = `
+    <button class="nav-item" data-act="search">${ic("search")}<span class="grow">Search</span><kbd>⌘K</kbd></button>
+    <button class="nav-item" data-act="settings" data-page="scheduled">${ic("clock")}<span class="grow">Scheduled</span>${sched ? `<span class="badge num">${sched}</span>` : ""}</button>
+    <button class="nav-item" data-act="settings" data-page="plugins">${ic("blocks")}<span class="grow">Plugins &amp; Skills</span></button>`;
+  const active = (t) => t.unread || t.status === "running" || t.status === "waiting";
+  const groups = [...S.projects];
+  if (S.threads.some((t) => !t.project)) groups.push(null);
+  let h = `<div data-own="product"><div class="sb-label"><span class="grow">Projects</span>
+    <button class="ib sm" data-act="activity" aria-pressed="${S.activity}" title="Activity: only the threads that are unread, running, or waiting for you" aria-label="Activity filter">${ic("filter")}</button>
+    <button class="ib sm" data-act="add-project" title="Add project" aria-label="Add project">${ic("plus")}</button></div>`;
+  if (!groups.length) {
+    h += `<button class="add-proj" data-act="add-project">${ic("folderPlus")}Add project</button><p class="sb-hint">Open a folder to start a thread.</p>`;
+  } else {
+    h += groups.map((g) => {
+      const key = g || "No project";
+      const all = S.threads.filter((t) => (t.project || null) === g);
+      const list = S.activity ? all.filter(active) : all;
+      const open = !S.collapsed[key];
+      return `<div class="grp-wrap"><button class="grp" data-act="group" data-g="${esc(key)}" aria-expanded="${open}">${ic("chevR", "s chev")}<span class="name">${esc(key)}</span><span class="n num">${list.length || ""}</span></button>
+        ${open ? (list.map(rowHtml).join("") || `<p class="grp-none">${S.activity ? "Nothing needs you here." : "No threads yet."}</p>`) : ""}</div>`;
+    }).join("");
+  }
+  h += `</div>`;
+  if (S.data === "active") h += `<div class="sb-links"><button class="nav-item" data-act="soon" data-m="Snoozed threads come back at their time.">${ic("clock")}<span class="grow">Snoozed</span><span class="n num">2</span></button><button class="nav-item" data-act="soon" data-m="Settled threads stay in search.">${ic("archive")}<span class="grow">Settled</span><span class="n num">14</span></button></div>`;
+  $("#sb-list").innerHTML = h;
+  const hst = HOSTS[S.host];
+  $("#sb-foot").innerHTML = `<button class="srv" data-act="server" aria-haspopup="menu" title="Switch server"><span class="live"></span><span class="tx"><span class="nm">${hst.name}</span><span class="q">${hst.state} · ${hst.sub}</span></span>${ic("sort", "s")}</button>
+    <button class="ib" data-act="settings" title="Settings ⌘," aria-label="Settings">${ic("gear")}</button>`;
+}
+
+// ---------- Stage, transcript, composer ----------
+const dl = (l) => `<div class="dl ${l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""}"><span>${l[1]}</span><span>${l[2]}</span><span>${l[0] === "-" ? "−" : l[0]}</span><span>${esc(l[3])}</span></div>`;
+function turnHtml(t, turn, i) {
+  let h = `<div class="prompt">${esc(turn.prompt)}</div>`;
+  if (turn.work) {
+    const open = turn.open;
+    h += `<button class="work" data-act="work" data-i="${i}" aria-expanded="${!!open}">${ic("chevR", "s chev")}${turn.work.label}</button>`;
+    if (open) h += `<div class="tools">${turn.work.tools.map((x) => `<div><b>${x[0]}</b><span>${esc(x[1])}</span><span>${x[2]}</span></div>`).join("")}</div>`;
+  }
+  if (turn.answer) h += `<p class="prose">${turn.answer}</p>`;
+  if (turn.diff) h += `<div class="sheet"><div class="sheet-h">${ic("file", "s")}${turn.diff.path}<span class="ds num"><span class="add">+${turn.diff.add}</span><span class="del">−${turn.diff.del}</span></span></div>${turn.diff.lines.map(dl).join("")}</div>`;
+  if (turn.live) h += `<div class="work on"><span class="ring"></span>Working <span class="num" data-timer="${t.id}">${since(t)}</span> · ${turn.live.tools} tools</div><p class="prose">${esc(turn.live.text)}<span class="caret"></span></p>`;
+  if (turn.stopped) h += `<div class="tfoot">Stopped by you</div>`;
+  if (turn.foot) h += `<div class="tfoot num">${turn.foot}${turn.files ? ` · <button data-act="soon" data-m="Changes opens in the Inspector with the scope This turn.">${turn.files} ${turn.files === 1 ? "file" : "files"} changed</button>` : ""}${turn.restore ? ` · <button data-act="soon" data-m="Restore goes back to the checkpoint ${turn.restore}.">Restore <span class="mono">${turn.restore}</span></button>` : ""}</div>`;
+  return h;
+}
+function rStage() {
+  const t = thread(), stage = $("#stage");
+  stage.dataset.view = t ? "thread" : "hero";
+  (t ? $("#dock-slot") : $("#hero-slot")).appendChild(composer);
+  win.classList.toggle("rail-on", !!t && S.rail !== false);
+  if (t) {
+    $("#transcript").innerHTML = t.turns.map((turn, i) => turnHtml(t, turn, i)).join("");
+    $("#ask-slot").innerHTML = t.ask ? `<div class="ask"><span class="move you"><span class="dot-you"></span>Your move</span><h3>${t.ask.title}</h3><pre>${t.ask.cmd}</pre><p>${t.ask.why}</p>
+      <div class="ask-acts"><button class="btn you" data-act="approve">Approve <kbd>⏎</kbd></button><button class="btn quiet" data-act="approve">Always allow <code>${t.ask.cmd}</code></button><button class="btn ghost" data-act="deny">Deny <kbd>esc</kbd></button></div></div>` : "";
+  }
+  rComposer(); rRail();
+}
+function chipLabel() { const m = model(); return `${pl(m.p)}<span class="n">${m.name}</span>${m.eff.length ? `<span class="e">· ${S.effort}</span>` : ""}${ic("chevD", "s")}`; }
+function rComposer() {
+  const t = thread(), running = t && t.status === "running";
+  ta.placeholder = !t ? "Describe a task. Type @ to cite a file." : running ? "Steer this turn, or queue a follow-up" : t.ask ? "Tell Helyx what to do instead" : "Reply to Helyx";
+  composer.classList.toggle("running", !!running);
+  $("#mchip").innerHTML = chipLabel();
+  $("#mchip").setAttribute("aria-expanded", S.picker);
+  $("#elev-slot").innerHTML = S.perm === "full" ? `<button class="elev" data-act="picker" data-own="product" title="Full access: nothing asks">${ic("shieldF", "s")}Full access</button>` : "";
+  const send = $("#send");
+  if (running && !ta.value.trim()) { send.className = "send stop"; send.dataset.act = "stop"; send.disabled = false; send.innerHTML = ic("stop"); send.setAttribute("aria-label", "Stop"); }
+  else { send.className = "send"; send.dataset.act = "send"; send.disabled = !ta.value.trim(); send.innerHTML = ic("up"); send.setAttribute("aria-label", "Send"); }
+  const modeSeg = `<div class="seg" data-own="product" title="Build makes changes. Plan reads and proposes."><button data-act="mode" data-v="build" aria-pressed="${S.mode === "build"}">Build</button><button data-act="mode" data-v="plan" aria-pressed="${S.mode === "plan"}">Plan</button></div>`;
+  const h = HOSTS[S.host];
+  if (!t) {
+    const noGit = !S.project;
+    $("#target").innerHTML = `
+      <button class="chip" data-act="host" aria-haspopup="menu"><span class="k">Runs on</span>${S.host === "vps" ? '<span class="live"></span>' : ic("laptop")}<span class="v">${h.name}</span>${ic("chevD", "s")}</button>
+      <button class="chip" data-act="project" data-own="product" aria-haspopup="menu">${ic("folder")}<span class="v">${esc(S.project || "No project")}</span>${ic("chevD", "s")}</button>
+      <button class="chip" data-act="branch" data-own="product" aria-haspopup="menu" ${noGit ? 'disabled title="Choose a Git folder to work on a branch or in a worktree"' : ""}>${ic("branch")}<span class="v ${S.from === "current" ? "" : "mono"}">${S.from === "current" ? "Current branch" : esc(S.from)}</span><span class="sub">· ${S.work === "worktree" ? "New worktree" : "Main checkout"}</span>${ic("chevD", "s")}</button>
+      <span class="grow"></span>${modeSeg}`;
+  } else {
+    $("#target").innerHTML = `
+      <span class="fact">${t.host === "vps" ? '<span class="live"></span>' : ic("laptop")}<span class="v">${HOSTS[t.host].name}</span></span>
+      <span class="fact" data-own="product">${ic("folder")}<span class="v">${esc(t.project || "No project")}</span></span>
+      ${t.branch ? `<span class="fact opt" data-own="product">${ic("branch")}<span class="v mono">${esc(t.branch)}</span></span>` : ""}
+      <span class="grow"></span><span class="ctx num" title="Context of this thread">${t.ctx}% of ${byId(t.model).ctx}</span>${modeSeg}`;
+  }
+}
+function rRail() {
+  const t = thread(); if (!t) { $("#rail").innerHTML = ""; return; }
+  const h = HOSTS[t.host];
+  let x = `<div class="card"><div class="card-h">${ic("server", "s")}Server<span class="r">${h.state}</span></div><div class="srv-pill">${t.host === "vps" ? '<span class="live"></span>' : ic("laptop")}<b>${h.name}</b><span class="q num">${t.host === "vps" ? "VPS · 12 ms" : "This Mac"}</span></div></div>`;
+  x += `<div class="card" data-own="product"><div class="card-h">${ic("branch", "s")}Workspace</div><dl class="kv"><dt>Project</dt><dd>${esc(t.project || "No project")}</dd>${t.branch ? `<dt>Branch</dt><dd class="mono">${esc(t.branch)}</dd>` : ""}<dt>Worktree</dt><dd>${t.work}</dd><dt>Mode</dt><dd>${S.mode === "build" ? "Build" : "Plan"}</dd></dl></div>`;
+  if (t.files && t.files.length) x += `<div class="card" data-own="product"><div class="card-h">${ic("diff", "s")}Changes<span class="r num"><span class="add">+${t.add}</span><span class="del">−${t.del}</span></span></div>
+    ${t.files.map((f) => `<button class="frow" data-act="soon" data-m="The file opens in the Changes pane."><span>&lrm;${f[0]}</span><span class="ds num"><span class="add">+${f[1]}</span>${f[2] ? `<span class="del">−${f[2]}</span>` : ""}</span></button>`).join("")}
+    <button class="btn quiet sm" data-act="soon" data-m="The Changes pane opens: This turn, Uncommitted, and Branch.">Review changes</button></div>`;
+  if (t.plan) { const done = t.plan.filter((p) => p[1] === 2).length;
+    x += `<div class="card" data-own="product"><div class="card-h">${ic("list", "s")}Plan<span class="r num">${done} of ${t.plan.length}</span></div>${t.plan.map((p) => `<div class="step ${p[1] === 2 ? "done" : p[1] === 1 ? "cur" : ""}"><span class="g">${p[1] === 2 ? ic("check", "s") : p[1] === 1 ? '<span class="ring"></span>' : '<span class="o"></span>'}</span>${p[0]}</div>`).join("")}</div>`; }
+  x += `<div class="card"><div class="card-h">${ic("chart", "s")}Usage<span class="r num">${t.cost}</span></div><div class="bar"><i style="width:${t.ctx}%"></i></div><div class="use num"><span>Context ${t.ctx}% of ${byId(t.model).ctx}</span><button data-act="settings" data-page="usage">This week</button></div></div>`;
+  $("#rail").innerHTML = x;
+}
+
+// ---------- Menus ----------
+let menuEl = null, menuAnchor = null, menuItems = [];
+function closeMenu() { if (!menuEl) return; menuEl.remove(); if (menuAnchor && menuAnchor.isConnected) menuAnchor.setAttribute("aria-expanded", "false"); menuEl = menuAnchor = null; }
+function place(el, a, side, align, gap = 6) {
+  const W = win.getBoundingClientRect(), r = a.getBoundingClientRect(), w = el.offsetWidth, hh = el.offsetHeight;
+  let x = (align === "end" ? r.right - w : r.left) - W.left - 1;
+  let y = side === "top" ? r.top - W.top - hh - gap : r.bottom - W.top + gap;
+  if (side === "top" && y < 8) y = r.bottom - W.top + gap;
+  if (side !== "top" && y + hh > W.height - 8) y = r.top - W.top - hh - gap;
+  el.style.left = Math.max(8, Math.min(x, W.width - w - 10)) + "px";
+  el.style.top = Math.max(8, Math.min(y, W.height - hh - 10)) + "px";
+}
+function menu(anchor, items, side = "bottom", align = "start") {
+  closeMenu(); menuItems = items; menuAnchor = anchor;
+  const plain = items.every((it) => !it.icon);
+  const el = document.createElement("div"); el.className = "menu"; el.setAttribute("role", "menu");
+  el.innerHTML = items.map((it, i) => it.label === undefined ? '<div class="menu-sep"></div>' : it.head ? `<div class="menu-label">${it.label}</div>`
+    : `<button class="mi ${plain ? "plain" : ""} ${it.elevated ? "elevated" : ""}" role="menuitem" data-act="mi" data-i="${i}">${plain ? "" : `<span class="ico">${it.icon || ""}</span>`}<span><span class="lb">${it.label}</span>${it.sub ? `<span class="sub">${it.sub}</span>` : ""}</span><span class="ck">${it.check ? ic("check") : ""}</span></button>`).join("");
+  win.appendChild(el); place(el, anchor, side, align); menuEl = el; anchor.setAttribute("aria-expanded", "true");
+}
+function hostMenu(a, side) {
+  menu(a, [{ head: 1, label: "Runs on" },
+    { icon: ic("laptop"), label: "Local", sub: "This Mac", check: S.host === "local", run: () => setHost("local") },
+    { icon: '<span class="live"></span>', label: "terminator-silver", sub: "VPS · Connected · 12 ms", check: S.host === "vps", run: () => setHost("vps") },
+    {}, { icon: ic("plus"), label: "Pair server…", run: () => openSettings("servers") }], side);
+}
+function setHost(h) { S.host = h; rSidebar(); rComposer(); toast(`New threads run on ${HOSTS[h].name}.`); }
+function setProject(p) { S.project = p; if (p && !S.projects.includes(p)) S.projects.push(p); rSidebar(); rComposer(); }
+function projectMenu(a, side = "top") {
+  const rest = Object.keys(FOLDERS).filter((f) => !S.projects.includes(f));
+  menu(a, [
+    ...(S.projects.length ? [{ head: 1, label: "Projects" }, ...S.projects.map((p) => ({ icon: ic("folder"), label: p, sub: FOLDERS[p], check: S.project === p, run: () => setProject(p) }))] : []),
+    ...(rest.length ? [{ head: 1, label: "Recent folders" }, ...rest.map((p) => ({ icon: ic("folder"), label: p, sub: FOLDERS[p], run: () => { setProject(p); toast(`${p} is now a project.`); } }))] : []),
+    {}, { icon: ic("folderPlus"), label: "Add project…", sub: "Choose a folder on this server", run: () => toast("The folder dialog of the system opens here.") },
+    { icon: ic("x"), label: "No project", sub: "A thread with no folder", check: !S.project, run: () => setProject(null) }], side);
+}
+
+// ---------- Model popover ----------
+function placePicker() {
+  const W = win.getBoundingClientRect(), c = $("#mchip").getBoundingClientRect(), box = composer.getBoundingClientRect();
+  const hh = Math.max(250, Math.min(348, c.top - W.top - 8 - 46));
+  mp.style.height = hh + "px";
+  mp.style.left = Math.max(8, Math.min(box.right - W.left - mp.offsetWidth - 1, W.width - mp.offsetWidth - 10)) + "px";
+  mp.style.top = Math.max(46, c.top - W.top - hh - 8) + "px";
+}
+function openPicker(tab) { if (S.settings) closeSettings(); S.picker = true; S.tab = typeof tab === "string" ? tab : S.favs.includes(S.model) ? "fav" : model().p; rPicker(); placePicker(); mp.classList.add("open"); $("#mchip").setAttribute("aria-expanded", "true"); setTimeout(() => $("#mp-q").focus({ preventScroll: true }), 30); rBar(); }
+function closePicker() { if (!S.picker) return; S.picker = false; S.q = ""; $("#mp-q").value = ""; mp.classList.remove("open"); $("#mchip").setAttribute("aria-expanded", "false"); rBar(); }
+function mrow(m, opt = {}) {
+  const fav = S.favs.includes(m.id);
+  return `<div class="mr ${m.id === S.model ? "cur" : ""}" role="option" aria-selected="${m.id === S.model}" tabindex="0" data-act="model" data-id="${m.id}">${pl(m.p)}<span class="mn">${m.name}</span>
+    ${opt.q ? `<span class="mq">${m.old ? "Earlier" : pname(m.p)}</span>` : ""}
+    <button class="star ${fav ? "on" : ""}" data-act="fav" data-id="${m.id}" aria-pressed="${fav}" aria-label="${fav ? "Remove from" : "Add to"} favorites" title="${fav ? "Remove from" : "Add to"} favorites">${ic(fav ? "starF" : "star", "s")}</button>
+    ${opt.key ? `<kbd>⌘${opt.key}</kbd>` : ""}</div>`;
+}
+function rPicker() {
+  const q = S.q.trim().toLowerCase();
+  $("#mp-rail").innerHTML = `<button class="rb ${!q && S.tab === "fav" ? "on" : ""}" data-act="tab" data-tab="fav" data-tip="Favorites" aria-label="Favorites">${ic("starF")}</button><hr>`
+    + PROVIDERS.map((p) => `<button class="rb ${!q && S.tab === p.id ? "on" : ""}" data-act="tab" data-tab="${p.id}" data-tip="${p.name}" aria-label="${p.name}">${pl(p.id)}</button>`).join("")
+    + `<span class="grow"></span><button class="rb" data-act="add-provider" data-tip="Add a provider" aria-label="Add a provider">${ic("plus")}</button>`;
+  let head, body;
+  if (q) {
+    const hit = MODELS.filter((m) => `${m.name} ${pname(m.p)}`.toLowerCase().includes(q));
+    head = `${hit.length} ${hit.length === 1 ? "model" : "models"} in all generations`;
+    body = hit.map((m) => mrow(m, { q: 1 })).join("") || `<p class="mp-empty">No model matches “${esc(S.q.trim())}”.</p>`;
+  } else if (S.tab === "fav") {
+    head = "Favorites";
+    body = S.favs.map((id, i) => mrow(byId(id), { key: i < 9 ? i + 1 : 0 })).join("") || `<p class="mp-empty">No favorites yet. Open a provider and select the star of a model.</p>`;
+  } else {
+    const p = PROVIDERS.find((x) => x.id === S.tab), all = MODELS.filter((m) => m.p === p.id), old = all.filter((m) => m.old), open = !!S.more[p.id];
+    head = `${p.name} · ${p.billing}`;
+    body = all.filter((m) => !m.old).map((m) => mrow(m)).join("")
+      + `<button class="mp-more" data-act="more" aria-expanded="${open}">${ic("chevD", "s")}<span>${open ? "Show less" : "Show more"}</span><span class="grow"></span><span class="num">${old.length} earlier</span></button>
+         <div class="mp-older ${open ? "open" : ""}"><div>${old.map((m) => mrow(m)).join("")}</div></div>`;
+  }
+  $("#mp-head").textContent = head; $("#mp-list").innerHTML = body;
+  const n = Math.min(9, S.favs.length); $("#mp-hint").textContent = n > 1 ? `⌘1 to ⌘${n} pick a favorite` : n ? "⌘1 picks the favorite" : "";
+  rLevels(); rPerm();
+}
+function rLevels() {
+  const m = model();
+  $("#mp-right").innerHTML = `<div class="mp-rh"><span>Thinking level</span><b title="${m.name}">${m.short}</b></div>`
+    + (m.eff.length ? m.eff.map((l) => `<button class="lv ${l === S.effort ? "on" : ""}" data-act="effort" data-v="${l}" role="menuitemradio" aria-checked="${l === S.effort}">${l}${ic("check")}</button>`).join("") + `<p class="lv-d">${EFFORT[S.effort]}</p>` : `<p class="lv-d">This model has no thinking levels.</p>`)
+    + `<div class="mp-facts num">${m.ctx} context</div>`;
+}
+function rPerm() {
+  const p = PERMS[S.perm];
+  $("#perm-slot").innerHTML = `<button class="perm ${p.elevated ? "elevated" : ""}" data-act="perm" aria-haspopup="menu">${ic(p.elevated ? "shieldF" : "shield", "s")}${p.name}${ic("chevD", "s")}</button>`;
+}
+function setModel(id) {
+  S.model = id; const m = model();
+  if (m.eff.length && !m.eff.includes(S.effort)) S.effort = m.eff[m.eff.length - 1];
+  rPicker(); rComposer();
+}
+
+// ---------- Settings ----------
+const sw = (k) => `<button class="sw" role="switch" aria-checked="${!!P[k]}" data-act="sw" data-k="${k}" aria-label="Toggle"></button>`;
+const seg = (k, opts) => `<div class="seg">${opts.map(([v, l]) => `<button data-act="seg" data-k="${k}" data-v="${v}" aria-pressed="${P[k] === v}">${l}</button>`).join("")}</div>`;
+const sel = (k) => `<button class="sel" data-act="sel" data-k="${k}" aria-haspopup="menu"><span>${P[k]}</span>${ic("sort", "s")}</button>`;
+const row = (t, s, c, x = "") => `<div class="srow" ${x}><div><div class="tt">${t}</div>${s ? `<div class="ss">${s}</div>` : ""}</div>${c}</div>`;
+const SELS = {
+  codeFont: ["Commit Mono", "System mono", "Courier"], textSize: ["Small", "Default", "Large"], sound: ["Soft chime", "Knock", "None"], voice: ["On this device", "Cloud"],
+  base: ["Auto — current branch", "The default branch of the remote", "Ask for each thread"],
+};
+const FONTS = { "Commit Mono": 'var(--mono)', "System mono": 'ui-monospace, "SF Mono", Menlo, Consolas, monospace', Courier: '"Courier New", Courier, monospace' };
+const PV = [[" ", 12, 12, "def window(scope, from) do"], ["-", 13, "", "  rows(scope)"], ["+", "", 13, "  scope"], ["+", "", 14, "  |> rows_since(from)"], [" ", 14, 15, "  |> Enum.reduce(%Totals{}, &add/2)"], [" ", 15, 16, "end"]];
+const pv = (th, label) => `<button class="pv-wrap" data-act="pv" data-v="${th}" aria-pressed="${resolved() === th}" aria-label="${label} theme"><span class="pv t-${th}"><span class="pv-h">ledger.ex<span class="ds num"><span class="add">+2</span><span class="del">−1</span></span></span>${PV.map(dl).join("")}<span class="pv-f">${label}${ic("check", "s")}</span></span></button>`;
+const SCHED = [["Nightly dependency check", "Each day at 02:00 · helyx-v3 · next run in 8 h", "s1"], ["Weekly pipeline digest", "Mondays at 09:00 · personal-crm · next run on Monday", "s2"], ["Release notes draft", "Fridays at 16:00 · helyx-v3 · paused", "s3"]];
+const PLUGS = [
+  ["c", "postgres", "MCP server · 12 tools · local socket", "c1"], ["c", "issue-tracker", "MCP server · 9 tools · signed in", "c2"], ["c", "web-fetch", "Bundled connector · 2 tools", "c3"], ["c", "browser", "MCP server · 18 tools · not started", "c4"],
+  ["s", "first-draft", "Skill · spec first, then two reviews", "k1"], ["s", "tdd", "Skill · red, green, refactor", "k2"], ["s", "code-review", "Skill · standards and spec, side by side", "k3"], ["s", "release-notes", "Skill · drafts notes from merged work", "k4"],
+];
+const plugRows = () => PLUGS.filter((p) => P.plug === "all" || P.plug === p[0]).map((p) => row(`${ic(p[0] === "c" ? "plug" : "book")}<span class="mono">${p[1]}</span>`, p[2], sw(p[3]))).join("");
+function qr() {
+  const n = 25; let s = 41, d = "";
+  const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  const eye = (x, y) => `M${x} ${y}h7v7h-7zM${x + 1} ${y + 1}v5h5v-5zM${x + 2} ${y + 2}h3v3h-3z`;
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    if ((x < 8 && y < 8) || (x > n - 9 && y < 8) || (x < 8 && y > n - 9)) continue;
+    if (rnd() > 0.52) d += `M${x} ${y}h1v1h-1z`;
+  }
+  return `<svg viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges" role="img" aria-label="Pairing code"><path fill="#191817" fill-rule="evenodd" d="${eye(0, 0)}${eye(n - 7, 0)}${eye(0, n - 7)}${d}"/></svg>`;
+}
+const PAGES = [
+  { g: "Workspace", id: "usage", name: "Usage", icon: "chart", kw: "tokens cost week session ledger budget meter", html: () => {
+    const days = [["Mon", 3.1], ["Tue", 5.8], ["Wed", 2.4], ["Thu", 6.9], ["Fri", 4.36], ["Sat", 0.84], ["Sun", 0]];
+    return `<h2>Usage</h2><p class="lede">What your threads used on this server.</p>
+    <div class="meters">
+      <div class="meter"><div class="m-l">This session</div><div class="m-v num">$0.84</div><div class="m-s num">184k tokens · 62% from cache</div><div class="bar"><i style="width:38%"></i></div><div class="m-f num"><span>Context 38% of 400k</span><span>Usage meter in Settings</span></div></div>
+      <div class="meter"><div class="m-l">This week</div><div class="m-v num">$23.40 <small>of $60.00</small></div><div class="m-s num">5.2M tokens · 41 threads</div><div class="bar"><i style="width:39%"></i></div><div class="m-f num"><span>39% of the weekly budget</span><span>Resets Monday 00:00</span></div></div>
+    </div>
+    <div class="s-sub">By day</div>
+    <div class="days">${days.map(([d, v]) => `<div class="day ${d === "Sat" ? "today" : ""}" title="${d}: $${v.toFixed(2)}"><i style="height:${Math.round((v / 6.9) * 64)}px"></i><span class="num">${d}</span></div>`).join("")}</div>
+    <div class="s-sub">By model, this week</div>
+    <table class="tbl num"><tbody>
+      <tr><td><span>${pl("anthropic")}Claude Fable 5.2</span></td><td>2.9M tokens</td><td>$14.20</td></tr>
+      <tr><td><span>${pl("openai")}GPT-6.3-Astra</span></td><td>1.4M tokens</td><td>$6.10</td></tr>
+      <tr><td><span>${pl("google")}Gemini 4 Neon</span></td><td>0.2M tokens</td><td>$2.48</td></tr>
+      <tr><td><span>${pl("opencode")}DeepSeek V4.1 Flash</span></td><td>0.7M tokens</td><td>$0.62</td></tr>
+    </tbody></table>
+    ${row("Weekly budget", "The meter shows the cost of the week against this value.", '<input class="field num" value="$60.00" aria-label="Weekly budget" style="width:90px">')}
+    ${row("Warn at 80%", "Helyx tells you one time when the week passes 80% of the budget.", sw("warn"))}
+    <p class="s-note"><code>Helyx.Ledger</code> folds these values from the session store of the server. It writes nothing, and nothing leaves the server.</p>`; } },
+  { g: "Workspace", id: "scheduled", name: "Scheduled", icon: "clock", kw: "recurring task cron schedule", html: () => `<h2>Scheduled</h2><p class="lede">Tasks that start a thread at a set time.</p>
+    ${S.data === "active" ? SCHED.map((s) => row(s[0], s[1], sw(s[2]))).join("") : row("No scheduled task yet", "A scheduled task starts a thread at a set time, with a prompt that you write one time.", "")}
+    <div class="srow"><div></div><button class="btn quiet" data-act="soon" data-m="A new scheduled task: a prompt, a project, and a time.">${ic("plus")}New scheduled task</button></div>` },
+  { g: "Workspace", id: "plugins", name: "Plugins & Skills", icon: "blocks", kw: "connectors mcp servers skills tools", html: () => `<h2>Plugins &amp; Skills</h2><p class="lede">Connectors give tools to the agent. Skills give it a method.</p>
+    ${seg("plug", [["all", "All"], ["c", "Connectors"], ["s", "Skills"]])}<div id="plug-rows" style="margin-top:12px">${plugRows()}</div>
+    <div class="srow"><div></div><button class="btn quiet" data-act="soon" data-m="Add an MCP server by its command or its URL.">${ic("plus")}Add a connector</button></div>` },
+  { g: "App", id: "appearance", name: "Appearance", icon: "contrast", kw: "theme light dark system code font size diff preview text motion", html: () => `<h2>Appearance</h2><p class="lede">How Helyx looks on this device.</p>
+    ${row("Theme", "System follows the appearance of this device.", seg("themePref", [["light", "Light"], ["dark", "Dark"], ["system", "System"]]))}
+    <div class="pv-pair" id="pv-pair">${pv("light", "Light")}${pv("dark", "Dark")}</div>
+    ${row("Code font", "The font of code, diffs, and paths.", sel("codeFont"))}
+    ${row("Code font size", "The preview above shows the size.", `<div class="stepper"><button class="ib" data-act="size" data-d="-1" aria-label="Smaller">${ic("minus", "s")}</button><span class="num" id="size-v">${P.codeSize} px</span><button class="ib" data-act="size" data-d="1" aria-label="Larger">${ic("plus", "s")}</button></div>`)}
+    ${row("Text size", "The size of the transcript and the composer.", sel("textSize"))}
+    ${row("Motion", "A change of state moves for 120 to 180 ms. Off removes the movement.", sw("motion"))}` },
+  { g: "App", id: "notifications", name: "Notifications", icon: "bell", kw: "approvals questions task complete sound", html: () => `<h2>Notifications</h2><p class="lede">When Helyx tells you that the move is yours.</p>
+    ${row("Approvals", "A thread waits for you to approve a command or an edit.", sw("nApprovals"))}
+    ${row("Questions", "The agent asks a question and waits for the answer.", sw("nQuestions"))}
+    ${row("Task complete", "A turn ends while the window is not in front.", sw("nDone"))}
+    ${row("Sound", "The sound of a notification.", sel("sound"))}` },
+  { g: "App", id: "desktop", name: "Desktop app", icon: "monitor", kw: "startup login menu bar keep awake voice dictation shortcut", html: () => `<h2>Desktop app</h2><p class="lede">How the app behaves on this Mac.</p>
+    ${row("Open at login", "Helyx starts with the Mac and connects to the last server.", sw("login"))}
+    ${row("Menu bar", "Shows the threads that need you in the menu bar.", sw("menubar"))}
+    ${row("Keep awake", "The Mac does not sleep while a turn runs on Local.", sw("awake"))}
+    ${row("Dictation", "Starts and stops dictation in the composer.", '<span class="state"><span class="keycap">⌘</span><span class="keycap">⇧</span><span class="keycap">D</span></span>')}
+    ${row("Hold to talk", "Hold the key, speak, and release to put the text in.", '<span class="keycap">fn</span>')}
+    ${row("Voice engine", "On this device keeps the audio on the Mac.", sel("voice"))}` },
+  { g: "Products", id: "code", name: "Code", icon: "code", own: 1, kw: "branch prefix worktree policy base branch transcript view memory personal instructions", html: () => `<h2>Code</h2><p class="lede">The defaults of Helyx Code. The product contributes this page.</p>
+    ${row("Branch prefix", "A new worktree gets a branch with this prefix.", '<input class="field" value="helyx/" aria-label="Branch prefix">')}
+    ${row("Worktree policy", "Where a new thread works.", seg("worktree", [["worktree", "New worktree"], ["main", "Main checkout"]]))}
+    ${row("Base branch", "Auto starts from the branch that the folder has now.", sel("base"))}
+    ${row("Default transcript view", "How much of the work a thread shows.", seg("view", [["normal", "Normal"], ["focus", "Focus"], ["thinking", "Thinking"], ["verbose", "Verbose"]]))}
+    ${row("Auto memory", "The agent keeps notes on each project and reads them in new threads.", sw("memory"))}
+    <div class="srow top"><div class="wide"><div class="tt">Personal instructions</div><div class="ss">Each thread on each project gets this text.</div><textarea class="field" aria-label="Personal instructions" spellcheck="false">Use short sentences. Run the tests before you say that work is done.</textarea></div></div>` },
+  { g: "Connections", id: "providers", name: "Providers", icon: "plug", kw: "cli harness api key anthropic openai opencode google openrouter endpoint", html: () => `<h2>Providers</h2><p class="lede">The harnesses and the keys that give models to this server.</p>
+    ${row(`${pl("anthropic")}Anthropic`, "CLI harness · Subscription · 4 current models", '<span class="state"><span class="live"></span>Signed in</span>')}
+    ${row(`${pl("openai")}OpenAI`, "CLI harness · Subscription · 4 current models", '<span class="state"><span class="live"></span>Signed in</span>')}
+    ${row(`${pl("opencode")}OpenCode`, "CLI harness · Pay per token · 4 current models", '<span class="state"><span class="live"></span>Signed in</span>')}
+    ${row(`${pl("google")}Google`, "API key · Pay per token · 3 current models", '<span class="state mono">AIza…k4Qd</span>')}
+    ${row(`${pl("openrouter")}OpenRouter`, "API key · Not set up on this server.", '<button class="btn quiet sm" data-act="soon" data-m="A field for the key opens here. The key stays on the server.">Add a key</button>')}
+    ${row(`${ic("plug")}Compatible endpoint`, "A local server or a custom URL that speaks the OpenAI API.", '<button class="btn quiet sm" data-act="soon" data-m="A form for the URL and the key opens here.">Add an endpoint</button>')}` },
+  { g: "Connections", id: "servers", name: "Servers & Devices", icon: "server", kw: "local vps terminator-silver pair qr mobile phone remote", html: () => `<h2>Servers &amp; Devices</h2><p class="lede">One server owns your threads. Each device is a thin client of it.</p>
+    <div id="srv-rows">${srvRows()}</div>
+    <div class="srow"><div></div><button class="btn quiet" data-act="soon" data-m="Enter the address and the pairing code of the server.">${ic("plus")}Pair server</button></div>
+    <div class="s-sub">Devices</div>
+    <div class="pair"><div class="qr">${qr()}</div><div><h4>Pair a phone</h4><p>Open Helyx on the phone and scan the code. The phone connects to <b id="pair-host">${HOSTS[S.host].name}</b> and shows the same threads.</p><div class="code num">HX-7K2M-94QD<span>Good for 4:32</span></div></div></div>
+    <div class="srv-row" style="border-top:0"><span class="av">${ic("phone")}</span><div><div class="tt" style="font-weight:500">Phone · iOS</div><div class="ss" style="font-size:12.5px;color:var(--ink-2)">Paired on 9 December · last seen 2 h ago</div></div><button class="btn ghost sm" data-act="soon" data-m="The device loses its access at once.">Remove</button></div>` },
+];
+const srvRows = () => ["local", "vps"].map((k) => { const h = HOSTS[k], on = S.host === k;
+  return `<div class="srv-row"><span class="av">${ic(k === "vps" ? "server" : "laptop")}</span><div><div style="font-size:13.5px;font-weight:500;display:flex;align-items:center;gap:8px">${h.name}${on ? '<span class="live"></span>' : ""}</div><div class="mono" style="font-size:11.5px;color:var(--ink-2)">${h.sub} · ${h.addr}</div></div>${on ? `<span class="state">${ic("check", "s")}Connected</span>` : `<button class="btn quiet sm" data-act="use-host" data-v="${k}">Connect</button>`}</div>`; }).join("");
+const resolved = () => P.themePref === "system" ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : P.themePref;
+function applyTheme() {
+  const th = resolved();
+  document.documentElement.dataset.theme = th;
+  $$("#theme-seg button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === th));
+  $$("#pv-pair .pv-wrap").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === th));
+  $$('[data-k="themePref"]').forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === P.themePref));
+}
+function applyCode() { const s = $("#sm-page").style; s.setProperty("--pv-font", FONTS[P.codeFont]); s.setProperty("--pv-size", P.codeSize - 0.5 + "px"); }
+function rSettingsNav() {
+  const q = S.sq.trim().toLowerCase();
+  const hit = PAGES.filter((p) => !q || `${p.name} ${p.g} ${p.kw}`.toLowerCase().includes(q));
+  let h = "", g = "";
+  hit.forEach((p) => { if (p.g !== g) { g = p.g; h += `<div class="sm-g">${g}</div>`; }
+    h += `<button class="sm-item" data-act="page" data-page="${p.id}" aria-current="${S.settings === p.id}" ${p.own ? 'data-own="product"' : ""}>${ic(p.icon)}${p.name.replace("&", "&amp;")}</button>`; });
+  $("#sm-groups").innerHTML = h || `<p class="sm-none">No setting matches “${esc(S.sq.trim())}”.</p>`;
+  return hit;
+}
+function rSettings() {
+  rSettingsNav();
+  const p = PAGES.find((x) => x.id === S.settings); if (!p) return;
+  const page = $("#sm-page"); page.innerHTML = p.html(); page.scrollTop = 0;
+  if (p.own) page.setAttribute("data-own", "product"); else page.removeAttribute("data-own");
+  applyCode();
+}
+function openSettings(id) { closeMenu(); closePicker(); S.settings = id || S.settings || "appearance"; S.sq = ""; $("#sm-q").value = ""; rSettings(); $("#scrim").classList.add("open"); rBar(); }
+function closeSettings() { if (!S.settings) return; S.lastPage = S.settings; S.settings = null; $("#scrim").classList.remove("open"); rBar(); }
+
+// ---------- Comp bar, navigation ----------
+function rBar() {
+  const cur = S.settings ? "settings" : S.picker ? "picker" : S.data;
+  $$("#presets button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === cur));
+}
+function go(view, push = true) {
+  closeMenu(); closePicker();
+  S.view = view;
+  if (push) { S.hist = S.hist.slice(0, S.hi + 1); if (S.hist[S.hi] !== view) { S.hist.push(view); S.hi++; } }
+  const t = thread();
+  if (t) { t.unread = false; S.model = t.model; S.effort = t.effort; }
+  else if (!S.project && S.projects.length && S.data === "active") S.project = S.projects[0];
+  render();
+  if (t) $("#t-scroll").scrollTop = 1e6; else ta.focus({ preventScroll: true });
+}
+function preset(v) {
+  closeMenu();
+  if (v === "empty" || v === "active") {
+    closeSettings(); closePicker();
+    S.data = v; S.threads = v === "active" ? demoThreads() : []; S.projects = v === "active" ? ["helyx-v3", "personal-crm"] : [];
+    S.project = v === "active" ? "helyx-v3" : null; S.host = "vps"; S.from = "current"; S.work = P.worktree = "worktree"; S.mode = "build"; S.perm = "accept"; S.rail = true; S.collapsed = {}; S.activity = false; S.model = "fable"; S.effort = "High"; ta.value = "";
+    S.hist = []; S.hi = -1; go(v === "active" ? "th1" : "hero");
+  } else if (v === "picker") { closeSettings(); requestAnimationFrame(() => openPicker("anthropic")); }
+  else openSettings("appearance");
+}
+function render() { rTitle(); rSidebar(); rStage(); if (S.picker) rPicker(); rBar(); }
+let toastT;
+function toast(m) { const el = $("#toast"); el.textContent = m; el.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove("on"), 2600); }
+
+function send() {
+  const text = ta.value.trim(); if (!text) return;
+  let t = thread();
+  if (!t) {
+    const slug = text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").split("-").slice(0, 3).join("-") || "thread";
+    t = { id: "n" + Date.now(), title: text.length > 44 ? text.slice(0, 44).trimEnd() + "…" : text, project: S.project, host: S.host, model: S.model, effort: S.effort, status: "running", add: 0, del: 0, time: "now", t0: Date.now(),
+      branch: S.project ? (S.work === "worktree" ? "helyx/" + slug : S.from === "current" ? "" : S.from) : "", work: S.work === "worktree" && S.project ? "New worktree" : "Main checkout", ctx: 1, cost: "$0.00", files: [], turns: [] };
+    S.threads.unshift(t);
+  } else { t.status = "running"; t.t0 = Date.now(); t.ask = null; t.turns.forEach((x) => { if (x.live) { x.answer = esc(x.live.text) + "."; delete x.live; } }); }
+  t.turns.push({ prompt: text, live: { tools: 1, text: S.mode === "plan" ? "I am reading the project to write a plan" : "I am reading the project" } });
+  ta.value = ""; go(t.id);
+}
+function stop() { const t = thread(); if (!t) return; t.status = "idle"; t.time = "now"; t.turns.forEach((x) => { if (x.live) { x.answer = esc(x.live.text) + "."; x.stopped = 1; delete x.live; } }); render(); }
+
+// ---------- Actions ----------
+const A = {
+  preset: (el) => preset(el.dataset.v),
+  theme: (el) => { P.themePref = el.dataset.v; applyTheme(); },
+  slots: (el) => { const on = win.classList.toggle("slots"); el.setAttribute("aria-pressed", on); if (on) toast("Dashed outline: a part that the Helyx Code product contributes. The rest is the neutral shell."); },
+  new: () => go("hero"), open: (el) => go(el.dataset.id),
+  back: () => { if (S.hi > 0) go(S.hist[--S.hi], false); }, fwd: () => { if (S.hi < S.hist.length - 1) go(S.hist[++S.hi], false); },
+  sb: (el) => { const off = win.classList.toggle("sb-off"); el.setAttribute("aria-pressed", !off); setTimeout(() => S.picker && placePicker(), 200); },
+  rail: () => { S.rail = !win.classList.contains("rail-on"); win.classList.toggle("rail-on", S.rail); rTitle(); },
+  search: () => toast("The palette opens here: threads, projects, and commands. It is not in this comp."),
+  soon: (el) => toast(el.dataset.m),
+  settings: (el) => openSettings(el.dataset.page), "close-settings": closeSettings,
+  page: (el) => { S.settings = el.dataset.page; rSettings(); },
+  group: (el) => { S.collapsed[el.dataset.g] = !S.collapsed[el.dataset.g]; rSidebar(); },
+  activity: () => { S.activity = !S.activity; rSidebar(); },
+  "add-project": (el) => projectMenu(el, "bottom"),
+  server: (el) => hostMenu(el, "top"), host: (el) => hostMenu(el, "top"), project: (el) => projectMenu(el),
+  branch: (el) => menu(el, [{ head: 1, label: "Start from" },
+    { icon: ic("branch"), label: "Current branch", sub: "Auto. Follows the checkout of the folder.", check: S.from === "current", run: () => { S.from = "current"; rComposer(); } },
+    ...["release/0.9", "fix/replay-ring"].map((b) => ({ icon: ic("branch"), label: `<span class="mono">${b}</span>`, check: S.from === b, run: () => { S.from = b; rComposer(); } })),
+    {}, { head: 1, label: "Work in" },
+    { icon: ic("folderPlus"), label: "New worktree", sub: "A separate copy on its own branch. Your checkout stays clean.", check: S.work === "worktree", run: () => { S.work = P.worktree = "worktree"; rComposer(); } },
+    { icon: ic("folder"), label: "Main checkout", sub: "Edits go to the folder that is open.", check: S.work === "main", run: () => { S.work = P.worktree = "main"; rComposer(); } }], "top"),
+  mode: (el) => { S.mode = el.dataset.v; rComposer(); rRail(); },
+  attach: (el) => menu(el, [{ icon: ic("file"), label: "Attach a file", run: () => toast("The file dialog of the system opens here.") }, { icon: ic("image"), label: "Attach an image", run: () => toast("The file dialog of the system opens here.") }, { icon: ic("at"), label: "Cite a file or a hunk", sub: "Also with @ in the text", run: () => { ta.value += "@"; ta.focus(); rComposer(); } }], "top"),
+  mic: () => toast("Dictation starts. Speak, then press ⌘⇧D again."),
+  send, stop,
+  picker: () => (S.picker ? closePicker() : openPicker()),
+  tab: (el) => { S.tab = el.dataset.tab; S.q = ""; $("#mp-q").value = ""; rPicker(); },
+  model: (el) => setModel(el.dataset.id),
+  fav: (el) => { const id = el.dataset.id, i = S.favs.indexOf(id); if (i < 0) S.favs.push(id); else S.favs.splice(i, 1); rPicker(); },
+  more: (el) => { const on = (S.more[S.tab] = !S.more[S.tab]); el.setAttribute("aria-expanded", on); el.children[1].textContent = on ? "Show less" : "Show more"; el.nextElementSibling.classList.toggle("open", on); },
+  effort: (el) => { S.effort = el.dataset.v; rLevels(); rComposer(); },
+  perm: (el) => menu(el, [{ head: 1, label: "Access, from Helyx Code" }, ...["ask", "accept", "full"].map((k) => ({ icon: ic(PERMS[k].elevated ? "shieldF" : "shield"), label: PERMS[k].name, sub: PERMS[k].sub, elevated: PERMS[k].elevated, check: S.perm === k, run: () => { S.perm = k; rPerm(); rComposer(); } }))], "top", "end"),
+  "add-provider": () => openSettings("providers"),
+  mi: (el) => { const it = menuItems[+el.dataset.i]; closeMenu(); it.run(); },
+  sw: (el) => { const k = el.dataset.k; P[k] = !P[k]; el.setAttribute("aria-checked", P[k]); },
+  seg: (el) => { const k = el.dataset.k; P[k] = el.dataset.v; $$("button", el.parentNode).forEach((b) => b.setAttribute("aria-pressed", b === el));
+    if (k === "themePref") applyTheme(); if (k === "plug") $("#plug-rows").innerHTML = plugRows(); if (k === "worktree") { S.work = P[k]; rComposer(); } },
+  sel: (el) => { const k = el.dataset.k; menu(el, SELS[k].map((o) => ({ label: o, check: P[k] === o, run: () => { P[k] = o; const b = $(`.sel[data-k="${k}"]`); if (b) b.firstElementChild.textContent = o; applyCode(); } })), "bottom", "end"); },
+  size: (el) => { P.codeSize = Math.max(10, Math.min(16, P.codeSize + +el.dataset.d)); $("#size-v").textContent = P.codeSize + " px"; applyCode(); },
+  pv: (el) => { P.themePref = el.dataset.v; applyTheme(); },
+  "use-host": (el) => { S.host = el.dataset.v; rSidebar(); rComposer(); $("#srv-rows").innerHTML = srvRows(); $("#pair-host").textContent = HOSTS[S.host].name; },
+  work: (el) => { const t = thread(), turn = t.turns[+el.dataset.i]; turn.open = !turn.open; const sc = $("#t-scroll"), y = sc.scrollTop; $("#transcript").innerHTML = t.turns.map((x, i) => turnHtml(t, x, i)).join(""); sc.scrollTop = y; },
+  approve: () => { const t = thread(), cmd = t.ask.cmd; t.ask = null; t.status = "running"; t.t0 = Date.now(); t.turns[t.turns.length - 1].foot = ""; t.turns.push({ prompt: "Approved: " + cmd, live: { tools: 1, text: "The precommit runs now. I will report the result" } }); go(t.id, false); },
+  deny: () => { const t = thread(); t.ask = null; t.status = "idle"; render(); ta.focus(); },
+};
+
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  if (menuEl && !e.target.closest(".menu")) { const same = el && el === menuAnchor; closeMenu(); if (same) return; }
+  if (S.picker && !e.target.closest(".mp, .menu, #mchip, .elev, .comp-bar")) closePicker();
+  if (e.target.id === "scrim") return closeSettings();
+  if (!el || el.disabled) return;
+  if (el.closest(".comp-bar") && el.dataset.act !== "preset") closeMenu();
+  A[el.dataset.act](el);
+});
+document.addEventListener("keydown", (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (e.key === "Escape") { if (menuEl) closeMenu(); else if (S.picker) closePicker(); else if (S.settings) closeSettings(); return; }
+  if (S.picker && mod && /^[1-9]$/.test(e.key) && S.favs[+e.key - 1]) { e.preventDefault(); setModel(S.favs[+e.key - 1]); return; }
+  if (mod && e.key === ",") { e.preventDefault(); S.settings ? closeSettings() : openSettings(); return; }
+  if (mod && e.key.toLowerCase() === "n" && !e.shiftKey) { e.preventDefault(); go("hero"); return; }
+  if (e.key === "Enter" && e.target === ta && !e.shiftKey) { e.preventDefault(); send(); return; }
+  if (e.key === "Enter" && e.target.id === "mp-q") { const first = $("#mp-list .mr"); if (first) { setModel(first.dataset.id); closePicker(); } return; }
+  if (e.key === "Enter" && e.target.id === "sm-q") { const first = $("#sm-groups .sm-item"); if (first) { S.settings = first.dataset.page; rSettings(); } return; }
+  if ((e.key === "Enter" || e.key === " ") && e.target.classList && e.target.classList.contains("mr")) { e.preventDefault(); setModel(e.target.dataset.id); }
+});
+ta.addEventListener("input", rComposer);
+$("#mp-q").addEventListener("input", (e) => { S.q = e.target.value; rPicker(); });
+$("#sm-q").addEventListener("input", (e) => { S.sq = e.target.value; const hit = rSettingsNav(); if (S.sq.trim() && hit.length && !hit.some((p) => p.id === S.settings)) { S.settings = hit[0].id; rSettings(); } });
+window.addEventListener("resize", () => { closeMenu(); if (S.picker) placePicker(); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+setInterval(() => $$("[data-timer]").forEach((el) => { const t = S.threads.find((x) => x.id === el.dataset.timer); if (t) el.textContent = since(t); }), 1000);
+
+applyTheme();
+preset("empty");
+})();
+</script>
+</body>
+</html>
