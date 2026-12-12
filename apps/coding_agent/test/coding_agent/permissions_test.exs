@@ -90,6 +90,26 @@ defmodule CodingAgent.PermissionsTest do
     assert File.read!(path) == "approved"
   end
 
+  test "a supervised screenshot requires approval before contacting the device" do
+    core = __MODULE__.Core
+    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
+
+    call = %Helyx.Message.ToolCall{
+      id: "shot",
+      name: "device_screenshot",
+      arguments: %{"node_id" => "node", "device_id" => "phone"}
+    }
+
+    :ok = Helyx.Provider.Fake.script(core, "camera", [[call], ["done"]])
+    {:ok, session} = Session.start(core, model: "fake/camera", permission_mode: :supervised)
+    {:ok, _, _} = Session.subscribe(session, answers: true)
+    :ok = Session.prompt(session, "go")
+    [ask] = collect_until(:ask) |> of_type(:ask)
+    assert ask.request["kind"] == "approval"
+    :ok = Session.answer(session, ask.ask_id, %{"decision" => "deny"})
+    collect_until(:turn_end)
+  end
+
   @tag :tmp_dir
   test "request_secret goes straight to its secret prompt without a duplicate approval ask", %{
     tmp_dir: dir

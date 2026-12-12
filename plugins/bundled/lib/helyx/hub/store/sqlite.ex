@@ -288,6 +288,7 @@ defmodule Helyx.Hub.Store.SQLite do
 
   defdelegate record(db, session_id), to: Records
   defdelegate records(db, session_ids), to: Records
+  defdelegate search_scope(db, user, default_owner?), to: Records
   defdelegate count_records(db, owner), to: Records
   defdelegate put_record(db, record, max, deadline), to: Records
   defdelegate seen_record(db, record, deadline), to: Records

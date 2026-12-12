@@ -155,6 +155,28 @@ fn following(seq: u64) -> Client {
 }
 
 #[test]
+fn a_snapshot_reports_the_server_modes_and_replay_does_not_guess() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    client.subscribe("s1").unwrap();
+    let mut value = snapshot(1);
+    value["permission_mode"] = json!("full_access");
+    value["interaction_mode"] = json!("plan");
+    client
+        .receive(&res(&json!("0"), json!({"sub": "0", "snapshot": value})))
+        .unwrap();
+    let state = client.state("s1").unwrap();
+    assert_eq!(state.permission_mode.as_deref(), Some("full_access"));
+    assert_eq!(state.interaction_mode.as_deref(), Some("plan"));
+    client.closed(Some(4408));
+    welcomed(&mut client);
+    client
+        .receive(&res(&json!("0"), json!({"sub":"0", "replay":[]})))
+        .unwrap();
+    assert!(client.state("s1").unwrap().permission_mode.is_none());
+}
+
+#[test]
 fn an_event_that_passes_the_cadence_sends_an_ack() {
     let mut client = following(1_022);
     assert!(sent(&client.receive(&notice(1_023)).unwrap()).is_empty());

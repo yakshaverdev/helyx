@@ -32,7 +32,7 @@ defmodule Helyx.Hub.SavedTest do
         id: {:transport, name}
       )
 
-    %{hub: hub, port: WebSocket.port(transport)}
+    %{hub: hub, port: WebSocket.port(transport), core: core}
   end
 
   defp open(port, token \\ nil) do
@@ -162,6 +162,31 @@ defmodule Helyx.Hub.SavedTest do
     assert found.(owner, %{"query" => "hello"}) == MapSet.new([owners])
   end
 
+  test "search filters private sessions before the limit, even beyond ten pages", context do
+    [cwd, _] = context.folders
+    bob = user(context, "bob")
+    visible = session(bob, cwd)
+
+    # Sessions without Hub records belong to the default owner.
+    store = Helyx.Core.store(context.core)
+    now = System.os_time(:second) + 1_000
+
+    for n <- 1..920 do
+      id = Helyx.Session.Id.new()
+      {:ok, handle} = Helyx.Store.create_session(store, id, cwd, "fake/echo")
+      message = Helyx.Message.user("hello", %{kind: :user, id: nil})
+      {:ok, _} = Helyx.Store.append_message(handle, message, now: now + n)
+    end
+
+    for limit <- [1, 20, 21, 100] do
+      assert %{"result" => %{"items" => [%{"id" => ^visible}]}} =
+               req(bob, "sessions.search", %{"query" => "hello", "limit" => limit})
+    end
+
+    assert %{"error" => %{"code" => "bad_params"}} =
+             req(bob, "sessions.search", %{"query" => "hello", "scope" => "all"})
+  end
+
   # Access tests (hub.md): the pages of a user do not depend on the private
   # sessions of another user. The 257 rows of ann, newer than every session
   # of bob, are written to the store as the result of a start writes them.
@@ -202,6 +227,29 @@ defmodule Helyx.Hub.SavedTest do
     end
 
     assert all_pages.() == before
+  end
+
+  test "a fresh subscription distinguishes live full access from a supervised resume", context do
+    [cwd, _] = context.folders
+    socket = user(context, "alex")
+
+    %{"result" => %{"session" => id}} =
+      req(socket, "start", %{
+        "cwd" => cwd,
+        "model" => "fake/echo",
+        "permission_mode" => "full_access"
+      })
+
+    assert %{"result" => %{"snapshot" => %{"permission_mode" => "full_access"}, "sub" => sub}} =
+             req(socket, "subscribe", %{"session" => id})
+
+    assert %{"ok" => true} = req(socket, "unsubscribe", %{"sub" => sub})
+    assert %{"ok" => true} = req(socket, "prompt", %{"session" => id, "text" => "hello"})
+    assert %{"ok" => true} = req(socket, "stop", %{"session" => id})
+    assert %{"ok" => true} = req(socket, "resume", %{"id" => id})
+
+    assert %{"result" => %{"snapshot" => %{"permission_mode" => "supervised"}}} =
+             req(socket, "subscribe", %{"session" => id})
   end
 
   test "resume of a folder: the newest session of the folder that the user owns", context do

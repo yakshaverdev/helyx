@@ -532,6 +532,9 @@ impl From<&PairedPeer> for PeerView {
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
     pub id: String,
+    pub instance_id: Option<String>,
+    pub permission_mode: Option<String>,
+    pub interaction_mode: Option<String>,
     pub model: String,
     pub running: bool,
     /// Older messages exist on the server.
@@ -552,6 +555,9 @@ impl SessionView {
         use helyx_client_core::event::TurnOutcome;
         SessionView {
             id: id.to_owned(),
+            instance_id: state.instance_id.clone(),
+            permission_mode: state.permission_mode.clone(),
+            interaction_mode: state.interaction_mode.clone(),
             model: state.model.clone(),
             running: state.running,
             more: state.more,

@@ -63,6 +63,11 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
+  def handle({:search_scope, auth}, _deadline, %{store: mod, db: db} = state) do
+    with :ok <- credential(auth, state),
+         do: mod.search_scope(db, auth.user, auth.user == state.default_owner_id)
+  end
+
   def handle({:readable, auth, session_ids}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- credential(auth, state),
          {:ok, rows} <- mod.records(db, session_ids) do

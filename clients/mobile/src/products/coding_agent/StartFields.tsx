@@ -1,13 +1,13 @@
 // The fields that Helyx Code adds to the New thread sheet: the `New worktree`
 // switch with its branch and base, and the permission mode. The mode defaults
-// to the preference (Supervised at first), never silently to Full access.
+// to the preference (Auto-accept edits at first), never silently to Full access.
 
 import { Switch, View } from "react-native";
 import type { ShellContext, StartContribution } from "../../shell/contributions";
 import { Field, SectionLabel, Segmented, T } from "../../shell/ui";
 import { useTheme } from "../../theme/ThemeProvider";
 import type { PermissionMode, StartRequest } from "../../lib/types";
-import { getPrefs, MODES } from "./prefs";
+import { getPrefs, MODES, resolveMode } from "./prefs";
 
 type Values = { [key: string]: string };
 
@@ -24,7 +24,7 @@ function slug(text: string): string {
 function Fields({ values, onChange }: { ctx: ShellContext; cwd: string; values: Values; onChange: (v: Values) => void }) {
   const { c } = useTheme();
   const on = values.worktree === "on";
-  const mode = MODES.find((m) => m.id === values.permission) ?? MODES[0];
+  const mode = resolveMode(values.permission);
   return (
     <View>
       <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingTop: 12, minHeight: 44 }}>
@@ -62,6 +62,6 @@ export const startContribution: StartContribution = {
   apply: (values, request): StartRequest => ({
     ...request,
     worktree: values.worktree === "on" ? { branch: values.branch?.trim() || slug(request.prompt), base: values.base?.trim() || null, startFromOrigin: false } : null,
-    permission: (MODES.find((m) => m.id === values.permission)?.id ?? "autoAcceptEdits") as PermissionMode,
+    permission: resolveMode(values.permission).id,
   }),
 };

@@ -28,6 +28,17 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end
   end
 
+  # The default owner can also read sessions that have no Hub record.
+  def search_scope(db, user, default_owner?) do
+    {condition, args} = access(user, false)
+    where = if default_owner?, do: "NOT " <> condition, else: condition
+    kind = if default_owner?, do: :except, else: :only
+
+    with {:ok, rows} <- all(db, "SELECT session_id FROM records WHERE " <> where, args) do
+      {:ok, {kind, Enum.map(rows, &hd/1)}}
+    end
+  end
+
   def count_records(db, owner) do
     with {:ok, [n]} <- one(db, "SELECT count(*) FROM records WHERE owner = ?1", [owner]),
          do: {:ok, n}

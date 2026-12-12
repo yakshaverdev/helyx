@@ -129,6 +129,9 @@ export interface RawAppSnapshot {
   replies: RawReplyEntry[];
   session: {
     id: string;
+    instanceId?: string | null;
+    permissionMode?: string | null;
+    interactionMode?: string | null;
     model: string;
     running: boolean;
     asks: { askId: string; callId: string; tool: string; request: UiBlock }[];
@@ -317,7 +320,9 @@ export function createClientMemory(folders: string[] = []): ClientMemory {
   return { modes: new Map(), efforts: new Map(), folders, turns: new Map(), durations: new Map() };
 }
 
-const DEFAULT_MODES: Record<string, string> = { permission: "auto_accept_edits", interaction: "default" };
+// An attached thread may belong to a different client. Only a new start
+// can use the product default. Older servers and replays omit the modes.
+const NEW_THREAD_PERMISSION = "auto_accept_edits";
 
 function folderName(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
@@ -460,7 +465,11 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
       },
       model: raw.session.model,
       effort: memory.efforts.get(id) ?? null,
-      modes: memory.modes.get(id) ?? DEFAULT_MODES,
+      modes: {
+        permission: raw.session.permissionMode ?? "Unknown",
+        interaction: raw.session.interactionMode ?? "Unknown",
+        ...memory.modes.get(id),
+      },
       usage,
       durations: memory.durations.get(id) ?? {},
     };
@@ -511,7 +520,17 @@ export function createTauriBridge(): Bridge {
 
   async function refresh(): Promise<RawAppSnapshot> {
     const raw = await invoke<RawAppSnapshot>("get_snapshot");
-    if (latestRaw && JSON.stringify(latestRaw.activeServer) !== JSON.stringify(raw.activeServer)) replies.clear();
+    const switched = latestRaw && JSON.stringify(latestRaw.activeServer) !== JSON.stringify(raw.activeServer);
+    if (switched) replies.clear();
+    // A confirmed set_mode is local to the current subscription. Never
+    // carry it over a reconnect, server switch or session restart.
+    if (switched || latestRaw?.connection !== raw.connection ||
+        latestRaw?.session?.id !== raw.session?.id ||
+        latestRaw?.session?.instanceId !== raw.session?.instanceId ||
+        latestRaw?.session?.permissionMode !== raw.session?.permissionMode ||
+        latestRaw?.session?.interactionMode !== raw.session?.interactionMode) {
+      memory.modes.clear();
+    }
     // A snapshot can arrive before invoke returns its send id.
     for (const reply of raw.replies) {
       replies.set(reply.send, reply);
@@ -611,7 +630,7 @@ export function createTauriBridge(): Bridge {
         model: r.model || null,
         worktree: Boolean(r.worktree),
         base: r.worktree?.base ?? null,
-        permissionMode: r.modes?.permission ?? DEFAULT_MODES.permission,
+        permissionMode: r.modes?.permission ?? NEW_THREAD_PERMISSION,
         interactionMode: r.modes?.interaction ?? null,
         prompt: r.prompt || null,
         ...(r.effort ? { effort: r.effort } : {}),
@@ -620,7 +639,6 @@ export function createTauriBridge(): Bridge {
       const next = await waitFor((raw) =>
         raw.followed && raw.followed !== before ? raw.followed : undefined,
       );
-      memory.modes.set(next, { ...DEFAULT_MODES, ...r.modes });
       if (r.effort) memory.efforts.set(next, r.effort);
       return { session: next };
     },
@@ -676,14 +694,17 @@ export function createTauriBridge(): Bridge {
       emitLocal();
     },
     setMode: async (session, modes) => {
-      memory.modes.set(session, { ...(memory.modes.get(session) ?? DEFAULT_MODES), ...modes });
+      const before = latestRaw?.session;
       const send = await invoke<number>("set_mode", {
         sessionId: session,
         permissionMode: modes.permission ?? null,
         interactionMode: modes.interaction ?? null,
       });
       await waitOutcome(send);
-      emitLocal();
+      if (latestRaw?.session?.id === session && latestRaw.session.instanceId === before?.instanceId) {
+        memory.modes.set(session, { ...memory.modes.get(session), ...modes });
+        emitLocal();
+      }
     },
     organizeSession: async (session, action) => {
       const send = await invoke<number>("organize_session", {

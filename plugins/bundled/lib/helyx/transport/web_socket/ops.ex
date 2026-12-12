@@ -48,7 +48,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
              "cwd" => {:optional, :string},
              "limit" => {:optional, :int}
            },
-           result: true
+           run: true
          ],
          "session.aside" => [
            params: %{
@@ -441,7 +441,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     do: fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end
 
   defp call(core, "sessions.search", values) do
-    fn -> search_page(core, values, 0) end
+    fn -> search(core, values, :all) end
   end
 
   defp call(core, "session.aside", values) do
@@ -976,9 +976,18 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp files({:error, reason}), do: {:error, "failed", Helyx.Reason.text(reason)}
 
   @doc false
-  def search_page(core, values, offset) do
+  def scoped_search(core, params, scope) do
+    with {:ok, spec} <- params_spec("sessions.search"),
+         {:ok, values} <- typed(core, spec, params) do
+      run(fn -> search(core, values, scope) end)
+    else
+      :bad_params -> Outbound.error("bad_params")
+    end
+  end
+
+  defp search(core, values, scope) do
     store = if Helyx.Core.config(core, :sessions_dir), do: Helyx.Core.store(core)
-    opts = values |> Map.take(~w(cwd limit)) |> keyword() |> Keyword.put(:offset, offset)
+    opts = values |> Map.take(~w(cwd limit)) |> keyword() |> Keyword.put(:scope, scope)
     store |> Helyx.Store.search(values["query"], opts) |> searched()
   end
 

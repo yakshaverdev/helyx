@@ -440,7 +440,8 @@ defmodule Helyx.Store do
   Searches the text of the user and assistant messages of saved top-level
   sessions with SQLite FTS5. Each word of `query` must appear; the best match
   per session comes first. Options: `:cwd` (one folder), and `:limit` from 1
-  to #{@max_search_limit} (default #{@default_search_limit}). A `nil` store,
+  to #{@max_search_limit} (default #{@default_search_limit}). The optional
+  session filter `:scope` is `{:only, ids}` or `{:except, ids}`. A `nil` store,
   of a Core with no `:sessions_dir`, checks the arguments and finds nothing.
 
   Errors: `:invalid_query` (no word, or over #{@max_query_bytes} bytes),
@@ -450,16 +451,15 @@ defmodule Helyx.Store do
           {:ok, [search_hit()]}
           | {:error, :invalid_query | :invalid_cwd | :invalid_limit | term()}
   def search(store, query, opts \\ []) do
-    offset = Keyword.get(opts, :offset, 0)
+    scope = Keyword.get(opts, :scope, :all)
 
-    with true <- (is_integer(offset) and offset >= 0) or {:error, :invalid_limit},
-         {:ok, match} <- match_query(query),
+    with {:ok, match} <- match_query(query),
          {:ok, cwd} <- search_cwd(Keyword.get(opts, :cwd)),
          {:ok, limit} <- search_limit(Keyword.get(opts, :limit, @default_search_limit)) do
       cond do
         store == nil -> {:ok, []}
-        is_reference(store) -> do_search(store, match, cwd, limit, offset)
-        true -> GenServer.call(store, {:search, match, cwd, limit, offset}, :infinity)
+        is_reference(store) -> do_search(store, match, cwd, limit, scope)
+        true -> GenServer.call(store, {:search, match, cwd, limit, scope}, :infinity)
       end
     end
   end
@@ -604,8 +604,8 @@ defmodule Helyx.Store do
     {:reply, do_list_entries(state.db, opts), state}
   end
 
-  def handle_call({:search, match, cwd, limit, offset}, _from, state) do
-    {:reply, do_search(state.db, match, cwd, limit, offset), state}
+  def handle_call({:search, match, cwd, limit, scope}, _from, state) do
+    {:reply, do_search(state.db, match, cwd, limit, scope), state}
   end
 
   def handle_call({:execute, sql, []}, _from, state) do
@@ -968,14 +968,16 @@ defmodule Helyx.Store do
 
   defp search_limit(_limit), do: {:error, :invalid_limit}
 
-  defp do_search(db, match, cwd, limit, offset) do
+  defp do_search(db, match, cwd, limit, scope) do
     {cwd_sql, args} = if cwd, do: {"AND s.cwd = ?2", [match, cwd]}, else: {"", [match]}
+
+    {filter, args} = search_filter(scope, args)
 
     sql = """
     WITH matches AS MATERIALIZED (
       SELECT session_id, snippet(session_search, 0, '', '', '…', 16) AS snippet, rank
       FROM session_search
-      WHERE session_search MATCH ?1
+      WHERE session_search MATCH ?1 #{filter}
     ),
     hits AS (
       SELECT *, row_number() OVER (PARTITION BY session_id ORDER BY rank) AS n FROM matches
@@ -984,7 +986,7 @@ defmodule Helyx.Store do
     FROM hits h JOIN sessions s ON s.id = h.session_id
     WHERE h.n = 1 AND s.parent_session_id IS NULL #{cwd_sql}
     ORDER BY h.rank, s.updated_at DESC, s.id DESC
-    LIMIT #{limit} OFFSET #{offset}
+    LIMIT #{limit}
     """
 
     with {:ok, rows} <- query_all(db, sql, args) do
@@ -999,6 +1001,17 @@ defmodule Helyx.Store do
          }
        end)}
     end
+  end
+
+  # Bind the entire id set as one parameter, independent of SQLite's variable limit.
+  defp search_filter(:all, args), do: {"", args}
+  defp search_filter({:except, []}, args), do: {"", args}
+
+  defp search_filter({kind, ids}, args) when kind in [:only, :except] do
+    operator = if kind == :only, do: "IN", else: "NOT IN"
+
+    {"AND session_id #{operator} (SELECT value FROM json_each(?#{length(args) + 1}))",
+     args ++ [JSON.encode!(ids)]}
   end
 
   # -- Session loading and folding --

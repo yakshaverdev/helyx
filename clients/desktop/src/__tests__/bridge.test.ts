@@ -134,13 +134,13 @@ describe("mapSnapshot", () => {
     expect("legacy" in info["small-4"]).toBe(false);
   });
 
-  it("maps the followed session with its modes and its effort from the client memory", () => {
+  it("uses the server modes for a followed session and never guesses missing access", () => {
     const memory = createClientMemory();
     const plain = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
-    expect(plain).toMatchObject({ session: "s1", turn: null, effort: null, modes: { permission: "auto_accept_edits", interaction: "default" }, queue: { steers: 1, follow_ups: 2 }, usage: { context_tokens: 1000, context_window: 200_000 } });
-    memory.modes.set("s1", { permission: "full_access", interaction: "plan" });
+    expect(plain).toMatchObject({ session: "s1", turn: null, effort: null, modes: { permission: "Unknown", interaction: "Unknown" }, queue: { steers: 1, follow_ups: 2 }, usage: { context_tokens: 1000, context_window: 200_000 } });
+    const live = { ...session(false), permissionMode: "full_access", interactionMode: "plan" };
     memory.efforts.set("s1", "High");
-    const set = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
+    const set = mapSnapshot(snapshot({ followed: "s1", session: live }), memory).followed!;
     expect(set.modes).toEqual({ permission: "full_access", interaction: "plan" });
     expect(set.effort).toBe("High");
   });
@@ -209,6 +209,25 @@ describe("the Tauri bridge", () => {
     await bridge.setMode("s1", { interaction: "plan" });
     expect(last()).toEqual({ command: "set_mode", args: { sessionId: "s1", permissionMode: null, interactionMode: "plan" } });
     expect((await bridge.getSnapshot()).followed?.modes).toEqual({ permission: "full_access", interaction: "plan" });
+  });
+
+  it("drops a previous mode when the same session resumes in a new instance", async () => {
+    const bridge = createTauriBridge();
+    raw.session = { ...session(false), instanceId: "one", permissionMode: "supervised" };
+    await bridge.getSnapshot();
+    await bridge.setMode("s1", { permission: "full_access" });
+    expect((await bridge.getSnapshot()).followed?.modes.permission).toBe("full_access");
+    raw = { ...raw, session: { ...session(false), instanceId: "two", permissionMode: "supervised" } };
+    expect((await bridge.getSnapshot()).followed?.modes.permission).toBe("supervised");
+  });
+
+  it("keeps the server mode after a refused change", async () => {
+    const bridge = createTauriBridge();
+    raw.session = { ...session(false), instanceId: "one", permissionMode: "supervised" };
+    raw.outcomes.push({ send: 1, state: "failed", reason: "forbidden" });
+    await bridge.getSnapshot();
+    await expect(bridge.setMode("s1", { permission: "full_access" })).rejects.toThrow("forbidden");
+    expect((await bridge.getSnapshot()).followed?.modes.permission).toBe("supervised");
   });
 
   it("starts a session with a folder, a worktree, and modes", async () => {

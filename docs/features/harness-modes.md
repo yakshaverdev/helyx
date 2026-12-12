@@ -21,6 +21,7 @@ A session has two modes. Both go to each `init/3` as Core options, after the opt
 - `Helyx.Session.start/2` and `Helyx.Session.resume/2` take both options. Another value gives `{:error, :invalid_mode}`.
 - `Helyx.Session.set_mode/2` changes one or both. An absent key keeps its mode.
 - The session keeps the modes in memory only, as it keeps `:provider_opts`. A resume gives its own modes, and an attach keeps the modes of the running session.
+- A fresh subscription reports both modes in its snapshot. The desktop shows the server values and applies its own changes after the server confirms them. An event replay or an older server can omit the modes. The desktop then shows unknown access until it receives a fresh snapshot or confirms a selection.
 - A mode change does not reach a running provider process. When the session is idle, it closes a provider process whose modes are not the current modes (`Helyx.Session.Server.TurnLoop`, `close_switched/1`), as it does for a model switch. So a running turn keeps its modes, and the next turn starts the program again with the new modes. Both harnesses resume their stored session, so the history stays.
 
 ### Claude Code
