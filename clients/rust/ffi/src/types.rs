@@ -203,28 +203,49 @@ pub enum WireReply {
         files: Vec<GitFile>,
     },
     /// A `git.commit`: the sha of the new commit.
-    GitCommit { sha: String },
+    GitCommit {
+        sha: String,
+    },
     /// A `git.push`: the end of the git output.
-    GitPush { output: String },
+    GitPush {
+        output: String,
+    },
     /// A `session.aside`: the answer to the side question.
-    Aside { text: String },
+    Aside {
+        text: String,
+    },
     /// A `session.handoff`: the draft prompt and the session it came from.
     Handoff {
         prompt: String,
         source_session: String,
     },
     /// A `sessions.search`: the hits, best match first.
-    SessionsSearch { hits: Vec<SearchHit> },
+    SessionsSearch {
+        hits: Vec<SearchHit>,
+    },
     /// A `voice.transcribe`: the transcript.
-    Transcript { text: String },
+    Transcript {
+        text: String,
+    },
+    MobileManifest {
+        send: u64,
+        json: String,
+    },
     /// A `checkpoints.list`: the checkpoints of the session, newest first.
-    CheckpointsList { checkpoints: Vec<Checkpoint> },
+    CheckpointsList {
+        checkpoints: Vec<Checkpoint>,
+    },
     /// A `checkpoints.diff`: the unified diff; `truncated` when the server
     /// cut it.
-    CheckpointsDiff { diff: String, truncated: bool },
+    CheckpointsDiff {
+        diff: String,
+        truncated: bool,
+    },
     /// A `checkpoints.restore`: the turn whose checkpoint the work tree has
     /// now.
-    CheckpointsRestore { turn_id: String },
+    CheckpointsRestore {
+        turn_id: String,
+    },
 }
 
 /// A changed file of a `git.diff`.

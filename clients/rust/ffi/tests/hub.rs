@@ -239,8 +239,10 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
     let mut replies: Vec<WireReply> = vec![];
     let mut outcomes: HashMap<u64, SendOutcome> = HashMap::new();
     let mut keep = |snapshot: &Snapshot| replies.extend(snapshot.replies.iter().cloned());
+    // The batch uses 15 of the 16 request slots. Wait for the last
+    // welcome reply so neither startup request can displace the last push.
     until(&snapshots, &mut keep, |snapshot| {
-        !snapshot.records.is_empty()
+        !snapshot.records.is_empty() && !snapshot.providers.is_empty()
     });
 
     let c = &connection;
@@ -460,6 +462,8 @@ fn a_start_with_a_worktree_sends_its_branch_and_base() {
                 base: Some("main".into()),
                 start_from_origin: false,
             }),
+            PermissionMode::Supervised,
+            Some("high".into()),
         )
         .unwrap();
     until(&snapshots, &mut |_| {}, |snapshot| {
@@ -472,7 +476,7 @@ fn a_start_with_a_worktree_sends_its_branch_and_base() {
     assert_eq!(
         start,
         json(
-            r#"{"cwd":"/r","model":"anthropic/opus","worktree":{"branch":"fix-ci","base":"main"}}"#
+            r#"{"cwd":"/r","model":"anthropic/opus","permission_mode":"supervised","effort":"high","worktree":{"branch":"fix-ci","base":"main"}}"#
         )
     );
     drop(connection);
