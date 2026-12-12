@@ -84,6 +84,7 @@ export interface ModelInfo {
   contextWindow: number | null;
   effortLevels: string[];
   defaultEffort: string | null;
+  legacy?: boolean;
 }
 
 export interface Worktree {
