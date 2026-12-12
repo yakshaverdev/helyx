@@ -58,7 +58,7 @@
 
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--desk); color: var(--ink); font: 400 13px/1.4 var(--sans); font-feature-settings: "kern", "calt"; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+body { margin: 0; background: transparent; color: var(--ink); font: 400 13px/1.4 var(--sans); font-feature-settings: "kern", "calt"; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 button, input, textarea { font: inherit; color: inherit; }
 button { background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
 p { margin: 0; }
@@ -89,7 +89,7 @@ kbd { font: 500 11px/1 var(--sans); color: var(--ink-3); font-variant-numeric: t
 .move.you { color: var(--you-ink); } .move.agent { color: var(--agent); }
 
 /* The comp bar: outside the app window. */
-.comp { max-width: 1280px; margin: 0 auto; padding: 12px 16px 16px; overflow-x: auto; }
+.comp { width: 1248px; margin: 0 auto; padding: 12px 16px 16px; background: var(--desk); border-radius: 14px; }
 .comp-bar { height: 36px; margin-bottom: 10px; display: flex; align-items: center; gap: 14px; min-width: 900px; }
 .comp-name { display: flex; align-items: center; gap: 7px; font-weight: 600; white-space: nowrap; }
 .comp-name span { font-weight: 400; } .comp-name em { font-style: normal; font-weight: 400; color: var(--ink-3); margin-left: 3px; }
@@ -896,13 +896,15 @@ function rRail() {
 let menuEl = null, menuAnchor = null, menuItems = [];
 function closeMenu() { if (!menuEl) return; menuEl.remove(); if (menuAnchor && menuAnchor.isConnected) menuAnchor.setAttribute("aria-expanded", "false"); menuEl = menuAnchor = null; }
 function place(el, a, side, align, gap = 6) {
-  const W = win.getBoundingClientRect(), r = a.getBoundingClientRect(), w = el.offsetWidth, hh = el.offsetHeight;
-  let x = (align === "end" ? r.right - w : r.left) - W.left - 1;
-  let y = side === "top" ? r.top - W.top - hh - gap : r.bottom - W.top + gap;
-  if (side === "top" && y < 8) y = r.bottom - W.top + gap;
-  if (side !== "top" && y + hh > W.height - 8) y = r.top - W.top - hh - gap;
-  el.style.left = Math.max(8, Math.min(x, W.width - w - 10)) + "px";
-  el.style.top = Math.max(8, Math.min(y, W.height - hh - 10)) + "px";
+  const W = win.getBoundingClientRect(), r = a.getBoundingClientRect(), z = W.width / win.offsetWidth || 1;
+  const Ww = win.offsetWidth, Wh = win.offsetHeight, w = el.offsetWidth, hh = el.offsetHeight;
+  const rl = (r.left - W.left) / z, rr = (r.right - W.left) / z, rt = (r.top - W.top) / z, rb = (r.bottom - W.top) / z;
+  let x = (align === "end" ? rr - w : rl) - 1;
+  let y = side === "top" ? rt - hh - gap : rb + gap;
+  if (side === "top" && y < 8) y = rb + gap;
+  if (side !== "top" && y + hh > Wh - 8) y = rt - hh - gap;
+  el.style.left = Math.max(8, Math.min(x, Ww - w - 10)) + "px";
+  el.style.top = Math.max(8, Math.min(y, Wh - hh - 10)) + "px";
 }
 function menu(anchor, items, side = "bottom", align = "start") {
   closeMenu(); menuItems = items; menuAnchor = anchor;
@@ -932,10 +934,12 @@ function projectMenu(a, side = "top") {
 // ---------- Model popover ----------
 function placePicker() {
   const W = win.getBoundingClientRect(), c = $("#mchip").getBoundingClientRect(), box = composer.getBoundingClientRect();
-  const hh = Math.max(250, Math.min(348, c.top - W.top - 8 - 46));
+  const z = W.width / win.offsetWidth || 1, Ww = win.offsetWidth;
+  const ct = (c.top - W.top) / z, br = (box.right - W.left) / z;
+  const hh = Math.max(250, Math.min(348, ct - 8 - 46));
   mp.style.height = hh + "px";
-  mp.style.left = Math.max(8, Math.min(box.right - W.left - mp.offsetWidth - 1, W.width - mp.offsetWidth - 10)) + "px";
-  mp.style.top = Math.max(46, c.top - W.top - hh - 8) + "px";
+  mp.style.left = Math.max(8, Math.min(br - mp.offsetWidth - 1, Ww - mp.offsetWidth - 10)) + "px";
+  mp.style.top = Math.max(46, ct - hh - 8) + "px";
 }
 function openPicker(tab) { if (S.settings) closeSettings(); S.picker = true; S.tab = typeof tab === "string" ? tab : S.favs.includes(S.model) ? "fav" : model().p; rPicker(); placePicker(); mp.classList.add("open"); $("#mchip").setAttribute("aria-expanded", "true"); setTimeout(() => $("#mp-q").focus({ preventScroll: true }), 30); rBar(); }
 function closePicker() { if (!S.picker) return; S.picker = false; S.q = ""; $("#mp-q").value = ""; mp.classList.remove("open"); $("#mchip").setAttribute("aria-expanded", "false"); rBar(); }
@@ -1224,10 +1228,17 @@ document.addEventListener("keydown", (e) => {
 ta.addEventListener("input", rComposer);
 $("#mp-q").addEventListener("input", (e) => { S.q = e.target.value; rPicker(); });
 $("#sm-q").addEventListener("input", (e) => { S.sq = e.target.value; const hit = rSettingsNav(); if (S.sq.trim() && hit.length && !hit.some((p) => p.id === S.settings)) { S.settings = hit[0].id; rSettings(); } });
-window.addEventListener("resize", () => { closeMenu(); if (S.picker) placePicker(); });
+const fitComp = () => {
+  const c = $(".comp");
+  if (!c) return;
+  const w = document.documentElement.clientWidth || 1248;
+  c.style.zoom = w < 1248 ? String(w / 1248) : "";
+};
+window.addEventListener("resize", () => { fitComp(); closeMenu(); if (S.picker) placePicker(); });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
 setInterval(() => $$("[data-timer]").forEach((el) => { const t = S.threads.find((x) => x.id === el.dataset.timer); if (t) el.textContent = since(t); }), 1000);
 
+fitComp();
 applyTheme();
 preset("empty");
 })();
