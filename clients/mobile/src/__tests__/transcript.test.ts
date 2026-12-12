@@ -55,16 +55,16 @@ describe("foldTranscript", () => {
     expect(items[items.length - 1]).toMatchObject({ kind: "prose", text: "Hel", streaming: true });
   });
 
-  it("gives the newest checkpoint to the newest finished turn, and the turn time when known", () => {
+  it("matches the prompt and skips an unrelated checkpoint, and the turn time when known", () => {
     const first = say("user", "One");
     const rows = [first, say("assistant", "a"), say("user", "Two"), say("assistant", "b")];
     const checkpoints = [
-      { turnId: "t2", refName: "r2", sha: "9f2c41a7", createdAt: 2 },
-      { turnId: "t1", refName: "r1", sha: "4be01c2d", createdAt: 1 },
+      { turnId: "unknown", refName: "r2", sha: "9f2c41a7", createdAt: 2 },
+      { turnId: first.type === "message" ? first.message.id : "", refName: "r1", sha: "4be01c2d", createdAt: 1 },
     ];
     const durations = new Map([[first.type === "message" ? first.message.id : "", 42_000]]);
     const { turns, items } = foldTranscript({ session: session(rows), checkpoints, durations });
-    expect(turns.map((t) => t.checkpoint?.turnId)).toEqual(["t1", "t2"]);
+    expect(turns.map((t) => t.checkpoint?.turnId)).toEqual([checkpoints[1].turnId, undefined]);
     expect(footerLabel(turns[0], formatDuration)).toBe("Turn 1 · 42s");
     expect(footerLabel(turns[1], formatDuration)).toBe("Turn 2");
     expect(items.filter((i) => i.kind === "footer")).toHaveLength(2);

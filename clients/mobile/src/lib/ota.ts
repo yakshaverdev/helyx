@@ -23,11 +23,11 @@ export interface UpdatesRuntime {
   /** The runtime version that a bundle must match. */
   runtimeVersion(): string | null;
   /** Downloads the newest bundle of the configured server. */
-  fetchUpdate(): Promise<boolean>;
+  fetchUpdate(manifest: Manifest): Promise<boolean>;
   /** Starts the JS again on the newest downloaded bundle. */
   reload(): Promise<void>;
-  /** Drops downloaded bundles and starts the JS again on the embedded one. */
-  rollBack(): Promise<void>;
+  /** True when the next reload will use the embedded bundle. */
+  prepareRollback(): Promise<boolean>;
 }
 
 /** The manifest of the newest bundle that the server offers. */
@@ -37,6 +37,7 @@ export interface Manifest {
   notes: string | null;
   /** The SHA-256 of the bundle, in lower-case hex (Helyx.MobileBundle). */
   sha256?: string;
+  platform?: string;
   /** The Ed25519 signature of `version|runtimeVersion|platform|sha256`, base64url. */
   signature?: string;
   /** The Ed25519 public key of the server, base64url. */
@@ -75,7 +76,7 @@ export function parseManifest(value: unknown): Manifest | null {
     runtimeVersion: typeof v.runtimeVersion === "string" ? v.runtimeVersion : null,
     notes: typeof v.notes === "string" ? v.notes : null,
   };
-  for (const key of ["sha256", "signature", "publicKey", "url"] as const) {
+  for (const key of ["sha256", "signature", "publicKey", "url", "platform"] as const) {
     const field = v[key];
     if (typeof field === "string") manifest[key] = field;
   }
@@ -87,6 +88,15 @@ export function checkManifest(manifest: Manifest, current: string | null, runtim
   if (manifest.runtimeVersion && runtime && manifest.runtimeVersion !== runtime) return { state: "incompatible", manifest };
   if (current && compareVersions(manifest.version, current) <= 0) return { state: "current", version: current };
   return { state: "available", manifest };
+}
+
+/** Expo verifies the downloaded asset against this base64url SHA-256. */
+export function matchesAsset(value: unknown, signed: Manifest): boolean {
+  if (!signed.sha256 || !/^[a-f0-9]{64}$/.test(signed.sha256)) return false;
+  const asset = value as { runtimeVersion?: string; extra?: { helyxVersion?: string }; launchAsset?: { hash?: string } };
+  const bytes = signed.sha256.match(/../g)!.map((pair) => Number.parseInt(pair, 16));
+  const hash = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return asset?.runtimeVersion === signed.runtimeVersion && asset.extra?.helyxVersion === signed.version && asset.launchAsset?.hash === hash;
 }
 
 export interface OtaDeps {
@@ -117,12 +127,12 @@ export class OtaController {
   }
 
   /** Counts this launch before the product runs. Safe mode after two failed launches. */
-  async boot(): Promise<BootState> {
+  async boot(deferReport = false): Promise<BootState> {
     const failed = Number.parseInt((await this.deps.storage.get(LAUNCHES)) ?? "0", 10) || 0;
     await this.deps.storage.set(LAUNCHES, String(failed + 1));
     const safeMode = failed >= SAFE_AFTER;
     // The server rolls its active bundle back to the last known good one.
-    if (safeMode) void this.reportHealth("failed", `${failed} launches did not get healthy`);
+    if (safeMode && !deferReport) void this.reportHealth("failed", `${failed} launches did not get healthy`);
     return { safeMode, failedLaunches: failed };
   }
 
@@ -180,15 +190,26 @@ export class OtaController {
 
   /** Downloads the new bundle and starts on it. */
   async applyUpdate(): Promise<boolean> {
-    if (!(await this.deps.updates.fetchUpdate())) return false;
+    const check = await this.checkForUpdate();
+    if (check.state !== "available") return false;
+    const manifest = check.manifest;
+    if (!manifest.signature || !manifest.publicKey || !manifest.sha256 || !/^[a-f0-9]{64}$/.test(manifest.sha256)) return false;
+    if (!manifest.runtimeVersion || manifest.runtimeVersion !== this.deps.updates.runtimeVersion()) return false;
+    if (!(await this.deps.updates.fetchUpdate(manifest))) return false;
     await this.deps.updates.reload();
     return true;
   }
 
   /** The one tap of the safe mode banner: back to the embedded bundle, with a clean count. */
-  async rollBack(): Promise<void> {
-    await this.clearCount();
-    await this.deps.updates.rollBack();
+  async rollBack(): Promise<boolean> {
+    try {
+      if (!(await this.deps.updates.prepareRollback())) return false;
+      await this.clearCount();
+      await this.deps.updates.reload();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Leaves safe mode on the same bundle: the next launch counts from zero. */

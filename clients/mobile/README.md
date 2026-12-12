@@ -75,8 +75,9 @@ To pair, run `helyx pair --client phone` on the server. Then scan its code, past
 
 The JS bundle can come from the Helyx server that the phone pairs with (ADR 0015, section 8).
 
-- Set `HELYX_UPDATES_URL` at build time to the expo-updates manifest endpoint of the server. `runtimeVersion` follows the app version, so a bundle runs only on a native build of the same version.
-- Settings, Updates and safe mode, asks for `https://<server>/ota/manifest` (JSON `{ "version", "runtimeVersion", "notes" }`). When a newer bundle of the same runtime is there, `Update` downloads it and reloads.
+- Rebuild both native clients with the updated Rust bridge. Set `HELYX_UPDATES_URL` to `https://<paired-host>:<port>/ota/manifest` at build time. The device must trust the TLS certificate.
+- The app requests the signed manifest and reports launch health over the paired operator connection. Rust checks the Ed25519 signature. The app checks the version, platform, runtime and asset hash before reload. Expo checks the download against the SHA-256 hash.
+- The app requests notification permission after it connects. Push delivery needs an Expo project and platform credentials.
 - `src/lib/ota.ts` counts each launch before the product runs. A launch that stays up for 30 seconds clears the count. After two launches in a row that did not get healthy, the app starts in safe mode: the bare shell with no product, and a banner with `Roll back` (back to the embedded bundle, with a clean count) and `Repair chat` (a new thread with a repair prompt).
 
 ## Limits of this slice

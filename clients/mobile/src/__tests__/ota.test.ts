@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HEALTHY_MS, OtaController, checkManifest, compareVersions, healthUrlOf, manifestUrlOf, parseManifest, type KeyValue, type UpdatesRuntime } from "../lib/ota";
+import { HEALTHY_MS, OtaController, checkManifest, matchesAsset, compareVersions, healthUrlOf, manifestUrlOf, parseManifest, type KeyValue, type UpdatesRuntime } from "../lib/ota";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -14,7 +14,7 @@ function runtime(current: string | null = "1.0.0"): UpdatesRuntime & { calls: st
     runtimeVersion: () => "0.1.0",
     fetchUpdate: async () => (calls.push("fetch"), true),
     reload: async () => void calls.push("reload"),
-    rollBack: async () => void calls.push("rollBack"),
+    prepareRollback: async () => (calls.push("prepareRollback"), true),
   };
 }
 
@@ -59,7 +59,17 @@ describe("safe mode", () => {
     await ota.boot();
     await ota.rollBack();
     expect(storage.data.get("helyx.ota.failedLaunches")).toBe("0");
-    expect(updates.calls).toEqual(["rollBack"]);
+    expect(updates.calls).toEqual(["prepareRollback", "reload"]);
+  });
+
+  it("keeps safe mode when Expo cannot prepare the embedded bundle", async () => {
+    const { ota, storage, updates } = controller();
+    await ota.boot();
+    await ota.boot();
+    updates.prepareRollback = async () => false;
+    expect(await ota.rollBack()).toBe(false);
+    expect((await controller(storage).ota.boot()).safeMode).toBe(true);
+    expect(updates.calls).toEqual([]);
   });
 });
 
@@ -84,11 +94,22 @@ describe("the manifest", () => {
   });
 
   it("checks the server and applies the update", async () => {
-    const { ota, updates } = controller();
+    const signed = { version: "1.1.0", runtimeVersion: "0.1.0", signature: "sig", publicKey: "key", sha256: "00".repeat(32) };
+    const { ota, updates } = controller(memory(), runtime(), async () => signed);
     const check = await ota.checkForUpdate();
     expect(check.state).toBe("available");
     expect(await ota.applyUpdate()).toBe(true);
     expect(updates.calls).toEqual(["fetch", "reload"]);
+  });
+
+  it("refuses unsigned updates and checks the Expo asset against the signed digest", async () => {
+    const { ota, updates } = controller();
+    expect(await ota.applyUpdate()).toBe(false);
+    expect(updates.calls).toEqual([]);
+    const signed = { version: "1.1.0", runtimeVersion: "0.1.0", notes: null, sha256: "00".repeat(32) };
+    const asset = { runtimeVersion: "0.1.0", extra: { helyxVersion: "1.1.0" }, launchAsset: { hash: "A".repeat(43) } };
+    expect(matchesAsset(asset, signed)).toBe(true);
+    expect(matchesAsset(asset, { ...signed, sha256: "ff".repeat(32) })).toBe(false);
   });
 
   it("reports a failed fetch as an error", async () => {

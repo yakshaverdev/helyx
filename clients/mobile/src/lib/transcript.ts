@@ -105,16 +105,10 @@ interface Turn {
   items: TranscriptItem[];
 }
 
-/**
- * Gives each finished turn its checkpoint. A message carries no turn id, so
- * the newest checkpoint goes to the newest finished turn, and so on back.
- */
+/** Only the matching opening prompt can identify a checkpoint. */
 export function assignCheckpoints(turns: TurnSummary[], checkpoints: Checkpoint[]): void {
-  const finished = turns.filter((t) => !t.open);
-  const sorted = [...checkpoints].sort((a, b) => a.createdAt - b.createdAt);
-  for (let i = 1; i <= Math.min(finished.length, sorted.length); i++) {
-    finished[finished.length - i].checkpoint = sorted[sorted.length - i];
-  }
+  const byTurn = new Map(checkpoints.map((c) => [c.turnId, c]));
+  for (const turn of turns) turn.checkpoint = turn.open ? null : byTurn.get(turn.key) ?? null;
 }
 
 export interface FoldInput {

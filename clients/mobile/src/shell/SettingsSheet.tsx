@@ -169,7 +169,15 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
           sentence={check ? checkText(check) : "The server of your pairing ships the bundles."}
           control={
             check?.state === "available" ? (
-              <Button label="Update" kind="ink" onPress={() => void ota?.controller.applyUpdate()} />
+              <Button label="Update" kind="ink" disabled={checking} onPress={async () => {
+                if (!ota) return;
+                setChecking(true);
+                try {
+                  if (!(await ota.controller.applyUpdate())) setCheck({ state: "error", reason: "No matching verified update is available." });
+                } catch {
+                  setCheck({ state: "error", reason: "The update could not be downloaded." });
+                } finally { setChecking(false); }
+              }} />
             ) : (
               <Button
                 label={checking ? "Checking…" : "Check"}

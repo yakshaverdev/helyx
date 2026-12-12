@@ -626,6 +626,9 @@ export class MockServer implements Bridge {
     });
   }
 
+  pushRegister = () => this.op(() => {});
+  mobileHealth = () => this.op(() => {});
+  mobileManifest = async (): Promise<number> => { throw new Error("No bundle on the demo server"); };
   setMode = () => this.op(() => {});
 
   compact(id: string) {
