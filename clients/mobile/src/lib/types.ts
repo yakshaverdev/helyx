@@ -103,6 +103,7 @@ export type WireReply =
   | { type: "aside"; text: string }
   | { type: "handoff"; prompt: string; sourceSession: string }
   | { type: "sessionsSearch"; hits: SearchHit[] }
+  | { type: "mobileManifest"; send: number; json: string }
   | { type: "transcript"; text: string }
   | { type: "checkpointsList"; checkpoints: Checkpoint[] }
   | { type: "checkpointsDiff"; diff: string; truncated: boolean }

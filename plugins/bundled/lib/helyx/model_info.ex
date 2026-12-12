@@ -172,27 +172,37 @@ defmodule Helyx.ModelInfo do
   def classify_legacy(ids) do
     all = Enum.map(ids, &{&1, generation(&1)})
 
+    latest =
+      Enum.reduce(all, %{}, fn {_id, gen}, acc ->
+        date = gen.date || "9"
+        Map.update(acc, gen.base, date, &max(&1, date))
+      end)
+
+    versions =
+      Enum.reduce(all, %{}, fn
+        {_id, %{version: nil}}, acc ->
+          acc
+
+        {_id, %{version: {family, words, v}}}, acc ->
+          acc
+          |> Map.update(family, v, &max(&1, v))
+          |> Map.update({family, words}, v, &max(&1, v))
+      end)
+
     for {id, gen} <- all,
-        superseded?(gen, all) or older?(gen.version, all),
+        (gen.date != nil and latest[gen.base] > gen.date) or older?(gen.version, versions),
         into: MapSet.new(),
         do: id
   end
 
-  defp superseded?(%{date: nil}, _all), do: false
+  defp older?(nil, _versions), do: false
 
-  defp superseded?(%{base: base, date: date}, all),
-    do: Enum.any?(all, fn {_id, gen} -> gen.base == base and (gen.date || "9") > date end)
-
-  defp older?(nil, _all), do: false
-
-  defp older?({family, words, version}, all) do
-    kin = for {_id, %{version: {^family, kin_words, kin}}} <- all, do: {kin_words, kin}
-    [newest_major | _] = newest = kin |> Enum.map(&elem(&1, 1)) |> Enum.max()
-    [major | _] = version
+  defp older?({family, words, [major | _] = version}, versions) do
+    [newest_major | _] = newest = versions[family]
 
     major < newest_major or
       (major == newest_major and minor(newest) - minor(version) >= 5) or
-      Enum.any?(kin, fn {kin_words, kin} -> kin_words == words and kin > version end)
+      versions[{family, words}] > version
   end
 
   defp minor([_major, minor | _rest]), do: minor

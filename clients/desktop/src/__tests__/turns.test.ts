@@ -5,7 +5,7 @@ import type { Checkpoint } from "../lib/types";
 import { call, result, text, user } from "./fixtures";
 
 const NONE = new Set<string>();
-const checkpoint = (n: number): Checkpoint => ({ turn_id: `turn-${n}`, ref_name: `refs/helyx/checkpoints/s1/turn-${n}`, sha: `abc000${n}`, created_at: n * 1000 });
+const checkpoint = (n: number): Checkpoint => ({ turn_id: `u${n}`, ref_name: `refs/helyx/checkpoints/s1/turn-${n}`, sha: `abc000${n}`, created_at: n * 1000 });
 
 const MESSAGES = [
   user("u1", "First"),
@@ -49,15 +49,15 @@ describe("assignCheckpoints", () => {
   it("gives an open turn no checkpoint", () => {
     const turns = foldTurns(MESSAGES, NONE, true);
     const map = assignCheckpoints(turns, [checkpoint(1)]);
-    expect(map.get("u1")?.checkpoint.turn_id).toBe("turn-1");
+    expect(map.get("u1")?.checkpoint.turn_id).toBe("u1");
     expect(map.has("u2")).toBe(false);
   });
 
-  it("gives the newest checkpoint to the newest finished turn when one is missing", () => {
+  it("does not attach an unrelated checkpoint to a failed turn", () => {
     const turns = foldTurns(MESSAGES, NONE, false);
     const map = assignCheckpoints(turns, [checkpoint(7)]);
     expect(map.has("u1")).toBe(false);
-    expect(map.get("u2")?.checkpoint.turn_id).toBe("turn-7");
+    expect(map.has("u2")).toBe(false);
   });
 
   it("shows no Restore for a thread with no checkpoint", () => {

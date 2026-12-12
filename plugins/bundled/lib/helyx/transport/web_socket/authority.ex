@@ -47,7 +47,7 @@ defmodule Helyx.Transport.WebSocket.Authority do
               {:ok, map()} | {:error, code()} | {:close, 4403}
 
   @doc """
-  Runs an operation of the authority, `hub.*` and `sessions.saved`, in the
+  Runs `hub.*`, `sessions.search` and `sessions.saved` in the
   worker, with no `check`: it decides the access itself, within the
   deadline of the operation (15,000 ms for `sessions.saved`). An exit
   answers as a `timeout`.

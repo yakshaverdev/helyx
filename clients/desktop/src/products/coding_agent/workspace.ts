@@ -34,8 +34,11 @@ export interface ChangedFile extends DiffFile {
 export const STATUS_LETTER: Record<GitFile["status"], string> = { added: "A", modified: "M", deleted: "D", untracked: "U" };
 
 export function filesOfGitDiff(diff: GitDiff): ChangedFile[] {
-  const status = new Map(diff.files.map((f) => [f.path, f.status]));
-  return parseUnifiedDiff(diff.diff).map((f) => ({ ...f, status: status.get(f.path) ?? "modified" }));
+  const patches = new Map(parseUnifiedDiff(diff.diff).map((f) => [f.path, f]));
+  return diff.files.map(({ path, status, added, removed }) => ({
+    ...(patches.get(path) ?? { path, hunks: [], added: added ?? 0, removed: removed ?? 0 }),
+    status,
+  }));
 }
 
 export function filesOfDiffText(text: string): ChangedFile[] {

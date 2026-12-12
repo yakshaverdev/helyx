@@ -59,7 +59,7 @@ defmodule Helyx.Session.Server.IdleStopHoldTest do
     assert [%{outcome: :done}] = of_type(collect_until(:turn_end), :turn_end)
 
     {pid, ref} = monitor(session)
-    unwatch(watcher, session)
+    send(watcher, :stop)
     assert down({pid, ref}) == {:shutdown, :idle}
   end
 

@@ -204,6 +204,8 @@ pub struct Snapshot {
     pub older: u64,
     pub turn: Option<Turn>,
     pub model: String,
+    pub permission_mode: Option<String>,
+    pub interaction_mode: Option<String>,
     pub queue: Queue,
     pub persisting: bool,
     pub asks: Vec<Ask>,
@@ -252,6 +254,20 @@ impl Snapshot {
             older: int(field(map, "older", "snapshot older")?, "snapshot older")?,
             turn,
             model: string(map, "model", "snapshot model")?.to_owned(),
+            permission_mode: optional_one_of(
+                map,
+                "permission_mode",
+                &["supervised", "auto_accept_edits", "auto", "full_access"],
+                "snapshot permission mode",
+            )?
+            .map(str::to_owned),
+            interaction_mode: optional_one_of(
+                map,
+                "interaction_mode",
+                &["default", "plan"],
+                "snapshot interaction mode",
+            )?
+            .map(str::to_owned),
             queue: Queue::parse(field(map, "queue", "snapshot queue")?)?,
             persisting: boolean(map, "persisting", "snapshot persisting")?,
             asks: list_of(map, "asks", "snapshot asks", Ask::parse)?,

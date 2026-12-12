@@ -226,6 +226,19 @@ defmodule Helyx.MobileBundleTest do
       assert get(url <> "/mobile/manifest.json?platform=android").status == 404
       assert get(url <> "/mobile/manifest.json?platform=web").status == 400
 
+      headers = [
+        {"expo-platform", "ios"},
+        {"expo-extra-params", ~s(helyx-hash="#{manifest["sha256"]}")}
+      ]
+
+      assert get(url <> "/ota/manifest").status == 204
+      expo = Req.get!(url <> "/ota/manifest", headers: headers, retry: false)
+      assert expo.status == 200
+      assert expo.body["launchAsset"]["url"] == url <> manifest["url"]
+
+      assert Base.url_decode64!(expo.body["launchAsset"]["hash"], padding: false) ==
+               Base.decode16!(manifest["sha256"], case: :lower)
+
       bundle = get(url <> manifest["url"])
       assert bundle.status == 200
       assert ["application/javascript" <> _] = bundle.headers["content-type"]

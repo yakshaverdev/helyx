@@ -121,6 +121,7 @@ defmodule Helyx.Session.Server.State do
   def tool_context(state, model) do
     %{
       session_id: state.id,
+      permission_mode: state.init.permission_mode,
       model: Helyx.ModelRef.to_string(model),
       provider_opts: state.init.provider_opts,
       model_context: state.plugins.model_context

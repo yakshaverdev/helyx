@@ -83,6 +83,14 @@ defmodule Helyx.TerminalTest do
     assert snapshot =~ "2000"
   end
 
+  test "close also ends background job groups", %{tmp_dir: dir} do
+    terminal = start(dir)
+    :ok = Terminal.write(terminal, "sh -c 'trap \"\" HUP TERM; echo BG=$$; exec sleep 60' &\n")
+    [_, job] = await(terminal, ~r/BG=(\d+)/)
+    assert :ok = Terminal.close(terminal)
+    assert gone_within?(job)
+  end
+
   test "close ends the shell and its process group", %{tmp_dir: tmp_dir} do
     terminal = start(tmp_dir)
     pid = shell_pid(terminal)

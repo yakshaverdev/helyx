@@ -66,7 +66,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `sessions.live` | `{}` | `{sessions: [live_session]}`, at most 64 | |
 | `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog; `model_info` has one `model_info` for each of `models`, in the same order: `billing` is `"subscription"` for a harness (the plan of its login) and `"api"` for an API provider, `context_window` is that of the catalog or null, and `effort_levels` are the efforts that `start` and `set_model` take for the model, `[]` for none, with `default_effort` the one the provider uses with no effort (null with none). A server of protocol 17 before `model_info` sends no such key | `bad_params` |
 | `sessions.saved` | `{cwd?, after?, limit?}`: `cwd` is a folder, or absent for every folder; `after` is the `next` of the page before; `limit` from 1 to 256, default 50 | `{items: [saved_session], next}`, newest first; `next` is null on the last page | `bad_params` |
-| `sessions.search` | `{query, cwd?, limit?}`: `query` is 1 to 1,000 bytes with at least one word; every word must appear in the text of a user or assistant message (SQLite FTS5, `Helyx.Store.search/3`); `cwd` is a folder, or absent for every folder; `limit` from 1 to 100, default 20 | `{items: [search_hit]}`: saved top-level sessions, best match first, one per session; under a Hub only the sessions that the user may read | `bad_params`, `invalid_cwd` |
+| `sessions.search` | `{query, cwd?, limit?}`: `query` is 1 to 1,000 bytes with at least one word; every word must appear in the text of a user or assistant message (SQLite FTS5, `Helyx.Store.search/3`); `cwd` is a folder, or absent for every folder; `limit` from 1 to 100, default 20 | `{items: [search_hit]}`: saved top-level sessions, best match first, one per session. A Hub applies read access before the limit | `bad_params`, `invalid_cwd` |
 | `session.aside` | `{session, text, model?}`: a `/btw` side question, at most 65,536 bytes; `model` is a model ref (default: the model of the session), of a provider that is not a harness | `{text}`: the answer of one `Helyx.UtilityModel` call on the saved transcript of the session (`Helyx.Aside`). A running turn goes on, and the transcript does not change | `session_not_found`, `text_too_large`, `invalid_model_ref`, `unknown_provider`, `failed`, and under a Hub `forbidden` |
 | `session.handoff` | `{session, goal?, model?}`: `goal`, at most 65,536 bytes, is what the new session is to do; `model` as for `session.aside` | `{prompt, source_session}`: a draft of the first prompt of a fresh session, for the user to edit (`Helyx.Handoff`); the source session does not change | as for `session.aside` |
 | `start` | `{cwd, model?, effort?, worktree?, permission_mode?, interaction_mode?}`; no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `effort` is as in `set_model`. `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
@@ -81,6 +81,8 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `checkpoints.restore` | `{session, turn_id}` | `{restored: true, turn_id}`: the work tree of the folder is as at the checkpoint; a file that is not ignored and not in the checkpoint is deleted. The index and `HEAD` do not change | `session_not_found`, `failed`, with the reason as `text`, and under a Hub `forbidden` |
 | `voice.transcribe` | `{audio, mime?, language?, draft?, cleanup_model?}`: `audio` is the base64 (RFC 4648, with padding) of at most 26,214,400 audio bytes (`Helyx.Voice.max_audio_bytes/0`), checked before the decode; the request size holds it to about 18 MiB of audio in practice. `mime` (`audio/*` or `video/*`, parameters ignored) names the format; `language` overrides detection; `draft` is the composer text around the cursor, and `cleanup_model` a model ref, for `Helyx.Voice.Cleanup` | `{text}`: the transcript of `Helyx.Voice.transcribe/2` with the transcriber options of the server (`config :helyx_plugins, :voice`); a failed cleanup keeps the raw transcript | `bad_params` (also empty audio or bad base64), `unavailable` (the server has no transcriber), `failed` |
 | `voice.synthesize` | `{text, voice?, format?}`: `text` is 1 to 4,096 bytes (`Helyx.Voice.max_speech_bytes/0`); `voice` and `format`, each 1 to 64 bytes of `A`-`Z`, `a`-`z`, `0`-`9`, `_`, `.`, and `-`, override the synthesizer options of the server | `{audio, mime_type}`: `audio` is the base64 of the speech of `Helyx.Voice.synthesize/2` with the synthesizer options of the server (`config :helyx_plugins, :voice`, `:synthesizer`) | `bad_params`, `unavailable` (the server has no synthesizer), `failed` |
+| `mobile.manifest` | `{platform}` | Signed manifest from the authenticated server for iOS or Android | `not_found`, `unavailable`, `forbidden`, `bad_params` |
+| `mobile.health` | `{version, status}` | Records the launch result with operator credentials | `not_found`, `unavailable`, `forbidden`, `bad_params` |
 | `push.register` | `{device_id, token, platform?}`: `token` is an Expo push token; `platform` is `"ios"`, `"android"`, or `"web"` | `{}`: `Helyx.Push.register/4` with the `:push` server of the transport, in place of the old token of the device | `bad_params` (also a token or platform that `Helyx.Push` refuses), `unavailable` (the transport has no `:push`), `failed` (also a full device list), and under a Hub `forbidden` for a user that is not the default owner: a device gets the alerts of every session |
 | `push.unregister` | `{device_id}` | `{}`, also for a device that is not registered | `bad_params`, `unavailable`, `failed`, and under a Hub `forbidden` as for `push.register` |
 | `files.tree` | `{cwd, prefix?, max_entries?}`: `cwd` is an absolute folder; `prefix` a folder under it to list alone; `max_entries` is clamped to 1..5,000, default 2,000 | `{entries: [file_entry], truncated}`: `Helyx.Files.tree/2`, sorted by path; in a git work tree `.gitignore` holds | `bad_params` (also a `prefix` that leaves `cwd` or is not a folder), `invalid_cwd`, `failed`, with the reason as `text` |
@@ -253,6 +255,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "git.diff" | "git.commit" | "git.push"
    | "checkpoints.list" | "checkpoints.diff" | "checkpoints.restore"
    | "voice.transcribe" | "voice.synthesize"
+   | "mobile.manifest" | "mobile.health"
    | "push.register" | "push.unregister"
    | "files.tree" | "files.read"
    | "sessions.search" | "session.aside" | "session.handoff"
@@ -330,6 +333,8 @@ params.checkpoints.restore  = {session: string, turn_id: string}
 params.voice.transcribe     = {audio: string, mime?: string, language?: string,
                                draft?: string, cleanup_model?: string}
 params.voice.synthesize     = {text: string, voice?: string, format?: string}
+params.mobile.manifest      = {platform: "ios" | "android"}
+params.mobile.health        = {version: string, status: "healthy" | "failed"}
 params.push.register        = {device_id: string, token: string,
                                platform?: "ios" | "android" | "web"}
 params.push.unregister      = {device_id: string}
@@ -378,6 +383,10 @@ result.checkpoints.diff    = {diff: string, truncated: bool}
 result.checkpoints.restore = {restored: true, turn_id: string}
 result.voice.transcribe    = {text: string}
 result.voice.synthesize    = {audio: string, mime_type: string}
+result.mobile.manifest = {version: string, runtimeVersion: string, platform: string,
+                          notes: string | null, sha256: string, signature: string,
+                          publicKey: string, url: string, publishedAt: integer}
+result.mobile.health = {}
 result.push.register, result.push.unregister = {}
 result.files.tree          = {entries: [file_entry], truncated: bool}
 result.files.read          = {path: string, binary: bool, size: int,
@@ -434,6 +443,7 @@ subscription = {id: string, session: string, label: string, template: string,
 
 snapshot = {instance_id: string, seq: int, messages: [message], older: int,
             turn: turn | null, model: string, queue: queue, persisting: bool,
+            permission_mode?: permission_mode, interaction_mode?: interaction_mode,
             usage: totals, context: context | null, asks: [ask],
             ui_blocks: [shown_block], activated: [string]}
 ask      = {ask_id: string, call_id: string, tool: string, request: object}

@@ -265,8 +265,28 @@ defmodule CodingAgent.Serve do
     token = token()
 
     case Helyx.Hub.start_link(core: Helyx.Core, default_owner: "owner", server_token: token) do
-      {:ok, hub} -> authorize(lock, [hub, core], dir, opts, token, tls)
+      {:ok, hub} -> start_nodes(lock, hub, core, dir, opts, token, tls)
       {:error, reason} -> stop([core], lock, dir, hub_error(reason))
+    end
+  end
+
+  defp start_nodes(lock, hub, core, dir, opts, token, tls) do
+    case Helyx.Node.Registry.start_link() do
+      {:ok, nodes} ->
+        previous = Application.fetch_env(:helyx_plugins, :coordinator_hubs)
+        hubs = Application.get_env(:helyx_plugins, :coordinator_hubs, %{})
+        Application.put_env(:helyx_plugins, :coordinator_hubs, Map.put(hubs, Helyx.Core, hub))
+
+        restore = fn -> restore_env(:coordinator_hubs, previous) end
+        authorize(lock, [hub, restore, nodes, core], dir, opts, token, tls)
+
+      {:error, reason} ->
+        stop(
+          [hub, core],
+          lock,
+          dir,
+          {:error, "could not start the node registry: " <> part_text(reason)}
+        )
     end
   end
 
@@ -309,15 +329,15 @@ defmodule CodingAgent.Serve do
 
   # Point `Helyx.Hook.Notify` at the push server; the result is the part that puts the env back.
   defp notify(push) do
-    before = Application.get_env(:helyx_plugins, :notify_hook)
+    previous = Application.fetch_env(:helyx_plugins, :notify_hook)
 
-    case before do
-      nil -> Application.put_env(:helyx_plugins, :notify_hook, push: push)
-      [_ | _] -> keyword_notify(before, push)
+    case previous do
+      :error -> Application.put_env(:helyx_plugins, :notify_hook, push: push)
+      {:ok, [_ | _] = before} -> keyword_notify(before, push)
       _other -> :ok
     end
 
-    fn -> restore_notify(before) end
+    fn -> restore_env(:notify_hook, previous) end
   end
 
   defp keyword_notify(before, push) do
@@ -327,15 +347,13 @@ defmodule CodingAgent.Serve do
 
   # In the stop of the VM the application controller waits for this server, so a call to it
   # would never return; the env ends with the VM.
-  defp restore_notify(before) do
-    case :init.get_status() do
-      {:stopping, _provided} -> :ok
-      _running -> put_back_notify(before)
+  defp restore_env(key, previous) do
+    case {:init.get_status(), previous} do
+      {{:stopping, _provided}, _} -> :ok
+      {_, {:ok, value}} -> Application.put_env(:helyx_plugins, key, value)
+      {_, :error} -> Application.delete_env(:helyx_plugins, key)
     end
   end
-
-  defp put_back_notify(nil), do: Application.delete_env(:helyx_plugins, :notify_hook)
-  defp put_back_notify(before), do: Application.put_env(:helyx_plugins, :notify_hook, before)
 
   defp authority(hub) do
     {:ok, Helyx.Hub.authority(hub)}
@@ -441,7 +459,7 @@ defmodule CodingAgent.Serve do
       {:error, "could not print the address: the output is closed"}
   end
 
-  defp wait(lock, [transport, _notify, bundles, push, hub, core] = parts, dir) do
+  defp wait(lock, [transport, _notify, bundles, push, hub, _restore, nodes, core] = parts, dir) do
     {:parent, supervisor} = Process.info(self(), :parent)
 
     result =
@@ -449,7 +467,7 @@ defmodule CodingAgent.Serve do
         {:EXIT, ^lock, _reason} ->
           {:error, "the lock of the data folder is lost; the server stopped"}
 
-        {:EXIT, pid, reason} when pid in [core, hub, push, bundles, transport] ->
+        {:EXIT, pid, reason} when pid in [core, nodes, hub, push, bundles, transport] ->
           {:error, "the server stopped: " <> Helyx.Reason.text(reason)}
 
         {:EXIT, ^supervisor, _reason} ->

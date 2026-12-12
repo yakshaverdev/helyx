@@ -115,7 +115,7 @@ defmodule Helyx.Checkpoint do
              ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A"] ++
                [sha, current],
              opts,
-             keep: {:head, @list_bytes}
+             keep: {:head, @list_bytes + 1}
            ),
          :ok <- delete(repo.top, extra) do
       with_index(repo, opts, &checkout_snapshot(repo.top, sha, &1))
@@ -278,10 +278,21 @@ defmodule Helyx.Checkpoint do
     end
   end
 
+  defp delete(_top, out) when byte_size(out) > @list_bytes,
+    do: {:error, "too many paths to restore safely"}
+
   defp delete(top, out) do
     out
     |> String.split(<<0>>, trim: true)
-    |> Enum.each(&File.rm(Path.join(top, &1)))
+    |> Enum.reduce_while(:ok, fn path, :ok ->
+      case File.rm(Path.join(top, path)) do
+        :ok ->
+          {:cont, :ok}
+
+        {:error, reason} ->
+          {:halt, {:error, "cannot delete #{path}: #{:file.format_error(reason)}"}}
+      end
+    end)
   end
 
   defp run(cwd, [command | _] = args, opts, run_opts \\ []) do

@@ -57,7 +57,7 @@ pub fn snapshot(shared: &mut Shared) -> ffi::Snapshot {
         worktrees: shared.worktrees.iter().map(worktree).collect(),
         replies: (std::mem::take(&mut shared.git).into_iter())
             .chain(std::mem::take(&mut shared.replies))
-            .filter_map(reply)
+            .filter_map(|(send, value)| reply(send, value))
             .collect(),
     }
 }
@@ -134,7 +134,7 @@ fn worktree(worktree: &frame::Worktree) -> ffi::Worktree {
 
 /// The reply that the host takes, of a git or helper op; none for a reply
 /// that the network layer keeps elsewhere.
-fn reply(reply: Reply) -> Option<ffi::WireReply> {
+fn reply(send: Option<u64>, reply: Reply) -> Option<ffi::WireReply> {
     Some(match reply {
         Reply::GitDiff {
             diff,
@@ -173,6 +173,7 @@ fn reply(reply: Reply) -> Option<ffi::WireReply> {
                 })
                 .collect(),
         },
+        Reply::MobileManifest(json) => ffi::WireReply::MobileManifest { send: send?, json },
         Reply::Transcript(text) => ffi::WireReply::Transcript { text },
         Reply::CheckpointsList(list) => ffi::WireReply::CheckpointsList {
             checkpoints: (list.into_iter())

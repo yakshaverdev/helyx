@@ -15,6 +15,8 @@ defmodule Helyx.Client.Wire.Decode do
   @texts ~w(invalid_model_ref unknown_provider start_failed)a
 
   @stop_reasons Map.new(Message.stop_reasons(), &{Atom.to_string(&1), &1})
+  @permissions Map.new(Helyx.Session.Input.permission_modes(), &{Atom.to_string(&1), &1})
+  @interactions Map.new(Helyx.Session.Input.interaction_modes(), &{Atom.to_string(&1), &1})
   @usage_keys Map.keys(%Usage{}) -- [:__struct__]
 
   defguardp count?(value) when is_integer(value) and value >= 0
@@ -341,6 +343,8 @@ defmodule Helyx.Client.Wire.Decode do
       older: older,
       turn: turn(turn),
       model: model!(model),
+      permission_mode: mode!(wire["permission_mode"], @permissions),
+      interaction_mode: mode!(wire["interaction_mode"], @interactions),
       queue: queue(queue),
       persisting: persisting,
       usage: totals(usage),
@@ -350,6 +354,9 @@ defmodule Helyx.Client.Wire.Decode do
       activated: activated!(activated)
     }
   end
+
+  defp mode!(nil, _modes), do: nil
+  defp mode!(value, modes), do: Map.fetch!(modes, value)
 
   defp turn(nil), do: nil
 

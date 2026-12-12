@@ -13,6 +13,7 @@ export interface CodePrefs {
 }
 
 const KEY = "helyx.code.prefs";
+const DEFAULT_PREFS: CodePrefs = { permission: "autoAcceptEdits", worktree: true };
 let prefs: CodePrefs = { permission: "supervised", worktree: true };
 const modes = new Map<string, PermissionMode>();
 const listeners = new Set<() => void>();
@@ -25,12 +26,21 @@ const notify = () => {
 
 export async function loadPrefs(): Promise<void> {
   try {
-    const raw = JSON.parse((await secureStorage.get(KEY)) ?? "null") as Partial<CodePrefs> | null;
-    if (raw) prefs = { ...prefs, ...raw };
-    notify();
+    const saved = await secureStorage.get(KEY);
+    if (saved === null) {
+      prefs = DEFAULT_PREFS;
+    } else {
+      const raw = JSON.parse(saved) as Partial<CodePrefs> | null;
+      prefs = {
+        permission: resolveMode(raw?.permission).id,
+        worktree: typeof raw?.worktree === "boolean" ? raw.worktree : true,
+      };
+    }
   } catch {
-    // A damaged value keeps the safe defaults.
+    // A damaged or unreadable preference is not consent to edit.
+    prefs = { permission: "supervised", worktree: true };
   }
+  notify();
 }
 
 export function getPrefs(): CodePrefs {
@@ -69,5 +79,10 @@ export const MODES: { id: PermissionMode; label: string; detail: string; elevate
   { id: "auto", label: "Auto", detail: "Lets the harness decide when to ask.", elevated: true },
   { id: "fullAccess", label: "Full access", detail: "Asks nothing. Use it only in a worktree you can throw away.", elevated: true },
 ];
+
+/** A missing or unrecognized selection must never grant automatic edits. */
+export function resolveMode(value: unknown) {
+  return MODES.find((mode) => mode.id === value) ?? MODES[0];
+}
 
 export const modeLabel = (mode: PermissionMode) => MODES.find((m) => m.id === mode)?.label ?? mode;

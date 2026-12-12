@@ -274,11 +274,11 @@ defmodule Helyx.HubTest do
       # A file of another version: refused with no write.
       other = Path.join(dir, "other.db")
       {:ok, db} = Exqlite.Sqlite3.open(other)
-      :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 7")
+      :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 999")
       :ok = Exqlite.Sqlite3.close(db)
       File.chmod!(other, 0o644)
       bytes = File.read!(other)
-      assert start(other) == {:error, {:store_version, 7}}
+      assert start(other) == {:error, {:store_version, 999}}
       assert mode(other) == 0o644
       assert File.read!(other) == bytes
       refute File.exists?(other <> "-wal")

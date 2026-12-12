@@ -88,8 +88,8 @@ class HelyxFfiModule : Module() {
     // Operations: each gives the number of its send.
 
     AsyncFunction("startSession") { cwd: String -> current().startSession(cwd).toDouble() }
-    AsyncFunction("startSessionWith") { cwd: String, model: String?, worktree: Map<String, Any?>? ->
-      current().startSessionWith(cwd, model, worktree?.let(Decode::worktree)).toDouble()
+    AsyncFunction("startSessionWith") { cwd: String, model: String?, worktree: Map<String, Any?>?, permission: String, effort: String? ->
+      current().startSessionWith(cwd, model, worktree?.let(Decode::worktree), Decode.permission(permission), effort).toDouble()
     }
     AsyncFunction("resumeSession") { id: String -> current().resumeSession(id).toDouble() }
     AsyncFunction("resumeFolder") { cwd: String -> current().resumeFolder(cwd).toDouble() }
@@ -129,6 +129,15 @@ class HelyxFfiModule : Module() {
     AsyncFunction("checkpointsList") { session: String -> current().checkpointsList(session).toDouble() }
     AsyncFunction("checkpointsDiff") { session: String, from: String, to: String? -> current().checkpointsDiff(session, from, to).toDouble() }
     AsyncFunction("checkpointsRestore") { session: String, turnId: String -> current().checkpointsRestore(session, turnId).toDouble() }
+    AsyncFunction("pushRegister") { device: String, token: String, platform: String ->
+      current().pushRegister(device, token, platform).toDouble()
+    }
+    AsyncFunction("mobileManifest") { platform: String ->
+      current().mobileManifest(platform).toDouble()
+    }
+    AsyncFunction("mobileHealth") { version: String, status: String ->
+      current().mobileHealth(version, status).toDouble()
+    }
     AsyncFunction("voiceTranscribe") { audioBase64: String, options: Map<String, Any?> ->
       current().voiceTranscribe(audioBase64, Decode.transcribe(options)).toDouble()
     }

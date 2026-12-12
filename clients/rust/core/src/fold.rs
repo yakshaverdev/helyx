@@ -27,6 +27,9 @@ pub struct State {
     /// That of the last snapshot or of the last event applied after it.
     pub seq: Seq,
     pub model: String,
+    /// Older servers and event replays do not report the current modes.
+    pub permission_mode: Option<String>,
+    pub interaction_mode: Option<String>,
     pub queue: Queue,
     /// The open asks, oldest first.
     pub asks: Vec<Ask>,
@@ -92,6 +95,8 @@ impl State {
                     from_snapshot: true,
                     seq: snapshot.seq,
                     model: snapshot.model,
+                    permission_mode: snapshot.permission_mode,
+                    interaction_mode: snapshot.interaction_mode,
                     queue: snapshot.queue,
                     asks: snapshot.asks,
                     running: snapshot.turn.is_some(),
@@ -110,6 +115,9 @@ impl State {
             // A replay is history as a snapshot is: its events apply, and the
             // state is no news until a live event follows.
             Subscribed::Replay(events) => {
+                // Mode changes are not events. A disconnected client can miss them.
+                self.permission_mode = None;
+                self.interaction_mode = None;
                 events.into_iter().try_for_each(|event| self.apply(event))?;
                 self.from_snapshot = true;
                 Ok(())

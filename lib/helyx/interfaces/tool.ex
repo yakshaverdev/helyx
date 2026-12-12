@@ -170,6 +170,7 @@ defmodule Helyx.Tool do
   @spec context() :: %{
           core: Helyx.Core.name(),
           session_id: String.t(),
+          permission_mode: Helyx.Session.permission_mode(),
           tools: [String.t()],
           tool: String.t() | nil,
           call_id: String.t() | nil,

@@ -27,6 +27,9 @@ defmodule Helyx.Transport.WebSocket.Wire do
     snapshot
     |> Map.from_struct()
     |> Map.delete(:ui_blocks)
+    |> Map.reject(fn {key, value} ->
+      key in [:permission_mode, :interaction_mode] and is_nil(value)
+    end)
     |> value()
     |> Map.put("ui_blocks", Enum.map(blocks, &ui_block/1))
   end

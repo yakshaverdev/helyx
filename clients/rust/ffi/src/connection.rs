@@ -226,28 +226,28 @@ impl Connection {
 
     /// Starts a session in `cwd` with `model` (the default of the server when
     /// none), in a new git worktree of `cwd` when `worktree` is some, and
-    /// follows the session that the server makes. The wire `start` takes no
-    /// mode: a host sends `set_mode` once the new session is followed. Gives
-    /// the number of the send, whose outcome comes in the snapshot.
+    /// follows the session that the server makes.
     pub fn start_session_with(
         &self,
         cwd: String,
         model: Option<String>,
         worktree: Option<NewWorktree>,
+        permission: PermissionMode,
+        effort: Option<String>,
     ) -> Result<u64, NetError> {
-        let model = model.as_deref();
-        self.perform(match worktree {
-            None => Operation::start(&cwd, model),
-            Some(worktree) => Operation::start_worktree(
-                &cwd,
-                model,
-                operation::NewWorktree {
-                    branch: worktree.branch,
-                    base: worktree.base,
-                    start_from_origin: worktree.start_from_origin,
-                },
-            ),
-        })
+        let tree = worktree.map(|w| operation::NewWorktree {
+            branch: w.branch,
+            base: w.base,
+            start_from_origin: w.start_from_origin,
+        });
+        self.perform(Operation::start_with(
+            &cwd,
+            model.as_deref(),
+            tree,
+            Some(permission_mode(permission)),
+            None,
+            effort.as_deref(),
+        ))
     }
 
     /// Resumes the newest session of `cwd`, and follows it. Gives the number
@@ -428,6 +428,23 @@ impl Connection {
     /// number of the send, whose outcome comes in the snapshot.
     pub fn checkpoints_restore(&self, session: String, turn_id: String) -> Result<u64, NetError> {
         self.perform(Ok(Operation::checkpoints_restore(&session, &turn_id)))
+    }
+
+    pub fn push_register(
+        &self,
+        device: String,
+        token: String,
+        platform: String,
+    ) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::push_register(device, token, platform)))
+    }
+
+    pub fn mobile_manifest(&self, platform: String) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::mobile_manifest(platform)))
+    }
+
+    pub fn mobile_health(&self, version: String, status: String) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::mobile_health(version, status)))
     }
 
     /// Transcribes `audio_base64`, the base64 (RFC 4648, with padding) of

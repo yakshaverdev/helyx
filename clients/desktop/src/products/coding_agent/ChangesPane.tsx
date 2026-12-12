@@ -30,16 +30,15 @@ export function ChangesPane({ api, arg }: InspectorDetailProps) {
 
   const facts = workspaceOf(api.state, api.thread);
   const { files, error, reload } = useChanges(api, scope, given.turn);
-  // A commit takes the uncommitted files, from each scope.
-  const uncommitted = useChanges(api, "uncommitted").files;
+  const uncommitted = scope === "uncommitted" ? files : null;
   const draft = message ?? draftCommitMessage(uncommitted ?? []);
   const cwd = facts?.cwd;
 
   const doCommit = async () => {
-    if (!cwd || !draft.trim()) return;
+    if (!cwd || !draft.trim() || !uncommitted?.length) return;
     setBusy("commit");
     try {
-      const sha = (await api.bridge.gitCommit(cwd, draft.trim())).slice(0, 7);
+      const sha = (await api.bridge.gitCommit(cwd, draft.trim(), uncommitted.map((file) => file.path))).slice(0, 7);
       setCommit(sha);
       setPushed(false);
       setMessage(null);
@@ -108,7 +107,7 @@ export function ChangesPane({ api, arg }: InspectorDetailProps) {
             value={draft}
             onChange={(e) => setMessage(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && (e.metaKey || e.ctrlKey) && canCommit && void doCommit()}
-            placeholder={uncommitted?.length ? "Commit message" : "Nothing to commit"}
+            placeholder={scope !== "uncommitted" ? "Switch to Uncommitted to commit" : uncommitted?.length ? "Commit message" : "Nothing to commit"}
             aria-label="Commit message"
             disabled={!uncommitted?.length}
             spellCheck={false}

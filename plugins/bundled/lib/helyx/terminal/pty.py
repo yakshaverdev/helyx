@@ -2,7 +2,7 @@
 # argv: shell cols rows grace_ms. Frames are 4-byte big-endian length + tag + body.
 # In: d<bytes> stdin, r<cols:16><rows:16> resize, c close. EOF on stdin also closes.
 # Out: o<bytes> output, x<status:signed 32> once, at the end.
-import errno, fcntl, os, pty, select, signal, struct, sys, termios, time
+import errno, fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 shell, cols, rows, grace = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]) / 1000
 
@@ -96,9 +96,28 @@ while status is None and not closing:
             elif tag == b"c":
                 closing = True
 
+# Job control puts background pipelines in separate groups. Include only
+# groups in this pty session, even after the shell has exited.
+def session_groups():
+    try:
+        # BSD ps does not expose a numeric session id. Read it from the OS.
+        rows = subprocess.check_output(["/bin/ps", "-axo", "pid="], text=True)
+        groups = set()
+        for value in rows.split():
+            child = int(value)
+            try:
+                if os.getsid(child) == pid:
+                    groups.add(os.getpgid(child))
+            except OSError:
+                continue  # The process may have exited during enumeration.
+        return groups
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return set()
+
+
 # Signal the shell's group and the pty's foreground job, which job control puts in its own group.
 # Never 0 or our own group: tcgetpgrp can return either once the shell is gone.
-groups = {pid}
+groups = {pid} | session_groups()
 try:
     groups.add(os.tcgetpgrp(fd))
 except OSError:
@@ -117,7 +136,7 @@ else:
     while (data := read(fd)) and send(b"o", data):
         pass
 
-signal_all(groups, signal.SIGKILL)
+signal_all(groups | session_groups(), signal.SIGKILL)
 if status is None:
     status = reap(0)
 send(b"x", struct.pack(">i", -9 if status is None else status))

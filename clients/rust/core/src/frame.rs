@@ -227,6 +227,7 @@ pub enum Reply {
     },
     /// A `pair.revoke`: the peer is no longer paired.
     PairRevoked,
+    MobileManifest(String),
     Empty,
 }
 
@@ -286,6 +287,9 @@ pub const OPS: &[&str] = &[
     "pair.create",
     "pair.list",
     "pair.revoke",
+    "mobile.manifest",
+    "mobile.health",
+    "push.register",
 ];
 
 /// The statuses of a `git_file`.
@@ -379,6 +383,58 @@ pub fn parse(
         "records_end" => Ok(ServerFrame::RecordsEnd),
         _ => Err(Broken("frame type")),
     }
+}
+
+// This key comes from the authenticated server connection. Never accept a
+// signing key supplied by the separate Expo download endpoint.
+fn verified_manifest(map: &Json) -> Checked<String> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    let value = |name| string(map, name, "mobile.manifest");
+    let decode = |name| {
+        URL_SAFE_NO_PAD
+            .decode(value(name)?)
+            .map_err(|_| Broken("mobile signature"))
+    };
+    let hash = value("sha256")?;
+    if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Broken("mobile hash"));
+    }
+    let fields = [
+        value("version")?,
+        value("runtimeVersion")?,
+        value("platform")?,
+        hash,
+    ];
+    if fields
+        .iter()
+        .any(|field| field.is_empty() || field.contains('|'))
+    {
+        return Err(Broken("mobile manifest"));
+    }
+    UnparsedPublicKey::new(&ED25519, decode("publicKey")?)
+        .verify(fields.join("|").as_bytes(), &decode("signature")?)
+        .map_err(|_| Broken("mobile signature"))?;
+    Ok(map.encode())
+}
+
+#[test]
+fn signed_bundle_rejects_changed_content() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let key = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+    let hash = "ab".repeat(32);
+    let signed = key.sign(format!("2|1|ios|{hash}").as_bytes());
+    let manifest = serde_json::json!({
+        "version": "2", "runtimeVersion": "1", "platform": "ios", "sha256": hash,
+        "publicKey": URL_SAFE_NO_PAD.encode(key.public_key()),
+        "signature": URL_SAFE_NO_PAD.encode(signed)
+    })
+    .to_string();
+    let parse = |text: &str| verified_manifest(&crate::json::decode(text).unwrap());
+    assert!(parse(&manifest).is_ok());
+    assert!(parse(&manifest.replace("ios", "android")).is_err());
+    assert!(parse(&manifest.replace(&hash, &"ff".repeat(32))).is_err());
 }
 
 fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
@@ -550,6 +606,7 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             })?,
         },
         "pair.revoke" => Reply::PairRevoked,
+        "mobile.manifest" => Reply::MobileManifest(verified_manifest(map)?),
         _ => Reply::Empty,
     })
 }

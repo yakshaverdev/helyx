@@ -29,6 +29,28 @@ defmodule Helyx.MobileBundle.Plug do
     :exit, _reason -> conn |> send_resp(503, "") |> halt()
   end
 
+  defp route(%{method: "GET"} = conn, ["ota", "manifest"], config) do
+    extras = get_req_header(conn, "expo-extra-params") |> Enum.join(",")
+
+    conn =
+      conn
+      |> put_resp_header("expo-protocol-version", "1")
+      |> put_resp_header("expo-sfv-version", "0")
+      |> put_resp_header("cache-control", "no-store")
+
+    if String.contains?(extras, ~s(helyx-rollback="1")) do
+      rollback(conn)
+    else
+      with [platform] when platform in ["ios", "android"] <- get_req_header(conn, "expo-platform"),
+           {:ok, manifest} <- Helyx.MobileBundle.manifest(config.server, platform: platform),
+           true <- String.contains?(extras, ~s(helyx-hash="#{manifest["sha256"]}")) do
+        expo(conn, manifest)
+      else
+        _ -> empty(conn, 204)
+      end
+    end
+  end
+
   defp route(%{method: "GET"} = conn, ["mobile", "manifest.json"], config) do
     with {:ok, platform} <- platform(conn),
          {:ok, manifest} <- Helyx.MobileBundle.manifest(config.server, platform: platform) do
@@ -72,6 +94,42 @@ defmodule Helyx.MobileBundle.Plug do
   defp route(conn, ["mobile", "bundles", _version], _config), do: not_allowed(conn, "GET")
   defp route(conn, ["mobile", "health"], _config), do: not_allowed(conn, "POST")
   defp route(conn, _path, _config), do: empty(conn, 404)
+
+  defp expo(conn, manifest) do
+    sha = manifest["sha256"]
+    hash = Base.url_encode64(Base.decode16!(sha, case: :lower), padding: false)
+
+    <<a::binary-size(8), b::binary-size(4), c::binary-size(4), d::binary-size(4),
+      e::binary-size(12), _::binary>> = sha
+
+    asset = URI.merge(request_url(conn), manifest["url"]) |> URI.to_string()
+
+    json(conn, 200, %{
+      id: Enum.join([a, b, c, d, e], "-"),
+      createdAt: DateTime.from_unix!(manifest["publishedAt"]) |> DateTime.to_iso8601(),
+      runtimeVersion: manifest["runtimeVersion"],
+      launchAsset: %{key: sha, hash: hash, contentType: "application/javascript", url: asset},
+      assets: [],
+      metadata: %{},
+      extra: %{helyxVersion: manifest["version"]}
+    })
+  end
+
+  defp rollback(conn) do
+    directive =
+      JSON.encode!(%{
+        type: "rollBackToEmbedded",
+        parameters: %{commitTime: DateTime.to_iso8601(DateTime.utc_now())}
+      })
+
+    body =
+      "--helyx\r\nContent-Disposition: form-data; name=\"directive\"\r\nContent-Type: application/json\r\n\r\n#{directive}\r\n--helyx--\r\n"
+
+    conn
+    |> put_resp_header("content-type", "multipart/mixed; boundary=helyx")
+    |> send_resp(200, body)
+    |> halt()
+  end
 
   defp platform(conn) do
     case fetch_query_params(conn).query_params do

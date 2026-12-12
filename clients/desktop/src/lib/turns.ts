@@ -37,20 +37,15 @@ export interface TurnCheckpoint {
   previous: Checkpoint | null;
 }
 
-/**
- * Gives each finished turn its checkpoint. A message carries no turn id on
- * the wire, so the newest checkpoint goes to the newest finished turn, and so
- * on back in time. A turn that made no checkpoint gets none.
- */
+/** Checkpoints use the opening prompt id. A missing checkpoint is a gap. */
 export function assignCheckpoints(turns: TurnView[], checkpoints: Checkpoint[]): Map<string, TurnCheckpoint> {
-  const finished = turns.filter((t) => !t.open);
-  const sorted = [...checkpoints].sort((a, b) => a.created_at - b.created_at);
+  const byTurn = new Map(checkpoints.map((c) => [c.turn_id, c]));
   const out = new Map<string, TurnCheckpoint>();
-  for (let i = 1; i <= Math.min(finished.length, sorted.length); i++) {
-    out.set(finished[finished.length - i].key, {
-      checkpoint: sorted[sorted.length - i],
-      previous: sorted[sorted.length - i - 1] ?? null,
-    });
+  let previous: Checkpoint | null = null;
+  for (const turn of turns) {
+    const checkpoint = turn.open ? null : byTurn.get(turn.key);
+    if (checkpoint) out.set(turn.key, { checkpoint, previous });
+    previous = checkpoint ?? null;
   }
   return out;
 }

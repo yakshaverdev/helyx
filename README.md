@@ -44,3 +44,12 @@ Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
 ## License
 
 MIT
+
+## Upgrade from JSONL sessions
+
+Stop the server. Back up the sessions directory, including the Hub database.
+From the repository root, run `mix helyx.import /absolute/path/to/sessions`.
+The command reads version 1 files in the project and child directories. It
+preserves session ids and source files. Each session is one SQLite transaction.
+It skips existing ids. Check any reported errors before restarting the server.
+Keep the backup until you have resumed and checked your sessions.

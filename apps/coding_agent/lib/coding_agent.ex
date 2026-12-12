@@ -54,6 +54,7 @@ defmodule CodingAgent do
     Helyx.Tool.Preview,
     Helyx.Tool.RenderHTML,
     Helyx.Hook.Checkpoint,
+    CodingAgent.Permissions,
     Helyx.Hook.Notify
   ]
 

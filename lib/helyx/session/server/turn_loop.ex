@@ -148,7 +148,15 @@ defmodule Helyx.Session.Server.TurnLoop do
       do: progress(Wait.cleanup(state, message))
 
   defp begin_turn(%State{} = state, users) do
-    turn = %Turn{id: Id.new(), model: state.model, provider: state.provider}
+    # The opening prompt already has a durable id in history and live events.
+    # Clients can join checkpoints on that id even when other turns failed.
+    id =
+      case users do
+        [%Helyx.Message{id: id} | _] when is_binary(id) -> id
+        _ -> Id.new()
+      end
+
+    turn = %Turn{id: id, model: state.model, provider: state.provider}
     state = Steering.open(open_turn(Steering.count(state, users), turn, %{}))
     call_provider(Enum.reduce(users, state, &Records.append_user(&2, &1)))
   end

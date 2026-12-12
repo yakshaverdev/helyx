@@ -413,5 +413,6 @@ defmodule Helyx.HarnessIO.ACP do
   defp open(%State{next_id: rpc_id} = state, method),
     do: {rpc_id, %{state | next_id: rpc_id + 1, due: Map.put(state.due, rpc_id, method)}}
 
-  defp send_line(state, map), do: HarnessIO.write(state, [JSON.encode!(map), "\n"])
+  defp send_line(state, map),
+    do: HarnessIO.write(state, [JSON.encode!(Map.put(map, :jsonrpc, "2.0")), "\n"])
 end

@@ -62,7 +62,7 @@ pub fn message(session: &str, text: &str, kind: &str) -> Result<Operation, Strin
 }
 
 /// A start in `cwd`. With `worktree`, the session runs in a new worktree on
-/// the branch `helyx/<branch>`, at `base`, or at the remote default branch
+/// the branch `helyx/<branch>`, at `base`, or at the local HEAD
 /// when no base is given.
 pub fn start(
     cwd: &str,
@@ -70,23 +70,28 @@ pub fn start(
     worktree: bool,
     base: Option<&str>,
     branch: &str,
+    modes: (Option<PermissionMode>, Option<InteractionMode>),
+    effort: Option<&str>,
 ) -> Result<Operation, String> {
     if cwd.trim().is_empty() {
         return Err("choose a project folder to start a thread".to_owned());
     }
-    let model = model.filter(|model| !model.is_empty());
-    match worktree {
-        false => Operation::start(cwd, model),
-        true => {
-            let base = base.map(str::trim).filter(|base| !base.is_empty());
-            let worktree = NewWorktree {
-                branch: branch.to_owned(),
-                base: base.map(str::to_owned),
-                start_from_origin: base.is_none(),
-            };
-            Operation::start_worktree(cwd, model, worktree)
-        }
-    }
+    let tree = worktree.then(|| NewWorktree {
+        branch: branch.to_owned(),
+        base: base
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        start_from_origin: false,
+    });
+    Operation::start_with(
+        cwd,
+        model.filter(|s| !s.is_empty()),
+        tree,
+        modes.0,
+        modes.1,
+        effort,
+    )
     .map_err(invalid)
 }
 
@@ -217,26 +222,35 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_start_without_a_base_starts_from_origin() {
+    fn a_worktree_start_without_a_base_starts_at_local_head() {
         let branch = worktree_branch(42);
         assert_eq!(
-            start("/r", Some(""), true, Some(" "), &branch).unwrap(),
+            start("/r", Some(""), true, Some(" "), &branch, (None, None), None).unwrap(),
             Operation::start_worktree(
                 "/r",
                 None,
                 NewWorktree {
                     branch: "thread-42".into(),
                     base: None,
-                    start_from_origin: true,
+                    start_from_origin: false,
                 }
             )
             .unwrap()
         );
         assert_eq!(
-            start("/r", Some("a/b"), false, Some("main"), &branch).unwrap(),
+            start(
+                "/r",
+                Some("a/b"),
+                false,
+                Some("main"),
+                &branch,
+                (None, None),
+                None
+            )
+            .unwrap(),
             Operation::start("/r", Some("a/b")).unwrap()
         );
-        assert!(start(" ", None, false, None, &branch).is_err());
+        assert!(start(" ", None, false, None, &branch, (None, None), None).is_err());
     }
 
     #[test]

@@ -63,6 +63,8 @@ defmodule Helyx.Session.Server.Events do
       older: page.older,
       turn: turn(state.phase),
       model: ModelRef.to_string(state.model),
+      permission_mode: state.init.permission_mode,
+      interaction_mode: state.init.interaction_mode,
       queue: Queue.counts(state.queue),
       persisting: match?({:saving, _}, state.save),
       usage: usage,

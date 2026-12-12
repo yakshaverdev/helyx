@@ -52,11 +52,7 @@ defmodule Helyx.Search do
           skip_globs() ++
           ["--", args["pattern"], target]
 
-      case run_rg(rg, rg_args, cwd) do
-        {:ok, ""} -> {:ok, "no match"}
-        {:ok, output} -> {:ok, format_grep(output, args["limit"])}
-        {:error, reason} -> {:error, reason}
-      end
+      run_rg(rg, rg_args, cwd, :grep, args["limit"])
     end
   end
 
@@ -69,11 +65,7 @@ defmodule Helyx.Search do
           skip_globs() ++
           [target]
 
-      case run_rg(rg, rg_args, cwd) do
-        {:ok, ""} -> {:ok, "no match"}
-        {:ok, output} -> {:ok, format_find(output, args["limit"])}
-        {:error, reason} -> {:error, reason}
-      end
+      run_rg(rg, rg_args, cwd, :find, args["limit"])
     end
   end
 
@@ -113,73 +105,80 @@ defmodule Helyx.Search do
 
   defp skip_globs, do: Enum.flat_map(@skipped, &["--glob", "!#{&1}/**"])
 
-  defp run_rg(rg, args, cwd) do
+  defmodule Output do
+    @moduledoc false
+    defstruct [:kind, :left, :bytes, partial: "", lines: [], count: 0]
+
+    defimpl Collectable do
+      def into(output) do
+        {output,
+         fn
+           acc, {:cont, chunk} -> collect(acc, chunk)
+           acc, :done -> finish(acc)
+           _, :halt -> :ok
+         end}
+      end
+
+      defp collect(acc, chunk) do
+        case :binary.split(chunk, "\n") do
+          [part] -> append(acc, part)
+          [part, rest] -> acc |> append(part) |> finish() |> collect(rest)
+        end
+      end
+
+      # Keep only enough bytes for the visible prefix. Count later lines
+      # without retaining the port buffers they came from.
+      defp append(acc, part) do
+        cap = if acc.left == 0, do: 1, else: Helyx.Search.budget() + 3
+        n = min(byte_size(part), cap - byte_size(acc.partial))
+        %{acc | partial: acc.partial <> binary_part(part, 0, n)}
+      end
+
+      defp finish(%{partial: ""} = acc), do: acc
+
+      defp finish(%{partial: raw} = acc) do
+        line = Helyx.Search.line(acc.kind, String.trim_leading(raw, "./"))
+        bytes = acc.bytes - byte_size(line) - if(acc.lines == [], do: 0, else: 1)
+        acc = %{acc | partial: "", count: acc.count + 1}
+
+        if bytes < 0 or acc.left == 0 do
+          %{acc | left: 0}
+        else
+          %{acc | left: acc.left - 1, bytes: bytes, lines: [line | acc.lines]}
+        end
+      end
+    end
+  end
+
+  defp run_rg(rg, args, cwd, kind, limit) do
+    output = %Output{kind: kind, left: limit, bytes: budget()}
+
     task =
-      Task.async(fn ->
-        System.cmd(rg, args, cd: cwd, stderr_to_stdout: true)
-      end)
+      Task.async(fn -> System.cmd(rg, args, cd: cwd, stderr_to_stdout: true, into: output) end)
 
     case Task.yield(task, @deadline_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {output, 0}} -> {:ok, output}
-      {:ok, {_output, 1}} -> {:ok, ""}
-      {:ok, {error, _code}} -> {:error, String.trim(error)}
+      {:ok, {result, 0}} -> {:ok, format(result)}
+      {:ok, {_, 1}} -> {:ok, "no match"}
+      {:ok, {result, _code}} -> {:error, String.trim(format(result))}
       nil -> {:error, "search timed out after #{@deadline_ms} ms"}
     end
   end
 
-  defp format_grep(output, limit) do
-    lines =
-      output
-      |> String.split("\n", trim: true)
-      |> Enum.map(&(&1 |> String.trim_leading("./") |> trim_line()))
+  defp format(%Output{count: 0}), do: "no match"
 
-    total = length(lines)
-    shown = lines |> Enum.take(limit) |> take_budget(budget())
-    kept = length(shown)
+  defp format(%Output{lines: lines, count: total, kind: kind}) do
+    kept = length(lines)
+    body = lines |> Enum.reverse() |> Enum.join("\n")
+    unit = if kind == :grep, do: "lines", else: "paths"
 
-    body = Enum.join(shown, "\n")
-
-    if kept < total do
-      body <> "\n#{kept} of #{total} lines shown; #{total - kept} more not shown"
-    else
-      body
-    end
+    if kept < total,
+      do: body <> "\n#{kept} of #{total} #{unit} shown; #{total - kept} more not shown",
+      else: body
   end
 
-  defp format_find(output, limit) do
-    paths =
-      output
-      |> String.split("\n", trim: true)
-      |> Enum.map(&String.trim_leading(&1, "./"))
+  @doc false
+  def line(:grep, line) when byte_size(line) > @max_line_bytes,
+    do: Helyx.Text.cap(line, @max_line_bytes, :head) <> @cut_mark
 
-    total = length(paths)
-    shown = paths |> Enum.take(limit) |> take_budget(budget())
-    kept = length(shown)
-
-    body = Enum.join(shown, "\n")
-
-    if kept < total do
-      body <> "\n#{kept} of #{total} paths shown; #{total - kept} more not shown"
-    else
-      body
-    end
-  end
-
-  defp trim_line(line) when byte_size(line) <= @max_line_bytes, do: line
-  defp trim_line(line), do: Helyx.Text.cap(line, @max_line_bytes, :head) <> @cut_mark
-
-  defp take_budget(lines, max_bytes) do
-    {kept, _used} =
-      Enum.reduce_while(lines, {[], 0}, fn line, {acc, used} ->
-        size = byte_size(line) + if(acc == [], do: 0, else: 1)
-
-        if used + size <= max_bytes do
-          {:cont, {[line | acc], used + size}}
-        else
-          {:halt, {acc, used}}
-        end
-      end)
-
-    Enum.reverse(kept)
-  end
+  def line(_, line), do: line
 end

@@ -78,6 +78,18 @@ async function connected() {
   return ctx;
 }
 
+describe("new thread permissions", () => {
+  it("uses supervision for a repair chat without product fields", async () => {
+    const { store, bridge } = await connected();
+    const start = vi.spyOn(bridge, "startSessionWith");
+    const request = { cwd: "/repo", model: null, prompt: "Repair", effort: null };
+    await store.startThread(request);
+    expect(start).toHaveBeenCalledWith("/repo", null, null, "supervised", null);
+    await store.startThread({ ...request, permission: "autoAcceptEdits" });
+    expect(start).toHaveBeenLastCalledWith("/repo", null, null, "autoAcceptEdits", null);
+  });
+});
+
 describe("send", () => {
   it("clears the draft, keeps the send pending, and drops it at its outcome", async () => {
     const { store } = await connected();

@@ -19,6 +19,7 @@ defmodule Helyx.Session.Snapshot do
       `elapsed_ms`, the milliseconds since the turn started, by the clock
       of the session.
     * `model` – the session's `provider/model` ref.
+    * `permission_mode` and `interaction_mode` – the modes for the next turn.
     * `queue` – the counts of the queued steers and follow-ups, the
       running background runs, and the held and waiting background ends, as
       in `queue_update` (`Helyx.Event`).
@@ -55,7 +56,15 @@ defmodule Helyx.Session.Snapshot do
     :usage,
     :context
   ]
-  defstruct @enforce_keys ++ [asks: [], older: 0, ui_blocks: [], activated: []]
+  defstruct @enforce_keys ++
+              [
+                asks: [],
+                older: 0,
+                ui_blocks: [],
+                activated: [],
+                permission_mode: nil,
+                interaction_mode: nil
+              ]
 
   @type ask :: %{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map()}
 
@@ -74,6 +83,8 @@ defmodule Helyx.Session.Snapshot do
           older: non_neg_integer(),
           turn: turn() | nil,
           model: String.t(),
+          permission_mode: Helyx.Session.permission_mode() | nil,
+          interaction_mode: Helyx.Session.interaction_mode() | nil,
           queue: %{
             steers: non_neg_integer(),
             follow_ups: non_neg_integer(),

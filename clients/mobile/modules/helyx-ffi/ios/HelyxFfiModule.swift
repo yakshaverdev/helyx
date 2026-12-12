@@ -72,8 +72,8 @@ public final class HelyxFfiModule: Module {
     // Operations: each gives the number of its send.
 
     AsyncFunction("startSession") { (cwd: String) -> Double in Double(try self.current().startSession(cwd: cwd)) }
-    AsyncFunction("startSessionWith") { (cwd: String, model: String?, worktree: [String: Any]?) -> Double in
-      Double(try self.current().startSessionWith(cwd: cwd, model: model, worktree: try worktree.map(Decode.worktree)))
+    AsyncFunction("startSessionWith") { (cwd: String, model: String?, worktree: [String: Any]?, permission: String, effort: String?) -> Double in
+      Double(try self.current().startSessionWith(cwd: cwd, model: model, worktree: try worktree.map(Decode.worktree), permission: try Decode.permission(permission), effort: effort))
     }
     AsyncFunction("resumeSession") { (id: String) -> Double in Double(try self.current().resumeSession(id: id)) }
     AsyncFunction("resumeFolder") { (cwd: String) -> Double in Double(try self.current().resumeFolder(cwd: cwd)) }
@@ -120,6 +120,15 @@ public final class HelyxFfiModule: Module {
     }
     AsyncFunction("checkpointsRestore") { (session: String, turnId: String) -> Double in
       Double(try self.current().checkpointsRestore(session: session, turnId: turnId))
+    }
+    AsyncFunction("pushRegister") { (device: String, token: String, platform: String) -> Double in
+      Double(try self.current().pushRegister(device: device, token: token, platform: platform))
+    }
+    AsyncFunction("mobileManifest") { (platform: String) -> Double in
+      Double(try self.current().mobileManifest(platform: platform))
+    }
+    AsyncFunction("mobileHealth") { (version: String, status: String) -> Double in
+      Double(try self.current().mobileHealth(version: version, status: status))
     }
     AsyncFunction("voiceTranscribe") { (audioBase64: String, options: [String: Any]) -> Double in
       Double(try self.current().voiceTranscribe(audioBase64: audioBase64, options: Decode.transcribe(options)))

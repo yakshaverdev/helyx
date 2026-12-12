@@ -59,7 +59,7 @@ defmodule Helyx.Transport.WebSocket.Authorize do
   def proof?(_key, _nonce, _given), do: false
 
   def worker(conn, out, id, op, params, %{authority: authority, auth: auth} = state) do
-    env = Map.take(state, [:core, :push])
+    env = Map.take(state, [:core, :push, :mobile])
 
     if Ops.run?(op) do
       {:ok, fn -> run(conn, out, id, op, params, authority, auth) end}

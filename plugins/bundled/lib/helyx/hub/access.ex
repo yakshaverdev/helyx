@@ -59,12 +59,13 @@ defmodule Helyx.Hub.Access do
   @impl true
   def check(arg, auth, op, params)
       when op in ~w(sessions.live providers.list worktrees.list worktrees.remove
-                    git.diff git.commit git.push voice.transcribe sessions.search
+                    git.diff git.commit git.push voice.transcribe
                     voice.synthesize files.tree files.read),
       do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
-  def check(arg, auth, op, params) when op in ~w(push.register push.unregister),
-    do: passed(Hub.call(arg.hub, {:operator, auth}), params)
+  def check(arg, auth, op, params)
+      when op in ~w(push.register push.unregister mobile.manifest mobile.health),
+      do: passed(Hub.call(arg.hub, {:operator, auth}), params)
 
   def check(arg, auth, "start", %{"cwd" => cwd} = params),
     do: passed(Hub.call(arg.hub, {:start, auth, byte_size(cwd)}), params)
@@ -152,7 +153,7 @@ defmodule Helyx.Hub.Access do
   end
 
   defp resume_core(arg, auth, id) do
-    case Helyx.Sessions.resume(arg.core, id: id) do
+    case Helyx.Sessions.resume(arg.core, id: id, permission_mode: :supervised) do
       {:ok, session, origin} ->
         bind(arg, auth, id, session, origin)
 
@@ -318,6 +319,17 @@ defmodule Helyx.Hub.Access do
       when op in ~w(hub.me hub.tokens.list hub.tokens.revoke hub.projects.list),
       do: after_credential(arg, auth, @bad_params)
 
+  def run(arg, auth, "sessions.search", params) do
+    # Check again after the search in case a token or shared record changed.
+    with {:ok, scope} <- Hub.call(arg.hub, {:search_scope, auth}),
+         {:ok, result} <- Helyx.Transport.WebSocket.Ops.scoped_search(arg.core, params, scope) do
+      readable(arg, auth, result, "items")
+    else
+      {:error, _, _} = response -> response
+      other -> error(other)
+    end
+  end
+
   def run(arg, auth, "sessions.saved", params) do
     case Saved.page(arg, auth, params) do
       {:ok, _page} = ok -> ok
@@ -437,9 +449,6 @@ defmodule Helyx.Hub.Access do
   @impl true
   def result(arg, auth, "sessions.live", _params, result),
     do: readable(arg, auth, result, "sessions")
-
-  def result(arg, auth, "sessions.search", _params, result),
-    do: readable(arg, auth, result, "items")
 
   def result(arg, auth, "start", params, %{"session" => id} = result) do
     start = %{

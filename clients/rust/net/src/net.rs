@@ -185,13 +185,13 @@ pub struct Shared {
     /// `git.push`), oldest first, at most `MAX_GIT_REPLIES`: the host drains
     /// them into its Diff & Git drawer. An error comes as the outcome of the
     /// numbered send.
-    pub git: Vec<Reply>,
+    pub git: Vec<(Option<SendId>, Reply)>,
     /// The `ok` replies of helper ops (`session.aside`, `session.handoff`,
     /// `sessions.search`, `voice.transcribe`, the checkpoint ops, and the
     /// pair ops), oldest first, at most
     /// `MAX_REPLIES`: the host drains them to show side chats, handoff drafts,
     /// search hits, or transcripts.
-    pub replies: Vec<Reply>,
+    pub replies: Vec<(Option<SendId>, Reply)>,
     /// The provider plugins of the server and their models, from the
     /// `providers.list` that each welcome asks.
     pub providers: Vec<Provider>,
@@ -271,16 +271,13 @@ impl Shared {
     }
 
     /// The server answered the request `id`: its line takes the result.
-    fn answered(&mut self, id: &str, result: &Result<Reply, (String, String)>) {
+    fn answered(&mut self, id: &str, result: &Result<Reply, (String, String)>) -> Option<SendId> {
         // The ids of a connection count from 0, and only a request of the
         // current connection waits, so a pending line is the one.
-        let Some(line) = self
+        let line = self
             .requests
             .iter_mut()
-            .find(|line| line.id == id && line.state == RequestState::Pending)
-        else {
-            return;
-        };
+            .find(|line| line.id == id && line.state == RequestState::Pending)?;
         line.state = match result {
             Ok(_) => RequestState::Ok,
             Err((code, text)) => RequestState::Error {
@@ -297,6 +294,7 @@ impl Shared {
             };
             self.outcome(send, outcome);
         }
+        send
     }
 
     /// The connection ended with these requests in flight: each line is
@@ -741,7 +739,7 @@ fn connection(
                         }
                         continue;
                     }
-                    guard.answered(&id, &result);
+                    let send = guard.answered(&id, &result);
                     // The reply ends the page on its way, ok or not: the mode
                     // belongs to this request, not to the latest one.
                     let current = (guard.saved_page.as_ref()).is_some_and(|(page, _)| page == &id);
@@ -780,12 +778,13 @@ fn connection(
                             if guard.git.len() == MAX_GIT_REPLIES {
                                 guard.git.remove(0);
                             }
-                            guard.git.push(reply);
+                            guard.git.push((send, reply));
                         }
                         Ok(
                             reply @ (Reply::Aside(_)
                             | Reply::Handoff { .. }
                             | Reply::SessionsSearch(_)
+                            | Reply::MobileManifest(_)
                             | Reply::Transcript(_)
                             | Reply::CheckpointsList(_)
                             | Reply::CheckpointsDiff { .. }
@@ -797,7 +796,7 @@ fn connection(
                             if guard.replies.len() == MAX_REPLIES {
                                 guard.replies.remove(0);
                             }
-                            guard.replies.push(reply);
+                            guard.replies.push((send, reply));
                         }
                         _ => {}
                     }
@@ -945,7 +944,24 @@ fn host_gone(shared: &Mutex<Shared>, commands: &Receiver<Command>) -> bool {
 /// One command of the host: its frames.
 fn apply(shared: &mut Shared, command: Command) -> Vec<String> {
     match command {
-        Command::Follow(session) => follow(shared, &session),
+        Command::Follow(session) => {
+            let stopped = shared
+                .client
+                .records()
+                .rows()
+                .iter()
+                .find(|r| r.session == session)
+                .map(|r| r.status == helyx_client_core::records::Status::Stopped)
+                .unwrap_or_else(|| {
+                    shared.saved.iter().any(|s| s.id == session)
+                        && !shared.live.iter().any(|s| s.id == session)
+                });
+            if stopped {
+                perform(shared, None, Operation::resume(&session))
+            } else {
+                follow(shared, &session)
+            }
+        }
         Command::Operation { send, operation } => perform(shared, send, operation),
         Command::Saved { after } => saved(shared, after),
         Command::Live => live(shared),
@@ -1208,6 +1224,35 @@ mod tests {
         let line = label(&long);
         assert_eq!(line, format!("prompt \"{}\"", "a".repeat(39)));
         assert_eq!(first_line(&"a".repeat(100), MAX_LABEL_BYTES).len(), 40);
+    }
+
+    #[test]
+    fn selecting_a_saved_session_after_restart_requests_resume_first() {
+        let mut shared = Shared::new();
+        shared
+            .client
+            .connect(helyx_client_core::handshake::Credential::none());
+        shared
+            .client
+            .receive(
+                r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
+            )
+            .unwrap();
+        shared
+            .client
+            .receive(r#"{"type":"welcome","protocol":17}"#)
+            .unwrap();
+        shared.saved.push(helyx_client_core::frame::SavedSession {
+            id: "s1".into(),
+            cwd: "/tmp".into(),
+            model: "fake/echo".into(),
+            mtime: 1,
+            prompt: "q".into(),
+        });
+        let frames = super::apply(&mut shared, super::Command::Follow("s1".into()));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(line(&shared, 0).op, "resume");
+        assert!(frames[0].contains(r#""id":"s1""#));
     }
 
     #[test]

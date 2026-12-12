@@ -291,6 +291,52 @@ export class Store {
     this.deps.bridge.becameActive().catch(() => {});
   }
 
+  async registerPush(device: string, token: string, platform: string): Promise<void> {
+    await this.deps.bridge.pushRegister(device, token, platform);
+  }
+
+  // Subscribe before sending because a native snapshot may beat the send id.
+  async mobileRequest(platform: string, health?: { version: string; status: string }): Promise<unknown> {
+    const server = this.state.server;
+    if (!server) throw new Error("Pair with a server first.");
+    const bridge = this.deps.bridge;
+    return new Promise((resolve, reject) => {
+      let send: number | undefined;
+      const early: Snapshot[] = [];
+      const finish = (err?: string, value?: unknown) => {
+        stop();
+        this.deps.clearTimer(timer);
+        if (err) reject(new Error(err));
+        else resolve(value);
+      };
+      const check = (snapshot: Snapshot) => {
+        if (server !== this.state.server) return finish("The server changed.");
+        if (send === undefined) {
+          early.push(snapshot);
+          if (early.length > 16) early.shift();
+          return;
+        }
+        const outcome = snapshot.outcomes.find((o) => o.send === send)?.outcome;
+        if (outcome?.type === "failed") return finish(outcome.reason);
+        if (health && outcome?.type === "ok") return finish();
+        for (const reply of snapshot.replies) {
+          if (reply.type === "mobileManifest" && reply.send === send) {
+            try { finish(undefined, JSON.parse(reply.json)); }
+            catch { finish("Invalid mobile manifest."); }
+          }
+        }
+      };
+      const stop = this.subscribe(() => check(this.state.snapshot));
+      const timer = this.deps.setTimer(() => finish("Mobile request timed out."), 12000);
+      const request = health ? bridge.mobileHealth(health.version, health.status) : bridge.mobileManifest(platform);
+      request.then((id) => {
+        send = id;
+        early.forEach(check);
+        early.length = 0;
+      }, (e) => finish(reason(e)));
+    });
+  }
+
   // Snapshots.
 
   private onSnapshot(snapshot: Snapshot) {
@@ -418,7 +464,7 @@ export class Store {
 
   async startThread(request: StartRequest): Promise<number | null> {
     try {
-      const send = await this.deps.bridge.startSessionWith(request.cwd, request.model, request.worktree ?? null);
+      const send = await this.deps.bridge.startSessionWith(request.cwd, request.model, request.worktree ?? null, request.permission ?? "supervised", request.effort);
       if (request.model) this.rememberModel(request.model);
       return send;
     } catch (error) {
@@ -427,10 +473,8 @@ export class Store {
     }
   }
 
-  /** Sends the first prompt and the start modes of a new thread, once the server follows it. */
+  /** Sends the first prompt of a new thread, once the server follows it. */
   async afterStart(session: string, request: StartRequest): Promise<void> {
-    if (request.permission) await this.deps.bridge.setMode(session, request.permission, null).catch(() => {});
-    if (request.model && request.effort) await this.deps.bridge.setModelWithEffort(session, request.model, request.effort).catch(() => {});
     if (request.prompt.trim()) await this.send(session, request.prompt, false);
   }
 

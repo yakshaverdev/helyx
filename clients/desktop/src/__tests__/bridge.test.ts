@@ -134,13 +134,13 @@ describe("mapSnapshot", () => {
     expect("legacy" in info["small-4"]).toBe(false);
   });
 
-  it("maps the followed session with its modes and its effort from the client memory", () => {
+  it("uses the server modes for a followed session and never guesses missing access", () => {
     const memory = createClientMemory();
     const plain = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
-    expect(plain).toMatchObject({ session: "s1", turn: null, effort: null, modes: { permission: "auto_accept_edits", interaction: "default" }, queue: { steers: 1, follow_ups: 2 }, usage: { context_tokens: 1000, context_window: 200_000 } });
-    memory.modes.set("s1", { permission: "full_access", interaction: "plan" });
+    expect(plain).toMatchObject({ session: "s1", turn: null, effort: null, modes: { permission: "Unknown", interaction: "Unknown" }, queue: { steers: 1, follow_ups: 2 }, usage: { context_tokens: 1000, context_window: 200_000 } });
+    const live = { ...session(false), permissionMode: "full_access", interactionMode: "plan" };
     memory.efforts.set("s1", "High");
-    const set = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
+    const set = mapSnapshot(snapshot({ followed: "s1", session: live }), memory).followed!;
     expect(set.modes).toEqual({ permission: "full_access", interaction: "plan" });
     expect(set.effort).toBe("High");
   });
@@ -211,6 +211,25 @@ describe("the Tauri bridge", () => {
     expect((await bridge.getSnapshot()).followed?.modes).toEqual({ permission: "full_access", interaction: "plan" });
   });
 
+  it("drops a previous mode when the same session resumes in a new instance", async () => {
+    const bridge = createTauriBridge();
+    raw.session = { ...session(false), instanceId: "one", permissionMode: "supervised" };
+    await bridge.getSnapshot();
+    await bridge.setMode("s1", { permission: "full_access" });
+    expect((await bridge.getSnapshot()).followed?.modes.permission).toBe("full_access");
+    raw = { ...raw, session: { ...session(false), instanceId: "two", permissionMode: "supervised" } };
+    expect((await bridge.getSnapshot()).followed?.modes.permission).toBe("supervised");
+  });
+
+  it("keeps the server mode after a refused change", async () => {
+    const bridge = createTauriBridge();
+    raw.session = { ...session(false), instanceId: "one", permissionMode: "supervised" };
+    raw.outcomes.push({ send: 1, state: "failed", reason: "forbidden" });
+    await bridge.getSnapshot();
+    await expect(bridge.setMode("s1", { permission: "full_access" })).rejects.toThrow("forbidden");
+    expect((await bridge.getSnapshot()).followed?.modes.permission).toBe("supervised");
+  });
+
   it("starts a session with a folder, a worktree, and modes", async () => {
     const bridge = createTauriBridge();
     await bridge.getSnapshot();
@@ -226,7 +245,18 @@ describe("the Tauri bridge", () => {
     await bridge.getSnapshot();
     void bridge.startSession({ prompt: "Go", model: "kestrel/large-4" });
     await vi.waitFor(() => expect(last()?.command).toBe("start_session"));
-    expect(last().args).toEqual({ cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", worktree: false, base: null, permissionMode: null, interactionMode: null, prompt: "Go" });
+    expect(last().args).toEqual({ cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", worktree: false, base: null, permissionMode: "auto_accept_edits", interactionMode: null, prompt: "Go" });
+  });
+
+  it("matches out of order diff replies by send id", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    raw.replies.push(
+      { send: 2, seq: 1, kind: "git_diff", diff: "branch", truncated: false, files: [] },
+      { send: 1, seq: 2, kind: "git_diff", diff: "local", truncated: false, files: [] },
+    );
+    const results = await Promise.all([bridge.gitDiff("/r", "uncommitted"), bridge.gitDiff("/r", "branch")]);
+    expect(results.map((r) => r.diff)).toEqual(["local", "branch"]);
   });
 
   it("sends the Git and checkpoint commands and reads their replies", async () => {
@@ -234,34 +264,34 @@ describe("the Tauri bridge", () => {
     await bridge.getSnapshot();
     const reply = (entry: RawAppSnapshot["replies"][number]) => raw.replies.push(entry);
 
-    reply({ seq: 1, kind: "git_diff", diff: "", truncated: false, files: [] });
+    reply({ send: 1, seq: 1, kind: "git_diff", diff: "", truncated: false, files: [] });
     await expect(bridge.gitDiff("/code/x", "branch")).resolves.toEqual({ diff: "", truncated: false, files: [] });
     expect(last()).toEqual({ command: "git_diff", args: { cwd: "/code/x", scope: "branch", base: null } });
 
-    reply({ seq: 2, kind: "git_commit", sha: "4be1d07" });
-    await expect(bridge.gitCommit("/code/x", "feat: x")).resolves.toBe("4be1d07");
-    expect(last()).toEqual({ command: "git_commit", args: { cwd: "/code/x", message: "feat: x", paths: null } });
+    reply({ send: 2, seq: 2, kind: "git_commit", sha: "4be1d07" });
+    await expect(bridge.gitCommit("/code/x", "feat: x", ["x"])).resolves.toBe("4be1d07");
+    expect(last()).toEqual({ command: "git_commit", args: { cwd: "/code/x", message: "feat: x", paths: ["x"] } });
 
-    reply({ seq: 3, kind: "git_push", output: "pushed" });
+    reply({ send: 3, seq: 3, kind: "git_push", output: "pushed" });
     await expect(bridge.gitPush("/code/x")).resolves.toBe("pushed");
     expect(last()).toEqual({ command: "git_push", args: { cwd: "/code/x" } });
 
-    reply({ seq: 4, kind: "checkpoints_list", checkpoints: [{ turnId: "t1", refName: "refs/helyx/checkpoints/s1/t1", sha: "9f2c41a", createdAt: 5 }] });
+    reply({ send: 4, seq: 4, kind: "checkpoints_list", checkpoints: [{ turnId: "t1", refName: "refs/helyx/checkpoints/s1/t1", sha: "9f2c41a", createdAt: 5 }] });
     await expect(bridge.checkpointsList("s1")).resolves.toEqual([{ turn_id: "t1", ref_name: "refs/helyx/checkpoints/s1/t1", sha: "9f2c41a", created_at: 5 }]);
     expect(last()).toEqual({ command: "checkpoints_list", args: { sessionId: "s1" } });
 
-    reply({ seq: 5, kind: "checkpoints_diff", diff: "d", truncated: false });
+    reply({ send: 5, seq: 5, kind: "checkpoints_diff", diff: "d", truncated: false });
     await bridge.checkpointsDiff("s1", "t1", "t2");
     expect(last()).toEqual({ command: "checkpoints_diff", args: { sessionId: "s1", from: "t1", to: "t2" } });
-    reply({ seq: 6, kind: "checkpoints_diff", diff: "d", truncated: false });
+    reply({ send: 6, seq: 6, kind: "checkpoints_diff", diff: "d", truncated: false });
     await bridge.checkpointsDiff("s1", "t1");
     expect(last().args).toEqual({ sessionId: "s1", from: "t1", to: null });
 
-    reply({ seq: 7, kind: "checkpoints_restore", turnId: "t1" });
+    reply({ send: 7, seq: 7, kind: "checkpoints_restore", turnId: "t1" });
     await bridge.checkpointsRestore("s1", "t1");
     expect(last()).toEqual({ command: "checkpoints_restore", args: { sessionId: "s1", turnId: "t1" } });
 
-    reply({ seq: 8, kind: "sessions_search", hits: [] });
+    reply({ send: 8, seq: 8, kind: "sessions_search", hits: [] });
     await expect(bridge.searchSessions("race")).resolves.toEqual([]);
     expect(last()).toEqual({ command: "search_sessions", args: { query: "race", limit: 25 } });
   });
@@ -269,10 +299,10 @@ describe("the Tauri bridge", () => {
   it("reads the answer of /btw and the prompt of /handoff from the replies", async () => {
     const bridge = createTauriBridge();
     await bridge.getSnapshot();
-    raw.replies.push({ seq: 1, kind: "aside", text: "Short answer" });
+    raw.replies.push({ send: 1, seq: 1, kind: "aside", text: "Short answer" });
     await expect(bridge.sendMessage("s1", "Why?", "aside")).resolves.toEqual({ kind: "aside", answer: "Short answer" });
     expect(last().args).toEqual({ sessionId: "s1", text: "Why?", kind: "aside" });
-    raw.replies.push({ seq: 2, kind: "handoff", prompt: "Continue", sourceSession: "s1" });
+    raw.replies.push({ send: 2, seq: 2, kind: "handoff", prompt: "Continue", sourceSession: "s1" });
     await expect(bridge.sendMessage("s1", "", "handoff")).resolves.toEqual({ kind: "handoff", prompt: "Continue", source_session: "s1" });
   });
 

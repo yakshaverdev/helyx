@@ -19,6 +19,13 @@ defmodule Helyx.Tool.GrepTest do
     full
   end
 
+  test "counts discarded matches across many chunks with a one-line limit", %{tmp_dir: dir} do
+    write(dir, "many", String.duplicate("hit\n", 100_000))
+
+    assert run(%{"pattern" => "hit", "limit" => 1}, dir) ==
+             "many:1:hit\n1 of 100000 lines shown; 99999 more not shown"
+  end
+
   test "validates required, typed, and bounded arguments", %{tmp_dir: dir} do
     assert {:error, "pattern is required"} = Grep.run(%{}, dir)
     assert {:error, "pattern must be a string"} = Grep.run(%{"pattern" => 1}, dir)

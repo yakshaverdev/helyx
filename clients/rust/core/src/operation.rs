@@ -109,6 +109,9 @@ enum Request {
         cwd: String,
         model: Option<String>,
         worktree: Option<NewWorktree>,
+        permission: Option<PermissionMode>,
+        interaction: Option<InteractionMode>,
+        effort: Option<String>,
     },
     /// A `resume` of a session id.
     Resume {
@@ -170,6 +173,18 @@ enum Request {
     RecordsSubscribe,
     RecordsUnsubscribe,
     /// A transcription of base64 audio with the transcriber of the server.
+    PushRegister {
+        device: String,
+        token: String,
+        platform: String,
+    },
+    MobileManifest {
+        platform: String,
+    },
+    MobileHealth {
+        version: String,
+        status: String,
+    },
     VoiceTranscribe {
         audio: String,
         options: Transcribe,
@@ -558,30 +573,44 @@ impl Operation {
     /// A `start` of a new session in `cwd`, with the default model of the
     /// server when `model` is none.
     pub fn start(cwd: &str, model: Option<&str>) -> Result<Operation, Invalid> {
-        folder(cwd)?;
-        Ok(Operation(Request::Start {
-            cwd: cwd.to_owned(),
-            model: model.map(str::to_owned),
-            worktree: None,
-        }))
+        Self::start_with(cwd, model, None, None, None, None)
     }
 
-    /// A `start` of a new session in a new git worktree of `cwd`, with the
-    /// checks of `Helyx.Worktree` on its branch and its base.
+    /// Start in a new worktree with server defaults.
     pub fn start_worktree(
         cwd: &str,
         model: Option<&str>,
         worktree: NewWorktree,
     ) -> Result<Operation, Invalid> {
+        Self::start_with(cwd, model, Some(worktree), None, None, None)
+    }
+
+    /// Bind all session options before the first prompt can run.
+    pub fn start_with(
+        cwd: &str,
+        model: Option<&str>,
+        worktree: Option<NewWorktree>,
+        permission: Option<PermissionMode>,
+        interaction: Option<InteractionMode>,
+        effort: Option<&str>,
+    ) -> Result<Operation, Invalid> {
         folder(cwd)?;
-        branch(&worktree.branch)?;
-        if let Some(base) = &worktree.base {
-            commit(base)?;
+        if let Some(tree) = &worktree {
+            branch(&tree.branch)?;
+            if let Some(base) = &tree.base {
+                commit(base)?;
+            }
+        }
+        if let Some(value) = effort {
+            effort_level(value)?;
         }
         Ok(Operation(Request::Start {
             cwd: cwd.to_owned(),
             model: model.map(str::to_owned),
-            worktree: Some(worktree),
+            worktree,
+            permission,
+            interaction,
+            effort: effort.map(str::to_owned),
         }))
     }
 
@@ -735,6 +764,25 @@ impl Operation {
         Operation(Request::RecordsUnsubscribe)
     }
 
+    /// Register an Expo destination on the authenticated connection.
+    pub fn push_register(device: String, token: String, platform: String) -> Self {
+        Self(Request::PushRegister {
+            device,
+            token,
+            platform,
+        })
+    }
+
+    /// Get the manifest over the paired connection, including its verification key.
+    pub fn mobile_manifest(platform: String) -> Self {
+        Self(Request::MobileManifest { platform })
+    }
+
+    /// Report a bundle launch using the existing operator credential.
+    pub fn mobile_health(version: String, status: String) -> Self {
+        Self(Request::MobileHealth { version, status })
+    }
+
     /// A `voice.transcribe` of `audio_base64`, the base64 (RFC 4648, with
     /// padding) of the audio bytes.
     pub fn voice_transcribe(audio_base64: &str, options: Transcribe) -> Result<Operation, Invalid> {
@@ -861,6 +909,9 @@ impl Operation {
             Request::Organize { .. } => "session.organize",
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
+            Request::PushRegister { .. } => "push.register",
+            Request::MobileManifest { .. } => "mobile.manifest",
+            Request::MobileHealth { .. } => "mobile.health",
             Request::VoiceTranscribe { .. } => "voice.transcribe",
             Request::SessionsSearch { .. } => "sessions.search",
             Request::Aside { .. } => "session.aside",
@@ -901,6 +952,9 @@ impl Operation {
             | Request::GitPush { .. }
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe
+            | Request::PushRegister { .. }
+            | Request::MobileManifest { .. }
+            | Request::MobileHealth { .. }
             | Request::VoiceTranscribe { .. }
             | Request::SessionsSearch { .. }
             | Request::PairCreate { .. }
@@ -983,10 +1037,22 @@ impl Operation {
                 cwd,
                 model,
                 worktree,
+                permission,
+                interaction,
+                effort,
             } => {
                 let mut pairs: Vec<(String, Json)> = vec![("cwd".to_owned(), cwd.as_str().into())];
                 if let Some(model) = model {
                     pairs.push(("model".to_owned(), model.as_str().into()));
+                }
+                if let Some(mode) = permission {
+                    pairs.push(("permission_mode".to_owned(), mode.as_str().into()));
+                }
+                if let Some(mode) = interaction {
+                    pairs.push(("interaction_mode".to_owned(), mode.as_str().into()));
+                }
+                if let Some(level) = effort {
+                    pairs.push(("effort".to_owned(), level.as_str().into()));
                 }
                 if let Some(worktree) = worktree {
                     pairs.push(("worktree".to_owned(), new_worktree(worktree)));
@@ -1063,6 +1129,22 @@ impl Operation {
                 }
                 Json::Object(pairs)
             }
+            Request::PushRegister {
+                device,
+                token,
+                platform,
+            } => object([
+                ("device_id", device.as_str().into()),
+                ("token", token.as_str().into()),
+                ("platform", platform.as_str().into()),
+            ]),
+            Request::MobileManifest { platform } => {
+                object([("platform", platform.as_str().into())])
+            }
+            Request::MobileHealth { version, status } => object([
+                ("version", version.as_str().into()),
+                ("status", status.as_str().into()),
+            ]),
             Request::VoiceTranscribe { audio, options } => {
                 let mut pairs: Vec<(String, Json)> =
                     vec![("audio".to_owned(), audio.as_str().into())];

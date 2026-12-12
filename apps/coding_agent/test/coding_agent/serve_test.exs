@@ -315,6 +315,9 @@ defmodule CodingAgent.ServeTest do
       task = serve(["--model", "fake/echo"])
       %{"port" => port, "token" => token} = ready(file)
 
+      assert {:ok, hub} = Helyx.Coordinator.hub(Helyx.Core)
+      assert Process.alive?(hub)
+      assert is_pid(Process.whereis(Helyx.Node.Registry))
       socket = WireClient.open(port, token)
 
       assert %{"ok" => true, "result" => %{"user" => %{"name" => "owner"}}} =
@@ -342,6 +345,7 @@ defmodule CodingAgent.ServeTest do
           Helyx.Tool.ScheduleDelete,
           Helyx.Tool.SubscriptionList,
           Helyx.Tool.SubscriptionDelete,
+          CodingAgent.Permissions,
           Helyx.Hook.Notify
         ] do
       assert plugin in plugins
@@ -396,6 +400,21 @@ defmodule CodingAgent.ServeTest do
         platform: "all",
         bundle_binary: "console.log(1)"
       })
+
+    assert %{"ok" => true, "result" => manifest} =
+             WireClient.request(socket, "3", "mobile.manifest", %{"platform" => "ios"})
+
+    assert Helyx.MobileBundle.verify_signature(
+             manifest,
+             "console.log(1)",
+             Helyx.MobileBundle.public_key(bundles)
+           )
+
+    assert %{"ok" => true} =
+             WireClient.request(socket, "4", "mobile.health", %{
+               "version" => "1.0.0",
+               "status" => "healthy"
+             })
 
     response = get.("/mobile/manifest.json")
     assert response.status == 200
@@ -775,6 +794,18 @@ defmodule CodingAgent.ServeTest do
   # their ends.
   @tag capture_log: true
   test "a killed serve process ends the run with 1 and frees the guard", %{server_file: file} do
+    # A forced kill skips the normal cleanup of the VM-wide plugin settings.
+    for key <- [:notify_hook, :coordinator_hubs] do
+      previous = Application.fetch_env(:helyx_plugins, key)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:helyx_plugins, key, value)
+          :error -> Application.delete_env(:helyx_plugins, key)
+        end
+      end)
+    end
+
     task = serve(["--model", "fake/echo"])
     ready(file)
     {server, core, hub, transport} = parts()

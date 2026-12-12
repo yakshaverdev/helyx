@@ -31,7 +31,7 @@ export interface HelyxFfiNative {
   liveSessions(): Promise<void>;
   savedSessions(after: string | null): Promise<void>;
   startSession(cwd: string): Promise<number>;
-  startSessionWith(cwd: string, model: string | null, worktree: NewWorktree | null): Promise<number>;
+  startSessionWith(cwd: string, model: string | null, worktree: NewWorktree | null, permission: PermissionMode, effort: string | null): Promise<number>;
   resumeSession(id: string): Promise<number>;
   resumeFolder(cwd: string): Promise<number>;
   prompt(session: string, text: string): Promise<number>;
@@ -57,6 +57,9 @@ export interface HelyxFfiNative {
   checkpointsList(session: string): Promise<number>;
   checkpointsDiff(session: string, from: string, to: string | null): Promise<number>;
   checkpointsRestore(session: string, turnId: string): Promise<number>;
+  pushRegister(device: string, token: string, platform: string): Promise<number>;
+  mobileManifest(platform: string): Promise<number>;
+  mobileHealth(version: string, status: string): Promise<number>;
   voiceTranscribe(audioBase64: string, options: Transcribe): Promise<number>;
   becameActive(): Promise<void>;
   addListener<E extends keyof Events>(event: E, listener: Events[E]): EventSubscription;
@@ -111,6 +114,9 @@ export function nativeBridge(): Bridge | null {
     checkpointsList: (...a) => m.checkpointsList(...a),
     checkpointsDiff: (...a) => m.checkpointsDiff(...a),
     checkpointsRestore: (...a) => m.checkpointsRestore(...a),
+    pushRegister: (...a) => m.pushRegister(...a),
+    mobileManifest: (...a) => m.mobileManifest(...a),
+    mobileHealth: (...a) => m.mobileHealth(...a),
     voiceTranscribe: (...a) => m.voiceTranscribe(...a),
     becameActive: () => m.becameActive(),
     addSnapshotListener: (listener) => {
