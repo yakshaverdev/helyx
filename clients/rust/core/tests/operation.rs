@@ -584,7 +584,7 @@ fn a_providers_list_reply_gives_each_provider() {
         {"id": "codex", "kind": "harness", "available": true, "models": ["gpt-5"],
          "model_info": [{"id": "gpt-5", "display_name": "gpt-5", "billing": "subscription",
                          "context_window": 400000, "effort_levels": ["low", "high"],
-                         "default_effort": "low"}]}
+                         "default_effort": "low", "legacy": true}]}
     ]}})
     .to_string();
     assert_eq!(
@@ -611,6 +611,7 @@ fn a_providers_list_reply_gives_each_provider() {
                         context_window: Some(400_000),
                         effort_levels: vec!["low".into(), "high".into()],
                         default_effort: Some("low".into()),
+                        legacy: true,
                     }],
                 },
             ]))
@@ -633,6 +634,18 @@ fn a_providers_list_reply_gives_each_provider() {
         {"id": "x", "kind": "api", "available": true, "models": ["m"],
          "model_info": [{"id": "m", "display_name": "m", "billing": "free",
                          "context_window": null, "effort_levels": [], "default_effort": null}]}
+    ]}})
+    .to_string();
+    assert!(client.receive(&reply).is_err());
+    // A `legacy` that is not a boolean is a break.
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client.perform(Operation::providers_list()).unwrap();
+    let reply = json!({"type": "res", "id": id, "ok": true, "result": {"providers": [
+        {"id": "x", "kind": "api", "available": true, "models": ["m"],
+         "model_info": [{"id": "m", "display_name": "m", "billing": "api",
+                         "context_window": null, "effort_levels": [], "default_effort": null,
+                         "legacy": "yes"}]}
     ]}})
     .to_string();
     assert!(client.receive(&reply).is_err());

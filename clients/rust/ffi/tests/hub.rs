@@ -194,6 +194,8 @@ fn the_snapshot_carries_the_inbox_the_providers_and_the_worktrees() {
         vec!["low".to_owned(), "high".to_owned()]
     );
     assert_eq!(info.default_effort, Some("high".into()));
+    // A server that sends no `legacy` gives a current model.
+    assert!(!info.legacy);
     // The worktrees of a folder, with no request line.
     connection.list_worktrees("/r".into()).unwrap();
     let listed = until(&snapshots, &mut ignore, |snapshot| {

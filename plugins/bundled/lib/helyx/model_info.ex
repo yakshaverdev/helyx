@@ -1,6 +1,7 @@
 defmodule Helyx.ModelInfo do
   @moduledoc false
-  # Resolves model context window and USD-per-1M-token pricing from config, falling back to `Catalog`.
+  # Resolves model context window and USD-per-1M-token pricing from config, falling back to `Catalog`,
+  # and gives the human names and the legacy flags of the `providers.list` model listing.
 
   import Helyx.Usage, only: [wire_cost?: 1, wire_window?: 1]
 
@@ -14,8 +15,33 @@ defmodule Helyx.ModelInfo do
           optional(:cache_write) => number(),
           optional(:tiers) => [{pos_integer(), prices()}]
         }
-  @type t :: %__MODULE__{context_window: pos_integer() | nil, prices: prices() | nil}
-  defstruct context_window: nil, prices: nil
+  @type t :: %__MODULE__{
+          context_window: pos_integer() | nil,
+          prices: prices() | nil,
+          name: String.t() | nil
+        }
+  defstruct context_window: nil, prices: nil, name: nil
+
+  # A provider with this many models or fewer shows them all.
+  @max_short_list 4
+  # Words that follow a GPT version as a variant ("GPT-4.1 Mini"), not as part of its name ("GPT-6.2-Sol").
+  @gpt_variants ~w(mini nano pro turbo chat latest max plus lite flash preview instruct audio
+                   search realtime transcribe tts image vision thinking high low medium large
+                   small free exp)
+  @brands %{
+    "gpt" => "GPT",
+    "deepseek" => "DeepSeek",
+    "glm" => "GLM",
+    "minimax" => "MiniMax",
+    "longcat" => "LongCat",
+    "mimo" => "MiMo",
+    "oss" => "OSS",
+    "ai" => "AI",
+    "tts" => "TTS",
+    "vl" => "VL"
+  }
+  @versioned ~r/^([a-z]*)(\d+(?:\.\d+)*)([a-z]*)$/
+  @size ~r/^\d+(?:\.\d+)?[bkmt]$/
 
   @doc false
   @spec lookup(String.t(), String.t() | nil, String.t(), term()) ::
@@ -33,7 +59,8 @@ defmodule Helyx.ModelInfo do
       {:ok,
        %__MODULE__{
          context_window: entry[:context_window] || catalog.context_window,
-         prices: entry[:prices] || catalog.prices
+         prices: entry[:prices] || catalog.prices,
+         name: catalog.name
        }}
     end
   end
@@ -44,20 +71,179 @@ defmodule Helyx.ModelInfo do
   @typedoc "The effort levels of a model and the one it uses by default; `nil` for none."
   @type effort :: {[String.t()], String.t()} | nil
 
-  @doc "The `providers.list` entries of `models`, each with `billing` and `effort`."
+  @doc """
+  The `providers.list` entries of `models`, each with `billing`, `effort`, a human
+  `display_name`, and `legacy` (see `classify_legacy/1`).
+  """
   @spec listing([{String.t(), t()}], billing(), effort()) :: [map()]
   def listing(models, billing, effort \\ nil) do
     {levels, default} = effort || {[], nil}
+    legacy = models |> Enum.map(&elem(&1, 0)) |> classify_legacy()
 
     for {id, info} <- models do
       %{
         id: id,
-        display_name: id,
+        display_name: display_name(id, info.name),
         billing: billing,
         context_window: info.context_window,
         effort_levels: levels,
-        default_effort: default
+        default_effort: default,
+        legacy: MapSet.member?(legacy, id)
       }
+    end
+  end
+
+  @doc """
+  The human name of model `id`: the catalog `name` when it is set and is not the raw id, else
+  a name formatted from the id (`"claude-opus-5-5"` gives `"Claude Opus 5.5"`). A provider
+  prefix (`"openai/"`) is dropped, and a date snapshot goes in parentheses
+  (`"Claude Haiku 4.5 (2025-10-01)"`).
+  """
+  @spec display_name(String.t(), String.t() | nil) :: String.t()
+  def display_name(id, name \\ nil)
+
+  def display_name(id, name) when is_binary(name) do
+    name = String.trim(name)
+    if name in ["", id, model_part(id)], do: format(id), else: name
+  end
+
+  def display_name(id, _name), do: format(id)
+
+  defp format(id) do
+    {base, date} = id |> model_part() |> split_date()
+
+    case {base |> tokens() |> label(), date} do
+      {"", _date} -> id
+      {label, nil} -> label
+      {label, date} -> "#{label} (#{date})"
+    end
+  end
+
+  defp label(["claude" | rest]), do: Enum.join(["Claude" | rest |> merge_minor() |> words()], " ")
+
+  defp label([<<"o", digit, _::binary>> | _] = tokens) when digit in ?0..?9,
+    do: Enum.join(tokens, "-")
+
+  defp label(["gpt", <<digit, _::binary>> = version | rest]) when digit in ?0..?9,
+    do: "GPT-" <> version <> gpt_rest(rest)
+
+  defp label(tokens), do: tokens |> words() |> Enum.join(" ")
+
+  defp gpt_rest([name | rest]) when name not in @gpt_variants,
+    do: "-" <> word(name) <> gpt_rest(rest)
+
+  defp gpt_rest(rest), do: Enum.map_join(rest, &(" " <> word(&1)))
+
+  defp words(tokens), do: Enum.map(tokens, &word/1)
+
+  defp word(token) do
+    lower = String.downcase(token)
+
+    cond do
+      brand = @brands[lower] -> brand
+      Regex.match?(@size, lower) -> String.upcase(token)
+      true -> upcase_first(token)
+    end
+  end
+
+  defp upcase_first(<<first::utf8, rest::binary>>), do: String.upcase(<<first::utf8>>) <> rest
+  defp upcase_first(""), do: ""
+
+  @doc """
+  The ids among `ids` (the models of one provider) that are older than the provider's current
+  generation, so a model picker can put them behind "Show more". With 4 models or fewer none is
+  legacy. A model is legacy when:
+
+    * it is a date snapshot (`-YYYYMMDD` or `-YYYY-MM-DD`) and the list has its undated alias
+      or a later snapshot of it;
+    * its family (`claude`, `gpt`, `gemini`, `o`, ...) has a newer major version
+      (`gpt-4o` next to `gpt-6-sol`);
+    * its family has a version at least half a major version newer in the same major
+      (`gemini-2.0-flash` next to `gemini-2.5-pro`, `claude-opus-4` next to `claude-sonnet-4-5`);
+    * its line (the family and the other words of the id) has a newer version
+      (`claude-opus-5` next to `claude-opus-5-5`, `gpt-5-mini` next to `gpt-5.4-mini`).
+
+  The newest version of a family, or the latest snapshot of an id, is never legacy, so at least
+  one model of a non-empty list stays current.
+  """
+  @spec classify_legacy([String.t()]) :: MapSet.t(String.t())
+  def classify_legacy(ids) when length(ids) <= @max_short_list, do: MapSet.new()
+
+  def classify_legacy(ids) do
+    all = Enum.map(ids, &{&1, generation(&1)})
+
+    for {id, gen} <- all,
+        superseded?(gen, all) or older?(gen.version, all),
+        into: MapSet.new(),
+        do: id
+  end
+
+  defp superseded?(%{date: nil}, _all), do: false
+
+  defp superseded?(%{base: base, date: date}, all),
+    do: Enum.any?(all, fn {_id, gen} -> gen.base == base and (gen.date || "9") > date end)
+
+  defp older?(nil, _all), do: false
+
+  defp older?({family, words, version}, all) do
+    kin = for {_id, %{version: {^family, kin_words, kin}}} <- all, do: {kin_words, kin}
+    [newest_major | _] = newest = kin |> Enum.map(&elem(&1, 1)) |> Enum.max()
+    [major | _] = version
+
+    major < newest_major or
+      (major == newest_major and minor(newest) - minor(version) >= 5) or
+      Enum.any?(kin, fn {kin_words, kin} -> kin_words == words and kin > version end)
+  end
+
+  defp minor([_major, minor | _rest]), do: minor
+  defp minor([_major]), do: 0
+
+  # The base (the id without its date, with its provider prefix), the date, and
+  # `{family, words, version}` from the first version token, or nil for an id with none.
+  defp generation(id) do
+    {base, date} = id |> String.downcase() |> split_date()
+    %{base: base, date: date, version: base |> model_part() |> tokens() |> version()}
+  end
+
+  defp version(tokens) do
+    case Enum.split_while(tokens, &(not version_token?(&1))) do
+      {_before, []} -> nil
+      {before, [token | rest]} -> version(before, tl(Regex.run(@versioned, token)), rest)
+    end
+  end
+
+  # Claude tiers come before the version since Claude 4 (`claude-opus-4-5`) and after it
+  # before (`claude-3-7-sonnet`); all are one family.
+  defp version(["claude" | tiers], ["", number, suffix], rest) do
+    [number | rest] = merge_minor([number | rest])
+    {"claude", tiers ++ ([suffix | rest] -- [""]), numbers(number)}
+  end
+
+  defp version(before, [prefix, number, suffix], rest),
+    do: {Enum.join(before ++ ([prefix] -- [""]), "-"), [suffix | rest] -- [""], numbers(number)}
+
+  defp numbers(number), do: number |> String.split(".") |> Enum.map(&String.to_integer/1)
+
+  defp version_token?(token),
+    do: Regex.match?(@versioned, token) and not Regex.match?(@size, token)
+
+  # Claude ids write a version as two tokens: `claude-3-7-sonnet`, `claude-opus-4-5`.
+  defp merge_minor([major, minor | rest]) do
+    if Regex.match?(~r/^\d{1,2}$/, major) and Regex.match?(~r/^\d{1,2}$/, minor),
+      do: [major <> "." <> minor | rest],
+      else: [major | merge_minor([minor | rest])]
+  end
+
+  defp merge_minor(tokens), do: tokens
+
+  defp model_part(id), do: id |> String.split("/") |> List.last()
+
+  defp tokens(id), do: String.split(id, ~r/[-_:\s]+/, trim: true)
+
+  defp split_date(id) do
+    case Regex.run(~r/^(.+)-(20\d\d)-?(\d\d)-?(\d\d)$/, id) do
+      [_id, base, year, month, day] -> {base, "#{year}-#{month}-#{day}"}
+      nil -> {id, nil}
     end
   end
 

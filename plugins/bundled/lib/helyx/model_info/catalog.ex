@@ -17,6 +17,7 @@ defmodule Helyx.ModelInfo.Catalog do
   @max_fetch_ms @day_s * 1000
   @max_id_bytes 256
   @max_etag_bytes 256
+  @max_name_bytes 256
   @price_keys %{
     "input" => :input,
     "output" => :output,
@@ -110,7 +111,7 @@ defmodule Helyx.ModelInfo.Catalog do
     for {model, entry} <- models,
         id?(model),
         entry = entry(entry),
-        entry != %Helyx.ModelInfo{},
+        entry.context_window != nil or entry.prices != nil,
         into: %{} do
       {model, entry}
     end
@@ -118,10 +119,23 @@ defmodule Helyx.ModelInfo.Catalog do
 
   defp id?(id), do: is_binary(id) and byte_size(id) in 1..@max_id_bytes
 
-  defp entry(entry) when is_map(entry),
-    do: %Helyx.ModelInfo{context_window: window(entry["limit"]), prices: prices(entry["cost"])}
+  defp entry(entry) when is_map(entry) do
+    %Helyx.ModelInfo{
+      context_window: window(entry["limit"]),
+      prices: prices(entry["cost"]),
+      name: name(entry["name"])
+    }
+  end
 
   defp entry(_entry), do: %Helyx.ModelInfo{}
+
+  # The display name of models.dev; a cache written before names were kept has none.
+  defp name(name) when is_binary(name) and byte_size(name) <= @max_name_bytes do
+    name = String.trim(name)
+    if name != "" and String.printable?(name), do: name
+  end
+
+  defp name(_name), do: nil
 
   defp window(%{"context" => context}) when wire_window?(context), do: context
   defp window(_limit), do: nil
@@ -159,6 +173,7 @@ defmodule Helyx.ModelInfo.Catalog do
   defp json_entry(entry) do
     %{"limit" => entry.context_window && %{"context" => entry.context_window}}
     |> Map.put("cost", entry.prices && json_prices(entry.prices))
+    |> Map.put("name", entry.name)
     |> Map.reject(fn {_key, value} -> value == nil end)
   end
 

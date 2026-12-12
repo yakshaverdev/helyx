@@ -418,8 +418,12 @@ defmodule Helyx.Transport.WebSocketTest do
                "billing" => "subscription",
                "context_window" => _,
                "effort_levels" => ["low", "medium", "high", "xhigh"],
-               "default_effort" => "medium"
+               "default_effort" => "medium",
+               "legacy" => legacy
              } = hd(codex["model_info"])
+
+      assert is_boolean(legacy)
+      assert Enum.any?(codex["model_info"], &(&1["legacy"] == false))
 
       assert available ==
                (System.find_executable("codex") != nil and

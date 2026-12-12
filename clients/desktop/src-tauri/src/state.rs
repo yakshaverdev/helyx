@@ -94,6 +94,8 @@ pub struct ModelInfoView {
     pub context_window: Option<u64>,
     pub effort_levels: Vec<String>,
     pub default_effort: Option<String>,
+    /// Older than the provider's current generation: behind "Show more".
+    pub legacy: bool,
 }
 
 impl ModelInfoView {
@@ -109,6 +111,7 @@ impl ModelInfoView {
             context_window: info.context_window,
             effort_levels: info.effort_levels.clone(),
             default_effort: info.default_effort.clone(),
+            legacy: info.legacy,
         }
     }
 }
@@ -1487,6 +1490,7 @@ mod tests {
             context_window: Some(200_000),
             effort_levels: vec!["low".into(), "high".into()],
             default_effort: Some("high".into()),
+            legacy: true,
         }];
         let shown = serde_json::to_value(ProviderView::visible(&[claude])).unwrap();
         assert_eq!(
@@ -1497,7 +1501,8 @@ mod tests {
                 "billing": "subscription",
                 "contextWindow": 200_000,
                 "effortLevels": ["low", "high"],
-                "defaultEffort": "high"
+                "defaultEffort": "high",
+                "legacy": true
             }])
         );
     }

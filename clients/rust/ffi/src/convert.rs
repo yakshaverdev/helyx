@@ -115,6 +115,7 @@ fn provider(provider: &frame::Provider) -> ffi::Provider {
                 context_window: info.context_window,
                 effort_levels: info.effort_levels.clone(),
                 default_effort: info.default_effort.clone(),
+                legacy: info.legacy,
             })
             .collect(),
     }

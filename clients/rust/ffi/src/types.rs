@@ -172,6 +172,9 @@ pub struct ModelInfo {
     /// The efforts that `set_model_with_effort` takes for the model.
     pub effort_levels: Vec<String>,
     pub default_effort: Option<String>,
+    /// Older than the provider's current generation: a picker puts it behind
+    /// "Show more".
+    pub legacy: bool,
 }
 
 /// A worktree of a repository, from `worktrees.list`.

@@ -829,7 +829,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
       "billing" => Atom.to_string(info.billing),
       "context_window" => info.context_window,
       "effort_levels" => info.effort_levels,
-      "default_effort" => info.default_effort
+      "default_effort" => info.default_effort,
+      "legacy" => Map.get(info, :legacy, false)
     }
   end
 

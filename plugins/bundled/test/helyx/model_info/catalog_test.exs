@@ -278,6 +278,32 @@ defmodule Helyx.ModelInfo.CatalogTest do
       end
     end
 
+    test "the name: trimmed, 1 to 256 printable bytes, else none; a name alone is no entry" do
+      five = %{"limit" => %{"context" => 5}}
+
+      assert kept(Map.put(five, "name", " GPT-4o ")) == %ModelInfo{
+               context_window: 5,
+               name: "GPT-4o"
+             }
+
+      for bad <- ["", "  ", String.duplicate("a", 257), <<0>>, 5, nil] do
+        assert kept(Map.put(five, "name", bad)) == %ModelInfo{context_window: 5}
+      end
+
+      assert kept(%{"name" => "GPT-4o"}) == nil
+    end
+
+    test "json/1 keeps the name, and a cache with no names still loads" do
+      data = %{
+        "openai" => %{"models" => %{"m" => %{"limit" => %{"context" => 5}, "name" => "M"}}}
+      }
+
+      assert Catalog.json(Catalog.slim(data)) == data
+
+      assert Catalog.slim(%{"openai" => %{"models" => %{"m" => %{"limit" => %{"context" => 5}}}}}) ==
+               %{"openai" => %{"m" => %ModelInfo{context_window: 5}}}
+    end
+
     test "the snapshot holds the three catalog ids, and json/1 gives it back from its slim" do
       snapshot = File.read!(Application.app_dir(:helyx_plugins, "priv/models_dev.json"))
       data = JSON.decode!(snapshot)

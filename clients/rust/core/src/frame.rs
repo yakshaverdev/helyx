@@ -4,7 +4,7 @@
 //! request, which the caller keeps by `id`.
 use crate::check::{
     Broken, Checked, boolean, field, id, int_key, int_or_null, list_of, object, one_of, optional,
-    string, string_or_null, strings,
+    optional_bool, string, string_or_null, strings,
 };
 use crate::event::{Event, parse_event};
 use crate::json::Json;
@@ -60,6 +60,9 @@ pub struct ModelInfo {
     /// The efforts of `set_model` and `start` for the model; empty for none.
     pub effort_levels: Vec<String>,
     pub default_effort: Option<String>,
+    /// Older than the provider's current generation: a picker puts it behind
+    /// "Show more". False from a server that sends no `legacy`.
+    pub legacy: bool,
 }
 
 fn parse_model_info(value: &Json) -> Checked<ModelInfo> {
@@ -72,6 +75,7 @@ fn parse_model_info(value: &Json) -> Checked<ModelInfo> {
         context_window: int_or_null(item, "context_window", "model info")?,
         effort_levels: strings(item, "effort_levels", "model info")?,
         default_effort: string_or_null(item, "default_effort", "model info")?.map(str::to_owned),
+        legacy: optional_bool(item, "legacy", "model info")?,
     })
 }
 
