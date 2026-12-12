@@ -5,6 +5,12 @@
 //
 // A contribution is data first. Only a Stage view and an Inspector detail
 // can carry a component of the product.
+//
+// Version 2 (`docs/features/helyx-desktop-v2-design.md`) adds places inside
+// the six regions, and no region: a pick can share the chip of a second pick,
+// a mode can show as a segmented control or in the foot of the model popover,
+// an Inspector summary can carry the body of its card, and a product can name
+// the head of the thread groups and the heading of the new-thread stage.
 
 import type { ComponentType } from "react";
 import type { Bridge } from "../lib/bridge";
@@ -73,6 +79,8 @@ export interface ThreadFacet {
    * `groupDefault` never shows in a row.
    */
   groupDefault?: (project: string | null, api: Pick<ShellApi, "state" | "pref">) => string | null;
+  /** The facet shows in a thread row only, and not in the target strip of a thread. */
+  rowOnly?: boolean;
 }
 
 // --- Context strip ---
@@ -113,6 +121,14 @@ export interface StripPick extends StripBase {
   initial: (ctx: StripContext) => string | null;
   /** A command at the foot of the menu, as `Add project`. */
   action?: { label: string; icon: IconName; command: string };
+  /**
+   * The key of a second pick. This pick then has no chip of its own: its
+   * options are a second part of the menu of that pick, and its value shows
+   * after the value of that pick.
+   */
+  within?: string;
+  /** Why the pick is off now, as a sentence for its tooltip. Null: the pick is on. */
+  off?: (ctx: StripContext) => string | null;
 }
 
 /** A two-state fact before the first prompt. Its values are `on` and `off`. */
@@ -122,7 +138,7 @@ export interface StripToggle extends StripBase {
 }
 
 /**
- * A mode that a session declares, as its permission mode. The trigger shows
+ * A mode that a session declares, as its access mode. The trigger shows
  * before the first prompt and in a thread. A session with no value for the
  * key shows no trigger.
  */
@@ -132,18 +148,34 @@ export interface StripMode extends StripBase {
   initial: (ctx: StripContext) => string;
   /** ⇧Tab moves this mode to its next option. */
   cycle?: boolean;
+  /**
+   * Where the mode shows. `menu`, the default: a trigger in the target strip.
+   * `segmented`: all options side by side in the target strip. `foot`: a
+   * trigger in the foot of the model popover. An elevated value of a `foot`
+   * mode also shows in the bar of the composer, so it is never hidden.
+   */
+  show?: "menu" | "segmented" | "foot";
 }
 
 export type StripContribution = StripPick | StripToggle | StripMode;
 
 // --- Inspector ---
 
+/** The body of an Inspector card, as data. The shell draws it. */
+export type CardBody =
+  | { kind: "facts"; facts: { label: string; value: string; mono?: boolean }[] }
+  | { kind: "files"; files: { path: string; added: number; removed: number }[]; more?: number; action?: string }
+  | { kind: "steps"; items: ChecklistItem[] }
+  | { kind: "lines"; lines: { text: string; state?: string; live?: boolean; mono?: boolean }[] };
+
 export interface InspectorSummary {
   text?: string;
   added?: number;
   removed?: number;
-  /** The agent writes this now: the row shows the ring. */
+  /** The agent writes this now: the head of the card shows the ring. */
   live?: boolean;
+  /** What the card shows under its head. None: the card is its head only. */
+  card?: CardBody;
 }
 
 export interface ChecklistItem {
@@ -173,12 +205,13 @@ export interface InspectorContribution {
   id: string;
   label: string;
   icon: IconName;
-  /** A hook: the summary value of the card row. Null draws no row. */
+  /** A hook: the summary of the card. Null draws no card. */
   useSummary?: (api: ShellApi) => InspectorSummary | null;
   /** The title of the pane, when it differs from the label. */
   title?: (arg: unknown) => string;
   subtitle?: (arg: unknown) => string | null;
-  detail: DetailSchema | ComponentType<InspectorDetailProps>;
+  /** The detail that opens in the pane. None: the card opens nothing. */
+  detail?: DetailSchema | ComponentType<InspectorDetailProps>;
   /** What changed in a turn, in the words of the product. It opens the detail. */
   turnFact?: (turn: TurnView, api: ShellApi) => { text: string; arg?: unknown } | null;
   /** A file path in prose opens this detail, with the path as its argument. */
@@ -208,6 +241,7 @@ export interface SettingsRow {
 export interface SettingsPage {
   id: string;
   name: string;
+  icon?: IconName;
   lede: string;
   rows: SettingsRow[];
 }
@@ -225,8 +259,17 @@ export interface CommandContribution {
   run: (api: ShellApi) => void;
   /** The native menu items that run this command. */
   menu?: MenuId[];
-  /** Shows as an icon button in the head of the sidebar. */
-  sidebar?: boolean;
+  /** Shows as a quiet link under the composer of the new-thread stage, with this text. */
+  quickLink?: string;
+}
+
+// --- The thread groups of the sidebar ---
+
+/** The head that a product gives to the thread groups of the sidebar, as `Projects`. */
+export interface GroupSection {
+  label: string;
+  /** The command that adds a group. While no group exists, it shows as a dashed row with `hint` under it. */
+  add?: { label: string; hint: string; command: string };
 }
 
 // --- Product and registry ---
@@ -241,6 +284,10 @@ export interface Product {
   /** The pages of one settings group, with the name of the product. */
   settings?: SettingsPage[];
   commands?: CommandContribution[];
+  /** The head of the thread groups in the sidebar. */
+  threadGroups?: GroupSection;
+  /** The heading of the new-thread stage, as a question. */
+  heading?: string;
 }
 
 export interface SettingsGroup {
@@ -260,6 +307,10 @@ export interface Registry {
   inspector: InspectorContribution[];
   settings: SettingsGroup[];
   commands: CommandGroup[];
+  /** Not a region: the head of the thread groups, from the first product that names one. */
+  threadGroups: GroupSection | null;
+  /** Not a region: the heading of the new-thread stage, from the first product that names one. */
+  heading: string | null;
 }
 
 export function createRegistry(products: Product[]): Registry {
@@ -270,6 +321,8 @@ export function createRegistry(products: Product[]): Registry {
     inspector: products.flatMap((p) => p.inspector ?? []),
     settings: products.filter((p) => p.settings?.length).map((p) => ({ name: p.name, pages: p.settings! })),
     commands: products.filter((p) => p.commands?.length).map((p) => ({ name: p.name, commands: p.commands! })),
+    threadGroups: products.find((p) => p.threadGroups)?.threadGroups ?? null,
+    heading: products.find((p) => p.heading)?.heading ?? null,
   };
 }
 
@@ -299,9 +352,10 @@ export interface FacetFact {
 
 const fact = (f: ThreadFacet, value: string): FacetFact => ({ key: f.key, label: f.label, icon: f.icon, mono: f.mono, value });
 
-/** The facts of a thread for its Context strip. */
+/** The facts of a thread for its target strip. */
 export function threadFacts(registry: Registry, thread: Thread, state: DesktopState): FacetFact[] {
   return registry.threadFacets.flatMap((f) => {
+    if (f.rowOnly) return [];
     const value = safely(() => f.value(thread, state), null);
     return value ? [fact(f, value)] : [];
   });
@@ -339,11 +393,21 @@ export function stripModes(registry: Registry): StripMode[] {
   return registry.contextStrip.filter((c): c is StripMode => c.kind === "mode");
 }
 
+/** The modes that show in one place, and that the session declares. `menu` is the place of a mode that names none. */
+export function modesAt(registry: Registry, place: NonNullable<StripMode["show"]>, modes: Record<string, string>): StripMode[] {
+  return stripModes(registry).filter((m) => (m.show ?? "menu") === place && modes[m.key] !== undefined);
+}
+
+/** The option that a mode has now. */
+export function currentOption(mode: StripMode, modes: Record<string, string>): ModeOption | undefined {
+  return mode.options.find((o) => o.id === modes[mode.key]);
+}
+
 export function optionsOf(item: StripPick, ctx: StripContext): StripOption[] {
   return safely(() => item.options(ctx), []);
 }
 
-/** The Inspector card holds 8 rows at most and never scrolls. */
+/** The Inspector rail holds the cards of 8 contributions at most. */
 export const INSPECTOR_ROWS = 8;
 
 export function turnFacts(registry: Registry, turn: TurnView, api: ShellApi): { id: string; text: string; arg?: unknown }[] {

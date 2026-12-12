@@ -1,12 +1,11 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { Cite } from "../lib/cites";
 import { isLargePaste } from "../lib/commands";
-import { formatContext, type ModelEntry, type ModelMemory, type ProviderEntry } from "../lib/models";
-import type { Usage } from "../lib/types";
+import type { ModelEntry, ModelMemory, ProviderEntry } from "../lib/models";
 import { Icon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
 import { ProviderIcon } from "./providerIcons";
-import { Menu, isMac, keys, useDismiss } from "./ui";
+import { IconButton, isMac, keys, useDismiss } from "./ui";
 
 export interface ComposerHandle {
   focus: () => void;
@@ -41,21 +40,32 @@ interface ComposerProps {
   setPickerOpen: (open: boolean) => void;
   stashed: boolean;
   queued: number;
-  usage: Usage | null;
   onSaveLargePaste: (text: string) => Promise<string>;
-  /** No context meter: the composer is in a narrow column. */
-  compact?: boolean;
+  /** Opens the file dialog of the system. The paths go in the draft as cites. */
+  onAttach: () => void;
+  /** Starts or stops dictation. None: this build has no dictation, and the button is not there. */
+  onDictate?: () => void;
+  /** The modes at an elevated value that the foot of the model popover holds. Each one shows in the bar, so it is never hidden. */
+  elevated: { key: string; label: string; detail: string }[];
+  /** What a product puts in the foot of the model popover. */
+  pickerFoot?: ReactNode;
+  /** The target strip: the lower part of the card. */
+  tray?: ReactNode;
+  /** The hero of the new-thread stage: a higher text area. */
+  hero?: boolean;
 }
 
 const MAX_HEIGHT = 132;
 
-/** The composer: a floating surface with the text area, the Model chip, the Effort chip, and Send. */
+/**
+ * The composer: one floating card. The text area is at the top. The bar has
+ * `+` on the left, and on the right the Model chip with the thinking level,
+ * then Send. The target strip is the lower part of the card.
+ */
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(p, ref) {
   const area = useRef<HTMLTextAreaElement>(null);
-  const [effortOpen, setEffortOpen] = useState(false);
   const [pasting, setPasting] = useState(false);
   const modelAnchor = useDismiss<HTMLDivElement>(p.pickerOpen, () => p.setPickerOpen(false));
-  const effortAnchor = useDismiss<HTMLSpanElement>(effortOpen, () => setEffortOpen(false));
 
   useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
@@ -116,11 +126,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     p.setDraft(p.draft + files.map((f) => `@${(f as File & { path?: string }).path ?? f.name}`).join(" ") + " ");
   };
 
-  const efforts = p.model?.efforts ?? [];
-  const used = p.usage && p.usage.context_window > 0 ? Math.round((p.usage.context_tokens / p.usage.context_window) * 100) : null;
+  const level = p.model && p.model.efforts.length > 0 ? p.effort : null;
+  const togglePicker = () => (p.catalog.length ? p.setPickerOpen(!p.pickerOpen) : p.onProviders());
 
   return (
-    <div className={`composer ${p.running ? "working" : ""}`} onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
+    <div className={`composer ${p.running ? "working" : ""} ${p.hero ? "tall" : ""}`} onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
       {(p.cites.length > 0 || p.stashed) && (
         <div className="cites">
           {p.cites.map((c) => (
@@ -146,16 +156,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         onPaste={onPaste}
       />
       <div className="cbar">
+        <IconButton icon="plus" label="Attach or cite files" shortcut="⌥⌘A" disabled={p.disabled} onClick={p.onAttach} />
+        <span className="sp" />
+        {p.queued > 0 && <span className="meter num">{p.queued} queued</span>}
         <div className="anchor-wide" ref={modelAnchor}>
+          {p.elevated.map((mode) => (
+            <button key={mode.key} type="button" className="elev" title={`${mode.label}: ${mode.detail}`} onClick={togglePicker}>
+              <Icon name="shieldFill" small />
+              {mode.label}
+            </button>
+          ))}
           <button
             type="button"
-            className="chip"
+            className="mchip"
+            aria-haspopup="dialog"
             aria-expanded={p.pickerOpen}
-            aria-label={`Model: ${p.model?.name ?? "none"}`}
-            onClick={() => (p.catalog.length ? p.setPickerOpen(!p.pickerOpen) : p.onProviders())}
+            aria-label={`Model: ${p.model?.name ?? "none"}${level ? `, thinking level ${level}` : ""}`}
+            onClick={togglePicker}
           >
             {p.model && <ProviderIcon id={p.model.provider} />}
-            <b>{p.model?.name ?? "No model is ready"}</b>
+            <span className="n">{p.model?.name ?? "No model is ready"}</span>
+            {level && <span className="e">· {level}</span>}
             <Icon name="chevD" small />
           </button>
           {p.pickerOpen && (
@@ -163,38 +184,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               catalog={p.catalog}
               providers={p.providers}
               memory={p.memory}
-              current={p.model?.ref ?? null}
-              onPick={(m) => (p.setPickerOpen(false), p.onModel(m), area.current?.focus())}
+              current={p.model}
+              effort={p.effort}
+              onPick={p.onModel}
+              onEffort={p.onEffort}
               onPin={p.onPin}
               onProviders={() => (p.setPickerOpen(false), p.onProviders())}
               onClose={() => (p.setPickerOpen(false), area.current?.focus())}
+              foot={p.pickerFoot}
             />
           )}
         </div>
-        {efforts.length > 0 && p.effort && (
-          <span className="anchor" ref={effortAnchor}>
-            <button type="button" className="chip" aria-expanded={effortOpen} aria-label={`Effort: ${p.effort}`} onClick={() => setEffortOpen((o) => !o)}>
-              <b>{p.effort}</b>
-              <Icon name="chevD" small />
-            </button>
-            {effortOpen && (
-              <Menu
-                label={`Effort for ${p.model!.name}`}
-                items={efforts.map((e) => ({ value: e, label: e }))}
-                value={p.effort}
-                width={168}
-                onPick={(e) => (setEffortOpen(false), p.onEffort(e), area.current?.focus())}
-              />
-            )}
-          </span>
-        )}
-        <span className="sp" />
-        {p.queued > 0 && <span className="meter num">{p.queued} queued</span>}
-        {!p.compact && used !== null && (
-          <span className="meter num" title="Context used">
-            {used}% of {formatContext(p.usage!.context_window)}
-          </span>
-        )}
+        {p.onDictate && <IconButton icon="mic" label="Dictation" shortcut="⇧⌘D" onClick={p.onDictate} />}
         {p.running && !canSend ? (
           <button type="button" className="send stop" aria-label="Interrupt" title="Interrupt  esc" onClick={p.onStop}>
             <Icon name="stop" />
@@ -205,6 +206,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </button>
         )}
       </div>
+      {p.tray}
     </div>
   );
 });

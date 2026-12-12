@@ -18,6 +18,8 @@ export interface ModelInfo {
   context_window?: number;
   /** The effort levels of the model, lowest first. None: the model has no effort. */
   efforts?: string[];
+  /** The model is of an earlier generation. Absent: the server did not say, and the client decides. */
+  legacy?: boolean;
 }
 
 export interface ProviderLimit {

@@ -1,19 +1,24 @@
 /*
  * The tokens of Helyx (`DESIGN.md`). Light is the reference. Dark has the
  * same roles at equal quality. The app sets `data-theme` on the root from the
- * Theme setting, which follows the system by default.
+ * Theme setting, which follows the system by default. An element with
+ * `t-light` or `t-dark` shows one theme on its own, as a preview of Settings
+ * does.
  *
  * The whose-move signal has two layers. A preset sets only the `--move-*`
  * parameters. Each component reads only the role tokens (`--you`, `--agent`),
  * so Settings can offer accent presets and no component changes.
  */
 
-:root {
+:root,
+.t-light {
   /* Ground: neutral, chroma 0.002 or less. */
   --stage: #fdfcfc;
   --shell: #f4f4f2;
   --block: #f4f4f2;
   --float: #ffffff;
+  /* The target strip of the composer, and the rail of the model popover. */
+  --tray: #f9f8f7;
   --hover: #ecebea;
   --selected: #e3e3e1;
   --hover-f: #f1f0ef;
@@ -55,13 +60,24 @@
   --del-ink: #ac2724;
   --del-bg: #fee9e6;
 
+  /* A server that is connected. Green has no other job outside a diff. */
+  --live: #1c8a4a;
+  /* The selected part of a segmented control. */
+  --seg-on: #ffffff;
+  /* The dim layer behind the Settings modal. It has no blur. */
+  --scrim: rgba(25, 24, 23, 0.28);
+  /* The dot grid behind the new-thread hero. */
+  --dot: rgba(25, 24, 23, 0.16);
+
   --shadow: 0 1px 2px rgba(25, 24, 23, 0.06), 0 10px 28px -8px rgba(25, 24, 23, 0.18);
   --shadow-composer: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-hero: 0 1px 2px rgba(25, 24, 23, 0.05), 0 14px 36px -14px rgba(25, 24, 23, 0.2);
+  --shadow-win: 0 1px 2px rgba(25, 24, 23, 0.08), 0 24px 60px -20px rgba(25, 24, 23, 0.28);
 
   --sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
   --mono: "Commit Mono", ui-monospace, "SF Mono", Menlo, monospace;
 
-  /* The setting `Text size` moves Body and Code only. */
+  /* The setting `Text size` moves Body. The settings `Code font` and `Code font size` set `--mono` and `--code-size` on the root. */
   --body-size: 14.5px;
   --code-size: 12px;
 
@@ -73,11 +89,13 @@
   color-scheme: light;
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+.t-dark {
   --stage: #181817;
   --shell: #11100f;
   --block: #21201f;
   --float: #222121;
+  --tray: #1c1b1b;
   --hover: #222121;
   --selected: #2c2b2a;
   --hover-f: #2c2b2a;
@@ -105,7 +123,15 @@
   --del-ink: #fc928a;
   --del-bg: #3f1917;
 
+  --live: #4fcf86;
+  --seg-on: #3a3938;
+  --scrim: rgba(0, 0, 0, 0.44);
+  --dot: rgba(236, 235, 234, 0.13);
+
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 30px -8px rgba(0, 0, 0, 0.65);
+  --shadow-composer: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-hero: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -14px rgba(0, 0, 0, 0.7);
+  --shadow-win: 0 1px 2px rgba(0, 0, 0, 0.5), 0 24px 60px -20px rgba(0, 0, 0, 0.8);
 
   color-scheme: dark;
 }
@@ -178,9 +204,7 @@
 
 :root[data-text="small"] {
   --body-size: 13.5px;
-  --code-size: 11.5px;
 }
 :root[data-text="large"] {
   --body-size: 16px;
-  --code-size: 13px;
 }

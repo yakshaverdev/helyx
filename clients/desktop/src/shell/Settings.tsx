@@ -1,28 +1,43 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { version } from "../../package.json";
 import { BrandMark } from "./BrandMark";
 import { Icon } from "./icons";
 import { ProviderIcon } from "./providerIcons";
 import { searchSettings, type ShellApi, type StripOption } from "./regions";
 import type { ShellControl, ShellGroup, ShellPage, ShellRow } from "./settingsPages";
-import { Menu, keys, useDismiss } from "./ui";
+import { IconButton, Menu, keys, useDismiss } from "./ui";
 
 interface SettingsProps {
   /** The name of the app: `Helyx`, or the name of its product. */
   name: string;
+  version: string;
   groups: ShellGroup[];
   page: string;
   setPage: (id: string) => void;
   api: Pick<ShellApi, "state" | "pref" | "setPref" | "run">;
   /** What a page of the shell draws under its rows, by page id. */
   extras: Record<string, ReactNode>;
+  /** What a row draws under itself, by the slot id of the row. */
+  slots?: Record<string, ReactNode>;
   onClose: () => void;
 }
 
-/** Settings takes the body of the window: the mark of the app, a grouped nav, a search, and pages of rows. */
-export function Settings({ name, groups, page, setPage, api, extras, onClose }: SettingsProps) {
+/** The pages that a query finds: by the name of the page, by its lede, or by one of its rows. */
+export function matchPages(groups: ShellGroup[], query: string): ShellGroup[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return groups;
+  const hit = (g: ShellGroup, p: ShellPage) => [g.name, p.name, p.lede, ...p.rows.flatMap((r) => [r.title, r.sentence])].join(" ").toLowerCase().includes(q);
+  return groups.map((g) => ({ ...g, pages: g.pages.filter((p) => hit(g, p)) })).filter((g) => g.pages.length > 0);
+}
+
+/**
+ * Settings is a modal that floats at the center of the window, on a dim layer
+ * with no blur. The nav has the mark of the app, a search, and the pages in
+ * their groups. Esc, the close button, and a click on the dim layer close it.
+ */
+export function Settings({ name, version, groups, page, setPage, api, extras, slots = {}, onClose }: SettingsProps) {
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
+  const dialog = useDismiss<HTMLDivElement>(true, onClose);
 
   // The `/` key gives the search field the focus.
   useEffect(() => {
@@ -40,84 +55,103 @@ export function Settings({ name, groups, page, setPage, api, extras, onClose }: 
   const q = query.trim();
   const pages = groups.flatMap((g) => g.pages);
   const current = pages.find((p) => p.id === page) ?? pages[0];
+  const found = matchPages(groups, q);
+  const first = found[0]?.pages[0];
   const hits = searchSettings<ShellRow, ShellPage>(groups, q);
+  const open = (id: string) => (setPage(id), setQuery(""));
 
   return (
-    <div className="settings">
-      <nav className="set-nav" aria-label="Settings">
-        <div className="set-brand">
-          <BrandMark tone="brand" />
-          <span className="wordmark">{name.startsWith("Helyx") ? <><b>Helyx</b>{name.slice(5)}</> : name}</span>
-          <span className="num">{version}</span>
-        </div>
-        <label className="field">
-          <Icon name="search" />
-          <input ref={search} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search settings" aria-label="Search settings" autoComplete="off" />
-          <kbd>/</kbd>
-        </label>
-        <div className="sb-list scroll">
-          {groups.map((g) => (
-            <div key={g.name} className="sb-sec">
-              <div className="sb-label">{g.name}</div>
-              {g.pages.map((p) => (
-                <button key={p.id} type="button" className="nav-item" aria-current={!q && current.id === p.id} onClick={() => (setPage(p.id), setQuery(""))}>
-                  {p.name}
-                </button>
-              ))}
-            </div>
-          ))}
-        </div>
-        <div className="sb-foot">
-          <button type="button" className="nav-item" onClick={onClose}>
-            <Icon name="x" />
-            Close settings
-            <span className="num">esc</span>
-          </button>
-        </div>
-      </nav>
-      <div className="set-main scroll">
-        <div className="set-col">
-          {q ? (
+    <div className="modal-scrim">
+      <div className="dialog fresh" ref={dialog} role="dialog" aria-modal="true" aria-label="Settings">
+        <nav className="sm-nav" aria-label="Settings pages">
+          <div className="sm-brand">
+            <BrandMark tone="brand" />
+            <span className="wordmark">{name.startsWith("Helyx") ? <><b>Helyx</b>{name.slice(5)}</> : name}</span>
+            <span className="num">{version}</span>
+          </div>
+          <label className="sm-search">
+            <Icon name="search" small />
+            <input
+              ref={search}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && first && open(first.id)}
+              placeholder="Search settings"
+              aria-label="Search settings"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <kbd>/</kbd>
+          </label>
+          <div className="sm-groups scroll">
+            {found.length === 0 && <p className="sm-none">No page matches “{q}”.</p>}
+            {found.map((g) => (
+              <div key={g.name}>
+                <div className="sm-g">{g.name}</div>
+                {g.pages.map((p) => (
+                  <button key={p.id} type="button" className="sm-item" aria-current={!q && current.id === p.id} onClick={() => open(p.id)}>
+                    {p.icon && <Icon name={p.icon} />}
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </nav>
+        <div className="sm-page scroll">
+          {!q ? (
+            <Page page={current} api={api} extra={extras[current.id]} slots={slots} />
+          ) : hits.length > 0 ? (
             <>
-              <h1>Results</h1>
+              <h2>Results</h2>
               <p className="lede">
-                <span className="num">{hits.length}</span> {hits.length === 1 ? "setting matches" : "settings match"} “{query}”.
+                <span className="num">{hits.length}</span> {hits.length === 1 ? "setting matches" : "settings match"} “{q}”.
               </p>
               {hits.map((h) => <Row key={`${h.page.id}:${h.row.title}`} row={h.row} where={`${h.group} · ${h.page.name}`} api={api} />)}
             </>
+          ) : first ? (
+            <Page page={first} api={api} extra={extras[first.id]} slots={slots} />
           ) : (
-            <Page page={current} api={api} extra={extras[current.id]} />
+            <>
+              <h2>Results</h2>
+              <p className="lede">No setting matches “{q}”.</p>
+            </>
           )}
         </div>
+        <IconButton className="sm-x" icon="x" label="Close settings" shortcut="esc" onClick={onClose} />
       </div>
     </div>
   );
 }
 
-function Page({ page, api, extra }: { page: ShellPage; api: SettingsProps["api"]; extra: ReactNode }) {
+function Page({ page, api, extra, slots }: { page: ShellPage; api: SettingsProps["api"]; extra: ReactNode; slots: Record<string, ReactNode> }) {
   return (
     <>
-      <h1>{page.name}</h1>
+      <h2>{page.name}</h2>
       <p className="lede">{page.lede}</p>
-      {page.rows.map((row) => <Row key={row.title} row={row} api={api} />)}
+      {page.rows.map((row) => <Row key={row.title} row={row} api={api} slot={row.slot ? slots[row.slot] : null} />)}
       {extra}
     </>
   );
 }
 
-function Row({ row, where, api }: { row: ShellRow; where?: string; api: SettingsProps["api"] }) {
+function Row({ row, where, api, slot }: { row: ShellRow; where?: string; api: SettingsProps["api"]; slot?: ReactNode }) {
   return (
-    <div className="srow">
-      <div>
-        {where && <div className="where">{where}</div>}
-        <div className="st">
-          {row.provider && <ProviderIcon id={row.provider} />}
-          {row.title}
+    <>
+      {row.head && !where && <h3 className="s-sub">{row.head}</h3>}
+      <div className="srow">
+        <div>
+          {where && <div className="where">{where}</div>}
+          <div className="st">
+            {row.provider && <ProviderIcon id={row.provider} />}
+            {row.title}
+          </div>
+          <div className="ss">{row.sentence}</div>
         </div>
-        <div className="ss">{row.sentence}</div>
+        <Control control={row.control} label={row.title} api={api} />
+        {slot && <div className="wide">{slot}</div>}
       </div>
-      <Control control={row.control} label={row.title} api={api} />
-    </div>
+    </>
   );
 }
 
@@ -151,6 +185,16 @@ function Control({ control: c, label, api }: { control: ShellControl; label: str
               <i className="a" />
             </button>
           ))}
+        </div>
+      );
+    }
+    case "stepper": {
+      const value = Math.min(c.max, Math.max(c.min, api.pref<number>(c.key)));
+      return (
+        <div className="stepper" role="group" aria-label={label}>
+          <IconButton icon="minus" label="Smaller" disabled={value <= c.min} onClick={() => api.setPref(c.key, value - 1)} />
+          <span className="num">{value} {c.unit}</span>
+          <IconButton icon="plus" label="Larger" disabled={value >= c.max} onClick={() => api.setPref(c.key, value + 1)} />
         </div>
       );
     }

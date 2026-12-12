@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attentionOf, formatDuration, relativeTime, sidebarSections } from "../lib/attention";
+import { attentionOf, formatDuration, hasActivity, relativeTime, sidebarSections, statusWord } from "../lib/attention";
 import { NOW, thread } from "./fixtures";
 
 const PROJECTS = [
@@ -18,18 +18,18 @@ describe("attentionOf", () => {
 });
 
 describe("sidebarSections", () => {
-  it("takes a thread that needs you out of its project group", () => {
+  it("keeps a thread that needs you in its project group", () => {
     const s = sidebarSections(
       [thread({ session: "ask", project: "p1", status: "waiting" }), thread({ session: "idle", project: "p1" }), thread({ session: "other", project: "p2" })],
       PROJECTS,
       NOW,
     );
-    expect(ids(s.needs)).toEqual(["ask"]);
-    expect(ids(s.groups[0].threads)).toEqual(["idle"]);
-    expect(s.groups.flatMap((g) => ids(g.threads))).not.toContain("ask");
+    expect(ids(s.groups[0].threads).sort()).toEqual(["ask", "idle"]);
+    expect(ids(s.groups[1].threads)).toEqual(["other"]);
+    expect(s).not.toHaveProperty("needs");
   });
 
-  it("puts attention before a mark: a snoozed or settled thread that needs you is in the queue", () => {
+  it("puts attention before a mark: a snoozed or settled thread that needs you stays in its group", () => {
     const s = sidebarSections(
       [
         thread({ session: "snoozed-ask", project: "p1", status: "waiting", inbox: { snoozed_until: NOW + 3600 } }),
@@ -40,10 +40,10 @@ describe("sidebarSections", () => {
       PROJECTS,
       NOW,
     );
-    expect(ids(s.needs).sort()).toEqual(["settled-ask", "snoozed-ask"]);
+    expect(ids(s.groups[0].threads)).toEqual(["snoozed-ask"]);
+    expect(ids(s.groups[1].threads)).toEqual(["settled-ask"]);
     expect(ids(s.snoozed)).toEqual(["snoozed"]);
     expect(ids(s.settled)).toEqual(["settled"]);
-    expect(s.groups.flatMap((g) => g.threads)).toEqual([]);
   });
 
   it("brings a thread back when its snooze ends", () => {
@@ -52,19 +52,17 @@ describe("sidebarSections", () => {
     expect(ids(s.groups[0].threads)).toEqual(["a"]);
   });
 
-  it("orders the queue by activity and a group by pin, then activity", () => {
+  it("orders a group by pin, then by activity", () => {
     const s = sidebarSections(
       [
         thread({ session: "old-ask", project: "p1", status: "waiting", active_at: NOW - 900 }),
-        thread({ session: "new-ask", project: "p2", status: "waiting", active_at: NOW - 60 }),
         thread({ session: "new", project: "p1", active_at: NOW - 10 }),
         thread({ session: "pinned", project: "p1", active_at: NOW - 9000, inbox: { pinned: true } }),
       ],
       PROJECTS,
       NOW,
     );
-    expect(ids(s.needs)).toEqual(["new-ask", "old-ask"]);
-    expect(ids(s.groups[0].threads)).toEqual(["pinned", "new"]);
+    expect(ids(s.groups[0].threads)).toEqual(["pinned", "new", "old-ask"]);
   });
 
   it("shows no archived thread and no subagent", () => {
@@ -77,7 +75,6 @@ describe("sidebarSections", () => {
       PROJECTS,
       NOW,
     );
-    expect(s.needs).toEqual([]);
     expect(s.groups.flatMap((g) => ids(g.threads))).toEqual(["started"]);
   });
 
@@ -87,11 +84,29 @@ describe("sidebarSections", () => {
     expect(ids(s.groups[2].threads)).toEqual(["free"]);
   });
 
-  it("uses the attention sections when fewer than two groups exist", () => {
-    const s = sidebarSections([thread({ session: "run", status: "running" }), thread({ session: "idle" })], [], NOW);
-    expect(s.groups).toEqual([]);
-    expect(ids(s.working)).toEqual(["run"]);
-    expect(ids(s.idle)).toEqual(["idle"]);
+  it("gives one group of no project when no project exists, and no group with zero threads", () => {
+    const s = sidebarSections([thread({ session: "run", status: "running", active_at: NOW - 5 }), thread({ session: "idle" })], [], NOW);
+    expect(s.groups.map((g) => g.project)).toEqual([null]);
+    expect(ids(s.groups[0].threads)).toEqual(["run", "idle"]);
+    expect(sidebarSections([], [], NOW).groups).toEqual([]);
+  });
+});
+
+describe("the Activity filter and the status word of a row", () => {
+  const inbox = (unread: boolean) => ({ pinned: false, snoozed_until: null, settled_at: null, archived_at: null, state: "active" as const, unread });
+
+  it("keeps a thread that is unread, that runs, or that waits for you", () => {
+    expect(hasActivity({ status: "running", inbox: inbox(false) })).toBe(true);
+    expect(hasActivity({ status: "waiting", inbox: inbox(false) })).toBe(true);
+    expect(hasActivity({ status: "idle", inbox: inbox(true) })).toBe(true);
+    expect(hasActivity({ status: "idle", inbox: inbox(false) })).toBe(false);
+  });
+
+  it("says `Running`, `Waiting`, or `Done`, and no word for a thread with no news", () => {
+    expect(statusWord({ status: "running", inbox: inbox(true) })).toBe("Running");
+    expect(statusWord({ status: "waiting", inbox: inbox(false) })).toBe("Waiting");
+    expect(statusWord({ status: "idle", inbox: inbox(true) })).toBe("Done");
+    expect(statusWord({ status: "stopped", inbox: inbox(false) })).toBeNull();
   });
 });
 

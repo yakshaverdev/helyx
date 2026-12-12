@@ -1,27 +1,33 @@
 // The shell: one product-neutral frame with six named regions. It draws the
-// thread list, the transcript, the composer, the asks, and the settings.
-// With no product it is the bare shell.
+// sidebar, the new-thread hero, the transcript, the composer with its target
+// strip, the asks, the Inspector rail, and the Settings modal. With no
+// product it is the bare shell.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { version } from "../../package.json";
+import { codeFontStack, codeSize } from "../lib/appearance";
 import type { Bridge } from "../lib/bridge";
 import { attentionOf, formatDuration, sidebarSections } from "../lib/attention";
 import { bootParams } from "../lib/boot";
 import { addCite, composeMessage, type Cite } from "../lib/cites";
 import { parseComposerCommand } from "../lib/commands";
-import { defaultModel, effortFor, loadModelMemory, modelCatalog, providerEntries, saveModelMemory, togglePin, touchRecent, withThreadModels, type ModelEntry } from "../lib/models";
+import { defaultModel, effortFor, formatContext, loadModelMemory, modelCatalog, providerEntries, saveModelMemory, togglePin, unknownModel, type ModelEntry } from "../lib/models";
+import { askToNotify, canNotify, noticesOf, notify } from "../lib/notify";
 import { loadPrefs, readPref, resolveTheme, savePrefs, type Prefs, type ThemePref } from "../lib/prefs";
 import { markHealthy } from "../lib/safeMode";
 import { matchesShortcut, parseShortcut } from "../lib/shortcuts";
 import { PromptStash } from "../lib/stash";
 import { assignCheckpoints, foldTurns, type TurnCheckpoint, type TurnView } from "../lib/turns";
 import { UNDO_WINDOW_MS, UndoStack, type Undoable } from "../lib/undo";
+import { contextUse, sessionUse, weekUse } from "../lib/usage";
 import type { Checkpoint, DesktopState, MenuId, OrganizeAction, Thread } from "../lib/types";
 import { AskCard } from "./AskCard";
 import { BrandMark } from "./BrandMark";
 import { HandoffCard, SideChatCard } from "./Cards";
 import { Composer, type ComposerHandle } from "./Composer";
-import { ContextStrip } from "./ContextStrip";
-import { InspectorCard, InspectorPane, InspectorProbes, type InspectorRow } from "./Inspector";
+import { ModeTrigger, TargetStrip } from "./ContextStrip";
+import { Icon } from "./icons";
+import { InspectorPane, InspectorProbes, InspectorRail, type InspectorRow } from "./Inspector";
 import { Palette } from "./Palette";
 import { Devices } from "./Devices";
 import { RemoteServers } from "./RemoteServers";
@@ -29,8 +35,10 @@ import {
   INSPECTOR_ROWS,
   applyStrip,
   createRegistry,
+  currentOption,
   initialStripValues,
   inspectorBlocks,
+  modesAt,
   pathOpener,
   prefDefaults,
   rowFacets,
@@ -44,17 +52,24 @@ import {
   type Product,
   type ShellApi,
 } from "./regions";
+import type { ServerChoice } from "./ServerMenu";
 import { Settings } from "./Settings";
 import { shellSettings } from "./settingsPages";
 import { Sidebar } from "./Sidebar";
+import { ThemePreviews } from "./ThemePreviews";
 import { Titlebar } from "./Titlebar";
 import { Toasts, type Toast } from "./Toasts";
 import { Transcript } from "./Transcript";
-import { Dot, Guard, Ring, copyText, isMac, keys } from "./ui";
+import { Usage } from "./Usage";
+import { Dot, Guard, Ring, copyText, isMac } from "./ui";
 
 
 const NEW = "new";
 const SHELL_NAME = "Helyx";
+/** The heading of the new-thread stage of the bare shell. */
+const HEADING = "What should we work on?";
+/** The draft that the Scheduled surface gives to a new thread. */
+const SCHEDULE_DRAFT = "Schedule a recurring task: ";
 
 const MARK_LABEL: Record<OrganizeAction["action"], string> = {
   pin: "Pinned",
@@ -146,7 +161,8 @@ interface FrameProps extends ShellProps {
   onState: (state: DesktopState) => void;
 }
 
-function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProps) {
+/** The frame of the app for one snapshot. `Shell` draws it. A test draws it to markup. */
+export function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProps) {
   const registry = useMemo(() => createRegistry(products), [products]);
   const boot = useMemo(() => (bridge.preview ? bootParams(window.location.hash) : {}), [bridge]);
 
@@ -165,7 +181,8 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
   const [toasts, setToasts] = useState<Toast[]>([]);
   /** Null: the sidebar follows the width of the window. */
   const [sidebar, setSidebar] = useState<boolean | null>(null);
-  const [cardHidden, setCardHidden] = useState(false);
+  /** The Inspector rail of a thread is on. ⌘I changes it. */
+  const [railOn, setRailOn] = useState(true);
   const [pane, setPane] = useState<{ id: string; arg?: unknown } | null>(boot.pane ? { id: boot.pane } : null);
   const [palette, setPalette] = useState(boot.open === "palette");
   const [settings, setSettings] = useState<string | null>(boot.open?.startsWith("settings") ? boot.open.split(":")[1] ?? "appearance" : null);
@@ -179,6 +196,8 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
   const [now, setNow] = useState(Date.now);
   const [, setStashTick] = useState(0);
   const narrow = useMedia("(max-width: 900px)");
+  /** At 1100 px or less, the window has no room for the Inspector rail. */
+  const tight = useMedia("(max-width: 1100px)");
   const systemDark = useMedia("(prefers-color-scheme: dark)");
 
   const stash = useRef(new PromptStash());
@@ -248,18 +267,19 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
   // --- Preferences and settings ---
 
   const settingsGroups = useMemo(
-    () => [
-      ...shellSettings({
+    () =>
+      shellSettings({
         state,
         catalog,
+        products: registry.settings,
         commands: registry.commands,
         preview: bridge.preview,
+        notifications: canNotify(),
+        version,
         copy: (text, done) => copyText(text).then(() => toast(done), fail),
         reveal: (path) => bridge.openInFinder(path).catch(fail),
       }),
-      ...registry.settings,
-    ],
-    [state, catalog, registry, bridge, now, toast, fail],
+    [state, catalog, registry, bridge, toast, fail],
   );
   const defaults = useMemo(() => prefDefaults(settingsGroups as Parameters<typeof prefDefaults>[0]), [settingsGroups]);
   const pref = useCallback(<T,>(key: string) => readPref<T>(prefs, defaults, key), [prefs, defaults]);
@@ -275,34 +295,53 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
   const accent = pref<string>("appearance.accent");
   const textSize = pref<string>("appearance.textSize");
   const motion = pref<boolean>("appearance.motion");
+  const codeFont = codeFontStack(pref<string>("appearance.codeFont"));
+  const codePx = codeSize(pref<number>("appearance.codeSize"));
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = theme;
     root.dataset.accent = accent;
     root.dataset.text = textSize;
     root.dataset.motion = motion ? "on" : "off";
-  }, [theme, accent, textSize, motion]);
+    root.style.setProperty("--mono", codeFont);
+    root.style.setProperty("--code-size", `${codePx}px`);
+  }, [theme, accent, textSize, motion, codeFont, codePx]);
 
-  // --- The model and the effort ---
+  // --- Notifications ---
+
+  const noticeAsks = pref<boolean>("notifications.asks");
+  const noticeDone = pref<boolean>("notifications.done");
+  useEffect(() => {
+    if (noticeAsks || noticeDone) askToNotify();
+  }, [noticeAsks, noticeDone]);
+  const seen = useRef(state.threads);
+  useEffect(() => {
+    const before = seen.current;
+    seen.current = state.threads;
+    // A thread that the person looks at needs no notice.
+    const away = typeof document !== "undefined" && document.hidden;
+    for (const n of noticesOf(before, state.threads)) {
+      if (n.session === selected && !away) continue;
+      if (n.kind === "asks" && noticeAsks) notify(n.title, "Needs you");
+      if (n.kind === "done" && noticeDone) notify(n.title, "The turn ended");
+    }
+  }, [state.threads]);
+
+  // --- The model and the thinking level ---
 
   const modelRef = view?.model ?? thread?.model ?? defaultModel(state.providers, newModel ?? pref<string>("models.default"));
   const model: ModelEntry | null = useMemo(() => {
     if (!modelRef) return null;
-    const known = catalog.find((m) => m.ref === modelRef);
-    if (known) return known;
-    const [provider, ...rest] = modelRef.split("/");
-    return { ref: modelRef, name: rest.join("/") || modelRef, provider, providerName: provider, context: null, efforts: [], limited: false };
+    return catalog.find((m) => m.ref === modelRef) ?? unknownModel(modelRef);
   }, [catalog, modelRef]);
   const effort = effortFor(model ?? undefined, selected ? view?.effort : newEffort ?? pref<string>("models.effort"));
 
-  // The recent list of the picker: what the person picked, then the models of the threads.
-  const memory = useMemo(() => withThreadModels(stored, state.threads), [stored, state.threads]);
+  // The favorites of the picker.
   const remember = (next: typeof stored) => {
     setStored(next);
     saveModelMemory(next);
   };
   const pickModel = (m: ModelEntry) => {
-    remember(touchRecent(stored, m.ref));
     if (selected) bridge.setModel(selected, m.ref, effortFor(m, effort)).catch(fail);
     else setNewModel(m.ref);
   };
@@ -311,17 +350,19 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
     else setNewEffort(level);
   };
 
-  // --- The Context strip ---
+  // --- The target strip ---
 
   const stripCtx = useMemo(() => ({ state, pref }), [state, pref]);
+  // The first frame shows the initial values. After it, the state holds them, so a new snapshot does not change a choice.
+  const initialStrip = useMemo(() => initialStripValues(registry, stripCtx), [registry, stripCtx]);
   useEffect(() => {
-    if (strip === null) setStrip(initialStripValues(registry, stripCtx));
-  }, [stripCtx, strip, registry]);
-  const stripValues = strip ?? {};
+    if (strip === null) setStrip(initialStrip);
+  }, [strip, initialStrip]);
+  const stripValues = strip ?? initialStrip;
   const modes = selected ? view?.modes ?? {} : Object.fromEntries(stripModes(registry).flatMap((m) => (stripValues[m.key] ? [[m.key, stripValues[m.key]]] : [])));
   const setMode = (key: string, value: string) => {
     if (selected) bridge.setMode(selected, { [key]: value }).catch(fail);
-    else setStrip((s) => ({ ...s, [key]: value }));
+    else setStrip((s) => ({ ...(s ?? initialStrip), [key]: value }));
   };
   const cycleMode = () => {
     const item = stripModes(registry).find((m) => m.cycle && modes[m.key] !== undefined);
@@ -354,15 +395,12 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
   };
 
   const openInspector = (id: string, arg?: unknown) => {
-    if (!registry.inspector.some((c) => c.id === id)) return;
+    if (!registry.inspector.some((c) => c.id === id && c.detail)) return;
     setPane({ id, arg });
     setSettings(null);
     setStageView(null);
   };
-  const closePane = () => {
-    setPane(null);
-    setCardHidden(false);
-  };
+  const closePane = () => setPane(null);
 
   const mark = (t: Thread, action: OrganizeAction) => {
     const back = inverse(t, action);
@@ -384,10 +422,9 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
     const use = given ?? (model ? { model: model.ref, effort } : null);
     if (!use) return toast("No model is ready. Add a provider in Settings.");
     // The project of the thread is a fact of the shell. A product adds what it needs to it.
-    const request = applyStrip(registry, { state, values: stripValues, pref }, { prompt, model: use.model, effort: use.effort, project: stripValues.project ?? null });
+    const request = applyStrip(registry, { state, values: stripValues, pref }, { prompt, model: use.model, effort: use.effort, project: stripValues.project || null });
     try {
       const { session } = await bridge.startSession(request);
-      remember(touchRecent(stored, use.model));
       setDrafts((d) => ({ ...d, [NEW]: "" }));
       setCitesBy((c) => ({ ...c, [NEW]: [] }));
       setSelected(session);
@@ -455,7 +492,7 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
     toast,
     openInspector,
     newThread,
-    setStripValue: (key, value) => setStrip((s) => ({ ...s, [key]: value })),
+    setStripValue: (key, value) => setStrip((s) => ({ ...(s ?? initialStrip), [key]: value })),
     openSettings: (page) => setSettings(page ?? "appearance"),
     run: (id) => runRef.current(id),
   };
@@ -467,7 +504,7 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
   const rows: InspectorRow[] = thread
     ? registry.inspector.flatMap((c) => (summaries[summaryKey(c.id)] ? [{ contribution: c, summary: summaries[summaryKey(c.id)]! }] : [])).slice(0, INSPECTOR_ROWS)
     : [];
-  const paneContribution = pane && thread ? registry.inspector.find((c) => c.id === pane.id) ?? null : null;
+  const paneContribution = pane && thread ? registry.inspector.find((c) => c.id === pane.id && c.detail) ?? null : null;
   const opener = pathOpener(registry);
   const hiddenBlocks = useMemo(() => inspectorBlocks(registry), [registry]);
   const openView = registry.stageView.find((v) => v.id === stageView) ?? null;
@@ -477,11 +514,14 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
   const shellCommands: CommandContribution[] = [
     { id: "thread.new", title: "New thread", shortcut: "⌘N", menu: ["new_thread"], run: () => newThread() },
     { id: "sidebar.toggle", title: "Show or hide the sidebar", shortcut: "⌘B", menu: ["toggle_sidebar"], run: () => toggleSidebar() },
-    { id: "inspector.toggle", title: "Show or hide the Inspector", shortcut: "⌘I", when: () => rows.length > 0 || !!paneContribution, run: () => toggleInspector() },
+    { id: "inspector.toggle", title: "Show or hide the Inspector", shortcut: "⌘I", when: () => !!thread && !openView, run: () => toggleInspector() },
     { id: "settings.open", title: "Settings", shortcut: "⌘,", menu: ["settings"], run: () => setSettings((s) => (s ? null : "appearance")) },
     { id: "settings.providers", title: "Providers and models", menu: ["providers"], run: () => setSettings("providers") },
-    { id: "settings.devices", title: "Pair a device", menu: ["pairing"], run: () => setSettings("devices") },
-    { id: "settings.shortcuts", title: "Keyboard shortcuts", menu: ["shortcuts"], run: () => setSettings("shortcuts") },
+    { id: "settings.servers", title: "Servers and devices", menu: ["pairing"], quickLink: "Pair a remote server", icon: "server", run: () => setSettings("servers") },
+    { id: "settings.usage", title: "Usage", run: () => setSettings("usage") },
+    { id: "settings.shortcuts", title: "Keyboard shortcuts", menu: ["shortcuts"], run: () => setSettings("desktop") },
+    { id: "schedule.open", title: "Scheduled tasks", run: () => setSettings("scheduled") },
+    { id: "schedule.draft", title: "Schedule a recurring task", quickLink: "Schedule a recurring task", icon: "clock", run: () => (newThread(), setDrafts((d) => ({ ...d, [NEW]: d[NEW] || SCHEDULE_DRAFT }))) },
     { id: "draft.stash", title: "Stash or restore the draft", shortcut: "⌘S", menu: ["stash"], run: toggleStash },
     { id: "draft.attach", title: "Attach files", shortcut: "⌥⌘A", run: () => bridge.pickFiles().then((paths) => paths.length && composer.current?.insert(paths.map((p) => `@${p}`).join(" ") + " "), fail) },
     { id: "thread.aside", title: "Side chat (/btw)", shortcut: "⌘/", menu: ["side_chat"], when: () => !!thread, run: () => (draft.startsWith("/btw ") || setDraft("/btw " + draft), composer.current?.focus()) },
@@ -511,10 +551,14 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
 
   // --- Layout state ---
 
-  const hasRight = !!paneContribution || !!openView;
-  const sidebarMode: "1" | "0" | "overlay" = settings ? "1" : narrow && hasRight ? (sidebar ? "overlay" : "0") : sidebar === false ? "0" : "1";
+  // The Inspector of a thread: the rail is the index, the pane is the detail. The new-thread hero has neither.
+  const inThread = !!thread && connected && !openView;
+  const showPane = inThread && !!paneContribution;
+  const showRail = inThread && !showPane && railOn && !tight;
+  const hasRight = showPane || showRail || !!openView;
+  const sidebarMode: "1" | "0" | "overlay" = narrow && (showPane || !!openView) ? (sidebar ? "overlay" : "0") : sidebar === false ? "0" : "1";
   const toggleSidebar = () => setSidebar(sidebarMode === "0");
-  const toggleInspector = () => (paneContribution ? closePane() : setCardHidden((h) => !h));
+  const toggleInspector = () => (paneContribution ? closePane() : setRailOn((on) => !on));
 
   // --- Keys and the native menu ---
 
@@ -530,7 +574,6 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
     const editing = isEditable(document.activeElement);
     if (e.key === "Escape") {
       if (palette) setPalette(false);
-      else if (settings) setSettings(null);
       else if (sideChat) setSideChat(null);
       else if (handoff) setHandoff(null);
       else if (paneContribution) closePane();
@@ -584,8 +627,36 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
     ) : null;
   const sendKey = pref<string>("keyboard.send");
   const nowSeconds = Math.floor(now / 1000);
+  const context = contextUse(view?.usage);
 
-  const composerEl = (compact: boolean) => (
+  const server: ServerChoice = {
+    active: state.active_server,
+    paired: state.paired_servers,
+    status: state.server,
+    onSelect: (target) => void bridge.selectServer(target).catch(fail),
+    onPair: () => setSettings("servers"),
+  };
+
+  // A mode in the foot of the model popover is not in view. At an elevated value, it also shows in the bar of the composer.
+  const footModes = modesAt(registry, "foot", modes);
+  const elevated = footModes.flatMap((mode) => {
+    const option = currentOption(mode, modes);
+    return option?.elevated ? [{ key: mode.key, label: option.label, detail: option.detail }] : [];
+  });
+
+  const targetStrip = (
+    <TargetStrip
+      registry={registry}
+      server={server}
+      picking={selected ? null : { ctx: { ...stripCtx, values: stripValues }, set: (key, value) => setStrip((s) => ({ ...(s ?? initialStrip), [key]: value })), run }}
+      facts={thread ? threadFacts(registry, thread, state) : []}
+      modes={modes}
+      onMode={setMode}
+      meter={selected && context ? `${context.percent}% of ${formatContext(context.window)}` : null}
+    />
+  );
+
+  const composerEl = (hero: boolean) => (
     <Composer
       ref={composer}
       draft={draft}
@@ -601,7 +672,7 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
       sendKey={sendKey}
       catalog={catalog}
       providers={providers}
-      memory={memory}
+      memory={stored}
       model={model}
       effort={effort}
       onModel={pickModel}
@@ -612,70 +683,60 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
       setPickerOpen={setPicker}
       stashed={stash.current.has(draftKey)}
       queued={view ? view.queue.steers + view.queue.follow_ups : 0}
-      usage={view?.usage ?? null}
       onSaveLargePaste={(text) => bridge.saveLargePaste(text)}
-      compact={compact}
+      onAttach={() => run("draft.attach")}
+      elevated={elevated}
+      pickerFoot={footModes.map((mode) => <ModeTrigger key={mode.key} item={mode} modes={modes} onMode={setMode} className="perm" />)}
+      tray={targetStrip}
+      hero={hero}
     />
   );
 
-  const stripEl = (
-    <ContextStrip
-      registry={registry}
-      picking={selected ? null : { ctx: { ...stripCtx, values: stripValues }, set: (key, value) => setStrip((s) => ({ ...s, [key]: value })), run }}
-      facts={thread ? threadFacts(registry, thread, state) : []}
-      modes={modes}
-      onMode={setMode}
-      hint={selected ? (working ? "esc interrupts" : `${sendKey === "mod-enter" ? keys("⌘⏎") : "⏎"} sends`) : undefined}
-    />
-  );
-
-  const threadStage = (compact: boolean) => {
-    const card = !compact && !paneContribution && !cardHidden && rows.length > 0;
-    return view ? (
-      <>
-        <Transcript
-          session={view.session}
-          turns={turns}
-          elapsed={elapsed}
-          durations={view.durations}
-          checkpoints={turnCheckpoints}
-          restored={restored}
-          onRestore={restore}
-          factsOf={(turn) => turnFacts(registry, turn, api)}
-          onFact={openInspector}
-          onCite={addCiteNow}
-          cited={cited}
-          onPath={opener ? (path) => openInspector(opener.id, path) : null}
-          hiddenBlocks={hiddenBlocks}
-          hasCard={card}
-        />
-        {card && <InspectorCard rows={rows} onOpen={(id) => openInspector(id)} />}
-        <div className={`dock ${card ? "has-card" : ""}`}>
-          <div className="col">
-            {sideChat && <SideChatCard question={sideChat.question} answer={sideChat.answer} onClose={() => setSideChat(null)} />}
-            {handoff && <HandoffCard prompt={handoff.prompt} onStart={startHandoff} onClose={() => setHandoff(null)} onEdit={() => (newThread(), setDrafts((d) => ({ ...d, [NEW]: handoff.prompt })))} />}
-            {ask && <AskCard key={ask.ask_id} ask={ask} onAnswer={(a) => bridge.answerAsk(view.session, ask.ask_id, a).catch(fail)} />}
-            {composerEl(compact)}
-            {stripEl}
-          </div>
-        </div>
-      </>
-    ) : (
-      <div className="gate"><span className="move agent"><Ring />Opening the thread</span></div>
-    );
-  };
-
-  const newStage = (
-    <div className="newstage">
+  const threadStage = view ? (
+    <>
+      <Transcript
+        session={view.session}
+        turns={turns}
+        elapsed={elapsed}
+        durations={view.durations}
+        checkpoints={turnCheckpoints}
+        restored={restored}
+        onRestore={restore}
+        factsOf={(turn) => turnFacts(registry, turn, api)}
+        onFact={openInspector}
+        onCite={addCiteNow}
+        cited={cited}
+        onPath={opener ? (path) => openInspector(opener.id, path) : null}
+        hiddenBlocks={hiddenBlocks}
+      />
       <div className="dock">
         <div className="col">
+          {sideChat && <SideChatCard question={sideChat.question} answer={sideChat.answer} onClose={() => setSideChat(null)} />}
+          {handoff && <HandoffCard prompt={handoff.prompt} onStart={startHandoff} onClose={() => setHandoff(null)} onEdit={() => (newThread(), setDrafts((d) => ({ ...d, [NEW]: handoff.prompt })))} />}
+          {ask && <AskCard key={ask.ask_id} ask={ask} onAnswer={(a) => bridge.answerAsk(view.session, ask.ask_id, a).catch(fail)} />}
           {composerEl(false)}
-          {stripEl}
-          <div className="strip hints">
-            <span><kbd>{sendKey === "mod-enter" ? keys("⌘⏎") : "⏎"}</kbd> send</span>
-            <span><kbd>{sendKey === "mod-enter" ? "⏎" : "⇧⏎"}</kbd> new line</span>
-            <span><kbd>{keys("⌘K")}</kbd> search and commands</span>
-          </div>
+        </div>
+      </div>
+    </>
+  ) : (
+    <div className="gate"><span className="move agent"><Ring />Opening the thread</span></div>
+  );
+
+  // The new-thread stage: the mark, one question, the composer, and quiet links. A product command comes before a shell command.
+  const quickLinks = [...commandGroups.slice(1), ...commandGroups.slice(0, 1)].flatMap((g) => g.commands).filter((c) => c.quickLink);
+  const hero = (
+    <div className="hero">
+      <div className="hero-in">
+        <BrandMark size={40} tone="brand" />
+        <h1>{registry.heading ?? HEADING}</h1>
+        <div className="hero-slot">{composerEl(true)}</div>
+        <div className="quick">
+          {quickLinks.map((c) => (
+            <button key={c.id} type="button" onClick={() => run(c.id)}>
+              {c.icon && <Icon name={c.icon} />}
+              {c.quickLink}
+            </button>
+          ))}
         </div>
       </div>
     </div>
@@ -701,75 +762,81 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
 
   const sections = sidebarSections(state.threads, state.projects, nowSeconds);
   const project = thread ? state.projects.find((p) => p.id === thread.project)?.name ?? null : null;
-  const title = settings ? "Settings" : openView ? openView.title : thread ? thread.title : selected ? "Thread" : "New thread";
+  const title = openView ? openView.title : thread ? thread.title : selected ? "Thread" : "New thread";
   const View = openView?.component;
 
   return (
     <div className="app" data-sb={sidebarMode} data-right={hasRight ? "1" : "0"}>
       <Titlebar
         inset={isMac && !bridge.preview}
-        plain={!!settings}
-        place={!settings && !openView ? project : null}
+        place={!openView ? project : null}
         title={title}
-        signal={!settings && !openView ? signal : null}
+        signal={!openView ? signal : null}
         sidebarOpen={sidebarMode !== "0"}
         onToggleSidebar={toggleSidebar}
         onNewThread={() => newThread()}
-        inspector={thread && !openView && (rows.length > 0 || paneContribution) ? { open: !!paneContribution || !cardHidden, toggle: toggleInspector } : null}
-        onSettings={() => setSettings("appearance")}
+        inspector={inThread && (!tight || showPane) ? { open: showPane || showRail, toggle: toggleInspector } : null}
       />
       <div className="body">
-        {settings ? (
-          <Settings
-            name={products[0]?.name ?? SHELL_NAME}
-            groups={settingsGroups}
-            page={settings}
-            setPage={setSettings}
-            api={{ state, pref, setPref, run }}
-            extras={{
-              connection: <RemoteServers state={state} bridge={bridge} />,
-              // A new key for each server, so the panel asks the active server for its peers.
-              devices: <Devices key={serverKey(state)} bridge={bridge} copy={(text, done) => void copyText(text).then(() => toast(done), fail)} />,
-            }}
-            onClose={() => setSettings(null)}
+        {sidebarMode !== "0" && (
+          <Sidebar
+            sections={sections}
+            selected={selected}
+            now={nowSeconds}
+            onSelect={openThread}
+            onMark={mark}
+            onNew={() => newThread()}
+            onSearch={() => setPalette(true)}
+            scheduled={{ count: null, open: () => setSettings("scheduled") }}
+            onNewIn={(id) => newThread({ project: id })}
+            facetsOf={(t) => rowFacets(registry, t, { state, pref })}
+            groupSection={registry.threadGroups}
+            onCommand={run}
+            views={registry.stageView.map((v) => ({ view: v, count: v.count ? safely(() => v.count!(api), null) : null }))}
+            openView={stageView}
+            onView={setStageView}
+            server={server}
+            onSettings={() => setSettings("appearance")}
           />
-        ) : (
-          <>
-            {sidebarMode !== "0" && (
-              <Sidebar
-                sections={sections}
-                projects={state.projects}
-                selected={selected}
-                now={nowSeconds}
-                onSelect={openThread}
-                onMark={mark}
-                onSearch={() => setPalette(true)}
-                onNewIn={(id) => newThread({ project: id })}
-                facetsOf={(t) => rowFacets(registry, t, { state, pref })}
-                headCommands={allCommands.filter((c) => c.sidebar)}
-                onCommand={run}
-                views={registry.stageView.map((v) => ({ view: v, count: v.count ? safely(() => v.count!(api), null) : null }))}
-                openView={stageView}
-                onView={setStageView}
-              />
-            )}
-            <main className="stage">
-              {!connected ? gate : View ? <Guard fallback={<div className="gate"><p className="gate-text">This view failed. Your threads are not affected.</p></div>}><View api={api} /></Guard> : selected ? threadStage(false) : newStage}
-            </main>
-            {connected && openView && (
-              <aside className="threaddock" aria-label="Thread">
-                <div className="td-head">
-                  <b>{thread?.title ?? "New thread"}</b>
-                  {attention === "needs" ? <Dot /> : attention === "working" ? <Ring /> : null}
-                </div>
-                {selected ? threadStage(true) : <><div className="transcript" /><div className="dock"><div className="col">{composerEl(true)}{stripEl}</div></div></>}
-              </aside>
-            )}
-            {connected && !openView && paneContribution && <InspectorPane contribution={paneContribution} arg={pane!.arg} summary={summaries[summaryKey(paneContribution.id)] ?? null} api={api} onClose={closePane} />}
-          </>
         )}
+        <main className="stage">
+          {!connected ? gate : View ? <Guard fallback={<div className="gate"><p className="gate-text">This view failed. Your threads are not affected.</p></div>}><View api={api} /></Guard> : selected ? threadStage : hero}
+        </main>
+        {connected && openView && (
+          <aside className="threaddock" aria-label="Thread">
+            <div className="td-head">
+              <b>{thread?.title ?? "New thread"}</b>
+              {attention === "needs" ? <Dot /> : attention === "working" ? <Ring /> : null}
+            </div>
+            {selected ? threadStage : <><div className="transcript" /><div className="dock"><div className="col">{composerEl(false)}</div></div></>}
+          </aside>
+        )}
+        {showPane && <InspectorPane contribution={paneContribution!} arg={pane!.arg} summary={summaries[summaryKey(paneContribution!.id)] ?? null} api={api} onClose={closePane} />}
+        {showRail && <InspectorRail rows={rows} server={server} context={context} onOpen={(id) => openInspector(id)} onUsage={() => setSettings("usage")} />}
       </div>
       {thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={onSummary} />}
+      {settings && (
+        <Settings
+          name={products[0]?.name ?? SHELL_NAME}
+          version={version}
+          groups={settingsGroups}
+          page={settings}
+          setPage={setSettings}
+          api={{ state, pref, setPref, run }}
+          extras={{
+            usage: <Usage session={sessionUse(state)} week={weekUse(state.threads, nowSeconds)} nameOf={(ref) => catalog.find((m) => m.ref === ref)?.name ?? unknownModel(ref).name} />,
+            servers: (
+              <>
+                <RemoteServers state={state} bridge={bridge} />
+                {/* A new key for each server, so the panel asks the active server for its peers. */}
+                <Devices key={serverKey(state)} bridge={bridge} copy={(text, done) => void copyText(text).then(() => toast(done), fail)} />
+              </>
+            ),
+          }}
+          slots={{ themePreviews: <ThemePreviews theme={pref<ThemePref>("appearance.theme")} onPick={(t) => setPref("appearance.theme", t)} /> }}
+          onClose={() => setSettings(null)}
+        />
+      )}
       {palette && (
         <Palette groups={commandGroups} threads={state.threads} projects={state.projects} search={bridge.searchSessions} onCommand={run} onOpenThread={openThread} onClose={() => setPalette(false)} />
       )}

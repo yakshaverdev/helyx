@@ -47,6 +47,9 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
   );
 });
 
+/** The open floating surfaces, oldest first. Escape closes only the newest one. */
+let layers: object[] = [];
+
 /** Closes a floating surface on a click outside it or on Escape. */
 export function useDismiss<T extends HTMLElement>(open: boolean, close: () => void) {
   const ref = useRef<T>(null);
@@ -54,18 +57,21 @@ export function useDismiss<T extends HTMLElement>(open: boolean, close: () => vo
   closeRef.current = close;
   useEffect(() => {
     if (!open) return;
+    const layer = {};
+    layers = [...layers, layer];
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) closeRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.stopPropagation();
+      if (e.key !== "Escape" || layers[layers.length - 1] !== layer) return;
+      e.stopImmediatePropagation();
       e.preventDefault();
       closeRef.current();
     };
     document.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
     return () => {
+      layers = layers.filter((l) => l !== layer);
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
@@ -80,6 +86,8 @@ export interface MenuItem {
   /** The label shows in the your-move ink: this choice puts the risk on the person. */
   warm?: boolean;
   mono?: boolean;
+  /** A mark before the label, as the live dot of a server. */
+  icon?: ReactNode;
 }
 
 interface MenuProps {
@@ -93,11 +101,10 @@ interface MenuProps {
   footer?: ReactNode;
 }
 
-/** A floating list of choices. The current choice has the check. */
-export function Menu({ label, items, value, onPick, place = "up", width, footer }: MenuProps) {
+/** The rows of a menu. The current choice has the check. */
+export function MenuItems({ items, value, onPick }: Pick<MenuProps, "items" | "value" | "onPick">) {
   return (
-    <div className={`pop fresh ${place}`} role="menu" style={width ? { width } : undefined}>
-      {label && <div className="pop-label">{label}</div>}
+    <>
       {items.map((item) => (
         <button
           key={item.value}
@@ -107,17 +114,28 @@ export function Menu({ label, items, value, onPick, place = "up", width, footer 
           className={`mi ${item.warm ? "warm" : ""}`}
           onClick={() => onPick(item.value)}
         >
-          {value !== undefined && <span className="ck">{item.value === value && <Icon name="check" />}</span>}
+          {item.icon}
           {item.detail ? (
-            <span>
+            <span className="lbl">
               <b>{item.label}</b>
               <small>{item.detail}</small>
             </span>
           ) : (
-            <span className={item.mono ? "mono" : undefined}>{item.label}</span>
+            <span className={`lbl ${item.mono ? "mono" : ""}`}>{item.label}</span>
           )}
+          {value !== undefined && <span className="ck">{item.value === value && <Icon name="check" />}</span>}
         </button>
       ))}
+    </>
+  );
+}
+
+/** A floating list of choices. */
+export function Menu({ label, items, value, onPick, place = "up", width, footer }: MenuProps) {
+  return (
+    <div className={`pop fresh ${place}`} role="menu" style={width ? { width } : undefined}>
+      {label && <div className="pop-label">{label}</div>}
+      <MenuItems items={items} value={value} onPick={onPick} />
       {footer}
     </div>
   );

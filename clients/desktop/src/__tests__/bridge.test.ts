@@ -124,6 +124,16 @@ describe("mapSnapshot", () => {
     expect(noEfforts.model_info?.["large-4"].efforts).toBeUndefined();
   });
 
+  it("maps the display name and the `legacy` flag of a model, and keeps the flag absent when the server gives none", () => {
+    const base = { id: "kestrel", harness: true, available: true, models: ["large-4", "large-3", "small-4"] };
+    const modelInfo = { "large-4": { displayName: "Kestrel Large 4", name: "large-4", legacy: false }, "large-3": { displayName: "Kestrel Large 3", legacy: true }, "small-4": { name: "Kestrel Small 4", legacy: null } };
+    const info = mapSnapshot(snapshot({ providers: [{ ...base, modelInfo }] }), createClientMemory()).providers[0].model_info!;
+    expect(info["large-4"]).toMatchObject({ name: "Kestrel Large 4", legacy: false });
+    expect(info["large-3"]).toMatchObject({ name: "Kestrel Large 3", legacy: true });
+    expect(info["small-4"].name).toBe("Kestrel Small 4");
+    expect("legacy" in info["small-4"]).toBe(false);
+  });
+
   it("maps the followed session with its modes and its effort from the client memory", () => {
     const memory = createClientMemory();
     const plain = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;

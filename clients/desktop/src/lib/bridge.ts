@@ -162,6 +162,8 @@ export interface RawModelInfo {
   efforts?: string[] | null;
   effortLevels?: string[] | null;
   defaultEffort?: string | null;
+  /** The model is of an earlier generation. A server that does not know sends nothing. */
+  legacy?: boolean | null;
 }
 
 interface RawMessage {
@@ -278,6 +280,8 @@ function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> 
       name: info.displayName ?? info.name ?? undefined,
       context_window: info.contextWindow ?? undefined,
       efforts,
+      // With no flag from the server, `lib/models.ts` decides from the model ids.
+      ...(info.legacy == null ? {} : { legacy: Boolean(info.legacy) }),
     };
   }
   return out;

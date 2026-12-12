@@ -2,6 +2,12 @@
 
 This document is the companion of the interactive comp `docs/features/helyx-desktop-v2-comp.html`. The comp is a design proposal, not product code. The tokens and the rules are those of `DESIGN.md` (The Quiet Board). The words are those of `CONTEXT.md`. All data in the comp is demo data.
 
+## Status
+
+Version 2 is in `clients/desktop/src/`. One part is deferred: **Plugins & Skills**. The app has no sidebar item and no Settings page for it. The comp still shows that part. Do not build it from the comp until it is approved again.
+
+The section `What the app does differently` gives each difference between the comp and the app.
+
 ## Goal
 
 The empty state of the desktop app looked bare: a blank stage, a composer at the bottom edge, an empty sidebar, raw model ids, and a flat model list. Version 2 gives each of these a clear place and a clear job. It adds no decoration.
@@ -21,11 +27,11 @@ The window has a fixed height of 760 px. The page sets no height on `html` or `b
 | Part | Neutral shell (`src/shell/`) | Helyx Code (`src/products/coding_agent/`) |
 |---|---|---|
 | Stage | The centered hero: mark, heading, composer, quick links | None |
-| Sidebar | `New thread`, `Search`, `Scheduled`, `Plugins & Skills`, the foot with the server switcher and Settings | The `Projects` section: groups, thread facets, the Activity filter, `Add project` |
-| Composer | The text area, `+`, the Model chip with the thinking level, dictation, Send, and `Runs on` in the target strip | Project, branch and worktree, and the `Build` / `Plan` mode in the target strip |
-| Model popover | The rail, the model list, the thinking levels, the foot | The access selector in the foot: `Ask before edits`, `Accept edits`, `Full access` |
-| Inspector | `Server` and `Usage` | `Workspace`, `Changes`, `Plan` |
-| Settings | `Usage`, `Scheduled`, `Plugins & Skills`, `Appearance`, `Notifications`, `Desktop app`, `Providers`, `Servers & Devices` | The `Code` page |
+| Sidebar | `New thread`, `Search`, `Scheduled`, the foot with the server switcher and Settings | The `Projects` section: groups, thread facets, the Activity filter, `Add project` |
+| Composer | The text area, `+`, the Model chip with the thinking level, Send or Stop, and `Runs on` in the target strip | Project, branch and worktree, and the `Build` / `Plan` mode in the target strip |
+| Model popover | The rail, the model list, the thinking levels, the foot | The access selector in the foot: `Ask before edits`, `Accept edits`, `Auto`, `Full access` |
+| Inspector | `Server` and `Usage` | `Workspace`, `Changes`, `Plan`, `Runs`, `Subagents` |
+| Settings | `Usage`, `Scheduled`, `Appearance`, `Notifications`, `Desktop app`, `Providers`, `Servers & Devices` | The `Code` page |
 
 The Zero Rule holds. With no product, the `Projects` section, the product chips, the access selector, the product sheets, and the `Code` page draw nothing.
 
@@ -33,26 +39,26 @@ The Zero Rule holds. With no product, the `Projects` section, the product chips,
 
 ### 1. Hero: the new-thread stage
 
-- The composition is in the center of the stage: the two-ink Twin Turn mark at 40 px, the heading `What should we build?` (600, 26 px, -0.02em), the composer card, then three quick links.
+- The composition is in the center of the stage: the two-ink Twin Turn mark at 40 px, the heading (600, 26 px, -0.02em), the composer card, then the quick links. The product gives the heading `What should we build?`. With no product, the shell says `What should we work on?`.
 - The composer card is 680 px at most, `float` with a 1 px `line` border, a 14 px radius, and the hero shadow. In a thread, the same card docks at the bottom with the rest shadow.
-- **Bar:** `+` (attach or cite) on the left. On the right: the Model chip (`logo`, name, `· level`), dictation, and Send.
+- **Bar:** `+` (attach or cite) on the left. On the right: the Model chip (`logo`, name, `· level`), then Send. Send becomes Stop while a turn runs.
 - **Target strip:** the lower part of the card, in `tray` tone, under a `rule` line.
   - `Runs on`: `Local`, `terminator-silver` (with the live dot), `Pair server…`.
   - Project: the projects, the recent folders, `Add project…`, `No project`. A recent folder becomes a project in the sidebar when the person picks it.
   - Branch and worktree: `Current branch` is the default. It follows the checkout of the folder, and no branch name is fixed in code. The second choice is `New worktree` or `Main checkout`. With `No project`, the chip is off and its tooltip gives the reason.
   - Mode: a segmented control, `Build` and `Plan`.
 - In a thread, the strip shows the same facts as plain text, the context meter, and the mode.
-- **Quick links:** `Add a project folder`, `Pair a remote server`, `Schedule a recurring task`. They are quiet text links. There are no cards.
+- **Quick links:** `Add a project folder` (from the product), `Pair a remote server`, `Schedule a recurring task`. They are quiet text links. There are no cards.
 - A faint dot grid sits behind the composition and fades to the edges. It does not move.
 
 ### 2. Sidebar
 
-- 260 px. From the top: `New thread` (a floating button with `⌘N`), then `Search` (`⌘K`), `Scheduled` (with a count), and `Plugins & Skills`.
+- 260 px. From the top: `New thread` (a floating button with `⌘N`), then `Search` (`⌘K`) and `Scheduled`.
 - **Projects:** a label with the Activity filter and `+`. The Activity filter keeps only the threads that are unread, running, or waiting for you.
 - **With zero projects:** a dashed `Add project` row and the line `Open a folder to start a thread.`
-- **With projects:** groups that collapse. A thread row has two lines. Line 1: the whose-move mark, the title, and the status word (`Running`, `Waiting`, `Done`). Line 2: the provider logo, the host, the diff counts, and the time. `Snoozed` and `Settled` are below the groups.
+- **With projects:** groups that collapse. A thread row has two lines. Line 1: the whose-move mark, the title, and the status word (`Running`, `Waiting`, `Done`). Line 2: the provider logo, the facets of the product (the branch and the count of changed files), and the time. `Snoozed` and `Settled` are below the groups.
 - **Foot:** the server pill (live dot, name, state) opens the server switcher. The Settings gear (`⌘,`) is next to it. The foot is always there.
-- The titlebar has the window controls, the sidebar toggle, and Back and Forward.
+- The titlebar has the window controls, the sidebar toggle, the name of the thread, and the Inspector toggle.
 
 ### 3. Model popover
 
@@ -69,15 +75,17 @@ The Zero Rule holds. With no product, the `Projects` section, the product chips,
 - 820 by 560 px, in the center of the window, over a dim layer with no blur. Esc, the close button, or a click on the dim layer closes it.
 - **Nav (216 px):** the mark, the wordmark, the version, `Search settings`, then the groups `Workspace`, `App`, `Products`, `Connections`.
 - **Search** filters the nav by page name and by the words of the rows. It opens the first match.
-- **Usage:** two meters, `This session` and `This week`, then cost by day and by model. The source is `Helyx.Ledger`.
+- **Usage:** two meters, `Context of this thread` and `This week`, then the threads by model for the last 7 days. The page shows no cost, because the server does not send token totals or cost to the app yet.
 - **Appearance:** `Light`, `Dark`, `System`, and two live diff previews side by side, one in each theme. A click on a preview picks its theme. Code font and code font size change the two previews at once.
-- **Plugins & Skills:** a filter `All`, `Connectors`, `Skills` over the MCP servers and the skills.
-- **Code:** branch prefix, worktree policy, base branch (`Auto — current branch`), default transcript view, auto memory, personal instructions.
-- **Servers & Devices:** `Local` and `terminator-silver`, `Pair server`, and a QR card that pairs a phone.
+- **Notifications:** `A thread needs you` and `A turn ends`. Each row is a switch when the web view can show a system notification. If not, the row says so.
+- **Desktop app:** the version, the Send key, and the keyboard shortcuts.
+- **Providers:** the default model, the default thinking level, then one row for each provider.
+- **Code:** worktree policy, base branch (`Auto — current branch`), default access, review scope, push after commit.
+- **Servers & Devices:** the active server, the paired servers, a pairing link for a remote server, and a QR code that pairs a phone.
 
 ### 5. Inspector rail
 
-A docked column of 264 px in `shell` tone, with sheets in `stage` tone: `Server`, `Workspace`, `Changes` (`+14 −3`), `Plan`, `Usage`. A sheet with no value draws nothing. The rail hides when the window is 1100 px or less.
+A docked column of 264 px in `shell` tone, with sheets in `stage` tone: `Server`, `Workspace`, `Changes` (`+14 −3`), `Plan`, `Runs`, `Subagents`, `Usage`. A sheet with no value draws nothing. The head of a product sheet opens its detail pane in the place of the rail. The rail hides when the window is 1100 px or less.
 
 ## New tokens
 
@@ -102,9 +110,25 @@ Version 2 changes these rules. Accept each one and update `DESIGN.md`, or reject
 8. **Inspector.** A docked rail replaces the floating card and the pane.
 9. **Green.** `live` gives green a second job: a connected server. The Whose-Move Rule is not affected.
 
+## What the app does differently
+
+The comp is a proposal with demo data. The app shows only the facts that it has. These are the differences.
+
+| Part | Comp | App | Reason |
+|---|---|---|---|
+| Plugins & Skills | A sidebar item and a Settings page | Not there | Deferred by decision |
+| Access selector | Three modes | Four modes, with `Auto` | The server has four modes |
+| Dictation | A button on the composer bar | Not there | Dictation is not connected to the desktop app |
+| Titlebar | Back and Forward | Not there | The app keeps no thread history |
+| `Scheduled` | A count, and a list of tasks | No count. The item opens Settings → Scheduled, which drafts a task in the composer | The client has no schedule call |
+| Usage | Cost by day and by model, and a weekly budget | The context of the thread, and the threads by model for 7 days | The server sends no token totals or cost |
+| Server switcher | A list of servers with a live dot | The local server and the paired servers of the client | The client keeps the list of paired servers |
+| Notifications | Not specified | The notification of the web view, when it is there | The app has no system notification plugin |
+| Earlier models | A flag on each model | `ModelInfo.legacy` when the server sends it. If not, a classifier in `src/lib/models.ts` decides | The server does not send the flag yet |
+
 ## Open points
 
-- `clients/desktop/src/shell/providerIcons.tsx` has no Gemini logo. The comp uses the official Gemini mark from the same icon source and version that the file names. Add it to the file before the Google tab ships.
 - The label is `Thinking level`, in sentence case, because of the Sentence Case Rule.
-- The weekly budget of the Usage page is a new setting. `Helyx.Ledger` gives the totals, and the budget is only a value to compare with.
-- The palette (`⌘K`), the Changes pane, and Restore are not in this comp. Their controls show a short note.
+- Cost and token totals on the Usage page need a value from the server. `Helyx.Ledger` has the totals. The weekly budget stays a later setting.
+- `DESIGN.md` is not updated yet. The section `Differences from DESIGN.md` is the list of rules to change there.
+- The comp does not show the palette (`⌘K`), the Changes pane, or Restore. The app keeps them as they were.

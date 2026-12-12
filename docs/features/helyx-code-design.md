@@ -1,7 +1,9 @@
 # Helyx Code — Desktop UX & Design System Specification
 
 Product name: **Helyx Code** (`clients/rust/app`, launched via `helyx --app code` and future macOS `.app` / `.dmg`).
-Surface mode: **Operate** — earned familiarity, precision, and restraint. Zed / T3 Code native macOS craft: crisp layered surfaces, zero debug noise, keyboard-first flow, and clear visual hierarchy.
+Surface mode: **Operate** — earned familiarity, precision, and restraint. Native macOS craft: crisp layered surfaces, zero debug noise, keyboard-first flow, and clear visual hierarchy.
+
+> **Desktop v2.** The Tauri desktop app in `clients/desktop/` follows the approved v2 rules in section 6. Where section 6 and an earlier section disagree, section 6 is correct for `clients/desktop/`.
 
 ---
 
@@ -146,3 +148,32 @@ Supports **System** (follows macOS appearance), **Dark**, and **Light** themes.
   1. Ensures `helyx serve` is running for `~/.helyx/sessions` (starting it in the background if needed, reusing the existing `CodingAgent.Attach` / `server.json` mechanism).
   2. Locates and spawns the `helyx-desktop` binary (checking installed `~/.helyx/bin/helyx-desktop`, adjacent `clients/rust/target/release/helyx-desktop`, or `clients/rust/target/debug/helyx-desktop`, printing a clear build hint if missing).
 - Prepares cleanly for a future signed `Helyx Code.app` + `.dmg` bundle that embeds both the server release and the desktop binary.
+
+---
+
+## 6. Desktop v2 (`clients/desktop/`)
+
+The approved v2 design is in `docs/features/helyx-desktop-v2-design.md`, with the interactive comp `docs/features/helyx-desktop-v2-comp.html`. These rules replace the matching rules of sections 2b to 4 for the Tauri desktop app.
+
+### Shell and product
+
+- The neutral shell is `clients/desktop/src/shell/`. Helyx Code is `clients/desktop/src/products/coding_agent/`.
+- The shell knows no word of the product: no project, no branch, no worktree, no access mode. The product gives these through the regions of `src/shell/regions.ts`.
+- With no product, each product part draws nothing.
+
+### Surfaces
+
+- **New thread:** a centered hero on the stage. It has the two-ink mark at 40 px, a heading, the composer card (680 px at most, 14 px radius), and quiet quick links. In a thread, the same card docks at the bottom.
+- **Sidebar:** 260 px. `New thread`, `Search`, `Scheduled`, the thread groups of the product, then a foot with the server switcher and Settings. A thread row has two lines.
+- **Composer:** `+` on the left. The Model chip with the thinking level and Send or Stop on the right. The target strip is the lower part of the card: `Runs on`, the chips of the product, the context meter, and the `Build` / `Plan` segmented control.
+- **Model popover:** 462 by 348 px at most, with three panes. A 44 px rail with Favorites and one tab for each provider. A model list with search and `Show more` for the earlier models. A `Thinking level` pane. The access selector of the product is in the foot. An elevated access mode also shows as a filled shield on the composer bar.
+- **Settings:** a floating modal of 820 by 560 px over a dim layer with no blur. The groups are `Workspace` (`Usage`, `Scheduled`), `App` (`Appearance`, `Notifications`, `Desktop app`), `Products` (`Code`), and `Connections` (`Providers`, `Servers & Devices`). `Appearance` has two live previews, one in each theme, and the controls for the code font and the code font size.
+- **Inspector:** a docked rail of 264 px. The shell gives `Server` and `Usage`. The product gives `Workspace`, `Changes`, `Plan`, `Runs`, and `Subagents`. The rail hides when the window is 1100 px or less.
+
+### Tokens
+
+Version 2 adds `tray`, `live`, `seg-on`, and `scrim` to `clients/desktop/src/styles/tokens.css`, each with a light and a dark value.
+
+### Deferred
+
+`Plugins & Skills` is deferred. The app has no sidebar item and no Settings page for it.

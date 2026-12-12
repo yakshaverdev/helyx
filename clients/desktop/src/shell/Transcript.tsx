@@ -28,8 +28,6 @@ interface TranscriptProps {
   onPath: OpenPath;
   /** The kinds of UI block that the Inspector shows: the transcript leaves them out. */
   hiddenBlocks: ReadonlySet<string>;
-  /** The Inspector card floats over the top right of this transcript. */
-  hasCard?: boolean;
 }
 
 export function Transcript(p: TranscriptProps) {
@@ -47,7 +45,7 @@ export function Transcript(p: TranscriptProps) {
 
   return (
     <div
-      className={`transcript scroll ${p.hasCard ? "has-card" : ""}`}
+      className="transcript scroll"
       ref={scroller}
       onScroll={(e) => {
         const el = e.currentTarget;

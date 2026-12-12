@@ -3,7 +3,7 @@ import { foldTurns } from "../lib/turns";
 import type { StartRequest } from "../lib/types";
 import { codingAgent, PERMISSION_MODES } from "../products/coding_agent";
 import { baseBranches, commandOf, draftCommitMessage, fileTextOf, filesChanged, filesOfDiffText, planOf, runLog, runsOf, totals, turnFiles, workspaceOf } from "../products/coding_agent/workspace";
-import { applyStrip, createRegistry, initialStripValues, rowFacets, threadFacts, turnFacts, visibleCommands, type ShellApi } from "../shell/regions";
+import { applyStrip, createRegistry, currentOption, initialStripValues, modesAt, optionsOf, rowFacets, stripModes, threadFacts, turnFacts, visibleCommands, type ShellApi, type StripPick } from "../shell/regions";
 import { call, diffBlock, result, state, text, thread, user } from "./fixtures";
 
 const registry = createRegistry([codingAgent]);
@@ -36,11 +36,58 @@ const turns = foldTurns(MESSAGES, NONE, false);
 describe("the contributions of Helyx Code", () => {
   it("fills five regions and has one settings group with its name", () => {
     expect(registry.stageView).toEqual([]);
-    expect(registry.threadFacets.map((f) => f.key)).toEqual(["project", "branch", "checkout"]);
+    expect(registry.threadFacets.map((f) => f.key)).toEqual(["project", "branch", "checkout", "dirty"]);
     expect(registry.contextStrip.map((c) => `${c.kind}:${c.key}`)).toEqual(["pick:project", "pick:base", "pick:tree", "mode:interaction", "mode:permission"]);
-    expect(registry.inspector.map((c) => c.id)).toEqual(["changes", "plan", "runs", "subagents", "file"]);
+    expect(registry.inspector.map((c) => c.id)).toEqual(["workspace", "changes", "plan", "runs", "subagents", "file"]);
     expect(registry.settings.map((g) => g.name)).toEqual(["Helyx Code"]);
-    expect(registry.settings[0].pages.map((p) => p.name)).toEqual(["Workspaces", "Permissions", "Review"]);
+    expect(registry.settings[0].pages.map((p) => [p.id, p.name, p.icon])).toEqual([["code", "Code", "code"]]);
+  });
+
+  it("names the `Projects` head of the sidebar and the heading of the new-thread stage", () => {
+    expect(registry.threadGroups).toEqual({ label: "Projects", add: { label: "Add project", hint: "Open a folder to start a thread.", command: "code.project.add" } });
+    expect(registry.heading).toBe("What should we build?");
+    const links = registry.commands.flatMap((g) => g.commands).filter((c) => c.quickLink);
+    expect(links.map((c) => [c.id, c.quickLink])).toEqual([["code.project.add", "Add a project folder"]]);
+  });
+
+  it("has one `Code` settings page with the worktree policy and an automatic base branch", () => {
+    const rows = registry.settings[0].pages[0].rows;
+    expect(rows.map((r) => r.title)).toEqual(["Worktree policy", "Base branch", "Default access", "Review scope", "Push after commit"]);
+    expect(rows[0].control).toMatchObject({ kind: "segmented", key: "code.worktree" });
+    expect(rows[1].control).toMatchObject({ kind: "text", key: "code.base", default: "", placeholder: "Auto — current branch" });
+  });
+
+  it("puts Build and Plan in the target strip, and the access selector in the foot of the model popover", () => {
+    const modes = { interaction: "default", permission: "full_access" };
+    const segmented = modesAt(registry, "segmented", modes);
+    expect(segmented.map((m) => [m.key, m.options.map((o) => o.label)])).toEqual([["interaction", ["Build", "Plan"]]]);
+    const foot = modesAt(registry, "foot", modes);
+    expect(foot.map((m) => [m.key, m.label])).toEqual([["permission", "Access"]]);
+    expect(currentOption(foot[0], modes)).toMatchObject({ label: "Full access", elevated: true });
+    expect(modesAt(registry, "menu", modes)).toEqual([]);
+    expect(modesAt(registry, "foot", {})).toEqual([]);
+    expect(stripModes(registry).map((m) => m.key)).toEqual(["interaction", "permission"]);
+  });
+
+  it("shows the branch and the worktree as one chip, with `Current branch` as the default", () => {
+    const picks = registry.contextStrip.filter((c): c is StripPick => c.kind === "pick");
+    const base = picks.find((c) => c.key === "base")!;
+    const tree = picks.find((c) => c.key === "tree")!;
+    expect(tree.within).toBe("base");
+    const ctx = { state: STATE, values: { project: "/code/helyx" }, pref };
+    expect(optionsOf(base, ctx).map((o) => o.label)).toEqual(["Current branch", "main", "release/0.9"]);
+    expect(optionsOf(tree, ctx).map((o) => o.label)).toEqual(["New worktree", "Main checkout"]);
+    expect(base.off!(ctx)).toBeNull();
+  });
+
+  it("offers `No project`, and turns the branch chip off with the reason", () => {
+    const picks = registry.contextStrip.filter((c): c is StripPick => c.kind === "pick");
+    const ctx = { state: STATE, values: { project: "" }, pref };
+    expect(optionsOf(picks[0], ctx).map((o) => [o.value, o.label])).toEqual([["/code/helyx", "helyx"], ["", "No project"]]);
+    expect(picks.find((c) => c.key === "base")!.off!(ctx)).toMatch(/Git folder/);
+    const request = applyStrip(registry, { ...ctx, values: { project: "", base: "", tree: "worktree" } }, REQUEST);
+    expect(request.cwd).toBeUndefined();
+    expect(request.worktree).toBeUndefined();
   });
 
   it("has no file tree, no checkpoint tab, and no junk page", () => {
@@ -52,15 +99,21 @@ describe("the contributions of Helyx Code", () => {
     expect(PERMISSION_MODES.filter((m) => m.elevated).map((m) => m.id)).toEqual(["full_access"]);
   });
 
-  it("shows `main checkout` on a row when the default of the group is a worktree", () => {
+  it("shows the branch on each row, and the checkout only when it differs from the default of the group", () => {
     const api = { state: STATE, pref };
-    expect(rowFacets(registry, THREADS[0], api)).toEqual([]);
-    expect(rowFacets(registry, THREADS[1], api).map((f) => f.value)).toEqual(["main checkout"]);
+    expect(rowFacets(registry, THREADS[0], api).map((f) => f.value)).toEqual(["wt/race"]);
+    expect(rowFacets(registry, THREADS[1], api).map((f) => f.value)).toEqual(["release/0.9", "main checkout"]);
     const checkoutDefault = { state: STATE, pref: <T,>(key: string) => (key === "code.worktree" ? "checkout" : PREFS[key]) as T };
-    expect(rowFacets(registry, THREADS[0], checkoutDefault).map((f) => f.value)).toEqual(["worktree"]);
+    expect(rowFacets(registry, THREADS[0], checkoutDefault).map((f) => f.value)).toEqual(["wt/race", "worktree"]);
   });
 
-  it("gives the project, the branch, and the checkout to the Context strip of a thread", () => {
+  it("shows the count of changed files on a row only, and only when files changed", () => {
+    const dirty = state({ projects: STATE.projects, threads: THREADS }, { wt: { worktree: true, branch: "wt/race", dirty: 3 } });
+    expect(rowFacets(registry, THREADS[0], { state: dirty, pref }).map((f) => f.value)).toEqual(["wt/race", "3 changed"]);
+    expect(threadFacts(registry, THREADS[0], dirty).map((f) => f.key)).toEqual(["project", "branch", "checkout"]);
+  });
+
+  it("gives the project, the branch, and the checkout to the target strip of a thread", () => {
     expect(threadFacts(registry, THREADS[0], STATE).map((f) => f.value)).toEqual(["helyx", "wt/race", "worktree"]);
     expect(threadFacts(registry, thread({ session: "none" }), STATE)).toEqual([]);
   });

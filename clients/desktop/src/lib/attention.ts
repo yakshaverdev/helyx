@@ -1,6 +1,6 @@
-// The attention state of a thread, and the one calm list of the sidebar.
-// Attention is derived and never stored: `Needs you` while an ask is open,
-// `Working` while a turn is open and no ask is open, `Idle` in all other cases.
+// The attention state of a thread, and the thread groups of the sidebar.
+// Attention is derived and never stored: `needs` while an ask is open,
+// `working` while a turn is open and no ask is open, `idle` in all other cases.
 
 import type { Project, Thread } from "./types";
 
@@ -19,13 +19,8 @@ export interface ThreadGroup {
 }
 
 export interface SidebarSections {
-  /** The queue at the top, across all projects. */
-  needs: Thread[];
-  /** The project groups. Empty when fewer than two groups exist. */
+  /** One group for each project, then one for the threads of no project when such a thread exists. */
   groups: ThreadGroup[];
-  /** The attention sections, used when `groups` is empty. */
-  working: Thread[];
-  idle: Thread[];
   snoozed: Thread[];
   settled: Thread[];
 }
@@ -36,23 +31,35 @@ const byPinThenActivity = (a: Thread, b: Thread) =>
 const isSettled = (t: Thread) => t.inbox.state === "settled" || t.inbox.settled_at !== null;
 const isArchived = (t: Thread) => t.inbox.state === "archived" || t.inbox.archived_at !== null;
 
+/** The Activity filter keeps a thread that is unread, that runs, or that waits for you. */
+export function hasActivity(thread: Pick<Thread, "status" | "inbox">): boolean {
+  return thread.inbox.unread || attentionOf(thread) !== "idle";
+}
+
+/** The word of a thread row: what the thread does now, or that it ended with news. */
+export function statusWord(thread: Pick<Thread, "status" | "inbox">): "Running" | "Waiting" | "Done" | null {
+  const attention = attentionOf(thread);
+  if (attention === "working") return "Running";
+  if (attention === "needs") return "Waiting";
+  return thread.inbox.unread ? "Done" : null;
+}
+
 /**
  * Puts each thread in one place only. Attention comes before a mark: a thread
- * that needs you is in `needs` also when it is snoozed or settled, and it
- * leaves its project group while it is there. An archived thread and a
- * subagent are in no section.
+ * that needs you stays in its group also when it is snoozed or settled, so the
+ * Activity filter finds it. An archived thread and a subagent are in no
+ * section.
  */
 export function sidebarSections(threads: Thread[], projects: Project[], nowSeconds: number): SidebarSections {
-  const out: SidebarSections = { needs: [], groups: [], working: [], idle: [], snoozed: [], settled: [] };
+  const out: SidebarSections = { groups: [], snoozed: [], settled: [] };
   const open: Thread[] = [];
   for (const t of threads) {
     if (t.parent?.kind === "child" || isArchived(t)) continue;
-    if (attentionOf(t) === "needs") out.needs.push(t);
+    if (attentionOf(t) === "needs") open.push(t);
     else if (t.inbox.snoozed_until !== null && t.inbox.snoozed_until > nowSeconds) out.snoozed.push(t);
     else if (isSettled(t)) out.settled.push(t);
     else open.push(t);
   }
-  out.needs.sort((a, b) => b.active_at - a.active_at);
   out.snoozed.sort((a, b) => (a.inbox.snoozed_until ?? 0) - (b.inbox.snoozed_until ?? 0));
   out.settled.sort((a, b) => b.active_at - a.active_at);
   open.sort(byPinThenActivity);
@@ -65,13 +72,7 @@ export function sidebarSections(threads: Thread[], projects: Project[], nowSecon
     if (!byProject.has(key)) byProject.set(key, { project: null, threads: [] });
     byProject.get(key)!.threads.push(t);
   }
-  const groups = [...byProject.values()];
-  if (groups.length >= 2) {
-    out.groups = groups;
-  } else {
-    out.working = open.filter((t) => attentionOf(t) === "working");
-    out.idle = open.filter((t) => attentionOf(t) === "idle");
-  }
+  out.groups = [...byProject.values()];
   return out;
 }
 
