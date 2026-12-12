@@ -43,9 +43,7 @@ public final class HelyxFfiModule: Module {
       }
       let routes = try Decode.routes(fallbacks)
       let listener = Forwarder(module: self)
-      let next = routes.isEmpty
-        ? try Connection.paired(state: state, listener: listener)
-        : try Connection.pairedWithFallbacks(state: state, fallbacks: routes, listener: listener)
+      let next = try Connection.pairedWithStorage(state: state, fallbacks: routes, storage: KeychainPairing(), listener: listener)
       self.replace(next)
     }
 
@@ -68,6 +66,15 @@ public final class HelyxFfiModule: Module {
     AsyncFunction("savedSessions") { (after: String?) in try self.current().savedSessions(after: after) }
     AsyncFunction("listWorktrees") { (cwd: String) in try self.current().listWorktrees(cwd: cwd) }
     AsyncFunction("becameActive") { try self.current().becameActive() }
+
+    Function("hasOtaCodeSigning") { () -> Bool in
+      guard let path = Bundle.main.path(forResource: "Expo", ofType: "plist"),
+            let dict = NSDictionary(contentsOfFile: path),
+            let cert = dict["EXUpdatesCodeSigningCertificate"] as? String else {
+        return false
+      }
+      return !cert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     // Operations: each gives the number of its send.
 
@@ -123,6 +130,10 @@ public final class HelyxFfiModule: Module {
     }
     AsyncFunction("pushRegister") { (device: String, token: String, platform: String) -> Double in
       Double(try self.current().pushRegister(device: device, token: token, platform: platform))
+    }
+
+    AsyncFunction("pushUnregister") { (device: String) -> Double in
+      Double(try self.current().pushUnregister(device: device))
     }
     AsyncFunction("mobileManifest") { (platform: String) -> Double in
       Double(try self.current().mobileManifest(platform: platform))

@@ -1,8 +1,14 @@
 import type { ExpoConfig } from "expo/config";
 
-// The Helyx Code companion. The OTA bundles come from the self-hosted Helyx
-// server: set HELYX_UPDATES_URL to its manifest endpoint at build time.
-const updatesUrl = process.env.HELYX_UPDATES_URL ?? "https://helyx.local/ota/manifest";
+// The Helyx Code companion. expo-updates marks a downloaded bundle ready in
+// SQLite before JS runs, so only enable OTA when both HELYX_UPDATES_URL (HTTPS
+// with a CA-trusted cert) and HELYX_UPDATES_CODE_SIGNING_CERT (build-pinned
+// PEM cert for native pre-commit manifest verification) are configured.
+const updatesUrl = process.env.HELYX_UPDATES_URL;
+const updatesCodeSigningCert = process.env.HELYX_UPDATES_CODE_SIGNING_CERT;
+const updatesCodeSigningKeyId = process.env.HELYX_UPDATES_CODE_SIGNING_KEYID ?? "main";
+const updatesEnabled = Boolean(updatesUrl && updatesCodeSigningCert);
+const easProjectId = process.env.EAS_PROJECT_ID;
 
 const config: ExpoConfig = {
   name: "Helyx Code",
@@ -15,11 +21,21 @@ const config: ExpoConfig = {
   backgroundColor: "#fdfcfc",
   runtimeVersion: { policy: "appVersion" },
   updates: {
-    url: updatesUrl,
-    enabled: true,
+    url: updatesUrl ?? "https://helyx.local/ota/manifest",
+    enabled: updatesEnabled,
     checkAutomatically: "NEVER",
     fallbackToCacheTimeout: 0,
+    ...(updatesEnabled
+      ? {
+          codeSigningCertificate: updatesCodeSigningCert,
+          codeSigningMetadata: {
+            keyid: updatesCodeSigningKeyId,
+            alg: "rsa-v1_5-sha256" as const,
+          },
+        }
+      : {}),
   },
+  ...(easProjectId ? { extra: { eas: { projectId: easProjectId } } } : {}),
   ios: {
     bundleIdentifier: "dev.helyx.mobile",
     supportsTablet: false,

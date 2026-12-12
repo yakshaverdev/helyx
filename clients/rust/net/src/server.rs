@@ -66,6 +66,7 @@ impl Server {
                 pin: link.pin.clone(),
                 name: link.name.clone(),
                 key,
+                bundle_key: None,
             },
             token: Some(link.token.clone()),
             fallbacks: vec![],

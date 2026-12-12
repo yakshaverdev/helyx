@@ -199,7 +199,7 @@ export function shellSettings({ state, catalog, products, commands, preview, not
               control: { kind: "select", key: "models.default", default: "", options: [{ value: "", label: "The first ready model" }, ...catalog.filter((m) => !m.legacy).map((m) => ({ value: m.ref, label: m.name }))] },
             },
             ...(efforts.length
-              ? [{ title: "Default thinking level", sentence: "Used when the model has this level. If not, its highest level is used.", control: { kind: "select" as const, key: "models.effort", default: efforts.includes("High") ? "High" : "", options: [{ value: "", label: "The highest level" }, ...efforts.map((e) => ({ value: e, label: e }))] } }]
+              ? [{ title: "Default thinking level", sentence: "Used when the model has this level. Otherwise the model's default is used.", control: { kind: "select" as const, key: "models.effort", default: "", options: [{ value: "", label: "Model default" }, ...efforts.map((e) => ({ value: e, label: e }))] } }]
               : []),
             ...(providerRows.length ? providerRows : [{ head: "Providers", title: "Providers", sentence: "The server gave no provider.", control: { kind: "value" as const, text: "None" } }]),
           ],

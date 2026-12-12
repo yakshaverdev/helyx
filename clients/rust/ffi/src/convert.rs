@@ -141,6 +141,7 @@ fn reply(send: Option<u64>, reply: Reply) -> Option<ffi::WireReply> {
             truncated,
             files,
         } => ffi::WireReply::GitDiff {
+            send: send.unwrap_or(0),
             diff,
             truncated,
             files: (files.into_iter())
@@ -185,9 +186,11 @@ fn reply(send: Option<u64>, reply: Reply) -> Option<ffi::WireReply> {
                 })
                 .collect(),
         },
-        Reply::CheckpointsDiff { diff, truncated } => {
-            ffi::WireReply::CheckpointsDiff { diff, truncated }
-        }
+        Reply::CheckpointsDiff { diff, truncated } => ffi::WireReply::CheckpointsDiff {
+            send: send.unwrap_or(0),
+            diff,
+            truncated,
+        },
         Reply::CheckpointsRestore { turn_id } => ffi::WireReply::CheckpointsRestore { turn_id },
         _ => return None,
     })

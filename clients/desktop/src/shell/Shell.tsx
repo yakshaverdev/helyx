@@ -418,38 +418,83 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
     Promise.resolve(entry.undo()).then(() => toast(`Undone: ${entry.label}`), fail);
   };
 
-  const startThread = async (prompt: string, given?: { model: string; effort: string | null }) => {
+  const restoreDraft = (key: string, previousText: string, previousCites: Cite[]) => {
+    if (previousText) {
+      setDrafts((d) => ({ ...d, [key]: d[key] ? `${previousText}\n${d[key]}` : previousText }));
+    }
+    if (previousCites.length) {
+      setCitesBy((all) => {
+        const current = all[key] ?? [];
+        const seen = new Set(current.map((c) => c.ref));
+        return { ...all, [key]: [...previousCites.filter((c) => !seen.has(c.ref)), ...current] };
+      });
+    }
+  };
+
+  const startThread = async (prompt: string, given?: { model: string; effort: string | null }): Promise<boolean> => {
     const use = given ?? (model ? { model: model.ref, effort } : null);
-    if (!use) return toast("No model is ready. Add a provider in Settings.");
+    if (!use) {
+      toast("No model is ready. Add a provider in Settings.");
+      return false;
+    }
     // The project of the thread is a fact of the shell. A product adds what it needs to it.
     const request = applyStrip(registry, { state, values: stripValues, pref }, { prompt, model: use.model, effort: use.effort, project: stripValues.project || null });
     try {
       const { session } = await bridge.startSession(request);
-      setDrafts((d) => ({ ...d, [NEW]: "" }));
-      setCitesBy((c) => ({ ...c, [NEW]: [] }));
       setSelected(session);
+      return true;
     } catch (e) {
       fail(e);
+      return false;
     }
   };
 
   const submit = (text: string, followUp: boolean) => {
     const command = parseComposerCommand(text);
     if (command.kind !== "message" && !selected) return toast(`Open a thread to use ${command.kind === "btw" ? "/btw" : "/handoff"}`);
+    const key = draftKey;
+    const savedCites = cites;
     setDraft("");
     if (command.kind === "btw") {
       setSideChat({ question: command.question, answer: null });
-      bridge.sendMessage(selected!, command.question, "aside").then((r) => r.kind === "aside" && setSideChat({ question: command.question, answer: r.answer }), (e) => (setSideChat(null), fail(e)));
+      bridge
+        .sendMessage(selected!, command.question, "aside")
+        .then(
+          (r) => r.kind === "aside" && setSideChat({ question: command.question, answer: r.answer }),
+          (e) => {
+            setSideChat(null);
+            restoreDraft(key, text, savedCites);
+            fail(e);
+          },
+        );
       return;
     }
     if (command.kind === "handoff") {
-      bridge.sendMessage(selected!, command.goal, "handoff").then((r) => r.kind === "handoff" && setHandoff({ prompt: r.prompt, source: r.source_session }), fail);
+      bridge
+        .sendMessage(selected!, command.goal, "handoff")
+        .then(
+          (r) => r.kind === "handoff" && setHandoff({ prompt: r.prompt, source: r.source_session }),
+          (e) => {
+            restoreDraft(key, text, savedCites);
+            fail(e);
+          },
+        );
       return;
     }
-    const message = composeMessage(command.text, cites);
-    setCitesBy((c) => ({ ...c, [draftKey]: [] }));
-    if (!selected) return void startThread(message);
-    bridge.sendMessage(selected, message, running ? (followUp ? "follow_up" : "steer") : "prompt").catch(fail);
+    const message = composeMessage(command.text, savedCites);
+    setCitesBy((c) => ({ ...c, [key]: [] }));
+    if (!selected) {
+      void startThread(message).then((ok) => {
+        if (!ok) restoreDraft(key, text, savedCites);
+      });
+      return;
+    }
+    bridge
+      .sendMessage(selected, message, running ? (followUp ? "follow_up" : "steer") : "prompt")
+      .catch((e) => {
+        restoreDraft(key, text, savedCites);
+        fail(e);
+      });
   };
 
   const toggleStash = () => {

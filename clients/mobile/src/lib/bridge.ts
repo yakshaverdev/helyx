@@ -62,6 +62,7 @@ export interface Bridge {
   checkpointsDiff(session: string, from: string, to: string | null): Promise<number>;
   checkpointsRestore(session: string, turnId: string): Promise<number>;
   pushRegister(device: string, token: string, platform: string): Promise<number>;
+  pushUnregister(device: string): Promise<number>;
   mobileManifest(platform: string): Promise<number>;
   mobileHealth(version: string, status: string): Promise<number>;
   voiceTranscribe(audioBase64: string, options: Transcribe): Promise<number>;

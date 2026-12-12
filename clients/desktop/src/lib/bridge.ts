@@ -284,6 +284,7 @@ function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> 
       name: info.displayName ?? info.name ?? undefined,
       context_window: info.contextWindow ?? undefined,
       efforts,
+      default_effort: info.defaultEffort ?? undefined,
       // With no flag from the server, `lib/models.ts` decides from the model ids.
       ...(info.legacy == null ? {} : { legacy: Boolean(info.legacy) }),
     };
@@ -353,8 +354,12 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     folders[id] = { path, git: true };
     projects.push({ id, name: folderName(id) });
   };
-  if (raw.initialCwd) addProject(raw.initialCwd, raw.initialCwd);
-  for (const path of memory.folders) addProject(path, path);
+  const active = raw.activeServer ?? { kind: "local" };
+  const isRemote = active.kind === "paired";
+  if (!isRemote) {
+    if (raw.initialCwd) addProject(raw.initialCwd, raw.initialCwd);
+    for (const path of memory.folders) addProject(path, path);
+  }
 
   const workspace = (session: string, cwd: string, hubProject: string | null): string | null => {
     if (!cwd) return hubProject;
@@ -362,7 +367,7 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     facts[session] = {
       cwd,
       branch: wt?.branch ?? null,
-      worktree: Boolean(wt && wt.path.includes("worktree")),
+      worktree: Boolean(wt && (/(^|\/)\.?worktrees\//.test(wt.path) || wt.branch?.startsWith("helyx/"))),
       dirty: wt?.dirty ?? 0,
     };
     const id = hubProject ?? cwd;
@@ -475,16 +480,15 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     };
   }
 
-  const active = raw.activeServer ?? { kind: "local" };
   return {
-    server: mapConnection(raw.connection, raw.dataDir, active.kind === "paired"),
+    server: mapConnection(raw.connection, raw.dataDir, isRemote),
     active_server: active,
     paired_servers: raw.pairedServers ?? [],
     providers: raw.providers.map(mapProvider),
     projects,
     threads,
     followed,
-    workspaces: { threads: facts, projects: folders, initial: raw.initialCwd },
+    workspaces: { threads: facts, projects: folders, initial: isRemote ? null : raw.initialCwd },
   };
 }
 
@@ -622,9 +626,14 @@ export function createTauriBridge(): Bridge {
     followSession: (session) => invoke("follow_session", { sessionId: session }),
     startSession: async (r) => {
       const before = latestRaw?.followed ?? null;
-      // The server needs a folder for the hands. A request with none runs in
-      // the folder of `helyx code [dir]`, or in the data folder.
-      const cwd = r.cwd ?? latestRaw?.initialCwd ?? latestRaw?.dataDir ?? ".";
+      const isRemote = latestRaw?.activeServer?.kind === "paired";
+      // The server needs a folder for the hands. On a local server a request
+      // with none falls back to `helyx code [dir]` or the data folder; on a
+      // paired remote server local paths do not exist, so never send them.
+      const cwd = r.cwd ?? (isRemote ? "" : latestRaw?.initialCwd ?? latestRaw?.dataDir ?? ".");
+      if (isRemote && !cwd) {
+        throw new Error("Choose a project on the remote server first.");
+      }
       const send = await invoke<number>("start_session", {
         cwd,
         model: r.model || null,

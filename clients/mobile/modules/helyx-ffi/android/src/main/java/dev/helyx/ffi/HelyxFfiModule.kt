@@ -2,6 +2,7 @@ package dev.helyx.ffi
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -67,10 +68,7 @@ class HelyxFfiModule : Module() {
         ?: throw CodedException("NoPairing", "the pairing $name has no saved state; pair again", null)
       val routes = Decode.routes(fallbacks)
       val listener = Forwarder(this@HelyxFfiModule)
-      replace(
-        if (routes.isEmpty()) Connection.paired(state, listener)
-        else Connection.pairedWithFallbacks(state, routes, listener),
-      )
+      replace(Connection.pairedWithStorage(state, routes, KeystorePairing(context), listener))
     }
 
     AsyncFunction("disconnect") { replace(null) }
@@ -84,6 +82,17 @@ class HelyxFfiModule : Module() {
     AsyncFunction("savedSessions") { after: String? -> current().savedSessions(after) }
     AsyncFunction("listWorktrees") { cwd: String -> current().listWorktrees(cwd) }
     AsyncFunction("becameActive") { current().becameActive() }
+
+    Function("hasOtaCodeSigning") {
+      try {
+        val ctx = appContext.reactContext ?: return@Function false
+        val appInfo = ctx.packageManager.getApplicationInfo(ctx.packageName, PackageManager.GET_META_DATA)
+        val cert = appInfo.metaData?.getString("expo.modules.updates.CODE_SIGNING_CERTIFICATE")
+        !cert.isNullOrBlank()
+      } catch (_: Exception) {
+        false
+      }
+    }
 
     // Operations: each gives the number of its send.
 
@@ -131,6 +140,10 @@ class HelyxFfiModule : Module() {
     AsyncFunction("checkpointsRestore") { session: String, turnId: String -> current().checkpointsRestore(session, turnId).toDouble() }
     AsyncFunction("pushRegister") { device: String, token: String, platform: String ->
       current().pushRegister(device, token, platform).toDouble()
+    }
+
+    AsyncFunction("pushUnregister") { device: String ->
+      current().pushUnregister(device).toDouble()
     }
     AsyncFunction("mobileManifest") { platform: String ->
       current().mobileManifest(platform).toDouble()

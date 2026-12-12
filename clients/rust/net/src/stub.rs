@@ -199,6 +199,7 @@ pub fn state(port: u16, name: &str, key: Key) -> State {
         pin: pin(),
         name: name.into(),
         key,
+        bundle_key: None,
     }
 }
 

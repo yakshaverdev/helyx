@@ -402,14 +402,14 @@ export class MockServer implements Bridge {
   }
 
   /** Numbers a send, applies it after a short wait, and reports its outcome. */
-  private op(apply: () => WireReply | string | void, ms = 120): Promise<number> {
+  private op(apply: (send: number) => WireReply | string | void, ms = 120): Promise<number> {
     const send = this.nextSend++;
     this.later(() => {
       if (!this.connected) {
         this.outcomes.push({ send, outcome: { type: "failed", reason: "the connection is not open" } });
         return;
       }
-      const result = apply();
+      const result = apply(send);
       if (typeof result === "string") {
         this.outcomes.push({ send, outcome: { type: "failed", reason: result } });
         return;
@@ -627,6 +627,7 @@ export class MockServer implements Bridge {
   }
 
   pushRegister = () => this.op(() => {});
+  pushUnregister = () => this.op(() => {});
   mobileHealth = () => this.op(() => {});
   mobileManifest = async (): Promise<number> => { throw new Error("No bundle on the demo server"); };
   setMode = () => this.op(() => {});
@@ -708,7 +709,7 @@ export class MockServer implements Bridge {
   }
 
   gitDiff(): Promise<number> {
-    return this.op(() => ({ type: "gitDiff", diff: this.uncommitted, truncated: false, files: filesOf(this.uncommitted) }), 200);
+    return this.op((send) => ({ type: "gitDiff", send, diff: this.uncommitted, truncated: false, files: filesOf(this.uncommitted) }), 200);
   }
 
   gitCommit(cwd: string, msg: string): Promise<number> {
@@ -751,7 +752,7 @@ export class MockServer implements Bridge {
   }
 
   checkpointsDiff(): Promise<number> {
-    return this.op(() => ({ type: "checkpointsDiff", diff: PAIRING_DIFF, truncated: false }));
+    return this.op((send) => ({ type: "checkpointsDiff", send, diff: PAIRING_DIFF, truncated: false }));
   }
 
   checkpointsRestore(id: string, turnId: string): Promise<number> {

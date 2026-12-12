@@ -35,10 +35,11 @@ defmodule Helyx.Hook do
         }
   @type result :: {:ok | :error, String.t()}
   @type settle :: %{
-          session_id: String.t(),
-          turn_id: String.t(),
-          stop_reason: Helyx.Message.stop_reason(),
-          cwd: String.t()
+          required(:session_id) => String.t(),
+          required(:turn_id) => String.t(),
+          optional(:last_user_id) => String.t(),
+          required(:stop_reason) => Helyx.Message.stop_reason(),
+          required(:cwd) => String.t()
         }
 
   @doc """

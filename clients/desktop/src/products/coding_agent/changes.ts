@@ -16,10 +16,15 @@ export const SCOPES: { value: Scope; label: string }[] = [
   { value: "branch", label: "Branch" },
 ];
 
-const cache = new Map<string, Promise<ChangedFile[]>>();
+interface DiffResult {
+  files: ChangedFile[];
+  truncated: boolean;
+}
+
+const cache = new Map<string, Promise<DiffResult>>();
 const CACHE_SIZE = 12;
 
-function once(key: string, load: () => Promise<ChangedFile[]>): Promise<ChangedFile[]> {
+function once(key: string, load: () => Promise<DiffResult>): Promise<DiffResult> {
   let hit = cache.get(key);
   if (!hit) {
     hit = load();
@@ -40,18 +45,19 @@ export function forget(cwd: string): void {
  * before, it is the diff between the two. Else it is the diff blocks that the
  * tool calls of the turn gave.
  */
-async function turnDiff(bridge: Bridge, session: string, turns: TurnView[], turn: TurnView): Promise<ChangedFile[]> {
+async function turnDiff(bridge: Bridge, session: string, turns: TurnView[], turn: TurnView): Promise<DiffResult> {
   const list = await bridge.checkpointsList(session).catch(() => []);
   const found = assignCheckpoints(turns, list).get(turn.key);
   if (found?.previous) {
-    const { diff } = await bridge.checkpointsDiff(session, found.previous.turn_id, found.checkpoint.turn_id);
-    return filesOfDiffText(diff);
+    const { diff, truncated } = await bridge.checkpointsDiff(session, found.previous.turn_id, found.checkpoint.turn_id);
+    return { files: filesOfDiffText(diff), truncated };
   }
-  return turnFiles(turn);
+  return { files: turnFiles(turn), truncated: false };
 }
 
 export interface Changes {
   files: ChangedFile[] | null;
+  truncated: boolean;
   error: string | null;
   reload: () => void;
 }
@@ -59,6 +65,7 @@ export interface Changes {
 /** The changed files of a scope for the current thread. `turnKey` names the turn of the `turn` scope. */
 export function useChanges(api: ShellApi, scope: Scope, turnKey?: string): Changes {
   const [files, setFiles] = useState<ChangedFile[] | null>(null);
+  const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
   const facts = workspaceOf(api.state, api.thread);
@@ -69,17 +76,22 @@ export function useChanges(api: ShellApi, scope: Scope, turnKey?: string): Chang
   const revision = `${api.view?.turn ? "run" : "idle"}:${api.view?.messages.length ?? 0}`;
 
   useEffect(() => {
-    if (!cwd || !session) return setFiles(null);
+    if (!cwd || !session) {
+      setFiles(null);
+      setTruncated(false);
+      return;
+    }
     setFiles(null);
+    setTruncated(false);
     let live = true;
     const key = `${cwd}|${session}|${scope}|${scope === "turn" ? turn?.key : ""}|${revision}|${nonce}`;
-    const load = () =>
+    const load = (): Promise<DiffResult> =>
       scope === "turn"
-        ? turn ? turnDiff(api.bridge, session, api.turns, turn) : Promise.resolve([])
-        : api.bridge.gitDiff(cwd, scope).then(filesOfGitDiff);
+        ? turn ? turnDiff(api.bridge, session, api.turns, turn) : Promise.resolve({ files: [], truncated: false })
+        : api.bridge.gitDiff(cwd, scope).then((diff) => ({ files: filesOfGitDiff(diff), truncated: diff.truncated }));
     once(key, load).then(
-      (f) => live && (setFiles(f), setError(null)),
-      (e) => live && (setFiles([]), setError(String(e instanceof Error ? e.message : e))),
+      (res) => live && (setFiles(res.files), setTruncated(res.truncated), setError(null)),
+      (e) => live && (setFiles([]), setTruncated(false), setError(String(e instanceof Error ? e.message : e))),
     );
     return () => {
       live = false;
@@ -91,5 +103,5 @@ export function useChanges(api: ShellApi, scope: Scope, turnKey?: string): Chang
     if (cwd) forget(cwd);
     setNonce((n) => n + 1);
   }, [cwd]);
-  return { files, error, reload };
+  return { files, truncated, error, reload };
 }

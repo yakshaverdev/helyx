@@ -50,7 +50,9 @@ export function HtmlBlock({ title, html, height, text }: { title: string; html: 
       {Frame ? (
         <Frame
           source={source}
-          originWhitelist={["about:blank", "about:srcdoc"]}
+          // Allow all origins into `onShouldStartLoadWithRequest` so react-native-webview
+          // does not hand non-whitelisted URLs to `Linking.openURL()` before `frameMayLoad` rejects them.
+          originWhitelist={["*"]}
           javaScriptEnabled
           domStorageEnabled={false}
           allowFileAccess={false}

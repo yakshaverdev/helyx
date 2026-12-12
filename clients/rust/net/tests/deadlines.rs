@@ -8,8 +8,8 @@ use helyx_client_net as net;
 use net::socket::{WAITS, Waits};
 use net::{Command, Shared};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stub::{next_text, welcome};
 use tungstenite::WebSocket;
@@ -191,4 +191,151 @@ fn the_tcp_connect_ends_at_its_wait() {
     assert!(started.elapsed() >= waits.connect);
     assert!(started.elapsed() < waits.connect + LOAD_MARGIN);
     drop(listener);
+}
+
+/// Dropping the command sender while waiting for `welcome` (even right after
+/// sending `BecameActive`, as `Network::switch` does) stops the network thread
+/// promptly instead of hanging forever after `welcome` arrives.
+#[test]
+fn dropping_commands_during_handshake_stops_the_thread() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = stub::local(port);
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (commands, receive) = channel();
+    let (accepted_tx, accepted_rx) = channel();
+    let (dropped_tx, dropped_rx) = channel();
+
+    let peer = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let _ = accepted_tx.send(());
+        // Wait until the host drops `commands` during the handshake, then finish
+        // the handshake and send keep-alive pings to prove the thread did not hang.
+        let _ = dropped_rx.recv_timeout(Duration::from_secs(2));
+        let _ = ws.send(tungstenite::Message::Text(
+            r#"{"type":"welcome","protocol":17}"#.into(),
+        ));
+        for _ in 0..20 {
+            if ws.send(tungstenite::Message::Ping(vec![].into())).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let thread_shared = shared.clone();
+    let waits = Waits {
+        welcome: Duration::from_secs(5),
+        silence: Duration::from_secs(5),
+        poll: Duration::from_millis(50),
+        ..WAITS
+    };
+    let thread = std::thread::spawn(move || {
+        net::run_with(
+            &stub::fixed(&server),
+            None,
+            &thread_shared,
+            &receive,
+            &|| {},
+            waits,
+        )
+    });
+
+    accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    // Simulate `Network::switch`: send `Stop` before `welcome` (even before dropping `commands`).
+    net::stop(&commands);
+    let _ = dropped_tx.send(());
+
+    let started = Instant::now();
+    let _line = thread.join().unwrap();
+    drop(commands);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "network thread hung during handshake disconnect: {:?}",
+        started.elapsed()
+    );
+    let _ = peer.join();
+}
+
+/// Stopping the network thread during the reconnect pause — even when a
+/// `BecameActive` wake-up races with `stop()` and a healthy peer accepts a
+/// reconnect — stops the thread promptly instead of hanging forever.
+#[test]
+fn stopping_during_reconnect_pause_or_active_race_stops_the_thread() {
+    for wake_first in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = stub::local(port);
+        let shared = Arc::new(Mutex::new(Shared::new()));
+        let (commands, receive) = channel();
+        let (closed_tx, closed_rx) = channel();
+        let (reconnected_tx, reconnected_rx) = channel();
+
+        let peer = std::thread::spawn(move || {
+            // First connection: complete welcome, then drop socket so client enters reconnect pause.
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            welcome(&mut ws, "tok-q4");
+            drop(ws);
+            let _ = closed_tx.send(());
+            // Keep listener open so a reconnect race gets a healthy peer that keeps the socket alive.
+            listener.set_nonblocking(true).unwrap();
+            for _ in 0..80 {
+                if let Ok((stream, _)) = listener.accept() {
+                    if let Ok(mut ws) = tungstenite::accept(stream) {
+                        welcome(&mut ws, "tok-q4");
+                        let _ = reconnected_tx.send(());
+                        for _ in 0..40 {
+                            if ws.send(tungstenite::Message::Ping(vec![].into())).is_err() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let thread_shared = shared.clone();
+        let waits = Waits {
+            pause: Duration::from_secs(5),
+            silence: Duration::from_secs(5),
+            poll: Duration::from_millis(50),
+            ..WAITS
+        };
+        let thread = std::thread::spawn(move || {
+            net::run_with(
+                &stub::fixed(&server),
+                None,
+                &thread_shared,
+                &receive,
+                &|| {},
+                waits,
+            )
+        });
+
+        closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Let the client enter `recv_timeout(waits.pause)`.
+        std::thread::sleep(Duration::from_millis(100));
+        if wake_first {
+            // Simulate a wake-up processed right before switch/stop, even letting
+            // the new connection complete its handshake with a healthy peer.
+            let _ = commands.send(Command::BecameActive);
+            let _ = reconnected_rx.recv_timeout(Duration::from_secs(1));
+        }
+        net::stop(&commands);
+        drop(commands);
+
+        let started = Instant::now();
+        let _line = thread.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "network thread hung (wake_first={wake_first}): {:?}",
+            started.elapsed()
+        );
+        let _ = peer.join();
+    }
 }

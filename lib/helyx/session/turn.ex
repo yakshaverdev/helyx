@@ -6,6 +6,7 @@ defmodule Helyx.Session.Turn do
   @enforce_keys [:id, :model, :provider]
   defstruct [
     :id,
+    :last_user_id,
     :model,
     :provider,
     :partial,
@@ -32,6 +33,7 @@ defmodule Helyx.Session.Turn do
 
   @type t :: %__MODULE__{
           id: String.t(),
+          last_user_id: String.t() | nil,
           model: ModelRef.t(),
           provider: module(),
           partial: [Message.block()] | nil,

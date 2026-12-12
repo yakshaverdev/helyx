@@ -58,10 +58,12 @@ export interface HelyxFfiNative {
   checkpointsDiff(session: string, from: string, to: string | null): Promise<number>;
   checkpointsRestore(session: string, turnId: string): Promise<number>;
   pushRegister(device: string, token: string, platform: string): Promise<number>;
+  pushUnregister(device: string): Promise<number>;
   mobileManifest(platform: string): Promise<number>;
   mobileHealth(version: string, status: string): Promise<number>;
   voiceTranscribe(audioBase64: string, options: Transcribe): Promise<number>;
   becameActive(): Promise<void>;
+  hasOtaCodeSigning(): boolean;
   addListener<E extends keyof Events>(event: E, listener: Events[E]): EventSubscription;
 }
 
@@ -70,6 +72,11 @@ export const HelyxFfi = requireOptionalNativeModule<HelyxFfiNative>("HelyxFfi");
 
 export function addSnapshotListener(listener: (snapshot: Snapshot) => void): EventSubscription | null {
   return HelyxFfi?.addListener("onSnapshot", listener) ?? null;
+}
+
+/** True when the native binary embeds an Expo code-signing certificate. */
+export function hasOtaCodeSigning(): boolean {
+  return HelyxFfi?.hasOtaCodeSigning?.() ?? false;
 }
 
 /** The bridge of the native module, or null when it is not compiled in. */
@@ -115,6 +122,7 @@ export function nativeBridge(): Bridge | null {
     checkpointsDiff: (...a) => m.checkpointsDiff(...a),
     checkpointsRestore: (...a) => m.checkpointsRestore(...a),
     pushRegister: (...a) => m.pushRegister(...a),
+    pushUnregister: (...a) => m.pushUnregister(...a),
     mobileManifest: (...a) => m.mobileManifest(...a),
     mobileHealth: (...a) => m.mobileHealth(...a),
     voiceTranscribe: (...a) => m.voiceTranscribe(...a),

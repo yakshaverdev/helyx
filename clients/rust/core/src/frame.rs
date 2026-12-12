@@ -290,6 +290,7 @@ pub const OPS: &[&str] = &[
     "mobile.manifest",
     "mobile.health",
     "push.register",
+    "push.unregister",
 ];
 
 /// The statuses of a `git_file`.
@@ -385,8 +386,9 @@ pub fn parse(
     }
 }
 
-// This key comes from the authenticated server connection. Never accept a
-// signing key supplied by the separate Expo download endpoint.
+// Verifies the manifest shape and Ed25519 signature over its canonical payload.
+// Pinning `publicKey` across manifests belongs to the stateful network layer
+// (`helyx_client_net`), which compares it to the paired server's pinned key.
 fn verified_manifest(map: &Json) -> Checked<String> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use ring::signature::{ED25519, UnparsedPublicKey};
@@ -416,6 +418,15 @@ fn verified_manifest(map: &Json) -> Checked<String> {
         .verify(fields.join("|").as_bytes(), &decode("signature")?)
         .map_err(|_| Broken("mobile signature"))?;
     Ok(map.encode())
+}
+
+/// Extracts the base64url Ed25519 `publicKey` from a verified mobile manifest JSON.
+pub fn manifest_public_key(manifest_json: &str) -> Option<String> {
+    let value = crate::json::decode(manifest_json).ok()?;
+    value
+        .get("publicKey")
+        .and_then(Json::as_str)
+        .map(str::to_owned)
 }
 
 #[test]

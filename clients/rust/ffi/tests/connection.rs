@@ -286,13 +286,10 @@ fn a_drop_on_the_network_thread_returns() {
     let (server, stub) = stub::one(move |mut ws| {
         // The host holds its handle before the first snapshot comes.
         at_go.recv().unwrap();
-        stub::welcome(&mut ws, "tok-q4");
-        let asked = request(&mut ws);
-        ws.send(Message::text(live(&id_of(&asked)))).unwrap();
-        let saved = request(&mut ws);
-        ok(&mut ws, &id_of(&saved), r#"{"items":[],"next":null}"#);
-        let _ = ws.close(None);
-        let _ = ws.flush();
+        stub::challenge(&mut ws);
+        // The listener drops the connection on the first snapshot, so the
+        // network thread ends and closes the socket on its own.
+        while ws.read().is_ok() {}
     });
     let (address, port, token) = server.local_parts().unwrap();
     let connection = Connection::new(

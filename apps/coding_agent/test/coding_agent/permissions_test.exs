@@ -135,4 +135,24 @@ defmodule CodingAgent.PermissionsTest do
     assert :ok = Session.answer(session, ask.ask_id, %{"cancelled" => true})
     collect_until(:turn_end)
   end
+
+  test "render_html requires approval when supervised" do
+    core = __MODULE__.Core
+    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
+
+    call = %Helyx.Message.ToolCall{
+      id: "html1",
+      name: "render_html",
+      arguments: %{"title" => "Chart", "html" => "<p>hi</p>"}
+    }
+
+    :ok = Helyx.Provider.Fake.script(core, "html-gate", [[call], ["done"]])
+    {:ok, session} = Session.start(core, model: "fake/html-gate", permission_mode: :supervised)
+    {:ok, _, _} = Session.subscribe(session, answers: true)
+    :ok = Session.prompt(session, "go")
+    [ask] = collect_until(:ask) |> of_type(:ask)
+    assert ask.request["kind"] == "approval"
+    assert :ok = Session.answer(session, ask.ask_id, %{"decision" => "deny"})
+    collect_until(:turn_end)
+  end
 end

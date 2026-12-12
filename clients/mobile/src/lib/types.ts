@@ -97,7 +97,7 @@ export interface Worktree {
 }
 
 export type WireReply =
-  | { type: "gitDiff"; diff: string; truncated: boolean; files: GitFile[] }
+  | { type: "gitDiff"; send: number; diff: string; truncated: boolean; files: GitFile[] }
   | { type: "gitCommit"; sha: string }
   | { type: "gitPush"; output: string }
   | { type: "aside"; text: string }
@@ -106,7 +106,7 @@ export type WireReply =
   | { type: "mobileManifest"; send: number; json: string }
   | { type: "transcript"; text: string }
   | { type: "checkpointsList"; checkpoints: Checkpoint[] }
-  | { type: "checkpointsDiff"; diff: string; truncated: boolean }
+  | { type: "checkpointsDiff"; send: number; diff: string; truncated: boolean }
   | { type: "checkpointsRestore"; turnId: string };
 
 export interface GitFile {

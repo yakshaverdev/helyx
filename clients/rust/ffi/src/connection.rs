@@ -137,6 +137,21 @@ impl Connection {
         Ok(start(server, None, listener))
     }
 
+    /// As `paired_with_fallbacks`, with `storage` so pinned keys (such as the
+    /// server's mobile bundle Ed25519 key) persist across restarts.
+    #[uniffi::constructor]
+    pub fn paired_with_storage(
+        state: Vec<u8>,
+        fallbacks: Vec<Route>,
+        storage: Arc<dyn PairingStorage>,
+        listener: Arc<dyn NetListener>,
+    ) -> Result<Arc<Connection>, NetError> {
+        let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
+        let store = Arc::new(CallbackStore(storage));
+        let server = Server::paired(state).with_fallbacks(routes(fallbacks)?);
+        Ok(start(server, Some(store), listener))
+    }
+
     /// Follows `session`, and stops following the one before.
     pub fn follow(&self, session: String) -> Result<(), NetError> {
         self.send(Command::Follow(session))
@@ -439,6 +454,10 @@ impl Connection {
         self.perform(Ok(Operation::push_register(device, token, platform)))
     }
 
+    pub fn push_unregister(&self, device: String) -> Result<u64, NetError> {
+        self.perform(Ok(Operation::push_unregister(device)))
+    }
+
     pub fn mobile_manifest(&self, platform: String) -> Result<u64, NetError> {
         self.perform(Ok(Operation::mobile_manifest(platform)))
     }
@@ -510,7 +529,7 @@ impl Drop for Connection {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(sender) = sender {
-            helyx_client_net::became_active(&sender);
+            helyx_client_net::stop(&sender);
         }
         let thread = self
             .thread

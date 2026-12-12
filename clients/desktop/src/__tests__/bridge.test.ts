@@ -325,6 +325,37 @@ describe("the Tauri bridge", () => {
     await expect(bridge.addProject("/Users/dev/notes")).resolves.toEqual({ id: "/Users/dev/notes", name: "notes" });
     expect((await bridge.getSnapshot()).projects.map((p) => p.name)).toContain("notes");
   });
+
+  it("preserves defaultEffort from modelInfo and does not leak local folders to paired remote servers", async () => {
+    const remoteRaw = snapshot();
+    remoteRaw.activeServer = { kind: "paired", name: "vps", address: "100.64.0.2:4443" };
+    remoteRaw.initialCwd = "/Users/dev/code/local-only";
+    remoteRaw.providers[0].modelInfo = [
+      { id: "large-4", displayName: "Kestrel Large 4", effortLevels: ["low", "medium", "high", "max"], defaultEffort: "medium" },
+    ];
+    remoteRaw.worktrees = [
+      { path: "/srv/my-worktree-tool", branch: "main", dirty: 0 },
+      { path: "/srv/app/.worktrees/fix", branch: "helyx/fix", dirty: 0 },
+    ];
+    remoteRaw.records = [
+      { session: "r1", project: "my-worktree-tool", title: "Main", cwd: "/srv/my-worktree-tool", model: "kestrel/large-4", prompt: "", activeAt: 1, status: "idle", parent: null, inbox: { ...INBOX } },
+      { session: "r2", project: "app", title: "WT", cwd: "/srv/app/.worktrees/fix", model: "kestrel/large-4", prompt: "", activeAt: 2, status: "idle", parent: null, inbox: { ...INBOX } },
+    ];
+    const mapped = mapSnapshot(remoteRaw, createClientMemory(["/Users/dev/local-folder"]));
+    expect(mapped.providers[0].model_info?.["large-4"]?.default_effort).toBe("medium");
+    expect(mapped.workspaces.initial).toBeNull();
+    expect(mapped.projects.map((p) => p.id)).not.toContain("/Users/dev/code/local-only");
+    expect(mapped.projects.map((p) => p.id)).not.toContain("/Users/dev/local-folder");
+    expect(mapped.workspaces.threads.r1.worktree).toBe(false);
+    expect(mapped.workspaces.threads.r2.worktree).toBe(true);
+  });
+
+  it("refuses to fall back to a local cwd when starting a session on a paired remote server", async () => {
+    raw.activeServer = { kind: "paired", name: "vps", address: "100.64.0.2:4443" };
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    await expect(bridge.startSession({ prompt: "Go", model: "kestrel/large-4", effort: null })).rejects.toThrow("Choose a project on the remote server first.");
+  });
 });
 
 describe("Browser Preview Mode", () => {

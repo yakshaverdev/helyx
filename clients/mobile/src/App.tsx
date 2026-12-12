@@ -5,10 +5,11 @@
 import { HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold, useFonts } from "@expo-google-fonts/hanken-grotesk";
 import { DarkTheme, DefaultTheme, NavigationContainer, createNavigationContainerRef, type Theme as NavTheme } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
+import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AppState, Platform, View } from "react-native";
+import { Alert, AppState, Platform, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { onThreadTap, registrationPayload, requestPushToken, threadIdOf } from "./lib/push";
@@ -17,6 +18,7 @@ import { resolveBridge } from "./lib/bridge";
 import { createMockBridge } from "./lib/mock";
 import type { BootState } from "./lib/ota";
 import { createOta, OtaProvider, useOta as useOtaBoot, type OtaState } from "./lib/otaRuntime";
+import { parsePairLink } from "./lib/pairing";
 import { secureStorage } from "./lib/secureStorage";
 import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { bootCodingAgent, PRODUCTS } from "./products/coding_agent";
@@ -50,7 +52,10 @@ export default function App() {
         if (!b.safeMode) ota.startHeartbeat();
         void store.boot();
       });
-    const sub = AppState.addEventListener("change", (s) => store.appStateChanged(s));
+    const sub = AppState.addEventListener("change", (s) => {
+      store.appStateChanged(s);
+      if (s === "background" || s === "inactive") void ota.markCleanBackground().catch(() => {});
+    });
     return () => {
       live = false;
       sub.remove();
@@ -109,7 +114,9 @@ function Root({ ready }: { ready: boolean }) {
       }
     });
     async function register() {
-      const result = await requestPushToken();
+      const extra = Constants.expoConfig?.extra as { eas?: { projectId?: string } } | undefined;
+      const projectId = extra?.eas?.projectId ?? Constants.easConfig?.projectId;
+      const result = await requestPushToken(undefined, projectId ? { projectId } : {});
       if (!live || result.status !== "granted") return;
       let id = await secureStorage.get("helyx.push.device");
       if (!id) {
@@ -123,17 +130,35 @@ function Root({ ready }: { ready: boolean }) {
     return () => { live = false; stop(); };
   }, [connected, store, state.server, ota?.boot.safeMode]);
 
-  // A `helyx://pair?link=` link pairs; a `helyx://thread/<id>` link opens the thread.
+  // A `helyx://pair?link=` link asks for confirmation before pairing; a `helyx://thread/<id>` link opens the thread.
+  // Wait until `store.boot()` finishes so we know whether we are replacing an existing server.
   const url = Linking.useURL();
+  const lastPairUrl = useRef<string | null>(null);
   useEffect(() => {
-    if (!url) return;
-    if (url.startsWith("helyx://pair?")) void store.pair(url);
+    if (!url || state.phase === "booting") return;
+    if (url.startsWith("helyx://pair?") && lastPairUrl.current !== url) {
+      lastPairUrl.current = url;
+      const parsed = parsePairLink(url);
+      if (!parsed.ok) {
+        Alert.alert("Invalid pairing link", parsed.reason);
+      } else {
+        const current = store.getState().server;
+        const target = `${parsed.value.name} (${parsed.value.host}:${parsed.value.port})`;
+        const body = current
+          ? `Replace your current server (${current.name}) and pair with ${target}?`
+          : `Pair this device with ${target}?`;
+        Alert.alert("Pair with server?", body, [
+          { text: "Cancel", style: "cancel" },
+          { text: "Pair", style: current ? "destructive" : "default", onPress: () => void store.pair(url) },
+        ]);
+      }
+    }
     const thread = /^helyx:\/\/thread\/([^/?#]+)/.exec(url);
     if (thread && navigation.isReady()) {
       void store.openThread(decodeURIComponent(thread[1]));
       navigation.navigate("Thread", { id: decodeURIComponent(thread[1]) });
     }
-  }, [url, store]);
+  }, [url, store, state.phase]);
 
   const navTheme: NavTheme = useMemo(() => {
     const base = dark ? DarkTheme : DefaultTheme;

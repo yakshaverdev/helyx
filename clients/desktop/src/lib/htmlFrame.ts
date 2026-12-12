@@ -7,7 +7,7 @@
 export const FRAME_TOKENS = ["stage", "shell", "block", "float", "line", "rule", "ink", "ink-2", "ink-3", "you", "agent", "add-ink", "del-ink", "sans", "mono"] as const;
 
 const POLICY =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:";
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'";
 
 /** The least, the most, and the default height of the frame, as the server clamps it. */
 export const FRAME_HEIGHT = { min: 120, max: 1200, default: 360 } as const;

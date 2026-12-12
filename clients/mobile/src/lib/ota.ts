@@ -9,6 +9,16 @@
 export const SAFE_AFTER = 2;
 export const HEALTHY_MS = 30_000;
 const LAUNCHES = "helyx.ota.failedLaunches";
+export const PINNED_KEY = "helyx.ota.signingKey";
+
+/** Encodes an optional server scope into a SecureStore-safe key matching `/^[\w.-]+$/`. */
+export function pinnedKeyFor(scope?: string | null): string {
+  if (!scope) return PINNED_KEY;
+  const encoded = Array.from(scope)
+    .map((ch) => (/^[A-Za-z0-9.-]$/.test(ch) ? ch : `_${ch.codePointAt(0)!.toString(16)}_`))
+    .join("");
+  return `${PINNED_KEY}.${encoded}`;
+}
 
 /** A small async key-value store (SecureStore on a device, a map in tests). */
 export interface KeyValue {
@@ -22,6 +32,10 @@ export interface UpdatesRuntime {
   currentVersion(): string | null;
   /** The runtime version that a bundle must match. */
   runtimeVersion(): string | null;
+  /** False when over-the-wire updates are disabled in this build. */
+  isEnabled?(): boolean;
+  /** True when the app is running the embedded bundle rather than an OTA update. */
+  isEmbedded?(): boolean;
   /** Downloads the newest bundle of the configured server. */
   fetchUpdate(manifest: Manifest): Promise<boolean>;
   /** Starts the JS again on the newest downloaded bundle. */
@@ -102,6 +116,8 @@ export function matchesAsset(value: unknown, signed: Manifest): boolean {
 export interface OtaDeps {
   storage: KeyValue;
   updates: UpdatesRuntime;
+  /** Stable identifier of the active server, used to scope the pinned signing key. */
+  serverKey?: () => string | null;
   /** The manifest endpoint of the paired server, or null before a pairing. */
   manifestUrl: () => string | null;
   fetchJson: (url: string) => Promise<unknown>;
@@ -131,9 +147,35 @@ export class OtaController {
     const failed = Number.parseInt((await this.deps.storage.get(LAUNCHES)) ?? "0", 10) || 0;
     await this.deps.storage.set(LAUNCHES, String(failed + 1));
     const safeMode = failed >= SAFE_AFTER;
-    // The server rolls its active bundle back to the last known good one.
-    if (safeMode && !deferReport) void this.reportHealth("failed", `${failed} launches did not get healthy`);
+    // Only report an OTA bundle failure to the server (never the embedded bundle).
+    if (safeMode && !deferReport && !this.deps.updates.isEmbedded?.()) {
+      void this.reportHealth("failed", `${failed} launches did not get healthy`);
+    }
     return { safeMode, failedLaunches: failed };
+  }
+
+  /**
+   * Clears the launch counter when the user leaves the app cleanly (before 30s)
+   * so normal quick opens never trip safe mode or trigger a server rollback.
+   */
+  async markCleanBackground(): Promise<void> {
+    await this.clearCount();
+  }
+
+  /** True when this build has over-the-wire updates enabled. */
+  get enabled(): boolean {
+    return this.deps.updates.isEnabled?.() ?? true;
+  }
+
+  private pinStorageKey(): string {
+    return pinnedKeyFor(this.deps.serverKey?.());
+  }
+
+  /** Drops the pinned signing key (called when unpairing a server). */
+  async clearPinnedKey(scope?: string | null): Promise<void> {
+    const key = scope ? pinnedKeyFor(scope) : this.pinStorageKey();
+    await this.deps.storage.set(key, "");
+    if (key !== PINNED_KEY) await this.deps.storage.set(PINNED_KEY, "");
   }
 
   /** Clears the count once the app has stayed up for 30 seconds. */
@@ -161,6 +203,7 @@ export class OtaController {
    * False when there is no server, no version, or no answer; it never throws.
    */
   async reportHealth(status: HealthStatus, reason?: string): Promise<boolean> {
+    if (status === "failed" && this.deps.updates.isEmbedded?.()) return false;
     const url = this.deps.healthUrl?.();
     const version = this.deps.updates.currentVersion();
     if (!url || !version || !this.deps.postJson) return false;
@@ -177,11 +220,20 @@ export class OtaController {
   }
 
   async checkForUpdate(): Promise<UpdateCheck> {
+    if (!this.enabled) return { state: "error", reason: "Over-the-wire updates are not enabled in this build." };
     const url = this.deps.manifestUrl();
     if (!url) return { state: "error", reason: "Pair with a server first." };
     try {
       const manifest = parseManifest(await this.deps.fetchJson(url));
       if (!manifest) return { state: "error", reason: "The server sent no valid manifest." };
+      if (manifest.publicKey) {
+        const keyName = this.pinStorageKey();
+        const pinned = await this.deps.storage.get(keyName);
+        if (pinned && pinned !== manifest.publicKey) {
+          return { state: "error", reason: "The server's signing key does not match the pinned key." };
+        }
+        if (!pinned) await this.deps.storage.set(keyName, manifest.publicKey);
+      }
       return checkManifest(manifest, this.deps.updates.currentVersion(), this.deps.updates.runtimeVersion());
     } catch (error) {
       return { state: "error", reason: error instanceof Error ? error.message : String(error) };

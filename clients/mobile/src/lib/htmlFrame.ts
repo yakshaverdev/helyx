@@ -5,7 +5,7 @@
 import type { Palette } from "../theme/tokens";
 
 const POLICY =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:";
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'";
 
 /** The least, the most, and the default height of the frame, as the server clamps it. */
 export const FRAME_HEIGHT = { min: 120, max: 1200, default: 360 } as const;
@@ -59,5 +59,5 @@ export function frameDocument(html: string, tokens: Record<string, string>, sche
 
 /** Whether the WebView may load `url`: only the page itself, never a navigation out. */
 export function frameMayLoad(url: string): boolean {
-  return url === "about:blank" || url.startsWith("about:srcdoc");
+  return url === "about:blank" || url === "about:srcdoc";
 }

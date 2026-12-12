@@ -392,3 +392,274 @@ fn no_debug_form_holds_the_token_or_the_key() {
     let local = Server::local("127.0.0.1".parse().unwrap(), 1, token);
     assert!(!format!("{local:?}").contains(token));
 }
+
+#[test]
+fn mobile_manifest_pins_signing_key_and_rejects_rotated_key() {
+    use helyx_client_core::frame::Reply;
+    use helyx_client_core::json::{Json, decode};
+    use helyx_client_core::operation::Operation;
+    use net::send::SendOutcome;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tungstenite::Message;
+
+    let make_manifest = |seed: u8, version: &str| {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let hash = "ab".repeat(32);
+        let sig = kp.sign(format!("{version}|1|ios|{hash}").as_bytes());
+        let pub_b64 = URL_SAFE_NO_PAD.encode(kp.public_key());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
+        let body = format!(
+            r#"{{"version":"{version}","runtimeVersion":"1","platform":"ios","sha256":"{hash}","publicKey":"{pub_b64}","signature":"{sig_b64}"}}"#
+        );
+        (pub_b64, body)
+    };
+
+    let (key_a, manifest_a) = make_manifest(1, "1.0.0");
+    let (_key_b, manifest_b) = make_manifest(2, "1.1.0");
+    let client_key = Key::generate();
+    let expected_pub = client_key.public_key();
+    let pin = net::stub::pin();
+    let (port, stub) = net::stub::tls_one(move |mut ws| {
+        net::stub::paired(&mut ws, &pin, "phone", &expected_pub);
+        let mut manifests = [manifest_a, manifest_b].into_iter();
+        while let Ok(Message::Text(text)) = ws.read() {
+            let value = decode(text.as_str()).unwrap();
+            let op = value.get("op").and_then(Json::as_str).unwrap_or("");
+            let id = value.get("id").and_then(Json::as_str).unwrap_or("");
+            if op == "mobile.manifest" {
+                if let Some(body) = manifests.next() {
+                    let frame =
+                        format!(r#"{{"type":"res","id":"{id}","ok":true,"result":{body}}}"#);
+                    ws.send(Message::text(frame)).unwrap();
+                } else {
+                    break;
+                }
+            } else if op == "records.subscribe" {
+                let frame = format!(
+                    r#"{{"type":"res","id":"{id}","ok":false,"error":{{"code":"unknown_op","text":"no hub"}}}}"#
+                );
+                ws.send(Message::text(frame)).unwrap();
+            }
+        }
+    });
+
+    let state = net::stub::state(port, "phone", client_key);
+    let store = Arc::new(Memory::default());
+    *store.state.lock().unwrap() = Some(state.clone());
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (commands, receive) = channel();
+    let (changed, changes) = channel();
+    let thread_shared = shared.clone();
+    let thread_store = store.clone();
+    let thread = std::thread::spawn(move || {
+        net::run_with(
+            &net::stub::fixed(&Server::paired(state)),
+            Some(thread_store.as_ref()),
+            &thread_shared,
+            &receive,
+            &|| {
+                let _ = changed.send(());
+            },
+            fast(),
+        )
+    });
+
+    while shared.lock().unwrap().line != "connected" {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    commands
+        .send(net::Command::Operation {
+            send: Some(1),
+            operation: Operation::mobile_manifest("ios".into()),
+        })
+        .unwrap();
+    while !shared
+        .lock()
+        .unwrap()
+        .outcomes
+        .iter()
+        .any(|(id, o)| *id == 1 && matches!(o, SendOutcome::Ok))
+    {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    assert_eq!(
+        store
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .bundle_key
+            .as_deref(),
+        Some(key_a.as_str())
+    );
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .replies
+            .iter()
+            .any(|(id, r)| *id == Some(1) && matches!(r, Reply::MobileManifest(_)))
+    );
+
+    commands
+        .send(net::Command::Operation {
+            send: Some(2),
+            operation: Operation::mobile_manifest("ios".into()),
+        })
+        .unwrap();
+    while !shared
+        .lock()
+        .unwrap()
+        .outcomes
+        .iter()
+        .any(|(id, o)| *id == 2 && matches!(o, SendOutcome::Failed(_)))
+    {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    assert!(
+        !shared
+            .lock()
+            .unwrap()
+            .replies
+            .iter()
+            .any(|(id, _)| *id == Some(2))
+    );
+
+    net::became_active(&commands);
+    drop(commands);
+    let _ = thread.join().unwrap();
+    let _ = stub.join();
+}
+
+#[test]
+fn mobile_manifest_pin_survives_reconnect_even_when_source_clones_initial_server() {
+    use helyx_client_core::json::{Json, decode};
+    use helyx_client_core::operation::Operation;
+    use net::send::SendOutcome;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tungstenite::Message;
+
+    let make_manifest = |seed: u8, version: &str| {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let hash = "cd".repeat(32);
+        let sig = kp.sign(format!("{version}|1|ios|{hash}").as_bytes());
+        let pub_b64 = URL_SAFE_NO_PAD.encode(kp.public_key());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
+        format!(
+            r#"{{"version":"{version}","runtimeVersion":"1","platform":"ios","sha256":"{hash}","publicKey":"{pub_b64}","signature":"{sig_b64}"}}"#
+        )
+    };
+
+    let manifest_a = make_manifest(3, "1.0.0");
+    let manifest_b = make_manifest(4, "1.1.0");
+    let client_key = Key::generate();
+    let expected_pub = client_key.public_key();
+    let pin = net::stub::pin();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stub = std::thread::spawn(move || {
+        let config = net::stub::tls_config(&[&rustls::version::TLS13]);
+        for manifest in [manifest_a, manifest_b] {
+            let mut ws =
+                net::stub::tls_accept(listener.accept().unwrap().0, config.clone()).unwrap();
+            net::stub::paired(&mut ws, &pin, "phone", &expected_pub);
+            while let Ok(Message::Text(text)) = ws.read() {
+                let value = decode(text.as_str()).unwrap();
+                let op = value.get("op").and_then(Json::as_str).unwrap_or("");
+                let id = value.get("id").and_then(Json::as_str).unwrap_or("");
+                if op == "mobile.manifest" {
+                    let frame =
+                        format!(r#"{{"type":"res","id":"{id}","ok":true,"result":{manifest}}}"#);
+                    ws.send(Message::text(frame)).unwrap();
+                    break;
+                } else if op == "records.subscribe" {
+                    let frame = format!(
+                        r#"{{"type":"res","id":"{id}","ok":false,"error":{{"code":"unknown_op","text":"no hub"}}}}"#
+                    );
+                    ws.send(Message::text(frame)).unwrap();
+                }
+            }
+            drop(ws);
+        }
+    });
+
+    // Notice `source` clones the original `Server` (whose `bundle_key` is `None`),
+    // just as `ffi::Connection::start` does across reconnects.
+    let state = net::stub::state(port, "phone", client_key);
+    let store = Arc::new(Memory::default());
+    *store.state.lock().unwrap() = Some(state.clone());
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (commands, receive) = channel();
+    let (changed, changes) = channel();
+    let thread_shared = shared.clone();
+    let thread_store = store.clone();
+    let thread = std::thread::spawn(move || {
+        net::run_with(
+            &net::stub::fixed(&Server::paired(state)),
+            Some(thread_store.as_ref()),
+            &thread_shared,
+            &receive,
+            &|| {
+                let _ = changed.send(());
+            },
+            fast(),
+        )
+    });
+
+    while shared.lock().unwrap().line != "connected" {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    commands
+        .send(net::Command::Operation {
+            send: Some(1),
+            operation: Operation::mobile_manifest("ios".into()),
+        })
+        .unwrap();
+    while !shared
+        .lock()
+        .unwrap()
+        .outcomes
+        .iter()
+        .any(|(id, o)| *id == 1 && matches!(o, SendOutcome::Ok))
+    {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    // Wait for reconnect after first socket drops.
+    while shared.lock().unwrap().line == "connected" {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    while shared.lock().unwrap().line != "connected" {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    commands
+        .send(net::Command::Operation {
+            send: Some(2),
+            operation: Operation::mobile_manifest("ios".into()),
+        })
+        .unwrap();
+    while !shared
+        .lock()
+        .unwrap()
+        .outcomes
+        .iter()
+        .any(|(id, o)| *id == 2 && matches!(o, SendOutcome::Failed(_)))
+    {
+        changes.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    assert!(
+        !shared
+            .lock()
+            .unwrap()
+            .replies
+            .iter()
+            .any(|(id, _)| *id == Some(2))
+    );
+
+    net::became_active(&commands);
+    drop(commands);
+    let _ = thread.join().unwrap();
+    let _ = stub.join();
+}

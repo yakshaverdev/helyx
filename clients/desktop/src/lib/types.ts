@@ -18,6 +18,8 @@ export interface ModelInfo {
   context_window?: number;
   /** The effort levels of the model, lowest first. None: the model has no effort. */
   efforts?: string[];
+  /** The server-recommended default effort level for this model, when set. */
+  default_effort?: string;
   /** The model is of an earlier generation. Absent: the server did not say, and the client decides. */
   legacy?: boolean;
 }
@@ -113,7 +115,7 @@ export type UiBlock =
   | { kind: "plan"; text: string; steps: { text: string; done: boolean }[] }
   | { kind: "todo"; text: string; items: { text: string; status: "pending" | "in_progress" | "done" }[] }
   | { kind: "diagram"; text: string; source: string }
-  | { kind: "media"; text: string; url: string; mime: string; caption?: string }
+  | { kind: "media"; text: string; url?: string; path?: string; mime: string; alt?: string; caption?: string; width?: number; height?: number }
   // A cut `html` block holds only `text` and `cut`.
   | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean };
 // A kind that the client does not know still arrives; views draw its `text`.

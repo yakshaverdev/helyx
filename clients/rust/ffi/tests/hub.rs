@@ -308,6 +308,7 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
     // gives none.
     let expected = [
         WireReply::GitDiff {
+            send: 5,
             diff: "diff --git a b".into(),
             truncated: false,
             files: vec![GitFile {
@@ -348,6 +349,7 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
             }],
         },
         WireReply::CheckpointsDiff {
+            send: 12,
             diff: "d".into(),
             truncated: true,
         },

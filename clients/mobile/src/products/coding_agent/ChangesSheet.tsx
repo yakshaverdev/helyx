@@ -24,38 +24,64 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
   const cwd = thread?.cwd ?? "";
   const session = thread?.id ?? "";
   const [scope, setScope] = useState<Scope>(focus?.startsWith("turn") ? "turn" : "uncommitted");
-  const [open, setOpen] = useState<{ [path: string]: boolean }>({});
+  const [open, setOpen] = useState<Map<string, boolean>>(() => new Map());
+  const [picked, setPicked] = useState<Map<string, boolean>>(() => new Map());
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const worktree = worktreeOf(cwd, state.snapshot.worktrees);
   const checkpoints = state.checkpoints[session] ?? [];
 
-  useEffect(() => {
-    if (!visible || !cwd) return;
+  const loadChanges = () => {
+    if (!cwd) return;
     if (scope === "turn") {
       const turnId = focus?.startsWith("turn:") ? focus.slice(5) : checkpoints[0]?.turnId;
       const at = checkpoints.findIndex((cp) => cp.turnId === turnId);
       const from = checkpoints[at + 1]?.turnId ?? turnId;
-      if (from) void store.requestTurnChanges(session, from, at > 0 ? turnId ?? null : null);
+      if (from) void store.requestTurnChanges(session, from, at > 0 ? turnId ?? null : null, cwd);
     } else {
       void store.requestChanges(cwd, scope);
     }
+  };
+
+  useEffect(() => {
+    if (!visible || !cwd) return;
+    loadChanges();
   }, [visible, scope, cwd]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const activeChanges = state.changes && state.changes.cwd === cwd && state.changes.scope === scope ? state.changes : null;
+  const truncated = Boolean(activeChanges?.truncated);
+
   const files = useMemo(() => {
-    const parsed = parseUnifiedDiff(state.changes?.diff ?? "");
-    return parsed.map((f) => ({ ...f, status: state.changes?.files.find((g) => g.path === f.path)?.status ?? "modified" }));
-  }, [state.changes]);
+    if (!activeChanges) return [];
+    const parsed = parseUnifiedDiff(activeChanges.diff ?? "");
+    const byPath = new Map(parsed.map((f) => [f.path, f]));
+    const listed = activeChanges.files ?? [];
+    if (listed.length === 0) return parsed.map((f) => ({ ...f, status: "modified" as const }));
+    return listed.map((g) => ({
+      ...(byPath.get(g.path) ?? { path: g.path, hunks: [], added: g.added ?? 0, removed: g.removed ?? 0 }),
+      status: g.status,
+    }));
+  }, [activeChanges]);
+  const isSelected = (f: { path: string; status: string; hunks: unknown[] }) =>
+    picked.get(f.path) ?? (!truncated && f.status !== "untracked" && f.hunks.length > 0);
+  const chosen = scope === "uncommitted" && activeChanges ? files.filter(isSelected) : [];
   const totals = totalsOfFiles(files);
   const ahead = worktree?.ahead ?? 0;
   const pushable = ahead > 0 || state.lastCommit !== null;
 
   const commit = async () => {
+    if (!chosen.length || !activeChanges) return;
     setBusy(true);
-    await store.commit(cwd, message.trim());
+    const ok = await store.commit(
+      cwd,
+      message.trim(),
+      chosen.map((f) => f.path),
+    );
+    setBusy(false);
+    if (!ok) return;
     haptic.success();
     setMessage("");
-    setBusy(false);
+    setPicked(new Map());
     void store.requestChanges(cwd, "uncommitted");
   };
 
@@ -105,45 +131,96 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
       </View>
 
       <View style={{ paddingHorizontal: 16, gap: 8 }}>
-        {files.length === 0 ? (
+        {!activeChanges ? (
+          state.changesError ? (
+            <View style={{ paddingVertical: 16, gap: 10, alignItems: "flex-start" }}>
+              <T variant="ui" tone="delInk">
+                {state.changesError}
+              </T>
+              <Button label="Retry" kind="quiet" onPress={loadChanges} />
+            </View>
+          ) : (
+            <T variant="ui" tone="ink3" style={{ paddingVertical: 16 }}>
+              Reading changes…
+            </T>
+          )
+        ) : files.length === 0 ? (
           <T variant="ui" tone="ink3" style={{ paddingVertical: 16 }}>
             {scope === "uncommitted" ? "Nothing to commit. The worktree is clean." : "No changes in this scope."}
           </T>
         ) : null}
-        {files.map((f) => (
-          <View key={f.path} style={{ backgroundColor: c.stage, borderRadius: radius.card, overflow: "hidden" }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityState={{ expanded: !!open[f.path] }}
-              onPress={() => setOpen((o) => ({ ...o, [f.path]: !o[f.path] }))}
-              style={{ minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10 }}
-            >
-              <T variant="mono" tone="ink3" style={{ width: 12 }}>
-                {statusLetter(f.status)}
-              </T>
-              <T variant="mono" numberOfLines={1} style={{ flex: 1 }}>
-                {cutPath(f.path)}
-              </T>
-              <T variant="meta" tone="ink3">
-                {formatCounts(f.added, f.removed)}
-              </T>
-              <Icon name={open[f.path] ? "chevronDown" : "chevronRight"} size={12} color={c.ink3} />
-            </Pressable>
-            {open[f.path]
-              ? f.hunks.map((h, i) => (
-                  <View key={i} style={{ paddingBottom: 6 }}>
-                    <T variant="mono" tone="ink3" style={{ paddingHorizontal: 10 }} numberOfLines={1}>
-                      {h.header}
-                    </T>
-                    <DiffLines lines={h.lines} />
-                  </View>
-                ))
-              : null}
-          </View>
-        ))}
-        {state.changes?.truncated ? (
+        {files.map((f) => {
+          const checked = isSelected(f);
+          const expanded = open.get(f.path) ?? false;
+          return (
+            <View key={f.path} style={{ backgroundColor: c.stage, borderRadius: radius.card, overflow: "hidden" }}>
+              <View style={{ minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10 }}>
+                {scope === "uncommitted" ? (
+                  <Pressable
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked }}
+                    accessibilityLabel={`Include ${f.path} in commit`}
+                    hitSlop={8}
+                    onPress={() =>
+                      setPicked((p) => {
+                        const next = new Map(p);
+                        next.set(f.path, !checked);
+                        return next;
+                      })
+                    }
+                    style={{ width: 22, height: 22, borderRadius: 4, borderWidth: 1, borderColor: checked ? c.ink : c.line, backgroundColor: checked ? c.ink : "transparent", alignItems: "center", justifyContent: "center" }}
+                  >
+                    {checked ? <T variant="meta" style={{ color: c.stage }}>✓</T> : null}
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded }}
+                  onPress={() =>
+                    setOpen((o) => {
+                      const next = new Map(o);
+                      next.set(f.path, !expanded);
+                      return next;
+                    })
+                  }
+                  style={{ flex: 1, minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 8 }}
+                >
+                  <T variant="mono" tone="ink3" style={{ width: 12 }}>
+                    {statusLetter(f.status)}
+                  </T>
+                  <T variant="mono" numberOfLines={1} style={{ flex: 1 }}>
+                    {cutPath(f.path)}
+                  </T>
+                  <T variant="meta" tone="ink3">
+                    {formatCounts(f.added, f.removed)}
+                  </T>
+                  <Icon name={expanded ? "chevronDown" : "chevronRight"} size={12} color={c.ink3} />
+                </Pressable>
+              </View>
+              {expanded
+                ? f.hunks.length > 0
+                  ? f.hunks.map((h, i) => (
+                      <View key={i} style={{ paddingBottom: 6 }}>
+                        <T variant="mono" tone="ink3" style={{ paddingHorizontal: 10 }} numberOfLines={1}>
+                          {h.header}
+                        </T>
+                        <DiffLines lines={h.lines} />
+                      </View>
+                    ))
+                  : (
+                      <T variant="meta" tone="ink3" style={{ paddingHorizontal: 10, paddingBottom: 10 }}>
+                        {f.status === "untracked"
+                          ? "Untracked file. Check the box to include it in the commit."
+                          : "Diff not shown (binary or truncated). Check the box to include it in the commit."}
+                      </T>
+                    )
+                : null}
+            </View>
+          );
+        })}
+        {truncated ? (
           <T variant="meta" tone="ink3">
-            The server cut this diff.
+            The server cut this diff. All files are unselected by default.
           </T>
         ) : null}
       </View>
@@ -151,7 +228,7 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
       <View style={{ paddingHorizontal: 16, paddingTop: 20, gap: 8 }}>
         <Field value={message} onChangeText={setMessage} placeholder="Commit message" multiline accessibilityLabel="Commit message" />
         <View style={{ flexDirection: "row", gap: 8 }}>
-          <Button label={busy ? "Committing…" : "Commit"} kind="ink" style={{ flex: 1 }} disabled={busy || !message.trim() || files.length === 0 || scope !== "uncommitted"} onPress={() => void commit()} />
+          <Button label={busy ? "Committing…" : "Commit"} kind="ink" style={{ flex: 1 }} disabled={busy || !activeChanges || !message.trim() || chosen.length === 0 || scope !== "uncommitted"} onPress={() => void commit()} />
           <Button
             label={pushable ? `Push ${Math.max(ahead, 1)} ${Math.max(ahead, 1) === 1 ? "commit" : "commits"}` : "Push"}
             kind={pushable ? "ink" : "quiet"}

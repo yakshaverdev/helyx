@@ -12,7 +12,7 @@ import { createContext, useContext, useSyncExternalStore } from "react";
 import { threadsOf, type Thread } from "./attention";
 import type { Bridge } from "./bridge";
 import { EMPTY_MODEL_MEMORY, parseModelMemory, togglePin, touchRecent, type ModelMemory } from "./models";
-import type { KeyValue } from "./ota";
+import { PINNED_KEY, pinnedKeyFor, type KeyValue } from "./ota";
 import { parsePairLink } from "./pairing";
 import type {
   AskAnswer,
@@ -57,6 +57,8 @@ export interface Toast {
 }
 
 export interface Changes {
+  cwd: string;
+  scope: DiffScope | "turn";
   diff: string;
   files: GitFile[];
   truncated: boolean;
@@ -78,6 +80,7 @@ export interface AppState {
   /** The start of the running turn of the followed session, in ms. */
   turnStartedAt: number | null;
   changes: Changes | null;
+  changesError: string | null;
   checkpoints: { [session: string]: Checkpoint[] };
   asideAnswer: string | null;
   handoff: { prompt: string; sourceSession: string } | null;
@@ -149,6 +152,15 @@ export class Store {
   private turnKey: string | null = null;
   /** Send the draft once the voice transcript lands in it. */
   private sendAfterTranscript = false;
+  /** In-flight diff requests keyed by send ID so out-of-order and failed replies never mislabel changes. */
+  private diffRequests = new Map<number, { seq: number; cwd: string; scope: DiffScope | "turn" }>();
+  /** Diff replies that arrived before the bridge send promise resolved. */
+  private earlyDiffReplies = new Map<number, { kind: "gitDiff" | "checkpointsDiff"; diff: string; files: GitFile[]; truncated: boolean }>();
+  /** Terminal failures that arrived before a pending diff send promise resolved. */
+  private earlyDiffFailures = new Map<number, string>();
+  private pendingDiffCalls = 0;
+  private latestDiffSeq = 0;
+  private diffEpoch = 0;
 
   constructor(deps: StoreDeps) {
     this.deps = {
@@ -169,6 +181,7 @@ export class Store {
       durations: {},
       turnStartedAt: null,
       changes: null,
+      changesError: null,
       checkpoints: {},
       asideAnswer: null,
       handoff: null,
@@ -226,8 +239,17 @@ export class Store {
     this.unsubscribe = this.deps.bridge.addSnapshotListener((s) => this.onSnapshot(s));
   }
 
+  private resetDiffs() {
+    this.diffEpoch++;
+    this.latestDiffSeq++;
+    this.diffRequests.clear();
+    this.earlyDiffReplies.clear();
+    this.earlyDiffFailures.clear();
+  }
+
   private async reconnect(server: ServerConfig) {
-    this.set({ phase: "connecting", server, connectError: null });
+    this.resetDiffs();
+    this.set({ phase: "connecting", server, connectError: null, changes: null, changesError: null });
     const [first, ...fallbacks] = server.routes;
     try {
       if (server.kind === "paired") await this.deps.bridge.connectPaired(server.name, fallbacks);
@@ -249,10 +271,16 @@ export class Store {
     const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]);
     this.set({ phase: "connecting", connectError: null });
     try {
+      const previous = this.state.server;
       const name = await this.deps.bridge.connectPair(parsed.value.link, routes.slice(1));
       const server: ServerConfig = { kind: "paired", name, routes, pairedAt: Math.floor(this.deps.now() / 1000) };
+      if (previous && (previous.kind !== server.kind || previous.name !== server.name)) {
+        await this.deps.storage.set(pinnedKeyFor(`${previous.kind}:${previous.name}`), "").catch(() => {});
+      }
+      await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
-      this.set({ phase: "ready", server });
+      this.resetDiffs();
+      this.set({ phase: "ready", server, changes: null, changesError: null });
       return true;
     } catch (error) {
       this.set({ phase: "unpaired", connectError: reason(error) });
@@ -268,7 +296,8 @@ export class Store {
       await this.deps.bridge.connectLocal(address.trim(), port, token.trim(), fallbacks);
       const server: ServerConfig = { kind: "local", name: address.trim(), routes: [{ host: address.trim(), port }, ...fallbacks], token: token.trim() };
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
-      this.set({ phase: "ready", server });
+      this.resetDiffs();
+      this.set({ phase: "ready", server, changes: null, changesError: null });
       return true;
     } catch (error) {
       this.set({ phase: "unpaired", connectError: reason(error) });
@@ -276,13 +305,68 @@ export class Store {
     }
   }
 
-  /** Forgets the server: the gate shows again. */
+  /** Forgets the server: awaits push unregister, drops pinned key, and shows the gate again. */
   async forget(): Promise<void> {
     const server = this.state.server;
+    const deviceId = await this.deps.storage.get("helyx.push.device").catch(() => null);
+    let unregisterFailed = false;
+    if (deviceId) {
+      const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), 3_000);
+      if (!outcome.ok) unregisterFailed = true;
+    }
     await this.deps.bridge.disconnect().catch(() => {});
     if (server?.kind === "paired") await this.deps.bridge.forgetPairing(server.name).catch(() => {});
+    if (server) {
+      await this.deps.storage.set(pinnedKeyFor(`${server.kind}:${server.name}`), "").catch(() => {});
+    }
+    await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
     await this.deps.storage.set(SERVER_KEY, "");
-    this.set({ phase: "unpaired", server: null, snapshot: EMPTY_SNAPSHOT, pending: [], optimistic: {} });
+    this.resetDiffs();
+    this.set({
+      phase: "unpaired",
+      server: null,
+      connectError: unregisterFailed ? "Signed out locally, but could not unregister push notifications on the server." : null,
+      snapshot: EMPTY_SNAPSHOT,
+      pending: [],
+      optimistic: {},
+      changes: null,
+      changesError: null,
+    });
+  }
+
+  private awaitSend(request: () => Promise<number>, timeoutMs: number): Promise<{ ok: true } | { ok: false; reason: string }> {
+    return new Promise((resolve) => {
+      let send: number | undefined;
+      let done = false;
+      const early: Snapshot[] = [];
+      const finish = (result: { ok: true } | { ok: false; reason: string }) => {
+        if (done) return;
+        done = true;
+        stop();
+        this.deps.clearTimer(timer);
+        resolve(result);
+      };
+      const check = (snapshot: Snapshot) => {
+        if (send === undefined) {
+          early.push(snapshot);
+          if (early.length > 16) early.shift();
+          return;
+        }
+        const outcome = snapshot.outcomes.find((o) => o.send === send)?.outcome;
+        if (outcome?.type === "ok") finish({ ok: true });
+        else if (outcome?.type === "failed") finish({ ok: false, reason: outcome.reason });
+      };
+      const stop = this.subscribe(() => check(this.state.snapshot));
+      const timer = this.deps.setTimer(() => finish({ ok: false, reason: "Request timed out." }), timeoutMs);
+      request().then(
+        (id) => {
+          send = id;
+          early.forEach(check);
+          early.length = 0;
+        },
+        (e) => finish({ ok: false, reason: reason(e) }),
+      );
+    });
   }
 
   /** The app came to the foreground: a socket that a suspend killed connects again. */
@@ -368,6 +452,22 @@ export class Store {
     patch.drafts = drafts;
     patch.optimistic = optimistic;
     this.applyReplies(snapshot, patch);
+    for (const { send, outcome } of snapshot.outcomes) {
+      if (outcome.type === "pending") continue;
+      const req = this.diffRequests.get(send);
+      if (req) {
+        this.diffRequests.delete(send);
+        if (outcome.type === "failed" && req.seq === this.latestDiffSeq) {
+          patch.changesError = outcome.reason;
+        }
+      } else if (outcome.type === "failed" && this.pendingDiffCalls > 0) {
+        this.earlyDiffFailures.set(send, outcome.reason);
+        if (this.earlyDiffFailures.size > 32) {
+          const first = this.earlyDiffFailures.keys().next().value;
+          if (first !== undefined) this.earlyDiffFailures.delete(first);
+        }
+      }
+    }
     this.trackTurn(snapshot, patch);
     this.set(patch);
   }
@@ -375,9 +475,29 @@ export class Store {
   private applyReplies(snapshot: Snapshot, patch: Partial<AppState>) {
     for (const reply of snapshot.replies) {
       switch (reply.type) {
-        case "gitDiff":
-          patch.changes = { diff: reply.diff, files: reply.files, truncated: reply.truncated };
+        case "gitDiff": {
+          const req = this.diffRequests.get(reply.send);
+          if (req) {
+            this.diffRequests.delete(reply.send);
+            if (req.seq === this.latestDiffSeq) {
+              patch.changesError = null;
+              patch.changes = {
+                cwd: req.cwd,
+                scope: req.scope,
+                diff: reply.diff,
+                files: reply.files,
+                truncated: reply.truncated,
+              };
+            }
+          } else if (this.pendingDiffCalls > 0) {
+            this.earlyDiffReplies.set(reply.send, { kind: "gitDiff", diff: reply.diff, files: reply.files, truncated: reply.truncated });
+            if (this.earlyDiffReplies.size > 16) {
+              const first = this.earlyDiffReplies.keys().next().value;
+              if (first !== undefined) this.earlyDiffReplies.delete(first);
+            }
+          }
           break;
+        }
         case "gitCommit":
           patch.lastCommit = reply.sha;
           this.showToast(`Committed ${reply.sha.slice(0, 7)}`, false);
@@ -412,9 +532,29 @@ export class Store {
         case "checkpointsList":
           if (snapshot.followed) patch.checkpoints = { ...this.state.checkpoints, [snapshot.followed]: reply.checkpoints };
           break;
-        case "checkpointsDiff":
-          patch.changes = { diff: reply.diff, files: [], truncated: reply.truncated };
+        case "checkpointsDiff": {
+          const req = this.diffRequests.get(reply.send);
+          if (req) {
+            this.diffRequests.delete(reply.send);
+            if (req.seq === this.latestDiffSeq) {
+              patch.changesError = null;
+              patch.changes = {
+                cwd: req.cwd,
+                scope: "turn",
+                diff: reply.diff,
+                files: [],
+                truncated: reply.truncated,
+              };
+            }
+          } else if (this.pendingDiffCalls > 0) {
+            this.earlyDiffReplies.set(reply.send, { kind: "checkpointsDiff", diff: reply.diff, files: [], truncated: reply.truncated });
+            if (this.earlyDiffReplies.size > 16) {
+              const first = this.earlyDiffReplies.keys().next().value;
+              if (first !== undefined) this.earlyDiffReplies.delete(first);
+            }
+          }
           break;
+        }
         case "checkpointsRestore":
           break;
       }
@@ -453,7 +593,8 @@ export class Store {
 
   async openThread(id: string): Promise<void> {
     if (this.state.snapshot.followed !== id) {
-      this.set({ turnStartedAt: null, changes: null, asideAnswer: null });
+      this.resetDiffs();
+      this.set({ turnStartedAt: null, changes: null, changesError: null, asideAnswer: null });
       this.turnKey = null;
     }
     await this.deps.bridge.follow(id).catch((e) => this.showToast(reason(e), false));
@@ -674,16 +815,76 @@ export class Store {
 
   // Helper ops of a product.
 
+  private async trackDiffRequest(cwd: string, scope: DiffScope | "turn", request: () => Promise<number>): Promise<void> {
+    const epoch = this.diffEpoch;
+    const seq = ++this.latestDiffSeq;
+    this.pendingDiffCalls++;
+    this.set({ changes: null, changesError: null });
+    try {
+      const send = await request();
+      if (epoch !== this.diffEpoch) return;
+      const early = this.earlyDiffReplies.get(send);
+      if (early) {
+        this.earlyDiffReplies.delete(send);
+        if (seq === this.latestDiffSeq) {
+          this.set({
+            changesError: null,
+            changes: {
+              cwd,
+              scope: early.kind === "checkpointsDiff" ? "turn" : scope,
+              diff: early.diff,
+              files: early.files,
+              truncated: early.truncated,
+            },
+          });
+        }
+        return;
+      }
+      const earlyError = this.earlyDiffFailures.get(send);
+      if (earlyError !== undefined) {
+        this.earlyDiffFailures.delete(send);
+        if (seq === this.latestDiffSeq) this.set({ changesError: earlyError });
+        return;
+      }
+      this.diffRequests.set(send, { seq, cwd, scope });
+      if (this.diffRequests.size > 32) {
+        const first = this.diffRequests.keys().next().value;
+        if (first !== undefined) this.diffRequests.delete(first);
+      }
+    } catch (e) {
+      const msg = reason(e);
+      if (epoch === this.diffEpoch && seq === this.latestDiffSeq) {
+        this.set({ changesError: msg });
+      }
+      this.showToast(msg, false);
+    } finally {
+      this.pendingDiffCalls--;
+      if (this.pendingDiffCalls === 0) {
+        this.earlyDiffReplies.clear();
+        this.earlyDiffFailures.clear();
+      }
+    }
+  }
+
   async requestChanges(cwd: string, scope: DiffScope): Promise<void> {
-    await this.deps.bridge.gitDiff(cwd, scope, null).catch((e) => this.showToast(reason(e), false));
+    await this.trackDiffRequest(cwd, scope, () => this.deps.bridge.gitDiff(cwd, scope, null));
   }
 
-  async requestTurnChanges(session: string, from: string, to: string | null): Promise<void> {
-    await this.deps.bridge.checkpointsDiff(session, from, to).catch((e) => this.showToast(reason(e), false));
+  async requestTurnChanges(session: string, from: string, to: string | null, cwd = ""): Promise<void> {
+    await this.trackDiffRequest(cwd, "turn", () => this.deps.bridge.checkpointsDiff(session, from, to));
   }
 
-  async commit(cwd: string, message: string): Promise<void> {
-    await this.deps.bridge.gitCommit(cwd, message, null).catch((e) => this.showToast(reason(e), false));
+  async commit(cwd: string, message: string, paths: string[]): Promise<boolean> {
+    if (!paths.length) {
+      this.showToast("Select at least one file to commit.", false);
+      return false;
+    }
+    const outcome = await this.awaitSend(() => this.deps.bridge.gitCommit(cwd, message, paths), 65_000);
+    if (!outcome.ok) {
+      this.showToast(outcome.reason, false);
+      return false;
+    }
+    return true;
   }
 
   async pushCommits(cwd: string): Promise<void> {

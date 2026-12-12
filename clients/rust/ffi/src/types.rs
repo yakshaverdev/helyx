@@ -198,6 +198,7 @@ pub enum WireReply {
     /// A `git.diff`: the unified diff text and its files; `truncated` when
     /// the server cut either.
     GitDiff {
+        send: u64,
         diff: String,
         truncated: bool,
         files: Vec<GitFile>,
@@ -238,6 +239,7 @@ pub enum WireReply {
     /// A `checkpoints.diff`: the unified diff; `truncated` when the server
     /// cut it.
     CheckpointsDiff {
+        send: u64,
         diff: String,
         truncated: bool,
     },

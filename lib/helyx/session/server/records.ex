@@ -9,7 +9,16 @@ defmodule Helyx.Session.Server.Records do
   alias Helyx.Session.{HookEntry, Id, Transcript, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Settle, State, UIBlocks}
 
-  def append_user(state, %Message{role: :user} = user) do
+  def append_user(state, %Message{role: :user, id: id} = user) do
+    state =
+      case state.phase do
+        %{turn: %Turn{} = turn} = phase when is_binary(id) ->
+          %{state | phase: %{phase | turn: %{turn | last_user_id: id}}}
+
+        _other ->
+          state
+      end
+
     append_message(state, user)
     |> emit(:message_start, %{message: user})
     |> emit(:message_end, %{message: user})

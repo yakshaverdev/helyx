@@ -166,16 +166,22 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
         />
         <SettingRow
           title="Check for an update"
-          sentence={check ? checkText(check) : "The server of your pairing ships the bundles."}
+          sentence={
+            !ota?.controller.enabled
+              ? "Over-the-wire updates are disabled in this build."
+              : check
+                ? checkText(check)
+                : "The server of your pairing ships the bundles."
+          }
           control={
-            check?.state === "available" ? (
+            !ota?.controller.enabled ? null : check?.state === "available" ? (
               <Button label="Update" kind="ink" disabled={checking} onPress={async () => {
                 if (!ota) return;
                 setChecking(true);
                 try {
                   if (!(await ota.controller.applyUpdate())) setCheck({ state: "error", reason: "No matching verified update is available." });
-                } catch {
-                  setCheck({ state: "error", reason: "The update could not be downloaded." });
+                } catch (error) {
+                  setCheck({ state: "error", reason: error instanceof Error ? error.message : "The update could not be downloaded." });
                 } finally { setChecking(false); }
               }} />
             ) : (

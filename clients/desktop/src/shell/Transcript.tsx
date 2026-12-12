@@ -229,13 +229,32 @@ export function UiBlockView({ block, onCite, cited }: { block: UiBlock; onCite?:
       // A block that the server cut holds no page: it draws its text.
       if (typeof block.html !== "string") return <div className="prose"><p>{block.text}</p></div>;
       return <HtmlBlock title={block.title ?? block.text} html={block.html} height={block.height} />;
-    case "media":
+    case "media": {
+      const label = block.caption ?? block.alt ?? block.text;
+      if (!block.url) {
+        return (
+          <figure className="media">
+            <div className="prose">
+              <p>
+                {label}
+                {block.path && (
+                  <>
+                    {" "}
+                    <code className="mono">{block.path}</code>
+                  </>
+                )}
+              </p>
+            </div>
+          </figure>
+        );
+      }
       return (
         <figure className="media">
-          {block.mime.startsWith("video/") ? <video src={block.url} controls /> : <img src={block.url} alt={block.caption ?? block.text} />}
-          {block.caption && <figcaption>{block.caption}</figcaption>}
+          {block.mime.startsWith("video/") ? <video src={block.url} controls /> : <img src={block.url} alt={label} />}
+          {(block.caption ?? block.alt) && <figcaption>{block.caption ?? block.alt}</figcaption>}
         </figure>
       );
+    }
     default:
       return <div className="prose"><p>{(block as { text: string }).text}</p></div>;
   }

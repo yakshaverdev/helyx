@@ -9,12 +9,22 @@ interface AskCardProps {
   onAnswer: (answer: unknown | null) => void;
 }
 
-/** An open ask is your move. The card sits above the composer and takes the focus. */
+/** An open ask is your move. Forms and secrets take focus only when the user is not typing; approvals never steal focus. */
 export function AskCard({ ask, onAnswer }: AskCardProps) {
   const card = useRef<HTMLElement>(null);
+  const kind = ask.request.kind;
   useEffect(() => {
+    if (kind !== "form" && kind !== "secret") return;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      (active instanceof HTMLElement && active.isContentEditable)
+    ) {
+      return;
+    }
     card.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
-  }, [ask.ask_id]);
+  }, [ask.ask_id, kind]);
 
   const request = ask.request;
   return (
@@ -54,20 +64,21 @@ function Approval({ ask, onAnswer }: AskCardProps) {
   const r = ask.request;
   const tool = r.kind === "approval" ? r.tool : ask.tool;
   const subject = r.kind === "approval" ? r.arguments : JSON.stringify(r, null, 2);
-  const onKeyDown = keysOf((e) => {
-    if (e.target instanceof HTMLButtonElement && !e.target.dataset.autofocus) return;
-    e.preventDefault();
-    e.stopPropagation();
-    onAnswer({ decision: e.altKey ? "allow_session" : "allow" });
-  }, () => onAnswer(null));
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onAnswer(null);
+    }
+  };
   return (
     <div onKeyDown={onKeyDown}>
       <h3>Run <span className="mono">{tool}</span>?</h3>
       <pre>{subject}</pre>
       {r.text && <p>{r.text}</p>}
       <Actions>
-        <button type="button" className="btn you" data-autofocus="1" onClick={() => onAnswer({ decision: "allow" })}>
-          Approve <kbd>⏎</kbd>
+        <button type="button" className="btn you" onClick={() => onAnswer({ decision: "allow" })}>
+          Approve
         </button>
         <button type="button" className="btn quiet" onClick={() => onAnswer({ decision: "allow_session" })}>
           Always allow <span className="mono">{tool}</span> in this session

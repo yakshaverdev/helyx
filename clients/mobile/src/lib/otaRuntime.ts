@@ -5,37 +5,62 @@ import { Platform } from "react-native";
 import Constants from "expo-constants";
 import * as Updates from "expo-updates";
 import { createContext, useContext } from "react";
+import { hasOtaCodeSigning } from "../../modules/helyx-ffi/src";
 import { matchesAsset, healthUrlOf, manifestUrlOf, OtaController, type BootState, type UpdatesRuntime } from "./ota";
 import { secureStorage } from "./secureStorage";
 import type { Store } from "./store";
 
+async function requestRollback(): Promise<boolean> {
+  if (!Updates.isEnabled) return false;
+  // The server answers this flag with a roll back to the embedded bundle.
+  await Updates.setExtraParamAsync("helyx-rollback", "1");
+  try {
+    const result = await Updates.fetchUpdateAsync();
+    return result.isRollBackToEmbedded;
+  } finally {
+    await Updates.setExtraParamAsync("helyx-rollback", null);
+  }
+}
+
+// expo-updates persists downloaded bundles before JS sees the result. Only allow
+// OTA downloads when the native binary itself embeds an Expo code-signing cert
+// (Expo.plist on iOS / AndroidManifest.xml on Android) so FileDownloader verifies
+// the manifest signature and asset hash before markUpdateFinished() across both
+// embedded and subsequent downloaded launches.
+const hasNativeCodeSigning = () => hasOtaCodeSigning();
+
 const runtime: UpdatesRuntime = {
   currentVersion: () => (Updates.manifest as { extra?: { helyxVersion?: string } }).extra?.helyxVersion ?? Constants.expoConfig?.version ?? null,
   runtimeVersion: () => Updates.runtimeVersion,
+  isEnabled: () => Updates.isEnabled && hasNativeCodeSigning(),
+  isEmbedded: () => Updates.isEmbeddedLaunch,
   fetchUpdate: async (signed) => {
-    if (!Updates.isEnabled || (signed.platform !== "all" && signed.platform !== Platform.OS)) return false;
+    if (!Updates.isEnabled || !hasNativeCodeSigning() || (signed.platform !== "all" && signed.platform !== Platform.OS)) return false;
     await Updates.setExtraParamAsync("helyx-hash", signed.sha256);
+    let downloaded: Awaited<ReturnType<typeof Updates.fetchUpdateAsync>>;
     try {
       const check = await Updates.checkForUpdateAsync();
       if (!check.isAvailable || !matchesAsset(check.manifest, signed)) return false;
-      const result = await Updates.fetchUpdateAsync();
-      return result.isNew && matchesAsset(result.manifest, signed);
+      downloaded = await Updates.fetchUpdateAsync();
     } finally {
       await Updates.setExtraParamAsync("helyx-hash", null);
     }
+    if (downloaded.isNew && matchesAsset(downloaded.manifest, signed)) return true;
+    // An update written by fetchUpdateAsync that failed verification must not
+    // remain pending for the next cold launch — force a rollBackToEmbedded
+    // directive even if the currently running bundle is the embedded one.
+    if (downloaded.isNew) {
+      const rolledBack = await requestRollback();
+      if (!rolledBack) {
+        throw new Error("Downloaded update failed verification and could not be rolled back.");
+      }
+    }
+    return false;
   },
   reload: () => Updates.reloadAsync(),
   prepareRollback: async () => {
     if (Updates.isEmbeddedLaunch) return true;
-    if (!Updates.isEnabled) return false;
-    // The server answers this flag with a roll back to the embedded bundle.
-    await Updates.setExtraParamAsync("helyx-rollback", "1");
-    try {
-      const result = await Updates.fetchUpdateAsync();
-      return result.isRollBackToEmbedded;
-    } finally {
-      await Updates.setExtraParamAsync("helyx-rollback", null);
-    }
+    return requestRollback();
   },
 };
 
@@ -44,6 +69,10 @@ export function createOta(store: Store): OtaController {
   return new OtaController({
     storage: secureStorage,
     updates: runtime,
+    serverKey: () => {
+      const s = server();
+      return s ? `${s.kind}:${s.name}` : null;
+    },
     manifestUrl: () => {
       const s = server();
       const route = s?.routes[0];

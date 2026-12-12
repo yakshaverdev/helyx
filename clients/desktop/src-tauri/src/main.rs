@@ -87,10 +87,6 @@ impl Desktop {
     /// start, and reads the result.
     fn read<T>(&self, read: impl FnOnce(&mut Bridge, &Shared) -> T) -> T {
         let mut bridge = self.bridge();
-        if bridge.servers.waits_for_save() {
-            // A pairing shows in the list once its welcome saved its state.
-            bridge.servers.refresh();
-        }
         let mut shared = self.network.shared();
         let follow_ups = bridge.absorb(&mut shared);
         let value = read(&mut bridge, &shared);

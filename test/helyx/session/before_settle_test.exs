@@ -161,6 +161,7 @@ defmodule Helyx.Session.BeforeSettleTest do
       assert input == %{
                session_id: session.id,
                turn_id: turn_id,
+               last_user_id: turn_id,
                stop_reason: :end_turn,
                cwd: cwd
              }

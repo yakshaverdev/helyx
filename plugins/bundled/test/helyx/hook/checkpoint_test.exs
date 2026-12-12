@@ -24,6 +24,15 @@ defmodule Helyx.Hook.CheckpointTest do
     assert ref == "refs/helyx/checkpoints/s1/t1"
   end
 
+  test "a steered turn captures its checkpoint under last_user_id", %{tmp_dir: dir} do
+    {_out, 0} = System.cmd("git", ["init", "--quiet", dir], stderr_to_stdout: true)
+    File.write!(Path.join(dir, "a.txt"), "steered\n")
+
+    assert Checkpoint.before_settle(Map.put(settle(dir, "u1"), :last_user_id, "u2")) == :settle
+
+    assert {:ok, [%{turn_id: "u2"}]} = Helyx.Checkpoint.list(dir, "s1", hold: false)
+  end
+
   test "a folder that is not a git work tree, a missing one, and no cwd only settle" do
     # The tmp_dir sits inside this repository, so the plain folder lives outside it.
     plain = Path.join(System.tmp_dir!(), "helyx-plain-#{System.unique_integer([:positive])}")

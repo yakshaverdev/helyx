@@ -294,6 +294,112 @@ defmodule Helyx.MobileBundleTest do
       assert %{last_known_good: nil} = MobileBundle.status(server)
     end
 
+    test "signs /ota/manifest and rollback directives when an RSA key is configured", %{
+      core: core,
+      tmp_dir: dir
+    } do
+      rsa = :public_key.generate_key({:rsa, 2048, 65_537})
+      pub = {:RSAPublicKey, elem(rsa, 2), elem(rsa, 3)}
+      pem = :public_key.pem_encode([:public_key.pem_entry_encode(:RSAPrivateKey, rsa)])
+      signed_dir = Path.join(dir, "signed_bundles")
+
+      server =
+        start_supervised!(
+          {MobileBundle, dir: signed_dir, expo_signing_key: pem, expo_signing_key_id: "release"},
+          id: :signed_bundles
+        )
+
+      url = listen(core, mobile_bundle: server)
+      {:ok, _entry} = publish(server, "1.0.0", platform: "ios")
+      manifest = get(url <> "/mobile/manifest.json") |> Map.fetch!(:body) |> JSON.decode!()
+
+      expo =
+        Req.get!(url <> "/ota/manifest",
+          headers: [
+            {"expo-platform", "ios"},
+            {"expo-extra-params", ~s(helyx-hash="#{manifest["sha256"]}")},
+            {"expo-expect-signature", ~s(sig, keyid="release", alg="rsa-v1_5-sha256")}
+          ],
+          decode_body: false,
+          retry: false
+        )
+
+      assert expo.status == 200
+      [sig_header] = expo.headers["expo-signature"]
+
+      assert [_, sig_b64] =
+               Regex.run(
+                 ~r/\Asig="([^"]+)", keyid="release", alg="rsa-v1_5-sha256"\z/,
+                 sig_header
+               )
+
+      assert :public_key.verify(expo.body, :sha256, Base.decode64!(sig_b64), pub)
+
+      assert JSON.decode!(expo.body)["createdAt"] =~
+               ~r/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\z/
+
+      rollback =
+        Req.get!(url <> "/ota/manifest",
+          headers: [
+            {"expo-platform", "ios"},
+            {"expo-extra-params", ~s(helyx-rollback="1")},
+            {"expo-expect-signature", ~s(sig, keyid="release", alg="rsa-v1_5-sha256")}
+          ],
+          decode_body: false,
+          retry: false
+        )
+
+      assert rollback.status == 200
+
+      assert [_, part_sig_b64, directive_body] =
+               Regex.run(
+                 ~r/expo-signature: sig="([^"]+)", keyid="release", alg="rsa-v1_5-sha256"\r\n\r\n(\{[^\r\n]+\})\r\n--helyx--/,
+                 rollback.body
+               )
+
+      assert :public_key.verify(directive_body, :sha256, Base.decode64!(part_sig_b64), pub)
+      directive = JSON.decode!(directive_body)
+      assert directive["type"] == "rollBackToEmbedded"
+
+      assert directive["parameters"]["commitTime"] =~
+               ~r/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\z/
+    end
+
+    test "refuses /ota/manifest when client expects a signature and no RSA key is configured", %{
+      core: core,
+      server: server
+    } do
+      url = listen(core, mobile_bundle: server)
+      {:ok, _entry} = publish(server, "1.0.0", platform: "ios")
+      manifest = get(url <> "/mobile/manifest.json") |> Map.fetch!(:body) |> JSON.decode!()
+
+      expect = {"expo-expect-signature", ~s(sig, keyid="main", alg="rsa-v1_5-sha256")}
+
+      resp =
+        Req.get!(url <> "/ota/manifest",
+          headers: [
+            {"expo-platform", "ios"},
+            {"expo-extra-params", ~s(helyx-hash="#{manifest["sha256"]}")},
+            expect
+          ],
+          retry: false
+        )
+
+      assert resp.status == 503
+
+      rb =
+        Req.get!(url <> "/ota/manifest",
+          headers: [
+            {"expo-platform", "ios"},
+            {"expo-extra-params", ~s(helyx-rollback="1")},
+            expect
+          ],
+          retry: false
+        )
+
+      assert rb.status == 503
+    end
+
     test "invalid options", %{core: core} do
       assert WebSocket.start_link(core: core, port: 0, mobile_bundle_token: "t") ==
                {:error, :invalid_options}

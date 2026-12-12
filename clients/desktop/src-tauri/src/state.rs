@@ -793,6 +793,12 @@ impl Bridge {
     /// Drains the outcomes and replies of `shared` into the bridge, and gives
     /// the commands of a start whose session came.
     pub fn absorb(&mut self, shared: &mut Shared) -> Vec<Command> {
+        if shared.pairing_saved && self.servers.waits_for_save() {
+            shared.pairing_saved = false;
+            if let Err(err) = self.servers.finish_pairing() {
+                eprintln!("helyx-code: could not save active server target: {err}");
+            }
+        }
         for (send, outcome) in shared.outcomes.drain(..) {
             self.outcomes.insert(send, OutcomeView::of(send, outcome));
         }
@@ -1106,6 +1112,10 @@ impl Servers {
         let mut servers = Servers::new(dir);
         servers.target = read_target(&servers.dir);
         servers.refresh();
+        if matches!(&servers.target, ServerTarget::Paired { name } if !servers.paired.iter().any(|s| &s.name == name))
+        {
+            servers.target = ServerTarget::Local;
+        }
         servers
     }
 
@@ -1127,13 +1137,17 @@ impl Servers {
         self.pairing.is_some()
     }
 
-    /// Reads the paired servers again. A pairing whose state is saved now is
-    /// one of them.
+    /// Reads the paired servers again.
     pub fn refresh(&mut self) {
         self.paired = list_paired(&self.store(), &self.dir.join(PAIRINGS));
-        if (self.pairing.as_ref()).is_some_and(|p| self.paired.iter().any(|s| s.name == p.name)) {
-            self.pairing = None;
-        }
+    }
+
+    /// Completes a pending pairing once the network thread reports that the
+    /// pairing state was saved on `welcome`, persisting the active target.
+    pub fn finish_pairing(&mut self) -> Result<(), String> {
+        self.pairing = None;
+        self.refresh();
+        write_target(&self.dir, &self.target)
     }
 
     /// The active server, with the address of its pairing.
@@ -1183,7 +1197,8 @@ impl Servers {
         Ok(true)
     }
 
-    /// Makes the server of `link` the active one, before its pairing ends.
+    /// Makes the server of `link` the active one in memory while its pairing
+    /// runs; the target file is only written once `refresh` sees the saved state.
     pub fn begin_pairing(&mut self, link: &Link) -> Result<PairedServerView, String> {
         let view = PairedServerView {
             name: link.name.clone(),
@@ -1192,7 +1207,6 @@ impl Servers {
         let target = ServerTarget::Paired {
             name: link.name.clone(),
         };
-        write_target(&self.dir, &target)?;
         self.target = target;
         self.pairing = Some(view.clone());
         Ok(view)
@@ -1841,6 +1855,7 @@ mod tests {
             pin: PIN.into(),
             name: name.into(),
             key: helyx_client_core::key::Key::generate(),
+            bundle_key: None,
         };
         servers.store().save(&state, true).unwrap();
     }
@@ -1963,10 +1978,22 @@ mod tests {
             }
         );
         assert!(servers.paired().is_empty());
+        // Before the pairing succeeds, the saved target stays local on disk.
+        assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
         save_pairing(&servers, "macbook", "100.64.0.2");
+        // Merely refreshing does not mark a re-pairing complete before welcome.
         servers.refresh();
+        assert!(servers.waits_for_save());
+        assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
+        servers.finish_pairing().unwrap();
         assert!(!servers.waits_for_save());
         assert_eq!(servers.paired().len(), 1);
+        assert_eq!(
+            Servers::open(dir.clone()).target(),
+            &ServerTarget::Paired {
+                name: "macbook".into()
+            }
+        );
         // A pairing that never saved its state can be removed.
         let mut other = Servers::open(tmp("pairing-removed"));
         other.begin_pairing(&link).unwrap();

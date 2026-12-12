@@ -94,6 +94,14 @@ pub enum Command {
     /// dropped, and the next connection starts on the path of a lost
     /// connection (`became_active`).
     BecameActive,
+    /// Shuts down the network thread immediately, regardless of connection
+    /// phase (handshake, connected, or reconnect pause).
+    Stop,
+}
+
+/// Tells the network thread to shut down immediately.
+pub fn stop(commands: &Sender<Command>) {
+    let _ = commands.send(Command::Stop);
 }
 
 /// Tells the network thread that the host is active again, as the iOS rule of
@@ -204,6 +212,8 @@ pub struct Shared {
     /// whether it appends. One at a time, so two pages cannot replace and
     /// append the list in the wrong order.
     saved_page: Option<(String, bool)>,
+    /// True once a `Kind::Pairing` handshake saved its state to `Store`.
+    pub pairing_saved: bool,
 }
 
 impl Shared {
@@ -224,6 +234,7 @@ impl Shared {
             worktrees: vec![],
             saved_asked: false,
             saved_page: None,
+            pairing_saved: false,
         }
     }
 
@@ -427,6 +438,8 @@ pub fn run_with(
     // The first connection of a pairing carries the bootstrap token; a
     // connection after the state is saved carries the key alone.
     let mut saved = false;
+    // Persisted across reconnects even when `source()` clones the initial `Server`.
+    let mut pinned_bundle_key: Option<String> = None;
     loop {
         let (next, line) = match source() {
             // Each route of the server in turn, until one opens: a route that
@@ -438,7 +451,15 @@ pub fn run_with(
                 for route in server.routes() {
                     let pairing = server.is_pairing() && !saved;
                     let (next, line, stored, opened) = connection(
-                        &server, &route, store, pairing, shared, commands, notify, waits,
+                        &server,
+                        &route,
+                        store,
+                        pairing,
+                        &mut pinned_bundle_key,
+                        shared,
+                        commands,
+                        notify,
+                        waits,
                     );
                     saved |= stored;
                     if opened {
@@ -471,10 +492,18 @@ pub fn run_with(
         // command that comes is kept for the next connection, as one that
         // comes between connections is.
         match commands.recv_timeout(waits.pause) {
-            Ok(Command::BecameActive) => {}
+            Ok(Command::Stop) => return line,
+            Ok(Command::BecameActive) => {
+                if host_gone(shared, commands) {
+                    return line;
+                }
+            }
             Ok(command) => {
                 drop(apply(&mut shared.lock().unwrap(), command));
                 notify();
+                if host_gone(shared, commands) {
+                    return line;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return line,
@@ -516,6 +545,7 @@ fn connection(
     route: &Route,
     store: Option<&dyn Store>,
     pairing: bool,
+    pinned_bundle_key: &mut Option<String>,
     shared: &Mutex<Shared>,
     commands: &Receiver<Command>,
     notify: &dyn Fn(),
@@ -545,6 +575,9 @@ fn connection(
 
     let mut welcomed = false;
     let mut stored = false;
+    if pinned_bundle_key.is_none() {
+        *pinned_bundle_key = server.state().and_then(|s| s.bundle_key.clone());
+    }
     // The records feed of this connection: whether a subscription is
     // wanted, the id of the one in flight, and when the pause after a feed
     // end or a transient error allows the next. One request is in flight at
@@ -582,21 +615,29 @@ fn connection(
                 }
             }
         }
-        while let Ok(command) = commands.try_recv() {
-            // A socket that a suspend of the host left dead ends as a lost
-            // connection does, once the server answered the handshake: a
-            // wake-up before it names no dead socket, so it is dropped.
-            if command == Command::BecameActive {
-                if welcomed {
-                    let (next, line) = ended(welcomed);
-                    return (next, line, stored, true);
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Stop) => {
+                    let _ = close(shared, None);
+                    return (Next::Stop, "the connection ended".into(), stored, true);
                 }
-                continue;
-            }
-            let frames = apply(&mut shared.lock().unwrap(), command);
-            if send(&mut ws, &watchdog, waits, frames).is_err() {
-                let (next, line) = ended(welcomed);
-                return (next, line, stored, true);
+                // A socket that a suspend of the host left dead ends as a lost
+                // connection does, once the server answered the handshake: a
+                // wake-up before it names no dead socket, so it is dropped.
+                Ok(Command::BecameActive) => {
+                    if welcomed {
+                        let (next, line) = ended(welcomed);
+                        return (next, line, stored, true);
+                    }
+                }
+                Ok(command) => {
+                    let frames = apply(&mut shared.lock().unwrap(), command);
+                    if send(&mut ws, &watchdog, waits, frames).is_err() {
+                        let (next, line) = ended(welcomed);
+                        return (next, line, stored, true);
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
         let text = match ws.read() {
@@ -662,7 +703,10 @@ fn connection(
                         let result = store.save(&state, true);
                         guard = shared.lock().unwrap();
                         match result {
-                            Ok(()) => stored = true,
+                            Ok(()) => {
+                                stored = true;
+                                guard.pairing_saved = true;
+                            }
                             Err(reason) => {
                                 drop(guard);
                                 let _ = ws.close(None);
@@ -739,6 +783,46 @@ fn connection(
                         }
                         continue;
                     }
+                    let result = match result {
+                        Ok(Reply::MobileManifest(manifest_json)) => {
+                            match helyx_client_core::frame::manifest_public_key(&manifest_json) {
+                                None => Err((
+                                    "invalid_key".into(),
+                                    "the mobile manifest has no signing key".into(),
+                                )),
+                                Some(key) => match pinned_bundle_key.as_deref() {
+                                    Some(expected) if expected != key.as_str() => Err((
+                                        "invalid_key".into(),
+                                        "the mobile bundle signing key does not match the pinned key"
+                                            .into(),
+                                    )),
+                                    Some(_) => Ok(Reply::MobileManifest(manifest_json)),
+                                    None => {
+                                        if let (Some(state), Some(store)) = (server.state(), store) {
+                                            let mut updated = state.clone();
+                                            updated.bundle_key = Some(key.clone());
+                                            drop(guard);
+                                            let saved_pin = store.save(&updated, true);
+                                            guard = shared.lock().unwrap();
+                                            if let Err(reason) = saved_pin {
+                                                Err((
+                                                    "invalid_key".into(),
+                                                    format!("could not pin mobile signing key: {reason}"),
+                                                ))
+                                            } else {
+                                                *pinned_bundle_key = Some(key);
+                                                Ok(Reply::MobileManifest(manifest_json))
+                                            }
+                                        } else {
+                                            *pinned_bundle_key = Some(key);
+                                            Ok(Reply::MobileManifest(manifest_json))
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                        other => other,
+                    };
                     let send = guard.answered(&id, &result);
                     // The reply ends the page on its way, ok or not: the mode
                     // belongs to this request, not to the latest one.
@@ -927,6 +1011,7 @@ pub fn follow_line(session: &str, follow: &Follow) -> Option<String> {
 fn host_gone(shared: &Mutex<Shared>, commands: &Receiver<Command>) -> bool {
     loop {
         match commands.try_recv() {
+            Ok(Command::Stop) => return true,
             // Between connections there is no socket to drop: the wake-up
             // costs nothing, and the thread connects at the pause.
             Ok(Command::BecameActive) => {}
@@ -968,7 +1053,7 @@ fn apply(shared: &mut Shared, command: Command) -> Vec<String> {
         Command::Worktrees(cwd) => worktrees(shared, &cwd),
         // Both callers handle it: a connection ends, and a thread between
         // connections has no socket to drop.
-        Command::BecameActive => vec![],
+        Command::BecameActive | Command::Stop => vec![],
     }
 }
 

@@ -1,10 +1,10 @@
 //! The network thread of the active server, and the switch to another one.
 //! A switch ends the thread as the `Drop` of the connection of
-//! `clients/rust/ffi` does: a wake-up, then the closed channel, then a join,
-//! so no two threads write `Shared`. It holds no Tauri type.
+//! `clients/rust/ffi` does: an explicit stop command, then the closed channel,
+//! then a join, so no two threads write `Shared`. It holds no Tauri type.
 
 use crate::state::{Connect, paired_server, read_local_server};
-use helyx_client_net::{Command, Shared, became_active};
+use helyx_client_net::{Command, Shared, stop};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -49,7 +49,7 @@ impl Network {
             // thread reads them once it starts.
             let (sender, receive) = channel();
             let old = std::mem::replace(&mut *self.commands.lock().unwrap(), sender.clone());
-            became_active(&old);
+            stop(&old);
             drop(old);
             (sender, receive)
         };

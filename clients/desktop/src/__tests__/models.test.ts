@@ -164,10 +164,13 @@ describe("the thinking level", () => {
     expect(effortFor(undefined, "High")).toBeNull();
   });
 
-  it("keeps a level that the model has, else takes its highest level", () => {
+  it("keeps a level that the model has, else prefers defaultEffort, else takes its highest level", () => {
     expect(effortFor(catalog[0], "Medium")).toBe("Medium");
     expect(effortFor(catalog[2], "High")).toBe("Low");
     expect(effortFor(catalog[0], null)).toBe("High");
+    expect(effortFor({ efforts: ["low", "medium", "high", "max"], defaultEffort: "medium" }, null)).toBe("medium");
+    expect(effortFor({ efforts: ["low", "medium", "high", "max"], defaultEffort: "medium" }, "")).toBe("medium");
+    expect(effortFor({ efforts: ["low", "medium", "high", "max"], defaultEffort: "medium" }, "max")).toBe("max");
   });
 
   it("has one sentence for a known level, in any case, and none for an unknown level", () => {

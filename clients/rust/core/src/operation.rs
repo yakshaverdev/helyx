@@ -178,6 +178,9 @@ enum Request {
         token: String,
         platform: String,
     },
+    PushUnregister {
+        device: String,
+    },
     MobileManifest {
         platform: String,
     },
@@ -773,6 +776,11 @@ impl Operation {
         })
     }
 
+    /// Unregister an Expo destination on the authenticated connection.
+    pub fn push_unregister(device: String) -> Self {
+        Self(Request::PushUnregister { device })
+    }
+
     /// Get the manifest over the paired connection, including its verification key.
     pub fn mobile_manifest(platform: String) -> Self {
         Self(Request::MobileManifest { platform })
@@ -910,6 +918,7 @@ impl Operation {
             Request::RecordsSubscribe => "records.subscribe",
             Request::RecordsUnsubscribe => "records.unsubscribe",
             Request::PushRegister { .. } => "push.register",
+            Request::PushUnregister { .. } => "push.unregister",
             Request::MobileManifest { .. } => "mobile.manifest",
             Request::MobileHealth { .. } => "mobile.health",
             Request::VoiceTranscribe { .. } => "voice.transcribe",
@@ -953,6 +962,7 @@ impl Operation {
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe
             | Request::PushRegister { .. }
+            | Request::PushUnregister { .. }
             | Request::MobileManifest { .. }
             | Request::MobileHealth { .. }
             | Request::VoiceTranscribe { .. }
@@ -1138,6 +1148,7 @@ impl Operation {
                 ("token", token.as_str().into()),
                 ("platform", platform.as_str().into()),
             ]),
+            Request::PushUnregister { device } => object([("device_id", device.as_str().into())]),
             Request::MobileManifest { platform } => {
                 object([("platform", platform.as_str().into())])
             }

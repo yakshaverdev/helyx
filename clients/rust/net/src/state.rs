@@ -24,7 +24,9 @@ const FOLDER_MODE: u32 = 0o700;
 const TEMP_TRIES: u64 = 3;
 
 /// What a pairing saves: the server, the pin of its certificate, the name of
-/// the peer, and the key that the pairing made. `Debug` holds no key byte.
+/// the peer, the key that the pairing made, and (once observed over the
+/// authenticated connection) the pinned Ed25519 mobile bundle signing key.
+/// `Debug` holds no key byte.
 #[derive(Clone, PartialEq, Eq)]
 pub struct State {
     /// The host that the link carried: a DNS name or an IP address.
@@ -34,20 +36,31 @@ pub struct State {
     pub pin: String,
     pub name: String,
     pub key: Key,
+    /// The pinned base64url Ed25519 public key for mobile OTA bundle manifests.
+    pub bundle_key: Option<String>,
 }
 
 impl State {
     /// The bytes of the saved file: a JSON object with every field.
     pub fn to_bytes(&self) -> Vec<u8> {
-        object([
-            ("host", Json::String(self.host.clone())),
-            ("key", Json::String(URL_SAFE_NO_PAD.encode(self.key.seed()))),
-            ("name", Json::String(self.name.clone())),
-            ("pin", Json::String(self.pin.clone())),
-            ("port", Json::from(u64::from(self.port))),
-        ])
-        .encode()
-        .into_bytes()
+        let json = match &self.bundle_key {
+            Some(bundle_key) => object([
+                ("bundleKey", Json::String(bundle_key.clone())),
+                ("host", Json::String(self.host.clone())),
+                ("key", Json::String(URL_SAFE_NO_PAD.encode(self.key.seed()))),
+                ("name", Json::String(self.name.clone())),
+                ("pin", Json::String(self.pin.clone())),
+                ("port", Json::from(u64::from(self.port))),
+            ]),
+            None => object([
+                ("host", Json::String(self.host.clone())),
+                ("key", Json::String(URL_SAFE_NO_PAD.encode(self.key.seed()))),
+                ("name", Json::String(self.name.clone())),
+                ("pin", Json::String(self.pin.clone())),
+                ("port", Json::from(u64::from(self.port))),
+            ]),
+        };
+        json.encode().into_bytes()
     }
 
     /// The state of `text`, or none when a field is missing, is of the wrong
@@ -72,12 +85,24 @@ impl State {
         }
         let seed = URL_SAFE_NO_PAD.decode(string(&value, "key")?).ok()?;
         let seed: [u8; SEED_BYTES] = seed.try_into().ok()?;
+        let bundle_key = match value.get("bundleKey") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(key)) => {
+                let raw = URL_SAFE_NO_PAD.decode(key).ok()?;
+                if raw.len() != 32 {
+                    return None;
+                }
+                Some(key.clone())
+            }
+            Some(_) => return None,
+        };
         Some(State {
             host: host.to_owned(),
             port: port as u16,
             pin: pin.to_owned(),
             name: name.to_owned(),
             key: Key::from_seed(seed)?,
+            bundle_key,
         })
     }
 }

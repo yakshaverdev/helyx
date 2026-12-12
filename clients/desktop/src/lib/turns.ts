@@ -37,15 +37,17 @@ export interface TurnCheckpoint {
   previous: Checkpoint | null;
 }
 
-/** Checkpoints use the opening prompt id. A missing checkpoint is a gap. */
+/** Checkpoints use the settling prompt id. Turns without checkpoints (e.g. pre-steer prompts) keep the previous checkpoint. */
 export function assignCheckpoints(turns: TurnView[], checkpoints: Checkpoint[]): Map<string, TurnCheckpoint> {
   const byTurn = new Map(checkpoints.map((c) => [c.turn_id, c]));
   const out = new Map<string, TurnCheckpoint>();
   let previous: Checkpoint | null = null;
   for (const turn of turns) {
     const checkpoint = turn.open ? null : byTurn.get(turn.key);
-    if (checkpoint) out.set(turn.key, { checkpoint, previous });
-    previous = checkpoint ?? null;
+    if (checkpoint) {
+      out.set(turn.key, { checkpoint, previous });
+      previous = checkpoint;
+    }
   }
   return out;
 }

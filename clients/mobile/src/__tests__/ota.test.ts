@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HEALTHY_MS, OtaController, checkManifest, matchesAsset, compareVersions, healthUrlOf, manifestUrlOf, parseManifest, type KeyValue, type UpdatesRuntime } from "../lib/ota";
+import { HEALTHY_MS, OtaController, checkManifest, matchesAsset, compareVersions, healthUrlOf, manifestUrlOf, parseManifest, pinnedKeyFor, type KeyValue, type UpdatesRuntime } from "../lib/ota";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -198,5 +198,118 @@ describe("signed manifests and health reports", () => {
 
   it("serves the manifest and the health report under /mobile", () => {
     expect(manifestUrlOf("::1", 7878)).toBe("https://[::1]:7878/mobile/manifest.json");
+  });
+
+  it("clears launch count on clean background and skips failed reports for embedded launches", async () => {
+    const storage = memory();
+    const first = controller(storage);
+    await first.ota.boot();
+    await first.ota.markCleanBackground();
+    const second = controller(storage);
+    await second.ota.boot();
+    await second.ota.markCleanBackground();
+    expect((await controller(storage).ota.boot()).safeMode).toBe(false);
+
+    const posts: unknown[] = [];
+    const embeddedStorage = memory();
+    const embeddedRuntime: UpdatesRuntime = { ...runtime("0.1.0"), isEmbedded: () => true };
+    const makeEmbedded = () =>
+      new OtaController({
+        storage: embeddedStorage,
+        updates: embeddedRuntime,
+        manifestUrl: () => manifestUrlOf("studio", 7878),
+        fetchJson: async () => ({}),
+        healthUrl: () => healthUrlOf("studio", 7878),
+        postJson: async (_url, body) => void posts.push(body),
+        setTimer: () => 0,
+        clearTimer: () => {},
+      });
+    await makeEmbedded().boot();
+    await makeEmbedded().boot();
+    expect((await makeEmbedded().boot()).safeMode).toBe(true);
+    expect(posts).toEqual([]);
+  });
+
+  it("pins the server signing key on first manifest and rejects a different key", async () => {
+    const storage = memory();
+    const first = controller(storage, runtime(), async () => ({
+      version: "1.1.0",
+      runtimeVersion: "0.1.0",
+      publicKey: "key-A",
+      signature: "sig-A",
+      sha256: "00".repeat(32),
+    }));
+    expect((await first.ota.checkForUpdate()).state).toBe("available");
+
+    const rotated = controller(storage, runtime(), async () => ({
+      version: "1.2.0",
+      runtimeVersion: "0.1.0",
+      publicKey: "key-B",
+      signature: "sig-B",
+      sha256: "11".repeat(32),
+    }));
+    expect(await rotated.ota.checkForUpdate()).toEqual({
+      state: "error",
+      reason: "The server's signing key does not match the pinned key.",
+    });
+
+    await rotated.ota.clearPinnedKey();
+    expect((await rotated.ota.checkForUpdate()).state).toBe("available");
+  });
+
+  it("scopes signing key pins by serverKey and disables update checks when OTA is off", async () => {
+    const storage = memory();
+    let activeServer = "paired:server-a";
+    let key = "key-A";
+    const ota = new OtaController({
+      storage,
+      updates: runtime(),
+      serverKey: () => activeServer,
+      manifestUrl: () => manifestUrlOf("studio", 7878),
+      fetchJson: async () => ({
+        version: "1.1.0",
+        runtimeVersion: "0.1.0",
+        publicKey: key,
+        signature: "sig",
+        sha256: "00".repeat(32),
+      }),
+      setTimer: () => 0,
+      clearTimer: () => {},
+    });
+    expect((await ota.checkForUpdate()).state).toBe("available");
+    activeServer = "paired:server-b";
+    key = "key-B";
+    expect((await ota.checkForUpdate()).state).toBe("available");
+    activeServer = "paired:server-a";
+    expect((await ota.checkForUpdate()).state).toBe("error");
+
+    const disabled = new OtaController({
+      storage: memory(),
+      updates: { ...runtime(), isEnabled: () => false },
+      manifestUrl: () => manifestUrlOf("studio", 7878),
+      fetchJson: async () => ({ version: "1.1.0", runtimeVersion: "0.1.0" }),
+      setTimer: () => 0,
+      clearTimer: () => {},
+    });
+    expect(disabled.enabled).toBe(false);
+    expect(await disabled.checkForUpdate()).toEqual({
+      state: "error",
+      reason: "Over-the-wire updates are not enabled in this build.",
+    });
+  });
+
+  it("encodes scoped signing keys with only SecureStore-valid characters without collisions", () => {
+    const keys = [
+      pinnedKeyFor(null),
+      pinnedKeyFor("paired:studio"),
+      pinnedKeyFor("local:[::1]:4443"),
+      pinnedKeyFor("paired:a_b"),
+      pinnedKeyFor("paired:a_5f_b"),
+      pinnedKeyFor("paired:my server/prod"),
+    ];
+    for (const key of keys) {
+      expect(key).toMatch(/^[\w.-]+$/);
+    }
+    expect(new Set(keys).size).toBe(keys.length);
   });
 });

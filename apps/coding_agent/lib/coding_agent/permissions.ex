@@ -2,7 +2,7 @@ defmodule CodingAgent.Permissions do
   @moduledoc false
   @behaviour Helyx.Hook
 
-  @reads ~w(read grep find question todo tool_search skill session_read session_wait schedule_list subscription_list device_list request_secret render_html)
+  @reads ~w(read grep find question todo tool_search skill session_read session_wait schedule_list subscription_list device_list request_secret)
   @edits ~w(edit write)
 
   @impl true
@@ -11,20 +11,29 @@ defmodule CodingAgent.Permissions do
   @impl true
   def before_tool(call) do
     mode = Helyx.Tool.context().permission_mode
-    # Provider permission requests have already passed the provider's own
-    # mode checks. Never classify them by an untrusted tool name.
-    cond do
-      mode == :full_access ->
-        :allow
+    default = mode_default(call, mode)
 
-      call.provider == nil and call.tool in @reads ->
-        :allow
+    case Application.get_env(:helyx_plugins, :approval_hook) do
+      nil ->
+        if default == :allow, do: :allow, else: Helyx.Hook.Approval.decide(call, default: :ask)
 
-      call.provider == nil and mode in [:auto_accept_edits, :auto] and call.tool in @edits ->
-        :allow
+      env when is_list(env) ->
+        config = if Keyword.keyword?(env), do: Keyword.put_new(env, :default, default), else: env
+        Helyx.Hook.Approval.decide(call, config)
 
-      true ->
-        Helyx.Hook.Approval.decide(call, default: :ask)
+      invalid ->
+        Helyx.Hook.Approval.decide(call, invalid)
     end
   end
+
+  # Provider permission requests have already passed the provider's own
+  # mode checks. Never classify them by an untrusted tool name.
+  defp mode_default(_call, :full_access), do: :allow
+  defp mode_default(%{provider: nil, tool: tool}, _mode) when tool in @reads, do: :allow
+
+  defp mode_default(%{provider: nil, tool: tool}, mode)
+       when mode in [:auto_accept_edits, :auto] and tool in @edits,
+       do: :allow
+
+  defp mode_default(_call, _mode), do: :ask
 end

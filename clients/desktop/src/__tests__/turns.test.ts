@@ -63,6 +63,22 @@ describe("assignCheckpoints", () => {
   it("shows no Restore for a thread with no checkpoint", () => {
     expect(assignCheckpoints(foldTurns(MESSAGES, NONE, false), []).size).toBe(0);
   });
+
+  it("preserves the previous checkpoint across a pre-steer prompt with no checkpoint", () => {
+    const steered = [
+      user("u1", "First"),
+      text("a1", "Done."),
+      user("u2", "Second"),
+      text("a2", "Halfway"),
+      user("u3", "Steer"),
+      text("a3", "Finished steered turn."),
+    ];
+    const turns = foldTurns(steered, NONE, false);
+    const map = assignCheckpoints(turns, [checkpoint(3), checkpoint(1)]);
+    expect(map.get("u1")).toEqual({ checkpoint: checkpoint(1), previous: null });
+    expect(map.has("u2")).toBe(false);
+    expect(map.get("u3")).toEqual({ checkpoint: checkpoint(3), previous: checkpoint(1) });
+  });
 });
 
 describe("cites", () => {

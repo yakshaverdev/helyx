@@ -13,9 +13,10 @@ defmodule Helyx.Hook.Checkpoint do
   def limit(_point), do: 60_000
 
   @impl true
-  def before_settle(%{cwd: cwd, session_id: session_id, turn_id: turn_id})
+  def before_settle(%{cwd: cwd, session_id: session_id, turn_id: turn_id} = settle)
       when is_binary(cwd) do
-    _ = Helyx.Checkpoint.capture(cwd, session_id, turn_id, hold: false)
+    checkpoint_id = Map.get(settle, :last_user_id) || turn_id
+    _ = Helyx.Checkpoint.capture(cwd, session_id, checkpoint_id, hold: false)
     :settle
   end
 

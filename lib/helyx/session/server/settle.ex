@@ -17,6 +17,7 @@ defmodule Helyx.Session.Server.Settle do
       input = %{
         session_id: state.id,
         turn_id: turn.id,
+        last_user_id: turn.last_user_id || turn.id,
         stop_reason: stop_reason,
         cwd: state.cwd
       }

@@ -100,6 +100,8 @@ export interface ModelEntry {
   context: number | null;
   /** The thinking levels, lowest first. Empty: the model has no level. */
   efforts: string[];
+  /** The model's default thinking level, when reported by the server. */
+  defaultEffort: string | null;
   /** The provider is at its limit. */
   limited: boolean;
   /** An earlier generation: the picker shows it behind `Show more`. */
@@ -121,7 +123,7 @@ const ready = (providers: Provider[]) => visibleProviders(providers).filter((p) 
 export function unknownModel(ref: string): ModelEntry {
   const [provider, ...rest] = ref.split("/");
   const name = formatModelName(rest.join("/") || ref);
-  return { ref, name, short: shortModelName(name), provider, providerName: providerName({ id: provider }), context: null, efforts: [], limited: false, legacy: false };
+  return { ref, name, short: shortModelName(name), provider, providerName: providerName({ id: provider }), context: null, efforts: [], defaultEffort: null, limited: false, legacy: false };
 }
 
 export function modelCatalog(providers: Provider[]): ModelEntry[] {
@@ -139,6 +141,7 @@ export function modelCatalog(providers: Provider[]): ModelEntry[] {
         providerName: providerName(p),
         context: info?.context_window ?? null,
         efforts: info?.efforts ?? [],
+        defaultEffort: info?.default_effort ?? null,
         limited: p.limit?.reached ?? false,
         legacy: info?.legacy ?? guessed.has(model),
       };
@@ -176,10 +179,11 @@ export function formatContext(tokens: number): string {
   return `${Math.round(tokens / 1000)}k`;
 }
 
-/** The thinking level to use with a model: the wanted level when the model has it, else its highest level, else none. */
-export function effortFor(model: Pick<ModelEntry, "efforts"> | undefined, wanted: string | null | undefined): string | null {
+/** The thinking level to use with a model: the wanted level, else its default, else its highest level, else none. */
+export function effortFor(model: Pick<ModelEntry, "efforts" | "defaultEffort"> | undefined, wanted: string | null | undefined): string | null {
   if (!model || model.efforts.length === 0) return null;
   if (wanted && model.efforts.includes(wanted)) return wanted;
+  if (model.defaultEffort && model.efforts.includes(model.defaultEffort)) return model.defaultEffort;
   return model.efforts[model.efforts.length - 1];
 }
 

@@ -16,10 +16,22 @@ describe("the html frame", () => {
     const doc = frameDocument("<p>hi</p>", { ink: "#191817", float: "#ffffff", bad: "x;}</style>" }, "dark");
     expect(doc).toContain("Content-Security-Policy");
     expect(doc).toContain("default-src 'none'");
+    expect(doc).toContain("form-action 'none'");
+    expect(doc).toContain("base-uri 'none'");
+    expect(doc).toContain("frame-src 'none'");
     expect(doc).toContain("--ink: #191817;");
     expect(doc).toContain("color-scheme: dark;");
     expect(doc).not.toContain("--bad");
     expect(doc.endsWith("<body><p>hi</p></body></html>")).toBe(true);
+  });
+
+  it("draws a media block with path and no url without a broken image tag", () => {
+    const html = renderToStaticMarkup(
+      <UiBlockView block={{ kind: "media", text: "[media: preview] /tmp/shot.png", mime: "image/png", path: "/tmp/shot.png", alt: "http://localhost:3000" }} />,
+    );
+    expect(html).not.toContain("<img");
+    expect(html).toContain("http://localhost:3000");
+    expect(html).toContain("/tmp/shot.png");
   });
 
   it("draws an html block in a frame with scripts and no same origin", () => {

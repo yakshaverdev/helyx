@@ -9,8 +9,11 @@ defmodule Helyx.MobileBundle do
 
       {Helyx.MobileBundle, dir: Path.join(data_dir, "mobile_bundles"), name: MyApp.Bundles}
 
-  Options: `:dir` (required), `:name`, `:max_bundles` (default 10), and
-  `:max_bundle_bytes` (default 16 MiB).
+  Options: `:dir` (required), `:name`, `:max_bundles` (default 10),
+  `:max_bundle_bytes` (default 16 MiB), `:expo_signing_key` (path to an RSA
+  private key PEM, raw PEM string, or auto-loaded `expo_signing.pem` in `:dir`
+  for signing Expo `/ota/manifest` responses and rollback directives), and
+  `:expo_signing_key_id` (default `"main"`).
 
   A publish signs `version|runtime_version|platform|sha256` and makes the
   version active. A healthy report (the app ran 30 seconds without a crash)
@@ -33,6 +36,7 @@ defmodule Helyx.MobileBundle do
   @platforms ["ios", "android", "all"]
   @version ~r/\A[0-9A-Za-z][0-9A-Za-z._+-]{0,63}\z/
   @runtime ~r/\A[0-9A-Za-z][0-9A-Za-z._+-]{0,127}\z/
+  @key_id ~r/\A[0-9A-Za-z._-]{1,64}\z/
 
   @type platform :: String.t()
   @type entry :: %{
@@ -103,6 +107,15 @@ defmodule Helyx.MobileBundle do
   def status(server), do: GenServer.call(server, :status)
 
   @doc """
+  Signs an Expo Updates Protocol v1 manifest or directive body with the
+  configured RSA private key and returns the `expo-signature` SFV header value,
+  or `:none` when Expo code signing is not configured.
+  """
+  @spec sign_expo(GenServer.server(), binary()) :: {:ok, String.t()} | :none
+  def sign_expo(server, body) when is_binary(body),
+    do: GenServer.call(server, {:sign_expo, body})
+
+  @doc """
   Checks a manifest and the bundle bytes against a base64url public key: the
   SHA-256 of the bytes and the Ed25519 signature of the canonical payload.
   """
@@ -138,7 +151,8 @@ defmodule Helyx.MobileBundle do
 
     with :ok <- mkdir(dir),
          :ok <- mkdir(Path.join(dir, "bundles")),
-         {:ok, private} <- signing_key(Path.join(dir, "signing.key")) do
+         {:ok, private} <- signing_key(Path.join(dir, "signing.key")),
+         {:ok, expo_key, expo_key_id} <- load_expo_signing_key(dir, opts) do
       {public, _private} = :crypto.generate_key(:eddsa, :ed25519, private)
 
       state =
@@ -146,6 +160,8 @@ defmodule Helyx.MobileBundle do
           dir: dir,
           private: fn -> private end,
           public: Base.url_encode64(public, padding: false),
+          expo_key: if(expo_key, do: fn -> expo_key end, else: nil),
+          expo_key_id: expo_key_id,
           max_bundles: Keyword.get(opts, :max_bundles, @max_bundles),
           max_bundle_bytes: Keyword.get(opts, :max_bundle_bytes, @max_bundle_bytes)
         })
@@ -210,6 +226,15 @@ defmodule Helyx.MobileBundle do
   def handle_call(:rollback, _from, state), do: {:reply, {:error, :no_known_good}, state}
 
   def handle_call(:status, _from, state), do: {:reply, status_of(state), state}
+
+  def handle_call({:sign_expo, _body}, _from, %{expo_key: nil} = state),
+    do: {:reply, :none, state}
+
+  def handle_call({:sign_expo, body}, _from, state) do
+    sig = :public_key.sign(body, :sha256, state.expo_key.())
+    header = ~s(sig="#{Base.encode64(sig)}", keyid="#{state.expo_key_id}", alg="rsa-v1_5-sha256")
+    {:reply, {:ok, header}, state}
+  end
 
   defp health(state, version, :healthy), do: %{state | last_known_good: version}
 
@@ -340,6 +365,54 @@ defmodule Helyx.MobileBundle do
       {:error, reason} ->
         {:error, {:signing_key, reason}}
     end
+  end
+
+  defp load_expo_signing_key(dir, opts) do
+    key_id = Keyword.get(opts, :expo_signing_key_id, "main")
+
+    with true <- is_binary(key_id) and Regex.match?(@key_id, key_id),
+         {:ok, key} <- read_expo_key(dir, Keyword.get(opts, :expo_signing_key)) do
+      {:ok, key, key_id}
+    else
+      false -> {:error, :invalid_expo_signing_key_id}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp read_expo_key(dir, nil) do
+    path = Path.join(dir, "expo_signing.pem")
+
+    case File.read(path) do
+      {:ok, pem} -> decode_rsa_key(pem)
+      {:error, :enoent} -> {:ok, nil}
+      {:error, reason} -> {:error, {:expo_signing_key, reason}}
+    end
+  end
+
+  defp read_expo_key(_dir, "-----BEGIN " <> _ = pem), do: decode_rsa_key(pem)
+
+  defp read_expo_key(_dir, path) when is_binary(path) do
+    case File.read(path) do
+      {:ok, pem} -> decode_rsa_key(pem)
+      {:error, reason} -> {:error, {:expo_signing_key, reason}}
+    end
+  end
+
+  defp read_expo_key(_dir, _other), do: {:error, :invalid_expo_signing_key}
+
+  defp decode_rsa_key(pem) do
+    case :public_key.pem_decode(pem) do
+      [entry | _] ->
+        case :public_key.pem_entry_decode(entry) do
+          key when is_tuple(key) and elem(key, 0) == :RSAPrivateKey -> {:ok, key}
+          _ -> {:error, :invalid_expo_signing_key}
+        end
+
+      _ ->
+        {:error, :invalid_expo_signing_key}
+    end
+  rescue
+    _ -> {:error, :invalid_expo_signing_key}
   end
 
   # Chmod to 0600 before writing the first byte so the key is never readable by others.

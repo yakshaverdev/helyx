@@ -142,3 +142,21 @@ fn a_file_that_is_not_regular_is_refused() {
     assert!(line.contains("is not a regular file"), "{line}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_pinned_bundle_key_round_trips_and_rejects_bad_keys() {
+    let dir = folder("bundle-key");
+    let store = store(&dir);
+    let mut s = state("phone");
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    s.bundle_key = Some(key.into());
+    store.save(&s, true).unwrap();
+    let loaded = store.load("phone").unwrap().unwrap();
+    assert_eq!(loaded.bundle_key.as_deref(), Some(key));
+
+    let bad = String::from_utf8(s.to_bytes())
+        .unwrap()
+        .replace(key, "short");
+    assert!(State::from_bytes(&bad).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
