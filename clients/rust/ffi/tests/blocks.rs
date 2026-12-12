@@ -325,3 +325,22 @@ fn a_secret_ask_is_one_that_the_host_answers() {
         Some("a2".into())
     );
 }
+
+#[test]
+fn an_html_block_reads_its_title_html_and_clamped_height_and_is_not_an_ask() {
+    let block = read(
+        r#"{"kind":"html","text":"[html: Chart]","title":"Chart","html":"<p>hi</p>","height":5000}"#,
+    );
+    assert_eq!(
+        block,
+        BlockView::Html {
+            text: "[html: Chart]".into(),
+            title: "Chart".into(),
+            html: "<p>hi</p>".into(),
+            height: 1_200,
+            cut: false,
+        }
+    );
+    let html = r#"{"kind":"html","text":"[html: Chart]","html":"<p>hi</p>"}"#;
+    assert_eq!(answering(&[ask("a1", html)]), None);
+}

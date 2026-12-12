@@ -1,6 +1,6 @@
 //! The models of the UI block vocabulary (`docs/features/ui-blocks.md`, "The
 //! vocabulary"), read from a block that `ui_block` checked: each kind that the
-//! document defines, `form`, `approval`, and `diff`, and the fallback text for
+//! document defines, `form`, `approval`, `diff`, and `html`, and the fallback text for
 //! any other kind, or for a known kind whose fields the client cannot read
 //! (ADR 0011 §2). A read never fails on a field of a kind: the envelope is
 //! the contract of the wire, the fields of a kind are not.
@@ -27,6 +27,11 @@ pub const MAX_DIFF_LINES: usize = 2_000;
 /// The lines of a `diff` that a view draws before the line of the rest: a
 /// count of the model, so every client shows the same.
 pub const SHOWN_DIFF_LINES: usize = 200;
+/// The least, the most, and the default height in pixels of the frame of an
+/// `html` block, as `Helyx.UIBlocks.html/3` clamps it.
+pub const MIN_HTML_HEIGHT: u32 = 120;
+pub const MAX_HTML_HEIGHT: u32 = 1_200;
+pub const DEFAULT_HTML_HEIGHT: u32 = 360;
 
 /// A UI block as a client draws it.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +52,7 @@ pub enum View {
     Form(Form),
     Approval(Approval),
     Diff(Diff),
+    Html(HtmlBlock),
     /// A kind that the client does not know, or a known kind whose fields it
     /// cannot read: it shows `text`.
     Text,
@@ -99,6 +105,18 @@ pub struct Diff {
     /// The removed lines of the whole change, not of the hunks alone.
     pub removed: u64,
     pub hunks: Vec<Hunk>,
+}
+
+/// `html`: a self-contained HTML document that a client shows in a sandbox
+/// with scripts and an opaque origin, never with access to the app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HtmlBlock {
+    /// The title above the frame: the block's `title`, else its `text`.
+    pub title: String,
+    pub html: String,
+    /// The height of the frame in pixels, `MIN_HTML_HEIGHT` to
+    /// `MAX_HTML_HEIGHT`.
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +178,7 @@ impl UiBlock {
             "form" => form(value).map(View::Form),
             "approval" => approval(value).map(View::Approval),
             "diff" => diff(value).map(View::Diff),
+            "html" => html(value).map(View::Html),
             _ => None,
         };
         Ok(UiBlock {
@@ -246,6 +265,26 @@ fn approval(value: &Json) -> Option<Approval> {
         tool: value.get("tool")?.as_str()?.to_owned(),
         provider,
         arguments: value.get("arguments")?.as_str()?.to_owned(),
+    })
+}
+
+/// An `html` block reads when its `html` is a string. A `title` that is not a
+/// string is the block's `text`; a `height` that is not a count is the
+/// default, and one out of range is clamped.
+fn html(value: &Json) -> Option<HtmlBlock> {
+    let html = value.get("html")?.as_str()?.to_owned();
+    let title = (value.get("title").and_then(Json::as_str))
+        .or_else(|| value.get("text").and_then(Json::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    let height = match value.get("height").and_then(count) {
+        Some(n) => n.clamp(u64::from(MIN_HTML_HEIGHT), u64::from(MAX_HTML_HEIGHT)) as u32,
+        None => DEFAULT_HTML_HEIGHT,
+    };
+    Some(HtmlBlock {
+        title,
+        html,
+        height,
     })
 }
 

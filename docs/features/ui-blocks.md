@@ -121,6 +121,17 @@ A result or event block: an image or a video. `Helyx.UIBlocks.media/2` builds it
 - Fallback: a client that cannot render the kind, or cannot reach the path or the URL, shows `text`.
 - No answer.
 
+### `html`
+
+A result or event block: a self-contained HTML page, such as a chart, a diagram, or an interactive mockup. `Helyx.UIBlocks.html/3` builds it, and the tool `render_html` (`Helyx.Tool.RenderHTML`) emits it.
+
+- Fields: `title`, a string; `html`, the HTML page; `height`, the frame height in pixels, an integer of 120 to 1,200 (default 360).
+- `text`: `[html: <title>]`.
+- `cut`: a block over the bound is cut to `{kind, text, cut: true}`, so a client then shows the text. `render_html` takes at most `Helyx.Tool.RenderHTML.max_html_bytes/0` bytes of HTML, and fails rather than emit a block that the bound would cut.
+- Render: a client shows the page in a sandbox. The desktop app uses an `iframe` with `sandbox="allow-scripts"` alone, so the page has an opaque origin and never reaches the app. The mobile app uses a WebView with no file access and no navigation out. Each client wraps the page with a Content-Security-Policy that blocks every network load, and with the theme tokens as CSS variables (`--stage`, `--float`, `--ink`, `--line`, `--you`, `--agent`, and others).
+- Fallback: a client that cannot render the kind shows `text`.
+- No answer.
+
 ### Later kinds
 
 The candidates after `form`, `approval`, `diff`, `todo`, `secret`, `plan`, `diagram`, and `media` are `choice`, `table`, `progress`, and `link`. Each gets its entry here with the ticket that builds it.

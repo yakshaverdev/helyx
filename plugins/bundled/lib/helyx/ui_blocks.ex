@@ -1,7 +1,7 @@
 defmodule Helyx.UIBlocks do
   @moduledoc """
-  Constructors for the UI blocks of the kinds `plan`, `diagram`, `media`, and
-  `secret` (`docs/features/ui-blocks.md`). Each returns a flat block with its
+  Constructors for the UI blocks of the kinds `plan`, `diagram`, `media`,
+  `html`, and `secret` (`docs/features/ui-blocks.md`). Each returns a flat block with its
   fallback `text`; an optional field that is `nil` is left out. Core checks
   the block where it enters (`Helyx.UIBlock.check/1`) and cuts one over the
   bound.
@@ -78,6 +78,33 @@ defmodule Helyx.UIBlocks do
       "height" => opts[:height]
     })
   end
+
+  @min_height 120
+  @max_height 1200
+  @default_height 360
+
+  @doc """
+  An `html` block: a self-contained HTML document that a client shows in a
+  sandbox with scripts and no same origin. `opts`: `:height`, the frame
+  height in pixels, clamped to #{@min_height}..#{@max_height} (default
+  #{@default_height}). `text` is `[html: <title>]`. A block over the bound of
+  `Helyx.UIBlock.check/1` is cut to its text, so a client shows the title.
+  """
+  @spec html(String.t(), String.t(), keyword()) :: block()
+  def html(title, html, opts \\ []) when is_binary(title) and is_binary(html) do
+    %{
+      "kind" => "html",
+      "text" => "[html: #{title}]",
+      "title" => title,
+      "html" => html,
+      "height" => clamp_height(Keyword.get(opts, :height))
+    }
+  end
+
+  defp clamp_height(height) when is_integer(height),
+    do: height |> max(@min_height) |> min(@max_height)
+
+  defp clamp_height(_height), do: @default_height
 
   @doc """
   A `secret` block, the request of an ask. `opts`: `:hint`, and `:delivery`,

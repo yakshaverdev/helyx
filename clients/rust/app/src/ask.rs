@@ -111,8 +111,8 @@ impl Panel {
         let kind = match &block.view {
             View::Form(form) => Kind::Form(FormState::new(form)),
             View::Approval(approval) => Kind::Approval(approval.clone()),
-            // A `diff` is a result, not an input: this window gives no answer.
-            View::Diff(_) | View::Text => return None,
+            // A `diff` and an `html` are results, not inputs: this window gives no answer.
+            View::Diff(_) | View::Html(_) | View::Text => return None,
         };
         Some((ask.ask_id.clone(), block, kind))
     }

@@ -1210,9 +1210,10 @@ fn ui_block(block: &UiBlock, note: Option<&'static str>, t: &Palette) -> Div {
         View::Form(form) => form_body(form, t),
         View::Approval(approval) => approval_body(&block.text, approval, t, true),
         View::Diff(diff) => diff::body(diff, &block.text, t),
-        View::Text => div().text_size(px(13.)).child(text.to_owned()),
+        // This window has no web view: an `html` block shows its text.
+        View::Html(_) | View::Text => div().text_size(px(13.)).child(text.to_owned()),
     };
-    let cut = block.cut || (block.view == View::Text && more);
+    let cut = block.cut || (matches!(block.view, View::Html(_) | View::Text) && more);
     div()
         .p_3()
         .flex()

@@ -95,4 +95,25 @@ defmodule Helyx.UIBlocksTest do
              "delivery" => "env"
            }
   end
+
+  test "html" do
+    assert checked(UIBlocks.html("Chart", "<p>hi</p>")) == %{
+             "kind" => "html",
+             "text" => "[html: Chart]",
+             "title" => "Chart",
+             "html" => "<p>hi</p>",
+             "height" => 360
+           }
+
+    assert UIBlocks.html("T", "x", height: 50)["height"] == 120
+    assert UIBlocks.html("T", "x", height: 5000)["height"] == 1200
+    assert UIBlocks.html("T", "x", height: 480)["height"] == 480
+  end
+
+  test "an html block over the bound is cut to its text" do
+    block = UIBlocks.html("Big", String.duplicate("x", 70_000))
+
+    assert {:ok, %{"kind" => "html", "text" => "[html: Big]", "cut" => true}} =
+             Helyx.UIBlock.check(block)
+  end
 end

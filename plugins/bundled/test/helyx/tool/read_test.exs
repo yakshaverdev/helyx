@@ -38,13 +38,22 @@ defmodule Helyx.Tool.ReadTest do
          session_wait subscription_delete subscription_list)
 
     assert Helyx.Tool.concurrent(tools) ==
-             MapSet.new(["agent", "find", "grep", "read", "todo", "web_fetch" | coordinator])
+             MapSet.new([
+               "agent",
+               "find",
+               "grep",
+               "read",
+               "render_html",
+               "todo",
+               "web_fetch" | coordinator
+             ])
 
     assert Enum.sort(for({m, _} <- tools, function_exported?(m, :concurrent?, 0), do: m)) == [
              Helyx.Tool.Agent,
              Helyx.Tool.Find,
              Helyx.Tool.Grep,
              Helyx.Tool.Read,
+             Helyx.Tool.RenderHTML,
              Helyx.Tool.Schedule,
              Helyx.Tool.ScheduleDelete,
              Helyx.Tool.ScheduleList,

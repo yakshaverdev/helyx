@@ -9,8 +9,9 @@ use helyx_client_core::frame::{self, OPS, Reply, ServerFrame, Subscribed};
 use helyx_client_core::json::{self, Json};
 use helyx_client_core::message::{Ask, Message};
 use helyx_client_core::vocabulary::{
-    Approval, Choice, DiffLine, LineKind, MAX_ARGUMENTS_BYTES, MAX_DIFF_LINES, Question,
-    SHOWN_DIFF_LINES, UiBlock, View, head,
+    Approval, Choice, DEFAULT_HTML_HEIGHT, DiffLine, HtmlBlock, LineKind, MAX_ARGUMENTS_BYTES,
+    MAX_DIFF_LINES, MAX_HTML_HEIGHT, MIN_HTML_HEIGHT, Question, SHOWN_DIFF_LINES, UiBlock, View,
+    head,
 };
 use serde_json::{Value, json};
 
@@ -465,4 +466,50 @@ fn a_multibyte_line_keeps_its_text() {
     assert_eq!(line.kind, LineKind::Added);
     assert_eq!(line.text, "é𝄞");
     assert_eq!((line.old, line.new), (None, Some(1)));
+}
+
+fn html_view(fields: Value) -> View {
+    let mut block = json!({"kind": "html", "text": "[html: T]"});
+    block
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    read(block).view
+}
+
+#[test]
+fn an_html_block_reads_its_title_html_and_height() {
+    assert_eq!(
+        html_view(json!({"title": "Chart", "html": "<p>hi</p>", "height": 480})),
+        View::Html(HtmlBlock {
+            title: "Chart".into(),
+            html: "<p>hi</p>".into(),
+            height: 480
+        })
+    );
+}
+
+#[test]
+fn an_html_height_is_clamped_and_defaults_and_the_title_falls_back_to_text() {
+    let height = |h: Value| match html_view(json!({"html": "x", "height": h})) {
+        View::Html(block) => block.height,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(height(json!(119)), MIN_HTML_HEIGHT);
+    assert_eq!(height(json!(120)), 120);
+    assert_eq!(height(json!(1_200)), 1_200);
+    assert_eq!(height(json!(1_201)), MAX_HTML_HEIGHT);
+    assert_eq!(height(json!(-5)), DEFAULT_HTML_HEIGHT);
+    assert_eq!(height(json!("tall")), DEFAULT_HTML_HEIGHT);
+    assert_eq!(height(json!(null)), DEFAULT_HTML_HEIGHT);
+    let View::Html(block) = html_view(json!({"html": "x"})) else {
+        panic!()
+    };
+    assert_eq!((block.title.as_str(), block.height), ("[html: T]", 360));
+}
+
+#[test]
+fn an_html_block_with_no_string_html_draws_as_text() {
+    assert_eq!(html_view(json!({"title": "T"})), View::Text);
+    assert_eq!(html_view(json!({"html": 3})), View::Text);
 }

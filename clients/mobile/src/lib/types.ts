@@ -251,6 +251,7 @@ export type BlockView =
       cut: boolean;
     }
   | { type: "secret"; text: string; label: string; hint: string | null; delivery: string }
+  | { type: "html"; text: string; title: string; html: string; height: number; cut?: boolean }
   | { type: "text"; kind: string; text: string };
 
 export interface DiffHunk {

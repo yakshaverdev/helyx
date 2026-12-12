@@ -516,6 +516,17 @@ pub enum BlockView {
         omitted_lines: u64,
         cut: bool,
     },
+    /// An `html` block: a self-contained HTML document that the host shows
+    /// in a sandbox with scripts and an opaque origin, in a frame of
+    /// `height` pixels (120 to 1,200) under `title`. It is not an input:
+    /// `answering` skips it. `cut` says that the server cut the block.
+    Html {
+        text: String,
+        title: String,
+        html: String,
+        height: u32,
+        cut: bool,
+    },
     /// A `secret`, the request of an ask of `request_secret`: the label of
     /// the value, a hint of where to find it, and its delivery (`file` or
     /// `inline`). The answer is `AskAnswer::Secret` or `AskAnswer::Cancel`.

@@ -5,6 +5,7 @@ import { callSummary, type ToolCall, type TranscriptRow } from "../lib/transcrip
 import type { TurnCheckpoint, TurnView } from "../lib/turns";
 import type { UiBlock } from "../lib/types";
 import { DiffCount, DiffLines } from "./DiffLines";
+import { HtmlBlock } from "./HtmlBlock";
 import { Icon } from "./icons";
 import { CodeBlock, Markdown, type OpenPath } from "./Markdown";
 import { Menu, Ring, useDismiss } from "./ui";
@@ -226,6 +227,10 @@ export function UiBlockView({ block, onCite, cited }: { block: UiBlock; onCite?:
       return <Checklist items={block.items.map((i) => ({ text: i.text, state: i.status === "done" ? "done" : i.status === "in_progress" ? "current" : "open" }))} />;
     case "diagram":
       return <div className="prose"><CodeBlock text={block.source} /></div>;
+    case "html":
+      // A block that the server cut holds no page: it draws its text.
+      if (typeof block.html !== "string") return <div className="prose"><p>{block.text}</p></div>;
+      return <HtmlBlock title={block.title ?? block.text} html={block.html} height={block.height} />;
     case "media":
       return (
         <figure className="media">

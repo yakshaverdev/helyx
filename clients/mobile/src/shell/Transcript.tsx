@@ -10,6 +10,7 @@ import type { BlockView } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius, TOUCH } from "../theme/tokens";
 import { blockViewOf, useProducts, type ShellContext, type TurnFact } from "./contributions";
+import { HtmlBlock } from "./HtmlBlock";
 import { Icon } from "./Icon";
 import { AgentRing, Caret } from "./Marks";
 import { Markdown } from "./Markdown";
@@ -86,6 +87,7 @@ function WorkGroup({ tools, running, ms }: { tools: ToolRow[]; running: boolean;
 function BlockItem({ block }: { block: BlockView }) {
   const { c } = useTheme();
   const products = useProducts();
+  if (block.type === "html") return <HtmlBlock title={block.title || block.text} html={block.html} height={block.height} text={block.text} />;
   const View_ = blockViewOf(products, block.type);
   if (View_) return <View_ block={block} />;
   if (!block.text) return null;

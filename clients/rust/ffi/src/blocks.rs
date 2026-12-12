@@ -40,6 +40,13 @@ pub fn view(value: &Json) -> BlockView {
                     cut: block.cut,
                 }
             }
+            View::Html(html) => BlockView::Html {
+                text: cut(block.text),
+                title: html.title,
+                html: html.html,
+                height: html.height,
+                cut: block.cut,
+            },
             View::Text => match secret(value, &block.kind) {
                 Some((label, hint, delivery)) => BlockView::Secret {
                     text: cut(block.text),

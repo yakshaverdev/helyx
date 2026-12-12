@@ -111,7 +111,9 @@ export type UiBlock =
   | { kind: "plan"; text: string; steps: { text: string; done: boolean }[] }
   | { kind: "todo"; text: string; items: { text: string; status: "pending" | "in_progress" | "done" }[] }
   | { kind: "diagram"; text: string; source: string }
-  | { kind: "media"; text: string; url: string; mime: string; caption?: string };
+  | { kind: "media"; text: string; url: string; mime: string; caption?: string }
+  // A cut `html` block holds only `text` and `cut`.
+  | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean };
 // A kind that the client does not know still arrives; views draw its `text`.
 
 export interface Message {
