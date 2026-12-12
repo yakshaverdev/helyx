@@ -122,14 +122,22 @@ fn start_session(
     model: Option<String>,
     worktree: bool,
     base: Option<String>,
+    effort: Option<String>,
     permission_mode: Option<String>,
     interaction_mode: Option<String>,
     prompt: Option<String>,
 ) -> Result<SendId, String> {
     let branch = ops::worktree_branch(unix_millis());
-    let operation = ops::start(&cwd, model.as_deref(), worktree, base.as_deref(), &branch)?;
-    let (permission, interaction) =
-        ops::modes(permission_mode.as_deref(), interaction_mode.as_deref())?;
+    let modes = ops::modes(permission_mode.as_deref(), interaction_mode.as_deref())?;
+    let operation = ops::start(
+        &cwd,
+        model.as_deref(),
+        worktree,
+        base.as_deref(),
+        &branch,
+        modes,
+        effort.as_deref(),
+    )?;
     let prompt = prompt.filter(|prompt| !prompt.trim().is_empty());
     if let Some(prompt) = &prompt {
         // The same check as the prompt that follows the start.
@@ -137,13 +145,11 @@ fn start_session(
     }
     let mut bridge = desktop.bridge();
     let send = bridge.send_id();
-    if permission.is_some() || interaction.is_some() || prompt.is_some() {
+    if prompt.is_some() {
         let before = desktop.network.shared().followed.clone();
         bridge.wait_for_start(StartFollowUp {
             send,
             before,
-            permission,
-            interaction,
             prompt,
         });
     }

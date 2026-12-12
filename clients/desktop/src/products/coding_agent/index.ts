@@ -75,7 +75,7 @@ export const codingAgent: Product = {
       kind: "pick",
       label: "Project",
       icon: "folder",
-      options: (ctx) => [...ctx.state.projects.map((p) => ({ value: p.id, label: p.name, detail: ctx.state.workspaces.projects[p.id]?.path })), { value: "", label: "No project", detail: "A thread with no folder." }],
+      options: (ctx) => [...ctx.state.projects.map((p) => ({ value: p.id, label: p.name, detail: ctx.state.workspaces.projects[p.id]?.path })), { value: "", label: "No project", detail: "Use the default folder of the server." }],
       initial: (ctx) => ctx.state.workspaces.initial ?? ctx.state.projects[0]?.id ?? "",
       action: { label: "Add project", icon: "folderPlus", command: "code.project.add" },
       apply: (values, request, ctx) => {
@@ -222,7 +222,7 @@ export const codingAgent: Product = {
       rows: [
         { title: "Worktree policy", sentence: "Where a new thread works on this server.", control: { kind: "segmented", key: "code.worktree", default: "worktree", options: TREE_OPTIONS.map(({ value, label }) => ({ value, label })) } },
         { title: "Base branch", sentence: "Blank is Auto: a new worktree starts from the branch that the folder has now.", control: { kind: "text", key: "code.base", default: "", placeholder: "Auto — current branch" } },
-        { title: "Default access", sentence: "A new thread starts with this access. You can change it in the model popover.", control: { kind: "select", key: "code.permission", default: "auto_accept_edits", options: PERMISSION_MODES.map((m) => ({ value: m.id, label: m.label })) } },
+        { title: "Default access", sentence: "A new thread starts with this access. You can change it in the model popover.", control: { kind: "select", key: "code.permission", default: "supervised", options: PERMISSION_MODES.map((m) => ({ value: m.id, label: m.label })) } },
         { title: "Review scope", sentence: "The scope that Changes opens with.", control: { kind: "select", key: "code.reviewScope", default: "turn", options: [{ value: "turn", label: "This turn" }, { value: "uncommitted", label: "Uncommitted" }, { value: "branch", label: "Branch" }] } },
         { title: "Push after commit", sentence: "Commit also pushes the branch.", control: { kind: "switch", key: "code.pushAfterCommit", default: false } },
       ],

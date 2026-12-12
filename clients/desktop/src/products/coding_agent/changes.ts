@@ -70,6 +70,7 @@ export function useChanges(api: ShellApi, scope: Scope, turnKey?: string): Chang
 
   useEffect(() => {
     if (!cwd || !session) return setFiles(null);
+    setFiles(null);
     let live = true;
     const key = `${cwd}|${session}|${scope}|${scope === "turn" ? turn?.key : ""}|${revision}|${nonce}`;
     const load = () =>

@@ -11,7 +11,7 @@ use helyx_client_core::frame::{
 use helyx_client_core::json::Json;
 use helyx_client_core::link::{Link, name_ok};
 use helyx_client_core::message::{Block, Message, Role};
-use helyx_client_core::operation::{InteractionMode, Operation, PermissionMode};
+use helyx_client_core::operation::Operation;
 use helyx_client_core::records::{InboxState, ParentKind, Record, Status};
 use helyx_client_net::send::{SendId, SendOutcome};
 use helyx_client_net::{Command, FileStore, RequestLine, RequestState, Server, Shared, Store};
@@ -341,6 +341,8 @@ impl OutcomeView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplyEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send: Option<SendId>,
     pub seq: u64,
     #[serde(flatten)]
     pub reply: ReplyView,
@@ -720,8 +722,6 @@ pub struct StartFollowUp {
     pub send: SendId,
     /// The session that the host followed before the start.
     pub before: Option<String>,
-    pub permission: Option<PermissionMode>,
-    pub interaction: Option<InteractionMode>,
     pub prompt: Option<String>,
 }
 
@@ -793,13 +793,17 @@ impl Bridge {
         while self.outcomes.len() > MAX_OUTCOMES {
             self.outcomes.pop_first();
         }
-        let replies: Vec<Reply> = shared
+        let replies: Vec<_> = shared
             .git
             .drain(..)
             .chain(shared.replies.drain(..))
             .collect();
-        for reply in replies.into_iter().filter_map(ReplyView::of) {
+        for (send, raw) in replies {
+            let Some(reply) = ReplyView::of(raw) else {
+                continue;
+            };
             self.replies.push_back(ReplyEntry {
+                send,
                 seq: self.next_seq,
                 reply,
             });
@@ -830,7 +834,7 @@ impl Bridge {
     }
 
     /// The snapshot of the bridge and of `shared`, after `absorb`.
-    pub fn snapshot(&self, shared: &Shared) -> AppSnapshot {
+    pub fn snapshot(&mut self, shared: &Shared) -> AppSnapshot {
         let session = (shared.followed.as_deref()).and_then(|id| {
             let state = shared.client.state(id)?;
             Some(SessionView::of(id, state))
@@ -855,7 +859,7 @@ impl Bridge {
             worktrees: shared.worktrees.iter().map(WorktreeView::from).collect(),
             requests: shared.requests.iter().map(RequestView::from).collect(),
             outcomes: self.outcomes.values().cloned().collect(),
-            replies: self.replies.iter().cloned().collect(),
+            replies: self.replies.drain(..).collect(),
             session,
             active_server: self.servers.active(),
             paired_servers: self.servers.paired().to_vec(),
@@ -863,18 +867,9 @@ impl Bridge {
     }
 }
 
-/// The commands that follow a start in the session `session`: the modes,
-/// then the prompt. They carry no send number: a failure shows as the line of
-/// its request.
+/// Session modes are part of start. Only the prompt follows it.
 fn follow_up_commands(session: &str, start: StartFollowUp) -> Vec<Command> {
     let mut operations = vec![];
-    if start.permission.is_some() || start.interaction.is_some() {
-        operations.push(Operation::set_mode(
-            session,
-            start.permission,
-            start.interaction,
-        ));
-    }
     if let Some(prompt) = start.prompt.filter(|prompt| !prompt.trim().is_empty())
         && let Ok(operation) = Operation::prompt(session, &prompt)
     {
@@ -1655,14 +1650,12 @@ mod tests {
         StartFollowUp {
             send,
             before: before.map(str::to_owned),
-            permission: Some(PermissionMode::Auto),
-            interaction: Some(InteractionMode::Plan),
             prompt: Some("hello".into()),
         }
     }
 
     #[test]
-    fn a_start_sends_its_modes_and_prompt_once_its_session_comes() {
+    fn a_start_sends_only_its_prompt_once_its_session_comes() {
         let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
         let send = bridge.send_id();
         bridge.wait_for_start(start(send, Some("old")));
@@ -1676,20 +1669,10 @@ mod tests {
         let commands = bridge.absorb(&mut shared);
         assert_eq!(
             commands,
-            vec![
-                Command::Operation {
-                    send: None,
-                    operation: Operation::set_mode(
-                        "new",
-                        Some(PermissionMode::Auto),
-                        Some(InteractionMode::Plan)
-                    ),
-                },
-                Command::Operation {
-                    send: None,
-                    operation: Operation::prompt("new", "hello").unwrap(),
-                },
-            ]
+            vec![Command::Operation {
+                send: None,
+                operation: Operation::prompt("new", "hello").unwrap(),
+            },]
         );
         assert!(bridge.absorb(&mut shared).is_empty());
     }
@@ -1715,8 +1698,6 @@ mod tests {
         bridge.wait_for_start(StartFollowUp {
             send,
             before: None,
-            permission: None,
-            interaction: None,
             prompt: Some("  ".into()),
         });
         let mut shared = Shared::new();
@@ -1731,13 +1712,15 @@ mod tests {
         let mut shared = Shared::new();
         shared.outcomes.push((1, SendOutcome::Ok));
         shared.outcomes.push((2, SendOutcome::Failed("no".into())));
-        shared.git.push(Reply::GitCommit("abc".into()));
-        shared.replies.push(Reply::Aside("side".into()));
+        shared.git.push((Some(1), Reply::GitCommit("abc".into())));
+        shared.replies.push((Some(1), Reply::Aside("side".into())));
         shared.providers = vec![provider("fake"), provider("openai")];
         bridge.absorb(&mut shared);
         assert!(shared.outcomes.is_empty() && shared.git.is_empty() && shared.replies.is_empty());
 
-        shared.replies.push(Reply::Transcript("words".into()));
+        shared
+            .replies
+            .push((Some(1), Reply::Transcript("words".into())));
         bridge.absorb(&mut shared);
         let snapshot = bridge.snapshot(&shared);
         assert_eq!(snapshot.initial_cwd.as_deref(), Some("/p"));
@@ -1777,7 +1760,7 @@ mod tests {
             bridge.absorb(&mut shared);
         }
         for _ in 0..(MAX_REPLIES + 5) {
-            shared.replies.push(Reply::Aside("a".into()));
+            shared.replies.push((Some(1), Reply::Aside("a".into())));
             bridge.absorb(&mut shared);
         }
         let snapshot = bridge.snapshot(&shared);
@@ -1795,6 +1778,7 @@ mod tests {
         })
         .unwrap();
         let json = serde_json::to_value(ReplyEntry {
+            send: None,
             seq: 1,
             reply: view,
         })
@@ -1809,6 +1793,7 @@ mod tests {
     fn the_pair_replies_serialize_in_camel_case() {
         let entry = |reply| {
             serde_json::to_value(ReplyEntry {
+                send: None,
                 seq: 2,
                 reply: ReplyView::of(reply).unwrap(),
             })
@@ -2008,7 +1993,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_names_the_active_server() {
-        let bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
+        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
         let json = serde_json::to_value(bridge.snapshot(&Shared::new())).unwrap();
         assert_eq!(json["activeServer"], serde_json::json!({"kind": "local"}));
         assert_eq!(json["pairedServers"], serde_json::json!([]));

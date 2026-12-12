@@ -63,7 +63,7 @@ export interface Bridge {
   organizeSession(session: string, action: OrganizeAction): Promise<void>;
   searchSessions(query: string): Promise<SearchHit[]>;
   gitDiff(cwd: string, scope: "uncommitted" | "branch"): Promise<GitDiff>;
-  gitCommit(cwd: string, message: string): Promise<string>;
+  gitCommit(cwd: string, message: string, paths: string[]): Promise<string>;
   gitPush(cwd: string): Promise<string>;
   checkpointsList(session: string): Promise<Checkpoint[]>;
   /** The diff from the checkpoint of `from` to that of `to`, or to the work tree. */
@@ -180,7 +180,8 @@ interface RawMessage {
   uiBlocks?: UiBlock[];
 }
 
-export type RawReplyEntry =
+export type RawReplyEntry = { send: number } & RawReply;
+type RawReply =
   | { seq: number; kind: "git_diff"; diff: string; truncated: boolean; files: GitFile[] }
   | { seq: number; kind: "git_commit"; sha: string }
   | { seq: number; kind: "git_push"; output: string }
@@ -316,7 +317,7 @@ export function createClientMemory(folders: string[] = []): ClientMemory {
   return { modes: new Map(), efforts: new Map(), folders, turns: new Map(), durations: new Map() };
 }
 
-const DEFAULT_MODES: Record<string, string> = { permission: "auto_accept_edits", interaction: "default" };
+const DEFAULT_MODES: Record<string, string> = { permission: "supervised", interaction: "default" };
 
 function folderName(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
@@ -497,7 +498,7 @@ export function isTauri(): boolean {
 export function createTauriBridge(): Bridge {
   const memory = createClientMemory(loadFolders());
   let latestRaw: RawAppSnapshot | null = null;
-  let lastReplySeq = 0;
+  const replies = new Map<number, RawReplyEntry>();
   const waiters: Array<(raw: RawAppSnapshot) => void> = [];
   const handlers = new Set<(state: DesktopState) => void>();
 
@@ -510,11 +511,15 @@ export function createTauriBridge(): Bridge {
 
   async function refresh(): Promise<RawAppSnapshot> {
     const raw = await invoke<RawAppSnapshot>("get_snapshot");
+    if (latestRaw && JSON.stringify(latestRaw.activeServer) !== JSON.stringify(raw.activeServer)) replies.clear();
+    // A snapshot can arrive before invoke returns its send id.
+    for (const reply of raw.replies) {
+      replies.set(reply.send, reply);
+      if (replies.size > 64) replies.delete(replies.keys().next().value!);
+    }
     latestRaw = raw;
     observeTurn(raw, memory, Date.now());
-    for (const r of raw.replies) {
-      if (r.seq > lastReplySeq) lastReplySeq = r.seq;
-    }
+
     for (const fn of waiters.splice(0)) fn(raw);
     return raw;
   }
@@ -529,6 +534,8 @@ export function createTauriBridge(): Bridge {
     }
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
+        const index = waiters.indexOf(onSnap);
+        if (index !== -1) waiters.splice(index, 1);
         reject(new Error("Timed out waiting for server reply"));
       }, timeoutMs);
       const onSnap = (raw: RawAppSnapshot) => {
@@ -558,15 +565,15 @@ export function createTauriBridge(): Bridge {
   async function waitReply<K extends RawReplyEntry["kind"]>(
     send: number,
     kind: K,
-    afterSeq: number,
   ): Promise<Extract<RawReplyEntry, { kind: K }>> {
     const res = await waitFor((raw) => {
       const out = raw.outcomes.find((o) => o.send === send && o.state === "failed");
       if (out) return { err: out.reason ?? "Request failed" } as const;
-      const rep = raw.replies.find((r) => r.seq > afterSeq && r.kind === kind);
-      if (rep) return { ok: rep as Extract<RawReplyEntry, { kind: K }> } as const;
+      const rep = replies.get(send);
+      if (rep?.kind === kind) return { ok: rep as Extract<RawReplyEntry, { kind: K }> } as const;
       return undefined;
     });
+    replies.delete(send);
     if ("err" in res) throw new Error(res.err);
     return res.ok;
   }
@@ -604,7 +611,7 @@ export function createTauriBridge(): Bridge {
         model: r.model || null,
         worktree: Boolean(r.worktree),
         base: r.worktree?.base ?? null,
-        permissionMode: r.modes?.permission ?? null,
+        permissionMode: r.modes?.permission ?? DEFAULT_MODES.permission,
         interactionMode: r.modes?.interaction ?? null,
         prompt: r.prompt || null,
         ...(r.effort ? { effort: r.effort } : {}),
@@ -622,18 +629,17 @@ export function createTauriBridge(): Bridge {
       await waitOutcome(send);
     },
     sendMessage: async (session, text, delivery) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("send_message", {
         sessionId: session,
         text,
         kind: delivery,
       });
       if (delivery === "aside") {
-        const rep = await waitReply(send, "aside", seq);
+        const rep = await waitReply(send, "aside");
         return { kind: "aside", answer: rep.text };
       }
       if (delivery === "handoff") {
-        const rep = await waitReply(send, "handoff", seq);
+        const rep = await waitReply(send, "handoff");
         return { kind: "handoff", prompt: rep.prompt, source_session: rep.sourceSession };
       }
       await waitOutcome(send);
@@ -688,33 +694,29 @@ export function createTauriBridge(): Bridge {
       await waitOutcome(send);
     },
     searchSessions: async (query) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("search_sessions", { query, limit: 25 });
-      const rep = await waitReply(send, "sessions_search", seq);
+      const rep = await waitReply(send, "sessions_search");
       return rep.hits;
     },
     gitDiff: async (cwd, scope) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("git_diff", { cwd, scope, base: null });
-      const rep = await waitReply(send, "git_diff", seq);
+      const rep = await waitReply(send, "git_diff");
       return { diff: rep.diff, truncated: rep.truncated, files: rep.files };
     },
-    gitCommit: async (cwd, message) => {
-      const seq = lastReplySeq;
-      const send = await invoke<number>("git_commit", { cwd, message, paths: null });
-      const rep = await waitReply(send, "git_commit", seq);
+    gitCommit: async (cwd, message, paths) => {
+      if (!paths.length) throw new Error("No files selected");
+      const send = await invoke<number>("git_commit", { cwd, message, paths });
+      const rep = await waitReply(send, "git_commit");
       return rep.sha;
     },
     gitPush: async (cwd) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("git_push", { cwd });
-      const rep = await waitReply(send, "git_push", seq);
+      const rep = await waitReply(send, "git_push");
       return rep.output;
     },
     checkpointsList: async (session) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("checkpoints_list", { sessionId: session });
-      const rep = await waitReply(send, "checkpoints_list", seq);
+      const rep = await waitReply(send, "checkpoints_list");
       return rep.checkpoints.map((c): Checkpoint => ({
         turn_id: c.turnId,
         ref_name: c.refName,
@@ -723,39 +725,34 @@ export function createTauriBridge(): Bridge {
       }));
     },
     checkpointsDiff: async (session, from, to) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("checkpoints_diff", {
         sessionId: session,
         from,
         to: to ?? null,
       });
-      const rep = await waitReply(send, "checkpoints_diff", seq);
+      const rep = await waitReply(send, "checkpoints_diff");
       return { diff: rep.diff, truncated: rep.truncated };
     },
     checkpointsRestore: async (session, turnId) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("checkpoints_restore", {
         sessionId: session,
         turnId,
       });
-      await waitReply(send, "checkpoints_restore", seq);
+      await waitReply(send, "checkpoints_restore");
     },
     pairCreate: async (name) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("pair_create", { name });
-      const rep = await waitReply(send, "pair_created", seq);
+      const rep = await waitReply(send, "pair_created");
       return { link: rep.link, expires_ms: rep.expiresMs };
     },
     pairList: async () => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("pair_list");
-      const rep = await waitReply(send, "pair_list", seq);
+      const rep = await waitReply(send, "pair_list");
       return rep.peers.map((p): PairedPeer => ({ kind: p.kind, name: p.name, created_at: p.createdAt, connected: p.connected }));
     },
     pairRevoke: async (kind, name) => {
-      const seq = lastReplySeq;
       const send = await invoke<number>("pair_revoke", { kind, name });
-      await waitReply(send, "pair_revoked", seq);
+      await waitReply(send, "pair_revoked");
     },
     connectPair: (link) => invoke<PairedServer>("connect_pair", { link }),
     selectServer: (target) =>

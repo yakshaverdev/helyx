@@ -149,7 +149,7 @@ export function Shell({ bridge, products }: ShellProps) {
       </div>
     );
   }
-  return <Frame bridge={bridge} products={products} state={snapshot.state} receivedAt={snapshot.at} menu={menu} onState={(state) => setSnapshot({ state, at: Date.now() })} />;
+  return <Frame key={JSON.stringify(snapshot.state.active_server)} bridge={bridge} products={products} state={snapshot.state} receivedAt={snapshot.at} menu={menu} onState={(state) => setSnapshot({ state, at: Date.now() })} />;
 }
 
 interface FrameProps extends ShellProps {
