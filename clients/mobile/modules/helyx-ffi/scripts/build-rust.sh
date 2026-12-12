@@ -6,7 +6,7 @@
 #   scripts/build-rust.sh android   Android arm64 and x86_64: .so files and Kotlin
 #   scripts/build-rust.sh all       both (the default)
 #
-# Needs: rustup targets aarch64-apple-ios aarch64-apple-ios-sim (iOS, on macOS
+# Needs: rustup targets aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios (iOS, on macOS
 # with Xcode), aarch64-linux-android x86_64-linux-android and cargo-ndk with
 # ANDROID_NDK_HOME (Android). Set PROFILE=debug for a faster build.
 set -euo pipefail
@@ -43,10 +43,17 @@ build_ios() {
   local gen="$here/ios/Generated" tmp
   tmp="$(mktemp -d)"
   rm -rf "$gen" && mkdir -p "$gen"
-  for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+  for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
     echo "==> cargo $target ($profile)"
     (cd "$rust" && cargo build "${cargo_flags[@]}" --target "$target")
   done
+  # One XCFramework slice per platform: the Simulator slice holds arm64 and x86_64,
+  # because a generic Simulator build compiles both architectures.
+  echo "==> lipo simulator"
+  lipo -create \
+    "$rust/target/aarch64-apple-ios-sim/$profile/libhelyx_client_ffi.a" \
+    "$rust/target/x86_64-apple-ios/$profile/libhelyx_client_ffi.a" \
+    -output "$tmp/libhelyx_client_ffi_sim.a"
   echo "==> uniffi-bindgen swift"
   bindgen swift "$tmp"
   cp "$tmp/helyx_client_ffi.swift" "$gen/"
@@ -57,7 +64,7 @@ build_ios() {
   echo "==> xcframework"
   xcodebuild -create-xcframework \
     -library "$rust/target/aarch64-apple-ios/$profile/libhelyx_client_ffi.a" -headers "$tmp/headers" \
-    -library "$rust/target/aarch64-apple-ios-sim/$profile/libhelyx_client_ffi.a" -headers "$tmp/headers" \
+    -library "$tmp/libhelyx_client_ffi_sim.a" -headers "$tmp/headers" \
     -output "$gen/HelyxClientFfi.xcframework"
   rm -rf "$tmp"
 }

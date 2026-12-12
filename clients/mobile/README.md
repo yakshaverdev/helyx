@@ -50,7 +50,7 @@ PROFILE=debug npm run build:rust -- android   # a faster, unoptimized build
 
 Prerequisites:
 
-- iOS: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, and Xcode.
+- iOS: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios`, and Xcode.
 - Android: `rustup target add aarch64-linux-android x86_64-linux-android`, `cargo install cargo-ndk`, and `ANDROID_NDK_HOME` set to an installed NDK.
 
 The script uses `mise exec -- cargo` when mise is installed, as the rest of the repository does.
