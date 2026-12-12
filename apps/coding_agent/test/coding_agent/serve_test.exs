@@ -83,20 +83,39 @@ defmodule CodingAgent.ServeTest do
   end
 
   # The serve process, and the Core, the Hub, and the transport that it
-  # links; its other links are its supervisor and the port of the lock.
+  # links; its other links are its supervisor, the port of the lock, the
+  # push server, and the mobile bundles (`services/0`).
   defp parts do
+    %{server: server, core: core, hub: hub, transport: transport} = linked()
+    {server, core, hub, transport}
+  end
+
+  # The push server and the mobile bundles that the serve process links.
+  defp services do
+    %{push: push, bundles: bundles} = linked()
+    {push, bundles}
+  end
+
+  defp linked do
     server = Process.whereis(Serve)
     core = Process.whereis(Helyx.Core)
     {:links, links} = Process.info(server, :links)
     supervisor = Process.whereis(CodingAgent.Servers)
     others = for pid <- links, is_pid(pid), pid not in [core, supervisor], do: pid
-    {[hub], [transport]} = Enum.split_with(others, &hub?/1)
-    {server, core, hub, transport}
+
+    %{
+      {Helyx.Hub.Server, :init, 1} => [hub],
+      {Helyx.Push, :init, 1} => [push],
+      {Helyx.MobileBundle, :init, 1} => [bundles],
+      {:supervisor, Supervisor.Default, 1} => [transport]
+    } = Enum.group_by(others, &initial_call/1)
+
+    %{server: server, core: core, hub: hub, push: push, bundles: bundles, transport: transport}
   end
 
-  defp hub?(pid) do
+  defp initial_call(pid) do
     {:dictionary, dictionary} = Process.info(pid, :dictionary)
-    dictionary[:"$initial_call"] == {Helyx.Hub.Server, :init, 1}
+    dictionary[:"$initial_call"]
   end
 
   # The stop of the VM reaches the server as the stop of its supervisor,
@@ -208,15 +227,16 @@ defmodule CodingAgent.ServeTest do
     free()
   end
 
-  # A stale file goes once the lock is held, before Core, the Hub, and the
-  # listener; the stop runs the transport, the Hub, Core, the remove of the
+  # A stale file goes once the lock is held, before Core, the Hub, the push
+  # server, the mobile bundles, and the listener; the stop runs the
+  # transport, the mobile bundles, the push server, the Hub, Core, the remove of the
   # file by the holder of the lock, and the release, in this order
   # (docs/features/serve.md; docs/features/hub.md, decision 15).
   test "the start and the stop run their steps in order", %{sessions: sessions, server_file: file} do
     data_folder(sessions)
     File.write!(file, "stale")
 
-    {{core, hub, transport}, traces} =
+    {{core, hub, push, bundles, transport}, traces} =
       calls(
         [
           {Lock, :remove_file, 2},
@@ -224,6 +244,8 @@ defmodule CodingAgent.ServeTest do
           {Lock, :release, 1},
           {Helyx.Core, :start_link, 1},
           {Helyx.Hub, :start_link, 1},
+          {Helyx.Push, :start_link, 1},
+          {Helyx.MobileBundle, :start_link, 1},
           {WebSocket, :start_link, 1},
           {Supervisor, :stop, 1}
         ],
@@ -231,22 +253,35 @@ defmodule CodingAgent.ServeTest do
           task = serve(["--model", "fake/echo"])
           ready(file)
           {_server, core, hub, transport} = parts()
+          {push, bundles} = services()
           assert {0, _out, ""} = stop(task)
-          {core, hub, transport}
+          {core, hub, push, bundles, transport}
         end
       )
 
     steps =
       for {:trace, _pid, :call, {m, f, args}} <- traces,
-          m in [Lock, Helyx.Core, Helyx.Hub, WebSocket, Supervisor] do
+          m in [
+            Lock,
+            Helyx.Core,
+            Helyx.Hub,
+            Helyx.Push,
+            Helyx.MobileBundle,
+            WebSocket,
+            Supervisor
+          ] do
         case {m, f, args} do
           {Lock, :remove_file, [_lock, ^file]} -> :remove
           {Lock, :write_file, [_lock, ^file, _data]} -> :write
           {Lock, :release, [_lock]} -> :release
           {Helyx.Core, :start_link, [_opts]} -> :core
           {Helyx.Hub, :start_link, [_opts]} -> :hub
+          {Helyx.Push, :start_link, [_opts]} -> :push
+          {Helyx.MobileBundle, :start_link, [_opts]} -> :bundles
           {WebSocket, :start_link, [_opts]} -> :transport
           {Supervisor, :stop, [^transport]} -> :stop_transport
+          {Supervisor, :stop, [^bundles]} -> :stop_bundles
+          {Supervisor, :stop, [^push]} -> :stop_push
           {Supervisor, :stop, [^hub]} -> :stop_hub
           {Supervisor, :stop, [^core]} -> :stop_core
           _other -> nil
@@ -257,9 +292,13 @@ defmodule CodingAgent.ServeTest do
              :remove,
              :core,
              :hub,
+             :push,
+             :bundles,
              :transport,
              :write,
              :stop_transport,
+             :stop_bundles,
+             :stop_push,
              :stop_hub,
              :stop_core,
              :remove,
@@ -290,6 +329,102 @@ defmodule CodingAgent.ServeTest do
       assert {0, _out, ""} = stop(task)
       free()
     end
+  end
+
+  test "the agent runs with the schedule and subscription tools and the notify hook" do
+    plugins = CodingAgent.plugins()
+
+    for plugin <- [
+          Helyx.Tool.Schedule,
+          Helyx.Tool.ScheduleList,
+          Helyx.Tool.ScheduleDelete,
+          Helyx.Tool.SubscriptionList,
+          Helyx.Tool.SubscriptionDelete,
+          Helyx.Hook.Notify
+        ] do
+      assert plugin in plugins
+    end
+  end
+
+  # The server owns a push server and the mobile bundles in its data folder:
+  # the wire serves `push.register` and `push.unregister`, the HTTP listener
+  # the `/mobile` routes, and `Helyx.Hook.Notify` alerts the paired phones
+  # while the server runs. The stop ends both and puts the env back.
+  test "serve runs a push server and the mobile bundles, and the stop ends them",
+       %{sessions: sessions, server_file: file} do
+    Application.put_env(:helyx_plugins, :notify_hook, url: "https://example.test/hook")
+    on_exit(fn -> Application.delete_env(:helyx_plugins, :notify_hook) end)
+
+    task = serve(["--model", "fake/echo"])
+    %{"port" => port, "token" => token} = ready(file)
+    {push, bundles} = services()
+    # The Task.Supervisor of the push sends, which the push server links.
+    {:links, links} = Process.info(push, :links)
+    [tasks] = links -- [Process.whereis(Serve)]
+
+    assert Application.get_env(:helyx_plugins, :notify_hook) ==
+             [push: push, url: "https://example.test/hook"]
+
+    socket = WireClient.open(port, token)
+
+    device = %{
+      "device_id" => "phone",
+      "token" => "ExponentPushToken[abcdefgh]",
+      "platform" => "ios"
+    }
+
+    assert %{"ok" => true} = WireClient.request(socket, "1", "push.register", device)
+    assert [%{device_id: "phone", platform: "ios"}] = Helyx.Push.list(push)
+    assert File.exists?(Path.join([sessions, "push", "push_devices.json"]))
+
+    assert %{"ok" => true} =
+             WireClient.request(socket, "2", "push.unregister", %{"device_id" => "phone"})
+
+    assert Helyx.Push.list(push) == []
+
+    url = "http://127.0.0.1:#{port}"
+    get = &Req.get!(url <> &1, retry: false, decode_body: false, receive_timeout: 5_000)
+    assert get.("/mobile/manifest.json").status == 404
+
+    {:ok, _entry} =
+      Helyx.MobileBundle.publish(bundles, %{
+        version: "1.0.0",
+        runtime_version: "0.1.0",
+        notes: "first",
+        platform: "all",
+        bundle_binary: "console.log(1)"
+      })
+
+    response = get.("/mobile/manifest.json")
+    assert response.status == 200
+    assert %{"version" => "1.0.0"} = JSON.decode!(response.body)
+    assert File.exists?(Path.join([sessions, "mobile_bundles", "signing.key"]))
+
+    refs = for pid <- [push, bundles, tasks], do: Process.monitor(pid)
+    assert {0, _out, ""} = stop(task)
+
+    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _pid, _reason}, 5_000)
+    assert Application.get_env(:helyx_plugins, :notify_hook) == [url: "https://example.test/hook"]
+
+    # The next start reads the bundles of the last one from the data folder.
+    task = serve(["--model", "fake/echo"])
+    ready(file)
+    {_push, bundles} = services()
+    assert %{active: "1.0.0"} = Helyx.MobileBundle.status(bundles)
+    assert {0, _out, ""} = stop(task)
+    free()
+  end
+
+  test "with no notify config, serve points the notify hook at its push server and removes it",
+       %{server_file: file} do
+    Application.delete_env(:helyx_plugins, :notify_hook)
+    task = serve(["--model", "fake/echo"])
+    ready(file)
+    {push, _bundles} = services()
+    assert Application.get_env(:helyx_plugins, :notify_hook) == [push: push]
+    assert {0, _out, ""} = stop(task)
+    assert Application.get_env(:helyx_plugins, :notify_hook) == nil
+    free()
   end
 
   # A second serve in another VM meets the lock: the slow test and the next

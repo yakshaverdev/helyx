@@ -40,13 +40,19 @@ defmodule CodingAgent do
     Helyx.Tool.SessionRead,
     Helyx.Tool.SessionSend,
     Helyx.Tool.SessionWait,
+    Helyx.Tool.Schedule,
+    Helyx.Tool.ScheduleList,
+    Helyx.Tool.ScheduleDelete,
+    Helyx.Tool.SubscriptionList,
+    Helyx.Tool.SubscriptionDelete,
     Helyx.Tool.RequestSecret,
     Helyx.Tool.NodeInvoke,
     Helyx.Tool.DeviceList,
     Helyx.Tool.DeviceOpen,
     Helyx.Tool.DeviceScreenshot,
     Helyx.Tool.Preview,
-    Helyx.Hook.Checkpoint
+    Helyx.Hook.Checkpoint,
+    Helyx.Hook.Notify
   ]
 
   @doc "The plugins the agent runs with."
