@@ -317,7 +317,7 @@ export function createClientMemory(folders: string[] = []): ClientMemory {
   return { modes: new Map(), efforts: new Map(), folders, turns: new Map(), durations: new Map() };
 }
 
-const DEFAULT_MODES: Record<string, string> = { permission: "supervised", interaction: "default" };
+const DEFAULT_MODES: Record<string, string> = { permission: "auto_accept_edits", interaction: "default" };
 
 function folderName(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");

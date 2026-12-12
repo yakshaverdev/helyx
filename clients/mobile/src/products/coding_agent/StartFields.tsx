@@ -62,6 +62,6 @@ export const startContribution: StartContribution = {
   apply: (values, request): StartRequest => ({
     ...request,
     worktree: values.worktree === "on" ? { branch: values.branch?.trim() || slug(request.prompt), base: values.base?.trim() || null, startFromOrigin: false } : null,
-    permission: (MODES.find((m) => m.id === values.permission)?.id ?? "supervised") as PermissionMode,
+    permission: (MODES.find((m) => m.id === values.permission)?.id ?? "autoAcceptEdits") as PermissionMode,
   }),
 };

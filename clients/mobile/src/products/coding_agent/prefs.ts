@@ -13,7 +13,7 @@ export interface CodePrefs {
 }
 
 const KEY = "helyx.code.prefs";
-let prefs: CodePrefs = { permission: "supervised", worktree: true };
+let prefs: CodePrefs = { permission: "autoAcceptEdits", worktree: true };
 const modes = new Map<string, PermissionMode>();
 const listeners = new Set<() => void>();
 let version = 0;

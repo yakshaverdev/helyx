@@ -440,7 +440,7 @@ defmodule Helyx.Hub.Access do
     do: readable(arg, auth, result, "sessions")
 
   def result(arg, auth, "sessions.search", params, result),
-    do: search_visible(arg, auth, params, result, [], 0)
+    do: search_visible(arg, auth, params, result, [], 0, 1)
 
   def result(arg, auth, "start", params, %{"session" => id} = result) do
     start = %{
@@ -459,27 +459,29 @@ defmodule Helyx.Hub.Access do
   def result(arg, auth, "resume", _params, %{"session" => id} = result),
     do: passed(Hub.call(arg.hub, {:resumed, auth, id, session_pid(arg, id)}), result)
 
-  # Refill a page when private matches consumed some of its slots.
-  defp search_visible(arg, auth, params, result, acc, offset) do
+  @max_search_pages 10
+
+  # Refill a page when private matches consumed some of its slots, bounded to @max_search_pages.
+  defp search_visible(arg, auth, params, result, acc, offset, page) do
     limit = Map.get(params, "limit", 20)
     size = if offset == 0, do: limit, else: 100
 
     with {:ok, %{"items" => items}} <- readable(arg, auth, result, "items") do
       visible = acc ++ items
 
-      if length(visible) >= limit or length(result["items"]) < size do
+      if length(visible) >= limit or length(result["items"]) < size or page >= @max_search_pages do
         {:ok, %{"items" => Enum.take(visible, limit)}}
       else
-        next_search_page(arg, auth, params, visible, offset + size)
+        next_search_page(arg, auth, params, visible, offset + size, page + 1)
       end
     end
   end
 
-  defp next_search_page(arg, auth, params, visible, offset) do
+  defp next_search_page(arg, auth, params, visible, offset, page) do
     next = Map.put(params, "limit", 100)
 
-    with {:ok, page} <- Helyx.Transport.WebSocket.Ops.search_page(arg.core, next, offset) do
-      search_visible(arg, auth, params, page, visible, offset)
+    with {:ok, result} <- Helyx.Transport.WebSocket.Ops.search_page(arg.core, next, offset) do
+      search_visible(arg, auth, params, result, visible, offset, page)
     end
   end
 

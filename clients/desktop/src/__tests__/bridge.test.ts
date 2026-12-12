@@ -137,7 +137,7 @@ describe("mapSnapshot", () => {
   it("maps the followed session with its modes and its effort from the client memory", () => {
     const memory = createClientMemory();
     const plain = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
-    expect(plain).toMatchObject({ session: "s1", turn: null, effort: null, modes: { permission: "supervised", interaction: "default" }, queue: { steers: 1, follow_ups: 2 }, usage: { context_tokens: 1000, context_window: 200_000 } });
+    expect(plain).toMatchObject({ session: "s1", turn: null, effort: null, modes: { permission: "auto_accept_edits", interaction: "default" }, queue: { steers: 1, follow_ups: 2 }, usage: { context_tokens: 1000, context_window: 200_000 } });
     memory.modes.set("s1", { permission: "full_access", interaction: "plan" });
     memory.efforts.set("s1", "High");
     const set = mapSnapshot(snapshot({ followed: "s1", session: session(false) }), memory).followed!;
@@ -226,7 +226,7 @@ describe("the Tauri bridge", () => {
     await bridge.getSnapshot();
     void bridge.startSession({ prompt: "Go", model: "kestrel/large-4" });
     await vi.waitFor(() => expect(last()?.command).toBe("start_session"));
-    expect(last().args).toEqual({ cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", worktree: false, base: null, permissionMode: "supervised", interactionMode: null, prompt: "Go" });
+    expect(last().args).toEqual({ cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", worktree: false, base: null, permissionMode: "auto_accept_edits", interactionMode: null, prompt: "Go" });
   });
 
   it("matches out of order diff replies by send id", async () => {

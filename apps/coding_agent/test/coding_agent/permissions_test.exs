@@ -89,4 +89,30 @@ defmodule CodingAgent.PermissionsTest do
     collect_until(:turn_end)
     assert File.read!(path) == "approved"
   end
+
+  @tag :tmp_dir
+  test "request_secret goes straight to its secret prompt without a duplicate approval ask", %{
+    tmp_dir: dir
+  } do
+    core = __MODULE__.Core
+    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
+
+    call = %Helyx.Message.ToolCall{
+      id: "s1",
+      name: "request_secret",
+      arguments: %{"label" => "API key"}
+    }
+
+    :ok = Helyx.Provider.Fake.script(core, "secret-gate", [[call], ["done"]])
+
+    {:ok, session} =
+      Session.start(core, model: "fake/secret-gate", permission_mode: :supervised, cwd: dir)
+
+    {:ok, _, _} = Session.subscribe(session, answers: true)
+    :ok = Session.prompt(session, "go")
+    [ask] = collect_until(:ask) |> of_type(:ask)
+    assert ask.request["kind"] == "secret"
+    assert :ok = Session.answer(session, ask.ask_id, %{"cancelled" => true})
+    collect_until(:turn_end)
+  end
 end

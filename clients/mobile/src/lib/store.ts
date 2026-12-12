@@ -464,7 +464,7 @@ export class Store {
 
   async startThread(request: StartRequest): Promise<number | null> {
     try {
-      const send = await this.deps.bridge.startSessionWith(request.cwd, request.model, request.worktree ?? null, request.permission ?? "supervised", request.effort);
+      const send = await this.deps.bridge.startSessionWith(request.cwd, request.model, request.worktree ?? null, request.permission ?? "autoAcceptEdits", request.effort);
       if (request.model) this.rememberModel(request.model);
       return send;
     } catch (error) {

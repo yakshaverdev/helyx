@@ -107,7 +107,7 @@ export function ChangesPane({ api, arg }: InspectorDetailProps) {
             value={draft}
             onChange={(e) => setMessage(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && (e.metaKey || e.ctrlKey) && canCommit && void doCommit()}
-            placeholder={uncommitted?.length ? "Commit message" : "Nothing to commit"}
+            placeholder={scope !== "uncommitted" ? "Switch to Uncommitted to commit" : uncommitted?.length ? "Commit message" : "Nothing to commit"}
             aria-label="Commit message"
             disabled={!uncommitted?.length}
             spellCheck={false}

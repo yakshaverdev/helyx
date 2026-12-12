@@ -738,7 +738,7 @@ describe("the new-thread stage", () => {
   it("opens the model popover above the Model chip, with the access selector of the product in its foot", () => {
     fakeWindow("#open=model");
     const html = frame([codingAgent], EMPTY);
-    inOrder(html, ['class="composer  tall"', 'class="pop mp fresh"', 'class="mp-foot"', 'aria-label="Access: Ask before edits"', 'class="c-target"']);
+    inOrder(html, ['class="composer  tall"', 'class="pop mp fresh"', 'class="mp-foot"', 'aria-label="Access: Accept edits"', 'class="c-target"']);
     fakeWindow("#open=model");
     expect(frame([], EMPTY)).not.toContain('class="perm');
   });
