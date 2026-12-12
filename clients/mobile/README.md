@@ -1,6 +1,6 @@
 # Helyx Code mobile companion
 
-The phone client of Helyx Code: React Native (New Architecture) and Expo SDK 53, in TypeScript. It draws The Quiet Board of `DESIGN.md` and `docs/features/helyx-ios-design.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the UniFFI bindings of the Rust client kit (`clients/rust/ffi`). The server owns all thread state. The app draws each snapshot of one `Connection` and calls its methods.
+The phone client of Helyx Code: React Native (New Architecture) and Expo SDK 58, in TypeScript. It draws The Quiet Board of `DESIGN.md` and `docs/features/helyx-ios-design.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the UniFFI bindings of the Rust client kit (`clients/rust/ffi`). The server owns all thread state. The app draws each snapshot of one `Connection` and calls its methods.
 
 ## Layout
 

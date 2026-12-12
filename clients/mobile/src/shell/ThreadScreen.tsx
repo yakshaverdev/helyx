@@ -4,7 +4,7 @@
 // composer, which rises with the keyboard.
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, View } from "react-native";
+import { KeyboardAvoidingView, Platform, Pressable, ScrollView, View, type ScrollViewInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { attentionOf, formatDuration, tomorrowAtNine } from "../lib/attention";
 import { findModel, modelCatalog } from "../lib/models";
@@ -34,7 +34,7 @@ export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
   const products = useProducts();
   const insets = useSafeAreaInsets();
   const [sheet, setSheet] = useState<SheetState>(null);
-  const scroll = useRef<ScrollView>(null);
+  const scroll = useRef<ScrollViewInstance>(null);
   const atBottom = useRef(true);
 
   const thread = useMemo(() => store.threads().find((t) => t.id === id) ?? null, [store, state.snapshot, state.optimistic, id]);
