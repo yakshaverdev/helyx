@@ -4,7 +4,7 @@
 
 import type { Bridge } from "./bridge";
 import { parseUnifiedDiff } from "./diff";
-import { validPeerName } from "./pairing";
+import { parsePairLink, validPeerName } from "./pairing";
 import type {
   Ask,
   Checkpoint,
@@ -468,6 +468,8 @@ export function createMockBridge(): Bridge {
   const mid = ["Low", "Medium", "High"];
   const state: DesktopState = {
     server: { kind: "starting" },
+    active_server: { kind: "local" },
+    paired_servers: [],
     providers: [
       {
         id: "kestrel",
@@ -824,6 +826,36 @@ export function createMockBridge(): Bridge {
       await delay(150);
       const i = peers.findIndex((p) => p.kind === kind && p.name === name);
       if (i >= 0) peers.splice(i, 1);
+    },
+    async connectPair(text) {
+      await delay(200);
+      const link = parsePairLink(text);
+      if (!link.ok) throw new Error(link.error);
+      const { name, address } = link;
+      const old = state.paired_servers.find((s) => s.name === name);
+      if (old && old.address !== address) throw new Error(`the name ${name} is paired with ${old.address}; make a link with another name`);
+      state.paired_servers = [...state.paired_servers.filter((s) => s.name !== name), { name, address }].sort((a, b) => a.name.localeCompare(b.name));
+      state.active_server = { kind: "paired", name, address };
+      emit();
+      return { name, address };
+    },
+    async selectServer(target) {
+      await delay(100);
+      if (target.kind === "local") {
+        state.active_server = { kind: "local" };
+      } else {
+        const paired = state.paired_servers.find((s) => s.name === target.name);
+        if (!paired) throw new Error(`no paired server is named ${target.name}`);
+        state.active_server = { kind: "paired", ...paired };
+      }
+      emit();
+    },
+    async removePairedServer(name) {
+      await delay(100);
+      if (!state.paired_servers.some((s) => s.name === name)) throw new Error(`no paired server is named ${name}`);
+      state.paired_servers = state.paired_servers.filter((s) => s.name !== name);
+      if (state.active_server.kind === "paired" && state.active_server.name === name) state.active_server = { kind: "local" };
+      emit();
     },
     async saveLargePaste(text) {
       await delay(100);

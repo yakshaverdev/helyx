@@ -5,32 +5,42 @@
 //! returns its send number, whose outcome the snapshot carries.
 //!
 //! `helyx-code [data folder]`: the data folder of the server is the argument,
-//! else `$HELYX_DATA_DIR`, else `~/.helyx/sessions`.
+//! else `$HELYX_DATA_DIR`, else `~/.helyx/sessions`. The app connects to the
+//! local server of that folder, or to a remote server that it paired with
+//! (`~/.helyx/pairings`); `~/.helyx/desktop_server.json` keeps the choice.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod menu;
+mod network;
 mod ops;
 mod state;
 
 use helyx_client_core::operation::Operation;
 use helyx_client_net::send::SendId;
-use helyx_client_net::{Command, Shared};
-use state::{AppSnapshot, Bridge, SavedPaste, StartFollowUp};
+use helyx_client_net::{Command, Server, Shared};
+use network::Network;
+use state::{
+    AppSnapshot, Bridge, Connect, PairedServerView, SavedPaste, ServerTarget, Servers,
+    StartFollowUp,
+};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// The event of a change of the network state, with the revision as payload.
 const STATE_EVENT: &str = "helyx:state";
 
-/// The state that the commands share. Lock `bridge` before `shared`.
+/// The state that the commands share. Lock `switching` before `bridge`, and
+/// `bridge` before the shared state of `network`.
 struct Desktop {
     bridge: Mutex<Bridge>,
-    shared: Arc<Mutex<Shared>>,
-    commands: Sender<Command>,
+    network: Network,
+    /// Held for the whole of a switch of the server, so two switches do not
+    /// cross.
+    switching: Mutex<()>,
 }
 
 impl Desktop {
@@ -39,7 +49,28 @@ impl Desktop {
     }
 
     fn send(&self, command: Command) -> Result<(), String> {
-        (self.commands.send(command)).map_err(|_| "the network thread stopped".to_owned())
+        self.network.send(command)
+    }
+
+    /// Changes the servers with `change`. When it gives a connection, the
+    /// network thread ends and a new one connects there, on a clean state.
+    fn switch<T>(
+        &self,
+        change: impl FnOnce(&mut Servers, &Path) -> Result<(T, Option<Connect>), String>,
+    ) -> Result<T, String> {
+        let _switching = self.switching.lock().unwrap();
+        let (value, connect) = {
+            let mut bridge = self.bridge();
+            let data_dir = bridge.data_dir.clone();
+            change(&mut bridge.servers, &data_dir)?
+        };
+        if let Some(connect) = connect {
+            self.network.switch(connect, || {
+                let mut bridge = self.bridge();
+                bridge.reset_connection(&mut self.network.shared());
+            });
+        }
+        Ok(value)
     }
 
     /// Sends `operation` with a new send number, and gives the number.
@@ -56,7 +87,11 @@ impl Desktop {
     /// start, and reads the result.
     fn read<T>(&self, read: impl FnOnce(&mut Bridge, &Shared) -> T) -> T {
         let mut bridge = self.bridge();
-        let mut shared = self.shared.lock().unwrap();
+        if bridge.servers.waits_for_save() {
+            // A pairing shows in the list once its welcome saved its state.
+            bridge.servers.refresh();
+        }
+        let mut shared = self.network.shared();
         let follow_ups = bridge.absorb(&mut shared);
         let value = read(&mut bridge, &shared);
         drop(shared);
@@ -103,7 +138,7 @@ fn start_session(
     let mut bridge = desktop.bridge();
     let send = bridge.send_id();
     if permission.is_some() || interaction.is_some() || prompt.is_some() {
-        let before = desktop.shared.lock().unwrap().followed.clone();
+        let before = desktop.network.shared().followed.clone();
         bridge.wait_for_start(StartFollowUp {
             send,
             before,
@@ -259,6 +294,46 @@ fn pair_revoke(desktop: State<'_, Desktop>, kind: String, name: String) -> Resul
     desktop.perform(ops::pair_revoke(&kind, &name)?)
 }
 
+/// Pairs with the server of a `helyx-pair:1:` link, or of a
+/// `helyx://pair?link=` URL, and connects to it. The state of the pairing is
+/// saved at its welcome; a link that the server refuses shows in the line of
+/// the connection.
+#[tauri::command]
+fn connect_pair(desktop: State<'_, Desktop>, link: String) -> Result<PairedServerView, String> {
+    let link = state::parse_pair_link(&link)?;
+    desktop.switch(|servers, _| {
+        let store = servers.store();
+        let server = Server::pair(&link, &store)?;
+        let view = servers.begin_pairing(&link)?;
+        Ok((view, Some(Connect::Pairing { store, server })))
+    })
+}
+
+/// Connects to the local server (`local`) or to a paired one (`paired`, with
+/// its name), and keeps the choice.
+#[tauri::command]
+fn select_server(
+    desktop: State<'_, Desktop>,
+    kind: String,
+    name: Option<String>,
+) -> Result<(), String> {
+    let target = ServerTarget::parse(&kind, name)?;
+    desktop.switch(|servers, data_dir| {
+        let changed = servers.select(target)?;
+        Ok(((), changed.then(|| servers.connect(data_dir))))
+    })
+}
+
+/// Deletes a saved pairing. When its server was active, the app connects to
+/// the local server.
+#[tauri::command]
+fn remove_paired_server(desktop: State<'_, Desktop>, name: String) -> Result<(), String> {
+    desktop.switch(|servers, data_dir| {
+        let active = servers.remove(&name)?;
+        Ok(((), active.then(|| servers.connect(data_dir))))
+    })
+}
+
 #[tauri::command]
 fn save_large_paste(text: String) -> Result<SavedPaste, String> {
     let dir = state::paste_dir(std::env::var_os("HOME"));
@@ -314,29 +389,6 @@ fn unix_millis() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Runs the network layer on the server of `data_dir`, until the app ends.
-fn run_network(
-    data_dir: PathBuf,
-    shared: Arc<Mutex<Shared>>,
-    commands: Receiver<Command>,
-    notify: impl Fn() + Send + 'static,
-) {
-    std::thread::spawn(move || {
-        // The server file is read again before each connection, so a server
-        // that restarted at another port and with another token is found.
-        let source = move || state::read_local_server(&data_dir);
-        let line = helyx_client_net::run_with(
-            &source,
-            None,
-            &shared,
-            &commands,
-            &notify,
-            helyx_client_net::socket::WAITS,
-        );
-        eprintln!("helyx-code: the network thread ended: {line}");
-    });
-}
-
 /// Drains each change of the network state into the bridge and tells the
 /// webview, until the network thread ends.
 fn run_pump(app: AppHandle, changes: Receiver<()>) {
@@ -381,18 +433,16 @@ fn main() {
         std::process::exit(2);
     };
     let initial_cwd = state::resolve_initial_cwd();
+    let servers = Servers::open(state::client_dir(std::env::var_os("HOME"), &data_dir));
 
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
     // One slot: a change that finds it full is in the next read anyway.
     let (changed, changes) = sync_channel::<()>(1);
-    // The saved sessions of the sidebar, asked once; the thread keeps them.
-    let _ = commands.send(Command::Saved { after: None });
+    let network = Network::start(servers.connect(&data_dir), changed);
 
     let desktop = Desktop {
-        bridge: Mutex::new(Bridge::new(data_dir.clone(), initial_cwd)),
-        shared: shared.clone(),
-        commands,
+        bridge: Mutex::new(Bridge::new(data_dir, initial_cwd, servers)),
+        network,
+        switching: Mutex::new(()),
     };
 
     tauri::Builder::default()
@@ -402,9 +452,6 @@ fn main() {
         .on_menu_event(|app, event| menu::emit(app, event.id().as_ref()))
         .setup(move |app| {
             run_pump(app.handle().clone(), changes);
-            run_network(data_dir, shared, receive, move || {
-                let _ = changed.try_send(());
-            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -428,6 +475,9 @@ fn main() {
             pair_create,
             pair_list,
             pair_revoke,
+            connect_pair,
+            select_server,
+            remove_paired_server,
             save_large_paste,
             open_in_finder,
         ])

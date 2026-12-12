@@ -24,6 +24,7 @@ import { ContextStrip } from "./ContextStrip";
 import { InspectorCard, InspectorPane, InspectorProbes, type InspectorRow } from "./Inspector";
 import { Palette } from "./Palette";
 import { Devices } from "./Devices";
+import { RemoteServers } from "./RemoteServers";
 import {
   INSPECTOR_ROWS,
   applyStrip,
@@ -725,7 +726,11 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
             page={settings}
             setPage={setSettings}
             api={{ state, pref, setPref, run }}
-            extras={{ devices: <Devices bridge={bridge} copy={(text, done) => void copyText(text).then(() => toast(done), fail)} /> }}
+            extras={{
+              connection: <RemoteServers state={state} bridge={bridge} />,
+              // A new key for each server, so the panel asks the active server for its peers.
+              devices: <Devices key={serverKey(state)} bridge={bridge} copy={(text, done) => void copyText(text).then(() => toast(done), fail)} />,
+            }}
             onClose={() => setSettings(null)}
           />
         ) : (
@@ -777,4 +782,9 @@ function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProp
       />
     </div>
   );
+}
+
+/** The active server, as a key: `local`, or `paired:` and its name. */
+function serverKey(state: DesktopState): string {
+  return state.active_server.kind === "local" ? "local" : `paired:${state.active_server.name}`;
 }

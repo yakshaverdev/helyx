@@ -182,8 +182,23 @@ export interface Workspaces {
   initial: string | null;
 }
 
+/** A server that the app can connect to: the local one, or a paired one by name. */
+export type ServerTarget = { kind: "local" } | { kind: "paired"; name: string };
+
+/** A remote server that this computer is paired with. */
+export interface PairedServer {
+  name: string;
+  /** `host:port`. */
+  address: string;
+}
+
+/** The server that the app connects to now. */
+export type ActiveServer = { kind: "local" } | ({ kind: "paired" } & PairedServer);
+
 export interface DesktopState {
   server: ServerStatus;
+  active_server: ActiveServer;
+  paired_servers: PairedServer[];
   providers: Provider[];
   projects: Project[];
   threads: Thread[];

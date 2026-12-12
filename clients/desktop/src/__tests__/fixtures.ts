@@ -19,6 +19,8 @@ export function thread(partial: Partial<Omit<Thread, "inbox">> & { session: stri
 export function state(partial: Partial<DesktopState> = {}, facts: Record<string, Partial<WorkspaceFacts>> = {}): DesktopState {
   return {
     server: { kind: "connected", remote: null },
+    active_server: { kind: "local" },
+    paired_servers: [],
     providers: [],
     projects: [],
     threads: [],

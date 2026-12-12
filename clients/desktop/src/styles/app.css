@@ -443,6 +443,8 @@ button.sbtn:hover { background: var(--hover); color: var(--ink); }
 .pairing-facts .ss { color: var(--ink-2); font-size: 12.5px; }
 .qr { border-radius: 10px; display: block; flex: none; }
 .devices-create { display: flex; align-items: center; gap: 8px; }
+.servers-actions, .servers-pair { display: flex; align-items: center; gap: 8px; }
+.sinput.wide { width: 240px; }
 .devices-note { margin: 4px 0 8px; color: var(--ink-2); font-size: 12.5px; }
 .devices-head { margin: 20px 0 2px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
 

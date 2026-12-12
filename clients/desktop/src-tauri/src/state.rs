@@ -9,12 +9,13 @@ use helyx_client_core::frame::{
     SearchHit, Worktree,
 };
 use helyx_client_core::json::Json;
+use helyx_client_core::link::{Link, name_ok};
 use helyx_client_core::message::{Block, Message, Role};
 use helyx_client_core::operation::{InteractionMode, Operation, PermissionMode};
 use helyx_client_core::records::{InboxState, ParentKind, Record, Status};
 use helyx_client_net::send::{SendId, SendOutcome};
-use helyx_client_net::{Command, RequestLine, RequestState, Server, Shared};
-use serde::Serialize;
+use helyx_client_net::{Command, FileStore, RequestLine, RequestState, Server, Shared, Store};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, OpenOptions};
@@ -64,6 +65,10 @@ pub struct AppSnapshot {
     pub replies: Vec<ReplyEntry>,
     /// The followed session, as the client folds it.
     pub session: Option<SessionView>,
+    /// The server that the app connects to: the local one, or a paired one.
+    pub active_server: ActiveServerView,
+    /// The remote servers that this computer is paired with, by name.
+    pub paired_servers: Vec<PairedServerView>,
 }
 
 /// A provider plugin and its models.
@@ -730,13 +735,16 @@ pub struct Bridge {
     outcomes: BTreeMap<SendId, OutcomeView>,
     replies: VecDeque<ReplyEntry>,
     start: Option<StartFollowUp>,
+    /// The local server, the paired servers, and which one is active.
+    pub servers: Servers,
 }
 
 impl Bridge {
-    pub fn new(data_dir: PathBuf, initial_cwd: Option<PathBuf>) -> Bridge {
+    pub fn new(data_dir: PathBuf, initial_cwd: Option<PathBuf>, servers: Servers) -> Bridge {
         Bridge {
             data_dir,
             initial_cwd,
+            servers,
             revision: 0,
             next_send: 1,
             next_seq: 1,
@@ -744,6 +752,14 @@ impl Bridge {
             replies: VecDeque::new(),
             start: None,
         }
+    }
+
+    /// The connection ended for a switch of the server: the outcomes and
+    /// replies that it left are kept, and the start that waits is dropped.
+    pub fn reset_connection(&mut self, shared: &mut Shared) {
+        drop(self.absorb(shared));
+        self.start = None;
+        *shared = Shared::new();
     }
 
     /// A new send number.
@@ -838,6 +854,8 @@ impl Bridge {
             outcomes: self.outcomes.values().cloned().collect(),
             replies: self.replies.iter().cloned().collect(),
             session,
+            active_server: self.servers.active(),
+            paired_servers: self.servers.paired().to_vec(),
         }
     }
 }
@@ -987,6 +1005,354 @@ fn writable_by_others(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn writable_by_others(_meta: &std::fs::Metadata) -> bool {
     true
+}
+
+// ---------------------------------------------------------------------------
+// The servers: the local one and the paired remote ones
+// ---------------------------------------------------------------------------
+
+/// The folder of the saved pairings, under the client folder.
+const PAIRINGS: &str = "pairings";
+/// The file of the server that the app connects to, under the client folder.
+const TARGET_FILE: &str = "desktop_server.json";
+/// The bytes of the target file.
+const MAX_TARGET_BYTES: u64 = 1_024;
+/// The URL of an app that carries a pairing link in its query, as
+/// `clients/rust/ffi` reads it.
+const PAIR_URL: &str = "helyx://pair?";
+
+/// The server that the app connects to. The file of `Servers` saves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ServerTarget {
+    /// The server of the data folder, on this computer.
+    Local,
+    /// A remote server, by the name of its saved pairing.
+    Paired { name: String },
+}
+
+impl ServerTarget {
+    /// The target that the webview names: `local`, or `paired` and a name.
+    pub fn parse(kind: &str, name: Option<String>) -> Result<ServerTarget, String> {
+        match (kind, name) {
+            ("local", _) => Ok(ServerTarget::Local),
+            ("paired", Some(name)) if name_ok(&name) => Ok(ServerTarget::Paired { name }),
+            ("paired", _) => Err("a paired server needs a name of a-z, 0-9, and _".to_owned()),
+            (other, _) => Err(format!("unknown server kind {other:?}")),
+        }
+    }
+}
+
+/// A remote server that this computer is paired with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairedServerView {
+    pub name: String,
+    /// `host:port`, with an IPv6 host in brackets.
+    pub address: String,
+}
+
+/// The server that the app connects to, for the webview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ActiveServerView {
+    Local,
+    Paired { name: String, address: String },
+}
+
+/// What a network thread connects to.
+#[derive(Debug, Clone)]
+pub enum Connect {
+    /// The server of the data folder, whose file is read before each
+    /// connection.
+    Local(PathBuf),
+    /// The paired server of a saved state, read before each connection.
+    Paired { store: FileStore, name: String },
+    /// A new pairing: its first connection carries the token of the link, and
+    /// its state goes to `store` at the welcome.
+    Pairing { store: FileStore, server: Server },
+}
+
+/// The server that the app connects to, and the paired servers that it can
+/// switch to. The files live in the client folder: `desktop_server.json`,
+/// and `pairings/<name>.json` (mode 0600 in a folder of mode 0700).
+#[derive(Debug)]
+pub struct Servers {
+    dir: PathBuf,
+    target: ServerTarget,
+    /// The pairing whose state is not saved yet: its name and address.
+    pairing: Option<PairedServerView>,
+    paired: Vec<PairedServerView>,
+}
+
+impl Servers {
+    /// The servers of the client folder `dir`, with the local one active and
+    /// no file read.
+    pub fn new(dir: PathBuf) -> Servers {
+        Servers {
+            dir,
+            target: ServerTarget::Local,
+            pairing: None,
+            paired: vec![],
+        }
+    }
+
+    /// The servers of the client folder `dir`, as its files save them. A
+    /// target file that is missing or not valid is the local server.
+    pub fn open(dir: PathBuf) -> Servers {
+        let mut servers = Servers::new(dir);
+        servers.target = read_target(&servers.dir);
+        servers.refresh();
+        servers
+    }
+
+    /// The store of the paired states.
+    pub fn store(&self) -> FileStore {
+        FileStore::new(self.dir.join(PAIRINGS))
+    }
+
+    pub fn target(&self) -> &ServerTarget {
+        &self.target
+    }
+
+    pub fn paired(&self) -> &[PairedServerView] {
+        &self.paired
+    }
+
+    /// Whether a pairing waits for its state to be saved.
+    pub fn waits_for_save(&self) -> bool {
+        self.pairing.is_some()
+    }
+
+    /// Reads the paired servers again. A pairing whose state is saved now is
+    /// one of them.
+    pub fn refresh(&mut self) {
+        self.paired = list_paired(&self.store(), &self.dir.join(PAIRINGS));
+        if (self.pairing.as_ref()).is_some_and(|p| self.paired.iter().any(|s| s.name == p.name)) {
+            self.pairing = None;
+        }
+    }
+
+    /// The active server, with the address of its pairing.
+    pub fn active(&self) -> ActiveServerView {
+        match &self.target {
+            ServerTarget::Local => ActiveServerView::Local,
+            ServerTarget::Paired { name } => {
+                let address = (self.paired.iter().chain(&self.pairing))
+                    .find(|server| &server.name == name)
+                    .map(|server| server.address.clone())
+                    .unwrap_or_default();
+                ActiveServerView::Paired {
+                    name: name.clone(),
+                    address,
+                }
+            }
+        }
+    }
+
+    /// What a network thread of the active server connects to; `data_dir` is
+    /// the folder of the local server.
+    pub fn connect(&self, data_dir: &Path) -> Connect {
+        match &self.target {
+            ServerTarget::Local => Connect::Local(data_dir.to_path_buf()),
+            ServerTarget::Paired { name } => Connect::Paired {
+                store: self.store(),
+                name: name.clone(),
+            },
+        }
+    }
+
+    /// Makes `target` the active server and saves it. A paired server must
+    /// have a saved state. Gives whether the target changed.
+    pub fn select(&mut self, target: ServerTarget) -> Result<bool, String> {
+        if let ServerTarget::Paired { name } = &target {
+            self.refresh();
+            if !self.paired.iter().any(|server| &server.name == name) {
+                return Err(format!("no paired server is named {name}"));
+            }
+        }
+        if target == self.target && self.pairing.is_none() {
+            return Ok(false);
+        }
+        write_target(&self.dir, &target)?;
+        self.target = target;
+        self.pairing = None;
+        Ok(true)
+    }
+
+    /// Makes the server of `link` the active one, before its pairing ends.
+    pub fn begin_pairing(&mut self, link: &Link) -> Result<PairedServerView, String> {
+        let view = PairedServerView {
+            name: link.name.clone(),
+            address: address(&link.host, link.port),
+        };
+        let target = ServerTarget::Paired {
+            name: link.name.clone(),
+        };
+        write_target(&self.dir, &target)?;
+        self.target = target;
+        self.pairing = Some(view.clone());
+        Ok(view)
+    }
+
+    /// Deletes the saved pairing `name`. When it was active, the local server
+    /// is active again. Gives whether it was active.
+    pub fn remove(&mut self, name: &str) -> Result<bool, String> {
+        if !name_ok(name) {
+            return Err(format!("no paired server is named {name}"));
+        }
+        let pending = (self.pairing.as_ref()).is_some_and(|p| p.name == name);
+        let path = self.store().path(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && pending => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("no paired server is named {name}"));
+            }
+            Err(e) => return Err(format!("could not remove {}: {e}", path.display())),
+        }
+        if pending {
+            self.pairing = None;
+        }
+        self.refresh();
+        let active = self.target
+            == ServerTarget::Paired {
+                name: name.to_owned(),
+            };
+        if active {
+            self.target = ServerTarget::Local;
+            write_target(&self.dir, &self.target)?;
+        }
+        Ok(active)
+    }
+}
+
+/// The client folder of the desktop app: `~/.helyx`, else the data folder.
+pub fn client_dir(home: Option<OsString>, data_dir: &Path) -> PathBuf {
+    home.filter(|home| !home.is_empty()).map_or_else(
+        || data_dir.to_path_buf(),
+        |home| PathBuf::from(home).join(".helyx"),
+    )
+}
+
+/// The paired server of the state `name` of `store`.
+pub fn paired_server(store: &dyn Store, name: &str) -> Result<Server, String> {
+    match store.load(name)? {
+        Some(state) => Ok(Server::paired(state)),
+        None => Err(format!(
+            "the pairing {name} is not saved; pair this computer again"
+        )),
+    }
+}
+
+/// The link of `text`: the text of the link itself, or the `link` field of a
+/// `helyx://pair?link=` URL, percent-decoded. The same rule as `parse_link`
+/// of `clients/rust/ffi`.
+pub fn parse_pair_link(text: &str) -> Result<Link, String> {
+    let text = text.trim();
+    let decoded;
+    let text = match text.strip_prefix(PAIR_URL) {
+        Some(query) => {
+            let value = (query.split('&'))
+                .find_map(|pair| pair.strip_prefix("link="))
+                .ok_or("the URL has no link")?;
+            decoded = percent_decode(value).ok_or("the link is not valid")?;
+            decoded.as_str()
+        }
+        None => text,
+    };
+    Link::parse(text).map_err(|fault| fault.text().to_owned())
+}
+
+/// `text` with each `%XX` as its byte, or none when an escape or the UTF-8 is
+/// not valid.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        match byte {
+            b'%' => {
+                let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
+                bytes.push(u8::from_str_radix(hex, 16).ok()?);
+                rest = &tail[2..];
+            }
+            _ => {
+                bytes.push(byte);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// `host:port`, with an IPv6 host in brackets.
+fn address(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// The valid saved states of `folder`, by name. A file that does not load is
+/// left out.
+fn list_paired(store: &FileStore, folder: &Path) -> Vec<PairedServerView> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return vec![];
+    };
+    let mut paired: Vec<PairedServerView> = entries
+        .filter_map(|entry| {
+            let file = entry.ok()?.file_name();
+            let name = file.to_str()?.strip_suffix(".json")?;
+            let state = store.load(name).ok()??;
+            Some(PairedServerView {
+                name: state.name.clone(),
+                address: address(&state.host, state.port),
+            })
+        })
+        .collect();
+    paired.sort_by(|a, b| a.name.cmp(&b.name));
+    paired
+}
+
+/// The target of the file of `dir`, or the local server.
+fn read_target(dir: &Path) -> ServerTarget {
+    let path = dir.join(TARGET_FILE);
+    let Ok(file) = std::fs::File::open(path) else {
+        return ServerTarget::Local;
+    };
+    let mut text = String::new();
+    if file
+        .take(MAX_TARGET_BYTES)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        return ServerTarget::Local;
+    }
+    match serde_json::from_str(&text) {
+        Ok(ServerTarget::Paired { name }) if name_ok(&name) => ServerTarget::Paired { name },
+        _ => ServerTarget::Local,
+    }
+}
+
+/// Saves `target` in the file of `dir`, mode 0600, by a rename.
+fn write_target(dir: &Path, target: &ServerTarget) -> Result<(), String> {
+    let path = dir.join(TARGET_FILE);
+    let fail = |e: std::io::Error| format!("could not save {}: {e}", path.display());
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let temp = dir.join(format!(".{TARGET_FILE}.{}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let bytes = serde_json::to_vec(target).expect("a target serializes");
+    let written = options
+        .open(&temp)
+        .and_then(|mut file| file.write_all(&bytes))
+        .and_then(|()| std::fs::rename(&temp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.map_err(fail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,7 +1658,7 @@ mod tests {
 
     #[test]
     fn a_start_sends_its_modes_and_prompt_once_its_session_comes() {
-        let mut bridge = Bridge::new("/d".into(), None);
+        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
         let send = bridge.send_id();
         bridge.wait_for_start(start(send, Some("old")));
         let mut shared = Shared::new();
@@ -1325,7 +1691,7 @@ mod tests {
 
     #[test]
     fn a_failed_start_sends_nothing() {
-        let mut bridge = Bridge::new("/d".into(), None);
+        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
         let send = bridge.send_id();
         bridge.wait_for_start(start(send, None));
         let mut shared = Shared::new();
@@ -1339,7 +1705,7 @@ mod tests {
 
     #[test]
     fn a_start_with_nothing_to_follow_up_sends_nothing() {
-        let mut bridge = Bridge::new("/d".into(), None);
+        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
         let send = bridge.send_id();
         bridge.wait_for_start(StartFollowUp {
             send,
@@ -1356,7 +1722,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_keeps_drained_outcomes_and_numbers_replies() {
-        let mut bridge = Bridge::new("/d".into(), Some("/p".into()));
+        let mut bridge = Bridge::new("/d".into(), Some("/p".into()), Servers::new("/c".into()));
         let mut shared = Shared::new();
         shared.outcomes.push((1, SendOutcome::Ok));
         shared.outcomes.push((2, SendOutcome::Failed("no".into())));
@@ -1399,7 +1765,7 @@ mod tests {
 
     #[test]
     fn the_bridge_keeps_bounded_outcomes_and_replies() {
-        let mut bridge = Bridge::new("/d".into(), None);
+        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
         let mut shared = Shared::new();
         for send in 0..(MAX_OUTCOMES as u64 + 10) {
             shared.outcomes.push((send, SendOutcome::Ok));
@@ -1466,6 +1832,188 @@ mod tests {
         assert_eq!(
             entry(Reply::PairRevoked),
             serde_json::json!({"seq": 2, "kind": "pair_revoked"})
+        );
+    }
+
+    const LINK: &str = "helyx-pair:1:eyJhIjoiMTAwLjY0LjAuMjo0NDQzIiwidCI6InRvayIsInAiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4IiwiayI6ImNsaWVudCIsIm4iOiJtYWNib29rIn0";
+    const PIN: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    fn save_pairing(servers: &Servers, name: &str, host: &str) {
+        let state = helyx_client_net::State {
+            host: host.into(),
+            port: 4443,
+            pin: PIN.into(),
+            name: name.into(),
+            key: helyx_client_core::key::Key::generate(),
+        };
+        servers.store().save(&state, true).unwrap();
+    }
+
+    #[test]
+    fn a_pair_link_comes_raw_or_in_a_url() {
+        let raw = parse_pair_link(&format!("  {LINK}\n")).unwrap();
+        assert_eq!(
+            (raw.host.as_str(), raw.port, raw.name.as_str()),
+            ("100.64.0.2", 4443, "macbook")
+        );
+        let encoded = LINK.replace(':', "%3A");
+        let url = parse_pair_link(&format!("helyx://pair?v=1&link={encoded}")).unwrap();
+        assert_eq!(url, raw);
+        assert_eq!(
+            parse_pair_link("helyx://pair?x=1").unwrap_err(),
+            "the URL has no link"
+        );
+        assert_eq!(
+            parse_pair_link("helyx://pair?link=%zz").unwrap_err(),
+            "the link is not valid"
+        );
+        assert_eq!(
+            parse_pair_link("helyx-pair:2:abc").unwrap_err(),
+            "the link does not start with helyx-pair:1:"
+        );
+    }
+
+    #[test]
+    fn a_server_target_comes_from_the_webview() {
+        assert_eq!(ServerTarget::parse("local", None), Ok(ServerTarget::Local));
+        assert_eq!(
+            ServerTarget::parse("paired", Some("vps".into())),
+            Ok(ServerTarget::Paired { name: "vps".into() })
+        );
+        assert!(ServerTarget::parse("paired", None).is_err());
+        assert!(ServerTarget::parse("paired", Some("../x".into())).is_err());
+        assert!(ServerTarget::parse("cloud", None).is_err());
+    }
+
+    #[test]
+    fn the_client_dir_is_under_home_else_the_data_dir() {
+        assert_eq!(
+            client_dir(Some("/h".into()), Path::new("/d")),
+            PathBuf::from("/h/.helyx")
+        );
+        assert_eq!(client_dir(None, Path::new("/d")), PathBuf::from("/d"));
+    }
+
+    #[test]
+    fn servers_switch_between_local_and_a_saved_pairing() {
+        let dir = tmp("servers");
+        let mut servers = Servers::open(dir.clone());
+        assert_eq!(servers.target(), &ServerTarget::Local);
+        assert!(servers.paired().is_empty());
+        let vps = ServerTarget::Paired { name: "vps".into() };
+        assert_eq!(
+            servers.select(vps.clone()).unwrap_err(),
+            "no paired server is named vps"
+        );
+
+        save_pairing(&servers, "vps", "fd7a::1");
+        save_pairing(&servers, "box", "box.tail.net");
+        assert_eq!(servers.select(vps.clone()), Ok(true));
+        assert_eq!(servers.select(vps.clone()), Ok(false));
+        assert_eq!(
+            servers.active(),
+            ActiveServerView::Paired {
+                name: "vps".into(),
+                address: "[fd7a::1]:4443".into()
+            }
+        );
+        let names: Vec<&str> = servers.paired().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["box", "vps"]);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir.join("pairings")), 0o700);
+            assert_eq!(mode(&dir.join("pairings/vps.json")), 0o600);
+            assert_eq!(mode(&dir.join(TARGET_FILE)), 0o600);
+        }
+        assert!(
+            matches!(servers.connect(Path::new("/d")), Connect::Paired { name, .. } if name == "vps")
+        );
+
+        let reopened = Servers::open(dir.clone());
+        assert_eq!(reopened.target(), &vps);
+        assert_eq!(reopened.paired().len(), 2);
+
+        assert_eq!(servers.remove("box"), Ok(false));
+        assert_eq!(servers.target(), &vps);
+        assert_eq!(servers.remove("vps"), Ok(true));
+        assert_eq!(servers.target(), &ServerTarget::Local);
+        assert!(servers.paired().is_empty());
+        assert!(servers.remove("vps").is_err());
+        assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
+        assert!(
+            matches!(servers.connect(Path::new("/d")), Connect::Local(path) if path == Path::new("/d"))
+        );
+    }
+
+    #[test]
+    fn a_pairing_is_active_before_its_state_is_saved() {
+        let dir = tmp("pairing");
+        let mut servers = Servers::open(dir.clone());
+        let link = parse_pair_link(LINK).unwrap();
+        let view = servers.begin_pairing(&link).unwrap();
+        assert_eq!(
+            view,
+            PairedServerView {
+                name: "macbook".into(),
+                address: "100.64.0.2:4443".into()
+            }
+        );
+        assert!(servers.waits_for_save());
+        assert_eq!(
+            servers.active(),
+            ActiveServerView::Paired {
+                name: "macbook".into(),
+                address: "100.64.0.2:4443".into()
+            }
+        );
+        assert!(servers.paired().is_empty());
+        save_pairing(&servers, "macbook", "100.64.0.2");
+        servers.refresh();
+        assert!(!servers.waits_for_save());
+        assert_eq!(servers.paired().len(), 1);
+        // A pairing that never saved its state can be removed.
+        let mut other = Servers::open(tmp("pairing-removed"));
+        other.begin_pairing(&link).unwrap();
+        assert_eq!(other.remove("macbook"), Ok(true));
+        assert_eq!(other.target(), &ServerTarget::Local);
+    }
+
+    #[test]
+    fn a_bad_target_file_is_the_local_server() {
+        let dir = tmp("bad-target");
+        for text in [
+            "not json",
+            r#"{"kind":"paired"}"#,
+            r#"{"kind":"paired","name":"../x"}"#,
+            r#"{"kind":"cloud"}"#,
+        ] {
+            std::fs::write(dir.join(TARGET_FILE), text).unwrap();
+            assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
+        }
+    }
+
+    #[test]
+    fn a_missing_pairing_is_the_line_of_the_connection() {
+        let servers = Servers::new(tmp("missing"));
+        assert_eq!(
+            paired_server(&servers.store(), "vps").unwrap_err(),
+            "the pairing vps is not saved; pair this computer again"
+        );
+    }
+
+    #[test]
+    fn the_snapshot_names_the_active_server() {
+        let bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
+        let json = serde_json::to_value(bridge.snapshot(&Shared::new())).unwrap();
+        assert_eq!(json["activeServer"], serde_json::json!({"kind": "local"}));
+        assert_eq!(json["pairedServers"], serde_json::json!([]));
+        let view = ActiveServerView::Paired {
+            name: "vps".into(),
+            address: "h:1".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::json!({"kind": "paired", "name": "vps", "address": "h:1"})
         );
     }
 }

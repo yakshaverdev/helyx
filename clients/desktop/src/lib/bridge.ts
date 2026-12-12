@@ -22,7 +22,9 @@ import type {
   Message,
   ModelInfo,
   OrganizeAction,
+  ActiveServer,
   PairedPeer,
+  PairedServer,
   PairLink,
   Project,
   Provider,
@@ -31,6 +33,7 @@ import type {
   SearchHit,
   SendResult,
   ServerStatus,
+  ServerTarget,
   SessionView,
   StartRequest,
   Thread,
@@ -72,6 +75,12 @@ export interface Bridge {
   pairList(): Promise<PairedPeer[]>;
   /** Ends the pairing of a peer and closes its connection. */
   pairRevoke(kind: PairedPeer["kind"], name: string): Promise<void>;
+  /** Pairs with the server of a `helyx-pair:1:` link or a `helyx://pair?link=` URL, and connects to it. */
+  connectPair(link: string): Promise<PairedServer>;
+  /** Connects to the local server or to a paired one, and keeps the choice. */
+  selectServer(target: ServerTarget): Promise<void>;
+  /** Forgets a paired server. When it was active, the app connects to the local server. */
+  removePairedServer(name: string): Promise<void>;
   /** Writes a large paste to a file and gives back its path. */
   saveLargePaste(text: string): Promise<string>;
   openInFinder(path: string): Promise<void>;
@@ -128,6 +137,9 @@ export interface RawAppSnapshot {
     queue: { steers: number; followUps: number };
     usage: { contextTokens: number | null; contextWindow: number | null };
   } | null;
+  /** Absent from a bridge that knows only the local server. */
+  activeServer?: ActiveServer;
+  pairedServers?: PairedServer[];
 }
 
 /** `modelInfo`, `name`, `billing`, and `limit` are optional: a server that does not send them still maps. */
@@ -226,7 +238,7 @@ export function mapMenuId(raw: string): MenuId | null {
   return MENU_MAP[raw] ?? null;
 }
 
-function mapConnection(line: string, dataDir: string): ServerStatus {
+function mapConnection(line: string, dataDir: string, remote: boolean): ServerStatus {
   const lower = line.toLowerCase();
   if (lower === "connected" || lower.startsWith("connected ")) {
     return { kind: "connected", remote: null };
@@ -237,7 +249,7 @@ function mapConnection(line: string, dataDir: string): ServerStatus {
   if (lower.includes("reconnect") || lower.includes("waiting")) {
     return { kind: "reconnecting" };
   }
-  return { kind: "error", reason: line, log_path: `${dataDir}/server.log` };
+  return { kind: "error", reason: line, log_path: remote ? null : `${dataDir}/server.log` };
 }
 
 function mapMessage(m: RawMessage): Message {
@@ -449,8 +461,11 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     };
   }
 
+  const active = raw.activeServer ?? { kind: "local" };
   return {
-    server: mapConnection(raw.connection, raw.dataDir),
+    server: mapConnection(raw.connection, raw.dataDir, active.kind === "paired"),
+    active_server: active,
+    paired_servers: raw.pairedServers ?? [],
     providers: raw.providers.map(mapProvider),
     projects,
     threads,
@@ -738,6 +753,10 @@ export function createTauriBridge(): Bridge {
       const send = await invoke<number>("pair_revoke", { kind, name });
       await waitReply(send, "pair_revoked", seq);
     },
+    connectPair: (link) => invoke<PairedServer>("connect_pair", { link }),
+    selectServer: (target) =>
+      invoke("select_server", { kind: target.kind, name: target.kind === "paired" ? target.name : null }),
+    removePairedServer: (name) => invoke("remove_paired_server", { name }),
     saveLargePaste: async (text) => {
       const saved = await invoke<{ path: string; bytes: number; reference: string }>(
         "save_large_paste",

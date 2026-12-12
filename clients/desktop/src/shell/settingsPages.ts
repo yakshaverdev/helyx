@@ -61,6 +61,7 @@ interface Input {
 export function shellSettings({ state, catalog, commands, preview, copy, reveal }: Input): ShellGroup[] {
   const efforts = [...new Set(catalog.flatMap((m) => m.efforts))];
   const server = state?.server;
+  const active = state?.active_server;
 
   const providerRows = visibleProviders(state?.providers ?? []).map((p): ShellRow => {
     const ready = p.available && p.models.length > 0;
@@ -87,7 +88,12 @@ export function shellSettings({ state, catalog, commands, preview, copy, reveal 
         }
       : {
           title: "Server",
-          sentence: preview ? "Browser Preview Mode. An in-memory server with demo data owns the sessions." : "The Helyx server on this machine owns your sessions.",
+          sentence:
+            active?.kind === "paired"
+              ? `The Helyx server ${active.name}${active.address ? ` at ${active.address}` : ""} owns your sessions.`
+              : preview
+                ? "Browser Preview Mode. An in-memory server with demo data owns the sessions."
+                : "The Helyx server on this machine owns your sessions.",
           control: { kind: "value", text: server?.kind === "connected" ? "Connected" : server?.kind === "reconnecting" ? "Reconnecting" : "Starting" },
         };
 
@@ -149,11 +155,12 @@ export function shellSettings({ state, catalog, commands, preview, copy, reveal 
     {
       name: "Server",
       pages: [
-        { id: "connection", name: "Connection", lede: "The Helyx server that owns your sessions.", rows: [connection] },
+        // The servers panel of the shell draws the local and paired servers under this page.
+        { id: "connection", name: "Connection", lede: "The Helyx server that owns your sessions: this computer, or a paired remote server.", rows: [connection] },
         {
           id: "devices",
           name: "Devices",
-          lede: "The phones and computers paired with this server.",
+          lede: "The phones and computers paired with the active server.",
           // The Devices panel of the shell draws the pairing code and the peers under this page.
           rows: [],
         },
