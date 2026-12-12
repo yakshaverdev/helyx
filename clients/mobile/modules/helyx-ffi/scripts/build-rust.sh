@@ -49,11 +49,13 @@ build_ios() {
   done
   # One XCFramework slice per platform: the Simulator slice holds arm64 and x86_64,
   # because a generic Simulator build compiles both architectures.
+  # CocoaPods needs the same library file name in every slice.
   echo "==> lipo simulator"
+  mkdir -p "$tmp/sim"
   lipo -create \
     "$rust/target/aarch64-apple-ios-sim/$profile/libhelyx_client_ffi.a" \
     "$rust/target/x86_64-apple-ios/$profile/libhelyx_client_ffi.a" \
-    -output "$tmp/libhelyx_client_ffi_sim.a"
+    -output "$tmp/sim/libhelyx_client_ffi.a"
   echo "==> uniffi-bindgen swift"
   bindgen swift "$tmp"
   cp "$tmp/helyx_client_ffi.swift" "$gen/"
@@ -64,7 +66,7 @@ build_ios() {
   echo "==> xcframework"
   xcodebuild -create-xcframework \
     -library "$rust/target/aarch64-apple-ios/$profile/libhelyx_client_ffi.a" -headers "$tmp/headers" \
-    -library "$tmp/libhelyx_client_ffi_sim.a" -headers "$tmp/headers" \
+    -library "$tmp/sim/libhelyx_client_ffi.a" -headers "$tmp/headers" \
     -output "$gen/HelyxClientFfi.xcframework"
   rm -rf "$tmp"
 }
