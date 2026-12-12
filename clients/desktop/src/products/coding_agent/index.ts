@@ -71,8 +71,11 @@ export const codingAgent: Product = {
       label: "Base branch",
       icon: "branch",
       mono: true,
-      options: (ctx) => baseBranches(ctx.state, ctx.values.project, ctx.pref<string>("code.base")).map((b) => ({ value: b, label: b })),
-      initial: (ctx) => ctx.pref<string>("code.base") || null,
+      options: (ctx) => [
+        { value: "", label: "Current branch" },
+        ...baseBranches(ctx.state, ctx.values.project, ctx.pref<string>("code.base")).map((b) => ({ value: b, label: b })),
+      ],
+      initial: (ctx) => ctx.pref<string>("code.base") || "",
     },
     {
       key: "tree",
@@ -170,7 +173,7 @@ export const codingAgent: Product = {
       lede: "How a thread gets its folder.",
       rows: [
         { title: "Worktree policy", sentence: "Where a new thread works on this server.", control: { kind: "select", key: "code.worktree", default: "worktree", options: TREE_OPTIONS.map(({ value, label }) => ({ value, label })) } },
-        { title: "Base branch", sentence: "A new worktree starts from this branch.", control: { kind: "text", key: "code.base", default: "main" } },
+        { title: "Base branch", sentence: "Leave blank to start from the repository's current branch.", control: { kind: "text", key: "code.base", default: "" } },
       ],
     },
     {

@@ -83,6 +83,14 @@ describe("the contributions of Helyx Code", () => {
     expect(request.modes).toEqual({ permission: "auto" });
   });
 
+  it("defaults base branch to auto (null) when code.base preference is empty", () => {
+    const autoPref = <T,>(key: string): T => ({ ...PREFS, "code.base": "" })[key] as T;
+    const values = initialStripValues(registry, { state: STATE, pref: autoPref });
+    expect(values.base).toBe("");
+    const request = applyStrip(registry, { state: STATE, values, pref: autoPref }, REQUEST);
+    expect(request.worktree).toEqual({ base: null });
+  });
+
   it("says what changed in a turn, and opens Changes on that turn", () => {
     const api = { state: STATE, pref } as unknown as ShellApi;
     expect(turnFacts(registry, turns[0], api)).toEqual([{ id: "changes", text: "2 files changed", arg: { scope: "turn", turn: "u1" } }]);
