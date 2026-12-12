@@ -81,6 +81,8 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `checkpoints.restore` | `{session, turn_id}` | `{restored: true, turn_id}`: the work tree of the folder is as at the checkpoint; a file that is not ignored and not in the checkpoint is deleted. The index and `HEAD` do not change | `session_not_found`, `failed`, with the reason as `text`, and under a Hub `forbidden` |
 | `voice.transcribe` | `{audio, mime?, language?, draft?, cleanup_model?}`: `audio` is the base64 (RFC 4648, with padding) of at most 26,214,400 audio bytes (`Helyx.Voice.max_audio_bytes/0`), checked before the decode; the request size holds it to about 18 MiB of audio in practice. `mime` (`audio/*` or `video/*`, parameters ignored) names the format; `language` overrides detection; `draft` is the composer text around the cursor, and `cleanup_model` a model ref, for `Helyx.Voice.Cleanup` | `{text}`: the transcript of `Helyx.Voice.transcribe/2` with the transcriber options of the server (`config :helyx_plugins, :voice`); a failed cleanup keeps the raw transcript | `bad_params` (also empty audio or bad base64), `unavailable` (the server has no transcriber), `failed` |
 | `voice.synthesize` | `{text, voice?, format?}`: `text` is 1 to 4,096 bytes (`Helyx.Voice.max_speech_bytes/0`); `voice` and `format`, each 1 to 64 bytes of `A`-`Z`, `a`-`z`, `0`-`9`, `_`, `.`, and `-`, override the synthesizer options of the server | `{audio, mime_type}`: `audio` is the base64 of the speech of `Helyx.Voice.synthesize/2` with the synthesizer options of the server (`config :helyx_plugins, :voice`, `:synthesizer`) | `bad_params`, `unavailable` (the server has no synthesizer), `failed` |
+| `mobile.manifest` | `{platform}` | Signed manifest from the authenticated server for iOS or Android | `not_found`, `unavailable`, `forbidden`, `bad_params` |
+| `mobile.health` | `{version, status}` | Records the launch result with operator credentials | `not_found`, `unavailable`, `forbidden`, `bad_params` |
 | `push.register` | `{device_id, token, platform?}`: `token` is an Expo push token; `platform` is `"ios"`, `"android"`, or `"web"` | `{}`: `Helyx.Push.register/4` with the `:push` server of the transport, in place of the old token of the device | `bad_params` (also a token or platform that `Helyx.Push` refuses), `unavailable` (the transport has no `:push`), `failed` (also a full device list), and under a Hub `forbidden` for a user that is not the default owner: a device gets the alerts of every session |
 | `push.unregister` | `{device_id}` | `{}`, also for a device that is not registered | `bad_params`, `unavailable`, `failed`, and under a Hub `forbidden` as for `push.register` |
 | `files.tree` | `{cwd, prefix?, max_entries?}`: `cwd` is an absolute folder; `prefix` a folder under it to list alone; `max_entries` is clamped to 1..5,000, default 2,000 | `{entries: [file_entry], truncated}`: `Helyx.Files.tree/2`, sorted by path; in a git work tree `.gitignore` holds | `bad_params` (also a `prefix` that leaves `cwd` or is not a folder), `invalid_cwd`, `failed`, with the reason as `text` |
@@ -253,6 +255,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
    | "git.diff" | "git.commit" | "git.push"
    | "checkpoints.list" | "checkpoints.diff" | "checkpoints.restore"
    | "voice.transcribe" | "voice.synthesize"
+   | "mobile.manifest" | "mobile.health"
    | "push.register" | "push.unregister"
    | "files.tree" | "files.read"
    | "sessions.search" | "session.aside" | "session.handoff"
@@ -330,6 +333,8 @@ params.checkpoints.restore  = {session: string, turn_id: string}
 params.voice.transcribe     = {audio: string, mime?: string, language?: string,
                                draft?: string, cleanup_model?: string}
 params.voice.synthesize     = {text: string, voice?: string, format?: string}
+params.mobile.manifest      = {platform: "ios" | "android"}
+params.mobile.health        = {version: string, status: "healthy" | "failed"}
 params.push.register        = {device_id: string, token: string,
                                platform?: "ios" | "android" | "web"}
 params.push.unregister      = {device_id: string}
@@ -378,6 +383,10 @@ result.checkpoints.diff    = {diff: string, truncated: bool}
 result.checkpoints.restore = {restored: true, turn_id: string}
 result.voice.transcribe    = {text: string}
 result.voice.synthesize    = {audio: string, mime_type: string}
+result.mobile.manifest = {version: string, runtimeVersion: string, platform: string,
+                          notes: string | null, sha256: string, signature: string,
+                          publicKey: string, url: string, publishedAt: integer}
+result.mobile.health = {}
 result.push.register, result.push.unregister = {}
 result.files.tree          = {entries: [file_entry], truncated: bool}
 result.files.read          = {path: string, binary: bool, size: int,

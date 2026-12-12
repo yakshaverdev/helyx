@@ -450,14 +450,38 @@ defmodule Helyx.Store do
           {:ok, [search_hit()]}
           | {:error, :invalid_query | :invalid_cwd | :invalid_limit | term()}
   def search(store, query, opts \\ []) do
-    with {:ok, match} <- match_query(query),
+    offset = Keyword.get(opts, :offset, 0)
+
+    with true <- (is_integer(offset) and offset >= 0) or {:error, :invalid_limit},
+         {:ok, match} <- match_query(query),
          {:ok, cwd} <- search_cwd(Keyword.get(opts, :cwd)),
          {:ok, limit} <- search_limit(Keyword.get(opts, :limit, @default_search_limit)) do
       cond do
         store == nil -> {:ok, []}
-        is_reference(store) -> do_search(store, match, cwd, limit)
-        true -> GenServer.call(store, {:search, match, cwd, limit}, :infinity)
+        is_reference(store) -> do_search(store, match, cwd, limit, offset)
+        true -> GenServer.call(store, {:search, match, cwd, limit, offset}, :infinity)
       end
+    end
+  end
+
+  @doc "Imports one version 1 session file without replacing an existing session."
+  def import_jsonl(store, path) do
+    id = Path.basename(path, ".jsonl")
+
+    with true <- Id.valid?(id) or {:error, :invalid_id},
+         {:ok, %File.Stat{type: :regular, mtime: mtime}} <- File.lstat(path, time: :posix),
+         {:ok, bytes} <- File.read(path),
+         [first | entries] <- String.split(bytes, "\n", trim: true),
+         {:ok, %{"type" => "session", "version" => 1, "cwd" => cwd, "model" => model} = header} <-
+           Helyx.JSON.decode(first),
+         {:ok, cwd} <- Input.cwd(cwd),
+         true <- is_binary(model) or {:error, :invalid_model},
+         {:ok, _} <- Helyx.ModelRef.parse(model),
+         {:ok, parent} <- Input.header_parent(header["parent"]) do
+      GenServer.call(store, {:import, id, cwd, model, parent, mtime, entries}, :infinity)
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_header}
     end
   end
 
@@ -531,6 +555,18 @@ defmodule Helyx.Store do
   end
 
   @impl true
+  def handle_call({:import, id, cwd, model, parent, mtime, entries}, _from, state) do
+    result =
+      transaction(state.db, fn ->
+        with :ok <- do_create_session(state.db, id, cwd, model, parent, now: mtime),
+             :ok <- import_entries(state.db, id, mtime, entries),
+             {:ok, _} <- do_load_session(state.db, self(), state.dir, id, cwd),
+             do: :ok
+      end)
+
+    {:reply, result, state}
+  end
+
   def handle_call({:create_session, store, id, cwd, model, parent, opts}, _from, state) do
     reply =
       with :ok <- do_create_session(state.db, id, cwd, model, parent, opts) do
@@ -568,8 +604,8 @@ defmodule Helyx.Store do
     {:reply, do_list_entries(state.db, opts), state}
   end
 
-  def handle_call({:search, match, cwd, limit}, _from, state) do
-    {:reply, do_search(state.db, match, cwd, limit), state}
+  def handle_call({:search, match, cwd, limit, offset}, _from, state) do
+    {:reply, do_search(state.db, match, cwd, limit, offset), state}
   end
 
   def handle_call({:execute, sql, []}, _from, state) do
@@ -655,16 +691,31 @@ defmodule Helyx.Store do
     ts = Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
     now = Keyword.get_lazy(opts, :now, &now_unix/0)
 
-    transaction(db, fn ->
-      with :ok <-
-             run_sql(
-               db,
-               "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, ?2, ?3, ?4)",
-               [session_id, type, ts, payload]
-             ) do
-        update_session_meta(db, session_id, type, payload_map, now)
+    transaction(db, fn -> insert_entry(db, session_id, type, payload_map, payload, ts, now) end)
+  end
+
+  defp import_entries(db, id, now, entries) do
+    Enum.reduce_while(entries, :ok, fn line, :ok ->
+      with {:ok, %{"type" => type, "ts" => ts} = entry} when is_binary(type) and is_binary(ts) <-
+             Helyx.JSON.decode(line),
+           {:ok, _, _} <- DateTime.from_iso8601(ts),
+           :ok <- insert_entry(db, id, type, entry, line, ts, now) do
+        {:cont, :ok}
+      else
+        _ -> {:halt, {:error, :invalid_entry}}
       end
     end)
+  end
+
+  defp insert_entry(db, session_id, type, payload_map, payload, ts, now) do
+    with :ok <-
+           run_sql(
+             db,
+             "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, ?2, ?3, ?4)",
+             [session_id, type, ts, payload]
+           ) do
+      update_session_meta(db, session_id, type, payload_map, now)
+    end
   end
 
   defp update_session_meta(db, session_id, "model_change", %{"model" => model}, now)
@@ -917,7 +968,7 @@ defmodule Helyx.Store do
 
   defp search_limit(_limit), do: {:error, :invalid_limit}
 
-  defp do_search(db, match, cwd, limit) do
+  defp do_search(db, match, cwd, limit, offset) do
     {cwd_sql, args} = if cwd, do: {"AND s.cwd = ?2", [match, cwd]}, else: {"", [match]}
 
     sql = """
@@ -933,7 +984,7 @@ defmodule Helyx.Store do
     FROM hits h JOIN sessions s ON s.id = h.session_id
     WHERE h.n = 1 AND s.parent_session_id IS NULL #{cwd_sql}
     ORDER BY h.rank, s.updated_at DESC, s.id DESC
-    LIMIT #{limit}
+    LIMIT #{limit} OFFSET #{offset}
     """
 
     with {:ok, rows} <- query_all(db, sql, args) do

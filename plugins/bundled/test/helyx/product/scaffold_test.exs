@@ -210,7 +210,14 @@ defmodule Helyx.Product.ScaffoldTest do
       plugin = Module.concat(mod, Plugin)
       assert {:ok, "Hello, Ada, from Scaffold Smoke " <> _} = plugin.run(%{"name" => "Ada"}, dir)
 
-      # The product supervisor is temporary: its stop leaves the bare Core up.
+      assert is_pid(Process.whereis(Module.concat(mod, Hub)))
+
+      assert {_, listener, _, _} =
+               List.keyfind(Supervisor.which_children(sup), Helyx.Transport.WebSocket, 0)
+
+      assert Helyx.Transport.WebSocket.port(listener) > 0
+      assert :ok = Helyx.ProductSupervisor.enter_safe_mode(Module.concat(mod, ProductSupervisor))
+      assert Process.alive?(listener)
       :ok = Supervisor.terminate_child(sup, Module.concat(mod, ProductSupervisor))
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
       Supervisor.stop(sup)

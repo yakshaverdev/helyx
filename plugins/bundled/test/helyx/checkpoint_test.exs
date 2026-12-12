@@ -19,6 +19,14 @@ defmodule Helyx.CheckpointTest do
     %{repo: repo}
   end
 
+  test "restore refuses an oversized deletion list before changing any path", %{repo: repo} do
+    assert {:ok, _} = Checkpoint.capture(repo, "s", "t", hold: false)
+    paths = for i <- 1..1200, do: String.duplicate("x", 220) <> Integer.to_string(i)
+    Enum.each(paths, &write(repo, &1, "extra"))
+    assert {:error, "too many paths" <> _} = Checkpoint.restore(repo, "s", "t", hold: false)
+    assert Enum.all?(paths, &File.exists?(Path.join(repo, &1)))
+  end
+
   test "capture keeps the index and HEAD, and snapshots tracked and untracked files", %{
     repo: repo
   } do

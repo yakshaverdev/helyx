@@ -63,8 +63,9 @@ defmodule Helyx.Hub.Access do
                     voice.synthesize files.tree files.read),
       do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
-  def check(arg, auth, op, params) when op in ~w(push.register push.unregister),
-    do: passed(Hub.call(arg.hub, {:operator, auth}), params)
+  def check(arg, auth, op, params)
+      when op in ~w(push.register push.unregister mobile.manifest mobile.health),
+      do: passed(Hub.call(arg.hub, {:operator, auth}), params)
 
   def check(arg, auth, "start", %{"cwd" => cwd} = params),
     do: passed(Hub.call(arg.hub, {:start, auth, byte_size(cwd)}), params)
@@ -152,7 +153,7 @@ defmodule Helyx.Hub.Access do
   end
 
   defp resume_core(arg, auth, id) do
-    case Helyx.Sessions.resume(arg.core, id: id) do
+    case Helyx.Sessions.resume(arg.core, id: id, permission_mode: :supervised) do
       {:ok, session, origin} ->
         bind(arg, auth, id, session, origin)
 
@@ -438,8 +439,8 @@ defmodule Helyx.Hub.Access do
   def result(arg, auth, "sessions.live", _params, result),
     do: readable(arg, auth, result, "sessions")
 
-  def result(arg, auth, "sessions.search", _params, result),
-    do: readable(arg, auth, result, "items")
+  def result(arg, auth, "sessions.search", params, result),
+    do: search_visible(arg, auth, params, result, [], 0)
 
   def result(arg, auth, "start", params, %{"session" => id} = result) do
     start = %{
@@ -457,6 +458,30 @@ defmodule Helyx.Hub.Access do
 
   def result(arg, auth, "resume", _params, %{"session" => id} = result),
     do: passed(Hub.call(arg.hub, {:resumed, auth, id, session_pid(arg, id)}), result)
+
+  # Refill a page when private matches consumed some of its slots.
+  defp search_visible(arg, auth, params, result, acc, offset) do
+    limit = Map.get(params, "limit", 20)
+    size = if offset == 0, do: limit, else: 100
+
+    with {:ok, %{"items" => items}} <- readable(arg, auth, result, "items") do
+      visible = acc ++ items
+
+      if length(visible) >= limit or length(result["items"]) < size do
+        {:ok, %{"items" => Enum.take(visible, limit)}}
+      else
+        next_search_page(arg, auth, params, visible, offset + size)
+      end
+    end
+  end
+
+  defp next_search_page(arg, auth, params, visible, offset) do
+    next = Map.put(params, "limit", 100)
+
+    with {:ok, page} <- Helyx.Transport.WebSocket.Ops.search_page(arg.core, next, offset) do
+      search_visible(arg, auth, params, page, visible, offset)
+    end
+  end
 
   defp readable(arg, auth, result, key) do
     lines = Map.fetch!(result, key)

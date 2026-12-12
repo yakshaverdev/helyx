@@ -34,7 +34,7 @@ defmodule Helyx.Tool.ReadTest do
     assert MapSet.subset?(MapSet.new(["bash", "edit", "memory_write", "read", "write"]), names)
 
     coordinator =
-      ~w(schedule schedule_delete schedule_list session_create session_read session_send
+      ~w(schedule schedule_delete schedule_list session_create session_delegate session_read session_send
          session_wait subscription_delete subscription_list)
 
     assert Helyx.Tool.concurrent(tools) ==
@@ -58,6 +58,7 @@ defmodule Helyx.Tool.ReadTest do
              Helyx.Tool.ScheduleDelete,
              Helyx.Tool.ScheduleList,
              Helyx.Tool.SessionCreate,
+             Helyx.Tool.SessionDelegate,
              Helyx.Tool.SessionRead,
              Helyx.Tool.SessionSend,
              Helyx.Tool.SessionWait,

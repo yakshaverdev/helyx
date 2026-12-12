@@ -6,6 +6,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @default_tail 200
   @max_effort_bytes Bounds.get("effort_bytes")
+  @mobile_ops ~w(mobile.manifest mobile.health)
   @push_ops ~w(push.register push.unregister)
   # The `Cloud` synthesizer takes at most 60,000 ms by default, plus a margin.
   @synthesize_ms 65_000
@@ -125,6 +126,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
              "format" => {:optional, :name}
            },
            deadline: @synthesize_ms
+         ],
+         "mobile.manifest" => [params: %{"platform" => {:required, :string}}],
+         "mobile.health" => [
+           params: %{"version" => {:required, :string}, "status" => {:required, :string}}
          ],
          "push.register" => [
            params: %{
@@ -289,7 +294,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   def load(_core, _op, _params), do: :ok
 
   defp plain_load(core, op, %Session{id: id}) do
-    case Helyx.Sessions.resume(core, id: id) do
+    case Helyx.Sessions.resume(core, id: id, permission_mode: :supervised) do
       {:ok, session, _origin} -> {:ok, session}
       {:error, reason} when reason in [:not_found, :invalid_id] -> error(op, "session_not_found")
       {:error, _reason} -> Outbound.error("failed")
@@ -301,11 +306,42 @@ defmodule Helyx.Transport.WebSocket.Ops do
   push}`: the push ops go to the `Helyx.Push` server of the transport, and
   every other op to `check/3` or `check/4`.
   """
+  def bind(env, op, params) when op in @mobile_ops, do: mobile(env.mobile, op, params)
   def bind(env, op, params) when op in @push_ops, do: push(env.push, op, params)
   def bind(env, op, params), do: check(env.core, op, params)
 
+  def bind(env, op, params, _load) when op in @mobile_ops, do: mobile(env.mobile, op, params)
   def bind(env, op, params, _load) when op in @push_ops, do: push(env.push, op, params)
   def bind(env, op, params, load), do: check(env.core, op, params, load)
+
+  defp mobile(config, op, params) do
+    with {:ok, spec} <- params_spec(op),
+         {:ok, values} <- typed(nil, spec, params),
+         do: {:ok, fn -> mobile_call(config, op, values) end}
+  end
+
+  defp mobile_call(nil, _, _),
+    do: {:error, "unavailable", "no mobile bundle server is configured"}
+
+  defp mobile_call(%{server: server}, "mobile.manifest", %{"platform" => platform})
+       when platform in ["ios", "android"] do
+    case Helyx.MobileBundle.manifest(server, platform: platform) do
+      {:ok, manifest} -> {:ok, manifest}
+      :none -> {:error, "not_found", "no bundle for this platform"}
+    end
+  end
+
+  defp mobile_call(%{server: server}, "mobile.health", %{"version" => version, "status" => status})
+       when status in ["healthy", "failed"] do
+    report = if status == "healthy", do: :healthy, else: {:failed, "repeated launch failure"}
+
+    case Helyx.MobileBundle.report_health(server, version, report) do
+      {:ok, _} -> :ok
+      {:error, :not_found} -> {:error, "not_found", "unknown bundle"}
+    end
+  end
+
+  defp mobile_call(_, _, _), do: :bad_params
 
   defp push(server, op, params) do
     with {:ok, spec} <- params_spec(op),
@@ -342,7 +378,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   def check(core, "resume", params) do
     with {:ok, opts} <- resume_opts(params),
-         do: {:ok, fn -> core |> Helyx.Sessions.resume(opts) |> started() end}
+         do:
+           {:ok,
+            fn ->
+              core
+              |> Helyx.Sessions.resume(Keyword.put(opts, :permission_mode, :supervised))
+              |> started()
+            end}
   end
 
   def check(core, "compact", params) do
@@ -399,9 +441,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     do: fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end
 
   defp call(core, "sessions.search", values) do
-    store = if Helyx.Core.config(core, :sessions_dir), do: Helyx.Core.store(core)
-    opts = values |> Map.take(~w(cwd limit)) |> keyword()
-    fn -> store |> Helyx.Store.search(values["query"], opts) |> searched() end
+    fn -> search_page(core, values, 0) end
   end
 
   defp call(core, "session.aside", values) do
@@ -934,6 +974,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp files({:error, text}) when is_binary(text), do: {:error, "failed", text}
   defp files({:error, reason}), do: {:error, "failed", Helyx.Reason.text(reason)}
+
+  @doc false
+  def search_page(core, values, offset) do
+    store = if Helyx.Core.config(core, :sessions_dir), do: Helyx.Core.store(core)
+    opts = values |> Map.take(~w(cwd limit)) |> keyword() |> Keyword.put(:offset, offset)
+    store |> Helyx.Store.search(values["query"], opts) |> searched()
+  end
 
   defp searched({:ok, hits}), do: {:ok, %{"items" => Enum.map(hits, &search_hit/1)}}
   defp searched({:error, :invalid_cwd} = error), do: error

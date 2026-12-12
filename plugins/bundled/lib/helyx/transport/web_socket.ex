@@ -63,7 +63,7 @@ defmodule Helyx.Transport.WebSocket do
   @behaviour Plug
 
   @protocol 17
-  @schema_sha256 "219805d0aa12590bdf8adf8aca43de064e1478e1c633615c7b71e3e6ae6432bb"
+  @schema_sha256 "1355cc9c35001f4b53d1d784b2c8af874ba6c972072c8232102d1ec76e005b23"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_webhooks 16
@@ -420,6 +420,7 @@ defmodule Helyx.Transport.WebSocket do
   def init(config), do: config
 
   @impl Plug
+  def call(%Plug.Conn{path_info: ["ota", "manifest"]} = conn, config), do: mobile(conn, config)
   def call(%Plug.Conn{path_info: ["mobile" | _]} = conn, config), do: mobile(conn, config)
 
   # Public listener never serves webhooks or `/mcp`.

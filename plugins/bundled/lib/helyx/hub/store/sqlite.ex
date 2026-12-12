@@ -43,7 +43,7 @@ defmodule Helyx.Hub.Store.SQLite do
              &exec(&1, "PRAGMA foreign_keys = ON"),
              &version/1,
              fn _db -> own_files(path) end,
-             &exec(&1, "PRAGMA journal_mode = WAL"),
+             &wal/1,
              &exec(&1, "PRAGMA synchronous = NORMAL"),
              &schema/1
            ]) do
@@ -105,6 +105,25 @@ defmodule Helyx.Hub.Store.SQLite do
     end
   end
 
+  # SQLite can return BUSY immediately when two new connections switch
+  # journal mode. Retry that step only, within the normal busy timeout.
+  defp wal(db), do: wal(db, System.monotonic_time(:millisecond) + @busy_ms)
+
+  defp wal(db, deadline) do
+    case exec(db, "PRAGMA journal_mode = WAL") do
+      {:error, :busy} = error ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(10)
+          wal(db, deadline)
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
+
   defp version(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [0]} -> empty(db)
@@ -145,9 +164,14 @@ defmodule Helyx.Hub.Store.SQLite do
 
   # Refuse version-0 databases that already contain another application's schema.
   defp empty(db) do
-    case one(db, "SELECT count(*) FROM sqlite_schema", []) do
-      {:ok, [0]} -> :ok
-      {:ok, [_]} -> {:error, {:store_version, 0}}
+    case one(
+           db,
+           "SELECT user_version, (SELECT count(*) FROM sqlite_schema) FROM pragma_user_version",
+           []
+         ) do
+      {:ok, [0, 0]} -> :ok
+      {:ok, [@version, _]} -> :ok
+      {:ok, [n, _]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
   end

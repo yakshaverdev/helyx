@@ -79,6 +79,7 @@ defmodule Helyx.Git do
 
     with :ok <- check_message(message),
          {:ok, paths} <- check_paths(Keyword.get(opts, :paths)),
+         paths = Enum.map(paths, &(":(top,literal)" <> &1)),
          {:ok, _out} <- run(cwd, ["add", "-A", "--" | paths], opts),
          {:ok, _out} <-
            run(cwd, ["commit", "--quiet", "-m", message, "--" | paths], opts, limit: @long_ms),
@@ -131,7 +132,7 @@ defmodule Helyx.Git do
 
   defp untracked(cwd, "uncommitted", opts),
     do:
-      run(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], opts,
+      run(cwd, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"], opts,
         keep: {:head, @list_bytes}
       )
 
@@ -156,7 +157,8 @@ defmodule Helyx.Git do
     {Enum.take(files, @max_files), cut or length(files) > @max_files}
   end
 
-  defp tokens(out), do: String.split(out, <<0>>, trim: true)
+  # Ignore a partial last path at the byte limit. Only NUL ends a token.
+  defp tokens(out), do: out |> String.split(<<0>>) |> Enum.drop(-1)
 
   defp parse([":" <> raw, path | rest], files, counts),
     do: parse(rest, [{status(raw), path} | files], counts)

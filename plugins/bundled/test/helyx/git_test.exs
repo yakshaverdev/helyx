@@ -60,6 +60,14 @@ defmodule Helyx.GitTest do
     assert {:error, _text} = Git.diff(repo, base: "main")
   end
 
+  test "a selected path is literal even if it looks like a Git pattern", %{repo: repo} do
+    File.write!(Path.join(repo, "*.txt"), "visible")
+    File.write!(Path.join(repo, "private.txt"), "unselected")
+    assert {:ok, _} = Git.commit(repo, "literal", paths: ["*.txt"], hold: false)
+    assert git!(repo, ["show", "--name-only", "--format=", "HEAD"]) == "*.txt\n"
+    assert git!(repo, ["status", "--porcelain"]) =~ "?? private.txt"
+  end
+
   test "commit stages every change, or only the paths", %{repo: repo} do
     File.write!(Path.join(repo, "a.txt"), "changed\n")
     File.write!(Path.join(repo, "c.txt"), "c\n")

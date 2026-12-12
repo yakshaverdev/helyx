@@ -189,9 +189,20 @@ defmodule CodingAgent.Print do
        do: wait(ref, sub, %{state | last: m})
 
   defp on_event(%Event{type: :queue_update, data: queue}, ref, sub, state) do
-    if queue.held > 0 and state.idle?,
-      do: settle(ref, sub, %{state | queue: queue}),
-      else: wait(ref, sub, %{state | queue: queue})
+    # Revocation during settlement removes a run without delivering an end.
+    cond do
+      not state.idle? ->
+        wait(ref, sub, %{state | queue: queue})
+
+      queue.held > 0 ->
+        settle(ref, sub, %{state | queue: queue})
+
+      state.queue.running > 0 and queue.running + queue.waiting == 0 ->
+        undelivered(state.last, state.queue.running)
+
+      true ->
+        wait(ref, sub, %{state | queue: queue})
+    end
   end
 
   defp on_event(%Event{type: :notice, data: %{text: text}}, ref, sub, state) do
@@ -215,14 +226,18 @@ defmodule CodingAgent.Print do
         answer(last)
 
       {n, held} when held > 0 ->
-        _status = answer(last)
-        stderr("background runs whose end did not reach the agent: #{n + held}")
-        1
+        undelivered(last, n + held)
 
       {n, 0} ->
         stderr("waiting for background runs: #{n}")
         wait(ref, sub, %{state | idle?: true})
     end
+  end
+
+  defp undelivered(last, count) do
+    _status = answer(last)
+    stderr("background runs whose end did not reach the agent: #{count}")
+    1
   end
 
   defp answer(last) do

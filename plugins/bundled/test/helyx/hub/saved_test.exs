@@ -153,6 +153,11 @@ defmodule Helyx.Hub.SavedTest do
 
     assert found.(bob, %{"query" => "hello"}) == MapSet.new(bobs)
     assert found.(bob, %{"query" => "hello", "cwd" => one}) == MapSet.new([hd(bobs)])
+
+    for {socket, id} <- [{ann, anns}, {owner, owners}] do
+      assert found.(socket, %{"query" => "hello", "limit" => 1}) == MapSet.new([id])
+    end
+
     assert found.(ann, %{"query" => "hello"}) == MapSet.new([anns])
     assert found.(owner, %{"query" => "hello"}) == MapSet.new([owners])
   end

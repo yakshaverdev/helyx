@@ -30,7 +30,7 @@ defmodule Helyx.Session.Server.IdleStopTest do
 
     set_idle(session)
     {pid, ref} = monitor(session)
-    unwatch(watcher, session)
+    send(watcher, :stop)
 
     assert down({pid, ref}) == {:shutdown, :idle}
     assert Session.end_reason({:shutdown, :idle}) == :stopped
@@ -60,7 +60,7 @@ defmodule Helyx.Session.Server.IdleStopTest do
 
     set_idle(session)
     {pid, ref} = monitor(session)
-    unwatch(watcher, session)
+    send(watcher, :stop)
 
     assert down({pid, ref}) == {:shutdown, :idle}
   end
@@ -114,7 +114,7 @@ defmodule Helyx.Session.Server.IdleStopTest do
 
     set_idle(session)
     {pid, ref} = monitor(session)
-    unwatch(watcher, session)
+    send(watcher, :stop)
 
     assert down({pid, ref}) == {:shutdown, :idle}
   end

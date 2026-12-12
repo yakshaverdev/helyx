@@ -260,11 +260,14 @@ defmodule Helyx.Product.Scaffold do
 
       @doc "The plugins of the Core: the providers, the mode, and the product's own."
       @spec plugins() :: [module()]
-      def plugins, do: Enum.uniq(providers() ++ mode().plugins ++ [#{p.mod}.Plugin])
+      def plugins, do: Enum.uniq(providers() ++ mode().plugins ++ [Helyx.Hook.Approval, #{p.mod}.Plugin])
 
       @doc "The options of `Helyx.Core`."
       @spec core_opts() :: keyword()
-      def core_opts, do: [name: #{p.mod}.Core, plugins: plugins()]
+      def core_opts do
+        dir = Application.get_env(:#{p.name}, :data_dir, Path.join(@root, ".helyx/data"))
+        [name: #{p.mod}.Core, plugins: plugins(), sessions_dir: dir]
+      end
     end
     """
   end
@@ -273,26 +276,28 @@ defmodule Helyx.Product.Scaffold do
     """
     defmodule #{p.mod}.Application do
       @moduledoc false
-      # The bare Core starts first. The product's processes run under their
-      # own supervisor, which is temporary: when it gives up, the bare Core
-      # and its agent chat keep running.
       use Application
 
       @impl true
       def start(_type, _args) do
+        token = Application.get_env(:#{p.name}, :server_token) || Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
         children = [
           {Helyx.Core, #{p.mod}.core_opts()},
-          %{
-            id: #{p.mod}.ProductSupervisor,
-            type: :supervisor,
-            restart: :temporary,
-            start:
-              {Supervisor, :start_link,
-               [#{p.mod}.Plugin.children(), [strategy: :one_for_one, name: #{p.mod}.ProductSupervisor]]}
-          }
+          {Helyx.Hub, name: #{p.mod}.Hub, core: #{p.mod}.Core, default_owner: "owner", server_token: fn -> token end},
+          %{id: Helyx.Transport.WebSocket, start: {__MODULE__, :listen, []}},
+          Supervisor.child_spec({Helyx.ProductSupervisor, name: #{p.mod}.ProductSupervisor,
+            children: #{p.mod}.Plugin.children()}, id: #{p.mod}.ProductSupervisor)
         ]
 
-        Supervisor.start_link(children, strategy: :one_for_one, name: #{p.mod}.Supervisor)
+        Supervisor.start_link(children, strategy: :rest_for_one, name: #{p.mod}.Supervisor)
+      end
+
+      @doc false
+      def listen do
+        Helyx.Transport.WebSocket.start_link(
+          core: #{p.mod}.Core, authority: Helyx.Hub.authority(#{p.mod}.Hub),
+          ip: {127, 0, 0, 1}, port: Application.get_env(:#{p.name}, :port, 0)
+        )
       end
     end
     """
@@ -403,6 +408,13 @@ defmodule Helyx.Product.Scaffold do
 
         mix deps.get
         mix test
+        mix run --no-halt
+
+    The application starts Core, Hub and an authenticated WebSocket listener on
+    loopback. It selects a free port and generates a new token on each start.
+    To connect a client, set `:port` and `:server_token` in the runtime
+    configuration for `:#{p.name}`. Keep the token out of version control.
+    The default data folder is `.helyx/data`. Set `:data_dir` to change it.
 
     ## Layout
 
@@ -434,6 +446,7 @@ defmodule Helyx.Product.Scaffold do
     erl_crash.dump
     *.ez
     /node_modules/
+    /.helyx/data/
     .elixir_ls/
     """
   end
