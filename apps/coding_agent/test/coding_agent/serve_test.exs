@@ -335,6 +335,8 @@ defmodule CodingAgent.ServeTest do
     plugins = CodingAgent.plugins()
 
     for plugin <- [
+          Helyx.Tool.SessionDelegate,
+          Helyx.Tool.RenderHTML,
           Helyx.Tool.Schedule,
           Helyx.Tool.ScheduleList,
           Helyx.Tool.ScheduleDelete,

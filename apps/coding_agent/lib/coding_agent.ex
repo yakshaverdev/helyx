@@ -37,6 +37,7 @@ defmodule CodingAgent do
     Helyx.Tool.ToolSearch,
     Helyx.Tool.MCP,
     Helyx.Tool.SessionCreate,
+    Helyx.Tool.SessionDelegate,
     Helyx.Tool.SessionRead,
     Helyx.Tool.SessionSend,
     Helyx.Tool.SessionWait,
@@ -51,6 +52,7 @@ defmodule CodingAgent do
     Helyx.Tool.DeviceOpen,
     Helyx.Tool.DeviceScreenshot,
     Helyx.Tool.Preview,
+    Helyx.Tool.RenderHTML,
     Helyx.Hook.Checkpoint,
     Helyx.Hook.Notify
   ]
