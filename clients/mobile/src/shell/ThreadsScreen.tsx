@@ -6,7 +6,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, TextInput, View } from "react-native";
-import Swipeable from "react-native-gesture-handler/Swipeable";
+import Swipeable, { SwipeDirection, type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { attentionOf, filterThreads, relativeTime, sections, tomorrowAtNine, type Thread, type ThreadGroup } from "../lib/attention";
 import { haptic } from "../lib/haptics";
@@ -270,7 +270,7 @@ function ThreadRow({
   onSettle: () => void;
 }) {
   const { c } = useTheme();
-  const ref = useRef<Swipeable>(null);
+  const ref = useRef<SwipeableMethods>(null);
   const attention = attentionOf(thread);
   const action = (label: string, run: () => void, icon?: "pin") => (
     <Pressable
@@ -295,7 +295,7 @@ function ThreadRow({
       overshootLeft={false}
       onSwipeableWillOpen={() => haptic.light()}
       onSwipeableOpen={(direction) => {
-        if (direction === "left") {
+        if (direction === SwipeDirection.RIGHT) {
           onPin();
           ref.current?.close();
         }

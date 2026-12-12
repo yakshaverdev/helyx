@@ -3,7 +3,7 @@
 // microphone only at the first tap on the mic.
 
 import { RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync, useAudioRecorder, useAudioRecorderState } from "expo-audio";
-import { EncodingType, readAsStringAsync } from "expo-file-system";
+import { File } from "expo-file-system";
 import { useCallback } from "react";
 
 export interface Voice {
@@ -33,7 +33,7 @@ export function useVoice(): Voice {
     await setAudioModeAsync({ allowsRecording: false });
     const uri = recorder.uri;
     if (!uri) return null;
-    const base64 = await readAsStringAsync(uri, { encoding: EncodingType.Base64 });
+    const base64 = await new File(uri).base64();
     return { base64, mime: "audio/mp4" };
   }, [recorder]);
 

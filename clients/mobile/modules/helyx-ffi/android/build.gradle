@@ -1,16 +1,17 @@
 // The Expo module over the UniFFI bindings of clients/rust/ffi. The Kotlin
 // bindings and the .so files come from scripts/build-rust.sh into Generated/
 // (never committed).
-apply plugin: 'com.android.library'
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
 
 group = 'dev.helyx.ffi'
 version = '0.1.0'
 
-def expoModulesCorePlugin = new File(project(":expo-modules-core").projectDir.absolutePath, "ExpoModulesCorePlugin.gradle")
-apply from: expoModulesCorePlugin
-applyKotlinExpoModulesCorePlugin()
-useCoreDependencies()
-useExpoPublishing()
+expoModule {
+  canBePublished false
+}
 
 android {
   namespace "dev.helyx.ffi"
@@ -24,7 +25,7 @@ android {
       jniLibs.srcDirs += ["Generated/jniLibs"]
     }
   }
-  lintOptions {
+  lint {
     abortOnError false
   }
 }

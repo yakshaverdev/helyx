@@ -12,9 +12,7 @@ const config: ExpoConfig = {
   orientation: "portrait",
   icon: "./assets/icon.png",
   userInterfaceStyle: "automatic",
-  newArchEnabled: true,
   backgroundColor: "#fdfcfc",
-  splash: { backgroundColor: "#fdfcfc", image: "./assets/icon.png", resizeMode: "contain" },
   runtimeVersion: { policy: "appVersion" },
   updates: {
     url: updatesUrl,
@@ -46,6 +44,7 @@ const config: ExpoConfig = {
     ],
   },
   plugins: [
+    ["expo-splash-screen", { backgroundColor: "#fdfcfc", image: "./assets/icon.png", resizeMode: "contain" }],
     "expo-secure-store",
     "expo-font",
     "expo-updates",
