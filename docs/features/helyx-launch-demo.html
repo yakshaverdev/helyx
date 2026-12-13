@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="page-type" content="software">
+<meta name="site-kind" content="software">
+<title>Helyx — Interactive launch concept</title>
+<meta name="description" content="Try a simulated change to Helyx Code. Preview a review action, use it on a sample diff, then undo the change.">
+<style>
+:root { --seafoam: #83e4c4; --deep-teal: #0c3934; --ink: #0c2520 }
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  color: var(--foreground, var(--ink));
+  font-family: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+}
+main { max-width: 950px; margin: auto }
+button { font: inherit; font-size: 14px; font-weight: 550; cursor: pointer; background: none; color: inherit; border: 0; padding: 9px 12px; min-height: 44px; border-radius: 7px; transition: background .16s, transform .16s }
+button:hover { background: #8882; transform: translateY(-1px) }
+button:active { transform: translateY(1px) }
+button:focus-visible, summary:focus-visible { outline: 3px solid #7386ff; outline-offset: 3px }
+header, nav, .line, .brand, .actions { display: flex; align-items: center; gap: 8px }
+header, .line { justify-content: space-between }
+header { min-height: 65px; border-bottom: 1px solid var(--border,#dadcd4) }
+.brand { font-size: 25px; font-weight: 600; line-height: 1; letter-spacing: -.04em; gap: 4px }
+svg { flex: none; width: 29px; height: 29px; vertical-align: middle }
+nav { gap: 0 }
+nav button { font-size: 13px; opacity: .72 }
+nav [aria-pressed="true"] { opacity: 1; text-decoration: underline; text-underline-offset: 6px }
+h1 { margin: 0 0 15px; font-size: clamp(29px,6.4vw,61px); font-weight: 600; line-height: 1.06; letter-spacing: -.04em; text-wrap: balance }
+p { margin: 0 }
+.lead { padding: 34px 0 29px }
+.lead p { max-width: 60ch; font-size: 16px; color: var(--muted-foreground, #53554e) }
+.window { border-radius: 14px; overflow: hidden; background: #f7fbf9; color: var(--ink); border: 1px solid #898e792e; box-shadow: 0 6px 20px #1619130b }
+.bar { background: var(--deep-teal); color: #fdfef9; padding: 13px 19px; font-size: 14px }
+.bar .label { color: var(--seafoam); font-size: 12px; font-weight: 500 }
+.split { display: grid; grid-template-columns: 1.12fr 1fr }
+.sheet, .inky { padding: 20px; min-width: 0; display: flex; flex-direction: column; gap: 15px }
+.sheet { background: white; border-right: 1px solid #e1e3da }
+.inky { min-height: 268px; background: #eff7f4; font-size: 14px }
+.inky strong { font-size: 16px; letter-spacing: -.03em; display: flex; align-items: center; gap: 5px }
+.inky .line > span { color: #595e51; font-size: 12px }
+.actions { flex-wrap: wrap; margin-top: auto }
+.primary { background: var(--seafoam); color: var(--ink); padding-inline: 17px }
+.primary:hover { background: #70d6b5 }
+.sheet .primary { align-self: start; background: var(--ink); color: #fff; padding-inline: 16px }
+.sheet .primary:hover { background: var(--deep-teal) }
+code, pre {
+  font-family: "Commit Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.9;
+}
+pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere }
+del, ins { text-decoration: none; display: block; padding: 2px 9px }
+del { background: #fff1ef; color: #8c302a }
+ins { background: #e2f6e7; color: #1b6334 }
+.soft { font-size: 13px; color: #595e51 }
+.review { border-left: 2px solid #328668; padding-left: 10px; font-size: 13px }
+.preview { text-align: left; border: 1px dashed #6b715a; padding: 9px 13px; align-self: start; font-size: 14px; border-radius: 6px }
+[hidden] { display: none !important }
+h2 { font-size: 23px; letter-spacing: -.04em; line-height: 1.2; margin: 0 }
+#shelf, #builders { padding-top: 18px }
+details { border-top: 1px solid var(--border,#dadcd4); padding: 4px 0 }
+summary { cursor: pointer; font-weight: 600; padding: 12px 1px }
+summary:hover { text-decoration: underline; text-underline-offset: 4px }
+details p { padding-bottom: 14px; max-width: 68ch }
+.entry { display: grid; gap: 5px; padding: 16px 0; border-top: 1px solid var(--border,#dadcd4) }
+.entry p { max-width: 62ch }
+@media (max-width: 620px) {
+  .split { grid-template-columns: 1fr }
+  .sheet, .inky { padding: 16px; gap: 11px; min-height: 0; border: none }
+  .sheet { border-bottom: 1px solid #e1e3da }
+  header { flex-wrap: wrap; gap: 0; padding: 6px 0 }
+  .brand { font-size: 21px }
+  nav button { padding: 7px; font-size: 12px }
+  .lead { padding: 23px 0 }
+  .lead p { font-size: 15px }
+  .bar { padding: 12px 15px }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lead { animation: arrive .38s ease-out }
+  @keyframes arrive { from { transform: translateY(6px); opacity: .92 } }
+}
+@media (prefers-reduced-motion: reduce) {
+  button { transition: none }
+  button:hover, button:active { transform: none }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 30 30" aria-hidden="true">
+      <defs>
+        <g id="ink">
+          <path fill="var(--ink)" d="M2.16 12.96C4.08 10.56 3.84 6.96 8.16 4.32C12.24 1.92 18.72 2.4 20.88 6.72C22.8 10.56 21.36 14.88 18.48 17.76C15.84 20.4 12.72 21.36 12 19.92C11.28 18.48 14.16 16.8 12.96 16.08C11.76 15.36 6.96 22.32 5.04 20.16C3.36 18.24 9.84 13.68 7.92 13.2C6.72 12.72 3.36 17.28 1.92 15.84Q0.72 14.88 2.16 12.96Z"/>
+          <path fill="var(--seafoam)" d="M14.16 5.47a1.32 2.52 15 1 0-1.3 4.87a1.32 2.52 15 1 0 1.3-4.87ZM18.1 6.52a1.32 2.52 15 1 0-1.3 4.87a1.32 2.52 15 1 0 1.3-4.87Z"/>
+        </g>
+      </defs>
+      <rect width="30" height="30" rx="7" fill="var(--seafoam)"/>
+      <use href="#ink" x="3" y="3"/>
+    </svg>
+    Helyx
+  </div>
+  <nav aria-label="Explore Helyx">
+    <button aria-controls="code" aria-pressed="true">Helyx Code</button>
+    <button aria-controls="shelf" aria-pressed="false">Showcase</button>
+    <button aria-controls="builders" aria-pressed="false">Build</button>
+  </nav>
+</header>
+<section id="code">
+  <div class="lead">
+    <h1>Software you can<br>change by asking.</h1>
+    <p>Helyx helps developers build apps with an agent inside. In Helyx Code, ask Inky to turn a review prompt into a button you can keep.</p>
+  </div>
+  <div class="window">
+    <div class="line bar"><strong>Helyx Code</strong><span class="label">Simulated demo</span></div>
+    <div class="split" aria-live="polite" aria-atomic="true">
+      <section class="sheet" aria-label="Sample changes">
+        <div class="line"><strong>Changes</strong><span class="soft" id="scope">Retry limit</span></div>
+        <code id="file">lib/retry.ex</code>
+        <pre><del id="old">− attempt &lt; 3</del><ins id="new">+ attempt &lt;= 3</ins></pre>
+        <span class="preview" id="preview" hidden>Second opinion · Preview</span>
+        <button id="run" class="primary" hidden>Second opinion</button>
+        <p id="finding" class="review" hidden></p>
+      </section>
+      <section class="inky" aria-label="Change Helyx Code">
+        <div class="line"><strong><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ink"/></svg>Inky</strong><span id="state">Your request</span></div>
+        <p id="message">“Add a Second opinion button to Changes. Have another model check this diff for missing tests.”</p>
+        <p class="soft" id="note">This example uses sample data. It sends nothing to a model.</p>
+        <div class="actions">
+          <button class="primary" id="next">Ask Inky →</button>
+          <button id="undo" hidden>Undo</button>
+        </div>
+      </section>
+    </div>
+  </div>
+</section>
+<section id="shelf" hidden>
+  <div class="lead">
+    <h1>Built with Helyx.</h1>
+    <p>Helyx Code is the first product. The personal CRM and reading inbox are ideas for future products.</p>
+  </div>
+  <div class="entry">
+    <h2>Helyx Code</h2>
+    <p>In this simulation, turn a review instruction into a button you can use on the next diff.</p>
+    <div><button class="primary" id="return">Try the demo →</button></div>
+  </div>
+  <div class="entry">
+    <h2>Personal CRM</h2>
+    <p>“Show people I promised to contact this week. Put overdue promises first.”</p>
+  </div>
+  <div class="entry">
+    <h2>Reading inbox</h2>
+    <p>“Every Friday, group unread papers by topic and make a reading list.”</p>
+  </div>
+</section>
+<section id="builders" hidden>
+  <div class="lead">
+    <h1>Build with Helyx.</h1>
+    <p>Helyx gives Elixir developers a server for agent conversations, tools and persistent data. You own the product code.</p>
+  </div>
+  <details open>
+    <summary>What does a product contain?</summary>
+    <p>A product selects plugins, defines its own tools and contributes views to the app. The product manifest tells its agent which pieces belong to it.</p>
+  </details>
+  <details>
+    <summary>What would Inky change?</summary>
+    <p>The demo adds an action to Helyx Code. A developer build would also let you inspect a proposed source change, test it in a separate copy and restore a previous version.</p>
+  </details>
+  <details>
+    <summary>How can I try the starting point?</summary>
+    <p>With the Helyx CLI installed, run <code>helyx new reading_list --platforms server,desktop</code> in a folder you control. This creates a project template. You still need to build its features.</p>
+  </details>
+</section>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const nav = document.querySelectorAll('nav button');
+function selectPage(id) {
+  for (const button of nav) {
+    const page = button.getAttribute('aria-controls');
+    byId(page).hidden = page !== id;
+    button.setAttribute('aria-pressed', String(page === id));
+  }
+}
+for (const button of nav) button.onclick = () => selectPage(button.getAttribute('aria-controls'));
+byId('return').onclick = () => { selectPage('code'); nav[0].focus(); };
+
+const steps = {
+  request: ['Your request', '“Add a Second opinion button to Changes. Have another model check this diff for missing tests.”', 'This example uses sample data. It sends nothing to a model.', 'Ask Inky →'],
+  preview: ['Preview', 'Keep this button in Helyx Code for all your projects?', 'A click would send the visible diff to your chosen reviewer. A real review may incur model charges.', 'Keep button'],
+  saved: ['Saved', 'Try Second opinion on the retry change.', 'The button belongs to Helyx Code. Your project files stay as they are.'],
+  result: ['Review complete', 'The reviewer suggested a boundary test. Try the same button in another thread.', 'The example review is read-only.', 'Open next diff →'],
+  again: ['Another thread', 'Your button is still here. Try it on this change to a cache.', 'Each click reviews only the current diff.'],
+  done: ['Review complete', 'You used the same action twice. Undo removes it from Helyx Code.', 'The example diffs stay intact.'],
+  undone: ['Undone', 'The button is gone. Your project is unchanged.', 'No model calls were made.', 'Replay demo']
+};
+let stage = 'request';
+function show(next) {
+  const second = ['again','done'].includes(next) || (next === 'undone' && ['again','done'].includes(stage));
+  stage = next;
+  const [state, message, note, action] = steps[stage];
+  byId('state').textContent = state;
+  byId('message').textContent = message;
+  byId('note').textContent = note;
+  byId('scope').textContent = second ? 'Cache expiry' : 'Retry limit';
+  byId('file').textContent = second ? 'lib/cache.ex' : 'lib/retry.ex';
+  byId('old').textContent = second ? '− now > expires_at' : '− attempt < 3';
+  byId('new').textContent = second ? '+ now >= expires_at' : '+ attempt <= 3';
+  byId('preview').hidden = stage !== 'preview';
+  byId('run').hidden = !['saved','result','again','done'].includes(stage);
+  byId('finding').hidden = !['result','done'].includes(stage);
+  byId('finding').textContent = second
+    ? 'Test now == expires_at. The cache should expire at that exact instant.'
+    : 'Test attempt 3. The new condition allows another retry. Check that attempt 4 stops.';
+  byId('next').hidden = !action;
+  byId('next').textContent = action || '';
+  byId('undo').hidden = ['request','undone'].includes(stage);
+  byId('undo').textContent = stage === 'preview' ? 'Discard' : 'Undo';
+  const focus = action ? 'next' : stage === 'done' ? 'undo' : 'run';
+  byId(focus).focus();
+}
+byId('next').onclick = () => show({request:'preview', preview:'saved', result:'again', undone:'request'}[stage]);
+byId('run').onclick = () => show(['again','done'].includes(stage) ? 'done' : 'result');
+byId('undo').onclick = () => show(stage === 'preview' ? 'request' : 'undone');
+</script>
+</body>
+</html>
