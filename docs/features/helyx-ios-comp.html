@@ -21,7 +21,7 @@ html, body { margin: 0; padding: 0; background: transparent; }
   --you: #faab35; --you-ink: #944f04; --you-soft: #fdefd1; --you-line: #d27908; --on-you: #25170c;
   --agent: #2c3ac3; --agent-soft: #ebf0fe; --agent-line: #647ee0; --on-agent: #f9fafd;
   --add-ink: #15632f; --add-bg: #daf8df; --del-ink: #ac2724; --del-bg: #fee9e6;
-  --brand-back: #2c3ac3;
+  --brand-body: #0c2520; --brand-eyes: #83e4c4;
   --scrim: rgba(25, 24, 23, 0.32);
   --shadow-float: 0 1px 2px rgba(25,24,23,0.06), 0 10px 28px -8px rgba(25,24,23,0.18);
   --shadow-composer: 0 1px 2px rgba(0,0,0,0.05);
@@ -41,7 +41,7 @@ html, body { margin: 0; padding: 0; background: transparent; }
   --you: #faab35; --you-ink: #f9bb51; --you-soft: #3d290e; --you-line: #ac731a; --on-you: #25170c;
   --agent: #96aef7; --agent-soft: #1e284e; --agent-line: #5069c8; --on-agent: #0f1528;
   --add-ink: #75d78d; --add-bg: #122d19; --del-ink: #fc928a; --del-bg: #3f1917;
-  --brand-back: #96aef7;
+  --brand-body: #83e4c4; --brand-eyes: #0c3934;
   --scrim: rgba(0, 0, 0, 0.55);
   --shadow-float: 0 1px 2px rgba(0,0,0,0.4), 0 12px 30px -8px rgba(0,0,0,0.65);
 }
@@ -55,9 +55,9 @@ html, body { margin: 0; padding: 0; background: transparent; }
 .ic.s12 { width: 12px; height: 12px; }
 .ic.s18 { width: 18px; height: 18px; }
 .ic.fill { fill: currentColor; }
-.brandmark { fill: none; stroke: currentColor; stroke-linecap: round; }
-.brandmark.brand .front { stroke: #faab35; }
-.brandmark.brand .back { stroke: var(--brand-back); }
+.brandmark { flex: none; fill: currentColor; }
+.brandmark.brand { fill: var(--brand-body); }
+.brandmark.brand .eyes { fill: var(--brand-eyes); }
 .plogo { width: 14px; height: 14px; fill: currentColor; }
 .plogo.plug { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .mono { font-family: var(--mono); font-size: 0.92em; }
@@ -573,19 +573,26 @@ const md = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>");
 const ic = (n, c = "") => `<svg class="ic ${c}"><use href="#i-${n}"/></svg>`;
 const buzz = (ms = 8) => { try { navigator.vibrate && navigator.vibrate(ms); } catch (_) {} };
 
-/* Twin Turn: the drawings of clients/desktop/src/shell/BrandMark.tsx. */
+// Inky uses the same drawings as clients/desktop/src/shell/BrandMark.tsx.
 const DRAWINGS = {
-  full: { box: 24, stroke: 3, cut: 6.6, front: "M7.5 3V6.25C7.5 10.5 16.5 13.5 16.5 17.75V21", back: "M16.5 3V6.25C16.5 10.5 7.5 13.5 7.5 17.75V21" },
-  micro: { box: 16, stroke: 2, cut: 4.3, front: "M4.5 2.5V4.5C4.5 7.25 11.5 8.75 11.5 11.5V13.5", back: "M11.5 2.5V4.5C11.5 7.25 4.5 8.75 4.5 11.5V13.5" },
+  full: {
+    box: 24,
+    body: "M2.16 12.96C4.08 10.56 3.84 6.96 8.16 4.32C12.24 1.92 18.72 2.4 20.88 6.72C22.8 10.56 21.36 14.88 18.48 17.76C15.84 20.4 12.72 21.36 12 19.92C11.28 18.48 14.16 16.8 12.96 16.08C11.76 15.36 6.96 22.32 5.04 20.16C3.36 18.24 9.84 13.68 7.92 13.2C6.72 12.72 3.36 17.28 1.92 15.84Q0.72 14.88 2.16 12.96Z",
+    eyes: "M14.16 5.47a1.32 2.52 15 1 0-1.3 4.87a1.32 2.52 15 1 0 1.3-4.87ZM18.1 6.52a1.32 2.52 15 1 0-1.3 4.87a1.32 2.52 15 1 0 1.3-4.87Z",
+  },
+  micro: {
+    box: 16,
+    body: "M1.3 8.6C2.7 6.6 2.7 4.5 5.4 2.8C8.3 1 12.6 1.5 14 4.3C15.4 7 14.4 10 12.3 12C10.6 13.7 8.5 14.3 8 13.3C7.5 12.3 9.4 11.4 8.6 10.8C7.8 10.2 4.5 15 3.3 13.5C2.2 12.1 6.4 9.2 5.2 8.8C4.5 8.5 2.1 11.6 1.2 10.6Q.4 10 1.3 8.6Z",
+    eyes: "M9.4 3.5a1 1.8 14 1 0-.8 3.5a1 1.8 14 1 0 .8-3.5ZM12.4 4.2a1 1.8 14 1 0-.8 3.5a1 1.8 14 1 0 .8-3.5Z",
+  },
 };
 let uid = 0;
 function brandMark(size = 16, tone = "ink") {
-  const cut = `c${++uid}`;
-  const { box, stroke, cut: gap, front, back } = size < 20 ? DRAWINGS.micro : DRAWINGS.full;
-  return `<svg class="brandmark ${tone}" width="${size}" height="${size}" viewBox="0 0 ${box} ${box}" stroke-width="${stroke}" aria-hidden="true">` +
-    `<mask id="${cut}" maskUnits="userSpaceOnUse" x="0" y="0" width="${box}" height="${box}"><rect width="${box}" height="${box}" fill="#fff"/>` +
-    `<path d="${front}" stroke="#000" stroke-width="${gap}" stroke-linecap="butt"/></mask>` +
-    `<path class="back" d="${back}" mask="url(#${cut})"/><path class="front" d="${front}"/></svg>`;
+  const { box, body, eyes } = size < 20 ? DRAWINGS.micro : DRAWINGS.full;
+  const paths = tone === "brand"
+    ? `<path d="${body}"/><path class="eyes" d="${eyes}"/>`
+    : `<path fill-rule="evenodd" d="${body + eyes}"/>`;
+  return `<svg class="brandmark ${tone}" width="${size}" height="${size}" viewBox="0 0 ${box} ${box}" aria-hidden="true">${paths}</svg>`;
 }
 
 /* Provider logos: the official vendor paths of clients/desktop/src/shell/providerIcons.tsx, verbatim. */
@@ -1159,9 +1166,7 @@ function drawQr() {
     if (rnd() > 0.52) r += `<rect x="${x}" y="${y}" width="1.02" height="1.02"/>`;
   }
   for (const [x, y] of [[0, 0], [n - 7, 0], [0, n - 7]]) r += `<path fill-rule="evenodd" d="M${x} ${y}h7v7h-7zM${x + 1} ${y + 1}v5h5v-5z"/><rect x="${x + 2}" y="${y + 2}" width="3" height="3"/>`;
-  $("#qr").innerHTML = `<svg viewBox="0 0 ${n} ${n}" width="172" height="172" fill="#191817">${r}<g transform="translate(9.5 9.5) scale(0.25)" fill="none" stroke-linecap="round" stroke-width="3">` +
-    `<mask id="qrcut" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="#fff"/><path d="${DRAWINGS.full.front}" stroke="#000" stroke-width="6.6" stroke-linecap="butt"/></mask>` +
-    `<path d="${DRAWINGS.full.back}" mask="url(#qrcut)" stroke="#2c3ac3"/><path d="${DRAWINGS.full.front}" stroke="#faab35"/></g></svg>`;
+  $("#qr").innerHTML = `<svg viewBox="0 0 ${n} ${n}" width="172" height="172" fill="#191817">${r}<g transform="translate(9.5 9.5) scale(0.25)"><path fill-rule="evenodd" d="${DRAWINGS.full.body + DRAWINGS.full.eyes}"/></g></svg>`;
 }
 
 /* ---------- Navigation, sheets, menus, toast ---------- */

@@ -33,9 +33,9 @@ export interface Palette {
   addBg: string;
   delInk: string;
   delBg: string;
-  /** The front and back strands of the two-ink Twin Turn on a brand surface. */
-  brandFront: string;
-  brandBack: string;
+  /** Inky follows the theme independently of the attention colors. */
+  brandBody: string;
+  brandEyes: string;
 }
 
 export const light: Palette = {
@@ -67,8 +67,8 @@ export const light: Palette = {
   addBg: "#daf8df",
   delInk: "#ac2724",
   delBg: "#fee9e6",
-  brandFront: "#faab35",
-  brandBack: "#2c3ac3",
+  brandBody: "#0c2520",
+  brandEyes: "#83e4c4",
 };
 
 export const dark: Palette = {
@@ -100,8 +100,8 @@ export const dark: Palette = {
   addBg: "#122d19",
   delInk: "#fc928a",
   delBg: "#3f1917",
-  brandFront: "#faab35",
-  brandBack: "#96aef7",
+  brandBody: "#83e4c4",
+  brandEyes: "#0c3934",
 };
 
 /** The spacing steps of `DESIGN.md`. */

@@ -6,7 +6,7 @@ The phone client of Helyx Code: React Native (New Architecture) and Expo SDK 58,
 
 ```text
 app.config.ts              Name, scheme `helyx`, bundle ids `dev.helyx.mobile`, icons, OTA URL
-assets/                    The Twin Turn app icon (from clients/desktop/src-tauri/icons/icon.png)
+assets/                    Inky app icon and transparent Android foreground for the icon and splash screen
 modules/helyx-ffi/         The local Expo module
   src/index.ts             The typed JS face of the native module
   ios/HelyxFfiModule.swift Expo module over the Swift bindings; pairings in the Keychain

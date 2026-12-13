@@ -7,7 +7,7 @@
 <!--
   Helyx Code Desktop v2: an interactive design comp, not product code.
   Tokens and rules: DESIGN.md (The Quiet Board). Spec: docs/features/helyx-desktop-v2-design.md.
-  The Twin Turn mark is the drawing of clients/desktop/src/shell/BrandMark.tsx.
+  The Inky mark is the drawing of clients/desktop/src/shell/BrandMark.tsx.
   The provider logos are the official vendor marks of clients/desktop/src/shell/providerIcons.tsx.
   The Gemini mark comes from the same MIT icon source and version that the file names.
   All data here is demo data. The fonts load from the network when it is there, else the system fonts show.
@@ -26,7 +26,7 @@
   --agent: #2c3ac3; --agent-soft: #ebf0fe; --agent-line: #647ee0; --on-agent: #f9fafd;
   --add-ink: #15632f; --add-bg: #daf8df; --del-ink: #ac2724; --del-bg: #fee9e6;
   --live: #1c8a4a; --seg-on: #ffffff; --scrim: rgba(25, 24, 23, 0.28); --dot: rgba(25, 24, 23, 0.16); --slot: #b0269b;
-  --mark-back: #2c3ac3;
+  --brand-body: #0c2520; --brand-eyes: #83e4c4;
   --shadow: 0 1px 2px rgba(25, 24, 23, 0.06), 0 10px 28px -8px rgba(25, 24, 23, 0.18);
   --shadow-rest: 0 1px 2px rgba(25, 24, 23, 0.05);
   --shadow-hero: 0 1px 2px rgba(25, 24, 23, 0.05), 0 14px 36px -14px rgba(25, 24, 23, 0.2);
@@ -42,7 +42,7 @@
   --agent: #96aef7; --agent-soft: #1e284e; --agent-line: #5069c8; --on-agent: #0f1528;
   --add-ink: #75d78d; --add-bg: #122d19; --del-ink: #fc928a; --del-bg: #3f1917;
   --live: #4fcf86; --seg-on: #3a3938; --scrim: rgba(0, 0, 0, 0.44); --dot: rgba(236, 235, 234, 0.13); --slot: #f08be0;
-  --mark-back: #96aef7;
+  --brand-body: #83e4c4; --brand-eyes: #0c3934;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 30px -8px rgba(0, 0, 0, 0.65);
   --shadow-rest: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-hero: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -14px rgba(0, 0, 0, 0.7);
@@ -74,9 +74,9 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 .i.fill { fill: currentColor; }
 .pl { width: 14px; height: 14px; flex: none; fill: currentColor; }
 .pl.s { width: 12px; height: 12px; }
-.brandmark { flex: none; fill: none; stroke: currentColor; stroke-linecap: round; }
-.brandmark.brand .front { stroke: #faab35; }
-.brandmark.brand .back { stroke: var(--mark-back); }
+.brandmark { flex: none; fill: currentColor; }
+.brandmark.brand { fill: var(--brand-body); }
+.brandmark.brand .eyes { fill: var(--brand-eyes); }
 kbd { font: 500 11px/1 var(--sans); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .scroll { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .grow { flex: 1; min-width: 0; }
@@ -641,14 +641,25 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const ic = (n, c = "") => `<svg class="i ${c}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
 const pl = (p, c = "") => `<svg class="pl ${c}" aria-hidden="true"><use href="#p-${p}"/></svg>`;
 
-// Twin Turn: the two drawings of BrandMark.tsx.
-let uid = 0;
-function mark(size, tone) {
-  const d = size < 20
-    ? { box: 16, sw: 2, cut: 4.3, f: "M4.5 2.5V4.5C4.5 7.25 11.5 8.75 11.5 11.5V13.5", b: "M11.5 2.5V4.5C11.5 7.25 4.5 8.75 4.5 11.5V13.5" }
-    : { box: 24, sw: 3, cut: 6.6, f: "M7.5 3V6.25C7.5 10.5 16.5 13.5 16.5 17.75V21", b: "M16.5 3V6.25C16.5 10.5 7.5 13.5 7.5 17.75V21" };
-  const id = "tt" + ++uid;
-  return `<svg class="brandmark ${tone}" width="${size}" height="${size}" viewBox="0 0 ${d.box} ${d.box}" stroke-width="${d.sw}" aria-hidden="true"><mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${d.box}" height="${d.box}"><rect width="${d.box}" height="${d.box}" fill="#fff"/><path d="${d.f}" stroke="#000" stroke-width="${d.cut}" stroke-linecap="butt"/></mask><path class="back" d="${d.b}" mask="url(#${id})"/><path class="front" d="${d.f}"/></svg>`;
+// Inky uses the same drawings as clients/desktop/src/shell/BrandMark.tsx.
+const DRAWINGS = {
+  full: {
+    box: 24,
+    body: "M2.16 12.96C4.08 10.56 3.84 6.96 8.16 4.32C12.24 1.92 18.72 2.4 20.88 6.72C22.8 10.56 21.36 14.88 18.48 17.76C15.84 20.4 12.72 21.36 12 19.92C11.28 18.48 14.16 16.8 12.96 16.08C11.76 15.36 6.96 22.32 5.04 20.16C3.36 18.24 9.84 13.68 7.92 13.2C6.72 12.72 3.36 17.28 1.92 15.84Q0.72 14.88 2.16 12.96Z",
+    eyes: "M14.16 5.47a1.32 2.52 15 1 0-1.3 4.87a1.32 2.52 15 1 0 1.3-4.87ZM18.1 6.52a1.32 2.52 15 1 0-1.3 4.87a1.32 2.52 15 1 0 1.3-4.87Z",
+  },
+  micro: {
+    box: 16,
+    body: "M1.3 8.6C2.7 6.6 2.7 4.5 5.4 2.8C8.3 1 12.6 1.5 14 4.3C15.4 7 14.4 10 12.3 12C10.6 13.7 8.5 14.3 8 13.3C7.5 12.3 9.4 11.4 8.6 10.8C7.8 10.2 4.5 15 3.3 13.5C2.2 12.1 6.4 9.2 5.2 8.8C4.5 8.5 2.1 11.6 1.2 10.6Q.4 10 1.3 8.6Z",
+    eyes: "M9.4 3.5a1 1.8 14 1 0-.8 3.5a1 1.8 14 1 0 .8-3.5ZM12.4 4.2a1 1.8 14 1 0-.8 3.5a1 1.8 14 1 0 .8-3.5Z",
+  },
+};
+function mark(size = 16, tone = "ink") {
+  const { box, body, eyes } = size < 20 ? DRAWINGS.micro : DRAWINGS.full;
+  const paths = tone === "brand"
+    ? `<path d="${body}"/><path class="eyes" d="${eyes}"/>`
+    : `<path fill-rule="evenodd" d="${body + eyes}"/>`;
+  return `<svg class="brandmark ${tone}" width="${size}" height="${size}" viewBox="0 0 ${box} ${box}" aria-hidden="true">${paths}</svg>`;
 }
 $$("[data-mark]").forEach((el) => { const [s, t] = el.dataset.mark.split(","); el.outerHTML = mark(+s, t); });
 

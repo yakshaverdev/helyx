@@ -112,11 +112,11 @@ A text field is never below 16 pt. Layout holds at the largest accessibility siz
 - Your move is a solid 7 pt dot with a 1 pt `you-line` edge. The agent's move is a 10 pt open ring that turns in 0.9 s. With Reduce Motion, the ring is a still dotted ring and the caret does not blink.
 - Icons are SF Symbols at weight `.regular`, outline form. A filled form is only for a mark that is on (a pinned pin, an elevated shield).
 
-### Twin Turn and the app icon
+### Inky and the app icon
 
-- `TwinTurn.swift` draws the mark as a SwiftUI `Shape` pair from the two drawings of `clients/desktop/src/shell/BrandMark.tsx` (the 24 unit mark and the 16 px micro mark). The paths and the cut are the same numbers.
-- One ink in the chrome: the gate shows the mark at 40 pt in `ink`. Two inks on a brand surface: the head of Settings (16 pt) and the app icon.
-- `Helyx/Assets.xcassets/AppIcon.appiconset` holds one 1024 by 1024 PNG. It is the two-ink mark on the light tile `#fdfcfc`, full-bleed and square: iOS cuts the corners, so the PNG has no superellipse, no shadow, and no alpha. The mark takes the same share of the tile as the desktop icon (50 of 72 units). Draw it from `clients/desktop/src-tauri/icons/icon.svg`. Add a dark variant on `#181817` with the back strand in `#96aef7`.
+- Use the paths in `clients/desktop/src/shell/BrandMark.tsx`. Use the small drawing below 20 pt.
+- The pairing screen uses the 40 pt silhouette in the text color. Settings uses the 16 pt brand mark. Inky has a dark body and Seafoam eyes in the light theme. In the dark theme the body is Seafoam and the eyes are deep teal.
+- `Helyx/Assets.xcassets/AppIcon.appiconset` holds a 1024 by 1024 RGB image. Use the same square artwork as `clients/mobile/assets/icon.png`. iOS applies the corner mask.
 
 ### Provider logos
 
@@ -229,7 +229,7 @@ The Inspector pane of the desktop, as a sheet in `shell`.
 
 The gate. It shows when the Keychain holds no paired server. Ground: `stage`.
 
-- **Top:** the Twin Turn mark at 40 pt in `ink`, the wordmark `Helyx` `Code`, the heading `Pair with your server`, and one sentence with the command `helyx pair --client iphone`. A quiet badge says that one link carries each route: `LAN · Tailscale`.
+- **Top:** the Inky mark at 40 pt in `ink`, the wordmark `Helyx` `Code`, the heading `Pair with your server`, and one sentence with the command `helyx pair --client iphone`. A quiet badge says that one link carries each route: `LAN · Tailscale`.
 - **Primary:** `Scan QR code`, an `ink` button of 50 pt at the foot. It opens the camera as a full-screen cover: a viewfinder with four corner marks, one caption, and `Cancel`. The camera ground is black in the two themes. The app asks for the camera only at this tap. When iOS refuses the camera, the cover shows one sentence and a button that opens the Settings app.
 - **Paste:** a mono field for a `helyx://pair` link, with `Paste`. A `helyx://pair` link that iOS opens goes to the same path (`Store.openURL`).
 - **Fallback:** `Use a local server address` opens two fields, the address and the server token, and `Connect`. This is the form of the first slice.
@@ -239,7 +239,7 @@ The gate. It shows when the Keychain holds no paired server. Ground: `stage`.
 
 ### 5.6 Settings
 
-A sheet in `stage`. The head has the two-ink Twin Turn mark at 16 pt, the wordmark, and the version.
+A sheet in `stage`. The head has the two-ink Inky mark at 16 pt, the wordmark, and the version.
 
 | Group | Rows |
 |---|---|
@@ -284,7 +284,7 @@ The Inspector has at most one pill in the bar for each contribution. With more t
 
 ## 7. Build order
 
-1. `Theme.swift`, the color sets, the fonts, `TwinTurn`, `ProviderLogo`, and the app icon.
+1. `Theme.swift`, the color sets, the fonts, `Inky`, `ProviderLogo`, and the app icon.
 2. `ThreadListView` in place of `SessionsView`: sections, rows, swipe triage, the toast, search.
 3. `ThreadView` in place of `SessionView`: the bar, the transcript styles, the composer, the ask card.
 4. `ModelSheet`, then `PairingView` with the scan and the routes.

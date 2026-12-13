@@ -25,11 +25,10 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 .i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .i.s { width: 12px; height: 12px; }
 
-/* Twin Turn, the mark of Helyx. One ink in the chrome. Two inks on a brand surface. */
-.brandmark { flex: none; fill: none; stroke: currentColor; stroke-linecap: round; }
-.brandmark.brand .front { stroke: #faab35; }
-.brandmark.brand .back { stroke: #2c3ac3; }
-:root[data-theme="dark"] .brandmark.brand .back { stroke: #96aef7; }
+/* Inky follows the theme independently of the attention colors. */
+.brandmark { flex: none; fill: currentColor; }
+.brandmark.brand { fill: var(--brand-body); }
+.brandmark.brand .eyes { fill: var(--brand-eyes); }
 
 /* The logo of a provider: 14 px, in the colors of its vendor, or in the ink of the text. */
 .plogo { width: 14px; height: 14px; flex: none; fill: currentColor; }

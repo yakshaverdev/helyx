@@ -322,9 +322,13 @@ describe("the sidebar", () => {
 });
 
 describe("the mark of Helyx", () => {
-  it("is one ink in the chrome and two inks on a brand surface", () => {
-    expect(renderToStaticMarkup(<BrandMark />)).toContain('class="brandmark ink"');
-    expect(renderToStaticMarkup(<BrandMark tone="brand" />)).toContain('class="brandmark brand"');
+  it("cuts out the eyes in the chrome and colors them on brand surfaces", () => {
+    const plain = renderToStaticMarkup(<BrandMark />);
+    const brand = renderToStaticMarkup(<BrandMark tone="brand" />);
+    expect(plain).toContain('class="brandmark ink"');
+    expect(plain).toContain('fill-rule="evenodd"');
+    expect(brand).toContain('class="brandmark brand"');
+    expect(brand).toContain('class="eyes"');
   });
 
   it("uses the micro drawing below 20 px", () => {

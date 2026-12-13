@@ -39,7 +39,7 @@ The Zero Rule holds. With no product, the `Projects` section, the product chips,
 
 ### 1. Hero: the new-thread stage
 
-- The composition is in the center of the stage: the two-ink Twin Turn mark at 40 px, the heading (600, 26 px, -0.02em), the composer card, then the quick links. The product gives the heading `What should we build?`. With no product, the shell says `What should we work on?`.
+- The composition is in the center of the stage: the Inky mark at 40 px, the heading (600, 26 px, -0.02em), the composer card, then the quick links. The product gives the heading `What should we build?`. With no product, the shell says `What should we work on?`.
 - The composer card is 680 px at most, `float` with a 1 px `line` border, a 14 px radius, and the hero shadow. In a thread, the same card docks at the bottom with the rest shadow.
 - **Bar:** `+` (attach or cite) on the left. On the right: the Model chip (`logo`, name, `· level`), then Send. Send becomes Stop while a turn runs.
 - **Target strip:** the lower part of the card, in `tray` tone, under a `rule` line.
@@ -100,7 +100,7 @@ A docked column of 264 px in `shell` tone, with sheets in `stage` tone: `Server`
 
 Version 2 changes these rules. Accept each one and update `DESIGN.md`, or reject it and correct the comp.
 
-1. **New thread.** A centered hero with a heading replaces the quiet stage with a low composer. The hero is a third brand surface for the two-ink mark.
+1. **New thread.** A centered hero with a heading replaces the quiet stage with a low composer. The hero is a third brand surface for the Inky mark.
 2. **Sidebar.** It gets `New thread`, three nav rows, and a foot. Settings moves from the titlebar to the foot. The width is 260 px, not 248 px. The Activity filter replaces the `Needs you` queue.
 3. **Thread row.** Two lines for each row, with a provider logo and a status word. `DESIGN.md` allows one line and no logo in a row.
 4. **Target strip.** The context strip moves into the composer card. Mode is a segmented control.

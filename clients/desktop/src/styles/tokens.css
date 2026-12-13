@@ -32,6 +32,9 @@
   --ink-3: #646361;
   --on-ink: #fcfcfb;
 
+  --brand-body: #0c2520;
+  --brand-eyes: #83e4c4;
+
   /* The move parameters. Marigold: your move. Ultramarine: the agent's move. */
   --move-you: #faab35;
   --move-you-ink: #944f04;
@@ -107,6 +110,9 @@
   --ink-2: #bbbab8;
   --ink-3: #9c9b99;
   --on-ink: #161615;
+
+  --brand-body: #83e4c4;
+  --brand-eyes: #0c3934;
 
   --move-you: #faab35;
   --move-you-ink: #f9bb51;

@@ -163,7 +163,7 @@ The approved v2 design is in `docs/features/helyx-desktop-v2-design.md`, with th
 
 ### Surfaces
 
-- **New thread:** a centered hero on the stage. It has the two-ink mark at 40 px, a heading, the composer card (680 px at most, 14 px radius), and quiet quick links. In a thread, the same card docks at the bottom.
+- **New thread:** a centered hero on the stage. It has the Inky mark at 40 px, a heading, the composer card (680 px at most, 14 px radius), and quiet quick links. In a thread, the same card docks at the bottom.
 - **Sidebar:** 260 px. `New thread`, `Search`, `Scheduled`, the thread groups of the product, then a foot with the server switcher and Settings. A thread row has two lines.
 - **Composer:** `+` on the left. The Model chip with the thinking level and Send or Stop on the right. The target strip is the lower part of the card: `Runs on`, the chips of the product, the context meter, and the `Build` / `Plan` segmented control.
 - **Model popover:** 462 by 348 px at most, with three panes. A 44 px rail with Favorites and one tab for each provider. A model list with search and `Show more` for the earlier models. A `Thinking level` pane. The access selector of the product is in the foot. An elevated access mode also shows as a filled shield on the composer bar.

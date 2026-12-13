@@ -50,7 +50,7 @@ const config: ExpoConfig = {
   },
   android: {
     package: "dev.helyx.mobile",
-    adaptiveIcon: { foregroundImage: "./assets/adaptive-icon.png", backgroundColor: "#fdfcfc" },
+    adaptiveIcon: { foregroundImage: "./assets/adaptive-icon.png", backgroundColor: "#83e4c4" },
     permissions: ["android.permission.CAMERA", "android.permission.RECORD_AUDIO", "android.permission.INTERNET"],
     intentFilters: [
       {
@@ -61,7 +61,7 @@ const config: ExpoConfig = {
     ],
   },
   plugins: [
-    ["expo-splash-screen", { backgroundColor: "#fdfcfc", image: "./assets/icon.png", resizeMode: "contain" }],
+    ["expo-splash-screen", { backgroundColor: "#83e4c4", image: "./assets/adaptive-icon.png", resizeMode: "contain" }],
     "expo-secure-store",
     "expo-font",
     "expo-updates",

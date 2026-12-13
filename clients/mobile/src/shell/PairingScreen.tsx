@@ -1,4 +1,4 @@
-// The gate. It shows while the phone holds no paired server: the Twin Turn
+// The gate. It shows while the phone holds no paired server: the Inky
 // mark, Scan QR code at the foot, a field to paste a `helyx://pair` link, the
 // routes of the link, and the fallback of a local server address.
 

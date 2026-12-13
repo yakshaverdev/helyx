@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-11T14:13:17Z",
+  "generatedAt": "2026-12-13T09:34:00Z",
   "title": "Design System: Helyx",
   "extensions": {
     "colorMeta": {
@@ -22,27 +22,77 @@
       "you-dark": {
         "role": "primary",
         "displayName": "Marigold (dark)",
-        "canonical": "oklch(0.8 0.155 72)"
+        "canonical": "oklch(0.8 0.155 72)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
       },
       "you-ink": {
         "role": "primary",
         "displayName": "Marigold Ink",
-        "canonical": "oklch(0.5 0.118 58)"
+        "canonical": "oklch(0.5 0.118 58)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
       },
       "you-ink-dark": {
         "role": "primary",
         "displayName": "Marigold Ink (dark)",
-        "canonical": "oklch(0.83 0.14 78)"
+        "canonical": "oklch(0.83 0.14 78)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
       },
       "you-line": {
         "role": "primary",
         "displayName": "Marigold Edge",
-        "canonical": "oklch(0.66 0.15 62)"
+        "canonical": "oklch(0.66 0.15 62)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
       },
       "you-line-dark": {
         "role": "primary",
         "displayName": "Marigold Edge (dark)",
-        "canonical": "oklch(0.6 0.12 72)"
+        "canonical": "oklch(0.6 0.12 72)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
       },
       "agent": {
         "role": "primary",
@@ -62,37 +112,107 @@
       "agent-dark": {
         "role": "primary",
         "displayName": "Ultramarine (dark)",
-        "canonical": "oklch(0.76 0.11 270)"
+        "canonical": "oklch(0.76 0.11 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
       },
       "agent-line": {
         "role": "primary",
         "displayName": "Ultramarine Edge",
-        "canonical": "oklch(0.62 0.15 270)"
+        "canonical": "oklch(0.62 0.15 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
       },
       "agent-line-dark": {
         "role": "primary",
         "displayName": "Ultramarine Edge (dark)",
-        "canonical": "oklch(0.55 0.15 270)"
+        "canonical": "oklch(0.55 0.15 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
       },
       "stage": {
         "role": "neutral",
         "displayName": "Sheet",
-        "canonical": "oklch(0.992 0.001 85)"
+        "canonical": "oklch(0.992 0.001 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "stage-dark": {
         "role": "neutral",
         "displayName": "Sheet (dark)",
-        "canonical": "oklch(0.208 0.002 85)"
+        "canonical": "oklch(0.208 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "shell": {
         "role": "neutral",
         "displayName": "Frame",
-        "canonical": "oklch(0.966 0.002 85)"
+        "canonical": "oklch(0.966 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "shell-dark": {
         "role": "neutral",
         "displayName": "Frame (dark)",
-        "canonical": "oklch(0.174 0.002 85)"
+        "canonical": "oklch(0.174 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "ink": {
         "role": "neutral",
@@ -112,43 +232,687 @@
       "ink-dark": {
         "role": "neutral",
         "displayName": "Ink (dark)",
-        "canonical": "oklch(0.94 0.002 85)"
+        "canonical": "oklch(0.94 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "ink-2": {
         "role": "neutral",
         "displayName": "Ink Two",
-        "canonical": "oklch(0.4 0.003 85)"
+        "canonical": "oklch(0.4 0.003 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "ink-2-dark": {
         "role": "neutral",
         "displayName": "Ink Two (dark)",
-        "canonical": "oklch(0.79 0.003 85)"
+        "canonical": "oklch(0.79 0.003 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "ink-3": {
         "role": "neutral",
         "displayName": "Ink Three",
-        "canonical": "oklch(0.5 0.003 85)"
+        "canonical": "oklch(0.5 0.003 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "ink-3-dark": {
         "role": "neutral",
         "displayName": "Ink Three (dark)",
-        "canonical": "oklch(0.69 0.003 85)"
+        "canonical": "oklch(0.69 0.003 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "line": {
         "role": "neutral",
         "displayName": "Float Line",
-        "canonical": "oklch(0.87 0.002 85)"
+        "canonical": "oklch(0.87 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
       },
       "line-dark": {
         "role": "neutral",
         "displayName": "Float Line (dark)",
-        "canonical": "oklch(0.36 0.003 85)"
+        "canonical": "oklch(0.36 0.003 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "block": {
+        "role": "neutral",
+        "displayName": "Tonal block",
+        "canonical": "oklch(0.966 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "float": {
+        "role": "neutral",
+        "displayName": "Floating surface",
+        "canonical": "oklch(1 0 0)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "hover": {
+        "role": "neutral",
+        "displayName": "Hover",
+        "canonical": "oklch(0.94 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "selected": {
+        "role": "neutral",
+        "displayName": "Selected row",
+        "canonical": "oklch(0.915 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "hover-f": {
+        "role": "neutral",
+        "displayName": "Floating surface hover",
+        "canonical": "oklch(0.955 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "selected-f": {
+        "role": "neutral",
+        "displayName": "Floating surface selection",
+        "canonical": "oklch(0.925 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "desk": {
+        "role": "neutral",
+        "displayName": "Window backdrop",
+        "canonical": "oklch(0.925 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Row divider",
+        "canonical": "oklch(0.91 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "on-ink": {
+        "role": "neutral",
+        "displayName": "Text on ink",
+        "canonical": "oklch(0.99 0.001 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "you-soft": {
+        "role": "primary",
+        "displayName": "Soft marigold",
+        "canonical": "oklch(0.955 0.042 85)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
+      },
+      "on-you": {
+        "role": "primary",
+        "displayName": "Text on marigold",
+        "canonical": "oklch(0.22 0.03 60)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
+      },
+      "agent-soft": {
+        "role": "primary",
+        "displayName": "Soft ultramarine",
+        "canonical": "oklch(0.955 0.02 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
+      },
+      "on-agent": {
+        "role": "primary",
+        "displayName": "Text on ultramarine",
+        "canonical": "oklch(0.985 0.004 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
+      },
+      "add-ink": {
+        "role": "tertiary",
+        "displayName": "Added line text",
+        "canonical": "oklch(0.44 0.11 150)",
+        "tonalRamp": [
+          "#030f05",
+          "#122d19",
+          "#134924",
+          "#15632f",
+          "#25984d",
+          "#75d78d",
+          "#bae4c1",
+          "#daf8df"
+        ]
+      },
+      "add-bg": {
+        "role": "tertiary",
+        "displayName": "Added line background",
+        "canonical": "oklch(0.95 0.045 150)",
+        "tonalRamp": [
+          "#030f05",
+          "#122d19",
+          "#134924",
+          "#15632f",
+          "#25984d",
+          "#75d78d",
+          "#bae4c1",
+          "#daf8df"
+        ]
+      },
+      "del-ink": {
+        "role": "tertiary",
+        "displayName": "Removed line text",
+        "canonical": "oklch(0.49 0.17 27)",
+        "tonalRamp": [
+          "#160605",
+          "#3f1917",
+          "#622826",
+          "#ac2724",
+          "#ca5551",
+          "#fc928a",
+          "#fec8c3",
+          "#fee9e6"
+        ]
+      },
+      "del-bg": {
+        "role": "tertiary",
+        "displayName": "Removed line background",
+        "canonical": "oklch(0.95 0.024 25)",
+        "tonalRamp": [
+          "#160605",
+          "#3f1917",
+          "#622826",
+          "#ac2724",
+          "#ca5551",
+          "#fc928a",
+          "#fec8c3",
+          "#fee9e6"
+        ]
+      },
+      "block-dark": {
+        "role": "neutral",
+        "displayName": "Tonal block (dark)",
+        "canonical": "oklch(0.245 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "float-dark": {
+        "role": "neutral",
+        "displayName": "Floating surface (dark)",
+        "canonical": "oklch(0.25 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "hover-dark": {
+        "role": "neutral",
+        "displayName": "Hover (dark)",
+        "canonical": "oklch(0.25 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "selected-dark": {
+        "role": "neutral",
+        "displayName": "Selected row (dark)",
+        "canonical": "oklch(0.29 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "hover-f-dark": {
+        "role": "neutral",
+        "displayName": "Floating surface hover (dark)",
+        "canonical": "oklch(0.29 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "selected-f-dark": {
+        "role": "neutral",
+        "displayName": "Floating surface selection (dark)",
+        "canonical": "oklch(0.315 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "desk-dark": {
+        "role": "neutral",
+        "displayName": "Window backdrop (dark)",
+        "canonical": "oklch(0.13 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "rule-dark": {
+        "role": "neutral",
+        "displayName": "Row divider (dark)",
+        "canonical": "oklch(0.31 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "on-ink-dark": {
+        "role": "neutral",
+        "displayName": "Text on ink (dark)",
+        "canonical": "oklch(0.2 0.002 85)",
+        "tonalRamp": [
+          "#191817",
+          "#484746",
+          "#646361",
+          "#999896",
+          "#d5d4d3",
+          "#e3e3e1",
+          "#f4f4f2",
+          "#fdfcfc"
+        ]
+      },
+      "you-soft-dark": {
+        "role": "primary",
+        "displayName": "Soft marigold (dark)",
+        "canonical": "oklch(0.3 0.05 72)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
+      },
+      "on-you-dark": {
+        "role": "primary",
+        "displayName": "Text on marigold (dark)",
+        "canonical": "oklch(0.22 0.03 60)",
+        "tonalRamp": [
+          "#25170c",
+          "#5c3203",
+          "#944f04",
+          "#d27908",
+          "#e7a13c",
+          "#faab35",
+          "#f9bb51",
+          "#fdefd1"
+        ]
+      },
+      "agent-soft-dark": {
+        "role": "primary",
+        "displayName": "Soft ultramarine (dark)",
+        "canonical": "oklch(0.29 0.07 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
+      },
+      "on-agent-dark": {
+        "role": "primary",
+        "displayName": "Text on ultramarine (dark)",
+        "canonical": "oklch(0.2 0.04 270)",
+        "tonalRamp": [
+          "#0f1528",
+          "#1e284e",
+          "#2c3ac3",
+          "#5069c8",
+          "#647ee0",
+          "#96aef7",
+          "#c5d2fb",
+          "#ebf0fe"
+        ]
+      },
+      "add-ink-dark": {
+        "role": "tertiary",
+        "displayName": "Added line text (dark)",
+        "canonical": "oklch(0.8 0.14 150)",
+        "tonalRamp": [
+          "#030f05",
+          "#122d19",
+          "#134924",
+          "#15632f",
+          "#25984d",
+          "#75d78d",
+          "#bae4c1",
+          "#daf8df"
+        ]
+      },
+      "add-bg-dark": {
+        "role": "tertiary",
+        "displayName": "Added line background (dark)",
+        "canonical": "oklch(0.27 0.05 150)",
+        "tonalRamp": [
+          "#030f05",
+          "#122d19",
+          "#134924",
+          "#15632f",
+          "#25984d",
+          "#75d78d",
+          "#bae4c1",
+          "#daf8df"
+        ]
+      },
+      "del-ink-dark": {
+        "role": "tertiary",
+        "displayName": "Removed line text (dark)",
+        "canonical": "oklch(0.77 0.13 25)",
+        "tonalRamp": [
+          "#160605",
+          "#3f1917",
+          "#622826",
+          "#ac2724",
+          "#ca5551",
+          "#fc928a",
+          "#fec8c3",
+          "#fee9e6"
+        ]
+      },
+      "del-bg-dark": {
+        "role": "tertiary",
+        "displayName": "Removed line background (dark)",
+        "canonical": "oklch(0.27 0.06 25)",
+        "tonalRamp": [
+          "#160605",
+          "#3f1917",
+          "#622826",
+          "#ac2724",
+          "#ca5551",
+          "#fc928a",
+          "#fec8c3",
+          "#fee9e6"
+        ]
+      },
+      "brand-body": {
+        "role": "secondary",
+        "displayName": "Inky body",
+        "canonical": "#0c2520",
+        "tonalRamp": [
+          "#0c2520",
+          "#0c3934",
+          "#15584e",
+          "#27806e",
+          "#44a990",
+          "#64c9ab",
+          "#83e4c4",
+          "#d1f7e9"
+        ]
+      },
+      "brand-eyes": {
+        "role": "secondary",
+        "displayName": "Seafoam eyes",
+        "canonical": "#83e4c4",
+        "tonalRamp": [
+          "#0c2520",
+          "#0c3934",
+          "#15584e",
+          "#27806e",
+          "#44a990",
+          "#64c9ab",
+          "#83e4c4",
+          "#d1f7e9"
+        ]
+      },
+      "brand-body-dark": {
+        "role": "secondary",
+        "displayName": "Seafoam body (dark)",
+        "canonical": "#83e4c4",
+        "tonalRamp": [
+          "#0c2520",
+          "#0c3934",
+          "#15584e",
+          "#27806e",
+          "#44a990",
+          "#64c9ab",
+          "#83e4c4",
+          "#d1f7e9"
+        ]
+      },
+      "brand-eyes-dark": {
+        "role": "secondary",
+        "displayName": "Deep teal eyes (dark)",
+        "canonical": "#0c3934",
+        "tonalRamp": [
+          "#0c2520",
+          "#0c3934",
+          "#15584e",
+          "#27806e",
+          "#44a990",
+          "#64c9ab",
+          "#83e4c4",
+          "#d1f7e9"
+        ]
       }
     },
     "typographyMeta": {
       "heading": {
         "displayName": "Heading",
         "purpose": "The title of a Stage view and of a settings page."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "The question on an ask card."
       },
       "body": {
         "displayName": "Body",
@@ -157,6 +921,10 @@
       "ui": {
         "displayName": "UI",
         "purpose": "Rows, menus, settings."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Section labels, group names, chips, tabs and the context strip."
       },
       "meta": {
         "displayName": "Meta",
@@ -186,6 +954,31 @@
         "name": "composer",
         "value": "0 1px 2px rgba(0,0,0,0.05)",
         "purpose": "The composer at rest on the stage."
+      },
+      {
+        "name": "composer-dark",
+        "value": "0 1px 2px rgba(0,0,0,0.3)",
+        "purpose": "The composer at rest in the dark theme."
+      },
+      {
+        "name": "window",
+        "value": "0 1px 2px rgba(25,24,23,0.08),0 24px 60px -20px rgba(25,24,23,0.28)",
+        "purpose": "The window in the light design preview."
+      },
+      {
+        "name": "window-dark",
+        "value": "0 1px 2px rgba(0,0,0,0.5),0 24px 60px -20px rgba(0,0,0,0.8)",
+        "purpose": "The window in the dark design preview."
+      },
+      {
+        "name": "hero",
+        "value": "0 1px 2px rgba(25,24,23,0.05),0 14px 36px -14px rgba(25,24,23,0.2)",
+        "purpose": "The new thread composer in the light theme."
+      },
+      {
+        "name": "hero-dark",
+        "value": "0 1px 2px rgba(0,0,0,0.4),0 18px 40px -14px rgba(0,0,0,0.7)",
+        "purpose": "The new thread composer in the dark theme."
       }
     ],
     "motion": [
@@ -227,6 +1020,22 @@
       {
         "name": "stage-card-rest",
         "value": "780px (stage container)"
+      },
+      {
+        "name": "stage-table-value",
+        "value": "700px (stage container)"
+      },
+      {
+        "name": "stage-table-company",
+        "value": "540px (stage container)"
+      },
+      {
+        "name": "inspector-rail",
+        "value": "1100px"
+      },
+      {
+        "name": "composer-details",
+        "value": "600px (composer container)"
       }
     ]
   },
@@ -237,7 +1046,7 @@
       "refersTo": "thread-row",
       "description": "One line: mark, title, time. The dot means your move.",
       "html": "<button class=\"ds-row\"><span class=\"ds-dot\"></span><span class=\"ds-t\">Fix auth race in pairing</span><span class=\"ds-m\">2m</span></button>",
-      "css": ".ds-row{display:grid;grid-template-columns:14px 1fr auto;align-items:center;gap:6px;width:240px;height:30px;padding:0 8px;border:0;border-radius:7px;background:none;color:#484746;font:400 13px/1.4 'Hanken Grotesk',system-ui,sans-serif;text-align:left;cursor:pointer}.ds-row:hover{background:#ecebea;color:#191817}.ds-row:focus-visible{outline:2px solid #191817;outline-offset:1px}.ds-dot{width:7px;height:7px;border-radius:50%;background:#faab35;box-shadow:0 0 0 1px #d27908}.ds-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ds-m{font-size:11.5px;color:#646361;font-variant-numeric:tabular-nums}"
+      "css": ".ds-row{display:grid;grid-template-columns:14px 1fr auto;align-items:center;gap:6px;width:240px;height:30px;padding:0 8px;border:0;border-radius:7px;background:none;color:var(--ink-2,#484746);font:400 13px/1.4 'Hanken Grotesk',system-ui,sans-serif;text-align:left;cursor:pointer}.ds-row:hover{background:var(--hover,#ecebea);color:var(--ink,#191817)}.ds-row:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}.ds-dot{width:7px;height:7px;border-radius:50%;background:var(--you,#faab35);box-shadow:0 0 0 1px var(--you-line,#d27908)}.ds-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ds-m{font-size:11.5px;color:var(--ink-3,#646361);font-variant-numeric:tabular-nums}"
     },
     {
       "name": "Your-move button",
@@ -245,15 +1054,14 @@
       "refersTo": "button-your-move",
       "description": "The primary answer of an ask. The only marigold fill in the window.",
       "html": "<button class=\"ds-btn-you\">Approve</button>",
-      "css": ".ds-btn-you{height:30px;padding:0 12px;border:0;border-radius:8px;background:#faab35;color:#25170c;box-shadow:inset 0 0 0 1px #d27908;font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer;transition:transform 120ms cubic-bezier(.2,.8,.2,1)}.ds-btn-you:active{transform:scale(.98)}.ds-btn-you:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+      "css": ".ds-btn-you{height:30px;padding:0 12px;border:0;border-radius:8px;background:var(--you,#faab35);color:var(--on-you,#25170c);box-shadow:inset 0 0 0 1px var(--you-line,#d27908);font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer;transition:transform 120ms cubic-bezier(.2,.8,.2,1)}.ds-btn-you:active{transform:scale(.98)}.ds-btn-you:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}"
     },
     {
       "name": "Primary button",
       "kind": "button",
-      "refersTo": "button-send",
-      "description": "Ink fill. One for each surface: Send, Commit.",
+      "description": "Commit changes in the Changes pane.",
       "html": "<button class=\"ds-btn-ink\">Commit</button>",
-      "css": ".ds-btn-ink{height:30px;padding:0 12px;border:0;border-radius:8px;background:#191817;color:#fcfcfb;font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer;transition:transform 120ms cubic-bezier(.2,.8,.2,1)}.ds-btn-ink:active{transform:scale(.98)}.ds-btn-ink:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+      "css": ".ds-btn-ink{height:30px;padding:0 12px;border:0;border-radius:8px;background:var(--ink,#191817);color:var(--on-ink,#fcfcfb);font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer;transition:transform 120ms cubic-bezier(.2,.8,.2,1)}.ds-btn-ink:active{transform:scale(.98)}.ds-btn-ink:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}"
     },
     {
       "name": "Quiet button",
@@ -261,7 +1069,7 @@
       "refersTo": "button-quiet",
       "description": "A second action on a floating surface.",
       "html": "<button class=\"ds-btn-quiet\">Push</button>",
-      "css": ".ds-btn-quiet{height:30px;padding:0 12px;border:0;border-radius:8px;background:#f1f0ef;color:#191817;font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer}.ds-btn-quiet:hover{background:#e7e6e5}.ds-btn-quiet:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+      "css": ".ds-btn-quiet{height:30px;padding:0 12px;border:0;border-radius:8px;background:var(--hover-f,#f1f0ef);color:var(--ink,#191817);font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer}.ds-btn-quiet:hover{background:var(--selected-f,#e7e6e5)}.ds-btn-quiet:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}"
     },
     {
       "name": "Chip",
@@ -269,23 +1077,45 @@
       "refersTo": "chip",
       "description": "Text with a chevron. No outline. Model and Effort.",
       "html": "<button class=\"ds-chip\">Kestrel Large 4 <svg viewBox=\"0 0 16 16\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3.5 6 8 10.5 12.5 6\"/></svg></button>",
-      "css": ".ds-chip{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 7px;border:0;border-radius:7px;background:none;color:#191817;font:500 12.5px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer}.ds-chip svg{color:#646361}.ds-chip:hover{background:#f1f0ef}.ds-chip:focus-visible{outline:2px solid #191817;outline-offset:1px}"
+      "css": ".ds-chip{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 7px;border:0;border-radius:7px;background:none;color:var(--ink,#191817);font:500 12.5px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer}.ds-chip svg{color:var(--ink-3,#646361)}.ds-chip:hover{background:var(--hover-f,#f1f0ef)}.ds-chip:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}"
     },
     {
       "name": "Field",
       "kind": "input",
-      "refersTo": "composer",
       "description": "Tonal fill, no border. Focus is a marigold edge: your move.",
-      "html": "<input class=\"ds-field\" placeholder=\"Paste the key\">",
-      "css": ".ds-field{height:32px;width:240px;padding:0 10px;border:0;border-radius:8px;background:#f4f4f2;color:#191817;font:400 13px/1 'Hanken Grotesk',system-ui,sans-serif;caret-color:#d27908;box-shadow:inset 0 0 0 1px transparent;transition:box-shadow 120ms}.ds-field::placeholder{color:#646361}.ds-field:focus{outline:none;box-shadow:inset 0 0 0 1px #d27908}"
+      "html": "<input class=\"ds-field\" aria-label=\"Key\" placeholder=\"Paste the key\">",
+      "css": ".ds-field{height:32px;width:240px;padding:0 10px;border:0;border-radius:8px;background:var(--block,#f4f4f2);color:var(--ink,#191817);font:400 13px/1 'Hanken Grotesk',system-ui,sans-serif;caret-color:var(--you-line,#d27908);box-shadow:inset 0 0 0 1px transparent;transition:box-shadow 120ms}.ds-field::placeholder{color:var(--ink-3,#646361)}.ds-field:focus{outline:none;box-shadow:inset 0 0 0 1px var(--you-line,#d27908)}"
     },
     {
       "name": "Working signal",
       "kind": "custom",
-      "refersTo": "button-stop",
       "description": "The agent's move: a ring that turns, and a tabular timer.",
       "html": "<span class=\"ds-work\"><span class=\"ds-ring\"></span>Working 18s</span>",
-      "css": ".ds-work{display:inline-flex;align-items:center;gap:6px;color:#2c3ac3;font:500 12px/1 'Hanken Grotesk',system-ui,sans-serif;font-variant-numeric:tabular-nums}.ds-ring{width:10px;height:10px;border-radius:50%;border:1.5px solid #647ee0;border-top-color:#2c3ac3;animation:ds-spin .9s linear infinite}@keyframes ds-spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ds-ring{animation:none;border-style:dotted;border-color:#2c3ac3}}"
+      "css": ".ds-work{display:inline-flex;align-items:center;gap:6px;color:var(--agent,#2c3ac3);font:500 12px/1 'Hanken Grotesk',system-ui,sans-serif;font-variant-numeric:tabular-nums}.ds-ring{width:10px;height:10px;border-radius:50%;border:1.5px solid var(--agent-line,#647ee0);border-top-color:var(--agent,#2c3ac3);animation:ds-spin .9s linear infinite}@keyframes ds-spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ds-ring{animation:none;border-style:dotted;border-color:var(--agent,#2c3ac3)}}"
+    },
+    {
+      "name": "Send button",
+      "kind": "button",
+      "refersTo": "button-send",
+      "description": "Send a prompt from the composer.",
+      "html": "<button type=\"button\" class=\"ds-send\" aria-label=\"Send\"><svg aria-hidden=\"true\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M8 12.75V3.5M4 7.5l4-4 4 4\" /></svg></button>",
+      "css": ".ds-send{width:28px;height:28px;display:grid;place-items:center;border:0;padding:0;border-radius:8px;background:var(--ink,#191817);color:var(--on-ink,#fcfcfb);cursor:pointer;transition:transform var(--fast,120ms)}.ds-send:active{transform:scale(.96)}.ds-send:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}@media(prefers-reduced-motion:reduce){.ds-send{transition:none}}"
+    },
+    {
+      "name": "Stop button",
+      "kind": "button",
+      "refersTo": "button-stop",
+      "description": "Interrupt the current turn.",
+      "html": "<button type=\"button\" class=\"ds-stop\" aria-label=\"Stop\"><svg aria-hidden=\"true\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4.5\" y=\"4.5\" width=\"7\" height=\"7\" rx=\"1.5\" fill=\"currentColor\" stroke=\"none\" /></svg></button>",
+      "css": ".ds-stop{width:28px;height:28px;display:grid;place-items:center;border:0;padding:0;border-radius:8px;background:var(--agent,#2c3ac3);color:var(--on-agent,#f9fafd);cursor:pointer;transition:transform var(--fast,120ms)}.ds-stop:active{transform:scale(.96)}.ds-stop:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}@media(prefers-reduced-motion:reduce){.ds-stop{transition:none}}"
+    },
+    {
+      "name": "Ask card",
+      "kind": "card",
+      "refersTo": "ask-card",
+      "description": "A question that needs your answer.",
+      "html": "<section class=\"ds-ask\"><h3>Allow this edit?</h3><p>Update the retry test.</p><button type=\"button\" class=\"ds-btn-you\">Approve</button> <button type=\"button\" class=\"ds-btn-quiet\">Decline</button></section>",
+      "css": ".ds-ask{padding:12px 14px;border:1px solid var(--you-line,#d27908);border-radius:12px;background:var(--float,#fff);color:var(--ink,#191817);box-shadow:var(--shadow,0 1px 2px rgba(25,24,23,0.06), 0 10px 28px -8px rgba(25,24,23,0.18));font:400 13px/1.45 \"Hanken Grotesk\",system-ui,sans-serif}.ds-ask h3{margin:0 0 6px;font-size:14.5px;line-height:1.35;font-weight:600}.ds-ask p{margin:0 0 10px;color:var(--ink-2,#484746)}.ds-btn-you{height:30px;padding:0 12px;border:0;border-radius:8px;background:var(--you,#faab35);color:var(--on-you,#25170c);box-shadow:inset 0 0 0 1px var(--you-line,#d27908);font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer;transition:transform 120ms cubic-bezier(.2,.8,.2,1)}.ds-btn-you:active{transform:scale(.98)}.ds-btn-you:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}.ds-btn-quiet{height:30px;padding:0 12px;border:0;border-radius:8px;background:var(--hover-f,#f1f0ef);color:var(--ink,#191817);font:500 13px/1 'Hanken Grotesk',system-ui,sans-serif;cursor:pointer}.ds-btn-quiet:hover{background:var(--selected-f,#e7e6e5)}.ds-btn-quiet:focus-visible{outline:2px solid var(--ink,#191817);outline-offset:1px}"
     }
   ],
   "narrative": {
@@ -297,7 +1127,7 @@
       "One-line rows. A second line shows only a fact that differs from the default of its group.",
       "One refined grotesque with tabular figures. One monospace for code, paths, and diffs only.",
       "Motion shows a change of state in 120 to 180 ms. No motion decorates.",
-      "One mark for Helyx: Twin Turn. A provider shows its official logo in three places only: the provider rail, the Model chip, and Settings → Providers."
+      "Inky is the mark of Helyx. A provider shows its official logo in three places only: the provider rail, the Model chip, and Settings → Providers."
     ],
     "rules": [
       {
@@ -342,7 +1172,7 @@
       },
       {
         "name": "The Stage view contract",
-        "body": "A Stage view owns the center of the window. It gets the full stage: a heading row, then its content. It does not draw its own sidebar, titlebar, or composer. While a Stage view is open, the current thread docks to its right as a column in `shell`: a 40 px head with the title and the whose-move signal, the transcript, and the same composer with its context strip. The Stage view can contribute its selection to the context strip (`Contacts \u00b7 2 selected`), so the next prompt has that context. A record that the agent writes shows the ultramarine ring in its cell until the write ends. The proof is the Personal CRM view of the comp.",
+        "body": "A Stage view owns the center of the window. It gets the full stage: a heading row, then its content. It does not draw its own sidebar, titlebar, or composer. While a Stage view is open, the current thread docks to its right as a column in `shell`: a 40 px head with the title and the whose-move signal, the transcript, and the same composer with its context strip. The Stage view can contribute its selection to the context strip (`Contacts · 2 selected`), so the next prompt has that context. A record that the agent writes shows the ultramarine ring in its cell until the write ends. The proof is the Personal CRM view of the comp.",
         "section": "layout"
       },
       {
