@@ -84,7 +84,11 @@ case "$platform" in
   ios) build_ios ;;
   android) build_android ;;
   all)
-    [ "$(uname -s)" = Darwin ] && build_ios || echo "==> skip iOS: it needs macOS and Xcode"
+    if [ "$(uname -s)" = Darwin ]; then
+      build_ios
+    else
+      echo "==> skip iOS: it needs macOS and Xcode"
+    fi
     build_android
     ;;
   *) echo "usage: $0 [ios|android|all]" >&2; exit 2 ;;

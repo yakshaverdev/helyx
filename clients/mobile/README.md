@@ -75,9 +75,12 @@ To pair, run `helyx pair --client phone` on the server. Then scan its code, past
 
 The JS bundle can come from the Helyx server that the phone pairs with (ADR 0015, section 8).
 
-- Rebuild both native clients with the updated Rust bridge. Set `HELYX_UPDATES_URL` to `https://<paired-host>:<port>/ota/manifest` at build time. The device must trust the TLS certificate.
-- The app requests the signed manifest and reports launch health over the paired operator connection. Rust checks the Ed25519 signature. The app checks the version, platform, runtime and asset hash before reload. Expo checks the download against the SHA-256 hash.
-- The app requests notification permission after it connects. Push delivery needs an Expo project and platform credentials.
+- OTA updates are disabled by default. To enable them, rebuild both native clients with the updated Rust bridge and set:
+  - `HELYX_UPDATES_URL` to `https://<paired-host>:<port>/ota/manifest` (the device must trust the TLS certificate).
+  - `HELYX_UPDATES_CODE_SIGNING_CERT` to the local file path of a PEM-formatted X.509 certificate embedded at build time for `expo-updates` native manifest verification (optional `HELYX_UPDATES_CODE_SIGNING_KEYID`, default `main`).
+  - On the server, place the matching RSA private key PEM at `<data_dir>/mobile_bundles/expo_signing.pem` (or pass `expo_signing_key:` / `expo_signing_key_id:` to `Helyx.MobileBundle`) so `/ota/manifest` and rollback directives carry `expo-signature`.
+- The app requests the signed manifest and reports launch health over the paired operator connection. Rust checks the Ed25519 signature and pins the server signing key on first verified manifest. Native `expo-updates` verifies the RSA manifest signature and launch-asset SHA-256 before making a downloaded update eligible for launch.
+- The app requests notification permission after it connects. Push registration requires `EAS_PROJECT_ID` at build time plus platform credentials.
 - `src/lib/ota.ts` counts each launch before the product runs. A launch that stays up for 30 seconds clears the count. After two launches in a row that did not get healthy, the app starts in safe mode: the bare shell with no product, and a banner with `Roll back` (back to the embedded bundle, with a clean count) and `Repair chat` (a new thread with a repair prompt).
 
 ## Limits of this slice

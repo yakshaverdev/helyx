@@ -2,8 +2,9 @@ import type { ExpoConfig } from "expo/config";
 
 // The Helyx Code companion. expo-updates marks a downloaded bundle ready in
 // SQLite before JS runs, so only enable OTA when both HELYX_UPDATES_URL (HTTPS
-// with a CA-trusted cert) and HELYX_UPDATES_CODE_SIGNING_CERT (build-pinned
-// PEM cert for native pre-commit manifest verification) are configured.
+// with a CA-trusted cert) and HELYX_UPDATES_CODE_SIGNING_CERT (local file path
+// to the build-pinned PEM certificate file for native pre-commit manifest
+// verification) are configured.
 const updatesUrl = process.env.HELYX_UPDATES_URL;
 const updatesCodeSigningCert = process.env.HELYX_UPDATES_CODE_SIGNING_CERT;
 const updatesCodeSigningKeyId = process.env.HELYX_UPDATES_CODE_SIGNING_KEYID ?? "main";

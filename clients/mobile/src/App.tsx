@@ -155,8 +155,13 @@ function Root({ ready }: { ready: boolean }) {
     }
     const thread = /^helyx:\/\/thread\/([^/?#]+)/.exec(url);
     if (thread && navigation.isReady()) {
-      void store.openThread(decodeURIComponent(thread[1]));
-      navigation.navigate("Thread", { id: decodeURIComponent(thread[1]) });
+      try {
+        const id = decodeURIComponent(thread[1]);
+        void store.openThread(id);
+        navigation.navigate("Thread", { id });
+      } catch {
+        // Ignore malformed percent-encoding in deep links.
+      }
     }
   }, [url, store, state.phase]);
 

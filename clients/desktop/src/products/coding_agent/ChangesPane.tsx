@@ -108,10 +108,11 @@ export function ChangesPane({ api, arg }: InspectorDetailProps) {
           const checked = isSelected(f);
           return (
             <div key={f.path} className="file">
-              <div className="file-head">
+              <div className="file-row">
                 {scope === "uncommitted" && (
                   <input
                     type="checkbox"
+                    className="file-pick"
                     checked={checked}
                     aria-label={`Include ${f.path} in commit`}
                     onChange={(e) =>
