@@ -2,11 +2,12 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
-  import Helyx.Test.Idle
+  import Helyx.Test.Idle, only: [monitor: 1, start: 2, watch: 1, watch: 2]
   import Helyx.Test.SessionCase
 
-  alias Helyx.{Event, Session}
-  alias Helyx.Session.Server.{Flow, IdleStop}
+  alias Helyx.{Event, Message, Session}
+  alias Helyx.Session.Server.IdleStop
+  alias Helyx.Test.{SummaryPlugin, SummaryProvider}
 
   @moduletag :tmp_dir
 
@@ -42,6 +43,71 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     def info(_message, state), do: {:ok, [], state}
   end
 
+  defmodule DripSummaryProvider do
+    @moduledoc false
+    @behaviour Helyx.Provider
+    @behaviour Helyx.Provider.Loop
+
+    @done {:done, %{stop_reason: :end_turn, usage: nil}}
+
+    @impl Helyx.Provider
+    def id, do: "drip"
+
+    @impl Helyx.Provider
+    def init(model, _tools, opts) do
+      {:ok, %{Helyx.Provider.Loop.new(__MODULE__, model, opts) | opts: opts}}
+    end
+
+    @impl Helyx.Provider
+    defdelegate request(request, from, state), to: Helyx.Provider.Loop
+
+    @impl Helyx.Provider
+    def info(message, state), do: Helyx.Provider.Loop.info(message, state)
+
+    @impl Helyx.Provider.Loop
+    def stream(_model, %Helyx.Context{system: "SUMMARIZE", messages: [message]}, opts) do
+      case Message.text(message) do
+        "drip" ->
+          notify = Keyword.fetch!(opts, :notify)
+
+          stream =
+            Stream.resource(
+              fn ->
+                send(notify, {:summary_stream, self()})
+                :open
+              end,
+              fn
+                :closed ->
+                  {:halt, :closed}
+
+                :open ->
+                  receive do
+                    {:chunk, text} -> {[{:text_delta, text}], :open}
+                    :done -> {[@done], :closed}
+                  end
+              end,
+              fn _ -> :ok end
+            )
+
+          {:ok, stream}
+
+        _other ->
+          {:ok, [{:text_delta, "the summary"}, @done]}
+      end
+    end
+
+    def stream(_model, %Helyx.Context{messages: messages}, _opts) do
+      lines = Enum.map_join(messages, "\n", &"#{&1.role}:#{Message.text(&1)}")
+      {:ok, [{:text_delta, lines}, @done]}
+    end
+  end
+
+  defp stop_watch(watcher) do
+    ref = Process.monitor(watcher)
+    send(watcher, :stop)
+    assert_receive {:DOWN, ^ref, :process, ^watcher, _reason}, wait_ms()
+  end
+
   test "terminates an unattended silent turn and allows idle unload", %{tmp_dir: dir} do
     core =
       start_core([SilentProvider],
@@ -52,10 +118,12 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
 
     {:ok, session} = start(core, model: "silent/hang", provider_opts: [notify: self()])
     {session_pid, session_ref} = monitor(session)
+    watcher = watch(session)
 
     :ok = Session.prompt(session, "go")
     assert_receive {:provider_pid, provider_pid}, wait_ms()
     provider_ref = Process.monitor(provider_pid)
+    stop_watch(watcher)
 
     assert_receive {:DOWN, ^provider_ref, :process, ^provider_pid,
                     {:shutdown, :turn_inactivity_timeout}},
@@ -71,44 +139,36 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
 
   test "streaming activity resets the inactivity timer so an active unattended turn finishes",
        %{tmp_dir: dir} do
-    core = start_core([SilentProvider], sessions_dir: dir, turn_inactivity_ms: 5_000)
+    core =
+      start_core([SilentProvider],
+        sessions_dir: dir,
+        turn_inactivity_ms: 300,
+        idle_stop_ms: 80
+      )
+
     {:ok, session} = start(core, model: "silent/drip", provider_opts: [notify: self()])
+    {session_pid, session_ref} = monitor(session)
+    watcher = watch(session)
 
     :ok = Session.prompt(session, "go")
     assert_receive {:provider_pid, provider_pid}, wait_ms()
+    provider_ref = Process.monitor(provider_pid)
+    stop_watch(watcher)
 
-    wait_until(fn -> inactivity_timer(session) != nil end, wait_ms(), "timer to arm")
-    ref1 = inactivity_timer(session)
-
-    send(provider_pid, {:delta, "hi "})
-
-    wait_until(
-      fn -> (ref = inactivity_timer(session)) != nil and ref != ref1 end,
-      wait_ms(),
-      "timer to reset on first delta"
-    )
-
-    ref2 = inactivity_timer(session)
-    send(provider_pid, {:delta, "there"})
-
-    wait_until(
-      fn -> (ref = inactivity_timer(session)) != nil and ref != ref2 end,
-      wait_ms(),
-      "timer to reset on second delta"
-    )
+    for chunk <- ["a-", "b-", "c-", "d"] do
+      refute_receive {:DOWN, ^provider_ref, :process, ^provider_pid, _}, 100
+      send(provider_pid, {:delta, chunk})
+    end
 
     send(provider_pid, :done)
 
-    wait_until(
-      fn ->
-        match?(%Flow.Idle{}, state(session).phase) and length(state(session).transcript) == 2
-      end,
-      wait_ms(),
-      "active unattended turn to finish"
-    )
+    assert_receive {:DOWN, ^session_ref, :process, ^session_pid, {:shutdown, :idle}}, wait_ms()
 
-    assert inactivity_timer(session) == nil
-    assert [_, %{content: [%{text: "hi there"}]}] = state(session).transcript
+    assert {:ok, resumed, _origin} = Helyx.Sessions.resume(core, id: session.id)
+    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+    assert snapshot.turn == nil
+    assert [_, %{role: :assistant} = answer] = snapshot.messages
+    assert Message.text(answer) == "a-b-c-d"
   end
 
   test "does not kill a turn while a live subscriber is watching, and arms once unsubscribed" do
@@ -120,42 +180,134 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     assert_receive {:provider_pid, provider_pid}, wait_ms()
     provider_ref = Process.monitor(provider_pid)
 
-    Process.sleep(220)
-    assert Process.alive?(provider_pid)
-    assert inactivity_timer(session) == nil
+    refute_receive {:DOWN, ^provider_ref, :process, ^provider_pid, _}, 220
 
     # Once unattended, the timer arms and ends the hung turn cleanly.
-    unwatch(watcher, session)
+    stop_watch(watcher)
 
     assert_receive {:DOWN, ^provider_ref, :process, ^provider_pid,
                     {:shutdown, :turn_inactivity_timeout}},
                    wait_ms()
 
-    wait_until(
-      fn -> match?(%Flow.Idle{provider: :none}, state(session).phase) end,
-      wait_ms(),
-      "session to return to idle"
-    )
+    assert :ok = Session.abort(session)
+    {:ok, snapshot, _ref} = Session.subscribe(session)
+    assert snapshot.turn == nil
   end
 
-  test "does not arm the inactivity timer while an ask is open" do
-    core = start_core([Helyx.Test.Provider, Helyx.Test.Tool.Ask], turn_inactivity_ms: 100)
+  test "does not arm the inactivity timer while an ask is open", %{tmp_dir: dir} do
+    core =
+      start_core([Helyx.Test.Provider, Helyx.Test.Tool.Ask],
+        sessions_dir: dir,
+        turn_inactivity_ms: 100,
+        idle_stop_ms: 50
+      )
+
     {:ok, session} = start(core, model: "test/ask")
+    {session_pid, session_ref} = monitor(session)
     watcher = watch(session, answers: true)
 
     :ok = Session.prompt(session, "go")
     assert %Event{data: %{ask_id: ask_id}} = List.last(collect_until(:ask))
 
     # Even if the subscriber disconnects while an ask is open, the turn waits.
-    unwatch(watcher, session)
-    Process.sleep(220)
-    assert match?(%Flow.Live{}, state(session).phase)
-    assert inactivity_timer(session) == nil
+    stop_watch(watcher)
+    refute_receive {:DOWN, ^session_ref, :process, ^session_pid, _}, 220
 
-    watcher = watch(session, answers: true)
+    {:ok, snapshot, _ref} = Session.subscribe(session, answers: true)
+    assert snapshot.turn != nil
     :ok = Session.answer(session, ask_id, %{"q" => "ok"})
     assert [%{outcome: :done}] = of_type(collect_until(:turn_end), :turn_end)
-    send(watcher, :stop)
+  end
+
+  test "accepted steering resets the inactivity timer on an unattended turn", %{tmp_dir: dir} do
+    core =
+      start_core([SilentProvider],
+        sessions_dir: dir,
+        turn_inactivity_ms: 300,
+        idle_stop_ms: 80
+      )
+
+    {:ok, session} = start(core, model: "silent/steer", provider_opts: [notify: self()])
+    {session_pid, session_ref} = monitor(session)
+    watcher = watch(session)
+
+    :ok = Session.prompt(session, "go")
+    assert_receive {:provider_pid, provider_pid}, wait_ms()
+    provider_ref = Process.monitor(provider_pid)
+    stop_watch(watcher)
+
+    for i <- 1..4 do
+      refute_receive {:DOWN, ^provider_ref, :process, ^provider_pid, _}, 100
+      assert :ok = Session.steer(session, "steer #{i}")
+    end
+
+    send(provider_pid, {:delta, "steered"})
+    send(provider_pid, :done)
+
+    assert_receive {:DOWN, ^session_ref, :process, ^session_pid, {:shutdown, :idle}}, wait_ms()
+
+    assert {:ok, resumed, _origin} = Helyx.Sessions.resume(core, id: session.id)
+    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+    assert [_, %{role: :assistant} = answer] = snapshot.messages
+    assert Message.text(answer) == "steered"
+  end
+
+  test "terminates an unattended hung summary on turn inactivity", %{tmp_dir: dir} do
+    core =
+      start_core([SummaryProvider, SummaryPlugin],
+        sessions_dir: dir,
+        turn_inactivity_ms: 120,
+        idle_stop_ms: 80
+      )
+
+    {:ok, session} = start(core, model: "sum/m")
+    {session_pid, session_ref} = monitor(session)
+    watcher = watch(session)
+
+    :ok = Session.prompt(session, "summarize:hang")
+    stop_watch(watcher)
+
+    assert_receive {:DOWN, ^session_ref, :process, ^session_pid, {:shutdown, :idle}}, wait_ms()
+    assert Helyx.Sessions.list_live(core) == []
+
+    assert {:ok, resumed, _origin} = Helyx.Sessions.resume(core, id: session.id)
+    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+    assert snapshot.turn == nil
+
+    :ok = Session.prompt(resumed, "hello")
+    assert [%{outcome: :done}] = of_type(collect_until(:turn_end), :turn_end)
+  end
+
+  test "summary streaming output past the inactivity interval resets the timer and completes",
+       %{tmp_dir: dir} do
+    core =
+      start_core([DripSummaryProvider, SummaryPlugin],
+        sessions_dir: dir,
+        turn_inactivity_ms: 300,
+        idle_stop_ms: 80
+      )
+
+    {:ok, session} = start(core, model: "drip/m", provider_opts: [notify: self()])
+    {session_pid, session_ref} = monitor(session)
+    watcher = watch(session)
+
+    :ok = Session.prompt(session, "summarize:drip")
+    assert_receive {:summary_stream, stream_pid}, wait_ms()
+    stop_watch(watcher)
+
+    for chunk <- ["one ", "two ", "three ", "four"] do
+      refute_receive {:DOWN, ^session_ref, :process, ^session_pid, _}, 100
+      send(stream_pid, {:chunk, chunk})
+    end
+
+    send(stream_pid, :done)
+
+    assert_receive {:DOWN, ^session_ref, :process, ^session_pid, {:shutdown, :idle}}, wait_ms()
+
+    assert {:ok, resumed, _origin} = Helyx.Sessions.resume(core, id: session.id)
+    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+    assert [_, %{role: :assistant} = answer] = snapshot.messages
+    assert Message.text(answer) == "user:S:one two three four\nuser:summarize:drip"
   end
 
   test "validates the :turn_inactivity_ms Core option" do
@@ -169,13 +321,6 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
                  plugins: [Helyx.Test.Provider],
                  turn_inactivity_ms: bad
                )
-    end
-  end
-
-  defp inactivity_timer(session) do
-    case state(session).phase do
-      %Flow.Live{inactivity: ref} -> ref
-      _ -> nil
     end
   end
 end

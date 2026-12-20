@@ -50,11 +50,11 @@ defmodule Helyx.Session.Server do
          {:provider_ready, pid} = message,
          %State{summary_call: %Summary{pid: pid}} = state
        ),
-       do: {:noreply, Summary.handle(message, state)}
+       do: {:noreply, Summary.handle(message, touch_summary(state))}
 
   defp info({tag, id, _} = message, %State{summary_call: %Summary{id: id}} = state)
        when tag in [:stream_event, :stream_end, :need_context],
-       do: {:noreply, Summary.handle(message, state)}
+       do: {:noreply, Summary.handle(message, touch_summary(state))}
 
   defp info({:need_context, id} = message, %State{summary_call: %Summary{id: id}} = state),
     do: {:noreply, Summary.handle(message, state)}
@@ -70,6 +70,20 @@ defmodule Helyx.Session.Server do
          %State{summary_call: %Summary{pid: pid}} = state
        ),
        do: {:noreply, Summary.handle(message, state)}
+
+  defp info(
+         {:provider_activity, pid},
+         %State{summary_call: %Summary{pid: pid, status: :running}} = state
+       ),
+       do: {:noreply, TurnInactivity.touch(state)}
+
+  defp info(
+         {:provider_activity, pid},
+         %State{phase: %Flow.Live{provider: %Up{pid: pid}}} = state
+       ),
+       do: {:noreply, TurnInactivity.touch(state)}
+
+  defp info({:provider_activity, _pid}, state), do: {:noreply, state}
 
   defp info({:stream_event, _turn_id, :turn_start} = message, state),
     do: {:noreply, TurnLoop.handle(message, state)}
@@ -173,7 +187,7 @@ defmodule Helyx.Session.Server do
 
   defp info(
          {:timeout, ref, :turn_inactivity},
-         %State{phase: %Flow.Live{inactivity: ref}} = state
+         %State{phase: %{turn: %Turn{inactivity: ref}}} = state
        ),
        do: {:noreply, TurnInactivity.fired(state)}
 
@@ -216,6 +230,11 @@ defmodule Helyx.Session.Server do
   end
 
   def via(core, id), do: {:via, Registry, {Helyx.Core.sessions_registry(core), id}}
+
+  defp touch_summary(%State{summary_call: %Summary{status: :running}} = state),
+    do: TurnInactivity.touch(state)
+
+  defp touch_summary(state), do: state
 
   defp event(state, {:message_end, stop_reason, usage}),
     do: Records.end_assistant(state, stop_reason, usage)

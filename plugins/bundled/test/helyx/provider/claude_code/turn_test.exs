@@ -500,4 +500,70 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     for other <- [sid(), sid() <> "#0000000000000000"],
         do: assert(harness(work, resume_id: other).resume == nil)
   end
+
+  test "dropped sub-agent activity lines keep an unattended turn alive past turn inactivity",
+       %{bin: bin, work: work, tmp_dir: tmp} do
+    subagent_line =
+      j(%{
+        type: "assistant",
+        parent_tool_use_id: "toolu_parent",
+        message: %{
+          id: "msg_sub",
+          type: "message",
+          role: "assistant",
+          content: [%{type: "text", text: "working"}]
+        },
+        session_id: sid()
+      })
+
+    finish_lines = [
+      delta("Sub-agent done."),
+      assistant(%{type: "text", text: "Sub-agent done."}),
+      result("Sub-agent done.")
+    ]
+
+    File.write!(Path.join(bin, "out.sub"), subagent_line <> "\n")
+    File.write!(Path.join(bin, "out.finish"), Enum.map(finish_lines, &[&1, "\n"]))
+
+    tail = """
+    for _ in 1 2 3 4; do
+      sleep 0.1
+      cat "$d/out.sub"
+    done
+    cat "$d/out.finish"
+    """
+
+    turn(bin, 1, 1, begin(), tail)
+
+    sessions = Path.join(tmp, "inactivity_sessions")
+    core = :"core_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {Helyx.Core,
+       name: core,
+       plugins: [ClaudeCode],
+       sessions_dir: sessions,
+       turn_inactivity_ms: 300,
+       idle_stop_ms: 80}
+    )
+
+    {:ok, session} =
+      Session.start(core, model: "claude-code/haiku", cwd: work, sessions_dir: sessions)
+
+    pid = Session.pid(session)
+    ref = Process.monitor(pid)
+
+    # Hold a subscriber only until the prompt enters the turn so idle_stop cannot
+    # race before Session.prompt, then detach to run the turn unattended.
+    {:ok, _snapshot, _sub_ref} = Session.subscribe(session)
+    :ok = Session.prompt(session, "delegate work")
+    send(pid, {:unsubscribe, self()})
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :idle}}, wait_ms()
+
+    {:ok, resumed, _origin} = Session.resume(core, sessions_dir: sessions, cwd: work)
+    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+    assert [_, %Message{role: :assistant} = answer] = snapshot.messages
+    assert Message.text(answer) == "Sub-agent done."
+  end
 end

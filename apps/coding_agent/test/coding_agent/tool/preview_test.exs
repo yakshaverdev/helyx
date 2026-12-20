@@ -200,5 +200,50 @@ defmodule CodingAgent.Tool.PreviewTest do
       assert File.exists?(other)
       assert File.exists?(newest)
     end
+
+    test "retains the newest screenshots deterministically within the same second",
+         %{tmp_dir: dir} do
+      out = Path.join(dir, "same_sec")
+      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 3]
+      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
+      fixed_mtime = 1_700_000_000
+
+      created =
+        for _ <- 1..6 do
+          assert {:ok, _text, [%{"path" => path}]} = run(args, opts)
+          # Force identical POSIX second mtime so creation order must come from the filename.
+          File.touch!(path, fixed_mtime)
+          path
+        end
+
+      # One final capture prunes against all files sharing the same mtime second.
+      assert {:ok, _text, [%{"path" => last}]} = run(args, opts)
+      File.touch!(last, fixed_mtime)
+
+      remaining = out |> File.ls!() |> Enum.sort()
+      expected = created |> Enum.take(-2) |> Kernel.++([last]) |> Enum.map(&Path.basename/1)
+
+      assert remaining == Enum.sort(expected)
+    end
+
+    test "handles concurrent screenshot capture and pruning cleanly", %{tmp_dir: dir} do
+      out = Path.join(dir, "concurrent")
+      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 3]
+      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
+
+      paths =
+        1..6
+        |> Enum.map(fn _ -> Task.async(fn -> run(args, opts) end) end)
+        |> Task.await_many(10_000)
+        |> Enum.map(fn {:ok, _text, [%{"path" => path}]} -> path end)
+
+      assert length(Enum.uniq(paths)) == 6
+
+      # One settled capture enforces the cap deterministically to the newest 3 files.
+      assert {:ok, _text, [%{"path" => newest}]} = run(args, opts)
+      remaining = File.ls!(out)
+      assert length(remaining) == 3
+      assert Path.basename(newest) in remaining
+    end
   end
 end

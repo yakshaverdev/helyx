@@ -165,24 +165,27 @@ defmodule Helyx.Search do
         {:error, reason}
 
       {:started, port, pre, handles} ->
-        case read_rg(port, Output.push(output, pre), deadline) do
-          {:exit, result, 0} ->
-            release(handles, :deliver)
-            {:ok, format(Output.finish(result))}
+        try do
+          case read_rg(port, Output.push(output, pre), deadline) do
+            {:exit, result, 0} ->
+              release(handles, :deliver)
+              {:ok, format(Output.finish(result))}
 
-          {:exit, _result, 1} ->
-            release(handles, :deliver)
-            {:ok, "no match"}
+            {:exit, _result, 1} ->
+              release(handles, :deliver)
+              {:ok, "no match"}
 
-          {:exit, result, _code} ->
-            release(handles, :deliver)
-            {:error, String.trim(format(Output.finish(result)))}
+            {:exit, result, _code} ->
+              release(handles, :deliver)
+              {:error, String.trim(format(Output.finish(result)))}
 
-          :timeout ->
-            release(handles, :cancel)
-            Helyx.Watchdog.close(port)
-            flush_port(port)
-            {:error, "search timed out after #{deadline_ms} ms"}
+            :timeout ->
+              release(handles, :cancel)
+              {:error, "search timed out after #{deadline_ms} ms"}
+          end
+        after
+          Helyx.Watchdog.close(port)
+          flush_port(port)
         end
     end
   end
@@ -207,6 +210,8 @@ defmodule Helyx.Search do
     deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
     _held = Helyx.Watchdog.Group.release(handles, mode, deadline)
     :ok
+  rescue
+    ErlangError -> :ok
   end
 
   defp flush_port(port) do

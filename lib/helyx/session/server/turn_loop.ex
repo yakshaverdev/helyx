@@ -60,14 +60,12 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def handle({:provider_reply, from, kind, reply}, %State{phase: phase} = state)
       when is_turn(phase) and phase.pending == from do
-    TurnInactivity.cancel(phase)
-
     phase =
       if reply == :ok,
         do: %Live{turn: phase.turn, provider: phase.provider, pending: nil},
         else: %Sending{turn: phase.turn, provider: phase.provider, pending: nil}
 
-    state = %{state | phase: phase}
+    state = TurnInactivity.touch(%{state | phase: phase})
 
     case {kind, reply} do
       {:turn, :ok} -> Steering.send_local_steers(state)

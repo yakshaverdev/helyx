@@ -12,6 +12,8 @@ defmodule Helyx.Session.Server.Open do
     Path.join(dir, @bg_prefix <> System.pid() <> "-" <> instance_id)
   end
 
+  # Assumes Cores sharing `dir` run in the same OS PID namespace (host or single
+  # container); cross-namespace shared /tmp mounts are not supported.
   @doc false
   def sweep_temp_dirs(dir \\ tmp_dir()) do
     own_pid = System.pid()

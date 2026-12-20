@@ -3,35 +3,36 @@ defmodule Helyx.Session.Server.TurnInactivity do
   # Unattended turn inactivity deadline.
   #
   # Arms a timer (`state.deadline_ms.turn_inactivity`, default 15 minutes, nil to
-  # disable) on `%Flow.Live{}` ONLY while all of the following hold:
+  # disable) on the active `%Turn{}` ONLY while no live subscriber is attached
+  # (`map_size(state.subscribers) == 0`) and either:
   #
-  #   * a turn is live (`%Flow.Live{turn: %Turn{}, provider: %Flow.Up{}}`);
-  #   * no live subscriber is attached (`map_size(state.subscribers) == 0`), so
-  #     interactive turns are never killed while someone is watching;
-  #   * no user ask is pending (`turn.asks == []`);
-  #   * no approval hook chain is running (`map_size(turn.approval_chains.running) == 0`);
-  #   * no Helyx tool is currently running (`map_size(turn.tool_queue.running) == 0`).
+  #   * a summary provider call is running (`state.summary_call` is `%Summary{status: :running}`)
+  #     for the active turn (`phase: %{turn: %Turn{}}`); or
+  #   * a turn is live (`%Flow.Live{turn: %Turn{}, provider: %Flow.Up{}}`) with no
+  #     pending user ask (`turn.asks == []`), no running approval hook chain, and
+  #     no running Helyx tool.
   #
-  # Any turn activity (`touch/1`) cancels the timer so `sync/1` arms a fresh
-  # window at the end of the callback. When the timer fires on a still-eligible
-  # turn, the provider process is stopped so hands release its process group
-  # and the turn fails cleanly.
+  # Any turn or summary activity (`touch/1`) cancels the timer so `sync/1` arms a
+  # fresh window at the end of the callback. When the timer fires on a still-eligible
+  # state, the hung summary or provider is stopped and the turn fails cleanly.
 
-  alias Helyx.Session.Server.{Flow, State, TurnLoop}
+  alias Helyx.Session.Server.{Flow, State, Summary, TurnLoop}
   alias Helyx.Session.Turn
 
   @spec sync(State.t()) :: State.t()
-  def sync(%State{phase: %Flow.Live{inactivity: ref} = phase} = state) do
-    case {eligible?(state), Map.get(state.deadline_ms, :turn_inactivity), ref} do
+  def sync(
+        %State{
+          phase: %{turn: %Turn{inactivity: ref} = turn} = phase,
+          deadline_ms: %{turn_inactivity: ms}
+        } = state
+      ) do
+    case {eligible?(state), ms, ref} do
       {true, ms, nil} when is_integer(ms) ->
         timer = :erlang.start_timer(ms, self(), :turn_inactivity)
-        %{state | phase: %{phase | inactivity: timer}}
+        put_timer(state, phase, turn, timer)
 
       {false, _ms, ref} when ref != nil ->
-        clear(state, phase, ref)
-
-      {true, nil, ref} when ref != nil ->
-        clear(state, phase, ref)
+        clear(state, phase, turn, ref)
 
       _other ->
         state
@@ -41,34 +42,43 @@ defmodule Helyx.Session.Server.TurnInactivity do
   def sync(%State{} = state), do: state
 
   @spec touch(State.t()) :: State.t()
-  def touch(%State{phase: %Flow.Live{inactivity: ref} = phase} = state) when ref != nil,
-    do: clear(state, phase, ref)
+  def touch(%State{phase: %{turn: %Turn{inactivity: ref} = turn} = phase} = state)
+      when ref != nil,
+      do: clear(state, phase, turn, ref)
 
   def touch(%State{} = state), do: state
 
-  @spec cancel(Flow.t()) :: :ok
-  def cancel(%Flow.Live{inactivity: ref}) when ref != nil do
+  @spec cancel(Turn.t()) :: :ok
+  def cancel(%Turn{inactivity: ref}) when ref != nil do
     _ = :erlang.cancel_timer(ref)
     :ok
   end
 
-  def cancel(_phase), do: :ok
+  def cancel(%Turn{}), do: :ok
 
   @spec fired(State.t()) :: State.t()
-  def fired(%State{phase: %Flow.Live{} = phase} = state) do
-    state = %{state | phase: %{phase | inactivity: nil}}
+  def fired(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
+    state = put_timer(state, phase, turn, nil)
 
-    if eligible?(state),
-      do: TurnLoop.stop_provider(state, :turn_inactivity_timeout),
-      else: state
+    cond do
+      not eligible?(state) ->
+        state
+
+      match?(%Summary{status: :running}, state.summary_call) ->
+        TurnLoop.fail_turn(:turn_inactivity_timeout, state)
+
+      true ->
+        TurnLoop.stop_provider(state, :turn_inactivity_timeout)
+    end
   end
 
   @spec eligible?(State.t()) :: boolean()
-  def eligible?(%State{
-        phase: %Flow.Live{turn: %Turn{} = turn, provider: %Flow.Up{}},
-        subscribers: subscribers
-      })
-      when map_size(subscribers) == 0 do
+  def eligible?(%State{subscribers: subscribers}) when map_size(subscribers) > 0, do: false
+
+  def eligible?(%State{phase: %{turn: %Turn{}}, summary_call: %Summary{status: :running}}),
+    do: true
+
+  def eligible?(%State{phase: %Flow.Live{turn: %Turn{} = turn, provider: %Flow.Up{}}}) do
     turn.asks == [] and
       map_size(turn.approval_chains.running) == 0 and
       map_size(turn.tool_queue.running) == 0
@@ -76,8 +86,11 @@ defmodule Helyx.Session.Server.TurnInactivity do
 
   def eligible?(_state), do: false
 
-  defp clear(state, phase, ref) do
+  defp clear(state, phase, turn, ref) do
     _ = :erlang.cancel_timer(ref)
-    %{state | phase: %{phase | inactivity: nil}}
+    put_timer(state, phase, turn, nil)
   end
+
+  defp put_timer(state, phase, turn, ref),
+    do: %{state | phase: %{phase | turn: %{turn | inactivity: ref}}}
 end

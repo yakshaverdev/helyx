@@ -40,7 +40,7 @@ defmodule Helyx.Session.Server.Wait do
           Flow.provider()
         ) :: State.t()
   def finish(%State{phase: %{turn: turn} = phase} = state, outcome, provider) do
-    TurnInactivity.cancel(phase)
+    TurnInactivity.cancel(turn)
     outcome = with {:error, reason} <- outcome, do: {:error, error_text(reason)}
     kill_prepare(turn)
     state = state |> Asks.finish() |> Summary.stop() |> Records.finish(outcome)

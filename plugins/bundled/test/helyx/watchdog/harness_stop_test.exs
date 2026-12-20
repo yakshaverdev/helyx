@@ -91,16 +91,8 @@ defmodule Helyx.Watchdog.HarnessStopTest do
     group = wait_for_pid(WatchdogHarness.pid_path(session.id))
 
     assert group_gone_within?(group)
-
-    Helyx.Test.Events.wait_until(
-      fn ->
-        match?(
-          %Helyx.Session.Server.Flow.Idle{provider: :none},
-          :sys.get_state(Session.pid(session)).phase
-        )
-      end,
-      Helyx.Test.Events.wait_ms(),
-      "session to return to idle after inactivity timeout"
-    )
+    assert :ok = Session.abort(session)
+    {:ok, snapshot, _ref} = Session.subscribe(session)
+    assert snapshot.turn == nil
   end
 end

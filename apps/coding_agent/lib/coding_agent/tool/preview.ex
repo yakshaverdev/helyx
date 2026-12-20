@@ -187,9 +187,9 @@ defmodule CodingAgent.Tool.Preview do
   defp screenshot(url, %{"width" => width, "height" => height}, opts) do
     with {:ok, browser} <- screenshot_browser(opts),
          {:ok, dir} <- output_dir(opts) do
-      id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-      path = Path.join(dir, "preview-#{id}.png")
-      profile = Path.join(System.tmp_dir!(), "helyx-preview-profile-#{id}")
+      tmp_id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+      tmp_path = Path.join(dir, ".preview-#{tmp_id}.png")
+      profile = Path.join(System.tmp_dir!(), "helyx-preview-profile-#{tmp_id}")
 
       argv = [
         browser,
@@ -197,14 +197,16 @@ defmodule CodingAgent.Tool.Preview do
         "--disable-gpu",
         "--hide-scrollbars",
         "--user-data-dir=#{profile}",
-        "--screenshot=#{path}",
+        "--screenshot=#{tmp_path}",
         "--window-size=#{width},#{height}",
         url
       ]
 
       try do
         with :ok <- command(argv, Keyword.get(opts, :timeout_ms, @screenshot_timeout_ms)),
-             :ok <- png(path) do
+             :ok <- png(tmp_path),
+             path = Path.join(dir, "preview-#{screenshot_id()}.png"),
+             :ok <- rename_screenshot(tmp_path, path) do
           prune_screenshots(
             dir,
             Keyword.get(opts, :max_screenshots, @max_screenshots),
@@ -217,12 +219,19 @@ defmodule CodingAgent.Tool.Preview do
           {:ok, "Screenshot of #{url} (#{width}x#{height}) saved to #{path}", [block]}
         else
           {:error, reason} ->
-            File.rm(path)
             {:error, "preview: the screenshot of #{url} failed: #{reason}"}
         end
       after
+        File.rm(tmp_path)
         File.rm_rf(profile)
       end
+    end
+  end
+
+  defp rename_screenshot(src, dest) do
+    case File.rename(src, dest) do
+      :ok -> :ok
+      {:error, reason} -> {:error, "could not save screenshot: #{:file.format_error(reason)}"}
     end
   end
 
@@ -265,25 +274,40 @@ defmodule CodingAgent.Tool.Preview do
     end
   end
 
+  defp screenshot_id do
+    ts = System.system_time(:microsecond) |> Integer.to_string() |> String.pad_leading(16, "0")
+
+    seq =
+      System.unique_integer([:monotonic, :positive])
+      |> Integer.to_string()
+      |> String.pad_leading(12, "0")
+
+    rand = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
+    "#{ts}-#{seq}-#{rand}"
+  end
+
   defp prune_screenshots(dir, keep, newest) do
     with {:ok, names} <- File.ls(dir) do
       names
       |> Enum.filter(&(String.starts_with?(&1, "preview-") and String.ends_with?(&1, ".png")))
       |> Enum.reject(&(&1 == newest))
-      |> Enum.map(&screenshot_mtime(dir, &1))
+      |> Enum.map(&screenshot_order(dir, &1))
       |> Enum.sort_by(&elem(&1, 0), :desc)
       |> Enum.drop(max(keep - 1, 0))
-      |> Enum.each(fn {_mtime, full} -> File.rm(full) end)
+      |> Enum.each(fn {_order, full} -> File.rm(full) end)
     end
   end
 
-  defp screenshot_mtime(dir, name) do
+  defp screenshot_order(dir, name) do
     full = Path.join(dir, name)
 
-    case File.stat(full, time: :posix) do
-      {:ok, %File.Stat{mtime: mtime}} -> {mtime, full}
-      _ -> {0, full}
-    end
+    mtime =
+      case File.stat(full, time: :posix) do
+        {:ok, %File.Stat{mtime: mtime}} -> mtime
+        _ -> 0
+      end
+
+    {{mtime, name}, full}
   end
 
   defp png(path) do

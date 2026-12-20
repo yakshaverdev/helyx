@@ -40,10 +40,11 @@ defmodule Helyx.Core do
   which a session of the Core stops, a positive integer or nil, default nil;
   any other value refuses the start with `{:invalid_option, :idle_stop_ms}`
   (`docs/features/idle-unload.md`). `:turn_inactivity_ms` is the time with no
-  turn activity after which an unattended live turn (no live subscribers, no
-  pending asks, approvals, or tool runs) stops its provider and fails, a
-  positive integer or nil, default `900_000`; any other value refuses the start
-  with `{:invalid_option, :turn_inactivity_ms}`. Core runs at most 64 sessions
+  activity after which an unattended live turn or summary call (no live
+  subscribers, no pending asks, approvals, or tool runs) stops its provider and
+  fails, a positive integer or nil, default `900_000`; any other value refuses
+  the start with `{:invalid_option, :turn_inactivity_ms}`. Core runs at most 64
+  sessions
   (`docs/features/server-management.md`).
 
   Several Core instances can run in one node under different names. Sessions

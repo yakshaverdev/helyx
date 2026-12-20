@@ -50,7 +50,7 @@ defmodule Helyx.Session.Server.Flow do
   defmodule Live do
     @moduledoc false
     @enforce_keys [:turn, :provider]
-    defstruct [:turn, :provider, :pending, :inactivity]
+    defstruct [:turn, :provider, :pending]
 
     @type t :: %__MODULE__{}
   end
