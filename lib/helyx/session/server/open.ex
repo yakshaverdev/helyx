@@ -166,6 +166,11 @@ defmodule Helyx.Session.Server.Open do
   end
 
   defp init_hands(state) do
+    disabled = Helyx.Core.disabled_plugins(state.core)
+    registry = Helyx.Session.ToolRegistry.disable(state.registry, disabled)
+    plugins = State.disable_plugins(state.plugins, disabled)
+    state = %{state | registry: registry, plugins: plugins}
+
     instance_id = Id.new()
     # Scope temp folder to instance_id so two Cores with the same session id never collide.
     background_dir = Path.join(System.tmp_dir() || "/tmp", "helyx-" <> instance_id)

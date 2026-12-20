@@ -31,14 +31,34 @@ defmodule Helyx.ProductSupervisorTest do
     opts =
       opts
       |> Keyword.put_new(:on_error, &send(me, {:product_error, &1}))
-      |> Keyword.update(:children, [], fn children ->
-        Enum.map(children, fn
-          Worker -> {Worker, me}
-          other -> other
-        end)
+      |> Keyword.update(:children, [], fn
+        children when is_list(children) ->
+          Enum.map(children, fn
+            Worker -> {Worker, me}
+            other -> other
+          end)
+
+        factory ->
+          factory
       end)
 
     start_supervised!({ProductSupervisor, opts})
+  end
+
+  defmodule ProbeTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "probe_tool"
+
+    @impl true
+    def description, do: "Probe product tool."
+
+    @impl true
+    def parameters, do: %{"type" => "object", "properties" => %{}}
+
+    @impl true
+    def run(_args, _cwd), do: {:ok, "probe ran"}
   end
 
   test "in safe mode no product child runs" do
@@ -114,6 +134,69 @@ defmodule Helyx.ProductSupervisorTest do
     end)
   end
 
+  test "bare start with safe_mode: true skips evaluating a broken child factory" do
+    factory = fn -> raise "broken child factory" end
+    server = start(children: factory, safe_mode: true)
+
+    assert ProductSupervisor.status(server) ==
+             %{mode: :safe, running: false, children: [], last_error: nil}
+
+    capture_log(fn ->
+      assert {:error,
+              {:children_failed, {:exception, %RuntimeError{message: "broken child factory"}}}} =
+               ProductSupervisor.restart_full(server)
+    end)
+
+    assert %{mode: :safe, running: false, last_error: {:start_failed, {:children_failed, _}}} =
+             ProductSupervisor.status(server)
+  end
+
+  test "full start catches a raising child factory and disables product plugins in Core" do
+    core = :"ps_factory_core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, ProbeTool]})
+
+    capture_log(fn ->
+      server =
+        start(
+          core: core,
+          product_plugins: [ProbeTool],
+          children: fn -> raise "factory exploded" end
+        )
+
+      assert %{mode: :safe, running: false, last_error: {:start_failed, {:children_failed, _}}} =
+               ProductSupervisor.status(server)
+    end)
+
+    refute ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+  end
+
+  test "enter_safe_mode/1 and crashes disable product plugins in Core; restart_full/1 re-enables them" do
+    core = :"ps_safe_core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, ProbeTool]})
+
+    server = start(core: core, product_plugins: [ProbeTool], children: [Worker], max_restarts: 0)
+    assert_receive {:worker, pid}
+    assert ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Crash past restart intensity -> enters safe mode AND disables ProbeTool.
+    capture_log(fn ->
+      Process.exit(pid, :kill)
+      assert_receive {:product_error, {:crashed, :shutdown}}
+    end)
+
+    assert %{mode: :safe} = ProductSupervisor.status(server)
+    refute ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Restart full -> re-enables ProbeTool.
+    assert :ok = ProductSupervisor.restart_full(server)
+    assert_receive {:worker, _pid2}
+    assert ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Explicit enter_safe_mode -> disables ProbeTool again.
+    assert :ok = ProductSupervisor.enter_safe_mode(server)
+    refute ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+  end
+
   describe "reload_module/2" do
     setup %{tmp_dir: dir} do
       module = :"Elixir.Helyx.ProductSupervisorTest.Reload#{System.unique_integer([:positive])}"
@@ -169,6 +252,110 @@ defmodule Helyx.ProductSupervisorTest do
         assert ProductSupervisor.reload_module(server, Path.join(dir, "none.ex")) ==
                  {:error, :enoent}
       end)
+    end
+
+    test "refuses reload cleanly when old code is still referenced by a live process", ctx do
+      server = start(safe_mode: true)
+
+      ctx.write.("""
+      def version, do: 1
+      def hold(test) do
+        send(test, {:holding, self()})
+        receive do
+          :release -> :released
+        end
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [mod]} = ProductSupervisor.reload_module(server, ctx.path)
+        assert mod == ctx.module
+      end)
+
+      # Hold a process inside version 1.
+      me = self()
+      holder = spawn(fn -> ctx.module.hold(me) end)
+      ref = Process.monitor(holder)
+      assert_receive {:holding, ^holder}
+
+      # Reload to version 2: version 1 becomes old code, holder stays alive.
+      ctx.write.("def version, do: 2")
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [mod]} = ProductSupervisor.reload_module(server, ctx.path)
+        assert mod == ctx.module
+      end)
+
+      assert ctx.module.version() == 2
+      assert Process.alive?(holder)
+
+      # Attempt reload to version 3 while holder is still in version 1 (old code):
+      # must refuse cleanly without killing holder and leave version 2 active.
+      ctx.write.("def version, do: 3")
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:old_code_in_use, [mod]}} =
+                   ProductSupervisor.reload_module(server, ctx.path)
+
+          assert mod == ctx.module
+        end)
+      end)
+
+      assert Process.alive?(holder)
+      refute_received {:DOWN, ^ref, :process, ^holder, _}
+      assert ctx.module.version() == 2
+
+      # Release the holder so old code can be soft-purged, then reload succeeds.
+      send(holder, :release)
+      assert_receive {:DOWN, ^ref, :process, ^holder, :normal}
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [mod]} = ProductSupervisor.reload_module(server, ctx.path)
+        assert mod == ctx.module
+      end)
+
+      assert ctx.module.version() == 3
+    end
+
+    test "atomic load rejects a batch with @on_load without loading the first module or crashing",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+      server_ref = Process.monitor(server)
+
+      on_load_mod =
+        :"Elixir.Helyx.ProductSupervisorTest.OnLoad#{System.unique_integer([:positive])}"
+
+      on_exit(fn ->
+        :code.purge(on_load_mod)
+        :code.delete(on_load_mod)
+      end)
+
+      batch_path = Path.join(dir, "batch.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(ctx.module)} do
+        def version, do: 2
+      end
+
+      defmodule #{inspect(on_load_mod)} do
+        @on_load :init
+        def init, do: :ok
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:load, reasons}} = ProductSupervisor.reload_module(server, batch_path)
+          assert {on_load_mod, :on_load_not_allowed} in reasons
+        end)
+      end)
+
+      # Supervisor stays alive, first module stays at version 1, second module is not loaded.
+      assert Process.alive?(server)
+      refute_received {:DOWN, ^server_ref, :process, ^server, _}
+      assert ctx.module.version() == 1
+      refute :code.is_loaded(on_load_mod)
     end
   end
 end

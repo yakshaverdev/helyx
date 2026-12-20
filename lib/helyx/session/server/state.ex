@@ -130,6 +130,12 @@ defmodule Helyx.Session.Server.State do
 
   def modes(state), do: Map.take(state.init, [:permission_mode, :interaction_mode, :effort])
 
+  def disable_plugins(plugins, disabled) do
+    Map.new(plugins, fn {key, mod} ->
+      {key, if(mod != nil and MapSet.member?(disabled, mod), do: nil, else: mod)}
+    end)
+  end
+
   # Core options come first so user provider_opts cannot shadow them.
   def init_opts(state, model, resume_id, resume_usage) do
     %{provider_opts: provider_opts, max_output_tokens: limit} = state.init

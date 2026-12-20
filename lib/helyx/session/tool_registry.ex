@@ -45,6 +45,32 @@ defmodule Helyx.Session.ToolRegistry do
   def modules(%__MODULE__{} = registry),
     do: Map.new(registry.tools, fn {name, {tool, _concurrent?}} -> {name, tool} end)
 
+  def disable(%__MODULE__{} = registry, disabled) do
+    fixed =
+      Map.reject(registry.fixed, fn {_name, {tool, _spec, _concurrent?}} ->
+        MapSet.member?(disabled, tool)
+      end)
+
+    sources = Enum.reject(registry.sources, &MapSet.member?(disabled, &1))
+
+    groups =
+      Map.reject(registry.groups, fn {{source, _group}, _value} ->
+        MapSet.member?(disabled, source)
+      end)
+
+    announced =
+      Map.reject(registry.announced, fn {source, _groups} ->
+        MapSet.member?(disabled, source)
+      end)
+
+    changed? =
+      fixed != registry.fixed or sources != registry.sources or
+        groups != registry.groups or announced != registry.announced
+
+    registry = %{registry | fixed: fixed, sources: sources, groups: groups, announced: announced}
+    if changed?, do: changed(registry), else: registry
+  end
+
   defp derive(registry) do
     fixed = for {_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec
     activated = MapSet.new(registry.activated)

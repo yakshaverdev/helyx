@@ -1,23 +1,34 @@
 defmodule Helyx.ProductSupervisor do
   @moduledoc """
   Server safe mode (ADR 0015 §8): runs a product's own children under an
-  isolated supervisor, apart from the tree of the bare server.
+  isolated supervisor, apart from the tree of the bare server, and governs
+  product plugin dispatch in `Helyx.Core`.
 
-  The process traps exits. When a product child fails to start, or the
-  isolated supervisor dies past its restart intensity, it records the error,
-  gives it to `on_error`, and goes to `:safe` mode: no product child runs,
-  and the bare server and its chat stay up. `restart_full/1` starts the
-  product children again after a fix or a rollback; `enter_safe_mode/1`
-  stops them.
+  The process traps exits. When a product child fails to start, the child
+  factory raises, or the isolated supervisor dies past its restart intensity,
+  it disables product plugins in Core, records the error, gives it to
+  `on_error`, and goes to `:safe` mode: no product child runs, no product
+  plugin dispatches (even in already-open sessions), and the bare server and
+  repair chat stay up. `restart_full/1` starts the product children and
+  re-enables product plugins after a fix or a rollback; `enter_safe_mode/1`
+  disables product plugins and stops product children.
 
-  `reload_module/2` replaces modules only when their new code compiles: it
-  compiles the file to a temporary folder first, and loads the new bytecode
-  only on success.
+  `reload_module/2` compiles the file to a temporary folder first, checks
+  `:code.soft_purge/1` (refusing cleanly when old code is still referenced by
+  a process, never hard-purging), and loads the batch with
+  `:code.atomic_load/1` so a load failure or `@on_load` callback rejects the
+  whole batch without leaving partial code loaded.
 
   Options of `start_link/1`:
 
-    * `:children` - the child specs of the product (default `[]`)
-    * `:safe_mode` - start with no product child running (default `false`)
+    * `:children` - the child specs of the product, or a 0-arity factory
+      function returning them (default `[]`; not evaluated on a bare start)
+    * `:core` - optional `Helyx.Core.name()` whose product plugins are
+      disabled while in `:safe` mode
+    * `:product_plugins` - product plugin modules governed by safe mode
+      (default `[]`)
+    * `:safe_mode` - start with no product child running and product plugins
+      disabled (default `false`)
     * `:on_error` - a function of one argument, called with each error
     * `:max_restarts`, `:max_seconds` - the restart intensity of the
       isolated supervisor (defaults 3 and 5)
@@ -47,21 +58,22 @@ defmodule Helyx.ProductSupervisor do
   @spec status(GenServer.server()) :: status()
   def status(server), do: GenServer.call(server, :status)
 
-  @doc "Stops the product children and enters `:safe` mode."
+  @doc "Disables product plugins in Core, stops the product children, and enters `:safe` mode."
   @spec enter_safe_mode(GenServer.server()) :: :ok
-  def enter_safe_mode(server), do: GenServer.call(server, :enter_safe_mode)
+  def enter_safe_mode(server), do: GenServer.call(server, :enter_safe_mode, :infinity)
 
   @doc """
-  Starts the product children again. On a failure it stays in `:safe` mode
-  and returns the error.
+  Starts the product children and enables product plugins again. On a failure
+  it stays in `:safe` mode with product plugins disabled and returns the error.
   """
   @spec restart_full(GenServer.server()) :: :ok | {:error, term()}
-  def restart_full(server), do: GenServer.call(server, :restart_full)
+  def restart_full(server), do: GenServer.call(server, :restart_full, :infinity)
 
   @doc """
-  Compiles `file_path` in isolation and, only if it compiles, loads its
-  modules in place of the old ones. A syntax or compile error leaves the
-  loaded code as it was and returns `{:error, reason}`.
+  Compiles `file_path` in isolation, verifies no process still references old
+  code with `:code.soft_purge/1`, and loads the compiled modules atomically
+  with `:code.atomic_load/1`. A syntax, compile, busy-old-code, or atomic-load
+  error leaves the currently loaded code untouched and returns `{:error, reason}`.
   """
   @spec reload_module(GenServer.server(), Path.t()) :: {:ok, [module()]} | {:error, term()}
   def reload_module(server, file_path),
@@ -73,6 +85,8 @@ defmodule Helyx.ProductSupervisor do
 
     state = %{
       children: Keyword.get(opts, :children, []),
+      core: Keyword.get(opts, :core),
+      product_plugins: Keyword.get(opts, :product_plugins, []),
       on_error: Keyword.get(opts, :on_error),
       intensity: [
         max_restarts: Keyword.get(opts, :max_restarts, 3),
@@ -83,6 +97,7 @@ defmodule Helyx.ProductSupervisor do
     }
 
     if Keyword.get(opts, :safe_mode, false) do
+      disable_product_plugins(state)
       {:ok, state}
     else
       {_result, state} = start_full(state)
@@ -102,7 +117,10 @@ defmodule Helyx.ProductSupervisor do
     {:reply, status, state}
   end
 
-  def handle_call(:enter_safe_mode, _from, state), do: {:reply, :ok, stop_full(state)}
+  def handle_call(:enter_safe_mode, _from, state) do
+    disable_product_plugins(state)
+    {:reply, :ok, stop_full(state)}
+  end
 
   def handle_call(:restart_full, _from, %{sup: nil} = state) do
     {result, state} = start_full(state)
@@ -120,6 +138,7 @@ defmodule Helyx.ProductSupervisor do
 
   @impl true
   def handle_info({:EXIT, sup, reason}, %{sup: sup} = state) do
+    disable_product_plugins(state)
     {:noreply, fail(%{state | sup: nil}, {:crashed, reason})}
   end
 
@@ -129,18 +148,54 @@ defmodule Helyx.ProductSupervisor do
   defp start_full(state) do
     opts = [strategy: :one_for_one] ++ state.intensity
 
-    case Supervisor.start_link(state.children, opts) do
-      {:ok, sup} ->
-        {:ok, %{state | sup: sup}}
+    with {:ok, specs} <- resolve_children(state.children),
+         {:ok, sup} <- Supervisor.start_link(specs, opts) do
+      case enable_product_plugins(state) do
+        :ok ->
+          {:ok, %{state | sup: sup}}
 
+        {:error, reason} ->
+          stop_sup(sup)
+          disable_product_plugins(state)
+          {{:error, reason}, fail(state, {:start_failed, reason})}
+      end
+    else
       {:error, reason} ->
+        disable_product_plugins(state)
         {{:error, reason}, fail(state, {:start_failed, reason})}
     end
   end
 
+  defp resolve_children(children) when is_list(children) do
+    if List.improper?(children),
+      do: {:error, {:invalid_children, children}},
+      else: {:ok, children}
+  end
+
+  defp resolve_children(factory) when is_function(factory, 0) do
+    case factory.() do
+      children when is_list(children) ->
+        resolve_children(children)
+
+      other ->
+        {:error, {:invalid_children, other}}
+    end
+  rescue
+    exception -> {:error, {:children_failed, {:exception, exception}}}
+  catch
+    kind, reason -> {:error, {:children_failed, {kind, reason}}}
+  end
+
+  defp resolve_children(other), do: {:error, {:invalid_children, other}}
+
   defp stop_full(%{sup: nil} = state), do: state
 
   defp stop_full(%{sup: sup} = state) do
+    stop_sup(sup)
+    %{state | sup: nil}
+  end
+
+  defp stop_sup(sup) do
     Supervisor.stop(sup, :shutdown)
 
     receive do
@@ -148,8 +203,24 @@ defmodule Helyx.ProductSupervisor do
     after
       0 -> :ok
     end
+  end
 
-    %{state | sup: nil}
+  defp disable_product_plugins(%{core: nil}), do: :ok
+  defp disable_product_plugins(%{product_plugins: []}), do: :ok
+
+  defp disable_product_plugins(%{core: core, product_plugins: plugins}) do
+    Helyx.Core.disable_plugins(core, plugins)
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp enable_product_plugins(%{core: nil}), do: :ok
+  defp enable_product_plugins(%{product_plugins: []}), do: :ok
+
+  defp enable_product_plugins(%{core: core, product_plugins: plugins}) do
+    Helyx.Core.enable_plugins(core, plugins)
+  rescue
+    ArgumentError -> {:error, :core_not_running}
   end
 
   defp child_ids(nil), do: []
@@ -177,8 +248,9 @@ defmodule Helyx.ProductSupervisor do
   defp reload(file_path) do
     with {:ok, source} <- File.read(file_path),
          {:ok, _quoted} <- Code.string_to_quoted(source, file: file_path),
-         {:ok, binaries} <- compile(file_path) do
-      {:ok, Enum.map(binaries, &load/1)}
+         {:ok, binaries} <- compile(file_path),
+         {:ok, modules} <- load(binaries) do
+      {:ok, modules}
     else
       {:error, {meta, message, token}} -> {:error, {:syntax, meta, message, token}}
       {:error, reason} -> {:error, reason}
@@ -209,9 +281,29 @@ defmodule Helyx.ProductSupervisor do
   defp diagnostic(%{message: message, position: position}),
     do: %{message: message, position: position}
 
-  defp load({module, binary}) do
-    :code.purge(module)
-    {:module, ^module} = :code.load_binary(module, ~c"#{module}.beam", binary)
-    module
+  defp load([]), do: {:ok, []}
+
+  defp load(binaries) do
+    modules = Enum.map(binaries, &elem(&1, 0))
+    items = for {module, binary} <- binaries, do: {module, ~c"#{module}.beam", binary}
+
+    with :ok <- soft_purge(modules),
+         :ok <- atomic_load(items) do
+      {:ok, modules}
+    end
+  end
+
+  defp soft_purge(modules) do
+    case Enum.reject(modules, &:code.soft_purge/1) do
+      [] -> :ok
+      busy -> {:error, {:old_code_in_use, busy}}
+    end
+  end
+
+  defp atomic_load(items) do
+    case :code.atomic_load(items) do
+      :ok -> :ok
+      {:error, reasons} -> {:error, {:load, reasons}}
+    end
   end
 end

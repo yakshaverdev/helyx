@@ -2,9 +2,9 @@ defmodule Helyx.Session.Server.Calls do
   @moduledoc false
 
   alias Helyx.{Message, ModelRef}
-  alias Helyx.Session.{History, Input}
-  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, IdleStop, Records, Sources, State}
-  alias Helyx.Session.Server.{TurnLoop, UIBlocks}
+  alias Helyx.Session.{Hands, History, Input, ToolRegistry, Turn}
+  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Records, Sources}
+  alias Helyx.Session.Server.{State, TurnLoop, UIBlocks, Wait}
 
   require Logger
 
@@ -104,6 +104,10 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle(:live, _from, %State{} = state), do: {:reply, Feed.live(state), state}
 
+  def handle({:disable_plugins, disabled}, _from, %State{} = state) do
+    {:reply, :ok, disable_plugins(state, disabled)}
+  end
+
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
@@ -123,4 +127,37 @@ defmodule Helyx.Session.Server.Calls do
 
   defp op(request) when is_atom(request), do: request
   defp op(request), do: elem(request, 0)
+
+  defp disable_plugins(state, disabled) do
+    old_version = state.registry.version
+    old_specs = state.registry.specs
+    registry = ToolRegistry.disable(state.registry, disabled)
+    plugins = State.disable_plugins(state.plugins, disabled)
+    sources = Map.reject(state.sources, fn {_pid, plugin} -> MapSet.member?(disabled, plugin) end)
+
+    cancelled_calls =
+      if state.hands != nil, do: Hands.disable_plugins(state.hands, disabled), else: []
+
+    if plugins != state.plugins, do: stop_prepare(state.phase)
+
+    state = %{state | registry: registry, plugins: plugins, sources: sources}
+    state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
+    state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
+
+    if registry.specs != old_specs,
+      do: close_idle_provider(state),
+      else: state
+  end
+
+  defp stop_prepare(%{turn: %Turn{prepare: {_ref, pid, _messages}}}),
+    do: Process.exit(pid, :kill)
+
+  defp stop_prepare(_phase), do: :ok
+
+  defp close_idle_provider(%State{phase: %Flow.Idle{provider: %Flow.Up{pid: pid} = p}} = state) do
+    State.ask(state, pid, :close, :close)
+    %{state | phase: %Flow.Waiting{wait: %Wait{}, provider: Flow.dying(p)}}
+  end
+
+  defp close_idle_provider(state), do: state
 end
