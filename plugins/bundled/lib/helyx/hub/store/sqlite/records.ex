@@ -28,14 +28,25 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end
   end
 
-  # The default owner can also read sessions that have no Hub record.
-  def search_scope(db, user, default_owner?) do
-    {condition, args} = access(user, false)
-    where = if default_owner?, do: "NOT " <> condition, else: condition
-    kind = if default_owner?, do: :except, else: :only
+  # The default owner can also read sessions that have no Hub record, so exclude only
+  # other users' private records. Driving the join from `users` (capped at 64) avoids
+  # scanning `records` for single-user hubs and skips the default owner's own rows.
+  def search_scope(db, user, true) do
+    sql =
+      "SELECT r.session_id FROM users u " <>
+        "CROSS JOIN records r ON r.owner = u.id " <>
+        "WHERE u.id != ?1 AND r.visibility != 'hub'"
 
-    with {:ok, rows} <- all(db, "SELECT session_id FROM records WHERE " <> where, args) do
-      {:ok, {kind, Enum.map(rows, &hd/1)}}
+    with {:ok, rows} <- all(db, sql, [user]) do
+      {:ok, {:except, Enum.map(rows, &hd/1)}}
+    end
+  end
+
+  def search_scope(db, user, false) do
+    {condition, args} = access(user, false)
+
+    with {:ok, rows} <- all(db, "SELECT session_id FROM records WHERE " <> condition, args) do
+      {:ok, {:only, Enum.map(rows, &hd/1)}}
     end
   end
 

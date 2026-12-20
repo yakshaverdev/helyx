@@ -968,6 +968,8 @@ defmodule Helyx.Store do
 
   defp search_limit(_limit), do: {:error, :invalid_limit}
 
+  defp do_search(_db, _match, _cwd, _limit, {:only, []}), do: {:ok, []}
+
   defp do_search(db, match, cwd, limit, scope) do
     {cwd_sql, args} = if cwd, do: {"AND s.cwd = ?2", [match, cwd]}, else: {"", [match]}
 

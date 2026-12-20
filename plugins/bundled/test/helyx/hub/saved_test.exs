@@ -162,6 +162,47 @@ defmodule Helyx.Hub.SavedTest do
     assert found.(owner, %{"query" => "hello"}) == MapSet.new([owners])
   end
 
+  test "sessions.search respects unrecorded sessions, shared hub records, and empty non-default scope",
+       context do
+    [cwd, _] = context.folders
+    ann = user(context, "ann")
+    bob = user(context, "bob")
+    owner = open(context.port)
+
+    # An unrecorded session in Core's store belongs to the default owner.
+    unrecorded_id = Helyx.Session.Id.new()
+    store = Helyx.Core.store(context.core)
+    {:ok, handle} = Helyx.Store.create_session(store, unrecorded_id, cwd, "fake/echo")
+
+    {:ok, _} =
+      Helyx.Store.append_message(handle, Helyx.Message.user("hello", %{kind: :user, id: nil}))
+
+    ann_private = session(ann, cwd)
+    ann_shared = session(ann, cwd)
+    owner_private = session(owner, cwd)
+
+    found = fn socket ->
+      %{"result" => %{"items" => items}} = req(socket, "sessions.search", %{"query" => "hello"})
+      MapSet.new(items, & &1["id"])
+    end
+
+    # When no records are shared and bob owns none, bob's empty :only scope finds nothing.
+    assert found.(bob) == MapSet.new()
+
+    assert %{"result" => %{"record" => %{"visibility" => "hub"}}} =
+             req(ann, "hub.records.update", %{
+               "session" => ann_shared,
+               "visibility" => "hub"
+             })
+
+    # Default owner sees unrecorded + its own + ann's shared, never ann's private.
+    assert found.(owner) == MapSet.new([unrecorded_id, owner_private, ann_shared])
+    # Ann sees its own private + shared, never owner's private or unrecorded.
+    assert found.(ann) == MapSet.new([ann_private, ann_shared])
+    # Bob sees only ann's shared record.
+    assert found.(bob) == MapSet.new([ann_shared])
+  end
+
   test "search filters private sessions before the limit, even beyond ten pages", context do
     [cwd, _] = context.folders
     bob = user(context, "bob")

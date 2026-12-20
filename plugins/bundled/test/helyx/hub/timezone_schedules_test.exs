@@ -221,11 +221,12 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
       for column <- ~w(timezone local_time weekdays),
           do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN #{column}")
 
+      :ok = Exqlite.Sqlite3.execute(raw, "DROP INDEX IF EXISTS records_owner_active_all")
       :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 6")
       :ok = Exqlite.Sqlite3.close(raw)
 
       {:ok, db} = SQLite.open(path: path)
-      assert {:ok, [7]} = SQLite.Query.one(db, "PRAGMA user_version", [])
+      assert {:ok, [8]} = SQLite.Query.one(db, "PRAGMA user_version", [])
       assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
 
       new = schedule("NEW", %{timezone: "Asia/Kolkata", local_time: "09:00", weekdays: [1, 5]})
@@ -236,7 +237,7 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
 
       :ok = SQLite.close(db)
 
-      # It opens again at version 7 with its rows.
+      # It opens again at version 8 with its rows.
       {:ok, db} = SQLite.open(path: path)
       assert {:ok, [_, _]} = SQLite.schedules(db, "annxxxxxxxxx", nil)
       :ok = SQLite.close(db)

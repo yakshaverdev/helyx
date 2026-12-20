@@ -15,7 +15,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     %{name: name, kind: kind, public_key: key || :crypto.strong_rand_bytes(32), created_at: 1}
   end
 
-  test "a new file gets mode 0600, schema version 7, and opens again after a close", %{
+  test "a new file gets mode 0600, schema version 8, and opens again after a close", %{
     tmp_dir: dir
   } do
     path = Path.join(dir, "hub.db")
@@ -35,10 +35,10 @@ defmodule Helyx.Hub.Store.SQLiteTest do
   test "a file of another schema version stops the open", %{tmp_dir: dir} do
     path = Path.join(dir, "hub.db")
     {:ok, db} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 8")
+    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 9")
     :ok = Exqlite.Sqlite3.close(db)
 
-    assert SQLite.open(path: path) == {:error, {:store_version, 8}}
+    assert SQLite.open(path: path) == {:error, {:store_version, 9}}
   end
 
   test "a store of version 2 opens with its rows and gets the parents and the peers table", %{
@@ -55,7 +55,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [8]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     row = %{
       session_id: "NEWxxxxxxxxx",
@@ -88,6 +88,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     drop_inbox(raw)
     drop_icon(raw)
     drop_schedule_rule(raw)
+    drop_owner_active_all(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 3")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -100,7 +101,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
     assert SQLite.peers(db) == {:ok, []}
 
-    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [8]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     :ok = SQLite.close(db)
   end
@@ -117,6 +118,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     drop_inbox(raw)
     drop_icon(raw)
     drop_schedule_rule(raw)
+    drop_owner_active_all(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 4")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -134,6 +136,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN #{column}")
   end
 
+  defp drop_owner_active_all(raw),
+    do: :ok = Exqlite.Sqlite3.execute(raw, "DROP INDEX IF EXISTS records_owner_active_all")
+
   # A file of version 5, the schema before the icon of a project, with a project.
   defp version_5(path) do
     {:ok, db} = SQLite.open(path: path)
@@ -145,6 +150,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     {:ok, raw} = Exqlite.Sqlite3.open(path)
     drop_icon(raw)
     drop_schedule_rule(raw)
+    drop_owner_active_all(raw)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 5")
     :ok = Exqlite.Sqlite3.close(raw)
   end
@@ -156,7 +162,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     version_5(path)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [8]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
     owner = "annxxxxxxxxx"
     assert {:ok, [%{id: "Pxxxxxxxxxxx", name: "web", icon: nil}]} = SQLite.projects(db, owner)
 
@@ -198,7 +204,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     version_4(path)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [7]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [8]} = Helyx.Hub.Store.SQLite.Query.one(db, "PRAGMA user_version", [])
 
     assert {:ok, %{archived: true, archived_at: at, updated_at: at} = row} =
              SQLite.record(db, "OLDxxxxxxxxx")
@@ -555,6 +561,106 @@ defmodule Helyx.Hub.Store.SQLiteTest do
       assert {:ok, %{owner: ^ann, cwd: "/w", model: "fake/echo"}} =
                SQLite.record(db, "RACExxxxxxxx")
 
+      :ok = SQLite.close(db)
+    end
+  end
+
+  describe "records_owner_active_all index and search_scope" do
+    test "a store of version 7 upgrades to version 8 and creates records_owner_active_all", %{
+      tmp_dir: dir
+    } do
+      path = Path.join(dir, "hub.db")
+      {:ok, db} = SQLite.open(path: path)
+      :ok = SQLite.add_user(db, user("ann"), 64, :infinity)
+      :ok = SQLite.put_record(db, record("OLDxxxxxxxxx", user("ann").id), :none, :infinity)
+      :ok = SQLite.close(db)
+
+      {:ok, raw} = Exqlite.Sqlite3.open(path)
+      drop_owner_active_all(raw)
+      :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 7")
+      :ok = Exqlite.Sqlite3.close(raw)
+
+      {:ok, db} = SQLite.open(path: path)
+      assert {:ok, [8]} = SQLite.Query.one(db, "PRAGMA user_version", [])
+
+      assert {:ok, [["records_owner_active_all"]]} =
+               SQLite.Query.all(
+                 db,
+                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'records_owner_active_all'",
+                 []
+               )
+
+      assert {:ok, [%{session_id: "OLDxxxxxxxxx"}]} = SQLite.owned(db, user("ann").id, 10)
+      :ok = SQLite.close(db)
+    end
+
+    test "owned/3 uses records_owner_active_all without a temp B-tree sort" do
+      {:ok, db} = SQLite.open(path: nil)
+
+      {:ok, plan} =
+        SQLite.Query.all(
+          db,
+          "EXPLAIN QUERY PLAN SELECT * FROM records WHERE owner = ?1 " <>
+            "ORDER BY active_at DESC, session_id ASC LIMIT ?2",
+          ["owner", 50]
+        )
+
+      details = Enum.map(plan, &List.last/1)
+      assert Enum.any?(details, &String.contains?(&1, "records_owner_active_all"))
+      refute Enum.any?(details, &String.contains?(&1, "TEMP B-TREE"))
+      :ok = SQLite.close(db)
+    end
+
+    test "search_scope/3 avoids scanning records and preserves default/non-default visibility" do
+      {:ok, db} = SQLite.open(path: nil)
+      owner = user("own")
+      ann = user("ann")
+      bob = user("bob")
+      :ok = SQLite.add_user(db, owner, 64, :infinity)
+
+      # Single-user hub: default owner excludes nothing without enumerating its own records.
+      :ok = SQLite.put_record(db, record("OWN_PRIVxxxx", owner.id), :none, :infinity)
+      :ok = SQLite.put_record(db, record("OWN_HUBxxxxx", owner.id), :none, :infinity)
+      :ok = SQLite.update_record(db, "OWN_HUBxxxxx", %{visibility: "hub"}, :infinity)
+
+      assert SQLite.search_scope(db, owner.id, true) == {:ok, {:except, []}}
+
+      # Add other users with private and shared records.
+      :ok = SQLite.add_user(db, ann, 64, :infinity)
+      :ok = SQLite.add_user(db, bob, 64, :infinity)
+
+      :ok = SQLite.put_record(db, record("ANN_PRIVxxxx", ann.id), :none, :infinity)
+      :ok = SQLite.put_record(db, record("ANN_HUBxxxxx", ann.id), :none, :infinity)
+      :ok = SQLite.update_record(db, "ANN_HUBxxxxx", %{visibility: "hub"}, :infinity)
+      :ok = SQLite.put_record(db, record("BOB_PRIVxxxx", bob.id), :none, :infinity)
+
+      # Default owner excludes only foreign private records (never its own or shared records).
+      assert {:ok, {:except, excluded}} = SQLite.search_scope(db, owner.id, true)
+      assert MapSet.new(excluded) == MapSet.new(["ANN_PRIVxxxx", "BOB_PRIVxxxx"])
+
+      # Non-default owners are strictly scoped to their own records + shared 'hub' records.
+      assert {:ok, {:only, ann_allowed}} = SQLite.search_scope(db, ann.id, false)
+
+      assert MapSet.new(ann_allowed) ==
+               MapSet.new(["ANN_PRIVxxxx", "ANN_HUBxxxxx", "OWN_HUBxxxxx"])
+
+      assert {:ok, {:only, bob_allowed}} = SQLite.search_scope(db, bob.id, false)
+
+      assert MapSet.new(bob_allowed) ==
+               MapSet.new(["BOB_PRIVxxxx", "ANN_HUBxxxxx", "OWN_HUBxxxxx"])
+
+      # Default-owner search_scope query does not full-scan records.
+      {:ok, plan} =
+        SQLite.Query.all(
+          db,
+          "EXPLAIN QUERY PLAN SELECT r.session_id FROM users u " <>
+            "CROSS JOIN records r ON r.owner = u.id WHERE u.id != ?1 AND r.visibility != 'hub'",
+          [owner.id]
+        )
+
+      details = Enum.map(plan, &List.last/1)
+      refute Enum.any?(details, &String.starts_with?(&1, "SCAN records"))
+      assert Enum.any?(details, &String.contains?(&1, "SEARCH r USING INDEX"))
       :ok = SQLite.close(db)
     end
   end

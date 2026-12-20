@@ -321,4 +321,60 @@ defmodule Helyx.Hub.FeedTest do
     Events.wait_until(fn -> Live.running?(:sys.get_state(hub), session.id) end)
     wait_listed(owner, session.id)
   end
+
+  test "re-watches and resumes live and turn_end events after feed_registry restarts", context do
+    context = serve(context)
+    owner = open(context.port)
+    feed_name = Helyx.Core.feed_registry(context.core)
+    old_pid = Process.whereis(feed_name)
+    assert is_pid(old_pid)
+
+    # Terminate feed_registry and leave it down briefly so the bounded retry timer runs.
+    assert :ok = Supervisor.terminate_child(context.core, feed_name)
+    Events.wait_until(fn -> :sys.get_state(context.hub).feed_ref == nil end)
+    Process.sleep(80)
+    assert Process.alive?(context.hub)
+
+    assert {:ok, new_pid} = Supervisor.restart_child(context.core, feed_name)
+    assert new_pid != old_pid
+    Events.wait_until(fn -> :sys.get_state(context.hub).feed_ref != nil end)
+
+    # New sessions started after the restart deliver :live and :turn_end to the Hub.
+    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+    wait_listed(owner, session.id)
+
+    :ok = Helyx.Session.prompt(session, "after restart")
+
+    Events.wait_until(fn ->
+      match?(
+        %{"result" => %{"record" => %{"unread" => true, "status" => "idle"}}},
+        req(owner, "hub.records.get", %{"session" => session.id})
+      )
+    end)
+  end
+
+  test "re-watches after a feed_registry partition worker crashes", context do
+    context = serve(context)
+    owner = open(context.port)
+    feed_name = Helyx.Core.feed_registry(context.core)
+    [{_, part_pid, :worker, _}] = Supervisor.which_children(Process.whereis(feed_name))
+
+    Process.exit(part_pid, :kill)
+
+    Events.wait_until(fn ->
+      Registry.keys(feed_name, context.hub) != []
+    end)
+
+    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+    wait_listed(owner, session.id)
+
+    :ok = Helyx.Session.prompt(session, "after partition crash")
+
+    Events.wait_until(fn ->
+      match?(
+        %{"result" => %{"record" => %{"unread" => true, "status" => "idle"}}},
+        req(owner, "hub.records.get", %{"session" => session.id})
+      )
+    end)
+  end
 end
