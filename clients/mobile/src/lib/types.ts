@@ -5,11 +5,6 @@
 // An enum with fields is an object whose `type` is the lowerCamel case name.
 // A u64 crosses as a JS number.
 
-export type NetError =
-  | { type: "invalid"; reason: string }
-  | { type: "stopped" }
-  | { type: "listener"; reason: string };
-
 export interface Snapshot {
   line: string;
   followLine: string | null;

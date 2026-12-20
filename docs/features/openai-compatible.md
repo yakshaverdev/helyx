@@ -26,7 +26,7 @@ config :helyx_plugins, :openai_endpoints, [
 ]
 ```
 
-With no such env, the plugin serves `openai/<model>` (key in `OPENAI_API_KEY`, catalog `openai`) and `openrouter/<model>` (key in `OPENROUTER_API_KEY`, catalog `openrouter`, the model an OpenRouter id such as `anthropic/claude-sonnet-4.5`). The modules `Helyx.Provider.OpenAI.API` and `Helyx.Provider.OpenRouter` are removed (#978 added them). `Helyx.Provider.OpenAI.Go` and OpenCode Zen are removed; OpenCode is tracked as its own harness provider (#988).
+With no such env, the plugin serves `openai/<model>` (key in `OPENAI_API_KEY`, catalog `openai`) and `openrouter/<model>` (key in `OPENROUTER_API_KEY`, catalog `openrouter`, the model an OpenRouter id such as `anthropic/claude-sonnet-4.5`). The former dedicated endpoint modules were replaced by `@default_endpoints` in `Helyx.Provider.OpenAI` (#989), and OpenCode Zen/Go were removed; OpenCode is tracked as its own harness provider (#988).
 
 - **Registration.** A provider can define `ids/0`, a non-empty list of ref prefixes, in place of `id/0`. Core calls it once at start and maps each id to the module (`lib/helyx/core/plugins.ex`); an empty or bad list refuses the start with `{:invalid_provider_id, module}`, and an id that another plugin has gives `{:duplicate_provider_id, id, modules}`. `init/3` of every provider, and so `stream/3` of a `Helyx.Provider.Loop` provider, gets the ref prefix in the `:provider_id` option; the plugin finds its endpoint by it. `Helyx.UtilityModel.complete/3` passes it too.
 - **Checks.** A bad entry raises `ArgumentError` (or `KeyError` for an unknown option) at the Core start, as a bad option of `use` fails the compile. An env that is not a list, or two entries with one id, raise too. The env is read again at each call, so a change after the start that drops an endpoint fails its calls with `{:error, {:unknown_provider, id}}`; a new id needs a Core restart.
@@ -53,7 +53,7 @@ The engine checks the options when the endpoint module compiles, or, for a confi
 - **A removed prefix.** A saved session or a `--model` that names `opencode/<model>` gets the existing `{:error, {:unknown_provider, "opencode"}}`. Nothing migrates the ref.
 - **Retries and waits** (#479) are the same for every endpoint. No endpoint is known to need other values.
 
-`Helyx.Provider.OpenAI.Go`: `id: "opencode-go"`, `base_url: "https://opencode.ai/zen/go/v1"`, `key_env: "OPENCODE_API_KEY"`, `headers: [{"x-opencode-session", :session_id}]`, `catalog: "opencode-go"`. The docs now also list `https://opencode.ai/inference/go/openai/v1`. The old path answers today (`GET .../models` gave 200 on 2026-10-17), so a change of the URL is a follow-up when the old path stops.
+Default configured endpoints in `Helyx.Provider.OpenAI`: `openai` (`base_url: "https://api.openai.com/v1"`, `key_env: "OPENAI_API_KEY"`, `catalog: "openai"`) and `openrouter` (`base_url: "https://openrouter.ai/api/v1"`, `key_env: "OPENROUTER_API_KEY"`, `catalog: "openrouter"`).
 
 ## Replaced mechanism
 

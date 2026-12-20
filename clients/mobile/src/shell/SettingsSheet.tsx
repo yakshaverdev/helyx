@@ -6,6 +6,7 @@
 import Constants from "expo-constants";
 import { useState, type ReactNode } from "react";
 import { View } from "react-native";
+import pkg from "../../package.json";
 import { providerStates } from "../lib/models";
 import { useOta } from "../lib/otaRuntime";
 import type { UpdateCheck } from "../lib/ota";
@@ -70,7 +71,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const ctx: ShellContext = { store, state, thread: null };
   const server = state.server;
   const providers = providerStates(state.snapshot.providers);
-  const version = Constants.expoConfig?.version ?? "0.1.0";
+  const version = Constants.expoConfig?.version ?? pkg.version;
   const ProductSettings = products.find((p) => p.Settings)?.Settings;
 
   return (

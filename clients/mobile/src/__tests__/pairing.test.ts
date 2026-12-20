@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatRoute, formatRouteKinds, parsePairLink, routeBadge, routeKind, splitAddress, unwrapLink } from "../lib/pairing";
+import { formatRoute, formatRouteKinds, parsePairLink, routeBadge, routeKind, splitAddress } from "../lib/pairing";
 
 const b64url = (s: string) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const PIN = "A".repeat(43);
@@ -52,7 +52,7 @@ describe("parsePairLink", () => {
   });
 
   it("refuses a URL whose link escape is broken", () => {
-    expect(unwrapLink("helyx://pair?link=%E0%A4%A")).toBeNull();
+    expect(parsePairLink("helyx://pair?link=%E0%A4%A").ok).toBe(false);
   });
 });
 

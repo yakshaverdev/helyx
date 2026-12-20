@@ -77,11 +77,6 @@ export function parsePairLink(text: string): ParsedPairLink {
   return { ok: true, link: read.link, name: read.name, address: read.address };
 }
 
-/** Whether the error says that the server has no public listener. */
-export function needsPublicListener(error: unknown): boolean {
-  return pairingError(error) === NO_PUBLIC_LISTENER;
-}
-
 /** `Expires in 9:42`, or `Expired`, for a link that expires at `expiresAt` (POSIX ms). */
 export function expiryLabel(expiresAt: number, now: number): string {
   const left = Math.ceil((expiresAt - now) / 1000);

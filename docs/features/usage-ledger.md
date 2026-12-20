@@ -33,7 +33,7 @@ The struct holds the window, session counts (`files`, `skipped_files`), entry sk
 
 ## Replaced mechanism
 
-ADR 0016 §1 replaced JSONL file walking (`Helyx.Ledger.Lines`) with direct read-only WAL queries against `Helyx.Store` (`<sessions_dir>/helyx.db`).
+ADR 0016 §1 replaced per-session JSONL file walking with direct read-only WAL queries against `Helyx.Store` (`<sessions_dir>/helyx.db`) in `CodingAgent.Ledger`.
 
 ## Bounds
 

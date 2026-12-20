@@ -162,12 +162,3 @@ export function pickerSections(input: { catalog: ModelEntry[]; memory: ModelMemo
     { label: "All models", models: others, showProvider: true },
   ].filter((s) => s.models.length > 0);
 }
-
-/** Fills the recent list from the threads, newest first, so it is not empty on the first day. */
-export function withThreadModels(memory: ModelMemory, threads: { model: string; activeAt: number }[]): ModelMemory {
-  const used = [...threads]
-    .sort((a, b) => b.activeAt - a.activeAt)
-    .map((t) => t.model)
-    .filter(Boolean);
-  return { ...memory, recent: [...new Set([...memory.recent, ...used])].slice(0, RECENT_LIMIT) };
-}

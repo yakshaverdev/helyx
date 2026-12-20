@@ -34,7 +34,7 @@ Decisions:
 
 ## Replaced mechanism
 
-ADR 0016 §1 replaced the per-file JSONL scanner (`Helyx.Session.File.Scan`) with indexed SQLite queries in `Helyx.Store`. The CLI reads saved sessions exclusively over the wire (`Helyx.Client.Wire.Connection.list_saved/2`) rather than scanning disk directly.
+ADR 0016 §1 replaced the former per-file JSONL scanner with indexed SQLite queries in `Helyx.Store`. The CLI reads saved sessions exclusively over the wire (`Helyx.Client.Wire.Connection.list_saved/2`) rather than scanning disk directly.
 
 ## Bounds
 

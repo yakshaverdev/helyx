@@ -42,10 +42,6 @@ defmodule Helyx.ModelInfo.Catalog do
     get_in(data, [id, model]) || %Helyx.ModelInfo{}
   end
 
-  @doc false
-  @spec model_ids(String.t() | nil) :: [String.t()]
-  def model_ids(catalog_id), do: catalog_id |> entries() |> Enum.map(&elem(&1, 0))
-
   @doc "The models of the catalog `catalog_id` with their entries, sorted by id."
   @spec entries(String.t() | nil) :: [{String.t(), Helyx.ModelInfo.t()}]
   def entries(nil), do: []

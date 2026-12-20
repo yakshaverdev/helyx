@@ -90,10 +90,6 @@ defmodule Helyx.ProductAgent do
   @spec plugin_names() :: [String.t()]
   def plugin_names, do: @catalog |> Map.keys() |> Enum.sort()
 
-  @doc "The base plugins of an ordinary domain product Core, without developer tools."
-  @spec domain_base_plugins() :: [module()]
-  def domain_base_plugins, do: @domain_base_plugins
-
   @doc "The developer and repair tools excluded from ordinary domain product Cores."
   @spec developer_tools() :: [module()]
   def developer_tools, do: @developer_tools

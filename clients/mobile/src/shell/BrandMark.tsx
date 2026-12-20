@@ -39,6 +39,3 @@ export function BrandMark({ size = 16, tone = "ink" }: BrandMarkProps) {
     </Svg>
   );
 }
-
-/** The wordmark: `Helyx` in weight 600, and the word of a product in weight 400. */
-export const WORDMARK = { name: "Helyx", product: "Code" } as const;
