@@ -27,7 +27,7 @@ docs/
 lib/helyx/         Helyx core, interfaces, session, and message shapes
 test/              Core tests (mirrors lib/)
 plugins/bundled/   Bundled plugins (`helyx_plugins`, path dep on root)
-  clients/tui/lib/ Bundled TUI client sources
+plugins/tui/       Optional TUI client (`helyx_tui`, depends on `ex_ratatui`)
 apps/<name>/       Products, one Mix project each
 clients/rust/      Shared Rust client kit (`core`, `net`, `ffi`)
 clients/desktop/   Tauri v2 desktop app (`src/` React/TS UI, `src-tauri/` Rust bridge)

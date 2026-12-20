@@ -9,8 +9,7 @@ defmodule CodingAgent.ServeTest do
   import Helyx.Test.Secret, only: [refute_secret: 2]
   import Helyx.Test.Events, only: [wait_until: 1, wait_until: 3]
 
-  alias CodingAgent.{CLI, Serve}
-  alias Helyx.Session.Lock
+  alias CodingAgent.{CLI, Lock, Serve}
   alias Helyx.Test.WireClient
   alias Helyx.Transport.WebSocket
 

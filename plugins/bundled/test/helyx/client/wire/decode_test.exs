@@ -7,11 +7,6 @@ defmodule Helyx.Client.Wire.DecodeTest do
   alias Helyx.Session.{Snapshot, Totals}
   alias Helyx.Sessions.Summary
   alias Helyx.Transport.WebSocket.Wire
-  alias Helyx.TUI.{CallLine, Footer, Link, ViewModel}
-  alias Helyx.TUI.Transcript.Item
-  alias Helyx.TUI.ViewModel.Cut
-
-  require Link
 
   @call %ToolCall{id: "c1", name: "bash", arguments: %{"command" => "ls", "n" => [1, 2.5]}}
   @usage %Helyx.Usage{
@@ -217,13 +212,11 @@ defmodule Helyx.Client.Wire.DecodeTest do
       assert Decode.result(op, res) == :error, inspect(res)
     end
 
-    # The codes of a Hub are codes of the schema (protocols 6 and 7); each
-    # has a text of the footer, at most 27 bytes.
+    # The codes of a Hub are codes of the schema (protocols 6 and 7).
     for code <-
           ~w(forbidden too_many_records too_many_projects unknown_project unknown_token
              too_many_schedules unknown_schedule)a do
       assert Decode.result("steer", error.(Atom.to_string(code))) == {:ok, {:error, code}}
-      assert Link.wire_error?(code) and byte_size(Link.error_text(code)) <= 27
     end
   end
 
@@ -242,18 +235,14 @@ defmodule Helyx.Client.Wire.DecodeTest do
 
     update = &wire(Wire.event(event(:message_update, %{tool_call: %{@call | arguments: &1}})))
 
-    # The server caps an integer at 100 digits; the schema does not, and the
-    # call line shows it as its text, within the cut of the line.
-    for {args, n} <- [
-          {%{"n" => 10 ** 100 - 1}, 10 ** 100 - 1},
-          {%{"n" => [10 ** 100]}, 10 ** 100},
-          {%{"n" => 10 ** 1_023}, 10 ** 1_023}
+    # The server caps an integer at 100 digits; the schema does not.
+    for args <- [
+          %{"n" => 10 ** 100 - 1},
+          %{"n" => [10 ** 100]},
+          %{"n" => 10 ** 1_023}
         ] do
       assert {:ok, %Event{data: %{tool_call: call}}} = Decode.event(update.(args))
       assert call.arguments == args
-      line = CallLine.line(call)
-      assert line =~ binary_part(Integer.to_string(n), 0, 90)
-      assert byte_size(line) <= 8_192
     end
   end
 
@@ -311,8 +300,8 @@ defmodule Helyx.Client.Wire.DecodeTest do
     assert {:ok, %Event{data: %{error: ^cut}}} = Decode.event(failed)
   end
 
-  test "a frame that the schema allows past the bounds of Core is taken, and drawn within the bounds of the TUI" do
-    # An origin that Core does not make is dropped: the TUI shows none.
+  test "a frame that the schema allows past the bounds of Core is taken" do
+    # An origin that Core does not make is dropped.
     for {message, origin, kept} <- [
           {user("hi"), %{"kind" => "product", "id" => ""}, nil},
           {user("hi"), %{"kind" => "user", "id" => "u"}, nil},
@@ -324,59 +313,12 @@ defmodule Helyx.Client.Wire.DecodeTest do
       assert decoded.origin == kept, inspect({message.role, origin})
     end
 
-    # More blocks than Core makes: the cell keeps the first 1,024 and a cut
-    # that counts the others but the calls, which have cells of their own;
-    # a call past them still takes its result.
+    # More blocks than Core makes are preserved on decode.
     call = %{@call | id: "c9"}
     texts = List.duplicate(%Text{text: "t"}, 1_026)
     many = %{assistant() | content: texts ++ [call]}
     assert {:ok, %Event{} = ended} = Decode.event(message_end(many, %{}))
     assert ended.data.message == many
-    vm = ViewModel.apply(ViewModel.from_snapshot(snapshot_of([])), ended)
-    closed = %{Message.tool_result(call, {:ok, "done"}) | id: "r9"}
-    vm = ViewModel.apply(vm, %{event(:tool_execution_end, %{message: closed}) | seq: 8})
-    assert [%Message{content: kept} = cell, {:tool, ^call, _line, ^closed}] = ViewModel.cells(vm)
-    assert kept == Enum.take(texts, 1_024) ++ [%Cut{more: 2}]
-    rows = Item.rows(cell, 40)
-    assert {_line, {0, "[+2 more blocks]"}} = Enum.at(rows, -2)
-    assert length(rows) == 1_024 + 2
-    assert Item.search_text(cell) =~ ~r/t\n\[\+2 more blocks\]\z/
-
-    # Only calls past the first 1,024: no cut line.
-    calls = for n <- 1..3, do: %{@call | id: "x#{n}"}
-
-    vm =
-      ViewModel.apply(vm, %{ended | seq: 9, data: %{message: %{many | content: texts ++ calls}}})
-
-    assert [_, _, %Message{content: kept} | _] = ViewModel.cells(vm)
-    assert kept == Enum.take(texts, 1_024) ++ [%Cut{more: 2}]
-    only_calls = %{many | id: "a5", content: Enum.take(texts, 1_024) ++ calls}
-    vm = ViewModel.apply(vm, %{ended | seq: 10, data: %{message: only_calls}})
-    assert %Message{content: content} = Enum.at(ViewModel.cells(vm), -4)
-    assert content == Enum.take(texts, 1_024)
-
-    # A user message and a tool result: the line ends their text.
-    user = %{user("hi") | content: List.duplicate(%Text{text: "u"}, 1_025)}
-    vm = ViewModel.apply(vm, %{event(:message_end, %{message: user}) | seq: 11})
-    orphan = %{result() | id: "r8", tool_call_id: "none", content: user.content}
-    vm = ViewModel.apply(vm, %{event(:tool_execution_end, %{message: orphan}) | seq: 12})
-    [user_cell, {:tool, nil, _line, orphan_cell}] = vm |> ViewModel.cells() |> Enum.take(-2)
-    assert Item.search_text(user_cell) == String.duplicate("u", 1_024) <> "\n[+1 more blocks]"
-    assert Item.search_text({:tool, nil, "l", orphan_cell}) =~ ~r/u\n\[\+1 more blocks\]\z/
-
-    # A delta with no message_start before it starts the message; the
-    # streaming message draws its first 1,024 blocks and the cut.
-    deltas =
-      for {kind, n} <-
-            Enum.with_index(Stream.cycle([:text_delta, :thinking_delta]) |> Enum.take(1_030)),
-          do: %{event(:message_update, %{kind => "d"}) | seq: 13 + n}
-
-    vm = Enum.reduce(deltas, vm, &ViewModel.apply(&2, &1))
-    screen = Helyx.TUI.Transcript.screen(vm, nil, %ExRatatui.Layout.Rect{width: 40, height: 3})
-
-    assert Enum.any?(screen, fn {_address, _line, {_column, text}} ->
-             text == "[+6 more blocks]"
-           end)
 
     # A text of a tool result over the cut of Core gets the cut, once.
     at = String.duplicate("é", div(Message.max_result_bytes(), 2))
@@ -386,20 +328,11 @@ defmodule Helyx.Client.Wire.DecodeTest do
     assert Decode.event(wire(Wire.event(result.(at <> "x")))) == {:ok, result.(cut)}
     assert cut =~ ~r/\A\[cut to \d+ of 65537 bytes/
 
-    # A model that is not a model ref: the fold keeps it whole, and the line
-    # and the footer show at most 256 bytes of it, cleaned.
+    # A model that is not a model ref decodes whole.
     model = "a model\e[2J" <> String.duplicate("m", 500)
 
-    assert {:ok, changed} =
+    assert {:ok, %Event{data: %{model: ^model}}} =
              Decode.event(wire(Wire.event(event(:model_change, %{model: model}, nil))))
-
-    vm = ViewModel.apply(ViewModel.from_snapshot(snapshot_of([])), changed)
-    assert vm.model == model
-    assert [{:infos, ["model: " <> shown]}] = ViewModel.cells(vm)
-    assert shown == Footer.model(model)
-    assert byte_size(shown) == 256 and shown =~ ~r/\Aa model\?\[2Jm+\z/
-    %{text: [_row1, %{spans: spans}]} = Footer.widget("~", vm, nil, nil, nil)
-    assert Enum.map_join(spans, & &1.content) =~ shown
   end
 
   test "a missing optional key is nil or false, and the unknown usage is the usage of Core" do
@@ -466,13 +399,11 @@ defmodule Helyx.Client.Wire.DecodeTest do
         Wire.event(event(:compaction, %{trigger: :auto, tokens_before: &1, tokens_after: &1}))
       )
 
-    # Any count of the schema, past the float range too: the line counts
-    # in integers.
+    # Any count of the schema, past the float range too.
     big = 10 ** 1_023
-    assert {:ok, %Event{} = compacted} = Decode.event(compaction.(big))
-    vm = ViewModel.apply(ViewModel.from_snapshot(snapshot_of([])), compacted)
-    assert [{:infos, [line]}] = ViewModel.cells(vm)
-    assert line =~ "compacted: #{div(big, 1000)}k → "
+
+    assert {:ok, %Event{data: %{tokens_before: ^big, tokens_after: ^big}}} =
+             Decode.event(compaction.(big))
 
     model = &wire(Wire.event(event(:model_change, %{model: &1}, nil)))
 
@@ -513,28 +444,14 @@ defmodule Helyx.Client.Wire.DecodeTest do
     zero = %{windowless | context: %{windowless.context | window: 0}}
     assert subscribe(zero) == {:ok, {:ok, windowless, "1"}}
 
-    # Counts past the float range: the footer counts them in integers.
+    # Counts past the float range decode cleanly.
     huge = %{
       at
       | usage: %Totals{input: big, output: big, cache_read: big, cache_write: 0, cost: nil},
         context: %{tokens: big, window: 1, model: "fake/echo", bytes: big}
     }
 
-    assert {:ok, {:ok, decoded, "1"}} = subscribe(huge)
-
-    %{text: [_row1, %{spans: spans}]} =
-      Footer.widget("~", ViewModel.from_snapshot(decoded), nil, nil, nil)
-
-    assert Enum.map_join(spans, & &1.content) =~ ~r/in >999B out >999B.*cache 50%.*>999%/
-
-    # The footer draws the capped form at the cap, after a later message too.
-    vm = ViewModel.from_snapshot(at)
-    later = event(:message_end, %{message: %{assistant() | usage: usage}})
-
-    for vm <- [vm, ViewModel.apply(vm, later)] do
-      %{text: [_row1, %{spans: spans}]} = Footer.widget("~", vm, nil, nil, nil)
-      assert Enum.map_join(spans, & &1.content) =~ ">$99999"
-    end
+    assert {:ok, {:ok, ^huge, "1"}} = subscribe(huge)
 
     assert subscribe(%{at | model: "no-slash"}) == {:ok, {:ok, %{at | model: "no-slash"}, "1"}}
     # A result with no call before it in the snapshot is an orphan cell.

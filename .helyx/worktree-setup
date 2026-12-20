@@ -11,7 +11,8 @@ if [ -z "$SRC" ] || [ "$SRC" = "$DST" ]; then
   exit 0
 fi
 
-for proj in . plugins/bundled apps/coding_agent; do
+for proj in . plugins/* apps/*; do
+  [ -f "$DST/$proj/mix.exs" ] || continue
   if [ -d "$SRC/$proj/deps" ] && [ ! -d "$DST/$proj/deps" ]; then
     mkdir -p "$DST/$proj"
     cp -a --reflink=auto "$SRC/$proj/deps" "$DST/$proj/deps" 2>/dev/null || true

@@ -24,7 +24,7 @@ defmodule CodingAgent.Serve do
 
   import Bitwise
 
-  alias Helyx.Session.Lock
+  alias CodingAgent.Lock
   alias Helyx.Transport.WebSocket
 
   @wait_ms 5_000

@@ -11,7 +11,7 @@ defmodule CodingAgent.AttachTest do
     only: [fake_challenge: 1, fake_server: 1, fake_upgrade: 1, server_frame: 3, client_frame: 1]
 
   alias CodingAgent.{Attach, CLI, LogFile, Serve}
-  alias Helyx.Session.Lock
+  alias CodingAgent.Lock
   alias Helyx.Test.WireClient
   alias Helyx.Transport.WebSocket
 

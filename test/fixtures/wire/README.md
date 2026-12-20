@@ -2,7 +2,7 @@
 
 Fixtures of the wire protocol 17 (`docs/features/wire-protocol.md`) as plain JSON, for a client or a server in any language. They describe protocol 17 as it is, for a server with no authority; a server under a Hub (`docs/features/hub.md`) has no case here (see "Rules in prose only"), but the records feed of a user has its own file. Each file names its `protocol`; a protocol change fails the Elixir tests until the fixtures follow it.
 
-The Elixir code runs every case: `plugins/bundled/test/helyx/transport/web_socket_fixtures_test.exs` runs `client_frames.json` against the server, and `plugins/bundled/test/helyx/client/wire_fixtures_test.exs` runs `server_frames.json` against `Helyx.Client.Wire` and `folds.json` against the TUI view model. The runners are in the bundled project and read this folder by its path in the repository. In the Rust client kit, `clients/rust/core/tests/fixtures.rs` runs `server_frames.json` and `folds.json` against `helyx-client-core`, and `clients/rust/core/tests/records.rs` runs `records.json`.
+The Elixir code runs every case: `plugins/bundled/test/helyx/transport/web_socket_fixtures_test.exs` runs `client_frames.json` against the server, `plugins/bundled/test/helyx/client/wire_fixtures_test.exs` runs `server_frames.json` against `Helyx.Client.Wire`, and `plugins/tui/test/helyx/tui/wire_folds_test.exs` runs `folds.json` against the TUI view model. In the Rust client kit, `clients/rust/core/tests/fixtures.rs` runs `server_frames.json` and `folds.json` against `helyx-client-core`, and `clients/rust/core/tests/records.rs` runs `records.json`.
 
 ## The match rule
 
@@ -60,7 +60,7 @@ The feature doc lists what the prose does not pin down for an implementation tha
 
 ## `bounds.json`: the numbers and the error codes, once
 
-The bounds of a frame, a part, a request and a server frame, the waits and the caps of a connection, the deadlines of the operations in milliseconds, the records feed's page, pending changes, subscribers, and the client's rows, and the error codes in the order of the schema. The server and `Helyx.Client.Wire` read this file at compile time (`Helyx.Transport.WebSocket.Bounds`), so they hold no copy. `clients/rust/core/tests/bounds.rs` checks the constants of the Rust client against it. `docs/features/wire-protocol.md`, "Bounds", gives the reason of each number, and `docs/features/live-records.md`, "Bounds", the reason of the records numbers.
+The bounds of a frame, a part, a request and a server frame, the waits and the caps of a connection, the deadlines of the operations in milliseconds, the records feed's page, pending changes, subscribers, and the client's rows, and the error codes in the order of the schema. The server and `Helyx.Client.Wire` read the package-local copy `plugins/bundled/priv/wire/bounds.json` at compile time (`Helyx.Transport.WebSocket.Bounds`), and `plugins/bundled/test/helyx/transport/wire_bounds_test.exs` checks that it stays identical to `test/fixtures/wire/bounds.json`. `clients/rust/core/tests/bounds.rs` checks the constants of the Rust client against it. `docs/features/wire-protocol.md`, "Bounds", gives the reason of each number, and `docs/features/live-records.md`, "Bounds", the reason of the records numbers.
 
 ## `records.json`: a client of the records feed must pass every case
 

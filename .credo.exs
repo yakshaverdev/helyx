@@ -1,4 +1,4 @@
-# One Credo run from the root covers plugins/bundled and the apps too; they
+# One Credo run from the root covers plugins/* and the apps too; they
 # have no config of their own.
 %{
   configs: [
@@ -13,7 +13,7 @@
         extra: [
           # Test exception fixtures are named for the message they produce.
           {Credo.Check.Consistency.ExceptionNames,
-           files: %{excluded: ["test/", "plugins/bundled/test/"]}}
+           files: %{excluded: ["test/", "plugins/bundled/test/", "plugins/tui/test/"]}}
         ],
         disabled: [
           # In Helyx.Core the alias for Helyx.Core.Plugins would expand inside
