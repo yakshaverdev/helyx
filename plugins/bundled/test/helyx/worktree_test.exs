@@ -255,8 +255,8 @@ defmodule Helyx.WorktreeTest do
     commit(repo, "script")
     path = Path.join([root, repo_dir(repo), "late"])
 
-    assert {:error, text} = Worktree.create(repo, "late", nil, setup_ms: 100)
-    assert text =~ "did not finish in 0 s: the group was released"
+    assert {:error, text} = Worktree.create(repo, "late", nil, setup_ms: 2_000)
+    assert text =~ "did not finish in 2 s: the group was released"
     assert File.dir?(path)
   end
 
