@@ -37,7 +37,12 @@ defmodule Helyx.Core.PluginState do
 
   @spec enable_plugins(Helyx.Core.name(), [module()]) :: :ok | {:error, term()}
   def enable_plugins(core, modules) do
-    GenServer.call(server_name(core), {:enable_plugins, modules}, :infinity)
+    swap_plugins(core, [], modules)
+  end
+
+  @spec swap_plugins(Helyx.Core.name(), [module()], [module()]) :: :ok | {:error, term()}
+  def swap_plugins(core, disable, enable) do
+    GenServer.call(server_name(core), {:swap_plugins, disable, enable}, :infinity)
   catch
     :exit, {:noproc, _} ->
       raise ArgumentError, "the Core #{inspect(core)} is not running"
@@ -72,15 +77,21 @@ defmodule Helyx.Core.PluginState do
     {:reply, :ok, %{state | snapshot: snapshot}}
   end
 
-  def handle_call({:enable_plugins, modules}, _from, state) do
-    missing = Enum.reject(modules, &(&1 in state.snapshot.all_plugins))
+  def handle_call({:swap_plugins, disable, enable}, _from, state) do
+    next_disabled =
+      state.snapshot.disabled_plugins
+      |> MapSet.union(MapSet.new(disable))
+      |> MapSet.difference(MapSet.new(enable))
 
-    case merge_missing(state.snapshot, missing) do
-      {:ok, merged} ->
-        disabled = MapSet.difference(merged.disabled_plugins, MapSet.new(modules))
-        snapshot = %{merged | disabled_plugins: disabled}
+    missing = Enum.reject(enable, &(&1 in state.snapshot.all_plugins))
+    all_plugins = Enum.uniq(state.snapshot.all_plugins ++ missing)
+    active = Enum.reject(all_plugins, &MapSet.member?(next_disabled, &1))
+
+    case rebuild_snapshot(state.snapshot, all_plugins, active, missing, next_disabled) do
+      {:ok, snapshot} ->
         :ets.insert(state.table, {:state, snapshot})
-        notify_sessions(state.core, :refresh_plugins)
+        if disable != [], do: notify_sessions(state.core, {:disable_plugins, next_disabled})
+        if enable != [], do: notify_sessions(state.core, :refresh_plugins)
         {:reply, :ok, %{state | snapshot: snapshot}}
 
       {:error, _reason} = error ->
@@ -88,14 +99,10 @@ defmodule Helyx.Core.PluginState do
     end
   end
 
-  defp merge_missing(snapshot, []), do: {:ok, snapshot}
-
-  defp merge_missing(snapshot, missing) do
-    merged = Enum.uniq(snapshot.all_plugins ++ missing)
-
-    with {:ok, table} <- Helyx.Core.Plugins.resolve(merged),
+  defp rebuild_snapshot(snapshot, all_plugins, active, missing, disabled) do
+    with {:ok, table} <- Helyx.Core.Plugins.resolve(active),
          :ok <- check_no_child_spec(missing),
-         {:ok, providers} <- providers(table),
+         providers = Map.get(table, Helyx.Provider, []),
          {:ok, ids} <- Helyx.Core.Plugins.provider_ids(providers),
          {:ok, limited} <- Helyx.Core.Plugins.limit_providers(providers),
          {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])),
@@ -103,11 +110,12 @@ defmodule Helyx.Core.PluginState do
       {:ok,
        %{
          snapshot
-         | all_plugins: merged,
+         | all_plugins: all_plugins,
            plugins: table,
            provider_ids: ids,
            limit_providers: limited,
-           hooks: hooks
+           hooks: hooks,
+           disabled_plugins: disabled
        }}
     end
   rescue
@@ -116,11 +124,8 @@ defmodule Helyx.Core.PluginState do
     kind, reason -> {:error, {:plugin_callback_failed, {kind, reason}}}
   end
 
-  defp providers(%{Helyx.Provider => providers}), do: {:ok, providers}
-  defp providers(_table), do: {:error, {:missing_plugin, Helyx.Provider}}
-
   defp check_no_child_spec(modules) do
-    case Enum.find(modules, &function_exported?(&1, :child_spec, 1)) do
+    case Enum.find(modules, &(Code.ensure_loaded?(&1) and function_exported?(&1, :child_spec, 1))) do
       nil -> :ok
       mod -> {:error, {:requires_restart, mod}}
     end

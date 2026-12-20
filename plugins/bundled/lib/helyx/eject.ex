@@ -143,6 +143,29 @@ defmodule Helyx.Eject do
     end
   end
 
+  @doc """
+  Returns `{original_module, ejected_module}` pairs for modules in `plugins`
+  that have a compiled ejected replacement recorded in
+  `<repo_root>/.helyx/ejected.json`. If the manifest is missing or malformed,
+  logs a warning and returns `[]`.
+  """
+  @spec replacements(Path.t(), [module()]) :: [{module(), module()}]
+  def replacements(repo_root, plugins) when is_list(plugins) do
+    case read_manifest(Path.expand(repo_root)) do
+      {:ok, entries} ->
+        overrides = overrides(entries)
+
+        for mod <- Enum.uniq(plugins),
+            ejected = Map.get(overrides, mod),
+            ejected != nil and ejected != mod,
+            do: {mod, ejected}
+
+      {:error, reason} ->
+        Logger.warning("eject replacements skipped: #{@manifest} is invalid (#{inspect(reason)})")
+        []
+    end
+  end
+
   defp overrides(entries) do
     Enum.reduce(entries, %{}, fn entry, acc ->
       with orig when is_binary(orig) <- Map.get(entry, :original_module),

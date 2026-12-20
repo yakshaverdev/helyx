@@ -279,13 +279,13 @@ defmodule Helyx.Product.Scaffold do
       @spec base_plugins() :: [module()]
       def base_plugins, do: Enum.uniq(providers() ++ domain_mode().plugins ++ [Helyx.Hook.Approval])
 
-      @doc "The product's own plugins (including ejected replacements active in the domain Core), omitted on bare start and disabled in safe mode."
+      @doc "The product's own plugins, omitted on bare start and disabled in safe mode."
       @spec product_plugins() :: [module()]
-      def product_plugins do
-        base = base_plugins()
-        ejected = Helyx.Eject.select(@root, base) -- base
-        Enum.uniq([#{p.mod}.Plugin | ejected])
-      end
+      def product_plugins, do: [#{p.mod}.Plugin]
+
+      @doc "Compiled ejected `{original, replacement}` pairs active in the domain Core."
+      @spec plugin_replacements() :: [{module(), module()}]
+      def plugin_replacements, do: Helyx.Eject.replacements(@root, base_plugins())
 
       @doc \"\"\"
       The plugins of the ordinary domain Core. Developer tools (`Bash`, `Edit`,
@@ -300,7 +300,7 @@ defmodule Helyx.Product.Scaffold do
         if safe_mode? do
           base
         else
-          Enum.uniq(Helyx.Eject.select(@root, base) ++ [#{p.mod}.Plugin])
+          Enum.uniq(Helyx.Eject.select(@root, base) ++ product_plugins())
         end
       end
 
@@ -362,6 +362,7 @@ defmodule Helyx.Product.Scaffold do
                  name: #{p.mod}.ProductSupervisor,
                  core: #{p.mod}.Core,
                  product_plugins: #{p.mod}.product_plugins(),
+                 plugin_replacements: #{p.mod}.plugin_replacements(),
                  children: fn -> #{p.mod}.Plugin.children() end,
                  safe_mode: safe_mode?},
                 id: #{p.mod}.ProductSupervisor

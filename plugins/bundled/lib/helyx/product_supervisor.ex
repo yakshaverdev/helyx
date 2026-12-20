@@ -27,6 +27,11 @@ defmodule Helyx.ProductSupervisor do
       disabled while in `:safe` mode
     * `:product_plugins` - product plugin modules governed by safe mode
       (default `[]`)
+    * `:plugin_replacements` - `{original, replacement}` plugin pairs whose
+      replacements are swapped back to `original` in `:safe` mode and restored
+      in `:full` mode (default `[]`)
+    * `:compile_timeout_ms` - maximum milliseconds allowed for a
+      `reload_module/2` compilation before it is aborted (default `30_000`)
     * `:safe_mode` - start with no product child running and product plugins
       disabled (default `false`)
     * `:on_error` - a function of one argument, called with each error
@@ -38,6 +43,10 @@ defmodule Helyx.ProductSupervisor do
   use GenServer
 
   require Logger
+
+  alias Helyx.ProductSupervisor.CompileGuard
+
+  @default_compile_timeout_ms 30_000
 
   @type mode :: :full | :safe
   @type status :: %{
@@ -87,6 +96,8 @@ defmodule Helyx.ProductSupervisor do
       children: Keyword.get(opts, :children, []),
       core: Keyword.get(opts, :core),
       product_plugins: Keyword.get(opts, :product_plugins, []),
+      plugin_replacements: Keyword.get(opts, :plugin_replacements, []),
+      compile_timeout_ms: Keyword.get(opts, :compile_timeout_ms, @default_compile_timeout_ms),
       on_error: Keyword.get(opts, :on_error),
       intensity: [
         max_restarts: Keyword.get(opts, :max_restarts, 3),
@@ -130,7 +141,7 @@ defmodule Helyx.ProductSupervisor do
   def handle_call(:restart_full, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:reload, file_path}, _from, state) do
-    case reload(file_path) do
+    case reload(file_path, state.compile_timeout_ms) do
       {:ok, modules} -> {:reply, {:ok, modules}, state}
       {:error, reason} -> {:reply, {:error, reason}, fail(state, {:reload, reason})}
     end
@@ -214,19 +225,35 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp disable_product_plugins(%{core: nil}), do: :ok
-  defp disable_product_plugins(%{product_plugins: []}), do: :ok
+  defp disable_product_plugins(%{product_plugins: [], plugin_replacements: []}), do: :ok
 
-  defp disable_product_plugins(%{core: core, product_plugins: plugins}) do
-    Helyx.Core.disable_plugins(core, plugins)
+  defp disable_product_plugins(%{
+         core: core,
+         product_plugins: plugins,
+         plugin_replacements: replacements
+       }) do
+    disable = Enum.uniq(plugins ++ Enum.map(replacements, &elem(&1, 1)))
+    enable = Enum.uniq(Enum.map(replacements, &elem(&1, 0))) -- disable
+
+    case Helyx.Core.swap_plugins(core, disable, enable) do
+      :ok -> :ok
+      {:error, _reason} -> Helyx.Core.disable_plugins(core, disable)
+    end
   rescue
     ArgumentError -> :ok
   end
 
   defp enable_product_plugins(%{core: nil}), do: :ok
-  defp enable_product_plugins(%{product_plugins: []}), do: :ok
+  defp enable_product_plugins(%{product_plugins: [], plugin_replacements: []}), do: :ok
 
-  defp enable_product_plugins(%{core: core, product_plugins: plugins}) do
-    Helyx.Core.enable_plugins(core, plugins)
+  defp enable_product_plugins(%{
+         core: core,
+         product_plugins: plugins,
+         plugin_replacements: replacements
+       }) do
+    enable = Enum.uniq(plugins ++ Enum.map(replacements, &elem(&1, 1)))
+    disable = Enum.uniq(Enum.map(replacements, &elem(&1, 0))) -- enable
+    Helyx.Core.swap_plugins(core, disable, enable)
   rescue
     ArgumentError -> {:error, :core_not_running}
   end
@@ -253,30 +280,12 @@ defmodule Helyx.ProductSupervisor do
       Logger.error("product supervisor: on_error failed: #{Exception.format(kind, reason)}")
   end
 
-  @compile_script """
-  [file_path, dir, paths_file, result_file] = System.argv()
-  paths = paths_file |> File.read!() |> :erlang.binary_to_term()
-  :code.add_pathsz(paths)
+  defp reload(file_path, timeout_ms) do
+    abs_path = Path.expand(file_path)
 
-  result =
-    case Kernel.ParallelCompiler.compile_to_path([file_path], dir, return_diagnostics: true) do
-      {:ok, modules, _warnings} ->
-        {:ok, modules}
-
-      {:error, errors, _warnings} ->
-        {:error,
-         Enum.map(errors, fn %{message: message, position: position} ->
-           %{message: message, position: position}
-         end)}
-    end
-
-  File.write!(result_file, :erlang.term_to_binary(result))
-  """
-
-  defp reload(file_path) do
-    with {:ok, source} <- File.read(file_path),
-         {:ok, quoted} <- Code.string_to_quoted(source, file: file_path),
-         {:ok, binaries} <- compile(file_path, quoted),
+    with {:ok, source} <- File.read(abs_path),
+         {:ok, _quoted} <- Code.string_to_quoted(source, file: abs_path),
+         {:ok, binaries} <- compile(abs_path, timeout_ms),
          {:ok, modules} <- load(binaries) do
       {:ok, modules}
     else
@@ -285,91 +294,69 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  # Compile in a separate Elixir OS process when `elixir` is available so
-  # compile-time code (including `@compile @opts` autoloads and macros) cannot
-  # mutate the running VM ahead of `soft_purge/1` + `atomic_load/1`.
-  defp compile(file_path, quoted) do
+  # Compile in-VM to a temporary folder so reloaded modules see the running
+  # VM's code, `Application.compile_env/3`, and `Mix.env()`, while
+  # `CompileGuard` blocks any `@compile` autoload option (including computed
+  # attributes and `@before_compile` callbacks) ahead of `soft_purge/1` +
+  # `atomic_load/1` and a monitored worker enforces `timeout_ms`.
+  defp compile(abs_path, timeout_ms) do
     dir = Path.join(System.tmp_dir!(), "helyx-reload-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
 
     try do
-      case System.find_executable("elixir") do
-        nil -> compile_in_vm(file_path, quoted, dir)
-        elixir -> compile_isolated(elixir, file_path, dir)
-      end
+      :global.trans({__MODULE__, :compile}, fn ->
+        compile_guarded(abs_path, dir, timeout_ms)
+      end)
     after
       File.rm_rf!(dir)
     end
   end
 
-  defp compile_isolated(elixir, file_path, dir) do
-    paths_file = Path.join(dir, ".paths.bin")
-    result_file = Path.join(dir, ".result.bin")
-    File.write!(paths_file, :erlang.term_to_binary(:code.get_path()))
+  defp compile_guarded(abs_path, dir, timeout_ms) do
+    prev_tracers = Code.get_compiler_option(:tracers)
+    CompileGuard.set_target(abs_path)
+    Code.put_compiler_option(:tracers, [CompileGuard | prev_tracers])
 
-    case System.cmd(
-           elixir,
-           ["-e", @compile_script, "--", file_path, dir, paths_file, result_file],
-           stderr_to_stdout: true
-         ) do
-      {_output, 0} ->
-        read_isolated_result(result_file, dir)
-
-      {output, status} ->
-        {:error, {:compile_process_failed, status, String.trim(output)}}
+    try do
+      run_compile_worker(abs_path, dir, timeout_ms)
+    after
+      Code.put_compiler_option(:tracers, prev_tracers)
+      CompileGuard.clear_target()
     end
   end
 
-  defp read_isolated_result(result_file, dir) do
-    case File.read(result_file) do
-      {:ok, binary} ->
-        case :erlang.binary_to_term(binary) do
-          {:ok, modules} ->
-            {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
+  defp run_compile_worker(abs_path, dir, timeout_ms) do
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result =
+          case Kernel.ParallelCompiler.compile_to_path([abs_path], dir, return_diagnostics: true) do
+            {:ok, modules, _warnings} ->
+              {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
 
-          {:error, diagnostics} ->
-            {:error, {:compile, diagnostics}}
-        end
+            {:error, errors, _warnings} ->
+              {:error, {:compile, Enum.map(errors, &diagnostic/1)}}
+          end
 
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp compile_in_vm(file_path, quoted, dir) do
-    with :ok <- check_no_autoload(quoted) do
-      case Kernel.ParallelCompiler.compile_to_path([file_path], dir, return_diagnostics: true) do
-        {:ok, modules, _warnings} ->
-          {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
-
-        {:error, errors, _warnings} ->
-          {:error, {:compile, Enum.map(errors, &diagnostic/1)}}
-      end
-    end
-  end
-
-  defp check_no_autoload(quoted) do
-    {_, found?} =
-      Macro.prewalk(quoted, false, fn
-        {:@, _meta, [{:compile, _cmeta, args}]} = node, acc ->
-          {node, acc or autoload_opt?(args)}
-
-        node, acc ->
-          {node, acc}
+        exit({:compile_result, result})
       end)
 
-    if found?, do: {:error, {:compile_option_not_allowed, :autoload}}, else: :ok
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {:compile_result, result}} ->
+        result
+
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        {:error, {:compile_crashed, reason}}
+    after
+      timeout_ms ->
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+        end
+
+        {:error, :compile_timeout}
+    end
   end
-
-  defp autoload_opt?(args) when is_list(args), do: Enum.any?(args, &autoload_arg?/1)
-  defp autoload_opt?(_other), do: false
-
-  defp autoload_arg?({:autoload, false}), do: false
-  defp autoload_arg?({:autoload, _val}), do: true
-  defp autoload_arg?({:{}, _meta, [:autoload, false]}), do: false
-  defp autoload_arg?({:{}, _meta, [:autoload, _val]}), do: true
-  defp autoload_arg?(list) when is_list(list), do: Enum.any?(list, &autoload_arg?/1)
-  defp autoload_arg?(_other), do: false
 
   defp beam(dir, module), do: Path.join(dir, "#{module}.beam")
 

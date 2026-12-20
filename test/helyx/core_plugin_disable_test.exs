@@ -432,4 +432,20 @@ defmodule Helyx.CorePluginDisableTest do
     assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
     refute_receive {:memory_synced, _count}, 100
   end
+
+  test "swap_plugins/3 atomically swaps hooks and leaves Core untouched on validation failure" do
+    core = start_core([ScriptProvider, SettleHook])
+    assert Helyx.Core.plugins(core, Helyx.Hook) == [SettleHook]
+
+    assert :ok = Helyx.Core.swap_plugins(core, [SettleHook], [DenyToolHook])
+    assert Helyx.Core.plugins(core, Helyx.Hook) == [DenyToolHook]
+
+    assert {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}} =
+             Helyx.Core.swap_plugins(core, [DenyToolHook], [RaisingProvider])
+
+    assert Helyx.Core.plugins(core, Helyx.Hook) == [DenyToolHook]
+
+    assert :ok = Helyx.Core.swap_plugins(core, [DenyToolHook], [SettleHook])
+    assert Helyx.Core.plugins(core, Helyx.Hook) == [SettleHook]
+  end
 end

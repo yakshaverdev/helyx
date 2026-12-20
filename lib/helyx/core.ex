@@ -214,6 +214,19 @@ defmodule Helyx.Core do
     Helyx.Core.PluginState.enable_plugins(name, modules)
   end
 
+  @doc """
+  Atomically disables `disable` and enables `enable` in `name` in one Core
+  transition, validating the resulting active plugin set before publishing it
+  and synchronizing live sessions. If validation fails, Core is unchanged.
+  """
+  @spec swap_plugins(name(), [module()], [module()]) :: :ok | {:error, term()}
+  def swap_plugins(_name, [], []), do: :ok
+  def swap_plugins(name, disable, []) when is_list(disable), do: disable_plugins(name, disable)
+
+  def swap_plugins(name, disable, enable) when is_list(disable) and is_list(enable) do
+    Helyx.Core.PluginState.swap_plugins(name, disable, enable)
+  end
+
   @doc false
   @spec disabled_plugins(name()) :: MapSet.t(module())
   def disabled_plugins(name), do: Helyx.Core.PluginState.snapshot!(name).disabled_plugins

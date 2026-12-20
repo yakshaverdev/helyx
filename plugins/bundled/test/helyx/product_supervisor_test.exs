@@ -358,7 +358,7 @@ defmodule Helyx.ProductSupervisorTest do
       refute :code.is_loaded(on_load_mod)
     end
 
-    test "isolated compilation prevents @compile @opts autoload from mutating live code on batch failure",
+    test "guarded compilation prevents @compile @opts autoload from mutating live code on batch failure",
          %{tmp_dir: dir} = ctx do
       server = start(safe_mode: true)
 
@@ -380,11 +380,79 @@ defmodule Helyx.ProductSupervisorTest do
       """)
 
       capture_log(fn ->
-        assert {:error, {:compile, [_ | _]}} =
-                 ProductSupervisor.reload_module(server, batch_path)
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
       end)
 
       assert ctx.module.version() == 1
+    end
+
+    test "reloaded modules see earlier in-memory reloads and Application.compile_env/3",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      struct_mod = :"Elixir.Helyx.ProductSupervisorTest.StructA#{suffix}"
+      user_mod = :"Elixir.Helyx.ProductSupervisorTest.StructB#{suffix}"
+      env_key = :"ps_reload_compile_env_#{suffix}"
+
+      Application.put_env(:helyx_plugins, env_key, :configured_value)
+
+      on_exit(fn ->
+        Application.delete_env(:helyx_plugins, env_key)
+
+        for mod <- [user_mod, struct_mod] do
+          :code.purge(mod)
+          :code.delete(mod)
+        end
+      end)
+
+      a_path = Path.join(dir, "a.ex")
+      b_path = Path.join(dir, "b.ex")
+
+      File.write!(a_path, """
+      defmodule #{inspect(struct_mod)} do
+        defstruct [:value]
+      end
+      """)
+
+      File.write!(b_path, """
+      defmodule #{inspect(user_mod)} do
+        @cfg Application.compile_env(:helyx_plugins, #{inspect(env_key)}, :default_value)
+        @mix_env Mix.env()
+        def make(v), do: %#{inspect(struct_mod)}{value: {v, @cfg, @mix_env}}
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [^struct_mod]} = ProductSupervisor.reload_module(server, a_path)
+        assert {:ok, [^user_mod]} = ProductSupervisor.reload_module(server, b_path)
+      end)
+
+      assert user_mod.make(42) == struct!(struct_mod, value: {42, :configured_value, :test})
+    end
+
+    test "aborts a hanging compile after compile_timeout_ms without wedging the supervisor",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true, compile_timeout_ms: 150)
+      hang_mod = :"Elixir.Helyx.ProductSupervisorTest.Hang#{System.unique_integer([:positive])}"
+      hang_path = Path.join(dir, "hang.ex")
+
+      File.write!(hang_path, """
+      defmodule #{inspect(hang_mod)} do
+        Process.sleep(60_000)
+        def ok, do: :ok
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, :compile_timeout} = ProductSupervisor.reload_module(server, hang_path)
+      end)
+
+      assert Process.alive?(server)
+      assert %{mode: :safe} = ProductSupervisor.status(server)
+      refute :code.is_loaded(hang_mod)
     end
 
     test "enters safe mode when a child spec raises during Supervisor.start_link" do

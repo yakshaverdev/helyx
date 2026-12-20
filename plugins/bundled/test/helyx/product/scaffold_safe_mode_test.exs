@@ -154,7 +154,7 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
           do: m
 
     root_mods =
-      for file <- ["lib/#{name}/plugin.ex", "lib/#{name}.ex"],
+      for file <- ["lib/#{name}/plugin.ex", "lib/#{name}.ex", "lib/#{name}/application.ex"],
           {m, _} <- Code.compile_file(Path.join(target, file)),
           do: m
 
@@ -166,6 +166,9 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
     end)
 
     root_mod = Module.concat([mod_name])
+    app_mod = Module.concat(root_mod, Application)
+    core_mod = Module.concat(root_mod, Core)
+    ps_mod = Module.concat(root_mod, ProductSupervisor)
     approval_mod = String.to_existing_atom("Elixir." <> approval_entry.module)
     bash_mod = String.to_existing_atom("Elixir." <> bash_entry.module)
 
@@ -174,12 +177,40 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
     refute Helyx.Hook.Approval in plugins
     refute bash_mod in plugins
     refute bash_mod in root_mod.product_plugins()
-    assert approval_mod in root_mod.product_plugins()
+    refute approval_mod in root_mod.product_plugins()
+    assert {Helyx.Hook.Approval, approval_mod} in root_mod.plugin_replacements()
 
-    # Core starts cleanly with no duplicate_plugin error.
-    core_name = :"eject_scaffold_core_#{suffix}"
-    start_supervised!({Helyx.Core, name: core_name, plugins: plugins})
-    assert approval_mod in Helyx.Core.plugins(core_name, Helyx.Hook)
-    refute bash_mod in Helyx.Core.plugins(core_name, Helyx.Tool)
+    # 1. Normal full boot -> enter_safe_mode restores Helyx.Hook.Approval (never empty hooks)
+    #    -> restart_full swaps back to approval_mod (never doubled).
+    assert {:ok, sup1} = app_mod.start(:normal, [])
+
+    try do
+      assert Helyx.Core.plugins(core_mod, Helyx.Hook) == [approval_mod]
+
+      assert :ok = Helyx.ProductSupervisor.enter_safe_mode(ps_mod)
+      assert Helyx.Core.plugins(core_mod, Helyx.Hook) == [Helyx.Hook.Approval]
+
+      assert :ok = Helyx.ProductSupervisor.restart_full(ps_mod)
+      assert Helyx.Core.plugins(core_mod, Helyx.Hook) == [approval_mod]
+    after
+      Supervisor.stop(sup1)
+    end
+
+    # 2. Bare safe boot -> Helyx.Hook.Approval active -> restart_full swaps cleanly
+    #    to approval_mod without doubling hooks.
+    Application.put_env(app_atom, :safe_mode, true)
+    on_exit(fn -> Application.delete_env(app_atom, :safe_mode) end)
+
+    assert {:ok, sup2} = app_mod.start(:normal, [])
+
+    try do
+      assert Helyx.Core.plugins(core_mod, Helyx.Hook) == [Helyx.Hook.Approval]
+
+      assert :ok = Helyx.ProductSupervisor.restart_full(ps_mod)
+      assert Helyx.Core.plugins(core_mod, Helyx.Hook) == [approval_mod]
+      refute bash_mod in Helyx.Core.plugins(core_mod, Helyx.Tool)
+    after
+      Supervisor.stop(sup2)
+    end
   end
 end
