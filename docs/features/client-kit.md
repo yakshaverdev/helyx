@@ -250,7 +250,7 @@ Decided while building #931, for the owner:
 
 ## Out of scope
 
-- The rest of the iOS app (#919), whose slice 1 is `clients/ios/` (`docs/features/ios-app.md`): pairing and TLS to a remote server (#956), push, the board, the bare shell, over-the-air install, and an icon set. The Android app and the web client are follow-up tickets (the web client is a Phoenix client).
+- The rest of the original SwiftUI iOS prototype (#919, whose slice 1 was `clients/ios/`, retired on 2026-12-20 in favor of the Expo/React Native mobile app in `clients/mobile/` per ADR 0018). The web client is a separate follow-up (Phoenix client).
 - Hub auth: after #869.
 - A client extension point.
 - Any server change.

@@ -1,13 +1,13 @@
 # Coding Agent Roadmap
 
-Accepted scope & sequencing for evolving Helyx and its reference `apps/coding_agent` into a daily-drivable, native control plane across macOS (GPUI), iOS (SwiftUI), and TUI.
+Accepted scope & sequencing for evolving Helyx and its reference `apps/coding_agent` into a daily-drivable, native control plane across desktop (Tauri v2, ADR 0017), mobile (Expo/React Native, ADR 0018), and TUI.
 
 Grounded in [ADR 0015](../adr/0015-malleable-products.md) and [ADR 0016](../adr/0016-simplification-reset.md).
 
 ## Architectural Principles
 
 - **Core stays small:** Only session/turn/event execution, `Helyx.Store` (SQLite WAL), OTP supervision, and the 6 interfaces (`Provider`, `Tool`, `ModelContext`, `Compaction`, `Memory`, `Hook`).
-- **Bare Shell vs. Product Views:** `clients/rust/core` + `net` + `ffi` and the bare GPUI/SwiftUI shells own universal agent UX (inbox, transcript, multimodal composer, voice, asks, pairing, settings) and expose **4 concrete extension slots** (session card badges/actions, new-session options, composer bar controls, right/bottom drawer tabs). Coding-specific surfaces (worktrees, diff/Git/PR drawer, PTY terminal, device panel, file viewer) compose on top from `apps/coding_agent/`.
+- **Bare Shell vs. Product Views:** `clients/rust/core` + `net` + `ffi` and the bare desktop (`clients/desktop`) / mobile (`clients/mobile`) shells own universal agent UX (inbox, transcript, multimodal composer, voice, asks, pairing, settings) and expose **4 concrete extension slots** (session card badges/actions, new-session options, composer bar controls, right/bottom drawer tabs). Coding-specific surfaces (worktrees, diff/Git/PR drawer, PTY terminal, device panel, file viewer) compose on top from `apps/coding_agent/`.
 - **Unified Provider UX:** Users configure Providers once (CLI subscriptions *or* API keys). Every feature needing a fast/small model (voice cleanup, auto-titling, commit/PR summaries, handoff) picks from configured available models.
 - **Generic Bundled Plugins:** Capabilities useful to all Helyx products (such as `Helyx.Voice` for STT/TTS, server `/mcp` bridge, Linked Environments & Device Nodes) live in `plugins/bundled/`.
 
