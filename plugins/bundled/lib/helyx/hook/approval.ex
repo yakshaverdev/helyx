@@ -219,12 +219,16 @@ defmodule Helyx.Hook.Approval do
   end
 
   defp guard(%{tool: tool} = call, root, bash_action) when tool in @shells do
-    dir = folder(call, root)
+    case folder(call, root) do
+      {:ok, dir} ->
+        cond do
+          not inside?(dir, root) -> {:deny, @guard_cwd}
+          names_outside?(call.arguments["command"], dir, root) -> {bash_action, @guard_bash}
+          true -> :pass
+        end
 
-    cond do
-      not inside?(dir, root) -> {:deny, @guard_cwd}
-      names_outside?(call.arguments["command"], dir, root) -> {bash_action, @guard_bash}
-      true -> :pass
+      :outside ->
+        {:deny, @guard_cwd}
     end
   end
 
@@ -232,58 +236,116 @@ defmodule Helyx.Hook.Approval do
     do: :pass
 
   defp guard(call, root, _bash_action) do
-    base = Path.expand(call.cwd, root)
-
     inside? =
-      call.arguments
-      |> Map.take(["path", "file_path"])
-      |> Map.values()
-      |> Enum.all?(&(not is_binary(&1) or inside?(absolute(&1, base), root)))
+      case expand_path(call.cwd, root) do
+        {:ok, base} ->
+          call.arguments
+          |> Map.take(["path", "file_path"])
+          |> Map.values()
+          |> Enum.all?(&(not is_binary(&1) or path_inside?(&1, base, root)))
+
+        :outside ->
+          false
+      end
 
     if inside?, do: :pass, else: {:deny, @guard_path}
   end
 
   defp folder(call, root) do
-    base = Path.expand(call.cwd, root)
-
-    case call.arguments["workdir"] do
-      workdir when is_binary(workdir) -> absolute(workdir, base)
-      _other -> base
+    with {:ok, base} <- expand_path(call.cwd, root) do
+      case call.arguments["workdir"] do
+        workdir when is_binary(workdir) -> expand_path(workdir, base)
+        _other -> {:ok, base}
+      end
     end
   end
 
   # A command that cannot be split is ambiguous, so it counts as naming a path outside.
   defp names_outside?(command, dir, root) when is_binary(command) do
-    command
-    |> String.replace(~r/[;&|()`]/, " ")
-    |> OptionParser.split()
-    |> Enum.any?(&token_outside?(&1, dir, root))
+    has_expandable_dollar?(command) or
+      command
+      |> String.replace(~r/[\t\r\n;&|()`]/, " ")
+      |> OptionParser.split()
+      |> Enum.any?(&token_outside?(&1, dir, root))
   rescue
     RuntimeError -> true
   end
 
   defp names_outside?(_command, _dir, _root), do: false
 
-  defp token_outside?(token, dir, root) do
-    path =
-      token
-      |> String.replace(~r/\A\d*(>>?|<)/, "")
-      |> String.split("=")
-      |> List.last()
+  # Flag unquoted or double-quoted `$` (where bash expands variables and
+  # command substitutions), while allowing single-quoted literals like
+  # `awk '{print $1}'`. Unclosed quotes are conservatively flagged.
+  defp has_expandable_dollar?(command), do: expandable_dollar?(command, :normal)
 
-    cond do
-      path == "" or path in @devices -> false
-      String.starts_with?(path, "~") -> not inside?(Path.expand(path), root)
-      true -> not inside?(absolute(path, dir), root)
+  defp expandable_dollar?(<<>>, :normal), do: false
+  defp expandable_dollar?(<<>>, _quote), do: true
+
+  defp expandable_dollar?(<<?\\, _, rest::binary>>, :normal),
+    do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<?', rest::binary>>, :normal),
+    do: expandable_dollar?(rest, :single)
+
+  defp expandable_dollar?(<<?", rest::binary>>, :normal),
+    do: expandable_dollar?(rest, :double)
+
+  defp expandable_dollar?(<<?$, _::binary>>, :normal), do: true
+  defp expandable_dollar?(<<_, rest::binary>>, :normal), do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<?', rest::binary>>, :single),
+    do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<_, rest::binary>>, :single), do: expandable_dollar?(rest, :single)
+
+  defp expandable_dollar?(<<?\\, c, rest::binary>>, :double) when c in [?", ?\\],
+    do: expandable_dollar?(rest, :double)
+
+  defp expandable_dollar?(<<?", rest::binary>>, :double),
+    do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<?$, _::binary>>, :double), do: true
+  defp expandable_dollar?(<<_, rest::binary>>, :double), do: expandable_dollar?(rest, :double)
+
+  defp token_outside?(token, dir, root) do
+    token
+    |> String.split(~r/[=<>{},]/)
+    |> Enum.any?(&part_outside?(&1, dir, root))
+  end
+
+  defp part_outside?(part, dir, root) do
+    path = String.replace(part, ~r/\A-[A-Za-z0-9]:?(?=[\/~]|\.\.(?:\/|\z)|\.\/)/, "")
+    path != "" and path not in @devices and not path_inside?(path, dir, root)
+  end
+
+  defp path_inside?(path, base, root) do
+    case expand_path(path, base) do
+      {:ok, full} -> inside?(full, root)
+      :outside -> false
     end
   end
+
+  # Expand leading `~` and `~/` to the home directory while preserving `..` so
+  # `realpath/1` resolves symlinks before parent segments; `~user` forms are
+  # conservatively treated as outside the repository.
+  defp expand_path("~", _base), do: {:ok, Path.expand("~")}
+  defp expand_path("~/" <> rest, _base), do: {:ok, Path.join(Path.expand("~"), rest)}
+  defp expand_path("~" <> _user_path, _base), do: :outside
+  defp expand_path(path, base), do: {:ok, absolute(path, base)}
 
   defp absolute(path, base) do
     if Path.type(path) == :absolute, do: path, else: Path.join(base, path)
   end
 
-  # `path` must be absolute; `root` is a resolved path.
+  # `path` must be absolute; `root` is a resolved path. Check both the OS
+  # symlink-first path and the lexically expanded path (`Path.expand/1`, used
+  # by `write`, `edit`, and `bash`), since `link/..` collapses differently when
+  # a symlink points deeper into the repository.
   defp inside?(path, root) do
+    resolved_inside?(path, root) and resolved_inside?(Path.expand(path), root)
+  end
+
+  defp resolved_inside?(path, root) do
     parts = path |> realpath() |> Path.split()
     root_parts = Path.split(root)
     Enum.take(parts, length(root_parts)) == root_parts

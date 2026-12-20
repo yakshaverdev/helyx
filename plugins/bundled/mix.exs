@@ -60,6 +60,7 @@ defmodule Helyx.Plugins.MixProject do
     [
       helyx_dep(),
       {:req, "~> 0.5"},
+      {:mint, "~> 1.6"},
       {:bandit, "~> 1.16.0"},
       {:websock, "~> 0.5.3"},
       {:mint_web_socket, "~> 1.0"},

@@ -36,6 +36,23 @@ defmodule Helyx.Tool.WebFetchTest do
     end
   end
 
+  # Records outgoing Req requests (pinned URL, Host header)
+  # and delegates response construction to a callback stored in ETS.
+  defmodule Capture do
+    @moduledoc false
+    def run(request) do
+      [{:responder, responder}] = :ets.lookup(:web_fetch_capture, :responder)
+
+      entry = %{
+        url: URI.to_string(request.url),
+        host: Req.Request.get_header(request, "host")
+      }
+
+      :ets.insert(:web_fetch_capture, {:request, System.unique_integer([:monotonic]), entry})
+      {request, responder.(request)}
+    end
+  end
+
   # A public address, the one that the checks of these tests accept.
   @public [{93, 184, 216, 34}]
 
@@ -185,6 +202,18 @@ defmodule Helyx.Tool.WebFetchTest do
     assert run(%{"url" => "http://"}) == {:error, "url has no host"}
   end
 
+  test "a url with a port outside 1..65_535 is an error result" do
+    stub(200, "text/plain", "ok")
+
+    for bad <- [
+          "https://docs.example:99999/",
+          "http://docs.example:0/",
+          "http://docs.example:65536/"
+        ] do
+      assert run(%{"url" => bad}) == {:error, "url has an invalid port"}, bad
+    end
+  end
+
   test "a loopback, private, link-local, unique-local, or unspecified address is refused" do
     cases = [
       {[{127, 0, 0, 1}], []},
@@ -200,14 +229,18 @@ defmodule Helyx.Tool.WebFetchTest do
       {[{198, 18, 0, 1}], []},
       {[{224, 0, 0, 1}], []},
       {[{255, 255, 255, 255}], []},
-      # 127.0.0.1 in the NAT64 and the 6to4 form, and multicast
+      # 127.0.0.1 in the NAT64 and the 6to4 form, local-use NAT64, Teredo, site-local, and multicast
       {[], [{0x64, 0xFF9B, 0, 0, 0, 0, 0x7F00, 0x0001}]},
+      {[], [{0x64, 0xFF9B, 1, 0, 0, 0, 0, 1}]},
       {[], [{0x2002, 0x7F00, 0x0001, 0, 0, 0, 0, 1}]},
+      {[], [{0x2001, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFF02, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0, 0, 0, 0, 0, 0, 0, 0}]},
       {[], [{0xFE80, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFE80, 0, 0, 0, 0, 0xFFFF, 0xFE00, 0x0001}]},
+      {[], [{0xFEC0, 0, 0, 0, 0, 0, 0, 1}]},
+      {[], [{0xFEFF, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFC00, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFDFF, 0, 0, 0, 0, 0, 0, 1}]},
       # 127.0.0.1 and 10.0.0.1 in the IPv4-mapped form
@@ -242,7 +275,17 @@ defmodule Helyx.Tool.WebFetchTest do
   test "a url whose host is a refused address literal is refused, whatever the resolver says" do
     only_resolver(public_resolver())
 
-    for host <- ["127.0.0.1", "[::1]", "169.254.169.254", "10.0.0.1", "0.0.0.0", "[fe80::1]"] do
+    for host <- [
+          "127.0.0.1",
+          "[::1]",
+          "169.254.169.254",
+          "10.0.0.1",
+          "0.0.0.0",
+          "[fe80::1]",
+          "[fec0::1]",
+          "[64:ff9b:1::1]",
+          "[2001::1]"
+        ] do
       assert run(%{"url" => "http://" <> host <> "/"}) == {:error, "the address is not public"},
              host
     end
@@ -299,6 +342,24 @@ defmodule Helyx.Tool.WebFetchTest do
       )
 
       assert run(%{"url" => url()}) == {:error, error}, location
+    end
+  end
+
+  test "a redirect to a port outside 1..65_535 is refused" do
+    for location <- [
+          "https://docs.example:99999/next",
+          "http://docs.example:0/next"
+        ] do
+      plug = fn conn ->
+        conn |> Plug.Conn.put_resp_header("location", location) |> Plug.Conn.send_resp(302, "")
+      end
+
+      Application.put_env(:helyx_plugins, :web_fetch_req_options,
+        plug: plug,
+        resolver: public_resolver()
+      )
+
+      assert run(%{"url" => url()}) == {:error, "url has an invalid port"}, location
     end
   end
 
@@ -466,6 +527,552 @@ defmodule Helyx.Tool.WebFetchTest do
     assert connect == nil
     assert receive in 1..WebFetch.deadline_ms()
     assert request in 1..WebFetch.deadline_ms()
+  end
+
+  test "dns rebinding cannot redirect a validated request to a private ip" do
+    _table = :ets.new(:web_fetch_capture, [:named_table, :public, :bag])
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn _request ->
+         Req.Response.new(status: 200) |> Req.Response.put_header("content-type", "text/plain")
+       end}
+    )
+
+    lookups = counter()
+
+    rebinding_resolver = fn
+      "rebind.example", :inet ->
+        if bump(lookups) == 1, do: {:ok, @public}, else: {:ok, [{127, 0, 0, 1}]}
+
+      _host, _family ->
+        {:ok, []}
+    end
+
+    Application.put_env(:helyx_plugins, :web_fetch_req_options,
+      adapter: Capture,
+      resolver: rebinding_resolver
+    )
+
+    assert run(%{"url" => "https://rebind.example/page"}) ==
+             {:ok, "https://rebind.example/page (200, text/plain)\n"}
+
+    # The resolver was queried once for :inet, and the outgoing request pinned
+    # the validated IP directly with Host set to rebind.example.
+    assert :counters.get(lookups, 1) == 1
+
+    assert [{:request, _, entry}] = :ets.lookup(:web_fetch_capture, :request)
+    assert entry.url == "https://93.184.216.34/page"
+    assert entry.host == ["rebind.example"]
+  end
+
+  test "non-default ports, ipv6 addresses, and redirect hops each pin their checked ip" do
+    _table = :ets.new(:web_fetch_capture, [:named_table, :public, :bag])
+    ipv6 = {0x2606, 0x2800, 0x0220, 1, 0x0248, 0x1893, 0x25C8, 0x1946}
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn request ->
+         case request.url.path do
+           "/start" ->
+             Req.Response.new(status: 302)
+             |> Req.Response.put_header("location", "https://ipv6.example:8443/final")
+
+           "/final" ->
+             Req.Response.new(status: 200)
+             |> Req.Response.put_header("content-type", "text/plain")
+         end
+       end}
+    )
+
+    resolver = fn
+      "start.example", :inet -> {:ok, @public}
+      "ipv6.example", :inet6 -> {:ok, [ipv6]}
+      _host, _family -> {:ok, []}
+    end
+
+    Application.put_env(:helyx_plugins, :web_fetch_req_options,
+      adapter: Capture,
+      resolver: resolver
+    )
+
+    assert run(%{"url" => "https://start.example:9443/start"}) ==
+             {:ok, "https://ipv6.example:8443/final (200, text/plain)\n"}
+
+    requests =
+      :web_fetch_capture
+      |> :ets.lookup(:request)
+      |> Enum.sort_by(&elem(&1, 1))
+      |> Enum.map(&elem(&1, 2))
+
+    assert requests == [
+             %{
+               url: "https://93.184.216.34:9443/start",
+               host: ["start.example:9443"]
+             },
+             %{
+               url: "https://[2606:2800:220:1:248:1893:25c8:1946]:8443/final",
+               host: ["ipv6.example:8443"]
+             }
+           ]
+  end
+
+  test "multi-address fallback tries the next validated address on connect failure, not HTTP errors" do
+    _table = :ets.new(:web_fetch_capture, [:named_table, :public, :bag])
+    addr1 = {93, 184, 216, 34}
+    addr2 = {93, 184, 216, 35}
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn request ->
+         if request.url.host == "93.184.216.34" do
+           %Req.TransportError{reason: :econnrefused}
+         else
+           Req.Response.new(status: 200)
+           |> Req.Response.put_header("content-type", "text/plain")
+         end
+       end}
+    )
+
+    Application.put_env(:helyx_plugins, :web_fetch_req_options,
+      adapter: Capture,
+      resolver: resolver([addr1, addr2])
+    )
+
+    assert run(%{"url" => "https://multi.example/ok"}) ==
+             {:ok, "https://multi.example/ok (200, text/plain)\n"}
+
+    urls =
+      :web_fetch_capture
+      |> :ets.lookup(:request)
+      |> Enum.sort_by(&elem(&1, 1))
+      |> Enum.map(&elem(&1, 2).url)
+
+    assert urls == ["https://93.184.216.34/ok", "https://93.184.216.35/ok"]
+
+    # An HTTP 500 response from the first address does not retry the second.
+    :ets.delete_all_objects(:web_fetch_capture)
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn _request ->
+         Req.Response.new(status: 500)
+         |> Req.Response.put_header("content-type", "text/plain")
+       end}
+    )
+
+    assert run(%{"url" => "https://multi.example/fail"}) ==
+             {:error, "https://multi.example/fail (500, text/plain)\n"}
+
+    assert length(:ets.lookup(:web_fetch_capture, :request)) == 1
+  end
+
+  test "mint transport falls back across validated addresses, enforces download cap, and handles ipv6" do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false, reuseaddr: true])
+
+    {:ok, port} = :inet.port(listen)
+    parent = self()
+
+    server =
+      start_supervised!({Task, fn -> serve_tcp(listen, parent, 2) end}, restart: :temporary)
+
+    on_exit(fn ->
+      :gen_tcp.close(listen)
+      _ = server
+    end)
+
+    deadline = System.monotonic_time(:millisecond) + 5_000
+    target = URI.new!("http://fallback.example:#{port}/hello?x=1")
+
+    # ::1 fails to connect on this IPv4-only listener, so Mint falls back to 127.0.0.1.
+    assert {:ok, %{status: 200, headers: headers}, {"ok-body", false}} =
+             WebFetch.mint_request(
+               target,
+               [{0, 0, 0, 0, 0, 0, 0, 1}, {127, 0, 0, 1}],
+               [],
+               deadline
+             )
+
+    assert headers["content-type"] == ["text/plain"]
+    assert_receive {:tcp_request, raw}
+    assert raw =~ "GET /hello?x=1 HTTP/1.1\r\n"
+    assert raw =~ "host: fallback.example:#{port}\r\n"
+
+    # Body over the download bound is cut cleanly without reading forever.
+    over_url = URI.new!("http://fallback.example:#{port}/over")
+
+    assert {:ok, %{status: 200}, {body, true}} =
+             WebFetch.mint_request(over_url, [{127, 0, 0, 1}], [], deadline)
+
+    assert_receive {:tcp_request, _over_raw}
+    assert byte_size(body) == WebFetch.download_bytes()
+
+    # IPv6 listener: verifies inet6 connection and bracketed Host header for IPv6 literal.
+    case :gen_tcp.listen(0, [
+           :binary,
+           :inet6,
+           ip: {0, 0, 0, 0, 0, 0, 0, 1},
+           active: false,
+           reuseaddr: true
+         ]) do
+      {:ok, v6_listen} ->
+        {:ok, v6_port} = :inet.port(v6_listen)
+        v6_server = Task.async(fn -> serve_tcp(v6_listen, parent, 1) end)
+
+        try do
+          v6_url = URI.new!("http://[::1]:#{v6_port}/v6")
+
+          assert {:ok, %{status: 200}, {"ok-body", false}} =
+                   WebFetch.mint_request(v6_url, [{0, 0, 0, 0, 0, 0, 0, 1}], [], deadline)
+
+          assert_receive {:tcp_request, v6_raw}
+          assert v6_raw =~ "host: [::1]:#{v6_port}\r\n"
+        after
+          :gen_tcp.close(v6_listen)
+          Task.shutdown(v6_server, :brutal_kill)
+        end
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  test "mint transport preserves configured headers without overriding host" do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false, reuseaddr: true])
+
+    {:ok, port} = :inet.port(listen)
+    parent = self()
+
+    server =
+      start_supervised!({Task, fn -> serve_tcp(listen, parent, 2) end}, restart: :temporary)
+
+    on_exit(fn ->
+      :gen_tcp.close(listen)
+      _ = server
+    end)
+
+    deadline = System.monotonic_time(:millisecond) + 5_000
+    target = URI.new!("http://headers.example:#{port}/check")
+
+    list_opts = [
+      headers: [
+        {"X-Test", "from-list"},
+        {"Host", "spoof.example"},
+        {"Accept-Encoding", "gzip"},
+        {"Accept", "text/plain"}
+      ]
+    ]
+
+    assert {:ok, %{status: 200}, {"ok-body", false}} =
+             WebFetch.mint_request(target, [{127, 0, 0, 1}], list_opts, deadline)
+
+    assert_receive {:tcp_request, list_raw}
+    assert list_raw =~ "host: headers.example:#{port}\r\n"
+    refute list_raw =~ "spoof.example"
+    assert list_raw =~ "accept-encoding: identity\r\n"
+    refute list_raw =~ "gzip"
+    assert list_raw =~ "x-test: from-list\r\n"
+    assert list_raw =~ "accept: text/plain\r\n"
+    refute list_raw =~ "text/markdown"
+
+    map_opts = [
+      headers: %{"X-Map" => "from-map", "host" => "evil.example", user_agent: "helyx-test"}
+    ]
+
+    assert {:ok, %{status: 200}, {"ok-body", false}} =
+             WebFetch.mint_request(target, [{127, 0, 0, 1}], map_opts, deadline)
+
+    assert_receive {:tcp_request, map_raw}
+    assert map_raw =~ "host: headers.example:#{port}\r\n"
+    refute map_raw =~ "evil.example"
+    assert map_raw =~ "x-map: from-map\r\n"
+    assert map_raw =~ "user-agent: helyx-test\r\n"
+  end
+
+  @tag :tmp_dir
+  test "mint https verifies TLS hostname, sends SNI + Host, and leaks zero Finch pools or atoms",
+       %{tmp_dir: dir} do
+    {ca_path, cert_path, key_path} = generate_test_cert!(dir)
+
+    {:ok, listen} =
+      :ssl.listen(0, [
+        :binary,
+        ip: {127, 0, 0, 1},
+        active: false,
+        reuseaddr: true,
+        certfile: String.to_charlist(cert_path),
+        keyfile: String.to_charlist(key_path)
+      ])
+
+    {:ok, port} = :ssl.sockname(listen) |> then(fn {:ok, {_ip, p}} -> {:ok, p} end)
+    parent = self()
+
+    _server =
+      start_supervised!({Task, fn -> serve_tls_loop(listen, parent) end}, restart: :temporary)
+
+    on_exit(fn -> :ssl.close(listen) end)
+
+    deadline = System.monotonic_time(:millisecond) + 10_000
+    opts = [connect_options: [transport_opts: [cacertfile: ca_path]]]
+
+    # Valid hostname matching cert SAN succeeds even though we dial 127.0.0.1.
+    ok_url = URI.new!("https://tls.example:#{port}/secure?k=v")
+
+    assert {:ok, %{status: 200, headers: headers}, {"tls-ok", false}} =
+             WebFetch.mint_request(ok_url, [{127, 0, 0, 1}], opts, deadline)
+
+    assert headers["content-type"] == ["text/plain"]
+    assert_receive {:tls_request, ~c"tls.example", raw}
+    assert raw =~ "GET /secure?k=v HTTP/1.1\r\n"
+    assert raw =~ "host: tls.example:#{port}\r\n"
+
+    # Wrong hostname fails TLS verification.
+    bad_url = URI.new!("https://wrong.example:#{port}/")
+
+    assert {:error, "the request failed: " <> _} =
+             WebFetch.mint_request(bad_url, [{127, 0, 0, 1}], opts, deadline)
+
+    # Warm up once, then hit 20 distinct HTTPS hostnames: zero Finch pools, zero atom growth.
+    warm_url = URI.new!("https://host-0.multi.example:#{port}/")
+
+    assert {:ok, %{status: 200}, {"tls-ok", false}} =
+             WebFetch.mint_request(warm_url, [{127, 0, 0, 1}], opts, deadline)
+
+    assert_receive {:tls_request, ~c"host-0.multi.example", _}
+
+    assert Process.whereis(Req.FinchSupervisor) != nil
+    finch_before = finch_children()
+    atoms_before = :erlang.system_info(:atom_count)
+
+    for i <- 1..20 do
+      host = "host-#{i}.multi.example"
+      target = URI.new!("https://#{host}:#{port}/")
+
+      assert {:ok, %{status: 200}, {"tls-ok", false}} =
+               WebFetch.mint_request(target, [{127, 0, 0, 1}], opts, deadline)
+
+      expected_sni = String.to_charlist(host)
+      assert_receive {:tls_request, ^expected_sni, _}
+    end
+
+    assert finch_children() == finch_before
+    assert :erlang.system_info(:atom_count) == atoms_before
+  end
+
+  defp finch_children do
+    if Process.whereis(Req.FinchSupervisor),
+      do: DynamicSupervisor.which_children(Req.FinchSupervisor),
+      else: []
+  end
+
+  defp serve_tcp(_listen, _parent, 0), do: :ok
+
+  defp serve_tcp(listen, parent, remaining) do
+    case :gen_tcp.accept(listen, 5_000) do
+      {:ok, socket} ->
+        raw = read_http_head(:gen_tcp, socket, "")
+        send(parent, {:tcp_request, raw})
+
+        body =
+          if raw =~ "GET /over ",
+            do: String.duplicate("a", WebFetch.download_bytes() + 1024),
+            else: "ok-body"
+
+        resp =
+          "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n" <>
+            body
+
+        _ = :gen_tcp.send(socket, resp)
+        :gen_tcp.close(socket)
+        serve_tcp(listen, parent, remaining - 1)
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp serve_tls_loop(listen, parent) do
+    case :ssl.transport_accept(listen, 5_000) do
+      {:ok, transport_socket} ->
+        case :ssl.handshake(transport_socket, 5_000) do
+          {:ok, socket} ->
+            {:ok, [{:sni_hostname, sni}]} = :ssl.connection_information(socket, [:sni_hostname])
+            raw = read_http_head(:ssl, socket, "")
+            send(parent, {:tls_request, sni, raw})
+
+            resp =
+              "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 6\r\nconnection: close\r\n\r\ntls-ok"
+
+            _ = :ssl.send(socket, resp)
+            :ssl.close(socket)
+
+          {:error, _reason} ->
+            :ssl.close(transport_socket)
+        end
+
+        serve_tls_loop(listen, parent)
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp read_http_head(mod, socket, acc) do
+    if String.contains?(acc, "\r\n\r\n") do
+      acc
+    else
+      case mod.recv(socket, 0, 5_000) do
+        {:ok, chunk} -> read_http_head(mod, socket, acc <> chunk)
+        {:error, _reason} -> acc
+      end
+    end
+  end
+
+  defp generate_test_cert!(dir) do
+    ca_key = Path.join(dir, "ca.key")
+    ca_cert = Path.join(dir, "ca.pem")
+    ca_cnf = Path.join(dir, "ca.cnf")
+    srv_key = Path.join(dir, "server.key")
+    srv_csr = Path.join(dir, "server.csr")
+    srv_cert = Path.join(dir, "server.pem")
+    srv_cnf = Path.join(dir, "server.cnf")
+
+    File.write!(ca_cnf, """
+    [req]
+    distinguished_name = dn
+    x509_extensions = v3_ca
+    prompt = no
+
+    [dn]
+    CN = Helyx Test CA
+
+    [v3_ca]
+    basicConstraints = critical, CA:TRUE
+    keyUsage = critical, keyCertSign, cRLSign
+    """)
+
+    File.write!(srv_cnf, """
+    [req]
+    distinguished_name = dn
+    req_extensions = v3_req
+    prompt = no
+
+    [dn]
+    CN = tls.example
+
+    [v3_req]
+    basicConstraints = critical, CA:FALSE
+    subjectAltName = DNS:tls.example, DNS:*.multi.example
+    """)
+
+    {_, 0} =
+      System.cmd(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "ec",
+          "-pkeyopt",
+          "ec_paramgen_curve:prime256v1",
+          "-nodes",
+          "-days",
+          "1",
+          "-keyout",
+          ca_key,
+          "-out",
+          ca_cert,
+          "-config",
+          ca_cnf
+        ],
+        stderr_to_stdout: true
+      )
+
+    {_, 0} =
+      System.cmd(
+        "openssl",
+        [
+          "req",
+          "-new",
+          "-newkey",
+          "ec",
+          "-pkeyopt",
+          "ec_paramgen_curve:prime256v1",
+          "-nodes",
+          "-keyout",
+          srv_key,
+          "-out",
+          srv_csr,
+          "-config",
+          srv_cnf
+        ],
+        stderr_to_stdout: true
+      )
+
+    {_, 0} =
+      System.cmd(
+        "openssl",
+        [
+          "x509",
+          "-req",
+          "-in",
+          srv_csr,
+          "-CA",
+          ca_cert,
+          "-CAkey",
+          ca_key,
+          "-CAcreateserial",
+          "-days",
+          "1",
+          "-out",
+          srv_cert,
+          "-extensions",
+          "v3_req",
+          "-extfile",
+          srv_cnf
+        ],
+        stderr_to_stdout: true
+      )
+
+    {ca_cert, srv_cert, srv_key}
+  end
+
+  test "a redirect hop re-resolves and refuses when dns rebinds to a private ip" do
+    _table = :ets.new(:web_fetch_capture, [:named_table, :public, :bag])
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn _request ->
+         Req.Response.new(status: 302) |> Req.Response.put_header("location", "/next")
+       end}
+    )
+
+    lookups = counter()
+
+    rebinding_resolver = fn
+      "rebind.example", :inet ->
+        if bump(lookups) == 1, do: {:ok, @public}, else: {:ok, [{169, 254, 169, 254}]}
+
+      _host, _family ->
+        {:ok, []}
+    end
+
+    Application.put_env(:helyx_plugins, :web_fetch_req_options,
+      adapter: Capture,
+      resolver: rebinding_resolver
+    )
+
+    assert run(%{"url" => "https://rebind.example/first"}) ==
+             {:error, "the address is not public"}
+
+    assert length(:ets.lookup(:web_fetch_capture, :request)) == 1
   end
 
   test "a transport error is an error result with its reason" do

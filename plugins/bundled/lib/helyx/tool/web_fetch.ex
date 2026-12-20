@@ -36,15 +36,23 @@ defmodule Helyx.Tool.WebFetch do
   A status of 400 or more is an error result with the status and the first
   #{@max_error_bytes} bytes of the text.
 
-  The addresses of the host are checked before the request: a loopback,
-  link-local, private, shared, unique-local, multicast, reserved, or
-  unspecified address is an error result, and so is a redirect to one. One call reads at most
-  #{@download_bytes} bytes of a body, follows at most #{@max_redirects}
-  redirects, and ends within #{@deadline_ms} ms with an error result.
+  The addresses of the host are checked before each request, and the request
+  connects directly to a checked address with the original `Host` header (and
+  TLS hostname for `https`) to prevent DNS rebinding: a loopback, link-local,
+  site-local, private, shared, unique-local, multicast, reserved, Teredo, or
+  unspecified address is an error result, and so is a redirect to one. One call
+  reads at most #{@download_bytes} bytes of a body, follows at most
+  #{@max_redirects} redirects, and ends within #{@deadline_ms} ms with an error
+  result.
 
   The application env key `:web_fetch_req_options` of `helyx_plugins` holds
-  a keyword list for `Req`; its `:resolver` key is a function of the host
-  and `:inet` or `:inet6` that replaces the host lookup.
+  a keyword list of transport options. Its `:resolver` key is a function of
+  the host and `:inet` or `:inet6` that replaces the host lookup. On the
+  default Mint transport, `:headers` (a list or map of extra request headers;
+  `Host` is always pinned to the URL host) and
+  `connect_options: [transport_opts: ...]` are applied; when `:adapter` or
+  `:plug` is set for testing, the remaining options are passed through to
+  `Req`.
   """
 
   @behaviour Helyx.Tool
@@ -158,8 +166,16 @@ defmodule Helyx.Tool.WebFetch do
 
   defp url(text) do
     case URI.new(text) do
+      {:ok, %URI{scheme: scheme, host: host}}
+      when scheme in ["http", "https"] and host in [nil, ""] ->
+        {:error, "url has no host"}
+
+      {:ok, %URI{scheme: scheme, port: port}}
+      when scheme in ["http", "https"] and not is_nil(port) and port not in 1..65_535 ->
+        {:error, "url has an invalid port"}
+
       {:ok, %URI{scheme: scheme} = uri} when scheme in ["http", "https"] ->
-        if uri.host in [nil, ""], do: {:error, "url has no host"}, else: {:ok, uri}
+        {:ok, uri}
 
       {:ok, _uri} ->
         {:error, "url must be an http or https URL"}
@@ -170,8 +186,8 @@ defmodule Helyx.Tool.WebFetch do
   end
 
   defp hop(url, max_bytes, options, redirects, deadline) do
-    with {:ok, url} <- public(url, resolver(options), deadline),
-         {:ok, response, body} <- request(url, req_options(options), deadline) do
+    with {:ok, addresses} <- public(url, resolver(options), deadline),
+         {:ok, response, body} <- request(url, addresses, req_options(options), deadline) do
       follow_or_answer(url, response, body, max_bytes, options, redirects, deadline)
     end
   end
@@ -207,31 +223,222 @@ defmodule Helyx.Tool.WebFetch do
 
   defp location(_response), do: :none
 
-  defp request(url, options, deadline) do
+  defp request(url, addresses, options, deadline) do
+    if Keyword.has_key?(options, :adapter) or Keyword.has_key?(options, :plug) do
+      req_request(url, addresses, options, deadline)
+    else
+      mint_request(url, addresses, options, deadline)
+    end
+  end
+
+  defp req_request(url, [address | rest], options, deadline) do
     with {:ok, left} <- left(deadline) do
       request =
         Req.new(
           [
             method: :get,
-            url: URI.to_string(url),
-            headers: [{"accept", @accept}, {"accept-encoding", "identity"}],
+            url: pinned_url(url, address),
+            headers: [
+              {"host", host_header(url)},
+              {"accept", @accept},
+              {"accept-encoding", "identity"}
+            ],
             into: &collect/2,
             redirect: false,
             retry: false,
             http_errors: :return,
             decode_body: false,
-            finch: [pool_timeout: left],
             receive_timeout: left,
             request_timeout: left
           ] ++ options
         )
 
       case Req.request(request) do
-        {:ok, response} -> {:ok, response, body(response)}
-        {:error, exception} -> {:error, "the request failed: " <> Helyx.Reason.text(exception)}
+        {:ok, response} ->
+          {:ok, response, body(response)}
+
+        {:error, %Req.TransportError{}} when rest != [] ->
+          req_request(url, rest, options, deadline)
+
+        {:error, exception} ->
+          {:error, "the request failed: " <> Helyx.Reason.text(exception)}
       end
     end
   end
+
+  # Connect directly to each validated IP with Mint instead of Req.Finch so
+  # per-hostname TLS verification never creates permanent Finch pools or atoms.
+  @doc false
+  def mint_request(url, addresses, options, deadline) do
+    scheme = if url.scheme == "https", do: :https, else: :http
+    port = url.port || URI.default_port(url.scheme)
+    extra = extra_transport_opts(options)
+
+    with {:ok, conn} <- connect_first(addresses, scheme, url.host, port, extra, deadline) do
+      try do
+        fetch_mint(conn, url, options, deadline)
+      after
+        Mint.HTTP.close(conn)
+      end
+    end
+  end
+
+  defp extra_transport_opts(options) do
+    case Keyword.get(options, :connect_options) do
+      opts when is_list(opts) -> Keyword.get(opts, :transport_opts, [])
+      _other -> []
+    end
+  end
+
+  defp connect_first([address | rest], scheme, host, port, extra, deadline) do
+    with {:ok, left} <- left(deadline) do
+      ip_opts = if tuple_size(address) == 8, do: [inet6: true, inet4: false], else: []
+      transport_opts = Keyword.merge(extra, [timeout: left] ++ ip_opts)
+
+      opts = [
+        protocols: [:http1],
+        mode: :passive,
+        hostname: host,
+        transport_opts: transport_opts
+      ]
+
+      case Mint.HTTP.connect(scheme, address, port, opts) do
+        {:ok, conn} ->
+          {:ok, conn}
+
+        {:error, _reason} when rest != [] ->
+          connect_first(rest, scheme, host, port, extra, deadline)
+
+        {:error, reason} ->
+          {:error, "the request failed: " <> Helyx.Reason.text(reason)}
+      end
+    end
+  end
+
+  defp fetch_mint(conn, url, options, deadline) do
+    headers = mint_headers(url, options)
+
+    case Mint.HTTP.request(conn, "GET", request_target(url), headers, nil) do
+      {:ok, conn, ref} ->
+        recv_mint(conn, ref, %{status: nil, headers: %{}, body: @empty}, deadline)
+
+      {:error, _conn, reason} ->
+        {:error, "the request failed: " <> Helyx.Reason.text(reason)}
+    end
+  end
+
+  defp mint_headers(url, options) do
+    configured =
+      options
+      |> Keyword.get(:headers, [])
+      |> normalize_headers()
+      |> Enum.reject(fn {name, _value} -> name in ["host", "accept-encoding"] end)
+
+    configured_names = MapSet.new(configured, fn {name, _value} -> name end)
+
+    defaults =
+      Enum.reject(
+        [
+          {"accept", @accept},
+          {"connection", "close"}
+        ],
+        fn {name, _value} -> MapSet.member?(configured_names, name) end
+      )
+
+    [{"host", host_header(url)}, {"accept-encoding", "identity"} | defaults] ++ configured
+  end
+
+  defp normalize_headers(headers) when is_list(headers) or is_map(headers) do
+    Enum.flat_map(headers, fn
+      {name, values} when is_list(values) ->
+        normalized = normalize_header_name(name)
+        Enum.map(values, &{normalized, to_string(&1)})
+
+      {name, value} ->
+        [{normalize_header_name(name), to_string(value)}]
+    end)
+  end
+
+  defp normalize_headers(_other), do: []
+
+  defp normalize_header_name(name) when is_atom(name),
+    do: name |> Atom.to_string() |> String.replace("_", "-") |> String.downcase()
+
+  defp normalize_header_name(name),
+    do: name |> to_string() |> String.downcase()
+
+  defp recv_mint(conn, ref, state, deadline) do
+    with {:ok, left} <- left(deadline) do
+      conn |> Mint.HTTP.recv(0, left) |> handle_mint(ref, state, deadline)
+    end
+  end
+
+  defp handle_mint({:ok, conn, responses}, ref, state, deadline) do
+    case apply_mint(responses, ref, state) do
+      {:cont, state} -> recv_mint(conn, ref, state, deadline)
+      {:done, state} -> mint_result(state)
+      {:error, reason} -> {:error, "the request failed: " <> Helyx.Reason.text(reason)}
+    end
+  end
+
+  defp handle_mint({:error, _conn, reason, responses}, ref, state, _deadline) do
+    case apply_mint(responses, ref, state) do
+      {:done, state} -> mint_result(state)
+      _other -> {:error, "the request failed: " <> Helyx.Reason.text(reason)}
+    end
+  end
+
+  defp apply_mint([], _ref, state), do: {:cont, state}
+
+  defp apply_mint([{:status, ref, status} | rest], ref, state) do
+    apply_mint(rest, ref, %{state | status: status, headers: %{}})
+  end
+
+  defp apply_mint([{:headers, ref, headers} | rest], ref, state) do
+    merged =
+      Enum.reduce(headers, state.headers, fn {name, value}, acc ->
+        Map.update(acc, String.downcase(name), [value], &(&1 ++ [value]))
+      end)
+
+    apply_mint(rest, ref, %{state | headers: merged})
+  end
+
+  defp apply_mint([{:data, ref, data} | rest], ref, state) do
+    case append_body(state.body, data) do
+      {:cont, body} -> apply_mint(rest, ref, %{state | body: body})
+      {:halt, body} -> {:done, %{state | body: body}}
+    end
+  end
+
+  defp apply_mint([{:done, ref} | _rest], ref, state), do: {:done, state}
+  defp apply_mint([{:error, ref, reason} | _rest], ref, _state), do: {:error, reason}
+  defp apply_mint([_other | rest], ref, state), do: apply_mint(rest, ref, state)
+
+  defp mint_result(%{status: status, headers: headers, body: body_state}) do
+    body = body_state.chunks |> Enum.reverse() |> IO.iodata_to_binary()
+    {:ok, %{status: status, headers: headers}, {body, body_state.cut?}}
+  end
+
+  defp request_target(%URI{path: path, query: query}) do
+    base = if path in [nil, ""], do: "/", else: path
+    if query, do: base <> "?" <> query, else: base
+  end
+
+  defp pinned_url(url, address) do
+    %{url | host: address |> :inet.ntoa() |> List.to_string()}
+    |> URI.to_string()
+  end
+
+  defp host_header(%URI{scheme: scheme, host: host, port: port}) do
+    formatted = if String.contains?(host, ":"), do: "[#{host}]", else: host
+
+    if default_port?(scheme, port),
+      do: formatted,
+      else: "#{formatted}:#{port}"
+  end
+
+  defp default_port?("http", port), do: port in [nil, 80]
+  defp default_port?("https", port), do: port in [nil, 443]
 
   defp left(deadline) do
     case deadline - now() do
@@ -244,15 +451,21 @@ defmodule Helyx.Tool.WebFetch do
 
   defp collect({:data, data}, {request, response}) do
     state = Map.get(response.private, :web_fetch_body, @empty)
+
+    case append_body(state, data) do
+      {:cont, state} -> {:cont, {request, put_in(response.private[:web_fetch_body], state)}}
+      {:halt, state} -> {:halt, {request, put_in(response.private[:web_fetch_body], state)}}
+    end
+  end
+
+  defp append_body(state, data) do
     room = @download_bytes - state.size
 
     if byte_size(data) <= room do
-      state = %{state | chunks: [data | state.chunks], size: state.size + byte_size(data)}
-      {:cont, {request, put_in(response.private[:web_fetch_body], state)}}
+      {:cont, %{state | chunks: [data | state.chunks], size: state.size + byte_size(data)}}
     else
       kept = binary_part(data, 0, room)
-      state = %{state | chunks: [kept | state.chunks], size: @download_bytes, cut?: true}
-      {:halt, {request, put_in(response.private[:web_fetch_body], state)}}
+      {:halt, %{state | chunks: [kept | state.chunks], size: @download_bytes, cut?: true}}
     end
   end
 
@@ -361,7 +574,7 @@ defmodule Helyx.Tool.WebFetch do
   defp public(url, resolver, deadline) do
     with {:ok, addresses} <- resolve(url.host, resolver, deadline) do
       if Enum.all?(addresses, &public?/1),
-        do: {:ok, url},
+        do: {:ok, addresses},
         else: {:error, "the address is not public"}
     end
   end
@@ -411,11 +624,15 @@ defmodule Helyx.Tool.WebFetch do
   defp public?({0, 0, 0, 0, 0, 0, 0, 1}), do: false
   defp public?({0, 0, 0, 0, 0, 0xFFFF, high, low}), do: public?(ipv4(high, low))
   defp public?({0, 0, 0, 0, 0, 0, high, low}), do: public?(ipv4(high, low))
-  # NAT64 and 6to4 embedded IPv4
+  # NAT64 (well-known and local-use), 6to4 embedded IPv4, and Teredo
   defp public?({0x64, 0xFF9B, 0, 0, 0, 0, high, low}), do: public?(ipv4(high, low))
+  defp public?({0x64, 0xFF9B, 1, _, _, _, _, _}), do: false
   defp public?({0x2002, high, low, _, _, _, _, _}), do: public?(ipv4(high, low))
+  defp public?({0x2001, 0, _, _, _, _, _, _}), do: false
   defp public?({first, _, _, _, _, _, _, _}) when first >= 0xFF00, do: false
   defp public?({first, _, _, _, _, _, _, _}) when first in 0xFE80..0xFEBF, do: false
+  # Deprecated site-local (fec0::/10)
+  defp public?({first, _, _, _, _, _, _, _}) when first in 0xFEC0..0xFEFF, do: false
   defp public?({first, _, _, _, _, _, _, _}) when first in 0xFC00..0xFDFF, do: false
   defp public?({_, _, _, _, _, _, _, _}), do: true
 
