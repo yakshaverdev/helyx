@@ -1,4 +1,4 @@
-defmodule Helyx.Transport.WebSocketCheckpointTest do
+defmodule CodingAgent.WebSocketCheckpointTest do
   # The `checkpoints.*` ops over the wire: the checkpoints of a session in
   # the git repository of its folder (`docs/features/wire-protocol.md`).
   use ExUnit.Case, async: true
@@ -15,7 +15,9 @@ defmodule Helyx.Transport.WebSocketCheckpointTest do
     File.mkdir_p!(data)
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data})
-    transport = start_supervised!({WebSocket, core: core, port: 0, coding: true})
+
+    transport =
+      start_supervised!({WebSocket, core: core, port: 0, extensions: [CodingAgent.WireOps]})
 
     repo = Path.join(dir, "repo")
     File.mkdir_p!(repo)

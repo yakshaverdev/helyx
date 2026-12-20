@@ -1,4 +1,4 @@
-defmodule Helyx.Files do
+defmodule CodingAgent.Files do
   @moduledoc """
   The file tree and the quick viewer of a working directory.
 

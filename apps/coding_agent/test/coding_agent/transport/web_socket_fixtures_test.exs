@@ -1,4 +1,4 @@
-defmodule Helyx.Transport.WebSocketFixturesTest do
+defmodule CodingAgent.WebSocketFixturesTest do
   # The client frames of the conformance fixtures against the server
   # (`test/fixtures/wire/README.md`): each case on its own connection to a
   # server with no live and no saved session.
@@ -15,10 +15,14 @@ defmodule Helyx.Transport.WebSocketFixturesTest do
 
     start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake], sessions_dir: dir})
 
-    open = start_supervised!({WebSocket, core: core, port: 0, coding: true}, id: :open)
+    open =
+      start_supervised!({WebSocket, core: core, port: 0, extensions: [CodingAgent.WireOps]},
+        id: :open
+      )
 
     token =
-      start_supervised!({WebSocket, core: core, port: 0, token: "secret", coding: true},
+      start_supervised!(
+        {WebSocket, core: core, port: 0, token: "secret", extensions: [CodingAgent.WireOps]},
         id: :token
       )
 

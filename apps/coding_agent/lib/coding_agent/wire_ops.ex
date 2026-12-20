@@ -1,10 +1,10 @@
-defmodule Helyx.Transport.WebSocket.Extension.Coding do
+defmodule CodingAgent.WireOps do
   @moduledoc "Git, worktree, checkpoint and file operations for coding clients."
   @behaviour Helyx.Transport.WebSocket.Extension
   alias Helyx.{Checkpoint, Git, Worktree}
   alias Helyx.Transport.WebSocket.Wire
 
-  # The git runner of `Helyx.Files` takes at most 15,000 ms, plus a margin.
+  # The git runner of `CodingAgent.Files` takes at most 15,000 ms, plus a margin.
   @files_ms 20_000
   @impl true
   def ops(_opts),
@@ -159,7 +159,7 @@ defmodule Helyx.Transport.WebSocket.Extension.Coding do
       [prefix: values["prefix"], max_entries: values["max_entries"], hold: false]
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
 
-    with {:ok, cwd} <- folder(values["cwd"]), do: files(Helyx.Files.tree(cwd, opts))
+    with {:ok, cwd} <- folder(values["cwd"]), do: files(CodingAgent.Files.tree(cwd, opts))
   end
 
   def run("files.read", values, _env, _opts) do
@@ -168,7 +168,7 @@ defmodule Helyx.Transport.WebSocket.Extension.Coding do
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
 
     with {:ok, cwd} <- folder(values["cwd"]),
-         do: files(Helyx.Files.read(cwd, values["path"], opts))
+         do: files(CodingAgent.Files.read(cwd, values["path"], opts))
   end
 
   defp checkpoints_list(core, session) do
@@ -237,7 +237,7 @@ defmodule Helyx.Transport.WebSocket.Extension.Coding do
     }
   end
 
-  # An absolute folder that exists; `Helyx.Files` keeps every path under it.
+  # An absolute folder that exists; `CodingAgent.Files` keeps every path under it.
   defp folder(cwd) do
     if Path.type(cwd) == :absolute and File.dir?(cwd),
       do: {:ok, cwd},

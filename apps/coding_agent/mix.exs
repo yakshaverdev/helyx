@@ -41,7 +41,8 @@ defmodule CodingAgent.MixProject do
       "lib",
       "dev",
       Path.expand("../../test/support/shared", __DIR__),
-      Path.expand("../../plugins/bundled/test/support/wire_client.ex", __DIR__)
+      Path.expand("../../plugins/bundled/test/support/wire_client.ex", __DIR__),
+      Path.expand("../../plugins/bundled/test/support/wire_fixtures.ex", __DIR__)
     ]
   end
 
@@ -71,6 +72,8 @@ defmodule CodingAgent.MixProject do
       {:helyx_plugins, path: "../../plugins/bundled"},
       {:helyx_tui, path: "../../plugins/tui"},
       {:telemetry, "~> 1.0"},
+      {:req, "~> 0.5"},
+      {:plug, "~> 1.16"},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
   end

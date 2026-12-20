@@ -1,8 +1,8 @@
-defmodule Helyx.Tool.NodeInvokeTest do
+defmodule CodingAgent.Tool.NodeInvokeTest do
   use ExUnit.Case, async: true
 
-  alias Helyx.Node.Registry
-  alias Helyx.Tool.NodeInvoke
+  alias CodingAgent.Node.Registry
+  alias CodingAgent.Tool.NodeInvoke
 
   @tool %{name: "echo", description: "Echo the text", parameters: %{"type" => "object"}}
 

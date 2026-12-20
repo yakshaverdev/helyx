@@ -18,7 +18,7 @@ defmodule CodingAgent.Serve do
   sends ask and turn-end alerts to `CodingAgent.Push` while it runs unless
   `:notify_hook` already names a `:push` or is disabled.
 
-  `Helyx.Node.Registry` and the device-node tools are opt-in and off by
+  `CodingAgent.Node.Registry` and the device-node tools are opt-in and off by
   default; set `config :coding_agent, device_nodes: true` to enable them.
   """
 
@@ -290,7 +290,7 @@ defmodule CodingAgent.Serve do
 
   defp start_nodes(lock, hub, core, dir, opts, token, tls) do
     if CodingAgent.device_nodes?() do
-      case Helyx.Node.Registry.start_link() do
+      case CodingAgent.Node.Registry.start_link() do
         {:ok, nodes} ->
           authorize(lock, [hub, nodes, core], dir, opts, token, tls)
 
@@ -386,7 +386,7 @@ defmodule CodingAgent.Serve do
       pairing: @hub_name,
       push: @push_name,
       mobile_bundle: bundles,
-      coding: true
+      extensions: [CodingAgent.WireOps]
     ]
 
     case WebSocket.start_link(websocket) do

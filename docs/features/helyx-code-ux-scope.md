@@ -71,11 +71,11 @@
      - Unified/split syntax-highlighted diff with line numbers and **"Cite in composer"** button on hunks/lines.
      - Footer Git bar: Commit message input (with ✨ *Generate with fast model* button), `Commit`, `Push` (shows upstream + ahead/behind count, confirmation for first push/force), and `Open PR`.
    - **Tab 2: Files (`⌘E`)**
-     - `.gitignore`-aware file tree (`Helyx.Files.tree`), quick filter input, click to preview file with syntax highlighting + "Cite file/lines" button.
+     - `.gitignore`-aware file tree (`CodingAgent.Files.tree`), quick filter input, click to preview file with syntax highlighting + "Cite file/lines" button.
    - **Tab 3: Checkpoints (`⌘⇧H`)**
      - Timeline of per-turn hidden git checkpoints (`checkpoints.list`), click any turn to preview `checkpoints.diff` vs current working tree, and `Restore files` / `Restore files + rewind` button with confirmation.
 5. **Bottom Terminal Pane (`⌘J`, collapsible, 220–360px height):**
-   - Per-thread interactive PTY (`Helyx.Terminal`) bound to the thread's `cwd` / worktree.
+   - Per-thread interactive PTY bound to the thread's `cwd` / worktree.
    - Multiple terminal tabs (`+`), clear, copy output, "Send selection to composer".
 6. **Overlays / Modals:**
    - **Command Palette (`⌘K`):** Unified fuzzy launcher for:
@@ -288,8 +288,8 @@ Every menu item is reachable from the native macOS menu bar, Command Palette (`�
 - **Settings (`⌘,`)** with General, Providers & Models (including utility model), Permissions, and Server & Pairing (QR + `helyx://pair`).
 
 ### v1.1 — Power Surfaces
-- **Embedded PTY Terminal pane (`⌘J`)** wired to `Helyx.Terminal`.
-- **Files Drawer (`⌘E`)** wired to `Helyx.Files`.
+- **Embedded PTY Terminal pane (`⌘J`)**.
+- **Files Drawer (`⌘E`)** wired to `CodingAgent.Files`.
 - **Checkpoints Drawer (`⇧⌘H`)** wired to `checkpoints.list`/`diff`/`restore`.
 - **Voice Dictation (`⌘⇧D`)** & **TTS Read Aloud** wired to `Helyx.Voice`.
 - **Diagram (Mermaid) & Media (Device/Preview screenshots)** rich renderers + Linked Device Nodes panel.

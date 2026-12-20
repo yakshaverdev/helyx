@@ -1,9 +1,9 @@
-defmodule Helyx.FilesTest do
+defmodule CodingAgent.FilesTest do
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir
 
-  alias Helyx.Files
+  alias CodingAgent.Files
 
   describe "tree/2 in a git repository" do
     setup %{tmp_dir: dir} do

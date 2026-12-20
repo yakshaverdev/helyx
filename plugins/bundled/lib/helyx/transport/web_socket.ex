@@ -40,11 +40,6 @@ defmodule Helyx.Transport.WebSocket do
   `:extensions` lists `Helyx.Transport.WebSocket.Extension` modules or
   `{module, options}` pairs. The default is `[]`.
 
-  `coding: true` appends `Helyx.Transport.WebSocket.Extension.Coding` to
-  `:extensions` (passing both `coding: true` and `Extension.Coding` in
-  `:extensions` returns `{:error, :invalid_options}`). It enables
-  `worktrees.*`, `git.*`, `checkpoints.*`, `files.*`, and the `worktree`
-  option of `start`. The default is `false`.
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the 64 connections of the server HTTP 503.
@@ -120,12 +115,12 @@ defmodule Helyx.Transport.WebSocket do
     public = Keyword.get(opts, :public)
     tls = Keyword.get(opts, :tls)
     hub = Keyword.get(opts, :pairing)
-    coding = Keyword.get(opts, :coding, false)
     mobile_token = token(Keyword.get(opts, :mobile_bundle_token))
 
     with :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
-         {:ok, extensions} <- extensions(Keyword.get(opts, :extensions, []), coding, authority),
+         {:ok, extensions} <-
+           __MODULE__.Extension.index(Keyword.get(opts, :extensions, []), authority),
          {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle), mobile_token) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
@@ -361,13 +356,6 @@ defmodule Helyx.Transport.WebSocket do
     port = public[:port]
     ip?(ip) and is_integer(port) and port in 0..65_535 and is_binary(public[:address])
   end
-
-  defp extensions(entries, coding, authority) when is_list(entries) and is_boolean(coding) do
-    entries = if coding, do: entries ++ [__MODULE__.Extension.Coding], else: entries
-    __MODULE__.Extension.index(entries, authority)
-  end
-
-  defp extensions(_, _, _), do: {:error, :invalid_options}
 
   defp ip?({_, _, _, _}), do: true
   defp ip?({_, _, _, _, _, _, _, _}), do: true

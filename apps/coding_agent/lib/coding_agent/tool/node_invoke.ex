@@ -1,14 +1,15 @@
-defmodule Helyx.Tool.NodeInvoke do
+defmodule CodingAgent.Tool.NodeInvoke do
   @moduledoc """
   The tool `node_invoke`: lists the connected Device Nodes and Linked Helyx
   Servers, or calls one tool that a node advertises (ADR 0016 §2). The calls
-  go through `Helyx.Node.Registry`.
+  go through `CodingAgent.Node.Registry`.
   """
 
   @behaviour Helyx.Tool
 
-  alias Helyx.Node.Registry
-  alias Helyx.Tool.{Args, DeviceCall}
+  alias CodingAgent.Node.Registry
+  alias CodingAgent.Tool.DeviceCall
+  alias Helyx.Tool.Args
 
   @impl true
   def name, do: "node_invoke"
@@ -37,8 +38,8 @@ defmodule Helyx.Tool.NodeInvoke do
   def run(args, cwd), do: run(args, cwd, [])
 
   @doc """
-  Runs the tool. Options: `:registry` (default `Helyx.Node.Registry`) and
-  `:timeout_ms`, passed to `Helyx.Node.Registry.invoke/5`.
+  Runs the tool. Options: `:registry` (default `CodingAgent.Node.Registry`) and
+  `:timeout_ms`, passed to `CodingAgent.Node.Registry.invoke/5`.
   """
   @spec run(map(), String.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def run(args, _cwd, opts) do

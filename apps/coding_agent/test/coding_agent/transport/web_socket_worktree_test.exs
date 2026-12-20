@@ -1,4 +1,4 @@
-defmodule Helyx.Transport.WebSocketWorktreeTest do
+defmodule CodingAgent.WebSocketWorktreeTest do
   # The worktree params of `start` and the `worktrees.*` ops
   # (`docs/features/worktree-sessions.md`). Not async: each test sets the
   # application env `:worktree_root`.
@@ -23,7 +23,10 @@ defmodule Helyx.Transport.WebSocketWorktreeTest do
 
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
-    transport = start_supervised!({WebSocket, core: core, port: 0, coding: true})
+
+    transport =
+      start_supervised!({WebSocket, core: core, port: 0, extensions: [CodingAgent.WireOps]})
+
     repo = Path.join(dir, "repo")
     File.mkdir_p!(repo)
     git!(repo, ["init"])

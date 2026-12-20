@@ -1,7 +1,7 @@
-defmodule Helyx.Tool.DeviceScreenshot do
+defmodule CodingAgent.Tool.DeviceScreenshot do
   @moduledoc """
   The tool `device_screenshot`: asks a Device Node for a screenshot of one
-  of its devices through `Helyx.Node.Registry`. When the node answers with a
+  of its devices through `CodingAgent.Node.Registry`. When the node answers with a
   JSON object that has a `"path"` or `"url"`, the result carries a `media` UI
   block (`Helyx.UIBlocks.media/2`, ADR 0011) for the clients; any other
   answer is returned as text.
@@ -9,7 +9,8 @@ defmodule Helyx.Tool.DeviceScreenshot do
 
   @behaviour Helyx.Tool
 
-  alias Helyx.Tool.{Args, DeviceCall}
+  alias CodingAgent.Tool.DeviceCall
+  alias Helyx.Tool.Args
 
   @default_mime "image/png"
 
@@ -37,8 +38,8 @@ defmodule Helyx.Tool.DeviceScreenshot do
   def run(args, cwd), do: run(args, cwd, [])
 
   @doc """
-  Runs the tool. Options: `:registry` (default `Helyx.Node.Registry`) and
-  `:timeout_ms`, passed to `Helyx.Node.Registry.invoke/5`.
+  Runs the tool. Options: `:registry` (default `CodingAgent.Node.Registry`) and
+  `:timeout_ms`, passed to `CodingAgent.Node.Registry.invoke/5`.
   """
   @spec run(map(), String.t(), keyword()) ::
           {:ok, String.t()} | {:ok, String.t(), [Helyx.UIBlock.t()]} | {:error, String.t()}
