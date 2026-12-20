@@ -943,6 +943,7 @@ fn initial_cwd(env: Option<OsString>, current: Option<PathBuf>) -> Option<PathBu
 /// The `PATH` of a login shell `shell`. An app that Finder or the Dock
 /// launches gets the short `PATH` of launchd, without Homebrew or the tools
 /// of the user. None when the shell fails or prints no usable `PATH`.
+#[cfg(any(target_os = "macos", test))]
 pub fn resolve_login_path(shell: &Path) -> Option<String> {
     let output = std::process::Command::new(shell)
         .args(["-l", "-c", "printf '%s' \"$PATH\""])
@@ -956,6 +957,7 @@ pub fn resolve_login_path(shell: &Path) -> Option<String> {
     login_path(&output.stdout)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn login_path(stdout: &[u8]) -> Option<String> {
     let path = std::str::from_utf8(stdout).ok()?.trim();
     let usable =
@@ -1134,6 +1136,7 @@ impl Servers {
         FileStore::new(self.dir.join(PAIRINGS))
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> &ServerTarget {
         &self.target
     }
