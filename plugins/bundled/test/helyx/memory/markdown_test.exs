@@ -331,6 +331,28 @@ defmodule Helyx.Memory.MarkdownTest do
   end
 
   @tag :tmp_dir
+  test "replaying already-stored messages skips scanning log/time until a new message arrives",
+       %{tmp_dir: dir} do
+    existing = entries([user("first", "u1"), user("second", "u2")])
+    :ok = Markdown.sync(existing, opts(dir))
+
+    # A non-directory at the highest bucket name fails `next_seq/1` even when running as root.
+    blocker = Path.join([dir, "log", "time", "000000005"])
+    write!(blocker, "not a folder\n")
+
+    # All-duplicate replay does not list log/time.
+    assert :ok = Markdown.sync(existing, opts(dir))
+
+    # A new message still requires sequence discovery and reports the listing failure.
+    assert {:error, "memory folder failed: not a directory"} =
+             Markdown.sync(existing ++ entries([user("third", "u3")]), opts(dir))
+
+    File.rm!(blocker)
+    assert :ok = Markdown.sync(existing ++ entries([user("third", "u3")]), opts(dir))
+    assert File.exists?(time_name(dir, 2, hash("u3")))
+  end
+
+  @tag :tmp_dir
   test "a file at the highest bucket name fails sync with an error (a hand-made entry)",
        %{tmp_dir: dir} do
     write!(Path.join([dir, "log", "time", "000000005"]), "not a folder\n")

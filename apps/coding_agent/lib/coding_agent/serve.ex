@@ -17,6 +17,9 @@ defmodule CodingAgent.Serve do
   of asks and turn ends to the paired phones; a `:notify_hook` that names a
   `:push` already, or is not a keyword list, stays as it is. The stop puts
   the key back as it was, except in the stop of the VM.
+
+  `Helyx.Node.Registry` and the device-node tools are opt-in and off by
+  default; set `config :coding_agent, device_nodes: true` to enable them.
   """
 
   import Bitwise
@@ -59,7 +62,7 @@ defmodule CodingAgent.Serve do
   `:sessions_dir` (the data folder, an absolute path), `:model` (the
   default model ref), `:ip`, `:port`, and `:public` (`{ip, port, address}`
   for a second listener of the wire with TLS, the design in
-  `docs/features/remote-hands.md`). The server runs under the supervisor
+  `docs/features/pairing.md`). The server runs under the supervisor
   `CodingAgent.Servers` of the application, so the stop of the VM
   (`init:stop/0`, the OTP answer to SIGTERM) stops it in order.
   """
@@ -271,23 +274,31 @@ defmodule CodingAgent.Serve do
   end
 
   defp start_nodes(lock, hub, core, dir, opts, token, tls) do
-    case Helyx.Node.Registry.start_link() do
-      {:ok, nodes} ->
-        previous = Application.fetch_env(:helyx_plugins, :coordinator_hubs)
-        hubs = Application.get_env(:helyx_plugins, :coordinator_hubs, %{})
-        Application.put_env(:helyx_plugins, :coordinator_hubs, Map.put(hubs, Helyx.Core, hub))
+    if CodingAgent.device_nodes?() do
+      case Helyx.Node.Registry.start_link() do
+        {:ok, nodes} ->
+          bind_hub(lock, hub, [nodes, core], dir, opts, token, tls)
 
-        restore = fn -> restore_env(:coordinator_hubs, previous) end
-        authorize(lock, [hub, restore, nodes, core], dir, opts, token, tls)
-
-      {:error, reason} ->
-        stop(
-          [hub, core],
-          lock,
-          dir,
-          {:error, "could not start the node registry: " <> part_text(reason)}
-        )
+        {:error, reason} ->
+          stop(
+            [hub, core],
+            lock,
+            dir,
+            {:error, "could not start the node registry: " <> part_text(reason)}
+          )
+      end
+    else
+      bind_hub(lock, hub, [core], dir, opts, token, tls)
     end
+  end
+
+  defp bind_hub(lock, hub, rest, dir, opts, token, tls) do
+    previous = Application.fetch_env(:helyx_plugins, :coordinator_hubs)
+    hubs = Application.get_env(:helyx_plugins, :coordinator_hubs, %{})
+    Application.put_env(:helyx_plugins, :coordinator_hubs, Map.put(hubs, Helyx.Core, hub))
+
+    restore = fn -> restore_env(:coordinator_hubs, previous) end
+    authorize(lock, [hub, restore | rest], dir, opts, token, tls)
   end
 
   defp authorize(lock, [hub | _] = parts, dir, opts, token, tls) do
@@ -459,15 +470,16 @@ defmodule CodingAgent.Serve do
       {:error, "could not print the address: the output is closed"}
   end
 
-  defp wait(lock, [transport, _notify, bundles, push, hub, _restore, nodes, core] = parts, dir) do
+  defp wait(lock, parts, dir) do
     {:parent, supervisor} = Process.info(self(), :parent)
+    watched = Map.new(for pid <- parts, is_pid(pid), do: {pid, true})
 
     result =
       receive do
         {:EXIT, ^lock, _reason} ->
           {:error, "the lock of the data folder is lost; the server stopped"}
 
-        {:EXIT, pid, reason} when pid in [core, nodes, hub, push, bundles, transport] ->
+        {:EXIT, pid, reason} when is_map_key(watched, pid) ->
           {:error, "the server stopped: " <> Helyx.Reason.text(reason)}
 
         {:EXIT, ^supervisor, _reason} ->

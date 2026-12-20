@@ -92,7 +92,7 @@ defmodule CodingAgent.PermissionsTest do
 
   test "a supervised screenshot requires approval before contacting the device" do
     core = __MODULE__.Core
-    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
+    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins(device_nodes: true)})
 
     call = %Helyx.Message.ToolCall{
       id: "shot",

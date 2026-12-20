@@ -8,7 +8,7 @@ defmodule Helyx.Tool.NodeInvoke do
   @behaviour Helyx.Tool
 
   alias Helyx.Node.Registry
-  alias Helyx.Tool.Args
+  alias Helyx.Tool.{Args, DeviceCall}
 
   @impl true
   def name, do: "node_invoke"
@@ -54,7 +54,7 @@ defmodule Helyx.Tool.NodeInvoke do
 
   defp action(%{"action" => "list"}, registry, _opts) do
     case GenServer.whereis(registry) do
-      nil -> {:error, reason(:not_running)}
+      nil -> {:error, DeviceCall.reason(:not_running)}
       _pid -> {:ok, list_text(Registry.list(registry))}
     end
   end
@@ -62,7 +62,7 @@ defmodule Helyx.Tool.NodeInvoke do
   defp action(%{"action" => "invoke", "node_id" => id, "tool" => tool} = args, registry, opts) do
     case Registry.invoke(registry, id, tool, Map.get(args, "arguments", %{}), opts) do
       {:ok, text} -> {:ok, text}
-      {:error, reason} -> {:error, reason(reason)}
+      {:error, reason} -> {:error, DeviceCall.reason(reason)}
     end
   end
 
@@ -77,12 +77,4 @@ defmodule Helyx.Tool.NodeInvoke do
     tools = if tools == "", do: "\n  (no tools)", else: tools
     "#{node.id} (#{node.kind}, #{node.name}):" <> tools
   end
-
-  defp reason(:not_running), do: "the node registry is not running"
-  defp reason(:unknown_node), do: "unknown node"
-  defp reason(:unknown_tool), do: "the node does not advertise this tool"
-  defp reason(:node_disconnected), do: "the node disconnected"
-  defp reason(:timeout), do: "the node did not answer in time"
-  defp reason(reason) when is_binary(reason), do: reason
-  defp reason(reason), do: inspect(reason)
 end
