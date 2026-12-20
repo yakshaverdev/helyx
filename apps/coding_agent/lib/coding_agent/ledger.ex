@@ -1,4 +1,4 @@
-defmodule Helyx.Ledger do
+defmodule CodingAgent.Ledger do
   @moduledoc """
   The usage ledger of a sessions folder: folds stored session entries over a
   window into totals, days, models, projects, sessions, replies, tools, hooks,

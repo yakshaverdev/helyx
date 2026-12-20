@@ -1,6 +1,6 @@
-defmodule Helyx.Ledger.Report do
+defmodule CodingAgent.Ledger.Report do
   @moduledoc """
-  The text and JSON forms of a `Helyx.Ledger`. It shows the totals, the same
+  The text and JSON forms of a `CodingAgent.Ledger`. It shows the totals, the same
   values by UTC day, model, and project folder, the sessions with the highest
   known cost, the replies by stop reason and model, the tools with their wall
   times, the hook answers and denies, the compactions, and the skips. Every
@@ -8,7 +8,8 @@ defmodule Helyx.Ledger.Report do
   terminal. The rules are in `docs/features/usage-ledger.md`.
   """
 
-  alias Helyx.{Ledger, Message}
+  alias CodingAgent.Ledger
+  alias Helyx.Message
   alias Helyx.Session.Totals
 
   @doc "The plain-text report, one section for each item of the ledger."

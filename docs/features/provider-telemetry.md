@@ -14,10 +14,8 @@ jq 'select(.status == 429)' ~/.helyx/sessions/telemetry.jsonl
 The output names three 429 answers with their waits, then a `give_up`.
 
 The event is the public seam. A product attaches its own reporter or
-exporter to `[:helyx, :provider, :attempt]`, and it needs nothing else. The
-recorder is a small bundled helper that a product starts, so a server keeps
-the events with no collector. The event is the contract; the file is one
-reporter of it.
+exporter to `[:helyx, :provider, :attempt]`. The coding agent starts a recorder
+to save these events locally without an external collector.
 
 The rules that shape it:
 
@@ -61,12 +59,12 @@ the response headers, because the request streams `into: :self`, so the
 duration is the time to the headers or to the transport error, never the
 time of the body.
 
-### `Helyx.Telemetry.Recorder`
+### `CodingAgent.Telemetry.Recorder`
 
-A bundled helper in `plugins/bundled`, not a plugin: it implements no
-interface and has no registration entry. A product starts it.
+`CodingAgent.Application` supervises the recorder in `apps/coding_agent`.
+`CodingAgent.Serve` opens and closes the file.
 
-- `start_link(opts)`: `opts[:name]`, default `Helyx.Telemetry.Recorder`.
+- `start_link(opts)`: `opts[:name]`, default `CodingAgent.Telemetry.Recorder`.
   It traps exits and attaches one handler with `:telemetry.attach_many/4`,
   id `{__MODULE__, name}`, to `events/0`. It starts closed: no file.
 - `events/0`: `[[:helyx, :provider, :attempt]]`. The one list of recorded
@@ -117,7 +115,7 @@ passed to both the event and the branch.
 
 | What | Bound | Over the bound |
 | ---- | ----- | -------------- |
-| wait of a model call for one write of the recorder | `Helyx.Telemetry.Recorder` (`@call_ms`), 1,000 ms: the longest that a model call waits on a slow disk; past it the line is dropped and the call goes on | the line is dropped, and the attempt goes on |
+| wait of a model call for one write of the recorder | `CodingAgent.Telemetry.Recorder` (`@call_ms`), 1,000 ms: the longest that a model call waits on a slow disk; past it the line is dropped and the call goes on | the line is dropped, and the attempt goes on |
 | size of the telemetry file | `CodingAgent.LogFile.max_bytes/0`, the one cap that the app gives each log file, passed by `CodingAgent.Serve` to `open/3`: the app keeps one cap for `server.log` and for `telemetry.jsonl` | the file rotates to `<path>.0` before the write that passes the cap |
 | older files of the data folder | one, `<path>.0`, as for `server.log`; a rotation replaces it | the oldest lines are lost |
 | cap that `open/3` accepts | 4,096 bytes to 1 GiB (`@min_max_bytes`, `@max_max_bytes`): under a kilobyte is no history, and over a gibibyte is not a log file | `{:error, :einval}` |
