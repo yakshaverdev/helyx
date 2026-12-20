@@ -288,7 +288,7 @@ defmodule CodingAgent.Tool.Preview do
       |> Enum.filter(&(String.starts_with?(&1, "preview-") and String.ends_with?(&1, ".png")))
       |> Enum.map(&screenshot_order(dir, &1))
       |> Enum.sort_by(&elem(&1, 0), :desc)
-      |> Enum.drop(max(keep, 0))
+      |> Enum.drop(max(keep, 1))
       |> Enum.each(fn {_order, full} -> File.rm(full) end)
     end
   end

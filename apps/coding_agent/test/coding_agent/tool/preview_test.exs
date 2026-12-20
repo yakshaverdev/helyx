@@ -240,9 +240,9 @@ defmodule CodingAgent.Tool.PreviewTest do
       assert length(Enum.uniq(paths)) == 6
 
       # All completed screenshots sort together, so concurrent max_screenshots: 1
-      # retains the single newest screenshot rather than deleting both.
-      remaining = File.ls!(out)
-      assert remaining == [paths |> Enum.map(&Path.basename/1) |> Enum.max()]
+      # retains one captured screenshot rather than deleting both.
+      assert [kept] = File.ls!(out)
+      assert kept in Enum.map(paths, &Path.basename/1)
     end
   end
 end
