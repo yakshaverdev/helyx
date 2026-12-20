@@ -2,7 +2,7 @@
 
 ## Goal
 
-A Helyx server runs on a reachable host with `helyx serve --public <host>:<port>`. The operator runs `helyx pair --client <name>` (or `--runner <name>`) on the server host to mint a one-time pairing link. A remote client (desktop GPUI, iOS SwiftUI, or a paired peer) connects over TLS 1.3 pinned to the server's certificate, proves the bootstrap token and an Ed25519 key pair during `hello`, and from then on reconnects with its Ed25519 signature without copying a server token or repeating pairing.
+A Helyx server runs on a reachable host with `helyx serve --public <host>:<port>`. The operator runs `helyx pair --client <name>` (or `--runner <name>`) on the server host to mint a one-time pairing link. A remote client (Tauri desktop, mobile, or a paired peer) connects over TLS 1.3 pinned to the server's certificate, proves the bootstrap token and an Ed25519 key pair during `hello`, and from then on reconnects with its Ed25519 signature without copying a server token or repeating pairing.
 
 Per ADR 0016, split-session Remote Hands (`Hands.Term`) and the `helyx hands` runner CLI were removed; remote execution is replaced by paired companion devices (`node.invoke`) and linked Helyx servers, while the public TLS listener and Ed25519 pairing infrastructure remain active for native clients and paired peers.
 

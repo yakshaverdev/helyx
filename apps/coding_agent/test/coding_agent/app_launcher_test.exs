@@ -18,8 +18,7 @@ defmodule CodingAgent.AppLauncherTest do
     path
   end
 
-  # Each place of the lookup, in its order: the Tauri app first, then the
-  # older `helyx-desktop`.
+  # Each place of the lookup, in its order.
   defp candidates(tmp) do
     tauri = "root/clients/desktop/src-tauri/target"
 
@@ -29,11 +28,7 @@ defmodule CodingAgent.AppLauncherTest do
       home: stub(Path.join([tmp, "home", ".helyx", "bin", "helyx-code"])),
       release: stub(Path.join([tmp, tauri, "release/helyx-code"])),
       debug: stub(Path.join([tmp, tauri, "debug/helyx-code"])),
-      path: stub(Path.join([tmp, "path", "helyx-code"])),
-      legacy_home: stub(Path.join([tmp, "home", ".helyx", "bin", "helyx-desktop"])),
-      legacy_release: stub(Path.join([tmp, "root", "clients/rust/target/release/helyx-desktop"])),
-      legacy_debug: stub(Path.join([tmp, "root", "clients/rust/target/debug/helyx-desktop"])),
-      legacy_path: stub(Path.join([tmp, "path", "helyx-desktop"]))
+      path: stub(Path.join([tmp, "path", "helyx-code"]))
     ]
   end
 
@@ -72,10 +67,10 @@ defmodule CodingAgent.AppLauncherTest do
     assert AppLauncher.resolve(env, root(tmp), apps(tmp)) == {:ok, found[:release]}
   end
 
-  test "resolve/3 falls back to helyx-desktop when no helyx-code is found", %{tmp_dir: tmp} do
-    legacy = stub(Path.join([tmp, "root", "clients/rust/target/debug/helyx-desktop"]))
+  test "resolve/3 ignores legacy helyx-desktop binaries", %{tmp_dir: tmp} do
+    _legacy = stub(Path.join([tmp, "root", "clients/rust/target/debug/helyx-desktop"]))
     env = %{"PATH" => "#{tmp}/none"}
-    assert AppLauncher.resolve(env, root(tmp), apps(tmp)) == {:ok, legacy}
+    assert AppLauncher.resolve(env, root(tmp), apps(tmp)) == :error
 
     tauri = stub(Path.join([tmp, "root", "clients/desktop/src-tauri/target/debug/helyx-code"]))
     assert AppLauncher.resolve(env, root(tmp), apps(tmp)) == {:ok, tauri}

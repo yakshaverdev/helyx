@@ -6,9 +6,7 @@ defmodule CodingAgent.AppLauncher do
   executable `helyx-code` of `$HELYX_DESKTOP_BIN`,
   `/Applications/Helyx Code.app/Contents/MacOS/helyx-code`,
   `~/.helyx/bin/helyx-code`, `clients/desktop/src-tauri/target/release` and
-  `target/debug` of the source tree, and the `PATH`. Without one, it is the
-  older `helyx-desktop` of `clients/rust/app`: `~/.helyx/bin`,
-  `clients/rust/target/release` and `target/debug`, and the `PATH`.
+  `target/debug` of the source tree, and the `PATH`.
 
   The app gets the data folder as its one argument and as `HELYX_DATA_DIR`,
   the directory as `HELYX_INITIAL_CWD`, and runs in that directory, so its New
@@ -19,7 +17,6 @@ defmodule CodingAgent.AppLauncher do
 
   @apps ["code"]
   @binary "helyx-code"
-  @legacy "helyx-desktop"
   @bundle "Helyx Code.app/Contents/MacOS/helyx-code"
   @applications "/Applications"
   @root Path.expand("../../../..", __DIR__)
@@ -70,17 +67,14 @@ defmodule CodingAgent.AppLauncher do
   end
 
   @doc """
-  The first executable app binary for the environment `env`, the source tree
-  `root`, and the applications folder `applications`: a `helyx-code`, else a
-  `helyx-desktop`.
+  The first executable `helyx-code` binary for the environment `env`, the
+  source tree `root`, and the applications folder `applications`.
   """
   @spec resolve(%{String.t() => String.t()}, Path.t(), Path.t()) :: {:ok, Path.t()} | :error
   def resolve(env, root, applications \\ @applications) do
     tauri = Path.join([root, "clients", "desktop", "src-tauri", "target"])
-    rust = Path.join([root, "clients", "rust", "target"])
 
-    ([env["HELYX_DESKTOP_BIN"], Path.join(applications, @bundle)] ++
-       candidates(env, tauri, @binary) ++ candidates(env, rust, @legacy))
+    ([env["HELYX_DESKTOP_BIN"], Path.join(applications, @bundle)] ++ candidates(env, tauri))
     |> Enum.find(&executable?/1)
     |> case do
       nil -> :error
@@ -89,10 +83,14 @@ defmodule CodingAgent.AppLauncher do
   end
 
   # `~/.helyx/bin`, the release and debug builds of `target`, and the `PATH`.
-  defp candidates(env, target, binary) do
-    home = if env["HOME"], do: [Path.join([env["HOME"], ".helyx", "bin", binary])], else: []
-    path = for dir <- String.split(env["PATH"] || "", ":", trim: true), do: Path.join(dir, binary)
-    home ++ [Path.join([target, "release", binary]), Path.join([target, "debug", binary])] ++ path
+  defp candidates(env, target) do
+    home = if env["HOME"], do: [Path.join([env["HOME"], ".helyx", "bin", @binary])], else: []
+
+    path =
+      for dir <- String.split(env["PATH"] || "", ":", trim: true), do: Path.join(dir, @binary)
+
+    home ++
+      [Path.join([target, "release", @binary]), Path.join([target, "debug", @binary])] ++ path
   end
 
   defp executable?(path) when path in [nil, ""], do: false
