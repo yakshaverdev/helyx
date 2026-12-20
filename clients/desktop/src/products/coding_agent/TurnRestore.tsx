@@ -13,7 +13,7 @@ import { byTurnId, checkpointOf } from "./checkpoints";
 /** A hook, once for the current thread: the `Restore` control of each turn. */
 export function useCheckpoints(api: ShellApi): TurnFoot {
   const { bridge, toast } = api;
-  const session = api.thread?.session ?? null;
+  const session = api.view?.session ?? null;
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   /** The checkpoint that the person restored last. */
   const [restored, setRestored] = useState<string | null>(null);

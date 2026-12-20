@@ -183,6 +183,38 @@ describe("the reply of a checkpoint list", () => {
     expect(store.getState().checkpoints).toEqual({});
   });
 
+  it("ignores an older reply for the same session that arrives after a newer one", async () => {
+    const { store, bridge } = await connected();
+    const baseAdd = bridge.addSnapshotListener.bind(bridge);
+    let current = store.getState().snapshot;
+    const unsub = baseAdd((s) => {
+      current = s;
+    });
+    const emit = (send: number, turnIds: string[]) => {
+      const checkpoints = turnIds.map((turnId, i) => ({
+        turnId,
+        refName: `refs/helyx/checkpoints/s-docs/${turnId}`,
+        sha: `aaa000${i}`,
+        createdAt: (i + 1) * 1000,
+      }));
+      (store as unknown as { onSnapshot: (s: typeof current) => void }).onSnapshot({
+        ...current,
+        replies: [{ type: "checkpointsList", send, checkpoints }],
+        outcomes: [{ send, outcome: { type: "ok" } }],
+      });
+    };
+    const spy = vi.spyOn(bridge, "checkpointsList");
+    spy.mockResolvedValueOnce(901).mockResolvedValueOnce(902);
+    await store.requestCheckpoints("s-docs");
+    await store.requestCheckpoints("s-docs");
+    // Newer request (902) completes first, then older (901) arrives late.
+    emit(902, ["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
+    expect(idsOf(store, "s-docs")).toEqual(["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
+    emit(901, ["turn-docs-1"]);
+    expect(idsOf(store, "s-docs")).toEqual(["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
+    unsub();
+  });
+
   it("keeps the checkpoints that it has when a request fails", async () => {
     const { store, bridge } = await connected();
     await store.requestCheckpoints("s-docs");

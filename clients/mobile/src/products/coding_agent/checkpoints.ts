@@ -11,9 +11,21 @@ export function shortSha(sha: string): string {
   return sha.slice(0, 7);
 }
 
+const byTurnCache = new WeakMap<Checkpoint[], Map<string, Checkpoint>>();
+
+function byTurnId(checkpoints: Checkpoint[]): Map<string, Checkpoint> {
+  let map = byTurnCache.get(checkpoints);
+  if (!map) {
+    map = new Map();
+    for (const c of checkpoints) map.set(c.turnId, c);
+    byTurnCache.set(checkpoints, map);
+  }
+  return map;
+}
+
 /** Only the matching opening prompt can identify a checkpoint. An open turn has none. */
 export function checkpointOf(turn: TurnSummary, checkpoints: Checkpoint[]): Checkpoint | null {
-  return turn.open ? null : checkpoints.find((c) => c.turnId === turn.key) ?? null;
+  return turn.open ? null : byTurnId(checkpoints).get(turn.key) ?? null;
 }
 
 /** The checkpoint of a turn of the open thread, from the list that the store holds. */

@@ -159,11 +159,13 @@ export class Store {
   /** Terminal failures that arrived before a pending diff send promise resolved. */
   private earlyDiffFailures = new Map<number, string>();
   private pendingDiffCalls = 0;
-  /** The session of each checkpoint list request, by its send ID: a reply goes to the session that asked, and not to the one that is followed now. */
-  private checkpointRequests = new Map<number, string>();
+  /** The session and request order of each checkpoint list request, by its send ID: a reply goes to the session that asked, and an older reply never overwrites a newer one. */
+  private checkpointRequests = new Map<number, { session: string; seq: number }>();
   /** Checkpoint lists that arrived before the bridge send promise resolved. */
   private earlyCheckpointReplies = new Map<number, Checkpoint[]>();
+  private appliedCheckpointSeq = new Map<string, number>();
   private pendingCheckpointCalls = 0;
+  private checkpointSeq = 0;
   private checkpointEpoch = 0;
   private turnEndListeners = new Set<(session: string) => void>();
   private latestDiffSeq = 0;
@@ -266,6 +268,7 @@ export class Store {
     this.checkpointEpoch++;
     this.checkpointRequests.clear();
     this.earlyCheckpointReplies.clear();
+    this.appliedCheckpointSeq.clear();
   }
 
   private async reconnect(server: ServerConfig) {
@@ -553,10 +556,13 @@ export class Store {
           break;
         }
         case "checkpointsList": {
-          const session = this.checkpointRequests.get(reply.send);
-          if (session !== undefined) {
+          const req = this.checkpointRequests.get(reply.send);
+          if (req !== undefined) {
             this.checkpointRequests.delete(reply.send);
-            patch.checkpoints = { ...(patch.checkpoints ?? this.state.checkpoints), [session]: reply.checkpoints };
+            if (req.seq >= (this.appliedCheckpointSeq.get(req.session) ?? 0)) {
+              this.appliedCheckpointSeq.set(req.session, req.seq);
+              patch.checkpoints = { ...(patch.checkpoints ?? this.state.checkpoints), [req.session]: reply.checkpoints };
+            }
           } else if (this.pendingCheckpointCalls > 0) {
             this.earlyCheckpointReplies.set(reply.send, reply.checkpoints);
             if (this.earlyCheckpointReplies.size > 16) {
@@ -903,6 +909,7 @@ export class Store {
   /** Asks for the checkpoints of a session. The reply goes to `checkpoints` under this session, also when a second session is followed by then. */
   async requestCheckpoints(session: string): Promise<void> {
     const epoch = this.checkpointEpoch;
+    const seq = ++this.checkpointSeq;
     this.pendingCheckpointCalls++;
     try {
       const send = await this.deps.bridge.checkpointsList(session);
@@ -910,10 +917,13 @@ export class Store {
       const early = this.earlyCheckpointReplies.get(send);
       if (early) {
         this.earlyCheckpointReplies.delete(send);
-        this.set({ checkpoints: { ...this.state.checkpoints, [session]: early } });
+        if (seq >= (this.appliedCheckpointSeq.get(session) ?? 0)) {
+          this.appliedCheckpointSeq.set(session, seq);
+          this.set({ checkpoints: { ...this.state.checkpoints, [session]: early } });
+        }
         return;
       }
-      this.checkpointRequests.set(send, session);
+      this.checkpointRequests.set(send, { session, seq });
       if (this.checkpointRequests.size > 32) {
         const first = this.checkpointRequests.keys().next().value;
         if (first !== undefined) this.checkpointRequests.delete(first);

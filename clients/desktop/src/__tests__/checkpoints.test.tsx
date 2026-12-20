@@ -128,6 +128,14 @@ describe("the checkpoints in the frame", () => {
     expect(feet()).toEqual(["Turn 1Restore abc0001", "Turn 2Restore abc0002"]);
   });
 
+  it("waits for the followed view before fetching checkpoints", async () => {
+    await draw([codingAgent], state({ threads: THREADS, followed: null }, { s1: {}, s2: {} }));
+    expect(list).not.toHaveBeenCalled();
+    await draw([codingAgent], snapshot("s1", TWO_TURNS));
+    expect(list.mock.calls).toEqual([["s1"]]);
+    expect(feet()).toEqual(["Turn 1Restore abc0001", "Turn 2Restore abc0002"]);
+  });
+
   it("asks again when a turn ends, and not while it streams", async () => {
     await draw([codingAgent], snapshot("s1", TWO_TURNS));
     const third = [...TWO_TURNS, user("u3", "Third")];
