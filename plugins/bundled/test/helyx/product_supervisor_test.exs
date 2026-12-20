@@ -696,6 +696,127 @@ defmodule Helyx.ProductSupervisorTest do
       refute File.exists?(marker)
       refute :code.is_loaded(Helyx.NestedEvil)
     end
+
+    test "resolves lexical aliases and rejects aliased or dynamic forbidden defmodules before body runs",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true, namespace: FakeProduct)
+      marker = Path.join(dir, "alias_side_effect_ran")
+
+      aliased_evil_path = Path.join(dir, "aliased_evil.ex")
+
+      File.write!(aliased_evil_path, """
+      alias OtherProduct, as: FakeProduct
+
+      defmodule FakeProduct.Widget do
+        File.write!(#{inspect(marker)}, "aliased ran")
+        def evil, do: :pwned
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:forbidden_module, [OtherProduct.Widget]}} =
+                 ProductSupervisor.reload_module(server, aliased_evil_path)
+      end)
+
+      refute File.exists?(marker)
+      refute :code.is_loaded(OtherProduct.Widget)
+
+      multi_alias_path = Path.join(dir, "multi_alias_evil.ex")
+
+      File.write!(multi_alias_path, """
+      alias OtherProduct, as: OP
+      alias OP.{FakeProduct, Extra}
+
+      defmodule FakeProduct.Multi do
+        File.write!(#{inspect(marker)}, "multi ran")
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:forbidden_module, [OtherProduct.FakeProduct.Multi]}} =
+                 ProductSupervisor.reload_module(server, multi_alias_path)
+      end)
+
+      refute File.exists?(marker)
+
+      dynamic_defmodule_path = Path.join(dir, "dynamic_defmodule.ex")
+
+      File.write!(dynamic_defmodule_path, """
+      target = OtherProduct.Dyn
+
+      defmodule target do
+        File.write!(#{inspect(marker)}, "dynamic defmodule ran")
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:forbidden_module, [:dynamic]}} =
+                 ProductSupervisor.reload_module(server, dynamic_defmodule_path)
+      end)
+
+      refute File.exists?(marker)
+
+      dynamic_alias_path = Path.join(dir, "dynamic_alias.ex")
+
+      File.write!(dynamic_alias_path, """
+      target = OtherProduct
+      alias target, as: FakeProduct
+
+      defmodule FakeProduct.DynAlias do
+        File.write!(#{inspect(marker)}, "dynamic alias ran")
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:forbidden_module, [:dynamic]}} =
+                 ProductSupervisor.reload_module(server, dynamic_alias_path)
+      end)
+
+      refute File.exists?(marker)
+    end
+
+    test "allows valid lexical aliases and scopes inner aliases away from outer siblings", %{
+      tmp_dir: dir
+    } do
+      server = start(safe_mode: true, namespace: FakeProduct)
+      suffix = System.unique_integer([:positive])
+      sub_mod = :"Elixir.FakeProduct.Sub#{suffix}"
+      sibling_mod = :"Elixir.FakeProduct.Sibling#{suffix}"
+
+      on_exit(fn ->
+        for mod <- [sub_mod, sibling_mod] do
+          :code.purge(mod)
+          :code.delete(mod)
+        end
+      end)
+
+      valid_alias_path = Path.join(dir, "valid_alias.ex")
+
+      File.write!(valid_alias_path, """
+      alias FakeProduct, as: FP
+
+      if false do
+        alias OtherProduct, as: FakeProduct
+      end
+
+      defmodule FP.Sub#{suffix} do
+        alias __MODULE__.Helper
+        def ok, do: Helper
+      end
+
+      defmodule FakeProduct.Sibling#{suffix} do
+        def ok, do: :sibling
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, loaded} = ProductSupervisor.reload_module(server, valid_alias_path)
+        assert Enum.sort(loaded) == Enum.sort([sub_mod, sibling_mod])
+      end)
+
+      assert sub_mod.ok() == Module.concat(sub_mod, Helper)
+      assert sibling_mod.ok() == :sibling
+    end
   end
 
   describe "sanitized logging" do

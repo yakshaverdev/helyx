@@ -323,7 +323,7 @@ defmodule Helyx.ProductSupervisor do
     with {:ok, source} <- File.read(abs_path),
          {:ok, quoted} <- Code.string_to_quoted(source, file: abs_path),
          :ok <- check_ast_modules(quoted, namespace),
-         {:ok, binaries} <- compile(abs_path, timeout_ms),
+         {:ok, binaries} <- compile(abs_path, source, timeout_ms),
          {:ok, modules} <- load(binaries, namespace) do
       {:ok, modules}
     else
@@ -334,71 +334,218 @@ defmodule Helyx.ProductSupervisor do
 
   defp check_ast_modules(quoted, namespace) do
     quoted
-    |> declared_modules(nil)
+    |> declared_modules(nil, %{})
     |> Enum.uniq()
     |> check_modules(namespace)
   end
 
-  defp declared_modules({:defmodule, _meta, [alias_ast, opts]}, parent) do
-    mod = resolve_module_alias(alias_ast, parent)
+  defp declared_modules({:__block__, _meta, exprs}, parent, aliases) when is_list(exprs) do
+    {mods, _aliases} =
+      Enum.flat_map_reduce(exprs, aliases, fn
+        {:alias, _meta, args}, acc ->
+          {declared_modules(args, parent, acc), apply_alias(args, parent, acc)}
+
+        expr, acc ->
+          {declared_modules(expr, parent, acc), acc}
+      end)
+
+    mods
+  end
+
+  defp declared_modules({:defmodule, _meta, [alias_ast, opts]}, parent, aliases) do
+    mod = resolve_defmodule_target(alias_ast, parent, aliases)
     body = if Keyword.keyword?(opts), do: Keyword.get(opts, :do), else: opts
-    nested = declared_modules(body, mod || :dynamic)
-    if mod, do: [mod | nested], else: nested
+    [mod | declared_modules(body, mod, aliases)]
   end
 
-  defp declared_modules({_form, _meta, args}, parent) when is_list(args),
-    do: Enum.flat_map(args, &declared_modules(&1, parent))
+  defp declared_modules({_form, _meta, args}, parent, aliases) when is_list(args),
+    do: Enum.flat_map(args, &declared_modules(&1, parent, aliases))
 
-  defp declared_modules(list, parent) when is_list(list),
-    do: Enum.flat_map(list, &declared_modules(&1, parent))
+  defp declared_modules(list, parent, aliases) when is_list(list),
+    do: Enum.flat_map(list, &declared_modules(&1, parent, aliases))
 
-  defp declared_modules({left, right}, parent),
-    do: declared_modules(left, parent) ++ declared_modules(right, parent)
+  defp declared_modules({left, right}, parent, aliases),
+    do: declared_modules(left, parent, aliases) ++ declared_modules(right, parent, aliases)
 
-  defp declared_modules(_other, _parent), do: []
+  defp declared_modules(_other, _parent, _aliases), do: []
 
-  defp resolve_module_alias({:__aliases__, _meta, [:"Elixir" | rest]}, _parent) when rest != [] do
-    if Enum.all?(rest, &is_atom/1), do: Module.concat(rest)
-  end
+  defp apply_alias([target], parent, aliases), do: apply_alias([target, []], parent, aliases)
 
-  defp resolve_module_alias({:__aliases__, _meta, _parts}, :dynamic), do: nil
-
-  defp resolve_module_alias({:__aliases__, _meta, parts}, parent) when parts != [] do
-    if Enum.all?(parts, &is_atom/1) do
-      if parent, do: Module.concat([parent | parts]), else: Module.concat(parts)
+  defp apply_alias([{{:., _, [prefix_ast, :{}]}, _, items}, opts], parent, aliases)
+       when is_list(items) and is_list(opts) do
+    if Keyword.keyword?(opts) and not Keyword.has_key?(opts, :as) do
+      case resolve_alias_expr(prefix_ast, parent, aliases) do
+        :dynamic -> Map.put(aliases, :__dynamic__, true)
+        prefix -> apply_multi_alias(items, prefix, aliases)
+      end
+    else
+      Map.put(aliases, :__dynamic__, true)
     end
   end
 
-  defp resolve_module_alias(mod, _parent) when is_atom(mod) and mod not in [nil, true, false],
-    do: mod
+  defp apply_alias([target_ast, opts], parent, aliases) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      target = resolve_alias_expr(target_ast, parent, aliases)
 
-  defp resolve_module_alias(_other, _parent), do: nil
+      case resolve_alias_as(opts, target_ast, target) do
+        {:ok, key} -> Map.put(aliases, key, target)
+        :dynamic -> Map.put(aliases, :__dynamic__, true)
+      end
+    else
+      Map.put(aliases, :__dynamic__, true)
+    end
+  end
 
-  # Compile in-VM to a temporary folder so reloaded modules see the running
-  # VM's code, `Application.compile_env/3`, and `Mix.env()`, while
+  defp apply_alias([_target, _opts], _parent, aliases),
+    do: Map.put(aliases, :__dynamic__, true)
+
+  defp apply_alias(_other, _parent, aliases), do: aliases
+
+  defp apply_multi_alias(items, prefix, aliases) do
+    Enum.reduce(items, aliases, fn
+      {:__aliases__, _, [first | _] = parts}, acc when first != :"Elixir" ->
+        if Enum.all?(parts, &is_atom/1) do
+          Map.put(acc, List.last(parts), concat_module(prefix, parts))
+        else
+          Map.put(acc, :__dynamic__, true)
+        end
+
+      {{:., _, [{:__aliases__, _, [first | _] = parts}, :{}]}, _, nested}, acc
+      when first != :"Elixir" and is_list(nested) ->
+        if Enum.all?(parts, &is_atom/1) do
+          apply_multi_alias(nested, concat_module(prefix, parts), acc)
+        else
+          Map.put(acc, :__dynamic__, true)
+        end
+
+      _other, acc ->
+        Map.put(acc, :__dynamic__, true)
+    end)
+  end
+
+  defp resolve_alias_expr({:__aliases__, _, [:"Elixir" | rest]}, _parent, _aliases)
+       when rest != [] do
+    if Enum.all?(rest, &is_atom/1), do: Module.concat(rest), else: :dynamic
+  end
+
+  defp resolve_alias_expr({:__aliases__, _, [{:__MODULE__, _, nil} | rest]}, parent, _aliases)
+       when parent not in [nil, :dynamic] do
+    if Enum.all?(rest, &is_atom/1), do: concat_module(parent, rest), else: :dynamic
+  end
+
+  defp resolve_alias_expr({:__aliases__, _, [first | rest]}, _parent, aliases)
+       when is_atom(first) and first != :"Elixir" do
+    if Enum.all?(rest, &is_atom/1), do: expand_aliased(first, rest, aliases), else: :dynamic
+  end
+
+  defp resolve_alias_expr({:__MODULE__, _, nil}, parent, _aliases)
+       when parent not in [nil, :dynamic],
+       do: parent
+
+  defp resolve_alias_expr(mod, _parent, _aliases)
+       when is_atom(mod) and mod not in [nil, true, false, :dynamic],
+       do: mod
+
+  defp resolve_alias_expr(_other, _parent, _aliases), do: :dynamic
+
+  defp resolve_alias_as(opts, target_ast, target) do
+    case Keyword.fetch(opts, :as) do
+      {:ok, {:__aliases__, _, [as_atom]}} when is_atom(as_atom) and as_atom != :"Elixir" ->
+        {:ok, as_atom}
+
+      {:ok, {:__aliases__, _, [:"Elixir", as_atom]}} when is_atom(as_atom) ->
+        {:ok, as_atom}
+
+      {:ok, as_mod} when is_atom(as_mod) ->
+        case String.split(Atom.to_string(as_mod), ".") do
+          ["Elixir", single] when single != "" -> {:ok, String.to_atom(single)}
+          _other -> :dynamic
+        end
+
+      {:ok, _other} ->
+        :dynamic
+
+      :error ->
+        default_alias_as(target_ast, target)
+    end
+  end
+
+  defp default_alias_as(_target_ast, :dynamic), do: :dynamic
+
+  defp default_alias_as({:__aliases__, _, parts}, _target) when parts != [] do
+    case List.last(parts) do
+      last when is_atom(last) and last != :"Elixir" -> {:ok, last}
+      _other -> :dynamic
+    end
+  end
+
+  defp default_alias_as(_target_ast, target) when is_atom(target) do
+    if String.starts_with?(Atom.to_string(target), "Elixir.") do
+      {:ok, target |> Module.split() |> List.last() |> String.to_atom()}
+    else
+      :dynamic
+    end
+  end
+
+  # Elixir only expands lexical aliases on top-level defmodule; nested
+  # defmodule always prepends the enclosing parent unless prefixed with Elixir.
+  defp resolve_defmodule_target({:__aliases__, _, [first | rest]}, parent, _aliases)
+       when parent != nil and is_atom(first) and first != :"Elixir" do
+    if parent != :dynamic and Enum.all?(rest, &is_atom/1),
+      do: concat_module(parent, [first | rest]),
+      else: :dynamic
+  end
+
+  defp resolve_defmodule_target(alias_ast, parent, aliases),
+    do: resolve_alias_expr(alias_ast, parent, aliases)
+
+  defp expand_aliased(first, rest, aliases) do
+    case Map.fetch(aliases, first) do
+      {:ok, :dynamic} ->
+        :dynamic
+
+      {:ok, target} ->
+        concat_module(target, rest)
+
+      :error ->
+        if Map.get(aliases, :__dynamic__, false),
+          do: :dynamic,
+          else: Module.concat([first | rest])
+    end
+  end
+
+  defp concat_module(base, []), do: base
+  defp concat_module(base, parts), do: Module.concat([base | parts])
+
+  # Compile the exact checked source in-VM inside a temporary folder so reloaded
+  # modules see the running VM's code, `Application.compile_env/3`, and
+  # `Mix.env()`, while staging avoids TOCTOU re-reads of `abs_path`,
   # `CompileGuard` blocks any `@compile` autoload option (including computed
   # attributes and `@before_compile` callbacks) ahead of `soft_purge/1` +
-  # `atomic_load/1` and a monitored worker enforces `timeout_ms`.
-  defp compile(abs_path, timeout_ms) do
+  # `atomic_load/1`, and a monitored worker enforces `timeout_ms`.
+  defp compile(abs_path, source, timeout_ms) do
     dir = Path.join(System.tmp_dir!(), "helyx-reload-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
 
     try do
+      staged = Path.expand(Path.join(dir, Path.basename(abs_path)))
+      File.write!(staged, source)
+
       :global.trans({{__MODULE__, :compile}, self()}, fn ->
-        compile_guarded(abs_path, dir, timeout_ms)
+        compile_guarded(staged, dir, timeout_ms)
       end)
     after
       File.rm_rf!(dir)
     end
   end
 
-  defp compile_guarded(abs_path, dir, timeout_ms) do
+  defp compile_guarded(staged, dir, timeout_ms) do
     prev_tracers = Code.get_compiler_option(:tracers)
-    CompileGuard.set_target(abs_path, self())
+    CompileGuard.set_target(staged, self())
     Code.put_compiler_option(:tracers, [CompileGuard | prev_tracers])
 
     try do
-      run_compile_worker(abs_path, dir, timeout_ms)
+      run_compile_worker(staged, dir, timeout_ms)
     after
       Code.put_compiler_option(:tracers, prev_tracers)
       CompileGuard.clear_target()
@@ -406,11 +553,11 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp run_compile_worker(abs_path, dir, timeout_ms) do
+  defp run_compile_worker(staged, dir, timeout_ms) do
     {pid, ref} =
       spawn_monitor(fn ->
         result =
-          case Kernel.ParallelCompiler.compile_to_path([abs_path], dir, return_diagnostics: true) do
+          case Kernel.ParallelCompiler.compile_to_path([staged], dir, return_diagnostics: true) do
             {:ok, modules, _warnings} ->
               {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
 
@@ -510,6 +657,8 @@ defmodule Helyx.ProductSupervisor do
       forbidden -> {:error, {:forbidden_module, forbidden}}
     end
   end
+
+  defp forbidden_module?(:dynamic, _namespace), do: true
 
   defp forbidden_module?(module, namespace) when is_atom(module) do
     name = Atom.to_string(module)
