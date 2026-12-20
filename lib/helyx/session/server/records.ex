@@ -293,9 +293,11 @@ defmodule Helyx.Session.Server.Records do
     fresh = %{handle | store: Helyx.Core.store(state.core)}
 
     try do
-      case Store.find(fresh.store, state.id) do
-        {:ok, _meta} -> replay_pending(fresh, pending)
-        {:error, reason} -> {:error, reason}
+      ids = for {_append, msg_id} <- pending, is_binary(msg_id), do: msg_id
+
+      with {:ok, _meta} <- Store.find(fresh.store, state.id),
+           {:ok, seen} <- Store.existing_message_ids(fresh.store, fresh.session_id, ids) do
+        replay_pending(fresh, pending, seen)
       end
     catch
       :exit, reason -> {:exit, reason, fresh, pending}
@@ -305,26 +307,23 @@ defmodule Helyx.Session.Server.Records do
   defp stop_cause(:not_found), do: "the session was removed from the store"
   defp stop_cause(_reason), do: "the session store could not be written"
 
-  defp replay_pending(handle, []), do: {:ok, handle}
+  defp replay_pending(handle, [], _seen), do: {:ok, handle}
 
-  defp replay_pending(handle, [{append, msg_id} | rest] = pending) do
-    case replay_entry(handle, append, msg_id) do
-      {:ok, next} -> replay_pending(next, rest)
+  defp replay_pending(handle, [{append, msg_id} | rest] = pending, seen) do
+    result =
+      if is_binary(msg_id) and MapSet.member?(seen, msg_id) do
+        {:ok, handle}
+      else
+        append.(handle)
+      end
+
+    case result do
+      {:ok, next} -> replay_pending(next, rest, seen)
       {:error, reason} -> {:error, reason}
     end
   catch
     :exit, reason -> {:exit, reason, handle, pending}
   end
-
-  defp replay_entry(handle, append, msg_id) when is_binary(msg_id) do
-    case Store.has_message_id?(handle.store, handle.session_id, msg_id) do
-      {:ok, true} -> {:ok, handle}
-      {:ok, false} -> append.(handle)
-      {:error, _} = error -> error
-    end
-  end
-
-  defp replay_entry(handle, append, nil), do: append.(handle)
 
   # Disable persistence for the rest of the session after a permanent store write failure.
   defp stop_saving(%State{} = state, cause, detail),

@@ -282,16 +282,25 @@ defmodule Helyx.Store do
     end
   end
 
-  @doc "Returns whether `session_id` already has a message entry with `message_id`."
-  @spec has_message_id?(server_or_db(), String.t(), String.t()) ::
-          {:ok, boolean()} | {:error, term()}
-  def has_message_id?(db, session_id, message_id)
-      when is_reference(db) and is_binary(session_id) and is_binary(message_id),
-      do: do_has_message_id?(db, session_id, message_id)
+  @doc "Returns the subset of `message_ids` already stored for `session_id`."
+  @spec existing_message_ids(server_or_db(), String.t(), [String.t()]) ::
+          {:ok, MapSet.t(String.t())} | {:error, term()}
+  def existing_message_ids(_store_or_db, _session_id, []), do: {:ok, MapSet.new()}
 
-  def has_message_id?(store, session_id, message_id)
-      when is_binary(session_id) and is_binary(message_id),
-      do: GenServer.call(store, {:has_message_id, session_id, message_id}, :infinity)
+  def existing_message_ids(db, session_id, message_ids)
+      when is_reference(db) and is_binary(session_id) and is_list(message_ids),
+      do: do_existing_message_ids(db, session_id, JSON.encode!(message_ids))
+
+  def existing_message_ids(store, session_id, message_ids)
+      when is_binary(session_id) and is_list(message_ids) do
+    ids_json = JSON.encode!(message_ids)
+
+    read(
+      store,
+      fn db, _dir -> do_existing_message_ids(db, session_id, ids_json) end,
+      {:existing_message_ids, session_id, ids_json}
+    )
+  end
 
   @doc "Appends one completed message to the session."
   @spec append_message(t(), Message.t(), keyword()) :: {:ok, t()} | {:error, term()}
@@ -624,8 +633,8 @@ defmodule Helyx.Store do
     {:reply, do_delete_session(state.db, id), state}
   end
 
-  def handle_call({:has_message_id, session_id, message_id}, _from, state) do
-    {:reply, do_has_message_id?(state.db, session_id, message_id), state}
+  def handle_call({:existing_message_ids, session_id, ids_json}, _from, state) do
+    {:reply, do_existing_message_ids(state.db, session_id, ids_json), state}
   end
 
   def handle_call({:load_session, store, id, cwd}, _from, state) do
@@ -869,7 +878,7 @@ defmodule Helyx.Store do
   defp delete_session_row(db, id) do
     sql = """
     WITH RECURSIVE tree(id) AS (
-      VALUES(?1)
+      SELECT id FROM sessions WHERE id = ?1
       UNION
       SELECT s.id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
     )
@@ -954,16 +963,16 @@ defmodule Helyx.Store do
     end
   end
 
-  defp do_has_message_id?(db, session_id, message_id) do
+  defp do_existing_message_ids(db, session_id, ids_json) do
     sql = """
-    SELECT 1 FROM session_entries
-    WHERE session_id = ?1 AND type = 'message' AND json_extract(payload, '$.id') = ?2
-    LIMIT 1
+    SELECT DISTINCT json_extract(payload, '$.id') FROM session_entries
+    WHERE session_id = ?1
+      AND type = 'message'
+      AND json_extract(payload, '$.id') IN (SELECT value FROM json_each(?2))
     """
 
-    case query_all(db, sql, [session_id, message_id]) do
-      {:ok, [[1]]} -> {:ok, true}
-      {:ok, []} -> {:ok, false}
+    case query_all(db, sql, [session_id, ids_json]) do
+      {:ok, rows} -> {:ok, MapSet.new(rows, fn [id] -> id end)}
       {:error, reason} -> {:error, reason}
     end
   end

@@ -625,15 +625,34 @@ defmodule Helyx.StoreTest do
                end)
     end
 
-    test "has_message_id? checks message existence without decoding entries", %{store: store} do
+    test "delete_session returns :not_found without removing children of a missing parent",
+         %{store: store} do
+      missing_parent = Id.new()
+      parent = %{session_id: missing_parent, call_id: "call_1"}
+      child_id = Id.child(missing_parent, "call_1")
+
+      {:ok, _} = Store.create_session(store, child_id, "/repo", "test/ok", parent)
+
+      assert {:error, :not_found} = Store.delete_session(store, missing_parent)
+      assert {:ok, _} = Store.find(store, child_id)
+    end
+
+    test "existing_message_ids checks message existence in one query without decoding entries",
+         %{store: store} do
       id = Id.new()
       {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
-      msg = %{Message.user("ping") | id: Id.new(), origin: %{kind: :user, id: nil}}
+      msg1 = %{Message.user("ping") | id: Id.new(), origin: %{kind: :user, id: nil}}
+      msg2 = %{Message.user("pong") | id: Id.new(), origin: %{kind: :user, id: nil}}
+      missing = Id.new()
 
-      assert {:ok, false} = Store.has_message_id?(store, id, msg.id)
-      {:ok, _} = Store.append_message(handle, msg)
-      assert {:ok, true} = Store.has_message_id?(store, id, msg.id)
-      assert {:ok, false} = Store.has_message_id?(store, id, Id.new())
+      assert {:ok, seen} = Store.existing_message_ids(store, id, [msg1.id, msg2.id, missing])
+      assert MapSet.size(seen) == 0
+
+      {:ok, _} = Store.append_message(handle, msg1)
+      {:ok, _} = Store.append_message(handle, msg2)
+
+      assert {:ok, seen} = Store.existing_message_ids(store, id, [msg1.id, missing, msg2.id])
+      assert seen == MapSet.new([msg1.id, msg2.id])
     end
   end
 end
