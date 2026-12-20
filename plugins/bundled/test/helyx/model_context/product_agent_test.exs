@@ -169,4 +169,39 @@ defmodule Helyx.ModelContext.ProductAgentTest do
       Supervisor.stop(pid)
     end
   end
+
+  describe "domain vs developer separation" do
+    test "domain_mode/1 excludes all developer tools and includes picked plugins" do
+      domain = Helyx.ProductAgent.domain_mode(plugins: ["skills", "memory"])
+
+      assert domain.name == "product_domain"
+      assert domain.model_context == nil
+      assert Helyx.Compaction.Summary in domain.plugins
+      assert Helyx.Tool.Skill in domain.plugins
+      assert Helyx.Memory.Markdown in domain.plugins
+
+      for tool <- Helyx.ProductAgent.developer_tools() do
+        refute tool in domain.plugins
+      end
+    end
+
+    test "approval_config/2 sets the repository edit guard for repair sessions", %{tmp_dir: dir} do
+      config = Helyx.ProductAgent.approval_config(dir)
+      assert config[:repo_root] == Path.expand(dir)
+      assert config[:default] == :ask
+      assert config[:bash_outside_repo] == :deny
+
+      outside = Path.dirname(dir)
+
+      call = %{
+        tool: "write",
+        provider: nil,
+        cwd: dir,
+        arguments: %{"path" => Path.join(outside, "escape.txt")}
+      }
+
+      assert {:deny, reason} = Helyx.Hook.Approval.decide(call, config)
+      assert reason =~ "outside the product repository"
+    end
+  end
 end
