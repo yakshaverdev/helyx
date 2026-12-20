@@ -4,7 +4,7 @@ use helyx_client_core::Broken;
 use helyx_client_core::event::{Event, parse_event};
 use helyx_client_core::fold::{ACK_EVERY, MAX_MESSAGES, MAX_NOTICES, State, ack};
 use helyx_client_core::frame::Subscribed;
-use helyx_client_core::message::{Block, Snapshot};
+use helyx_client_core::message::{Block, Role, Snapshot};
 use serde_json::{Value, json};
 
 mod common;
@@ -360,7 +360,7 @@ fn a_snapshot_with_more_than_max_messages_is_trimmed_and_marks_more() {
 }
 
 #[test]
-fn trimming_drops_complete_leading_turn_and_never_orphans_tool_results() {
+fn trimming_never_orphans_tool_results() {
     // Build 101 4-message turns (404 messages total): each turn has
     // User -> Assistant(tool_call) -> ToolResult -> Assistant(reply).
     let mut messages = Vec::new();
@@ -394,11 +394,12 @@ fn trimming_drops_complete_leading_turn_and_never_orphans_tool_results() {
         )))
         .unwrap();
     assert!(state.more);
-    assert_eq!(state.messages.len(), 400);
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
     assert_eq!(state.messages.first().unwrap().id, "u1");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
 
-    // Append one more user message (401 messages -> over = 1, which lands inside turn 1
-    // at a1_call). Trimming must drop all of turn 1 and start cleanly at u2!
+    // Append one message (401 -> over = 1, landing on a1_call): retains MAX_MESSAGES
+    // without wiping the rest of turn 1.
     state
         .apply(event(
             "i1",
@@ -407,43 +408,75 @@ fn trimming_drops_complete_leading_turn_and_never_orphans_tool_results() {
             json!({"message": {"id": "u_extra", "role": "user", "content": []}}),
         ))
         .unwrap();
-    assert_eq!(state.messages.len(), 397);
-    assert_eq!(state.messages.first().unwrap().id, "u2");
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert_eq!(state.messages.first().unwrap().id, "a1_call");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
 
-    // Single giant turn with 1 user message + 205 (assistant tool_call, tool_result) pairs
-    // (411 messages total): over = 11 lands on a5_call, and with one more message over = 12
-    // lands on a ToolResult. Must never start on a ToolResult!
-    let mut giant = vec![json!({"id": "u0", "role": "user", "content": []})];
-    for step in 0..206usize {
-        let call_id = format!("gc{step}");
-        giant.push(json!({
-            "id": format!("ga{step}"),
+    // Append another message (401 -> over = 1, landing on r1 ToolResult): skips
+    // the leading orphan ToolResult and starts at a1_end.
+    state
+        .apply(event(
+            "i1",
+            6,
+            "message_end",
+            json!({"message": {"id": "a_extra", "role": "assistant", "content": []}}),
+        ))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES - 1);
+    assert_eq!(state.messages.first().unwrap().id, "a1_end");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+}
+
+#[test]
+fn trimming_a_long_tool_turn_followed_by_a_user_message_retains_the_window() {
+    // 1 user message u0 + 399 (assistant tool_call, tool_result) pairs (799 messages),
+    // followed by a new user message u1. Trimming must keep the recent window (~399-400
+    // messages) rather than wiping back to [u1], and must never start on a ToolResult.
+    let mut messages = vec![json!({"id": "u0", "role": "user", "content": []})];
+    for step in 0..399usize {
+        let call_id = format!("c{step}");
+        messages.push(json!({
+            "id": format!("a{step}"),
             "role": "assistant",
             "content": [{"type": "tool_call", "id": call_id, "name": "bash", "arguments": {}}]
         }));
-        giant.push(json!({
-            "id": format!("gr{step}"),
+        messages.push(json!({
+            "id": format!("r{step}"),
             "role": "tool_result",
             "content": [],
             "tool_call_id": call_id,
             "is_error": false
         }));
     }
-    // 1 + 412 = 413 messages; over = 13 -> index 13 is ga6? Let's check:
-    // idx 0 = u0, idx 1 = ga0, idx 2 = gr0, ..., idx 2*k+1 = ga_k, idx 2*k+2 = gr_k.
-    // Remove last message so len = 412 -> over = 12 -> idx 12 = gr5 (a ToolResult!).
-    giant.pop();
-    assert_eq!(giant.len(), 412);
-    let mut giant_value = snapshot_json("i1", Value::Null);
-    giant_value["older"] = json!(0);
-    giant_value["messages"] = json!(giant);
-    let mut giant_state = State::default();
-    giant_state
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    value["messages"] = json!(messages);
+    let mut state = State::default();
+    state
         .subscribed(Subscribed::Snapshot(Box::new(
-            Snapshot::parse(&j(&giant_value)).unwrap(),
+            Snapshot::parse(&j(&value)).unwrap(),
         )))
         .unwrap();
-    assert!(giant_state.more);
-    assert_eq!(giant_state.messages.first().unwrap().id, "ga6");
-    assert_eq!(giant_state.messages.len(), 399);
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert_eq!(state.messages.first().unwrap().id, "a199");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+
+    // Appending u1 pushes length to 401; index 1 is r199 (ToolResult), so trimming
+    // skips only r199 and keeps 399 messages starting at a200 through u1.
+    state
+        .apply(event(
+            "i1",
+            5,
+            "message_end",
+            json!({"message": {"id": "u1", "role": "user", "content": []}}),
+        ))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES - 1);
+    assert_eq!(state.messages.first().unwrap().id, "a200");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+    assert_eq!(state.messages.last().unwrap().id, "u1");
 }

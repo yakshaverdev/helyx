@@ -224,12 +224,10 @@ impl State {
             return;
         }
         let tail = &self.messages[over..];
-        // Drop complete leading turns when a user boundary exists in the tail;
-        // otherwise avoid starting on an orphan tool result without its call.
+        // Avoid starting on an orphan tool result without its call.
         let cut = tail
             .iter()
-            .position(|m| m.role == Role::User)
-            .or_else(|| tail.iter().position(|m| m.role != Role::ToolResult))
+            .position(|m| m.role != Role::ToolResult)
             .map_or(over, |offset| over + offset);
         self.messages.drain(..cut);
         self.more = true;

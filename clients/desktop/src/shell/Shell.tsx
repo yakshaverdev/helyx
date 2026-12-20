@@ -67,13 +67,27 @@ export function Shell({ bridge, products }: ShellProps) {
 
   useEffect(() => {
     let live = true;
+    let retry: ReturnType<typeof setTimeout> | null = null;
     const offs: (() => void)[] = [];
     const take = (state: DesktopState) => live && setSnapshot({ state, at: Date.now() });
+    const watchState = (refresh: boolean) => {
+      bridge.onState(take).then(
+        (off) => {
+          if (!live) return off();
+          offs.push(off);
+          if (refresh) bridge.getSnapshot().then(take, () => {});
+        },
+        () => {
+          if (live) retry = setTimeout(() => { retry = null; watchState(true); }, 1_000);
+        },
+      );
+    };
     bridge.getSnapshot().then(take, () => {});
-    bridge.onState(take).then((off) => (live ? offs.push(off) : off()));
-    bridge.onMenu((id) => menu.current(id)).then((off) => (live ? offs.push(off) : off()));
+    watchState(false);
+    bridge.onMenu((id) => menu.current(id)).then((off) => (live ? offs.push(off) : off()), () => {});
     return () => {
       live = false;
+      if (retry !== null) clearTimeout(retry);
       offs.forEach((off) => off());
     };
   }, [bridge]);
