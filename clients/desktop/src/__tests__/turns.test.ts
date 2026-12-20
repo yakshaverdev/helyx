@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { addCite, citeOfDiff, citeOfFile, composeMessage } from "../lib/cites";
-import { assignCheckpoints, foldTurns } from "../lib/turns";
-import type { Checkpoint } from "../lib/types";
+import { foldTurns } from "../lib/turns";
 import { call, result, text, user } from "./fixtures";
 
 const NONE = new Set<string>();
-const checkpoint = (n: number): Checkpoint => ({ turn_id: `u${n}`, ref_name: `refs/helyx/checkpoints/s1/turn-${n}`, sha: `abc000${n}`, created_at: n * 1000 });
 
 const MESSAGES = [
   user("u1", "First"),
@@ -35,49 +33,6 @@ describe("foldTurns", () => {
   it("makes a turn for a transcript that starts with no prompt", () => {
     const turns = foldTurns([text("a0", "A provider turn"), user("u1", "Next")], NONE, false);
     expect(turns.map((t) => t.key)).toEqual(["a0:0", "u1"]);
-  });
-});
-
-describe("assignCheckpoints", () => {
-  it("gives each finished turn its checkpoint and the one before", () => {
-    const turns = foldTurns(MESSAGES, NONE, false);
-    const map = assignCheckpoints(turns, [checkpoint(2), checkpoint(1)]);
-    expect(map.get("u1")).toEqual({ checkpoint: checkpoint(1), previous: null });
-    expect(map.get("u2")).toEqual({ checkpoint: checkpoint(2), previous: checkpoint(1) });
-  });
-
-  it("gives an open turn no checkpoint", () => {
-    const turns = foldTurns(MESSAGES, NONE, true);
-    const map = assignCheckpoints(turns, [checkpoint(1)]);
-    expect(map.get("u1")?.checkpoint.turn_id).toBe("u1");
-    expect(map.has("u2")).toBe(false);
-  });
-
-  it("does not attach an unrelated checkpoint to a failed turn", () => {
-    const turns = foldTurns(MESSAGES, NONE, false);
-    const map = assignCheckpoints(turns, [checkpoint(7)]);
-    expect(map.has("u1")).toBe(false);
-    expect(map.has("u2")).toBe(false);
-  });
-
-  it("shows no Restore for a thread with no checkpoint", () => {
-    expect(assignCheckpoints(foldTurns(MESSAGES, NONE, false), []).size).toBe(0);
-  });
-
-  it("preserves the previous checkpoint across a pre-steer prompt with no checkpoint", () => {
-    const steered = [
-      user("u1", "First"),
-      text("a1", "Done."),
-      user("u2", "Second"),
-      text("a2", "Halfway"),
-      user("u3", "Steer"),
-      text("a3", "Finished steered turn."),
-    ];
-    const turns = foldTurns(steered, NONE, false);
-    const map = assignCheckpoints(turns, [checkpoint(3), checkpoint(1)]);
-    expect(map.get("u1")).toEqual({ checkpoint: checkpoint(1), previous: null });
-    expect(map.has("u2")).toBe(false);
-    expect(map.get("u3")).toEqual({ checkpoint: checkpoint(3), previous: checkpoint(1) });
   });
 });
 

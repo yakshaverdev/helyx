@@ -1,9 +1,9 @@
 // The transcript as a person reads it: each prompt opens a turn, the tool
 // calls of a stretch fold into one work group (`Worked 42s · 7 tools`), and
 // each finished turn ends with one footer line (`Turn 1 · 42s`) that a product
-// can add facts to, such as the checkpoint of the turn.
+// can add facts to.
 
-import type { Block, BlockView, Checkpoint, Message, Row, SessionState } from "./types";
+import type { Block, BlockView, Message, Row, SessionState } from "./types";
 
 export interface ToolRow {
   id: string;
@@ -35,8 +35,6 @@ export interface TurnSummary {
   paths: string[];
   /** The time of the turn, when the client saw it start and end. */
   ms: number | null;
-  /** The checkpoint of the turn, when the server made one. */
-  checkpoint: Checkpoint | null;
 }
 
 const textOf = (blocks: Block[]) =>
@@ -95,38 +93,26 @@ export function footerLabel(turn: TurnSummary, formatMs: (ms: number) => string)
   return turn.ms === null ? `Turn ${turn.index}` : `Turn ${turn.index} · ${formatMs(turn.ms)}`;
 }
 
-/** The short id of a checkpoint: the first 7 characters of its sha. */
-export function shortSha(sha: string): string {
-  return sha.slice(0, 7);
-}
-
 interface Turn {
   summary: TurnSummary;
   items: TranscriptItem[];
-}
-
-/** Only the matching opening prompt can identify a checkpoint. */
-export function assignCheckpoints(turns: TurnSummary[], checkpoints: Checkpoint[]): void {
-  const byTurn = new Map(checkpoints.map((c) => [c.turnId, c]));
-  for (const turn of turns) turn.checkpoint = turn.open ? null : byTurn.get(turn.key) ?? null;
 }
 
 export interface FoldInput {
   session: Pick<SessionState, "rows" | "partial" | "running" | "notices">;
   /** The times of the turns that the client saw, by the id of their prompt. */
   durations?: ReadonlyMap<string, number>;
-  checkpoints?: Checkpoint[];
 }
 
 /** Folds the rows of a session into the items of the transcript. */
-export function foldTranscript({ session, durations, checkpoints = [] }: FoldInput): { items: TranscriptItem[]; turns: TurnSummary[] } {
+export function foldTranscript({ session, durations }: FoldInput): { items: TranscriptItem[]; turns: TurnSummary[] } {
   const turns: Turn[] = [];
   const open = () => {
     if (turns.length === 0) turns.push(newTurn("start", 1));
     return turns[turns.length - 1];
   };
   const newTurn = (key: string, index: number): Turn => ({
-    summary: { index, key, open: false, tools: 0, paths: [], ms: durations?.get(key) ?? null, checkpoint: null },
+    summary: { index, key, open: false, tools: 0, paths: [], ms: durations?.get(key) ?? null },
     items: [],
   });
   const work = (turn: Turn) => {
@@ -176,7 +162,6 @@ export function foldTranscript({ session, durations, checkpoints = [] }: FoldInp
   for (const turn of turns) for (const item of turn.items) if (item.kind === "work" && !turn.summary.open) item.running = false;
 
   const summaries = turns.map((t) => t.summary);
-  assignCheckpoints(summaries, checkpoints);
 
   const items: TranscriptItem[] = [];
   for (const turn of turns) {

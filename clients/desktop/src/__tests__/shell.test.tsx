@@ -1059,6 +1059,13 @@ describe("the shell sources", () => {
     }
   });
 
+  it("hold no checkpoint: the product asks for them and draws their Restore", () => {
+    const turns = readFileSync(join(dir, "..", "lib", "turns.ts"), "utf8");
+    for (const [file, source] of [...sources, ["lib/turns.ts", turns] as const]) {
+      expect(source, file).not.toMatch(/checkpoint/i);
+    }
+  });
+
   it("draw no part that only a product can give", () => {
     // `regions.ts` is the contract. Its comments give examples in the words of a product.
     for (const [file, source] of sources.filter(([f]) => f.endsWith(".tsx"))) {

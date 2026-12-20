@@ -4,8 +4,9 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { Bridge } from "../../lib/bridge";
-import { assignCheckpoints, type TurnView } from "../../lib/turns";
+import type { TurnView } from "../../lib/turns";
 import type { ShellApi } from "../../shell/regions";
+import { assignCheckpoints } from "./checkpoints";
 import { filesOfDiffText, filesOfGitDiff, turnFiles, workspaceOf, type ChangedFile } from "./workspace";
 
 export type Scope = "turn" | "uncommitted" | "branch";

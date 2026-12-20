@@ -58,8 +58,8 @@ export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
   }, [state.handoff, id, navigation]);
 
   const { items } = useMemo(
-    () => (session ? foldTranscript({ session, durations: new Map(Object.entries(state.durations)), checkpoints: state.checkpoints[id] ?? [] }) : { items: [] }),
-    [session, state.durations, state.checkpoints, id],
+    () => (session ? foldTranscript({ session, durations: new Map(Object.entries(state.durations)) }) : { items: [] }),
+    [session, state.durations],
   );
   const pending = state.pending.filter((p) => p.session === id && p.op === "prompt");
 

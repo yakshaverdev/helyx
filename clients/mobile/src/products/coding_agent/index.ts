@@ -5,28 +5,24 @@
 
 import { formatCounts, totalsOfFiles } from "../../lib/diff";
 import { parseUnifiedDiff } from "../../lib/diff";
-import { shortSha } from "../../lib/transcript";
 import type { Product } from "../../shell/contributions";
 import { ChangesSheet } from "./ChangesSheet";
 import { ContextStrip } from "./ContextStrip";
 import { DiffBlock } from "./DiffView";
-import { projectGrouping, rootOf, workspaceFacet } from "./grouping";
+import { projectGrouping, workspaceFacet } from "./grouping";
 import { loadPrefs } from "./prefs";
 import { CodeSettings } from "./Settings";
 import { startContribution } from "./StartFields";
+import { CHANGES, threadContributions } from "./thread";
 
-export const CHANGES = "changes";
+export { CHANGES };
 
 export const codingAgent: Product = {
   id: "coding_agent",
   word: "Code",
   grouping: projectGrouping,
   rowFacet: (thread, state) => workspaceFacet(thread, state.snapshot.worktrees),
-  onOpenThread: ({ store, thread }) => {
-    if (!thread) return;
-    store.listWorktrees(rootOf(thread.cwd));
-    void store.requestChanges(thread.cwd, "uncommitted");
-  },
+  ...threadContributions,
   inspector: [
     {
       id: CHANGES,
@@ -40,34 +36,6 @@ export const codingAgent: Product = {
       Sheet: ChangesSheet,
     },
   ],
-  turnFacts: (turn, { store, thread }) => {
-    const facts = [];
-    if (turn.paths.length) {
-      facts.push({
-        key: "files",
-        text: `${turn.paths.length} ${turn.paths.length === 1 ? "file" : "files"} changed`,
-        opens: turn.checkpoint ? { inspector: CHANGES, focus: `turn:${turn.checkpoint.turnId}` } : { inspector: CHANGES, focus: "turn" },
-      });
-    }
-    const checkpoint = turn.checkpoint;
-    if (checkpoint && thread) {
-      facts.push({
-        key: "restore",
-        text: `Restore ${shortSha(checkpoint.sha)}`,
-        menu: {
-          title: `Restore ${shortSha(checkpoint.sha)}`,
-          items: [
-            {
-              title: "Files",
-              detail: "The work tree goes back to the end of this turn. The conversation stays.",
-              onPress: () => void store.restore(thread.id, checkpoint.turnId),
-            },
-          ],
-        },
-      });
-    }
-    return facts;
-  },
   ContextStrip,
   start: startContribution,
   blockViews: { diff: DiffBlock },

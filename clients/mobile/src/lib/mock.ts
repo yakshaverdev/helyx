@@ -748,7 +748,7 @@ export class MockServer implements Bridge {
   }
 
   checkpointsList(id: string): Promise<number> {
-    return this.op(() => ({ type: "checkpointsList", checkpoints: [...(this.sessions.get(id)?.checkpoints ?? [])].reverse() }));
+    return this.op((send) => ({ type: "checkpointsList", send, checkpoints: [...(this.sessions.get(id)?.checkpoints ?? [])].reverse() }));
   }
 
   checkpointsDiff(): Promise<number> {

@@ -23,7 +23,7 @@ import { secureStorage } from "./lib/secureStorage";
 import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { bootCodingAgent, PRODUCTS } from "./products/coding_agent";
 import { BrandMark } from "./shell/BrandMark";
-import { ProductsProvider } from "./shell/contributions";
+import { followTurnEnds, type Product, ProductsProvider, useProducts } from "./shell/contributions";
 import type { RootStack } from "./shell/navigation";
 import { PairingScreen } from "./shell/PairingScreen";
 import { ThreadScreen } from "./shell/ThreadScreen";
@@ -33,6 +33,7 @@ import { ThemeProvider, useTheme } from "./theme/ThemeProvider";
 
 const Stack = createNativeStackNavigator<RootStack>();
 const navigation = createNavigationContainerRef<RootStack>();
+const NO_PRODUCTS: Product[] = [];
 
 export default function App() {
   const [fontsLoaded] = useFonts({ HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold });
@@ -70,7 +71,7 @@ export default function App() {
       <SafeAreaProvider>
         <StoreProvider value={store}>
           <OtaProvider value={otaState}>
-            <ProductsProvider value={boot && !boot.safeMode ? PRODUCTS : []}>
+            <ProductsProvider value={boot && !boot.safeMode ? PRODUCTS : NO_PRODUCTS}>
               <Themed ready={fontsLoaded && boot !== null} />
             </ProductsProvider>
           </OtaProvider>
@@ -96,6 +97,9 @@ function Root({ ready }: { ready: boolean }) {
   const ota = useOtaBoot();
   const connected = ready && state.phase === "ready" && state.snapshot.line === "connected";
   const reported = useRef(false);
+  const products = useProducts();
+
+  useEffect(() => followTurnEnds(store, products), [store, products]);
 
   useEffect(() => {
     if (!connected || !ota?.boot.safeMode || reported.current) return;

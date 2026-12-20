@@ -338,7 +338,7 @@ enum Encode {
   /// associated value without its label.
   private static let singleField: [String: String] = [
     "gitCommit": "sha", "gitPush": "output", "aside": "text", "sessionsSearch": "hits", "transcript": "text",
-    "checkpointsList": "checkpoints", "checkpointsRestore": "turnId", "failed": "reason", "error": "text",
+    "checkpointsRestore": "turnId", "failed": "reason", "error": "text",
     "message": "message", "orphan": "message", "text": "text", "thinking": "text", "unknown": "kind",
     "snooze": "until", "markRead": "seq", "approval": "allow", "form": "items", "secret": "value",
   ]

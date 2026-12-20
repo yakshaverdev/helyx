@@ -17,10 +17,10 @@ import { loadPrefs, readPref, resolveTheme, savePrefs, type Prefs, type ThemePre
 import { markHealthy } from "../lib/safeMode";
 import { matchesShortcut, parseShortcut } from "../lib/shortcuts";
 import { PromptStash } from "../lib/stash";
-import { assignCheckpoints, foldTurns, type TurnCheckpoint, type TurnView } from "../lib/turns";
+import { foldTurns, type TurnView } from "../lib/turns";
 import { UNDO_WINDOW_MS, UndoStack, type Undoable } from "../lib/undo";
 import { contextUse, sessionUse, weekUse } from "../lib/usage";
-import type { Checkpoint, DesktopState, MenuId, OrganizeAction, Thread } from "../lib/types";
+import type { DesktopState, MenuId, OrganizeAction, Thread } from "../lib/types";
 import { AskCard } from "./AskCard";
 import { BrandMark } from "./BrandMark";
 import { HandoffCard, SideChatCard } from "./Cards";
@@ -51,6 +51,7 @@ import {
   type InspectorSummary,
   type Product,
   type ShellApi,
+  type TurnFoot,
 } from "./regions";
 import type { ServerChoice } from "./ServerMenu";
 import { Settings } from "./Settings";
@@ -191,8 +192,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
   const [handoff, setHandoff] = useState<{ prompt: string; source: string } | null>(null);
   const [stored, setStored] = useState(loadModelMemory);
   const [summaries, setSummaries] = useState<Record<string, InspectorSummary | null>>({});
-  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
-  const [restored, setRestored] = useState<string | null>(null);
+  const [turnFeet, setTurnFeet] = useState<Record<string, TurnFoot | null>>({});
   const [now, setNow] = useState(Date.now);
   const [, setStashTick] = useState(0);
   const narrow = useMedia("(max-width: 900px)");
@@ -210,7 +210,6 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
     if (selected) bridge.followSession(selected).catch(() => {});
     setSideChat(null);
     setHandoff(null);
-    setRestored(null);
   }, [selected, bridge]);
 
   // --- Derived state ---
@@ -235,7 +234,6 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
     () => (view ? foldTurns(view.turn?.partial ? [...view.messages, view.turn.partial] : view.messages, new Set(view.asks.map((a) => a.call_id)), !!view.turn) : []),
     [view],
   );
-  const turnCheckpoints = useMemo(() => assignCheckpoints(turns, checkpoints), [turns, checkpoints]);
   const elapsed = view?.turn ? view.turn.elapsed_ms + Math.max(0, now - receivedAt) : 0;
 
   // The clock: each second while a turn runs, else each half minute for the times of the list.
@@ -243,17 +241,6 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
     const id = setInterval(() => setNow(Date.now()), running ? 1000 : 30_000);
     return () => clearInterval(id);
   }, [running]);
-
-  // The checkpoints of the thread, again after each turn that ends.
-  const finished = turns.filter((t) => !t.open).length;
-  useEffect(() => {
-    if (!selected || !connected) return setCheckpoints([]);
-    let live = true;
-    bridge.checkpointsList(selected).then((list) => live && setCheckpoints(list), () => live && setCheckpoints([]));
-    return () => {
-      live = false;
-    };
-  }, [bridge, selected, connected, finished]);
 
   // --- Toasts ---
 
@@ -506,14 +493,6 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
 
   const abort = () => selected && bridge.abortTurn(selected).catch(fail);
 
-  const restore = (turn: TurnView, found: TurnCheckpoint) => {
-    if (!selected) return;
-    bridge.checkpointsRestore(selected, found.checkpoint.turn_id).then(() => {
-      setRestored(found.checkpoint.turn_id);
-      toast(`Restored the files to the end of turn ${turn.index}`);
-    }, fail);
-  };
-
   const startHandoff = () => {
     if (!handoff || !model) return;
     const prompt = handoff.prompt;
@@ -546,6 +525,8 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
 
   const summaryKey = (id: string) => `${selected}:${id}`;
   const onSummary = (id: string, summary: InspectorSummary | null) => setSummaries((all) => ({ ...all, [summaryKey(id)]: summary }));
+  const onTurnFoot = (id: string, foot: TurnFoot | null) => setTurnFeet((all) => ({ ...all, [summaryKey(id)]: foot }));
+  const feet = thread && connected ? registry.inspector.flatMap((c) => (turnFeet[summaryKey(c.id)] ? [{ id: c.id, foot: turnFeet[summaryKey(c.id)]! }] : [])) : [];
   const rows: InspectorRow[] = thread
     ? registry.inspector.flatMap((c) => (summaries[summaryKey(c.id)] ? [{ contribution: c, summary: summaries[summaryKey(c.id)]! }] : [])).slice(0, INSPECTOR_ROWS)
     : [];
@@ -744,11 +725,9 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
         turns={turns}
         elapsed={elapsed}
         durations={view.durations}
-        checkpoints={turnCheckpoints}
-        restored={restored}
-        onRestore={restore}
         factsOf={(turn) => turnFacts(registry, turn, api)}
         onFact={openInspector}
+        footOf={(turn) => feet.map(({ id, foot }) => <Guard key={id}><TurnFootPart foot={foot} turn={turn} /></Guard>)}
         onCite={addCiteNow}
         cited={cited}
         onPath={opener ? (path) => openInspector(opener.id, path) : null}
@@ -859,7 +838,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
         {showPane && <InspectorPane contribution={paneContribution!} arg={pane!.arg} summary={summaries[summaryKey(paneContribution!.id)] ?? null} api={api} onClose={closePane} />}
         {showRail && <InspectorRail rows={rows} server={server} context={context} onOpen={(id) => openInspector(id)} onUsage={() => setSettings("usage")} />}
       </div>
-      {thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={onSummary} />}
+      {thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={onSummary} onTurnFoot={onTurnFoot} />}
       {settings && (
         <Settings
           name={products[0]?.name ?? SHELL_NAME}
@@ -897,6 +876,11 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
 }
 
 /** The active server, as a key: `local`, or `paired:` and its name. */
+/** The control of a product at the end of a turn. A control that fails draws nothing, and the shell goes on. */
+function TurnFootPart({ foot, turn }: { foot: TurnFoot; turn: TurnView }) {
+  return <>{foot(turn)}</>;
+}
+
 function serverKey(state: DesktopState): string {
   return state.active_server.kind === "local" ? "local" : `paired:${state.active_server.name}`;
 }

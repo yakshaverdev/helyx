@@ -341,6 +341,7 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
             source_session: "s1".into(),
         },
         WireReply::CheckpointsList {
+            send: 11,
             checkpoints: vec![Checkpoint {
                 turn_id: "t1".into(),
                 ref_name: "refs/helyx/checkpoints/s1/t1".into(),

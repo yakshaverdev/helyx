@@ -54,6 +54,8 @@ export interface Product {
   rowFacet?: (thread: Thread, state: AppState) => string | null;
   /** Called when a thread opens, to ask for what the product shows. */
   onOpenThread?: (ctx: ShellContext) => void;
+  /** Called when a turn of the followed thread ends, to ask again for what the turn changed. */
+  onTurnEnd?: (ctx: ShellContext) => void;
   inspector?: InspectorContribution[];
   turnFacts?: (turn: TurnSummary, ctx: ShellContext) => TurnFact[];
   /** The quiet row under the composer. */
@@ -71,6 +73,17 @@ export const ProductsProvider = ProductsContext.Provider;
 
 export function useProducts(): Product[] {
   return useContext(ProductsContext);
+}
+
+/**
+ * Tells each product when a turn of the followed thread ends. Gives the
+ * function that stops it. With no product, nothing is asked.
+ */
+export function followTurnEnds(store: Store, products: Product[]): () => void {
+  return store.onTurnEnd((session) => {
+    const ctx: ShellContext = { store, state: store.getState(), thread: store.threads().find((t) => t.id === session) ?? null };
+    products.forEach((p) => p.onTurnEnd?.(ctx));
+  });
 }
 
 /** The first grouping of the registry, or null for the bare shell. */
