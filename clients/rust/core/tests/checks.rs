@@ -1,7 +1,7 @@
 //! The checks of the schema at their bounds, which the fixtures do not hold.
 
 use helyx_client_core::event::parse_event;
-use helyx_client_core::frame::{self, ServerFrame};
+use helyx_client_core::frame::{self, Sent, ServerFrame};
 use helyx_client_core::handshake::{Credential, Handshake, Step};
 use helyx_client_core::message::{Block, Message};
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ fn a_nonce_has_exactly_32_bytes() {
 
 fn steer_res(id: &str) -> Result<ServerFrame, helyx_client_core::Broken> {
     let frame = json!({"type": "res", "id": id, "ok": true, "result": {}});
-    frame::parse(&j(&frame), |_| Some("steer"))
+    frame::parse(&j(&frame), |_| Some(Sent::Known("steer")))
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn a_subscribe_result_has_exactly_one_of_snapshot_and_replay() {
     ] {
         let frame = json!({"type": "res", "id": "1", "ok": true, "result": result});
         assert!(
-            frame::parse(&j(&frame), |_| Some("subscribe")).is_err(),
+            frame::parse(&j(&frame), |_| Some(Sent::Known("subscribe"))).is_err(),
             "{result}"
         );
     }

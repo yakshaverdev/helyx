@@ -7,7 +7,8 @@
 
 use helyx_client_core::json::{Json, decode};
 use helyx_client_ffi::{
-    AskAnswer, Connection, NetError, NetListener, RequestState, SendOutcome, Snapshot, Status,
+    AskAnswer, Connection, NetError, NetListener, Outcome, RequestState, SendOutcome, Snapshot,
+    Status, WireReply,
 };
 use helyx_client_net::stub;
 use std::net::TcpStream;
@@ -254,6 +255,85 @@ fn the_snapshot_carries_the_records_feed() {
     assert_eq!(snapshot.records[1].session, "s2");
     assert_eq!(snapshot.records[1].status, Status::Idle);
     assert_eq!(snapshot.records[1].parent, None);
+    drop(connection);
+    stub.join().unwrap();
+}
+
+#[test]
+fn a_custom_op_goes_as_it_is_and_gives_its_result_by_its_send() {
+    let (changes, snapshots) = channel();
+    let listener = Arc::new(Collect {
+        changes: Mutex::new(changes),
+    });
+    let (server, stub) = stub::one(|mut ws| {
+        stub::welcome(&mut ws, "tok-q4");
+        let records = request(&mut ws);
+        error(&mut ws, &id_of(&records), "unknown_op");
+        let saved = request(&mut ws);
+        ok(&mut ws, &id_of(&saved), r#"{"items":[],"next":null}"#);
+        let asked = request(&mut ws);
+        ws.send(Message::text(live(&id_of(&asked)))).unwrap();
+        // The op of a product extension, with its params as the host gave
+        // them, answered with an object that no schema of the client names.
+        let add = request(&mut ws);
+        assert_eq!(add.get("op").and_then(Json::as_str), Some("todo.add"));
+        assert_eq!(
+            add.get("params"),
+            Some(&decode(r#"{"title":"milk","tags":["a"]}"#).unwrap())
+        );
+        ok(&mut ws, &id_of(&add), r#"{"id":4,"done":false}"#);
+        // The next one gets an error code of the extension.
+        let add = request(&mut ws);
+        error(&mut ws, &id_of(&add), "todo_list_full");
+        while ws.read().is_ok() {}
+    });
+    let (address, port, token) = server.local_parts().unwrap();
+    let connection = Connection::new(
+        address.to_string(),
+        port,
+        token.to_owned(),
+        listener.clone(),
+    )
+    .unwrap();
+    until(&snapshots, |snapshot| !snapshot.live.is_empty());
+    // A name or params that are not valid are refused before they go.
+    let invoke = |op: &str, params: &str| connection.invoke_op(op.into(), params.into());
+    let refused = invoke("todo add", "{}").unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'"
+    );
+    let refused = invoke("subscribe", r#"{"session":"s1"}"#).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "a subscription does not go as a custom op"
+    );
+    let refused = invoke("todo.add", "[1]").unwrap_err();
+    assert_eq!(refused.to_string(), "the params are not a JSON object");
+    let refused = invoke("todo.add", "{").unwrap_err();
+    assert_eq!(refused.to_string(), "the params are not JSON");
+    // The result comes once, with the number of its send.
+    let send = invoke("todo.add", r#"{"title":"milk","tags":["a"]}"#).unwrap();
+    let answered = until(&snapshots, |snapshot| !snapshot.replies.is_empty());
+    assert_eq!(
+        answered.replies,
+        [WireReply::Custom {
+            send,
+            op: "todo.add".into(),
+            // The decode of a frame keeps no key order: the keys are sorted.
+            json: r#"{"done":false,"id":4}"#.into(),
+        }]
+    );
+    // The error of the extension is the outcome of its send, with its code.
+    let send = invoke("todo.add", "{}").unwrap();
+    let failed = Outcome {
+        send,
+        outcome: SendOutcome::Failed {
+            reason: "todo_list_full: x".into(),
+        },
+    };
+    let refused = until(&snapshots, |snapshot| snapshot.outcomes.contains(&failed));
+    assert!(refused.replies.is_empty());
     drop(connection);
     stub.join().unwrap();
 }

@@ -107,7 +107,9 @@ export type WireReply =
   | { type: "transcript"; text: string }
   | { type: "checkpointsList"; send: number; checkpoints: Checkpoint[] }
   | { type: "checkpointsDiff"; send: number; diff: string; truncated: boolean }
-  | { type: "checkpointsRestore"; turnId: string };
+  | { type: "checkpointsRestore"; turnId: string }
+  /** The result of `Bridge.invokeOp`: `json` is the JSON text of the result object. */
+  | { type: "custom"; send: number; op: string; json: string };
 
 export interface GitFile {
   path: string;

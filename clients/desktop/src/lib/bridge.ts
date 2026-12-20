@@ -8,6 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { invokeError } from "./invoke";
 import { createMockBridge } from "./mock";
 import type {
   Ask,
@@ -75,6 +76,15 @@ export interface Bridge {
   pairList(): Promise<PairedPeer[]>;
   /** Ends the pairing of a peer and closes its connection. */
   pairRevoke(kind: PairedPeer["kind"], name: string): Promise<void>;
+  /**
+   * Sends the op `op` with `params` as they are and gives its result object:
+   * an op that the bridge has no method for, such as the op of a product
+   * extension. Rejects with an `InvokeError`, which has the error code of the
+   * server or of the extension.
+   */
+  invoke<T = Record<string, unknown>>(op: string, params?: Record<string, unknown>): Promise<T>;
+  /** As `invoke`, with no wait: gives the number of the send. */
+  invokeOp(op: string, params?: Record<string, unknown>): Promise<number>;
   /** Pairs with the server of a `helyx-pair:1:` link or a `helyx://pair?link=` URL, and connects to it. */
   connectPair(link: string): Promise<PairedServer>;
   /** Connects to the local server or to a paired one, and keeps the choice. */
@@ -205,7 +215,8 @@ type RawReply =
       kind: "pair_list";
       peers: { kind: PairedPeer["kind"]; name: string; createdAt: number; connected: boolean }[];
     }
-  | { seq: number; kind: "pair_revoked" };
+  | { seq: number; kind: "pair_revoked" }
+  | { seq: number; kind: "custom"; op: string; result: Record<string, unknown> };
 
 const MENU_MAP: Record<string, MenuId> = {
   "app.settings": "settings",
@@ -784,6 +795,21 @@ export function createTauriBridge(): Bridge {
       const send = await invoke<number>("pair_revoke", { kind, name });
       await waitReply(send, "pair_revoked");
     },
+    invoke: async <T,>(op: string, params: Record<string, unknown> = {}) => {
+      let send: number;
+      try {
+        send = await invoke<number>("invoke_op", { op, params });
+      } catch (refused) {
+        // The bridge refused the name or the params: nothing went.
+        throw invokeError(String(refused));
+      }
+      try {
+        return (await waitReply(send, "custom")).result as T;
+      } catch (failed) {
+        throw invokeError(failed instanceof Error ? failed.message : String(failed));
+      }
+    },
+    invokeOp: (op, params = {}) => invoke<number>("invoke_op", { op, params }),
     connectPair: (link) => invoke<PairedServer>("connect_pair", { link }),
     selectServer: (target) =>
       invoke("select_server", { kind: target.kind, name: target.kind === "paired" ? target.name : null }),

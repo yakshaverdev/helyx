@@ -296,6 +296,19 @@ fn pair_revoke(desktop: State<'_, Desktop>, kind: String, name: String) -> Resul
     desktop.perform(ops::pair_revoke(&kind, &name)?)
 }
 
+/// Sends the op `op` with the object `params` as it is: an op that the
+/// bridge has no command for, such as the op of a product extension. Gives
+/// the number of the send. Its result comes once as the `custom` reply of
+/// that send, and its error as the outcome of the send.
+#[tauri::command]
+fn invoke_op(
+    desktop: State<'_, Desktop>,
+    op: String,
+    params: serde_json::Value,
+) -> Result<SendId, String> {
+    desktop.perform(ops::custom(&op, &params)?)
+}
+
 /// Pairs with the server of a `helyx-pair:1:` link, or of a
 /// `helyx://pair?link=` URL, and connects to it. The state of the pairing is
 /// saved at its welcome; a link that the server refuses shows in the line of
@@ -477,6 +490,7 @@ fn main() {
             pair_create,
             pair_list,
             pair_revoke,
+            invoke_op,
             connect_pair,
             select_server,
             remove_paired_server,

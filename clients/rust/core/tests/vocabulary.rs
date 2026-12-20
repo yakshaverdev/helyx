@@ -57,7 +57,8 @@ fn fixture_blocks() -> Vec<(String, Json)> {
             let op = (case.get("op").and_then(Json::as_str))
                 .map(|name| *OPS.iter().find(|op| **op == name).unwrap());
             let sent = json::decode(&at(case, "frame").encode()).unwrap();
-            let parsed = frame::parse(&sent, |id| op.filter(|_| id == "1")).unwrap();
+            let parsed =
+                frame::parse(&sent, |id| op.filter(|_| id == "1").map(frame::Sent::Known)).unwrap();
             let name = at(case, "name").as_str().unwrap().to_owned();
             found.extend(blocks_of(parsed).into_iter().map(|b| (name.clone(), b)));
         }

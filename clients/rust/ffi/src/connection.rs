@@ -486,6 +486,17 @@ impl Connection {
         ))
     }
 
+    /// Sends the op `op` with `params_json`, the JSON text of an object, as
+    /// it is: an op that this library has no method for, such as the op of a
+    /// product extension. The reply comes once as `WireReply::Custom` with
+    /// the number of this send and the result object as JSON text; an error
+    /// comes as the outcome of the send, `<code>: <text>` with the code of
+    /// the extension. An op name or params that are not valid throw
+    /// `NetError`, and nothing goes on the wire.
+    pub fn invoke_op(&self, op: String, params_json: String) -> Result<u64, NetError> {
+        self.perform(Operation::custom_json(&op, &params_json))
+    }
+
     /// Tells the network layer that the app is active again: a socket that a
     /// suspend left dead is dropped, and the connection starts again on the
     /// path of a lost connection.

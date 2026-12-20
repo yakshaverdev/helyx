@@ -1,7 +1,8 @@
 //! The server frames of protocol 18 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
-//! request, which the caller keeps by `id`.
+//! request, which the caller keeps by `id`: by the schema of a typed op, or
+//! with no schema for a custom op (`Sent`).
 use crate::check::{
     Broken, Checked, boolean, field, id, int_key, int_or_null, list_of, object, one_of, optional,
     optional_bool, string, string_or_null, strings,
@@ -228,8 +229,29 @@ pub enum Reply {
     /// A `pair.revoke`: the peer is no longer paired.
     PairRevoked,
     MobileManifest(String),
+    /// The result of a custom op (`Operation::custom`): its op, and the
+    /// result object as the server sent it.
+    Custom {
+        op: String,
+        result: Json,
+    },
     Empty,
 }
+
+/// The op of a request in flight, which says how its `res` is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent<'a> {
+    /// A typed op: the result has the shape of the schema, and the error one
+    /// of `ERROR_CODES`.
+    Known(&'static str),
+    /// A custom op (`Operation::custom`), whatever its name: the result is
+    /// any JSON object, and the error has any code of the form of a wire
+    /// code, so an extension of a product gives its own codes.
+    Custom(&'a str),
+}
+
+/// The largest error code of a custom op, in bytes.
+pub const MAX_CODE_BYTES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerFrame {
@@ -344,23 +366,30 @@ pub const ERROR_CODES: &[&str] = &[
 
 /// Checks a frame after `welcome`. `op_of` gives the op of the request with
 /// that id; a `res` of no request in flight is a break.
-pub fn parse(
+pub fn parse<'a>(
     value: &Json,
-    op_of: impl FnOnce(&str) -> Option<&'static str>,
+    op_of: impl FnOnce(&str) -> Option<Sent<'a>>,
 ) -> Checked<ServerFrame> {
     let map = object(value, "frame")?;
     match string(map, "type", "frame type")? {
         "res" => {
             let req = id(map, "id", "res id")?;
-            let op = op_of(req).ok_or(Broken("res of no request"))?;
+            let sent = op_of(req).ok_or(Broken("res of no request"))?;
             let result = if boolean(map, "ok", "res ok")? {
-                Ok(parse_result(
-                    op,
-                    object(field(map, "result", "res result")?, "res result")?,
-                )?)
+                let result = object(field(map, "result", "res result")?, "res result")?;
+                Ok(match sent {
+                    Sent::Known(op) => parse_result(op, result)?,
+                    Sent::Custom(op) => Reply::Custom {
+                        op: op.to_owned(),
+                        result: result.clone(),
+                    },
+                })
             } else {
                 let error = object(field(map, "error", "res error")?, "res error")?;
-                let code = one_of(error, "code", ERROR_CODES, "res error code")?;
+                let code = match sent {
+                    Sent::Known(_) => one_of(error, "code", ERROR_CODES, "res error code")?,
+                    Sent::Custom(_) => custom_code(error)?,
+                };
                 Err((
                     code.to_owned(),
                     string(error, "text", "res error text")?.to_owned(),
@@ -384,6 +413,17 @@ pub fn parse(
         "records_end" => Ok(ServerFrame::RecordsEnd),
         _ => Err(Broken("frame type")),
     }
+}
+
+/// The error code of a custom op: 1 to `MAX_CODE_BYTES` bytes of lowercase
+/// letters, digits, and `_`, the form of each of `ERROR_CODES`.
+fn custom_code(error: &Json) -> Checked<&str> {
+    let code = string(error, "code", "res error code")?;
+    let name = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    if code.is_empty() || code.len() > MAX_CODE_BYTES || !code.bytes().all(name) {
+        return Err(Broken("res error code"));
+    }
+    Ok(code)
 }
 
 // Verifies the manifest shape and Ed25519 signature over its canonical payload.

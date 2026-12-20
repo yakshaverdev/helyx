@@ -5,7 +5,9 @@
 //! `worktrees.remove`, `git.diff`, `git.commit`, `git.push`,
 //! `checkpoints.list`, `checkpoints.diff`, `checkpoints.restore`,
 //! `voice.transcribe`, `session.organize`, `sessions.search`, `session.aside`,
-//! `session.handoff`, `pair.create`, `pair.list`, and `pair.revoke`. A constructor checks its input, so
+//! `session.handoff`, `pair.create`, `pair.list`, and `pair.revoke`; and a
+//! custom op of a product (`Operation::custom`), whose name and params the
+//! product gives. A constructor checks its input, so
 //! an `Operation` is one that the server takes; `params` gives the params of
 //! the schema, and `name` the op. The deadline of each op is the table of the wire,
 //! "Deadlines"; the server owns it, and the client records it with the
@@ -16,6 +18,7 @@
 //! check of the server.
 
 use crate::json::{self, Json, object};
+use crate::parts::REQUEST_BYTES;
 use crate::ui_block;
 use std::time::Duration;
 
@@ -54,6 +57,26 @@ pub const MAX_ASIDE_BYTES: usize = 65_536;
 /// The largest name of a paired peer, in bytes
 /// (`Helyx.Transport.WebSocket.Pairing.name_bytes/0`).
 pub const MAX_PEER_NAME_BYTES: usize = 64;
+/// The largest name of a custom op, in bytes.
+pub const MAX_OP_BYTES: usize = 128;
+/// The JSON values of the params of a custom op: the 65,536 values that the
+/// server decodes in one request (`request_values` of the wire), less the 8
+/// of the `req` frame around the params. Each value and each object key
+/// counts one.
+pub const MAX_PARAMS_VALUES: usize = 65_536 - 8;
+/// The deepest nesting of the params of a custom op, the object of the
+/// params included.
+pub const MAX_PARAMS_DEPTH: usize = 64;
+/// The ops that change what the connection streams. The client keeps their
+/// state (`Client::subscribe`, `Operation::records_subscribe`), so they do
+/// not go as a custom op: the frames of a subscription that the client does
+/// not know are a break of the wire contract.
+const STREAM_OPS: &[&str] = &[
+    "subscribe",
+    "unsubscribe",
+    "records.subscribe",
+    "records.unsubscribe",
+];
 
 /// An operation that the host sends, with its checks done. Its fields are
 /// private, so the only way to make one is a constructor, which checks its
@@ -221,6 +244,12 @@ enum Request {
     PairRevoke {
         kind: PeerKind,
         name: String,
+    },
+    /// An op that the core has no type for, such as the op of a product
+    /// extension: its name and its params go as they are.
+    Custom {
+        op: String,
+        params: Json,
     },
 }
 
@@ -430,6 +459,20 @@ pub enum Invalid {
     /// A peer name that is not 1 to `MAX_PEER_NAME_BYTES` bytes of a-z,
     /// 0-9, and `_`.
     PeerName,
+    /// A custom op whose name is not 1 to `MAX_OP_BYTES` bytes of letters,
+    /// digits, `.`, `_`, and `-`.
+    Op,
+    /// A custom op of a subscription (`subscribe`, `unsubscribe`,
+    /// `records.subscribe`, `records.unsubscribe`): the client keeps the
+    /// state of those.
+    OpSubscription,
+    /// Params of a custom op that are not a JSON object.
+    ParamsNotObject,
+    /// Params of a custom op that hold a text which is not a JSON number.
+    ParamsNotJson,
+    /// Params of a custom op over the request size, `MAX_PARAMS_VALUES`, or
+    /// `MAX_PARAMS_DEPTH`: the server would close the connection.
+    ParamsTooLarge,
 }
 
 impl Invalid {
@@ -459,6 +502,11 @@ impl Invalid {
             Invalid::Effort => "the effort must be 1 to 32 bytes of a-z, 0-9, '_', and '-'",
             Invalid::PeerKind => "the kind of a peer must be client",
             Invalid::PeerName => "the name must be 1 to 64 bytes of a-z, 0-9, and '_'",
+            Invalid::Op => "the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'",
+            Invalid::OpSubscription => "a subscription does not go as a custom op",
+            Invalid::ParamsNotObject => "the params are not a JSON object",
+            Invalid::ParamsNotJson => "the params are not JSON",
+            Invalid::ParamsTooLarge => "the params are over the size of a request",
         }
     }
 }
@@ -886,9 +934,45 @@ impl Operation {
         }))
     }
 
-    /// The op of the schema.
-    pub fn name(&self) -> &'static str {
+    /// An op that the core has no type for, such as the op of a product
+    /// extension (`Helyx.Transport.WebSocket.Extension`), with its `params`
+    /// as they go on the wire. The reply comes as `Reply::Custom` with the
+    /// result object as the server sent it, and an error keeps the code of
+    /// the extension. The name of a typed op is taken too: its reply is then
+    /// read as a custom one, with no check of its shape. The subscription
+    /// ops are refused, as the client keeps their state.
+    pub fn custom(op: impl Into<String>, params: Json) -> Result<Operation, Invalid> {
+        let op = op.into();
+        let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+        if op.is_empty() || op.len() > MAX_OP_BYTES || !op.bytes().all(name) {
+            return Err(Invalid::Op);
+        }
+        if STREAM_OPS.contains(&op.as_str()) {
+            return Err(Invalid::OpSubscription);
+        }
+        check_params(&op, &params)?;
+        Ok(Operation(Request::Custom { op, params }))
+    }
+
+    /// `Operation::custom` with the params as JSON text, for a host that
+    /// holds them so.
+    pub fn custom_json(op: &str, params_json: &str) -> Result<Operation, Invalid> {
+        let params = json::decode(params_json).map_err(|_| Invalid::ParamsNotJson)?;
+        Operation::custom(op, params)
+    }
+
+    /// The op of the schema, or the name of a custom op.
+    pub fn name(&self) -> &str {
         match &self.0 {
+            Request::Custom { op, .. } => op,
+            _ => self.known().expect("a typed operation has its op"),
+        }
+    }
+
+    /// The op of a typed operation; none for a custom one.
+    pub(crate) fn known(&self) -> Option<&'static str> {
+        Some(match &self.0 {
+            Request::Custom { .. } => return None,
             Request::Prompt { .. } => "prompt",
             Request::Steer { .. } => "steer",
             Request::FollowUp { .. } => "follow_up",
@@ -924,7 +1008,7 @@ impl Operation {
             Request::PairCreate { .. } => "pair.create",
             Request::PairList => "pair.list",
             Request::PairRevoke { .. } => "pair.revoke",
-        }
+        })
     }
 
     /// The session that the operation names, if it names one.
@@ -965,7 +1049,8 @@ impl Operation {
             | Request::SessionsSearch { .. }
             | Request::PairCreate { .. }
             | Request::PairList
-            | Request::PairRevoke { .. } => None,
+            | Request::PairRevoke { .. }
+            | Request::Custom { .. } => None,
         }
     }
 
@@ -1205,6 +1290,7 @@ impl Operation {
             | Request::RecordsSubscribe
             | Request::RecordsUnsubscribe
             | Request::PairList => object([]),
+            Request::Custom { params, .. } => params.clone(),
         }
     }
 }
@@ -1270,6 +1356,53 @@ fn check_texts(value: &Json) -> Result<(), Invalid> {
         }
         Json::Array(items) => items.iter().try_for_each(check_texts),
         Json::Object(pairs) => pairs.iter().try_for_each(|(_, value)| check_texts(value)),
+    }
+}
+
+/// The check of the params of a custom op `op`, at the bounds that the
+/// server decodes a request within (`docs/features/wire-protocol.md`,
+/// "Bounds"): a JSON object whose `req` frame is at most `REQUEST_BYTES`
+/// with the longest request id, of at most `MAX_PARAMS_VALUES` values, nested
+/// at most `MAX_PARAMS_DEPTH` deep, whose numbers are JSON. The values come
+/// first, so the size is counted of a value within its bounds. The encode
+/// writes each number again in at most 25 characters, so none passes the
+/// `integer_chars` of the wire.
+fn check_params(op: &str, params: &Json) -> Result<(), Invalid> {
+    if !matches!(params, Json::Object(_)) {
+        return Err(Invalid::ParamsNotObject);
+    }
+    let mut values = 0;
+    check_param(params, 1, &mut values)?;
+    let around = object([
+        ("type", "req".into()),
+        ("id", u64::MAX.to_string().as_str().into()),
+        ("op", op.into()),
+        ("params", Json::Null),
+    ]);
+    let around = around.encode().len() - "null".len();
+    let bytes = ui_block::size(params).map_err(|_| Invalid::ParamsNotJson)?;
+    if around + bytes > REQUEST_BYTES {
+        return Err(Invalid::ParamsTooLarge);
+    }
+    Ok(())
+}
+
+fn check_param(value: &Json, depth: usize, values: &mut usize) -> Result<(), Invalid> {
+    *values += 1;
+    if *values > MAX_PARAMS_VALUES || depth > MAX_PARAMS_DEPTH {
+        return Err(Invalid::ParamsTooLarge);
+    }
+    match value {
+        // The size check encodes each number, and refuses one that is not JSON.
+        Json::Null | Json::Bool(_) | Json::String(_) | Json::Number(_) => Ok(()),
+        Json::Array(items) => items
+            .iter()
+            .try_for_each(|item| check_param(item, depth + 1, values)),
+        Json::Object(pairs) => pairs.iter().try_for_each(|(_, item)| {
+            // The key counts one value, as the server counts it.
+            *values += 1;
+            check_param(item, depth + 1, values)
+        }),
     }
 }
 

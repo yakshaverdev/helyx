@@ -62,6 +62,7 @@ export interface HelyxFfiNative {
   mobileManifest(platform: string): Promise<number>;
   mobileHealth(version: string, status: string): Promise<number>;
   voiceTranscribe(audioBase64: string, options: Transcribe): Promise<number>;
+  invokeOp(op: string, paramsJson: string): Promise<number>;
   becameActive(): Promise<void>;
   hasOtaCodeSigning(): boolean;
   addListener<E extends keyof Events>(event: E, listener: Events[E]): EventSubscription;
@@ -126,6 +127,7 @@ export function nativeBridge(): Bridge | null {
     mobileManifest: (...a) => m.mobileManifest(...a),
     mobileHealth: (...a) => m.mobileHealth(...a),
     voiceTranscribe: (...a) => m.voiceTranscribe(...a),
+    invokeOp: (...a) => m.invokeOp(...a),
     becameActive: () => m.becameActive(),
     addSnapshotListener: (listener) => {
       const sub = m.addListener("onSnapshot", listener);

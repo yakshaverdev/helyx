@@ -288,7 +288,7 @@ impl From<&Worktree> for WorktreeView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestView {
-    pub op: &'static str,
+    pub op: String,
     pub label: String,
     /// `pending`, `ok`, `error`, or `unknown`.
     pub state: &'static str,
@@ -300,7 +300,7 @@ pub struct RequestView {
 impl From<&RequestLine> for RequestView {
     fn from(line: &RequestLine) -> RequestView {
         RequestView {
-            op: line.op,
+            op: line.op.clone(),
             label: line.label.clone(),
             state: match line.state {
                 RequestState::Pending => "pending",
@@ -398,6 +398,12 @@ pub enum ReplyView {
         peers: Vec<PeerView>,
     },
     PairRevoked,
+    /// The result of a custom op (`invoke_op`): its op, and the result
+    /// object of the server as it came.
+    Custom {
+        op: String,
+        result: serde_json::Value,
+    },
 }
 
 impl ReplyView {
@@ -439,6 +445,10 @@ impl ReplyView {
                 peers: peers.iter().map(PeerView::from).collect(),
             },
             Reply::PairRevoked => ReplyView::PairRevoked,
+            Reply::Custom { op, result } => ReplyView::Custom {
+                op,
+                result: serde_json::to_value(&result).expect("a decoded Json is JSON"),
+            },
             _ => return None,
         })
     }
@@ -1806,6 +1816,28 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({"seq": 1, "kind": "handoff", "prompt": "p", "sourceSession": "s"})
+        );
+    }
+
+    #[test]
+    fn a_custom_reply_carries_its_send_and_its_result_as_it_came() {
+        let result = helyx_client_core::json::decode(r#"{"item_id":4,"tags":["a"]}"#).unwrap();
+        let view = ReplyView::of(Reply::Custom {
+            op: "todo.add".into(),
+            result,
+        })
+        .unwrap();
+        let json = serde_json::to_value(ReplyEntry {
+            send: Some(7),
+            seq: 1,
+            reply: view,
+        })
+        .unwrap();
+        // The keys of the result are those of the extension: none is renamed.
+        assert_eq!(
+            json,
+            serde_json::json!({"send": 7, "seq": 1, "kind": "custom", "op": "todo.add",
+                "result": {"item_id": 4, "tags": ["a"]}})
         );
     }
 

@@ -146,7 +146,8 @@ impl RequestState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestLine {
     pub id: String,
-    pub op: &'static str,
+    /// The op as it went on the wire: the name of a custom one too.
+    pub op: String,
     /// The op and a short text, for a person.
     pub label: String,
     pub state: RequestState,
@@ -195,10 +196,11 @@ pub struct Shared {
     /// numbered send.
     pub git: Vec<(Option<SendId>, Reply)>,
     /// The `ok` replies of helper ops (`session.aside`, `session.handoff`,
-    /// `sessions.search`, `voice.transcribe`, the checkpoint ops, and the
-    /// pair ops), oldest first, at most
+    /// `sessions.search`, `voice.transcribe`, the checkpoint ops, the pair
+    /// ops, and the custom ops), oldest first, at most
     /// `MAX_REPLIES`: the host drains them to show side chats, handoff drafts,
-    /// search hits, or transcripts.
+    /// search hits, or transcripts, or to give a product the result of its
+    /// op by the number of its send.
     pub replies: Vec<(Option<SendId>, Reply)>,
     /// The provider plugins of the server and their models, from the
     /// `providers.list` that each welcome asks.
@@ -248,10 +250,10 @@ impl Shared {
 
     /// Records a request that the client took: its line, and its send as
     /// pending.
-    fn sent(&mut self, id: String, op: &'static str, label: String, send: Option<SendId>) {
+    fn sent(&mut self, id: String, op: &str, label: String, send: Option<SendId>) {
         self.requests.push(RequestLine {
             id,
-            op,
+            op: op.to_owned(),
             label,
             state: RequestState::Pending,
             send,
@@ -264,10 +266,10 @@ impl Shared {
 
     /// Records a request that the client refused before it went: its line is
     /// an `Error` with `not sent`, and its send failed with that reason.
-    fn refused(&mut self, op: &'static str, label: String, send: Option<SendId>, reason: String) {
+    fn refused(&mut self, op: &str, label: String, send: Option<SendId>, reason: String) {
         self.requests.push(RequestLine {
             id: String::new(),
-            op,
+            op: op.to_owned(),
             label,
             state: RequestState::Error {
                 code: NOT_SENT.into(),
@@ -319,13 +321,13 @@ impl Shared {
                 .find(|line| line.id == *id && line.state == RequestState::Pending)
                 .map(|line| {
                     line.state = RequestState::Unknown;
-                    (line.op, line.send)
+                    (line.op == "sessions.saved", line.send)
                 });
-            if let Some((op, send)) = found {
+            if let Some((saved, send)) = found {
                 if let Some(send) = send {
                     self.outcome(send, SendOutcome::Failed("the reply was lost".into()));
                 }
-                if op == "sessions.saved" {
+                if saved {
                     self.saved_page = None;
                 }
             }
@@ -875,7 +877,8 @@ fn connection(
                             | Reply::CheckpointsRestore { .. }
                             | Reply::PairCreated { .. }
                             | Reply::PairList { .. }
-                            | Reply::PairRevoked),
+                            | Reply::PairRevoked
+                            | Reply::Custom { .. }),
                         ) => {
                             if guard.replies.len() == MAX_REPLIES {
                                 guard.replies.remove(0);
@@ -1092,16 +1095,16 @@ fn records_subscribe(shared: &mut Shared) -> Option<(String, Vec<String>)> {
 /// Sends an operation of the host and records its line, and the outcome of
 /// the send of the composer that it is.
 fn perform(shared: &mut Shared, send: Option<SendId>, operation: Operation) -> Vec<String> {
-    let op = operation.name();
+    let op = operation.name().to_owned();
     let label = label(&operation);
     let sent = shared.client.perform(operation);
-    record(shared, op, label, send, sent)
+    record(shared, &op, label, send, sent)
 }
 
 /// The line of a request that the client sent or refused: its frames.
 fn record(
     shared: &mut Shared,
-    op: &'static str,
+    op: &str,
     label: String,
     send: Option<SendId>,
     sent: Result<(String, Vec<String>), Refusal>,
@@ -1138,7 +1141,7 @@ fn saved(shared: &mut Shared, after: Option<String>) -> Vec<String> {
         limit: Some(MAX_LIMIT),
     })
     .expect("no folder and a limit within its bound");
-    let op = operation.name();
+    let op = "sessions.saved";
     let label = op.to_owned();
     match shared.client.perform(operation) {
         Ok((id, frames)) => {

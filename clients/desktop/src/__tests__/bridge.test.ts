@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createClientMemory, createTauriBridge, mapMenuId, mapSnapshot, observeTurn, type RawAppSnapshot } from "../lib/bridge";
+import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
 
 const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
@@ -246,6 +247,34 @@ describe("the Tauri bridge", () => {
     void bridge.startSession({ prompt: "Go", model: "kestrel/large-4" });
     await vi.waitFor(() => expect(last()?.command).toBe("start_session"));
     expect(last().args).toEqual({ cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", worktree: false, base: null, permissionMode: "auto_accept_edits", interactionMode: null, prompt: "Go" });
+  });
+
+  it("invokes a custom op and gives its result by send id", async () => {
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    raw.replies.push(
+      { send: 2, seq: 1, kind: "custom", op: "todo.list", result: { items: [] } },
+      { send: 1, seq: 2, kind: "custom", op: "todo.add", result: { item_id: 4 } },
+    );
+    const added = await bridge.invoke<{ item_id: number }>("todo.add", { title: "milk" });
+    expect(calls[0]).toEqual({ command: "invoke_op", args: { op: "todo.add", params: { title: "milk" } } });
+    expect(added.item_id).toBe(4);
+    await expect(bridge.invoke("todo.list")).resolves.toEqual({ items: [] });
+    expect(last()).toEqual({ command: "invoke_op", args: { op: "todo.list", params: {} } });
+    await expect(bridge.invokeOp("todo.clear")).resolves.toBe(3);
+  });
+
+  it("rejects a custom op with the error code of its extension", async () => {
+    const bridge = createTauriBridge();
+    raw.outcomes.push({ send: 1, state: "failed", reason: "todo_list_full: 100 items: no more" });
+    await bridge.getSnapshot();
+    const full = await bridge.invoke("todo.add", { title: "milk" }).catch((error: unknown) => error);
+    expect(full).toBeInstanceOf(InvokeError);
+    expect(full).toMatchObject({ code: "todo_list_full", message: "100 items: no more" });
+    // A send with no answer of the server has no code.
+    raw.outcomes.push({ send: 2, state: "failed", reason: "the reply was lost" });
+    const lost = await bridge.invoke("todo.add").catch((error: unknown) => error);
+    expect(lost).toMatchObject({ code: null, message: "the reply was lost" });
   });
 
   it("matches out of order diff replies by send id", async () => {

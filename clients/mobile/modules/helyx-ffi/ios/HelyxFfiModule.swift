@@ -141,6 +141,12 @@ public final class HelyxFfiModule: Module {
     AsyncFunction("mobileHealth") { (version: String, status: String) -> Double in
       Double(try self.current().mobileHealth(version: version, status: status))
     }
+    // An op with no method of its own, such as the op of a product extension:
+    // its params are the JSON text of an object, and its result comes as the
+    // `custom` reply of its send.
+    AsyncFunction("invokeOp") { (op: String, paramsJson: String) -> Double in
+      Double(try self.current().invokeOp(op: op, paramsJson: paramsJson))
+    }
     AsyncFunction("voiceTranscribe") { (audioBase64: String, options: [String: Any]) -> Double in
       Double(try self.current().voiceTranscribe(audioBase64: audioBase64, options: Decode.transcribe(options)))
     }
