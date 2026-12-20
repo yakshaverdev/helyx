@@ -202,6 +202,18 @@ defmodule Helyx.Tool.WebFetchTest do
     assert run(%{"url" => "http://"}) == {:error, "url has no host"}
   end
 
+  test "a url with a port outside 1..65_535 is an error result" do
+    stub(200, "text/plain", "ok")
+
+    for bad <- [
+          "https://docs.example:99999/",
+          "http://docs.example:0/",
+          "http://docs.example:65536/"
+        ] do
+      assert run(%{"url" => bad}) == {:error, "url has an invalid port"}, bad
+    end
+  end
+
   test "a loopback, private, link-local, unique-local, or unspecified address is refused" do
     cases = [
       {[{127, 0, 0, 1}], []},
@@ -330,6 +342,24 @@ defmodule Helyx.Tool.WebFetchTest do
       )
 
       assert run(%{"url" => url()}) == {:error, error}, location
+    end
+  end
+
+  test "a redirect to a port outside 1..65_535 is refused" do
+    for location <- [
+          "https://docs.example:99999/next",
+          "http://docs.example:0/next"
+        ] do
+      plug = fn conn ->
+        conn |> Plug.Conn.put_resp_header("location", location) |> Plug.Conn.send_resp(302, "")
+      end
+
+      Application.put_env(:helyx_plugins, :web_fetch_req_options,
+        plug: plug,
+        resolver: public_resolver()
+      )
+
+      assert run(%{"url" => url()}) == {:error, "url has an invalid port"}, location
     end
   end
 
@@ -712,6 +742,52 @@ defmodule Helyx.Tool.WebFetchTest do
     end
   end
 
+  test "mint transport preserves configured headers without overriding host" do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false, reuseaddr: true])
+
+    {:ok, port} = :inet.port(listen)
+    parent = self()
+
+    server =
+      start_supervised!({Task, fn -> serve_tcp(listen, parent, 2) end}, restart: :temporary)
+
+    on_exit(fn ->
+      :gen_tcp.close(listen)
+      _ = server
+    end)
+
+    deadline = System.monotonic_time(:millisecond) + 5_000
+    target = URI.new!("http://headers.example:#{port}/check")
+
+    list_opts = [
+      headers: [{"X-Test", "from-list"}, {"Host", "spoof.example"}, {"Accept", "text/plain"}]
+    ]
+
+    assert {:ok, %{status: 200}, {"ok-body", false}} =
+             WebFetch.mint_request(target, [{127, 0, 0, 1}], list_opts, deadline)
+
+    assert_receive {:tcp_request, list_raw}
+    assert list_raw =~ "host: headers.example:#{port}\r\n"
+    refute list_raw =~ "spoof.example"
+    assert list_raw =~ "x-test: from-list\r\n"
+    assert list_raw =~ "accept: text/plain\r\n"
+    refute list_raw =~ "text/markdown"
+
+    map_opts = [
+      headers: %{"X-Map" => "from-map", "host" => "evil.example", user_agent: "helyx-test"}
+    ]
+
+    assert {:ok, %{status: 200}, {"ok-body", false}} =
+             WebFetch.mint_request(target, [{127, 0, 0, 1}], map_opts, deadline)
+
+    assert_receive {:tcp_request, map_raw}
+    assert map_raw =~ "host: headers.example:#{port}\r\n"
+    refute map_raw =~ "evil.example"
+    assert map_raw =~ "x-map: from-map\r\n"
+    assert map_raw =~ "user-agent: helyx-test\r\n"
+  end
+
   @tag :tmp_dir
   test "mint https verifies TLS hostname, sends SNI + Host, and leaks zero Finch pools or atoms",
        %{tmp_dir: dir} do
@@ -763,6 +839,7 @@ defmodule Helyx.Tool.WebFetchTest do
 
     assert_receive {:tls_request, ~c"host-0.multi.example", _}
 
+    assert Process.whereis(Req.FinchSupervisor) != nil
     finch_before = finch_children()
     atoms_before = :erlang.system_info(:atom_count)
 
@@ -782,8 +859,8 @@ defmodule Helyx.Tool.WebFetchTest do
   end
 
   defp finch_children do
-    if Process.whereis(Req.Finch.Supervisor),
-      do: Supervisor.which_children(Req.Finch.Supervisor),
+    if Process.whereis(Req.FinchSupervisor),
+      do: DynamicSupervisor.which_children(Req.FinchSupervisor),
       else: []
   end
 

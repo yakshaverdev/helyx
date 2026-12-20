@@ -46,8 +46,13 @@ defmodule Helyx.Tool.WebFetch do
   result.
 
   The application env key `:web_fetch_req_options` of `helyx_plugins` holds
-  a keyword list for `Req`; its `:resolver` key is a function of the host
-  and `:inet` or `:inet6` that replaces the host lookup.
+  a keyword list of transport options. Its `:resolver` key is a function of
+  the host and `:inet` or `:inet6` that replaces the host lookup. On the
+  default Mint transport, `:headers` (a list or map of extra request headers;
+  `Host` is always pinned to the URL host) and
+  `connect_options: [transport_opts: ...]` are applied; when `:adapter` or
+  `:plug` is set for testing, the remaining options are passed through to
+  `Req`.
   """
 
   @behaviour Helyx.Tool
@@ -161,8 +166,16 @@ defmodule Helyx.Tool.WebFetch do
 
   defp url(text) do
     case URI.new(text) do
+      {:ok, %URI{scheme: scheme, host: host}}
+      when scheme in ["http", "https"] and host in [nil, ""] ->
+        {:error, "url has no host"}
+
+      {:ok, %URI{scheme: scheme, port: port}}
+      when scheme in ["http", "https"] and not is_nil(port) and port not in 1..65_535 ->
+        {:error, "url has an invalid port"}
+
       {:ok, %URI{scheme: scheme} = uri} when scheme in ["http", "https"] ->
-        if uri.host in [nil, ""], do: {:error, "url has no host"}, else: {:ok, uri}
+        {:ok, uri}
 
       {:ok, _uri} ->
         {:error, "url must be an http or https URL"}
@@ -263,7 +276,7 @@ defmodule Helyx.Tool.WebFetch do
 
     with {:ok, conn} <- connect_first(addresses, scheme, url.host, port, extra, deadline) do
       try do
-        fetch_mint(conn, url, deadline)
+        fetch_mint(conn, url, options, deadline)
       after
         Mint.HTTP.close(conn)
       end
@@ -302,13 +315,8 @@ defmodule Helyx.Tool.WebFetch do
     end
   end
 
-  defp fetch_mint(conn, url, deadline) do
-    headers = [
-      {"host", host_header(url)},
-      {"accept", @accept},
-      {"accept-encoding", "identity"},
-      {"connection", "close"}
-    ]
+  defp fetch_mint(conn, url, options, deadline) do
+    headers = mint_headers(url, options)
 
     case Mint.HTTP.request(conn, "GET", request_target(url), headers, nil) do
       {:ok, conn, ref} ->
@@ -318,6 +326,47 @@ defmodule Helyx.Tool.WebFetch do
         {:error, "the request failed: " <> Helyx.Reason.text(reason)}
     end
   end
+
+  defp mint_headers(url, options) do
+    configured =
+      options
+      |> Keyword.get(:headers, [])
+      |> normalize_headers()
+      |> Enum.reject(fn {name, _value} -> name == "host" end)
+
+    configured_names = MapSet.new(configured, fn {name, _value} -> name end)
+
+    defaults =
+      Enum.reject(
+        [
+          {"accept", @accept},
+          {"accept-encoding", "identity"},
+          {"connection", "close"}
+        ],
+        fn {name, _value} -> MapSet.member?(configured_names, name) end
+      )
+
+    [{"host", host_header(url)} | defaults] ++ configured
+  end
+
+  defp normalize_headers(headers) when is_list(headers) or is_map(headers) do
+    Enum.flat_map(headers, fn
+      {name, values} when is_list(values) ->
+        normalized = normalize_header_name(name)
+        Enum.map(values, &{normalized, to_string(&1)})
+
+      {name, value} ->
+        [{normalize_header_name(name), to_string(value)}]
+    end)
+  end
+
+  defp normalize_headers(_other), do: []
+
+  defp normalize_header_name(name) when is_atom(name),
+    do: name |> Atom.to_string() |> String.replace("_", "-") |> String.downcase()
+
+  defp normalize_header_name(name),
+    do: name |> to_string() |> String.downcase()
 
   defp recv_mint(conn, ref, state, deadline) do
     with {:ok, left} <- left(deadline) do
