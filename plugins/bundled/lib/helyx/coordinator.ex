@@ -75,7 +75,7 @@ defmodule Helyx.Coordinator do
   end
 
   def prepare_start(env, folder, mode_opts, opts \\ []) do
-    with {:ok, worktree} <- create_worktree(opts[:worktree], folder) do
+    with {:ok, worktree} <- create_worktree(opts[:worktree], folder, opts) do
       cwd = if worktree, do: Worktree.cwd(worktree), else: folder
       model = opts[:model] || mode_opts[:model] || env.context.model
 
@@ -91,10 +91,10 @@ defmodule Helyx.Coordinator do
     end
   end
 
-  defp create_worktree(nil, _folder), do: {:ok, nil}
+  defp create_worktree(nil, _folder, _opts), do: {:ok, nil}
 
-  defp create_worktree(worktree, folder),
-    do: Worktree.create(folder, worktree["branch"], worktree["base"])
+  defp create_worktree(worktree, folder, opts),
+    do: Worktree.create(folder, worktree["branch"], worktree["base"], Keyword.take(opts, [:hold]))
 
   def start_session(env, start_opts) do
     case Helyx.Hub.start_session(env.hub, env.user, start_opts) do
