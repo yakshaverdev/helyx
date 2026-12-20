@@ -128,13 +128,31 @@ defmodule Helyx.Checkpoint do
          do: :ok
   end
 
-  @doc "Deletes every checkpoint ref of `session_id`."
+  @doc """
+  Deletes checkpoint refs of `session_id`.
+
+  Pass `:keep` to retain the newest `n` checkpoints and delete only older ones
+  (default `0`, deleting all refs; `nil` or `:infinity` deletes nothing).
+  """
   @spec prune(Path.t(), String.t(), keyword()) :: :ok | {:error, String.t()}
   def prune(cwd, session_id, opts \\ []) do
-    with :ok <- check_id(session_id),
-         {:ok, repo} <- repository(cwd, opts),
-         {:ok, checkpoints} <- refs(repo.top, session_id, opts) do
-      Enum.reduce_while(checkpoints, :ok, &delete_ref(repo.top, &1, &2, opts))
+    case Keyword.get(opts, :keep, 0) do
+      keep when keep in [nil, :infinity] ->
+        with :ok <- check_id(session_id),
+             {:ok, _repo} <- repository(cwd, opts),
+             do: :ok
+
+      keep when is_integer(keep) and keep >= 0 ->
+        with :ok <- check_id(session_id),
+             {:ok, repo} <- repository(cwd, opts),
+             {:ok, checkpoints} <- refs(repo.top, session_id, opts) do
+          checkpoints
+          |> Enum.drop(keep)
+          |> Enum.reduce_while(:ok, &delete_ref(repo.top, &1, &2, opts))
+        end
+
+      other ->
+        {:error, "invalid :keep option: #{inspect(other)}"}
     end
   end
 

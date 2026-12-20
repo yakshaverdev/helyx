@@ -51,4 +51,25 @@ defmodule Helyx.Hook.CheckpointTest do
     start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, Checkpoint]})
     assert Checkpoint in Helyx.Core.plugins(core, Helyx.Hook)
   end
+
+  test "prunes older checkpoints beyond :max_checkpoints after capture", %{tmp_dir: dir} do
+    {_out, 0} = System.cmd("git", ["init", "--quiet", dir], stderr_to_stdout: true)
+
+    for id <- ["t1", "t2", "t3", "t4", "t5"] do
+      File.write!(Path.join(dir, "a.txt"), "#{id}\n")
+      assert Checkpoint.before_settle(settle(dir, id), max_checkpoints: 3) == :settle
+    end
+
+    assert {:ok, kept} = Helyx.Checkpoint.list(dir, "s1", hold: false)
+    assert Enum.map(kept, & &1.turn_id) == ["t5", "t4", "t3"]
+
+    # nil or :infinity disables pruning.
+    for {id, max} <- [{"t6", nil}, {"t7", :infinity}] do
+      File.write!(Path.join(dir, "a.txt"), "#{id}\n")
+      assert Checkpoint.before_settle(settle(dir, id), max_checkpoints: max) == :settle
+    end
+
+    assert {:ok, all} = Helyx.Checkpoint.list(dir, "s1", hold: false)
+    assert Enum.map(all, & &1.turn_id) == ["t7", "t6", "t5", "t4", "t3"]
+  end
 end

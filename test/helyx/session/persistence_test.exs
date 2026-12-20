@@ -407,5 +407,81 @@ defmodule Helyx.Session.PersistenceTest do
     assert notices(events) == []
   end
 
+  @tag :tmp_dir
+  @tag capture_log: true
+  test "killing the Store mid-session recovers persistence and flushes missed messages after restart",
+       %{core: core, tmp_dir: dir} do
+    {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
+    {:ok, _, _} = Session.subscribe(session)
+
+    :ok = Session.prompt(session, "before crash")
+    assert stop_reason(collect_until(:turn_end)) == :end_turn
+
+    store_name = Helyx.Core.store(core)
+    store_pid = Process.whereis(store_name)
+    assert is_pid(store_pid)
+
+    # Suspend Core so Store stays down across a full turn, then kill Store.
+    :ok = :sys.suspend(core)
+
+    try do
+      ref = Process.monitor(store_pid)
+      Process.exit(store_pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
+      assert Process.whereis(store_name) == nil
+
+      # Turn runs while Store is down: session lives and buffers missed messages.
+      :ok = Session.prompt(session, "during outage")
+      events = collect_until(:turn_end)
+      assert stop_reason(events) == :end_turn
+      assert [%{text: "the session store could not be written" <> _}] = notices(events)
+      assert {:stopped, _, _} = :sys.get_state(Session.pid(session)).save
+    after
+      :ok = :sys.resume(core)
+    end
+
+    # Wait for Core to restart Store under its :one_for_one supervision strategy.
+    wait_until(fn ->
+      pid = Process.whereis(store_name)
+      is_pid(pid) and pid != store_pid and Process.alive?(pid)
+    end)
+
+    # Next turn recovers the handle, flushes the missed messages, and persists the new turn.
+    :ok = Session.prompt(session, "after recovery")
+    events = collect_until(:turn_end)
+    assert stop_reason(events) == :end_turn
+    assert notices(events) == []
+    assert {:saving, _} = :sys.get_state(Session.pid(session)).save
+
+    # Killing Store while Core is running also recovers seamlessly on the next turn.
+    restarted_pid = Process.whereis(store_name)
+    ref2 = Process.monitor(restarted_pid)
+    Process.exit(restarted_pid, :kill)
+    assert_receive {:DOWN, ^ref2, :process, ^restarted_pid, :killed}
+
+    wait_until(fn ->
+      pid = Process.whereis(store_name)
+      is_pid(pid) and pid != restarted_pid and Process.alive?(pid)
+    end)
+
+    :ok = Session.prompt(session, "after second restart")
+    assert stop_reason(collect_until(:turn_end)) == :end_turn
+    assert {:saving, _} = :sys.get_state(Session.pid(session)).save
+
+    assert {:ok, resumed} = Helyx.Store.load_session(store_name, session.id, File.cwd!())
+
+    user_texts =
+      for %Helyx.Message{role: :user} = m <- resumed.messages, do: Helyx.Message.text(m)
+
+    assert user_texts == [
+             "before crash",
+             "during outage",
+             "after recovery",
+             "after second restart"
+           ]
+
+    assert length(resumed.messages) == 8
+  end
+
   defp notices(events), do: for(%Event{type: :notice, data: data} <- events, do: data)
 end

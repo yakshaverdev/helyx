@@ -113,6 +113,28 @@ defmodule Helyx.CheckpointTest do
     assert {:ok, [%{turn_id: "t1"}]} = Checkpoint.list(repo, "s2", hold: false)
   end
 
+  test "prune with :keep retains the newest checkpoints and deletes older ones", %{repo: repo} do
+    for id <- ["t1", "t2", "t3", "t4"] do
+      write(repo, "a.txt", "#{id}\n")
+      assert {:ok, _} = Checkpoint.capture(repo, "s1", id, hold: false)
+    end
+
+    assert {:ok, _} = Checkpoint.capture(repo, "s2", "other", hold: false)
+
+    assert :ok = Checkpoint.prune(repo, "s1", keep: nil, hold: false)
+    assert {:ok, list} = Checkpoint.list(repo, "s1", hold: false)
+    assert length(list) == 4
+
+    assert :ok = Checkpoint.prune(repo, "s1", keep: :infinity, hold: false)
+    assert {:ok, list} = Checkpoint.list(repo, "s1", hold: false)
+    assert length(list) == 4
+
+    assert :ok = Checkpoint.prune(repo, "s1", keep: 2, hold: false)
+    assert {:ok, kept} = Checkpoint.list(repo, "s1", hold: false)
+    assert Enum.map(kept, & &1.turn_id) == ["t4", "t3"]
+    assert {:ok, [%{turn_id: "other"}]} = Checkpoint.list(repo, "s2", hold: false)
+  end
+
   test "bad ids, missing refs, and non-git folders give errors", %{repo: repo, tmp_dir: dir} do
     for id <- ["", "..", "a..b", ".x", "a/b", "x.lock", "a b", "x."] do
       assert {:error, _text} = Checkpoint.capture(repo, id, "t1", hold: false), id

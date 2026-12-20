@@ -266,7 +266,20 @@ defmodule Helyx.Store do
           :ok | {:error, term()}
   def append_entry(store, session_id, type, payload_map, opts \\ [])
       when is_binary(session_id) and is_binary(type) and is_map(payload_map) do
-    GenServer.call(store, {:append_entry, session_id, type, payload_map, opts}, :infinity)
+    payload = JSON.encode!(payload_map)
+    meta = entry_meta_update(type, payload_map)
+    GenServer.call(store, {:append_entry, session_id, type, payload, meta, opts}, :infinity)
+  end
+
+  @doc "Deletes a session, its entries, and its full-text search rows."
+  @spec delete_session(GenServer.server(), String.t()) ::
+          :ok | {:error, :invalid_id | :not_found | term()}
+  def delete_session(store, id) do
+    if Id.valid?(id) do
+      GenServer.call(store, {:delete_session, id}, :infinity)
+    else
+      {:error, :invalid_id}
+    end
   end
 
   @doc "Appends one completed message to the session."
@@ -390,7 +403,7 @@ defmodule Helyx.Store do
   @spec load_session(GenServer.server(), String.t(), String.t() | nil) ::
           {:ok, Resumed.t()} | {:error, term()}
   def load_session(store, id, cwd \\ nil) do
-    GenServer.call(store, {:load_session, store, id, cwd}, :infinity)
+    read(store, &do_load_session(&1, store, &2, id, cwd), {:load_session, store, id, cwd})
   end
 
   @doc """
@@ -408,7 +421,7 @@ defmodule Helyx.Store do
   @spec find(server_or_db(), String.t()) ::
           {:ok, session_meta()} | {:error, :not_found | :invalid_id | term()}
   def find(db, id) when is_reference(db), do: do_find(db, id)
-  def find(store, id), do: GenServer.call(store, {:find, id}, :infinity)
+  def find(store, id), do: read(store, fn db, _dir -> do_find(db, id) end, {:find, id})
 
   @doc """
   Returns one keyset-paginated page of saved top-level sessions (those with at
@@ -422,7 +435,11 @@ defmodule Helyx.Store do
         ) ::
           {:ok, [Summary.t()], String.t() | nil} | {:error, term()}
   def list_saved(store, scope, limit, cursor \\ nil) do
-    GenServer.call(store, {:list_saved, scope, limit, cursor}, :infinity)
+    read(
+      store,
+      fn db, _dir -> do_list_saved(db, scope, limit, cursor) end,
+      {:list_saved, scope, limit, cursor}
+    )
   end
 
   @doc "Lists session metadata rows (including children by default), newest first."
@@ -457,12 +474,23 @@ defmodule Helyx.Store do
     with {:ok, match} <- match_query(query),
          {:ok, cwd} <- search_cwd(Keyword.get(opts, :cwd)),
          {:ok, limit} <- search_limit(Keyword.get(opts, :limit, @default_search_limit)) do
-      cond do
-        store == nil -> {:ok, []}
-        is_reference(store) -> do_search(store, match, cwd, limit, scope)
-        true -> GenServer.call(store, {:search, match, cwd, limit, scope}, :infinity)
-      end
+      run_search(store, match, cwd, limit, scope)
     end
+  end
+
+  defp run_search(nil, _match, _cwd, _limit, _scope), do: {:ok, []}
+
+  defp run_search(db, match, cwd, limit, scope) when is_reference(db),
+    do: do_search(db, match, cwd, limit, scope)
+
+  defp run_search(store, match, cwd, limit, scope) do
+    encoded_scope = encode_search_scope(scope)
+
+    read(
+      store,
+      fn db, _dir -> do_search(db, match, cwd, limit, encoded_scope) end,
+      {:search, match, cwd, limit, encoded_scope}
+    )
   end
 
   @doc "Imports one version 1 session file without replacing an existing session."
@@ -542,15 +570,17 @@ defmodule Helyx.Store do
   @impl true
   def init(opts) do
     with {:ok, path, dir} <- resolve_path(opts),
-         {:ok, db} <- open_and_migrate(path) do
-      {:ok, %{db: db, dir: dir, path: path}}
+         {:ok, db, stmts} <- open_and_prepare(path) do
+      if is_binary(dir), do: Process.put(:helyx_store_dir, dir)
+      {:ok, %{db: db, dir: dir, path: path, stmts: stmts}}
     else
       {:error, reason} -> {:stop, reason}
     end
   end
 
   @impl true
-  def terminate(_reason, %{db: db}) do
+  def terminate(_reason, %{db: db, stmts: stmts}) do
+    Enum.each(Map.values(stmts), &Sqlite3.release(db, &1))
     _ = Sqlite3.close(db)
     :ok
   end
@@ -560,7 +590,7 @@ defmodule Helyx.Store do
     result =
       transaction(state.db, fn ->
         with :ok <- do_create_session(state.db, id, cwd, model, parent, now: mtime),
-             :ok <- import_entries(state.db, id, mtime, entries),
+             :ok <- import_entries(state.db, state.stmts, id, mtime, entries),
              {:ok, _} <- do_load_session(state.db, self(), state.dir, id, cwd),
              do: :ok
       end)
@@ -577,8 +607,12 @@ defmodule Helyx.Store do
     {:reply, reply, state}
   end
 
-  def handle_call({:append_entry, session_id, type, payload_map, opts}, _from, state) do
-    {:reply, do_append_entry(state.db, session_id, type, payload_map, opts), state}
+  def handle_call({:append_entry, session_id, type, payload, meta, opts}, _from, state) do
+    {:reply, do_append_entry(state.db, state.stmts, session_id, type, payload, meta, opts), state}
+  end
+
+  def handle_call({:delete_session, id}, _from, state) do
+    {:reply, do_delete_session(state.db, id), state}
   end
 
   def handle_call({:load_session, store, id, cwd}, _from, state) do
@@ -727,6 +761,67 @@ defmodule Helyx.Store do
   defp migrate(_db, @schema_version), do: :ok
   defp migrate(_db, version), do: {:error, {:unknown_version, version}}
 
+  defp open_and_prepare(path) do
+    with {:ok, db} <- open_and_migrate(path) do
+      case prepare_stmts(db) do
+        {:ok, stmts} ->
+          {:ok, db, stmts}
+
+        {:error, reason} ->
+          _ = Sqlite3.close(db)
+          {:error, reason}
+      end
+    end
+  end
+
+  defp prepare_stmts(db) do
+    specs = [
+      {:insert_entry,
+       "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, ?2, ?3, ?4)"},
+      {:update_model, "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3"},
+      {:update_prompt,
+       "UPDATE sessions SET prompt = COALESCE(prompt, ?1), updated_at = ?2 WHERE id = ?3"},
+      {:update_touch, "UPDATE sessions SET updated_at = ?1 WHERE id = ?2"}
+    ]
+
+    Enum.reduce_while(specs, {:ok, %{}}, fn {key, sql}, {:ok, acc} ->
+      case Sqlite3.prepare(db, sql) do
+        {:ok, stmt} ->
+          {:cont, {:ok, Map.put(acc, key, stmt)}}
+
+        {:error, reason} ->
+          Enum.each(Map.values(acc), &Sqlite3.release(db, &1))
+          {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  # Serve reads on on-disk WAL stores directly in the caller so heavy queries
+  # never queue behind writes; fall back to the GenServer for :memory: DBs or
+  # if the readonly handle cannot be opened.
+  defp read(store, read_fun, fallback_request) do
+    case readonly_dir(store) do
+      dir when is_binary(dir) ->
+        case with_db(dir, &read_fun.(&1, dir)) do
+          {:ok, result} -> result
+          {:error, _reason} -> GenServer.call(store, fallback_request, :infinity)
+        end
+
+      nil ->
+        GenServer.call(store, fallback_request, :infinity)
+    end
+  end
+
+  defp readonly_dir(store) do
+    with pid when is_pid(pid) <- GenServer.whereis(store),
+         {{:dictionary, :helyx_store_dir}, dir} when is_binary(dir) <-
+           :erlang.process_info(pid, {:dictionary, :helyx_store_dir}) do
+      dir
+    else
+      _ -> nil
+    end
+  end
+
   # -- Write queries --
 
   defp do_create_session(db, id, cwd, model, parent, opts) do
@@ -754,20 +849,31 @@ defmodule Helyx.Store do
     end
   end
 
-  defp do_append_entry(db, session_id, type, payload_map, opts) do
-    payload = JSON.encode!(payload_map)
+  defp do_delete_session(db, id) do
+    transaction(db, fn -> delete_session_row(db, id) end)
+  end
+
+  defp delete_session_row(db, id) do
+    with :ok <- run_sql(db, "DELETE FROM sessions WHERE id = ?1", [id]),
+         {:ok, count} <- Sqlite3.changes(db) do
+      if count > 0, do: :ok, else: {:error, :not_found}
+    end
+  end
+
+  defp do_append_entry(db, stmts, session_id, type, payload, meta, opts) do
     ts = Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
     now = Keyword.get_lazy(opts, :now, &now_unix/0)
 
-    transaction(db, fn -> insert_entry(db, session_id, type, payload_map, payload, ts, now) end)
+    transaction(db, fn -> insert_entry(db, stmts, session_id, type, payload, meta, ts, now) end)
   end
 
-  defp import_entries(db, id, now, entries) do
+  defp import_entries(db, stmts, id, now, entries) do
     Enum.reduce_while(entries, :ok, fn line, :ok ->
       with {:ok, %{"type" => type, "ts" => ts} = entry} when is_binary(type) and is_binary(ts) <-
              Helyx.JSON.decode(line),
            {:ok, _, _} <- DateTime.from_iso8601(ts),
-           :ok <- insert_entry(db, id, type, entry, line, ts, now) do
+           meta = entry_meta_update(type, entry),
+           :ok <- insert_entry(db, stmts, id, type, line, meta, ts, now) do
         {:cont, :ok}
       else
         _ -> {:halt, {:error, :invalid_entry}}
@@ -775,45 +881,31 @@ defmodule Helyx.Store do
     end)
   end
 
-  defp insert_entry(db, session_id, type, payload_map, payload, ts, now) do
-    with :ok <-
-           run_sql(
-             db,
-             "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, ?2, ?3, ?4)",
-             [session_id, type, ts, payload]
-           ) do
-      update_session_meta(db, session_id, type, payload_map, now)
+  defp entry_meta_update("model_change", %{"model" => model}) when is_binary(model),
+    do: {:model, model}
+
+  defp entry_meta_update("message", %{"role" => "user", "content" => content})
+       when is_list(content),
+       do: {:prompt, extract_prompt(content)}
+
+  defp entry_meta_update(_type, _payload), do: :touch
+
+  defp insert_entry(db, stmts, session_id, type, payload, meta, ts, now) do
+    with :ok <- run_stmt(db, stmts.insert_entry, [session_id, type, ts, payload]) do
+      update_session_meta(db, stmts, session_id, meta, now)
     end
   end
 
-  defp update_session_meta(db, session_id, "model_change", %{"model" => model}, now)
-       when is_binary(model) do
-    run_sql(db, "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3", [
-      model,
-      now,
-      session_id
-    ])
+  defp update_session_meta(db, stmts, session_id, {:model, model}, now) do
+    run_stmt(db, stmts.update_model, [model, now, session_id])
   end
 
-  defp update_session_meta(
-         db,
-         session_id,
-         "message",
-         %{"role" => "user", "content" => content},
-         now
-       )
-       when is_list(content) do
-    prompt = extract_prompt(content)
-
-    run_sql(
-      db,
-      "UPDATE sessions SET prompt = COALESCE(prompt, ?1), updated_at = ?2 WHERE id = ?3",
-      [prompt, now, session_id]
-    )
+  defp update_session_meta(db, stmts, session_id, {:prompt, prompt}, now) do
+    run_stmt(db, stmts.update_prompt, [prompt, now, session_id])
   end
 
-  defp update_session_meta(db, session_id, _type, _payload, now) do
-    run_sql(db, "UPDATE sessions SET updated_at = ?1 WHERE id = ?2", [now, session_id])
+  defp update_session_meta(db, stmts, session_id, :touch, now) do
+    run_stmt(db, stmts.update_touch, [now, session_id])
   end
 
   defp extract_prompt(content) do
@@ -1073,15 +1165,25 @@ defmodule Helyx.Store do
     end
   end
 
+  defp encode_search_scope({kind, ids})
+       when kind in [:only, :except] and is_list(ids) and ids != [],
+       do: {kind, JSON.encode!(ids)}
+
+  defp encode_search_scope(scope), do: scope
+
   # Bind the entire id set as one parameter, independent of SQLite's variable limit.
   defp search_filter(:all, args), do: {"", args}
   defp search_filter({:except, []}, args), do: {"", args}
 
-  defp search_filter({kind, ids}, args) when kind in [:only, :except] do
+  defp search_filter({kind, json}, args) when kind in [:only, :except] and is_binary(json) do
     operator = if kind == :only, do: "IN", else: "NOT IN"
 
     {"AND session_id #{operator} (SELECT value FROM json_each(?#{length(args) + 1}))",
-     args ++ [JSON.encode!(ids)]}
+     args ++ [json]}
+  end
+
+  defp search_filter({kind, ids}, args) when kind in [:only, :except] do
+    search_filter({kind, JSON.encode!(ids)}, args)
   end
 
   # -- Session loading and folding --
@@ -1108,14 +1210,20 @@ defmodule Helyx.Store do
       summary: nil,
       compacted: nil,
       activated: [],
-      count: 0
+      count: 0,
+      system_hash: :unset
     }
 
     case Enum.reduce_while(rows, {:ok, init}, &fold_row/2) do
       {:ok, acc} ->
         {:ok,
          %Resumed{
-           handle: %__MODULE__{store: store, dir: dir, session_id: meta.id},
+           handle: %__MODULE__{
+             store: store,
+             dir: dir,
+             session_id: meta.id,
+             system_hash: acc.system_hash
+           },
            id: meta.id,
            cwd: cwd,
            model: acc.model,
@@ -1217,7 +1325,20 @@ defmodule Helyx.Store do
   defp fold_entry("summary", _entry, _acc),
     do: {:error, {:invalid_entry, "a summary entry is not valid"}}
 
-  defp fold_entry("system_prompt", _entry, acc), do: {:ok, acc}
+  defp fold_entry("system_prompt", %{"system" => nil}, acc),
+    do: {:ok, %{acc | system_hash: nil}}
+
+  defp fold_entry("system_prompt", %{"system" => text} = entry, acc) when is_binary(text) do
+    hash =
+      case entry["bytes"] do
+        bytes when is_integer(bytes) and bytes > byte_size(text) -> :unset
+        _ -> :crypto.hash(:sha256, text)
+      end
+
+    {:ok, %{acc | system_hash: hash}}
+  end
+
+  defp fold_entry("system_prompt", _entry, acc), do: {:ok, %{acc | system_hash: :unset}}
 
   defp fold_entry("hook", entry, acc) do
     if not HookEntry.valid?(entry),
@@ -1330,6 +1451,15 @@ defmodule Helyx.Store do
   defp rollback(db, error) do
     _ = Sqlite3.execute(db, "ROLLBACK")
     error
+  end
+
+  defp run_stmt(db, stmt, args) do
+    with :ok <- Sqlite3.bind(stmt, args),
+         {:ok, _rows} <- Sqlite3.fetch_all(db, stmt) do
+      :ok
+    end
+  after
+    _ = Sqlite3.reset(stmt)
   end
 
   defp run_sql(db, sql, args) do

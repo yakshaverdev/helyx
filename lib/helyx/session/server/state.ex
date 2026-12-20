@@ -71,7 +71,8 @@ defmodule Helyx.Session.Server.State do
           save:
             :never
             | {:saving, Helyx.Store.t()}
-            | {:stopped, non_neg_integer()},
+            | {:stopped, non_neg_integer()}
+            | {:stopped, non_neg_integer(), Helyx.Store.t()},
           plugins: %{
             model_context: module() | nil,
             compaction: module() | nil,
