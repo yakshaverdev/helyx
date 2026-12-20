@@ -310,27 +310,35 @@ defmodule CodingAgent.ServeTest do
   # is `hub.db` in the data folder, and the next start opens it again.
   test "serve runs a Hub: the server token is the default owner, its store in the data folder",
        %{sessions: sessions, server_file: file} do
-    for _start <- 1..2 do
-      task = serve(["--model", "fake/echo"])
-      %{"port" => port, "token" => token} = ready(file)
+    hub_pids =
+      for _start <- 1..2 do
+        task = serve(["--model", "fake/echo"])
+        %{"port" => port, "token" => token} = ready(file)
 
-      assert {:ok, hub} = Helyx.Coordinator.hub(Helyx.Core)
-      assert Process.alive?(hub)
-      assert Process.whereis(Helyx.Node.Registry) == nil
-      socket = WireClient.open(port, token)
+        assert {:ok, hub_name} = Helyx.Coordinator.hub(Helyx.Core)
+        assert hub_name == Serve.hub_name()
+        hub_pid = Process.whereis(hub_name)
+        assert is_pid(hub_pid) and Process.alive?(hub_pid)
+        assert Process.whereis(Helyx.Node.Registry) == nil
+        socket = WireClient.open(port, token)
 
-      assert %{"ok" => true, "result" => %{"user" => %{"name" => "owner"}}} =
-               WireClient.request(socket, "1", "hub.me", %{})
+        assert %{"ok" => true, "result" => %{"user" => %{"name" => "owner"}}} =
+                 WireClient.request(socket, "1", "hub.me", %{})
 
-      {:ok, other} = WireClient.upgrade(port)
-      hello = WireClient.hello(WireClient.challenge(other), token)
-      WireClient.send_frame(other, Map.put(hello, "token", "AAAAAAAAAAAA"))
-      assert {:close, 4401} = WireClient.until_close(other)
+        {:ok, other} = WireClient.upgrade(port)
+        hello = WireClient.hello(WireClient.challenge(other), token)
+        WireClient.send_frame(other, Map.put(hello, "token", "AAAAAAAAAAAA"))
+        assert {:close, 4401} = WireClient.until_close(other)
 
-      assert (File.stat!(Path.join(sessions, "hub.db")).mode &&& 0o777) == 0o600
-      assert {0, _out, ""} = stop(task)
-      free()
-    end
+        assert (File.stat!(Path.join(sessions, "hub.db")).mode &&& 0o777) == 0o600
+        assert {0, _out, ""} = stop(task)
+        assert Process.whereis(hub_name) == nil
+        free()
+        hub_pid
+      end
+
+    assert [first, second] = hub_pids
+    refute first == second
   end
 
   test "the agent runs with the schedule and subscription tools and the notify hook" do
@@ -380,10 +388,10 @@ defmodule CodingAgent.ServeTest do
     free()
   end
 
-  # The server owns a push server and the mobile bundles in its data folder:
+  # The server owns a named push server and the mobile bundles in its data folder:
   # the wire serves `push.register` and `push.unregister`, the HTTP listener
   # the `/mobile` routes, and `Helyx.Hook.Notify` alerts the paired phones
-  # while the server runs. The stop ends both and puts the env back.
+  # while the server runs without mutating `:notify_hook`. The stop ends both.
   test "serve runs a push server and the mobile bundles, and the stop ends them",
        %{sessions: sessions, server_file: file} do
     Application.put_env(:helyx_plugins, :notify_hook, url: "https://example.test/hook")
@@ -392,12 +400,13 @@ defmodule CodingAgent.ServeTest do
     task = serve(["--model", "fake/echo"])
     %{"port" => port, "token" => token} = ready(file)
     {push, bundles} = services()
+    assert Process.whereis(Serve.push_name()) == push
     # The Task.Supervisor of the push sends, which the push server links.
     {:links, links} = Process.info(push, :links)
     [tasks] = links -- [Process.whereis(Serve)]
 
-    assert Application.get_env(:helyx_plugins, :notify_hook) ==
-             [push: push, url: "https://example.test/hook"]
+    # Caller `:notify_hook` stays untouched; delivery resolves `CodingAgent.Push` by name.
+    assert Application.get_env(:helyx_plugins, :notify_hook) == [url: "https://example.test/hook"]
 
     socket = WireClient.open(port, token)
 
@@ -408,13 +417,13 @@ defmodule CodingAgent.ServeTest do
     }
 
     assert %{"ok" => true} = WireClient.request(socket, "1", "push.register", device)
-    assert [%{device_id: "phone", platform: "ios"}] = Helyx.Push.list(push)
+    assert [%{device_id: "phone", platform: "ios"}] = Helyx.Push.list(Serve.push_name())
     assert File.exists?(Path.join([sessions, "push", "push_devices.json"]))
 
     assert %{"ok" => true} =
              WireClient.request(socket, "2", "push.unregister", %{"device_id" => "phone"})
 
-    assert Helyx.Push.list(push) == []
+    assert Helyx.Push.list(Serve.push_name()) == []
 
     url = "http://127.0.0.1:#{port}"
     get = &Req.get!(url <> &1, retry: false, decode_body: false, receive_timeout: 5_000)
@@ -453,27 +462,177 @@ defmodule CodingAgent.ServeTest do
     assert {0, _out, ""} = stop(task)
 
     for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _pid, _reason}, 5_000)
+    assert Process.whereis(Serve.push_name()) == nil
     assert Application.get_env(:helyx_plugins, :notify_hook) == [url: "https://example.test/hook"]
 
-    # The next start reads the bundles of the last one from the data folder.
+    # The next start registers a fresh push server and reads the bundles from the data folder.
     task = serve(["--model", "fake/echo"])
     ready(file)
-    {_push, bundles} = services()
+    {next_push, bundles} = services()
+    assert Process.whereis(Serve.push_name()) == next_push
+    refute next_push == push
     assert %{active: "1.0.0"} = Helyx.MobileBundle.status(bundles)
+    assert {0, _out, ""} = stop(task)
+    assert Process.whereis(Serve.push_name()) == nil
+    free()
+  end
+
+  test "notify hook delivers to CodingAgent.Push without mutating :notify_hook and honors overrides",
+       %{tmp_dir: dir, server_file: file} do
+    Application.delete_env(:helyx_plugins, :notify_hook)
+    on_exit(fn -> Application.delete_env(:helyx_plugins, :notify_hook) end)
+
+    task = serve(["--model", "fake/echo"])
+    ready(file)
+    assert Application.fetch_env(:helyx_plugins, :notify_hook) == :error
+
+    settle = %{session_id: "s1", turn_id: "t1", cwd: dir, stop_reason: :done}
+
+    # Unset :notify_hook delivers to the named push server.
+    push_name = Serve.push_name()
+    {_, traces} = trace_push(fn -> Helyx.Hook.Notify.before_settle(settle) end)
+    assert [^push_name] = push_targets(traces)
+
+    # Explicit user :url merges with CodingAgent.Push without mutating :notify_hook.
+    test_pid = self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test_pid, {:webhook_posted, JSON.decode!(body)})
+      Req.Test.json(conn, %{})
+    end)
+
+    user_env = [url: "https://example.test/hook", req_options: [plug: {Req.Test, __MODULE__}]]
+    Application.put_env(:helyx_plugins, :notify_hook, user_env)
+    {_, traces} = trace_push(fn -> Helyx.Hook.Notify.before_settle(settle) end)
+    assert [^push_name] = push_targets(traces)
+    assert_receive {:webhook_posted, %{"event" => "turn_end"}}
+    assert Application.get_env(:helyx_plugins, :notify_hook) == user_env
+
+    # Custom :push override routes only to the custom server.
+    custom = start_supervised!({Helyx.Push, dir: Path.join(dir, "custom_push")})
+    Application.put_env(:helyx_plugins, :notify_hook, push: custom)
+    {_, traces} = trace_push(fn -> Helyx.Hook.Notify.before_settle(settle) end)
+    assert [^custom] = push_targets(traces)
+
+    # Disabled notifications (explicit nil or push: nil) skip CodingAgent.Push.
+    for disabled <- [nil, Keyword.put(user_env, :push, nil)] do
+      Application.put_env(:helyx_plugins, :notify_hook, disabled)
+      {_, traces} = trace_push(fn -> Helyx.Hook.Notify.before_settle(settle) end)
+      assert push_targets(traces) == []
+    end
+
+    # Stopping the server unregisters CodingAgent.Push; unset :notify_hook then skips cleanly.
+    Application.delete_env(:helyx_plugins, :notify_hook)
+    assert {0, _out, ""} = stop(task)
+    assert Process.whereis(push_name) == nil
+    {_, traces} = trace_push(fn -> Helyx.Hook.Notify.before_settle(settle) end)
+    assert push_targets(traces) == []
+    free()
+  end
+
+  test "serve enables coding wire operations for git, worktrees, files, and checkpoints",
+       %{tmp_dir: dir, server_file: file} do
+    worktree_root = Path.join(dir, "worktrees")
+    previous = Application.get_env(:helyx_plugins, :worktree_root)
+    Application.put_env(:helyx_plugins, :worktree_root, worktree_root)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:helyx_plugins, :worktree_root, previous),
+        else: Application.delete_env(:helyx_plugins, :worktree_root)
+    end)
+
+    repo = Path.join(dir, "repo")
+    File.mkdir_p!(repo)
+    {_out, 0} = System.cmd("git", ["init", "--quiet"], cd: repo, stderr_to_stdout: true)
+    File.write!(Path.join(repo, "hello.txt"), "hi\n")
+
+    {_out, 0} =
+      System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"],
+        cd: repo,
+        stderr_to_stdout: true
+      )
+
+    {_out, 0} =
+      System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init"],
+        cd: repo,
+        stderr_to_stdout: true
+      )
+
+    task = serve(["--model", "fake/echo"])
+    %{"port" => port, "token" => token} = ready(file)
+    socket = WireClient.open(port, token)
+
+    assert %{"ok" => true, "result" => %{"entries" => entries}} =
+             WireClient.request(socket, "1", "files.tree", %{"cwd" => repo})
+
+    assert Enum.any?(entries, &(&1["path"] == "hello.txt"))
+
+    assert %{"ok" => true, "result" => %{"content" => "hi\n"}} =
+             WireClient.request(socket, "2", "files.read", %{"cwd" => repo, "path" => "hello.txt"})
+
+    assert %{"ok" => true, "result" => %{"files" => []}} =
+             WireClient.request(socket, "3", "git.diff", %{"cwd" => repo})
+
+    assert %{"ok" => true, "result" => %{"session" => session, "worktree" => wt}} =
+             WireClient.request(socket, "4", "start", %{
+               "cwd" => repo,
+               "worktree" => %{"branch" => "serve-wt"}
+             })
+
+    assert wt["branch"] == "helyx/serve-wt"
+
+    assert %{"ok" => true, "result" => %{"worktrees" => worktrees}} =
+             WireClient.request(socket, "5", "worktrees.list", %{"cwd" => repo})
+
+    assert Enum.any?(worktrees, &(&1["branch"] == "helyx/serve-wt"))
+
+    assert %{"ok" => true, "result" => %{"checkpoints" => []}} =
+             WireClient.request(socket, "6", "checkpoints.list", %{"session" => session})
+
     assert {0, _out, ""} = stop(task)
     free()
   end
 
-  test "with no notify config, serve points the notify hook at its push server and removes it",
-       %{server_file: file} do
-    Application.delete_env(:helyx_plugins, :notify_hook)
-    task = serve(["--model", "fake/echo"])
-    ready(file)
-    {push, _bundles} = services()
-    assert Application.get_env(:helyx_plugins, :notify_hook) == [push: push]
-    assert {0, _out, ""} = stop(task)
-    assert Application.get_env(:helyx_plugins, :notify_hook) == nil
-    free()
+  test "a name collision on Hub or Push fails startup cleanly without disturbing the holder",
+       %{sessions: sessions, server_file: file} do
+    for {name, prefix} <- [
+          {Serve.hub_name(), "helyx: could not start the Hub: "},
+          {Serve.push_name(), "helyx: could not start the push server: "}
+        ] do
+      holder =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      Process.register(holder, name)
+
+      try do
+        assert {1, "", err} = run(["--model", "fake/echo"])
+        assert String.starts_with?(err, prefix)
+        assert Process.alive?(holder)
+        assert Process.whereis(name) == holder
+        assert Process.whereis(Helyx.Core) == nil
+        refute File.exists?(file)
+        assert {:ok, lock} = Lock.take(Path.join(sessions, "server"))
+        Lock.release(lock)
+        free()
+      after
+        send(holder, :stop)
+        wait_until(fn -> Process.whereis(name) == nil end)
+      end
+    end
+  end
+
+  defp trace_push(fun) do
+    calls([{Helyx.Push, :notify, 2}], fn -> Task.await(Task.async(fun)) end)
+  end
+
+  defp push_targets(traces) do
+    for {:trace, _pid, :call, {Helyx.Push, :notify, [target, _alert]}} <- traces, do: target
   end
 
   # A second serve in another VM meets the lock: the slow test and the next
@@ -818,31 +977,22 @@ defmodule CodingAgent.ServeTest do
     assert tokens == Enum.uniq(tokens)
   end
 
-  # The crash of the serve process ends Core and the transport, which log
+  # The crash of the serve process ends Core, Hub, Push, and the transport, which log
   # their ends.
   @tag capture_log: true
   test "a killed serve process ends the run with 1 and frees the guard", %{server_file: file} do
-    # A forced kill skips the normal cleanup of the VM-wide plugin settings.
-    for key <- [:notify_hook, :coordinator_hubs] do
-      previous = Application.fetch_env(:helyx_plugins, key)
-
-      on_exit(fn ->
-        case previous do
-          {:ok, value} -> Application.put_env(:helyx_plugins, key, value)
-          :error -> Application.delete_env(:helyx_plugins, key)
-        end
-      end)
-    end
-
     task = serve(["--model", "fake/echo"])
     ready(file)
     {server, core, hub, transport} = parts()
-    refs = for pid <- [core, hub, transport], do: Process.monitor(pid)
+    {push, _bundles} = services()
+    refs = for pid <- [core, hub, push, transport], do: Process.monitor(pid)
     Process.exit(server, :kill)
 
     assert {1, _out, "helyx: " <> _} = Task.await(task, 60_000)
     # A supervisor ends after its children, so their logs come in the test.
     for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _, _})
+    assert Process.whereis(Serve.hub_name()) == nil
+    assert Process.whereis(Serve.push_name()) == nil
     free()
   end
 
@@ -987,6 +1137,8 @@ defmodule CodingAgent.ServeTest do
     assert {1, "", ^line} = run(["--model", "fake/echo", "--port", "#{port}"])
 
     refute File.exists?(file)
+    assert Process.whereis(Serve.hub_name()) == nil
+    assert Process.whereis(Serve.push_name()) == nil
     assert {:ok, lock} = Lock.take(Path.join(sessions, "server"))
     Lock.release(lock)
     :gen_tcp.close(listen)

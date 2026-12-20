@@ -55,7 +55,12 @@ defmodule Helyx.Hub.RefusalTest do
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
     hub_opts = [core: core, default_owner: "owner", server_token: fn -> @server_token end]
     hub = start_supervised!(Supervisor.child_spec({Hub, hub_opts}, id: :hub))
-    transport = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
+
+    transport =
+      start_supervised!(
+        {WebSocket, core: core, port: 0, authority: Hub.authority(hub), coding: true}
+      )
+
     %{hub: hub, port: WebSocket.port(transport)}
   end
 

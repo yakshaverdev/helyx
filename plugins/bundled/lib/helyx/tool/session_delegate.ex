@@ -18,7 +18,7 @@ defmodule Helyx.Tool.SessionDelegate do
 
   @behaviour Helyx.Tool
 
-  alias Helyx.{Coordinator, ModelRef, Session, Worktree}
+  alias Helyx.{Coordinator, ModelRef, Session}
   alias Helyx.Coordinator.DelegateWatcher
   alias Helyx.Tool.Args
 
@@ -100,21 +100,25 @@ defmodule Helyx.Tool.SessionDelegate do
   def run(args, cwd) do
     with {:ok, args} <- Args.check(args, parameters()),
          folder = args["folder"] || cwd,
-         :ok <- folder(folder),
+         :ok <- Coordinator.folder(folder),
          {:ok, model} <- model(args["model"]),
          {:ok, env} <- Coordinator.setup(),
          {:ok, mode_opts} <- mode(args["mode"]),
-         {:ok, worktree} <- worktree(args["worktree"], folder) do
+         {:ok, prepared} <-
+           Coordinator.prepare_start(env, folder, mode_opts,
+             model: model,
+             worktree: args["worktree"]
+           ) do
       opts = %{
-        cwd: if(worktree, do: Worktree.cwd(worktree), else: folder),
-        model: model || mode_opts[:model] || env.context.model,
-        mode_opts: mode_opts,
+        cwd: prepared.cwd,
+        model: prepared.model,
+        start_opts: prepared.start_opts,
         title: args["title"],
         prompt: args["prompt"],
         notify?: args["notify_parent"]
       }
 
-      delegate(env, opts, worktree)
+      delegate(env, opts, prepared.worktree)
     else
       {:error, text} -> {:error, "session_delegate: " <> text}
     end
@@ -122,12 +126,6 @@ defmodule Helyx.Tool.SessionDelegate do
 
   @impl true
   defdelegate release(handles, mode, deadline), to: Helyx.Watchdog.Group
-
-  defp folder(folder) do
-    if is_binary(folder) and Path.type(folder) == :absolute and File.dir?(folder),
-      do: :ok,
-      else: {:error, "the folder must be the absolute path of a folder that exists"}
-  end
 
   defp model(nil), do: {:ok, nil}
 
@@ -140,11 +138,6 @@ defmodule Helyx.Tool.SessionDelegate do
 
   defp mode(nil), do: {:ok, []}
   defp mode(name), do: Coordinator.mode(name)
-
-  defp worktree(nil, _folder), do: {:ok, nil}
-
-  defp worktree(worktree, folder),
-    do: Worktree.create(folder, worktree["branch"], worktree["base"])
 
   # Run the launch unlinked so aborting this tool call cannot leave an unwatched or unrecorded session.
   defp delegate(env, opts, worktree) do
@@ -160,24 +153,9 @@ defmodule Helyx.Tool.SessionDelegate do
   end
 
   defp launch(env, opts) do
-    with {:ok, session} <- start(env, opts),
+    with {:ok, session} <- Coordinator.start_session(env, opts.start_opts),
          {:ok, watcher} <- watch(env, session, opts) do
       prompt(env, session, watcher, opts.prompt)
-    end
-  end
-
-  defp start(env, opts) do
-    start_opts = [
-      cwd: opts.cwd,
-      model: opts.model,
-      model_context: opts.mode_opts[:model_context],
-      tools: opts.mode_opts[:tools],
-      thread_of: env.context.session_id
-    ]
-
-    case Helyx.Hub.start_session(env.hub, env.user, start_opts) do
-      {:ok, session} -> {:ok, session}
-      {:error, reason} -> {:error, "the session did not start: " <> Coordinator.text(reason)}
     end
   end
 
@@ -248,10 +226,5 @@ defmodule Helyx.Tool.SessionDelegate do
   defp branch(map, nil), do: map
   defp branch(map, worktree), do: Map.merge(map, %{"branch" => worktree.branch})
 
-  defp error(text, nil), do: "session_delegate: " <> text
-
-  defp error(text, worktree) do
-    "session_delegate: " <>
-      text <> "; the worktree #{worktree.path} on the branch #{worktree.branch} stays"
-  end
+  defp error(text, worktree), do: Coordinator.worktree_error("session_delegate: ", text, worktree)
 end

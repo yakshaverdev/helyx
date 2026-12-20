@@ -37,6 +37,10 @@ defmodule Helyx.Transport.WebSocket do
   health report. The transport keeps only the SHA-256 of that token.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
+  `:coding` (boolean, default `false`) enables the coding operations
+  (`worktrees.*`, `git.*`, `checkpoints.*`, `files.*`) and the `worktree`
+  option of `start`; without it those operations answer `unknown_op` and
+  `start` rejects `worktree` with `bad_params`.
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the 64 connections of the server HTTP 503.
@@ -122,11 +126,13 @@ defmodule Helyx.Transport.WebSocket do
     tls = Keyword.get(opts, :tls)
     hub = Keyword.get(opts, :pairing)
     lease = Keyword.get(opts, :hands_lease_ms, @lease_ms)
+    coding = Keyword.get(opts, :coding, false)
     mobile_token = token(Keyword.get(opts, :mobile_bundle_token))
 
     with :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
          :ok <- lease_option(lease),
+         :ok <- coding_option(coding),
          {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle), mobile_token) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
@@ -141,6 +147,7 @@ defmodule Helyx.Transport.WebSocket do
         listener: :loopback,
         pairing: nil,
         push: Keyword.get(opts, :push),
+        coding: coding,
         lease_ms: lease,
         gate: nil,
         webhook_gate: nil,
@@ -366,6 +373,9 @@ defmodule Helyx.Transport.WebSocket do
 
   defp lease_option(ms) when is_integer(ms) and ms in @min_lease_ms..@max_lease_ms, do: :ok
   defp lease_option(_ms), do: {:error, :invalid_options}
+
+  defp coding_option(coding) when is_boolean(coding), do: :ok
+  defp coding_option(_coding), do: {:error, :invalid_options}
 
   defp ip?({_, _, _, _}), do: true
   defp ip?({_, _, _, _, _, _, _, _}), do: true

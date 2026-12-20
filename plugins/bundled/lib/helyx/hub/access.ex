@@ -9,7 +9,11 @@ defmodule Helyx.Hub.Access do
   # 6s wire deadline minus 500ms reply margin so writes commit before timeout or not at all.
   @run_ms 6_000 - 500
 
-  @read_ops ~w(subscribe history session.aside session.handoff checkpoints.list checkpoints.diff)
+  @credential_ops ~w(sessions.live providers.list voice.transcribe voice.synthesize)
+  @coding_credential_ops ~w(worktrees.list worktrees.remove git.diff git.commit git.push
+                            files.tree files.read)
+  @read_ops ~w(subscribe history session.aside session.handoff)
+  @coding_read_ops ~w(checkpoints.list checkpoints.diff)
   @text_ops ~w(prompt steer follow_up)
   @write_ops ~w(abort set_model set_mode compact answer stop)
   @param_ops Params.ops()
@@ -57,11 +61,8 @@ defmodule Helyx.Hub.Access do
   end
 
   @impl true
-  def check(arg, auth, op, params)
-      when op in ~w(sessions.live providers.list worktrees.list worktrees.remove
-                    git.diff git.commit git.push voice.transcribe
-                    voice.synthesize files.tree files.read),
-      do: passed(Hub.call(arg.hub, {:credential, auth}), params)
+  def check(arg, auth, op, params) when op in @credential_ops or op in @coding_credential_ops,
+    do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
   def check(arg, auth, op, params)
       when op in ~w(push.register push.unregister mobile.manifest mobile.health),
@@ -81,8 +82,9 @@ defmodule Helyx.Hub.Access do
     end
   end
 
-  def check(arg, auth, op, %{"session" => id} = params) when op in @read_ops,
-    do: passed(Hub.call(arg.hub, {:session, auth, :read, id, exists?(arg, id), nil}), params)
+  def check(arg, auth, op, %{"session" => id} = params)
+      when op in @read_ops or op in @coding_read_ops,
+      do: passed(Hub.call(arg.hub, {:session, auth, :read, id, exists?(arg, id), nil}), params)
 
   def check(arg, auth, op, %{"session" => id, "text" => text} = params) when op in @text_ops,
     do:

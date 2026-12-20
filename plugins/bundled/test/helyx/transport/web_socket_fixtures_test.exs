@@ -15,8 +15,13 @@ defmodule Helyx.Transport.WebSocketFixturesTest do
 
     start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake], sessions_dir: dir})
 
-    open = start_supervised!({WebSocket, core: core, port: 0}, id: :open)
-    token = start_supervised!({WebSocket, core: core, port: 0, token: "secret"}, id: :token)
+    open = start_supervised!({WebSocket, core: core, port: 0, coding: true}, id: :open)
+
+    token =
+      start_supervised!({WebSocket, core: core, port: 0, token: "secret", coding: true},
+        id: :token
+      )
+
     %{ports: %{nil => WebSocket.port(open), "secret" => WebSocket.port(token)}}
   end
 

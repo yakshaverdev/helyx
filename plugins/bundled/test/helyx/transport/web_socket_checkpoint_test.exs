@@ -15,7 +15,7 @@ defmodule Helyx.Transport.WebSocketCheckpointTest do
     File.mkdir_p!(data)
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data})
-    transport = start_supervised!({WebSocket, core: core, port: 0})
+    transport = start_supervised!({WebSocket, core: core, port: 0, coding: true})
 
     repo = Path.join(dir, "repo")
     File.mkdir_p!(repo)

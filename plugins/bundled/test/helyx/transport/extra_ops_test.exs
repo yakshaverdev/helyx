@@ -118,7 +118,11 @@ defmodule Helyx.Transport.ExtraOpsTest do
       transport =
         start_supervised!(
           {WebSocket,
-           core: context.core, port: 0, authority: Hub.authority(hub), push: context.push},
+           core: context.core,
+           port: 0,
+           authority: Hub.authority(hub),
+           push: context.push,
+           coding: true},
           id: :hub_transport
         )
 
@@ -237,7 +241,7 @@ defmodule Helyx.Transport.ExtraOpsTest do
 
       File.write!(Path.join(context.dir, "secret.txt"), "secret")
       File.ln_s!(Path.join(context.dir, "secret.txt"), Path.join(root, "link"))
-      %{root: root, socket: serve(context, [])}
+      %{root: root, socket: serve(context, coding: true)}
     end
 
     test "files.tree lists the files under the folder", %{root: root, socket: socket} do

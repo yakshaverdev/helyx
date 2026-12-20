@@ -30,7 +30,12 @@ defmodule Helyx.Hub.AccessTest do
       |> Enum.reject(fn {_key, value} -> value == nil end)
 
     hub = start_supervised!(Supervisor.child_spec({Hub, opts}, id: :hub))
-    transport = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
+
+    transport =
+      start_supervised!(
+        {WebSocket, core: core, port: 0, authority: Hub.authority(hub), coding: true}
+      )
+
     {:ok, [%{id: owner}]} = Hub.users(hub)
     %{hub: hub, port: WebSocket.port(transport), owner: owner, core: core}
   end

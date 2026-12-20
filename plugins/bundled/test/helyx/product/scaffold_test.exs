@@ -197,7 +197,12 @@ defmodule Helyx.Product.ScaffoldTest do
 
       app = String.to_atom(name)
       Application.put_env(app, :providers, [Helyx.Provider.Fake])
-      on_exit(fn -> Application.delete_env(app, :providers) end)
+      Application.put_env(app, :server_token, "scaffold-secret")
+
+      on_exit(fn ->
+        Application.delete_env(app, :providers)
+        Application.delete_env(app, :server_token)
+      end)
 
       assert mod.root() == dir
       assert mod.mode().model_context_opts == [product_root: dir]
@@ -215,7 +220,31 @@ defmodule Helyx.Product.ScaffoldTest do
       assert {_, listener, _, _} =
                List.keyfind(Supervisor.which_children(sup), Helyx.Transport.WebSocket, 0)
 
-      assert Helyx.Transport.WebSocket.port(listener) > 0
+      port = Helyx.Transport.WebSocket.port(listener)
+      assert port > 0
+
+      # A generated non-coding product rejects git, worktree, file, and checkpoint ops by default.
+      socket = Helyx.Test.WireClient.open(port, "scaffold-secret")
+
+      assert %{"ok" => true, "result" => %{"sessions" => []}} =
+               Helyx.Test.WireClient.request(socket, "1", "sessions.live", %{})
+
+      for {op, params} <- [
+            {"git.diff", %{"cwd" => dir}},
+            {"worktrees.list", %{"cwd" => dir}},
+            {"files.tree", %{"cwd" => dir}},
+            {"checkpoints.list", %{"session" => "AAAAAAAAAAAA"}}
+          ] do
+        assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
+                 Helyx.Test.WireClient.request(socket, op, op, params)
+      end
+
+      assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
+               Helyx.Test.WireClient.request(socket, "wt", "start", %{
+                 "cwd" => dir,
+                 "worktree" => %{"branch" => "nope"}
+               })
+
       assert :ok = Helyx.ProductSupervisor.enter_safe_mode(Module.concat(mod, ProductSupervisor))
       assert Process.alive?(listener)
       :ok = Supervisor.terminate_child(sup, Module.concat(mod, ProductSupervisor))

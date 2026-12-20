@@ -15,7 +15,7 @@ defmodule Helyx.Tool.SessionCreate do
 
   @behaviour Helyx.Tool
 
-  alias Helyx.{Coordinator, Session, Worktree}
+  alias Helyx.{Coordinator, Session}
   alias Helyx.Tool.Args
 
   @impl true
@@ -73,11 +73,12 @@ defmodule Helyx.Tool.SessionCreate do
   @impl true
   def run(args, _cwd) do
     with {:ok, args} <- Args.check(args, parameters()),
-         :ok <- folder(args["folder"]),
+         :ok <- Coordinator.folder(args["folder"]),
          {:ok, env} <- Coordinator.setup(),
          {:ok, mode_opts} <- Coordinator.mode(args["mode"]),
-         {:ok, worktree} <- worktree(args["worktree"], args["folder"]) do
-      create_session(args, env, mode_opts, worktree)
+         {:ok, prepared} <-
+           Coordinator.prepare_start(env, args["folder"], mode_opts, worktree: args["worktree"]) do
+      create_session(args, env, prepared)
     else
       {:error, text} -> {:error, "session_create: " <> text}
     end
@@ -86,54 +87,25 @@ defmodule Helyx.Tool.SessionCreate do
   @impl true
   defdelegate release(handles, mode, deadline), to: Helyx.Watchdog.Group
 
-  defp folder(folder) do
-    if Path.type(folder) == :absolute and File.dir?(folder),
-      do: :ok,
-      else: {:error, "the folder must be the absolute path of a folder that exists"}
-  end
-
-  defp worktree(nil, _folder), do: {:ok, nil}
-
-  defp worktree(worktree, folder) do
-    Worktree.create(folder, worktree["branch"], worktree["base"])
-  end
-
-  defp create_session(args, env, mode_opts, worktree) do
-    cwd = cwd(worktree, args["folder"])
-
-    case start(env, cwd, mode_opts) do
+  defp create_session(args, env, prepared) do
+    case start(env, prepared.start_opts) do
       {:ok, session} ->
-        started = started(session, cwd, args["mode"], worktree)
-        sent(env, session, args["prompt"], started, worktree)
+        started = started(session, prepared.cwd, args["mode"], prepared.worktree)
+        sent(env, session, args["prompt"], started, prepared.worktree)
 
       {:error, text} ->
-        {:error, error(text, worktree)}
+        {:error, error(text, prepared.worktree)}
     end
   end
 
-  defp cwd(nil, folder), do: folder
-
-  defp cwd(worktree, _folder), do: Worktree.cwd(worktree)
-
-  defp start(env, cwd, mode_opts) do
-    opts = [
-      cwd: cwd,
-      model: mode_opts[:model] || env.context.model,
-      model_context: mode_opts[:model_context],
-      tools: mode_opts[:tools],
-      thread_of: env.context.session_id
-    ]
-
+  defp start(env, start_opts) do
     # Run `Hub.start_session/3` unlinked so aborting this tool call cannot leave an unrecorded session.
     task =
       Task.Supervisor.async_nolink(Helyx.Core.task_supervisor(env.core), fn ->
-        Helyx.Hub.start_session(env.hub, env.user, opts)
+        Coordinator.start_session(env, start_opts)
       end)
 
-    case Task.await(task, :infinity) do
-      {:ok, session} -> {:ok, session}
-      {:error, reason} -> {:error, "the session did not start: " <> Coordinator.text(reason)}
-    end
+    Task.await(task, :infinity)
   end
 
   defp started(session, cwd, mode, nil) do
@@ -146,13 +118,7 @@ defmodule Helyx.Tool.SessionCreate do
       if(worktree.setup, do: " (setup ran)", else: "")
   end
 
-  defp error(text, nil), do: "session_create: " <> text
-
-  defp error(text, worktree) do
-    "session_create: " <>
-      text <>
-      "; the worktree #{worktree.path} on the branch #{worktree.branch} stays"
-  end
+  defp error(text, worktree), do: Coordinator.worktree_error("session_create: ", text, worktree)
 
   defp sent(_env, _session, "", started, _worktree), do: {:ok, started <> "."}
 
