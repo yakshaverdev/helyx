@@ -1,8 +1,8 @@
 defmodule Helyx.Transport.WebSocket.Ops do
   @moduledoc false
 
-  alias Helyx.{Checkpoint, Git, Session, Worktree}
-  alias Helyx.Transport.WebSocket.{Bounds, Outbound, Wire}
+  alias Helyx.Session
+  alias Helyx.Transport.WebSocket.{Bounds, Extension, Outbound, Wire}
 
   @default_tail 200
   @max_effort_bytes Bounds.get("effort_bytes")
@@ -10,8 +10,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   @push_ops ~w(push.register push.unregister)
   # The `Cloud` synthesizer takes at most 60,000 ms by default, plus a margin.
   @synthesize_ms 65_000
-  # The git runner of `Helyx.Files` takes at most 15,000 ms, plus a margin.
-  @files_ms 20_000
   @max_name_bytes 64
   @max_speech_bytes Helyx.Voice.max_speech_bytes()
 
@@ -30,62 +28,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     "interaction_mode" => {:optional, :interaction_mode}
   }
 
-  @coding_ops %{
-    "worktrees.list" => [params: %{"cwd" => {:required, :string}}],
-    "worktrees.remove" => [
-      params: %{"path" => {:required, :string}, "force" => {:optional, :bool}}
-    ],
-    "git.diff" => [
-      params: %{
-        "cwd" => {:required, :string},
-        "scope" => {:optional, :scope},
-        "base" => {:optional, :string}
-      },
-      slot: true
-    ],
-    "git.commit" => [
-      params: %{
-        "cwd" => {:required, :string},
-        "message" => {:required, :string},
-        "paths" => {:optional, :strings}
-      }
-    ],
-    "git.push" => [params: %{"cwd" => {:required, :string}}],
-    "checkpoints.list" => [params: %{"session" => {:required, :string}}],
-    "checkpoints.diff" => [
-      params: %{
-        "session" => {:required, :string},
-        "from" => {:required, :string},
-        "to" => {:optional, :string}
-      },
-      slot: true
-    ],
-    "checkpoints.restore" => [
-      params: %{"session" => {:required, :string}, "turn_id" => {:required, :string}}
-    ],
-    "files.tree" => [
-      params: %{
-        "cwd" => {:required, :string},
-        "prefix" => {:optional, :string},
-        "max_entries" => {:optional, :int}
-      },
-      slot: true,
-      deadline: @files_ms
-    ],
-    "files.read" => [
-      params: %{
-        "cwd" => {:required, :string},
-        "path" => {:required, :string},
-        "offset" => {:optional, :int},
-        "limit" => {:optional, :int}
-      },
-      slot: true,
-      deadline: @files_ms
-    ]
-  }
-
-  @coding_op_names Map.keys(@coding_ops)
-
   @hub_ops ~w(hub.me hub.records.get hub.records.update hub.records.delete
               hub.records.search hub.projects.list hub.projects.create
               hub.projects.update hub.projects.delete hub.tokens.list hub.tokens.revoke
@@ -94,7 +36,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
               session.organize)
 
   @ops Map.new(@hub_ops, &{&1, [run: true]})
-       |> Map.merge(@coding_ops)
        |> Map.merge(%{
          "sessions.live" => [params: nil, result: true],
          "providers.list" => [params: %{}],
@@ -245,9 +186,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
     interaction_mode: Map.new(Helyx.Session.Input.interaction_modes(), &{Atom.to_string(&1), &1})
   }
 
-  @doc "The coding operations enabled only when `:coding` is true."
-  @spec coding_ops() :: [String.t()]
-  def coding_ops, do: @coding_op_names
+  def reserved?(op),
+    do: Map.has_key?(@ops, op) or String.starts_with?(op, ~w(pair. records. hub.))
+
+  def start_params, do: @start_params
 
   @spec deadline(String.t()) :: pos_integer() | :infinity
   def deadline(op), do: Keyword.get(facts(op), :deadline, Bounds.deadline(op))
@@ -264,8 +206,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
   def run?(op), do: fact(op, :run)
 
   # Large-result ops acquire the encoder slot before starting the deadline timer.
-  def within(conn, out, id, op, ms, body) do
-    if slot?(op), do: Outbound.slot(out)
+  def within(conn, out, id, %{slot?: slot?, deadline: ms}, body) do
+    if slot?, do: Outbound.slot(out)
     timer = ms != :infinity && Process.send_after(conn, {:deadline, self(), id}, ms)
 
     try do
@@ -312,30 +254,52 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  @doc """
-  The checked call of `op` for a connection of `env`, `%{core: core, push:
-  push, mobile: mobile, coding: coding}`: the push ops go to the `Helyx.Push`
-  server of the transport, the mobile ops to `Helyx.MobileBundle`, and every
-  other op to `check/3` or `check/4` (with coding ops enabled only when
-  `coding: true`).
-  """
-  def bind(env, op, params) when op in @mobile_ops, do: mobile(env.mobile, op, params)
-  def bind(env, op, params) when op in @push_ops, do: push(env.push, op, params)
-  def bind(env, op, params), do: bind_core(env, op, params, nil)
+  def bind(state, op, params, load \\ nil) do
+    case state.extensions.ops[op] do
+      nil ->
+        with {:ok, call} <- builtin(state, op, params, load) do
+          {:ok, %{call: call, access: nil, slot?: slot?(op), deadline: deadline(op)}}
+        end
 
-  def bind(env, op, params, _load) when op in @mobile_ops, do: mobile(env.mobile, op, params)
-  def bind(env, op, params, _load) when op in @push_ops, do: push(env.push, op, params)
-  def bind(env, op, params, load), do: bind_core(env, op, params, load)
-
-  defp bind_core(env, op, params, load) do
-    coding? = Map.get(env, :coding, false)
-
-    cond do
-      not coding? and is_map_key(@coding_ops, op) -> :unknown_op
-      is_nil(load) -> check_op(env.core, op, params, coding?)
-      true -> check_op(env.core, op, params, load, coding?)
+      spec ->
+        bind_extension(state.core, op, params, spec)
     end
   end
+
+  defp bind_extension(core, op, params, spec) do
+    with {:ok, values} <- typed(core, spec.params, params) do
+      call = fn -> extension_call(spec, op, values, core) end
+      {:ok, %{call: call, access: spec.access, slot?: spec.slot?, deadline: spec.deadline}}
+    end
+  end
+
+  defp extension_call(spec, op, values, core) do
+    case spec.module.run(op, values, %{core: core}, spec.opts) do
+      {:error, code} when is_atom(code) -> error(op, Atom.to_string(code))
+      other -> other
+    end
+  end
+
+  defp builtin(env, op, params, _) when op in @mobile_ops, do: mobile(env.mobile, op, params)
+  defp builtin(env, op, params, _) when op in @push_ops, do: push(env.push, op, params)
+
+  defp builtin(%{core: core, extensions: extensions}, "start", params, _) do
+    with {:ok, values} <- typed(core, extensions.start_params, params) do
+      {:ok, fn -> start(core, values, extensions) end}
+    end
+  end
+
+  defp builtin(env, op, params, load), do: check(env.core, op, params, load)
+
+  defp start(core, values, extensions) do
+    with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
+         core_values = Map.take(values, Map.keys(@start_params)),
+         {:ok, result} <- start_session(core, core_values) do
+      {:started, Map.merge(extra, result), values["cwd"]}
+    end
+  end
+
+  defp start_session(core, values), do: core |> Helyx.Sessions.start(keyword(values)) |> started()
 
   defp mobile(config, op, params) do
     with {:ok, spec} <- params_spec(op),
@@ -393,26 +357,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  def check(core, op, params), do: check_op(core, op, params, false)
+  def check(core, op, params, load \\ nil)
 
-  def check(core, op, params, load), do: check_op(core, op, params, load, false)
-
-  defp check_op(core, op, params, _coding?) when op in ~w(sessions.live resume compact answer),
+  def check(core, op, params, _) when op in ~w(sessions.live resume compact answer),
     do: check_special(core, op, params)
 
-  defp check_op(core, op, params, coding?) do
-    with {:ok, spec} <- params_spec(op, coding?),
-         {:ok, values} <- typed(core, spec, params) do
-      {:ok, call(core, op, values)}
-    end
-  end
-
-  defp check_op(core, op, params, _load, _coding?)
-       when op in ~w(sessions.live resume compact answer),
-       do: check_special(core, op, params)
-
-  defp check_op(core, op, params, load, coding?) do
-    with {:ok, spec} <- params_spec(op, coding?),
+  def check(core, op, params, load) do
+    with {:ok, spec} <- params_spec(op),
          {:ok, values} <- typed(core, spec, params) do
       {:ok, call(core, op, values, load)}
     end
@@ -501,83 +452,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp call(core, "start", %{"worktree" => worktree} = values) do
-    fn ->
-      opts = [start_from_origin: worktree.start_from_origin, hold: false]
-
-      case Worktree.create(values["cwd"], worktree.branch, worktree.base, opts) do
-        {:ok, made} ->
-          values = values |> Map.delete("worktree") |> Map.put("cwd", Worktree.cwd(made))
-          core |> Helyx.Sessions.start(keyword(values)) |> started() |> in_worktree(made)
-
-        {:error, text} ->
-          {:error, "start_failed", text}
-      end
-    end
-  end
-
-  defp call(core, "start", values),
-    do: fn -> core |> Helyx.Sessions.start(keyword(values)) |> started() end
-
-  defp call(_core, "worktrees.list", values) do
-    fn ->
-      case Worktree.list(values["cwd"], hold: false) do
-        {:ok, items} -> {:ok, %{"worktrees" => Enum.map(items, &Wire.value/1)}}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp call(_core, "worktrees.remove", values) do
-    fn ->
-      case Worktree.remove(values["path"], force: Map.get(values, "force", false), hold: false) do
-        :ok -> :ok
-        {:error, :dirty_worktree} -> {:error, "dirty_worktree", "the worktree has changes"}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp call(_core, "git.diff", values) do
-    fn ->
-      opts = [scope: Map.get(values, "scope", "uncommitted"), base: values["base"], hold: false]
-
-      case Git.diff(values["cwd"], opts) do
-        {:ok, diff} -> {:ok, Wire.value(diff)}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp call(_core, "git.commit", values) do
-    fn ->
-      opts = [paths: values["paths"], hold: false]
-
-      case Git.commit(values["cwd"], values["message"], opts) do
-        {:ok, sha} -> {:ok, %{"sha" => sha}}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp call(_core, "git.push", values) do
-    fn ->
-      case Git.push(values["cwd"], hold: false) do
-        {:ok, output} -> {:ok, %{"output" => output}}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp call(core, "checkpoints.list", values),
-    do: fn -> checkpoints_list(core, values["session"]) end
-
-  defp call(core, "checkpoints.diff", values),
-    do: fn -> checkpoints_diff(core, values) end
-
-  defp call(core, "checkpoints.restore", values),
-    do: fn -> checkpoints_restore(core, values) end
-
   defp call(core, "voice.transcribe", values) do
     fn ->
       opts = Application.get_env(:helyx_plugins, :voice, [])
@@ -594,27 +468,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(_core, "voice.synthesize", values),
     do: fn -> synthesize(Application.get_env(:helyx_plugins, :voice, []), values) end
-
-  defp call(_core, "files.tree", values) do
-    fn ->
-      opts =
-        [prefix: values["prefix"], max_entries: values["max_entries"], hold: false]
-        |> Enum.reject(fn {_key, value} -> is_nil(value) end)
-
-      with {:ok, cwd} <- folder(values["cwd"]), do: files(Helyx.Files.tree(cwd, opts))
-    end
-  end
-
-  defp call(_core, "files.read", values) do
-    fn ->
-      opts =
-        [offset: values["offset"], max_bytes: values["limit"]]
-        |> Enum.reject(fn {_key, value} -> is_nil(value) end)
-
-      with {:ok, cwd} <- folder(values["cwd"]),
-           do: files(Helyx.Files.read(cwd, values["path"], opts))
-    end
-  end
 
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
     do: call(core, op, values, &plain_load(core, op, &1))
@@ -647,6 +500,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp call(_core, "stop", values),
     do: fn -> stopped(Helyx.Sessions.stop(values["session"])) end
 
+  defp call(core, op, values, nil), do: call(core, op, values)
+
   defp call(_core, op, values, load) when op in ~w(prompt steer follow_up) do
     fn ->
       session = values["session"]
@@ -664,45 +519,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, op, values, _load), do: call(core, op, values)
 
-  defp checkpoints_list(core, session) do
-    with {:ok, cwd} <- session_cwd(core, session) do
-      case Checkpoint.list(cwd, session, hold: false) do
-        {:ok, items} -> {:ok, %{"checkpoints" => Enum.map(items, &checkpoint/1)}}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp checkpoints_diff(core, values) do
-    session = values["session"]
-
-    with {:ok, from} <- checkpoint_ref(session, values["from"]),
-         {:ok, to} <- checkpoint_ref(session, values["to"]),
-         {:ok, cwd} <- session_cwd(core, session) do
-      case Checkpoint.diff(cwd, from, to, hold: false) do
-        {:ok, diff} -> {:ok, Wire.value(diff)}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp checkpoints_restore(core, %{"session" => session, "turn_id" => turn_id}) do
-    with {:ok, cwd} <- session_cwd(core, session) do
-      case Checkpoint.restore(cwd, session, turn_id, hold: false) do
-        :ok -> {:ok, %{"restored" => true, "turn_id" => turn_id}}
-        {:error, text} -> {:error, "failed", text}
-      end
-    end
-  end
-
-  defp params_spec(op, coding? \\ false)
-
-  defp params_spec("start", true),
-    do: {:ok, Map.put(@start_params, "worktree", {:optional, :worktree})}
-
-  defp params_spec(op, false) when is_map_key(@coding_ops, op), do: :unknown_op
-
-  defp params_spec(op, _coding?) do
+  defp params_spec(op) do
     case Map.fetch(@ops, op) do
       {:ok, facts} ->
         case Keyword.fetch(facts, :params) do
@@ -730,6 +547,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
     case cast(core, type, value) do
       {:ok, value} -> {:cont, {:ok, Map.put(values, key, value)}}
       :bad_params -> {:halt, :bad_params}
+    end
+  end
+
+  defp cast(_core, caster, value) when is_function(caster, 1) do
+    case caster.(value) do
+      :error -> :bad_params
+      ok -> ok
     end
   end
 
@@ -763,24 +587,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
     if effort =~ ~r/\A[a-z0-9_-]+\z/, do: {:ok, effort}, else: :bad_params
   end
 
-  defp cast(_core, :scope, scope) when scope in ~w(uncommitted branch), do: {:ok, scope}
-
   defp cast(_core, :strings, list) when is_list(list) do
     if Enum.all?(list, &is_binary/1), do: {:ok, list}, else: :bad_params
   end
 
   defp cast(core, :session, id) when is_binary(id),
     do: {:ok, %Session{id: id, core: core}}
-
-  defp cast(_core, :worktree, %{"branch" => branch} = worktree) when is_binary(branch) do
-    base = Map.get(worktree, "base")
-    origin = Map.get(worktree, "start_from_origin", false)
-
-    if Enum.all?(Map.keys(worktree), &(&1 in ~w(branch base start_from_origin))) and
-         (is_nil(base) or is_binary(base)) and is_boolean(origin),
-       do: {:ok, %{branch: branch, base: base, start_from_origin: origin}},
-       else: :bad_params
-  end
 
   defp cast(_core, kind, mode) when is_map_key(@modes, kind) do
     case Map.fetch(@modes[kind], mode) do
@@ -859,12 +671,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     {:error, "start_failed", Helyx.Reason.text(reason)}
   end
 
-  defp in_worktree({:ok, result}, made),
-    do: {:ok, Map.put(result, "worktree", %{"path" => made.path, "branch" => made.branch})}
-
-  # The worktree stays after a failed start: `worktrees.list` shows it.
-  defp in_worktree(error, _made), do: error
-
   defp live(%Helyx.Sessions.Live{} = live) do
     %{
       "id" => live.id,
@@ -928,41 +734,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     if opts[:cleanup_model], do: Keyword.put(opts, :core, core), else: opts
   end
 
-  @checkpoint_prefix "refs/helyx/checkpoints/"
-
-  # A turn id names a checkpoint of the session; a full ref must be one of it.
-  defp checkpoint_ref(_session, nil), do: {:ok, nil}
-
-  defp checkpoint_ref(session, @checkpoint_prefix <> rest = ref) do
-    if String.starts_with?(rest, session <> "/"), do: {:ok, ref}, else: :bad_params
-  end
-
-  defp checkpoint_ref(session, turn_id),
-    do: {:ok, @checkpoint_prefix <> session <> "/" <> turn_id}
-
-  # The folder of a saved session, else of a live one when the Core keeps no store.
-  defp session_cwd(core, id) do
-    with dir when dir != nil <- Helyx.Core.config(core, :sessions_dir),
-         {:ok, %{cwd: cwd}} <- Helyx.Store.find(Helyx.Core.store(core), id) do
-      {:ok, cwd}
-    else
-      _missing ->
-        case Enum.find(Helyx.Sessions.list_live(core), &(&1.id == id)) do
-          %{cwd: cwd} -> {:ok, cwd}
-          nil -> {:error, :session_not_found}
-        end
-    end
-  end
-
-  defp checkpoint(item) do
-    %{
-      "turn_id" => item.turn_id,
-      "ref" => item.ref,
-      "sha" => item.sha,
-      "created_at" => DateTime.to_unix(item.created_at, :millisecond)
-    }
-  end
-
   defp transcribed({:ok, text}), do: {:ok, %{"text" => text}}
 
   defp transcribed({:error, reason}) when reason in [:empty_audio, :audio_too_large],
@@ -991,27 +762,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     Helyx.Reason.log_term("wire voice.synthesize failed", reason)
     Outbound.error("failed")
   end
-
-  # An absolute folder that exists; `Helyx.Files` keeps every path under it.
-  defp folder(cwd) do
-    if Path.type(cwd) == :absolute and File.dir?(cwd),
-      do: {:ok, cwd},
-      else: {:error, :invalid_cwd}
-  end
-
-  defp files({:ok, result}), do: {:ok, Wire.value(result)}
-
-  defp files({:error, :outside_root}),
-    do: {:error, "bad_params", "the path leaves the folder"}
-
-  defp files({:error, :not_directory}),
-    do: {:error, "bad_params", "the prefix is not a folder"}
-
-  defp files({:error, reason}) when reason in [:enoent, :not_regular, :enotdir],
-    do: {:error, :not_found}
-
-  defp files({:error, text}) when is_binary(text), do: {:error, "failed", text}
-  defp files({:error, reason}), do: {:error, "failed", Helyx.Reason.text(reason)}
 
   @doc false
   def scoped_search(core, params, scope) do
@@ -1087,6 +837,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp page({:error, :invalid_limit}), do: :bad_params
   defp page(error), do: error
 
+  defp result({:started, _, _} = started), do: started
   defp result(:ok), do: {:ok, %{}}
   defp result({:ok, %{} = result}), do: {:ok, result}
 

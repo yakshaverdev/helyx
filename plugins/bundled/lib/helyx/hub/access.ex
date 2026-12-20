@@ -10,10 +10,7 @@ defmodule Helyx.Hub.Access do
   @run_ms 6_000 - 500
 
   @credential_ops ~w(sessions.live providers.list voice.transcribe voice.synthesize)
-  @coding_credential_ops ~w(worktrees.list worktrees.remove git.diff git.commit git.push
-                            files.tree files.read)
   @read_ops ~w(subscribe history session.aside session.handoff)
-  @coding_read_ops ~w(checkpoints.list checkpoints.diff)
   @text_ops ~w(prompt steer follow_up)
   @write_ops ~w(abort set_model set_mode compact answer stop)
   @param_ops Params.ops()
@@ -61,7 +58,19 @@ defmodule Helyx.Hub.Access do
   end
 
   @impl true
-  def check(arg, auth, op, params) when op in @credential_ops or op in @coding_credential_ops,
+  def access(arg, auth, level, _) when level in [:credential, :operator],
+    do: grant(Hub.call(arg.hub, {level, auth}))
+
+  def access(arg, auth, level, %{"session" => id}) when level in [:read, :write],
+    do: grant(Hub.call(arg.hub, {:session, auth, level, id, exists?(arg, id), nil}))
+
+  def access(_arg, _auth, _level, _params), do: {:error, "forbidden"}
+
+  defp grant(:ok), do: :ok
+  defp grant(other), do: refused(other)
+
+  @impl true
+  def check(arg, auth, op, params) when op in @credential_ops,
     do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
   def check(arg, auth, op, params)
@@ -83,7 +92,7 @@ defmodule Helyx.Hub.Access do
   end
 
   def check(arg, auth, op, %{"session" => id} = params)
-      when op in @read_ops or op in @coding_read_ops,
+      when op in @read_ops,
       do: passed(Hub.call(arg.hub, {:session, auth, :read, id, exists?(arg, id), nil}), params)
 
   def check(arg, auth, op, %{"session" => id, "text" => text} = params) when op in @text_ops,
@@ -95,10 +104,6 @@ defmodule Helyx.Hub.Access do
         ),
         params
       )
-
-  # A restore writes the folder of the session, not the session process.
-  def check(arg, auth, "checkpoints.restore", %{"session" => id} = params),
-    do: passed(Hub.call(arg.hub, {:session, auth, :write, id, exists?(arg, id), nil}), params)
 
   def check(arg, auth, op, %{"session" => id} = params) when op in @write_ops,
     do: passed(Hub.call(arg.hub, {:session, auth, :write, id, running?(arg, id), nil}), params)
@@ -455,7 +460,7 @@ defmodule Helyx.Hub.Access do
   def result(arg, auth, "start", params, %{"session" => id} = result) do
     start = %{
       session_id: id,
-      cwd: started_cwd(arg, id, params, result),
+      cwd: params["cwd"],
       model: Map.get(params, "model"),
       thread_of: Map.get(params, "thread_of")
     }
@@ -481,16 +486,6 @@ defmodule Helyx.Hub.Access do
         refused(other)
     end
   end
-
-  # A worktree start runs in the worktree, not in the `cwd` of the request.
-  defp started_cwd(arg, id, _params, %{"worktree" => %{"path" => path}}) do
-    case live(arg, id) do
-      %{cwd: cwd} -> cwd
-      nil -> path
-    end
-  end
-
-  defp started_cwd(_arg, _id, params, _result), do: params["cwd"]
 
   @impl true
   def release(arg, _auth, _op, _params) do
