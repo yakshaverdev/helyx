@@ -2,7 +2,6 @@
 [
   inputs: [
     "{mix,.formatter}.exs",
-    "{config,lib,test,bench}/**/*.{ex,exs}",
-    "clients/tui/lib/**/*.{ex,exs}"
+    "{config,lib,test}/**/*.{ex,exs}"
   ]
 ]

@@ -20,9 +20,7 @@ defmodule Helyx.Client.Wire.ConnectionTest do
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
   alias Helyx.Transport.WebSocket.Wire, as: ServerWire
-  alias Helyx.TUI.Link
   require Helyx.Client.Wire
-  require Helyx.TUI.Link
 
   @loopback {127, 0, 0, 1}
   @max_joined 26_214_400
@@ -274,9 +272,6 @@ defmodule Helyx.Client.Wire.ConnectionTest do
                    Helyx.Test.Events.wait_ms()
 
     Task.shutdown(abort, :brutal_kill)
-
-    assert Link.wire_error?(:too_large) and
-             Link.error_text(:too_large) == "over the request bound"
   end
 
   test "the frame bound of a request and the sub id that a frame carries" do

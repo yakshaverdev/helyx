@@ -1,7 +1,7 @@
 defmodule Helyx.Transport.WebSocket.Bounds do
   @moduledoc false
 
-  @path Path.expand("../../../../../../test/fixtures/wire/bounds.json", __DIR__)
+  @path Path.expand("../../../../priv/wire/bounds.json", __DIR__)
   @external_resource @path
   @bounds @path |> File.read!() |> Helyx.JSON.decode() |> elem(1)
   @codes Enum.map(@bounds["error_codes"], &String.to_atom/1)

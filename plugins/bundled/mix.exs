@@ -1,17 +1,29 @@
 defmodule Helyx.Plugins.MixProject do
   use Mix.Project
 
+  @source_url "https://github.com/yakshaverdev/helyx"
+
   def project do
     [
       app: :helyx_plugins,
       version: "0.1.0",
       elixir: "~> 1.19",
+      description: "Bundled plugins, Hub, and WebSocket transport/client for Helyx.",
+      package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       # The test helpers in test/support call ExUnit.Assertions; :ex_unit is
       # not in the default PLT.
       dialyzer: [plt_add_apps: [:ex_unit]] ++ dialyzer_paths(:helyx_plugins)
+    ]
+  end
+
+  defp package do
+    [
+      files: ~w(lib priv mix.exs),
+      licenses: ["MIT"],
+      links: %{"GitHub" => @source_url}
     ]
   end
 
@@ -33,24 +45,21 @@ defmodule Helyx.Plugins.MixProject do
     [extra_applications: [:logger]]
   end
 
-  # clients/ holds client code that is not a Core plugin, such as the TUI
-  # (ADR 0005). The root's test helpers that need only Core are shared, so
-  # that each has one copy.
+  # The root's test helpers that need only Core are shared, so that each has
+  # one copy.
   defp elixirc_paths(:test),
     do: [
       "lib",
-      "clients/tui/lib",
       "test/support",
       Path.expand("../../test/support/shared", __DIR__)
     ]
 
-  defp elixirc_paths(_), do: ["lib", "clients/tui/lib"]
+  defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
     [
-      {:helyx, path: "../.."},
+      helyx_dep(),
       {:req, "~> 0.5"},
-      {:ex_ratatui, "~> 0.14"},
       {:bandit, "~> 1.12.5"},
       {:websock, "~> 0.5.3"},
       {:mint_web_socket, "~> 1.0"},
@@ -70,5 +79,18 @@ defmodule Helyx.Plugins.MixProject do
       {:stream_data, "~> 1.2", only: :test},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
+  end
+
+  defp helyx_dep do
+    if hex_package_build?() or not File.dir?(Path.expand("../../lib/helyx", __DIR__)) do
+      {:helyx, "~> 0.1.0"}
+    else
+      {:helyx, path: "../.."}
+    end
+  end
+
+  defp hex_package_build? do
+    System.get_env("HEX_BUILD") == "1" or
+      Enum.any?(System.argv(), &(&1 in ["hex.build", "hex.publish"]))
   end
 end

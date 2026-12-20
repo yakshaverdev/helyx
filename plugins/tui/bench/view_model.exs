@@ -1,7 +1,7 @@
 # The cost of a long transcript in the TUI view model (#407, #667). Not a
 # test: it prints the numbers, and it asserts only that the streamed reply
 # holds every delta, so each delta frame folds a delta and does not only
-# redraw (#841). Run from plugins/bundled:
+# redraw (#841). Run from plugins/tui:
 #
 #     mix run bench/view_model.exs [cells ...]
 #

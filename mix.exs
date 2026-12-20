@@ -1,11 +1,15 @@
 defmodule Helyx.MixProject do
   use Mix.Project
 
+  @source_url "https://github.com/yakshaverdev/helyx"
+
   def project do
     [
       app: :helyx,
       version: "0.1.0",
       elixir: "~> 1.19",
+      description: "BEAM-native substrate for malleable, agent-native software.",
+      package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -18,6 +22,14 @@ defmodule Helyx.MixProject do
         plt_add_apps: [:ex_unit],
         plt_core_path: Path.join(Mix.Utils.mix_home(), "dialyxir/helyx")
       ]
+    ]
+  end
+
+  defp package do
+    [
+      files: ~w(lib mix.exs README.md),
+      licenses: ["MIT"],
+      links: %{"GitHub" => @source_url}
     ]
   end
 
