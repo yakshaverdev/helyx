@@ -112,9 +112,10 @@ pub fn answer(
 }
 
 /// An op that the bridge has no command for, such as the op of a product
-/// extension, with the params object of the webview as it is.
-pub fn custom(op: &str, params: &serde_json::Value) -> Result<Operation, String> {
-    Operation::custom_json(op, &params.to_string()).map_err(invalid)
+/// extension, with the JSON-encoded params text of the webview checked
+/// directly by the streaming bounded decoder.
+pub fn custom(op: &str, params_json: &str) -> Result<Operation, String> {
+    Operation::custom_json(op, params_json).map_err(invalid)
 }
 
 /// A triage action of the sidebar: `pin`, `unpin`, `snooze` (with
@@ -320,6 +321,18 @@ mod tests {
         assert_eq!(
             search("auth", Some(0)).unwrap_err(),
             Invalid::SearchLimit.text()
+        );
+    }
+
+    #[test]
+    fn custom_op_decodes_json_text_with_bounds() {
+        assert_eq!(
+            custom("todo.add", r#"{"title":"milk"}"#).unwrap().name(),
+            "todo.add"
+        );
+        assert_eq!(
+            custom("todo.add", "[1]").unwrap_err(),
+            Invalid::ParamsNotObject.text()
         );
     }
 }

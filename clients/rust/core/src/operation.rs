@@ -68,8 +68,9 @@ pub const MAX_OP_BYTES: usize = 128;
 /// counts one.
 pub const MAX_PARAMS_VALUES: usize = 65_536 - 8;
 /// The deepest nesting of the params of a custom op, the object of the
-/// params included.
-pub const MAX_PARAMS_DEPTH: usize = 64;
+/// params included: 63 levels, so the enclosing `req` / `res` envelope fits
+/// within the 64-level wire depth bound.
+pub const MAX_PARAMS_DEPTH: usize = 63;
 /// The ops that change what the connection streams. The client keeps their
 /// state (`Client::subscribe`, `Operation::records_subscribe`), so they do
 /// not go as a custom op: the frames of a subscription that the client does

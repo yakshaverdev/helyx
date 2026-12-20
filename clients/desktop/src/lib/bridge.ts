@@ -852,10 +852,12 @@ export function createTauriBridge(): Bridge {
     ) => {
       let send: number;
       try {
-        send = await invoke<number>("invoke_op", { op, params });
+        const paramsJson = JSON.stringify(params);
+        if (typeof paramsJson !== "string") throw new Error("params must be a JSON object");
+        send = await invoke<number>("invoke_op", { op, paramsJson });
       } catch (refused) {
         // The bridge refused the name or the params: nothing went.
-        throw invokeError(String(refused));
+        throw invokeError(refused instanceof Error ? refused.message : String(refused));
       }
       try {
         return (await waitReply(send, "custom", opts?.timeoutMs ?? 315_000)).result as T;
@@ -863,7 +865,13 @@ export function createTauriBridge(): Bridge {
         throw invokeError(failed instanceof Error ? failed.message : String(failed));
       }
     },
-    invokeOp: (op, params = {}) => invoke<number>("invoke_op", { op, params }),
+    invokeOp: (op, params = {}) => {
+      const paramsJson = JSON.stringify(params);
+      if (typeof paramsJson !== "string") {
+        return Promise.reject(new Error("params must be a JSON object"));
+      }
+      return invoke<number>("invoke_op", { op, paramsJson });
+    },
     connectPair: (link) => invoke<PairedServer>("connect_pair", { link }),
     selectServer: (target) =>
       invoke("select_server", { kind: target.kind, name: target.kind === "paired" ? target.name : null }),

@@ -274,10 +274,10 @@ describe("the Tauri bridge", () => {
       { send: 1, seq: 2, kind: "custom", op: "todo.add", result: { item_id: 4 } },
     );
     const added = await bridge.invoke<{ item_id: number }>("todo.add", { title: "milk" });
-    expect(calls[0]).toEqual({ command: "invoke_op", args: { op: "todo.add", params: { title: "milk" } } });
+    expect(calls[0]).toEqual({ command: "invoke_op", args: { op: "todo.add", paramsJson: '{"title":"milk"}' } });
     expect(added.item_id).toBe(4);
     await expect(bridge.invoke("todo.list")).resolves.toEqual({ items: [] });
-    expect(last()).toEqual({ command: "invoke_op", args: { op: "todo.list", params: {} } });
+    expect(last()).toEqual({ command: "invoke_op", args: { op: "todo.list", paramsJson: "{}" } });
     await expect(bridge.invokeOp("todo.clear")).resolves.toBe(3);
   });
 

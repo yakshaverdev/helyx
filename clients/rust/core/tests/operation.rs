@@ -1539,6 +1539,31 @@ fn a_custom_op_checks_its_params_at_the_bounds_of_a_request() {
 }
 
 #[test]
+fn a_custom_op_at_the_depth_limit_round_trips_through_wire_decode() {
+    let nested = (1..MAX_PARAMS_DEPTH).fold(Json::Object(vec![]), |inner, _| {
+        Json::Object(vec![("k".into(), inner)])
+    });
+    let op = Operation::custom("todo.echo", nested.clone()).unwrap();
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client.perform(op).unwrap();
+    let res = format!(
+        r#"{{"type":"res","id":"{id}","ok":true,"result":{}}}"#,
+        nested.encode()
+    );
+    assert_eq!(
+        client.receive(&res).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Custom {
+                op: "todo.echo".into(),
+                result: nested,
+            }),
+        }]
+    );
+}
+
+#[test]
 fn the_largest_params_of_a_custom_op_fit_the_request_of_the_longest_id() {
     // `{"type":"req","id":"<20 digits>","op":"x.y","params":{"k":"..."}}`.
     let around = r#"{"type":"req","id":"","op":"x.y","params":{"k":""}}"#.len() + 20;
