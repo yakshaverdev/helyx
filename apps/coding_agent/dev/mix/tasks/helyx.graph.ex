@@ -23,7 +23,7 @@ defmodule Mix.Tasks.Helyx.Graph do
   @compile {:no_warn_undefined, :xref}
   @dialyzer {:nowarn_function, calls: 0}
 
-  @apps [:helyx, :helyx_plugins, :coding_agent]
+  @apps [:helyx, :helyx_plugins, :helyx_tui, :coding_agent]
   @core :helyx_graph
   @turn_timeout_ms 10_000
   @callbacks [:init, :handle_call, :handle_cast, :handle_info, :handle_continue]
