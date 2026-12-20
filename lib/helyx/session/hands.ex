@@ -115,10 +115,14 @@ defmodule Helyx.Session.Hands do
   def disable_plugins(hands, disabled),
     do: GenServer.call(hands, {:disable_plugins, disabled}, :infinity)
 
-  @doc "Replaces the hands' cached hook map with the current active hooks of Core."
-  @spec sync_hooks(pid(), %{Helyx.Hook.point() => [{module(), pos_integer()}]}) :: :ok
-  def sync_hooks(hands, hooks),
-    do: GenServer.call(hands, {:sync_hooks, hooks}, :infinity)
+  @doc "Replaces the hands' cached tool and hook maps with the current active tables."
+  @spec sync_plugins(
+          pid(),
+          %{String.t() => module()},
+          %{Helyx.Hook.point() => [{module(), pos_integer()}]}
+        ) :: :ok
+  def sync_plugins(hands, tools, hooks),
+    do: GenServer.call(hands, {:sync_plugins, tools, hooks}, :infinity)
 
   @impl true
   def init(%State{} = state) do
@@ -257,8 +261,8 @@ defmodule Helyx.Session.Hands do
     {:reply, call_ids, state}
   end
 
-  defp call({:sync_hooks, hooks}, _from, state) do
-    {:reply, :ok, %{state | hooks: hooks}}
+  defp call({:sync_plugins, tools, hooks}, _from, state) do
+    {:reply, :ok, %{state | tools: tools, hooks: hooks}}
   end
 
   defp call_id_of({:call, call_id}), do: call_id

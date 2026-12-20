@@ -4,7 +4,8 @@ defmodule Helyx.Session.ToolRegistry do
 
   alias Helyx.Session.ToolSpecs
 
-  defstruct fixed: %{},
+  defstruct all_fixed: %{},
+            fixed: %{},
             groups: %{},
             announced: %{},
             sources: [],
@@ -15,6 +16,7 @@ defmodule Helyx.Session.ToolRegistry do
             tools: %{}
 
   @type t :: %__MODULE__{
+          all_fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           groups: %{{module(), String.t()} => %{state: term(), entries: [map()]}},
           announced: %{module() => [String.t()]},
@@ -39,7 +41,7 @@ defmodule Helyx.Session.ToolRegistry do
     fixed =
       Map.new(tools, fn {tool, spec} -> {spec.name, {tool, spec, spec.name in concurrent}} end)
 
-    derive(%__MODULE__{fixed: fixed, sources: sources})
+    derive(%__MODULE__{all_fixed: fixed, fixed: fixed, sources: sources})
   end
 
   def modules(%__MODULE__{} = registry),
@@ -47,7 +49,7 @@ defmodule Helyx.Session.ToolRegistry do
 
   def disable(%__MODULE__{} = registry, disabled) do
     fixed =
-      Map.reject(registry.fixed, fn {_name, {tool, _spec, _concurrent?}} ->
+      Map.reject(registry.all_fixed, fn {_name, {tool, _spec, _concurrent?}} ->
         MapSet.member?(disabled, tool)
       end)
 
@@ -69,6 +71,17 @@ defmodule Helyx.Session.ToolRegistry do
 
     registry = %{registry | fixed: fixed, sources: sources, groups: groups, announced: announced}
     if changed?, do: changed(registry), else: registry
+  end
+
+  def refresh_fixed(%__MODULE__{} = registry, disabled) do
+    fixed =
+      Map.reject(registry.all_fixed, fn {_name, {tool, _spec, _concurrent?}} ->
+        MapSet.member?(disabled, tool)
+      end)
+
+    if fixed != registry.fixed,
+      do: changed(%{registry | fixed: fixed}),
+      else: registry
   end
 
   defp derive(registry) do

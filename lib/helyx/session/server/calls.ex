@@ -2,7 +2,7 @@ defmodule Helyx.Session.Server.Calls do
   @moduledoc false
 
   alias Helyx.{Message, ModelRef}
-  alias Helyx.Session.{Hands, History, Input, ToolRegistry, Turn}
+  alias Helyx.Session.{Hands, History, Input, Sync, ToolRegistry, Turn}
   alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Prepare, Records}
   alias Helyx.Session.Server.{Sources, State, TurnLoop, UIBlocks, Wait}
 
@@ -135,6 +135,7 @@ defmodule Helyx.Session.Server.Calls do
   defp disable_plugins(state, disabled) do
     old_version = state.registry.version
     old_specs = state.registry.specs
+    old_memory = state.plugins.memory
     registry = ToolRegistry.disable(state.registry, disabled)
     plugins = State.disable_plugins(state.plugins, disabled)
     sources = Map.reject(state.sources, fn {_pid, plugin} -> MapSet.member?(disabled, plugin) end)
@@ -144,6 +145,7 @@ defmodule Helyx.Session.Server.Calls do
 
     plugins_changed? = plugins != state.plugins
     state = %{state | registry: registry, plugins: plugins, sources: sources}
+    state = if old_memory != nil and plugins.memory == nil, do: Sync.close(state), else: state
     state = if plugins_changed?, do: stop_prepare(state), else: state
     state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
     state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
@@ -154,7 +156,13 @@ defmodule Helyx.Session.Server.Calls do
   end
 
   defp refresh_plugins(%State{core: core} = state) do
-    if state.hands != nil, do: Hands.sync_hooks(state.hands, Helyx.Core.hooks(core))
+    old_specs = state.registry.specs
+    old_memory = state.plugins.memory
+    registry = ToolRegistry.refresh_fixed(state.registry, Helyx.Core.disabled_plugins(core))
+
+    if state.hands != nil do
+      Hands.sync_plugins(state.hands, ToolRegistry.modules(registry), Helyx.Core.hooks(core))
+    end
 
     plugins = %{
       model_context:
@@ -164,7 +172,12 @@ defmodule Helyx.Session.Server.Calls do
       memory: state.plugins.memory || List.first(Helyx.Core.plugins(core, Helyx.Memory))
     }
 
-    %{state | plugins: plugins}
+    state = %{state | registry: registry, plugins: plugins}
+    state = if old_memory == nil and plugins.memory != nil, do: Sync.open(state), else: state
+
+    if registry.specs != old_specs,
+      do: close_idle_provider(state),
+      else: state
   end
 
   defp stop_prepare(%State{phase: %{turn: %Turn{prepare: {ref, pid, _messages}}}} = state) do

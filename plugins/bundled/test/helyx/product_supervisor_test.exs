@@ -373,5 +373,32 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert ctx.module.version() == 1
     end
+
+    test "rejects computed @compile {:autoload, @load} before compilation", ctx do
+      server = start(safe_mode: true)
+
+      ctx.write.("""
+      @load true
+      @compile {:autoload, @load}
+      def version, do: 2
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:compile_option_not_allowed, :autoload}} =
+                 ProductSupervisor.reload_module(server, ctx.path)
+      end)
+
+      assert ctx.module.version() == 1
+    end
+
+    test "enters safe mode when a child spec raises during Supervisor.start_link" do
+      {server, _log} =
+        with_log(fn ->
+          start(children: fn -> [Helyx.ProductSupervisorTest.NonexistentChildModule] end)
+        end)
+
+      assert Process.alive?(server)
+      assert %{mode: :safe, running: false} = ProductSupervisor.status(server)
+    end
   end
 end

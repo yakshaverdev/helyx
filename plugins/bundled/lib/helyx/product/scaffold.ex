@@ -275,9 +275,9 @@ defmodule Helyx.Product.Scaffold do
         ])
       end
 
-      @doc "The product's own plugins, omitted on bare start and disabled in safe mode."
+      @doc "The product's own plugins (including compiled ejected replacements), omitted on bare start and disabled in safe mode."
       @spec product_plugins() :: [module()]
-      def product_plugins, do: [#{p.mod}.Plugin]
+      def product_plugins, do: Enum.uniq([#{p.mod}.Plugin | Helyx.Eject.selected_modules(@root)])
 
       @doc \"\"\"
       The plugins of the ordinary domain Core. Developer tools (`Bash`, `Edit`,

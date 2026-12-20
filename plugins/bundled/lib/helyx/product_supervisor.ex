@@ -149,7 +149,7 @@ defmodule Helyx.ProductSupervisor do
     opts = [strategy: :one_for_one] ++ state.intensity
 
     with {:ok, specs} <- resolve_children(state.children),
-         {:ok, sup} <- Supervisor.start_link(specs, opts) do
+         {:ok, sup} <- start_sup(specs, opts) do
       case enable_product_plugins(state) do
         :ok ->
           {:ok, %{state | sup: sup}}
@@ -164,6 +164,14 @@ defmodule Helyx.ProductSupervisor do
         disable_product_plugins(state)
         {{:error, reason}, fail(state, {:start_failed, reason})}
     end
+  end
+
+  defp start_sup(specs, opts) do
+    Supervisor.start_link(specs, opts)
+  rescue
+    exception -> {:error, {:exception, exception}}
+  catch
+    kind, reason -> {:error, {kind, reason}}
   end
 
   defp resolve_children(children) when is_list(children) do
@@ -258,8 +266,10 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  # Reject `@compile {:autoload, true}` before `compile_to_path/3` so compiling a
-  # candidate file cannot mutate loaded code ahead of `atomic_load/1`.
+  # Reject any `@compile` autoload option whose value is not literal `false`
+  # (including computed expressions like `@compile {:autoload, @load}`) before
+  # `compile_to_path/3` so compilation cannot mutate loaded code ahead of
+  # `atomic_load/1`.
   defp check_no_autoload(quoted) do
     {_, found?} =
       Macro.prewalk(quoted, false, fn
@@ -276,8 +286,10 @@ defmodule Helyx.ProductSupervisor do
   defp autoload_opt?(args) when is_list(args), do: Enum.any?(args, &autoload_arg?/1)
   defp autoload_opt?(_other), do: false
 
-  defp autoload_arg?({:autoload, true}), do: true
-  defp autoload_arg?({:{}, _meta, [:autoload, true]}), do: true
+  defp autoload_arg?({:autoload, false}), do: false
+  defp autoload_arg?({:autoload, _val}), do: true
+  defp autoload_arg?({:{}, _meta, [:autoload, false]}), do: false
+  defp autoload_arg?({:{}, _meta, [:autoload, _val]}), do: true
   defp autoload_arg?(list) when is_list(list), do: Enum.any?(list, &autoload_arg?/1)
   defp autoload_arg?(_other), do: false
 

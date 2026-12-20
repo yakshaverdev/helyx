@@ -330,4 +330,31 @@ defmodule Helyx.EjectTest do
       assert Eject.select(dir, plugins) == plugins
     end)
   end
+
+  test "does not rewrite references to external child modules defined in other files", %{
+    tmp_dir: dir
+  } do
+    src = Path.join(dir, "web.ex")
+
+    File.write!(src, """
+    defmodule Helyx.Tool.Web do
+      alias Helyx.Tool.Web.Text
+      def run, do: Text.clean("ok")
+    end
+    """)
+
+    repo = Path.join(dir, "repo")
+    File.mkdir_p!(repo)
+
+    assert {:ok, entry} =
+             Eject.eject(repo, "tool/web",
+               pieces: %{"tool/web" => src},
+               module: "Acme.Ejected.Tool.Web",
+               approve: fn _ -> :allow end
+             )
+
+    content = File.read!(Path.join(repo, entry.destination))
+    assert content =~ "defmodule Acme.Ejected.Tool.Web do"
+    assert content =~ "alias Helyx.Tool.Web.Text"
+  end
 end

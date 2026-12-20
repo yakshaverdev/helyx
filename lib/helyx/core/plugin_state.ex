@@ -110,6 +110,10 @@ defmodule Helyx.Core.PluginState do
            hooks: hooks
        }}
     end
+  rescue
+    exception -> {:error, {:plugin_callback_failed, exception}}
+  catch
+    kind, reason -> {:error, {:plugin_callback_failed, {kind, reason}}}
   end
 
   defp providers(%{Helyx.Provider => providers}), do: {:ok, providers}

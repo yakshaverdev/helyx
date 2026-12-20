@@ -143,6 +143,19 @@ defmodule Helyx.Eject do
     end
   end
 
+  @doc """
+  Returns the compiled ejected product modules recorded in
+  `<repo_root>/.helyx/ejected.json`. Returns `[]` on missing or invalid
+  manifests so boot and safe mode never crash on a corrupt manifest.
+  """
+  @spec selected_modules(Path.t()) :: [module()]
+  def selected_modules(repo_root) do
+    case read_manifest(Path.expand(repo_root)) do
+      {:ok, entries} -> entries |> overrides() |> Map.values() |> Enum.uniq()
+      {:error, _reason} -> []
+    end
+  end
+
   defp overrides(entries) do
     Enum.reduce(entries, %{}, fn entry, acc ->
       with orig when is_binary(orig) <- Map.get(entry, :original_module),
@@ -322,13 +335,27 @@ defmodule Helyx.Eject do
   defp prepare_content(raw, source, _ext, target_module) do
     with {:ok, ast} <- Code.string_to_quoted(raw, file: source),
          [_ | _] = mods <- top_level_modules(ast),
-         [primary | rest] = Enum.sort_by(mods, &byte_size/1),
+         {primary, rest} = pick_primary(mods),
          {:ok, rewritten} <- rewrite_modules(raw, primary, rest, target_module),
          {:ok, _parsed} <- Code.string_to_quoted(rewritten, file: source) do
       {:ok, rewritten, primary}
     else
       _ -> {:error, :invalid_source}
     end
+  end
+
+  # Prefer a module that is the namespace root of every other module in the file;
+  # otherwise keep the first module declared in source order.
+  defp pick_primary([single]), do: {single, []}
+
+  defp pick_primary([first | _] = mods) do
+    root =
+      Enum.find(mods, first, fn candidate ->
+        prefix = candidate <> "."
+        Enum.all?(mods, &(&1 == candidate or String.starts_with?(&1, prefix)))
+      end)
+
+    {root, List.delete(mods, root)}
   end
 
   defp top_level_modules({:__block__, _meta, exprs}),
@@ -358,7 +385,9 @@ defmodule Helyx.Eject do
       decl_pattern = ~r/^defmodule\s+(?:Elixir\.)?#{Regex.escape(old)}\s+do\b/m
 
       if Regex.match?(decl_pattern, acc) do
-        ref_pattern = ~r/(?<![A-Za-z0-9_.])(?:Elixir\.)?#{Regex.escape(old)}(?![A-Za-z0-9_])/
+        ref_pattern =
+          ~r/(?<![A-Za-z0-9_.])(?:Elixir\.)?#{Regex.escape(old)}(?![A-Za-z0-9_]|\.[A-Z])/
+
         {:cont, {:ok, Regex.replace(ref_pattern, acc, new)}}
       else
         {:halt, {:error, :invalid_source}}

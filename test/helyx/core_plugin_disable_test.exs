@@ -88,6 +88,38 @@ defmodule Helyx.CorePluginDisableTest do
     def before_tool(_call), do: :allow
   end
 
+  defmodule RaisingProvider do
+    @behaviour Helyx.Provider
+
+    @impl true
+    def id, do: raise("boom in id/0")
+
+    @impl true
+    def init(_model, _opts, _context), do: {:ok, :ready}
+
+    @impl true
+    def request(_req, from, state), do: {:ok, [{:reply, from, :ok}], state}
+
+    @impl true
+    def info(_model, state), do: {:ok, [], state}
+  end
+
+  defmodule ProbeMemory do
+    @behaviour Helyx.Memory
+
+    @impl true
+    def recall(_query, _opts), do: {:ok, []}
+
+    @impl true
+    def sync(entries, opts) do
+      if pid = Process.whereis(:"probe_mem_#{opts[:core]}") do
+        send(pid, {:memory_synced, length(entries)})
+      end
+
+      :ok
+    end
+  end
+
   defmodule HangingProvider do
     @behaviour Helyx.Provider
 
@@ -349,5 +381,55 @@ defmodule Helyx.CorePluginDisableTest do
 
     assert snap.queue.running == 0
     assert snap.queue.waiting == 0
+  end
+
+  test "enable_plugins/2 rescues raising plugin callbacks without resetting disabled_plugins" do
+    core = start_core([ScriptProvider, ProductTool])
+    ps_before = Process.whereis(Helyx.Core.PluginState.server_name(core))
+
+    assert :ok = Helyx.Core.disable_plugins(core, [ProductTool])
+    assert Helyx.Core.plugin_disabled?(core, ProductTool)
+
+    assert {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}} =
+             Helyx.Core.enable_plugins(core, [RaisingProvider])
+
+    assert Process.whereis(Helyx.Core.PluginState.server_name(core)) == ps_before
+    assert Helyx.Core.plugin_disabled?(core, ProductTool)
+    refute ProductTool in Helyx.Core.plugins(core, Helyx.Tool)
+  end
+
+  test "enable_plugins/2 restores disabled fixed tools into an already-open session" do
+    core = start_core([ScriptProvider, ProductTool])
+    call = %ToolCall{id: "c1", name: "product_greet", arguments: %{}}
+
+    {:ok, session} = Session.start(core, model: scripted_model([[call], ["done"]]))
+    {:ok, _snap, _ref} = Session.subscribe(session)
+
+    assert :ok = Helyx.Core.disable_plugins(core, [ProductTool])
+    assert :ok = Helyx.Core.enable_plugins(core, [ProductTool])
+
+    assert :ok = Session.prompt(session, "call restored tool")
+    assert_receive {:helyx_event, %{type: :tool_execution_end, data: %{message: msg}}}, 5_000
+    refute msg.is_error
+    assert Message.text(msg) == "hello from product"
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+  end
+
+  test "disabling a memory plugin stops the live sync worker so subsequent turns do not sync" do
+    core = start_core([ScriptProvider, ProbeMemory])
+    Process.register(self(), :"probe_mem_#{core}")
+
+    {:ok, session} = Session.start(core, model: scripted_model([["first"], ["second"]]))
+    {:ok, _snap, _ref} = Session.subscribe(session)
+
+    assert :ok = Session.prompt(session, "one")
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+    assert_receive {:memory_synced, _count}, 5_000
+
+    assert :ok = Helyx.Core.disable_plugins(core, [ProbeMemory])
+
+    assert :ok = Session.prompt(session, "two")
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+    refute_receive {:memory_synced, _count}, 100
   end
 end
