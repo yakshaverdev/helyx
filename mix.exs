@@ -14,12 +14,13 @@ defmodule Helyx.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: aliases(),
-      # The shared test helpers in test/support call ExUnit.Assertions;
-      # :ex_unit is not in the default PLT. The projects run Dialyzer in
+      # The Mix task calls Mix.Task.run/1 and Mix.raise/1, and the shared
+      # test helpers in test/support call ExUnit.Assertions; neither app is
+      # in the default PLT. The projects run Dialyzer in
       # parallel, and Dialyxir writes a core PLT with no lock, so each
       # project has its own core PLT folder.
       dialyzer: [
-        plt_add_apps: [:ex_unit],
+        plt_add_apps: [:mix, :ex_unit],
         plt_core_path: Path.join(Mix.Utils.mix_home(), "dialyxir/helyx")
       ]
     ]
