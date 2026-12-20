@@ -22,6 +22,70 @@ defmodule Helyx.Transport.WebSocket.Ops do
     "actor" => {:optional, :actor}
   }
 
+  @start_params %{
+    "cwd" => {:required, :string},
+    "model" => {:optional, :string},
+    "effort" => {:optional, :effort},
+    "permission_mode" => {:optional, :permission_mode},
+    "interaction_mode" => {:optional, :interaction_mode}
+  }
+
+  @coding_ops %{
+    "worktrees.list" => [params: %{"cwd" => {:required, :string}}],
+    "worktrees.remove" => [
+      params: %{"path" => {:required, :string}, "force" => {:optional, :bool}}
+    ],
+    "git.diff" => [
+      params: %{
+        "cwd" => {:required, :string},
+        "scope" => {:optional, :scope},
+        "base" => {:optional, :string}
+      },
+      slot: true
+    ],
+    "git.commit" => [
+      params: %{
+        "cwd" => {:required, :string},
+        "message" => {:required, :string},
+        "paths" => {:optional, :strings}
+      }
+    ],
+    "git.push" => [params: %{"cwd" => {:required, :string}}],
+    "checkpoints.list" => [params: %{"session" => {:required, :string}}],
+    "checkpoints.diff" => [
+      params: %{
+        "session" => {:required, :string},
+        "from" => {:required, :string},
+        "to" => {:optional, :string}
+      },
+      slot: true
+    ],
+    "checkpoints.restore" => [
+      params: %{"session" => {:required, :string}, "turn_id" => {:required, :string}}
+    ],
+    "files.tree" => [
+      params: %{
+        "cwd" => {:required, :string},
+        "prefix" => {:optional, :string},
+        "max_entries" => {:optional, :int}
+      },
+      slot: true,
+      deadline: @files_ms
+    ],
+    "files.read" => [
+      params: %{
+        "cwd" => {:required, :string},
+        "path" => {:required, :string},
+        "offset" => {:optional, :int},
+        "limit" => {:optional, :int}
+      },
+      slot: true,
+      deadline: @files_ms
+    ]
+  }
+
+  @coding_op_names Map.keys(@coding_ops)
+
   @hub_ops ~w(hub.me hub.records.get hub.records.update hub.records.delete
               hub.records.search hub.projects.list hub.projects.create
               hub.projects.update hub.projects.delete hub.tokens.list hub.tokens.revoke
@@ -30,6 +94,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
               session.organize)
 
   @ops Map.new(@hub_ops, &{&1, [run: true]})
+       |> Map.merge(@coding_ops)
        |> Map.merge(%{
          "sessions.live" => [params: nil, result: true],
          "providers.list" => [params: %{}],
@@ -65,51 +130,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
            }
          ],
          "start" => [
-           params: %{
-             "cwd" => {:required, :string},
-             "model" => {:optional, :string},
-             "effort" => {:optional, :effort},
-             "worktree" => {:optional, :worktree},
-             "permission_mode" => {:optional, :permission_mode},
-             "interaction_mode" => {:optional, :interaction_mode}
-           },
+           params: @start_params,
            deadline: :infinity,
            result: true,
            release: true
          ],
          "resume" => [params: nil, deadline: :infinity, result: true, release: true],
-         "worktrees.list" => [params: %{"cwd" => {:required, :string}}],
-         "worktrees.remove" => [
-           params: %{"path" => {:required, :string}, "force" => {:optional, :bool}}
-         ],
-         "git.diff" => [
-           params: %{
-             "cwd" => {:required, :string},
-             "scope" => {:optional, :scope},
-             "base" => {:optional, :string}
-           },
-           slot: true
-         ],
-         "git.commit" => [
-           params: %{
-             "cwd" => {:required, :string},
-             "message" => {:required, :string},
-             "paths" => {:optional, :strings}
-           }
-         ],
-         "git.push" => [params: %{"cwd" => {:required, :string}}],
-         "checkpoints.list" => [params: %{"session" => {:required, :string}}],
-         "checkpoints.diff" => [
-           params: %{
-             "session" => {:required, :string},
-             "from" => {:required, :string},
-             "to" => {:optional, :string}
-           },
-           slot: true
-         ],
-         "checkpoints.restore" => [
-           params: %{"session" => {:required, :string}, "turn_id" => {:required, :string}}
-         ],
          "voice.transcribe" => [
            params: %{
              "audio" => {:required, :audio},
@@ -139,25 +165,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
            }
          ],
          "push.unregister" => [params: %{"device_id" => {:required, :string}}],
-         "files.tree" => [
-           params: %{
-             "cwd" => {:required, :string},
-             "prefix" => {:optional, :string},
-             "max_entries" => {:optional, :int}
-           },
-           slot: true,
-           deadline: @files_ms
-         ],
-         "files.read" => [
-           params: %{
-             "cwd" => {:required, :string},
-             "path" => {:required, :string},
-             "offset" => {:optional, :int},
-             "limit" => {:optional, :int}
-           },
-           slot: true,
-           deadline: @files_ms
-         ],
          "prompt" => [params: @prompt_params],
          "steer" => [params: @prompt_params],
          "follow_up" => [params: @prompt_params],
@@ -238,6 +245,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
     interaction_mode: Map.new(Helyx.Session.Input.interaction_modes(), &{Atom.to_string(&1), &1})
   }
 
+  @doc "The coding operations enabled only when `:coding` is true."
+  @spec coding_ops() :: [String.t()]
+  def coding_ops, do: @coding_op_names
+
   @spec deadline(String.t()) :: pos_integer() | :infinity
   def deadline(op), do: Keyword.get(facts(op), :deadline, Bounds.deadline(op))
 
@@ -303,16 +314,28 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @doc """
   The checked call of `op` for a connection of `env`, `%{core: core, push:
-  push}`: the push ops go to the `Helyx.Push` server of the transport, and
-  every other op to `check/3` or `check/4`.
+  push, mobile: mobile, coding: coding}`: the push ops go to the `Helyx.Push`
+  server of the transport, the mobile ops to `Helyx.MobileBundle`, and every
+  other op to `check/3` or `check/4` (with coding ops enabled only when
+  `coding: true`).
   """
   def bind(env, op, params) when op in @mobile_ops, do: mobile(env.mobile, op, params)
   def bind(env, op, params) when op in @push_ops, do: push(env.push, op, params)
-  def bind(env, op, params), do: check(env.core, op, params)
+  def bind(env, op, params), do: bind_core(env, op, params, nil)
 
   def bind(env, op, params, _load) when op in @mobile_ops, do: mobile(env.mobile, op, params)
   def bind(env, op, params, _load) when op in @push_ops, do: push(env.push, op, params)
-  def bind(env, op, params, load), do: check(env.core, op, params, load)
+  def bind(env, op, params, load), do: bind_core(env, op, params, load)
+
+  defp bind_core(env, op, params, load) do
+    coding? = Map.get(env, :coding, false)
+
+    cond do
+      not coding? and is_map_key(@coding_ops, op) -> :unknown_op
+      is_nil(load) -> check_op(env.core, op, params, coding?)
+      true -> check_op(env.core, op, params, load, coding?)
+    end
+  end
 
   defp mobile(config, op, params) do
     with {:ok, spec} <- params_spec(op),
@@ -370,13 +393,38 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  def check(core, "sessions.live", params) do
+  def check(core, op, params), do: check_op(core, op, params, false)
+
+  def check(core, op, params, load), do: check_op(core, op, params, load, false)
+
+  defp check_op(core, op, params, _coding?) when op in ~w(sessions.live resume compact answer),
+    do: check_special(core, op, params)
+
+  defp check_op(core, op, params, coding?) do
+    with {:ok, spec} <- params_spec(op, coding?),
+         {:ok, values} <- typed(core, spec, params) do
+      {:ok, call(core, op, values)}
+    end
+  end
+
+  defp check_op(core, op, params, _load, _coding?)
+       when op in ~w(sessions.live resume compact answer),
+       do: check_special(core, op, params)
+
+  defp check_op(core, op, params, load, coding?) do
+    with {:ok, spec} <- params_spec(op, coding?),
+         {:ok, values} <- typed(core, spec, params) do
+      {:ok, call(core, op, values, load)}
+    end
+  end
+
+  defp check_special(core, "sessions.live", params) do
     with :ok <- keys(params, [], []) do
       {:ok, fn -> {:ok, %{"sessions" => Enum.map(Helyx.Sessions.list_live(core), &live/1)}} end}
     end
   end
 
-  def check(core, "resume", params) do
+  defp check_special(core, "resume", params) do
     with {:ok, opts} <- resume_opts(params),
          do:
            {:ok,
@@ -387,7 +435,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
             end}
   end
 
-  def check(core, "compact", params) do
+  defp check_special(core, "compact", params) do
     with :ok <- keys(params, ~w(session), ~w(text)),
          {:ok, session} <- session(core, params),
          {:ok, text} <- string(Map.get(params, "text", "")),
@@ -395,7 +443,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   end
 
   # Validate answer bounds before spawning the worker so oversized answers are never retained.
-  def check(core, "answer", params) do
+  defp check_special(core, "answer", params) do
     with :ok <- keys(params, ~w(session ask_id answer), ~w(actor)),
          {:ok, session} <- session(core, params),
          {:ok, ask_id} <- string(params["ask_id"]),
@@ -407,23 +455,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
         :ok -> {:ok, fn -> Session.answer(session, ask_id, answer, opts) end}
         error -> {:ok, fn -> error end}
       end
-    end
-  end
-
-  def check(core, op, params) do
-    with {:ok, spec} <- params_spec(op),
-         {:ok, values} <- typed(core, spec, params) do
-      {:ok, call(core, op, values)}
-    end
-  end
-
-  def check(core, op, params, _load) when op in ~w(sessions.live resume compact answer),
-    do: check(core, op, params)
-
-  def check(core, op, params, load) do
-    with {:ok, spec} <- params_spec(op),
-         {:ok, values} <- typed(core, spec, params) do
-      {:ok, call(core, op, values, load)}
     end
   end
 
@@ -664,7 +695,14 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp params_spec(op) do
+  defp params_spec(op, coding? \\ false)
+
+  defp params_spec("start", true),
+    do: {:ok, Map.put(@start_params, "worktree", {:optional, :worktree})}
+
+  defp params_spec(op, false) when is_map_key(@coding_ops, op), do: :unknown_op
+
+  defp params_spec(op, _coding?) do
     case Map.fetch(@ops, op) do
       {:ok, facts} ->
         case Keyword.fetch(facts, :params) do
@@ -1065,5 +1103,5 @@ defmodule Helyx.Transport.WebSocket.Ops do
     do: {:error, Atom.to_string(code), String.replace(Atom.to_string(code), "_", " ")}
 
   defp fact(op, key), do: Keyword.get(facts(op), key, false)
-  defp facts(op), do: Map.fetch!(@ops, op)
+  defp facts(op), do: Map.get(@ops, op, [])
 end

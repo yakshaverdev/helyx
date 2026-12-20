@@ -23,7 +23,7 @@ defmodule Helyx.Transport.WebSocketWorktreeTest do
 
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
-    transport = start_supervised!({WebSocket, core: core, port: 0})
+    transport = start_supervised!({WebSocket, core: core, port: 0, coding: true})
     repo = Path.join(dir, "repo")
     File.mkdir_p!(repo)
     git!(repo, ["init"])
