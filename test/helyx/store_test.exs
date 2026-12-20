@@ -106,6 +106,31 @@ defmodule Helyx.StoreTest do
         end
       end
     end
+
+    test "rejects symlinks at helyx.db or sidecars without modifying target permissions", %{
+      tmp_dir: tmp
+    } do
+      Process.flag(:trap_exit, true)
+
+      target = Path.join(tmp, "target.txt")
+      File.write!(target, "keep")
+      File.chmod!(target, 0o644)
+
+      db_sym_dir = Path.join(tmp, "db_sym")
+      File.mkdir!(db_sym_dir)
+      File.ln_s!(target, Store.db_path(db_sym_dir))
+
+      assert {:error, :not_regular} = Store.start_link(dir: db_sym_dir)
+      assert Bitwise.band(File.stat!(target).mode, 0o777) == 0o644
+
+      journal_sym_dir = Path.join(tmp, "journal_sym")
+      File.mkdir!(journal_sym_dir)
+      File.ln_s!(target, Store.db_path(journal_sym_dir) <> "-journal")
+
+      assert {:error, :not_regular} = Store.start_link(dir: journal_sym_dir)
+      assert Bitwise.band(File.stat!(target).mode, 0o777) == 0o644
+      refute File.exists?(Store.db_path(journal_sym_dir))
+    end
   end
 
   describe "create_session and uniqueness" do

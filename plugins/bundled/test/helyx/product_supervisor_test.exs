@@ -653,6 +653,49 @@ defmodule Helyx.ProductSupervisorTest do
 
       refute :code.is_loaded(outside)
     end
+
+    test "rejects forbidden defmodule declarations before executing module bodies", %{
+      tmp_dir: dir
+    } do
+      server = start(safe_mode: true, namespace: FakeProduct)
+      marker = Path.join(dir, "side_effect_ran")
+
+      evil_path = Path.join(dir, "evil_side_effect.ex")
+
+      File.write!(evil_path, """
+      defmodule Helyx.EvilSideEffect do
+        File.write!(#{inspect(marker)}, "ran")
+        def evil, do: :pwned
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:forbidden_module, [Helyx.EvilSideEffect]}} =
+                 ProductSupervisor.reload_module(server, evil_path)
+      end)
+
+      refute File.exists?(marker)
+      refute :code.is_loaded(Helyx.EvilSideEffect)
+
+      nested_evil_path = Path.join(dir, "nested_evil.ex")
+
+      File.write!(nested_evil_path, """
+      defmodule FakeProduct.Outer do
+        File.write!(#{inspect(marker)}, "outer ran")
+        defmodule Elixir.Helyx.NestedEvil do
+          File.write!(#{inspect(marker)}, "nested ran")
+        end
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:forbidden_module, [Helyx.NestedEvil]}} =
+                 ProductSupervisor.reload_module(server, nested_evil_path)
+      end)
+
+      refute File.exists?(marker)
+      refute :code.is_loaded(Helyx.NestedEvil)
+    end
   end
 
   describe "sanitized logging" do

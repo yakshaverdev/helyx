@@ -657,21 +657,38 @@ defmodule Helyx.Store do
   defp prepare_file(path) when path in [":memory:", ""], do: :ok
 
   defp prepare_file(path) do
-    case File.lstat(path) do
-      {:ok, %File.Stat{type: :regular}} ->
-        restrict_db_files(path)
+    with :ok <- restrict_db_files(path) do
+      case File.lstat(path) do
+        {:ok, %File.Stat{type: :regular}} -> :ok
+        {:error, :enoent} -> create_private_file(path)
+        {:ok, _other} -> {:error, :not_regular}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
 
-      {:error, :enoent} ->
-        with :ok <- File.mkdir_p(Path.dirname(path)),
-             :ok <- File.touch(path) do
-          File.chmod(path, 0o600)
+  defp create_private_file(path) do
+    parent = Path.dirname(path)
+    token = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    tmp_dir = Path.join(parent, ".helyx-init-" <> token)
+    tmp_file = Path.join(tmp_dir, "db")
+
+    with :ok <- File.mkdir_p(parent),
+         :ok <- File.mkdir(tmp_dir) do
+      try do
+        with :ok <- File.chmod(tmp_dir, 0o700),
+             :ok <- File.touch(tmp_file),
+             :ok <- File.chmod(tmp_file, 0o600) do
+          case File.ln(tmp_file, path) do
+            :ok -> :ok
+            {:error, :eexist} -> restrict_path(path)
+            {:error, reason} -> {:error, reason}
+          end
         end
-
-      {:ok, _other} ->
-        {:error, :not_regular}
-
-      {:error, reason} ->
-        {:error, reason}
+      after
+        _ = File.rm(tmp_file)
+        _ = File.rmdir(tmp_dir)
+      end
     end
   end
 
@@ -679,12 +696,27 @@ defmodule Helyx.Store do
 
   defp restrict_db_files(path) do
     Enum.reduce_while(["" | @sidecars], :ok, fn suffix, :ok ->
-      case File.chmod(path <> suffix, 0o600) do
+      case restrict_path(path <> suffix) do
         :ok -> {:cont, :ok}
-        {:error, :enoent} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
+  end
+
+  defp restrict_path(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular, mode: mode}} ->
+        if Bitwise.band(mode, 0o077) == 0, do: :ok, else: File.chmod(path, 0o600)
+
+      {:ok, _other} ->
+        {:error, :not_regular}
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   defp migrate(db, 0) do

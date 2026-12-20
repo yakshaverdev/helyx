@@ -83,10 +83,13 @@ defmodule Helyx.ProductSupervisor do
   def restart_full(server), do: GenServer.call(server, :restart_full, :infinity)
 
   @doc """
-  Compiles `file_path` in isolation, verifies no process still references old
-  code with `:code.soft_purge/1`, and loads the compiled modules atomically
-  with `:code.atomic_load/1`. A syntax, compile, busy-old-code, or atomic-load
-  error leaves the currently loaded code untouched and returns `{:error, reason}`.
+  Compiles trusted local source `file_path` in isolation, verifies no process
+  still references old code with `:code.soft_purge/1`, and loads the compiled
+  modules atomically with `:code.atomic_load/1`. Declared `defmodule` aliases
+  are checked against the bare-layer `Helyx` exclusion and `:namespace` before
+  compilation, and compiled module names are checked again before loading. A
+  syntax, namespace, compile, busy-old-code, or atomic-load error leaves the
+  currently loaded code untouched and returns `{:error, reason}`.
   """
   @spec reload_module(GenServer.server(), Path.t()) :: {:ok, [module()]} | {:error, term()}
   def reload_module(server, file_path),
@@ -302,11 +305,6 @@ defmodule Helyx.ProductSupervisor do
     "failed_to_start_child(#{id_summary(id)}): #{reason_summary(reason)}"
   end
 
-  defp reason_summary({{:shutdown, {:failed_to_start_child, id, reason}}, _child_spec}) do
-    "failed_to_start_child(#{id_summary(id)}): #{reason_summary(reason)}"
-  end
-
-  defp reason_summary({:exception, %mod{}}), do: inspect(mod)
   defp reason_summary(%mod{}), do: inspect(mod)
   defp reason_summary(atom) when is_atom(atom), do: inspect(atom)
   defp reason_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
@@ -323,7 +321,8 @@ defmodule Helyx.ProductSupervisor do
     abs_path = Path.expand(file_path)
 
     with {:ok, source} <- File.read(abs_path),
-         {:ok, _quoted} <- Code.string_to_quoted(source, file: abs_path),
+         {:ok, quoted} <- Code.string_to_quoted(source, file: abs_path),
+         :ok <- check_ast_modules(quoted, namespace),
          {:ok, binaries} <- compile(abs_path, timeout_ms),
          {:ok, modules} <- load(binaries, namespace) do
       {:ok, modules}
@@ -332,6 +331,48 @@ defmodule Helyx.ProductSupervisor do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp check_ast_modules(quoted, namespace) do
+    quoted
+    |> declared_modules(nil)
+    |> Enum.uniq()
+    |> check_modules(namespace)
+  end
+
+  defp declared_modules({:defmodule, _meta, [alias_ast, opts]}, parent) do
+    mod = resolve_module_alias(alias_ast, parent)
+    body = if Keyword.keyword?(opts), do: Keyword.get(opts, :do), else: opts
+    nested = declared_modules(body, mod || :dynamic)
+    if mod, do: [mod | nested], else: nested
+  end
+
+  defp declared_modules({_form, _meta, args}, parent) when is_list(args),
+    do: Enum.flat_map(args, &declared_modules(&1, parent))
+
+  defp declared_modules(list, parent) when is_list(list),
+    do: Enum.flat_map(list, &declared_modules(&1, parent))
+
+  defp declared_modules({left, right}, parent),
+    do: declared_modules(left, parent) ++ declared_modules(right, parent)
+
+  defp declared_modules(_other, _parent), do: []
+
+  defp resolve_module_alias({:__aliases__, _meta, [:"Elixir" | rest]}, _parent) when rest != [] do
+    if Enum.all?(rest, &is_atom/1), do: Module.concat(rest)
+  end
+
+  defp resolve_module_alias({:__aliases__, _meta, _parts}, :dynamic), do: nil
+
+  defp resolve_module_alias({:__aliases__, _meta, parts}, parent) when parts != [] do
+    if Enum.all?(parts, &is_atom/1) do
+      if parent, do: Module.concat([parent | parts]), else: Module.concat(parts)
+    end
+  end
+
+  defp resolve_module_alias(mod, _parent) when is_atom(mod) and mod not in [nil, true, false],
+    do: mod
+
+  defp resolve_module_alias(_other, _parent), do: nil
 
   # Compile in-VM to a temporary folder so reloaded modules see the running
   # VM's code, `Application.compile_env/3`, and `Mix.env()`, while

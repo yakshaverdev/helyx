@@ -151,7 +151,8 @@ defmodule Helyx.Transport.WebSocketTest do
 
     assert non_loopback_log =~ "plain ws://"
     assert non_loopback_log =~ "unencrypted"
-    assert non_loopback_log =~ "--public"
+    assert non_loopback_log =~ "TLS"
+    refute non_loopback_log =~ "--public"
   end
 
   describe "the hello" do

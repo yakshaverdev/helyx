@@ -351,7 +351,7 @@ defmodule Helyx.MobileBundle do
   end
 
   defp signing_key(path) do
-    case File.chmod(path, 0o600) do
+    case restrict_regular_file(path) do
       :ok ->
         read_signing_key(path)
 
@@ -392,7 +392,7 @@ defmodule Helyx.MobileBundle do
   defp read_expo_key(dir, nil) do
     path = Path.join(dir, "expo_signing.pem")
 
-    case File.chmod(path, 0o600) do
+    case restrict_regular_file(path) do
       :ok -> read_expo_key_file(path)
       {:error, :enoent} -> {:ok, nil}
       {:error, reason} -> {:error, {:expo_signing_key, reason}}
@@ -400,15 +400,21 @@ defmodule Helyx.MobileBundle do
   end
 
   defp read_expo_key(_dir, "-----BEGIN " <> _ = pem), do: decode_rsa_key(pem)
+  defp read_expo_key(_dir, path) when is_binary(path), do: read_expo_key_file(path)
+  defp read_expo_key(_dir, _other), do: {:error, :invalid_expo_signing_key}
 
-  defp read_expo_key(_dir, path) when is_binary(path) do
-    case File.chmod(path, 0o600) do
-      :ok -> read_expo_key_file(path)
-      {:error, reason} -> {:error, {:expo_signing_key, reason}}
+  defp restrict_regular_file(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular, mode: mode}} ->
+        if Bitwise.band(mode, 0o077) == 0, do: :ok, else: File.chmod(path, 0o600)
+
+      {:ok, _other} ->
+        {:error, :not_regular}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
-
-  defp read_expo_key(_dir, _other), do: {:error, :invalid_expo_signing_key}
 
   defp read_expo_key_file(path) do
     case File.read(path) do

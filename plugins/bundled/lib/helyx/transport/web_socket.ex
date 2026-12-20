@@ -223,7 +223,7 @@ defmodule Helyx.Transport.WebSocket do
 
       Logger.warning(
         "helyx: serving plain ws:// on non-loopback address #{host}:#{port}; " <>
-          "traffic after the handshake is unencrypted — use --public (TLS) for remote access"
+          "traffic after the handshake is unencrypted — use the public TLS listener (or a TLS proxy) for remote access"
       )
     end
   end

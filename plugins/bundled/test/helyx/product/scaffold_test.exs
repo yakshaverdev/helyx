@@ -262,10 +262,19 @@ defmodule Helyx.Product.ScaffoldTest do
                  "worktree" => %{"branch" => "nope"}
                })
 
-      assert :ok = Helyx.ProductSupervisor.enter_safe_mode(Module.concat(mod, ProductSupervisor))
+      ps = Module.concat(mod, ProductSupervisor)
+      outside_path = Path.join(dir, "outside.ex")
+      File.write!(outside_path, "defmodule OtherProduct.Outside do\n  def nope, do: :no\nend\n")
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, {:forbidden_module, [OtherProduct.Outside]}} =
+                 Helyx.ProductSupervisor.reload_module(ps, outside_path)
+      end)
+
+      assert :ok = Helyx.ProductSupervisor.enter_safe_mode(ps)
       assert Process.alive?(listener)
       refute plugin in Helyx.Core.plugins(Module.concat(mod, Core), Helyx.Tool)
-      :ok = Supervisor.terminate_child(sup, Module.concat(mod, ProductSupervisor))
+      :ok = Supervisor.terminate_child(sup, ps)
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
       Supervisor.stop(sup)
     end

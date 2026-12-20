@@ -147,16 +147,68 @@ defmodule Helyx.MobileBundleTest do
       assert Bitwise.band(File.stat!(signing_key_path).mode, 0o777) == 0o600
       assert Bitwise.band(File.stat!(expo_path).mode, 0o777) == 0o600
 
-      # Explicit expo_signing_key file path is also tightened to 0600.
+      # Explicit expo_signing_key path is owned by the operator and must not be chmod'd,
+      # so read-only 0400 (and operator-managed) files load cleanly without mode mutation.
       explicit_dir = Path.join(dir, "explicit")
       explicit_key = Path.join(dir, "custom_expo.pem")
       File.write!(explicit_key, pem)
-      File.chmod!(explicit_key, 0o644)
-      assert Bitwise.band(File.stat!(explicit_key).mode, 0o777) == 0o644
+      File.chmod!(explicit_key, 0o400)
+      assert Bitwise.band(File.stat!(explicit_key).mode, 0o777) == 0o400
 
       explicit_server = start(explicit_dir, [expo_signing_key: explicit_key], :explicit)
       assert {:ok, _sig} = MobileBundle.sign_expo(explicit_server, "payload")
-      assert Bitwise.band(File.stat!(explicit_key).mode, 0o777) == 0o600
+      assert Bitwise.band(File.stat!(explicit_key).mode, 0o777) == 0o400
+    end
+
+    test "preserves 0400 owner-only key files without failing or loosening to 0600", %{
+      tmp_dir: dir
+    } do
+      _server = start(dir, [], :seed_ro)
+      stop_supervised!(:seed_ro)
+
+      signing_key_path = Path.join(dir, "signing.key")
+      File.chmod!(signing_key_path, 0o400)
+
+      rsa = :public_key.generate_key({:rsa, 2048, 65_537})
+      pem = :public_key.pem_encode([:public_key.pem_entry_encode(:RSAPrivateKey, rsa)])
+      expo_path = Path.join(dir, "expo_signing.pem")
+      File.write!(expo_path, pem)
+      File.chmod!(expo_path, 0o400)
+
+      on_exit(fn ->
+        File.chmod(signing_key_path, 0o600)
+        File.chmod(expo_path, 0o600)
+      end)
+
+      reloaded = start(dir, [], :reloaded_ro)
+      assert {:ok, _sig} = MobileBundle.sign_expo(reloaded, "payload")
+      assert Bitwise.band(File.stat!(signing_key_path).mode, 0o777) == 0o400
+      assert Bitwise.band(File.stat!(expo_path).mode, 0o777) == 0o400
+    end
+
+    test "rejects symlinked signing.key and expo_signing.pem without touching target permissions",
+         %{tmp_dir: dir} do
+      Process.flag(:trap_exit, true)
+
+      target = Path.join(dir, "target.key")
+      File.write!(target, Base.encode64(:crypto.strong_rand_bytes(32)))
+      File.chmod!(target, 0o644)
+
+      sym_dir = Path.join(dir, "sym_signing")
+      File.mkdir_p!(sym_dir)
+      File.ln_s!(target, Path.join(sym_dir, "signing.key"))
+
+      assert {:error, {:signing_key, :not_regular}} = MobileBundle.start_link(dir: sym_dir)
+      assert Bitwise.band(File.stat!(target).mode, 0o777) == 0o644
+
+      expo_sym_dir = Path.join(dir, "sym_expo")
+      File.mkdir_p!(expo_sym_dir)
+      File.ln_s!(target, Path.join(expo_sym_dir, "expo_signing.pem"))
+
+      assert {:error, {:expo_signing_key, :not_regular}} =
+               MobileBundle.start_link(dir: expo_sym_dir)
+
+      assert Bitwise.band(File.stat!(target).mode, 0o777) == 0o644
     end
   end
 
