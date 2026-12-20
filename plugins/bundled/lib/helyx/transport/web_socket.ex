@@ -29,7 +29,8 @@ defmodule Helyx.Transport.WebSocket do
   The loopback listener also serves `/mcp` (`Helyx.MCPServer`,
   `docs/features/harness-modes.md`): the Helyx tools of each harness provider
   process, for the per-process bearer token that the provider gives its
-  program; the public listener answers 404 there.
+  program, capped at `max_mcp_requests/0` (64) concurrent requests (HTTP 503
+  when full); the public listener answers 404 there.
   `:mobile_bundle`, a `Helyx.MobileBundle` server, adds the `/mobile` routes
   of `Helyx.MobileBundle.Plug` to both listeners; without it every path under
   `/mobile` answers 404. `:mobile_bundle_token` is the bearer token of
@@ -43,7 +44,10 @@ defmodule Helyx.Transport.WebSocket do
 
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
-  over the 64 connections of the server HTTP 503.
+  over the `max_connections/0` (64) connections of its listener gets HTTP 503.
+  The loopback listener admits `tcp_connections/0` (129) TCP connections (64
+  WebSocket connections, 64 concurrent `/mcp` requests, and 1 extra for 503);
+  the public listener admits `max_connections/0 + 1` (65).
 
   `:public` is a second listener of the same wire, with TLS on every
   interface: `[ip: ip, port: port, address: "host:port"]`, where `address` is
@@ -71,6 +75,7 @@ defmodule Helyx.Transport.WebSocket do
   @schema_sha256 "c66b11e3d60459431653458253f1bcd8b74a59e1a5c1995a955e236f422cae77"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
+  @max_mcp_requests 64
   @max_webhooks 16
   @max_payload 1_048_576
 
@@ -78,12 +83,17 @@ defmodule Helyx.Transport.WebSocket do
   @spec max_connections() :: pos_integer()
   def max_connections, do: @max_connections
 
+  @doc "The most concurrent `/mcp` requests served by the loopback listener."
+  @spec max_mcp_requests() :: pos_integer()
+  def max_mcp_requests, do: @max_mcp_requests
+
   @doc """
-  The most TCP connections that one listener admits before the upgrade: the
-  connections in the gate and one that the gate refuses with HTTP 503.
+  The most TCP connections that the loopback listener admits: the WebSocket
+  connections in the gate, the concurrent `/mcp` requests, and one extra
+  connection that gets HTTP 503 when full.
   """
   @spec tcp_connections() :: pos_integer()
-  def tcp_connections, do: @max_connections + 1
+  def tcp_connections, do: @max_connections + @max_mcp_requests + 1
 
   @doc "The protocol number of the server."
   @spec protocol() :: pos_integer()
@@ -143,6 +153,7 @@ defmodule Helyx.Transport.WebSocket do
         extensions: extensions,
         gate: nil,
         webhook_gate: nil,
+        mcp_gate: nil,
         mobile: mobile
       }
 
@@ -150,8 +161,47 @@ defmodule Helyx.Transport.WebSocket do
     end
   end
 
-  # Start Drain last so it stops first on shutdown.
+  # Supervise `Helyx.MCPServer` as a `:one_for_one` sibling before the `max_restarts: 0`
+  # transport supervisor: an MCPServer crash restarts only MCPServer (preserving its
+  # supervisor-owned ETS grant table), a transport failure ends the whole supervisor, and
+  # shutdown stops `:transport` (including Drain) before `MCPServer`.
   defp start(config, ip, port, public, tls, hub) do
+    {:ok, top_sup} = Helyx.Transport.WebSocket.Supervisor.start_link(config.core)
+
+    # The supervisor that created the ETS grant table owns `Helyx.MCPServer`.
+    mcp_started? = List.keymember?(Supervisor.which_children(top_sup), Helyx.MCPServer, 0)
+
+    inner_spec = %{
+      id: :transport,
+      start: {__MODULE__, :start_inner, [config, ip, port, public, tls, hub]},
+      type: :supervisor,
+      restart: :temporary,
+      significant: true
+    }
+
+    case Supervisor.start_child(top_sup, inner_spec) do
+      {:ok, inner_sup} ->
+        {:listener, bandit, :supervisor, _} =
+          List.keyfind(Supervisor.which_children(inner_sup), :listener, 0)
+
+        if mcp_started?, do: Helyx.MCPServer.set_url(config.core, mcp_url(ip, bandit))
+        warn_non_loopback_plain(ip, bandit)
+
+        {:ok, top_sup}
+
+      {:error, {reason, _child}} ->
+        Supervisor.stop(top_sup)
+        {:error, reason}
+
+      {:error, _reason} = error ->
+        Supervisor.stop(top_sup)
+        error
+    end
+  end
+
+  # Start Drain last so it stops first on shutdown.
+  @doc false
+  def start_inner(config, ip, port, public, tls, hub) do
     {:ok, sup} = Supervisor.start_link([], strategy: :one_for_all, max_restarts: 0)
 
     started =
@@ -165,11 +215,24 @@ defmodule Helyx.Transport.WebSocket do
                  id: :webhook_gate
                )
              ),
+           {:ok, mcp_gate} <-
+             Supervisor.start_child(
+               sup,
+               Supervisor.child_spec({Helyx.Transport.WebSocket.Gate, @max_mcp_requests},
+                 id: :mcp_gate
+               )
+             ),
            {:ok, bandit} <-
              Supervisor.start_child(
                sup,
                listener(
-                 %{config | gate: gate, webhook_gate: webhook_gate, pairing: pairing},
+                 %{
+                   config
+                   | gate: gate,
+                     webhook_gate: webhook_gate,
+                     mcp_gate: mcp_gate,
+                     pairing: pairing
+                 },
                  ip,
                  port,
                  :listener
@@ -190,18 +253,10 @@ defmodule Helyx.Transport.WebSocket do
           )
         end
 
-        # The first transport of a Core holds the grants; each one serves `/mcp`.
-        case Supervisor.start_child(sup, {Helyx.MCPServer, {config.core, mcp_url(ip, bandit)}}) do
-          {:ok, _mcp} -> :ok
-          {:error, {:already_started, _mcp}} -> :ok
-        end
-
         Supervisor.start_child(
           sup,
           Supervisor.child_spec({Helyx.Transport.WebSocket.Drain, {bandit, gate}}, id: :drain)
         )
-
-        warn_non_loopback_plain(ip, bandit)
 
         {:ok, sup}
 
@@ -292,7 +347,8 @@ defmodule Helyx.Transport.WebSocket do
           silent_terminate_on_error: true,
           # Single acceptor group keeps Thousand Island's sequential shutdown within one timeout.
           num_acceptors: 1,
-          num_connections: tcp_connections(),
+          num_connections:
+            if(config.listener == :loopback, do: tcp_connections(), else: @max_connections + 1),
           shutdown_timeout: 15_000
         ] ++ tls_options(tls, ip) ++ read_options(tls),
       websocket_options: [
@@ -338,7 +394,10 @@ defmodule Helyx.Transport.WebSocket do
   def port(transport), do: listener_port(transport, :listener)
 
   defp listener_port(transport, id) do
-    {^id, bandit, :supervisor, _} = List.keyfind(Supervisor.which_children(transport), id, 0)
+    {:transport, inner, :supervisor, _} =
+      List.keyfind(Supervisor.which_children(transport), :transport, 0)
+
+    {^id, bandit, :supervisor, _} = List.keyfind(Supervisor.which_children(inner), id, 0)
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
     port
   end
@@ -446,14 +505,27 @@ defmodule Helyx.Transport.WebSocket do
     end
   end
 
-  def call(%Plug.Conn{path_info: ["mcp"]} = conn, config),
-    do: Helyx.MCPServer.call(conn, config.core)
+  def call(%Plug.Conn{path_info: ["mcp"]} = conn, config), do: mcp(conn, config)
 
   def call(conn, config) do
     if webhook_path?(conn) do
       webhook(conn, config)
     else
       websocket(conn, config)
+    end
+  end
+
+  defp mcp(conn, config) do
+    case Helyx.Transport.WebSocket.Gate.enter(config.mcp_gate) do
+      :full ->
+        conn |> Plug.Conn.send_resp(503, "") |> Plug.Conn.halt()
+
+      :ok ->
+        try do
+          Helyx.MCPServer.call(conn, config.core)
+        after
+          Helyx.Transport.WebSocket.Gate.leave(config.mcp_gate)
+        end
     end
   end
 

@@ -12,7 +12,7 @@ Per ADR 0016, split-session Remote Hands (`Hands.Term`), the `helyx hands` runne
 
 - **Dual-stack binding:** binds every interface of both families with one dual-stack socket when the host has IPv6, and every IPv4 interface otherwise.
 - **TLS 1.3 only, no server token:** the public listener rejects server-token proofs with close `4401`. Every public `hello` must present either a one-time `pair` handshake or a paired Ed25519 `signature` (never both).
-- **Isolated connection gates and timeouts:** each listener has its own connection gate (`Helyx.Transport.WebSocket.max_connections/0`) and pre-upgrade TCP admission bound (`Helyx.Transport.WebSocket.tcp_connections/0`), so public traffic never starves local loopback clients. `Helyx.Transport.WebSocket.TLS.handshake_ms/0` bounds the TLS handshake and the total HTTP upgrade request (two waits of `TLS.request_ms/0`). Upgraded WebSockets keep no listener read timeout; liveness is governed by wire pings and leases.
+- **Isolated connection gates and timeouts:** each listener has its own connection gate (`Helyx.Transport.WebSocket.max_connections/0`, 64) and pre-upgrade TCP admission bound (`Helyx.Transport.WebSocket.tcp_connections/0` = 129 on loopback including 64 `/mcp` slots; `max_connections/0 + 1` = 65 on the public listener), so public traffic never starves local loopback clients. `Helyx.Transport.WebSocket.TLS.handshake_ms/0` bounds the TLS handshake and the total HTTP upgrade request (two waits of `TLS.request_ms/0`). Upgraded WebSockets keep no listener read timeout; liveness is governed by wire pings and leases.
 - **No webhooks on the public listener:** any path under `/hooks` answers HTTP `404` before further work.
 - **No Hub / no `--public`:** pairing requires a Hub (`--public` fails start without one; starting the transport with `:public` and no pairing process returns `{:error, :pairing_required}`). Without `--public`, pairing operations answer `no_public_listener`.
 
@@ -80,4 +80,4 @@ After the server sends `challenge` with a 32-byte nonce, the peer sends `hello`:
 | Public `hello` fields | valid role + name + single handshake (`32`/`64`-byte base64 parts) | `4401` | `Helyx.Transport.WebSocket.Pairing` |
 | Connections per `(kind, name)` | 1 | new connection closes old | `Helyx.Transport.WebSocket.Pairing` |
 | TLS handshake + upgrade | `TLS.handshake_ms/0` (5,000 ms); two `TLS.request_ms/0` waits | connection closes / HTTP `408` | `Helyx.Transport.WebSocket.TLS.Transport` |
-| Listener connection gates | separate gate per listener (`max_connections/0`, `tcp_connections/0`) | HTTP `503` / TCP wait | `Helyx.Transport.WebSocket` |
+| Listener connection gates | separate gate per listener (`max_connections/0` = 64; TCP limits `tcp_connections/0` = 129 loopback, `65` public) | HTTP `503` / TCP wait | `Helyx.Transport.WebSocket` |

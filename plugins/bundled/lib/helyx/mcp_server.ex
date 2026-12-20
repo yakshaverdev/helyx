@@ -25,6 +25,24 @@ defmodule Helyx.MCPServer do
 
   def start_link({core, url}), do: GenServer.start_link(__MODULE__, {core, url}, name: name(core))
 
+  @doc false
+  def ensure_table(core) do
+    table = name(core)
+
+    try do
+      :ets.new(table, [:named_table, :public, read_concurrency: true])
+      :created
+    rescue
+      ArgumentError -> :existing
+    end
+  end
+
+  @doc false
+  def set_url(core, url) when is_binary(url) do
+    :ets.insert(name(core), {:url, url})
+    :ok
+  end
+
   @doc """
   A grant for the calling provider process: `{:ok, url, token}`, or `:none` when no
   transport of `core` serves `/mcp`.
@@ -41,23 +59,50 @@ defmodule Helyx.MCPServer do
 
   @impl GenServer
   def init({core, url}) do
-    table = :ets.new(name(core), [:named_table, :protected, read_concurrency: true])
-    {:ok, %{url: url, table: table, grants: %{}}}
+    table = name(core)
+
+    if :ets.whereis(table) == :undefined do
+      :ets.new(table, [:named_table, :protected, read_concurrency: true])
+    end
+
+    if is_binary(url), do: :ets.insert(table, {:url, url})
+
+    grants =
+      Enum.reduce(:ets.tab2list(table), %{}, fn
+        {hash, pid, _tools}, acc when is_binary(hash) and is_pid(pid) ->
+          if Process.alive?(pid) do
+            Map.put(acc, Process.monitor(pid), hash)
+          else
+            :ets.delete(table, hash)
+            acc
+          end
+
+        _other, acc ->
+          acc
+      end)
+
+    {:ok, %{table: table, grants: grants}}
   end
 
   @impl GenServer
   def handle_call({:grant, pid, tools}, _from, state) do
-    token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
-    hash = :crypto.hash(:sha256, token)
-    :ets.insert(state.table, {hash, pid, tools})
-    grants = Map.put(state.grants, Process.monitor(pid), hash)
-    {:reply, {:ok, state.url, token}, %{state | grants: grants}}
+    case :ets.lookup(state.table, :url) do
+      [{:url, url}] ->
+        token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+        hash = :crypto.hash(:sha256, token)
+        :ets.insert(state.table, {hash, pid, tools})
+        grants = Map.put(state.grants, Process.monitor(pid), hash)
+        {:reply, {:ok, url, token}, %{state | grants: grants}}
+
+      [] ->
+        {:reply, :none, state}
+    end
   end
 
   @impl GenServer
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     {hash, grants} = Map.pop(state.grants, ref)
-    :ets.delete(state.table, hash)
+    if hash, do: :ets.delete(state.table, hash)
     {:noreply, %{state | grants: grants}}
   end
 
@@ -80,7 +125,8 @@ defmodule Helyx.MCPServer do
 
   defp grant_of(conn, core) do
     with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
-         [{_hash, pid, tools}] <- :ets.lookup(name(core), :crypto.hash(:sha256, token)) do
+         [{_hash, pid, tools}] <- :ets.lookup(name(core), :crypto.hash(:sha256, token)),
+         true <- Process.alive?(pid) do
       {:ok, pid, tools}
     else
       _ -> :unauthorized

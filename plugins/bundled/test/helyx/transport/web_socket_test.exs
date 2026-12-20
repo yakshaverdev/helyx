@@ -1037,7 +1037,8 @@ defmodule Helyx.Transport.WebSocketTest do
         socket
       end
 
-    [bandit] = for {_id, pid, :supervisor, _} <- Supervisor.which_children(transport), do: pid
+    {:listener, bandit, :supervisor, _} =
+      List.keyfind(inner_children(transport), :listener, 0)
 
     # A stalled connection must wait inside its header read: one that has
     # not read its bytes yet stops at once without the fix too.
@@ -1094,7 +1095,7 @@ defmodule Helyx.Transport.WebSocketTest do
     ref = Process.monitor(transport)
 
     [gate] =
-      for {WebSocket.Gate, pid, :worker, _} <- Supervisor.which_children(transport), do: pid
+      for {WebSocket.Gate, pid, :worker, _} <- inner_children(transport), do: pid
 
     Process.exit(gate, :kill)
     assert_receive {:DOWN, ^ref, :process, ^transport, _reason}
@@ -1108,9 +1109,16 @@ defmodule Helyx.Transport.WebSocketTest do
     end
   end
 
+  defp inner_children(transport) do
+    {:transport, inner, :supervisor, _} =
+      List.keyfind(Supervisor.which_children(transport), :transport, 0)
+
+    Supervisor.which_children(inner)
+  end
+
   defp connections(transport) do
     [gate] =
-      for {WebSocket.Gate, pid, :worker, _} <- Supervisor.which_children(transport), do: pid
+      for {WebSocket.Gate, pid, :worker, _} <- inner_children(transport), do: pid
 
     {:monitors, monitors} = Process.info(gate, :monitors)
     for {:process, pid} <- monitors, do: pid

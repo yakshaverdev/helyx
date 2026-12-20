@@ -518,7 +518,10 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
     end
 
     test "each listener has its own connection gate", context do
-      children = Supervisor.which_children(context.transport)
+      {:transport, inner, :supervisor, _} =
+        List.keyfind(Supervisor.which_children(context.transport), :transport, 0)
+
+      children = Supervisor.which_children(inner)
       {_, loop_gate, :worker, _} = List.keyfind(children, Helyx.Transport.WebSocket.Gate, 0)
       {_, public_gate, :worker, _} = List.keyfind(children, :public_gate, 0)
       assert loop_gate != public_gate
