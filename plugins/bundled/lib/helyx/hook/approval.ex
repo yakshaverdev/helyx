@@ -219,12 +219,16 @@ defmodule Helyx.Hook.Approval do
   end
 
   defp guard(%{tool: tool} = call, root, bash_action) when tool in @shells do
-    dir = folder(call, root)
+    case folder(call, root) do
+      {:ok, dir} ->
+        cond do
+          not inside?(dir, root) -> {:deny, @guard_cwd}
+          names_outside?(call.arguments["command"], dir, root) -> {bash_action, @guard_bash}
+          true -> :pass
+        end
 
-    cond do
-      not inside?(dir, root) -> {:deny, @guard_cwd}
-      names_outside?(call.arguments["command"], dir, root) -> {bash_action, @guard_bash}
-      true -> :pass
+      :outside ->
+        {:deny, @guard_cwd}
     end
   end
 
@@ -232,23 +236,27 @@ defmodule Helyx.Hook.Approval do
     do: :pass
 
   defp guard(call, root, _bash_action) do
-    base = Path.expand(call.cwd, root)
-
     inside? =
-      call.arguments
-      |> Map.take(["path", "file_path"])
-      |> Map.values()
-      |> Enum.all?(&(not is_binary(&1) or inside?(absolute(&1, base), root)))
+      case expand_path(call.cwd, root) do
+        {:ok, base} ->
+          call.arguments
+          |> Map.take(["path", "file_path"])
+          |> Map.values()
+          |> Enum.all?(&(not is_binary(&1) or path_inside?(&1, base, root)))
+
+        :outside ->
+          false
+      end
 
     if inside?, do: :pass, else: {:deny, @guard_path}
   end
 
   defp folder(call, root) do
-    base = Path.expand(call.cwd, root)
-
-    case call.arguments["workdir"] do
-      workdir when is_binary(workdir) -> absolute(workdir, base)
-      _other -> base
+    with {:ok, base} <- expand_path(call.cwd, root) do
+      case call.arguments["workdir"] do
+        workdir when is_binary(workdir) -> expand_path(workdir, base)
+        _other -> {:ok, base}
+      end
     end
   end
 
@@ -265,18 +273,32 @@ defmodule Helyx.Hook.Approval do
   defp names_outside?(_command, _dir, _root), do: false
 
   defp token_outside?(token, dir, root) do
-    path =
+    String.contains?(token, "$") or
       token
       |> String.replace(~r/\A\d*(>>?|<)/, "")
       |> String.split("=")
-      |> List.last()
+      |> Enum.any?(&part_outside?(&1, dir, root))
+  end
 
-    cond do
-      path == "" or path in @devices -> false
-      String.starts_with?(path, "~") -> not inside?(Path.expand(path), root)
-      true -> not inside?(absolute(path, dir), root)
+  defp part_outside?(part, dir, root) do
+    path = String.replace(part, ~r/\A-[A-Za-z]+(?=[\/~]|\.\.(?:\/|\z))/, "")
+    path != "" and path not in @devices and not path_inside?(path, dir, root)
+  end
+
+  defp path_inside?(path, base, root) do
+    case expand_path(path, base) do
+      {:ok, full} -> inside?(full, root)
+      :outside -> false
     end
   end
+
+  # Expand leading `~` and `~/` to the home directory while preserving `..` so
+  # `realpath/1` resolves symlinks before parent segments; `~user` forms are
+  # conservatively treated as outside the repository.
+  defp expand_path("~", _base), do: {:ok, Path.expand("~")}
+  defp expand_path("~/" <> rest, _base), do: {:ok, Path.join(Path.expand("~"), rest)}
+  defp expand_path("~" <> _user_path, _base), do: :outside
+  defp expand_path(path, base), do: {:ok, absolute(path, base)}
 
   defp absolute(path, base) do
     if Path.type(path) == :absolute, do: path, else: Path.join(base, path)

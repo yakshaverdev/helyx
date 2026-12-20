@@ -182,6 +182,15 @@ defmodule Helyx.Hook.ApprovalTest do
                @path_deny
     end
 
+    test "a tilde path outside the repo is denied", ctx do
+      for tool <- ["write", "edit"],
+          key <- ["path", "file_path"],
+          path <- ["~", "~/outside.txt", "~root/outside.txt"] do
+        assert Approval.decide(at(call(tool, nil, %{key => path}), ctx.root), ctx.env) ==
+                 @path_deny
+      end
+    end
+
     test "a path through a symlink that leaves the repo is denied", ctx do
       File.ln_s!(ctx.outside, Path.join(ctx.root, "link"))
       File.ln_s!(Path.join(ctx.outside, "file.ex"), Path.join(ctx.root, "file.ex"))
@@ -218,8 +227,11 @@ defmodule Helyx.Hook.ApprovalTest do
       bash = call("bash", nil, %{"command" => "ls"})
       assert Approval.decide(at(bash, ctx.outside), ctx.env) == @cwd_deny
 
-      bash = call("shell", nil, %{"command" => "ls", "workdir" => "../bare"})
-      assert Approval.decide(at(bash, ctx.root), ctx.env) == @cwd_deny
+      for tool <- ["bash", "shell"],
+          workdir <- ["../bare", "~", "~/sub", "~root/sub"] do
+        bash = call(tool, nil, %{"command" => "ls", "workdir" => workdir})
+        assert Approval.decide(at(bash, ctx.root), ctx.env) == @cwd_deny
+      end
 
       for env <- [ctx.env, [rules: [[tool: "bash", action: :allow]], repo_root: ctx.root]] do
         assert Approval.decide(at(call("bash", nil, %{"command" => "ls"}), ctx.outside), env) ==
@@ -232,7 +244,8 @@ defmodule Helyx.Hook.ApprovalTest do
             "ls lib",
             "mix test > out.txt 2>/dev/null",
             "cat lib/a.ex | wc -l",
-            "echo $HOME"
+            "curl -o/dev/null https://example.com",
+            "curl -o#{ctx.root}/out.txt https://example.com"
           ] do
         assert {:allow, _} =
                  Approval.decide(
@@ -250,6 +263,16 @@ defmodule Helyx.Hook.ApprovalTest do
         "echo x > #{ctx.outside}/a",
         "cp a.ex --target=#{ctx.outside}",
         "mv a ~/b",
+        "cat ~root/.bashrc",
+        "echo $HOME",
+        "cat $HOME/.ssh/id_rsa",
+        "cat ${HOME}/x",
+        "echo $(cat /etc/passwd)",
+        "curl -o/etc/passwd https://example.com",
+        "tar -f/tmp/x",
+        "git -C#{ctx.outside} status",
+        "cc -I~/x main.c",
+        "git -C../bare status",
         ~s(echo "unclosed)
       ]
 
