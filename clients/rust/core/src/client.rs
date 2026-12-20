@@ -316,8 +316,10 @@ impl Client {
             .get("instance_id")
             .and_then(Json::as_str)
             .map(str::to_owned);
-        // The client knows no deadline of a custom op: its extension owns it.
-        let deadline = op.known().and_then(operation::deadline);
+        // Custom ops are bounded by the server's max extension deadline (300 s).
+        let deadline = op
+            .known()
+            .map_or(Some(operation::MAX_CUSTOM_DEADLINE), operation::deadline);
         let c = self.connection.as_mut().ok_or(Refusal::NotReady)?;
         c.request(
             params,
@@ -330,6 +332,14 @@ impl Client {
                 deadline,
             },
         )
+    }
+
+    /// Expires an unanswered custom request by wire id, freeing its in-flight
+    /// slot and remembering the id so any late reply is ignored cleanly.
+    pub fn expire_custom(&mut self, id: &str) -> bool {
+        self.connection
+            .as_mut()
+            .is_some_and(|c| c.expire_custom(id))
     }
 
     fn live_sub(&self, session: &str) -> Option<String> {
@@ -394,11 +404,19 @@ impl Client {
 
     fn frame(&mut self, value: &Json) -> Checked<Vec<Output>> {
         let c = self.connection.as_mut().expect("a connection");
-        let requests = &c.requests;
-        match frame::parse(value, |id| requests.get(id).map(|r| r.op.sent()))? {
+        match frame::parse(value, |id| {
+            c.requests
+                .get(id)
+                .map(|r| r.op.sent())
+                .or_else(|| c.has_expired(id).then_some(crate::frame::Sent::Custom("")))
+        })? {
             ServerFrame::Res { id, result } => {
-                let request = c.requests.remove(&id).expect("parse found the request");
-                self.reply(id, request, result)
+                if let Some(request) = c.requests.remove(&id) {
+                    self.reply(id, request, result)
+                } else {
+                    c.forget_expired(&id);
+                    Ok(vec![])
+                }
             }
             ServerFrame::Event { sub, .. } | ServerFrame::SessionEnd { sub, .. }
                 if c.gone.contains(&sub) =>

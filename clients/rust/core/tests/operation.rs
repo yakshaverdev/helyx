@@ -15,10 +15,10 @@ use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
     DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_ASIDE_BYTES,
-    MAX_AUDIO_BASE64_BYTES, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
-    MAX_OP_BYTES, MAX_PARAMS_DEPTH, MAX_PARAMS_VALUES, MAX_PEER_NAME_BYTES, MAX_QUERY_BYTES,
-    MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize, PermissionMode, Saved,
-    Transcribe, approval_answer, deadline, form_answer,
+    MAX_AUDIO_BASE64_BYTES, MAX_CUSTOM_DEADLINE, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT,
+    MAX_MODEL_BYTES, MAX_OP_BYTES, MAX_PARAMS_DEPTH, MAX_PARAMS_VALUES, MAX_PEER_NAME_BYTES,
+    MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
+    PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
 };
 use helyx_client_core::parts::REQUEST_BYTES;
 use serde_json::json;
@@ -1436,8 +1436,11 @@ fn a_custom_op_carries_its_name_and_params_as_they_are() {
         frame,
         json!({"type": "req", "id": id, "op": "todo.add", "params": {"title": "milk", "n": 1.5}})
     );
-    // The client knows no deadline of an op of an extension.
-    assert_eq!(client.outstanding(), [(id.as_str(), "todo.add", None)]);
+    // Custom ops record the server's max extension deadline (300 s).
+    assert_eq!(
+        client.outstanding(),
+        [(id.as_str(), "todo.add", Some(MAX_CUSTOM_DEADLINE))]
+    );
     assert_eq!(client.closed(None).unknown, [(id, "todo.add".to_owned())]);
 }
 
@@ -1506,6 +1509,31 @@ fn a_custom_op_checks_its_params_at_the_bounds_of_a_request() {
     assert!(Operation::custom("x.y", items(MAX_PARAMS_VALUES - 3)).is_ok());
     assert_eq!(
         Operation::custom("x.y", items(MAX_PARAMS_VALUES - 2)),
+        Err(Invalid::ParamsTooLarge)
+    );
+    // `custom_json` enforces byte, value, and depth bounds during decode.
+    let huge_text = format!(r#"{{"k":"{}"}}"#, "a".repeat(REQUEST_BYTES));
+    assert_eq!(
+        Operation::custom_json("x.y", &huge_text),
+        Err(Invalid::ParamsTooLarge)
+    );
+    let dense_array = format!(
+        r#"{{"k":[{}]}}"#,
+        std::iter::repeat_n("0", MAX_PARAMS_VALUES - 2)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(
+        Operation::custom_json("x.y", &dense_array),
+        Err(Invalid::ParamsTooLarge)
+    );
+    let deep_json = format!(
+        "{}{}",
+        r#"{"k":"#.repeat(MAX_PARAMS_DEPTH),
+        "{}".to_owned() + &"}".repeat(MAX_PARAMS_DEPTH)
+    );
+    assert_eq!(
+        Operation::custom_json("x.y", &deep_json),
         Err(Invalid::ParamsTooLarge)
     );
 }
@@ -1580,17 +1608,36 @@ fn a_custom_op_with_the_name_of_a_typed_op_is_read_with_no_schema() {
 
 #[test]
 fn a_custom_op_takes_the_error_code_of_its_extension() {
-    let (mut client, id) = custom_in_flight("todo.add");
-    let res = json!({"type": "res", "id": id, "ok": false,
-        "error": {"code": "todo_list_full", "text": "100 items"}});
-    assert_eq!(
-        client.receive(&res.to_string()).unwrap(),
-        [Output::Reply {
-            id,
-            result: Err(("todo_list_full".into(), "100 items".into())),
-        }]
-    );
+    for code in ["todo_list_full", "not-found", "todo.full", &"a".repeat(64)] {
+        let (mut client, id) = custom_in_flight("todo.add");
+        let res = json!({"type": "res", "id": id, "ok": false,
+            "error": {"code": code, "text": "100 items"}});
+        assert_eq!(
+            client.receive(&res.to_string()).unwrap(),
+            [Output::Reply {
+                id,
+                result: Err((code.into(), "100 items".into())),
+            }],
+            "{code}"
+        );
+    }
+    // Quirky string error codes from a custom extension degrade to "failed"
+    // for that single request rather than breaking the whole connection.
+    for quirky in ["", "Bad Code", "has:colon", &"a".repeat(65)] {
+        let (mut client, id) = custom_in_flight("todo.add");
+        let res = json!({"type": "res", "id": id, "ok": false,
+            "error": {"code": quirky, "text": "detail"}});
+        assert_eq!(
+            client.receive(&res.to_string()).unwrap(),
+            [Output::Reply {
+                id,
+                result: Err(("failed".into(), "detail".into())),
+            }],
+            "{quirky}"
+        );
+    }
     // A typed op takes only the codes of the wire.
+    let (mut client, _) = custom_in_flight("todo.add");
     let (typed, _) = client.perform(Operation::abort("s1")).unwrap();
     let res = json!({"type": "res", "id": typed, "ok": false,
         "error": {"code": "todo_list_full", "text": "100 items"}});
@@ -1603,9 +1650,6 @@ fn a_custom_reply_that_is_not_of_the_wire_is_a_break() {
         json!({"ok": true, "result": [1]}),
         json!({"ok": true, "result": "x"}),
         json!({"ok": true}),
-        json!({"ok": false, "error": {"code": "", "text": "t"}}),
-        json!({"ok": false, "error": {"code": "Bad Code", "text": "t"}}),
-        json!({"ok": false, "error": {"code": "a".repeat(65), "text": "t"}}),
         json!({"ok": false, "error": {"code": 7, "text": "t"}}),
         json!({"ok": false, "error": {"code": "failed"}}),
     ];
@@ -1615,8 +1659,41 @@ fn a_custom_reply_that_is_not_of_the_wire_is_a_break() {
         res["id"] = json!(id);
         assert!(client.receive(&res.to_string()).is_err(), "{res}");
     }
-    let (mut client, id) = custom_in_flight("todo.add");
-    let res = json!({"type": "res", "id": id, "ok": false,
-        "error": {"code": "a".repeat(64), "text": "t"}});
-    assert!(client.receive(&res.to_string()).is_ok());
+}
+
+#[test]
+fn expiring_a_custom_op_recovers_its_slot_and_ignores_a_late_reply() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let mut ids = vec![];
+    for i in 0..16 {
+        let (id, _) = client
+            .perform(Operation::custom_json("todo.slow", &format!(r#"{{"i":{i}}}"#)).unwrap())
+            .unwrap();
+        ids.push(id);
+    }
+    assert_eq!(
+        client.perform(Operation::custom_json("todo.next", "{}").unwrap()),
+        Err(Refusal::Busy)
+    );
+    assert!(client.expire_custom(&ids[0]));
+    // Slot recovered: a new custom op succeeds.
+    let (next_id, _) = client
+        .perform(Operation::custom_json("todo.next", "{}").unwrap())
+        .unwrap();
+    // Late reply for the expired id is ignored without breaking the connection.
+    let late = json!({"type": "res", "id": ids[0], "ok": true, "result": {"stale": true}});
+    assert_eq!(client.receive(&late.to_string()).unwrap(), []);
+    // The connection still processes replies for active requests.
+    let ok = json!({"type": "res", "id": next_id, "ok": true, "result": {"fresh": true}});
+    assert_eq!(
+        client.receive(&ok.to_string()).unwrap(),
+        [Output::Reply {
+            id: next_id,
+            result: Ok(Reply::Custom {
+                op: "todo.next".into(),
+                result: decode(r#"{"fresh":true}"#).unwrap(),
+            }),
+        }]
+    );
 }

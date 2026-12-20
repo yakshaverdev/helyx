@@ -4,7 +4,12 @@ import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
 
 const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
+const eventListeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
 let raw: RawAppSnapshot;
+
+function emitEvent(name: string, payload: unknown) {
+  for (const cb of eventListeners.get(name) ?? []) cb({ payload });
+}
 
 vi.mock("@tauri-apps/api/core", () => ({
   // Each command gives a send id; the next snapshot says that each send is done.
@@ -16,7 +21,19 @@ vi.mock("@tauri-apps/api/core", () => ({
     return send;
   }),
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, cb: (event: { payload: unknown }) => void) => {
+    let set = eventListeners.get(name);
+    if (!set) {
+      set = new Set();
+      eventListeners.set(name, set);
+    }
+    set.add(cb);
+    return () => {
+      set?.delete(cb);
+    };
+  }),
+}));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(async () => null) }));
 
 const INBOX = { pinned: false, snoozedUntil: null, settledAt: null, archivedAt: null, unread: false, state: "active" as const };
@@ -275,6 +292,22 @@ describe("the Tauri bridge", () => {
     raw.outcomes.push({ send: 2, state: "failed", reason: "the reply was lost" });
     const lost = await bridge.invoke("todo.add").catch((error: unknown) => error);
     expect(lost).toMatchObject({ code: null, message: "the reply was lost" });
+    // Dotted and hyphenated extension codes also parse cleanly.
+    raw.outcomes.push({ send: 3, state: "failed", reason: "todo.not-found: missing item" });
+    const dotted = await bridge.invoke("todo.get").catch((error: unknown) => error);
+    expect(dotted).toBeInstanceOf(InvokeError);
+    expect(dotted).toMatchObject({ code: "todo.not-found", message: "missing item" });
+  });
+
+  it("delivers a delayed invoke reply even when no onState listener is registered", async () => {
+    eventListeners.clear();
+    const bridge = createTauriBridge();
+    const pending = bridge.invoke<{ ok: boolean }>("todo.slow", { id: 1 });
+    await vi.waitFor(() => expect(eventListeners.get("helyx:state")?.size).toBe(1));
+    raw.replies.push({ send: 1, seq: 1, kind: "custom", op: "todo.slow", result: { ok: true } });
+    emitEvent("helyx:state", 2);
+    await expect(pending).resolves.toEqual({ ok: true });
+    expect(eventListeners.get("helyx:state")?.size ?? 0).toBe(0);
   });
 
   it("matches out of order diff replies by send id", async () => {

@@ -9,11 +9,12 @@ use crate::frame::Sent;
 use crate::handshake::{Credential, Handshake};
 use crate::json::{self, Json, Limits, object};
 use crate::parts::{self, FRAME_BYTES, Joiner, TooLarge};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 /// The requests in flight on one connection, as the server bounds them.
 pub const MAX_IN_FLIGHT: usize = 16;
+const MAX_EXPIRED_IDS: usize = 256;
 
 /// Why the client did not send a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +144,10 @@ pub(crate) struct Connection {
     /// server holds none of them. A frame of one that was on the way is
     /// dropped.
     pub gone: HashSet<String>,
+    /// Custom request IDs that timed out locally so late server replies are
+    /// ignored cleanly instead of breaking the connection.
+    expired: HashSet<String>,
+    expired_order: VecDeque<String>,
     /// The records feed of the user is live on this connection: its reply
     /// came and its `records.unsubscribe` did not.
     pub records: bool,
@@ -159,8 +164,38 @@ impl Connection {
             answers: HashMap::new(),
             replaced: HashMap::new(),
             gone: HashSet::new(),
+            expired: HashSet::new(),
+            expired_order: VecDeque::new(),
             records: false,
         }
+    }
+
+    pub fn has_expired(&self, id: &str) -> bool {
+        self.expired.contains(id)
+    }
+
+    pub fn expire_custom(&mut self, id: &str) -> bool {
+        let is_custom = self
+            .requests
+            .get(id)
+            .is_some_and(|r| r.op.known().is_none());
+        if !is_custom {
+            return false;
+        }
+        self.requests.remove(id);
+        if self.expired.insert(id.to_owned()) {
+            self.expired_order.push_back(id.to_owned());
+            if self.expired_order.len() > MAX_EXPIRED_IDS
+                && let Some(oldest) = self.expired_order.pop_front()
+            {
+                self.expired.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    pub fn forget_expired(&mut self, id: &str) {
+        self.expired.remove(id);
     }
 
     pub fn ready(&self) -> bool {

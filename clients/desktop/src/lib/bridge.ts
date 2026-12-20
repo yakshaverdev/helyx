@@ -82,7 +82,11 @@ export interface Bridge {
    * extension. Rejects with an `InvokeError`, which has the error code of the
    * server or of the extension.
    */
-  invoke<T = Record<string, unknown>>(op: string, params?: Record<string, unknown>): Promise<T>;
+  invoke<T = Record<string, unknown>>(
+    op: string,
+    params?: Record<string, unknown>,
+    opts?: { timeoutMs?: number },
+  ): Promise<T>;
   /** As `invoke`, with no wait: gives the number of the send. */
   invokeOp(op: string, params?: Record<string, unknown>): Promise<number>;
   /** Pairs with the server of a `helyx-pair:1:` link or a `helyx://pair?link=` URL, and connects to it. */
@@ -525,6 +529,45 @@ export function createTauriBridge(): Bridge {
   const replies = new Map<number, RawReplyEntry>();
   const waiters: Array<(raw: RawAppSnapshot) => void> = [];
   const handlers = new Set<(state: DesktopState) => void>();
+  let waitListenerCount = 0;
+  let waitUnlisten: (() => void) | null = null;
+  let waitListenPromise: Promise<void> | null = null;
+
+  function acquireWaitListener(): () => void {
+    waitListenerCount++;
+    if (waitListenerCount === 1 && !waitListenPromise && !waitUnlisten) {
+      waitListenPromise = listen<number>("helyx:state", async () => {
+        if (waiters.length === 0) return;
+        try {
+          await refresh();
+        } catch {
+          // ignore transient snapshot read errors
+        }
+      })
+        .then((off) => {
+          waitListenPromise = null;
+          if (waitListenerCount === 0) {
+            off();
+          } else {
+            waitUnlisten = off;
+          }
+        })
+        .catch(() => {
+          waitListenPromise = null;
+        });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      waitListenerCount = Math.max(0, waitListenerCount - 1);
+      if (waitListenerCount === 0 && waitUnlisten) {
+        const off = waitUnlisten;
+        waitUnlisten = null;
+        off();
+      }
+    };
+  }
 
   /** Sends the last snapshot again, after a change of the client memory. */
   function emitLocal(): void {
@@ -567,15 +610,18 @@ export function createTauriBridge(): Bridge {
       if (immediate !== undefined) return Promise.resolve(immediate);
     }
     return new Promise<T>((resolve, reject) => {
+      const release = acquireWaitListener();
       const timer = setTimeout(() => {
         const index = waiters.indexOf(onSnap);
         if (index !== -1) waiters.splice(index, 1);
+        release();
         reject(new Error("Timed out waiting for server reply"));
       }, timeoutMs);
       const onSnap = (raw: RawAppSnapshot) => {
         const hit = check(raw);
         if (hit !== undefined) {
           clearTimeout(timer);
+          release();
           resolve(hit);
         } else {
           waiters.push(onSnap);
@@ -599,14 +645,18 @@ export function createTauriBridge(): Bridge {
   async function waitReply<K extends RawReplyEntry["kind"]>(
     send: number,
     kind: K,
+    timeoutMs = 30_000,
   ): Promise<Extract<RawReplyEntry, { kind: K }>> {
-    const res = await waitFor((raw) => {
-      const out = raw.outcomes.find((o) => o.send === send && o.state === "failed");
-      if (out) return { err: out.reason ?? "Request failed" } as const;
-      const rep = replies.get(send);
-      if (rep?.kind === kind) return { ok: rep as Extract<RawReplyEntry, { kind: K }> } as const;
-      return undefined;
-    });
+    const res = await waitFor(
+      (raw) => {
+        const out = raw.outcomes.find((o) => o.send === send && o.state === "failed");
+        if (out) return { err: out.reason ?? "Request failed" } as const;
+        const rep = replies.get(send);
+        if (rep?.kind === kind) return { ok: rep as Extract<RawReplyEntry, { kind: K }> } as const;
+        return undefined;
+      },
+      timeoutMs,
+    );
     replies.delete(send);
     if ("err" in res) throw new Error(res.err);
     return res.ok;
@@ -795,7 +845,11 @@ export function createTauriBridge(): Bridge {
       const send = await invoke<number>("pair_revoke", { kind, name });
       await waitReply(send, "pair_revoked");
     },
-    invoke: async <T,>(op: string, params: Record<string, unknown> = {}) => {
+    invoke: async <T,>(
+      op: string,
+      params: Record<string, unknown> = {},
+      opts?: { timeoutMs?: number },
+    ) => {
       let send: number;
       try {
         send = await invoke<number>("invoke_op", { op, params });
@@ -804,7 +858,7 @@ export function createTauriBridge(): Bridge {
         throw invokeError(String(refused));
       }
       try {
-        return (await waitReply(send, "custom")).result as T;
+        return (await waitReply(send, "custom", opts?.timeoutMs ?? 315_000)).result as T;
       } catch (failed) {
         throw invokeError(failed instanceof Error ? failed.message : String(failed));
       }

@@ -127,7 +127,10 @@ export function nativeBridge(): Bridge | null {
     mobileManifest: (...a) => m.mobileManifest(...a),
     mobileHealth: (...a) => m.mobileHealth(...a),
     voiceTranscribe: (...a) => m.voiceTranscribe(...a),
-    invokeOp: (...a) => m.invokeOp(...a),
+    invokeOp: (op, paramsJson) =>
+      typeof m.invokeOp === "function"
+        ? m.invokeOp(op, paramsJson)
+        : Promise.reject(new Error("this native build does not support invokeOp")),
     becameActive: () => m.becameActive(),
     addSnapshotListener: (listener) => {
       const sub = m.addListener("onSnapshot", listener);

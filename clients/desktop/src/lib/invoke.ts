@@ -15,9 +15,10 @@ export class InvokeError extends Error {
 }
 
 // The reason of a failed send is `<code>: <text>` for an error answer of the
-// server, and a plain line for a request that got no answer. A code is 1 to
-// 64 of a-z, 0-9, and `_`, so no plain line of the client starts as one.
-const ANSWER = /^([a-z0-9_]{1,64}): ([\s\S]*)$/;
+// server, and a plain line for a request that got no answer. A custom code is
+// 1 to 64 printable non-space ASCII bytes without `:`, so no plain client
+// sentence (which has spaces) matches it.
+const ANSWER = /^([^\s:]{1,64}): ([\s\S]*)$/;
 
 /** The error of the failed send whose outcome has `reason`. */
 export function invokeError(reason: string): InvokeError {

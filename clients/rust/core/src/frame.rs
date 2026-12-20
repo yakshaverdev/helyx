@@ -415,15 +415,16 @@ pub fn parse<'a>(
     }
 }
 
-/// The error code of a custom op: 1 to `MAX_CODE_BYTES` bytes of lowercase
-/// letters, digits, and `_`, the form of each of `ERROR_CODES`.
+/// The error code of a custom op: 1 to `MAX_CODE_BYTES` printable non-space
+/// ASCII bytes without `:` (covering `todo_list_full`, `not-found`, `todo.full`).
+/// Any other string code from an extension degrades to `"failed"` for that
+/// request rather than dropping the connection.
 fn custom_code(error: &Json) -> Checked<&str> {
     let code = string(error, "code", "res error code")?;
-    let name = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
-    if code.is_empty() || code.len() > MAX_CODE_BYTES || !code.bytes().all(name) {
-        return Err(Broken("res error code"));
-    }
-    Ok(code)
+    let valid = !code.is_empty()
+        && code.len() <= MAX_CODE_BYTES
+        && code.bytes().all(|b| b.is_ascii_graphic() && b != b':');
+    if valid { Ok(code) } else { Ok("failed") }
 }
 
 // Verifies the manifest shape and Ed25519 signature over its canonical payload.

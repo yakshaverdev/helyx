@@ -310,6 +310,22 @@ impl Shared {
         send
     }
 
+    /// A custom request exceeded its local timeout: its in-flight slot was
+    /// recovered and its numbered send failed.
+    fn expired(&mut self, id: &str) {
+        let send = self
+            .requests
+            .iter_mut()
+            .find(|line| line.id == id && line.state == RequestState::Pending)
+            .map(|line| {
+                line.state = RequestState::Unknown;
+                line.send
+            });
+        if let Some(Some(send)) = send {
+            self.outcome(send, SendOutcome::Failed("request timed out".into()));
+        }
+    }
+
     /// The connection ended with these requests in flight: each line is
     /// `Unknown`, and its numbered send failed with a lost reply (ADR 0006
     /// §4). None of them goes again.
@@ -587,6 +603,7 @@ fn connection(
     let mut records_wanted = false;
     let mut records_request: Option<String> = None;
     let mut records_at: Option<Instant> = None;
+    let mut custom_deadlines: Vec<(String, Instant)> = vec![];
 
     // The end of the connection after an I/O or deadline error: a lost
     // connection that reconnects if the handshake already completed.
@@ -603,6 +620,26 @@ fn connection(
         (next, line)
     };
     loop {
+        if !custom_deadlines.is_empty() {
+            let now = Instant::now();
+            let mut expired_any = false;
+            let mut guard = shared.lock().unwrap();
+            custom_deadlines.retain(|(id, at)| {
+                if now >= *at {
+                    if guard.client.expire_custom(id) {
+                        guard.expired(id);
+                        expired_any = true;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            drop(guard);
+            if expired_any {
+                notify();
+            }
+        }
         // The subscribe that waits for a free place, or for the pause after
         // the end of the feed.
         if records_wanted && records_request.is_none() {
@@ -633,7 +670,23 @@ fn connection(
                     }
                 }
                 Ok(command) => {
-                    let frames = apply(&mut shared.lock().unwrap(), command);
+                    let is_custom = matches!(
+                        &command,
+                        Command::Operation { operation, .. } if operation.is_custom()
+                    );
+                    let (frames, custom_id) = {
+                        let mut guard = shared.lock().unwrap();
+                        let frames = apply(&mut guard, command);
+                        let id = if is_custom && !frames.is_empty() {
+                            guard.requests.last().map(|line| line.id.clone())
+                        } else {
+                            None
+                        };
+                        (frames, id)
+                    };
+                    if let Some(id) = custom_id {
+                        custom_deadlines.push((id, Instant::now() + waits.custom_timeout));
+                    }
                     if send(&mut ws, &watchdog, waits, frames).is_err() {
                         let (next, line) = ended(welcomed);
                         return (next, line, stored, true);
@@ -758,6 +811,7 @@ fn connection(
                     guard.line = format!("{op} of {session}: {code}");
                 }
                 Output::Reply { id, result } => {
+                    custom_deadlines.retain(|(pending, _)| pending != &id);
                     if records_request.as_deref() == Some(id.as_str()) {
                         // The reply of the records subscription: its list is
                         // the host's, and it has no request line.

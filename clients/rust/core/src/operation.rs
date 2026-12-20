@@ -57,6 +57,9 @@ pub const MAX_ASIDE_BYTES: usize = 65_536;
 /// The largest name of a paired peer, in bytes
 /// (`Helyx.Transport.WebSocket.Pairing.name_bytes/0`).
 pub const MAX_PEER_NAME_BYTES: usize = 64;
+/// The largest deadline an extension op may declare on the server
+/// (`Helyx.Transport.WebSocket.Extension`, 300,000 ms).
+pub const MAX_CUSTOM_DEADLINE: Duration = Duration::from_secs(300);
 /// The largest name of a custom op, in bytes.
 pub const MAX_OP_BYTES: usize = 128;
 /// The JSON values of the params of a custom op: the 65,536 values that the
@@ -943,22 +946,33 @@ impl Operation {
     /// ops are refused, as the client keeps their state.
     pub fn custom(op: impl Into<String>, params: Json) -> Result<Operation, Invalid> {
         let op = op.into();
-        let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
-        if op.is_empty() || op.len() > MAX_OP_BYTES || !op.bytes().all(name) {
-            return Err(Invalid::Op);
-        }
-        if STREAM_OPS.contains(&op.as_str()) {
-            return Err(Invalid::OpSubscription);
-        }
+        check_custom_op(&op)?;
         check_params(&op, &params)?;
         Ok(Operation(Request::Custom { op, params }))
     }
 
     /// `Operation::custom` with the params as JSON text, for a host that
-    /// holds them so.
+    /// holds them so. Enforces request byte, value, and depth bounds during
+    /// decode so oversized payloads never allocate an unbounded tree.
     pub fn custom_json(op: &str, params_json: &str) -> Result<Operation, Invalid> {
-        let params = json::decode(params_json).map_err(|_| Invalid::ParamsNotJson)?;
+        check_custom_op(op)?;
+        let limits = json::Limits {
+            frame_bytes: REQUEST_BYTES,
+            values: MAX_PARAMS_VALUES,
+            integer_chars: json::WIRE.integer_chars,
+            depth: MAX_PARAMS_DEPTH,
+        };
+        let params = json::decode_within(params_json, limits).map_err(|broken| match broken.0 {
+            "frame size" | "values" | "depth" => Invalid::ParamsTooLarge,
+            _ => Invalid::ParamsNotJson,
+        })?;
         Operation::custom(op, params)
+    }
+
+    /// True when this operation was constructed via `Operation::custom` or
+    /// `Operation::custom_json`.
+    pub fn is_custom(&self) -> bool {
+        matches!(self.0, Request::Custom { .. })
     }
 
     /// The op of the schema, or the name of a custom op.
@@ -1367,6 +1381,17 @@ fn check_texts(value: &Json) -> Result<(), Invalid> {
 /// first, so the size is counted of a value within its bounds. The encode
 /// writes each number again in at most 25 characters, so none passes the
 /// `integer_chars` of the wire.
+fn check_custom_op(op: &str) -> Result<(), Invalid> {
+    let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if op.is_empty() || op.len() > MAX_OP_BYTES || !op.bytes().all(name) {
+        return Err(Invalid::Op);
+    }
+    if STREAM_OPS.contains(&op) {
+        return Err(Invalid::OpSubscription);
+    }
+    Ok(())
+}
+
 fn check_params(op: &str, params: &Json) -> Result<(), Invalid> {
     if !matches!(params, Json::Object(_)) {
         return Err(Invalid::ParamsNotObject);

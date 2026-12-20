@@ -1290,6 +1290,69 @@ fn a_lost_reply_of_a_custom_op_fails_its_send() {
 }
 
 #[test]
+fn expired_custom_ops_recover_slots_and_ignore_late_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let waits = Waits {
+        custom_timeout: Duration::from_millis(80),
+        poll: Duration::from_millis(10),
+        ..WAITS
+    };
+    let (commands, changes) = drive_with(stub::local(port), shared.clone(), waits);
+    let mut ws = accept(listener.accept().unwrap().0).unwrap();
+    start(&mut ws, "tok-q4");
+
+    // Fill all 16 in-flight slots with unanswered custom requests.
+    let mut expired_ids = vec![];
+    for send in 1..=16 {
+        commands
+            .send(Command::Operation {
+                send: Some(send),
+                operation: Operation::custom_json("todo.hang", &format!(r#"{{"n":{send}}}"#))
+                    .unwrap(),
+            })
+            .unwrap();
+        let req = request(&mut ws, "todo.hang");
+        expired_ids.push(id_of(&req).to_owned());
+    }
+
+    // All 16 expire locally, freeing their slots.
+    until(&changes, &shared, |s| {
+        (1..=16).all(|send| {
+            s.outcomes
+                .contains(&(send, SendOutcome::Failed("request timed out".into())))
+        })
+    });
+
+    // A late reply for an expired id is ignored without dropping the connection.
+    ok(&mut ws, &expired_ids[0], r#"{"stale":true}"#);
+
+    // Slot recovered: a 17th custom op completes normally on the same connection.
+    commands
+        .send(Command::Operation {
+            send: Some(17),
+            operation: Operation::custom_json("todo.ok", "{}").unwrap(),
+        })
+        .unwrap();
+    let next = request(&mut ws, "todo.ok");
+    ok(&mut ws, id_of(&next), r#"{"fresh":true}"#);
+    until(&changes, &shared, |s| !s.replies.is_empty());
+    let shared = shared.lock().unwrap();
+    assert_eq!(
+        shared.replies,
+        [(
+            Some(17),
+            Reply::Custom {
+                op: "todo.ok".into(),
+                result: decode(r#"{"fresh":true}"#).unwrap(),
+            }
+        )]
+    );
+    let _ = commands;
+}
+
+#[test]
 fn a_start_follows_the_session_that_it_made() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
