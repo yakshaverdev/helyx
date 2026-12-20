@@ -630,6 +630,8 @@ export class MockServer implements Bridge {
   pushUnregister = () => this.op(() => {});
   mobileHealth = () => this.op(() => {});
   mobileManifest = async (): Promise<number> => { throw new Error("No bundle on the demo server"); };
+  // The demo server has no product extension: each custom op is unknown.
+  invokeOp = (op: string) => this.op(() => `unknown_op: the op ${op} is not known`);
   setMode = () => this.op(() => {});
 
   compact(id: string) {

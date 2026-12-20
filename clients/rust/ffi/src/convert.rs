@@ -193,6 +193,11 @@ fn reply(send: Option<u64>, reply: Reply) -> Option<ffi::WireReply> {
             truncated,
         },
         Reply::CheckpointsRestore { turn_id } => ffi::WireReply::CheckpointsRestore { turn_id },
+        Reply::Custom { op, result } => ffi::WireReply::Custom {
+            send: send?,
+            op,
+            json: result.encode(),
+        },
         _ => return None,
     })
 }

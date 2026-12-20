@@ -151,6 +151,12 @@ class HelyxFfiModule : Module() {
     AsyncFunction("mobileHealth") { version: String, status: String ->
       current().mobileHealth(version, status).toDouble()
     }
+    // An op with no method of its own, such as the op of a product extension:
+    // its params are the JSON text of an object, and its result comes as the
+    // `custom` reply of its send.
+    AsyncFunction("invokeOp") { op: String, paramsJson: String ->
+      current().invokeOp(op, paramsJson).toDouble()
+    }
     AsyncFunction("voiceTranscribe") { audioBase64: String, options: Map<String, Any?> ->
       current().voiceTranscribe(audioBase64, Decode.transcribe(options)).toDouble()
     }

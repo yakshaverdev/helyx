@@ -15,10 +15,12 @@ use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{
     DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_ASIDE_BYTES,
-    MAX_AUDIO_BASE64_BYTES, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT, MAX_MODEL_BYTES,
-    MAX_PEER_NAME_BYTES, MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation,
-    Organize, PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
+    MAX_AUDIO_BASE64_BYTES, MAX_CUSTOM_DEADLINE, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT,
+    MAX_MODEL_BYTES, MAX_OP_BYTES, MAX_PARAMS_DEPTH, MAX_PARAMS_VALUES, MAX_PEER_NAME_BYTES,
+    MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
+    PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
 };
+use helyx_client_core::parts::REQUEST_BYTES;
 use serde_json::json;
 use std::time::Duration;
 
@@ -1057,7 +1059,7 @@ fn a_request_waits_for_the_welcome_and_is_not_queued() {
     let mut client = Client::new();
     welcomed(&mut client);
     let (id, _) = client.perform(Operation::abort("s1")).unwrap();
-    assert_eq!(client.closed(None).unknown, [(id, "abort")]);
+    assert_eq!(client.closed(None).unknown, [(id, "abort".to_owned())]);
     assert_eq!(
         client.perform(Operation::abort("s1")),
         Err(Refusal::NotReady)
@@ -1074,7 +1076,10 @@ fn a_lost_reply_is_unknown_and_never_sent_again() {
     let (abort, _) = client.perform(Operation::abort("s1")).unwrap();
     let closed = client.closed(None);
     assert_eq!(closed.next, Next::Reconnect);
-    assert_eq!(closed.unknown, [(prompt, "prompt"), (abort, "abort")]);
+    assert_eq!(
+        closed.unknown,
+        [(prompt, "prompt".to_owned()), (abort, "abort".to_owned())]
+    );
     // The next connection states no intent of its own: neither goes again.
     client.connect(Credential::none());
     client.receive(CHALLENGE).unwrap();
@@ -1092,7 +1097,10 @@ fn a_lost_reply_is_unknown_and_never_sent_again() {
         .unwrap();
     assert_eq!(
         client.closed(None).unknown,
-        [(start, "start"), (saved, "sessions.saved")]
+        [
+            (start, "start".to_owned()),
+            (saved, "sessions.saved".to_owned())
+        ]
     );
 }
 
@@ -1130,7 +1138,7 @@ fn a_break_ends_the_connection_and_its_requests() {
     assert!(client.receive(r#"{"type":"nope"}"#).is_err());
     let closed = client.closed(None);
     assert_eq!(closed.next, Next::Stop);
-    assert_eq!(closed.unknown, [(id, "abort")]);
+    assert_eq!(closed.unknown, [(id, "abort".to_owned())]);
 }
 
 /// The params of `operation` as JSON, to compare with `json!`.
@@ -1407,4 +1415,310 @@ fn the_replies_of_the_pair_ops_are_typed() {
         {"kind": "owner", "name": "x", "created_at": 1, "connected": false}
     ]}});
     assert!(client.receive(&reply.to_string()).is_err());
+}
+
+/// The JSON object `text` as params.
+fn object_params(text: &str) -> Json {
+    decode(text).unwrap()
+}
+
+#[test]
+fn a_custom_op_carries_its_name_and_params_as_they_are() {
+    let operation = Operation::custom_json("todo.add", r#"{"title":"milk","n":1.5}"#).unwrap();
+    assert_eq!(operation.name(), "todo.add");
+    assert_eq!(operation.session(), None);
+    assert_eq!(params(&operation), json!({"title": "milk", "n": 1.5}));
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, frames) = client.perform(operation).unwrap();
+    let frame: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(
+        frame,
+        json!({"type": "req", "id": id, "op": "todo.add", "params": {"title": "milk", "n": 1.5}})
+    );
+    // Custom ops record the server's max extension deadline (300 s).
+    assert_eq!(
+        client.outstanding(),
+        [(id.as_str(), "todo.add", Some(MAX_CUSTOM_DEADLINE))]
+    );
+    assert_eq!(client.closed(None).unknown, [(id, "todo.add".to_owned())]);
+}
+
+#[test]
+fn a_custom_op_checks_its_name() {
+    let empty = || object_params("{}");
+    for op in ["a", "todo.add", "Todo_Add-2", &"a".repeat(MAX_OP_BYTES)] {
+        assert!(Operation::custom(op, empty()).is_ok(), "{op}");
+    }
+    let long = "a".repeat(MAX_OP_BYTES + 1);
+    for op in [
+        "",
+        "todo add",
+        "todo\nadd",
+        "todo/add",
+        "tödo",
+        "a\u{0}",
+        &long,
+    ] {
+        assert_eq!(Operation::custom(op, empty()), Err(Invalid::Op), "{op:?}");
+    }
+    // The client keeps the state of a subscription: it does not go blind.
+    for op in [
+        "subscribe",
+        "unsubscribe",
+        "records.subscribe",
+        "records.unsubscribe",
+    ] {
+        assert_eq!(
+            Operation::custom(op, empty()),
+            Err(Invalid::OpSubscription),
+            "{op}"
+        );
+    }
+}
+
+#[test]
+fn a_custom_op_checks_its_params_at_the_bounds_of_a_request() {
+    for text in ["[]", "null", "1", r#""x""#] {
+        assert_eq!(
+            Operation::custom_json("x.y", text),
+            Err(Invalid::ParamsNotObject),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        Operation::custom_json("x.y", "{"),
+        Err(Invalid::ParamsNotJson)
+    );
+    // A number that the host made and that is not JSON never goes.
+    let nan = Json::Object(vec![("n".into(), Json::Number("NaN".into()))]);
+    assert_eq!(Operation::custom("x.y", nan), Err(Invalid::ParamsNotJson));
+    // The depth counts the object of the params.
+    let nested = |depth: usize| {
+        (1..depth).fold(Json::Object(vec![]), |inner, _| {
+            Json::Object(vec![("k".into(), inner)])
+        })
+    };
+    assert!(Operation::custom("x.y", nested(MAX_PARAMS_DEPTH)).is_ok());
+    assert_eq!(
+        Operation::custom("x.y", nested(MAX_PARAMS_DEPTH + 1)),
+        Err(Invalid::ParamsTooLarge)
+    );
+    // The values: the object, its key, the array, and each item.
+    let items = |n: usize| Json::Object(vec![("k".into(), Json::Array(vec![Json::Null; n]))]);
+    assert!(Operation::custom("x.y", items(MAX_PARAMS_VALUES - 3)).is_ok());
+    assert_eq!(
+        Operation::custom("x.y", items(MAX_PARAMS_VALUES - 2)),
+        Err(Invalid::ParamsTooLarge)
+    );
+    // `custom_json` enforces byte, value, and depth bounds during decode.
+    let huge_text = format!(r#"{{"k":"{}"}}"#, "a".repeat(REQUEST_BYTES));
+    assert_eq!(
+        Operation::custom_json("x.y", &huge_text),
+        Err(Invalid::ParamsTooLarge)
+    );
+    let dense_array = format!(
+        r#"{{"k":[{}]}}"#,
+        std::iter::repeat_n("0", MAX_PARAMS_VALUES - 2)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(
+        Operation::custom_json("x.y", &dense_array),
+        Err(Invalid::ParamsTooLarge)
+    );
+    let deep_json = format!(
+        "{}{}",
+        r#"{"k":"#.repeat(MAX_PARAMS_DEPTH),
+        "{}".to_owned() + &"}".repeat(MAX_PARAMS_DEPTH)
+    );
+    assert_eq!(
+        Operation::custom_json("x.y", &deep_json),
+        Err(Invalid::ParamsTooLarge)
+    );
+}
+
+#[test]
+fn a_custom_op_at_the_depth_limit_round_trips_through_wire_decode() {
+    let nested = (1..MAX_PARAMS_DEPTH).fold(Json::Object(vec![]), |inner, _| {
+        Json::Object(vec![("k".into(), inner)])
+    });
+    let op = Operation::custom("todo.echo", nested.clone()).unwrap();
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client.perform(op).unwrap();
+    let res = format!(
+        r#"{{"type":"res","id":"{id}","ok":true,"result":{}}}"#,
+        nested.encode()
+    );
+    assert_eq!(
+        client.receive(&res).unwrap(),
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Custom {
+                op: "todo.echo".into(),
+                result: nested,
+            }),
+        }]
+    );
+}
+
+#[test]
+fn the_largest_params_of_a_custom_op_fit_the_request_of_the_longest_id() {
+    // `{"type":"req","id":"<20 digits>","op":"x.y","params":{"k":"..."}}`.
+    let around = r#"{"type":"req","id":"","op":"x.y","params":{"k":""}}"#.len() + 20;
+    let text = |bytes: usize| Json::Object(vec![("k".into(), Json::String("a".repeat(bytes)))]);
+    let fits = Operation::custom("x.y", text(REQUEST_BYTES - around)).unwrap();
+    let mut client = Client::new();
+    welcomed(&mut client);
+    assert!(client.perform(fits).is_ok());
+    assert_eq!(
+        Operation::custom("x.y", text(REQUEST_BYTES - around + 1)),
+        Err(Invalid::ParamsTooLarge)
+    );
+}
+
+/// A client with the custom op `op` in flight, and the id of its request.
+fn custom_in_flight(op: &str) -> (Client, String) {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let (id, _) = client
+        .perform(Operation::custom_json(op, "{}").unwrap())
+        .unwrap();
+    (client, id)
+}
+
+#[test]
+fn the_reply_of_a_custom_op_is_its_result_object_as_it_came() {
+    let (mut client, id) = custom_in_flight("todo.list");
+    let res = json!({"type": "res", "id": id, "ok": true,
+        "result": {"items": [{"id": 1, "done": false}], "next": null}});
+    let outputs = client.receive(&res.to_string()).unwrap();
+    assert_eq!(
+        outputs,
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Custom {
+                op: "todo.list".into(),
+                result: decode(r#"{"items":[{"id":1,"done":false}],"next":null}"#).unwrap(),
+            }),
+        }]
+    );
+    assert!(client.outstanding().is_empty());
+}
+
+#[test]
+fn a_custom_op_with_the_name_of_a_typed_op_is_read_with_no_schema() {
+    // The result of a typed `worktrees.list` has `worktrees`: a custom one
+    // takes any object, and the typed one stays strict.
+    let (mut client, id) = custom_in_flight("worktrees.list");
+    let res = json!({"type": "res", "id": id, "ok": true, "result": {"other": 1}});
+    let outputs = client.receive(&res.to_string()).unwrap();
+    assert_eq!(
+        outputs,
+        [Output::Reply {
+            id,
+            result: Ok(Reply::Custom {
+                op: "worktrees.list".into(),
+                result: decode(r#"{"other":1}"#).unwrap(),
+            }),
+        }]
+    );
+    let (typed, _) = client
+        .perform(Operation::worktrees_list("/r").unwrap())
+        .unwrap();
+    let res = json!({"type": "res", "id": typed, "ok": true, "result": {"other": 1}});
+    assert!(client.receive(&res.to_string()).is_err());
+}
+
+#[test]
+fn a_custom_op_takes_the_error_code_of_its_extension() {
+    for code in ["todo_list_full", "not-found", "todo.full", &"a".repeat(64)] {
+        let (mut client, id) = custom_in_flight("todo.add");
+        let res = json!({"type": "res", "id": id, "ok": false,
+            "error": {"code": code, "text": "100 items"}});
+        assert_eq!(
+            client.receive(&res.to_string()).unwrap(),
+            [Output::Reply {
+                id,
+                result: Err((code.into(), "100 items".into())),
+            }],
+            "{code}"
+        );
+    }
+    // Quirky string error codes from a custom extension degrade to "failed"
+    // for that single request rather than breaking the whole connection.
+    for quirky in ["", "Bad Code", "has:colon", &"a".repeat(65)] {
+        let (mut client, id) = custom_in_flight("todo.add");
+        let res = json!({"type": "res", "id": id, "ok": false,
+            "error": {"code": quirky, "text": "detail"}});
+        assert_eq!(
+            client.receive(&res.to_string()).unwrap(),
+            [Output::Reply {
+                id,
+                result: Err(("failed".into(), "detail".into())),
+            }],
+            "{quirky}"
+        );
+    }
+    // A typed op takes only the codes of the wire.
+    let (mut client, _) = custom_in_flight("todo.add");
+    let (typed, _) = client.perform(Operation::abort("s1")).unwrap();
+    let res = json!({"type": "res", "id": typed, "ok": false,
+        "error": {"code": "todo_list_full", "text": "100 items"}});
+    assert!(client.receive(&res.to_string()).is_err());
+}
+
+#[test]
+fn a_custom_reply_that_is_not_of_the_wire_is_a_break() {
+    let broken = [
+        json!({"ok": true, "result": [1]}),
+        json!({"ok": true, "result": "x"}),
+        json!({"ok": true}),
+        json!({"ok": false, "error": {"code": 7, "text": "t"}}),
+        json!({"ok": false, "error": {"code": "failed"}}),
+    ];
+    for mut res in broken {
+        let (mut client, id) = custom_in_flight("todo.add");
+        res["type"] = json!("res");
+        res["id"] = json!(id);
+        assert!(client.receive(&res.to_string()).is_err(), "{res}");
+    }
+}
+
+#[test]
+fn expiring_a_custom_op_recovers_its_slot_and_ignores_a_late_reply() {
+    let mut client = Client::new();
+    welcomed(&mut client);
+    let mut ids = vec![];
+    for i in 0..16 {
+        let (id, _) = client
+            .perform(Operation::custom_json("todo.slow", &format!(r#"{{"i":{i}}}"#)).unwrap())
+            .unwrap();
+        ids.push(id);
+    }
+    assert_eq!(
+        client.perform(Operation::custom_json("todo.next", "{}").unwrap()),
+        Err(Refusal::Busy)
+    );
+    assert!(client.expire_custom(&ids[0]));
+    // Slot recovered: a new custom op succeeds.
+    let (next_id, _) = client
+        .perform(Operation::custom_json("todo.next", "{}").unwrap())
+        .unwrap();
+    // Late reply for the expired id is ignored without breaking the connection.
+    let late = json!({"type": "res", "id": ids[0], "ok": true, "result": {"stale": true}});
+    assert_eq!(client.receive(&late.to_string()).unwrap(), []);
+    // The connection still processes replies for active requests.
+    let ok = json!({"type": "res", "id": next_id, "ok": true, "result": {"fresh": true}});
+    assert_eq!(
+        client.receive(&ok.to_string()).unwrap(),
+        [Output::Reply {
+            id: next_id,
+            result: Ok(Reply::Custom {
+                op: "todo.next".into(),
+                result: decode(r#"{"fresh":true}"#).unwrap(),
+            }),
+        }]
+    );
 }

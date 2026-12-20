@@ -8,6 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { invokeError } from "./invoke";
 import { createMockBridge } from "./mock";
 import type {
   Ask,
@@ -75,6 +76,19 @@ export interface Bridge {
   pairList(): Promise<PairedPeer[]>;
   /** Ends the pairing of a peer and closes its connection. */
   pairRevoke(kind: PairedPeer["kind"], name: string): Promise<void>;
+  /**
+   * Sends the op `op` with `params` as they are and gives its result object:
+   * an op that the bridge has no method for, such as the op of a product
+   * extension. Rejects with an `InvokeError`, which has the error code of the
+   * server or of the extension.
+   */
+  invoke<T = Record<string, unknown>>(
+    op: string,
+    params?: Record<string, unknown>,
+    opts?: { timeoutMs?: number },
+  ): Promise<T>;
+  /** As `invoke`, with no wait: gives the number of the send. */
+  invokeOp(op: string, params?: Record<string, unknown>): Promise<number>;
   /** Pairs with the server of a `helyx-pair:1:` link or a `helyx://pair?link=` URL, and connects to it. */
   connectPair(link: string): Promise<PairedServer>;
   /** Connects to the local server or to a paired one, and keeps the choice. */
@@ -205,7 +219,8 @@ type RawReply =
       kind: "pair_list";
       peers: { kind: PairedPeer["kind"]; name: string; createdAt: number; connected: boolean }[];
     }
-  | { seq: number; kind: "pair_revoked" };
+  | { seq: number; kind: "pair_revoked" }
+  | { seq: number; kind: "custom"; op: string; result: Record<string, unknown> };
 
 const MENU_MAP: Record<string, MenuId> = {
   "app.settings": "settings",
@@ -514,6 +529,45 @@ export function createTauriBridge(): Bridge {
   const replies = new Map<number, RawReplyEntry>();
   const waiters: Array<(raw: RawAppSnapshot) => void> = [];
   const handlers = new Set<(state: DesktopState) => void>();
+  let waitListenerCount = 0;
+  let waitUnlisten: (() => void) | null = null;
+  let waitListenPromise: Promise<void> | null = null;
+
+  function acquireWaitListener(): () => void {
+    waitListenerCount++;
+    if (waitListenerCount === 1 && !waitListenPromise && !waitUnlisten) {
+      waitListenPromise = listen<number>("helyx:state", async () => {
+        if (waiters.length === 0) return;
+        try {
+          await refresh();
+        } catch {
+          // ignore transient snapshot read errors
+        }
+      })
+        .then((off) => {
+          waitListenPromise = null;
+          if (waitListenerCount === 0) {
+            off();
+          } else {
+            waitUnlisten = off;
+          }
+        })
+        .catch(() => {
+          waitListenPromise = null;
+        });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      waitListenerCount = Math.max(0, waitListenerCount - 1);
+      if (waitListenerCount === 0 && waitUnlisten) {
+        const off = waitUnlisten;
+        waitUnlisten = null;
+        off();
+      }
+    };
+  }
 
   /** Sends the last snapshot again, after a change of the client memory. */
   function emitLocal(): void {
@@ -556,15 +610,18 @@ export function createTauriBridge(): Bridge {
       if (immediate !== undefined) return Promise.resolve(immediate);
     }
     return new Promise<T>((resolve, reject) => {
+      const release = acquireWaitListener();
       const timer = setTimeout(() => {
         const index = waiters.indexOf(onSnap);
         if (index !== -1) waiters.splice(index, 1);
+        release();
         reject(new Error("Timed out waiting for server reply"));
       }, timeoutMs);
       const onSnap = (raw: RawAppSnapshot) => {
         const hit = check(raw);
         if (hit !== undefined) {
           clearTimeout(timer);
+          release();
           resolve(hit);
         } else {
           waiters.push(onSnap);
@@ -588,14 +645,18 @@ export function createTauriBridge(): Bridge {
   async function waitReply<K extends RawReplyEntry["kind"]>(
     send: number,
     kind: K,
+    timeoutMs = 30_000,
   ): Promise<Extract<RawReplyEntry, { kind: K }>> {
-    const res = await waitFor((raw) => {
-      const out = raw.outcomes.find((o) => o.send === send && o.state === "failed");
-      if (out) return { err: out.reason ?? "Request failed" } as const;
-      const rep = replies.get(send);
-      if (rep?.kind === kind) return { ok: rep as Extract<RawReplyEntry, { kind: K }> } as const;
-      return undefined;
-    });
+    const res = await waitFor(
+      (raw) => {
+        const out = raw.outcomes.find((o) => o.send === send && o.state === "failed");
+        if (out) return { err: out.reason ?? "Request failed" } as const;
+        const rep = replies.get(send);
+        if (rep?.kind === kind) return { ok: rep as Extract<RawReplyEntry, { kind: K }> } as const;
+        return undefined;
+      },
+      timeoutMs,
+    );
     replies.delete(send);
     if ("err" in res) throw new Error(res.err);
     return res.ok;
@@ -783,6 +844,33 @@ export function createTauriBridge(): Bridge {
     pairRevoke: async (kind, name) => {
       const send = await invoke<number>("pair_revoke", { kind, name });
       await waitReply(send, "pair_revoked");
+    },
+    invoke: async <T,>(
+      op: string,
+      params: Record<string, unknown> = {},
+      opts?: { timeoutMs?: number },
+    ) => {
+      let send: number;
+      try {
+        const paramsJson = JSON.stringify(params);
+        if (typeof paramsJson !== "string") throw new Error("params must be a JSON object");
+        send = await invoke<number>("invoke_op", { op, paramsJson });
+      } catch (refused) {
+        // The bridge refused the name or the params: nothing went.
+        throw invokeError(refused instanceof Error ? refused.message : String(refused));
+      }
+      try {
+        return (await waitReply(send, "custom", opts?.timeoutMs ?? 315_000)).result as T;
+      } catch (failed) {
+        throw invokeError(failed instanceof Error ? failed.message : String(failed));
+      }
+    },
+    invokeOp: async (op, params = {}) => {
+      const paramsJson = JSON.stringify(params);
+      if (typeof paramsJson !== "string") {
+        throw new Error("params must be a JSON object");
+      }
+      return invoke<number>("invoke_op", { op, paramsJson });
     },
     connectPair: (link) => invoke<PairedServer>("connect_pair", { link }),
     selectServer: (target) =>

@@ -27,6 +27,10 @@ pub struct Waits {
     /// How often the thread takes the commands of the window, and the
     /// watchdog checks its deadlines.
     pub poll: Duration,
+    /// How long an unanswered custom op stays in flight before its slot is
+    /// recovered and its send fails with a timeout (300 s server max extension
+    /// deadline + 15 s margin).
+    pub custom_timeout: Duration,
     /// The send buffer of the socket, when a test needs a batch of sends to
     /// outlast its deadline: the batch cannot fit in the buffers of the OS,
     /// whatever their size. None leaves the buffer of the OS. Only a build
@@ -43,6 +47,7 @@ pub const WAITS: Waits = Waits {
     send: Duration::from_millis(5_000),
     pause: Duration::from_millis(1_000),
     poll: Duration::from_millis(100),
+    custom_timeout: Duration::from_secs(315),
     #[cfg(feature = "stub")]
     send_buffer: None,
 };

@@ -6,7 +6,7 @@
 
 use helyx_client_core::Broken;
 use helyx_client_core::fold::State;
-use helyx_client_core::frame::{self, OPS, Reply, ServerFrame};
+use helyx_client_core::frame::{self, OPS, Reply, Sent, ServerFrame};
 use helyx_client_core::handshake::{Credential, Handshake, Step};
 use helyx_client_core::json::{self, Json, object};
 use serde_json::json;
@@ -88,7 +88,7 @@ fn res() {
     for case in cases(&load("server_frames.json"), "res") {
         let request_op = op(text(at(case, "op")));
         let parsed = frame::parse(&frame(at(case, "frame")), |id| {
-            (id == "1").then_some(request_op)
+            (id == "1").then_some(Sent::Known(request_op))
         });
         let got = if parsed.is_ok() { "valid" } else { "broken" };
         let name = text(at(case, "name"));
@@ -156,7 +156,7 @@ fn folds() {
                     in_flight
                         .as_ref()
                         .filter(|(req, _)| req == id)
-                        .map(|(_, op)| *op)
+                        .map(|(_, op)| Sent::Known(op))
                 });
                 let applied = match parsed.unwrap_or_else(|broken| panic!("{name}: {broken:?}")) {
                     ServerFrame::Res {

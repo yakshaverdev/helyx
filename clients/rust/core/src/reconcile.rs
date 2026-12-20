@@ -5,7 +5,7 @@
 //! server (`Connection::hold`), so a new statement of the host ends it.
 
 use crate::client::{Client, Output};
-use crate::connection::{MAX_IN_FLIGHT, Refusal, Stop};
+use crate::connection::{MAX_IN_FLIGHT, Op, Refusal, Stop};
 use crate::fold::State;
 use crate::frame::Reply;
 use crate::json::object;
@@ -44,7 +44,7 @@ impl Client {
                 Some(sub) => {
                     let params = object([("sub", sub.as_str().into())]);
                     self.send(
-                        "unsubscribe",
+                        Op::Known("unsubscribe"),
                         params,
                         Some(session.clone()),
                         Some(sub),
@@ -135,12 +135,14 @@ impl Client {
     ) -> Result<(String, Vec<String>), Refusal> {
         let params = self.sessions[session].state.subscribe_params(session);
         let stated = Some(stated);
-        match self.send("subscribe", params, Some(session.to_owned()), None, stated) {
+        let subscribe = Op::Known("subscribe");
+        match self.send(subscribe, params, Some(session.to_owned()), None, stated) {
             // An `after` whose `instance_id` takes the frame over the request
             // size: a subscribe with no `after` gets a snapshot.
             Err(Refusal::TooLarge) => {
                 let params = State::default().subscribe_params(session);
-                self.send("subscribe", params, Some(session.to_owned()), None, stated)
+                let subscribe = Op::Known("subscribe");
+                self.send(subscribe, params, Some(session.to_owned()), None, stated)
             }
             sent => sent,
         }

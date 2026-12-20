@@ -111,6 +111,13 @@ pub fn answer(
     Operation::answer(session, ask_id, answer).map_err(invalid)
 }
 
+/// An op that the bridge has no command for, such as the op of a product
+/// extension, with the JSON-encoded params text of the webview checked
+/// directly by the streaming bounded decoder.
+pub fn custom(op: &str, params_json: &str) -> Result<Operation, String> {
+    Operation::custom_json(op, params_json).map_err(invalid)
+}
+
 /// A triage action of the sidebar: `pin`, `unpin`, `snooze` (with
 /// `snoozed_until` in Unix seconds), `unsnooze`, `settle`, `reopen`,
 /// `archive`, or `mark_read`.
@@ -186,6 +193,26 @@ pub fn checkpoints_diff(session: &str, from: &str, to: Option<&str>) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_op_takes_an_object_and_checks_its_name() {
+        let params = serde_json::json!({"title": "milk", "n": 1.5});
+        let operation = custom("todo.add", &params).unwrap();
+        assert_eq!(operation.name(), "todo.add");
+        assert_eq!(operation.params().encode(), r#"{"n":1.5,"title":"milk"}"#);
+        assert_eq!(
+            custom("todo add", &params).unwrap_err(),
+            "the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'"
+        );
+        assert_eq!(
+            custom("todo.add", &serde_json::json!([1])).unwrap_err(),
+            "the params are not a JSON object"
+        );
+        assert_eq!(
+            custom("subscribe", &serde_json::json!({"session": "s"})).unwrap_err(),
+            "a subscription does not go as a custom op"
+        );
+    }
 
     #[test]
     fn each_message_kind_is_its_operation() {
@@ -294,6 +321,18 @@ mod tests {
         assert_eq!(
             search("auth", Some(0)).unwrap_err(),
             Invalid::SearchLimit.text()
+        );
+    }
+
+    #[test]
+    fn custom_op_decodes_json_text_with_bounds() {
+        assert_eq!(
+            custom("todo.add", r#"{"title":"milk"}"#).unwrap().name(),
+            "todo.add"
+        );
+        assert_eq!(
+            custom("todo.add", "[1]").unwrap_err(),
+            Invalid::ParamsNotObject.text()
         );
     }
 }

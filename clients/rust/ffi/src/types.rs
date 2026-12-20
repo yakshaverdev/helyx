@@ -251,6 +251,13 @@ pub enum WireReply {
     CheckpointsRestore {
         turn_id: String,
     },
+    /// The result of a custom op (`Connection::invoke_op`): its op, and the
+    /// result object of the server as JSON text.
+    Custom {
+        send: u64,
+        op: String,
+        json: String,
+    },
 }
 
 /// A changed file of a `git.diff`.

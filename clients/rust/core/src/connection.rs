@@ -5,14 +5,16 @@
 
 use crate::check::{Broken, Checked};
 use crate::follow::Hold;
+use crate::frame::Sent;
 use crate::handshake::{Credential, Handshake};
 use crate::json::{self, Json, Limits, object};
 use crate::parts::{self, FRAME_BYTES, Joiner, TooLarge};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 /// The requests in flight on one connection, as the server bounds them.
 pub const MAX_IN_FLIGHT: usize = 16;
+const MAX_EXPIRED_IDS: usize = 256;
 
 /// Why the client did not send a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +49,45 @@ pub(crate) enum Stop {
     Refused,
 }
 
+/// The op of a request in flight.
+#[derive(Debug)]
+pub(crate) enum Op {
+    /// A typed op of the schema.
+    Known(&'static str),
+    /// The op of an `Operation::custom`, whatever its name: the client reads
+    /// its reply with no schema and keeps no state for it.
+    Custom(String),
+}
+
+impl Op {
+    /// The op as it went on the wire.
+    pub fn name(&self) -> &str {
+        match self {
+            Op::Known(op) => op,
+            Op::Custom(op) => op,
+        }
+    }
+
+    /// The typed op; none for a custom one.
+    pub fn known(&self) -> Option<&'static str> {
+        match self {
+            Op::Known(op) => Some(op),
+            Op::Custom(_) => None,
+        }
+    }
+
+    /// How the `res` of the request is read.
+    pub fn sent(&self) -> Sent<'_> {
+        match self {
+            Op::Known(op) => Sent::Known(op),
+            Op::Custom(op) => Sent::Custom(op),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Request {
-    pub op: &'static str,
+    pub op: Op,
     /// The session that the request names.
     pub session: Option<String>,
     /// The subscription that an `unsubscribe` ends.
@@ -106,6 +144,10 @@ pub(crate) struct Connection {
     /// server holds none of them. A frame of one that was on the way is
     /// dropped.
     pub gone: HashSet<String>,
+    /// Custom request IDs that timed out locally so late server replies are
+    /// ignored cleanly instead of breaking the connection.
+    expired: HashSet<String>,
+    expired_order: VecDeque<String>,
     /// The records feed of the user is live on this connection: its reply
     /// came and its `records.unsubscribe` did not.
     pub records: bool,
@@ -122,8 +164,38 @@ impl Connection {
             answers: HashMap::new(),
             replaced: HashMap::new(),
             gone: HashSet::new(),
+            expired: HashSet::new(),
+            expired_order: VecDeque::new(),
             records: false,
         }
+    }
+
+    pub fn has_expired(&self, id: &str) -> bool {
+        self.expired.contains(id)
+    }
+
+    pub fn expire_custom(&mut self, id: &str) -> bool {
+        let is_custom = self
+            .requests
+            .get(id)
+            .is_some_and(|r| r.op.known().is_none());
+        if !is_custom {
+            return false;
+        }
+        self.requests.remove(id);
+        if self.expired.insert(id.to_owned()) {
+            self.expired_order.push_back(id.to_owned());
+            if self.expired_order.len() > MAX_EXPIRED_IDS
+                && let Some(oldest) = self.expired_order.pop_front()
+            {
+                self.expired.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    pub fn forget_expired(&mut self, id: &str) {
+        self.expired.remove(id);
     }
 
     pub fn ready(&self) -> bool {
@@ -164,11 +236,10 @@ impl Connection {
         }
     }
 
-    /// The id and the frames of a request of `op`, kept in flight until its
-    /// reply.
+    /// The id and the frames of `request` with `params`, kept in flight until
+    /// its reply.
     pub fn request(
         &mut self,
-        op: &'static str,
         params: Json,
         request: Request,
     ) -> Result<(String, Vec<String>), Refusal> {
@@ -182,7 +253,7 @@ impl Connection {
         let text = object([
             ("type", "req".into()),
             ("id", id.as_str().into()),
-            ("op", op.into()),
+            ("op", request.op.name().into()),
             ("params", params),
         ])
         .encode();
@@ -231,9 +302,10 @@ impl Connection {
 
     /// A request of one of `ops` for `session` is in flight.
     pub fn in_flight(&self, session: &str, ops: &[&str]) -> bool {
-        self.requests
-            .values()
-            .any(|r| ops.contains(&r.op) && r.session.as_deref() == Some(session))
+        self.requests.values().any(|r| {
+            r.op.known().is_some_and(|op| ops.contains(&op))
+                && r.session.as_deref() == Some(session)
+        })
     }
 
     /// The subscriptions that the server holds or can hold for the
@@ -243,7 +315,7 @@ impl Connection {
             + self
                 .requests
                 .values()
-                .filter(|r| r.op == "subscribe")
+                .filter(|r| r.op.known() == Some("subscribe"))
                 .count()
     }
 }

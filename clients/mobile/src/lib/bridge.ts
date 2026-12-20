@@ -66,6 +66,13 @@ export interface Bridge {
   mobileManifest(platform: string): Promise<number>;
   mobileHealth(version: string, status: string): Promise<number>;
   voiceTranscribe(audioBase64: string, options: Transcribe): Promise<number>;
+  /**
+   * Sends the op `op` with `paramsJson`, the JSON text of an object, as it
+   * is: an op with no method of its own, such as the op of a product
+   * extension. Its result comes once as the `custom` reply of the send, and
+   * its error as the outcome of the send, `<code>: <text>`.
+   */
+  invokeOp(op: string, paramsJson: string): Promise<number>;
   becameActive(): Promise<void>;
   /** Calls `listener` with each snapshot; gives the function that stops it. */
   addSnapshotListener(listener: (snapshot: Snapshot) => void): () => void;

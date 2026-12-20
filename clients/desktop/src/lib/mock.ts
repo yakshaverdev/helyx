@@ -3,6 +3,7 @@
 // here is demo data.
 
 import type { Bridge } from "./bridge";
+import { InvokeError } from "./invoke";
 import { parseUnifiedDiff } from "./diff";
 import { parsePairLink, validPeerName } from "./pairing";
 import type {
@@ -826,6 +827,15 @@ export function createMockBridge(): Bridge {
       await delay(150);
       const i = peers.findIndex((p) => p.kind === kind && p.name === name);
       if (i >= 0) peers.splice(i, 1);
+    },
+    // The preview server has no product extension: each custom op is unknown.
+    async invoke(op) {
+      await delay(100);
+      throw new InvokeError("unknown_op", `the op ${op} is not known`);
+    },
+    async invokeOp(op) {
+      await delay(100);
+      throw new InvokeError("unknown_op", `the op ${op} is not known`);
     },
     async connectPair(text) {
       await delay(200);

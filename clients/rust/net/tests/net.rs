@@ -5,11 +5,13 @@
 
 use net::stub;
 
+use helyx_client_core::frame::Reply;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{NewWorktree, Operation};
 use helyx_client_core::records::Status;
 use helyx_client_net as net;
 use net::Server;
+use net::send::SendOutcome;
 use net::socket::{WAITS, Waits};
 use net::{Command, RequestState, Shared};
 use std::net::{TcpListener, TcpStream};
@@ -1151,7 +1153,9 @@ fn a_close_with_a_request_out_takes_its_reply_as_unknown_and_never_resends() {
     );
     ok(&mut ws, id_of(&frame), r#"{"sessions":[]}"#);
     let shared = shared.lock().unwrap();
-    let ops: Vec<&str> = (shared.requests.iter()).map(|line| line.op).collect();
+    let ops: Vec<&str> = (shared.requests.iter())
+        .map(|line| line.op.as_str())
+        .collect();
     assert_eq!(
         ops,
         ["sessions.saved", "sessions.live", "abort", "sessions.live"]
@@ -1187,6 +1191,164 @@ fn a_lost_reply_of_a_composer_send_fails_its_outcome() {
             *send == 5 && *outcome == net::send::SendOutcome::Failed("the reply was lost".into())
         })
     });
+    let _ = commands;
+}
+
+/// A custom op `todo.add` of the host as the send `send`: the network
+/// thread, its state, and the socket of the server with the request on it.
+#[allow(clippy::type_complexity)]
+fn custom(
+    send: u64,
+) -> (
+    std::sync::mpsc::Sender<Command>,
+    Receiver<()>,
+    Arc<Mutex<Shared>>,
+    WebSocket<TcpStream>,
+    Json,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (commands, changes) = drive(stub::local(port), shared.clone());
+    let mut ws = accept(listener.accept().unwrap().0).unwrap();
+    start(&mut ws, "tok-q4");
+    commands
+        .send(Command::Operation {
+            send: Some(send),
+            operation: Operation::custom_json("todo.add", r#"{"title":"milk"}"#).unwrap(),
+        })
+        .unwrap();
+    let request = request(&mut ws, "todo.add");
+    assert_eq!(
+        request.get("params").map(Json::encode).as_deref(),
+        Some(r#"{"title":"milk"}"#)
+    );
+    (commands, changes, shared, ws, request)
+}
+
+#[test]
+fn the_result_of_a_custom_op_comes_with_the_number_of_its_send() {
+    let (commands, changes, shared, mut ws, request) = custom(7);
+    ok(&mut ws, id_of(&request), r#"{"id":4,"tags":["a"]}"#);
+    until(&changes, &shared, |s| !s.replies.is_empty());
+    let mut shared = shared.lock().unwrap();
+    assert_eq!(
+        shared.replies,
+        [(
+            Some(7),
+            Reply::Custom {
+                op: "todo.add".into(),
+                result: decode(r#"{"id":4,"tags":["a"]}"#).unwrap(),
+            }
+        )]
+    );
+    assert!(shared.outcomes.contains(&(7, SendOutcome::Ok)));
+    let line = (shared.requests.iter())
+        .find(|line| line.op == "todo.add")
+        .unwrap();
+    assert_eq!(line.state, RequestState::Ok);
+    assert_eq!(line.label, "todo.add");
+    shared.replies.clear();
+    let _ = commands;
+}
+
+#[test]
+fn the_error_of_a_custom_op_keeps_the_code_of_its_extension() {
+    let (commands, changes, shared, mut ws, request) = custom(8);
+    // No code of the wire: a typed op would take it as a break.
+    error(&mut ws, id_of(&request), "todo_list_full");
+    until(&changes, &shared, |s| {
+        (s.outcomes).contains(&(8, SendOutcome::Failed("todo_list_full: x".into())))
+    });
+    let shared = shared.lock().unwrap();
+    assert!(shared.replies.is_empty());
+    assert!(shared.requests.iter().any(|line| {
+        line.op == "todo.add"
+            && line.state
+                == RequestState::Error {
+                    code: "todo_list_full".into(),
+                    text: "x".into(),
+                }
+    }));
+    let _ = commands;
+}
+
+#[test]
+fn a_lost_reply_of_a_custom_op_fails_its_send() {
+    let (commands, changes, shared, ws, _request) = custom(9);
+    drop(ws);
+    until(&changes, &shared, |s| {
+        (s.outcomes).contains(&(9, SendOutcome::Failed("the reply was lost".into())))
+    });
+    let shared = shared.lock().unwrap();
+    assert!(shared.replies.is_empty());
+    assert!(
+        (shared.requests.iter())
+            .any(|line| line.op == "todo.add" && line.state == RequestState::Unknown)
+    );
+    let _ = commands;
+}
+
+#[test]
+fn expired_custom_ops_recover_slots_and_ignore_late_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let waits = Waits {
+        custom_timeout: Duration::from_millis(80),
+        poll: Duration::from_millis(10),
+        ..WAITS
+    };
+    let (commands, changes) = drive_with(stub::local(port), shared.clone(), waits);
+    let mut ws = accept(listener.accept().unwrap().0).unwrap();
+    start(&mut ws, "tok-q4");
+
+    // Fill all 16 in-flight slots with unanswered custom requests.
+    let mut expired_ids = vec![];
+    for send in 1..=16 {
+        commands
+            .send(Command::Operation {
+                send: Some(send),
+                operation: Operation::custom_json("todo.hang", &format!(r#"{{"n":{send}}}"#))
+                    .unwrap(),
+            })
+            .unwrap();
+        let req = request(&mut ws, "todo.hang");
+        expired_ids.push(id_of(&req).to_owned());
+    }
+
+    // All 16 expire locally, freeing their slots.
+    until(&changes, &shared, |s| {
+        (1..=16).all(|send| {
+            s.outcomes
+                .contains(&(send, SendOutcome::Failed("request timed out".into())))
+        })
+    });
+
+    // A late reply for an expired id is ignored without dropping the connection.
+    ok(&mut ws, &expired_ids[0], r#"{"stale":true}"#);
+
+    // Slot recovered: a 17th custom op completes normally on the same connection.
+    commands
+        .send(Command::Operation {
+            send: Some(17),
+            operation: Operation::custom_json("todo.ok", "{}").unwrap(),
+        })
+        .unwrap();
+    let next = request(&mut ws, "todo.ok");
+    ok(&mut ws, id_of(&next), r#"{"fresh":true}"#);
+    until(&changes, &shared, |s| !s.replies.is_empty());
+    let shared = shared.lock().unwrap();
+    assert_eq!(
+        shared.replies,
+        [(
+            Some(17),
+            Reply::Custom {
+                op: "todo.ok".into(),
+                result: decode(r#"{"fresh":true}"#).unwrap(),
+            }
+        )]
+    );
     let _ = commands;
 }
 

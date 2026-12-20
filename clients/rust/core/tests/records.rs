@@ -89,7 +89,9 @@ fn apply(feed: &mut Feed, parsed: ServerFrame) {
 fn reply() {
     for case in at(&load("records.json"), "reply").as_array().unwrap() {
         let name = text(at(case, "name"));
-        let parsed = frame::parse(&decode(at(case, "frame")), |_| Some("records.subscribe"));
+        let parsed = frame::parse(&decode(at(case, "frame")), |_| {
+            Some(frame::Sent::Known("records.subscribe"))
+        });
         let expect = at(case, "expect");
 
         match (parsed, expect) {
@@ -144,7 +146,7 @@ fn folds() {
     for case in at(&load("records.json"), "folds").as_array().unwrap() {
         let name = text(at(case, "name"));
         let mut feed = Feed::default();
-        let mut in_flight: Option<(String, &'static str)> = None;
+        let mut in_flight: Option<(String, frame::Sent<'static>)> = None;
 
         for step in at(case, "steps").as_array().unwrap() {
             if let Some(request) = step.get("client") {
@@ -152,7 +154,10 @@ fn folds() {
                 let params = at(request, "params");
                 let sent = Json::Object(vec![]);
                 assert!(matches(params, &sent), "{name}: {}", params.encode());
-                in_flight = Some((text(at(request, "id")).to_owned(), "records.subscribe"));
+                in_flight = Some((
+                    text(at(request, "id")).to_owned(),
+                    frame::Sent::Known("records.subscribe"),
+                ));
             } else if let Some(server) = step.get("server") {
                 let parsed = frame::parse(&decode(server), |id| {
                     in_flight

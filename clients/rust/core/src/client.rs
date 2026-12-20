@@ -7,7 +7,7 @@
 //! client reconciles the two (`reconcile`).
 
 use crate::check::{Broken, Checked};
-use crate::connection::{Connection, Decoded, Link, Request, Stop};
+use crate::connection::{Connection, Decoded, Link, Op, Request, Stop};
 use crate::fold::{State, ack};
 use crate::follow::Session;
 use crate::frame::{self, Reply, ServerFrame, Subscribed};
@@ -82,12 +82,13 @@ pub struct Closed {
     /// What the host does next.
     pub next: Next,
     /// The host's requests that were in flight when the connection ended, in
-    /// send order: the id and the op. Their replies are lost, so their
+    /// send order: the id and the op, the name of a custom one as it went.
+    /// Their replies are lost, so their
     /// result is `Unknown` (ADR 0006 §4): the client never sends one of them
     /// again, and the user decides whether to send it again. A subscribe or
     /// an `unsubscribe` that reconciles the host's intent is not one of
     /// them: the next connection states the intent again.
-    pub unknown: Vec<(String, &'static str)>,
+    pub unknown: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -175,7 +176,7 @@ impl Client {
             .is_some_and(|c| matches!(c.link, Link::Ended));
         let unknown = connection.as_ref().map_or_else(Vec::new, |c| {
             (host_requests(c).into_iter())
-                .map(|(id, request)| (id.clone(), request.op))
+                .map(|(id, request)| (id.clone(), request.op.name().to_owned()))
                 .collect()
         });
         let next = match self.welcomed && !ended && code != Some(UNAUTHORIZED) {
@@ -246,7 +247,7 @@ impl Client {
             // `forget` keeps the state of a session with a live sub or a
             // subscribe in flight: each place is of a session that it keeps.
             let subscribing = (c.requests.values())
-                .filter(|r| r.op == "subscribe")
+                .filter(|r| r.op.known() == Some("subscribe"))
                 .filter_map(|r| r.session.as_ref());
             let mut unwanted: Vec<String> = (c.subs.values().chain(subscribing))
                 .filter(|id| !self.sessions[*id].wanted())
@@ -273,7 +274,7 @@ impl Client {
             .get("session")
             .and_then(Json::as_str)
             .map(str::to_owned);
-        self.send(op, params, session, None, None)
+        self.send(Op::Known(op), params, session, None, None)
     }
 
     /// Sends an `operation` that its constructor checked: its id and its
@@ -281,19 +282,23 @@ impl Client {
     /// op until its reply, which `receive` matches by id.
     pub fn perform(&mut self, operation: Operation) -> Result<(String, Vec<String>), Refusal> {
         let session = operation.session().map(str::to_owned);
-        self.send(operation.name(), operation.params(), session, None, None)
+        let op = match operation.known() {
+            Some(op) => Op::Known(op),
+            None => Op::Custom(operation.name().to_owned()),
+        };
+        self.send(op, operation.params(), session, None, None)
     }
 
     /// The host's requests that wait for a reply, in the order of their ids:
     /// the id, the op, and the deadline of the op from its send. A subscribe
     /// or an `unsubscribe` that reconciles the intent of the host is not one
     /// of them.
-    pub fn outstanding(&self) -> Vec<(&str, &'static str, Option<Duration>)> {
+    pub fn outstanding(&self) -> Vec<(&str, &str, Option<Duration>)> {
         let Some(c) = self.connection.as_ref().filter(|c| c.ready()) else {
             return vec![];
         };
         (host_requests(c).into_iter())
-            .map(|(id, request)| (id.as_str(), request.op, request.deadline))
+            .map(|(id, request)| (id.as_str(), request.op.name(), request.deadline))
             .collect()
     }
 
@@ -301,7 +306,7 @@ impl Client {
     /// statement of the host that it reconciles.
     pub(crate) fn send(
         &mut self,
-        op: &'static str,
+        op: Op,
         params: Json,
         session: Option<String>,
         sub: Option<String>,
@@ -311,10 +316,12 @@ impl Client {
             .get("instance_id")
             .and_then(Json::as_str)
             .map(str::to_owned);
-        let deadline = operation::deadline(op);
+        // Custom ops are bounded by the server's max extension deadline (300 s).
+        let deadline = op
+            .known()
+            .map_or(Some(operation::MAX_CUSTOM_DEADLINE), operation::deadline);
         let c = self.connection.as_mut().ok_or(Refusal::NotReady)?;
         c.request(
-            op,
             params,
             Request {
                 op,
@@ -325,6 +332,14 @@ impl Client {
                 deadline,
             },
         )
+    }
+
+    /// Expires an unanswered custom request by wire id, freeing its in-flight
+    /// slot and remembering the id so any late reply is ignored cleanly.
+    pub fn expire_custom(&mut self, id: &str) -> bool {
+        self.connection
+            .as_mut()
+            .is_some_and(|c| c.expire_custom(id))
     }
 
     fn live_sub(&self, session: &str) -> Option<String> {
@@ -389,11 +404,19 @@ impl Client {
 
     fn frame(&mut self, value: &Json) -> Checked<Vec<Output>> {
         let c = self.connection.as_mut().expect("a connection");
-        let requests = &c.requests;
-        match frame::parse(value, |id| requests.get(id).map(|r| r.op))? {
+        match frame::parse(value, |id| {
+            c.requests
+                .get(id)
+                .map(|r| r.op.sent())
+                .or_else(|| c.has_expired(id).then_some(crate::frame::Sent::Custom("")))
+        })? {
             ServerFrame::Res { id, result } => {
-                let request = c.requests.remove(&id).expect("parse found the request");
-                self.reply(id, request, result)
+                if let Some(request) = c.requests.remove(&id) {
+                    self.reply(id, request, result)
+                } else {
+                    c.forget_expired(&id);
+                    Ok(vec![])
+                }
             }
             ServerFrame::Event { sub, .. } | ServerFrame::SessionEnd { sub, .. }
                 if c.gone.contains(&sub) =>
@@ -468,8 +491,10 @@ impl Client {
         result: Result<Reply, (String, String)>,
     ) -> Checked<Vec<Output>> {
         let c = self.connection.as_mut().expect("a connection");
-        match (request.op, request.session, result) {
-            ("subscribe", Some(session), Ok(Reply::Subscribe { sub, subscribed })) => {
+        // A custom op matches no arm but the last: the client keeps no state
+        // for it, whatever its name.
+        match (request.op.known(), request.session, result) {
+            (Some("subscribe"), Some(session), Ok(Reply::Subscribe { sub, subscribed })) => {
                 // A sub id is unique on the connection, a gone one too.
                 if c.subs.contains_key(&sub) || c.gone.contains(&sub) {
                     return Err(Broken("subscribe sub"));
@@ -493,12 +518,12 @@ impl Client {
                 outputs.push(Output::Changed(session));
                 Ok(outputs)
             }
-            ("subscribe", Some(session), Err(error)) => {
+            (Some("subscribe"), Some(session), Err(error)) => {
                 let stated = request.stated.expect("a subscribe names its statement");
                 Ok(self.refused(session, "subscribe", error, stated))
             }
             // `reconcile::Client::unsubscribed`.
-            ("unsubscribe", session, result) => {
+            (Some("unsubscribe"), session, result) => {
                 let sub = request.sub.expect("an unsubscribe names its sub");
                 let session = session.expect("an unsubscribe names its session");
                 let stated = request.stated.expect("an unsubscribe names its statement");
@@ -506,12 +531,12 @@ impl Client {
             }
             // The records feed: its reply replaces the list, and the
             // unsubscribe ends it on the connection.
-            ("records.subscribe", _, Ok(Reply::Records { records, more })) => {
+            (Some("records.subscribe"), _, Ok(Reply::Records { records, more })) => {
                 c.records = true;
                 self.records = Feed::subscribed(records, more);
                 Ok(vec![Output::RecordsChanged])
             }
-            ("records.unsubscribe", _, result) => {
+            (Some("records.unsubscribe"), _, result) => {
                 // A refusal such as `busy` leaves the server subscription
                 // live, so its frames still apply; only an ok reply ends it.
                 if result.is_ok() {
@@ -523,7 +548,7 @@ impl Client {
             // was replaced, so an end of it holds no more.
             // Only a page of the instance of the state is recorded: a page of
             // an older instance says nothing of the current one.
-            ("history", Some(session), Err((code, text))) if code == "instance_changed" => {
+            (Some("history"), Some(session), Err((code, text))) if code == "instance_changed" => {
                 let current = |i: &String| {
                     let s = self.sessions.get(&session);
                     s.and_then(|s| s.state.instance_id.as_ref()) == Some(i)

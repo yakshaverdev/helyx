@@ -146,7 +146,8 @@ impl RequestState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestLine {
     pub id: String,
-    pub op: &'static str,
+    /// The op as it went on the wire: the name of a custom one too.
+    pub op: String,
     /// The op and a short text, for a person.
     pub label: String,
     pub state: RequestState,
@@ -195,10 +196,11 @@ pub struct Shared {
     /// numbered send.
     pub git: Vec<(Option<SendId>, Reply)>,
     /// The `ok` replies of helper ops (`session.aside`, `session.handoff`,
-    /// `sessions.search`, `voice.transcribe`, the checkpoint ops, and the
-    /// pair ops), oldest first, at most
+    /// `sessions.search`, `voice.transcribe`, the checkpoint ops, the pair
+    /// ops, and the custom ops), oldest first, at most
     /// `MAX_REPLIES`: the host drains them to show side chats, handoff drafts,
-    /// search hits, or transcripts.
+    /// search hits, or transcripts, or to give a product the result of its
+    /// op by the number of its send.
     pub replies: Vec<(Option<SendId>, Reply)>,
     /// The provider plugins of the server and their models, from the
     /// `providers.list` that each welcome asks.
@@ -248,10 +250,10 @@ impl Shared {
 
     /// Records a request that the client took: its line, and its send as
     /// pending.
-    fn sent(&mut self, id: String, op: &'static str, label: String, send: Option<SendId>) {
+    fn sent(&mut self, id: String, op: &str, label: String, send: Option<SendId>) {
         self.requests.push(RequestLine {
             id,
-            op,
+            op: op.to_owned(),
             label,
             state: RequestState::Pending,
             send,
@@ -264,10 +266,10 @@ impl Shared {
 
     /// Records a request that the client refused before it went: its line is
     /// an `Error` with `not sent`, and its send failed with that reason.
-    fn refused(&mut self, op: &'static str, label: String, send: Option<SendId>, reason: String) {
+    fn refused(&mut self, op: &str, label: String, send: Option<SendId>, reason: String) {
         self.requests.push(RequestLine {
             id: String::new(),
-            op,
+            op: op.to_owned(),
             label,
             state: RequestState::Error {
                 code: NOT_SENT.into(),
@@ -308,6 +310,22 @@ impl Shared {
         send
     }
 
+    /// A custom request exceeded its local timeout: its in-flight slot was
+    /// recovered and its numbered send failed.
+    fn expired(&mut self, id: &str) {
+        let send = self
+            .requests
+            .iter_mut()
+            .find(|line| line.id == id && line.state == RequestState::Pending)
+            .map(|line| {
+                line.state = RequestState::Unknown;
+                line.send
+            });
+        if let Some(Some(send)) = send {
+            self.outcome(send, SendOutcome::Failed("request timed out".into()));
+        }
+    }
+
     /// The connection ended with these requests in flight: each line is
     /// `Unknown`, and its numbered send failed with a lost reply (ADR 0006
     /// §4). None of them goes again.
@@ -319,13 +337,13 @@ impl Shared {
                 .find(|line| line.id == *id && line.state == RequestState::Pending)
                 .map(|line| {
                     line.state = RequestState::Unknown;
-                    (line.op, line.send)
+                    (line.op == "sessions.saved", line.send)
                 });
-            if let Some((op, send)) = found {
+            if let Some((saved, send)) = found {
                 if let Some(send) = send {
                     self.outcome(send, SendOutcome::Failed("the reply was lost".into()));
                 }
-                if op == "sessions.saved" {
+                if saved {
                     self.saved_page = None;
                 }
             }
@@ -585,6 +603,7 @@ fn connection(
     let mut records_wanted = false;
     let mut records_request: Option<String> = None;
     let mut records_at: Option<Instant> = None;
+    let mut custom_deadlines: Vec<(String, Instant)> = vec![];
 
     // The end of the connection after an I/O or deadline error: a lost
     // connection that reconnects if the handshake already completed.
@@ -601,6 +620,26 @@ fn connection(
         (next, line)
     };
     loop {
+        if !custom_deadlines.is_empty() {
+            let now = Instant::now();
+            let mut expired_any = false;
+            let mut guard = shared.lock().unwrap();
+            custom_deadlines.retain(|(id, at)| {
+                if now >= *at {
+                    if guard.client.expire_custom(id) {
+                        guard.expired(id);
+                        expired_any = true;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            drop(guard);
+            if expired_any {
+                notify();
+            }
+        }
         // The subscribe that waits for a free place, or for the pause after
         // the end of the feed.
         if records_wanted && records_request.is_none() {
@@ -631,7 +670,23 @@ fn connection(
                     }
                 }
                 Ok(command) => {
-                    let frames = apply(&mut shared.lock().unwrap(), command);
+                    let is_custom = matches!(
+                        &command,
+                        Command::Operation { operation, .. } if operation.is_custom()
+                    );
+                    let (frames, custom_id) = {
+                        let mut guard = shared.lock().unwrap();
+                        let frames = apply(&mut guard, command);
+                        let id = if is_custom && !frames.is_empty() {
+                            guard.requests.last().map(|line| line.id.clone())
+                        } else {
+                            None
+                        };
+                        (frames, id)
+                    };
+                    if let Some(id) = custom_id {
+                        custom_deadlines.push((id, Instant::now() + waits.custom_timeout));
+                    }
                     if send(&mut ws, &watchdog, waits, frames).is_err() {
                         let (next, line) = ended(welcomed);
                         return (next, line, stored, true);
@@ -756,6 +811,7 @@ fn connection(
                     guard.line = format!("{op} of {session}: {code}");
                 }
                 Output::Reply { id, result } => {
+                    custom_deadlines.retain(|(pending, _)| pending != &id);
                     if records_request.as_deref() == Some(id.as_str()) {
                         // The reply of the records subscription: its list is
                         // the host's, and it has no request line.
@@ -875,7 +931,8 @@ fn connection(
                             | Reply::CheckpointsRestore { .. }
                             | Reply::PairCreated { .. }
                             | Reply::PairList { .. }
-                            | Reply::PairRevoked),
+                            | Reply::PairRevoked
+                            | Reply::Custom { .. }),
                         ) => {
                             if guard.replies.len() == MAX_REPLIES {
                                 guard.replies.remove(0);
@@ -1092,16 +1149,16 @@ fn records_subscribe(shared: &mut Shared) -> Option<(String, Vec<String>)> {
 /// Sends an operation of the host and records its line, and the outcome of
 /// the send of the composer that it is.
 fn perform(shared: &mut Shared, send: Option<SendId>, operation: Operation) -> Vec<String> {
-    let op = operation.name();
+    let op = operation.name().to_owned();
     let label = label(&operation);
     let sent = shared.client.perform(operation);
-    record(shared, op, label, send, sent)
+    record(shared, &op, label, send, sent)
 }
 
 /// The line of a request that the client sent or refused: its frames.
 fn record(
     shared: &mut Shared,
-    op: &'static str,
+    op: &str,
     label: String,
     send: Option<SendId>,
     sent: Result<(String, Vec<String>), Refusal>,
@@ -1138,7 +1195,7 @@ fn saved(shared: &mut Shared, after: Option<String>) -> Vec<String> {
         limit: Some(MAX_LIMIT),
     })
     .expect("no folder and a limit within its bound");
-    let op = operation.name();
+    let op = "sessions.saved";
     let label = op.to_owned();
     match shared.client.perform(operation) {
         Ok((id, frames)) => {
