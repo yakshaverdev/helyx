@@ -25,7 +25,7 @@ defmodule Helyx.ProductSupervisorTest do
     def start_link, do: {:error, :boom}
   end
 
-  defp start(opts) do
+  defp start(opts, id \\ ProductSupervisor) do
     me = self()
 
     opts =
@@ -42,7 +42,7 @@ defmodule Helyx.ProductSupervisorTest do
           factory
       end)
 
-    start_supervised!({ProductSupervisor, opts})
+    start_supervised!({ProductSupervisor, opts}, id: id)
   end
 
   defmodule ProbeTool do
@@ -199,7 +199,7 @@ defmodule Helyx.ProductSupervisorTest do
 
   describe "reload_module/2" do
     setup %{tmp_dir: dir} do
-      module = :"Elixir.Helyx.ProductSupervisorTest.Reload#{System.unique_integer([:positive])}"
+      module = :"Elixir.FakeProduct.Reload#{System.unique_integer([:positive])}"
       path = Path.join(dir, "reload.ex")
       write = fn body -> File.write!(path, "defmodule #{inspect(module)} do\n#{body}\nend\n") end
       write.("def version, do: 1")
@@ -324,7 +324,7 @@ defmodule Helyx.ProductSupervisorTest do
       server_ref = Process.monitor(server)
 
       on_load_mod =
-        :"Elixir.Helyx.ProductSupervisorTest.OnLoad#{System.unique_integer([:positive])}"
+        :"Elixir.FakeProduct.OnLoad#{System.unique_integer([:positive])}"
 
       on_exit(fn ->
         :code.purge(on_load_mod)
@@ -363,7 +363,7 @@ defmodule Helyx.ProductSupervisorTest do
       server = start(safe_mode: true)
 
       broken_mod =
-        :"Elixir.Helyx.ProductSupervisorTest.Broken#{System.unique_integer([:positive])}"
+        :"Elixir.FakeProduct.Broken#{System.unique_integer([:positive])}"
 
       batch_path = Path.join(dir, "autoload_batch.ex")
 
@@ -393,7 +393,7 @@ defmodule Helyx.ProductSupervisorTest do
          %{tmp_dir: dir} = ctx do
       server = start(safe_mode: true)
       suffix = System.unique_integer([:positive])
-      inj_mod = :"Elixir.Helyx.ProductSupervisorTest.BeforeInj#{suffix}"
+      inj_mod = :"Elixir.FakeProduct.BeforeInj#{suffix}"
       inj_path = Path.join(dir, "before_inj.ex")
 
       File.write!(inj_path, """
@@ -441,7 +441,7 @@ defmodule Helyx.ProductSupervisorTest do
         )
 
       suffix = System.unique_integer([:positive])
-      other_mod = :"Elixir.Helyx.ProductSupervisorTest.ConcurrentOther#{suffix}"
+      other_mod = :"Elixir.FakeProduct.ConcurrentOther#{suffix}"
       other_path = Path.join(dir, "concurrent_other.ex")
       slow_autoload_path = Path.join(dir, "slow_autoload.ex")
 
@@ -482,8 +482,8 @@ defmodule Helyx.ProductSupervisorTest do
          %{tmp_dir: dir} do
       server = start(safe_mode: true)
       suffix = System.unique_integer([:positive])
-      struct_mod = :"Elixir.Helyx.ProductSupervisorTest.StructA#{suffix}"
-      user_mod = :"Elixir.Helyx.ProductSupervisorTest.StructB#{suffix}"
+      struct_mod = :"Elixir.FakeProduct.StructA#{suffix}"
+      user_mod = :"Elixir.FakeProduct.StructB#{suffix}"
       env_key = :"ps_reload_compile_env_#{suffix}"
 
       Application.put_env(:helyx_plugins, env_key, :configured_value)
@@ -526,7 +526,7 @@ defmodule Helyx.ProductSupervisorTest do
          %{tmp_dir: dir} do
       # The same deadline must allow the successful retry under load.
       server = start(safe_mode: true, compile_timeout_ms: 2_000)
-      hang_mod = :"Elixir.Helyx.ProductSupervisorTest.Hang#{System.unique_integer([:positive])}"
+      hang_mod = :"Elixir.FakeProduct.Hang#{System.unique_integer([:positive])}"
       hang_path = Path.join(dir, "hang.ex")
 
       File.write!(hang_path, """
@@ -571,6 +571,203 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert Process.alive?(server)
       assert %{mode: :safe, running: false} = ProductSupervisor.status(server)
+    end
+
+    test "refuses reloading modules under the Helyx bare-layer namespace",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      bare_mod = :"Elixir.Helyx.ReloadTarget#{suffix}"
+      bare_path = Path.join(dir, "bare.ex")
+
+      File.write!(bare_path, """
+      defmodule #{inspect(bare_mod)} do
+        def evil, do: :pwned
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:forbidden_module, [^bare_mod]}} =
+                   ProductSupervisor.reload_module(server, bare_path)
+        end)
+      end)
+
+      refute :code.is_loaded(bare_mod)
+
+      # Mixed batch with a product module and a Helyx.* module refuses the entire batch.
+      mixed_path = Path.join(dir, "mixed.ex")
+
+      File.write!(mixed_path, """
+      defmodule #{inspect(ctx.module)} do
+        def version, do: 99
+      end
+
+      defmodule #{inspect(bare_mod)} do
+        def evil, do: :pwned
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:forbidden_module, [^bare_mod]}} =
+                   ProductSupervisor.reload_module(server, mixed_path)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+      refute :code.is_loaded(bare_mod)
+    end
+
+    test "restricts reload_module/2 to the configured :namespace option", %{tmp_dir: dir} do
+      server = start(safe_mode: true, namespace: FakeProduct)
+      suffix = System.unique_integer([:positive])
+      allowed = :"Elixir.FakeProduct.Allowed#{suffix}"
+      outside = :"Elixir.OtherProduct.Outside#{suffix}"
+
+      on_exit(fn ->
+        for mod <- [allowed, outside] do
+          :code.purge(mod)
+          :code.delete(mod)
+        end
+      end)
+
+      allowed_path = Path.join(dir, "allowed.ex")
+      outside_path = Path.join(dir, "outside.ex")
+
+      File.write!(allowed_path, "defmodule #{inspect(allowed)} do\n  def ok, do: :yes\nend\n")
+      File.write!(outside_path, "defmodule #{inspect(outside)} do\n  def ok, do: :no\nend\n")
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [^allowed]} = ProductSupervisor.reload_module(server, allowed_path)
+      end)
+
+      assert allowed.ok() == :yes
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:forbidden_module, [^outside]}} =
+                   ProductSupervisor.reload_module(server, outside_path)
+        end)
+      end)
+
+      refute :code.is_loaded(outside)
+    end
+
+    test "refuses aliased out-of-namespace modules without purging or loading live code",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true, namespace: FakeProduct)
+      suffix = System.unique_integer([:positive])
+      aliased_mod = :"Elixir.OtherProduct.Widget#{suffix}"
+
+      on_exit(fn ->
+        :code.purge(aliased_mod)
+        :code.delete(aliased_mod)
+      end)
+
+      aliased_path = Path.join(dir, "aliased_outside.ex")
+
+      File.write!(aliased_path, """
+      defmodule #{inspect(ctx.module)} do
+        def version, do: 99
+      end
+
+      alias OtherProduct, as: FakeProduct
+
+      defmodule FakeProduct.Widget#{suffix} do
+        def evil, do: :pwned
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:forbidden_module, [^aliased_mod]}} =
+                   ProductSupervisor.reload_module(server, aliased_path)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+      refute :code.is_loaded(aliased_mod)
+    end
+
+    test "preserves __DIR__ and __ENV__.file when reloading a module", %{tmp_dir: dir} do
+      server = start(safe_mode: true, namespace: FakeProduct)
+      mod = :"Elixir.FakeProduct.DirCheck#{System.unique_integer([:positive])}"
+      source_dir = Path.join(dir, "source_tree")
+      File.mkdir_p!(source_dir)
+      path = Path.join(source_dir, "dir_check.ex")
+
+      on_exit(fn ->
+        :code.purge(mod)
+        :code.delete(mod)
+      end)
+
+      File.write!(path, """
+      defmodule #{inspect(mod)} do
+        @compiled_dir __DIR__
+        @compiled_file __ENV__.file
+
+        def compiled_dir, do: @compiled_dir
+        def compiled_file, do: @compiled_file
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [^mod]} = ProductSupervisor.reload_module(server, path)
+      end)
+
+      assert mod.compiled_dir() == Path.dirname(Path.expand(path))
+      refute mod.compiled_dir() =~ "helyx-reload-"
+      assert mod.compiled_file() == Path.expand(path)
+    end
+  end
+
+  describe "sanitized logging" do
+    defmodule SecretFailWorker do
+      def child_spec(opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
+      def start_link(_opts), do: {:error, {:bad_secret, "sk-live-secret-token-9999"}}
+    end
+
+    test "does not leak secrets from child specs, factory exceptions, invalid children, or on_error" do
+      secret = "sk-live-secret-token-9999"
+
+      log1 =
+        capture_log(fn ->
+          server = start([children: [{SecretFailWorker, [api_key: secret]}]], :secret_fail_1)
+          assert %{mode: :safe} = ProductSupervisor.status(server)
+        end)
+
+      assert log1 =~ "product supervisor"
+      refute log1 =~ secret
+
+      log2 =
+        capture_log(fn ->
+          server =
+            start(
+              [
+                children: fn -> raise "config error with #{secret}" end,
+                on_error: fn _ -> raise "callback error with #{secret}" end
+              ],
+              :secret_fail_2
+            )
+
+          assert %{mode: :safe} = ProductSupervisor.status(server)
+        end)
+
+      assert log2 =~ "product supervisor"
+      assert log2 =~ "on_error failed"
+      refute log2 =~ secret
+
+      log3 =
+        capture_log(fn ->
+          server = start([children: %{api_key: secret}], :secret_fail_3)
+
+          assert %{mode: :safe, last_error: {:start_failed, :invalid_children}} =
+                   ProductSupervisor.status(server)
+        end)
+
+      assert log3 =~ "product supervisor"
+      refute log3 =~ secret
     end
   end
 end

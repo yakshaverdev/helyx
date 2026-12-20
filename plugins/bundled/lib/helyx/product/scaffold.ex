@@ -363,6 +363,7 @@ defmodule Helyx.Product.Scaffold do
                  core: #{p.mod}.Core,
                  product_plugins: #{p.mod}.product_plugins(),
                  plugin_replacements: #{p.mod}.plugin_replacements(),
+                 namespace: #{p.mod},
                  children: fn -> #{p.mod}.Plugin.children() end,
                  safe_mode: safe_mode?},
                 id: #{p.mod}.ProductSupervisor

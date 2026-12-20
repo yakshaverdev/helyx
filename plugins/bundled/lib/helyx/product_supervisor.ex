@@ -13,11 +13,14 @@ defmodule Helyx.ProductSupervisor do
   re-enables product plugins after a fix or a rollback; `enter_safe_mode/1`
   disables product plugins and stops product children.
 
-  `reload_module/2` compiles the file to a temporary folder first, checks
-  `:code.soft_purge/1` (refusing cleanly when old code is still referenced by
-  a process, never hard-purging), and loads the batch with
-  `:code.atomic_load/1` so a load failure or `@on_load` callback rejects the
-  whole batch without leaving partial code loaded.
+  `reload_module/2` compiles a trusted local source file to a temporary
+  folder first (module bodies execute during compilation, while
+  `CompileGuard` blocks `@compile :autoload`), refuses to purge or load
+  modules under the bare-layer `Helyx` namespace (or outside `:namespace`
+  when configured), checks `:code.soft_purge/1` (refusing cleanly when old
+  code is still referenced by a process, never hard-purging), and loads the
+  batch with `:code.atomic_load/1` so a load failure or `@on_load` callback
+  rejects the whole batch without leaving partial code loaded.
 
   Options of `start_link/1`:
 
@@ -30,6 +33,9 @@ defmodule Helyx.ProductSupervisor do
     * `:plugin_replacements` - `{original, replacement}` plugin pairs whose
       replacements are swapped back to `original` in `:safe` mode and restored
       in `:full` mode (default `[]`)
+    * `:namespace` - optional module prefix (atom or string, e.g. `MyProduct`)
+      restricting `reload_module/2` to modules equal to or under that prefix
+      (bare-layer `Helyx.*` modules are always refused)
     * `:compile_timeout_ms` - maximum milliseconds allowed for a
       `reload_module/2` compilation before it is aborted (default `30_000`)
     * `:safe_mode` - start with no product child running and product plugins
@@ -79,10 +85,14 @@ defmodule Helyx.ProductSupervisor do
   def restart_full(server), do: GenServer.call(server, :restart_full, :infinity)
 
   @doc """
-  Compiles `file_path` in isolation, verifies no process still references old
-  code with `:code.soft_purge/1`, and loads the compiled modules atomically
-  with `:code.atomic_load/1`. A syntax, compile, busy-old-code, or atomic-load
-  error leaves the currently loaded code untouched and returns `{:error, reason}`.
+  Compiles trusted local source `file_path` in-VM (so module bodies run during
+  compilation), while `CompileGuard` blocks `@compile :autoload` and `load/2`
+  refuses to purge or load any bare-layer `Helyx.*` module or module outside
+  `:namespace`. Before loading, verifies no process still references old code
+  with `:code.soft_purge/1` and loads the compiled modules atomically with
+  `:code.atomic_load/1`. A syntax, compile, namespace, busy-old-code, or
+  atomic-load error leaves the currently loaded code untouched and returns
+  `{:error, reason}`.
   """
   @spec reload_module(GenServer.server(), Path.t()) :: {:ok, [module()]} | {:error, term()}
   def reload_module(server, file_path),
@@ -97,6 +107,7 @@ defmodule Helyx.ProductSupervisor do
       core: Keyword.get(opts, :core),
       product_plugins: Keyword.get(opts, :product_plugins, []),
       plugin_replacements: Keyword.get(opts, :plugin_replacements, []),
+      namespace: normalize_namespace(Keyword.get(opts, :namespace)),
       compile_timeout_ms: Keyword.get(opts, :compile_timeout_ms, @default_compile_timeout_ms),
       on_error: Keyword.get(opts, :on_error),
       intensity: [
@@ -141,7 +152,7 @@ defmodule Helyx.ProductSupervisor do
   def handle_call(:restart_full, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:reload, file_path}, _from, state) do
-    case reload(file_path, state.compile_timeout_ms) do
+    case reload(file_path, state.compile_timeout_ms, state.namespace) do
       {:ok, modules} -> {:reply, {:ok, modules}, state}
       {:error, reason} -> {:reply, {:error, reason}, fail(state, {:reload, reason})}
     end
@@ -190,7 +201,7 @@ defmodule Helyx.ProductSupervisor do
 
   defp resolve_children(children) when is_list(children) do
     if List.improper?(children),
-      do: {:error, {:invalid_children, children}},
+      do: {:error, :invalid_children},
       else: {:ok, children}
   end
 
@@ -199,8 +210,8 @@ defmodule Helyx.ProductSupervisor do
       children when is_list(children) ->
         resolve_children(children)
 
-      other ->
-        {:error, {:invalid_children, other}}
+      _other ->
+        {:error, :invalid_children}
     end
   rescue
     exception -> {:error, {:children_failed, {:exception, exception}}}
@@ -208,7 +219,7 @@ defmodule Helyx.ProductSupervisor do
     kind, reason -> {:error, {:children_failed, {kind, reason}}}
   end
 
-  defp resolve_children(other), do: {:error, {:invalid_children, other}}
+  defp resolve_children(_other), do: {:error, :invalid_children}
 
   defp stop_full(%{sup: nil} = state), do: state
 
@@ -244,7 +255,7 @@ defmodule Helyx.ProductSupervisor do
 
       {:error, reason} ->
         Logger.warning(
-          "product supervisor: failed to restore original plugins #{inspect(enable)} (#{inspect(reason)}); disabling product plugins only"
+          "product supervisor: failed to restore original plugins #{inspect(enable)} (#{reason_summary(reason)}); disabling product plugins only"
         )
 
         Helyx.Core.disable_plugins(core, disable)
@@ -274,7 +285,7 @@ defmodule Helyx.ProductSupervisor do
     do: for({id, _pid, _type, _modules} <- Supervisor.which_children(sup), do: id)
 
   defp fail(state, error) do
-    Logger.error("product supervisor: #{inspect(error)}")
+    Logger.error("product supervisor: #{error_summary(error)}")
     notify(state.on_error, error)
     %{state | last_error: error}
   end
@@ -287,16 +298,35 @@ defmodule Helyx.ProductSupervisor do
     :ok
   catch
     kind, reason ->
-      Logger.error("product supervisor: on_error failed: #{Exception.format(kind, reason)}")
+      Logger.error("product supervisor: on_error failed (#{kind}: #{reason_summary(reason)})")
   end
 
-  defp reload(file_path, timeout_ms) do
+  defp error_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
+  defp error_summary(other), do: reason_summary(other)
+
+  defp reason_summary({:shutdown, {:failed_to_start_child, id, reason}}) do
+    "failed_to_start_child(#{id_summary(id)}): #{reason_summary(reason)}"
+  end
+
+  defp reason_summary(%mod{}), do: inspect(mod)
+  defp reason_summary(atom) when is_atom(atom), do: inspect(atom)
+  defp reason_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
+
+  defp reason_summary(tuple) when is_tuple(tuple) and tuple_size(tuple) > 0,
+    do: reason_summary(elem(tuple, 0))
+
+  defp reason_summary(_other), do: "term"
+
+  defp id_summary(id) when is_atom(id), do: inspect(id)
+  defp id_summary(_id), do: "child"
+
+  defp reload(file_path, timeout_ms, namespace) do
     abs_path = Path.expand(file_path)
 
     with {:ok, source} <- File.read(abs_path),
          {:ok, _quoted} <- Code.string_to_quoted(source, file: abs_path),
          {:ok, binaries} <- compile(abs_path, timeout_ms),
-         {:ok, modules} <- load(binaries) do
+         {:ok, modules} <- load(binaries, namespace) do
       {:ok, modules}
     else
       {:error, {meta, message, token}} -> {:error, {:syntax, meta, message, token}}
@@ -411,16 +441,49 @@ defmodule Helyx.ProductSupervisor do
   defp diagnostic(%{message: message, position: position}),
     do: %{message: message, position: position}
 
-  defp load([]), do: {:ok, []}
+  defp load([], _namespace), do: {:ok, []}
 
-  defp load(binaries) do
+  defp load(binaries, namespace) do
     modules = Enum.map(binaries, &elem(&1, 0))
     items = for {module, binary} <- binaries, do: {module, ~c"#{module}.beam", binary}
 
-    with :ok <- soft_purge(modules),
+    with :ok <- check_modules(modules, namespace),
+         :ok <- soft_purge(modules),
          :ok <- atomic_load(items) do
       {:ok, modules}
     end
+  end
+
+  defp normalize_namespace(nil), do: nil
+
+  defp normalize_namespace(mod) when is_atom(mod),
+    do: normalize_namespace(Atom.to_string(mod))
+
+  defp normalize_namespace("Elixir." <> _ = name), do: name
+
+  defp normalize_namespace(name) when is_binary(name) and name != "",
+    do: "Elixir." <> name
+
+  defp check_modules(modules, namespace) do
+    case Enum.filter(modules, &forbidden_module?(&1, namespace)) do
+      [] -> :ok
+      forbidden -> {:error, {:forbidden_module, forbidden}}
+    end
+  end
+
+  defp forbidden_module?(module, namespace) when is_atom(module) do
+    name = Atom.to_string(module)
+    bare_layer?(name) or not within_namespace?(name, namespace)
+  end
+
+  defp bare_layer?("Elixir.Helyx"), do: true
+  defp bare_layer?("Elixir.Helyx." <> _), do: true
+  defp bare_layer?(_name), do: false
+
+  defp within_namespace?(_name, nil), do: true
+
+  defp within_namespace?(name, prefix) when is_binary(prefix) do
+    name == prefix or String.starts_with?(name, prefix <> ".")
   end
 
   defp soft_purge(modules) do

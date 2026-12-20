@@ -33,8 +33,9 @@ defmodule Helyx.Transport.WebSocket do
   `:mobile_bundle`, a `Helyx.MobileBundle` server, adds the `/mobile` routes
   of `Helyx.MobileBundle.Plug` to both listeners; without it every path under
   `/mobile` answers 404. `:mobile_bundle_token` is the bearer token of
-  `POST /mobile/health`; without it only the loopback listener accepts a
-  health report. The transport keeps only the SHA-256 of that token.
+  `POST /mobile/health`; without it only a loopback-bound main listener accepts
+  a health report, and only when the request carries no `Origin` header. The
+  transport keeps only the SHA-256 of that token.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
   `:extensions` lists `Helyx.Transport.WebSocket.Extension` modules or
@@ -63,6 +64,8 @@ defmodule Helyx.Transport.WebSocket do
   """
 
   @behaviour Plug
+
+  require Logger
 
   @protocol 18
   @schema_sha256 "c66b11e3d60459431653458253f1bcd8b74a59e1a5c1995a955e236f422cae77"
@@ -134,6 +137,7 @@ defmodule Helyx.Transport.WebSocket do
         origins: origins,
         authority: authority,
         listener: :loopback,
+        loopback?: loopback?(ip),
         pairing: nil,
         push: Keyword.get(opts, :push),
         extensions: extensions,
@@ -197,11 +201,30 @@ defmodule Helyx.Transport.WebSocket do
           Supervisor.child_spec({Helyx.Transport.WebSocket.Drain, {bandit, gate}}, id: :drain)
         )
 
+        warn_non_loopback_plain(ip, bandit)
+
         {:ok, sup}
 
       error ->
         Supervisor.stop(sup)
         error
+    end
+  end
+
+  defp warn_non_loopback_plain(ip, bandit) do
+    if not loopback?(ip) do
+      {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+
+      host =
+        case ip do
+          {_, _, _, _} -> to_string(:inet.ntoa(ip))
+          _ipv6 -> "[#{:inet.ntoa(ip)}]"
+        end
+
+      Logger.warning(
+        "helyx: serving plain ws:// on non-loopback address #{host}:#{port}; " <>
+          "traffic after the handshake is unencrypted — use the public TLS listener (or a TLS proxy) for remote access"
+      )
     end
   end
 
@@ -243,7 +266,7 @@ defmodule Helyx.Transport.WebSocket do
            Supervisor.start_child(
              sup,
              listener(
-               %{config | listener: :public, pairing: pairing, gate: gate},
+               %{config | listener: :public, loopback?: false, pairing: pairing, gate: gate},
                public[:ip],
                public[:port],
                :public,
@@ -436,8 +459,10 @@ defmodule Helyx.Transport.WebSocket do
 
   defp mobile(conn, %{mobile: nil}), do: conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
 
-  defp mobile(conn, %{mobile: mobile, listener: listener}),
-    do: Helyx.MobileBundle.Plug.call(conn, Map.put(mobile, :listener, listener))
+  defp mobile(conn, %{mobile: mobile, listener: listener, loopback?: loopback?}) do
+    config = mobile |> Map.put(:listener, listener) |> Map.put(:loopback?, loopback?)
+    Helyx.MobileBundle.Plug.call(conn, config)
+  end
 
   defp webhook(conn, config) do
     with "POST" <- conn.method,

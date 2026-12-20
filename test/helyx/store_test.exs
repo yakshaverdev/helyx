@@ -65,6 +65,72 @@ defmodule Helyx.StoreTest do
       Process.flag(:trap_exit, true)
       assert {:error, {:unknown_version, 99}} = Store.start_link(dir: other)
     end
+
+    test "enforces 0600 permissions on helyx.db and WAL sidecars on create and reopen", %{
+      tmp_dir: tmp
+    } do
+      loose_dir = Path.join(tmp, "loose_sessions")
+      File.mkdir!(loose_dir)
+      File.chmod!(loose_dir, 0o755)
+
+      store = start_supervised!({Store, dir: loose_dir}, id: :loose_first)
+      {:ok, _} = Store.create_session(store, Id.new(), "/repo", "test/ok")
+
+      db_file = Store.db_path(loose_dir)
+      assert Bitwise.band(File.stat!(db_file).mode, 0o777) == 0o600
+
+      for suffix <- ["-wal", "-shm"] do
+        sidecar = db_file <> suffix
+
+        if File.exists?(sidecar) do
+          assert Bitwise.band(File.stat!(sidecar).mode, 0o777) == 0o600
+        end
+      end
+
+      stop_supervised!(:loose_first)
+
+      # Loosen permissions on helyx.db and any existing sidecars, then verify reopen tightens them.
+      File.chmod!(db_file, 0o644)
+      wal_file = db_file <> "-wal"
+      File.write!(wal_file, "")
+      File.chmod!(wal_file, 0o644)
+
+      _reopened = start_supervised!({Store, dir: loose_dir}, id: :loose_second)
+      assert Bitwise.band(File.stat!(db_file).mode, 0o777) == 0o600
+
+      for suffix <- ["-wal", "-shm"] do
+        sidecar = db_file <> suffix
+
+        if File.exists?(sidecar) do
+          assert Bitwise.band(File.stat!(sidecar).mode, 0o777) == 0o600
+        end
+      end
+    end
+
+    test "rejects symlinks at helyx.db or sidecars without modifying target permissions", %{
+      tmp_dir: tmp
+    } do
+      Process.flag(:trap_exit, true)
+
+      target = Path.join(tmp, "target.txt")
+      File.write!(target, "keep")
+      File.chmod!(target, 0o644)
+
+      db_sym_dir = Path.join(tmp, "db_sym")
+      File.mkdir!(db_sym_dir)
+      File.ln_s!(target, Store.db_path(db_sym_dir))
+
+      assert {:error, :not_regular} = Store.start_link(dir: db_sym_dir)
+      assert Bitwise.band(File.stat!(target).mode, 0o777) == 0o644
+
+      journal_sym_dir = Path.join(tmp, "journal_sym")
+      File.mkdir!(journal_sym_dir)
+      File.ln_s!(target, Store.db_path(journal_sym_dir) <> "-journal")
+
+      assert {:error, :not_regular} = Store.start_link(dir: journal_sym_dir)
+      assert Bitwise.band(File.stat!(target).mode, 0o777) == 0o644
+      refute File.exists?(Store.db_path(journal_sym_dir))
+    end
   end
 
   describe "create_session and uniqueness" do
