@@ -1,6 +1,6 @@
 defmodule Helyx.Test.PerlSignal do
   @moduledoc false
-  # Signals to the perl process that holds a lock (`Helyx.Session.Lock`),
+  # Signals to the perl process that holds a lock (`CodingAgent.Lock`),
   # and to no other process. `kill` with the pid 0 or a negative pid signals
   # a process group, among them the group of the test VM, and so of
   # `mix precommit`. A port that the forker of the VM has not started yet

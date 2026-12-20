@@ -8,9 +8,8 @@ defmodule CodingAgent.Attach do
 
   import Bitwise
 
-  alias CodingAgent.Serve
+  alias CodingAgent.{Lock, Serve}
   alias Helyx.Client.Wire
-  alias Helyx.Session.Lock
   alias Helyx.Transport.WebSocket
 
   @poll_ms 100

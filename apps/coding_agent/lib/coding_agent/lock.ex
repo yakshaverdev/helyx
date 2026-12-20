@@ -1,4 +1,4 @@
-defmodule Helyx.Session.Lock do
+defmodule CodingAgent.Lock do
   @moduledoc false
   # Holds an OS flock via a perl port so the kernel releases the lock when the owner exits.
 
