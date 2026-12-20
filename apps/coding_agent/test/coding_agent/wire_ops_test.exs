@@ -31,6 +31,8 @@ defmodule CodingAgent.WireOpsTest do
     repo = Path.join(dir, "repo")
     File.mkdir_p!(repo)
     git!(repo, ["init", "--quiet"])
+    git!(repo, ["config", "user.name", "t"])
+    git!(repo, ["config", "user.email", "t@t"])
     File.write!(Path.join(repo, "a.txt"), "one\n")
     git!(repo, ["add", "-A"])
     git!(repo, ["commit", "--quiet", "-m", "initial"])
