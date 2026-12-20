@@ -22,7 +22,7 @@ Decisions, each with its reason:
 - `run/2` returns `{:ok, text}` or `{:error, text}` for every case the doc states below; the arguments are checked at the entry with `Helyx.Tool.Args`.
 - The schema uses `additionalProperties: false`, which `Helyx.Tool.Args` checks (`docs/features/search-tools.md`).
 - New internal module `Helyx.Tool.WebFetch.Text`, `@moduledoc false`: the HTML text scanner.
-- The application env key `:web_fetch_req_options` of `helyx_plugins` holds a keyword list for `Req` and for the resolver, as `:openai_req_options` does for the provider. The key `:resolver` is the test seam: a function of the host and `:inet` or `:inet6` that answers `{:ok, addresses}` or `{:error, reason}`; it is removed before the list goes to `Req`. A value that is not a keyword list, or a resolver that is not a function of two arguments, is an error result.
+- The application env key `:web_fetch_req_options` of `helyx_plugins` holds a keyword list of transport and test options. On the default pinned `Mint.HTTP` transport it honors `:headers` (keeping `host` and `accept-encoding: identity` pinned) and `connect_options: [transport_opts: ...]`; when `:adapter` or `:plug` is present, options pass through to `Req`. The key `:resolver` is the test seam: a function of the host and `:inet` or `:inet6` that answers `{:ok, addresses}` or `{:error, reason}`; it is removed before making the request. A value that is not a keyword list, or a resolver that is not a function of two arguments, is an error result.
 
 ## Replaced mechanism
 

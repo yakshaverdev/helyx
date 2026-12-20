@@ -761,7 +761,12 @@ defmodule Helyx.Tool.WebFetchTest do
     target = URI.new!("http://headers.example:#{port}/check")
 
     list_opts = [
-      headers: [{"X-Test", "from-list"}, {"Host", "spoof.example"}, {"Accept", "text/plain"}]
+      headers: [
+        {"X-Test", "from-list"},
+        {"Host", "spoof.example"},
+        {"Accept-Encoding", "gzip"},
+        {"Accept", "text/plain"}
+      ]
     ]
 
     assert {:ok, %{status: 200}, {"ok-body", false}} =
@@ -770,6 +775,8 @@ defmodule Helyx.Tool.WebFetchTest do
     assert_receive {:tcp_request, list_raw}
     assert list_raw =~ "host: headers.example:#{port}\r\n"
     refute list_raw =~ "spoof.example"
+    assert list_raw =~ "accept-encoding: identity\r\n"
+    refute list_raw =~ "gzip"
     assert list_raw =~ "x-test: from-list\r\n"
     assert list_raw =~ "accept: text/plain\r\n"
     refute list_raw =~ "text/markdown"

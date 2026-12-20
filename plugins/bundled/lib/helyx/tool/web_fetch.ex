@@ -332,7 +332,7 @@ defmodule Helyx.Tool.WebFetch do
       options
       |> Keyword.get(:headers, [])
       |> normalize_headers()
-      |> Enum.reject(fn {name, _value} -> name == "host" end)
+      |> Enum.reject(fn {name, _value} -> name in ["host", "accept-encoding"] end)
 
     configured_names = MapSet.new(configured, fn {name, _value} -> name end)
 
@@ -340,13 +340,12 @@ defmodule Helyx.Tool.WebFetch do
       Enum.reject(
         [
           {"accept", @accept},
-          {"accept-encoding", "identity"},
           {"connection", "close"}
         ],
         fn {name, _value} -> MapSet.member?(configured_names, name) end
       )
 
-    [{"host", host_header(url)} | defaults] ++ configured
+    [{"host", host_header(url)}, {"accept-encoding", "identity"} | defaults] ++ configured
   end
 
   defp normalize_headers(headers) when is_list(headers) or is_map(headers) do
