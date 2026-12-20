@@ -23,7 +23,7 @@ import { secureStorage } from "./lib/secureStorage";
 import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { bootCodingAgent, PRODUCTS } from "./products/coding_agent";
 import { BrandMark } from "./shell/BrandMark";
-import { ProductsProvider } from "./shell/contributions";
+import { followTurnEnds, ProductsProvider, useProducts } from "./shell/contributions";
 import type { RootStack } from "./shell/navigation";
 import { PairingScreen } from "./shell/PairingScreen";
 import { ThreadScreen } from "./shell/ThreadScreen";
@@ -96,6 +96,9 @@ function Root({ ready }: { ready: boolean }) {
   const ota = useOtaBoot();
   const connected = ready && state.phase === "ready" && state.snapshot.line === "connected";
   const reported = useRef(false);
+  const products = useProducts();
+
+  useEffect(() => followTurnEnds(store, products), [store, products]);
 
   useEffect(() => {
     if (!connected || !ota?.boot.safeMode || reported.current) return;

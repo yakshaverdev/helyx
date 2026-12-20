@@ -159,6 +159,13 @@ export class Store {
   /** Terminal failures that arrived before a pending diff send promise resolved. */
   private earlyDiffFailures = new Map<number, string>();
   private pendingDiffCalls = 0;
+  /** The session of each checkpoint list request, by its send ID: a reply goes to the session that asked, and not to the one that is followed now. */
+  private checkpointRequests = new Map<number, string>();
+  /** Checkpoint lists that arrived before the bridge send promise resolved. */
+  private earlyCheckpointReplies = new Map<number, Checkpoint[]>();
+  private pendingCheckpointCalls = 0;
+  private checkpointEpoch = 0;
+  private turnEndListeners = new Set<(session: string) => void>();
   private latestDiffSeq = 0;
   private diffEpoch = 0;
 
@@ -207,6 +214,12 @@ export class Store {
 
   getState = (): AppState => this.state;
 
+  /** Calls `listener` with the session when a turn of the followed session ends; gives the function that stops it. */
+  onTurnEnd = (listener: (session: string) => void) => {
+    this.turnEndListeners.add(listener);
+    return () => this.turnEndListeners.delete(listener);
+  };
+
   private set(patch: Partial<AppState>) {
     this.state = { ...this.state, ...patch };
     this.listeners.forEach((l) => l());
@@ -247,8 +260,16 @@ export class Store {
     this.earlyDiffFailures.clear();
   }
 
-  private async reconnect(server: ServerConfig) {
+  /** A new connection counts its sends again: no request of the connection before is open. */
+  private resetRequests() {
     this.resetDiffs();
+    this.checkpointEpoch++;
+    this.checkpointRequests.clear();
+    this.earlyCheckpointReplies.clear();
+  }
+
+  private async reconnect(server: ServerConfig) {
+    this.resetRequests();
     this.set({ phase: "connecting", server, connectError: null, changes: null, changesError: null });
     const [first, ...fallbacks] = server.routes;
     try {
@@ -279,7 +300,7 @@ export class Store {
       }
       await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
-      this.resetDiffs();
+      this.resetRequests();
       this.set({ phase: "ready", server, changes: null, changesError: null });
       return true;
     } catch (error) {
@@ -296,7 +317,7 @@ export class Store {
       await this.deps.bridge.connectLocal(address.trim(), port, token.trim(), fallbacks);
       const server: ServerConfig = { kind: "local", name: address.trim(), routes: [{ host: address.trim(), port }, ...fallbacks], token: token.trim() };
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
-      this.resetDiffs();
+      this.resetRequests();
       this.set({ phase: "ready", server, changes: null, changesError: null });
       return true;
     } catch (error) {
@@ -321,7 +342,7 @@ export class Store {
     }
     await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
     await this.deps.storage.set(SERVER_KEY, "");
-    this.resetDiffs();
+    this.resetRequests();
     this.set({
       phase: "unpaired",
       server: null,
@@ -454,6 +475,7 @@ export class Store {
     this.applyReplies(snapshot, patch);
     for (const { send, outcome } of snapshot.outcomes) {
       if (outcome.type === "pending") continue;
+      this.checkpointRequests.delete(send);
       const req = this.diffRequests.get(send);
       if (req) {
         this.diffRequests.delete(send);
@@ -468,8 +490,9 @@ export class Store {
         }
       }
     }
-    this.trackTurn(snapshot, patch);
+    const ended = this.trackTurn(snapshot, patch);
     this.set(patch);
+    if (ended) this.turnEndListeners.forEach((l) => l(ended));
   }
 
   private applyReplies(snapshot: Snapshot, patch: Partial<AppState>) {
@@ -529,9 +552,20 @@ export class Store {
           patch.dictating = null;
           break;
         }
-        case "checkpointsList":
-          if (snapshot.followed) patch.checkpoints = { ...this.state.checkpoints, [snapshot.followed]: reply.checkpoints };
+        case "checkpointsList": {
+          const session = this.checkpointRequests.get(reply.send);
+          if (session !== undefined) {
+            this.checkpointRequests.delete(reply.send);
+            patch.checkpoints = { ...(patch.checkpoints ?? this.state.checkpoints), [session]: reply.checkpoints };
+          } else if (this.pendingCheckpointCalls > 0) {
+            this.earlyCheckpointReplies.set(reply.send, reply.checkpoints);
+            if (this.earlyCheckpointReplies.size > 16) {
+              const first = this.earlyCheckpointReplies.keys().next().value;
+              if (first !== undefined) this.earlyCheckpointReplies.delete(first);
+            }
+          }
           break;
+        }
         case "checkpointsDiff": {
           const req = this.diffRequests.get(reply.send);
           if (req) {
@@ -561,8 +595,8 @@ export class Store {
     }
   }
 
-  /** Times the turn of the followed session, from the snapshot that starts it to the one that ends it. */
-  private trackTurn(snapshot: Snapshot, patch: Partial<AppState>) {
+  /** Times the turn of the followed session, from the snapshot that starts it to the one that ends it. Gives the session of a turn that ended now. */
+  private trackTurn(snapshot: Snapshot, patch: Partial<AppState>): string | null {
     const session = snapshot.session;
     const running = !!session?.running;
     if (running && this.state.turnStartedAt === null) {
@@ -579,8 +613,9 @@ export class Store {
       if (this.turnKey) patch.durations = { ...this.state.durations, [this.turnKey]: this.deps.now() - this.state.turnStartedAt };
       patch.turnStartedAt = null;
       this.turnKey = null;
-      if (snapshot.followed) this.deps.bridge.checkpointsList(snapshot.followed).catch(() => {});
+      return snapshot.followed;
     }
+    return null;
   }
 
   // Threads.
@@ -598,7 +633,6 @@ export class Store {
       this.turnKey = null;
     }
     await this.deps.bridge.follow(id).catch((e) => this.showToast(reason(e), false));
-    this.deps.bridge.checkpointsList(id).catch(() => {});
     const thread = this.threads().find((t) => t.id === id);
     if (thread?.inbox.unread) this.deps.bridge.organizeSession(id, { type: "markRead", seq: null }).catch(() => {});
   }
@@ -863,6 +897,32 @@ export class Store {
         this.earlyDiffReplies.clear();
         this.earlyDiffFailures.clear();
       }
+    }
+  }
+
+  /** Asks for the checkpoints of a session. The reply goes to `checkpoints` under this session, also when a second session is followed by then. */
+  async requestCheckpoints(session: string): Promise<void> {
+    const epoch = this.checkpointEpoch;
+    this.pendingCheckpointCalls++;
+    try {
+      const send = await this.deps.bridge.checkpointsList(session);
+      if (epoch !== this.checkpointEpoch) return;
+      const early = this.earlyCheckpointReplies.get(send);
+      if (early) {
+        this.earlyCheckpointReplies.delete(send);
+        this.set({ checkpoints: { ...this.state.checkpoints, [session]: early } });
+        return;
+      }
+      this.checkpointRequests.set(send, session);
+      if (this.checkpointRequests.size > 32) {
+        const first = this.checkpointRequests.keys().next().value;
+        if (first !== undefined) this.checkpointRequests.delete(first);
+      }
+    } catch {
+      // The footers keep the checkpoints that they have.
+    } finally {
+      this.pendingCheckpointCalls--;
+      if (this.pendingCheckpointCalls === 0) this.earlyCheckpointReplies.clear();
     }
   }
 

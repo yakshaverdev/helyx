@@ -105,7 +105,7 @@ export type WireReply =
   | { type: "sessionsSearch"; hits: SearchHit[] }
   | { type: "mobileManifest"; send: number; json: string }
   | { type: "transcript"; text: string }
-  | { type: "checkpointsList"; checkpoints: Checkpoint[] }
+  | { type: "checkpointsList"; send: number; checkpoints: Checkpoint[] }
   | { type: "checkpointsDiff"; send: number; diff: string; truncated: boolean }
   | { type: "checkpointsRestore"; turnId: string };
 

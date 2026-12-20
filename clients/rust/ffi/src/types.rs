@@ -233,7 +233,10 @@ pub enum WireReply {
         json: String,
     },
     /// A `checkpoints.list`: the checkpoints of the session, newest first.
+    /// `send` is the number of the send, so the host knows the session that
+    /// it asked for.
     CheckpointsList {
+        send: u64,
         checkpoints: Vec<Checkpoint>,
     },
     /// A `checkpoints.diff`: the unified diff; `truncated` when the server

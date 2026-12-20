@@ -129,17 +129,23 @@ describe("send", () => {
     expect(followUp).toHaveBeenCalledWith("s-ffi", "Then update the doc");
   });
 
-  it("times a turn from start to end and asks its checkpoints", async () => {
-    const { store, bridge } = await connected();
+  it("times a turn from start to end and tells who listens that it ended", async () => {
+    const { store } = await connected();
     await store.openThread("s-hero");
     await settle();
-    const list = vi.spyOn(bridge, "checkpointsList");
+    const ended = vi.fn();
+    const stop = store.onTurnEnd(ended);
     await store.send("s-hero", "Again", false);
     await settle(4_000);
     const durations = Object.values(store.getState().durations);
     expect(durations).toHaveLength(1);
     expect(durations[0]).toBeGreaterThan(2_000);
-    expect(list).toHaveBeenCalledWith("s-hero");
+    expect(ended.mock.calls).toEqual([["s-hero"]]);
+
+    stop();
+    await store.send("s-hero", "Once more", false);
+    await settle(4_000);
+    expect(ended).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -212,6 +218,7 @@ describe("triage", () => {
   it("restores a checkpoint and Undo restores the newest one", async () => {
     const { store, bridge } = await connected();
     await store.openThread("s-docs");
+    void store.requestCheckpoints("s-docs");
     await settle();
     expect(store.getState().checkpoints["s-docs"].map((c) => c.turnId)).toEqual(["turn-docs-2", "turn-docs-1"]);
     const spy = vi.spyOn(bridge, "checkpointsRestore");
