@@ -357,5 +357,21 @@ defmodule Helyx.ProductSupervisorTest do
       assert ctx.module.version() == 1
       refute :code.is_loaded(on_load_mod)
     end
+
+    test "rejects @compile {:autoload, true} before compilation mutates loaded code", ctx do
+      server = start(safe_mode: true)
+
+      ctx.write.("""
+      @compile {:autoload, true}
+      def version, do: 2
+      """)
+
+      capture_log(fn ->
+        assert {:error, {:compile_option_not_allowed, :autoload}} =
+                 ProductSupervisor.reload_module(server, ctx.path)
+      end)
+
+      assert ctx.module.version() == 1
+    end
   end
 end

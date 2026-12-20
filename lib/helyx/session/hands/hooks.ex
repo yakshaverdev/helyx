@@ -19,7 +19,7 @@ defmodule Helyx.Session.Hands.Hooks do
         answer(state, run, {:failed, Outcome.unreleased()})
 
       Helyx.Core.plugin_disabled?(state.core, request.module) ->
-        answer(state, run, {:failed, "the hook is disabled in safe mode"})
+        answer(state, run, {:failed, "the hook plugin is disabled"})
 
       true ->
         {task, state} =
@@ -111,17 +111,34 @@ defmodule Helyx.Session.Hands.Approval do
 
   def start(state, {:approve, turn_id, call, context, provider}) do
     cwd = state.cwd
-    hooks = Map.get(state.hooks, :before_tool, [])
-    extra = %{core: state.core, tools: Map.keys(state.tools), tool: call.name, call_id: call.id}
-    context = Map.merge(context, extra)
 
-    {_task, state} =
-      Hands.spawn_task(state, {:approval, call.id}, turn_id, nil, fn ->
-        Process.put(:helyx_call, context)
-        Chain.approve(call, cwd, turn_id, hooks, provider)
-      end)
+    case Map.get(state.hooks, :before_tool, []) do
+      [] ->
+        send(
+          state.session,
+          {:approval_result, turn_id, call.id, {:deny, "no approval hook is active"}}
+        )
 
-    state
+        state
+
+      hooks ->
+        extra = %{
+          core: state.core,
+          tools: Map.keys(state.tools),
+          tool: call.name,
+          call_id: call.id
+        }
+
+        context = Map.merge(context, extra)
+
+        {_task, state} =
+          Hands.spawn_task(state, {:approval, call.id}, turn_id, nil, fn ->
+            Process.put(:helyx_call, context)
+            Chain.approve(call, cwd, turn_id, hooks, provider)
+          end)
+
+        state
+    end
   end
 end
 
@@ -139,7 +156,7 @@ defmodule Helyx.Session.Hands.Settle do
   end
 
   def start(state, {:settle, ref, turn_id, input, context}) do
-    hooks = Map.fetch!(state.hooks, :before_settle)
+    hooks = Map.get(state.hooks, :before_settle, [])
 
     extra = %{
       core: state.core,

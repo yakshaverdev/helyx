@@ -115,6 +115,11 @@ defmodule Helyx.Session.Hands do
   def disable_plugins(hands, disabled),
     do: GenServer.call(hands, {:disable_plugins, disabled}, :infinity)
 
+  @doc "Replaces the hands' cached hook map with the current active hooks of Core."
+  @spec sync_hooks(pid(), %{Helyx.Hook.point() => [{module(), pos_integer()}]}) :: :ok
+  def sync_hooks(hands, hooks),
+    do: GenServer.call(hands, {:sync_hooks, hooks}, :infinity)
+
   @impl true
   def init(%State{} = state) do
     Process.flag(:trap_exit, true)
@@ -252,19 +257,23 @@ defmodule Helyx.Session.Hands do
     {:reply, call_ids, state}
   end
 
+  defp call({:sync_hooks, hooks}, _from, state) do
+    {:reply, :ok, %{state | hooks: hooks}}
+  end
+
   defp call_id_of({:call, call_id}), do: call_id
   defp call_id_of({:placed, call_id, _place}), do: call_id
   defp call_id_of(_kind), do: nil
 
   defp notify_disabled(%Entry{kind: {:call, call_id}} = entry, _calls, state),
-    do: answer(state, entry.turn_id, call_id, "tool disabled: safe mode is active")
+    do: answer(state, entry.turn_id, call_id, "tool disabled: plugin is disabled")
 
   defp notify_disabled(%Entry{kind: {:placed, call_id, _place}} = entry, _calls, state),
-    do: answer(state, entry.turn_id, call_id, "tool disabled: safe mode is active")
+    do: answer(state, entry.turn_id, call_id, "tool disabled: plugin is disabled")
 
   defp notify_disabled(%Entry{kind: {:hook, call_id, run}} = entry, calls, state) do
     if not MapSet.member?(calls, {entry.turn_id, call_id}) do
-      GenServer.reply(run.from, {:failed, "the hook is disabled in safe mode"})
+      GenServer.reply(run.from, {:failed, "the hook plugin is disabled"})
     end
 
     state
@@ -275,7 +284,13 @@ defmodule Helyx.Session.Hands do
     state
   end
 
-  defp notify_disabled(%Entry{kind: {:run, id}}, _calls, state) do
+  defp notify_disabled(%Entry{kind: :provider} = entry, _calls, state) do
+    send(state.session, Outcome.of(entry, {:error, "the provider plugin is disabled"}))
+    state
+  end
+
+  defp notify_disabled(%Entry{kind: {:run, id}} = entry, _calls, state) do
+    send(state.session, Outcome.of(entry, {:error, "tool disabled: plugin is disabled"}))
     %{state | background: Background.ended(state.background, {:background, id})}
   end
 
@@ -295,23 +310,28 @@ defmodule Helyx.Session.Hands do
 
   defp cast({:start_provider, ref, provider, fun}, state) do
     {result, state} =
-      if state.unconfirmed != [] do
-        {{:error, Outcome.refusal()}, state}
-      else
-        # Arm connect kill inside the Task before running any plugin code.
-        ms = state.connect_ms
+      cond do
+        state.unconfirmed != [] ->
+          {{:error, Outcome.refusal()}, state}
 
-        body = fn ->
-          {:ok, tref} = :timer.kill_after(ms)
-          fun.(tref)
-        end
+        Helyx.Core.plugin_disabled?(state.core, provider) ->
+          {{:error, "the provider plugin is disabled"}, state}
 
-        {task, state} =
-          spawn_task(state, :provider, nil, provider, fn ->
-            Helyx.Reason.task("provider process crashed", body)
-          end)
+        true ->
+          # Arm connect kill inside the Task before running any plugin code.
+          ms = state.connect_ms
 
-        {{:ok, task.pid}, state}
+          body = fn ->
+            {:ok, tref} = :timer.kill_after(ms)
+            fun.(tref)
+          end
+
+          {task, state} =
+            spawn_task(state, :provider, nil, provider, fn ->
+              Helyx.Reason.task("provider process crashed", body)
+            end)
+
+          {{:ok, task.pid}, state}
       end
 
     send(state.session, {:provider_start, ref, result})
@@ -360,7 +380,7 @@ defmodule Helyx.Session.Hands do
 
   defp start_tool(state, turn_id, call, tool, context) do
     if Helyx.Core.plugin_disabled?(state.core, tool) do
-      answer(state, turn_id, call.id, "tool disabled: safe mode is active")
+      answer(state, turn_id, call.id, "tool disabled: plugin is disabled")
     else
       cwd = state.cwd
       hooks = state.hooks

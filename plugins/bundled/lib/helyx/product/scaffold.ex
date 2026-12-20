@@ -282,11 +282,18 @@ defmodule Helyx.Product.Scaffold do
       @doc \"\"\"
       The plugins of the ordinary domain Core. Developer tools (`Bash`, `Edit`,
       `Write`, `Read`) are excluded; in safe mode, product plugins are omitted too.
+      Compiled ejected replacements recorded in `.helyx/ejected.json` are selected
+      for non-repair runs.
       \"\"\"
       @spec plugins(boolean()) :: [module()]
       def plugins(safe_mode? \\\\ safe_mode?()) do
         base = providers() ++ domain_mode().plugins ++ [Helyx.Hook.Approval]
-        if safe_mode?, do: Enum.uniq(base), else: Enum.uniq(base ++ product_plugins())
+
+        if safe_mode? do
+          Enum.uniq(base)
+        else
+          Helyx.Eject.select(@root, Enum.uniq(base ++ product_plugins()))
+        end
       end
 
       @doc \"\"\"
@@ -334,14 +341,14 @@ defmodule Helyx.Product.Scaffold do
             []
           end
 
+        # Put RepairCore before the domain Core/Hub/listener under :rest_for_one so
+        # domain failures cannot restart active repair sessions.
         children =
-          [
-            {Helyx.Core, #{p.mod}.core_opts()},
-            {Helyx.Hub, name: #{p.mod}.Hub, core: #{p.mod}.Core, default_owner: "owner", server_token: fn -> token end},
-            %{id: Helyx.Transport.WebSocket, start: {__MODULE__, :listen, []}}
-          ] ++
-            repair_children ++
+          repair_children ++
             [
+              {Helyx.Core, #{p.mod}.core_opts()},
+              {Helyx.Hub, name: #{p.mod}.Hub, core: #{p.mod}.Core, default_owner: "owner", server_token: fn -> token end},
+              %{id: Helyx.Transport.WebSocket, start: {__MODULE__, :listen, []}},
               Supervisor.child_spec(
                 {Helyx.ProductSupervisor,
                  name: #{p.mod}.ProductSupervisor,
@@ -502,10 +509,12 @@ defmodule Helyx.Product.Scaffold do
 
     ## Layout
 
-    - `lib/#{p.name}.ex`: the composition root. It starts the bare Helyx Core with the default
-      product agent mode and the picked plugins.
-    - `lib/#{p.name}/application.ex`: the OTP application. Product processes run under their own
-      supervisor, apart from the bare Core.
+    - `lib/#{p.name}.ex`: the composition root. `#{p.mod}.Core` runs the ordinary domain plugins
+      (without shell or file-edit tools), while `#{p.mod}.RepairCore` (opt-in via `repair: true`)
+      runs the developer/repair agent with the repository edit guard and no product plugins.
+    - `lib/#{p.name}/application.ex`: the OTP application. `#{p.mod}.RepairCore` starts ahead of
+      the domain Core and product supervisor so domain failures do not stop repair sessions;
+      set `safe_mode: true` to boot bare without product plugins or children.
     - `lib/#{p.name}/plugin.ex`: a starter tool. Put the domain behavior of the product here.
     #{clients}
     - `.helyx/product.json`: the product manifest, which the default agent reads.

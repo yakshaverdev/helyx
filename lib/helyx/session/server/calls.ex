@@ -3,8 +3,8 @@ defmodule Helyx.Session.Server.Calls do
 
   alias Helyx.{Message, ModelRef}
   alias Helyx.Session.{Hands, History, Input, ToolRegistry, Turn}
-  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Records, Sources}
-  alias Helyx.Session.Server.{State, TurnLoop, UIBlocks, Wait}
+  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Prepare, Records}
+  alias Helyx.Session.Server.{Sources, State, TurnLoop, UIBlocks, Wait}
 
   require Logger
 
@@ -108,6 +108,10 @@ defmodule Helyx.Session.Server.Calls do
     {:reply, :ok, disable_plugins(state, disabled)}
   end
 
+  def handle(:refresh_plugins, _from, %State{} = state) do
+    {:reply, :ok, refresh_plugins(state)}
+  end
+
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
@@ -138,9 +142,9 @@ defmodule Helyx.Session.Server.Calls do
     cancelled_calls =
       if state.hands != nil, do: Hands.disable_plugins(state.hands, disabled), else: []
 
-    if plugins != state.plugins, do: stop_prepare(state.phase)
-
+    plugins_changed? = plugins != state.plugins
     state = %{state | registry: registry, plugins: plugins, sources: sources}
+    state = if plugins_changed?, do: stop_prepare(state), else: state
     state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
     state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
 
@@ -149,10 +153,34 @@ defmodule Helyx.Session.Server.Calls do
       else: state
   end
 
-  defp stop_prepare(%{turn: %Turn{prepare: {_ref, pid, _messages}}}),
-    do: Process.exit(pid, :kill)
+  defp refresh_plugins(%State{core: core} = state) do
+    if state.hands != nil, do: Hands.sync_hooks(state.hands, Helyx.Core.hooks(core))
 
-  defp stop_prepare(_phase), do: :ok
+    plugins = %{
+      model_context:
+        state.plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
+      compaction:
+        state.plugins.compaction || List.first(Helyx.Core.plugins(core, Helyx.Compaction)),
+      memory: state.plugins.memory || List.first(Helyx.Core.plugins(core, Helyx.Memory))
+    }
+
+    %{state | plugins: plugins}
+  end
+
+  defp stop_prepare(%State{phase: %{turn: %Turn{prepare: {ref, pid, _messages}}}} = state) do
+    Process.exit(pid, :kill)
+    Process.demonitor(ref, [:flush])
+
+    receive do
+      {^ref, _result} -> :ok
+    after
+      0 -> :ok
+    end
+
+    Prepare.prepared(state, {:error, "the plugin is disabled"})
+  end
+
+  defp stop_prepare(state), do: state
 
   defp close_idle_provider(%State{phase: %Flow.Idle{provider: %Flow.Up{pid: pid} = p}} = state) do
     State.ask(state, pid, :close, :close)

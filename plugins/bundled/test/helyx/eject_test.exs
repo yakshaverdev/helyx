@@ -254,4 +254,80 @@ defmodule Helyx.EjectTest do
     assert {:ok, output} = compiled_mod.run(%{"path" => "sample.txt"}, product_dir)
     assert output =~ "hello ejected"
   end
+
+  test "rejects absolute Elixir.Helyx.* aliases and single-segment module names", %{tmp_dir: dir} do
+    src = Path.join(dir, "sample.ex")
+    File.write!(src, "defmodule Helyx.Tool.Sample do\n  def ok, do: :ok\nend\n")
+    repo = Path.join(dir, "repo")
+    File.mkdir_p!(repo)
+
+    for bad <- ["Elixir.Helyx.Tool.Read", "Elixir.Elixir.Helyx.Tool.Read", "String", "Elixir"] do
+      assert {:error, :invalid_module} =
+               Eject.eject(repo, "tool/sample",
+                 pieces: %{"tool/sample" => src},
+                 module: bad,
+                 approve: fn _ -> :allow end
+               )
+    end
+  end
+
+  test "rewrites internal references to secondary modules defined in the same source file", %{
+    tmp_dir: dir
+  } do
+    src = Path.join(dir, "multi.ex")
+
+    File.write!(src, """
+    defmodule Helyx.Tool.Multi.Helper do
+      def greet, do: "from ejected helper"
+    end
+
+    defmodule Helyx.Tool.Multi do
+      alias Helyx.Tool.Multi.Helper
+      def run, do: Helper.greet() <> " / " <> Helyx.Tool.Multi.Helper.greet()
+    end
+    """)
+
+    repo = Path.join(dir, "repo")
+    File.mkdir_p!(repo)
+    suffix = System.unique_integer([:positive])
+    target = "Acme#{suffix}.Ejected.Tool.Multi"
+
+    assert {:ok, entry} =
+             Eject.eject(repo, "tool/multi",
+               pieces: %{"tool/multi" => src},
+               module: target,
+               approve: fn _ -> :allow end
+             )
+
+    content = File.read!(Path.join(repo, entry.destination))
+    refute content =~ "Helyx.Tool.Multi"
+    assert content =~ "defmodule #{target}.Helper do"
+    assert content =~ "alias #{target}.Helper"
+    assert content =~ "#{target}.Helper.greet()"
+
+    compiled = Code.compile_file(Path.join(repo, entry.destination))
+    mods = Enum.map(compiled, &elem(&1, 0))
+
+    on_exit(fn ->
+      for m <- mods do
+        :code.purge(m)
+        :code.delete(m)
+      end
+    end)
+
+    main_mod = String.to_existing_atom("Elixir." <> target)
+    assert main_mod.run() == "from ejected helper / from ejected helper"
+  end
+
+  test "select/2 returns plugins unchanged instead of crashing on a malformed manifest", %{
+    tmp_dir: dir
+  } do
+    File.mkdir_p!(Path.join(dir, ".helyx"))
+    File.write!(Path.join(dir, ".helyx/ejected.json"), "{broken json")
+    plugins = [Helyx.Provider.Fake, Helyx.Tool.Read]
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert Eject.select(dir, plugins) == plugins
+    end)
+  end
 end

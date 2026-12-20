@@ -247,7 +247,8 @@ defmodule Helyx.ProductSupervisor do
 
   defp reload(file_path) do
     with {:ok, source} <- File.read(file_path),
-         {:ok, _quoted} <- Code.string_to_quoted(source, file: file_path),
+         {:ok, quoted} <- Code.string_to_quoted(source, file: file_path),
+         :ok <- check_no_autoload(quoted),
          {:ok, binaries} <- compile(file_path),
          {:ok, modules} <- load(binaries) do
       {:ok, modules}
@@ -256,6 +257,29 @@ defmodule Helyx.ProductSupervisor do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  # Reject `@compile {:autoload, true}` before `compile_to_path/3` so compiling a
+  # candidate file cannot mutate loaded code ahead of `atomic_load/1`.
+  defp check_no_autoload(quoted) do
+    {_, found?} =
+      Macro.prewalk(quoted, false, fn
+        {:@, _meta, [{:compile, _cmeta, args}]} = node, acc ->
+          {node, acc or autoload_opt?(args)}
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    if found?, do: {:error, {:compile_option_not_allowed, :autoload}}, else: :ok
+  end
+
+  defp autoload_opt?(args) when is_list(args), do: Enum.any?(args, &autoload_arg?/1)
+  defp autoload_opt?(_other), do: false
+
+  defp autoload_arg?({:autoload, true}), do: true
+  defp autoload_arg?({:{}, _meta, [:autoload, true]}), do: true
+  defp autoload_arg?(list) when is_list(list), do: Enum.any?(list, &autoload_arg?/1)
+  defp autoload_arg?(_other), do: false
 
   # `compile_to_path/3` writes the beams without loading them, so a failure
   # changes no loaded code.

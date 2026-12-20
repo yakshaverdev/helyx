@@ -20,6 +20,8 @@ defmodule Helyx.Eject do
   approver the eject is denied, so an agent cannot eject on its own.
   """
 
+  require Logger
+
   @manifest ".helyx/ejected.json"
   @name ~r{\A[a-z0-9_]+(/[a-z0-9_]+)*\z}
   @app_name ~r/\A[a-z][a-z0-9_]{0,62}\z/
@@ -124,26 +126,35 @@ defmodule Helyx.Eject do
 
   @doc """
   Replaces framework modules in `plugins` with their compiled ejected product
-  modules recorded in `<repo_root>/.helyx/ejected.json`.
+  modules recorded in `<repo_root>/.helyx/ejected.json`. If the manifest is
+  missing or malformed, logs a warning and returns `plugins` unchanged so a
+  corrupt manifest cannot stop Core from booting.
   """
   @spec select(Path.t(), [module()]) :: [module()]
   def select(repo_root, plugins) when is_list(plugins) do
-    overrides =
-      repo_root
-      |> list()
-      |> Enum.reduce(%{}, fn entry, acc ->
-        with orig when is_binary(orig) <- Map.get(entry, :original_module),
-             mod when is_binary(mod) <- Map.get(entry, :module),
-             {:ok, orig_mod} <- existing_module(orig),
-             {:ok, ejected_mod} <- existing_module(mod),
-             true <- Code.ensure_loaded?(ejected_mod) do
-          Map.put(acc, orig_mod, ejected_mod)
-        else
-          _ -> acc
-        end
-      end)
+    case read_manifest(Path.expand(repo_root)) do
+      {:ok, entries} ->
+        overrides = overrides(entries)
+        Enum.map(plugins, &Map.get(overrides, &1, &1))
 
-    Enum.map(plugins, &Map.get(overrides, &1, &1))
+      {:error, reason} ->
+        Logger.warning("eject select skipped: #{@manifest} is invalid (#{inspect(reason)})")
+        plugins
+    end
+  end
+
+  defp overrides(entries) do
+    Enum.reduce(entries, %{}, fn entry, acc ->
+      with orig when is_binary(orig) <- Map.get(entry, :original_module),
+           mod when is_binary(mod) <- Map.get(entry, :module),
+           {:ok, orig_mod} <- existing_module(orig),
+           {:ok, ejected_mod} <- existing_module(mod),
+           true <- Code.ensure_loaded?(ejected_mod) do
+        Map.put(acc, orig_mod, ejected_mod)
+      else
+        _ -> acc
+      end
+    end)
   end
 
   defp existing_module(name) do
@@ -267,28 +278,33 @@ defmodule Helyx.Eject do
         do: "#{Macro.camelize(app)}.Ejected.#{piece_mod}",
         else: "Ejected.#{piece_mod}"
 
-    {:ok, name}
+    check_module_name(name)
   end
 
   defp resolve_module(_piece, _app, _ext, mod) when is_atom(mod) do
-    name =
-      case Atom.to_string(mod) do
-        "Elixir." <> rest -> rest
-        other -> other
-      end
-
-    check_module_name(name)
+    check_module_name(Atom.to_string(mod))
   end
 
   defp resolve_module(_piece, _app, _ext, mod) when is_binary(mod), do: check_module_name(mod)
   defp resolve_module(_piece, _app, _ext, _other), do: {:error, :invalid_module}
 
-  defp check_module_name(name) do
+  defp check_module_name(name) when is_binary(name) do
+    normalized = strip_elixir_prefix(name)
+
     cond do
-      not Regex.match?(@module_name, name) -> {:error, :invalid_module}
-      name == "Helyx" or String.starts_with?(name, "Helyx.") -> {:error, :invalid_module}
-      true -> {:ok, name}
+      not Regex.match?(@module_name, normalized) -> {:error, :invalid_module}
+      not String.contains?(normalized, ".") -> {:error, :invalid_module}
+      reserved_namespace?(normalized) -> {:error, :invalid_module}
+      true -> {:ok, normalized}
     end
+  end
+
+  defp strip_elixir_prefix("Elixir." <> rest), do: strip_elixir_prefix(rest)
+  defp strip_elixir_prefix(name), do: name
+
+  defp reserved_namespace?(name) do
+    name == "Helyx" or String.starts_with?(name, "Helyx.") or
+      name == "Elixir" or String.starts_with?(name, "Elixir.")
   end
 
   defp destination(root, app, piece, ext) when ext in [".ex", ".exs"] do
@@ -305,7 +321,8 @@ defmodule Helyx.Eject do
 
   defp prepare_content(raw, source, _ext, target_module) do
     with {:ok, ast} <- Code.string_to_quoted(raw, file: source),
-         [primary | rest] <- top_level_modules(ast),
+         [_ | _] = mods <- top_level_modules(ast),
+         [primary | rest] = Enum.sort_by(mods, &byte_size/1),
          {:ok, rewritten} <- rewrite_modules(raw, primary, rest, target_module),
          {:ok, _parsed} <- Code.string_to_quoted(rewritten, file: source) do
       {:ok, rewritten, primary}
@@ -325,22 +342,24 @@ defmodule Helyx.Eject do
 
   defp rewrite_modules(raw, primary, rest, target_module) do
     pairs =
-      [{primary, target_module}] ++
-        Enum.map(rest, fn mod ->
-          prefix = primary <> "."
+      ([{primary, target_module}] ++
+         Enum.map(rest, fn mod ->
+           prefix = primary <> "."
 
-          if String.starts_with?(mod, prefix) do
-            {mod, target_module <> "." <> String.replace_prefix(mod, prefix, "")}
-          else
-            {mod, target_module <> "." <> mod}
-          end
-        end)
+           if String.starts_with?(mod, prefix) do
+             {mod, target_module <> "." <> String.replace_prefix(mod, prefix, "")}
+           else
+             {mod, target_module <> "." <> mod}
+           end
+         end))
+      |> Enum.sort_by(fn {old, _new} -> -byte_size(old) end)
 
     Enum.reduce_while(pairs, {:ok, raw}, fn {old, new}, {:ok, acc} ->
-      pattern = ~r/^defmodule\s+#{Regex.escape(old)}\s+do\b/m
+      decl_pattern = ~r/^defmodule\s+(?:Elixir\.)?#{Regex.escape(old)}\s+do\b/m
 
-      if Regex.match?(pattern, acc) do
-        {:cont, {:ok, Regex.replace(pattern, acc, "defmodule #{new} do", global: false)}}
+      if Regex.match?(decl_pattern, acc) do
+        ref_pattern = ~r/(?<![A-Za-z0-9_.])(?:Elixir\.)?#{Regex.escape(old)}(?![A-Za-z0-9_])/
+        {:cont, {:ok, Regex.replace(ref_pattern, acc, new)}}
       else
         {:halt, {:error, :invalid_source}}
       end

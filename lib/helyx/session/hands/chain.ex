@@ -13,7 +13,7 @@ defmodule Helyx.Session.Hands.Chain do
 
   def run(tool, %ToolCall{} = call, cwd, turn_id, hooks) do
     if plugin_disabled?(tool) do
-      {:error, "tool disabled: safe mode is active"}
+      {:error, "tool disabled: plugin is disabled"}
     else
       input = input(call, cwd, turn_id, nil)
       Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
@@ -27,7 +27,7 @@ defmodule Helyx.Session.Hands.Chain do
 
   defp run_after_approval(tool, call, cwd) do
     if plugin_disabled?(tool) do
-      {:error, "tool disabled: safe mode is active"}
+      {:error, "tool disabled: plugin is disabled"}
     else
       after_tool(Run.tool(tool, call, cwd))
     end
@@ -35,7 +35,7 @@ defmodule Helyx.Session.Hands.Chain do
 
   defp run_if_enabled(tool, call, cwd) do
     if plugin_disabled?(tool),
-      do: {:error, "tool disabled: safe mode is active"},
+      do: {:error, "tool disabled: plugin is disabled"},
       else: Run.tool(tool, call, cwd)
   end
 
