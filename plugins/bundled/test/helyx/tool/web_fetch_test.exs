@@ -36,6 +36,24 @@ defmodule Helyx.Tool.WebFetchTest do
     end
   end
 
+  # Records outgoing Req requests (pinned URL, Host header, connect_options)
+  # and delegates response construction to a callback stored in ETS.
+  defmodule Capture do
+    @moduledoc false
+    def run(request) do
+      [{:responder, responder}] = :ets.lookup(:web_fetch_capture, :responder)
+
+      entry = %{
+        url: URI.to_string(request.url),
+        host: Req.Request.get_header(request, "host"),
+        connect_options: Req.Request.get_option(request, :connect_options)
+      }
+
+      :ets.insert(:web_fetch_capture, {:request, System.unique_integer([:monotonic]), entry})
+      {request, responder.(request)}
+    end
+  end
+
   # A public address, the one that the checks of these tests accept.
   @public [{93, 184, 216, 34}]
 
@@ -200,14 +218,18 @@ defmodule Helyx.Tool.WebFetchTest do
       {[{198, 18, 0, 1}], []},
       {[{224, 0, 0, 1}], []},
       {[{255, 255, 255, 255}], []},
-      # 127.0.0.1 in the NAT64 and the 6to4 form, and multicast
+      # 127.0.0.1 in the NAT64 and the 6to4 form, local-use NAT64, Teredo, site-local, and multicast
       {[], [{0x64, 0xFF9B, 0, 0, 0, 0, 0x7F00, 0x0001}]},
+      {[], [{0x64, 0xFF9B, 1, 0, 0, 0, 0, 1}]},
       {[], [{0x2002, 0x7F00, 0x0001, 0, 0, 0, 0, 1}]},
+      {[], [{0x2001, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFF02, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0, 0, 0, 0, 0, 0, 0, 0}]},
       {[], [{0xFE80, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFE80, 0, 0, 0, 0, 0xFFFF, 0xFE00, 0x0001}]},
+      {[], [{0xFEC0, 0, 0, 0, 0, 0, 0, 1}]},
+      {[], [{0xFEFF, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFC00, 0, 0, 0, 0, 0, 0, 1}]},
       {[], [{0xFDFF, 0, 0, 0, 0, 0, 0, 1}]},
       # 127.0.0.1 and 10.0.0.1 in the IPv4-mapped form
@@ -242,7 +264,17 @@ defmodule Helyx.Tool.WebFetchTest do
   test "a url whose host is a refused address literal is refused, whatever the resolver says" do
     only_resolver(public_resolver())
 
-    for host <- ["127.0.0.1", "[::1]", "169.254.169.254", "10.0.0.1", "0.0.0.0", "[fe80::1]"] do
+    for host <- [
+          "127.0.0.1",
+          "[::1]",
+          "169.254.169.254",
+          "10.0.0.1",
+          "0.0.0.0",
+          "[fe80::1]",
+          "[fec0::1]",
+          "[64:ff9b:1::1]",
+          "[2001::1]"
+        ] do
       assert run(%{"url" => "http://" <> host <> "/"}) == {:error, "the address is not public"},
              host
     end
@@ -466,6 +498,131 @@ defmodule Helyx.Tool.WebFetchTest do
     assert connect == nil
     assert receive in 1..WebFetch.deadline_ms()
     assert request in 1..WebFetch.deadline_ms()
+  end
+
+  test "dns rebinding cannot redirect a validated request to a private ip" do
+    _table = :ets.new(:web_fetch_capture, [:named_table, :public, :bag])
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn _request ->
+         Req.Response.new(status: 200) |> Req.Response.put_header("content-type", "text/plain")
+       end}
+    )
+
+    lookups = counter()
+
+    rebinding_resolver = fn
+      "rebind.example", :inet ->
+        if bump(lookups) == 1, do: {:ok, @public}, else: {:ok, [{127, 0, 0, 1}]}
+
+      _host, _family ->
+        {:ok, []}
+    end
+
+    Application.put_env(:helyx_plugins, :web_fetch_req_options,
+      adapter: Capture,
+      resolver: rebinding_resolver
+    )
+
+    assert run(%{"url" => "https://rebind.example/page"}) ==
+             {:ok, "https://rebind.example/page (200, text/plain)\n"}
+
+    # The resolver was queried once for :inet, and the outgoing request pinned
+    # the validated IP directly with Host and TLS hostname set to rebind.example.
+    assert :counters.get(lookups, 1) == 1
+
+    assert [{:request, _, entry}] = :ets.lookup(:web_fetch_capture, :request)
+    assert entry.url == "https://93.184.216.34/page"
+    assert entry.host == ["rebind.example"]
+    assert entry.connect_options == [hostname: "rebind.example"]
+  end
+
+  test "non-default ports, ipv6 addresses, and redirect hops each pin their checked ip" do
+    _table = :ets.new(:web_fetch_capture, [:named_table, :public, :bag])
+    ipv6 = {0x2606, 0x2800, 0x0220, 1, 0x0248, 0x1893, 0x25C8, 0x1946}
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn request ->
+         case request.url.path do
+           "/start" ->
+             Req.Response.new(status: 302)
+             |> Req.Response.put_header("location", "https://ipv6.example:8443/final")
+
+           "/final" ->
+             Req.Response.new(status: 200)
+             |> Req.Response.put_header("content-type", "text/plain")
+         end
+       end}
+    )
+
+    resolver = fn
+      "start.example", :inet -> {:ok, @public}
+      "ipv6.example", :inet6 -> {:ok, [ipv6]}
+      _host, _family -> {:ok, []}
+    end
+
+    Application.put_env(:helyx_plugins, :web_fetch_req_options,
+      adapter: Capture,
+      resolver: resolver
+    )
+
+    assert run(%{"url" => "https://start.example:9443/start"}) ==
+             {:ok, "https://ipv6.example:8443/final (200, text/plain)\n"}
+
+    requests =
+      :web_fetch_capture
+      |> :ets.lookup(:request)
+      |> Enum.sort_by(&elem(&1, 1))
+      |> Enum.map(&elem(&1, 2))
+
+    assert requests == [
+             %{
+               url: "https://93.184.216.34:9443/start",
+               host: ["start.example:9443"],
+               connect_options: [hostname: "start.example"]
+             },
+             %{
+               url: "https://[2606:2800:220:1:248:1893:25c8:1946]:8443/final",
+               host: ["ipv6.example:8443"],
+               connect_options: [hostname: "ipv6.example"]
+             }
+           ]
+  end
+
+  test "a redirect hop re-resolves and refuses when dns rebinds to a private ip" do
+    _table = :ets.new(:web_fetch_capture, [:named_table, :public, :bag])
+
+    :ets.insert(
+      :web_fetch_capture,
+      {:responder,
+       fn _request ->
+         Req.Response.new(status: 302) |> Req.Response.put_header("location", "/next")
+       end}
+    )
+
+    lookups = counter()
+
+    rebinding_resolver = fn
+      "rebind.example", :inet ->
+        if bump(lookups) == 1, do: {:ok, @public}, else: {:ok, [{169, 254, 169, 254}]}
+
+      _host, _family ->
+        {:ok, []}
+    end
+
+    Application.put_env(:helyx_plugins, :web_fetch_req_options,
+      adapter: Capture,
+      resolver: rebinding_resolver
+    )
+
+    assert run(%{"url" => "https://rebind.example/first"}) ==
+             {:error, "the address is not public"}
+
+    assert length(:ets.lookup(:web_fetch_capture, :request)) == 1
   end
 
   test "a transport error is an error result with its reason" do

@@ -36,11 +36,14 @@ defmodule Helyx.Tool.WebFetch do
   A status of 400 or more is an error result with the status and the first
   #{@max_error_bytes} bytes of the text.
 
-  The addresses of the host are checked before the request: a loopback,
-  link-local, private, shared, unique-local, multicast, reserved, or
-  unspecified address is an error result, and so is a redirect to one. One call reads at most
-  #{@download_bytes} bytes of a body, follows at most #{@max_redirects}
-  redirects, and ends within #{@deadline_ms} ms with an error result.
+  The addresses of the host are checked before each request, and the request
+  connects directly to a checked address with the original `Host` header (and
+  TLS hostname for `https`) to prevent DNS rebinding: a loopback, link-local,
+  site-local, private, shared, unique-local, multicast, reserved, Teredo, or
+  unspecified address is an error result, and so is a redirect to one. One call
+  reads at most #{@download_bytes} bytes of a body, follows at most
+  #{@max_redirects} redirects, and ends within #{@deadline_ms} ms with an error
+  result.
 
   The application env key `:web_fetch_req_options` of `helyx_plugins` holds
   a keyword list for `Req`; its `:resolver` key is a function of the host
@@ -170,8 +173,8 @@ defmodule Helyx.Tool.WebFetch do
   end
 
   defp hop(url, max_bytes, options, redirects, deadline) do
-    with {:ok, url} <- public(url, resolver(options), deadline),
-         {:ok, response, body} <- request(url, req_options(options), deadline) do
+    with {:ok, [address | _]} <- public(url, resolver(options), deadline),
+         {:ok, response, body} <- request(url, address, req_options(options), deadline) do
       follow_or_answer(url, response, body, max_bytes, options, redirects, deadline)
     end
   end
@@ -207,23 +210,26 @@ defmodule Helyx.Tool.WebFetch do
 
   defp location(_response), do: :none
 
-  defp request(url, options, deadline) do
+  defp request(url, address, options, deadline) do
     with {:ok, left} <- left(deadline) do
       request =
         Req.new(
           [
             method: :get,
-            url: URI.to_string(url),
-            headers: [{"accept", @accept}, {"accept-encoding", "identity"}],
+            url: pinned_url(url, address),
+            headers: [
+              {"host", host_header(url)},
+              {"accept", @accept},
+              {"accept-encoding", "identity"}
+            ],
             into: &collect/2,
             redirect: false,
             retry: false,
             http_errors: :return,
             decode_body: false,
-            finch: [pool_timeout: left],
             receive_timeout: left,
             request_timeout: left
-          ] ++ options
+          ] ++ transport_options(url, left, options)
         )
 
       case Req.request(request) do
@@ -231,6 +237,39 @@ defmodule Helyx.Tool.WebFetch do
         {:error, exception} -> {:error, "the request failed: " <> Helyx.Reason.text(exception)}
       end
     end
+  end
+
+  defp pinned_url(url, address) do
+    %{url | host: address |> :inet.ntoa() |> List.to_string()}
+    |> URI.to_string()
+  end
+
+  defp host_header(%URI{scheme: scheme, host: host, port: port}) do
+    formatted = if String.contains?(host, ":"), do: "[#{host}]", else: host
+
+    if default_port?(scheme, port),
+      do: formatted,
+      else: "#{formatted}:#{port}"
+  end
+
+  defp default_port?("http", port), do: port in [nil, 80]
+  defp default_port?("https", port), do: port in [nil, 443]
+
+  defp transport_options(%URI{scheme: "https", host: host}, _left, options) do
+    {connect_opts, options} = Keyword.pop(options, :connect_options, [])
+
+    connect_opts =
+      if is_list(connect_opts),
+        do: Keyword.put_new(connect_opts, :hostname, host),
+        else: connect_opts
+
+    [connect_options: connect_opts] ++ options
+  end
+
+  defp transport_options(_url, left, options) do
+    if Keyword.has_key?(options, :connect_options),
+      do: options,
+      else: [finch: [pool_timeout: left]] ++ options
   end
 
   defp left(deadline) do
@@ -361,7 +400,7 @@ defmodule Helyx.Tool.WebFetch do
   defp public(url, resolver, deadline) do
     with {:ok, addresses} <- resolve(url.host, resolver, deadline) do
       if Enum.all?(addresses, &public?/1),
-        do: {:ok, url},
+        do: {:ok, addresses},
         else: {:error, "the address is not public"}
     end
   end
@@ -411,11 +450,15 @@ defmodule Helyx.Tool.WebFetch do
   defp public?({0, 0, 0, 0, 0, 0, 0, 1}), do: false
   defp public?({0, 0, 0, 0, 0, 0xFFFF, high, low}), do: public?(ipv4(high, low))
   defp public?({0, 0, 0, 0, 0, 0, high, low}), do: public?(ipv4(high, low))
-  # NAT64 and 6to4 embedded IPv4
+  # NAT64 (well-known and local-use), 6to4 embedded IPv4, and Teredo
   defp public?({0x64, 0xFF9B, 0, 0, 0, 0, high, low}), do: public?(ipv4(high, low))
+  defp public?({0x64, 0xFF9B, 1, _, _, _, _, _}), do: false
   defp public?({0x2002, high, low, _, _, _, _, _}), do: public?(ipv4(high, low))
+  defp public?({0x2001, 0, _, _, _, _, _, _}), do: false
   defp public?({first, _, _, _, _, _, _, _}) when first >= 0xFF00, do: false
   defp public?({first, _, _, _, _, _, _, _}) when first in 0xFE80..0xFEBF, do: false
+  # Deprecated site-local (fec0::/10)
+  defp public?({first, _, _, _, _, _, _, _}) when first in 0xFEC0..0xFEFF, do: false
   defp public?({first, _, _, _, _, _, _, _}) when first in 0xFC00..0xFDFF, do: false
   defp public?({_, _, _, _, _, _, _, _}), do: true
 
