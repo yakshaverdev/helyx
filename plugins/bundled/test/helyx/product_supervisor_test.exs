@@ -389,6 +389,95 @@ defmodule Helyx.ProductSupervisorTest do
       assert ctx.module.version() == 1
     end
 
+    test "blocks a trailing @before_compile callback that injects autoload via Module.put_attribute/3",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      inj_mod = :"Elixir.Helyx.ProductSupervisorTest.BeforeInj#{suffix}"
+      inj_path = Path.join(dir, "before_inj.ex")
+
+      File.write!(inj_path, """
+      defmodule #{inspect(inj_mod)} do
+        defmacro __before_compile__(env) do
+          Module.put_attribute(env.module, :compile, {:autoload, true})
+          :ok
+        end
+      end
+      """)
+
+      capture_io(:stderr, fn -> Code.compile_file(inj_path) end)
+
+      on_exit(fn ->
+        :code.purge(inj_mod)
+        :code.delete(inj_mod)
+      end)
+
+      batch_path = Path.join(dir, "before_compile_autoload.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(ctx.module)} do
+        def version, do: 2
+        @before_compile #{inspect(inj_mod)}
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+    end
+
+    test "serializes concurrent reloads across supervisors so the autoload guard is never cleared",
+         %{tmp_dir: dir} = ctx do
+      server1 = start(safe_mode: true)
+
+      server2 =
+        start_supervised!(
+          Supervisor.child_spec({ProductSupervisor, safe_mode: true}, id: :ps_concurrent_2)
+        )
+
+      suffix = System.unique_integer([:positive])
+      other_mod = :"Elixir.Helyx.ProductSupervisorTest.ConcurrentOther#{suffix}"
+      other_path = Path.join(dir, "concurrent_other.ex")
+      slow_autoload_path = Path.join(dir, "slow_autoload.ex")
+
+      on_exit(fn ->
+        :code.purge(other_mod)
+        :code.delete(other_mod)
+      end)
+
+      File.write!(slow_autoload_path, """
+      defmodule #{inspect(ctx.module)} do
+        Process.sleep(100)
+        @opts [autoload: true]
+        @compile @opts
+        def version, do: 2
+      end
+      """)
+
+      File.write!(other_path, """
+      defmodule #{inspect(other_mod)} do
+        def ok, do: :ok
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          t1 = Task.async(fn -> ProductSupervisor.reload_module(server1, slow_autoload_path) end)
+          t2 = Task.async(fn -> ProductSupervisor.reload_module(server2, other_path) end)
+
+          assert {:error, {:compile, [_ | _]}} = Task.await(t1, 10_000)
+          assert {:ok, [^other_mod]} = Task.await(t2, 10_000)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+    end
+
     test "reloaded modules see earlier in-memory reloads and Application.compile_env/3",
          %{tmp_dir: dir} do
       server = start(safe_mode: true)
@@ -453,6 +542,24 @@ defmodule Helyx.ProductSupervisorTest do
       assert Process.alive?(server)
       assert %{mode: :safe} = ProductSupervisor.status(server)
       refute :code.is_loaded(hang_mod)
+
+      # Compiler workers were killed cleanly so an immediate retry of the same module succeeds.
+      on_exit(fn ->
+        :code.purge(hang_mod)
+        :code.delete(hang_mod)
+      end)
+
+      File.write!(hang_path, """
+      defmodule #{inspect(hang_mod)} do
+        def ok, do: :fixed
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [^hang_mod]} = ProductSupervisor.reload_module(server, hang_path)
+      end)
+
+      assert hang_mod.ok() == :fixed
     end
 
     test "enters safe mode when a child spec raises during Supervisor.start_link" do

@@ -90,14 +90,24 @@ defmodule Helyx.Core.PluginState do
     case rebuild_snapshot(state.snapshot, all_plugins, active, missing, next_disabled) do
       {:ok, snapshot} ->
         :ets.insert(state.table, {:state, snapshot})
-        if disable != [], do: notify_sessions(state.core, {:disable_plugins, next_disabled})
-        if enable != [], do: notify_sessions(state.core, :refresh_plugins)
+        notify_transition(state.core, disable, enable, next_disabled)
         {:reply, :ok, %{state | snapshot: snapshot}}
 
       {:error, _reason} = error ->
         {:reply, error, state}
     end
   end
+
+  defp notify_transition(_core, [], [], _disabled), do: :ok
+
+  defp notify_transition(core, [], _enable, _disabled),
+    do: notify_sessions(core, :refresh_plugins)
+
+  defp notify_transition(core, _disable, [], disabled),
+    do: notify_sessions(core, {:disable_plugins, disabled})
+
+  defp notify_transition(core, _disable, _enable, disabled),
+    do: notify_sessions(core, {:swap_plugins, disabled})
 
   defp rebuild_snapshot(snapshot, all_plugins, active, missing, disabled) do
     with {:ok, table} <- Helyx.Core.Plugins.resolve(active),

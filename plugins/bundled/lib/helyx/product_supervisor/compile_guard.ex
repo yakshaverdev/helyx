@@ -1,34 +1,50 @@
 defmodule Helyx.ProductSupervisor.CompileGuard do
   @moduledoc false
-  # Compiler tracer + `@before_compile` guard active only for the file path
-  # currently being compiled by `Helyx.ProductSupervisor.reload_module/2`.
-  # Prevents `@compile {:autoload, true}` (including computed `@compile @opts`,
-  # `Module.put_attribute/3`, and `@before_compile`-injected options) from
-  # loading modules into the VM before `:code.soft_purge/1` and
-  # `:code.atomic_load/1` run.
+  # Compiler tracer active only for the file path currently being compiled by
+  # `Helyx.ProductSupervisor.reload_module/2`.
+  #
+  # 1. Reports every compiler worker PID tracing the target file back to the
+  #    calling supervisor so a compile timeout kills all worker processes.
+  # 2. Registers `{__MODULE__, :verify}` in `:after_verify` while each module
+  #    is open. `:elixir_module` seals the module (`make_readonly`) after all
+  #    `@before_compile` callbacks finish and then emits the `:after_verify`
+  #    remote-function trace event BEFORE `code:load_binary/3` runs, so
+  #    `check!/1` inspects the final sealed `@compile` options and blocks any
+  #    `:autoload` option before live code can be mutated.
 
   @app :helyx_plugins
   @key __MODULE__
 
-  @spec set_target(Path.t()) :: :ok
-  def set_target(path), do: Application.put_env(@app, @key, path)
+  @spec set_target(Path.t(), pid()) :: :ok
+  def set_target(path, owner), do: Application.put_env(@app, @key, {path, owner})
 
   @spec clear_target() :: :ok
   def clear_target, do: Application.delete_env(@app, @key)
 
-  @spec trace(term(), Macro.Env.t()) :: :ok
-  def trace(_event, env) do
-    if env.module != nil and env.file == target() and Module.open?(env.module) do
-      check!(env)
-      ensure_before_compile(env.module)
-    end
+  @spec verify(module()) :: :ok
+  def verify(_module), do: :ok
 
-    :ok
+  @spec trace(term(), Macro.Env.t()) :: :ok
+  def trace({:remote_function, _meta, __MODULE__, :verify, 1}, env) do
+    case target() do
+      {file, owner} when env.file == file ->
+        report_worker(owner)
+        check!(env)
+
+      _other ->
+        :ok
+    end
   end
 
-  defmacro __before_compile__(env) do
-    check!(env)
-    :ok
+  def trace(_event, env) do
+    case target() do
+      {file, owner} when env.file == file ->
+        report_worker(owner)
+        guard_open_module(env)
+
+      _other ->
+        :ok
+    end
   end
 
   @spec check!(Macro.Env.t()) :: :ok
@@ -45,11 +61,27 @@ defmodule Helyx.ProductSupervisor.CompileGuard do
     :ok
   end
 
-  defp ensure_before_compile(mod) do
-    case Module.get_attribute(mod, :before_compile) do
-      [{__MODULE__, :__before_compile__} | _] -> :ok
-      _other -> Module.put_attribute(mod, :before_compile, __MODULE__)
+  defp guard_open_module(%{module: mod} = env) when mod != nil do
+    if Module.open?(mod) do
+      check!(env)
+
+      unless {__MODULE__, :verify} in Module.get_attribute(mod, :after_verify) do
+        Module.put_attribute(mod, :after_verify, {__MODULE__, :verify})
+      end
     end
+
+    :ok
+  end
+
+  defp guard_open_module(_env), do: :ok
+
+  defp report_worker(owner) do
+    if Process.get({__MODULE__, :reported}) != owner do
+      Process.put({__MODULE__, :reported}, owner)
+      send(owner, {:compile_worker, self()})
+    end
+
+    :ok
   end
 
   defp target, do: Application.get_env(@app, @key)

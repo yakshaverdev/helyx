@@ -236,8 +236,15 @@ defmodule Helyx.ProductSupervisor do
     enable = Enum.uniq(Enum.map(replacements, &elem(&1, 0))) -- disable
 
     case Helyx.Core.swap_plugins(core, disable, enable) do
-      :ok -> :ok
-      {:error, _reason} -> Helyx.Core.disable_plugins(core, disable)
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "product supervisor: failed to restore original plugins #{inspect(enable)} (#{inspect(reason)}); disabling product plugins only"
+        )
+
+        Helyx.Core.disable_plugins(core, disable)
     end
   rescue
     ArgumentError -> :ok
@@ -304,7 +311,7 @@ defmodule Helyx.ProductSupervisor do
     File.mkdir_p!(dir)
 
     try do
-      :global.trans({__MODULE__, :compile}, fn ->
+      :global.trans({{__MODULE__, :compile}, self()}, fn ->
         compile_guarded(abs_path, dir, timeout_ms)
       end)
     after
@@ -314,7 +321,7 @@ defmodule Helyx.ProductSupervisor do
 
   defp compile_guarded(abs_path, dir, timeout_ms) do
     prev_tracers = Code.get_compiler_option(:tracers)
-    CompileGuard.set_target(abs_path)
+    CompileGuard.set_target(abs_path, self())
     Code.put_compiler_option(:tracers, [CompileGuard | prev_tracers])
 
     try do
@@ -322,6 +329,7 @@ defmodule Helyx.ProductSupervisor do
     after
       Code.put_compiler_option(:tracers, prev_tracers)
       CompileGuard.clear_target()
+      drain_worker_messages([])
     end
   end
 
@@ -340,21 +348,58 @@ defmodule Helyx.ProductSupervisor do
         exit({:compile_result, result})
       end)
 
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    await_compile(pid, ref, deadline, [])
+  end
+
+  defp await_compile(pid, ref, deadline, workers) do
+    rem_ms = max(deadline - System.monotonic_time(:millisecond), 0)
+
     receive do
+      {:compile_worker, worker} ->
+        await_compile(pid, ref, deadline, [worker | workers])
+
       {:DOWN, ^ref, :process, ^pid, {:compile_result, result}} ->
         result
 
       {:DOWN, ^ref, :process, ^pid, reason} ->
         {:error, {:compile_crashed, reason}}
     after
-      timeout_ms ->
-        Process.exit(pid, :kill)
-
-        receive do
-          {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
-        end
-
+      rem_ms ->
+        kill_compile_tree(pid, ref, workers)
         {:error, :compile_timeout}
+    end
+  end
+
+  defp kill_compile_tree(coord, coord_ref, workers) do
+    monitored =
+      case Process.info(coord, :monitors) do
+        {:monitors, list} -> for {:process, p} <- list, is_pid(p), do: p
+        _ -> []
+      end
+
+    all = Enum.uniq([coord | monitored ++ drain_worker_messages(workers)])
+    refs = Enum.map(all, &{&1, Process.monitor(&1)})
+    Enum.each(all, &Process.exit(&1, :kill))
+
+    Enum.each(refs, fn {p, r} ->
+      receive do
+        {:DOWN, ^r, :process, ^p, _reason} -> :ok
+      end
+    end)
+
+    receive do
+      {:DOWN, ^coord_ref, :process, ^coord, _reason} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp drain_worker_messages(acc) do
+    receive do
+      {:compile_worker, worker} -> drain_worker_messages([worker | acc])
+    after
+      0 -> acc
     end
   end
 

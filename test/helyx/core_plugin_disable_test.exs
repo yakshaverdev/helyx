@@ -433,12 +433,23 @@ defmodule Helyx.CorePluginDisableTest do
     refute_receive {:memory_synced, _count}, 100
   end
 
-  test "swap_plugins/3 atomically swaps hooks and leaves Core untouched on validation failure" do
-    core = start_core([ScriptProvider, SettleHook])
+  test "swap_plugins/3 atomically swaps hooks in Core and live sessions and leaves Core untouched on validation failure" do
+    core = start_core([ScriptProvider, SecondTool, SettleHook])
     assert Helyx.Core.plugins(core, Helyx.Hook) == [SettleHook]
+
+    call = %ToolCall{id: "swap_c1", name: "second_tool", arguments: %{}}
+    {:ok, session} = Session.start(core, model: scripted_model([[call], ["done"]]))
+    {:ok, _snap, _ref} = Session.subscribe(session)
 
     assert :ok = Helyx.Core.swap_plugins(core, [SettleHook], [DenyToolHook])
     assert Helyx.Core.plugins(core, Helyx.Hook) == [DenyToolHook]
+
+    # Live session immediately enforces the replacement hook without an empty-hook window.
+    assert :ok = Session.prompt(session, "call tool after swap")
+    assert_receive {:helyx_event, %{type: :tool_execution_end, data: %{message: msg}}}, 5_000
+    assert msg.is_error
+    assert Message.text(msg) =~ "denied by hook"
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
 
     assert {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}} =
              Helyx.Core.swap_plugins(core, [DenyToolHook], [RaisingProvider])
