@@ -12,11 +12,16 @@ defmodule CodingAgent.Serve do
   writes `server.json` with mode 0600 when it is ready. The design is in
   `docs/features/serve.md`.
 
-  The Hub and push server run under the registered names `CodingAgent.Hub`
-  and `CodingAgent.Push`, wired once in `CodingAgent.Application`:
-  `Helyx.Coordinator` resolves `CodingAgent.Hub`, and `Helyx.Hook.Notify`
-  sends ask and turn-end alerts to `CodingAgent.Push` while it runs unless
+  The Hub, push server, and mobile bundles run under the registered names
+  `CodingAgent.Hub`, `CodingAgent.Push`, and `CodingAgent.MobileBundle`.
+  `CodingAgent.Application` wires `CodingAgent.Hub` for `Helyx.Coordinator`
+  and `CodingAgent.Push` for `Helyx.Hook.Notify` while it runs unless
   `:notify_hook` already names a `:push` or is disabled.
+
+  Auxiliary services (`CodingAgent.Node.Registry` when enabled, `Helyx.Push`,
+  and `Helyx.MobileBundle`) run under a `:one_for_one` supervisor so a crash
+  in one restarts only that child without disturbing `Core`, `Hub`,
+  `WebSocket`, or live sessions.
 
   `CodingAgent.Node.Registry` and the device-node tools are opt-in and off by
   default; set `config :coding_agent, device_nodes: true` to enable them.
@@ -24,11 +29,14 @@ defmodule CodingAgent.Serve do
 
   import Bitwise
 
+  require Logger
+
   alias CodingAgent.Lock
   alias Helyx.Transport.WebSocket
 
   @hub_name CodingAgent.Hub
   @push_name CodingAgent.Push
+  @mobile_bundle_name CodingAgent.MobileBundle
   @wait_ms 5_000
   @poll_ms 100
   @connect_ms 5_000
@@ -43,6 +51,10 @@ defmodule CodingAgent.Serve do
   @doc "The registered name of the push server started by `CodingAgent.Serve`."
   @spec push_name() :: atom()
   def push_name, do: @push_name
+
+  @doc "The registered name of the mobile bundle server started by `CodingAgent.Serve`."
+  @spec mobile_bundle_name() :: atom()
+  def mobile_bundle_name, do: @mobile_bundle_name
 
   @doc """
   The time with no work after which a session of `helyx serve` stops, in
@@ -67,8 +79,7 @@ defmodule CodingAgent.Serve do
   Runs the server until the stop of the VM, then returns `:ok`. Returns
   `{:error, text}` when a server runs in this VM already, when another
   server holds the data folder, when the start fails, or when Core, the
-  Hub, the push server, the mobile bundles, the transport, or the lock ends
-  while the server runs. The options are
+  Hub, the transport, or the lock ends while the server runs. The options are
   `:sessions_dir` (the data folder, an absolute path), `:model` (the
   default model ref), `:ip`, `:port`, and `:public` (`{ip, port, address}`
   for a second listener of the wire with TLS, the design in
@@ -283,57 +294,46 @@ defmodule CodingAgent.Serve do
            default_owner: "owner",
            server_token: token
          ) do
-      {:ok, hub} -> start_nodes(lock, hub, core, dir, opts, token, tls)
+      {:ok, hub} -> authorize(lock, [hub, core], dir, opts, token, tls)
       {:error, reason} -> stop([core], lock, dir, hub_error(reason))
-    end
-  end
-
-  defp start_nodes(lock, hub, core, dir, opts, token, tls) do
-    if CodingAgent.device_nodes?() do
-      case CodingAgent.Node.Registry.start_link() do
-        {:ok, nodes} ->
-          authorize(lock, [hub, nodes, core], dir, opts, token, tls)
-
-        {:error, reason} ->
-          stop(
-            [hub, core],
-            lock,
-            dir,
-            {:error, "could not start the node registry: " <> part_text(reason)}
-          )
-      end
-    else
-      authorize(lock, [hub, core], dir, opts, token, tls)
     end
   end
 
   defp authorize(lock, parts, dir, opts, token, tls) do
     case authority(@hub_name) do
-      {:ok, authority} -> start_push(lock, parts, dir, opts, token, authority, tls)
+      {:ok, authority} -> start_aux(lock, parts, dir, opts, token, authority, tls)
       {:error, reason} -> stop(parts, lock, dir, hub_error(reason))
     end
   end
 
-  defp start_push(lock, parts, dir, opts, token, authority, tls) do
-    case Helyx.Push.start_link(name: @push_name, dir: Path.join(dir, "push")) do
-      {:ok, push} ->
-        start_bundles(lock, [push | parts], dir, opts, token, authority, tls)
+  defp start_aux(lock, parts, dir, opts, token, authority, tls) do
+    children =
+      if(CodingAgent.device_nodes?(), do: [{CodingAgent.Node.Registry, []}], else: []) ++
+        [
+          {Helyx.Push, name: @push_name, dir: Path.join(dir, "push")},
+          {Helyx.MobileBundle, name: @mobile_bundle_name, dir: Path.join(dir, "mobile_bundles")}
+        ]
+
+    case Supervisor.start_link(children, strategy: :one_for_one) do
+      {:ok, aux} ->
+        listen(lock, [aux | parts], aux, dir, opts, token, authority, tls)
 
       {:error, reason} ->
-        stop(parts, lock, dir, {:error, "could not start the push server: " <> part_text(reason)})
+        stop(parts, lock, dir, aux_error(reason))
     end
   end
 
-  defp start_bundles(lock, parts, dir, opts, token, authority, tls) do
-    case Helyx.MobileBundle.start_link(dir: Path.join(dir, "mobile_bundles")) do
-      {:ok, bundles} ->
-        listen(lock, [bundles | parts], dir, opts, token, authority, tls)
+  defp aux_error({:shutdown, {:failed_to_start_child, CodingAgent.Node.Registry, reason}}),
+    do: {:error, "could not start the node registry: " <> part_text(reason)}
 
-      {:error, reason} ->
-        error = {:error, "could not start the mobile bundles: " <> part_text(reason)}
-        stop(parts, lock, dir, error)
-    end
-  end
+  defp aux_error({:shutdown, {:failed_to_start_child, Helyx.Push, reason}}),
+    do: {:error, "could not start the push server: " <> part_text(reason)}
+
+  defp aux_error({:shutdown, {:failed_to_start_child, @mobile_bundle_name, reason}}),
+    do: {:error, "could not start the mobile bundles: " <> part_text(reason)}
+
+  defp aux_error(reason),
+    do: {:error, "could not start auxiliary services: " <> part_text(reason)}
 
   defp part_text(reason) when is_atom(reason) do
     case :file.format_error(reason) do
@@ -371,7 +371,7 @@ defmodule CodingAgent.Serve do
          do: {:error, CodingAgent.error_text(reason)}
   end
 
-  defp listen(lock, [bundles | _] = parts, dir, opts, token, authority, tls) do
+  defp listen(lock, parts, aux, dir, opts, token, authority, tls) do
     ip = Keyword.fetch!(opts, :ip)
     port = Keyword.fetch!(opts, :port)
     public = public_option(opts[:public])
@@ -385,7 +385,7 @@ defmodule CodingAgent.Serve do
       tls: tls,
       pairing: @hub_name,
       push: @push_name,
-      mobile_bundle: bundles,
+      mobile_bundle: @mobile_bundle_name,
       extensions: [CodingAgent.WireOps]
     ]
 
@@ -395,7 +395,7 @@ defmodule CodingAgent.Serve do
 
         with :ok <- write_file(lock, dir, ip, port, token),
              :ok <- print("helyx: serving on " <> url(ip, port)) do
-          wait(lock, [transport | parts], dir)
+          wait(lock, [transport | parts], aux, dir)
         else
           error -> stop([transport | parts], lock, dir, error)
         end
@@ -449,26 +449,34 @@ defmodule CodingAgent.Serve do
       {:error, "could not print the address: the output is closed"}
   end
 
-  defp wait(lock, parts, dir) do
+  defp wait(lock, parts, aux, dir) do
     {:parent, supervisor} = Process.info(self(), :parent)
-    watched = Map.new(parts, &{&1, true})
-
-    result =
-      receive do
-        {:EXIT, ^lock, _reason} ->
-          {:error, "the lock of the data folder is lost; the server stopped"}
-
-        {:EXIT, pid, reason} when is_map_key(watched, pid) ->
-          {:error, "the server stopped: " <> Helyx.Reason.text(reason)}
-
-        {:EXIT, ^supervisor, _reason} ->
-          :ok
-      end
-
+    watched = Map.new(parts -- [aux], &{&1, true})
+    result = wait_loop(lock, supervisor, watched, aux)
     stop(parts, lock, dir, result)
   end
 
-  # Stop transport -> bundles -> push -> Hub -> Core in reverse startup order, then
+  defp wait_loop(lock, supervisor, watched, aux) do
+    receive do
+      {:EXIT, ^lock, _reason} ->
+        {:error, "the lock of the data folder is lost; the server stopped"}
+
+      {:EXIT, ^aux, reason} ->
+        Logger.warning(
+          "helyx: auxiliary services stopped (#{Helyx.Reason.text(reason)}); continuing without them"
+        )
+
+        wait_loop(lock, supervisor, watched, aux)
+
+      {:EXIT, pid, reason} when is_map_key(watched, pid) ->
+        {:error, "the server stopped: " <> Helyx.Reason.text(reason)}
+
+      {:EXIT, ^supervisor, _reason} ->
+        :ok
+    end
+  end
+
+  # Stop transport -> auxiliary services -> Hub -> Core in reverse startup order, then
   # remove server.json via the lock holder (a no-op if the lock died, avoiding deleting a
   # successor's file), and release the lock.
   defp stop(parts, lock, dir, result) do

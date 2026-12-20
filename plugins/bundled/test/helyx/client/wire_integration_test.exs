@@ -70,7 +70,11 @@ defmodule Helyx.Client.WireIntegrationTest do
     {socket, ws} = connect(c.port)
     {:ok, conn, ref} = Connection.open(socket, ws)
 
-    [bandit] = for {_id, pid, :supervisor, _} <- Supervisor.which_children(c.transport), do: pid
+    {:transport, inner, :supervisor, _} =
+      List.keyfind(Supervisor.which_children(c.transport), :transport, 0)
+
+    {:listener, bandit, :supervisor, _} =
+      List.keyfind(Supervisor.which_children(inner), :listener, 0)
 
     Events.wait_until(fn ->
       case ThousandIsland.connection_pids(bandit) do

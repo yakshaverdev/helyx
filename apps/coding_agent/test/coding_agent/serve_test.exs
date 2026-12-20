@@ -82,14 +82,15 @@ defmodule CodingAgent.ServeTest do
   end
 
   # The serve process, and the Core, the Hub, and the transport that it
-  # links; its other links are its supervisor, the port of the lock, the
-  # push server, and the mobile bundles (`services/0`).
+  # links; its other links are its supervisor, the port of the lock, and the
+  # auxiliary services supervisor (which supervises Push, MobileBundle, and
+  # optionally Node.Registry).
   defp parts do
     %{server: server, core: core, hub: hub, transport: transport} = linked()
     {server, core, hub, transport}
   end
 
-  # The push server and the mobile bundles that the serve process links.
+  # The push server and the mobile bundles under the auxiliary supervisor.
   defp services do
     %{push: push, bundles: bundles} = linked()
     {push, bundles}
@@ -104,12 +105,29 @@ defmodule CodingAgent.ServeTest do
 
     %{
       {Helyx.Hub.Server, :init, 1} => [hub],
-      {Helyx.Push, :init, 1} => [push],
-      {Helyx.MobileBundle, :init, 1} => [bundles],
-      {:supervisor, Supervisor.Default, 1} => [transport]
+      {:supervisor, Supervisor.Default, 1} => sups
     } = Enum.group_by(others, &initial_call/1)
 
-    %{server: server, core: core, hub: hub, push: push, bundles: bundles, transport: transport}
+    {[transport], [aux]} =
+      Enum.split_with(sups, fn sup ->
+        List.keymember?(Supervisor.which_children(sup), :transport, 0)
+      end)
+
+    aux_children = Supervisor.which_children(aux)
+    {Helyx.Push, push, :worker, _} = List.keyfind(aux_children, Helyx.Push, 0)
+
+    {_, bundles, :worker, _} =
+      List.keyfind(aux_children, Serve.mobile_bundle_name(), 0)
+
+    %{
+      server: server,
+      core: core,
+      hub: hub,
+      aux: aux,
+      push: push,
+      bundles: bundles,
+      transport: transport
+    }
   end
 
   defp initial_call(pid) do
@@ -235,7 +253,7 @@ defmodule CodingAgent.ServeTest do
     data_folder(sessions)
     File.write!(file, "stale")
 
-    {{core, hub, push, bundles, transport}, traces} =
+    {{core, hub, aux, transport}, traces} =
       calls(
         [
           {Lock, :remove_file, 2},
@@ -251,10 +269,9 @@ defmodule CodingAgent.ServeTest do
         fn ->
           task = serve(["--model", "fake/echo"])
           ready(file)
-          {_server, core, hub, transport} = parts()
-          {push, bundles} = services()
+          %{core: core, hub: hub, aux: aux, transport: transport} = linked()
           assert {0, _out, ""} = stop(task)
-          {core, hub, push, bundles, transport}
+          {core, hub, aux, transport}
         end
       )
 
@@ -279,8 +296,7 @@ defmodule CodingAgent.ServeTest do
           {Helyx.MobileBundle, :start_link, [_opts]} -> :bundles
           {WebSocket, :start_link, [_opts]} -> :transport
           {Supervisor, :stop, [^transport]} -> :stop_transport
-          {Supervisor, :stop, [^bundles]} -> :stop_bundles
-          {Supervisor, :stop, [^push]} -> :stop_push
+          {Supervisor, :stop, [^aux]} -> :stop_aux
           {Supervisor, :stop, [^hub]} -> :stop_hub
           {Supervisor, :stop, [^core]} -> :stop_core
           _other -> nil
@@ -296,8 +312,7 @@ defmodule CodingAgent.ServeTest do
              :transport,
              :write,
              :stop_transport,
-             :stop_bundles,
-             :stop_push,
+             :stop_aux,
              :stop_hub,
              :stop_core,
              :remove,
@@ -399,11 +414,12 @@ defmodule CodingAgent.ServeTest do
 
     task = serve(["--model", "fake/echo"])
     %{"port" => port, "token" => token} = ready(file)
-    {push, bundles} = services()
+    %{aux: aux, push: push, bundles: bundles} = linked()
     assert Process.whereis(Serve.push_name()) == push
+    assert Process.whereis(Serve.mobile_bundle_name()) == bundles
     # The Task.Supervisor of the push sends, which the push server links.
     {:links, links} = Process.info(push, :links)
-    [tasks] = links -- [Process.whereis(Serve)]
+    [tasks] = links -- [aux]
 
     # Caller `:notify_hook` stays untouched; delivery resolves `CodingAgent.Push` by name.
     assert Application.get_env(:helyx_plugins, :notify_hook) == [url: "https://example.test/hook"]
@@ -595,11 +611,12 @@ defmodule CodingAgent.ServeTest do
     free()
   end
 
-  test "a name collision on Hub or Push fails startup cleanly without disturbing the holder",
+  test "a name collision on Hub, Push, or MobileBundle fails startup cleanly without disturbing the holder",
        %{sessions: sessions, server_file: file} do
     for {name, prefix} <- [
           {Serve.hub_name(), "helyx: could not start the Hub: "},
-          {Serve.push_name(), "helyx: could not start the push server: "}
+          {Serve.push_name(), "helyx: could not start the push server: "},
+          {Serve.mobile_bundle_name(), "helyx: could not start the mobile bundles: "}
         ] do
       holder =
         spawn(fn ->
@@ -975,6 +992,125 @@ defmodule CodingAgent.ServeTest do
 
     assert [_, _, _] = tokens
     assert tokens == Enum.uniq(tokens)
+  end
+
+  @tag capture_log: true
+  test "crashing an auxiliary service restarts only that service without stopping Serve, Core, Hub, or WebSocket",
+       %{tmp_dir: dir, server_file: file} do
+    Application.put_env(:coding_agent, :device_nodes, true)
+    on_exit(fn -> Application.delete_env(:coding_agent, :device_nodes) end)
+
+    task = serve(["--model", "fake/echo"])
+    %{"port" => port, "token" => token} = ready(file)
+
+    %{
+      server: server,
+      core: core,
+      hub: hub,
+      aux: aux,
+      push: push,
+      bundles: bundles,
+      transport: transport
+    } =
+      linked()
+
+    nodes = Process.whereis(CodingAgent.Node.Registry)
+    assert is_pid(nodes)
+
+    socket = WireClient.open(port, token)
+
+    assert %{"ok" => true, "result" => %{"session" => session_id}} =
+             WireClient.request(socket, "1", "start", %{"cwd" => dir})
+
+    # Seed state in MobileBundle before killing it so we also verify WebSocket/HTTP talk to the restarted named process.
+    {:ok, _entry} =
+      Helyx.MobileBundle.publish(Serve.mobile_bundle_name(), %{
+        version: "1.0.0",
+        runtime_version: "0.1.0",
+        notes: "initial",
+        platform: "all",
+        bundle_binary: "console.log(1)"
+      })
+
+    # 1. Kill MobileBundle: only MobileBundle restarts; Serve/Core/Hub/WebSocket/siblings stay alive.
+    Process.exit(bundles, :kill)
+
+    wait_until(fn ->
+      pid = Process.whereis(Serve.mobile_bundle_name())
+      is_pid(pid) and pid != bundles and Process.alive?(pid)
+    end)
+
+    restarted_bundles = Process.whereis(Serve.mobile_bundle_name())
+    assert Process.whereis(Serve) == server
+    assert Process.whereis(Helyx.Core) == core
+    assert Process.whereis(Serve.hub_name()) == hub
+    assert Process.alive?(aux)
+    assert Process.alive?(transport)
+    assert Process.whereis(Serve.push_name()) == push
+    assert Process.whereis(CodingAgent.Node.Registry) == nodes
+
+    assert %{"ok" => true, "result" => %{"version" => "1.0.0"}} =
+             WireClient.request(socket, "2", "mobile.manifest", %{"platform" => "ios"})
+
+    response =
+      Req.get!("http://127.0.0.1:#{port}/mobile/manifest.json",
+        retry: false,
+        decode_body: false,
+        receive_timeout: 5_000
+      )
+
+    assert response.status == 200
+    assert %{"version" => "1.0.0"} = JSON.decode!(response.body)
+
+    # 2. Kill Push: only Push restarts; WebSocket + MobileBundle + Node.Registry stay untouched.
+    Process.exit(push, :kill)
+
+    wait_until(fn ->
+      pid = Process.whereis(Serve.push_name())
+      is_pid(pid) and pid != push and Process.alive?(pid)
+    end)
+
+    restarted_push = Process.whereis(Serve.push_name())
+    assert Process.whereis(Serve.mobile_bundle_name()) == restarted_bundles
+    assert Process.whereis(CodingAgent.Node.Registry) == nodes
+    assert Process.whereis(Serve) == server
+
+    assert %{"ok" => true} =
+             WireClient.request(socket, "3", "push.register", %{
+               "device_id" => "phone",
+               "token" => "ExponentPushToken[abcdefgh]",
+               "platform" => "ios"
+             })
+
+    assert [%{device_id: "phone"}] = Helyx.Push.list(Serve.push_name())
+
+    # 3. Kill Node.Registry: only Node.Registry restarts; live session + WS still work.
+    Process.exit(nodes, :kill)
+
+    wait_until(fn ->
+      pid = Process.whereis(CodingAgent.Node.Registry)
+      is_pid(pid) and pid != nodes and Process.alive?(pid)
+    end)
+
+    assert Process.whereis(Serve.push_name()) == restarted_push
+    assert Process.whereis(Serve.mobile_bundle_name()) == restarted_bundles
+    assert Process.whereis(Serve) == server
+    assert Process.whereis(Helyx.Core) == core
+    assert Process.alive?(transport)
+
+    assert :ok =
+             CodingAgent.Node.Registry.register(
+               "node-1",
+               %{name: "Phone", kind: :device, tools: []}
+             )
+
+    assert [%{id: "node-1"}] = CodingAgent.Node.Registry.list()
+
+    assert %{"ok" => true, "result" => %{"sessions" => [%{"id" => ^session_id}]}} =
+             WireClient.request(socket, "4", "sessions.live", %{})
+
+    assert {0, _out, ""} = stop(task)
+    free()
   end
 
   # The crash of the serve process ends Core, Hub, Push, and the transport, which log
