@@ -18,8 +18,10 @@ defmodule Helyx.Hook.Notify do
   `:events`, the events to post, of `#{inspect(@events)}` (default all); and
   `:req_options`, more `Req` options (a test seam); and `:push`, the pid or
   name of a `Helyx.Push` server. A config needs `:url`, `:push`, or both.
-  With no config nothing goes; a config of another shape logs a warning and
-  nothing goes. A product may also set `:notify_hook_push` to a registered
+  A product may also set `:notify_hook_push` to a default push server name or
+  via-tuple used while that process is running whenever `:notify_hook` is
+  unset or omits `:push`. With no config nothing goes; a config of another
+  shape logs a warning and nothing goes. A product may also set `:notify_hook_push` to a registered
   push server name: while that process is running, it serves as the default
   `:push` when `:notify_hook` is unset or is a non-empty keyword list without
   a `:push` key, leaving caller overrides (including `nil`, `[]`, `false`, or
@@ -67,29 +69,34 @@ defmodule Helyx.Hook.Notify do
   end
 
   defp env do
-    default_push = default_push()
-
     case Application.fetch_env(:helyx_plugins, :notify_hook) do
-      :error ->
-        if default_push, do: [push: default_push], else: nil
+      :error -> if default_push = default_push(), do: [push: default_push], else: nil
+      {:ok, [_ | _] = opts} -> put_default_push(opts)
+      {:ok, other} -> other
+    end
+  end
 
-      {:ok, [_ | _] = opts} ->
-        if default_push && Keyword.keyword?(opts) && not Keyword.has_key?(opts, :push),
-          do: Keyword.put(opts, :push, default_push),
-          else: opts
-
-      {:ok, other} ->
-        other
+  defp put_default_push(opts) do
+    if Keyword.keyword?(opts) and not Keyword.has_key?(opts, :push) do
+      if default_push = default_push(), do: Keyword.put(opts, :push, default_push), else: opts
+    else
+      opts
     end
   end
 
   defp default_push do
     case Application.get_env(:helyx_plugins, :notify_hook_push) do
       name when is_atom(name) and name != nil -> if Process.whereis(name), do: name
-      {:via, _, _} = via -> if GenServer.whereis(via), do: via
+      {:via, _, _} = via -> if via_running?(via), do: via
       pid when is_pid(pid) -> if Process.alive?(pid), do: pid
       _ -> nil
     end
+  end
+
+  defp via_running?(via) do
+    GenServer.whereis(via) != nil
+  rescue
+    ArgumentError -> false
   end
 
   defp question(%{"questions" => [%{"question" => text} | _]}) when is_binary(text),

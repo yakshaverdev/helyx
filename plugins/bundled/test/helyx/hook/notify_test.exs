@@ -299,4 +299,41 @@ defmodule Helyx.Hook.NotifyDefaultPushTest do
       refute_receive {:pushed, ^push_name, _}, 50
     end
   end
+
+  test "an unavailable :via default push registry is ignored and does not block overrides or webhooks" do
+    Application.put_env(
+      :helyx_plugins,
+      :notify_hook_push,
+      {:via, Registry, {:helyx_missing_push_registry, :push}}
+    )
+
+    # Absent config or explicit disable must not raise when the registry is down.
+    for setting <- [:delete, false, [push: nil]] do
+      case setting do
+        :delete -> Application.delete_env(:helyx_plugins, :notify_hook)
+        value -> Application.put_env(:helyx_plugins, :notify_hook, value)
+      end
+
+      capture_log(fn ->
+        assert Notify.before_settle(@input) == :settle
+      end)
+    end
+
+    # A webhook-only config still delivers when the default push registry is down.
+    test = self()
+    webhook_stub = {__MODULE__, :unavailable_via_webhook}
+
+    Req.Test.stub(webhook_stub, fn conn ->
+      send(test, :webhook_delivered)
+      Req.Test.text(conn, "ok")
+    end)
+
+    Application.put_env(:helyx_plugins, :notify_hook,
+      url: "https://example.test/hook",
+      req_options: [plug: {Req.Test, webhook_stub}]
+    )
+
+    assert Notify.before_settle(@input) == :settle
+    assert_receive :webhook_delivered
+  end
 end
