@@ -12,6 +12,7 @@ defmodule Helyx.Hub.ConnectionsTest do
   @server_token "the server token"
 
   setup %{tmp_dir: dir} = context do
+    File.chmod!(dir, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
 

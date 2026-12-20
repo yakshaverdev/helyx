@@ -24,6 +24,7 @@ defmodule Helyx.Hub.FeedTest do
        ) do
     core = :"core_#{System.unique_integer([:positive])}"
     data = Path.join(dir, "data")
+    File.chmod!(dir, 0o700)
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
 

@@ -13,6 +13,7 @@ defmodule Helyx.Hub.AccessTest do
   @missing "AAAAAAAAAAAA"
 
   defp serve(%{tmp_dir: dir}, hub_opts \\ []) do
+    File.chmod!(dir, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
 

@@ -300,6 +300,7 @@ defmodule CodingAgent.AttachTest do
   # which names no provider, before it.
   test "helyx starts a server with the launcher of the release; mix helyx, with none, in its own VM",
        %{tmp_dir: dir, sessions: sessions, server_file: file} do
+    data_folder(sessions)
     System.put_env("HELYX_LAUNCHER", launcher(dir, "none/m"))
     on_exit(fn -> System.delete_env("HELYX_LAUNCHER") end)
 

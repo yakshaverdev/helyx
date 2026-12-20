@@ -12,6 +12,7 @@ defmodule Helyx.Test.HubWake do
 
   def serve(%{tmp_dir: dir} = context, hub_opts \\ []) do
     data = Path.join(dir, "data")
+    File.chmod!(dir, 0o700)
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"

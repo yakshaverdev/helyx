@@ -21,6 +21,7 @@ defmodule Helyx.Hub.RecordsFeedTest do
   defp serve(%{tmp_dir: dir} = context, opts \\ [], before \\ fn _context -> :ok end) do
     core = :"core_#{System.unique_integer([:positive])}"
     data = Path.join(dir, "data")
+    File.chmod!(dir, 0o700)
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
 
@@ -733,6 +734,7 @@ defmodule Helyx.Hub.RecordsFeedTest do
   defp serve_named(%{tmp_dir: dir} = context) do
     core = :"core_#{System.unique_integer([:positive])}"
     data = Path.join(dir, "data")
+    File.chmod!(dir, 0o700)
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
 

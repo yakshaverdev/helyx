@@ -1236,6 +1236,7 @@ defmodule CodingAgent.ServeTest do
   test "a broken TLS key refuses the start with one line that names the file", %{
     sessions: sessions
   } do
+    data_folder(sessions)
     {:ok, tls} = Helyx.Transport.WebSocket.TLS.ensure(sessions)
     key = File.read!(tls.keyfile)
     :ok = File.write(tls.keyfile, binary_part(key, 0, 40))
