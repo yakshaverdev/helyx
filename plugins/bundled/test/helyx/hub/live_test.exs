@@ -16,6 +16,7 @@ defmodule Helyx.Hub.LiveTest do
   defp serve(%{tmp_dir: dir}, cap, before \\ fn _core -> :ok end) do
     core = :"core_#{System.unique_integer([:positive])}"
     data = Path.join(dir, "data")
+    File.chmod!(dir, 0o700)
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)

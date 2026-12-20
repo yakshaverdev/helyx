@@ -13,6 +13,7 @@ defmodule Mix.Tasks.HelyxTest do
 
     # The task has no terminal here. Every case fails before the TUI starts.
     setup %{tmp_dir: dir} do
+      File.chmod!(dir, 0o700)
       Application.put_env(:coding_agent, :sessions_dir, dir)
       on_exit(fn -> Application.delete_env(:coding_agent, :sessions_dir) end)
 

@@ -7,7 +7,8 @@ defmodule Helyx.HubTest do
   @moduletag :tmp_dir
 
   # A Core with no data folder: each test gives the store its own :path.
-  setup do
+  setup %{tmp_dir: dir} do
+    File.chmod!(dir, 0o700)
     core = :"hub_core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake]}, id: :core)
     Process.put(:core, core)
@@ -76,6 +77,7 @@ defmodule Helyx.HubTest do
       for {cap, folder} <- [{1, "a"}, {64, "b"}] do
         path = Path.join([dir, folder, "hub.db"])
         File.mkdir!(Path.dirname(path))
+        File.chmod!(Path.dirname(path), 0o700)
 
         assert {:ok, hub} =
                  Hub.start_link(

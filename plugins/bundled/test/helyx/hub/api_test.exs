@@ -90,6 +90,8 @@ defmodule Helyx.Hub.ApiTest do
   end
 
   test "a Hub that is gone answers timeout", context do
+    File.chmod!(context.dir, 0o700)
+
     {:ok, hub} =
       Hub.start_link(
         core: context.core,

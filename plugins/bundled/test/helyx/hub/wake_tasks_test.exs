@@ -43,7 +43,11 @@ defmodule Helyx.Hub.WakeTasksTest do
     context = serve(context)
     sessions = for _ <- 1..5, do: started(context)
     ids = for session <- sessions, do: due(context, context.owner, session)
-    _second = due(context, context.owner, hd(sessions))
+    second = due(context, context.owner, hd(sessions))
+
+    # Put both schedules for the same session first in the poll order.
+    set(context.hub, hd(ids), next_try_at: 1)
+    set(context.hub, second, next_try_at: 2)
 
     tasks = poll_suspended(context.hub)
     assert length(tasks) == 4
@@ -51,11 +55,13 @@ defmodule Helyx.Hub.WakeTasksTest do
     # A suspend holds for the process that made it: the Hub.
     in_hub(context.hub, fn _ -> Enum.each(tasks, &:erlang.resume_process(&1.pid)) end)
 
-    # The others wait in the store and go at a later poll.
-    Events.wait_until(fn ->
-      poll(context.hub)
-      Enum.all?(ids, &(row(context.hub, &1).last_outcome == "delivered"))
-    end)
+    # A busy session defers the second delivery for 30 seconds. Wait for
+    # the first turn to finish before polling the remaining schedules.
+    session = %Helyx.Session{core: context.core, id: hd(sessions)}
+    Events.wait_until(fn -> idle?(context.hub) and Events.snapshot(session).turn == nil end)
+    poll(context.hub)
+
+    for id <- [second | ids], do: wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
   end
 
   test "a delete kills the Task of its schedule", context do

@@ -524,7 +524,8 @@ defmodule Helyx.ProductSupervisorTest do
 
     test "aborts a hanging compile after compile_timeout_ms without wedging the supervisor",
          %{tmp_dir: dir} do
-      server = start(safe_mode: true, compile_timeout_ms: 150)
+      # The same deadline must allow the successful retry under load.
+      server = start(safe_mode: true, compile_timeout_ms: 2_000)
       hang_mod = :"Elixir.Helyx.ProductSupervisorTest.Hang#{System.unique_integer([:positive])}"
       hang_path = Path.join(dir, "hang.ex")
 

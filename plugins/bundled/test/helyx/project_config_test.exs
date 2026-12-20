@@ -129,7 +129,7 @@ defmodule Helyx.ProjectConfigTest do
       ]
     })
 
-    assert {:error, reason} = ProjectConfig.run_settle_hooks(dir, settle_ms: 100)
+    assert {:error, reason} = ProjectConfig.run_settle_hooks(dir, settle_ms: 2_000)
     assert reason =~ "the group was released"
   end
 

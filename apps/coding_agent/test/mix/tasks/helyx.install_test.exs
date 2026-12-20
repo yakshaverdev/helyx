@@ -104,7 +104,19 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       while :; do sleep 0.1; done
       """)
 
-      {port, launcher} = launch(Path.join(bin_dir, "helyx"), dir, ["serve", "--port", "1"])
+      # The launcher preserves ignored signals. Give the signal under test
+      # its default disposition even when the shell that started Mix ignored it.
+      {port, launcher} =
+        launch(System.find_executable("perl"), dir, [
+          "-e",
+          ~S|$SIG{shift()} = "DEFAULT"; exec { $ARGV[0] } @ARGV|,
+          unquote(signal),
+          Path.join(bin_dir, "helyx"),
+          "serve",
+          "--port",
+          "1"
+        ])
+
       wait_until(fn -> File.exists?(Path.join(dir, "group")) end)
 
       # The release script leads a process group of its own.

@@ -18,6 +18,7 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
   defp serve(context, opts \\ []) do
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    File.chmod!(context.tmp_dir, 0o700)
     {:ok, tls} = TLS.ensure(context.tmp_dir)
 
     hub =
