@@ -279,6 +279,7 @@ describe("the Tauri bridge", () => {
     await expect(bridge.invoke("todo.list")).resolves.toEqual({ items: [] });
     expect(last()).toEqual({ command: "invoke_op", args: { op: "todo.list", paramsJson: "{}" } });
     await expect(bridge.invokeOp("todo.clear")).resolves.toBe(3);
+    await expect(bridge.invokeOp("todo.bad", { n: 1n })).rejects.toThrow();
   });
 
   it("rejects a custom op with the error code of its extension", async () => {

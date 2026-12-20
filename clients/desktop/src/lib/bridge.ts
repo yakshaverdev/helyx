@@ -865,10 +865,10 @@ export function createTauriBridge(): Bridge {
         throw invokeError(failed instanceof Error ? failed.message : String(failed));
       }
     },
-    invokeOp: (op, params = {}) => {
+    invokeOp: async (op, params = {}) => {
       const paramsJson = JSON.stringify(params);
       if (typeof paramsJson !== "string") {
-        return Promise.reject(new Error("params must be a JSON object"));
+        throw new Error("params must be a JSON object");
       }
       return invoke<number>("invoke_op", { op, paramsJson });
     },
