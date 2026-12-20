@@ -38,8 +38,17 @@ describe("parsePairLink", () => {
     ["a bad port", link({ a: "h:99999", t: "t", p: PIN, k: "client", n: "studio" })],
     ["a missing token", link({ a: "h:1", p: PIN, k: "client", n: "studio" })],
     ["a link over its size", `helyx-pair:1:${"A".repeat(3000)}`],
+    ["a base64url body of length 4n+1", "helyx-pair:1:abcde"],
+    ["a body with invalid UTF-8 bytes", `helyx-pair:1:${b64url('{"a":"\xff:443","t":"t","p":"' + PIN + '","k":"client","n":"studio"}')}`],
   ])("refuses %s", (_, text) => {
     expect(parsePairLink(text).ok).toBe(false);
+  });
+
+  it("decodes multi-byte UTF-8 JSON bodies cleanly", () => {
+    const bytes = new TextEncoder().encode(JSON.stringify({ a: "192.168.1.20:7878", t: "tok-é", p: PIN, k: "client", n: "studio" }));
+    const body = b64url(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));
+    const r = parsePairLink(`helyx-pair:1:${body}`);
+    expect(r.ok && r.value.name).toBe("studio");
   });
 
   it("refuses a URL whose link escape is broken", () => {

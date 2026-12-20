@@ -2,7 +2,7 @@
 // sidebar, the new-thread hero, the transcript, the composer with its target
 // strip, the asks, the Inspector rail, and the Settings modal. With no
 // product it is the bare shell. The frame puts the parts together; each part
-// that owns state is a hook of `./frame`.
+// that owns state is a hook in `src/shell/`.
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { version } from "../../package.json";

@@ -89,7 +89,7 @@ export class CodingStore {
     this.earlyDiffFailures.clear();
   }
 
-  /** A different thread drops the changes; a new connection also drops every open request. */
+  /** A different thread drops the changes; a new connection also drops every open request and server-scoped coding state. */
   private reset(scope: ResetScope) {
     this.resetDiffs();
     if (scope === "connection") {
@@ -97,6 +97,11 @@ export class CodingStore {
       this.checkpointRequests.clear();
       this.earlyCheckpointReplies.clear();
       this.appliedCheckpointSeq.clear();
+      const hasCheckpoints = Object.keys(this.state.checkpoints).length > 0;
+      if (this.state.changes !== null || this.state.changesError !== null || this.state.lastCommit !== null || hasCheckpoints) {
+        this.set({ changes: null, changesError: null, lastCommit: null, checkpoints: {} });
+      }
+      return;
     }
     if (this.state.changes !== null || this.state.changesError !== null) this.set({ changes: null, changesError: null });
   }

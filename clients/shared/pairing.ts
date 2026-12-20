@@ -65,8 +65,7 @@ function decodeBody(body: string): string | null {
   try {
     return decodeURIComponent(Array.from(bytes, (c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`).join(""));
   } catch {
-    // Not UTF-8: the bytes as they are. The fields that a client reads are ASCII.
-    return bytes;
+    return null;
   }
 }
 

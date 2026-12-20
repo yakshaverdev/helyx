@@ -135,20 +135,28 @@ describe("the coding store", () => {
     expect(state().changesError).toBeNull();
   });
 
-  it("drops the changes when a different thread opens and when the server is forgotten", async () => {
+  it("drops the changes, lastCommit, and checkpoints when the server is forgotten", async () => {
     const { store, coding, state } = await connected();
     await store.openThread("s-docs");
     await coding.requestChanges("/home/dev/helyx", "uncommitted");
+    await coding.requestCheckpoints("s-docs");
     await settle(400);
     expect(state().changes).not.toBeNull();
+    expect(state().checkpoints["s-docs"]?.length).toBeGreaterThan(0);
     await store.openThread("s-hero");
     expect(state().changes).toBeNull();
 
     await coding.requestChanges("/home/dev/helyx", "uncommitted");
     await settle(400);
-    expect(state().changes).not.toBeNull();
+    const committed = coding.commit("/home/dev/helyx", "Msg", ["clients/rust/net/src/pair.rs"]);
+    await settle(400);
+    expect(await committed).toBe(true);
+    expect(state().lastCommit).toBe("c0ffee1d");
+
     await store.forget();
     expect(state().changes).toBeNull();
+    expect(state().lastCommit).toBeNull();
+    expect(state().checkpoints).toEqual({});
   });
 
   it("sets the permission mode of a session", async () => {

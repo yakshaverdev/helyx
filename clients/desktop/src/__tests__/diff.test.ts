@@ -38,4 +38,24 @@ describe("parseUnifiedDiff", () => {
     expect(citeLines(a.path, a.hunks[0].lines.slice(1, 3))).toBe("lib/a.ex:11\n```diff\n-old\n+new\n```\n");
     expect(citeLines(a.path, a.hunks[0].lines)).toMatch(/^lib\/a\.ex:10-13\n/);
   });
+
+  it("preserves trailing blank context lines and hunk lines starting with -- or ++", () => {
+    const sql = [
+      "diff --git a/q.sql b/q.sql",
+      "--- a/q.sql",
+      "+++ b/q.sql",
+      "@@ -1,2 +1,2 @@",
+      "--- old comment",
+      "+++ new comment",
+      " ",
+      "",
+    ].join("\n");
+    const [file] = parseUnifiedDiff(sql);
+    expect(file).toMatchObject({ path: "q.sql", added: 1, removed: 1 });
+    expect(file.hunks[0].lines).toEqual([
+      { kind: "removed", text: "-- old comment", old: 1, new: null },
+      { kind: "added", text: "++ new comment", old: null, new: 1 },
+      { kind: "context", text: "", old: 2, new: 2 },
+    ]);
+  });
 });
