@@ -207,11 +207,7 @@ defmodule CodingAgent.Tool.Preview do
              :ok <- png(tmp_path),
              path = Path.join(dir, "preview-#{screenshot_id()}.png"),
              :ok <- rename_screenshot(tmp_path, path) do
-          prune_screenshots(
-            dir,
-            Keyword.get(opts, :max_screenshots, @max_screenshots),
-            Path.basename(path)
-          )
+          prune_screenshots(dir, Keyword.get(opts, :max_screenshots, @max_screenshots))
 
           block =
             Helyx.UIBlocks.media("image/png", path: path, alt: url, width: width, height: height)
@@ -286,14 +282,13 @@ defmodule CodingAgent.Tool.Preview do
     "#{ts}-#{seq}-#{rand}"
   end
 
-  defp prune_screenshots(dir, keep, newest) do
+  defp prune_screenshots(dir, keep) do
     with {:ok, names} <- File.ls(dir) do
       names
       |> Enum.filter(&(String.starts_with?(&1, "preview-") and String.ends_with?(&1, ".png")))
-      |> Enum.reject(&(&1 == newest))
       |> Enum.map(&screenshot_order(dir, &1))
       |> Enum.sort_by(&elem(&1, 0), :desc)
-      |> Enum.drop(max(keep - 1, 0))
+      |> Enum.drop(max(keep, 0))
       |> Enum.each(fn {_order, full} -> File.rm(full) end)
     end
   end

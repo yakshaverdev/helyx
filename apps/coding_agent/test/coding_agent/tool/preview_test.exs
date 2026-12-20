@@ -228,7 +228,7 @@ defmodule CodingAgent.Tool.PreviewTest do
 
     test "handles concurrent screenshot capture and pruning cleanly", %{tmp_dir: dir} do
       out = Path.join(dir, "concurrent")
-      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 3]
+      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 1]
       args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
 
       paths =
@@ -239,11 +239,10 @@ defmodule CodingAgent.Tool.PreviewTest do
 
       assert length(Enum.uniq(paths)) == 6
 
-      # One settled capture enforces the cap deterministically to the newest 3 files.
-      assert {:ok, _text, [%{"path" => newest}]} = run(args, opts)
+      # All completed screenshots sort together, so concurrent max_screenshots: 1
+      # retains the single newest screenshot rather than deleting both.
       remaining = File.ls!(out)
-      assert length(remaining) == 3
-      assert Path.basename(newest) in remaining
+      assert remaining == [paths |> Enum.map(&Path.basename/1) |> Enum.max()]
     end
   end
 end
