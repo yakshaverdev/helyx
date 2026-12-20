@@ -8,6 +8,9 @@
 # must not happen keeps its own stated margin.
 slow? = System.get_env("HELYX_SLOW") == "1"
 exclude = if slow?, do: [], else: [:slow]
+# `:cargo` tests run the Rust client kit against a live server of this VM.
+# A machine with no Rust toolchain cannot build it, so they are excluded there.
+exclude = if System.find_executable("cargo"), do: exclude, else: [:cargo | exclude]
 # The fast tier checks each property with fewer cases than the default 100.
 unless slow?, do: Application.put_env(:stream_data, :max_runs, 25)
 
