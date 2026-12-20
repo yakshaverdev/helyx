@@ -2,57 +2,17 @@ defmodule Helyx.ModelContext.Default do
   @global_file ".helyx/AGENTS.md"
   @file_names ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
   @max_total_bytes 2 * Helyx.Text.max_bytes()
-  @docs_root Path.expand("../../../../..", __DIR__)
   @max_value_bytes 4_096
-  @docs_rule "You run in Helyx. Read these files only when the user asks about Helyx itself: its plugins, " <>
-               "tools, providers, TUI, sessions, or compaction. Use your normal tools to read them."
-  @docs_map [
-    {"architecture and plugins",
-     [
-       "README.md",
-       "docs/adr/0016-simplification-reset.md",
-       "docs/adr/0005-one-project-for-bundled-plugins.md"
-     ]},
-    {"providers",
-     [
-       "docs/adr/0002-two-provider-kinds.md",
-       "docs/features/one-provider-path.md",
-       "docs/features/openai-compatible.md"
-     ]},
-    {"tools",
-     [
-       "docs/features/coding-agent.md",
-       "docs/adr/0003-hands-process.md"
-     ]},
-    {"TUI and clients",
-     [
-       "docs/adr/0006-client-contract.md",
-       "docs/features/wire-protocol.md",
-       "docs/features/tui-session-switch.md"
-     ]},
-    {"sessions and hub",
-     [
-       "docs/features/session-lifecycle.md",
-       "docs/features/session-list.md",
-       "docs/features/hub.md",
-       "docs/adr/0001-transcript-shape-and-session-file.md"
-     ]},
-    {"compaction", ["docs/features/harness-compaction.md"]},
-    {"context files and this prompt",
-     ["docs/features/context-files.md", "docs/features/agent-self-knowledge.md"]},
-    {"skills", ["docs/features/skills.md"]}
-  ]
-  @docs_topics Enum.map_join(@docs_map, "\n", fn {topic, paths} ->
-                 "- #{topic}: #{Enum.join(paths, ", ")}"
-               end)
 
   @moduledoc """
-  The default model context: a base prompt, the docs section, the session
-  section, the skills section, and the context files, in that order. Each
-  build reads the files again. `opts` can carry `:home` and `:docs_root`,
-  for tests.
+  Builds the base prompt, optional docs, session, skills, and context files
+  in that order. Each build reads the files again.
 
-  The docs and session sections: `docs/features/agent-self-knowledge.md`.
+  Set `:base_prompt` to replace the assistant prompt. To include docs, pass
+  `:docs_root` with a regular README.md and `:docs_map` with ordered
+  `{topic, paths}` pairs. The options `:docs_heading`, `:docs_root_label`,
+  and `:docs_rule` customize the section.
+
   The skills section and the skills carried after a summary
   (`opts[:summary]`): `docs/features/skills.md`. The context files and
   their caps: `docs/features/context-files.md`. `user_text/2` expands the
@@ -61,7 +21,7 @@ defmodule Helyx.ModelContext.Default do
 
   @behaviour Helyx.ModelContext
 
-  @base_prompt "You are a coding agent. You work in the user's repository with the tools provided."
+  @base_prompt "You are a helpful assistant. Work with the tools provided."
 
   @impl true
   def build(context, opts) do
@@ -75,10 +35,12 @@ defmodule Helyx.ModelContext.Default do
       |> Enum.flat_map(&first_regular/1)
       |> Enum.uniq_by(fn {_path, id} -> id end)
 
-    root = opts[:docs_root] || @docs_root
-    docs = if File.regular?(Path.join(root, "README.md")), do: [docs_section(root)], else: []
-    sections = docs ++ [session_section(cwd, opts) | skills_section(context, cwd, home)]
-    system = Enum.join([@base_prompt | sections] ++ nearest_within_cap(files), "\n\n")
+    base_prompt = Keyword.get(opts, :base_prompt, @base_prompt)
+
+    sections =
+      docs_section(opts) ++ [session_section(cwd, opts) | skills_section(context, cwd, home)]
+
+    system = Enum.join([base_prompt | sections] ++ nearest_within_cap(files), "\n\n")
     %{context | system: system, messages: carry_skills(context.messages, opts[:summary])}
   end
 
@@ -101,20 +63,36 @@ defmodule Helyx.ModelContext.Default do
     Helyx.Skills.expand(text, cwd, home) || text
   end
 
-  defp docs_section(root) do
-    """
-    ## Helyx docs
+  defp docs_section(opts) do
+    with root when is_binary(root) <- opts[:docs_root],
+         [_ | _] = topics <- opts[:docs_map],
+         true <- File.regular?(Path.join(root, "README.md")) do
+      heading = Keyword.get(opts, :docs_heading, "Docs")
+      label = Keyword.get(opts, :docs_root_label, "Docs root")
 
-    #{@docs_rule}
+      paths = """
+      #{line(label, root)}
+      #{line("README", Path.join(root, "README.md"))}
+      #{line("Feature docs", Path.join(root, "docs/features") <> "/")}
+      #{line("Decisions", Path.join(root, "docs/adr") <> "/")}\
+      """
 
-    #{line("Helyx root", root)}
-    #{line("README", Path.join(root, "README.md"))}
-    #{line("Feature docs", Path.join(root, "docs/features") <> "/")}
-    #{line("Decisions", Path.join(root, "docs/adr") <> "/")}
+      entries =
+        Enum.map_join(topics, "\n", fn {topic, files} ->
+          "- #{topic}: #{Enum.join(files, ", ")}"
+        end)
 
-    Topics, relative to the Helyx root:
-    #{@docs_topics}\
-    """
+      parts = [
+        "## #{heading}",
+        opts[:docs_rule],
+        paths,
+        "Topics, relative to the #{label}:\n#{entries}"
+      ]
+
+      [Enum.join(Enum.reject(parts, &is_nil/1), "\n\n")]
+    else
+      _ -> []
+    end
   end
 
   defp skills_section(context, cwd, home) do
