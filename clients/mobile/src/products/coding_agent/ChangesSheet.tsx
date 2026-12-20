@@ -13,6 +13,7 @@ import { Button, Field, Segmented, Sheet, T } from "../../shell/ui";
 import { useTheme } from "../../theme/ThemeProvider";
 import { radius, TOUCH } from "../../theme/tokens";
 import { BranchIcon } from "./BranchIcon";
+import { codingOf, codingState } from "./codingStore";
 import { rootOf, worktreeOf } from "./grouping";
 import { DiffLines } from "./DiffView";
 
@@ -20,7 +21,9 @@ type Scope = "turn" | "uncommitted" | "branch";
 
 export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellContext; visible: boolean; onClose: () => void; focus: string | null }) {
   const { c } = useTheme();
-  const { store, state, thread } = ctx;
+  const { state, thread } = ctx;
+  const coding = codingOf(ctx.store);
+  const code = codingState(state);
   const cwd = thread?.cwd ?? "";
   const session = thread?.id ?? "";
   const [scope, setScope] = useState<Scope>(focus?.startsWith("turn") ? "turn" : "uncommitted");
@@ -29,7 +32,7 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const worktree = worktreeOf(cwd, state.snapshot.worktrees);
-  const checkpoints = state.checkpoints[session] ?? [];
+  const checkpoints = code.checkpoints[session] ?? [];
 
   const loadChanges = () => {
     if (!cwd) return;
@@ -37,9 +40,9 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
       const turnId = focus?.startsWith("turn:") ? focus.slice(5) : checkpoints[0]?.turnId;
       const at = checkpoints.findIndex((cp) => cp.turnId === turnId);
       const from = checkpoints[at + 1]?.turnId ?? turnId;
-      if (from) void store.requestTurnChanges(session, from, at > 0 ? turnId ?? null : null, cwd);
+      if (from) void coding.requestTurnChanges(session, from, at > 0 ? turnId ?? null : null, cwd);
     } else {
-      void store.requestChanges(cwd, scope);
+      void coding.requestChanges(cwd, scope);
     }
   };
 
@@ -48,7 +51,7 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
     loadChanges();
   }, [visible, scope, cwd]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const activeChanges = state.changes && state.changes.cwd === cwd && state.changes.scope === scope ? state.changes : null;
+  const activeChanges = code.changes && code.changes.cwd === cwd && code.changes.scope === scope ? code.changes : null;
   const truncated = Boolean(activeChanges?.truncated);
 
   const files = useMemo(() => {
@@ -67,12 +70,12 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
   const chosen = scope === "uncommitted" && activeChanges ? files.filter(isSelected) : [];
   const totals = totalsOfFiles(files);
   const ahead = worktree?.ahead ?? 0;
-  const pushable = ahead > 0 || state.lastCommit !== null;
+  const pushable = ahead > 0 || code.lastCommit !== null;
 
   const commit = async () => {
     if (!chosen.length || !activeChanges) return;
     setBusy(true);
-    const ok = await store.commit(
+    const ok = await coding.commit(
       cwd,
       message.trim(),
       chosen.map((f) => f.path),
@@ -82,7 +85,7 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
     haptic.success();
     setMessage("");
     setPicked(new Map());
-    void store.requestChanges(cwd, "uncommitted");
+    void coding.requestChanges(cwd, "uncommitted");
   };
 
   return (
@@ -132,10 +135,10 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
 
       <View style={{ paddingHorizontal: 16, gap: 8 }}>
         {!activeChanges ? (
-          state.changesError ? (
+          code.changesError ? (
             <View style={{ paddingVertical: 16, gap: 10, alignItems: "flex-start" }}>
               <T variant="ui" tone="delInk">
-                {state.changesError}
+                {code.changesError}
               </T>
               <Button label="Retry" kind="quiet" onPress={loadChanges} />
             </View>
@@ -235,7 +238,7 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
             style={{ flex: 1 }}
             disabled={!pushable}
             onPress={() => {
-              void store.pushCommits(cwd).then(() => haptic.success());
+              void coding.pushCommits(cwd).then(() => haptic.success());
             }}
           />
         </View>

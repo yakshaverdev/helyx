@@ -3,9 +3,10 @@
 // `Working` while a turn runs, idle in all other cases. A thread is in one
 // place only.
 
+import { attentionOf, relativeTime as timeSince } from "../../../shared/attention";
 import type { Inbox, Record, Snapshot, Status } from "./types";
 
-export type Attention = "needs" | "working" | "idle";
+export { attentionOf, formatDuration, type Attention } from "../../../shared/attention";
 
 /** A row of the thread list: a record of the Hub feed, or a live session of a server with no Hub. */
 export interface Thread {
@@ -71,12 +72,6 @@ export function threadsOf(snapshot: Snapshot): Thread[] {
     inbox: OPEN_INBOX,
     child: false,
   }));
-}
-
-export function attentionOf(thread: Pick<Thread, "status">): Attention {
-  if (thread.status === "waiting") return "needs";
-  if (thread.status === "running") return "working";
-  return "idle";
 }
 
 export interface ThreadGroup {
@@ -145,21 +140,9 @@ export function filterThreads(threads: Thread[], query: string): Thread[] {
   });
 }
 
+/** The time since `seconds`; nothing for a thread with no time. */
 export function relativeTime(seconds: number, nowSeconds: number): string {
-  if (!seconds) return "";
-  const d = Math.max(0, nowSeconds - seconds);
-  if (d < 60) return "now";
-  if (d < 3600) return `${Math.floor(d / 60)}m`;
-  if (d < 86400) return `${Math.floor(d / 3600)}h`;
-  if (d < 604800) return `${Math.floor(d / 86400)}d`;
-  return `${Math.floor(d / 604800)}w`;
-}
-
-export function formatDuration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  return s % 60 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${m}m`;
+  return seconds ? timeSince(seconds, nowSeconds) : "";
 }
 
 /** The snooze time of a swipe: tomorrow at 9:00, local time. */

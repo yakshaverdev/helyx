@@ -3,12 +3,8 @@
 // again before it connects; this parse lets the gate show the server and its
 // routes, and refuses a bad link before a native call.
 
+import { readPairLink, unwrapPairLink, type PairLinkFault } from "../../../shared/pairing";
 import type { Route } from "./types";
-
-export const LINK_PREFIX = "helyx-pair:1:";
-export const PAIR_URL = "helyx://pair?";
-const MAX_LINK_BYTES = 2048;
-const NAME = /^[a-z0-9_]{1,64}$/;
 
 export interface PairLink {
   /** The raw link text, ready for `connectPair`. */
@@ -24,16 +20,6 @@ export type ParseResult = { ok: true; value: PairLink } | { ok: false; reason: s
 
 const fail = (reason: string): ParseResult => ({ ok: false, reason });
 
-function base64UrlDecode(body: string): string | null {
-  if (!/^[A-Za-z0-9_-]*$/.test(body)) return null;
-  const padded = body.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((body.length + 3) % 4);
-  try {
-    return atob(padded);
-  } catch {
-    return null;
-  }
-}
-
 /** `host:port`, `[v6]:port`, or `v6::addr:port`, split at the last colon. */
 export function splitAddress(address: string): Route | null {
   const at = address.lastIndexOf(":");
@@ -46,47 +32,32 @@ export function splitAddress(address: string): Route | null {
 
 /** The link text of a `helyx://pair?link=` URL, or the text itself. */
 export function unwrapLink(text: string): string | null {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith(PAIR_URL)) return trimmed;
-  const field = trimmed
-    .slice(PAIR_URL.length)
-    .split("&")
-    .find((pair) => pair.startsWith("link="));
-  if (!field) return null;
-  try {
-    return decodeURIComponent(field.slice(5));
-  } catch {
-    return null;
-  }
+  const unwrapped = unwrapPairLink(text);
+  return unwrapped.ok ? unwrapped.link : null;
 }
 
+const FAULTS: { [fault in PairLinkFault]: string } = {
+  no_link: "The URL has no pairing link.",
+  bad_escape: "The URL has no pairing link.",
+  too_long: "The link is too long.",
+  prefix: "This is not a Helyx pairing link.",
+  base64: "The link is damaged.",
+  json: "The link is damaged.",
+  not_object: "The link is damaged.",
+  field: "The link misses a field.",
+  kind: "The link is not for a client app.",
+  name: "The link has a bad name.",
+};
+
 export function parsePairLink(text: string): ParseResult {
-  const link = unwrapLink(text);
-  if (link === null) return fail("The URL has no pairing link.");
-  if (link.length > MAX_LINK_BYTES) return fail("The link is too long.");
-  if (!link.startsWith(LINK_PREFIX)) return fail("This is not a Helyx pairing link.");
-  const json = base64UrlDecode(link.slice(LINK_PREFIX.length));
-  if (json === null) return fail("The link is damaged.");
-  let value: unknown;
-  try {
-    value = JSON.parse(json);
-  } catch {
-    return fail("The link is damaged.");
-  }
-  if (typeof value !== "object" || value === null) return fail("The link is damaged.");
-  const fields = value as { [key: string]: unknown };
-  const { a, t, p, k, n } = fields;
-  if (typeof a !== "string" || typeof t !== "string" || typeof p !== "string" || typeof k !== "string" || typeof n !== "string") {
-    return fail("The link misses a field.");
-  }
-  if (k !== "client") return fail("The link is not for a client app.");
-  if (!NAME.test(n)) return fail("The link has a bad name.");
-  const address = splitAddress(a);
+  const read = readPairLink(text);
+  if (!read.ok) return fail(FAULTS[read.fault]);
+  const address = splitAddress(read.address);
   if (!address) return fail("The link has a bad address.");
-  const routes = Array.isArray(fields.r)
-    ? fields.r.flatMap((r) => (typeof r === "string" ? [splitAddress(r)].filter((x): x is Route => x !== null) : []))
+  const routes = Array.isArray(read.routes)
+    ? read.routes.flatMap((r) => (typeof r === "string" ? [splitAddress(r)].filter((x): x is Route => x !== null) : []))
     : [];
-  return { ok: true, value: { link, name: n, host: address.host, port: address.port, routes } };
+  return { ok: true, value: { link: read.link, name: read.name, host: address.host, port: address.port, routes } };
 }
 
 export type RouteKind = "LAN" | "Tailscale" | "Local" | "Internet";

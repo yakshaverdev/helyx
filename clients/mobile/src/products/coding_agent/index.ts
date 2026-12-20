@@ -5,8 +5,10 @@
 
 import { formatCounts, totalsOfFiles } from "../../lib/diff";
 import { parseUnifiedDiff } from "../../lib/diff";
+import type { Store } from "../../lib/store";
 import type { Product } from "../../shell/contributions";
 import { ChangesSheet } from "./ChangesSheet";
+import { codingOf, codingState } from "./codingStore";
 import { ContextStrip } from "./ContextStrip";
 import { DiffBlock } from "./DiffView";
 import { projectGrouping, workspaceFacet } from "./grouping";
@@ -27,7 +29,7 @@ export const codingAgent: Product = {
     {
       id: CHANGES,
       pill: ({ state }) => {
-        const changes = state.changes;
+        const changes = codingState(state).changes;
         if (!changes) return null;
         const files = changes.files.length ? changes.files : parseUnifiedDiff(changes.diff);
         const totals = totalsOfFiles(files);
@@ -42,8 +44,9 @@ export const codingAgent: Product = {
   Settings: CodeSettings,
 };
 
-/** Reads the stored preferences of the product once at start. */
-export function bootCodingAgent(): void {
+/** Reads the stored preferences of the product once at start, and gives the store its controller. */
+export function bootCodingAgent(store: Store): void {
+  codingOf(store);
   void loadPrefs();
 }
 

@@ -4,6 +4,7 @@
 
 import type { Product, TurnFact } from "../../shell/contributions";
 import { requestCheckpoints, restoreFact, turnCheckpoint } from "./checkpoints";
+import { codingOf } from "./codingStore";
 import { rootOf } from "./grouping";
 
 /** The id of the Changes inspector. */
@@ -13,8 +14,9 @@ export const threadContributions: Pick<Product, "onOpenThread" | "onTurnEnd" | "
   onOpenThread: (ctx) => {
     const { store, thread } = ctx;
     if (!thread) return;
-    store.listWorktrees(rootOf(thread.cwd));
-    void store.requestChanges(thread.cwd, "uncommitted");
+    const coding = codingOf(store);
+    coding.listWorktrees(rootOf(thread.cwd));
+    void coding.requestChanges(thread.cwd, "uncommitted");
     requestCheckpoints(ctx);
   },
   onTurnEnd: requestCheckpoints,

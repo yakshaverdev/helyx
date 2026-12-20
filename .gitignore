@@ -30,4 +30,5 @@ clients/rust/ffi/generated/
 
 # The Tauri desktop app (clients/desktop)
 clients/desktop/node_modules/
+clients/shared/node_modules/
 clients/desktop/dist/

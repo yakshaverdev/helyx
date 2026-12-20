@@ -2,26 +2,13 @@
 // names, the `Recent and pinned` default, the provider row, and the effort
 // levels of each model.
 
+import { isInternalProvider, modelRef, providerIdName as providerName, searchModels } from "../../../shared/models";
 import type { ModelInfo, Provider } from "./types";
 
-/** The test provider of the server; a person never picks it. */
-const INTERNAL = new Set(["fake"]);
+export { formatContext, modelRef, providerIdName as providerName, searchModels, togglePin } from "../../../shared/models";
 
 export const RECENT_TAB = "recent";
 export const RECENT_LIMIT = 6;
-
-/** The name of a provider id, in words. */
-export function providerName(id: string): string {
-  return id
-    .split(/[-_]/)
-    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w))
-    .join(" ");
-}
-
-/** A model ref is `provider/model`. */
-export function modelRef(provider: string, model: string): string {
-  return `${provider}/${model}`;
-}
 
 export function splitRef(ref: string): { provider: string; model: string } {
   const at = ref.indexOf("/");
@@ -49,7 +36,7 @@ export interface ProviderEntry {
   available: boolean;
 }
 
-const ready = (providers: Provider[]) => providers.filter((p) => !INTERNAL.has(p.id) && p.available && p.models.length > 0);
+const ready = (providers: Provider[]) => providers.filter((p) => !isInternalProvider(p.id) && p.available && p.models.length > 0);
 
 function infoOf(provider: Provider, model: string): ModelInfo | undefined {
   return provider.modelInfo.find((m) => m.id === model);
@@ -92,7 +79,7 @@ export function providerEntries(providers: Provider[]): ProviderEntry[] {
 /** Every provider of the server for Settings, with its state as one sentence. */
 export function providerStates(providers: Provider[]): { id: string; name: string; state: string }[] {
   return providers
-    .filter((p) => !INTERNAL.has(p.id))
+    .filter((p) => !isInternalProvider(p.id))
     .map((p) => ({
       id: p.id,
       name: providerName(p.id),
@@ -108,12 +95,6 @@ export function showRail(entries: ProviderEntry[]): boolean {
 export function findModel(catalog: ModelEntry[], ref: string | null | undefined): ModelEntry | undefined {
   if (!ref) return undefined;
   return catalog.find((m) => m.ref === ref) ?? catalog.find((m) => m.id === ref);
-}
-
-/** `400k`, `1M`, `32k`. */
-export function formatContext(tokens: number): string {
-  if (tokens >= 1_000_000) return `${+(tokens / 1_000_000).toFixed(1)}M`;
-  return `${Math.round(tokens / 1000)}k`;
 }
 
 /** The levels of a model, for the segmented bar. */
@@ -141,11 +122,6 @@ export function touchRecent(memory: ModelMemory, ref: string): ModelMemory {
   return { ...memory, recent: [ref, ...memory.recent.filter((r) => r !== ref)].slice(0, RECENT_LIMIT) };
 }
 
-export function togglePin(memory: ModelMemory, ref: string): ModelMemory {
-  const pinned = memory.pinned.includes(ref) ? memory.pinned.filter((r) => r !== ref) : [...memory.pinned, ref];
-  return { ...memory, pinned };
-}
-
 /** The memory read back from storage; anything that is not a list of refs is dropped. */
 export function parseModelMemory(text: string | null): ModelMemory {
   try {
@@ -155,16 +131,6 @@ export function parseModelMemory(text: string | null): ModelMemory {
   } catch {
     return EMPTY_MODEL_MEMORY;
   }
-}
-
-/** Each word of the query must be in the model name, its id, or the provider name. */
-export function searchModels(catalog: ModelEntry[], query: string): ModelEntry[] {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return catalog;
-  return catalog.filter((m) => {
-    const text = `${m.name} ${m.providerName} ${m.ref}`.toLowerCase();
-    return words.every((w) => text.includes(w));
-  });
 }
 
 export interface PickerSection {

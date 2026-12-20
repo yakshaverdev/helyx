@@ -13,6 +13,7 @@ import type {
   PermissionMode,
   Route,
   Snapshot,
+  StartRequest,
   Transcribe,
 } from "./types";
 
@@ -76,6 +77,11 @@ export interface Bridge {
   becameActive(): Promise<void>;
   /** Calls `listener` with each snapshot; gives the function that stops it. */
   addSnapshotListener(listener: (snapshot: Snapshot) => void): () => void;
+}
+
+/** Starts the session of a New thread request. A field that no product set takes its default. */
+export function startSessionFrom(bridge: Bridge, request: StartRequest): Promise<number> {
+  return bridge.startSessionWith(request.cwd, request.model, request.worktree ?? null, request.permission ?? "supervised", request.effort);
 }
 
 /** The native module, or the mock driver when the module is not there. */

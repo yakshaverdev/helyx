@@ -1,27 +1,18 @@
 // The model catalogue of the picker: providers and models, the names and the
 // generations of the models, the favorites, and the search over all of them.
 
+import { isInternalProvider, modelRef, providerIdName, searchModels } from "../../../shared/models";
 import type { Provider } from "./types";
 
-/** The test provider of the server; a person never picks it. */
-const INTERNAL = new Set(["fake"]);
+export { formatContext, modelRef, searchModels, togglePin } from "../../../shared/models";
 
 export function visibleProviders(providers: Provider[]): Provider[] {
-  return providers.filter((p) => !INTERNAL.has(p.id));
-}
-
-/** A model ref is `provider/model`. */
-export function modelRef(provider: string, model: string): string {
-  return `${provider}/${model}`;
+  return providers.filter((p) => !isInternalProvider(p.id));
 }
 
 /** The name of a provider: the name that the server gives, else its id in words. */
 export function providerName(provider: Pick<Provider, "id" | "name">): string {
-  if (provider.name) return provider.name;
-  return provider.id
-    .split(/[-_]/)
-    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w))
-    .join(" ");
+  return provider.name || providerIdName(provider.id);
 }
 
 /** The words of a model id that have their own spelling. */
@@ -173,12 +164,6 @@ export function defaultModel(providers: Provider[], preferred?: string | null): 
   return (open.find((m) => !m.legacy) ?? open[0] ?? catalog[0])?.ref ?? null;
 }
 
-/** `400k`, `1M`, `32k`. */
-export function formatContext(tokens: number): string {
-  if (tokens >= 1_000_000) return `${+(tokens / 1_000_000).toFixed(1)}M`;
-  return `${Math.round(tokens / 1000)}k`;
-}
-
 /** The thinking level to use with a model: the wanted level, else its default, else its highest level, else none. */
 export function effortFor(model: Pick<ModelEntry, "efforts" | "defaultEffort"> | undefined, wanted: string | null | undefined): string | null {
   if (!model || model.efforts.length === 0) return null;
@@ -210,26 +195,10 @@ export interface ModelMemory {
 
 export const EMPTY_MODEL_MEMORY: ModelMemory = { pinned: [] };
 
-/** Adds a model to the favorites, or removes it. */
-export function togglePin(memory: ModelMemory, ref: string): ModelMemory {
-  const pinned = memory.pinned.includes(ref) ? memory.pinned.filter((r) => r !== ref) : [...memory.pinned, ref];
-  return { ...memory, pinned };
-}
-
 /** The favorites that a ready provider still lists, in their order. */
 export function favoriteModels(catalog: ModelEntry[], memory: ModelMemory): ModelEntry[] {
   const byRef = new Map(catalog.map((m) => [m.ref, m]));
   return memory.pinned.flatMap((ref) => byRef.get(ref) ?? []);
-}
-
-/** Each word of the query must be in the model name, the provider name, or the ref. */
-export function searchModels(catalog: ModelEntry[], query: string): ModelEntry[] {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return catalog;
-  return catalog.filter((m) => {
-    const text = `${m.name} ${m.providerName} ${m.ref}`.toLowerCase();
-    return words.every((w) => text.includes(w));
-  });
 }
 
 export const FAVORITES_TAB = "favorites";
