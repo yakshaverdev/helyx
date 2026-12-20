@@ -105,13 +105,9 @@ defmodule CodingAgent.ServeTest do
 
     %{
       {Helyx.Hub.Server, :init, 1} => [hub],
-      {:supervisor, Supervisor.Default, 1} => sups
+      {:supervisor, Supervisor.Default, 1} => [aux],
+      {:supervisor, Helyx.Transport.WebSocket.Supervisor, 1} => [transport]
     } = Enum.group_by(others, &initial_call/1)
-
-    {[transport], [aux]} =
-      Enum.split_with(sups, fn sup ->
-        List.keymember?(Supervisor.which_children(sup), :transport, 0)
-      end)
 
     aux_children = Supervisor.which_children(aux)
     {Helyx.Push, push, :worker, _} = List.keyfind(aux_children, Helyx.Push, 0)
@@ -1110,6 +1106,24 @@ defmodule CodingAgent.ServeTest do
              WireClient.request(socket, "4", "sessions.live", %{})
 
     assert {0, _out, ""} = stop(task)
+    free()
+  end
+
+  @tag capture_log: true
+  test "killing the auxiliary services supervisor triggers clean Serve teardown",
+       %{sessions: sessions, server_file: file} do
+    task = serve(["--model", "fake/echo"])
+    ready(file)
+    %{core: core, hub: hub, aux: aux, transport: transport} = linked()
+    refs = for pid <- [core, hub, transport], do: Process.monitor(pid)
+
+    Process.exit(aux, :kill)
+
+    assert {1, _out, "helyx: the server stopped: " <> _} = Task.await(task, 60_000)
+    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _, _}, 5_000)
+    refute File.exists?(file)
+    assert {:ok, lock} = Lock.take(Path.join(sessions, "server"))
+    Lock.release(lock)
     free()
   end
 

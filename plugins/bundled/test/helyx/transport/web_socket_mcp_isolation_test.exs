@@ -31,17 +31,31 @@ defmodule Helyx.Transport.WebSocketMCPIsolationTest do
     do: post(url, token, %{jsonrpc: "2.0", id: 1, method: method, params: params}, opts)
 
   @tag capture_log: true
-  test "killing MCPServer restarts only MCPServer while open WebSocket connections stay alive",
+  test "killing MCPServer restarts only MCPServer, preserves live WebSockets and pre-crash grants, and re-monitors grantees",
        %{core: core, transport: transport, port: port} do
     socket = Client.open(port)
     assert %{"ok" => true} = Client.request(socket, "1", "sessions.live", %{})
 
-    {:transport, inner, :supervisor, _} =
-      List.keyfind(Supervisor.which_children(transport), :transport, 0)
+    # Verify shutdown order: `:transport` (containing Drain) is started after `MCPServer`
+    # so `Supervisor.which_children/1` lists `:transport` first and stops Drain before MCPServer.
+    assert [{:transport, inner, :supervisor, _}, {MCPServer, old_mcp, :worker, _}] =
+             Supervisor.which_children(transport)
 
     mcp_name = MCPServer.name(core)
-    old_mcp = Process.whereis(mcp_name)
-    assert is_pid(old_mcp)
+    assert Process.whereis(mcp_name) == old_mcp
+
+    # Create a grant owned by a separate live holder process BEFORE killing MCPServer.
+    parent = self()
+
+    holder =
+      spawn(fn ->
+        send(parent, {:grant, MCPServer.grant(core, @tools)})
+        receive do: (:stop -> :ok)
+      end)
+
+    assert_receive {:grant, {:ok, pre_url, pre_token}}
+    assert pre_url == "http://127.0.0.1:#{port}/mcp"
+    assert rpc(pre_url, pre_token, "ping").status == 200
 
     Process.exit(old_mcp, :kill)
 
@@ -55,12 +69,27 @@ defmodule Helyx.Transport.WebSocketMCPIsolationTest do
     assert Process.alive?(inner)
     assert %{"ok" => true} = Client.request(socket, "2", "sessions.live", %{})
 
-    # Restarted MCPServer serves new grants and /mcp requests seamlessly.
-    assert {:ok, url, token} = MCPServer.grant(core, @tools)
-    assert rpc(url, token, "ping").status == 200
+    # The exact same pre-crash bearer token still works after MCPServer restarts.
+    assert rpc(pre_url, pre_token, "ping").status == 200
+
+    # And the restarted MCPServer re-monitored the holder, so exiting the holder revokes
+    # the grant (both HTTP 401 and ETS entry cleanup).
+    pre_hash = :crypto.hash(:sha256, pre_token)
+    ref = Process.monitor(holder)
+    send(holder, :stop)
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}
+
+    Events.wait_until(fn -> :ets.lookup(mcp_name, pre_hash) == [] end)
+    assert rpc(pre_url, pre_token, "ping").status == 401
+
+    # Restarted MCPServer also serves new grants with the preserved port-0 URL.
+    assert {:ok, new_url, new_token} = MCPServer.grant(core, @tools)
+    assert new_url == pre_url
+    assert rpc(new_url, new_token, "ping").status == 200
   end
 
-  test "/mcp enforces its concurrency cap with 503, does not starve WebSockets, and releases slots",
+  @tag capture_log: true
+  test "/mcp enforces its concurrency cap with 503, does not starve WebSockets, and releases slots on completion and abrupt kill",
        %{core: core, port: port} do
     max_mcp = WebSocket.max_mcp_requests()
     finch = :"mcp_pool_#{System.unique_integer([:positive])}"
@@ -72,9 +101,14 @@ defmodule Helyx.Transport.WebSocketMCPIsolationTest do
       Map.new(1..max_mcp, fn i ->
         {i,
          Task.async(fn ->
-           rpc(url, token, "tools/call", %{name: "read", arguments: %{i: i}},
-             finch: [name: finch]
-           )
+           try do
+             {:ok,
+              rpc(url, token, "tools/call", %{name: "read", arguments: %{i: i}},
+                finch: [name: finch]
+              )}
+           rescue
+             error -> {:error, error}
+           end
          end)}
       end)
 
@@ -92,21 +126,48 @@ defmodule Helyx.Transport.WebSocketMCPIsolationTest do
     assert %{"ok" => true} = Client.request(socket, "1", "sessions.live", %{})
     :gen_tcp.close(socket)
 
-    # Completing one /mcp request releases its slot in `after`.
+    # Completing one /mcp request releases its slot immediately.
     {{first_caller, first_ref}, rest_in_flight} = Map.pop!(in_flight, 1)
     send(first_caller, {first_ref, {:ok, "done"}})
 
     {first_task, rest_tasks} = Map.pop!(tasks, 1)
-    assert Task.await(first_task, 5_000).status == 200
+    assert {:ok, %{status: 200}} = Task.await(first_task, 5_000)
 
     # The released slot is now available for a new /mcp request.
     assert rpc(url, token, "ping", %{}, finch: [name: finch]).status == 200
+
+    # Refill the 64th slot, then abruptly `:kill` its request handler process so `after`
+    # never runs: the monitored WebSocket.Gate must still release the slot automatically.
+    refill_task =
+      Task.async(fn ->
+        try do
+          {:ok,
+           rpc(url, token, "tools/call", %{name: "read", arguments: %{i: :killed}},
+             finch: [name: finch]
+           )}
+        rescue
+          error -> {:error, error}
+        end
+      end)
+
+    assert_receive {:mcp_call, killed_caller, _killed_ref, "read", %{"i" => "killed"}}, 5_000
+    assert rpc(url, token, "ping", %{}, finch: [name: finch]).status == 503
+
+    kill_ref = Process.monitor(killed_caller)
+    Process.exit(killed_caller, :kill)
+    assert_receive {:DOWN, ^kill_ref, :process, ^killed_caller, :killed}, 5_000
+
+    Events.wait_until(fn ->
+      rpc(url, token, "ping", %{}, finch: [name: finch]).status == 200
+    end)
+
+    assert {:error, _} = Task.await(refill_task, 5_000)
 
     # Drain remaining in-flight calls cleanly.
     for {_i, {caller, ref}} <- rest_in_flight, do: send(caller, {ref, {:ok, "done"}})
 
     for {_i, task} <- rest_tasks do
-      assert Task.await(task, 5_000).status == 200
+      assert {:ok, %{status: 200}} = Task.await(task, 5_000)
     end
   end
 

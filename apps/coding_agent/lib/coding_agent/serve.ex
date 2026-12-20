@@ -29,8 +29,6 @@ defmodule CodingAgent.Serve do
 
   import Bitwise
 
-  require Logger
-
   alias CodingAgent.Lock
   alias Helyx.Transport.WebSocket
 
@@ -79,7 +77,8 @@ defmodule CodingAgent.Serve do
   Runs the server until the stop of the VM, then returns `:ok`. Returns
   `{:error, text}` when a server runs in this VM already, when another
   server holds the data folder, when the start fails, or when Core, the
-  Hub, the transport, or the lock ends while the server runs. The options are
+  Hub, the auxiliary services supervisor, the transport, or the lock ends
+  while the server runs. The options are
   `:sessions_dir` (the data folder, an absolute path), `:model` (the
   default model ref), `:ip`, `:port`, and `:public` (`{ip, port, address}`
   for a second listener of the wire with TLS, the design in
@@ -316,7 +315,7 @@ defmodule CodingAgent.Serve do
 
     case Supervisor.start_link(children, strategy: :one_for_one) do
       {:ok, aux} ->
-        listen(lock, [aux | parts], aux, dir, opts, token, authority, tls)
+        listen(lock, [aux | parts], dir, opts, token, authority, tls)
 
       {:error, reason} ->
         stop(parts, lock, dir, aux_error(reason))
@@ -371,7 +370,7 @@ defmodule CodingAgent.Serve do
          do: {:error, CodingAgent.error_text(reason)}
   end
 
-  defp listen(lock, parts, aux, dir, opts, token, authority, tls) do
+  defp listen(lock, parts, dir, opts, token, authority, tls) do
     ip = Keyword.fetch!(opts, :ip)
     port = Keyword.fetch!(opts, :port)
     public = public_option(opts[:public])
@@ -395,7 +394,7 @@ defmodule CodingAgent.Serve do
 
         with :ok <- write_file(lock, dir, ip, port, token),
              :ok <- print("helyx: serving on " <> url(ip, port)) do
-          wait(lock, [transport | parts], aux, dir)
+          wait(lock, [transport | parts], dir)
         else
           error -> stop([transport | parts], lock, dir, error)
         end
@@ -449,31 +448,23 @@ defmodule CodingAgent.Serve do
       {:error, "could not print the address: the output is closed"}
   end
 
-  defp wait(lock, parts, aux, dir) do
+  defp wait(lock, parts, dir) do
     {:parent, supervisor} = Process.info(self(), :parent)
-    watched = Map.new(parts -- [aux], &{&1, true})
-    result = wait_loop(lock, supervisor, watched, aux)
+    watched = Map.new(parts, &{&1, true})
+
+    result =
+      receive do
+        {:EXIT, ^lock, _reason} ->
+          {:error, "the lock of the data folder is lost; the server stopped"}
+
+        {:EXIT, pid, reason} when is_map_key(watched, pid) ->
+          {:error, "the server stopped: " <> Helyx.Reason.text(reason)}
+
+        {:EXIT, ^supervisor, _reason} ->
+          :ok
+      end
+
     stop(parts, lock, dir, result)
-  end
-
-  defp wait_loop(lock, supervisor, watched, aux) do
-    receive do
-      {:EXIT, ^lock, _reason} ->
-        {:error, "the lock of the data folder is lost; the server stopped"}
-
-      {:EXIT, ^aux, reason} ->
-        Logger.warning(
-          "helyx: auxiliary services stopped (#{Helyx.Reason.text(reason)}); continuing without them"
-        )
-
-        wait_loop(lock, supervisor, watched, aux)
-
-      {:EXIT, pid, reason} when is_map_key(watched, pid) ->
-        {:error, "the server stopped: " <> Helyx.Reason.text(reason)}
-
-      {:EXIT, ^supervisor, _reason} ->
-        :ok
-    end
   end
 
   # Stop transport -> auxiliary services -> Hub -> Core in reverse startup order, then

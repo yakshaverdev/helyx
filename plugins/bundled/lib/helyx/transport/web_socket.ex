@@ -29,7 +29,8 @@ defmodule Helyx.Transport.WebSocket do
   The loopback listener also serves `/mcp` (`Helyx.MCPServer`,
   `docs/features/harness-modes.md`): the Helyx tools of each harness provider
   process, for the per-process bearer token that the provider gives its
-  program; the public listener answers 404 there.
+  program, capped at `max_mcp_requests/0` (64) concurrent requests (HTTP 503
+  when full); the public listener answers 404 there.
   `:mobile_bundle`, a `Helyx.MobileBundle` server, adds the `/mobile` routes
   of `Helyx.MobileBundle.Plug` to both listeners; without it every path under
   `/mobile` answers 404. `:mobile_bundle_token` is the bearer token of
@@ -43,7 +44,10 @@ defmodule Helyx.Transport.WebSocket do
 
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
-  over the 64 connections of the server HTTP 503.
+  over the `max_connections/0` (64) connections of its listener gets HTTP 503.
+  The loopback listener admits `tcp_connections/0` (129) TCP connections (64
+  WebSocket connections, 64 concurrent `/mcp` requests, and 1 extra for 503);
+  the public listener admits `max_connections/0 + 1` (65).
 
   `:public` is a second listener of the same wire, with TLS on every
   interface: `[ip: ip, port: port, address: "host:port"]`, where `address` is
@@ -149,7 +153,7 @@ defmodule Helyx.Transport.WebSocket do
         extensions: extensions,
         gate: nil,
         webhook_gate: nil,
-        mcp_in_flight: :atomics.new(1, signed: false),
+        mcp_gate: nil,
         mobile: mobile
       }
 
@@ -157,12 +161,19 @@ defmodule Helyx.Transport.WebSocket do
     end
   end
 
-  # Supervise `Helyx.MCPServer` as a `:one_for_one` sibling of the `max_restarts: 0`
-  # transport supervisor so an MCPServer crash restarts only MCPServer without dropping
-  # WebSocket connections, while a transport failure still ends the whole supervisor.
+  # Supervise `Helyx.MCPServer` as a `:one_for_one` sibling before the `max_restarts: 0`
+  # transport supervisor: an MCPServer crash restarts only MCPServer (preserving its
+  # supervisor-owned ETS grant table), a transport failure ends the whole supervisor, and
+  # shutdown stops `:transport` (including Drain) before `MCPServer`.
   defp start(config, ip, port, public, tls, hub) do
-    {:ok, top_sup} =
-      Supervisor.start_link([], strategy: :one_for_one, auto_shutdown: :any_significant)
+    {:ok, top_sup} = Helyx.Transport.WebSocket.Supervisor.start_link(config.core)
+
+    # The first transport of a Core holds the grants; each one serves `/mcp`.
+    mcp_started? =
+      case Supervisor.start_child(top_sup, {Helyx.MCPServer, {config.core, nil}}) do
+        {:ok, _mcp} -> true
+        {:error, {:already_started, _mcp}} -> false
+      end
 
     inner_spec = %{
       id: :transport,
@@ -177,15 +188,7 @@ defmodule Helyx.Transport.WebSocket do
         {:listener, bandit, :supervisor, _} =
           List.keyfind(Supervisor.which_children(inner_sup), :listener, 0)
 
-        # The first transport of a Core holds the grants; each one serves `/mcp`.
-        case Supervisor.start_child(
-               top_sup,
-               {Helyx.MCPServer, {config.core, mcp_url(ip, bandit)}}
-             ) do
-          {:ok, _mcp} -> :ok
-          {:error, {:already_started, _mcp}} -> :ok
-        end
-
+        if mcp_started?, do: Helyx.MCPServer.set_url(config.core, mcp_url(ip, bandit))
         warn_non_loopback_plain(ip, bandit)
 
         {:ok, top_sup}
@@ -216,11 +219,24 @@ defmodule Helyx.Transport.WebSocket do
                  id: :webhook_gate
                )
              ),
+           {:ok, mcp_gate} <-
+             Supervisor.start_child(
+               sup,
+               Supervisor.child_spec({Helyx.Transport.WebSocket.Gate, @max_mcp_requests},
+                 id: :mcp_gate
+               )
+             ),
            {:ok, bandit} <-
              Supervisor.start_child(
                sup,
                listener(
-                 %{config | gate: gate, webhook_gate: webhook_gate, pairing: pairing},
+                 %{
+                   config
+                   | gate: gate,
+                     webhook_gate: webhook_gate,
+                     mcp_gate: mcp_gate,
+                     pairing: pairing
+                 },
                  ip,
                  port,
                  :listener
@@ -504,7 +520,7 @@ defmodule Helyx.Transport.WebSocket do
   end
 
   defp mcp(conn, config) do
-    case acquire_mcp_slot(config.mcp_in_flight, @max_mcp_requests) do
+    case Helyx.Transport.WebSocket.Gate.enter(config.mcp_gate) do
       :full ->
         conn |> Plug.Conn.send_resp(503, "") |> Plug.Conn.halt()
 
@@ -512,21 +528,8 @@ defmodule Helyx.Transport.WebSocket do
         try do
           Helyx.MCPServer.call(conn, config.core)
         after
-          :atomics.sub(config.mcp_in_flight, 1, 1)
+          Helyx.Transport.WebSocket.Gate.leave(config.mcp_gate)
         end
-    end
-  end
-
-  defp acquire_mcp_slot(counter, max) do
-    current = :atomics.get(counter, 1)
-
-    if current >= max do
-      :full
-    else
-      case :atomics.compare_exchange(counter, 1, current, current + 1) do
-        :ok -> :ok
-        _actual -> acquire_mcp_slot(counter, max)
-      end
     end
   end
 
