@@ -605,6 +605,71 @@ defmodule Helyx.Tool.CoordinatorTest do
     end
   end
 
+  describe "prepare_start/4" do
+    test "resolves model precedence, mode options, thread_of, and worktree cwd", context do
+      env = %{context: %{model: "fake/context", session_id: "parent_1"}}
+
+      assert {:ok, from_context} = Helyx.Coordinator.prepare_start(env, context.dir, [])
+      assert from_context.cwd == context.dir
+      assert from_context.model == "fake/context"
+      assert from_context.worktree == nil
+
+      assert from_context.start_opts == [
+               cwd: context.dir,
+               model: "fake/context",
+               model_context: nil,
+               tools: nil,
+               thread_of: "parent_1"
+             ]
+
+      mode_opts = [model: "fake/mode", model_context: Helyx.ModelContext.Default, tools: ["read"]]
+      assert {:ok, from_mode} = Helyx.Coordinator.prepare_start(env, context.dir, mode_opts)
+      assert from_mode.model == "fake/mode"
+
+      assert from_mode.start_opts == [
+               cwd: context.dir,
+               model: "fake/mode",
+               model_context: Helyx.ModelContext.Default,
+               tools: ["read"],
+               thread_of: "parent_1"
+             ]
+
+      assert {:ok, from_override} =
+               Helyx.Coordinator.prepare_start(env, context.dir, mode_opts,
+                 model: "fake/explicit"
+               )
+
+      assert from_override.model == "fake/explicit"
+      assert from_override.start_opts[:model] == "fake/explicit"
+
+      repo = git_repo(Path.join(context.dir, "prep_repo"))
+      sub = Path.join(repo, "nested/pkg")
+      File.mkdir_p!(sub)
+      File.write!(Path.join(sub, "keep"), "")
+      git!(repo, ["add", "."])
+      git!(repo, ["commit", "-m", "sub"])
+      worktree_root(context)
+
+      assert {:ok, with_wt} =
+               Helyx.Coordinator.prepare_start(env, sub, mode_opts,
+                 worktree: %{"branch" => "shared-prep"},
+                 hold: false
+               )
+
+      assert with_wt.worktree.branch == "helyx/shared-prep"
+      assert with_wt.cwd == Path.join(with_wt.worktree.path, "nested/pkg")
+      assert with_wt.start_opts[:cwd] == with_wt.cwd
+      assert with_wt.start_opts[:thread_of] == "parent_1"
+    end
+
+    test "folder/1 rejects relative, missing, and non-binary folders", context do
+      assert :ok == Helyx.Coordinator.folder(context.dir)
+      assert {:error, _} = Helyx.Coordinator.folder("relative/path")
+      assert {:error, _} = Helyx.Coordinator.folder(Path.join(context.dir, "nope"))
+      assert {:error, _} = Helyx.Coordinator.folder(nil)
+    end
+  end
+
   defp wait_until(fun, tries \\ 200) do
     cond do
       fun.() -> :ok

@@ -1,7 +1,7 @@
 defmodule Helyx.Coordinator do
   @moduledoc false
 
-  alias Helyx.Session
+  alias Helyx.{Session, Worktree}
 
   @max_id_bytes 64
   @mode_keys [:model, :model_context, :tools]
@@ -67,6 +67,48 @@ defmodule Helyx.Coordinator do
   defp tools?(tools), do: is_nil(tools) or (is_list(tools) and Enum.all?(tools, &is_binary/1))
 
   def id?(id), do: is_binary(id) and byte_size(id) in 1..@max_id_bytes
+
+  def folder(folder) do
+    if is_binary(folder) and Path.type(folder) == :absolute and File.dir?(folder),
+      do: :ok,
+      else: {:error, "the folder must be the absolute path of a folder that exists"}
+  end
+
+  def prepare_start(env, folder, mode_opts, opts \\ []) do
+    with {:ok, worktree} <- create_worktree(opts[:worktree], folder, Keyword.take(opts, [:hold])) do
+      cwd = if worktree, do: Worktree.cwd(worktree), else: folder
+      model = opts[:model] || mode_opts[:model] || env.context.model
+
+      start_opts = [
+        cwd: cwd,
+        model: model,
+        model_context: mode_opts[:model_context],
+        tools: mode_opts[:tools],
+        thread_of: env.context.session_id
+      ]
+
+      {:ok, %{cwd: cwd, model: model, start_opts: start_opts, worktree: worktree}}
+    end
+  end
+
+  defp create_worktree(nil, _folder, _opts), do: {:ok, nil}
+
+  defp create_worktree(worktree, folder, opts),
+    do: Worktree.create(folder, worktree["branch"], worktree["base"], opts)
+
+  def start_session(env, start_opts) do
+    case Helyx.Hub.start_session(env.hub, env.user, start_opts) do
+      {:ok, session} -> {:ok, session}
+      {:error, reason} -> {:error, "the session did not start: " <> text(reason)}
+    end
+  end
+
+  def worktree_error(prefix, text, nil), do: prefix <> text
+
+  def worktree_error(prefix, text, worktree) do
+    prefix <>
+      text <> "; the worktree #{worktree.path} on the branch #{worktree.branch} stays"
+  end
 
   def session(env, id), do: %Session{id: id, core: env.core}
 
