@@ -55,8 +55,7 @@ defmodule Helyx.Transport.WebSocket do
   with the proof of the server token closes with `4401`. A paired client acts
   as the default owner of the Hub. The loopback listener serves `pair.create`,
   `pair.revoke`, and `pair.list`; without `:public` they answer
-  `no_public_listener`. `:hands_lease_ms` is the lease of a hands connection,
-  from 30,000 to 120,000 ms, default `hands_lease_ms/0`.
+  `no_public_listener`.
 
   Shutdown takes at most 20,000 ms: a connection that has not finished its
   upgrade closes at once, and each WebSocket connection gets close `1000`.
@@ -66,16 +65,12 @@ defmodule Helyx.Transport.WebSocket do
 
   @behaviour Plug
 
-  @protocol 17
-  @schema_sha256 "93d34ab476ec2412773ccde96374cebdd4b482108c9c2ca315bb39caacdafd49"
+  @protocol 18
+  @schema_sha256 "c66b11e3d60459431653458253f1bcd8b74a59e1a5c1995a955e236f422cae77"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_webhooks 16
   @max_payload 1_048_576
-
-  @lease_ms 45_000
-  @min_lease_ms 30_000
-  @max_lease_ms 120_000
 
   @doc "The most connections of the server, shared by both listeners."
   @spec max_connections() :: pos_integer()
@@ -87,10 +82,6 @@ defmodule Helyx.Transport.WebSocket do
   """
   @spec tcp_connections() :: pos_integer()
   def tcp_connections, do: @max_connections + 1
-
-  @doc "The lease of a hands connection by default, in milliseconds."
-  @spec hands_lease_ms() :: pos_integer()
-  def hands_lease_ms, do: @lease_ms
 
   @doc "The protocol number of the server."
   @spec protocol() :: pos_integer()
@@ -125,13 +116,11 @@ defmodule Helyx.Transport.WebSocket do
     public = Keyword.get(opts, :public)
     tls = Keyword.get(opts, :tls)
     hub = Keyword.get(opts, :pairing)
-    lease = Keyword.get(opts, :hands_lease_ms, @lease_ms)
     coding = Keyword.get(opts, :coding, false)
     mobile_token = token(Keyword.get(opts, :mobile_bundle_token))
 
     with :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
-         :ok <- lease_option(lease),
          :ok <- coding_option(coding),
          {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle), mobile_token) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
@@ -148,7 +137,6 @@ defmodule Helyx.Transport.WebSocket do
         pairing: nil,
         push: Keyword.get(opts, :push),
         coding: coding,
-        lease_ms: lease,
         gate: nil,
         webhook_gate: nil,
         mobile: mobile
@@ -233,11 +221,10 @@ defmodule Helyx.Transport.WebSocket do
 
   defp start_pairing(_sup, _config, nil, _tls, _hub), do: {:ok, nil}
 
-  defp start_pairing(sup, config, public, tls, hub) do
+  defp start_pairing(sup, _config, public, tls, hub) do
     Supervisor.start_child(
       sup,
-      {Helyx.Transport.WebSocket.Pairing,
-       hub: hub, address: public[:address], pin: tls.pin, lease_ms: config.lease_ms}
+      {Helyx.Transport.WebSocket.Pairing, hub: hub, address: public[:address], pin: tls.pin}
     )
   end
 
@@ -370,9 +357,6 @@ defmodule Helyx.Transport.WebSocket do
     port = public[:port]
     ip?(ip) and is_integer(port) and port in 0..65_535 and is_binary(public[:address])
   end
-
-  defp lease_option(ms) when is_integer(ms) and ms in @min_lease_ms..@max_lease_ms, do: :ok
-  defp lease_option(_ms), do: {:error, :invalid_options}
 
   defp coding_option(coding) when is_boolean(coding), do: :ok
   defp coding_option(_coding), do: {:error, :invalid_options}

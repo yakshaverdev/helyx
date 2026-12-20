@@ -152,7 +152,7 @@ export function Devices({ bridge, copy }: DevicesProps) {
             <div>
               <div className="st">{peer.name}</div>
               <div className="ss">
-                {peer.kind === "hands" ? "Remote hands" : "App"} · {peer.connected ? "Connected" : "Not connected"} · {pairedAgo(peer.created_at, nowSeconds)}
+                App · {peer.connected ? "Connected" : "Not connected"} · {pairedAgo(peer.created_at, nowSeconds)}
               </div>
             </div>
             <button type="button" className="btn quiet" disabled={busy !== null} onClick={() => void revoke(peer)}>

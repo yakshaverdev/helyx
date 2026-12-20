@@ -224,11 +224,10 @@ enum Request {
     },
 }
 
-/// The kind of a paired peer: a client app or a runner of remote hands.
+/// The kind of a paired peer (`"client"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerKind {
     Client,
-    Hands,
 }
 
 impl PeerKind {
@@ -236,7 +235,6 @@ impl PeerKind {
     pub fn parse(kind: &str) -> Result<PeerKind, Invalid> {
         match kind {
             "client" => Ok(PeerKind::Client),
-            "hands" => Ok(PeerKind::Hands),
             _ => Err(Invalid::PeerKind),
         }
     }
@@ -245,7 +243,6 @@ impl PeerKind {
     pub fn as_str(self) -> &'static str {
         match self {
             PeerKind::Client => "client",
-            PeerKind::Hands => "hands",
         }
     }
 }

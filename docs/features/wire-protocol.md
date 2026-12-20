@@ -39,7 +39,7 @@ The same listener serves the webhook of an event subscription: `POST /hooks/<id>
 |---|---|
 | `4400` | a frame that the contract does not allow: a text that the server cannot decode (bad JSON, a text that is not UTF-8, a float out of range, or a text over the decode bounds, see "Bounds"), an unknown `type`, a frame or a part before `welcome`, a `hello` whose `protocol` is not an integer of 0 or more, a part out of order, a request `id` whose reply was not sent, an `ack` of a `seq` that the subscription did not send |
 | `4401` | no `hello` within 5,000 ms, or a missing or wrong proof; under a Hub also a `token` that is not an id, unknown, or revoked; on the public listener a field of the `hello` of the wrong type or size, the proof of the server token, a wrong pairing proof, a link that is expired or used, a pairing whose role or name does not match the link's kind, a wrong peer signature, and a pairing over the peer cap |
-| `4408` | a slow client: a subscription passed its credits (`:slow`), the outbound queue held more than 64 MiB when a frame was added, or no inbound frame or pong for 45,000 ms; a hands connection that answered no `hands.live` within its lease |
+| `4408` | a slow client: a subscription passed its credits (`:slow`), the outbound queue held more than 64 MiB when a frame was added, or no inbound frame or pong for 45,000 ms |
 | `4413` | an inbound frame joined from parts over 25 MiB |
 | `1002`, `1008` | a WebSocket frame that RFC 6455 does not allow, such as a continuation with no frame before it (`1002`) or an empty continuation that is not the last (`1008`): the WebSocket server closes |
 | `1011` | a crash of the connection process from a bug: the WebSocket server closes |
@@ -97,21 +97,19 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `compact` | `{session, text?}`: the instructions, default `""` | `{}`; a provider that keeps no history gives a `notice` event | `session_not_found`, `text_too_large`, `invalid_utf8`, `turn_running`, and under a Hub `forbidden` |
 | `answer` | `{session, ask_id, answer, actor?}`: `ask_id` is the id of an `ask` event; `actor` is as in `prompt`, and `ask_end` carries it; `answer` is a JSON object of at most 16,384 bytes; a frame over the decode bounds ("Bounds") closes with `4400` before the op is known | `{}`; the first answer to an open ask goes to its call, and every client gets `ask_end`; an id that is not open gets `not_waiting` | `session_not_found`, `invalid_answer`, `not_waiting`, and under a Hub `forbidden` |
 | `stop` | `{session}` | `{}` after the session ended: a running turn aborts first, as at `abort`, then the session stops and every subscription of it gets `session_end` with `stopped`. A stopped session frees its place in the live-session cap and can be resumed from `Helyx.Store`. The answer is `{}` also when a handle of the session was not released: the wire does not carry the stop report of `Helyx.Sessions.stop/1` (#752) | `session_not_found`, and under a Hub `forbidden` |
-| `pair.create` | `{kind, name}`: `kind` is `"hands"` or `"client"`, `name` a name | `{link, expires_ms}`; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `too_many_links`, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
-| `pair.revoke` | `{kind, name}`: `kind` is `"hands"` or `"client"` | `{}`; deletes the peer and closes its connection; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
+| `pair.create` | `{kind, name}`: `kind` is `"client"`, `name` a name | `{link, expires_ms}`; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `too_many_links`, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
+| `pair.revoke` | `{kind, name}`: `kind` is `"client"` | `{}`; deletes the peer and closes its connection; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
 | `pair.list` | `{}` | `{peers: [peer]}`, by kind and name; served only on the loopback listener, on a connection that proved the server token | `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
 | `records.subscribe` | `{}` | `{records: [record], more}`, ordered: the sessions that wait for the user first, then by `active_at`, newest first, then by session id; the page and every live record beside it, at most `Helyx.Hub.RecordFeed.max_reply/0`, and `more` says that the user owns more | `unknown_op` on a server with no Hub, `too_many_subscriptions` for a second subscription on the connection |
 | `records.unsubscribe` | `{}` | `{}` | `unknown_sub` |
-
-A `hands.register` is a `req` of a connection whose `hello` had the role `hands`, and its result is `{lease_ms}`. Its errors are `bad_params` and `unknown_op` on a client connection. A registration with another name than the `hello`, or a `hello` that the pairing does not accept, closes with `4401`. `hands.live` is a `req` that the server sends on a hands connection; the runner answers with `{seq}`.
 
 ### The public listener
 
 `helyx serve --public <host>:<port>` starts a second listener of the same wire with TLS 1.3 only (`docs/features/pairing.md`). The loopback listener and `server.json` stay as they are. The host is the address that a link carries, and the listener binds every interface.
 
 - A `hello` on the public listener proves a pairing link or a paired key: `pair` with `{proof, public_key, signature}`, or `signature` alone. It never accepts the proof of the server token: such a `hello` closes with `4401`.
-- A `hello` of a runner has the role `hands` and its name in `runner`; one of a client app has the role `client` and its name in `client`. A paired client acts as the default owner of the Hub (`docs/features/pairing.md`).
-- Every field of a public `hello` is checked for type and size before any other work: the role `hands` with a `runner` that is a name, or the role `client` with a `client` that is a name, and one handshake of parts of 32 or 64 decoded bytes. A bad field closes that connection with `4401`; the other connections keep serving.
+- A `hello` of a client app has the role `client` and its name in `client`. A paired client acts as the default owner of the Hub (`docs/features/pairing.md`).
+- Every field of a public `hello` is checked for type and size before any other work: the role `client` with a `client` that is a name, and one handshake of parts of 32 or 64 decoded bytes. A bad field closes that connection with `4401`; the other connections keep serving.
 - The `challenge` and its nonce are the same as on the loopback listener. The proof of a pairing is rule O1 with the bootstrap token of the link in place of the server token.
 - The signature of both handshakes is Ed25519 over the signature text: the context text `helyx-handshake-v1`, the 32 bytes of the nonce, the pin of the server, the kind, and the name, in that order, each preceded by its length as a 32-bit big-endian integer (`Helyx.Transport.WebSocket.Pairing.signature_text/4`). A signature made for one server, one kind, or one name is of no use at another.
 - A Hub that is busy or gives no answer to a pairing closes with `4503`; the peer connects again later.
@@ -194,7 +192,7 @@ The schema below is the contract. The test of #660 computes the SHA-256 of the l
 
 <!-- wire-schema:start -->
 ```text
-protocol 17
+protocol 18
 
 notation: {k: T} an object; k? may be absent (absent = null or false);
   T | U either; [T] a list; "x" that string; int a JSON integer >= 0;
@@ -204,7 +202,7 @@ notation: {k: T} an object; k? may be absent (absent = null or false);
 
 # client to server
 hello   = {type: "hello", protocol: int, proof?: base64, token?: id,
-           role?: "client" | "hands", runner?: name, client?: name,
+           role?: "client", client?: name,
            pair?: {proof: base64, public_key: base64, signature: base64},
            signature?: base64}
 req     = {type: "req", id: id, op: op, params: object}
@@ -287,8 +285,8 @@ interaction_mode       = "default" | "plan"
 params.compact         = {session: string, text?: string}
 params.stop            = {session: string}
 params.answer          = {session: string, ask_id: string, answer: object, actor?: actor}
-params.pair.create     = {kind: "hands" | "client", name: name}
-params.pair.revoke     = {kind: "hands" | "client", name: name}
+params.pair.create     = {kind: "client", name: name}
+params.pair.revoke     = {kind: "client", name: name}
 params.pair.list       = {}
 product_origin         = {kind: "product", id: string}
 params.hub.me              = {}
@@ -404,7 +402,7 @@ provider      = {id: string, kind: "api" | "harness", available: bool, models: [
 model_info    = {id: string, display_name: string, billing: "subscription" | "api",
                  context_window: int | null, effort_levels: [string],
                  default_effort: string | null}
-peer          = {kind: "hands" | "client", name: name, created_at: int, connected: bool}
+peer          = {kind: "client", name: name, created_at: int, connected: bool}
 worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
                  ahead: int | null, behind: int | null}
 git_file      = {path: string, status: "added" | "modified" | "deleted" | "untracked",
@@ -498,15 +496,6 @@ usage = {input: int, output: int, cache_read: int, cache_write: int,
 # the envelope of a UI block; each other key is a field of its kind
 ui_block = {kind: name, text: string, cut?: bool, *: json}
 
-# on a hands connection (hello role "hands"); the ops of the hands namespace
-hands.register (client) = {type: "req", op: "hands.register",
-                           params: {runner: name, folder: string}}
-result.hands.register   = {lease_ms: int}
-# the server sends this req; the runner answers with result.hands.live
-hands.live (server)     = {type: "req", op: "hands.live",
-                           params: {seq: int, ack: int}}
-result.hands.live       = {seq: int}
-
 # order rules (a schema cannot show them; a change needs a new protocol number)
 O1 challenge is the first server frame, once; hello is the first client
    frame; the server sends nothing but challenge before hello and nothing but
@@ -572,6 +561,7 @@ What this doc does not pin down for an implementation that does not run on the B
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
 23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17. Protocol 17 later adds, with no new number, fields that a client may ignore or leave out: `model_info` of `provider`, the `effort` param of `start` and `set_model`, and the `icon` of a Hub project; and the operations `voice.synthesize`, `push.register`, `push.unregister`, `files.tree`, and `files.read` (#984, #985), and the local wall-clock rule of a Hub schedule, `timezone`, `local_time`, and `weekdays` (#915), which a server before them answers with `unknown_op` and `bad_params`.
+24. **Protocol 17** (2026-12-20, ADR 0016 §2 retirement). Protocol 18 removes the retired ADR 0012 remote-hands runner wire surface: `role: "hands"`, `runner` in `hello`, peer kind `"hands"` in `pair.create`, `pair.revoke`, and `peer`, and the `hands.register` / `hands.live` lease protocol. A client of protocol 17 gets `refused` and close `4426`, and the fixtures name protocol 18.
 
 ## Bounds
 

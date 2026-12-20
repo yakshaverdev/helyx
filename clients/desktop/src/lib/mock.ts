@@ -462,7 +462,7 @@ export function createMockBridge(): Bridge {
   const { threads, facts, views } = seed();
   const peers: PairedPeer[] = [
     { kind: "client", name: "iphone", created_at: now() - 12 * 86_400, connected: true },
-    { kind: "hands", name: "build_box", created_at: now() - 3 * 86_400, connected: false },
+    { kind: "client", name: "macbook", created_at: now() - 3 * 86_400, connected: false },
   ];
   const full = ["Low", "Medium", "High", "Max"];
   const mid = ["Low", "Medium", "High"];

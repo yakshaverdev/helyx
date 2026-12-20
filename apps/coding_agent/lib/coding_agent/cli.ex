@@ -7,7 +7,7 @@ defmodule CodingAgent.CLI do
   helyx --session id [-p prompt]
   helyx --list [--all] [directory]
   helyx serve [--host ip] [--port n] [--public host:port] [--model provider/model]
-  helyx pair (--runner name | --client name)
+  helyx pair --client name
   helyx --app code [directory] | helyx code [directory]
   helyx new name [--dir path] [--platforms list] [--plugins list]
   helyx --version | --help
@@ -63,9 +63,6 @@ defmodule CodingAgent.CLI do
     public:
       {:string, "--public host:port",
        "with serve, a second listener of the wire with TLS, the address a link carries"},
-    runner:
-      {:string, "--runner name",
-       "with pair, the name of the runner, 1 to 64 bytes of a-z, 0-9, and _"},
     client:
       {:string, "--client name",
        "with pair, the name of a client app, 1 to 64 bytes of a-z, 0-9, and _"},
@@ -117,7 +114,6 @@ defmodule CodingAgent.CLI do
     host: :serve,
     port: :serve,
     public: :serve,
-    runner: :pair,
     client: :pair,
     dir: :new_product,
     platforms: :new_product,

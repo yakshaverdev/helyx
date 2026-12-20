@@ -17,7 +17,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 /// The protocol number of this client.
-pub const PROTOCOL: u64 = 17;
+pub const PROTOCOL: u64 = 18;
 
 /// The context text that both pairing handshakes sign.
 pub const CONTEXT: &str = "helyx-handshake-v1";

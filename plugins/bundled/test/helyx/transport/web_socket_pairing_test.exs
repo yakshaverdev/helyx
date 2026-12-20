@@ -1,7 +1,6 @@
 defmodule Helyx.Transport.WebSocket.PairingTest do
-  # The links, the pairing operations, the two handshakes, and the
-  # registration of a hands connection (`docs/features/remote-hands.md`,
-  # "Pairing and the public listener", "Registration and lease").
+  # The links, the pairing operations, and the two handshakes
+  # (`docs/features/pairing.md`).
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
@@ -24,7 +23,10 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
 
     hub =
       start_supervised!(
-        Supervisor.child_spec({Hub, core: core, default_owner: "owner"}, id: :hub)
+        Supervisor.child_spec(
+          {Hub, core: core, default_owner: "owner", server_token: fn -> @token end},
+          id: :hub
+        )
       )
 
     public = [ip: {127, 0, 0, 1}, port: 0, address: "127.0.0.1:0"]
@@ -35,7 +37,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
          [
            core: core,
            port: 0,
-           token: @token,
+           authority: Hub.authority(hub),
            public: public,
            tls: tls,
            pairing: hub
@@ -57,7 +59,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
     socket = WireClient.open(context.loop, @token)
 
     %{"ok" => true, "result" => %{"link" => link, "expires_ms" => expires_ms}} =
-      WireClient.request(socket, "1", "pair.create", %{"kind" => "hands", "name" => name})
+      WireClient.request(socket, "1", "pair.create", %{"kind" => "client", "name" => name})
 
     :gen_tcp.close(socket)
     {link, expires_ms}
@@ -82,7 +84,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       "type" => "hello",
       "protocol" => WebSocket.protocol(),
       "role" => parts["k"],
-      "runner" => parts["n"],
+      "client" => parts["n"],
       "pair" => %{
         "proof" =>
           Base.encode64(:crypto.mac(:hmac, :sha256, :crypto.hash(:sha256, token), nonce_bytes)),
@@ -104,39 +106,15 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
 
   defp signature_hello(nonce, pin, {_public_key, private_key}, name) do
     nonce_bytes = Base.decode64!(nonce)
-    text = Pairing.signature_text(pin, "hands", name, nonce_bytes)
+    text = Pairing.signature_text(pin, "client", name, nonce_bytes)
 
     %{
       "type" => "hello",
       "protocol" => WebSocket.protocol(),
-      "role" => "hands",
-      "runner" => name,
+      "role" => "client",
+      "client" => name,
       "signature" => Base.encode64(:crypto.sign(:eddsa, :none, text, [private_key, :ed25519]))
     }
-  end
-
-  # The next frame of the server, with a WebSocket ping skipped.
-  defp next(socket) do
-    case TlsClient.recv(socket) do
-      {:ping, _payload} -> next(socket)
-      frame -> frame
-    end
-  end
-
-  defp pairing(context) do
-    children = Supervisor.which_children(context.transport)
-    {_, pid, :worker, _} = List.keyfind(children, Pairing, 0)
-    pid
-  end
-
-  defp conn_state(context, name) do
-    %{connections: connections} = :sys.get_state(pairing(context))
-    {conn, _monitor} = Map.fetch!(connections, {"hands", name})
-
-    {_socket, %{connection: %Bandit.WebSocket.Connection{websock_state: state}}} =
-      :sys.get_state(conn)
-
-    state
   end
 
   describe "the pairing operations on the loopback listener" do
@@ -148,7 +126,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
 
       assert expires_ms == Pairing.link_ms()
 
-      assert %{"a" => "127.0.0.1:0", "p" => pin, "k" => "hands", "n" => "mac", "t" => token} =
+      assert %{"a" => "127.0.0.1:0", "p" => pin, "k" => "client", "n" => "mac", "t" => token} =
                link_parts(link)
 
       assert pin == tls.pin
@@ -166,11 +144,11 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       %{"ok" => true, "result" => %{"peers" => [peer_row]}} =
         WireClient.request(socket, "2", "pair.list", %{})
 
-      assert %{"kind" => "hands", "name" => "mac", "connected" => true} = peer_row
+      assert %{"kind" => "client", "name" => "mac", "connected" => true} = peer_row
 
       assert %{"ok" => true, "result" => %{}} =
                WireClient.request(socket, "3", "pair.revoke", %{
-                 "kind" => "hands",
+                 "kind" => "client",
                  "name" => "mac"
                })
 
@@ -188,13 +166,13 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
         TlsClient.open(context.port, context.tls.pin, hello(link))
 
       # The operator path deletes the row and does not own the connection.
-      assert :ok = Hub.revoke_peer(context.hub, "hands", "mac")
+      assert :ok = Hub.revoke_peer(context.hub, "client", "mac")
 
       socket = WireClient.open(context.loop, @token)
 
       assert %{"ok" => true, "result" => %{}} =
                WireClient.request(socket, "1", "pair.revoke", %{
-                 "kind" => "hands",
+                 "kind" => "client",
                  "name" => "mac"
                })
 
@@ -202,15 +180,17 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       :gen_tcp.close(socket)
     end
 
-    test "pair.create with a bad name or kind answers bad_params", context do
+    test "pair.create with a bad name or kind (including retired hands) answers bad_params",
+         context do
       socket = WireClient.open(context.loop, @token)
 
       for params <- [
-            %{"kind" => "hands", "name" => "Mac"},
-            %{"kind" => "hands", "name" => "maç"},
-            %{"kind" => "hands", "name" => String.duplicate("a", 65)},
+            %{"kind" => "client", "name" => "Mac"},
+            %{"kind" => "client", "name" => "maç"},
+            %{"kind" => "client", "name" => String.duplicate("a", 65)},
+            %{"kind" => "hands", "name" => "mac"},
             %{"kind" => "robot", "name" => "mac"},
-            %{"kind" => "hands", "name" => "mac", "extra" => true}
+            %{"kind" => "client", "name" => "mac", "extra" => true}
           ] do
         assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
                  WireClient.request(socket, "1", "pair.create", params)
@@ -219,9 +199,27 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       # A name of 64 bytes is the longest that fits.
       assert %{"ok" => true, "result" => %{"link" => _link}} =
                WireClient.request(socket, "2", "pair.create", %{
-                 "kind" => "hands",
+                 "kind" => "client",
                  "name" => String.duplicate("a", 64)
                })
+
+      :gen_tcp.close(socket)
+    end
+
+    test "pair.list filters out any legacy hands rows stored in Hub", context do
+      legacy = %{
+        kind: "hands",
+        name: "old_runner",
+        public_key: :crypto.strong_rand_bytes(32),
+        created_at: 0
+      }
+
+      assert :ok = Hub.put_peer(context.hub, legacy, Hub.max_peers())
+
+      socket = WireClient.open(context.loop, @token)
+
+      assert %{"ok" => true, "result" => %{"peers" => []}} =
+               WireClient.request(socket, "1", "pair.list", %{})
 
       :gen_tcp.close(socket)
     end
@@ -241,10 +239,14 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       Enum.each(public, &:ssl.close/1)
     end
 
-    test "pair.revoke with a kind or name that is not a string is bad_params", context do
+    test "pair.revoke with a kind or name that is not valid is bad_params", context do
       socket = WireClient.open(context.loop, @token)
 
-      for params <- [%{"kind" => 1, "name" => 2}, %{"kind" => "hands", "name" => 2}] do
+      for params <- [
+            %{"kind" => 1, "name" => 2},
+            %{"kind" => "client", "name" => 2},
+            %{"kind" => "hands", "name" => "mac"}
+          ] do
         assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
                  WireClient.request(socket, "1", "pair.revoke", params)
       end
@@ -262,7 +264,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
 
       assert %{"ok" => false, "error" => %{"code" => "no_public_listener"}} =
                WireClient.request(socket, "1", "pair.create", %{
-                 "kind" => "hands",
+                 "kind" => "client",
                  "name" => "mac"
                })
 
@@ -315,7 +317,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
 
       assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
                WireClient.request(socket, "1", "pair.create", %{
-                 "kind" => "hands",
+                 "kind" => "client",
                  "name" => "mac"
                })
 
@@ -325,7 +327,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
 
       assert %{"ok" => true, "result" => %{"link" => _link}} =
                WireClient.request(server, "2", "pair.create", %{
-                 "kind" => "hands",
+                 "kind" => "client",
                  "name" => "mac"
                })
 
@@ -341,13 +343,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       {socket, reply, keys} = pair(context, link)
       assert {:frame, %{"type" => "welcome"}} = reply
 
-      assert %{"ok" => true, "result" => %{"lease_ms" => lease}} =
-               TlsClient.request(socket, "1", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
-      assert lease == WebSocket.hands_lease_ms()
+      assert %{"ok" => true} = TlsClient.request(socket, "1", "sessions.live", %{})
       :ssl.close(socket)
 
       {second, reply} =
@@ -356,13 +352,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
         end)
 
       assert {:frame, %{"type" => "welcome"}} = reply
-
-      assert %{"ok" => true, "result" => %{"lease_ms" => _lease}} =
-               TlsClient.request(second, "2", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
+      assert %{"ok" => true} = TlsClient.request(second, "2", "sessions.live", %{})
       :ssl.close(second)
     end
 
@@ -393,8 +383,8 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           %{
             "type" => "hello",
             "protocol" => WebSocket.protocol(),
-            "role" => "hands",
-            "runner" => "mac",
+            "role" => "client",
+            "client" => "mac",
             "signature" =>
               Base.encode64(
                 :crypto.sign(:eddsa, :none, Base.decode64!(nonce), [private, :ed25519])
@@ -440,15 +430,15 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       assert {:close, 4401} = reply
     end
 
-    test "a bad hello closes only that connection", context do
+    test "a bad hello (including retired role hands) closes only that connection", context do
       for hello <- [
             %{"role" => "client", "signature" => "AAAA"},
             %{
               "role" => "hands",
-              "runner" => 12,
+              "runner" => "mac",
               "pair" => %{"proof" => "AAAA", "public_key" => "AAAA", "signature" => "AAAA"}
             },
-            %{"role" => "hands", "runner" => "mac", "pair" => "AAAA"}
+            %{"role" => "client", "client" => "mac", "pair" => "AAAA"}
           ] do
         {:ok, socket} = TlsClient.upgrade(context.port, context.tls.pin)
         TlsClient.challenge(socket)
@@ -460,6 +450,17 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
 
         assert {:close, 4401} = TlsClient.until_close(socket)
       end
+
+      # Loopback listener also rejects role: "hands" with 4400.
+      {:ok, loop_bad} = WireClient.upgrade(context.loop)
+      nonce = WireClient.challenge(loop_bad)
+
+      WireClient.send_frame(
+        loop_bad,
+        Map.merge(WireClient.hello(nonce, @token), %{"role" => "hands", "runner" => "mac"})
+      )
+
+      assert {:close, 4400} = WireClient.until_close(loop_bad)
 
       # The loopback listener of the same transport still answers.
       loop = WireClient.open(context.loop, @token)
@@ -495,7 +496,10 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
         TlsClient.open(context.port, tls.pin, hello(link))
 
       assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
-               TlsClient.request(socket, "1", "pair.create", %{"kind" => "hands", "name" => "mac"})
+               TlsClient.request(socket, "1", "pair.create", %{
+                 "kind" => "client",
+                 "name" => "mac"
+               })
 
       :ssl.close(socket)
     end
@@ -506,131 +510,6 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       {_, public_gate, :worker, _} = List.keyfind(children, :public_gate, 0)
       assert loop_gate != public_gate
       assert WebSocket.max_connections() == 64
-    end
-  end
-
-  describe "the hands registration" do
-    setup context, do: serve(context, hands_lease_ms: 30_000)
-
-    test "a registration with another name than the hello closes with 4401", context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link)
-
-      TlsClient.send_frame(socket, %{
-        "type" => "req",
-        "id" => "1",
-        "op" => "hands.register",
-        "params" => %{"runner" => "other", "folder" => "/tmp/project"}
-      })
-
-      assert {:close, 4401} = TlsClient.until_close(socket)
-    end
-
-    test "a second registration on one connection is bad_params", context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link)
-
-      assert %{"ok" => true} =
-               TlsClient.request(socket, "1", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
-      assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
-               TlsClient.request(socket, "2", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
-      :ssl.close(socket)
-    end
-
-    test "a second registration of a name closes the first connection", %{tls: tls} = context do
-      {link, _expires} = link(context)
-      {first, {:frame, %{"type" => "welcome"}}, keys} = pair(context, link)
-
-      assert %{"ok" => true} =
-               TlsClient.request(first, "1", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
-      {second, {:frame, %{"type" => "welcome"}}} =
-        TlsClient.open(context.port, tls.pin, fn nonce ->
-          signature_hello(nonce, tls.pin, keys, "mac")
-        end)
-
-      assert {:close, 4401} = TlsClient.until_close(first)
-
-      assert %{"ok" => true} =
-               TlsClient.request(second, "2", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
-      :ssl.close(second)
-    end
-
-    test "a client operation on a hands connection is unknown_op", context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link)
-
-      assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
-               TlsClient.request(socket, "1", "sessions.live", %{})
-
-      assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
-               TlsClient.request(socket, "2", "subscribe", %{"session" => "AAAAAAAAAAAA"})
-
-      :ssl.close(socket)
-    end
-
-    test "an answer to no open hands.live does not renew the lease", context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link)
-
-      assert %{"ok" => true} =
-               TlsClient.request(socket, "1", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
-      before = conn_state(context, "mac")
-      assert before.live_id == nil
-
-      TlsClient.send_frame(socket, %{
-        "type" => "res",
-        "id" => "hands.live:0",
-        "ok" => true,
-        "result" => %{"seq" => 0}
-      })
-
-      # A request after it proves that the connection took the answer; the
-      # frames of one connection keep their order.
-      assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
-               TlsClient.request(socket, "2", "sessions.live", %{})
-
-      after_answer = conn_state(context, "mac")
-      assert after_answer.lease_at == before.lease_at
-
-      :ssl.close(socket)
-    end
-
-    @tag :slow
-    test "the lease closes a runner that answers no hands.live", context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link)
-
-      assert %{"ok" => true} =
-               TlsClient.request(socket, "1", "hands.register", %{
-                 "runner" => "mac",
-                 "folder" => "/tmp/project"
-               })
-
-      # The server asks for liveness, and the runner sends no answer. The
-      # connection is silent past the HTTP request bound of the public
-      # listener; the lease, not that bound, closes it.
-      assert {:frame, %{"type" => "req", "op" => "hands.live"}} = next(socket)
-      assert {:close, 4408} = TlsClient.until_close(socket)
     end
   end
 
@@ -646,11 +525,10 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           hub: context.hub,
           address: "127.0.0.1:0",
           pin: context.tls.pin,
-          lease_ms: WebSocket.hands_lease_ms(),
           clock: fn -> :counters.get(clock, 1) end
         )
 
-      {:ok, %{"link" => link}} = Pairing.create(pairing, "hands", "mac")
+      {:ok, %{"link" => link}} = Pairing.create(pairing, "client", "mac")
       nonce = :crypto.strong_rand_bytes(32)
       {hello, _keys} = pair_hello(Base.encode64(nonce), link)
 
@@ -666,15 +544,14 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           hub: context.hub,
           address: "127.0.0.1:0",
           pin: context.tls.pin,
-          lease_ms: WebSocket.hands_lease_ms(),
           clock: fn -> 0 end
         )
 
       for n <- 1..Pairing.max_links() do
-        assert {:ok, %{"link" => _link}} = Pairing.create(pairing, "hands", "mac#{n}")
+        assert {:ok, %{"link" => _link}} = Pairing.create(pairing, "client", "mac#{n}")
       end
 
-      assert Pairing.create(pairing, "hands", "one_too_many") == {:error, :too_many_links}
+      assert Pairing.create(pairing, "client", "one_too_many") == {:error, :too_many_links}
     end
   end
 
@@ -687,11 +564,10 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           hub: :no_such_hub,
           address: "127.0.0.1:0",
           pin: context.tls.pin,
-          lease_ms: WebSocket.hands_lease_ms(),
           clock: fn -> 0 end
         )
 
-      {:ok, %{"link" => link}} = Pairing.create(pairing, "hands", "mac")
+      {:ok, %{"link" => link}} = Pairing.create(pairing, "client", "mac")
       nonce = :crypto.strong_rand_bytes(32)
       {hello, _keys} = pair_hello(Base.encode64(nonce), link)
 
@@ -704,11 +580,10 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           hub: context.hub,
           address: "127.0.0.1:0",
           pin: context.tls.pin,
-          lease_ms: WebSocket.hands_lease_ms(),
           clock: fn -> 0 end
         )
 
-      {:ok, %{"link" => link}} = Pairing.create(pairing, "hands", "mac")
+      {:ok, %{"link" => link}} = Pairing.create(pairing, "client", "mac")
       nonce = :crypto.strong_rand_bytes(32)
       {hello, _keys} = pair_hello(Base.encode64(nonce), link)
 
@@ -730,7 +605,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       nonce2 = :crypto.strong_rand_bytes(32)
       {hello2, _keys2} = pair_hello(Base.encode64(nonce2), link)
 
-      assert {:ok, "hands", "mac"} = Pairing.hello(pairing, nonce2, hello2, self())
+      assert {:ok, "client", "mac"} = Pairing.hello(pairing, nonce2, hello2, self())
     end
 
     test "the link hash is out of the state and out of a crash report", context do
@@ -739,18 +614,14 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           hub: context.hub,
           address: "127.0.0.1:0",
           pin: context.tls.pin,
-          lease_ms: WebSocket.hands_lease_ms(),
           clock: fn -> 0 end
         )
 
-      {:ok, %{"link" => link}} = Pairing.create(pairing, "hands", "mac")
       {:ok, %{"link" => client_link}} = Pairing.create(pairing, "client", "phone")
-      %{"t" => token} = link_parts(link)
       %{"t" => client_token} = link_parts(client_link)
-      hash = Base.encode16(:crypto.hash(:sha256, token))
       client_hash = Base.encode16(:crypto.hash(:sha256, client_token))
 
-      for secret <- [token, client_token, hash, client_hash] do
+      for secret <- [client_token, client_hash] do
         refute inspect(:sys.get_state(pairing)) =~ secret
       end
 
@@ -762,7 +633,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           assert_receive {:EXIT, ^pairing, _reason}
         end)
 
-      for secret <- [token, client_token, hash, client_hash] do
+      for secret <- [client_token, client_hash] do
         refute log =~ secret
       end
     end

@@ -1,20 +1,17 @@
 defmodule Helyx.Transport.WebSocket.Pairing do
   @moduledoc """
-  The pairing of a runner of the public listener, and the hands registrations
-  on it.
+  The pairing of remote clients on the public listener.
 
   This process owns the pending links, as a closure of the SHA-256 of their
-  bootstrap tokens, the connection of each paired runner, and the lease of
-  each hands registration. The closure keeps the hash out of a crash report
-  or an `inspect` of the state. It reads and writes the peer rows of
-  `Helyx.Hub`; it stores no secret of a peer and no bootstrap token. A link
-  is valid for `link_ms/0` and for one successful pairing; at most
-  `max_links/0` links wait.
+  bootstrap tokens, and the connection of each paired client. The closure keeps
+  the hash out of a crash report or an `inspect` of the state. It reads and
+  writes the peer rows of `Helyx.Hub`; it stores no secret of a peer and no
+  bootstrap token. A link is valid for `link_ms/0` and for one successful
+  pairing; at most `max_links/0` links wait.
 
   The link is `helyx-pair:1:<base64url of the JSON {a, t, p, k, n}>`: the
-  address, the bootstrap token, the pin, the kind, and the name. A link of
-  the kind `hands` pairs a runner; one of the kind `client` pairs a client
-  app, which then acts as the default owner of the Hub.
+  address, the bootstrap token, the pin, the kind (`client`), and the name. A
+  paired client app acts as the default owner of the Hub.
   """
 
   use GenServer
@@ -24,12 +21,11 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   @link_ms 600_000
   @max_links 16
   @prefix "helyx-pair:1:"
-  @kinds ["hands", "client"]
+  @kinds ["client"]
   @b64_32 44
   @b64_64 88
   @context "helyx-handshake-v1"
   @name_bytes 64
-  @folder_bytes 4_096
 
   # Exceeds Hub call timeout so `4503` reaches the connection before our caller times out.
   @call_margin_ms 1_000
@@ -50,13 +46,9 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   @spec call_ms() :: pos_integer()
   def call_ms, do: Hub.call_ms() + @call_margin_ms
 
-  @doc "The most bytes of the name of a runner."
+  @doc "The most bytes of the name of a peer."
   @spec name_bytes() :: pos_integer()
   def name_bytes, do: @name_bytes
-
-  @doc "The most bytes of the folder of a runner."
-  @spec max_folder_bytes() :: pos_integer()
-  def max_folder_bytes, do: @folder_bytes
 
   @doc """
   Whether `name` is 1 to `name_bytes/0` bytes of a-z, 0-9, and `_`. One
@@ -80,16 +72,12 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   defp part(value), do: <<byte_size(value)::32, value::binary>>
 
   @doc """
-  Whether a `hello` of the public listener has the fields of a peer: the role
-  `hands` with a runner name, or the role `client` with a client name, and
-  one handshake with parts of the right type and size. The caller checks
-  this before any other work on the frame.
+  Whether a `hello` of the public listener has the fields of a paired client:
+  the role `client` with a client name and one handshake with parts of the
+  right type and size. The caller checks this before any other work on the
+  frame.
   """
   @spec valid_hello?(term()) :: boolean()
-  def valid_hello?(%{"role" => "hands", "runner" => name} = hello) do
-    name?(name) and handshake?(hello)
-  end
-
   def valid_hello?(%{"role" => "client", "client" => name} = hello) do
     name?(name) and handshake?(hello)
   end
@@ -183,15 +171,6 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   def hello(pairing, nonce, hello, connection),
     do: GenServer.call(pairing, {:hello, nonce, hello, connection}, call_ms())
 
-  @doc """
-  The registration of a hands connection: the answer `{:ok, lease_ms}` when
-  the name is the name of its `hello`, else `{:error, :unauthorized}`.
-  """
-  @spec register_hands(GenServer.server(), pid(), String.t()) ::
-          {:ok, pos_integer()} | {:error, :unauthorized}
-  def register_hands(pairing, connection, name),
-    do: GenServer.call(pairing, {:register_hands, connection, name}, call_ms())
-
   @impl true
   def init(opts) do
     {:ok,
@@ -199,7 +178,6 @@ defmodule Helyx.Transport.WebSocket.Pairing do
        hub: Keyword.fetch!(opts, :hub),
        address: Keyword.fetch!(opts, :address),
        pin: Keyword.fetch!(opts, :pin),
-       lease_ms: Keyword.fetch!(opts, :lease_ms),
        clock: Keyword.get(opts, :clock, &now/0),
        links: [],
        connections: %{}
@@ -248,14 +226,14 @@ defmodule Helyx.Transport.WebSocket.Pairing do
     case hub(fn -> Hub.peers(state.hub) end) do
       {:ok, peers} ->
         items =
-          Enum.map(peers, fn peer ->
+          for peer <- peers, peer.kind in @kinds do
             %{
               "kind" => peer.kind,
               "name" => peer.name,
               "created_at" => peer.created_at,
               "connected" => Map.has_key?(state.connections, {peer.kind, peer.name})
             }
-          end)
+          end
 
         {:reply, {:ok, items}, state}
 
@@ -269,16 +247,6 @@ defmodule Helyx.Transport.WebSocket.Pairing do
       handshake(state, nonce, hello, connection, caller)
     else
       {:reply, {:close, 4401}, state}
-    end
-  end
-
-  def handle_call({:register_hands, connection, name}, _from, state) do
-    case state.connections do
-      %{{"hands", ^name} => {^connection, _monitor}} ->
-        {:reply, {:ok, state.lease_ms}, state}
-
-      _other ->
-        {:reply, {:error, :unauthorized}, state}
     end
   end
 
@@ -298,7 +266,6 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   defp handshake(state, nonce, %{"signature" => signature} = hello, connection, _caller),
     do: paired(state, nonce, hello["role"], peer_name(hello), signature, connection)
 
-  defp peer_name(%{"role" => "hands", "runner" => name}), do: name
   defp peer_name(%{"role" => "client", "client" => name}), do: name
 
   defp pair(state, nonce, kind, name, pair, connection, caller) do

@@ -1157,7 +1157,6 @@ defmodule CodingAgent.ServeTest do
           {["--port", "1"], "--port needs serve"},
           {["--host", "::1", dir], "--host needs serve"},
           {["--public", "127.0.0.1:1", dir], "--public needs serve"},
-          {["--runner", "mac", dir], "--runner needs pair"},
           {["--client", "phone", dir], "--client needs pair"},
           {["serve", "x"], ~s(serve takes no directory argument, got: ["x"])},
           {["serve", "--port", "65536"], "--port takes 0 to 65535, got: 65536"},
@@ -1171,23 +1170,16 @@ defmodule CodingAgent.ServeTest do
            ~s(--public takes host:port, got: "127.0.0.1:0")},
           {["serve", "--public", "exa_mple.com:8443"],
            ~s(--public takes host:port, got: "exa_mple.com:8443")},
-          {["serve", "--runner", "mac"], "--runner does not combine with serve"},
+          {["serve", "--client", "phone"], "--client does not combine with serve"},
           {["serve", "--resume"], "--resume does not combine with serve"},
           {["serve", "-p", "x"], "--print does not combine with serve"},
-          {["pair"], "pair needs --runner name or --client name"},
+          {["pair"], "pair needs --client name"},
           {["pair", "x"], ~s(pair takes no directory argument, got: ["x"])},
-          {["pair", "--runner", "Mac"],
-           ~s(--runner takes 1 to 64 bytes of a-z, 0-9, and _, got: "Mac")},
-          {["pair", "--runner", String.duplicate("a", 65)],
-           "--runner takes 1 to 64 bytes of a-z, 0-9, and _, got: " <>
-             inspect(String.duplicate("a", 65))},
           {["pair", "--client", "Phone"],
            ~s(--client takes 1 to 64 bytes of a-z, 0-9, and _, got: "Phone")},
           {["pair", "--client", String.duplicate("a", 65)],
            "--client takes 1 to 64 bytes of a-z, 0-9, and _, got: " <>
              inspect(String.duplicate("a", 65))},
-          {["pair", "--runner", "mac", "--client", "phone"],
-           "--runner does not combine with --client"},
           {["pair", "--model", "fake/echo"], "--model does not combine with pair"}
         ] do
       assert capture_io(:stderr, fn -> assert CLI.main(argv) == 1 end) == "helyx: #{text}\n"
@@ -1196,8 +1188,8 @@ defmodule CodingAgent.ServeTest do
     refute File.exists?(sessions)
   end
 
-  # The second listener of the wire and the link of a runner
-  # (`docs/features/remote-hands.md`, "Pairing and the public listener").
+  # The second listener of the wire and the link of a client
+  # (`docs/features/pairing.md`, "Public listener").
   test "--public starts a TLS listener on every interface, and helyx pair prints one link", %{
     sessions: sessions,
     server_file: file
@@ -1210,27 +1202,17 @@ defmodule CodingAgent.ServeTest do
     assert (File.stat!(Path.join(tls, "key.pem")).mode &&& 0o777) == 0o600
     assert File.exists?(Path.join(tls, "cert.pem"))
 
-    out = capture_io(fn -> assert CLI.main(["pair", "--runner", "mac"]) == 0 end)
+    out = capture_io(fn -> assert CLI.main(["pair", "--client", "phone"]) == 0 end)
     assert [link, line] = String.split(out, "\n", trim: true)
     assert "helyx-pair:1:" <> encoded = link
 
-    assert %{"a" => address, "k" => "hands", "n" => "mac", "p" => pin, "t" => token} =
+    assert %{"a" => address, "k" => "client", "n" => "phone", "p" => pin, "t" => token} =
              JSON.decode!(Base.url_decode64!(encoded, padding: false))
 
     assert address == "example.com:#{port}"
     assert String.length(pin) == 43
     assert String.length(token) == 43
     assert line =~ "valid for 10 minutes"
-
-    # A client link carries the kind and the name of the client app.
-    client_out = capture_io(fn -> assert CLI.main(["pair", "--client", "phone"]) == 0 end)
-    assert [client_link, client_line] = String.split(client_out, "\n", trim: true)
-    assert "helyx-pair:1:" <> client_encoded = client_link
-
-    assert %{"a" => ^address, "k" => "client", "n" => "phone", "p" => ^pin} =
-             JSON.decode!(Base.url_decode64!(client_encoded, padding: false))
-
-    assert client_line =~ "valid for 10 minutes"
 
     # The host is the link's address; the listener binds every interface.
     {:ok, found} = Helyx.Transport.WebSocket.TLS.ensure(sessions)
@@ -1268,7 +1250,7 @@ defmodule CodingAgent.ServeTest do
     _ = ready(file)
 
     {{status, out}, err} =
-      with_io(:stderr, fn -> with_io(fn -> CLI.main(["pair", "--runner", "mac"]) end) end)
+      with_io(:stderr, fn -> with_io(fn -> CLI.main(["pair", "--client", "phone"]) end) end)
 
     assert status == 1
     assert out == ""

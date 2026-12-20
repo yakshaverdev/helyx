@@ -7,7 +7,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     Authorize,
     Bounds,
     Frame,
-    HandsLease,
     Hello,
     Ops,
     Outbound,
@@ -36,13 +35,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
        phase: :hello,
        nonce: nonce,
        auth: nil,
-       role: nil,
-       runner: nil,
-       lease_at: nil,
-       lease_ms: nil,
-       live_id: nil,
-       live_seq: 0,
-       live_ack: 0,
        parts: nil,
        out: Outbound.new(self()),
        writers: %{},
@@ -96,16 +88,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     end
   end
 
-  defp frame(
-         %{"type" => "res", "id" => id, "ok" => true, "result" => %{"seq" => seq}},
-         %{role: "hands", live_id: id} = state
-       )
-       when is_integer(seq) and is_binary(id) do
-    {:ok, %{state | lease_at: now(), live_ack: seq, live_id: nil}}
-  end
-
-  defp frame(%{"type" => "res"}, %{role: "hands"} = state), do: {:ok, state}
-
   defp frame(_frame, state), do: close(4400, state)
 
   defp pair_request(id, op, params, pairing, state) do
@@ -131,16 +113,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp request(id, "pair." <> _op, _params, %{listener: :public} = state),
     do: error(id, "unknown_op", state)
-
-  defp request(_id, "hands.register", _params, %{role: "hands", pairing: nil} = state),
-    do: close(4401, state)
-
-  defp request(id, "hands.register", params, %{role: "hands"} = state),
-    do: HandsLease.register(id, params, state)
-
-  defp request(id, "hands." <> _op, _params, state), do: error(id, "unknown_op", state)
-
-  defp request(id, _op, _params, %{role: "hands"} = state), do: error(id, "unknown_op", state)
 
   defp request(id, "subscribe", params, state) do
     with {:ok, session, opts} <- Ops.subscribe_params(state.core, params),
@@ -303,10 +275,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
     Process.send_after(self(), :ping, @ping_ms)
     {:push, [{:ping, ""}], state}
   end
-
-  def handle_info(:hands_live, state), do: HandsLease.live(state)
-
-  def handle_info(:hands_lease, state), do: HandsLease.expiry(state)
 
   def handle_info(:idle, state) do
     case now() - state.last_in do

@@ -1325,7 +1325,7 @@ mod tests {
             .unwrap();
         shared
             .client
-            .receive(r#"{"type":"welcome","protocol":17}"#)
+            .receive(r#"{"type":"welcome","protocol":18}"#)
             .unwrap();
         shared.saved.push(helyx_client_core::frame::SavedSession {
             id: "s1".into(),

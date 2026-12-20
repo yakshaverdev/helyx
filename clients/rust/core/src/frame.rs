@@ -609,7 +609,7 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             peers: list_of(map, "peers", "pair.list", |value| {
                 let item = object(value, "peer")?;
                 Ok(PairedPeer {
-                    kind: one_of(item, "kind", &["client", "hands"], "peer")?.to_owned(),
+                    kind: one_of(item, "kind", &["client"], "peer")?.to_owned(),
                     name: string(item, "name", "peer")?.to_owned(),
                     created_at: int_key(item, "created_at", "peer")?,
                     connected: boolean(item, "connected", "peer")?,
