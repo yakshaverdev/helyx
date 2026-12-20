@@ -321,6 +321,48 @@ function mapProvider(p: RawProvider): Provider {
   };
 }
 
+function sameJson(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
+  }
+  const ak = Object.keys(a as Record<string, unknown>);
+  const bk = Object.keys(b as Record<string, unknown>);
+  if (ak.length !== bk.length) return false;
+  return ak.every(
+    (k) =>
+      Object.prototype.hasOwnProperty.call(b, k) &&
+      sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  );
+}
+
+function sameRawMessage(a: RawMessage, b: RawMessage): boolean {
+  if (
+    a.id !== b.id ||
+    a.role !== b.role ||
+    a.toolCallId !== b.toolCallId ||
+    a.toolName !== b.toolName ||
+    a.isError !== b.isError ||
+    a.content.length !== b.content.length ||
+    (a.uiBlocks?.length ?? 0) !== (b.uiBlocks?.length ?? 0)
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.content.length; i++) {
+    const x = a.content[i];
+    const y = b.content[i];
+    if (x.type !== y.type) return false;
+    if (x.type === "tool_call" && y.type === "tool_call") {
+      if (x.id !== y.id || x.name !== y.name || !sameJson(x.arguments, y.arguments)) return false;
+    } else if (x.type !== "tool_call" && y.type !== "tool_call") {
+      if (x.text !== y.text) return false;
+    }
+  }
+  return !a.uiBlocks?.length || sameJson(a.uiBlocks, b.uiBlocks);
+}
+
 /** What the client keeps of its own, because the snapshot does not hold it. */
 export interface ClientMemory {
   modes: Map<string, Record<string, string>>;
@@ -330,6 +372,13 @@ export interface ClientMemory {
   /** The open turn of a session: the id of its first message, and when the client saw it start. */
   turns: Map<string, { key: string; started: number }>;
   durations: Map<string, Record<string, number>>;
+  /** Cached mapped completed messages for the followed session to preserve object identity. */
+  messages?: {
+    session: string;
+    instance: string | null;
+    byId: Map<string, { raw: RawMessage; mapped: Message }>;
+    list: Message[];
+  };
 }
 
 export function createClientMemory(folders: string[] = []): ClientMemory {
@@ -468,9 +517,25 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
           }
         : null;
     const open = memory.turns.get(id);
+    const instance = raw.session.instanceId ?? null;
+    const prev =
+      memory.messages && memory.messages.session === id && memory.messages.instance === instance
+        ? memory.messages
+        : null;
+    const byId = new Map<string, { raw: RawMessage; mapped: Message }>();
+    let sameList = prev !== null && prev.list.length === raw.session.messages.length;
+    const mappedMessages = raw.session.messages.map((m, i) => {
+      const hit = prev?.byId.get(m.id);
+      const mapped = hit && sameRawMessage(hit.raw, m) ? hit.mapped : mapMessage(m);
+      if (sameList && prev!.list[i] !== mapped) sameList = false;
+      byId.set(m.id, { raw: m, mapped });
+      return mapped;
+    });
+    const messages = sameList && prev ? prev.list : mappedMessages;
+    memory.messages = { session: id, instance, byId, list: messages };
     followed = {
       session: id,
-      messages: raw.session.messages.map(mapMessage),
+      messages,
       turn: raw.session.running
         ? {
             id: "active",
@@ -493,6 +558,8 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
       usage,
       durations: memory.durations.get(id) ?? {},
     };
+  } else {
+    memory.messages = undefined;
   }
 
   return {
@@ -529,55 +596,80 @@ export function createTauriBridge(): Bridge {
   const replies = new Map<number, RawReplyEntry>();
   const waiters: Array<(raw: RawAppSnapshot) => void> = [];
   const handlers = new Set<(state: DesktopState) => void>();
-  let waitListenerCount = 0;
-  let waitUnlisten: (() => void) | null = null;
-  let waitListenPromise: Promise<void> | null = null;
 
-  function acquireWaitListener(): () => void {
-    waitListenerCount++;
-    if (waitListenerCount === 1 && !waitListenPromise && !waitUnlisten) {
-      waitListenPromise = listen<number>("helyx:state", async () => {
-        if (waiters.length === 0) return;
-        try {
-          await refresh();
-        } catch {
+  // Single shared `helyx:state` listener for both `onState` handlers and `waitFor`
+  // waiters, so a state event never triggers duplicate `get_snapshot` IPCs.
+  let listenerUsers = 0;
+  let stateUnlisten: (() => void) | null = null;
+  let stateListenPromise: Promise<void> | null = null;
+
+  // Coalesce concurrent `get_snapshot` IPC calls: at most one in flight, and
+  // re-fetch once if another refresh is requested while in flight.
+  let inFlight: Promise<RawAppSnapshot> | null = null;
+  let again = false;
+
+  function acquireStateListener(): { release: () => void; ready: Promise<void> } {
+    listenerUsers++;
+    let ready: Promise<void>;
+    if (stateUnlisten) {
+      ready = Promise.resolve();
+    } else if (stateListenPromise) {
+      ready = stateListenPromise;
+    } else {
+      stateListenPromise = listen<number>("helyx:state", (event) => {
+        if (handlers.size === 0 && waiters.length === 0) return;
+        const rev = typeof event.payload === "number" ? event.payload : null;
+        if (rev !== null && latestRaw !== null && rev <= latestRaw.revision) return;
+        void refresh().catch(() => {
           // ignore transient snapshot read errors
-        }
-      })
-        .then((off) => {
-          waitListenPromise = null;
-          if (waitListenerCount === 0) {
+        });
+      }).then(
+        (off) => {
+          stateListenPromise = null;
+          if (listenerUsers === 0) {
             off();
           } else {
-            waitUnlisten = off;
+            stateUnlisten = off;
           }
-        })
-        .catch(() => {
-          waitListenPromise = null;
-        });
+        },
+        (err) => {
+          stateListenPromise = null;
+          throw err;
+        },
+      );
+      ready = stateListenPromise;
     }
     let released = false;
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
-      waitListenerCount = Math.max(0, waitListenerCount - 1);
-      if (waitListenerCount === 0 && waitUnlisten) {
-        const off = waitUnlisten;
-        waitUnlisten = null;
+      listenerUsers = Math.max(0, listenerUsers - 1);
+      if (listenerUsers === 0 && stateUnlisten) {
+        const off = stateUnlisten;
+        stateUnlisten = null;
         off();
       }
     };
+    return { release, ready };
+  }
+
+  function emitHandlers(raw: RawAppSnapshot): void {
+    if (handlers.size === 0) return;
+    const state = mapSnapshot(raw, memory);
+    handlers.forEach((h) => h(state));
   }
 
   /** Sends the last snapshot again, after a change of the client memory. */
   function emitLocal(): void {
     if (!latestRaw) return;
-    const state = mapSnapshot(latestRaw, memory);
-    handlers.forEach((h) => h(state));
+    emitHandlers(latestRaw);
   }
 
-  async function refresh(): Promise<RawAppSnapshot> {
-    const raw = await invoke<RawAppSnapshot>("get_snapshot");
+  function applyRaw(raw: RawAppSnapshot): RawAppSnapshot {
+    if (latestRaw !== null && raw.revision < latestRaw.revision) {
+      return latestRaw;
+    }
+    const newer = latestRaw === null || raw.revision > latestRaw.revision;
     const switched = latestRaw && JSON.stringify(latestRaw.activeServer) !== JSON.stringify(raw.activeServer);
     if (switched) replies.clear();
     // A confirmed set_mode is local to the current subscription. Never
@@ -598,7 +690,30 @@ export function createTauriBridge(): Bridge {
     observeTurn(raw, memory, Date.now());
 
     for (const fn of waiters.splice(0)) fn(raw);
+    if (newer) emitHandlers(raw);
     return raw;
+  }
+
+  function refresh(): Promise<RawAppSnapshot> {
+    if (inFlight) {
+      again = true;
+      return inFlight;
+    }
+    const p = (async () => {
+      try {
+        let latest: RawAppSnapshot;
+        do {
+          again = false;
+          latest = applyRaw(await invoke<RawAppSnapshot>("get_snapshot"));
+        } while (again);
+        return latest;
+      } finally {
+        again = false;
+        inFlight = null;
+      }
+    })();
+    inFlight = p;
+    return p;
   }
 
   function waitFor<T>(
@@ -610,7 +725,8 @@ export function createTauriBridge(): Bridge {
       if (immediate !== undefined) return Promise.resolve(immediate);
     }
     return new Promise<T>((resolve, reject) => {
-      const release = acquireWaitListener();
+      const { release, ready } = acquireStateListener();
+      ready.catch(() => {});
       const timer = setTimeout(() => {
         const index = waiters.indexOf(onSnap);
         if (index !== -1) waiters.splice(index, 1);
@@ -667,16 +783,17 @@ export function createTauriBridge(): Bridge {
     getSnapshot: async () => mapSnapshot(await refresh(), memory),
     onState: async (handler) => {
       handlers.add(handler);
-      const off = await listen<number>("helyx:state", async () => {
-        try {
-          handler(mapSnapshot(await refresh(), memory));
-        } catch {
-          // ignore transient snapshot read errors
-        }
-      });
+      const { release, ready } = acquireStateListener();
+      try {
+        await ready;
+      } catch (err) {
+        handlers.delete(handler);
+        release();
+        throw err;
+      }
       return () => {
         handlers.delete(handler);
-        off();
+        release();
       };
     },
     onMenu: (handler) =>

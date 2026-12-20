@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { createClientMemory, createTauriBridge, mapMenuId, mapSnapshot, observeTurn, type RawAppSnapshot } from "../lib/bridge";
 import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
@@ -418,6 +420,218 @@ describe("the Tauri bridge", () => {
     const bridge = createTauriBridge();
     await bridge.getSnapshot();
     await expect(bridge.startSession({ prompt: "Go", model: "kestrel/large-4", effort: null })).rejects.toThrow("Choose a project on the remote server first.");
+  });
+
+  it("deduplicates helyx:state listeners between onState and active waiters", async () => {
+    eventListeners.clear();
+    const invokeMock = vi.mocked(invoke);
+    const bridge = createTauriBridge();
+    await bridge.getSnapshot();
+    const seen: number[] = [];
+    const off = await bridge.onState(() => seen.push(1));
+    const pending = bridge.invoke<{ ok: boolean }>("todo.slow");
+    await vi.waitFor(() => expect(calls.some((c) => c.command === "invoke_op")).toBe(true));
+    // Only one Tauri event listener should be registered even with both onState and a waiter active.
+    expect(eventListeners.get("helyx:state")?.size).toBe(1);
+
+    const beforeSnapshots = invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length;
+    raw = { ...raw, revision: 2, replies: [{ send: 1, seq: 1, kind: "custom", op: "todo.slow", result: { ok: true } }] };
+    emitEvent("helyx:state", 2);
+    await expect(pending).resolves.toEqual({ ok: true });
+    const afterSnapshots = invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length;
+    expect(afterSnapshots - beforeSnapshots).toBe(1);
+    expect(seen).toHaveLength(1);
+    off();
+    expect(eventListeners.get("helyx:state")?.size ?? 0).toBe(0);
+  });
+
+  it("notifies onState handlers when waitFor fetches a newer revision before helyx:state arrives", async () => {
+    eventListeners.clear();
+    const invokeMock = vi.mocked(invoke);
+    const bridge = createTauriBridge();
+    raw = snapshot({ revision: 1, followed: "s1", session: session(false) });
+    await bridge.getSnapshot();
+
+    const received: string[] = [];
+    const off = await bridge.onState((s) => received.push(s.followed?.model ?? ""));
+
+    // Mutate snapshot to rev 2 BEFORE invoke triggers waitFor's refresh(), and
+    // emit helyx:state(2) AFTER waitFor resolves.
+    raw = {
+      ...snapshot({ revision: 2, followed: "s1", session: { ...session(false), model: "kestrel/new" } }),
+      replies: [{ send: 1, seq: 1, kind: "custom", op: "todo.fast", result: { ok: true } }],
+    };
+    await expect(bridge.invoke<{ ok: boolean }>("todo.fast")).resolves.toEqual({ ok: true });
+    expect(received).toEqual(["kestrel/new"]);
+
+    // Subsequent stale event for rev 2 is skipped and does not double-notify.
+    const countBefore = invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length;
+    emitEvent("helyx:state", 2);
+    await Promise.resolve();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length).toBe(countBefore);
+    expect(received).toEqual(["kestrel/new"]);
+    off();
+  });
+
+  it("propagates listen failures from onState and recovers on retry", async () => {
+    eventListeners.clear();
+    const listenMock = vi.mocked(listen);
+    const bridge = createTauriBridge();
+    listenMock.mockRejectedValueOnce(new Error("tauri listen failed"));
+    await expect(bridge.onState(() => {})).rejects.toThrow("tauri listen failed");
+    const off = await bridge.onState(() => {});
+    expect(eventListeners.get("helyx:state")?.size).toBe(1);
+    off();
+  });
+
+  it("skips stale helyx:state revisions and coalesces in-flight get_snapshot calls", async () => {
+    eventListeners.clear();
+    const invokeMock = vi.mocked(invoke);
+    const bridge = createTauriBridge();
+    raw = snapshot({ revision: 5, followed: "s1", session: session(true) });
+    await bridge.getSnapshot();
+    const states: string[] = [];
+    const off = await bridge.onState((s) => states.push(s.followed?.turn?.partial?.content[0]?.type === "text" ? s.followed.turn.partial.content[0].text : ""));
+
+    // Stale/equal revision events must not invoke get_snapshot at all.
+    const countBefore = invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length;
+    emitEvent("helyx:state", 4);
+    emitEvent("helyx:state", 5);
+    await Promise.resolve();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length).toBe(countBefore);
+
+    // Hold the first in-flight get_snapshot while revisions 7, 8, 9 arrive.
+    let resolveFirst!: (snap: RawAppSnapshot) => void;
+    let resolveSecond!: (snap: RawAppSnapshot) => void;
+    const origImpl = invokeMock.getMockImplementation()!;
+    let snapCalls = 0;
+    invokeMock.mockImplementation((cmd, args, options) => {
+      if (cmd !== "get_snapshot") return origImpl(cmd, args, options);
+      snapCalls++;
+      if (snapCalls === 1) return new Promise<RawAppSnapshot>((r) => { resolveFirst = r; });
+      if (snapCalls === 2) return new Promise<RawAppSnapshot>((r) => { resolveSecond = r; });
+      return Promise.resolve(raw);
+    });
+    try {
+      emitEvent("helyx:state", 6);
+      emitEvent("helyx:state", 7);
+      emitEvent("helyx:state", 8);
+      emitEvent("helyx:state", 9);
+      expect(snapCalls).toBe(1);
+
+      resolveFirst({
+        ...snapshot({ revision: 6, followed: "s1", session: { ...session(true), partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "v6" }] } } }),
+      });
+      await vi.waitFor(() => expect(snapCalls).toBe(2));
+
+      // Even if an older revision somehow resolves late, it is ignored; a newer one applies.
+      resolveSecond({
+        ...snapshot({ revision: 9, followed: "s1", session: { ...session(true), partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "v9" }] } } }),
+      });
+      await vi.waitFor(() => expect(states).toEqual(["v6", "v9"]));
+      expect(snapCalls).toBe(2);
+    } finally {
+      invokeMock.mockImplementation(origImpl);
+      off();
+    }
+  });
+
+  it("preserves completed message object identity across streaming snapshots", () => {
+    const memory = createClientMemory();
+    const s1 = mapSnapshot(
+      snapshot({
+        revision: 1,
+        followed: "s1",
+        session: {
+          ...session(true),
+          partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "hel" }] },
+        },
+      }),
+      memory,
+    );
+    const s2 = mapSnapshot(
+      snapshot({
+        revision: 2,
+        followed: "s1",
+        session: {
+          ...session(true),
+          partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "hello" }] },
+        },
+      }),
+      memory,
+    );
+    expect(s2.followed!.messages).toBe(s1.followed!.messages);
+    expect(s2.followed!.messages[0]).toBe(s1.followed!.messages[0]);
+  });
+
+  it("updates cached messages when a replacement snapshot modifies tool arguments or UI blocks", () => {
+    const memory = createClientMemory();
+    const s1 = mapSnapshot(
+      snapshot({
+        revision: 1,
+        followed: "s1",
+        session: {
+          ...session(false),
+          messages: [
+            {
+              id: "a1",
+              role: "assistant",
+              content: [{ type: "tool_call", id: "c1", name: "bash", arguments: { cmd: "ls" } }],
+              uiBlocks: [{ kind: "plan", text: "first", steps: [{ text: "a", done: false }] }],
+            },
+          ],
+        },
+      }),
+      memory,
+    );
+    const s2 = mapSnapshot(
+      snapshot({
+        revision: 2,
+        followed: "s1",
+        session: {
+          ...session(false),
+          messages: [
+            {
+              id: "a1",
+              role: "assistant",
+              content: [{ type: "tool_call", id: "c1", name: "bash", arguments: { cmd: "pwd" } }],
+              uiBlocks: [{ kind: "plan", text: "first", steps: [{ text: "a", done: false }] }],
+            },
+          ],
+        },
+      }),
+      memory,
+    );
+    expect(s2.followed!.messages[0]).not.toBe(s1.followed!.messages[0]);
+    expect(s2.followed!.messages[0].content[0]).toEqual({
+      type: "tool_call",
+      id: "c1",
+      name: "bash",
+      arguments: { cmd: "pwd" },
+    });
+
+    const s3 = mapSnapshot(
+      snapshot({
+        revision: 3,
+        followed: "s1",
+        session: {
+          ...session(false),
+          messages: [
+            {
+              id: "a1",
+              role: "assistant",
+              content: [{ type: "tool_call", id: "c1", name: "bash", arguments: { cmd: "pwd" } }],
+              uiBlocks: [{ kind: "plan", text: "second", steps: [{ text: "a", done: true }] }],
+            },
+          ],
+        },
+      }),
+      memory,
+    );
+    expect(s3.followed!.messages[0]).not.toBe(s2.followed!.messages[0]);
+    expect(s3.followed!.messages[0].ui_blocks).toEqual([
+      { kind: "plan", text: "second", steps: [{ text: "a", done: true }] },
+    ]);
   });
 });
 

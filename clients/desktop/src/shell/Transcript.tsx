@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Cite } from "../lib/cites";
 import { formatDuration } from "../lib/attention";
 import { callSummary, type ToolCall, type TranscriptRow } from "../lib/transcript";
@@ -28,9 +28,84 @@ interface TranscriptProps {
   hiddenBlocks: ReadonlySet<string>;
 }
 
+type TurnFact = { id: string; text: string; arg?: unknown };
+
+const EMPTY_FACTS: TurnFact[] = [];
+
+function sameArray<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameCalls(a: readonly ToolCall[], b: readonly ToolCall[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.state !== y.state ||
+      x.output !== y.output ||
+      x.arguments !== y.arguments ||
+      !sameArray(x.ui_blocks, y.ui_blocks)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameRow(a: TranscriptRow, b: TranscriptRow): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.id !== b.id) return false;
+  switch (a.kind) {
+    case "user":
+    case "text":
+    case "thinking":
+      return a.text === (b as typeof a).text;
+    case "tools":
+      return sameCalls(a.calls, (b as typeof a).calls);
+    case "blocks":
+      return sameArray(a.blocks, (b as typeof a).blocks);
+  }
+}
+
+function sameFacts(a: readonly TurnFact[], b: readonly TurnFact[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].text !== b[i].text) return false;
+    if (!Object.is(a[i].arg, b[i].arg)) {
+      if (
+        typeof a[i].arg !== "object" ||
+        a[i].arg === null ||
+        typeof b[i].arg !== "object" ||
+        b[i].arg === null ||
+        JSON.stringify(a[i].arg) !== JSON.stringify(b[i].arg)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function Transcript(p: TranscriptProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
+  const handlers = useRef(p);
+  handlers.current = p;
+
+  const onFact = useCallback((id: string, arg: unknown) => handlers.current.onFact(id, arg), []);
+  const onCite = useCallback((cite: Cite) => handlers.current.onCite(cite), []);
+  const onPathFn = useCallback((path: string) => handlers.current.onPath?.(path), []);
+  const onPath: OpenPath = p.onPath ? onPathFn : null;
 
   // Follow the stream only while the person is at the end.
   useEffect(() => {
@@ -51,49 +126,139 @@ export function Transcript(p: TranscriptProps) {
       }}
     >
       <div className="col" role="log" aria-live="polite" aria-relevant="additions">
-        {p.turns.map((turn) => <TurnBlock key={turn.key} turn={turn} p={p} />)}
+        {p.turns.map((turn) => (
+          <TurnBlock
+            key={turn.key}
+            turn={turn}
+            elapsed={turn.open ? p.elapsed : 0}
+            duration={p.durations[turn.key]}
+            facts={turn.open ? EMPTY_FACTS : p.factsOf(turn)}
+            footOf={p.footOf}
+            onFact={onFact}
+            onCite={onCite}
+            cited={p.cited}
+            onPath={onPath}
+            hiddenBlocks={p.hiddenBlocks}
+          />
+        ))}
       </div>
     </div>
   );
 }
 
-function TurnBlock({ turn, p }: { turn: TurnView; p: TranscriptProps }) {
+interface TurnBlockProps {
+  turn: TurnView;
+  elapsed: number;
+  duration: number | undefined;
+  facts: TurnFact[];
+  footOf: (turn: TurnView) => ReactNode;
+  onFact: (id: string, arg: unknown) => void;
+  onCite: (cite: Cite) => void;
+  cited: ReadonlySet<string>;
+  onPath: OpenPath;
+  hiddenBlocks: ReadonlySet<string>;
+}
+
+function turnBlockEqual(a: TurnBlockProps, b: TurnBlockProps): boolean {
+  if (
+    a.elapsed !== b.elapsed ||
+    a.duration !== b.duration ||
+    a.footOf !== b.footOf ||
+    a.onFact !== b.onFact ||
+    a.onCite !== b.onCite ||
+    a.cited !== b.cited ||
+    a.onPath !== b.onPath ||
+    a.hiddenBlocks !== b.hiddenBlocks ||
+    a.turn.open !== b.turn.open ||
+    a.turn.index !== b.turn.index ||
+    a.turn.key !== b.turn.key ||
+    a.turn.tools !== b.turn.tools ||
+    a.turn.rows.length !== b.turn.rows.length ||
+    !sameFacts(a.facts, b.facts)
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.turn.rows.length; i++) {
+    if (!sameRow(a.turn.rows[i], b.turn.rows[i])) return false;
+  }
+  return true;
+}
+
+const TurnBlock = memo(function TurnBlock({
+  turn,
+  elapsed,
+  duration,
+  facts,
+  footOf,
+  onFact,
+  onCite,
+  cited,
+  onPath,
+  hiddenBlocks,
+}: TurnBlockProps) {
   const last = turn.rows[turn.rows.length - 1];
   const groups = turn.rows.filter((r) => r.kind === "tools").length;
-  const duration = p.durations[turn.key];
   return (
     <>
       {turn.rows.map((row) => {
         const isLast = row === last;
         if (row.kind === "tools") {
           const live = turn.open && (isLast || row.calls.some((c) => c.state === "running" || c.state === "waiting"));
-          const time = live ? p.elapsed : groups === 1 ? duration : undefined;
-          return <WorkGroup key={row.id} calls={row.calls} live={live} time={time} onCite={p.onCite} cited={p.cited} />;
+          const time = live ? elapsed : groups === 1 ? duration : undefined;
+          return <WorkGroup key={row.id} calls={row.calls} live={live} time={time} onCite={onCite} cited={cited} />;
         }
-        return <Row key={row.id} row={row} p={p} caret={turn.open && isLast && row.kind === "text"} />;
+        return (
+          <Row
+            key={row.id}
+            row={row}
+            onPath={onPath}
+            onCite={onCite}
+            cited={cited}
+            hiddenBlocks={hiddenBlocks}
+            caret={turn.open && isLast && row.kind === "text"}
+          />
+        );
       })}
       {turn.open && last?.kind === "user" && (
         <div className="work live">
-          <span className="work-head still"><Ring />Working <span className="num">{formatDuration(p.elapsed)}</span></span>
+          <span className="work-head still"><Ring />Working <span className="num">{formatDuration(elapsed)}</span></span>
         </div>
       )}
-      {!turn.open && <TurnFoot turn={turn} p={p} duration={duration} />}
+      {!turn.open && <TurnFoot turn={turn} facts={facts} footOf={footOf} onFact={onFact} duration={duration} />}
     </>
   );
+}, turnBlockEqual);
+
+interface RowProps {
+  row: Exclude<TranscriptRow, { kind: "tools" }>;
+  onPath: OpenPath;
+  onCite: (cite: Cite) => void;
+  cited: ReadonlySet<string>;
+  hiddenBlocks: ReadonlySet<string>;
+  caret: boolean;
 }
 
-function Row({ row, p, caret }: { row: Exclude<TranscriptRow, { kind: "tools" }>; p: TranscriptProps; caret: boolean }) {
+function rowEqual(a: RowProps, b: RowProps): boolean {
+  if (a.caret !== b.caret || !sameRow(a.row, b.row)) return false;
+  if (a.row.kind === "text") return a.onPath === b.onPath;
+  if (a.row.kind === "blocks") {
+    return a.hiddenBlocks === b.hiddenBlocks && a.cited === b.cited && a.onCite === b.onCite;
+  }
+  return true;
+}
+
+const Row = memo(function Row({ row, onPath, onCite, cited, hiddenBlocks, caret }: RowProps) {
   switch (row.kind) {
     case "user":
       return <div className="msg-user">{row.text}</div>;
     case "text":
-      return <Markdown source={row.text} onPath={p.onPath} caret={caret} />;
+      return <Markdown source={row.text} onPath={onPath} caret={caret} />;
     case "thinking":
       return <Thinking text={row.text} />;
     case "blocks":
-      return <>{row.blocks.filter((b) => !p.hiddenBlocks.has(b.kind)).map((b, i) => <UiBlockView key={i} block={b} onCite={p.onCite} cited={p.cited} />)}</>;
+      return <>{row.blocks.filter((b) => !hiddenBlocks.has(b.kind)).map((b, i) => <UiBlockView key={i} block={b} onCite={onCite} cited={cited} />)}</>;
   }
-}
+}, rowEqual);
 
 function Thinking({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -110,8 +275,16 @@ function Thinking({ text }: { text: string }) {
 
 const CALL_STATE: Record<ToolCall["state"], string> = { running: "running", waiting: "waits for you", ok: "", error: "failed" };
 
+interface WorkGroupProps {
+  calls: ToolCall[];
+  live: boolean;
+  time: number | undefined;
+  onCite: (c: Cite) => void;
+  cited: ReadonlySet<string>;
+}
+
 /** The tool calls of one stretch, folded into one line. */
-function WorkGroup({ calls, live, time, onCite, cited }: { calls: ToolCall[]; live: boolean; time: number | undefined; onCite: (c: Cite) => void; cited: ReadonlySet<string> }) {
+const WorkGroup = memo(function WorkGroup({ calls, live, time, onCite, cited }: WorkGroupProps) {
   const [open, setOpen] = useState<boolean | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const shown = open ?? live;
@@ -157,11 +330,22 @@ function WorkGroup({ calls, live, time, onCite, cited }: { calls: ToolCall[]; li
       )}
     </div>
   );
-}
+}, (a, b) => a.live === b.live && a.time === b.time && a.onCite === b.onCite && a.cited === b.cited && sameCalls(a.calls, b.calls));
 
 /** One quiet line at the end of each finished turn. A product can add its facts and its controls. */
-function TurnFoot({ turn, p, duration }: { turn: TurnView; p: TranscriptProps; duration: number | undefined }) {
-  const facts = p.factsOf(turn);
+function TurnFoot({
+  turn,
+  facts,
+  footOf,
+  onFact,
+  duration,
+}: {
+  turn: TurnView;
+  facts: TurnFact[];
+  footOf: (turn: TurnView) => ReactNode;
+  onFact: (id: string, arg: unknown) => void;
+  duration: number | undefined;
+}) {
   return (
     <div className="turn-foot">
       <span>Turn <span className="num">{turn.index}</span></span>
@@ -169,10 +353,10 @@ function TurnFoot({ turn, p, duration }: { turn: TurnView; p: TranscriptProps; d
       {facts.map((f) => (
         <span key={f.id} className="foot-part">
           <span className="sep" />
-          <button type="button" className="tbtn" onClick={() => p.onFact(f.id, f.arg)}>{f.text}</button>
+          <button type="button" className="tbtn" onClick={() => onFact(f.id, f.arg)}>{f.text}</button>
         </span>
       ))}
-      {p.footOf(turn)}
+      {footOf(turn)}
     </div>
   );
 }

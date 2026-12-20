@@ -10,6 +10,7 @@ use helyx_client_core::message::{Ask, Block, Message, Role};
 use helyx_client_core::records;
 use helyx_client_core::transcript::{Row, rows};
 use helyx_client_core::ui_block::Shown;
+use helyx_client_net::send::{SendId, SendOutcome};
 use helyx_client_net::{RequestLine, Shared};
 
 /// The provider that a host never offers: the test provider of the server, as
@@ -42,13 +43,7 @@ pub fn snapshot(shared: &mut Shared) -> ffi::Snapshot {
         saved: shared.saved.iter().map(saved).collect(),
         saved_next: shared.saved_next.clone(),
         requests: shared.requests.iter().map(request_line).collect(),
-        outcomes: std::mem::take(&mut shared.outcomes)
-            .into_iter()
-            .map(|(send, outcome)| ffi::Outcome {
-                send,
-                outcome: send_outcome(outcome),
-            })
-            .collect(),
+        outcomes: outcomes(std::mem::take(&mut shared.outcomes)),
         session,
         providers: (shared.providers.iter())
             .filter(|provider| provider.id != HIDDEN_PROVIDER)
@@ -283,11 +278,26 @@ fn request_line(line: &RequestLine) -> ffi::RequestLine {
     }
 }
 
-fn send_outcome(outcome: helyx_client_net::send::SendOutcome) -> ffi::SendOutcome {
+/// Collapses multiple outcomes for the same send in one drained batch, keeping
+/// the latest outcome (e.g. `Ok`/`Failed` over an earlier `Pending`).
+fn outcomes(drained: Vec<(SendId, SendOutcome)>) -> Vec<ffi::Outcome> {
+    let mut out: Vec<ffi::Outcome> = Vec::with_capacity(drained.len());
+    for (send, outcome) in drained {
+        let outcome = send_outcome(outcome);
+        if let Some(existing) = out.iter_mut().find(|o| o.send == send) {
+            existing.outcome = outcome;
+        } else {
+            out.push(ffi::Outcome { send, outcome });
+        }
+    }
+    out
+}
+
+fn send_outcome(outcome: SendOutcome) -> ffi::SendOutcome {
     match outcome {
-        helyx_client_net::send::SendOutcome::Pending => ffi::SendOutcome::Pending,
-        helyx_client_net::send::SendOutcome::Ok => ffi::SendOutcome::Ok,
-        helyx_client_net::send::SendOutcome::Failed(reason) => ffi::SendOutcome::Failed { reason },
+        SendOutcome::Pending => ffi::SendOutcome::Pending,
+        SendOutcome::Ok => ffi::SendOutcome::Ok,
+        SendOutcome::Failed(reason) => ffi::SendOutcome::Failed { reason },
     }
 }
 
@@ -355,5 +365,44 @@ fn block(block: &Block) -> ffi::Block {
             arguments: arguments.encode(),
         },
         Block::Unknown(kind) => ffi::Block::Unknown { kind: kind.clone() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_collapses_pending_and_terminal_outcomes_for_same_send() {
+        let mut shared = Shared::new();
+        shared.outcomes.push((1, SendOutcome::Pending));
+        shared.outcomes.push((2, SendOutcome::Pending));
+        shared.outcomes.push((1, SendOutcome::Ok));
+        shared.outcomes.push((3, SendOutcome::Pending));
+        shared
+            .outcomes
+            .push((3, SendOutcome::Failed("denied".into())));
+
+        let snap = snapshot(&mut shared);
+        assert!(shared.outcomes.is_empty());
+        assert_eq!(
+            snap.outcomes,
+            vec![
+                ffi::Outcome {
+                    send: 1,
+                    outcome: ffi::SendOutcome::Ok,
+                },
+                ffi::Outcome {
+                    send: 2,
+                    outcome: ffi::SendOutcome::Pending,
+                },
+                ffi::Outcome {
+                    send: 3,
+                    outcome: ffi::SendOutcome::Failed {
+                        reason: "denied".into(),
+                    },
+                },
+            ]
+        );
     }
 }

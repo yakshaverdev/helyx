@@ -14,9 +14,13 @@ use helyx_client_core::operation::{self, Invalid, Operation};
 use helyx_client_net::{self, Command, Server, Shared, State, Store};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Minimum interval between consecutive streaming snapshot callbacks (~30 Hz).
+const SNAPSHOT_COALESCE: Duration = Duration::from_millis(32);
 
 /// What the host receives on each change of the network layer: the same state
 /// that the desktop window reads, as one owned snapshot.
@@ -50,7 +54,10 @@ pub trait PairingStorage: Send + Sync {
 pub struct Connection {
     /// The channel of the network thread; none after the drop takes it.
     commands: Mutex<Option<Sender<Command>>>,
+    /// Dropped at teardown to wake `emit_snapshots` out of its coalesce pause immediately.
+    shutdown: Mutex<Option<Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    emitter: Mutex<Option<JoinHandle<()>>>,
     /// The number of the next send: 1 at the start of the connection, and one
     /// more for each operation that a method sends, as the window numbers its
     /// sends (`helyx_client_net::send::SendId`).
@@ -542,18 +549,43 @@ impl Drop for Connection {
         if let Some(sender) = sender {
             helyx_client_net::stop(&sender);
         }
+        // Wake the emitter out of any coalesce pause immediately.
+        let _ = self
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let current = std::thread::current().id();
         let thread = self
             .thread
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        let emitter = self
+            .emitter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // A host that releases the last handle of the connection in
+        // `PairingStorage::save` drops it on the network thread: skip joining
+        // both threads, since the emitter waits on `changes` owned by the
+        // network thread.
+        if thread
+            .as_ref()
+            .is_some_and(|handle| handle.thread().id() == current)
+        {
+            return;
+        }
         if let Some(thread) = thread {
-            // A host that releases the last handle of the connection in
-            // `on_snapshot` drops it on the thread of the network layer: a
-            // join of that thread would wait for itself.
-            if thread.thread().id() != std::thread::current().id() {
-                let _ = thread.join();
-            }
+            let _ = thread.join();
+        }
+        // A host that releases the last handle of the connection in
+        // `NetListener::on_snapshot` drops it on the emitter thread; never
+        // join self.
+        if let Some(emitter) = emitter
+            && emitter.thread().id() != current
+        {
+            let _ = emitter.join();
         }
     }
 }
@@ -676,6 +708,29 @@ fn parse_state(bytes: Vec<u8>) -> Result<State, String> {
     State::from_bytes(&text).ok_or_else(|| "the state is not valid".to_owned())
 }
 
+/// Coalesces rapid streaming updates from the network thread to ~30 Hz before
+/// cloning the snapshot across UniFFI: the first change after idle emits
+/// immediately, and any burst within `SNAPSHOT_COALESCE` collapses into one
+/// trailing emit once the window ends. Dropping `shutdown` wakes the pause
+/// immediately so teardown does not stall.
+fn emit_snapshots(
+    shared: Arc<Mutex<Shared>>,
+    changes: Receiver<()>,
+    shutdown: Receiver<()>,
+    listener: Arc<dyn NetListener>,
+) {
+    while changes.recv().is_ok() {
+        let snapshot = {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            convert::snapshot(&mut guard)
+        };
+        let _ = listener.on_snapshot(snapshot);
+        if shutdown.recv_timeout(SNAPSHOT_COALESCE) != Err(RecvTimeoutError::Timeout) {
+            break;
+        }
+    }
+}
+
 /// Starts the network thread of `server`, with `store` for the state of a
 /// pairing, and gives the object of the host.
 fn start(
@@ -685,15 +740,15 @@ fn start(
 ) -> Arc<Connection> {
     let shared = Arc::new(Mutex::new(Shared::new()));
     let (commands, receive) = channel();
-    let thread_shared = shared.clone();
-    // The callback runs on the network thread, so the host hears about a
-    // change without a poll of its own.
+    let (shutdown_tx, shutdown_rx) = channel();
+    let (changed, changes) = sync_channel::<()>(1);
+    let emitter_shared = shared.clone();
+    let emitter = std::thread::spawn(move || {
+        emit_snapshots(emitter_shared, changes, shutdown_rx, listener);
+    });
+    // One slot: a change that finds it full is already covered by the next read.
     let notify = move || {
-        let snapshot = {
-            let mut shared = thread_shared.lock().unwrap_or_else(PoisonError::into_inner);
-            convert::snapshot(&mut shared)
-        };
-        let _ = listener.on_snapshot(snapshot);
+        let _ = changed.try_send(());
     };
     let thread = std::thread::spawn(move || {
         // A binding host gives one server: every connection of the thread
@@ -703,7 +758,9 @@ fn start(
     });
     Arc::new(Connection {
         commands: Mutex::new(Some(commands)),
+        shutdown: Mutex::new(Some(shutdown_tx)),
         thread: Mutex::new(Some(thread)),
+        emitter: Mutex::new(Some(emitter)),
         next_send: AtomicU64::new(1),
     })
 }

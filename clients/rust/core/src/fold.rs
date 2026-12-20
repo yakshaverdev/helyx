@@ -16,6 +16,11 @@ use crate::usage::{Context, Totals, compacted, context};
 /// The client acks each event whose `seq` is a multiple of this, as the TUI
 /// does: far below the 16,384 unacked events that end a subscription (`4408`).
 pub const ACK_EVERY: u64 = 1_024;
+/// Maximum messages retained in the client transcript window; older messages
+/// are trimmed from the front and `State::more` is set to true.
+pub const MAX_MESSAGES: usize = 400;
+/// Maximum notices retained per session; older notices are dropped from the front.
+pub const MAX_NOTICES: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
@@ -109,6 +114,7 @@ impl State {
                     usage: snapshot.usage,
                     context: snapshot.context,
                 };
+                self.trim_messages();
                 Ok(())
             }
             Subscribed::Replay(_) if self.instance_id.is_none() => Err(Broken("replay")),
@@ -173,13 +179,13 @@ impl State {
                 self.partial = None;
                 self.ui_blocks.clear();
                 if let TurnOutcome::Error(text) = &outcome {
-                    self.notices.push(text.clone());
+                    self.push_notice(text.clone());
                 }
                 self.outcome = Some(outcome);
             }
             EventData::QueueUpdate(queue) => self.queue = queue,
             EventData::ModelChange(model) => self.model = model,
-            EventData::Notice(text) => self.notices.push(text),
+            EventData::Notice(text) => self.push_notice(text),
             EventData::Ask(ask) => self.asks.push(ask),
             EventData::AskEnd { ask_id, .. } => self.asks.retain(|ask| ask.ask_id != ask_id),
             // A compaction resets the context tokens and bytes; the totals
@@ -209,6 +215,30 @@ impl State {
         self.usage.add(&message);
         self.context = context(self.context.take(), &message);
         self.messages.push(message);
+        self.trim_messages();
+    }
+
+    fn trim_messages(&mut self) {
+        let over = self.messages.len().saturating_sub(MAX_MESSAGES);
+        if over == 0 {
+            return;
+        }
+        let tail = &self.messages[over..];
+        // Avoid starting on an orphan tool result without its call.
+        let cut = tail
+            .iter()
+            .position(|m| m.role != Role::ToolResult)
+            .map_or(over, |offset| over + offset);
+        self.messages.drain(..cut);
+        self.more = true;
+    }
+
+    fn push_notice(&mut self, text: String) {
+        self.notices.push(text);
+        let over = self.notices.len().saturating_sub(MAX_NOTICES);
+        if over > 0 {
+            self.notices.drain(..over);
+        }
     }
 
     fn stream(&mut self, delta: Delta) {

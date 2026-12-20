@@ -7,8 +7,8 @@
 
 use helyx_client_core::json::{Json, decode};
 use helyx_client_ffi::{
-    AskAnswer, Connection, NetError, NetListener, Outcome, RequestState, SendOutcome, Snapshot,
-    Status, WireReply,
+    AskAnswer, Block, Connection, NetError, NetListener, Outcome, RequestState, SendOutcome,
+    Snapshot, Status, WireReply,
 };
 use helyx_client_net::stub;
 use std::net::TcpStream;
@@ -34,7 +34,7 @@ impl NetListener for Collect {
 }
 
 /// The next snapshot that passes `done`.
-fn until(changes: &Receiver<Snapshot>, done: impl Fn(&Snapshot) -> bool) -> Snapshot {
+fn until(changes: &Receiver<Snapshot>, mut done: impl FnMut(&Snapshot) -> bool) -> Snapshot {
     loop {
         let snapshot = changes
             .recv_timeout(LOAD_MARGIN)
@@ -444,6 +444,111 @@ fn a_refused_operation_reports_a_failed_outcome_with_its_number() {
             reason: "the request is over its size".into()
         }
     );
+    drop(connection);
+    stub.join().unwrap();
+}
+
+#[test]
+fn rapid_streaming_deltas_are_coalesced_and_flush_final_state() {
+    let (changes, snapshots) = channel();
+    let listener = Arc::new(Collect {
+        changes: Mutex::new(changes),
+    });
+    let (send_rest, at_send_rest) = channel();
+    let (server, stub) = stub::one(move |mut ws| {
+        stub::welcome(&mut ws, "tok-q4");
+        let records = request(&mut ws);
+        error(&mut ws, &id_of(&records), "unknown_op");
+        let saved = request(&mut ws);
+        ok(&mut ws, &id_of(&saved), r#"{"items":[],"next":null}"#);
+        let asked = request(&mut ws);
+        ws.send(Message::text(live(&id_of(&asked)))).unwrap();
+        let sub = request(&mut ws);
+        assert_eq!(sub.get("op").and_then(Json::as_str), Some("subscribe"));
+        ok(
+            &mut ws,
+            &id_of(&sub),
+            r#"{"sub":"0","snapshot":{"instance_id":"i1","seq":1,"messages":[],"older":0,"turn":null,"model":"fake/echo","queue":{"steers":0,"follow_ups":0,"running":0,"held":0,"waiting":0},"persisting":false,"usage":{"input":0,"output":0,"cache_read":0,"cache_write":0,"cost":null,"unknown":false,"list":false},"context":null,"asks":[],"ui_blocks":[],"activated":[]}}"#,
+        );
+        // Start a turn and stream a burst of 60 deltas without turn_end first.
+        let mut seq = 2u64;
+        let send_event = |ws: &mut WebSocket<TcpStream>, seq: &mut u64, kind: &str, data: &str| {
+            ws.send(Message::text(format!(
+                r#"{{"type":"event","sub":"0","event":{{"type":"{kind}","session_id":"s1","instance_id":"i1","turn_id":"t1","seq":{seq},"data":{data}}}}}"#
+            )))
+            .unwrap();
+            *seq += 1;
+        };
+        send_event(&mut ws, &mut seq, "turn_start", "{}");
+        send_event(
+            &mut ws,
+            &mut seq,
+            "message_start",
+            r#"{"message":{"id":"a1","role":"assistant","content":[]}}"#,
+        );
+        for _ in 0..60 {
+            send_event(&mut ws, &mut seq, "message_update", r#"{"text_delta":"x"}"#);
+        }
+        // Wait for the host to observe the trailing flush of the partial, then
+        // send another burst followed by message_end and turn_end.
+        at_send_rest.recv().unwrap();
+        for _ in 0..40 {
+            send_event(&mut ws, &mut seq, "message_update", r#"{"text_delta":"y"}"#);
+        }
+        let full = format!("{}{}", "x".repeat(60), "y".repeat(40));
+        send_event(
+            &mut ws,
+            &mut seq,
+            "message_end",
+            &format!(
+                r#"{{"message":{{"id":"a1","role":"assistant","content":[{{"type":"text","text":"{full}"}}]}}}}"#
+            ),
+        );
+        send_event(&mut ws, &mut seq, "turn_end", r#"{"outcome":"done"}"#);
+        while ws.read().is_ok() {}
+    });
+    let (address, port, token) = server.local_parts().unwrap();
+    let connection = Connection::new(
+        address.to_string(),
+        port,
+        token.to_owned(),
+        listener.clone(),
+    )
+    .unwrap();
+    until(&snapshots, |snapshot| !snapshot.live.is_empty());
+    connection.follow("s1".into()).unwrap();
+
+    // First burst: trailing flush must deliver all 60 "x" chars while running,
+    // with far fewer than 60 callbacks.
+    let mut streaming_callbacks = 0usize;
+    let mid = until(&snapshots, |snapshot| {
+        if snapshot.session.as_ref().is_some_and(|s| s.running) {
+            streaming_callbacks += 1;
+        }
+        snapshot
+            .session
+            .as_ref()
+            .and_then(|s| s.partial.as_ref())
+            .and_then(|m| m.content.first())
+            == Some(&Block::Text {
+                text: "x".repeat(60),
+            })
+    });
+    assert!(mid.session.as_ref().unwrap().running);
+    assert!(
+        streaming_callbacks < 60,
+        "expected coalesced streaming callbacks, got {streaming_callbacks}"
+    );
+
+    // Second burst + turn_end: must flush the completed state cleanly.
+    send_rest.send(()).unwrap();
+    let done = until(&snapshots, |snapshot| {
+        snapshot
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.running && !s.rows.is_empty())
+    });
+    assert_eq!(done.session.as_ref().unwrap().partial, None);
     drop(connection);
     stub.join().unwrap();
 }

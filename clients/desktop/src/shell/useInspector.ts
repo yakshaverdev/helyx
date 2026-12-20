@@ -2,7 +2,7 @@
 // Each contribution gives its summary and its turn foot through a probe; the
 // frame keeps them for each thread.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { Thread } from "../lib/types";
 import type { InspectorRow } from "./Inspector";
 import { INSPECTOR_ROWS, type InspectorSummary, type Registry, type TurnFoot } from "./regions";
@@ -26,7 +26,11 @@ export function useInspector({ registry, selected, thread, connected, bootPane }
   const keyOf = (id: string) => `${selected}:${id}`;
   const onSummary = (id: string, summary: InspectorSummary | null) => setSummaries((all) => ({ ...all, [keyOf(id)]: summary }));
   const onTurnFoot = (id: string, foot: TurnFoot | null) => setTurnFeet((all) => ({ ...all, [keyOf(id)]: foot }));
-  const feet = thread && connected ? registry.inspector.flatMap((c) => (turnFeet[keyOf(c.id)] ? [{ id: c.id, foot: turnFeet[keyOf(c.id)]! }] : [])) : [];
+  const hasThread = !!thread;
+  const feet = useMemo(
+    () => (hasThread && connected ? registry.inspector.flatMap((c) => (turnFeet[keyOf(c.id)] ? [{ id: c.id, foot: turnFeet[keyOf(c.id)]! }] : [])) : []),
+    [hasThread, connected, registry, turnFeet, selected],
+  );
   const rows: InspectorRow[] = thread
     ? registry.inspector.flatMap((c) => (summaries[keyOf(c.id)] ? [{ contribution: c, summary: summaries[keyOf(c.id)]! }] : [])).slice(0, INSPECTOR_ROWS)
     : [];

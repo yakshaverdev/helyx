@@ -2,9 +2,9 @@
 
 use helyx_client_core::Broken;
 use helyx_client_core::event::{Event, parse_event};
-use helyx_client_core::fold::{ACK_EVERY, State, ack};
+use helyx_client_core::fold::{ACK_EVERY, MAX_MESSAGES, MAX_NOTICES, State, ack};
 use helyx_client_core::frame::Subscribed;
-use helyx_client_core::message::{Block, Snapshot};
+use helyx_client_core::message::{Block, Role, Snapshot};
 use serde_json::{Value, json};
 
 mod common;
@@ -280,4 +280,203 @@ fn a_replay_after_a_reconnect_keeps_the_totals() {
     assert_eq!(state.usage.input, 22);
     // The reconnect sends the seq of the last event that it applied.
     assert!(state.subscribe_params("s1").encode().contains(r#""seq":6"#));
+}
+
+#[test]
+fn notices_are_capped_dropping_oldest() {
+    let mut state = subscribed("i1", Value::Null);
+    let total = MAX_NOTICES + 10;
+    for i in 0..total {
+        let seq = 5 + i as u64;
+        if i % 2 == 0 {
+            state
+                .apply(event("i1", seq, "notice", json!({"text": format!("n{i}")})))
+                .unwrap();
+        } else {
+            state
+                .apply(event(
+                    "i1",
+                    seq,
+                    "turn_end",
+                    json!({"outcome": "error", "error": format!("n{i}")}),
+                ))
+                .unwrap();
+        }
+    }
+    assert_eq!(state.notices.len(), MAX_NOTICES);
+    assert_eq!(state.notices.first().map(String::as_str), Some("n10"));
+    assert_eq!(
+        state.notices.last().map(String::as_str),
+        Some(format!("n{}", total - 1).as_str())
+    );
+}
+
+#[test]
+fn messages_are_capped_and_mark_more_true_when_trimmed() {
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    let mut state = State::default();
+    state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&value)).unwrap(),
+        )))
+        .unwrap();
+    assert!(!state.more);
+
+    let total = MAX_MESSAGES + 15;
+    for i in 0..total {
+        let seq = 5 + i as u64;
+        let msg = json!({"message": {"id": format!("m{i}"), "role": "user", "content": []}});
+        state.apply(event("i1", seq, "message_end", msg)).unwrap();
+    }
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert!(state.more);
+    assert_eq!(state.messages.first().unwrap().id, "m15");
+    assert_eq!(state.messages.last().unwrap().id, format!("m{}", total - 1));
+}
+
+#[test]
+fn a_snapshot_with_more_than_max_messages_is_trimmed_and_marks_more() {
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    value["messages"] = json!(
+        (0..(MAX_MESSAGES + 5))
+            .map(|i| json!({"id": format!("s{i}"), "role": "user", "content": []}))
+            .collect::<Vec<_>>()
+    );
+    let mut state = State::default();
+    state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&value)).unwrap(),
+        )))
+        .unwrap();
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert!(state.more);
+    assert_eq!(state.messages.first().unwrap().id, "s5");
+    assert_eq!(
+        state.messages.last().unwrap().id,
+        format!("s{}", MAX_MESSAGES + 4)
+    );
+}
+
+#[test]
+fn trimming_never_orphans_tool_results() {
+    // Build 101 4-message turns (404 messages total): each turn has
+    // User -> Assistant(tool_call) -> ToolResult -> Assistant(reply).
+    let mut messages = Vec::new();
+    for turn in 0..101usize {
+        let call_id = format!("c{turn}");
+        messages.push(json!({"id": format!("u{turn}"), "role": "user", "content": []}));
+        messages.push(json!({
+            "id": format!("a{turn}_call"),
+            "role": "assistant",
+            "content": [{"type": "tool_call", "id": call_id, "name": "bash", "arguments": {}}]
+        }));
+        messages.push(json!({
+            "id": format!("r{turn}"),
+            "role": "tool_result",
+            "content": [],
+            "tool_call_id": call_id,
+            "is_error": false
+        }));
+        messages.push(json!({"id": format!("a{turn}_end"), "role": "assistant", "content": []}));
+    }
+    assert_eq!(messages.len(), 404);
+
+    // Trimming 404 -> over = 4, which lands directly on u1 (turn 1).
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    value["messages"] = json!(messages);
+    let mut state = State::default();
+    state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&value)).unwrap(),
+        )))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert_eq!(state.messages.first().unwrap().id, "u1");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+
+    // Append one message (401 -> over = 1, landing on a1_call): retains MAX_MESSAGES
+    // without wiping the rest of turn 1.
+    state
+        .apply(event(
+            "i1",
+            5,
+            "message_end",
+            json!({"message": {"id": "u_extra", "role": "user", "content": []}}),
+        ))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert_eq!(state.messages.first().unwrap().id, "a1_call");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+
+    // Append another message (401 -> over = 1, landing on r1 ToolResult): skips
+    // the leading orphan ToolResult and starts at a1_end.
+    state
+        .apply(event(
+            "i1",
+            6,
+            "message_end",
+            json!({"message": {"id": "a_extra", "role": "assistant", "content": []}}),
+        ))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES - 1);
+    assert_eq!(state.messages.first().unwrap().id, "a1_end");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+}
+
+#[test]
+fn trimming_a_long_tool_turn_followed_by_a_user_message_retains_the_window() {
+    // 1 user message u0 + 399 (assistant tool_call, tool_result) pairs (799 messages),
+    // followed by a new user message u1. Trimming must keep the recent window (~399-400
+    // messages) rather than wiping back to [u1], and must never start on a ToolResult.
+    let mut messages = vec![json!({"id": "u0", "role": "user", "content": []})];
+    for step in 0..399usize {
+        let call_id = format!("c{step}");
+        messages.push(json!({
+            "id": format!("a{step}"),
+            "role": "assistant",
+            "content": [{"type": "tool_call", "id": call_id, "name": "bash", "arguments": {}}]
+        }));
+        messages.push(json!({
+            "id": format!("r{step}"),
+            "role": "tool_result",
+            "content": [],
+            "tool_call_id": call_id,
+            "is_error": false
+        }));
+    }
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    value["messages"] = json!(messages);
+    let mut state = State::default();
+    state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&value)).unwrap(),
+        )))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert_eq!(state.messages.first().unwrap().id, "a199");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+
+    // Appending u1 pushes length to 401; index 1 is r199 (ToolResult), so trimming
+    // skips only r199 and keeps 399 messages starting at a200 through u1.
+    state
+        .apply(event(
+            "i1",
+            5,
+            "message_end",
+            json!({"message": {"id": "u1", "role": "user", "content": []}}),
+        ))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), MAX_MESSAGES - 1);
+    assert_eq!(state.messages.first().unwrap().id, "a200");
+    assert_ne!(state.messages.first().unwrap().role, Role::ToolResult);
+    assert_eq!(state.messages.last().unwrap().id, "u1");
 }

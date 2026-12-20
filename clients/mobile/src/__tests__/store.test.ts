@@ -257,4 +257,28 @@ describe("replies", () => {
     await settle();
     expect(store.getState().searchHits?.map((h) => h.id)).toEqual(["s-pairing"]);
   });
+
+  it("awaitSend resolves on terminal ok even when a snapshot carries pending and ok for the same send", async () => {
+    const { store, bridge } = await connected();
+    let emit!: (s: ReturnType<typeof store.getState>["snapshot"]) => void;
+    const orig = bridge.addSnapshotListener.bind(bridge);
+    const customBridge = Object.create(bridge) as typeof bridge;
+    customBridge.addSnapshotListener = (listener) => {
+      emit = listener;
+      return orig(listener);
+    };
+    const customStore = new Store({ bridge: customBridge, storage: memory() });
+    await customStore.boot();
+
+    const result = customStore.awaitSend(async () => 42, 5_000);
+    await Promise.resolve();
+    emit({
+      ...customStore.getState().snapshot,
+      outcomes: [
+        { send: 42, outcome: { type: "pending" } },
+        { send: 42, outcome: { type: "ok" } },
+      ],
+    });
+    await expect(result).resolves.toEqual({ ok: true });
+  });
 });

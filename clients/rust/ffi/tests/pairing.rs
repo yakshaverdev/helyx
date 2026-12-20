@@ -222,3 +222,57 @@ fn a_pair_url_names_the_client_and_pairs_as_its_link_does() {
         "the link body is not base64url"
     );
 }
+
+struct ReleasingStorage {
+    connection: Mutex<Option<Arc<Connection>>>,
+    dropped: Sender<()>,
+}
+
+impl PairingStorage for ReleasingStorage {
+    fn save(&self, _state: Vec<u8>) -> Result<(), NetError> {
+        if let Some(connection) = self.connection.lock().unwrap().take() {
+            drop(connection);
+            let _ = self.dropped.send(());
+        }
+        Ok(())
+    }
+
+    fn load(&self, _name: String) -> Result<Option<Vec<u8>>, NetError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn dropping_the_connection_inside_pairing_storage_save_does_not_deadlock() {
+    let token = "boot-drop";
+    let name = "phone";
+    let stub_pin = stub::pin();
+    let (changes, _snapshots) = channel();
+    let listener = Arc::new(Collect {
+        changes: Mutex::new(changes),
+    });
+    let (dropped, at_drop) = channel();
+    let (go, at_go) = channel();
+    let storage = Arc::new(ReleasingStorage {
+        connection: Mutex::new(None),
+        dropped,
+    });
+    let (port, stub_thread) = stub::tls_one(move |mut ws| {
+        at_go.recv().unwrap();
+        stub::pairing(&mut ws, token, &stub_pin, name);
+        while ws.read().is_ok() {}
+    });
+    let connection = Connection::pair(
+        stub::link_text(port, name, token),
+        storage.clone(),
+        listener,
+    )
+    .unwrap();
+    *storage.connection.lock().unwrap() = Some(connection.clone());
+    drop(connection);
+    go.send(()).unwrap();
+    at_drop
+        .recv_timeout(LOAD_MARGIN)
+        .expect("drop inside PairingStorage::save returns without deadlocking");
+    stub_thread.join().unwrap();
+}

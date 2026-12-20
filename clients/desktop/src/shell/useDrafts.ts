@@ -5,6 +5,9 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { addCite, type Cite } from "../lib/cites";
 import { PromptStash } from "../lib/stash";
 
+const EMPTY_CITES: Cite[] = [];
+const EMPTY_CITED: ReadonlySet<string> = new Set();
+
 export function useDrafts(key: string, toast: (message: string) => void) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [citesBy, setCitesBy] = useState<Record<string, Cite[]>>({});
@@ -12,15 +15,19 @@ export function useDrafts(key: string, toast: (message: string) => void) {
   const stash = useRef(new PromptStash());
 
   const draft = drafts[key] ?? "";
-  const cites = citesBy[key] ?? [];
-  const cited = useMemo(() => new Set(cites.map((c) => c.ref)), [cites]);
+  const cites = citesBy[key] ?? EMPTY_CITES;
+  const cited = useMemo(() => (cites.length ? new Set(cites.map((c) => c.ref)) : EMPTY_CITED), [cites]);
   const setDraft = useCallback((text: string) => setDrafts((d) => ({ ...d, [key]: text })), [key]);
   /** Changes the draft of `at`, which can be a stage that is not open. */
   const editDraft = (at: string, edit: (text: string) => string) => setDrafts((d) => ({ ...d, [at]: edit(d[at] ?? "") }));
 
-  const cite = (c: Cite) => setCitesBy((all) => ({ ...all, [key]: addCite(all[key] ?? [], c) }));
-  const uncite = (ref: string) => setCitesBy((all) => ({ ...all, [key]: (all[key] ?? []).filter((c) => c.ref !== ref) }));
-  const clearCites = (at: string) => setCitesBy((c) => ({ ...c, [at]: [] }));
+  const cite = (c: Cite) => setCitesBy((all) => ({ ...all, [key]: addCite(all[key] ?? EMPTY_CITES, c) }));
+  const uncite = (ref: string) =>
+    setCitesBy((all) => {
+      const next = (all[key] ?? EMPTY_CITES).filter((c) => c.ref !== ref);
+      return { ...all, [key]: next.length ? next : EMPTY_CITES };
+    });
+  const clearCites = (at: string) => setCitesBy((c) => ({ ...c, [at]: EMPTY_CITES }));
 
   /** Puts a text and its cites back before what the person wrote after a send that failed. */
   const restore = (at: string, previousText: string, previousCites: Cite[]) => {

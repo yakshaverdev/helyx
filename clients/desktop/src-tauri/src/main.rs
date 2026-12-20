@@ -27,11 +27,13 @@ use state::{
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// The event of a change of the network state, with the revision as payload.
 const STATE_EVENT: &str = "helyx:state";
+/// Minimum interval between consecutive `helyx:state` events while streaming (~30 Hz).
+const STATE_COALESCE: Duration = Duration::from_millis(32);
 
 /// The state that the commands share. Lock `switching` before `bridge`, and
 /// `bridge` before the shared state of `network`.
@@ -405,7 +407,9 @@ fn unix_millis() -> u64 {
 }
 
 /// Drains each change of the network state into the bridge and tells the
-/// webview, until the network thread ends.
+/// webview, coalescing rapid bursts to at most ~30 Hz: the first change after
+/// idle emits immediately, and any burst within `STATE_COALESCE` collapses into
+/// one trailing emit once the window ends.
 fn run_pump(app: AppHandle, changes: Receiver<()>) {
     std::thread::spawn(move || {
         while changes.recv().is_ok() {
@@ -413,6 +417,7 @@ fn run_pump(app: AppHandle, changes: Receiver<()>) {
             let revision = desktop.read(|bridge, _| bridge.changed());
             // The webview may not be loaded yet; it reads the snapshot first.
             let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, revision);
+            std::thread::sleep(STATE_COALESCE);
         }
     });
 }
