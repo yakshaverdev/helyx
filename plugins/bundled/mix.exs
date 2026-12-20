@@ -60,12 +60,10 @@ defmodule Helyx.Plugins.MixProject do
     [
       helyx_dep(),
       {:req, "~> 0.5"},
-      {:bandit, "~> 1.12.5"},
+      {:bandit, "~> 1.16.0"},
       {:websock, "~> 0.5.3"},
       {:mint_web_socket, "~> 1.0"},
-      # A dependency of Bandit, pinned below 1.6.0, which was two days old
-      # when #660 added Bandit.
-      {:thousand_island, "~> 1.5.0"},
+      {:thousand_island, "~> 1.6.0"},
       {:plug, "~> 1.16"},
       # Provider attempt events (docs/features/provider-telemetry.md).
       {:telemetry, "~> 1.0"},
