@@ -91,4 +91,18 @@ describe("Shell onState subscription", () => {
     });
     expect(onState).toHaveBeenCalledTimes(1);
   });
+
+  it("stops retrying after persistent onState rejections", async () => {
+    const getSnapshot = vi.fn<Bridge["getSnapshot"]>().mockResolvedValue(state());
+    const onState = vi.fn<Bridge["onState"]>().mockRejectedValue(new Error("listen failed"));
+    const bridge: Bridge = { ...createMockBridge(), getSnapshot, onState };
+
+    await act(async () => {
+      root.render(<Shell bridge={bridge} products={[]} />);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(onState).toHaveBeenCalledTimes(6);
+  });
 });

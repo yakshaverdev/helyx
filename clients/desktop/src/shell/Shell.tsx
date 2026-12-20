@@ -67,6 +67,7 @@ export function Shell({ bridge, products }: ShellProps) {
 
   useEffect(() => {
     let live = true;
+    let retries = 0;
     let retry: ReturnType<typeof setTimeout> | null = null;
     const offs: (() => void)[] = [];
     const take = (state: DesktopState) => live && setSnapshot({ state, at: Date.now() });
@@ -78,7 +79,10 @@ export function Shell({ bridge, products }: ShellProps) {
           if (refresh) bridge.getSnapshot().then(take, () => {});
         },
         () => {
-          if (live) retry = setTimeout(() => { retry = null; watchState(true); }, 1_000);
+          if (live && retries < 5) {
+            retries += 1;
+            retry = setTimeout(() => { retry = null; watchState(true); }, 1_000);
+          }
         },
       );
     };
