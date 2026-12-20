@@ -7,18 +7,18 @@ Surface mode: **Operate** — earned familiarity, precision, and restraint. Nati
 
 ---
 
-## 1. Anti-Reference (What We Are Replacing)
+## 1. Anti-Reference (What We Replaced)
 
-The slice-1 prototype in `clients/rust/app/src/ui.rs` was a developer test harness:
+The early slice-1 GPUI prototype (retired from `clients/rust/app` per ADR 0017) was a developer test harness:
 - Exposed raw transport/RPC debug strings (`connected`, `sessions.saved · ok`, `not sent`).
 - Lacked window titlebar chrome, native macOS menus, onboarding, empty/welcome states, settings, command palette, icons, hover states, and visual hierarchy.
 - Forced manual `mix helyx serve` in a separate terminal and manual folder path typing (`new session in [___] [start]`).
 
-Helyx Code replaces that entire shell with a cohesive, native macOS application built on a small bespoke GPUI component system (`theme.rs` + `widgets.rs` directly on `gpui 0.2.2`, zero heavy third-party UI frameworks).
+Helyx Code replaces that shell with the Tauri v2 desktop application in `clients/desktop/` (see section 6 for the active v2 rules).
 
 ---
 
-## 2. Design Tokens (`clients/rust/app/src/theme.rs`)
+## 2. Design Tokens (Historical v1 Palette; see Section 6 for `clients/desktop/`)
 
 Supports **System** (follows macOS appearance), **Dark**, and **Light** themes.
 
