@@ -127,7 +127,7 @@ defmodule Helyx.Session.Server.Prepare do
 
     from = ask(state, pid, {:context, turn.id, result}, :reply)
     turn = %{turn | prepare: nil}
-    %{state | phase: %Live{turn: turn, provider: phase.provider, pending: from}}
+    %{state | phase: %{phase | turn: turn, pending: from}}
   end
 
   defp recall_notice(%State{phase: %{turn: %Turn{recall_failed: false}}} = state, :failed),

@@ -5,7 +5,16 @@ defmodule Helyx.Session.Server do
   alias Helyx.Session.Server.{Approvals, Asks, Calls, Events, Feed, Flow, IdleStop, Open, Records}
   alias Helyx.Session.Server.Flow.Up
   alias Helyx.Session.Server.{Settle, Sources, State, Steering}
-  alias Helyx.Session.Server.{Stop, Summary, ToolRuns, TurnLoop, UIBlocks, Wait}
+
+  alias Helyx.Session.Server.{
+    Stop,
+    Summary,
+    ToolRuns,
+    TurnInactivity,
+    TurnLoop,
+    UIBlocks,
+    Wait
+  }
 
   use GenServer, restart: :temporary, shutdown: Stop.shutdown_ms()
 
@@ -28,9 +37,12 @@ defmodule Helyx.Session.Server do
   @impl true
   def handle_info(message, state), do: info(message, state) |> synced()
 
-  # Sync feed after every callback since status can change without an event; stops rely on :DOWN.
-  defp synced({:noreply, state}), do: {:noreply, Feed.sync(state)}
-  defp synced({:reply, reply, state}), do: {:reply, reply, Feed.sync(state)}
+  # Sync inactivity timer and feed after every callback; stops rely on :DOWN.
+  defp synced({:noreply, state}), do: {:noreply, state |> TurnInactivity.sync() |> Feed.sync()}
+
+  defp synced({:reply, reply, state}),
+    do: {:reply, reply, state |> TurnInactivity.sync() |> Feed.sync()}
+
   defp synced(stop) when elem(stop, 0) == :stop, do: stop
 
   # Summary call clauses come first because its turn id is no longer the active turn.
@@ -63,12 +75,14 @@ defmodule Helyx.Session.Server do
     do: {:noreply, TurnLoop.handle(message, state)}
 
   defp info({:stream_event, turn_id, event}, %State{phase: %{turn: %Turn{id: turn_id}}} = state),
-    do: {:noreply, event(state, event)}
+    do: {:noreply, state |> TurnInactivity.touch() |> event(event)}
 
   defp info(
          {:tool_request, _pid, turn_id, call, bytes, rejection},
          %State{phase: %{turn: %Turn{id: turn_id}}} = state
        ) do
+    state = TurnInactivity.touch(state)
+
     case ToolRuns.request(state, call, bytes, rejection) do
       {:ok, state} -> {:noreply, state}
       {:stop, reason} -> {:noreply, TurnLoop.stop_provider(state, reason)}
@@ -82,6 +96,8 @@ defmodule Helyx.Session.Server do
          {:approval, _pid, turn_id, approval_id, call_id},
          %State{phase: %{turn: %Turn{id: turn_id}}} = state
        ) do
+    state = TurnInactivity.touch(state)
+
     case Approvals.request(state, approval_id, call_id) do
       {:ok, state} -> {:noreply, state}
       {:stop, reason} -> {:noreply, TurnLoop.stop_provider(state, reason)}
@@ -96,7 +112,7 @@ defmodule Helyx.Session.Server do
          %State{phase: %{turn: %Turn{id: turn_id, approval_chains: chains}}} = state
        ) do
     if ApprovalChains.running?(chains, call_id),
-      do: {:noreply, Approvals.result(state, call_id, decision)},
+      do: {:noreply, state |> TurnInactivity.touch() |> Approvals.result(call_id, decision)},
       else: {:noreply, state}
   end
 
@@ -106,7 +122,7 @@ defmodule Helyx.Session.Server do
          {:resume_id, pid, turn_id, id, cut},
          %State{phase: %{turn: %Turn{id: turn_id}, provider: %Up{pid: pid}}} = state
        ),
-       do: {:noreply, Records.resume_id(state, turn_id, id, cut)}
+       do: {:noreply, state |> TurnInactivity.touch() |> Records.resume_id(turn_id, id, cut)}
 
   defp info(
          {:resume_id, pid, turn_id, id, cut},
@@ -129,7 +145,7 @@ defmodule Helyx.Session.Server do
          %State{phase: %{turn: %Turn{id: turn_id, tool_queue: %{running: running}}}} = state
        )
        when is_map_key(running, call_id),
-       do: {:noreply, ToolRuns.result(state, call_id, result)}
+       do: {:noreply, state |> TurnInactivity.touch() |> ToolRuns.result(call_id, result)}
 
   defp info({:background_end, message}, state),
     do: {:noreply, state |> Steering.push_end(message) |> TurnLoop.settle()}
@@ -154,6 +170,12 @@ defmodule Helyx.Session.Server do
 
   defp info({:timeout, ref, :idle_stop}, %State{idle_stop: ref} = state),
     do: IdleStop.fired(state)
+
+  defp info(
+         {:timeout, ref, :turn_inactivity},
+         %State{phase: %Flow.Live{inactivity: ref}} = state
+       ),
+       do: {:noreply, TurnInactivity.fired(state)}
 
   defp info({:memory_notice, pid, text}, %State{sync: pid} = state),
     do: {:noreply, Events.emit(state, nil, :notice, %{text: text})}

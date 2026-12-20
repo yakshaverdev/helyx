@@ -39,7 +39,11 @@ defmodule Helyx.Core do
   `{:invalid_option, key}`. `:idle_stop_ms` is the time with no work after
   which a session of the Core stops, a positive integer or nil, default nil;
   any other value refuses the start with `{:invalid_option, :idle_stop_ms}`
-  (`docs/features/idle-unload.md`). Core runs at most 64 sessions
+  (`docs/features/idle-unload.md`). `:turn_inactivity_ms` is the time with no
+  turn activity after which an unattended live turn (no live subscribers, no
+  pending asks, approvals, or tool runs) stops its provider and fails, a
+  positive integer or nil, default `900_000`; any other value refuses the start
+  with `{:invalid_option, :turn_inactivity_ms}`. Core runs at most 64 sessions
   (`docs/features/server-management.md`).
 
   Several Core instances can run in one node under different names. Sessions
@@ -57,7 +61,7 @@ defmodule Helyx.Core do
 
   @max_sessions 64
 
-  @doc "Child spec for a product's supervision tree. Takes `name:`, `plugins:`, `recall_ms:`, `sessions_dir:`, `model:`, and `idle_stop_ms:`."
+  @doc "Child spec for a product's supervision tree. Takes `name:`, `plugins:`, `recall_ms:`, `sessions_dir:`, `model:`, `idle_stop_ms:`, and `turn_inactivity_ms:`."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
     %{
@@ -75,9 +79,13 @@ defmodule Helyx.Core do
     recall_ms = Keyword.get(opts, :recall_ms, @recall_ms)
     idle_stop_ms = Keyword.get(opts, :idle_stop_ms)
 
+    turn_inactivity_ms =
+      Keyword.get(opts, :turn_inactivity_ms, Helyx.Session.Server.State.turn_inactivity_ms())
+
     with :ok <- check(:sessions_dir, opts[:sessions_dir]),
          :ok <- check(:model, opts[:model]),
-         :ok <- check_idle_stop_ms(idle_stop_ms),
+         :ok <- check_timer_ms(:idle_stop_ms, idle_stop_ms),
+         :ok <- check_timer_ms(:turn_inactivity_ms, turn_inactivity_ms),
          {:ok, table} <- Helyx.Core.Plugins.resolve(plugins),
          {:ok, providers} <- providers(table),
          {:ok, ids} <- Helyx.Core.Plugins.provider_ids(providers),
@@ -98,7 +106,8 @@ defmodule Helyx.Core do
         recall_ms: recall_ms,
         sessions_dir: opts[:sessions_dir],
         model: opts[:model],
-        idle_stop_ms: idle_stop_ms
+        idle_stop_ms: idle_stop_ms,
+        turn_inactivity_ms: turn_inactivity_ms
       ]
 
       case Supervisor.start_link(__MODULE__, {name, plugins, plugin_state, meta}, name: name) do
@@ -117,15 +126,15 @@ defmodule Helyx.Core do
       else: {:error, {:invalid_recall_ms, ms}}
   end
 
-  defp check_idle_stop_ms(nil), do: :ok
+  defp check_timer_ms(_key, nil), do: :ok
 
-  defp check_idle_stop_ms(ms) when is_integer(ms) and ms > 0 do
+  defp check_timer_ms(key, ms) when is_integer(ms) and ms > 0 do
     if ms <= Helyx.Session.Server.IdleStop.max_ms(),
       do: :ok,
-      else: {:error, {:invalid_option, :idle_stop_ms}}
+      else: {:error, {:invalid_option, key}}
   end
 
-  defp check_idle_stop_ms(_ms), do: {:error, {:invalid_option, :idle_stop_ms}}
+  defp check_timer_ms(key, _ms), do: {:error, {:invalid_option, key}}
 
   # Sessions dir must be absolute so paths do not drift with the node's cwd.
   defp check(_key, nil), do: :ok
@@ -149,6 +158,8 @@ defmodule Helyx.Core do
 
   @impl true
   def init({name, plugins, plugin_state, meta}) do
+    Helyx.Session.Server.Open.sweep_temp_dirs()
+
     plugin_children =
       for plugin <- plugins, function_exported?(plugin, :child_spec, 1) do
         plugin.child_spec(core: name)
@@ -268,7 +279,8 @@ defmodule Helyx.Core do
   def recall_ms(name), do: meta!(name, :recall_ms)
 
   @doc false
-  @spec config(name(), :sessions_dir | :model | :idle_stop_ms) :: String.t() | pos_integer() | nil
+  @spec config(name(), :sessions_dir | :model | :idle_stop_ms | :turn_inactivity_ms) ::
+          String.t() | pos_integer() | nil
   def config(name, key), do: meta!(name, key)
 
   # Raise ArgumentError (matching a missing ETS table) so callers like

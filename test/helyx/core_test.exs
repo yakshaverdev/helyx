@@ -147,4 +147,33 @@ defmodule Helyx.CoreTest do
       assert Helyx.Provider.find(name, "none") == {:error, {:unknown_provider, "none"}}
     end
   end
+
+  describe "stale temp dir sweep" do
+    @describetag :tmp_dir
+
+    test "removes background dirs of dead OS pids while keeping live and unrelated entries", %{
+      tmp_dir: dir
+    } do
+      {dead_pid, 0} = System.cmd("sh", ["-c", "echo $$"])
+      dead_pid = String.trim(dead_pid)
+
+      dead_dir = Path.join(dir, "helyx-bg-#{dead_pid}-#{Helyx.Session.Id.new()}")
+      live_dir = Helyx.Session.Server.Open.background_dir(Helyx.Session.Id.new(), dir)
+      unrelated_dir = Path.join(dir, "helyx-preview")
+      target_dir = Path.join(dir, "target")
+      symlink_path = Path.join(dir, "helyx-bg-#{dead_pid}-#{Helyx.Session.Id.new()}")
+
+      for path <- [dead_dir, live_dir, unrelated_dir, target_dir], do: File.mkdir_p!(path)
+      File.write!(Path.join(dead_dir, "run.out"), "stale")
+      File.ln_s!(target_dir, symlink_path)
+
+      assert :ok = Helyx.Session.Server.Open.sweep_temp_dirs(dir)
+
+      refute File.exists?(dead_dir)
+      assert File.dir?(live_dir)
+      assert File.dir?(unrelated_dir)
+      assert File.dir?(target_dir)
+      assert {:ok, %File.Stat{type: :symlink}} = File.lstat(symlink_path)
+    end
+  end
 end

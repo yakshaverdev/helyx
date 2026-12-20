@@ -8,7 +8,7 @@ defmodule Helyx.Session.Server.Wait do
 
   alias Helyx.Session.{Hands, ProviderRequest, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Flow, Records, Settle, State, Steering}
-  alias Helyx.Session.Server.{Summary, ToolRuns}
+  alias Helyx.Session.Server.{Summary, ToolRuns, TurnInactivity}
 
   defstruct [:hands, :reply, :turn, :running, :settle, callers: []]
 
@@ -40,6 +40,7 @@ defmodule Helyx.Session.Server.Wait do
           Flow.provider()
         ) :: State.t()
   def finish(%State{phase: %{turn: turn} = phase} = state, outcome, provider) do
+    TurnInactivity.cancel(phase)
     outcome = with {:error, reason} <- outcome, do: {:error, error_text(reason)}
     kill_prepare(turn)
     state = state |> Asks.finish() |> Summary.stop() |> Records.finish(outcome)

@@ -29,6 +29,7 @@ defmodule CodingAgent.Tool.Preview do
   @fetch_timeout_ms 10_000
   @screenshot_timeout_ms 15_000
   @output_max_bytes 64 * 1024
+  @max_screenshots 50
   @png_magic <<137, 80, 78, 71, 13, 10, 26, 10>>
 
   @install "Install Chromium or Google Chrome so that one of " <>
@@ -71,8 +72,10 @@ defmodule CodingAgent.Tool.Preview do
   Runs the tool. Options: `:req_options`, merged into the `Req` request of
   `"fetch"`; `:browser`, the browser executable (default: the first one found
   on PATH); `:output_dir`, the directory of the screenshots (default: a
-  `helyx-preview` directory in the system temporary directory); and
-  `:timeout_ms` of the screenshot (default 15_000).
+  `helyx-preview` directory in the system temporary directory);
+  `:max_screenshots`, the maximum number of retained screenshots in
+  `:output_dir` (default #{@max_screenshots}); and `:timeout_ms` of the
+  screenshot (default 15_000).
   """
   @spec run(map(), String.t(), keyword()) ::
           {:ok, String.t()} | {:ok, String.t(), [Helyx.UIBlock.t()]} | {:error, String.t()}
@@ -202,6 +205,12 @@ defmodule CodingAgent.Tool.Preview do
       try do
         with :ok <- command(argv, Keyword.get(opts, :timeout_ms, @screenshot_timeout_ms)),
              :ok <- png(path) do
+          prune_screenshots(
+            dir,
+            Keyword.get(opts, :max_screenshots, @max_screenshots),
+            Path.basename(path)
+          )
+
           block =
             Helyx.UIBlocks.media("image/png", path: path, alt: url, width: width, height: height)
 
@@ -253,6 +262,27 @@ defmodule CodingAgent.Tool.Preview do
     case File.mkdir_p(dir) do
       :ok -> {:ok, dir}
       {:error, reason} -> {:error, "preview: cannot create #{dir}: #{:file.format_error(reason)}"}
+    end
+  end
+
+  defp prune_screenshots(dir, keep, newest) do
+    with {:ok, names} <- File.ls(dir) do
+      names
+      |> Enum.filter(&(String.starts_with?(&1, "preview-") and String.ends_with?(&1, ".png")))
+      |> Enum.reject(&(&1 == newest))
+      |> Enum.map(&screenshot_mtime(dir, &1))
+      |> Enum.sort_by(&elem(&1, 0), :desc)
+      |> Enum.drop(max(keep - 1, 0))
+      |> Enum.each(fn {_mtime, full} -> File.rm(full) end)
+    end
+  end
+
+  defp screenshot_mtime(dir, name) do
+    full = Path.join(dir, name)
+
+    case File.stat(full, time: :posix) do
+      {:ok, %File.Stat{mtime: mtime}} -> {mtime, full}
+      _ -> {0, full}
     end
   end
 

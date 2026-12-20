@@ -9,7 +9,15 @@ defmodule Helyx.Session.Server.State do
   @provider_reply_ms 2_000
   @prepare_ms 10_000
   def prepare_ms, do: @prepare_ms
-  @deadline_ms %{prepare: @prepare_ms, open: 25_000, idle_stop: nil}
+  @turn_inactivity_ms 900_000
+  def turn_inactivity_ms, do: @turn_inactivity_ms
+
+  @deadline_ms %{
+    prepare: @prepare_ms,
+    open: 25_000,
+    idle_stop: nil,
+    turn_inactivity: @turn_inactivity_ms
+  }
   @provider_close_ms 5_000
   def provider_close_ms, do: @provider_close_ms
 
@@ -97,7 +105,8 @@ defmodule Helyx.Session.Server.State do
           deadline_ms: %{
             prepare: pos_integer(),
             open: pos_integer(),
-            idle_stop: pos_integer() | nil
+            idle_stop: pos_integer() | nil,
+            turn_inactivity: pos_integer() | nil
           },
           idle: reference() | nil,
           idle_stop: reference() | nil,
@@ -111,7 +120,11 @@ defmodule Helyx.Session.Server.State do
 
   @spec deadline_ms(Helyx.Core.name()) :: map()
   def deadline_ms(core) do
-    %{@deadline_ms | idle_stop: Helyx.Core.config(core, :idle_stop_ms)}
+    %{
+      @deadline_ms
+      | idle_stop: Helyx.Core.config(core, :idle_stop_ms),
+        turn_inactivity: Helyx.Core.config(core, :turn_inactivity_ms)
+    }
   end
 
   def ask(state, pid, req, key), do: ProviderRequest.ask(pid, req, state.provider_ms[key])

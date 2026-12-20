@@ -59,6 +59,7 @@ defmodule Helyx.Reason do
 
   defp describe(text) when is_binary(text), do: text
   defp describe(:not_saved), do: "new messages of this session are not saved"
+  defp describe(:turn_inactivity_timeout), do: "unattended turn timed out after inactivity"
 
   defp describe(reason) do
     case crash(reason) do

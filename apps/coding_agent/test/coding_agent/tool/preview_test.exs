@@ -168,5 +168,37 @@ defmodule CodingAgent.Tool.PreviewTest do
       assert text =~ "no headless browser found"
       assert text =~ "Install Chromium or Google Chrome"
     end
+
+    test "caps retained screenshots and keeps the newest files", %{tmp_dir: dir} do
+      out = Path.join(dir, "out")
+      File.mkdir_p!(out)
+      other = Path.join(out, "keep-me.txt")
+      File.write!(other, "unrelated")
+
+      old =
+        for i <- 1..5 do
+          path = Path.join(out, "preview-000000000000000#{i}.png")
+          File.write!(path, <<137, 80, 78, 71, 13, 10, 26, 10>>)
+          File.touch!(path, 1_700_000_000 + i * 10)
+          path
+        end
+
+      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 3]
+      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
+
+      assert {:ok, _text, [%{"path" => newest}]} = run(args, opts)
+
+      remaining = out |> File.ls!() |> Enum.sort()
+
+      expected =
+        Enum.sort([
+          "keep-me.txt",
+          Path.basename(newest) | Enum.map(Enum.slice(old, 3..4), &Path.basename/1)
+        ])
+
+      assert remaining == expected
+      assert File.exists?(other)
+      assert File.exists?(newest)
+    end
   end
 end
