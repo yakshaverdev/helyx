@@ -21,7 +21,7 @@ defmodule CodingAgent do
     Helyx.Provider.Antigravity,
     Helyx.Provider.GrokBuild,
     Helyx.Provider.OpenCode,
-    Helyx.ModelContext.Default,
+    CodingAgent.ModelContext,
     Helyx.Compaction.Summary,
     Helyx.Tool.Read,
     Helyx.Tool.Grep,

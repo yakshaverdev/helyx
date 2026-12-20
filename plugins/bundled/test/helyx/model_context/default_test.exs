@@ -27,18 +27,6 @@ defmodule Helyx.ModelContext.DefaultTest do
 
   defp count(system, text), do: length(String.split(system, text)) - 1
 
-  # `Helyx.Store` stores the prompt up to its entry cap
-  # (docs/features/turn-record.md, "Bounds"): the bundled prompt must stay
-  # under it. The prompt with no context file and no skills section holds
-  # the fixed text and the value lines as they are here; each of its 8
-  # value lines is counted again at its cap of 4,096 bytes, and the two
-  # capped parts are added with 64 bytes of separators.
-  test "the largest prompt stays under the cap of the store entry", %{tmp_dir: dir} do
-    fixed = byte_size(system(Path.join(dir, "home"), dir))
-    largest = fixed + 8 * 4_096 + Helyx.Skills.max_catalog_bytes() + @max_total_bytes + 64
-    assert largest < Helyx.Store.max_system_bytes()
-  end
-
   test "concatenates one file per folder from the top down to the working directory",
        %{tmp_dir: dir} do
     cwd = Path.join(dir, "code/proj")
@@ -98,7 +86,7 @@ defmodule Helyx.ModelContext.DefaultTest do
 
     system = system(Path.join(dir, "home"), cwd)
 
-    assert system =~ "You are a coding agent."
+    assert system =~ "You are a helpful assistant."
     assert system =~ "proj rules"
     assert count(system, "## #{dir}") == 1
   end
@@ -226,6 +214,8 @@ defmodule Helyx.ModelContext.DefaultTest do
     # The bound of one value line, in bytes.
     @max_value_bytes 4_096
 
+    @topics [{"setup", ["README.md", "docs/setup.md"]}]
+
     defp docs_root!(dir) do
       root = Path.join(dir, "helyx")
       write!(Path.join(root, "README.md"), "readme")
@@ -238,7 +228,10 @@ defmodule Helyx.ModelContext.DefaultTest do
 
       system =
         system(Path.join(dir, "home"), dir,
+          base_prompt: "Custom prompt",
           docs_root: root,
+          docs_map: @topics,
+          docs_rule: "Read on request.",
           session_dir: Path.join(dir, "sessions/proj")
         )
 
@@ -247,7 +240,7 @@ defmodule Helyx.ModelContext.DefaultTest do
       assert system =~ "Decisions: #{root}/docs/adr/\n"
 
       assert system =~
-               ~r/You are a coding agent.*## Helyx docs.*## This session.*## #{dir}.*proj rules/s
+               ~r/\ACustom prompt\n\n## Docs\n\nRead on request\..*## This session.*## #{dir}.*proj rules/s
 
       # Exactly the four values, and nothing else.
       [_, section] = Regex.run(~r/\n\n(## This session\n.*?)\n\n## \//s, system)
@@ -261,25 +254,46 @@ defmodule Helyx.ModelContext.DefaultTest do
       assert system(Path.join(dir, "home"), dir) =~ "Session directory: not saved\n"
     end
 
+    test "the largest neutral default prompt stays under the cap of the store entry",
+         %{tmp_dir: dir} do
+      fixed = byte_size(system(Path.join(dir, "home"), dir))
+
+      largest =
+        fixed + 4 * @max_value_bytes + Helyx.Skills.max_catalog_bytes() + @max_total_bytes + 64
+
+      assert largest < Helyx.Store.max_system_bytes()
+    end
+
     test "without a README at the root, only the docs section is left out", %{tmp_dir: dir} do
       File.mkdir_p!(Path.join(dir, "helyx/README.md"))
 
-      system = system(Path.join(dir, "home"), dir, docs_root: Path.join(dir, "helyx"))
+      system =
+        system(Path.join(dir, "home"), dir, docs_root: Path.join(dir, "helyx"), docs_map: @topics)
 
-      refute system =~ "## Helyx docs"
+      refute system =~ "## Docs"
       assert system =~ "## This session"
       assert system =~ "Working directory: #{dir}\n"
     end
 
-    test "every file of the docs map exists at the default root", %{tmp_dir: dir} do
-      system = system(Path.join(dir, "home"), dir)
-      [_, section] = Regex.run(~r/## Helyx docs\n(.*)\n\n## This session/s, system)
-      [_, root] = Regex.run(~r/Helyx root: (.+)\n/, section)
-      paths = Regex.scan(~r/(?:README|docs\/[\w\/.-]+)\.md/, section) |> List.flatten()
+    test "docs require both a root and a map", %{tmp_dir: dir} do
+      root = docs_root!(dir)
+      home = Path.join(dir, "home")
+      prompt = system(home, dir)
 
-      assert paths != []
-      assert "docs/adr/0016-simplification-reset.md" in paths
-      for path <- paths, do: assert(File.regular?(Path.join(root, path)), path)
+      assert String.starts_with?(
+               prompt,
+               "You are a helpful assistant. Work with the tools provided.\n\n## This session"
+             )
+
+      assert system(home, dir, docs_root: root) == prompt
+      assert system(home, dir, docs_map: @topics) == prompt
+    end
+
+    test "the rule is optional", %{tmp_dir: dir} do
+      root = docs_root!(dir)
+      prompt = system(dir, dir, docs_root: root, docs_map: @topics)
+      assert prompt =~ "## Docs\n\nDocs root: #{root}\n"
+      assert prompt =~ "- setup: README.md, docs/setup.md\n\n## This session"
     end
 
     # The value of the line with `label`, which must be the only one.

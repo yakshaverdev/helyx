@@ -10,14 +10,17 @@ User story: in a Helyx session I ask "which model are you, and where is this ses
 
 ## Interface changes
 
-`Helyx.ModelContext.Default.build/2` builds the system prompt in this order:
+`CodingAgent.ModelContext` supplies the coding prompt and the Helyx docs, and `Helyx.ModelContext.ProductAgent` supplies the product instructions and the Helyx docs (both via the internal bundled helper `Helyx.ModelContext.HelyxDocs`), to `Helyx.ModelContext.Default.build/2`. The bundled default uses a neutral assistant prompt and includes docs only when the caller supplies both `:docs_root` and a nonempty `:docs_map`.
+
+The coding agent builds the system prompt in this order.
 
 1. the base prompt;
 2. the docs section, if the docs are present;
 3. the session section;
-4. the context files (`docs/features/context-files.md`).
+4. the skills section when available (see `docs/features/skills.md`);
+5. the context files (`docs/features/context-files.md`).
 
-**Docs section.** A fixed text (`@docs_rule`): read these files only when the user asks about Helyx itself; the Helyx root and the absolute paths of `README.md`, `docs/features/`, and `docs/adr/`; and a map from topic to file, relative to the root (`@docs_map`): plugins, providers, tools, the TUI, sessions, compaction, and context files. The root is the Helyx source root, resolved at compile time from the plugin source path (`__DIR__`): the docs then belong to the source that the node was built from, and no environment variable or config can point at other docs. The option `:docs_root` overrides it, for tests.
+**Docs section.** A fixed text (`@docs_rule`): read these files only when the user asks about Helyx itself; the Helyx root and the absolute paths of `README.md`, `docs/features/`, and `docs/adr/`; and a map from topic to file, relative to the root (`@docs_map`): plugins, providers, tools, the TUI, sessions, compaction, and context files. The root is the Helyx source root, resolved at compile time from `Helyx.ModelContext.HelyxDocs` (`__DIR__`): the docs then belong to the source that the node was built from, and no environment variable or config can point at other docs. The option `:docs_root` overrides it, for tests.
 
 **Docs missing.** Each build checks that `README.md` at the root is a regular file. If it is not (a release build, a moved checkout), the docs section is left out, and the session section stays.
 

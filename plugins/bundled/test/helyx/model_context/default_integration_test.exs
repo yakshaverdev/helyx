@@ -20,7 +20,8 @@ defmodule Helyx.ModelContext.DefaultIntegrationTest do
     :ok = Session.prompt(session, "hello")
 
     text = Helyx.Message.text(List.last(messages(collect_until(:turn_end))))
-    assert text =~ "You are a coding agent."
+    assert text =~ "You are a helpful assistant. Work with the tools provided.\n\n## This session"
+    refute text =~ "## Helyx docs"
     assert text =~ "## #{Path.join(Path.expand(dir), "AGENTS.md")}\n\nrules for #{dir}"
   end
 

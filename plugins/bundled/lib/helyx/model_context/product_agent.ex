@@ -1,8 +1,8 @@
 defmodule Helyx.ModelContext.ProductAgent do
   @moduledoc """
   The model context of the default product agent (ADR 0015, §1, §7, §8): a
-  product section, then the whole context of `Helyx.ModelContext.Default`
-  (its base prompt, docs, session, skills, and context files).
+  product section, then the Helyx docs, session, skills, and context files
+  assembled by `Helyx.ModelContext.Default`.
 
   The product section names the product, its root, its platforms, and its
   picked plugins, from the manifest `.helyx/product.json`
@@ -80,12 +80,16 @@ defmodule Helyx.ModelContext.ProductAgent do
   def build(context, opts) do
     cwd = Path.expand(Keyword.fetch!(opts, :cwd))
     root = opts[:product_root] || Helyx.ProductAgent.find_root(cwd) || cwd
-    base = Helyx.ModelContext.Default.build(context, opts)
 
     product =
       Enum.join([@intro, product_section(root), @layers, @changes, @guide], "\n\n")
 
-    %{base | system: product <> "\n\n" <> base.system}
+    default_opts =
+      opts
+      |> Keyword.merge(Helyx.ModelContext.HelyxDocs.opts(opts))
+      |> Keyword.put(:base_prompt, product)
+
+    Helyx.ModelContext.Default.build(context, default_opts)
   end
 
   @impl true
