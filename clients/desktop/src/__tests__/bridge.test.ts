@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
 import { createClientMemory, createTauriBridge, mapMenuId, mapSnapshot, observeTurn, type RawAppSnapshot } from "../lib/bridge";
 import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
@@ -418,6 +419,109 @@ describe("the Tauri bridge", () => {
     const bridge = createTauriBridge();
     await bridge.getSnapshot();
     await expect(bridge.startSession({ prompt: "Go", model: "kestrel/large-4", effort: null })).rejects.toThrow("Choose a project on the remote server first.");
+  });
+
+  it("deduplicates helyx:state listeners between onState and active waiters", async () => {
+    eventListeners.clear();
+    const invokeMock = vi.mocked(invoke);
+    const bridge = createTauriBridge();
+    const seen: number[] = [];
+    const off = await bridge.onState(() => seen.push(1));
+    await bridge.getSnapshot();
+    const pending = bridge.invoke<{ ok: boolean }>("todo.slow");
+    await vi.waitFor(() => expect(calls.some((c) => c.command === "invoke_op")).toBe(true));
+    // Only one Tauri event listener should be registered even with both onState and a waiter active.
+    expect(eventListeners.get("helyx:state")?.size).toBe(1);
+
+    const beforeSnapshots = invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length;
+    raw = { ...raw, revision: 2, replies: [{ send: 1, seq: 1, kind: "custom", op: "todo.slow", result: { ok: true } }] };
+    emitEvent("helyx:state", 2);
+    await expect(pending).resolves.toEqual({ ok: true });
+    const afterSnapshots = invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length;
+    expect(afterSnapshots - beforeSnapshots).toBe(1);
+    expect(seen).toHaveLength(1);
+    off();
+    expect(eventListeners.get("helyx:state")?.size ?? 0).toBe(0);
+  });
+
+  it("skips stale helyx:state revisions and coalesces in-flight get_snapshot calls", async () => {
+    eventListeners.clear();
+    const invokeMock = vi.mocked(invoke);
+    const bridge = createTauriBridge();
+    const states: string[] = [];
+    const off = await bridge.onState((s) => states.push(s.followed?.turn?.partial?.content[0]?.type === "text" ? s.followed.turn.partial.content[0].text : ""));
+    raw = snapshot({ revision: 5, followed: "s1", session: session(true) });
+    await bridge.getSnapshot();
+
+    // Stale/equal revision events must not invoke get_snapshot at all.
+    const countBefore = invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length;
+    emitEvent("helyx:state", 4);
+    emitEvent("helyx:state", 5);
+    await Promise.resolve();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_snapshot").length).toBe(countBefore);
+
+    // Hold the first in-flight get_snapshot while revisions 7, 8, 9 arrive.
+    let resolveFirst!: (snap: RawAppSnapshot) => void;
+    let resolveSecond!: (snap: RawAppSnapshot) => void;
+    const origImpl = invokeMock.getMockImplementation()!;
+    let snapCalls = 0;
+    invokeMock.mockImplementation((cmd, args, options) => {
+      if (cmd !== "get_snapshot") return origImpl(cmd, args, options);
+      snapCalls++;
+      if (snapCalls === 1) return new Promise<RawAppSnapshot>((r) => { resolveFirst = r; });
+      if (snapCalls === 2) return new Promise<RawAppSnapshot>((r) => { resolveSecond = r; });
+      return Promise.resolve(raw);
+    });
+    try {
+      emitEvent("helyx:state", 6);
+      emitEvent("helyx:state", 7);
+      emitEvent("helyx:state", 8);
+      emitEvent("helyx:state", 9);
+      expect(snapCalls).toBe(1);
+
+      resolveFirst({
+        ...snapshot({ revision: 6, followed: "s1", session: { ...session(true), partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "v6" }] } } }),
+      });
+      await vi.waitFor(() => expect(snapCalls).toBe(2));
+
+      // Even if an older revision somehow resolves late, it is ignored; a newer one applies.
+      resolveSecond({
+        ...snapshot({ revision: 9, followed: "s1", session: { ...session(true), partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "v9" }] } } }),
+      });
+      await vi.waitFor(() => expect(states).toEqual(["v6", "v9"]));
+      expect(snapCalls).toBe(2);
+    } finally {
+      invokeMock.mockImplementation(origImpl);
+      off();
+    }
+  });
+
+  it("preserves completed message object identity across streaming snapshots", () => {
+    const memory = createClientMemory();
+    const s1 = mapSnapshot(
+      snapshot({
+        revision: 1,
+        followed: "s1",
+        session: {
+          ...session(true),
+          partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "hel" }] },
+        },
+      }),
+      memory,
+    );
+    const s2 = mapSnapshot(
+      snapshot({
+        revision: 2,
+        followed: "s1",
+        session: {
+          ...session(true),
+          partial: { id: "a1", role: "assistant", content: [{ type: "text", text: "hello" }] },
+        },
+      }),
+      memory,
+    );
+    expect(s2.followed!.messages).toBe(s1.followed!.messages);
+    expect(s2.followed!.messages[0]).toBe(s1.followed!.messages[0]);
   });
 });
 

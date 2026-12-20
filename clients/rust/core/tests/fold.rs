@@ -2,7 +2,7 @@
 
 use helyx_client_core::Broken;
 use helyx_client_core::event::{Event, parse_event};
-use helyx_client_core::fold::{ACK_EVERY, State, ack};
+use helyx_client_core::fold::{ACK_EVERY, MAX_MESSAGES, MAX_NOTICES, State, ack};
 use helyx_client_core::frame::Subscribed;
 use helyx_client_core::message::{Block, Snapshot};
 use serde_json::{Value, json};
@@ -280,4 +280,81 @@ fn a_replay_after_a_reconnect_keeps_the_totals() {
     assert_eq!(state.usage.input, 22);
     // The reconnect sends the seq of the last event that it applied.
     assert!(state.subscribe_params("s1").encode().contains(r#""seq":6"#));
+}
+
+#[test]
+fn notices_are_capped_dropping_oldest() {
+    let mut state = subscribed("i1", Value::Null);
+    let total = MAX_NOTICES + 10;
+    for i in 0..total {
+        let seq = 5 + i as u64;
+        if i % 2 == 0 {
+            state
+                .apply(event("i1", seq, "notice", json!({"text": format!("n{i}")})))
+                .unwrap();
+        } else {
+            state
+                .apply(event(
+                    "i1",
+                    seq,
+                    "turn_end",
+                    json!({"outcome": "error", "error": format!("n{i}")}),
+                ))
+                .unwrap();
+        }
+    }
+    assert_eq!(state.notices.len(), MAX_NOTICES);
+    assert_eq!(state.notices.first().map(String::as_str), Some("n10"));
+    assert_eq!(
+        state.notices.last().map(String::as_str),
+        Some(format!("n{}", total - 1).as_str())
+    );
+}
+
+#[test]
+fn messages_are_capped_and_mark_more_true_when_trimmed() {
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    let mut state = State::default();
+    state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&value)).unwrap(),
+        )))
+        .unwrap();
+    assert!(!state.more);
+
+    let total = MAX_MESSAGES + 15;
+    for i in 0..total {
+        let seq = 5 + i as u64;
+        let msg = json!({"message": {"id": format!("m{i}"), "role": "user", "content": []}});
+        state.apply(event("i1", seq, "message_end", msg)).unwrap();
+    }
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert!(state.more);
+    assert_eq!(state.messages.first().unwrap().id, "m15");
+    assert_eq!(state.messages.last().unwrap().id, format!("m{}", total - 1));
+}
+
+#[test]
+fn a_snapshot_with_more_than_max_messages_is_trimmed_and_marks_more() {
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    value["messages"] = json!(
+        (0..(MAX_MESSAGES + 5))
+            .map(|i| json!({"id": format!("s{i}"), "role": "user", "content": []}))
+            .collect::<Vec<_>>()
+    );
+    let mut state = State::default();
+    state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&value)).unwrap(),
+        )))
+        .unwrap();
+    assert_eq!(state.messages.len(), MAX_MESSAGES);
+    assert!(state.more);
+    assert_eq!(state.messages.first().unwrap().id, "s5");
+    assert_eq!(
+        state.messages.last().unwrap().id,
+        format!("s{}", MAX_MESSAGES + 4)
+    );
 }

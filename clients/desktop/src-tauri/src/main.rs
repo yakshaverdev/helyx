@@ -25,13 +25,15 @@ use state::{
     StartFollowUp,
 };
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// The event of a change of the network state, with the revision as payload.
 const STATE_EVENT: &str = "helyx:state";
+/// Minimum interval between consecutive `helyx:state` events while streaming (~30 Hz).
+const STATE_COALESCE: Duration = Duration::from_millis(32);
 
 /// The state that the commands share. Lock `switching` before `bridge`, and
 /// `bridge` before the shared state of `network`.
@@ -405,14 +407,70 @@ fn unix_millis() -> u64 {
 }
 
 /// Drains each change of the network state into the bridge and tells the
-/// webview, until the network thread ends.
+/// webview, coalescing rapid streaming updates to at most ~30 Hz while
+/// always flushing the latest revision promptly when idle, on turn end,
+/// on ask changes, or on connection changes.
 fn run_pump(app: AppHandle, changes: Receiver<()>) {
     std::thread::spawn(move || {
-        while changes.recv().is_ok() {
+        let mut last_emit: Option<Instant> = None;
+        let mut last_line = String::new();
+        let mut last_asks: usize = 0;
+        let mut pending: Option<u64> = None;
+
+        loop {
+            let signal = match (pending, last_emit) {
+                (Some(rev), Some(at)) => {
+                    let wait = STATE_COALESCE.saturating_sub(at.elapsed());
+                    match changes.recv_timeout(wait) {
+                        Ok(()) => Some(()),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, rev);
+                            break;
+                        }
+                    }
+                }
+                _ => match changes.recv() {
+                    Ok(()) => Some(()),
+                    Err(_) => break,
+                },
+            };
+
+            if signal.is_none() {
+                if let Some(revision) = pending.take() {
+                    last_emit = Some(Instant::now());
+                    // The webview may not be loaded yet; it reads the snapshot first.
+                    let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, revision);
+                }
+                continue;
+            }
+
             let desktop = app.state::<Desktop>();
-            let revision = desktop.read(|bridge, _| bridge.changed());
-            // The webview may not be loaded yet; it reads the snapshot first.
-            let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, revision);
+            let (revision, immediate) = desktop.read(|bridge, shared| {
+                let revision = bridge.changed();
+                let (running, asks_len) = shared
+                    .followed
+                    .as_deref()
+                    .and_then(|id| shared.client.state(id))
+                    .map_or((false, 0), |state| (state.running, state.asks.len()));
+                let line_changed = shared.line != last_line;
+                let asks_changed = asks_len != last_asks;
+                if line_changed {
+                    last_line.clone_from(&shared.line);
+                }
+                last_asks = asks_len;
+                (revision, !running || line_changed || asks_changed)
+            });
+
+            let due = last_emit.is_none_or(|at| at.elapsed() >= STATE_COALESCE);
+            if immediate || due {
+                pending = None;
+                last_emit = Some(Instant::now());
+                // The webview may not be loaded yet; it reads the snapshot first.
+                let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, revision);
+            } else {
+                pending = Some(revision);
+            }
         }
     });
 }

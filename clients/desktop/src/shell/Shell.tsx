@@ -4,7 +4,7 @@
 // product it is the bare shell. The frame puts the parts together; each part
 // that owns state is a hook in `src/shell/`.
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { version } from "../../package.json";
 import type { Bridge } from "../lib/bridge";
 import { attentionOf, formatDuration, sidebarSections } from "../lib/attention";
@@ -347,6 +347,11 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
     />
   );
 
+  const footOf = useCallback(
+    (turn: TurnView) => inspector.feet.map(({ id, foot }) => <Guard key={id}><TurnFootPart foot={foot} turn={turn} /></Guard>),
+    [inspector.feet],
+  );
+
   const threadStage = view ? (
     <>
       <Transcript
@@ -356,7 +361,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
         durations={view.durations}
         factsOf={(turn) => turnFacts(registry, turn, api)}
         onFact={openInspector}
-        footOf={(turn) => inspector.feet.map(({ id, foot }) => <Guard key={id}><TurnFootPart foot={foot} turn={turn} /></Guard>)}
+        footOf={footOf}
         onCite={addCiteNow}
         cited={cited}
         onPath={opener ? (path) => openInspector(opener.id, path) : null}

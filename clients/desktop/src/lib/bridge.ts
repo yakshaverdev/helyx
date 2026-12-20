@@ -321,6 +321,31 @@ function mapProvider(p: RawProvider): Provider {
   };
 }
 
+function sameRawMessage(a: RawMessage, b: RawMessage): boolean {
+  if (
+    a.id !== b.id ||
+    a.role !== b.role ||
+    a.toolCallId !== b.toolCallId ||
+    a.toolName !== b.toolName ||
+    a.isError !== b.isError ||
+    a.content.length !== b.content.length ||
+    (a.uiBlocks?.length ?? 0) !== (b.uiBlocks?.length ?? 0)
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.content.length; i++) {
+    const x = a.content[i];
+    const y = b.content[i];
+    if (x.type !== y.type) return false;
+    if (x.type === "tool_call" && y.type === "tool_call") {
+      if (x.id !== y.id || x.name !== y.name) return false;
+    } else if (x.type !== "tool_call" && y.type !== "tool_call") {
+      if (x.text !== y.text) return false;
+    }
+  }
+  return true;
+}
+
 /** What the client keeps of its own, because the snapshot does not hold it. */
 export interface ClientMemory {
   modes: Map<string, Record<string, string>>;
@@ -330,6 +355,8 @@ export interface ClientMemory {
   /** The open turn of a session: the id of its first message, and when the client saw it start. */
   turns: Map<string, { key: string; started: number }>;
   durations: Map<string, Record<string, number>>;
+  /** Cached mapped completed messages for the followed session to preserve object identity. */
+  messages?: { session: string; instance: string | null; raw: RawMessage[]; mapped: Message[] };
 }
 
 export function createClientMemory(folders: string[] = []): ClientMemory {
@@ -468,9 +495,28 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
           }
         : null;
     const open = memory.turns.get(id);
+    const instance = raw.session.instanceId ?? null;
+    const prevCache =
+      memory.messages && memory.messages.session === id && memory.messages.instance === instance
+        ? memory.messages
+        : null;
+    const prevById = prevCache ? new Map(prevCache.raw.map((m, i) => [m.id, i])) : null;
+    let reusedAll = prevCache !== null && prevCache.raw.length === raw.session.messages.length;
+    const mappedMessages = raw.session.messages.map((m, i) => {
+      const prevIdx =
+        prevCache && prevCache.raw[i]?.id === m.id ? i : (prevById?.get(m.id) ?? -1);
+      if (prevIdx !== -1 && prevCache && sameRawMessage(prevCache.raw[prevIdx], m)) {
+        if (prevIdx !== i) reusedAll = false;
+        return prevCache.mapped[prevIdx];
+      }
+      reusedAll = false;
+      return mapMessage(m);
+    });
+    const messages = reusedAll && prevCache ? prevCache.mapped : mappedMessages;
+    memory.messages = { session: id, instance, raw: raw.session.messages, mapped: messages };
     followed = {
       session: id,
-      messages: raw.session.messages.map(mapMessage),
+      messages,
       turn: raw.session.running
         ? {
             id: "active",
@@ -526,58 +572,86 @@ export function isTauri(): boolean {
 export function createTauriBridge(): Bridge {
   const memory = createClientMemory(loadFolders());
   let latestRaw: RawAppSnapshot | null = null;
+  let lastEmittedRaw: RawAppSnapshot | null = null;
   const replies = new Map<number, RawReplyEntry>();
   const waiters: Array<(raw: RawAppSnapshot) => void> = [];
   const handlers = new Set<(state: DesktopState) => void>();
-  let waitListenerCount = 0;
-  let waitUnlisten: (() => void) | null = null;
-  let waitListenPromise: Promise<void> | null = null;
 
-  function acquireWaitListener(): () => void {
-    waitListenerCount++;
-    if (waitListenerCount === 1 && !waitListenPromise && !waitUnlisten) {
-      waitListenPromise = listen<number>("helyx:state", async () => {
-        if (waiters.length === 0) return;
-        try {
-          await refresh();
-        } catch {
+  // Single shared `helyx:state` listener for both `onState` handlers and `waitFor`
+  // waiters, so a state event never triggers duplicate `get_snapshot` IPCs.
+  let listenerUsers = 0;
+  let stateUnlisten: (() => void) | null = null;
+  let stateListenPromise: Promise<void> | null = null;
+
+  // Coalesce in-flight `get_snapshot` IPC calls: at most one in flight, and at
+  // most one follow-up fetch if a newer revision arrives while in flight.
+  let inFlight: Promise<RawAppSnapshot> | null = null;
+  let notifyHandlers = false;
+  let followUp = false;
+  let followUpForced = false;
+  let followUpRevision = -1;
+  let followUpNotify = false;
+
+  function acquireStateListener(): { release: () => void; ready: Promise<void> } {
+    listenerUsers++;
+    let ready: Promise<void>;
+    if (stateUnlisten) {
+      ready = Promise.resolve();
+    } else if (stateListenPromise) {
+      ready = stateListenPromise;
+    } else {
+      stateListenPromise = listen<number>("helyx:state", (event) => {
+        if (handlers.size === 0 && waiters.length === 0) return;
+        const rev = typeof event.payload === "number" ? event.payload : null;
+        if (rev !== null && latestRaw !== null && rev <= latestRaw.revision) return;
+        void refresh({ revision: rev, notify: handlers.size > 0 }).catch(() => {
           // ignore transient snapshot read errors
-        }
+        });
       })
         .then((off) => {
-          waitListenPromise = null;
-          if (waitListenerCount === 0) {
+          stateListenPromise = null;
+          if (listenerUsers === 0) {
             off();
           } else {
-            waitUnlisten = off;
+            stateUnlisten = off;
           }
         })
         .catch(() => {
-          waitListenPromise = null;
+          stateListenPromise = null;
         });
+      ready = stateListenPromise;
     }
     let released = false;
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
-      waitListenerCount = Math.max(0, waitListenerCount - 1);
-      if (waitListenerCount === 0 && waitUnlisten) {
-        const off = waitUnlisten;
-        waitUnlisten = null;
+      listenerUsers = Math.max(0, listenerUsers - 1);
+      if (listenerUsers === 0 && stateUnlisten) {
+        const off = stateUnlisten;
+        stateUnlisten = null;
         off();
       }
     };
+    return { release, ready };
+  }
+
+  function emitHandlers(raw: RawAppSnapshot): void {
+    lastEmittedRaw = raw;
+    if (handlers.size === 0) return;
+    const state = mapSnapshot(raw, memory);
+    handlers.forEach((h) => h(state));
   }
 
   /** Sends the last snapshot again, after a change of the client memory. */
   function emitLocal(): void {
     if (!latestRaw) return;
-    const state = mapSnapshot(latestRaw, memory);
-    handlers.forEach((h) => h(state));
+    emitHandlers(latestRaw);
   }
 
-  async function refresh(): Promise<RawAppSnapshot> {
-    const raw = await invoke<RawAppSnapshot>("get_snapshot");
+  function applyRaw(raw: RawAppSnapshot): RawAppSnapshot {
+    if (latestRaw !== null && raw.revision < latestRaw.revision) {
+      return latestRaw;
+    }
     const switched = latestRaw && JSON.stringify(latestRaw.activeServer) !== JSON.stringify(raw.activeServer);
     if (switched) replies.clear();
     // A confirmed set_mode is local to the current subscription. Never
@@ -601,6 +675,73 @@ export function createTauriBridge(): Bridge {
     return raw;
   }
 
+  function runRefresh(): Promise<RawAppSnapshot> {
+    let settled = false;
+    let p: Promise<RawAppSnapshot> | null = null;
+    p = (async () => {
+      try {
+        let raw = applyRaw(await invoke<RawAppSnapshot>("get_snapshot"));
+        if (notifyHandlers) {
+          notifyHandlers = false;
+          emitHandlers(raw);
+        }
+        while (followUp) {
+          const forced = followUpForced;
+          const targetRev = followUpRevision;
+          const shouldNotify = followUpNotify;
+          followUp = false;
+          followUpForced = false;
+          followUpRevision = -1;
+          followUpNotify = false;
+          if (!forced && targetRev <= raw.revision) {
+            if (shouldNotify && lastEmittedRaw !== raw) {
+              emitHandlers(raw);
+            }
+            continue;
+          }
+          raw = applyRaw(await invoke<RawAppSnapshot>("get_snapshot"));
+          if (shouldNotify || notifyHandlers) {
+            notifyHandlers = false;
+            emitHandlers(raw);
+          }
+        }
+        return raw;
+      } catch (err) {
+        followUp = false;
+        followUpForced = false;
+        followUpRevision = -1;
+        followUpNotify = false;
+        notifyHandlers = false;
+        throw err;
+      } finally {
+        settled = true;
+        if (inFlight === p) inFlight = null;
+      }
+    })();
+    if (!settled) inFlight = p;
+    return p;
+  }
+
+  function refresh(opts?: { revision?: number | null; notify?: boolean }): Promise<RawAppSnapshot> {
+    const rev = opts?.revision ?? null;
+    const notify = opts?.notify ?? false;
+    if (rev !== null && latestRaw !== null && rev <= latestRaw.revision) {
+      return Promise.resolve(latestRaw);
+    }
+    if (inFlight) {
+      followUp = true;
+      if (notify) followUpNotify = true;
+      if (rev === null) {
+        followUpForced = true;
+      } else if (rev > followUpRevision) {
+        followUpRevision = rev;
+      }
+      return inFlight;
+    }
+    if (notify) notifyHandlers = true;
+    return runRefresh();
+  }
+
   function waitFor<T>(
     check: (raw: RawAppSnapshot) => T | undefined,
     timeoutMs = 30_000,
@@ -610,7 +751,7 @@ export function createTauriBridge(): Bridge {
       if (immediate !== undefined) return Promise.resolve(immediate);
     }
     return new Promise<T>((resolve, reject) => {
-      const release = acquireWaitListener();
+      const { release } = acquireStateListener();
       const timer = setTimeout(() => {
         const index = waiters.indexOf(onSnap);
         if (index !== -1) waiters.splice(index, 1);
@@ -667,16 +808,11 @@ export function createTauriBridge(): Bridge {
     getSnapshot: async () => mapSnapshot(await refresh(), memory),
     onState: async (handler) => {
       handlers.add(handler);
-      const off = await listen<number>("helyx:state", async () => {
-        try {
-          handler(mapSnapshot(await refresh(), memory));
-        } catch {
-          // ignore transient snapshot read errors
-        }
-      });
+      const { release, ready } = acquireStateListener();
+      await ready;
       return () => {
         handlers.delete(handler);
-        off();
+        release();
       };
     },
     onMenu: (handler) =>
