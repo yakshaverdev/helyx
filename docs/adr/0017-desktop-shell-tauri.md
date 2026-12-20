@@ -23,3 +23,7 @@ Building a daily-driver coding control plane (**Helyx Code**, `docs/features/hel
 
 - `clients/desktop/` owns its own `package.json` (Vite + React + TypeScript) and `src-tauri/Cargo.toml` (path deps on `../../rust/core` and `../../rust/net`), keeping `clients/rust/` free of GTK/WebKit system dependencies on headless Linux CI.
 - `apps/coding_agent/lib/coding_agent/app_launcher.ex` (`helyx --app code` / `helyx code`) looks for the Tauri desktop app binary (`Helyx Code.app` / `helyx-code`) first, falling back to `helyx-desktop`.
+
+## Retirement update (2026-12-20)
+
+`clients/rust/app` (crate `helyx-desktop`), its `clients/rust/macos-only` precommit exception, and the `helyx-desktop` fallback discovery in `apps/coding_agent/lib/coding_agent/app_launcher.ex` have been removed. `clients/rust` now contains only `core`, `net`, and `ffi`, and `CodingAgent.AppLauncher` resolves `helyx-code` / `Helyx Code.app` exclusively.

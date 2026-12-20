@@ -1,6 +1,6 @@
 # Helyx Code — Desktop UX & Design System Specification
 
-Product name: **Helyx Code** (`clients/rust/app`, launched via `helyx --app code` and future macOS `.app` / `.dmg`).
+Product name: **Helyx Code** (`clients/desktop`, launched via `helyx --app code` / `helyx code` and macOS `Helyx Code.app` / `.dmg`; the earlier GPUI shell in `clients/rust/app` was retired per ADR 0017).
 Surface mode: **Operate** — earned familiarity, precision, and restraint. Native macOS craft: crisp layered surfaces, zero debug noise, keyboard-first flow, and clear visual hierarchy.
 
 > **Desktop v2.** The Tauri desktop app in `clients/desktop/` follows the approved v2 rules in section 6. Where section 6 and an earlier section disagree, section 6 is correct for `clients/desktop/`.
@@ -146,7 +146,7 @@ Supports **System** (follows macOS appearance), **Dark**, and **Light** themes.
 
 - Add `--app code` (and `helyx code` alias) to `apps/coding_agent/lib/coding_agent/cli.ex`:
   1. Ensures `helyx serve` is running for `~/.helyx/sessions` (starting it in the background if needed, reusing the existing `CodingAgent.Attach` / `server.json` mechanism).
-  2. Locates and spawns the `helyx-desktop` binary (checking installed `~/.helyx/bin/helyx-desktop`, adjacent `clients/rust/target/release/helyx-desktop`, or `clients/rust/target/debug/helyx-desktop`, printing a clear build hint if missing).
+  2. Locates and spawns the `helyx-code` binary (checking `$HELYX_DESKTOP_BIN`, `/Applications/Helyx Code.app/Contents/MacOS/helyx-code`, `~/.helyx/bin/helyx-code`, `clients/desktop/src-tauri/target/release/helyx-code`, `clients/desktop/src-tauri/target/debug/helyx-code`, and `PATH`, printing a clear build hint if missing).
 - Prepares cleanly for a future signed `Helyx Code.app` + `.dmg` bundle that embeds both the server release and the desktop binary.
 
 ---
