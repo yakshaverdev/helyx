@@ -424,5 +424,235 @@ defmodule Helyx.StoreTest do
       {:ok, entries} = Store.list_entries(store, session_id: id)
       assert length(entries) == 21
     end
+
+    test "list_saved, load_session, and search do not block behind a busy Store writer", %{
+      store: store
+    } do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+      SessionFile.append_message(handle, Message.user("nonblocking wal query"))
+
+      :ok = :sys.suspend(store)
+
+      try do
+        assert {:ok, [%SessionSummary{id: ^id}], nil} = Store.list_saved(store, :all, 10)
+        assert {:ok, %{id: ^id, messages: [_]}} = Store.load_session(store, id, "/repo")
+        assert {:ok, [%{session_id: ^id}]} = Store.search(store, "nonblocking")
+      after
+        :ok = :sys.resume(store)
+      end
+
+      assert {:ok, %{id: ^id, cwd: "/repo"}} = Store.find(store, id)
+    end
+
+    test "load_session reads metadata and entries in a single snapshot under concurrent delete",
+         %{
+           store: store
+         } do
+      ids =
+        for i <- 1..15 do
+          id = Id.new()
+          {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+          handle = SessionFile.append_message(handle, Message.user("msg #{i}a"))
+          SessionFile.append_message(handle, Message.user("msg #{i}b"))
+          id
+        end
+
+      deleter =
+        Task.async(fn ->
+          Enum.each(ids, &Store.delete_session(store, &1))
+        end)
+
+      readers =
+        for _ <- 1..3 do
+          Task.async(fn ->
+            for _ <- 1..5, id <- ids do
+              case Store.load_session(store, id, "/repo") do
+                {:ok, %{messages: [_, _]}} -> :ok
+                {:error, :not_found} -> :ok
+                other -> flunk("inconsistent load_session result: #{inspect(other)}")
+              end
+            end
+          end)
+        end
+
+      Task.await_many([deleter | readers], 10_000)
+    end
+
+    test "in-memory stores fall back to the GenServer for reads" do
+      mem = start_supervised!({Store, path: ":memory:"}, id: :memory_store)
+      id = Id.new()
+      {:ok, handle} = Store.create_session(mem, id, "/repo", "test/ok")
+      SessionFile.append_message(handle, Message.user("memory fallback query"))
+
+      assert {:ok, %{id: ^id}} = Store.find(mem, id)
+      assert {:ok, [%SessionSummary{id: ^id}], nil} = Store.list_saved(mem, :all, 10)
+      assert {:ok, %{id: ^id, messages: [_]}} = Store.load_session(mem, id, "/repo")
+      assert {:ok, [%{session_id: ^id}]} = Store.search(mem, "fallback")
+    end
+  end
+
+  describe "resilience and retention" do
+    test "unencodable payload fails in the caller without crashing the Store process", %{
+      store: store
+    } do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+
+      assert_raise Protocol.UndefinedError, fn ->
+        Store.append_entry(store, id, "hook", %{"bad" => self()})
+      end
+
+      assert Process.alive?(store)
+      SessionFile.append_message(handle, Message.user("still writable"))
+      assert {:ok, %{messages: [_]}} = Store.load_session(store, id)
+    end
+
+    test "load_session seeds system_hash so resuming writes no duplicate system_prompt", %{
+      store: store
+    } do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+      {:ok, _} = Store.append_system_prompt(handle, "same prompt")
+
+      {:ok, resumed} = Store.load_session(store, id, "/repo")
+      {:ok, resumed_handle} = Store.append_system_prompt(resumed.handle, "same prompt")
+
+      {:ok, entries} = Store.list_entries(store, session_id: id)
+      assert Enum.count(entries, &(&1.type == "system_prompt")) == 1
+
+      {:ok, _} = Store.append_system_prompt(resumed_handle, "updated prompt")
+      {:ok, entries2} = Store.list_entries(store, session_id: id)
+      assert Enum.count(entries2, &(&1.type == "system_prompt")) == 2
+
+      {:ok, resumed2} = Store.load_session(store, id, "/repo")
+      {:ok, resumed2_handle} = Store.append_system_prompt(resumed2.handle, "updated prompt")
+      {:ok, entries3} = Store.list_entries(store, session_id: id)
+      assert Enum.count(entries3, &(&1.type == "system_prompt")) == 2
+
+      # Nil system prompts are also deduplicated across resume.
+      {:ok, _} = Store.append_system_prompt(resumed2_handle, nil)
+      {:ok, resumed3} = Store.load_session(store, id, "/repo")
+      {:ok, _} = Store.append_system_prompt(resumed3.handle, nil)
+      {:ok, entries4} = Store.list_entries(store, session_id: id)
+      assert Enum.count(entries4, &(&1.type == "system_prompt")) == 3
+    end
+
+    test "delete_session removes the session, its entries, and its FTS rows", %{
+      store: store,
+      dir: dir
+    } do
+      s1 = Id.new()
+      {:ok, h1} = Store.create_session(store, s1, "/repo", "test/ok")
+      SessionFile.append_message(h1, Message.user("ephemeral needle"))
+
+      s2 = Id.new()
+      {:ok, h2} = Store.create_session(store, s2, "/repo", "test/ok")
+      SessionFile.append_message(h2, Message.user("keeper needle"))
+
+      assert {:ok, [%{session_id: ^s1}]} = Store.search(store, "ephemeral")
+      assert :ok = Store.delete_session(store, s1)
+
+      assert {:error, :not_found} = Store.find(store, s1)
+      assert {:ok, []} = Store.list_entries(store, session_id: s1)
+      assert {:ok, []} = Store.search(store, "ephemeral")
+
+      assert {:ok, {:ok, [[0]]}} =
+               Store.with_db(dir, fn db ->
+                 {:ok, stmt} =
+                   Sqlite3.prepare(
+                     db,
+                     "SELECT count(*) FROM session_search WHERE session_id = ?1"
+                   )
+
+                 try do
+                   :ok = Sqlite3.bind(stmt, [s1])
+                   Sqlite3.fetch_all(db, stmt)
+                 after
+                   Sqlite3.release(db, stmt)
+                 end
+               end)
+
+      # Other sessions stay intact.
+      assert {:ok, %{id: ^s2}} = Store.find(store, s2)
+      assert {:ok, [%{session_id: ^s2}]} = Store.search(store, "keeper")
+
+      # Missing and invalid ids return explicit errors.
+      assert {:error, :not_found} = Store.delete_session(store, s1)
+      assert {:error, :invalid_id} = Store.delete_session(store, "../bad")
+    end
+
+    test "delete_session cascades to child and grandchild sessions, their entries, and FTS rows",
+         %{store: store, dir: dir} do
+      parent_id = Id.new()
+      {:ok, ph} = Store.create_session(store, parent_id, "/repo", "test/ok")
+      SessionFile.append_message(ph, Message.user("parent cascade needle"))
+
+      child_parent = %{session_id: parent_id, call_id: "c1"}
+      child_id = Id.child(parent_id, "c1")
+      {:ok, ch} = Store.create_session(store, child_id, "/repo", "test/ok", child_parent)
+      SessionFile.append_message(ch, Message.user("child cascade needle"))
+
+      grandchild_parent = %{session_id: child_id, call_id: "c2"}
+      grandchild_id = Id.child(child_id, "c2")
+
+      {:ok, gch} =
+        Store.create_session(store, grandchild_id, "/repo", "test/ok", grandchild_parent)
+
+      SessionFile.append_message(gch, Message.user("grandchild cascade needle"))
+
+      assert :ok = Store.delete_session(store, parent_id)
+
+      for id <- [parent_id, child_id, grandchild_id] do
+        assert {:error, :not_found} = Store.find(store, id)
+        assert {:ok, []} = Store.list_entries(store, session_id: id)
+      end
+
+      assert {:ok, {:ok, [[0]]}} =
+               Store.with_db(dir, fn db ->
+                 {:ok, stmt} =
+                   Sqlite3.prepare(
+                     db,
+                     "SELECT count(*) FROM session_search WHERE session_id IN (?1, ?2, ?3)"
+                   )
+
+                 try do
+                   :ok = Sqlite3.bind(stmt, [parent_id, child_id, grandchild_id])
+                   Sqlite3.fetch_all(db, stmt)
+                 after
+                   Sqlite3.release(db, stmt)
+                 end
+               end)
+    end
+
+    test "delete_session returns :not_found without removing children of a missing parent",
+         %{store: store} do
+      missing_parent = Id.new()
+      parent = %{session_id: missing_parent, call_id: "call_1"}
+      child_id = Id.child(missing_parent, "call_1")
+
+      {:ok, _} = Store.create_session(store, child_id, "/repo", "test/ok", parent)
+
+      assert {:error, :not_found} = Store.delete_session(store, missing_parent)
+      assert {:ok, _} = Store.find(store, child_id)
+    end
+
+    test "existing_message_ids checks message existence in one query without decoding entries",
+         %{store: store} do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+      msg1 = %{Message.user("ping") | id: Id.new(), origin: %{kind: :user, id: nil}}
+      msg2 = %{Message.user("pong") | id: Id.new(), origin: %{kind: :user, id: nil}}
+      missing = Id.new()
+
+      assert {:ok, seen} = Store.existing_message_ids(store, id, [msg1.id, msg2.id, missing])
+      assert MapSet.size(seen) == 0
+
+      {:ok, _} = Store.append_message(handle, msg1)
+      {:ok, _} = Store.append_message(handle, msg2)
+
+      assert {:ok, seen} = Store.existing_message_ids(store, id, [msg1.id, missing, msg2.id])
+      assert seen == MapSet.new([msg1.id, msg2.id])
+    end
   end
 end

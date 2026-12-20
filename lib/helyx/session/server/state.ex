@@ -66,6 +66,9 @@ defmodule Helyx.Session.Server.State do
     fed: nil
   ]
 
+  @type pending_write ::
+          {(Helyx.Store.t() -> {:ok, Helyx.Store.t()} | {:error, term()}), String.t() | nil}
+
   @type t :: %__MODULE__{
           id: String.t(),
           instance_id: String.t() | nil,
@@ -79,7 +82,8 @@ defmodule Helyx.Session.Server.State do
           save:
             :never
             | {:saving, Helyx.Store.t()}
-            | {:stopped, non_neg_integer()},
+            | {:stopped, non_neg_integer()}
+            | {:stopped, non_neg_integer(), Helyx.Store.t(), [pending_write()]},
           plugins: %{
             model_context: module() | nil,
             compaction: module() | nil,
