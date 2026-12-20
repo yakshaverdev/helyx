@@ -41,7 +41,7 @@ The same listener serves the webhook of an event subscription: `POST /hooks/<id>
 | `4401` | no `hello` within 5,000 ms, or a missing or wrong proof; under a Hub also a `token` that is not an id, unknown, or revoked; on the public listener a field of the `hello` of the wrong type or size, the proof of the server token, a wrong pairing proof, a link that is expired or used, a pairing whose role or name does not match the link's kind, a wrong peer signature, and a pairing over the peer cap |
 | `4408` | a slow client: a subscription passed its credits (`:slow`), the outbound queue held more than 64 MiB when a frame was added, or no inbound frame or pong for 45,000 ms |
 | `4413` | an inbound frame joined from parts over 25 MiB |
-| `1002`, `1008` | a WebSocket frame that RFC 6455 does not allow, such as a continuation with no frame before it (`1002`) or an empty continuation that is not the last (`1008`): the WebSocket server closes |
+| `1002` | a WebSocket frame that RFC 6455 does not allow, such as a continuation with no frame before it or a new message frame before a fragmented message ends: the WebSocket server closes |
 | `1011` | a crash of the connection process from a bug: the WebSocket server closes |
 | `1009` | an inbound WebSocket frame over 1 MiB: the WebSocket server closes with the code of RFC 6455 before it reads the payload, so the frame takes no memory |
 | `4426` | a protocol number that is not the server's, after `refused` |

@@ -299,9 +299,10 @@ defmodule Helyx.Transport.WebSocketTest do
 
       capture_log(fn ->
         :ok = :gen_tcp.send(socket, [request, frame])
-        assert {:ok, "HTTP/1.1 400"} = :gen_tcp.recv(socket, 12, 5_000)
+        assert "HTTP/1.1 400" <> _ = until_closed(socket, "")
       end)
 
+      :gen_tcp.close(socket)
       {:messages, messages} = Process.info(self(), :messages)
 
       for {:log_event, event} <- messages do
