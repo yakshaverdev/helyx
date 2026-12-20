@@ -20,13 +20,14 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
 
     @impl true
     def init(model, _tools, opts) do
-      if notify = Keyword.get(opts, :notify), do: send(notify, {:provider_pid, self()})
-      {:ok, %{model: model, turn_id: nil}}
+      {:ok, %{model: model, turn_id: nil, notify: Keyword.get(opts, :notify)}}
     end
 
     @impl true
-    def request({:turn, id, _context}, from, state),
-      do: {:ok, [{:reply, from, :ok}], %{state | turn_id: id}}
+    def request({:turn, id, _context}, from, state) do
+      if state.notify, do: send(state.notify, {:provider_pid, self()})
+      {:ok, [{:reply, from, :ok}], %{state | turn_id: id}}
+    end
 
     def request(:close, from, state), do: {:ok, [{:reply, from, :ok}], state}
     def request(_request, from, state), do: {:ok, [{:reply, from, :ok}], state}
@@ -142,7 +143,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     core =
       start_core([SilentProvider],
         sessions_dir: dir,
-        turn_inactivity_ms: 300,
+        turn_inactivity_ms: 600,
         idle_stop_ms: 80
       )
 
@@ -155,7 +156,9 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     provider_ref = Process.monitor(provider_pid)
     stop_watch(watcher)
 
-    for chunk <- ["a-", "b-", "c-", "d"] do
+    chunks = ["a-", "b-", "c-", "d-", "e-", "f-", "g-", "h"]
+
+    for chunk <- chunks do
       refute_receive {:DOWN, ^provider_ref, :process, ^provider_pid, _}, 100
       send(provider_pid, {:delta, chunk})
     end
@@ -168,7 +171,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     {:ok, snapshot, _ref} = Session.subscribe(resumed)
     assert snapshot.turn == nil
     assert [_, %{role: :assistant} = answer] = snapshot.messages
-    assert Message.text(answer) == "a-b-c-d"
+    assert Message.text(answer) == Enum.join(chunks)
   end
 
   test "does not kill a turn while a live subscriber is watching, and arms once unsubscribed" do
@@ -223,7 +226,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     core =
       start_core([SilentProvider],
         sessions_dir: dir,
-        turn_inactivity_ms: 300,
+        turn_inactivity_ms: 600,
         idle_stop_ms: 80
       )
 
@@ -236,7 +239,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     provider_ref = Process.monitor(provider_pid)
     stop_watch(watcher)
 
-    for i <- 1..4 do
+    for i <- 1..8 do
       refute_receive {:DOWN, ^provider_ref, :process, ^provider_pid, _}, 100
       assert :ok = Session.steer(session, "steer #{i}")
     end
@@ -283,7 +286,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     core =
       start_core([DripSummaryProvider, SummaryPlugin],
         sessions_dir: dir,
-        turn_inactivity_ms: 300,
+        turn_inactivity_ms: 600,
         idle_stop_ms: 80
       )
 
@@ -295,7 +298,9 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     assert_receive {:summary_stream, stream_pid}, wait_ms()
     stop_watch(watcher)
 
-    for chunk <- ["one ", "two ", "three ", "four"] do
+    chunks = ["one ", "two ", "three ", "four ", "five ", "six ", "seven ", "eight"]
+
+    for chunk <- chunks do
       refute_receive {:DOWN, ^session_ref, :process, ^session_pid, _}, 100
       send(stream_pid, {:chunk, chunk})
     end
@@ -307,7 +312,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     assert {:ok, resumed, _origin} = Helyx.Sessions.resume(core, id: session.id)
     {:ok, snapshot, _ref} = Session.subscribe(resumed)
     assert [_, %{role: :assistant} = answer] = snapshot.messages
-    assert Message.text(answer) == "user:S:one two three four\nuser:summarize:drip"
+    assert Message.text(answer) == "user:S:#{Enum.join(chunks)}\nuser:summarize:drip"
   end
 
   test "validates the :turn_inactivity_ms Core option" do
