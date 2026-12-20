@@ -196,20 +196,20 @@ mod tests {
 
     #[test]
     fn a_custom_op_takes_an_object_and_checks_its_name() {
-        let params = serde_json::json!({"title": "milk", "n": 1.5});
-        let operation = custom("todo.add", &params).unwrap();
+        let params = r#"{"title":"milk","n":1.5}"#;
+        let operation = custom("todo.add", params).unwrap();
         assert_eq!(operation.name(), "todo.add");
         assert_eq!(operation.params().encode(), r#"{"n":1.5,"title":"milk"}"#);
         assert_eq!(
-            custom("todo add", &params).unwrap_err(),
+            custom("todo add", params).unwrap_err(),
             "the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'"
         );
         assert_eq!(
-            custom("todo.add", &serde_json::json!([1])).unwrap_err(),
+            custom("todo.add", "[1]").unwrap_err(),
             "the params are not a JSON object"
         );
         assert_eq!(
-            custom("subscribe", &serde_json::json!({"session": "s"})).unwrap_err(),
+            custom("subscribe", r#"{"session":"s"}"#).unwrap_err(),
             "a subscription does not go as a custom op"
         );
     }

@@ -227,12 +227,16 @@ defmodule Helyx.Transport.WebSocketTest do
       %{port: port, transport: transport} = context
 
       # Not UTF-8; a continuation with no frame before it; an unknown opcode;
-      # an empty continuation that is not the last.
+      # a second text frame after a legal empty non-final continuation.
       for {packet, code} <- [
             {&Client.text_frame(binary_part(&1, 0, byte_size(&1) - 2) <> <<0xFF, ?", ?}>>), 4400},
             {&[Client.text_frame(&1), Client.masked_frame(1, 0, "")], 1002},
             {&[Client.text_frame(&1), Client.masked_frame(1, 3, "")], 1002},
-            {&[Client.masked_frame(0, 1, &1), Client.masked_frame(0, 0, "")], 1008}
+            {&[
+               Client.masked_frame(0, 1, &1),
+               Client.masked_frame(0, 0, ""),
+               Client.text_frame("")
+             ], 1002}
           ] do
         {:ok, socket} = Client.upgrade(port)
         hello = JSON.encode!(Client.hello(Client.challenge(socket), "secret"))
@@ -287,7 +291,7 @@ defmodule Helyx.Transport.WebSocketTest do
       end)
     end
 
-    test "a handshake that raises logs its conn, with the bytes after the request", context do
+    test "a malformed extension returns 400 without logging the following frame", context do
       {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", context.port, [:binary, active: false])
       hello = Client.hello(nonce(), "x")
       request = Client.upgrade_request([{"sec-websocket-extensions", ";"}])
@@ -295,8 +299,17 @@ defmodule Helyx.Transport.WebSocketTest do
 
       capture_log(fn ->
         :ok = :gen_tcp.send(socket, [request, frame])
-        assert_logged([hello["proof"]], context.token)
+        assert "HTTP/1.1 400" <> _ = until_closed(socket, "")
       end)
+
+      :gen_tcp.close(socket)
+      {:messages, messages} = Process.info(self(), :messages)
+
+      for {:log_event, event} <- messages do
+        text = full_inspect(event)
+        refute text =~ hello["proof"]
+        refute_secret(text, context.token)
+      end
     end
 
     test "a TLS packet on the clear channel logs the plug options", context do
