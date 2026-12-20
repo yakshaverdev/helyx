@@ -78,10 +78,9 @@ defmodule Helyx.Client.Wire.Decode do
        when op not in ["subscribe", "start", "resume", "sessions.saved", "sessions.live"],
        do: :ok
 
-  defp peer(%{"kind" => kind, "name" => name, "created_at" => at, "connected" => connected})
-       when kind in ["hands", "client"] and is_binary(name) and count?(at) and
-              is_boolean(connected),
-       do: %{"kind" => kind, "name" => name, "created_at" => at, "connected" => connected}
+  defp peer(%{"kind" => "client", "name" => name, "created_at" => at, "connected" => connected})
+       when is_binary(name) and count?(at) and is_boolean(connected),
+       do: %{"kind" => "client", "name" => name, "created_at" => at, "connected" => connected}
 
   defp saved(%{"id" => id, "cwd" => cwd, "model" => model, "mtime" => mtime, "prompt" => prompt})
        when is_binary(id) and is_binary(cwd) and is_binary(model) and count?(mtime) and

@@ -2,9 +2,9 @@
 
 ## Goal
 
-A Helyx server runs on a reachable host with `helyx serve --public <host>:<port>`. The operator runs `helyx pair --client <name>` (or `--runner <name>`) on the server host to mint a one-time pairing link. A remote client (Tauri desktop, mobile, or a paired peer) connects over TLS 1.3 pinned to the server's certificate, proves the bootstrap token and an Ed25519 key pair during `hello`, and from then on reconnects with its Ed25519 signature without copying a server token or repeating pairing.
+A Helyx server runs on a reachable host with `helyx serve --public <host>:<port>`. The operator runs `helyx pair --client <name>` on the server host to mint a one-time pairing link. A remote client (Tauri desktop or mobile app) connects over TLS 1.3 pinned to the server's certificate, proves the bootstrap token and an Ed25519 key pair during `hello`, and from then on reconnects with its Ed25519 signature without copying a server token or repeating pairing.
 
-Per ADR 0016, split-session Remote Hands (`Hands.Term`) and the `helyx hands` runner CLI were removed; remote execution is replaced by paired companion devices (`node.invoke`) and linked Helyx servers, while the public TLS listener and Ed25519 pairing infrastructure remain active for native clients and paired peers.
+Per ADR 0016, split-session Remote Hands (`Hands.Term`), the `helyx hands` runner CLI, and the `HandsLease` / `"hands"` peer role were removed; remote execution is replaced by paired companion devices (`node.invoke`) and linked Helyx servers, while the public TLS listener and Ed25519 client pairing infrastructure remain active for native clients.
 
 ## Public listener
 
@@ -28,8 +28,8 @@ Per ADR 0016, split-session Remote Hands (`Hands.Term`) and the `helyx hands` ru
 
 Paired peers are stored in the `peers` table of the Hub SQLite store (`Helyx.Hub.Store.SQLite`):
 
-- Columns: `name` (`1..Helyx.Transport.WebSocket.Pairing.name_bytes/0` bytes of `[a-z0-9_]`), `kind` (`"client"` or `"hands"`), `public_key` (32-byte Ed25519 public key), and `created_at`.
-- Primary key: `(kind, name)`, so a client and a runner may share a name.
+- Columns: `name` (`1..Helyx.Transport.WebSocket.Pairing.name_bytes/0` bytes of `[a-z0-9_]`), `kind` (`"client"`), `public_key` (32-byte Ed25519 public key), and `created_at`.
+- Primary key: `(kind, name)`.
 - Cap: `Helyx.Hub.max_peers/0` rows total across all kinds.
 - **No server-side peer secrets:** the server stores only the Ed25519 public key; a copy of the database cannot forge a peer handshake.
 - A paired `client` acts as the default owner of the Hub (`Helyx.Transport.WebSocket.Authority.paired/4`), receiving that owner's normal client operations. Operator-only pairing operations (`pair.create`, `pair.revoke`, `pair.list`) remain `unknown_op` on the public listener.
@@ -40,7 +40,7 @@ Paired peers are stored in the `peers` table of the Hub SQLite store (`Helyx.Hub
 helyx-pair:1:<base64url(JSON)>
 ```
 
-The JSON payload is `{"a": "<host>:<port>", "t": "<bootstrap token>", "p": "<pin>", "k": "client" | "hands", "n": "<name>"}`:
+The JSON payload is `{"a": "<host>:<port>", "t": "<bootstrap token>", "p": "<pin>", "k": "client", "n": "<name>"}`:
 
 - `t` is the base64url of 32 random bytes. `Helyx.Transport.WebSocket.Pairing` retains only its SHA-256 inside a closure in memory (never in process state maps, logs, or crash reports).
 - Each link expires after `Pairing.link_ms/0` (10 minutes), is single-use (consumed on one successful pairing), and dies on server stop.
@@ -50,21 +50,21 @@ The JSON payload is `{"a": "<host>:<port>", "t": "<bootstrap token>", "p": "<pin
 
 `Helyx.Transport.WebSocket.PairOps` handles pairing requests on the loopback listener in a linked worker process (so Hub SQLite calls never block the socket). Only loopback connections authenticated with the server token (or no authority) are permitted; Hub user tokens receive `forbidden`, and public connections receive `unknown_op`.
 
-- `pair.create {kind, name}` → `{link, expires_ms}`. Validates `kind` (`"client"` or `"hands"`) and `name` (`Pairing.name?/1`). Creating a `"client"` link requires an authority implementing `paired/4`; otherwise it returns `bad_params`. Re-pairing an already paired `(kind, name)` replaces its public key and closes the old connection.
+- `pair.create {kind, name}` → `{link, expires_ms}`. Validates `kind` (`"client"`) and `name` (`Pairing.name?/1`). Creating a `"client"` link requires an authority implementing `paired/4`; otherwise it returns `bad_params`. Re-pairing an already paired `(kind, name)` replaces its public key and closes the old connection.
 - `pair.revoke {kind, name}` → `{}`. Calls `Pairing.revoke/3`, deleting the `peers` row (idempotent if already absent) and immediately closing any active connection for that peer.
 - `pair.list` → `{peers: [{kind, name, created_at, connected}]}`.
-- CLI: `helyx pair --client <name>` and `helyx pair --runner <name>` connect to the local server (`CodingAgent.Attach.connect/1`), call `pair.create`, and print the link and its validity duration.
+- CLI: `helyx pair --client <name>` connects to the local server (`CodingAgent.Attach.connect/1`), calls `pair.create`, and prints the link and its validity duration.
 
 ## Handshakes
 
 After the server sends `challenge` with a 32-byte nonce, the peer sends `hello`:
 
-- **Pairing handshake:** `role: "client"` with `client: <name>` (or `role: "hands"` with `runner: <name>`) and `pair: {proof, public_key, signature}`:
+- **Pairing handshake:** `role: "client"` with `client: <name>` and `pair: {proof, public_key, signature}`:
   - `proof`: HMAC-SHA256 of the challenge nonce keyed by the SHA-256 of the bootstrap token (`docs/features/wire-protocol.md`, rule O1).
   - `public_key`: base64 of the peer's 32-byte Ed25519 public key.
   - `signature`: base64 of the 64-byte Ed25519 signature over the signature text below.
   - Any mismatch (wrong proof/signature, expired/used link, mismatched kind/name/role) closes with `4401` without consuming the link. If the connection dies during the Hub write before the link is consumed, the link stays pending.
-- **Paired reconnect handshake:** `role` + `client`/`runner` name + `signature` (no `pair`). The server looks up `(kind, name)` in `peers` and verifies the signature; missing row or invalid signature closes with `4401`.
+- **Paired reconnect handshake:** `role: "client"` + `client` name + `signature` (no `pair`). The server looks up `("client", name)` in `peers` and verifies the signature; missing row or invalid signature closes with `4401`.
 - **Signature text (`Pairing.signature_text/4`):** concatenation of `"helyx-handshake-v1"`, 32-byte `nonce`, server `pin`, `kind`, and `name`, each prefixed by its 32-bit big-endian byte length.
 - **Single connection per peer:** a new authenticated connection for `(kind, name)` closes any existing connection for that peer.
 - **Busy Hub:** if the Hub is busy or unresponsive during a handshake, the server closes with `4503` (transient, retryable); `Pairing.call_ms/0` adds a margin over `Helyx.Hub.call_ms/0` so `4503` arrives before caller timeout.

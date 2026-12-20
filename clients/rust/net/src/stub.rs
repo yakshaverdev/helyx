@@ -84,7 +84,7 @@ pub fn welcome<S: Read + Write>(ws: &mut WebSocket<S>, token: &str) {
     let expected = proof(token, &NONCE);
     assert_eq!(
         hello,
-        format!(r#"{{"type":"hello","protocol":17,"proof":"{expected}"}}"#)
+        format!(r#"{{"type":"hello","protocol":18,"proof":"{expected}"}}"#)
     );
     assert!(!hello.contains(token));
     welcome_frame(ws);
@@ -92,7 +92,7 @@ pub fn welcome<S: Read + Write>(ws: &mut WebSocket<S>, token: &str) {
 
 /// The `welcome` frame of the server.
 pub fn welcome_frame<S: Read + Write>(ws: &mut WebSocket<S>) {
-    ws.send(Message::text(r#"{"type":"welcome","protocol":17}"#))
+    ws.send(Message::text(r#"{"type":"welcome","protocol":18}"#))
         .unwrap();
 }
 

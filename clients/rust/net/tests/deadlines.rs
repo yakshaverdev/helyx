@@ -214,7 +214,7 @@ fn dropping_commands_during_handshake_stops_the_thread() {
         // the handshake and send keep-alive pings to prove the thread did not hang.
         let _ = dropped_rx.recv_timeout(Duration::from_secs(2));
         let _ = ws.send(tungstenite::Message::Text(
-            r#"{"type":"welcome","protocol":17}"#.into(),
+            r#"{"type":"welcome","protocol":18}"#.into(),
         ));
         for _ in 0..20 {
             if ws.send(tungstenite::Message::Ping(vec![].into())).is_err() {

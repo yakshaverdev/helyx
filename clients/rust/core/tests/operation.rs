@@ -24,7 +24,7 @@ use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":17}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":18}"#;
 
 /// The frames that the client sends among `outputs`, decoded.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -1284,9 +1284,9 @@ fn the_pair_ops_check_their_kind_and_name() {
         json!({"kind": "client", "name": "iphone_2"})
     );
 
-    let revoke = Operation::pair_revoke("hands", "box").unwrap();
+    let revoke = Operation::pair_revoke("client", "box").unwrap();
     assert_eq!(revoke.name(), "pair.revoke");
-    assert_eq!(params(&revoke), json!({"kind": "hands", "name": "box"}));
+    assert_eq!(params(&revoke), json!({"kind": "client", "name": "box"}));
 
     let list = Operation::pair_list();
     assert_eq!(list.name(), "pair.list");
@@ -1294,6 +1294,14 @@ fn the_pair_ops_check_their_kind_and_name() {
 
     assert_eq!(
         Operation::pair_create("owner", "phone"),
+        Err(Invalid::PeerKind)
+    );
+    assert_eq!(
+        Operation::pair_create("hands", "box"),
+        Err(Invalid::PeerKind)
+    );
+    assert_eq!(
+        Operation::pair_revoke("hands", "box"),
         Err(Invalid::PeerKind)
     );
     assert_eq!(Operation::pair_revoke("", "phone"), Err(Invalid::PeerKind));
@@ -1342,7 +1350,7 @@ fn the_replies_of_the_pair_ops_are_typed() {
     let (id, _) = client.perform(Operation::pair_list()).unwrap();
     let reply = json!({"type": "res", "id": id, "ok": true, "result": {"peers": [
         {"kind": "client", "name": "iphone", "created_at": 1_765_000_000, "connected": true},
-        {"kind": "hands", "name": "box", "created_at": 1_764_000_000, "connected": false}
+        {"kind": "client", "name": "macbook", "created_at": 1_764_000_000, "connected": false}
     ]}});
     assert_eq!(
         client.receive(&reply.to_string()).unwrap(),
@@ -1357,8 +1365,8 @@ fn the_replies_of_the_pair_ops_are_typed() {
                         connected: true,
                     },
                     PairedPeer {
-                        kind: "hands".into(),
-                        name: "box".into(),
+                        kind: "client".into(),
+                        name: "macbook".into(),
                         created_at: 1_764_000_000,
                         connected: false,
                     },

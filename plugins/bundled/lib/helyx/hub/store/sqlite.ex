@@ -339,7 +339,8 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   def put_peer(db, peer, max, deadline) do
-    sql = "SELECT count(*), count(*) FILTER (WHERE kind = ?1 AND name = ?2) FROM peers"
+    sql =
+      "SELECT count(*), count(*) FILTER (WHERE name = ?2) FROM peers WHERE kind = ?1"
 
     transaction(db, deadline, fn ->
       with {:ok, [count, taken]} <- one(db, sql, [peer.kind, peer.name]) do

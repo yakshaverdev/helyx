@@ -41,8 +41,8 @@ cat log | helyx -p "why does this fail"   # piped input joins the prompt, at mos
 ```sh
 helyx serve                               # 127.0.0.1 and a port that the OS picks
 helyx serve --host 0.0.0.0 --port 4040    # another address needs the explicit --host
-helyx serve --public host:port            # second listener with built-in TLS for paired peers
-helyx pair (--runner name | --client name) # mint a one-time pairing link for a remote client or peer
+helyx serve --public host:port            # second listener with built-in TLS for paired clients
+helyx pair --client name                  # mint a one-time pairing link for a remote client app
 ```
 
 `helyx serve` runs the agent with no TUI as a WebSocket server (`docs/features/wire-protocol.md`) until SIGINT, SIGTERM, or SIGHUP (a signal that was ignored at its start, as under `nohup`, stays ignored), then stops Core, and the sessions stay saved. `mix helyx serve`, with no launcher, stops in order only at SIGTERM. One server runs for each data folder (`~/.helyx/sessions`): a second `helyx serve` exits 1 and names the address of the first. When it is ready, the server prints its address and writes `server.json`, mode 0600, with its address, port, token, protocol number, and pid. Each start makes a new token. For remote access, pass `--public host:port` to start a second listener with built-in TLS and pair remote clients or peers with one-time links from `helyx pair`. The design is in `docs/features/serve.md`.

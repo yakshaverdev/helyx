@@ -224,11 +224,10 @@ enum Request {
     },
 }
 
-/// The kind of a paired peer: a client app or a runner of remote hands.
+/// The kind of a paired peer (`"client"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerKind {
     Client,
-    Hands,
 }
 
 impl PeerKind {
@@ -236,7 +235,6 @@ impl PeerKind {
     pub fn parse(kind: &str) -> Result<PeerKind, Invalid> {
         match kind {
             "client" => Ok(PeerKind::Client),
-            "hands" => Ok(PeerKind::Hands),
             _ => Err(Invalid::PeerKind),
         }
     }
@@ -245,7 +243,6 @@ impl PeerKind {
     pub fn as_str(self) -> &'static str {
         match self {
             PeerKind::Client => "client",
-            PeerKind::Hands => "hands",
         }
     }
 }
@@ -428,7 +425,7 @@ pub enum Invalid {
     /// An effort that is not 1 to `MAX_EFFORT_BYTES` bytes of lowercase
     /// letters, digits, `_`, and `-`.
     Effort,
-    /// A peer kind that is not `client` or `hands`.
+    /// A peer kind that is not `client`.
     PeerKind,
     /// A peer name that is not 1 to `MAX_PEER_NAME_BYTES` bytes of a-z,
     /// 0-9, and `_`.
@@ -460,7 +457,7 @@ impl Invalid {
             Invalid::AsideTooLarge => "the text is over 64 KiB",
             Invalid::Checkpoint => "the checkpoint is not one of the session",
             Invalid::Effort => "the effort must be 1 to 32 bytes of a-z, 0-9, '_', and '-'",
-            Invalid::PeerKind => "the kind of a peer must be client or hands",
+            Invalid::PeerKind => "the kind of a peer must be client",
             Invalid::PeerName => "the name must be 1 to 64 bytes of a-z, 0-9, and '_'",
         }
     }
@@ -862,9 +859,8 @@ impl Operation {
         }))
     }
 
-    /// A `pair.create`: a link that pairs a peer of `kind` (`client` or
-    /// `hands`) named `name`, 1 to `MAX_PEER_NAME_BYTES` bytes of a-z, 0-9,
-    /// and `_`.
+    /// A `pair.create`: a link that pairs a client (`kind` `"client"`)
+    /// named `name`, 1 to `MAX_PEER_NAME_BYTES` bytes of a-z, 0-9, and `_`.
     pub fn pair_create(kind: &str, name: &str) -> Result<Operation, Invalid> {
         let kind = PeerKind::parse(kind)?;
         peer_name(name)?;

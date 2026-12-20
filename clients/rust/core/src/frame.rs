@@ -1,4 +1,4 @@
-//! The server frames of protocol 17 after the handshake: `res`, `event`,
+//! The server frames of protocol 18 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`.
@@ -138,7 +138,7 @@ pub struct CheckpointInfo {
 /// A paired peer of the public listener, from `pair.list`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairedPeer {
-    /// `client` or `hands`.
+    /// `"client"`.
     pub kind: String,
     pub name: String,
     /// POSIX seconds.
@@ -609,7 +609,7 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             peers: list_of(map, "peers", "pair.list", |value| {
                 let item = object(value, "peer")?;
                 Ok(PairedPeer {
-                    kind: one_of(item, "kind", &["client", "hands"], "peer")?.to_owned(),
+                    kind: one_of(item, "kind", &["client"], "peer")?.to_owned(),
                     name: string(item, "name", "peer")?.to_owned(),
                     created_at: int_key(item, "created_at", "peer")?,
                     connected: boolean(item, "connected", "peer")?,

@@ -212,9 +212,9 @@ export interface DesktopState {
   workspaces: Workspaces;
 }
 
-/** A phone, a computer, or a runner of remote hands that is paired with the server, from `pair.list`. */
+/** A phone or desktop client app that is paired with the server, from `pair.list`. */
 export interface PairedPeer {
-  kind: "client" | "hands";
+  kind: "client";
   name: string;
   /** POSIX seconds. */
   created_at: number;

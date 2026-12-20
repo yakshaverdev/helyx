@@ -65,25 +65,17 @@ defmodule CodingAgent.CLI.Pair do
   end
 
   defp switches(opts) do
-    case Enum.find(Keyword.keys(opts), &(&1 not in [:runner, :client])) do
+    case Enum.find(Keyword.keys(opts), &(&1 != :client)) do
       nil -> :ok
       name -> {:error, "--#{name} does not combine with pair"}
     end
   end
 
   defp peer_name(opts) do
-    case {opts[:runner], opts[:client]} do
-      {nil, nil} -> {:error, "pair needs --runner name or --client name"}
-      {name, nil} -> runner_name(name)
-      {nil, name} -> client_name(name)
-      {_runner, _client} -> {:error, "--runner does not combine with --client"}
+    case opts[:client] do
+      nil -> {:error, "pair needs --client name"}
+      name -> client_name(name)
     end
-  end
-
-  defp runner_name(name) do
-    if Pairing.name?(name),
-      do: {:ok, "hands", name},
-      else: {:error, "--runner takes 1 to 64 bytes of a-z, 0-9, and _, got: #{inspect(name)}"}
   end
 
   defp client_name(name) do

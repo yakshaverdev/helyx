@@ -170,8 +170,8 @@ defmodule Helyx.Transport.WebSocket.TLSTest do
       TlsClient.send_frame(socket, %{
         "type" => "hello",
         "protocol" => WebSocket.protocol(),
-        "role" => "hands",
-        "runner" => "mac"
+        "role" => "client",
+        "client" => "phone"
       })
 
       assert {:close, 4401} = TlsClient.until_close(socket)

@@ -239,15 +239,8 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       assert Pairing.list(pairing) == {:ok, []}
     end
 
-    test "a link of another kind with the other role is 4401 and does not consume it", context do
-      {hands_link, _expires} = link(context, "hands", "mac")
-      {_other, reply, _keys} = pair(context, hands_link, "client")
-      assert {:close, 4401} = reply
-
-      # The same link still pairs with its own role.
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, hands_link)
-      :ssl.close(socket)
-
+    test "a client link presented with retired role hands is 4401 and does not consume it",
+         context do
       {client_link, _expires} = link(context, "client", "phone")
       {_other, reply, _keys} = pair(context, client_link, "hands")
       assert {:close, 4401} = reply
@@ -328,7 +321,7 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
                  "name" => "phone"
                })
 
-      assert %{"ok" => true, "result" => %{"link" => _link}} =
+      assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
                WireClient.request(socket, "2", "pair.create", %{
                  "kind" => "hands",
                  "name" => "mac"
@@ -378,7 +371,6 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
           hub: :no_such_hub,
           address: "127.0.0.1:0",
           pin: context.tls.pin,
-          lease_ms: WebSocket.hands_lease_ms(),
           clock: fn -> 0 end
         )
 
@@ -597,31 +589,11 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       :ssl.close(second)
     end
 
-    test "a client and a runner of the same name both pair and both show", context do
-      {hands_link, _expires} = link(context, "hands", "same")
-      {runner, {:frame, %{"type" => "welcome"}}, _runner_keys} = pair(context, hands_link)
-      :ssl.close(runner)
-
-      {client_link, _expires} = link(context, "client", "same")
-      {client, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, client_link)
-
-      operator = WireClient.open(context.loop, @token)
-
-      assert %{"ok" => true, "result" => %{"peers" => rows}} =
-               WireClient.request(operator, "2", "pair.list", %{})
-
-      kinds = for %{"kind" => kind, "name" => "same"} <- rows, do: kind
-      assert Enum.sort(kinds) == ["client", "hands"]
-
-      :gen_tcp.close(operator)
-      :ssl.close(client)
-    end
-
-    test "max_peers counts both kinds", context do
+    test "max_peers caps paired clients and keeps the over-cap link unused", context do
       for n <- 1..(Hub.max_peers() - 1) do
         peer = %{
-          kind: "hands",
-          name: "r#{n}",
+          kind: "client",
+          name: "c#{n}",
           public_key: :crypto.strong_rand_bytes(32),
           created_at: 0
         }
@@ -629,18 +601,18 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
         assert :ok = Hub.put_peer(context.hub, peer, Hub.max_peers())
       end
 
-      # The 64th row, a client, fits.
+      # The 64th row fits.
       {client, {:frame, %{"type" => "welcome"}}, _keys} = open_as_new(context, "phone")
       :ssl.close(client)
 
-      # A runner over the cap closes with 4401, and its link stays unused.
-      {hands_link, _expires} = link(context, "hands", "one_more")
-      {_over, reply, _keys} = pair(context, hands_link)
+      # A client over the cap closes with 4401, and its link stays unused.
+      {over_link, _expires} = link(context, "client", "one_more")
+      {_over, reply, _keys} = pair(context, over_link)
       assert {:close, 4401} = reply
 
       # A row goes, and the same link pairs.
       assert :ok = Hub.revoke_peer(context.hub, "client", "phone")
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, hands_link)
+      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, over_link)
       :ssl.close(socket)
     end
   end
@@ -651,7 +623,6 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       hub: context.hub,
       address: "127.0.0.1:0",
       pin: context.tls.pin,
-      lease_ms: WebSocket.hands_lease_ms(),
       clock: clock
     )
   end
