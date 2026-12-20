@@ -29,16 +29,11 @@ defmodule Helyx.MCPServer do
   def ensure_table(core) do
     table = name(core)
 
-    case :ets.whereis(table) do
-      :undefined ->
-        try do
-          :ets.new(table, [:named_table, :public, read_concurrency: true])
-        rescue
-          ArgumentError -> table
-        end
-
-      _ref ->
-        table
+    try do
+      :ets.new(table, [:named_table, :public, read_concurrency: true])
+      :created
+    rescue
+      ArgumentError -> :existing
     end
   end
 

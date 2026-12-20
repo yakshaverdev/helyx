@@ -7,7 +7,12 @@ defmodule Helyx.Transport.WebSocket.Supervisor do
 
   @impl Supervisor
   def init(core) do
-    Helyx.MCPServer.ensure_table(core)
-    Supervisor.init([], strategy: :one_for_one, auto_shutdown: :any_significant)
+    children =
+      case Helyx.MCPServer.ensure_table(core) do
+        :created -> [{Helyx.MCPServer, {core, nil}}]
+        :existing -> []
+      end
+
+    Supervisor.init(children, strategy: :one_for_one, auto_shutdown: :any_significant)
   end
 end

@@ -183,4 +183,47 @@ defmodule Helyx.Transport.WebSocketMCPIsolationTest do
       Enum.each(sockets, &:gen_tcp.close/1)
     end
   end
+
+  test "concurrent transports keep ETS grants and MCPServer owned by the same supervisor" do
+    core = :"ws_mcp_concurrent_core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
+
+    [t1, t2] =
+      1..2
+      |> Enum.map(fn _ ->
+        Task.async(fn ->
+          {:ok, pid} = WebSocket.start_link(core: core, port: 0)
+          Process.unlink(pid)
+          pid
+        end)
+      end)
+      |> Task.await_many(5_000)
+
+    on_exit(fn ->
+      for pid <- [t1, t2], Process.alive?(pid), do: Supervisor.stop(pid)
+    end)
+
+    {primary, secondary} =
+      if List.keymember?(Supervisor.which_children(t1), MCPServer, 0) do
+        {t1, t2}
+      else
+        {t2, t1}
+      end
+
+    assert List.keymember?(Supervisor.which_children(primary), MCPServer, 0)
+    refute List.keymember?(Supervisor.which_children(secondary), MCPServer, 0)
+    assert :ets.info(MCPServer.name(core), :owner) == primary
+
+    assert {:ok, url, token} = MCPServer.grant(core, @tools)
+    assert rpc(url, token, "ping").status == 200
+
+    # Stopping the secondary transport leaves the primary's ETS table, MCPServer,
+    # existing grants, and future grants intact.
+    :ok = Supervisor.stop(secondary)
+
+    assert :ets.info(MCPServer.name(core), :owner) == primary
+    assert rpc(url, token, "ping").status == 200
+    assert {:ok, ^url, token2} = MCPServer.grant(core, @tools)
+    assert rpc(url, token2, "ping").status == 200
+  end
 end

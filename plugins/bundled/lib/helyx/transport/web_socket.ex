@@ -168,12 +168,8 @@ defmodule Helyx.Transport.WebSocket do
   defp start(config, ip, port, public, tls, hub) do
     {:ok, top_sup} = Helyx.Transport.WebSocket.Supervisor.start_link(config.core)
 
-    # The first transport of a Core holds the grants; each one serves `/mcp`.
-    mcp_started? =
-      case Supervisor.start_child(top_sup, {Helyx.MCPServer, {config.core, nil}}) do
-        {:ok, _mcp} -> true
-        {:error, {:already_started, _mcp}} -> false
-      end
+    # The supervisor that created the ETS grant table owns `Helyx.MCPServer`.
+    mcp_started? = List.keymember?(Supervisor.which_children(top_sup), Helyx.MCPServer, 0)
 
     inner_spec = %{
       id: :transport,
