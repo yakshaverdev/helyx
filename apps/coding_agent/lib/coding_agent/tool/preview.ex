@@ -29,6 +29,7 @@ defmodule CodingAgent.Tool.Preview do
   @fetch_timeout_ms 10_000
   @screenshot_timeout_ms 15_000
   @output_max_bytes 64 * 1024
+  @max_screenshots 50
   @png_magic <<137, 80, 78, 71, 13, 10, 26, 10>>
 
   @install "Install Chromium or Google Chrome so that one of " <>
@@ -71,8 +72,10 @@ defmodule CodingAgent.Tool.Preview do
   Runs the tool. Options: `:req_options`, merged into the `Req` request of
   `"fetch"`; `:browser`, the browser executable (default: the first one found
   on PATH); `:output_dir`, the directory of the screenshots (default: a
-  `helyx-preview` directory in the system temporary directory); and
-  `:timeout_ms` of the screenshot (default 15_000).
+  `helyx-preview` directory in the system temporary directory);
+  `:max_screenshots`, the maximum number of retained screenshots in
+  `:output_dir` (default #{@max_screenshots}); and `:timeout_ms` of the
+  screenshot (default 15_000).
   """
   @spec run(map(), String.t(), keyword()) ::
           {:ok, String.t()} | {:ok, String.t(), [Helyx.UIBlock.t()]} | {:error, String.t()}
@@ -184,9 +187,9 @@ defmodule CodingAgent.Tool.Preview do
   defp screenshot(url, %{"width" => width, "height" => height}, opts) do
     with {:ok, browser} <- screenshot_browser(opts),
          {:ok, dir} <- output_dir(opts) do
-      id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-      path = Path.join(dir, "preview-#{id}.png")
-      profile = Path.join(System.tmp_dir!(), "helyx-preview-profile-#{id}")
+      tmp_id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+      tmp_path = Path.join(dir, ".preview-#{tmp_id}.png")
+      profile = Path.join(System.tmp_dir!(), "helyx-preview-profile-#{tmp_id}")
 
       argv = [
         browser,
@@ -194,26 +197,37 @@ defmodule CodingAgent.Tool.Preview do
         "--disable-gpu",
         "--hide-scrollbars",
         "--user-data-dir=#{profile}",
-        "--screenshot=#{path}",
+        "--screenshot=#{tmp_path}",
         "--window-size=#{width},#{height}",
         url
       ]
 
       try do
         with :ok <- command(argv, Keyword.get(opts, :timeout_ms, @screenshot_timeout_ms)),
-             :ok <- png(path) do
+             :ok <- png(tmp_path),
+             path = Path.join(dir, "preview-#{screenshot_id()}.png"),
+             :ok <- rename_screenshot(tmp_path, path) do
+          prune_screenshots(dir, Keyword.get(opts, :max_screenshots, @max_screenshots))
+
           block =
             Helyx.UIBlocks.media("image/png", path: path, alt: url, width: width, height: height)
 
           {:ok, "Screenshot of #{url} (#{width}x#{height}) saved to #{path}", [block]}
         else
           {:error, reason} ->
-            File.rm(path)
             {:error, "preview: the screenshot of #{url} failed: #{reason}"}
         end
       after
+        File.rm(tmp_path)
         File.rm_rf(profile)
       end
+    end
+  end
+
+  defp rename_screenshot(src, dest) do
+    case File.rename(src, dest) do
+      :ok -> :ok
+      {:error, reason} -> {:error, "could not save screenshot: #{:file.format_error(reason)}"}
     end
   end
 
@@ -254,6 +268,41 @@ defmodule CodingAgent.Tool.Preview do
       :ok -> {:ok, dir}
       {:error, reason} -> {:error, "preview: cannot create #{dir}: #{:file.format_error(reason)}"}
     end
+  end
+
+  defp screenshot_id do
+    ts = System.system_time(:microsecond) |> Integer.to_string() |> String.pad_leading(16, "0")
+
+    seq =
+      System.unique_integer([:monotonic, :positive])
+      |> Integer.to_string()
+      |> String.pad_leading(12, "0")
+
+    rand = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
+    "#{ts}-#{seq}-#{rand}"
+  end
+
+  defp prune_screenshots(dir, keep) do
+    with {:ok, names} <- File.ls(dir) do
+      names
+      |> Enum.filter(&(String.starts_with?(&1, "preview-") and String.ends_with?(&1, ".png")))
+      |> Enum.map(&screenshot_order(dir, &1))
+      |> Enum.sort_by(&elem(&1, 0), :desc)
+      |> Enum.drop(max(keep, 1))
+      |> Enum.each(fn {_order, full} -> File.rm(full) end)
+    end
+  end
+
+  defp screenshot_order(dir, name) do
+    full = Path.join(dir, name)
+
+    mtime =
+      case File.stat(full, time: :posix) do
+        {:ok, %File.Stat{mtime: mtime}} -> mtime
+        _ -> 0
+      end
+
+    {{mtime, name}, full}
   end
 
   defp png(path) do

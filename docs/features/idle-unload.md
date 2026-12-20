@@ -106,6 +106,34 @@ A turn that the provider starts by itself (`{:stream_event, id,
 fires during the turn, the check fails, and the session keeps running; its
 turn end arms the timer again.
 
+### Unattended turn inactivity
+
+A hung provider or summary call on an unattended session would otherwise keep
+the phase out of `Idle` forever and prevent idle unload. The Core option
+`:turn_inactivity_ms` (a positive integer up to `IdleStop.max_ms/0`, default
+`900_000` / 15 minutes, or `nil` to disable; invalid values return
+`{:error, {:invalid_option, :turn_inactivity_ms}}`) bounds silence on
+unattended turns via `Helyx.Session.Server.TurnInactivity`.
+
+The timer (`turn.inactivity`) arms ONLY when `state.subscribers` is empty
+and either:
+
+1. A summary call is running (`%Helyx.Session.Server.Summary{status: :running}`)
+   for the active turn; or
+2. The phase is `%Helyx.Session.Server.Flow.Live{}` with a live provider
+   (`%Flow.Up{}`), no open ask, no running approval hook chain, and no running
+   Helyx tool.
+
+Turn and summary activity (`TurnInactivity.touch/1`) — stream events, tool or
+approval requests and results, resume ids, accepted steers, and subprocess
+stdout activity for dropped harness lines (`{:provider_activity, pid}`) —
+cancels the current timer so `TurnInactivity.sync/1` arms a fresh window at the
+end of the callback. When `{:timeout, ref, :turn_inactivity}` fires on a
+still-eligible state, a hung summary fails the turn and stops the summary
+provider, and a hung live turn stops its provider with
+`{:shutdown, :turn_inactivity_timeout}`, returning the session to `Idle` so
+`:idle_stop_ms` can unload it.
+
 ## Load
 
 The load is the resume of an id, and the resume of an id that exists
@@ -162,14 +190,15 @@ keeps the composer for them.
 
 ## Interface changes
 
-`Helyx.Core.start_link/1` takes `idle_stop_ms:`.
+`Helyx.Core.start_link/1` takes `idle_stop_ms:` and `turn_inactivity_ms:`.
 
-`Helyx.Session.Server.State` gains `idle_stop_ms` (the Core option at the
-start or the resume) and `idle_stop` (the ref of the timer, or nil).
+`Helyx.Session.Server.State` gains `idle_stop` (the idle-stop timer ref, or
+nil) and `deadline_ms` carries `:idle_stop` and `:turn_inactivity` from Core
+config; `Helyx.Session.Turn` holds `inactivity` (the turn inactivity timer ref,
+or nil).
 
-`Helyx.Session.Server.IdleStop` is internal: `arm/1` keeps the timer in
-step with the facts, `fired/1` answers the timer message with the stop or
-with the state that keeps running.
+`Helyx.Session.Server.IdleStop` and `Helyx.Session.Server.TurnInactivity` are
+internal timer helpers (`arm/1`, `sync/1`, `touch/1`, `fired/1`).
 
 `Helyx.Session.Hands.live_runs/2` is new: a call, bounded by the caller,
 that answers the number of places that the hands hold for live background
@@ -229,11 +258,12 @@ bound a Core whose sessions all have work.
 | What | Bound | Over the bound | Where enforced |
 | ---- | ----- | -------------- | -------------- |
 | the time with no turn, no subscriber, and no work before the stop | `idle_stop_ms` of the Core, a positive integer up to `Helyx.Session.Server.IdleStop.max_ms/0`; nil turns the rule off | a larger value is `{:error, {:invalid_option, :idle_stop_ms}}` at the Core start; the session checks the facts again and stops with `{:shutdown, :idle}` | `Helyx.Core.start_link/1`, `Helyx.Session.Server.IdleStop` |
+| silence on an unattended live turn or summary call | `turn_inactivity_ms` of the Core, a positive integer up to `Helyx.Session.Server.IdleStop.max_ms/0`, default 900,000 ms (15 min); nil turns the rule off | `{:error, {:invalid_option, :turn_inactivity_ms}}` at Core start; on fire, stops the hung summary or provider and fails the turn cleanly | `Helyx.Core.start_link/1`, `Helyx.Session.Server.TurnInactivity` |
 | the check of the live background runs | `@live_runs_ms` in `Helyx.Session.Server.IdleStop`: 1,000 ms for a call that reads one map of the hands; a map read takes well under a millisecond | the check is inconclusive: the session does not arm the timer and does not stop; the next change of a fact arms it again | `Helyx.Session.Hands.live_runs/2` |
 | a resume of a wire text op | the read bound of a session open, `deadline_ms.open` in `Helyx.Session.Server.State` | `{:error, :open_timeout}`, and the wire answers `failed` | `Helyx.Session.Server.Open` |
 | the load of a wire text op under a Hub | the find of the existence check, `@find_ms` in `Helyx.Hub.Access`, 5,000 ms, and the Hub call bounds of `hub.md`, decision 5 | the find finds nothing, and the text op answers `session_not_found`; another failure answers `failed`, and a revoked credential closes the connection | `Helyx.Hub.Access.load/4` |
 | live sessions per Core | 64, as before (`docs/features/server-management.md`) | `{:error, :too_many_sessions}` | the session supervisor |
-| the timers of a session | one idle stop timer, in `state.idle_stop`, plus the one provider idle timer | an old timer message has an old ref and is dropped | the session process |
+| the timers of a session | one idle stop timer (`state.idle_stop`), one turn inactivity timer (`turn.inactivity`), and one provider idle timer | an old timer message has an old ref and is dropped | the session process |
 
 The elapsed time is not a bound of correctness: the OTP timer fires at the
 bound or later, and a fact change that comes before the fire cancels the
@@ -248,6 +278,7 @@ session, and it reads a wait that must not happen with a stated margin.
 | Resource | Created by | Held by | Released on normal end | Released when the holder crashes | Released on abort |
 | -------- | ---------- | ------- | ---------------------- | -------------------------------- | ----------------- |
 | the idle stop timer | `Helyx.Session.Server.IdleStop.arm/1` | the session process, in `state.idle_stop` | `:erlang.cancel_timer/1` at the next arm or cancel, or the fire | the timer dies with the process, which is the timer's owner | n/a |
+| the turn inactivity timer | `Helyx.Session.Server.TurnInactivity.sync/1` | the session process, in `turn.inactivity` | `:erlang.cancel_timer/1` on activity (`touch/1`), leaving eligibility (`sync/1`), `Wait.finish/3` (`cancel/1`), or fire | the timer dies with the process, which is the timer's owner | cancelled by `Wait.finish/3` (`cancel/1`) when the turn enters `Waiting` |
 
 ## Current limits
 

@@ -9,7 +9,7 @@ defmodule Helyx.Session.Server.TurnLoop do
   alias Helyx.Session.Server.{Compaction, Connect, IdleStop, Prepare, Records, Settle, State}
   alias Helyx.Session.Server.Flow
   alias Helyx.Session.Server.Flow.{Connecting, Dying, Idle, Live, Preparing, Sending, Up, Waiting}
-  alias Helyx.Session.Server.{Steering, Summary, Wait}
+  alias Helyx.Session.Server.{Steering, Summary, TurnInactivity, Wait}
 
   # Queue new client inputs during Waiting so a turn cannot call hands while hands is releasing.
   def admit(_op, user, %State{phase: %Idle{}} = state), do: {:ok, begin_turn(state, [user])}
@@ -65,7 +65,7 @@ defmodule Helyx.Session.Server.TurnLoop do
         do: %Live{turn: phase.turn, provider: phase.provider, pending: nil},
         else: %Sending{turn: phase.turn, provider: phase.provider, pending: nil}
 
-    state = %{state | phase: phase}
+    state = TurnInactivity.touch(%{state | phase: phase})
 
     case {kind, reply} do
       {:turn, :ok} -> Steering.send_local_steers(state)
@@ -141,6 +141,7 @@ defmodule Helyx.Session.Server.TurnLoop do
   def handle({:provider_reply, _from, _kind, _reply}, state), do: state
   def handle({:timeout, _ref, :idle_close}, state), do: state
   def handle({:timeout, _ref, :idle_stop}, state), do: state
+  def handle({:timeout, _ref, :turn_inactivity}, state), do: state
   def handle({:DOWN, _ref, :process, _pid, _reason}, state), do: state
 
   def handle(message, %State{phase: %Waiting{wait: %Wait{hands: request}}} = state)

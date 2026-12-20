@@ -76,4 +76,23 @@ defmodule Helyx.Watchdog.HarnessStopTest do
     assert error =~ ~r/^{:provider_stop, {:exit_status, \d+}}$/ or error == "{:task_exit, :epipe}"
     assert group_gone_within?(group)
   end
+
+  test "unattended silent hung harness terminates on turn inactivity and kills its process group" do
+    core = :"core_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {Helyx.Core, name: core, plugins: [WatchdogHarness], turn_inactivity_ms: 150}
+    )
+
+    {:ok, session} = Session.start(core, model: "wdh/hang")
+    on_exit(fn -> File.rm(WatchdogHarness.pid_path(session.id)) end)
+
+    :ok = Session.prompt(session, "go")
+    group = wait_for_pid(WatchdogHarness.pid_path(session.id))
+
+    assert group_gone_within?(group)
+    assert :ok = Session.abort(session)
+    {:ok, snapshot, _ref} = Session.subscribe(session)
+    assert snapshot.turn == nil
+  end
 end

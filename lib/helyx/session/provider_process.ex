@@ -67,6 +67,7 @@ defmodule Helyx.Session.ProviderProcess do
 
         message ->
           case proc.provider.info(message, proc.state) do
+            {:ok, [], state} -> maybe_activity(message, %{proc | state: state})
             {:ok, actions, state} -> act(actions, %{proc | state: state})
             {:stop, reason, _state} -> {:stop, {:provider_stop, reason}}
             {:stop, reason, actions, state} -> stop(reason, act(actions, %{proc | state: state}))
@@ -159,4 +160,12 @@ defmodule Helyx.Session.ProviderProcess do
 
   defp sent(:ok, proc), do: {:ok, proc}
   defp sent({:error, reason}, _proc), do: {:stop, reason}
+
+  # Subprocess stdout that produces no surfaced events (e.g. sub-agent or status
+  # lines dropped by a harness) still proves the provider is actively working.
+  defp maybe_activity({port, {:data, data}}, proc)
+       when is_port(port) and data != "",
+       do: sent(Stream.send_checked(proc.session, {:provider_activity, self()}), proc)
+
+  defp maybe_activity(_message, proc), do: {:ok, proc}
 end

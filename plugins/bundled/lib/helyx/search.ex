@@ -32,9 +32,9 @@ defmodule Helyx.Search do
   def budget, do: Helyx.Message.max_result_bytes() - @last_lines_bytes
   def deadline_ms(_tool), do: @deadline_ms
 
-  @spec grep(map(), Path.t()) :: {:ok, String.t()} | {:error, String.t()}
-  def grep(args, cwd) do
-    with {:ok, rg} <- find_rg(),
+  @spec grep(map(), Path.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def grep(args, cwd, opts \\ []) do
+    with {:ok, rg} <- find_rg(opts),
          {:ok, target} <- resolve_target(args["path"], cwd, :any) do
       rg_args =
         [
@@ -52,27 +52,44 @@ defmodule Helyx.Search do
           skip_globs() ++
           ["--", args["pattern"], target]
 
-      run_rg(rg, rg_args, cwd, :grep, args["limit"])
+      run_rg(
+        rg,
+        rg_args,
+        cwd,
+        :grep,
+        args["limit"],
+        Keyword.get(opts, :deadline_ms, @deadline_ms)
+      )
     end
   end
 
-  @spec find(map(), Path.t()) :: {:ok, String.t()} | {:error, String.t()}
-  def find(args, cwd) do
-    with {:ok, rg} <- find_rg(),
+  @spec find(map(), Path.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def find(args, cwd, opts \\ []) do
+    with {:ok, rg} <- find_rg(opts),
          {:ok, target} <- resolve_target(args["path"], cwd, :dir) do
       rg_args =
         ["--files", "--color=never", "--sort=path", "--glob", args["glob"]] ++
           skip_globs() ++
           [target]
 
-      run_rg(rg, rg_args, cwd, :find, args["limit"])
+      run_rg(
+        rg,
+        rg_args,
+        cwd,
+        :find,
+        args["limit"],
+        Keyword.get(opts, :deadline_ms, @deadline_ms)
+      )
     end
   end
 
-  defp find_rg do
-    case System.find_executable("rg") do
-      nil -> {:error, "rg (ripgrep) is not on PATH"}
-      path -> {:ok, path}
+  defp find_rg(opts) do
+    rg = Keyword.get_lazy(opts, :rg, fn -> System.find_executable("rg") end)
+
+    case {rg, System.find_executable("perl")} do
+      {nil, _} -> {:error, "rg (ripgrep) is not on PATH"}
+      {_, nil} -> {:error, "perl not found on PATH: rg runs under a perl watchdog"}
+      {path, _} -> {:ok, path}
     end
   end
 
@@ -109,58 +126,99 @@ defmodule Helyx.Search do
     @moduledoc false
     defstruct [:kind, :left, :bytes, partial: "", lines: [], count: 0]
 
-    defimpl Collectable do
-      def into(output) do
-        {output,
-         fn
-           acc, {:cont, chunk} -> collect(acc, chunk)
-           acc, :done -> finish(acc)
-           _, :halt -> :ok
-         end}
+    def push(acc, chunk) do
+      case :binary.split(chunk, "\n") do
+        [part] -> append(acc, part)
+        [part, rest] -> acc |> append(part) |> finish() |> push(rest)
       end
+    end
 
-      defp collect(acc, chunk) do
-        case :binary.split(chunk, "\n") do
-          [part] -> append(acc, part)
-          [part, rest] -> acc |> append(part) |> finish() |> collect(rest)
-        end
-      end
+    # Keep only enough bytes for the visible prefix. Count later lines
+    # without retaining the port buffers they came from.
+    defp append(acc, part) do
+      cap = if acc.left == 0, do: 1, else: Helyx.Search.budget() + 3
+      n = min(byte_size(part), cap - byte_size(acc.partial))
+      %{acc | partial: acc.partial <> binary_part(part, 0, n)}
+    end
 
-      # Keep only enough bytes for the visible prefix. Count later lines
-      # without retaining the port buffers they came from.
-      defp append(acc, part) do
-        cap = if acc.left == 0, do: 1, else: Helyx.Search.budget() + 3
-        n = min(byte_size(part), cap - byte_size(acc.partial))
-        %{acc | partial: acc.partial <> binary_part(part, 0, n)}
-      end
+    def finish(%{partial: ""} = acc), do: acc
 
-      defp finish(%{partial: ""} = acc), do: acc
+    def finish(%{partial: raw} = acc) do
+      line = Helyx.Search.line(acc.kind, String.trim_leading(raw, "./"))
+      bytes = acc.bytes - byte_size(line) - if(acc.lines == [], do: 0, else: 1)
+      acc = %{acc | partial: "", count: acc.count + 1}
 
-      defp finish(%{partial: raw} = acc) do
-        line = Helyx.Search.line(acc.kind, String.trim_leading(raw, "./"))
-        bytes = acc.bytes - byte_size(line) - if(acc.lines == [], do: 0, else: 1)
-        acc = %{acc | partial: "", count: acc.count + 1}
-
-        if bytes < 0 or acc.left == 0 do
-          %{acc | left: 0}
-        else
-          %{acc | left: acc.left - 1, bytes: bytes, lines: [line | acc.lines]}
-        end
+      if bytes < 0 or acc.left == 0 do
+        %{acc | left: 0}
+      else
+        %{acc | left: acc.left - 1, bytes: bytes, lines: [line | acc.lines]}
       end
     end
   end
 
-  defp run_rg(rg, args, cwd, kind, limit) do
+  defp run_rg(rg, args, cwd, kind, limit, deadline_ms) do
+    deadline = System.monotonic_time(:millisecond) + deadline_ms
     output = %Output{kind: kind, left: limit, bytes: budget()}
 
-    task =
-      Task.async(fn -> System.cmd(rg, args, cd: cwd, stderr_to_stdout: true, into: output) end)
+    case Helyx.Watchdog.start([rg | args], cwd, nil, deadline: deadline, hold: false) do
+      {:error, reason} ->
+        {:error, reason}
 
-    case Task.yield(task, @deadline_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {result, 0}} -> {:ok, format(result)}
-      {:ok, {_, 1}} -> {:ok, "no match"}
-      {:ok, {result, _code}} -> {:error, String.trim(format(result))}
-      nil -> {:error, "search timed out after #{@deadline_ms} ms"}
+      {:started, port, pre, handles} ->
+        try do
+          case read_rg(port, Output.push(output, pre), deadline) do
+            {:exit, result, 0} ->
+              release(handles, :deliver)
+              {:ok, format(Output.finish(result))}
+
+            {:exit, _result, 1} ->
+              release(handles, :deliver)
+              {:ok, "no match"}
+
+            {:exit, result, _code} ->
+              release(handles, :deliver)
+              {:error, String.trim(format(Output.finish(result)))}
+
+            :timeout ->
+              release(handles, :cancel)
+              {:error, "search timed out after #{deadline_ms} ms"}
+          end
+        after
+          Helyx.Watchdog.close(port)
+          flush_port(port)
+        end
+    end
+  end
+
+  # Check the deadline before receiving so queued port messages cannot starve the timeout.
+  defp read_rg(port, output, deadline) do
+    case deadline - System.monotonic_time(:millisecond) do
+      left when left <= 0 ->
+        :timeout
+
+      left ->
+        receive do
+          {^port, {:data, data}} -> read_rg(port, Output.push(output, data), deadline)
+          {^port, {:exit_status, status}} -> {:exit, output, status}
+        after
+          left -> :timeout
+        end
+    end
+  end
+
+  defp release(handles, mode) do
+    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
+    _held = Helyx.Watchdog.Group.release(handles, mode, deadline)
+    :ok
+  rescue
+    ErlangError -> :ok
+  end
+
+  defp flush_port(port) do
+    receive do
+      {^port, _} -> flush_port(port)
+    after
+      0 -> :ok
     end
   end
 

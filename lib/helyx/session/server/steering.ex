@@ -7,7 +7,7 @@ defmodule Helyx.Session.Server.Steering do
   alias Helyx.Message
   alias Helyx.Session.{Hands, Id, Queue, Turn}
   alias Helyx.Session.Server.Flow.Live
-  alias Helyx.Session.Server.{Records, State}
+  alias Helyx.Session.Server.{Records, State, TurnInactivity}
 
   def queue(%State{} = state, key, message) do
     case Queue.push(state.queue, key, message) do
@@ -77,13 +77,19 @@ defmodule Helyx.Session.Server.Steering do
     steer_id = Id.new()
     text = Message.text(Queue.plain(entry))
     from = ask(state, pid, {:steer, turn.id, steer_id, text}, :reply)
-    %{state | queue: Queue.sent(state.queue, from, steer_id, entry)}
+    TurnInactivity.touch(%{state | queue: Queue.sent(state.queue, from, steer_id, entry)})
   end
 
   def take(state, steer_id), do: send_ends(put(state, Queue.take(state.queue, steer_id)))
 
-  def answer(state, from, reply),
-    do: send_ends(put(state, Queue.answer(state.queue, from, reply, open?(state))))
+  def answer(state, from, reply) do
+    accepted? =
+      reply == :ok and
+        Enum.any?(state.queue.sent, &(&1.from == from and &1.status == :pending))
+
+    state = if accepted?, do: TurnInactivity.touch(state), else: state
+    send_ends(put(state, Queue.answer(state.queue, from, reply, open?(state))))
+  end
 
   def abort(state), do: put(state, Queue.abort(state.queue))
 
