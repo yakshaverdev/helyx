@@ -38,6 +38,10 @@ ADR 0015 §6 and ADR 0017 §2 keep iOS on native SwiftUI in `clients/ios/`. That
 ## Consequences
 
 - `clients/mobile/` owns its own `package.json` and Expo config. The native module builds `clients/rust/ffi` for the iOS and Android targets. `clients/rust/` stays free of mobile SDK dependencies, and its tests still run on Linux.
-- `clients/ios/` stays as a reference template until `clients/mobile/` reaches v1 parity. Then it can be retired.
+- `clients/ios/` was kept briefly as a reference template and retired on 2026-12-20 once `clients/mobile/` surpassed it in parity.
 - Pairing uses one format on every client: the desktop shows `helyx://pair?link=<percent-encoded helyx-pair:1:...>` as a QR code (`pair.create`), and the mobile app reads it with `parse_link` of `clients/rust/ffi`.
 - The server needs a bundle service for the signed JavaScript bundles and a record of the last known good bundle. This is new work, not part of this ADR.
+
+## Retirement update (2026-12-20)
+
+The slice-1 SwiftUI prototype in `clients/ios/` and its `.gitignore` rules have been removed. `clients/mobile/` (Expo / React Native over `clients/rust/ffi`) is the sole mobile client.

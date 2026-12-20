@@ -65,4 +65,4 @@ Goal: Safe rewind, drop-in shell, and live simulator/browser verification.
 
 - `Helyx.Voice` **TTS / Read Aloud** (Kokoro / Qwen3-TTS local GGUF + system/cloud voices + mobile background playback).
 - **File Tree & Quick Viewer** drawer tab in `apps/coding_agent`.
-- **`apps/coding_agent/clients/ios`:** Product views (Diff drawer, Worktree controls, Device viewer) composed over the SwiftUI bare shell.
+- **`clients/mobile/src/products/coding_agent`:** Product views (Changes/Diff sheet, Worktree/branch controls, Context strip, Settings) composed over the Expo/React Native bare shell (ADR 0018).
