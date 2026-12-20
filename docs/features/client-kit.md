@@ -116,9 +116,9 @@ The client side of the pairing is this kit (#956). The server side is `docs/feat
 
 Not built: the keychain store, the paste field of the window, and the phone UI.
 
-## The iOS app
+## The mobile app
 
-`clients/ios/` is the SwiftUI app of #919, slice 1 (`docs/features/ios-app.md`): it draws the snapshot of one `Connection`, and every rule that the desktop app also makes stays in Rust. The bindings expose typed `BlockView`s directly on `Ask`, `Shown`, and tool result `ui_blocks`, accept typed `AskAnswer` in `Connection::answer`, and compute `SessionState.answering` (the oldest open ask of a kind the host reads, matching `app/src/ask.rs`). The tests are `ffi/tests/blocks.rs`.
+The active mobile client is the Expo / React Native app in `clients/mobile/` (ADR 0018), wrapping `clients/rust/ffi` via `clients/mobile/modules/helyx-ffi/` for iOS and Android (the earlier slice-1 SwiftUI prototype in `clients/ios/` was retired on 2026-12-20). Every wire rule stays in Rust: the bindings expose typed `BlockView`s directly on `Ask`, `Shown`, and tool result `ui_blocks`, accept typed `AskAnswer` in `Connection::answer`, and compute `SessionState.answering` (the oldest open ask of a kind the host reads). The tests are `ffi/tests/blocks.rs`.
 
 ## Pairing
 
@@ -250,7 +250,7 @@ Decided while building #931, for the owner:
 
 ## Out of scope
 
-- The rest of the iOS app (#919), whose slice 1 is `clients/ios/` (`docs/features/ios-app.md`): pairing and TLS to a remote server (#956), push, the board, the bare shell, over-the-air install, and an icon set. The Android app and the web client are follow-up tickets (the web client is a Phoenix client).
+- The rest of the original SwiftUI iOS prototype (#919, whose slice 1 was `clients/ios/`, retired on 2026-12-20 in favor of the Expo/React Native mobile app in `clients/mobile/` per ADR 0018). The web client is a separate follow-up (Phoenix client).
 - Hub auth: after #869.
 - A client extension point.
 - Any server change.

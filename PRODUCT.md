@@ -8,7 +8,7 @@
 
 adaptive
 
-The desktop client is a Tauri v2 app with a React and TypeScript interface (`clients/desktop`, ADR 0017). The iOS client is SwiftUI (`clients/ios`). The two clients share the Rust client kit and one design system (`DESIGN.md`).
+The desktop client is a Tauri v2 app with a React and TypeScript interface (`clients/desktop`, ADR 0017). The mobile client is an Expo / React Native app for iOS and Android (`clients/mobile`, ADR 0018). Both clients share the Rust client kit and one design system (`DESIGN.md`).
 
 ## Users
 

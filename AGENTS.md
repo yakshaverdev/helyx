@@ -32,7 +32,6 @@ apps/<name>/       Products, one Mix project each
 clients/rust/      Shared Rust client kit (`core`, `net`, `ffi`)
 clients/desktop/   Tauri v2 desktop app (`src/` React/TS UI, `src-tauri/` Rust bridge)
 clients/mobile/    Expo/React Native iOS + Android app (`modules/helyx-ffi/` wraps `clients/rust/ffi`)
-clients/ios/       SwiftUI iOS client (reference template until `clients/mobile/` reaches v1)
 ```
 
 ## Commands

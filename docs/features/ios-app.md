@@ -1,5 +1,7 @@
 # The iOS app
 
+> **Historical (retired 2026-12-20):** The slice-1 SwiftUI prototype in `clients/ios/` was removed per [ADR 0018](../adr/0018-mobile-shell-expo-rn.md); the active iOS and Android client lives in `clients/mobile/`.
+
 Ticket #919, part of #853 and ADR 0015. Slice 1: the owner's iPhone app over the Rust client kit, first in the Simulator against a server on the same Mac. This doc holds the goal, the views, the surface that the app needs, and the bounds. The decisions of the shared client are in `docs/features/client-kit.md` and the ADRs; this doc states only what the iPhone app adds.
 
 ## Goal

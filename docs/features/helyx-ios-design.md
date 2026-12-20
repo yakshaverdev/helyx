@@ -1,8 +1,8 @@
 # Helyx Code for iOS: the Quiet Board on the iPhone
 
-**Status:** design for alignment. No Swift code changes with this doc.
+**Status:** active mobile design reference for `clients/mobile/` (ADR 0018). The earlier SwiftUI prototype in `clients/ios/` was retired on 2026-12-20.
 
-This doc is the design of the iPhone client in `clients/ios/`. It moves the Quiet Board of `DESIGN.md` to a 390 pt screen. The words come from `CONTEXT.md`. The interactive comp is `docs/features/helyx-ios-comp.html`. When this doc and the comp disagree, correct the one that is wrong.
+This doc is the design of the mobile client (originally drafted for `clients/ios/` and now implemented in `clients/mobile/`). It moves the Quiet Board of `DESIGN.md` to a 390 pt screen. The words come from `CONTEXT.md`. The interactive comp is `docs/features/helyx-ios-comp.html`. When this doc and the comp disagree, correct the one that is wrong.
 
 The client of today is a first slice (`docs/features/ios-app.md`): a system `List` of live and saved sessions, a transcript, an ask, and a server form. This design keeps its architecture and replaces its views.
 
