@@ -9,6 +9,8 @@ defmodule Helyx.Session.Server.Records do
   alias Helyx.Session.{HookEntry, Id, Transcript, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Settle, State, UIBlocks}
 
+  @max_pending 256
+
   def append_user(state, %Message{role: :user, id: id} = user) do
     state =
       case state.phase do
@@ -237,117 +239,109 @@ defmodule Helyx.Session.Server.Records do
     end
   catch
     :exit, reason ->
-      retry_after_exit(state, handle, append, msg_id, reason)
+      retry_after_exit(state, handle, {append, msg_id}, reason)
   end
 
-  defp persist(%State{save: {:stopped, from, handle}} = state, append, msg_id) do
-    case recover(state, from, handle, append, msg_id) do
+  defp persist(%State{save: {:stopped, from, handle, pending}} = state, append, msg_id) do
+    case recover(state, handle, pending ++ [{append, msg_id}]) do
       {:ok, fresh} ->
         Logger.info("session store recovered; persistence resumed")
-        %{state | save: {:saving, fresh}}
+        state = %{state | save: {:saving, fresh}}
 
-      {:error, _reason} ->
-        %{state | save: {:stopped, from}}
+        emit(state, turn_id(state.phase), :notice, %{
+          text: "the session store recovered; saving resumed"
+        })
+
+      {:error, reason} ->
+        stop_saving_at(state, from, stop_cause(reason), Helyx.Reason.text(reason))
+
+      {:exit, exit_reason, _partial_handle, remaining} when length(remaining) > @max_pending ->
+        stop_saving_at(
+          state,
+          from,
+          "the session store stayed unavailable",
+          Helyx.Reason.text(exit_reason)
+        )
+
+      {:exit, _exit_reason, partial_handle, remaining} ->
+        %{state | save: {:stopped, from, partial_handle, remaining}}
     end
-  catch
-    :exit, _reason ->
-      state
   end
 
   defp persist(state, _append, _msg_id), do: state
 
-  defp retry_after_exit(state, handle, append, msg_id, exit_reason) do
-    from = length(state.transcript)
-
-    case recover(state, from, handle, append, msg_id) do
+  defp retry_after_exit(state, handle, entry, exit_reason) do
+    case recover(state, handle, [entry]) do
       {:ok, fresh} ->
         %{state | save: {:saving, fresh}}
 
       {:error, reason} ->
-        stop_saving(state, "the session store could not be written", Helyx.Reason.text(reason))
-    end
-  catch
-    :exit, _retry_reason ->
-      suspend_saving(
-        state,
-        handle,
-        "the session store could not be written",
-        Helyx.Reason.text(exit_reason)
-      )
-  end
+        stop_saving(state, stop_cause(reason), Helyx.Reason.text(reason))
 
-  defp recover(%State{} = state, from, %Store{} = handle, append, msg_id) do
-    with {:ok, fresh, replay_from} <- ensure_session(state, handle, from),
-         missed = Enum.drop(state.transcript, replay_from),
-         {:ok, stored_ids} <- stored_message_ids(fresh, missed, msg_id),
-         {:ok, fresh} <- replay_missed(fresh, missed, stored_ids) do
-      maybe_append(fresh, append, msg_id, stored_ids)
+      {:exit, _retry_reason, partial_handle, remaining} ->
+        suspend_saving(
+          state,
+          partial_handle,
+          remaining,
+          "the session store could not be written",
+          Helyx.Reason.text(exit_reason)
+        )
     end
   end
 
-  defp ensure_session(%State{} = state, %Store{} = handle, from) do
-    store = Helyx.Core.store(state.core)
-    model = ModelRef.to_string(state.model)
+  defp recover(%State{} = state, %Store{} = handle, pending) do
+    fresh = %{handle | store: Helyx.Core.store(state.core)}
 
-    case Store.create_session(store, state.id, state.cwd, model, state.parent) do
-      {:ok, fresh} -> {:ok, fresh, 0}
-      {:error, {:create_failed, :eexist}} -> {:ok, %{handle | store: store}, from}
+    try do
+      case Store.find(fresh.store, state.id) do
+        {:ok, _meta} -> replay_pending(fresh, pending)
+        {:error, reason} -> {:error, reason}
+      end
+    catch
+      :exit, reason -> {:exit, reason, fresh, pending}
+    end
+  end
+
+  defp stop_cause(:not_found), do: "the session was removed from the store"
+  defp stop_cause(_reason), do: "the session store could not be written"
+
+  defp replay_pending(handle, []), do: {:ok, handle}
+
+  defp replay_pending(handle, [{append, msg_id} | rest] = pending) do
+    case replay_entry(handle, append, msg_id) do
+      {:ok, next} -> replay_pending(next, rest)
       {:error, reason} -> {:error, reason}
     end
+  catch
+    :exit, reason -> {:exit, reason, handle, pending}
   end
 
-  defp stored_message_ids(_handle, [], nil), do: {:ok, MapSet.new()}
-
-  defp stored_message_ids(%Store{store: store, session_id: id}, _missed, _msg_id) do
-    with {:ok, entries} <- Store.list_entries(store, session_id: id) do
-      ids =
-        for %{type: "message", payload: %{"id" => msg_id}} <- entries,
-            is_binary(msg_id),
-            into: MapSet.new(),
-            do: msg_id
-
-      {:ok, ids}
+  defp replay_entry(handle, append, msg_id) when is_binary(msg_id) do
+    case Store.has_message_id?(handle.store, handle.session_id, msg_id) do
+      {:ok, true} -> {:ok, handle}
+      {:ok, false} -> append.(handle)
+      {:error, _} = error -> error
     end
   end
 
-  defp replay_missed(handle, missed, stored_ids) do
-    Enum.reduce_while(missed, {:ok, handle}, fn msg, {:ok, acc} ->
-      replay_message(acc, msg, stored_ids)
-    end)
-  end
-
-  defp replay_message(handle, msg, stored_ids) do
-    if is_binary(msg.id) and MapSet.member?(stored_ids, msg.id) do
-      {:cont, {:ok, handle}}
-    else
-      case Store.append_message(handle, msg) do
-        {:ok, next} -> {:cont, {:ok, next}}
-        {:error, _} = error -> {:halt, error}
-      end
-    end
-  end
-
-  defp maybe_append(handle, append, msg_id, stored_ids) do
-    if is_binary(msg_id) and MapSet.member?(stored_ids, msg_id) do
-      {:ok, handle}
-    else
-      append.(handle)
-    end
-  end
+  defp replay_entry(handle, append, nil), do: append.(handle)
 
   # Disable persistence for the rest of the session after a permanent store write failure.
-  defp stop_saving(%State{save: {:saving, _file}} = state, cause, detail) do
+  defp stop_saving(%State{} = state, cause, detail),
+    do: stop_saving_at(state, length(state.transcript), cause, detail)
+
+  defp stop_saving_at(%State{} = state, from, cause, detail) do
     Logger.warning("#{cause}, persistence off: #{detail}")
     text = cause <> "; the rest of this session is not saved"
-    state = %{state | save: {:stopped, length(state.transcript)}}
+    state = %{state | save: {:stopped, from}}
     emit(state, turn_id(state.phase), :notice, %{text: text})
   end
 
-  # Pause persistence after a Store process exit, keeping the handle so later appends can recover.
-  defp suspend_saving(%State{save: {:saving, _file}} = state, handle, cause, detail) do
+  # Pause persistence after a Store process exit, keeping the handle and pending entries for recovery.
+  defp suspend_saving(%State{save: {:saving, _file}} = state, handle, pending, cause, detail) do
     Logger.warning("#{cause}, persistence paused until store recovers: #{detail}")
-    text = cause <> "; the rest of this session is not saved"
-    state = %{state | save: {:stopped, length(state.transcript), handle}}
+    text = cause <> "; saving is temporarily paused until the store recovers"
+    state = %{state | save: {:stopped, length(state.transcript), handle, pending}}
     emit(state, turn_id(state.phase), :notice, %{text: text})
   end
 
@@ -356,7 +350,7 @@ defmodule Helyx.Session.Server.Records do
       case state.save do
         {:saving, _file} -> nil
         {:stopped, from} -> from
-        {:stopped, from, _handle} -> from
+        {:stopped, from, _handle, _pending} -> from
         :never -> 0
       end
 

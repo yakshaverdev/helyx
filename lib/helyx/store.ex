@@ -271,7 +271,7 @@ defmodule Helyx.Store do
     GenServer.call(store, {:append_entry, session_id, type, payload, meta, opts}, :infinity)
   end
 
-  @doc "Deletes a session, its entries, and its full-text search rows."
+  @doc "Deletes a session, its descendant child sessions, their entries, and their full-text search rows."
   @spec delete_session(GenServer.server(), String.t()) ::
           :ok | {:error, :invalid_id | :not_found | term()}
   def delete_session(store, id) do
@@ -281,6 +281,17 @@ defmodule Helyx.Store do
       {:error, :invalid_id}
     end
   end
+
+  @doc "Returns whether `session_id` already has a message entry with `message_id`."
+  @spec has_message_id?(server_or_db(), String.t(), String.t()) ::
+          {:ok, boolean()} | {:error, term()}
+  def has_message_id?(db, session_id, message_id)
+      when is_reference(db) and is_binary(session_id) and is_binary(message_id),
+      do: do_has_message_id?(db, session_id, message_id)
+
+  def has_message_id?(store, session_id, message_id)
+      when is_binary(session_id) and is_binary(message_id),
+      do: GenServer.call(store, {:has_message_id, session_id, message_id}, :infinity)
 
   @doc "Appends one completed message to the session."
   @spec append_message(t(), Message.t(), keyword()) :: {:ok, t()} | {:error, term()}
@@ -421,7 +432,7 @@ defmodule Helyx.Store do
   @spec find(server_or_db(), String.t()) ::
           {:ok, session_meta()} | {:error, :not_found | :invalid_id | term()}
   def find(db, id) when is_reference(db), do: do_find(db, id)
-  def find(store, id), do: read(store, fn db, _dir -> do_find(db, id) end, {:find, id})
+  def find(store, id), do: GenServer.call(store, {:find, id}, :infinity)
 
   @doc """
   Returns one keyset-paginated page of saved top-level sessions (those with at
@@ -484,12 +495,10 @@ defmodule Helyx.Store do
     do: do_search(db, match, cwd, limit, scope)
 
   defp run_search(store, match, cwd, limit, scope) do
-    encoded_scope = encode_search_scope(scope)
-
     read(
       store,
-      fn db, _dir -> do_search(db, match, cwd, limit, encoded_scope) end,
-      {:search, match, cwd, limit, encoded_scope}
+      fn db, _dir -> do_search(db, match, cwd, limit, scope) end,
+      {:search, match, cwd, limit, scope}
     )
   end
 
@@ -591,7 +600,7 @@ defmodule Helyx.Store do
       transaction(state.db, fn ->
         with :ok <- do_create_session(state.db, id, cwd, model, parent, now: mtime),
              :ok <- import_entries(state.db, state.stmts, id, mtime, entries),
-             {:ok, _} <- do_load_session(state.db, self(), state.dir, id, cwd),
+             {:ok, _} <- do_load_session_in_tx(state.db, self(), state.dir, id, cwd),
              do: :ok
       end)
 
@@ -613,6 +622,10 @@ defmodule Helyx.Store do
 
   def handle_call({:delete_session, id}, _from, state) do
     {:reply, do_delete_session(state.db, id), state}
+  end
+
+  def handle_call({:has_message_id, session_id, message_id}, _from, state) do
+    {:reply, do_has_message_id?(state.db, session_id, message_id), state}
   end
 
   def handle_call({:load_session, store, id, cwd}, _from, state) do
@@ -813,7 +826,7 @@ defmodule Helyx.Store do
   end
 
   defp readonly_dir(store) do
-    with pid when is_pid(pid) <- GenServer.whereis(store),
+    with pid when is_pid(pid) and node(pid) == node() <- GenServer.whereis(store),
          {{:dictionary, :helyx_store_dir}, dir} when is_binary(dir) <-
            :erlang.process_info(pid, {:dictionary, :helyx_store_dir}) do
       dir
@@ -854,7 +867,16 @@ defmodule Helyx.Store do
   end
 
   defp delete_session_row(db, id) do
-    with :ok <- run_sql(db, "DELETE FROM sessions WHERE id = ?1", [id]),
+    sql = """
+    WITH RECURSIVE tree(id) AS (
+      VALUES(?1)
+      UNION
+      SELECT s.id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+    )
+    DELETE FROM sessions WHERE id IN (SELECT id FROM tree)
+    """
+
+    with :ok <- run_sql(db, sql, [id]),
          {:ok, count} <- Sqlite3.changes(db) do
       if count > 0, do: :ok, else: {:error, :not_found}
     end
@@ -929,6 +951,20 @@ defmodule Helyx.Store do
       end
     else
       {:error, :invalid_id}
+    end
+  end
+
+  defp do_has_message_id?(db, session_id, message_id) do
+    sql = """
+    SELECT 1 FROM session_entries
+    WHERE session_id = ?1 AND type = 'message' AND json_extract(payload, '$.id') = ?2
+    LIMIT 1
+    """
+
+    case query_all(db, sql, [session_id, message_id]) do
+      {:ok, [[1]]} -> {:ok, true}
+      {:ok, []} -> {:ok, false}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -1165,30 +1201,35 @@ defmodule Helyx.Store do
     end
   end
 
-  defp encode_search_scope({kind, ids})
-       when kind in [:only, :except] and is_list(ids) and ids != [],
-       do: {kind, JSON.encode!(ids)}
-
-  defp encode_search_scope(scope), do: scope
-
   # Bind the entire id set as one parameter, independent of SQLite's variable limit.
   defp search_filter(:all, args), do: {"", args}
   defp search_filter({:except, []}, args), do: {"", args}
 
-  defp search_filter({kind, json}, args) when kind in [:only, :except] and is_binary(json) do
+  defp search_filter({kind, ids}, args) when kind in [:only, :except] do
     operator = if kind == :only, do: "IN", else: "NOT IN"
 
     {"AND session_id #{operator} (SELECT value FROM json_each(?#{length(args) + 1}))",
-     args ++ [json]}
-  end
-
-  defp search_filter({kind, ids}, args) when kind in [:only, :except] do
-    search_filter({kind, JSON.encode!(ids)}, args)
+     args ++ [JSON.encode!(ids)]}
   end
 
   # -- Session loading and folding --
 
+  # Read metadata and entries in a single DEFERRED snapshot so a concurrent
+  # delete_session/2 can never yield stale metadata paired with an empty transcript.
   defp do_load_session(db, store, dir, id, cwd) do
+    with {:ok, {meta, checked_cwd, rows}} <-
+           read_transaction(db, fn -> load_session_rows(db, id, cwd) end) do
+      fold_rows(rows, meta, store, dir, checked_cwd)
+    end
+  end
+
+  defp do_load_session_in_tx(db, store, dir, id, cwd) do
+    with {:ok, {meta, checked_cwd, rows}} <- load_session_rows(db, id, cwd) do
+      fold_rows(rows, meta, store, dir, checked_cwd)
+    end
+  end
+
+  defp load_session_rows(db, id, cwd) do
     with {:ok, meta} <- do_find(db, id),
          {:ok, _id, checked_cwd} <- match_cwd(meta.id, meta.cwd, cwd),
          {:ok, rows} <-
@@ -1197,7 +1238,7 @@ defmodule Helyx.Store do
              "SELECT type, payload FROM session_entries WHERE session_id = ?1 ORDER BY seq ASC",
              [id]
            ) do
-      fold_rows(rows, meta, store, dir, checked_cwd)
+      {:ok, {meta, checked_cwd, rows}}
     end
   end
 
@@ -1427,6 +1468,22 @@ defmodule Helyx.Store do
   defp now_unix, do: max(System.os_time(:second), 0)
 
   # -- Low-level SQLite helpers --
+
+  defp read_transaction(db, fun) do
+    case Sqlite3.execute(db, "BEGIN DEFERRED") do
+      :ok ->
+        try do
+          fun.()
+        after
+          if Sqlite3.execute(db, "COMMIT") != :ok do
+            _ = Sqlite3.execute(db, "ROLLBACK")
+          end
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
 
   defp transaction(db, fun) do
     case Sqlite3.execute(db, "BEGIN IMMEDIATE") do

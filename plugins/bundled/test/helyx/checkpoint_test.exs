@@ -135,6 +135,50 @@ defmodule Helyx.CheckpointTest do
     assert {:ok, [%{turn_id: "other"}]} = Checkpoint.list(repo, "s2", hold: false)
   end
 
+  test "prune refuses to delete any refs when the ref listing is truncated", %{
+    repo: repo,
+    tmp_dir: dir
+  } do
+    assert {:ok, %{sha: sha}} = Checkpoint.capture(repo, "s1", "seed", hold: false)
+
+    # Create enough long checkpoint refs pointing to the seed commit to exceed the 256 KiB listing cap.
+    updates_file = Path.join(dir, "ref-updates.txt")
+
+    updates =
+      for i <- 1..1_300 do
+        id = String.duplicate("x", 110) <> Integer.to_string(i)
+        "create refs/helyx/checkpoints/s1/#{id} #{sha}\n"
+      end
+
+    File.write!(updates_file, updates)
+
+    {_, 0} =
+      System.cmd(
+        "sh",
+        ["-c", ~s(git -C "$1" update-ref --stdin < "$2"), "--", repo, updates_file],
+        stderr_to_stdout: true
+      )
+
+    before_count =
+      repo
+      |> git!(["for-each-ref", "--format=%(refname)", "refs/helyx/checkpoints/s1/"])
+      |> String.split("\n", trim: true)
+      |> length()
+
+    assert before_count == 1_301
+
+    assert {:error, "too many checkpoints to prune safely"} =
+             Checkpoint.prune(repo, "s1", keep: 5, hold: false)
+
+    after_count =
+      repo
+      |> git!(["for-each-ref", "--format=%(refname)", "refs/helyx/checkpoints/s1/"])
+      |> String.split("\n", trim: true)
+      |> length()
+
+    assert after_count == before_count
+  end
+
   test "bad ids, missing refs, and non-git folders give errors", %{repo: repo, tmp_dir: dir} do
     for id <- ["", "..", "a..b", ".x", "a/b", "x.lock", "a b", "x."] do
       assert {:error, _text} = Checkpoint.capture(repo, id, "t1", hold: false), id

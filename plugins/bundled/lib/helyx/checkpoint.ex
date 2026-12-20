@@ -62,8 +62,9 @@ defmodule Helyx.Checkpoint do
   @spec list(Path.t(), String.t(), keyword()) :: {:ok, [checkpoint()]} | {:error, String.t()}
   def list(cwd, session_id, opts \\ []) do
     with :ok <- check_id(session_id),
-         {:ok, repo} <- repository(cwd, opts) do
-      refs(repo.top, session_id, opts)
+         {:ok, repo} <- repository(cwd, opts),
+         {:ok, checkpoints, _truncated?} <- refs(repo.top, session_id, opts) do
+      {:ok, checkpoints}
     end
   end
 
@@ -136,23 +137,31 @@ defmodule Helyx.Checkpoint do
   """
   @spec prune(Path.t(), String.t(), keyword()) :: :ok | {:error, String.t()}
   def prune(cwd, session_id, opts \\ []) do
-    case Keyword.get(opts, :keep, 0) do
-      keep when keep in [nil, :infinity] ->
-        with :ok <- check_id(session_id),
-             {:ok, _repo} <- repository(cwd, opts),
-             do: :ok
+    with {:ok, keep} <- check_keep(Keyword.get(opts, :keep, 0)),
+         :ok <- check_id(session_id),
+         {:ok, repo} <- repository(cwd, opts) do
+      prune_refs(repo.top, session_id, keep, opts)
+    end
+  end
 
-      keep when is_integer(keep) and keep >= 0 ->
-        with :ok <- check_id(session_id),
-             {:ok, repo} <- repository(cwd, opts),
-             {:ok, checkpoints} <- refs(repo.top, session_id, opts) do
-          checkpoints
-          |> Enum.drop(keep)
-          |> Enum.reduce_while(:ok, &delete_ref(repo.top, &1, &2, opts))
-        end
+  defp check_keep(keep) when keep in [nil, :infinity], do: {:ok, :none}
+  defp check_keep(keep) when is_integer(keep) and keep >= 0, do: {:ok, keep}
+  defp check_keep(other), do: {:error, "invalid :keep option: #{inspect(other)}"}
 
-      other ->
-        {:error, "invalid :keep option: #{inspect(other)}"}
+  defp prune_refs(_top, _session_id, :none, _opts), do: :ok
+
+  defp prune_refs(top, session_id, keep, opts) do
+    case refs(top, session_id, opts) do
+      {:ok, _checkpoints, true} ->
+        {:error, "too many checkpoints to prune safely"}
+
+      {:ok, checkpoints, false} ->
+        checkpoints
+        |> Enum.drop(keep)
+        |> Enum.reduce_while(:ok, &delete_ref(top, &1, &2, opts))
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -279,9 +288,14 @@ defmodule Helyx.Checkpoint do
     format = "%(refname)%09%(objectname)%09%(contents:subject)"
     args = ["for-each-ref", "--format=" <> format, @prefix <> session_id <> "/"]
 
-    with {:ok, out} <- run(top, args, opts, keep: {:head, @list_bytes}) do
+    with {:ok, out} <- run(top, args, opts, keep: {:head, @list_bytes + 1}) do
+      truncated? =
+        byte_size(out) > @list_bytes or (out != "" and not String.ends_with?(out, "\n"))
+
+      lines = out |> String.split("\n") |> Enum.drop(-1)
+
       checkpoints =
-        for line <- String.split(out, "\n", trim: true),
+        for line <- lines,
             [ref, sha, "helyx checkpoint " <> ms] <- [String.split(line, "\t")],
             {ms, ""} <- [Integer.parse(ms)] do
           %{
@@ -292,7 +306,7 @@ defmodule Helyx.Checkpoint do
           }
         end
 
-      {:ok, Enum.sort_by(checkpoints, & &1.created_at, {:desc, DateTime})}
+      {:ok, Enum.sort_by(checkpoints, & &1.created_at, {:desc, DateTime}), truncated?}
     end
   end
 

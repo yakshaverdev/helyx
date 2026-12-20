@@ -27,10 +27,11 @@ defmodule Helyx.Hook.Checkpoint do
   def before_settle(%{cwd: cwd, session_id: session_id, turn_id: turn_id} = settle, opts)
       when is_binary(cwd) and is_list(opts) do
     checkpoint_id = Map.get(settle, :last_user_id) || turn_id
+    keep = Keyword.get(opts, :max_checkpoints, @default_max_checkpoints)
 
-    case Helyx.Checkpoint.capture(cwd, session_id, checkpoint_id, hold: false) do
-      {:ok, _} -> maybe_prune(cwd, session_id, max_checkpoints(opts))
-      {:error, _} -> :ok
+    with {:ok, _} <- Helyx.Checkpoint.capture(cwd, session_id, checkpoint_id, hold: false),
+         false <- keep in [nil, :infinity] do
+      _ = Helyx.Checkpoint.prune(cwd, session_id, keep: keep, hold: false)
     end
 
     :settle
@@ -38,20 +39,5 @@ defmodule Helyx.Hook.Checkpoint do
 
   def before_settle(_settle, _opts), do: :settle
 
-  defp maybe_prune(cwd, session_id, max) when is_integer(max) and max >= 0 do
-    _ = Helyx.Checkpoint.prune(cwd, session_id, keep: max, hold: false)
-    :ok
-  end
-
-  defp maybe_prune(_cwd, _session_id, _max), do: :ok
-
   defp env, do: Application.get_env(:helyx_plugins, :checkpoint_hook, [])
-
-  defp max_checkpoints(opts) do
-    if Keyword.keyword?(opts) do
-      Keyword.get(opts, :max_checkpoints, @default_max_checkpoints)
-    else
-      @default_max_checkpoints
-    end
-  end
 end

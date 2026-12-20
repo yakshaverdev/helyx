@@ -425,7 +425,7 @@ defmodule Helyx.StoreTest do
       assert length(entries) == 21
     end
 
-    test "find, list_saved, load_session, and search do not block behind a busy Store writer", %{
+    test "list_saved, load_session, and search do not block behind a busy Store writer", %{
       store: store
     } do
       id = Id.new()
@@ -435,13 +435,48 @@ defmodule Helyx.StoreTest do
       :ok = :sys.suspend(store)
 
       try do
-        assert {:ok, %{id: ^id, cwd: "/repo"}} = Store.find(store, id)
         assert {:ok, [%SessionSummary{id: ^id}], nil} = Store.list_saved(store, :all, 10)
         assert {:ok, %{id: ^id, messages: [_]}} = Store.load_session(store, id, "/repo")
         assert {:ok, [%{session_id: ^id}]} = Store.search(store, "nonblocking")
       after
         :ok = :sys.resume(store)
       end
+
+      assert {:ok, %{id: ^id, cwd: "/repo"}} = Store.find(store, id)
+    end
+
+    test "load_session reads metadata and entries in a single snapshot under concurrent delete",
+         %{
+           store: store
+         } do
+      ids =
+        for i <- 1..15 do
+          id = Id.new()
+          {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+          handle = SessionFile.append_message(handle, Message.user("msg #{i}a"))
+          SessionFile.append_message(handle, Message.user("msg #{i}b"))
+          id
+        end
+
+      deleter =
+        Task.async(fn ->
+          Enum.each(ids, &Store.delete_session(store, &1))
+        end)
+
+      readers =
+        for _ <- 1..3 do
+          Task.async(fn ->
+            for _ <- 1..5, id <- ids do
+              case Store.load_session(store, id, "/repo") do
+                {:ok, %{messages: [_, _]}} -> :ok
+                {:error, :not_found} -> :ok
+                other -> flunk("inconsistent load_session result: #{inspect(other)}")
+              end
+            end
+          end)
+        end
+
+      Task.await_many([deleter | readers], 10_000)
     end
 
     test "in-memory stores fall back to the GenServer for reads" do
@@ -545,6 +580,60 @@ defmodule Helyx.StoreTest do
       # Missing and invalid ids return explicit errors.
       assert {:error, :not_found} = Store.delete_session(store, s1)
       assert {:error, :invalid_id} = Store.delete_session(store, "../bad")
+    end
+
+    test "delete_session cascades to child and grandchild sessions, their entries, and FTS rows",
+         %{store: store, dir: dir} do
+      parent_id = Id.new()
+      {:ok, ph} = Store.create_session(store, parent_id, "/repo", "test/ok")
+      SessionFile.append_message(ph, Message.user("parent cascade needle"))
+
+      child_parent = %{session_id: parent_id, call_id: "c1"}
+      child_id = Id.child(parent_id, "c1")
+      {:ok, ch} = Store.create_session(store, child_id, "/repo", "test/ok", child_parent)
+      SessionFile.append_message(ch, Message.user("child cascade needle"))
+
+      grandchild_parent = %{session_id: child_id, call_id: "c2"}
+      grandchild_id = Id.child(child_id, "c2")
+
+      {:ok, gch} =
+        Store.create_session(store, grandchild_id, "/repo", "test/ok", grandchild_parent)
+
+      SessionFile.append_message(gch, Message.user("grandchild cascade needle"))
+
+      assert :ok = Store.delete_session(store, parent_id)
+
+      for id <- [parent_id, child_id, grandchild_id] do
+        assert {:error, :not_found} = Store.find(store, id)
+        assert {:ok, []} = Store.list_entries(store, session_id: id)
+      end
+
+      assert {:ok, {:ok, [[0]]}} =
+               Store.with_db(dir, fn db ->
+                 {:ok, stmt} =
+                   Sqlite3.prepare(
+                     db,
+                     "SELECT count(*) FROM session_search WHERE session_id IN (?1, ?2, ?3)"
+                   )
+
+                 try do
+                   :ok = Sqlite3.bind(stmt, [parent_id, child_id, grandchild_id])
+                   Sqlite3.fetch_all(db, stmt)
+                 after
+                   Sqlite3.release(db, stmt)
+                 end
+               end)
+    end
+
+    test "has_message_id? checks message existence without decoding entries", %{store: store} do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+      msg = %{Message.user("ping") | id: Id.new(), origin: %{kind: :user, id: nil}}
+
+      assert {:ok, false} = Store.has_message_id?(store, id, msg.id)
+      {:ok, _} = Store.append_message(handle, msg)
+      assert {:ok, true} = Store.has_message_id?(store, id, msg.id)
+      assert {:ok, false} = Store.has_message_id?(store, id, Id.new())
     end
   end
 end
