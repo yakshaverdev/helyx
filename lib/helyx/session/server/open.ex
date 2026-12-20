@@ -106,7 +106,10 @@ defmodule Helyx.Session.Server.Open do
     end
   end
 
-  defp start_child(%State{core: core} = state, {tools, concurrent, sources}, start) do
+  defp start_child(%State{} = state, {tools, concurrent, sources}, start),
+    do: start_child(state, {tools, concurrent, sources, nil}, start)
+
+  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only}, start) do
     plugins = %{
       model_context:
         state.plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
@@ -114,7 +117,7 @@ defmodule Helyx.Session.Server.Open do
       memory: List.first(Helyx.Core.plugins(core, Helyx.Memory))
     }
 
-    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources)
+    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only)
     session = %{state | plugins: plugins, registry: registry}
 
     DynamicSupervisor.start_child(
@@ -166,6 +169,11 @@ defmodule Helyx.Session.Server.Open do
   end
 
   defp init_hands(state) do
+    disabled = Helyx.Core.disabled_plugins(state.core)
+    registry = Helyx.Session.ToolRegistry.disable(state.registry, disabled)
+    plugins = State.disable_plugins(state.plugins, disabled)
+    state = %{state | registry: registry, plugins: plugins}
+
     instance_id = Id.new()
     # Scope temp folder to instance_id so two Cores with the same session id never collide.
     background_dir = Path.join(System.tmp_dir() || "/tmp", "helyx-" <> instance_id)

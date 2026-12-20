@@ -31,14 +31,34 @@ defmodule Helyx.ProductSupervisorTest do
     opts =
       opts
       |> Keyword.put_new(:on_error, &send(me, {:product_error, &1}))
-      |> Keyword.update(:children, [], fn children ->
-        Enum.map(children, fn
-          Worker -> {Worker, me}
-          other -> other
-        end)
+      |> Keyword.update(:children, [], fn
+        children when is_list(children) ->
+          Enum.map(children, fn
+            Worker -> {Worker, me}
+            other -> other
+          end)
+
+        factory ->
+          factory
       end)
 
     start_supervised!({ProductSupervisor, opts})
+  end
+
+  defmodule ProbeTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "probe_tool"
+
+    @impl true
+    def description, do: "Probe product tool."
+
+    @impl true
+    def parameters, do: %{"type" => "object", "properties" => %{}}
+
+    @impl true
+    def run(_args, _cwd), do: {:ok, "probe ran"}
   end
 
   test "in safe mode no product child runs" do
@@ -114,6 +134,69 @@ defmodule Helyx.ProductSupervisorTest do
     end)
   end
 
+  test "bare start with safe_mode: true skips evaluating a broken child factory" do
+    factory = fn -> raise "broken child factory" end
+    server = start(children: factory, safe_mode: true)
+
+    assert ProductSupervisor.status(server) ==
+             %{mode: :safe, running: false, children: [], last_error: nil}
+
+    capture_log(fn ->
+      assert {:error,
+              {:children_failed, {:exception, %RuntimeError{message: "broken child factory"}}}} =
+               ProductSupervisor.restart_full(server)
+    end)
+
+    assert %{mode: :safe, running: false, last_error: {:start_failed, {:children_failed, _}}} =
+             ProductSupervisor.status(server)
+  end
+
+  test "full start catches a raising child factory and disables product plugins in Core" do
+    core = :"ps_factory_core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, ProbeTool]})
+
+    capture_log(fn ->
+      server =
+        start(
+          core: core,
+          product_plugins: [ProbeTool],
+          children: fn -> raise "factory exploded" end
+        )
+
+      assert %{mode: :safe, running: false, last_error: {:start_failed, {:children_failed, _}}} =
+               ProductSupervisor.status(server)
+    end)
+
+    refute ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+  end
+
+  test "enter_safe_mode/1 and crashes disable product plugins in Core; restart_full/1 re-enables them" do
+    core = :"ps_safe_core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, ProbeTool]})
+
+    server = start(core: core, product_plugins: [ProbeTool], children: [Worker], max_restarts: 0)
+    assert_receive {:worker, pid}
+    assert ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Crash past restart intensity -> enters safe mode AND disables ProbeTool.
+    capture_log(fn ->
+      Process.exit(pid, :kill)
+      assert_receive {:product_error, {:crashed, :shutdown}}
+    end)
+
+    assert %{mode: :safe} = ProductSupervisor.status(server)
+    refute ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Restart full -> re-enables ProbeTool.
+    assert :ok = ProductSupervisor.restart_full(server)
+    assert_receive {:worker, _pid2}
+    assert ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Explicit enter_safe_mode -> disables ProbeTool again.
+    assert :ok = ProductSupervisor.enter_safe_mode(server)
+    refute ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+  end
+
   describe "reload_module/2" do
     setup %{tmp_dir: dir} do
       module = :"Elixir.Helyx.ProductSupervisorTest.Reload#{System.unique_integer([:positive])}"
@@ -169,6 +252,324 @@ defmodule Helyx.ProductSupervisorTest do
         assert ProductSupervisor.reload_module(server, Path.join(dir, "none.ex")) ==
                  {:error, :enoent}
       end)
+    end
+
+    test "refuses reload cleanly when old code is still referenced by a live process", ctx do
+      server = start(safe_mode: true)
+
+      ctx.write.("""
+      def version, do: 1
+      def hold(test) do
+        send(test, {:holding, self()})
+        receive do
+          :release -> :released
+        end
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [mod]} = ProductSupervisor.reload_module(server, ctx.path)
+        assert mod == ctx.module
+      end)
+
+      # Hold a process inside version 1.
+      me = self()
+      holder = spawn(fn -> ctx.module.hold(me) end)
+      ref = Process.monitor(holder)
+      assert_receive {:holding, ^holder}
+
+      # Reload to version 2: version 1 becomes old code, holder stays alive.
+      ctx.write.("def version, do: 2")
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [mod]} = ProductSupervisor.reload_module(server, ctx.path)
+        assert mod == ctx.module
+      end)
+
+      assert ctx.module.version() == 2
+      assert Process.alive?(holder)
+
+      # Attempt reload to version 3 while holder is still in version 1 (old code):
+      # must refuse cleanly without killing holder and leave version 2 active.
+      ctx.write.("def version, do: 3")
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:old_code_in_use, [mod]}} =
+                   ProductSupervisor.reload_module(server, ctx.path)
+
+          assert mod == ctx.module
+        end)
+      end)
+
+      assert Process.alive?(holder)
+      refute_received {:DOWN, ^ref, :process, ^holder, _}
+      assert ctx.module.version() == 2
+
+      # Release the holder so old code can be soft-purged, then reload succeeds.
+      send(holder, :release)
+      assert_receive {:DOWN, ^ref, :process, ^holder, :normal}
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [mod]} = ProductSupervisor.reload_module(server, ctx.path)
+        assert mod == ctx.module
+      end)
+
+      assert ctx.module.version() == 3
+    end
+
+    test "atomic load rejects a batch with @on_load without loading the first module or crashing",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+      server_ref = Process.monitor(server)
+
+      on_load_mod =
+        :"Elixir.Helyx.ProductSupervisorTest.OnLoad#{System.unique_integer([:positive])}"
+
+      on_exit(fn ->
+        :code.purge(on_load_mod)
+        :code.delete(on_load_mod)
+      end)
+
+      batch_path = Path.join(dir, "batch.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(ctx.module)} do
+        def version, do: 2
+      end
+
+      defmodule #{inspect(on_load_mod)} do
+        @on_load :init
+        def init, do: :ok
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:load, reasons}} = ProductSupervisor.reload_module(server, batch_path)
+          assert {on_load_mod, :on_load_not_allowed} in reasons
+        end)
+      end)
+
+      # Supervisor stays alive, first module stays at version 1, second module is not loaded.
+      assert Process.alive?(server)
+      refute_received {:DOWN, ^server_ref, :process, ^server, _}
+      assert ctx.module.version() == 1
+      refute :code.is_loaded(on_load_mod)
+    end
+
+    test "guarded compilation prevents @compile @opts autoload from mutating live code on batch failure",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+
+      broken_mod =
+        :"Elixir.Helyx.ProductSupervisorTest.Broken#{System.unique_integer([:positive])}"
+
+      batch_path = Path.join(dir, "autoload_batch.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(ctx.module)} do
+        @opts [autoload: true]
+        @compile @opts
+        def version, do: 2
+      end
+
+      defmodule #{inspect(broken_mod)} do
+        def broken, do: undefined_call()
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+    end
+
+    test "blocks a trailing @before_compile callback that injects autoload via Module.put_attribute/3",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      inj_mod = :"Elixir.Helyx.ProductSupervisorTest.BeforeInj#{suffix}"
+      inj_path = Path.join(dir, "before_inj.ex")
+
+      File.write!(inj_path, """
+      defmodule #{inspect(inj_mod)} do
+        defmacro __before_compile__(env) do
+          Module.put_attribute(env.module, :compile, {:autoload, true})
+          :ok
+        end
+      end
+      """)
+
+      capture_io(:stderr, fn -> Code.compile_file(inj_path) end)
+
+      on_exit(fn ->
+        :code.purge(inj_mod)
+        :code.delete(inj_mod)
+      end)
+
+      batch_path = Path.join(dir, "before_compile_autoload.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(ctx.module)} do
+        def version, do: 2
+        @before_compile #{inspect(inj_mod)}
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+    end
+
+    test "serializes concurrent reloads across supervisors so the autoload guard is never cleared",
+         %{tmp_dir: dir} = ctx do
+      server1 = start(safe_mode: true)
+
+      server2 =
+        start_supervised!(
+          Supervisor.child_spec({ProductSupervisor, safe_mode: true}, id: :ps_concurrent_2)
+        )
+
+      suffix = System.unique_integer([:positive])
+      other_mod = :"Elixir.Helyx.ProductSupervisorTest.ConcurrentOther#{suffix}"
+      other_path = Path.join(dir, "concurrent_other.ex")
+      slow_autoload_path = Path.join(dir, "slow_autoload.ex")
+
+      on_exit(fn ->
+        :code.purge(other_mod)
+        :code.delete(other_mod)
+      end)
+
+      File.write!(slow_autoload_path, """
+      defmodule #{inspect(ctx.module)} do
+        Process.sleep(100)
+        @opts [autoload: true]
+        @compile @opts
+        def version, do: 2
+      end
+      """)
+
+      File.write!(other_path, """
+      defmodule #{inspect(other_mod)} do
+        def ok, do: :ok
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          t1 = Task.async(fn -> ProductSupervisor.reload_module(server1, slow_autoload_path) end)
+          t2 = Task.async(fn -> ProductSupervisor.reload_module(server2, other_path) end)
+
+          assert {:error, {:compile, [_ | _]}} = Task.await(t1, 10_000)
+          assert {:ok, [^other_mod]} = Task.await(t2, 10_000)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+    end
+
+    test "reloaded modules see earlier in-memory reloads and Application.compile_env/3",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      struct_mod = :"Elixir.Helyx.ProductSupervisorTest.StructA#{suffix}"
+      user_mod = :"Elixir.Helyx.ProductSupervisorTest.StructB#{suffix}"
+      env_key = :"ps_reload_compile_env_#{suffix}"
+
+      Application.put_env(:helyx_plugins, env_key, :configured_value)
+
+      on_exit(fn ->
+        Application.delete_env(:helyx_plugins, env_key)
+
+        for mod <- [user_mod, struct_mod] do
+          :code.purge(mod)
+          :code.delete(mod)
+        end
+      end)
+
+      a_path = Path.join(dir, "a.ex")
+      b_path = Path.join(dir, "b.ex")
+
+      File.write!(a_path, """
+      defmodule #{inspect(struct_mod)} do
+        defstruct [:value]
+      end
+      """)
+
+      File.write!(b_path, """
+      defmodule #{inspect(user_mod)} do
+        @cfg Application.compile_env(:helyx_plugins, #{inspect(env_key)}, :default_value)
+        @mix_env Mix.env()
+        def make(v), do: %#{inspect(struct_mod)}{value: {v, @cfg, @mix_env}}
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [^struct_mod]} = ProductSupervisor.reload_module(server, a_path)
+        assert {:ok, [^user_mod]} = ProductSupervisor.reload_module(server, b_path)
+      end)
+
+      assert user_mod.make(42) == struct!(struct_mod, value: {42, :configured_value, :test})
+    end
+
+    test "aborts a hanging compile after compile_timeout_ms without wedging the supervisor",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true, compile_timeout_ms: 150)
+      hang_mod = :"Elixir.Helyx.ProductSupervisorTest.Hang#{System.unique_integer([:positive])}"
+      hang_path = Path.join(dir, "hang.ex")
+
+      File.write!(hang_path, """
+      defmodule #{inspect(hang_mod)} do
+        Process.sleep(60_000)
+        def ok, do: :ok
+      end
+      """)
+
+      capture_log(fn ->
+        assert {:error, :compile_timeout} = ProductSupervisor.reload_module(server, hang_path)
+      end)
+
+      assert Process.alive?(server)
+      assert %{mode: :safe} = ProductSupervisor.status(server)
+      refute :code.is_loaded(hang_mod)
+
+      # Compiler workers were killed cleanly so an immediate retry of the same module succeeds.
+      on_exit(fn ->
+        :code.purge(hang_mod)
+        :code.delete(hang_mod)
+      end)
+
+      File.write!(hang_path, """
+      defmodule #{inspect(hang_mod)} do
+        def ok, do: :fixed
+      end
+      """)
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [^hang_mod]} = ProductSupervisor.reload_module(server, hang_path)
+      end)
+
+      assert hang_mod.ok() == :fixed
+    end
+
+    test "enters safe mode when a child spec raises during Supervisor.start_link" do
+      {server, _log} =
+        with_log(fn ->
+          start(children: fn -> [Helyx.ProductSupervisorTest.NonexistentChildModule] end)
+        end)
+
+      assert Process.alive?(server)
+      assert %{mode: :safe, running: false} = ProductSupervisor.status(server)
     end
   end
 end

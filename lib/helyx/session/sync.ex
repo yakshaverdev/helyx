@@ -49,6 +49,14 @@ defmodule Helyx.Session.Sync do
     :ok
   end
 
+  @spec close(State.t()) :: State.t()
+  def close(%State{sync: pid, core: core} = state) when is_pid(pid) do
+    _ = DynamicSupervisor.terminate_child(Helyx.Core.sync_supervisor(core), pid)
+    %{state | sync: nil}
+  end
+
+  def close(%State{} = state), do: %{state | sync: nil}
+
   @spec push_turn(State.t()) :: :ok
   def push_turn(%State{sync: nil}), do: :ok
 

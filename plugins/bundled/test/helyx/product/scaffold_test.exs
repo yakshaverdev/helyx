@@ -208,6 +208,23 @@ defmodule Helyx.Product.ScaffoldTest do
       assert mod.mode().model_context_opts == [product_root: dir]
       assert Helyx.Tool.Skill in mod.plugins()
 
+      # Ordinary domain Core must not silently receive developer/repair tools.
+      for tool <- Helyx.ProductAgent.developer_tools() do
+        refute tool in mod.plugins()
+        assert tool in mod.repair_plugins()
+      end
+
+      assert mod.approval_config() == [
+               default: :ask,
+               repo_root: dir,
+               bash_outside_repo: :deny
+             ]
+
+      config = File.read!(Path.join(dir, "config/config.exs"))
+      assert config =~ "config :helyx_plugins, :approval_hook"
+      assert config =~ "repo_root: Path.expand(\"..\", __DIR__)"
+      assert config =~ "bash_outside_repo: :deny"
+
       assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
       assert is_pid(Process.whereis(Module.concat(mod, ProductSupervisor)))
@@ -247,8 +264,53 @@ defmodule Helyx.Product.ScaffoldTest do
 
       assert :ok = Helyx.ProductSupervisor.enter_safe_mode(Module.concat(mod, ProductSupervisor))
       assert Process.alive?(listener)
+      refute plugin in Helyx.Core.plugins(Module.concat(mod, Core), Helyx.Tool)
       :ok = Supervisor.terminate_child(sup, Module.concat(mod, ProductSupervisor))
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
+      Supervisor.stop(sup)
+    end
+
+    test "bare start with safe_mode: true skips broken child factory and omits product plugins",
+         %{tmp_dir: dir} do
+      name = "scaffold_bare_#{System.unique_integer([:positive])}"
+      mod = Module.concat([Macro.camelize(name)])
+      assert {:ok, _} = Scaffold.generate(dir, name: name)
+
+      # Break the generated product's child factory so evaluating it would crash boot.
+      plugin_path = Path.join([dir, "lib", name, "plugin.ex"])
+
+      broken =
+        String.replace(
+          File.read!(plugin_path),
+          "def children, do: []",
+          "def children, do: raise \"broken child factory\""
+        )
+
+      File.write!(plugin_path, broken)
+
+      for file <- ["#{name}/plugin.ex", "#{name}.ex", "#{name}/application.ex"],
+          do: Code.compile_file(Path.join([dir, "lib", file]))
+
+      app = String.to_atom(name)
+      Application.put_env(app, :providers, [Helyx.Provider.Fake])
+      Application.put_env(app, :safe_mode, true)
+
+      on_exit(fn ->
+        Application.delete_env(app, :providers)
+        Application.delete_env(app, :safe_mode)
+      end)
+
+      assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])
+
+      core = Module.concat(mod, Core)
+      ps = Module.concat(mod, ProductSupervisor)
+      plugin = Module.concat(mod, Plugin)
+
+      assert Helyx.ProductSupervisor.status(ps) ==
+               %{mode: :safe, running: false, children: [], last_error: nil}
+
+      refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
+      refute plugin in mod.plugins()
       Supervisor.stop(sup)
     end
   end

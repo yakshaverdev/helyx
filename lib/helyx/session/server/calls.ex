@@ -2,9 +2,9 @@ defmodule Helyx.Session.Server.Calls do
   @moduledoc false
 
   alias Helyx.{Message, ModelRef}
-  alias Helyx.Session.{History, Input}
-  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, IdleStop, Records, Sources, State}
-  alias Helyx.Session.Server.{TurnLoop, UIBlocks}
+  alias Helyx.Session.{Hands, History, Input, Sync, ToolRegistry, Turn}
+  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Prepare, Records}
+  alias Helyx.Session.Server.{Sources, State, TurnLoop, UIBlocks, Wait}
 
   require Logger
 
@@ -104,6 +104,18 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle(:live, _from, %State{} = state), do: {:reply, Feed.live(state), state}
 
+  def handle({:disable_plugins, disabled}, _from, %State{} = state) do
+    {:reply, :ok, disable_plugins(state, disabled)}
+  end
+
+  def handle(:refresh_plugins, _from, %State{} = state) do
+    {:reply, :ok, refresh_plugins(state)}
+  end
+
+  def handle({:swap_plugins, disabled}, _from, %State{} = state) do
+    {:reply, :ok, swap_plugins(state, disabled)}
+  end
+
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
@@ -123,4 +135,126 @@ defmodule Helyx.Session.Server.Calls do
 
   defp op(request) when is_atom(request), do: request
   defp op(request), do: elem(request, 0)
+
+  defp disable_plugins(state, disabled) do
+    old_version = state.registry.version
+    old_specs = state.registry.specs
+    old_memory = state.plugins.memory
+    registry = ToolRegistry.disable(state.registry, disabled)
+    plugins = State.disable_plugins(state.plugins, disabled)
+    sources = Map.reject(state.sources, fn {_pid, plugin} -> MapSet.member?(disabled, plugin) end)
+
+    cancelled_calls =
+      if state.hands != nil, do: Hands.disable_plugins(state.hands, disabled), else: []
+
+    plugins_changed? = plugins != state.plugins
+    state = %{state | registry: registry, plugins: plugins, sources: sources}
+    state = if old_memory != nil and plugins.memory == nil, do: Sync.close(state), else: state
+    state = if plugins_changed?, do: stop_prepare(state), else: state
+    state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
+    state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
+
+    if registry.specs != old_specs,
+      do: close_idle_provider(state),
+      else: state
+  end
+
+  defp refresh_plugins(%State{core: core} = state) do
+    old_specs = state.registry.specs
+    old_memory = state.plugins.memory
+    registry = ToolRegistry.refresh_fixed(state.registry, core)
+
+    if state.hands != nil do
+      Hands.sync_plugins(state.hands, ToolRegistry.modules(registry), Helyx.Core.hooks(core))
+    end
+
+    plugins = %{
+      model_context:
+        state.plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
+      compaction:
+        state.plugins.compaction || List.first(Helyx.Core.plugins(core, Helyx.Compaction)),
+      memory: state.plugins.memory || List.first(Helyx.Core.plugins(core, Helyx.Memory))
+    }
+
+    state = %{state | registry: registry, plugins: plugins}
+    state = if old_memory == nil and plugins.memory != nil, do: Sync.open(state), else: state
+
+    if registry.specs != old_specs,
+      do: close_idle_provider(state),
+      else: state
+  end
+
+  defp swap_plugins(%State{core: core} = state, disabled) do
+    old_version = state.registry.version
+    old_specs = state.registry.specs
+    old_plugins = state.plugins
+    old_memory = old_plugins.memory
+
+    registry =
+      state.registry
+      |> ToolRegistry.disable(disabled)
+      |> ToolRegistry.refresh_fixed(core)
+
+    pruned_plugins = State.disable_plugins(old_plugins, disabled)
+
+    plugins = %{
+      model_context:
+        pruned_plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
+      compaction:
+        pruned_plugins.compaction || List.first(Helyx.Core.plugins(core, Helyx.Compaction)),
+      memory: pruned_plugins.memory || List.first(Helyx.Core.plugins(core, Helyx.Memory))
+    }
+
+    sources = Map.reject(state.sources, fn {_pid, plugin} -> MapSet.member?(disabled, plugin) end)
+
+    cancelled_calls =
+      if state.hands != nil,
+        do:
+          Hands.swap_plugins(
+            state.hands,
+            disabled,
+            ToolRegistry.modules(registry),
+            Helyx.Core.hooks(core)
+          ),
+        else: []
+
+    state = %{state | registry: registry, plugins: plugins, sources: sources}
+    state = sync_memory_change(state, old_memory, plugins.memory)
+    state = if pruned_plugins != old_plugins, do: stop_prepare(state), else: state
+    state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
+    state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
+
+    if registry.specs != old_specs,
+      do: close_idle_provider(state),
+      else: state
+  end
+
+  defp sync_memory_change(state, same, same), do: state
+
+  defp sync_memory_change(state, old_memory, new_memory) do
+    state = if old_memory != nil, do: Sync.close(state), else: state
+    if new_memory != nil, do: Sync.open(state), else: state
+  end
+
+  defp stop_prepare(%State{phase: %{turn: %Turn{prepare: {ref, pid, _messages}}}} = state) do
+    Process.exit(pid, :kill)
+    Process.demonitor(ref, [:flush])
+
+    receive do
+      {^ref, _result} -> :ok
+    after
+      0 -> :ok
+    end
+
+    Prepare.prepared(state, {:error, "the plugin is disabled"})
+  end
+
+  defp stop_prepare(state), do: state
+
+  defp close_idle_provider(%State{phase: %Flow.Idle{provider: %Flow.Up{pid: pid} = p}} = state) do
+    State.ask(state, pid, :close, :close)
+    %{state | phase: %Flow.Waiting{wait: %Wait{}, provider: Flow.dying(p)}}
+  end
+
+  defp close_idle_provider(state), do: state
 end

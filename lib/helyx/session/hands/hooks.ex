@@ -14,21 +14,26 @@ defmodule Helyx.Session.Hands.Hooks do
   defp start(state, from, request, turn_id, call_id) do
     run = Map.merge(request, %{from: from, turn_id: turn_id, call_id: call_id})
 
-    if state.unconfirmed != [] do
-      answer(state, run, {:failed, Outcome.unreleased()})
-    else
-      {task, state} =
-        Hands.spawn_task(state, {:hook, call_id, run}, turn_id, request.module, fn ->
-          # Arm kill timer inside the Task so the limit holds even if hands is busy releasing.
-          {:ok, _tref} = :timer.kill_after(request.ms)
-          Helyx.Session.Ask.await_go()
-          Process.put(:helyx_call, request.context)
-          Run.hook(request.module, request.point, request.input)
-        end)
+    cond do
+      state.unconfirmed != [] ->
+        answer(state, run, {:failed, Outcome.unreleased()})
 
-      run = Map.put(run, :started_ms, System.monotonic_time(:millisecond))
-      entry = Map.fetch!(state.tasks, task.ref)
-      State.put(state, task.ref, %{entry | kind: {:hook, call_id, run}})
+      Helyx.Core.plugin_disabled?(state.core, request.module) ->
+        answer(state, run, {:failed, "the hook plugin is disabled"})
+
+      true ->
+        {task, state} =
+          Hands.spawn_task(state, {:hook, call_id, run}, turn_id, request.module, fn ->
+            # Arm kill timer inside the Task so the limit holds even if hands is busy releasing.
+            {:ok, _tref} = :timer.kill_after(request.ms)
+            Helyx.Session.Ask.await_go()
+            Process.put(:helyx_call, request.context)
+            Run.hook(request.module, request.point, request.input)
+          end)
+
+        run = Map.put(run, :started_ms, System.monotonic_time(:millisecond))
+        entry = Map.fetch!(state.tasks, task.ref)
+        State.put(state, task.ref, %{entry | kind: {:hook, call_id, run}})
     end
   end
 
@@ -106,17 +111,34 @@ defmodule Helyx.Session.Hands.Approval do
 
   def start(state, {:approve, turn_id, call, context, provider}) do
     cwd = state.cwd
-    hooks = Map.get(state.hooks, :before_tool, [])
-    extra = %{core: state.core, tools: Map.keys(state.tools), tool: call.name, call_id: call.id}
-    context = Map.merge(context, extra)
 
-    {_task, state} =
-      Hands.spawn_task(state, {:approval, call.id}, turn_id, nil, fn ->
-        Process.put(:helyx_call, context)
-        Chain.approve(call, cwd, turn_id, hooks, provider)
-      end)
+    case Map.get(state.hooks, :before_tool, []) do
+      [] ->
+        send(
+          state.session,
+          {:approval_result, turn_id, call.id, {:deny, "no approval hook is active"}}
+        )
 
-    state
+        state
+
+      hooks ->
+        extra = %{
+          core: state.core,
+          tools: Map.keys(state.tools),
+          tool: call.name,
+          call_id: call.id
+        }
+
+        context = Map.merge(context, extra)
+
+        {_task, state} =
+          Hands.spawn_task(state, {:approval, call.id}, turn_id, nil, fn ->
+            Process.put(:helyx_call, context)
+            Chain.approve(call, cwd, turn_id, hooks, provider)
+          end)
+
+        state
+    end
   end
 end
 
@@ -134,7 +156,7 @@ defmodule Helyx.Session.Hands.Settle do
   end
 
   def start(state, {:settle, ref, turn_id, input, context}) do
-    hooks = Map.fetch!(state.hooks, :before_settle)
+    hooks = Map.get(state.hooks, :before_settle, [])
 
     extra = %{
       core: state.core,

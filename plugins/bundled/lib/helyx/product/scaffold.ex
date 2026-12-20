@@ -221,6 +221,12 @@ defmodule Helyx.Product.Scaffold do
     """
     import Config
 
+    # Repository edit guard for the developer/repair composition (Helyx.Hook.Approval).
+    config :helyx_plugins, :approval_hook,
+      default: :ask,
+      repo_root: Path.expand("..", __DIR__),
+      bash_outside_repo: :deny
+
     # The model providers of the product. Tests run with the scripted fake.
     if config_env() == :test do
       config :#{p.name}, providers: [Helyx.Provider.Fake]
@@ -232,9 +238,8 @@ defmodule Helyx.Product.Scaffold do
     """
     defmodule #{p.mod} do
       @moduledoc \"\"\"
-      The composition root of #{p.title}: the bare Helyx Core with the
-      default product agent mode, the picked plugins, and the product's own
-      plugins.
+      The composition root of #{p.title}: separates the ordinary domain Core
+      from the developer/repair composition and governs bare safe-mode startup.
       \"\"\"
 
       @root Path.expand("..", __DIR__)
@@ -244,9 +249,21 @@ defmodule Helyx.Product.Scaffold do
       @spec root() :: Path.t()
       def root, do: @root
 
-      @doc "The mode of the default product agent: its plugins and model context."
+      @doc "Whether the product starts in bare safe mode (no product plugins or children)."
+      @spec safe_mode?() :: boolean()
+      def safe_mode?, do: Application.get_env(:#{p.name}, :safe_mode, false) == true
+
+      @doc "The ordinary domain mode: picked plugins without developer/repair tools."
+      @spec domain_mode() :: Helyx.ProductAgent.mode()
+      def domain_mode, do: Helyx.ProductAgent.domain_mode(plugins: @plugins)
+
+      @doc "The developer/repair mode: product-agent context and repository tools."
       @spec mode() :: Helyx.ProductAgent.mode()
       def mode, do: Helyx.ProductAgent.mode(plugins: @plugins, root: @root)
+
+      @doc "The repository edit-guard config for `Helyx.Hook.Approval` in repair sessions."
+      @spec approval_config() :: keyword()
+      def approval_config, do: Helyx.ProductAgent.approval_config(@root)
 
       @doc "The model providers."
       @spec providers() :: [module()]
@@ -258,15 +275,56 @@ defmodule Helyx.Product.Scaffold do
         ])
       end
 
-      @doc "The plugins of the Core: the providers, the mode, and the product's own."
-      @spec plugins() :: [module()]
-      def plugins, do: Enum.uniq(providers() ++ mode().plugins ++ [Helyx.Hook.Approval, #{p.mod}.Plugin])
+      @doc "The bare domain plugins before product additions or ejected replacements."
+      @spec base_plugins() :: [module()]
+      def base_plugins, do: Enum.uniq(providers() ++ domain_mode().plugins ++ [Helyx.Hook.Approval])
 
-      @doc "The options of `Helyx.Core`."
+      @doc "The product's own plugins, omitted on bare start and disabled in safe mode."
+      @spec product_plugins() :: [module()]
+      def product_plugins, do: [#{p.mod}.Plugin]
+
+      @doc "Compiled ejected `{original, replacement}` pairs active in the domain Core."
+      @spec plugin_replacements() :: [{module(), module()}]
+      def plugin_replacements, do: Helyx.Eject.replacements(@root, base_plugins())
+
+      @doc \"\"\"
+      The plugins of the ordinary domain Core. Developer tools (`Bash`, `Edit`,
+      `Write`, `Read`) are excluded; in safe mode, product plugins are omitted too.
+      Compiled ejected replacements recorded in `.helyx/ejected.json` replace
+      only matching base plugins for non-repair runs.
+      \"\"\"
+      @spec plugins(boolean()) :: [module()]
+      def plugins(safe_mode? \\\\ safe_mode?()) do
+        base = base_plugins()
+
+        if safe_mode? do
+          base
+        else
+          Enum.uniq(Helyx.Eject.select(@root, base) ++ product_plugins())
+        end
+      end
+
+      @doc \"\"\"
+      The plugins of the separate developer/repair Core: independent of product
+      plugins so repair chat stays available in safe mode.
+      \"\"\"
+      @spec repair_plugins() :: [module()]
+      def repair_plugins do
+        Enum.uniq(providers() ++ mode().plugins ++ [Helyx.Hook.Approval])
+      end
+
+      @doc "The options of the ordinary domain `Helyx.Core`."
       @spec core_opts() :: keyword()
       def core_opts do
         dir = Application.get_env(:#{p.name}, :data_dir, Path.join(@root, ".helyx/data"))
         [name: #{p.mod}.Core, plugins: plugins(), sessions_dir: dir]
+      end
+
+      @doc "The options of the separate developer/repair `Helyx.Core`."
+      @spec repair_core_opts() :: keyword()
+      def repair_core_opts do
+        dir = Application.get_env(:#{p.name}, :repair_data_dir, Path.join(@root, ".helyx/repair"))
+        [name: #{p.mod}.RepairCore, plugins: repair_plugins(), sessions_dir: dir]
       end
     end
     """
@@ -280,14 +338,36 @@ defmodule Helyx.Product.Scaffold do
 
       @impl true
       def start(_type, _args) do
+        safe_mode? = #{p.mod}.safe_mode?()
         token = Application.get_env(:#{p.name}, :server_token) || Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
-        children = [
-          {Helyx.Core, #{p.mod}.core_opts()},
-          {Helyx.Hub, name: #{p.mod}.Hub, core: #{p.mod}.Core, default_owner: "owner", server_token: fn -> token end},
-          %{id: Helyx.Transport.WebSocket, start: {__MODULE__, :listen, []}},
-          Supervisor.child_spec({Helyx.ProductSupervisor, name: #{p.mod}.ProductSupervisor,
-            children: #{p.mod}.Plugin.children()}, id: #{p.mod}.ProductSupervisor)
-        ]
+
+        repair_children =
+          if Application.get_env(:#{p.name}, :repair, false) do
+            ensure_approval_guard()
+            [{Helyx.Core, #{p.mod}.repair_core_opts()}]
+          else
+            []
+          end
+
+        # Put RepairCore before the domain Core/Hub/listener under :rest_for_one so
+        # domain failures cannot restart active repair sessions.
+        children =
+          repair_children ++
+            [
+              {Helyx.Core, #{p.mod}.core_opts()},
+              {Helyx.Hub, name: #{p.mod}.Hub, core: #{p.mod}.Core, default_owner: "owner", server_token: fn -> token end},
+              %{id: Helyx.Transport.WebSocket, start: {__MODULE__, :listen, []}},
+              Supervisor.child_spec(
+                {Helyx.ProductSupervisor,
+                 name: #{p.mod}.ProductSupervisor,
+                 core: #{p.mod}.Core,
+                 product_plugins: #{p.mod}.product_plugins(),
+                 plugin_replacements: #{p.mod}.plugin_replacements(),
+                 children: fn -> #{p.mod}.Plugin.children() end,
+                 safe_mode: safe_mode?},
+                id: #{p.mod}.ProductSupervisor
+              )
+            ]
 
         Supervisor.start_link(children, strategy: :rest_for_one, name: #{p.mod}.Supervisor)
       end
@@ -298,6 +378,14 @@ defmodule Helyx.Product.Scaffold do
           core: #{p.mod}.Core, authority: Helyx.Hub.authority(#{p.mod}.Hub),
           ip: {127, 0, 0, 1}, port: Application.get_env(:#{p.name}, :port, 0)
         )
+      end
+
+      defp ensure_approval_guard do
+        current = Application.get_env(:helyx_plugins, :approval_hook)
+
+        if not Keyword.keyword?(current) or not Keyword.has_key?(current, :repo_root) do
+          Application.put_env(:helyx_plugins, :approval_hook, #{p.mod}.approval_config())
+        end
       end
     end
     """
@@ -352,11 +440,23 @@ defmodule Helyx.Product.Scaffold do
         assert is_pid(Process.whereis(#{p.mod}.ProductSupervisor))
       end
 
-      test "the Core runs the default product agent mode" do
+      test "the ordinary Core omits developer tools and the repair composition configures the edit guard" do
+        domain_plugins = #{p.mod}.plugins()
+        assert #{p.mod}.Plugin in domain_plugins
+
+        for tool <- Helyx.ProductAgent.developer_tools() do
+          refute tool in domain_plugins
+        end
+
         mode = #{p.mod}.mode()
         assert mode.model_context == Helyx.ModelContext.ProductAgent
-        assert Enum.all?(mode.plugins, &(&1 in #{p.mod}.plugins()))
-        assert #{p.mod}.Plugin in #{p.mod}.plugins()
+        assert Enum.all?(mode.plugins, &(&1 in #{p.mod}.repair_plugins()))
+        refute #{p.mod}.Plugin in #{p.mod}.repair_plugins()
+
+        approval = #{p.mod}.approval_config()
+        assert approval[:repo_root] == #{p.mod}.root()
+        assert approval[:default] == :ask
+        assert approval[:bash_outside_repo] == :deny
       end
 
       test "the starter tool greets" do
@@ -418,10 +518,12 @@ defmodule Helyx.Product.Scaffold do
 
     ## Layout
 
-    - `lib/#{p.name}.ex`: the composition root. It starts the bare Helyx Core with the default
-      product agent mode and the picked plugins.
-    - `lib/#{p.name}/application.ex`: the OTP application. Product processes run under their own
-      supervisor, apart from the bare Core.
+    - `lib/#{p.name}.ex`: the composition root. `#{p.mod}.Core` runs the ordinary domain plugins
+      (without shell or file-edit tools), while `#{p.mod}.RepairCore` (opt-in via `repair: true`)
+      runs the developer/repair agent with the repository edit guard and no product plugins.
+    - `lib/#{p.name}/application.ex`: the OTP application. `#{p.mod}.RepairCore` starts ahead of
+      the domain Core and product supervisor so domain failures do not stop repair sessions;
+      set `safe_mode: true` to boot bare without product plugins or children.
     - `lib/#{p.name}/plugin.ex`: a starter tool. Put the domain behavior of the product here.
     #{clients}
     - `.helyx/product.json`: the product manifest, which the default agent reads.

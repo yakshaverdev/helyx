@@ -85,18 +85,23 @@ defmodule Helyx.Core do
          {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])),
          :ok <- Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, [])),
          :ok <- check_recall_ms(recall_ms) do
-      meta = [
+      plugin_state = %{
+        all_plugins: plugins,
         plugins: table,
         provider_ids: ids,
         limit_providers: limited,
         hooks: hooks,
+        disabled_plugins: MapSet.new()
+      }
+
+      meta = [
         recall_ms: recall_ms,
         sessions_dir: opts[:sessions_dir],
         model: opts[:model],
         idle_stop_ms: idle_stop_ms
       ]
 
-      case Supervisor.start_link(__MODULE__, {name, plugins, meta}, name: name) do
+      case Supervisor.start_link(__MODULE__, {name, plugins, plugin_state, meta}, name: name) do
         {:error, {:shutdown, {:failed_to_start_child, Helyx.Store, reason}}} ->
           {:error, reason}
 
@@ -143,7 +148,7 @@ defmodule Helyx.Core do
   defp providers(_table), do: {:error, {:missing_plugin, Helyx.Provider}}
 
   @impl true
-  def init({name, plugins, meta}) do
+  def init({name, plugins, plugin_state, meta}) do
     plugin_children =
       for plugin <- plugins, function_exported?(plugin, :child_spec, 1) do
         plugin.child_spec(core: name)
@@ -159,6 +164,7 @@ defmodule Helyx.Core do
     children =
       store_child ++
         [
+          {Helyx.Core.PluginState, {name, plugin_state}},
           # Meta lives in the child spec so Registry restarts preserve it.
           {Registry, keys: :unique, name: sessions_registry(name), meta: meta},
           # Before session_supervisor so the feed outlives stopping sessions.
@@ -174,23 +180,88 @@ defmodule Helyx.Core do
     Supervisor.init(children, strategy: :one_for_one)
   end
 
-  @doc "Returns the plugins registered for an interface, in registration order."
+  @doc "Returns the plugins registered for an interface, in registration order, excluding disabled plugins."
   @spec plugins(name(), module()) :: [module()]
   def plugins(name, interface) do
-    Map.get(meta!(name, :plugins), interface, [])
+    %{plugins: table, disabled_plugins: disabled} = Helyx.Core.PluginState.snapshot!(name)
+    table |> Map.get(interface, []) |> Enum.reject(&MapSet.member?(disabled, &1))
+  end
+
+  @doc """
+  Disables `modules` in `name`: excludes them from plugin and hook lookups,
+  evicts them from all live sessions' tool registries and hands, and cancels
+  any running tool calls, hooks, providers, sources, or background runs
+  belonging to them. Returns `:ok` only after every live session has applied
+  the change.
+  """
+  @spec disable_plugins(name(), [module()]) :: :ok
+  def disable_plugins(_name, []), do: :ok
+
+  def disable_plugins(name, modules) when is_list(modules) do
+    Helyx.Core.PluginState.disable_plugins(name, modules)
+  end
+
+  @doc """
+  Re-enables `modules` in `name` and refreshes live sessions' active plugin
+  and hook registrations. Modules not registered at startup are validated and
+  merged into Core's plugin tables; a module that fails validation or exports
+  `child_spec/1` is rejected without mutating Core.
+  """
+  @spec enable_plugins(name(), [module()]) :: :ok | {:error, term()}
+  def enable_plugins(_name, []), do: :ok
+
+  def enable_plugins(name, modules) when is_list(modules) do
+    Helyx.Core.PluginState.enable_plugins(name, modules)
+  end
+
+  @doc """
+  Atomically disables `disable` and enables `enable` in `name` in one Core
+  transition, validating the resulting active plugin set before publishing it
+  and synchronizing live sessions. If validation fails, Core is unchanged.
+  """
+  @spec swap_plugins(name(), [module()], [module()]) :: :ok | {:error, term()}
+  def swap_plugins(_name, [], []), do: :ok
+  def swap_plugins(name, disable, []) when is_list(disable), do: disable_plugins(name, disable)
+
+  def swap_plugins(name, disable, enable) when is_list(disable) and is_list(enable) do
+    Helyx.Core.PluginState.swap_plugins(name, disable, enable)
   end
 
   @doc false
+  @spec disabled_plugins(name()) :: MapSet.t(module())
+  def disabled_plugins(name), do: Helyx.Core.PluginState.snapshot!(name).disabled_plugins
+
+  @doc false
+  @spec plugin_disabled?(name(), module()) :: boolean()
+  def plugin_disabled?(name, module), do: MapSet.member?(disabled_plugins(name), module)
+
+  @doc false
   @spec provider_ids(name()) :: %{String.t() => module()}
-  def provider_ids(name), do: meta!(name, :provider_ids)
+  def provider_ids(name) do
+    %{provider_ids: ids, disabled_plugins: disabled} = Helyx.Core.PluginState.snapshot!(name)
+    Map.reject(ids, fn {_id, mod} -> MapSet.member?(disabled, mod) end)
+  end
 
   @doc false
   @spec limit_providers(name()) :: [module()]
-  def limit_providers(name), do: meta!(name, :limit_providers)
+  def limit_providers(name) do
+    %{limit_providers: limited, disabled_plugins: disabled} =
+      Helyx.Core.PluginState.snapshot!(name)
+
+    Enum.reject(limited, &MapSet.member?(disabled, &1))
+  end
 
   @doc false
   @spec hooks(name()) :: %{Helyx.Hook.point() => [{module(), pos_integer()}]}
-  def hooks(name), do: meta!(name, :hooks)
+  def hooks(name) do
+    %{hooks: hooks, disabled_plugins: disabled} = Helyx.Core.PluginState.snapshot!(name)
+
+    for {point, list} <- hooks,
+        kept = Enum.reject(list, fn {mod, _ms} -> MapSet.member?(disabled, mod) end),
+        kept != [],
+        into: %{},
+        do: {point, kept}
+  end
 
   @doc false
   @spec recall_ms(name()) :: pos_integer()
