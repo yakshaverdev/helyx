@@ -526,7 +526,7 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     File.write!(Path.join(bin, "out.finish"), Enum.map(finish_lines, &[&1, "\n"]))
 
     tail = """
-    for _ in 1 2 3 4; do
+    for _ in 1 2 3 4 5 6 7 8; do
       sleep 0.1
       cat "$d/out.sub"
     done
@@ -543,7 +543,7 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
        name: core,
        plugins: [ClaudeCode],
        sessions_dir: sessions,
-       turn_inactivity_ms: 300,
+       turn_inactivity_ms: 600,
        idle_stop_ms: 80}
     )
 
