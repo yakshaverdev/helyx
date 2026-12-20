@@ -65,6 +65,47 @@ defmodule Helyx.StoreTest do
       Process.flag(:trap_exit, true)
       assert {:error, {:unknown_version, 99}} = Store.start_link(dir: other)
     end
+
+    test "enforces 0600 permissions on helyx.db and WAL sidecars on create and reopen", %{
+      tmp_dir: tmp
+    } do
+      loose_dir = Path.join(tmp, "loose_sessions")
+      File.mkdir!(loose_dir)
+      File.chmod!(loose_dir, 0o755)
+
+      store = start_supervised!({Store, dir: loose_dir}, id: :loose_first)
+      {:ok, _} = Store.create_session(store, Id.new(), "/repo", "test/ok")
+
+      db_file = Store.db_path(loose_dir)
+      assert Bitwise.band(File.stat!(db_file).mode, 0o777) == 0o600
+
+      for suffix <- ["-wal", "-shm"] do
+        sidecar = db_file <> suffix
+
+        if File.exists?(sidecar) do
+          assert Bitwise.band(File.stat!(sidecar).mode, 0o777) == 0o600
+        end
+      end
+
+      stop_supervised!(:loose_first)
+
+      # Loosen permissions on helyx.db and any existing sidecars, then verify reopen tightens them.
+      File.chmod!(db_file, 0o644)
+      wal_file = db_file <> "-wal"
+      File.write!(wal_file, "")
+      File.chmod!(wal_file, 0o644)
+
+      _reopened = start_supervised!({Store, dir: loose_dir}, id: :loose_second)
+      assert Bitwise.band(File.stat!(db_file).mode, 0o777) == 0o600
+
+      for suffix <- ["-wal", "-shm"] do
+        sidecar = db_file <> suffix
+
+        if File.exists?(sidecar) do
+          assert Bitwise.band(File.stat!(sidecar).mode, 0o777) == 0o600
+        end
+      end
+    end
   end
 
   describe "create_session and uniqueness" do

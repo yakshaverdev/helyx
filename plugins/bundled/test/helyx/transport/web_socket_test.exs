@@ -130,6 +130,30 @@ defmodule Helyx.Transport.WebSocketTest do
     end
   end
 
+  test "serving plain ws:// on a non-loopback address logs a warning recommending TLS" do
+    core = :"core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
+
+    loopback_log =
+      capture_log(fn ->
+        start_supervised!({WebSocket, core: core, port: 0, ip: {127, 0, 0, 1}}, id: :ws_loopback)
+      end)
+
+    refute loopback_log =~ "plain ws://"
+
+    non_loopback_log =
+      capture_log(fn ->
+        start_supervised!(
+          {WebSocket, core: core, port: 0, ip: {0, 0, 0, 0}, token: "secret"},
+          id: :ws_non_loopback
+        )
+      end)
+
+    assert non_loopback_log =~ "plain ws://"
+    assert non_loopback_log =~ "unencrypted"
+    assert non_loopback_log =~ "--public"
+  end
+
   describe "the hello" do
     setup context, do: serve(context, token: "secret")
 

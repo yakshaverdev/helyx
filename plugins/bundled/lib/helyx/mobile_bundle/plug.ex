@@ -15,8 +15,9 @@ defmodule Helyx.MobileBundle.Plug do
   first verified manifest, and checks downloaded bundles against the signed
   SHA-256. A health report can roll the active bundle back, so it needs a
   credential: with a health token, an `Authorization: Bearer <token>` header on
-  either listener; with no health token, only the loopback listener accepts a
-  report, and the public listener answers 401.
+  either listener; with no health token, only a loopback-bound main listener
+  accepts a report when no `Origin` header is present, and non-loopback or
+  public listeners (and requests carrying an `Origin` header) answer 401.
   """
 
   import Plug.Conn
@@ -183,7 +184,10 @@ defmodule Helyx.MobileBundle.Plug do
     Plug.Conn.InvalidQueryError -> :bad_request
   end
 
-  defp authorized(_conn, %{key: nil, listener: :loopback}), do: :ok
+  defp authorized(conn, %{key: nil, listener: :loopback, loopback?: true}) do
+    if get_req_header(conn, "origin") == [], do: :ok, else: :unauthorized
+  end
+
   defp authorized(_conn, %{key: nil}), do: :unauthorized
 
   defp authorized(conn, %{key: key}) do

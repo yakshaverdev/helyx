@@ -2,6 +2,8 @@ defmodule Helyx.MobileBundleTest do
   # Signed JS bundles of the mobile app (ADR 0015 §8, ADR 0018).
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Helyx.MobileBundle
   alias Helyx.Transport.WebSocket
 
@@ -121,6 +123,41 @@ defmodule Helyx.MobileBundleTest do
       {:ok, bytes, _entry} = MobileBundle.bundle_bytes(again, "1.1.0")
       assert MobileBundle.verify_signature(manifest, bytes, key)
     end
+
+    test "tightens existing 0644 signing.key and expo_signing.pem to 0600 on load", %{
+      tmp_dir: dir
+    } do
+      # Seed signing.key via an initial start, then loosen permissions to 0644.
+      _server = start(dir, [], :seed)
+      stop_supervised!(:seed)
+      signing_key_path = Path.join(dir, "signing.key")
+      File.chmod!(signing_key_path, 0o644)
+      assert Bitwise.band(File.stat!(signing_key_path).mode, 0o777) == 0o644
+
+      # Seed an auto-loaded expo_signing.pem with 0644 permissions.
+      rsa = :public_key.generate_key({:rsa, 2048, 65_537})
+      pem = :public_key.pem_encode([:public_key.pem_entry_encode(:RSAPrivateKey, rsa)])
+      expo_path = Path.join(dir, "expo_signing.pem")
+      File.write!(expo_path, pem)
+      File.chmod!(expo_path, 0o644)
+      assert Bitwise.band(File.stat!(expo_path).mode, 0o777) == 0o644
+
+      reloaded = start(dir, [], :reloaded)
+      assert {:ok, _sig} = MobileBundle.sign_expo(reloaded, "payload")
+      assert Bitwise.band(File.stat!(signing_key_path).mode, 0o777) == 0o600
+      assert Bitwise.band(File.stat!(expo_path).mode, 0o777) == 0o600
+
+      # Explicit expo_signing_key file path is also tightened to 0600.
+      explicit_dir = Path.join(dir, "explicit")
+      explicit_key = Path.join(dir, "custom_expo.pem")
+      File.write!(explicit_key, pem)
+      File.chmod!(explicit_key, 0o644)
+      assert Bitwise.band(File.stat!(explicit_key).mode, 0o777) == 0o644
+
+      explicit_server = start(explicit_dir, [expo_signing_key: explicit_key], :explicit)
+      assert {:ok, _sig} = MobileBundle.sign_expo(explicit_server, "payload")
+      assert Bitwise.band(File.stat!(explicit_key).mode, 0o777) == 0o600
+    end
   end
 
   describe "retention" do
@@ -195,8 +232,9 @@ defmodule Helyx.MobileBundleTest do
 
     defp get(url), do: Req.get!(url, retry: false, decode_body: false, receive_timeout: 5_000)
 
-    defp health(url, body, token \\ nil) do
-      headers = if token, do: [authorization: "Bearer " <> token], else: []
+    defp health(url, body, token \\ nil, extra_headers \\ []) do
+      headers =
+        if(token, do: [{"authorization", "Bearer " <> token}], else: []) ++ extra_headers
 
       Req.post!(url <> "/mobile/health",
         json: body,
@@ -292,6 +330,59 @@ defmodule Helyx.MobileBundleTest do
 
       assert conn.status == 401
       assert %{last_known_good: nil} = MobileBundle.status(server)
+    end
+
+    test "loopback health report with an Origin header is refused without a token", %{
+      core: core,
+      server: server
+    } do
+      url = listen(core, mobile_bundle: server)
+      {:ok, _entry} = publish(server, "1.0.0")
+
+      resp =
+        health(url, %{version: "1.0.0", status: "healthy"}, nil, [
+          {"origin", "https://evil.example"}
+        ])
+
+      assert resp.status == 401
+      assert %{last_known_good: nil} = MobileBundle.status(server)
+
+      # Without Origin on loopback, tokenless health report succeeds.
+      assert health(url, %{version: "1.0.0", status: "healthy"}).status == 200
+      assert %{last_known_good: "1.0.0"} = MobileBundle.status(server)
+    end
+
+    test "non-loopback bind IP refuses unauthenticated health reports", %{
+      core: core,
+      server: server
+    } do
+      {:ok, _entry} = publish(server, "1.0.0")
+
+      {url_no_token, _log} =
+        with_log(fn ->
+          listen(core, ip: {0, 0, 0, 0}, token: "ws-secret", mobile_bundle: server)
+        end)
+
+      assert health(url_no_token, %{version: "1.0.0", status: "healthy"}).status == 401
+      assert %{last_known_good: nil} = MobileBundle.status(server)
+
+      # With a mobile_bundle_token configured, valid Bearer auth is accepted on non-loopback.
+      {url_with_token, _log} =
+        with_log(fn ->
+          listen(core,
+            ip: {0, 0, 0, 0},
+            token: "ws-secret",
+            mobile_bundle: server,
+            mobile_bundle_token: "health-secret"
+          )
+        end)
+
+      assert health(url_with_token, %{version: "1.0.0", status: "healthy"}).status == 401
+
+      assert health(url_with_token, %{version: "1.0.0", status: "healthy"}, "health-secret").status ==
+               200
+
+      assert %{last_known_good: "1.0.0"} = MobileBundle.status(server)
     end
 
     test "signs /ota/manifest and rollback directives when an RSA key is configured", %{

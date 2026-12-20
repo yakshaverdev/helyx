@@ -26,6 +26,7 @@ defmodule Helyx.Store do
   @max_query_bytes 1_000
   @max_system_bytes 262_144
   @max_summary_bytes Helyx.Summary.max_bytes()
+  @sidecars ["-wal", "-shm", "-journal"]
 
   @pragmas """
   PRAGMA journal_mode = WAL;
@@ -632,8 +633,9 @@ defmodule Helyx.Store do
   end
 
   defp open_and_migrate(path) do
-    with {:ok, db} <- Sqlite3.open(path) do
-      case init_db(db) do
+    with :ok <- prepare_file(path),
+         {:ok, db} <- Sqlite3.open(path) do
+      case init_db(db, path) do
         :ok ->
           {:ok, db}
 
@@ -644,11 +646,45 @@ defmodule Helyx.Store do
     end
   end
 
-  defp init_db(db) do
+  defp init_db(db, path) do
     with :ok <- Sqlite3.execute(db, @pragmas),
-         {:ok, [[version]]} <- query_all(db, "PRAGMA user_version", []) do
-      migrate(db, version)
+         {:ok, [[version]]} <- query_all(db, "PRAGMA user_version", []),
+         :ok <- migrate(db, version) do
+      restrict_db_files(path)
     end
+  end
+
+  defp prepare_file(path) when path in [":memory:", ""], do: :ok
+
+  defp prepare_file(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} ->
+        restrict_db_files(path)
+
+      {:error, :enoent} ->
+        with :ok <- File.mkdir_p(Path.dirname(path)),
+             :ok <- File.touch(path) do
+          File.chmod(path, 0o600)
+        end
+
+      {:ok, _other} ->
+        {:error, :not_regular}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp restrict_db_files(path) when path in [":memory:", ""], do: :ok
+
+  defp restrict_db_files(path) do
+    Enum.reduce_while(["" | @sidecars], :ok, fn suffix, :ok ->
+      case File.chmod(path <> suffix, 0o600) do
+        :ok -> {:cont, :ok}
+        {:error, :enoent} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp migrate(db, 0) do
