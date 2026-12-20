@@ -8,7 +8,7 @@ on:
 # A new push to a pull request cancels the run of the push before it. Runs
 # on master are never cancelled, so each commit there has a result.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -30,10 +30,10 @@ jobs:
         include:
           # .credo.exs covers plugins/ and apps/ from the root, so only
           # the root runs Credo.
-          - { name: helyx, project: ., credo: true, hex: true }
-          - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true }
-          - { name: helyx_tui, project: plugins/tui, credo: false, hex: true }
-          - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false }
+          - { name: helyx, project: ., credo: true, hex: true, rust: false }
+          - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true, rust: true }
+          - { name: helyx_tui, project: plugins/tui, credo: false, hex: true, rust: false }
+          - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false, rust: false }
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -48,6 +48,29 @@ jobs:
           version-file: .tool-versions
           version-type: strict
 
+      - if: matrix.rust
+        id: rust
+        working-directory: .
+        run: echo "version=$(awk '$1 == "rust" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+
+      - if: matrix.rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+
+      - if: matrix.rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/rust
+
+      - if: matrix.rust
+        working-directory: .
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+
       # The project PLT is in _build; the core PLT is in the Mix home
       # (`plt_core_path` in each mix.exs).
       - uses: actions/cache@v4
@@ -56,7 +79,7 @@ jobs:
             ${{ matrix.project }}/deps
             ${{ matrix.project }}/_build
             ~/.mix/dialyxir
-          key: mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-${{ hashFiles('**/mix.lock') }}
+          key: mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-${{ hashFiles('**/mix.exs', '**/mix.lock') }}
           restore-keys: |
             mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-
 
@@ -69,10 +92,7 @@ jobs:
 
       - run: mix dialyzer --no-compile --format github
 
-      # Tests that check file modes expect the default umask.
-      - run: |
-          umask 022
-          mix test
+      - run: mix test
 
       - if: matrix.hex
         run: mix hex.build
@@ -179,7 +199,6 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx vitest run
-      - run: node -e "require('./metro.config.js')"
       # The export runs Metro over the whole app, so a broken import fails
       # here with no native build.
       - run: npx expo export --platform android --output-dir "$RUNNER_TEMP/expo-export"
