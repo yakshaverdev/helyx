@@ -108,7 +108,7 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
-  @doc "Makes a link for a pairing of a runner or a client, or the error of the cap."
+  @doc "Makes a link for a pairing of a client, or the error of the cap."
   @spec create(GenServer.server(), String.t(), String.t()) ::
           {:ok, %{String.t() => term()}} | {:error, :bad_params | :too_many_links}
   def create(pairing, kind, name) do

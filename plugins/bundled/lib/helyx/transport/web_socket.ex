@@ -51,7 +51,7 @@ defmodule Helyx.Transport.WebSocket do
   `Helyx.Transport.WebSocket.TLS.ensure/1`, and `:pairing`, the Hub whose
   store holds the peers; the start fails with `{:error, :pairing_required}`
   without a Hub. The public listener accepts no server token: a `hello` there
-  proves a pairing link or a paired key of a runner or a client, and a `hello`
+  proves a pairing link or a paired key of a client, and a `hello`
   with the proof of the server token closes with `4401`. A paired client acts
   as the default owner of the Hub. The loopback listener serves `pair.create`,
   `pair.revoke`, and `pair.list`; without `:public` they answer

@@ -1,4 +1,4 @@
-//! The handshake of protocol 17 (rule O1 of `docs/features/wire-protocol.md`):
+//! The handshake of protocol 18 (rule O1 of `docs/features/wire-protocol.md`):
 //! the server sends `challenge`, the client sends `hello`, the server sends
 //! `welcome` or `refused`. Any other frame is a break.
 //!

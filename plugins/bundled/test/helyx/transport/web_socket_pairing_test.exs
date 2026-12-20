@@ -206,21 +206,34 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       :gen_tcp.close(socket)
     end
 
-    test "pair.list filters out any legacy hands rows stored in Hub", context do
-      legacy = %{
-        kind: "hands",
-        name: "old_runner",
-        public_key: :crypto.strong_rand_bytes(32),
-        created_at: 0
-      }
+    test "legacy hands rows are hidden from pair.list and do not block new client pairing",
+         context do
+      for n <- 1..Hub.max_peers() do
+        legacy = %{
+          kind: "hands",
+          name: "old_runner_#{n}",
+          public_key: :crypto.strong_rand_bytes(32),
+          created_at: 0
+        }
 
-      assert :ok = Hub.put_peer(context.hub, legacy, Hub.max_peers())
+        assert :ok = Hub.put_peer(context.hub, legacy, Hub.max_peers())
+      end
 
       socket = WireClient.open(context.loop, @token)
 
       assert %{"ok" => true, "result" => %{"peers" => []}} =
                WireClient.request(socket, "1", "pair.list", %{})
 
+      {client_link, _expires} = link(context, "laptop")
+      {peer, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, client_link)
+
+      assert %{
+               "ok" => true,
+               "result" => %{"peers" => [%{"kind" => "client", "name" => "laptop"}]}
+             } =
+               WireClient.request(socket, "2", "pair.list", %{})
+
+      :ssl.close(peer)
       :gen_tcp.close(socket)
     end
 
