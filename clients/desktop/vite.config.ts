@@ -15,6 +15,8 @@ export default defineConfig({
     host: host || false,
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
     watch: { ignored: ["**/src-tauri/**"] },
+    // `../shared` holds the pure TypeScript that the desktop and the phone share.
+    fs: { allow: [".", "../shared"] },
   },
   envPrefix: ["VITE_", "TAURI_ENV_"],
   build: {
