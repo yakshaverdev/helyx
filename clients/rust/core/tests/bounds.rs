@@ -43,15 +43,31 @@ fn the_client_has_the_bounds_of_the_file() {
                 assert_eq!(ms, bound_ms + 5_000, "sessions.saved");
             }
             // Extension ops sent via `Request::Custom` do not have built-in arms in
-            // `operation::deadline`; account for them explicitly so new keys in
-            // `bounds.json` cannot go unchecked.
+            // `operation::deadline`; verify they stay within `MAX_CUSTOM_DEADLINE`.
             "files.tree" | "files.read" => {
-                assert!(bound_ms > 0, "{key}");
+                assert!(
+                    bound_ms > 0 && bound_ms <= operation::MAX_CUSTOM_DEADLINE.as_millis() as u64,
+                    "{key}"
+                );
             }
-            op => {
-                let ms = operation::deadline(op).unwrap().as_millis() as u64;
-                assert_eq!(ms, bound_ms, "{op}");
+            "abort"
+            | "stop"
+            | "subscribe"
+            | "worktrees.list"
+            | "worktrees.remove"
+            | "git.diff"
+            | "git.commit"
+            | "git.push"
+            | "checkpoints.list"
+            | "checkpoints.diff"
+            | "checkpoints.restore"
+            | "voice.transcribe"
+            | "session.aside"
+            | "session.handoff" => {
+                let ms = operation::deadline(key).unwrap().as_millis() as u64;
+                assert_eq!(ms, bound_ms, "{key}");
             }
+            other => panic!("unhandled deadlines_ms key in bounds.json: {other}"),
         }
     }
     assert!(saw_default, "deadlines_ms must include default");
