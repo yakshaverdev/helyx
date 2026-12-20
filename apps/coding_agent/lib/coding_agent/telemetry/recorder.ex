@@ -1,13 +1,8 @@
-defmodule Helyx.Telemetry.Recorder do
+defmodule CodingAgent.Telemetry.Recorder do
   @moduledoc """
-  Records the events of `events/0` as JSON lines in a file that a product
-  opens. It implements no interface: a product starts it, and a server keeps
-  its events with no collector (`docs/features/provider-telemetry.md`).
-
-      children = [
-        {Helyx.Telemetry.Recorder, []},
-        # ...
-      ]
+  Records the events from `events/0` as JSON lines.
+  `CodingAgent.Application` supervises the recorder. `CodingAgent.Serve`
+  opens and closes the file (`docs/features/provider-telemetry.md`).
 
   The recorder starts closed: it drops every event until `open/3`, and
   again after `close/1`. Each line holds the time, the event name, the

@@ -8,7 +8,7 @@ defmodule CodingAgent.Application do
     configure_services()
 
     Supervisor.start_link(
-      [{Helyx.Telemetry.Recorder, []}, {Task.Supervisor, name: CodingAgent.Servers}],
+      [{CodingAgent.Telemetry.Recorder, []}, {Task.Supervisor, name: CodingAgent.Servers}],
       strategy: :one_for_one,
       name: CodingAgent.Supervisor
     )

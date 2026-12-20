@@ -1,7 +1,8 @@
-defmodule Helyx.LedgerTest do
+defmodule CodingAgent.LedgerTest do
   use ExUnit.Case, async: true
 
-  alias Helyx.{Ledger, Message, Store, Usage}
+  alias CodingAgent.Ledger
+  alias Helyx.{Message, Store, Usage}
   alias Helyx.Session.Totals
   alias Helyx.Test.SessionFile
 

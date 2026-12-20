@@ -218,10 +218,10 @@ defmodule CodingAgent.ServeTest do
     task = serve(["--model", "fake/echo"])
     ready(file)
 
-    assert Helyx.Telemetry.Recorder.path() == Path.join(sessions, "telemetry.jsonl")
+    assert CodingAgent.Telemetry.Recorder.path() == Path.join(sessions, "telemetry.jsonl")
 
     assert {0, _out, ""} = stop(task)
-    assert Helyx.Telemetry.Recorder.path() == nil
+    assert CodingAgent.Telemetry.Recorder.path() == nil
     assert File.exists?(Path.join(sessions, "telemetry.jsonl"))
     free()
   end

@@ -114,7 +114,7 @@ A child that leaves its process group (`setsid`, `set -m`, `setpgrp`) is not rel
 
 ### Unified SQLite store (`Helyx.Store`)
 
-When `Helyx.Core` starts with `:sessions_dir` (default `~/.helyx/sessions`, created with mode `0700` when newly created), Core supervises a `Helyx.Store` GenServer managing `<sessions_dir>/helyx.db` in SQLite WAL mode (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`). Offline readers such as `Helyx.Ledger` read the same database concurrently via `Helyx.Store.with_db/2`.
+When `Helyx.Core` starts with `:sessions_dir` (default `~/.helyx/sessions`, created with mode `0700` when newly created), Core supervises a `Helyx.Store` GenServer managing `<sessions_dir>/helyx.db` in SQLite WAL mode (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`). Offline readers such as `CodingAgent.Ledger` read the same database concurrently via `Helyx.Store.with_db/2`.
 
 Schema (version 1):
 

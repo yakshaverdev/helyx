@@ -129,6 +129,6 @@ The comp is a proposal with demo data. The app shows only the facts that it has.
 ## Open points
 
 - The label is `Thinking level`, in sentence case, because of the Sentence Case Rule.
-- Cost and token totals on the Usage page need a value from the server. `Helyx.Ledger` has the totals. The weekly budget stays a later setting.
+- Cost and token totals on the Usage page need a value from the server. `CodingAgent.Ledger` has the totals. The weekly budget stays a later setting.
 - `DESIGN.md` is not updated yet. The section `Differences from DESIGN.md` is the list of rules to change there.
 - The comp does not show the palette (`⌘K`), the Changes pane, or Restore. The app keeps them as they were.

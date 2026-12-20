@@ -4,15 +4,15 @@
 
 The user runs `mix helyx.stats` in `apps/coding_agent`, or `mix helyx.stats --days 7 --json`, and sees what the saved sessions used in a window: the tokens in, the tokens out, the cache share, and the cost with the marks of the footer; the same values by UTC day, by model, and by project folder; the ten sessions with the highest known cost; the assistant replies by stop reason and model; each tool with its calls, errors, error percentage, and the wall times from a call to its result at p50, p95, and the maximum; the hook answers by point and answer and the denies by tool; the count of compactions; and what the report skipped.
 
-**Derive, not store.** The report folds saved sessions directly from `<sessions_dir>/helyx.db` via `Helyx.Store.with_db/2` in read-only SQLite WAL mode. Nothing new is written, so no cache or secondary table can disagree with the store. The fold lives in `plugins/bundled` (`Helyx.Ledger`) and the Mix task is a thin caller.
+**Derive, not store.** The report folds saved sessions directly from `<sessions_dir>/helyx.db` via `Helyx.Store.with_db/2` in read-only SQLite WAL mode. Nothing new is written, so no cache or secondary table can disagree with the store. The fold lives in `apps/coding_agent` (`CodingAgent.Ledger`) and the Mix task is a thin caller.
 
 The user story: I have run long sessions for a few weeks. I ask which model and which project cost the most, which tools fail, and how long a tool call waits. The report answers directly from the unified SQLite store, concurrently with a running server, and reports any skipped entries instead of guessing.
 
 ## Interface changes
 
-### `Helyx.Ledger` (`plugins/bundled/lib/helyx/ledger.ex`)
+### `CodingAgent.Ledger` (`apps/coding_agent/lib/coding_agent/ledger.ex`)
 
-`Helyx.Ledger.read(dir, opts) :: {:ok, t()} | {:error, :invalid_window | :invalid_cwd}` opens `<dir>/helyx.db` via `Helyx.Store.with_db/2` and folds stored sessions and `session_entries` over the window into a ledger.
+`CodingAgent.Ledger.read(dir, opts) :: {:ok, t()} | {:error, :invalid_window | :invalid_cwd}` opens `<dir>/helyx.db` via `Helyx.Store.with_db/2` and folds stored sessions and `session_entries` over the window into a ledger.
 
 | Option | Meaning |
 | ------ | ------- |
@@ -23,7 +23,7 @@ The user story: I have run long sessions for a few weeks. I ask which model and 
 
 The struct holds the window, session counts (`files`, `skipped_files`), entry skip counters (`skipped_entries`, `too_large`, `torn`), `totals`, `by_day`, `by_model`, `by_project`, `sessions`, `replies`, `tools`, `hooks`, `denies`, and `compactions`. `sessions` holds one entry per folded session keyed by session id, with `cwd`, `prompt`, `totals`, and `parent` session id. `tools` holds the calls, errors, a fixed wall-time histogram (`@max_bucket = 40`), and the exact maximum. Every token and cost sum goes through `Helyx.Session.Totals.add/2`; there is no second sum rule.
 
-### `Helyx.Ledger.Report` (`plugins/bundled/lib/helyx/ledger/report.ex`)
+### `CodingAgent.Ledger.Report` (`apps/coding_agent/lib/coding_agent/ledger/report.ex`)
 
 `text/1` gives one section for each item of the goal, each a table of padded columns. `json/1` gives the same values with string keys, costs as numbers or null with `cost_unknown` and `cost_list`, and percentiles as integers or null. Every text read from the store is cleaned in `Report` itself: each invalid byte and each control character becomes `?`, so stored text cannot write escape codes to the terminal.
 
@@ -39,10 +39,10 @@ ADR 0016 §1 replaced JSONL file walking (`Helyx.Ledger.Lines`) with direct read
 
 | What | Bound | Over the bound |
 | ---- | ----- | -------------- |
-| sessions read | `Helyx.Ledger.@max_files` (10,000), newest by `updated_at` | remaining sessions count in `skipped_files` |
-| wall-time histogram | `Helyx.Ledger.@max_bucket` (40), so the map has a fixed size for any number of calls; the exact maximum is kept | every larger value uses the top bucket |
+| sessions read | `CodingAgent.Ledger.@max_files` (10,000), newest by `updated_at` | remaining sessions count in `skipped_files` |
+| wall-time histogram | `CodingAgent.Ledger.@max_bucket` (40), so the map has a fixed size for any number of calls; the exact maximum is kept | every larger value uses the top bucket |
 | window days | 1 to 3,650 (`Mix.Tasks.Helyx.Stats.@max_days`) | one line on stderr and status 1 |
-| text from the store | each invalid byte and each control character becomes `?` (`Helyx.Ledger.Report`) | replacement character only |
+| text from the store | each invalid byte and each control character becomes `?` (`CodingAgent.Ledger.Report`) | replacement character only |
 | invalid entries | entries with a bad timestamp, message rejected by `Helyx.Store.Codec`, or invalid hook entry | counted in `skipped_entries` |
 
 ## Ownership

@@ -1,16 +1,15 @@
-defmodule Helyx.Telemetry.RecorderTest do
+defmodule CodingAgent.Telemetry.RecorderTest do
   # Not async: a telemetry handler is global and the recorder writes a file.
   use ExUnit.Case, async: false
 
   @moduletag :tmp_dir
 
-  alias Helyx.Telemetry.Recorder
+  alias CodingAgent.Telemetry.Recorder
 
   @event [:helyx, :provider, :attempt]
   @max_bytes 4_096
 
-  # The recorder runs under a name of its own, so a test never meets the
-  # recorder of another one or the default name of a product.
+  # Use a separate name for each test because the app starts the default recorder.
   defp start do
     name = :"recorder_#{System.unique_integer([:positive])}"
     start_supervised!({Recorder, name: name})

@@ -139,7 +139,7 @@ defmodule CodingAgent.Serve do
   end
 
   defp telemetry(dir) do
-    case Helyx.Telemetry.Recorder.open(
+    case CodingAgent.Telemetry.Recorder.open(
            Path.join(dir, "telemetry.jsonl"),
            CodingAgent.LogFile.max_bytes()
          ) do
@@ -480,7 +480,7 @@ defmodule CodingAgent.Serve do
   end
 
   defp close_telemetry do
-    Helyx.Telemetry.Recorder.close()
+    CodingAgent.Telemetry.Recorder.close()
   catch
     :exit, _ -> :ok
   end

@@ -15,8 +15,8 @@ defmodule Mix.Tasks.Helyx.Stats do
 
   use Mix.Task
 
-  alias Helyx.Ledger
-  alias Helyx.Ledger.Report
+  alias CodingAgent.Ledger
+  alias CodingAgent.Ledger.Report
 
   @switches [days: :integer, since: :string, until: :string, cwd: :string, json: :boolean]
   @default_days 30

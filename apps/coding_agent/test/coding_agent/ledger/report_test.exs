@@ -1,8 +1,8 @@
-defmodule Helyx.Ledger.ReportTest do
+defmodule CodingAgent.Ledger.ReportTest do
   use ExUnit.Case, async: true
 
-  alias Helyx.Ledger
-  alias Helyx.Ledger.Report
+  alias CodingAgent.Ledger
+  alias CodingAgent.Ledger.Report
   alias Helyx.Session.Totals
 
   test "each cost form, with the list mark of a known cost" do
