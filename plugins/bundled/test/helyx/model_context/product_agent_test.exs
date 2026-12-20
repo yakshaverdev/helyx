@@ -108,16 +108,30 @@ defmodule Helyx.ModelContext.ProductAgentTest do
     assert system =~ "Tabular figures"
   end
 
-  test "keeps the default context after the product section", %{tmp_dir: dir} do
+  test "keeps the Helyx docs and default sections after the product section without coding identity",
+       %{tmp_dir: dir} do
     File.write!(Path.join(dir, "AGENTS.md"), "product rules")
     system = system(dir)
 
     assert String.starts_with?(system, "You are the default agent of a Helyx product.")
-    assert system =~ "You are a coding agent."
+    refute system =~ "You are a coding agent."
+    refute system =~ "You are a helpful assistant."
+    assert system =~ "## Helyx docs\n\nYou run in Helyx."
+    assert system =~ "## This session"
     assert system =~ "## #{Path.join(dir, "AGENTS.md")}\n\nproduct rules"
 
-    [product, _rest] = String.split(system, "You are a coding agent.", parts: 2)
+    [product, rest] = String.split(system, "## Helyx docs", parts: 2)
     assert product =~ "### Quiet Board contribution guide"
+    assert rest =~ "## This session"
+  end
+
+  test "honors :docs_root override for Helyx docs", %{tmp_dir: dir} do
+    refute system(dir, docs_root: dir) =~ "## Helyx docs"
+
+    File.write!(Path.join(dir, "README.md"), "")
+    system = system(dir, docs_root: dir)
+    assert system =~ "## Helyx docs\n\nYou run in Helyx."
+    assert system =~ "Helyx root: #{dir}\nREADME: #{dir}/README.md"
   end
 
   test "the largest prompt stays under the cap of the store entry", %{tmp_dir: dir} do

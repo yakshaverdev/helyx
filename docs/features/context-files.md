@@ -12,7 +12,7 @@ User story: I start Helyx in `~/code/proj`. The model sees `~/.helyx/AGENTS.md`,
 
 `Helyx.ModelContext.Default.build/2` builds the system prompt from:
 
-1. the base prompt, then the docs and session sections (`docs/features/agent-self-knowledge.md`), which are not part of the total cap below;
+1. the base prompt, optional caller-supplied docs, and the session section (`docs/features/agent-self-knowledge.md`), which are not part of the total cap below;
 2. the global file `~/.helyx/AGENTS.md` (`@global_file`, relative to the home directory, next to `~/.helyx/sessions`);
 3. for each folder from `/` down to the working directory, the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md` that is a regular file there (`@file_names`).
 

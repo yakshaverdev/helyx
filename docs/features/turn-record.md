@@ -4,7 +4,7 @@ Ticket #553. Status: the five decisions below were decided by the owner on 2026-
 
 ## Goal
 
-A user who opens an old session cannot see what the model got on a turn. The ModelContext builds the system prompt again before every provider call (`Helyx.ModelContext.Default.build/2`: the base prompt, the docs section, the session section, the skills catalog, and the context files, read from the disk at each build), and earlier sessions did not store it. A later edit to `AGENTS.md` hides what an earlier turn read. Since #490 a summary also stands in place of older messages.
+A user who opens an old session cannot see what the model got on a turn. The ModelContext builds the system prompt again before every provider call (`Helyx.ModelContext.Default.build/2`: the base prompt, optional caller-supplied docs, the session section, the skills catalog, and the context files, read from the disk at each build), and earlier sessions did not store it. A later edit to `AGENTS.md` hides what an earlier turn read. Since #490 a summary also stands in place of older messages.
 
 With this feature `Helyx.Store` (`session_entries`) holds the system prompt of each provider call, so a reader (or a JSONL export via `Helyx.Store.export_jsonl/2`) can give, for any assistant message, the system prompt and the summary that the model got.
 
@@ -87,7 +87,7 @@ None.
 | text of one `system_prompt` entry, at the write | 262,144 bytes | the first 262,144 bytes, cut on a character boundary, with `bytes` the whole size (decision 2) | `Helyx.Store` |
 | text of one `system_prompt` entry, at a resume | skipped on load: the resume keeps nothing of the entry | ignored on resume (decision 2) | `Helyx.Store` |
 | the system prompt of a context, at the boundary of the plugins | a string of valid UTF-8, or nil; no size bound in Core: only the store entry has the cap | `{:bad_context, plugin}`, the turn fails | `Helyx.Session.Stream.prepare/4` |
-| system prompt of the bundled ModelContext | the sum of its caps: the context files 102,400 bytes (`2 * Helyx.Text.max_bytes()`), the skills catalog 16,384 bytes, the session section 4 lines and the docs section 4 path lines of at most 4,096 bytes each (32,768 bytes), and the fixed text of the base prompt, the headings, the docs rule, and the topic map (about 1.5 KB): about 153 KB, under the entry cap | not reached by the bundled plugin | `Helyx.ModelContext.Default` |
+| system prompt of the bundled / coding ModelContext | the sum of its caps: the context files 102,400 bytes (`2 * Helyx.Text.max_bytes()`), the skills catalog 16,384 bytes, the session section 4 lines and (when supplied) the docs section 4 path lines of at most 4,096 bytes each (32,768 bytes), and the caller's fixed base prompt / docs map text (about 1.5 KB for `CodingAgent.ModelContext`): about 153 KB, under the entry cap | not reached by the bundled or coding plugins | `Helyx.ModelContext.Default` and its callers (`CodingAgent.ModelContext`, `Helyx.ModelContext.ProductAgent`) |
 | growth of stored entries per provider call | 0 bytes when the prompt did not change; one entry when it changed | none: bounded by the number of calls, as messages are | the session |
 | growth per resume | one entry at the first provider call after the resume (decision 3) | none | the session |
 | hash of the last written text | 32 bytes, in the session's store handle | none | `Helyx.Store` |

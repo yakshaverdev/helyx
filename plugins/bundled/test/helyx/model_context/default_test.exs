@@ -254,6 +254,16 @@ defmodule Helyx.ModelContext.DefaultTest do
       assert system(Path.join(dir, "home"), dir) =~ "Session directory: not saved\n"
     end
 
+    test "the largest neutral default prompt stays under the cap of the store entry",
+         %{tmp_dir: dir} do
+      fixed = byte_size(system(Path.join(dir, "home"), dir))
+
+      largest =
+        fixed + 4 * @max_value_bytes + Helyx.Skills.max_catalog_bytes() + @max_total_bytes + 64
+
+      assert largest < Helyx.Store.max_system_bytes()
+    end
+
     test "without a README at the root, only the docs section is left out", %{tmp_dir: dir} do
       File.mkdir_p!(Path.join(dir, "helyx/README.md"))
 
