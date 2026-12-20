@@ -64,6 +64,8 @@ defmodule Helyx.Hub.Access do
   def access(arg, auth, level, %{"session" => id}) when level in [:read, :write],
     do: grant(Hub.call(arg.hub, {:session, auth, level, id, exists?(arg, id), nil}))
 
+  def access(_arg, _auth, _level, _params), do: {:error, "forbidden"}
+
   defp grant(:ok), do: :ok
   defp grant(other), do: refused(other)
 

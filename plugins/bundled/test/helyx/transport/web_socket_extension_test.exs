@@ -34,12 +34,29 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     def start_params(opts),
       do: Keyword.get(opts, :start, %{"account" => {:optional, &positive/1}})
 
-    def prepare_start(%{"account" => account} = values, _env, opts),
-      do: {:ok, Map.put(values, "cwd", opts[:dir]), %{"account" => account}}
+    def prepare_start(%{"account" => account} = values, _env, opts) do
+      case Keyword.get(opts, :fail_start) do
+        nil -> {:ok, Map.put(values, "cwd", opts[:dir]), %{"account" => account}}
+        reason -> {:error, "start_failed", reason}
+      end
+    end
 
     def prepare_start(values, _, _), do: {:ok, values, %{}}
 
-    def run(_op, values, _env, opts), do: Keyword.get(opts, :answer, {:ok, values})
+    def run(_op, values, _env, opts) do
+      if pid = opts[:notify], do: send(pid, :ran)
+      Keyword.get(opts, :answer, {:ok, values})
+    end
+  end
+
+  defmodule DenyAuthority do
+    @behaviour WebSocket.Authority
+    def hello(_, _), do: {:ok, :caller}
+    def access(_, _, _, _), do: {:error, "forbidden"}
+    def check(_, _, _, params), do: {:ok, params}
+    def run(_, _, _, _), do: {:error, "forbidden"}
+    def result(_, _, _, _, _), do: :ok
+    def release(_, _, _, _), do: :ok
   end
 
   defmodule Legacy do
@@ -79,10 +96,44 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
           %{params: %{"session" => {:required, :int}}, access: :read},
           %{params: %{}, access: :credential, slot?: 1},
           %{params: %{}, access: :credential, deadline: 0},
+          %{params: %{}, access: :credential, deadline: :infinity},
+          %{params: %{}, access: :credential, deadline: 300_001},
           %{params: %{"id" => {:required, :unknown}}, access: :credential}
         ] do
       invalid([{Product, ops: %{"invalid" => spec}}])
     end
+
+    assert {:ok, _} =
+             Extension.index(
+               [
+                 {Product,
+                  ops: %{"bounded" => %{access: :credential, params: %{}, deadline: 300_000}}}
+               ],
+               nil
+             )
+
+    assert Ops.deadline("files.tree", true) == 20_000
+    assert Ops.deadline("files.read", true) == 20_000
+    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :unknown, %{})
+    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :read, %{})
+  end
+
+  test "a custom authority denying access/4 prevents extension execution" do
+    core = :"extension_deny_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+
+    ws =
+      start_supervised!(
+        {WebSocket,
+         core: core,
+         port: 0,
+         authority: {DenyAuthority, nil},
+         extensions: [{Product, notify: self()}]}
+      )
+
+    socket = Client.open(WebSocket.port(ws))
+    assert %{"error" => %{"code" => "forbidden"}} = req(socket, "crm.ping")
+    refute_receive :ran
   end
 
   test "binding validates custom parameters and preserves encoder and deadline facts" do
@@ -186,15 +237,66 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     assert {:close, 4403} = Client.until_close(ann)
   end
 
-  test "start passes the effective directory to both the session and Hub", context do
-    %{owner: owner, core: core} = serve(context)
+  defp open_user(hub, port, name) do
+    {:ok, %{id: user}} = Hub.add_user(hub, name)
+    {:ok, token} = Hub.create_token(hub, user, "phone")
+    token_id = hd(String.split(token, "."))
+    {:ok, socket} = Client.upgrade(port)
+
+    Client.send_frame(
+      socket,
+      Map.put(Client.hello(Client.challenge(socket), token), "token", token_id)
+    )
+
+    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
+    {socket, token_id}
+  end
+
+  test "start passes the effective directory to both the session and Hub for a non-default owner",
+       context do
+    %{hub: hub, port: port, core: core} = serve(context)
+    {ann, _token_id} = open_user(hub, port, "ann")
     params = %{"cwd" => File.cwd!(), "model" => "fake/echo", "account" => 7}
 
     assert %{"result" => %{"session" => id, "account" => "7"} = reply} =
-             req(owner, "start", params)
+             req(ann, "start", params)
 
     assert map_size(reply) == 2
-    assert_directory(owner, core, id, context.tmp_dir)
+    assert_directory(ann, core, id, context.tmp_dir)
+  end
+
+  test "a failing prepare_start returns start_failed and releases the Hub session slot",
+       %{tmp_dir: dir} do
+    core = :"extension_fail_#{System.unique_integer([:positive])}"
+    data = Path.join(dir, "data")
+    File.mkdir_p!(data)
+    File.chmod!(data, 0o700)
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
+
+    hub =
+      start_supervised!(
+        {Hub,
+         core: core, default_owner: "owner", server_token: fn -> @token end, max_live_sessions: 1},
+        id: :hub
+      )
+
+    ws =
+      start_supervised!(
+        {WebSocket,
+         core: core,
+         port: 0,
+         authority: Hub.authority(hub),
+         extensions: [{Product, dir: dir, fail_start: "account blocked"}]}
+      )
+
+    socket = Client.open(WebSocket.port(ws), @token)
+
+    assert %{"error" => %{"code" => "start_failed", "text" => "account blocked"}} =
+             req(socket, "start", %{"cwd" => dir, "model" => "fake/echo", "account" => 1})
+
+    # The only Hub live-session slot was released, so a normal start succeeds.
+    assert %{"result" => %{"session" => _id}} =
+             req(socket, "start", %{"cwd" => dir, "model" => "fake/echo"})
   end
 
   defp assert_directory(owner, core, id, cwd) do
@@ -206,7 +308,8 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
 
   test "a failed start retains its worktree and releases the only place for a subdirectory start",
        context do
-    %{owner: owner, core: core} = serve(context)
+    %{hub: hub, port: port, core: core} = serve(context)
+    {ann, _token_id} = open_user(hub, port, "ann")
     previous = Application.get_env(:helyx_plugins, :worktree_root)
     Application.put_env(:helyx_plugins, :worktree_root, Path.join(context.tmp_dir, "trees"))
 
@@ -230,7 +333,7 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     end
 
     assert %{"error" => %{"code" => "unknown_provider"}} =
-             req(owner, "start", %{
+             req(ann, "start", %{
                "cwd" => cwd,
                "model" => "missing/echo",
                "worktree" => %{"branch" => "retained"}
@@ -240,12 +343,12 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     assert Enum.any?(trees, &(&1.branch == "helyx/retained"))
 
     assert %{"result" => %{"session" => id, "worktree" => %{"path" => root}}} =
-             req(owner, "start", %{
+             req(ann, "start", %{
                "cwd" => cwd,
                "model" => "fake/echo",
                "worktree" => %{"branch" => "ready"}
              })
 
-    assert_directory(owner, core, id, Path.join(root, "nested"))
+    assert_directory(ann, core, id, Path.join(root, "nested"))
   end
 end

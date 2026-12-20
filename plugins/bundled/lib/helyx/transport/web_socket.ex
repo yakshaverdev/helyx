@@ -41,8 +41,10 @@ defmodule Helyx.Transport.WebSocket do
   `{module, options}` pairs. The default is `[]`.
 
   `coding: true` appends `Helyx.Transport.WebSocket.Extension.Coding` to
-  `:extensions`. It enables `worktrees.*`, `git.*`, `checkpoints.*`, `files.*`,
-  and the `worktree` option of `start`. The default is `false`.
+  `:extensions` (passing both `coding: true` and `Extension.Coding` in
+  `:extensions` returns `{:error, :invalid_options}`). It enables
+  `worktrees.*`, `git.*`, `checkpoints.*`, `files.*`, and the `worktree`
+  option of `start`. The default is `false`.
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the 64 connections of the server HTTP 503.

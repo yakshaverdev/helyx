@@ -419,9 +419,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp call(core, "start", values),
-    do: fn -> start_session(core, values) end
-
   defp call(core, "sessions.saved", values),
     do: fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end
 
@@ -588,13 +585,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp cast(_core, :effort, effort)
        when is_binary(effort) and byte_size(effort) in 1..@max_effort_bytes do
     if effort =~ ~r/\A[a-z0-9_-]+\z/, do: {:ok, effort}, else: :bad_params
-  end
-
-  defp cast(_core, caster, value) when is_function(caster, 1) do
-    case caster.(value) do
-      :error -> :bad_params
-      ok -> ok
-    end
   end
 
   defp cast(_core, :strings, list) when is_list(list) do

@@ -35,6 +35,8 @@
     "checkpoints.list": 70000,
     "checkpoints.diff": 160000,
     "checkpoints.restore": 220000,
+    "files.tree": 20000,
+    "files.read": 20000,
     "voice.transcribe": 155000,
     "session.aside": 35000,
     "session.handoff": 35000

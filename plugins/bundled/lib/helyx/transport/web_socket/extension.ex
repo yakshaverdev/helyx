@@ -9,6 +9,8 @@ defmodule Helyx.Transport.WebSocket.Extension do
 
   alias Helyx.Transport.WebSocket.{Bounds, Ops}
 
+  @max_deadline_ms 300_000
+
   @type access :: :credential | :operator | :read | :write
   @type caster :: (term() -> {:ok, term()} | :error)
   @type kind ::
@@ -32,7 +34,7 @@ defmodule Helyx.Transport.WebSocket.Extension do
   @type env :: %{core: Helyx.Core.name()}
   @type op_spec :: %{
           optional(:slot?) => boolean(),
-          optional(:deadline) => pos_integer() | :infinity,
+          optional(:deadline) => pos_integer(),
           params: %{String.t() => {:required | :optional, kind()}},
           access: access()
         }
@@ -121,7 +123,7 @@ defmodule Helyx.Transport.WebSocket.Extension do
     deadline = Map.get(spec, :deadline, Bounds.deadline(name))
 
     validate(
-      is_boolean(slot) and (deadline == :infinity or (is_integer(deadline) and deadline > 0))
+      is_boolean(slot) and is_integer(deadline) and deadline > 0 and deadline <= @max_deadline_ms
     )
 
     %{module: mod, opts: opts, access: access, params: params, slot?: slot, deadline: deadline}
