@@ -6,6 +6,7 @@ defmodule Helyx.Session.ToolRegistry do
 
   defstruct all_fixed: %{},
             fixed: %{},
+            only: nil,
             groups: %{},
             announced: %{},
             sources: [],
@@ -18,6 +19,7 @@ defmodule Helyx.Session.ToolRegistry do
   @type t :: %__MODULE__{
           all_fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
+          only: [String.t()] | nil,
           groups: %{{module(), String.t()} => %{state: term(), entries: [map()]}},
           announced: %{module() => [String.t()]},
           sources: [module()],
@@ -37,11 +39,11 @@ defmodule Helyx.Session.ToolRegistry do
 
   def max_activated, do: @max_activated
 
-  def new(tools, concurrent, sources) do
+  def new(tools, concurrent, sources, only \\ nil) do
     fixed =
       Map.new(tools, fn {tool, spec} -> {spec.name, {tool, spec, spec.name in concurrent}} end)
 
-    derive(%__MODULE__{all_fixed: fixed, fixed: fixed, sources: sources})
+    derive(%__MODULE__{all_fixed: fixed, fixed: fixed, only: only, sources: sources})
   end
 
   def modules(%__MODULE__{} = registry),
@@ -73,15 +75,34 @@ defmodule Helyx.Session.ToolRegistry do
     if changed?, do: changed(registry), else: registry
   end
 
-  def refresh_fixed(%__MODULE__{} = registry, disabled) do
-    fixed =
-      Map.reject(registry.all_fixed, fn {_name, {tool, _spec, _concurrent?}} ->
-        MapSet.member?(disabled, tool)
-      end)
+  def refresh_fixed(%__MODULE__{} = registry, core) do
+    case Helyx.Tool.specs(core, registry.only) do
+      {:ok, active_tools} ->
+        concurrent = Helyx.Tool.concurrent(active_tools)
 
-    if fixed != registry.fixed,
-      do: changed(%{registry | fixed: fixed}),
-      else: registry
+        fixed =
+          Map.new(active_tools, fn {tool, spec} ->
+            {spec.name, {tool, spec, spec.name in concurrent}}
+          end)
+
+        all_fixed = Map.merge(registry.all_fixed, fixed)
+
+        if fixed != registry.fixed or all_fixed != registry.all_fixed,
+          do: changed(%{registry | all_fixed: all_fixed, fixed: fixed}),
+          else: registry
+
+      {:error, _reason} ->
+        disabled = Helyx.Core.disabled_plugins(core)
+
+        fixed =
+          Map.reject(registry.all_fixed, fn {_name, {tool, _spec, _concurrent?}} ->
+            MapSet.member?(disabled, tool)
+          end)
+
+        if fixed != registry.fixed,
+          do: changed(%{registry | fixed: fixed}),
+          else: registry
+    end
   end
 
   defp derive(registry) do

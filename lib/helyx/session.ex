@@ -104,7 +104,7 @@ defmodule Helyx.Session do
 
       Server.create(
         %{state | init: init, plugins: %{state.plugins | model_context: model_context}},
-        {tools, concurrent, sources},
+        {tools, concurrent, sources, only},
         Server.Open.create_spec(core, dir, id, cwd, ModelRef.to_string(ref), parent)
       )
     end

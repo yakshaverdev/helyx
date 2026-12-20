@@ -27,6 +27,22 @@ defmodule Helyx.CorePluginDisableTest do
     def run(_args, _cwd), do: {:ok, "hello from product"}
   end
 
+  defmodule ReplacementProductTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "product_greet"
+
+    @impl true
+    def description, do: "Greets from replacement code."
+
+    @impl true
+    def parameters, do: %{"type" => "object", "properties" => %{}}
+
+    @impl true
+    def run(_args, _cwd), do: {:ok, "hello from replacement"}
+  end
+
   defmodule SecondTool do
     @behaviour Helyx.Tool
 
@@ -458,5 +474,75 @@ defmodule Helyx.CorePluginDisableTest do
 
     assert :ok = Helyx.Core.swap_plugins(core, [DenyToolHook], [SettleHook])
     assert Helyx.Core.plugins(core, Helyx.Hook) == [SettleHook]
+  end
+
+  test "swap_plugins/3 replaces fixed tools in both directions for live sessions while preserving tool restrictions" do
+    core = start_core([ScriptProvider, ProductTool, SecondTool])
+
+    call_greet_1 = %ToolCall{id: "swap_t1", name: "product_greet", arguments: %{}}
+    call_second = %ToolCall{id: "swap_t2", name: "second_tool", arguments: %{}}
+    call_greet_2 = %ToolCall{id: "swap_t3", name: "product_greet", arguments: %{}}
+
+    {:ok, session} =
+      Session.start(core,
+        model:
+          scripted_model([
+            [call_greet_1],
+            ["ok1"],
+            [call_second],
+            ["ok2"],
+            [call_greet_2],
+            ["ok3"]
+          ]),
+        tools: ["product_greet"]
+      )
+
+    {:ok, _snap, _ref} = Session.subscribe(session)
+
+    # Swap ProductTool -> ReplacementProductTool (same tool name, not in original all_fixed).
+    assert :ok = Helyx.Core.swap_plugins(core, [ProductTool], [ReplacementProductTool])
+
+    assert :ok = Session.prompt(session, "call replacement")
+
+    assert_receive {:helyx_event,
+                    %{
+                      type: :tool_execution_end,
+                      data: %{message: %{tool_call_id: "swap_t1"} = msg1}
+                    }},
+                   5_000
+
+    refute msg1.is_error
+    assert Message.text(msg1) == "hello from replacement"
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+
+    # Session's tools: ["product_greet"] restriction must still block SecondTool.
+    assert :ok = Session.prompt(session, "try restricted tool")
+
+    assert_receive {:helyx_event,
+                    %{
+                      type: :tool_execution_end,
+                      data: %{message: %{tool_call_id: "swap_t2"} = msg2}
+                    }},
+                   5_000
+
+    assert msg2.is_error
+    assert Message.text(msg2) =~ "unknown tool: second_tool"
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+
+    # Swap back ReplacementProductTool -> ProductTool.
+    assert :ok = Helyx.Core.swap_plugins(core, [ReplacementProductTool], [ProductTool])
+
+    assert :ok = Session.prompt(session, "call original")
+
+    assert_receive {:helyx_event,
+                    %{
+                      type: :tool_execution_end,
+                      data: %{message: %{tool_call_id: "swap_t3"} = msg3}
+                    }},
+                   5_000
+
+    refute msg3.is_error
+    assert Message.text(msg3) == "hello from product"
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
   end
 end

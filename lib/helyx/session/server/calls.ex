@@ -162,7 +162,7 @@ defmodule Helyx.Session.Server.Calls do
   defp refresh_plugins(%State{core: core} = state) do
     old_specs = state.registry.specs
     old_memory = state.plugins.memory
-    registry = ToolRegistry.refresh_fixed(state.registry, Helyx.Core.disabled_plugins(core))
+    registry = ToolRegistry.refresh_fixed(state.registry, core)
 
     if state.hands != nil do
       Hands.sync_plugins(state.hands, ToolRegistry.modules(registry), Helyx.Core.hooks(core))
@@ -193,7 +193,7 @@ defmodule Helyx.Session.Server.Calls do
     registry =
       state.registry
       |> ToolRegistry.disable(disabled)
-      |> ToolRegistry.refresh_fixed(disabled)
+      |> ToolRegistry.refresh_fixed(core)
 
     pruned_plugins = State.disable_plugins(old_plugins, disabled)
 

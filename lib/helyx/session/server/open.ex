@@ -106,7 +106,10 @@ defmodule Helyx.Session.Server.Open do
     end
   end
 
-  defp start_child(%State{core: core} = state, {tools, concurrent, sources}, start) do
+  defp start_child(%State{} = state, {tools, concurrent, sources}, start),
+    do: start_child(state, {tools, concurrent, sources, nil}, start)
+
+  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only}, start) do
     plugins = %{
       model_context:
         state.plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
@@ -114,7 +117,7 @@ defmodule Helyx.Session.Server.Open do
       memory: List.first(Helyx.Core.plugins(core, Helyx.Memory))
     }
 
-    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources)
+    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only)
     session = %{state | plugins: plugins, registry: registry}
 
     DynamicSupervisor.start_child(

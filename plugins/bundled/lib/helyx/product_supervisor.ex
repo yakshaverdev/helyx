@@ -156,6 +156,9 @@ defmodule Helyx.ProductSupervisor do
   # Exits of other linked processes, such as a supervisor whose start failed.
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
+  # Late tracer report arriving after compile cleanup.
+  def handle_info({:compile_worker, _pid}, state), do: {:noreply, state}
+
   defp start_full(state) do
     opts = [strategy: :one_for_one] ++ state.intensity
 
