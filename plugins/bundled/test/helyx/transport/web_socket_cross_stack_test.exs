@@ -4,7 +4,7 @@ defmodule Helyx.Transport.WebSocketCrossStackTest do
   # Rust side is `clients/rust/net/tests/live.rs`, which this test runs with
   # `cargo test`. The stub servers of the Rust tests cannot show that the two
   # sides agree; this test can.
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Helyx.Hub
   alias Helyx.Provider.Fake

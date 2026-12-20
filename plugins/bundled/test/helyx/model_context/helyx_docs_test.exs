@@ -6,7 +6,7 @@ defmodule Helyx.ModelContext.HelyxDocsTest do
 
   # The root is fixed when the module compiles, from the place of its file.
   # So the test compiles a copy of the source, under another name, at a place.
-  defp docs_root(place) do
+  defp compile_copy(place) do
     name = "Helyx.ModelContext.HelyxDocsCopy#{System.unique_integer([:positive])}"
     code = String.replace(File.read!(@source), "Helyx.ModelContext.HelyxDocs", name)
     refute code == File.read!(@source)
@@ -20,11 +20,12 @@ defmodule Helyx.ModelContext.HelyxDocsTest do
       :code.delete(module)
     end)
 
-    module.opts()[:docs_root]
+    module
   end
 
   test "a Helyx checkout is the root of its docs", %{tmp_dir: dir} do
-    assert docs_root(Path.join(dir, "plugins/bundled/lib/helyx/model_context")) == dir
+    copy = compile_copy(Path.join(dir, "plugins/bundled/lib/helyx/model_context"))
+    assert copy.opts()[:docs_root] == dir
 
     assert Helyx.ModelContext.HelyxDocs.opts()[:docs_root] ==
              Path.expand("../../../../..", __DIR__)
@@ -34,7 +35,9 @@ defmodule Helyx.ModelContext.HelyxDocsTest do
   # product, and its README made the product pass as the Helyx docs.
   test "a Hex package in the deps of a product has no docs root", %{tmp_dir: dir} do
     File.write!(Path.join(dir, "README.md"), "# The product")
-    refute docs_root(Path.join(dir, "deps/helyx_plugins/lib/helyx/model_context"))
+    copy = compile_copy(Path.join(dir, "deps/helyx_plugins/lib/helyx/model_context"))
+    opts = copy.opts()
+    refute opts[:docs_root]
 
     system =
       Helyx.ModelContext.Default.build(
@@ -43,9 +46,8 @@ defmodule Helyx.ModelContext.HelyxDocsTest do
           cwd: dir,
           home: dir,
           model: %Helyx.ModelRef{provider: "fake", model: "m"},
-          session_id: "s1",
-          docs_root: nil
-        ] ++ Keyword.delete(Helyx.ModelContext.HelyxDocs.opts(), :docs_root)
+          session_id: "s1"
+        ] ++ opts
       ).system
 
     refute system =~ "Helyx docs"

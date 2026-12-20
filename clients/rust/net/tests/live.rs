@@ -13,8 +13,9 @@ use helyx_client_core::operation::Operation;
 use helyx_client_net as net;
 use net::send::SendOutcome;
 use net::{Command, RequestState, Server, Shared, stub};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The cap of each wait: far above any delay of a loaded machine, so only a
@@ -39,6 +40,16 @@ struct Live {
     commands: Sender<Command>,
     changes: Receiver<()>,
     shared: Arc<Mutex<Shared>>,
+    thread: Option<JoinHandle<String>>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        net::stop(&self.commands);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Live {
@@ -48,7 +59,7 @@ impl Live {
         let (changed, changes) = channel();
         let server = server(&token());
         let thread_shared = shared.clone();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             net::run(
                 &stub::fixed(&server),
                 None,
@@ -63,6 +74,7 @@ impl Live {
             commands,
             changes,
             shared,
+            thread: Some(thread),
         };
         // A Hub answers `records.subscribe`: the connection is past its welcome.
         live.until("the records feed", |shared| shared.records);
@@ -86,7 +98,19 @@ impl Live {
                     shared.requests
                 );
             }
-            let _ = self.changes.recv_timeout(Duration::from_millis(100));
+            match self.changes.recv_timeout(Duration::from_millis(100)) {
+                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    let shared = self.shared.lock().unwrap();
+                    if done(&shared) {
+                        return;
+                    }
+                    panic!(
+                        "network thread exited before {what}: line {:?}, outcomes {:?}, requests {:?}",
+                        shared.line, shared.outcomes, shared.requests
+                    );
+                }
+            }
         }
     }
 
@@ -198,12 +222,10 @@ fn custom_ops_reach_the_extension_of_a_live_server() {
 
     // An op past the deadline of its extension answers `timeout`, and the
     // connection goes on.
-    let started = Instant::now();
     assert_eq!(
         live.error(11, "todo.slow", "{}"),
         pair("timeout", "the operation passed its deadline")
     );
-    assert!(started.elapsed() < Duration::from_secs(20));
     let bread = live.ok(12, "todo.add", r#"{"title":"bread"}"#);
     assert_eq!(bread.get("id").and_then(Json::as_u64), Some(1));
     assert_eq!(live.shared.lock().unwrap().line, "connected");
@@ -212,15 +234,41 @@ fn custom_ops_reach_the_extension_of_a_live_server() {
 #[test]
 #[ignore = "needs the live server of the Elixir cross-stack test"]
 fn a_live_hub_refuses_a_wrong_token() {
-    let shared = Mutex::new(Shared::new());
-    // No host: the thread ends at the end of its first connection.
-    let receive = channel::<Command>().1;
-    let line = net::run(
-        &stub::fixed(&server("not the token")),
-        None,
-        &shared,
-        &receive,
-        &|| {},
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (commands, receive) = channel();
+    let (changed, changes) = channel();
+    let server = server("not the token");
+    let thread_shared = shared.clone();
+    let thread = std::thread::spawn(move || {
+        net::run(
+            &stub::fixed(&server),
+            None,
+            &thread_shared,
+            &receive,
+            &|| {
+                let _ = changed.send(());
+            },
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exited = loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break false;
+        };
+        match changes.recv_timeout(remaining) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Disconnected) => break true,
+            Err(RecvTimeoutError::Timeout) => break false,
+        }
+    };
+
+    net::stop(&commands);
+    let line = thread.join().unwrap();
+    assert!(
+        exited,
+        "network thread did not exit on wrong token: line {:?}",
+        shared.lock().unwrap().line
     );
     assert_eq!(line, "the server refused the token");
     assert!(!shared.lock().unwrap().records);

@@ -30,12 +30,11 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
 
     add_extension(dir, name, root)
 
-    ejected = for {m, _} <- Code.compile_file(Path.join(dir, approval_entry.destination)), do: m
+    compile_and_purge(Path.join(dir, approval_entry.destination))
 
-    compiled =
-      for file <- ~w(#{name}/plugin.ex #{name}.ex #{name}/wire.ex #{name}/application.ex),
-          {m, _} <- Code.compile_file(Path.join([dir, "lib", file])),
-          do: m
+    for file <- ~w(#{name}/plugin.ex #{name}.ex #{name}/wire.ex #{name}/application.ex) do
+      compile_and_purge(Path.join([dir, "lib", file]))
+    end
 
     approval = String.to_existing_atom("Elixir." <> approval_entry.module)
     prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
@@ -49,11 +48,6 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
       if prev_approval == nil,
         do: Application.delete_env(:helyx_plugins, :approval_hook),
         else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
-
-      for m <- compiled ++ ejected do
-        :code.purge(m)
-        :code.delete(m)
-      end
     end)
 
     assert {:ok, sup} = Module.concat(root, Application).start(:normal, [])
@@ -142,6 +136,19 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert Helyx.Core.plugins(core, Helyx.Hook) == [approval]
     assert %{"greeting" => "Good day, Lin, from " <> _} = ok(socket, greet, %{"name" => "Lin"})
     Supervisor.stop(sup)
+  end
+
+  defp compile_and_purge(path) do
+    modules = for {m, _} <- Code.compile_file(path), do: m
+
+    on_exit(fn ->
+      for m <- modules do
+        :code.purge(m)
+        :code.delete(m)
+      end
+    end)
+
+    modules
   end
 
   # The compiler writes its diagnostics to stderr; a test that passes shows none.
