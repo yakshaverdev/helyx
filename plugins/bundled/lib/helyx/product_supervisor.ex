@@ -302,7 +302,6 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp error_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
-  defp error_summary(other), do: reason_summary(other)
 
   defp reason_summary({:shutdown, {:failed_to_start_child, id, reason}}) do
     "failed_to_start_child(#{id_summary(id)}): #{reason_summary(reason)}"
