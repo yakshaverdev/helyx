@@ -3,6 +3,8 @@ defmodule Helyx.Hub.Server do
 
   use GenServer
 
+  require Logger
+
   alias Helyx.Hub.{
     Connections,
     Live,
@@ -19,8 +21,8 @@ defmodule Helyx.Hub.Server do
   @max_users 64
   @max_tokens 16
   @feed_events [:ask, :ask_end, :turn_end]
-  @rewatch_ms 50
-  @max_rewatch_ms 2_000
+  @feed_keys [:live | @feed_events]
+  @rewatch_ms 100
 
   @impl true
   def init(config) do
@@ -36,17 +38,15 @@ defmodule Helyx.Hub.Server do
               feed: nil,
               feed_dropped: 0,
               feed_ref: nil,
-              feed_timer: nil,
-              feed_retry_ms: @rewatch_ms
+              feed_timer: nil
             })
+            |> Live.init()
+            |> Connections.init()
+            |> Wake.init()
+            |> RecordFeed.init()
             |> watch_feed()
 
-          {:ok,
-           state
-           |> Live.init()
-           |> Connections.init()
-           |> Wake.init()
-           |> RecordFeed.init(), {:continue, :live}}
+          {:ok, state, {:continue, :live}}
 
         {:error, _} = error ->
           config.store.close(store)
@@ -93,11 +93,16 @@ defmodule Helyx.Hub.Server do
 
       case sync_feed(state.core) do
         :ok -> state
-        :error -> watch_feed(state)
+        :error -> feed_lost(state, :not_watching)
       end
     else
       state
     end
+  end
+
+  defp feed_lost(state, reason) do
+    Logger.warning("hub feed lost (#{inspect(reason)}); re-watching")
+    watch_feed(state)
   end
 
   # Monitor before watching so a feed_registry restart right after register still delivers :DOWN.
@@ -111,14 +116,10 @@ defmodule Helyx.Hub.Server do
 
         case register_feed(state.core) do
           {:ok, dropped} ->
-            %{
-              state
-              | feed: dropped,
-                feed_dropped: 0,
-                feed_ref: ref,
-                feed_timer: nil,
-                feed_retry_ms: @rewatch_ms
-            }
+            # Refresh subscribers after re-watch; `Sync` updates live sessions and asks next.
+            %{state | feed: dropped, feed_dropped: 0, feed_ref: ref, feed_timer: nil}
+            |> RecordFeed.failed()
+            |> RecordFeed.repaired()
 
           :error ->
             Process.demonitor(ref, [:flush])
@@ -133,7 +134,8 @@ defmodule Helyx.Hub.Server do
   defp register_feed(core) do
     # Watch before sync so sessions starting during sync are not missed.
     with {:ok, dropped} <- Helyx.Sessions.watch(core, @feed_events),
-         :ok <- Helyx.Sessions.sync(core) do
+         :ok <- Helyx.Sessions.sync(core),
+         true <- watching_feed?(core) do
       {:ok, dropped}
     else
       _ -> :error
@@ -143,31 +145,21 @@ defmodule Helyx.Hub.Server do
   end
 
   defp sync_feed(core) do
-    case Helyx.Sessions.sync(core) do
-      :ok -> :ok
-      {:error, :not_watching} -> :error
-    end
+    if watching_feed?(core) and Helyx.Sessions.sync(core) == :ok, do: :ok, else: :error
   rescue
     ArgumentError -> :error
   end
 
   defp watching_feed?(core) do
-    Registry.keys(Helyx.Core.feed_registry(core), self()) != []
+    keys = Registry.keys(Helyx.Core.feed_registry(core), self())
+    Enum.all?(@feed_keys, &(&1 in keys))
   rescue
     ArgumentError -> false
   end
 
   defp schedule_rewatch(state) do
-    delay = state.feed_retry_ms
-    timer = Process.send_after(self(), :rewatch_feed, delay)
-
-    %{
-      state
-      | feed: nil,
-        feed_ref: nil,
-        feed_timer: timer,
-        feed_retry_ms: min(delay * 2, @max_rewatch_ms)
-    }
+    timer = Process.send_after(self(), :rewatch_feed, @rewatch_ms)
+    %{state | feed: nil, feed_ref: nil, feed_timer: timer}
   end
 
   defp seen(state, %Helyx.Sessions.Live{} = live, pid) do
@@ -497,8 +489,8 @@ defmodule Helyx.Hub.Server do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{feed_ref: ref} = state) do
-    {:noreply, watch_feed(%{state | feed_ref: nil, feed: nil})}
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{feed_ref: ref} = state) do
+    {:noreply, feed_lost(%{state | feed_ref: nil, feed: nil}, reason)}
   end
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
@@ -526,9 +518,9 @@ defmodule Helyx.Hub.Server do
   def handle_info(:rewatch_feed, state), do: {:noreply, state}
 
   # Registry.register links this process to the partition worker; re-watch if that partition died.
-  def handle_info({:EXIT, pid, _reason}, state) do
-    if pid != state.wake.sup and state.feed_ref != nil and not watching_feed?(state.core) do
-      {:noreply, watch_feed(state)}
+  def handle_info({:EXIT, _pid, reason}, state) do
+    if state.feed_ref != nil and not watching_feed?(state.core) do
+      {:noreply, feed_lost(state, reason)}
     else
       {:noreply, state}
     end
