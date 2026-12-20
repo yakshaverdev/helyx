@@ -59,35 +59,53 @@ defmodule Helyx.Transport.WebSocket.Authorize do
   def proof?(_key, _nonce, _given), do: false
 
   def worker(conn, out, id, op, params, %{authority: authority, auth: auth} = state) do
-    env = Map.take(state, [:core, :push, :mobile, :coding])
+    env = Map.take(state, [:core, :push, :mobile, :extensions])
 
     if Ops.run?(op) do
       {:ok, fn -> run(conn, out, id, op, params, authority, auth) end}
     else
-      with {:ok, _call} <- Ops.bind(env, op, params),
-           do: {:ok, fn -> checked(conn, out, id, op, params, env, authority, auth) end}
+      load = loader(env.core, op, params, authority, auth)
+
+      with {:ok, bound} <- Ops.bind(env, op, params, load) do
+        {:ok, fn -> checked({conn, out, id}, op, params, bound, env, authority, auth) end}
+      end
     end
   end
 
   defp run(conn, out, id, op, params, {mod, arg}, auth) do
-    within(conn, out, id, op, fn ->
+    facts = %{slot?: Ops.slot?(op), deadline: Ops.deadline(op, true)}
+
+    Ops.within(conn, out, id, facts, fn ->
       answer(out, id, op, call(fn -> mod.run(arg, auth, op, params) end))
     end)
   end
 
-  defp checked(conn, out, id, op, params, %{core: core} = env, {mod, arg} = authority, auth) do
-    case call(fn -> mod.check(arg, auth, op, params) end) do
-      {:ok, params} ->
-        {:ok, call} = Ops.bind(env, op, params, loader(core, op, params, authority, auth))
+  defp checked({conn, out, id}, op, params, bound, env, authority, auth) do
+    case authorize(op, params, bound, env, authority, auth) do
+      {:ok, checked, call} -> loaded(conn, out, id, op, checked, call, authority, auth)
+      other -> answer(out, id, op, other)
+    end
+  end
 
-        case load(core, op, params, authority, auth) do
-          :ok -> loaded(conn, out, id, op, params, call, authority, auth)
-          error -> answer(out, id, op, error)
+  defp authorize(op, params, %{access: nil} = bound, env, {mod, arg} = authority, auth) do
+    with {:ok, checked} <- call(fn -> mod.check(arg, auth, op, params) end) do
+      bound =
+        if checked === params do
+          bound
+        else
+          {:ok, updated} =
+            Ops.bind(env, op, checked, loader(env.core, op, checked, authority, auth))
+
+          updated
         end
 
-      other ->
-        answer(out, id, op, other)
+      with :ok <- load(env.core, op, checked, authority, auth), do: {:ok, checked, bound}
     end
+  end
+
+  defp authorize(_op, params, bound, _env, {mod, arg}, auth) do
+    with :ok <- call(fn -> mod.access(arg, auth, bound.access, params) end),
+         do: {:ok, params, bound}
   end
 
   defp load(core, op, params, {mod, arg}, auth) do
@@ -107,8 +125,12 @@ defmodule Helyx.Transport.WebSocket.Authorize do
     end
   end
 
-  defp loaded(conn, out, id, op, params, call, authority, auth) do
-    result = within(conn, out, id, op, fn -> core_call(op, params, call, authority, auth) end)
+  defp loaded(conn, out, id, op, params, bound, authority, auth) do
+    result =
+      Ops.within(conn, out, id, bound, fn ->
+        core_call(op, params, bound.call, authority, auth)
+      end)
+
     reply(out, id, op, params, result, authority, auth)
   end
 
@@ -120,6 +142,9 @@ defmodule Helyx.Transport.WebSocket.Authorize do
       if Ops.release?(op), do: release(op, params, authority, auth)
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
+
+  defp reply(out, id, "start", params, {:started, result, cwd}, authority, auth),
+    do: reply(out, id, "start", Map.put(params, "cwd", cwd), {:ok, result}, authority, auth)
 
   defp reply(out, id, op, params, {:ok, result} = ok, {mod, arg} = authority, auth) do
     if Ops.result?(op),
@@ -158,9 +183,6 @@ defmodule Helyx.Transport.WebSocket.Authorize do
       :timeout -> Outbound.reply(out, id, Outbound.error("timeout"))
     end
   end
-
-  defp within(conn, out, id, op, body),
-    do: Ops.within(conn, out, id, op, Ops.deadline(op, true), body)
 
   defp call(fun) do
     fun.()

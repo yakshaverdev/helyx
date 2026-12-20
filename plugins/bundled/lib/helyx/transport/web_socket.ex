@@ -37,10 +37,12 @@ defmodule Helyx.Transport.WebSocket do
   health report. The transport keeps only the SHA-256 of that token.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
-  `:coding` (boolean, default `false`) enables the coding operations
-  (`worktrees.*`, `git.*`, `checkpoints.*`, `files.*`) and the `worktree`
-  option of `start`; without it those operations answer `unknown_op` and
-  `start` rejects `worktree` with `bad_params`.
+  `:extensions` lists `Helyx.Transport.WebSocket.Extension` modules or
+  `{module, options}` pairs. The default is `[]`.
+
+  `coding: true` appends `Helyx.Transport.WebSocket.Extension.Coding` to
+  `:extensions`. It enables `worktrees.*`, `git.*`, `checkpoints.*`, `files.*`,
+  and the `worktree` option of `start`. The default is `false`.
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the 64 connections of the server HTTP 503.
@@ -121,7 +123,7 @@ defmodule Helyx.Transport.WebSocket do
 
     with :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
-         :ok <- coding_option(coding),
+         {:ok, extensions} <- extensions(Keyword.get(opts, :extensions, []), coding, authority),
          {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle), mobile_token) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
@@ -136,7 +138,7 @@ defmodule Helyx.Transport.WebSocket do
         listener: :loopback,
         pairing: nil,
         push: Keyword.get(opts, :push),
-        coding: coding,
+        extensions: extensions,
         gate: nil,
         webhook_gate: nil,
         mobile: mobile
@@ -358,8 +360,12 @@ defmodule Helyx.Transport.WebSocket do
     ip?(ip) and is_integer(port) and port in 0..65_535 and is_binary(public[:address])
   end
 
-  defp coding_option(coding) when is_boolean(coding), do: :ok
-  defp coding_option(_coding), do: {:error, :invalid_options}
+  defp extensions(entries, coding, authority) when is_list(entries) and is_boolean(coding) do
+    entries = if coding, do: entries ++ [__MODULE__.Extension.Coding], else: entries
+    __MODULE__.Extension.index(entries, authority)
+  end
+
+  defp extensions(_, _, _), do: {:error, :invalid_options}
 
   defp ip?({_, _, _, _}), do: true
   defp ip?({_, _, _, _, _, _, _, _}), do: true

@@ -190,23 +190,27 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp worker(id, op, params, %{authority: nil} = state) do
     {conn, out} = {self(), state.out}
 
-    with {:ok, call} <- Ops.bind(state, op, params) do
-      reply = fn -> Outbound.reply(out, id, Ops.run(call)) end
-      {:ok, loaded(state.core, conn, out, id, op, params, reply)}
+    with {:ok, bound} <- Ops.bind(state, op, params) do
+      {:ok, loaded(state.core, conn, out, id, op, params, bound)}
     end
   end
 
   defp worker(id, op, params, state),
     do: Authorize.worker(self(), state.out, id, op, params, state)
 
-  defp loaded(core, conn, out, id, op, params, reply) do
+  defp loaded(core, conn, out, id, op, params, bound) do
+    reply = fn -> Outbound.reply(out, id, wire_result(Ops.run(bound.call))) end
+
     fn ->
       case Ops.load(core, op, params) do
-        :ok -> Ops.within(conn, out, id, op, Ops.deadline(op), reply)
+        :ok -> Ops.within(conn, out, id, bound, reply)
         error -> Outbound.reply(out, id, error)
       end
     end
   end
+
+  defp wire_result({:started, result, _cwd}), do: {:ok, result}
+  defp wire_result(result), do: result
 
   defp ack(state, pid, seq) do
     case Map.fetch!(state.writers, pid) do

@@ -116,5 +116,9 @@ defmodule Helyx.Transport.WebSocket.Authority do
               | {:error, code(), text :: String.t()}
               | {:close, 4403}
 
-  @optional_callbacks webhook: 3, paired: 4, load: 4, records: 3
+  @doc "Grant extension access. Read and write apply to existing stored or live sessions."
+  @callback access(arg(), auth(), Helyx.Transport.WebSocket.Extension.access(), map()) ::
+              :ok | {:error, code()} | {:close, 4403}
+
+  @optional_callbacks access: 4, webhook: 3, paired: 4, load: 4, records: 3
 end
