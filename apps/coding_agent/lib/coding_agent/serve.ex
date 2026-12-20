@@ -12,11 +12,11 @@ defmodule CodingAgent.Serve do
   writes `server.json` with mode 0600 when it is ready. The design is in
   `docs/features/serve.md`.
 
-  While it runs, the server adds its push server to the env key
-  `:notify_hook` of `helyx_plugins`, so `Helyx.Hook.Notify` sends the alerts
-  of asks and turn ends to the paired phones; a `:notify_hook` that names a
-  `:push` already, or is not a keyword list, stays as it is. The stop puts
-  the key back as it was, except in the stop of the VM.
+  The Hub and push server run under the registered names `CodingAgent.Hub`
+  and `CodingAgent.Push`, wired once in `CodingAgent.Application`:
+  `Helyx.Coordinator` resolves `CodingAgent.Hub`, and `Helyx.Hook.Notify`
+  sends ask and turn-end alerts to `CodingAgent.Push` while it runs unless
+  `:notify_hook` already names a `:push` or is disabled.
 
   `Helyx.Node.Registry` and the device-node tools are opt-in and off by
   default; set `config :coding_agent, device_nodes: true` to enable them.
@@ -27,12 +27,22 @@ defmodule CodingAgent.Serve do
   alias CodingAgent.Lock
   alias Helyx.Transport.WebSocket
 
+  @hub_name CodingAgent.Hub
+  @push_name CodingAgent.Push
   @wait_ms 5_000
   @poll_ms 100
   @connect_ms 5_000
   @max_file_bytes 4_096
   # Matches `provider_ms.idle` so a session unloads one idle period after closing its provider.
   @idle_stop_ms 1_800_000
+
+  @doc "The registered name of the Hub started by `CodingAgent.Serve`."
+  @spec hub_name() :: atom()
+  def hub_name, do: @hub_name
+
+  @doc "The registered name of the push server started by `CodingAgent.Serve`."
+  @spec push_name() :: atom()
+  def push_name, do: @push_name
 
   @doc """
   The time with no work after which a session of `helyx serve` stops, in
@@ -267,7 +277,12 @@ defmodule CodingAgent.Serve do
   defp start_hub(lock, core, dir, opts, tls) do
     token = token()
 
-    case Helyx.Hub.start_link(core: Helyx.Core, default_owner: "owner", server_token: token) do
+    case Helyx.Hub.start_link(
+           name: @hub_name,
+           core: Helyx.Core,
+           default_owner: "owner",
+           server_token: token
+         ) do
       {:ok, hub} -> start_nodes(lock, hub, core, dir, opts, token, tls)
       {:error, reason} -> stop([core], lock, dir, hub_error(reason))
     end
@@ -277,7 +292,7 @@ defmodule CodingAgent.Serve do
     if CodingAgent.device_nodes?() do
       case Helyx.Node.Registry.start_link() do
         {:ok, nodes} ->
-          bind_hub(lock, hub, [nodes, core], dir, opts, token, tls)
+          authorize(lock, [hub, nodes, core], dir, opts, token, tls)
 
         {:error, reason} ->
           stop(
@@ -288,28 +303,19 @@ defmodule CodingAgent.Serve do
           )
       end
     else
-      bind_hub(lock, hub, [core], dir, opts, token, tls)
+      authorize(lock, [hub, core], dir, opts, token, tls)
     end
   end
 
-  defp bind_hub(lock, hub, rest, dir, opts, token, tls) do
-    previous = Application.fetch_env(:helyx_plugins, :coordinator_hubs)
-    hubs = Application.get_env(:helyx_plugins, :coordinator_hubs, %{})
-    Application.put_env(:helyx_plugins, :coordinator_hubs, Map.put(hubs, Helyx.Core, hub))
-
-    restore = fn -> restore_env(:coordinator_hubs, previous) end
-    authorize(lock, [hub, restore | rest], dir, opts, token, tls)
-  end
-
-  defp authorize(lock, [hub | _] = parts, dir, opts, token, tls) do
-    case authority(hub) do
+  defp authorize(lock, parts, dir, opts, token, tls) do
+    case authority(@hub_name) do
       {:ok, authority} -> start_push(lock, parts, dir, opts, token, authority, tls)
       {:error, reason} -> stop(parts, lock, dir, hub_error(reason))
     end
   end
 
   defp start_push(lock, parts, dir, opts, token, authority, tls) do
-    case Helyx.Push.start_link(dir: Path.join(dir, "push")) do
+    case Helyx.Push.start_link(name: @push_name, dir: Path.join(dir, "push")) do
       {:ok, push} ->
         start_bundles(lock, [push | parts], dir, opts, token, authority, tls)
 
@@ -318,10 +324,10 @@ defmodule CodingAgent.Serve do
     end
   end
 
-  defp start_bundles(lock, [push | _] = parts, dir, opts, token, authority, tls) do
+  defp start_bundles(lock, parts, dir, opts, token, authority, tls) do
     case Helyx.MobileBundle.start_link(dir: Path.join(dir, "mobile_bundles")) do
       {:ok, bundles} ->
-        listen(lock, [bundles | parts], dir, opts, token, authority, tls, notify(push))
+        listen(lock, [bundles | parts], dir, opts, token, authority, tls)
 
       {:error, reason} ->
         error = {:error, "could not start the mobile bundles: " <> part_text(reason)}
@@ -337,34 +343,6 @@ defmodule CodingAgent.Serve do
   end
 
   defp part_text(reason), do: Helyx.Reason.text(reason)
-
-  # Point `Helyx.Hook.Notify` at the push server; the result is the part that puts the env back.
-  defp notify(push) do
-    previous = Application.fetch_env(:helyx_plugins, :notify_hook)
-
-    case previous do
-      :error -> Application.put_env(:helyx_plugins, :notify_hook, push: push)
-      {:ok, [_ | _] = before} -> keyword_notify(before, push)
-      _other -> :ok
-    end
-
-    fn -> restore_env(:notify_hook, previous) end
-  end
-
-  defp keyword_notify(before, push) do
-    if Keyword.keyword?(before) and not Keyword.has_key?(before, :push),
-      do: Application.put_env(:helyx_plugins, :notify_hook, Keyword.put(before, :push, push))
-  end
-
-  # In the stop of the VM the application controller waits for this server, so a call to it
-  # would never return; the env ends with the VM.
-  defp restore_env(key, previous) do
-    case {:init.get_status(), previous} do
-      {{:stopping, _provided}, _} -> :ok
-      {_, {:ok, value}} -> Application.put_env(:helyx_plugins, key, value)
-      {_, :error} -> Application.delete_env(:helyx_plugins, key)
-    end
-  end
 
   defp authority(hub) do
     {:ok, Helyx.Hub.authority(hub)}
@@ -393,7 +371,7 @@ defmodule CodingAgent.Serve do
          do: {:error, CodingAgent.error_text(reason)}
   end
 
-  defp listen(lock, [bundles, push, hub | _] = parts, dir, opts, token, authority, tls, notify) do
+  defp listen(lock, [bundles | _] = parts, dir, opts, token, authority, tls) do
     ip = Keyword.fetch!(opts, :ip)
     port = Keyword.fetch!(opts, :port)
     public = public_option(opts[:public])
@@ -405,9 +383,10 @@ defmodule CodingAgent.Serve do
       authority: authority,
       public: public,
       tls: tls,
-      pairing: hub,
-      push: push,
-      mobile_bundle: bundles
+      pairing: @hub_name,
+      push: @push_name,
+      mobile_bundle: bundles,
+      coding: true
     ]
 
     case WebSocket.start_link(websocket) do
@@ -416,14 +395,14 @@ defmodule CodingAgent.Serve do
 
         with :ok <- write_file(lock, dir, ip, port, token),
              :ok <- print("helyx: serving on " <> url(ip, port)) do
-          wait(lock, [transport, notify | parts], dir)
+          wait(lock, [transport | parts], dir)
         else
-          error -> stop([transport, notify | parts], lock, dir, error)
+          error -> stop([transport | parts], lock, dir, error)
         end
 
       {:error, reason} ->
         error = {:error, "could not listen on #{url(ip, port)}: " <> listen_error(reason)}
-        stop([notify | parts], lock, dir, error)
+        stop(parts, lock, dir, error)
     end
   end
 
@@ -472,7 +451,7 @@ defmodule CodingAgent.Serve do
 
   defp wait(lock, parts, dir) do
     {:parent, supervisor} = Process.info(self(), :parent)
-    watched = Map.new(for pid <- parts, is_pid(pid), do: {pid, true})
+    watched = Map.new(parts, &{&1, true})
 
     result =
       receive do
@@ -489,7 +468,7 @@ defmodule CodingAgent.Serve do
     stop(parts, lock, dir, result)
   end
 
-  # Stop transport -> notify env -> bundles -> push -> Hub -> Core in reverse startup order, then
+  # Stop transport -> bundles -> push -> Hub -> Core in reverse startup order, then
   # remove server.json via the lock holder (a no-op if the lock died, avoiding deleting a
   # successor's file), and release the lock.
   defp stop(parts, lock, dir, result) do
@@ -505,8 +484,6 @@ defmodule CodingAgent.Serve do
   catch
     :exit, _ -> :ok
   end
-
-  defp stop_part(restore) when is_function(restore, 0), do: restore.()
 
   defp stop_part(pid) do
     Supervisor.stop(pid)

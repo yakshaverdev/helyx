@@ -165,3 +165,138 @@ defmodule Helyx.Hook.NotifyTest do
     assert log =~ "the push server :no_such_push_server is not available"
   end
 end
+
+defmodule Helyx.Hook.NotifyDefaultPushTest do
+  # Tests reading `:notify_hook` and `:notify_hook_push` from application env.
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+
+  alias Helyx.Hook.Notify
+
+  @input %{session_id: "s1", turn_id: "t1", tool: "bash", cwd: "/r", stop_reason: :done}
+
+  setup context do
+    previous_hook = Application.fetch_env(:helyx_plugins, :notify_hook)
+    previous_push = Application.fetch_env(:helyx_plugins, :notify_hook_push)
+
+    on_exit(fn ->
+      restore_env(:notify_hook, previous_hook)
+      restore_env(:notify_hook_push, previous_push)
+    end)
+
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "helyx_notify_default_push_#{System.unique_integer([:positive])}"
+      )
+
+    on_exit(fn -> File.rm_rf!(dir) end)
+
+    test = self()
+    stub_name = {__MODULE__, context.test}
+    push_name = :"notify_default_push_#{System.unique_integer([:positive])}"
+
+    Req.Test.stub(stub_name, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test, {:pushed, push_name, JSON.decode!(body)})
+      Req.Test.json(conn, %{"data" => [%{"status" => "ok"}]})
+    end)
+
+    push =
+      start_supervised!(
+        {Helyx.Push, name: push_name, dir: dir, req_options: [plug: {Req.Test, stub_name}]},
+        id: :default_push
+      )
+
+    Req.Test.allow(stub_name, self(), push)
+    :ok = Helyx.Push.register(push, "phone", "ExponentPushToken[abc]")
+    Application.put_env(:helyx_plugins, :notify_hook_push, push_name)
+    Application.delete_env(:helyx_plugins, :notify_hook)
+
+    %{push_name: push_name, dir: dir}
+  end
+
+  defp restore_env(key, {:ok, value}), do: Application.put_env(:helyx_plugins, key, value)
+  defp restore_env(key, :error), do: Application.delete_env(:helyx_plugins, key)
+
+  test "delivers to :notify_hook_push when :notify_hook is unset, and stays quiet when stopped",
+       %{push_name: push_name} do
+    assert Notify.before_settle(@input) == :settle
+    assert_receive {:pushed, ^push_name, [%{"title" => "r · done"}]}
+    assert Application.fetch_env(:helyx_plugins, :notify_hook) == :error
+
+    stop_supervised!(:default_push)
+
+    log =
+      capture_log(fn ->
+        assert Notify.before_settle(%{@input | session_id: "s2"}) == :settle
+      end)
+
+    assert log == ""
+    refute_receive {:pushed, _, _}, 50
+  end
+
+  test "merges :notify_hook_push alongside a user :url without mutating :notify_hook",
+       %{push_name: push_name} do
+    test = self()
+    webhook_stub = {__MODULE__, :webhook}
+
+    Req.Test.stub(webhook_stub, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test, {:webhook, JSON.decode!(body)})
+      Req.Test.json(conn, %{})
+    end)
+
+    user_config = [
+      url: "https://ntfy.example/helyx",
+      req_options: [plug: {Req.Test, webhook_stub}]
+    ]
+
+    Application.put_env(:helyx_plugins, :notify_hook, user_config)
+
+    assert Notify.before_settle(@input) == :settle
+    assert_receive {:webhook, %{"event" => "turn_end"}}
+    assert_receive {:pushed, ^push_name, [%{"title" => "r · done"}]}
+    assert Application.get_env(:helyx_plugins, :notify_hook) == user_config
+  end
+
+  test "respects explicit :push override and disabled :notify_hook values", %{
+    push_name: push_name,
+    dir: dir
+  } do
+    test = self()
+    custom_stub = {__MODULE__, :custom_push}
+
+    Req.Test.stub(custom_stub, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test, {:custom_pushed, JSON.decode!(body)})
+      Req.Test.json(conn, %{"data" => [%{"status" => "ok"}]})
+    end)
+
+    custom =
+      start_supervised!(
+        {Helyx.Push, dir: Path.join(dir, "custom"), req_options: [plug: {Req.Test, custom_stub}]},
+        id: :custom_push
+      )
+
+    Req.Test.allow(custom_stub, self(), custom)
+    :ok = Helyx.Push.register(custom, "tablet", "ExponentPushToken[def]")
+
+    Application.put_env(:helyx_plugins, :notify_hook, push: custom)
+    assert Notify.before_settle(@input) == :settle
+    assert_receive {:custom_pushed, [%{"title" => "r · done"}]}
+    refute_receive {:pushed, ^push_name, _}, 50
+
+    # Explicit nil, [], false, or push: nil keep default push off.
+    for disabled <- [nil, [], false, [push: nil]] do
+      Application.put_env(:helyx_plugins, :notify_hook, disabled)
+
+      capture_log(fn ->
+        assert Notify.before_settle(%{@input | session_id: "s-#{inspect(disabled)}"}) == :settle
+      end)
+
+      refute_receive {:pushed, ^push_name, _}, 50
+    end
+  end
+end

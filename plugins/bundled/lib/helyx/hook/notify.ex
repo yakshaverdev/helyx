@@ -19,7 +19,11 @@ defmodule Helyx.Hook.Notify do
   `:req_options`, more `Req` options (a test seam); and `:push`, the pid or
   name of a `Helyx.Push` server. A config needs `:url`, `:push`, or both.
   With no config nothing goes; a config of another shape logs a warning and
-  nothing goes.
+  nothing goes. A product may also set `:notify_hook_push` to a registered
+  push server name: while that process is running, it serves as the default
+  `:push` when `:notify_hook` is unset or is a non-empty keyword list without
+  a `:push` key, leaving caller overrides (including `nil`, `[]`, `false`, or
+  explicit `:push`) untouched.
 
   With `:push`, an ask and a turn end also go as a push alert to the paired
   phones: an ask has the title "Needs you" and the question as its body; a
@@ -62,7 +66,31 @@ defmodule Helyx.Hook.Notify do
     :settle
   end
 
-  defp env, do: Application.get_env(:helyx_plugins, :notify_hook)
+  defp env do
+    default_push = default_push()
+
+    case Application.fetch_env(:helyx_plugins, :notify_hook) do
+      :error ->
+        if default_push, do: [push: default_push], else: nil
+
+      {:ok, [_ | _] = opts} ->
+        if default_push && Keyword.keyword?(opts) && not Keyword.has_key?(opts, :push),
+          do: Keyword.put(opts, :push, default_push),
+          else: opts
+
+      {:ok, other} ->
+        other
+    end
+  end
+
+  defp default_push do
+    case Application.get_env(:helyx_plugins, :notify_hook_push) do
+      name when is_atom(name) and name != nil -> if Process.whereis(name), do: name
+      {:via, _, _} = via -> if GenServer.whereis(via), do: via
+      pid when is_pid(pid) -> if Process.alive?(pid), do: pid
+      _ -> nil
+    end
+  end
 
   defp question(%{"questions" => [%{"question" => text} | _]}) when is_binary(text),
     do: "the user is asked: " <> text
