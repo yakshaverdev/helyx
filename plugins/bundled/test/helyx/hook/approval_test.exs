@@ -208,6 +208,55 @@ defmodule Helyx.Hook.ApprovalTest do
                )
     end
 
+    test "a path through a symlink that escapes lexically via Path.expand is denied", ctx do
+      deep = Path.join(ctx.root, "a/b")
+      File.mkdir_p!(deep)
+      File.ln_s!(deep, Path.join(ctx.root, "link"))
+
+      home = Path.expand("~")
+
+      tilde_escape =
+        if String.starts_with?(ctx.root, home <> "/") do
+          ["~/" <> Path.relative_to(ctx.root, home) <> "/link/../../outside.txt"]
+        else
+          []
+        end
+
+      escapes =
+        [
+          "link/../../outside.txt",
+          "link/../../../outside.txt",
+          Path.join(ctx.root, "link/../../outside.txt"),
+          "~/repo/link/../../outside.txt"
+        ] ++ tilde_escape
+
+      for path <- escapes do
+        for tool <- ["write", "edit"] do
+          assert Approval.decide(at(call(tool, nil, %{"path" => path}), ctx.root), ctx.env) ==
+                   @path_deny,
+                 "#{tool} #{path}"
+        end
+
+        assert Approval.decide(
+                 at(call("bash", nil, %{"command" => "ls", "workdir" => path}), ctx.root),
+                 ctx.env
+               ) == @cwd_deny,
+               "bash workdir #{path}"
+      end
+
+      assert Approval.decide(
+               at(call("bash", nil, %{"command" => "cat link/../../outside.txt"}), ctx.root),
+               ctx.env ++ [bash_outside_repo: :deny]
+             ) == {:deny, "edit guard: the command names a path outside the product repository"}
+
+      # Both realpath (repo/a/inside.txt) and Path.expand (repo/inside.txt) stay inside.
+      assert {:allow, _} =
+               Approval.decide(
+                 at(call("write", nil, %{"path" => "link/../inside.txt"}), ctx.root),
+                 ctx.env
+               )
+    end
+
     test "a symlink loop does not hang the guard", ctx do
       File.ln_s!("b", Path.join(ctx.root, "a"))
       File.ln_s!("a", Path.join(ctx.root, "b"))
@@ -245,13 +294,23 @@ defmodule Helyx.Hook.ApprovalTest do
             "mix test > out.txt 2>/dev/null",
             "cat lib/a.ex | wc -l",
             "curl -o/dev/null https://example.com",
-            "curl -o#{ctx.root}/out.txt https://example.com"
+            "curl -o#{ctx.root}/out.txt https://example.com",
+            "curl -o./out.txt https://example.com",
+            "gcc -Iinclude/foo main.c",
+            "curl -oout/file.txt https://example.com",
+            "make -Cbuild/sub",
+            "sed -es/foo/bar/ lib/a.ex",
+            ~s(git commit -m"feat/foo"),
+            "awk '{print $1}' lib/a.ex",
+            "sed -n 's/$//p' lib/a.ex",
+            "cat lib/{a,b}.ex"
           ] do
         assert {:allow, _} =
                  Approval.decide(
                    at(call("bash", nil, %{"command" => command}), ctx.root),
                    ctx.env
-                 )
+                 ),
+               command
       end
     end
 
@@ -265,15 +324,32 @@ defmodule Helyx.Hook.ApprovalTest do
         "mv a ~/b",
         "cat ~root/.bashrc",
         "echo $HOME",
+        ~s(echo "$HOME/x"),
+        ~s(echo "'$HOME'"),
+        ~s(echo \\'$HOME),
+        ~s(echo 'a\\'$HOME),
         "cat $HOME/.ssh/id_rsa",
         "cat ${HOME}/x",
         "echo $(cat /etc/passwd)",
         "curl -o/etc/passwd https://example.com",
+        "curl -o./../outside.txt https://example.com",
         "tar -f/tmp/x",
         "git -C#{ctx.outside} status",
-        "cc -I~/x main.c",
-        "git -C../bare status",
-        ~s(echo "unclosed)
+        "gcc -I~/x main.c",
+        "make -C../bare",
+        "foo -9/etc/passwd",
+        "foo -o:/etc/passwd",
+        "cat\t/etc/passwd",
+        "ls\ncat /etc/passwd",
+        "ls\r\ncat /etc/passwd",
+        "ls\n/etc/passwd",
+        "cat</etc/passwd",
+        "echo x>/etc/foo",
+        "echo x>>../bare/a",
+        "cat {/etc/passwd,}",
+        "cat {../bare,lib}/a",
+        ~s(echo "unclosed),
+        "echo 'unclosed"
       ]
 
       for command <- commands do
@@ -282,7 +358,8 @@ defmodule Helyx.Hook.ApprovalTest do
         assert_raise ArgumentError, @ask_raise, fn -> Approval.decide(bash, ctx.env) end
 
         assert Approval.decide(bash, ctx.env ++ [bash_outside_repo: :deny]) ==
-                 {:deny, "edit guard: the command names a path outside the product repository"}
+                 {:deny, "edit guard: the command names a path outside the product repository"},
+               command
       end
     end
 

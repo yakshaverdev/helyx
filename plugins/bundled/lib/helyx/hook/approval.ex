@@ -262,26 +262,59 @@ defmodule Helyx.Hook.Approval do
 
   # A command that cannot be split is ambiguous, so it counts as naming a path outside.
   defp names_outside?(command, dir, root) when is_binary(command) do
-    command
-    |> String.replace(~r/[;&|()`]/, " ")
-    |> OptionParser.split()
-    |> Enum.any?(&token_outside?(&1, dir, root))
+    has_expandable_dollar?(command) or
+      command
+      |> String.replace(~r/[\t\r\n;&|()`]/, " ")
+      |> OptionParser.split()
+      |> Enum.any?(&token_outside?(&1, dir, root))
   rescue
     RuntimeError -> true
   end
 
   defp names_outside?(_command, _dir, _root), do: false
 
+  # Flag unquoted or double-quoted `$` (where bash expands variables and
+  # command substitutions), while allowing single-quoted literals like
+  # `awk '{print $1}'`. Unclosed quotes are conservatively flagged.
+  defp has_expandable_dollar?(command), do: expandable_dollar?(command, :normal)
+
+  defp expandable_dollar?(<<>>, :normal), do: false
+  defp expandable_dollar?(<<>>, _quote), do: true
+
+  defp expandable_dollar?(<<?\\, _, rest::binary>>, :normal),
+    do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<?', rest::binary>>, :normal),
+    do: expandable_dollar?(rest, :single)
+
+  defp expandable_dollar?(<<?", rest::binary>>, :normal),
+    do: expandable_dollar?(rest, :double)
+
+  defp expandable_dollar?(<<?$, _::binary>>, :normal), do: true
+  defp expandable_dollar?(<<_, rest::binary>>, :normal), do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<?', rest::binary>>, :single),
+    do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<_, rest::binary>>, :single), do: expandable_dollar?(rest, :single)
+
+  defp expandable_dollar?(<<?\\, c, rest::binary>>, :double) when c in [?", ?\\],
+    do: expandable_dollar?(rest, :double)
+
+  defp expandable_dollar?(<<?", rest::binary>>, :double),
+    do: expandable_dollar?(rest, :normal)
+
+  defp expandable_dollar?(<<?$, _::binary>>, :double), do: true
+  defp expandable_dollar?(<<_, rest::binary>>, :double), do: expandable_dollar?(rest, :double)
+
   defp token_outside?(token, dir, root) do
-    String.contains?(token, "$") or
-      token
-      |> String.replace(~r/\A\d*(>>?|<)/, "")
-      |> String.split("=")
-      |> Enum.any?(&part_outside?(&1, dir, root))
+    token
+    |> String.split(~r/[=<>{},]/)
+    |> Enum.any?(&part_outside?(&1, dir, root))
   end
 
   defp part_outside?(part, dir, root) do
-    path = String.replace(part, ~r/\A-[A-Za-z]+(?=[\/~]|\.\.(?:\/|\z))/, "")
+    path = String.replace(part, ~r/\A-[A-Za-z0-9]:?(?=[\/~]|\.\.(?:\/|\z)|\.\/)/, "")
     path != "" and path not in @devices and not path_inside?(path, dir, root)
   end
 
@@ -304,8 +337,15 @@ defmodule Helyx.Hook.Approval do
     if Path.type(path) == :absolute, do: path, else: Path.join(base, path)
   end
 
-  # `path` must be absolute; `root` is a resolved path.
+  # `path` must be absolute; `root` is a resolved path. Check both the OS
+  # symlink-first path and the lexically expanded path (`Path.expand/1`, used
+  # by `write`, `edit`, and `bash`), since `link/..` collapses differently when
+  # a symlink points deeper into the repository.
   defp inside?(path, root) do
+    resolved_inside?(path, root) and resolved_inside?(Path.expand(path), root)
+  end
+
+  defp resolved_inside?(path, root) do
     parts = path |> realpath() |> Path.split()
     root_parts = Path.split(root)
     Enum.take(parts, length(root_parts)) == root_parts
