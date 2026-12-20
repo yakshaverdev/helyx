@@ -1,7 +1,7 @@
-defmodule Helyx.Node.RegistryTest do
+defmodule CodingAgent.Node.RegistryTest do
   use ExUnit.Case, async: true
 
-  alias Helyx.Node.Registry
+  alias CodingAgent.Node.Registry
 
   @tool %{name: "echo", description: "Echo the text", parameters: %{"type" => "object"}}
   @info %{name: "Phone", kind: :device, tools: [@tool]}

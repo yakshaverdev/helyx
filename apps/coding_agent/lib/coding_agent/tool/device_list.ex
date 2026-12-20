@@ -1,14 +1,15 @@
-defmodule Helyx.Tool.DeviceList do
+defmodule CodingAgent.Tool.DeviceList do
   @moduledoc """
   The tool `device_list`: lists the connected Device Nodes (kind `:device`)
-  of `Helyx.Node.Registry` with the tools each one advertises. Linked Helyx
+  of `CodingAgent.Node.Registry` with the tools each one advertises. Linked Helyx
   Servers are left out.
   """
 
   @behaviour Helyx.Tool
 
-  alias Helyx.Node.Registry
-  alias Helyx.Tool.{Args, DeviceCall}
+  alias CodingAgent.Node.Registry
+  alias CodingAgent.Tool.DeviceCall
+  alias Helyx.Tool.Args
 
   @impl true
   def name, do: "device_list"
@@ -25,7 +26,7 @@ defmodule Helyx.Tool.DeviceList do
   @impl true
   def run(args, cwd), do: run(args, cwd, [])
 
-  @doc "Runs the tool. Options: `:registry` (default `Helyx.Node.Registry`)."
+  @doc "Runs the tool. Options: `:registry` (default `CodingAgent.Node.Registry`)."
   @spec run(map(), String.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def run(args, _cwd, opts) do
     registry = Keyword.get(opts, :registry, Registry)

@@ -47,7 +47,7 @@ defmodule CodingAgent do
     Helyx.Tool.SubscriptionList,
     Helyx.Tool.SubscriptionDelete,
     Helyx.Tool.RequestSecret,
-    Helyx.Tool.Preview,
+    CodingAgent.Tool.Preview,
     Helyx.Tool.RenderHTML,
     Helyx.Hook.Checkpoint,
     CodingAgent.Permissions,
@@ -55,10 +55,10 @@ defmodule CodingAgent do
   ]
 
   @device_tools [
-    Helyx.Tool.NodeInvoke,
-    Helyx.Tool.DeviceList,
-    Helyx.Tool.DeviceOpen,
-    Helyx.Tool.DeviceScreenshot
+    CodingAgent.Tool.NodeInvoke,
+    CodingAgent.Tool.DeviceList,
+    CodingAgent.Tool.DeviceOpen,
+    CodingAgent.Tool.DeviceScreenshot
   ]
 
   @doc "Whether the opt-in device-node registry and tools are enabled."

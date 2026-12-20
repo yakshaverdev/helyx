@@ -319,7 +319,7 @@ defmodule CodingAgent.ServeTest do
         assert hub_name == Serve.hub_name()
         hub_pid = Process.whereis(hub_name)
         assert is_pid(hub_pid) and Process.alive?(hub_pid)
-        assert Process.whereis(Helyx.Node.Registry) == nil
+        assert Process.whereis(CodingAgent.Node.Registry) == nil
         socket = WireClient.open(port, token)
 
         assert %{"ok" => true, "result" => %{"user" => %{"name" => "owner"}}} =
@@ -359,10 +359,10 @@ defmodule CodingAgent.ServeTest do
     end
 
     device_tools = [
-      Helyx.Tool.NodeInvoke,
-      Helyx.Tool.DeviceList,
-      Helyx.Tool.DeviceOpen,
-      Helyx.Tool.DeviceScreenshot
+      CodingAgent.Tool.NodeInvoke,
+      CodingAgent.Tool.DeviceList,
+      CodingAgent.Tool.DeviceOpen,
+      CodingAgent.Tool.DeviceScreenshot
     ]
 
     for tool <- device_tools do
@@ -378,9 +378,9 @@ defmodule CodingAgent.ServeTest do
 
     task = serve(["--model", "fake/echo"])
     ready(file)
-    registry = Process.whereis(Helyx.Node.Registry)
+    registry = Process.whereis(CodingAgent.Node.Registry)
     assert is_pid(registry)
-    assert Helyx.Tool.NodeInvoke in Helyx.Core.plugins(Helyx.Core, Helyx.Tool)
+    assert CodingAgent.Tool.NodeInvoke in Helyx.Core.plugins(Helyx.Core, Helyx.Tool)
 
     ref = Process.monitor(registry)
     assert {0, _out, ""} = stop(task)

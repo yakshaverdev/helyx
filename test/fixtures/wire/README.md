@@ -2,7 +2,7 @@
 
 Fixtures of the wire protocol 18 (`docs/features/wire-protocol.md`) as plain JSON, for a client or a server in any language. They describe protocol 18 as it is, for a server with no authority; a server under a Hub (`docs/features/hub.md`) has no case here (see "Rules in prose only"), but the records feed of a user has its own file. Each file names its `protocol`; a protocol change fails the Elixir tests until the fixtures follow it.
 
-The Elixir code runs every case: `plugins/bundled/test/helyx/transport/web_socket_fixtures_test.exs` runs `client_frames.json` against the server, `plugins/bundled/test/helyx/client/wire_fixtures_test.exs` runs `server_frames.json` against `Helyx.Client.Wire`, and `plugins/tui/test/helyx/tui/wire_folds_test.exs` runs `folds.json` against the TUI view model. In the Rust client kit, `clients/rust/core/tests/fixtures.rs` runs `server_frames.json` and `folds.json` against `helyx-client-core`, and `clients/rust/core/tests/records.rs` runs `records.json`.
+The Elixir code runs every case: `apps/coding_agent/test/coding_agent/transport/web_socket_fixtures_test.exs` runs `client_frames.json` against the server, `plugins/bundled/test/helyx/client/wire_fixtures_test.exs` runs `server_frames.json` against `Helyx.Client.Wire`, and `plugins/tui/test/helyx/tui/wire_folds_test.exs` runs `folds.json` against the TUI view model. In the Rust client kit, `clients/rust/core/tests/fixtures.rs` runs `server_frames.json` and `folds.json` against `helyx-client-core`, and `clients/rust/core/tests/records.rs` runs `records.json`.
 
 ## The match rule
 

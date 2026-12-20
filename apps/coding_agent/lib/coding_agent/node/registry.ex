@@ -1,4 +1,4 @@
-defmodule Helyx.Node.Registry do
+defmodule CodingAgent.Node.Registry do
   @moduledoc """
   Tracks the connected Device Nodes and Linked Helyx Servers (ADR 0016 §2).
 

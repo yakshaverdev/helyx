@@ -1,4 +1,4 @@
-defmodule Helyx.Tool.Preview do
+defmodule CodingAgent.Tool.Preview do
   @moduledoc """
   The tool `preview`: verifies a local dev server. It has three actions:
 

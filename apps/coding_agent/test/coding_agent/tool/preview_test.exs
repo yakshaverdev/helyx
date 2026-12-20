@@ -1,10 +1,10 @@
-defmodule Helyx.Tool.PreviewTest do
+defmodule CodingAgent.Tool.PreviewTest do
   # The tool at its boundary: the loopback rule, the fetch report, and the
   # screenshot with a fake browser. `Req.Test` stubs the server, so no test
   # opens a socket.
   use ExUnit.Case, async: true
 
-  alias Helyx.Tool.Preview
+  alias CodingAgent.Tool.Preview
 
   @non_loopback [
     "https://example.com",

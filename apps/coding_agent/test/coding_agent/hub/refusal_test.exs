@@ -1,4 +1,4 @@
-defmodule Helyx.Hub.RefusalTest do
+defmodule CodingAgent.Hub.RefusalTest do
   # The mechanical check of the rule that an access check answers an object
   # that the caller may not reach exactly as a missing one
   # (docs/agents/review-checklist.md, "Boundaries"; docs/features/hub.md,
@@ -58,10 +58,55 @@ defmodule Helyx.Hub.RefusalTest do
 
     transport =
       start_supervised!(
-        {WebSocket, core: core, port: 0, authority: Hub.authority(hub), coding: true}
+        {WebSocket,
+         core: core, port: 0, authority: Hub.authority(hub), extensions: [CodingAgent.WireOps]}
       )
 
     %{hub: hub, port: WebSocket.port(transport)}
+  end
+
+  test "the checkpoints of a session are its owner's; another user's are a missing session",
+       context do
+    repo = Path.join(context.tmp_dir, "repo")
+    File.mkdir_p!(repo)
+    {_out, 0} = System.cmd("git", ["init", "--quiet", repo], stderr_to_stdout: true)
+    {_ann, ann} = user(context, "ann")
+    start = %{"cwd" => repo, "model" => "fake/echo"}
+    %{"result" => %{"session" => session}} = Client.request(ann, "1", "start", start)
+    {:ok, _made} = Helyx.Checkpoint.capture(repo, session, "t1", hold: false)
+
+    assert %{"result" => %{"checkpoints" => [%{"turn_id" => "t1"}]}} =
+             Client.request(ann, "2", "checkpoints.list", %{"session" => session})
+
+    assert %{"result" => %{"restored" => true}} =
+             Client.request(ann, "3", "checkpoints.restore", %{
+               "session" => session,
+               "turn_id" => "t1"
+             })
+
+    owner = open(context.port)
+
+    for {op, params} <- [
+          {"checkpoints.list", %{}},
+          {"checkpoints.diff", %{"from" => "t1"}},
+          {"checkpoints.restore", %{"turn_id" => "t1"}}
+        ] do
+      refused = Client.request(owner, "r", op, Map.put(params, "session", session))
+      missing = Client.request(owner, "m", op, Map.put(params, "session", @missing))
+      assert refused["error"] == missing["error"], op
+      assert refused["error"]["code"] == "session_not_found"
+    end
+  end
+
+  test "a user token can read files", context do
+    {_, socket} = user(context, "ann")
+    File.write!(Path.join(context.tmp_dir, "a.txt"), "a")
+
+    assert %{"ok" => true, "result" => %{"content" => "a"}} =
+             Client.request(socket, "2", "files.read", %{
+               "cwd" => context.tmp_dir,
+               "path" => "a.txt"
+             })
   end
 
   test "every op of the schema has its class" do

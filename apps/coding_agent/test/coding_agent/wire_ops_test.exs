@@ -1,7 +1,7 @@
-defmodule Helyx.Transport.WebSocketCodingOpsTest do
+defmodule CodingAgent.WireOpsTest do
   # Product-selected WebSocket operations: Git, worktree, file, and checkpoint
   # operations (and `start` worktree creation) are off by default and enabled
-  # explicitly with `coding: true`.
+  # explicitly with `CodingAgent.WireOps`.
   use ExUnit.Case, async: false
 
   alias Helyx.{Checkpoint, Hub, Worktree}
@@ -50,11 +50,20 @@ defmodule Helyx.Transport.WebSocketCodingOpsTest do
     }
   end
 
-  test "coding option rejects non-booleans" do
-    for bad <- [:yes, 1, "true", [:coding]] do
-      assert WebSocket.start_link(core: :none, port: 0, coding: bad) ==
-               {:error, :invalid_options}
-    end
+  test "binding validates coding parameters and file deadlines" do
+    alias Helyx.Transport.WebSocket.{Extension, Ops}
+    {:ok, extensions} = Extension.index([CodingAgent.WireOps], nil)
+    assert Ops.deadline("files.tree", true) == 20_000
+    assert Ops.deadline("files.read", true) == 20_000
+    env = %{core: :none, extensions: extensions}
+    assert {:ok, %{deadline: 20_000, slot?: true}} = Ops.bind(env, "files.tree", %{"cwd" => "/"})
+    assert :bad_params = Ops.bind(env, "git.diff", %{"cwd" => "/", "scope" => "invalid"})
+
+    assert :bad_params =
+             Ops.bind(env, "start", %{
+               "cwd" => "/",
+               "worktree" => %{"branch" => "a", "extra" => true}
+             })
   end
 
   test "default server rejects git, worktree, file, and checkpoint ops with zero side effects across absent, ordinary, revoked, and operator identities",
@@ -180,7 +189,50 @@ defmodule Helyx.Transport.WebSocketCodingOpsTest do
     assert_zero_side_effects(context, hub_core, 2)
   end
 
-  test "coding: true server accepts git, worktree, file, and checkpoint ops", context do
+  test "a failed start retains its worktree and releases the only place for a subdirectory start",
+       context do
+    %{hub: hub, port: port, core: core} = serve(context, 1)
+    {:ok, %{id: user}} = Hub.add_user(hub, "ann")
+    {:ok, token} = Hub.create_token(hub, user, "phone")
+    ann = open_hub(port, token)
+    repo = context.repo
+    cwd = Path.join(repo, "nested")
+    File.mkdir_p!(cwd)
+    File.write!(Path.join(cwd, "file"), "content")
+
+    git!(repo, ["add", "."])
+    git!(repo, ["commit", "-m", "nested file"])
+
+    assert %{"error" => %{"code" => "unknown_provider"}} =
+             req(ann, "start", %{
+               "cwd" => cwd,
+               "model" => "missing/echo",
+               "worktree" => %{"branch" => "retained"}
+             })
+
+    {:ok, trees} = Helyx.Worktree.list(repo, hold: false)
+    assert Enum.any?(trees, &(&1.branch == "helyx/retained"))
+
+    assert %{"result" => %{"session" => id, "worktree" => %{"path" => root}}} =
+             req(ann, "start", %{
+               "cwd" => cwd,
+               "model" => "fake/echo",
+               "worktree" => %{"branch" => "ready"}
+             })
+
+    assert_directory(ann, core, id, Path.join(root, "nested"))
+  end
+
+  defp assert_directory(owner, core, id, cwd) do
+    assert [%{id: ^id, cwd: ^cwd}] = Helyx.Sessions.list_live(core)
+
+    assert %{"result" => %{"record" => %{"cwd" => ^cwd}}} =
+             req(owner, "hub.records.get", %{"session" => id})
+  end
+
+  defp req(socket, op, params), do: Client.request(socket, "request", op, params)
+
+  defp serve(context, limit) do
     core = :"coding_core_#{System.unique_integer([:positive])}"
 
     start_supervised!(
@@ -190,17 +242,27 @@ defmodule Helyx.Transport.WebSocketCodingOpsTest do
 
     hub =
       start_supervised!(
-        {Hub, core: core, default_owner: "owner", server_token: fn -> @server_token end},
+        {Hub,
+         core: core,
+         default_owner: "owner",
+         max_live_sessions: limit,
+         server_token: fn -> @server_token end},
         id: :coding_hub
       )
 
     ws =
       start_supervised!(
-        {WebSocket, core: core, port: 0, authority: Hub.authority(hub), coding: true},
+        {WebSocket,
+         core: core, port: 0, authority: Hub.authority(hub), extensions: [CodingAgent.WireOps]},
         id: :coding_ws
       )
 
-    socket = open_hub(WebSocket.port(ws), nil)
+    %{hub: hub, port: WebSocket.port(ws), core: core}
+  end
+
+  test "WireOps accepts git, worktree, file, and checkpoint ops", context do
+    %{port: port} = serve(context, 10)
+    socket = open_hub(port, nil)
 
     assert %{"ok" => true, "result" => %{"session" => wt_session, "worktree" => worktree}} =
              Client.request(socket, "1", "start", %{

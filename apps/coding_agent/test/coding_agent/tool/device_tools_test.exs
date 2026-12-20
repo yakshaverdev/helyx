@@ -1,8 +1,8 @@
-defmodule Helyx.Tool.DeviceToolsTest do
+defmodule CodingAgent.Tool.DeviceToolsTest do
   use ExUnit.Case, async: true
 
-  alias Helyx.Node.Registry
-  alias Helyx.Tool.{DeviceList, DeviceOpen, DeviceScreenshot}
+  alias CodingAgent.Node.Registry
+  alias CodingAgent.Tool.{DeviceList, DeviceOpen, DeviceScreenshot}
 
   @open %{name: "device_open", description: "Open a device", parameters: %{"type" => "object"}}
   @shot %{

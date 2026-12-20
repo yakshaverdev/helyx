@@ -1,9 +1,9 @@
-defmodule Helyx.Tool.DeviceCall do
+defmodule CodingAgent.Tool.DeviceCall do
   @moduledoc false
   # Shared by the Device Panel tools: calls one tool on a Device Node through
-  # `Helyx.Node.Registry` and turns the error reasons into model text.
+  # `CodingAgent.Node.Registry` and turns the error reasons into model text.
 
-  alias Helyx.Node.Registry
+  alias CodingAgent.Node.Registry
 
   @spec invoke(String.t(), map(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def invoke(tool, %{"node_id" => node_id} = args, opts) do

@@ -49,6 +49,15 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     end
   end
 
+  defmodule Secondary do
+    @behaviour Extension
+
+    def ops(_opts),
+      do: %{"billing.status" => %{access: :credential, params: %{}}}
+
+    def run("billing.status", _values, _env, _opts), do: {:ok, %{"status" => "ok"}}
+  end
+
   defmodule DenyAuthority do
     @behaviour WebSocket.Authority
     def hello(_, _), do: {:ok, :caller}
@@ -74,6 +83,9 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
   end
 
   test "rejects invalid modules, names, duplicate registrations and an incompatible authority" do
+    assert {:error, :invalid_options} =
+             WebSocket.start_link(core: :none, port: 0, coding: true)
+
     invalid([String])
     invalid([Product], {Legacy, nil})
     invalid([Product, {Product, start: %{}}])
@@ -112,8 +124,6 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
                nil
              )
 
-    assert Ops.deadline("files.tree", true) == 20_000
-    assert Ops.deadline("files.read", true) == 20_000
     assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :unknown, %{})
     assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :read, %{})
   end
@@ -137,18 +147,9 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
   end
 
   test "binding validates custom parameters and preserves encoder and deadline facts" do
-    {:ok, extensions} = Extension.index([Product, Extension.Coding], nil)
+    {:ok, extensions} = Extension.index([Product], nil)
     env = %{core: :none, extensions: extensions}
-    assert {:ok, %{deadline: 20_000, slot?: true}} = Ops.bind(env, "files.tree", %{"cwd" => "/"})
     assert {:ok, %{deadline: 6_000, slot?: false}} = Ops.bind(env, "crm.admin", %{})
-    assert :bad_params = Ops.bind(env, "git.diff", %{"cwd" => "/", "scope" => "invalid"})
-
-    assert :bad_params =
-             Ops.bind(env, "start", %{
-               "cwd" => "/",
-               "worktree" => %{"branch" => "a", "extra" => true}
-             })
-
     assert :bad_params = Ops.bind(env, "start", %{"cwd" => "/", "account" => -1})
   end
 
@@ -195,10 +196,7 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     ws =
       start_supervised!(
         {WebSocket,
-         core: core,
-         port: 0,
-         authority: Hub.authority(hub),
-         extensions: [{Product, dir: dir}, Extension.Coding]}
+         core: core, port: 0, authority: Hub.authority(hub), extensions: [{Product, dir: dir}]}
       )
 
     port = WebSocket.port(ws)
@@ -299,56 +297,25 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
              req(socket, "start", %{"cwd" => dir, "model" => "fake/echo"})
   end
 
+  test "two compatible extensions keep all of their operations on one server" do
+    core = :"extension_two_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+
+    ws =
+      start_supervised!(
+        {WebSocket, core: core, port: 0, extensions: [Product, Secondary]},
+        id: :ws_two
+      )
+
+    socket = Client.open(WebSocket.port(ws))
+    assert %{"result" => %{"value" => "2"}} = req(socket, "crm.ping", %{"value" => 2})
+    assert %{"result" => %{"status" => "ok"}} = req(socket, "billing.status")
+  end
+
   defp assert_directory(owner, core, id, cwd) do
     assert [%{id: ^id, cwd: ^cwd}] = Helyx.Sessions.list_live(core)
 
     assert %{"result" => %{"record" => %{"cwd" => ^cwd}}} =
              req(owner, "hub.records.get", %{"session" => id})
-  end
-
-  test "a failed start retains its worktree and releases the only place for a subdirectory start",
-       context do
-    %{hub: hub, port: port, core: core} = serve(context)
-    {ann, _token_id} = open_user(hub, port, "ann")
-    previous = Application.get_env(:helyx_plugins, :worktree_root)
-    Application.put_env(:helyx_plugins, :worktree_root, Path.join(context.tmp_dir, "trees"))
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:helyx_plugins, :worktree_root, previous),
-        else: Application.delete_env(:helyx_plugins, :worktree_root)
-    end)
-
-    repo = Path.join(context.tmp_dir, "repo")
-    cwd = Path.join(repo, "nested")
-    File.mkdir_p!(cwd)
-    File.write!(Path.join(cwd, "file"), "content")
-
-    for args <- [["init"], ["add", "."], ["commit", "-m", "init"]] do
-      {_, 0} =
-        System.cmd("git", ["-c", "user.email=t@t", "-c", "user.name=t" | args],
-          cd: repo,
-          stderr_to_stdout: true
-        )
-    end
-
-    assert %{"error" => %{"code" => "unknown_provider"}} =
-             req(ann, "start", %{
-               "cwd" => cwd,
-               "model" => "missing/echo",
-               "worktree" => %{"branch" => "retained"}
-             })
-
-    {:ok, trees} = Helyx.Worktree.list(repo, hold: false)
-    assert Enum.any?(trees, &(&1.branch == "helyx/retained"))
-
-    assert %{"result" => %{"session" => id, "worktree" => %{"path" => root}}} =
-             req(ann, "start", %{
-               "cwd" => cwd,
-               "model" => "fake/echo",
-               "worktree" => %{"branch" => "ready"}
-             })
-
-    assert_directory(ann, core, id, Path.join(root, "nested"))
   end
 end

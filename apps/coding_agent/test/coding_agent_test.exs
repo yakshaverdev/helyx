@@ -7,6 +7,15 @@ defmodule CodingAgentTest do
 
   alias Helyx.{Message, Session}
 
+  test "the coding tools have valid, unique names" do
+    core = :"agent_core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins(device_nodes: true)})
+
+    names = ~w(device_list device_open device_screenshot node_invoke preview)
+    assert {:ok, tools} = Helyx.Tool.specs(core, names)
+    assert Enum.map(tools, fn {_tool, spec} -> spec.name end) == names
+  end
+
   test "the plugin list boots Core and a session runs a tool-call turn" do
     core = :"agent_core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
