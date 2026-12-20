@@ -1,7 +1,7 @@
 // The turns of a transcript, as a person sees them: each prompt opens a
 // turn, and each finished turn ends with one footer line.
 
-import type { Checkpoint, Message } from "./types";
+import type { Message } from "./types";
 import { transcriptRows, type TranscriptRow } from "./transcript";
 
 export interface TurnView {
@@ -29,25 +29,4 @@ export function foldTurns(messages: Message[], waitingCalls: ReadonlySet<string>
   }
   if (running && turns.length) turns[turns.length - 1].open = true;
   return turns;
-}
-
-export interface TurnCheckpoint {
-  checkpoint: Checkpoint;
-  /** The checkpoint of the turn before, when one exists. */
-  previous: Checkpoint | null;
-}
-
-/** Checkpoints use the settling prompt id. Turns without checkpoints (e.g. pre-steer prompts) keep the previous checkpoint. */
-export function assignCheckpoints(turns: TurnView[], checkpoints: Checkpoint[]): Map<string, TurnCheckpoint> {
-  const byTurn = new Map(checkpoints.map((c) => [c.turn_id, c]));
-  const out = new Map<string, TurnCheckpoint>();
-  let previous: Checkpoint | null = null;
-  for (const turn of turns) {
-    const checkpoint = turn.open ? null : byTurn.get(turn.key);
-    if (checkpoint) {
-      out.set(turn.key, { checkpoint, previous });
-      previous = checkpoint;
-    }
-  }
-  return out;
 }

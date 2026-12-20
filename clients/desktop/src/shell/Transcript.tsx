@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Cite } from "../lib/cites";
 import { formatDuration } from "../lib/attention";
 import { callSummary, type ToolCall, type TranscriptRow } from "../lib/transcript";
-import type { TurnCheckpoint, TurnView } from "../lib/turns";
+import type { TurnView } from "../lib/turns";
 import type { UiBlock } from "../lib/types";
 import { DiffCount, DiffLines } from "./DiffLines";
 import { HtmlBlock } from "./HtmlBlock";
 import { Icon } from "./icons";
 import { CodeBlock, Markdown, type OpenPath } from "./Markdown";
-import { Menu, Ring, useDismiss } from "./ui";
+import { Ring } from "./ui";
 
 interface TranscriptProps {
   session: string;
@@ -16,13 +16,11 @@ interface TranscriptProps {
   /** How long the open turn runs, in ms. */
   elapsed: number;
   durations: Record<string, number>;
-  checkpoints: Map<string, TurnCheckpoint>;
-  /** The checkpoint that the person restored last. */
-  restored: string | null;
-  onRestore: (turn: TurnView, checkpoint: TurnCheckpoint) => void;
   /** What changed in a turn, in the words of each product. */
   factsOf: (turn: TurnView) => { id: string; text: string; arg?: unknown }[];
   onFact: (id: string, arg: unknown) => void;
+  /** What each product draws at the end of the footer line of a turn. */
+  footOf: (turn: TurnView) => ReactNode;
   onCite: (cite: Cite) => void;
   cited: ReadonlySet<string>;
   onPath: OpenPath;
@@ -161,14 +159,9 @@ function WorkGroup({ calls, live, time, onCite, cited }: { calls: ToolCall[]; li
   );
 }
 
-/** One quiet line at the end of each finished turn. The transcript is the timeline of its checkpoints. */
+/** One quiet line at the end of each finished turn. A product can add its facts and its controls. */
 function TurnFoot({ turn, p, duration }: { turn: TurnView; p: TranscriptProps; duration: number | undefined }) {
-  const [menu, setMenu] = useState(false);
-  const anchor = useDismiss<HTMLSpanElement>(menu, () => setMenu(false));
-  const found = p.checkpoints.get(turn.key);
   const facts = p.factsOf(turn);
-  const short = found?.checkpoint.sha.slice(0, 7);
-  const restored = !!found && p.restored === found.checkpoint.turn_id;
   return (
     <div className="turn-foot">
       <span>Turn <span className="num">{turn.index}</span></span>
@@ -179,29 +172,7 @@ function TurnFoot({ turn, p, duration }: { turn: TurnView; p: TranscriptProps; d
           <button type="button" className="tbtn" onClick={() => p.onFact(f.id, f.arg)}>{f.text}</button>
         </span>
       ))}
-      {found && (
-        <span className="foot-part">
-          <span className="sep" />
-          <span className="anchor" ref={anchor}>
-            <button type="button" className="tbtn" aria-expanded={menu} disabled={restored} onClick={() => setMenu((m) => !m)}>
-              <Icon name="restore" small />
-              {restored ? "Restored" : "Restore"} <span className="mono">{short}</span>
-            </button>
-            {menu && (
-              <Menu
-                label={`Restore to the end of turn ${turn.index}`}
-                place="down right"
-                width={280}
-                items={[{ value: "files", label: "Files", detail: "The files go back to this checkpoint. The conversation stays as it is." }]}
-                onPick={() => {
-                  setMenu(false);
-                  p.onRestore(turn, found);
-                }}
-              />
-            )}
-          </span>
-        </span>
-      )}
+      {p.footOf(turn)}
     </div>
   );
 }

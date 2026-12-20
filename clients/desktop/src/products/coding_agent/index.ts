@@ -1,7 +1,8 @@
 // Helyx Code: the coding product. It fills the regions of the shell with
 // the Workspace facets, the target strip (project, branch and worktree, and
 // the modes of a session), the Inspector cards (Workspace, Changes, Plan,
-// Runs, Subagents) and the File detail, the `Code` settings page, the
+// Runs, Subagents) and the File detail, the checkpoint of each turn with
+// its `Restore` control, the `Code` settings page, the
 // `Projects` head of the sidebar, and its commands.
 
 import { attentionOf } from "../../lib/attention";
@@ -9,6 +10,7 @@ import type { ModeOption, Product, ShellApi } from "../../shell/regions";
 import { copyText } from "../../shell/ui";
 import { useChanges } from "./changes";
 import { ChangesPane, type ChangesArg } from "./ChangesPane";
+import { useCheckpoints } from "./TurnRestore";
 import { FilePane } from "./FilePane";
 import { CHECKOUT_WORDS, baseBranches, commandOf, filesChanged, planOf, runLog, runsOf, totals, turnFiles, workspaceOf, type Checkout } from "./workspace";
 
@@ -151,6 +153,7 @@ export const codingAgent: Product = {
         const count = turnFiles(turn).length;
         return count ? { text: filesChanged(count), arg: { scope: "turn", turn: turn.key } satisfies ChangesArg } : null;
       },
+      useTurnFoot: useCheckpoints,
     },
     {
       id: "plan",

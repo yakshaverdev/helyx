@@ -8,7 +8,7 @@ import { formatContext } from "../lib/models";
 import type { ContextUse } from "../lib/usage";
 import { DiffCount } from "./DiffLines";
 import { Icon } from "./icons";
-import type { CardBody, DetailSchema, InspectorContribution, InspectorSummary, ShellApi } from "./regions";
+import type { CardBody, DetailSchema, InspectorContribution, InspectorSummary, ShellApi, TurnFoot } from "./regions";
 import { safely } from "./regions";
 import { ServerMark, serverName, serverPlace, serverState, type ServerChoice } from "./ServerMenu";
 import { Checklist } from "./Transcript";
@@ -28,9 +28,34 @@ function Probe({ contribution, api, onSummary }: { contribution: InspectorContri
   return null;
 }
 
-export function InspectorProbes({ contributions, api, onSummary }: { contributions: InspectorContribution[]; api: ShellApi; onSummary: (id: string, summary: InspectorSummary | null) => void }) {
+/**
+ * Runs the turn hook of one contribution and gives its control to the shell.
+ * It draws nothing. The control goes away with the probe.
+ */
+function FootProbe({ contribution, api, onTurnFoot }: { contribution: InspectorContribution; api: ShellApi; onTurnFoot: (id: string, foot: TurnFoot | null) => void }) {
+  const foot = contribution.useTurnFoot!(api);
+  useEffect(() => {
+    onTurnFoot(contribution.id, foot);
+    return () => onTurnFoot(contribution.id, null);
+  }, [contribution.id, foot]);
+  return null;
+}
+
+interface ProbesProps {
+  contributions: InspectorContribution[];
+  api: ShellApi;
+  onSummary: (id: string, summary: InspectorSummary | null) => void;
+  onTurnFoot: (id: string, foot: TurnFoot | null) => void;
+}
+
+export function InspectorProbes({ contributions, api, onSummary, onTurnFoot }: ProbesProps) {
   return (
     <>
+      {contributions.filter((c) => c.useTurnFoot).map((c) => (
+        <Guard key={`foot:${c.id}:${api.thread?.session}`} onError={() => onTurnFoot(c.id, null)}>
+          <FootProbe contribution={c} api={api} onTurnFoot={onTurnFoot} />
+        </Guard>
+      ))}
       {contributions.filter((c) => c.useSummary).map((c) => (
         <Guard key={`${c.id}:${api.thread?.session}`} onError={() => onSummary(c.id, null)}>
           <Probe contribution={c} api={api} onSummary={onSummary} />

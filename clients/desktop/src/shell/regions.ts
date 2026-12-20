@@ -9,10 +9,11 @@
 // Version 2 (`docs/features/helyx-desktop-v2-design.md`) adds places inside
 // the six regions, and no region: a pick can share the chip of a second pick,
 // a mode can show as a segmented control or in the foot of the model popover,
-// an Inspector summary can carry the body of its card, and a product can name
-// the head of the thread groups and the heading of the new-thread stage.
+// an Inspector summary can carry the body of its card, an Inspector
+// contribution can end the footer line of a turn with a control, and a product
+// can name the head of the thread groups and the heading of the new-thread stage.
 
-import type { ComponentType } from "react";
+import type { ComponentType, ReactNode } from "react";
 import type { Bridge } from "../lib/bridge";
 import type { Cite } from "../lib/cites";
 import type { TurnView } from "../lib/turns";
@@ -201,6 +202,9 @@ export interface InspectorDetailProps {
   arg: unknown;
 }
 
+/** What a contribution draws at the end of the footer line of one finished turn. Null draws nothing. */
+export type TurnFoot = (turn: TurnView) => ReactNode;
+
 export interface InspectorContribution {
   id: string;
   label: string;
@@ -214,6 +218,13 @@ export interface InspectorContribution {
   detail?: DetailSchema | ComponentType<InspectorDetailProps>;
   /** What changed in a turn, in the words of the product. It opens the detail. */
   turnFact?: (turn: TurnView, api: ShellApi) => { text: string; arg?: unknown } | null;
+  /**
+   * A hook that runs once for the current thread, and not once for each turn.
+   * It holds what the turns share, as one list from the server, and gives the
+   * control of each turn after the facts. A value that does not change keeps
+   * its identity, so the shell draws again only when the control changes.
+   */
+  useTurnFoot?: (api: ShellApi) => TurnFoot;
   /** A file path in prose opens this detail, with the path as its argument. */
   opensPaths?: boolean;
   /** The kinds of UI block that this contribution shows. The transcript does not draw them a second time. */
