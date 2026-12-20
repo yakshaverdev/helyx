@@ -47,10 +47,6 @@ defmodule CodingAgent do
     Helyx.Tool.SubscriptionList,
     Helyx.Tool.SubscriptionDelete,
     Helyx.Tool.RequestSecret,
-    Helyx.Tool.NodeInvoke,
-    Helyx.Tool.DeviceList,
-    Helyx.Tool.DeviceOpen,
-    Helyx.Tool.DeviceScreenshot,
     Helyx.Tool.Preview,
     Helyx.Tool.RenderHTML,
     Helyx.Hook.Checkpoint,
@@ -58,9 +54,27 @@ defmodule CodingAgent do
     Helyx.Hook.Notify
   ]
 
-  @doc "The plugins the agent runs with."
-  @spec plugins() :: [module()]
-  def plugins, do: @plugins
+  @device_tools [
+    Helyx.Tool.NodeInvoke,
+    Helyx.Tool.DeviceList,
+    Helyx.Tool.DeviceOpen,
+    Helyx.Tool.DeviceScreenshot
+  ]
+
+  @doc "Whether the opt-in device-node registry and tools are enabled."
+  @spec device_nodes?() :: boolean()
+  def device_nodes?, do: Application.get_env(:coding_agent, :device_nodes, false) == true
+
+  @doc """
+  The plugins the agent runs with. Includes the device-node tools only when
+  `device_nodes?()` is enabled or `device_nodes: true` is passed.
+  """
+  @spec plugins(keyword()) :: [module()]
+  def plugins(opts \\ []) do
+    if Keyword.get(opts, :device_nodes, device_nodes?()),
+      do: @plugins ++ @device_tools,
+      else: @plugins
+  end
 
   @doc """
   Runs print mode over the wire (`docs/features/print-mode.md`). `socket`

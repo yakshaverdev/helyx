@@ -317,7 +317,7 @@ defmodule CodingAgent.ServeTest do
 
       assert {:ok, hub} = Helyx.Coordinator.hub(Helyx.Core)
       assert Process.alive?(hub)
-      assert is_pid(Process.whereis(Helyx.Node.Registry))
+      assert Process.whereis(Helyx.Node.Registry) == nil
       socket = WireClient.open(port, token)
 
       assert %{"ok" => true, "result" => %{"user" => %{"name" => "owner"}}} =
@@ -350,6 +350,35 @@ defmodule CodingAgent.ServeTest do
         ] do
       assert plugin in plugins
     end
+
+    device_tools = [
+      Helyx.Tool.NodeInvoke,
+      Helyx.Tool.DeviceList,
+      Helyx.Tool.DeviceOpen,
+      Helyx.Tool.DeviceScreenshot
+    ]
+
+    for tool <- device_tools do
+      refute tool in plugins
+      assert tool in CodingAgent.plugins(device_nodes: true)
+    end
+  end
+
+  test "serve starts the node registry and device tools when device_nodes is enabled",
+       %{server_file: file} do
+    Application.put_env(:coding_agent, :device_nodes, true)
+    on_exit(fn -> Application.delete_env(:coding_agent, :device_nodes) end)
+
+    task = serve(["--model", "fake/echo"])
+    ready(file)
+    registry = Process.whereis(Helyx.Node.Registry)
+    assert is_pid(registry)
+    assert Helyx.Tool.NodeInvoke in Helyx.Core.plugins(Helyx.Core, Helyx.Tool)
+
+    ref = Process.monitor(registry)
+    assert {0, _out, ""} = stop(task)
+    assert_receive {:DOWN, ^ref, :process, ^registry, _reason}, 5_000
+    free()
   end
 
   # The server owns a push server and the mobile bundles in its data folder:

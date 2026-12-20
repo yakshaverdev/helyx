@@ -36,7 +36,7 @@ defmodule CodingAgent.CLI do
   default `./name`, with `Helyx.Product.Scaffold` (ADR 0015, §2); a folder
   named `new` is `./new`. The design is in `docs/features/local-release.md`, and
   the rest in `docs/features/session-list.md`, `docs/features/print-mode.md`,
-  `docs/features/serve.md`, `docs/features/remote-hands.md`, and
+  `docs/features/serve.md`, `docs/features/pairing.md`, and
   `docs/features/tui-attach.md`.
   """
 

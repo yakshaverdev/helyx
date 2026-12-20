@@ -176,16 +176,17 @@ defmodule Helyx.Memory.Markdown do
   def sync(entries, opts) do
     log = Path.join(dir(opts), "log")
 
-    with :ok <- File.mkdir_p(Path.join(log, "time")),
-         {:ok, seq} <- next_seq(log) do
-      entries
-      |> Enum.reject(
-        &(&1.message.role == :assistant and &1.message.stop_reason in [:aborted, :error])
-      )
-      |> Enum.reduce_while({:ok, seq}, &store_next(&1, &2, log, opts))
-      |> elem(0)
-    else
-      {:error, reason} -> {:error, "memory folder failed: #{:file.format_error(reason)}"}
+    case File.mkdir_p(Path.join(log, "time")) do
+      :ok ->
+        entries
+        |> Enum.reject(
+          &(&1.message.role == :assistant and &1.message.stop_reason in [:aborted, :error])
+        )
+        |> Enum.reduce_while({:ok, nil}, &store_next(&1, &2, log, opts))
+        |> elem(0)
+
+      {:error, reason} ->
+        {:error, "memory folder failed: #{:file.format_error(reason)}"}
     end
   end
 
@@ -217,6 +218,9 @@ defmodule Helyx.Memory.Markdown do
       {:ok, next} ->
         {:cont, {:ok, next}}
 
+      {:error, :folder, reason} ->
+        {:halt, {{:error, "memory folder failed: #{:file.format_error(reason)}"}, seq}}
+
       {:error, reason} ->
         {:halt, {{:error, "memory write failed: #{:file.format_error(reason)}"}, seq}}
     end
@@ -226,10 +230,23 @@ defmodule Helyx.Memory.Markdown do
     hash = Base.encode16(:crypto.hash(:sha256, message.id), case: :lower)
     name = Path.join(log, hash <> ".md")
 
-    if File.exists?(name),
-      do: {:ok, seq},
-      else: link(log, name, {seq, hash}, message, opts)
+    if File.exists?(name) do
+      {:ok, seq}
+    else
+      with {:ok, seq} <- ensure_seq(log, seq) do
+        link(log, name, {seq, hash}, message, opts)
+      end
+    end
   end
+
+  defp ensure_seq(log, nil) do
+    case next_seq(log) do
+      {:ok, seq} -> {:ok, seq}
+      {:error, reason} -> {:error, :folder, reason}
+    end
+  end
+
+  defp ensure_seq(_log, seq), do: {:ok, seq}
 
   defp time_name(log, seq, hash) do
     bucket = pad(div(seq, @per_bucket), 9)

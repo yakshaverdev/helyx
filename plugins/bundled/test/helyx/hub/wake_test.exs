@@ -42,7 +42,13 @@ defmodule Helyx.Hub.WakeTest do
   # test and fires while the session is suspended, so the timer message is in
   # the mailbox before the prompt of the delivery Task.
   test "a scheduled prompt that meets the idle stop of the session loads it", context do
-    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+    {:ok, session} =
+      Helyx.Sessions.start(context.core,
+        cwd: File.cwd!(),
+        model: "fake/echo",
+        permission_mode: :supervised
+      )
+
     id = due(context, context.owner, session.id)
     pid = Helyx.Session.pid(session)
 
@@ -55,6 +61,7 @@ defmodule Helyx.Hub.WakeTest do
 
     wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
     assert [{"wake up", _origin}] = woken(context.core, session.id)
+    assert Events.snapshot(session).permission_mode == :supervised
   end
 
   # An outcome after the decide writes only on the row that the decide left,
@@ -216,5 +223,62 @@ defmodule Helyx.Hub.WakeTest do
              {:error, :stale}
 
     assert row(context.hub, id) == row
+  end
+
+  test "waking an idle-unloaded supervised session resumes in supervised mode", context do
+    {:ok, session} =
+      Hub.start_session(context.hub, context.owner,
+        cwd: File.cwd!(),
+        model: "fake/echo",
+        permission_mode: :supervised
+      )
+
+    first = Task.async(fn -> Events.snapshot(session) end) |> Task.await()
+    assert first.permission_mode == :supervised
+
+    mon = Helyx.Test.Idle.monitor(session)
+    Helyx.Test.Idle.quiet(session)
+    assert {:shutdown, :idle} == Helyx.Test.Idle.down(mon)
+
+    id = due(context, context.owner, session.id)
+    poll(context.hub)
+    wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
+
+    last = Events.snapshot(session)
+    assert last.instance_id != first.instance_id
+    assert last.permission_mode == :supervised
+  end
+
+  test "waking a live session keeps its mode; stopped and concurrent attach stay supervised",
+       context do
+    for mode <- [:supervised, :full_access] do
+      {:ok, session} =
+        Helyx.Sessions.start(context.core,
+          cwd: File.cwd!(),
+          model: "fake/echo",
+          permission_mode: mode
+        )
+
+      id = due(context, context.owner, session.id)
+      poll(context.hub)
+      wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
+      assert Events.snapshot(session).permission_mode == mode
+    end
+
+    {:ok, stopped} =
+      Hub.start_session(context.hub, context.owner,
+        cwd: File.cwd!(),
+        model: "fake/echo",
+        permission_mode: :full_access
+      )
+
+    :ok = Helyx.Sessions.stop(stopped)
+    id = due(context, context.owner, stopped.id)
+    poll(context.hub)
+    attach = Task.async(fn -> Hub.resume(context.hub, context.owner, stopped.id) end)
+    wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
+    assert {:ok, attached} = Task.await(attach)
+    assert Events.snapshot(attached).permission_mode == :supervised
+    assert Events.snapshot(stopped).permission_mode == :supervised
   end
 end

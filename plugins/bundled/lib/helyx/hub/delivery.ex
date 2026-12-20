@@ -21,7 +21,7 @@ defmodule Helyx.Hub.Delivery do
 
   defp resume(hub, core, session, row) do
     with :ok <- Hub.call(hub, {:wake_place, row}) do
-      case Helyx.Sessions.resume(core, id: session.id) do
+      case Helyx.Sessions.resume(core, id: session.id, permission_mode: :supervised) do
         {:ok, resumed, _origin} ->
           Hub.call(hub, {:wake_resumed, row, Helyx.Session.pid(resumed)})
 
