@@ -3,7 +3,7 @@
 // again before it connects; this parse lets the gate show the server and its
 // routes, and refuses a bad link before a native call.
 
-import { readPairLink, unwrapPairLink, type PairLinkFault } from "../../../shared/pairing";
+import { readPairLink, type PairLinkFault } from "../../../shared/pairing";
 import type { Route } from "./types";
 
 export interface PairLink {
@@ -28,12 +28,6 @@ export function splitAddress(address: string): Route | null {
   const port = Number(address.slice(at + 1));
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { host, port };
-}
-
-/** The link text of a `helyx://pair?link=` URL, or the text itself. */
-export function unwrapLink(text: string): string | null {
-  const unwrapped = unwrapPairLink(text);
-  return unwrapped.ok ? unwrapped.link : null;
 }
 
 const FAULTS: { [fault in PairLinkFault]: string } = {

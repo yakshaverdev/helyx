@@ -4,11 +4,11 @@
 
 Preserve the existing cleanup and refusal contract of the hands while moving OS operations into the bash plugin.
 
-Today `Helyx.Hands` (now `Helyx.Session.Hands`), in Core, holds the process groups of the bash tool and does the OS work to release them: the group kinds `:command` and `:watchdog`, the TERM and KILL sequence, the poll until a group is gone, and the rule that the watchdog is swept last. Only the bash tool uses any of it, and Core must stay small (AGENTS.md). After this change the hands hold opaque handles and call the plugin that holds them. Core no longer knows about process groups, signals, or perl.
+Before this change, `Helyx.Session.Hands`, in Core, held the process groups of the bash tool and did the OS work to release them: the group kinds `:command` and `:watchdog`, the TERM and KILL sequence, the poll until a group is gone, and the rule that the watchdog is swept last. Only the bash tool uses any of it, and Core must stay small (AGENTS.md). After this change the hands hold opaque handles and call the plugin that holds them. Core no longer knows about process groups, signals, or perl.
 
 This is a move, not a redesign. The watchdog protocol, the handshake, and the meaning of the watchdog's exit status do not change (ADR 0004). Protocol changes are out of scope (see the last section).
 
-The design was reviewed in three rounds on 2026-09-25. The findings are in `docs/reviews/2026-09-25-tool-resource-release.md`. Ticket #100.
+The design was reviewed in three rounds on 2026-09-25 (ticket #100).
 
 ## The contract that stays
 
@@ -55,10 +55,10 @@ The design was reviewed in three rounds on 2026-09-25. The findings are in `docs
 
 `Helyx.Tool.Bash`:
 
-- Implements `release/3`, because the hands find the callback through the tool module of the call. It delegates to `Helyx.Tool.Bash.Group` (`@moduledoc false`), which #10 moved to `Helyx.Watchdog.Group`.
+- Implements `release/3`, because the hands find the callback through the tool module of the call. It delegates to `Helyx.Watchdog.Group` (`@moduledoc false`).
 - At its timeout, bash releases its own handles with `:cancel` (`docs/features/background-bash.md`), and the hands give the same handles to its `release/3` with `:deliver` when the call delivers. So the bash release must be safe to call again with the same handles; a group that is gone counts as released.
 - Handles are `{:watchdog, os_pid, record}` and `{:command, group, record}`, where `record` is a 1-slot `:atomics` gone-flag (`Helyx.Watchdog.Group.record/0`). A group below 2 is never signalled: `kill -- -1` would reach every process of the user. No caller makes another handle; `Group.release/4` drops one unsignalled (#367).
-- `Helyx.Tool.Bash.Group` (now `Helyx.Watchdog.Group`, #10) receives the code that leaves `lib/helyx/session/hands.ex`: `signal`, `await_gone`, `poll_gone`, `kill_and_wait`, `sweep_watchdogs`, `split_kinds`, and the `kill_cmd` test hook, which becomes the `kill` argument of `Group.release/4`.
+- `Helyx.Watchdog.Group` receives the code that leaves `lib/helyx/session/hands.ex`: `signal`, `await_gone`, `poll_gone`, `kill_and_wait`, `sweep_watchdogs`, `split_kinds`, and the `kill_cmd` test hook, which becomes the `kill` argument of `Group.release/4`.
 - The order does not change: command groups first, the watchdog last, so the watchdog can reap its child before a KILL. A zombie child stays in its group until it is reaped, so this order also prevents an endless poll. A watchdog exits by itself once its command is reaped; its KILL is the fallback for one that never does. The watchdog ignores TERM, so only the command groups get one.
 - The mode selects today's sequences. `:deliver` is KILL, wait, then the watchdog sweep. `:cancel` is TERM, 500 ms grace, KILL, wait, then the watchdog sweep.
 - Revision of 2026-10-17 (#651): the release probes every group once before any signal or wait, and a group that is gone drops out. Before it, a command group that stayed to the deadline kept the watchdog handles, which the release probes only after the commands, even when those watchdogs were gone.
@@ -102,7 +102,7 @@ Tests at the limits: a release that returns 50 ms before the deadline, one that 
 ## Tests
 
 - `test/helyx/session/hands_test.exs`: a test tool whose `release/3` delays past the deadline, raises, exits, returns a handle that was not given, returns an improper list, or keeps a handle. No fake `kill(1)` in Core tests.
-- `plugins/bundled/test/helyx/tool/bash/group_test.exs` (now `test/helyx/watchdog/group_test.exs`, #10): the kill order, the stuck group, and the watchdog sweep, with the `kill` argument of `Group.release/4` in place of the `kill_cmd` hook of the hands.
+- `plugins/bundled/test/helyx/watchdog/group_test.exs`: the kill order, the stuck group, and the watchdog sweep, with the `kill` argument of `Group.release/4` in place of the `kill_cmd` hook of the hands.
 - `test/helyx/session/sweep_test.exs` and `test/helyx/session/loop_test.exs`: the behaviour tests of #93 stay (responsive client calls during an abort, repeated aborts, owner death). They use the delaying test tool instead of `:sys.replace_state` on the hands.
 - `test/support/interfaces.ex`: the `Register` test tool becomes the `Hold` test tool, with `HoldTwo` for the parallel release and `HoldBare` for a tool without `release/3`.
 - `release_ms`, a start option of the hands, is the test seam for the deadline of `:deliver` and `:cancel`.

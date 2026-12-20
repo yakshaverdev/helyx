@@ -1,4 +1,5 @@
 import type { ExpoConfig } from "expo/config";
+import pkg from "./package.json";
 
 // The Helyx Code companion. expo-updates marks a downloaded bundle ready in
 // SQLite before JS runs, so only enable OTA when both HELYX_UPDATES_URL (HTTPS
@@ -15,7 +16,7 @@ const config: ExpoConfig = {
   name: "Helyx Code",
   slug: "helyx-code",
   scheme: "helyx",
-  version: "0.3.0",
+  version: pkg.version,
   orientation: "portrait",
   icon: "./assets/icon.png",
   userInterfaceStyle: "automatic",

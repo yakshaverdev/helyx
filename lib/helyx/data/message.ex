@@ -142,10 +142,6 @@ defmodule Helyx.Message do
 
   @origin_id_max_bytes 256
 
-  @doc false
-  @spec max_origin_id_bytes() :: pos_integer()
-  def max_origin_id_bytes, do: @origin_id_max_bytes
-
   @doc """
   Whether `origin` is a valid origin of a new user message: `:user` with a
   nil id, or `:background`, `:product`, or `:hook` with an id of valid

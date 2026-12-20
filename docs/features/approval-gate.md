@@ -74,9 +74,9 @@ The TUI shows the oldest open ask that it can answer in the place of the compose
 ## Replaced mechanism
 
 1. The gate of #503 was never built: no tool call asked anyone, and a Codex approval request with no `before_tool` hook is denied (ADR 0013 §4). With the gate in the plugin list, each call gets an answer of its rules; without it, nothing changes.
-2. The TUI picker: `Helyx.TUI.Question.sync/1` opened only a `form`; it now opens the oldest ask that is a `form` or an `approval` that it can read. The field `question` of the TUI state holds either picker. The form tests keep their property; the new tests are in `plugins/bundled/test/helyx/tui/approval_test.exs`.
+2. The TUI picker: `Helyx.TUI.Question.sync/1` opened only a `form`; it now opens the oldest ask that is a `form` or an `approval` that it can read. The field `question` of the TUI state holds either picker. The form tests keep their property; the new tests are in `plugins/tui/test/helyx/tui/approval_test.exs`.
 3. A user sees the approval picker where before an `approval` ask showed its `text` under its call.
-4. Test: `plugins/bundled/test/helyx/tui/ui_blocks_test.exs`, "a kind that the TUI does not know shows its text under its call and gets no picker", sent an ask of the kind `approval` with no `tool` and no `arguments` as a kind that the TUI did not know. The TUI knows `approval` now, so the test sends the kind `confirm` and keeps its property; an `approval` whose fields the TUI cannot read is tested in `plugins/bundled/test/helyx/tui/approval_test.exs`.
+4. Test: `plugins/tui/test/helyx/tui/ui_blocks_test.exs`, "a kind that the TUI does not know shows its text under its call and gets no picker", sent an ask of the kind `approval` with no `tool` and no `arguments` as a kind that the TUI did not know. The TUI knows `approval` now, so the test sends the kind `confirm` and keeps its property; an `approval` whose fields the TUI cannot read is tested in `plugins/tui/test/helyx/tui/approval_test.exs`.
 
 ## Bounds
 

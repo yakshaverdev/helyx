@@ -28,7 +28,7 @@ The tests are `ffi/tests/blocks.rs`: a form, an approval, a kind that the core d
 
 ### The open ask
 
-The host answers `SessionState.answering`, the oldest open ask whose request has a kind that the core reads, `form` or `approval`. The desktop app follows the same rule (`clients/rust/app/src/ask.rs`, `Panel::answering`); #919 does not move that code, and a later ticket makes the app call the function of `ffi`. Until then the two hosts follow one stated rule, and #919's test checks it on the side of the bindings.
+The host answers `SessionState.answering`, the oldest open ask whose request has a kind that the core reads, `form` or `approval`. The desktop app (`clients/desktop/src/shell/AskCard.tsx`, ADR 0017) follows the same rule, and #919's test checks it on the side of the bindings.
 
 ### The app
 

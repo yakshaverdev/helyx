@@ -22,25 +22,55 @@ fn the_client_has_the_bounds_of_the_file() {
         int(&bounds, "effort_bytes")
     );
 
-    let deadlines = bounds.get("deadlines_ms").unwrap();
-    for (key, op) in [
-        ("default", "prompt"),
-        ("subscribe", "subscribe"),
-        ("abort", "abort"),
-        ("stop", "stop"),
-        ("worktrees.list", "worktrees.list"),
-        ("worktrees.remove", "worktrees.remove"),
-        ("git.diff", "git.diff"),
-        ("git.commit", "git.commit"),
-        ("git.push", "git.push"),
-        ("checkpoints.list", "checkpoints.list"),
-        ("checkpoints.diff", "checkpoints.diff"),
-        ("checkpoints.restore", "checkpoints.restore"),
-        ("voice.transcribe", "voice.transcribe"),
-    ] {
-        let ms = operation::deadline(op).unwrap().as_millis() as u64;
-        assert_eq!(ms, int(deadlines, key), "{op}");
+    let deadlines = match bounds.get("deadlines_ms") {
+        Some(Json::Object(entries)) => entries,
+        other => panic!("expected deadlines_ms object, got {other:?}"),
+    };
+    assert!(!deadlines.is_empty(), "deadlines_ms must not be empty");
+    let mut saw_default = false;
+    for (key, value) in deadlines {
+        let bound_ms = value.as_u64().unwrap();
+        match key.as_str() {
+            "default" => {
+                saw_default = true;
+                let ms = operation::deadline("prompt").unwrap().as_millis() as u64;
+                assert_eq!(ms, bound_ms, "default");
+            }
+            // Under a Hub, `sessions.saved` runs the scan plus one Hub call (+5,000 ms),
+            // so the client knows the larger bound (`operation::deadline`).
+            "sessions.saved" => {
+                let ms = operation::deadline("sessions.saved").unwrap().as_millis() as u64;
+                assert_eq!(ms, bound_ms + 5_000, "sessions.saved");
+            }
+            // Extension ops sent via `Request::Custom` do not have built-in arms in
+            // `operation::deadline`; verify they stay within `MAX_CUSTOM_DEADLINE`.
+            "files.tree" | "files.read" => {
+                assert!(
+                    bound_ms > 0 && bound_ms <= operation::MAX_CUSTOM_DEADLINE.as_millis() as u64,
+                    "{key}"
+                );
+            }
+            "abort"
+            | "stop"
+            | "subscribe"
+            | "worktrees.list"
+            | "worktrees.remove"
+            | "git.diff"
+            | "git.commit"
+            | "git.push"
+            | "checkpoints.list"
+            | "checkpoints.diff"
+            | "checkpoints.restore"
+            | "voice.transcribe"
+            | "session.aside"
+            | "session.handoff" => {
+                let ms = operation::deadline(key).unwrap().as_millis() as u64;
+                assert_eq!(ms, bound_ms, "{key}");
+            }
+            other => panic!("unhandled deadlines_ms key in bounds.json: {other}"),
+        }
     }
+    assert!(saw_default, "deadlines_ms must include default");
 
     let codes: Vec<&str> = bounds
         .get("error_codes")

@@ -33,7 +33,7 @@ Decisions (ticket #859, owner decisions of 2026-11-06: Hub first, then as writte
 
 ## Replaced mechanism
 
-None. The agent tool's child machinery moved to `Helyx.Subagent` with no change; its tests keep their properties (`test/helyx/tool/agent_test.exs` finds the owner process by the new module).
+None. The agent tool's child machinery moved to `Helyx.Subagent` with no change; its tests keep their properties (`plugins/bundled/test/helyx/tool/agent_test.exs` finds the owner process by the new module).
 
 ## Bounds
 

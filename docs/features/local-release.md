@@ -35,7 +35,7 @@ helyx --version                         # helyx 0.1.0+<commit>
 
 1. `Mix.Tasks.Helyx.run/1` parsed the arguments and raised `Mix.Error` with the text. The parse and the checks move unchanged to `CodingAgent.CLI`: the UTF-8 check, the contained `ArgumentError` of `OptionParser.parse/2`, the unknown option text, `--model` with `--resume`, at most one directory, and the folder check. `Mix.raise/1` becomes one line on stderr and status 1. The option list in the text adds `--version`.
 2. `Mix.Tasks.Helyx` started the applications after the checks with `app.start`. It now runs `app.config`, which compiles and loads, and `main/1` starts the applications after the checks with `Application.ensure_all_started/1`, as the release needs. A bad argument starts no application.
-3. The tests of the argument checks move to `test/coding_agent/cli_test.exs` and assert status 1 and the stderr line. The resume error tests in `test/mix/tasks/helyx_test.exs` run through the Mix task and assert the exit `{:shutdown, 1}` and one stderr line.
+3. The tests of the argument checks move to `apps/coding_agent/test/coding_agent/cli_test.exs` and assert status 1 and the stderr line. The resume error tests in `apps/coding_agent/test/mix/tasks/helyx_test.exs` run through the Mix task and assert the exit `{:shutdown, 1}` and one stderr line.
 
 ## Bounds
 

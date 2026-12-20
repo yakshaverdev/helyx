@@ -10,7 +10,6 @@ import {
   PAIR_URL_PREFIX,
   defaultPeerName,
   expiryLabel,
-  needsPublicListener,
   pairUrl,
   pairingError,
   validPeerName,
@@ -50,7 +49,6 @@ describe("the error lines", () => {
     for (const code of ["no_public_listener", "unauthorized", "not_paired"]) {
       const error = new Error(`${code}: the server has no public listener`);
       expect(pairingError(error)).toBe(NO_PUBLIC_LISTENER);
-      expect(needsPublicListener(error)).toBe(true);
     }
     expect(NO_PUBLIC_LISTENER).toBe("Start the server with --public host:port to pair remote devices.");
   });
@@ -61,7 +59,6 @@ describe("the error lines", () => {
     expect(pairingError(new Error("bad_params: a param is missing"))).toMatch(/1 to 64 characters/);
     expect(pairingError("timeout")).toMatch(/did not answer/);
     expect(pairingError(new Error("Timed out waiting for server reply"))).toBe("Timed out waiting for server reply");
-    expect(needsPublicListener(new Error("forbidden: no"))).toBe(false);
   });
 });
 

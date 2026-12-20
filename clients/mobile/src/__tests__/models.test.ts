@@ -15,7 +15,6 @@ import {
   showRail,
   togglePin,
   touchRecent,
-  withThreadModels,
 } from "../lib/models";
 
 const catalog = modelCatalog(MOCK_PROVIDERS);
@@ -80,14 +79,6 @@ describe("recent and pinned", () => {
     for (let i = 0; i < 10; i++) memory = touchRecent(memory, `p/m${i}`);
     expect(memory.recent).toHaveLength(6);
     expect(memory.recent[0]).toBe("p/m9");
-  });
-
-  it("fills the recent list from the threads", () => {
-    const memory = withThreadModels(EMPTY_MODEL_MEMORY, [
-      { model: "orrery/pro-2", activeAt: 1 },
-      { model: "kestrel/large-4", activeAt: 2 },
-    ]);
-    expect(memory.recent).toEqual(["kestrel/large-4", "orrery/pro-2"]);
   });
 
   it("reads back a damaged memory as empty", () => {

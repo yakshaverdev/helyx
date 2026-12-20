@@ -27,9 +27,6 @@ defmodule Helyx.Coordinator.DelegateWatcher do
 
   @type t :: %__MODULE__{}
 
-  @doc "The most bytes of the outcome text in a notice."
-  def max_summary_bytes, do: @max_summary_bytes
-
   @doc """
   Starts the watcher of `watch.child_id` and returns when it has subscribed.
   The child must run. Gives `{:error, reason}` and leaves no process when the
