@@ -9,6 +9,7 @@ import type { KeyValue } from "../lib/ota";
 import { Store } from "../lib/store";
 import type { TurnSummary } from "../lib/transcript";
 import { checkpointOf } from "../products/coding_agent/checkpoints";
+import { codingOf, codingState } from "../products/coding_agent/codingStore";
 import { threadContributions } from "../products/coding_agent/thread";
 import { followTurnEnds, type Product, type ShellContext } from "../shell/contributions";
 
@@ -41,7 +42,8 @@ async function open(store: Store, products: Product[], id: string) {
 }
 
 const factsOf = (store: Store, products: Product[], id: string, summary: TurnSummary) => products.flatMap((p) => p.turnFacts?.(summary, contextOf(store, id)) ?? []);
-const idsOf = (store: Store, id: string) => store.getState().checkpoints[id]?.map((c) => c.turnId);
+const kept = (store: Store) => codingState(store.getState()).checkpoints;
+const idsOf = (store: Store, id: string) => kept(store)[id]?.map((c) => c.turnId);
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -63,14 +65,14 @@ describe("the bare shell", () => {
     await settle(4_000);
     expect(ended).toHaveBeenCalledWith("s-hero");
     expect(list).not.toHaveBeenCalled();
-    expect(store.getState().checkpoints).toEqual({});
+    expect(kept(store)).toEqual({});
     stop();
   });
 
   it("gives the footer of a turn no fact", async () => {
     const { store } = await connected();
     await open(store, BARE, "s-docs");
-    await store.requestCheckpoints("s-docs");
+    await codingOf(store).requestCheckpoints("s-docs");
     await settle();
     expect(idsOf(store, "s-docs")).toEqual(DOCS);
     expect(factsOf(store, BARE, "s-docs", turn("turn-docs-1", { paths: ["a.md"] }))).toEqual([]);
@@ -131,7 +133,7 @@ describe("Helyx Code", () => {
     await settle();
     expect(factsOf(store, CODE, "s-docs", turn("turn-docs-2", { open: true }))).toEqual([]);
     expect(factsOf(store, CODE, "s-docs", turn("other", { paths: ["a.md"] }))).toEqual([{ key: "files", text: "1 file changed", opens: { inspector: "changes", focus: "turn" } }]);
-    const [newest] = store.getState().checkpoints["s-docs"];
+    const [newest] = kept(store)["s-docs"];
     expect(checkpointOf(turn("unknown"), [newest])).toBeNull();
   });
 });
@@ -141,11 +143,11 @@ describe("the reply of a checkpoint list", () => {
     const { store } = await connected();
     await open(store, BARE, "s-docs");
     await settle();
-    void store.requestCheckpoints("s-docs");
+    void codingOf(store).requestCheckpoints("s-docs");
     await store.openThread("s-hero");
     await settle(60);
     expect(store.getState().snapshot.followed).toBe("s-hero");
-    expect(store.getState().checkpoints).toEqual({});
+    expect(kept(store)).toEqual({});
 
     await settle();
     expect(store.getState().snapshot.followed).toBe("s-hero");
@@ -167,10 +169,10 @@ describe("the reply of a checkpoint list", () => {
     const { store, bridge, list } = await connected();
     const send = (id: string) => MockServer.prototype.checkpointsList.call(bridge, id);
     list.mockImplementation((id) => send(id).then((n) => new Promise<number>((done) => setTimeout(() => done(n), 500))));
-    void store.requestCheckpoints("s-docs");
+    void codingOf(store).requestCheckpoints("s-docs");
     await store.openThread("s-hero");
     await settle(300);
-    expect(store.getState().checkpoints).toEqual({});
+    expect(kept(store)).toEqual({});
     await settle(400);
     expect(idsOf(store, "s-docs")).toEqual(DOCS);
     expect(idsOf(store, "s-hero")).toBeUndefined();
@@ -178,9 +180,10 @@ describe("the reply of a checkpoint list", () => {
 
   it("drops a reply that no request of this connection asked for", async () => {
     const { store, bridge } = await connected();
+    codingOf(store);
     await bridge.checkpointsList("s-docs");
     await settle();
-    expect(store.getState().checkpoints).toEqual({});
+    expect(kept(store)).toEqual({});
   });
 
   it("ignores an older reply for the same session that arrives after a newer one", async () => {
@@ -205,8 +208,8 @@ describe("the reply of a checkpoint list", () => {
     };
     const spy = vi.spyOn(bridge, "checkpointsList");
     spy.mockResolvedValueOnce(901).mockResolvedValueOnce(902);
-    await store.requestCheckpoints("s-docs");
-    await store.requestCheckpoints("s-docs");
+    await codingOf(store).requestCheckpoints("s-docs");
+    await codingOf(store).requestCheckpoints("s-docs");
     // Newer request (902) completes first, then older (901) arrives late.
     emit(902, ["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
     expect(idsOf(store, "s-docs")).toEqual(["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
@@ -217,10 +220,10 @@ describe("the reply of a checkpoint list", () => {
 
   it("keeps the checkpoints that it has when a request fails", async () => {
     const { store, bridge } = await connected();
-    await store.requestCheckpoints("s-docs");
+    await codingOf(store).requestCheckpoints("s-docs");
     await settle();
     vi.spyOn(bridge, "checkpointsList").mockRejectedValueOnce(new Error("the connection is not open"));
-    await store.requestCheckpoints("s-docs");
+    await codingOf(store).requestCheckpoints("s-docs");
     await settle();
     expect(idsOf(store, "s-docs")).toEqual(DOCS);
   });

@@ -9,6 +9,10 @@ import { describe, expect, it } from "vitest";
 
 const ROOT = join(__dirname, "..");
 const SHELL = join(ROOT, "shell");
+/** The pure TypeScript that the desktop and the phone share (`clients/shared`). */
+const SHARED = join(ROOT, "..", "..", "shared");
+/** `clients/shared/diff.ts` reads the unified diff format, whose file header is `diff --git`. No other shared file has these words. */
+const DIFF_FORMAT = new Set(["diff", "diffs", "git"]);
 const BANNED = ["git", "worktree", "worktrees", "branch", "branches", "diff", "diffs", "checkout", "checkouts", "commit", "commits", "push", "pushed", "permission", "permissions", "checkpoint", "checkpoints"];
 
 function files(dir: string): string[] {
@@ -52,6 +56,22 @@ describe("the shell boundary", () => {
 
   it("keeps the fold of the transcript free of coding-agent words", () => {
     expect(hits(readFileSync(join(ROOT, "lib", "transcript.ts"), "utf8"))).toEqual([]);
+  });
+
+  it("keeps the store free of coding-agent words", () => {
+    // `push` is here the word of a push notification, so the store may use it.
+    const found = hits(readFileSync(join(ROOT, "lib", "store.ts"), "utf8")).filter((w) => w !== "push" && w !== "pushed");
+    expect(found).toEqual([]);
+    expect(readFileSync(join(ROOT, "lib", "store.ts"), "utf8")).not.toMatch(/from "\.\.\/products\//);
+  });
+
+  it("finds the shared files", () => {
+    expect(files(SHARED).length).toBeGreaterThan(4);
+  });
+
+  it.each(files(SHARED).map((f) => [relative(SHARED, f), f]))("keeps the shared %s free of product words", (_, path) => {
+    const found = hits(readFileSync(path, "utf8"));
+    expect(path.endsWith("diff.ts") ? found.filter((w) => !DIFF_FORMAT.has(w)) : found).toEqual([]);
   });
 
   it("keeps the shell from importing a product", () => {

@@ -5,6 +5,7 @@
 import type { TurnSummary } from "../../lib/transcript";
 import type { Checkpoint } from "../../lib/types";
 import type { ShellContext, TurnFact } from "../../shell/contributions";
+import { codingOf, codingState } from "./codingStore";
 
 /** The short id of a checkpoint: the first 7 characters of its sha. */
 export function shortSha(sha: string): string {
@@ -28,14 +29,14 @@ export function checkpointOf(turn: TurnSummary, checkpoints: Checkpoint[]): Chec
   return turn.open ? null : byTurnId(checkpoints).get(turn.key) ?? null;
 }
 
-/** The checkpoint of a turn of the open thread, from the list that the store holds. */
+/** The checkpoint of a turn of the open thread, from the list that the product keeps. */
 export function turnCheckpoint(turn: TurnSummary, { state, thread }: ShellContext): Checkpoint | null {
-  return thread ? checkpointOf(turn, state.checkpoints[thread.id] ?? []) : null;
+  return thread ? checkpointOf(turn, codingState(state).checkpoints[thread.id] ?? []) : null;
 }
 
 /** Asks for the checkpoints of the thread. */
 export function requestCheckpoints({ store, thread }: ShellContext): void {
-  if (thread) void store.requestCheckpoints(thread.id);
+  if (thread) void codingOf(store).requestCheckpoints(thread.id);
 }
 
 /** `Restore 4be01c2`: the menu that puts the files back to the end of the turn. */
@@ -53,7 +54,7 @@ export function restoreFact(turn: TurnSummary, ctx: ShellContext): TurnFact | nu
         {
           title: "Files",
           detail: "The work tree goes back to the end of this turn. The conversation stays.",
-          onPress: () => void store.restore(thread.id, checkpoint.turnId),
+          onPress: () => void codingOf(store).restore(thread.id, checkpoint.turnId),
         },
       ],
     },

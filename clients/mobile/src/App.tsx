@@ -49,7 +49,7 @@ export default function App() {
       .then((b) => {
         if (!live) return;
         setBoot(b);
-        if (!b.safeMode) bootCodingAgent();
+        if (!b.safeMode) bootCodingAgent(store);
         if (!b.safeMode) ota.startHeartbeat();
         void store.boot();
       });

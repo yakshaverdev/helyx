@@ -11,6 +11,7 @@ import { Icon } from "../../shell/Icon";
 import { Menu, T } from "../../shell/ui";
 import { useTheme } from "../../theme/ThemeProvider";
 import { TOUCH } from "../../theme/tokens";
+import { codingOf } from "./codingStore";
 import { projectOf, workspaceFacet } from "./grouping";
 import { MODES, modeLabel, modeOf, rememberMode, usePrefsVersion } from "./prefs";
 
@@ -47,7 +48,7 @@ export function ContextStrip({ ctx }: { ctx: ShellContext }) {
           detail: m.detail,
           onPress: () => {
             rememberMode(thread.id, m.id);
-            void store.setPermission(thread.id, m.id);
+            void codingOf(store).setPermission(thread.id, m.id);
           },
         }))}
       />

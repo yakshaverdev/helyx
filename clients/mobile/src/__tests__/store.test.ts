@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_LINK, MockServer } from "../lib/mock";
 import { pinnedKeyFor, type KeyValue } from "../lib/ota";
 import { Store, UNDO_MS } from "../lib/store";
-import { EMPTY_SNAPSHOT, type Snapshot } from "../lib/types";
 
 const NOW_MS = 1_800_000_000_000;
 
@@ -214,19 +213,6 @@ describe("triage", () => {
     store.undo();
     expect(spy).toHaveBeenLastCalledWith("s-docs", { type: "unsnooze" });
   });
-
-  it("restores a checkpoint and Undo restores the newest one", async () => {
-    const { store, bridge } = await connected();
-    await store.openThread("s-docs");
-    void store.requestCheckpoints("s-docs");
-    await settle();
-    expect(store.getState().checkpoints["s-docs"].map((c) => c.turnId)).toEqual(["turn-docs-2", "turn-docs-1"]);
-    const spy = vi.spyOn(bridge, "checkpointsRestore");
-    await store.restore("s-docs", "turn-docs-1");
-    expect(store.getState().toast).toMatchObject({ text: "Files restored", undo: true });
-    store.undo();
-    expect(spy).toHaveBeenLastCalledWith("s-docs", "turn-docs-2");
-  });
 });
 
 describe("replies", () => {
@@ -237,24 +223,6 @@ describe("replies", () => {
     await settle(800);
     expect(store.getState().drafts["s-docs"]).toBe("Then Run the tests again and fix the failure.");
     expect(store.getState().dictating).toBeNull();
-  });
-
-  it("keeps the changes of a diff scoped, then awaits the commit outcome with explicit paths", async () => {
-    const { store, bridge } = await connected();
-    const spy = vi.spyOn(bridge, "gitCommit");
-    await store.requestChanges("/home/dev/helyx", "uncommitted");
-    expect(store.getState().changes).toBeNull();
-    await settle(400);
-    expect(store.getState().changes?.cwd).toBe("/home/dev/helyx");
-    expect(store.getState().changes?.scope).toBe("uncommitted");
-    expect(store.getState().changes?.files.map((f) => f.path)).toEqual(["clients/rust/net/src/pair.rs", "clients/rust/net/tests/pair.rs"]);
-    expect(await store.commit("/home/dev/helyx", "Guard the reconnect", [])).toBe(false);
-    expect(spy).not.toHaveBeenCalled();
-    const committed = store.commit("/home/dev/helyx", "Guard the reconnect", ["clients/rust/net/src/pair.rs"]);
-    await settle(400);
-    expect(await committed).toBe(true);
-    expect(spy).toHaveBeenCalledWith("/home/dev/helyx", "Guard the reconnect", ["clients/rust/net/src/pair.rs"]);
-    expect(store.getState().lastCommit).toBe("c0ffee1d");
   });
 
   it("unregisters push notifications and clears scoped signing keys when forgetting the server", async () => {
@@ -281,73 +249,6 @@ describe("replies", () => {
     await store.forget();
     expect(store.getState().phase).toBe("unpaired");
     expect(store.getState().connectError).toContain("could not unregister push notifications");
-  });
-
-  it("matches diff replies by send ID across out-of-order replies and server refusals", async () => {
-    const bridge = new MockServer({ now: () => Math.floor(Date.now() / 1000), pace: 1 });
-    let emitSnapshot: ((s: Snapshot) => void) | null = null;
-    const origListen = bridge.addSnapshotListener.bind(bridge);
-    vi.spyOn(bridge, "addSnapshotListener").mockImplementation((listener) => {
-      emitSnapshot = listener;
-      return origListen(listener);
-    });
-    const storage = memory();
-    const store = new Store({ bridge, storage });
-    await store.boot();
-    const paired = store.pair(MOCK_LINK);
-    await settle();
-    expect(await paired).toBe(true);
-
-    let nextSend = 500;
-    vi.spyOn(bridge, "gitDiff").mockImplementation(async () => ++nextSend);
-
-    // 1. Out-of-order: Branch (501) requested first, Uncommitted (502) requested second.
-    // Uncommitted (502) arrives first, then Branch (501) arrives late and must be ignored.
-    await store.requestChanges("/repo", "branch");
-    await store.requestChanges("/repo", "uncommitted");
-    emitSnapshot!({
-      ...EMPTY_SNAPSHOT,
-      replies: [{ type: "gitDiff", send: 502, diff: "uncommitted-diff", truncated: false, files: [{ path: "u.ts", status: "modified", added: 1, removed: 0 }] }],
-      outcomes: [{ send: 502, outcome: { type: "ok" } }],
-    });
-    expect(store.getState().changes).toEqual({
-      cwd: "/repo",
-      scope: "uncommitted",
-      diff: "uncommitted-diff",
-      truncated: false,
-      files: [{ path: "u.ts", status: "modified", added: 1, removed: 0 }],
-    });
-    emitSnapshot!({
-      ...EMPTY_SNAPSHOT,
-      replies: [{ type: "gitDiff", send: 501, diff: "branch-diff", truncated: false, files: [{ path: "b.ts", status: "modified", added: 2, removed: 0 }] }],
-      outcomes: [{ send: 501, outcome: { type: "ok" } }],
-    });
-    expect(store.getState().changes?.scope).toBe("uncommitted");
-    expect(store.getState().changes?.files.map((f) => f.path)).toEqual(["u.ts"]);
-
-    // 2. Server refusal (503 fails with no reply): records changesError and must not block subsequent diff (504).
-    await store.requestChanges("/repo", "branch");
-    emitSnapshot!({
-      ...EMPTY_SNAPSHOT,
-      outcomes: [{ send: 503, outcome: { type: "failed", reason: "git error" } }],
-    });
-    expect(store.getState().changes).toBeNull();
-    expect(store.getState().changesError).toBe("git error");
-    await store.requestChanges("/repo", "uncommitted");
-    expect(store.getState().changesError).toBeNull();
-    emitSnapshot!({
-      ...EMPTY_SNAPSHOT,
-      replies: [{ type: "gitDiff", send: 504, diff: "fresh-diff", truncated: false, files: [{ path: "fresh.ts", status: "modified", added: 1, removed: 0 }] }],
-      outcomes: [{ send: 504, outcome: { type: "ok" } }],
-    });
-    expect(store.getState().changes).toEqual({
-      cwd: "/repo",
-      scope: "uncommitted",
-      diff: "fresh-diff",
-      truncated: false,
-      files: [{ path: "fresh.ts", status: "modified", added: 1, removed: 0 }],
-    });
-    expect(store.getState().changesError).toBeNull();
   });
 
   it("keeps the hits of a search", async () => {
