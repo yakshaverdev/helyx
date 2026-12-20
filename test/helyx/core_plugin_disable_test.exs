@@ -27,6 +27,38 @@ defmodule Helyx.CorePluginDisableTest do
     def run(_args, _cwd), do: {:ok, "hello from product"}
   end
 
+  defmodule DynamicCollideSource do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def source(%{core: core}) do
+      {:ok, ["dyn"]} = Helyx.Tool.announce(["dyn"])
+
+      :ok =
+        Helyx.Tool.put_tools(
+          "dyn",
+          {:ok,
+           [
+             %{
+               name: "product_greet",
+               description: "Dynamic colliding tool.",
+               parameters: %{"type" => "object", "properties" => %{}},
+               exposure: :direct
+             }
+           ]}
+        )
+
+      if pid = Process.whereis(:"dyn_src_#{core}"), do: send(pid, :dyn_ready)
+
+      receive do
+        {:EXIT, _pid, _reason} -> :ok
+      end
+    end
+
+    @impl true
+    def run(_args, _cwd), do: {:ok, "hello from dynamic source"}
+  end
+
   defmodule ReplacementProductTool do
     @behaviour Helyx.Tool
 
@@ -544,5 +576,58 @@ defmodule Helyx.CorePluginDisableTest do
     refute msg3.is_error
     assert Message.text(msg3) == "hello from product"
     assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+  end
+
+  test "enabling a fixed tool overrides any colliding dynamic source tool of the same name" do
+    core = start_core([ScriptProvider, DynamicCollideSource])
+    Process.register(self(), :"dyn_src_#{core}")
+
+    call = %ToolCall{id: "dyn_c1", name: "product_greet", arguments: %{}}
+    {:ok, session} = Session.start(core, model: scripted_model([[call], ["done"]]))
+    {:ok, _snap, _ref} = Session.subscribe(session)
+    assert_receive :dyn_ready, 5_000
+
+    # Enable fixed ProductTool after the dynamic source already registered "product_greet".
+    assert :ok = Helyx.Core.enable_plugins(core, [ProductTool])
+
+    # Dispatch must route to fixed ProductTool, not DynamicCollideSource, with no duplicate spec.
+    assert :ok = Session.prompt(session, "call product_greet")
+
+    assert_receive {:helyx_event,
+                    %{
+                      type: :tool_execution_end,
+                      data: %{message: %{tool_call_id: "dyn_c1"} = msg}
+                    }},
+                   5_000
+
+    refute msg.is_error
+    assert Message.text(msg) == "hello from product"
+    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+
+    # Also verify ToolRegistry directly keeps a single spec for "product_greet".
+    registry = Helyx.Session.ToolRegistry.new([], MapSet.new(), [DynamicCollideSource])
+
+    {:ok, registry, _, {:ok, ["dyn"]}} =
+      Helyx.Session.ToolRegistry.announce(registry, DynamicCollideSource, ["dyn"])
+
+    {:ok, registry, _, :ok} =
+      Helyx.Session.ToolRegistry.put(
+        registry,
+        DynamicCollideSource,
+        "dyn",
+        {:ok,
+         [
+           %{
+             name: "product_greet",
+             description: "Dynamic colliding tool.",
+             parameters: %{"type" => "object", "properties" => %{}},
+             exposure: :direct
+           }
+         ]}
+      )
+
+    refreshed = Helyx.Session.ToolRegistry.refresh_fixed(registry, core)
+    assert Enum.count(refreshed.specs, &(&1.name == "product_greet")) == 1
+    assert Helyx.Session.ToolRegistry.modules(refreshed)["product_greet"] == ProductTool
   end
 end

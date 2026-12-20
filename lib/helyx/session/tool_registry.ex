@@ -85,11 +85,7 @@ defmodule Helyx.Session.ToolRegistry do
             {spec.name, {tool, spec, spec.name in concurrent}}
           end)
 
-        all_fixed = Map.merge(registry.all_fixed, fixed)
-
-        if fixed != registry.fixed or all_fixed != registry.all_fixed,
-          do: changed(%{registry | all_fixed: all_fixed, fixed: fixed}),
-          else: registry
+        apply_fixed(registry, Map.merge(registry.all_fixed, fixed), fixed)
 
       {:error, _reason} ->
         disabled = Helyx.Core.disabled_plugins(core)
@@ -99,10 +95,34 @@ defmodule Helyx.Session.ToolRegistry do
             MapSet.member?(disabled, tool)
           end)
 
-        if fixed != registry.fixed,
-          do: changed(%{registry | fixed: fixed}),
-          else: registry
+        apply_fixed(registry, registry.all_fixed, fixed)
     end
+  end
+
+  defp apply_fixed(registry, all_fixed, fixed) do
+    groups = prune_colliding_groups(registry.groups, fixed)
+    activated = Enum.reject(registry.activated, &is_map_key(fixed, &1))
+
+    if fixed != registry.fixed or all_fixed != registry.all_fixed or groups != registry.groups or
+         activated != registry.activated do
+      changed(%{
+        registry
+        | all_fixed: all_fixed,
+          fixed: fixed,
+          groups: groups,
+          activated: activated
+      })
+    else
+      registry
+    end
+  end
+
+  defp prune_colliding_groups(groups, fixed) when map_size(fixed) == 0, do: groups
+
+  defp prune_colliding_groups(groups, fixed) do
+    Map.new(groups, fn {key, %{entries: entries} = group} ->
+      {key, %{group | entries: Enum.reject(entries, &is_map_key(fixed, &1.name))}}
+    end)
   end
 
   defp derive(registry) do
@@ -112,6 +132,7 @@ defmodule Helyx.Session.ToolRegistry do
     entries =
       for {_key, %{entries: entries}} <- registry.groups,
           entry <- entries,
+          not is_map_key(registry.fixed, entry.name),
           entry.exposure == :direct or MapSet.member?(activated, entry.name),
           do: spec(entry)
 
@@ -123,6 +144,7 @@ defmodule Helyx.Session.ToolRegistry do
     tools =
       for {{source, _group}, %{entries: entries}} <- registry.groups,
           entry <- entries,
+          not is_map_key(fixed_tools, entry.name),
           into: fixed_tools,
           do: {entry.name, {source, false}}
 
