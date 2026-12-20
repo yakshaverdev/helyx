@@ -358,3 +358,92 @@ fn a_snapshot_with_more_than_max_messages_is_trimmed_and_marks_more() {
         format!("s{}", MAX_MESSAGES + 4)
     );
 }
+
+#[test]
+fn trimming_drops_complete_leading_turn_and_never_orphans_tool_results() {
+    // Build 101 4-message turns (404 messages total): each turn has
+    // User -> Assistant(tool_call) -> ToolResult -> Assistant(reply).
+    let mut messages = Vec::new();
+    for turn in 0..101usize {
+        let call_id = format!("c{turn}");
+        messages.push(json!({"id": format!("u{turn}"), "role": "user", "content": []}));
+        messages.push(json!({
+            "id": format!("a{turn}_call"),
+            "role": "assistant",
+            "content": [{"type": "tool_call", "id": call_id, "name": "bash", "arguments": {}}]
+        }));
+        messages.push(json!({
+            "id": format!("r{turn}"),
+            "role": "tool_result",
+            "content": [],
+            "tool_call_id": call_id,
+            "is_error": false
+        }));
+        messages.push(json!({"id": format!("a{turn}_end"), "role": "assistant", "content": []}));
+    }
+    assert_eq!(messages.len(), 404);
+
+    // Trimming 404 -> over = 4, which lands directly on u1 (turn 1).
+    let mut value = snapshot_json("i1", Value::Null);
+    value["older"] = json!(0);
+    value["messages"] = json!(messages);
+    let mut state = State::default();
+    state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&value)).unwrap(),
+        )))
+        .unwrap();
+    assert!(state.more);
+    assert_eq!(state.messages.len(), 400);
+    assert_eq!(state.messages.first().unwrap().id, "u1");
+
+    // Append one more user message (401 messages -> over = 1, which lands inside turn 1
+    // at a1_call). Trimming must drop all of turn 1 and start cleanly at u2!
+    state
+        .apply(event(
+            "i1",
+            5,
+            "message_end",
+            json!({"message": {"id": "u_extra", "role": "user", "content": []}}),
+        ))
+        .unwrap();
+    assert_eq!(state.messages.len(), 397);
+    assert_eq!(state.messages.first().unwrap().id, "u2");
+
+    // Single giant turn with 1 user message + 205 (assistant tool_call, tool_result) pairs
+    // (411 messages total): over = 11 lands on a5_call, and with one more message over = 12
+    // lands on a ToolResult. Must never start on a ToolResult!
+    let mut giant = vec![json!({"id": "u0", "role": "user", "content": []})];
+    for step in 0..206usize {
+        let call_id = format!("gc{step}");
+        giant.push(json!({
+            "id": format!("ga{step}"),
+            "role": "assistant",
+            "content": [{"type": "tool_call", "id": call_id, "name": "bash", "arguments": {}}]
+        }));
+        giant.push(json!({
+            "id": format!("gr{step}"),
+            "role": "tool_result",
+            "content": [],
+            "tool_call_id": call_id,
+            "is_error": false
+        }));
+    }
+    // 1 + 412 = 413 messages; over = 13 -> index 13 is ga6? Let's check:
+    // idx 0 = u0, idx 1 = ga0, idx 2 = gr0, ..., idx 2*k+1 = ga_k, idx 2*k+2 = gr_k.
+    // Remove last message so len = 412 -> over = 12 -> idx 12 = gr5 (a ToolResult!).
+    giant.pop();
+    assert_eq!(giant.len(), 412);
+    let mut giant_value = snapshot_json("i1", Value::Null);
+    giant_value["older"] = json!(0);
+    giant_value["messages"] = json!(giant);
+    let mut giant_state = State::default();
+    giant_state
+        .subscribed(Subscribed::Snapshot(Box::new(
+            Snapshot::parse(&j(&giant_value)).unwrap(),
+        )))
+        .unwrap();
+    assert!(giant_state.more);
+    assert_eq!(giant_state.messages.first().unwrap().id, "ga6");
+    assert_eq!(giant_state.messages.len(), 399);
+}

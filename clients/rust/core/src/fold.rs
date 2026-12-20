@@ -220,10 +220,19 @@ impl State {
 
     fn trim_messages(&mut self) {
         let over = self.messages.len().saturating_sub(MAX_MESSAGES);
-        if over > 0 {
-            self.messages.drain(..over);
-            self.more = true;
+        if over == 0 {
+            return;
         }
+        let tail = &self.messages[over..];
+        // Drop complete leading turns when a user boundary exists in the tail;
+        // otherwise avoid starting on an orphan tool result without its call.
+        let cut = tail
+            .iter()
+            .position(|m| m.role == Role::User)
+            .or_else(|| tail.iter().position(|m| m.role != Role::ToolResult))
+            .map_or(over, |offset| over + offset);
+        self.messages.drain(..cut);
+        self.more = true;
     }
 
     fn push_notice(&mut self, text: String) {

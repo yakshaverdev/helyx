@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Minimum interval between consecutive streaming snapshot callbacks (~30 Hz).
 const SNAPSHOT_COALESCE: Duration = Duration::from_millis(32);
@@ -54,6 +54,8 @@ pub trait PairingStorage: Send + Sync {
 pub struct Connection {
     /// The channel of the network thread; none after the drop takes it.
     commands: Mutex<Option<Sender<Command>>>,
+    /// Dropped at teardown to wake `emit_snapshots` out of its coalesce pause immediately.
+    shutdown: Mutex<Option<Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     emitter: Mutex<Option<JoinHandle<()>>>,
     /// The number of the next send: 1 at the start of the connection, and one
@@ -547,25 +549,41 @@ impl Drop for Connection {
         if let Some(sender) = sender {
             helyx_client_net::stop(&sender);
         }
+        // Wake the emitter out of any coalesce pause immediately.
+        let _ = self
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let current = std::thread::current().id();
         let thread = self
             .thread
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(thread) = thread {
-            // A host that releases the last handle of the connection in
-            // `on_snapshot` drops it on the emitter thread; never join self.
-            if thread.thread().id() != std::thread::current().id() {
-                let _ = thread.join();
-            }
-        }
         let emitter = self
             .emitter
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        // A host that releases the last handle of the connection in
+        // `PairingStorage::save` drops it on the network thread: skip joining
+        // both threads, since the emitter waits on `changes` owned by the
+        // network thread.
+        if thread
+            .as_ref()
+            .is_some_and(|handle| handle.thread().id() == current)
+        {
+            return;
+        }
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        // A host that releases the last handle of the connection in
+        // `NetListener::on_snapshot` drops it on the emitter thread; never
+        // join self.
         if let Some(emitter) = emitter
-            && emitter.thread().id() != std::thread::current().id()
+            && emitter.thread().id() != current
         {
             let _ = emitter.join();
         }
@@ -691,86 +709,24 @@ fn parse_state(bytes: Vec<u8>) -> Result<State, String> {
 }
 
 /// Coalesces rapid streaming updates from the network thread to ~30 Hz before
-/// cloning the snapshot across UniFFI, while flushing immediately when idle,
-/// on turn end, on connection/ask changes, or when outcomes/replies are pending.
+/// cloning the snapshot across UniFFI: the first change after idle emits
+/// immediately, and any burst within `SNAPSHOT_COALESCE` collapses into one
+/// trailing emit once the window ends. Dropping `shutdown` wakes the pause
+/// immediately so teardown does not stall.
 fn emit_snapshots(
     shared: Arc<Mutex<Shared>>,
     changes: Receiver<()>,
+    shutdown: Receiver<()>,
     listener: Arc<dyn NetListener>,
 ) {
-    let mut last_emit: Option<Instant> = None;
-    let mut last_line = String::new();
-    let mut last_asks: usize = 0;
-    let mut pending = false;
-
-    loop {
-        let signal = match (pending, last_emit) {
-            (true, Some(at)) => {
-                let wait = SNAPSHOT_COALESCE.saturating_sub(at.elapsed());
-                match changes.recv_timeout(wait) {
-                    Ok(()) => Some(()),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        let snapshot = {
-                            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            convert::snapshot(&mut guard)
-                        };
-                        let _ = listener.on_snapshot(snapshot);
-                        break;
-                    }
-                }
-            }
-            _ => match changes.recv() {
-                Ok(()) => Some(()),
-                Err(_) => break,
-            },
-        };
-
-        if signal.is_none() {
-            pending = false;
-            let snapshot = {
-                let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                last_line.clone_from(&guard.line);
-                last_asks = guard
-                    .followed
-                    .as_deref()
-                    .and_then(|id| guard.client.state(id))
-                    .map_or(0, |state| state.asks.len());
-                convert::snapshot(&mut guard)
-            };
-            last_emit = Some(Instant::now());
-            let _ = listener.on_snapshot(snapshot);
-            continue;
-        }
-
-        let due = last_emit.is_none_or(|at| at.elapsed() >= SNAPSHOT_COALESCE);
+    while changes.recv().is_ok() {
         let snapshot = {
             let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            let (running, asks_len) = guard
-                .followed
-                .as_deref()
-                .and_then(|id| guard.client.state(id))
-                .map_or((false, 0), |state| (state.running, state.asks.len()));
-            let line_changed = guard.line != last_line;
-            let asks_changed = asks_len != last_asks;
-            let has_events =
-                !guard.outcomes.is_empty() || !guard.git.is_empty() || !guard.replies.is_empty();
-            let immediate = !running || line_changed || asks_changed || has_events;
-            if due || immediate {
-                last_line.clone_from(&guard.line);
-                last_asks = asks_len;
-                Some(convert::snapshot(&mut guard))
-            } else {
-                None
-            }
+            convert::snapshot(&mut guard)
         };
-
-        if let Some(snapshot) = snapshot {
-            pending = false;
-            last_emit = Some(Instant::now());
-            let _ = listener.on_snapshot(snapshot);
-        } else {
-            pending = true;
+        let _ = listener.on_snapshot(snapshot);
+        if shutdown.recv_timeout(SNAPSHOT_COALESCE) != Err(RecvTimeoutError::Timeout) {
+            break;
         }
     }
 }
@@ -784,10 +740,11 @@ fn start(
 ) -> Arc<Connection> {
     let shared = Arc::new(Mutex::new(Shared::new()));
     let (commands, receive) = channel();
+    let (shutdown_tx, shutdown_rx) = channel();
     let (changed, changes) = sync_channel::<()>(1);
     let emitter_shared = shared.clone();
     let emitter = std::thread::spawn(move || {
-        emit_snapshots(emitter_shared, changes, listener);
+        emit_snapshots(emitter_shared, changes, shutdown_rx, listener);
     });
     // One slot: a change that finds it full is already covered by the next read.
     let notify = move || {
@@ -801,6 +758,7 @@ fn start(
     });
     Arc::new(Connection {
         commands: Mutex::new(Some(commands)),
+        shutdown: Mutex::new(Some(shutdown_tx)),
         thread: Mutex::new(Some(thread)),
         emitter: Mutex::new(Some(emitter)),
         next_send: AtomicU64::new(1),

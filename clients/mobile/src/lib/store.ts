@@ -346,7 +346,7 @@ export class Store {
           if (early.length > 16) early.shift();
           return;
         }
-        const outcome = snapshot.outcomes.find((o) => o.send === send)?.outcome;
+        const outcome = snapshot.outcomes.find((o) => o.send === send && o.outcome.type !== "pending")?.outcome;
         if (outcome?.type === "ok") finish({ ok: true });
         else if (outcome?.type === "failed") finish({ ok: false, reason: outcome.reason });
       };
@@ -394,7 +394,7 @@ export class Store {
           if (early.length > 16) early.shift();
           return;
         }
-        const outcome = snapshot.outcomes.find((o) => o.send === send)?.outcome;
+        const outcome = snapshot.outcomes.find((o) => o.send === send && o.outcome.type !== "pending")?.outcome;
         if (outcome?.type === "failed") return finish(outcome.reason);
         if (health && outcome?.type === "ok") return finish();
         for (const reply of snapshot.replies) {

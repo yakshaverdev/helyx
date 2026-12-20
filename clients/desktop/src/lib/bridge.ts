@@ -321,6 +321,23 @@ function mapProvider(p: RawProvider): Provider {
   };
 }
 
+function sameJson(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
+  }
+  const ak = Object.keys(a as Record<string, unknown>);
+  const bk = Object.keys(b as Record<string, unknown>);
+  if (ak.length !== bk.length) return false;
+  return ak.every(
+    (k) =>
+      Object.prototype.hasOwnProperty.call(b, k) &&
+      sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  );
+}
+
 function sameRawMessage(a: RawMessage, b: RawMessage): boolean {
   if (
     a.id !== b.id ||
@@ -338,12 +355,12 @@ function sameRawMessage(a: RawMessage, b: RawMessage): boolean {
     const y = b.content[i];
     if (x.type !== y.type) return false;
     if (x.type === "tool_call" && y.type === "tool_call") {
-      if (x.id !== y.id || x.name !== y.name) return false;
+      if (x.id !== y.id || x.name !== y.name || !sameJson(x.arguments, y.arguments)) return false;
     } else if (x.type !== "tool_call" && y.type !== "tool_call") {
       if (x.text !== y.text) return false;
     }
   }
-  return true;
+  return !a.uiBlocks?.length || sameJson(a.uiBlocks, b.uiBlocks);
 }
 
 /** What the client keeps of its own, because the snapshot does not hold it. */
@@ -356,7 +373,12 @@ export interface ClientMemory {
   turns: Map<string, { key: string; started: number }>;
   durations: Map<string, Record<string, number>>;
   /** Cached mapped completed messages for the followed session to preserve object identity. */
-  messages?: { session: string; instance: string | null; raw: RawMessage[]; mapped: Message[] };
+  messages?: {
+    session: string;
+    instance: string | null;
+    byId: Map<string, { raw: RawMessage; mapped: Message }>;
+    list: Message[];
+  };
 }
 
 export function createClientMemory(folders: string[] = []): ClientMemory {
@@ -496,24 +518,21 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
         : null;
     const open = memory.turns.get(id);
     const instance = raw.session.instanceId ?? null;
-    const prevCache =
+    const prev =
       memory.messages && memory.messages.session === id && memory.messages.instance === instance
         ? memory.messages
         : null;
-    const prevById = prevCache ? new Map(prevCache.raw.map((m, i) => [m.id, i])) : null;
-    let reusedAll = prevCache !== null && prevCache.raw.length === raw.session.messages.length;
+    const byId = new Map<string, { raw: RawMessage; mapped: Message }>();
+    let sameList = prev !== null && prev.list.length === raw.session.messages.length;
     const mappedMessages = raw.session.messages.map((m, i) => {
-      const prevIdx =
-        prevCache && prevCache.raw[i]?.id === m.id ? i : (prevById?.get(m.id) ?? -1);
-      if (prevIdx !== -1 && prevCache && sameRawMessage(prevCache.raw[prevIdx], m)) {
-        if (prevIdx !== i) reusedAll = false;
-        return prevCache.mapped[prevIdx];
-      }
-      reusedAll = false;
-      return mapMessage(m);
+      const hit = prev?.byId.get(m.id);
+      const mapped = hit && sameRawMessage(hit.raw, m) ? hit.mapped : mapMessage(m);
+      if (sameList && prev!.list[i] !== mapped) sameList = false;
+      byId.set(m.id, { raw: m, mapped });
+      return mapped;
     });
-    const messages = reusedAll && prevCache ? prevCache.mapped : mappedMessages;
-    memory.messages = { session: id, instance, raw: raw.session.messages, mapped: messages };
+    const messages = sameList && prev ? prev.list : mappedMessages;
+    memory.messages = { session: id, instance, byId, list: messages };
     followed = {
       session: id,
       messages,
@@ -539,6 +558,8 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
       usage,
       durations: memory.durations.get(id) ?? {},
     };
+  } else {
+    memory.messages = undefined;
   }
 
   return {
@@ -572,7 +593,6 @@ export function isTauri(): boolean {
 export function createTauriBridge(): Bridge {
   const memory = createClientMemory(loadFolders());
   let latestRaw: RawAppSnapshot | null = null;
-  let lastEmittedRaw: RawAppSnapshot | null = null;
   const replies = new Map<number, RawReplyEntry>();
   const waiters: Array<(raw: RawAppSnapshot) => void> = [];
   const handlers = new Set<(state: DesktopState) => void>();
@@ -583,14 +603,10 @@ export function createTauriBridge(): Bridge {
   let stateUnlisten: (() => void) | null = null;
   let stateListenPromise: Promise<void> | null = null;
 
-  // Coalesce in-flight `get_snapshot` IPC calls: at most one in flight, and at
-  // most one follow-up fetch if a newer revision arrives while in flight.
+  // Coalesce concurrent `get_snapshot` IPC calls: at most one in flight, and
+  // re-fetch once if another refresh is requested while in flight.
   let inFlight: Promise<RawAppSnapshot> | null = null;
-  let notifyHandlers = false;
-  let followUp = false;
-  let followUpForced = false;
-  let followUpRevision = -1;
-  let followUpNotify = false;
+  let again = false;
 
   function acquireStateListener(): { release: () => void; ready: Promise<void> } {
     listenerUsers++;
@@ -604,21 +620,23 @@ export function createTauriBridge(): Bridge {
         if (handlers.size === 0 && waiters.length === 0) return;
         const rev = typeof event.payload === "number" ? event.payload : null;
         if (rev !== null && latestRaw !== null && rev <= latestRaw.revision) return;
-        void refresh({ revision: rev, notify: handlers.size > 0 }).catch(() => {
+        void refresh().catch(() => {
           // ignore transient snapshot read errors
         });
-      })
-        .then((off) => {
+      }).then(
+        (off) => {
           stateListenPromise = null;
           if (listenerUsers === 0) {
             off();
           } else {
             stateUnlisten = off;
           }
-        })
-        .catch(() => {
+        },
+        (err) => {
           stateListenPromise = null;
-        });
+          throw err;
+        },
+      );
       ready = stateListenPromise;
     }
     let released = false;
@@ -636,7 +654,6 @@ export function createTauriBridge(): Bridge {
   }
 
   function emitHandlers(raw: RawAppSnapshot): void {
-    lastEmittedRaw = raw;
     if (handlers.size === 0) return;
     const state = mapSnapshot(raw, memory);
     handlers.forEach((h) => h(state));
@@ -652,6 +669,7 @@ export function createTauriBridge(): Bridge {
     if (latestRaw !== null && raw.revision < latestRaw.revision) {
       return latestRaw;
     }
+    const newer = latestRaw === null || raw.revision > latestRaw.revision;
     const switched = latestRaw && JSON.stringify(latestRaw.activeServer) !== JSON.stringify(raw.activeServer);
     if (switched) replies.clear();
     // A confirmed set_mode is local to the current subscription. Never
@@ -672,74 +690,30 @@ export function createTauriBridge(): Bridge {
     observeTurn(raw, memory, Date.now());
 
     for (const fn of waiters.splice(0)) fn(raw);
+    if (newer) emitHandlers(raw);
     return raw;
   }
 
-  function runRefresh(): Promise<RawAppSnapshot> {
-    let settled = false;
-    let p: Promise<RawAppSnapshot> | null = null;
-    p = (async () => {
-      try {
-        let raw = applyRaw(await invoke<RawAppSnapshot>("get_snapshot"));
-        if (notifyHandlers) {
-          notifyHandlers = false;
-          emitHandlers(raw);
-        }
-        while (followUp) {
-          const forced = followUpForced;
-          const targetRev = followUpRevision;
-          const shouldNotify = followUpNotify;
-          followUp = false;
-          followUpForced = false;
-          followUpRevision = -1;
-          followUpNotify = false;
-          if (!forced && targetRev <= raw.revision) {
-            if (shouldNotify && lastEmittedRaw !== raw) {
-              emitHandlers(raw);
-            }
-            continue;
-          }
-          raw = applyRaw(await invoke<RawAppSnapshot>("get_snapshot"));
-          if (shouldNotify || notifyHandlers) {
-            notifyHandlers = false;
-            emitHandlers(raw);
-          }
-        }
-        return raw;
-      } catch (err) {
-        followUp = false;
-        followUpForced = false;
-        followUpRevision = -1;
-        followUpNotify = false;
-        notifyHandlers = false;
-        throw err;
-      } finally {
-        settled = true;
-        if (inFlight === p) inFlight = null;
-      }
-    })();
-    if (!settled) inFlight = p;
-    return p;
-  }
-
-  function refresh(opts?: { revision?: number | null; notify?: boolean }): Promise<RawAppSnapshot> {
-    const rev = opts?.revision ?? null;
-    const notify = opts?.notify ?? false;
-    if (rev !== null && latestRaw !== null && rev <= latestRaw.revision) {
-      return Promise.resolve(latestRaw);
-    }
+  function refresh(): Promise<RawAppSnapshot> {
     if (inFlight) {
-      followUp = true;
-      if (notify) followUpNotify = true;
-      if (rev === null) {
-        followUpForced = true;
-      } else if (rev > followUpRevision) {
-        followUpRevision = rev;
-      }
+      again = true;
       return inFlight;
     }
-    if (notify) notifyHandlers = true;
-    return runRefresh();
+    const p = (async () => {
+      try {
+        let latest: RawAppSnapshot;
+        do {
+          again = false;
+          latest = applyRaw(await invoke<RawAppSnapshot>("get_snapshot"));
+        } while (again);
+        return latest;
+      } finally {
+        again = false;
+        inFlight = null;
+      }
+    })();
+    inFlight = p;
+    return p;
   }
 
   function waitFor<T>(
@@ -751,7 +725,8 @@ export function createTauriBridge(): Bridge {
       if (immediate !== undefined) return Promise.resolve(immediate);
     }
     return new Promise<T>((resolve, reject) => {
-      const { release } = acquireStateListener();
+      const { release, ready } = acquireStateListener();
+      ready.catch(() => {});
       const timer = setTimeout(() => {
         const index = waiters.indexOf(onSnap);
         if (index !== -1) waiters.splice(index, 1);
@@ -809,7 +784,13 @@ export function createTauriBridge(): Bridge {
     onState: async (handler) => {
       handlers.add(handler);
       const { release, ready } = acquireStateListener();
-      await ready;
+      try {
+        await ready;
+      } catch (err) {
+        handlers.delete(handler);
+        release();
+        throw err;
+      }
       return () => {
         handlers.delete(handler);
         release();

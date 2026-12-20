@@ -25,9 +25,9 @@ use state::{
     StartFollowUp,
 };
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// The event of a change of the network state, with the revision as payload.
@@ -407,70 +407,17 @@ fn unix_millis() -> u64 {
 }
 
 /// Drains each change of the network state into the bridge and tells the
-/// webview, coalescing rapid streaming updates to at most ~30 Hz while
-/// always flushing the latest revision promptly when idle, on turn end,
-/// on ask changes, or on connection changes.
+/// webview, coalescing rapid bursts to at most ~30 Hz: the first change after
+/// idle emits immediately, and any burst within `STATE_COALESCE` collapses into
+/// one trailing emit once the window ends.
 fn run_pump(app: AppHandle, changes: Receiver<()>) {
     std::thread::spawn(move || {
-        let mut last_emit: Option<Instant> = None;
-        let mut last_line = String::new();
-        let mut last_asks: usize = 0;
-        let mut pending: Option<u64> = None;
-
-        loop {
-            let signal = match (pending, last_emit) {
-                (Some(rev), Some(at)) => {
-                    let wait = STATE_COALESCE.saturating_sub(at.elapsed());
-                    match changes.recv_timeout(wait) {
-                        Ok(()) => Some(()),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, rev);
-                            break;
-                        }
-                    }
-                }
-                _ => match changes.recv() {
-                    Ok(()) => Some(()),
-                    Err(_) => break,
-                },
-            };
-
-            if signal.is_none() {
-                if let Some(revision) = pending.take() {
-                    last_emit = Some(Instant::now());
-                    // The webview may not be loaded yet; it reads the snapshot first.
-                    let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, revision);
-                }
-                continue;
-            }
-
+        while changes.recv().is_ok() {
             let desktop = app.state::<Desktop>();
-            let (revision, immediate) = desktop.read(|bridge, shared| {
-                let revision = bridge.changed();
-                let (running, asks_len) = shared
-                    .followed
-                    .as_deref()
-                    .and_then(|id| shared.client.state(id))
-                    .map_or((false, 0), |state| (state.running, state.asks.len()));
-                let line_changed = shared.line != last_line;
-                let asks_changed = asks_len != last_asks;
-                if line_changed {
-                    last_line.clone_from(&shared.line);
-                }
-                last_asks = asks_len;
-                (revision, !running || line_changed || asks_changed)
-            });
-
-            let due = last_emit.is_none_or(|at| at.elapsed() >= STATE_COALESCE);
-            if immediate || due {
-                pending = None;
-                last_emit = Some(Instant::now());
-                // The webview may not be loaded yet; it reads the snapshot first.
-                let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, revision);
-            } else {
-                pending = Some(revision);
-            }
+            let revision = desktop.read(|bridge, _| bridge.changed());
+            // The webview may not be loaded yet; it reads the snapshot first.
+            let _ = app.emit_to(menu::MAIN_WINDOW, STATE_EVENT, revision);
+            std::thread::sleep(STATE_COALESCE);
         }
     });
 }
