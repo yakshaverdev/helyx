@@ -322,4 +322,108 @@ defmodule Helyx.Hub.FeedTest do
     Events.wait_until(fn -> Live.running?(:sys.get_state(hub), session.id) end)
     wait_listed(owner, session.id)
   end
+
+  @feed_keys [:live, :ask, :ask_end, :turn_end]
+
+  defp watching_all?(feed_name, pid) do
+    keys = Registry.keys(feed_name, pid)
+    Enum.all?(@feed_keys, &(&1 in keys))
+  rescue
+    ArgumentError -> false
+  end
+
+  defp recv_frame(socket) do
+    case Client.recv(socket) do
+      {:ping, _payload} -> recv_frame(socket)
+      {:frame, frame} -> frame
+    end
+  end
+
+  test "re-watches and syncs live sessions after feed_registry restarts", context do
+    context = serve(context)
+    owner = open(context.port)
+    sub = open(context.port)
+    assert %{"ok" => true} = req(sub, "records.subscribe", %{})
+
+    feed_name = Helyx.Core.feed_registry(context.core)
+    old_pid = Process.whereis(feed_name)
+    assert is_pid(old_pid)
+
+    # Terminate feed_registry and confirm Hub stays up after handling :DOWN.
+    assert :ok = Supervisor.terminate_child(context.core, feed_name)
+    assert {:ok, _} = Hub.users(context.hub)
+
+    # Hold Hub while restarting feed_registry and starting a session so its
+    # initial :live notice is missed and recovery must synchronize it via Sync.
+    :ok = :sys.suspend(context.hub)
+
+    during =
+      try do
+        assert {:ok, new_pid} = Supervisor.restart_child(context.core, feed_name)
+        assert new_pid != old_pid
+        refute watching_all?(feed_name, context.hub)
+
+        {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+        session
+      after
+        :ok = :sys.resume(context.hub)
+      end
+
+    Events.wait_until(fn -> watching_all?(feed_name, context.hub) end)
+    assert %{"type" => "records"} = recv_frame(sub)
+    wait_listed(owner, during.id)
+
+    assert %{
+             "result" => %{
+               "record" => %{"owner" => %{"name" => "owner"}, "status" => "idle"}
+             }
+           } = req(owner, "hub.records.get", %{"session" => during.id})
+
+    # New sessions started after recovery also deliver :live and :turn_end to the Hub.
+    {:ok, after_session} =
+      Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+
+    wait_listed(owner, after_session.id)
+
+    :ok = Helyx.Session.prompt(after_session, "after restart")
+
+    Events.wait_until(fn ->
+      match?(
+        %{"result" => %{"record" => %{"unread" => true, "status" => "idle"}}},
+        req(owner, "hub.records.get", %{"session" => after_session.id})
+      )
+    end)
+  end
+
+  test "re-watches after a feed_registry partition worker crashes", context do
+    context = serve(context)
+    owner = open(context.port)
+    feed_name = Helyx.Core.feed_registry(context.core)
+    [{_, old_part_pid, :worker, _}] = Supervisor.which_children(Process.whereis(feed_name))
+
+    Process.exit(old_part_pid, :kill)
+
+    Events.wait_until(fn ->
+      case Supervisor.which_children(Process.whereis(feed_name)) do
+        [{_, new_part_pid, :worker, _}]
+        when is_pid(new_part_pid) and new_part_pid != old_part_pid ->
+          watching_all?(feed_name, context.hub)
+
+        _ ->
+          false
+      end
+    end)
+
+    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+    wait_listed(owner, session.id)
+
+    :ok = Helyx.Session.prompt(session, "after partition crash")
+
+    Events.wait_until(fn ->
+      match?(
+        %{"result" => %{"record" => %{"unread" => true, "status" => "idle"}}},
+        req(owner, "hub.records.get", %{"session" => session.id})
+      )
+    end)
+  end
 end

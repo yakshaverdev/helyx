@@ -49,8 +49,16 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
     "weekdays TEXT CHECK (weekdays GLOB '[1-7]*')"
   ]
 
+  @records_owner_active_all """
+  CREATE INDEX IF NOT EXISTS records_owner_active_all ON records (owner, active_at DESC, session_id ASC);
+  """
+
   @doc false
-  def version, do: 7
+  def version, do: 8
+
+  @doc "The SQL that adds the owner active-time index to the records of an older file."
+  @spec records_owner_active_all_sql() :: String.t()
+  def records_owner_active_all_sql, do: @records_owner_active_all
 
   @doc "The SQL that adds the local wall-clock rule columns to the schedules of an older file."
   @spec schedule_rule_sql() :: String.t()
@@ -122,6 +130,7 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
     CREATE INDEX records_visibility ON records (visibility, updated_at);
     CREATE INDEX records_owner_active ON records (owner, cwd, active_at);
     CREATE INDEX records_visibility_active ON records (visibility, cwd, active_at);
+    #{@records_owner_active_all}
 
     CREATE TABLE labels (
       session_id TEXT NOT NULL REFERENCES records(session_id) ON DELETE CASCADE,

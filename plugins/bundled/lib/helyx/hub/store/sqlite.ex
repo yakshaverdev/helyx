@@ -127,7 +127,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defp version(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [0]} -> empty(db)
-      {:ok, [n]} when n in [2, 3, 4, 5, 6, @version] -> :ok
+      {:ok, [n]} when n in 2..@version -> :ok
       {:ok, [n]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
@@ -159,7 +159,11 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   defp upgrade_6(db) do
-    with :ok <- exec(db, Schema.schedule_rule_sql()), do: set_version(db)
+    with :ok <- exec(db, Schema.schedule_rule_sql()), do: upgrade_7(db)
+  end
+
+  defp upgrade_7(db) do
+    with :ok <- exec(db, Schema.records_owner_active_all_sql()), do: set_version(db)
   end
 
   # Refuse version-0 databases that already contain another application's schema.
@@ -198,6 +202,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defp upgrade(db, 4), do: upgrade_4(db)
   defp upgrade(db, 5), do: upgrade_5(db)
   defp upgrade(db, 6), do: upgrade_6(db)
+  defp upgrade(db, 7), do: upgrade_7(db)
   defp upgrade(_db, n), do: {:error, {:store_version, n}}
 
   defp create_schema(db) do
