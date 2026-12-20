@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A new push to a pull request cancels the run of the push before it. Runs
+# on master are never cancelled, so each commit there has a result.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  # The steps of `mix precommit`, one Mix project per matrix entry. The
+  # alias itself formats in place; here the format step only checks.
+  elixir:
+    name: elixir (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # .credo.exs covers plugins/ and apps/ from the root, so only
+          # the root runs Credo.
+          - { name: helyx, project: ., credo: true, hex: true, rust: false }
+          - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true, rust: true }
+          - { name: helyx_tui, project: plugins/tui, credo: false, hex: true, rust: false }
+          - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false, rust: false }
+    defaults:
+      run:
+        working-directory: ${{ matrix.project }}
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        id: beam
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      - if: matrix.rust
+        id: rust
+        working-directory: .
+        run: echo "version=$(awk '$1 == "rust" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+
+      - if: matrix.rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+
+      - if: matrix.rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/rust
+
+      - if: matrix.rust
+        working-directory: .
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+
+      # The project PLT is in _build; the core PLT is in the Mix home
+      # (`plt_core_path` in each mix.exs).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ matrix.project }}/deps
+            ${{ matrix.project }}/_build
+            ~/.mix/dialyxir
+          key: mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-${{ hashFiles('**/mix.exs', '**/mix.lock') }}
+          restore-keys: |
+            mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-
+
+      - run: mix deps.get --check-locked
+      - run: mix format --check-formatted
+      - run: mix compile --warnings-as-errors
+
+      - if: matrix.credo
+        run: mix credo --strict
+
+      - run: mix dialyzer --no-compile --format github
+
+      - run: mix test
+
+      - if: matrix.hex
+        run: mix hex.build
+
+  rust-kit:
+    name: rust-kit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: clients/rust
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: rust
+        working-directory: .
+        run: echo "version=$(awk '$1 == "rust" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/rust
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+
+  # Linux, not macOS: Tauri v2 builds here with WebKitGTK 4.1, and the
+  # checks compile and test the shell; they do not bundle an app.
+  desktop:
+    name: desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: clients/desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Tauri system dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config patchelf \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: clients/desktop/package-lock.json
+
+      - id: rust
+        working-directory: .
+        run: echo "version=$(awk '$1 == "rust" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx vitest run
+      # The Tauri build script reads `frontendDist` (`../dist`), so the
+      # frontend build comes before the Rust steps.
+      - run: npx vite build
+
+      - run: cargo fmt --check
+        working-directory: clients/desktop/src-tauri
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: clients/desktop/src-tauri
+      - run: cargo test --locked
+        working-directory: clients/desktop/src-tauri
+
+  mobile:
+    name: mobile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: clients/mobile
+    env:
+      EXPO_NO_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: clients/mobile/package-lock.json
+
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx vitest run
+      # The export runs Metro over the whole app, so a broken import fails
+      # here with no native build.
+      - run: npx expo export --platform android --output-dir "$RUNNER_TEMP/expo-export"

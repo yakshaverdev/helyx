@@ -13,9 +13,10 @@ defmodule Helyx.TUI.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      # The test helpers in test/support call ExUnit.Assertions; :ex_unit is
-      # not in the default PLT.
-      dialyzer: [plt_add_apps: [:ex_unit]] ++ dialyzer_paths(:helyx_tui)
+      # The test helpers in test/support call ExUnit.Assertions, and the
+      # beams of the root that Dialyzer analyzes here hold a Mix task;
+      # neither :ex_unit nor :mix is in the default PLT.
+      dialyzer: [plt_add_apps: [:mix, :ex_unit]] ++ dialyzer_paths(:helyx_tui)
     ]
   end
 

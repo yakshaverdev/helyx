@@ -45,6 +45,8 @@ Run from the repository root:
 - `cd plugins/bundled && mix test <file>`: run one bundled plugin test file
 - `cd clients/rust && cargo test`: run Rust client kit tests (use `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`)
 
+CI (`.github/workflows/ci.yml`) runs the `mix precommit` steps per project with `format --check-formatted`, `mix hex.build` for the three packages, and the Rust kit, Desktop, and Mobile checks.
+
 After changing dependencies in any `mix.exs`, update locks across projects:
 `for d in . plugins/* apps/*; do (cd "$d" && mix deps.get); done`
 
