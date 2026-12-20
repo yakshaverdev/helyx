@@ -117,7 +117,8 @@ defmodule Helyx.Transport.WebSocket do
     hub = Keyword.get(opts, :pairing)
     mobile_token = token(Keyword.get(opts, :mobile_bundle_token))
 
-    with :ok <- options(token, origins, authority, ip),
+    with :ok <- if(Keyword.has_key?(opts, :coding), do: {:error, :invalid_options}, else: :ok),
+         :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
          {:ok, extensions} <-
            __MODULE__.Extension.index(Keyword.get(opts, :extensions, []), authority),

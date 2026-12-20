@@ -49,6 +49,15 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     end
   end
 
+  defmodule Secondary do
+    @behaviour Extension
+
+    def ops(_opts),
+      do: %{"billing.status" => %{access: :credential, params: %{}}}
+
+    def run("billing.status", _values, _env, _opts), do: {:ok, %{"status" => "ok"}}
+  end
+
   defmodule DenyAuthority do
     @behaviour WebSocket.Authority
     def hello(_, _), do: {:ok, :caller}
@@ -74,6 +83,9 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
   end
 
   test "rejects invalid modules, names, duplicate registrations and an incompatible authority" do
+    assert {:error, :invalid_options} =
+             WebSocket.start_link(core: :none, port: 0, coding: true)
+
     invalid([String])
     invalid([Product], {Legacy, nil})
     invalid([Product, {Product, start: %{}}])
@@ -283,6 +295,21 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     # The only Hub live-session slot was released, so a normal start succeeds.
     assert %{"result" => %{"session" => _id}} =
              req(socket, "start", %{"cwd" => dir, "model" => "fake/echo"})
+  end
+
+  test "two compatible extensions keep all of their operations on one server" do
+    core = :"extension_two_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+
+    ws =
+      start_supervised!(
+        {WebSocket, core: core, port: 0, extensions: [Product, Secondary]},
+        id: :ws_two
+      )
+
+    socket = Client.open(WebSocket.port(ws))
+    assert %{"result" => %{"value" => "2"}} = req(socket, "crm.ping", %{"value" => 2})
+    assert %{"result" => %{"status" => "ok"}} = req(socket, "billing.status")
   end
 
   defp assert_directory(owner, core, id, cwd) do
