@@ -275,24 +275,32 @@ defmodule Helyx.Product.Scaffold do
         ])
       end
 
-      @doc "The product's own plugins (including compiled ejected replacements), omitted on bare start and disabled in safe mode."
+      @doc "The bare domain plugins before product additions or ejected replacements."
+      @spec base_plugins() :: [module()]
+      def base_plugins, do: Enum.uniq(providers() ++ domain_mode().plugins ++ [Helyx.Hook.Approval])
+
+      @doc "The product's own plugins (including ejected replacements active in the domain Core), omitted on bare start and disabled in safe mode."
       @spec product_plugins() :: [module()]
-      def product_plugins, do: Enum.uniq([#{p.mod}.Plugin | Helyx.Eject.selected_modules(@root)])
+      def product_plugins do
+        base = base_plugins()
+        ejected = Helyx.Eject.select(@root, base) -- base
+        Enum.uniq([#{p.mod}.Plugin | ejected])
+      end
 
       @doc \"\"\"
       The plugins of the ordinary domain Core. Developer tools (`Bash`, `Edit`,
       `Write`, `Read`) are excluded; in safe mode, product plugins are omitted too.
-      Compiled ejected replacements recorded in `.helyx/ejected.json` are selected
-      for non-repair runs.
+      Compiled ejected replacements recorded in `.helyx/ejected.json` replace
+      only matching base plugins for non-repair runs.
       \"\"\"
       @spec plugins(boolean()) :: [module()]
       def plugins(safe_mode? \\\\ safe_mode?()) do
-        base = providers() ++ domain_mode().plugins ++ [Helyx.Hook.Approval]
+        base = base_plugins()
 
         if safe_mode? do
-          Enum.uniq(base)
+          base
         else
-          Helyx.Eject.select(@root, Enum.uniq(base ++ product_plugins()))
+          Enum.uniq(Helyx.Eject.select(@root, base) ++ [#{p.mod}.Plugin])
         end
       end
 

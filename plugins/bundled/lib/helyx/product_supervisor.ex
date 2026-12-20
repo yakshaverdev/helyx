@@ -253,11 +253,30 @@ defmodule Helyx.ProductSupervisor do
       Logger.error("product supervisor: on_error failed: #{Exception.format(kind, reason)}")
   end
 
+  @compile_script """
+  [file_path, dir, paths_file, result_file] = System.argv()
+  paths = paths_file |> File.read!() |> :erlang.binary_to_term()
+  :code.add_pathsz(paths)
+
+  result =
+    case Kernel.ParallelCompiler.compile_to_path([file_path], dir, return_diagnostics: true) do
+      {:ok, modules, _warnings} ->
+        {:ok, modules}
+
+      {:error, errors, _warnings} ->
+        {:error,
+         Enum.map(errors, fn %{message: message, position: position} ->
+           %{message: message, position: position}
+         end)}
+    end
+
+  File.write!(result_file, :erlang.term_to_binary(result))
+  """
+
   defp reload(file_path) do
     with {:ok, source} <- File.read(file_path),
          {:ok, quoted} <- Code.string_to_quoted(source, file: file_path),
-         :ok <- check_no_autoload(quoted),
-         {:ok, binaries} <- compile(file_path),
+         {:ok, binaries} <- compile(file_path, quoted),
          {:ok, modules} <- load(binaries) do
       {:ok, modules}
     else
@@ -266,10 +285,69 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  # Reject any `@compile` autoload option whose value is not literal `false`
-  # (including computed expressions like `@compile {:autoload, @load}`) before
-  # `compile_to_path/3` so compilation cannot mutate loaded code ahead of
-  # `atomic_load/1`.
+  # Compile in a separate Elixir OS process when `elixir` is available so
+  # compile-time code (including `@compile @opts` autoloads and macros) cannot
+  # mutate the running VM ahead of `soft_purge/1` + `atomic_load/1`.
+  defp compile(file_path, quoted) do
+    dir = Path.join(System.tmp_dir!(), "helyx-reload-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+
+    try do
+      case System.find_executable("elixir") do
+        nil -> compile_in_vm(file_path, quoted, dir)
+        elixir -> compile_isolated(elixir, file_path, dir)
+      end
+    after
+      File.rm_rf!(dir)
+    end
+  end
+
+  defp compile_isolated(elixir, file_path, dir) do
+    paths_file = Path.join(dir, ".paths.bin")
+    result_file = Path.join(dir, ".result.bin")
+    File.write!(paths_file, :erlang.term_to_binary(:code.get_path()))
+
+    case System.cmd(
+           elixir,
+           ["-e", @compile_script, "--", file_path, dir, paths_file, result_file],
+           stderr_to_stdout: true
+         ) do
+      {_output, 0} ->
+        read_isolated_result(result_file, dir)
+
+      {output, status} ->
+        {:error, {:compile_process_failed, status, String.trim(output)}}
+    end
+  end
+
+  defp read_isolated_result(result_file, dir) do
+    case File.read(result_file) do
+      {:ok, binary} ->
+        case :erlang.binary_to_term(binary) do
+          {:ok, modules} ->
+            {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
+
+          {:error, diagnostics} ->
+            {:error, {:compile, diagnostics}}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp compile_in_vm(file_path, quoted, dir) do
+    with :ok <- check_no_autoload(quoted) do
+      case Kernel.ParallelCompiler.compile_to_path([file_path], dir, return_diagnostics: true) do
+        {:ok, modules, _warnings} ->
+          {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
+
+        {:error, errors, _warnings} ->
+          {:error, {:compile, Enum.map(errors, &diagnostic/1)}}
+      end
+    end
+  end
+
   defp check_no_autoload(quoted) do
     {_, found?} =
       Macro.prewalk(quoted, false, fn
@@ -292,25 +370,6 @@ defmodule Helyx.ProductSupervisor do
   defp autoload_arg?({:{}, _meta, [:autoload, _val]}), do: true
   defp autoload_arg?(list) when is_list(list), do: Enum.any?(list, &autoload_arg?/1)
   defp autoload_arg?(_other), do: false
-
-  # `compile_to_path/3` writes the beams without loading them, so a failure
-  # changes no loaded code.
-  defp compile(file_path) do
-    dir = Path.join(System.tmp_dir!(), "helyx-reload-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
-
-    try do
-      case Kernel.ParallelCompiler.compile_to_path([file_path], dir, return_diagnostics: true) do
-        {:ok, modules, _warnings} ->
-          {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
-
-        {:error, errors, _warnings} ->
-          {:error, {:compile, Enum.map(errors, &diagnostic/1)}}
-      end
-    after
-      File.rm_rf!(dir)
-    end
-  end
 
   defp beam(dir, module), do: Path.join(dir, "#{module}.beam")
 

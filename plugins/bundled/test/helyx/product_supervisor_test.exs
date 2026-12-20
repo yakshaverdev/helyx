@@ -358,34 +358,30 @@ defmodule Helyx.ProductSupervisorTest do
       refute :code.is_loaded(on_load_mod)
     end
 
-    test "rejects @compile {:autoload, true} before compilation mutates loaded code", ctx do
+    test "isolated compilation prevents @compile @opts autoload from mutating live code on batch failure",
+         %{tmp_dir: dir} = ctx do
       server = start(safe_mode: true)
 
-      ctx.write.("""
-      @compile {:autoload, true}
-      def version, do: 2
+      broken_mod =
+        :"Elixir.Helyx.ProductSupervisorTest.Broken#{System.unique_integer([:positive])}"
+
+      batch_path = Path.join(dir, "autoload_batch.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(ctx.module)} do
+        @opts [autoload: true]
+        @compile @opts
+        def version, do: 2
+      end
+
+      defmodule #{inspect(broken_mod)} do
+        def broken, do: undefined_call()
+      end
       """)
 
       capture_log(fn ->
-        assert {:error, {:compile_option_not_allowed, :autoload}} =
-                 ProductSupervisor.reload_module(server, ctx.path)
-      end)
-
-      assert ctx.module.version() == 1
-    end
-
-    test "rejects computed @compile {:autoload, @load} before compilation", ctx do
-      server = start(safe_mode: true)
-
-      ctx.write.("""
-      @load true
-      @compile {:autoload, @load}
-      def version, do: 2
-      """)
-
-      capture_log(fn ->
-        assert {:error, {:compile_option_not_allowed, :autoload}} =
-                 ProductSupervisor.reload_module(server, ctx.path)
+        assert {:error, {:compile, [_ | _]}} =
+                 ProductSupervisor.reload_module(server, batch_path)
       end)
 
       assert ctx.module.version() == 1

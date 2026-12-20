@@ -128,4 +128,58 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
 
     Supervisor.stop(sup)
   end
+
+  test "ejected base plugins do not duplicate and ejected developer tools do not leak into domain Core",
+       %{tmp_dir: dir} do
+    suffix = System.unique_integer([:positive])
+    name = "crmej#{suffix}"
+    target = Path.join(dir, name)
+    mod_name = Macro.camelize(name)
+    app_atom = String.to_atom(name)
+
+    {:ok, _files} = Scaffold.generate(target, name: name, platforms: ["server"], plugins: [])
+    Application.put_env(app_atom, :providers, [Helyx.Provider.Fake])
+    on_exit(fn -> Application.delete_env(app_atom, :providers) end)
+
+    # Eject hook/approval (in base_plugins) and tool/bash (developer tool NOT in base_plugins).
+    {:ok, approval_entry} =
+      Helyx.Eject.eject(target, "hook/approval", approve: fn _ -> :allow end)
+
+    {:ok, bash_entry} =
+      Helyx.Eject.eject(target, "tool/bash", approve: fn _ -> :allow end)
+
+    ejected_mods =
+      for entry <- [approval_entry, bash_entry],
+          {m, _} <- Code.compile_file(Path.join(target, entry.destination)),
+          do: m
+
+    root_mods =
+      for file <- ["lib/#{name}/plugin.ex", "lib/#{name}.ex"],
+          {m, _} <- Code.compile_file(Path.join(target, file)),
+          do: m
+
+    on_exit(fn ->
+      for m <- root_mods ++ ejected_mods do
+        :code.purge(m)
+        :code.delete(m)
+      end
+    end)
+
+    root_mod = Module.concat([mod_name])
+    approval_mod = String.to_existing_atom("Elixir." <> approval_entry.module)
+    bash_mod = String.to_existing_atom("Elixir." <> bash_entry.module)
+
+    plugins = root_mod.plugins(false)
+    assert Enum.count(plugins, &(&1 == approval_mod)) == 1
+    refute Helyx.Hook.Approval in plugins
+    refute bash_mod in plugins
+    refute bash_mod in root_mod.product_plugins()
+    assert approval_mod in root_mod.product_plugins()
+
+    # Core starts cleanly with no duplicate_plugin error.
+    core_name = :"eject_scaffold_core_#{suffix}"
+    start_supervised!({Helyx.Core, name: core_name, plugins: plugins})
+    assert approval_mod in Helyx.Core.plugins(core_name, Helyx.Hook)
+    refute bash_mod in Helyx.Core.plugins(core_name, Helyx.Tool)
+  end
 end

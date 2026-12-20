@@ -143,19 +143,6 @@ defmodule Helyx.Eject do
     end
   end
 
-  @doc """
-  Returns the compiled ejected product modules recorded in
-  `<repo_root>/.helyx/ejected.json`. Returns `[]` on missing or invalid
-  manifests so boot and safe mode never crash on a corrupt manifest.
-  """
-  @spec selected_modules(Path.t()) :: [module()]
-  def selected_modules(repo_root) do
-    case read_manifest(Path.expand(repo_root)) do
-      {:ok, entries} -> entries |> overrides() |> Map.values() |> Enum.uniq()
-      {:error, _reason} -> []
-    end
-  end
-
   defp overrides(entries) do
     Enum.reduce(entries, %{}, fn entry, acc ->
       with orig when is_binary(orig) <- Map.get(entry, :original_module),
