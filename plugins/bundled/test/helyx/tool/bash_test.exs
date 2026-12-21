@@ -610,6 +610,30 @@ defmodule Helyx.Tool.BashTest do
       assert File.read!(path) == "out\nerr\n"
     end
 
+    test "a subsequent bash call in the same session can read a background output file read-only",
+         %{core: core, tmp_dir: dir} do
+      %{path: path, session: session} =
+        background(core, dir, %{"command" => "echo from-bg"})
+
+      assert end_message() =~ "from-bg"
+
+      model = "bg_read_#{System.unique_integer([:positive])}"
+      read_call = %ToolCall{id: "c2", name: "bash", arguments: %{"command" => "cat '#{path}'"}}
+      :ok = Fake.script(core, model, [[read_call], ["Read it."]])
+      :ok = Helyx.Session.set_model(session, "fake/#{model}")
+      :ok = Helyx.Session.prompt(session, "read output")
+
+      assert_receive {:helyx_event,
+                      %Helyx.Event{
+                        type: :tool_execution_end,
+                        data: %{message: %{tool_call_id: "c2"} = answer}
+                      }},
+                     Helyx.Test.Events.wait_ms()
+
+      refute answer.is_error
+      assert Helyx.Message.text(answer) == "from-bg\n"
+    end
+
     test "kill on its group ends a run, and its end arrives", %{core: core, tmp_dir: dir} do
       %{group: group} = background(core, dir, %{"command" => "sleep 60"})
       {_, 0} = System.cmd("kill", ["-TERM", "--", "-" <> group])
@@ -717,22 +741,30 @@ defmodule Helyx.Tool.Bash.EnvTest do
     end)
   end
 
-  test "strips provider and server secret env vars while preserving benign vars", %{tmp_dir: dir} do
+  test "strips provider, AWS, host socket, and server secret env vars while preserving benign vars",
+       %{tmp_dir: dir} do
     put_env("OPENAI_API_KEY", "sk-test-secret")
+    put_env("AWS_ACCESS_KEY_ID", "AKIA-test-secret")
+    put_env("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    put_env("AWS_SESSION_TOKEN", "aws-session-secret")
+    put_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    put_env("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
     put_env("HELYX_SERVER_TOKEN", "helyx-secret-token")
     put_env("HELYX_CUSTOM_SECRET", "custom-secret")
     put_env("MY_SERVICE_SECRET_KEY", "service-secret")
     put_env("HELYX_TEST_BENIGN", "keep-me")
 
     command =
-      ~s(printf 'OPENAI=%s\nSERVER=%s\nCUSTOM=%s\nSVC=%s\nBENIGN=%s\nPATH_SET=%s\n' ) <>
-        ~s("${OPENAI_API_KEY:-unset}" "${HELYX_SERVER_TOKEN:-unset}" ) <>
-        ~s("${HELYX_CUSTOM_SECRET:-unset}" "${MY_SERVICE_SECRET_KEY:-unset}" ) <>
-        ~s("${HELYX_TEST_BENIGN:-unset}" "${PATH:+yes}")
+      ~s(printf 'OPENAI=%s\nAWS_ID=%s\nAWS_SEC=%s\nAWS_TOK=%s\nDBUS=%s\nSSH=%s\nSERVER=%s\nCUSTOM=%s\nSVC=%s\nBENIGN=%s\nPATH_SET=%s\n' ) <>
+        ~s("${OPENAI_API_KEY:-unset}" "${AWS_ACCESS_KEY_ID:-unset}" ) <>
+        ~s("${AWS_SECRET_ACCESS_KEY:-unset}" "${AWS_SESSION_TOKEN:-unset}" ) <>
+        ~s("${DBUS_SESSION_BUS_ADDRESS:-unset}" "${SSH_AUTH_SOCK:-unset}" ) <>
+        ~s("${HELYX_SERVER_TOKEN:-unset}" "${HELYX_CUSTOM_SECRET:-unset}" ) <>
+        ~s("${MY_SERVICE_SECRET_KEY:-unset}" "${HELYX_TEST_BENIGN:-unset}" "${PATH:+yes}")
 
     assert {:ok, output} = Helyx.Tool.Bash.run(%{"command" => command}, dir)
 
     assert output ==
-             "OPENAI=unset\nSERVER=unset\nCUSTOM=unset\nSVC=unset\nBENIGN=keep-me\nPATH_SET=yes\n"
+             "OPENAI=unset\nAWS_ID=unset\nAWS_SEC=unset\nAWS_TOK=unset\nDBUS=unset\nSSH=unset\nSERVER=unset\nCUSTOM=unset\nSVC=unset\nBENIGN=keep-me\nPATH_SET=yes\n"
   end
 end

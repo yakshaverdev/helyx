@@ -16,7 +16,11 @@ defmodule Helyx.Tool.Bash do
                       "ANTHROPIC_API_KEY",
                       "ANTHROPIC_AUTH_TOKEN",
                       "CLAUDE_CODE_OAUTH_TOKEN",
+                      "AWS_ACCESS_KEY_ID",
                       "AWS_SECRET_ACCESS_KEY",
+                      "AWS_SESSION_TOKEN",
+                      "DBUS_SESSION_BUS_ADDRESS",
+                      "SSH_AUTH_SOCK",
                       "GEMINI_API_KEY",
                       "GOOGLE_API_KEY",
                       "OPENROUTER_API_KEY",
@@ -197,12 +201,28 @@ defmodule Helyx.Tool.Bash do
   defp start(command, cwd) do
     bash = System.find_executable("bash") || "/bin/bash"
 
-    with {:ok, argv} <- Helyx.Sandbox.wrap([bash, "-c", command], cwd),
+    with {:ok, argv} <- Helyx.Sandbox.wrap([bash, "-c", command], cwd, sandbox_opts()),
          {:started, _port, _pre, _handles} = started <-
            Helyx.Watchdog.start(argv, cwd, nil, unset: unset_secrets()) do
       started
     else
       {:error, reason} -> {:error, "the command did not start: " <> reason}
+    end
+  end
+
+  defp sandbox_opts do
+    case Helyx.Tool.background_dir() do
+      dir when is_binary(dir) and dir != "" ->
+        expanded = Path.expand(dir)
+
+        if String.starts_with?(expanded, "/tmp/") and File.dir?(expanded) do
+          [extra_read: [expanded]]
+        else
+          []
+        end
+
+      _other ->
+        []
     end
   end
 
