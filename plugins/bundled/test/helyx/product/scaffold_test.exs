@@ -224,6 +224,35 @@ defmodule Helyx.Product.ScaffoldTest do
       assert config =~ "config :helyx_plugins, :approval_hook"
       assert config =~ "repo_root: Path.expand(\"..\", __DIR__)"
       assert config =~ "bash_outside_repo: :deny"
+      assert config =~ "safe_mode_file: nil"
+
+      gitignore = File.read!(Path.join(dir, ".gitignore"))
+      assert gitignore =~ "/.helyx/safe_mode*"
+
+      readme = File.read!(Path.join(dir, "README.md"))
+      assert readme =~ ":repair_port"
+      assert readme =~ ":repair_token"
+      assert readme =~ ":safe_mode_file"
+
+      assert mod.safe_mode_file() == Path.join(dir, ".helyx/safe_mode")
+
+      # When :safe_mode_file is nil (e.g. in :test), safe_mode?/0 ignores any live marker on disk.
+      File.mkdir_p!(Path.join(dir, ".helyx"))
+      File.write!(Path.join(dir, ".helyx/safe_mode"), ~s({"mode":"safe","reason":"live"}))
+      assert mod.safe_mode?()
+
+      Application.put_env(app, :safe_mode_file, nil)
+      assert mod.safe_mode_file() == nil
+      refute mod.safe_mode?()
+
+      custom_marker = Path.join(dir, ".helyx/custom_safe_mode")
+      Application.put_env(app, :safe_mode_file, custom_marker)
+      assert mod.safe_mode_file() == custom_marker
+      refute mod.safe_mode?()
+
+      Application.delete_env(app, :safe_mode_file)
+      File.rm!(Path.join(dir, ".helyx/safe_mode"))
+      refute mod.safe_mode?()
 
       assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
@@ -233,12 +262,15 @@ defmodule Helyx.Product.ScaffoldTest do
       assert {:ok, "Hello, Ada, from Scaffold Smoke " <> _} = plugin.run(%{"name" => "Ada"}, dir)
 
       assert is_pid(Process.whereis(Module.concat(mod, Hub)))
+      domain_sup = Module.concat(mod, DomainSupervisor)
 
       assert {_, listener, _, _} =
-               List.keyfind(Supervisor.which_children(sup), Helyx.Transport.WebSocket, 0)
+               List.keyfind(Supervisor.which_children(domain_sup), Helyx.Transport.WebSocket, 0)
 
-      port = Helyx.Transport.WebSocket.port(listener)
+      port = mod.port()
       assert port > 0
+      assert port == Helyx.Transport.WebSocket.port(listener)
+      assert mod.repair_port() == nil
 
       # A generated non-coding product rejects git, worktree, file, and checkpoint ops by default.
       socket = Helyx.Test.WireClient.open(port, "scaffold-secret")
@@ -274,7 +306,7 @@ defmodule Helyx.Product.ScaffoldTest do
       assert :ok = Helyx.ProductSupervisor.enter_safe_mode(ps)
       assert Process.alive?(listener)
       refute plugin in Helyx.Core.plugins(Module.concat(mod, Core), Helyx.Tool)
-      :ok = Supervisor.terminate_child(sup, ps)
+      :ok = Supervisor.terminate_child(domain_sup, ps)
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
       Supervisor.stop(sup)
     end

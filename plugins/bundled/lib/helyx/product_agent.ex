@@ -30,7 +30,8 @@ defmodule Helyx.ProductAgent do
     Helyx.Tool.Find,
     Helyx.Tool.Bash,
     Helyx.Tool.Edit,
-    Helyx.Tool.Write
+    Helyx.Tool.Write,
+    Helyx.Tool.Product
   ]
 
   @base_plugins [
@@ -42,6 +43,7 @@ defmodule Helyx.ProductAgent do
     Helyx.Tool.Bash,
     Helyx.Tool.Edit,
     Helyx.Tool.Write,
+    Helyx.Tool.Product,
     Helyx.Tool.Question,
     Helyx.Tool.Todo
   ]

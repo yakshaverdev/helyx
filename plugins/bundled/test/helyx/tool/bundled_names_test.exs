@@ -9,6 +9,7 @@ defmodule Helyx.Tool.BundledNamesTest do
     Helyx.Tool.Edit,
     Helyx.Tool.Find,
     Helyx.Tool.Grep,
+    Helyx.Tool.Product,
     Helyx.Tool.Question,
     Helyx.Tool.Read,
     Helyx.Tool.RenderHTML,
@@ -28,6 +29,6 @@ defmodule Helyx.Tool.BundledNamesTest do
     assert {:ok, tools} = Helyx.Tool.specs(core)
 
     assert Enum.map(tools, fn {_tool, spec} -> spec.name end) ==
-             ~w(agent bash edit find grep memory_write question read render_html request_secret skill todo tool_search web_fetch write)
+             ~w(agent bash edit find grep memory_write product question read render_html request_secret skill todo tool_search web_fetch write)
   end
 end

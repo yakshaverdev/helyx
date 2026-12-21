@@ -85,7 +85,11 @@ defmodule Helyx.ModelContext.ProductAgentTest do
     assert system =~ "Edit only these files"
     assert system =~ "Never edit `deps/`"
     assert system =~ "eject"
-    assert system =~ "BEAM reloads it in place"
+    assert system =~ "call the `product` tool"
+    assert system =~ "compile and reload the source file"
+    assert system =~ ~s(action: "reload")
+    assert system =~ ~s(action: "restart_full")
+    assert system =~ ~s(action: "eject")
     assert system =~ "publish it to `Helyx.MobileBundle`"
     assert system =~ "No Mac is needed"
     assert system =~ "Mac build node"
@@ -157,6 +161,7 @@ defmodule Helyx.ModelContext.ProductAgentTest do
       assert mode.plugins == Helyx.ProductAgent.base_plugins()
       assert ProductAgent in mode.plugins
       assert Helyx.Tool.Edit in mode.plugins
+      assert Helyx.Tool.Product in mode.plugins
     end
 
     test "adds the plugins of each picked name, once, and the root", %{tmp_dir: dir} do
@@ -197,6 +202,8 @@ defmodule Helyx.ModelContext.ProductAgentTest do
       for tool <- Helyx.ProductAgent.developer_tools() do
         refute tool in domain.plugins
       end
+
+      refute Helyx.Tool.Product in domain.plugins
     end
 
     test "approval_config/2 sets the repository edit guard for repair sessions", %{tmp_dir: dir} do
