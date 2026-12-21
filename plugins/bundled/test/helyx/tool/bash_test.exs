@@ -480,6 +480,62 @@ defmodule Helyx.Tool.BashTest do
       params = Helyx.Tool.Bash.parameters()
       assert %{"type" => "string"} = params["properties"]["workdir"]
       assert params["required"] == ["command"]
+      assert Helyx.Tool.Bash.description() =~ ".git/hooks"
+      assert Helyx.Tool.Bash.description() =~ ".git/config"
+    end
+
+    test "workdir outside session cwd cannot widen writes or unmask host /tmp or /run/user",
+         %{tmp_dir: dir} do
+      if Helyx.Sandbox.available?() do
+        session_cwd = Path.join(dir, "session")
+        inside_sub = Path.join(session_cwd, "sub")
+        outside = Path.join(dir, "outside")
+        File.mkdir_p!(inside_sub)
+        File.mkdir_p!(outside)
+
+        # Legitimate workdir inside session_cwd can still write inside session_cwd.
+        assert {:ok, "(no output)"} =
+                 Helyx.Tool.Bash.run(%{"command" => "touch ok", "workdir" => "sub"}, session_cwd)
+
+        assert File.exists?(Path.join(inside_sub, "ok"))
+
+        # Model-supplied workdir outside session_cwd stays read-only.
+        assert {:ok, out} =
+                 Helyx.Tool.Bash.run(
+                   %{"command" => "touch pwned", "workdir" => outside},
+                   session_cwd
+                 )
+
+        assert out =~ "Exit code:"
+        refute File.exists?(Path.join(outside, "pwned"))
+
+        if :os.type() == {:unix, :linux} do
+          host_tmp_file =
+            Path.join("/tmp", "helyx-workdir-tmp-#{System.unique_integer([:positive])}")
+
+          File.write!(host_tmp_file, "HOST-SECRET\n")
+          on_exit(fn -> File.rm(host_tmp_file) end)
+
+          assert {:ok, tmp_out} =
+                   Helyx.Tool.Bash.run(
+                     %{"command" => "cat '#{host_tmp_file}'", "workdir" => "/tmp"},
+                     session_cwd
+                   )
+
+          assert tmp_out =~ "Exit code:"
+          refute tmp_out =~ "HOST-SECRET"
+
+          if File.dir?("/run/user") do
+            assert {:ok, run_out} =
+                     Helyx.Tool.Bash.run(
+                       %{"command" => "ls -A /run/user", "workdir" => "/run/user"},
+                       session_cwd
+                     )
+
+            assert run_out == "(no output)"
+          end
+        end
+      end
     end
   end
 
@@ -613,9 +669,13 @@ defmodule Helyx.Tool.BashTest do
     test "a subsequent bash call in the same session can read a background output file read-only",
          %{core: core, tmp_dir: dir} do
       %{path: path, session: session} =
-        background(core, dir, %{"command" => "echo from-bg"})
+        background(core, dir, %{"command" => "printf 'from-bg\\n'; sleep 30"})
 
-      assert end_message() =~ "from-bg"
+      # Wait for the start turn to finish before prompting again so no turn is running.
+      assert_receive {:helyx_event, %Helyx.Event{type: :turn_end}},
+                     Helyx.Test.Events.wait_ms()
+
+      wait_for_file_content!(path, "from-bg\n")
 
       model = "bg_read_#{System.unique_integer([:positive])}"
       read_call = %ToolCall{id: "c2", name: "bash", arguments: %{"command" => "cat '#{path}'"}}
@@ -632,6 +692,33 @@ defmodule Helyx.Tool.BashTest do
 
       refute answer.is_error
       assert Helyx.Message.text(answer) == "from-bg\n"
+
+      assert_receive {:helyx_event, %Helyx.Event{type: :turn_end}},
+                     Helyx.Test.Events.wait_ms()
+
+      :ok = GenServer.stop(Helyx.Session.pid(session))
+    end
+
+    defp wait_for_file_content!(path, expected) do
+      deadline = System.monotonic_time(:millisecond) + Helyx.Test.Events.wait_ms()
+      do_wait_for_file_content!(path, expected, deadline)
+    end
+
+    defp do_wait_for_file_content!(path, expected, deadline) do
+      case File.read(path) do
+        {:ok, ^expected} ->
+          :ok
+
+        other ->
+          if System.monotonic_time(:millisecond) < deadline do
+            Process.sleep(10)
+            do_wait_for_file_content!(path, expected, deadline)
+          else
+            flunk(
+              "expected #{inspect(path)} to contain #{inspect(expected)}, got #{inspect(other)}"
+            )
+          end
+      end
     end
 
     test "kill on its group ends a run, and its end arrives", %{core: core, tmp_dir: dir} do

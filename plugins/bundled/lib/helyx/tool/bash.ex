@@ -62,7 +62,8 @@ defmodule Helyx.Tool.Bash do
   `bwrap` when available, configurable via `:bash_sandbox`) to restrict
   filesystem writes and mask sensitive home credential paths, alongside
   unsetting known provider and server secret environment variables in the
-  child environment.
+  child environment. Inside the sandbox, `.git/hooks` and `.git/config` are
+  read-only.
   """
 
   @behaviour Helyx.Tool
@@ -88,7 +89,8 @@ defmodule Helyx.Tool.Bash do
       "`background: true` returns at once with the process group and an output file; " <>
       "the command runs on, and its end arrives later as a message, so do not poll. " <>
       "A background `timeout` is #{@default_background_s} seconds by default, " <>
-      "at most #{@max_background_s}. Stop it with `kill -TERM -- -<group>`."
+      "at most #{@max_background_s}. Stop it with `kill -TERM -- -<group>`. " <>
+      "In the sandbox, `.git/hooks` and `.git/config` are read-only."
   end
 
   @impl true
@@ -125,8 +127,8 @@ defmodule Helyx.Tool.Bash do
          {:ok, timeout_s} <- timeout(args["timeout"], args["background"]),
          {:ok, dir} <- workdir(args["workdir"], cwd) do
       if args["background"],
-        do: run_background(args["command"], dir, timeout_s * 1000),
-        else: run_command(args["command"], dir, timeout_s * 1000)
+        do: run_background(args["command"], dir, cwd, timeout_s * 1000),
+        else: run_command(args["command"], dir, cwd, timeout_s * 1000)
     end
   end
 
@@ -155,20 +157,20 @@ defmodule Helyx.Tool.Bash do
   @impl true
   defdelegate release(handles, mode, deadline), to: Helyx.Watchdog.Group
 
-  defp run_command(command, cwd, limit_ms) do
+  defp run_command(command, dir, session_cwd, limit_ms) do
     deadline = System.monotonic_time(:millisecond) + limit_ms
 
-    with {:started, port, pre, handles} <- start(command, cwd),
+    with {:started, port, pre, handles} <- start(command, dir, session_cwd),
          do: result(port, add(%Out{}, pre), handles, deadline, limit_ms)
   end
 
-  defp run_background(command, cwd, limit_ms) do
+  defp run_background(command, dir, session_cwd, limit_ms) do
     deadline = System.monotonic_time(:millisecond) + limit_ms
 
-    with {:ok, %{id: id, dir: dir}} <- Helyx.Tool.background(),
-         path = Path.join(dir, id <> ".out"),
+    with {:ok, %{id: id, dir: bg_dir}} <- Helyx.Tool.background(),
+         path = Path.join(bg_dir, id <> ".out"),
          {:ok, file} <- open(path),
-         {:started, port, pre, handles} <- start(command, cwd) do
+         {:started, port, pre, handles} <- start(command, dir, session_cwd) do
       {:command, group, _record} = List.keyfind(handles, :command, 0)
 
       :ok =
@@ -198,31 +200,36 @@ defmodule Helyx.Tool.Bash do
     Helyx.Text.cap(line, @max_command_bytes, :head)
   end
 
-  defp start(command, cwd) do
+  defp start(command, dir, session_cwd) do
     bash = System.find_executable("bash") || "/bin/bash"
 
-    with {:ok, argv} <- Helyx.Sandbox.wrap([bash, "-c", command], cwd, sandbox_opts()),
+    with {:ok, argv} <- Helyx.Sandbox.wrap([bash, "-c", command], dir, sandbox_opts(session_cwd)),
          {:started, _port, _pre, _handles} = started <-
-           Helyx.Watchdog.start(argv, cwd, nil, unset: unset_secrets()) do
+           Helyx.Watchdog.start(argv, dir, nil, unset: unset_secrets()) do
       started
     else
       {:error, reason} -> {:error, "the command did not start: " <> reason}
     end
   end
 
-  defp sandbox_opts do
+  defp sandbox_opts(session_cwd) do
+    base =
+      if is_binary(session_cwd) and session_cwd != "",
+        do: [default_root: session_cwd],
+        else: []
+
     case Helyx.Tool.background_dir() do
       dir when is_binary(dir) and dir != "" ->
         expanded = Path.expand(dir)
 
         if String.starts_with?(expanded, "/tmp/") and File.dir?(expanded) do
-          [extra_read: [expanded]]
+          Keyword.put(base, :extra_read, [expanded])
         else
-          []
+          base
         end
 
       _other ->
-        []
+        base
     end
   end
 
