@@ -3,8 +3,8 @@ defmodule Helyx.Session.Server.TurnInactivity do
   # Unattended turn inactivity deadline.
   #
   # Arms a timer (`state.deadline_ms.turn_inactivity`, default 15 minutes, nil to
-  # disable) on the active `%Turn{}` ONLY while no live subscriber is attached
-  # (`map_size(state.subscribers) == 0`) and either:
+  # disable) on the active `%Turn{}` ONLY while no attending subscriber is attached
+  # (`attends? == true`) and either:
   #
   #   * a summary provider call is running (`state.summary_call` is `%Summary{status: :running}`)
   #     for the active turn (`phase: %{turn: %Turn{}}`); or
@@ -73,18 +73,26 @@ defmodule Helyx.Session.Server.TurnInactivity do
   end
 
   @spec eligible?(State.t()) :: boolean()
-  def eligible?(%State{subscribers: subscribers}) when map_size(subscribers) > 0, do: false
+  def eligible?(%State{subscribers: subscribers} = state) do
+    not attending?(subscribers) and eligible_phase?(state)
+  end
 
-  def eligible?(%State{phase: %{turn: %Turn{}}, summary_call: %Summary{status: :running}}),
+  defp attending?(subscribers) do
+    Enum.any?(subscribers, fn {_pid, {_monitor, _ref, _acked, _answers?, attends?}} ->
+      attends?
+    end)
+  end
+
+  defp eligible_phase?(%State{phase: %{turn: %Turn{}}, summary_call: %Summary{status: :running}}),
     do: true
 
-  def eligible?(%State{phase: %Flow.Live{turn: %Turn{} = turn, provider: %Flow.Up{}}}) do
+  defp eligible_phase?(%State{phase: %Flow.Live{turn: %Turn{} = turn, provider: %Flow.Up{}}}) do
     turn.asks == [] and
       map_size(turn.approval_chains.running) == 0 and
       map_size(turn.tool_queue.running) == 0
   end
 
-  def eligible?(_state), do: false
+  defp eligible_phase?(_state), do: false
 
   defp clear(state, phase, turn, ref) do
     _ = :erlang.cancel_timer(ref)

@@ -110,6 +110,61 @@ defmodule Helyx.Tool.AgentTest do
     end
   end
 
+  defmodule HangingChild do
+    @moduledoc false
+    @behaviour Helyx.Provider
+    @behaviour Helyx.Provider.Loop
+
+    @impl Helyx.Provider
+    def id, do: "hang_child"
+
+    @impl Helyx.Provider
+    def init(model, _tools, opts) do
+      {:ok, %{Helyx.Provider.Loop.new(__MODULE__, model, opts) | opts: opts}}
+    end
+
+    @impl Helyx.Provider
+    defdelegate request(request, from, state), to: Helyx.Provider.Loop
+
+    @impl Helyx.Provider
+    defdelegate info(message, state), to: Helyx.Provider.Loop
+
+    @impl Helyx.Provider.Loop
+    def stream(_model, %Helyx.Context{messages: messages}, opts),
+      do: stream_for(List.last(messages), opts)
+
+    defp stream_for(%Message{role: :tool_result}, _opts),
+      do: {:ok, [{:text_delta, "Done."}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
+
+    defp stream_for(%Message{role: :user} = m, opts) do
+      case Message.text(m) do
+        "hang" ->
+          notify = Keyword.fetch!(opts, :notify)
+          {:ok, hang_stream(notify)}
+
+        _other ->
+          call = %ToolCall{
+            id: "c1",
+            name: "agent",
+            arguments: %{"description" => "hang", "prompt" => "hang"}
+          }
+
+          {:ok, [{:tool_call, call}, {:done, %{stop_reason: :tool_use, usage: nil}}]}
+      end
+    end
+
+    defp hang_stream(notify) do
+      Stream.resource(
+        fn ->
+          send(notify, {:child_stream, self()})
+          :open
+        end,
+        fn :open -> receive do: (:never -> {[], :open}) end,
+        fn _ -> :ok end
+      )
+    end
+  end
+
   setup %{tmp_dir: dir} do
     core = :"core_#{System.unique_integer([:positive])}"
 
@@ -484,5 +539,47 @@ defmodule Helyx.Tool.AgentTest do
     assert result.is_error
     assert Message.text(result) == "prompt must be a string"
     assert Helyx.Sessions.list_live(core) |> Enum.map(& &1.id) == [session.id]
+  end
+
+  test "an unattended parent invoking a hanging sub-agent ends on the child's turn inactivity deadline",
+       %{tmp_dir: dir} do
+    core = :"core_#{System.unique_integer([:positive])}"
+    d = Path.join(dir, "inactivity")
+
+    start_supervised!(
+      {Helyx.Core,
+       name: core,
+       plugins: [HangingChild, Helyx.Tool.Agent],
+       sessions_dir: d,
+       turn_inactivity_ms: 120,
+       idle_stop_ms: 80},
+      id: core
+    )
+
+    {:ok, session} =
+      Helyx.Sessions.start(core, model: "hang_child/m", cwd: dir, provider_opts: [notify: self()])
+
+    parent_pid = Session.pid(session)
+    parent_ref = Process.monitor(parent_pid)
+
+    :ok = Session.prompt(session, "go")
+
+    assert_receive {:child_stream, stream_pid}, Helyx.Test.Events.wait_ms()
+    stream_ref = Process.monitor(stream_pid)
+
+    assert_receive {:DOWN, ^stream_ref, :process, ^stream_pid, _reason},
+                   Helyx.Test.Events.wait_ms()
+
+    assert_receive {:DOWN, ^parent_ref, :process, ^parent_pid, {:shutdown, :idle}},
+                   Helyx.Test.Events.wait_ms()
+
+    assert {:ok, resumed, _origin} = Helyx.Sessions.resume(core, id: session.id)
+    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+    assert snapshot.turn == nil
+
+    tool_result = Enum.find(snapshot.messages, &(&1.role == :tool_result))
+    assert tool_result.is_error
+    assert Message.text(tool_result) =~ "the turn failed:"
+    assert Message.text(List.last(snapshot.messages)) == "Done."
   end
 end

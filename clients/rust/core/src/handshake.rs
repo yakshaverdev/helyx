@@ -5,8 +5,7 @@
 //! The `hello` has one of three forms, by the credential of the connection: the
 //! proof of the server token of a local server, the proof of a pairing link
 //! with the Ed25519 signature of the signature text, or the signature alone of
-//! a paired client (`docs/features/remote-hands.md`, "The pairing handshake"
-//! and "The handshake of a paired peer").
+//! a paired client (ADR 0012).
 
 use crate::check::{Broken, Checked, int_key, object, one_of, string};
 use crate::json::Json;

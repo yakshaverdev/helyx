@@ -83,7 +83,7 @@ defmodule Helyx.Tool.SessionRead do
   defp read(session, budget) do
     task =
       Task.async(fn ->
-        case Session.subscribe(session, tail: @tail) do
+        case Session.subscribe(session, tail: @tail, attends: false) do
           {:ok, snapshot, _ref} -> {:ok, render(session.id, snapshot, budget)}
           {:error, :session_not_found} -> read_saved(session, budget)
           {:error, reason} -> {:error, Coordinator.text(reason)}

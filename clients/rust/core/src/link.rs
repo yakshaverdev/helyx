@@ -1,4 +1,4 @@
-//! The link of a pairing (`docs/features/remote-hands.md`, "The link"): the
+//! The link of a pairing (ADR 0012): the
 //! address, the bootstrap token, the pin, the kind, and the name, as
 //! `helyx-pair:1:<base64url JSON {"a","t","p","k","n"}>`. The parse is pure
 //! and checks every field, so a bad link is refused before a connection. No

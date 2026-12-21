@@ -13,14 +13,16 @@ defmodule Helyx.Session.History do
           next: String.t() | nil
         }
 
-  def subscribe(opts) when is_list(opts) and length(opts) <= 3 do
+  def subscribe(opts) when is_list(opts) and length(opts) <= 4 do
     {after_opts, opts} = Enum.split_with(opts, &match?({:after, _}, &1))
-    {answers_opts, tail_opts} = Enum.split_with(opts, &match?({:answers, _}, &1))
+    {answers_opts, opts} = Enum.split_with(opts, &match?({:answers, _}, &1))
+    {attends_opts, tail_opts} = Enum.split_with(opts, &match?({:attends, _}, &1))
 
     with {:ok, tail} <- count(tail_opts, :tail, nil),
          {:ok, after_} <- after_seq(after_opts),
          {:ok, answers?} <- answers(answers_opts),
-         do: {:ok, {tail, after_, answers?}}
+         {:ok, attends?} <- attends(attends_opts),
+         do: {:ok, {tail, after_, answers?, attends?}}
   end
 
   def subscribe(_opts), do: {:error, :invalid_limit}
@@ -35,6 +37,10 @@ defmodule Helyx.Session.History do
   defp answers([]), do: {:ok, false}
   defp answers([{:answers, answers?}]) when is_boolean(answers?), do: {:ok, answers?}
   defp answers(_opts), do: {:error, :invalid_limit}
+
+  defp attends([]), do: {:ok, true}
+  defp attends([{:attends, attends?}]) when is_boolean(attends?), do: {:ok, attends?}
+  defp attends(_opts), do: {:error, :invalid_limit}
 
   def limit(opts), do: count(opts, :limit, @default_count)
 

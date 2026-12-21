@@ -104,7 +104,7 @@ defmodule Helyx.Subagent do
 
   # Product origin prevents skill/command expansion on model-authored prompts.
   defp ask(child, prompt) do
-    with {:ok, _snapshot, ref} <- Session.subscribe(child),
+    with {:ok, _snapshot, ref} <- Session.subscribe(child, attends: false),
          :ok <- Session.prompt(child, prompt, origin: %{kind: :product, id: child.id}) do
       await(child, ref, nil)
     else

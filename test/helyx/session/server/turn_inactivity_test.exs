@@ -197,6 +197,33 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     assert snapshot.turn == nil
   end
 
+  test "a subscriber with attends: false does not suppress the inactivity timer while attends: true does" do
+    core = start_core([SilentProvider], turn_inactivity_ms: 100)
+    {:ok, session} = start(core, model: "silent/hang", provider_opts: [notify: self()])
+    non_attending = watch(session, attends: false)
+    attending = watch(session, attends: true)
+
+    :ok = Session.prompt(session, "go")
+    assert_receive {:provider_pid, provider_pid}, wait_ms()
+    provider_ref = Process.monitor(provider_pid)
+
+    # While an attending subscriber is attached, the timer stays disarmed.
+    refute_receive {:DOWN, ^provider_ref, :process, ^provider_pid, _}, 220
+
+    # Once the attending subscriber detaches, the remaining attends: false subscriber
+    # does not suppress the inactivity deadline.
+    stop_watch(attending)
+
+    assert_receive {:DOWN, ^provider_ref, :process, ^provider_pid,
+                    {:shutdown, :turn_inactivity_timeout}},
+                   wait_ms()
+
+    stop_watch(non_attending)
+    assert :ok = Session.abort(session)
+    {:ok, snapshot, _ref} = Session.subscribe(session)
+    assert snapshot.turn == nil
+  end
+
   test "does not arm the inactivity timer while an ask is open", %{tmp_dir: dir} do
     core =
       start_core([Helyx.Test.Provider, Helyx.Test.Tool.Ask],

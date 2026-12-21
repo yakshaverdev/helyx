@@ -1,7 +1,18 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { createClientMemory, createTauriBridge, mapMenuId, mapSnapshot, observeTurn, type RawAppSnapshot } from "../lib/bridge";
+import {
+  OP_TIMEOUT_MARGIN_MS,
+  OP_TIMEOUT_MS,
+  createClientMemory,
+  createTauriBridge,
+  mapMenuId,
+  mapSnapshot,
+  observeTurn,
+  type RawAppSnapshot,
+} from "../lib/bridge";
 import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
 
@@ -83,6 +94,7 @@ describe("mapMenuId", () => {
     expect(mapMenuId("file.new_thread")).toBe("new_thread");
     expect(mapMenuId("edit.search_threads")).toBe("command_palette");
     expect(mapMenuId("view.diff_drawer")).toBe("diff_drawer");
+    expect(mapMenuId("view.terminal")).toBeNull();
     expect(mapMenuId("thread.aside")).toBe("side_chat");
     expect(mapMenuId("unknown.item")).toBeNull();
   });
@@ -632,6 +644,64 @@ describe("the Tauri bridge", () => {
     expect(s3.followed!.messages[0].ui_blocks).toEqual([
       { kind: "plan", text: "second", steps: [{ text: "a", done: true }] },
     ]);
+  });
+  it("aligns OP_TIMEOUT_MS with every >15 s deadline in test/fixtures/wire/bounds.json", () => {
+    const bounds = JSON.parse(
+      readFileSync(resolve(__dirname, "../../../../test/fixtures/wire/bounds.json"), "utf8"),
+    ) as { deadlines_ms: Record<string, number> };
+
+    const longDeadlines = Object.entries(bounds.deadlines_ms).filter(([, ms]) => ms > 15_000);
+    expect(Object.keys(OP_TIMEOUT_MS).sort()).toEqual(longDeadlines.map(([op]) => op).sort());
+    for (const [op, deadline] of longDeadlines) {
+      expect(OP_TIMEOUT_MS[op as keyof typeof OP_TIMEOUT_MS]).toBe(deadline + OP_TIMEOUT_MARGIN_MS);
+    }
+  });
+
+  it("uses extended server-aligned timeouts for long-deadline bridge calls", async () => {
+    vi.useFakeTimers();
+    eventListeners.clear();
+    const invokeMock = vi.mocked(invoke);
+    const origImpl = invokeMock.getMockImplementation()!;
+    let nextSend = 0;
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "get_snapshot") return raw;
+      calls.push({ command, args: args as Record<string, unknown> | undefined });
+      return ++nextSend;
+    });
+    try {
+      const bridge = createTauriBridge();
+      await bridge.getSnapshot();
+
+      // checkpointsRestore has a 220 s server deadline -> 235 s client timeout.
+      const restore = bridge.checkpointsRestore("s1", "t1");
+      await vi.advanceTimersByTimeAsync(220_000);
+      raw = { ...raw, revision: 2, replies: [{ send: 1, seq: 1, kind: "checkpoints_restore", turnId: "t1" }] };
+      emitEvent("helyx:state", 2);
+      await expect(restore).resolves.toBeUndefined();
+
+      // gitCommit has a 95 s server deadline -> 110 s client timeout.
+      const commit = bridge.gitCommit("/code/x", "feat: x", ["x"]);
+      await vi.advanceTimersByTimeAsync(95_000);
+      raw = { ...raw, revision: 3, replies: [{ send: 2, seq: 2, kind: "git_commit", sha: "abc1234" }] };
+      emitEvent("helyx:state", 3);
+      await expect(commit).resolves.toBe("abc1234");
+
+      // abortTurn has a 46 s server deadline -> 61 s client timeout.
+      const abort = bridge.abortTurn("s1");
+      await vi.advanceTimersByTimeAsync(46_000);
+      raw = { ...raw, revision: 4, outcomes: [{ send: 3, state: "ok", reason: null }] };
+      emitEvent("helyx:state", 4);
+      await expect(abort).resolves.toBeUndefined();
+
+      // Exceeding the extended timeout rejects cleanly.
+      const timedOut = bridge.sendMessage("s1", "why?", "aside");
+      const rejection = expect(timedOut).rejects.toThrow("Timed out waiting for server reply");
+      await vi.advanceTimersByTimeAsync(OP_TIMEOUT_MS["session.aside"]);
+      await rejection;
+    } finally {
+      invokeMock.mockImplementation(origImpl);
+      vi.useRealTimers();
+    }
   });
 });
 

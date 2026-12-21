@@ -2,8 +2,6 @@ defmodule Helyx.MobileBundleTest do
   # Signed JS bundles of the mobile app (ADR 0015 §8, ADR 0018).
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
-
   alias Helyx.MobileBundle
   alias Helyx.Transport.WebSocket
 
@@ -284,18 +282,6 @@ defmodule Helyx.MobileBundleTest do
 
     defp get(url), do: Req.get!(url, retry: false, decode_body: false, receive_timeout: 5_000)
 
-    defp health(url, body, token \\ nil, extra_headers \\ []) do
-      headers =
-        if(token, do: [{"authorization", "Bearer " <> token}], else: []) ++ extra_headers
-
-      Req.post!(url <> "/mobile/health",
-        json: body,
-        headers: headers,
-        retry: false,
-        receive_timeout: 5_000
-      )
-    end
-
     test "no bundle service answers 404", %{core: core} do
       url = listen(core, [])
       assert get(url <> "/mobile/manifest.json").status == 404
@@ -339,102 +325,15 @@ defmodule Helyx.MobileBundleTest do
       assert get(url <> "/mobile/bundles/9.9.9").status == 404
       assert get(url <> "/mobile/bundles/..%2Fstate.json").status == 404
       assert get(url <> "/mobile/other").status == 404
-      assert get(url <> "/mobile/health").status == 405
-    end
+      assert get(url <> "/mobile/health").status == 404
 
-    test "health reports promote and roll back", %{core: core, server: server} do
-      url = listen(core, mobile_bundle: server)
-      {:ok, _entry} = publish(server, "1.0.0")
+      assert Req.post!(url <> "/mobile/health",
+               json: %{version: "1.0.0", status: "healthy"},
+               retry: false,
+               receive_timeout: 5_000
+             ).status == 404
 
-      response = health(url, %{version: "1.0.0", status: "healthy"})
-      assert response.status == 200
-      assert response.body["last_known_good"] == "1.0.0"
-
-      {:ok, _entry} = publish(server, "1.1.0")
-      response = health(url, %{version: "1.1.0", status: "failed", reason: "red screen"})
-      assert response.status == 200
-      assert response.body["active"] == "1.0.0"
-      assert response.body["failures"] == %{"1.1.0" => "red screen"}
-
-      assert health(url, %{version: "2.0.0", status: "healthy"}).status == 404
-      assert health(url, %{version: "1.0.0", status: "fine"}).status == 400
-      assert health(url, %{version: "1.0.0", status: "failed", reason: 1}).status == 400
-      assert health(url, %{version: "1.0.0", reason: String.duplicate("x", 5_000)}).status == 413
-    end
-
-    test "a health token guards the reports", %{core: core, server: server} do
-      url = listen(core, mobile_bundle: server, mobile_bundle_token: "secret")
-      {:ok, _entry} = publish(server, "1.0.0")
-
-      assert health(url, %{version: "1.0.0", status: "healthy"}).status == 401
-      assert health(url, %{version: "1.0.0", status: "healthy"}, "wrong").status == 401
-      assert health(url, %{version: "1.0.0", status: "healthy"}, "secret").status == 200
-      assert get(url <> "/mobile/manifest.json").status == 200
-    end
-
-    test "the public listener with no health token refuses reports", %{server: server} do
-      {:ok, _entry} = publish(server, "1.0.0")
-      body = JSON.encode!(%{version: "1.0.0", status: "healthy"})
-
-      conn =
-        Plug.Test.conn(:post, "/mobile/health", body)
-        |> MobileBundle.Plug.call(%{server: server, key: nil, listener: :public})
-
-      assert conn.status == 401
       assert %{last_known_good: nil} = MobileBundle.status(server)
-    end
-
-    test "loopback health report with an Origin header is refused without a token", %{
-      core: core,
-      server: server
-    } do
-      url = listen(core, mobile_bundle: server)
-      {:ok, _entry} = publish(server, "1.0.0")
-
-      resp =
-        health(url, %{version: "1.0.0", status: "healthy"}, nil, [
-          {"origin", "https://evil.example"}
-        ])
-
-      assert resp.status == 401
-      assert %{last_known_good: nil} = MobileBundle.status(server)
-
-      # Without Origin on loopback, tokenless health report succeeds.
-      assert health(url, %{version: "1.0.0", status: "healthy"}).status == 200
-      assert %{last_known_good: "1.0.0"} = MobileBundle.status(server)
-    end
-
-    test "non-loopback bind IP refuses unauthenticated health reports", %{
-      core: core,
-      server: server
-    } do
-      {:ok, _entry} = publish(server, "1.0.0")
-
-      {url_no_token, _log} =
-        with_log(fn ->
-          listen(core, ip: {0, 0, 0, 0}, token: "ws-secret", mobile_bundle: server)
-        end)
-
-      assert health(url_no_token, %{version: "1.0.0", status: "healthy"}).status == 401
-      assert %{last_known_good: nil} = MobileBundle.status(server)
-
-      # With a mobile_bundle_token configured, valid Bearer auth is accepted on non-loopback.
-      {url_with_token, _log} =
-        with_log(fn ->
-          listen(core,
-            ip: {0, 0, 0, 0},
-            token: "ws-secret",
-            mobile_bundle: server,
-            mobile_bundle_token: "health-secret"
-          )
-        end)
-
-      assert health(url_with_token, %{version: "1.0.0", status: "healthy"}).status == 401
-
-      assert health(url_with_token, %{version: "1.0.0", status: "healthy"}, "health-secret").status ==
-               200
-
-      assert %{last_known_good: "1.0.0"} = MobileBundle.status(server)
     end
 
     test "signs /ota/manifest and rollback directives when an RSA key is configured", %{
@@ -544,9 +443,6 @@ defmodule Helyx.MobileBundleTest do
     end
 
     test "invalid options", %{core: core} do
-      assert WebSocket.start_link(core: core, port: 0, mobile_bundle_token: "t") ==
-               {:error, :invalid_options}
-
       assert WebSocket.start_link(core: core, port: 0, mobile_bundle: "x") ==
                {:error, :invalid_options}
     end

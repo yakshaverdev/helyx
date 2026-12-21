@@ -689,3 +689,43 @@ defmodule Helyx.Tool.BashTest do
     assert message =~ "perl"
   end
 end
+
+defmodule Helyx.Tool.Bash.EnvTest do
+  # Mutates VM environment variables to verify secret stripping.
+  use ExUnit.Case, async: false
+
+  @moduletag :tmp_dir
+
+  setup do
+    Helyx.Test.Hands.fake()
+    :ok
+  end
+
+  defp put_env(name, value) do
+    old = System.get_env(name)
+    System.put_env(name, value)
+
+    on_exit(fn ->
+      if old, do: System.put_env(name, old), else: System.delete_env(name)
+    end)
+  end
+
+  test "strips provider and server secret env vars while preserving benign vars", %{tmp_dir: dir} do
+    put_env("OPENAI_API_KEY", "sk-test-secret")
+    put_env("HELYX_SERVER_TOKEN", "helyx-secret-token")
+    put_env("HELYX_CUSTOM_SECRET", "custom-secret")
+    put_env("MY_SERVICE_SECRET_KEY", "service-secret")
+    put_env("HELYX_TEST_BENIGN", "keep-me")
+
+    command =
+      ~s(printf 'OPENAI=%s\nSERVER=%s\nCUSTOM=%s\nSVC=%s\nBENIGN=%s\nPATH_SET=%s\n' ) <>
+        ~s("${OPENAI_API_KEY:-unset}" "${HELYX_SERVER_TOKEN:-unset}" ) <>
+        ~s("${HELYX_CUSTOM_SECRET:-unset}" "${MY_SERVICE_SECRET_KEY:-unset}" ) <>
+        ~s("${HELYX_TEST_BENIGN:-unset}" "${PATH:+yes}")
+
+    assert {:ok, output} = Helyx.Tool.Bash.run(%{"command" => command}, dir)
+
+    assert output ==
+             "OPENAI=unset\nSERVER=unset\nCUSTOM=unset\nSVC=unset\nBENIGN=keep-me\nPATH_SET=yes\n"
+  end
+end

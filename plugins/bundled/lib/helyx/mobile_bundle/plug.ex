@@ -6,24 +6,16 @@ defmodule Helyx.MobileBundle.Plug do
       the manifest of the active bundle, or 404 when none is published.
     * `GET /mobile/bundles/<version>`: the bundle as `application/javascript`,
       with the `x-helyx-sha256` and `x-helyx-signature` headers, or 404.
-    * `POST /mobile/health` with `{"version", "status": "healthy" | "failed",
-      "reason"}`, at most 4,096 bytes: records the report and answers the status.
 
   Both listeners serve the two `GET` routes without a credential: a bundle is
   not a secret, and the client obtains the signed manifest over the
   authenticated TLS-pinned WebSocket, pins the server's Ed25519 signing key on
   first verified manifest, and checks downloaded bundles against the signed
-  SHA-256. A health report can roll the active bundle back, so it needs a
-  credential: with a health token, an `Authorization: Bearer <token>` header on
-  either listener; with no health token, only a loopback-bound main listener
-  accepts a report when no `Origin` header is present, and non-loopback or
-  public listeners (and requests carrying an `Origin` header) answer 401.
+  SHA-256. Bundle health reports go over the authenticated WebSocket
+  (`mobile.health`).
   """
 
   import Plug.Conn
-
-  @max_body 4_096
-  @max_reason 1_024
 
   @doc false
   def call(conn, config) do
@@ -78,24 +70,8 @@ defmodule Helyx.MobileBundle.Plug do
     end
   end
 
-  defp route(%{method: "POST"} = conn, ["mobile", "health"], config) do
-    with :ok <- authorized(conn, config),
-         {:ok, body, conn} <- read_body(conn, length: @max_body, read_timeout: 15_000),
-         {:ok, version, health} <- report(body) do
-      case Helyx.MobileBundle.report_health(config.server, version, health) do
-        {:ok, status} -> json(conn, 200, status)
-        {:error, :not_found} -> empty(conn, 404)
-      end
-    else
-      :unauthorized -> empty(conn, 401)
-      {:more, _partial, conn} -> empty(conn, 413)
-      _ -> empty(conn, 400)
-    end
-  end
-
   defp route(conn, ["mobile", "manifest.json"], _config), do: not_allowed(conn, "GET")
   defp route(conn, ["mobile", "bundles", _version], _config), do: not_allowed(conn, "GET")
-  defp route(conn, ["mobile", "health"], _config), do: not_allowed(conn, "POST")
   defp route(conn, _path, _config), do: empty(conn, 404)
 
   defp expo(conn, manifest, config) do
@@ -182,40 +158,6 @@ defmodule Helyx.MobileBundle.Plug do
     end
   rescue
     Plug.Conn.InvalidQueryError -> :bad_request
-  end
-
-  defp authorized(conn, %{key: nil, listener: :loopback, loopback?: true}) do
-    if get_req_header(conn, "origin") == [], do: :ok, else: :unauthorized
-  end
-
-  defp authorized(_conn, %{key: nil}), do: :unauthorized
-
-  defp authorized(conn, %{key: key}) do
-    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
-         true <- Plug.Crypto.secure_compare(:crypto.hash(:sha256, token), key.()) do
-      :ok
-    else
-      _ -> :unauthorized
-    end
-  end
-
-  defp report(body) do
-    case Helyx.JSON.decode(body) do
-      {:ok, %{"version" => version, "status" => "healthy"}} when is_binary(version) ->
-        {:ok, version, :healthy}
-
-      {:ok, %{"version" => version, "status" => "failed"} = report} when is_binary(version) ->
-        case Map.get(report, "reason", "") do
-          reason when is_binary(reason) and byte_size(reason) <= @max_reason ->
-            {:ok, version, {:failed, reason}}
-
-          _ ->
-            :error
-        end
-
-      _ ->
-        :error
-    end
   end
 
   defp json(conn, status, body) do

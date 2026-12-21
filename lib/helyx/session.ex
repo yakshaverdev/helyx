@@ -159,7 +159,9 @@ defmodule Helyx.Session do
   Subscribes the caller to the session's events, delivered as
   `{:helyx_event, event}`, and returns `{:ok, snapshot, ref}`, where `ref` is
   the caller's monitor of the session process. With `answers: true` the caller
-  can answer asks (`answer/3`). One end signal, `{:DOWN, ref, :process, pid,
+  can answer asks (`answer/3`). With `attends: false` (default `true`) the
+  subscription does not count as an attending client for the turn inactivity
+  deadline. One end signal, `{:DOWN, ref, :process, pid,
   reason}`, follows the last event. With `tail: n` the snapshot holds the newest
   messages only, and with `after: {instance_id, seq}` the result is
   `{:ok, {:replay, events}, ref}` when the ring serves the interval, else the
