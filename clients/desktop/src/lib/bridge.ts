@@ -743,7 +743,7 @@ export function createTauriBridge(): Bridge {
 
   function waitFor<T>(
     check: (raw: RawAppSnapshot) => T | undefined,
-    timeoutMs = DEFAULT_WAIT_MS,
+    timeoutMs: number | null = DEFAULT_WAIT_MS,
   ): Promise<T> {
     if (latestRaw) {
       const immediate = check(latestRaw);
@@ -752,16 +752,19 @@ export function createTauriBridge(): Bridge {
     return new Promise<T>((resolve, reject) => {
       const { release, ready } = acquireStateListener();
       ready.catch(() => {});
-      const timer = setTimeout(() => {
-        const index = waiters.indexOf(onSnap);
-        if (index !== -1) waiters.splice(index, 1);
-        release();
-        reject(new Error("Timed out waiting for server reply"));
-      }, timeoutMs);
+      const timer =
+        timeoutMs === null
+          ? null
+          : setTimeout(() => {
+              const index = waiters.indexOf(onSnap);
+              if (index !== -1) waiters.splice(index, 1);
+              release();
+              reject(new Error("Timed out waiting for server reply"));
+            }, timeoutMs);
       const onSnap = (raw: RawAppSnapshot) => {
         const hit = check(raw);
         if (hit !== undefined) {
-          clearTimeout(timer);
+          if (timer !== null) clearTimeout(timer);
           release();
           resolve(hit);
         } else {
@@ -773,10 +776,14 @@ export function createTauriBridge(): Bridge {
     });
   }
 
-  async function waitOutcome(send: number, timeoutMs = DEFAULT_WAIT_MS): Promise<void> {
+  async function waitOutcome(send: number, timeoutMs: number | null = DEFAULT_WAIT_MS): Promise<void> {
     const out = await waitFor((raw) => {
       const hit = raw.outcomes.find((o) => o.send === send && o.state !== "pending");
-      return hit;
+      if (hit) return hit;
+      if (timeoutMs === null && raw.connection !== "connected") {
+        return { send, state: "failed" as const, reason: "Connection closed" };
+      }
+      return undefined;
     }, timeoutMs);
     if (out.state === "failed") {
       throw new Error(out.reason ?? "Request failed");
@@ -847,7 +854,7 @@ export function createTauriBridge(): Bridge {
         prompt: r.prompt || null,
         ...(r.effort ? { effort: r.effort } : {}),
       });
-      await waitOutcome(send);
+      await waitOutcome(send, null);
       const next = await waitFor((raw) =>
         raw.followed && raw.followed !== before ? raw.followed : undefined,
       );
@@ -856,7 +863,7 @@ export function createTauriBridge(): Bridge {
     },
     resumeSession: async (session) => {
       const send = await invoke<number>("resume_session", { sessionId: session });
-      await waitOutcome(send);
+      await waitOutcome(send, null);
     },
     sendMessage: async (session, text, delivery) => {
       const send = await invoke<number>("send_message", {

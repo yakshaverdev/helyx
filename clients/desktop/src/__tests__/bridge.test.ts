@@ -698,6 +698,19 @@ describe("the Tauri bridge", () => {
       const rejection = expect(timedOut).rejects.toThrow("Timed out waiting for server reply");
       await vi.advanceTimersByTimeAsync(OP_TIMEOUT_MS["session.aside"]);
       await rejection;
+
+      // startSession and resumeSession have no fixed server deadline: wait past 30 s until settled or disconnected.
+      const resumed = bridge.resumeSession("s2");
+      await vi.advanceTimersByTimeAsync(120_000);
+      raw = { ...raw, revision: 5, outcomes: [{ send: 5, state: "ok", reason: null }] };
+      emitEvent("helyx:state", 5);
+      await expect(resumed).resolves.toBeUndefined();
+
+      const started = bridge.startSession({ cwd: "/code/x", model: "fake/echo", prompt: "" });
+      await vi.advanceTimersByTimeAsync(120_000);
+      raw = { ...raw, revision: 6, connection: "disconnected" };
+      emitEvent("helyx:state", 6);
+      await expect(started).rejects.toThrow("Connection closed");
     } finally {
       invokeMock.mockImplementation(origImpl);
       vi.useRealTimers();

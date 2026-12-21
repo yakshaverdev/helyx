@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HEALTHY_MS, OtaController, checkManifest, matchesAsset, compareVersions, healthUrlOf, manifestUrlOf, parseManifest, pinnedKeyFor, type KeyValue, type UpdatesRuntime } from "../lib/ota";
+import { HEALTHY_MS, OtaController, checkManifest, matchesAsset, compareVersions, manifestUrlOf, parseManifest, pinnedKeyFor, type KeyValue, type UpdatesRuntime } from "../lib/ota";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -145,48 +145,48 @@ describe("signed manifests and health reports", () => {
   });
 
   function reporting(storage = memory()) {
-    const posts: { url: string; body: unknown }[] = [];
+    const reports: unknown[] = [];
     const ota = new OtaController({
       storage,
       updates: runtime(),
       manifestUrl: () => manifestUrlOf("studio", 7878),
       fetchJson: async () => ({}),
-      healthUrl: () => healthUrlOf("studio", 7878),
-      postJson: async (url, body) => void posts.push({ url, body }),
+      canReportHealth: () => true,
+      sendHealth: async (body) => void reports.push(body),
       setTimer: () => 0,
       clearTimer: () => {},
     });
-    return { ota, posts };
+    return { ota, reports };
   }
 
   it("reports a healthy bundle", async () => {
-    const { ota, posts } = reporting();
+    const { ota, reports } = reporting();
     await ota.markHealthy();
-    await vi.waitFor(() => expect(posts).toHaveLength(1));
-    expect(posts[0]).toEqual({ url: "https://studio:7878/mobile/health", body: { version: "1.0.0", status: "healthy" } });
+    await vi.waitFor(() => expect(reports).toHaveLength(1));
+    expect(reports[0]).toEqual({ version: "1.0.0", status: "healthy" });
   });
 
   it("reports a failed bundle when safe mode starts", async () => {
     const storage = memory();
     await reporting(storage).ota.boot();
     await reporting(storage).ota.boot();
-    const { ota, posts } = reporting(storage);
+    const { ota, reports } = reporting(storage);
     expect((await ota.boot()).safeMode).toBe(true);
-    await vi.waitFor(() => expect(posts).toHaveLength(1));
-    expect(posts[0].body).toEqual({ version: "1.0.0", status: "failed", reason: "2 launches did not get healthy" });
+    await vi.waitFor(() => expect(reports).toHaveLength(1));
+    expect(reports[0]).toEqual({ version: "1.0.0", status: "failed", reason: "2 launches did not get healthy" });
   });
 
   it("does not report a roll back as healthy, and never throws", async () => {
-    const { ota, posts } = reporting();
+    const { ota, reports } = reporting();
     await ota.rollBack();
-    expect(posts).toEqual([]);
+    expect(reports).toEqual([]);
     const offline = new OtaController({
       storage: memory(),
       updates: runtime(),
       manifestUrl: () => null,
       fetchJson: async () => ({}),
-      healthUrl: () => "https://studio:7878/mobile/health",
-      postJson: async () => {
+      canReportHealth: () => true,
+      sendHealth: async () => {
         throw new Error("offline");
       },
       setTimer: () => 0,
@@ -196,7 +196,7 @@ describe("signed manifests and health reports", () => {
     expect(await controller().ota.reportHealth("healthy")).toBe(false);
   });
 
-  it("serves the manifest and the health report under /mobile", () => {
+  it("serves the manifest under /mobile", () => {
     expect(manifestUrlOf("::1", 7878)).toBe("https://[::1]:7878/mobile/manifest.json");
   });
 
@@ -210,7 +210,7 @@ describe("signed manifests and health reports", () => {
     await second.ota.markCleanBackground();
     expect((await controller(storage).ota.boot()).safeMode).toBe(false);
 
-    const posts: unknown[] = [];
+    const reports: unknown[] = [];
     const embeddedStorage = memory();
     const embeddedRuntime: UpdatesRuntime = { ...runtime("0.1.0"), isEmbedded: () => true };
     const makeEmbedded = () =>
@@ -219,15 +219,15 @@ describe("signed manifests and health reports", () => {
         updates: embeddedRuntime,
         manifestUrl: () => manifestUrlOf("studio", 7878),
         fetchJson: async () => ({}),
-        healthUrl: () => healthUrlOf("studio", 7878),
-        postJson: async (_url, body) => void posts.push(body),
+        canReportHealth: () => true,
+        sendHealth: async (body) => void reports.push(body),
         setTimer: () => 0,
         clearTimer: () => {},
       });
     await makeEmbedded().boot();
     await makeEmbedded().boot();
     expect((await makeEmbedded().boot()).safeMode).toBe(true);
-    expect(posts).toEqual([]);
+    expect(reports).toEqual([]);
   });
 
   it("pins the server signing key on first manifest and rejects a different key", async () => {

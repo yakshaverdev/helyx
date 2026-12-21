@@ -14,6 +14,9 @@ defmodule Helyx.Tool.Bash do
   @secret_env_names MapSet.new([
                       "OPENAI_API_KEY",
                       "ANTHROPIC_API_KEY",
+                      "ANTHROPIC_AUTH_TOKEN",
+                      "CLAUDE_CODE_OAUTH_TOKEN",
+                      "AWS_SECRET_ACCESS_KEY",
                       "GEMINI_API_KEY",
                       "GOOGLE_API_KEY",
                       "OPENROUTER_API_KEY",
@@ -50,6 +53,9 @@ defmodule Helyx.Tool.Bash do
   the command could not start or timed out. stdin is `/dev/null`, and the
   call returns when stdout closes, so a background child that keeps stdout
   open holds the call until it exits.
+
+  Known provider and server secret environment variables are unset in the child
+  environment as defense in depth (not OS isolation).
   """
 
   @behaviour Helyx.Tool
