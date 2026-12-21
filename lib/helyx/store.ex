@@ -19,7 +19,7 @@ defmodule Helyx.Store do
   alias Helyx.Sessions.Summary
   alias Helyx.Store.Codec
 
-  @schema_version 2
+  @schema_version 3
   @export_version 1
   @default_search_limit 20
   @max_search_limit 100
@@ -96,6 +96,27 @@ defmodule Helyx.Store do
    WHERE NEW.type = 'message' AND json_extract(NEW.payload, '$.role') IN ('user', 'assistant');
 
   PRAGMA user_version = 2;
+  """
+
+  # Version 3: deduplicate legacy duplicate message IDs and enforce uniqueness
+  # per session so retried appends are idempotent without an extra lookup.
+  @message_id_index_sql """
+  DELETE FROM session_entries
+  WHERE type = 'message'
+    AND json_extract(payload, '$.id') IS NOT NULL
+    AND seq NOT IN (
+      SELECT MIN(seq)
+      FROM session_entries
+      WHERE type = 'message'
+        AND json_extract(payload, '$.id') IS NOT NULL
+      GROUP BY session_id, json_extract(payload, '$.id')
+    );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_session_entries_session_msg_id
+    ON session_entries (session_id, json_extract(payload, '$.id'))
+    WHERE type = 'message' AND json_extract(payload, '$.id') IS NOT NULL;
+
+  PRAGMA user_version = 3;
   """
 
   @enforce_keys [:store, :dir, :session_id]
@@ -280,26 +301,6 @@ defmodule Helyx.Store do
     else
       {:error, :invalid_id}
     end
-  end
-
-  @doc "Returns the subset of `message_ids` already stored for `session_id`."
-  @spec existing_message_ids(server_or_db(), String.t(), [String.t()]) ::
-          {:ok, MapSet.t(String.t())} | {:error, term()}
-  def existing_message_ids(_store_or_db, _session_id, []), do: {:ok, MapSet.new()}
-
-  def existing_message_ids(db, session_id, message_ids)
-      when is_reference(db) and is_binary(session_id) and is_list(message_ids),
-      do: do_existing_message_ids(db, session_id, JSON.encode!(message_ids))
-
-  def existing_message_ids(store, session_id, message_ids)
-      when is_binary(session_id) and is_list(message_ids) do
-    ids_json = JSON.encode!(message_ids)
-
-    read(
-      store,
-      fn db, _dir -> do_existing_message_ids(db, session_id, ids_json) end,
-      {:existing_message_ids, session_id, ids_json}
-    )
   end
 
   @doc "Appends one completed message to the session."
@@ -633,10 +634,6 @@ defmodule Helyx.Store do
     {:reply, do_delete_session(state.db, id), state}
   end
 
-  def handle_call({:existing_message_ids, session_id, ids_json}, _from, state) do
-    {:reply, do_existing_message_ids(state.db, session_id, ids_json), state}
-  end
-
   def handle_call({:load_session, store, id, cwd}, _from, state) do
     {:reply, do_load_session(state.db, store, state.dir, id, cwd), state}
   end
@@ -779,7 +776,15 @@ defmodule Helyx.Store do
     with :ok <- Sqlite3.execute(db, @schema_sql), do: migrate(db, 1)
   end
 
-  defp migrate(db, 1), do: transaction(db, fn -> Sqlite3.execute(db, @search_sql) end)
+  defp migrate(db, 1) do
+    with :ok <- transaction(db, fn -> Sqlite3.execute(db, @search_sql) end), do: migrate(db, 2)
+  end
+
+  defp migrate(db, 2) do
+    with :ok <- transaction(db, fn -> Sqlite3.execute(db, @message_id_index_sql) end),
+         do: migrate(db, 3)
+  end
+
   defp migrate(_db, @schema_version), do: :ok
   defp migrate(_db, version), do: {:error, {:unknown_version, version}}
 
@@ -799,7 +804,13 @@ defmodule Helyx.Store do
   defp prepare_stmts(db) do
     specs = [
       {:insert_entry,
-       "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, ?2, ?3, ?4)"},
+       """
+       INSERT INTO session_entries (session_id, type, timestamp, payload)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT (session_id, json_extract(payload, '$.id'))
+       WHERE type = 'message' AND json_extract(payload, '$.id') IS NOT NULL
+       DO NOTHING
+       """},
       {:update_model, "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3"},
       {:update_prompt,
        "UPDATE sessions SET prompt = COALESCE(prompt, ?1), updated_at = ?2 WHERE id = ?3"},
@@ -922,8 +933,16 @@ defmodule Helyx.Store do
   defp entry_meta_update(_type, _payload), do: :touch
 
   defp insert_entry(db, stmts, session_id, type, payload, meta, ts, now) do
-    with :ok <- run_stmt(db, stmts.insert_entry, [session_id, type, ts, payload]) do
-      update_session_meta(db, stmts, session_id, meta, now)
+    case run_stmt(db, stmts.insert_entry, [session_id, type, ts, payload]) do
+      :ok ->
+        case Sqlite3.changes(db) do
+          {:ok, 0} -> :ok
+          {:ok, _} -> update_session_meta(db, stmts, session_id, meta, now)
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:error, reason} ->
+        if foreign_key_error?(reason), do: {:error, :not_found}, else: {:error, reason}
     end
   end
 
@@ -960,20 +979,6 @@ defmodule Helyx.Store do
       end
     else
       {:error, :invalid_id}
-    end
-  end
-
-  defp do_existing_message_ids(db, session_id, ids_json) do
-    sql = """
-    SELECT DISTINCT json_extract(payload, '$.id') FROM session_entries
-    WHERE session_id = ?1
-      AND type = 'message'
-      AND json_extract(payload, '$.id') IN (SELECT value FROM json_each(?2))
-    """
-
-    case query_all(db, sql, [session_id, ids_json]) do
-      {:ok, rows} -> {:ok, MapSet.new(rows, fn [id] -> id end)}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -1554,4 +1559,9 @@ defmodule Helyx.Store do
         String.contains?(reason, "PRIMARY KEY")
 
   defp constraint_error?(_reason), do: false
+
+  defp foreign_key_error?(reason) when is_binary(reason),
+    do: String.contains?(reason, "FOREIGN KEY constraint failed")
+
+  defp foreign_key_error?(_reason), do: false
 end

@@ -409,103 +409,53 @@ defmodule Helyx.Session.PersistenceTest do
 
   @tag :tmp_dir
   @tag capture_log: true
-  test "killing the Store mid-session recovers persistence and flushes missed entries in order after restart",
-       %{core: core, tmp_dir: dir} do
-    {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-    {:ok, %{persisting: true}, _} = Session.subscribe(session)
+  test "killing the Store right before the final assistant message still persists it before idle unload",
+       %{tmp_dir: dir} do
+    alias Helyx.Test.{Connected, Idle}
 
-    :ok = Session.prompt(session, "before crash")
-    assert stop_reason(collect_until(:turn_end)) == :end_turn
+    core = start_core([Connected], sessions_dir: dir)
+    Process.register(self(), Connected.controller(core))
+
+    {:ok, session} = Session.start(core, model: "conn/hang", sessions_dir: dir)
+    watcher = Idle.watch(session)
+
+    :ok = Session.prompt(session, "final prompt")
+    assert_receive {:conn, :init, proc, {"hang", _tools, _opts}}
+    assert_receive {:conn, :turn, ^proc, {:turn, turn_id, _context}}
+    assert_receive {:helyx_event, %Event{type: :message_update, data: %{text_delta: "so far"}}}
 
     store_name = Helyx.Core.store(core)
     store_pid = Process.whereis(store_name)
     assert is_pid(store_pid)
 
-    # Suspend Core so Store stays down across a full turn and model switch, then kill Store.
-    :ok = :sys.suspend(core)
+    # Kill Store right before the final assistant message is persisted, and immediately
+    # finish the turn without waiting for a manual restart check or a subsequent prompt.
+    ref = Process.monitor(store_pid)
+    Process.exit(store_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
 
-    try do
-      ref = Process.monitor(store_pid)
-      Process.exit(store_pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
-      assert Process.whereis(store_name) == nil
-
-      # Turn and model change run while Store is down: session lives and buffers all entry types.
-      :ok = Session.prompt(session, "during outage")
-      events = collect_until(:turn_end)
-      assert stop_reason(events) == :end_turn
-
-      assert [
-               %{
-                 text:
-                   "the session store could not be written; saving is temporarily paused until the store recovers"
-               }
-             ] = notices(events)
-
-      :ok = Session.set_model(session, "test/transcript")
-
-      assert_receive {:helyx_event,
-                      %Event{type: :model_change, data: %{model: "test/transcript"}}}
-
-      assert {:ok, %{persisting: false}, _} = Session.subscribe(session)
-    after
-      :ok = :sys.resume(core)
-    end
-
-    # Wait for Core to restart Store under its :one_for_one supervision strategy.
-    wait_until(fn ->
-      pid = Process.whereis(store_name)
-      is_pid(pid) and pid != store_pid and Process.alive?(pid)
-    end)
-
-    # Next turn recovers the handle, flushes the missed messages and model_change, and resumes saving.
-    :ok = Session.prompt(session, "after recovery")
+    send(proc, {:finish, turn_id})
     events = collect_until(:turn_end)
     assert stop_reason(events) == :end_turn
-    assert [%{text: "the session store recovered; saving resumed"}] = notices(events)
-    assert {:ok, %{persisting: true}, _} = Session.subscribe(session)
+    assert notices(events) == []
 
-    # Killing Store while Core is running also recovers seamlessly on the next turn.
-    restarted_pid = Process.whereis(store_name)
-    ref2 = Process.monitor(restarted_pid)
-    Process.exit(restarted_pid, :kill)
-    assert_receive {:DOWN, ^ref2, :process, ^restarted_pid, :killed}
-
-    wait_until(fn ->
-      pid = Process.whereis(store_name)
-      is_pid(pid) and pid != restarted_pid and Process.alive?(pid)
-    end)
-
-    :ok = Session.prompt(session, "after second restart")
-    assert stop_reason(collect_until(:turn_end)) == :end_turn
-    assert {:ok, %{persisting: true}, _} = Session.subscribe(session)
+    # Let the session idle-unload without sending another prompt.
+    Idle.set_idle(session)
+    mon = Idle.monitor(session)
+    send(watcher, :stop)
+    assert Idle.down(mon) == {:shutdown, :idle}
 
     assert {:ok, resumed} = Helyx.Store.load_session(store_name, session.id, File.cwd!())
-    assert resumed.model == "test/transcript"
 
-    user_texts =
-      for %Helyx.Message{role: :user} = m <- resumed.messages, do: Helyx.Message.text(m)
-
-    assert user_texts == [
-             "before crash",
-             "during outage",
-             "after recovery",
-             "after second restart"
+    assert Enum.map(resumed.messages, &{&1.role, Helyx.Message.text(&1)}) == [
+             {:user, "final prompt"},
+             {:assistant, "so far"}
            ]
-
-    assert length(resumed.messages) == 8
-
-    assert {:ok, entries} = Helyx.Store.list_entries(store_name, session_id: session.id)
-
-    assert Enum.any?(
-             entries,
-             &(&1.type == "model_change" and &1.payload["model"] == "test/transcript")
-           )
   end
 
   @tag :tmp_dir
   @tag capture_log: true
-  test "deleting a session during a Store outage stops saving instead of resurrecting it",
+  test "a deleted session is not resurrected when Store restarts and stops saving",
        %{core: core, tmp_dir: dir} do
     {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
     {:ok, %{persisting: true}, _} = Session.subscribe(session)
@@ -515,29 +465,16 @@ defmodule Helyx.Session.PersistenceTest do
 
     store_name = Helyx.Core.store(core)
     store_pid = Process.whereis(store_name)
-
-    :ok = :sys.suspend(core)
-
-    try do
-      ref = Process.monitor(store_pid)
-      Process.exit(store_pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
-
-      :ok = Session.prompt(session, "during outage")
-      events = collect_until(:turn_end)
-      assert stop_reason(events) == :end_turn
-      assert [%{text: _paused}] = notices(events)
-      assert {:ok, %{persisting: false}, _} = Session.subscribe(session)
-    after
-      :ok = :sys.resume(core)
-    end
+    ref = Process.monitor(store_pid)
+    Process.exit(store_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
 
     wait_until(fn ->
       pid = Process.whereis(store_name)
       is_pid(pid) and pid != store_pid and Process.alive?(pid)
     end)
 
-    # Explicitly delete the session before the next write attempts recovery.
+    # Explicitly delete the session before the next write runs against the restarted Store.
     assert :ok = Helyx.Store.delete_session(store_name, session.id)
 
     :ok = Session.prompt(session, "after delete")
@@ -549,8 +486,7 @@ defmodule Helyx.Session.PersistenceTest do
                text:
                  "the session was removed from the store; the rest of this session is not saved"
              }
-           ] =
-             notices(events)
+           ] = notices(events)
 
     assert {:ok, %{persisting: false}, _} = Session.subscribe(session)
     assert {:error, :not_found} = Helyx.Store.find(store_name, session.id)
@@ -561,6 +497,52 @@ defmodule Helyx.Session.PersistenceTest do
     assert stop_reason(events) == :end_turn
     assert notices(events) == []
     assert {:error, :not_found} = Helyx.Store.find(store_name, session.id)
+  end
+
+  @tag :tmp_dir
+  @tag capture_log: true
+  test "a permanently unavailable Store transitions cleanly to stopped saving with a notice",
+       %{core: core, tmp_dir: dir} do
+    {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
+    {:ok, %{persisting: true}, _} = Session.subscribe(session)
+
+    :ok = Session.prompt(session, "before outage")
+    assert stop_reason(collect_until(:turn_end)) == :end_turn
+
+    store_name = Helyx.Core.store(core)
+    store_pid = Process.whereis(store_name)
+    assert is_pid(store_pid)
+
+    # Suspend Core so Store stays down past the bounded retry window.
+    :ok = :sys.suspend(core)
+
+    try do
+      ref = Process.monitor(store_pid)
+      Process.exit(store_pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
+      assert Process.whereis(store_name) == nil
+
+      :ok = Session.prompt(session, "during outage")
+      events = collect_until(:turn_end)
+      assert stop_reason(events) == :end_turn
+
+      assert [
+               %{
+                 text:
+                   "the session store could not be written; the rest of this session is not saved"
+               }
+             ] = notices(events)
+
+      assert {:ok, %{persisting: false}, _} = Session.subscribe(session)
+
+      # Subsequent turns stay unsaved without repeating the notice.
+      :ok = Session.prompt(session, "still during outage")
+      events = collect_until(:turn_end)
+      assert stop_reason(events) == :end_turn
+      assert notices(events) == []
+    after
+      :ok = :sys.resume(core)
+    end
   end
 
   defp notices(events), do: for(%Event{type: :notice, data: data} <- events, do: data)
