@@ -35,12 +35,16 @@ defmodule Helyx.Tool.Write do
       content = args["content"]
       full = Path.expand(path, cwd)
 
-      with :ok <- regular_or_missing(full),
+      with :ok <- Helyx.ProtectedPath.check(full),
+           :ok <- regular_or_missing(full),
            old = old_text(full),
            :ok <- File.mkdir_p(Path.dirname(full)),
            :ok <- File.write(full, content) do
         {:ok, "Wrote #{path}", [diff(path, old, content)]}
       else
+        {:error, reason} when is_binary(reason) ->
+          {:error, "cannot write #{path}: #{reason}"}
+
         {:error, {:not_regular, type}} ->
           {:error, "cannot write #{path}: not a regular file (#{type})"}
 
