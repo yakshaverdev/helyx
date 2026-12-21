@@ -256,7 +256,7 @@ export const codingAgent: Product = {
       },
     },
     { id: "code.changes", title: "Open Changes", shortcut: "⌘D", menu: ["diff_drawer", "checkpoints_drawer"], when: (api) => !!workspaceOf(api.state, api.thread), run: (api) => api.openInspector("changes") },
-    { id: "code.runs", title: "Open Runs", shortcut: "⌘J", menu: ["terminal"], when: (api) => runsOf(api.turns).length > 0, run: (api) => api.openInspector("runs") },
+    { id: "code.runs", title: "Open Runs", shortcut: "⌘J", when: (api) => runsOf(api.turns).length > 0, run: (api) => api.openInspector("runs") },
     {
       id: "code.folder.reveal",
       title: "Show the folder of the thread",

@@ -557,7 +557,7 @@ defmodule CodingAgent.PrintTest do
       |> :sys.get_state()
       |> Map.fetch!(:subscribers)
       |> Map.values()
-      |> Enum.map(fn {_monitor, _ref, acked, _answers?} -> acked end)
+      |> Enum.map(fn {_monitor, _ref, acked, _answers?, _attends?} -> acked end)
       |> Enum.max(fn -> 0 end)
     end
 

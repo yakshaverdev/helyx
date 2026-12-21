@@ -11,6 +11,29 @@ defmodule Helyx.Tool.Bash do
 
   @workdir_error "workdir must be a string with no NUL byte"
 
+  @secret_env_names MapSet.new([
+                      "OPENAI_API_KEY",
+                      "ANTHROPIC_API_KEY",
+                      "ANTHROPIC_AUTH_TOKEN",
+                      "CLAUDE_CODE_OAUTH_TOKEN",
+                      "AWS_SECRET_ACCESS_KEY",
+                      "GEMINI_API_KEY",
+                      "GOOGLE_API_KEY",
+                      "OPENROUTER_API_KEY",
+                      "XAI_API_KEY",
+                      "GROQ_API_KEY",
+                      "MISTRAL_API_KEY",
+                      "DEEPSEEK_API_KEY",
+                      "PERPLEXITY_API_KEY",
+                      "COHERE_API_KEY",
+                      "TOGETHER_API_KEY",
+                      "FIREWORKS_API_KEY",
+                      "HELYX_SERVER_TOKEN",
+                      "HELYX_MCP_TOKEN"
+                    ])
+
+  @secret_env_pattern ~r/\AHELYX_(?:.*_)?(?:TOKEN|SECRET|KEY)\z|_(?:API_KEY|SECRET_KEY)\z/
+
   @moduledoc """
   Runs a shell command in the working directory with `bash -c`. The arguments
   are `command`, `timeout`, `workdir`, and `background`.
@@ -30,6 +53,9 @@ defmodule Helyx.Tool.Bash do
   the command could not start or timed out. stdin is `/dev/null`, and the
   call returns when stdout closes, so a background child that keeps stdout
   open holds the call until it exits.
+
+  Known provider and server secret environment variables are unset in the child
+  environment as defense in depth (not OS isolation).
   """
 
   @behaviour Helyx.Tool
@@ -168,10 +194,19 @@ defmodule Helyx.Tool.Bash do
   defp start(command, cwd) do
     bash = System.find_executable("bash") || "/bin/bash"
 
-    case Helyx.Watchdog.start([bash, "-c", command], cwd, nil) do
+    case Helyx.Watchdog.start([bash, "-c", command], cwd, nil, unset: unset_secrets()) do
       {:error, reason} -> {:error, "the command did not start: " <> reason}
       started -> started
     end
+  end
+
+  @doc false
+  def secret_env?(name) when is_binary(name) do
+    MapSet.member?(@secret_env_names, name) or Regex.match?(@secret_env_pattern, name)
+  end
+
+  defp unset_secrets do
+    for {name, _value} <- System.get_env(), secret_env?(name), do: name
   end
 
   defp result(port, out, handles, deadline, limit_ms) do

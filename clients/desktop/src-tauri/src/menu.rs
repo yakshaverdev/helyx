@@ -139,7 +139,6 @@ const VIEW: &[Entry] = &[
         "Checkpoints Drawer",
         "CmdOrCtrl+Shift+H",
     ),
-    key("view.terminal", "Embedded Terminal", "CmdOrCtrl+J"),
     Separator,
     Sub(
         "Appearance",

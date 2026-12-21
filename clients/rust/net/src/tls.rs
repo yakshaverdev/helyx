@@ -1,6 +1,5 @@
 //! TLS 1.3 of a remote server, with the pin of its certificate
-//! (`docs/features/remote-hands.md`, "Certificate"; `docs/features/
-//! client-kit.md`, "A remote server"). The verifier accepts exactly the
+//! (ADR 0012; `docs/features/client-kit.md`, "A remote server"). The verifier accepts exactly the
 //! certificate whose pin is the pin of the link or of the saved state, and
 //! checks nothing else of it: no name, no dates, no chain. The handshake
 //! signature of the session is still checked with the key of that

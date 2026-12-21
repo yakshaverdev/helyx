@@ -238,7 +238,6 @@ const MENU_MAP: Record<string, MenuId> = {
   "view.diff_drawer": "diff_drawer",
   "view.files_drawer": "files_drawer",
   "view.checkpoints_drawer": "checkpoints_drawer",
-  "view.terminal": "terminal",
   "view.appearance_system": "appearance_system",
   "view.appearance_dark": "appearance_dark",
   "view.appearance_light": "appearance_light",
@@ -254,6 +253,32 @@ const MENU_MAP: Record<string, MenuId> = {
   "git.checkpoints": "checkpoints_drawer",
   "help.shortcuts": "shortcuts",
 };
+
+export const OP_TIMEOUT_MARGIN_MS = 15_000;
+const DEFAULT_WAIT_MS = 30_000;
+
+/**
+ * Wait timeouts for wire ops whose server deadline (`test/fixtures/wire/bounds.json`)
+ * exceeds 15 s: `server_deadline + 15_000`, matching `invoke`'s `315_000`
+ * (`300_000 + 15_000`) convention.
+ */
+export const OP_TIMEOUT_MS = {
+  abort: 46_000 + OP_TIMEOUT_MARGIN_MS,
+  stop: 77_000 + OP_TIMEOUT_MARGIN_MS,
+  "worktrees.list": 30_000 + OP_TIMEOUT_MARGIN_MS,
+  "worktrees.remove": 95_000 + OP_TIMEOUT_MARGIN_MS,
+  "git.diff": 65_000 + OP_TIMEOUT_MARGIN_MS,
+  "git.commit": 95_000 + OP_TIMEOUT_MARGIN_MS,
+  "git.push": 80_000 + OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.list": 70_000 + OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.diff": 160_000 + OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.restore": 220_000 + OP_TIMEOUT_MARGIN_MS,
+  "files.tree": 20_000 + OP_TIMEOUT_MARGIN_MS,
+  "files.read": 20_000 + OP_TIMEOUT_MARGIN_MS,
+  "voice.transcribe": 155_000 + OP_TIMEOUT_MARGIN_MS,
+  "session.aside": 35_000 + OP_TIMEOUT_MARGIN_MS,
+  "session.handoff": 35_000 + OP_TIMEOUT_MARGIN_MS,
+} as const;
 
 export function mapMenuId(raw: string): MenuId | null {
   return MENU_MAP[raw] ?? null;
@@ -718,7 +743,7 @@ export function createTauriBridge(): Bridge {
 
   function waitFor<T>(
     check: (raw: RawAppSnapshot) => T | undefined,
-    timeoutMs = 30_000,
+    timeoutMs: number | null = DEFAULT_WAIT_MS,
   ): Promise<T> {
     if (latestRaw) {
       const immediate = check(latestRaw);
@@ -727,16 +752,19 @@ export function createTauriBridge(): Bridge {
     return new Promise<T>((resolve, reject) => {
       const { release, ready } = acquireStateListener();
       ready.catch(() => {});
-      const timer = setTimeout(() => {
-        const index = waiters.indexOf(onSnap);
-        if (index !== -1) waiters.splice(index, 1);
-        release();
-        reject(new Error("Timed out waiting for server reply"));
-      }, timeoutMs);
+      const timer =
+        timeoutMs === null
+          ? null
+          : setTimeout(() => {
+              const index = waiters.indexOf(onSnap);
+              if (index !== -1) waiters.splice(index, 1);
+              release();
+              reject(new Error("Timed out waiting for server reply"));
+            }, timeoutMs);
       const onSnap = (raw: RawAppSnapshot) => {
         const hit = check(raw);
         if (hit !== undefined) {
-          clearTimeout(timer);
+          if (timer !== null) clearTimeout(timer);
           release();
           resolve(hit);
         } else {
@@ -748,11 +776,15 @@ export function createTauriBridge(): Bridge {
     });
   }
 
-  async function waitOutcome(send: number): Promise<void> {
+  async function waitOutcome(send: number, timeoutMs: number | null = DEFAULT_WAIT_MS): Promise<void> {
     const out = await waitFor((raw) => {
       const hit = raw.outcomes.find((o) => o.send === send && o.state !== "pending");
-      return hit;
-    });
+      if (hit) return hit;
+      if (timeoutMs === null && raw.connection !== "connected") {
+        return { send, state: "failed" as const, reason: "Connection closed" };
+      }
+      return undefined;
+    }, timeoutMs);
     if (out.state === "failed") {
       throw new Error(out.reason ?? "Request failed");
     }
@@ -761,7 +793,7 @@ export function createTauriBridge(): Bridge {
   async function waitReply<K extends RawReplyEntry["kind"]>(
     send: number,
     kind: K,
-    timeoutMs = 30_000,
+    timeoutMs = DEFAULT_WAIT_MS,
   ): Promise<Extract<RawReplyEntry, { kind: K }>> {
     const res = await waitFor(
       (raw) => {
@@ -822,7 +854,7 @@ export function createTauriBridge(): Bridge {
         prompt: r.prompt || null,
         ...(r.effort ? { effort: r.effort } : {}),
       });
-      await waitOutcome(send);
+      await waitOutcome(send, null);
       const next = await waitFor((raw) =>
         raw.followed && raw.followed !== before ? raw.followed : undefined,
       );
@@ -831,7 +863,7 @@ export function createTauriBridge(): Bridge {
     },
     resumeSession: async (session) => {
       const send = await invoke<number>("resume_session", { sessionId: session });
-      await waitOutcome(send);
+      await waitOutcome(send, null);
     },
     sendMessage: async (session, text, delivery) => {
       const send = await invoke<number>("send_message", {
@@ -840,11 +872,11 @@ export function createTauriBridge(): Bridge {
         kind: delivery,
       });
       if (delivery === "aside") {
-        const rep = await waitReply(send, "aside");
+        const rep = await waitReply(send, "aside", OP_TIMEOUT_MS["session.aside"]);
         return { kind: "aside", answer: rep.text };
       }
       if (delivery === "handoff") {
-        const rep = await waitReply(send, "handoff");
+        const rep = await waitReply(send, "handoff", OP_TIMEOUT_MS["session.handoff"]);
         return { kind: "handoff", prompt: rep.prompt, source_session: rep.sourceSession };
       }
       await waitOutcome(send);
@@ -866,7 +898,7 @@ export function createTauriBridge(): Bridge {
     },
     abortTurn: async (session) => {
       const send = await invoke<number>("abort_turn", { sessionId: session });
-      await waitOutcome(send);
+      await waitOutcome(send, OP_TIMEOUT_MS.abort);
     },
     setModel: async (session, model, effort) => {
       // `effort` goes only when it is set: a server that does not know it ignores it.
@@ -908,23 +940,23 @@ export function createTauriBridge(): Bridge {
     },
     gitDiff: async (cwd, scope) => {
       const send = await invoke<number>("git_diff", { cwd, scope, base: null });
-      const rep = await waitReply(send, "git_diff");
+      const rep = await waitReply(send, "git_diff", OP_TIMEOUT_MS["git.diff"]);
       return { diff: rep.diff, truncated: rep.truncated, files: rep.files };
     },
     gitCommit: async (cwd, message, paths) => {
       if (!paths.length) throw new Error("No files selected");
       const send = await invoke<number>("git_commit", { cwd, message, paths });
-      const rep = await waitReply(send, "git_commit");
+      const rep = await waitReply(send, "git_commit", OP_TIMEOUT_MS["git.commit"]);
       return rep.sha;
     },
     gitPush: async (cwd) => {
       const send = await invoke<number>("git_push", { cwd });
-      const rep = await waitReply(send, "git_push");
+      const rep = await waitReply(send, "git_push", OP_TIMEOUT_MS["git.push"]);
       return rep.output;
     },
     checkpointsList: async (session) => {
       const send = await invoke<number>("checkpoints_list", { sessionId: session });
-      const rep = await waitReply(send, "checkpoints_list");
+      const rep = await waitReply(send, "checkpoints_list", OP_TIMEOUT_MS["checkpoints.list"]);
       return rep.checkpoints.map((c): Checkpoint => ({
         turn_id: c.turnId,
         ref_name: c.refName,
@@ -938,7 +970,7 @@ export function createTauriBridge(): Bridge {
         from,
         to: to ?? null,
       });
-      const rep = await waitReply(send, "checkpoints_diff");
+      const rep = await waitReply(send, "checkpoints_diff", OP_TIMEOUT_MS["checkpoints.diff"]);
       return { diff: rep.diff, truncated: rep.truncated };
     },
     checkpointsRestore: async (session, turnId) => {
@@ -946,7 +978,7 @@ export function createTauriBridge(): Bridge {
         sessionId: session,
         turnId,
       });
-      await waitReply(send, "checkpoints_restore");
+      await waitReply(send, "checkpoints_restore", OP_TIMEOUT_MS["checkpoints.restore"]);
     },
     pairCreate: async (name) => {
       const send = await invoke<number>("pair_create", { name });

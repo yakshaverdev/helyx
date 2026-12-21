@@ -6,7 +6,7 @@ import Constants from "expo-constants";
 import * as Updates from "expo-updates";
 import { createContext, useContext } from "react";
 import { hasOtaCodeSigning } from "../../modules/helyx-ffi/src";
-import { matchesAsset, healthUrlOf, manifestUrlOf, OtaController, type BootState, type UpdatesRuntime } from "./ota";
+import { matchesAsset, manifestUrlOf, OtaController, type BootState, type UpdatesRuntime } from "./ota";
 import { secureStorage } from "./secureStorage";
 import type { Store } from "./store";
 
@@ -81,11 +81,8 @@ export function createOta(store: Store): OtaController {
     // Only Rust can supply this reply. It verifies the Ed25519 signature
     // with the public key received over the authenticated connection.
     fetchJson: () => store.mobileRequest(Platform.OS),
-    healthUrl: () => {
-      const route = server()?.routes[0];
-      return route ? healthUrlOf(route.host, route.port) : null;
-    },
-    postJson: (_url, body) => store.mobileRequest(Platform.OS, body as { version: string; status: string }),
+    canReportHealth: () => Boolean(server()?.routes[0]),
+    sendHealth: (body) => store.mobileRequest(Platform.OS, body),
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
   });

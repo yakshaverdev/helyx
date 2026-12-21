@@ -304,7 +304,6 @@ export type MenuId =
   | "diff_drawer"
   | "files_drawer"
   | "checkpoints_drawer"
-  | "terminal"
   | "command_palette"
   | "stash"
   | "voice"

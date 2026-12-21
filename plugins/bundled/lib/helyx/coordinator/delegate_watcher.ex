@@ -77,7 +77,7 @@ defmodule Helyx.Coordinator.DelegateWatcher do
   defp init(watch, caller, tag) do
     Process.set_label({__MODULE__, watch.child_id})
 
-    case Session.subscribe(child(watch), tail: 1) do
+    case Session.subscribe(child(watch), tail: 1, attends: false) do
       {:ok, _snapshot, ref} ->
         send(caller, {tag, :ok})
         until = System.monotonic_time(:millisecond) + max_ms()

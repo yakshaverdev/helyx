@@ -61,10 +61,6 @@ defmodule Helyx.MCPServer do
   def init({core, url}) do
     table = name(core)
 
-    if :ets.whereis(table) == :undefined do
-      :ets.new(table, [:named_table, :protected, read_concurrency: true])
-    end
-
     if is_binary(url), do: :ets.insert(table, {:url, url})
 
     grants =

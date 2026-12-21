@@ -1,6 +1,5 @@
 //! The link of a pairing, the key, the signature text, and the three `hello`
-//! forms (`docs/features/remote-hands.md`, "Pairing and the public listener";
-//! `docs/features/client-kit.md`, "A remote server").
+//! forms (ADR 0012; `docs/features/client-kit.md`, "A remote server").
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

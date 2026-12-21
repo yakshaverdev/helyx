@@ -33,10 +33,7 @@ defmodule Helyx.Transport.WebSocket do
   when full); the public listener answers 404 there.
   `:mobile_bundle`, a `Helyx.MobileBundle` server, adds the `/mobile` routes
   of `Helyx.MobileBundle.Plug` to both listeners; without it every path under
-  `/mobile` answers 404. `:mobile_bundle_token` is the bearer token of
-  `POST /mobile/health`; without it only a loopback-bound main listener accepts
-  a health report, and only when the request carries no `Origin` header. The
-  transport keeps only the SHA-256 of that token.
+  `/mobile` answers 404.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
   `:extensions` lists `Helyx.Transport.WebSocket.Extension` modules or
@@ -106,7 +103,7 @@ defmodule Helyx.Transport.WebSocket do
   # Wrap binary token in a closure so supervisor state and crash reports never print it.
   @doc false
   def child_spec(opts) do
-    opts = opts |> hide(:token) |> hide(:mobile_bundle_token)
+    opts = hide(opts, :token)
     %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, type: :supervisor}
   end
 
@@ -128,14 +125,13 @@ defmodule Helyx.Transport.WebSocket do
     public = Keyword.get(opts, :public)
     tls = Keyword.get(opts, :tls)
     hub = Keyword.get(opts, :pairing)
-    mobile_token = token(Keyword.get(opts, :mobile_bundle_token))
 
     with :ok <- if(Keyword.has_key?(opts, :coding), do: {:error, :invalid_options}, else: :ok),
          :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
          {:ok, extensions} <-
            __MODULE__.Extension.index(Keyword.get(opts, :extensions, []), authority),
-         {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle), mobile_token) do
+         {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle)) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
 
@@ -147,7 +143,6 @@ defmodule Helyx.Transport.WebSocket do
         origins: origins,
         authority: authority,
         listener: :loopback,
-        loopback?: loopback?(ip),
         pairing: nil,
         push: Keyword.get(opts, :push),
         extensions: extensions,
@@ -321,7 +316,7 @@ defmodule Helyx.Transport.WebSocket do
            Supervisor.start_child(
              sup,
              listener(
-               %{config | listener: :public, loopback?: false, pairing: pairing, gate: gate},
+               %{config | listener: :public, pairing: pairing, gate: gate},
                public[:ip],
                public[:port],
                :public,
@@ -474,16 +469,13 @@ defmodule Helyx.Transport.WebSocket do
     :ok
   end
 
-  defp mobile_option(nil, nil), do: {:ok, nil}
+  defp mobile_option(nil), do: {:ok, nil}
 
-  defp mobile_option(server, token)
-       when (is_pid(server) or is_atom(server)) and server != nil and
-              (token == nil or (is_binary(token) and token != "")) do
-    key = token && :crypto.hash(:sha256, token)
-    {:ok, %{server: server, key: key && fn -> key end}}
-  end
+  defp mobile_option(server)
+       when is_pid(server) or (is_atom(server) and not is_boolean(server)),
+       do: {:ok, %{server: server}}
 
-  defp mobile_option(_server, _token), do: {:error, :invalid_options}
+  defp mobile_option(_server), do: {:error, :invalid_options}
 
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
@@ -531,10 +523,7 @@ defmodule Helyx.Transport.WebSocket do
 
   defp mobile(conn, %{mobile: nil}), do: conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
 
-  defp mobile(conn, %{mobile: mobile, listener: listener, loopback?: loopback?}) do
-    config = mobile |> Map.put(:listener, listener) |> Map.put(:loopback?, loopback?)
-    Helyx.MobileBundle.Plug.call(conn, config)
-  end
+  defp mobile(conn, %{mobile: mobile}), do: Helyx.MobileBundle.Plug.call(conn, mobile)
 
   defp webhook(conn, config) do
     with "POST" <- conn.method,

@@ -8,7 +8,7 @@ defmodule Helyx.Session.Server.Events do
   @credits 16_384
   def credits, do: @credits
 
-  def subscribe(%State{} = state, pid, ref, {tail, after_, answers?}) do
+  def subscribe(%State{} = state, pid, ref, {tail, after_, answers?, attends?}) do
     {reply, base} =
       case replay(state, after_) do
         {:ok, events} -> {{:replay, events}, elem(after_, 1)}
@@ -17,11 +17,11 @@ defmodule Helyx.Session.Server.Events do
 
     monitor =
       case state.subscribers do
-        %{^pid => {monitor, _ref, _acked, _answers?}} -> monitor
+        %{^pid => {monitor, _ref, _acked, _answers?, _attends?}} -> monitor
         _none -> Process.monitor(pid)
       end
 
-    state = put_in(state.subscribers[pid], {monitor, ref, base, answers?})
+    state = put_in(state.subscribers[pid], {monitor, ref, base, answers?, attends?})
     {reply, IdleStop.arm(state)}
   end
 
@@ -33,8 +33,8 @@ defmodule Helyx.Session.Server.Events do
 
   def ack(%State{subscribers: subscribers, ring: %Ring{seq: seq}} = state, pid, acked)
       when acked <= seq and is_map_key(subscribers, pid) do
-    {monitor, ref, base, answers?} = subscribers[pid]
-    put_in(state.subscribers[pid], {monitor, ref, max(base, acked), answers?})
+    {monitor, ref, base, answers?, attends?} = subscribers[pid]
+    put_in(state.subscribers[pid], {monitor, ref, max(base, acked), answers?, attends?})
   end
 
   def ack(state, _pid, _acked), do: state
@@ -115,7 +115,7 @@ defmodule Helyx.Session.Server.Events do
   end
 
   # Evict subscribers past @credits unacked events rather than letting mailboxes grow unbounded.
-  defp deliver(pid, {monitor, ref, acked, _answers?}, %Event{seq: seq})
+  defp deliver(pid, {monitor, ref, acked, _answers?, _attends?}, %Event{seq: seq})
        when seq - acked > @credits do
     Process.demonitor(monitor, [:flush])
     send(pid, {:helyx_end, ref, :slow})

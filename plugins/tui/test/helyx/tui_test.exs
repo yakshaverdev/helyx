@@ -474,7 +474,7 @@ defmodule Helyx.TUITest do
         send(test, :registered)
 
         receive do
-          {:"$gen_call", from, {:until, _, {:subscribe, _, _ref, {200, nil, true}}}} ->
+          {:"$gen_call", from, {:until, _, {:subscribe, _, _ref, {200, nil, true, true}}}} ->
             GenServer.reply(from, snapshot)
         end
 

@@ -121,9 +121,10 @@ export interface OtaDeps {
   /** The manifest endpoint of the paired server, or null before a pairing. */
   manifestUrl: () => string | null;
   fetchJson: (url: string) => Promise<unknown>;
-  /** The health endpoint of the paired server, or null before a pairing. */
-  healthUrl?: () => string | null;
-  postJson?: (url: string, body: unknown) => Promise<unknown>;
+  /** Whether a paired server is available to receive bundle health reports. */
+  canReportHealth?: () => boolean;
+  /** Sends a bundle health report to the server over the authenticated wire. */
+  sendHealth?: (body: { version: string; status: HealthStatus; reason?: string }) => Promise<unknown>;
   setTimer: (fn: () => void, ms: number) => unknown;
   clearTimer: (timer: unknown) => void;
 }
@@ -199,16 +200,15 @@ export class OtaController {
   }
 
   /**
-   * Tells the server the health of the running bundle (POST /mobile/health).
+   * Tells the server the health of the running bundle over the authenticated wire.
    * False when there is no server, no version, or no answer; it never throws.
    */
   async reportHealth(status: HealthStatus, reason?: string): Promise<boolean> {
     if (status === "failed" && this.deps.updates.isEmbedded?.()) return false;
-    const url = this.deps.healthUrl?.();
     const version = this.deps.updates.currentVersion();
-    if (!url || !version || !this.deps.postJson) return false;
+    if (!this.deps.canReportHealth?.() || !version || !this.deps.sendHealth) return false;
     try {
-      await this.deps.postJson(url, reason === undefined ? { version, status } : { version, status, reason });
+      await this.deps.sendHealth(reason === undefined ? { version, status } : { version, status, reason });
       return true;
     } catch {
       return false;
@@ -279,9 +279,4 @@ function originOf(host: string, port: number): string {
 /** The manifest endpoint of a server reached at `host:port`. */
 export function manifestUrlOf(host: string, port: number): string {
   return `${originOf(host, port)}/mobile/manifest.json`;
-}
-
-/** The health endpoint of a server reached at `host:port`. */
-export function healthUrlOf(host: string, port: number): string {
-  return `${originOf(host, port)}/mobile/health`;
 }

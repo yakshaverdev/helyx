@@ -93,7 +93,9 @@ defmodule Helyx.Session.Server.State do
             effort: String.t() | nil
           },
           transcript: [Helyx.Message.t()],
-          subscribers: %{pid() => {reference(), reference(), non_neg_integer(), boolean()}},
+          subscribers: %{
+            pid() => {reference(), reference(), non_neg_integer(), boolean(), boolean()}
+          },
           ring: Helyx.Session.Ring.t(),
           phase: Flow.t(),
           queue: Queue.t(),

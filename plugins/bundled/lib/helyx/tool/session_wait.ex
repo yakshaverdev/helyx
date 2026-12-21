@@ -99,7 +99,7 @@ defmodule Helyx.Tool.SessionWait do
   end
 
   defp subscribe_session(session, id) do
-    case Session.subscribe(session, tail: 1) do
+    case Session.subscribe(session, tail: 1, attends: false) do
       {:ok, snapshot, ref} ->
         if snapshot.turn, do: {:ok, ref}, else: {:done, "session #{id}: no turn runs"}
 

@@ -1,7 +1,7 @@
 defmodule Helyx.Test.TlsClient do
   @moduledoc false
   # A WebSocket client over TLS for the tests of the public listener
-  # (`docs/features/remote-hands.md`, "Pairing and the public listener"): the
+  # (ADR 0012): the
   # upgrade, masked text frames, and the frames of the server. It accepts
   # only a certificate with the pin that `connect/3` gets, as a peer does.
 
