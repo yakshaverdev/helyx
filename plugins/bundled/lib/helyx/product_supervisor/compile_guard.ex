@@ -65,6 +65,12 @@ defmodule Helyx.ProductSupervisor.CompileGuard do
     if Module.open?(mod) do
       check!(env)
 
+      opts = mod |> Module.get_attribute(:compile) |> List.wrap() |> List.flatten()
+
+      unless {:autoload, false} in opts do
+        Module.put_attribute(mod, :compile, {:autoload, false})
+      end
+
       unless {__MODULE__, :verify} in Module.get_attribute(mod, :after_verify) do
         Module.put_attribute(mod, :after_verify, {__MODULE__, :verify})
       end

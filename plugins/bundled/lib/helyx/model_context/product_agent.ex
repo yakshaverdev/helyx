@@ -46,8 +46,10 @@ defmodule Helyx.ModelContext.ProductAgent do
   @changes """
   ### How a change reaches the product
 
-  - Server (Elixir in `lib/`): the BEAM reloads it in place. Run `mix compile` and `mix test` \
-  first; a module that does not compile is not reloaded.
+  - Server (Elixir in `lib/`): run `mix test`, then call the `product` tool \
+  (`action: "reload"`, `path: ...`) to reload the compiled module in place, or \
+  `action: "restart_full"` after fixing a safe-mode failure. Use `action: "eject"` only \
+  with developer approval.
   - Mobile JS UI (`ui/mobile/`): bundle it and publish it to `Helyx.MobileBundle`; the phone \
   takes it over the wire. No Mac is needed.
   - Native or Rust (Tauri, Swift, Kotlin, the Rust client kit, native modules): this needs a \

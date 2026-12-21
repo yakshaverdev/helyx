@@ -233,12 +233,15 @@ defmodule Helyx.Product.ScaffoldTest do
       assert {:ok, "Hello, Ada, from Scaffold Smoke " <> _} = plugin.run(%{"name" => "Ada"}, dir)
 
       assert is_pid(Process.whereis(Module.concat(mod, Hub)))
+      domain_sup = Module.concat(mod, DomainSupervisor)
 
       assert {_, listener, _, _} =
-               List.keyfind(Supervisor.which_children(sup), Helyx.Transport.WebSocket, 0)
+               List.keyfind(Supervisor.which_children(domain_sup), Helyx.Transport.WebSocket, 0)
 
-      port = Helyx.Transport.WebSocket.port(listener)
+      port = mod.port()
       assert port > 0
+      assert port == Helyx.Transport.WebSocket.port(listener)
+      assert mod.repair_port() == nil
 
       # A generated non-coding product rejects git, worktree, file, and checkpoint ops by default.
       socket = Helyx.Test.WireClient.open(port, "scaffold-secret")
@@ -274,7 +277,7 @@ defmodule Helyx.Product.ScaffoldTest do
       assert :ok = Helyx.ProductSupervisor.enter_safe_mode(ps)
       assert Process.alive?(listener)
       refute plugin in Helyx.Core.plugins(Module.concat(mod, Core), Helyx.Tool)
-      :ok = Supervisor.terminate_child(sup, ps)
+      :ok = Supervisor.terminate_child(domain_sup, ps)
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
       Supervisor.stop(sup)
     end

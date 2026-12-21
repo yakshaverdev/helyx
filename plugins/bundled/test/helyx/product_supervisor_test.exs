@@ -245,6 +245,83 @@ defmodule Helyx.ProductSupervisorTest do
       assert ctx.module.version() == 1
     end
 
+    test "failed compile in a multi-module file never leaks a brand-new first module into the live VM",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      mod_a = :"Elixir.FakeProduct.AtomicNewA#{suffix}"
+      mod_b = :"Elixir.FakeProduct.AtomicNewB#{suffix}"
+
+      on_exit(fn ->
+        for mod <- [mod_a, mod_b] do
+          :code.purge(mod)
+          :code.delete(mod)
+        end
+      end)
+
+      batch_path = Path.join(dir, "atomic_new.ex")
+
+      # ModB calls ModA at compile time so BEAM would auto-load ModA from the
+      # temp compile dir if compilation were not cleaned up atomically.
+      File.write!(batch_path, """
+      defmodule #{inspect(mod_a)} do
+        def version, do: 1
+      end
+
+      defmodule #{inspect(mod_b)} do
+        @v #{inspect(mod_a)}.version()
+        def broken, do: {@v, undefined_call()}
+      end
+      """)
+
+      before_paths = :code.get_path()
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
+      end)
+
+      assert :code.is_loaded(mod_a) == false
+      assert :code.is_loaded(mod_b) == false
+      assert :code.get_path() -- before_paths == []
+    end
+
+    test "failed compile in a multi-module file leaves an already-loaded first module untouched",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+      mod_b = :"Elixir.FakeProduct.AtomicExistingB#{System.unique_integer([:positive])}"
+
+      on_exit(fn ->
+        :code.purge(mod_b)
+        :code.delete(mod_b)
+      end)
+
+      batch_path = Path.join(dir, "atomic_existing.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(ctx.module)} do
+        def version, do: 2
+      end
+
+      defmodule #{inspect(mod_b)} do
+        @v #{inspect(ctx.module)}.version()
+        def broken, do: {@v, undefined_call()}
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
+      end)
+
+      assert ctx.module.version() == 1
+      assert :code.is_loaded(mod_b) == false
+    end
+
     test "a missing file is an error", %{tmp_dir: dir} do
       server = start(safe_mode: true)
 
@@ -768,6 +845,81 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert log3 =~ "product supervisor"
       refute log3 =~ secret
+    end
+  end
+
+  describe "durable safe mode (:state_file)" do
+    test "crash writes marker, restart stays in safe mode with reason, and restart_full clears it",
+         %{tmp_dir: dir} do
+      state_file = Path.join(dir, ".helyx/safe_mode")
+      refute File.exists?(state_file)
+
+      capture_log(fn ->
+        server1 =
+          start([children: [Worker], max_restarts: 0, state_file: state_file], :durable_ps_1)
+
+        assert_receive {:worker, pid}
+        Process.exit(pid, :kill)
+        assert_receive {:product_error, {:crashed, :shutdown}}
+        assert %{mode: :safe, running: false} = ProductSupervisor.status(server1)
+        stop_supervised!(:durable_ps_1)
+      end)
+
+      assert File.regular?(state_file)
+      marker = state_file |> File.read!() |> JSON.decode!()
+      assert marker["mode"] == "safe"
+      assert marker["reason"] =~ "crashed"
+      assert is_binary(marker["entered_at"])
+
+      # Restarting without safe_mode: true stays in safe mode because marker exists.
+      server2 = start([children: [Worker], state_file: state_file], :durable_ps_2)
+
+      assert %{mode: :safe, running: false, children: [], last_error: reason} =
+               ProductSupervisor.status(server2)
+
+      assert reason == marker["reason"]
+      refute_received {:worker, _}
+
+      # restart_full succeeds and removes the marker.
+      assert :ok = ProductSupervisor.restart_full(server2)
+      assert_receive {:worker, _pid2}
+      assert %{mode: :full, running: true, children: [Worker]} = ProductSupervisor.status(server2)
+      refute File.exists?(state_file)
+      stop_supervised!(:durable_ps_2)
+
+      # Next restart boots directly in full mode.
+      server3 = start([children: [Worker], state_file: state_file], :durable_ps_3)
+      assert_receive {:worker, _pid3}
+      assert %{mode: :full, running: true, children: [Worker]} = ProductSupervisor.status(server3)
+    end
+
+    test "enter_safe_mode persists marker and start failure persists sanitized marker", %{
+      tmp_dir: dir
+    } do
+      state_file = Path.join(dir, ".helyx/safe_mode")
+      server = start([children: [Worker], state_file: state_file], :durable_manual_1)
+      assert_receive {:worker, _pid}
+
+      assert :ok = ProductSupervisor.enter_safe_mode(server)
+      assert File.regular?(state_file)
+
+      assert %{"mode" => "safe", "reason" => "manual"} =
+               state_file |> File.read!() |> JSON.decode!()
+
+      assert :ok = ProductSupervisor.restart_full(server)
+      assert_receive {:worker, _pid2}
+      refute File.exists?(state_file)
+      stop_supervised!(:durable_manual_1)
+
+      capture_log(fn ->
+        bad = start([children: [BadStart], state_file: state_file], :durable_bad_1)
+        assert %{mode: :safe, running: false} = ProductSupervisor.status(bad)
+      end)
+
+      assert File.regular?(state_file)
+      marker = state_file |> File.read!() |> JSON.decode!()
+      assert marker["mode"] == "safe"
+      assert marker["reason"] =~ "start_failed"
     end
   end
 end

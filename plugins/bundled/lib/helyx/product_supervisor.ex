@@ -40,6 +40,10 @@ defmodule Helyx.ProductSupervisor do
       `reload_module/2` compilation before it is aborted (default `30_000`)
     * `:safe_mode` - start with no product child running and product plugins
       disabled (default `false`)
+    * `:state_file` - optional path (e.g. `<root>/.helyx/safe_mode`) used to
+      persist safe mode across restarts; if present at init the supervisor
+      boots in `:safe` mode with the recorded reason in `last_error`, and the
+      file is removed when `restart_full/1` succeeds
     * `:on_error` - a function of one argument, called with each error
     * `:max_restarts`, `:max_seconds` - the restart intensity of the
       isolated supervisor (defaults 3 and 5)
@@ -98,9 +102,67 @@ defmodule Helyx.ProductSupervisor do
   def reload_module(server, file_path),
     do: GenServer.call(server, {:reload, file_path}, :infinity)
 
+  @doc """
+  Validates a candidate plugin list against `Helyx.Core`'s plugin rules
+  without starting Core, catching exceptions or exits from plugin callbacks.
+  """
+  @spec validate_plugins([module()]) :: :ok | {:error, term()}
+  def validate_plugins(plugins) do
+    with {:ok, table} <- Helyx.Core.Plugins.resolve(plugins),
+         {:ok, providers} <- check_providers(table),
+         {:ok, _ids} <- Helyx.Core.Plugins.provider_ids(providers),
+         {:ok, _limited} <- Helyx.Core.Plugins.limit_providers(providers),
+         {:ok, _hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])) do
+      Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, []))
+    end
+  rescue
+    exception -> {:error, {:plugin_callback_failed, exception}}
+  catch
+    kind, reason -> {:error, {:plugin_callback_failed, {kind, reason}}}
+  end
+
+  @doc """
+  Atomically writes the durable safe-mode marker JSON file at `path`.
+  """
+  @spec record_safe_mode(Path.t() | nil, term()) :: :ok | {:error, term()}
+  def record_safe_mode(nil, _reason), do: :ok
+
+  def record_safe_mode(path, reason) when is_binary(path) do
+    path = Path.expand(path)
+    tmp = "#{path}.tmp-#{System.unique_integer([:positive])}"
+
+    payload =
+      JSON.encode!(%{
+        "mode" => "safe",
+        "reason" => format_reason(reason),
+        "entered_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+      })
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(tmp, payload),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, err} ->
+        _ = File.rm(tmp)
+        Logger.error("product supervisor: failed to write safe mode marker: #{inspect(err)}")
+        {:error, err}
+    end
+  end
+
+  @doc "Sanitized one-line summary of a supervisor or plugin error."
+  @spec format_error(term()) :: String.t()
+  def format_error(error), do: error_summary(error)
+
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
+
+    state_file =
+      case Keyword.get(opts, :state_file) do
+        path when is_binary(path) and path != "" -> Path.expand(path)
+        _other -> nil
+      end
 
     state = %{
       children: Keyword.get(opts, :children, []),
@@ -109,6 +171,7 @@ defmodule Helyx.ProductSupervisor do
       plugin_replacements: Keyword.get(opts, :plugin_replacements, []),
       namespace: normalize_namespace(Keyword.get(opts, :namespace)),
       compile_timeout_ms: Keyword.get(opts, :compile_timeout_ms, @default_compile_timeout_ms),
+      state_file: state_file,
       on_error: Keyword.get(opts, :on_error),
       intensity: [
         max_restarts: Keyword.get(opts, :max_restarts, 3),
@@ -118,9 +181,12 @@ defmodule Helyx.ProductSupervisor do
       last_error: nil
     }
 
-    if Keyword.get(opts, :safe_mode, false) do
+    marker_exists? = state_file != nil and File.exists?(state_file)
+
+    if Keyword.get(opts, :safe_mode, false) == true or marker_exists? do
       disable_product_plugins(state)
-      {:ok, state}
+      last_error = if marker_exists?, do: read_safe_mode_reason(state_file), else: nil
+      {:ok, %{state | last_error: last_error}}
     else
       {_result, state} = start_full(state)
       {:ok, state}
@@ -141,6 +207,7 @@ defmodule Helyx.ProductSupervisor do
 
   def handle_call(:enter_safe_mode, _from, state) do
     disable_product_plugins(state)
+    record_safe_mode(state.state_file, "manual")
     {:reply, :ok, stop_full(state)}
   end
 
@@ -149,7 +216,10 @@ defmodule Helyx.ProductSupervisor do
     {:reply, result, state}
   end
 
-  def handle_call(:restart_full, _from, state), do: {:reply, :ok, state}
+  def handle_call(:restart_full, _from, state) do
+    clear_safe_mode(state.state_file)
+    {:reply, :ok, state}
+  end
 
   def handle_call({:reload, file_path}, _from, state) do
     case reload(file_path, state.compile_timeout_ms, state.namespace) do
@@ -160,8 +230,10 @@ defmodule Helyx.ProductSupervisor do
 
   @impl true
   def handle_info({:EXIT, sup, reason}, %{sup: sup} = state) do
+    error = {:crashed, reason}
     disable_product_plugins(state)
-    {:noreply, fail(%{state | sup: nil}, {:crashed, reason})}
+    record_safe_mode(state.state_file, error_summary(error))
+    {:noreply, fail(%{state | sup: nil}, error)}
   end
 
   # Exits of other linked processes, such as a supervisor whose start failed.
@@ -177,17 +249,22 @@ defmodule Helyx.ProductSupervisor do
          {:ok, sup} <- start_sup(specs, opts) do
       case enable_product_plugins(state) do
         :ok ->
+          clear_safe_mode(state.state_file)
           {:ok, %{state | sup: sup}}
 
         {:error, reason} ->
           stop_sup(sup)
           disable_product_plugins(state)
-          {{:error, reason}, fail(state, {:start_failed, reason})}
+          error = {:start_failed, reason}
+          record_safe_mode(state.state_file, error_summary(error))
+          {{:error, reason}, fail(state, error)}
       end
     else
       {:error, reason} ->
         disable_product_plugins(state)
-        {{:error, reason}, fail(state, {:start_failed, reason})}
+        error = {:start_failed, reason}
+        record_safe_mode(state.state_file, error_summary(error))
+        {{:error, reason}, fail(state, error)}
     end
   end
 
@@ -302,6 +379,42 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp error_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
+  defp error_summary(other), do: reason_summary(other)
+
+  defp check_providers(%{Helyx.Provider => providers}), do: {:ok, providers}
+  defp check_providers(_table), do: {:error, {:missing_plugin, Helyx.Provider}}
+
+  defp format_reason(reason) when is_binary(reason), do: reason
+  defp format_reason(reason), do: error_summary(reason)
+
+  defp read_safe_mode_reason(path) do
+    with {:ok, content} <- File.read(path),
+         {:ok, %{"reason" => reason}} when is_binary(reason) and reason != "" <-
+           JSON.decode(content) do
+      reason
+    else
+      _other -> nil
+    end
+  end
+
+  defp clear_safe_mode(nil), do: :ok
+
+  defp clear_safe_mode(path) do
+    case File.rm(path) do
+      :ok ->
+        :ok
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "product supervisor: failed to remove safe mode marker: #{inspect(reason)}"
+        )
+
+        :ok
+    end
+  end
 
   defp reason_summary({:shutdown, {:failed_to_start_child, id, reason}}) do
     "failed_to_start_child(#{id_summary(id)}): #{reason_summary(reason)}"
@@ -362,7 +475,22 @@ defmodule Helyx.ProductSupervisor do
       Code.put_compiler_option(:tracers, prev_tracers)
       CompileGuard.clear_target()
       drain_worker_messages([])
+      cleanup_compiled_dir(dir)
     end
+  end
+
+  defp cleanup_compiled_dir(dir) do
+    _ = :code.del_path(String.to_charlist(dir))
+    dir_name = Path.basename(dir)
+
+    for {mod, file} <- :code.all_loaded(),
+        is_list(file),
+        Path.basename(Path.dirname(List.to_string(file))) == dir_name do
+      :code.delete(mod)
+      :code.soft_purge(mod)
+    end
+
+    :ok
   end
 
   defp run_compile_worker(abs_path, dir, timeout_ms) do

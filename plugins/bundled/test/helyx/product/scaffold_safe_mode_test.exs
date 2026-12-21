@@ -18,6 +18,7 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
 
     app = String.to_atom(name)
     prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
+    prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
     Application.put_env(app, :providers, [Helyx.Provider.Fake])
     Application.put_env(app, :repair, true)
 
@@ -28,6 +29,10 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
       if prev_approval == nil,
         do: Application.delete_env(:helyx_plugins, :approval_hook),
         else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
+
+      if prev_product_tool == nil,
+        do: Application.delete_env(:helyx_plugins, :product_tool),
+        else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
     end)
 
     assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])

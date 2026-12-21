@@ -38,6 +38,7 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
 
     approval = String.to_existing_atom("Elixir." <> approval_entry.module)
     prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
+    prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
     Application.put_env(app, :providers, [Helyx.Provider.Fake])
     Application.put_env(app, :repair, true)
     Application.put_env(app, :server_token, @token)
@@ -48,6 +49,10 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
       if prev_approval == nil,
         do: Application.delete_env(:helyx_plugins, :approval_hook),
         else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
+
+      if prev_product_tool == nil,
+        do: Application.delete_env(:helyx_plugins, :product_tool),
+        else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
     end)
 
     assert {:ok, sup} = Module.concat(root, Application).start(:normal, [])
@@ -74,12 +79,16 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert Helyx.Core.plugins(repair_core, Helyx.Hook) == [Helyx.Hook.Approval]
 
     # The extension of the product answers over the wire, with the token.
-    {_, listener, _, _} =
-      List.keyfind(Supervisor.which_children(sup), Helyx.Transport.WebSocket, 0)
-
-    port = Helyx.Transport.WebSocket.port(listener)
+    port = root.port()
+    repair_port = root.repair_port()
+    assert is_integer(port) and port > 0
+    assert is_integer(repair_port) and repair_port > 0
+    assert repair_port != port
     assert {:close, 4401} = refused(port)
+    assert {:close, 4401} = refused(repair_port)
     socket = WireClient.open(port, @token)
+    repair_socket = WireClient.open(repair_port, @token)
+    assert %{"sessions" => []} = ok(repair_socket, "sessions.live", %{})
     greet = "#{name}.greet"
     assert %{"greeting" => "Hello, Ada, from " <> _} = ok(socket, greet, %{"name" => "Ada"})
 
@@ -136,6 +145,144 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert Helyx.Core.plugins(core, Helyx.Hook) == [approval]
     assert %{"greeting" => "Good day, Lin, from " <> _} = ok(socket, greet, %{"name" => "Lin"})
     Supervisor.stop(sup)
+  end
+
+  test "repair WebSocket stays isolated from domain Core failures, runs the product tool, persists safe mode across restart, and survives broken product plugins at boot",
+       %{tmp_dir: dir} do
+    name = "scaffold_repair_#{System.unique_integer([:positive])}"
+    app = String.to_atom(name)
+    root = Module.concat([Macro.camelize(name)])
+    app_mod = Module.concat(root, Application)
+    core = Module.concat(root, Core)
+    repair_core = Module.concat(root, RepairCore)
+    ps = Module.concat(root, :ProductSupervisor)
+    plugin = Module.concat(root, Plugin)
+
+    assert {:ok, _} = Scaffold.generate(dir, name: name, platforms: ["server"])
+
+    for file <- ~w(#{name}/plugin.ex #{name}.ex #{name}/application.ex) do
+      compile_and_purge(Path.join([dir, "lib", file]))
+    end
+
+    prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
+    prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
+    Application.put_env(app, :providers, [Helyx.Provider.Fake])
+    Application.put_env(app, :repair, true)
+    Application.put_env(app, :server_token, @token)
+
+    on_exit(fn ->
+      for key <- [:providers, :repair, :server_token], do: Application.delete_env(app, key)
+
+      if prev_approval == nil,
+        do: Application.delete_env(:helyx_plugins, :approval_hook),
+        else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
+
+      if prev_product_tool == nil,
+        do: Application.delete_env(:helyx_plugins, :product_tool),
+        else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
+    end)
+
+    assert {:ok, sup} = app_mod.start(:normal, [])
+    repair_port = root.repair_port()
+    assert is_integer(repair_port) and repair_port > 0
+    repair_core_pid = Process.whereis(repair_core)
+    repair_socket = WireClient.open(repair_port, @token)
+    assert %{"sessions" => []} = ok(repair_socket, "sessions.live", %{})
+
+    # Killing domain Core restarts only the domain subtree; RepairCore and repair WS stay up.
+    old_core_pid = Process.whereis(core)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Process.exit(old_core_pid, :kill)
+      wait_until(fn -> Process.whereis(core) not in [nil, old_core_pid] end)
+    end)
+
+    assert Process.whereis(repair_core) == repair_core_pid
+    assert %{"sessions" => []} = ok(repair_socket, "sessions.live", %{})
+
+    # A repair session can drive the `product` tool: status, reload, enter_safe_mode, restart_full.
+    plugin_path = Path.join([dir, "lib", name, "plugin.ex"])
+    updated_plugin = String.replace(File.read!(plugin_path), ~s("Hello, ), ~s("Hi, ))
+    File.write!(plugin_path, updated_plugin)
+
+    run_repair_tool = fn args ->
+      model = "repair_#{System.unique_integer([:positive])}"
+      call = %Helyx.Message.ToolCall{id: "c1", name: "product", arguments: args}
+      :ok = Helyx.Provider.Fake.script(repair_core, model, [[call], ["Done."]])
+      {:ok, session} = Helyx.Session.start(repair_core, model: "fake/#{model}", cwd: dir)
+      {:ok, _, _} = Helyx.Session.subscribe(session, answers: true)
+      :ok = Helyx.Session.prompt(session, "run product action")
+      assert_receive {:helyx_event, %{type: :ask, data: %{ask_id: ask_id}}}, 5_000
+      assert :ok = Helyx.Session.answer(session, ask_id, %{"decision" => "allow"})
+
+      assert_receive {:helyx_event,
+                      %{type: :tool_execution_end, data: %{message: %{tool_call_id: "c1"} = msg}}},
+                     5_000
+
+      assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+      {msg.is_error, Helyx.Message.text(msg)}
+    end
+
+    assert {false, status_text} = run_repair_tool.(%{"action" => "status"})
+    assert %{"mode" => "full", "running" => true} = JSON.decode!(status_text)
+
+    {reload_res, _stderr} =
+      ExUnit.CaptureIO.with_io(:stderr, fn ->
+        run_repair_tool.(%{"action" => "reload", "path" => "lib/#{name}/plugin.ex"})
+      end)
+
+    assert {false, reload_text} = reload_res
+    assert reload_text =~ inspect(plugin)
+    assert {:ok, "Hi, Ada" <> _} = plugin.run(%{"name" => "Ada"}, dir)
+
+    # enter_safe_mode persists .helyx/safe_mode across a full application restart.
+    assert {false, "Entered safe mode."} = run_repair_tool.(%{"action" => "enter_safe_mode"})
+    assert File.regular?(root.safe_mode_file())
+    Supervisor.stop(sup)
+
+    assert {:ok, sup2} = app_mod.start(:normal, [])
+    assert %{mode: :safe, running: false, last_error: "manual"} = ProductSupervisor.status(ps)
+    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Repair tool restart_full clears the marker and restores full mode.
+    assert {false, "Restarted in full mode."} = run_repair_tool.(%{"action" => "restart_full"})
+    refute File.exists?(root.safe_mode_file())
+    assert %{mode: :full, running: true} = ProductSupervisor.status(ps)
+    assert plugin in Helyx.Core.plugins(core, Helyx.Tool)
+    Supervisor.stop(sup2)
+
+    # Boot resilience: a broken product plugin (not a valid Helyx plugin) does NOT crash OTP boot;
+    # instead it records .helyx/safe_mode, starts domain Core bare, and keeps RepairCore + WS up.
+    File.write!(plugin_path, """
+    defmodule #{inspect(plugin)} do
+      def broken_non_plugin, do: :oops
+      def children, do: []
+    end
+    """)
+
+    ExUnit.CaptureIO.with_io(:stderr, fn -> Code.compile_file(plugin_path) end)
+
+    assert {:ok, sup3} = app_mod.start(:normal, [])
+    assert File.regular?(root.safe_mode_file())
+    assert %{mode: :safe, running: false, last_error: boot_err} = ProductSupervisor.status(ps)
+    assert boot_err =~ "boot_plugins_invalid"
+    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
+    assert is_pid(Process.whereis(repair_core))
+    repair_socket3 = WireClient.open(root.repair_port(), @token)
+    assert %{"sessions" => []} = ok(repair_socket3, "sessions.live", %{})
+    Supervisor.stop(sup3)
+  end
+
+  defp wait_until(fun, attempts \\ 50)
+  defp wait_until(_fun, 0), do: flunk("condition was not met in time")
+
+  defp wait_until(fun, attempts) do
+    if fun.() do
+      :ok
+    else
+      Process.sleep(20)
+      wait_until(fun, attempts - 1)
+    end
   end
 
   defp compile_and_purge(path) do
