@@ -146,6 +146,9 @@ defmodule Helyx.Tool.Bash do
 
   defp timeout(s, _background), do: {:ok, s}
 
+  defp workdir(_path, cwd) when not is_binary(cwd) or cwd == "",
+    do: {:error, "the command did not start: session working directory is empty"}
+
   defp workdir(nil, cwd), do: {:ok, cwd}
 
   defp workdir(path, cwd) do

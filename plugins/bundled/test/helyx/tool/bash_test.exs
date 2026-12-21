@@ -176,6 +176,11 @@ defmodule Helyx.Tool.BashTest do
   test "an empty working directory is the same error (issue #52)" do
     assert {:error, text} = Helyx.Tool.Bash.run(%{"command" => "pwd"}, "")
     assert text =~ "did not start"
+
+    assert {:error, workdir_text} =
+             Helyx.Tool.Bash.run(%{"command" => "pwd", "workdir" => "/etc"}, "")
+
+    assert workdir_text =~ "did not start"
   end
 
   test "a command whose first output looks like a marker still ran (issue #52)",
