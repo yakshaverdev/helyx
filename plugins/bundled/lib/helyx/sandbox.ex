@@ -157,12 +157,18 @@ defmodule Helyx.Sandbox do
     {cwd_exp, cwd_real} = ctx.cwd
     {root_exp, root_real} = ctx.root
     git_paths = flatten_pairs(ctx.git)
-    extra_paths = flatten_pairs(ctx.extra)
+
+    extra_paths =
+      ctx.extra
+      |> flatten_pairs()
+      |> Enum.reject(&(&1 == "/"))
+
     tmpdir_paths = darwin_tmpdir_paths(ctx.tmpdir)
 
-    write_paths =
-      ([root_exp, root_real, cwd_exp, cwd_real] ++ git_paths ++ extra_paths ++ tmpdir_paths)
-      |> Enum.uniq()
+    trusted_roots =
+      ([root_exp, root_real, cwd_exp, cwd_real] ++ extra_paths ++ tmpdir_paths) |> Enum.uniq()
+
+    write_paths = (trusted_roots ++ git_paths) |> Enum.uniq()
 
     write_predicates =
       (Enum.map(write_paths, &{:subpath, &1}) ++
@@ -173,7 +179,7 @@ defmodule Helyx.Sandbox do
       |> Enum.map(&sbpl_predicate/1)
 
     deny_blocks =
-      case darwin_sensitive_predicates(ctx.home, write_paths) do
+      case darwin_sensitive_predicates(ctx.home, trusted_roots) do
         [] ->
           []
 
@@ -202,7 +208,7 @@ defmodule Helyx.Sandbox do
     base = [ctx.bwrap | bwrap_base_flags()]
     write_targets = bwrap_write_targets(ctx)
     write_binds = Enum.flat_map(write_targets, &["--bind", &1, &1])
-    roots = bwrap_writable_roots(ctx, write_targets)
+    roots = bwrap_trusted_roots(ctx)
     sensitive_masks = bwrap_sensitive_masks(ctx.home, roots)
     network = if ctx.network == false, do: ["--unshare-net"], else: []
 
@@ -401,15 +407,16 @@ defmodule Helyx.Sandbox do
          write_root = resolve_write_root(cwd_exp, opts),
          :ok <- validate_no_nul(write_root) do
       {_root_exp, root_real} = root_pair = resolve_pair(write_root)
+      home = resolve_home(opts)
 
       {:ok,
        %{
          cwd: cwd_pair,
          root: root_pair,
          extra: Enum.map(Keyword.get(opts, :extra_write, []), &resolve_pair/1),
-         git: git_worktree_pairs([root_real, cwd_real]),
+         git: git_worktree_pairs([root_real, cwd_real], home),
          tmpdir: resolve_tmpdir_pair(opts),
-         home: resolve_home(opts),
+         home: home,
          network: Keyword.get(opts, :network, true),
          bwrap: non_empty(Keyword.get(opts, :bwrap)) || "bwrap"
        }}
@@ -444,12 +451,13 @@ defmodule Helyx.Sandbox do
     |> Enum.uniq()
   end
 
-  defp bwrap_writable_roots(ctx, write_targets) do
+  defp bwrap_trusted_roots(ctx) do
     pairs =
-      ([ctx.root, ctx.cwd | ctx.git ++ ctx.extra] ++ List.wrap(ctx.tmpdir))
-      |> Enum.filter(fn {_exp, real} -> File.dir?(real) end)
+      ([ctx.root, ctx.cwd | ctx.extra] ++ List.wrap(ctx.tmpdir))
+      |> Enum.filter(fn {_exp, real} -> real != "/" and File.dir?(real) end)
 
-    (flatten_pairs(pairs) ++ write_targets)
+    pairs
+    |> flatten_pairs()
     |> Enum.uniq()
   end
 
@@ -517,53 +525,89 @@ defmodule Helyx.Sandbox do
     Enum.uniq(dir_preds ++ file_preds)
   end
 
-  defp git_worktree_pairs(start_dirs) do
+  defp git_worktree_pairs(start_dirs, home) do
     start_dirs
     |> Enum.uniq()
-    |> Enum.flat_map(&find_git_worktree_pairs/1)
+    |> Enum.flat_map(&find_git_worktree_pairs(&1, home))
     |> Enum.uniq()
   end
 
-  defp find_git_worktree_pairs(dir) do
+  defp find_git_worktree_pairs(dir, home) do
     git_path = Path.join(dir, ".git")
 
     cond do
       File.regular?(git_path) ->
-        parse_git_file(git_path, dir)
+        parse_git_file(git_path, dir, home)
 
       File.dir?(git_path) ->
         []
 
       true ->
         parent = Path.dirname(dir)
-        if parent == dir, do: [], else: find_git_worktree_pairs(parent)
+        if parent == dir, do: [], else: find_git_worktree_pairs(parent, home)
     end
   end
 
-  defp parse_git_file(git_path, dir) do
+  # Only grant writes to a verified linked worktree: `gitdir` must sit under
+  # `<commondir>/worktrees/<name>`, `<commondir>/HEAD` must exist, and
+  # `<gitdir>/gitdir` must point back to this `.git` file (which a sandboxed
+  # command cannot forge outside already-writable paths). Also reject `/` and
+  # any path equal to/above `HOME` or overlapping sensitive credential paths.
+  defp parse_git_file(git_path, dir, home) do
     with {:ok, content} <- File.read(git_path),
          "gitdir:" <> rest <- first_trimmed_line(content),
          raw when raw != "" <- String.trim(rest),
-         false <- String.contains?(raw, <<0>>) do
-      gitdir_exp = resolve_relative_to(raw, dir)
-      gitdir_real = realpath(gitdir_exp)
-
-      common_pairs =
-        case read_commondir_raw(gitdir_real) do
-          nil ->
-            []
-
-          common_raw ->
-            common_exp = resolve_relative_to(common_raw, gitdir_exp)
-            common_real = realpath(resolve_relative_to(common_raw, gitdir_real))
-            [{common_exp, common_real}]
-        end
-
-      (common_pairs ++ [{gitdir_exp, gitdir_real}])
-      |> Enum.reject(fn {exp, real} -> exp == "/" or real == "/" end)
+         false <- String.contains?(raw, <<0>>),
+         gitdir_exp = resolve_relative_to(raw, dir),
+         gitdir_real = realpath(gitdir_exp),
+         true <- File.dir?(gitdir_real),
+         common_raw when is_binary(common_raw) <- read_commondir_raw(gitdir_real),
+         common_exp = resolve_relative_to(common_raw, gitdir_exp),
+         common_real = realpath(resolve_relative_to(common_raw, gitdir_real)),
+         true <- valid_linked_worktree?(git_path, gitdir_real, common_real),
+         pairs = [{common_exp, common_real}, {gitdir_exp, gitdir_real}],
+         true <- Enum.all?(pairs, &safe_git_pair?(&1, home)) do
+      pairs
     else
       _ -> []
     end
+  end
+
+  defp valid_linked_worktree?(git_path, gitdir_real, common_real) do
+    File.dir?(common_real) and
+      File.regular?(Path.join(common_real, "HEAD")) and
+      Path.dirname(gitdir_real) == Path.join(common_real, "worktrees") and
+      valid_worktree_backpointer?(git_path, gitdir_real)
+  end
+
+  defp valid_worktree_backpointer?(git_path, gitdir_real) do
+    with {:ok, content} <- File.read(Path.join(gitdir_real, "gitdir")),
+         back when back != "" <- first_trimmed_line(content),
+         false <- String.contains?(back, <<0>>) do
+      realpath(resolve_relative_to(back, gitdir_real)) == realpath(git_path)
+    else
+      _ -> false
+    end
+  end
+
+  defp safe_git_pair?({exp, real}, home) do
+    exp != "/" and real != "/" and
+      not overlaps_home_or_sensitive?(exp, real, home)
+  end
+
+  defp overlaps_home_or_sensitive?(_exp, _real, nil), do: false
+
+  defp overlaps_home_or_sensitive?(exp, real, home) do
+    {home_exp, home_real} = resolve_pair(home)
+    candidates = [exp, real]
+
+    ancestor_of_any?(candidates, [home_exp, home_real]) or
+      Enum.any?(@sensitive_dirs ++ @sensitive_files, fn rel ->
+        s_exp = Path.join(home_exp, rel)
+        s_real = realpath(s_exp)
+        sensitive = [s_exp, s_real]
+        ancestor_of_any?(candidates, sensitive) or ancestor_of_any?(sensitive, candidates)
+      end)
   end
 
   defp read_commondir_raw(gitdir) do

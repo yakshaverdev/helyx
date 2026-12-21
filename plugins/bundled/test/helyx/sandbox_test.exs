@@ -135,7 +135,9 @@ defmodule Helyx.SandboxTest do
 
       File.mkdir_p!(wt_gitdir)
       File.mkdir_p!(nested_cwd)
+      File.write!(Path.join(main_git, "HEAD"), "ref: refs/heads/main\n")
       File.write!(Path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/wt1\n")
+      File.write!(Path.join(wt_gitdir, "gitdir"), Path.join(worktree, ".git") <> "\n")
       File.write!(Path.join(wt_gitdir, "commondir"), "../..\n")
 
       assert {:ok, profile} =
@@ -258,7 +260,9 @@ defmodule Helyx.SandboxTest do
 
       File.mkdir_p!(wt_gitdir)
       File.mkdir_p!(nested_cwd)
+      File.write!(Path.join(main_git, "HEAD"), "ref: refs/heads/main\n")
       File.write!(Path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/wt1\n")
+      File.write!(Path.join(wt_gitdir, "gitdir"), Path.join(worktree, ".git") <> "\n")
       File.write!(Path.join(wt_gitdir, "commondir"), "../..\n")
 
       assert {:ok, args} =
@@ -343,6 +347,76 @@ defmodule Helyx.SandboxTest do
 
       assert {:error, msg3} = Sandbox.bwrap_args(["true"], dir, extra_write: "not-a-list")
       assert msg3 =~ ":extra_write"
+    end
+
+    test "ignores hostile .git files attempting to widen sandbox to HOME, ~/.ssh, or via fake commondir",
+         %{tmp_dir: dir} do
+      home = Path.join(dir, "home")
+      ssh = Path.join(home, ".ssh")
+      File.mkdir_p!(ssh)
+
+      # Variant 1: .git pointing directly to ~/.ssh
+      sub_ssh = Path.join(dir, "attack_ssh")
+      File.mkdir_p!(sub_ssh)
+      File.write!(Path.join(sub_ssh, ".git"), "gitdir: #{ssh}\n")
+
+      assert {:ok, bwrap_ssh} =
+               Sandbox.bwrap_args(["true"], sub_ssh, repo_root: sub_ssh, home: home, tmpdir: nil)
+
+      refute has_sequence?(bwrap_ssh, ["--bind", ssh, ssh])
+      assert has_sequence?(bwrap_ssh, ["--tmpfs", ssh])
+
+      assert {:ok, sbpl_ssh} =
+               Sandbox.seatbelt_profile(sub_ssh, repo_root: sub_ssh, home: home, tmpdir: nil)
+
+      assert sbpl_ssh =~ "(deny file-read-data\n  (subpath \"#{ssh}\")"
+      assert sbpl_ssh =~ "(deny file-write*\n  (subpath \"#{ssh}\")"
+
+      # Variant 2: .git pointing directly to HOME
+      sub_home = Path.join(dir, "attack_home")
+      File.mkdir_p!(sub_home)
+      File.write!(Path.join(sub_home, ".git"), "gitdir: #{home}\n")
+
+      assert {:ok, bwrap_home} =
+               Sandbox.bwrap_args(["true"], sub_home,
+                 repo_root: sub_home,
+                 home: home,
+                 tmpdir: nil
+               )
+
+      refute has_sequence?(bwrap_home, ["--bind", home, home])
+
+      assert {:ok, sbpl_home} =
+               Sandbox.seatbelt_profile(sub_home, repo_root: sub_home, home: home, tmpdir: nil)
+
+      refute sbpl_home =~ ~s[(subpath "#{home}")]
+
+      # Variant 3: fake gitdir inside workspace with hostile commondir pointing to HOME
+      sub_common = Path.join(dir, "attack_common")
+      fake_gitdir = Path.join([sub_common, "fake", "worktrees", "wt"])
+      File.mkdir_p!(fake_gitdir)
+      File.write!(Path.join(sub_common, ".git"), "gitdir: #{fake_gitdir}\n")
+      File.write!(Path.join(fake_gitdir, "gitdir"), Path.join(sub_common, ".git") <> "\n")
+      File.write!(Path.join(fake_gitdir, "commondir"), "#{home}\n")
+
+      assert {:ok, bwrap_common} =
+               Sandbox.bwrap_args(["true"], sub_common,
+                 repo_root: sub_common,
+                 home: home,
+                 tmpdir: nil
+               )
+
+      refute has_sequence?(bwrap_common, ["--bind", home, home])
+      refute has_sequence?(bwrap_common, ["--bind", fake_gitdir, fake_gitdir])
+
+      assert {:ok, sbpl_common} =
+               Sandbox.seatbelt_profile(sub_common,
+                 repo_root: sub_common,
+                 home: home,
+                 tmpdir: nil
+               )
+
+      refute sbpl_common =~ ~s[(subpath "#{home}")]
     end
   end
 
