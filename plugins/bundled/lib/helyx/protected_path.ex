@@ -17,15 +17,19 @@ defmodule Helyx.ProtectedPath do
     end
   end
 
+  # Note: path checks are check-then-write (without O_NOFOLLOW opens); they
+  # guard direct file-tool writes and symlink targets against git/safe-mode tampering.
   defp check_segments(segments) do
+    lower = Enum.map(segments, &String.downcase/1)
+
     cond do
-      List.last(segments) == ".git" ->
+      List.last(lower) == ".git" ->
         {:error, "protected git path (.git)"}
 
-      protected_git_subpath?(segments) ->
-        {:error, "protected git metadata path (.git hooks/config/gitdir)"}
+      protected_git_subpath?(lower) ->
+        {:error, "protected git metadata path (.git hooks/config/gitdir/commondir)"}
 
-      protected_safe_mode_path?(segments) ->
+      protected_safe_mode_path?(lower) ->
         {:error, "protected safe-mode marker (.helyx/safe_mode)"}
 
       true ->
@@ -36,7 +40,8 @@ defmodule Helyx.ProtectedPath do
   defp protected_git_subpath?([]), do: false
 
   defp protected_git_subpath?([".git" | rest]) when rest != [] do
-    "hooks" in rest or List.last(rest) in ["config", "config.worktree", "gitdir"] or
+    "hooks" in rest or
+      List.last(rest) in ["config", "config.worktree", "gitdir", "commondir"] or
       protected_git_subpath?(rest)
   end
 

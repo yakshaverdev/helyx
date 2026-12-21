@@ -21,8 +21,13 @@ defmodule Helyx.ProtectedPathTest do
             ".git/hooks/nested/run",
             ".git/config",
             ".git/config.worktree",
+            ".git/commondir",
             ".git/gitdir",
+            ".git/worktrees/wt1/commondir",
             ".git/worktrees/wt1/gitdir",
+            ".GIT/hooks/pre-commit",
+            ".Git/Config",
+            ".git/HOOKS/post-merge",
             ".git/worktrees/wt1/config",
             ".git/worktrees/wt1/config.worktree",
             ".git/worktrees/wt1/hooks/post-checkout",
@@ -41,6 +46,8 @@ defmodule Helyx.ProtectedPathTest do
     test "rejects .helyx/safe_mode and safe_mode.tmp-* markers", %{tmp_dir: dir} do
       for rel <- [
             ".helyx/safe_mode",
+            ".helyx/SAFE_MODE",
+            ".HELYX/Safe_Mode.tmp-99",
             ".helyx/safe_mode.tmp-1234",
             ".helyx/safe_mode.tmp-abc",
             "nested/.helyx/safe_mode",

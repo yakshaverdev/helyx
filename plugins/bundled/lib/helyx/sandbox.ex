@@ -605,8 +605,13 @@ defmodule Helyx.Sandbox do
 
   defp bwrap_git_ro_paths(git_real) do
     hooks = resolve_contained_path(git_real, Path.join(git_real, "hooks"), :directory)
-    config = resolve_contained_path(git_real, Path.join(git_real, "config"), :regular)
-    hooks ++ config
+
+    files =
+      Enum.flat_map(["config", "config.worktree", "commondir", "gitdir"], fn name ->
+        resolve_contained_path(git_real, Path.join(git_real, name), :regular)
+      end)
+
+    hooks ++ files
   end
 
   defp bwrap_safe_mode_ro_paths("/"), do: []
@@ -699,13 +704,14 @@ defmodule Helyx.Sandbox do
           candidate <- [path | contained_realpath(git_real, path)],
           do: sbpl_predicate({:subpath, candidate})
 
-    config_preds =
+    file_preds =
       for base <- Enum.uniq([git_exp, git_real]),
-          path = Path.join(base, "config"),
+          name <- ["config", "config.worktree", "commondir", "gitdir"],
+          path = Path.join(base, name),
           candidate <- [path | contained_realpath(git_real, path)],
           do: sbpl_predicate({:literal, candidate})
 
-    dir_preds ++ hooks_preds ++ config_preds
+    dir_preds ++ hooks_preds ++ file_preds
   end
 
   defp contained_realpath(container_real, path) do
@@ -857,7 +863,9 @@ defmodule Helyx.Sandbox do
          true <- Enum.all?(pairs, &safe_git_pair?(&1, home)) do
       {pairs, {git_path, realpath(git_path)}}
     else
-      _ -> nil
+      # Always protect any regular `.git` pointer file read-only even when
+      # worktree validation refuses to grant write access to its target.
+      _ -> {[], {git_path, realpath(git_path)}}
     end
   end
 

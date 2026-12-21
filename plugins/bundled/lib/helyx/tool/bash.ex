@@ -36,6 +36,7 @@ defmodule Helyx.Tool.Bash do
 
   @sandbox_env_names MapSet.new([
                        "DBUS_SESSION_BUS_ADDRESS",
+                       "DBUS_SYSTEM_BUS_ADDRESS",
                        "SSH_AUTH_SOCK"
                      ])
 
