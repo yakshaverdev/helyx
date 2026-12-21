@@ -82,7 +82,7 @@ defmodule Helyx.Session.LateCallTest do
 
     # The state is a barrier behind the late calls: the session took them all.
     {state, log} =
-      with_log([metadata: [:pid]], fn ->
+      with_log([metadata: [:pid], colors: [enabled: false]], fn ->
         :ok = :sys.resume(pid)
         :sys.get_state(pid)
       end)

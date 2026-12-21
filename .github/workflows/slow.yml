@@ -1,0 +1,64 @@
+name: Slow Tests
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+# Never cancel scheduled or manual slow-tier runs in progress.
+concurrency:
+  group: slow-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  elixir-slow:
+    name: elixir slow (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: helyx, project: ., ripgrep: false }
+          - { name: helyx_plugins, project: plugins/bundled, ripgrep: true }
+          - { name: helyx_tui, project: plugins/tui, ripgrep: false }
+          - { name: coding_agent, project: apps/coding_agent, ripgrep: false }
+    defaults:
+      run:
+        working-directory: ${{ matrix.project }}
+    env:
+      MIX_ENV: test
+      HELYX_SLOW: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        id: beam
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      - if: matrix.ripgrep
+        working-directory: .
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ matrix.project }}/deps
+            ${{ matrix.project }}/_build
+          key: mix-slow-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-${{ hashFiles('**/mix.exs', '**/mix.lock') }}
+          restore-keys: |
+            mix-slow-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-
+            mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-
+
+      - run: mix deps.get --check-locked
+      - run: mix compile --warnings-as-errors
+      - run: mix test --only slow
