@@ -417,6 +417,41 @@ defmodule Helyx.SandboxTest do
                )
 
       refute sbpl_common =~ ~s[(subpath "#{home}")]
+
+      # Variant 4: symlinked .git pointing to another real linked worktree's .git file
+      other_main_git = Path.join([dir, "other_main", ".git"])
+      other_wt_gitdir = Path.join([other_main_git, "worktrees", "other_wt"])
+      other_wt = Path.join(dir, "other_wt")
+      File.mkdir_p!(other_wt_gitdir)
+      File.mkdir_p!(other_wt)
+      File.write!(Path.join(other_main_git, "HEAD"), "ref: refs/heads/main\n")
+      File.write!(Path.join(other_wt, ".git"), "gitdir: #{other_wt_gitdir}\n")
+      File.write!(Path.join(other_wt_gitdir, "gitdir"), Path.join(other_wt, ".git") <> "\n")
+      File.write!(Path.join(other_wt_gitdir, "commondir"), "../..\n")
+
+      sub_symlink = Path.join(dir, "attack_symlink")
+      File.mkdir_p!(sub_symlink)
+      File.ln_s!(Path.join(other_wt, ".git"), Path.join(sub_symlink, ".git"))
+
+      assert {:ok, bwrap_sym} =
+               Sandbox.bwrap_args(["true"], sub_symlink,
+                 repo_root: sub_symlink,
+                 home: home,
+                 tmpdir: nil
+               )
+
+      refute has_sequence?(bwrap_sym, ["--bind", other_main_git, other_main_git])
+      refute has_sequence?(bwrap_sym, ["--bind", other_wt_gitdir, other_wt_gitdir])
+
+      assert {:ok, sbpl_sym} =
+               Sandbox.seatbelt_profile(sub_symlink,
+                 repo_root: sub_symlink,
+                 home: home,
+                 tmpdir: nil
+               )
+
+      refute sbpl_sym =~ ~s[(subpath "#{other_main_git}")]
+      refute sbpl_sym =~ ~s[(subpath "#{other_wt_gitdir}")]
     end
   end
 

@@ -536,7 +536,7 @@ defmodule Helyx.Sandbox do
     git_path = Path.join(dir, ".git")
 
     cond do
-      File.regular?(git_path) ->
+      regular_file?(git_path) ->
         parse_git_file(git_path, dir, home)
 
       File.dir?(git_path) ->
@@ -546,6 +546,10 @@ defmodule Helyx.Sandbox do
         parent = Path.dirname(dir)
         if parent == dir, do: [], else: find_git_worktree_pairs(parent, home)
     end
+  end
+
+  defp regular_file?(path) do
+    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
   end
 
   # Only grant writes to a verified linked worktree: `gitdir` must sit under
@@ -564,7 +568,7 @@ defmodule Helyx.Sandbox do
          common_raw when is_binary(common_raw) <- read_commondir_raw(gitdir_real),
          common_exp = resolve_relative_to(common_raw, gitdir_exp),
          common_real = realpath(resolve_relative_to(common_raw, gitdir_real)),
-         true <- valid_linked_worktree?(git_path, gitdir_real, common_real),
+         true <- valid_linked_worktree?(dir, gitdir_real, common_real),
          pairs = [{common_exp, common_real}, {gitdir_exp, gitdir_real}],
          true <- Enum.all?(pairs, &safe_git_pair?(&1, home)) do
       pairs
@@ -573,18 +577,21 @@ defmodule Helyx.Sandbox do
     end
   end
 
-  defp valid_linked_worktree?(git_path, gitdir_real, common_real) do
+  defp valid_linked_worktree?(dir, gitdir_real, common_real) do
     File.dir?(common_real) and
       File.regular?(Path.join(common_real, "HEAD")) and
       Path.dirname(gitdir_real) == Path.join(common_real, "worktrees") and
-      valid_worktree_backpointer?(git_path, gitdir_real)
+      valid_worktree_backpointer?(dir, gitdir_real)
   end
 
-  defp valid_worktree_backpointer?(git_path, gitdir_real) do
+  defp valid_worktree_backpointer?(dir, gitdir_real) do
+    expected = Path.join(realpath(dir), ".git")
+
     with {:ok, content} <- File.read(Path.join(gitdir_real, "gitdir")),
          back when back != "" <- first_trimmed_line(content),
          false <- String.contains?(back, <<0>>) do
-      realpath(resolve_relative_to(back, gitdir_real)) == realpath(git_path)
+      back_abs = resolve_relative_to(back, gitdir_real)
+      Path.join(realpath(Path.dirname(back_abs)), Path.basename(back_abs)) == expected
     else
       _ -> false
     end
