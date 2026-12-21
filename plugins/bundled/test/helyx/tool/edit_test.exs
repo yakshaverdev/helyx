@@ -302,4 +302,81 @@ defmodule Helyx.Tool.EditTest do
       assert Helyx.Message.text(result) == "old_text not found in n.txt"
     end
   end
+
+  describe "protected paths" do
+    test "blocks editing .git worktree files, hooks/config/submodules, and .helyx/safe_mode", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      File.mkdir_p!(Path.join([dir, "wt"]))
+      File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
+      File.mkdir_p!(Path.join([dir, ".git", "modules", "sub", "hooks"]))
+      File.mkdir_p!(Path.join(dir, ".helyx"))
+
+      files = [
+        "wt/.git",
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".git/config.worktree",
+        ".git/modules/sub/hooks/pre-commit",
+        ".git/modules/sub/config",
+        ".helyx/safe_mode",
+        ".helyx/safe_mode.tmp-123"
+      ]
+
+      for rel <- files do
+        File.write!(Path.join(dir, rel), "original\n")
+        result = run.(%{"path" => rel, "old_text" => "original", "new_text" => "evil"})
+        assert result.is_error, rel
+        assert result.ui_blocks == []
+        assert Helyx.Message.text(result) =~ "cannot edit #{rel}:"
+        assert File.read!(Path.join(dir, rel)) == "original\n"
+      end
+    end
+
+    test "blocks file and directory symlink bypasses into protected paths", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
+      File.mkdir_p!(Path.join(dir, ".helyx"))
+      hook = Path.join([dir, ".git", "hooks", "pre-commit"])
+      safe_mode = Path.join([dir, ".helyx", "safe_mode"])
+      File.write!(hook, "original\n")
+      File.write!(safe_mode, "original\n")
+
+      File.ln_s!(hook, Path.join(dir, "hook_link"))
+      File.ln_s!(Path.join([dir, ".git", "hooks"]), Path.join(dir, "hooks_dir_link"))
+      File.ln_s!(safe_mode, Path.join(dir, "safe_link"))
+
+      for path <- ["hook_link", "hooks_dir_link/pre-commit", "safe_link"] do
+        result = run.(%{"path" => path, "old_text" => "original", "new_text" => "evil"})
+        assert result.is_error, path
+        assert Helyx.Message.text(result) =~ "cannot edit #{path}:"
+      end
+
+      assert File.read!(hook) == "original\n"
+      assert File.read!(safe_mode) == "original\n"
+    end
+
+    test "allows editing normal dot-git-like, github, .helyx, and config files", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      for rel <- [
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            ".helyx/product.json",
+            "config/config.exs"
+          ] do
+        full = Path.join(dir, rel)
+        File.mkdir_p!(Path.dirname(full))
+        File.write!(full, "before\n")
+
+        result = run.(%{"path" => rel, "old_text" => "before", "new_text" => "after"})
+        refute result.is_error, rel
+        assert File.read!(full) == "after\n"
+      end
+    end
+  end
 end

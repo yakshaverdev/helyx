@@ -19,8 +19,6 @@ defmodule Helyx.Tool.Bash do
                       "AWS_ACCESS_KEY_ID",
                       "AWS_SECRET_ACCESS_KEY",
                       "AWS_SESSION_TOKEN",
-                      "DBUS_SESSION_BUS_ADDRESS",
-                      "SSH_AUTH_SOCK",
                       "GEMINI_API_KEY",
                       "GOOGLE_API_KEY",
                       "OPENROUTER_API_KEY",
@@ -35,6 +33,12 @@ defmodule Helyx.Tool.Bash do
                       "HELYX_SERVER_TOKEN",
                       "HELYX_MCP_TOKEN"
                     ])
+
+  @sandbox_env_names MapSet.new([
+                       "DBUS_SESSION_BUS_ADDRESS",
+                       "DBUS_SYSTEM_BUS_ADDRESS",
+                       "SSH_AUTH_SOCK"
+                     ])
 
   @secret_env_pattern ~r/\AHELYX_(?:.*_)?(?:TOKEN|SECRET|KEY)\z|_(?:API_KEY|SECRET_KEY)\z/
 
@@ -205,10 +209,12 @@ defmodule Helyx.Tool.Bash do
 
   defp start(command, dir, session_cwd) do
     bash = System.find_executable("bash") || "/bin/bash"
+    raw_argv = [bash, "-c", command]
 
-    with {:ok, argv} <- Helyx.Sandbox.wrap([bash, "-c", command], dir, sandbox_opts(session_cwd)),
+    with {:ok, argv} <- Helyx.Sandbox.wrap(raw_argv, dir, sandbox_opts(session_cwd)),
+         sandboxed? = argv != raw_argv,
          {:started, _port, _pre, _handles} = started <-
-           Helyx.Watchdog.start(argv, dir, nil, unset: unset_secrets()) do
+           Helyx.Watchdog.start(argv, dir, nil, unset: unset_env_names(sandboxed?)) do
       started
     else
       {:error, reason} -> {:error, "the command did not start: " <> reason}
@@ -241,8 +247,10 @@ defmodule Helyx.Tool.Bash do
     MapSet.member?(@secret_env_names, name) or Regex.match?(@secret_env_pattern, name)
   end
 
-  defp unset_secrets do
-    for {name, _value} <- System.get_env(), secret_env?(name), do: name
+  defp unset_env_names(sandboxed?) do
+    for {name, _value} <- System.get_env(),
+        secret_env?(name) or (sandboxed? and MapSet.member?(@sandbox_env_names, name)),
+        do: name
   end
 
   defp result(port, out, handles, deadline, limit_ms) do

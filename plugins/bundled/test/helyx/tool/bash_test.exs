@@ -821,6 +821,15 @@ defmodule Helyx.Tool.Bash.EnvTest do
 
   setup do
     Helyx.Test.Hands.fake()
+    prev_sandbox = Application.fetch_env(:helyx_plugins, :bash_sandbox)
+
+    on_exit(fn ->
+      case prev_sandbox do
+        {:ok, val} -> Application.put_env(:helyx_plugins, :bash_sandbox, val)
+        :error -> Application.delete_env(:helyx_plugins, :bash_sandbox)
+      end
+    end)
+
     :ok
   end
 
@@ -833,8 +842,16 @@ defmodule Helyx.Tool.Bash.EnvTest do
     end)
   end
 
-  test "strips provider, AWS, host socket, and server secret env vars while preserving benign vars",
-       %{tmp_dir: dir} do
+  defp env_probe_command do
+    ~s(printf 'OPENAI=%s\nAWS_ID=%s\nAWS_SEC=%s\nAWS_TOK=%s\nDBUS=%s\nSSH=%s\nSERVER=%s\nCUSTOM=%s\nSVC=%s\nBENIGN=%s\nPATH_SET=%s\n' ) <>
+      ~s("${OPENAI_API_KEY:-unset}" "${AWS_ACCESS_KEY_ID:-unset}" ) <>
+      ~s("${AWS_SECRET_ACCESS_KEY:-unset}" "${AWS_SESSION_TOKEN:-unset}" ) <>
+      ~s("${DBUS_SESSION_BUS_ADDRESS:-unset}" "${SSH_AUTH_SOCK:-unset}" ) <>
+      ~s("${HELYX_SERVER_TOKEN:-unset}" "${HELYX_CUSTOM_SECRET:-unset}" ) <>
+      ~s("${MY_SERVICE_SECRET_KEY:-unset}" "${HELYX_TEST_BENIGN:-unset}" "${PATH:+yes}")
+  end
+
+  defp put_test_env_vars do
     put_env("OPENAI_API_KEY", "sk-test-secret")
     put_env("AWS_ACCESS_KEY_ID", "AKIA-test-secret")
     put_env("AWS_SECRET_ACCESS_KEY", "aws-secret")
@@ -845,18 +862,33 @@ defmodule Helyx.Tool.Bash.EnvTest do
     put_env("HELYX_CUSTOM_SECRET", "custom-secret")
     put_env("MY_SERVICE_SECRET_KEY", "service-secret")
     put_env("HELYX_TEST_BENIGN", "keep-me")
+  end
 
-    command =
-      ~s(printf 'OPENAI=%s\nAWS_ID=%s\nAWS_SEC=%s\nAWS_TOK=%s\nDBUS=%s\nSSH=%s\nSERVER=%s\nCUSTOM=%s\nSVC=%s\nBENIGN=%s\nPATH_SET=%s\n' ) <>
-        ~s("${OPENAI_API_KEY:-unset}" "${AWS_ACCESS_KEY_ID:-unset}" ) <>
-        ~s("${AWS_SECRET_ACCESS_KEY:-unset}" "${AWS_SESSION_TOKEN:-unset}" ) <>
-        ~s("${DBUS_SESSION_BUS_ADDRESS:-unset}" "${SSH_AUTH_SOCK:-unset}" ) <>
-        ~s("${HELYX_SERVER_TOKEN:-unset}" "${HELYX_CUSTOM_SECRET:-unset}" ) <>
-        ~s("${MY_SERVICE_SECRET_KEY:-unset}" "${HELYX_TEST_BENIGN:-unset}" "${PATH:+yes}")
+  test "keeps SSH_AUTH_SOCK and DBUS_SESSION_BUS_ADDRESS when bash_sandbox is :off while still stripping secrets",
+       %{tmp_dir: dir} do
+    put_test_env_vars()
+    Application.put_env(:helyx_plugins, :bash_sandbox, :off)
 
-    assert {:ok, output} = Helyx.Tool.Bash.run(%{"command" => command}, dir)
+    assert {:ok, output} = Helyx.Tool.Bash.run(%{"command" => env_probe_command()}, dir)
 
     assert output ==
-             "OPENAI=unset\nAWS_ID=unset\nAWS_SEC=unset\nAWS_TOK=unset\nDBUS=unset\nSSH=unset\nSERVER=unset\nCUSTOM=unset\nSVC=unset\nBENIGN=keep-me\nPATH_SET=yes\n"
+             "OPENAI=unset\nAWS_ID=unset\nAWS_SEC=unset\nAWS_TOK=unset\n" <>
+               "DBUS=unix:path=/run/user/1000/bus\nSSH=/tmp/ssh-agent.sock\n" <>
+               "SERVER=unset\nCUSTOM=unset\nSVC=unset\nBENIGN=keep-me\nPATH_SET=yes\n"
+  end
+
+  test "strips SSH_AUTH_SOCK and DBUS_SESSION_BUS_ADDRESS along with secrets when sandbox is active",
+       %{tmp_dir: dir} do
+    if Helyx.Sandbox.available?() do
+      put_test_env_vars()
+      Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
+
+      assert {:ok, output} = Helyx.Tool.Bash.run(%{"command" => env_probe_command()}, dir)
+
+      assert output ==
+               "OPENAI=unset\nAWS_ID=unset\nAWS_SEC=unset\nAWS_TOK=unset\n" <>
+                 "DBUS=unset\nSSH=unset\nSERVER=unset\nCUSTOM=unset\nSVC=unset\n" <>
+                 "BENIGN=keep-me\nPATH_SET=yes\n"
+    end
   end
 end

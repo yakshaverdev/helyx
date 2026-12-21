@@ -109,4 +109,92 @@ defmodule Helyx.Tool.WriteTest do
     assert result.is_error
     assert Helyx.Message.text(result) == "content is required"
   end
+
+  describe "protected paths" do
+    test "blocks writing .git files, git hooks/config/submodules, and .helyx/safe_mode", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
+      File.mkdir_p!(Path.join([dir, ".git", "modules", "sub", "hooks"]))
+      File.mkdir_p!(Path.join(dir, ".helyx"))
+      File.write!(Path.join([dir, ".git", "config"]), "[core]\n")
+      File.write!(Path.join([dir, ".helyx", "safe_mode"]), "safe\n")
+
+      for path <- [
+            ".git",
+            "nested/.git",
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".git/config.worktree",
+            ".git/worktrees/wt1/gitdir",
+            ".git/modules/sub/hooks/pre-commit",
+            ".git/modules/sub/config",
+            ".helyx/safe_mode",
+            ".helyx/safe_mode.tmp-123"
+          ] do
+        result = run.(%{"path" => path, "content" => "evil"})
+        assert result.is_error, path
+        assert result.ui_blocks == []
+        assert Helyx.Message.text(result) =~ "cannot write #{path}:"
+      end
+
+      refute File.exists?(Path.join(dir, "nested/.git"))
+      refute File.exists?(Path.join(dir, ".git/hooks/pre-commit"))
+      refute File.exists?(Path.join(dir, ".git/modules/sub/hooks/pre-commit"))
+      refute File.exists?(Path.join(dir, ".helyx/safe_mode.tmp-123"))
+      assert File.read!(Path.join(dir, ".git/config")) == "[core]\n"
+      assert File.read!(Path.join(dir, ".helyx/safe_mode")) == "safe\n"
+    end
+
+    test "blocks overwriting an existing linked worktree .git pointer file", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      wt_git = Path.join(dir, ".git")
+      File.write!(wt_git, "gitdir: ../main/.git/worktrees/wt1\n")
+
+      result = run.(%{"path" => ".git", "content" => "gitdir: ./fake/.git\n"})
+      assert result.is_error
+      assert Helyx.Message.text(result) =~ "cannot write .git:"
+      assert File.read!(wt_git) == "gitdir: ../main/.git/worktrees/wt1\n"
+    end
+
+    test "blocks file and directory symlink bypasses into protected paths", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
+      File.mkdir_p!(Path.join(dir, ".helyx"))
+      File.ln_s!(Path.join([dir, ".git", "hooks", "pre-commit"]), Path.join(dir, "hook_link"))
+      File.ln_s!(Path.join([dir, ".git", "hooks"]), Path.join(dir, "hooks_dir_link"))
+      File.ln_s!(Path.join([dir, ".helyx", "safe_mode"]), Path.join(dir, "safe_link"))
+
+      for path <- ["hook_link", "hooks_dir_link/post-checkout", "safe_link"] do
+        result = run.(%{"path" => path, "content" => "evil"})
+        assert result.is_error, path
+        assert Helyx.Message.text(result) =~ "cannot write #{path}:"
+      end
+
+      refute File.exists?(Path.join([dir, ".git", "hooks", "pre-commit"]))
+      refute File.exists?(Path.join([dir, ".git", "hooks", "post-checkout"]))
+      refute File.exists?(Path.join([dir, ".helyx", "safe_mode"]))
+    end
+
+    test "allows normal dot-git-like, github, .helyx, and config files", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      for path <- [
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            ".helyx/product.json",
+            "config/config.exs"
+          ] do
+        result = run.(%{"path" => path, "content" => "ok\n"})
+        refute result.is_error, path
+        assert File.read!(Path.join(dir, path)) == "ok\n"
+      end
+    end
+  end
 end

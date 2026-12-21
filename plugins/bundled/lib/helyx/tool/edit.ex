@@ -50,7 +50,8 @@ defmodule Helyx.Tool.Edit do
       new = args["new_text"]
       full = Path.expand(path, cwd)
 
-      with {:ok, text} <- read(full, path),
+      with :ok <- check_protected(full, path),
+           {:ok, text} <- read(full, path),
            {:ok, from, to, new} <- locate(text, args["old_text"], new, path),
            block = diff(path, text, from, to, new),
            :ok <- write(full, splice(text, from, to, new), path) do
@@ -257,6 +258,12 @@ defmodule Helyx.Tool.Edit do
   defp boundary(line, t, k, nk) do
     {g, rest} = next_grapheme(line)
     boundary(rest, t, k + byte_size(g), nk + byte_size(norm(g)))
+  end
+
+  defp check_protected(full, path) do
+    with {:error, reason} <- Helyx.ProtectedPath.check(full) do
+      {:error, "cannot edit #{path}: #{reason}"}
+    end
   end
 
   defp read(full, path) do

@@ -187,19 +187,26 @@ defmodule Helyx.SandboxTest do
         assert repo_profile =~ ~s[(literal "#{Path.join([base, ".helyx", "safe_mode"])}")]
       end
 
-      # Linked worktree: protects both commondir and gitdir (plus hooks/config) and worktree .helyx/safe_mode.
+      # Linked worktree (also accessed via symlink): protects commondir, gitdir
+      # (plus hooks/config), the worktree `.git` file (expanded + realpath), and `.helyx/safe_mode`.
       main_git = Path.join([dir, "main", ".git"])
       wt_gitdir = Path.join([main_git, "worktrees", "wt1"])
       worktree = Path.join(dir, "wt1")
+      link_worktree = Path.join(dir, "link_wt1")
       File.mkdir_p!(wt_gitdir)
       File.mkdir_p!(worktree)
+      File.ln_s!(worktree, link_worktree)
       File.write!(Path.join(main_git, "HEAD"), "ref: refs/heads/main\n")
       File.write!(Path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/wt1\n")
       File.write!(Path.join(wt_gitdir, "gitdir"), Path.join(worktree, ".git") <> "\n")
       File.write!(Path.join(wt_gitdir, "commondir"), "../..\n")
 
       assert {:ok, wt_profile} =
-               Sandbox.seatbelt_profile(worktree, repo_root: worktree, home: nil, tmpdir: nil)
+               Sandbox.seatbelt_profile(link_worktree,
+                 repo_root: link_worktree,
+                 home: nil,
+                 tmpdir: nil
+               )
 
       {wt_allow_pos, _} = :binary.match(wt_profile, "(allow file-write*\n")
       {wt_deny_pos, _} = :binary.match(wt_profile, "(deny file-write*\n")
@@ -211,6 +218,8 @@ defmodule Helyx.SandboxTest do
         assert wt_profile =~ ~s[(literal "#{Path.join(git_dir, "config")}")]
       end
 
+      assert wt_profile =~ ~s[(literal "#{Path.join(link_worktree, ".git")}")]
+      assert wt_profile =~ ~s[(literal "#{Path.join(worktree, ".git")}")]
       assert wt_profile =~ ~s[(literal "#{Path.join(worktree, ".helyx")}")]
       assert wt_profile =~ ~s[(literal "#{Path.join([worktree, ".helyx", "safe_mode"])}")]
     end
@@ -390,39 +399,49 @@ defmodule Helyx.SandboxTest do
 
       refute has_sequence?(sub_root_args, ["--bind", git_dir, git_dir])
 
-      # Linked worktree with hooks/config in commondir and config in gitdir.
+      # Linked worktree with hooks/config in commondir, config in gitdir, and `.git` pointer file.
       main_git = Path.join([dir, "main", ".git"])
       main_hooks = Path.join(main_git, "hooks")
       main_config = Path.join(main_git, "config")
       wt_gitdir = Path.join([main_git, "worktrees", "wt1"])
       wt_config = Path.join(wt_gitdir, "config")
       worktree = Path.join(dir, "wt1")
+      wt_git_file = Path.join(worktree, ".git")
+      link_worktree = Path.join(dir, "link_wt1")
       File.mkdir_p!(main_hooks)
       File.mkdir_p!(wt_gitdir)
       File.mkdir_p!(worktree)
+      File.ln_s!(worktree, link_worktree)
       File.write!(Path.join(main_git, "HEAD"), "ref: refs/heads/main\n")
       File.write!(main_config, "[core]\n")
       File.write!(wt_config, "[core]\n")
-      File.write!(Path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/wt1\n")
-      File.write!(Path.join(wt_gitdir, "gitdir"), Path.join(worktree, ".git") <> "\n")
+      File.write!(wt_git_file, "gitdir: ../main/.git/worktrees/wt1\n")
+      File.write!(Path.join(wt_gitdir, "gitdir"), wt_git_file <> "\n")
       File.write!(Path.join(wt_gitdir, "commondir"), "../..\n")
 
       assert {:ok, wt_args} =
-               Sandbox.bwrap_args(["true"], worktree, repo_root: worktree, home: nil, tmpdir: nil)
+               Sandbox.bwrap_args(["true"], link_worktree,
+                 repo_root: link_worktree,
+                 home: nil,
+                 tmpdir: nil
+               )
 
       # Worktree commondir and gitdir are already bound once in write_targets (no duplicate --bind).
       assert count_sequences(wt_args, ["--bind", main_git, main_git]) == 1
       assert count_sequences(wt_args, ["--bind", wt_gitdir, wt_gitdir]) == 1
 
       last_bind =
-        max(
+        Enum.max([
+          sequence_index(wt_args, ["--bind", worktree, worktree]),
           sequence_index(wt_args, ["--bind", main_git, main_git]),
           sequence_index(wt_args, ["--bind", wt_gitdir, wt_gitdir])
-        )
+        ])
 
       assert last_bind < sequence_index(wt_args, ["--ro-bind", main_hooks, main_hooks])
       assert last_bind < sequence_index(wt_args, ["--ro-bind", main_config, main_config])
       assert last_bind < sequence_index(wt_args, ["--ro-bind", wt_config, wt_config])
+      assert last_bind < sequence_index(wt_args, ["--ro-bind", wt_git_file, wt_git_file])
+      assert count_sequences(wt_args, ["--ro-bind", wt_git_file, wt_git_file]) == 1
 
       # Escaping symlinks at hooks/config/safe_mode are skipped.
       esc_repo = Path.join(dir, "esc_repo")
@@ -443,7 +462,12 @@ defmodule Helyx.SandboxTest do
       refute has_sequence?(esc_args, ["--ro-bind", outside_file, outside_file])
     end
 
-    test "masks /run/user and docker sockets when present on host", %{tmp_dir: dir} do
+    test "masks /run/user, docker, and system D-Bus sockets when present on host", %{
+      tmp_dir: dir
+    } do
+      assert "/run/dbus/system_bus_socket" in Sandbox.host_sockets()
+      assert "/var/run/dbus/system_bus_socket" in Sandbox.host_sockets()
+
       work = Path.join(dir, "work")
       File.mkdir_p!(work)
 
@@ -454,11 +478,14 @@ defmodule Helyx.SandboxTest do
         assert has_sequence?(args, ["--tmpfs", "/run/user"])
       end
 
-      for sock <- ["/var/run/docker.sock", "/run/docker.sock"], File.exists?(sock) do
-        # Resolved realpath is masked once with /dev/null.
-        assert Enum.any?(["/run/docker.sock", "/var/run/docker.sock"], fn path ->
-                 has_sequence?(args, ["--ro-bind", "/dev/null", path])
-               end)
+      for candidates <- [
+            ["/run/docker.sock", "/var/run/docker.sock"],
+            ["/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket"]
+          ],
+          Enum.any?(candidates, &File.exists?/1) do
+        # Resolved realpath is masked exactly once with /dev/null.
+        masked = Enum.map(candidates, &count_sequences(args, ["--ro-bind", "/dev/null", &1]))
+        assert Enum.sum(masked) == 1
       end
     end
 
@@ -1167,6 +1194,16 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
 
           assert sock_out =~ "Exit code:"
         end
+
+        if File.exists?("/run/dbus/system_bus_socket") do
+          assert {:ok, dbus_out} =
+                   Helyx.Tool.Bash.run(
+                     %{"command" => "test -S /run/dbus/system_bus_socket"},
+                     work
+                   )
+
+          assert dbus_out =~ "Exit code:"
+        end
       end
     end
   end
@@ -1257,7 +1294,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     end
   end
 
-  test "live OS sandbox allows git add and git commit inside a git worktree while protecting hooks and config",
+  test "live OS sandbox allows git add and git commit inside a git worktree while protecting hooks, config, and .git pointer file",
        %{tmp_dir: dir} do
     if Sandbox.available?() and System.find_executable("git") do
       main_repo = Path.join(dir, "main_repo")
@@ -1279,8 +1316,26 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
           stderr_to_stdout: true
         )
 
+      wt_git_file = Path.join(worktree, ".git")
+      orig_wt_git = File.read!(wt_git_file)
       orig_config = File.read!(Path.join([main_repo, ".git", "config"]))
       Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
+
+      # Overwriting, removing, or renaming the linked worktree `.git` pointer file fails.
+      assert {:ok, overwrite_out} =
+               Helyx.Tool.Bash.run(%{"command" => "echo 'gitdir: ./fake/.git' > .git"}, worktree)
+
+      assert overwrite_out =~ "Exit code:"
+      assert File.read!(wt_git_file) == orig_wt_git
+
+      assert {:ok, rm_out} = Helyx.Tool.Bash.run(%{"command" => "rm .git"}, worktree)
+      assert rm_out =~ "Exit code:"
+      assert File.read!(wt_git_file) == orig_wt_git
+
+      assert {:ok, mv_out} = Helyx.Tool.Bash.run(%{"command" => "mv .git .git.bak"}, worktree)
+      assert mv_out =~ "Exit code:"
+      assert File.read!(wt_git_file) == orig_wt_git
+      refute File.exists?(Path.join(worktree, ".git.bak"))
 
       # git add + git commit succeeds inside the worktree even though main_repo/.git is outside cwd.
       assert {:ok, commit_out} =
