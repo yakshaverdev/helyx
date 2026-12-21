@@ -133,8 +133,10 @@ defmodule Helyx.Transport.WebSocketMCPIsolationTest do
     {first_task, rest_tasks} = Map.pop!(tasks, 1)
     assert {:ok, %{status: 200}} = Task.await(first_task, 5_000)
 
-    # The released slot is now available for a new /mcp request.
-    assert rpc(url, token, "ping", %{}, finch: [name: finch]).status == 200
+    # The released slot becomes available once the server finishes its `after` cleanup.
+    Events.wait_until(fn ->
+      rpc(url, token, "ping", %{}, finch: [name: finch]).status == 200
+    end)
 
     # Refill the 64th slot, then abruptly `:kill` its request handler process so `after`
     # never runs: the monitored WebSocket.Gate must still release the slot automatically.

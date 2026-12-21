@@ -217,13 +217,13 @@ defmodule Helyx.Product.ScaffoldTest do
       assert mod.approval_config() == [
                default: :ask,
                repo_root: dir,
-               bash_outside_repo: :deny
+               bash_outside_repo: :ask
              ]
 
       config = File.read!(Path.join(dir, "config/config.exs"))
       assert config =~ "config :helyx_plugins, :approval_hook"
       assert config =~ "repo_root: Path.expand(\"..\", __DIR__)"
-      assert config =~ "bash_outside_repo: :deny"
+      assert config =~ "bash_outside_repo: :ask"
       assert config =~ "safe_mode_file: nil"
 
       gitignore = File.read!(Path.join(dir, ".gitignore"))

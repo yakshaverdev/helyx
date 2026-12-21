@@ -210,7 +210,7 @@ defmodule Helyx.ModelContext.ProductAgentTest do
       config = Helyx.ProductAgent.approval_config(dir)
       assert config[:repo_root] == Path.expand(dir)
       assert config[:default] == :ask
-      assert config[:bash_outside_repo] == :deny
+      assert config[:bash_outside_repo] == :ask
 
       outside = Path.dirname(dir)
 

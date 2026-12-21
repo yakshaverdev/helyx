@@ -85,10 +85,11 @@ defmodule Helyx.Tool.Bash.PreambleTest do
   end
 
   test "the group marker is found after perl's own warnings", %{tmp_dir: dir} do
-    assert {:ok, text} = Helyx.Tool.Bash.run(%{"command" => "echo $$; ps -o pgid= -p $$"}, dir)
+    assert {:ok, text} = Helyx.Tool.Bash.run(%{"command" => "ps -o pgid= -p $$"}, dir)
+    assert_received {:held, {:command, group, _record}}
     # The marker line is gone from the output: what is left of the numbers
-    # is the command's own pid and its group, which are equal.
-    assert [pid, pgid] = Regex.scan(~r/^\s*(\d+)\s*$/m, text, capture: :all_but_first)
-    assert pid == pgid
+    # is only the command's own process group, matching the held marker.
+    assert [[pgid]] = Regex.scan(~r/^\s*(\d+)\s*$/m, text, capture: :all_but_first)
+    assert pgid == Integer.to_string(group)
   end
 end

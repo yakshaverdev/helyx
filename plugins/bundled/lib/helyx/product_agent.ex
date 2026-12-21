@@ -146,7 +146,7 @@ defmodule Helyx.ProductAgent do
     [
       default: Keyword.get(opts, :default, :ask),
       repo_root: Path.expand(root),
-      bash_outside_repo: Keyword.get(opts, :bash_outside_repo, :deny)
+      bash_outside_repo: Keyword.get(opts, :bash_outside_repo, :ask)
     ]
   end
 

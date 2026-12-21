@@ -54,8 +54,11 @@ defmodule Helyx.Tool.Bash do
   call returns when stdout closes, so a background child that keeps stdout
   open holds the call until it exits.
 
-  Known provider and server secret environment variables are unset in the child
-  environment as defense in depth (not OS isolation).
+  Commands are wrapped with `Helyx.Sandbox` (macOS `sandbox-exec` or Linux
+  `bwrap` when available, configurable via `:bash_sandbox`) to restrict
+  filesystem writes and mask sensitive home credential paths, alongside
+  unsetting known provider and server secret environment variables in the
+  child environment.
   """
 
   @behaviour Helyx.Tool
@@ -194,9 +197,12 @@ defmodule Helyx.Tool.Bash do
   defp start(command, cwd) do
     bash = System.find_executable("bash") || "/bin/bash"
 
-    case Helyx.Watchdog.start([bash, "-c", command], cwd, nil, unset: unset_secrets()) do
+    with {:ok, argv} <- Helyx.Sandbox.wrap([bash, "-c", command], cwd),
+         {:started, _port, _pre, _handles} = started <-
+           Helyx.Watchdog.start(argv, cwd, nil, unset: unset_secrets()) do
+      started
+    else
       {:error, reason} -> {:error, "the command did not start: " <> reason}
-      started -> started
     end
   end
 
