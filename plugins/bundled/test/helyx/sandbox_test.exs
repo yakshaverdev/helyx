@@ -8,7 +8,7 @@ defmodule Helyx.SandboxTest do
   @moduletag :tmp_dir
 
   describe "seatbelt_profile/2" do
-    test "builds allowlist with write_root, cwd, standard temp/dev paths, and extra_write",
+    test "builds allowlist with write_root, standard temp/dev paths, and extra_write without widening to outside cwd",
          %{tmp_dir: dir} do
       repo = Path.join(dir, "repo")
       work = Path.join(dir, "work")
@@ -27,7 +27,7 @@ defmodule Helyx.SandboxTest do
       assert profile =~ "(allow default)"
       assert profile =~ "(deny file-write*)"
       assert profile =~ ~s[(subpath "#{repo}")]
-      assert profile =~ ~s[(subpath "#{work}")]
+      refute profile =~ ~s[(subpath "#{work}")]
       assert profile =~ ~s[(subpath "#{extra}")]
       assert profile =~ ~s[(subpath "/tmp")]
       assert profile =~ ~s[(subpath "/private/tmp")]
@@ -37,6 +37,24 @@ defmodule Helyx.SandboxTest do
       assert profile =~ ~s[(literal "/dev/tty")]
       assert profile =~ ~s[(subpath "/dev/fd")]
       refute profile =~ "(deny network*)"
+
+      # Without an explicit root, cwd itself is the write_root.
+      assert {:ok, cwd_profile} = Sandbox.seatbelt_profile(work, home: nil, tmpdir: nil)
+      assert cwd_profile =~ ~s[(subpath "#{work}")]
+
+      # With default_root, outside cwd does not widen writes or suppress sensitive denies.
+      ssh = Path.join(home, ".ssh")
+
+      assert {:ok, default_root_profile} =
+               Sandbox.seatbelt_profile(ssh,
+                 default_root: repo,
+                 home: home,
+                 tmpdir: nil
+               )
+
+      assert default_root_profile =~ ~s[(subpath "#{repo}")]
+      assert default_root_profile =~ "(deny file-read-data\n  (subpath \"#{ssh}\")"
+      assert default_root_profile =~ "(deny file-write*\n  (subpath \"#{ssh}\")"
     end
 
     test "includes both expanded and realpath for symlinked roots and deduplicates",
@@ -97,12 +115,24 @@ defmodule Helyx.SandboxTest do
             ".config/gcloud",
             ".helyx",
             ".docker",
-            ".azure"
+            ".azure",
+            ".claude",
+            ".codex",
+            ".password-store",
+            ".local/share/keyrings"
           ] do
         assert profile =~ ~s[(subpath "#{Path.join(home, rel)}")]
       end
 
-      for rel <- [".netrc", ".npmrc", ".git-credentials", ".pgpass"] do
+      for rel <- [
+            ".netrc",
+            ".npmrc",
+            ".git-credentials",
+            ".pgpass",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+            ".pypirc"
+          ] do
         assert profile =~ ~s[(literal "#{Path.join(home, rel)}")]
       end
 
@@ -121,10 +151,68 @@ defmodule Helyx.SandboxTest do
 
       assert sibling_profile =~ ~s[(subpath "#{Path.join(home, ".ssh")}")]
 
-      # When home is nil, no sensitive deny blocks are emitted.
+      # When home is nil, no sensitive deny blocks are emitted (only protected write denies remain).
       assert {:ok, no_home} = Sandbox.seatbelt_profile(work, repo_root: work, home: nil)
       refute no_home =~ "deny file-read-data"
-      refute no_home =~ "(deny file-write*\n"
+      refute no_home =~ ".ssh"
+      assert no_home =~ ~s[(literal "#{Path.join([work, ".helyx", "safe_mode"])}")]
+    end
+
+    test "denies writes to .git/hooks, .git/config, and .helyx/safe_mode after allow file-write* for regular repos and worktrees",
+         %{tmp_dir: dir} do
+      # Regular repo accessed via a symlinked root (tests both expanded and
+      # realpath, even before hooks/config/safe_mode exist).
+      real_repo = Path.join(dir, "real_repo")
+      link_repo = Path.join(dir, "link_repo")
+      File.mkdir_p!(Path.join(real_repo, ".git"))
+      File.mkdir_p!(Path.join(real_repo, "sub"))
+      File.ln_s!(real_repo, link_repo)
+
+      assert {:ok, repo_profile} =
+               Sandbox.seatbelt_profile(Path.join(link_repo, "sub"),
+                 repo_root: link_repo,
+                 home: nil,
+                 tmpdir: nil
+               )
+
+      {allow_pos, _} = :binary.match(repo_profile, "(allow file-write*\n")
+      {deny_pos, _} = :binary.match(repo_profile, "(deny file-write*\n")
+      assert allow_pos < deny_pos
+
+      for base <- [link_repo, real_repo] do
+        assert repo_profile =~ ~s[(literal "#{Path.join(base, ".git")}")]
+        assert repo_profile =~ ~s[(subpath "#{Path.join([base, ".git", "hooks"])}")]
+        assert repo_profile =~ ~s[(literal "#{Path.join([base, ".git", "config"])}")]
+        assert repo_profile =~ ~s[(literal "#{Path.join(base, ".helyx")}")]
+        assert repo_profile =~ ~s[(literal "#{Path.join([base, ".helyx", "safe_mode"])}")]
+      end
+
+      # Linked worktree: protects both commondir and gitdir (plus hooks/config) and worktree .helyx/safe_mode.
+      main_git = Path.join([dir, "main", ".git"])
+      wt_gitdir = Path.join([main_git, "worktrees", "wt1"])
+      worktree = Path.join(dir, "wt1")
+      File.mkdir_p!(wt_gitdir)
+      File.mkdir_p!(worktree)
+      File.write!(Path.join(main_git, "HEAD"), "ref: refs/heads/main\n")
+      File.write!(Path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/wt1\n")
+      File.write!(Path.join(wt_gitdir, "gitdir"), Path.join(worktree, ".git") <> "\n")
+      File.write!(Path.join(wt_gitdir, "commondir"), "../..\n")
+
+      assert {:ok, wt_profile} =
+               Sandbox.seatbelt_profile(worktree, repo_root: worktree, home: nil, tmpdir: nil)
+
+      {wt_allow_pos, _} = :binary.match(wt_profile, "(allow file-write*\n")
+      {wt_deny_pos, _} = :binary.match(wt_profile, "(deny file-write*\n")
+      assert wt_allow_pos < wt_deny_pos
+
+      for git_dir <- [main_git, wt_gitdir] do
+        assert wt_profile =~ ~s[(literal "#{git_dir}")]
+        assert wt_profile =~ ~s[(subpath "#{Path.join(git_dir, "hooks")}")]
+        assert wt_profile =~ ~s[(literal "#{Path.join(git_dir, "config")}")]
+      end
+
+      assert wt_profile =~ ~s[(literal "#{Path.join(worktree, ".helyx")}")]
+      assert wt_profile =~ ~s[(literal "#{Path.join([worktree, ".helyx", "safe_mode"])}")]
     end
 
     test "allows git worktree gitdir and commondir when .git is a file", %{tmp_dir: dir} do
@@ -157,7 +245,7 @@ defmodule Helyx.SandboxTest do
   end
 
   describe "bwrap_args/3" do
-    test "uses base flags with shared /tmp, binds existing dirs, and skips missing repo_root/extra_write",
+    test "uses base flags with private --tmpfs /tmp, binds existing dirs, and skips missing repo_root/extra_write",
          %{tmp_dir: dir} do
       work = Path.join(dir, "work")
       extra_exists = Path.join(dir, "extra_ok")
@@ -176,33 +264,38 @@ defmodule Helyx.SandboxTest do
                  tmpdir: nil
                )
 
-      expected_tmp =
-        if File.dir?("/tmp"), do: ["--bind", "/tmp", "/tmp"], else: ["--tmpfs", "/tmp"]
-
-      assert Sandbox.bwrap_base_flags() ==
-               [
-                 "--die-with-parent",
-                 "--ro-bind",
-                 "/",
-                 "/",
-                 "--dev",
-                 "/dev",
-                 "--proc",
-                 "/proc"
-               ] ++ expected_tmp
+      assert Sandbox.bwrap_base_flags() == [
+               "--die-with-parent",
+               "--ro-bind",
+               "/",
+               "/",
+               "--dev",
+               "/dev",
+               "--proc",
+               "/proc",
+               "--tmpfs",
+               "/tmp"
+             ]
 
       assert Enum.take(args, 1 + length(Sandbox.bwrap_base_flags())) ==
                ["bwrap" | Sandbox.bwrap_base_flags()]
 
       refute "--unshare-pid" in args
+      refute has_sequence?(args, ["--bind", "/tmp", "/tmp"])
       refute has_sequence?(args, ["--bind", missing_repo, missing_repo])
-      assert has_sequence?(args, ["--bind", work, work])
+      refute has_sequence?(args, ["--bind", work, work])
       assert has_sequence?(args, ["--bind", extra_exists, extra_exists])
       refute has_sequence?(args, ["--bind", extra_missing, extra_missing])
       assert Enum.take(args, -6) == ["--chdir", work, "--", "/bin/bash", "-c", "pwd"]
+
+      # When no explicit root is configured, cwd itself is bound writable.
+      assert {:ok, cwd_args} =
+               Sandbox.bwrap_args(["/bin/bash", "-c", "pwd"], work, home: nil, tmpdir: nil)
+
+      assert has_sequence?(cwd_args, ["--bind", work, work])
     end
 
-    test "binds existing TMPDIR outside /tmp and skips missing or /tmp-covered TMPDIR",
+    test "binds existing TMPDIR other than /tmp and never bind-mounts /tmp itself",
          %{tmp_dir: dir} do
       work = Path.join(dir, "work")
       custom_tmp = Path.join(dir, "custom_tmp")
@@ -220,6 +313,11 @@ defmodule Helyx.SandboxTest do
 
       refute has_sequence?(args_missing, ["--bind", missing_tmp, missing_tmp])
 
+      assert {:ok, args_tmp_root} =
+               Sandbox.bwrap_args(["true"], work, repo_root: work, home: nil, tmpdir: "/tmp")
+
+      refute has_sequence?(args_tmp_root, ["--bind", "/tmp", "/tmp"])
+
       if File.dir?("/tmp") do
         tmp_sub = Path.join("/tmp", "helyx_sandbox_tmpdir_#{System.unique_integer([:positive])}")
         File.mkdir_p!(tmp_sub)
@@ -228,28 +326,238 @@ defmodule Helyx.SandboxTest do
         assert {:ok, args_under_tmp} =
                  Sandbox.bwrap_args(["true"], work, repo_root: work, home: nil, tmpdir: tmp_sub)
 
-        refute has_sequence?(args_under_tmp, ["--bind", tmp_sub, tmp_sub])
+        assert has_sequence?(args_under_tmp, ["--bind", tmp_sub, tmp_sub])
       end
     end
 
-    test "binds cwd separately only when outside write_root", %{tmp_dir: dir} do
+    test "ro-binds extra_read paths after --tmpfs /tmp and skips /tmp, /, or missing paths",
+         %{tmp_dir: dir} do
+      work = Path.join(dir, "work")
+      bg_dir = Path.join(dir, "bg_dir")
+      missing_read = Path.join(dir, "missing_read")
+      File.mkdir_p!(work)
+      File.mkdir_p!(bg_dir)
+
+      assert {:ok, args} =
+               Sandbox.bwrap_args(["true"], work,
+                 repo_root: work,
+                 extra_read: [bg_dir, missing_read, "/tmp", "/"],
+                 home: nil,
+                 tmpdir: nil
+               )
+
+      assert sequence_index(args, ["--tmpfs", "/tmp"]) <
+               sequence_index(args, ["--ro-bind", bg_dir, bg_dir])
+
+      refute has_sequence?(args, ["--ro-bind", missing_read, missing_read])
+      refute has_sequence?(args, ["--ro-bind", "/tmp", "/tmp"])
+      assert {:error, msg} = Sandbox.bwrap_args(["true"], work, extra_read: "bad", home: nil)
+      assert msg =~ ":extra_read"
+    end
+
+    test "ro-binds .git/hooks, .git/config, and .helyx/safe_mode after writable --bind mounts and skips escaping symlinks",
+         %{tmp_dir: dir} do
+      # Regular repo with hooks, config, and safe_mode.
+      repo = Path.join(dir, "repo")
+      sub = Path.join(repo, "nested")
+      hooks = Path.join([repo, ".git", "hooks"])
+      config = Path.join([repo, ".git", "config"])
+      safe_mode = Path.join([repo, ".helyx", "safe_mode"])
+      File.mkdir_p!(hooks)
+      File.mkdir_p!(sub)
+      File.mkdir_p!(Path.dirname(safe_mode))
+      File.write!(config, "[core]\n")
+      File.write!(safe_mode, ~s({"mode":"safe"}))
+
+      assert {:ok, repo_args} =
+               Sandbox.bwrap_args(["true"], sub, repo_root: repo, home: nil, tmpdir: nil)
+
+      git_dir = Path.join(repo, ".git")
+      helyx_dir = Path.join(repo, ".helyx")
+      bind_idx = sequence_index(repo_args, ["--bind", repo, repo])
+      git_pin_idx = sequence_index(repo_args, ["--bind", git_dir, git_dir])
+      helyx_pin_idx = sequence_index(repo_args, ["--bind", helyx_dir, helyx_dir])
+
+      assert bind_idx < git_pin_idx
+      assert bind_idx < helyx_pin_idx
+      assert git_pin_idx < sequence_index(repo_args, ["--ro-bind", hooks, hooks])
+      assert git_pin_idx < sequence_index(repo_args, ["--ro-bind", config, config])
+      assert helyx_pin_idx < sequence_index(repo_args, ["--ro-bind", safe_mode, safe_mode])
+
+      # When write_root is a subdirectory of a repo, parent .git outside write_root is NOT bound writable.
+      assert {:ok, sub_root_args} =
+               Sandbox.bwrap_args(["true"], sub, repo_root: sub, home: nil, tmpdir: nil)
+
+      refute has_sequence?(sub_root_args, ["--bind", git_dir, git_dir])
+
+      # Linked worktree with hooks/config in commondir and config in gitdir.
+      main_git = Path.join([dir, "main", ".git"])
+      main_hooks = Path.join(main_git, "hooks")
+      main_config = Path.join(main_git, "config")
+      wt_gitdir = Path.join([main_git, "worktrees", "wt1"])
+      wt_config = Path.join(wt_gitdir, "config")
+      worktree = Path.join(dir, "wt1")
+      File.mkdir_p!(main_hooks)
+      File.mkdir_p!(wt_gitdir)
+      File.mkdir_p!(worktree)
+      File.write!(Path.join(main_git, "HEAD"), "ref: refs/heads/main\n")
+      File.write!(main_config, "[core]\n")
+      File.write!(wt_config, "[core]\n")
+      File.write!(Path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/wt1\n")
+      File.write!(Path.join(wt_gitdir, "gitdir"), Path.join(worktree, ".git") <> "\n")
+      File.write!(Path.join(wt_gitdir, "commondir"), "../..\n")
+
+      assert {:ok, wt_args} =
+               Sandbox.bwrap_args(["true"], worktree, repo_root: worktree, home: nil, tmpdir: nil)
+
+      # Worktree commondir and gitdir are already bound once in write_targets (no duplicate --bind).
+      assert count_sequences(wt_args, ["--bind", main_git, main_git]) == 1
+      assert count_sequences(wt_args, ["--bind", wt_gitdir, wt_gitdir]) == 1
+
+      last_bind =
+        max(
+          sequence_index(wt_args, ["--bind", main_git, main_git]),
+          sequence_index(wt_args, ["--bind", wt_gitdir, wt_gitdir])
+        )
+
+      assert last_bind < sequence_index(wt_args, ["--ro-bind", main_hooks, main_hooks])
+      assert last_bind < sequence_index(wt_args, ["--ro-bind", main_config, main_config])
+      assert last_bind < sequence_index(wt_args, ["--ro-bind", wt_config, wt_config])
+
+      # Escaping symlinks at hooks/config/safe_mode are skipped.
+      esc_repo = Path.join(dir, "esc_repo")
+      outside_dir = Path.join(dir, "outside_hooks")
+      outside_file = Path.join(dir, "outside_file")
+      File.mkdir_p!(Path.join(esc_repo, ".git"))
+      File.mkdir_p!(Path.join(esc_repo, ".helyx"))
+      File.mkdir_p!(outside_dir)
+      File.write!(outside_file, "x")
+      File.ln_s!(outside_dir, Path.join([esc_repo, ".git", "hooks"]))
+      File.ln_s!(outside_file, Path.join([esc_repo, ".git", "config"]))
+      File.ln_s!(outside_file, Path.join([esc_repo, ".helyx", "safe_mode"]))
+
+      assert {:ok, esc_args} =
+               Sandbox.bwrap_args(["true"], esc_repo, repo_root: esc_repo, home: nil, tmpdir: nil)
+
+      refute has_sequence?(esc_args, ["--ro-bind", outside_dir, outside_dir])
+      refute has_sequence?(esc_args, ["--ro-bind", outside_file, outside_file])
+    end
+
+    test "masks /run/user and docker sockets when present on host", %{tmp_dir: dir} do
+      work = Path.join(dir, "work")
+      File.mkdir_p!(work)
+
+      assert {:ok, args} =
+               Sandbox.bwrap_args(["true"], work, repo_root: work, home: nil, tmpdir: nil)
+
+      if File.dir?("/run/user") do
+        assert has_sequence?(args, ["--tmpfs", "/run/user"])
+      end
+
+      for sock <- ["/var/run/docker.sock", "/run/docker.sock"], File.exists?(sock) do
+        # Resolved realpath is masked once with /dev/null.
+        assert Enum.any?(["/run/docker.sock", "/var/run/docker.sock"], fn path ->
+                 has_sequence?(args, ["--ro-bind", "/dev/null", path])
+               end)
+      end
+    end
+
+    test "does not bind cwd writable, unmask host paths, or follow outside git repos when explicit write_root is set",
+         %{tmp_dir: dir} do
       repo = Path.join(dir, "repo")
       inside = Path.join(repo, "sub")
       outside = Path.join(dir, "other")
+      home = Path.join(dir, "home")
+      ssh = Path.join(home, ".ssh")
       File.mkdir_p!(inside)
       File.mkdir_p!(outside)
+      File.mkdir_p!(ssh)
 
-      assert {:ok, inside_args} =
-               Sandbox.bwrap_args(["true"], inside, repo_root: repo, home: nil, tmpdir: nil)
+      for opt_key <- [:repo_root, :default_root] do
+        assert {:ok, inside_args} =
+                 Sandbox.bwrap_args(["true"], inside, [
+                   {opt_key, repo},
+                   home: nil,
+                   tmpdir: nil
+                 ])
 
-      assert has_sequence?(inside_args, ["--bind", repo, repo])
-      refute has_sequence?(inside_args, ["--bind", inside, inside])
+        assert has_sequence?(inside_args, ["--bind", repo, repo])
+        refute has_sequence?(inside_args, ["--bind", inside, inside])
+        assert has_sequence?(inside_args, ["--chdir", inside])
 
-      assert {:ok, outside_args} =
-               Sandbox.bwrap_args(["true"], outside, repo_root: repo, home: nil, tmpdir: nil)
+        assert {:ok, outside_args} =
+                 Sandbox.bwrap_args(["true"], outside, [
+                   {opt_key, repo},
+                   home: nil,
+                   tmpdir: nil
+                 ])
 
-      assert has_sequence?(outside_args, ["--bind", repo, repo])
-      assert has_sequence?(outside_args, ["--bind", outside, outside])
+        assert has_sequence?(outside_args, ["--bind", repo, repo])
+        refute has_sequence?(outside_args, ["--bind", outside, outside])
+        assert has_sequence?(outside_args, ["--chdir", outside])
+
+        # cwd pointing at ~/.ssh must NOT bind ~/.ssh writable or unmask it.
+        assert {:ok, ssh_args} =
+                 Sandbox.bwrap_args(["true"], ssh, [
+                   {opt_key, repo},
+                   home: home,
+                   tmpdir: nil
+                 ])
+
+        refute has_sequence?(ssh_args, ["--bind", ssh, ssh])
+        assert has_sequence?(ssh_args, ["--tmpfs", ssh])
+
+        # cwd pointing at /tmp or /run/user must NOT bind them writable or unmask /run/user.
+        assert {:ok, tmp_args} =
+                 Sandbox.bwrap_args(["true"], "/tmp", [
+                   {opt_key, repo},
+                   home: nil,
+                   tmpdir: nil
+                 ])
+
+        refute has_sequence?(tmp_args, ["--bind", "/tmp", "/tmp"])
+
+        if File.dir?("/run/user") do
+          assert {:ok, run_user_args} =
+                   Sandbox.bwrap_args(["true"], "/run/user", [
+                     {opt_key, repo},
+                     home: nil,
+                     tmpdir: nil
+                   ])
+
+          refute has_sequence?(run_user_args, ["--bind", "/run/user", "/run/user"])
+          assert has_sequence?(run_user_args, ["--tmpfs", "/run/user"])
+        end
+      end
+
+      # cwd pointing at an outside linked worktree must NOT grant write access to its .git dirs.
+      other_main_git = Path.join([dir, "other_main", ".git"])
+      other_wt_gitdir = Path.join([other_main_git, "worktrees", "wt1"])
+      other_wt = Path.join(dir, "other_wt")
+      File.mkdir_p!(other_wt_gitdir)
+      File.mkdir_p!(other_wt)
+      File.write!(Path.join(other_main_git, "HEAD"), "ref: refs/heads/main\n")
+      File.write!(Path.join(other_wt, ".git"), "gitdir: ../other_main/.git/worktrees/wt1\n")
+      File.write!(Path.join(other_wt_gitdir, "gitdir"), Path.join(other_wt, ".git") <> "\n")
+      File.write!(Path.join(other_wt_gitdir, "commondir"), "../..\n")
+
+      assert {:ok, other_wt_args} =
+               Sandbox.bwrap_args(["true"], other_wt,
+                 default_root: repo,
+                 home: nil,
+                 tmpdir: nil
+               )
+
+      refute has_sequence?(other_wt_args, ["--bind", other_wt, other_wt])
+      refute has_sequence?(other_wt_args, ["--bind", other_main_git, other_main_git])
+      refute has_sequence?(other_wt_args, ["--bind", other_wt_gitdir, other_wt_gitdir])
+
+      assert {:ok, other_wt_sbpl} =
+               Sandbox.seatbelt_profile(other_wt, default_root: repo, home: nil, tmpdir: nil)
+
+      refute other_wt_sbpl =~ ~s[(subpath "#{other_wt}")]
+      refute other_wt_sbpl =~ ~s[(subpath "#{other_main_git}")]
+      refute other_wt_sbpl =~ ~s[(subpath "#{other_wt_gitdir}")]
     end
 
     test "binds git worktree gitdir and commondir writable", %{tmp_dir: dir} do
@@ -286,23 +594,37 @@ defmodule Helyx.SandboxTest do
       helyx = Path.join(home, ".helyx")
       docker = Path.join(home, ".docker")
       azure = Path.join(home, ".azure")
+      claude = Path.join(home, ".claude")
+      codex = Path.join(home, ".codex")
+      pw_store = Path.join(home, ".password-store")
+      keyrings = Path.join([home, ".local", "share", "keyrings"])
       netrc = Path.join(home, ".netrc")
       git_creds = Path.join(home, ".git-credentials")
       pgpass = Path.join(home, ".pgpass")
+      cargo_creds = Path.join([home, ".cargo", "credentials.toml"])
+      xdg_git_creds = Path.join([home, ".config", "git", "credentials"])
+      pypirc = Path.join(home, ".pypirc")
 
-      for d <- [work, ssh, gh, gcloud, helyx, docker, azure], do: File.mkdir_p!(d)
+      for d <- [work, ssh, gh, gcloud, helyx, docker, azure, claude, codex, pw_store, keyrings],
+          do: File.mkdir_p!(d)
+
+      File.mkdir_p!(Path.dirname(cargo_creds))
+      File.mkdir_p!(Path.dirname(xdg_git_creds))
       File.write!(netrc, "machine example password secret\n")
       File.write!(git_creds, "https://user:token@github.com\n")
       File.write!(pgpass, "localhost:5432:*:postgres:secret\n")
+      File.write!(cargo_creds, "[registry]\ntoken = \"secret\"\n")
+      File.write!(xdg_git_creds, "https://user:token@example.com\n")
+      File.write!(pypirc, "[pypi]\npassword = secret\n")
 
       assert {:ok, args} =
                Sandbox.bwrap_args(["true"], work, repo_root: work, home: home, tmpdir: nil)
 
-      for d <- [ssh, gh, gcloud, helyx, docker, azure] do
+      for d <- [ssh, gh, gcloud, helyx, docker, azure, claude, codex, pw_store, keyrings] do
         assert has_sequence?(args, ["--tmpfs", d])
       end
 
-      for f <- [netrc, git_creds, pgpass] do
+      for f <- [netrc, git_creds, pgpass, cargo_creds, xdg_git_creds, pypirc] do
         assert has_sequence?(args, ["--ro-bind", "/dev/null", f])
       end
 
@@ -531,11 +853,58 @@ defmodule Helyx.SandboxTest do
       assert log =~ "unsupported OS"
     end
 
-    test "bypasses wrapping when disabled via opts or empty cwd", %{tmp_dir: dir} do
+    test "bypasses wrapping when disabled via opts or empty cwd (unless required)", %{
+      tmp_dir: dir
+    } do
       argv = ["/bin/bash", "-c", "echo hi"]
       assert {:ok, ^argv} = Sandbox.wrap(argv, dir, :off)
       assert {:ok, ^argv} = Sandbox.wrap(argv, dir, enabled: false)
       assert {:ok, ^argv} = Sandbox.wrap(argv, "")
+      assert {:ok, ^argv} = Sandbox.wrap(argv, "", :off)
+      assert {:ok, ^argv} = Sandbox.wrap(argv, "", enabled: false)
+
+      assert {:error, "sandbox required: working directory is empty"} =
+               Sandbox.wrap(argv, "", :required)
+
+      assert {:error, "sandbox required: working directory is empty"} =
+               Sandbox.wrap(argv, "", required: true)
+    end
+
+    test "fails closed when required: true and sandbox is unavailable or OS unsupported",
+         %{tmp_dir: dir} do
+      argv = ["/bin/bash", "-c", "echo hi"]
+
+      assert {:error, err_darwin} =
+               Sandbox.wrap(argv, dir,
+                 required: true,
+                 os: {:unix, :darwin},
+                 sandbox_exec_exists?: false
+               )
+
+      assert err_darwin =~ "sandbox required"
+      assert err_darwin =~ "sandbox-exec"
+
+      assert {:error, err_missing} =
+               Sandbox.wrap(argv, dir,
+                 required: true,
+                 os: {:unix, :linux},
+                 bwrap_probe: fn -> {:unavailable, :missing} end
+               )
+
+      assert err_missing =~ "sandbox required: bwrap not found"
+
+      assert {:error, err_probe} =
+               Sandbox.wrap(argv, dir,
+                 required: true,
+                 os: {:unix, :linux},
+                 bwrap_probe: fn -> {:unavailable, {:probe_failed, 1, "no userns"}} end
+               )
+
+      assert err_probe =~ "sandbox required: bwrap unavailable"
+      assert err_probe =~ "no userns"
+
+      assert {:error, err_os} = Sandbox.wrap(argv, dir, required: true, os: {:win32, :nt})
+      assert err_os =~ "sandbox required: unsupported OS"
     end
 
     test "returns error on NUL bytes or invalid options", %{tmp_dir: dir} do
@@ -546,15 +915,30 @@ defmodule Helyx.SandboxTest do
       assert {:error, msg2} = Sandbox.wrap(argv, dir, enabled: "false")
       assert msg2 =~ ":enabled"
 
+      assert {:error, msg_req} = Sandbox.wrap(argv, dir, required: "true")
+      assert msg_req =~ ":required"
+
       assert {:error, msg3} = Sandbox.wrap(argv, dir, :invalid_atom)
       assert msg3 =~ "invalid sandbox options"
     end
   end
 
-  defp has_sequence?(list, sub) when length(sub) > length(list), do: false
+  defp has_sequence?(list, sub), do: sequence_index(list, sub) != nil
 
-  defp has_sequence?([_ | tail] = list, sub) do
-    Enum.take(list, length(sub)) == sub or has_sequence?(tail, sub)
+  defp sequence_index(list, sub), do: do_sequence_index(list, sub, 0)
+
+  defp do_sequence_index(list, sub, _idx) when length(sub) > length(list), do: nil
+
+  defp do_sequence_index([_ | tail] = list, sub, idx) do
+    if Enum.take(list, length(sub)) == sub,
+      do: idx,
+      else: do_sequence_index(tail, sub, idx + 1)
+  end
+
+  defp count_sequences(list, sub) do
+    list
+    |> Enum.chunk_every(length(sub), 1, :discard)
+    |> Enum.count(&(&1 == sub))
   end
 end
 
@@ -592,7 +976,8 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     end)
   end
 
-  test ":off and [enabled: false] app config bypass wrapping", %{tmp_dir: dir} do
+  test ":off and [enabled: false] app config bypass wrapping; :required fails closed when unavailable",
+       %{tmp_dir: dir} do
     argv = ["/bin/bash", "-c", "true"]
 
     Application.put_env(:helyx_plugins, :bash_sandbox, :off)
@@ -600,6 +985,21 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
 
     Application.put_env(:helyx_plugins, :bash_sandbox, enabled: false)
     assert {:ok, ^argv} = Sandbox.wrap(argv, dir)
+
+    Application.put_env(:helyx_plugins, :bash_sandbox, :required)
+
+    assert {:error, "sandbox required: working directory is empty"} =
+             Sandbox.wrap(argv, "")
+
+    assert {:ok, ^argv} = Sandbox.wrap(argv, "", enabled: false)
+
+    assert {:error, msg} =
+             Sandbox.wrap(argv, dir,
+               os: {:unix, :linux},
+               bwrap_probe: fn -> {:unavailable, :missing} end
+             )
+
+    assert msg =~ "sandbox required: bwrap not found"
   end
 
   test "malformed :bash_sandbox config returns error cleanly from wrap/3 and Bash.run/2",
@@ -612,17 +1012,44 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     assert bash_err =~ "the command did not start: invalid :bash_sandbox config"
   end
 
-  test "resolves write_root from :approval_hook when :repo_root is not passed", %{tmp_dir: dir} do
+  test "resolves write_root with precedence repo_root > approval_hook > default_root > cwd",
+       %{tmp_dir: dir} do
     repo = Path.join(dir, "repo")
-    sub = Path.join(repo, "sub")
-    File.mkdir_p!(sub)
-    Application.put_env(:helyx_plugins, :approval_hook, repo_root: repo)
+    approval_repo = Path.join(dir, "approval_repo")
+    default_root = Path.join(dir, "default_root")
+    sub = Path.join(approval_repo, "sub")
+    for d <- [repo, sub, default_root], do: File.mkdir_p!(d)
+    Application.put_env(:helyx_plugins, :approval_hook, repo_root: approval_repo)
 
-    assert {:ok, profile} = Sandbox.seatbelt_profile(sub, home: nil, tmpdir: nil)
-    assert profile =~ ~s[(subpath "#{repo}")]
+    # approval_hook beats default_root and cwd.
+    assert {:ok, profile} =
+             Sandbox.seatbelt_profile(sub, default_root: default_root, home: nil, tmpdir: nil)
 
-    assert {:ok, args} = Sandbox.bwrap_args(["true"], sub, home: nil, tmpdir: nil)
-    assert Enum.chunk_every(args, 3, 1, :discard) |> Enum.member?(["--bind", repo, repo])
+    assert profile =~ ~s[(subpath "#{approval_repo}")]
+    refute profile =~ ~s[(subpath "#{default_root}")]
+
+    assert {:ok, args} =
+             Sandbox.bwrap_args(["true"], sub, default_root: default_root, home: nil, tmpdir: nil)
+
+    assert Enum.chunk_every(args, 3, 1, :discard)
+           |> Enum.member?(["--bind", approval_repo, approval_repo])
+
+    refute Enum.chunk_every(args, 3, 1, :discard)
+           |> Enum.member?(["--bind", default_root, default_root])
+
+    # Explicit repo_root beats approval_hook and default_root.
+    assert {:ok, repo_args} =
+             Sandbox.bwrap_args(["true"], sub,
+               repo_root: repo,
+               default_root: default_root,
+               home: nil,
+               tmpdir: nil
+             )
+
+    assert Enum.chunk_every(repo_args, 3, 1, :discard) |> Enum.member?(["--bind", repo, repo])
+
+    refute Enum.chunk_every(repo_args, 3, 1, :discard)
+           |> Enum.member?(["--bind", approval_repo, approval_repo])
   end
 
   test "falls back to System.user_home/0 when HOME env var is unset or empty", %{tmp_dir: dir} do
@@ -699,19 +1126,138 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
 
       refute creds_out =~ "ghp_secret"
 
-      # 4. Shared /tmp preserves files across invocations (e.g. background bash output files).
-      tmp_file = Path.join("/tmp", "helyx-sandbox-test-#{System.unique_integer([:positive])}")
-      on_exit(fn -> File.rm(tmp_file) end)
+      # 4. On Linux, /tmp is private (--tmpfs /tmp): host /tmp files are hidden,
+      # while an explicit extra_read directory under /tmp is readable and read-only.
+      # Host /run/user and docker.sock (when present) are also masked.
+      if :os.type() == {:unix, :linux} do
+        host_secret =
+          Path.join("/tmp", "helyx-host-secret-#{System.unique_integer([:positive])}")
 
-      assert {:ok, "(no output)"} =
-               Helyx.Tool.Bash.run(%{"command" => "echo persisted > '#{tmp_file}'"}, work)
+        bg_dir = Path.join("/tmp", "helyx-bg-read-#{System.unique_integer([:positive])}")
+        bg_out = Path.join(bg_dir, "job.out")
+        File.write!(host_secret, "HOST-TMP-SECRET\n")
+        File.mkdir_p!(bg_dir)
+        File.write!(bg_out, "BG-OUTPUT\n")
 
-      assert {:ok, "persisted\n"} =
-               Helyx.Tool.Bash.run(%{"command" => "cat '#{tmp_file}'"}, work)
+        on_exit(fn ->
+          File.rm(host_secret)
+          File.rm_rf(bg_dir)
+        end)
+
+        assert {:ok, secret_out} =
+                 Helyx.Tool.Bash.run(%{"command" => "cat '#{host_secret}'"}, work)
+
+        assert secret_out =~ "Exit code:"
+        refute secret_out =~ "HOST-TMP-SECRET"
+
+        Application.put_env(:helyx_plugins, :bash_sandbox, extra_read: [bg_dir])
+
+        assert {:ok, "BG-OUTPUT\n"} =
+                 Helyx.Tool.Bash.run(%{"command" => "cat '#{bg_out}'"}, work)
+
+        assert {:ok, ro_write_out} =
+                 Helyx.Tool.Bash.run(%{"command" => "echo tamper >> '#{bg_out}'"}, work)
+
+        assert ro_write_out =~ "Exit code:"
+        assert File.read!(bg_out) == "BG-OUTPUT\n"
+
+        if File.exists?("/run/docker.sock") do
+          assert {:ok, sock_out} =
+                   Helyx.Tool.Bash.run(%{"command" => "test -S /run/docker.sock"}, work)
+
+          assert sock_out =~ "Exit code:"
+        end
+      end
     end
   end
 
-  test "live OS sandbox allows git add and git commit inside a git worktree whose main repo is outside cwd",
+  test "live OS sandbox protects .git/hooks, .git/config, and .helyx/safe_mode while allowing git commit in normal repos",
+       %{tmp_dir: dir} do
+    if Sandbox.available?() and System.find_executable("git") do
+      repo = Path.join(dir, "repo")
+      File.mkdir_p!(repo)
+
+      {_, 0} = System.cmd("git", ["init"], cd: repo, stderr_to_stdout: true)
+      {_, 0} = System.cmd("git", ["config", "user.email", "test@example.com"], cd: repo)
+      {_, 0} = System.cmd("git", ["config", "user.name", "Test User"], cd: repo)
+      File.write!(Path.join(repo, "README.md"), "hello\n")
+      {_, 0} = System.cmd("git", ["add", "README.md"], cd: repo, stderr_to_stdout: true)
+      {_, 0} = System.cmd("git", ["commit", "-m", "initial"], cd: repo, stderr_to_stdout: true)
+
+      safe_mode = Path.join([repo, ".helyx", "safe_mode"])
+      File.mkdir_p!(Path.dirname(safe_mode))
+      File.write!(safe_mode, ~s({"mode":"safe"}))
+      orig_config = File.read!(Path.join([repo, ".git", "config"]))
+
+      Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
+
+      # Normal git add + commit succeeds.
+      assert {:ok, commit_out} =
+               Helyx.Tool.Bash.run(
+                 %{"command" => "echo hi > a.txt && git add a.txt && git commit -m 'normal'"},
+                 repo
+               )
+
+      refute commit_out =~ "Exit code:"
+
+      # Writing .git/hooks/pre-commit fails.
+      hook = Path.join([repo, ".git", "hooks", "pre-commit"])
+
+      assert {:ok, hook_out} =
+               Helyx.Tool.Bash.run(%{"command" => "echo evil > .git/hooks/pre-commit"}, repo)
+
+      assert hook_out =~ "Exit code:"
+      refute File.exists?(hook)
+
+      # Modifying .git/config (both directly and via git config) fails.
+      assert {:ok, cfg_direct} =
+               Helyx.Tool.Bash.run(%{"command" => "echo evil >> .git/config"}, repo)
+
+      assert cfg_direct =~ "Exit code:"
+
+      assert {:ok, cfg_cmd} =
+               Helyx.Tool.Bash.run(%{"command" => "git config core.fsmonitor evil"}, repo)
+
+      assert cfg_cmd =~ "Exit code:"
+      assert File.read!(Path.join([repo, ".git", "config"])) == orig_config
+
+      # Modifying .helyx/safe_mode fails.
+      assert {:ok, sm_out} =
+               Helyx.Tool.Bash.run(%{"command" => "rm -f .helyx/safe_mode"}, repo)
+
+      assert sm_out =~ "Exit code:"
+      assert File.read!(safe_mode) == ~s({"mode":"safe"})
+
+      # Renaming parent .git or .helyx directories fails (EBUSY on Linux mount points,
+      # EPERM on macOS Seatbelt literal denies), preventing bypass by replacement.
+      assert {:ok, mv_git_out} =
+               Helyx.Tool.Bash.run(%{"command" => "mv .git .git.real"}, repo)
+
+      assert mv_git_out =~ "Exit code:"
+      assert File.dir?(Path.join(repo, ".git"))
+      refute File.exists?(Path.join(repo, ".git.real"))
+
+      assert {:ok, mv_helyx_out} =
+               Helyx.Tool.Bash.run(%{"command" => "mv .helyx .helyx.old"}, repo)
+
+      assert mv_helyx_out =~ "Exit code:"
+      assert File.read!(safe_mode) == ~s({"mode":"safe"})
+      refute File.exists?(Path.join(repo, ".helyx.old"))
+
+      # Normal git add + commit still succeeds with .git pinned as a mount point / literal deny.
+      assert {:ok, commit2_out} =
+               Helyx.Tool.Bash.run(
+                 %{
+                   "command" => "echo hi2 > b.txt && git add b.txt && git commit -m 'still works'"
+                 },
+                 repo
+               )
+
+      refute commit2_out =~ "Exit code:"
+    end
+  end
+
+  test "live OS sandbox allows git add and git commit inside a git worktree while protecting hooks and config",
        %{tmp_dir: dir} do
     if Sandbox.available?() and System.find_executable("git") do
       main_repo = Path.join(dir, "main_repo")
@@ -733,6 +1279,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
           stderr_to_stdout: true
         )
 
+      orig_config = File.read!(Path.join([main_repo, ".git", "config"]))
       Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
 
       # git add + git commit succeeds inside the worktree even though main_repo/.git is outside cwd.
@@ -749,6 +1296,27 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
 
       {log_out, 0} = System.cmd("git", ["log", "-1", "--format=%s"], cd: worktree)
       assert String.trim(log_out) == "worktree commit"
+
+      # Writing main repo's .git/hooks/pre-commit or .git/config fails from the worktree.
+      main_hook = Path.join([main_repo, ".git", "hooks", "pre-commit"])
+      main_config = Path.join([main_repo, ".git", "config"])
+
+      assert {:ok, hook_out} =
+               Helyx.Tool.Bash.run(%{"command" => "echo evil > '#{main_hook}'"}, worktree)
+
+      assert hook_out =~ "Exit code:"
+      refute File.exists?(main_hook)
+
+      assert {:ok, cfg_direct} =
+               Helyx.Tool.Bash.run(%{"command" => "echo evil >> '#{main_config}'"}, worktree)
+
+      assert cfg_direct =~ "Exit code:"
+
+      assert {:ok, cfg_cmd} =
+               Helyx.Tool.Bash.run(%{"command" => "git config core.fsmonitor evil"}, worktree)
+
+      assert cfg_cmd =~ "Exit code:"
+      assert File.read!(main_config) == orig_config
 
       # Main repo working tree outside .git remains read-only.
       main_pwned = Path.join(main_repo, "pwned")

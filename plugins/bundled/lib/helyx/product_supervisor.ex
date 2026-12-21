@@ -490,6 +490,7 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp compile_guarded(abs_path, dir, timeout_ms) do
+    loaded_before = MapSet.new(:code.all_loaded(), &elem(&1, 0))
     prev_tracers = Code.get_compiler_option(:tracers)
     CompileGuard.set_target(abs_path, self())
     Code.put_compiler_option(:tracers, [CompileGuard | prev_tracers])
@@ -500,16 +501,17 @@ defmodule Helyx.ProductSupervisor do
       Code.put_compiler_option(:tracers, prev_tracers)
       CompileGuard.clear_target()
       drain_worker_messages([])
-      cleanup_compiled_dir(dir)
+      cleanup_compiled_dir(dir, loaded_before)
     end
   end
 
-  defp cleanup_compiled_dir(dir) do
+  defp cleanup_compiled_dir(dir, loaded_before) do
     expanded_dir = Path.expand(dir)
     _ = :code.del_path(String.to_charlist(expanded_dir))
     prefix = expanded_dir <> "/"
 
     for {mod, file} <- :code.all_loaded(),
+        not MapSet.member?(loaded_before, mod),
         is_list(file),
         String.starts_with?(Path.expand(List.to_string(file)), prefix) do
       :code.delete(mod)

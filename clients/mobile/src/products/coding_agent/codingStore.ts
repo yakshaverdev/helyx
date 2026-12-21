@@ -10,6 +10,23 @@ import type { Checkpoint, DiffScope, GitFile, PermissionMode, Snapshot } from ".
 
 export const CODING_AGENT = "coding_agent";
 
+export const CODING_OP_TIMEOUT_MARGIN_MS = 15_000;
+
+/**
+ * Wait timeouts for coding wire ops (`test/fixtures/wire/bounds.json`):
+ * `server_deadline + 15_000`, matching Desktop's `OP_TIMEOUT_MS`.
+ */
+export const CODING_OP_TIMEOUT_MS = {
+  "worktrees.list": 30_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+  "worktrees.remove": 95_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+  "git.diff": 65_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+  "git.commit": 95_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+  "git.push": 80_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.list": 70_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.diff": 160_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.restore": 220_000 + CODING_OP_TIMEOUT_MARGIN_MS,
+} as const;
+
 export interface Changes {
   cwd: string;
   scope: DiffScope | "turn";
@@ -259,7 +276,10 @@ export class CodingStore {
       this.store.showToast("Select at least one file to commit.");
       return false;
     }
-    const outcome = await this.store.awaitSend(() => this.bridge.gitCommit(cwd, message, paths), 65_000);
+    const outcome = await this.store.awaitSend(
+      () => this.bridge.gitCommit(cwd, message, paths),
+      CODING_OP_TIMEOUT_MS["git.commit"],
+    );
     if (!outcome.ok) {
       this.store.showToast(outcome.reason);
       return false;

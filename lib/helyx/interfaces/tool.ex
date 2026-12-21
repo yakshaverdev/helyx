@@ -267,6 +267,13 @@ defmodule Helyx.Tool do
   end
 
   @doc """
+  Returns the calling session's background output folder, or `nil` outside the
+  hands. Does not create the folder or take a background place.
+  """
+  @spec background_dir() :: String.t() | nil
+  def background_dir, do: Process.get(:helyx_background_dir)
+
+  @doc """
   Gives the start answer of a background run: `text`, after the
   `after_tool` hooks, which can replace its text and its status
   (`docs/features/hooks.md`), becomes the result of the call, and the Task

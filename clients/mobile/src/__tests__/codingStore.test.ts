@@ -2,12 +2,19 @@
 // and its push, and the restore of a checkpoint. The controller hears of the
 // replies through the neutral store.
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_LINK, MockServer } from "../lib/mock";
 import type { KeyValue } from "../lib/ota";
 import { Store } from "../lib/store";
 import { EMPTY_SNAPSHOT, type Snapshot } from "../lib/types";
-import { codingOf, codingState } from "../products/coding_agent/codingStore";
+import {
+  CODING_OP_TIMEOUT_MARGIN_MS,
+  CODING_OP_TIMEOUT_MS,
+  codingOf,
+  codingState,
+} from "../products/coding_agent/codingStore";
 
 const NOW_MS = 1_800_000_000_000;
 
@@ -164,5 +171,36 @@ describe("the coding store", () => {
     const spy = vi.spyOn(bridge, "setMode");
     await coding.setPermission("s-docs", "autoAcceptEdits");
     expect(spy).toHaveBeenCalledWith("s-docs", "autoAcceptEdits", null);
+  });
+
+  it("aligns CODING_OP_TIMEOUT_MS with server_deadline + 15_000 in test/fixtures/wire/bounds.json", () => {
+    const bounds = JSON.parse(
+      readFileSync(resolve(__dirname, "../../../../test/fixtures/wire/bounds.json"), "utf8"),
+    ) as { deadlines_ms: Record<string, number> };
+
+    for (const [op, timeoutMs] of Object.entries(CODING_OP_TIMEOUT_MS)) {
+      expect(bounds.deadlines_ms[op]).toBeTypeOf("number");
+      expect(timeoutMs).toBe(bounds.deadlines_ms[op] + CODING_OP_TIMEOUT_MARGIN_MS);
+    }
+  });
+
+  it("waits the full server-aligned git.commit timeout before timing out", async () => {
+    const { bridge, store, coding } = await connected();
+    vi.spyOn(bridge, "gitCommit").mockImplementation(async () => 999);
+
+    let resolved: boolean | undefined;
+    const pending = coding.commit("/home/dev/helyx", "Slow commit", ["a.ts"]).then((ok) => {
+      resolved = ok;
+      return ok;
+    });
+
+    // Must still be waiting past the old 65 s timeout and the 95 s server deadline.
+    await vi.advanceTimersByTimeAsync(95_000);
+    expect(resolved).toBeUndefined();
+
+    // Times out only after 95_000 + 15_000 = 110_000 ms.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await pending).toBe(false);
+    expect(store.getState().toast?.text).toBe("Request timed out.");
   });
 });

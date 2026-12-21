@@ -176,6 +176,11 @@ defmodule Helyx.Tool.BashTest do
   test "an empty working directory is the same error (issue #52)" do
     assert {:error, text} = Helyx.Tool.Bash.run(%{"command" => "pwd"}, "")
     assert text =~ "did not start"
+
+    assert {:error, workdir_text} =
+             Helyx.Tool.Bash.run(%{"command" => "pwd", "workdir" => "/etc"}, "")
+
+    assert workdir_text =~ "did not start"
   end
 
   test "a command whose first output looks like a marker still ran (issue #52)",
@@ -480,6 +485,62 @@ defmodule Helyx.Tool.BashTest do
       params = Helyx.Tool.Bash.parameters()
       assert %{"type" => "string"} = params["properties"]["workdir"]
       assert params["required"] == ["command"]
+      assert Helyx.Tool.Bash.description() =~ ".git/hooks"
+      assert Helyx.Tool.Bash.description() =~ ".git/config"
+    end
+
+    test "workdir outside session cwd cannot widen writes or unmask host /tmp or /run/user",
+         %{tmp_dir: dir} do
+      if Helyx.Sandbox.available?() do
+        session_cwd = Path.join(dir, "session")
+        inside_sub = Path.join(session_cwd, "sub")
+        outside = Path.join(dir, "outside")
+        File.mkdir_p!(inside_sub)
+        File.mkdir_p!(outside)
+
+        # Legitimate workdir inside session_cwd can still write inside session_cwd.
+        assert {:ok, "(no output)"} =
+                 Helyx.Tool.Bash.run(%{"command" => "touch ok", "workdir" => "sub"}, session_cwd)
+
+        assert File.exists?(Path.join(inside_sub, "ok"))
+
+        # Model-supplied workdir outside session_cwd stays read-only.
+        assert {:ok, out} =
+                 Helyx.Tool.Bash.run(
+                   %{"command" => "touch pwned", "workdir" => outside},
+                   session_cwd
+                 )
+
+        assert out =~ "Exit code:"
+        refute File.exists?(Path.join(outside, "pwned"))
+
+        if :os.type() == {:unix, :linux} do
+          host_tmp_file =
+            Path.join("/tmp", "helyx-workdir-tmp-#{System.unique_integer([:positive])}")
+
+          File.write!(host_tmp_file, "HOST-SECRET\n")
+          on_exit(fn -> File.rm(host_tmp_file) end)
+
+          assert {:ok, tmp_out} =
+                   Helyx.Tool.Bash.run(
+                     %{"command" => "cat '#{host_tmp_file}'", "workdir" => "/tmp"},
+                     session_cwd
+                   )
+
+          assert tmp_out =~ "Exit code:"
+          refute tmp_out =~ "HOST-SECRET"
+
+          if File.dir?("/run/user") do
+            assert {:ok, run_out} =
+                     Helyx.Tool.Bash.run(
+                       %{"command" => "ls -A /run/user", "workdir" => "/run/user"},
+                       session_cwd
+                     )
+
+            assert run_out == "(no output)"
+          end
+        end
+      end
     end
   end
 
@@ -610,6 +671,61 @@ defmodule Helyx.Tool.BashTest do
       assert File.read!(path) == "out\nerr\n"
     end
 
+    test "a subsequent bash call in the same session can read a background output file read-only",
+         %{core: core, tmp_dir: dir} do
+      %{path: path, session: session} =
+        background(core, dir, %{"command" => "printf 'from-bg\\n'; sleep 30"})
+
+      # Wait for the start turn to finish before prompting again so no turn is running.
+      assert_receive {:helyx_event, %Helyx.Event{type: :turn_end}},
+                     Helyx.Test.Events.wait_ms()
+
+      wait_for_file_content!(path, "from-bg\n")
+
+      model = "bg_read_#{System.unique_integer([:positive])}"
+      read_call = %ToolCall{id: "c2", name: "bash", arguments: %{"command" => "cat '#{path}'"}}
+      :ok = Fake.script(core, model, [[read_call], ["Read it."]])
+      :ok = Helyx.Session.set_model(session, "fake/#{model}")
+      :ok = Helyx.Session.prompt(session, "read output")
+
+      assert_receive {:helyx_event,
+                      %Helyx.Event{
+                        type: :tool_execution_end,
+                        data: %{message: %{tool_call_id: "c2"} = answer}
+                      }},
+                     Helyx.Test.Events.wait_ms()
+
+      refute answer.is_error
+      assert Helyx.Message.text(answer) == "from-bg\n"
+
+      assert_receive {:helyx_event, %Helyx.Event{type: :turn_end}},
+                     Helyx.Test.Events.wait_ms()
+
+      :ok = GenServer.stop(Helyx.Session.pid(session))
+    end
+
+    defp wait_for_file_content!(path, expected) do
+      deadline = System.monotonic_time(:millisecond) + Helyx.Test.Events.wait_ms()
+      do_wait_for_file_content!(path, expected, deadline)
+    end
+
+    defp do_wait_for_file_content!(path, expected, deadline) do
+      case File.read(path) do
+        {:ok, ^expected} ->
+          :ok
+
+        other ->
+          if System.monotonic_time(:millisecond) < deadline do
+            Process.sleep(10)
+            do_wait_for_file_content!(path, expected, deadline)
+          else
+            flunk(
+              "expected #{inspect(path)} to contain #{inspect(expected)}, got #{inspect(other)}"
+            )
+          end
+      end
+    end
+
     test "kill on its group ends a run, and its end arrives", %{core: core, tmp_dir: dir} do
       %{group: group} = background(core, dir, %{"command" => "sleep 60"})
       {_, 0} = System.cmd("kill", ["-TERM", "--", "-" <> group])
@@ -717,22 +833,30 @@ defmodule Helyx.Tool.Bash.EnvTest do
     end)
   end
 
-  test "strips provider and server secret env vars while preserving benign vars", %{tmp_dir: dir} do
+  test "strips provider, AWS, host socket, and server secret env vars while preserving benign vars",
+       %{tmp_dir: dir} do
     put_env("OPENAI_API_KEY", "sk-test-secret")
+    put_env("AWS_ACCESS_KEY_ID", "AKIA-test-secret")
+    put_env("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    put_env("AWS_SESSION_TOKEN", "aws-session-secret")
+    put_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    put_env("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
     put_env("HELYX_SERVER_TOKEN", "helyx-secret-token")
     put_env("HELYX_CUSTOM_SECRET", "custom-secret")
     put_env("MY_SERVICE_SECRET_KEY", "service-secret")
     put_env("HELYX_TEST_BENIGN", "keep-me")
 
     command =
-      ~s(printf 'OPENAI=%s\nSERVER=%s\nCUSTOM=%s\nSVC=%s\nBENIGN=%s\nPATH_SET=%s\n' ) <>
-        ~s("${OPENAI_API_KEY:-unset}" "${HELYX_SERVER_TOKEN:-unset}" ) <>
-        ~s("${HELYX_CUSTOM_SECRET:-unset}" "${MY_SERVICE_SECRET_KEY:-unset}" ) <>
-        ~s("${HELYX_TEST_BENIGN:-unset}" "${PATH:+yes}")
+      ~s(printf 'OPENAI=%s\nAWS_ID=%s\nAWS_SEC=%s\nAWS_TOK=%s\nDBUS=%s\nSSH=%s\nSERVER=%s\nCUSTOM=%s\nSVC=%s\nBENIGN=%s\nPATH_SET=%s\n' ) <>
+        ~s("${OPENAI_API_KEY:-unset}" "${AWS_ACCESS_KEY_ID:-unset}" ) <>
+        ~s("${AWS_SECRET_ACCESS_KEY:-unset}" "${AWS_SESSION_TOKEN:-unset}" ) <>
+        ~s("${DBUS_SESSION_BUS_ADDRESS:-unset}" "${SSH_AUTH_SOCK:-unset}" ) <>
+        ~s("${HELYX_SERVER_TOKEN:-unset}" "${HELYX_CUSTOM_SECRET:-unset}" ) <>
+        ~s("${MY_SERVICE_SECRET_KEY:-unset}" "${HELYX_TEST_BENIGN:-unset}" "${PATH:+yes}")
 
     assert {:ok, output} = Helyx.Tool.Bash.run(%{"command" => command}, dir)
 
     assert output ==
-             "OPENAI=unset\nSERVER=unset\nCUSTOM=unset\nSVC=unset\nBENIGN=keep-me\nPATH_SET=yes\n"
+             "OPENAI=unset\nAWS_ID=unset\nAWS_SEC=unset\nAWS_TOK=unset\nDBUS=unset\nSSH=unset\nSERVER=unset\nCUSTOM=unset\nSVC=unset\nBENIGN=keep-me\nPATH_SET=yes\n"
   end
 end

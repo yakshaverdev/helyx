@@ -437,11 +437,13 @@ defmodule Helyx.Session.Hands do
   def spawn_task(state, kind, turn_id, tool, fun) do
     hands = self()
     session = state.session
+    background_dir = state.background_dir
 
     task =
       Task.Supervisor.async(Helyx.Core.task_supervisor(state.core), fn ->
         Process.put(:helyx_hands, hands)
         Process.put(:helyx_session, session)
+        Process.put(:helyx_background_dir, background_dir)
         fun.()
       end)
 

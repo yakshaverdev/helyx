@@ -369,6 +369,68 @@ defmodule Helyx.ProductSupervisorTest do
       assert :code.get_path() -- before_paths == []
     end
 
+    test "failed compile with an already-loaded struct module in the same file keeps v1 loaded and cleans up new modules",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      struct_mod = :"Elixir.FakeProduct.ExistingStruct#{suffix}"
+      user_mod = :"Elixir.FakeProduct.StructUser#{suffix}"
+      broken_mod = :"Elixir.FakeProduct.StructBroken#{suffix}"
+
+      on_exit(fn ->
+        for mod <- [broken_mod, user_mod, struct_mod] do
+          :code.purge(mod)
+          :code.delete(mod)
+        end
+      end)
+
+      v1_path = Path.join(dir, "struct_v1.ex")
+
+      File.write!(v1_path, """
+      defmodule #{inspect(struct_mod)} do
+        defstruct value: :v1
+        def version, do: 1
+      end
+      """)
+
+      capture_io(:stderr, fn -> Code.compile_file(v1_path) end)
+      assert struct_mod.version() == 1
+      assert struct!(struct_mod) == %{__struct__: struct_mod, value: :v1}
+
+      batch_path = Path.join(dir, "struct_v2_fail.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(struct_mod)} do
+        defstruct value: :v2
+        def version, do: 2
+      end
+
+      defmodule #{inspect(user_mod)} do
+        def build, do: %#{inspect(struct_mod)}{}
+        defmacro tag, do: :from_user
+      end
+
+      defmodule #{inspect(broken_mod)} do
+        require #{inspect(user_mod)}
+        @t #{inspect(user_mod)}.tag()
+        def broken, do: {@t, undefined_call()}
+      end
+      """)
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
+      end)
+
+      assert :code.is_loaded(struct_mod) != false
+      assert struct_mod.version() == 1
+      assert struct!(struct_mod) == %{__struct__: struct_mod, value: :v1}
+      assert :code.is_loaded(user_mod) == false
+      assert :code.is_loaded(broken_mod) == false
+    end
+
     test "a missing file is an error", %{tmp_dir: dir} do
       server = start(safe_mode: true)
 
