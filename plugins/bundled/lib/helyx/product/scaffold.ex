@@ -225,7 +225,7 @@ defmodule Helyx.Product.Scaffold do
     config :helyx_plugins, :approval_hook,
       default: :ask,
       repo_root: Path.expand("..", __DIR__),
-      bash_outside_repo: :deny
+      bash_outside_repo: :ask
 
     # The model providers of the product. Tests run with the scripted fake and
     # disable the safe-mode marker file so `mix test` never collides with a live server.
@@ -585,7 +585,7 @@ defmodule Helyx.Product.Scaffold do
         approval = #{p.mod}.approval_config()
         assert approval[:repo_root] == #{p.mod}.root()
         assert approval[:default] == :ask
-        assert approval[:bash_outside_repo] == :deny
+        assert approval[:bash_outside_repo] == :ask
       end
 
       test "the starter tool greets" do

@@ -100,8 +100,15 @@ defmodule Helyx.Tool.BashTest do
   end
 
   test "the command runs in its own process group", %{run: run} do
-    assert Helyx.Message.text(run.(%{"command" => "ps -o pgid= -p $$ | tr -d ' '; echo $$"})) =~
-             ~r/^(\d+)\n\1\n$/
+    {beam_pgid, 0} = System.cmd("ps", ["-o", "pgid=", "-p", System.pid()])
+
+    [pgid, pid, ppid] =
+      run.(%{"command" => "ps -o pgid= -p $$ | tr -d ' '; echo $$; echo $PPID"})
+      |> Helyx.Message.text()
+      |> String.split("\n", trim: true)
+
+    assert pgid in [pid, ppid]
+    refute pgid == String.trim(beam_pgid)
   end
 
   test "the command does not wait on stdin", %{run: run} do
