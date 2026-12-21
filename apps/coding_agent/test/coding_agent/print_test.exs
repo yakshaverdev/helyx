@@ -232,10 +232,31 @@ defmodule CodingAgent.PrintTest do
 
   # The run process of `main/2`, and the connection that it owns.
   defp run_process(task) do
-    {:monitors, [process: run]} = Process.info(task.pid, :monitors)
-    {:monitors, [process: conn]} = Process.info(run, :monitors)
-    {run, conn}
+    wait_until(fn -> find_run_process(task) != nil end)
+    find_run_process(task)
   end
+
+  defp find_run_process(task) do
+    with {:monitors, [process: run]} <- Process.info(task.pid, :monitors),
+         {:monitors, monitors} <- Process.info(run, :monitors),
+         {:process, conn} <- Enum.find(monitors, &connection_monitor?/1) do
+      {run, conn}
+    else
+      _ -> nil
+    end
+  end
+
+  defp connection_monitor?({:process, pid}) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dict} ->
+        match?({Helyx.Client.Wire.Connection, :init, _}, Keyword.get(dict, :"$initial_call"))
+
+      _ ->
+        false
+    end
+  end
+
+  defp connection_monitor?(_other), do: false
 
   # The sub id of the subscription that the run process holds.
   defp subscription(conn) do

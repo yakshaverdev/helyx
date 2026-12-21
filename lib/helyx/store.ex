@@ -588,6 +588,8 @@ defmodule Helyx.Store do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     with {:ok, path, dir} <- resolve_path(opts),
          {:ok, db, stmts} <- open_and_prepare(path) do
       if is_binary(dir), do: Process.put(:helyx_store_dir, dir)
