@@ -35,7 +35,7 @@ defmodule Helyx.StoreTest do
   end
 
   describe "WAL setup and schema version" do
-    test "opens helyx.db in WAL mode with schema version 2", %{dir: dir} do
+    test "opens helyx.db in WAL mode with schema version 3", %{dir: dir} do
       assert File.regular?(Store.db_path(dir))
 
       {:ok, {:ok, mode, version}} =
@@ -52,7 +52,93 @@ defmodule Helyx.StoreTest do
         end)
 
       assert mode == "wal"
-      assert version == 2
+      assert version == 3
+    end
+
+    test "migrating from version 2 to 3 deduplicates legacy message ids and cleans FTS rows", %{
+      store: store,
+      dir: dir
+    } do
+      id = Id.new()
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
+
+      dup_id = Id.new()
+      first = %{Message.user("earliest copy") | id: dup_id, origin: %{kind: :user, id: nil}}
+      second = %{Message.user("later duplicate") | id: dup_id, origin: %{kind: :user, id: nil}}
+
+      distinct = %{
+        Message.user("distinct message")
+        | id: Id.new(),
+          origin: %{kind: :user, id: nil}
+      }
+
+      {:ok, handle} = Store.append_message(handle, first)
+      {:ok, _handle} = Store.append_message(handle, distinct)
+
+      stop_supervised!(Store)
+
+      # Downgrade to schema version 2 and insert a legacy duplicate message row.
+      {:ok, db} = Sqlite3.open(Store.db_path(dir))
+
+      :ok =
+        Sqlite3.execute(db, """
+        DROP INDEX idx_session_entries_session_msg_id;
+        PRAGMA user_version = 2;
+        """)
+
+      {:ok, stmt} =
+        Sqlite3.prepare(
+          db,
+          "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, 'message', ?2, ?3)"
+        )
+
+      :ok =
+        Sqlite3.bind(stmt, [id, "2026-12-08T12:00:00Z", JSON.encode!(Store.Codec.encode(second))])
+
+      {:ok, []} = Sqlite3.fetch_all(db, stmt)
+      :ok = Sqlite3.release(db, stmt)
+      :ok = Sqlite3.close(db)
+
+      store = start_supervised!({Store, dir: dir})
+
+      assert {:ok, {:ok, [[3]]}} =
+               Store.with_db(dir, fn ro ->
+                 {:ok, vstmt} = Sqlite3.prepare(ro, "PRAGMA user_version")
+
+                 try do
+                   Sqlite3.fetch_all(ro, vstmt)
+                 after
+                   Sqlite3.release(ro, vstmt)
+                 end
+               end)
+
+      # Earliest seq row is kept; duplicate later row and its FTS row are removed.
+      assert {:ok, resumed} = Store.load_session(store, id, "/repo")
+      assert Enum.map(resumed.messages, &Message.text/1) == ["earliest copy", "distinct message"]
+      assert Enum.map(resumed.messages, & &1.id) == [dup_id, distinct.id]
+      assert {:ok, []} = Store.search(store, "duplicate")
+      assert {:ok, [%{session_id: ^id}]} = Store.search(store, "earliest")
+
+      assert {:ok, {:ok, [[2]]}} =
+               Store.with_db(dir, fn ro ->
+                 {:ok, fts_stmt} =
+                   Sqlite3.prepare(
+                     ro,
+                     "SELECT count(*) FROM session_search WHERE session_id = ?1"
+                   )
+
+                 try do
+                   :ok = Sqlite3.bind(fts_stmt, [id])
+                   Sqlite3.fetch_all(ro, fts_stmt)
+                 after
+                   Sqlite3.release(ro, fts_stmt)
+                 end
+               end)
+
+      # Unique partial index now enforces idempotency for subsequent appends.
+      {:ok, _} = Store.append_message(resumed.handle, second)
+      {:ok, entries} = Store.list_entries(store, session_id: id)
+      assert length(entries) == 2
     end
 
     test "rejects a database with an unknown schema version", %{tmp_dir: tmp} do
@@ -210,23 +296,78 @@ defmodule Helyx.StoreTest do
       assert {:error, :invalid_id} = Store.load_session(store, "../bad")
     end
 
-    test "rejects duplicate message ids and unknown entry types on load", %{store: store} do
+    test "append_message is idempotent on duplicate message ids without duplicating FTS rows or bumping updated_at",
+         %{store: store, dir: dir} do
       id = Id.new()
-      {:ok, _} = Store.create_session(store, id, "/repo", "test/ok")
-      msg_id = Id.new()
-      m = %{Message.user("dup") | id: msg_id, origin: %{kind: :user, id: nil}}
-      payload = Helyx.Store.Codec.encode(m)
-      :ok = Store.append_entry(store, id, "message", payload)
-      :ok = Store.append_entry(store, id, "message", payload)
+      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok", nil, now: 1_000)
 
-      assert {:error, {:invalid_entry, reason}} = Store.load_session(store, id)
-      assert reason =~ "repeats the id"
+      msg = %{
+        Message.user("idempotent needle")
+        | id: Id.new(),
+          origin: %{kind: :user, id: nil}
+      }
 
+      {:ok, handle} = Store.append_message(handle, msg, now: 1_500)
+      assert {:ok, %{updated_at: 1_500}} = Store.find(store, id)
+
+      # Second append with the same message id is a no-op on entries, FTS5, and updated_at.
+      {:ok, _handle} = Store.append_message(handle, msg, now: 9_999)
+
+      assert {:ok, [%{type: "message"}]} = Store.list_entries(store, session_id: id)
+      assert {:ok, %{updated_at: 1_500}} = Store.find(store, id)
+      assert {:ok, %{messages: [^msg]}} = Store.load_session(store, id, "/repo")
+
+      assert {:ok, {:ok, [[1]]}} =
+               Store.with_db(dir, fn db ->
+                 {:ok, stmt} =
+                   Sqlite3.prepare(
+                     db,
+                     "SELECT count(*) FROM session_search WHERE session_id = ?1"
+                   )
+
+                 try do
+                   :ok = Sqlite3.bind(stmt, [id])
+                   Sqlite3.fetch_all(db, stmt)
+                 after
+                   Sqlite3.release(db, stmt)
+                 end
+               end)
+
+      # Appending to a deleted session returns :not_found instead of ignoring the foreign key error.
+      assert :ok = Store.delete_session(store, id)
+      assert {:error, :not_found} = Store.append_message(handle, %{msg | id: Id.new()})
+    end
+
+    test "rejects duplicate message ids and unknown entry types on load", %{
+      store: store,
+      tmp_dir: tmp
+    } do
       id2 = Id.new()
       {:ok, _} = Store.create_session(store, id2, "/repo", "test/ok")
       :ok = Store.append_entry(store, id2, "bogus", %{"type" => "bogus"})
       assert {:error, {:invalid_entry, reason2}} = Store.load_session(store, id2)
       assert reason2 =~ "never produces"
+
+      # Even if a corrupt DB somehow lacks the unique index and contains duplicate ids,
+      # load_session rejects it.
+      corrupt_dir = Path.join(tmp, "corrupt_dup")
+      corrupt_store = start_supervised!({Store, dir: corrupt_dir}, id: :corrupt_dup_store)
+      id = Id.new()
+      {:ok, _} = Store.create_session(corrupt_store, id, "/repo", "test/ok")
+      msg_id = Id.new()
+      m = %{Message.user("dup") | id: msg_id, origin: %{kind: :user, id: nil}}
+      payload = JSON.encode!(Helyx.Store.Codec.encode(m))
+
+      :ok = Store.execute(corrupt_store, "DROP INDEX idx_session_entries_session_msg_id")
+
+      sql =
+        "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, 'message', ?2, ?3)"
+
+      :ok = Store.execute(corrupt_store, sql, [id, "2026-12-08T11:00:00Z", payload])
+      :ok = Store.execute(corrupt_store, sql, [id, "2026-12-08T11:00:01Z", payload])
+
+      assert {:error, {:invalid_entry, reason}} = Store.load_session(corrupt_store, id)
+      assert reason =~ "repeats the id"
     end
   end
 
@@ -635,24 +776,6 @@ defmodule Helyx.StoreTest do
 
       assert {:error, :not_found} = Store.delete_session(store, missing_parent)
       assert {:ok, _} = Store.find(store, child_id)
-    end
-
-    test "existing_message_ids checks message existence in one query without decoding entries",
-         %{store: store} do
-      id = Id.new()
-      {:ok, handle} = Store.create_session(store, id, "/repo", "test/ok")
-      msg1 = %{Message.user("ping") | id: Id.new(), origin: %{kind: :user, id: nil}}
-      msg2 = %{Message.user("pong") | id: Id.new(), origin: %{kind: :user, id: nil}}
-      missing = Id.new()
-
-      assert {:ok, seen} = Store.existing_message_ids(store, id, [msg1.id, msg2.id, missing])
-      assert MapSet.size(seen) == 0
-
-      {:ok, _} = Store.append_message(handle, msg1)
-      {:ok, _} = Store.append_message(handle, msg2)
-
-      assert {:ok, seen} = Store.existing_message_ids(store, id, [msg1.id, missing, msg2.id])
-      assert seen == MapSet.new([msg1.id, msg2.id])
     end
   end
 end
