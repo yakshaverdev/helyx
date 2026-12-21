@@ -3,22 +3,37 @@ defmodule Helyx.Sandbox do
   Wraps shell command `argv` with the host OS's native sandbox:
 
   - **macOS (`{:unix, :darwin}`):** `/usr/bin/sandbox-exec` (Seatbelt) restricting
-    filesystem writes to `write_root`, `cwd`, standard temporary/device paths,
-    and configured `:extra_write` paths, while denying reads of sensitive home
-    credential paths unless they are ancestors of `write_root` or `cwd`.
+    filesystem writes to `write_root`, `cwd`, linked git worktree admin/common
+    directories, standard temporary/device paths (plus `TMPDIR` when set to an
+    existing directory), and configured `:extra_write` paths, while denying both
+    reads and writes to sensitive home credential paths unless they are ancestors
+    of a writable directory.
   - **Linux (`{:unix, :linux}`):** `bwrap` (bubblewrap) mounting `/` read-only,
-    fresh `/dev`, `/proc`, and `/tmp`, bind-mounting `write_root`, `cwd` (when
-    outside `write_root`), and existing `:extra_write` directories after
-    `--tmpfs /tmp`, and masking existing sensitive home credential directories
-    and files unless they are ancestors of `write_root` or `cwd`.
+    fresh `/dev` and `/proc`, shared `/tmp` (or `--tmpfs /tmp` if `/tmp` does not
+    exist) plus `TMPDIR` when outside `/tmp`, bind-mounting existing `write_root`,
+    `cwd` (when outside `write_root`), linked git worktree admin/common
+    directories, and `:extra_write` directories, and masking existing sensitive
+    home credential directories and files unless they are ancestors of a writable
+    directory.
 
   Configured via `Application.get_env(:helyx_plugins, :bash_sandbox, :auto)`:
 
   - `:auto` (default) — sandbox when available on the host OS, otherwise log one
     warning per VM and run unsandboxed.
-  - `:off` or `[enabled: false]` — disable sandboxing and return `argv` unchanged.
+  - `:off` or `[enabled: false]` — disable sandboxing and return `{:ok, argv}`
+    unchanged.
   - keyword list — `:enabled` (boolean, default `true`), `:repo_root` (path),
     `:extra_write` (list of paths), `:network` (boolean, default `true`).
+
+  ### Build tool caches (`:extra_write`)
+
+  Because writes outside the workspace, git worktree metadata, and temporary
+  directories are blocked by default, configure `:extra_write` when commands
+  need writable user-level caches such as `~/.cache`, `~/.npm`, `~/.hex`,
+  `~/.mix`, or `~/.cargo`:
+
+      config :helyx_plugins, :bash_sandbox,
+        extra_write: ["~/.cache", "~/.npm", "~/.hex"]
   """
 
   require Logger
@@ -28,8 +43,24 @@ defmodule Helyx.Sandbox do
   @warn_key {__MODULE__, :warned}
   @max_links 40
 
-  @sensitive_dirs [".ssh", ".gnupg", ".aws", ".kube", ".config/gh"]
-  @sensitive_files [".netrc", ".npmrc"]
+  @sensitive_dirs [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".config/gh",
+    ".config/gcloud",
+    ".helyx",
+    ".docker",
+    ".azure"
+  ]
+
+  @sensitive_files [
+    ".netrc",
+    ".npmrc",
+    ".git-credentials",
+    ".pgpass"
+  ]
 
   @darwin_write_subpaths ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]
   @darwin_write_literals ["/dev/null", "/dev/tty"]
@@ -37,8 +68,8 @@ defmodule Helyx.Sandbox do
   @doc """
   Returns `true` if a working native OS sandbox is available on this host.
 
-  On Linux, probes `bwrap --ro-bind / / -- true` once per VM and caches the
-  result in `:persistent_term`.
+  On Linux, probes `bwrap` with the exact base mount flags used at runtime once
+  per VM and caches the result in `:persistent_term`.
   """
   @spec available?() :: boolean()
   def available? do
@@ -52,79 +83,58 @@ defmodule Helyx.Sandbox do
   @doc """
   Wraps `argv` in the host OS's native sandbox for commands running in `cwd`.
 
-  Returns `argv` unchanged when sandboxing is disabled via `:bash_sandbox`
-  config or `opts`, when `cwd` is empty, or when no working sandbox is
-  available on the host (logging a warning once per VM).
+  Returns `{:ok, argv}` unchanged when sandboxing is disabled via `:bash_sandbox`
+  config or `opts`, when `cwd` is empty, or when no working sandbox is available
+  on the host (logging a warning once per VM). Returns `{:error, reason}` when
+  configuration or paths are invalid.
   """
-  @spec wrap([String.t()], Path.t(), keyword() | :auto | :off) :: [String.t()]
+  @spec wrap([String.t()], Path.t(), keyword() | :off) ::
+          {:ok, [String.t()]} | {:error, String.t()}
   def wrap(argv, cwd, opts \\ [])
 
-  def wrap(argv, _cwd, :off) when is_list(argv), do: argv
-  def wrap(argv, "", _opts) when is_list(argv), do: argv
+  def wrap(argv, _cwd, :off) when is_list(argv), do: {:ok, argv}
+  def wrap(argv, "", _opts) when is_list(argv), do: {:ok, argv}
 
   def wrap(argv, cwd, opts) when is_list(argv) and is_binary(cwd) do
-    merged = merge_config(opts)
-
-    if Keyword.get(merged, :enabled, true) == false do
-      argv
-    else
-      wrap_os(argv, cwd, merged)
+    with {:ok, merged} <- merge_config(opts),
+         :ok <- validate_opts(merged),
+         :ok <- validate_no_nul(cwd) do
+      if Keyword.get(merged, :enabled, true) == false do
+        {:ok, argv}
+      else
+        wrap_os(argv, cwd, merged)
+      end
     end
   end
 
   @doc """
   Builds a macOS Seatbelt (SBPL) profile string for commands running in `cwd`.
   """
-  @spec seatbelt_profile(Path.t(), keyword()) :: String.t()
+  @spec seatbelt_profile(Path.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def seatbelt_profile(cwd, opts \\ []) when is_binary(cwd) and is_list(opts) do
-    {cwd_exp, cwd_real} = resolve_pair(cwd)
-    {root_exp, root_real} = resolve_pair(resolve_write_root(cwd_exp, opts))
-    extra = Enum.flat_map(Keyword.get(opts, :extra_write, []), &path_pair_list/1)
-
-    write_predicates =
-      ([
-         {:subpath, root_exp},
-         {:subpath, root_real},
-         {:subpath, cwd_exp},
-         {:subpath, cwd_real}
-       ] ++
-         Enum.map(@darwin_write_subpaths, &{:subpath, &1}) ++
-         Enum.map(@darwin_write_literals, &{:literal, &1}) ++
-         [{:subpath, "/dev/fd"}] ++
-         Enum.map(extra, &{:subpath, &1}))
-      |> Enum.uniq()
-      |> Enum.map(&sbpl_predicate/1)
-
-    roots = Enum.uniq([root_exp, root_real, cwd_exp, cwd_real])
-    deny_predicates = darwin_sensitive_predicates(resolve_home(opts), roots)
-
-    sections =
-      [
-        "(version 1)",
-        "(allow default)",
-        "(deny file-write*)",
-        sbpl_block("allow file-write*", write_predicates)
-      ] ++
-        if(deny_predicates == [],
-          do: [],
-          else: [sbpl_block("deny file-read-data", deny_predicates)]
-        ) ++
-        if Keyword.get(opts, :network, true) == false, do: ["(deny network*)"], else: []
-
-    Enum.join(sections, "\n")
+    with {:ok, ctx} <- resolve_inputs(cwd, opts) do
+      {:ok, build_seatbelt_profile(ctx)}
+    end
   end
 
   @doc """
   Builds a Linux `bwrap` command `argv` wrapping `argv` for commands running in `cwd`.
   """
-  @spec bwrap_args([String.t()], Path.t(), keyword()) :: [String.t()]
-  def bwrap_args(argv, cwd, opts \\ []) when is_list(argv) and is_binary(cwd) and is_list(opts) do
-    {cwd_exp, cwd_real} = resolve_pair(cwd)
-    {root_exp, root_real} = resolve_pair(resolve_write_root(cwd_exp, opts))
-    bwrap = Keyword.get(opts, :bwrap, "bwrap")
+  @spec bwrap_args([String.t()], Path.t(), keyword()) ::
+          {:ok, [String.t()]} | {:error, String.t()}
+  def bwrap_args(argv, cwd, opts \\ [])
+      when is_list(argv) and is_binary(cwd) and is_list(opts) do
+    with {:ok, ctx} <- resolve_inputs(cwd, opts) do
+      {:ok, build_bwrap_args(argv, ctx)}
+    end
+  end
 
-    base = [
-      bwrap,
+  @doc false
+  def bwrap_base_flags do
+    tmp_args = if File.dir?("/tmp"), do: ["--bind", "/tmp", "/tmp"], else: ["--tmpfs", "/tmp"]
+
+    # Share host PID ns (no --unshare-pid) for `kill -TERM -- -<group>`; host /proc stays visible.
+    [
       "--die-with-parent",
       "--ro-bind",
       "/",
@@ -132,17 +142,8 @@ defmodule Helyx.Sandbox do
       "--dev",
       "/dev",
       "--proc",
-      "/proc",
-      "--tmpfs",
-      "/tmp"
-    ]
-
-    write_binds = bwrap_write_binds(root_real, cwd_real, Keyword.get(opts, :extra_write, []))
-    roots = Enum.uniq([root_exp, root_real, cwd_exp, cwd_real])
-    sensitive_masks = bwrap_sensitive_masks(resolve_home(opts), roots)
-    network = if Keyword.get(opts, :network, true) == false, do: ["--unshare-net"], else: []
-
-    base ++ write_binds ++ sensitive_masks ++ network ++ ["--chdir", cwd_real, "--" | argv]
+      "/proc"
+    ] ++ tmp_args
   end
 
   @doc false
@@ -152,6 +153,62 @@ defmodule Helyx.Sandbox do
     :ok
   end
 
+  defp build_seatbelt_profile(ctx) do
+    {cwd_exp, cwd_real} = ctx.cwd
+    {root_exp, root_real} = ctx.root
+    git_paths = flatten_pairs(ctx.git)
+    extra_paths = flatten_pairs(ctx.extra)
+    tmpdir_paths = darwin_tmpdir_paths(ctx.tmpdir)
+
+    write_paths =
+      ([root_exp, root_real, cwd_exp, cwd_real] ++ git_paths ++ extra_paths ++ tmpdir_paths)
+      |> Enum.uniq()
+
+    write_predicates =
+      (Enum.map(write_paths, &{:subpath, &1}) ++
+         Enum.map(@darwin_write_subpaths, &{:subpath, &1}) ++
+         Enum.map(@darwin_write_literals, &{:literal, &1}) ++
+         [{:subpath, "/dev/fd"}])
+      |> Enum.uniq()
+      |> Enum.map(&sbpl_predicate/1)
+
+    deny_blocks =
+      case darwin_sensitive_predicates(ctx.home, write_paths) do
+        [] ->
+          []
+
+        preds ->
+          [
+            sbpl_block("deny file-read-data", preds),
+            sbpl_block("deny file-write*", preds)
+          ]
+      end
+
+    network_blocks = if ctx.network == false, do: ["(deny network*)"], else: []
+
+    sections =
+      [
+        "(version 1)",
+        "(allow default)",
+        "(deny file-write*)",
+        sbpl_block("allow file-write*", write_predicates)
+      ] ++ deny_blocks ++ network_blocks
+
+    Enum.join(sections, "\n")
+  end
+
+  defp build_bwrap_args(argv, ctx) do
+    {_cwd_exp, cwd_real} = ctx.cwd
+    base = [ctx.bwrap | bwrap_base_flags()]
+    write_targets = bwrap_write_targets(ctx)
+    write_binds = Enum.flat_map(write_targets, &["--bind", &1, &1])
+    roots = bwrap_writable_roots(ctx, write_targets)
+    sensitive_masks = bwrap_sensitive_masks(ctx.home, roots)
+    network = if ctx.network == false, do: ["--unshare-net"], else: []
+
+    base ++ write_binds ++ sensitive_masks ++ network ++ ["--chdir", cwd_real, "--" | argv]
+  end
+
   defp wrap_os(argv, cwd, opts) do
     os = Keyword.get(opts, :os, :os.type())
     wrap_for_os(os, argv, cwd, opts)
@@ -159,10 +216,12 @@ defmodule Helyx.Sandbox do
 
   defp wrap_for_os({:unix, :darwin}, argv, cwd, opts) do
     if sandbox_exec_exists?(opts) do
-      [@sandbox_exec, "-p", seatbelt_profile(cwd, opts), "--" | argv]
+      with {:ok, profile} <- seatbelt_profile(cwd, opts) do
+        {:ok, [@sandbox_exec, "-p", profile, "--" | argv]}
+      end
     else
       warn_once("Helyx.Sandbox: #{@sandbox_exec} not found; running bash unsandboxed", opts)
-      argv
+      {:ok, argv}
     end
   end
 
@@ -173,7 +232,7 @@ defmodule Helyx.Sandbox do
 
       {:unavailable, :missing} ->
         warn_once("Helyx.Sandbox: bwrap not found; running bash unsandboxed", opts)
-        argv
+        {:ok, argv}
 
       {:unavailable, {:probe_failed, code, detail}} ->
         warn_once(
@@ -181,7 +240,7 @@ defmodule Helyx.Sandbox do
           opts
         )
 
-        argv
+        {:ok, argv}
     end
   end
 
@@ -191,7 +250,7 @@ defmodule Helyx.Sandbox do
       opts
     )
 
-    argv
+    {:ok, argv}
   end
 
   defp sandbox_exec_exists?(opts) do
@@ -227,14 +286,9 @@ defmodule Helyx.Sandbox do
         {:unavailable, :missing}
 
       path ->
-        try do
-          case System.cmd(path, ["--ro-bind", "/", "/", "--", "true"], stderr_to_stdout: true) do
-            {_, 0} -> {:ok, path}
-            {out, code} -> {:unavailable, {:probe_failed, code, String.trim(out)}}
-          end
-        rescue
-          error in ErlangError ->
-            {:unavailable, {:probe_failed, -1, Exception.message(error)}}
+        case System.cmd(path, bwrap_base_flags() ++ ["--", "true"], stderr_to_stdout: true) do
+          {_, 0} -> {:ok, path}
+          {out, code} -> {:unavailable, {:probe_failed, code, String.trim(out)}}
         end
     end
   end
@@ -248,41 +302,171 @@ defmodule Helyx.Sandbox do
     end
   end
 
-  defp merge_config(:auto), do: [enabled: true]
-
-  defp merge_config(opts) when is_list(opts) do
-    base = normalize_config(Application.get_env(:helyx_plugins, :bash_sandbox, :auto))
-    Keyword.merge(base, opts)
+  defp merge_config(opts) do
+    with {:ok, base} <-
+           normalize_config(Application.get_env(:helyx_plugins, :bash_sandbox, :auto)),
+         {:ok, override} <- normalize_opts(opts) do
+      {:ok, Keyword.merge(base, override)}
+    end
   end
 
-  defp normalize_config(:off), do: [enabled: false]
-  defp normalize_config(:auto), do: [enabled: true]
+  defp normalize_config(:off), do: {:ok, [enabled: false]}
+  defp normalize_config(:auto), do: {:ok, [enabled: true]}
 
   defp normalize_config(opts) when is_list(opts) do
-    if Keyword.keyword?(opts), do: opts, else: [enabled: true]
+    if Keyword.keyword?(opts) do
+      {:ok, opts}
+    else
+      {:error, "invalid :bash_sandbox config: expected :auto, :off, or a keyword list"}
+    end
   end
 
-  defp normalize_config(_other), do: [enabled: true]
+  defp normalize_config(other),
+    do: {:error, "invalid :bash_sandbox config: #{inspect(other)}"}
 
-  defp bwrap_write_binds(root_real, cwd_real, extra_write) do
+  defp normalize_opts(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      {:ok, opts}
+    else
+      {:error, "invalid sandbox options: expected a keyword list"}
+    end
+  end
+
+  defp normalize_opts(other),
+    do: {:error, "invalid sandbox options: #{inspect(other)}"}
+
+  defp validate_opts(opts) do
+    with :ok <- validate_boolean(opts, :enabled),
+         :ok <- validate_boolean(opts, :network),
+         :ok <- validate_optional_path(opts, :repo_root),
+         :ok <- validate_optional_path(opts, :home),
+         :ok <- validate_optional_path(opts, :tmpdir),
+         :ok <- validate_optional_path(opts, :bwrap) do
+      validate_path_list(opts, :extra_write)
+    end
+  end
+
+  defp validate_boolean(opts, key) do
+    case Keyword.fetch(opts, key) do
+      :error -> :ok
+      {:ok, val} when is_boolean(val) -> :ok
+      {:ok, _other} -> {:error, "sandbox option #{inspect(key)} must be a boolean"}
+    end
+  end
+
+  defp validate_optional_path(opts, key) do
+    case Keyword.fetch(opts, key) do
+      :error -> :ok
+      {:ok, nil} -> :ok
+      {:ok, path} when is_binary(path) -> validate_no_nul(path)
+      {:ok, _other} -> {:error, "sandbox option #{inspect(key)} must be a path string"}
+    end
+  end
+
+  defp validate_path_list(opts, key) do
+    case Keyword.fetch(opts, key) do
+      :error ->
+        :ok
+
+      {:ok, paths} when is_list(paths) ->
+        Enum.reduce_while(paths, :ok, &validate_path_entry(&1, &2, key))
+
+      {:ok, _other} ->
+        {:error, "sandbox option #{inspect(key)} must be a list of path strings"}
+    end
+  end
+
+  defp validate_path_entry(path, :ok, _key) when is_binary(path) do
+    case validate_no_nul(path) do
+      :ok -> {:cont, :ok}
+      error -> {:halt, error}
+    end
+  end
+
+  defp validate_path_entry(_other, :ok, key) do
+    {:halt, {:error, "sandbox option #{inspect(key)} must be a list of path strings"}}
+  end
+
+  defp validate_no_nul(path) do
+    if String.contains?(path, <<0>>),
+      do: {:error, "sandbox path cannot contain NUL bytes"},
+      else: :ok
+  end
+
+  defp resolve_inputs(cwd, opts) do
+    with {:ok, opts} <- normalize_opts(opts),
+         :ok <- validate_no_nul(cwd),
+         :ok <- validate_opts(opts),
+         {cwd_exp, cwd_real} = cwd_pair = resolve_pair(cwd),
+         write_root = resolve_write_root(cwd_exp, opts),
+         :ok <- validate_no_nul(write_root) do
+      {_root_exp, root_real} = root_pair = resolve_pair(write_root)
+
+      {:ok,
+       %{
+         cwd: cwd_pair,
+         root: root_pair,
+         extra: Enum.map(Keyword.get(opts, :extra_write, []), &resolve_pair/1),
+         git: git_worktree_pairs([root_real, cwd_real]),
+         tmpdir: resolve_tmpdir_pair(opts),
+         home: resolve_home(opts),
+         network: Keyword.get(opts, :network, true),
+         bwrap: non_empty(Keyword.get(opts, :bwrap)) || "bwrap"
+       }}
+    end
+  end
+
+  defp bwrap_write_targets(ctx) do
+    {_cwd_exp, cwd_real} = ctx.cwd
+    {_root_exp, root_real} = ctx.root
+
     primary =
-      [root_real]
-      |> then(fn paths ->
-        if ancestor_or_equal?(root_real, cwd_real), do: paths, else: paths ++ [cwd_real]
-      end)
-      |> Enum.reject(&(&1 == "/"))
+      case {File.dir?(root_real), File.dir?(cwd_real)} do
+        {true, true} ->
+          if ancestor_or_equal?(root_real, cwd_real), do: [root_real], else: [root_real, cwd_real]
 
-    extras =
-      extra_write
-      |> Enum.map(fn path ->
-        {_exp, real} = resolve_pair(path)
-        real
-      end)
-      |> Enum.filter(&(&1 != "/" and File.dir?(&1)))
+        {true, false} ->
+          [root_real]
 
-    (primary ++ extras)
+        {false, true} ->
+          [cwd_real]
+
+        {false, false} ->
+          []
+      end
+
+    git_dirs = Enum.map(ctx.git, &elem(&1, 1))
+    extra_dirs = Enum.map(ctx.extra, &elem(&1, 1))
+    tmpdir_dirs = bwrap_tmpdir_targets(ctx.tmpdir)
+
+    (primary ++ git_dirs ++ tmpdir_dirs ++ extra_dirs)
+    |> Enum.filter(&(&1 != "/" and File.dir?(&1)))
     |> Enum.uniq()
-    |> Enum.flat_map(&["--bind", &1, &1])
+  end
+
+  defp bwrap_writable_roots(ctx, write_targets) do
+    pairs =
+      ([ctx.root, ctx.cwd | ctx.git ++ ctx.extra] ++ List.wrap(ctx.tmpdir))
+      |> Enum.filter(fn {_exp, real} -> File.dir?(real) end)
+
+    (flatten_pairs(pairs) ++ write_targets)
+    |> Enum.uniq()
+  end
+
+  defp bwrap_tmpdir_targets(nil), do: []
+
+  defp bwrap_tmpdir_targets({_exp, real}) do
+    if real != "/" and File.dir?(real) and not covered_by_tmp?(real), do: [real], else: []
+  end
+
+  defp covered_by_tmp?(path) do
+    File.dir?("/tmp") and ancestor_of_any?(["/tmp", realpath("/tmp")], [path])
+  end
+
+  defp darwin_tmpdir_paths(nil), do: []
+
+  defp darwin_tmpdir_paths({exp, real}) do
+    if real != "/" and File.dir?(real), do: Enum.uniq([exp, real]), else: []
   end
 
   defp bwrap_sensitive_masks(nil, _roots), do: []
@@ -333,6 +517,80 @@ defmodule Helyx.Sandbox do
     Enum.uniq(dir_preds ++ file_preds)
   end
 
+  defp git_worktree_pairs(start_dirs) do
+    start_dirs
+    |> Enum.uniq()
+    |> Enum.flat_map(&find_git_worktree_pairs/1)
+    |> Enum.uniq()
+  end
+
+  defp find_git_worktree_pairs(dir) do
+    git_path = Path.join(dir, ".git")
+
+    cond do
+      File.regular?(git_path) ->
+        parse_git_file(git_path, dir)
+
+      File.dir?(git_path) ->
+        []
+
+      true ->
+        parent = Path.dirname(dir)
+        if parent == dir, do: [], else: find_git_worktree_pairs(parent)
+    end
+  end
+
+  defp parse_git_file(git_path, dir) do
+    with {:ok, content} <- File.read(git_path),
+         "gitdir:" <> rest <- first_trimmed_line(content),
+         raw when raw != "" <- String.trim(rest),
+         false <- String.contains?(raw, <<0>>) do
+      gitdir_exp = resolve_relative_to(raw, dir)
+      gitdir_real = realpath(gitdir_exp)
+
+      common_pairs =
+        case read_commondir_raw(gitdir_real) do
+          nil ->
+            []
+
+          common_raw ->
+            common_exp = resolve_relative_to(common_raw, gitdir_exp)
+            common_real = realpath(resolve_relative_to(common_raw, gitdir_real))
+            [{common_exp, common_real}]
+        end
+
+      (common_pairs ++ [{gitdir_exp, gitdir_real}])
+      |> Enum.reject(fn {exp, real} -> exp == "/" or real == "/" end)
+    else
+      _ -> []
+    end
+  end
+
+  defp read_commondir_raw(gitdir) do
+    with {:ok, content} <- File.read(Path.join(gitdir, "commondir")),
+         raw when raw != "" <- first_trimmed_line(content),
+         false <- String.contains?(raw, <<0>>) do
+      raw
+    else
+      _ -> nil
+    end
+  end
+
+  defp first_trimmed_line(content) do
+    content
+    |> String.split("\n", parts: 2)
+    |> hd()
+    |> String.trim()
+  end
+
+  defp resolve_relative_to(raw, base) do
+    if Path.type(raw) == :absolute do
+      Path.expand(raw)
+    else
+      Path.expand(Path.join(base, raw))
+    end
+  end
+
   defp sbpl_block(head, predicates) do
     body = Enum.map_join(predicates, "\n", &("  " <> &1))
     "(#{head}\n#{body})"
@@ -341,8 +599,6 @@ defmodule Helyx.Sandbox do
   defp sbpl_predicate({kind, path}), do: "(#{kind} #{escape_sbpl(path)})"
 
   defp escape_sbpl(path) when is_binary(path) do
-    check_no_nul!(path)
-
     escaped =
       path
       |> String.replace("\\", "\\\\")
@@ -376,32 +632,32 @@ defmodule Helyx.Sandbox do
       {:ok, nil} -> nil
       {:ok, ""} -> nil
       {:ok, home} when is_binary(home) -> home
-      :error -> non_empty_env("HOME")
+      :error -> non_empty(System.get_env("HOME")) || non_empty(System.user_home())
     end
   end
 
-  defp non_empty_env(name) do
-    case System.get_env(name) do
-      value when is_binary(value) and value != "" -> value
-      _ -> nil
-    end
+  defp resolve_tmpdir_pair(opts) do
+    tmpdir =
+      case Keyword.fetch(opts, :tmpdir) do
+        {:ok, nil} -> nil
+        {:ok, ""} -> nil
+        {:ok, dir} when is_binary(dir) -> dir
+        :error -> non_empty(System.get_env("TMPDIR"))
+      end
+
+    if tmpdir, do: resolve_pair(tmpdir), else: nil
   end
 
-  defp path_pair_list(path) do
-    {exp, real} = resolve_pair(path)
-    Enum.uniq([exp, real])
+  defp non_empty(value) when is_binary(value) and value != "", do: value
+  defp non_empty(_other), do: nil
+
+  defp flatten_pairs(pairs) do
+    Enum.flat_map(pairs, fn {exp, real} -> Enum.uniq([exp, real]) end)
   end
 
   defp resolve_pair(path) when is_binary(path) do
-    check_no_nul!(path)
     exp = Path.expand(path)
     {exp, realpath(exp)}
-  end
-
-  defp check_no_nul!(path) do
-    if String.contains?(path, <<0>>) do
-      raise ArgumentError, "sandbox path cannot contain NUL bytes"
-    end
   end
 
   defp ancestor_of_any?(candidates, targets) do

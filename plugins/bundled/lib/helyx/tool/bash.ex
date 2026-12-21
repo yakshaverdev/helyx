@@ -196,11 +196,13 @@ defmodule Helyx.Tool.Bash do
 
   defp start(command, cwd) do
     bash = System.find_executable("bash") || "/bin/bash"
-    argv = Helyx.Sandbox.wrap([bash, "-c", command], cwd)
 
-    case Helyx.Watchdog.start(argv, cwd, nil, unset: unset_secrets()) do
+    with {:ok, argv} <- Helyx.Sandbox.wrap([bash, "-c", command], cwd),
+         {:started, _port, _pre, _handles} = started <-
+           Helyx.Watchdog.start(argv, cwd, nil, unset: unset_secrets()) do
+      started
+    else
       {:error, reason} -> {:error, "the command did not start: " <> reason}
-      started -> started
     end
   end
 
