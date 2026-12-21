@@ -9,6 +9,7 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
 
   @moduletag :tmp_dir
   @token "lifecycle-secret"
+  @repair_token "lifecycle-repair-secret"
 
   # One product from `helyx new` to a served wire op, with the edits that its
   # developer makes on the way: an ejected plugin, a wire extension, a live
@@ -42,9 +43,11 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     Application.put_env(app, :providers, [Helyx.Provider.Fake])
     Application.put_env(app, :repair, true)
     Application.put_env(app, :server_token, @token)
+    Application.put_env(app, :repair_token, @repair_token)
 
     on_exit(fn ->
-      for key <- [:providers, :repair, :server_token], do: Application.delete_env(app, key)
+      for key <- [:providers, :repair, :server_token, :repair_token],
+          do: Application.delete_env(app, key)
 
       if prev_approval == nil,
         do: Application.delete_env(:helyx_plugins, :approval_hook),
@@ -85,9 +88,11 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert is_integer(repair_port) and repair_port > 0
     assert repair_port != port
     assert {:close, 4401} = refused(port)
+    assert {:close, 4401} = refused(port, @repair_token)
     assert {:close, 4401} = refused(repair_port)
+    assert {:close, 4401} = refused(repair_port, @token)
     socket = WireClient.open(port, @token)
-    repair_socket = WireClient.open(repair_port, @token)
+    repair_socket = WireClient.open(repair_port, @repair_token)
     assert %{"sessions" => []} = ok(repair_socket, "sessions.live", %{})
     greet = "#{name}.greet"
     assert %{"greeting" => "Hello, Ada, from " <> _} = ok(socket, greet, %{"name" => "Ada"})
@@ -171,7 +176,8 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     Application.put_env(app, :server_token, @token)
 
     on_exit(fn ->
-      for key <- [:providers, :repair, :server_token], do: Application.delete_env(app, key)
+      for key <- [:providers, :repair, :server_token, :repair_token],
+          do: Application.delete_env(app, key)
 
       if prev_approval == nil,
         do: Application.delete_env(:helyx_plugins, :approval_hook),
@@ -182,19 +188,34 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
         else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
     end)
 
+    # Without :repair_token configured, the repair listener generates its own independent
+    # token and rejects the domain :server_token.
+    assert {:ok, sup_default_token} = app_mod.start(:normal, [])
+    default_repair_port = root.repair_port()
+    assert is_integer(default_repair_port) and default_repair_port > 0
+    assert {:close, 4401} = refused(default_repair_port, @token)
+    Supervisor.stop(sup_default_token)
+
+    Application.put_env(app, :repair_token, @repair_token)
     assert {:ok, sup} = app_mod.start(:normal, [])
     repair_port = root.repair_port()
     assert is_integer(repair_port) and repair_port > 0
+    assert {:close, 4401} = refused(repair_port, @token)
     repair_core_pid = Process.whereis(repair_core)
-    repair_socket = WireClient.open(repair_port, @token)
+    repair_socket = WireClient.open(repair_port, @repair_token)
     assert %{"sessions" => []} = ok(repair_socket, "sessions.live", %{})
 
     # Killing domain Core restarts only the domain subtree; RepairCore and repair WS stay up.
     old_core_pid = Process.whereis(core)
+    old_ps_pid = Process.whereis(ps)
 
     ExUnit.CaptureLog.capture_log(fn ->
       Process.exit(old_core_pid, :kill)
-      wait_until(fn -> Process.whereis(core) not in [nil, old_core_pid] end)
+
+      wait_until(fn ->
+        Process.whereis(core) not in [nil, old_core_pid] and
+          Process.whereis(ps) not in [nil, old_ps_pid]
+      end)
     end)
 
     assert Process.whereis(repair_core) == repair_core_pid
@@ -247,7 +268,24 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     # Repair tool restart_full clears the marker and restores full mode.
     assert {false, "Restarted in full mode."} = run_repair_tool.(%{"action" => "restart_full"})
     refute File.exists?(root.safe_mode_file())
-    assert %{mode: :full, running: true} = ProductSupervisor.status(ps)
+    assert %{mode: :full, running: true, last_error: nil} = ProductSupervisor.status(ps)
+    assert plugin in Helyx.Core.plugins(core, Helyx.Tool)
+
+    # Killing domain Core after recovering from a safe-mode boot restarts ProductSupervisor
+    # via :rest_for_one, which must stay in :full mode (not snap back to :safe mode).
+    core_pid_after_recovery = Process.whereis(core)
+    ps_pid_after_recovery = Process.whereis(ps)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Process.exit(core_pid_after_recovery, :kill)
+
+      wait_until(fn ->
+        Process.whereis(core) not in [nil, core_pid_after_recovery] and
+          Process.whereis(ps) not in [nil, ps_pid_after_recovery]
+      end)
+    end)
+
+    assert %{mode: :full, running: true, last_error: nil} = ProductSupervisor.status(ps)
     assert plugin in Helyx.Core.plugins(core, Helyx.Tool)
     Supervisor.stop(sup2)
 
@@ -268,9 +306,53 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert boot_err =~ "boot_plugins_invalid"
     refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
     assert is_pid(Process.whereis(repair_core))
-    repair_socket3 = WireClient.open(root.repair_port(), @token)
+    repair_socket3 = WireClient.open(root.repair_port(), @repair_token)
     assert %{"sessions" => []} = ok(repair_socket3, "sessions.live", %{})
     Supervisor.stop(sup3)
+    File.rm!(root.safe_mode_file())
+
+    # Boot resilience: a product plugin that passes static validation but raises in child_spec/1
+    # still boots cleanly into :safe mode with RepairSupervisor and repair WS up.
+    File.write!(plugin_path, """
+    defmodule #{inspect(plugin)} do
+      @behaviour Helyx.Tool
+
+      @impl true
+      def name, do: "greet"
+
+      @impl true
+      def description, do: "Greets."
+
+      @impl true
+      def parameters, do: %{"type" => "object", "properties" => %{}}
+
+      @impl true
+      def run(_args, _cwd), do: {:ok, "hi"}
+
+      def child_spec(_opts), do: raise("child_spec exploded")
+      def children, do: []
+    end
+    """)
+
+    ExUnit.CaptureIO.with_io(:stderr, fn -> Code.compile_file(plugin_path) end)
+    assert :ok = ProductSupervisor.validate_plugins(root.plugins(false))
+
+    {start_result, _log} =
+      ExUnit.CaptureLog.with_log(fn -> app_mod.start(:normal, []) end)
+
+    assert {:ok, sup4} = start_result
+    assert File.regular?(root.safe_mode_file())
+
+    assert %{mode: :safe, running: false, last_error: child_spec_err} =
+             ProductSupervisor.status(ps)
+
+    assert child_spec_err =~ "boot_plugins_invalid"
+    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
+    assert is_pid(Process.whereis(Module.concat(root, RepairSupervisor)))
+    assert is_pid(Process.whereis(repair_core))
+    repair_socket4 = WireClient.open(root.repair_port(), @repair_token)
+    assert %{"sessions" => []} = ok(repair_socket4, "sessions.live", %{})
+    Supervisor.stop(sup4)
   end
 
   defp wait_until(fun, attempts \\ 50)
@@ -349,9 +431,9 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
   end
 
   # A client with no proof of the token gets no welcome.
-  defp refused(port) do
+  defp refused(port, token \\ "wrong") do
     {:ok, socket} = WireClient.upgrade(port)
-    WireClient.send_frame(socket, WireClient.hello(WireClient.challenge(socket), "wrong"))
+    WireClient.send_frame(socket, WireClient.hello(WireClient.challenge(socket), token))
     WireClient.until_close(socket)
   end
 end

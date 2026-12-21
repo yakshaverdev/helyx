@@ -95,10 +95,11 @@ defmodule Helyx.Tool.ProductTest do
     end)
   end
 
-  test "reload reloads valid files, rejects paths escaping root, and reports compile errors", %{
-    root: root,
-    dir: dir
-  } do
+  test "reload reloads valid .ex files under lib/, rejects escapes/non-.ex/special files, and formats compile errors",
+       %{
+         root: root,
+         dir: dir
+       } do
     mod = :"Elixir.ToolProductTest.Target#{System.unique_integer([:positive])}"
     rel_path = "lib/target.ex"
     abs_path = Path.join(root, rel_path)
@@ -122,15 +123,42 @@ defmodule Helyx.Tool.ProductTest do
     # Missing path argument.
     assert {:error, "path is required for reload"} = Product.run(%{"action" => "reload"}, root)
 
-    # Reject outside-root relative traversal, absolute outside path, and symlink escape.
+    # Reject outside-root traversal, absolute outside path, symlinks escaping lib/,
+    # non-.ex files, directories, and FIFOs.
     outside = Path.join(dir, "escape.ex")
     File.write!(outside, "defmodule ToolProductTest.Escape do end\n")
-    link = Path.join(root, "lib/escape_link.ex")
-    File.ln_s!(outside, link)
+    link_outside = Path.join(root, "lib/escape_link.ex")
+    File.ln_s!(outside, link_outside)
 
-    for bad <- ["../escape.ex", outside, "lib/escape_link.ex"] do
-      assert {:error, "path must stay inside the product root"} =
-               Product.run(%{"action" => "reload", "path" => bad}, root)
+    config_dir = Path.join(root, "config")
+    File.mkdir_p!(config_dir)
+    outside_lib = Path.join(config_dir, "config.ex")
+    File.write!(outside_lib, "defmodule ToolProductTest.Config do end\n")
+    link_config = Path.join(root, "lib/config_link.ex")
+    File.ln_s!(outside_lib, link_config)
+
+    non_ex = Path.join(root, "lib/notes.txt")
+    File.write!(non_ex, "hello")
+    exs_file = Path.join(root, "lib/script.exs")
+    File.write!(exs_file, "1 + 1\n")
+
+    fifo_path = Path.join(root, "lib/pipe.ex")
+    {_, 0} = System.cmd("mkfifo", [fifo_path])
+
+    for bad <- [
+          "../escape.ex",
+          outside,
+          "lib/escape_link.ex",
+          "config/config.ex",
+          "lib/config_link.ex",
+          "lib/notes.txt",
+          "lib/script.exs",
+          "lib",
+          "lib/pipe.ex"
+        ] do
+      assert {:error, "path must be a regular .ex file under lib/"} =
+               Product.run(%{"action" => "reload", "path" => bad}, root),
+             "expected #{inspect(bad)} to be rejected"
     end
 
     # Valid reload via relative path.
@@ -147,7 +175,26 @@ defmodule Helyx.Tool.ProductTest do
 
     assert mod.value() == 2
 
-    # Compile error leaves v2 loaded and returns diagnostic details.
+    # Valid reload via a symlink that stays inside lib/ (passes validated realpath).
+    inner_link = Path.join(root, "lib/alias_target.ex")
+    File.ln_s!(abs_path, inner_link)
+
+    File.write!(abs_path, """
+    defmodule #{inspect(mod)} do
+      def value, do: 3
+    end
+    """)
+
+    capture_io(:stderr, fn ->
+      assert {:ok, text} =
+               Product.run(%{"action" => "reload", "path" => "lib/alias_target.ex"}, root)
+
+      assert text =~ inspect(mod)
+    end)
+
+    assert mod.value() == 3
+
+    # Compile error leaves v3 loaded and formats {line, col} cleanly (no raw tuple).
     File.write!(abs_path, """
     defmodule #{inspect(mod)} do
       def value, do: missing_fn()
@@ -159,10 +206,54 @@ defmodule Helyx.Tool.ProductTest do
         assert {:error, text} = Product.run(%{"action" => "reload", "path" => abs_path}, root)
         assert text =~ "reload failed:"
         assert text =~ "missing_fn"
+        assert text =~ ~r/line 2(?::\d+)?:/
+        refute text =~ ~r/line \{/
       end)
     end)
 
-    assert mod.value() == 2
+    assert mod.value() == 3
+  end
+
+  test "status surfaces invalid ejected.json and enter_safe_mode surfaces state_file errors", %{
+    root: root
+  } do
+    bad_state_path = Path.join(root, "state_dir")
+    File.mkdir_p!(bad_state_path)
+    File.mkdir_p!(Path.join(root, ".helyx"))
+    File.write!(Path.join(root, ".helyx/ejected.json"), "{broken json")
+
+    sup = start_supervised!({ProductSupervisor, children: [Worker], state_file: bad_state_path})
+    configure(supervisor: sup, root: root)
+
+    assert {:ok, status_json} = Product.run(%{"action" => "status"}, root)
+    status = JSON.decode!(status_json)
+    assert status["ejected"] == nil
+    assert is_binary(status["ejected_error"])
+    assert status["ejected_error"] =~ ".helyx/ejected.json is invalid"
+
+    capture_log(fn ->
+      assert {:error, "entered safe mode in memory, but failed to persist state: " <> _} =
+               Product.run(%{"action" => "enter_safe_mode"}, root)
+    end)
+
+    assert %{mode: :safe, running: false} = ProductSupervisor.status(sup)
+  end
+
+  test "status returns a clean timeout error when the supervisor is busy", %{root: root} do
+    busy =
+      spawn_link(fn ->
+        receive do
+          :never_sent -> :ok
+        end
+      end)
+
+    configure(supervisor: busy, root: root)
+
+    assert {:error, "product supervisor timed out (it may be busy compiling)"} =
+             Product.run(%{"action" => "status"}, root)
+
+    Process.unlink(busy)
+    Process.exit(busy, :kill)
   end
 
   test "eject requires human approval over the wire (denied without client, denied on decline, allowed on approve)",

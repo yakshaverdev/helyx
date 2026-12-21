@@ -227,9 +227,12 @@ defmodule Helyx.Product.Scaffold do
       repo_root: Path.expand("..", __DIR__),
       bash_outside_repo: :deny
 
-    # The model providers of the product. Tests run with the scripted fake.
+    # The model providers of the product. Tests run with the scripted fake and
+    # disable the safe-mode marker file so `mix test` never collides with a live server.
     if config_env() == :test do
-      config :#{p.name}, providers: [Helyx.Provider.Fake]
+      config :#{p.name},
+        providers: [Helyx.Provider.Fake],
+        safe_mode_file: nil
     end
     """
   end
@@ -249,15 +252,19 @@ defmodule Helyx.Product.Scaffold do
       @spec root() :: Path.t()
       def root, do: @root
 
-      @doc "The path of the durable safe-mode marker file."
-      @spec safe_mode_file() :: Path.t()
-      def safe_mode_file, do: Path.join(@root, ".helyx/safe_mode")
+      @doc "The path of the durable safe-mode marker file, or `nil` when disabled."
+      @spec safe_mode_file() :: Path.t() | nil
+      def safe_mode_file do
+        Application.get_env(:#{p.name}, :safe_mode_file, Path.join(@root, ".helyx/safe_mode"))
+      end
 
       @doc "Whether the product starts in bare safe mode (no product plugins or children)."
       @spec safe_mode?() :: boolean()
       def safe_mode? do
+        file = safe_mode_file()
+
         Application.get_env(:#{p.name}, :safe_mode, false) == true or
-          File.exists?(safe_mode_file())
+          (is_binary(file) and file != "" and File.exists?(file))
       end
 
       @doc "The port of the domain WebSocket listener, or `nil` if not running."
@@ -363,9 +370,13 @@ defmodule Helyx.Product.Scaffold do
 
       @impl true
       def start(_type, _args) do
-        {boot_plugins, safe_mode?} = resolve_boot_plugins()
-        token = Application.get_env(:#{p.name}, :server_token) || Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
-        repair_token = Application.get_env(:#{p.name}, :repair_token) || token
+        token =
+          Application.get_env(:#{p.name}, :server_token) ||
+            Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+        repair_token =
+          Application.get_env(:#{p.name}, :repair_token) ||
+            Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
 
         repair_subtree =
           if Application.get_env(:#{p.name}, :repair, false) do
@@ -390,21 +401,10 @@ defmodule Helyx.Product.Scaffold do
           end
 
         domain_children = [
-          {Helyx.Core, #{p.mod}.core_opts(boot_plugins)},
+          %{id: #{p.mod}.Core, type: :supervisor, start: {__MODULE__, :start_domain_core, []}},
           {Helyx.Hub, name: #{p.mod}.Hub, core: #{p.mod}.Core, default_owner: "owner", server_token: fn -> token end},
           %{id: Helyx.Transport.WebSocket, start: {__MODULE__, :listen, []}},
-          Supervisor.child_spec(
-            {Helyx.ProductSupervisor,
-             name: #{p.mod}.ProductSupervisor,
-             core: #{p.mod}.Core,
-             product_plugins: #{p.mod}.product_plugins(),
-             plugin_replacements: #{p.mod}.plugin_replacements(),
-             namespace: #{p.mod},
-             children: fn -> #{p.mod}.Plugin.children() end,
-             safe_mode: safe_mode?,
-             state_file: #{p.mod}.safe_mode_file()},
-            id: #{p.mod}.ProductSupervisor
-          )
+          %{id: #{p.mod}.ProductSupervisor, start: {__MODULE__, :start_product_supervisor, []}}
         ]
 
         domain_subtree = %{
@@ -416,6 +416,50 @@ defmodule Helyx.Product.Scaffold do
         # Top-level :one_for_one isolates the repair and domain subtrees so a
         # domain Core failure or product crash never interrupts repair chat.
         Supervisor.start_link(repair_subtree ++ [domain_subtree], strategy: :one_for_one, name: #{p.mod}.Supervisor)
+      end
+
+      @doc false
+      def start_domain_core do
+        base = #{p.mod}.base_plugins()
+
+        if #{p.mod}.safe_mode?() do
+          Helyx.Core.start_link(#{p.mod}.core_opts(base))
+        else
+          candidate = #{p.mod}.plugins(false)
+
+          case start_candidate_core(candidate) do
+            {:ok, pid} ->
+              {:ok, pid}
+
+            {:error, reason} ->
+              if already_started_error?(reason) do
+                {:error, reason}
+              else
+                with {:ok, pid} <- Helyx.Core.start_link(#{p.mod}.core_opts(base)) do
+                  Helyx.ProductSupervisor.record_safe_mode(
+                    #{p.mod}.safe_mode_file(),
+                    "boot_plugins_invalid: \#{Helyx.ProductSupervisor.format_error(reason)}"
+                  )
+
+                  {:ok, pid}
+                end
+              end
+          end
+        end
+      end
+
+      @doc false
+      def start_product_supervisor do
+        Helyx.ProductSupervisor.start_link(
+          name: #{p.mod}.ProductSupervisor,
+          core: #{p.mod}.Core,
+          product_plugins: #{p.mod}.product_plugins(),
+          plugin_replacements: #{p.mod}.plugin_replacements(),
+          namespace: #{p.mod},
+          children: fn -> #{p.mod}.Plugin.children() end,
+          safe_mode: Application.get_env(:#{p.name}, :safe_mode, false) == true,
+          state_file: #{p.mod}.safe_mode_file()
+        )
       end
 
       @doc false
@@ -434,26 +478,18 @@ defmodule Helyx.Product.Scaffold do
         )
       end
 
-      defp resolve_boot_plugins do
-        if #{p.mod}.safe_mode?() do
-          {#{p.mod}.base_plugins(), true}
-        else
-          candidate = #{p.mod}.plugins(false)
-
-          case Helyx.ProductSupervisor.validate_plugins(candidate) do
-            :ok ->
-              {candidate, false}
-
-            {:error, reason} ->
-              Helyx.ProductSupervisor.record_safe_mode(
-                #{p.mod}.safe_mode_file(),
-                "boot_plugins_invalid: \#{Helyx.ProductSupervisor.format_error(reason)}"
-              )
-
-              {#{p.mod}.base_plugins(), true}
-          end
+      defp start_candidate_core(candidate) do
+        with :ok <- Helyx.ProductSupervisor.validate_plugins(candidate) do
+          Helyx.Core.start_link(#{p.mod}.core_opts(candidate))
         end
       end
+
+      defp already_started_error?({:already_started, _pid}), do: true
+
+      defp already_started_error?({:shutdown, {:failed_to_start_child, _id, reason}}),
+        do: already_started_error?(reason)
+
+      defp already_started_error?(_other), do: false
 
       defp ensure_approval_guard do
         current = Application.get_env(:helyx_plugins, :approval_hook)
@@ -599,8 +635,14 @@ defmodule Helyx.Product.Scaffold do
     The application starts Core, Hub and an authenticated WebSocket listener on
     loopback. It selects a free port and generates a new token on each start.
     To connect a client, set `:port` and `:server_token` in the runtime
-    configuration for `:#{p.name}`. Keep the token out of version control.
+    configuration for `:#{p.name}`. Keep tokens out of version control.
     The default data folder is `.helyx/data`. Set `:data_dir` to change it.
+
+    When `repair: true` is enabled, a separate repair WebSocket listener starts
+    on loopback with its own independent token; set `:repair_port` and
+    `:repair_token` for `:#{p.name}` to connect a repair client. Durable safe
+    mode writes `.helyx/safe_mode` by default; set `:safe_mode_file` to
+    override the path (or `nil` to disable persistence, as in `:test`).
 
     ## Layout
 
@@ -636,7 +678,7 @@ defmodule Helyx.Product.Scaffold do
     /node_modules/
     /.helyx/data/
     /.helyx/repair/
-    /.helyx/safe_mode
+    /.helyx/safe_mode*
     .elixir_ls/
     """
   end

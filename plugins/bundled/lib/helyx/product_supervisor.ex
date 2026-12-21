@@ -77,8 +77,12 @@ defmodule Helyx.ProductSupervisor do
   @spec status(GenServer.server()) :: status()
   def status(server), do: GenServer.call(server, :status)
 
-  @doc "Disables product plugins in Core, stops the product children, and enters `:safe` mode."
-  @spec enter_safe_mode(GenServer.server()) :: :ok
+  @doc """
+  Disables product plugins in Core, stops the product children, and enters
+  `:safe` mode. Returns `{:error, {:state_file, reason}}` if safe mode was
+  entered in memory but persisting `:state_file` failed.
+  """
+  @spec enter_safe_mode(GenServer.server()) :: :ok | {:error, term()}
   def enter_safe_mode(server), do: GenServer.call(server, :enter_safe_mode, :infinity)
 
   @doc """
@@ -207,8 +211,18 @@ defmodule Helyx.ProductSupervisor do
 
   def handle_call(:enter_safe_mode, _from, state) do
     disable_product_plugins(state)
-    record_safe_mode(state.state_file, "manual")
-    {:reply, :ok, stop_full(state)}
+
+    marker_reason =
+      if state.sup == nil and state.last_error != nil,
+        do: state.last_error,
+        else: "manual"
+
+    state = stop_full(state)
+
+    case record_safe_mode(state.state_file, marker_reason) do
+      :ok -> {:reply, :ok, state}
+      {:error, reason} -> {:reply, {:error, {:state_file, reason}}, state}
+    end
   end
 
   def handle_call(:restart_full, _from, %{sup: nil} = state) do
@@ -217,8 +231,8 @@ defmodule Helyx.ProductSupervisor do
   end
 
   def handle_call(:restart_full, _from, state) do
-    clear_safe_mode(state.state_file)
-    {:reply, :ok, state}
+    {result, state} = clear_marker_for_full(state)
+    {:reply, result, state}
   end
 
   def handle_call({:reload, file_path}, _from, state) do
@@ -249,23 +263,33 @@ defmodule Helyx.ProductSupervisor do
          {:ok, sup} <- start_sup(specs, opts) do
       case enable_product_plugins(state) do
         :ok ->
-          clear_safe_mode(state.state_file)
-          {:ok, %{state | sup: sup}}
+          clear_marker_for_full(%{state | sup: sup})
 
         {:error, reason} ->
           stop_sup(sup)
-          disable_product_plugins(state)
-          error = {:start_failed, reason}
-          record_safe_mode(state.state_file, error_summary(error))
-          {{:error, reason}, fail(state, error)}
+          fail_start(state, reason)
       end
     else
-      {:error, reason} ->
-        disable_product_plugins(state)
-        error = {:start_failed, reason}
-        record_safe_mode(state.state_file, error_summary(error))
-        {{:error, reason}, fail(state, error)}
+      {:error, reason} -> fail_start(state, reason)
     end
+  end
+
+  defp clear_marker_for_full(state) do
+    case clear_safe_mode(state.state_file) do
+      :ok ->
+        {:ok, %{state | last_error: nil}}
+
+      {:error, reason} ->
+        error = {:state_file, reason}
+        {{:error, error}, %{state | last_error: error}}
+    end
+  end
+
+  defp fail_start(state, reason) do
+    disable_product_plugins(state)
+    error = {:start_failed, reason}
+    record_safe_mode(state.state_file, error_summary(error))
+    {{:error, reason}, fail(state, error)}
   end
 
   defp start_sup(specs, opts) do
@@ -408,11 +432,8 @@ defmodule Helyx.ProductSupervisor do
         :ok
 
       {:error, reason} ->
-        Logger.warning(
-          "product supervisor: failed to remove safe mode marker: #{inspect(reason)}"
-        )
-
-        :ok
+        Logger.error("product supervisor: failed to remove safe mode marker: #{inspect(reason)}")
+        {:error, reason}
     end
   end
 
@@ -452,7 +473,11 @@ defmodule Helyx.ProductSupervisor do
   # attributes and `@before_compile` callbacks) ahead of `soft_purge/1` +
   # `atomic_load/1` and a monitored worker enforces `timeout_ms`.
   defp compile(abs_path, timeout_ms) do
-    dir = Path.join(System.tmp_dir!(), "helyx-reload-#{System.unique_integer([:positive])}")
+    dir =
+      Path.expand(
+        Path.join(System.tmp_dir!(), "helyx-reload-#{System.unique_integer([:positive])}")
+      )
+
     File.mkdir_p!(dir)
 
     try do
@@ -480,12 +505,13 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp cleanup_compiled_dir(dir) do
-    _ = :code.del_path(String.to_charlist(dir))
-    dir_name = Path.basename(dir)
+    expanded_dir = Path.expand(dir)
+    _ = :code.del_path(String.to_charlist(expanded_dir))
+    prefix = expanded_dir <> "/"
 
     for {mod, file} <- :code.all_loaded(),
         is_list(file),
-        Path.basename(Path.dirname(List.to_string(file))) == dir_name do
+        String.starts_with?(Path.expand(List.to_string(file)), prefix) do
       :code.delete(mod)
       :code.soft_purge(mod)
     end

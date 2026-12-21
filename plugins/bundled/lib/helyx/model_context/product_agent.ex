@@ -47,7 +47,7 @@ defmodule Helyx.ModelContext.ProductAgent do
   ### How a change reaches the product
 
   - Server (Elixir in `lib/`): run `mix test`, then call the `product` tool \
-  (`action: "reload"`, `path: ...`) to reload the compiled module in place, or \
+  (`action: "reload"`, `path: ...`) to compile and reload the source file in place, or \
   `action: "restart_full"` after fixing a safe-mode failure. Use `action: "eject"` only \
   with developer approval.
   - Mobile JS UI (`ui/mobile/`): bundle it and publish it to `Helyx.MobileBundle`; the phone \

@@ -322,6 +322,53 @@ defmodule Helyx.ProductSupervisorTest do
       assert :code.is_loaded(mod_b) == false
     end
 
+    test "failed compile in a macro/struct multi-module file cleans up lazily loaded first module",
+         %{tmp_dir: dir} do
+      server = start(safe_mode: true)
+      suffix = System.unique_integer([:positive])
+      mod_a = :"Elixir.FakeProduct.MacroStructA#{suffix}"
+      mod_b = :"Elixir.FakeProduct.MacroStructB#{suffix}"
+
+      on_exit(fn ->
+        for mod <- [mod_a, mod_b] do
+          :code.purge(mod)
+          :code.delete(mod)
+        end
+      end)
+
+      batch_path = Path.join(dir, "macro_struct_fail.ex")
+
+      File.write!(batch_path, """
+      defmodule #{inspect(mod_a)} do
+        defstruct [:value]
+        defmacro double(x), do: quote(do: unquote(x) * 2)
+      end
+
+      defmodule #{inspect(mod_b)} do
+        require #{inspect(mod_a)}
+
+        def build do
+          %#{inspect(mod_a)}{value: #{inspect(mod_a)}.double(21)}
+        end
+
+        def broken, do: undefined_call()
+      end
+      """)
+
+      before_paths = :code.get_path()
+
+      capture_log(fn ->
+        capture_io(:stderr, fn ->
+          assert {:error, {:compile, [_ | _]}} =
+                   ProductSupervisor.reload_module(server, batch_path)
+        end)
+      end)
+
+      assert :code.is_loaded(mod_a) == false
+      assert :code.is_loaded(mod_b) == false
+      assert :code.get_path() -- before_paths == []
+    end
+
     test "a missing file is an error", %{tmp_dir: dir} do
       server = start(safe_mode: true)
 
@@ -880,10 +927,13 @@ defmodule Helyx.ProductSupervisorTest do
       assert reason == marker["reason"]
       refute_received {:worker, _}
 
-      # restart_full succeeds and removes the marker.
+      # restart_full succeeds, removes the marker, and clears last_error.
       assert :ok = ProductSupervisor.restart_full(server2)
       assert_receive {:worker, _pid2}
-      assert %{mode: :full, running: true, children: [Worker]} = ProductSupervisor.status(server2)
+
+      assert %{mode: :full, running: true, children: [Worker], last_error: nil} =
+               ProductSupervisor.status(server2)
+
       refute File.exists?(state_file)
       stop_supervised!(:durable_ps_2)
 
@@ -891,6 +941,78 @@ defmodule Helyx.ProductSupervisorTest do
       server3 = start([children: [Worker], state_file: state_file], :durable_ps_3)
       assert_receive {:worker, _pid3}
       assert %{mode: :full, running: true, children: [Worker]} = ProductSupervisor.status(server3)
+    end
+
+    test "enter_safe_mode propagates state_file write errors while entering safe mode in memory, and preserves prior crash last_error",
+         %{tmp_dir: dir} do
+      # Pointing state_file at an existing directory (created after boot) causes File.rename to fail.
+      bad_state_path = Path.join(dir, "safe_mode_dir")
+      core = :"ps_sf_err_core_#{System.unique_integer([:positive])}"
+      start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, ProbeTool]})
+
+      server =
+        start(
+          [
+            core: core,
+            product_plugins: [ProbeTool],
+            children: [Worker],
+            state_file: bad_state_path
+          ],
+          :durable_write_err
+        )
+
+      assert_receive {:worker, pid}
+      assert ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+      File.mkdir_p!(bad_state_path)
+
+      log =
+        capture_log(fn ->
+          assert {:error, {:state_file, _reason}} = ProductSupervisor.enter_safe_mode(server)
+        end)
+
+      assert log =~ "failed to write safe mode marker"
+      refute Process.alive?(pid)
+      refute ProbeTool in Helyx.Core.plugins(core, Helyx.Tool)
+      assert %{mode: :safe, running: false, children: []} = ProductSupervisor.status(server)
+
+      # restart_full also propagates clear_safe_mode failure on the directory path, while staying honest.
+      log2 =
+        capture_log(fn ->
+          assert {:error, {:state_file, _reason}} = ProductSupervisor.restart_full(server)
+        end)
+
+      assert log2 =~ "failed to remove safe mode marker"
+      assert_receive {:worker, _pid2}
+
+      assert %{mode: :full, running: true, children: [Worker], last_error: {:state_file, _}} =
+               ProductSupervisor.status(server)
+
+      stop_supervised!(:durable_write_err)
+
+      # Calling enter_safe_mode while already in safe mode with a crash reason preserves
+      # last_error and does not overwrite the marker's crash reason with "manual".
+      crash_file = Path.join(dir, ".helyx/crash_safe_mode")
+
+      capture_log(fn ->
+        crash_server =
+          start([children: [Worker], max_restarts: 0, state_file: crash_file], :durable_preserve)
+
+        assert_receive {:worker, crash_pid}
+        Process.exit(crash_pid, :kill)
+        assert_receive {:product_error, {:crashed, :shutdown}}
+
+        assert %{mode: :safe, last_error: {:crashed, :shutdown}} =
+                 ProductSupervisor.status(crash_server)
+
+        assert :ok = ProductSupervisor.enter_safe_mode(crash_server)
+
+        assert %{mode: :safe, last_error: {:crashed, :shutdown}} =
+                 ProductSupervisor.status(crash_server)
+
+        marker = crash_file |> File.read!() |> JSON.decode!()
+        assert marker["reason"] =~ "crashed"
+        refute marker["reason"] == "manual"
+      end)
     end
 
     test "enter_safe_mode persists marker and start failure persists sanitized marker", %{

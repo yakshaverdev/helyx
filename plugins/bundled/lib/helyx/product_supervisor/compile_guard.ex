@@ -10,7 +10,10 @@ defmodule Helyx.ProductSupervisor.CompileGuard do
   #    `@before_compile` callbacks finish and then emits the `:after_verify`
   #    remote-function trace event BEFORE `code:load_binary/3` runs, so
   #    `check!/1` inspects the final sealed `@compile` options and blocks any
-  #    `:autoload` option before live code can be mutated.
+  #    explicit `:autoload` / `{:autoload, true}` option before live code can
+  #    be mutated. (Elixir 1.19's `compile_to_path/3` defaults to not
+  #    autoloading, and `cleanup_compiled_dir/1` deletes and purges any modules
+  #    lazily loaded from the temp compile dir during macro/struct expansion.)
 
   @app :helyx_plugins
   @key __MODULE__
@@ -64,12 +67,6 @@ defmodule Helyx.ProductSupervisor.CompileGuard do
   defp guard_open_module(%{module: mod} = env) when mod != nil do
     if Module.open?(mod) do
       check!(env)
-
-      opts = mod |> Module.get_attribute(:compile) |> List.wrap() |> List.flatten()
-
-      unless {:autoload, false} in opts do
-        Module.put_attribute(mod, :compile, {:autoload, false})
-      end
 
       unless {__MODULE__, :verify} in Module.get_attribute(mod, :after_verify) do
         Module.put_attribute(mod, :after_verify, {__MODULE__, :verify})

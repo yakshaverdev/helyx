@@ -14,8 +14,8 @@ defmodule Helyx.Tool.Product do
 
     * `"status"` - returns `ProductSupervisor.status/1` and ejected pieces from
       `Helyx.Eject.list/1`
-    * `"reload"` - compiles and atomically reloads an Elixir source file inside
-      `:root` via `ProductSupervisor.reload_module/2`
+    * `"reload"` - compiles and atomically reloads a regular `.ex` source file
+      under `lib/` inside `:root` via `ProductSupervisor.reload_module/2`
     * `"enter_safe_mode"` - stops product children, disables product plugins,
       and persists safe mode via `ProductSupervisor.enter_safe_mode/1`
     * `"restart_full"` - restarts product children and re-enables product plugins
@@ -56,7 +56,8 @@ defmodule Helyx.Tool.Product do
           "type" => "string",
           "minLength" => 1,
           "maxLength" => 4_096,
-          "description" => "Path to an Elixir source file inside the product root (for reload)"
+          "description" =>
+            "Path to a regular .ex source file under lib/ inside the product root (for reload)"
         },
         "piece" => %{
           "type" => "string",
@@ -81,25 +82,32 @@ defmodule Helyx.Tool.Product do
 
   defp dispatch("status", _args, %{supervisor: sup, root: root}) do
     with {:ok, status} <- call_supervisor(fn -> ProductSupervisor.status(sup) end) do
+      {ejected, ejected_error} = ejected_pieces(root)
+
       payload = %{
         "mode" => Atom.to_string(status.mode),
         "running" => status.running,
         "children" => Enum.map(status.children, &inspect/1),
         "last_error" => format_last_error(status.last_error),
-        "ejected" => ejected_pieces(root)
+        "ejected" => ejected
       }
+
+      payload =
+        if ejected_error,
+          do: Map.put(payload, "ejected_error", ejected_error),
+          else: payload
 
       {:ok, JSON.encode!(payload)}
     end
   end
 
   defp dispatch("reload", %{"path" => path}, %{supervisor: sup, root: root}) do
-    with {:ok, abs_path} <- resolve_inside_root(path, root),
+    with {:ok, abs_path, resolved_root} <- resolve_reload_path(path, root),
          {:ok, result} <-
            call_supervisor(fn -> ProductSupervisor.reload_module(sup, abs_path) end) do
       case result do
         {:ok, []} ->
-          {:ok, "Reloaded 0 modules from #{Path.relative_to(abs_path, root)}."}
+          {:ok, "Reloaded 0 modules from #{Path.relative_to(abs_path, resolved_root)}."}
 
         {:ok, modules} ->
           {:ok, "Reloaded modules: #{Enum.map_join(modules, ", ", &inspect/1)}"}
@@ -113,8 +121,15 @@ defmodule Helyx.Tool.Product do
   defp dispatch("reload", _args, _config), do: {:error, "path is required for reload"}
 
   defp dispatch("enter_safe_mode", _args, %{supervisor: sup}) do
-    with {:ok, :ok} <- call_supervisor(fn -> ProductSupervisor.enter_safe_mode(sup) end) do
-      {:ok, "Entered safe mode."}
+    with {:ok, result} <- call_supervisor(fn -> ProductSupervisor.enter_safe_mode(sup) end) do
+      case result do
+        :ok ->
+          {:ok, "Entered safe mode."}
+
+        {:error, reason} ->
+          {:error,
+           "entered safe mode in memory, but failed to persist state: #{ProductSupervisor.format_error(reason)}"}
+      end
     end
   end
 
@@ -211,12 +226,13 @@ defmodule Helyx.Tool.Product do
     :exit, {:noproc, _} -> {:error, "product supervisor is not running"}
     :exit, {:normal, _} -> {:error, "product supervisor is not running"}
     :exit, {:shutdown, _} -> {:error, "product supervisor is not running"}
+    :exit, {:timeout, _} -> {:error, "product supervisor timed out (it may be busy compiling)"}
   end
 
   defp ejected_pieces(root) do
-    root |> Eject.list() |> Enum.map(& &1.piece)
+    {root |> Eject.list() |> Enum.map(& &1.piece), nil}
   rescue
-    ArgumentError -> []
+    e in ArgumentError -> {nil, Exception.message(e)}
   end
 
   defp maybe_put(opts, _key, nil), do: opts
@@ -234,7 +250,7 @@ defmodule Helyx.Tool.Product do
 
   defp format_reload_error({:compile, diagnostics}) when is_list(diagnostics) do
     Enum.map_join(diagnostics, "; ", fn
-      %{message: msg, position: pos} -> "line #{inspect(pos)}: #{msg}"
+      %{message: msg, position: pos} -> "#{format_position(pos)}: #{msg}"
       other -> inspect(other)
     end)
   end
@@ -247,26 +263,45 @@ defmodule Helyx.Tool.Product do
 
   defp format_reload_error(reason), do: inspect(reason)
 
+  defp format_position({line, col}) when is_integer(line) and is_integer(col),
+    do: "line #{line}:#{col}"
+
+  defp format_position(line) when is_integer(line), do: "line #{line}"
+  defp format_position(nil), do: "compile error"
+  defp format_position(other), do: "line #{inspect(other)}"
+
   defp format_syntax_msg({before, after_msg}), do: "#{before}#{after_msg}"
   defp format_syntax_msg(msg) when is_binary(msg), do: msg
   defp format_syntax_msg(msg), do: inspect(msg)
 
-  defp resolve_inside_root(path, root) do
+  defp resolve_reload_path(path, root) do
     cond do
       String.contains?(path, <<0>>) ->
-        {:error, "path must stay inside the product root"}
+        {:error, "path must be a regular .ex file under lib/"}
 
       String.starts_with?(path, "~") and path != "~" and not String.starts_with?(path, "~/") ->
-        {:error, "path must stay inside the product root"}
+        {:error, "path must be a regular .ex file under lib/"}
 
       true ->
         candidate = expand_candidate(path, root)
-        resolved_root = realpath(root)
+        lib_dir = Path.join(root, "lib")
 
-        if inside?(candidate, resolved_root) do
-          {:ok, Path.expand(candidate)}
+        with {:ok, resolved_root} <- realpath(root),
+             {:ok, resolved_lib} <- realpath(lib_dir),
+             true <- under_dir?(resolved_lib, resolved_root),
+             {:ok, resolved_path} <- realpath(candidate),
+             {:ok, resolved_expanded} <- realpath(Path.expand(candidate)),
+             true <- under_dir?(resolved_path, resolved_lib),
+             true <- under_dir?(resolved_expanded, resolved_lib),
+             true <- Path.extname(resolved_path) == ".ex" and Path.extname(candidate) == ".ex",
+             {:ok, %File.Stat{type: :regular}} <- File.stat(resolved_path) do
+          {:ok, resolved_path, resolved_root}
         else
-          {:error, "path must stay inside the product root"}
+          {:error, :enoent} ->
+            {:error, "reload failed: file not found"}
+
+          _other ->
+            {:error, "path must be a regular .ex file under lib/"}
         end
     end
   end
@@ -278,19 +313,15 @@ defmodule Helyx.Tool.Product do
     if Path.type(path) == :absolute, do: path, else: Path.join(root, path)
   end
 
-  defp inside?(path, resolved_root) do
-    resolved_inside?(path, resolved_root) and resolved_inside?(Path.expand(path), resolved_root)
-  end
-
-  defp resolved_inside?(path, resolved_root) do
-    parts = path |> realpath() |> Path.split()
-    root_parts = Path.split(resolved_root)
-    Enum.take(parts, length(root_parts)) == root_parts
+  defp under_dir?(path, dir) do
+    parts = Path.split(path)
+    dir_parts = Path.split(dir)
+    Enum.take(parts, length(dir_parts)) == dir_parts
   end
 
   defp realpath(path), do: walk(Path.split(path), "/", 0)
 
-  defp walk([], acc, _links), do: acc
+  defp walk([], acc, _links), do: {:ok, acc}
   defp walk(["/" | rest], _acc, links), do: walk(rest, "/", links)
   defp walk(["." | rest], acc, links), do: walk(rest, acc, links)
   defp walk([".." | rest], acc, links), do: walk(rest, Path.dirname(acc), links)
@@ -302,6 +333,9 @@ defmodule Helyx.Tool.Product do
       {:ok, target} when links < @max_links ->
         abs = if Path.type(target) == :absolute, do: target, else: Path.join(acc, target)
         walk(Path.split(abs) ++ rest, "/", links + 1)
+
+      {:ok, _target} ->
+        {:error, :eloop}
 
       _other ->
         walk(rest, next, links)

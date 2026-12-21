@@ -224,6 +224,35 @@ defmodule Helyx.Product.ScaffoldTest do
       assert config =~ "config :helyx_plugins, :approval_hook"
       assert config =~ "repo_root: Path.expand(\"..\", __DIR__)"
       assert config =~ "bash_outside_repo: :deny"
+      assert config =~ "safe_mode_file: nil"
+
+      gitignore = File.read!(Path.join(dir, ".gitignore"))
+      assert gitignore =~ "/.helyx/safe_mode*"
+
+      readme = File.read!(Path.join(dir, "README.md"))
+      assert readme =~ ":repair_port"
+      assert readme =~ ":repair_token"
+      assert readme =~ ":safe_mode_file"
+
+      assert mod.safe_mode_file() == Path.join(dir, ".helyx/safe_mode")
+
+      # When :safe_mode_file is nil (e.g. in :test), safe_mode?/0 ignores any live marker on disk.
+      File.mkdir_p!(Path.join(dir, ".helyx"))
+      File.write!(Path.join(dir, ".helyx/safe_mode"), ~s({"mode":"safe","reason":"live"}))
+      assert mod.safe_mode?()
+
+      Application.put_env(app, :safe_mode_file, nil)
+      assert mod.safe_mode_file() == nil
+      refute mod.safe_mode?()
+
+      custom_marker = Path.join(dir, ".helyx/custom_safe_mode")
+      Application.put_env(app, :safe_mode_file, custom_marker)
+      assert mod.safe_mode_file() == custom_marker
+      refute mod.safe_mode?()
+
+      Application.delete_env(app, :safe_mode_file)
+      File.rm!(Path.join(dir, ".helyx/safe_mode"))
+      refute mod.safe_mode?()
 
       assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])
       assert is_pid(Process.whereis(Module.concat(mod, Core)))

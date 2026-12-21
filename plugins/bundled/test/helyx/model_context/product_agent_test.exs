@@ -86,6 +86,7 @@ defmodule Helyx.ModelContext.ProductAgentTest do
     assert system =~ "Never edit `deps/`"
     assert system =~ "eject"
     assert system =~ "call the `product` tool"
+    assert system =~ "compile and reload the source file"
     assert system =~ ~s(action: "reload")
     assert system =~ ~s(action: "restart_full")
     assert system =~ ~s(action: "eject")
