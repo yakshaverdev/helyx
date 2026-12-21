@@ -423,12 +423,14 @@ defmodule Helyx.Product.Scaffold do
         base = #{p.mod}.base_plugins()
 
         if #{p.mod}.safe_mode?() do
+          Application.delete_env(:#{p.name}, :boot_safe_mode)
           Helyx.Core.start_link(#{p.mod}.core_opts(base))
         else
           candidate = #{p.mod}.plugins(false)
 
           case start_candidate_core(candidate) do
             {:ok, pid} ->
+              Application.delete_env(:#{p.name}, :boot_safe_mode)
               {:ok, pid}
 
             {:error, reason} ->
@@ -436,6 +438,8 @@ defmodule Helyx.Product.Scaffold do
                 {:error, reason}
               else
                 with {:ok, pid} <- Helyx.Core.start_link(#{p.mod}.core_opts(base)) do
+                  Application.put_env(:#{p.name}, :boot_safe_mode, true)
+
                   Helyx.ProductSupervisor.record_safe_mode(
                     #{p.mod}.safe_mode_file(),
                     "boot_plugins_invalid: \#{Helyx.ProductSupervisor.format_error(reason)}"
@@ -450,6 +454,9 @@ defmodule Helyx.Product.Scaffold do
 
       @doc false
       def start_product_supervisor do
+        boot_safe? = Application.get_env(:#{p.name}, :boot_safe_mode, false) == true
+        Application.delete_env(:#{p.name}, :boot_safe_mode)
+
         Helyx.ProductSupervisor.start_link(
           name: #{p.mod}.ProductSupervisor,
           core: #{p.mod}.Core,
@@ -457,7 +464,7 @@ defmodule Helyx.Product.Scaffold do
           plugin_replacements: #{p.mod}.plugin_replacements(),
           namespace: #{p.mod},
           children: fn -> #{p.mod}.Plugin.children() end,
-          safe_mode: Application.get_env(:#{p.name}, :safe_mode, false) == true,
+          safe_mode: Application.get_env(:#{p.name}, :safe_mode, false) == true or boot_safe?,
           state_file: #{p.mod}.safe_mode_file()
         )
       end
