@@ -9,8 +9,9 @@ defmodule Helyx.Session.Server.Records do
   alias Helyx.Session.{HookEntry, Id, Transcript, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Settle, State, UIBlocks}
 
-  # One immediate retry + up to two 20 ms waits on transient store-restart exits (<= 40 ms total).
-  @retry_waits [20, 20]
+  # Retry backoff sleeps on transient store-restart exits (one immediate retry,
+  # then 20/50/100 ms waits). Individual Store GenServer calls use the Store's own timeout.
+  @retry_waits [20, 50, 100]
 
   def append_user(state, %Message{role: :user, id: id} = user) do
     state =
@@ -238,8 +239,7 @@ defmodule Helyx.Session.Server.Records do
     end
   catch
     :exit, _reason ->
-      fresh = %{handle | store: Helyx.Core.store(state.core)}
-      retry_after_exit(state, fresh, append, @retry_waits)
+      retry_after_exit(state, handle, append, @retry_waits)
   end
 
   defp persist(state, _append), do: state
@@ -270,8 +270,8 @@ defmodule Helyx.Session.Server.Records do
     stop_saving(state, "the session store could not be written", Helyx.Reason.text(reason))
   end
 
+  defp transient_exit?({reason, {GenServer, :call, _}}), do: transient_exit?(reason)
   defp transient_exit?({:shutdown, _}), do: true
-  defp transient_exit?({reason, _mfa}), do: transient_exit?(reason)
   defp transient_exit?(:noproc), do: true
   defp transient_exit?(:normal), do: true
   defp transient_exit?(:shutdown), do: true

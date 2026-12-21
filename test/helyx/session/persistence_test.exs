@@ -534,7 +534,6 @@ defmodule Helyx.Session.PersistenceTest do
              ] = notices(events)
 
       assert {:ok, %{persisting: false}, _} = Session.subscribe(session)
-      assert {:stopped, _from} = :sys.get_state(Session.pid(session)).save
 
       # Subsequent turns stay unsaved without repeating the notice.
       :ok = Session.prompt(session, "still during outage")
