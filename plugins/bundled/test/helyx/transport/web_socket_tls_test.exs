@@ -203,6 +203,8 @@ defmodule Helyx.Transport.WebSocket.TLSTest do
     } do
       {:ok, socket} = TlsClient.connect(port, tls.pin)
 
+      # Stays open before the idle request timeout, then closes cleanly.
+      assert {:error, :timeout} = :ssl.recv(socket, 0, div(TLS.request_ms(), 2))
       assert {:error, :closed} = :ssl.recv(socket, 0, TLS.handshake_ms() + 5_000)
       :ssl.close(socket)
     end
