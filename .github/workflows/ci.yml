@@ -30,10 +30,10 @@ jobs:
         include:
           # .credo.exs covers plugins/ and apps/ from the root, so only
           # the root runs Credo.
-          - { name: helyx, project: ., credo: true, hex: true, rust: false }
-          - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true, rust: true }
-          - { name: helyx_tui, project: plugins/tui, credo: false, hex: true, rust: false }
-          - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false, rust: false }
+          - { name: helyx, project: ., credo: true, hex: true, rust: false, test_args: "--include integration" }
+          - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true, rust: true, test_args: "--include integration --include cargo" }
+          - { name: helyx_tui, project: plugins/tui, credo: false, hex: true, rust: false, test_args: "--include integration" }
+          - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false, rust: false, test_args: "--include integration" }
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -66,10 +66,13 @@ jobs:
       - if: matrix.rust
         working-directory: .
         run: |
-          if ! command -v rg >/dev/null; then
+          if ! command -v rg >/dev/null || ! command -v bwrap >/dev/null; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ripgrep
+            sudo apt-get install -y --no-install-recommends ripgrep bubblewrap
           fi
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor;
+          # enable them so live bubblewrap sandbox tests actually run on CI.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       # The project PLT is in _build; the core PLT is in the Mix home
       # (`plt_core_path` in each mix.exs).
@@ -92,7 +95,7 @@ jobs:
 
       - run: mix dialyzer --no-compile --format github
 
-      - run: mix test
+      - run: mix test ${{ matrix.test_args }} --formatter ExUnit.CLIFormatter --formatter Helyx.Test.SlowestFormatter
 
       - if: matrix.hex
         run: mix hex.build

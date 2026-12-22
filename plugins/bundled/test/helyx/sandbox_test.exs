@@ -1094,9 +1094,22 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     end
   end
 
+  defp sandbox_ready? do
+    cond do
+      Sandbox.available?() ->
+        true
+
+      System.get_env("CI") == "true" ->
+        flunk("OS sandbox (bwrap/sandbox-exec) must be available on CI")
+
+      true ->
+        false
+    end
+  end
+
   test "live OS sandbox enforces write boundaries, masks credentials, and preserves /tmp files",
        %{tmp_dir: dir} do
-    if Sandbox.available?() do
+    if sandbox_ready?() do
       work = Path.join(dir, "work")
       outside = Path.join(dir, "outside")
       fake_home = Path.join(dir, "fake_home")
@@ -1210,7 +1223,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
 
   test "live OS sandbox protects .git/hooks, .git/config, and .helyx/safe_mode while allowing git commit in normal repos",
        %{tmp_dir: dir} do
-    if Sandbox.available?() and System.find_executable("git") do
+    if sandbox_ready?() and System.find_executable("git") do
       repo = Path.join(dir, "repo")
       File.mkdir_p!(repo)
 
@@ -1296,7 +1309,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
 
   test "live OS sandbox allows git add and git commit inside a git worktree while protecting hooks, config, and .git pointer file",
        %{tmp_dir: dir} do
-    if Sandbox.available?() and System.find_executable("git") do
+    if sandbox_ready?() and System.find_executable("git") do
       main_repo = Path.join(dir, "main_repo")
       worktree = Path.join(dir, "worktree")
       File.mkdir_p!(main_repo)

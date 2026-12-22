@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Immutable, atomic-publish local cache for Mix Hex deps, compiled Hex dep
+# artifacts, and Dialyzer deps PLTs. Shared safely across git worktrees.
+#
+# Usage:
+#   bash .helyx/mix-cache restore <project_dir> [mix_env]
+#   bash .helyx/mix-cache publish <project_dir> [mix_env] [deps|plt|all]
+#   bash .helyx/mix-cache restore-all [mix_env]
+set -euo pipefail
+
+CACHE_ROOT="${HELYX_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/helyx/mix}"
+
+# Workspace path apps live in each worktree and must never be cached.
+is_workspace_app() {
+  case "$1" in
+    helyx|helyx_plugins|helyx_tui|coding_agent) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+hash_files() {
+  local proj="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$proj" && sha256sum mix.exs $([ -f mix.lock ] && echo mix.lock)) | sha256sum | cut -c1-16
+  else
+    (cd "$proj" && shasum -a 256 mix.exs $([ -f mix.lock ] && echo mix.lock)) | shasum -a 256 | cut -c1-16
+  fi
+}
+
+copy_tree() {
+  local src="$1" dst="$2"
+  if cp -a --reflink=auto "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  cp -a "$src" "$dst"
+}
+
+beam_tag() {
+  if [ -n "${HELYX_BEAM_TAG:-}" ]; then
+    printf '%s' "$HELYX_BEAM_TAG"
+    return 0
+  fi
+  HELYX_BEAM_TAG="$(elixir -e 'IO.write("otp#{:erlang.system_info(:otp_release)}-ex#{System.version()}")')"
+  export HELYX_BEAM_TAG
+  printf '%s' "$HELYX_BEAM_TAG"
+}
+
+project_slug() {
+  case "$1" in
+    .|./) printf 'root' ;;
+    *) printf '%s' "$1" | sed 's#^\./##; s#/$##; s#/#_#g' ;;
+  esac
+}
+
+cache_key() {
+  local proj="$1" env="$2"
+  local slug tag h
+  slug="$(project_slug "$proj")"
+  tag="$(beam_tag)"
+  h="$(hash_files "$proj")"
+  printf '%s-%s-%s-%s' "$slug" "$tag" "$env" "$h"
+}
+
+atomic_publish() {
+  local tmp="$1" target="$2" label="$3"
+  local lock="${target}.lock"
+  if mkdir "$lock" 2>/dev/null; then
+    if [ ! -d "$target" ]; then
+      mv "$tmp" "$target"
+      echo "mix-cache: published $label"
+    else
+      rm -rf "$tmp"
+    fi
+    rmdir "$lock" 2>/dev/null || true
+  else
+    rm -rf "$tmp"
+  fi
+}
+
+restore_project() {
+  local proj="$1" env="${2:-test}"
+  [ -f "$proj/mix.exs" ] || return 0
+
+  local key deps_cache plt_cache restored=()
+  key="$(cache_key "$proj" "$env")"
+  deps_cache="$CACHE_ROOT/deps/$key"
+  plt_cache="$CACHE_ROOT/plt/$key"
+
+  if [ -d "$deps_cache/deps" ] && [ ! -d "$proj/deps" ]; then
+    copy_tree "$deps_cache/deps" "$proj/deps"
+    restored+=("deps")
+  fi
+
+  if [ -d "$deps_cache/build_lib" ]; then
+    mkdir -p "$proj/_build/$env/lib"
+    local copied_lib=0
+    for dep_dir in "$deps_cache/build_lib"/*; do
+      [ -d "$dep_dir" ] || continue
+      local dep_name
+      dep_name="$(basename "$dep_dir")"
+      is_workspace_app "$dep_name" && continue
+      if [ ! -d "$proj/_build/$env/lib/$dep_name" ]; then
+        copy_tree "$dep_dir" "$proj/_build/$env/lib/$dep_name"
+        copied_lib=1
+      fi
+    done
+    [ "$copied_lib" -eq 1 ] && restored+=("build_lib")
+  fi
+
+  if [ -d "$plt_cache" ] && compgen -G "$plt_cache/dialyxir_*.plt" >/dev/null 2>&1; then
+    mkdir -p "$proj/_build/$env"
+    local copied_plt=0
+    # Copy .plt first, then .plt.hash so hash mtime >= plt mtime.
+    for plt in "$plt_cache"/dialyxir_*.plt; do
+      [ -f "$plt" ] || continue
+      local base
+      base="$(basename "$plt")"
+      if [ ! -f "$proj/_build/$env/$base" ]; then
+        copy_tree "$plt" "$proj/_build/$env/$base"
+        copied_plt=1
+      fi
+    done
+    for hash_file in "$plt_cache"/dialyxir_*.plt.hash; do
+      [ -f "$hash_file" ] || continue
+      local base
+      base="$(basename "$hash_file")"
+      if [ ! -f "$proj/_build/$env/$base" ]; then
+        copy_tree "$hash_file" "$proj/_build/$env/$base"
+      fi
+    done
+    [ "$copied_plt" -eq 1 ] && restored+=("plt")
+  fi
+
+  if [ ${#restored[@]} -gt 0 ]; then
+    echo "mix-cache: restored ${restored[*]} for $proj ($env)"
+  fi
+}
+
+publish_deps() {
+  local proj="$1" env="$2" key="$3"
+  local target="$CACHE_ROOT/deps/$key"
+  [ -d "$target" ] && return 0
+  [ -d "$proj/deps" ] || return 0
+  [ -d "$proj/_build/$env/lib" ] || return 0
+
+  mkdir -p "$CACHE_ROOT/deps"
+  local tmp
+  tmp="$(mktemp -d "$CACHE_ROOT/deps/.tmp.XXXXXX")"
+  trap 'rm -rf "$tmp"' RETURN
+
+  copy_tree "$proj/deps" "$tmp/deps"
+  mkdir -p "$tmp/build_lib"
+  for dep_dir in "$proj/_build/$env/lib"/*; do
+    [ -d "$dep_dir" ] || continue
+    local dep_name
+    dep_name="$(basename "$dep_dir")"
+    is_workspace_app "$dep_name" && continue
+    copy_tree "$dep_dir" "$tmp/build_lib/$dep_name"
+  done
+
+  trap - RETURN
+  atomic_publish "$tmp" "$target" "deps+build for $proj ($env)"
+}
+
+publish_plt() {
+  local proj="$1" env="$2" key="$3"
+  local target="$CACHE_ROOT/plt/$key"
+  [ -d "$target" ] && return 0
+  compgen -G "$proj/_build/$env/dialyxir_*.plt" >/dev/null 2>&1 || return 0
+
+  mkdir -p "$CACHE_ROOT/plt"
+  local tmp
+  tmp="$(mktemp -d "$CACHE_ROOT/plt/.tmp.XXXXXX")"
+  trap 'rm -rf "$tmp"' RETURN
+
+  for plt in "$proj/_build/$env"/dialyxir_*.plt; do
+    [ -f "$plt" ] || continue
+    copy_tree "$plt" "$tmp/$(basename "$plt")"
+  done
+  for hash_file in "$proj/_build/$env"/dialyxir_*.plt.hash; do
+    [ -f "$hash_file" ] || continue
+    copy_tree "$hash_file" "$tmp/$(basename "$hash_file")"
+  done
+
+  trap - RETURN
+  atomic_publish "$tmp" "$target" "plt for $proj ($env)"
+}
+
+publish_project() {
+  local proj="$1" env="${2:-test}" what="${3:-all}"
+  [ -f "$proj/mix.exs" ] || return 0
+  local key
+  key="$(cache_key "$proj" "$env")"
+
+  case "$what" in
+    deps) publish_deps "$proj" "$env" "$key" ;;
+    plt) publish_plt "$proj" "$env" "$key" ;;
+    all)
+      publish_deps "$proj" "$env" "$key"
+      publish_plt "$proj" "$env" "$key"
+      ;;
+    *)
+      echo "mix-cache: unknown publish target '$what' (expected deps|plt|all)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  restore)
+    restore_project "${2:?project dir required}" "${3:-test}"
+    ;;
+  publish)
+    publish_project "${2:?project dir required}" "${3:-test}" "${4:-all}"
+    ;;
+  restore-all)
+    env="${2:-test}"
+    beam_tag >/dev/null
+    for proj in . plugins/* apps/*; do
+      [ -f "$proj/mix.exs" ] || continue
+      restore_project "$proj" "$env"
+    done
+    ;;
+  *)
+    echo "usage: $0 {restore <dir> [env]|publish <dir> [env] [deps|plt|all]|restore-all [env]}" >&2
+    exit 2
+    ;;
+esac
