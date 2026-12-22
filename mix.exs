@@ -2,6 +2,7 @@ defmodule Helyx.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/yakshaverdev/helyx"
+  @project_order [".", "plugins/bundled", "plugins/tui", "apps/coding_agent"]
 
   def project do
     [
@@ -51,64 +52,501 @@ defmodule Helyx.MixProject do
   end
 
   defp aliases do
-    [precommit: &precommit/1]
+    [
+      precommit: &precommit/1,
+      "precommit.full": &precommit_full/1
+    ]
   end
 
-  # Every project fetches, formats, and compiles, then runs its checks in
-  # parallel; the projects run in parallel too (#295). Each step is its own
-  # `mix` process with its own Mix state, and each project has its own
-  # `_build`, so no two steps write the same files. deps.get runs first in
-  # every project, so a fresh worktree or a rebase that brings a new
-  # project needs no manual fetch. --check-locked makes a lock file that
-  # lacks an entry, or holds a version the requirement rejects, fail the
-  # run instead of being rewritten by it. Credo covers plugin and app
-  # sources from the root via .credo.exs. Dialyzer cannot: they depend on
-  # the root, not the reverse, so each project runs its own. The prepare
-  # step compiled, and a compile in Dialyzer would wait for the build lock
-  # that the test step holds. The tests wait on timers, so the static checks
-  # run at a lower priority and leave the CPU to them.
-  defp precommit(_args) do
+  # Scoped, machine-locked local gate: checks only Mix projects affected by
+  # changes since merge-base with origin/master (or explicit args), compiles
+  # downstream dependents without running their tests, runs Credo on changed
+  # Elixir files, and skips Dialyzer (CI runs all 7 required jobs in ~2m40s).
+  # Pass `--all` or explicit project paths to override git-diff detection.
+  defp precommit(args) do
+    plan = build_plan(args)
+
+    if empty_plan?(plan) do
+      IO.puts("==> precommit: #{plan.skip_reason}")
+    else
+      with_machine_lock("precommit", args, fn -> execute_plan(plan, dialyzer?: false) end)
+    end
+  end
+
+  # Full 4-project local gate including Credo and Dialyzer. Acquires the same
+  # machine lock, runs tests sequentially per project so ExUnit never starves
+  # timers, and runs Dialyzer afterwards with bounded concurrency.
+  defp precommit_full(args) do
+    plan = full_plan()
+    with_machine_lock("precommit.full", args, fn -> execute_plan(plan, dialyzer?: true) end)
+  end
+
+  defp with_machine_lock(task, args, fun) do
+    case {System.get_env("HELYX_PRECOMMIT_LOCKED"), System.find_executable("flock")} do
+      {"1", _} ->
+        fun.()
+
+      {_, nil} ->
+        fun.()
+
+      {_, flock} ->
+        lock = Path.join(System.user_home!(), ".helyx-precommit.lock")
+        IO.puts("==> #{task}: acquiring machine lock #{lock}")
+
+        {_, status} =
+          System.cmd(flock, [lock, "mix", task | args],
+            cd: __DIR__,
+            env: [{"HELYX_PRECOMMIT_LOCKED", "1"}],
+            into: IO.stream(:stdio, :line),
+            stderr_to_stdout: true
+          )
+
+        if status != 0, do: System.halt(status)
+    end
+  end
+
+  defp execute_plan(plan, opts) do
+    dialyzer? = Keyword.fetch!(opts, :dialyzer?)
     prepare = "mix do deps.get --check-locked + format + compile --warnings-as-errors"
-    checks = ["nice mix dialyzer --no-compile", "mix test"]
 
-    projects =
-      [{".", ["nice mix credo --strict" | checks]}] ++ Enum.map(projects(), &{&1, checks})
+    all_projects =
+      ordered_projects(
+        MapSet.union(
+          MapSet.union(plan.test_projects, plan.compile_projects),
+          MapSet.new(Map.keys(plan.targeted_tests))
+        )
+      )
 
-    results =
-      projects
-      |> parallel(fn {dir, checks} ->
-        case run(dir, prepare) do
-          {_, 0} = prepared -> [prepared | parallel(checks, &run(dir, &1))]
-          failed -> [failed]
-        end
+    IO.puts(
+      "==> precommit scope: test=#{inspect(ordered_projects(plan.test_projects))} " <>
+        "compile_only=#{inspect(ordered_projects(MapSet.difference(plan.compile_projects, plan.test_projects)))}"
+    )
+
+    prepare_results =
+      Enum.map(all_projects, fn dir ->
+        cache_cmd("restore", dir, "test")
+        result = run(dir, prepare)
+        if elem(result, 1) == 0, do: cache_cmd("publish", dir, "test", "deps")
+        {dir, result}
       end)
-      |> Enum.concat()
 
-    failed = for {name, status} <- results, status != 0, do: name
+    prepared_ok =
+      for {dir, {_, 0}} <- prepare_results, into: MapSet.new(), do: dir
+
+    failures =
+      for {_, {name, status}} <- prepare_results, status != 0, do: name
+
+    credo_failures = run_credo(plan, prepared_ok)
+
+    # Tests run sequentially across projects so ExUnit gets the machine's cores
+    # cleanly instead of spawning 2-4x concurrent BEAM trees.
+    test_failures =
+      all_projects
+      |> Enum.filter(&MapSet.member?(prepared_ok, &1))
+      |> Enum.flat_map(&run_project_tests(&1, plan))
+
+    dialyzer_failures =
+      if dialyzer? do
+        run_dialyzers(Enum.filter(all_projects, &MapSet.member?(prepared_ok, &1)))
+      else
+        []
+      end
+
+    failed = failures ++ credo_failures ++ test_failures ++ dialyzer_failures
     if failed != [], do: Mix.raise("precommit failed: " <> Enum.join(failed, ", "))
   end
 
-  # No glob and no command string: a glob character in the checkout path or a
-  # quote in a directory name made earlier forms pass while skipping a project.
-  defp projects do
-    for parent <- ["plugins", "apps"],
-        root = Path.join(__DIR__, parent),
-        File.dir?(root),
-        name <- Enum.sort(File.ls!(root)),
-        dir = Path.join(root, name),
-        File.regular?(Path.join(dir, "mix.exs")),
-        do: Path.relative_to(dir, __DIR__)
+  defp run_credo(%{credo: :none}, _prepared_ok), do: []
+
+  defp run_credo(%{credo: mode}, prepared_ok) do
+    ensure_root_credo_deps(prepared_ok)
+
+    case mode do
+      :all ->
+        run_status(".", "nice", ["mix", "credo", "--strict"])
+
+      {:files, files} ->
+        case Enum.filter(files, &File.regular?(Path.join(__DIR__, &1))) do
+          [] -> []
+          existing -> run_status(".", "nice", ["mix", "credo", "--strict" | existing])
+        end
+    end
   end
 
-  defp parallel(items, fun) do
-    items
-    |> Task.async_stream(fun, timeout: :infinity, max_concurrency: length(items))
-    |> Enum.map(fn {:ok, result} -> result end)
+  defp ensure_root_credo_deps(prepared_ok) do
+    if not MapSet.member?(prepared_ok, ".") and not File.dir?(Path.join(__DIR__, "deps")) do
+      cache_cmd("restore", ".", "test")
+
+      if not File.dir?(Path.join(__DIR__, "deps")) do
+        run(".", "mix deps.get --check-locked")
+      end
+    end
+  end
+
+  defp run_project_tests(dir, plan) do
+    cond do
+      MapSet.member?(plan.test_projects, dir) ->
+        run_status(dir, "mix", ["test"]) ++
+          run_integration_files(dir, Map.get(plan.integration_tests, dir, []))
+
+      Map.has_key?(plan.targeted_tests, dir) ->
+        run_integration_files(dir, Map.fetch!(plan.targeted_tests, dir))
+
+      true ->
+        []
+    end
+  end
+
+  defp run_integration_files(_dir, []), do: []
+
+  defp run_integration_files(dir, files),
+    do: run_status(dir, "mix", ["test", "--include", "integration" | files])
+
+  defp run_status(dir, cmd, argv) do
+    case run_argv(dir, cmd, argv) do
+      {_, 0} -> []
+      {name, _} -> [name]
+    end
+  end
+
+  defp run_dialyzers([]), do: []
+
+  defp run_dialyzers(dirs) do
+    dirs
+    |> Task.async_stream(
+      fn dir ->
+        result = run(dir, "nice mix dialyzer --no-compile")
+        if elem(result, 1) == 0, do: cache_cmd("publish", dir, "test", "plt")
+        result
+      end,
+      timeout: :infinity,
+      max_concurrency: min(2, length(dirs))
+    )
+    |> Enum.flat_map(fn
+      {:ok, {_, 0}} -> []
+      {:ok, {name, _}} -> [name]
+    end)
+  end
+
+  defp build_plan(["--all"]), do: full_plan()
+
+  defp build_plan([]) do
+    case changed_files() do
+      :error ->
+        IO.puts("==> precommit: git diff unavailable; falling back to --all")
+        full_plan()
+
+      {:ok, []} ->
+        empty_plan("no changes relative to base; pass --all or project paths to force")
+
+      {:ok, files} ->
+        plan_for_files(files)
+    end
+  end
+
+  defp build_plan(args) do
+    known = MapSet.new(all_projects())
+
+    dirs =
+      Enum.map(args, fn arg ->
+        clean = String.trim_trailing(arg, "/")
+        if clean == "", do: ".", else: clean
+      end)
+
+    invalid = Enum.reject(dirs, &MapSet.member?(known, &1))
+
+    if invalid != [] do
+      Mix.raise(
+        "unknown project(s): #{Enum.join(invalid, ", ")} (valid: #{Enum.join(all_projects(), ", ")}, or --all)"
+      )
+    end
+
+    %{
+      test_projects: MapSet.new(dirs),
+      compile_projects: MapSet.new(),
+      targeted_tests: %{},
+      integration_tests: %{},
+      credo: :all,
+      skip_reason: nil
+    }
+  end
+
+  defp full_plan do
+    %{
+      test_projects: MapSet.new(all_projects()),
+      compile_projects: MapSet.new(),
+      targeted_tests: %{},
+      integration_tests: %{},
+      credo: :all,
+      skip_reason: nil
+    }
+  end
+
+  defp empty_plan(reason) do
+    %{
+      test_projects: MapSet.new(),
+      compile_projects: MapSet.new(),
+      targeted_tests: %{},
+      integration_tests: %{},
+      credo: :none,
+      skip_reason: reason
+    }
+  end
+
+  defp empty_plan?(plan) do
+    MapSet.size(plan.test_projects) == 0 and
+      MapSet.size(plan.compile_projects) == 0 and
+      map_size(plan.targeted_tests) == 0 and
+      plan.credo == :none
+  end
+
+  defp plan_for_files(files) do
+    acc =
+      Enum.reduce(files, empty_plan(nil), fn file, plan ->
+        apply_file_rule(file, plan)
+      end)
+
+    ex_files =
+      files
+      |> Enum.filter(&elixir_source_file?/1)
+      |> Enum.uniq()
+
+    credo =
+      cond do
+        acc.credo == :all -> :all
+        ex_files == [] -> :none
+        true -> {:files, ex_files}
+      end
+
+    plan = %{acc | credo: credo}
+
+    if empty_plan?(plan) do
+      %{plan | skip_reason: "skipped (no Elixir or wire-protocol changes)"}
+    else
+      plan
+    end
+  end
+
+  defp apply_file_rule("docs/features/wire-protocol.md", plan) do
+    plan
+    |> add_test("plugins/bundled")
+    |> add_targeted("apps/coding_agent", "test/coding_agent/hub/refusal_test.exs")
+  end
+
+  defp apply_file_rule(".credo.exs", plan), do: %{plan | credo: :all}
+
+  defp apply_file_rule(file, _plan) when file in [".formatter.exs", ".tool-versions"],
+    do: full_plan()
+
+  defp apply_file_rule(file, plan), do: apply_segments(Path.split(file), file, plan)
+
+  defp apply_segments([first | _], _file, plan) when first in ["mix.exs", "mix.lock", "lib"] do
+    plan
+    |> add_test(".")
+    |> add_compile(["plugins/bundled", "plugins/tui", "apps/coding_agent"])
+  end
+
+  defp apply_segments(["test", "support", "shared" | _], _file, plan) do
+    plan
+    |> add_test(".")
+    |> add_compile(["plugins/bundled", "plugins/tui", "apps/coding_agent"])
+  end
+
+  defp apply_segments(["test", "fixtures", "wire" | _], _file, plan) do
+    plan
+    |> add_test("plugins/bundled")
+    |> add_targeted(
+      "apps/coding_agent",
+      "test/coding_agent/transport/web_socket_fixtures_test.exs"
+    )
+    |> add_targeted("plugins/tui", "test/helyx/tui/wire_folds_test.exs")
+  end
+
+  defp apply_segments(["test" | _], file, plan) do
+    plan
+    |> add_test(".")
+    |> maybe_add_integration_test(".", file)
+  end
+
+  defp apply_segments(["plugins", "bundled", seg | _], _file, plan)
+       when seg in ["mix.exs", "mix.lock", "lib", "priv"] do
+    plan
+    |> add_test("plugins/bundled")
+    |> add_compile(["plugins/tui", "apps/coding_agent"])
+  end
+
+  defp apply_segments(["plugins", "bundled", "test", "support", name], _file, plan)
+       when name in ["wire_client.ex", "wire_fixtures.ex"] do
+    plan
+    |> add_test("plugins/bundled")
+    |> add_compile(["plugins/tui", "apps/coding_agent"])
+  end
+
+  defp apply_segments(["plugins", "bundled", "test" | rest], _file, plan) do
+    plan
+    |> add_test("plugins/bundled")
+    |> maybe_add_integration_test("plugins/bundled", Path.join(["test" | rest]))
+  end
+
+  defp apply_segments(["plugins", "tui", seg | _], _file, plan)
+       when seg in ["mix.exs", "mix.lock", "lib"] do
+    plan
+    |> add_test("plugins/tui")
+    |> add_compile(["apps/coding_agent"])
+  end
+
+  defp apply_segments(["plugins", "tui", "test" | rest], _file, plan) do
+    plan
+    |> add_test("plugins/tui")
+    |> maybe_add_integration_test("plugins/tui", Path.join(["test" | rest]))
+  end
+
+  defp apply_segments(["apps", "coding_agent", seg | _], _file, plan)
+       when seg in ["mix.exs", "mix.lock", "lib", "dev"] do
+    add_test(plan, "apps/coding_agent")
+  end
+
+  defp apply_segments(["apps", "coding_agent", "test" | rest], _file, plan) do
+    plan
+    |> add_test("apps/coding_agent")
+    |> maybe_add_integration_test("apps/coding_agent", Path.join(["test" | rest]))
+  end
+
+  defp apply_segments(_segments, _file, plan), do: plan
+
+  defp add_test(plan, dir) do
+    if project_exists?(dir),
+      do: %{plan | test_projects: MapSet.put(plan.test_projects, dir)},
+      else: plan
+  end
+
+  defp add_compile(plan, dirs) do
+    existing = Enum.filter(dirs, &project_exists?/1)
+    %{plan | compile_projects: MapSet.union(plan.compile_projects, MapSet.new(existing))}
+  end
+
+  defp add_targeted(plan, dir, rel_test) do
+    if project_exists?(dir) do
+      updated =
+        Map.update(plan.targeted_tests, dir, [rel_test], fn list ->
+          Enum.uniq(list ++ [rel_test])
+        end)
+
+      %{plan | targeted_tests: updated}
+    else
+      plan
+    end
+  end
+
+  # When a changed test file uses `@tag :integration` or `@moduletag :integration`,
+  # run it explicitly with `--include integration` so edits to integration tests
+  # never silently pass with 0 tests executed.
+  defp maybe_add_integration_test(plan, dir, rel_test) do
+    full = Path.join([__DIR__, dir, rel_test])
+
+    if String.ends_with?(rel_test, "_test.exs") and File.regular?(full) and
+         integration_tagged?(full) do
+      updated =
+        Map.update(plan.integration_tests, dir, [rel_test], fn list ->
+          Enum.uniq(list ++ [rel_test])
+        end)
+
+      %{plan | integration_tests: updated}
+    else
+      plan
+    end
+  end
+
+  defp integration_tagged?(path) do
+    case File.read(path) do
+      {:ok, content} -> String.contains?(content, ":integration")
+      _ -> false
+    end
+  end
+
+  defp elixir_source_file?("mix.exs"), do: true
+
+  defp elixir_source_file?(file) do
+    (String.ends_with?(file, ".ex") or String.ends_with?(file, ".exs")) and
+      Enum.any?(["lib/", "test/", "plugins/", "apps/"], &String.starts_with?(file, &1))
+  end
+
+  defp changed_files do
+    with {:ok, base} <- git_merge_base(),
+         {tracked, 0} <-
+           System.cmd("git", ["diff", "--name-only", "--no-renames", base],
+             cd: __DIR__,
+             stderr_to_stdout: true
+           ),
+         {untracked, 0} <-
+           System.cmd("git", ["ls-files", "--others", "--exclude-standard"],
+             cd: __DIR__,
+             stderr_to_stdout: true
+           ) do
+      files =
+        (String.split(tracked, "\n", trim: true) ++ String.split(untracked, "\n", trim: true))
+        |> Enum.uniq()
+
+      {:ok, files}
+    else
+      _ -> :error
+    end
+  end
+
+  defp git_merge_base do
+    Enum.find_value(["origin/master", "master"], :error, fn ref ->
+      case System.cmd("git", ["merge-base", ref, "HEAD"], cd: __DIR__, stderr_to_stdout: true) do
+        {out, 0} -> {:ok, String.trim(out)}
+        _ -> nil
+      end
+    end)
+  end
+
+  defp project_exists?(dir), do: File.regular?(Path.join([__DIR__, dir, "mix.exs"]))
+
+  defp all_projects do
+    discovered =
+      for parent <- ["plugins", "apps"],
+          root = Path.join(__DIR__, parent),
+          File.dir?(root),
+          name <- Enum.sort(File.ls!(root)),
+          dir = Path.join(root, name),
+          File.regular?(Path.join(dir, "mix.exs")),
+          do: Path.relative_to(dir, __DIR__)
+
+    ordered_projects(MapSet.new(["." | discovered]))
+  end
+
+  defp ordered_projects(set) do
+    known = Enum.filter(@project_order, &MapSet.member?(set, &1))
+    extra = set |> MapSet.difference(MapSet.new(@project_order)) |> Enum.sort()
+    known ++ extra
+  end
+
+  defp cache_cmd(action, dir, env, target \\ nil) do
+    script = Path.join(__DIR__, ".helyx/mix-cache")
+
+    if File.regular?(script) do
+      argv =
+        if target,
+          do: [script, action, dir, env, target],
+          else: [script, action, dir, env]
+
+      {out, status} = System.cmd("bash", argv, cd: __DIR__, stderr_to_stdout: true)
+      if out != "", do: IO.write(out)
+
+      if status != 0 do
+        IO.puts("==> precommit: mix-cache #{action} #{dir} exited #{status} (continuing)")
+      end
+    end
   end
 
   defp run(dir, step) do
     [command | argv] = OptionParser.split(step)
+    run_argv(dir, command, argv)
+  end
 
+  defp run_argv(dir, command, argv) do
     {micros, {output, status}} =
       :timer.tc(fn ->
         System.cmd(command, argv,
@@ -120,10 +558,8 @@ defmodule Helyx.MixProject do
         )
       end)
 
-    name = "#{dir}: #{step} (#{Float.round(micros / 1_000_000, 1)} s)"
-    # A step prints when it ends, so a step that hangs leaves the output of
-    # the others. One write keeps the output below its own line, and the
-    # last such line above an error names the project and the step.
+    label = Enum.join([command | argv], " ")
+    name = "#{dir}: #{label} (#{Float.round(micros / 1_000_000, 1)} s)"
     IO.write(["==> precommit ", name, "\n", output])
     {name, status}
   end

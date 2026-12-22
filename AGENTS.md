@@ -38,14 +38,23 @@ clients/mobile/    Expo/React Native iOS + Android app (`modules/helyx-ffi/` wra
 
 Run from the repository root:
 
-- `mix test`: run root project tests
-- `mix test path/to/file_test.exs:123`: run one test by line
+- `mix test path/to/file_test.exs`: run one test file while iterating (fast inner loop; append `:123` for one test)
+- `cd plugins/bundled && mix test path/to/file_test.exs`: run one bundled plugin test file
 - `mix format`: format Elixir code
-- `mix precommit`: runs `deps.get --check-locked`, `format`, `compile --warnings-as-errors`, `dialyzer`, `test`, and `credo --strict` across root, `plugins/*`, and `apps/*`. Set `HELYX_SLOW=1` to include `:slow` tests.
-- `cd plugins/bundled && mix test <file>`: run one bundled plugin test file
+- `mix precommit`: **scoped, machine-locked local gate.** Detects changed Mix projects relative to `origin/master`, restores/publishes the local deps cache, runs `deps.get --check-locked`, `format`, `compile --warnings-as-errors`, scoped `credo --strict`, and sequential `mix test` only for affected projects (compile-checking downstream dependents). **Skips Dialyzer locally.** Pass `--all` or project paths (e.g., `mix precommit plugins/bundled`) to override scoping.
+- `mix precommit.full`: full 4-project gate including Dialyzer (slow; only run when explicitly asked).
 - `cd clients/rust && cargo test`: run Rust client kit tests (use `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`)
 
-CI (`.github/workflows/ci.yml`) runs the `mix precommit` steps per project with `format --check-formatted`, `mix hex.build` for the three packages, and the Rust kit, Desktop, and Mobile checks.
+### Verification & testing discipline (overrides global TDD / "test every property" rules)
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs all 7 required jobs — all 4 Elixir projects (with `format --check-formatted`, `credo --strict`, Dialyzer, `mix test --include integration`, `:cargo`, `mix hex.build`) plus Rust, Desktop, and Mobile — in **~2m40s total** on isolated runners. Running the full matrix or Dialyzer locally across fresh worktrees burns 7–9 minutes, oversubscribes the host, and adds almost no safety over CI.
+
+- **Local loop:** Run only the specific test file(s) you touched while iterating, and run scoped `mix precommit` **at most once** before committing/handing back. Never run `mix precommit.full`, `mix dialyzer`, or untouched project test suites locally unless the user explicitly asks.
+- **Regression bar (overrides any global `first-draft` or TDD "test every property" skill in this repo):** Each new test must name a concrete regression that no existing test catches. Prefer crisp behavioral tests at real external boundaries over permutation matrices or redundant layer tests.
+- **Fold, don't multiply harnesses:** Fold small config, flag, and edge checks into existing lifecycle/scenario tests or compact table-driven loops instead of spinning up a fresh `Core`/SQLite/scaffolded app or helper GenServer per micro-assertion. Keep test LOC lean.
+- **No internal coupling or constructed adversaries:** Do not write tests that inspect `:sys.get_state`, assert exact log/ANSI/error wording, or construct in-VM adversaries (broken exception modules, 400k-digit bignums, wrong struct types from in-VM providers).
+- **Deletion symmetry:** When simplifying or deleting code, delete superseded and redundant tests too; shrinking test count is encouraged.
+- **Speed discipline:** Default `mix test` is the fast local tier. Tag tests that spawn real external toolchains (`mix compile`, `bwrap`, MCP processes, heavy multi-commit git repos) with `@tag :integration` (excluded locally, always run on PR CI) and multi-second timer/soak tests with `@tag :slow` (nightly `.github/workflows/slow.yml`).
 
 After changing dependencies in any `mix.exs`, update locks across projects:
 `for d in . plugins/* apps/*; do (cd "$d" && mix deps.get); done`
