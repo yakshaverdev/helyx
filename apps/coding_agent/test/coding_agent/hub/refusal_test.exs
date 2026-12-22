@@ -1,13 +1,7 @@
 defmodule CodingAgent.Hub.RefusalTest do
-  # The mechanical check of the rule that an access check answers an object
-  # that the caller may not reach exactly as a missing one
-  # (docs/agents/review-checklist.md, "Boundaries"; docs/features/hub.md,
-  # "Access tests"). Every op of the wire schema is in one class below, so
-  # a new op fails here until it has its refusal case. Each op that names an
-  # object runs with an object of another user and with a missing id, for
-  # the default owner and for a user who is not, with valid params, with
-  # the params that Core checks before its lookup, and with bad params; the
-  # two answers are equal, code and text.
+  # Access checks must answer an unreachable object identically to a missing one
+  # (docs/agents/review-checklist.md, "Boundaries"; docs/features/hub.md, "Access tests").
+  # Every wire schema op is classified below so a new op fails until it has refusal cases.
   use ExUnit.Case, async: true
 
   alias Helyx.Hub
@@ -22,10 +16,7 @@ defmodule CodingAgent.Hub.RefusalTest do
   # An id with no session, no file, no project, and no token.
   @missing "AAAAAAAAAAAA"
 
-  # The ops whose params name no object of a user: a list, a create, the
-  # user itself, or a sub of the connection. `sessions.saved` and `resume`
-  # of a folder and `sessions.search` filter by access: `saved_test.exs`
-  # checks them.
+  # Ops whose params name no user object (filtered ops are checked in saved_test.exs).
   @no_object ~w(sessions.live providers.list sessions.saved start unsubscribe hub.me hub.projects.list
                 worktrees.list worktrees.remove git.diff git.commit git.push voice.transcribe
                 sessions.search voice.synthesize push.register push.unregister mobile.manifest mobile.health
@@ -33,16 +24,9 @@ defmodule CodingAgent.Hub.RefusalTest do
                 hub.projects.create hub.tokens.list
                 pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)
-  @session_ops ~w(subscribe history prompt steer follow_up abort set_model set_mode compact answer stop
-                  hub.records.get hub.records.update hub.records.delete
-                  hub.schedules.create hub.schedules.list
-                  hub.subscriptions.create hub.subscriptions.list session.organize
-                  session.aside session.handoff
-                  checkpoints.list checkpoints.diff checkpoints.restore)
-  @project_ops ~w(hub.projects.update hub.projects.delete hub.records.update hub.records.search)
-  @token_ops ~w(hub.tokens.revoke)
-  @schedule_ops ~w(hub.schedules.delete)
-  @subscription_ops ~w(hub.subscriptions.delete)
+
+  @bare_session_ops ~w(abort stop checkpoints.list resume hub.records.get hub.records.delete
+                       hub.schedules.list hub.subscriptions.list)
 
   # A frame of the client is at most 1 MiB; a larger request goes as parts.
   @max_frame 1_000_000
@@ -65,12 +49,19 @@ defmodule CodingAgent.Hub.RefusalTest do
     %{hub: hub, port: WebSocket.port(transport)}
   end
 
-  test "the checkpoints of a session are its owner's; another user's are a missing session",
-       context do
+  test "user tokens read files and own checkpoints; others see missing session", context do
     repo = Path.join(context.tmp_dir, "repo")
     File.mkdir_p!(repo)
+    File.write!(Path.join(context.tmp_dir, "a.txt"), "a")
     {_out, 0} = System.cmd("git", ["init", "--quiet", repo], stderr_to_stdout: true)
     {_ann, ann} = user(context, "ann")
+
+    assert %{"ok" => true, "result" => %{"content" => "a"}} =
+             Client.request(ann, "0", "files.read", %{
+               "cwd" => context.tmp_dir,
+               "path" => "a.txt"
+             })
+
     start = %{"cwd" => repo, "model" => "fake/echo"}
     %{"result" => %{"session" => session}} = Client.request(ann, "1", "start", start)
     {:ok, _made} = Helyx.Checkpoint.capture(repo, session, "t1", hold: false)
@@ -84,7 +75,7 @@ defmodule CodingAgent.Hub.RefusalTest do
                "turn_id" => "t1"
              })
 
-    owner = open(context.port)
+    owner = Client.open(context.port, @server_token)
 
     for {op, params} <- [
           {"checkpoints.list", %{}},
@@ -94,226 +85,164 @@ defmodule CodingAgent.Hub.RefusalTest do
       refused = Client.request(owner, "r", op, Map.put(params, "session", session))
       missing = Client.request(owner, "m", op, Map.put(params, "session", @missing))
       assert refused["error"] == missing["error"], op
-      assert refused["error"]["code"] == "session_not_found"
+      assert refused["error"]["code"] == "session_not_found", op
     end
   end
 
-  test "a user token can read files", context do
-    {_, socket} = user(context, "ann")
-    File.write!(Path.join(context.tmp_dir, "a.txt"), "a")
-
-    assert %{"ok" => true, "result" => %{"content" => "a"}} =
-             Client.request(socket, "2", "files.read", %{
-               "cwd" => context.tmp_dir,
-               "path" => "a.txt"
-             })
-  end
-
-  test "every op of the schema has its class" do
+  test "every wire schema op is either no-object or covered by refusal cases" do
     [_, rest] = String.split(File.read!(@doc_path), "<!-- wire-schema:start -->\n")
     [_, ops] = String.split(rest, "\nop = ")
     [ops | _] = String.split(ops, "\n\n")
     schema = for [_, op] <- Regex.scan(~r/"([a-z_.]+)"/, ops), into: MapSet.new(), do: op
 
-    classes =
-      @no_object ++
-        @session_ops ++
-        @project_ops ++ @token_ops ++ @schedule_ops ++ @subscription_ops ++ ["resume"]
+    s_ops = MapSet.new(session_cases(), fn {op, _} -> op end)
+    obj = object_cases("s")
+    p_ops = MapSet.new(obj["project"], fn {op, _} -> op end)
+    assert "hub.records.update" in s_ops and "hub.records.update" in p_ops
 
-    assert MapSet.new(classes) == schema
-  end
+    covered =
+      Enum.reduce(Map.values(obj), s_ops, &MapSet.union(&2, MapSet.new(&1, fn {op, _} -> op end)))
 
-  test "the cases cover each op of its class" do
-    ops = &MapSet.new(&1, fn {op, _params} -> op end)
-    assert ops.(session_cases()) == MapSet.new(["resume" | @session_ops])
-    assert ops.(project_cases("s")) == MapSet.new(@project_ops)
-    assert ops.(token_cases()) == MapSet.new(@token_ops)
-    assert ops.(schedule_cases()) == MapSet.new(@schedule_ops)
-    assert ops.(subscription_cases()) == MapSet.new(@subscription_ops)
+    no_object = MapSet.new(@no_object)
+    assert MapSet.disjoint?(no_object, covered)
+    assert MapSet.union(no_object, covered) == schema
   end
 
   test "an object of another user answers as a missing one, for every op that names one",
        context do
-    {_ann, ann} = user(context, "ann")
-    owner = open(context.port)
+    {ann_id, ann} = user(context, "ann")
+    owner = Client.open(context.port, @server_token)
     {_bob, bob} = user(context, "bob")
 
-    # Private sessions of ann, running and stopped, and of the default
-    # owner, with no row.
+    # Private sessions of ann (running and stopped) and of the default owner (no row).
     ann_sessions = [start(ann), stopped(ann)]
     owner_sessions = [start(owner), stopped(owner)]
-    project = project(ann)
-    {:ok, token} = Hub.create_token(context.hub, user_id(context, "ann"), "phone")
-    token_id = hd(String.split(token, "."))
-    schedule = schedule(ann, hd(ann_sessions))
-    subscription = subscription(ann, hd(ann_sessions))
+    project = create_id(ann, "hub.projects.create", %{"name" => "theirs"}, "project")
+    {:ok, token} = Hub.create_token(context.hub, ann_id, "phone")
+    tok_id = token_id(token)
+    sched_params = Map.put(schedule_params(), "session", hd(ann_sessions))
+    schedule = create_id(ann, "hub.schedules.create", sched_params, "schedule")
+    sub_params = Map.put(subscription_params(), "session", hd(ann_sessions))
+    subscription = create_id(ann, "hub.subscriptions.create", sub_params, "subscription")
 
     for {socket, refused} <- [{owner, ann_sessions}, {bob, ann_sessions ++ owner_sessions}] do
       own = start(socket)
+      for id <- refused, do: check_cases(socket, session_cases(), &session_key/1, id)
+      cases_by_class = object_cases(own)
 
-      for id <- refused, {op, params} <- session_cases() do
-        key = if op == "resume", do: "id", else: "session"
-        same(socket, op, Map.put(params, key, id), Map.put(params, key, @missing))
-      end
-
-      for {op, params} <- project_cases(own) do
-        same(
-          socket,
-          op,
-          Map.put(params, "project", project),
-          Map.put(params, "project", @missing)
-        )
-      end
-
-      for {op, params} <- token_cases() do
-        same(socket, op, Map.put(params, "token", token_id), Map.put(params, "token", @missing))
-      end
-
-      for {op, params} <- schedule_cases() do
-        refused = Map.put(params, "schedule", schedule)
-        same(socket, op, refused, Map.put(params, "schedule", @missing))
-      end
-
-      for {op, params} <- subscription_cases() do
-        refused = Map.put(params, "subscription", subscription)
-        same(socket, op, refused, Map.put(params, "subscription", @missing))
+      for {key, id} <- [
+            {"project", project},
+            {"token", tok_id},
+            {"schedule", schedule},
+            {"subscription", subscription}
+          ] do
+        check_cases(socket, cases_by_class[key], key, id)
       end
     end
   end
 
-  # The cases of an op on a session: valid params, the params that Core
-  # checks before its lookup, and bad params.
+  defp object_cases(own) do
+    %{
+      "project" => project_cases(own),
+      "token" => bare_ops(["hub.tokens.revoke"]),
+      "schedule" => bare_ops(["hub.schedules.delete"]),
+      "subscription" => bare_ops(["hub.subscriptions.delete"])
+    }
+  end
+
+  # Session op cases: valid params, pre-lookup validated params, and bad params.
   defp session_cases do
     over = String.duplicate("a", Helyx.Session.max_text_bytes() + 1)
     big_answer = %{"a" => String.duplicate("b", Helyx.Session.max_answer_bytes())}
     origin = &%{"kind" => "product", "id" => &1}
+    schedule = schedule_params()
+    subscription = subscription_params()
 
-    texts =
-      for op <- ~w(prompt steer follow_up),
-          params <- [
-            %{"text" => "hi"},
-            %{"text" => over},
-            %{"text" => "hi", "origin" => origin.("")},
-            %{"text" => "hi", "origin" => origin.(String.duplicate("o", 300))},
-            %{"text" => 1},
-            %{"text" => "hi", "actor" => %{"id" => "u1", "name" => "Ada"}},
-            %{"text" => "hi", "actor" => %{"id" => ""}}
-          ],
-          do: {op, params}
+    variants = [
+      %{"text" => "hi"},
+      %{"text" => over},
+      %{"text" => "hi", "origin" => origin.("")},
+      %{"text" => "hi", "origin" => origin.(String.duplicate("o", 300))},
+      %{"text" => 1},
+      %{"text" => "hi", "actor" => %{"id" => "u1", "name" => "Ada"}},
+      %{"text" => "hi", "actor" => %{"id" => ""}}
+    ]
 
-    texts ++
-      [
-        {"subscribe", %{}},
-        {"subscribe", %{"tail" => 0}},
-        {"subscribe", %{"tail" => "1"}},
-        {"history", %{"instance_id" => "x", "before" => "y"}},
-        {"history", %{"instance_id" => "x"}},
-        {"abort", %{}},
-        {"abort", %{"x" => 1}},
-        {"set_model", %{"model" => "fake/echo"}},
-        {"set_model", %{"model" => "not a model ref"}},
-        {"set_model", %{}},
-        {"set_mode", %{"permission_mode" => "auto"}},
-        {"set_mode", %{"interaction_mode" => "spec"}},
-        {"compact", %{}},
-        {"compact", %{"text" => over}},
-        {"answer", %{"ask_id" => "a", "answer" => %{}}},
-        {"answer", %{"ask_id" => "a", "answer" => big_answer}},
-        {"answer", %{"ask_id" => "a"}},
-        {"stop", %{}},
-        {"stop", %{"x" => 1}},
-        {"session.aside", %{"text" => "why?"}},
-        {"session.aside", %{"text" => String.duplicate("a", 65_537)}},
-        {"session.aside", %{"text" => "why?", "model" => "not a model ref"}},
-        {"session.aside", %{}},
-        {"session.handoff", %{}},
-        {"session.handoff", %{"goal" => String.duplicate("a", 65_537)}},
-        {"session.handoff", %{"goal" => 1}},
-        {"checkpoints.list", %{}},
-        {"checkpoints.list", %{"x" => 1}},
-        {"checkpoints.diff", %{"from" => "t1"}},
-        {"checkpoints.diff", %{"from" => "refs/helyx/checkpoints/other/t1"}},
-        {"checkpoints.diff", %{}},
-        {"checkpoints.restore", %{"turn_id" => "t1"}},
-        {"checkpoints.restore", %{}},
-        {"resume", %{}},
-        {"resume", %{"x" => 1}},
-        {"session.organize", %{"action" => "pin"}},
-        {"session.organize", %{"action" => "nope"}},
-        {"session.organize", %{}},
-        {"hub.records.get", %{}},
-        {"hub.records.get", %{"x" => 1}},
-        {"hub.records.update", %{"title" => "t"}},
-        {"hub.records.update", %{"title" => String.duplicate("t", 1_000)}},
-        {"hub.records.update", %{}},
-        {"hub.records.delete", %{}},
-        {"hub.records.delete", %{"x" => 1}},
-        {"hub.schedules.create", schedule_params()},
-        {"hub.schedules.create",
-         %{schedule_params() | "prompt" => String.duplicate("p", 16_385)}},
-        {"hub.schedules.create", Map.put(schedule_params(), "every", 1)},
-        {"hub.schedules.list", %{}},
-        {"hub.schedules.list", %{"x" => 1}},
-        {"hub.subscriptions.create", subscription_params()},
-        {"hub.subscriptions.create",
-         %{subscription_params() | "prompt" => String.duplicate("p", 16_385)}},
-        {"hub.subscriptions.create", Map.put(subscription_params(), "prompt", "no placeholder")},
-        {"hub.subscriptions.list", %{}},
-        {"hub.subscriptions.list", %{"x" => 1}}
-      ]
+    text_cases = for op <- ~w(prompt steer follow_up), p <- variants, do: {op, p}
+
+    grouped = [
+      {"subscribe", [%{}, %{"tail" => 0}, %{"tail" => "1"}]},
+      {"history", [%{"instance_id" => "x", "before" => "y"}, %{"instance_id" => "x"}]},
+      {"set_model", [%{"model" => "fake/echo"}, %{"model" => "not a model ref"}, %{}]},
+      {"set_mode", [%{"permission_mode" => "auto"}, %{"interaction_mode" => "spec"}]},
+      {"compact", [%{}, %{"text" => over}]},
+      {"answer",
+       [
+         %{"ask_id" => "a", "answer" => %{}},
+         %{"ask_id" => "a", "answer" => big_answer},
+         %{"ask_id" => "a"}
+       ]},
+      {"session.aside",
+       [
+         %{"text" => "why?"},
+         %{"text" => String.duplicate("a", 65_537)},
+         %{"text" => "why?", "model" => "not a model ref"},
+         %{}
+       ]},
+      {"session.handoff", [%{}, %{"goal" => String.duplicate("a", 65_537)}, %{"goal" => 1}]},
+      {"checkpoints.diff",
+       [%{"from" => "t1"}, %{"from" => "refs/helyx/checkpoints/other/t1"}, %{}]},
+      {"checkpoints.restore", [%{"turn_id" => "t1"}, %{}]},
+      {"session.organize", [%{"action" => "pin"}, %{"action" => "nope"}, %{}]},
+      {"hub.records.update",
+       [%{"title" => "t"}, %{"title" => String.duplicate("t", 1_000)}, %{}]},
+      {"hub.schedules.create",
+       [
+         schedule,
+         %{schedule | "prompt" => String.duplicate("p", 16_385)},
+         Map.put(schedule, "every", 1)
+       ]},
+      {"hub.subscriptions.create",
+       [
+         subscription,
+         %{subscription | "prompt" => String.duplicate("p", 16_385)},
+         Map.put(subscription, "prompt", "no placeholder")
+       ]}
+    ]
+
+    bare_ops(@bare_session_ops) ++ text_cases ++ expand(grouped)
   end
 
-  defp schedule_params,
-    do: %{"at" => System.os_time(:second) + 600, "prompt" => "hi"}
+  defp project_cases(own) do
+    expand([
+      {"hub.projects.update", [%{"name" => "n"}, %{"name" => ""}]},
+      {"hub.projects.delete", [%{}, %{"x" => 1}]},
+      {"hub.records.update", [%{"session" => own}, %{"session" => own, "title" => 7}]},
+      {"hub.records.search", [%{}, %{"limit" => 0}]}
+    ])
+  end
 
+  defp expand(groups), do: for({op, list} <- groups, params <- list, do: {op, params})
+  defp bare_ops(ops), do: for(op <- ops, params <- [%{}, %{"x" => 1}], do: {op, params})
+
+  defp schedule_params, do: %{"at" => System.os_time(:second) + 600, "prompt" => "hi"}
   defp subscription_params, do: %{"prompt" => "a payload: {{payload}}"}
 
-  defp schedule_cases,
-    do: [{"hub.schedules.delete", %{}}, {"hub.schedules.delete", %{"x" => 1}}]
-
-  defp subscription_cases,
-    do: [{"hub.subscriptions.delete", %{}}, {"hub.subscriptions.delete", %{"x" => 1}}]
-
-  defp schedule(socket, session) do
-    params = Map.put(schedule_params(), "session", session)
-
-    %{"result" => %{"schedule" => %{"id" => id}}} =
-      Client.request(socket, "c", "hub.schedules.create", params)
-
-    id
+  defp check_cases(socket, cases, key, id) do
+    for {op, params} <- cases do
+      k = if is_function(key, 1), do: key.(op), else: key
+      same(socket, op, Map.put(params, k, id), Map.put(params, k, @missing))
+    end
   end
 
-  defp subscription(socket, session) do
-    params = Map.put(subscription_params(), "session", session)
+  defp session_key("resume"), do: "id"
+  defp session_key(_op), do: "session"
 
-    %{"result" => %{"subscription" => %{"id" => id}}} =
-      Client.request(socket, "c", "hub.subscriptions.create", params)
-
-    id
-  end
-
-  # The cases of an op that names a project, with a session of the user.
-  defp project_cases(own) do
-    [
-      {"hub.projects.update", %{"name" => "n"}},
-      {"hub.projects.update", %{"name" => ""}},
-      {"hub.projects.delete", %{}},
-      {"hub.projects.delete", %{"x" => 1}},
-      {"hub.records.update", %{"session" => own}},
-      {"hub.records.update", %{"session" => own, "title" => 7}},
-      {"hub.records.search", %{}},
-      {"hub.records.search", %{"limit" => 0}}
-    ]
-  end
-
-  defp token_cases, do: [{"hub.tokens.revoke", %{}}, {"hub.tokens.revoke", %{"x" => 1}}]
-
-  # The answers to the two requests are equal replies, errors with a code
-  # and a text, and the connection stays open.
+  # Equal error replies (code + text) and the connection stays open.
   defp same(socket, op, refused, missing) do
     got = request(socket, op, refused)
     want = request(socket, op, missing)
-    assert %{"ok" => false, "error" => %{"code" => _, "text" => _}} = got, op
+    assert match?(%{"ok" => false, "error" => %{"code" => _, "text" => _}}, got), op
     assert got == want, "#{op} #{inspect(Map.keys(refused))}: #{inspect([got, want])}"
   end
 
@@ -327,30 +256,21 @@ defmodule CodingAgent.Hub.RefusalTest do
     Client.res(socket, "r")
   end
 
-  defp open(port, token \\ nil) do
-    {:ok, socket} = Client.upgrade(port)
-    nonce = Client.challenge(socket)
-
-    hello =
-      case token do
-        nil -> Client.hello(nonce, @server_token)
-        _ -> Map.put(Client.hello(nonce, token), "token", hd(String.split(token, ".")))
-      end
-
-    Client.send_frame(socket, hello)
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    socket
-  end
-
   defp user(context, name) do
     {:ok, %{id: id}} = Hub.add_user(context.hub, name)
     {:ok, token} = Hub.create_token(context.hub, id, "laptop")
-    {id, open(context.port, token)}
+    {:ok, socket} = Client.upgrade(context.port)
+    hello = Map.put(Client.hello(Client.challenge(socket), token), "token", token_id(token))
+    Client.send_frame(socket, hello)
+    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
+    {id, socket}
   end
 
-  defp user_id(context, name) do
-    {:ok, users} = Hub.users(context.hub)
-    Enum.find_value(users, &(&1.name == name && &1.id))
+  defp token_id(token), do: hd(String.split(token, "."))
+
+  defp create_id(socket, op, params, key) do
+    %{"result" => %{^key => %{"id" => id}}} = Client.request(socket, "c", op, params)
+    id
   end
 
   defp start(socket) do
@@ -362,13 +282,6 @@ defmodule CodingAgent.Hub.RefusalTest do
   defp stopped(socket) do
     id = start(socket)
     %{"ok" => true} = Client.request(socket, "s", "stop", %{"session" => id})
-    id
-  end
-
-  defp project(socket) do
-    %{"result" => %{"project" => %{"id" => id}}} =
-      Client.request(socket, "p", "hub.projects.create", %{"name" => "theirs"})
-
     id
   end
 end

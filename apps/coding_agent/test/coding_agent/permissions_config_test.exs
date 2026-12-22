@@ -2,7 +2,10 @@ defmodule CodingAgent.PermissionsConfigTest do
   # Not async: `:approval_hook` on `:helyx_plugins` is global application env.
   use ExUnit.Case, async: false
 
-  import Helyx.Test.Events, only: [collect_until: 1]
+  import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]
+
+  alias Helyx.Message.ToolCall
+  alias Helyx.Provider.Fake
   alias Helyx.Session
 
   setup do
@@ -19,184 +22,74 @@ defmodule CodingAgent.PermissionsConfigTest do
   end
 
   @tag :tmp_dir
-  test "applies :approval_hook repo_root edit guard and rules in CodingAgent.Permissions", %{
-    tmp_dir: dir
-  } do
+  test "applies :approval_hook guard, rules, and defaults", %{tmp_dir: dir} do
     repo = Path.join(dir, "repo")
     outside = Path.join(dir, "outside.txt")
+    secret = Path.join(dir, "secret.txt")
     inside = Path.join(repo, "inside.txt")
+    readable = Path.join(repo, "readable.txt")
     File.mkdir_p!(repo)
-
-    Application.put_env(:helyx_plugins, :approval_hook,
-      repo_root: repo,
-      rules: [[tool: "bash", action: :deny]]
-    )
+    File.write!(readable, "hello")
+    File.write!(secret, "secret")
 
     core = __MODULE__.Core
     start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
 
-    outside_write = %Helyx.Message.ToolCall{
-      id: "w1",
-      name: "write",
-      arguments: %{"path" => outside, "content" => "nope"}
-    }
+    cases = [
+      %{
+        label: "repo_root edit guard and rules",
+        script: "guarded",
+        env: [repo_root: repo, rules: [[tool: "bash", action: :deny]]],
+        mode: :auto_accept_edits,
+        calls: [
+          call("w1", "write", %{"path" => outside, "content" => "nope"}),
+          call("w2", "write", %{"path" => inside, "content" => "ok"}),
+          call("b1", "bash", %{"command" => "echo hi"})
+        ],
+        expected: %{"w1" => true, "w2" => false, "b1" => true}
+      },
+      %{
+        label: ":bash_outside_repo independent of :default",
+        script: "bash_guard",
+        env: [repo_root: repo, bash_outside_repo: :deny, default: :allow],
+        mode: :full_access,
+        calls: [
+          call("bo1", "bash", %{"command" => "cat #{secret}"}),
+          call("bi1", "bash", %{"command" => "cat readable.txt"})
+        ],
+        expected: %{"bo1" => true, "bi1" => false}
+      },
+      %{
+        label: "configured :default overrides permission_mode",
+        script: "strict",
+        env: [repo_root: repo, default: :deny],
+        mode: :full_access,
+        calls: [call("r1", "read", %{"path" => readable})],
+        expected: %{"r1" => true}
+      }
+    ]
 
-    inside_write = %Helyx.Message.ToolCall{
-      id: "w2",
-      name: "write",
-      arguments: %{"path" => inside, "content" => "ok"}
-    }
-
-    denied_bash = %Helyx.Message.ToolCall{
-      id: "b1",
-      name: "bash",
-      arguments: %{"command" => "echo hi"}
-    }
-
-    :ok =
-      Helyx.Provider.Fake.script(core, "guarded", [
-        [outside_write, inside_write, denied_bash],
-        ["done"]
-      ])
-
-    {:ok, session} =
-      Session.start(core, model: "fake/guarded", permission_mode: :auto_accept_edits, cwd: repo)
-
-    {:ok, _, _} = Session.subscribe(session, answers: true)
-    :ok = Session.prompt(session, "go")
-    events = collect_until(:turn_end)
+    for c <- cases, do: run_case(core, repo, c)
 
     refute File.exists?(outside)
     assert File.read!(inside) == "ok"
-
-    assert Enum.any?(events, fn
-             %{
-               type: :tool_execution_end,
-               data: %{message: %{tool_call_id: "b1", is_error: true}}
-             } ->
-               true
-
-             _ ->
-               false
-           end)
-
-    assert Enum.any?(events, fn
-             %{
-               type: :tool_execution_end,
-               data: %{message: %{tool_call_id: "w1", is_error: true}}
-             } ->
-               true
-
-             _ ->
-               false
-           end)
   end
 
-  @tag :tmp_dir
-  test "enforces :bash_outside_repo independently of :default", %{
-    tmp_dir: dir
-  } do
-    repo = Path.join(dir, "repo")
-    inside = Path.join(repo, "inside.txt")
-    outside = Path.join(dir, "secret.txt")
-    File.mkdir_p!(repo)
-    File.write!(inside, "ok")
-    File.write!(outside, "secret")
-
-    Application.put_env(:helyx_plugins, :approval_hook,
-      repo_root: repo,
-      bash_outside_repo: :deny,
-      default: :allow
-    )
-
-    core = __MODULE__.BashOutsideCore
-    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
-
-    bash_out = %Helyx.Message.ToolCall{
-      id: "bo1",
-      name: "bash",
-      arguments: %{"command" => "cat #{outside}"}
-    }
-
-    bash_in = %Helyx.Message.ToolCall{
-      id: "bi1",
-      name: "bash",
-      arguments: %{"command" => "cat inside.txt"}
-    }
-
-    :ok = Helyx.Provider.Fake.script(core, "bash_guard", [[bash_out, bash_in], ["done"]])
-
-    {:ok, session} =
-      Session.start(core, model: "fake/bash_guard", permission_mode: :full_access, cwd: repo)
-
+  defp run_case(core, repo, c) do
+    Application.put_env(:helyx_plugins, :approval_hook, c.env)
+    :ok = Fake.script(core, c.script, [c.calls, ["done"]])
+    opts = [model: "fake/#{c.script}", permission_mode: c.mode, cwd: repo]
+    {:ok, session} = Session.start(core, opts)
     {:ok, _, _} = Session.subscribe(session, answers: true)
     :ok = Session.prompt(session, "go")
-    events = collect_until(:turn_end)
-
-    assert Enum.any?(events, fn
-             %{
-               type: :tool_execution_end,
-               data: %{message: %{tool_call_id: "bo1", is_error: true}}
-             } ->
-               true
-
-             _ ->
-               false
-           end)
-
-    assert Enum.any?(events, fn
-             %{
-               type: :tool_execution_end,
-               data: %{message: %{tool_call_id: "bi1", is_error: false}}
-             } ->
-               true
-
-             _ ->
-               false
-           end)
+    assert tool_errors(collect_until(:turn_end)) == c.expected, c.label
   end
 
-  @tag :tmp_dir
-  test "applies configured :default in CodingAgent.Permissions", %{
-    tmp_dir: dir
-  } do
-    repo = Path.join(dir, "repo")
-    inside = Path.join(repo, "inside.txt")
-    File.mkdir_p!(repo)
-    File.write!(inside, "hello")
+  defp call(id, name, args), do: %ToolCall{id: id, name: name, arguments: args}
 
-    Application.put_env(:helyx_plugins, :approval_hook,
-      repo_root: repo,
-      default: :deny
-    )
-
-    core = __MODULE__.DefaultsCore
-    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
-
-    read_call = %Helyx.Message.ToolCall{
-      id: "r1",
-      name: "read",
-      arguments: %{"path" => inside}
-    }
-
-    :ok = Helyx.Provider.Fake.script(core, "strict", [[read_call], ["done"]])
-
-    {:ok, session} =
-      Session.start(core, model: "fake/strict", permission_mode: :full_access, cwd: repo)
-
-    {:ok, _, _} = Session.subscribe(session, answers: true)
-    :ok = Session.prompt(session, "go")
-    events = collect_until(:turn_end)
-
-    assert Enum.any?(events, fn
-             %{
-               type: :tool_execution_end,
-               data: %{message: %{tool_call_id: "r1", is_error: true}}
-             } ->
-               true
-
-             _ ->
-               false
-           end)
+  defp tool_errors(events) do
+    events
+    |> of_type(:tool_execution_end)
+    |> Map.new(&{&1.message.tool_call_id, &1.message.is_error})
   end
 end
