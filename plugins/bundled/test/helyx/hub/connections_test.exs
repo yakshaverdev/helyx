@@ -29,13 +29,15 @@ defmodule Helyx.Hub.ConnectionsTest do
     %{hub: hub, port: WebSocket.port(transport)}
   end
 
-  defp open(port, token) do
+  defp open(port, token \\ nil) do
     {:ok, socket} = Client.upgrade(port)
-    nonce = Client.challenge(socket)
-    Client.send_frame(socket, Map.put(Client.hello(nonce, token), "token", token_id(token)))
+    Client.send_frame(socket, hello(Client.challenge(socket), token))
     {:frame, %{"type" => "welcome"}} = Client.recv(socket)
     socket
   end
+
+  defp hello(nonce, nil), do: Client.hello(nonce, @server_token)
+  defp hello(nonce, token), do: Map.put(Client.hello(nonce, token), "token", token_id(token))
 
   defp user(context, name) do
     {:ok, %{id: id}} = Hub.add_user(context.hub, name)
@@ -43,94 +45,101 @@ defmodule Helyx.Hub.ConnectionsTest do
     {id, token}
   end
 
-  defp open_server(port) do
-    {:ok, socket} = Client.upgrade(port)
-    Client.send_frame(socket, Client.hello(Client.challenge(socket), @server_token))
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    socket
-  end
-
   defp token_id(token), do: hd(String.split(token, "."))
-  defp req(socket, op, params), do: Client.request(socket, "r", op, params)
+  defp req(socket, op, params \\ %{}), do: Client.request(socket, "r", op, params)
 
-  test "an operator revoke closes the connection of the token at once, with a subscription open",
-       context do
-    {_ann, token} = user(context, "ann")
-    socket = open(context.port, token)
+  defp update(socket, id, fields),
+    do: req(socket, "hub.records.update", Map.put(fields, "session", id))
 
+  defp start_session(socket) do
     %{"result" => %{"session" => id}} =
       req(socket, "start", %{"cwd" => File.cwd!(), "model" => "fake/echo"})
 
+    id
+  end
+
+  defp start_shared(socket) do
+    id = start_session(socket)
+    %{"ok" => true} = update(socket, id, %{"visibility" => "hub"})
+    id
+  end
+
+  defp subscribe_as(port, token, id) do
+    socket = open(port, token)
     %{"ok" => true} = req(socket, "subscribe", %{"session" => id})
-
-    :ok = Hub.revoke_token(context.hub, token_id(token))
-    assert {:close, 4403} = Client.until_close(socket)
+    socket
   end
 
-  test "a remove of a user closes its connections", context do
-    {ann, token} = user(context, "ann")
-    {:ok, phone} = Hub.create_token(context.hub, ann, "phone")
-    sockets = [open(context.port, token), open(context.port, phone)]
-    :ok = Hub.remove_user(context.hub, ann)
-    for socket <- sockets, do: assert({:close, 4403} = Client.until_close(socket))
-  end
-
-  test "a revoke over the wire of another token of the user closes the connection of that token",
+  test "token revoke and user removal close target connections and shared-record readers",
        context do
     {ann, laptop} = user(context, "ann")
-    {:ok, phone} = Hub.create_token(context.hub, ann, "phone")
-    on_laptop = open(context.port, laptop)
-    on_phone = open(context.port, phone)
+    socket = open(context.port, laptop)
+    %{"ok" => true} = req(socket, "subscribe", %{"session" => start_session(socket)})
+    :ok = Hub.revoke_token(context.hub, token_id(laptop))
+    assert Client.until_close(socket) == {:close, 4403}
 
-    assert %{"ok" => true} = req(on_laptop, "hub.tokens.revoke", %{"token" => token_id(phone)})
-    assert {:close, 4403} = Client.until_close(on_phone)
-    assert %{"ok" => true} = req(on_laptop, "hub.me", %{})
+    {:ok, peer_a} = Hub.create_token(context.hub, ann, "desktop")
+    {:ok, peer_b} = Hub.create_token(context.hub, ann, "phone")
+    on_a = open(context.port, peer_a)
+    on_b = open(context.port, peer_b)
+
+    assert %{"ok" => true} = req(on_a, "hub.tokens.revoke", %{"token" => token_id(peer_b)})
+    assert Client.until_close(on_b) == {:close, 4403}
+    assert %{"ok" => true} = req(on_a, "hub.me")
+
+    Client.send_request(on_a, "1", "hub.tokens.revoke", %{"token" => token_id(peer_a)})
+    assert Client.recv(on_a) == {:close, 4403}
+
+    {:ok, t1} = Hub.create_token(context.hub, ann, "tab")
+    {:ok, t2} = Hub.create_token(context.hub, ann, "watch")
+    sockets = [open(context.port, t1), open(context.port, t2)]
+    :ok = Hub.remove_user(context.hub, ann)
+    for s <- sockets, do: assert(Client.until_close(s) == {:close, 4403})
+
+    {bob_id, bob_token} = user(context, "bob")
+    {_carol, carol_token} = user(context, "carol")
+    id = start_shared(open(context.port, bob_token))
+    carol = subscribe_as(context.port, carol_token, id)
+    owner = open(context.port)
+
+    :ok = Hub.remove_user(context.hub, bob_id)
+    assert Client.until_close(carol) == {:close, 4403}
+    assert %{"ok" => true} = req(owner, "hub.me")
   end
 
-  test "a hub record made private, then deleted: the readers close, the owner stays", context do
+  test "hub record privacy/delete closes readers; failed proof, benign updates, and drops",
+       context do
     {_ann, ann_token} = user(context, "ann")
     {_bob, bob_token} = user(context, "bob")
+
+    {:ok, bad} = Client.upgrade(context.port)
+    nonce = Client.challenge(bad)
+    Client.send_frame(bad, Map.put(Client.hello(nonce, "wrong"), "token", token_id(ann_token)))
+    assert Client.recv(bad) == {:close, 4401}
+    Events.wait_until(fn -> :sys.get_state(context.hub).connections == %{} end)
+
     ann = open(context.port, ann_token)
-
-    %{"result" => %{"session" => id}} =
-      req(ann, "start", %{"cwd" => File.cwd!(), "model" => "fake/echo"})
-
-    %{"ok" => true} = req(ann, "hub.records.update", %{"session" => id, "visibility" => "hub"})
-
     bob = open(context.port, bob_token)
-    %{"ok" => true} = req(bob, "subscribe", %{"session" => id})
+    id = start_session(ann)
+    %{"ok" => true} = update(ann, id, %{"title" => "t"})
+    assert %{"ok" => true} = req(bob, "hub.me")
 
-    assert %{"ok" => true} =
-             req(ann, "hub.records.update", %{"session" => id, "visibility" => "private"})
+    Events.wait_until(fn -> map_size(:sys.get_state(context.hub).connections) == 2 end)
+    :gen_tcp.close(bob)
+    Events.wait_until(fn -> map_size(:sys.get_state(context.hub).connections) == 1 end)
 
-    assert {:close, 4403} = Client.until_close(bob)
-    assert %{"ok" => true} = req(ann, "hub.me", %{})
+    %{"ok" => true} = update(ann, id, %{"visibility" => "hub"})
+    bob = subscribe_as(context.port, bob_token, id)
+    assert %{"ok" => true} = update(ann, id, %{"visibility" => "private"})
+    assert Client.until_close(bob) == {:close, 4403}
+    assert %{"ok" => true} = req(ann, "hub.me")
 
-    %{"ok" => true} = req(ann, "hub.records.update", %{"session" => id, "visibility" => "hub"})
+    %{"ok" => true} = update(ann, id, %{"visibility" => "hub"})
     bob = open(context.port, bob_token)
     %{"ok" => true} = req(bob, "hub.records.get", %{"session" => id})
     assert %{"ok" => true} = req(ann, "hub.records.delete", %{"session" => id})
-    assert {:close, 4403} = Client.until_close(bob)
-    assert %{"ok" => true} = req(ann, "hub.me", %{})
-  end
-
-  test "a remove of the owner of a hub record closes its readers; the default owner stays",
-       context do
-    {ann_id, ann_token} = user(context, "ann")
-    {_bob, bob_token} = user(context, "bob")
-    ann = open(context.port, ann_token)
-
-    %{"result" => %{"session" => id}} =
-      req(ann, "start", %{"cwd" => File.cwd!(), "model" => "fake/echo"})
-
-    %{"ok" => true} = req(ann, "hub.records.update", %{"session" => id, "visibility" => "hub"})
-    bob = open(context.port, bob_token)
-    %{"ok" => true} = req(bob, "subscribe", %{"session" => id})
-    owner = open_server(context.port)
-
-    :ok = Hub.remove_user(context.hub, ann_id)
-    assert {:close, 4403} = Client.until_close(bob)
-    assert %{"ok" => true} = req(owner, "hub.me", %{})
+    assert Client.until_close(bob) == {:close, 4403}
+    assert %{"ok" => true} = req(ann, "hub.me")
   end
 
   # A store that fails one read of a record after the flag of the test is set.
@@ -158,56 +167,14 @@ defmodule Helyx.Hub.ConnectionsTest do
     {_ann, ann_token} = user(context, "ann")
     {_bob, bob_token} = user(context, "bob")
     ann = open(context.port, ann_token)
-
-    %{"result" => %{"session" => id}} =
-      req(ann, "start", %{"cwd" => File.cwd!(), "model" => "fake/echo"})
-
-    %{"ok" => true} = req(ann, "hub.records.update", %{"session" => id, "visibility" => "hub"})
-    bob = open(context.port, bob_token)
-    %{"ok" => true} = req(bob, "subscribe", %{"session" => id})
+    id = start_shared(ann)
+    bob = subscribe_as(context.port, bob_token, id)
 
     %{db: db} = :sys.get_state(context.hub)
     :persistent_term.put({FailOnce, db}, true)
 
-    assert %{"ok" => true} =
-             req(ann, "hub.records.update", %{"session" => id, "visibility" => "private"})
-
-    assert {:close, 4403} = Client.until_close(bob)
-    assert %{"ok" => true} = req(ann, "hub.me", %{})
-  end
-
-  test "a revoke of the token of the connection closes it before any reply", context do
-    {_ann, token} = user(context, "ann")
-    socket = open(context.port, token)
-    Client.send_request(socket, "1", "hub.tokens.revoke", %{"token" => token_id(token)})
-    assert {:close, 4403} = Client.recv(socket)
-  end
-
-  test "a connection whose proof fails leaves no entry", context do
-    {_ann, token} = user(context, "ann")
-    {:ok, socket} = Client.upgrade(context.port)
-    nonce = Client.challenge(socket)
-    hello = Map.put(Client.hello(nonce, "wrong"), "token", token_id(token))
-    Client.send_frame(socket, hello)
-    assert {:close, 4401} = Client.recv(socket)
-    Events.wait_until(fn -> :sys.get_state(context.hub).connections == %{} end)
-  end
-
-  test "a change that takes no access closes nothing; a closed connection leaves the set",
-       context do
-    {_ann, ann_token} = user(context, "ann")
-    {_bob, bob_token} = user(context, "bob")
-    ann = open(context.port, ann_token)
-    bob = open(context.port, bob_token)
-
-    %{"result" => %{"session" => id}} =
-      req(ann, "start", %{"cwd" => File.cwd!(), "model" => "fake/echo"})
-
-    %{"ok" => true} = req(ann, "hub.records.update", %{"session" => id, "title" => "t"})
-    assert %{"ok" => true} = req(bob, "hub.me", %{})
-
-    Events.wait_until(fn -> map_size(:sys.get_state(context.hub).connections) == 2 end)
-    :gen_tcp.close(bob)
-    Events.wait_until(fn -> map_size(:sys.get_state(context.hub).connections) == 1 end)
+    assert %{"ok" => true} = update(ann, id, %{"visibility" => "private"})
+    assert Client.until_close(bob) == {:close, 4403}
+    assert %{"ok" => true} = req(ann, "hub.me")
   end
 end

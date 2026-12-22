@@ -1,12 +1,12 @@
 defmodule Helyx.Hub.SubscriptionsTest do
-  # The event subscriptions of a Hub (`docs/features/hub.md`, decision 17):
-  # the API and the wire, the secret once, the caps, and access. The
-  # webhook endpoint is in `webhook_test.exs`.
+  # Event subscriptions of a Hub (`docs/features/hub.md`, decision 17):
+  # API and wire, secret once, caps, and access. Webhook endpoint is in `webhook_test.exs`.
   use ExUnit.Case, async: true
 
   import Helyx.Test.HubWake, only: [serve: 1, user: 2, start: 1]
 
   alias Helyx.Hub
+  alias Helyx.Hub.Store.SQLite
   alias Helyx.Test.WireClient, as: Client
 
   @moduletag :tmp_dir
@@ -15,201 +15,153 @@ defmodule Helyx.Hub.SubscriptionsTest do
   @max_template 16_384
 
   defp template, do: %{"prompt" => "A webhook said: {{payload}}", "label" => "github"}
+  defp req(socket, op, params), do: Client.request(socket, "r", op, params)
+  defp sub_req(socket, op, params \\ %{}), do: req(socket, "hub.subscriptions." <> op, params)
 
   defp create(socket, session, fields \\ %{}) do
-    params = Map.merge(%{"session" => session}, Map.merge(template(), fields))
-    Client.request(socket, "c", "hub.subscriptions.create", params)
+    params = template() |> Map.put("session", session) |> Map.merge(fields)
+    sub_req(socket, "create", params)
   end
 
-  defp code(%{"error" => %{"code" => code}}), do: code
+  defp outcome(%{"ok" => true}), do: :ok
+  defp outcome(%{"error" => %{"code" => code}}), do: code
 
-  test "create returns the secret once; no listing holds it; delete ends it", context do
-    context = serve(context)
-    {ann, ann_socket} = user(context, "ann")
-    session = start(ann_socket)
+  describe "Hub subscriptions" do
+    setup context, do: serve(context)
 
-    {:ok, created} = Hub.subscribe(context.hub, ann, Map.put(template(), "session", session))
+    test "create returns secret once, lists omit it, delete ends it, and cap is 16/session",
+         context do
+      {ann, ann_socket} = user(context, "ann")
+      session = start(ann_socket)
+      {:ok, created} = Hub.subscribe(context.hub, ann, Map.put(template(), "session", session))
 
-    assert %{secret: secret, path: path, subscription: subscription} = created
-    assert byte_size(secret) == 43
-    assert path == "/hooks/" <> subscription.id
-    assert subscription.session == session
-    assert subscription.label == "github"
+      assert %{secret: secret, path: path, subscription: sub} = created
+      assert byte_size(secret) == 43
+      assert path == "/hooks/" <> sub.id
+      assert {sub.session, sub.label} == {session, "github"}
 
-    # The API listing has no secret.
-    {:ok, [listed]} = Hub.subscriptions(context.hub, ann, nil)
-    assert listed.id == subscription.id
-    refute Map.has_key?(listed, :secret)
+      {:ok, [listed]} = Hub.subscriptions(context.hub, ann, nil)
+      assert listed.id == sub.id
+      refute Map.has_key?(listed, :secret)
 
-    # The wire create reply holds it once, and the wire list never does.
-    {_bob, socket} = user(context, "bob")
+      {_bob, socket} = user(context, "bob")
+      bob_session = start(socket)
 
-    assert %{"result" => %{"secret" => wire_secret, "path" => wire_path}} =
-             Client.request(socket, "c", "hub.subscriptions.create", %{
-               "session" => start(socket),
-               "prompt" => "{{payload}}"
-             })
+      assert %{"result" => %{"secret" => wire_secret, "path" => wire_path}} =
+               sub_req(socket, "create", %{"session" => bob_session, "prompt" => "{{payload}}"})
 
-    assert byte_size(wire_secret) == 43
-    assert wire_path =~ "/hooks/"
+      assert byte_size(wire_secret) == 43
+      assert wire_path =~ "/hooks/"
 
-    assert %{"result" => %{"subscriptions" => items}} =
-             Client.request(socket, "r", "hub.subscriptions.list", %{})
+      assert %{"result" => %{"subscriptions" => [%{"id" => id} = item]}} = sub_req(socket, "list")
+      refute Map.has_key?(item, "secret")
+      assert %{"result" => %{}} = sub_req(socket, "delete", %{"subscription" => id})
+      assert %{"result" => %{"subscriptions" => []}} = sub_req(socket, "list")
+      assert outcome(sub_req(socket, "delete", %{"subscription" => id})) == "unknown_subscription"
 
-    assert length(items) == 1
-    refute Enum.any?(items, &Map.has_key?(&1, "secret"))
+      for _ <- 1..16, do: assert(outcome(create(socket, bob_session)) == :ok)
+      assert outcome(create(socket, bob_session)) == "too_many_event_subscriptions"
+      assert outcome(create(socket, start(socket))) == :ok
+    end
 
-    assert %{"result" => %{}} =
-             Client.request(socket, "r", "hub.subscriptions.delete", %{
-               "subscription" => hd(items)["id"]
-             })
+    test "template and label bounds: one placeholder, 1..16,384 bytes, label 0..64", context do
+      {_ann, socket} = user(context, "ann")
+      session = start(socket)
+      p = &String.duplicate("p", &1)
+      l = &String.duplicate("l", &1)
+      bad = "bad_params"
+      large = "text_too_large"
 
-    assert %{"result" => %{"subscriptions" => []}} =
-             Client.request(socket, "r", "hub.subscriptions.list", %{})
+      cases = [
+        {"bare placeholder", %{"prompt" => "{{payload}}"}, :ok},
+        {"max ascii prompt", %{"prompt" => p.(@max_template - 12) <> "{{payload}}"}, :ok},
+        {"max multibyte prompt", %{"prompt" => p.(@max_template - 15) <> "é{{payload}}"}, :ok},
+        {"empty label", %{"label" => ""}, :ok},
+        {"max label", %{"label" => l.(64)}, :ok},
+        {"empty prompt", %{"prompt" => ""}, bad},
+        {"no placeholder", %{"prompt" => "no placeholder"}, bad},
+        {"two placeholders", %{"prompt" => "{{payload}}{{payload}}"}, bad},
+        {"non-string prompt", %{"prompt" => 7}, bad},
+        {"label over 64", %{"label" => l.(65)}, bad},
+        {"label newline", %{"label" => "line\nbreak"}, bad},
+        {"non-string label", %{"label" => 7}, bad},
+        {"extra param", %{"extra" => 1}, bad},
+        {"prompt over max", %{"prompt" => p.(@max_template + 1) <> "{{payload}}"}, large},
+        {"multibyte over max", %{"prompt" => p.(@max_template - 1) <> "é{{payload}}"}, large}
+      ]
 
-    assert code(
-             Client.request(socket, "r", "hub.subscriptions.delete", %{
-               "subscription" => hd(items)["id"]
-             })
-           ) == "unknown_subscription"
-  end
+      for {label, fields, expected} <- cases do
+        assert outcome(create(socket, session, fields)) == expected, label
+      end
+    end
 
-  test "the template bounds: one placeholder, 1 to 16,384 bytes, a label of 0 to 64", context do
-    context = serve(context)
-    {_ann, socket} = user(context, "ann")
-    session = start(socket)
-    ok = &assert(%{"ok" => true} = create(socket, session, &1))
-    bad = &assert(code(create(socket, session, &1)) == "bad_params", inspect(&1))
+    test "a session of another user: refused as missing, forbidden when shared", context do
+      {_ann, ann} = user(context, "ann")
+      {_bob, bob} = user(context, "bob")
+      private = start(ann)
+      shared = start(ann)
 
-    ok.(%{"prompt" => "{{payload}}"})
-    ok.(%{"prompt" => String.duplicate("p", @max_template - 12) <> "{{payload}}"})
-    ok.(%{"prompt" => String.duplicate("p", @max_template - 15) <> "é{{payload}}"})
-    bad.(%{"prompt" => ""})
-    bad.(%{"prompt" => "no placeholder"})
-    bad.(%{"prompt" => "{{payload}}{{payload}}"})
-    bad.(%{"prompt" => 7})
-    bad.(%{"label" => String.duplicate("l", 65)})
-    bad.(%{"label" => "line\nbreak"})
-    bad.(%{"label" => 7})
-    bad.(%{"extra" => 1})
+      %{"ok" => true} =
+        req(ann, "hub.records.update", %{"session" => shared, "visibility" => "hub"})
 
-    ok.(%{"label" => ""})
-    ok.(%{"label" => String.duplicate("l", 64)})
+      assert create(bob, private)["error"] == create(bob, @missing)["error"]
+      assert outcome(create(bob, private)) == "session_not_found"
 
-    over =
-      create(socket, session, %{
-        "prompt" => String.duplicate("p", @max_template + 1) <> "{{payload}}"
-      })
+      assert sub_req(bob, "list", %{"session" => private})["error"] ==
+               sub_req(bob, "list", %{"session" => @missing})["error"]
 
-    assert code(over) == "text_too_large"
+      assert outcome(create(bob, shared)) == "forbidden"
 
-    multibyte =
-      create(socket, session, %{
-        "prompt" => String.duplicate("p", @max_template - 1) <> "é{{payload}}"
-      })
+      assert %{"result" => %{"subscriptions" => []}} =
+               sub_req(bob, "list", %{"session" => shared})
 
-    assert code(multibyte) == "text_too_large"
-  end
+      %{"result" => %{"subscription" => %{"id" => id}}} = create(ann, private)
+      assert outcome(sub_req(bob, "delete", %{"subscription" => id})) == "unknown_subscription"
+      assert outcome(create(bob, private, %{"prompt" => "no placeholder"})) == "bad_params"
+      assert outcome(create(bob, @missing, %{"prompt" => "no placeholder"})) == "bad_params"
+    end
 
-  test "16 subscriptions of a session", context do
-    context = serve(context)
-    {_ann, socket} = user(context, "ann")
-    session = start(socket)
-    for _ <- 1..16, do: %{"ok" => true} = create(socket, session)
-    assert code(create(socket, session)) == "too_many_event_subscriptions"
-    # Another session has room.
-    assert %{"ok" => true} = create(socket, start(socket))
+    test "Hub API subscribe/subscriptions/unsubscribe rules and exit timeout", context do
+      {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+      params = Map.put(template(), "session", session.id)
+
+      assert {:ok, %{subscription: %{session: session_id, pending: false}, secret: secret}} =
+               Hub.subscribe(context.hub, context.owner, params)
+
+      assert session_id == session.id
+      assert byte_size(secret) == 43
+
+      {:ok, %{id: ann}} = Hub.add_user(context.hub, "ann")
+      assert Hub.subscribe(context.hub, ann, params) == {:error, :session_not_found}
+      assert Hub.subscribe(context.hub, "nobody", params) == {:error, :unknown_user}
+
+      assert Hub.subscribe(context.hub, context.owner, %{params | "prompt" => "x"}) ==
+               {:error, :bad_params}
+
+      assert Hub.unsubscribe(context.hub, ann, @missing) == {:error, :unknown_subscription}
+
+      :ok = stop_supervised(Helyx.Transport.WebSocket)
+      :ok = stop_supervised(:hub)
+      assert Hub.subscribe(context.hub, "anyone", params) == {:error, :timeout}
+      assert Hub.subscriptions(context.hub, "anyone", nil) == {:error, :timeout}
+      assert Hub.unsubscribe(context.hub, "anyone", @missing) == {:error, :timeout}
+    end
   end
 
   test "the store counts 256 subscriptions of a user across sessions" do
-    {:ok, db} = Helyx.Hub.Store.SQLite.open(path: nil)
-
-    :ok =
-      Helyx.Hub.Store.SQLite.add_user(db, %{id: "u1", name: "u", created_at: 1}, 64, :infinity)
+    {:ok, db} = SQLite.open(path: nil)
+    :ok = SQLite.add_user(db, %{id: "u1", name: "u", created_at: 1}, 64, :infinity)
+    base = %{owner: "u1", template: "{{payload}}", label: "", last_at: nil, last_outcome: nil}
 
     row = fn n ->
-      %{
-        id: "s#{n}",
-        owner: "u1",
-        session_id: "session#{n}",
-        template: "{{payload}}",
-        label: "",
-        secret: "secret#{n}",
-        created_at: n,
-        last_at: nil,
-        last_outcome: nil
-      }
+      Map.merge(base, %{id: "s#{n}", session_id: "session#{n}", secret: "sec#{n}", created_at: n})
     end
 
-    for n <- 1..2,
-        do: :ok = Helyx.Hub.Store.SQLite.put_subscription(db, row.(n), 16, 2, :infinity)
+    for n <- 1..2, do: :ok = SQLite.put_subscription(db, row.(n), 16, 2, :infinity)
 
-    assert Helyx.Hub.Store.SQLite.put_subscription(db, row.(3), 16, 2, :infinity) ==
+    assert SQLite.put_subscription(db, row.(3), 16, 2, :infinity) ==
              {:error, :too_many_event_subscriptions}
 
-    :ok = Helyx.Hub.Store.SQLite.close(db)
-  end
-
-  test "a session of another user: refused as a missing one, forbidden when shared", context do
-    context = serve(context)
-    {_ann, ann} = user(context, "ann")
-    {_bob, bob} = user(context, "bob")
-    private = start(ann)
-    shared = start(ann)
-
-    %{"ok" => true} =
-      Client.request(ann, "r", "hub.records.update", %{"session" => shared, "visibility" => "hub"})
-
-    assert create(bob, private)["error"] == create(bob, @missing)["error"]
-    assert code(create(bob, private)) == "session_not_found"
-
-    assert Client.request(bob, "r", "hub.subscriptions.list", %{"session" => private})["error"] ==
-             Client.request(bob, "r", "hub.subscriptions.list", %{"session" => @missing})["error"]
-
-    assert code(create(bob, shared)) == "forbidden"
-
-    # A reader of a shared session lists no subscription of its owner.
-    assert %{"result" => %{"subscriptions" => []}} =
-             Client.request(bob, "r", "hub.subscriptions.list", %{"session" => shared})
-
-    %{"result" => %{"subscription" => %{"id" => id}}} = create(ann, private)
-
-    assert code(Client.request(bob, "r", "hub.subscriptions.delete", %{"subscription" => id})) ==
-             "unknown_subscription"
-
-    # The same bad params for an object of another user and a missing one.
-    assert code(create(bob, private, %{"prompt" => "no placeholder"})) == "bad_params"
-    assert code(create(bob, @missing, %{"prompt" => "no placeholder"})) == "bad_params"
-  end
-
-  test "Hub.subscribe/3: the rules of hub.subscriptions.create for a user", context do
-    context = serve(context)
-    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
-    {:ok, [%{id: owner}]} = Hub.users(context.hub)
-    params = Map.put(template(), "session", session.id)
-
-    assert {:ok, %{subscription: %{session: session_id, pending: false}, secret: secret}} =
-             Hub.subscribe(context.hub, owner, params)
-
-    assert session_id == session.id
-    assert byte_size(secret) == 43
-
-    {:ok, %{id: ann}} = Hub.add_user(context.hub, "ann")
-    assert Hub.subscribe(context.hub, ann, params) == {:error, :session_not_found}
-    assert Hub.subscribe(context.hub, "nobody", params) == {:error, :unknown_user}
-    assert Hub.subscribe(context.hub, owner, %{params | "prompt" => "x"}) == {:error, :bad_params}
-    assert Hub.unsubscribe(context.hub, ann, "AAAAAAAAAAAA") == {:error, :unknown_subscription}
-  end
-
-  test "an exit of the Hub call of subscribe, subscriptions, or unsubscribe is a timeout",
-       context do
-    context = serve(context)
-    params = Map.put(template(), "session", @missing)
-    :ok = stop_supervised(Helyx.Transport.WebSocket)
-    :ok = stop_supervised(:hub)
-
-    assert Hub.subscribe(context.hub, "anyone", params) == {:error, :timeout}
-    assert Hub.subscriptions(context.hub, "anyone", nil) == {:error, :timeout}
-    assert Hub.unsubscribe(context.hub, "anyone", @missing) == {:error, :timeout}
+    :ok = SQLite.close(db)
   end
 end

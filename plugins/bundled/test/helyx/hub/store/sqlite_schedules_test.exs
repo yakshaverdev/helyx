@@ -3,78 +3,41 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
 
   alias Helyx.Hub.Store.SQLite
 
-  defp user(name),
-    do: %{id: name <> String.duplicate("x", 12 - byte_size(name)), name: name, created_at: 1}
+  @sched_base %{prompt: "p", every: nil, run: 0, last_at: nil, last_outcome: nil, created_at: 1}
+  @sub_base %{session_id: "S", template: "{{payload}}", label: "", secret: "s", created_at: 1}
 
-  defp schedule(id, owner, session, next_try_at \\ 100) do
-    %{
-      id: id,
-      owner: user(owner).id,
-      session_id: session,
-      prompt: "p",
-      at: next_try_at,
-      every: nil,
-      run: 0,
-      delivery_id: "d" <> id,
-      due_at: next_try_at,
-      next_try_at: next_try_at,
-      last_at: nil,
-      last_outcome: nil,
-      created_at: 1,
-      subscription_id: nil
-    }
+  defp uid(name), do: name <> String.duplicate("x", 12 - byte_size(name))
+  defp user(name), do: %{id: uid(name), name: name, created_at: 1}
+
+  defp schedule(id, owner, session, at \\ 100, extra \\ %{}) do
+    base = %{id: id, owner: uid(owner), session_id: session, delivery_id: "d" <> id}
+    times = %{at: at, due_at: at, next_try_at: at, subscription_id: nil}
+    @sched_base |> Map.merge(base) |> Map.merge(times) |> Map.merge(extra)
   end
 
-  defp subscription(id, owner, session \\ "S") do
-    %{
-      id: id,
-      owner: user(owner).id,
-      session_id: session,
-      template: "{{payload}}",
-      label: "",
-      secret: "secret",
-      created_at: 1,
-      last_at: nil,
-      last_outcome: nil
-    }
+  defp put_sub(db, id) do
+    sub = Map.merge(@sub_base, %{id: id, owner: uid("a"), last_at: nil, last_outcome: nil})
+    SQLite.put_subscription(db, sub, 16, 256, :infinity)
   end
 
-  defp delivery(id, subscription_id, owner, created_at) do
-    %{
-      id: id,
-      subscription_id: subscription_id,
-      owner: user(owner).id,
-      session_id: "S",
-      prompt: "p",
-      at: created_at,
-      every: nil,
-      run: 0,
-      delivery_id: "x" <> id,
-      due_at: created_at,
-      next_try_at: created_at,
-      last_at: nil,
-      last_outcome: nil,
-      created_at: created_at
-    }
+  defp put_sched(db, row, {per_session, per_user} \\ {16, 256}),
+    do: SQLite.put_schedule(db, row, per_session, per_user, :infinity)
+
+  defp update_sched(db, id, expect, changes),
+    do: SQLite.update_schedule(db, id, expect, changes, :infinity)
+
+  defp put_deliv(db, id, sub, at, rate \\ 60) do
+    extra = %{subscription_id: sub, delivery_id: "x" <> id, created_at: at}
+    SQLite.put_delivery(db, schedule(id, "a", "S", at, extra), 16, rate, 3_600, at, :infinity)
   end
 
-  defp end_delivery(db, id) do
-    :ok =
-      SQLite.update_schedule(
-        db,
-        id,
-        %{run: 0},
-        %{delivery_id: nil, due_at: nil, next_try_at: nil, last_outcome: "delivered"},
-        :infinity
-      )
+  defp end_row(db, id, outcome \\ "delivered") do
+    changes = %{delivery_id: nil, due_at: nil, next_try_at: nil, last_outcome: outcome}
+    update_sched(db, id, %{run: 0}, changes)
   end
 
-  # The rows of a query, on the connection inside the handle of the store.
-  defp count(%{db: db}, sql, args) do
-    {:ok, stmt} = Exqlite.Sqlite3.prepare(db, sql)
-    :ok = Exqlite.Sqlite3.bind(stmt, args)
-    {:ok, [[n]]} = Exqlite.Sqlite3.fetch_all(db, stmt)
-    :ok = Exqlite.Sqlite3.release(db, stmt)
+  defp count(db, sql) do
+    {:ok, [n]} = SQLite.Query.one(db, sql, [])
     n
   end
 
@@ -85,189 +48,106 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
     %{db: db}
   end
 
-  test "the caps of a session and of a user hold in one step", %{db: db} do
-    :ok = SQLite.put_schedule(db, schedule("s1", "a", "S1"), 2, 3, :infinity)
-    :ok = SQLite.put_schedule(db, schedule("s2", "a", "S1"), 2, 3, :infinity)
-    # At the cap of the session, one under the cap of the user.
-    assert SQLite.put_schedule(db, schedule("s3", "a", "S1"), 2, 3, :infinity) ==
-             {:error, :too_many_schedules}
+  test "put_schedule enforces session and user caps atomically", %{db: db} do
+    :ok = put_sched(db, schedule("s1", "a", "S1"), {2, 3})
+    :ok = put_sched(db, schedule("s2", "a", "S1"), {2, 3})
+    assert put_sched(db, schedule("s3", "a", "S1"), {2, 3}) == {:error, :too_many_schedules}
 
-    :ok = SQLite.put_schedule(db, schedule("s3", "a", "S2"), 2, 3, :infinity)
-    # At the cap of the user.
-    assert SQLite.put_schedule(db, schedule("s4", "a", "S3"), 2, 3, :infinity) ==
-             {:error, :too_many_schedules}
+    :ok = put_sched(db, schedule("s3", "a", "S2"), {2, 3})
+    assert put_sched(db, schedule("s4", "a", "S3"), {2, 3}) == {:error, :too_many_schedules}
 
-    # The rows of another user count toward the cap of the session, not the user.
-    assert SQLite.put_schedule(db, schedule("s4", "b", "S1"), 2, 3, :infinity) ==
-             {:error, :too_many_schedules}
+    # Another user's rows count toward the session cap, not their own user cap.
+    assert put_sched(db, schedule("s4", "b", "S1"), {2, 3}) == {:error, :too_many_schedules}
+    :ok = put_sched(db, schedule("s4", "b", "S3"), {2, 3})
 
-    :ok = SQLite.put_schedule(db, schedule("s4", "b", "S3"), 2, 3, :infinity)
-
-    assert {:ok, [%{id: "s1"}, %{id: "s2"}, %{id: "s3"}]} =
-             SQLite.schedules(db, user("a").id, nil)
-
-    assert {:ok, [%{id: "s3"}]} = SQLite.schedules(db, user("a").id, "S2")
-    assert {:ok, []} = SQLite.schedules(db, user("b").id, "S1")
+    assert {:ok, [%{id: "s1"}, %{id: "s2"}, %{id: "s3"}]} = SQLite.schedules(db, uid("a"), nil)
+    assert {:ok, [%{id: "s3"}]} = SQLite.schedules(db, uid("a"), "S2")
+    assert {:ok, []} = SQLite.schedules(db, uid("b"), "S1")
   end
 
-  test "an ended row of another user does not count toward the cap of the session", %{db: db} do
-    :ok = SQLite.put_schedule(db, schedule("s1", "a", "S1"), 1, 3, :infinity)
-    # A pending row of the user who owned the session before counts.
-    assert SQLite.put_schedule(db, schedule("s2", "b", "S1"), 1, 3, :infinity) ==
-             {:error, :too_many_schedules}
+  test "an ended row counts for its own owner but not another user's session cap", %{db: db} do
+    :ok = put_sched(db, schedule("s1", "a", "S1"), {1, 3})
+    assert put_sched(db, schedule("s2", "b", "S1"), {1, 3}) == {:error, :too_many_schedules}
 
-    ended = %{delivery_id: nil, due_at: nil, next_try_at: nil, last_outcome: "refused"}
-    :ok = SQLite.update_schedule(db, "s1", %{run: 0}, ended, :infinity)
-    :ok = SQLite.put_schedule(db, schedule("s2", "b", "S1"), 1, 3, :infinity)
-    # The ended row still counts for its own user.
-    assert SQLite.put_schedule(db, schedule("s3", "a", "S1"), 1, 3, :infinity) ==
-             {:error, :too_many_schedules}
+    :ok = end_row(db, "s1", "refused")
+    :ok = put_sched(db, schedule("s2", "b", "S1"), {1, 3})
+    assert put_sched(db, schedule("s3", "a", "S1"), {1, 3}) == {:error, :too_many_schedules}
   end
 
-  test "a delete is scoped to its owner; a user removed takes its schedules", %{db: db} do
-    :ok = SQLite.put_schedule(db, schedule("s1", "a", "S1"), 16, 256, :infinity)
-    assert SQLite.delete_schedule(db, user("b").id, "s1", :infinity) == {:error, :not_found}
+  test "delete_schedule is owner-scoped and remove_user cascades", %{db: db} do
+    :ok = put_sched(db, schedule("s1", "a", "S1"))
+    assert SQLite.delete_schedule(db, uid("b"), "s1", :infinity) == {:error, :not_found}
     assert {:ok, %{id: "s1"}} = SQLite.schedule(db, "s1")
-    assert SQLite.delete_schedule(db, user("a").id, "s1", :infinity) == :ok
+    assert SQLite.delete_schedule(db, uid("a"), "s1", :infinity) == :ok
     assert SQLite.schedule(db, "s1") == {:error, :not_found}
 
-    :ok = SQLite.put_schedule(db, schedule("s2", "a", "S1"), 16, 256, :infinity)
-    :ok = SQLite.remove_user(db, user("a").id, :infinity)
+    :ok = put_sched(db, schedule("s2", "a", "S1"))
+    :ok = SQLite.remove_user(db, uid("a"), :infinity)
     assert SQLite.schedule(db, "s2") == {:error, :not_found}
   end
 
-  test "due: the rows whose next try has come, oldest first, at most the limit", %{db: db} do
-    for {id, at} <- [{"s1", 30}, {"s2", 10}, {"s3", 20}, {"s4", 41}] do
-      :ok = SQLite.put_schedule(db, schedule(id, "a", "S" <> id, at), 16, 256, :infinity)
-    end
+  test "due returns oldest rows up to now within limit and skips nil next_try_at", %{db: db} do
+    for {id, at} <- [{"s1", 30}, {"s2", 10}, {"s3", 20}, {"s4", 41}],
+        do: :ok = put_sched(db, schedule(id, "a", "S" <> id, at))
 
-    :ok =
-      SQLite.put_schedule(db, %{schedule("s5", "a", "S5") | next_try_at: nil}, 16, 256, :infinity)
-
+    :ok = put_sched(db, schedule("s5", "a", "S5", 100, %{next_try_at: nil}))
     assert {:ok, [%{id: "s2"}, %{id: "s3"}, %{id: "s1"}]} = SQLite.due(db, 40, 64)
     assert {:ok, [%{id: "s2"}, %{id: "s3"}]} = SQLite.due(db, 40, 2)
     assert {:ok, []} = SQLite.due(db, 9, 64)
   end
 
-  test "a conditional write applies only while the row holds every expected value", %{db: db} do
-    :ok = SQLite.put_schedule(db, schedule("s1", "a", "S1"), 16, 256, :infinity)
-
-    assert SQLite.update_schedule(db, "s1", %{run: 1}, %{next_try_at: 7}, :infinity) ==
-             {:error, :stale}
-
-    # A null compares as a value.
-    assert SQLite.update_schedule(db, "s1", %{run: 0, last_at: nil}, %{next_try_at: 7}, :infinity) ==
-             :ok
-
+  test "update_schedule checks expected values including nil and returns stale or timeout",
+       %{db: db} do
+    :ok = put_sched(db, schedule("s1", "a", "S1"))
+    assert update_sched(db, "s1", %{run: 1}, %{next_try_at: 7}) == {:error, :stale}
+    assert update_sched(db, "s1", %{run: 0, last_at: nil}, %{next_try_at: 7}) == :ok
     assert {:ok, %{next_try_at: 7}} = SQLite.schedule(db, "s1")
 
     changes = %{run: 1, last_outcome: "unconfirmed", delivery_id: nil, due_at: nil}
-    assert SQLite.update_schedule(db, "s1", %{run: 0, next_try_at: 7}, changes, :infinity) == :ok
-
-    assert {:ok, %{run: 1, last_outcome: "unconfirmed", delivery_id: nil, due_at: nil}} =
-             SQLite.schedule(db, "s1")
-
-    assert SQLite.update_schedule(db, "gone", %{run: 0}, %{next_try_at: 1}, :infinity) ==
-             {:error, :stale}
+    assert update_sched(db, "s1", %{run: 0, next_try_at: 7}, changes) == :ok
+    assert {:ok, stored} = SQLite.schedule(db, "s1")
+    assert %{run: 1, last_outcome: "unconfirmed", delivery_id: nil, due_at: nil} = stored
+    assert update_sched(db, "gone", %{run: 0}, %{next_try_at: 1}) == {:error, :stale}
 
     past = System.monotonic_time(:millisecond)
     assert SQLite.update_schedule(db, "s1", %{run: 1}, %{run: 2}, past) == {:error, :timeout}
     assert {:ok, %{run: 1}} = SQLite.schedule(db, "s1")
   end
 
-  test "put_delivery counts a delivery in flight toward the pending cap", %{db: db} do
-    :ok = SQLite.put_subscription(db, subscription("sub", "a"), 16, 256, :infinity)
+  test "put_delivery counts in-flight unconfirmed rows toward the pending cap", %{db: db} do
+    :ok = put_sub(db, "sub")
+    for n <- 1..16, do: :ok = put_deliv(db, "d#{n}", "sub", 1_000)
 
-    for n <- 1..15 do
-      :ok =
-        SQLite.put_delivery(
-          db,
-          delivery("d#{n}", "sub", "a", 1000),
-          16,
-          60,
-          3_600,
-          1000,
-          :infinity
-        )
-    end
-
-    :ok =
-      SQLite.put_delivery(db, delivery("d16", "sub", "a", 1000), 16, 60, 3_600, 1000, :infinity)
-
-    # The decide step of decision 12: no delivery id, unconfirmed.
-    :ok =
-      SQLite.update_schedule(
-        db,
-        "d16",
-        %{run: 0},
-        %{run: 1, last_outcome: "unconfirmed", delivery_id: nil, due_at: nil, next_try_at: nil},
-        :infinity
-      )
-
-    assert SQLite.put_delivery(
-             db,
-             delivery("d17", "sub", "a", 1000),
-             16,
-             60,
-             3_600,
-             1000,
-             :infinity
-           ) ==
-             {:error, :too_many_pending}
+    # Post-decide state: no delivery_id, still unconfirmed.
+    p = %{run: 1, last_outcome: "unconfirmed", delivery_id: nil, due_at: nil, next_try_at: nil}
+    :ok = update_sched(db, "d16", %{run: 0}, p)
+    assert put_deliv(db, "d17", "sub", 1_000) == {:error, :too_many_pending}
 
     sql =
       "SELECT count(*) FROM schedules WHERE subscription_id = 'sub' " <>
         "AND (last_outcome IS NULL OR last_outcome = 'unconfirmed')"
 
-    assert count(db, sql, []) == 16
+    assert count(db, sql) == 16
   end
 
-  test "put_delivery prunes an ended delivery older than two windows", %{db: db} do
-    :ok = SQLite.put_subscription(db, subscription("sub", "a"), 16, 256, :infinity)
-
-    :ok =
-      SQLite.put_delivery(db, delivery("d0", "sub", "a", 1000), 16, 60, 3_600, 1000, :infinity)
-
-    :ok = end_delivery(db, "d0")
-
-    :ok =
-      SQLite.put_delivery(db, delivery("d1", "sub", "a", 8201), 16, 60, 3_600, 8201, :infinity)
-
+  test "put_delivery prunes old ended rows and rate-limits the rolling hour", %{db: db} do
+    :ok = put_sub(db, "sub1")
+    :ok = put_deliv(db, "d0", "sub1", 1_000)
+    :ok = end_row(db, "d0")
+    :ok = put_deliv(db, "d1", "sub1", 8_201)
     assert SQLite.schedule(db, "d0") == {:error, :not_found}
-    assert count(db, "SELECT count(*) FROM schedules WHERE subscription_id = 'sub'", []) == 1
-  end
+    assert count(db, "SELECT count(*) FROM schedules WHERE subscription_id = 'sub1'") == 1
 
-  test "put_delivery expires an acceptance from the rolling hour", %{db: db} do
-    :ok = SQLite.put_subscription(db, subscription("sub", "a"), 16, 256, :infinity)
+    :ok = put_sub(db, "sub2")
 
-    for id <- ["d1", "d2"] do
-      :ok = SQLite.put_delivery(db, delivery(id, "sub", "a", 1000), 16, 2, 3_600, 1000, :infinity)
-      :ok = end_delivery(db, id)
+    for id <- ["r1", "r2"] do
+      :ok = put_deliv(db, id, "sub2", 1_000, 2)
+      :ok = end_row(db, id)
     end
 
-    assert SQLite.put_delivery(
-             db,
-             delivery("d3", "sub", "a", 1000),
-             16,
-             2,
-             3_600,
-             1000,
-             :infinity
-           ) ==
-             {:error, :rate_limited}
-
-    :ok = SQLite.put_delivery(db, delivery("d4", "sub", "a", 4601), 16, 2, 3_600, 4601, :infinity)
-    :ok = SQLite.put_delivery(db, delivery("d5", "sub", "a", 4601), 16, 2, 3_600, 4601, :infinity)
-
-    assert SQLite.put_delivery(
-             db,
-             delivery("d6", "sub", "a", 4601),
-             16,
-             2,
-             3_600,
-             4601,
-             :infinity
-           ) ==
-             {:error, :rate_limited}
+    assert put_deliv(db, "r3", "sub2", 1_000, 2) == {:error, :rate_limited}
+    :ok = put_deliv(db, "r4", "sub2", 4_601, 2)
+    :ok = put_deliv(db, "r5", "sub2", 4_601, 2)
+    assert put_deliv(db, "r6", "sub2", 4_601, 2) == {:error, :rate_limited}
   end
 end

@@ -12,337 +12,209 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
   alias Helyx.Provider.Fake
 
   @moduletag :tmp_dir
-
   @db Tz.TimeZoneDatabase
+  @row_a %{owner: "annxxxxxxxxx", session_id: "S", prompt: "p", at: 100, every: nil, run: 0}
+  @row_b %{due_at: 100, next_try_at: 100, last_at: nil, last_outcome: nil, created_at: 1}
 
   defp unix(iso) do
     {:ok, at, 0} = DateTime.from_iso8601(iso)
     DateTime.to_unix(at)
   end
 
-  defp rule(timezone, local_time, weekdays \\ nil),
-    do: %{timezone: timezone, local_time: local_time, weekdays: weekdays}
+  defp local(at, zone) do
+    {:ok, dt} = at |> DateTime.from_unix!() |> DateTime.shift_zone(zone, @db)
+    dt
+  end
 
+  defp rule(tz, time, days \\ nil), do: %{timezone: tz, local_time: time, weekdays: days}
   defp next(from_iso, rule), do: Schedules.next_local_run(unix(from_iso), rule, @db)
 
-  describe "next_local_run/3" do
-    test "a daily rule runs at the local time of the zone, strictly after the start" do
-      kolkata = rule("Asia/Kolkata", "09:00")
-
-      # 05:30 in Kolkata: the run is the same day, 09:00 IST = 03:30 UTC.
-      assert next("2026-12-11T00:00:00Z", kolkata) == unix("2026-12-11T03:30:00Z")
-      # At the run itself the next one is the day after.
-      assert next("2026-12-11T03:30:00Z", kolkata) == unix("2026-12-12T03:30:00Z")
-      assert next("2026-12-11T03:29:59Z", kolkata) == unix("2026-12-11T03:30:00Z")
-      # The local date, not the UTC date, decides the day: 23:00 UTC is the next day there.
-      assert next("2026-12-11T23:00:00Z", kolkata) == unix("2026-12-12T03:30:00Z")
-    end
-
-    test "weekdays keep only those days, 1 is Monday" do
-      # 2026-12-11 is a Friday.
-      monday = rule("Asia/Kolkata", "09:00", [1])
-      assert next("2026-12-11T00:00:00Z", monday) == unix("2026-12-14T03:30:00Z")
-
-      friday = rule("Asia/Kolkata", "09:00", [5])
-      assert next("2026-12-11T00:00:00Z", friday) == unix("2026-12-11T03:30:00Z")
-      # Past the time on the only weekday: a week on.
-      assert next("2026-12-11T04:00:00Z", friday) == unix("2026-12-18T03:30:00Z")
-
-      weekend = rule("Europe/Berlin", "18:15", [6, 7])
-      assert next("2026-12-11T00:00:00Z", weekend) == unix("2026-12-12T17:15:00Z")
-      assert next("2026-12-12T17:15:00Z", weekend) == unix("2026-12-13T17:15:00Z")
-    end
-
-    test "a time in the spring-forward gap runs at the first instant after it" do
-      # 2026-03-08 02:00 EST jumps to 03:00 EDT, so 02:30 does not exist.
-      new_york = rule("America/New_York", "02:30")
-      assert next("2026-03-08T00:00:00Z", new_york) == unix("2026-03-08T07:00:00Z")
-
-      {:ok, local} =
-        "2026-03-08T07:00:00Z"
-        |> unix()
-        |> DateTime.from_unix!()
-        |> DateTime.shift_zone(
-          "America/New_York",
-          @db
-        )
-
-      assert {local.hour, local.minute, local.zone_abbr} == {3, 0, "EDT"}
-      # The day after has 02:30 again, in EDT.
-      assert next("2026-03-08T07:00:00Z", new_york) == unix("2026-03-09T06:30:00Z")
-    end
-
-    test "a time that occurs twice at the fall-back runs once, at the first" do
-      # 2026-11-01 02:00 EDT falls back to 01:00 EST, so 01:30 occurs at 05:30 and 06:30 UTC.
-      new_york = rule("America/New_York", "01:30")
-
-      runs =
-        "2026-10-31T00:00:00Z"
-        |> unix()
-        |> Stream.iterate(&Schedules.next_local_run(&1, new_york, @db))
-        |> Enum.take(4)
-        |> tl()
-
-      assert runs == [
-               unix("2026-10-31T05:30:00Z"),
-               unix("2026-11-01T05:30:00Z"),
-               unix("2026-11-02T06:30:00Z")
-             ]
-
-      refute unix("2026-11-01T06:30:00Z") in runs
-    end
+  defp check(fields) do
+    Params.check("hub.schedules.create", Map.merge(%{"session" => "S", "prompt" => "p"}, fields))
   end
 
-  describe "a run of a local schedule" do
-    test "the next run comes from the rule, not a fixed period" do
-      at = unix("2026-11-01T05:30:00Z")
-
-      row = %{
-        at: at,
-        every: nil,
-        run: 0,
-        timezone: "America/New_York",
-        local_time: "01:30",
-        weekdays: nil
-      }
-
-      changes = Wake.outcome(row, "delivered", at + 5)
-      next = unix("2026-11-02T06:30:00Z")
-      assert %{at: ^next, due_at: ^next, next_try_at: ^next, run: 1} = changes
-      assert is_binary(changes.delivery_id)
-    end
-
-    test "a schedule without a rule keeps its period and its one run" do
-      row = %{at: 1_000, every: 300, run: 0}
-      assert %{at: 1_300} = Wake.outcome(row, "delivered", 1_010)
-      assert %{delivery_id: nil, next_try_at: nil} = Wake.outcome(%{row | every: nil}, "x", 1_010)
-    end
+  defp schedule_row(id, extra) do
+    base = %{id: id, delivery_id: "d" <> id, subscription_id: nil}
+    @row_a |> Map.merge(@row_b) |> Map.merge(base) |> Map.merge(extra)
   end
 
-  describe "the params of hub.schedules.create" do
-    defp check(fields),
-      do:
-        Params.check(
-          "hub.schedules.create",
-          Map.merge(%{"session" => "S", "prompt" => "p"}, fields)
-        )
+  test "next_local_run/3 resolves daily, weekday, and DST spring-forward and fall-back rules" do
+    kolkata = rule("Asia/Kolkata", "09:00")
+    monday = rule("Asia/Kolkata", "09:00", [1])
+    friday = rule("Asia/Kolkata", "09:00", [5])
+    weekend = rule("Europe/Berlin", "18:15", [6, 7])
+    ny_gap = rule("America/New_York", "02:30")
 
-    test "a rule needs no at, and its first run is the next local time" do
-      now = System.os_time(:second)
+    cases = [
+      {"daily same day", "2026-12-11T00:00:00Z", kolkata, "2026-12-11T03:30:00Z"},
+      {"daily exact instant", "2026-12-11T03:30:00Z", kolkata, "2026-12-12T03:30:00Z"},
+      {"daily 1s before", "2026-12-11T03:29:59Z", kolkata, "2026-12-11T03:30:00Z"},
+      {"local date ahead of UTC", "2026-12-11T23:00:00Z", kolkata, "2026-12-12T03:30:00Z"},
+      {"weekday Fri->Mon", "2026-12-11T00:00:00Z", monday, "2026-12-14T03:30:00Z"},
+      {"weekday same Fri", "2026-12-11T00:00:00Z", friday, "2026-12-11T03:30:00Z"},
+      {"weekday next Fri", "2026-12-11T04:00:00Z", friday, "2026-12-18T03:30:00Z"},
+      {"weekend Sat", "2026-12-11T00:00:00Z", weekend, "2026-12-12T17:15:00Z"},
+      {"weekend Sun", "2026-12-12T17:15:00Z", weekend, "2026-12-13T17:15:00Z"},
+      {"spring-forward gap", "2026-03-08T00:00:00Z", ny_gap, "2026-03-08T07:00:00Z"},
+      {"after spring-forward", "2026-03-08T07:00:00Z", ny_gap, "2026-03-09T06:30:00Z"}
+    ]
 
-      assert {:ok, {"S", fields}} =
-               check(%{
-                 "timezone" => "Asia/Kolkata",
-                 "local_time" => "09:00",
-                 "weekdays" => [3, 1, 1]
-               })
+    for {label, from, rule, want} <- cases, do: assert(next(from, rule) == unix(want), label)
 
-      assert fields.timezone == "Asia/Kolkata" and fields.local_time == "09:00"
-      assert fields.weekdays == [1, 3]
-      assert fields.every == nil
-      assert fields.at > now and fields.at <= now + 8 * 86_400
+    gap_dt = local(unix("2026-03-08T07:00:00Z"), "America/New_York")
+    assert {gap_dt.hour, gap_dt.minute, gap_dt.zone_abbr} == {3, 0, "EDT"}
 
-      {:ok, local} =
-        fields.at |> DateTime.from_unix!() |> DateTime.shift_zone("Asia/Kolkata", @db)
+    # 2026-11-01 02:00 EDT -> 01:00 EST: 01:30 runs once, at the first instant (05:30Z).
+    ny_fall = rule("America/New_York", "01:30")
 
-      assert {local.hour, local.minute, local.second} == {9, 0, 0}
-      assert Date.day_of_week(local) in [1, 3]
-    end
+    runs =
+      "2026-10-31T00:00:00Z"
+      |> unix()
+      |> Stream.iterate(&Schedules.next_local_run(&1, ny_fall, @db))
+      |> Enum.take(4)
+      |> tl()
 
-    test "with at, the first run is the first local time at or after it" do
-      at = System.os_time(:second) + 3 * 86_400
-      {:ok, {"S", fields}} = check(%{"at" => at, "timezone" => "UTC", "local_time" => "00:00"})
-      assert fields.at == Schedules.next_local_run(at - 1, rule("UTC", "00:00"), @db)
-      assert fields.at >= at
-    end
-
-    test "an unknown zone, a bad time, bad weekdays, and a partial rule are refused" do
-      ok = %{"timezone" => "America/New_York", "local_time" => "07:45"}
-      assert {:ok, _} = check(ok)
-
-      for bad <- [
-            %{ok | "timezone" => "Mars/Olympus"},
-            %{ok | "timezone" => ""},
-            %{ok | "timezone" => 5},
-            %{ok | "timezone" => String.duplicate("A", 65)},
-            %{ok | "local_time" => "24:00"},
-            %{ok | "local_time" => "7:45"},
-            %{ok | "local_time" => "07:60"},
-            %{ok | "local_time" => "07:45:00"},
-            Map.put(ok, "weekdays", []),
-            Map.put(ok, "weekdays", [0]),
-            Map.put(ok, "weekdays", [8]),
-            Map.put(ok, "weekdays", ["mon"]),
-            Map.put(ok, "every", 3_600),
-            Map.delete(ok, "local_time"),
-            Map.delete(ok, "timezone"),
-            %{"weekdays" => [1], "at" => System.os_time(:second) + 60}
-          ] do
-        assert check(bad) == :bad_params, inspect(bad)
-      end
-
-      # A plain schedule still needs at.
-      assert check(%{}) == :bad_params
-    end
+    expected = ~w(2026-10-31T05:30:00Z 2026-11-01T05:30:00Z 2026-11-02T06:30:00Z)
+    assert runs == Enum.map(expected, &unix/1)
+    refute unix("2026-11-01T06:30:00Z") in runs
   end
 
-  describe "the SQLite store" do
-    defp schedule(id, rule) do
-      Map.merge(
-        %{
-          id: id,
-          owner: "annxxxxxxxxx",
-          session_id: "S",
-          prompt: "p",
-          at: 100,
-          every: nil,
-          run: 0,
-          delivery_id: "d" <> id,
-          due_at: 100,
-          next_try_at: 100,
-          last_at: nil,
-          last_outcome: nil,
-          created_at: 1,
-          subscription_id: nil
-        },
-        rule
-      )
-    end
+  test "Wake.outcome/3 advances local rules, fixed periods, and one-shots" do
+    at = unix("2026-11-01T05:30:00Z")
+    row = Map.merge(%{at: at, every: nil, run: 0}, rule("America/New_York", "01:30"))
+    next_run = unix("2026-11-02T06:30:00Z")
+    res = Wake.outcome(row, "delivered", at + 5)
+    assert %{at: ^next_run, due_at: ^next_run, next_try_at: ^next_run, run: 1} = res
+    assert is_binary(res.delivery_id)
 
-    test "a store of version 6 gets the rule columns, null for an old schedule", %{tmp_dir: dir} do
-      path = Path.join(dir, "hub.db")
-      {:ok, db} = SQLite.open(path: path)
-      :ok = SQLite.add_user(db, %{id: "annxxxxxxxxx", name: "ann", created_at: 1}, 64, :infinity)
-      :ok = SQLite.put_schedule(db, schedule("OLD", %{}), 16, 256, :infinity)
-      :ok = SQLite.close(db)
-
-      {:ok, raw} = Exqlite.Sqlite3.open(path)
-
-      for column <- ~w(timezone local_time weekdays),
-          do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN #{column}")
-
-      :ok = Exqlite.Sqlite3.execute(raw, "DROP INDEX IF EXISTS records_owner_active_all")
-      :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 6")
-      :ok = Exqlite.Sqlite3.close(raw)
-
-      {:ok, db} = SQLite.open(path: path)
-      assert {:ok, [8]} = SQLite.Query.one(db, "PRAGMA user_version", [])
-      assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
-
-      new = schedule("NEW", %{timezone: "Asia/Kolkata", local_time: "09:00", weekdays: [1, 5]})
-      :ok = SQLite.put_schedule(db, new, 16, 256, :infinity)
-
-      assert {:ok, %{timezone: "Asia/Kolkata", local_time: "09:00", weekdays: [1, 5]}} =
-               SQLite.schedule(db, "NEW")
-
-      :ok = SQLite.close(db)
-
-      # It opens again at version 8 with its rows.
-      {:ok, db} = SQLite.open(path: path)
-      assert {:ok, [_, _]} = SQLite.schedules(db, "annxxxxxxxxx", nil)
-      :ok = SQLite.close(db)
-    end
+    plain = %{at: 1_000, every: 300, run: 0}
+    assert %{at: 1_300} = Wake.outcome(plain, "delivered", 1_010)
+    ended = Wake.outcome(%{plain | every: nil}, "x", 1_010)
+    assert %{delivery_id: nil, next_try_at: nil} = ended
   end
 
-  describe "the schedule tools" do
-    setup %{tmp_dir: dir} do
-      data = Path.join(dir, "data")
-      File.mkdir_p!(data)
-      File.chmod!(data, 0o700)
-      core = :"core_#{System.unique_integer([:positive])}"
-      tools = [Helyx.Tool.Schedule, Helyx.Tool.ScheduleList]
+  test "hub.schedules.create computes first run and rejects invalid local rules" do
+    now = System.os_time(:second)
+    rule_in = %{"timezone" => "Asia/Kolkata", "local_time" => "09:00", "weekdays" => [3, 1, 1]}
+    assert {:ok, {"S", f}} = check(rule_in)
+    assert %{timezone: "Asia/Kolkata", local_time: "09:00", weekdays: [1, 3], every: nil} = f
+    assert f.at > now and f.at <= now + 8 * 86_400
 
-      start_supervised!({Helyx.Core, name: core, plugins: [Fake | tools], sessions_dir: data},
-        id: :core
-      )
+    dt = local(f.at, "Asia/Kolkata")
+    assert {dt.hour, dt.minute, dt.second} == {9, 0, 0}
+    assert Date.day_of_week(dt) in [1, 3]
 
-      hub =
-        start_supervised!(
-          Supervisor.child_spec({Hub, [core: core, default_owner: "owner"]}, id: :hub)
-        )
+    at = now + 3 * 86_400
+    utc = %{"at" => at, "timezone" => "UTC", "local_time" => "00:00"}
+    assert {:ok, {"S", with_at}} = check(utc)
+    assert with_at.at == Schedules.next_local_run(at - 1, rule("UTC", "00:00"), @db)
+    assert with_at.at >= at
 
-      {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
-      Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
-      on_exit(fn -> Application.delete_env(:helyx_plugins, :coordinator_hubs) end)
+    ok = %{"timezone" => "America/New_York", "local_time" => "07:45"}
+    assert {:ok, _} = check(ok)
 
-      %{core: core, hub: hub, ann: ann, dir: dir}
-    end
+    invalid =
+      Enum.map(["Mars/Olympus", "", 5, String.duplicate("A", 65)], &%{ok | "timezone" => &1}) ++
+        Enum.map(["24:00", "7:45", "07:60", "07:45:00"], &%{ok | "local_time" => &1}) ++
+        Enum.map([[], [0], [8], ["mon"]], &Map.put(ok, "weekdays", &1)) ++
+        [
+          Map.put(ok, "every", 3_600),
+          Map.delete(ok, "local_time"),
+          Map.delete(ok, "timezone"),
+          %{"weekdays" => [1], "at" => now + 60},
+          %{}
+        ]
 
-    defp call(name, args),
-      do: %ToolCall{id: "c#{System.unique_integer([:positive])}", name: name, arguments: args}
-
-    defp coordinate(context, calls) do
-      model = "coord_#{System.unique_integer([:positive])}"
-      :ok = Fake.script(context.core, model, Enum.map(calls, &[&1]) ++ [["Done."]])
-      opts = [model: "fake/#{model}", cwd: context.dir]
-      {:ok, session} = Hub.start_session(context.hub, context.ann, opts)
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "go")
-
-      for %Event{type: :tool_execution_end, data: %{message: message}} <-
-            collect_until(:turn_end),
-          do: message
-    end
-
-    test "schedule takes a zone, a local time, and weekdays; schedule_list shows them",
-         context do
-      {:ok, target} =
-        Hub.start_session(context.hub, context.ann, model: "fake/echo", cwd: context.dir)
-
-      args = %{
-        "id" => target.id,
-        "prompt" => "standup",
-        "timezone" => "Asia/Kolkata",
-        "local_time" => "09:30",
-        "weekdays" => [1, 2, 3, 4, 5]
-      }
-
-      bad = %{args | "timezone" => "Nowhere/Land"}
-
-      [made, refused, listed] =
-        coordinate(context, [
-          call("schedule", args),
-          call("schedule", bad),
-          call("schedule_list", %{})
-        ])
-
-      assert %Message{is_error: false} = made
-      assert Message.text(made) =~ "each day at 09:30 Asia/Kolkata on weekdays 1,2,3,4,5"
-      assert %Message{is_error: true} = refused
-      assert Message.text(refused) =~ "IANA"
-      assert Message.text(listed) =~ "09:30 Asia/Kolkata on weekdays 1,2,3,4,5"
-
-      {:ok, [schedule]} = Hub.schedules(context.hub, context.ann, target.id)
-      assert schedule.timezone == "Asia/Kolkata" and schedule.weekdays == [1, 2, 3, 4, 5]
-
-      {:ok, local} =
-        schedule.at |> DateTime.from_unix!() |> DateTime.shift_zone("Asia/Kolkata", @db)
-
-      assert {local.hour, local.minute} == {9, 30}
-      assert Date.day_of_week(local) in 1..5
-    end
+    for bad <- invalid, do: assert(check(bad) == :bad_params, inspect(bad))
   end
 
-  describe "the coordinator model context" do
-    test "a known zone adds the local time beside UTC" do
-      {:ok, model} = Helyx.ModelRef.parse("fake/echo")
-      opts = [model: model, session_id: "S"]
-      context = %Helyx.Context{messages: []}
+  test "SQLite migrates version 6 to 8 with nullable rule columns", %{tmp_dir: dir} do
+    path = Path.join(dir, "hub.db")
+    {:ok, db} = SQLite.open(path: path)
+    :ok = SQLite.add_user(db, %{id: "annxxxxxxxxx", name: "ann", created_at: 1}, 64, :infinity)
+    :ok = SQLite.put_schedule(db, schedule_row("OLD", %{}), 16, 256, :infinity)
+    :ok = SQLite.close(db)
 
-      system = Helyx.ModelContext.Coordinator.build(context, opts).system
-      assert system =~ "Time: "
-      refute system =~ "Local time"
+    {:ok, raw} = Exqlite.Sqlite3.open(path)
 
-      system =
-        Helyx.ModelContext.Coordinator.build(context, [timezone: "Asia/Kolkata"] ++ opts).system
+    for col <- ~w(timezone local_time weekdays),
+        do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN #{col}")
 
-      assert [_, local] = Regex.run(~r/Local time: (\S+) Asia\/Kolkata/, system)
-      assert String.ends_with?(local, "+05:30")
+    :ok = Exqlite.Sqlite3.execute(raw, "DROP INDEX IF EXISTS records_owner_active_all")
+    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 6")
+    :ok = Exqlite.Sqlite3.close(raw)
 
-      system =
-        Helyx.ModelContext.Coordinator.build(context, [timezone: "Nowhere/Land"] ++ opts).system
+    {:ok, db} = SQLite.open(path: path)
+    assert {:ok, [8]} = SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
 
-      refute system =~ "Local time"
-    end
+    new = schedule_row("NEW", rule("Asia/Kolkata", "09:00", [1, 5]))
+    :ok = SQLite.put_schedule(db, new, 16, 256, :infinity)
+    assert {:ok, stored} = SQLite.schedule(db, "NEW")
+    assert %{timezone: "Asia/Kolkata", local_time: "09:00", weekdays: [1, 5]} = stored
+    :ok = SQLite.close(db)
+
+    {:ok, db} = SQLite.open(path: path)
+    assert {:ok, [_, _]} = SQLite.schedules(db, "annxxxxxxxxx", nil)
+    :ok = SQLite.close(db)
+  end
+
+  test "schedule and schedule_list tools accept and format local rules", %{tmp_dir: dir} do
+    data = Path.join(dir, "data")
+    File.mkdir_p!(data)
+    File.chmod!(data, 0o700)
+    core = :"core_#{System.unique_integer([:positive])}"
+    plugins = [Fake, Helyx.Tool.Schedule, Helyx.Tool.ScheduleList]
+    start_supervised!({Helyx.Core, name: core, plugins: plugins, sessions_dir: data}, id: :core)
+    hub_spec = Supervisor.child_spec({Hub, [core: core, default_owner: "owner"]}, id: :hub)
+    hub = start_supervised!(hub_spec)
+    {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
+    Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
+    on_exit(fn -> Application.delete_env(:helyx_plugins, :coordinator_hubs) end)
+
+    {:ok, target} = Hub.start_session(hub, ann, model: "fake/echo", cwd: dir)
+    base = %{"id" => target.id, "prompt" => "standup", "local_time" => "09:30"}
+    args = Map.merge(base, %{"timezone" => "Asia/Kolkata", "weekdays" => [1, 2, 3, 4, 5]})
+
+    calls = [
+      %ToolCall{id: "c1", name: "schedule", arguments: args},
+      %ToolCall{id: "c2", name: "schedule", arguments: %{args | "timezone" => "Nowhere/Land"}},
+      %ToolCall{id: "c3", name: "schedule_list", arguments: %{}}
+    ]
+
+    :ok = Fake.script(core, "coord", Enum.map(calls, &[&1]) ++ [["Done."]])
+    {:ok, session} = Hub.start_session(hub, ann, model: "fake/coord", cwd: dir)
+    {:ok, _, _} = Session.subscribe(session)
+    :ok = Session.prompt(session, "go")
+
+    [made, refused, listed] =
+      for %Event{type: :tool_execution_end, data: %{message: msg}} <- collect_until(:turn_end),
+          do: msg
+
+    assert %Message{is_error: false} = made
+    assert Message.text(made) =~ "each day at 09:30 Asia/Kolkata on weekdays 1,2,3,4,5"
+    assert %Message{is_error: true} = refused
+    assert Message.text(refused) =~ "IANA"
+    assert Message.text(listed) =~ "09:30 Asia/Kolkata on weekdays 1,2,3,4,5"
+
+    {:ok, [schedule]} = Hub.schedules(hub, ann, target.id)
+    assert schedule.timezone == "Asia/Kolkata" and schedule.weekdays == [1, 2, 3, 4, 5]
+    dt = local(schedule.at, "Asia/Kolkata")
+    assert {dt.hour, dt.minute} == {9, 30} and Date.day_of_week(dt) in 1..5
+  end
+
+  test "coordinator model context adds local time only for known zones" do
+    {:ok, model} = Helyx.ModelRef.parse("fake/echo")
+    opts = [model: model, session_id: "S"]
+    ctx = %Helyx.Context{messages: []}
+    build = &Helyx.ModelContext.Coordinator.build(ctx, &1 ++ opts).system
+
+    base = build.([])
+    assert base =~ "Time: "
+    refute base =~ "Local time"
+    ist = build.(timezone: "Asia/Kolkata")
+    assert [_, iso] = Regex.run(~r/Local time: (\S+) Asia\/Kolkata/, ist)
+    assert String.ends_with?(iso, "+05:30")
+    refute build.(timezone: "Nowhere/Land") =~ "Local time"
   end
 end
