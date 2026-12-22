@@ -7,7 +7,6 @@ defmodule Helyx.Provider.Codex.EnvTest do
   import Helyx.Test.CodexFake
   import Helyx.Test.HarnessDriver
 
-  alias Helyx.Message
   alias Helyx.Provider.Codex
 
   @moduletag :tmp_dir
@@ -15,84 +14,53 @@ defmodule Helyx.Provider.Codex.EnvTest do
 
   @value "a b=c é"
 
-  # Run `n` answers `initialize`, then writes `env.n` as the Claude Code
-  # test does.
-  defp check(bin, n, home) do
-    on(
-      bin,
-      n,
-      "initialize",
-      [j(%{id: "@", result: %{userAgent: "fake", platformOs: "macos"}})],
-      """
-      { [ "$HELYX_TEST_751" = '#{@value}' ] && echo map; [ "$HOME" = '#{home}' ] && echo home
-        [ "$CODEX_HOME" = '#{home}' ] && echo folder
-        case "$PATH" in *test_dispatch*) echo inherited ;; esac; } > "$d/env.#{n}"
-      """
-    )
+  # Run 1 answers `initialize`, then writes `env.1` as the Claude Code test does.
+  defp check(bin, home) do
+    init_reply = [j(%{id: "@", result: %{userAgent: "fake", platformOs: "macos"}})]
+
+    on(bin, 1, "initialize", init_reply, """
+    { [ "$HELYX_TEST_751" = '#{@value}' ] && echo map; [ "$HOME" = '#{home}' ] && echo home
+      [ "$CODEX_HOME" = '#{home}' ] && echo folder
+      case "$PATH" in *test_dispatch*) echo inherited ;; esac; } > "$d/env.1"
+    """)
   end
 
-  defp seen(bin, n), do: bin |> Path.join("env.#{n}") |> File.read!() |> String.split()
-
-  defp run(state, system, text) do
-    context = %Helyx.Context{system: system, messages: [Message.user(text)]}
-    {_from, actions, state} = ask(state, {:turn, "t1", context})
-    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
-    state
-  end
-
-  test "the launch gets the map on top of the inherited environment",
+  test "launch merges env on top of inherited env and hides it from state inspect",
        %{bin: bin, work: work} do
     fresh(bin, 1, tid(), reply(tid(), "one"))
-    check(bin, 1, work)
+    check(bin, work)
 
     env = %{"HELYX_TEST_751" => @value, "HOME" => work, "CODEX_HOME" => work}
     {:ok, state} = connect(work, env: env)
-    state = run(state, "A", "x")
+    text = inspect(state)
+    refute text =~ @value
+    refute text =~ "HELYX_TEST_751"
+
+    {_from, actions, state} = turn_on(state)
+    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
     close(state)
 
     assert runs(bin) == "1"
-    assert seen(bin, 1) == ["map", "home", "folder", "inherited"]
+    seen = bin |> Path.join("env.1") |> File.read!() |> String.split()
+    assert seen == ~w(map home folder inherited)
   end
 
-  test "a name that is not a shell identifier or a value that is empty, not UTF-8, or has a NUL fails the init with the option only",
-       %{work: work} do
-    bad = [
-      nil,
-      %{"A-B" => "v"},
-      %{"PWD" => "v"},
-      %{"A" => ""},
-      %{"A" => "v\0w"},
-      %{"A" => <<0xFF>>}
-    ]
+  test "rejects invalid env maps and masks values on launch failure", %{work: work} do
+    bad_keys = [nil, %{"A-B" => "v"}, %{"PWD" => "v"}]
+    bad_vals = [%{"A" => ""}, %{"A" => "v\0w"}, %{"A" => <<0xFF>>}]
 
-    for bad <- bad do
-      assert connect(work, env: bad) == {:error, {:invalid_option, :env}}
+    for bad <- bad_keys ++ bad_vals do
+      assert connect(work, env: bad) == {:error, {:invalid_option, :env}}, inspect(bad)
     end
-  end
 
-  test "the provider state shows no key and no value of the map", %{bin: bin, work: work} do
-    initialize(bin, 1)
-    {:ok, state} = connect(work, env: %{"HELYX_TEST_751" => @value})
-    text = inspect(state)
-    close(state)
-    shown? = text =~ @value or text =~ "HELYX_TEST_751"
-    refute shown?
-  end
-
-  # As in the Claude Code test: perl stops before the marker, and its
-  # error lists the folders of PERL5LIB.
-  test "a connect that perl fails gives the values of the map masked", %{work: work} do
+    # As in the Claude Code test: perl stops before the marker, and its error lists PERL5LIB.
     env = %{"PERL5LIB" => "/tmp/HELYX_751_PRIVATE_CANARY", "PERL5OPT" => "-MHelyx751Missing"}
     assert {:error, {:not_started, text}} = connect(work, env: env)
-    masked? = text =~ "<env>"
-    leaked? = text =~ "HELYX_751_PRIVATE_CANARY" or text =~ "-MHelyx751Missing"
-    assert masked?
-    refute leaked?
-  end
+    assert text =~ "<env>"
+    refute text =~ "HELYX_751_PRIVATE_CANARY"
+    refute text =~ "-MHelyx751Missing"
 
-  # As in the Claude Code test.
-  test "an env over the OS limit fails the connect with an error that holds no value",
-       %{work: work} do
+    # An env over the OS limit fails connect with an error that holds no value.
     assert connect(work, env: %{"HELYX_TEST_751" => String.duplicate("v", 1_100_000)}) ==
              {:error, {:not_started, "the perl watchdog gave no marker: "}}
   end
