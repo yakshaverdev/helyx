@@ -6,26 +6,25 @@ defmodule Helyx.Session.PersistenceTest do
   import Helyx.Test.Events
   import Helyx.Test.SessionCase
 
-  alias Helyx.{Event, Session}
+  alias Helyx.{Core, Event, Message, Session, Store, Usage}
+  alias Helyx.Message.ToolCall
+  alias Helyx.Test.{Connected, Idle, SessionFile}
 
   setup :start_core
 
+  # The text that a resume gives an open call (transcript_test.exs pins it).
+  @interrupted elem(Helyx.Session.Transcript.interrupted_result(), 1)
+  @write_failed "the session store could not be written; the rest of this session is not saved"
+  @removed "the session was removed from the store; the rest of this session is not saved"
+
   @tag :tmp_dir
-  test "a session with a sessions dir writes session metadata and completed messages", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    {:ok, session} = Session.start(core, model: "test/blocks", sessions_dir: dir)
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    collect_until(:turn_end)
-
-    assert {:ok, %{cwd: cwd, model: "test/blocks"}} =
-             Helyx.Store.find(Helyx.Core.store(core), session.id)
-
+  test "writes metadata, blocks, and rejects bad UTF-8", %{core: core, tmp_dir: dir} do
+    {session, _ref} = start_subscribed(core, model: "test/blocks", sessions_dir: dir)
+    assert {:error, :invalid_utf8} = Session.prompt(session, <<255, 254>>)
+    turn(session, "hello")
+    assert {:ok, %{cwd: cwd, model: "test/blocks"}} = Store.find(Core.store(core), session.id)
     assert cwd == File.cwd!()
-    entries = Helyx.Test.SessionFile.entries(core, session.id)
+    entries = SessionFile.entries(core, session.id)
 
     assert [
              %{"type" => "message", "role" => "user"},
@@ -41,204 +40,98 @@ defmodule Helyx.Session.PersistenceTest do
   end
 
   # The sessions folder holds prompts and tool output (#683).
-  for suffix <- ["", "/", "/.", "/new/.."] do
-    @tag :tmp_dir
-    test "a start creates a new sessions folder with mode 0700: #{inspect(suffix)}", %{
-      tmp_dir: tmp
-    } do
-      dir = Path.join(tmp, "sessions")
-      sessions = dir <> unquote(suffix)
-      core = start_core([Helyx.Test.Provider], sessions_dir: sessions)
-
-      {:ok, _session} = Session.start(core, model: "test/ok", sessions_dir: sessions)
-
-      assert mode(dir) == 0o700
+  @tag :tmp_dir
+  test "start sets mode 0700 on new sessions dirs and keeps existing modes", %{tmp_dir: tmp} do
+    for {suffix, i} <- Enum.with_index(["", "/", "/.", "/new/.."]) do
+      dir = Path.join(tmp, "new_#{i}")
+      assert_dir_mode(dir <> suffix, dir, 0o700, "suffix=#{inspect(suffix)}")
     end
-  end
 
-  # A path through a folder that is missing, then `..`, names one that exists.
-  for path <- ["sessions", "sessions/new/..", "gone/../sessions"] do
-    @tag :tmp_dir
-    test "a start keeps the mode of a sessions folder that exists: #{path}", %{
-      tmp_dir: tmp
-    } do
-      dir = Path.join(tmp, "sessions")
-      File.mkdir!(dir)
+    # A path through a folder that is missing, then `..`, names one that exists.
+    for {rel, i} <- Enum.with_index(["s", "s/new/..", "gone/../s"]) do
+      base = Path.join(tmp, "exist_#{i}")
+      dir = Path.join(base, "s")
+      File.mkdir_p!(dir)
       File.chmod!(dir, 0o755)
-      sessions = Path.join(tmp, unquote(path))
-      core = start_core([Helyx.Test.Provider], sessions_dir: sessions)
-
-      {:ok, _session} = Session.start(core, model: "test/ok", sessions_dir: sessions)
-
-      assert mode(dir) == 0o755
+      assert_dir_mode(Path.join(base, rel), dir, 0o755, "path=#{rel}")
     end
   end
 
   # `docs/features/usage-and-limits.md`, "Core checks".
   @tag :tmp_dir
-  test "a resumed session has the usage of each message of the live session", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    {:ok, session} = Session.start(core, model: "test/usage", sessions_dir: dir)
-    {:ok, _, _} = Session.subscribe(session)
-    :ok = Session.prompt(session, "hello")
-    collect_until(:turn_end)
-    {:ok, live, _ref} = Session.subscribe(session)
+  test "resume restores usages, transcript, and partial turns", %{core: core, tmp_dir: dir} do
+    {s1, ref1} = start_subscribed(core, model: "test/usage", sessions_dir: dir)
+    turn(s1, "hello")
+    usages = Enum.map(snapshot(s1).messages, & &1.usage)
+    assert [nil, %Usage{cost: 0.5}, nil, %Usage{} = unknown] = usages
+    assert unknown == %Usage{}
+    close_session(s1, ref1)
+
+    {:ok, r1, _} = Session.resume(core, sessions_dir: dir)
+    assert r1.id == s1.id
+    assert Enum.map(snapshot(r1).messages, & &1.usage) == usages
+    stop_session(r1, &GenServer.stop/1)
+
+    {s2, ref2} = start_subscribed(core, model: "test/transcript", sessions_dir: dir)
+    assert final_text(turn(s2, "hello")) == "user:hello"
+    close_session(s2, ref2)
+
+    {r2, r2_ref} = resume_subscribed(core, sessions_dir: dir, id: s2.id)
+    assert r2.id == s2.id
+    assert final_text(turn(r2, "again")) == "user:hello\nassistant:user:hello\nuser:again"
+    close_session(r2, r2_ref)
+
+    for {model, stop} <- [{"hang", :aborted}, {"crash", :error}] do
+      assert_partial_resume(core, dir, model, stop)
+    end
+  end
+
+  # The session process loads the transcript (#589), so no copy passes through
+  # the supervisor. Short texts stay on the heap (~7 MB here); margin is 1 MB (#103).
+  @tag :tmp_dir
+  @tag :slow
+  test "supervisor drops transcript on resume, attach, or death", %{core: core, tmp_dir: dir} do
+    {:ok, handle} = SessionFile.create(core, "big000000000", File.cwd!(), "test/transcript")
+    Enum.reduce(1..20_000, handle, &SessionFile.append_message(&2, Message.user("m#{&1}")))
+    sup = Process.whereis(Core.session_supervisor(core))
+    limit = memory(sup) + 1_000_000
+    under = fn -> memory(sup) < limit end
+
+    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
+    await(under, "supervisor memory under #{limit}")
+    # Registry rejects the second start before init, and resume attaches (server-management.md).
+    assert {:ok, ^session, _} = Session.resume(core, sessions_dir: dir)
+    await(under, "supervisor memory under #{limit}")
     stop_session(session, &GenServer.stop/1)
+    await(fn -> DynamicSupervisor.count_children(sup).active == 0 end, "supervisor child drop")
 
-    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
-    {:ok, snapshot, _ref} = Session.subscribe(resumed)
-
-    usages = Enum.map(live.messages, & &1.usage)
-    assert [nil, %Helyx.Usage{cost: 0.5}, nil, %Helyx.Usage{} = unknown] = usages
-    assert unknown == %Helyx.Usage{}
-    assert Enum.map(snapshot.messages, & &1.usage) == usages
+    # Start message waits in the suspended supervisor's mailbox while the caller dies.
+    :erlang.suspend_process(sup)
+    {caller, ref} = spawn_monitor(fn -> Session.resume(core, sessions_dir: dir) end)
+    queued = fn -> Process.info(sup, :message_queue_len) != {:message_queue_len, 0} end
+    await(queued, "the start message in the supervisor mailbox")
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^ref, _, _, :killed}
+    :erlang.resume_process(sup)
+    await(under, "supervisor memory under #{limit}")
   end
 
   @tag :tmp_dir
-  test "resume restores the transcript and the next provider call sees it", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    {:ok, session} = Session.start(core, model: "test/transcript", sessions_dir: dir)
-    {:ok, _, _} = Session.subscribe(session)
+  test "resume repairs open calls and orphans without writes", %{core: core, tmp_dir: dir} do
+    call = %ToolCall{id: "c1", name: "slow", arguments: %{}}
+    stray = %ToolCall{id: "x", name: "slow", arguments: %{}}
+    call_msg = %Message{role: :assistant, stop_reason: :tool_use, content: [call]}
+    plain_call = %Message{role: :assistant, content: [call]}
+    rid = {:resume_id, "claude-code", "h1"}
+    expected_ids = %{"claude-code" => {"h1", 1, nil}}
+    tr = &Message.tool_result(&1, {:ok, &2})
 
-    :ok = Session.prompt(session, "hello")
-    assert final_text(collect_until(:turn_end)) == "user:hello"
-
-    stop_session(session, &GenServer.stop/1)
-
-    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
-    assert resumed.id == session.id
-    {:ok, _, _} = Session.subscribe(resumed)
-
-    :ok = Session.prompt(resumed, "again")
-
-    assert final_text(collect_until(:turn_end)) ==
-             "user:hello\nassistant:user:hello\nuser:again"
-  end
-
-  for {model, stop} <- [{"hang", :aborted}, {"crash", :error}] do
-    @tag :tmp_dir
-    test "a text-only partial message of an #{stop} turn joins with stop #{stop}", %{
-      core: core,
-      tmp_dir: dir
-    } do
-      {:ok, session} = Session.start(core, model: "test/#{unquote(model)}", sessions_dir: dir)
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-
-      if unquote(stop) == :aborted do
-        assert_receive {:helyx_event, %Event{type: :message_update}}
-        :ok = Session.abort(session)
-      end
-
-      assert stop_reason(collect_until(:turn_end)) == unquote(stop)
-      {:ok, snapshot, _ref} = Session.subscribe(session)
-      assert [_user, %{stop_reason: unquote(stop)}] = snapshot.messages
-
-      last = List.last(Helyx.Test.SessionFile.entries(core, session.id))
-      assert %{"role" => "assistant", "stop_reason" => unquote("#{stop}")} = last
-
-      :ok = Session.set_model(session, "test/transcript")
-      :ok = Session.prompt(session, "next")
-      assert final_text(collect_until(:turn_end)) == "user:hello\nassistant:so far\nuser:next"
-
-      stop_session(session, &GenServer.stop/1)
-      {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
-      {:ok, _, _} = Session.subscribe(resumed)
-      :ok = Session.prompt(resumed, "again")
-
-      # The answer of the "next" turn holds the context it saw.
-      seen = "user:hello\nassistant:so far\nuser:next"
-
-      assert final_text(collect_until(:turn_end)) ==
-               "#{seen}\nassistant:#{seen}\nuser:again"
-    end
-  end
-
-  describe "the session supervisor after a resume (#103)" do
-    # The session process loads the transcript (#589), so no copy of it passes
-    # through the supervisor. Short texts stay on the heap; this transcript
-    # is about 7 MB there, and the margin is 1 MB.
-    @describetag :tmp_dir
-
-    setup %{core: core} do
-      {:ok, handle} =
-        Helyx.Test.SessionFile.create(core, "big000000000", File.cwd!(), "test/transcript")
-
-      Enum.reduce(1..20_000, handle, fn i, handle ->
-        Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user("m#{i}"))
-      end)
-
-      sup = Process.whereis(Helyx.Core.session_supervisor(core))
-      {:memory, before} = Process.info(sup, :memory)
-      %{sup: sup, limit: before + 1_000_000}
-    end
-
-    @tag :slow
-    test "keeps no copy after a start and after a start that the Registry rejects", %{
-      core: core,
-      tmp_dir: dir,
-      sup: sup,
-      limit: limit
-    } do
-      {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-      await(fn -> memory(sup) < limit end, "supervisor memory under #{limit}")
-
-      # The Registry rejects the second start in the supervisor, before the
-      # init, and the resume attaches (docs/features/server-management.md).
-      assert {:ok, ^session, _} = Session.resume(core, sessions_dir: dir)
-      await(fn -> memory(sup) < limit end, "supervisor memory under #{limit}")
-    end
-
-    @tag :slow
-    test "keeps no copy when the caller dies during the start", %{
-      core: core,
-      tmp_dir: dir,
-      sup: sup,
-      limit: limit
-    } do
-      # The start message waits in the mailbox of the suspended supervisor
-      # while the caller dies.
-      :erlang.suspend_process(sup)
-      {caller, ref} = spawn_monitor(fn -> Session.resume(core, sessions_dir: dir) end)
-
-      await(
-        fn -> Process.info(sup, :message_queue_len) != {:message_queue_len, 0} end,
-        "the start message in the supervisor mailbox"
-      )
-
-      Process.exit(caller, :kill)
-      assert_receive {:DOWN, ^ref, _, _, :killed}
-      :erlang.resume_process(sup)
-
-      await(fn -> memory(sup) < limit end, "supervisor memory under #{limit}")
-    end
-  end
-
-  defp memory(pid), do: pid |> Process.info(:memory) |> elem(1)
-
-  defp mode(path), do: Bitwise.band(File.stat!(path).mode, 0o777)
-
-  # The text that a resume gives an open call (transcript_test.exs pins it).
-  @interrupted elem(Helyx.Session.Transcript.interrupted_result(), 1)
-
-  @tag :tmp_dir
-  test "a resume writes nothing, and each open call gets its interrupted result right after it, once",
-       %{core: core, tmp_dir: dir} do
-    call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-
-    {:ok, handle} =
-      Helyx.Test.SessionFile.create(core, "reuse0000000", File.cwd!(), "test/transcript")
-
-    [
-      %Helyx.Message{role: :assistant, stop_reason: :tool_use, content: [call]},
-      Helyx.Message.tool_result(call, {:ok, "first answer"}),
-      %Helyx.Message{role: :assistant, stop_reason: :tool_use, content: [call]}
-    ]
-    |> Enum.reduce(handle, &Helyx.Test.SessionFile.append_message(&2, &1))
+    # Reused call id: open call gets its interrupted result right after it, once.
+    seed_session(core, "reuse0000000", "test/transcript", [
+      call_msg,
+      tr.(call, "first answer"),
+      call_msg
+    ])
 
     answered = [
       {:assistant, ""},
@@ -247,303 +140,232 @@ defmodule Helyx.Session.PersistenceTest do
       {:tool_result, @interrupted}
     ]
 
-    written = Helyx.Test.SessionFile.entries(core, "reuse0000000")
-    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    assert Helyx.Test.SessionFile.entries(core, "reuse0000000") == written
+    s1 = resume_unchanged(core, dir, "reuse0000000")
+    {:ok, _, ref1} = Session.subscribe(s1)
+    assert final_text(turn(s1, "one")) == format_roles(answered ++ [{:user, "one"}])
+    close_session(s1, ref1)
 
-    # The provider request has the result of the reused id, right after it.
-    {:ok, _, _} = Session.subscribe(session)
-    :ok = Session.prompt(session, "one")
+    # Next resume places the result right after the call again, not at the end, once.
+    s1 = resume_unchanged(core, dir, "reuse0000000")
+    rt = roles_texts(snapshot(s1).messages)
+    assert Enum.take(rt, 4) == answered
+    assert [{:user, "one"}, {:assistant, _reply}] = Enum.drop(rt, 4)
+    stop_session(s1, &GenServer.stop/1)
 
-    assert final_text(collect_until(:turn_end)) ==
-             Enum.map_join(answered ++ [{:user, "one"}], "\n", fn {r, t} -> "#{r}:#{t}" end)
-
-    stop_session(session, &GenServer.stop/1)
-
-    # The turn appended after the open call; the next resume puts the
-    # result right after the call again, not at the end, and only once.
-    written = Helyx.Test.SessionFile.entries(core, "reuse0000000")
-    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    assert Helyx.Test.SessionFile.entries(core, "reuse0000000") == written
-    {:ok, snapshot, _} = Session.subscribe(session)
-    roles_texts = Enum.map(snapshot.messages, &{&1.role, Helyx.Message.text(&1)})
-    assert Enum.take(roles_texts, 4) == answered
-    assert [{:user, "one"}, {:assistant, _reply}] = Enum.drop(roles_texts, 4)
-  end
-
-  @tag :tmp_dir
-  test "a resume label counts the assistant messages before it, not the inserted results", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-
-    {:ok, handle} =
-      Helyx.Test.SessionFile.create(core, "counts000000", File.cwd!(), "test/transcript")
-
-    handle
-    |> Helyx.Test.SessionFile.append_message(%Helyx.Message{role: :assistant, content: [call]})
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("next"))
-    |> Helyx.Test.SessionFile.append_resume_id("claude-code", "h1")
-
-    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    state = :sys.get_state(Session.pid(session))
+    # Resume label counts assistant messages before it, not inserted results.
+    seed_session(core, "counts000000", "test/transcript", [plain_call, Message.user("next"), rid])
+    {:ok, s2, _} = Session.resume(core, sessions_dir: dir, id: "counts000000")
+    state = :sys.get_state(Session.pid(s2))
     assert length(state.transcript) == 3
-    assert state.resume_ids == %{"claude-code" => {"h1", 1, nil}}
-  end
+    assert state.resume_ids == expected_ids
+    stop_session(s2, &GenServer.stop/1)
 
-  @tag :tmp_dir
-  test "a resume drops each result with no open call, keeps the label count, and writes nothing",
-       %{core: core, tmp_dir: dir} do
-    call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-    stray = %Helyx.Message.ToolCall{id: "x", name: "slow", arguments: %{}}
-
-    {:ok, handle} =
-      Helyx.Test.SessionFile.create(core, "orphan000000", File.cwd!(), "test/transcript")
-
-    handle
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("hi"))
-    |> Helyx.Test.SessionFile.append_message(%Helyx.Message{role: :assistant, content: [call]})
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.tool_result(stray, {:ok, "unknown"}))
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.tool_result(call, {:ok, "answer"}))
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.tool_result(call, {:ok, "second"}))
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("next"))
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.tool_result(call, {:ok, "late"}))
-    |> Helyx.Test.SessionFile.append_resume_id("claude-code", "h1")
+    # Stray, duplicate, and late orphan results are dropped while keeping label count.
+    seed_session(core, "orphan000000", "test/transcript", [
+      Message.user("hi"),
+      plain_call,
+      tr.(stray, "unknown"),
+      tr.(call, "answer"),
+      tr.(call, "second"),
+      Message.user("next"),
+      tr.(call, "late"),
+      rid
+    ])
 
     repaired = [{:user, "hi"}, {:assistant, ""}, {:tool_result, "answer"}, {:user, "next"}]
-
-    written = Helyx.Test.SessionFile.entries(core, "orphan000000")
-    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    assert Helyx.Test.SessionFile.entries(core, "orphan000000") == written
-    assert :sys.get_state(Session.pid(session)).resume_ids == %{"claude-code" => {"h1", 1, nil}}
-
-    # A client mounts from the snapshot: no result there lacks its call.
-    {:ok, snapshot, _} = Session.subscribe(session)
-    assert Enum.map(snapshot.messages, &{&1.role, Helyx.Message.text(&1)}) == repaired
-
-    # The provider gets the repaired history.
-    :ok = Session.prompt(session, "one")
-
-    assert final_text(collect_until(:turn_end)) ==
-             Enum.map_join(repaired ++ [{:user, "one"}], "\n", fn {r, t} -> "#{r}:#{t}" end)
+    s3 = resume_unchanged(core, dir, "orphan000000")
+    assert :sys.get_state(Session.pid(s3)).resume_ids == expected_ids
+    {:ok, snap, _} = Session.subscribe(s3)
+    assert roles_texts(snap.messages) == repaired
+    assert final_text(turn(s3, "one")) == format_roles(repaired ++ [{:user, "one"}])
   end
 
   @tag :tmp_dir
-  test "resume after a crash mid-turn says that every open tool call may have run",
-       %{core: core, tmp_dir: dir} do
-    {:ok, session} = Session.start(core, model: "test/abort", sessions_dir: dir)
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
+  test "resume handles crash open calls and labelled providers", %{core: core, tmp_dir: dir} do
+    {s1, ref1} = start_subscribed(core, model: "test/abort", sessions_dir: dir)
+    :ok = Session.prompt(s1, "hello")
 
     assert_receive {:helyx_event,
                     %Event{type: :message_end, data: %{message: %{role: :assistant}}}}
 
-    stop_session(session, &Process.exit(&1, :kill))
-    {:ok, _, _} = Session.resume(core, sessions_dir: dir)
+    Process.demonitor(ref1, [:flush])
+    stop_session(s1, &Process.exit(&1, :kill))
+    {resumed, ref2} = resume_subscribed(core, sessions_dir: dir, id: s1.id)
+    assert final_text(turn(resumed, "again")) == Enum.join(List.duplicate(@interrupted, 3), "|")
+    close_session(resumed, ref2)
 
-    resumed = %Session{id: session.id, core: core}
-    {:ok, _, _} = Session.subscribe(resumed)
-
-    :ok = Session.prompt(resumed, "again")
-    assert final_text(collect_until(:turn_end)) == Enum.join(List.duplicate(@interrupted, 3), "|")
-  end
-
-  # #584: the provider never got the derived result, so it starts fresh,
-  # and its first turn carries the result in the history.
-  @tag :tmp_dir
-  test "a resume with an interrupted call of a labelled provider starts that provider fresh",
-       %{core: core, tmp_dir: dir} do
-    alias Helyx.Test.Connected
+    # #584: the provider never got the derived result, so it starts fresh
+    # and its first turn carries the result in the history.
     Process.register(self(), Connected.controller(core))
-    call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-    {:ok, handle} = Helyx.Test.SessionFile.create(core, "label0000000", File.cwd!(), "conn/hang")
-
-    handle
-    |> Helyx.Test.SessionFile.append_message(Helyx.Message.user("push"))
-    |> Helyx.Test.SessionFile.append_resume_id("conn", "L")
-    |> Helyx.Test.SessionFile.append_message(%Helyx.Message{
-      role: :assistant,
-      model: "conn/hang",
-      stop_reason: :tool_use,
-      content: [call]
-    })
-
-    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-    :ok = Session.prompt(session, "again")
+    call = %ToolCall{id: "c1", name: "slow", arguments: %{}}
+    open = %Message{role: :assistant, model: "conn/hang", stop_reason: :tool_use, content: [call]}
+    items = [Message.user("push"), {:resume_id, "conn", "L"}, open]
+    seed_session(core, "label0000000", "conn/hang", items)
+    {:ok, s2, _} = Session.resume(core, sessions_dir: dir, id: "label0000000")
+    :ok = Session.prompt(s2, "again")
     assert_receive {:conn, :init, proc, {"hang", _tools, opts}}
     assert opts[:resume_id] == nil
     assert_receive {:conn, :turn, ^proc, {:turn, _turn_id, context}}
-    assert Enum.any?(context.messages, &(Helyx.Message.text(&1) == @interrupted))
-  end
-
-  test "a prompt that is not valid UTF-8 is rejected and the session lives", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/ok")
-    {:ok, _, _} = Session.subscribe(session)
-
-    assert {:error, :invalid_utf8} = Session.prompt(session, <<255, 254>>)
-
-    :ok = Session.prompt(session, "hello")
-    assert stop_reason(collect_until(:turn_end)) == :end_turn
-  end
-
-  @tag :tmp_dir
-  test "a write failure turns persistence off and the session lives", %{core: core, tmp_dir: dir} do
-    {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Helyx.Store.execute(Helyx.Core.store(core), "PRAGMA query_only = ON")
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :end_turn
-    assert [%{text: "the session store could not be written" <> _}] = notices(events)
-
-    # The notice goes out once: persistence stays off.
-    :ok = Session.prompt(session, "again")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :end_turn
-    assert notices(events) == []
+    assert Enum.any?(context.messages, &(Message.text(&1) == @interrupted))
   end
 
   @tag :tmp_dir
   @tag capture_log: true
-  test "killing the Store right before the final assistant message still persists it before idle unload",
-       %{tmp_dir: dir} do
-    alias Helyx.Test.{Connected, Idle}
-
-    core = start_core([Connected], sessions_dir: dir)
+  test "killing Store before final reply still persists", %{core: core, tmp_dir: dir} do
     Process.register(self(), Connected.controller(core))
-
     {:ok, session} = Session.start(core, model: "conn/hang", sessions_dir: dir)
     watcher = Idle.watch(session)
-
     :ok = Session.prompt(session, "final prompt")
     assert_receive {:conn, :init, proc, {"hang", _tools, _opts}}
     assert_receive {:conn, :turn, ^proc, {:turn, turn_id, _context}}
     assert_receive {:helyx_event, %Event{type: :message_update, data: %{text_delta: "so far"}}}
 
-    store_name = Helyx.Core.store(core)
-    store_pid = Process.whereis(store_name)
-    assert is_pid(store_pid)
-
-    # Kill Store right before the final assistant message is persisted, and immediately
-    # finish the turn without waiting for a manual restart check or a subsequent prompt.
-    ref = Process.monitor(store_pid)
-    Process.exit(store_pid, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
-
+    # Kill Store right before final assistant persistence and immediately finish the turn.
+    {store_name, _pid} = kill_store(core)
     send(proc, {:finish, turn_id})
     events = collect_until(:turn_end)
     assert stop_reason(events) == :end_turn
-    assert notices(events) == []
+    assert of_type(events, :notice) == []
 
     # Let the session idle-unload without sending another prompt.
     Idle.set_idle(session)
     mon = Idle.monitor(session)
     send(watcher, :stop)
     assert Idle.down(mon) == {:shutdown, :idle}
-
-    assert {:ok, resumed} = Helyx.Store.load_session(store_name, session.id, File.cwd!())
-
-    assert Enum.map(resumed.messages, &{&1.role, Helyx.Message.text(&1)}) == [
-             {:user, "final prompt"},
-             {:assistant, "so far"}
-           ]
+    assert {:ok, resumed} = Store.load_session(store_name, session.id, File.cwd!())
+    assert roles_texts(resumed.messages) == [{:user, "final prompt"}, {:assistant, "so far"}]
   end
 
   @tag :tmp_dir
   @tag capture_log: true
-  test "a deleted session is not resurrected when Store restarts and stops saving",
-       %{core: core, tmp_dir: dir} do
-    {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-    {:ok, %{persisting: true}, _} = Session.subscribe(session)
+  test "read-only, deleted, and down Store stop saving once", %{core: core, tmp_dir: dir} do
+    store_name = Core.store(core)
 
-    :ok = Session.prompt(session, "before delete")
-    assert stop_reason(collect_until(:turn_end)) == :end_turn
+    # Read-only write failure turns persistence off once and the session lives.
+    {s0, ref0} = start_subscribed(core, model: "test/ok", sessions_dir: dir)
+    :ok = Store.execute(store_name, "PRAGMA query_only = ON")
+    assert_stops_saving(s0, "hello", @write_failed, "again")
+    close_session(s0, ref0)
+    :ok = Store.execute(store_name, "PRAGMA query_only = OFF")
 
-    store_name = Helyx.Core.store(core)
-    store_pid = Process.whereis(store_name)
-    ref = Process.monitor(store_pid)
-    Process.exit(store_pid, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
+    # Deleted session is not resurrected after Store restarts and stops saving once.
+    {s1, ref1} = start_subscribed(core, model: "test/ok", sessions_dir: dir)
+    assert snapshot(s1).persisting
+    assert stop_reason(turn(s1, "before delete")) == :end_turn
+    {^store_name, store_pid} = kill_store(core)
+    wait_until(fn -> Process.whereis(store_name) not in [nil, store_pid] end)
+    assert :ok = Store.delete_session(store_name, s1.id)
+    assert_stops_saving(s1, "after delete", @removed, "still unsaved")
+    assert {:error, :not_found} = Store.find(store_name, s1.id)
+    close_session(s1, ref1)
 
-    wait_until(fn ->
-      pid = Process.whereis(store_name)
-      is_pid(pid) and pid != store_pid and Process.alive?(pid)
-    end)
-
-    # Explicitly delete the session before the next write runs against the restarted Store.
-    assert :ok = Helyx.Store.delete_session(store_name, session.id)
-
-    :ok = Session.prompt(session, "after delete")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :end_turn
-
-    assert [
-             %{
-               text:
-                 "the session was removed from the store; the rest of this session is not saved"
-             }
-           ] = notices(events)
-
-    assert {:ok, %{persisting: false}, _} = Session.subscribe(session)
-    assert {:error, :not_found} = Helyx.Store.find(store_name, session.id)
-
-    # Persistence stays off permanently with no repeated notices.
-    :ok = Session.prompt(session, "still unsaved")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :end_turn
-    assert notices(events) == []
-    assert {:error, :not_found} = Helyx.Store.find(store_name, session.id)
-  end
-
-  @tag :tmp_dir
-  @tag capture_log: true
-  test "a permanently unavailable Store transitions cleanly to stopped saving with a notice",
-       %{core: core, tmp_dir: dir} do
-    {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-    {:ok, %{persisting: true}, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "before outage")
-    assert stop_reason(collect_until(:turn_end)) == :end_turn
-
-    store_name = Helyx.Core.store(core)
-    store_pid = Process.whereis(store_name)
-    assert is_pid(store_pid)
-
-    # Suspend Core so Store stays down past the bounded retry window.
+    # Permanently unavailable Store (Core suspended past retry window) stops saving once.
+    {s2, _ref2} = start_subscribed(core, model: "test/ok", sessions_dir: dir)
+    assert snapshot(s2).persisting
+    assert stop_reason(turn(s2, "before outage")) == :end_turn
     :ok = :sys.suspend(core)
 
     try do
-      ref = Process.monitor(store_pid)
-      Process.exit(store_pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
+      {^store_name, _pid} = kill_store(core)
       assert Process.whereis(store_name) == nil
-
-      :ok = Session.prompt(session, "during outage")
-      events = collect_until(:turn_end)
-      assert stop_reason(events) == :end_turn
-
-      assert [
-               %{
-                 text:
-                   "the session store could not be written; the rest of this session is not saved"
-               }
-             ] = notices(events)
-
-      assert {:ok, %{persisting: false}, _} = Session.subscribe(session)
-
-      # Subsequent turns stay unsaved without repeating the notice.
-      :ok = Session.prompt(session, "still during outage")
-      events = collect_until(:turn_end)
-      assert stop_reason(events) == :end_turn
-      assert notices(events) == []
+      assert_stops_saving(s2, "during outage", @write_failed, "still during outage")
     after
       :ok = :sys.resume(core)
     end
   end
 
-  defp notices(events), do: for(%Event{type: :notice, data: data} <- events, do: data)
+  defp assert_dir_mode(sessions, dir, expected, label) do
+    core = start_core([Helyx.Test.Provider], sessions_dir: sessions)
+    {:ok, _} = Session.start(core, model: "test/ok", sessions_dir: sessions)
+    actual = mode(dir)
+    assert actual == expected, "#{label}: got 0o#{Integer.to_string(actual, 8)}"
+  end
+
+  defp assert_partial_resume(core, dir, model, stop) do
+    {session, ref} = start_subscribed(core, model: "test/#{model}", sessions_dir: dir)
+    :ok = Session.prompt(session, "hello")
+
+    if stop == :aborted do
+      assert_receive {:helyx_event, %Event{type: :message_update}}
+      :ok = Session.abort(session)
+    end
+
+    assert stop_reason(collect_until(:turn_end)) == stop
+    assert [_user, %{stop_reason: ^stop}] = snapshot(session).messages
+    stop_str = Atom.to_string(stop)
+    last = List.last(SessionFile.entries(core, session.id))
+    assert %{"role" => "assistant", "stop_reason" => ^stop_str} = last
+    :ok = Session.set_model(session, "test/transcript")
+    seen = "user:hello\nassistant:so far\nuser:next"
+    assert final_text(turn(session, "next")) == seen
+    close_session(session, ref)
+    {resumed, ref2} = resume_subscribed(core, sessions_dir: dir, id: session.id)
+    # The answer of the "next" turn holds the context it saw.
+    assert final_text(turn(resumed, "again")) == "#{seen}\nassistant:#{seen}\nuser:again"
+    close_session(resumed, ref2)
+  end
+
+  defp assert_stops_saving(session, first, notice, second) do
+    events = turn(session, first)
+    assert stop_reason(events) == :end_turn
+    assert [%{text: ^notice}] = of_type(events, :notice)
+    assert snapshot(session).persisting == false
+    # Persistence stays off permanently with no repeated notices.
+    events = turn(session, second)
+    assert stop_reason(events) == :end_turn
+    assert of_type(events, :notice) == []
+  end
+
+  defp start_subscribed(core, opts) do
+    {:ok, session} = Session.start(core, opts)
+    {:ok, _, ref} = Session.subscribe(session)
+    {session, ref}
+  end
+
+  defp resume_subscribed(core, opts) do
+    {:ok, session, _} = Session.resume(core, opts)
+    {:ok, _, ref} = Session.subscribe(session)
+    {session, ref}
+  end
+
+  defp resume_unchanged(core, dir, id) do
+    written = SessionFile.entries(core, id)
+    {:ok, session, _} = Session.resume(core, sessions_dir: dir, id: id)
+    assert SessionFile.entries(core, id) == written
+    session
+  end
+
+  defp close_session(session, ref) do
+    Process.demonitor(ref, [:flush])
+    stop_session(session, &GenServer.stop/1)
+  end
+
+  defp turn(session, text) do
+    :ok = Session.prompt(session, text)
+    collect_until(:turn_end)
+  end
+
+  defp seed_session(core, id, model, items) do
+    {:ok, handle} = SessionFile.create(core, id, File.cwd!(), model)
+
+    Enum.reduce(items, handle, fn
+      {:resume_id, provider, rid}, h -> SessionFile.append_resume_id(h, provider, rid)
+      msg, h -> SessionFile.append_message(h, msg)
+    end)
+  end
+
+  defp kill_store(core) do
+    store_name = Core.store(core)
+    store_pid = Process.whereis(store_name)
+    assert is_pid(store_pid)
+    ref = Process.monitor(store_pid)
+    Process.exit(store_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^store_pid, :killed}
+    {store_name, store_pid}
+  end
+
+  defp roles_texts(msgs), do: Enum.map(msgs, &{&1.role, Message.text(&1)})
+  defp format_roles(pairs), do: Enum.map_join(pairs, "\n", fn {r, t} -> "#{r}:#{t}" end)
+  defp memory(pid), do: pid |> Process.info(:memory) |> elem(1)
+  defp mode(path), do: Bitwise.band(File.stat!(path).mode, 0o777)
 end

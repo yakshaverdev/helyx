@@ -6,9 +6,10 @@ defmodule Helyx.Session.CompactionTest do
 
   import Helyx.Test.Events
 
-  alias Helyx.{Event, Session}
-  alias Helyx.Session.Server.Flow
-  alias Helyx.Test.Connected
+  alias Helyx.{Event, Message, Session, Usage}
+  alias Helyx.Session.Server.{Flow, Wait}
+  alias Helyx.Session.Transcript
+  alias Helyx.Test.{Connected, SessionCase, SessionFile}
 
   @done {:done, %{stop_reason: :end_turn, usage: nil}}
 
@@ -16,31 +17,66 @@ defmodule Helyx.Session.CompactionTest do
 
   setup %{tmp_dir: dir} do
     core = :"core_#{System.unique_integer([:positive])}"
-
-    start_supervised!(
-      {Helyx.Core, name: core, plugins: [Connected, Helyx.Test.Provider], sessions_dir: dir}
-    )
-
+    plugins = [Connected, Helyx.Test.Provider]
+    start_supervised!({Helyx.Core, name: core, plugins: plugins, sessions_dir: dir})
     Process.register(self(), Connected.controller(core))
     %{core: core}
   end
 
   defp start(core, model, opts \\ []) do
     {:ok, session} = Session.start(core, [model: model] ++ opts)
-    {:ok, _, _} = Session.subscribe(session)
-    session
+    {:ok, _, ref} = Session.subscribe(session)
+    {session, ref}
   end
+
+  defp stop({session, ref}) do
+    Process.demonitor(ref, [:flush])
+    SessionCase.stop_session(session, &GenServer.stop/1)
+  end
+
+  defp turn_outcome, do: List.last(collect_until(:turn_end)).data
+
+  defp prompt_events(session, text \\ "one") do
+    :ok = Session.prompt(session, text)
+    collect_until(:turn_end)
+  end
+
+  defp emit_batch(proc, turn_id, events),
+    do: send(proc, {:batch, Enum.map(events, &{:event, turn_id, &1})})
 
   # Starts a compaction on an idle "hang" session and returns its request.
   defp compacting(core, model \\ "conn/hang") do
-    session = start(core, model)
+    {session, ref} = start(core, model)
     assert :ok = Session.compact(session, "keep the plan")
     assert_receive {:conn, :compact, proc, {:compact, turn_id, "keep the plan"}}
-    {session, proc, turn_id}
+    {session, ref, proc, turn_id}
   end
 
-  test "a compaction is a turn with no user message and no assistant message", %{core: core} do
-    {session, proc, turn_id} = compacting(core)
+  defp held_compact(core, opts, instructions) do
+    {session, ref} = start(core, "conn/late_interrupt", opts)
+    :ok = Session.prompt(session, "one")
+    assert_receive {:conn, :turn, proc, _}
+    assert :ok = Session.compact(session, instructions)
+    assert_receive {:held, from}
+    {session, ref, proc, from}
+  end
+
+  defp finish_compaction(proc, after_ \\ 2) do
+    assert_receive {:conn, :compact, ^proc, {:compact, turn_id, _}}
+    emit_batch(proc, turn_id, [{:compaction, 9, after_}, @done])
+    assert turn_outcome() == %{outcome: :done}
+  end
+
+  defp compaction_entries(core, session_id),
+    do: for(%{"type" => "compaction"} = e <- SessionFile.entries(core, session_id), do: e)
+
+  test "manual compaction rejects bad UTF-8, runs turn, queues steer", %{core: core} do
+    {session, _ref} = start(core, "conn/hang")
+    assert {:error, :invalid_utf8} = Session.compact(session, <<255>>)
+    refute_received {:conn, :compact, _, _}
+
+    assert :ok = Session.compact(session, "keep the plan")
+    assert_receive {:conn, :compact, proc, {:compact, turn_id, "keep the plan"}}
     assert_receive {:helyx_event, %Event{type: :turn_start, turn_id: ^turn_id, data: data}}
     assert data == %{origin: :compaction}
 
@@ -51,7 +87,7 @@ defmodule Helyx.Session.CompactionTest do
     assert :ok = Session.steer(session, "after")
     refute_received {:conn, :steer, _, _}
 
-    send(proc, {:batch, [{:event, turn_id, {:compaction, 300, 40}}, {:event, turn_id, @done}]})
+    emit_batch(proc, turn_id, [{:compaction, 300, 40}, @done])
     events = collect_until(:turn_end)
 
     assert [%{trigger: :manual, tokens_before: 300, tokens_after: 40}] =
@@ -62,335 +98,241 @@ defmodule Helyx.Session.CompactionTest do
 
     # The steer opens the next turn.
     assert_receive {:conn, :turn, ^proc, {:turn, _id, context}}
-    assert Helyx.Message.text(List.last(context.messages)) == "after"
+    assert Message.text(List.last(context.messages)) == "after"
   end
 
-  test "a compaction turn that ends with no compaction event fails", %{core: core} do
-    {_session, proc, turn_id} = compacting(core)
-    send(proc, {:batch, [{:event, turn_id, @done}]})
-    events = collect_until(:turn_end)
+  test "compaction turn errors and mid-turn abort", %{core: core} do
+    {s1, r1, proc1, id1} = compacting(core)
+    emit_batch(proc1, id1, [@done])
+    assert turn_outcome() == %{outcome: :error, error: "the provider reported no compaction"}
+    stop({s1, r1})
 
-    assert List.last(events).data == %{
-             outcome: :error,
-             error: "the provider reported no compaction"
-           }
-  end
-
-  test "a context request in a compaction turn is a bad action", %{core: core} do
-    {_session, proc, turn_id} = compacting(core, "conn/context")
-    send(proc, {:need_context, turn_id, "x"})
-    events = collect_until(:turn_end)
-    assert %{outcome: :error, error: error} = List.last(events).data
+    {s2, r2, proc2, id2} = compacting(core, "conn/context")
+    send(proc2, {:need_context, id2, "x"})
+    assert %{outcome: :error, error: error} = turn_outcome()
     assert error =~ "need_context"
-  end
+    stop({s2, r2})
 
-  test "a compaction during a turn aborts the turn, then compacts", %{core: core} do
-    session = start(core, "conn/hang")
-    :ok = Session.prompt(session, "one")
-    assert_receive {:conn, :turn, _proc, _request}
+    {s3, _r3} = start(core, "conn/hang")
+    :ok = Session.prompt(s3, "one")
+    assert_receive {:conn, :turn, _proc, _}
     assert_receive {:helyx_event, %Event{type: :message_update}}
-
-    assert :ok = Session.compact(session)
-    events = collect_until(:turn_end)
-    assert List.last(events).data == %{outcome: :aborted}
-    assert {:error, :turn_running} = Session.compact(session)
-
+    assert :ok = Session.compact(s3)
+    assert turn_outcome() == %{outcome: :aborted}
+    assert {:error, :turn_running} = Session.compact(s3)
     assert_receive {:conn, :compact, _proc, {:compact, turn_id, ""}}
     assert_receive {:helyx_event, %Event{type: :turn_start, turn_id: ^turn_id}}
     refute_received {:conn, :turn, _, _}
   end
 
-  test "an abort in the wait drops the compaction that waits", %{core: core} do
-    session = start(core, "conn/late_interrupt")
-    pid = Session.pid(session)
-    :ok = Session.prompt(session, "one")
-    assert_receive {:conn, :turn, proc, _request}
-
-    assert :ok = Session.compact(session)
-    assert_receive {:held, from}
-    abort = Task.async(fn -> Session.abort(session) end)
+  test "waiting compaction: abort drops, follow-up queues after", %{core: core, tmp_dir: dir} do
+    {s1, r1, p1, from1} = held_compact(core, [], "")
+    pid = Session.pid(s1)
+    abort = Task.async(fn -> Session.abort(s1) end)
     # The abort call reaches the session before the interrupt answer.
-    Helyx.Test.SessionCase.await(
-      fn ->
-        match?(%Helyx.Session.Server.Wait{callers: [_ | _]}, :sys.get_state(pid).phase.wait)
-      end,
+    SessionCase.await(
+      fn -> match?(%Wait{callers: [_ | _]}, :sys.get_state(pid).phase.wait) end,
       "the abort call in the wait"
     )
 
-    send(proc, {:answer, from, :ok})
-
+    send(p1, {:answer, from1, :ok})
     assert :ok = Task.await(abort)
+    assert turn_outcome() == %{outcome: :aborted}
     assert %Flow.Idle{} = :sys.get_state(pid).phase
     refute_received {:conn, :compact, _, _}
-  end
+    stop({s1, r1})
 
-  @tag :tmp_dir
-  test "a compaction in the wait starts before a queued follow-up, and the file records it",
-       %{core: core, tmp_dir: dir} do
-    session = start(core, "conn/late_interrupt", sessions_dir: dir)
-    :ok = Session.prompt(session, "one")
-    assert_receive {:conn, :turn, proc, _request}
-
-    assert :ok = Session.compact(session, "keep")
-    assert_receive {:held, from}
-    assert List.last(collect_until(:turn_end)).data == %{outcome: :aborted}
-    assert :ok = Session.follow_up(session, "f")
-    send(proc, {:answer, from, :ok})
-
-    assert_receive {:conn, :compact, ^proc, {:compact, turn_id, "keep"}}
+    {s2, _r2, p2, from2} = held_compact(core, [sessions_dir: dir], "keep")
+    assert turn_outcome() == %{outcome: :aborted}
+    assert :ok = Session.follow_up(s2, "f")
+    send(p2, {:answer, from2, :ok})
+    assert_receive {:conn, :compact, ^p2, {:compact, turn_id, "keep"}}
     refute_received {:conn, :turn, _, _}
-    send(proc, {:batch, [{:event, turn_id, {:compaction, 9, 2}}, {:event, turn_id, @done}]})
-    assert_receive {:conn, :turn, ^proc, {:turn, _id, context}}
-    assert Helyx.Message.text(List.last(context.messages)) == "f"
-
-    entries = Helyx.Test.SessionFile.entries(core, session.id)
+    emit_batch(p2, turn_id, [{:compaction, 9, 2}, @done])
+    assert_receive {:conn, :turn, ^p2, {:turn, _id, context}}
+    assert Message.text(List.last(context.messages)) == "f"
 
     assert [%{"trigger" => "manual", "tokens_before" => 9, "tokens_after" => 2}] =
-             for(%{"type" => "compaction"} = e <- entries, do: e)
+             compaction_entries(core, s2.id)
   end
 
-  test "a provider that keeps no history answers with a notice", %{core: core} do
-    session = start(core, "test/ok")
-    :ok = Session.prompt(session, "before")
-    collect_until(:turn_end)
-    provider = :sys.get_state(Session.pid(session)).phase.provider.pid
-
-    assert :ok = Session.compact(session)
+  test "no-history notice, auto compaction, and token bounds", %{core: core, tmp_dir: dir} do
+    {no_hist, nh_ref} = start(core, "test/ok")
+    prompt_events(no_hist, "before")
+    provider = :sys.get_state(Session.pid(no_hist)).phase.provider.pid
+    assert :ok = Session.compact(no_hist)
     events = collect_until(:turn_end)
-
     assert [%{text: text}] = of_type(events, :notice)
     assert text =~ "no history"
     assert List.last(events).data == %{outcome: :done}
     assert messages(events) == []
     assert of_type(events, :compaction) == []
+    assert List.last(prompt_events(no_hist, "after")).data == %{outcome: :done}
+    assert :sys.get_state(Session.pid(no_hist)).phase.provider.pid == provider
+    stop({no_hist, nh_ref})
 
-    :ok = Session.prompt(session, "after")
-    assert List.last(collect_until(:turn_end)).data == %{outcome: :done}
-    assert :sys.get_state(Session.pid(session)).phase.provider.pid == provider
-  end
-
-  test "a compaction in a model turn is automatic, and the turn goes on", %{core: core} do
-    session = start(core, "conn/events.compaction")
-    :ok = Session.prompt(session, "one")
-    events = collect_until(:turn_end)
+    {session, ref} = start(core, "conn/events.compaction", sessions_dir: dir)
+    auto_events = prompt_events(session)
 
     assert [%{trigger: :auto, tokens_before: 5, tokens_after: nil}] =
-             of_type(events, :compaction)
+             of_type(auto_events, :compaction)
 
-    assert [%{role: :user}, %{role: :assistant}] = messages(events)
-  end
-
-  test "a token count is at most 10^9 and not negative", %{core: core} do
-    session = start(core, "conn/events.compaction_max")
-    :ok = Session.prompt(session, "one")
-    events = collect_until(:turn_end)
-    assert [%{tokens_before: 1_000_000_000, tokens_after: 0}] = of_type(events, :compaction)
-
-    for name <- ["compaction_over", "compaction_neg"] do
-      session = start(core, "conn/events." <> name)
-      :ok = Session.prompt(session, "one")
-      events = collect_until(:turn_end)
-      assert of_type(events, :compaction) == []
-      assert %{outcome: :error, error: error} = List.last(events).data
-      assert error =~ "bad_stream_event"
-    end
-  end
-
-  test "instructions that are not valid UTF-8 are refused", %{core: core} do
-    session = start(core, "conn/hang")
-    assert {:error, :invalid_utf8} = Session.compact(session, <<255>>)
-    refute_received {:conn, :compact, _, _}
-  end
-
-  @tag :tmp_dir
-  test "the session file records the compaction, and a resume adds no message", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    session = start(core, "conn/events.compaction", sessions_dir: dir)
-    :ok = Session.prompt(session, "one")
-    collect_until(:turn_end)
-
-    entries = Helyx.Test.SessionFile.entries(core, session.id)
-
-    assert [entry] = for(%{"type" => "compaction"} = e <- entries, do: e)
-
+    assert [%{role: :user}, %{role: :assistant}] = messages(auto_events)
+    assert [entry] = compaction_entries(core, session.id)
     assert %{"provider" => "conn", "trigger" => "auto", "tokens_before" => 5} = entry
     assert entry["tokens_after"] == nil
 
-    Helyx.Test.SessionFile.stop(session)
-    assert {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
-    {:ok, snapshot, _} = Session.subscribe(resumed)
+    Process.demonitor(ref, [:flush])
+    SessionFile.stop(session)
+    assert {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: session.id)
+    {:ok, snapshot, r_ref} = Session.subscribe(resumed)
     assert [%{role: :user}, %{role: :assistant}] = snapshot.messages
+    stop({resumed, r_ref})
+
+    {s_max, r_max} = start(core, "conn/events.compaction_max")
+    max_events = prompt_events(s_max)
+    assert [%{tokens_before: 1_000_000_000, tokens_after: 0}] = of_type(max_events, :compaction)
+    stop({s_max, r_max})
+
+    for name <- ["compaction_over", "compaction_neg"] do
+      {s, r} = start(core, "conn/events." <> name)
+      bad_events = prompt_events(s)
+      compactions = of_type(bad_events, :compaction)
+      assert compactions == [], "name=#{name}, got: #{inspect(compactions)}"
+      assert %{outcome: :error, error: error} = List.last(bad_events).data
+      assert error =~ "bad_stream_event", "name=#{name}, got: #{inspect(error)}"
+      stop({s, r})
+    end
   end
 
   describe "the context estimate after a compaction (#712)" do
-    @describetag :tmp_dir
+    defp assert_resumed_context(core, dir, session, refs) do
+      {:ok, live, sub_ref} = Session.subscribe(session)
+      Enum.each([sub_ref | refs], &Process.demonitor(&1, [:flush]))
+      SessionFile.stop(session)
+      {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: session.id)
+      {:ok, snapshot, res_ref} = Session.subscribe(resumed)
+      assert snapshot.context == live.context
+      stop({resumed, res_ref})
+      live.context
+    end
 
     # A turn whose usage has 800 context tokens, then a compaction to
     # `after_` tokens, and a turn with no usage: "two" and "so far", 9 bytes.
-    defp compacted_estimate(core, dir, after_) do
-      session = start(core, "conn/hang", sessions_dir: dir)
-      :ok = Session.prompt(session, "one")
-      assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
-      usage = %Helyx.Usage{context_tokens: 800, context_window: 1000}
-      done = {:done, %{stop_reason: :end_turn, usage: usage}}
-      send(proc, {:batch, [{:event, turn_id, {:text_delta, "a"}}, {:event, turn_id, done}]})
-      collect_until(:turn_end)
-      assert :ok = Session.compact(session)
-      compacted(proc, after_)
-      :ok = Session.prompt(session, "two")
-      assert_receive {:conn, :turn, ^proc, {:turn, turn_id, _}}
-      send(proc, {:finish, turn_id})
-      collect_until(:turn_end)
-      session
-    end
+    test "re-subscribe and resume keep live estimate", %{core: core, tmp_dir: dir} do
+      usage = %Usage{context_tokens: 800, context_window: 1000}
 
-    test "a re-subscribe gets the estimate of the live path", %{core: core, tmp_dir: dir} do
-      session = compacted_estimate(core, dir, 40)
-      {:ok, snapshot, _} = Session.subscribe(session)
-      assert %{tokens: 40, window: 1000, bytes: 9} = snapshot.context
-    end
+      for after_ <- [40, nil] do
+        {session, ref} = start(core, "conn/hang", sessions_dir: dir)
+        :ok = Session.prompt(session, "one")
+        assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
+        done = {:done, %{stop_reason: :end_turn, usage: usage}}
+        emit_batch(proc, turn_id, [{:text_delta, "a"}, done])
+        collect_until(:turn_end)
+        assert :ok = Session.compact(session)
+        finish_compaction(proc, after_)
+        :ok = Session.prompt(session, "two")
+        assert_receive {:conn, :turn, ^proc, {:turn, turn_id, _}}
+        send(proc, {:finish, turn_id})
+        collect_until(:turn_end)
 
-    test "a resume gets the estimate of the live path", %{core: core, tmp_dir: dir} do
-      session = compacted_estimate(core, dir, nil)
-      {:ok, live, _} = Session.subscribe(session)
-      assert %{tokens: nil, window: 1000, bytes: 9} = live.context
+        assert %{tokens: ^after_, window: 1000, bytes: 9} =
+                 assert_resumed_context(core, dir, session, [ref])
+      end
 
-      Helyx.Test.SessionFile.stop(session)
-      {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
-      {:ok, snapshot, _} = Session.subscribe(resumed)
-      assert snapshot.context == live.context
-    end
+      # The interrupted result of a resume is not on disk, so the entry names
+      # the message before the compaction.
+      call = %Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
+      open = %Message{role: :assistant, stop_reason: :tool_use, content: [call], usage: usage}
+      {:ok, file} = SessionFile.create(core, "open00000000", File.cwd!(), "conn/hang")
+      SessionFile.append_message(file, open)
 
-    # The interrupted result of a resume is not on disk, so the entry names
-    # the message before the compaction.
-    test "a compaction after an interrupted result keeps its estimate at the next resume", %{
-      core: core,
-      tmp_dir: dir
-    } do
-      call = %Helyx.Message.ToolCall{id: "c1", name: "slow", arguments: %{}}
-      usage = %Helyx.Usage{context_tokens: 800, context_window: 1000}
-
-      open = %Helyx.Message{
-        role: :assistant,
-        stop_reason: :tool_use,
-        content: [call],
-        usage: usage
-      }
-
-      {:ok, file} = Helyx.Test.SessionFile.create(core, "open00000000", File.cwd!(), "conn/hang")
-      Helyx.Test.SessionFile.append_message(file, open)
-
-      {:ok, session, _} = Session.resume(core, sessions_dir: dir)
-      {:ok, _, _} = Session.subscribe(session)
+      {:ok, session, _} = Session.resume(core, sessions_dir: dir, id: "open00000000")
+      {:ok, _, ref} = Session.subscribe(session)
       assert :ok = Session.compact(session)
       assert_receive {:conn, :compact, proc, {:compact, turn_id, _}}
-      send(proc, {:batch, [{:event, turn_id, {:compaction, 9, 40}}, {:event, turn_id, @done}]})
+      emit_batch(proc, turn_id, [{:compaction, 9, 40}, @done])
       collect_until(:turn_end)
-      {:ok, live, _} = Session.subscribe(session)
-      assert %{tokens: 40, bytes: 0} = live.context
-
-      Helyx.Test.SessionFile.stop(session)
-      {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
-      {:ok, snapshot, _} = Session.subscribe(resumed)
-      assert snapshot.context == live.context
+      assert %{tokens: 40, bytes: 0} = assert_resumed_context(core, dir, session, [ref])
     end
   end
 
   describe "a reconnect after a compaction" do
-    @describetag :tmp_dir
+    defp idle_compact(session, proc, turn_id) do
+      send(proc, {:finish, turn_id})
+      collect_until(:turn_end)
+      assert :ok = Session.compact(session)
+    end
 
-    # A turn of a fresh program with the label "L"; its reply "so far" is
-    # open. Returns the session, the provider, and the turn id.
-    defp labelled(core, dir) do
-      session = start(core, "conn/hang", sessions_dir: dir)
+    defp resumable(session) do
+      %{transcript: transcript, resume_ids: ids} = :sys.get_state(Session.pid(session))
+      Transcript.resumable(transcript, ids, "conn")
+    end
+
+    # Starts a turn labelled "L" (reply "so far" open), runs `action`, restarts
+    # from disk as after a crash/quit, and asserts the reconnected resume_id.
+    defp check_reconnect(core, dir, expected, action) do
+      {session, ref} = start(core, "conn/hang", sessions_dir: dir)
       :ok = Session.prompt(session, "one")
       assert_receive {:conn, :init, proc, {"hang", _tools, _opts}}
       assert_receive {:conn, :turn, ^proc, {:turn, turn_id, _}}
-      send(proc, {:batch, [{:event, turn_id, {:resume_id, "L", 0}}]})
+      emit_batch(proc, turn_id, [{:resume_id, "L", 0}])
       assert_receive {:helyx_event, %Event{type: :resume_id}}
-      {session, proc, turn_id}
-    end
+      action.(session, proc, turn_id)
 
-    defp compacted(proc, after_ \\ 2) do
-      assert_receive {:conn, :compact, ^proc, {:compact, turn_id, _}}
-      events = [{:event, turn_id, {:compaction, 9, after_}}, {:event, turn_id, @done}]
-      send(proc, {:batch, events})
-      assert List.last(collect_until(:turn_end)).data == %{outcome: :done}
-    end
-
-    # The session restarts from its file, as after a crash or a quit, and
-    # the next turn connects a new provider process.
-    defp reconnect(core, session, dir) do
-      Helyx.Test.SessionFile.stop(session)
-      {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
+      Process.demonitor(ref, [:flush])
+      SessionFile.stop(session)
+      {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: session.id)
       :ok = Session.prompt(resumed, "two")
-      assert_receive {:conn, :init, _proc, {"hang", _tools, opts}}
-      opts[:resume_id]
+      assert_receive {:conn, :init, proc2, {"hang", _tools, opts}}
+      assert_receive {:conn, :turn, ^proc2, _}
+      SessionFile.stop(resumed)
+      assert opts[:resume_id] == expected
     end
 
-    test "after an aborted reply, the compacted history resumes", %{core: core, tmp_dir: dir} do
-      {session, proc, _turn_id} = labelled(core, dir)
-      assert :ok = Session.compact(session)
-      assert List.last(collect_until(:turn_end)).data == %{outcome: :aborted}
-      compacted(proc)
-
-      state = :sys.get_state(Session.pid(session))
-
-      assert {"L", _, _} =
-               Helyx.Session.Transcript.resumable(state.transcript, state.resume_ids, "conn")
-
-      assert reconnect(core, session, dir) == "L"
-    end
-
-    test "after an idle compaction, the history resumes", %{core: core, tmp_dir: dir} do
-      {session, proc, turn_id} = labelled(core, dir)
-      send(proc, {:finish, turn_id})
-      collect_until(:turn_end)
-      assert :ok = Session.compact(session)
-      compacted(proc)
-      assert reconnect(core, session, dir) == "L"
-    end
-
-    test "with no compaction after an abort, the program starts fresh", %{
+    test "resumes only when compaction is the latest committed boundary", %{
       core: core,
       tmp_dir: dir
     } do
-      {session, _proc, _turn_id} = labelled(core, dir)
-      assert :ok = Session.abort(session)
-      assert reconnect(core, session, dir) == nil
-    end
+      # After an aborted reply, the compacted history resumes.
+      check_reconnect(core, dir, "L", fn s, p, _ ->
+        assert :ok = Session.compact(s)
+        assert turn_outcome() == %{outcome: :aborted}
+        finish_compaction(p)
+        assert {"L", _, _} = resumable(s)
+      end)
 
-    test "a reply after the compaction that an abort cuts starts fresh", %{
-      core: core,
-      tmp_dir: dir
-    } do
-      {session, proc, turn_id} = labelled(core, dir)
-      send(proc, {:finish, turn_id})
-      collect_until(:turn_end)
-      assert :ok = Session.compact(session)
-      compacted(proc)
-      :ok = Session.prompt(session, "after")
-      assert_receive {:conn, :turn, ^proc, _request}
-      assert_receive {:helyx_event, %Event{type: :message_update}}
-      assert :ok = Session.abort(session)
-      assert reconnect(core, session, dir) == nil
-    end
+      # After an idle compaction, the history resumes.
+      check_reconnect(core, dir, "L", fn s, p, id ->
+        idle_compact(s, p, id)
+        finish_compaction(p)
+      end)
 
-    test "a new resume id after the compaction drops it", %{core: core, tmp_dir: dir} do
-      {session, proc, turn_id} = labelled(core, dir)
-      send(proc, {:finish, turn_id})
-      collect_until(:turn_end)
-      assert :ok = Session.compact(session)
-      assert_receive {:conn, :compact, ^proc, {:compact, turn_id, _}}
-      events = [{:compaction, 9, 2}, {:resume_id, "M", 0}, @done]
-      send(proc, {:batch, Enum.map(events, &{:event, turn_id, &1})})
-      assert List.last(collect_until(:turn_end)).data == %{outcome: :done}
+      # With no compaction after an abort, the program starts fresh.
+      check_reconnect(core, dir, nil, fn s, _, _ ->
+        assert :ok = Session.abort(s)
+        assert turn_outcome() == %{outcome: :aborted}
+      end)
 
-      state = :sys.get_state(Session.pid(session))
-      assert Helyx.Session.Transcript.resumable(state.transcript, state.resume_ids, "conn") == nil
-      assert reconnect(core, session, dir) == nil
+      # A reply after the compaction that an abort cuts starts fresh.
+      check_reconnect(core, dir, nil, fn s, p, id ->
+        idle_compact(s, p, id)
+        finish_compaction(p)
+        :ok = Session.prompt(s, "after")
+        assert_receive {:conn, :turn, ^p, _}
+        assert_receive {:helyx_event, %Event{type: :message_update}}
+        assert :ok = Session.abort(s)
+        assert turn_outcome() == %{outcome: :aborted}
+      end)
+
+      # A new resume id after the compaction drops it.
+      check_reconnect(core, dir, nil, fn s, p, id ->
+        idle_compact(s, p, id)
+        assert_receive {:conn, :compact, ^p, {:compact, c_id, _}}
+        emit_batch(p, c_id, [{:compaction, 9, 2}, {:resume_id, "M", 0}, @done])
+        assert turn_outcome() == %{outcome: :done}
+        assert resumable(s) == nil
+      end)
     end
   end
 end

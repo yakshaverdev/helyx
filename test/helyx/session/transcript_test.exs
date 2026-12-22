@@ -4,6 +4,11 @@ defmodule Helyx.Session.TranscriptTest do
   alias Helyx.Message
   alias Helyx.Session.Transcript
 
+  # The session stopped while the call ran (docs/features/interrupted-calls.md).
+  @interrupted "The session stopped while this tool call ran, and its result was lost. " <>
+                 "The call may have run in full, in part, or not at all. " <>
+                 "Check its effects before you repeat it."
+
   defp call(id), do: %Message.ToolCall{id: id, name: "read", arguments: %{}}
 
   defp assistant(content, model \\ "claude-code/sonnet"),
@@ -11,373 +16,254 @@ defmodule Helyx.Session.TranscriptTest do
 
   defp result(id), do: Message.tool_result(call(id), {:ok, "done"})
 
-  describe "open_calls/1" do
-    test "gives the calls with no result, in call order" do
-      transcript = [
-        Message.user("hi"),
-        assistant([call("a"), call("b"), call("c")]),
-        result("b")
-      ]
+  # Its id is derived from the assistant message "m" and the place of the call.
+  defp interrupted(id, place \\ 0),
+    do: %{Message.tool_result(call(id), {:error, @interrupted}) | id: "m:#{place}"}
 
-      assert Transcript.open_calls(transcript) == [call("a"), call("c")]
-    end
+  defp used(cost),
+    do: %{assistant([]) | usage: %Helyx.Usage{input: 1, cost: cost, cost_kind: cost && :list}}
 
-    test "a result answers the first open call with its id, and a stray result changes nothing" do
-      transcript = [assistant([call("a"), call("a")]), result("a"), result("x")]
-      assert Transcript.open_calls(transcript) == [call("a")]
-      assert Transcript.open_calls([]) == []
-    end
+  defp ids(label), do: %{"claude-code" => label}
 
-    test "only the last assistant message has open calls, and none after another message" do
-      assert Transcript.open_calls([assistant([call("a")]), assistant([call("b")])]) ==
-               [call("b")]
+  defp resume(transcript, resume_ids),
+    do: Transcript.resume(transcript, resume_ids, "claude-code")
 
-      assert Transcript.open_calls([assistant([call("a")]), Message.user("next")]) == []
+  defp resumable(transcript, resume_ids),
+    do: Transcript.resumable(transcript, resume_ids, "claude-code")
+
+  test "open_calls/1 returns unanswered calls of the trailing assistant message in order" do
+    cases = [
+      {"empty", [], []},
+      {"unanswered in call order",
+       [Message.user("hi"), assistant([call("a"), call("b"), call("c")]), result("b")],
+       [call("a"), call("c")]},
+      {"answers first duplicate id, ignores stray",
+       [assistant([call("a"), call("a")]), result("a"), result("x")], [call("a")]},
+      {"only last assistant", [assistant([call("a")]), assistant([call("b")])], [call("b")]},
+      {"none after user", [assistant([call("a")]), Message.user("next")], []}
+    ]
+
+    for {label, transcript, expected} <- cases do
+      actual = Transcript.open_calls(transcript)
+      assert actual == expected, "#{label}: got #{inspect(actual)}"
     end
   end
 
-  describe "repair/1" do
-    # The session stopped while the call ran (docs/features/interrupted-calls.md).
-    @interrupted "The session stopped while this tool call ran, and its result was lost. " <>
-                   "The call may have run in full, in part, or not at all. " <>
-                   "Check its effects before you repeat it."
+  test "repair/1 synthesizes interrupted results, drops orphans, and is idempotent" do
+    u_hi = Message.user("hi")
+    u_next = Message.user("next")
+    a1 = assistant([call("a")])
+    ab = assistant([call("a"), call("b")])
+    aborted = Message.tool_result(call("a"), {:error, "aborted"})
+    clean = [u_hi, a1, result("a"), assistant([])]
+    # A stored aborted result of a user abort stays aborted.
+    kept_aborted = [a1, aborted, u_next]
+    reused = [a1, result("a"), a1, u_next, a1, result("a")]
 
-    # Its id is derived from the assistant message "m" and the place of the call.
-    defp interrupted(id, place \\ 0),
-      do: %{Message.tool_result(call(id), {:error, @interrupted}) | id: "m:#{place}"}
+    orphans =
+      [result("x"), u_hi, ab, result("x"), result("a"), result("a"), result("b")] ++
+        [u_next, result("b")]
 
-    test "leaves a transcript with no open calls unchanged" do
-      transcript = [Message.user("hi"), assistant([call("a")]), result("a"), assistant([])]
-      assert Transcript.repair(transcript) == transcript
-      assert Transcript.repair([]) == []
+    cases = [
+      {"empty", [], []},
+      {"no open calls", clean, clean},
+      {"stored aborted stays", kept_aborted, kept_aborted},
+      {"unanswered before user", [a1, u_next, assistant([])],
+       [a1, interrupted("a"), u_next, assistant([])]},
+      {"late result after user dropped", [a1, u_next, result("a")],
+       [a1, interrupted("a"), u_next]},
+      {"unknown, duplicate, and leading/trailing orphans dropped", orphans,
+       [u_hi, ab, result("a"), result("b"), u_next]},
+      {"one of two answered puts interrupted after answered", [ab, result("b"), u_next],
+       [ab, result("b"), interrupted("a"), u_next]},
+      {"reused call id answered only after its own message", reused,
+       List.insert_at(reused, 3, interrupted("a"))},
+      {"trailing open calls answered at end", [u_hi, ab],
+       [u_hi, ab, interrupted("a"), interrupted("b", 1)]}
+    ]
 
-      # A stored aborted result of a user abort stays aborted.
-      aborted = Message.tool_result(call("a"), {:error, "aborted"})
-      transcript = [assistant([call("a")]), aborted, Message.user("next")]
-      assert Transcript.repair(transcript) == transcript
-    end
-
-    test "a call never answered gets its result right after it, before the next user message" do
-      transcript = [assistant([call("a")]), Message.user("next"), assistant([])]
-
-      assert Transcript.repair(transcript) ==
-               [assistant([call("a")]), interrupted("a"), Message.user("next"), assistant([])]
-    end
-
-    test "a result after a later message does not answer the call, and it is dropped" do
-      transcript = [assistant([call("a")]), Message.user("next"), result("a")]
-
-      assert Transcript.repair(transcript) ==
-               [assistant([call("a")]), interrupted("a"), Message.user("next")]
-    end
-
-    test "a result with an unknown id, a second result, and a result with no call before it are dropped" do
-      transcript = [
-        result("x"),
-        Message.user("hi"),
-        assistant([call("a"), call("b")]),
-        result("x"),
-        result("a"),
-        result("a"),
-        result("b"),
-        Message.user("next"),
-        result("b")
-      ]
-
+    for {label, transcript, expected} <- cases do
       repaired = Transcript.repair(transcript)
-
-      assert repaired ==
-               [
-                 Message.user("hi"),
-                 assistant([call("a"), call("b")]),
-                 result("a"),
-                 result("b"),
-                 Message.user("next")
-               ]
-
-      assert Transcript.repair(repaired) == repaired
+      assert repaired == expected, "#{label}: got #{inspect(repaired)}"
+      assert Transcript.repair(repaired) == repaired, "#{label}: not idempotent"
+      assert Transcript.open_calls(repaired) == [], "#{label}: open calls remain"
     end
 
-    test "with two calls and one answered, the other gets its result after the answered one" do
-      transcript = [assistant([call("a"), call("b")]), result("b"), Message.user("next")]
+    # A call id that repeats in one message gets one derived id for each place (#649).
+    repeated = [%{assistant([call("a"), call("b"), call("a")]) | id: "Xy"}, result("a")]
 
-      assert Transcript.repair(transcript) ==
-               [
-                 assistant([call("a"), call("b")]),
-                 result("b"),
-                 interrupted("a"),
-                 Message.user("next")
-               ]
+    assert [_assistant, _result, %Message{id: "Xy:1"}, %Message{id: "Xy:2"}] =
+             Transcript.repair(repeated)
+  end
+
+  test "resume/3 sums usages, tracks unknown cost on uncut/cut turns, and handles switches" do
+    ids0 = ids({"h1", 0, nil})
+    u_a = Message.user("a")
+    cut = %{assistant([%Message.Text{text: "so far"}]) | stop_reason: :aborted}
+    cut_call = %{assistant([call("c1")]) | stop_reason: :tool_use}
+    aborted = Message.tool_result(call("c1"), {:error, "aborted"})
+    compacted = ids({"h1", 0, 2})
+
+    # Sums since resume id; a message with no usage adds nothing.
+    transcript = [used(0.5), u_a, used(0.1), assistant([]), used(0.2)]
+
+    assert {"h1", %Helyx.Usage{input: 2, cost_kind: :list} = usage} =
+             resume(transcript, ids({"h1", 1, nil}))
+
+    assert_in_delta usage.cost, 0.3, 1.0e-12
+
+    # Unknown cost makes sum cost nil; no usage gives nil; no resume id gives {nil, nil}.
+    assert {"h1", %Helyx.Usage{cost: nil}} = resume([used(0.1), used(nil)], ids0)
+    assert resume([used(0.1)], ids({"h1", 1, 1})) == {"h1", nil}
+    assert resume([used(0.1)], %{}) == {nil, nil}
+
+    # A turn with no `done` has no assistant usage after its last user message:
+    # the sum's cost becomes nil while its tokens stay.
+    for {label, msgs, resume_ids} <- [
+          {"aborted after compaction", [used(0.1), u_a, cut], compacted},
+          {"error after compaction", [used(0.1), u_a, %{cut | stop_reason: :error}], compacted},
+          {"aborted tool call", [used(0.1), u_a, cut_call, aborted], ids0},
+          {"trailing user", [used(0.1), u_a], ids0}
+        ] do
+      actual = resume(msgs, resume_ids)
+
+      assert match?({"h1", %Helyx.Usage{input: 1, cost: nil, cost_kind: nil}}, actual),
+             "#{label}: got #{inspect(actual)}"
     end
 
-    test "a reused call id is answered only by a result that follows its own message" do
-      transcript = [
-        assistant([call("a")]),
-        result("a"),
-        assistant([call("a")]),
-        Message.user("next"),
-        assistant([call("a")]),
-        result("a")
-      ]
+    assert resume([used(0.1), u_a], ids({"h1", 1, 1})) == {"h1", %Helyx.Usage{}}
 
-      assert Transcript.repair(transcript) ==
-               List.insert_at(transcript, 3, interrupted("a"))
+    # A done with a usage after the cut turn makes the cost known again.
+    recovered = [used(0.1), u_a, cut_call, aborted, Message.user("b"), used(0.2)]
+    assert {"h1", usage} = resume(recovered, ids0)
+    assert_in_delta usage.cost, 0.3, 1.0e-12
 
-      assert Transcript.open_calls(Transcript.repair(transcript)) == []
+    # After another provider, the sum starts at the new resume id.
+    other = %{used(0.4) | model: "fake/echo"}
+
+    assert {"h2", %Helyx.Usage{cost: 0.1}} =
+             resume([used(0.5), other, used(0.1)], ids({"h2", 2, nil}))
+  end
+
+  test "resumable/3 checks last provider, cut/open-call repair, and compaction boundaries" do
+    u_a = Message.user("a")
+    base = [u_a, assistant([])]
+    ids0 = ids({"h1", 0, nil})
+    assert resumable(base, ids0) == {"h1", 0, nil}
+
+    for {label, transcript, sessions} <- [
+          {"no session", base, %{}},
+          {"before session answered", base, ids({"h1", 1, nil})},
+          {"after another provider", base ++ [assistant([], "fake/echo")], ids0},
+          {"aborted last assistant", base ++ [%{assistant([]) | stop_reason: :aborted}], ids0},
+          {"errored last assistant", base ++ [%{assistant([]) | stop_reason: :error}], ids0},
+          {"assistant with no model", [assistant([], nil)], ids0}
+        ] do
+      actual = resumable(transcript, sessions)
+      assert actual == nil, "#{label}: got #{inspect(actual)}"
     end
 
-    test "open calls at the end get their results at the end, and a second pass adds nothing" do
-      transcript = [Message.user("hi"), assistant([call("a"), call("b")])]
-      answered = Transcript.repair(transcript)
-      assert answered == transcript ++ [interrupted("a"), interrupted("b", 1)]
-      assert Transcript.repair(answered) == answered
-    end
+    file = [u_a, %{assistant([call("c1"), call("c2")]) | stop_reason: :tool_use}]
+    answered = file ++ [result("c1")]
+    repaired = Transcript.repair(answered)
+    compacted = Transcript.compacted(ids0, "claude-code", 1)
 
-    test "a call id that repeats in one message gets one derived id for each place (#649)" do
-      transcript = [%{assistant([call("a"), call("b"), call("a")]) | id: "Xy"}, result("a")]
+    # The provider got the answered result; a crash kept the other from it.
+    assert {"h1", _, _} = resumable(answered, ids0)
+    assert resumable(repaired, ids0) == nil
+    assert resumable(Transcript.repair(file), ids0) == nil
+    assert resumable(Transcript.repair(answered ++ [Message.user("b")]), ids0) == nil
 
-      assert [_assistant, _result, %Message{id: "Xy:1"}, %Message{id: "Xy:2"}] =
-               Transcript.repair(transcript)
+    # A compaction under the id does not give the provider the result.
+    assert {"h1", _, _} = resumable(answered, compacted)
+    assert resumable(repaired, compacted) == nil
+
+    # A fresh start compacted, a stored `aborted` result, and a fresh answer all resume.
+    assert {"h2", _, _} = resumable(repaired, ids({"h2", 1, 1}))
+    aborted = answered ++ [Message.tool_result(call("c2"), {:error, "aborted"})]
+    assert {"h1", _, _} = resumable(aborted, ids0)
+    fresh = repaired ++ [Message.user("b"), assistant([])]
+    assert {"h2", _, _} = resumable(fresh, ids({"h2", 1, nil}))
+
+    # Compaction with no assistant message after it resumes; another provider still blocks.
+    cut = [u_a, %{assistant([]) | stop_reason: :aborted}]
+    at_two = Transcript.compacted(ids0, "claude-code", 2)
+    assert resumable(cut, at_two) == nil
+    at_one = Transcript.compacted(at_two, "claude-code", 1)
+    assert {"h1", _, _} = resumable(cut, at_one)
+    assert resumable(cut ++ [List.last(cut)], at_one) == nil
+    assert Transcript.compacted(%{}, "claude-code", 1) == %{}
+    assert resumable([u_a, assistant([], "fake/echo")], at_one) == nil
+  end
+
+  # The label stands at a place in the session file. The repair inserts
+  # and drops tool results, so a count of all messages would need a shift,
+  # but the count of the assistant messages before the label holds. The
+  # reference is the old rule on the file, where its count needed no
+  # shift: drop the messages before the label's place, then take the last
+  # assistant message, from the provider and not cut. Empty files and
+  # replies with no tool call are generated too. ExUnit seeds `:rand` per
+  # test, so `mix test --seed` repeats a failure. A call of the last
+  # assistant message with no result in the file gets an interrupted
+  # result at the repair, so no id resumes (#584).
+  test "resumable/3 on random transcripts matches the label's place in the file" do
+    for _round <- 1..2000 do
+      file = for _ <- 1..Enum.random(0..12)//1, do: random_message()
+      place = Enum.random(0..length(file))
+      before = Transcript.assistant_count(Enum.take(file, place))
+      session_ids = ids({"h1", before, nil})
+      actual = resumable(Transcript.repair(file), session_ids)
+      expected = if expected_resume(file, place), do: session_ids["claude-code"]
+
+      assert actual == expected,
+             "file: #{inspect(file)}, place: #{place}, got: #{inspect(actual)}"
     end
   end
 
-  describe "resume/3" do
-    defp used(cost),
-      do: %{assistant([]) | usage: %Helyx.Usage{input: 1, cost: cost, cost_kind: cost && :list}}
+  defp random_message do
+    case Enum.random([:user, :assistant, :assistant, :result, :result]) do
+      :user ->
+        Message.user("u")
 
-    test "sums the usages since the resume id; a message with no usage adds nothing" do
-      transcript = [used(0.5), Message.user("a"), used(0.1), assistant([]), used(0.2)]
+      :result ->
+        result(Enum.random(["a", "b", "x"]))
 
-      {id, usage} =
-        Transcript.resume(transcript, %{"claude-code" => {"h1", 1, nil}}, "claude-code")
-
-      assert id == "h1"
-      assert %Helyx.Usage{input: 2, cost_kind: :list} = usage
-      assert_in_delta usage.cost, 0.3, 1.0e-12
-    end
-
-    test "a cost that is not known makes the sum's cost nil; no usage gives nil" do
-      ids = %{"claude-code" => {"h1", 0, nil}}
-
-      assert {"h1", %Helyx.Usage{cost: nil}} =
-               Transcript.resume([used(0.1), used(nil)], ids, "claude-code")
-
-      assert Transcript.resume([used(0.1)], %{"claude-code" => {"h1", 1, 1}}, "claude-code") ==
-               {"h1", nil}
-    end
-
-    # The transcript before the turn. A turn that ended with no `done` has
-    # no assistant message with a usage after its last user message.
-    test "after a turn with no done, the sum's cost is nil and its tokens stay" do
-      cut = %{assistant([%Message.Text{text: "so far"}]) | stop_reason: :aborted}
-      failed = %{cut | stop_reason: :error}
-      cut_call = %{assistant([call("c1")]) | stop_reason: :tool_use}
-      after_compaction = %{"claude-code" => {"h1", 0, 2}}
-      ids = %{"claude-code" => {"h1", 0, nil}}
-
-      for {transcript, ids} <- [
-            {[used(0.1), Message.user("a"), cut], after_compaction},
-            {[used(0.1), Message.user("a"), failed], after_compaction},
-            {[
-               used(0.1),
-               Message.user("a"),
-               cut_call,
-               Message.tool_result(call("c1"), {:error, "aborted"})
-             ], ids},
-            {[used(0.1), Message.user("a")], ids}
-          ] do
-        assert {"h1", %Helyx.Usage{input: 1, cost: nil, cost_kind: nil}} =
-                 Transcript.resume(transcript, ids, "claude-code")
-      end
-    end
-
-    test "after a turn with no done and no usage since the resume id, the cost is nil" do
-      ids = %{"claude-code" => {"h1", 1, 1}}
-
-      assert Transcript.resume([used(0.1), Message.user("a")], ids, "claude-code") ==
-               {"h1", %Helyx.Usage{}}
-    end
-
-    test "a done with a usage after the cut turn makes the cost known again" do
-      cut_call = %{assistant([call("c1")]) | stop_reason: :tool_use}
-      aborted = Message.tool_result(call("c1"), {:error, "aborted"})
-      transcript = [used(0.1), Message.user("a"), cut_call, aborted, Message.user("b"), used(0.2)]
-
-      {"h1", usage} =
-        Transcript.resume(transcript, %{"claude-code" => {"h1", 0, nil}}, "claude-code")
-
-      assert_in_delta usage.cost, 0.3, 1.0e-12
-    end
-
-    test "after another provider, the sum starts at the new resume id" do
-      other = %{used(0.4) | model: "fake/echo"}
-      transcript = [used(0.5), other, used(0.1)]
-
-      {id, usage} =
-        Transcript.resume(transcript, %{"claude-code" => {"h2", 2, nil}}, "claude-code")
-
-      assert {id, usage.cost} == {"h2", 0.1}
-    end
-
-    test "with no resume id there is no usage" do
-      assert Transcript.resume([used(0.1)], %{}, "claude-code") == {nil, nil}
+      :assistant ->
+        calls = for _ <- 1..Enum.random(0..2)//1, do: call(Enum.random(["a", "b"]))
+        model = Enum.random(["claude-code/sonnet", "fake/echo", nil])
+        stop = Enum.random([nil, :end_turn, :tool_use, :aborted, :error])
+        %{assistant(calls, model) | stop_reason: stop}
     end
   end
 
-  describe "resumable/3" do
-    test "resumes when the provider answered last after its session started" do
-      transcript = [Message.user("a"), assistant([])]
+  defp expected_resume(file, place) do
+    last =
+      file
+      |> Enum.drop(place)
+      |> Enum.filter(&match?(%Message{role: :assistant}, &1))
+      |> List.last()
 
-      assert {"h1", _, _} =
-               Transcript.resumable(transcript, %{"claude-code" => {"h1", 0, nil}}, "claude-code")
+    case last do
+      %Message{model: "claude-code/" <> _, stop_reason: stop}
+      when stop not in [:aborted, :error] ->
+        if open_call?(file), do: nil, else: "h1"
+
+      _other ->
+        nil
     end
+  end
 
-    test "does not resume without a session, before the session answered, or after another provider" do
-      transcript = [Message.user("a"), assistant([])]
-      sessions = %{"claude-code" => {"h1", 1, nil}}
+  # A call of the last assistant message of the file has no result in the
+  # results right after it: more calls than results of one id (#584).
+  defp open_call?(file) do
+    {after_last, [%Message{content: calls} | _]} =
+      file |> Enum.reverse() |> Enum.split_while(&(not match?(%Message{role: :assistant}, &1)))
 
-      assert Transcript.resumable(transcript, %{}, "claude-code") == nil
-      assert Transcript.resumable(transcript, sessions, "claude-code") == nil
+    results = after_last |> Enum.reverse() |> Enum.take_while(&(&1.role == :tool_result))
+    ids = for %Message.ToolCall{id: id} <- calls, do: id
 
-      other = transcript ++ [assistant([], "fake/echo")]
-      assert Transcript.resumable(other, %{"claude-code" => {"h1", 0, nil}}, "claude-code") == nil
-    end
-
-    test "does not resume when an abort or a failure cut the last assistant message" do
-      sessions = %{"claude-code" => {"h1", 0, nil}}
-
-      for stop <- [:aborted, :error] do
-        cut = [Message.user("a"), assistant([]), %{assistant([]) | stop_reason: stop}]
-        assert Transcript.resumable(cut, sessions, "claude-code") == nil
-      end
-    end
-
-    test "does not resume when a resume found a call of the last assistant message open" do
-      sessions = %{"claude-code" => {"h1", 0, nil}}
-      file = [Message.user("a"), %{assistant([call("c1"), call("c2")]) | stop_reason: :tool_use}]
-      answered = file ++ [result("c1")]
-
-      # The provider got the answered result; a crash kept the other from it.
-      assert {"h1", _, _} = Transcript.resumable(answered, sessions, "claude-code")
-      assert Transcript.resumable(Transcript.repair(answered), sessions, "claude-code") == nil
-      assert Transcript.resumable(Transcript.repair(file), sessions, "claude-code") == nil
-      later = Transcript.repair(answered ++ [Message.user("b")])
-      assert Transcript.resumable(later, sessions, "claude-code") == nil
-
-      # A compaction under the id does not give the provider the result.
-      compacted = Transcript.compacted(sessions, "claude-code", 1)
-      assert {"h1", _, _} = Transcript.resumable(answered, compacted, "claude-code")
-      assert Transcript.resumable(Transcript.repair(answered), compacted, "claude-code") == nil
-
-      # A fresh start after the resume read the replay with the result, and
-      # a compaction under its id resumes.
-      fresh_compacted = %{"claude-code" => {"h2", 1, 1}}
-
-      assert {"h2", _, _} =
-               Transcript.resumable(Transcript.repair(answered), fresh_compacted, "claude-code")
-
-      # A stored `aborted` result went to the provider live.
-      aborted = answered ++ [Message.tool_result(call("c2"), {:error, "aborted"})]
-      assert {"h1", _, _} = Transcript.resumable(aborted, sessions, "claude-code")
-
-      # The answer of the fresh start under a new id resumes again.
-      fresh = Transcript.repair(answered) ++ [Message.user("b"), assistant([])]
-
-      assert {"h2", _, _} =
-               Transcript.resumable(fresh, %{"claude-code" => {"h2", 1, nil}}, "claude-code")
-    end
-
-    test "resumes after a compaction with no assistant message after it" do
-      cut = [Message.user("a"), %{assistant([]) | stop_reason: :aborted}]
-      ids = Transcript.compacted(%{"claude-code" => {"h1", 0, nil}}, "claude-code", 2)
-      assert Transcript.resumable(cut, ids, "claude-code") == nil
-      ids = Transcript.compacted(ids, "claude-code", 1)
-      assert {"h1", _, _} = Transcript.resumable(cut, ids, "claude-code")
-      assert Transcript.resumable(cut ++ [cut |> List.last()], ids, "claude-code") == nil
-      assert Transcript.compacted(%{}, "claude-code", 1) == %{}
-
-      # The compaction does not lift the check of the provider that answered last.
-      other = [Message.user("a"), assistant([], "fake/echo")]
-      assert Transcript.resumable(other, ids, "claude-code") == nil
-    end
-
-    test "does not resume after an assistant message with no model" do
-      transcript = [assistant([], nil)]
-
-      assert Transcript.resumable(transcript, %{"claude-code" => {"h1", 0, nil}}, "claude-code") ==
-               nil
-    end
-
-    # The label stands at a place in the session file. The repair inserts
-    # and drops tool results, so a count of all messages would need a shift,
-    # but the count of the assistant messages before the label holds. The
-    # reference is the old rule on the file, where its count needed no
-    # shift: drop the messages before the label's place, then take the last
-    # assistant message, from the provider and not cut. Empty files and
-    # replies with no tool call are generated too. ExUnit seeds `:rand` per
-    # test, so `mix test --seed` repeats a failure. A call of the last
-    # assistant message with no result in the file gets an interrupted
-    # result at the repair, so no id resumes (#584).
-    test "on random transcripts, the assistant count gives the answer of the label's place in the file" do
-      for _round <- 1..2000 do
-        file = for _ <- 1..Enum.random(0..12)//1, do: random_message()
-        place = Enum.random(0..length(file))
-        before = Transcript.assistant_count(Enum.take(file, place))
-        ids = %{"claude-code" => {"h1", before, nil}}
-
-        assert Transcript.resumable(Transcript.repair(file), ids, "claude-code") ==
-                 if(expected_resume(file, place), do: ids["claude-code"]),
-               "file: #{inspect(file)}, place: #{place}"
-      end
-    end
-
-    defp random_message do
-      case Enum.random([:user, :assistant, :assistant, :result, :result]) do
-        :user ->
-          Message.user("u")
-
-        :assistant ->
-          calls = for _ <- 1..Enum.random(0..2)//1, do: call(Enum.random(["a", "b"]))
-
-          model = Enum.random(["claude-code/sonnet", "fake/echo", nil])
-          stop = Enum.random([nil, :end_turn, :tool_use, :aborted, :error])
-          %{assistant(calls, model) | stop_reason: stop}
-
-        :result ->
-          result(Enum.random(["a", "b", "x"]))
-      end
-    end
-
-    defp expected_resume(file, place) do
-      last =
-        file
-        |> Enum.drop(place)
-        |> Enum.filter(&match?(%Message{role: :assistant}, &1))
-        |> List.last()
-
-      case last do
-        %Message{model: "claude-code/" <> _, stop_reason: stop}
-        when stop not in [:aborted, :error] ->
-          if open_call?(file), do: nil, else: "h1"
-
-        _other ->
-          nil
-      end
-    end
-
-    # A call of the last assistant message of the file has no result in the
-    # results right after it: more calls than results of one id (#584).
-    defp open_call?(file) do
-      {after_last, rest} =
-        file |> Enum.reverse() |> Enum.split_while(&(not match?(%Message{role: :assistant}, &1)))
-
-      [%Message{content: calls} | _] = rest
-      results = after_last |> Enum.reverse() |> Enum.take_while(&(&1.role == :tool_result))
-      ids = for %Message.ToolCall{id: id} <- calls, do: id
-
-      Enum.any?(ids, fn id ->
-        Enum.count(ids, &(&1 == id)) > Enum.count(results, &(&1.tool_call_id == id))
-      end)
-    end
+    Enum.any?(ids, fn id ->
+      Enum.count(ids, &(&1 == id)) > Enum.count(results, &(&1.tool_call_id == id))
+    end)
   end
 end
