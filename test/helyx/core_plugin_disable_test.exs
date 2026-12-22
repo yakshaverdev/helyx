@@ -1,24 +1,32 @@
 defmodule Helyx.CorePluginDisableTest do
   use ExUnit.Case, async: true
 
+  alias Helyx.Core
   alias Helyx.Message
   alias Helyx.Message.ToolCall
   alias Helyx.Session
+  alias Helyx.Session.ToolRegistry
   alias Helyx.Test
 
+  defmodule FakeTool do
+    @moduledoc false
+
+    defmacro __using__(opts) do
+      name = Keyword.fetch!(opts, :name)
+
+      quote do
+        @behaviour Helyx.Tool
+        def name, do: unquote(name)
+        def description, do: inspect(__MODULE__)
+        def parameters, do: %{"type" => "object", "properties" => %{}}
+      end
+    end
+  end
+
   defmodule ProductTool do
-    @behaviour Helyx.Tool
+    @moduledoc false
+    use FakeTool, name: "product_greet"
 
-    @impl true
-    def name, do: "product_greet"
-
-    @impl true
-    def description, do: "Greets from product code."
-
-    @impl true
-    def parameters, do: %{"type" => "object", "properties" => %{}}
-
-    @impl true
     def run(%{"notify" => pid_str}, _cwd) do
       send(:erlang.list_to_pid(String.to_charlist(pid_str)), :product_tool_ran)
       {:ok, "ran"}
@@ -27,27 +35,46 @@ defmodule Helyx.CorePluginDisableTest do
     def run(_args, _cwd), do: {:ok, "hello from product"}
   end
 
+  defmodule ReplacementProductTool do
+    @moduledoc false
+    use FakeTool, name: "product_greet"
+    def run(_args, _cwd), do: {:ok, "hello from replacement"}
+  end
+
+  defmodule SecondTool do
+    @moduledoc false
+    use FakeTool, name: "second_tool"
+    def run(_args, _cwd), do: {:ok, "second"}
+  end
+
+  defmodule BackgroundTool do
+    @moduledoc false
+    use FakeTool, name: "bg_sleep"
+
+    def run(%{"notify" => pid_str}, _cwd) do
+      {:ok, _place} = Helyx.Tool.background()
+      :ok = Helyx.Tool.started("started")
+      send(:erlang.list_to_pid(String.to_charlist(pid_str)), :bg_started)
+      Process.sleep(:infinity)
+    end
+  end
+
   defmodule DynamicCollideSource do
+    @moduledoc false
     @behaviour Helyx.Tool
 
-    @impl true
+    def entry do
+      %{
+        name: "product_greet",
+        description: "dyn",
+        parameters: %{"type" => "object", "properties" => %{}},
+        exposure: :direct
+      }
+    end
+
     def source(%{core: core}) do
       {:ok, ["dyn"]} = Helyx.Tool.announce(["dyn"])
-
-      :ok =
-        Helyx.Tool.put_tools(
-          "dyn",
-          {:ok,
-           [
-             %{
-               name: "product_greet",
-               description: "Dynamic colliding tool.",
-               parameters: %{"type" => "object", "properties" => %{}},
-               exposure: :direct
-             }
-           ]}
-        )
-
+      :ok = Helyx.Tool.put_tools("dyn", {:ok, [entry()]})
       if pid = Process.whereis(:"dyn_src_#{core}"), do: send(pid, :dyn_ready)
 
       receive do
@@ -55,146 +82,29 @@ defmodule Helyx.CorePluginDisableTest do
       end
     end
 
-    @impl true
     def run(_args, _cwd), do: {:ok, "hello from dynamic source"}
   end
 
-  defmodule ReplacementProductTool do
-    @behaviour Helyx.Tool
-
-    @impl true
-    def name, do: "product_greet"
-
-    @impl true
-    def description, do: "Greets from replacement code."
-
-    @impl true
-    def parameters, do: %{"type" => "object", "properties" => %{}}
-
-    @impl true
-    def run(_args, _cwd), do: {:ok, "hello from replacement"}
-  end
-
-  defmodule SecondTool do
-    @behaviour Helyx.Tool
-
-    @impl true
-    def name, do: "second_tool"
-
-    @impl true
-    def description, do: "Second tool."
-
-    @impl true
-    def parameters, do: %{"type" => "object", "properties" => %{}}
-
-    @impl true
-    def run(_args, _cwd), do: {:ok, "second"}
-  end
-
-  defmodule BackgroundTool do
-    @behaviour Helyx.Tool
-
-    @impl true
-    def name, do: "bg_sleep"
-
-    @impl true
-    def description, do: "Starts a background run."
-
-    @impl true
-    def parameters, do: %{"type" => "object", "properties" => %{}}
-
-    @impl true
-    def run(%{"notify" => pid_str}, _cwd) do
-      parent = :erlang.list_to_pid(String.to_charlist(pid_str))
-
-      with {:ok, _place} <- Helyx.Tool.background() do
-        :ok = Helyx.Tool.started("started")
-        send(parent, :bg_started)
-        Process.sleep(:infinity)
-      end
-    end
-  end
-
   defmodule SettleHook do
+    @moduledoc false
     @behaviour Helyx.Hook
-
-    @impl true
     def limit(:before_settle), do: 5_000
-
-    @impl true
     def before_settle(_settle), do: :settle
   end
 
   defmodule DenyToolHook do
+    @moduledoc false
     @behaviour Helyx.Hook
-
-    @impl true
     def limit(:before_tool), do: 5_000
-
-    @impl true
     def before_tool(%{tool: "second_tool"}), do: {:deny, "denied by hook"}
     def before_tool(_call), do: :allow
   end
 
-  defmodule RaisingProvider do
-    @behaviour Helyx.Provider
-
-    @impl true
-    def id, do: raise("boom in id/0")
-
-    @impl true
-    def init(_model, _opts, _context), do: {:ok, :ready}
-
-    @impl true
-    def request(_req, from, state), do: {:ok, [{:reply, from, :ok}], state}
-
-    @impl true
-    def info(_model, state), do: {:ok, [], state}
-  end
-
-  defmodule ProbeMemory do
-    @behaviour Helyx.Memory
-
-    @impl true
-    def recall(_query, _opts), do: {:ok, []}
-
-    @impl true
-    def sync(entries, opts) do
-      if pid = Process.whereis(:"probe_mem_#{opts[:core]}") do
-        send(pid, {:memory_synced, length(entries)})
-      end
-
-      :ok
-    end
-  end
-
-  defmodule HangingProvider do
-    @behaviour Helyx.Provider
-
-    @impl true
-    def id, do: "hanging"
-
-    @impl true
-    def init(_model, _opts, _context), do: {:ok, :ready}
-
-    @impl true
-    def request({:turn, _id, _req}, from, state) do
-      {:ok, [{:reply, from, :ok}], state}
-    end
-
-    def request(_req, from, state), do: {:ok, [{:reply, from, :ok}], state}
-
-    @impl true
-    def info(_model, state), do: {:ok, [], state}
-  end
-
   defmodule AskBeforeHook do
+    @moduledoc false
     @behaviour Helyx.Hook
-
-    @impl true
     def limit(:before_tool), do: 5_000
 
-    @impl true
     def before_tool(%{tool: "product_greet"}) do
       case Helyx.Hook.ask(%{"question" => "allow product_greet?"}) do
         {:ok, %{"decision" => "allow"}} -> :allow
@@ -205,18 +115,47 @@ defmodule Helyx.CorePluginDisableTest do
     def before_tool(_call), do: :allow
   end
 
-  defmodule ScriptProvider do
+  defmodule RaisingProvider do
+    @moduledoc false
     use Helyx.Provider.Loop
+    @impl true
+    def id, do: raise("boom in id/0")
+    @impl true
+    def stream(_model, _context, _opts), do: {:ok, []}
+  end
 
+  defmodule HangingProvider do
+    @moduledoc false
+    @behaviour Helyx.Provider
+    def id, do: "hanging"
+    def init(_model, _opts, _context), do: {:ok, :ready}
+    def request(_req, from, state), do: {:ok, [{:reply, from, :ok}], state}
+    def info(_msg, state), do: {:ok, [], state}
+  end
+
+  defmodule ProbeMemory do
+    @moduledoc false
+    @behaviour Helyx.Memory
+    def recall(_query, _opts), do: {:ok, []}
+
+    def sync(entries, opts) do
+      if pid = Process.whereis(:"probe_mem_#{opts[:core]}"),
+        do: send(pid, {:memory_synced, length(entries)})
+
+      :ok
+    end
+  end
+
+  defmodule ScriptProvider do
+    @moduledoc false
+    use Helyx.Provider.Loop
     @impl true
     def id, do: "script_safe"
 
     @impl true
     def stream(model, _context, _opts) do
-      agent = String.to_existing_atom(model)
-
       items =
-        Agent.get_and_update(agent, fn
+        Agent.get_and_update(String.to_existing_atom(model), fn
           [head | tail] -> {head, tail}
           [] -> {["done"], []}
         end)
@@ -227,197 +166,193 @@ defmodule Helyx.CorePluginDisableTest do
           text when is_binary(text) -> {:text_delta, text}
         end)
 
-      stop_reason = if Enum.any?(items, &match?(%ToolCall{}, &1)), do: :tool_use, else: :end_turn
-      {:ok, events ++ [{:done, %{stop_reason: stop_reason, usage: nil}}]}
+      stop = if Enum.any?(items, &match?(%ToolCall{}, &1)), do: :tool_use, else: :end_turn
+      {:ok, events ++ [{:done, %{stop_reason: stop, usage: nil}}]}
     end
   end
 
   defp start_core(plugins) do
     name = :"safe_core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: name, plugins: plugins})
+    start_supervised!({Core, name: name, plugins: plugins})
     name
   end
 
-  defp scripted_model(list) do
+  defp start_session(plugins, turns, opts \\ []) do
+    core = start_core(plugins)
+    {reg_prefix, opts} = Keyword.pop(opts, :register)
+    if reg_prefix, do: Process.register(self(), :"#{reg_prefix}_#{core}")
+    {sub_opts, start_opts} = Keyword.pop(opts, :subscribe, [])
+    model = if is_binary(turns), do: turns, else: scripted_model(turns)
+    {:ok, session} = Session.start(core, [model: model] ++ start_opts)
+    {:ok, _snap, _ref} = Session.subscribe(session, sub_opts)
+    {core, session}
+  end
+
+  defp scripted_model(turns) do
     name = :"script_turns_#{System.unique_integer([:positive])}"
-    start_supervised!(%{id: name, start: {Agent, :start_link, [fn -> list end, [name: name]]}})
+    spec = %{id: name, start: {Agent, :start_link, [fn -> turns end, [name: name]]}}
+    start_supervised!(spec)
     "script_safe/#{name}"
   end
 
-  test "disable_plugins/2 removes plugins from Core and from already-open sessions" do
-    core = start_core([ScriptProvider, ProductTool])
-    assert ProductTool in Helyx.Core.plugins(core, Helyx.Tool)
+  defp call(id, name, args \\ %{}), do: %ToolCall{id: id, name: name, arguments: args}
+  defp notify_arg, do: %{"notify" => to_string(:erlang.pid_to_list(self()))}
 
-    call = %ToolCall{
-      id: "c1",
-      name: "product_greet",
-      arguments: %{"notify" => :erlang.pid_to_list(self()) |> to_string()}
-    }
-
-    {:ok, session} =
-      Session.start(core, model: scripted_model([[call], ["done"]]))
-
-    {:ok, _snap, _ref} = Session.subscribe(session)
-
-    # Disable ProductTool AFTER the session has already cached its ToolRegistry and Hands.
-    assert :ok = Helyx.Core.disable_plugins(core, [ProductTool])
-    refute ProductTool in Helyx.Core.plugins(core, Helyx.Tool)
-    assert Helyx.Core.plugin_disabled?(core, ProductTool)
-
-    assert :ok = Session.prompt(session, "call it")
-
+  defp prompt_tool(session, text) do
+    assert :ok = Session.prompt(session, text)
     assert_receive {:helyx_event, %{type: :tool_execution_end, data: %{message: msg}}}, 5_000
-    assert msg.is_error
-    assert Message.text(msg) =~ "unknown tool"
-    refute_received :product_tool_ran
-    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+    assert_receive {:helyx_event, %{type: :turn_end, data: turn_end}}, 5_000
+    {msg, turn_end}
   end
 
-  test "disable_plugins/2 cancels an in-flight call waiting on approval and never runs the tool" do
-    core = start_core([ScriptProvider, ProductTool, AskBeforeHook])
+  test "disable_plugins/2 removes a fixed tool from live sessions and re-enables it" do
+    turns = [[call("c1", "product_greet", notify_arg())], ["ok"], [call("c2", "product_greet")]]
+    {core, session} = start_session([ScriptProvider, ProductTool], turns)
+    assert ProductTool in Core.plugins(core, Helyx.Tool)
 
-    call = %ToolCall{
-      id: "c1",
-      name: "product_greet",
-      arguments: %{"notify" => :erlang.pid_to_list(self()) |> to_string()}
-    }
+    # Disable after the session has cached its ToolRegistry and Hands.
+    assert :ok = Core.disable_plugins(core, [ProductTool])
+    refute ProductTool in Core.plugins(core, Helyx.Tool)
+    assert Core.plugin_disabled?(core, ProductTool)
 
-    {:ok, session} =
-      Session.start(core, model: scripted_model([[call], ["done"]]))
+    {msg1, _} = prompt_tool(session, "call disabled")
+    assert msg1.is_error and Message.text(msg1) =~ "unknown tool"
+    refute_received :product_tool_ran
 
-    {:ok, _snap, _ref} = Session.subscribe(session, answers: true)
+    assert :ok = Core.enable_plugins(core, [ProductTool])
+    {msg2, _} = prompt_tool(session, "call restored")
+    assert not msg2.is_error and Message.text(msg2) == "hello from product"
+  end
+
+  test "disable_plugins/2 cancels an in-flight approval wait and never runs the tool" do
+    turns = [[call("c1", "product_greet", notify_arg())], ["done"]]
+    plugins = [ScriptProvider, ProductTool, AskBeforeHook]
+    {core, session} = start_session(plugins, turns, subscribe: [answers: true])
+
     assert :ok = Session.prompt(session, "run greet")
-
     assert_receive {:helyx_event, %{type: :ask, data: %{ask_id: ask_id}}}, 5_000
-
-    # Enter safe mode while the tool call is blocked on approval.
-    assert :ok = Helyx.Core.disable_plugins(core, [ProductTool])
+    assert :ok = Core.disable_plugins(core, [ProductTool])
 
     assert_receive {:helyx_event, %{type: :ask_end, data: %{ask_id: ^ask_id, outcome: :ended}}},
                    5_000
 
     assert {:error, :not_waiting} = Session.answer(session, ask_id, %{"decision" => "allow"})
-
     assert_receive {:helyx_event, %{type: :tool_execution_end, data: %{message: msg}}}, 5_000
-    assert msg.is_error
-    assert Message.text(msg) =~ "plugin is disabled"
+    assert msg.is_error and Message.text(msg) =~ "plugin is disabled"
     refute_received :product_tool_ran
     assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
   end
 
-  test "enable_plugins/2 re-enables disabled plugins and registers plugins omitted at bare start" do
+  test "enable_plugins/2 registers omitted plugins, rejects bad ones, and isolates Cores" do
     core = start_core([ScriptProvider])
-    refute ProductTool in Helyx.Core.plugins(core, Helyx.Tool)
+    other = start_core([ScriptProvider, ProductTool])
+    refute ProductTool in Core.plugins(core, Helyx.Tool)
 
-    # Register a plugin that was omitted during a bare start.
-    assert :ok = Helyx.Core.enable_plugins(core, [ProductTool])
-    assert ProductTool in Helyx.Core.plugins(core, Helyx.Tool)
+    assert :ok = Core.enable_plugins(core, [ProductTool])
+    assert ProductTool in Core.plugins(core, Helyx.Tool)
 
-    # Reject invalid plugins or plugins requiring Core child_spec without mutating Core.
-    assert {:error, {:not_a_plugin, Test.NoInterface}} =
-             Helyx.Core.enable_plugins(core, [Test.NoInterface])
+    ps_pid = Process.whereis(Core.PluginState.server_name(core))
 
-    assert {:error, {:requires_restart, Test.MultiChild}} =
-             Helyx.Core.enable_plugins(core, [Test.MultiChild])
+    for {label, mod, reason} <- [
+          {"not a plugin", Test.NoInterface, {:not_a_plugin, Test.NoInterface}},
+          {"child_spec requires restart", Test.MultiChild, {:requires_restart, Test.MultiChild}}
+        ] do
+      assert Core.enable_plugins(core, [mod]) == {:error, reason}, label
+    end
 
-    assert Helyx.Core.plugins(core, Helyx.Tool) == [ProductTool]
+    assert ProductTool in Core.plugins(core, Helyx.Tool)
+    assert :ok = Core.disable_plugins(core, [ProductTool])
+    refute ProductTool in Core.plugins(core, Helyx.Tool)
+    assert ProductTool in Core.plugins(other, Helyx.Tool)
+
+    assert Core.enable_plugins(core, [RaisingProvider]) ==
+             {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}}
+
+    assert Process.whereis(Core.PluginState.server_name(core)) == ps_pid
+    assert Core.plugin_disabled?(core, ProductTool)
+    assert Core.plugins(core, Helyx.Tool) == []
   end
 
-  test "disabling plugins in one Core does not affect an independent Core" do
-    domain_core = start_core([ScriptProvider, ProductTool])
-    repair_core = start_core([ScriptProvider, ProductTool])
+  test "disable, re-enable, and swap refresh live hooks and reject invalid swaps" do
+    turns = [
+      [call("c1", "second_tool")],
+      ["d1"],
+      [call("c2", "second_tool")],
+      ["d2"],
+      [call("c3", "second_tool")],
+      ["d3"]
+    ]
 
-    assert :ok = Helyx.Core.disable_plugins(domain_core, [ProductTool])
-    refute ProductTool in Helyx.Core.plugins(domain_core, Helyx.Tool)
-    assert ProductTool in Helyx.Core.plugins(repair_core, Helyx.Tool)
-  end
+    # Start without DenyToolHook so swap_plugins proves a newly introduced denial hook takes effect.
+    {core, session} = start_session([ScriptProvider, SecondTool, SettleHook], turns)
 
-  test "enable_plugins/2 refreshes live session hooks for approval and before_settle" do
-    core = start_core([ScriptProvider, SecondTool, DenyToolHook, SettleHook])
-    call = %ToolCall{id: "c1", name: "second_tool", arguments: %{}}
+    assert :ok = Core.swap_plugins(core, [SettleHook], [DenyToolHook])
+    assert Core.plugins(core, Helyx.Hook) == [DenyToolHook]
+    {msg1, turn1} = prompt_tool(session, "after swap")
+    assert msg1.is_error and Message.text(msg1) =~ "denied by hook"
+    assert turn1.outcome == :done
 
-    {:ok, session} =
-      Session.start(core, model: scripted_model([[call], ["done"]]))
+    # Disabling removes the live hook; re-enabling enforces denial again without crashing Hands.
+    assert :ok = Core.disable_plugins(core, [DenyToolHook])
+    {unhooked, turn2} = prompt_tool(session, "while disabled")
+    assert not unhooked.is_error and Message.text(unhooked) == "second"
+    assert turn2.outcome == :done
 
-    {:ok, _snap, _ref} = Session.subscribe(session)
+    assert :ok = Core.enable_plugins(core, [DenyToolHook, SettleHook])
+    {msg3, turn3} = prompt_tool(session, "after re-enable")
+    assert msg3.is_error and Message.text(msg3) =~ "denied by hook"
+    assert turn3.outcome == :done
 
-    # Disable both hooks, then re-enable them while the session stays open.
-    assert :ok = Helyx.Core.disable_plugins(core, [DenyToolHook, SettleHook])
-    assert :ok = Helyx.Core.enable_plugins(core, [DenyToolHook, SettleHook])
+    assert {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}} =
+             Core.swap_plugins(core, [DenyToolHook], [RaisingProvider])
 
-    assert :ok = Session.prompt(session, "try denied tool")
-
-    # Re-enabled DenyToolHook must still deny the call (not fail-open) and SettleHook must not crash Hands.
-    assert_receive {:helyx_event, %{type: :tool_execution_end, data: %{message: msg}}}, 5_000
-    assert msg.is_error
-    assert Message.text(msg) =~ "denied by hook"
-    assert_receive {:helyx_event, %{type: :turn_end, data: %{outcome: :done}}}, 5_000
+    assert Core.plugins(core, Helyx.Hook) == [SettleHook, DenyToolHook]
+    assert :ok = Core.swap_plugins(core, [DenyToolHook], [SettleHook])
+    assert Core.plugins(core, Helyx.Hook) == [SettleHook]
   end
 
   test "disabling a running provider delivers provider_down and rejects subsequent starts" do
-    core = start_core([HangingProvider])
-    {:ok, session} = Session.start(core, model: "hanging/m1")
-    {:ok, _snap, _ref} = Session.subscribe(session)
-
+    {core, session} = start_session([HangingProvider], "hanging/m1")
     assert :ok = Session.prompt(session, "start hanging turn")
     assert_receive {:helyx_event, %{type: :turn_start}}, 5_000
 
-    assert :ok = Helyx.Core.disable_plugins(core, [HangingProvider])
+    assert :ok = Core.disable_plugins(core, [HangingProvider])
     assert_receive {:helyx_event, %{type: :turn_end, data: %{error: error}}}, 5_000
-    assert is_binary(error)
-    assert error =~ "provider plugin is disabled"
+    assert is_binary(error) and error =~ "provider plugin is disabled"
 
-    # Subsequent prompt on the same session fails promptly instead of restarting the disabled provider.
     assert :ok = Session.prompt(session, "second attempt")
     assert_receive {:helyx_event, %{type: :turn_end, data: %{error: second_error}}}, 5_000
     assert is_binary(second_error)
   end
 
-  test "concurrent disable_plugins/2 calls do not overwrite each other and survive Registry restart" do
+  test "concurrent disable_plugins/2 calls merge cleanly and survive Registry restart" do
     core = start_core([ScriptProvider, ProductTool, SecondTool])
 
-    [t1, t2] = [
-      Task.async(fn -> Helyx.Core.disable_plugins(core, [ProductTool]) end),
-      Task.async(fn -> Helyx.Core.disable_plugins(core, [SecondTool]) end)
-    ]
+    tasks =
+      for mod <- [ProductTool, SecondTool],
+          do: Task.async(fn -> Core.disable_plugins(core, [mod]) end)
 
-    assert :ok = Task.await(t1)
-    assert :ok = Task.await(t2)
-    assert Helyx.Core.plugin_disabled?(core, ProductTool)
-    assert Helyx.Core.plugin_disabled?(core, SecondTool)
+    assert [:ok, :ok] = Task.await_many(tasks)
+    assert Core.plugin_disabled?(core, ProductTool) and Core.plugin_disabled?(core, SecondTool)
 
-    # Restart the Sessions Registry: PluginState preserves disabled plugins across Registry restarts.
-    reg_name = Helyx.Core.sessions_registry(core)
-    reg_pid = Process.whereis(reg_name)
-    :ok = Supervisor.terminate_child(core, reg_name)
-    {:ok, new_reg_pid} = Supervisor.restart_child(core, reg_name)
-    assert new_reg_pid != reg_pid
-
-    assert Helyx.Core.plugin_disabled?(core, ProductTool)
-    assert Helyx.Core.plugin_disabled?(core, SecondTool)
-    assert Helyx.Core.plugins(core, Helyx.Tool) == []
+    reg = Core.sessions_registry(core)
+    old_pid = Process.whereis(reg)
+    :ok = Supervisor.terminate_child(core, reg)
+    {:ok, new_pid} = Supervisor.restart_child(core, reg)
+    assert new_pid != old_pid
+    assert Core.plugin_disabled?(core, ProductTool) and Core.plugin_disabled?(core, SecondTool)
+    assert Core.plugins(core, Helyx.Tool) == []
   end
 
   test "disabling a tool with an active background run emits background_end and frees the slot" do
-    core = start_core([ScriptProvider, BackgroundTool])
-
-    call = %ToolCall{
-      id: "bg1",
-      name: "bg_sleep",
-      arguments: %{"notify" => :erlang.pid_to_list(self()) |> to_string()}
-    }
-
-    {:ok, session} = Session.start(core, model: scripted_model([[call], ["started"], ["after"]]))
-    {:ok, _snap, _ref} = Session.subscribe(session)
+    turns = [[call("bg1", "bg_sleep", notify_arg())], ["started"], ["after"]]
+    {core, session} = start_session([ScriptProvider, BackgroundTool], turns)
 
     assert :ok = Session.prompt(session, "start background")
     assert_receive :bg_started, 5_000
     assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
 
-    assert :ok = Helyx.Core.disable_plugins(core, [BackgroundTool])
-
-    # Background run completion reaches the session as a background user message
-    # and frees the slot once delivered.
+    assert :ok = Core.disable_plugins(core, [BackgroundTool])
     assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
 
     snap = Helyx.Test.Events.snapshot(session)
@@ -427,207 +362,68 @@ defmodule Helyx.CorePluginDisableTest do
              &(&1.role == :user and Message.text(&1) =~ "plugin is disabled")
            )
 
-    assert snap.queue.running == 0
-    assert snap.queue.waiting == 0
-  end
-
-  test "enable_plugins/2 rescues raising plugin callbacks without resetting disabled_plugins" do
-    core = start_core([ScriptProvider, ProductTool])
-    ps_before = Process.whereis(Helyx.Core.PluginState.server_name(core))
-
-    assert :ok = Helyx.Core.disable_plugins(core, [ProductTool])
-    assert Helyx.Core.plugin_disabled?(core, ProductTool)
-
-    assert {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}} =
-             Helyx.Core.enable_plugins(core, [RaisingProvider])
-
-    assert Process.whereis(Helyx.Core.PluginState.server_name(core)) == ps_before
-    assert Helyx.Core.plugin_disabled?(core, ProductTool)
-    refute ProductTool in Helyx.Core.plugins(core, Helyx.Tool)
-  end
-
-  test "enable_plugins/2 restores disabled fixed tools into an already-open session" do
-    core = start_core([ScriptProvider, ProductTool])
-    call = %ToolCall{id: "c1", name: "product_greet", arguments: %{}}
-
-    {:ok, session} = Session.start(core, model: scripted_model([[call], ["done"]]))
-    {:ok, _snap, _ref} = Session.subscribe(session)
-
-    assert :ok = Helyx.Core.disable_plugins(core, [ProductTool])
-    assert :ok = Helyx.Core.enable_plugins(core, [ProductTool])
-
-    assert :ok = Session.prompt(session, "call restored tool")
-    assert_receive {:helyx_event, %{type: :tool_execution_end, data: %{message: msg}}}, 5_000
-    refute msg.is_error
-    assert Message.text(msg) == "hello from product"
-    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
+    assert snap.queue.running == 0 and snap.queue.waiting == 0
   end
 
   test "disabling a memory plugin stops the live sync worker so subsequent turns do not sync" do
-    core = start_core([ScriptProvider, ProbeMemory])
-    Process.register(self(), :"probe_mem_#{core}")
-
-    {:ok, session} = Session.start(core, model: scripted_model([["first"], ["second"]]))
-    {:ok, _snap, _ref} = Session.subscribe(session)
+    plugins = [ScriptProvider, ProbeMemory]
+    {core, session} = start_session(plugins, [["a"], ["b"]], register: :probe_mem)
 
     assert :ok = Session.prompt(session, "one")
     assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
     assert_receive {:memory_synced, _count}, 5_000
 
-    assert :ok = Helyx.Core.disable_plugins(core, [ProbeMemory])
-
+    assert :ok = Core.disable_plugins(core, [ProbeMemory])
     assert :ok = Session.prompt(session, "two")
     assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
     refute_receive {:memory_synced, _count}, 100
   end
 
-  test "swap_plugins/3 atomically swaps hooks in Core and live sessions and leaves Core untouched on validation failure" do
-    core = start_core([ScriptProvider, SecondTool, SettleHook])
-    assert Helyx.Core.plugins(core, Helyx.Hook) == [SettleHook]
+  test "swap_plugins/3 replaces fixed tools both ways while preserving restrictions" do
+    turns = [
+      [call("t1", "product_greet")],
+      ["ok"],
+      [call("t2", "second_tool")],
+      ["ok"],
+      [call("t3", "product_greet")]
+    ]
 
-    call = %ToolCall{id: "swap_c1", name: "second_tool", arguments: %{}}
-    {:ok, session} = Session.start(core, model: scripted_model([[call], ["done"]]))
-    {:ok, _snap, _ref} = Session.subscribe(session)
+    {core, session} =
+      start_session([ScriptProvider, ProductTool, SecondTool], turns, tools: ["product_greet"])
 
-    assert :ok = Helyx.Core.swap_plugins(core, [SettleHook], [DenyToolHook])
-    assert Helyx.Core.plugins(core, Helyx.Hook) == [DenyToolHook]
-
-    # Live session immediately enforces the replacement hook without an empty-hook window.
-    assert :ok = Session.prompt(session, "call tool after swap")
-    assert_receive {:helyx_event, %{type: :tool_execution_end, data: %{message: msg}}}, 5_000
-    assert msg.is_error
-    assert Message.text(msg) =~ "denied by hook"
-    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
-
-    assert {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}} =
-             Helyx.Core.swap_plugins(core, [DenyToolHook], [RaisingProvider])
-
-    assert Helyx.Core.plugins(core, Helyx.Hook) == [DenyToolHook]
-
-    assert :ok = Helyx.Core.swap_plugins(core, [DenyToolHook], [SettleHook])
-    assert Helyx.Core.plugins(core, Helyx.Hook) == [SettleHook]
-  end
-
-  test "swap_plugins/3 replaces fixed tools in both directions for live sessions while preserving tool restrictions" do
-    core = start_core([ScriptProvider, ProductTool, SecondTool])
-
-    call_greet_1 = %ToolCall{id: "swap_t1", name: "product_greet", arguments: %{}}
-    call_second = %ToolCall{id: "swap_t2", name: "second_tool", arguments: %{}}
-    call_greet_2 = %ToolCall{id: "swap_t3", name: "product_greet", arguments: %{}}
-
-    {:ok, session} =
-      Session.start(core,
-        model:
-          scripted_model([
-            [call_greet_1],
-            ["ok1"],
-            [call_second],
-            ["ok2"],
-            [call_greet_2],
-            ["ok3"]
-          ]),
-        tools: ["product_greet"]
-      )
-
-    {:ok, _snap, _ref} = Session.subscribe(session)
-
-    # Swap ProductTool -> ReplacementProductTool (same tool name, not in original all_fixed).
-    assert :ok = Helyx.Core.swap_plugins(core, [ProductTool], [ReplacementProductTool])
-
-    assert :ok = Session.prompt(session, "call replacement")
-
-    assert_receive {:helyx_event,
-                    %{
-                      type: :tool_execution_end,
-                      data: %{message: %{tool_call_id: "swap_t1"} = msg1}
-                    }},
-                   5_000
-
-    refute msg1.is_error
+    assert :ok = Core.swap_plugins(core, [ProductTool], [ReplacementProductTool])
+    {msg1, _} = prompt_tool(session, "replacement")
+    assert msg1.tool_call_id == "t1" and not msg1.is_error
     assert Message.text(msg1) == "hello from replacement"
-    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
 
     # Session's tools: ["product_greet"] restriction must still block SecondTool.
-    assert :ok = Session.prompt(session, "try restricted tool")
-
-    assert_receive {:helyx_event,
-                    %{
-                      type: :tool_execution_end,
-                      data: %{message: %{tool_call_id: "swap_t2"} = msg2}
-                    }},
-                   5_000
-
-    assert msg2.is_error
+    {msg2, _} = prompt_tool(session, "restricted")
+    assert msg2.tool_call_id == "t2" and msg2.is_error
     assert Message.text(msg2) =~ "unknown tool: second_tool"
-    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
 
-    # Swap back ReplacementProductTool -> ProductTool.
-    assert :ok = Helyx.Core.swap_plugins(core, [ReplacementProductTool], [ProductTool])
-
-    assert :ok = Session.prompt(session, "call original")
-
-    assert_receive {:helyx_event,
-                    %{
-                      type: :tool_execution_end,
-                      data: %{message: %{tool_call_id: "swap_t3"} = msg3}
-                    }},
-                   5_000
-
-    refute msg3.is_error
+    assert :ok = Core.swap_plugins(core, [ReplacementProductTool], [ProductTool])
+    {msg3, _} = prompt_tool(session, "original")
+    assert msg3.tool_call_id == "t3" and not msg3.is_error
     assert Message.text(msg3) == "hello from product"
-    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
   end
 
-  test "enabling a fixed tool overrides any colliding dynamic source tool of the same name" do
-    core = start_core([ScriptProvider, DynamicCollideSource])
-    Process.register(self(), :"dyn_src_#{core}")
-
-    call = %ToolCall{id: "dyn_c1", name: "product_greet", arguments: %{}}
-    {:ok, session} = Session.start(core, model: scripted_model([[call], ["done"]]))
-    {:ok, _snap, _ref} = Session.subscribe(session)
+  test "enabling a fixed tool overrides a colliding dynamic source tool" do
+    turns = [[call("dyn_c1", "product_greet")], ["done"]]
+    plugins = [ScriptProvider, DynamicCollideSource]
+    {core, session} = start_session(plugins, turns, register: :dyn_src)
     assert_receive :dyn_ready, 5_000
 
-    # Enable fixed ProductTool after the dynamic source already registered "product_greet".
-    assert :ok = Helyx.Core.enable_plugins(core, [ProductTool])
-
-    # Dispatch must route to fixed ProductTool, not DynamicCollideSource, with no duplicate spec.
-    assert :ok = Session.prompt(session, "call product_greet")
-
-    assert_receive {:helyx_event,
-                    %{
-                      type: :tool_execution_end,
-                      data: %{message: %{tool_call_id: "dyn_c1"} = msg}
-                    }},
-                   5_000
-
-    refute msg.is_error
+    assert :ok = Core.enable_plugins(core, [ProductTool])
+    {msg, _} = prompt_tool(session, "call product_greet")
+    assert msg.tool_call_id == "dyn_c1" and not msg.is_error
     assert Message.text(msg) == "hello from product"
-    assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
 
-    # Also verify ToolRegistry directly keeps a single spec for "product_greet".
-    registry = Helyx.Session.ToolRegistry.new([], MapSet.new(), [DynamicCollideSource])
-
-    {:ok, registry, _, {:ok, ["dyn"]}} =
-      Helyx.Session.ToolRegistry.announce(registry, DynamicCollideSource, ["dyn"])
-
-    {:ok, registry, _, :ok} =
-      Helyx.Session.ToolRegistry.put(
-        registry,
-        DynamicCollideSource,
-        "dyn",
-        {:ok,
-         [
-           %{
-             name: "product_greet",
-             description: "Dynamic colliding tool.",
-             parameters: %{"type" => "object", "properties" => %{}},
-             exposure: :direct
-           }
-         ]}
-      )
-
-    refreshed = Helyx.Session.ToolRegistry.refresh_fixed(registry, core)
+    reg = ToolRegistry.new([], MapSet.new(), [DynamicCollideSource])
+    {:ok, reg, _, {:ok, ["dyn"]}} = ToolRegistry.announce(reg, DynamicCollideSource, ["dyn"])
+    entry = DynamicCollideSource.entry()
+    {:ok, reg, _, :ok} = ToolRegistry.put(reg, DynamicCollideSource, "dyn", {:ok, [entry]})
+    refreshed = ToolRegistry.refresh_fixed(reg, core)
     assert Enum.count(refreshed.specs, &(&1.name == "product_greet")) == 1
-    assert Helyx.Session.ToolRegistry.modules(refreshed)["product_greet"] == ProductTool
+    assert ToolRegistry.modules(refreshed)["product_greet"] == ProductTool
   end
 end

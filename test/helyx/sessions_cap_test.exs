@@ -11,15 +11,25 @@ defmodule Helyx.SessionsCapTest do
 
   setup :start_core
 
+  defp start_prompted!(core, model, text, opts \\ []) do
+    {:ok, session} = Session.start(core, Keyword.put(opts, :model, model))
+    {:ok, _, ref} = Session.subscribe(session)
+    :ok = Session.prompt(session, text)
+    collect_until(:turn_end)
+    {session, ref}
+  end
+
+  defp stop_and_refill!(core, session, ref, model) do
+    :ok = Sessions.stop(session)
+    assert_receive {:DOWN, ^ref, :process, _, _}
+    await(fn -> match?({:ok, _}, Session.start(core, model: model)) end, "the place to free")
+  end
+
   test "the 64th session starts, the 65th does not, and a resume of a running one attaches", %{
     core: core,
     tmp_dir: dir
   } do
-    {:ok, saved} = Session.start(core, model: "test/ok", sessions_dir: dir)
-    {:ok, _, ref} = Session.subscribe(saved)
-    :ok = Session.prompt(saved, "hi")
-    collect_until(:turn_end)
-
+    {saved, ref} = start_prompted!(core, "test/ok", "hi", sessions_dir: dir)
     for _ <- 2..63, do: {:ok, _} = Session.start(core, model: "test/ok")
     assert length(Sessions.list_live(core)) == 63
 
@@ -28,16 +38,10 @@ defmodule Helyx.SessionsCapTest do
     assert length(Sessions.list_live(core)) == 64
 
     assert Session.start(core, model: "test/ok") == {:error, :too_many_sessions}
-    # A second child of a running link: the cap answers before the id.
     assert Session.start(core, model: "test/ok", parent: link) == {:error, :too_many_sessions}
     assert {:ok, ^saved, _} = Session.resume(core, sessions_dir: dir, id: saved.id)
 
-    # A stop frees the place when the supervisor handles the exit, which
-    # has no order with the return of the stop; a resume of a stopped
-    # session counts again.
-    :ok = Sessions.stop(saved)
-    assert_receive {:DOWN, ^ref, :process, _, _}
-    await(fn -> match?({:ok, _}, Session.start(core, model: "test/ok")) end, "the place to free")
+    stop_and_refill!(core, saved, ref, "test/ok")
     assert Session.resume(core, sessions_dir: dir, id: saved.id) == {:error, :too_many_sessions}
     assert Session.pid(last)
   end
@@ -46,24 +50,16 @@ defmodule Helyx.SessionsCapTest do
     core = start_core([Helyx.Test.MemoryProvider, Helyx.Test.Memory])
     Process.register(self(), Helyx.Test.Memory.controller(core))
 
-    {:ok, draining} = Session.start(core, model: "mem/echo")
-    {:ok, _, ref} = Session.subscribe(draining)
-    :ok = Session.prompt(draining, "sync_hang")
-    collect_until(:turn_end)
+    {draining, ref} = start_prompted!(core, "mem/echo", "sync_hang")
     assert_receive {:sync, _, _}
 
     for _ <- 2..64, do: {:ok, _} = Session.start(core, model: "mem/echo")
     assert Session.start(core, model: "mem/echo") == {:error, :too_many_sessions}
 
-    # The worker of the stopped session still drains its hung call, and the
-    # next start opens with a worker of its own.
-    :ok = Sessions.stop(draining)
-    assert_receive {:DOWN, ^ref, :process, _, _}
-    await(fn -> match?({:ok, _}, Session.start(core, model: "mem/echo")) end, "the place to free")
+    stop_and_refill!(core, draining, ref, "mem/echo")
     assert length(Sessions.list_live(core)) == 64
     assert DynamicSupervisor.count_children(Helyx.Core.sync_supervisor(core)).active == 65
 
-    # The Core stop logs the hung chunk that it drops; a test that passes shows no log.
     ExUnit.CaptureLog.capture_log(fn -> stop_supervised!(core) end)
   end
 end
