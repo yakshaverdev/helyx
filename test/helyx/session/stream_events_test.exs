@@ -11,8 +11,17 @@ defmodule Helyx.Session.StreamEventsTest do
 
   setup :start_core
 
-  test "subscribe returns the empty state of a new session", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/ok")
+  defp prompt_events(core, model) do
+    {:ok, session} = Session.start(core, model: model)
+    {:ok, _, _} = Session.subscribe(session)
+    :ok = Session.prompt(session, "hello")
+    {session, collect_until(:turn_end)}
+  end
+
+  test "subscribe snapshots, concurrent prompt rejection, and thinking/text/tool_call assembly",
+       %{core: core} do
+    # Empty snapshot on a new session
+    {:ok, empty} = Session.start(core, model: "test/ok")
 
     assert {:ok,
             %Helyx.Session.Snapshot{
@@ -21,10 +30,9 @@ defmodule Helyx.Session.StreamEventsTest do
               turn: nil,
               model: "test/ok",
               queue: %{steers: 0, follow_ups: 0, running: 0, held: 0, waiting: 0}
-            }, _} = Session.subscribe(session)
-  end
+            }, _} = Session.subscribe(empty)
 
-  test "a snapshot during tool calls holds every call in its messages", %{core: core} do
+    # Snapshot during tool calls holds every call in its messages
     {:ok, session} = Session.start(core, model: "test/abort")
     {:ok, _, _} = Session.subscribe(session)
     :ok = Session.prompt(session, "go")
@@ -32,157 +40,20 @@ defmodule Helyx.Session.StreamEventsTest do
     assert_receive {:helyx_event,
                     %Event{type: :message_end, seq: seq, data: %{message: %{role: :assistant}}}}
 
-    # A second client subscribes during the turn; the test process already
-    # has its entry.
     test = self()
     pid = spawn(fn -> send(test, {:snapshot, self(), Session.subscribe(session)}) end)
-
-    assert_receive {:snapshot, ^pid, {:ok, snapshot, _}}
-    assert %{seq: ^seq, turn: %{partial: nil}} = snapshot
+    assert_receive {:snapshot, ^pid, {:ok, snap, _}}
+    assert %{seq: ^seq, turn: %{partial: nil}} = snap
 
     assert [%Helyx.Message{role: :user}, %Helyx.Message{role: :assistant, content: calls}] =
-             snapshot.messages
+             snap.messages
 
     assert Enum.map(calls, & &1.id) == ["1", "2", "3"]
     :ok = Session.abort(session)
-  end
+    collect_until(:turn_end)
 
-  test "a stream that ends without a terminal event ends the turn with an error", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/empty")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :error
-    assert List.last(events).data.error == ":stream_ended"
-
-    :ok = Session.prompt(session, "again")
-    assert stop_reason(collect_until(:turn_end)) == :error
-  end
-
-  test "a task crash fails the turn and the session accepts the next prompt", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/crash")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :error
-    assert List.last(events).data.error == "boom"
-    refute handle?(events)
-
-    :ok = Session.prompt(session, "again")
-    assert stop_reason(collect_until(:turn_end)) == :error
-  end
-
-  describe "the error text of a failed turn (ADR 0006 §2)" do
-    defp error_of(core, model) do
-      {:ok, session} = Session.start(core, model: "test/" <> model)
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      List.last(collect_until(:turn_end)).data.error
-    end
-
-    test "of 3999 and 4000 bytes is kept whole, and one of 4001 bytes is cut", %{core: core} do
-      for {n, kept} <- [{3999, 3999}, {4000, 4000}, {4001, 4000}] do
-        assert error_of(core, "error_bytes.#{n}") == String.duplicate("a", kept)
-      end
-    end
-
-    test "of a crash with its stack in a stream is its short message, with no stacktrace", %{
-      core: core
-    } do
-      for {how, text} <- [
-            {"badarg", "argument error"},
-            {"undef",
-             "function :helyx_no_such_module.f/0 is undefined (module :helyx_no_such_module is not available)"},
-            {"throw", "Erlang error: {:nocatch, :boom}"},
-            {"exit_crash", "argument error"},
-            {"exit_shutdown", "argument error"},
-            {"catch", "argument error"}
-          ] do
-        {:ok, session} = Session.start(core, model: "test/fail_after." <> how)
-        {:ok, _, _} = Session.subscribe(session)
-        :ok = Session.prompt(session, "hello")
-        events = collect_until(:turn_end)
-
-        assert [
-                 %{type: :message_end, data: %{error: ^text}},
-                 %{type: :turn_end, data: %{error: ^text}}
-               ] = Enum.take(events, -2),
-               how
-      end
-    end
-
-    test "is at most 4000 bytes, cut on a character boundary", %{core: core} do
-      assert error_of(core, "long_error") == "a" <> String.duplicate("é", 1999)
-    end
-
-    test "of an exception is its message", %{core: core} do
-      assert error_of(core, "exception_error") == "rate limited"
-    end
-
-    test "keeps the item limit of inspect, and the log line holds the kind only", %{core: core} do
-      {error, log} = ExUnit.CaptureLog.with_log(fn -> error_of(core, "wide_error") end)
-      assert error == inspect(Enum.to_list(1..100), limit: 50)
-      assert error =~ "50, ...]"
-      assert log =~ "turn failed: term\n"
-      refute log =~ "1, 2, 3"
-    end
-  end
-
-  # Halt-on-error only cancels the provider's request if the session never
-  # pulls past the error; the fixture's tail raises on a drain.
-  test "an error event fails the turn without pulling the stream further", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/error_tail")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :error
-    assert List.last(events).data.error == ":overloaded"
-
-    :ok = Session.prompt(session, "again")
-    assert stop_reason(collect_until(:turn_end)) == :error
-  end
-
-  test "consumption stops at the first terminal event", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/overrun")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
-    assert stop_reason(events) == :end_turn
-    assert final_text(events) == "kept"
-    refute_receive {:helyx_event, _}, 100
-  end
-
-  test "a failure after deltas closes the partial message with an error", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/crash")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
-    types = Enum.map(events, & &1.type)
-
-    assert Enum.slice(types, -4..-1) == [
-             :message_start,
-             :message_update,
-             :message_end,
-             :turn_end
-           ]
-
-    message_end = Enum.at(events, -2)
-    assert %Helyx.Message{role: :assistant, stop_reason: :error} = message_end.data.message
-    assert Helyx.Message.text(message_end.data.message) == "so far"
-    assert message_end.data.error == "boom"
-  end
-
-  test "thinking, text, and tool call events build one assistant message in order", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/blocks")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
+    # Thinking, text, and tool call events build one assistant message in order
+    {_blocks_session, events} = prompt_events(core, "test/blocks")
 
     message =
       Enum.find_value(events, fn
@@ -206,47 +77,117 @@ defmodule Helyx.Session.StreamEventsTest do
              %{text_delta: "."},
              %{tool_call: List.last(message.content)}
            ]
+
+    # A prompt during an active turn is rejected
+    {:ok, gated} = Session.start(core, model: gated_model())
+    {:ok, _, _} = Session.subscribe(gated)
+    :ok = Session.prompt(gated, "hello")
+    assert_receive {:waiting, stream}
+    assert {:error, :turn_running} = Session.prompt(gated, "again")
+    send(stream, :go)
+    assert stop_reason(collect_until(:turn_end)) == :end_turn
+  end
+
+  test "stream termination, crashes after deltas, halt-on-error, and overrun handling",
+       %{core: core} do
+    # Empty stream without terminal event fails and session accepts next prompt
+    {empty_s, empty_ev} = prompt_events(core, "test/empty")
+    assert stop_reason(empty_ev) == :error
+    assert List.last(empty_ev).data.error == ":stream_ended"
+    :ok = Session.prompt(empty_s, "again")
+    assert stop_reason(collect_until(:turn_end)) == :error
+
+    # Task crash after deltas closes partial message with :error, leaves no handle, and recovers
+    {crash_s, crash_ev} = prompt_events(core, "test/crash")
+    assert stop_reason(crash_ev) == :error
+    assert List.last(crash_ev).data.error == "boom"
+    refute handle?(crash_ev)
+
+    assert Enum.slice(Enum.map(crash_ev, & &1.type), -4..-1) == [
+             :message_start,
+             :message_update,
+             :message_end,
+             :turn_end
+           ]
+
+    message_end = Enum.at(crash_ev, -2)
+    assert %Helyx.Message{role: :assistant, stop_reason: :error} = message_end.data.message
+    assert Helyx.Message.text(message_end.data.message) == "so far"
+    assert message_end.data.error == "boom"
+
+    :ok = Session.prompt(crash_s, "again")
+    assert stop_reason(collect_until(:turn_end)) == :error
+
+    # Error event fails without pulling tail further (fixture raises on drain)
+    {err_s, err_ev} = prompt_events(core, "test/error_tail")
+    assert stop_reason(err_ev) == :error
+    assert List.last(err_ev).data.error == ":overloaded"
+    :ok = Session.prompt(err_s, "again")
+    assert stop_reason(collect_until(:turn_end)) == :error
+
+    # Consumption stops at first terminal event
+    {_overrun_s, overrun_ev} = prompt_events(core, "test/overrun")
+    assert stop_reason(overrun_ev) == :end_turn
+    assert final_text(overrun_ev) == "kept"
+    refute_receive {:helyx_event, _}, 100
+  end
+
+  test "error text of a failed turn respects ADR 0006 §2 byte, UTF-8, inspect, and crash bounds",
+       %{core: core} do
+    error_of = fn model ->
+      {_s, ev} = prompt_events(core, "test/" <> model)
+      List.last(ev).data.error
+    end
+
+    for {n, kept} <- [{3999, 3999}, {4000, 4000}, {4001, 4000}] do
+      assert error_of.("error_bytes.#{n}") == String.duplicate("a", kept)
+    end
+
+    assert error_of.("long_error") == "a" <> String.duplicate("é", 1999)
+    assert error_of.("exception_error") == "rate limited"
+
+    {wide_err, log} = ExUnit.CaptureLog.with_log(fn -> error_of.("wide_error") end)
+    assert wide_err == inspect(Enum.to_list(1..100), limit: 50)
+    assert wide_err =~ "50, ...]"
+    assert log =~ "turn failed: term\n"
+    refute log =~ "1, 2, 3"
+
+    for {how, text} <- [
+          {"badarg", "argument error"},
+          {"undef",
+           "function :helyx_no_such_module.f/0 is undefined (module :helyx_no_such_module is not available)"},
+          {"throw", "Erlang error: {:nocatch, :boom}"},
+          {"exit_crash", "argument error"},
+          {"exit_shutdown", "argument error"},
+          {"catch", "argument error"}
+        ] do
+      {_s, ev} = prompt_events(core, "test/fail_after." <> how)
+
+      assert [
+               %{type: :message_end, data: %{error: ^text}},
+               %{type: :turn_end, data: %{error: ^text}}
+             ] = Enum.take(ev, -2),
+             how
+    end
   end
 
   describe "harness events (#10)" do
-    defp harness_turn(core, model) do
-      {:ok, session} = Session.start(core, model: "conn/events.#{model}")
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      collect_until(:turn_end)
-    end
-
-    # The session stopped the provider process: `:ending` until its
-    # `provider_down`, then gone.
+    defp harness_turn(core, model), do: elem(prompt_events(core, "conn/events.#{model}"), 1)
     defp stopped?(provider), do: provider == :none or match?(%Flow.Dying{}, provider)
 
-    test "a harness session id of 1 byte is kept", %{core: core} do
-      events = harness_turn(core, "id1")
-
+    test "resume_id accepts valid ids/cuts and rejects invalid ones", %{core: core} do
       assert [%{resume_id: "a"}] =
-               for(%Event{type: :resume_id, data: d} <- events, do: d)
-    end
+               for(%Event{type: :resume_id, data: d} <- harness_turn(core, "id1"), do: d)
 
-    test "a harness session id of 256 bytes is kept", %{core: core} do
-      events = harness_turn(core, "id256")
+      ev256 = harness_turn(core, "id256")
+      assert [%{resume_id: id}] = for(%Event{type: :resume_id, data: d} <- ev256, do: d)
+      assert byte_size(id) == 256 and stop_reason(ev256) == :end_turn
 
-      assert [%{resume_id: id}] =
-               for(%Event{type: :resume_id, data: d} <- events, do: d)
-
-      assert byte_size(id) == 256
-      assert stop_reason(events) == :end_turn
-    end
-
-    test "a cut of 100 digits is kept", %{core: core} do
-      events = harness_turn(core, "max_cut")
+      ev_cut = harness_turn(core, "max_cut")
       cut = Integer.pow(10, 100) - 1
+      assert [%{cut: ^cut}] = for(%Event{type: :resume_id, data: d} <- ev_cut, do: d)
+      assert stop_reason(ev_cut) == :end_turn
 
-      assert [%{cut: ^cut}] = for(%Event{type: :resume_id, data: d} <- events, do: d)
-      assert stop_reason(events) == :end_turn
-    end
-
-    test "an id of 257 bytes, 0 bytes, or not UTF-8, or a cut over the digit limit or below 0 fails the turn",
-         %{core: core} do
       for model <- ["id257", "id0", "raw_id", "big_cut", "neg_cut"] do
         assert List.last(harness_turn(core, model)).data.error =~
                  "{:bad_stream_event, {:resume_id, ",
@@ -254,282 +195,179 @@ defmodule Helyx.Session.StreamEventsTest do
       end
     end
 
-    test "a harness tool result of at most 65,536 bytes is recorded as the provider sent it",
+    test "harness tool results preserve <=64 KiB, repair/cut oversized/invalid UTF-8, and handle call ordering",
          %{core: core} do
       for bytes <- [65_535, 65_536] do
-        events = harness_turn(core, "result_#{bytes}")
-
-        assert [%{message: result}] =
-                 for(%Event{type: :tool_execution_end, data: d} <- events, do: d)
-
-        assert Helyx.Message.text(result) == String.duplicate("x", bytes)
-        assert stop_reason(events) == :end_turn
+        ev = harness_turn(core, "result_#{bytes}")
+        assert [%{message: res}] = of_type(ev, :tool_execution_end)
+        assert Helyx.Message.text(res) == String.duplicate("x", bytes)
+        assert stop_reason(ev) == :end_turn
       end
-    end
 
-    test "the first result of a call in the open message closes it", %{core: core} do
-      events = harness_turn(core, "result_1")
+      # First result of a call in the open message closes it
+      ev1 = harness_turn(core, "result_1")
 
-      types =
-        for %Event{type: t} <- events,
-            t in [:message_end, :tool_execution_end],
-            do: t
-
-      assert [
-               :message_end,
-               :message_end,
-               :tool_execution_end,
-               :message_end
-             ] = types
+      assert [:message_end, :message_end, :tool_execution_end, :message_end] =
+               for(%Event{type: t} <- ev1, t in [:message_end, :tool_execution_end], do: t)
 
       assert [
                _user,
                %{content: [%Helyx.Message.ToolCall{id: "c1"}], stop_reason: :tool_use},
                _last
-             ] =
-               messages(events)
-    end
+             ] = messages(ev1)
 
-    test "a harness tool result of 60,000 invalid bytes is stored as valid UTF-8 within the limit",
-         %{core: core} do
-      events = harness_turn(core, "result_raw")
+      # Invalid UTF-8 repaired and cut to <=65,536 bytes
+      raw_ev = harness_turn(core, "result_raw")
+      assert [%{message: raw_res}] = of_type(raw_ev, :tool_execution_end)
+      raw_text = Helyx.Message.text(raw_res)
+      assert String.valid?(raw_text) and byte_size(raw_text) <= 65_536
 
-      assert [%{message: result}] =
-               for(%Event{type: :tool_execution_end, data: d} <- events, do: d)
-
-      text = Helyx.Message.text(result)
-      assert String.valid?(text)
-      assert byte_size(text) <= 65_536
-
-      assert text =~
+      assert raw_text =~
                ~r/^\[cut to \d+ of 180000 bytes, start and end kept\]\n\x{FFFD}+\n\[… cut …\]\n\x{FFFD}+$/u
 
-      assert stop_reason(events) == :end_turn
-    end
+      assert stop_reason(raw_ev) == :end_turn
 
-    test "a harness tool result over 65,536 bytes keeps its head and tail with a notice, and the turn ends done",
-         %{core: core} do
+      # Over 65,536 bytes keeps head and tail with notice
       for {model, bytes, ending} <- [
             {"result_200000", 200_000, "xx"},
             {"result_multibyte", 65_537, "xé"}
           ] do
-        events = harness_turn(core, model)
-
-        assert [%{message: result}] =
-                 for(%Event{type: :tool_execution_end, data: d} <- events, do: d)
-
-        text = Helyx.Message.text(result)
-        assert [notice, head, marker, tail] = String.split(text, "\n")
+        ev = harness_turn(core, model)
+        assert [%{message: res}] = of_type(ev, :tool_execution_end)
+        text = Helyx.Message.text(res)
+        assert [notice, head, "[… cut …]", tail] = String.split(text, "\n")
         kept = byte_size(head) + byte_size(tail)
         assert notice == "[cut to #{kept} of #{bytes} bytes, start and end kept]"
-        assert marker == "[… cut …]"
         assert head == String.duplicate("x", byte_size(head))
-        # The tail keeps the end of the text, the 2-byte character included.
         assert String.ends_with?(tail, ending)
         assert byte_size(text) <= 65_536
-        assert stop_reason(events) == :end_turn
-        assert List.last(events).data.outcome == :done
+        assert stop_reason(ev) == :end_turn and List.last(ev).data.outcome == :done
+      end
+
+      # Duplicate id goes to first open call
+      dup_ends =
+        for %{message: m} <- of_type(harness_turn(core, "dup_id"), :tool_execution_end), do: m
+
+      assert [{"read", "one"}, {"bash", "two"}] =
+               Enum.map(dup_ends, &{&1.tool_name, Helyx.Message.text(&1)})
+
+      # Open calls at done get aborted results before last message; new message aborts open calls & drops late result
+      {open_s, _} = prompt_events(core, "conn/events.open_call")
+      open_t = :sys.get_state(Session.pid(open_s)).transcript
+
+      assert [:user, :assistant, :tool_result, :tool_result, :assistant] =
+               Enum.map(open_t, & &1.role)
+
+      assert [{"read", "one"}, {"bash", "aborted"}] =
+               for(m <- Enum.slice(open_t, 2, 2), do: {m.tool_name, Helyx.Message.text(m)})
+
+      {late_s, _} = prompt_events(core, "conn/events.late_result")
+      late_t = :sys.get_state(Session.pid(late_s)).transcript
+
+      assert [:user, :assistant, :tool_result, :assistant, :assistant] =
+               Enum.map(late_t, & &1.role)
+
+      assert Helyx.Message.text(Enum.at(late_t, 2)) == "aborted"
+
+      # Orphan and invalid-UTF-8 result ids are dropped
+      for model <- ["orphan", "raw_result_id"] do
+        ev = harness_turn(core, model)
+        assert of_type(ev, :tool_execution_end) == []
+        assert final_text(ev) == "ok"
       end
     end
 
-    test "an open assistant message of 8 MiB passes, and a message end starts the count again",
+    test "open assistant message bounds (8 MiB, tool calls, 1,024 blocks) and empty deltas",
          %{core: core} do
-      events = harness_turn(core, "message_at_bound")
-
-      assert stop_reason(events) == :end_turn
-      assert [_user, first, second] = messages(events)
+      # At-bound 8 MiB resets on message_end; tool call at bound passes
+      at_ev = harness_turn(core, "message_at_bound")
+      assert stop_reason(at_ev) == :end_turn
+      assert [_user, first, second] = messages(at_ev)
       assert byte_size(Helyx.Message.text(first)) == 4 * 1_048_576
       assert byte_size(Helyx.Message.text(second)) == 4 * 1_048_576
-    end
 
-    test "an open assistant message over 8 MiB stops the provider process and fails the turn",
-         %{core: core} do
-      {:ok, session} = Session.start(core, model: "conn/events.message_over_bound")
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      events = collect_until(:turn_end)
+      call_at_ev = harness_turn(core, "call_at_bound")
+      assert stop_reason(call_at_ev) == :end_turn
+      assert [_user, call_first, _second] = messages(call_at_ev)
+      assert %Helyx.Message.ToolCall{id: "c1"} = List.last(call_first.content)
 
-      assert List.last(events).data.error == inspect({:message_too_large, 8_388_609, 8_388_608})
-      assert stop_reason(events) == :error
-      # The provider process is stopped, and the text-only message joins the
-      # transcript with the stop reason `:error`, without the event over the bound.
-      assert %{phase: %{provider: conn}, transcript: [%{role: :user}, %{stop_reason: :error}]} =
-               :sys.get_state(Session.pid(session))
+      # Over-bound message, tool call, and 1,025th block stop provider and record :error message
+      for {model, expected_error} <- [
+            {"message_over_bound", inspect({:message_too_large, 8_388_609, 8_388_608})},
+            {"call_over_bound", inspect({:message_too_large, 8_388_624, 8_388_608})},
+            {"blocks_over_bound", inspect({:too_many_blocks, 1_025, 1_024})}
+          ] do
+        {s, ev} = prompt_events(core, "conn/events." <> model)
+        assert List.last(ev).data.error == expected_error, model
+        assert stop_reason(ev) == :error
 
-      assert stopped?(conn)
+        assert %{phase: %{provider: conn}, transcript: [%{role: :user}, %{stop_reason: :error}]} =
+                 :sys.get_state(Session.pid(s))
 
-      :ok = Session.set_model(session, "conn/events.id1")
-      :ok = Session.prompt(session, "again")
-      assert stop_reason(collect_until(:turn_end)) == :end_turn
-    end
+        assert stopped?(conn)
 
-    test "a tool call counts in the bound of the open message", %{core: core} do
-      events = harness_turn(core, "call_at_bound")
+        if model == "message_over_bound" do
+          :ok = Session.set_model(s, "conn/events.id1")
+          :ok = Session.prompt(s, "again")
+          assert stop_reason(collect_until(:turn_end)) == :end_turn
+        end
+      end
 
-      assert stop_reason(events) == :end_turn
-      assert [_user, first, _second] = messages(events)
-      assert %Helyx.Message.ToolCall{id: "c1"} = List.last(first.content)
-
-      {:ok, session} = Session.start(core, model: "conn/events.call_over_bound")
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      events = collect_until(:turn_end)
-
-      assert List.last(events).data.error == inspect({:message_too_large, 8_388_624, 8_388_608})
-      assert stop_reason(events) == :error
-
-      assert %{phase: %{provider: conn}, transcript: [%{role: :user}, %{stop_reason: :error}]} =
-               :sys.get_state(Session.pid(session))
-
-      assert stopped?(conn)
-    end
-
-    test "a first event over the bound ends the open message and stores no reply",
-         %{core: core} do
-      {:ok, session} = Session.start(core, model: "conn/events.first_over_bound")
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      events = collect_until(:turn_end)
-
-      assert stop_reason(events) == :error
+      # First event over bound ends open message and stores no assistant reply
+      {first_s, first_ev} = prompt_events(core, "conn/events.first_over_bound")
+      assert stop_reason(first_ev) == :error
 
       assert [%{data: %{message: %{content: [], stop_reason: :error}, error: _}}] =
                for(
-                 %Event{type: :message_end, data: %{message: %{role: :assistant}}} = e <- events,
+                 %Event{type: :message_end, data: %{message: %{role: :assistant}}} = e <-
+                   first_ev,
                  do: e
                )
 
       assert %{phase: %{provider: conn}, transcript: [%{role: :user}]} =
-               :sys.get_state(Session.pid(session))
+               :sys.get_state(Session.pid(first_s))
 
       assert stopped?(conn)
-    end
 
-    test "the 1,025th block of the open message stops the provider process and fails the turn",
-         %{core: core} do
-      {:ok, session} = Session.start(core, model: "conn/events.blocks_over_bound")
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      events = collect_until(:turn_end)
+      # Empty deltas emit no block or update
+      eb_ev = harness_turn(core, "empty_between")
+      assert [_user, %{content: [%Helyx.Message.Text{text: "abok"}]}] = messages(eb_ev)
 
-      assert List.last(events).data.error == inspect({:too_many_blocks, 1_025, 1_024})
-      assert stop_reason(events) == :error
+      assert of_type(eb_ev, :message_update) == [
+               %{text_delta: "a"},
+               %{text_delta: "b"},
+               %{text_delta: "ok"}
+             ]
 
-      assert %{phase: %{provider: conn}, transcript: [%{role: :user}, %{stop_reason: :error}]} =
-               :sys.get_state(Session.pid(session))
-
-      assert stopped?(conn)
-    end
-
-    test "an empty delta makes no block and no event", %{core: core} do
-      events = harness_turn(core, "empty_between")
-
-      assert [_user, %{content: [%Helyx.Message.Text{text: "abok"}]}] = messages(events)
-      updates = for %Event{type: :message_update, data: d} <- events, do: d
-      assert updates == [%{text_delta: "a"}, %{text_delta: "b"}, %{text_delta: "ok"}]
-    end
-
-    test "a turn of only empty deltas then done ends normally", %{core: core} do
-      events = harness_turn(core, "empty_only")
-
-      assert stop_reason(events) == :end_turn
-      refute Enum.any?(events, &(&1.type == :message_update))
-    end
-
-    test "a result goes to the first open call with its id", %{core: core} do
-      events = harness_turn(core, "dup_id")
-      ends = for %Event{type: :tool_execution_end, data: d} <- events, do: d.message
-
-      assert [{"read", "one"}, {"bash", "two"}] =
-               Enum.map(ends, &{&1.tool_name, Helyx.Message.text(&1)})
-    end
-
-    test "a call with no result at done gets its aborted result before the last message",
-         %{core: core} do
-      {:ok, session} = Session.start(core, model: "conn/events.open_call")
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      collect_until(:turn_end)
-
-      transcript = :sys.get_state(Session.pid(session)).transcript
-
-      assert [:user, :assistant, :tool_result, :tool_result, :assistant] =
-               Enum.map(transcript, & &1.role)
-
-      assert [{"read", "one"}, {"bash", "aborted"}] =
-               for(m <- Enum.slice(transcript, 2, 2), do: {m.tool_name, Helyx.Message.text(m)})
-    end
-
-    test "a new message gives the open calls their aborted results, and a late result is dropped",
-         %{core: core} do
-      {:ok, session} = Session.start(core, model: "conn/events.late_result")
-      {:ok, _, _} = Session.subscribe(session)
-      :ok = Session.prompt(session, "hello")
-      collect_until(:turn_end)
-      transcript = :sys.get_state(Session.pid(session)).transcript
-
-      assert [:user, :assistant, :tool_result, :assistant, :assistant] =
-               Enum.map(transcript, & &1.role)
-
-      assert Helyx.Message.text(Enum.at(transcript, 2)) == "aborted"
-    end
-
-    test "a result for a call of no completed message is dropped", %{core: core} do
-      events = harness_turn(core, "orphan")
-      refute Enum.any?(events, &(&1.type == :tool_execution_end))
-      assert final_text(events) == "ok"
-    end
-
-    test "a result whose id is not valid UTF-8 is dropped like an unknown id", %{core: core} do
-      events = harness_turn(core, "raw_result_id")
-      refute Enum.any?(events, &(&1.type == :tool_execution_end))
-      assert final_text(events) == "ok"
+      eo_ev = harness_turn(core, "empty_only")
+      assert stop_reason(eo_ev) == :end_turn
+      assert of_type(eo_ev, :message_update) == []
     end
   end
 
-  # Each model sends one stream event that Core rejects; the error text
-  # holds the part given.
-  for {name, model, part} <- [
-        {"a delta that is not a string", "garbage", "{:text_delta, 42}}"},
-        {"an event with an extra field", "wide", ~s({:text_delta, "hello", :extra}})},
-        {"a delta that is not valid UTF-8", "raw_bytes", ~S({:text_delta, "hi\xFF"}})},
-        {"a tool call that is not valid UTF-8", "raw_call", ~S(name: "bash\xFF")},
-        {"a tool call with an empty id", "empty_id",
-         ~s({:tool_call, %Helyx.Message.ToolCall{id: "", )},
-        {"raw argument text, which the error drops", "raw_args",
-         ~s(%Helyx.Message.ToolCall{id: "c", name: "bash", arguments: %{}})},
-        {"a tool call with a bad field shape", "bad_call", "name: %{}"},
-        {"a tool call whose arguments the file cannot hold", "bad_args", ~s(%{"text" => {1, 2}})},
-        {"a stop reason outside the format's set", "bad_stop", "stop_reason: :banana"},
-        {"the stop reason of an aborted turn", "aborted_stop", "stop_reason: :aborted"},
-        {"the stop reason of a failed turn", "error_stop", "stop_reason: :error"},
-        {"a harness event from a model provider", "harness_event",
-         "{:message_end, :end_turn, nil}}"}
-      ] do
-    test "a malformed stream event fails the turn and the session lives: #{name}",
-         %{core: core} do
-      {:ok, session} = Session.start(core, model: "test/" <> unquote(model))
-      {:ok, _, _} = Session.subscribe(session)
-
-      :ok = Session.prompt(session, "hello")
-
-      error = List.last(collect_until(:turn_end)).data.error
-      assert error =~ "{:bad_stream_event, "
-      assert error =~ unquote(part)
+  test "malformed stream events fail the turn with {:bad_stream_event, ...} and keep the session alive",
+       %{core: core} do
+    for {model, part} <- [
+          {"garbage", "{:text_delta, 42}}"},
+          {"wide", ~s({:text_delta, "hello", :extra}})},
+          {"raw_bytes", ~S({:text_delta, "hi\xFF"}})},
+          {"raw_call", ~S(name: "bash\xFF")},
+          {"empty_id", ~s({:tool_call, %Helyx.Message.ToolCall{id: "", )},
+          {"raw_args", ~s(%Helyx.Message.ToolCall{id: "c", name: "bash", arguments: %{}})},
+          {"bad_call", "name: %{}"},
+          {"bad_args", ~s(%{"text" => {1, 2}})},
+          {"bad_stop", "stop_reason: :banana"},
+          {"aborted_stop", "stop_reason: :aborted"},
+          {"error_stop", "stop_reason: :error"},
+          {"harness_event", "{:message_end, :end_turn, nil}}"}
+        ] do
+      {session, ev} = prompt_events(core, "test/" <> model)
+      error = List.last(ev).data.error
+      assert error =~ "{:bad_stream_event, ", model
+      assert error =~ part, model
 
       :ok = Session.prompt(session, "again")
       assert stop_reason(collect_until(:turn_end)) == :error
     end
-  end
-
-  test "a prompt during a turn is rejected", %{core: core} do
-    {:ok, session} = Session.start(core, model: gated_model())
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    assert_receive {:waiting, stream}
-    assert {:error, :turn_running} = Session.prompt(session, "again")
-    send(stream, :go)
-    assert stop_reason(collect_until(:turn_end)) == :end_turn
   end
 end
