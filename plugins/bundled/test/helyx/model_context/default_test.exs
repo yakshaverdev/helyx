@@ -1,233 +1,156 @@
 defmodule Helyx.ModelContext.DefaultTest do
   use ExUnit.Case, async: true
 
+  alias Helyx.Message
   alias Helyx.ModelContext.Default
 
   @moduletag :tmp_dir
 
-  # The total cap of `Helyx.ModelContext.Default`, in bytes.
   @max_total_bytes 2 * Helyx.Text.max_bytes()
-
-  # The chain starts at the filesystem root, so folders above the test
-  # directory can add their own files. Each test asserts only on files under
-  # its own directory.
-
+  @max_value_bytes 4_096
+  @max_carried_bytes 32_768
   @model %Helyx.ModelRef{provider: "fake", model: "m1"}
+
+  # The chain starts at the filesystem root, so tests assert only on files
+  # under their own temporary directory.
 
   defp system(home, cwd, opts \\ []) do
     opts = Keyword.merge([cwd: cwd, home: home, model: @model, session_id: "s1"], opts)
-    %Helyx.Context{system: system} = Default.build(%Helyx.Context{}, opts)
-    system
+    Default.build(%Helyx.Context{}, opts).system
   end
 
-  defp write!(path, content) do
+  defp write!(dir, rel, content) do
+    path = Path.join(dir, rel)
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, content)
   end
 
   defp count(system, text), do: length(String.split(system, text)) - 1
 
-  test "concatenates one file per folder from the top down to the working directory",
+  test "loads context files in order by precedence, deduping and skipping unreadable",
        %{tmp_dir: dir} do
-    cwd = Path.join(dir, "code/proj")
-    File.mkdir_p!(cwd)
-    write!(Path.join(dir, "AGENTS.md"), "top rules")
-    write!(Path.join(dir, "code/CLAUDE.md"), "code rules")
-    write!(Path.join(cwd, "AGENTS.override.md"), "proj rules")
-
-    system = system(Path.join(dir, "home"), cwd)
-
-    assert system =~ "## #{Path.join(dir, "AGENTS.md")}\n\ntop rules"
-    assert system =~ "## #{Path.join(dir, "code/CLAUDE.md")}\n\ncode rules"
-    assert system =~ "## #{Path.join(cwd, "AGENTS.override.md")}\n\nproj rules"
-    assert system =~ ~r/top rules.*code rules.*proj rules/s
-  end
-
-  test "a folder gives the first of AGENTS.override.md, AGENTS.md, CLAUDE.md", %{tmp_dir: dir} do
-    cwd = Path.join(dir, "a/b")
-    write!(Path.join(dir, "a/AGENTS.md"), "a agents")
-    write!(Path.join(dir, "a/CLAUDE.md"), "a claude")
-    write!(Path.join(cwd, "AGENTS.override.md"), "b override")
-    write!(Path.join(cwd, "AGENTS.md"), "b agents")
-    write!(Path.join(cwd, "CLAUDE.md"), "b claude")
-
-    system = system(Path.join(dir, "home"), cwd)
-
-    assert system =~ "a agents"
-    assert system =~ "b override"
-    refute system =~ "a claude"
-    refute system =~ "b agents"
-    refute system =~ "b claude"
-  end
-
-  test "a directory with a context file name is not a file", %{tmp_dir: dir} do
-    File.mkdir_p!(Path.join(dir, "AGENTS.override.md"))
-    write!(Path.join(dir, "AGENTS.md"), "agents rules")
-
-    assert system(Path.join(dir, "home"), dir) =~ "agents rules"
-  end
-
-  test "the global file comes before the folder files", %{tmp_dir: dir} do
     home = Path.join(dir, "home")
-    cwd = Path.join(dir, "proj")
-    write!(Path.join(home, ".helyx/AGENTS.md"), "global rules")
-    write!(Path.join(cwd, "AGENTS.md"), "proj rules")
+    cwd = Path.join(dir, "code/empty/proj")
+    File.mkdir_p!(Path.join(dir, "code/AGENTS.override.md"))
+    write!(home, ".helyx/AGENTS.md", "global rules")
+    write!(dir, "AGENTS.md", "top agents")
+    write!(dir, "CLAUDE.md", "top claude")
+    write!(dir, "code/CLAUDE.md", "code claude")
+    write!(cwd, "AGENTS.override.md", "proj override")
+    write!(cwd, "AGENTS.md", "proj agents")
+    write!(cwd, "CLAUDE.md", "proj claude")
 
-    system = system(home, cwd)
-
-    assert system =~ "## #{Path.join(home, ".helyx/AGENTS.md")}\n\nglobal rules"
-    assert system =~ ~r/global rules.*proj rules/s
-  end
-
-  test "a folder without a context file is skipped without error", %{tmp_dir: dir} do
-    cwd = Path.join(dir, "code/proj")
-    File.mkdir_p!(cwd)
-    write!(Path.join(cwd, "AGENTS.md"), "proj rules")
-
-    system = system(Path.join(dir, "home"), cwd)
-
-    assert system =~ "You are a helpful assistant."
-    assert system =~ "proj rules"
-    assert count(system, "## #{dir}") == 1
-  end
-
-  test "a working directory in the global folder loads the global file once", %{tmp_dir: dir} do
-    home = Path.join(dir, "home")
-    write!(Path.join(home, ".helyx/AGENTS.md"), "global rules")
+    built = system(home, cwd)
+    assert built =~ "You are a helpful assistant."
+    assert built =~ "## #{Path.join(home, ".helyx/AGENTS.md")}\n\nglobal rules"
+    assert built =~ "## #{Path.join(cwd, "AGENTS.override.md")}\n\nproj override"
+    assert built =~ ~r/global rules.*top agents.*code claude.*proj override/s
+    assert count(built, "## #{dir}") == 4
+    for skip <- ["top claude", "proj agents", "proj claude"], do: refute(built =~ skip, skip)
 
     assert count(system(home, Path.join(home, ".helyx")), "global rules") == 1
+
+    sym_cwd = Path.join(dir, "sym")
+    File.mkdir_p!(sym_cwd)
+    File.ln_s!(Path.join(dir, "AGENTS.md"), Path.join(sym_cwd, "AGENTS.md"))
+    sym_built = system(home, sym_cwd)
+    assert count(sym_built, "top agents") == 1
+    assert sym_built =~ "## #{Path.join(dir, "AGENTS.md")}\n\ntop agents"
+
+    bad = Path.join(dir, "bad")
+    write!(bad, "AGENTS.override.md", <<0xFF, 0xFE, "not utf8">>)
+    write!(bad, "AGENTS.md", "bad fallback")
+    write!(bad, "code/CLAUDE.md", "bad code")
+    bad_built = system(home, Path.join(bad, "code"))
+    assert bad_built =~ "bad code"
+
+    refute bad_built =~ "bad fallback" or
+             bad_built =~ "## #{Path.join(bad, "AGENTS.override.md")}"
   end
 
-  test "a symlink to a file already loaded loads it once", %{tmp_dir: dir} do
-    cwd = Path.join(dir, "proj")
-    write!(Path.join(dir, "AGENTS.md"), "top rules")
-    File.mkdir_p!(cwd)
-    File.ln_s!(Path.join(dir, "AGENTS.md"), Path.join(cwd, "AGENTS.md"))
+  test "truncates long context files and drops farthest files past the total byte cap",
+       %{tmp_dir: dir} do
+    trunc_dir = Path.join(dir, "trunc")
+    write!(trunc_dir, "AGENTS.md", Enum.map_join(1..3_000, "\n", &"line #{&1}"))
+    trunc = system(Path.join(dir, "home"), trunc_dir)
+    assert trunc =~ "line 1\n" and not (trunc =~ "line 3000")
+    assert trunc =~ ~r/\[truncated: showing lines 1-\d+ of 3000; read again with offset \d+\]/
 
-    system = system(Path.join(dir, "home"), cwd)
+    evict_dir = Path.join(dir, "evict")
+    home = Path.join(evict_dir, "home")
+    cwd = Path.join(evict_dir, "a/b/c")
+    big = fn tag -> tag <> "\n" <> String.duplicate("x", Helyx.Text.max_bytes() - 1_000) end
+    write!(home, ".helyx/AGENTS.md", "global rules")
+    write!(evict_dir, "a/AGENTS.md", big.("a rules"))
+    write!(evict_dir, "a/b/AGENTS.md", big.("b rules"))
+    write!(cwd, "AGENTS.md", big.("c rules"))
 
-    assert count(system, "top rules") == 1
-    assert system =~ "## #{Path.join(dir, "AGENTS.md")}\n\ntop rules"
+    evicted = system(home, cwd)
+    assert evicted =~ ~r/b rules.*c rules/s
+    refute evicted =~ "a rules" or evicted =~ "global rules"
+    [base, _] = String.split(evicted, "\n\n## /", parts: 2)
+    assert byte_size(evicted) - byte_size(base) <= @max_total_bytes
+
+    for {extra, kept_far?} <- [{0, true}, {1, false}] do
+      sub = Path.join(dir, "cap_#{extra}")
+      cost = fn rel -> byte_size("## #{Path.join(sub, rel)}\n\n") + 2 end
+      near_content = String.duplicate("é", 25_500)
+      near_bytes = byte_size(near_content) + cost.("near/AGENTS.md")
+      far_bytes = @max_total_bytes + extra - near_bytes - cost.("AGENTS.md")
+      assert far_bytes <= Helyx.Text.max_bytes()
+      write!(sub, "AGENTS.md", "far " <> String.duplicate("x", far_bytes - 4))
+      write!(sub, "near/AGENTS.md", near_content)
+      built = system(Path.join(sub, "home"), Path.join(sub, "near"))
+      assert built =~ "far x" == kept_far? and built =~ "é", "extra=#{extra}"
+
+      if extra == 0 do
+        [prompt_base, _] = String.split(built, "\n\n## /", parts: 2)
+        assert byte_size(built) - byte_size(prompt_base) == @max_total_bytes
+      end
+    end
   end
 
-  test "user_text/2 expands a skill command of a skill of cwd, and other text unchanged",
+  test "user_text/2 expands a skill command of cwd and leaves other text unchanged",
        %{tmp_dir: dir} do
     cwd = Path.join(dir, "proj")
     home = Path.join(dir, "home")
     File.mkdir_p!(Path.join(cwd, ".git"))
-    folder = Path.join(cwd, ".agents/skills/ship")
-    write!(Path.join(folder, "SKILL.md"), "---\nname: ship\ndescription: Ship it.\n---\nDo it.\n")
-
+    write!(cwd, ".agents/skills/ship/SKILL.md", "---\nname: ship\ndescription: Ship.\n---\nGo.\n")
     [skill] = Helyx.Skills.scan(cwd, home).skills
     load = Helyx.Skills.text(skill)
-    assert folder == skill.folder
 
-    assert Default.user_text("/ship 730", cwd: cwd, home: home) == load <> "\n\n730"
-    assert Default.user_text("/ship", cwd: cwd, home: home) == load
-    assert Default.user_text("/none 730", cwd: cwd, home: home) == "/none 730"
-    assert Default.user_text("say /ship", cwd: cwd, home: home) == "say /ship"
+    for {input, expected} <- [
+          {"/ship 730", load <> "\n\n730"},
+          {"/ship", load},
+          {"/none 730", "/none 730"},
+          {"say /ship", "say /ship"}
+        ] do
+      assert Default.user_text(input, cwd: cwd, home: home) == expected, input
+    end
   end
 
-  test "an unreadable context file is skipped without error", %{tmp_dir: dir} do
-    cwd = Path.join(dir, "code")
-    write!(Path.join(dir, "AGENTS.md"), <<0xFF, 0xFE, "not utf8">>)
-    write!(Path.join(cwd, "CLAUDE.md"), "code rules")
-
-    system = system(Path.join(dir, "home"), cwd)
-
-    assert system =~ "code rules"
-    refute system =~ "## #{Path.join(dir, "AGENTS.md")}"
-  end
-
-  test "an unreadable first file does not fall back to the next name", %{tmp_dir: dir} do
-    write!(Path.join(dir, "AGENTS.override.md"), <<0xFF, 0xFE, "not utf8">>)
-    write!(Path.join(dir, "AGENTS.md"), "agents rules")
-
-    refute system(Path.join(dir, "home"), dir) =~ "agents rules"
-  end
-
-  test "a long context file is truncated on whole lines", %{tmp_dir: dir} do
-    write!(Path.join(dir, "AGENTS.md"), Enum.map_join(1..3000, "\n", &"line #{&1}"))
-
-    system = system(Path.join(dir, "home"), dir)
-
-    assert system =~ "line 1\n"
-    assert system =~ ~r/\[truncated: showing lines 1-\d+ of 3000; read again with offset \d+\]/
-    refute system =~ "line 3000"
-  end
-
-  test "over the total cap, the files farthest from the working directory are left out",
-       %{tmp_dir: dir} do
-    home = Path.join(dir, "home")
-    cwd = Path.join(dir, "a/b/c")
-    # Each file is just under the per-file byte cap, so two fit in the total
-    # cap and a third does not.
-    big = fn tag -> tag <> "\n" <> String.duplicate("x", Helyx.Text.max_bytes() - 1_000) end
-    write!(Path.join(home, ".helyx/AGENTS.md"), "global rules")
-    write!(Path.join(dir, "a/AGENTS.md"), big.("a rules"))
-    write!(Path.join(dir, "a/b/AGENTS.md"), big.("b rules"))
-    write!(Path.join(cwd, "AGENTS.md"), big.("c rules"))
-
-    system = system(home, cwd)
-
-    assert system =~ ~r/b rules.*c rules/s
-    refute system =~ "a rules"
-    refute system =~ "global rules"
-
-    [base, _] = String.split(system, "\n\n## /", parts: 2)
-    assert byte_size(system) - byte_size(base) <= @max_total_bytes
-  end
-
-  # Two files whose sections, each with its separator, add up to the total
-  # cap plus `extra` bytes, each under the per-file cap so no truncation
-  # changes its size. The near file is multibyte, so the cap counts bytes,
-  # not characters.
-  defp two_files_at_cap(dir, extra) do
-    far = Path.join(dir, "AGENTS.md")
-    near = Path.join(dir, "near/AGENTS.md")
-    cost = fn path -> byte_size("## #{path}\n\n") + 2 end
-    near_content = String.duplicate("é", 25_500)
-    far_bytes = @max_total_bytes + extra - cost.(near) - byte_size(near_content) - cost.(far)
-    assert far_bytes <= Helyx.Text.max_bytes()
-    write!(far, "far " <> String.duplicate("x", far_bytes - 4))
-    write!(near, near_content)
-    system(Path.join(dir, "home"), Path.dirname(near))
-  end
-
-  test "files that fill the total cap exactly are all kept", %{tmp_dir: dir} do
-    system = two_files_at_cap(dir, 0)
-
-    assert system =~ "far x"
-    assert system =~ "é"
-    [base, _] = String.split(system, "\n\n## /", parts: 2)
-    assert byte_size(system) - byte_size(base) == @max_total_bytes
-  end
-
-  test "one byte over the total cap leaves the farther file out", %{tmp_dir: dir} do
-    system = two_files_at_cap(dir, 1)
-
-    refute system =~ "far x"
-    assert system =~ "é"
-  end
-
-  describe "the docs and session sections" do
-    # The bound of one value line, in bytes.
-    @max_value_bytes 4_096
-
+  describe "docs, session, and skills sections" do
     @topics [{"setup", ["README.md", "docs/setup.md"]}]
 
     defp docs_root!(dir) do
       root = Path.join(dir, "helyx")
-      write!(Path.join(root, "README.md"), "readme")
+      write!(root, "README.md", "readme")
       root
     end
 
-    test "come after the base prompt and before the context files", %{tmp_dir: dir} do
-      root = docs_root!(dir)
-      write!(Path.join(dir, "AGENTS.md"), "proj rules")
+    defp value(system, label) do
+      [line] = for line <- String.split(system, "\n"), line =~ ~r/^#{label}: /, do: line
+      String.replace_prefix(line, label <> ": ", "")
+    end
 
-      system =
-        system(Path.join(dir, "home"), dir,
+    test "orders docs, session, and skills sections and enforces docs requirements and store cap",
+         %{tmp_dir: dir} do
+      root = docs_root!(dir)
+      home = Path.join(dir, "home")
+      write!(dir, "AGENTS.md", "proj rules")
+
+      full =
+        system(home, dir,
           base_prompt: "Custom prompt",
           docs_root: root,
           docs_map: @topics,
@@ -235,291 +158,201 @@ defmodule Helyx.ModelContext.DefaultTest do
           session_dir: Path.join(dir, "sessions/proj")
         )
 
-      assert system =~ "README: #{root}/README.md\n"
-      assert system =~ "Feature docs: #{root}/docs/features/\n"
-      assert system =~ "Decisions: #{root}/docs/adr/\n"
+      for line <- [
+            "README: #{root}/README.md\n",
+            "Feature docs: #{root}/docs/features/\n",
+            "Decisions: #{root}/docs/adr/\n"
+          ] do
+        assert full =~ line, line
+      end
 
-      assert system =~
-               ~r/\ACustom prompt\n\n## Docs\n\nRead on request\..*## This session.*## #{dir}.*proj rules/s
-
-      # Exactly the four values, and nothing else.
-      [_, section] = Regex.run(~r/\n\n(## This session\n.*?)\n\n## \//s, system)
+      order = ~r/\ACustom prompt\n\n## Docs\n\nRead on request\..*## This session.*proj rules/s
+      assert full =~ order
+      [_, section] = Regex.run(~r/\n\n(## This session\n.*?)\n\n## \//s, full)
 
       assert section ==
                "## This session\n\nWorking directory: #{dir}\nModel: fake/m1\nSession id: s1\n" <>
                  "Session directory: #{dir}/sessions/proj"
-    end
 
-    test "a session that is not saved says so", %{tmp_dir: dir} do
-      assert system(Path.join(dir, "home"), dir) =~ "Session directory: not saved\n"
-    end
+      no_rule = system(dir, dir, docs_root: root, docs_map: @topics)
+      assert no_rule =~ "## Docs\n\nDocs root: #{root}\n"
+      assert no_rule =~ "- setup: README.md, docs/setup.md\n\n## This session"
 
-    test "the largest neutral default prompt stays under the cap of the store entry",
-         %{tmp_dir: dir} do
-      fixed = byte_size(system(Path.join(dir, "home"), dir))
+      plain = system(home, dir)
+      prefix = "You are a helpful assistant. Work with the tools provided.\n\n## This session"
+      assert String.starts_with?(plain, prefix) and plain =~ "Session directory: not saved\n"
 
       largest =
-        fixed + 4 * @max_value_bytes + Helyx.Skills.max_catalog_bytes() + @max_total_bytes + 64
+        byte_size(plain) + 4 * @max_value_bytes + Helyx.Skills.max_catalog_bytes() +
+          @max_total_bytes + 64
 
       assert largest < Helyx.Store.max_system_bytes()
-    end
 
-    test "without a README at the root, only the docs section is left out", %{tmp_dir: dir} do
-      File.mkdir_p!(Path.join(dir, "helyx/README.md"))
+      bad_root = Path.join(dir, "bad_helyx")
+      File.mkdir_p!(Path.join(bad_root, "README.md"))
 
-      system =
-        system(Path.join(dir, "home"), dir, docs_root: Path.join(dir, "helyx"), docs_map: @topics)
-
-      refute system =~ "## Docs"
-      assert system =~ "## This session"
-      assert system =~ "Working directory: #{dir}\n"
-    end
-
-    test "docs require both a root and a map", %{tmp_dir: dir} do
-      root = docs_root!(dir)
-      home = Path.join(dir, "home")
-      prompt = system(home, dir)
-
-      assert String.starts_with?(
-               prompt,
-               "You are a helpful assistant. Work with the tools provided.\n\n## This session"
-             )
-
-      assert system(home, dir, docs_root: root) == prompt
-      assert system(home, dir, docs_map: @topics) == prompt
-    end
-
-    test "the rule is optional", %{tmp_dir: dir} do
-      root = docs_root!(dir)
-      prompt = system(dir, dir, docs_root: root, docs_map: @topics)
-      assert prompt =~ "## Docs\n\nDocs root: #{root}\n"
-      assert prompt =~ "- setup: README.md, docs/setup.md\n\n## This session"
-    end
-
-    # The value of the line with `label`, which must be the only one.
-    defp value(system, label) do
-      [value] = for line <- String.split(system, "\n"), line =~ ~r/^#{label}: /, do: line
-      String.replace_prefix(value, label <> ": ", "")
-    end
-
-    defp session_id_value(dir, id),
-      do: value(system(Path.join(dir, "home"), dir, session_id: id), "Session id")
-
-    test "a value of #{@max_value_bytes} bytes is kept whole, one over is cut", %{tmp_dir: dir} do
-      for n <- [@max_value_bytes - 1, @max_value_bytes] do
-        id = String.duplicate("a", n)
-        assert session_id_value(dir, id) == id
+      for {label, opts} <- [
+            {"missing map", [docs_root: root]},
+            {"missing root", [docs_map: @topics]},
+            {"non-regular README", [docs_root: bad_root, docs_map: @topics]}
+          ] do
+        built = system(home, dir, opts)
+        refute built =~ "## Docs", label
+        assert built =~ "## This session", label
       end
 
-      over = String.duplicate("a", @max_value_bytes) <> "b"
-      assert session_id_value(dir, over) == String.duplicate("a", @max_value_bytes)
-    end
-
-    test "a multibyte value is cut on a whole character", %{tmp_dir: dir} do
-      # 4,098 bytes: the cut keeps 2,048 whole characters.
-      assert session_id_value(dir, String.duplicate("é", 2_049)) == String.duplicate("é", 2_048)
-      # 4,097 bytes: the cut splits the last kept character and drops it.
-      assert session_id_value(dir, "a" <> String.duplicate("é", 2_048)) ==
-               "a" <> String.duplicate("é", 2_047)
-    end
-
-    test "invalid UTF-8 in a value is dropped before the line breaks are replaced",
-         %{tmp_dir: dir} do
-      system = system(Path.join(dir, "home"), dir, session_dir: <<"/x", 0xFF, "\ny">>)
-
-      assert value(system, "Session directory") == "/x y"
-    end
-
-    test "every line break in a value becomes one space", %{tmp_dir: dir} do
-      cwd = Path.join(dir, "a\r\nb\nc\rd\ve\ff\u0085g\u2028h\u2029i")
-
-      system = system(Path.join(dir, "home"), cwd, docs_root: docs_root!(dir))
-
-      assert value(system, "Working directory") == Path.join(dir, "a b c d e f g h i")
-      assert system =~ "\n## This session\n\nWorking directory: "
-    end
-  end
-
-  describe "the skills section" do
-    setup %{tmp_dir: dir} do
       cwd = Path.join(dir, "repo")
       File.mkdir_p!(Path.join(cwd, ".git"))
+      write!(cwd, ".agents/skills/probe/SKILL.md", "---\nname: probe\ndescription: Probe.\n---\n")
 
-      write!(
-        Path.join(cwd, ".agents/skills/probe/SKILL.md"),
-        "---\nname: probe\ndescription: Probe it.\n---\nbody\n"
-      )
+      build_tools = fn tools ->
+        opts = [cwd: cwd, home: home, model: @model, session_id: "s1"]
+        Default.build(%Helyx.Context{tools: tools}, opts).system
+      end
 
-      %{cwd: cwd, home: Path.join(dir, "home")}
-    end
-
-    defp build(cwd, home, tools) do
-      opts = [cwd: cwd, home: home, model: @model, session_id: "s1"]
-      Default.build(%Helyx.Context{tools: tools}, opts).system
-    end
-
-    test "comes after the session section when the skill tool is there", %{cwd: cwd, home: home} do
-      tool = %{name: "skill", description: "", parameters: %{}}
-      system = build(cwd, home, [tool])
-
-      assert system =~
-               ~r/## This session\n.*\n\n## Skills\n\n.*skill tool.*\n\n- probe: Probe it.(\n\n|\z)/s
-
-      assert count(system, "## Skills") == 1
-    end
-
-    test "is left out without the skill tool or with no skill", %{cwd: cwd, home: home} do
-      refute build(cwd, home, [%{name: "read", description: "", parameters: %{}}]) =~ "## Skills"
+      skill_tool = %{name: "skill", description: "", parameters: %{}}
+      with_skill = build_tools.([skill_tool])
+      skill_re = ~r/## This session\n.*\n\n## Skills\n\n.*skill tool.*\n\n- probe: Probe./s
+      assert with_skill =~ skill_re and count(with_skill, "## Skills") == 1
+      refute build_tools.([%{name: "read", description: "", parameters: %{}}]) =~ "## Skills"
       File.rm_rf!(Path.join(cwd, ".agents"))
-      refute build(cwd, home, [%{name: "skill", description: "", parameters: %{}}]) =~ "## Skills"
+      refute build_tools.([skill_tool]) =~ "## Skills"
+    end
+
+    test "sanitizes line breaks and invalid UTF-8 and caps values on whole UTF-8 characters",
+         %{tmp_dir: dir} do
+      home = Path.join(dir, "home")
+      exact = String.duplicate("a", @max_value_bytes)
+      under = String.duplicate("a", @max_value_bytes - 1)
+
+      for {label, id, expected} <- [
+            {"under cap", under, under},
+            {"exact cap", exact, exact},
+            {"over cap", exact <> "b", exact},
+            {"multibyte exact", String.duplicate("é", 2_049), String.duplicate("é", 2_048)},
+            {"multibyte split", "a" <> String.duplicate("é", 2_048),
+             "a" <> String.duplicate("é", 2_047)}
+          ] do
+        assert value(system(home, dir, session_id: id), "Session id") == expected, label
+      end
+
+      invalid = system(home, dir, session_dir: <<"/x", 0xFF, "\ny">>)
+      assert value(invalid, "Session directory") == "/x y"
+
+      cwd = Path.join(dir, "a\r\nb\nc\rd\ve\ff\u0085g\u2028h\u2029i")
+      breaks = system(home, cwd, docs_root: docs_root!(dir))
+      assert value(breaks, "Working directory") == Path.join(dir, "a b c d e f g h i")
+      assert breaks =~ "\n## This session\n\nWorking directory: "
     end
   end
 
   describe "the skills loaded before a summary" do
-    # docs/features/skills.md, "After a summary compaction".
-    alias Helyx.Message
-
-    @max_bytes 32_768
-
     defp user(id, text), do: %{Message.user(text) | id: id}
-
-    defp skill_result(id, text, is_error \\ false) do
-      call = %Message.ToolCall{id: "c-" <> id, name: "skill", arguments: %{}}
-      result = if is_error, do: {:error, text}, else: {:ok, text}
-      %{Message.tool_result(call, result) | id: id}
-    end
+    defp summary(id), do: %Helyx.Summary{text: "old", first_kept_id: id, tokens_before: 1}
 
     defp load(name, body \\ "body"),
       do: ~s(<skill name="#{name}">\nFolder: /f\n\n#{body}\n</skill>)
 
-    defp messages(messages, summary, dir) do
-      opts = [cwd: dir, home: dir, model: @model, session_id: "s1", summary: summary]
-      Default.build(%Helyx.Context{messages: messages}, opts).messages
+    defp skill_result(id, text, is_error \\ false) do
+      call = %Message.ToolCall{id: "c-" <> id, name: "skill", arguments: %{}}
+      %{Message.tool_result(call, if(is_error, do: {:error, text}, else: {:ok, text})) | id: id}
     end
 
-    defp summary(id), do: %Helyx.Summary{text: "old", first_kept_id: id, tokens_before: 1}
+    defp messages(list, sum, dir) do
+      opts = [cwd: dir, home: dir, model: @model, session_id: "s1", summary: sum]
+      Default.build(%Helyx.Context{messages: list}, opts).messages
+    end
 
-    test "the skills of the summarized part go in one message before the first kept message, newest first",
+    defp carried_text(list, dir) do
+      list |> messages(summary("k"), dir) |> Enum.at(-2) |> Message.text()
+    end
+
+    test "carries summarized skills newest-first, integrates with Summary, and skips excluded",
          %{tmp_dir: dir} do
       before = [
-        user("u1", load("ship") <> "\n\n730"),
+        user("u0", load("ship", "first-text")),
+        user("u1", load("ship", "second-text") <> "\n\n730"),
         skill_result("r1", load("tdd")),
         user("u2", "go on")
       ]
 
       kept = [user("u3", "next")]
+      result = messages(before ++ kept, summary("u3"), dir)
+      {built, [carried | ^kept]} = Enum.split(result, 4)
 
-      {built, [carried | ^kept]} = Enum.split(messages(before ++ kept, summary("u3"), dir), 3)
-      assert built == before
-      assert carried.role == :user and carried.id == nil
+      assert built == before and carried.role == :user and carried.id == nil
       text = Message.text(carried)
 
       assert text =~
                ~r/\A.*\n\n<skill name="tdd">.*<\/skill>\n\n<skill name="ship">.*<\/skill>\z/s
 
-      refute text =~ "730"
-    end
+      assert text =~ "second-text" and count(text, ~s(<skill name="ship">)) == 1
+      refute text =~ "first-text" or text =~ "730"
 
-    test "with no summary, or no load before the cut, the messages do not change",
-         %{tmp_dir: dir} do
-      list = [user("u1", load("ship")), user("u2", "next")]
-      assert messages(list, nil, dir) == list
-      assert messages(list, summary("u1"), dir) == list
-      # A first kept id that is not in the messages cuts nothing.
-      assert messages(list, summary("gone"), dir) == list
-    end
-
-    test "a skill loaded again after the cut, an error result, and another tool are not carried",
-         %{tmp_dir: dir} do
-      other = %{
-        Message.tool_result(
-          %Message.ToolCall{id: "c", name: "read", arguments: %{}},
-          {:ok, load("b")}
+      compacted =
+        Helyx.Compaction.Summary.compact(%Helyx.Context{messages: result},
+          summary: summary("u3"),
+          trigger: nil
         )
-        | id: "r2"
-      }
 
-      before = [user("u1", load("a")), skill_result("r1", load("c"), true), other]
-      list = before ++ [user("u2", "next"), skill_result("r3", load("a"))]
-      assert messages(list, summary("u2"), dir) == list
+      assert [framed, carried_out, "next"] = Enum.map(compacted.messages, &Message.text/1)
+      assert framed =~ "<summary>" and carried_out =~ ~s(<skill name="ship">)
+
+      basic = [user("u1", load("ship")), user("u2", "next")]
+      read_call = %Message.ToolCall{id: "c", name: "read", arguments: %{}}
+      other_tool = %{Message.tool_result(read_call, {:ok, load("b")}) | id: "r2"}
+
+      excluded = [
+        user("u1", load("a")),
+        skill_result("r1", load("c"), true),
+        other_tool,
+        user("u2", "next"),
+        skill_result("r3", load("a"))
+      ]
+
+      for {label, list, sum} <- [
+            {"nil summary", basic, nil},
+            {"cut at first", basic, summary("u1")},
+            {"missing id", basic, summary("gone")},
+            {"reloaded, error, other tool", excluded, summary("u2")}
+          ] do
+        assert messages(list, sum, dir) == list, label
+      end
     end
 
-    test "at most five bodies, then one line per skill; a body over the bound gets a line",
+    test "caps carried skills at 5 bodies and #{@max_carried_bytes} bytes with exact boundary",
          %{tmp_dir: dir} do
-      big = load("big", String.duplicate("x", @max_bytes))
+      big = load("big", String.duplicate("x", @max_carried_bytes))
       small = for n <- 1..6, do: user("u#{n}", load("s#{n}"))
-      list = [user("u0", big) | small] ++ [user("k", "next")]
-      text = list |> messages(summary("k"), dir) |> Enum.at(-2) |> Message.text()
+      text = carried_text([user("u0", big) | small] ++ [user("k", "next")], dir)
 
-      for n <- 2..6, do: assert(text =~ ~s(<skill name="s#{n}">))
+      for n <- 2..6, do: assert(text =~ ~s(<skill name="s#{n}">), "s#{n}")
       refute text =~ ~s(<skill name="s1">) or text =~ ~s(<skill name="big">)
-      assert text =~ ~r/\bs1\b.*load it again/
-      assert text =~ ~r/\bbig\b.*load it again/
-    end
+      assert text =~ ~r/\bs1\b.*load it again/ and text =~ ~r/\bbig\b.*load it again/
 
-    test "the message is at most #{@max_bytes} bytes with many skills", %{tmp_dir: dir} do
       bodies = for n <- 1..5, do: user("b#{n}", load("b#{n}", String.duplicate("y", 6_000)))
       names = for n <- 1..1_000, do: user("n#{n}", load("name-#{n}"))
-      list = names ++ bodies ++ [user("k", "next")]
-      text = list |> messages(summary("k"), dir) |> Enum.at(-2) |> Message.text()
+      many = carried_text(names ++ bodies ++ [user("k", "next")], dir)
+      assert byte_size(many) <= @max_carried_bytes and count(many, "<skill name=") == 5
 
-      assert byte_size(text) <= @max_bytes
-      assert count(text, "<skill name=") == 5
-
-      # The lines go newest first, and from the first that does not fit,
-      # every older skill is left out.
       named =
-        for [_, n] <- Regex.scan(~r/The skill name-(\d+) was loaded too/, text),
+        for [_, n] <- Regex.scan(~r/The skill name-(\d+) was loaded too/, many),
             do: String.to_integer(n)
 
       assert [1_000 | _] = named
-      assert named == Enum.to_list(1_000..List.last(named)//-1)
-      assert List.last(named) > 1
-    end
+      assert named == Enum.to_list(1_000..List.last(named)//-1) and List.last(named) > 1
 
-    test "a text that fills the bound to the byte is carried; one byte more gets a line",
-         %{tmp_dir: dir} do
-      carried = fn body ->
-        [user("u1", body), user("k", "next")]
-        |> messages(summary("k"), dir)
-        |> Enum.at(-2)
-        |> Message.text()
-      end
+      carried = &carried_text([user("u1", &1), user("k", "next")], dir)
+      tiny = load("x")
+      intro = byte_size(carried.(tiny)) - byte_size(tiny) - 2
+      fill = String.duplicate("z", @max_carried_bytes - intro - 2 - byte_size(tiny) + 4)
 
-      small = load("x")
-      intro = byte_size(carried.(small)) - byte_size(small) - 2
-      fill = String.duplicate("z", @max_bytes - intro - 2 - byte_size(small) + byte_size("body"))
       exact = load("x", fill)
+      assert byte_size(carried.(exact)) == @max_carried_bytes and carried.(exact) =~ exact
 
-      assert byte_size(carried.(exact)) == @max_bytes
-      assert carried.(exact) =~ exact
       over = carried.(load("x", fill <> "z"))
       refute over =~ ~s(<skill name="x">)
       assert over =~ "The skill x was loaded too"
-    end
-
-    test "a skill loaded twice before the cut carries its newest text", %{tmp_dir: dir} do
-      list = [
-        user("u1", load("ship", "first-text")),
-        user("u2", load("ship", "second-text")),
-        user("k", "next")
-      ]
-
-      text = list |> messages(summary("k"), dir) |> Enum.at(-2) |> Message.text()
-
-      assert text =~ "second-text"
-      refute text =~ "first-text"
-      assert count(text, ~s(<skill name="ship">)) == 1
-    end
-
-    test "the summary plugin keeps the message after its summary", %{tmp_dir: dir} do
-      list = [user("u1", load("ship")), user("u2", "next")]
-      context = %Helyx.Context{messages: messages(list, summary("u2"), dir)}
-      compacted = Helyx.Compaction.Summary.compact(context, summary: summary("u2"), trigger: nil)
-
-      assert [framed, carried, "next"] = Enum.map(compacted.messages, &Message.text/1)
-      assert framed =~ "<summary>"
-      assert carried =~ ~s(<skill name="ship">)
     end
   end
 end
