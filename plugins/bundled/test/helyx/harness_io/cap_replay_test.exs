@@ -26,51 +26,38 @@ defmodule Helyx.HarnessIO.CapReplayTest do
     assert drain([]) == Enum.to_list((count - fits)..count)
   end
 
-  test "the open turn keeps its interrupted result when only the closed history is cut" do
-    sizes = %{
-      old_user: 100_000,
-      old_message: 49_000,
-      old_result: 50_000,
-      open_call: 300_000,
-      interrupted: 200
-    }
-
-    entries = [
-      {:old_user, 1, true},
-      {:old_message, 1, true},
-      {:old_result, 1, false},
-      {:open_call, 1, true},
-      {:interrupted, 1, false}
+  test "preserves the open turn up to the cap and errors when it exceeds it" do
+    closed_and_open = [
+      {:old_user, 100_000, true},
+      {:old_message, 49_000, true},
+      {:old_result, 50_000, false},
+      {:open_call, 300_000, true},
+      {:interrupted, 200, false}
     ]
 
-    {:ok, kept, cut} = HarnessIO.cap_replay(entries, 5, encode(sizes))
+    kept_open = {:ok, [:old_message, :old_result, :open_call, :interrupted], 1}
+    at_cap = [{:open_call, @replay_max_bytes - 200, true}, {:interrupted, 200, false}]
+    over_cap = [{:call, 350_000, true}, {:interrupted, 100_000, false}]
 
-    assert for({group, _data} <- kept, do: group) ==
-             [:old_message, :old_result, :open_call, :interrupted]
-
-    assert cut == 1
+    for {label, items, expected} <- [
+          {"cuts closed history", closed_and_open, kept_open},
+          {"keeps open turn at cap", at_cap, {:ok, [:open_call, :interrupted], 0}},
+          {"errors over cap", over_cap, {:error, {:replay_over_limit, 450_000}}}
+        ] do
+      assert run_cap(items) == expected, label
+    end
   end
 
-  test "an open turn at the cap is kept whole" do
-    sizes = %{open_call: @replay_max_bytes - 200, interrupted: 200}
-    entries = [{:open_call, 1, true}, {:interrupted, 1, false}]
+  defp run_cap(items) do
+    entries = for {group, _size, start?} <- items, do: {group, 1, start?}
+    sizes = Map.new(items, fn {group, size, _start?} -> {group, size} end)
+    encode = fn group -> :binary.copy("x", Map.fetch!(sizes, group)) end
 
-    assert {:ok, [open_call, interrupted], 0} =
-             HarnessIO.cap_replay(entries, 2, encode(sizes))
-
-    assert {:open_call, _data} = open_call
-    assert {:interrupted, _data} = interrupted
+    case HarnessIO.cap_replay(entries, length(entries), encode) do
+      {:ok, kept, cut} -> {:ok, Enum.map(kept, fn {group, _data} -> group end), cut}
+      error -> error
+    end
   end
-
-  test "an open turn over the cap is a typed error, not a silent cut" do
-    sizes = %{call: 350_000, interrupted: 100_000}
-    entries = [{:call, 1, true}, {:interrupted, 1, false}]
-
-    assert {:error, {:replay_over_limit, 450_000}} =
-             HarnessIO.cap_replay(entries, 2, encode(sizes))
-  end
-
-  defp encode(sizes), do: fn group -> :binary.copy("x", Map.fetch!(sizes, group)) end
 
   defp drain(acc) do
     receive do

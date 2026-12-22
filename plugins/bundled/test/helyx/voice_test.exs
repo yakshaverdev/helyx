@@ -5,11 +5,9 @@ defmodule Helyx.VoiceTest do
   alias Helyx.Voice.{Cleanup, ModelCache}
   alias Helyx.Voice.Transcriber.{Cloud, Local}
 
-  # A transcriber that gives a fixed transcript and reports its call.
   defmodule Echo do
     @moduledoc false
     @behaviour Helyx.Voice.Transcriber
-
     @impl true
     def transcribe(audio, opts) do
       send(opts[:test], {:transcribe, audio})
@@ -17,108 +15,78 @@ defmodule Helyx.VoiceTest do
     end
   end
 
-  setup do
-    core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake]})
-    %{core: core}
-  end
+  defp sha(data), do: Base.encode16(:crypto.hash(:sha256, data), case: :lower)
 
   @tag :tmp_dir
-  test "a verified model is found; a changed, missing, or unverified one is not", %{tmp_dir: dir} do
+  test "ModelCache verifies checksums, changes, and fallback dirs", %{tmp_dir: dir} do
     path = Path.join(dir, "model.gguf")
     File.write!(path, "weights")
-    sha = Base.encode16(:crypto.hash(:sha256, "weights"), case: :lower)
+    digest = sha("weights")
+    zeros = String.duplicate("0", 64)
 
     assert ModelCache.find("model.gguf", dir: dir) == {:error, :unverified}
     assert ModelCache.find("other.gguf", dir: dir) == {:error, :not_found}
-
-    assert ModelCache.find("../model.gguf", dir: dir) ==
-             {:error, {:invalid_name, "../model.gguf"}}
-
-    assert {:error, {:checksum_mismatch, ^sha}} =
-             ModelCache.verify(path, String.duplicate("0", 64))
-
-    assert ModelCache.verify(path, String.upcase(sha)) == :ok
+    assert ModelCache.find("../x", dir: dir) == {:error, {:invalid_name, "../x"}}
+    assert ModelCache.verify(path, zeros) == {:error, {:checksum_mismatch, digest}}
+    assert ModelCache.verify(path, String.upcase(digest)) == :ok
     assert ModelCache.find("model.gguf", dir: dir) == {:ok, path}
-    assert ModelCache.find("model.gguf", dir: dir, sha256: sha) == {:ok, path}
-
-    assert ModelCache.find("model.gguf", dir: dir, sha256: String.duplicate("0", 64)) ==
-             {:error, :unverified}
+    assert ModelCache.find("model.gguf", dir: dir, sha256: digest) == {:ok, path}
+    assert ModelCache.find("model.gguf", dir: dir, sha256: zeros) == {:error, :unverified}
 
     File.write!(path, "other weights")
     assert ModelCache.find("model.gguf", dir: dir) == {:error, :unverified}
-  end
 
-  @tag :tmp_dir
-  test "a fallback directory serves a model with a millisecond sidecar", %{tmp_dir: dir} do
-    [main, fallback] = for name <- ["main", "fallback"], do: Path.join(dir, name)
-    File.mkdir_p!(main)
-    File.mkdir_p!(fallback)
-    path = Path.join(fallback, "m.onnx")
-    File.write!(path, "w")
-    stat = File.stat!(path, time: :posix)
+    [main, fb] = for sub <- ["main", "fallback"], do: tap(Path.join(dir, sub), &File.mkdir_p!/1)
+    fb_path = Path.join(fb, "m.onnx")
+    File.write!(fb_path, "w")
+    stat = File.stat!(fb_path, time: :posix)
     stamp = [stat.size, stat.mtime * 1000 + 789, stat.inode, stat.major_device]
-    File.write!(path <> ".verified", Enum.join(["abc" | stamp], ":"))
-
+    File.write!(fb_path <> ".verified", Enum.join(["abc" | stamp], ":"))
     assert ModelCache.find("m.onnx", dir: main) == {:error, :not_found}
-    assert ModelCache.find("m.onnx", dir: main, fallback_dirs: [fallback]) == {:ok, path}
+    assert ModelCache.find("m.onnx", dir: main, fallback_dirs: [fb]) == {:ok, fb_path}
   end
 
-  test "the entry checks the audio size and passes the options on" do
-    assert Voice.transcribe("", transcriber: Echo, test: self()) == {:error, :empty_audio}
-
-    big = :binary.copy("a", Voice.max_audio_bytes() + 1)
-    assert Voice.transcribe(big, transcriber: Echo, test: self()) == {:error, :audio_too_large}
-    refute_received {:transcribe, _}
-
-    assert Voice.transcribe("pcm", transcriber: Echo, test: self()) == {:ok, "raw text"}
-    assert_received {:transcribe, "pcm"}
-  end
-
-  test "the entry cleans the transcript, and keeps it raw when cleanup fails", %{core: core} do
+  test "Voice.transcribe and Cleanup enforce bounds, format prompts, and fall back" do
+    core = :"core_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake]})
     :ok = Helyx.Provider.Fake.script(core, "clean", [["  Clean text. "]])
     opts = [transcriber: Echo, test: self(), core: core]
+    big_audio = :binary.copy("a", Voice.max_audio_bytes() + 1)
 
+    assert Voice.transcribe("", opts) == {:error, :empty_audio}
+    assert Voice.transcribe(big_audio, opts) == {:error, :audio_too_large}
+    refute_received {:transcribe, _}
+    assert Voice.transcribe("pcm", opts) == {:ok, "raw text"}
+    assert_received {:transcribe, "pcm"}
     assert Voice.transcribe("pcm", [cleanup_model: "fake/clean"] ++ opts) == {:ok, "Clean text."}
+    assert Voice.transcribe("pcm", [cleanup_model: "fake/missing"] ++ opts) == {:ok, "raw text"}
 
-    assert Voice.transcribe("pcm", [cleanup_model: "fake/unscripted"] ++ opts) ==
-             {:ok, "raw text"}
-  end
-
-  test "cleanup sends the transcript, draft, terms, and cue, and bounds them", %{core: core} do
-    dictionary = [project: ["Helyx", "GenServer"], personal: ["GenServer", "Akka"]]
-
-    {:ok, prompt} =
-      Cleanup.clean(core, "fake/echo", "use gen server",
-        draft: "Earlier text",
-        dictionary: dictionary
-      )
-
+    dict = [project: ["Helyx", "GenServer"], personal: ["GenServer", "Akka"]]
+    clean_opts = [draft: "Earlier text", dictionary: dict]
+    assert {:ok, prompt} = Cleanup.clean(core, "fake/echo", "use gen server", clean_opts)
     assert prompt =~ "<transcript>\nuse gen server\n</transcript>"
     assert prompt =~ "<draft>\nEarlier text\n</draft>"
     assert prompt =~ "<dictionary>\nHelyx\nGenServer\nAkka\n</dictionary>"
-    assert {:ok, system} = Cleanup.clean(core, "fake/system", "x", correction_cue: "undo that")
-    assert system =~ ~s("undo that")
-    assert {:ok, system} = Cleanup.clean(core, "fake/system", "x", [])
-    assert system =~ ~s("scratch that")
 
-    many = for i <- 1..150, do: "term#{i}"
-    terms = Cleanup.terms(project: ["p"], personal: many)
+    assert {:ok, custom} = Cleanup.clean(core, "fake/system", "x", correction_cue: "undo that")
+    assert custom =~ ~s("undo that")
+    assert {:ok, default} = Cleanup.clean(core, "fake/system", "x", [])
+    assert default =~ ~s("scratch that")
+
+    terms = Cleanup.terms(project: ["p"], personal: for(i <- 1..150, do: "term#{i}"))
     assert length(terms) == 100 and hd(terms) == "p"
-
-    big = :binary.copy("a", 64 * 1024 + 1)
-    assert Cleanup.clean(core, "fake/echo", big, []) == {:error, :transcript_too_large}
+    big_text = :binary.copy("a", 64 * 1024 + 1)
+    assert Cleanup.clean(core, "fake/echo", big_text, []) == {:error, :transcript_too_large}
   end
 
-  test "cloud posts a multipart form and gives the text" do
+  test "Cloud posts a multipart form and maps HTTP errors" do
     test = self()
 
-    plug = fn conn ->
+    ok_plug = fn conn ->
       conn = Plug.Parsers.call(conn, Plug.Parsers.init(parsers: [:multipart], pass: ["*/*"]))
-      upload = conn.body_params["file"]
+      {file, params} = Map.pop!(conn.body_params, "file")
       auth = Plug.Conn.get_req_header(conn, "authorization")
-      send(test, {:request, conn.request_path, auth, Map.delete(conn.body_params, "file")})
-      send(test, {:file, upload.filename, File.read!(upload.path)})
+      send(test, {:req, conn.request_path, auth, params, {file.filename, File.read!(file.path)}})
       Req.Test.json(conn, %{"text" => "hello world"})
     end
 
@@ -128,11 +96,12 @@ defmodule Helyx.VoiceTest do
       language: "de",
       prompt: "Helyx, GenServer",
       filename: "clip.webm",
-      req_options: [plug: plug]
+      req_options: [plug: ok_plug]
     ]
 
     assert Cloud.transcribe("audio-bytes", opts) == {:ok, "hello world"}
-    assert_received {:request, "/v1/audio/transcriptions", ["Bearer sk-test"], params}
+    assert_received {:req, "/v1/audio/transcriptions", ["Bearer sk-test"], params, file}
+    assert file == {"clip.webm", "audio-bytes"}
 
     assert params == %{
              "model" => "gpt-4o-mini-transcribe",
@@ -141,66 +110,41 @@ defmodule Helyx.VoiceTest do
              "response_format" => "json"
            }
 
-    assert_received {:file, "clip.webm", "audio-bytes"}
-  end
-
-  test "cloud gives an error status with its message" do
-    plug = fn conn ->
-      conn
-      |> Plug.Conn.put_status(401)
-      |> Req.Test.json(%{"error" => %{"message" => "bad key"}})
+    err_plug = fn conn ->
+      conn |> Plug.Conn.put_status(401) |> Req.Test.json(%{"error" => %{"message" => "bad key"}})
     end
 
-    assert Cloud.transcribe("a",
-             api_key: "k",
-             base_url: "http://stt.test",
-             req_options: [plug: plug]
-           ) ==
-             {:error, {:http_status, 401, "bad key"}}
+    err_opts = Keyword.put(opts, :req_options, plug: err_plug)
+    assert Cloud.transcribe("a", err_opts) == {:error, {:http_status, 401, "bad key"}}
   end
 
   @tag :tmp_dir
-  test "local runs the command on the model and a temporary audio file", %{tmp_dir: dir} do
+  test "Local runs command, cleans temp file, and handles errors", %{tmp_dir: dir} do
     model = Path.join(dir, "asr.gguf")
     File.write!(model, "w")
-    :ok = ModelCache.verify(model, Base.encode16(:crypto.hash(:sha256, "w"), case: :lower))
+    :ok = ModelCache.verify(model, sha("w"))
     seen = Path.join(dir, "audio-path")
 
-    # `$3` records the audio path; the language flag and code come last, as `$4` and `$5`.
     script =
-      ~S{printf ' %s|%s|%s %s \n' "$(basename "$1")" "$(cat "$2")" "$4" "$5"; echo "$2" > "$3"}
+      ~S{printf ' %s|%s|%s %s \n' "$(basename "$1")" "$(cat "$2")" "$4" "$5"; echo "$2" >> "$3"}
 
-    opts = [
-      command: ["sh", "-c", script, "sh", "{model}", "{audio}", seen],
-      model: "asr.gguf",
-      cache: [dir: dir]
-    ]
+    base = [model: "asr.gguf", cache: [dir: dir]]
+    cmd = ["sh", "-c", script, "sh", "{model}", "{audio}", seen]
+    lang = [command: cmd, language: "fr", language_flag: "--lang"]
+    fail = ["sh", "-c", "echo no model >&2; exit 3"]
 
-    assert Local.transcribe("pcm", [language: "fr"] ++ opts) == {:ok, "asr.gguf|pcm|-l fr"}
-    refute File.exists?(String.trim(File.read!(seen)))
+    for {label, extra, expected} <- [
+          {"default flag", [command: cmd, language: "fr"], {:ok, "asr.gguf|pcm|-l fr"}},
+          {"custom flag", lang, {:ok, "asr.gguf|pcm|--lang fr"}},
+          {"missing model", [command: cmd, model: "none.gguf"], {:error, :not_found}},
+          {"exit status", [command: fail], {:error, {:exit_status, 3, "no model\n"}}},
+          {"timeout", [command: ["sleep", "5"], timeout_ms: 200], {:error, :timeout}}
+        ] do
+      assert Local.transcribe("pcm", Keyword.merge(base, extra)) == expected, label
+    end
 
-    assert Local.transcribe("pcm", [language: "fr", language_flag: "--lang"] ++ opts) ==
-             {:ok, "asr.gguf|pcm|--lang fr"}
-
-    assert Local.transcribe("pcm", Keyword.put(opts, :model, "none.gguf")) == {:error, :not_found}
-  end
-
-  @tag :tmp_dir
-  test "local gives a failed exit and a timeout as errors", %{tmp_dir: dir} do
-    File.write!(Path.join(dir, "m.gguf"), "w")
-
-    :ok =
-      ModelCache.verify(
-        Path.join(dir, "m.gguf"),
-        Base.encode16(:crypto.hash(:sha256, "w"), case: :lower)
-      )
-
-    opts = [model: "m.gguf", cache: [dir: dir]]
-
-    assert Local.transcribe("pcm", [command: ["sh", "-c", "echo no model >&2; exit 3"]] ++ opts) ==
-             {:error, {:exit_status, 3, "no model\n"}}
-
-    assert Local.transcribe("pcm", [command: ["sleep", "5"], timeout_ms: 200] ++ opts) ==
-             {:error, :timeout}
+    paths = seen |> File.read!() |> String.split("\n", trim: true)
+    assert length(paths) == 2
+    for path <- paths, do: refute(File.exists?(path))
   end
 end
