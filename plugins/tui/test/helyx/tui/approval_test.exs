@@ -1,11 +1,10 @@
 defmodule Helyx.TUI.ApprovalTest do
-  # The approval picker of the TUI (docs/features/approval-gate.md, "The TUI
-  # renderer"): the TUI callbacks driven on a session with the approval
-  # gate, and the choice of the picker by the fields of the request. Not
-  # async: the env key `:approval_hook` of `helyx_plugins` is global.
+  # Approval picker in a live session and pure selection/layout rules.
+  # Not async: `:approval_hook` on `:helyx_plugins` is global application env.
   use ExUnit.Case, async: false
 
   alias ExRatatui.Event.{Key, Paste}
+  alias ExRatatui.Layout.Rect
   alias Helyx.{Event, Message, Session}
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
@@ -15,340 +14,247 @@ defmodule Helyx.TUI.ApprovalTest do
   import Helyx.Test.TUIRender, only: [texts: 1, view_model: 1]
 
   @moduletag :tmp_dir
+  @base %{"kind" => "approval", "text" => "allow bash?", "tool" => "bash", "arguments" => "{}"}
+  @ev %Event{
+    type: :turn_start,
+    session_id: "s",
+    instance_id: "i",
+    turn_id: "t",
+    seq: 0,
+    data: %{}
+  }
 
-  setup %{tmp_dir: dir} do
-    on_exit(fn -> Application.delete_env(:helyx_plugins, :approval_hook) end)
-    core = :"tui_approval_#{System.unique_integer([:positive])}"
+  defp ask(id, request), do: %{ask_id: id, call_id: "c1", tool: "gate", request: request}
+  defp approval(fields \\ %{}), do: Map.merge(@base, fields)
 
-    start_supervised!(
-      {Helyx.Core,
-       name: core,
-       plugins: [Fake, Helyx.Tool.Read, Helyx.Hook.Approval],
-       sessions_dir: Path.join(dir, "sessions")}
-    )
+  defp picked(asks),
+    do: Question.sync(%{vm: %{view_model([]) | asks: asks}, question: nil}).question
 
-    File.write!(Path.join(dir, "a.txt"), "the file\n")
-    %{core: core}
-  end
+  defp body_rows(text, match), do: text |> String.split("\n") |> Enum.filter(&(&1 =~ match))
 
-  # A TUI on a session in `dir` whose model reads `path`, at the ask of the
-  # gate.
-  defp asked(core, dir, path \\ "a.txt") do
-    model = "a_#{System.unique_integer([:positive])}"
-    call = %ToolCall{id: "r1", name: "read", arguments: %{"path" => path}}
-    :ok = Fake.script(core, model, [[call], ["Done."]])
-
-    {:ok, session} =
-      Session.start(core,
-        model: "fake/#{model}",
-        cwd: dir,
-        sessions_dir: Path.join(dir, "sessions")
-      )
-
-    link = Helyx.Test.TUIWire.link(session)
-    {:ok, state} = TUI.mount(session: link, terminal_size_fn: fn -> {80, 24} end, cwd: dir)
-    assert_receive {ref, _branch} when ref == state.branch_ref
-    :ok = Session.prompt(session, "go")
-    until(state, &(&1.question != nil))
-  end
-
-  # The session events through the TUI until `done?` holds for the state.
-  defp until(state, done?) do
-    if done?.(state) do
-      state
-    else
-      assert_receive {:helyx_event, _sub, %Event{}} = message, 5_000
-      {:noreply, state} = TUI.handle_info(message, state)
-      until(state, done?)
-    end
-  end
-
-  # The turn end starts a branch task, whose git port must not outlive the
-  # test (see tui_test.exs, `branch_reply/1`).
-  defp ended(state) do
-    %{branch_ref: ref} = state = until(state, &(not &1.vm.running?))
-    assert_receive {^ref, _branch}
-    state
-  end
-
-  defp press(state, code) do
-    {:noreply, state} = TUI.handle_event(%Key{code: code, kind: "press", modifiers: []}, state)
-    state
-  end
-
-  defp result(state) do
-    [{:tool, _call, _line, %Message{} = result}] =
-      for {:tool, _, _, _} = cell <- ViewModel.cells(state.vm), do: cell
-
-    Message.text(result)
-  end
-
-  defp screen(state, width, height) do
+  defp render_buf(widgets, width, height) do
     terminal = ExRatatui.init_test_terminal(width, height)
-    :ok = ExRatatui.draw(terminal, TUI.render(state, %{width: width, height: height}))
+    :ok = ExRatatui.draw(terminal, widgets)
     ExRatatui.get_buffer_content(terminal)
   end
 
   describe "in a session" do
-    test "the picker shows the call; Enter on Allow runs it", %{core: core, tmp_dir: dir} do
+    setup %{tmp_dir: dir} do
+      on_exit(fn -> Application.delete_env(:helyx_plugins, :approval_hook) end)
+      core = :"tui_approval_#{System.unique_integer([:positive])}"
+      plugins = [Fake, Helyx.Tool.Read, Helyx.Hook.Approval]
+      spec = {Helyx.Core, name: core, plugins: plugins, sessions_dir: Path.join(dir, "sessions")}
+      start_supervised!(spec)
+      File.write!(Path.join(dir, "a.txt"), "the file\n")
+      %{core: core}
+    end
+
+    defp asked(core, dir, path \\ "a.txt") do
+      model = "a_#{System.unique_integer([:positive])}"
+      call = %ToolCall{id: "r1", name: "read", arguments: %{"path" => path}}
+      :ok = Fake.script(core, model, [[call], ["Done."]])
+      opts = [model: "fake/#{model}", cwd: dir, sessions_dir: Path.join(dir, "sessions")]
+      {:ok, session} = Session.start(core, opts)
+      link = Helyx.Test.TUIWire.link(session)
+      {:ok, state} = TUI.mount(session: link, terminal_size_fn: fn -> {80, 24} end, cwd: dir)
+      assert_receive {ref, _branch} when ref == state.branch_ref
+      :ok = Session.prompt(session, "go")
+      until(state, &(&1.question != nil))
+    end
+
+    defp until(state, done?) do
+      if done?.(state) do
+        state
+      else
+        assert_receive {:helyx_event, _sub, %Event{}} = message, 5_000
+        {:noreply, state} = TUI.handle_info(message, state)
+        until(state, done?)
+      end
+    end
+
+    defp ended(state) do
+      %{branch_ref: ref} = state = until(state, &(not &1.vm.running?))
+      assert_receive {^ref, _branch}
+      state
+    end
+
+    defp press(state, codes) when is_list(codes), do: Enum.reduce(codes, state, &press(&2, &1))
+
+    defp press(state, code) do
+      {:noreply, state} = TUI.handle_event(%Key{code: code, kind: "press", modifiers: []}, state)
+      state
+    end
+
+    defp result(state) do
+      [{:tool, _, _, %Message{} = msg}] =
+        for {:tool, _, _, _} = cell <- ViewModel.cells(state.vm), do: cell
+
+      Message.text(msg)
+    end
+
+    defp screen(state, w, h), do: render_buf(TUI.render(state, %{width: w, height: h}), w, h)
+
+    defp assert_outcome(text, :allowed), do: assert(text =~ "the file")
+    defp assert_outcome(text, :aborted), do: refute(text =~ "the file")
+
+    defp assert_outcome(text, :denied) do
+      assert text == "the hook Helyx.Hook.Approval denied the call: the user denied the call"
+    end
+
+    test "picker allows, denies, aborts, and ignores noise", %{core: core, tmp_dir: dir} do
       state = asked(core, dir)
       assert %Approval{cursor: 0} = state.question
-
       text = screen(state, 80, 24)
-      assert text =~ "allow read?"
-      assert text =~ ~s({"path":"a.txt"})
-      assert text =~ "› Allow  (y)"
-      assert text =~ "  Deny  (n)"
+      expected = ["allow read?", ~s({"path":"a.txt"}), "› Allow  (y)", "  Deny  (n)"]
+      assert Enum.all?(expected, &(text =~ &1))
 
-      # A paste and a typed key that is no option change nothing.
-      {:noreply, pasted} = TUI.handle_event(%Paste{content: "y"}, state)
-      assert pasted == state
+      assert {:noreply, ^state} = TUI.handle_event(%Paste{content: "y"}, state)
       assert press(state, "x") == state
 
       state = press(state, "enter")
       assert screen(state, 80, 24) =~ "answer sent"
       assert press(state, "n") == state
-
       state = ended(state)
       assert state.question == nil
-      assert result(state) =~ "the file"
+      assert_outcome(result(state), :allowed)
+
+      for {codes, outcome} <- [
+            {~w(down enter), :denied},
+            {~w(down up n), :denied},
+            {~w(y), :allowed},
+            {~w(esc), :aborted}
+          ] do
+        final = core |> asked(dir) |> press(codes) |> ended()
+        assert final.question == nil
+        assert_outcome(result(final), outcome)
+      end
     end
 
-    test "Down and Enter, or n, deny the call; y allows it", %{core: core, tmp_dir: dir} do
-      denied = "the hook Helyx.Hook.Approval denied the call: the user denied the call"
+    test "short screens and long args preserve options and cap at 8 rows", %{
+      core: core,
+      tmp_dir: dir
+    } do
+      short = asked(core, dir, String.duplicate("a", 900) <> "_TAIL_rm_rf")
 
-      state = asked(core, dir) |> press("down") |> press("enter") |> ended()
-      assert result(state) == denied
+      full = screen(short, 80, 40)
+      assert length(Enum.filter(body_rows(full, "│"), &(&1 =~ "aaaa"))) == 8
+      assert full =~ "… more arguments" and full =~ "Allow  (y)" and full =~ "Deny  (n)"
+      refute full =~ "_TAIL_rm_rf"
 
-      state = asked(core, dir) |> press("down") |> press("up") |> press("n") |> ended()
-      assert result(state) == denied
-
-      state = asked(core, dir) |> press("y") |> ended()
-      assert result(state) =~ "the file"
-    end
-
-    test "long arguments show 8 rows and a row that says more", %{core: core, tmp_dir: dir} do
-      state = asked(core, dir, String.duplicate("p", 2_000))
-      text = screen(state, 80, 40)
-      assert text =~ "… more arguments"
-      # The rows in the box: the transcript shows the call too.
-      rows = text |> String.split("\n") |> Enum.filter(&(&1 =~ "│" and &1 =~ "pppp"))
-      assert length(rows) == 8
-      state |> press("n") |> ended()
-    end
-
-    # The failure-path probe of round 1: the tail of the path is shown, or
-    # the dim row marks it, and both options show, at every height.
-    test "a short screen marks what it hides and shows both options", %{core: core, tmp_dir: dir} do
-      state = asked(core, dir, String.duplicate("a", 150) <> "_TAIL_rm_rf")
-
-      # A room of 3 to 5 rows is a height of 5 to 7: the footer has 2.
       for height <- 5..12 do
-        text = screen(state, 80, height)
-        box = text |> String.split("\n") |> Enum.filter(&(&1 =~ "│")) |> Enum.join("\n")
-        assert box =~ "Allow  (y)", "height #{height}: #{text}"
-        assert box =~ "Deny  (n)", "height #{height}: #{text}"
-        assert box =~ "_TAIL_rm_rf" or box =~ "… more arguments", "height #{height}: #{text}"
+        rendered = screen(short, 80, height)
+        box = rendered |> body_rows("│") |> Enum.join("\n")
+        assert box =~ "Allow  (y)" and box =~ "Deny  (n)", "height #{height}: #{rendered}"
+        assert box =~ "_TAIL_rm_rf" or box =~ "… more arguments", "height #{height}: #{rendered}"
       end
 
-      text = screen(state, 80, 8)
-      assert text =~ "… more arguments"
-      refute text =~ "│{\"path\""
-      state |> press("n") |> ended()
-    end
-
-    test "Escape aborts the turn, and the call does not run", %{core: core, tmp_dir: dir} do
-      state = asked(core, dir) |> press("esc") |> ended()
-      assert state.question == nil
-      refute result(state) =~ "the file"
+      at_8 = screen(short, 80, 8)
+      assert at_8 =~ "… more arguments"
+      refute at_8 =~ "│{\"path\""
+      short |> press("n") |> ended()
     end
   end
 
-  describe "the choice of the picker" do
-    defp ask(id, request), do: %{ask_id: id, call_id: "c1", tool: "gate", request: request}
-
-    defp approval(fields \\ %{}),
-      do:
-        Map.merge(
-          %{"kind" => "approval", "text" => "allow bash?", "tool" => "bash", "arguments" => "{}"},
-          fields
-        )
-
-    defp picked(asks) do
-      vm = %{view_model([]) | asks: asks}
-      Question.sync(%{vm: vm, question: nil}).question
+  describe "selection and layout" do
+    defp draw(fields, width, height) do
+      picker = Approval.new(%{ask_id: "x", request: approval(fields)})
+      area = %Rect{width: width, height: height}
+      {picker, render_buf(Approval.widgets(picker, area), width, height)}
     end
 
-    # The view model after the events of `specs`, `{type, data}` each.
-    defp fold(specs) do
-      specs
-      |> Enum.with_index(1)
-      |> Enum.reduce(view_model([]), fn {{type, data}, seq}, vm ->
-        event = %Event{
-          type: type,
-          session_id: "s",
-          instance_id: "i",
-          turn_id: "t",
-          seq: seq,
-          data: data
-        }
-
-        ViewModel.apply(vm, event)
-      end)
-    end
-
-    test "an approval with its fields gets the picker, provider nil or a string" do
-      assert %Approval{ask_id: "x", title: "allow bash?", text: "{}", cut?: false} =
-               picked([ask("x", approval())])
-
-      assert %Approval{} = picked([ask("x", approval(%{"provider" => nil}))])
-      assert %Approval{} = picked([ask("x", approval(%{"provider" => "codex"}))])
-      assert %Approval{cut?: true} = picked([ask("x", approval(%{"cut" => true}))])
-    end
-
-    test "an approval with unreadable fields shows its text and gets no picker" do
-      call = %ToolCall{id: "c1", name: "bash", arguments: %{}}
-      message = %Message{role: :assistant, content: [call], model: "m", stop_reason: :tool_use}
-
-      for broken <- [
-            Map.delete(approval(), "tool"),
-            Map.delete(approval(), "arguments"),
-            approval(%{"tool" => 1}),
-            approval(%{"arguments" => %{}}),
-            approval(%{"provider" => 1})
+    test "valid approvals pick in order; malformed fail closed" do
+      for {fields, cut?} <- [
+            {%{}, false},
+            {%{"provider" => nil}, false},
+            {%{"provider" => "codex"}, false},
+            {%{"cut" => true}, true}
           ] do
-        refute Question.picker?(ask("u", broken))
-        assert picked([ask("u", broken)]) == nil
-        assert %Approval{ask_id: "g"} = picked([ask("u", broken), ask("g", approval())])
+        assert %Approval{ask_id: "x", title: "allow bash?", text: "{}", cut?: ^cut?} =
+                 picked([ask("x", approval(fields))])
+      end
+
+      opts = [%{"label" => "a", "description" => ""}, %{"label" => "b", "description" => ""}]
+      q = %{"question" => "Which?", "header" => "Pick", "options" => opts}
+      form = %{"kind" => "form", "text" => "1 question", "questions" => [q]}
+      assert %Question{ask_id: "f"} = picked([ask("f", form), ask("x", approval())])
+      assert %Approval{ask_id: "x"} = picked([ask("x", approval()), ask("f", form)])
+
+      call = %ToolCall{id: "c1", name: "bash", arguments: %{}}
+      msg = %Message{role: :assistant, content: [call], model: "m", stop_reason: :tool_use}
+
+      bad_reqs = [
+        Map.delete(@base, "tool"),
+        Map.delete(@base, "arguments"),
+        approval(%{"tool" => 1}),
+        approval(%{"arguments" => %{}}),
+        approval(%{"provider" => 1})
+      ]
+
+      for broken <- bad_reqs do
+        bad = ask("u", broken)
+        refute Question.picker?(bad)
+        assert picked([bad]) == nil
+        assert %Approval{ask_id: "g"} = picked([bad, ask("g", approval())])
 
         vm =
-          fold([
-            {:turn_start, %{}},
-            {:message_end, %{message: message}},
-            {:ask, ask("u", broken)}
-          ])
+          [{:turn_start, %{}}, {:message_end, %{message: msg}}, {:ask, bad}]
+          |> Enum.with_index(1)
+          |> Enum.reduce(view_model([]), fn {{t, d}, s}, acc ->
+            ViewModel.apply(acc, %{@ev | type: t, seq: s, data: d})
+          end)
 
         assert texts(vm) == ["⚙ bash", "… awaiting result", "  ▪ allow bash?"]
       end
     end
 
-    test "the oldest ask that has a picker shows, a form or an approval" do
-      form = %{
-        "kind" => "form",
-        "text" => "1 question",
-        "questions" => [
-          %{
-            "question" => "Which?",
-            "header" => "Pick",
-            "options" => [
-              %{"label" => "a", "description" => ""},
-              %{"label" => "b", "description" => ""}
-            ]
-          }
-        ]
-      }
-
-      assert %Question{ask_id: "f"} = picked([ask("f", form), ask("x", approval())])
-      assert %Approval{ask_id: "x"} = picked([ask("x", approval()), ask("f", form)])
-    end
-
-    test "the picker keeps 16,384 bytes of the arguments and its title is one line" do
-      at = String.duplicate("é", 8_192)
-
-      assert %Approval{text: ^at, cut?: false} =
-               picked([ask("x", approval(%{"arguments" => at}))])
-
-      over = at <> "a"
-
-      assert %Approval{text: ^at, cut?: true} =
-               picked([ask("x", approval(%{"arguments" => over}))])
-
-      title = "allow\nbash\e[31m?" <> String.duplicate("t", 70_000)
-      %Approval{title: shown} = picked([ask("x", approval(%{"text" => title}))])
-      refute shown =~ "\n"
-      refute shown =~ "\e"
-      assert byte_size(shown) <= 1_024
-    end
-
-    test "the title is cut at 1,024 bytes, at a character boundary" do
-      at = String.duplicate("t", 1_024)
-      assert %Approval{title: ^at} = picked([ask("x", approval(%{"text" => at}))])
-      assert %Approval{title: ^at} = picked([ask("x", approval(%{"text" => at <> "u"}))])
-
-      # 1,025 bytes whose last character the cut splits.
+    test "args cap at 16 KiB and title sanitizes at 1,024 bytes" do
+      at_args = String.duplicate("é", 8_192)
+      at_title = String.duplicate("t", 1_024)
       split = "t" <> String.duplicate("é", 512)
       kept = "t" <> String.duplicate("é", 511)
-      assert %Approval{title: ^kept} = picked([ask("x", approval(%{"text" => split}))])
-    end
-  end
 
-  describe "the layout of the picker" do
-    # The picker of an approval with `arguments` drawn in a box of `width`
-    # and `height`, as text.
-    defp draw(fields, width, height) do
-      request =
-        Map.merge(
-          %{"kind" => "approval", "text" => "allow bash?", "tool" => "bash", "arguments" => ""},
-          fields
-        )
+      assert %Approval{text: ^at_args, cut?: false} =
+               picked([ask("x", approval(%{"arguments" => at_args}))])
 
-      picker = Approval.new(%{ask_id: "x", request: request})
-      area = %ExRatatui.Layout.Rect{x: 0, y: 0, width: width, height: height}
-      terminal = ExRatatui.init_test_terminal(width, height)
-      :ok = ExRatatui.draw(terminal, Approval.widgets(picker, area))
-      {picker, ExRatatui.get_buffer_content(terminal)}
-    end
+      assert %Approval{text: ^at_args, cut?: true} =
+               picked([ask("x", approval(%{"arguments" => at_args <> "a"}))])
 
-    defp body_rows(text), do: text |> String.split("\n") |> Enum.filter(&(&1 =~ "│x"))
+      dirty = "allow\nbash\e[31m?" <> String.duplicate("t", 70_000)
+      %Approval{title: shown} = picked([ask("x", approval(%{"text" => dirty}))])
+      refute shown =~ ~r/[\n\e]/
+      assert byte_size(shown) <= 1_024
 
-    # The box is 80 wide, so a row holds 78 characters.
-    test "8 rows show with no dim row; 9 show 8 and the dim row" do
-      {_picker, text} = draw(%{"arguments" => String.duplicate("x", 78 * 8)}, 80, 20)
-      assert length(body_rows(text)) == 8
-      refute text =~ "… more arguments"
-
-      {_picker, text} = draw(%{"arguments" => String.duplicate("x", 78 * 8 + 1)}, 80, 20)
-      assert length(body_rows(text)) == 8
-      assert text =~ "… more arguments"
-    end
-
-    test "a request with cut true draws the dim row" do
-      {_picker, text} = draw(%{"arguments" => "x", "cut" => true}, 80, 20)
-      assert length(body_rows(text)) == 1
-      assert text =~ "… more arguments"
-    end
-
-    test "with 3 to 5 rows of room the picker takes 5: the dim row and both options" do
-      {picker, _text} = draw(%{"arguments" => String.duplicate("x", 500)}, 80, 5)
-
-      for room <- 3..5 do
-        assert Approval.rows(picker, 80, room) == 5
+      for {t, want} <- [{at_title, at_title}, {at_title <> "u", at_title}, {split, kept}] do
+        assert %Approval{title: ^want} = picked([ask("x", approval(%{"text" => t}))])
       end
-
-      {_picker, text} = draw(%{"arguments" => String.duplicate("x", 500)}, 80, 5)
-      assert body_rows(text) == []
-      assert text =~ "… more arguments"
-      assert text =~ "Allow  (y)"
-      assert text =~ "Deny  (n)"
-
-      # One row that fits shows with no dim row.
-      {_picker, text} = draw(%{"arguments" => "x"}, 80, 5)
-      assert length(body_rows(text)) == 1
-      refute text =~ "… more arguments"
     end
 
-    test "with fewer rows than 3 inside, the options share one line" do
-      {_picker, text} = draw(%{"arguments" => String.duplicate("x", 500)}, 80, 4)
-      assert text =~ "│… more arguments"
-      assert text =~ "│› Allow  (y)    Deny  (n)"
+    test "layout adapts to 8-row cap, cut flag, and tight heights" do
+      x8 = String.duplicate("x", 78 * 8)
+      x500 = String.duplicate("x", 500)
+      more = "… more arguments"
+      {picker, _} = draw(%{"arguments" => x500}, 80, 5)
+      assert Enum.all?(3..5, &(Approval.rows(picker, 80, &1) == 5))
+      long = Approval.new(%{ask_id: "x", request: approval(%{"arguments" => x8 <> "x"})})
+      assert Approval.rows(long, 80, 38) == 13
 
-      # One row that fits shows beside the options.
-      {_picker, text} = draw(%{"arguments" => "x"}, 80, 4)
-      assert length(body_rows(text)) == 1
-      refute text =~ "… more arguments"
+      cases = [
+        {%{"arguments" => x8}, 20, 8, [], [more]},
+        {%{"arguments" => x8 <> "x"}, 20, 8, [more], []},
+        {%{"arguments" => "x", "cut" => true}, 20, 1, [more], []},
+        {%{"arguments" => x500}, 5, 0, [more, "Allow  (y)", "Deny  (n)"], []},
+        {%{"arguments" => "x"}, 5, 1, [], [more]},
+        {%{"arguments" => x500}, 4, 0, ["│" <> more, "│› Allow  (y)    Deny  (n)"], []},
+        {%{"arguments" => "x"}, 4, 1, [], [more]},
+        {%{"arguments" => "x"}, 3, 0, ["│" <> more <> "  › Allow  (y)    Deny  (n)"], []}
+      ]
 
-      {_picker, text} = draw(%{"arguments" => "x"}, 80, 3)
-      assert text =~ "│… more arguments  › Allow  (y)    Deny  (n)"
+      for {fields, height, rows, included, excluded} <- cases do
+        {_picker, text} = draw(fields, 80, height)
+        assert length(body_rows(text, "│x")) == rows
+        assert Enum.all?(included, &(text =~ &1))
+        refute Enum.any?(excluded, &(text =~ &1))
+      end
     end
   end
 end
