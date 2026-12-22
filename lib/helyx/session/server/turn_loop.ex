@@ -5,20 +5,40 @@ defmodule Helyx.Session.Server.TurnLoop do
   import Helyx.Session.Server.Events, only: [emit: 3]
   import Helyx.Session.Server.Flow, only: [is_turn: 1]
 
-  alias Helyx.Session.{Id, Queue, Turn}
+  alias Helyx.Session.{Id, Limits, Queue, Turn}
   alias Helyx.Session.Server.{Compaction, Connect, IdleStop, Prepare, Records, Settle, State}
   alias Helyx.Session.Server.Flow
   alias Helyx.Session.Server.Flow.{Connecting, Dying, Idle, Live, Preparing, Sending, Up, Waiting}
   alias Helyx.Session.Server.{Steering, Summary, TurnInactivity, Wait}
 
   # Queue new client inputs during Waiting so a turn cannot call hands while hands is releasing.
-  def admit(_op, user, %State{phase: %Idle{}} = state), do: {:ok, begin_turn(state, [user])}
+  def admit(op, user, limits, grants \\ MapSet.new(), %State{} = state) do
+    if admit_compatible?(op, limits, state),
+      do: admit_checked(op, user, limits, grants, state),
+      else: {{:error, :limits_exceeded}, state}
+  end
 
-  def admit(:prompt, _user, %State{phase: %{turn: %Turn{}}} = state),
+  defp admit_compatible?(_op, nil, _state), do: true
+
+  defp admit_compatible?(:steer, limits, %State{phase: %{turn: %Turn{} = turn}} = state) do
+    Limits.satisfies?(State.live_env(state), limits) and
+      Limits.satisfies?(State.live_env(state, turn), limits)
+  end
+
+  defp admit_compatible?(_op, limits, %State{} = state),
+    do: Limits.satisfies?(State.live_env(state), limits)
+
+  defp admit_checked(_op, user, limits, grants, %State{phase: %Idle{}} = state),
+    do: {:ok, begin_turn(state, [user], limits, grants)}
+
+  defp admit_checked(:prompt, _user, _limits, _grants, %State{phase: %{turn: %Turn{}}} = state),
     do: {{:error, :turn_running}, state}
 
-  def admit(:steer, user, state), do: Steering.steer(state, user)
-  def admit(_op, user, state), do: Steering.queue(state, :follow_ups, user)
+  defp admit_checked(:steer, user, limits, grants, state),
+    do: Steering.steer(state, user, limits, grants)
+
+  defp admit_checked(_op, user, limits, grants, state),
+    do: Steering.queue(state, :follow_ups, user, limits, grants)
 
   @spec handle(term(), State.t()) :: State.t()
   def handle(
@@ -148,7 +168,7 @@ defmodule Helyx.Session.Server.TurnLoop do
       when request != nil,
       do: progress(Wait.cleanup(state, message))
 
-  defp begin_turn(%State{} = state, users) do
+  defp begin_turn(%State{} = state, users, work_limits, grants) do
     # The opening prompt already has a durable id in history and live events.
     # Clients can join checkpoints on that id even when other turns failed.
     id =
@@ -157,13 +177,41 @@ defmodule Helyx.Session.Server.TurnLoop do
         _ -> Id.new()
       end
 
-    turn = %Turn{id: id, model: state.model, provider: state.provider}
+    turn_modes = State.modes(state)
+
+    turn = %Turn{
+      id: id,
+      model: state.model,
+      provider: state.provider,
+      modes: turn_modes,
+      tool_modes: turn_modes,
+      work_limits: work_limits,
+      grants: grants
+    }
+
     state = Steering.open(open_turn(Steering.count(state, users), turn, %{}))
     call_provider(Enum.reduce(users, state, &Records.append_user(&2, &1)))
   end
 
   defp start_provider_turn(%State{} = state, provider, turn_id) do
-    turn = %Turn{id: turn_id, model: provider.model, provider: state.provider}
+    turn_modes = provider.modes || State.modes(state)
+
+    {work_limits, grants} =
+      case provider.last_work do
+        {limits, grants} -> {limits, grants}
+        nil -> {nil, MapSet.new([:provider])}
+      end
+
+    turn = %Turn{
+      id: turn_id,
+      model: provider.model,
+      provider: state.provider,
+      modes: turn_modes,
+      tool_modes: turn_modes,
+      work_limits: work_limits,
+      grants: grants
+    }
+
     phase = %Live{turn: Turn.open(turn, length(state.transcript)), provider: provider}
     Steering.open(emit(%{state | phase: phase}, :turn_start, %{origin: :provider}))
   end
@@ -194,6 +242,12 @@ defmodule Helyx.Session.Server.TurnLoop do
     context = %{context | messages: context.messages ++ steers ++ List.wrap(turn.recall)}
     from = ask(state, pid, {:turn, turn.id, context}, :reply)
     turn = %{turn | context: nil, recall: nil}
+
+    provider = %{
+      provider
+      | last_work: Steering.merge_work(provider.last_work, {turn.work_limits, turn.grants})
+    }
+
     %{state | phase: %Sending{turn: turn, provider: provider, pending: from}}
   end
 
@@ -243,6 +297,19 @@ defmodule Helyx.Session.Server.TurnLoop do
   def abort(%State{phase: %{turn: %Turn{}}} = state, from),
     do: put_in(Wait.finish(state, :aborted).phase.wait.callers, [from])
 
+  def abort_turn_only(%State{phase: %{turn: %Turn{}}} = state, from),
+    do:
+      put_in(Wait.finish(state, :aborted, state.phase.provider, true).phase.wait.callers, [from])
+
+  def abort_revoked(%State{phase: %{turn: %Turn{}, provider: p}} = state) do
+    provider =
+      if is_map(p) and Map.has_key?(p, :close_on_idle), do: %{p | close_on_idle: true}, else: p
+
+    progress(Wait.finish(state, :aborted, provider, true))
+  end
+
+  def abort_revoked(state), do: state
+
   def progress(%State{phase: %Waiting{provider: %Dying{}}} = state), do: state
 
   def progress(%State{phase: %Waiting{}, summary_call: %Summary{}} = state), do: state
@@ -274,9 +341,10 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def settle(state), do: state
 
-  # A provider started with another model or other modes closes, so the next turn starts one anew.
+  # A provider started with another model or other modes, or marked to close after grant revocation, closes on idle.
   defp close_switched(%State{phase: %Idle{provider: %{pid: pid} = provider}} = state) do
-    if provider.model != state.model or provider.modes != State.modes(state) do
+    if provider.close_on_idle or provider.model != state.model or
+         provider.modes != State.modes(state) do
       ask(state, pid, :close, :close)
       %{state | phase: %Waiting{wait: %Wait{}, provider: Flow.dying(provider)}}
     else
@@ -287,16 +355,44 @@ defmodule Helyx.Session.Server.TurnLoop do
   defp close_switched(state), do: state
 
   defp start_queued(%State{pending_compact: text} = state) when text != nil do
-    turn = %Turn{id: Id.new(), model: state.model, provider: state.provider, compact: text}
+    turn_modes = State.modes(state)
+
+    turn =
+      Turn.new(
+        id: Id.new(),
+        model: state.model,
+        provider: state.provider,
+        modes: turn_modes,
+        tool_modes: turn_modes,
+        compact: text
+      )
+
     call_provider(open_turn(%{state | pending_compact: nil}, turn, %{origin: :compaction}))
   end
 
   defp start_queued(%State{} = state) do
     case Steering.drain(state) do
-      {[], state} -> if Queue.wake?(state.queue), do: begin_turn(state, []), else: state
-      {users, state} -> begin_turn(state, users)
+      {[], _work_limits, _grants, state} ->
+        cond do
+          pending_queue?(state.queue) -> start_queued(state)
+          Queue.wake?(state.queue) -> start_wake_ends(state)
+          true -> state
+        end
+
+      {users, work_limits, grants, state} ->
+        begin_turn(state, users, work_limits, grants)
     end
   end
+
+  defp start_wake_ends(state) do
+    case Steering.drain_wake_ends(state) do
+      {true, work_limits, grants, state} -> begin_turn(state, [], work_limits, grants)
+      {false, _work_limits, _grants, state} -> state
+    end
+  end
+
+  defp pending_queue?(%Queue{steers: steers, follow_ups: follow_ups, continue: continue}),
+    do: steers != [] or follow_ups != [] or continue != nil
 
   defp end_turn({:done, %{stop_reason: stop_reason, usage: usage}}, state),
     do: progress(Wait.finish(state, Compaction.outcome(state, {:done, stop_reason, usage})))
@@ -322,8 +418,12 @@ defmodule Helyx.Session.Server.Connect do
   def run(state, mode \\ :reuse)
 
   def run(
-        %State{phase: %Preparing{turn: %Turn{model: model}, provider: %kind{model: model}}} =
-          state,
+        %State{
+          phase: %Preparing{
+            turn: %Turn{model: model, modes: modes},
+            provider: %kind{model: model, modes: modes}
+          }
+        } = state,
         :reuse
       )
       when kind in [Connecting, Up],
@@ -340,7 +440,7 @@ defmodule Helyx.Session.Server.Connect do
       provider: turn.provider,
       model: turn.model.model,
       tools: state.registry.specs,
-      opts: State.init_opts(state, turn.model, resumed, usage),
+      opts: State.init_opts(state, turn.model, resumed, usage, turn.modes),
       session: self()
     }
 
@@ -351,7 +451,7 @@ defmodule Helyx.Session.Server.Connect do
       model: turn.model,
       turn: turn.id,
       resumed: resumed,
-      modes: State.modes(state)
+      modes: turn.modes
     }
 
     %{state | phase: %{phase | provider: provider}}

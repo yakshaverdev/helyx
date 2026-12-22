@@ -13,6 +13,7 @@ defmodule Helyx.Core.PluginState do
           plugins: %{module() => [module()]},
           provider_ids: %{String.t() => module()},
           limit_providers: [module()],
+          native_tool_providers: [module()],
           hooks: %{Helyx.Hook.point() => [{module(), pos_integer()}]},
           disabled_plugins: MapSet.t(module())
         }
@@ -115,6 +116,7 @@ defmodule Helyx.Core.PluginState do
          providers = Map.get(table, Helyx.Provider, []),
          {:ok, ids} <- Helyx.Core.Plugins.provider_ids(providers),
          {:ok, limited} <- Helyx.Core.Plugins.limit_providers(providers),
+         {:ok, native_tools} <- Helyx.Core.Plugins.native_tool_providers(providers),
          {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])),
          :ok <- Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, [])) do
       {:ok,
@@ -124,6 +126,7 @@ defmodule Helyx.Core.PluginState do
            plugins: table,
            provider_ids: ids,
            limit_providers: limited,
+           native_tool_providers: native_tools,
            hooks: hooks,
            disabled_plugins: disabled
        }}

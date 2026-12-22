@@ -163,7 +163,11 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   defp upgrade_7(db) do
-    with :ok <- exec(db, Schema.records_owner_active_all_sql()), do: set_version(db)
+    with :ok <- exec(db, Schema.records_owner_active_all_sql()), do: upgrade_8(db)
+  end
+
+  defp upgrade_8(db) do
+    with :ok <- exec(db, Schema.grant_token_sql()), do: set_version(db)
   end
 
   # Refuse version-0 databases that already contain another application's schema.
@@ -203,6 +207,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defp upgrade(db, 5), do: upgrade_5(db)
   defp upgrade(db, 6), do: upgrade_6(db)
   defp upgrade(db, 7), do: upgrade_7(db)
+  defp upgrade(db, 8), do: upgrade_8(db)
   defp upgrade(_db, n), do: {:error, {:store_version, n}}
 
   defp create_schema(db) do

@@ -7,6 +7,7 @@ defmodule Helyx.Session.ToolRegistry do
   defstruct all_fixed: %{},
             fixed: %{},
             only: nil,
+            exclude: [],
             groups: %{},
             announced: %{},
             sources: [],
@@ -20,6 +21,7 @@ defmodule Helyx.Session.ToolRegistry do
           all_fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           only: [String.t()] | nil,
+          exclude: [String.t()],
           groups: %{{module(), String.t()} => %{state: term(), entries: [map()]}},
           announced: %{module() => [String.t()]},
           sources: [module()],
@@ -39,11 +41,17 @@ defmodule Helyx.Session.ToolRegistry do
 
   def max_activated, do: @max_activated
 
-  def new(tools, concurrent, sources, only \\ nil) do
+  def new(tools, concurrent, sources, only \\ nil, exclude \\ []) do
     fixed =
       Map.new(tools, fn {tool, spec} -> {spec.name, {tool, spec, spec.name in concurrent}} end)
 
-    derive(%__MODULE__{all_fixed: fixed, fixed: fixed, only: only, sources: sources})
+    derive(%__MODULE__{
+      all_fixed: fixed,
+      fixed: fixed,
+      only: only,
+      exclude: exclude,
+      sources: sources
+    })
   end
 
   def modules(%__MODULE__{} = registry),
@@ -78,6 +86,9 @@ defmodule Helyx.Session.ToolRegistry do
   def refresh_fixed(%__MODULE__{} = registry, core) do
     case Helyx.Tool.specs(core, registry.only) do
       {:ok, active_tools} ->
+        active_tools =
+          Enum.reject(active_tools, fn {_tool, spec} -> spec.name in registry.exclude end)
+
         concurrent = Helyx.Tool.concurrent(active_tools)
 
         fixed =

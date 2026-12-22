@@ -35,7 +35,11 @@ defmodule Helyx.Provider.Codex.ModesTest do
       assert trust(mode) == expected, inspect(mode)
     end
 
-    assert trust(:supervised, codex_sandbox: "danger-full-access").sandbox == "danger-full-access"
+    # Provider opts can narrow the permission mode, never broaden it.
+    assert trust(:supervised, codex_sandbox: "danger-full-access").sandbox == "read-only"
+    assert trust(:supervised, codex_approval_policy: "never").approvalPolicy == "untrusted"
+    assert trust(:full_access, codex_sandbox: "read-only").sandbox == "read-only"
+    assert trust(:full_access, codex_approval_policy: "on-request").approvalPolicy == "on-request"
   end
 
   test "resume sends mode trust and turns send effort and plan collaboration settings",
@@ -96,5 +100,84 @@ defmodule Helyx.Provider.Codex.ModesTest do
 
     replies = for %{"id" => id} = l <- stdin(bin, 1), not is_map_key(l, "method"), do: {id, l}
     assert [{7, %{"result" => %{"decision" => "cancel"}}}] = replies
+  end
+
+  test "codex refuses tool restrictions and clamps launch options to permission_mode on resume",
+       %{bin: bin, work: work, tmp_dir: dir} do
+    core = :"codex_limits_#{System.unique_integer([:positive])}"
+    sessions_dir = Path.join(dir, "sessions")
+
+    start_supervised!(
+      {Helyx.Core, name: core, plugins: [Codex], sessions_dir: sessions_dir},
+      id: core
+    )
+
+    assert Helyx.Session.start(core,
+             model: "codex/m",
+             cwd: work,
+             sessions_dir: sessions_dir,
+             tools: []
+           ) == {:error, {:tools_limit_unsupported, "codex"}}
+
+    fresh(bin, 1, tid(), reply(tid(), "limited ok"))
+
+    opts = [
+      model: "codex/m",
+      cwd: work,
+      sessions_dir: sessions_dir,
+      permission_mode: :supervised,
+      interaction_mode: :plan,
+      provider_opts: [
+        codex_sandbox: "danger-full-access",
+        codex_approval_policy: "never"
+      ]
+    ]
+
+    {:ok, session} = Helyx.Session.start(core, opts)
+    {:ok, _snap, _ref} = Helyx.Session.subscribe(session)
+    :ok = Helyx.Session.prompt(session, "go")
+    _ = Helyx.Test.Events.collect_until(:turn_end)
+
+    assert %{
+             "sandbox" => "read-only",
+             "approvalPolicy" => "untrusted",
+             "approvalsReviewer" => "user"
+           } = request(bin, 1, "thread/start")["params"]
+
+    assert %{"mode" => "plan"} = request(bin, 1, "turn/start")["params"]["collaborationMode"]
+
+    # Stop and resume with omitted/broader options: launch trust stays clamped to :supervised + :plan.
+    :ok = Helyx.Sessions.stop(session)
+    initialize(bin, 2)
+    on(bin, 2, "thread/resume", [j(%{id: "@", result: %{thread: thread(tid())}})])
+    on(bin, 2, "turn/start", turn(tid(), reply(tid(), "resumed ok")))
+
+    {:ok, resumed, :started} =
+      Helyx.Session.resume(core,
+        sessions_dir: sessions_dir,
+        cwd: work,
+        id: session.id,
+        permission_mode: :full_access,
+        interaction_mode: :default,
+        provider_opts: [codex_sandbox: "danger-full-access", codex_approval_policy: "never"]
+      )
+
+    {:ok, _snap, _ref} = Helyx.Session.subscribe(resumed)
+    :ok = Helyx.Session.prompt(resumed, "again")
+    _ = Helyx.Test.Events.collect_until(:turn_end)
+
+    assert %{
+             "sandbox" => "read-only",
+             "approvalPolicy" => "untrusted",
+             "approvalsReviewer" => "user"
+           } = request(bin, 2, "thread/resume")["params"]
+
+    assert %{"mode" => "plan"} = request(bin, 2, "turn/start")["params"]["collaborationMode"]
+
+    # WebSocket Ops maps :tools_limit_unsupported cleanly instead of crashing.
+    assert {:error, "failed", _} =
+             Helyx.Transport.WebSocket.Ops.run(fn ->
+               {:error, {:tools_limit_unsupported, "codex"}}
+             end)
   end
 end

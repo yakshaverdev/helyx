@@ -23,6 +23,9 @@ defmodule Helyx.Tool.AgentTest do
     @impl true
     def id, do: "report"
 
+    @impl true
+    def native_tools?, do: false
+
     @impl Helyx.Provider
     def init(model, _tools, opts) do
       if pid = opts[:report], do: send(pid, {:init, opts[:session_id], opts})
@@ -199,6 +202,57 @@ defmodule Helyx.Tool.AgentTest do
     restricted = parent(core, dir, script, tools: ["agent"])
     assert one_result() == {false, "no read"}
     assert child_jsonl(core, restricted, "c1") =~ "unknown tool: read"
+  end
+
+  defmodule NativeParent do
+    @moduledoc false
+    @behaviour Helyx.Provider
+    @impl true
+    def id, do: "natparent"
+    @impl true
+    def init(model, _tools, opts), do: {:ok, Helyx.Provider.Loop.new(__MODULE__, model, opts)}
+    @impl true
+    defdelegate request(req, from, state), to: Helyx.Provider.Loop
+    @impl true
+    defdelegate info(msg, state), to: Helyx.Provider.Loop
+    def stream(model, context, opts), do: Fake.stream(model, context, opts)
+  end
+
+  test "child inherits parent modes and providers, and unrestricted native parents still work", %{
+    core: core,
+    tmp_dir: dir
+  } do
+    session =
+      parent(
+        core,
+        dir,
+        [[agent("c1")], ["child"], ["Done."]],
+        provider: "report",
+        provider_opts: [report: self()],
+        permission_mode: :supervised,
+        interaction_mode: :plan,
+        providers: ["report"],
+        tools: ["agent"]
+      )
+
+    assert one_result() == {false, "child"}
+    child = child_id(session, "c1")
+    assert_receive {:init, ^child, opts}
+    assert opts[:permission_mode] == :supervised
+    assert opts[:interaction_mode] == :plan
+
+    {:ok, meta} = Store.find(Helyx.Core.store(core), child)
+    assert meta.limits.tools == []
+    assert meta.limits.permission_mode == :supervised
+    assert meta.limits.interaction_mode == :plan
+    assert meta.limits.providers == ["report"]
+
+    {nat_core, d} =
+      start_core(dir, "nat", [Fake, NativeParent, Helyx.Tool.Agent, Helyx.Tool.Read])
+
+    nat = parent(nat_core, d, [[agent("c1")], ["from child"], ["Done."]], provider: "natparent")
+    assert one_result() == {false, "from child"}
+    assert {:ok, _} = Store.find(Helyx.Core.store(nat_core), child_id(nat, "c1"))
   end
 
   # #797: child init/3 inherits parent provider_opts across start and resume.

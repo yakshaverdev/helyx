@@ -73,7 +73,13 @@ defmodule Helyx.Tool.ScheduleTest do
   defp ok_text(%Message{is_error: false} = msg), do: Message.text(msg)
 
   defp target(ctx, user) do
-    {:ok, session} = Hub.start_session(ctx.hub, user, model: "fake/echo", cwd: ctx.dir)
+    {:ok, session} =
+      Hub.start_session(ctx.hub, user,
+        model: "fake/echo",
+        cwd: ctx.dir,
+        permission_mode: :supervised
+      )
+
     session
   end
 
@@ -185,5 +191,51 @@ defmodule Helyx.Tool.ScheduleTest do
     assert text =~ "prompt \"" <> String.duplicate("\\x01", 256) <> "\""
     [_, shown, rest] = Regex.run(~r/\A(.*)\n(\d+) more not shown/s, text)
     assert length(String.split(shown, "\n")) + String.to_integer(rest) == 256
+  end
+
+  test "schedule tool inherits the turn's granting token even when another token or owner started the session",
+       ctx do
+    {:ok, token_a} = Hub.create_token(ctx.hub, ctx.ann, "bot-a")
+    token_a_id = hd(String.split(token_a, "."))
+    {:ok, token_b} = Hub.create_token(ctx.hub, ctx.ann, "bot-b")
+    token_b_id = hd(String.split(token_b, "."))
+    target_session = target(ctx, ctx.ann)
+
+    model = "tok_coord_#{System.unique_integer([:positive])}"
+
+    sched_call =
+      call("schedule", %{
+        "id" => target_session.id,
+        "at" => System.os_time(:second) + 600,
+        "prompt" => "from token b"
+      })
+
+    :ok = Fake.script(ctx.core, model, [[sched_call], ["Done."]])
+
+    {:ok, session} =
+      Hub.start_session(ctx.hub, ctx.ann,
+        model: "fake/#{model}",
+        cwd: ctx.dir,
+        token: token_a_id
+      )
+
+    :ok = Hub.revoke_token(ctx.hub, token_a_id)
+    {:ok, _, _} = Session.subscribe(session)
+    :ok = Session.prompt(session, "go", grant: token_b_id)
+
+    [created] =
+      for %Event{type: :tool_execution_end, data: %{message: m}} <- collect_until(:turn_end),
+          do: m
+
+    [_, id] = Regex.run(~r/^schedule (\S+):/, ok_text(created))
+    assert HubWake.row(ctx.hub, id).token_id == token_b_id
+
+    :ok = Hub.revoke_token(ctx.hub, token_b_id)
+    past = System.os_time(:second) - 1
+    HubWake.set(ctx.hub, id, at: past, due_at: past, next_try_at: past)
+    HubWake.poll(ctx.hub)
+
+    assert %{last_outcome: "refused"} =
+             HubWake.wait_row(ctx.hub, id, &(&1.last_outcome != nil))
   end
 end

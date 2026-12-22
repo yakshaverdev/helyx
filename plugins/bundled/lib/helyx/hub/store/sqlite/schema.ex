@@ -11,7 +11,8 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
     secret TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     last_at INTEGER,
-    last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed'))
+    last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed')),
+    token_id TEXT
   ) STRICT;
   CREATE INDEX subscriptions_owner ON subscriptions (owner);
   CREATE INDEX subscriptions_session ON subscriptions (session_id);
@@ -53,8 +54,21 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
   CREATE INDEX IF NOT EXISTS records_owner_active_all ON records (owner, active_at DESC, session_id ASC);
   """
 
+  # Version 9: record the granting token id on schedules and subscriptions:
+  # non-empty string = user token grant, "" = explicit server/API owner grant,
+  # NULL = pre-v9 migrated row whose original token cannot be verified (refused
+  # on unattended delivery until re-created).
+  @grant_token """
+  ALTER TABLE schedules ADD COLUMN token_id TEXT;
+  ALTER TABLE subscriptions ADD COLUMN token_id TEXT;
+  """
+
   @doc false
-  def version, do: 8
+  def version, do: 9
+
+  @doc "The SQL that adds the granting token_id column to schedules and subscriptions."
+  @spec grant_token_sql() :: String.t()
+  def grant_token_sql, do: @grant_token
 
   @doc "The SQL that adds the owner active-time index to the records of an older file."
   @spec records_owner_active_all_sql() :: String.t()
@@ -157,7 +171,8 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
       last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed')),
       created_at INTEGER NOT NULL,
       subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE,
-      #{Enum.join(@schedule_rule, ",\n      ")}
+      #{Enum.join(@schedule_rule, ",\n      ")},
+      token_id TEXT
     ) STRICT;
     CREATE INDEX schedules_at ON schedules (at);
     CREATE INDEX schedules_next_try ON schedules (next_try_at);

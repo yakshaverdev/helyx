@@ -153,7 +153,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @core_errors ~w(session_not_found too_many_sessions invalid_cwd not_found invalid_utf8
                   invalid_origin queue_full turn_running text_too_large instance_changed
-                  unknown_message invalid_answer not_waiting)a
+                  unknown_message invalid_answer not_waiting limits_exceeded invalid_limits
+                  invalid_providers)a
 
   # Explicit atom table so fresh VMs never crash on `String.to_existing_atom/1` before session modules load.
   @option_atoms %{
@@ -247,7 +248,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   def load(_core, _op, _params), do: :ok
 
   defp plain_load(core, op, %Session{id: id}) do
-    case Helyx.Sessions.resume(core, id: id, permission_mode: :supervised) do
+    case Helyx.Sessions.resume(core, id: id, permission_mode: :supervised, persist_limits: false) do
       {:ok, session, _origin} -> {:ok, session}
       {:error, reason} when reason in [:not_found, :invalid_id] -> error(op, "session_not_found")
       {:error, _reason} -> Outbound.error("failed")
@@ -289,7 +290,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp builtin(env, op, params, load), do: check(env.core, op, params, load)
+  defp builtin(env, op, params, load), do: check(env.core, op, params, load, Map.get(env, :grant))
 
   defp start(core, values, extensions) do
     with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
@@ -357,15 +358,15 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  def check(core, op, params, load \\ nil)
+  def check(core, op, params, load \\ nil, grant \\ nil)
 
-  def check(core, op, params, _) when op in ~w(sessions.live resume compact answer),
+  def check(core, op, params, _, _grant) when op in ~w(sessions.live resume compact answer),
     do: check_special(core, op, params)
 
-  def check(core, op, params, load) do
+  def check(core, op, params, load, grant) do
     with {:ok, spec} <- params_spec(op),
          {:ok, values} <- typed(core, spec, params) do
-      {:ok, call(core, op, values, load)}
+      {:ok, call(core, op, values, load, grant)}
     end
   end
 
@@ -381,7 +382,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
            {:ok,
             fn ->
               core
-              |> Helyx.Sessions.resume(Keyword.put(opts, :permission_mode, :supervised))
+              |> Helyx.Sessions.resume(
+                Keyword.merge(opts, permission_mode: :supervised, persist_limits: false)
+              )
               |> started()
             end}
   end
@@ -470,7 +473,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     do: fn -> synthesize(Application.get_env(:helyx_plugins, :voice, []), values) end
 
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
-    do: call(core, op, values, &plain_load(core, op, &1))
+    do: call(core, op, values, &plain_load(core, op, &1), nil)
 
   defp call(_core, "history", values) do
     fn ->
@@ -500,16 +503,17 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp call(_core, "stop", values),
     do: fn -> stopped(Helyx.Sessions.stop(values["session"])) end
 
-  defp call(core, op, values, nil), do: call(core, op, values)
+  defp call(core, op, values, nil, grant) when op in ~w(prompt steer follow_up),
+    do: call(core, op, values, &plain_load(core, op, &1), grant)
 
-  defp call(_core, op, values, load) when op in ~w(prompt steer follow_up) do
+  defp call(_core, op, values, load, grant) when op in ~w(prompt steer follow_up) do
     fn ->
       session = values["session"]
 
       Helyx.Send.text(
         session,
         fn current ->
-          opts = origin(values) ++ actor(values)
+          opts = origin(values) ++ actor(values) ++ grant_opt(grant)
           Session.send_text(current, String.to_existing_atom(op), values["text"], opts)
         end,
         fn -> load.(session) end
@@ -517,7 +521,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp call(core, op, values, _load), do: call(core, op, values)
+  defp call(core, op, values, _load, _grant), do: call(core, op, values)
+
+  defp grant_opt(nil), do: []
+  defp grant_opt(grant), do: [grant: grant]
 
   defp params_spec(op) do
     case Map.fetch(@ops, op) do
@@ -848,7 +855,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp result({:error, {code, text}}) when code in [:invalid_model_ref, :unknown_provider],
     do: {:error, Atom.to_string(code), text}
 
-  defp result({:error, {:max_output_tokens_unsupported, _id}}), do: Outbound.error("failed")
+  defp result({:error, {code, _id}})
+       when code in [
+              :max_output_tokens_unsupported,
+              :provider_not_allowed,
+              :tools_limit_unsupported
+            ],
+       do: Outbound.error("failed")
 
   defp result({:error, code}) when code in @core_errors,
     do: {:error, Atom.to_string(code), String.replace(Atom.to_string(code), "_", " ")}

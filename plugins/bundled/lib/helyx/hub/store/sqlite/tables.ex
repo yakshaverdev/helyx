@@ -10,8 +10,9 @@ defmodule Helyx.Hub.Store.SQLite.Tables do
          last_read_seq)a,
     labels: ~w(session_id label)a,
     schedules: ~w(id owner session_id prompt at every run delivery_id due_at next_try_at last_at
-         last_outcome created_at subscription_id timezone local_time weekdays)a,
-    subscriptions: ~w(id owner session_id template label secret created_at last_at last_outcome)a,
+         last_outcome created_at subscription_id timezone local_time weekdays token_id)a,
+    subscriptions: ~w(id owner session_id template label secret created_at last_at last_outcome
+         token_id)a,
     peers: ~w(name kind public_key created_at)a
   }
 

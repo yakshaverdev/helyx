@@ -5,13 +5,19 @@ defmodule Helyx.Store do
   When `Helyx.Core` starts with `:sessions_dir`, it supervises one `Helyx.Store`
   process that opens `<sessions_dir>/helyx.db` in WAL mode. Offline readers
   can read the same database concurrently via `with_db/2`.
+
+  Schema version 4 adds a nullable `limits` JSON column on `sessions` storing
+  non-secret execution limits (`tools`, `permission_mode`, `interaction_mode`,
+  `max_output_tokens`, `providers`). Migrated pre-v4 rows have `limits = NULL`
+  (no stored restriction); callers such as Hub or transports narrow them on
+  resume. Malformed `limits` data fails closed on load.
   """
 
   use GenServer
 
   alias Exqlite.Sqlite3
   alias Helyx.Message
-  alias Helyx.Session.{Id, Input, Transcript}
+  alias Helyx.Session.{Id, Input, Limits, Transcript}
   alias Helyx.Sessions.Summary
   alias Helyx.Store.{Codec, Fold, Sqlite}
 
@@ -33,13 +39,14 @@ defmodule Helyx.Store do
   @type server_or_db :: GenServer.server() | Sqlite3.db()
 
   @type session_meta :: %{
-          id: String.t(),
-          cwd: String.t(),
-          model: String.t(),
-          parent: Helyx.Sessions.Live.parent(),
-          prompt: String.t(),
-          created_at: non_neg_integer(),
-          updated_at: non_neg_integer()
+          :id => String.t(),
+          :cwd => String.t(),
+          :model => String.t(),
+          :parent => Helyx.Sessions.Live.parent(),
+          :prompt => String.t(),
+          :created_at => non_neg_integer(),
+          :updated_at => non_neg_integer(),
+          optional(:limits) => Limits.t()
         }
 
   @type entry_row :: %{
@@ -72,6 +79,7 @@ defmodule Helyx.Store do
       :parent,
       :summary,
       :compacted,
+      limits: %Limits{},
       resume_ids: %{},
       activated: []
     ]
@@ -85,6 +93,7 @@ defmodule Helyx.Store do
             parent: Helyx.Sessions.Live.parent(),
             summary: Helyx.Summary.t() | nil,
             compacted: Helyx.Session.Totals.compaction() | nil,
+            limits: Limits.t(),
             resume_ids: %{String.t() => Transcript.label()},
             activated: [String.t()]
           }
@@ -141,6 +150,12 @@ defmodule Helyx.Store do
         ) :: {:ok, t()} | {:error, {:create_failed, term()}}
   def create_session(store, id, cwd, model, parent \\ nil, opts \\ []) do
     GenServer.call(store, {:create_session, store, id, cwd, model, parent, opts}, :infinity)
+  end
+
+  @doc false
+  @spec update_limits(GenServer.server(), String.t(), Limits.t()) :: :ok | {:error, term()}
+  def update_limits(store, id, %Limits{} = limits) when is_binary(id) do
+    GenServer.call(store, {:update_limits, id, limits}, :infinity)
   end
 
   @doc "Appends a raw entry map to `session_id` and updates session metadata."
@@ -343,17 +358,22 @@ defmodule Helyx.Store do
          {:ok, bytes} <- File.read(path),
          [first | entries] <- String.split(bytes, "\n", trim: true),
          {:ok, %{"type" => "session", "version" => 1, "cwd" => cwd, "model" => model} = header} <-
-           Helyx.JSON.decode(first),
+           Limits.decode_unique_json(first),
          {:ok, cwd} <- Input.cwd(cwd),
          true <- is_binary(model) or {:error, :invalid_model},
          {:ok, _} <- Helyx.ModelRef.parse(model),
-         {:ok, parent} <- Input.header_parent(header["parent"]) do
-      GenServer.call(store, {:import, id, cwd, model, parent, mtime, entries}, :infinity)
+         {:ok, parent} <- Input.header_parent(header["parent"]),
+         {:ok, limits} <- decode_header_limits(header) do
+      GenServer.call(store, {:import, id, cwd, model, parent, limits, mtime, entries}, :infinity)
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, :invalid_header}
     end
   end
+
+  defp decode_header_limits(%{"limits" => nil}), do: {:error, :invalid_limits}
+  defp decode_header_limits(%{"limits" => limits}), do: Limits.decode(limits)
+  defp decode_header_limits(_header), do: {:ok, %Limits{}}
 
   @doc "Exports a session as JSONL (header line followed by entry lines)."
   @spec export_jsonl(GenServer.server(), String.t()) :: {:ok, String.t()} | {:error, term()}
@@ -398,10 +418,11 @@ defmodule Helyx.Store do
   def terminate(_reason, %{db: db, stmts: stmts}), do: Sqlite.release_and_close(db, stmts)
 
   @impl true
-  def handle_call({:import, id, cwd, model, parent, mtime, entries}, _from, state) do
+  def handle_call({:import, id, cwd, model, parent, limits, mtime, entries}, _from, state) do
     result =
       Sqlite.transaction(state.db, fn ->
-        with :ok <- do_create_session(state.db, id, cwd, model, parent, now: mtime),
+        with :ok <-
+               do_create_session(state.db, id, cwd, model, parent, now: mtime, limits: limits),
              :ok <- import_entries(state.db, state.stmts, id, mtime, entries),
              {:ok, _} <- do_load_session_in_tx(state.db, self(), state.dir, id, cwd),
              do: :ok
@@ -417,6 +438,12 @@ defmodule Helyx.Store do
       end
 
     {:reply, reply, state}
+  end
+
+  def handle_call({:update_limits, id, limits}, _from, state) do
+    encoded = Limits.encode(limits)
+    sql = "UPDATE sessions SET limits = ?1 WHERE id = ?2"
+    {:reply, Sqlite.run_sql(state.db, sql, [encoded, id]), state}
   end
 
   def handle_call({:append_entry, session_id, type, payload, meta, opts}, _from, state) do
@@ -508,13 +535,14 @@ defmodule Helyx.Store do
     updated_at = Keyword.get(opts, :updated_at, now)
     parent_session_id = parent && parent.session_id
     parent_call_id = parent && parent.call_id
+    limits = Limits.encode(Keyword.get(opts, :limits))
 
     sql = """
-    INSERT INTO sessions (id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
+    INSERT INTO sessions (id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, limits)
+    VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)
     """
 
-    args = [id, cwd, model, parent_session_id, parent_call_id, created_at, updated_at]
+    args = [id, cwd, model, parent_session_id, parent_call_id, created_at, updated_at, limits]
 
     case Sqlite.run_sql(db, sql, args) do
       :ok ->
@@ -611,13 +639,13 @@ defmodule Helyx.Store do
   defp do_find(db, id) do
     if Id.valid?(id) do
       sql = """
-      SELECT id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at
+      SELECT id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, limits
       FROM sessions
       WHERE id = ?1
       """
 
       case Sqlite.query_all(db, sql, [id]) do
-        {:ok, [row]} -> {:ok, row_to_meta(row)}
+        {:ok, [row]} -> row_to_meta(row)
         {:ok, []} -> {:error, :not_found}
         {:error, reason} -> {:error, reason}
       end
@@ -745,7 +773,7 @@ defmodule Helyx.Store do
     """
 
     with {:ok, rows} <- Sqlite.query_all(db, sql, args) do
-      {:ok, Enum.map(rows, &row_to_meta/1)}
+      {:ok, Enum.map(rows, &base_meta/1)}
     end
   end
 
@@ -890,7 +918,32 @@ defmodule Helyx.Store do
     end
   end
 
-  defp row_to_meta([id, cwd, model, parent_sid, parent_cid, prompt, created_at, updated_at]) do
+  defp row_to_meta([
+         id,
+         cwd,
+         model,
+         parent_sid,
+         parent_cid,
+         prompt,
+         created_at,
+         updated_at,
+         limits
+       ]) do
+    case Limits.decode(limits) do
+      {:ok, decoded} ->
+        {:ok,
+         Map.put(
+           base_meta([id, cwd, model, parent_sid, parent_cid, prompt, created_at, updated_at]),
+           :limits,
+           decoded
+         )}
+
+      {:error, :invalid_limits} ->
+        {:error, {:invalid_entry, "session limits are not valid"}}
+    end
+  end
+
+  defp base_meta([id, cwd, model, parent_sid, parent_cid, prompt, created_at, updated_at]) do
     %{
       id: id,
       cwd: cwd,

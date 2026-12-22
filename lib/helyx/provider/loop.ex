@@ -59,6 +59,10 @@ defmodule Helyx.Provider.Loop do
       @behaviour Helyx.Provider.Loop
 
       @impl Helyx.Provider
+      def native_tools?, do: false
+      defoverridable native_tools?: 0
+
+      @impl Helyx.Provider
       def init(model, _tools, opts), do: {:ok, Helyx.Provider.Loop.new(__MODULE__, model, opts)}
 
       @impl Helyx.Provider

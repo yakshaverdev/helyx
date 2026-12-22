@@ -3,8 +3,23 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
 
   alias Helyx.Hub.Store.SQLite
 
-  @sched_base %{prompt: "p", every: nil, run: 0, last_at: nil, last_outcome: nil, created_at: 1}
-  @sub_base %{session_id: "S", template: "{{payload}}", label: "", secret: "s", created_at: 1}
+  @sched_base %{
+    prompt: "p",
+    every: nil,
+    run: 0,
+    last_at: nil,
+    last_outcome: nil,
+    created_at: 1,
+    token_id: ""
+  }
+  @sub_base %{
+    session_id: "S",
+    template: "{{payload}}",
+    label: "",
+    secret: "s",
+    created_at: 1,
+    token_id: ""
+  }
 
   defp uid(name), do: name <> String.duplicate("x", 12 - byte_size(name))
   defp user(name), do: %{id: uid(name), name: name, created_at: 1}

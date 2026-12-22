@@ -29,9 +29,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     db
   end
 
-  defp check_v8(path, fun) do
+  defp check_v9(path, fun) do
     {:ok, db} = SQLite.open(path: path)
-    assert Query.one(db, "PRAGMA user_version", []) == {:ok, [8]}
+    assert Query.one(db, "PRAGMA user_version", []) == {:ok, [9]}
     fun.(db)
     :ok = SQLite.close(db)
   end
@@ -57,7 +57,12 @@ defmodule Helyx.Hub.Store.SQLiteTest do
       {4, drop_cols("records", ~w(pinned snoozed_until settled_at archived_at last_read_seq))},
       {5, ["ALTER TABLE projects DROP COLUMN icon"]},
       {6, drop_cols("schedules", ~w(timezone local_time weekdays))},
-      {7, ["DROP INDEX IF EXISTS records_owner_active_all"]}
+      {7, ["DROP INDEX IF EXISTS records_owner_active_all"]},
+      {8,
+       [
+         "ALTER TABLE schedules DROP COLUMN token_id",
+         "ALTER TABLE subscriptions DROP COLUMN token_id"
+       ]}
     ]
 
     for {v, stmts} <- drops, version <= v, sql <- stmts do
@@ -98,6 +103,11 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         run INTEGER NOT NULL DEFAULT 0, delivery_id TEXT, due_at INTEGER, next_try_at INTEGER,
         last_at INTEGER, last_outcome TEXT, created_at INTEGER NOT NULL, subscription_id TEXT
       ) STRICT;
+      CREATE TABLE subscriptions (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL, template TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+        secret TEXT NOT NULL, created_at INTEGER NOT NULL, last_at INTEGER, last_outcome TEXT
+      ) STRICT;
       INSERT INTO users VALUES ('ann', 'ann', 1);
       INSERT INTO records (session_id, owner, cwd, model, active_at, created_at, updated_at)
         VALUES ('OLDxxxxxxxxx', 'ann', '/w', 'fake/echo', 10, 10, 10);
@@ -130,7 +140,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.close(db2)
     :ok = SQLite.close(db1)
 
-    check_v8(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
+    check_v9(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
 
     # In-memory store ends with its connection.
     :ok = SQLite.close(open_mem(["ann"]))
@@ -141,9 +151,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     # Unknown schema version refuses to open.
     bad = Path.join(dir, "bad.db")
     {:ok, raw} = Exqlite.Sqlite3.open(bad)
-    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 9")
+    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 10")
     :ok = Exqlite.Sqlite3.close(raw)
-    assert SQLite.open(path: bad) == {:error, {:store_version, 9}}
+    assert SQLite.open(path: bad) == {:error, {:store_version, 10}}
   end
 
   test "concurrent opens on a brand-new path all succeed", %{tmp_dir: dir} do
@@ -154,14 +164,14 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     for {:ok, db} <- results, do: :ok = SQLite.close(db)
   end
 
-  test "upgrades v2, v3, v4, v5, and v7 stores to v8 preserving data", %{tmp_dir: dir} do
+  test "upgrades v2, v3, v4, v5, and v7 stores to v9 preserving data", %{tmp_dir: dir} do
     ann = user("ann").id
     old = rec("OLDxxxxxxxxx", ann)
 
     p2 = Path.join(dir, "v2.db")
     version_2(p2)
 
-    check_v8(p2, fn db ->
+    check_v9(p2, fn db ->
       assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
       assert {:ok, %{parent_id: nil, parent_kind: nil}} = SQLite.record(db, "OLDxxxxxxxxx")
       assert SQLite.peers(db) == {:ok, []}
@@ -172,7 +182,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
                SQLite.record(db, "NEWxxxxxxxxx")
     end)
 
-    check_v8(downgrade(dir, 3), fn db ->
+    check_v9(downgrade(dir, 3), fn db ->
       assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
       assert SQLite.peers(db) == {:ok, []}
     end)
@@ -183,7 +193,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         :ok = SQLite.update_record(db, "OLDxxxxxxxxx", %{archived: true}, :infinity)
       end)
 
-    check_v8(p4, fn db ->
+    check_v9(p4, fn db ->
       assert {:ok, %{archived: true, archived_at: at, updated_at: at} = row} =
                SQLite.record(db, "OLDxxxxxxxxx")
 
@@ -196,7 +206,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         :ok = SQLite.put_project(db, proj, 64, :infinity)
       end)
 
-    check_v8(p5, fn db ->
+    check_v9(p5, fn db ->
       assert {:ok, [%{id: "Pxxxxxxxxxxx", name: "web", icon: nil}]} = SQLite.projects(db, ann)
       assert :ok = SQLite.update_project(db, ann, "Pxxxxxxxxxxx", %{icon: "globe"}, :infinity)
       assert {:ok, %{name: "web", icon: "globe"}} = SQLite.project(db, ann, "Pxxxxxxxxxxx")
@@ -204,7 +214,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     p7 = downgrade(dir, 7, &(:ok = SQLite.put_record(&1, old, :none, :infinity)))
 
-    check_v8(p7, fn db ->
+    check_v9(p7, fn db ->
       idx = "records_owner_active_all"
       sql = "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?1"
       assert Query.all(db, sql, [idx]) == {:ok, [[idx]]}

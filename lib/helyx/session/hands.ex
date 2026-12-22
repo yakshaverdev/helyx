@@ -105,6 +105,11 @@ defmodule Helyx.Session.Hands do
   @spec taken(pid(), String.t()) :: :ok
   def taken(hands, id), do: GenServer.cast(hands, {:taken, id})
 
+  @doc "Cancels running background tasks matching `ids`, returning any ids already finished in flight."
+  @spec revoke_runs(pid(), [String.t()]) :: {:ok, [String.t()]}
+  def revoke_runs(_hands, []), do: {:ok, []}
+  def revoke_runs(hands, ids), do: GenServer.call(hands, {:revoke_runs, ids}, :infinity)
+
   @doc """
   Removes `disabled` plugin modules from the hands' tool and hook tables and
   cancels any running tasks (tool calls, hooks, sources, background runs) that
@@ -224,6 +229,23 @@ defmodule Helyx.Session.Hands do
     ids = for {_ref, %Entry{turn_id: ^turn_id, kind: {:run, id}}} <- state.tasks, do: id
     {left, state} = End.finish(state, refs, :cancel, state.release_ms, true)
     {:reply, {:revoked, ids, Release.error(left)}, state}
+  end
+
+  defp call({:revoke_runs, ids}, _from, state) do
+    id_set = MapSet.new(ids)
+
+    {refs, killed} =
+      for {ref, %Entry{kind: {:run, id}}} <- state.tasks,
+          MapSet.member?(id_set, id),
+          reduce: {[], MapSet.new()} do
+        {rs, ks} -> {[ref | rs], MapSet.put(ks, id)}
+      end
+
+    {left, state} = End.finish(state, refs, :cancel, state.release_ms, true)
+    Release.error(left)
+    bg = Enum.reduce(ids, state.background, &Background.taken(&2, &1))
+    in_flight = Enum.reject(ids, &MapSet.member?(killed, &1))
+    {:reply, {:ok, in_flight}, %{state | background: bg}}
   end
 
   defp call({:stop, deadline}, _from, state) do
@@ -414,13 +436,15 @@ defmodule Helyx.Session.Hands do
       hooks = state.hooks
 
       context =
-        Map.merge(context, %{
+        context
+        |> Map.merge(%{
           core: state.core,
-          tools: Sources.names(state),
+          tools: filter_tools(Sources.names(state), context),
           source: Sources.pid(state, tool),
           tool: call.name,
           call_id: call.id
         })
+        |> Map.delete(:turn_tools)
 
       {_task, state} =
         spawn_task(state, {:call, call.id}, turn_id, tool, fn ->
@@ -432,6 +456,12 @@ defmodule Helyx.Session.Hands do
       state
     end
   end
+
+  @doc false
+  def filter_tools(names, %{turn_tools: allowed}) when is_list(allowed),
+    do: Enum.filter(names, &(&1 in allowed))
+
+  def filter_tools(names, _context), do: names
 
   @doc false
   def spawn_task(state, kind, turn_id, tool, fun) do

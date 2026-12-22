@@ -141,11 +141,13 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
         do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN #{col}")
 
     :ok = Exqlite.Sqlite3.execute(raw, "DROP INDEX IF EXISTS records_owner_active_all")
+    :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN token_id")
+    :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE subscriptions DROP COLUMN token_id")
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 6")
     :ok = Exqlite.Sqlite3.close(raw)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [8]} = SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [9]} = SQLite.Query.one(db, "PRAGMA user_version", [])
     assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
 
     new = schedule_row("NEW", rule("Asia/Kolkata", "09:00", [1, 5]))

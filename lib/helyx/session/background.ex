@@ -50,6 +50,17 @@ defmodule Helyx.Session.Background do
   @spec start(String.t(), String.t()) :: String.t()
   def start(id, text), do: wrap(id, "started", binary_slice(text, 0, @max_start_bytes))
 
+  @spec started_id(term()) :: String.t() | nil
+  def started_id({_status, text}) when is_binary(text) do
+    case parse(text) do
+      [{id, "started"}] -> id
+      _ -> nil
+    end
+  end
+
+  def started_id({_status, text, _blocks}), do: started_id({:ok, text})
+  def started_id(_other), do: nil
+
   @spec end_message(String.t(), {:ok | :error, String.t()} | {:ok | :error, String.t(), list()}) ::
           Message.t()
   def end_message(id, {status, text, _ui_blocks}), do: end_message(id, {status, text})

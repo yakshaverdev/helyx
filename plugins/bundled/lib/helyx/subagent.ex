@@ -4,17 +4,35 @@ defmodule Helyx.Subagent do
   alias Helyx.{Event, Message, Session}
 
   @doc false
-  @spec run(map(), String.t(), [String.t()], String.t()) ::
+  @spec run(map(), String.t(), [String.t()] | {:exclude, [String.t()]}, String.t()) ::
           {:ok, String.t()} | {:error, String.t() | {:start, term()}}
   def run(context, cwd, tools, prompt) do
-    opts = [
-      model: context.model,
-      cwd: cwd,
-      provider_opts: context.provider_opts,
-      model_context: context.model_context,
-      parent: %{session_id: context.session_id, call_id: context.call_id},
-      tools: tools
-    ]
+    tools_opt =
+      case tools do
+        {:exclude, excluded} ->
+          [exclude_tools: excluded]
+
+        list when is_list(list) ->
+          parent_tools = Map.get(context, :tools)
+
+          scoped =
+            if is_list(parent_tools), do: Enum.filter(list, &(&1 in parent_tools)), else: list
+
+          [tools: scoped]
+      end
+
+    opts =
+      ([
+         model: context.model,
+         cwd: cwd,
+         provider_opts: context.provider_opts,
+         model_context: context.model_context,
+         parent: %{session_id: context.session_id, call_id: context.call_id},
+         permission_mode: context.permission_mode,
+         interaction_mode: context.interaction_mode
+       ] ++ tools_opt)
+      |> maybe_put(:max_output_tokens, context.max_output_tokens)
+      |> maybe_put(:providers, context.providers)
 
     core = context.core
     parent = Session.pid(%Session{id: context.session_id, core: core})
@@ -50,6 +68,9 @@ defmodule Helyx.Subagent do
 
     for {report, child} <- Enum.zip(reports, children), report != {:ok, :ok}, do: child
   end
+
+  defp maybe_put(opts, _key, nil), do: opts
+  defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
   # Spawn a separate owner process to start and stop the child so a kill between start and hold cannot leak it.
   defp start_owner(core, opts, parent) do

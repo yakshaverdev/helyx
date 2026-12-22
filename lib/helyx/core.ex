@@ -91,6 +91,7 @@ defmodule Helyx.Core do
          {:ok, providers} <- providers(table),
          {:ok, ids} <- Helyx.Core.Plugins.provider_ids(providers),
          {:ok, limited} <- Helyx.Core.Plugins.limit_providers(providers),
+         {:ok, native_tools} <- Helyx.Core.Plugins.native_tool_providers(providers),
          {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])),
          :ok <- Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, [])),
          :ok <- check_recall_ms(recall_ms) do
@@ -99,6 +100,7 @@ defmodule Helyx.Core do
         plugins: table,
         provider_ids: ids,
         limit_providers: limited,
+        native_tool_providers: native_tools,
         hooks: hooks,
         disabled_plugins: MapSet.new()
       }
@@ -261,6 +263,42 @@ defmodule Helyx.Core do
       Helyx.Core.PluginState.snapshot!(name)
 
     Enum.reject(limited, &MapSet.member?(disabled, &1))
+  end
+
+  @doc false
+  @spec native_tool_providers(name()) :: [module()]
+  def native_tool_providers(name) do
+    Helyx.Core.PluginState.snapshot!(name).native_tool_providers
+  end
+
+  @doc false
+  @spec resolve_provider(name(), String.t()) ::
+          {:ok, %{module: module(), max_output_tokens?: boolean(), native_tools?: boolean()}}
+          | {:error, {:unknown_provider, String.t()}}
+  def resolve_provider(name, id) do
+    %{
+      provider_ids: ids,
+      limit_providers: limited,
+      native_tool_providers: native,
+      disabled_plugins: disabled
+    } = Helyx.Core.PluginState.snapshot!(name)
+
+    case Map.fetch(ids, id) do
+      {:ok, mod} ->
+        if MapSet.member?(disabled, mod) do
+          {:error, {:unknown_provider, id}}
+        else
+          {:ok,
+           %{
+             module: mod,
+             max_output_tokens?: mod in limited,
+             native_tools?: mod in native
+           }}
+        end
+
+      :error ->
+        {:error, {:unknown_provider, id}}
+    end
   end
 
   @doc false

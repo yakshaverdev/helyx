@@ -21,7 +21,8 @@ defmodule Helyx.Hub.Subscriptions do
         secret: secret(),
         created_at: System.os_time(:second),
         last_at: nil,
-        last_outcome: nil
+        last_outcome: nil,
+        token_id: auth.token || ""
       }
 
       with :ok <- mod.put_subscription(db, row, @per_session, @per_user, deadline),

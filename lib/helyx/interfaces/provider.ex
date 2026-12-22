@@ -89,6 +89,15 @@ defmodule Helyx.Provider do
   @callback id() :: String.t()
   @callback ids() :: [String.t(), ...]
   @callback max_output_tokens?() :: boolean()
+
+  @doc """
+  Optional. Whether the provider runs native tools outside Helyx's tool
+  registry. Defaults to `true` (fail-closed) when omitted so providers that do
+  not explicitly enforce Helyx `tools:` restrictions are refused for
+  tool-restricted sessions. Model providers using `Helyx.Provider.Loop` define
+  `false` automatically.
+  """
+  @callback native_tools?() :: boolean()
   @callback release(
               handles :: [term()],
               mode :: :deliver | :cancel,
@@ -104,5 +113,5 @@ defmodule Helyx.Provider do
               | {:stop, reason :: term(), term()}
               | {:stop, reason :: term(), [action()], term()}
 
-  @optional_callbacks id: 0, ids: 0, release: 3, max_output_tokens?: 0
+  @optional_callbacks id: 0, ids: 0, release: 3, max_output_tokens?: 0, native_tools?: 0
 end

@@ -71,7 +71,7 @@ defmodule Helyx.Tool.SessionSend do
   defp send_text(env, id, text, disposition) do
     params = %{"session" => id, "text" => text}
 
-    with :ok <- Helyx.Hub.authorize(env.hub, env.user, disposition, params),
+    with :ok <- Helyx.Hub.authorize(env.hub, env.user, disposition, params, token: env.token),
          {:ok, session} <- loaded(env, id) do
       sent(env, id, text, disposition, session)
     else
@@ -80,16 +80,13 @@ defmodule Helyx.Tool.SessionSend do
   end
 
   defp sent(env, id, text, disposition, session) do
+    opts = Coordinator.send_opts(env, limits: true)
+
     result =
       Helyx.Send.text(
         session,
-        &Session.send_text(
-          &1,
-          String.to_existing_atom(disposition),
-          text,
-          Coordinator.origin(env)
-        ),
-        fn -> Helyx.Hub.resume(env.hub, env.user, id) end
+        &Session.send_text(&1, String.to_existing_atom(disposition), text, opts),
+        fn -> Helyx.Hub.resume(env.hub, env.user, id, token: env.token) end
       )
 
     case result do
@@ -103,6 +100,6 @@ defmodule Helyx.Tool.SessionSend do
 
     if Session.pid(session),
       do: {:ok, session},
-      else: Helyx.Hub.resume(env.hub, env.user, id)
+      else: Helyx.Hub.resume(env.hub, env.user, id, token: env.token)
   end
 end

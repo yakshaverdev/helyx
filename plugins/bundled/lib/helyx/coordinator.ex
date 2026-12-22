@@ -10,10 +10,18 @@ defmodule Helyx.Coordinator do
     context = Helyx.Tool.context()
 
     with {:ok, hub} <- hub(context.core),
-         {:ok, user} <- owner(hub, context.session_id) do
-      {:ok, %{context: context, hub: hub, user: user, core: context.core}}
+         {:ok, token} <- turn_token(Map.get(context, :grants, [])),
+         {:ok, %{user: user, token: token}} <- owner(hub, context.session_id, token) do
+      {:ok, %{context: context, hub: hub, user: user, token: token, core: context.core}}
     end
   end
+
+  defp turn_token([]), do: {:ok, nil}
+  defp turn_token([token]) when is_binary(token), do: {:ok, token}
+  defp turn_token([:provider]), do: {:error, "provider-origin turns have no user grant"}
+
+  defp turn_token(_multiple),
+    do: {:error, "this turn combines multiple tokens, so coordinator tools cannot run"}
 
   def hub(core) do
     case Application.get_env(:helyx_plugins, :coordinator_hubs, %{}) do
@@ -23,10 +31,10 @@ defmodule Helyx.Coordinator do
     end
   end
 
-  defp owner(hub, session_id) do
-    case Helyx.Hub.actor(hub, session_id) do
-      {:ok, user} ->
-        {:ok, user}
+  defp owner(hub, session_id, token) do
+    case actor_auth(hub, session_id, token) do
+      {:ok, auth} ->
+        {:ok, auth}
 
       {:error, :session_not_found} ->
         {:error, "this session acts for no user: start or resume it through the Hub"}
@@ -34,6 +42,12 @@ defmodule Helyx.Coordinator do
       {:error, reason} ->
         {:error, "the user of this session is not known: " <> text(reason)}
     end
+  end
+
+  defp actor_auth(hub, session_id, token) do
+    Helyx.Hub.call(hub, {:actor_auth, session_id, token})
+  catch
+    :exit, _reason -> {:error, :timeout}
   end
 
   def mode(name) do
@@ -79,17 +93,32 @@ defmodule Helyx.Coordinator do
       cwd = if worktree, do: Worktree.cwd(worktree), else: folder
       model = opts[:model] || mode_opts[:model] || env.context.model
 
-      start_opts = [
-        cwd: cwd,
-        model: model,
-        model_context: mode_opts[:model_context],
-        tools: mode_opts[:tools],
-        thread_of: env.context.session_id
-      ]
+      tools =
+        case {Map.get(env.context, :tools_restricted?, false), mode_opts[:tools]} do
+          {true, nil} -> Map.get(env.context, :tools, [])
+          {true, mode_tools} -> Enum.filter(mode_tools, &(&1 in Map.get(env.context, :tools, [])))
+          {false, mode_tools} -> mode_tools
+        end
+
+      start_opts =
+        [
+          cwd: cwd,
+          model: model,
+          model_context: mode_opts[:model_context],
+          tools: tools,
+          permission_mode: Map.get(env.context, :permission_mode, :full_access),
+          interaction_mode: Map.get(env.context, :interaction_mode, :default),
+          thread_of: env.context.session_id
+        ]
+        |> maybe_put(:max_output_tokens, Map.get(env.context, :max_output_tokens))
+        |> maybe_put(:providers, Map.get(env.context, :providers))
 
       {:ok, %{cwd: cwd, model: model, start_opts: start_opts, worktree: worktree}}
     end
   end
+
+  defp maybe_put(opts, _key, nil), do: opts
+  defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
   defp create_worktree(nil, _folder, _opts), do: {:ok, nil}
 
@@ -97,6 +126,8 @@ defmodule Helyx.Coordinator do
     do: Worktree.create(folder, worktree["branch"], worktree["base"], Keyword.take(opts, [:hold]))
 
   def start_session(env, start_opts) do
+    start_opts = maybe_put(start_opts, :token, Map.get(env, :token))
+
     case Helyx.Hub.start_session(env.hub, env.user, start_opts) do
       {:ok, session} -> {:ok, session}
       {:error, reason} -> {:error, "the session did not start: " <> text(reason)}
@@ -119,6 +150,28 @@ defmodule Helyx.Coordinator do
         id: Helyx.Sessions.child_id(env.context.session_id, env.context.call_id)
       }
     ]
+
+  def send_opts(env, opts \\ []) do
+    origin(env)
+    |> maybe_put(:grant, Map.get(env, :token))
+    |> maybe_put(:limits, if(opts[:limits], do: work_limits(env)))
+  end
+
+  def work_limits(%{context: ctx}) do
+    [
+      permission_mode: Map.get(ctx, :permission_mode, :full_access),
+      interaction_mode: Map.get(ctx, :interaction_mode, :default)
+    ]
+    |> maybe_put(:max_output_tokens, Map.get(ctx, :max_output_tokens))
+    |> maybe_put(:providers, Map.get(ctx, :providers))
+    |> maybe_put(
+      :tools,
+      if(Map.get(ctx, :tools_restricted?, false), do: Map.get(ctx, :tools, []))
+    )
+  end
+
+  def text(:limits_exceeded),
+    do: "the target session allows more than this session may grant"
 
   def text(:too_many_sessions),
     do: "you run as many sessions as you may; wait for one to end or stop one"

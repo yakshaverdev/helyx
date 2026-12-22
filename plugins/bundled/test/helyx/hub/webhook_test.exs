@@ -44,7 +44,13 @@ defmodule Helyx.Hub.WebhookTest do
     do: post(context, path, body, [{"x-hub-signature-256", sign(secret, body)}])
 
   defp subscribed(context, fields \\ %{}) do
-    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+    {:ok, session} =
+      Helyx.Sessions.start(context.core,
+        cwd: File.cwd!(),
+        model: "fake/echo",
+        permission_mode: :supervised
+      )
+
     base = %{"session" => session.id, "prompt" => "Webhook data:\n{{payload}}"}
 
     {:ok, %{subscription: subscription} = created} =
@@ -240,7 +246,14 @@ defmodule Helyx.Hub.WebhookTest do
     block = %ToolCall{id: "c1", name: "block", arguments: %{"to" => Atom.to_string(@blocker)}}
 
     :ok = Fake.script(context.core, model, [["first done"], [block]])
-    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/#{model}")
+
+    {:ok, session} =
+      Helyx.Sessions.start(context.core,
+        cwd: File.cwd!(),
+        model: "fake/#{model}",
+        permission_mode: :supervised
+      )
+
     params = %{"session" => session.id, "prompt" => "{{payload}}"}
 
     {:ok, %{subscription: subscription, secret: secret, path: path}} =
@@ -300,7 +313,8 @@ defmodule Helyx.Hub.WebhookTest do
       next_try_at: old,
       last_at: nil,
       last_outcome: nil,
-      created_at: old
+      created_at: old,
+      token_id: ""
     }
 
     :ok = in_hub(context.hub, & &1.store.put_delivery(&1.db, late, 16, 60, 3_600, old, :infinity))

@@ -165,6 +165,8 @@ defmodule Helyx.Tool.SessionDelegate do
     watch = %DelegateWatcher{
       hub: env.hub,
       user: env.user,
+      token: env.token,
+      limits: Coordinator.work_limits(env),
       core: env.core,
       parent_id: env.context.session_id,
       child_id: session.id,
@@ -187,8 +189,8 @@ defmodule Helyx.Tool.SessionDelegate do
   defp prompt(env, session, watcher, text) do
     params = %{"session" => session.id, "text" => text}
 
-    with :ok <- Helyx.Hub.authorize(env.hub, env.user, "prompt", params),
-         :ok <- Session.prompt(session, text, Coordinator.origin(env)) do
+    with :ok <- Helyx.Hub.authorize(env.hub, env.user, "prompt", params, token: env.token),
+         :ok <- Session.prompt(session, text, Coordinator.send_opts(env)) do
       {:ok, session}
     else
       {:error, reason} ->

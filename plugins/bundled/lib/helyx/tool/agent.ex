@@ -49,9 +49,14 @@ defmodule Helyx.Tool.Agent do
       context = Helyx.Tool.context()
 
       # Subagents have no interactive user (`question`) and open no tool sources (`tool_search`).
-      tools = context.tools -- [name(), "question", "tool_search"]
+      excluded = [name(), "question", "tool_search"]
 
-      case Helyx.Subagent.run(context, cwd, tools, args["prompt"]) do
+      tools_spec =
+        if context.tools_restricted?,
+          do: context.tools -- excluded,
+          else: {:exclude, excluded}
+
+      case Helyx.Subagent.run(context, cwd, tools_spec, args["prompt"]) do
         {:error, {:start, reason}} -> {:error, start_error(reason)}
         result -> result
       end

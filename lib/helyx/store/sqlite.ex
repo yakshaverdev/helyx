@@ -3,7 +3,7 @@ defmodule Helyx.Store.Sqlite do
 
   alias Exqlite.Sqlite3
 
-  @schema_version 3
+  @schema_version 4
   @sidecars ["-wal", "-shm", "-journal"]
 
   @pragmas """
@@ -95,6 +95,15 @@ defmodule Helyx.Store.Sqlite do
     WHERE type = 'message' AND json_extract(payload, '$.id') IS NOT NULL;
 
   PRAGMA user_version = 3;
+  """
+
+  # Version 4: persist non-secret session execution limits (tools, modes, token
+  # cap, provider allowlist). Existing v3 rows keep NULL (unrestricted unless
+  # narrowed by the resuming caller).
+  @limits_sql """
+  ALTER TABLE sessions ADD COLUMN limits TEXT;
+
+  PRAGMA user_version = 4;
   """
 
   @stmt_specs [
@@ -364,6 +373,11 @@ defmodule Helyx.Store.Sqlite do
   defp migrate(db, 2) do
     with :ok <- transaction(db, fn -> Sqlite3.execute(db, @message_id_index_sql) end),
          do: migrate(db, 3)
+  end
+
+  defp migrate(db, 3) do
+    with :ok <- transaction(db, fn -> Sqlite3.execute(db, @limits_sql) end),
+         do: migrate(db, 4)
   end
 
   defp migrate(_db, @schema_version), do: :ok

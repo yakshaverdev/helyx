@@ -31,7 +31,8 @@ defmodule Helyx.Hub.Schedules do
         last_at: nil,
         last_outcome: nil,
         created_at: System.os_time(:second),
-        subscription_id: nil
+        subscription_id: nil,
+        token_id: auth.token || ""
       }
 
       with :ok <- mod.put_schedule(db, row, @per_session, @per_user, deadline), do: {:ok, row}
