@@ -7,16 +7,21 @@ defmodule CodingAgent.Node.RegistryTest do
   @info %{name: "Phone", kind: :device, tools: [@tool]}
 
   setup do
-    registry = start_supervised!({Registry, name: nil})
-    %{registry: registry}
+    %{registry: start_supervised!({Registry, name: nil})}
   end
 
   defp handler(fun) do
-    spawn(fn ->
-      receive do
-        {:helyx_node_invoke, ref, from, tool, args} -> fun.(ref, from, tool, args)
-      end
-    end)
+    pid = spawn(fn -> loop(fun) end)
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    pid
+  end
+
+  defp loop(fun) do
+    receive do
+      {:helyx_node_invoke, ref, from, tool, args} ->
+        fun.(ref, from, tool, args)
+        loop(fun)
+    end
   end
 
   defp wait_until(fun) do
@@ -26,85 +31,67 @@ defmodule CodingAgent.Node.RegistryTest do
     end
   end
 
-  test "registers, lists, fetches, and unregisters", %{registry: registry} do
-    assert :ok = Registry.register(registry, "phone", @info)
-    assert :ok = Registry.register(registry, "box-1", %{@info | name: "Box", kind: :server})
+  test "registers, lists, fetches, unregisters, and rejects invalid input", %{registry: reg} do
+    assert :ok = Registry.register(reg, "phone", @info)
+    assert :ok = Registry.register(reg, "box-1", %{@info | name: "Box", kind: :server})
 
     assert [%{id: "box-1", kind: :server}, %{id: "phone", name: "Phone", tools: [@tool]}] =
-             Registry.list(registry)
+             Registry.list(reg)
 
-    assert {:ok, %{id: "phone", connected_at: %DateTime{}}} = Registry.fetch(registry, "phone")
+    assert {:ok, %{id: "phone", connected_at: %DateTime{}}} = Registry.fetch(reg, "phone")
+    assert :ok = Registry.unregister(reg, "phone")
+    assert Registry.fetch(reg, "phone") == :error
+    assert [%{id: "box-1"}] = Registry.list(reg)
 
-    assert :ok = Registry.unregister(registry, "phone")
-    assert :error = Registry.fetch(registry, "phone")
-    assert [%{id: "box-1"}] = Registry.list(registry)
+    long_id = String.duplicate("a", 65)
+
+    for {label, id, info, expected} <- [
+          {"space in id", "bad id", @info, {:error, :invalid_node_id}},
+          {"overlong id", long_id, @info, {:error, :invalid_node_id}},
+          {"bad kind", "x", %{name: "X", kind: :other, tools: []}, {:error, :invalid_info}},
+          {"bad tool", "x", %{@info | tools: [%{name: "t"}]}, {:error, :invalid_tools}}
+        ] do
+      assert Registry.register(reg, id, info) == expected, label
+    end
   end
 
-  test "rejects invalid ids and info", %{registry: registry} do
-    assert {:error, :invalid_node_id} = Registry.register(registry, "bad id", @info)
+  test "monitors handlers on exit and demonitors on re-register", %{registry: reg} do
+    stopper = fn -> spawn(fn -> receive do: (:stop -> :ok) end) end
 
-    assert {:error, :invalid_node_id} =
-             Registry.register(registry, String.duplicate("a", 65), @info)
-
-    assert {:error, :invalid_info} =
-             Registry.register(registry, "x", %{name: "X", kind: :other, tools: []})
-
-    assert {:error, :invalid_tools} =
-             Registry.register(registry, "x", %{@info | tools: [%{name: "t"}]})
-  end
-
-  test "removes a node when its handler exits", %{registry: registry} do
-    pid = spawn(fn -> receive do: (:stop -> :ok) end)
-    :ok = Registry.register(registry, "phone", @info, pid)
+    pid = stopper.()
+    :ok = Registry.register(reg, "phone", @info, pid)
     send(pid, :stop)
-    wait_until(fn -> Registry.fetch(registry, "phone") == :error end)
-  end
+    wait_until(fn -> Registry.fetch(reg, "phone") == :error end)
 
-  test "re-registering replaces the entry and its monitor", %{registry: registry} do
-    old = spawn(fn -> receive do: (:stop -> :ok) end)
-    :ok = Registry.register(registry, "phone", @info, old)
-    :ok = Registry.register(registry, "phone", %{@info | name: "New"})
-
-    send(old, :stop)
+    old = stopper.()
+    :ok = Registry.register(reg, "phone", @info, old)
+    :ok = Registry.register(reg, "phone", %{@info | name: "New"})
     ref = Process.monitor(old)
+    send(old, :stop)
     assert_receive {:DOWN, ^ref, :process, _, _}
-
-    assert {:ok, %{name: "New"}} = Registry.fetch(registry, "phone")
+    assert {:ok, %{name: "New"}} = Registry.fetch(reg, "phone")
   end
 
-  test "invokes a tool on a node", %{registry: registry} do
-    pid =
+  test "invokes tools and reports errors", %{registry: reg} do
+    echo =
       handler(fn ref, from, "echo", %{"text" => text} ->
         send(from, {:helyx_node_result, ref, {:ok, text}})
       end)
 
-    :ok = Registry.register(registry, "phone", @info, pid)
+    :ok = Registry.register(reg, "phone", @info, echo)
+    :ok = Registry.register(reg, "crash", @info, handler(fn _, _, _, _ -> exit(:boom) end))
+    slow = handler(fn _, _, _, _ -> Process.sleep(:infinity) end)
+    :ok = Registry.register(reg, "slow", @info, slow)
 
-    assert {:ok, "hi"} = Registry.invoke(registry, "phone", "echo", %{"text" => "hi"})
-  end
-
-  test "returns errors for unknown nodes and tools", %{registry: registry} do
-    :ok = Registry.register(registry, "phone", @info)
-    assert {:error, :unknown_node} = Registry.invoke(registry, "tablet", "echo", %{})
-    assert {:error, :unknown_tool} = Registry.invoke(registry, "phone", "nope", %{})
-  end
-
-  test "returns :node_disconnected when the handler crashes", %{registry: registry} do
-    pid = handler(fn _ref, _from, _tool, _args -> exit(:boom) end)
-    :ok = Registry.register(registry, "phone", @info, pid)
-
-    assert {:error, :node_disconnected} =
-             Registry.invoke(registry, "phone", "echo", %{}, timeout_ms: 5_000)
-  end
-
-  test "returns :timeout when the handler does not answer", %{registry: registry} do
-    pid = handler(fn _ref, _from, _tool, _args -> Process.sleep(:infinity) end)
-    :ok = Registry.register(registry, "phone", @info, pid)
-
-    assert {:error, :timeout} = Registry.invoke(registry, "phone", "echo", %{}, timeout_ms: 20)
-  end
-
-  test "returns :not_running without a registry" do
-    assert {:error, :not_running} = Registry.invoke(:no_such_registry, "phone", "echo", %{})
+    for {label, target, id, tool, opts, expected} <- [
+          {"ok", reg, "phone", "echo", [], {:ok, "hi"}},
+          {"unknown node", reg, "tablet", "echo", [], {:error, :unknown_node}},
+          {"unknown tool", reg, "phone", "nope", [], {:error, :unknown_tool}},
+          {"disconnect", reg, "crash", "echo", [], {:error, :node_disconnected}},
+          {"timeout", reg, "slow", "echo", [timeout_ms: 20], {:error, :timeout}},
+          {"not running", :no_such_registry, "phone", "echo", [], {:error, :not_running}}
+        ] do
+      assert Registry.invoke(target, id, tool, %{"text" => "hi"}, opts) == expected, label
+    end
   end
 end

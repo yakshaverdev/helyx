@@ -5,26 +5,20 @@ defmodule CodingAgent.Tool.NodeInvokeTest do
   alias CodingAgent.Tool.NodeInvoke
 
   @tool %{name: "echo", description: "Echo the text", parameters: %{"type" => "object"}}
+  @phone %{name: "Phone", kind: :device, tools: [@tool]}
 
   setup do
-    registry = start_supervised!({Registry, name: nil})
-    %{registry: registry}
+    %{registry: start_supervised!({Registry, name: nil})}
   end
 
-  test "lists connected nodes and their tools", %{registry: registry} do
-    assert {:ok, "no connected nodes"} =
-             NodeInvoke.run(%{"action" => "list"}, "/", registry: registry)
-
-    :ok = Registry.register(registry, "phone", %{name: "Phone", kind: :device, tools: [@tool]})
-    :ok = Registry.register(registry, "box", %{name: "Box", kind: :server, tools: []})
-
-    assert {:ok, text} = NodeInvoke.run(%{"action" => "list"}, "/", registry: registry)
-
-    assert text ==
-             "box (server, Box):\n  (no tools)\nphone (device, Phone):\n  - echo: Echo the text"
+  defp invoke(id, tool, extra \\ %{}) do
+    Map.merge(%{"action" => "invoke", "node_id" => id, "tool" => tool}, extra)
   end
 
-  test "invokes a tool on a node", %{registry: registry} do
+  test "lists connected nodes and invokes advertised tools", %{registry: reg} do
+    list = %{"action" => "list"}
+    assert NodeInvoke.run(list, "/", registry: reg) == {:ok, "no connected nodes"}
+
     pid =
       spawn(fn ->
         receive do
@@ -33,50 +27,38 @@ defmodule CodingAgent.Tool.NodeInvokeTest do
         end
       end)
 
-    :ok =
-      Registry.register(registry, "phone", %{name: "Phone", kind: :device, tools: [@tool]}, pid)
+    :ok = Registry.register(reg, "phone", @phone, pid)
+    :ok = Registry.register(reg, "box", %{name: "Box", kind: :server, tools: []})
 
-    args = %{
-      "action" => "invoke",
-      "node_id" => "phone",
-      "tool" => "echo",
-      "arguments" => %{"text" => "hi"}
-    }
+    assert {:ok, text} = NodeInvoke.run(list, "/", registry: reg)
 
-    assert {:ok, "echo: hi"} = NodeInvoke.run(args, "/", registry: registry)
+    assert text ==
+             "box (server, Box):\n  (no tools)\nphone (device, Phone):\n  - echo: Echo the text"
+
+    args = invoke("phone", "echo", %{"arguments" => %{"text" => "hi"}})
+    assert NodeInvoke.run(args, "/", registry: reg) == {:ok, "echo: hi"}
   end
 
-  test "returns clean errors", %{registry: registry} do
-    :ok = Registry.register(registry, "phone", %{name: "Phone", kind: :device, tools: [@tool]})
-    invoke = &NodeInvoke.run(%{"action" => "invoke", "node_id" => &1, "tool" => &2}, "/", &3)
+  test "returns clean errors for invoke and invalid actions", %{registry: reg} do
+    crasher = spawn(fn -> receive do: ({:helyx_node_invoke, _, _, _, _} -> exit(:boom)) end)
+    :ok = Registry.register(reg, "phone", @phone)
+    :ok = Registry.register(reg, "drop", @phone, crasher)
 
-    assert {:error, "node_invoke: unknown node"} = invoke.("tablet", "echo", registry: registry)
+    opts = [registry: reg]
+    timeout = [registry: reg, timeout_ms: 20]
+    missing = [registry: :no_such_registry]
 
-    assert {:error, "node_invoke: the node does not advertise this tool"} =
-             invoke.("phone", "x", registry: registry)
+    for {label, args, run_opts, msg} <- [
+          {"unknown node", invoke("tablet", "echo"), opts, "unknown node"},
+          {"unknown tool", invoke("phone", "x"), opts, "the node does not advertise this tool"},
+          {"timeout", invoke("phone", "echo"), timeout, "the node did not answer in time"},
+          {"disconnect", invoke("drop", "echo"), opts, "the node disconnected"},
+          {"not running", invoke("phone", "echo"), missing, "the node registry is not running"},
+          {"missing args", %{"action" => "invoke"}, opts, "invoke needs node_id and tool"}
+        ] do
+      assert NodeInvoke.run(args, "/", run_opts) == {:error, "node_invoke: " <> msg}, label
+    end
 
-    assert {:error, "node_invoke: the node did not answer in time"} =
-             invoke.("phone", "echo", registry: registry, timeout_ms: 20)
-
-    assert {:error, "node_invoke: the node registry is not running"} =
-             invoke.("phone", "echo", registry: :no_such_registry)
-
-    assert {:error, "node_invoke: invoke needs node_id and tool"} =
-             NodeInvoke.run(%{"action" => "invoke"}, "/", registry: registry)
-
-    assert {:error, "node_invoke: " <> _} =
-             NodeInvoke.run(%{"action" => "drop"}, "/", registry: registry)
-  end
-
-  test "reports a disconnect during invoke", %{registry: registry} do
-    pid = spawn(fn -> receive do: ({:helyx_node_invoke, _, _, _, _} -> exit(:boom)) end)
-
-    :ok =
-      Registry.register(registry, "phone", %{name: "Phone", kind: :device, tools: [@tool]}, pid)
-
-    assert {:error, "node_invoke: the node disconnected"} =
-             NodeInvoke.run(%{"action" => "invoke", "node_id" => "phone", "tool" => "echo"}, "/",
-               registry: registry
-             )
+    assert {:error, "node_invoke: " <> _} = NodeInvoke.run(%{"action" => "drop"}, "/", opts)
   end
 end
