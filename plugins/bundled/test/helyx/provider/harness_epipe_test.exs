@@ -6,70 +6,63 @@ defmodule Helyx.Provider.HarnessEpipeTest do
   # PATH is global, so the module is not async.
   use ExUnit.Case, async: false
 
-  import Helyx.Test.CodexFake, only: [j: 1, thread: 1, start: 1]
+  import Helyx.Test.CodexFake, only: [j: 1, start: 1, thread: 1]
   import Helyx.Test.OSHelpers
 
   alias Helyx.Provider.{ClaudeCode, Codex}
   alias Helyx.Session
+  alias Helyx.Test.Events
 
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
     bin = Path.join(dir, "bin")
     File.mkdir_p!(bin)
-    perl = Path.join(bin, "perl")
+    real_perl = System.find_executable("perl")
+    sleep_file = Path.join(dir, "sleep")
 
-    File.write!(perl, """
-    #!/bin/sh
-    #{System.find_executable("perl")} -e 'setpgrp(0, 0); exec "sleep", 30' </dev/null &
-    echo $! > #{Path.join(dir, "sleep")}
-    exec #{System.find_executable("perl")} "$@"
+    program(bin, "perl", """
+    #{real_perl} -e 'setpgrp(0, 0); exec "sleep", 30' </dev/null &
+    echo $! > #{sleep_file}
+    exec #{real_perl} "$@"
     """)
 
-    File.chmod!(perl, 0o755)
     path = System.get_env("PATH")
     System.put_env("PATH", bin <> ":" <> path)
-    on_exit(fn -> System.put_env("PATH", path) end)
 
     on_exit(fn ->
-      System.cmd("kill", ["-KILL", wait_for_pid(Path.join(dir, "sleep"))])
+      System.put_env("PATH", path)
+      System.cmd("kill", ["-KILL", wait_for_pid(sleep_file)])
     end)
 
     %{bin: bin, dir: dir}
   end
 
   defp program(bin, name, script) do
-    File.write!(Path.join(bin, name), "#!/bin/sh\n" <> script)
-    File.chmod!(Path.join(bin, name), 0o755)
+    path = Path.join(bin, name)
+    File.write!(path, "#!/bin/sh\n" <> script)
+    File.chmod!(path, 0o755)
   end
 
-  # Polls the port queue every 10 ms, for at least `ms`: the BEAM has no
-  # event for bytes that wait in a port's driver queue.
-  defp kill_when_queued(watchdog, ms \\ Helyx.Test.Events.wait_ms())
-
-  defp kill_when_queued(_watchdog, ms) when ms <= 0, do: flunk("the port queue stayed empty")
-
-  defp kill_when_queued(watchdog, ms) do
-    if Enum.any?(Port.list(), &queued?(&1, watchdog)) do
-      System.cmd("kill", ["-KILL", watchdog])
-    else
-      Process.sleep(10)
-      kill_when_queued(watchdog, ms - 10)
-    end
+  # Polls the port queue every 10 ms: the BEAM has no event for bytes waiting
+  # in a port's driver queue.
+  defp kill_when_queued(watchdog) do
+    os_pid = String.to_integer(watchdog)
+    check = fn -> Enum.any?(Port.list(), &queued?(&1, os_pid)) end
+    Events.wait_until(check, Events.wait_ms(), "the port queue stayed empty")
+    System.cmd("kill", ["-KILL", watchdog])
   end
 
-  defp queued?(port, watchdog) do
-    Port.info(port, :os_pid) == {:os_pid, String.to_integer(watchdog)} and
+  defp queued?(port, os_pid) do
+    Port.info(port, :os_pid) == {:os_pid, os_pid} and
       match?({:queue_size, n} when n > 0, Port.info(port, :queue_size))
   end
 
-  # The generic failure path (#390): the fake codex stops its watchdog,
-  # then answers `initialize`, and `thread/start` again and again: the
-  # answers before the request are not due and are dropped. So the
-  # `turn/start` line with the prompt waits in the port's queue. The test kills the watchdog
-  # only: the queued bytes get `EPIPE`, the port closes with `:epipe`, and
-  # its exit signal ends the provider process. The session fails the turn
-  # and lives on, and the hands' release ends the program group (ADR 0004).
+  # The generic failure path (#390): the fake codex stops its watchdog, then
+  # answers `initialize`, and `thread/start` repeatedly (early answers are
+  # dropped), so `turn/start` waits in the port's queue. Killing only the
+  # watchdog triggers EPIPE, ending the provider process; the session fails
+  # the turn and lives on, and release kills the program group (ADR 0004).
   test "a write to a dead watchdog ends the provider process and fails the turn",
        %{bin: bin, dir: dir} do
     init = j(%{id: 1, result: %{userAgent: "fake", platformOs: "macos"}})
@@ -92,17 +85,14 @@ defmodule Helyx.Provider.HarnessEpipeTest do
     group = wait_for_pid(Path.join(dir, "group"))
     kill_when_queued(wait_for_pid(Path.join(dir, "watchdog")))
 
-    assert List.last(Helyx.Test.Events.collect_until(:turn_end)).data.error ==
-             inspect({:task_exit, :epipe})
-
+    assert List.last(Events.collect_until(:turn_end)).data.error == inspect({:task_exit, :epipe})
     assert Process.alive?(Session.pid(session))
     assert group_gone_within?(group)
   end
 
-  # The provider process does not trap exits: an abort while the start at
-  # the first turn waits for the hold of the command group ends it at once.
-  # The name holds no quote: `tmp_dir` puts it in the path that the fake
-  # perl of `setup` holds unquoted.
+  # The provider process does not trap exits: an abort while the start at the
+  # first turn waits for the command group hold ends it at once. The test name
+  # holds no quote: `tmp_dir` embeds it in the unquoted fake perl path above.
   test "Claude Code: a shutdown of the hands during the start ends the harness at once",
        %{bin: bin} do
     program(bin, "claude", "exec sleep 30\n")

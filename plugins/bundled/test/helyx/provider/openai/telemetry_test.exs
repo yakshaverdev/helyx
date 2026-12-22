@@ -5,6 +5,8 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
   # telemetry handler is global.
   use ExUnit.Case, async: false
 
+  alias Plug.Conn
+
   defmodule Gateway do
     @moduledoc false
     use Helyx.Provider.OpenAI,
@@ -17,48 +19,30 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
 
   @event [:helyx, :provider, :attempt]
   @keys [:attempt, :decision, :error, :model, :provider, :status, :wait_ms]
+  @ok_sse ~s(data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n) <>
+            "data: [DONE]\n\n"
 
   setup do
     System.put_env("OPENCODE_API_KEY", "test-key")
-    on_exit(fn -> System.delete_env("OPENCODE_API_KEY") end)
-    on_exit(fn -> Application.delete_env(:helyx_plugins, :openai_req_options) end)
-
-    test = self()
     id = {__MODULE__, System.unique_integer([:positive])}
+    :ok = :telemetry.attach(id, @event, &__MODULE__.send_attempt/4, %{test: self()})
 
-    :ok = :telemetry.attach(id, @event, &__MODULE__.send_attempt/4, %{test: test})
-
-    on_exit(fn -> :telemetry.detach(id) end)
-    :ok
+    on_exit(fn ->
+      :telemetry.detach(id)
+      System.delete_env("OPENCODE_API_KEY")
+      Application.delete_env(:helyx_plugins, :openai_req_options)
+    end)
   end
 
   @doc false
   def send_attempt(event, measurements, metadata, %{test: test}),
     do: send(test, {:attempt, event, measurements, metadata})
 
-  defp context, do: %Helyx.Context{messages: [Helyx.Message.user("hi")]}
+  defp ok,
+    do: &(&1 |> Conn.put_resp_content_type("text/event-stream") |> Conn.send_resp(200, @ok_sse))
 
-  defp sse(chunks) do
-    Enum.map_join(chunks, fn
-      chunk when is_binary(chunk) -> "data: #{chunk}\n\n"
-      chunk -> "data: #{JSON.encode!(chunk)}\n\n"
-    end)
-  end
-
-  defp ok do
-    events = [
-      %{choices: [%{delta: %{content: "ok"}, finish_reason: "stop"}]},
-      "[DONE]"
-    ]
-
-    &(&1
-      |> Plug.Conn.put_resp_content_type("text/event-stream")
-      |> Plug.Conn.send_resp(200, sse(events)))
-  end
-
-  defp error_reply(status, headers) do
-    &(&1 |> Plug.Conn.merge_resp_headers(headers) |> Plug.Conn.send_resp(status, "busy"))
-  end
+  defp err(status, headers \\ []),
+    do: &(&1 |> Conn.merge_resp_headers(headers) |> Conn.send_resp(status, "busy"))
 
   # Answers attempt n with the nth handler, and later attempts with the last.
   defp sequence(handlers) do
@@ -72,20 +56,51 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
     )
   end
 
-  # The events of a stream, in order: the measurement and the metadata of
-  # each.
-  defp attempt do
-    assert_receive {:attempt, @event, measurements, metadata}
-    {measurements, metadata}
+  defp run_stream(handlers, opts \\ []) do
+    model = opts[:model] || "m"
+    ctx = opts[:context] || %Helyx.Context{messages: [Helyx.Message.user("hi")]}
+    sequence(handlers)
+    {:ok, stream} = Gateway.stream(model, ctx, session_id: "s")
+    {Enum.to_list(stream), drain_attempts()}
   end
 
-  test "a 200 emits one event: the first attempt, the status, the decision, and the time" do
-    sequence([ok()])
+  defp drain_attempts do
+    receive do
+      {:attempt, @event, measurements, metadata} -> [{measurements, metadata} | drain_attempts()]
+    after
+      0 -> []
+    end
+  end
 
-    assert {:ok, stream} = Gateway.stream("kimi-k2", context(), session_id: "s")
-    assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
+  defp assert_stream(events, :ok, label) do
+    assert match?([{:text_delta, "ok"}, {:done, _}], events), label
+  end
 
-    assert {%{duration: duration}, metadata} = attempt()
+  defp assert_stream(events, :error, label), do: assert(match?([{:error, _}], events), label)
+  defp assert_stream(events, {:exact, want}, label), do: assert(events == want, label)
+
+  defp assert_case(label, handlers, outcome, expected) do
+    {events, attempts} = run_stream(handlers)
+    assert_stream(events, outcome, "#{label}: #{inspect(events)}")
+    assert length(attempts) == length(expected), "#{label}: #{inspect(attempts)}"
+
+    for {{meas, meta}, want} <- Enum.zip(attempts, expected) do
+      ctx = "#{label} attempt #{want.attempt}: #{inspect({meas, meta})}"
+      assert match?(%{duration: d} when is_integer(d) and d >= 0, meas), ctx
+      assert Map.keys(meas) == [:duration], ctx
+      assert meta |> Map.keys() |> Enum.sort() == @keys, ctx
+      assert Map.take(meta, Map.keys(want)) == want, ctx
+    end
+  end
+
+  test "200 emits duration, exact seven-key metadata, and never leaks prompt content" do
+    marker = "marker-#{System.unique_integer([:positive])}"
+    ctx = %Helyx.Context{system: marker, messages: [Helyx.Message.user(marker)]}
+
+    {events, [{%{duration: duration}, metadata}]} =
+      run_stream([ok()], model: "kimi-k2", context: ctx)
+
+    assert [{:text_delta, "ok"}, {:done, _}] = events
     assert is_integer(duration) and duration >= 0
 
     assert metadata == %{
@@ -97,100 +112,40 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
              decision: :ok,
              wait_ms: nil
            }
-  end
 
-  test "a 429 with a server wait, then a 200: a wait event and then the attempt after it" do
-    sequence([error_reply(429, [{"retry-after-ms", "1"}]), ok()])
-
-    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
-    assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
-
-    assert {_measurements, first} = attempt()
-    assert first.attempt == 0
-    assert first.status == 429
-    assert first.error == nil
-    assert first.decision == :wait
-    assert first.wait_ms == 1
-
-    assert {_measurements, second} = attempt()
-    assert second.attempt == 1
-    assert second.status == 200
-    assert second.decision == :ok
-    assert second.wait_ms == nil
-  end
-
-  test "a server wait over the limit ends the turn, and the event says too_long" do
-    sequence([error_reply(429, [{"retry-after-ms", "60001"}])])
-
-    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
-    assert Enum.to_list(stream) == [{:error, {:retry_after_over_limit, 429, 60_001}}]
-
-    assert {_measurements, metadata} = attempt()
-    assert metadata.attempt == 0
-    assert metadata.status == 429
-    assert metadata.decision == :too_long
-    assert metadata.wait_ms == 60_001
-  end
-
-  test "four 503 answers: four events, and the last one gives up on attempt 3" do
-    sequence([error_reply(503, [{"retry-after-ms", "0"}])])
-
-    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
-    assert [{:error, _reason}] = Enum.to_list(stream)
-
-    events = for _ <- 1..4, do: attempt()
-
-    assert Enum.map(events, fn {_measurements, metadata} ->
-             {metadata.attempt, metadata.status}
-           end) ==
-             [{0, 503}, {1, 503}, {2, 503}, {3, 503}]
-
-    assert for({_measurements, metadata} <- events, do: metadata.decision) ==
-             [:wait, :wait, :wait, :give_up]
-
-    assert List.last(events) |> elem(1) |> Map.fetch!(:wait_ms) == nil
-  end
-
-  test "a 400 is not retried, and the event says fail" do
-    sequence([error_reply(400, [])])
-
-    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
-    assert [{:error, _reason}] = Enum.to_list(stream)
-
-    assert {_measurements, metadata} = attempt()
-    assert metadata.status == 400
-    assert metadata.error == nil
-    assert metadata.decision == :fail
-    assert metadata.wait_ms == nil
-  end
-
-  test "a transport error, then a 200: no status, the reason, and a wait" do
-    sequence([&Req.Test.transport_error(&1, :econnrefused), ok()])
-
-    assert {:ok, stream} = Gateway.stream("m", context(), session_id: "s")
-    assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
-
-    assert {_measurements, first} = attempt()
-    assert first.attempt == 0
-    assert first.status == nil
-    assert first.error == :econnrefused
-    assert first.decision == :wait
-
-    assert {_measurements, second} = attempt()
-    assert second.attempt == 1
-    assert second.decision == :ok
-  end
-
-  test "the metadata holds the seven keys of the contract and no content of the call" do
-    marker = "marker-#{System.unique_integer([:positive])}"
-    context = %Helyx.Context{system: marker, messages: [Helyx.Message.user(marker)]}
-    sequence([ok()])
-
-    assert {:ok, stream} = Gateway.stream("kimi-k2", context, session_id: "s")
-    assert [{:text_delta, "ok"}, {:done, _}] = Enum.to_list(stream)
-
-    assert {_measurements, metadata} = attempt()
     assert metadata |> Map.keys() |> Enum.sort() == @keys
     refute metadata |> inspect() |> String.contains?(marker)
+  end
+
+  test "retries, server waits, give-up, failures, and transport errors emit decisions" do
+    assert_case("429 then 200", [err(429, [{"retry-after-ms", "1"}]), ok()], :ok, [
+      %{attempt: 0, status: 429, error: nil, decision: :wait, wait_ms: 1},
+      %{attempt: 1, status: 200, error: nil, decision: :ok, wait_ms: nil}
+    ])
+
+    assert_case(
+      "429 too_long",
+      [err(429, [{"retry-after-ms", "60001"}])],
+      {:exact, [{:error, {:retry_after_over_limit, 429, 60_001}}]},
+      [%{attempt: 0, status: 429, error: nil, decision: :too_long, wait_ms: 60_001}]
+    )
+
+    waits = for i <- 0..2, do: %{attempt: i, status: 503, decision: :wait}
+
+    assert_case(
+      "503 give_up",
+      [err(503, [{"retry-after-ms", "0"}])],
+      :error,
+      waits ++ [%{attempt: 3, status: 503, decision: :give_up, wait_ms: nil}]
+    )
+
+    assert_case("400 fail", [err(400)], :error, [
+      %{attempt: 0, status: 400, error: nil, decision: :fail, wait_ms: nil}
+    ])
+
+    assert_case("transport error", [&Req.Test.transport_error(&1, :econnrefused), ok()], :ok, [
+      %{attempt: 0, status: nil, error: :econnrefused, decision: :wait},
+      %{attempt: 1, status: 200, error: nil, decision: :ok, wait_ms: nil}
+    ])
   end
 end

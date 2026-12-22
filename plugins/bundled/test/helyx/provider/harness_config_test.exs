@@ -8,16 +8,18 @@ defmodule Helyx.Provider.HarnessConfigTest do
 
   alias Helyx.Message
   alias Helyx.Provider.{ClaudeCode, Codex}
+  alias Helyx.Usage
 
   @moduletag :tmp_dir
 
-  defp models(config) do
-    Application.put_env(:helyx_plugins, :models, config)
+  setup do
     on_exit(fn -> Application.delete_env(:helyx_plugins, :models) end)
   end
 
+  defp put_models(config), do: Application.put_env(:helyx_plugins, :models, config)
+
   test "a bad entry fails the start of the session with its key", %{tmp_dir: tmp} do
-    models(%{"codex/m" => [context_window: 0], "claude-code/m" => [prices: [input: 1]]})
+    put_models(%{"codex/m" => [context_window: 0], "claude-code/m" => [prices: [input: 1]]})
 
     assert Codex.init("m", [], cwd: tmp) ==
              {:error, {:bad_config, [:models, "codex/m", :context_window]}}
@@ -30,61 +32,43 @@ defmodule Helyx.Provider.HarnessConfigTest do
     setup {Helyx.Test.CodexFake, :setup_fake}
 
     # The fake's notification has no `modelContextWindow`: 12 input and 7
-    # output tokens.
-    test "with config, the usage of the message has the window and the cost, kind :list",
+    # output tokens. Each notification needs a map `params` with a string
+    # thread id and the running turn's id (research note); any other shape
+    # leaves cost nil.
+    test "applies window and :list cost from config and drops cost on malformed usage lines",
          %{bin: bin} = ctx do
       prices = [input: 2.0, output: 10.0]
-      models(%{"codex/gpt-6-luna" => [context_window: 475_000, prices: prices]})
+      put_models(%{"codex/gpt-6-luna" => [context_window: 475_000, prices: prices]})
       fresh(bin, 1, tid(), reply(tid(), "Hi."))
 
-      [%Message{role: :user}, %Message{role: :assistant, usage: usage}] =
-        messages(prompt(start(ctx), "go"))
+      session = start(ctx)
 
-      assert %Helyx.Usage{input: 12, output: 7, context_window: 475_000, cost_kind: :list} =
-               usage
+      [%Message{role: :user}, %Message{role: :assistant, usage: priced}] =
+        messages(prompt(session, "go"))
 
-      assert_in_delta usage.cost, (12 * 2.0 + 7 * 10.0) / 1_000_000, 1.0e-12
-    end
+      Helyx.Test.SessionFile.stop(session)
 
-    # Each notification has a map `params` with a string thread id
-    # (research note). A usage line of any other shape is a call in no sum.
-    test "a usage line with no readable thread id makes the cost nil", %{bin: bin} = ctx do
-      models(%{"codex/gpt-6-luna" => [prices: [input: 2.0, output: 10.0]]})
-      usage = %{turnId: "turn1", tokenUsage: %{last: %{inputTokens: 1000, outputTokens: 5}}}
+      assert %Usage{input: 12, output: 7, context_window: 475_000, cost_kind: :list} = priced
+      assert_in_delta priced.cost, (12 * 2.0 + 7 * 10.0) / 1_000_000, 1.0e-12
+
+      put_models(%{"codex/gpt-6-luna" => [prices: prices]})
       method = "thread/tokenUsage/updated"
-
-      lines = [
-        %{method: method, params: usage},
-        %{method: method, params: Map.put(usage, :threadId, nil)},
-        %{method: method, params: Map.put(usage, :threadId, 42)},
-        %{method: method, params: Map.put(usage, :threadId, "")},
-        %{method: method},
-        %{method: method, params: nil},
-        %{method: method, params: [usage]}
-      ]
-
-      for {line, n} <- Enum.with_index(lines, 1) do
-        fresh(bin, n, tid(), [j(line) | reply(tid(), "Hi.")])
-
-        [_user, %Message{role: :assistant, usage: usage}] = messages(prompt(start(ctx), "go"))
-        assert %Helyx.Usage{input: 12, output: 7, cost: nil, cost_kind: nil} = usage
-      end
-    end
-
-    # Each usage notification has the running turn's id (research note).
-    test "a usage notification with no running turn id makes the cost nil",
-         %{bin: bin} = ctx do
-      models(%{"codex/gpt-6-luna" => [prices: [input: 2.0, output: 10.0]]})
       last = %{inputTokens: 1000, outputTokens: 5}
+      u = %{turnId: "turn1", tokenUsage: %{last: last}}
 
-      for {turn_id, n} <- Enum.with_index([nil, 7, "turnX"], 1) do
-        stray =
-          note(tid(), "thread/tokenUsage/updated", %{turnId: turn_id, tokenUsage: %{last: last}})
+      bad_params = [u, nil, [u]] ++ Enum.map([nil, 42, ""], &Map.put(u, :threadId, &1))
+      bad_thread = [%{method: method} | for(p <- bad_params, do: %{method: method, params: p})]
 
-        fresh(bin, n, tid(), [stray | reply(tid(), "Hi.")])
+      bad_turns =
+        for id <- [nil, 7, "turnX"],
+            do: note(tid(), method, %{turnId: id, tokenUsage: %{last: last}})
 
-        [_user, %Message{role: :assistant, usage: usage}] = messages(prompt(start(ctx), "go"))
-        assert %Helyx.Usage{input: 12, output: 7, cost: nil, cost_kind: nil} = usage
+      for {line, n} <- Enum.with_index(Enum.map(bad_thread, &j/1) ++ bad_turns, 2) do
+        fresh(bin, n, tid(), [line | reply(tid(), "Hi.")])
+        session = start(ctx)
+        [_user, %Message{role: :assistant, usage: got}] = messages(prompt(session, "go"))
+        Helyx.Test.SessionFile.stop(session)
+        assert match?(%Usage{input: 12, output: 7, cost: nil, cost_kind: nil}, got), line
       end
     end
   end
