@@ -3,6 +3,8 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
   # and `Helyx.ProductSupervisor.reload_module/2` sets global compiler options.
   use ExUnit.Case, async: false
 
+  @moduletag :integration
+
   alias Helyx.Product.Scaffold
   alias Helyx.ProductSupervisor
   alias Helyx.Test.WireClient

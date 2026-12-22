@@ -3,14 +3,15 @@
 # includes them, as the merge gate of `/orchestrate` does (#295).
 # One cap for every wait that must happen, `assert_receive` and the support
 # helpers alike (`Helyx.Test.Events.wait_ms/0`). Only a failing test waits
-# this long, so it is far above any delay that load makes: the precommit
-# runs every project with Dialyzer and Credo at once (#295). A wait that
-# must not happen keeps its own stated margin.
+# this long, so it is far above any transient load delay. A wait that must
+# not happen keeps its own stated margin.
+# Disable ANSI escapes in captured logs so tests pass identically inside a PTY.
+Application.put_env(:logger, :default_formatter, colors: [enabled: false])
+
 slow? = System.get_env("HELYX_SLOW") == "1"
-exclude = if slow?, do: [], else: [:slow]
-# `:cargo` tests run the Rust client kit against a live server of this VM.
-# A machine with no Rust toolchain cannot build it, so they are excluded there.
-exclude = if System.find_executable("cargo"), do: exclude, else: [:cargo | exclude]
+# `:integration` (real external toolchains) and `:cargo` (live Rust cross-stack)
+# stay out of default local runs; PR CI passes `--include integration --include cargo`.
+exclude = if slow?, do: [:integration, :cargo], else: [:slow, :integration, :cargo]
 # The fast tier checks each property with fewer cases than the default 100.
 unless slow?, do: Application.put_env(:stream_data, :max_runs, 25)
 

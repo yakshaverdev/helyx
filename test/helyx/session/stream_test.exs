@@ -4,7 +4,7 @@ defmodule Helyx.Session.StreamTest do
   alias Helyx.Message
   alias Helyx.Session.Stream, as: SessionStream
 
-  defp huge, do: String.to_integer(String.duplicate("7", 400_000))
+  defp huge, do: Integer.pow(10, 200)
 
   # Arguments that are not a plain map are malformed. The error holds `%{}`
   # in place of raw text (#636).

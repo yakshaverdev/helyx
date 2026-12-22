@@ -6,6 +6,7 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
   alias Helyx.Product.Scaffold
 
   @moduletag :tmp_dir
+  @moduletag :integration
 
   test "safe mode blocks product tools in new, cached, and in-flight sessions while keeping chat and bare tools active on the same Core",
        %{tmp_dir: dir} do

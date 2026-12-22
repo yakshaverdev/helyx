@@ -5,6 +5,7 @@ defmodule CodingAgent.WebSocketWorktreeTest do
   use ExUnit.Case, async: false
 
   @moduletag :tmp_dir
+  @moduletag :integration
 
   alias Helyx.Provider.Fake
   alias Helyx.Test.WireClient, as: Client

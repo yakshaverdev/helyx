@@ -2,6 +2,7 @@ defmodule Helyx.CheckpointTest do
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir
+  @moduletag :integration
 
   alias Helyx.Checkpoint
 

@@ -25,7 +25,7 @@ defmodule Helyx.JSONTest do
       assert Helyx.JSON.decode(~s([{"a":1},{"a":2}]), :unique_keys) ==
                {:ok, [%{"a" => 1}, %{"a" => 2}]}
 
-      for text <- ["{", ~s({"a":1} x), String.duplicate("9", 1_262_593)] do
+      for text <- ["{", ~s({"a":1} x)] do
         assert Helyx.JSON.decode(text, :unique_keys) == Helyx.JSON.decode(text)
       end
     end

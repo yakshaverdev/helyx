@@ -187,6 +187,7 @@ defmodule Helyx.Product.ScaffoldTest do
 
     # Compiles the generated code into this VM and boots its application: the
     # same check as `mix test` in the product, with no dependency fetch.
+    @tag :integration
     test "the product compiles and boots the bare Core and the product supervisor",
          %{tmp_dir: dir} do
       name = "scaffold_smoke_#{System.unique_integer([:positive])}"

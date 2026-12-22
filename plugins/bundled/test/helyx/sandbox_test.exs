@@ -1107,6 +1107,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     end
   end
 
+  @tag :integration
   test "live OS sandbox enforces write boundaries, masks credentials, and preserves /tmp files",
        %{tmp_dir: dir} do
     if sandbox_ready?() do
@@ -1221,6 +1222,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     end
   end
 
+  @tag :integration
   test "live OS sandbox protects .git/hooks, .git/config, and .helyx/safe_mode while allowing git commit in normal repos",
        %{tmp_dir: dir} do
     if sandbox_ready?() and System.find_executable("git") do
@@ -1307,6 +1309,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     end
   end
 
+  @tag :integration
   test "live OS sandbox allows git add and git commit inside a git worktree while protecting hooks, config, and .git pointer file",
        %{tmp_dir: dir} do
     if sandbox_ready?() and System.find_executable("git") do
