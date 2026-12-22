@@ -1,6 +1,5 @@
 defmodule Helyx.Client.Wire.UIBlocksTest do
-  # The decode of the UI blocks of the wire in the client of the TUI
-  # (`docs/features/wire-protocol.md`, `docs/features/ui-blocks.md`).
+  # Wire decoding of UI blocks (`docs/features/wire-protocol.md`, `docs/features/ui-blocks.md`).
   use ExUnit.Case, async: true
 
   alias Helyx.Client.Wire.Decode
@@ -10,7 +9,6 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
 
   @call %Message.ToolCall{id: "c1", name: "bash", arguments: %{}}
   @block %{"kind" => "progress", "text" => "1 of 3", "done" => 1, "of" => 3}
-  # A kind that no client knows, with nested fields: the client takes it.
   @unknown %{
     "kind" => "future_kind",
     "text" => "a \"plan\"\né",
@@ -26,8 +24,8 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
 
   defp calls, do: %Message{role: :assistant, id: "a1", content: [@call], stop_reason: :tool_use}
 
-  defp snapshot(messages, ui_blocks),
-    do: %Snapshot{
+  defp snapshot(messages, ui_blocks) do
+    %Snapshot{
       instance_id: "i1",
       seq: 3,
       messages: messages,
@@ -39,65 +37,52 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
       context: nil,
       ui_blocks: ui_blocks
     }
+  end
 
   defp wire(value), do: value |> JSON.encode!() |> JSON.decode!()
+  defp wire_event(ev), do: wire(Wire.event(ev))
 
-  defp subscribe(snapshot_json),
-    do:
-      Decode.result("subscribe", %{
-        "ok" => true,
-        "result" => %{"sub" => "1", "snapshot" => snapshot_json}
-      })
+  defp subscribe(snap_json) do
+    res = %{"ok" => true, "result" => %{"sub" => "1", "snapshot" => snap_json}}
+    Decode.result("subscribe", res)
+  end
 
   defp shown(block, call_id \\ "c1"),
-    do: wire(Wire.event(event(:ui_block, %{call_id: call_id, key: "p", block: block})))
+    do: wire_event(event(:ui_block, %{call_id: call_id, key: "p", block: block}))
 
-  test "the ui_block event decodes as it was, with a call id and with null, of any kind" do
+  test "decodes valid ui_block events, tool result ui_blocks, and snapshots" do
     for call_id <- ["c1", nil], block <- [@block, @unknown] do
-      event = event(:ui_block, %{call_id: call_id, key: "p", block: block})
-      assert Decode.event(wire(Wire.event(event))) == {:ok, event}
+      ev = event(:ui_block, %{call_id: call_id, key: "p", block: block})
+      assert Decode.event(wire_event(ev)) == {:ok, ev}
     end
-  end
 
-  test "the ui_blocks of a tool result decode as they were; a missing key is none" do
     for blocks <- [[], [@block], [@unknown | List.duplicate(@block, 7)]] do
-      event = event(:tool_execution_end, %{message: result(blocks)})
-      assert Decode.event(wire(Wire.event(event))) == {:ok, event}
+      ev = event(:tool_execution_end, %{message: result(blocks)})
+      assert Decode.event(wire_event(ev)) == {:ok, ev}
     end
 
-    # An empty list on the wire, which the server leaves out, is no blocks.
-    empty =
-      put_in(
-        wire(Wire.event(event(:tool_execution_end, %{message: result([])}))),
-        ["data", "message", "ui_blocks"],
-        []
-      )
+    empty_ev = wire_event(event(:tool_execution_end, %{message: result([])}))
+    empty_wire = put_in(empty_ev, ["data", "message", "ui_blocks"], [])
+    assert {:ok, %Event{data: %{message: %Message{ui_blocks: []}}}} = Decode.event(empty_wire)
 
-    assert {:ok, %Event{data: %{message: %Message{ui_blocks: []}}}} = Decode.event(empty)
-  end
-
-  test "the snapshot ui_blocks and its messages decode as they were" do
-    shown = [
+    shown_blocks = [
       %{call_id: "c1", key: "p", block: @block},
       %{call_id: nil, key: "plan", block: @unknown}
     ]
 
-    for snapshot <- [
-          snapshot([calls()], shown),
+    for snap <- [
+          snapshot([calls()], shown_blocks),
           snapshot([calls(), result([@block])], []),
           snapshot([], [])
         ] do
-      assert subscribe(wire(Wire.snapshot(snapshot))) == {:ok, {:ok, snapshot, "1"}}
+      assert subscribe(wire(Wire.snapshot(snap))) == {:ok, {:ok, snap, "1"}}
     end
-
-    assert subscribe(Map.delete(wire(Wire.snapshot(snapshot([], []))), "ui_blocks")) == :error
-
-    broken = %{wire(Wire.snapshot(snapshot([], []))) | "ui_blocks" => [%{"key" => "p"}]}
-    assert subscribe(broken) == :error
   end
 
-  test "a broken ui_block event is a contract break; the kind is not read for its meaning" do
+  test "rejects malformed ui_block events, message ui_blocks, and snapshot ui_blocks" do
     good = shown(@block)
+    ok_res = wire_event(event(:tool_execution_end, %{message: result([@block])}))
+    start = wire_event(event(:message_start, %{message: calls()}))
 
     for broken <- [
           shown(%{@block | "kind" => 1}),
@@ -111,68 +96,56 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
           put_in(good, ["data", "key"], String.duplicate("k", 65)),
           put_in(good, ["data", "call_id"], 1),
           update_in(good["data"], &Map.delete(&1, "call_id")),
-          update_in(good["data"], &Map.delete(&1, "block"))
-        ] do
-      assert Decode.event(broken) == :error, inspect(broken)
-    end
-
-    assert {:ok, %Event{}} = Decode.event(shown(%{@block | "kind" => String.duplicate("k", 64)}))
-
-    assert {:ok, %Event{}} =
-             Decode.event(put_in(good, ["data", "key"], String.duplicate("é", 32)))
-  end
-
-  test "ui_blocks on a message that is not a tool result, not a list, or over 8 is a contract break" do
-    ok = wire(Wire.event(event(:tool_execution_end, %{message: result([@block])})))
-    start = wire(Wire.event(event(:message_start, %{message: calls()})))
-
-    for broken <- [
-          put_in(ok, ["data", "message", "ui_blocks"], List.duplicate(@block, 9)),
-          put_in(ok, ["data", "message", "ui_blocks"], @block),
-          put_in(ok, ["data", "message", "ui_blocks"], [%{"text" => "t"}]),
+          update_in(good["data"], &Map.delete(&1, "block")),
+          put_in(ok_res, ["data", "message", "ui_blocks"], List.duplicate(@block, 9)),
+          put_in(ok_res, ["data", "message", "ui_blocks"], @block),
+          put_in(ok_res, ["data", "message", "ui_blocks"], [%{"text" => "t"}]),
           put_in(start, ["data", "message", "ui_blocks"], [@block])
         ] do
       assert Decode.event(broken) == :error, inspect(broken)
     end
 
-    assert {:ok, %Event{}} =
-             Decode.event(put_in(ok, ["data", "message", "ui_blocks"], List.duplicate(@block, 8)))
+    # Upper bounds that must pass: 64-byte kind/key and 8 tool-result blocks.
+    for valid <- [
+          shown(%{@block | "kind" => String.duplicate("k", 64)}),
+          put_in(good, ["data", "key"], String.duplicate("é", 32)),
+          put_in(ok_res, ["data", "message", "ui_blocks"], List.duplicate(@block, 8))
+        ] do
+      assert match?({:ok, %Event{}}, Decode.event(valid)), inspect(valid)
+    end
+
+    base_snap = wire(Wire.snapshot(snapshot([], [])))
+    assert subscribe(Map.delete(base_snap, "ui_blocks")) == :error
+    assert subscribe(%{base_snap | "ui_blocks" => [%{"key" => "p"}]}) == :error
   end
 
-  # Core cuts a block over the bound, so a block of 65,537 bytes of JSON on
-  # the wire is a contract break; one of 65,536 bytes passes.
-  test "a block at the byte bound passes, and one byte over it is a contract break" do
+  test "enforces block byte size and integer digit bounds" do
     base = %{"kind" => "k", "text" => ""}
     room = UIBlock.max_bytes() - byte_size(JSON.encode!(base))
-    # Each newline is two bytes of JSON.
-    at = %{
-      base
-      | "text" => String.duplicate("\n", div(room, 2)) <> String.duplicate("a", rem(room, 2))
-    }
-
+    # Each newline encodes as two bytes in JSON.
+    text = String.duplicate("\n", div(room, 2)) <> String.duplicate("a", rem(room, 2))
+    at = %{base | "text" => text}
     assert byte_size(JSON.encode!(at)) == UIBlock.max_bytes()
-    over = %{at | "text" => at["text"] <> "a"}
 
-    assert {:ok, %Event{}} = Decode.event(shown(at))
-    assert Decode.event(shown(over)) == :error
-  end
+    assert match?({:ok, %Event{}}, Decode.event(shown(at)))
+    assert Decode.event(shown(%{at | "text" => text <> "a"})) == :error
 
-  # Core admits no integer of more than 100 digits in a block (ADR 0011 §2).
-  # The frame decode of the client takes integers of up to 1,024 digits, so
-  # a 101-digit one reaches the decoder, which refuses it as Core would.
-  test "an integer of 101 digits in a block passes the frame decode and is a contract break" do
-    for {digits, taken?} <- [{100, true}, {101, false}] do
-      n = Integer.pow(10, digits - 1)
+    # 100-digit ints pass; 101-digit ints pass Frame.decode but fail UIBlock check (ADR 0011 §2).
+    for {digits, taken?} <- [{100, true}, {101, false}],
+        n = Integer.pow(10, digits - 1),
+        value <- [n, -n, [%{"n" => n}]] do
+      frame = %{"type" => "event", "sub" => "1", "event" => shown(%{@block | "done" => value})}
+      assert {:frame, %{"event" => decoded}} = Frame.decode(JSON.encode!(frame), nil, :outbound)
 
-      for value <- [n, -n, [%{"n" => n}]] do
-        frame = %{"type" => "event", "sub" => "1", "event" => shown(%{@block | "done" => value})}
-        assert {:frame, %{"event" => decoded}} = Frame.decode(JSON.encode!(frame), nil, :outbound)
-        assert match?({:ok, %Event{}}, Decode.event(decoded)) == taken?, "#{digits} digits"
+      if taken? do
+        assert match?({:ok, %Event{}}, Decode.event(decoded)), "#{digits} digits"
+      else
+        assert Decode.event(decoded) == :error, "#{digits} digits"
       end
     end
 
-    # Past the 1,024 digits of the frame decode, the frame itself is refused.
-    frame = ~s({"type":"event","sub":"1","event":{"n":#{String.duplicate("9", 1025)}}})
-    assert Frame.decode(frame, nil, :outbound) == {:close, 4400}
+    # Past the 1,024-digit frame bound, Frame.decode itself refuses the frame.
+    over_frame = ~s({"type":"event","sub":"1","event":{"n":#{String.duplicate("9", 1_025)}}})
+    assert Frame.decode(over_frame, nil, :outbound) == {:close, 4400}
   end
 end

@@ -1,11 +1,9 @@
 defmodule Helyx.Client.WireFixturesTest do
-  # The server frames of the conformance fixtures against `Helyx.Client.Wire`
-  # (`test/fixtures/wire/README.md`). Fold cases run against `Helyx.TUI.ViewModel`
-  # in `plugins/tui/test/helyx/tui/wire_folds_test.exs`.
+  # Server frames of the conformance fixtures (`test/fixtures/wire/README.md`).
+  # Fold cases run in `plugins/tui/test/helyx/tui/wire_folds_test.exs`.
   use ExUnit.Case, async: true
 
-  import Helyx.Test.WireClient,
-    only: [fake_server: 1, fake_upgrade: 1, fake_challenge: 1, server_frame: 3, client_frame: 1]
+  import Helyx.Test.WireClient
 
   alias Helyx.Client.Wire
   alias Helyx.Client.Wire.Connection
@@ -15,41 +13,19 @@ defmodule Helyx.Client.WireFixturesTest do
   alias Helyx.Transport.WebSocket
 
   @loopback {127, 0, 0, 1}
+  @stopped %{"type" => "session_end", "sub" => "0", "reason" => "stopped"}
 
   setup_all do
-    %{frames: WireFixtures.load("server_frames.json")}
+    frames = WireFixtures.load("server_frames.json")
+    snap? = &match?(%{"expect" => "valid", "frame" => %{"result" => %{"snapshot" => _}}}, &1)
+    %{frames: frames, snapshot: Enum.find(frames["res"], snap?)["frame"]}
   end
 
   defp text(frame), do: server_frame(1, 1, JSON.encode!(frame))
+  defp with_id(%{"type" => "res"} = res, id), do: %{res | "id" => id}
+  defp with_id(frame, _id), do: frame
+  defp connect(port), do: Wire.connect(@loopback, port, fn -> "token" end, Events.wait_ms())
 
-  test "each handshake gets its result", %{frames: frames} do
-    for handshake <- frames["handshake"] do
-      %{"name" => name, "frames" => [first | rest], "expect" => expect} =
-        WireFixtures.keys!(handshake, ~w(name frames expect), [])
-
-      port =
-        fake_server(fn socket ->
-          fake_upgrade(socket)
-          :ok = :gen_tcp.send(socket, text(first))
-          # The hello, or the close of a client that refused the first frame.
-          _hello_or_closed = :gen_tcp.recv(socket, 0, Events.wait_ms())
-          _sent_or_closed = :gen_tcp.send(socket, Enum.map(rest, &text/1))
-          Process.sleep(:infinity)
-        end)
-
-      result = Wire.connect(@loopback, port, fn -> "token" end, Events.wait_ms())
-
-      case expect do
-        "welcome" -> assert {:ok, _socket, _ws} = result, name
-        "broken" -> assert {:error, :broken} = result, name
-        %{"refused" => protocol} -> assert {:error, {:refused, ^protocol}} = result, name
-      end
-    end
-  end
-
-  # A fake server that passes the handshake, reads one request, and sends
-  # `frames`, each `res` with the id of that request; a connection of the
-  # test to it.
   defp served(frames) do
     port =
       fake_server(fn socket ->
@@ -62,25 +38,53 @@ defmodule Helyx.Client.WireFixturesTest do
         Process.sleep(:infinity)
       end)
 
-    {:ok, socket, ws} = Wire.connect(@loopback, port, fn -> "token" end, Events.wait_ms())
+    {:ok, socket, ws} = connect(port)
     Connection.open(socket, ws)
   end
 
-  defp with_id(%{"type" => "res"} = res, id), do: %{res | "id" => id}
-  defp with_id(frame, _id), do: frame
+  defp subscribe_served(frames, name) do
+    {:ok, conn, ref} = served(frames)
+    res = Connection.subscribe(conn, "s1")
+    assert match?({:ok, %Snapshot{}, "0"}, res), name
+    {:ok, %Snapshot{}, sub} = res
+    {conn, ref, sub}
+  end
 
-  # The request of `op` that the client of the TUI sends.
-  defp request(conn, "subscribe", %{"result" => %{"replay" => _}}),
+  defp send_op(conn, "subscribe", %{"result" => %{"replay" => _}}),
     do: Connection.subscribe(conn, "s1", after: %{instance_id: "i1", seq: 4})
 
-  defp request(conn, "subscribe", _res), do: Connection.subscribe(conn, "s1")
-  defp request(conn, "start", _res), do: Connection.start(conn, cwd: "/", model: "fake/echo")
-  defp request(conn, "resume", _res), do: Connection.resume(conn, id: "AAAAAAAAAAAA")
-  defp request(conn, "sessions.saved", _res), do: Connection.list_saved(conn)
-  defp request(conn, "steer", _res), do: Connection.steer(conn, "s1", "hi")
+  defp send_op(conn, "subscribe", _res), do: Connection.subscribe(conn, "s1")
+  defp send_op(conn, "start", _res), do: Connection.start(conn, cwd: "/", model: "fake/echo")
+  defp send_op(conn, "resume", _res), do: Connection.resume(conn, id: "AAAAAAAAAAAA")
+  defp send_op(conn, "sessions.saved", _res), do: Connection.list_saved(conn)
+  defp send_op(conn, "steer", _res), do: Connection.steer(conn, "s1", "hi")
 
   defp assert_broken(conn, ref, name) do
     assert_receive {:DOWN, ^ref, :process, ^conn, {:shutdown, :broken}}, Events.wait_ms(), name
+  end
+
+  test "each handshake gets its result", %{frames: frames} do
+    for hs <- frames["handshake"] do
+      %{"name" => name, "frames" => [first | rest], "expect" => expect} =
+        WireFixtures.keys!(hs, ~w(name frames expect), [])
+
+      port =
+        fake_server(fn socket ->
+          fake_upgrade(socket)
+          :ok = :gen_tcp.send(socket, text(first))
+          _ = :gen_tcp.recv(socket, 0, Events.wait_ms())
+          _ = :gen_tcp.send(socket, Enum.map(rest, &text/1))
+          Process.sleep(:infinity)
+        end)
+
+      result = connect(port)
+
+      case expect do
+        "welcome" -> assert match?({:ok, _socket, _ws}, result), name
+        "broken" -> assert result == {:error, :broken}, name
+        %{"refused" => protocol} -> assert result == {:error, {:refused, protocol}}, name
+      end
+    end
   end
 
   test "each reply is taken or is a contract break", %{frames: frames} do
@@ -89,7 +93,7 @@ defmodule Helyx.Client.WireFixturesTest do
         WireFixtures.keys!(res, ~w(name op frame expect), [])
 
       {:ok, conn, ref} = served([frame])
-      result = request(conn, op, frame)
+      result = send_op(conn, op, frame)
 
       case expect do
         "valid" ->
@@ -105,57 +109,41 @@ defmodule Helyx.Client.WireFixturesTest do
     end
   end
 
-  # The subscribe reply of each event and session_end case: the first valid
-  # snapshot of the fixtures, whose sub is "0".
-  defp snapshot_res(frames) do
-    Enum.find(
-      frames["res"],
-      &match?(%{"expect" => "valid", "frame" => %{"result" => %{"snapshot" => _}}}, &1)
-    )["frame"]
-  end
+  test "each subscribed event and session_end matches its fixture expectation", %{
+    frames: frames,
+    snapshot: snapshot
+  } do
+    wait = Events.wait_ms()
 
-  test "each event is taken, ignored, or a contract break", %{frames: frames} do
-    for event <- frames["event"] do
+    cases =
+      Enum.map(frames["event"], &{:event, &1}) ++
+        Enum.map(frames["session_end"], &{:session_end, &1})
+
+    for {kind, item} <- cases do
       %{"name" => name, "frame" => frame, "expect" => expect} =
-        WireFixtures.keys!(event, ~w(name frame expect), [])
+        WireFixtures.keys!(item, ~w(name frame expect), [])
 
-      ended = %{"type" => "session_end", "sub" => "0", "reason" => "stopped"}
-      {:ok, conn, ref} = served([snapshot_res(frames), frame, ended])
-      assert {:ok, %Snapshot{}, "0"} = Connection.subscribe(conn, "s1"), name
+      extra = if kind == :event, do: [frame, @stopped], else: [frame]
+      {conn, ref, sub} = subscribe_served([snapshot | extra], name)
 
-      case expect do
-        "valid" ->
-          assert_receive {:helyx_event, _sub, %Event{}}, Events.wait_ms(), name
-          assert_receive {:helyx_end, "0", :stopped}, Events.wait_ms(), name
+      case {kind, expect} do
+        {:event, "valid"} ->
+          assert_receive {:helyx_event, _sub, %Event{}}, wait, name
+          assert_receive {:helyx_end, "0", :stopped}, wait, name
 
-        # The session_end after it shows that the connection took it.
-        "ignored" ->
-          assert_receive {:helyx_end, "0", :stopped}, Events.wait_ms(), name
+        {:event, "ignored"} ->
+          assert_receive {:helyx_end, "0", :stopped}, wait, name
           refute_received {:helyx_event, _sub, _event}, name
 
-        "broken" ->
+        {:event, "broken"} ->
           assert_broken(conn, ref, name)
           refute_received {:helyx_event, _sub, _event}, name
-      end
 
-      Process.exit(conn, :kill)
-    end
-  end
-
-  test "each session_end ends its subscription or is a contract break", %{frames: frames} do
-    for session_end <- frames["session_end"] do
-      %{"name" => name, "frame" => frame, "expect" => expect} =
-        WireFixtures.keys!(session_end, ~w(name frame expect), [])
-
-      {:ok, conn, ref} = served([snapshot_res(frames), frame])
-      assert {:ok, %Snapshot{}, sub} = Connection.subscribe(conn, "s1"), name
-
-      case expect do
-        "valid" ->
+        {:session_end, "valid"} ->
           reason = String.to_existing_atom(frame["reason"])
-          assert_receive {:helyx_end, ^sub, ^reason}, Events.wait_ms(), name
+          assert_receive {:helyx_end, ^sub, ^reason}, wait, name
 
-        "broken" ->
+        {:session_end, "broken"} ->
           assert_broken(conn, ref, name)
       end
 
