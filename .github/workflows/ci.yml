@@ -18,7 +18,7 @@ env:
   NODE_VERSION: "22"
 
 jobs:
-  # The steps of `mix precommit`, one Mix project per matrix entry. The
+  # The steps of `mix precommit.full`, one Mix project per matrix entry. The
   # alias itself formats in place; here the format step only checks.
   elixir:
     name: elixir (${{ matrix.name }})

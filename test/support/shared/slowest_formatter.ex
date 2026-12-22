@@ -11,6 +11,12 @@ defmodule Helyx.Test.SlowestFormatter do
   def init(_opts), do: {:ok, %{tests: [], modules: %{}}}
 
   @impl true
+  def handle_cast({:test_finished, %ExUnit.Test{state: {:excluded, _}}}, state),
+    do: {:noreply, state}
+
+  def handle_cast({:test_finished, %ExUnit.Test{state: {:skipped, _}}}, state),
+    do: {:noreply, state}
+
   def handle_cast(
         {:test_finished, %ExUnit.Test{time: us, name: name, module: mod, tags: tags}},
         state

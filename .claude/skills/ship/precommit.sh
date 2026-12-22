@@ -1,15 +1,25 @@
 #!/usr/bin/env bash
 # Local scoped precommit wrapper for `/ship`.
-# Runs scoped `mix precommit` (which acquires `~/.helyx-precommit.lock`) and,
-# when `clients/rust/` changed (or `--all` is passed), runs the Rust workspace
-# fmt/clippy/test checks. Full multi-project matrix + Dialyzer runs in GitHub
-# Actions CI (~2m40s total across all 7 required jobs) or via `mix precommit.full`.
+# Holds `~/.helyx-precommit.lock` across both Elixir (`mix precommit`) and
+# scoped Rust checks (when `clients/rust/` or `test/fixtures/wire/` changed, or
+# `--all` is passed), with process-group cleanup on termination. Full matrix +
+# Dialyzer runs in GitHub Actions CI (~2m40s) or via `mix precommit.full`.
 set -uo pipefail
 
 umask 022
 
 root=$(git rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
+
+if [ "${HELYX_PRECOMMIT_LOCKED:-}" != "1" ] && command -v flock >/dev/null 2>&1; then
+  flock -n "$HOME/.helyx-precommit.lock" true || echo "precommit: waiting for machine lock"
+  trap '[ -z "${!:-}" ] || kill -KILL -- "-$!" "$!" 2>/dev/null; exit 143' TERM INT HUP
+  setsid flock "$HOME/.helyx-precommit.lock" \
+    env HELYX_PRECOMMIT_LOCKED=1 --default-signal=INT,QUIT \
+    bash "$0" "$@" &
+  wait "$!"
+  exit $?
+fi
 
 mise=$(command -v mise || echo "$HOME/.local/bin/mise")
 run_cmd() {
@@ -32,7 +42,7 @@ done
 if [ "$run_rust" -eq 0 ]; then
   if base=$(git merge-base origin/master HEAD 2>/dev/null || git merge-base master HEAD 2>/dev/null); then
     changed=$({ git diff --name-only --no-renames "$base" && git ls-files --others --exclude-standard; } 2>/dev/null)
-    if printf '%s\n' "$changed" | grep -q '^clients/rust/'; then
+    if printf '%s\n' "$changed" | grep -Eq '^(clients/rust/|test/fixtures/wire/)'; then
       run_rust=1
     fi
   else

@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# Best-effort worktree seed: restores locked Mix deps, compiled Hex dep
+# artifacts, and Dialyzer deps PLTs for MIX_ENV=test from the immutable local
+# cache (~/.cache/helyx/mix). Never fails worktree creation if the cache is
+# empty or elixir is unavailable on PATH.
+set -uo pipefail
 
-# Seeds locked Mix deps, compiled Hex dep artifacts, and Dialyzer deps PLTs
-# for MIX_ENV=test from the immutable local cache (~/.cache/helyx/mix) into
-# a newly created worktree.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec bash "$SCRIPT_DIR/mix-cache" restore-all test
+if ! bash "$SCRIPT_DIR/mix-cache" restore-all test; then
+  echo "worktree-setup: mix-cache restore failed (continuing without cache)" >&2
+fi
+exit 0

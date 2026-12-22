@@ -311,7 +311,12 @@ defmodule Helyx.MixProject do
       |> Enum.filter(&elixir_source_file?/1)
       |> Enum.uniq()
 
-    credo = if ex_files == [], do: :none, else: {:files, ex_files}
+    credo =
+      cond do
+        acc.credo == :all -> :all
+        ex_files == [] -> :none
+        true -> {:files, ex_files}
+      end
 
     plan = %{acc | credo: credo}
 
@@ -328,6 +333,11 @@ defmodule Helyx.MixProject do
     |> add_targeted("apps/coding_agent", "test/coding_agent/hub/refusal_test.exs")
   end
 
+  defp apply_file_rule(".credo.exs", plan), do: %{plan | credo: :all}
+
+  defp apply_file_rule(file, _plan) when file in [".formatter.exs", ".tool-versions"],
+    do: full_plan()
+
   defp apply_file_rule(file, plan), do: apply_segments(Path.split(file), file, plan)
 
   defp apply_segments([first | _], _file, plan) when first in ["mix.exs", "mix.lock", "lib"] do
@@ -342,8 +352,15 @@ defmodule Helyx.MixProject do
     |> add_compile(["plugins/bundled", "plugins/tui", "apps/coding_agent"])
   end
 
-  defp apply_segments(["test", "fixtures", "wire" | _], _file, plan),
-    do: add_test(plan, "plugins/bundled")
+  defp apply_segments(["test", "fixtures", "wire" | _], _file, plan) do
+    plan
+    |> add_test("plugins/bundled")
+    |> add_targeted(
+      "apps/coding_agent",
+      "test/coding_agent/transport/web_socket_fixtures_test.exs"
+    )
+    |> add_targeted("plugins/tui", "test/helyx/tui/wire_folds_test.exs")
+  end
 
   defp apply_segments(["test" | _], file, plan) do
     plan
@@ -477,7 +494,7 @@ defmodule Helyx.MixProject do
   end
 
   defp git_merge_base do
-    Enum.find_value(["origin/master", "master", "HEAD"], :error, fn ref ->
+    Enum.find_value(["origin/master", "master"], :error, fn ref ->
       case System.cmd("git", ["merge-base", ref, "HEAD"], cd: __DIR__, stderr_to_stdout: true) do
         {out, 0} -> {:ok, String.trim(out)}
         _ -> nil

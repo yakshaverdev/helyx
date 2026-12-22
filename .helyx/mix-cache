@@ -9,6 +9,28 @@
 set -euo pipefail
 
 CACHE_ROOT="${HELYX_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/helyx/mix}"
+KEEP_ENTRIES="${HELYX_CACHE_KEEP:-4}"
+
+# Ensure mise shims are reachable when invoked from minimal non-login shells.
+if ! command -v elixir >/dev/null 2>&1 && [ -d "$HOME/.local/share/mise/shims" ]; then
+  PATH="$HOME/.local/share/mise/shims:$PATH"
+  export PATH
+fi
+
+TMP_PATHS=()
+cleanup_temps() {
+  local p
+  for p in "${TMP_PATHS[@]:-}"; do
+    if [ -n "$p" ]; then
+      rm -rf "$p"
+    fi
+  done
+}
+trap cleanup_temps EXIT
+
+track_tmp() {
+  TMP_PATHS+=("$1")
+}
 
 # Workspace path apps live in each worktree and must never be cached.
 is_workspace_app() {
@@ -32,6 +54,8 @@ copy_tree() {
   if cp -a --reflink=auto "$src" "$dst" 2>/dev/null; then
     return 0
   fi
+  # Clean any partial copy before retrying so cp never nests src inside dst.
+  rm -rf "$dst"
   cp -a "$src" "$dst"
 }
 
@@ -52,34 +76,86 @@ project_slug() {
   esac
 }
 
-cache_key() {
+cache_prefix() {
   local proj="$1" env="$2"
-  local slug tag h
-  slug="$(project_slug "$proj")"
-  tag="$(beam_tag)"
-  h="$(hash_files "$proj")"
-  printf '%s-%s-%s-%s' "$slug" "$tag" "$env" "$h"
+  printf '%s-%s-%s-' "$(project_slug "$proj")" "$(beam_tag)" "$env"
 }
 
+cache_key() {
+  local proj="$1" env="$2"
+  printf '%s%s' "$(cache_prefix "$proj" "$env")" "$(hash_files "$proj")"
+}
+
+# Atomically move a staging dir to target without persistent lock directories.
+# On Linux (GNU mv), `mv -T` atomically renames and refuses an existing target
+# without nesting. On macOS, check and move without nesting.
 atomic_publish() {
   local tmp="$1" target="$2" label="$3"
-  local lock="${target}.lock"
-  if mkdir "$lock" 2>/dev/null; then
-    if [ ! -d "$target" ]; then
-      mv "$tmp" "$target"
-      echo "mix-cache: published $label"
-    else
-      rm -rf "$tmp"
-    fi
-    rmdir "$lock" 2>/dev/null || true
-  else
-    rm -rf "$tmp"
+  if mv -T "$tmp" "$target" 2>/dev/null; then
+    echo "mix-cache: published $label"
+    return 0
   fi
+
+  # Fallback for BSD mv (no -T): if target doesn't exist yet, rename directly.
+  if [ ! -e "$target" ] && mv "$tmp" "$target" 2>/dev/null; then
+    echo "mix-cache: published $label"
+    return 0
+  fi
+
+  # Another concurrent worker published the same immutable key first.
+  rm -rf "$tmp"
+}
+
+prune_bucket() {
+  local bucket_dir="$1" prefix="$2"
+  [ -d "$bucket_dir" ] || return 0
+  local entries=()
+  local d
+  while IFS= read -r d; do
+    [ -n "$d" ] && entries+=("$d")
+  done < <(ls -1dt "$bucket_dir/${prefix}"* 2>/dev/null || true)
+
+  local i
+  for ((i = KEEP_ENTRIES; i < ${#entries[@]}; i++)); do
+    rm -rf "${entries[$i]}"
+  done
+}
+
+atomic_restore_dir() {
+  local src="$1" dst="$2"
+  [ ! -e "$dst" ] || return 1
+  local parent base tmp
+  parent="$(dirname "$dst")"
+  base="$(basename "$dst")"
+  mkdir -p "$parent"
+  tmp="$(mktemp -d "$parent/.${base}.restore.XXXXXX")"
+  track_tmp "$tmp"
+  rm -rf "$tmp"
+  copy_tree "$src" "$tmp"
+  if mv -T "$tmp" "$dst" 2>/dev/null || { [ ! -e "$dst" ] && mv "$tmp" "$dst" 2>/dev/null; }; then
+    return 0
+  fi
+  rm -rf "$tmp"
+  return 1
+}
+
+atomic_restore_file() {
+  local src="$1" dst="$2"
+  [ ! -f "$dst" ] || return 1
+  local parent base tmp
+  parent="$(dirname "$dst")"
+  base="$(basename "$dst")"
+  mkdir -p "$parent"
+  tmp="$(mktemp "$parent/.${base}.restore.XXXXXX")"
+  track_tmp "$tmp"
+  cp -a "$src" "$tmp"
+  mv -f "$tmp" "$dst"
 }
 
 restore_project() {
   local proj="$1" env="${2:-test}"
   [ -f "$proj/mix.exs" ] || return 0
+  [ -d "$CACHE_ROOT" ] || return 0
 
   local key deps_cache plt_cache restored=()
   key="$(cache_key "$proj" "$env")"
@@ -87,8 +163,9 @@ restore_project() {
   plt_cache="$CACHE_ROOT/plt/$key"
 
   if [ -d "$deps_cache/deps" ] && [ ! -d "$proj/deps" ]; then
-    copy_tree "$deps_cache/deps" "$proj/deps"
-    restored+=("deps")
+    if atomic_restore_dir "$deps_cache/deps" "$proj/deps"; then
+      restored+=("deps")
+    fi
   fi
 
   if [ -d "$deps_cache/build_lib" ]; then
@@ -100,8 +177,9 @@ restore_project() {
       dep_name="$(basename "$dep_dir")"
       is_workspace_app "$dep_name" && continue
       if [ ! -d "$proj/_build/$env/lib/$dep_name" ]; then
-        copy_tree "$dep_dir" "$proj/_build/$env/lib/$dep_name"
-        copied_lib=1
+        if atomic_restore_dir "$dep_dir" "$proj/_build/$env/lib/$dep_name"; then
+          copied_lib=1
+        fi
       fi
     done
     [ "$copied_lib" -eq 1 ] && restored+=("build_lib")
@@ -115,8 +193,7 @@ restore_project() {
       [ -f "$plt" ] || continue
       local base
       base="$(basename "$plt")"
-      if [ ! -f "$proj/_build/$env/$base" ]; then
-        copy_tree "$plt" "$proj/_build/$env/$base"
+      if atomic_restore_file "$plt" "$proj/_build/$env/$base"; then
         copied_plt=1
       fi
     done
@@ -124,9 +201,7 @@ restore_project() {
       [ -f "$hash_file" ] || continue
       local base
       base="$(basename "$hash_file")"
-      if [ ! -f "$proj/_build/$env/$base" ]; then
-        copy_tree "$hash_file" "$proj/_build/$env/$base"
-      fi
+      atomic_restore_file "$hash_file" "$proj/_build/$env/$base" || true
     done
     [ "$copied_plt" -eq 1 ] && restored+=("plt")
   fi
@@ -137,7 +212,7 @@ restore_project() {
 }
 
 publish_deps() {
-  local proj="$1" env="$2" key="$3"
+  local proj="$1" env="$2" key="$3" prefix="$4"
   local target="$CACHE_ROOT/deps/$key"
   [ -d "$target" ] && return 0
   [ -d "$proj/deps" ] || return 0
@@ -146,7 +221,7 @@ publish_deps() {
   mkdir -p "$CACHE_ROOT/deps"
   local tmp
   tmp="$(mktemp -d "$CACHE_ROOT/deps/.tmp.XXXXXX")"
-  trap 'rm -rf "$tmp"' RETURN
+  track_tmp "$tmp"
 
   copy_tree "$proj/deps" "$tmp/deps"
   mkdir -p "$tmp/build_lib"
@@ -158,12 +233,12 @@ publish_deps() {
     copy_tree "$dep_dir" "$tmp/build_lib/$dep_name"
   done
 
-  trap - RETURN
   atomic_publish "$tmp" "$target" "deps+build for $proj ($env)"
+  prune_bucket "$CACHE_ROOT/deps" "$prefix"
 }
 
 publish_plt() {
-  local proj="$1" env="$2" key="$3"
+  local proj="$1" env="$2" key="$3" prefix="$4"
   local target="$CACHE_ROOT/plt/$key"
   [ -d "$target" ] && return 0
   compgen -G "$proj/_build/$env/dialyxir_*.plt" >/dev/null 2>&1 || return 0
@@ -171,7 +246,7 @@ publish_plt() {
   mkdir -p "$CACHE_ROOT/plt"
   local tmp
   tmp="$(mktemp -d "$CACHE_ROOT/plt/.tmp.XXXXXX")"
-  trap 'rm -rf "$tmp"' RETURN
+  track_tmp "$tmp"
 
   for plt in "$proj/_build/$env"/dialyxir_*.plt; do
     [ -f "$plt" ] || continue
@@ -182,22 +257,23 @@ publish_plt() {
     copy_tree "$hash_file" "$tmp/$(basename "$hash_file")"
   done
 
-  trap - RETURN
   atomic_publish "$tmp" "$target" "plt for $proj ($env)"
+  prune_bucket "$CACHE_ROOT/plt" "$prefix"
 }
 
 publish_project() {
   local proj="$1" env="${2:-test}" what="${3:-all}"
   [ -f "$proj/mix.exs" ] || return 0
-  local key
+  local key prefix
+  prefix="$(cache_prefix "$proj" "$env")"
   key="$(cache_key "$proj" "$env")"
 
   case "$what" in
-    deps) publish_deps "$proj" "$env" "$key" ;;
-    plt) publish_plt "$proj" "$env" "$key" ;;
+    deps) publish_deps "$proj" "$env" "$key" "$prefix" ;;
+    plt) publish_plt "$proj" "$env" "$key" "$prefix" ;;
     all)
-      publish_deps "$proj" "$env" "$key"
-      publish_plt "$proj" "$env" "$key"
+      publish_deps "$proj" "$env" "$key" "$prefix"
+      publish_plt "$proj" "$env" "$key" "$prefix"
       ;;
     *)
       echo "mix-cache: unknown publish target '$what' (expected deps|plt|all)" >&2
@@ -216,6 +292,13 @@ case "$cmd" in
     ;;
   restore-all)
     env="${2:-test}"
+    if [ ! -d "$CACHE_ROOT" ]; then
+      exit 0
+    fi
+    if ! command -v elixir >/dev/null 2>&1; then
+      echo "mix-cache: skipping restore-all (elixir not on PATH)" >&2
+      exit 0
+    fi
     beam_tag >/dev/null
     for proj in . plugins/* apps/*; do
       [ -f "$proj/mix.exs" ] || continue
