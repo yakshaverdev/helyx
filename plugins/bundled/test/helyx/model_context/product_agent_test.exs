@@ -84,15 +84,93 @@ defmodule Helyx.ModelContext.ProductAgentTest do
     assert system =~ "### Bare layer and full layer"
     assert system =~ "Edit only these files"
     assert system =~ "Never edit `deps/`"
-    assert system =~ "eject"
+    refute system =~ "eject"
+    assert system =~ "normal plugin in this product repo"
     assert system =~ "call the `product` tool"
     assert system =~ "compile and reload the source file"
     assert system =~ ~s(action: "reload")
     assert system =~ ~s(action: "restart_full")
-    assert system =~ ~s(action: "eject")
     assert system =~ "publish it to `Helyx.MobileBundle`"
     assert system =~ "No Mac is needed"
     assert system =~ "Mac build node"
+  end
+
+  describe "runtime status feedback" do
+    defmodule FailingChild do
+      def child_spec(_arg), do: %{id: __MODULE__, start: {__MODULE__, :start_link, []}}
+      def start_link, do: {:error, :boom}
+    end
+
+    test "surfaces safe mode and last_error in both system and trailing prompt messages, distinguishes manual safe mode, and bounds busy calls",
+         %{tmp_dir: dir} do
+      manifest!(dir, @manifest)
+      user_msg = Helyx.Message.user("Fix the app")
+      base_ctx = %Helyx.Context{messages: [user_msg]}
+
+      build = fn extra_opts ->
+        home = Path.join(dir, "home")
+
+        opts =
+          Keyword.merge([cwd: dir, home: home, model: @model, session_id: "s1"], extra_opts)
+
+        ProductAgent.build(base_ctx, opts)
+      end
+
+      # Full mode -> no runtime status section and messages untouched.
+      full_sup = start_supervised!({Helyx.ProductSupervisor, children: []}, id: :mc_full_ps)
+      full_ctx = build.(supervisor: full_sup)
+      refute full_ctx.system =~ "## Runtime status"
+      assert full_ctx.messages == [user_msg]
+
+      # Crash/start failure safe mode -> surfaces error in system AND ephemeral user message
+      # so harness providers (Claude Code, Codex) also receive it via HarnessIO.split_prompt/1.
+      {safe_sup, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          start_supervised!({Helyx.ProductSupervisor, children: [FailingChild]}, id: :mc_safe_ps)
+        end)
+
+      safe_ctx = build.(supervisor: safe_sup)
+      assert safe_ctx.system =~ "## Runtime status"
+      assert safe_ctx.system =~ "Mode: safe"
+      assert safe_ctx.system =~ "Last error: start_failed:"
+      assert safe_ctx.system =~ ~s(action: "restart_full")
+
+      assert [status_msg, ^user_msg] = safe_ctx.messages
+      assert status_msg.id == nil
+      assert status_msg.role == :user
+      assert Helyx.Message.text(status_msg) =~ "Last error: start_failed:"
+
+      {prompt_msgs, []} = Helyx.HarnessIO.split_prompt(safe_ctx.messages)
+      assert prompt_msgs == [status_msg, user_msg]
+
+      # Manual safe mode tells the agent NOT to call restart_full unasked.
+      manual_sup =
+        start_supervised!({Helyx.ProductSupervisor, children: [], safe_mode: true},
+          id: :mc_manual_ps
+        )
+
+      manual_ctx = build.(supervisor: manual_sup)
+      assert manual_ctx.system =~ "Mode: safe (entered manually"
+      assert manual_ctx.system =~ "Do not call `restart_full` unless the developer asks"
+      refute manual_ctx.system =~ "Fix the failing product code"
+
+      # Unregistered / stopped supervisor fails gracefully without raising.
+      refute system(dir, supervisor: :nonexistent_product_supervisor) =~ "## Runtime status"
+
+      # A busy supervisor times out quickly (~200 ms) instead of blocking 5 seconds.
+      busy =
+        spawn_link(fn ->
+          receive do
+            :never -> :ok
+          end
+        end)
+
+      {micros, busy_system} = :timer.tc(fn -> system(dir, supervisor: busy) end)
+      refute busy_system =~ "## Runtime status"
+      assert micros < 2_000_000
+      Process.unlink(busy)
+      Process.exit(busy, :kill)
+    end
   end
 
   test "carries the Quiet Board contribution guide for desktop and mobile", %{tmp_dir: dir} do
@@ -140,9 +218,9 @@ defmodule Helyx.ModelContext.ProductAgentTest do
 
   test "the largest prompt stays under the cap of the store entry", %{tmp_dir: dir} do
     fixed = byte_size(system(dir))
-    # 5 product lines and 8 default lines, each at the cap of 4,096 bytes.
+    # 5 product lines, 1 runtime error line, and 8 default lines, each at the cap of 4,096 bytes.
     largest =
-      fixed + 13 * 4_096 + Helyx.Skills.max_catalog_bytes() + 2 * Helyx.Text.max_bytes() + 128
+      fixed + 14 * 4_096 + Helyx.Skills.max_catalog_bytes() + 2 * Helyx.Text.max_bytes() + 256
 
     assert largest < Helyx.Store.max_system_bytes()
   end
@@ -189,40 +267,41 @@ defmodule Helyx.ModelContext.ProductAgentTest do
     end
   end
 
-  describe "domain vs developer separation" do
-    test "domain_mode/1 excludes all developer tools and includes picked plugins" do
-      domain = Helyx.ProductAgent.domain_mode(plugins: ["skills", "memory"])
-
-      assert domain.name == "product_domain"
-      assert domain.model_context == nil
-      assert Helyx.Compaction.Summary in domain.plugins
-      assert Helyx.Tool.Skill in domain.plugins
-      assert Helyx.Memory.Markdown in domain.plugins
-
-      for tool <- Helyx.ProductAgent.developer_tools() do
-        refute tool in domain.plugins
-      end
-
-      refute Helyx.Tool.Product in domain.plugins
-    end
-
-    test "approval_config/2 sets the repository edit guard for repair sessions", %{tmp_dir: dir} do
+  describe "boundary approval config" do
+    test "approval_config/2 allows in-repo reversible tools while guarding outside-repo boundaries",
+         %{tmp_dir: dir} do
       config = Helyx.ProductAgent.approval_config(dir)
       assert config[:repo_root] == Path.expand(dir)
-      assert config[:default] == :ask
+      assert config[:default] == :allow
       assert config[:bash_outside_repo] == :ask
 
+      # In-repo write is allowed without prompting.
+      inside_call = %{
+        tool: "write",
+        provider: nil,
+        cwd: dir,
+        arguments: %{"path" => Path.join(dir, "lib/foo.ex")}
+      }
+
+      assert {:allow, _reason} = Helyx.Hook.Approval.decide(inside_call, config)
+
+      # Outside-repo write is denied.
       outside = Path.dirname(dir)
 
-      call = %{
+      outside_call = %{
         tool: "write",
         provider: nil,
         cwd: dir,
         arguments: %{"path" => Path.join(outside, "escape.txt")}
       }
 
-      assert {:deny, reason} = Helyx.Hook.Approval.decide(call, config)
+      assert {:deny, reason} = Helyx.Hook.Approval.decide(outside_call, config)
       assert reason =~ "outside the product repository"
+
+      # Tightening default or bash_outside_repo stays a one-option override.
+      strict = Helyx.ProductAgent.approval_config(dir, default: :ask, bash_outside_repo: :deny)
+      assert strict[:default] == :ask
+      assert strict[:bash_outside_repo] == :deny
     end
   end
 end

@@ -71,13 +71,14 @@ Reason: only a Mac builds and signs an iOS app, and a laptop is not always on. T
 
 ### 8. The bare layer and the full layer
 
+> Updated 2026-12-22 (#1064, #1065): `eject` was removed. The bare layer stays clean, upgradeable, and untouched by the agent; custom behavior is added as normal plugins in the product repo (which stay covered by safe mode) and starter UI/app code owned from day one. Scaffolded products run a single server (`Core`, `Hub`, `WebSocket`, `ProductSupervisor`) with inherent safe-mode recovery on the same connection and boundary-only approval defaults (`default: :allow` inside the sandboxed repo, outside-repo edits denied, `bash_outside_repo: :ask`).
+
 Like Emacs and `emacs -Q`: a bad change in the product must never lock the developer out of the agent (#932).
 
 - **The bare layer** is everything that Helyx ships: Core, the transport, Hub, the bundled plugins, the default agent, the client core, and the app shell (the agent chat and rollback). **The full layer** is what the product repo adds.
 - The bare layer is a set of dependencies, not source code in the product repo, so the agent changes only product code.
-- **Eject** is the explicit opt-in to known danger: it copies one bare piece into the product repo. An eject needs the developer's approval through `Helyx.Hook.Approval`, which the agent cannot answer. After an eject, safe mode no longer covers that piece (#932).
-- **The edit guard.** The approval gate refuses agent edits outside the product repo, and `bash` in the repo goes through the same check. It guards against accidents, not against a hostile agent: the agent runs as the same OS user. The gate's rules match a tool name and a provider today; the rule on the path of an edit is new work of #932.
-- **Server safe mode.** The server starts without the product plugins. The product plugins run under their own supervisor, so a crash of them does not stop the bare server, and the error reaches the chat. A hot reload replaces a module only when the new code compiles.
+- **The edit guard.** The approval gate refuses agent edits outside the product repo, prompts on outside-repo `bash` commands (and on unmatched provider-native tools or unsandboxed `bash` under `default: :allow`), and pairs with `Helyx.Sandbox` for OS-level containment of Helyx's `bash` tool.
+- **Server safe mode.** The server starts without the product plugins. The product plugins run under their own supervisor, so a crash of them does not stop the bare server, and the error reaches the chat automatically through `Helyx.ModelContext.ProductAgent`. A hot reload replaces a module only when the new code compiles.
 - **App safe mode.** After 2 launches that crash before the app is healthy, the app starts in the bare shell, with no product views.
 - **Last known good.** A build is healthy when the app connects, shows the chat, and runs 30 seconds without a crash; the app tells the server, which marks the build as good (#930). Rollback is a `git revert` to that commit and a reinstall of that build.
 
@@ -85,11 +86,11 @@ Reason: the developer reaches the agent only through the app and the server, and
 
 ### 9. What Core does not know
 
-Templates, platforms, builds, the product repo, eject, safe mode, the bare and full layers, and the last known good build are not Core constructs. Core code does not name them (`AGENTS.md`: Core knows only interface constructs).
+Templates, platforms, builds, the product repo, safe mode, the bare and full layers, and the last known good build are not Core constructs. Core code does not name them (`AGENTS.md`: Core knows only interface constructs).
 
 - A mode is a list of plugins that the product passes to Core; Core sees plugins.
 - The build tools run on the Mac via a Device Node (`node.invoke`) or a Linked Helyx Server (ADR 0016 §2, #929). The build store, the install route, and the last known good record are outside Core (#930).
-- The edit guard and the eject approval are rules of the approval hook plugin.
+- The edit guard is a rule of the approval hook plugin.
 - Server safe mode starts Core with the bare plugins and adds the product plugins under their own supervisor. If that needs a Core change, the feature doc of #932 states it in terms of plugins and supervision, never as a product or a safe mode.
 - `helyx new` and the templates belong to the CLI (#933).
 
@@ -112,15 +113,14 @@ The feature docs of the follow-up tickets state the other bounds: the build time
 - **The whole agent session on the Mac.** Rejected: a closed laptop would stop the agent. The VPS keeps the session and the repo; only builds go to the Mac.
 - **The App Store.** Rejected for the first version: guideline 2.5.2 forbids an app that downloads code that changes its features, so the in-app agent is a developer-build feature, with ad hoc builds.
 - **A build queue for an offline Mac.** Rejected: the build fails at once, and the agent starts it again when the Mac connects (§7).
-- **The bare layer as source in the product repo.** Rejected: the agent would edit Helyx code with every product change, and a bad edit could break the chat that repairs it. Eject is the explicit path for one piece (§8).
+- **The bare layer as source in the product repo.** Rejected: the agent would edit Helyx code with every product change, and a bad edit could break the chat that repairs it. Custom behavior belongs in normal product plugins covered by safe mode (#1065 removed the earlier `eject` mechanism).
 
 ## Consequences
 
-- `CONTEXT.md` gets the terms product (revised to the four layers), mode, template, bare layer, full layer, eject, and safe mode (and under ADR 0016 §2, Device node and Linked Helyx server in place of runner).
+- `CONTEXT.md` gets the terms product (revised to the four layers), mode, template, bare layer, full layer, and safe mode (and under ADR 0016 §2, Device node and Linked Helyx server in place of runner; `eject` was retired by #1065).
 - The extension surface does not change.
-- Accepted hole: the edit guard and the eject approval do not stop a hostile agent. The agent runs as the same OS user as the server, so its commands can reach what that user can, the server's credentials included.
+- Accepted hole: neither the edit guard nor `Helyx.Sandbox` stops a hostile agent that can write and reload Elixir code. The server runs as the developer's OS user, `product reload` compiles agent-written Elixir in the server VM (where module bodies execute at compile time), and harness-native tools are not wrapped by `Helyx.Sandbox` — so an agent with code-reload access can reach what the server process can reach, including server credentials, unless isolated at the host/container level.
 - Accepted hole: a native change needs a rebuild and a reinstall; until the Mac connects (as a Device Node or Linked Helyx Server), no native change reaches the app.
-- Accepted hole: an ejected piece is product code, and safe mode no longer covers it.
 
 The follow-up tickets build it, each with its own feature doc from `docs/features/TEMPLATE.md` before its build (#927/#928 remote-hands runner tickets were superseded by ADR 0016 §2 Device Nodes + Linked Helyx Servers; #931 is needed by #919):
 
@@ -128,7 +128,7 @@ The follow-up tickets build it, each with its own feature doc from `docs/feature
 2. #929: the `ios_build` and `desktop_build` tools exposed by the Mac.
 4. #930: over-the-air install of iOS builds, and the last known good build.
 5. #931: the network layer in a shared crate, and UniFFI bindings for Swift.
-6. #932: the bare and full layers, safe mode, the edit guard, and eject.
+6. #932 (superseded by #1064, #1065): the bare and full layers, single-server safe mode, and boundary approvals.
 7. #933: the standalone `helyx` CLI and `helyx new`.
 8. #934: the default agent of a product.
 9. #920: the composer and the operations, in the Rust core first, then in GPUI and SwiftUI.

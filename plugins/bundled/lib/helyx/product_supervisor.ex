@@ -9,9 +9,9 @@ defmodule Helyx.ProductSupervisor do
   it disables product plugins in Core, records the error, gives it to
   `on_error`, and goes to `:safe` mode: no product child runs, no product
   plugin dispatches (even in already-open sessions), and the bare server and
-  repair chat stay up. `restart_full/1` starts the product children and
-  re-enables product plugins after a fix or a rollback; `enter_safe_mode/1`
-  disables product plugins and stops product children.
+  chat stay up. `restart_full/1` starts the product children and re-enables
+  product plugins after a fix or a rollback; `enter_safe_mode/1` disables
+  product plugins and stops product children.
 
   `reload_module/2` compiles a trusted local source file to a temporary
   folder first (module bodies execute during compilation, while
@@ -30,9 +30,6 @@ defmodule Helyx.ProductSupervisor do
       disabled while in `:safe` mode
     * `:product_plugins` - product plugin modules governed by safe mode
       (default `[]`)
-    * `:plugin_replacements` - `{original, replacement}` plugin pairs whose
-      replacements are swapped back to `original` in `:safe` mode and restored
-      in `:full` mode (default `[]`)
     * `:namespace` - optional module prefix (atom or string, e.g. `MyProduct`)
       restricting `reload_module/2` to modules equal to or under that prefix
       (bare-layer `Helyx.*` modules are always refused)
@@ -40,6 +37,9 @@ defmodule Helyx.ProductSupervisor do
       `reload_module/2` compilation before it is aborted (default `30_000`)
     * `:safe_mode` - start with no product child running and product plugins
       disabled (default `false`)
+    * `:safe_mode_reason` - optional sanitized reason string recorded in
+      `last_error` when booting in `:safe` mode (for example when `:state_file`
+      is disabled or unwritable)
     * `:state_file` - optional path (e.g. `<root>/.helyx/safe_mode`) used to
       persist safe mode across restarts; if present at init the supervisor
       boots in `:safe` mode with the recorded reason in `last_error`, and the
@@ -74,8 +74,8 @@ defmodule Helyx.ProductSupervisor do
   end
 
   @doc "The mode, whether product children run, their ids, and the last error."
-  @spec status(GenServer.server()) :: status()
-  def status(server), do: GenServer.call(server, :status)
+  @spec status(GenServer.server(), timeout()) :: status()
+  def status(server, timeout \\ 5_000), do: GenServer.call(server, :status, timeout)
 
   @doc """
   Disables product plugins in Core, stops the product children, and enters
@@ -116,8 +116,10 @@ defmodule Helyx.ProductSupervisor do
          {:ok, providers} <- check_providers(table),
          {:ok, _ids} <- Helyx.Core.Plugins.provider_ids(providers),
          {:ok, _limited} <- Helyx.Core.Plugins.limit_providers(providers),
-         {:ok, _hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])) do
-      Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, []))
+         {:ok, _hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])),
+         tools = Map.get(table, Helyx.Tool, []),
+         :ok <- Helyx.Core.Plugins.tools(tools) do
+      check_tool_specs(tools)
     end
   rescue
     exception -> {:error, {:plugin_callback_failed, exception}}
@@ -172,7 +174,6 @@ defmodule Helyx.ProductSupervisor do
       children: Keyword.get(opts, :children, []),
       core: Keyword.get(opts, :core),
       product_plugins: Keyword.get(opts, :product_plugins, []),
-      plugin_replacements: Keyword.get(opts, :plugin_replacements, []),
       namespace: normalize_namespace(Keyword.get(opts, :namespace)),
       compile_timeout_ms: Keyword.get(opts, :compile_timeout_ms, @default_compile_timeout_ms),
       state_file: state_file,
@@ -182,6 +183,8 @@ defmodule Helyx.ProductSupervisor do
         max_seconds: Keyword.get(opts, :max_seconds, 5)
       ],
       sup: nil,
+      child_monitors: %{},
+      last_child_exit: nil,
       last_error: nil
     }
 
@@ -189,13 +192,23 @@ defmodule Helyx.ProductSupervisor do
 
     if Keyword.get(opts, :safe_mode, false) == true or marker_exists? do
       disable_product_plugins(state)
-      last_error = if marker_exists?, do: read_safe_mode_reason(state_file), else: nil
+
+      last_error =
+        boot_last_error(Keyword.get(opts, :safe_mode_reason), marker_exists?, state_file)
+
       {:ok, %{state | last_error: last_error}}
     else
       {_result, state} = start_full(state)
       {:ok, state}
     end
   end
+
+  defp boot_last_error(reason, _marker_exists?, _state_file)
+       when is_binary(reason) and reason != "",
+       do: reason
+
+  defp boot_last_error(_reason, true, state_file), do: read_safe_mode_reason(state_file)
+  defp boot_last_error(_reason, false, _state_file), do: nil
 
   @impl true
   def handle_call(:status, _from, state) do
@@ -212,12 +225,14 @@ defmodule Helyx.ProductSupervisor do
   def handle_call(:enter_safe_mode, _from, state) do
     disable_product_plugins(state)
 
-    marker_reason =
-      if state.sup == nil and state.last_error != nil,
-        do: state.last_error,
-        else: "manual"
+    {last_error, marker_reason} =
+      if state.sup == nil and state.last_error != nil do
+        {state.last_error, state.last_error}
+      else
+        {"manual", "manual"}
+      end
 
-    state = stop_full(state)
+    state = %{stop_full(state) | last_error: last_error}
 
     case record_safe_mode(state.state_file, marker_reason) do
       :ok -> {:reply, :ok, state}
@@ -237,17 +252,35 @@ defmodule Helyx.ProductSupervisor do
 
   def handle_call({:reload, file_path}, _from, state) do
     case reload(file_path, state.compile_timeout_ms, state.namespace) do
-      {:ok, modules} -> {:reply, {:ok, modules}, state}
+      {:ok, modules} -> {:reply, {:ok, modules}, clear_reload_error(state)}
       {:error, reason} -> {:reply, {:error, reason}, fail(state, {:reload, reason})}
     end
   end
 
   @impl true
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    case Map.pop(state.child_monitors, ref) do
+      {nil, _monitors} ->
+        {:noreply, state}
+
+      {{id, _child_pid}, monitors} ->
+        last_exit =
+          if reason in [:normal, :shutdown, :killed, :noproc],
+            do: state.last_child_exit,
+            else: {id, reason}
+
+        monitors = if state.sup, do: refresh_child_monitors(state.sup, monitors), else: monitors
+        {:noreply, %{state | child_monitors: monitors, last_child_exit: last_exit}}
+    end
+  end
+
   def handle_info({:EXIT, sup, reason}, %{sup: sup} = state) do
-    error = {:crashed, reason}
+    error = crash_error(reason, state.last_child_exit)
+    demonitor_children(state.child_monitors)
     disable_product_plugins(state)
     record_safe_mode(state.state_file, error_summary(error))
-    {:noreply, fail(%{state | sup: nil}, error)}
+
+    {:noreply, fail(%{state | sup: nil, child_monitors: %{}, last_child_exit: nil}, error)}
   end
 
   # Exits of other linked processes, such as a supervisor whose start failed.
@@ -263,7 +296,14 @@ defmodule Helyx.ProductSupervisor do
          {:ok, sup} <- start_sup(specs, opts) do
       case enable_product_plugins(state) do
         :ok ->
-          clear_marker_for_full(%{state | sup: sup})
+          monitors = monitor_children(sup)
+
+          clear_marker_for_full(%{
+            state
+            | sup: sup,
+              child_monitors: monitors,
+              last_child_exit: nil
+          })
 
         {:error, reason} ->
           stop_sup(sup)
@@ -325,8 +365,9 @@ defmodule Helyx.ProductSupervisor do
   defp stop_full(%{sup: nil} = state), do: state
 
   defp stop_full(%{sup: sup} = state) do
+    demonitor_children(state.child_monitors)
     stop_sup(sup)
-    %{state | sup: nil}
+    %{state | sup: nil, child_monitors: %{}, last_child_exit: nil}
   end
 
   defp stop_sup(sup) do
@@ -340,50 +381,97 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp disable_product_plugins(%{core: nil}), do: :ok
-  defp disable_product_plugins(%{product_plugins: [], plugin_replacements: []}), do: :ok
+  defp disable_product_plugins(%{product_plugins: []}), do: :ok
 
-  defp disable_product_plugins(%{
-         core: core,
-         product_plugins: plugins,
-         plugin_replacements: replacements
-       }) do
-    disable = Enum.uniq(plugins ++ Enum.map(replacements, &elem(&1, 1)))
-    enable = Enum.uniq(Enum.map(replacements, &elem(&1, 0))) -- disable
-
-    case Helyx.Core.swap_plugins(core, disable, enable) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning(
-          "product supervisor: failed to restore original plugins #{inspect(enable)} (#{reason_summary(reason)}); disabling product plugins only"
-        )
-
-        Helyx.Core.disable_plugins(core, disable)
-    end
+  defp disable_product_plugins(%{core: core, product_plugins: plugins}) do
+    Helyx.Core.disable_plugins(core, plugins)
   rescue
     ArgumentError -> :ok
   end
 
   defp enable_product_plugins(%{core: nil}), do: :ok
-  defp enable_product_plugins(%{product_plugins: [], plugin_replacements: []}), do: :ok
+  defp enable_product_plugins(%{product_plugins: []}), do: :ok
 
-  defp enable_product_plugins(%{
-         core: core,
-         product_plugins: plugins,
-         plugin_replacements: replacements
-       }) do
-    enable = Enum.uniq(plugins ++ Enum.map(replacements, &elem(&1, 1)))
-    disable = Enum.uniq(Enum.map(replacements, &elem(&1, 0))) -- enable
-    Helyx.Core.swap_plugins(core, disable, enable)
+  defp enable_product_plugins(%{core: core, product_plugins: plugins}) do
+    with :ok <- Helyx.Core.enable_plugins(core, plugins),
+         {:ok, _specs} <- safe_tool_specs(core) do
+      :ok
+    end
   rescue
     ArgumentError -> {:error, :core_not_running}
   end
 
+  defp safe_tool_specs(core) do
+    Helyx.Tool.specs(core)
+  rescue
+    exception -> {:error, {:plugin_callback_failed, exception}}
+  catch
+    kind, reason -> {:error, {:plugin_callback_failed, {kind, reason}}}
+  end
+
+  defp check_tool_specs(tools) do
+    fixed = Enum.reject(tools, &Helyx.Tool.source?/1)
+
+    with {:ok, names} <- collect_tool_names(fixed) do
+      case names -- Enum.uniq(names) do
+        [] -> :ok
+        [dup | _] -> {:error, {:duplicate_tool_name, dup}}
+      end
+    end
+  end
+
+  defp collect_tool_names(tools) do
+    Enum.reduce_while(tools, {:ok, []}, fn tool, {:ok, acc} ->
+      name = tool.name()
+
+      if is_binary(name) and name != "" and
+           Helyx.Session.ToolSpecs.spec_error(tool.description(), tool.parameters()) == nil do
+        {:cont, {:ok, [name | acc]}}
+      else
+        {:halt, {:error, {:bad_tool_spec, inspect(tool)}}}
+      end
+    end)
+  end
+
   defp child_ids(nil), do: []
 
-  defp child_ids(sup),
-    do: for({id, _pid, _type, _modules} <- Supervisor.which_children(sup), do: id)
+  defp child_ids(sup) do
+    for {id, _pid, _type, _modules} <- safe_which_children(sup), do: id
+  end
+
+  defp monitor_children(sup), do: refresh_child_monitors(sup, %{})
+
+  defp refresh_child_monitors(sup, existing) do
+    monitored_pids = MapSet.new(existing, fn {_ref, {_id, pid}} -> pid end)
+
+    Enum.reduce(safe_which_children(sup), existing, fn
+      {id, pid, _type, _modules}, acc when is_pid(pid) ->
+        if MapSet.member?(monitored_pids, pid),
+          do: acc,
+          else: Map.put(acc, Process.monitor(pid), {id, pid})
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp demonitor_children(monitors) do
+    Enum.each(monitors, fn {ref, _entry} -> Process.demonitor(ref, [:flush]) end)
+  end
+
+  defp clear_reload_error(%{last_error: {:reload, _}} = state), do: %{state | last_error: nil}
+  defp clear_reload_error(state), do: state
+
+  defp safe_which_children(sup) do
+    Supervisor.which_children(sup)
+  catch
+    :exit, _reason -> []
+  end
+
+  defp crash_error(:shutdown, {id, reason}) when reason != :killed,
+    do: {:crashed, {:child, id, reason}}
+
+  defp crash_error(reason, _last_child_exit), do: {:crashed, reason}
 
   defp fail(state, error) do
     Logger.error("product supervisor: #{error_summary(error)}")
@@ -402,6 +490,7 @@ defmodule Helyx.ProductSupervisor do
       Logger.error("product supervisor: on_error failed (#{kind}: #{reason_summary(reason)})")
   end
 
+  defp error_summary({:product_plugin_child_spec, _mod} = error), do: reason_summary(error)
   defp error_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
   defp error_summary(other), do: reason_summary(other)
 
@@ -441,6 +530,25 @@ defmodule Helyx.ProductSupervisor do
     "failed_to_start_child(#{id_summary(id)}): #{reason_summary(reason)}"
   end
 
+  defp reason_summary({:child, id, reason}) do
+    "child(#{id_summary(id)}): #{reason_summary(reason)}"
+  end
+
+  defp reason_summary({:product_plugin_child_spec, mod}) when is_atom(mod) do
+    "product plugin #{inspect(mod)} exports child_spec/1; move product processes to Plugin.children/0"
+  end
+
+  defp reason_summary({%mod{}, stack}) when is_list(stack) do
+    inspect(mod) <> format_top_frame(stack)
+  end
+
+  defp reason_summary({reason, stack}) when is_list(stack) do
+    case format_top_frame(stack) do
+      "" -> reason_summary(reason)
+      frame -> reason_summary(reason) <> frame
+    end
+  end
+
   defp reason_summary(%mod{}), do: inspect(mod)
   defp reason_summary(atom) when is_atom(atom), do: inspect(atom)
   defp reason_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
@@ -449,6 +557,41 @@ defmodule Helyx.ProductSupervisor do
     do: reason_summary(elem(tuple, 0))
 
   defp reason_summary(_other), do: "term"
+
+  defp format_top_frame(stack) do
+    case Enum.find(stack, &frame_with_location?/1) || Enum.find(stack, &stack_frame?/1) do
+      {m, f, a, loc} ->
+        arity = if is_list(a), do: length(a), else: a
+        " at #{Exception.format_mfa(m, f, arity)}#{format_location(loc)}"
+
+      nil ->
+        ""
+    end
+  end
+
+  defp frame_with_location?({m, f, a, loc})
+       when is_atom(m) and is_atom(f) and (is_integer(a) or is_list(a)) and is_list(loc),
+       do: Keyword.has_key?(loc, :file) and Keyword.has_key?(loc, :line)
+
+  defp frame_with_location?(_other), do: false
+
+  defp stack_frame?({m, f, a, _loc})
+       when is_atom(m) and is_atom(f) and (is_integer(a) or is_list(a)),
+       do: true
+
+  defp stack_frame?(_other), do: false
+
+  defp format_location(loc) when is_list(loc) do
+    case {Keyword.get(loc, :file), Keyword.get(loc, :line)} do
+      {file, line} when (is_list(file) or is_binary(file)) and is_integer(line) ->
+        " (#{Path.basename(to_string(file))}:#{line})"
+
+      _other ->
+        ""
+    end
+  end
+
+  defp format_location(_loc), do: ""
 
   defp id_summary(id) when is_atom(id), do: inspect(id)
   defp id_summary(_id), do: "child"

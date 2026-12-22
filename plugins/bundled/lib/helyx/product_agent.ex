@@ -18,12 +18,6 @@ defmodule Helyx.ProductAgent do
   @manifest ".helyx/product.json"
   @platforms ["server", "desktop", "mobile"]
 
-  @domain_base_plugins [
-    Helyx.Compaction.Summary,
-    Helyx.Tool.Question,
-    Helyx.Tool.Todo
-  ]
-
   @developer_tools [
     Helyx.Tool.Read,
     Helyx.Tool.Grep,
@@ -35,18 +29,11 @@ defmodule Helyx.ProductAgent do
   ]
 
   @base_plugins [
-    Helyx.ModelContext.ProductAgent,
-    Helyx.Compaction.Summary,
-    Helyx.Tool.Read,
-    Helyx.Tool.Grep,
-    Helyx.Tool.Find,
-    Helyx.Tool.Bash,
-    Helyx.Tool.Edit,
-    Helyx.Tool.Write,
-    Helyx.Tool.Product,
-    Helyx.Tool.Question,
-    Helyx.Tool.Todo
-  ]
+                  Helyx.ModelContext.ProductAgent,
+                  Helyx.Compaction.Summary,
+                  Helyx.Tool.Question,
+                  Helyx.Tool.Todo
+                ] ++ @developer_tools
 
   # Each short name maps to the Core plugins that it adds. A name with no
   # module is a library that the product calls from its own code.
@@ -92,37 +79,20 @@ defmodule Helyx.ProductAgent do
   @spec plugin_names() :: [String.t()]
   def plugin_names, do: @catalog |> Map.keys() |> Enum.sort()
 
-  @doc "The developer and repair tools excluded from ordinary domain product Cores."
+  @doc "The developer tools included in the default product agent mode."
   @spec developer_tools() :: [module()]
   def developer_tools, do: @developer_tools
 
-  @doc "The base plugins of the developer/repair product agent mode, before the picked ones."
+  @doc "The base plugins of the default product agent mode, before the picked ones."
   @spec base_plugins() :: [module()]
   def base_plugins, do: @base_plugins
 
   @doc """
-  The ordinary domain mode of a product: picked bundled plugins without
-  developer/repair shell or file-edit tools (`Bash`, `Edit`, `Write`, `Read`,
-  `Grep`, `Find`). An unknown short name raises `ArgumentError`.
-  """
-  @spec domain_mode(keyword()) :: mode()
-  def domain_mode(opts \\ []) do
-    picked = pick_plugins(opts)
-
-    %{
-      name: "product_domain",
-      plugins: Enum.uniq(@domain_base_plugins ++ picked),
-      model_context: nil,
-      model_context_opts: []
-    }
-  end
-
-  @doc """
-  The mode of the developer/repair product agent. `opts`: `:plugins`, the
-  picked short names (default none), and `:root`, the product root that the
-  model context reads the manifest from (default: the working directory of
-  each session). An unknown short name raises `ArgumentError`: the product's
-  own code names it.
+  The mode of the default product agent. `opts`: `:plugins`, the picked
+  short names (default none), and `:root`, the product root that the model
+  context reads the manifest from (default: the working directory of each
+  session). An unknown short name raises `ArgumentError`: the product's own
+  code names it.
   """
   @spec mode(keyword()) :: mode()
   def mode(opts \\ []) do
@@ -138,13 +108,14 @@ defmodule Helyx.ProductAgent do
   end
 
   @doc """
-  Repository edit-guard configuration for `Helyx.Hook.Approval` in a
-  developer/repair composition rooted at `root`.
+  Containment and boundary-approval configuration for `Helyx.Hook.Approval`
+  rooted at `root`. Defaults to `:allow` for reversible in-repo tools while
+  denying outside-repo edits and prompting on outside-repo shell commands.
   """
   @spec approval_config(Path.t(), keyword()) :: keyword()
   def approval_config(root, opts \\ []) do
     [
-      default: Keyword.get(opts, :default, :ask),
+      default: Keyword.get(opts, :default, :allow),
       repo_root: Path.expand(root),
       bash_outside_repo: Keyword.get(opts, :bash_outside_repo, :ask)
     ]
