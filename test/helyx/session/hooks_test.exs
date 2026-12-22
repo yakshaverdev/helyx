@@ -4,19 +4,17 @@ defmodule Helyx.Session.HooksTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2, snapshot: 1, wait_until: 1]
-  import Helyx.Test.SessionCase, only: [start_core: 2, stop_session: 2]
+  import Helyx.Test.SessionCase, only: [mailbox: 1, start_core: 2, stop_session: 2]
 
   alias Helyx.{Message, Session}
   alias Helyx.Test.Hook
 
   @tools [Helyx.Test.Tool.Upcase, Helyx.Test.Tool.Ask]
 
-  # The margin of a wait for a message that must not come: a hook that ran
-  # would send it within this time even on a loaded machine.
+  # Margin for waiting on a message that must not arrive even on a loaded machine.
   @load_ms 300
 
-  # The hooks report to a proxy of the test process, so that the test
-  # process stays free for a gate (`Helyx.Test.Gate.open/0`).
+  # Hooks report to a proxy so the test process stays free for `Gate.open/0`.
   defp core(hooks, tools \\ @tools, opts \\ []) do
     core = start_core([Helyx.Test.Provider | tools ++ hooks], opts)
     Hook.proxy(core, self())
@@ -25,50 +23,76 @@ defmodule Helyx.Session.HooksTest do
 
   defp run(core, model, opts \\ []) do
     {:ok, session} = Session.start(core, [model: "test/#{model}"] ++ opts)
-    {:ok, _snapshot, _ref} = Session.subscribe(session, answers: true)
+    {:ok, _snapshot, ref} = Session.subscribe(session, answers: true)
     :ok = Session.prompt(session, "go")
-    session
+    {session, ref}
   end
 
-  defp results(events),
-    do:
-      for(
-        %{message: m} <- of_type(events, :tool_execution_end),
+  defp stop(session, ref) do
+    Process.demonitor(ref, [:flush])
+    stop_session(session, &GenServer.stop/1)
+  end
+
+  defp run_turn(core, model, opts \\ []) do
+    {session, ref} = run(core, model, opts)
+    events = collect_until(:turn_end)
+    stop(session, ref)
+    {session.id, events}
+  end
+
+  defp await_event(type), do: of_type(collect_until(type), type)
+
+  defp results(events) do
+    for %{message: m} <- of_type(events, :tool_execution_end),
         do: {m.tool_call_id, m.is_error, Message.text(m)}
-      )
+  end
 
-  # The pid of the after_tool hook Task of "c1" whose record waits in the
-  # mailbox of the session `pid`, or nil.
+  defp hook_record(point, call_id, outcome, pid \\ nil),
+    do: %{point: point, call_id: call_id, hook: Hook.A, outcome: outcome, call: nil, pid: pid}
+
+  defp script_ask(core, module, point) do
+    test = self()
+
+    Hook.script(core, module, point, fn _ ->
+      send(test, {:asking, self()})
+      Helyx.Hook.ask(%{"q" => 1})
+    end)
+  end
+
+  defp script_hold_block(core, module, point, tag) do
+    test = self()
+
+    Hook.script(core, module, point, fn _ ->
+      :ok = Helyx.Tool.hold({test, :handle})
+      send(test, {tag, self()})
+      Process.sleep(:infinity)
+    end)
+  end
+
+  defp start_suspended_at_before(core, module, model) do
+    test = self()
+
+    Hook.script(core, module, :before_tool, fn _ ->
+      send(test, {:before, self()})
+      receive do: (:go -> :allow)
+    end)
+
+    {session, ref} = run(core, model)
+    pid = Session.pid(session)
+    assert_receive {:before, before}
+    :ok = :sys.suspend(pid)
+    send(before, :go)
+    {session, ref, pid}
+  end
+
   defp after_record(pid) do
-    {:messages, messages} = Process.info(pid, :messages)
-
-    Enum.find_value(messages, fn
+    Enum.find_value(mailbox(pid), fn
       {:asker, _turn_id, hook, {:hook, "c1"}} -> hook
       _other -> nil
     end)
   end
 
-  # Whether the start answer of "1" waits in the mailbox of `pid`.
-  defp start_answer?(pid) do
-    {:messages, messages} = Process.info(pid, :messages)
-    Enum.any?(messages, &match?({:tool_result, _, "1", {:started, _, _}}, &1))
-  end
-
-  # The index of the first message in the mailbox of `pid` that `fun`
-  # takes, or nil.
-  defp mailbox_index(pid, fun) do
-    {:messages, messages} = Process.info(pid, :messages)
-    Enum.find_index(messages, fun)
-  end
-
-  # The events that came so far.
-  defp collect_until_quiet(acc \\ []) do
-    receive do
-      {:helyx_event, event} -> collect_until_quiet([event | acc])
-    after
-      100 -> Enum.reverse(acc)
-    end
-  end
+  defp mailbox_index(pid, fun), do: Enum.find_index(mailbox(pid), fun)
 
   defp hook_entries(dir) do
     case Helyx.Store.with_db(dir, &Helyx.Store.list_entries/1) do
@@ -79,116 +103,103 @@ defmodule Helyx.Session.HooksTest do
 
   describe "before_tool" do
     @tag :tmp_dir
-    test "every hook allows: the call runs, and each answer is an entry", %{tmp_dir: dir} do
+    test "allows with full then compact entries; denies short-circuit and cut long reasons",
+         %{tmp_dir: dir} do
       core = core([Hook.A, Hook.B], @tools, sessions_dir: dir)
       Hook.script(core, Hook.B, :before_tool, fn _ -> {:allow, "fine"} end)
-      session = run(core, "loop", sessions_dir: dir)
-      events = collect_until(:turn_end)
+      {sid1, events} = run_turn(core, "loop", sessions_dir: dir)
+      tid = List.last(events).turn_id
 
       assert [{"c1", false, "HI"}, {"c2", true, "unknown tool: nope"}] = results(events)
       assert_receive {:hook, Hook.A, :before_tool, input}
-      assert_receive {:hook, Hook.B, :before_tool, _input}
-
-      turn_id = List.last(events).turn_id
+      assert_receive {:hook, Hook.B, :before_tool, %{session_id: ^sid1}}
 
       assert %{
                tool: "upcase",
                arguments: %{"text" => "hi"},
                call_id: "c1",
-               turn_id: ^turn_id,
+               turn_id: ^tid,
                provider: nil,
-               session_id: id,
+               session_id: ^sid1,
                cwd: cwd
              } = input
 
-      assert id == session.id and is_binary(cwd)
-
+      assert is_binary(cwd)
+      base = %{"type" => "hook", "point" => "before_tool", "turn_id" => tid, "call_id" => "c1"}
       assert [first, second | _] = hook_entries(dir)
 
-      assert first == %{
-               "type" => "hook",
-               "point" => "before_tool",
-               "turn_id" => turn_id,
-               "call_id" => "c1",
-               "hook" => "Helyx.Test.Hook.A",
-               "answer" => "allow",
-               "reason" => nil,
-               "tool" => "upcase",
-               "arguments" => ~s({"text":"hi"}),
-               "arguments_cut" => false
-             }
+      assert first ==
+               Map.merge(base, %{
+                 "hook" => "Helyx.Test.Hook.A",
+                 "answer" => "allow",
+                 "reason" => nil,
+                 "tool" => "upcase",
+                 "arguments" => ~s({"text":"hi"}),
+                 "arguments_cut" => false
+               })
 
-      # The later entries of the chain hold the call id only.
-      assert second == %{
-               "type" => "hook",
-               "point" => "before_tool",
-               "turn_id" => turn_id,
-               "call_id" => "c1",
-               "hook" => "Helyx.Test.Hook.B",
-               "answer" => "allow",
-               "reason" => "fine"
-             }
-    end
+      # Later entries of the chain hold the call id only.
+      b_entry = %{"hook" => "Helyx.Test.Hook.B", "answer" => "allow", "reason" => "fine"}
+      assert second == Map.merge(base, b_entry)
 
-    @tag :tmp_dir
-    test "a deny wins: the call does not run, and no later hook is asked", %{tmp_dir: dir} do
-      core = core([Hook.A, Hook.B], @tools, sessions_dir: dir)
+      # A deny wins: the call does not run, and no later hook or after_tool is asked.
       Hook.script(core, Hook.A, :before_tool, fn %{tool: tool} -> {:deny, "no #{tool}"} end)
-      run(core, "loop", sessions_dir: dir)
+      {sid2, events2} = run_turn(core, "loop", sessions_dir: dir)
+      turn2 = List.last(events2).turn_id
 
       assert [{"c1", true, "the hook Helyx.Test.Hook.A denied the call: no upcase"} | _] =
-               results(collect_until(:turn_end))
+               results(events2)
 
-      refute_received {:hook, Hook.B, :before_tool, _}
-      refute_received {:hook, _, :after_tool, %{call_id: "c1"}}
+      refute_received {:hook, Hook.B, :before_tool, %{session_id: ^sid2}}
+      refute_received {:hook, _, :after_tool, %{session_id: ^sid2, call_id: "c1"}}
 
-      assert [%{"answer" => "deny", "reason" => "no upcase", "call_id" => "c1"} | _] =
-               hook_entries(dir)
-    end
+      assert [%{"answer" => "deny", "reason" => "no upcase", "call_id" => "c1"}] =
+               for(%{"turn_id" => ^turn2} = e <- hook_entries(dir), do: e)
 
-    test "a deny reason over the result bound is cut as a result" do
-      core = core([Hook.A])
+      # A deny reason over the result bound is cut as a result.
       reason = String.duplicate("é", 40_000)
       Hook.script(core, Hook.A, :before_tool, fn _ -> {:deny, reason} end)
-      run(core, "loop")
+      {_sid, events3} = run_turn(core, "loop")
 
-      assert [{"c1", true, text} | _] = results(collect_until(:turn_end))
+      assert [{"c1", true, text} | _] = results(events3)
       assert byte_size(text) <= Message.max_result_bytes() and String.valid?(text)
       assert text =~ "[cut to"
     end
 
-    test "a failed hook denies the call: a raise, a bad return, a bad reason" do
+    @tag :tmp_dir
+    test "failed or timed-out hooks fail closed, skip later hooks, and record entries",
+         %{tmp_dir: dir} do
       core = core([Hook.A, Hook.B])
+      bad_contract = "it returned a value outside its contract"
 
       for {answer, how} <- [
             {fn _ -> raise "boom" end, "boom"},
             {fn _ -> exit(:gone) end, "exit"},
-            {fn _ -> :yes end, "it returned a value outside its contract"},
-            {fn _ -> {:deny, <<255>>} end, "it returned a value outside its contract"},
-            {fn _ -> {:allow, :atom} end, "it returned a value outside its contract"}
+            {fn _ -> :yes end, bad_contract},
+            {fn _ -> {:deny, <<255>>} end, bad_contract},
+            {fn _ -> {:allow, :atom} end, bad_contract}
           ] do
         Hook.script(core, Hook.A, :before_tool, answer)
-        run(core, "loop")
+        {sid, events} = run_turn(core, "loop")
 
-        assert [{"c1", true, text} | _] = results(collect_until(:turn_end))
+        assert [{"c1", true, text} | _] = results(events)
         assert text =~ "the hook Helyx.Test.Hook.A failed: "
         assert text =~ how
         assert text =~ "; the call was not run"
-        refute_received {:hook, Hook.B, :before_tool, %{call_id: "c1"}}
+        refute_received {:hook, Hook.B, :before_tool, %{session_id: ^sid, call_id: "c1"}}
       end
-    end
 
-    @tag :tmp_dir
-    test "a hook past its limit fails closed and is recorded", %{tmp_dir: dir} do
-      core = core([Hook.Short], @tools, sessions_dir: dir)
-      Hook.script(core, Hook.Short, :before_tool, fn _ -> Process.sleep(:infinity) end)
-      run(core, "loop", sessions_dir: dir)
+      short = core([Hook.Short, Hook.B], @tools, sessions_dir: dir)
+      Hook.script(short, Hook.Short, :before_tool, fn _ -> Process.sleep(:infinity) end)
+      {sid, events} = run_turn(short, "loop", sessions_dir: dir)
 
-      assert [{"c1", true, text} | _] = results(collect_until(:turn_end))
+      assert [{"c1", true, text} | _] = results(events)
 
       assert text ==
                "the hook Helyx.Test.Hook.Short failed: it ran past its limit of 100 ms; " <>
                  "the call was not run"
+
+      refute_received {:hook, Hook.B, :before_tool, %{session_id: ^sid, call_id: "c1"}}
 
       assert [%{"answer" => "failed", "reason" => "it ran past its limit of 100 ms"} | _] =
                hook_entries(dir)
@@ -197,16 +208,19 @@ defmodule Helyx.Session.HooksTest do
 
   describe "the hook entry" do
     @tag :tmp_dir
-    test "a reason and the arguments are cut at 4,096 bytes at a character boundary",
-         %{tmp_dir: dir} do
+    test "reason and arguments are cut at 4,096 bytes on a character boundary", %{tmp_dir: dir} do
+      at_bound = String.duplicate("a", 4_096)
+      assert Helyx.Session.HookEntry.cut(at_bound) == {at_bound, false}
+      assert Helyx.Session.HookEntry.cut(at_bound <> "a") == {at_bound, true}
+      assert Helyx.Session.HookEntry.cut(at_bound <> "é") == {at_bound, true}
+
       core = core([Hook.A], @tools, sessions_dir: dir)
 
       Hook.script(core, Hook.A, :before_tool, fn _ ->
         {:allow, "x" <> String.duplicate("é", 3_000)}
       end)
 
-      run(core, "big_args", sessions_dir: dir)
-      collect_until(:turn_end)
+      run_turn(core, "big_args", sessions_dir: dir)
 
       assert [%{"reason" => reason, "arguments" => arguments, "arguments_cut" => true}] =
                hook_entries(dir)
@@ -217,91 +231,60 @@ defmodule Helyx.Session.HooksTest do
       assert arguments == ~s({"text":") <> String.duplicate("é", 2_043)
     end
 
-    test "a text at the bound is not cut" do
-      text = String.duplicate("a", 4_096)
-      assert Helyx.Session.HookEntry.cut(text) == {text, false}
-      assert Helyx.Session.HookEntry.cut(text <> "a") == {text, true}
-      assert Helyx.Session.HookEntry.cut(text <> "é") == {text, true}
-    end
-
     @tag :tmp_dir
     @tag :capture_log
     test "a resume reads no hook entry, and drops a bad one", %{tmp_dir: dir} do
       core = core([Hook.A], @tools, sessions_dir: dir)
-      session = run(core, "loop", sessions_dir: dir)
+      {session, ref} = run(core, "loop", sessions_dir: dir)
       collect_until(:turn_end)
       transcript = snapshot(session).messages
-      stop_session(session, &GenServer.stop/1)
+      stop(session, ref)
 
       bad = %{"type" => "hook", "point" => 1}
       :ok = Helyx.Store.append_entry(Helyx.Core.store(core), session.id, "hook", bad)
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
+      {messages, log} =
+        ExUnit.CaptureLog.with_log(fn ->
           {:ok, resumed, _} = Session.resume(core, id: session.id, sessions_dir: dir)
-          {:ok, snapshot, _ref} = Session.subscribe(resumed)
-          send(self(), {:messages, snapshot.messages})
+          snapshot(resumed).messages
         end)
 
-      assert_received {:messages, messages}
       assert Enum.map(messages, & &1.id) == Enum.map(transcript, & &1.id)
       assert log =~ "a hook entry of the session store is not valid"
     end
   end
 
-  describe "an abort" do
+  describe "abort and late answer" do
     @tag :tmp_dir
-    test "kills the running hook with a cancel release, and it has no entry", %{tmp_dir: dir} do
+    test "abort cancel-releases hook without entry, and a late answer writes with no notice",
+         %{tmp_dir: dir} do
       core = core([Hook.A, Hook.B], @tools, sessions_dir: dir)
       test = self()
       Hook.script(core, Hook.A, :before_tool, fn _ -> {:allow, "first"} end)
+      script_hold_block(core, Hook.B, :before_tool, :holding)
 
-      Hook.script(core, Hook.B, :before_tool, fn _ ->
-        :ok = Helyx.Tool.hold({test, :handle})
-        send(test, :holding)
-        Process.sleep(:infinity)
-      end)
-
-      session = run(core, "loop", sessions_dir: dir)
-      assert_receive :holding
+      {session, _ref} = run(core, "loop", sessions_dir: dir)
+      assert_receive {:holding, _hook}
       :ok = Session.abort(session)
-      assert_receive {:released, Hook.B, [{_test, :handle}], :cancel}
+      assert_receive {:released, Hook.B, [{^test, :handle}], :cancel}
       assert %{data: %{outcome: :aborted}} = List.last(collect_until(:turn_end))
-
       assert [%{"hook" => "Helyx.Test.Hook.A", "reason" => "first"}] = hook_entries(dir)
-    end
-  end
-
-  describe "a late answer" do
-    @tag :tmp_dir
-    test "an answer of a turn that ended is written, with no notice", %{tmp_dir: dir} do
-      core = core([Hook.A], @tools, sessions_dir: dir)
-      session = run(core, "loop", sessions_dir: dir)
-      collect_until(:turn_end)
 
       # As the hands send it after an abort raced it.
-      record = %{
-        point: :after_tool,
-        call_id: "c9",
-        hook: Hook.A,
-        outcome: {:failed, "late"},
-        call: nil,
-        pid: nil
-      }
-
+      record = hook_record(:after_tool, "c9", {:failed, "late"})
       send(Session.pid(session), {:hook_answer, "ended-turn", record})
       _ = snapshot(session)
 
       assert %{"turn_id" => "ended-turn", "answer" => "failed", "reason" => "late"} =
                List.last(hook_entries(dir))
 
-      assert of_type(collect_until_quiet(), :notice) == []
+      refute_received {:helyx_event, %{type: :notice}}
     end
   end
 
   describe "after_tool" do
     @tag :tmp_dir
-    test "each hook gets the result the hook before it left; a keep is not recorded",
+    test "chains results, omits keeps, recovers from failure with notice, and cuts long results",
          %{tmp_dir: dir} do
       core = core([Hook.A, Hook.B], @tools, sessions_dir: dir)
 
@@ -310,15 +293,14 @@ defmodule Helyx.Session.HooksTest do
         _other -> :keep
       end)
 
-      run(core, "loop", sessions_dir: dir)
+      {sid1, events1} = run_turn(core, "loop", sessions_dir: dir)
+      assert [{"c1", true, "HI!"}, {"c2", true, "unknown tool: nope"}] = results(events1)
 
-      assert [{"c1", true, "HI!"}, {"c2", true, "unknown tool: nope"}] =
-               results(collect_until(:turn_end))
+      assert_receive {:hook, Hook.A, :after_tool,
+                      %{session_id: ^sid1, call_id: "c1", result: {:ok, "HI"}}}
 
-      assert_receive {:hook, Hook.A, :after_tool, %{call_id: "c1", result: {:ok, "HI"}}}
-      assert_receive {:hook, Hook.B, :after_tool, %{call_id: "c1", result: {:error, "HI!"}}}
-
-      after_entries = for %{"point" => "after_tool"} = e <- hook_entries(dir), do: e
+      assert_receive {:hook, Hook.B, :after_tool,
+                      %{session_id: ^sid1, call_id: "c1", result: {:error, "HI!"}}}
 
       assert [
                %{
@@ -328,118 +310,103 @@ defmodule Helyx.Session.HooksTest do
                  "call_id" => "c1",
                  "tool" => "upcase"
                }
-             ] = after_entries
-    end
+             ] = for(%{"point" => "after_tool"} = e <- hook_entries(dir), do: e)
 
-    test "a failed hook keeps the result and emits a notice" do
-      core = core([Hook.A, Hook.B])
+      # A failed hook keeps the result, emits a notice, and the next hook still runs.
       Hook.script(core, Hook.A, :after_tool, fn _ -> throw(:nope) end)
 
-      Hook.script(core, Hook.B, :after_tool, fn %{result: {s, t}} -> {:replace, {s, t <> "+"}} end)
+      Hook.script(core, Hook.B, :after_tool, fn %{result: {s, t}} ->
+        {:replace, {s, t <> "+"}}
+      end)
 
-      run(core, "loop")
-      events = collect_until(:turn_end)
+      {_sid, events2} = run_turn(core, "loop")
+      assert [{"c1", false, "HI+"} | _] = results(events2)
 
-      assert [{"c1", false, "HI+"} | _] = results(events)
-
-      assert Enum.any?(of_type(events, :notice), fn %{text: text} ->
+      assert Enum.any?(of_type(events2, :notice), fn %{text: text} ->
                text =~ "the hook Helyx.Test.Hook.A failed after the call c1: "
              end)
-    end
 
-    test "a replaced result over the result bound is cut" do
-      core = core([Hook.A])
+      # A replaced result over the result bound is cut.
       big = String.duplicate("a", 100_000)
       Hook.script(core, Hook.A, :after_tool, fn _ -> {:replace, {:ok, big}} end)
-      run(core, "loop")
-
-      assert [{"c1", false, text} | _] = results(collect_until(:turn_end))
-      assert byte_size(text) <= Message.max_result_bytes()
+      Hook.script(core, Hook.B, :after_tool, fn _ -> :keep end)
+      {_sid, events3} = run_turn(core, "loop")
+      assert [{"c1", false, text} | _] = results(events3)
+      assert text =~ "[cut to "
+      assert text =~ "aaaa"
+      assert byte_size(text) > 1_000 and byte_size(text) <= Message.max_result_bytes()
     end
-  end
 
-  describe "background" do
-    test "the after_tool hooks run once, on the start answer, and keep its status" do
+    test "runs once on a background start answer and preserves its status" do
       core = core([Hook.A], [Helyx.Test.Gate, Helyx.Test.Tool.Background])
 
       Hook.script(core, Hook.A, :after_tool, fn %{result: {:ok, text}} ->
         {:replace, {:error, "hooked " <> text}}
       end)
 
-      gate = Helyx.Test.Gate.open()
-      {:ok, session} = Session.start(core, model: "test/bg." <> gate)
-      {:ok, _snapshot, _ref} = Session.subscribe(session)
-      :ok = Session.prompt(session, "go")
-      assert_receive {:waiting, run}
+      run(core, "bg." <> Helyx.Test.Gate.open())
+      assert_receive {:waiting, bg_run}
 
       assert [{"1", true, text}] = results(collect_until(:turn_end))
       assert text =~ ~r/\A<background id="\S+" status="started">\nhooked started /
       assert_receive {:hook, Hook.A, :after_tool, %{call_id: "1"}}
 
-      send(run, :go)
+      send(bg_run, :go)
       collect_until(:turn_end)
       refute_received {:hook, Hook.A, :after_tool, _}
     end
   end
 
-  describe "background, no place" do
-    test "a start answer with no place runs no after_tool hook on it; the error result gets them" do
-      core = core([Hook.A], [Helyx.Test.Tool.NoPlace])
-      run(core, "call.no_place")
-
-      assert [{"c1", true, "started/1 needs a place from background/0"}] =
-               results(collect_until(:turn_end))
-
-      assert_receive {:hook, Hook.A, :after_tool, %{result: {:error, _}}}
-      refute_received {:hook, Hook.A, :after_tool, %{result: {:ok, "phantom"}}}
-    end
-
-    test "started/1 in a hook Task raises: a failed hook" do
-      core = core([Hook.A])
-      test = self()
-
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        send(test, {:raised, catch_error(Helyx.Tool.started("x"))})
-        :allow
-      end)
-
-      run(core, "loop")
-      assert_receive {:raised, %ArgumentError{}}
-      collect_until(:turn_end)
-    end
-  end
-
   describe "hook Tasks" do
-    test "a hook holds a handle; the hands release it at its end, before the call runs" do
-      core = core([Hook.A])
+    test "hook Task holds/releases handles and enforces tool-only and cross-process boundaries" do
+      core = core([Hook.A], @tools ++ [Helyx.Test.Tool.HookAsk, Helyx.Test.Tool.NoPlace])
       test = self()
 
+      # A call Task calling Helyx.Hook.ask/1 gets :not_running.
+      {_sid, events1} = run_turn(core, "call.hook_ask")
+      assert [{"c1", false, "not_running"}] = results(events1)
+
+      # A start answer with no place skips after_tool on it; the error result gets them.
+      {sid2, events2} = run_turn(core, "call.no_place")
+      assert [{"c1", true, "started/1 needs a place from background/0"}] = results(events2)
+      assert_receive {:hook, Hook.A, :after_tool, %{session_id: ^sid2, result: {:error, _}}}
+      refute_received {:hook, Hook.A, :after_tool, %{session_id: ^sid2, result: {:ok, "phantom"}}}
+
+      # Hook releases held handles before call, rejects tool-only APIs, and child has no hands.
       Hook.script(core, Hook.A, :before_tool, fn _ ->
         :ok = Helyx.Tool.hold({test, :handle})
+
+        send(
+          test,
+          {:hook_checks, catch_error(Helyx.Tool.started("x")), Helyx.Tool.background(),
+           Helyx.Tool.ask(%{"q" => 1})}
+        )
+
         :allow
       end)
 
-      run(core, "loop")
-      assert_receive {:released, Hook.A, [{_test, :handle}], :deliver}
-      assert [{"c1", false, "HI"} | _] = results(collect_until(:turn_end))
-    end
+      Hook.script(core, Hook.A, :after_tool, fn _ ->
+        context = Helyx.Tool.context()
 
-    # The limit counts the wait of the hook for its go (hooks.md): a hook
-    # that must hold before its kill has the limit of 2,000 ms of Hook.A,
-    # the margin for load, and the wait for that kill makes the test slow.
-    @tag :slow
-    test "a hook killed at its limit gets a cancel release" do
-      core = core([Hook.A])
-      test = self()
+        spawned =
+          Task.async(fn ->
+            Process.put(:helyx_call, context)
+            Helyx.Hook.ask(%{"q" => 1})
+          end)
 
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        :ok = Helyx.Tool.hold({test, :handle})
-        Process.sleep(:infinity)
+        send(test, {:spawned, Task.await(spawned)})
+        :keep
       end)
 
-      run(core, "loop")
-      assert_receive {:released, Hook.A, [{_test, :handle}], :cancel}
-      collect_until(:turn_end)
+      {_sid, events3} = run_turn(core, "loop")
+
+      assert_receive {:hook_checks, %ArgumentError{},
+                      {:error, "only a tool call can run in the background"},
+                      {:error, :not_running}}
+
+      assert_receive {:released, Hook.A, [{^test, :handle}], :deliver}
+      assert_receive {:spawned, {:error, :not_running}}
+      assert [{"c1", false, "HI"} | _] = results(events3)
     end
 
     test "an unconfirmed release fails its hook and refuses the next hook start" do
@@ -451,8 +418,7 @@ defmodule Helyx.Session.HooksTest do
         {:replace, {:ok, "replaced"}}
       end)
 
-      run(core, "loop")
-      events = collect_until(:turn_end)
+      {_sid, events} = run_turn(core, "loop")
 
       # A's answer does not count: its handle is unconfirmed. B is refused.
       assert [{"c1", false, "HI"}, {"c2", true, text2}] = results(events)
@@ -467,35 +433,19 @@ defmodule Helyx.Session.HooksTest do
       assert Enum.any?(notices, &(&1 =~ "Hook.B failed after the call c1: a resource from an"))
       refute_received {:hook, Hook.B, :after_tool, _}
     end
-
-    test "a hook Task is no tool call: background/0 refuses it" do
-      core = core([Hook.A])
-      test = self()
-
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        send(test, {:background, Helyx.Tool.background()})
-        :allow
-      end)
-
-      run(core, "loop")
-      assert_receive {:background, {:error, "only a tool call can run in the background"}}
-      collect_until(:turn_end)
-    end
   end
 
   describe "the hands" do
-    # A limit of 2,000 ms, as in the cancel release test above.
+    # The limit counts the wait of the hook for its go (hooks.md): a hook
+    # that must hold before its kill has the 2,000 ms limit of Hook.A, the
+    # margin for load, and waiting for that kill makes the test slow.
     @tag :slow
-    test "the limit holds while the hands are busy: the hook is killed by the timer server" do
+    test "timer server kills hook at its limit while hands are busy, with a cancel release" do
       core = core([Hook.A])
       test = self()
+      script_hold_block(core, Hook.A, :before_tool, :hook_task)
 
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        send(test, {:hook_task, self()})
-        Process.sleep(:infinity)
-      end)
-
-      session = run(core, "loop")
+      {session, _ref} = run(core, "loop")
       assert_receive {:hook_task, hook_task}
       hands = :sys.get_state(Session.pid(session)).hands
       ref = Process.monitor(hook_task)
@@ -504,44 +454,21 @@ defmodule Helyx.Session.HooksTest do
       assert_receive {:DOWN, ^ref, :process, ^hook_task, :killed}, 5_000
       :erlang.resume_process(hands)
 
+      assert_receive {:released, Hook.A, [{^test, :handle}], :cancel}
       assert [{"c1", true, text} | _] = results(collect_until(:turn_end))
       assert text =~ "past its limit of 2000 ms"
     end
 
-    test "a call Task that dies while its hook runs takes the hook with it, released" do
+    test "non-call hook request is ignored, and dying call Task kills and releases its hook" do
       core = core([Hook.A])
       test = self()
+      script_hold_block(core, Hook.A, :after_tool, :hook_task)
 
-      Hook.script(core, Hook.A, :after_tool, fn
-        %{call_id: "c1"} ->
-          :ok = Helyx.Tool.hold({test, :handle})
-          send(test, {:hook_task, self()})
-          Process.sleep(:infinity)
-
-        _other ->
-          :keep
-      end)
-
-      session = run(core, "loop")
+      {session, _ref} = run(core, "loop")
       assert_receive {:hook_task, hook_task}
-      %{tasks: tasks} = :sys.get_state(:sys.get_state(Session.pid(session)).hands)
-      [call_task] = for {_ref, %{task: task, kind: {:call, "c1"}}} <- tasks, do: task.pid
-      ref = Process.monitor(hook_task)
-      Process.exit(call_task, :kill)
-
-      assert_receive {:DOWN, ^ref, :process, ^hook_task, _reason}
-      assert_receive {:released, Hook.A, [{_test, :handle}], :cancel}
-      assert [{"c1", true, "tool crashed: :killed"} | _] = results(collect_until(:turn_end))
-    end
-
-    test "a hook request of a process that is no call Task gets no answer, and the hands live" do
-      core = core([Hook.A])
-      Hook.script(core, Hook.A, :before_tool, fn _ -> Process.sleep(:infinity) end)
-      session = run(core, "loop")
-      assert_receive {:hook, Hook.A, :before_tool, _}
       hands = :sys.get_state(Session.pid(session)).hands
 
-      # As a call Task that a cancel killed after it sent its request.
+      # A request from a process that is not a call Task gets no answer, and hands live.
       request = %{
         module: Hook.A,
         ms: 100,
@@ -553,13 +480,20 @@ defmodule Helyx.Session.HooksTest do
 
       assert catch_exit(GenServer.call(hands, {:hook, request}, 200))
       assert Process.alive?(hands)
-      :ok = Session.abort(session)
-      collect_until(:turn_end)
+
+      %{tasks: tasks} = :sys.get_state(hands)
+      [call_task] = for {_ref, %{task: task, kind: {:call, "c1"}}} <- tasks, do: task.pid
+      ref = Process.monitor(hook_task)
+      Process.exit(call_task, :kill)
+
+      assert_receive {:DOWN, ^ref, :process, ^hook_task, _reason}
+      assert_receive {:released, Hook.A, [{^test, :handle}], :cancel}
+      assert [{"c1", true, "tool crashed: :killed"} | _] = results(collect_until(:turn_end))
     end
   end
 
   describe "asks" do
-    test "a hook asks with Helyx.Hook.ask/1, and the answer goes to the hook" do
+    test "hook asks deliver answers and hook_answer closes an open ask before :DOWN" do
       core = core([Hook.A])
 
       Hook.script(core, Hook.A, :before_tool, fn
@@ -571,101 +505,111 @@ defmodule Helyx.Session.HooksTest do
           :allow
       end)
 
-      session = run(core, "ask")
+      {s1, ref1} = run(core, "ask")
 
       [%{ask_id: id, call_id: "a1", tool: "ask", request: %{"allow?" => true}}] =
-        of_type(collect_until(:ask), :ask)
+        await_event(:ask)
 
-      assert Session.answer(session, id, %{"ok" => false}) == :ok
+      assert Session.answer(s1, id, %{"ok" => false}) == :ok
       assert [{"a1", true, text}] = results(collect_until(:turn_end))
       assert text == "the hook Helyx.Test.Hook.A denied the call: the user said no"
-    end
+      stop(s1, ref1)
 
-    # The test kills the hook while it asks: a hook of 100 ms could be
-    # killed at its limit before it asks, since the limit counts its wait
-    # for its go.
-    @tag :capture_log
-    test "the end of the hook Task ends its ask, so no question stays open" do
-      core = core([Hook.A])
-      test = self()
-
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        send(test, {:asking, self()})
-        Helyx.Hook.ask(%{"q" => 1})
-      end)
-
-      session = run(core, "ask")
+      script_ask(core, Hook.A, :before_tool)
+      {s2, _ref2} = run(core, "ask")
       assert_receive {:asking, hook}
-      [%{ask_id: id}] = of_type(collect_until(:ask), :ask)
-      Process.exit(hook, :kill)
+      assert %{data: %{ask_id: id2}, turn_id: turn_id} = List.last(collect_until(:ask))
 
-      assert [%{ask_id: ^id, outcome: :ended}] = of_type(collect_until(:ask_end), :ask_end)
-      assert Session.answer(session, id, %{}) == {:error, :not_waiting}
-      assert [{"a1", true, text}] = results(collect_until(:turn_end))
-      assert text =~ "the hook Helyx.Test.Hook.A failed"
-      assert snapshot(session).asks == []
+      # Hands answer while the hook Task still lives, so no :DOWN can end the ask.
+      record = hook_record(:before_tool, "a1", {:failed, "x"}, hook)
+      send(Session.pid(s2), {:hook_answer, turn_id, record})
+
+      assert [%{ask_id: ^id2, outcome: :ended}] = await_event(:ask_end)
+      assert Process.alive?(hook)
+      assert snapshot(s2).asks == []
+      :ok = Session.abort(s2)
+      collect_until(:turn_end)
     end
 
-    test "a hook Task runs only after the session stored its record and let it go" do
-      core = core([Hook.A])
+    # Kills the hook while it asks: a 100 ms hook could hit its limit before
+    # asking, since the limit counts its wait for its go.
+    @tag :capture_log
+    test "killing an asking hook ends its ask and sends hook_answer before the next asker" do
+      core = core([Hook.B, Hook.A])
+      script_ask(core, Hook.B, :before_tool)
+
+      {s1, ref1} = run(core, "ask")
+      assert_receive {:asking, hook1}
+      [%{ask_id: id}] = await_event(:ask)
+      Process.exit(hook1, :kill)
+
+      assert [%{ask_id: ^id, outcome: :ended}] = await_event(:ask_end)
+      assert Session.answer(s1, id, %{}) == {:error, :not_waiting}
+      assert [{"a1", true, text}] = results(collect_until(:turn_end))
+      assert text =~ "the hook Helyx.Test.Hook.B failed"
+      assert snapshot(s1).asks == []
+      stop(s1, ref1)
+
+      # The after_tool chain goes on past a failed hook; the answer with its pid
+      # arrives before the next hook's asker record.
+      Hook.script(core, Hook.B, :before_tool, fn _ -> :allow end)
+      script_ask(core, Hook.B, :after_tool)
+
+      {s2, _ref2} = run(core, "loop")
+      pid = Session.pid(s2)
+      assert_receive {:asking, hook2}
+      collect_until(:ask)
+      :ok = :sys.suspend(pid)
+      Process.exit(hook2, :kill)
+
+      next = &match?({:asker, _, _, {:hook, "c1"}}, &1)
+      wait_until(fn -> mailbox_index(pid, next) != nil end)
+      next_idx = mailbox_index(pid, next)
+      answer_idx = mailbox_index(pid, &match?({:hook_answer, _, %{pid: ^hook2}}, &1))
+      assert is_integer(answer_idx) and is_integer(next_idx) and answer_idx < next_idx
+
+      :ok = :sys.resume(pid)
+      collect_until(:turn_end)
+    end
+
+    test "hook Task and background run wait for session acknowledgement before proceeding" do
       test = self()
+      core1 = core([Hook.A])
 
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        send(test, {:before, self()})
-        receive do: (:go -> :allow)
-      end)
-
-      Hook.script(core, Hook.A, :after_tool, fn _ ->
+      Hook.script(core1, Hook.A, :after_tool, fn _ ->
         send(test, :after_ran)
         :keep
       end)
 
-      session = run(core, "loop")
-      pid = Session.pid(session)
-      assert_receive {:before, before}
-      # The session handles no message until it resumes.
-      :ok = :sys.suspend(pid)
-      send(before, :go)
+      {s1, ref1, pid1} = start_suspended_at_before(core1, Hook.A, "loop")
 
-      # The hands started the after_tool hook and sent its record; the
-      # hook waits for the session.
-      wait_until(fn -> after_record(pid) != nil end)
-      hook = after_record(pid)
-      assert Process.alive?(hook)
+      # Hands started the after_tool hook and sent its record; it waits for the session.
+      wait_until(fn -> after_record(pid1) != nil end)
+      assert Process.alive?(after_record(pid1))
       refute_receive :after_ran, @load_ms
 
-      :ok = :sys.resume(pid)
+      :ok = :sys.resume(pid1)
       assert_receive :after_ran
       assert [{"c1", false, "HI"} | _] = results(collect_until(:turn_end))
-    end
+      stop(s1, ref1)
 
-    test "a background run goes on only after the session took its start answer" do
-      core = core([Hook.Before], [Helyx.Test.Tool.BgAsk, Helyx.Test.Tool.GateWait])
-      test = self()
+      # Background run waits for its start answer to be taken and cannot ask as a later call "1".
+      core2 = core([Hook.Before], [Helyx.Test.Tool.BgAsk, Helyx.Test.Tool.GateWait])
+      gate = Helyx.Test.Gate.open()
+      {_s2, _ref2, pid2} = start_suspended_at_before(core2, Hook.Before, "reuse." <> gate)
 
-      Hook.script(core, Hook.Before, :before_tool, fn _ ->
-        send(test, {:before, self()})
-        receive do: (:go -> :allow)
+      wait_until(fn ->
+        mailbox_index(pid2, &match?({:tool_result, _, "1", {:started, _, _}}, &1)) != nil
       end)
 
-      gate = Helyx.Test.Gate.open()
-      session = run(core, "reuse." <> gate)
-      pid = Session.pid(session)
-      assert_receive {:before, before}
-      :ok = :sys.suspend(pid)
-      send(before, :go)
-
-      # The start answer waits in the mailbox of the session, and the run
-      # waits for the session.
-      wait_until(fn -> start_answer?(pid) end)
       refute_receive {:bg, _run}, @load_ms
 
-      :ok = :sys.resume(pid)
-      assert_receive {:bg, run}
+      :ok = :sys.resume(pid2)
+      assert_receive {:bg, bg_run}
       assert_receive {:before, second}
       send(second, :go)
       assert_receive {:call, call}
-      send(run, :go)
+      send(bg_run, :go)
       assert_receive {:bg_ask, {:error, :not_running}}
       send(call, :go)
       collect_until(:turn_end)
@@ -673,136 +617,18 @@ defmodule Helyx.Session.HooksTest do
 
     test "an ask is taken at once while the hands release another Task" do
       core = core([], [Helyx.Test.Tool.SlowRelease, Helyx.Test.Tool.GateAsk])
-      gate = Helyx.Test.Gate.open()
-      session = run(core, "release_ask." <> gate)
+      {session, _ref} = run(core, "release_ask." <> Helyx.Test.Gate.open())
       assert_receive {:ready, asker}
       # The hands are in the release of c1 until `releaser` gets :go.
       assert_receive {:releasing, releaser}
       send(asker, :go)
 
-      assert [%{ask_id: id, call_id: "a1", request: %{"q" => "now"}}] =
-               of_type(collect_until(:ask), :ask)
-
+      assert [%{ask_id: id, call_id: "a1", request: %{"q" => "now"}}] = await_event(:ask)
       assert Session.answer(session, id, %{"ok" => true}) == :ok
       send(releaser, :go)
 
       assert Enum.sort(results(collect_until(:turn_end))) ==
                [{"a1", false, ~s({"ok":true})}, {"c1", false, "held"}]
-    end
-
-    test "a background run cannot ask as a later call of the same id" do
-      core = core([], [Helyx.Test.Tool.BgAsk, Helyx.Test.Tool.GateWait])
-      gate = Helyx.Test.Gate.open()
-      run(core, "reuse." <> gate)
-      assert_receive {:bg, bg}
-      # The second call "1" runs now.
-      assert_receive {:call, call}
-      send(bg, :go)
-      assert_receive {:bg_ask, {:error, :not_running}}
-      send(call, :go)
-      collect_until(:turn_end)
-    end
-
-    test "a call Task that calls Helyx.Hook.ask/1 gets not_running" do
-      core = core([Hook.A], [Helyx.Test.Tool.HookAsk])
-      run(core, "call.hook_ask")
-      assert [{"c1", false, "not_running"}] = results(collect_until(:turn_end))
-    end
-
-    test "the answer of a hook ends its ask, whatever the order of its :DOWN" do
-      core = core([Hook.A])
-      test = self()
-
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        send(test, {:asking, self()})
-        Helyx.Hook.ask(%{"q" => 1})
-      end)
-
-      session = run(core, "ask")
-      assert_receive {:asking, hook}
-      assert %{data: %{ask_id: id}, turn_id: turn_id} = List.last(collect_until(:ask))
-
-      # The answer of the hook as the hands send it when the hook ended,
-      # here while the hook Task lives, so no :DOWN can end the ask.
-      record = %{point: :before_tool, call_id: "a1", hook: Hook.A, outcome: {:failed, "x"}}
-
-      send(
-        Session.pid(session),
-        {:hook_answer, turn_id, Map.merge(record, %{call: nil, pid: hook})}
-      )
-
-      assert [%{ask_id: ^id, outcome: :ended}] = of_type(collect_until(:ask_end), :ask_end)
-      assert Process.alive?(hook)
-      assert snapshot(session).asks == []
-      :ok = Session.abort(session)
-      collect_until(:turn_end)
-    end
-
-    # The test kills B while it asks, as in the test above.
-    @tag :capture_log
-    test "the hands send the answer of a hook killed while it asks with its pid, before the next record" do
-      core = core([Hook.B, Hook.A])
-      test = self()
-
-      # The after_tool chain goes on past a failed hook.
-      Hook.script(core, Hook.B, :after_tool, fn _ ->
-        send(test, {:asking, self()})
-        Helyx.Hook.ask(%{"q" => 1})
-      end)
-
-      session = run(core, "loop")
-      pid = Session.pid(session)
-      assert_receive {:asking, hook}
-      collect_until(:ask)
-      :ok = :sys.suspend(pid)
-      Process.exit(hook, :kill)
-
-      # B is killed; the hands answer for it, then start A.
-      next = &match?({:asker, _, _, {:hook, "c1"}}, &1)
-      wait_until(fn -> mailbox_index(pid, next) != nil end)
-      answer = mailbox_index(pid, &match?({:hook_answer, _, %{pid: ^hook}}, &1))
-      assert answer != nil
-      assert answer < mailbox_index(pid, next)
-
-      :ok = :sys.resume(pid)
-      collect_until(:turn_end)
-    end
-
-    test "a hook Task that calls Helyx.Tool.ask/1 gets not_running" do
-      core = core([Hook.A])
-      test = self()
-
-      Hook.script(core, Hook.A, :before_tool, fn _ ->
-        send(test, {:tool_ask, Helyx.Tool.ask(%{"q" => 1})})
-        :allow
-      end)
-
-      run(core, "loop")
-      assert_receive {:tool_ask, {:error, :not_running}}
-      collect_until(:turn_end)
-    end
-
-    test "a process that a hook starts gets not_running" do
-      core = core([Hook.A])
-      test = self()
-
-      Hook.script(core, Hook.A, :after_tool, fn _ ->
-        # A process that the hook starts has no hands.
-        context = Helyx.Tool.context()
-
-        spawned =
-          Task.async(fn ->
-            Process.put(:helyx_call, context)
-            Helyx.Hook.ask(%{"q" => 1})
-          end)
-
-        send(test, {:spawned, Task.await(spawned)})
-        :keep
-      end)
-
-      run(core, "loop")
-      assert_receive {:spawned, {:error, :not_running}}
-      collect_until(:turn_end)
     end
   end
 end

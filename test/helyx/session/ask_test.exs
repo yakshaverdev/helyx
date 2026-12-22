@@ -5,40 +5,54 @@ defmodule Helyx.Session.AskTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2, snapshot: 1, wait_until: 1]
-  import Helyx.Test.SessionCase, only: [start_core: 1, final_text: 1]
+  import Helyx.Test.SessionCase, only: [final_text: 1, start_core: 1]
 
-  alias Helyx.{Event, Message, Session}
+  alias Helyx.Event
+  alias Helyx.Message
+  alias Helyx.Session
+  alias Helyx.Session.Input
 
   setup do
     %{core: start_core([Helyx.Test.Provider, Helyx.Test.Tool.Ask])}
   end
 
-  defp start(core, model, subscribe_opts \\ [answers: true]) do
+  defp start(core, model) do
     {:ok, session} = Session.start(core, model: "test/#{model}")
-    {:ok, _snapshot, _ref} = Session.subscribe(session, subscribe_opts)
+    {:ok, _snapshot, _ref} = Session.subscribe(session, answers: true)
     :ok = Session.prompt(session, "go")
     session
   end
 
-  defp results(events),
-    do:
-      for(
-        %{message: m} <- of_type(events, :tool_execution_end),
-        do: {m.is_error, Message.text(m)}
-      )
+  defp spawn_client(session, body) do
+    test = self()
+
+    pid =
+      spawn_link(fn ->
+        {:ok, _, _} = Session.subscribe(session, answers: true)
+        send(test, :subscribed)
+        body.()
+      end)
+
+    assert_receive :subscribed
+    pid
+  end
+
+  defp next_ask, do: hd(of_type(collect_until(:ask), :ask))
+  defp next_ask_end, do: hd(of_type(collect_until(:ask_end), :ask_end))
+
+  defp results(events) do
+    for %{message: m} <- of_type(events, :tool_execution_end), do: {m.is_error, Message.text(m)}
+  end
 
   # A JSON object whose JSON has `bytes` bytes: `{"t":"` and `"}` around the text.
   defp answer_of(bytes), do: %{"t" => String.duplicate("a", bytes - 8)}
 
-  test "the first answer goes to the call, a later one finds no ask", %{core: core} do
+  test "answer delivery, validation, actor, abort, and idle/missing errors", %{core: core} do
     session = start(core, "ask")
-
     assert %Event{data: ask, turn_id: turn_id} = List.last(collect_until(:ask))
     assert %{ask_id: id, call_id: "a1", tool: "ask", request: %{"q" => "one"}} = ask
-    assert Helyx.Session.Id.valid?(id)
-    assert turn_id != nil
+    assert Helyx.Session.Id.valid?(id) and turn_id != nil
     assert snapshot(session).asks == [ask]
-
     assert Session.answer(session, "a1", %{"pick" => ["y"]}) == {:error, :not_waiting}
     assert Session.answer(session, id, %{"pick" => ["x"], "n" => 1.5}) == :ok
     assert Session.answer(session, id, %{"pick" => ["y"]}) == {:error, :not_waiting}
@@ -48,67 +62,69 @@ defmodule Helyx.Session.AskTest do
     assert results(events) == [{false, ~s({"n":1.5,"pick":["x"]})}]
     assert final_text(events) == ~s({"n":1.5,"pick":["x"]})
     assert snapshot(session).asks == []
-  end
 
-  test "an answer with an actor gives an ask_end that names it", %{core: core} do
-    session = start(core, "ask")
-    assert %Event{data: %{ask_id: id}} = List.last(collect_until(:ask))
+    # An ask with no running call gets :not_running; a missing session gets :session_not_found.
+    pid = Session.pid(session)
+    assert GenServer.call(pid, {:ask, :tool, "a1", "ask", %{}}) == {:error, :not_running}
+    missing = %Session{id: "nosuchsessi0", core: core}
+    assert Session.answer(missing, "a1", %{}) == {:error, :session_not_found}
+
+    # Session 2: invalid answers/actors are rejected; a max-size 16 KiB answer with actor succeeds.
+    s2 = start(core, "ask")
+    %{ask_id: id2} = next_ask()
+
+    bad_values =
+      ["text", [1], %{q: "atom key"}, %{"q" => <<255>>}, %{<<255>> => 1}, %{"q" => :atom}] ++
+        [%{"q" => {1, 2}}, %{"q" => [1 | 2]}, %{"q" => 10 ** 100}, %{"q" => self()}] ++
+        [URI.parse("http://x"), answer_of(16_385), %{"q" => String.duplicate("é", 8_189)}]
+
+    for bad <- bad_values do
+      actual = Session.answer(s2, id2, bad)
+      assert actual == {:error, :invalid_answer}, "#{inspect(bad)}: got #{inspect(actual)}"
+    end
+
+    assert byte_size(JSON.encode!(answer_of(16_384))) == 16_384
+    assert Session.check_answer(answer_of(16_385)) == {:error, :invalid_answer}
+    assert Session.check_answer(answer_of(16_384)) == :ok
     actor = %{id: "u1", name: "Ada"}
+    assert Session.answer(s2, id2, %{}, actor: %{id: ""}) == {:error, :invalid_actor}
+    assert Session.answer(s2, id2, answer_of(16_384), actor: actor) == :ok
+    events2 = collect_until(:turn_end)
+    assert of_type(events2, :ask_end) == [%{ask_id: id2, outcome: :answered, actor: actor}]
+    assert [{false, text}] = results(events2)
+    assert byte_size(text) == 16_384
 
-    assert Session.answer(session, id, %{"pick" => ["x"]}, actor: %{id: ""}) ==
-             {:error, :invalid_actor}
-
-    assert Session.answer(session, id, %{"pick" => ["x"]}, actor: actor) == :ok
-    events = collect_until(:turn_end)
-    assert of_type(events, :ask_end) == [%{ask_id: id, outcome: :answered, actor: actor}]
+    # Session 3: abort ends the ask before turn_end, and the call is aborted.
+    s3 = start(core, "ask")
+    %{ask_id: id3} = next_ask()
+    :ok = Session.abort(s3)
+    events3 = collect_until(:turn_end)
+    assert of_type(events3, :ask_end) == [%{ask_id: id3, outcome: :ended}]
+    types = Enum.map(events3, & &1.type)
+    ask_end_idx = Enum.find_index(types, &(&1 == :ask_end))
+    turn_end_idx = Enum.find_index(types, &(&1 == :turn_end))
+    assert is_integer(ask_end_idx) and is_integer(turn_end_idx) and ask_end_idx < turn_end_idx
+    assert results(events3) == [{true, "aborted"}]
+    assert Session.answer(s3, id3, %{}) == {:error, :not_waiting}
+    assert snapshot(s3).asks == []
   end
 
-  test "with no subscriber that can answer, the ask returns at once", %{core: core} do
-    start(core, "ask", [])
+  test "with no answering subscriber, or after the last one disconnects, ask returns no_client",
+       %{core: core} do
+    {:ok, session} = Session.start(core, model: "test/ask")
+    client = spawn_client(session, fn -> receive do: (:stop -> :ok) end)
+    send(client, :stop)
+    wait_until(fn -> :sys.get_state(Session.pid(session)).subscribers == %{} end)
+    {:ok, _snapshot, _ref} = Session.subscribe(session)
+    :ok = Session.prompt(session, "go")
     events = collect_until(:turn_end)
-
     assert of_type(events, :ask) == []
     assert results(events) == [{true, "no_client"}]
   end
 
-  test "a subscriber that can answer counts only while it is subscribed", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/ask")
-    test = self()
-
-    client =
-      spawn(fn ->
-        {:ok, _, _} = Session.subscribe(session, answers: true)
-        send(test, :subscribed)
-        receive do: (:stop -> :ok)
-      end)
-
-    assert_receive :subscribed
-    send(client, :stop)
-    wait_until(fn -> :sys.get_state(Session.pid(session)).subscribers == %{} end)
-
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    :ok = Session.prompt(session, "go")
-    assert results(collect_until(:turn_end)) == [{true, "no_client"}]
-  end
-
-  test "an abort ends the ask before turn_end, and the call is aborted", %{core: core} do
-    session = start(core, "ask")
-    [%{ask_id: id}] = of_type(collect_until(:ask), :ask)
-
-    :ok = Session.abort(session)
-    events = collect_until(:turn_end)
-
-    assert of_type(events, :ask_end) == [%{ask_id: id, outcome: :ended}]
-    types = Enum.map(events, & &1.type)
-    assert Enum.find_index(types, &(&1 == :ask_end)) < Enum.find_index(types, &(&1 == :turn_end))
-    assert results(events) == [{true, "aborted"}]
-    assert Session.answer(session, id, %{}) == {:error, :not_waiting}
-    assert snapshot(session).asks == []
-  end
-
   test "two calls ask at once; each answer ends its own ask", %{core: core} do
     session = start(core, "ask2")
-    asks = of_type(collect_until(:ask) ++ collect_until(:ask), :ask)
+    asks = [next_ask(), next_ask()]
 
     assert [
              %{call_id: "a1", tool: "ask", request: %{"q" => "one"}},
@@ -118,11 +134,9 @@ defmodule Helyx.Session.AskTest do
     assert snapshot(session).asks == asks
     %{"a1" => one, "a2" => two} = Map.new(asks, &{&1.call_id, &1.ask_id})
     assert one != two
-
     assert Session.answer(session, two, %{"to" => "two"}) == :ok
-    assert [%{ask_id: ^two, outcome: :answered}] = of_type(collect_until(:ask_end), :ask_end)
+    assert next_ask_end() == %{ask_id: two, outcome: :answered}
     assert snapshot(session).asks == Enum.reject(asks, &(&1.ask_id == two))
-
     assert Session.answer(session, one, %{"to" => "one"}) == :ok
     events = collect_until(:turn_end)
     assert Enum.sort(results(events)) == [{false, ~s({"to":"one"})}, {false, ~s({"to":"two"})}]
@@ -136,24 +150,19 @@ defmodule Helyx.Session.AskTest do
     test = self()
 
     late =
-      spawn_link(fn ->
-        {:ok, _, _} = Session.subscribe(session, answers: true)
-        send(test, :subscribed)
-
-        receive do: ({:answer, key} ->
-                       send(test, {:late, Session.answer(session, key, %{"n" => 2})}))
+      spawn_client(session, fn ->
+        receive do
+          {:answer, key} -> send(test, {:late, Session.answer(session, key, %{"n" => 2})})
+        end
       end)
 
-    assert_receive :subscribed
-    assert [first] = of_type(collect_until(:ask), :ask)
+    first = next_ask()
     assert Session.answer(session, first.ask_id, %{"n" => 1}) == :ok
-    assert [second] = of_type(collect_until(:ask), :ask)
+    second = next_ask()
     assert second.request == %{"q" => "two"}
-
     send(late, {:answer, first.ask_id})
     assert_receive {:late, {:error, :not_waiting}}
     assert snapshot(session).asks == [second]
-
     assert Session.answer(session, second.ask_id, %{"n" => 3}) == :ok
     assert results(collect_until(:turn_end)) == [{false, ~s({"n":1}\n{"n":3})}]
   end
@@ -161,17 +170,14 @@ defmodule Helyx.Session.AskTest do
   @tag :capture_log
   test "a call that ends while it asks ends its ask; the other ask stays", %{core: core} do
     session = start(core, "ask2")
-    collect_until(:ask)
-    collect_until(:ask)
+    _ = [next_ask(), next_ask()]
     # The caller of the ask is the Task of the call.
     %{phase: %{turn: %{asks: asks}}} = :sys.get_state(Session.pid(session))
     [{one, {task, _tag}, _ask, _monitor}] = for {_, _, %{call_id: "a1"}, _} = e <- asks, do: e
     Process.exit(task, :kill)
-
-    assert [%{ask_id: ^one, outcome: :ended}] = of_type(collect_until(:ask_end), :ask_end)
+    assert next_ask_end() == %{ask_id: one, outcome: :ended}
     assert [%{call_id: "a2", ask_id: two}] = snapshot(session).asks
     assert Session.answer(session, one, %{}) == {:error, :not_waiting}
-
     assert Session.answer(session, two, %{"to" => "two"}) == :ok
 
     assert [{false, ~s({"to":"two"})}, {true, "tool crashed: :killed"}] =
@@ -179,15 +185,12 @@ defmodule Helyx.Session.AskTest do
   end
 
   @tag :capture_log
-  test "a request that is not a JSON object fails the call as a raise", %{core: core} do
+  test "requests must be JSON objects of at most 64 KiB", %{core: core} do
     start(core, "ask_bad")
     events = collect_until(:turn_end)
-
     assert of_type(events, :ask) == []
     assert results(events) == [{true, "an ask request is a JSON object of at most 64 KiB"}]
-  end
 
-  test "a request of at most 64 KiB of JSON goes to the session", %{core: core} do
     Process.put(:helyx_call, %{core: core, session_id: "s1", call_id: "c1", tool: "ask"})
     test = self()
 
@@ -207,63 +210,6 @@ defmodule Helyx.Session.AskTest do
     assert Helyx.Tool.ask(answer_of(65_536)) == {:ok, answer_of(65_536)}
   end
 
-  test "an ask of no running call of the turn gets not_running", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/ask")
-    {:ok, _snapshot, _ref} = Session.subscribe(session, answers: true)
-
-    assert GenServer.call(Session.pid(session), {:ask, :tool, "a1", "ask", %{}}) ==
-             {:error, :not_running}
-  end
-
-  test "an answer is a JSON object of valid UTF-8 of at most 16 KiB", %{core: core} do
-    session = start(core, "ask")
-    [%{ask_id: id}] = of_type(collect_until(:ask), :ask)
-
-    for bad <- [
-          "text",
-          [1],
-          %{q: "atom key"},
-          %{"q" => <<255>>},
-          %{<<255>> => 1},
-          %{"q" => :atom},
-          %{"q" => {1, 2}},
-          %{"q" => [1 | 2]},
-          %{"q" => 10 ** 100},
-          %{"q" => self()},
-          URI.parse("http://x"),
-          answer_of(16_385),
-          %{"q" => String.duplicate("é", 8_189)}
-        ] do
-      assert Session.answer(session, id, bad) == {:error, :invalid_answer}
-    end
-
-    assert byte_size(JSON.encode!(answer_of(16_384))) == 16_384
-    assert Session.check_answer(answer_of(16_385)) == {:error, :invalid_answer}
-    assert Session.check_answer(answer_of(16_384)) == :ok
-    assert Session.answer(session, id, answer_of(16_384)) == :ok
-    assert [{false, text}] = results(collect_until(:turn_end))
-    assert byte_size(text) == 16_384
-  end
-
-  test "the size check of an answer is exact at its bound for every shape" do
-    for value <- [
-          %{},
-          %{"a" => [], "b" => %{}},
-          %{
-            "t" => "q\"\\\n\t\u0001é😀/",
-            "n" => [-12, 0, 1.5, 1.0e300, -2.5e-7, true, false, nil]
-          },
-          %{"k\"ey" => %{"in" => [[], %{}, ["x", %{"y" => [1, [2, [3]]]}]]}},
-          Map.new(1..40, &{"k#{&1}", &1}),
-          %{"" => ""},
-          %{"n" => [10 ** 100 - 1, -(10 ** 100 - 1)]}
-        ] do
-      size = byte_size(JSON.encode!(value))
-      assert Helyx.Session.Input.json_object(value, size) == :ok
-      assert Helyx.Session.Input.json_object(value, size - 1) == :error
-    end
-  end
-
   # Literals, which are on no process heap: a copy of the integer is the
   # only large term that the check could make (#744: `abs/1` copied the
   # magnitude of a negative one). The heap limit of 4,000 words is under the
@@ -272,24 +218,33 @@ defmodule Helyx.Session.AskTest do
   @big 10 ** 200_000
   @negative_big -(10 ** 200_000)
 
-  test "a large integer is refused with no copy of its magnitude" do
+  test "Input.json_object/2 enforces exact byte bounds and refuses huge integers cheaply" do
+    shapes = [
+      %{},
+      %{"a" => [], "b" => %{}},
+      %{"t" => "q\"\\\n\t\u0001é😀/", "n" => [-12, 0, 1.5, 1.0e300, -2.5e-7, true, false, nil]},
+      %{"k\"ey" => %{"in" => [[], %{}, ["x", %{"y" => [1, [2, [3]]]}]]}},
+      Map.new(1..40, &{"k#{&1}", &1}),
+      %{"" => ""},
+      %{"n" => [10 ** 100 - 1, -(10 ** 100 - 1)]}
+    ]
+
+    for value <- shapes do
+      size = byte_size(JSON.encode!(value))
+      assert Input.json_object(value, size) == :ok
+      assert Input.json_object(value, size - 1) == :error
+    end
+
     test = self()
-    limit = %{size: 4_000, kill: true, error_logger: false}
+    opts = [:monitor, max_heap_size: %{size: 4_000, kill: true, error_logger: false}]
 
     for check <- [
-          fn -> Helyx.Session.Input.json_object(%{"n" => @big}, 16_384) end,
-          fn -> Helyx.Session.Input.json_object(%{"n" => @negative_big}, 16_384) end
+          fn -> Input.json_object(%{"n" => @big}, 16_384) end,
+          fn -> Input.json_object(%{"n" => @negative_big}, 16_384) end
         ] do
-      {pid, ref} =
-        Process.spawn(fn -> send(test, {:checked, check.()}) end, [:monitor, max_heap_size: limit])
-
+      {pid, ref} = Process.spawn(fn -> send(test, {:checked, check.()}) end, opts)
       assert_receive {:checked, :error}
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
     end
-  end
-
-  test "an answer to a session that is not running finds none", %{core: core} do
-    session = %Session{id: "nosuchsessi0", core: core}
-    assert Session.answer(session, "a1", %{}) == {:error, :session_not_found}
   end
 end

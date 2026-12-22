@@ -3,77 +3,73 @@ defmodule Helyx.Session.BeforeSettleTest do
   # docs/features/before-settle.md).
   use ExUnit.Case, async: true
 
-  import Helyx.Test.Events, only: [collect_until: 1, messages: 1, of_type: 2, wait_until: 1]
+  import Helyx.Test.Events,
+    only: [collect_until: 1, messages: 1, of_type: 2, snapshot: 1, wait_until: 1]
+
   import Helyx.Test.SessionCase, only: [start_core: 2, stop_session: 2]
 
   alias Helyx.{Message, Session}
   alias Helyx.Test.Hook
 
-  # The margin of a wait for a message that must not come: a turn or a
-  # hook that ran would send it within this time even on a loaded machine.
+  @conn_plugins [
+    Helyx.Test.Connected,
+    Helyx.Test.Gate,
+    Helyx.Test.Tool.Background,
+    Helyx.Test.Tool.SlowRelease
+  ]
+
+  # Margin for waiting on a message that must not arrive even on a loaded machine.
   @load_ms 300
 
   defp core(hooks, opts \\ []) do
     core = start_core([Helyx.Test.Provider | hooks], opts)
-    test = self()
-    proxy = spawn_link(fn -> forward(test) end)
-    Process.register(proxy, Hook.test_name(core))
+    Hook.proxy(core, self())
     core
+  end
+
+  defp proxy_register(name) do
+    test = self()
+    Process.register(spawn_link(fn -> forward(test) end), name)
   end
 
   defp forward(pid) do
-    receive do
-      message -> send(pid, message)
-    end
-
+    receive do: (msg -> send(pid, msg))
     forward(pid)
   end
 
-  defp run(core, model, opts \\ []) do
-    {:ok, session} = Session.start(core, [model: "test/#{model}"] ++ opts)
-    {:ok, _snapshot, _ref} = Session.subscribe(session, answers: true)
+  defp start_prompt(core, model, opts \\ []) do
+    {:ok, session} = Session.start(core, [model: model] ++ opts)
+    {:ok, _snapshot, ref} = Session.subscribe(session, answers: true)
     :ok = Session.prompt(session, "go")
-    session
+    {session, ref}
   end
 
-  # A gate whose messages a proxy forwards to the test, so a test can open
-  # more than one (`Helyx.Test.Gate.open/0` names the test process itself).
+  defp run(core, model, opts \\ []), do: start_prompt(core, "test/#{model}", opts)
+
+  defp stop(session, ref) do
+    Process.demonitor(ref, [:flush])
+    stop_session(session, &GenServer.stop/1)
+  end
+
+  # A proxy gate so one test can open more than one (`Gate.open/0` names `self()`).
   defp gate do
     gate = :"gate_#{System.unique_integer([:positive])}"
-    test = self()
-    proxy = spawn_link(fn -> forward(test) end)
-    Process.register(proxy, gate)
+    proxy_register(gate)
     Atom.to_string(gate)
   end
 
-  # A Core with the connected provider, the gate, background, and
-  # slow-release tools, and a controller proxy that forwards to the test.
   defp connected(hooks) do
-    core =
-      core([
-        Helyx.Test.Connected,
-        Helyx.Test.Gate,
-        Helyx.Test.Tool.Background,
-        Helyx.Test.Tool.SlowRelease | hooks
-      ])
-
-    test = self()
-    proxy = spawn_link(fn -> forward(test) end)
-    Process.register(proxy, Helyx.Test.Connected.controller(core))
+    core = core(@conn_plugins ++ hooks)
+    proxy_register(Helyx.Test.Connected.controller(core))
     core
   end
 
-  # A session of the connected provider `model`, at the request of its turn.
   defp connect(core, model) do
-    {:ok, session} = Session.start(core, model: "conn/#{model}")
-    {:ok, _snapshot, _ref} = Session.subscribe(session, answers: true)
-    :ok = Session.prompt(session, "go")
+    {session, ref} = start_prompt(core, "conn/#{model}")
     assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
-    {session, proc, turn_id}
+    {session, proc, turn_id, ref}
   end
 
-  # Starts a background run of the turn at `gate`, holds `handles`, and
-  # returns the run and its id.
   defp background(proc, turn_id, gate, handles) do
     args = %{"gate" => gate, "handles" => handles}
     send(proc, {:tool_request, turn_id, "bg", "background", args})
@@ -83,37 +79,19 @@ defmodule Helyx.Session.BeforeSettleTest do
     {run, id}
   end
 
-  # Starts a call whose release waits for :go from `gate`; its result waits
-  # for the release, so the call still runs. Returns the release Task.
   defp slow_release(proc, turn_id, gate) do
     send(proc, {:tool_request, turn_id, "slow", "slow_release", %{"gate" => gate}})
     assert_receive {:releasing, release}
     release
   end
 
-  # The ends that wait for a turn.
-  defp held_ends(session),
-    do: Helyx.Session.Queue.counts(:sys.get_state(Session.pid(session)).queue).held
+  defp block_settle(core, hold \\ nil) do
+    proxy = Hook.test_name(core)
 
-  # Waits until the session holds a wait with a hands request pending.
-  defp wait_behind_hands(session) do
-    pid = Session.pid(session)
-
-    wait_until(fn ->
-      match?(%{phase: %{wait: %{hands: hands}}} when hands != nil, :sys.get_state(pid))
-    end)
-  end
-
-  # Waits until the session holds a wait whose turn ended at `:done`, with
-  # its hands request pending and its `before_settle` chain due.
-  defp due_chain_behind_hands(session) do
-    pid = Session.pid(session)
-
-    wait_until(fn ->
-      match?(
-        %{phase: %{wait: %{hands: hands, settle: {:due, _, _}}}} when hands != nil,
-        :sys.get_state(pid)
-      )
+    Hook.script(core, Hook.SettleA, :before_settle, fn _ ->
+      if hold, do: :ok = Helyx.Tool.hold(hold)
+      send(proxy, {:blocked, self()})
+      receive do: (reply -> reply)
     end)
   end
 
@@ -129,11 +107,24 @@ defmodule Helyx.Session.BeforeSettleTest do
     end)
   end
 
+  defp await_event(type), do: of_type(collect_until(type), type)
+  defp state(session), do: :sys.get_state(Session.pid(session))
+  defp wait_state(session, pred), do: wait_until(fn -> pred.(state(session)) end)
+  defp held_ends(session), do: Helyx.Session.Queue.counts(state(session).queue).held
   defp status(session), do: GenServer.call(Session.pid(session), :live).status
-
   defp idle(session), do: wait_until(fn -> status(session) == :idle end)
+  defp users(events), do: for(%Message{role: :user} = m <- messages(events), do: m)
 
-  # The `hook` entries of the session store in `dir`.
+  defp has_origin?(msgs, id),
+    do: Enum.any?(msgs, &match?(%Message{role: :user, origin: %{id: ^id}}, &1))
+
+  defp due_chain_behind_hands(session) do
+    wait_state(
+      session,
+      &match?(%{phase: %{wait: %{hands: hands, settle: {:due, _, _}}}} when hands != nil, &1)
+    )
+  end
+
   defp hook_entries(dir) do
     case Helyx.Store.with_db(dir, &Helyx.Store.list_entries/1) do
       {:ok, {:ok, rows}} -> for %{type: "hook", payload: entry} <- rows, do: entry
@@ -141,25 +132,29 @@ defmodule Helyx.Session.BeforeSettleTest do
     end
   end
 
-  defp notices(events), do: for(%{text: text} <- of_type(events, :notice), do: text)
-
-  defp users(events), do: for(%Message{role: :user} = m <- messages(events), do: m)
-
   describe "the continue" do
     @tag :tmp_dir
-    test "starts the next turn with the hook's message, and is recorded", %{tmp_dir: dir} do
-      core = core([Hook.SettleA], sessions_dir: dir)
+    test "starts next turn, short-circuits later hooks, rejects ask, records entry, and resumes",
+         %{tmp_dir: dir} do
+      core = core([Hook.SettleA, Hook.SettleB], sessions_dir: dir)
+      test = self()
       answers(core, Hook.SettleA, [{:continue, "the tests fail"}])
+
+      Hook.script(core, Hook.SettleB, :before_settle, fn _ ->
+        send(test, {:ask, Helyx.Hook.ask(%{"q" => 1}), Helyx.Tool.context()})
+        :settle
+      end)
+
       cwd = Path.join(dir, "work")
       File.mkdir_p!(cwd)
-      session = run(core, "ok", sessions_dir: dir, cwd: cwd)
+      {session, ref} = run(core, "ok", sessions_dir: dir, cwd: cwd)
+      sid = session.id
 
-      first = collect_until(:turn_end)
-      turn_id = List.last(first).turn_id
+      turn_id = List.last(collect_until(:turn_end)).turn_id
       assert_receive {:hook, Hook.SettleA, :before_settle, input}
 
       assert input == %{
-               session_id: session.id,
+               session_id: sid,
                turn_id: turn_id,
                last_user_id: turn_id,
                stop_reason: :end_turn,
@@ -172,8 +167,23 @@ defmodule Helyx.Session.BeforeSettleTest do
       second_id = List.last(second).turn_id
       assert second_id != turn_id
 
-      # The continue turn ends too, and its chain settles.
+      # First continue ended turn 1's chain; turn 2 settles at A and runs B.
       assert_receive {:hook, Hook.SettleA, :before_settle, %{turn_id: ^second_id}}
+      assert_receive {:hook, Hook.SettleB, :before_settle, %{turn_id: ^second_id}}
+      refute_received {:hook, Hook.SettleB, :before_settle, %{turn_id: ^turn_id}}
+      assert_receive {:ask, {:error, :not_running}, context}
+
+      assert %{
+               core: ^core,
+               session_id: ^sid,
+               tools: [],
+               tool: nil,
+               call_id: nil,
+               model: "test/ok",
+               provider_opts: [],
+               model_context: nil
+             } = context
+
       idle(session)
       refute_receive {:helyx_event, %{type: :turn_start}}, @load_ms
 
@@ -191,76 +201,43 @@ defmodule Helyx.Session.BeforeSettleTest do
              ]
 
       # The message of the continue reads back with its origin.
-      stop_session(session, &GenServer.stop/1)
+      stop(session, ref)
       {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, cwd: cwd)
-      {:ok, snapshot, _ref} = Session.subscribe(resumed)
 
       assert [_go, %{origin: %{kind: :hook, id: "Helyx.Test.Hook.SettleA"}}] =
-               for(%Message{role: :user} = m <- snapshot.messages, do: m)
+               for(%Message{role: :user} = m <- snapshot(resumed).messages, do: m)
     end
 
-    test "goes ahead of the follow-ups that queued while the chain ran" do
+    test "joins steers, runs ahead of queued follow-ups, and waits behind queued compaction" do
       core = core([Hook.SettleA])
-      test = Hook.test_name(core)
-
-      Hook.script(core, Hook.SettleA, :before_settle, fn %{turn_id: _} ->
-        send(test, {:blocked, self()})
-
-        receive do
-          :continue -> {:continue, "again"}
-          :settle -> :settle
-        end
-      end)
-
-      session = run(core, "ok")
+      block_settle(core)
+      {session, _ref} = run(core, "ok")
       collect_until(:turn_end)
       assert_receive {:blocked, hook}
 
-      # The wait lasts while the chain runs: a prompt queues as a follow-up,
-      # a steer as a steer.
+      # Wait lasts while chain runs: prompt queues as follow-up, steer joins continue.
       assert status(session) == :running
       :ok = Session.prompt(session, "later")
       :ok = Session.steer(session, "now")
-      send(hook, :continue)
+      send(hook, {:continue, "again"})
 
-      # The steer joins the continue turn at its send.
-      second = collect_until(:turn_end)
-      assert [%{origin: %{kind: :hook}}, steer] = users(second)
+      assert [%{origin: %{kind: :hook}}, steer] = users(collect_until(:turn_end))
       assert Message.text(steer) == "now"
-      assert :sys.get_state(Session.pid(session)).queue.hook_turns == 1
+      assert state(session).queue.hook_turns == 1
       assert_receive {:blocked, hook}
       send(hook, :settle)
 
-      # The follow-up, a client message, resets the count.
-      third = collect_until(:turn_end)
-      assert [%{origin: %{kind: :user}} = user] = users(third)
+      # The follow-up, a client message, resets the hook_turns count.
+      assert [%{origin: %{kind: :user}} = user] = users(collect_until(:turn_end))
       assert Message.text(user) == "later"
-      assert :sys.get_state(Session.pid(session)).queue.hook_turns == 0
-      assert_receive {:blocked, hook}
-      send(hook, :settle)
-      idle(session)
-    end
+      assert state(session).queue.hook_turns == 0
 
-    test "a compaction that waits starts before the continue turn" do
-      core = core([Hook.SettleA])
-      test = Hook.test_name(core)
-
-      Hook.script(core, Hook.SettleA, :before_settle, fn _ ->
-        send(test, {:blocked, self()})
-
-        receive do
-          :continue -> {:continue, "again"}
-          :settle -> :settle
-        end
-      end)
-
-      session = run(core, "ok")
-      collect_until(:turn_end)
+      # A compaction queued while the chain runs starts before the continue turn.
       assert_receive {:blocked, hook}
       :ok = Session.compact(session)
-      send(hook, :continue)
+      send(hook, {:continue, "again"})
 
-      assert [%{origin: :compaction}] = of_type(collect_until(:turn_start), :turn_start)
+      assert [%{origin: :compaction}] = await_event(:turn_start)
       collect_until(:turn_end)
       assert [%{origin: %{kind: :hook}}] = users(collect_until(:turn_end))
       assert_receive {:blocked, hook}
@@ -268,35 +245,19 @@ defmodule Helyx.Session.BeforeSettleTest do
       idle(session)
     end
 
-    test "the first continue ends the chain" do
-      core = core([Hook.SettleA, Hook.SettleB])
-      answers(core, Hook.SettleA, [{:continue, "again"}])
-      run(core, "ok")
-
-      first_id = List.last(collect_until(:turn_end)).turn_id
-      assert_receive {:hook, Hook.SettleA, :before_settle, _input}
-      second_id = List.last(collect_until(:turn_end)).turn_id
-
-      # The second chain settles at A and asks B; B was not asked before,
-      # by the order of the proxy that forwards both.
-      assert_receive {:hook, Hook.SettleB, :before_settle, %{turn_id: ^second_id}}
-      refute_received {:hook, Hook.SettleB, :before_settle, %{turn_id: ^first_id}}
-    end
-
     @tag :tmp_dir
     test "at most 8 turns in a row start from a continue; a client message resets it",
          %{tmp_dir: dir} do
       core = core([Hook.SettleA], sessions_dir: dir)
       Hook.script(core, Hook.SettleA, :before_settle, fn _ -> {:continue, "more"} end)
-      session = run(core, "ok", sessions_dir: dir)
+      {session, _ref} = run(core, "ok", sessions_dir: dir)
 
-      events = Enum.flat_map(1..9, fn _ -> collect_until(:turn_end) end)
+      events = for _ <- 1..9, e <- collect_until(:turn_end), do: e
       assert length(of_type(events, :turn_start)) == 9
       assert length(for %{origin: %{kind: :hook}} <- users(events), do: true) == 8
 
       idle(session)
       refute_receive {:helyx_event, %{type: :turn_start}}, @load_ms
-
       assert_receive {:helyx_event, %{type: :notice, turn_id: nil, data: %{text: text}}}
 
       assert text ==
@@ -308,74 +269,62 @@ defmodule Helyx.Session.BeforeSettleTest do
 
       # A client message resets the count: 8 more.
       :ok = Session.prompt(session, "go on")
-      events = Enum.flat_map(1..9, fn _ -> collect_until(:turn_end) end)
+      events = for _ <- 1..9, e <- collect_until(:turn_end), do: e
       assert length(for %{origin: %{kind: :hook}} <- users(events), do: true) == 8
       idle(session)
-    end
-
-    test "a text over the bound of a client text is a failed hook" do
-      core = core([Hook.SettleA])
-      text = String.duplicate("a", Session.Input.max_text_bytes() + 1)
-      answers(core, Hook.SettleA, [{:continue, text}])
-      session = run(core, "ok")
-      collect_until(:turn_end)
-
-      assert_receive {:helyx_event, %{type: :notice, data: %{text: notice}}}
-      assert notice =~ "the hook Helyx.Test.Hook.SettleA failed before the session settled: "
-      assert notice =~ "it returned a value outside its contract"
-      idle(session)
-      refute_receive {:helyx_event, %{type: :turn_start}}, @load_ms
-    end
-
-    test "a text at the bound starts a turn" do
-      core = core([Hook.SettleA])
-      text = String.duplicate("a", Session.Input.max_text_bytes())
-      answers(core, Hook.SettleA, [{:continue, text}])
-      run(core, "ok")
-      collect_until(:turn_end)
-
-      assert [%{origin: %{kind: :hook}} = user] = users(collect_until(:turn_end))
-      assert byte_size(Message.text(user)) == Session.Input.max_text_bytes()
     end
   end
 
   describe "a failed hook" do
     @tag :tmp_dir
-    test "fails open: a notice, the chain goes on, and it is recorded", %{tmp_dir: dir} do
+    test "fails open with notice, records entries, and enforces max_text_bytes boundary",
+         %{tmp_dir: dir} do
       core = core([Hook.SettleA, Hook.SettleB], sessions_dir: dir)
+      max = Session.Input.max_text_bytes()
+      at_bound = String.duplicate("a", max)
+      bad_contract = "it returned a value outside its contract"
 
       for {answer, how} <- [
             {fn _ -> raise "boom" end, "boom"},
-            {fn _ -> :yes end, "it returned a value outside its contract"},
-            {fn _ -> {:continue, <<255>>} end, "it returned a value outside its contract"}
+            {fn _ -> :yes end, bad_contract},
+            {fn _ -> {:continue, <<255>>} end, bad_contract},
+            {fn _ -> {:continue, at_bound <> "a"} end, bad_contract}
           ] do
         Hook.script(core, Hook.SettleA, :before_settle, answer)
-        session = run(core, "ok", sessions_dir: dir)
+        {session, ref} = run(core, "ok", sessions_dir: dir)
+        sid = session.id
         collect_until(:turn_end)
 
-        assert_receive {:hook, Hook.SettleB, :before_settle, _input}
+        assert_receive {:hook, Hook.SettleB, :before_settle, %{session_id: ^sid}}
         idle(session)
-        assert [notice] = notices(collect_until_quiet())
+        assert_receive {:helyx_event, %{type: :notice, turn_id: nil, data: %{text: notice}}}
+        refute_received {:helyx_event, %{type: :notice}}
+        refute_received {:helyx_event, %{type: :turn_start}}
         assert notice =~ "the hook Helyx.Test.Hook.SettleA failed before the session settled: "
         assert notice =~ how
-        stop_session(session, &GenServer.stop/1)
+        stop(session, ref)
       end
 
       entries = hook_entries(dir)
-      assert length(entries) == 3
+      assert length(entries) == 4
 
       assert Enum.all?(
                entries,
-               &match?(
-                 %{"point" => "before_settle", "answer" => "failed", "call_id" => nil},
-                 &1
-               )
+               &match?(%{"point" => "before_settle", "answer" => "failed", "call_id" => nil}, &1)
              )
+
+      # A continue text at the exact client bound starts a turn.
+      answers(core, Hook.SettleA, [{:continue, at_bound}])
+      {session, _ref} = run(core, "ok")
+      collect_until(:turn_end)
+      assert [%{origin: %{kind: :hook}} = user] = users(collect_until(:turn_end))
+      assert byte_size(Message.text(user)) == max
+      idle(session)
     end
 
     # The limit counts the wait of the hook for its go (hooks.md): a hook
-    # that must hold before its kill has the limit of 2,000 ms of SettleA,
-    # the margin for load, and the wait for that kill makes the test slow.
+    # that must hold before its kill has the 2,000 ms limit of SettleA, the
+    # margin for load, and waiting for that kill makes the test slow.
     @tag :slow
     test "a hook past its limit fails, its handles are released, and the session settles" do
       core = core([Hook.SettleA])
@@ -386,7 +335,7 @@ defmodule Helyx.Session.BeforeSettleTest do
         Process.sleep(:infinity)
       end)
 
-      session = run(core, "ok")
+      {session, _ref} = run(core, "ok")
       collect_until(:turn_end)
 
       assert_receive {:released, Hook.SettleA, [{^test, :held}], :cancel}
@@ -394,50 +343,23 @@ defmodule Helyx.Session.BeforeSettleTest do
       assert notice =~ "it ran past its limit of 2000 ms"
       idle(session)
     end
-
-    test "an ask of a before_settle hook gets :not_running" do
-      core = core([Hook.SettleA])
-      test = self()
-
-      Hook.script(core, Hook.SettleA, :before_settle, fn _input ->
-        send(test, {:ask, Helyx.Hook.ask(%{"q" => 1}), Helyx.Tool.context()})
-        :settle
-      end)
-
-      session = run(core, "ok")
-      collect_until(:turn_end)
-      assert_receive {:ask, {:error, :not_running}, context}
-
-      assert %{
-               core: ^core,
-               session_id: id,
-               tools: [],
-               tool: nil,
-               call_id: nil,
-               model: "test/ok",
-               provider_opts: [],
-               model_context: nil
-             } = context
-
-      assert id == session.id
-    end
   end
 
   describe "the chain does not run" do
     test "after an abort, a failure, or a compaction turn" do
       core = core([Hook.SettleA])
-      session = run(core, "hang")
+      {session, _ref} = run(core, "hang")
       assert_receive {:helyx_event, %{type: :message_update}}
       :ok = Session.abort(session)
       collect_until(:turn_end)
 
       :ok = Session.set_model(session, "test/crash")
       :ok = Session.prompt(session, "again")
-      assert [%{outcome: :error}] = of_type(collect_until(:turn_end), :turn_end)
+      assert [%{outcome: :error}] = await_event(:turn_end)
 
       :ok = Session.set_model(session, "test/ok")
       :ok = Session.compact(session)
-      assert [%{origin: :compaction}] = of_type(collect_until(:turn_start), :turn_start)
+      assert [%{origin: :compaction}] = await_event(:turn_start)
       collect_until(:turn_end)
 
       idle(session)
@@ -445,246 +367,165 @@ defmodule Helyx.Session.BeforeSettleTest do
     end
   end
 
-  describe "an abort" do
-    test "while the chain runs ends its hook, releases its handles, and starts no turn" do
-      core = core([Hook.SettleA])
+  describe "an abort with background runs" do
+    test "while the chain runs ends the hook, releases handles, and revokes the background run" do
+      core = connected([Hook.SettleA])
       test = self()
-      proxy = Hook.test_name(core)
+      block_settle(core, {test, :held})
 
-      Hook.script(core, Hook.SettleA, :before_settle, fn _ ->
-        :ok = Helyx.Tool.hold({test, :held})
-        send(proxy, {:blocked, self()})
-        receive do: (:go -> {:continue, "never"})
-      end)
-
-      session = run(core, "ok")
+      {session, proc, turn_id, _ref} = connect(core, "tools")
+      {bg_run, id} = background(proc, turn_id, gate(), [%{"gate" => gate()}])
+      send(proc, {:finish, turn_id})
       collect_until(:turn_end)
       assert_receive {:blocked, hook}
-      ref = Process.monitor(hook)
+      hook_ref = Process.monitor(hook)
+      run_ref = Process.monitor(bg_run)
 
-      assert :ok = Session.abort(session)
+      abort = Task.async(fn -> Session.abort(session) end)
       assert_receive {:released, Hook.SettleA, [{^test, :held}], :cancel}
-      assert_receive {:DOWN, ^ref, :process, ^hook, _reason}
+      assert_receive {:DOWN, ^hook_ref, :process, ^hook, _reason}
+      assert_receive {:waiting, releaser}
+      send(releaser, :go)
+      assert :ok = Task.await(abort)
+
+      assert_receive {:DOWN, ^run_ref, :process, ^bg_run, _reason}
       assert status(session) == :idle
       refute_receive {:helyx_event, %{type: :turn_start}}, @load_ms
+      refute has_origin?(snapshot(session).messages, id)
     end
-  end
 
-  describe "an abort with background runs" do
-    test "while the chain runs revokes the run of the ended turn" do
+    test "with a due chain behind hands revokes after cancel and drops behind a dying provider" do
       core = connected([Hook.SettleA])
       proxy = Hook.test_name(core)
-      run_gate = gate()
-      release_gate = gate()
-
-      Hook.script(core, Hook.SettleA, :before_settle, fn _ ->
-        send(proxy, {:blocked, self()})
-        receive do: (:go -> {:continue, "never"})
-      end)
-
-      {session, proc, turn_id} = connect(core, "tools")
-      {run, id} = background(proc, turn_id, run_gate, [%{"gate" => release_gate}])
-      send(proc, {:finish, turn_id})
-      collect_until(:turn_end)
-      assert_receive {:blocked, _hook}
-      ref = Process.monitor(run)
-
-      abort = Task.async(fn -> Session.abort(session) end)
-      assert_receive {:waiting, releaser}
-      send(releaser, :go)
-      assert :ok = Task.await(abort)
-
-      assert_receive {:DOWN, ^ref, :process, ^run, _reason}
-      assert {:ok, %{messages: messages}, _} = Session.subscribe(session)
-
-      refute Enum.any?(
-               messages,
-               &match?(%Message{role: :user, origin: %{id: ^id}}, &1)
-             )
-
-      idle(session)
-    end
-
-    test "with the chain due and a cancel pending revokes the run after the cancel answers" do
-      core = connected([Hook.SettleA])
-      run_gate = gate()
-      cancel_gate = gate()
-      release_gate = gate()
-
-      {session, proc, turn_id} = connect(core, "tools")
-      {run, _id} = background(proc, turn_id, run_gate, [%{"gate" => release_gate}])
-      release = slow_release(proc, turn_id, cancel_gate)
-
-      send(proc, {:finish, turn_id})
-      due_chain_behind_hands(session)
-      ref = Process.monitor(run)
-      abort = Task.async(fn -> Session.abort(session) end)
-
-      wait_until(fn ->
-        match?(%{phase: %{wait: %{settle: :revoke}}}, :sys.get_state(Session.pid(session)))
-      end)
-
-      # The revoke waits for the cancel that the release holds.
-      assert Task.yield(abort, 0) == nil
-      send(release, :go)
-      assert_receive {:waiting, releaser}
-
-      # The revoke waits for the release of the run's handle.
-      assert Task.yield(abort, 0) == nil
-      send(releaser, :go)
-
-      assert_receive {:DOWN, ^ref, :process, ^run, _reason}
-      assert :ok = Task.await(abort)
-      idle(session)
-    end
-
-    test "without a chain keeps the run of the ended turn" do
-      core = connected([])
-      run_gate = gate()
-      cancel_gate = gate()
-
-      {session, proc, turn_id} = connect(core, "tools")
-      {run, id} = background(proc, turn_id, run_gate, [])
-      release = slow_release(proc, turn_id, cancel_gate)
-
-      send(proc, {:finish, turn_id})
-      wait_behind_hands(session)
-      abort = Task.async(fn -> Session.abort(session) end)
-      send(release, :go)
-      assert :ok = Task.await(abort)
-      collect_until(:turn_end)
-
-      # The done turn's run is not revoked: its end waits for the next turn.
-      assert Process.alive?(run)
-      :ok = Session.set_model(session, "test/ok")
-      send(run, :go)
-      wait_until(fn -> held_ends(session) == 1 end)
-      :ok = Session.prompt(session, "next")
-      events = collect_until(:turn_end)
-
-      assert Enum.any?(
-               messages(events),
-               &match?(%Message{role: :user, origin: %{kind: :background, id: ^id}}, &1)
-             )
-
-      idle(session)
-    end
-
-    test "a turn that fails revokes the run of its turn" do
-      core = connected([])
-      run_gate = gate()
-      release_gate = gate()
-
-      {session, proc, turn_id} = connect(core, "tools")
-      {run, id} = background(proc, turn_id, run_gate, [%{"gate" => release_gate}])
-      ref = Process.monitor(run)
-
-      send(proc, {:fail, turn_id})
-      assert [%{outcome: :error}] = of_type(collect_until(:turn_end), :turn_end)
-
-      assert_receive {:waiting, releaser}
-      send(releaser, :go)
-      assert_receive {:DOWN, ^ref, :process, ^run, _reason}
-      assert {:ok, %{messages: messages}, _} = Session.subscribe(session)
-
-      refute Enum.any?(
-               messages,
-               &match?(%Message{role: :user, origin: %{id: ^id}}, &1)
-             )
-
-      idle(session)
-    end
-
-    test "an abort drops a due chain held behind a dying provider process" do
-      core = connected([Hook.SettleA])
-      proxy = Hook.test_name(core)
-      release_gate = gate()
 
       Hook.script(core, Hook.SettleA, :before_settle, fn _ ->
         send(proxy, {:hook_called, self()})
         :settle
       end)
 
-      {session, proc, turn_id} = connect(core, "stop")
-      release = slow_release(proc, turn_id, release_gate)
-      send(proc, {:finish, turn_id})
-      due_chain_behind_hands(session)
-      send(proc, :stop)
+      # With a cancel pending, revoke waits for both the cancel and the run's release.
+      {s1, proc1, turn1, ref1} = connect(core, "tools")
+      {bg_run, _id} = background(proc1, turn1, gate(), [%{"gate" => gate()}])
+      release1 = slow_release(proc1, turn1, gate())
 
-      wait_until(fn ->
-        match?(
-          %{phase: %{provider: %Helyx.Session.Server.Flow.Dying{}}},
-          :sys.get_state(Session.pid(session))
-        )
-      end)
+      send(proc1, {:finish, turn1})
+      due_chain_behind_hands(s1)
+      run_ref = Process.monitor(bg_run)
+      abort1 = Task.async(fn -> Session.abort(s1) end)
+      wait_state(s1, &match?(%{phase: %{wait: %{settle: :revoke}}}, &1))
 
-      abort = Task.async(fn -> Session.abort(session) end)
-      send(release, :go)
+      assert Task.yield(abort1, 0) == nil
+      send(release1, :go)
+      assert_receive {:waiting, releaser}
+      assert Task.yield(abort1, 0) == nil
+      send(releaser, :go)
 
-      assert :ok = Task.await(abort)
-      idle(session)
+      assert_receive {:DOWN, ^run_ref, :process, ^bg_run, _reason}
+      assert :ok = Task.await(abort1)
+      idle(s1)
+      stop(s1, ref1)
+
+      # An abort also drops a due chain held behind a dying provider process.
+      {s2, proc2, turn2, _ref2} = connect(core, "stop")
+      release2 = slow_release(proc2, turn2, gate())
+      send(proc2, {:finish, turn2})
+      due_chain_behind_hands(s2)
+      send(proc2, :stop)
+      wait_state(s2, &match?(%{phase: %{provider: %Helyx.Session.Server.Flow.Dying{}}}, &1))
+
+      abort2 = Task.async(fn -> Session.abort(s2) end)
+      wait_state(s2, &match?(%{phase: %{wait: %{callers: [_ | _]}}}, &1))
+      send(release2, :go)
+      assert :ok = Task.await(abort2)
+      idle(s2)
       refute_received {:hook_called, _hook}
+    end
+
+    test "without a chain, failure revokes the background run while abort after done keeps it" do
+      core = connected([])
+
+      # A turn that fails revokes the run of its turn.
+      {s1, proc1, turn1, ref1} = connect(core, "tools")
+      {run1, id1} = background(proc1, turn1, gate(), [%{"gate" => gate()}])
+      mon1 = Process.monitor(run1)
+
+      send(proc1, {:fail, turn1})
+      assert [%{outcome: :error}] = await_event(:turn_end)
+      assert_receive {:waiting, releaser}
+      send(releaser, :go)
+      assert_receive {:DOWN, ^mon1, :process, ^run1, _reason}
+      refute has_origin?(snapshot(s1).messages, id1)
+      idle(s1)
+      stop(s1, ref1)
+
+      # Without a settle chain, aborting a done turn keeps its background run.
+      {s2, proc2, turn2, _ref2} = connect(core, "tools")
+      {run2, id2} = background(proc2, turn2, gate(), [])
+      release = slow_release(proc2, turn2, gate())
+
+      send(proc2, {:finish, turn2})
+      wait_state(s2, &match?(%{phase: %{wait: %{hands: hands}}} when hands != nil, &1))
+      abort = Task.async(fn -> Session.abort(s2) end)
+      wait_state(s2, &match?(%{phase: %{wait: %{callers: [_ | _]}}}, &1))
+      send(release, :go)
+      assert :ok = Task.await(abort)
+      collect_until(:turn_end)
+
+      # The done turn's run is not revoked: its end waits for the next turn.
+      assert Process.alive?(run2)
+      :ok = Session.set_model(s2, "test/ok")
+      send(run2, :go)
+      wait_until(fn -> held_ends(s2) == 1 end)
+      :ok = Session.prompt(s2, "next")
+      events = collect_until(:turn_end)
+
+      assert Enum.any?(
+               messages(events),
+               &match?(%Message{role: :user, origin: %{kind: :background, id: ^id2}}, &1)
+             )
+
+      idle(s2)
     end
   end
 
   describe "with a connected provider" do
     @done {:done, %{stop_reason: :end_turn, usage: nil}}
 
-    defp connected(core, model) do
-      Process.register(self(), Helyx.Test.Connected.controller(core))
-      {:ok, session} = Session.start(core, model: "conn/#{model}")
-      {:ok, _snapshot, _ref} = Session.subscribe(session)
-      :ok = Session.prompt(session, "one")
+    test "provider-initiated turn runs chain, and abort drops continue on provider close" do
+      core = connected([Hook.SettleA])
+
+      # A turn that the provider started by itself runs the chain.
+      {s1, ref1} = start_prompt(core, "conn/echo")
       collect_until(:turn_end)
-      assert_receive {:conn, :init, proc, _}
-      {session, proc}
-    end
-
-    test "a turn that the provider started by itself runs the chain" do
-      core = core([Helyx.Test.Connected, Hook.SettleA])
-      {session, proc} = connected(core, "echo")
+      assert_receive {:conn, :init, proc1, _}
       assert_receive {:hook, Hook.SettleA, :before_settle, _input}
-      idle(session)
+      idle(s1)
 
-      send(proc, {:batch, [{:event, "p2", :turn_start}, {:event, "p2", @done}]})
+      send(proc1, {:batch, [{:event, "p2", :turn_start}, {:event, "p2", @done}]})
       assert [%{origin: :provider}] = of_type(collect_until(:turn_end), :turn_start)
       assert_receive {:hook, Hook.SettleA, :before_settle, %{turn_id: "p2"}}
-    end
+      idle(s1)
+      stop(s1, ref1)
 
-    test "an abort while a continue waits for a switched provider's close drops it" do
-      core = core([Helyx.Test.Connected, Hook.SettleA])
-      proxy = Hook.test_name(core)
-
-      Hook.script(core, Hook.SettleA, :before_settle, fn _ ->
-        send(proxy, {:blocked, self()})
-        receive do: (:go -> {:continue, "never"})
-      end)
-
-      {session, proc} = connected(core, "late_close")
-      pid = Session.pid(session)
+      # An abort while a continue waits for a switched provider's close drops it.
+      block_settle(core)
+      {s2, _ref2} = start_prompt(core, "conn/late_close")
+      collect_until(:turn_end)
+      assert_receive {:conn, :init, proc2, _}
       assert_receive {:blocked, hook}
-      :ok = Session.set_model(session, "test/ok")
-      send(hook, :go)
+      :ok = Session.set_model(s2, "test/ok")
+      send(hook, {:continue, "never"})
 
       # The continue waits for the close of the old model's process.
-      assert_receive {:conn, :close, ^proc, :close}
+      assert_receive {:conn, :close, ^proc2, :close}
       assert_receive {:held, from}
-      assert %Message{} = :sys.get_state(pid).queue.continue
+      assert %Message{} = state(s2).queue.continue
 
-      abort = Task.async(fn -> Session.abort(session) end)
-      wait_until(fn -> :sys.get_state(pid).queue.continue == nil end)
-      send(proc, {:answer, from, :ok})
+      abort = Task.async(fn -> Session.abort(s2) end)
+      wait_state(s2, &(&1.queue.continue == nil))
+      send(proc2, {:answer, from, :ok})
       assert :ok = Task.await(abort)
       refute_receive {:helyx_event, %{type: :turn_start}}, @load_ms
-    end
-  end
-
-  # The events that came so far.
-  defp collect_until_quiet(acc \\ []) do
-    receive do
-      {:helyx_event, event} -> collect_until_quiet([event | acc])
-    after
-      @load_ms -> Enum.reverse(acc)
     end
   end
 end

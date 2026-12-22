@@ -4,9 +4,13 @@ defmodule Helyx.Session.ToolSourceTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
-  import Helyx.Test.SessionCase, only: [start_core: 1, start_core: 2, final_text: 1]
+
+  import Helyx.Test.SessionCase,
+    only: [await: 2, final_text: 1, mailbox: 1, start_core: 1, start_core: 2, stop_session: 2]
+
   import Helyx.Test.SourceCase
 
+  alias __MODULE__.OtherSource
   alias Helyx.Session
   alias Helyx.Test.Source
 
@@ -20,29 +24,36 @@ defmodule Helyx.Session.ToolSourceTest do
     %{core: core}
   end
 
-  # A session of `model` and its source process.
-  defp start(core, model \\ "test/tools") do
-    {:ok, session} = Session.start(core, model: model)
+  # A session, its source process, and its subscription monitor ref.
+  defp start(core, opts \\ []) do
+    {:ok, session} = Session.start(core, Keyword.put_new(opts, :model, "test/tools"))
     id = session.id
     cwd = File.cwd!()
     assert_receive {:source_up, src, %{session_id: ^id, core: ^core, cwd: ^cwd}}
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    {session, src}
+    {:ok, _snapshot, ref} = Session.subscribe(session)
+    {session, src, ref}
+  end
+
+  defp stop(session, ref) do
+    Process.demonitor(ref, [:flush])
+    stop_session(session, &GenServer.stop/1)
   end
 
   defp hands(session), do: :sys.get_state(Session.pid(session)).hands
+  defp announce(src, groups), do: in_source(src, fn -> Helyx.Tool.announce(groups) end)
+  defp put_tools(src, group, val), do: in_source(src, fn -> Helyx.Tool.put_tools(group, val) end)
+  defp launch_now(src, fun), do: in_source(src, fn -> Helyx.Tool.launch(fun) end)
+  defp pad(prefix, n, width), do: prefix <> String.pad_leading("#{n}", width, "0")
 
   # A server Task of `src` that holds `handle`, then runs `then`.
   defp launch(src, handle, then \\ fn -> Process.sleep(:infinity) end) do
     test = self()
 
     ref =
-      in_source(src, fn ->
-        Helyx.Tool.launch(fn ->
-          Helyx.Tool.hold(handle)
-          send(test, {:held, self()})
-          then.()
-        end)
+      launch_now(src, fn ->
+        Helyx.Tool.hold(handle)
+        send(test, {:held, self()})
+        then.()
       end)
 
     assert_receive {:source_got, ^src, {^ref, {:ok, pid}}}
@@ -50,42 +61,95 @@ defmodule Helyx.Session.ToolSourceTest do
     {ref, pid}
   end
 
-  test "a put tool reaches the next context and runs on its source", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [entry("g__echo")])
+  # Blocks the hands inside a slow release and returns `{ref, blocker, release_pid}`.
+  defp hold_release(src) do
+    {ref, blocker} = launch(src, {:block, self(), :slow})
+    Process.exit(blocker, :kill)
+    assert_receive {:releasing, :slow, release}
+    {ref, blocker, release}
+  end
 
+  defp finish_blocked_call(session, release) do
+    :ok = Session.prompt(session, "go")
+    hands = hands(session)
+    has_run? = fn -> Enum.any?(mailbox(hands), &match?({:"$gen_cast", {:run, _, _, _}}, &1)) end
+    await(has_run?, "hands to queue :run")
+    send(release, :go)
+    final_text(collect_until(:turn_end))
+  end
+
+  defp two_sources_core do
+    core = start_core([Helyx.Test.Provider, Source, OtherSource])
+    observe(core)
+    core
+  end
+
+  defp start_two(core, model \\ "test/tools") do
+    {:ok, session} = Session.start(core, model: model)
+    id = session.id
+    assert_receive {:source_up, one, %{session_id: ^id}}
+    assert_receive {:source_up, two, %{session_id: ^id}}
+    {:ok, _snapshot, ref} = Session.subscribe(session)
+    sources = :sys.get_state(Session.pid(session)).sources
+    [a, b] = Enum.sort_by([one, two], &(sources[&1] == OtherSource))
+    {session, a, b, ref}
+  end
+
+  defp overflow_notice(core, a_groups, b_groups) do
+    {session, a, b, ref} = start_two(core)
+    assert {:ok, _kept} = announce(a, a_groups)
+    assert announce(b, b_groups) == {:ok, []}
+    text = notice()
+    stop(session, ref)
+    text
+  end
+
+  defp listed_names(notice_text) do
+    [_head, names] = String.split(notice_text, ": ", parts: 2)
+    String.split(names, ", ")
+  end
+
+  test "put tools reach context, run on source, and are non-concurrent", %{core: core} do
+    {session, src, ref} = start(core)
+    assert :ok = put(src, "g", [entry("g__echo")])
+    assert :sys.get_state(Session.pid(session)).registry.tools["g__echo"] == {Source, false}
     assert turn_text(session) == "g__echo,upcase"
     :ok = Session.set_model(session, "test/call.g__echo")
     assert turn_text(session) == "ran g__echo from #{inspect(src)}"
-  end
+    stop(session, ref)
 
-  test "the hands know a tool before any context holds it", %{core: core} do
-    {session, src} = start(core, "test/call.g__now")
+    # The hands know a tool before any context holds it; the first context is of this turn.
+    {session, src, _ref} = start(core, model: "test/call.g__now")
     assert :ok = put(src, "g", [entry("g__now")])
-    # The first context that holds the tool is of this turn.
     assert turn_text(session) == "ran g__now from #{inspect(src)}"
   end
 
-  test "an entry over a bound is rejected alone, with one notice", %{core: core} do
-    {session, src} = start(core)
-    long = String.duplicate("x", 53)
+  test "entries over bounds or JSON param cap are rejected alone", %{core: core} do
+    {session, src, _ref} = start(core)
+    d = &String.duplicate/2
+    long = d.("x", 53)
+    # `{"type":"object","x":""}` is 24 bytes; `é` is 2 bytes and 2 in JSON.
+    params = fn s -> %{"type" => "object", "x" => s} end
 
     entries = [
       entry("g__ok"),
-      entry(String.duplicate("n", 52)),
+      entry(d.("n", 52)),
       entry("g__é"),
       entry(long),
       entry("g__bad.name"),
-      entry("g__desc", %{description: String.duplicate("é", 2_049)}),
+      entry("g__desc", %{description: d.("é", 2_049)}),
       entry("g__desc_bytes", %{description: <<"d", 255>>}),
-      entry("g__desc_max", %{description: String.duplicate("d", 4_096)}),
-      entry("g__desc_over", %{description: String.duplicate("d", 4_097)}),
-      entry("g__desc_multi", %{description: String.duplicate("é", 2_048)}),
+      entry("g__desc_max", %{description: d.("d", 4_096)}),
+      entry("g__desc_over", %{description: d.("d", 4_097)}),
+      entry("g__desc_multi", %{description: d.("é", 2_048)}),
       entry("g__params", %{parameters: %{"type" => "string"}}),
-      entry("g__params_big", %{
-        parameters: %{"type" => "object", "x" => String.duplicate("p", 16_384)}
-      }),
+      entry("g__params_big", %{parameters: params.(d.("p", 16_384))}),
       entry("g__params_atom", %{parameters: %{type: "object"}}),
+      entry("g__at", %{parameters: params.(d.("p", 16_360))}),
+      entry("g__under", %{parameters: params.(d.("p", 16_359))}),
+      entry("g__over", %{parameters: params.(d.("p", 16_361))}),
+      entry("g__multi", %{parameters: params.(d.("é", 8_180))}),
+      entry("g__multi_over", %{parameters: params.(d.("é", 8_180) <> "p")}),
       entry("g__exposure", %{exposure: :hidden}),
       %{name: "g__partial"},
       :not_a_map
@@ -93,130 +157,151 @@ defmodule Helyx.Session.ToolSourceTest do
 
     assert :ok = put(src, "g", entries)
     text = notice()
-
-    assert turn_text(session) ==
-             "g__desc_max,g__desc_multi,g__ok,#{String.duplicate("n", 52)},upcase"
-
-    assert text =~ "tool group g: 12 tools were left out"
+    kept = "g__at,g__desc_max,g__desc_multi,g__multi,g__ok,g__under,#{d.("n", 52)},upcase"
+    assert turn_text(session) == kept
+    assert text =~ "tool group g: 14 tools were left out"
     assert text =~ "g__desc: a description"
     assert text =~ "g__params_big: parameters"
+    assert text =~ "g__over: parameters"
     assert text =~ "g__exposure: an exposure"
     refute text =~ long
   end
 
   test "a name clash keeps the earlier tool", %{core: core} do
-    {session, src} = start(core)
-
-    assert :ok =
-             in_source(src, fn ->
-               {:ok, ["a", "b"]} = Helyx.Tool.announce(["a", "b"])
-               :ok = Helyx.Tool.put_tools("a", {:ok, [entry("shared"), entry("shared")]})
-               Helyx.Tool.put_tools("b", {:ok, [entry("upcase"), entry("shared")]})
-             end)
-
-    a = notice()
-    b = notice()
-    assert a =~ "tool group a: 1 tools were left out: shared: the name is taken"
-    assert b =~ "tool group b: 2 tools were left out"
-
+    {session, src, _ref} = start(core)
+    assert {:ok, ["a", "b"]} = announce(src, ["a", "b"])
+    assert :ok = put_tools(src, "a", {:ok, [entry("shared"), entry("shared")]})
+    assert :ok = put_tools(src, "b", {:ok, [entry("upcase"), entry("shared")]})
+    assert notice() =~ "tool group a: 1 tools were left out: shared: the name is taken"
+    assert notice() =~ "tool group b: 2 tools were left out"
     # `upcase` is still the fixed tool, and `shared` the tool of group a.
     tools = :sys.get_state(hands(session)).tools
     assert tools["upcase"] == Helyx.Test.Tool.Upcase
-    assert tools["shared"] == Source
-    assert map_size(tools) == 2
+    assert tools["shared"] == Source and map_size(tools) == 2
   end
 
-  test "a group that would pass 1,024 source tools is rejected whole", %{core: core} do
-    {session, src} = start(core)
-    names = for n <- 1..1_024, do: entry("a__#{n}")
-
-    assert :ok =
-             in_source(src, fn ->
-               {:ok, ["a", "b"]} = Helyx.Tool.announce(["a", "b"])
-               :ok = Helyx.Tool.put_tools("a", {:ok, names})
-               Helyx.Tool.put_tools("b", {:ok, [entry("b__one")]})
-             end)
-
-    assert notice() == "tool group b: the session holds at most 1024 source tools"
+  test "1,024-tool cap counts only kept entries and rejects overflow whole", %{core: core} do
+    {session, src, _ref} = start(core)
+    assert {:ok, ["a", "b", "c"]} = announce(src, ["a", "b", "c"])
+    assert :ok = put_tools(src, "a", {:ok, for(n <- 1..1_023, do: entry("a__#{n}"))})
+    # With 1 slot free, a 2-entry group is rejected whole (no partial acceptance).
+    assert :ok = put_tools(src, "c", {:ok, [entry("c__one"), entry("c__two")]})
+    assert notice() == "tool group c: the session holds at most 1024 source tools"
+    # Invalid entries do not count toward 1,024; 1 kept + 1 invalid fills the last slot.
+    assert :ok = put_tools(src, "b", {:ok, [entry("b__one"), entry("b.bad")]})
+    assert notice() =~ "tool group b: 1 tools were left out"
     tools = String.split(turn_text(session), ",")
-    assert length(tools) == 1_025
-    refute "b__one" in tools
+    assert length(tools) == 1_025 and "b__one" in tools
+    refute "c__one" in tools or "c__two" in tools
+
+    # A single group can hold all 1,024 entries on its own.
+    assert :ok = put_tools(src, "b", :starting)
+    assert :ok = put_tools(src, "a", {:ok, for(n <- 1..1_024, do: entry("a__#{n}"))})
+    assert length(String.split(turn_text(session), ",")) == 1_025
   end
 
-  test "past 64 groups the first by name order stay, with a notice", %{core: core} do
-    {_session, src} = start(core)
-    groups = for n <- 1..66, do: "g#{String.pad_leading("#{n}", 2, "0")}"
+  test "group announcements enforce name bounds, 64-group cap, and order", %{core: core} do
+    # 64-byte ASCII and multibyte names pass and start as `:starting` with no tools.
+    {session, src, ref} = start(core)
+    sized = [String.duplicate("g", 64), String.duplicate("é", 32), "g"]
+    assert announce(src, sized) == {:ok, Enum.sort(sized)}
+    registry = :sys.get_state(Session.pid(session)).registry
+    for g <- sized, do: assert(registry.groups[{Source, g}] == %{state: :starting, entries: []})
+    stop(session, ref)
 
-    assert {:ok, kept} = in_source(src, fn -> Helyx.Tool.announce(Enum.reverse(groups)) end)
-    assert kept == Enum.take(groups, 64)
+    # Exactly 64 groups need no notice; 65 leave one out.
+    g64 = for n <- 1..64, do: "g#{n}"
+    {session, src, ref} = start(core)
+    assert announce(src, g64) == {:ok, Enum.sort(g64)}
+    refute_receive {:helyx_event, %Helyx.Event{type: :notice}}, 100
+    stop(session, ref)
+
+    {session, src, ref} = start(core)
+    assert announce(src, ["z" | g64]) == {:ok, Enum.sort(g64)}
+    assert notice() =~ "1 tool groups over the cap of 64 were left out: z"
+    stop(session, ref)
+
+    # Past 64 groups the first by name order stay; putting an unkept group exits the source.
+    {session, src, ref} = start(core)
+    padded = for n <- 1..66, do: pad("g", n, 2)
+    assert announce(src, Enum.reverse(padded)) == {:ok, Enum.take(padded, 64)}
     assert notice() =~ "2 tool groups over the cap of 64 were left out: g65, g66"
-
-    # A group that was not kept is a contract break.
     monitor = Process.monitor(src)
     send(src, {:do, self(), fn -> Helyx.Tool.put_tools("g65", :starting) end})
     assert_receive {:DOWN, ^monitor, :process, ^src, {:bad_source_call, :put_tools}}
+    stop(session, ref)
   end
 
-  test "a second announce, a put before it, and a bad value exit the source", %{core: core} do
-    for request <- [
-          fn -> {:ok, ["g"]} = Helyx.Tool.announce(["g"]) && Helyx.Tool.announce(["h"]) end,
-          fn -> Helyx.Tool.put_tools("g", :starting) end,
-          fn ->
-            {:ok, ["g"]} = Helyx.Tool.announce(["g"]) && Helyx.Tool.put_tools("g", :ready)
-          end,
-          fn -> Helyx.Tool.announce(["g", "g"]) end,
-          fn -> Helyx.Tool.announce(["", "g"]) end,
-          fn -> Helyx.Tool.announce([String.duplicate("g", 65)]) end,
-          fn -> Helyx.Tool.announce([String.duplicate("é", 32) <> "g"]) end,
-          fn -> Helyx.Tool.announce([<<"g", 255>>]) end,
-          fn -> Helyx.Tool.announce("g") end,
-          fn -> Helyx.Tool.announce(["g" | "h"]) end,
-          fn ->
-            {:ok, ["g"]} = Helyx.Tool.announce(["g"]) && Helyx.Tool.put_tools("g", {:ok, :x})
-          end,
-          fn ->
-            {:ok, ["g"]} = Helyx.Tool.announce(["g"]) && Helyx.Tool.put_tools("g", {:error, :x})
-          end,
-          fn -> Helyx.Tool.notice(<<"a", 255>>) end,
-          fn -> Helyx.Tool.notice(:text) end
-        ] do
-      {session, src} = start(core)
-      monitor = Process.monitor(src)
-      send(src, {:do, self(), request})
-      assert_receive {:DOWN, ^monitor, :process, ^src, {:bad_source_call, _}}
-      GenServer.stop(Session.pid(session))
-    end
-  end
-
-  test "a source's notice is an event with no turn id, cut to 2,000 bytes", %{core: core} do
-    {_session, src} = start(core)
-    send(src, {:do, self(), fn -> Helyx.Tool.notice("the config was refused") end})
-    assert notice() == "the config was refused"
-    send(src, {:do, self(), fn -> Helyx.Tool.notice(String.duplicate("é", 1_500)) end})
-    text = notice()
-    assert byte_size(text) == 2_000 and String.valid?(text)
-  end
-
-  test "a call outside a source process exits" do
+  test "invalid source calls and calls outside a source exit", %{core: core} do
     assert catch_exit(Helyx.Tool.notice("x")) == :not_a_tool_source
     assert catch_exit(Helyx.Tool.announce(["g"])) == :not_a_tool_source
     assert catch_exit(Helyx.Tool.put_tools("g", :starting)) == :not_a_tool_source
     assert catch_exit(Helyx.Tool.launch(fn -> :ok end)) == :not_a_tool_source
+
+    for call <- [
+          {:announce, [["g"]], :announce, [["h"]]},
+          {:put_tools, ["g", :starting]},
+          {:announce, [["g"]], :put_tools, ["g", :ready]},
+          {:announce, [["g", "g"]]},
+          {:announce, [["", "g"]]},
+          {:announce, [[String.duplicate("g", 65)]]},
+          {:announce, [[String.duplicate("é", 32) <> "g"]]},
+          {:announce, [[<<"g", 255>>]]},
+          {:announce, ["g"]},
+          {:announce, [["g" | "h"]]},
+          {:announce, [["g"]], :put_tools, ["g", {:ok, :x}]},
+          {:announce, [["g"]], :put_tools, ["g", {:error, :x}]},
+          {:notice, [<<"a", 255>>]},
+          {:notice, [:text]}
+        ] do
+      {session, src, ref} = start(core)
+      monitor = Process.monitor(src)
+      send(src, {:do, self(), fn -> run_bad_call(call) end})
+      assert_receive {:DOWN, ^monitor, :process, ^src, {:bad_source_call, _}}
+      stop(session, ref)
+    end
+  end
+
+  defp run_bad_call({f, a}), do: apply(Helyx.Tool, f, a)
+  defp run_bad_call({f1, a1, f2, a2}), do: apply(Helyx.Tool, f1, a1) && apply(Helyx.Tool, f2, a2)
+
+  test "notices and error/starting puts cap UTF-8 at 2,000 bytes", %{core: core} do
+    {session, src, _ref} = start(core)
+    assert :ok = in_source(src, fn -> Helyx.Tool.notice("the config was refused") end)
+    assert_receive {:helyx_event, %Helyx.Event{type: :notice, turn_id: nil, data: %{text: text}}}
+    assert text == "the config was refused"
+
+    assert :ok = in_source(src, fn -> Helyx.Tool.notice(String.duplicate("é", 1_500)) end)
+    cut = notice()
+    assert byte_size(cut) == 2_000 and String.valid?(cut)
+
+    group = String.duplicate("é", 32)
+    assert {:ok, ["g", ^group]} = announce(src, ["g", group])
+    assert :ok = put_tools(src, group, {:ok, for(_ <- 1..200, do: entry("upcase"))})
+    assert :ok = put_tools(src, "g", {:ok, [entry("g__one")]})
+    rejected = notice()
+    assert byte_size(rejected) in 1_991..2_000 and String.valid?(rejected)
+    assert turn_text(session) == "g__one,upcase"
+
+    # The cut at 2,000 bytes falls inside a 2-byte character, which goes.
+    assert :ok = put_tools(src, "g", {:error, "a" <> String.duplicate("é", 1_500)})
+    {:error, kept} = :sys.get_state(Session.pid(session)).registry.groups[{Source, "g"}].state
+    assert byte_size(kept) == 1_999 and String.valid?(kept)
+    assert turn_text(session) == "upcase"
+
+    assert :ok = put_tools(src, "g", {:ok, [entry("g__two")]})
+    assert :ok = put_tools(src, "g", :starting)
+    assert turn_text(session) == "upcase"
+    assert map_size(:sys.get_state(hands(session)).tools) == 1
   end
 
   test "a source crash removes its groups and releases its handles", %{core: core} do
-    {session, src} = start(core)
-
-    assert :ok =
-             in_source(src, fn ->
-               {:ok, ["g", "h"]} = Helyx.Tool.announce(["g", "h"])
-               :ok = Helyx.Tool.put_tools("g", {:ok, [entry("g__one")]})
-               Helyx.Tool.put_tools("h", {:ok, [entry("h__one")]})
-             end)
-
+    {session, src, _ref} = start(core)
+    assert {:ok, ["g", "h"]} = announce(src, ["g", "h"])
+    assert :ok = put_tools(src, "g", {:ok, [entry("g__one")]})
+    assert :ok = put_tools(src, "h", {:ok, [entry("h__one")]})
     {_ref, server} = launch(src, {:test, self(), :server})
     monitor = Process.monitor(server)
-
     test = self()
     in_source(src, fn -> Helyx.Tool.hold({:test, test, :source}) end)
     send(src, {:do, self(), fn -> raise "boom" end})
@@ -229,204 +314,149 @@ defmodule Helyx.Session.ToolSourceTest do
     assert turn_text(session) == "upcase"
   end
 
-  test "a hold in a server Task is kept and released when the Task ends", %{core: core} do
-    {_session, src} = start(core)
+  test "server Tasks release holds, block after unconfirmed, and cap at 16", %{core: core} do
+    {session, src, sub_ref} = start(core)
     {ref, server} = launch(src, {:test, self(), :one}, fn -> :done end)
     assert_receive {:released, :one, :deliver}
     assert_receive {:source_got, ^src, {^ref, :released, :ok}}
     refute Process.alive?(server)
-  end
 
-  test "an unconfirmed handle of a server Task refuses the next launch", %{core: core} do
-    {_session, src} = start(core)
-    {ref, _server} = launch(src, {:stuck, :one}, fn -> :done end)
-    assert_receive {:source_got, ^src, {^ref, :released, :unconfirmed}}
+    {stuck_ref, _server} = launch(src, {:stuck, :one}, fn -> :done end)
+    assert_receive {:source_got, ^src, {^stuck_ref, :released, :unconfirmed}}
+    next_ref = launch_now(src, fn -> :ok end)
+    assert_receive {:source_got, ^src, {^next_ref, {:error, :unconfirmed}}}
+    stop(session, sub_ref)
 
-    ref = in_source(src, fn -> Helyx.Tool.launch(fn -> :ok end) end)
-    assert_receive {:source_got, ^src, {^ref, {:error, :unconfirmed}}}
-  end
-
-  test "a 17th live server Task gives too_many_tasks", %{core: core} do
-    {_session, src} = start(core)
+    {_session, src, _ref} = start(core)
     for n <- 1..16, do: launch(src, {:test, self(), n})
-    ref = in_source(src, fn -> Helyx.Tool.launch(fn -> :ok end) end)
-    assert_receive {:source_got, ^src, {^ref, {:error, :too_many_tasks}}}
+    over_ref = launch_now(src, fn -> :ok end)
+    assert_receive {:source_got, ^src, {^over_ref, {:error, :too_many_tasks}}}
   end
 
-  test "a launch during a long release of the hands returns at once", %{core: core} do
-    {_session, src} = start(core)
-    {_ref, blocker} = launch(src, {:block, self(), :slow})
+  test "hands release runs off-source, gates replies, and drops dead launches", %{core: core} do
+    {session, src, sub_ref} = start(core)
+    {blocker_ref, blocker, release} = hold_release(src)
+    # The hands release in their own process; the source sees the link exit at
+    # once, stays free, and gets :released only after the release finishes.
+    assert_receive {:source_got, ^src, {:EXIT, ^blocker, :killed}}
+    refute_received {:source_got, ^src, {^blocker_ref, :released, _}}
 
-    # The hands release the blocker's handle in their own process.
-    Process.exit(blocker, :kill)
-    assert_receive {:releasing, :slow, release}
-
-    # The source is free: the launch returns, and the source answers.
-    ref = in_source(src, fn -> Helyx.Tool.launch(fn -> Process.sleep(:infinity) end) end)
+    ref = launch_now(src, fn -> Process.sleep(:infinity) end)
     assert in_source(src, fn -> :pong end) == :pong
     refute_received {:source_got, ^src, {^ref, _}}
 
     send(release, :go)
     assert_receive {:released, :slow, :deliver}
+    assert_receive {:source_got, ^src, {^blocker_ref, :released, :ok}}
     assert_receive {:source_got, ^src, {^ref, {:ok, late}}}
 
     # A late Task that the source kills goes, and its release follows.
     in_source(src, fn -> Process.exit(late, :kill) end)
     assert_receive {:source_got, ^src, {^ref, :released, :ok}}
     refute Process.alive?(late)
-  end
+    stop(session, sub_ref)
 
-  test "the release message comes only after the hands ran the release", %{core: core} do
-    {_session, src} = start(core)
-    {ref, old} = launch(src, {:block, self(), :old})
-
-    Process.exit(old, :kill)
-    # The source sees the end at once, through the link.
-    assert_receive {:source_got, ^src, {:EXIT, ^old, :killed}}
-    assert_receive {:releasing, :old, release}
-    refute_received {:source_got, ^src, {^ref, :released, _}}
-
-    send(release, :go)
-    assert_receive {:source_got, ^src, {^ref, :released, :ok}}
-  end
-
-  test "a source that dies ends its blocked server Task through the link", %{core: core} do
-    {session, src} = start(core)
-    {_ref, server} = launch(src, {:test, self(), :blocked})
-    :erlang.suspend_process(server)
+    # A launch whose source ended before the hands took it runs nothing.
+    {_session, src, _ref} = start(core)
+    {_ref, _blocker, release} = hold_release(src)
+    test = self()
+    launch_now(src, fn -> send(test, :ran) end)
     Process.exit(src, :kill)
-
-    assert_receive {:released, :blocked, :deliver}
-    refute Process.alive?(server)
-    assert Process.alive?(Session.pid(session))
+    send(release, :go)
+    assert_receive {:released, :slow, :deliver}
+    refute_receive :ran, 200
   end
 
-  for {how, stop} <- [returns: :return, exits_normal: {:do, :exit_normal}] do
-    test "a source that #{how} ends with :shutdown and ends its server Tasks", %{core: core} do
-      {_session, src} = start(core)
-      {_ref, server} = launch(src, {:test, self(), :blocked})
+  test "source exits end blocked Tasks and trap signals until hands kill", %{core: core} do
+    for {label, reason} <- [kill: :killed, return: :shutdown, exit_normal: :shutdown] do
+      {session, src, ref} = start(core)
+      {_ref, server} = launch(src, {:test, self(), label})
       :erlang.suspend_process(server)
       monitor = Process.monitor(src)
-
-      case unquote(stop) do
-        :return -> send(src, :return)
-        {:do, :exit_normal} -> send(src, {:do, self(), fn -> exit(:normal) end})
-      end
-
-      assert_receive {:DOWN, ^monitor, :process, ^src, :shutdown}
-      assert_receive {:released, :blocked, :deliver}
-      refute Process.alive?(server)
+      stop_source(src, label)
+      assert_receive {:DOWN, ^monitor, :process, ^src, ^reason}
+      assert_receive {:released, ^label, :deliver}
+      refute Process.alive?(server), "#{label}: server still alive"
+      assert Process.alive?(Session.pid(session)), "#{label}: session died"
+      stop(session, ref)
     end
+
+    # A non-kill exit signal reaches the source as a message; killing hands ends it.
+    {session, src, _ref} = start(core)
+    Process.exit(src, {:shutdown, :elsewhere})
+    assert_receive {:source_got, ^src, {:EXIT, _pid, {:shutdown, :elsewhere}}}
+    assert Process.alive?(src)
+    monitor = Process.monitor(src)
+    Process.exit(hands(session), :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^src, :killed}
   end
 
-  test "the stop of the session releases the source's handles", %{core: core} do
-    {session, src} = start(core)
-    {_ref, _server} = launch(src, {:test, self(), :server})
+  defp stop_source(src, :kill), do: Process.exit(src, :kill)
+  defp stop_source(src, :return), do: send(src, :return)
+  defp stop_source(src, :exit_normal), do: send(src, {:do, self(), fn -> exit(:normal) end})
+
+  test "abort keeps source alive, stop cancels handles, and resume restarts", %{core: core} do
+    dir = Helyx.Core.config(core, :sessions_dir)
+    {session, src, ref} = start(core, model: "test/hang", sessions_dir: dir)
+    id = session.id
+    {_ref, server} = launch(src, {:test, self(), :server})
     test = self()
     in_source(src, fn -> Helyx.Tool.hold({:test, test, :source}) end)
 
+    :ok = Session.prompt(session, "go")
+    assert_receive {:helyx_event, %Helyx.Event{type: :turn_start}}
+    :ok = Session.abort(session)
+    collect_until(:turn_end)
+    assert Process.alive?(src) and Process.alive?(server)
+    refute_received {:released, :server, _}
+
+    Process.demonitor(ref, [:flush])
     :ok = Helyx.Sessions.stop(session)
     assert_receive {:released, :server, :cancel}
     assert_receive {:released, :source, :cancel}
+
+    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: id)
+    assert_receive {:source_up, _src, %{session_id: ^id}}
+    assert Process.alive?(Session.pid(resumed))
   end
 
-  test "a session that names its tools opens no source", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/tools", tools: ["upcase"])
-    tasks = :sys.get_state(hands(session)).tasks
-    refute Enum.any?(tasks, fn {_ref, entry} -> match?({:source, _plugin}, entry.kind) end)
-    refute_received {:source_up, _, _}
-  end
-
-  defmodule Neither do
-    @moduledoc false
-    @behaviour Helyx.Tool
-    @impl true
-    def run(_args, _cwd), do: {:ok, ""}
-  end
-
-  defmodule Both do
-    @moduledoc false
-    @behaviour Helyx.Tool
-    @impl true
-    def name, do: "both"
-    @impl true
-    def description, do: "d"
-    @impl true
-    def parameters, do: %{}
-    @impl true
-    def source(_info), do: :ok
-    @impl true
-    def run(_args, _cwd), do: {:ok, ""}
-  end
-
-  defmodule NoDescription do
-    @moduledoc false
-    @behaviour Helyx.Tool
-    @impl true
-    def name, do: "nodesc"
-    @impl true
-    def parameters, do: %{}
-    @impl true
-    def run(_args, _cwd), do: {:ok, ""}
-  end
-
-  test "Core refuses a Tool plugin that is neither kind" do
-    # Tool plugins with no `run/2`, whose missing callback warns at compile,
-    # and a source that also exports `description/0`.
-    no_run =
-      plugin(
-        NoRun,
-        quote(
-          do:
-            (
-              def name, do: "norun"
-              def description, do: "d"
-              def parameters, do: %{}
-            )
-        )
-      )
-
-    source_no_run = plugin(SourceNoRun, quote(do: def(source(_info), do: :ok)))
-
-    source_description =
-      plugin(
-        SourceDescription,
-        quote(
-          do:
-            (
-              def source(_info), do: :ok
-              def description, do: "d"
-              def run(_a, _c), do: {:ok, ""}
-            )
-        )
-      )
-
-    for plugin <- [Neither, Both, NoDescription, no_run, source_no_run, source_description] do
-      assert {:error, {:invalid_tool_plugin, ^plugin}} =
-               Helyx.Core.start_link(
-                 name: :"bad_#{System.unique_integer([:positive])}",
-                 plugins: [Helyx.Test.Provider, plugin]
-               )
+  test "Core refuses invalid Tool plugins" do
+    # Tool plugins missing callbacks or mixing fixed-tool and source callbacks.
+    for {name, callbacks} <- [
+          {Neither, [:run]},
+          {Both, [:name, :description, :parameters, :source, :run]},
+          {NoDescription, [:name, :parameters, :run]},
+          {NoRun, [:name, :description, :parameters]},
+          {SourceNoRun, [:source]},
+          {SourceDescription, [:source, :description, :run]}
+        ] do
+      mod = plugin(name, callbacks)
+      core_name = :"bad_#{System.unique_integer([:positive])}"
+      result = Helyx.Core.start_link(name: core_name, plugins: [Helyx.Test.Provider, mod])
+      assert result == {:error, {:invalid_tool_plugin, mod}}, inspect({name, result})
     end
   end
 
-  defp plugin(name, body) do
-    {{:module, module, _, _}, _warnings} =
-      Code.with_diagnostics(fn ->
-        Module.create(
-          Module.concat(__MODULE__, name),
-          quote(
-            do:
-              (
-                @behaviour Helyx.Tool
-                unquote(body)
-              )
-          ),
-          Macro.Env.location(__ENV__)
-        )
-      end)
+  @callbacks %{
+    name: quote(do: def(name, do: "tool")),
+    description: quote(do: def(description, do: "d")),
+    parameters: quote(do: def(parameters, do: %{})),
+    source: quote(do: def(source(_info), do: :ok)),
+    run: quote(do: def(run(_args, _cwd), do: {:ok, ""}))
+  }
 
-    module
+  defp plugin(name, callbacks) do
+    body = Enum.map(callbacks, &@callbacks[&1])
+
+    ast =
+      quote do
+        @behaviour Helyx.Tool
+        unquote_splicing(body)
+      end
+
+    mod = Module.concat(__MODULE__, name)
+    {{:module, mod, _, _}, _} = Code.with_diagnostics(fn -> Module.create(mod, ast, __ENV__) end)
+    mod
   end
 
   defmodule Unavailable do
@@ -444,191 +474,8 @@ defmodule Helyx.Session.ToolSourceTest do
   defmodule SourceOfCall do
     @moduledoc false
     use Helyx.Test.Tool, name: "source_of_call", description: "Gives the source of its call."
-
     @impl true
     def run(_args, _cwd), do: {:ok, inspect(Helyx.Tool.context().source)}
-  end
-
-  test "the check/0 of a tool source runs at the start" do
-    core = start_core([Helyx.Test.Provider, Unavailable])
-
-    assert Session.start(core, model: "test/ok") ==
-             {:error, {:tool_unavailable, inspect(Unavailable), "the program is missing"}}
-  end
-
-  test "a fixed tool's call has no source" do
-    core = start_core([Helyx.Test.Provider, SourceOfCall])
-    {:ok, session} = Session.start(core, model: "test/call.source_of_call")
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    assert turn_text(session) == "nil"
-  end
-
-  test "an error and a start put remove the group's tools", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [entry("g__one")])
-    assert turn_text(session) == "g__one,upcase"
-
-    assert :ok =
-             in_source(src, fn ->
-               Helyx.Tool.put_tools("g", {:error, String.duplicate("é", 1_500)})
-             end)
-
-    assert turn_text(session) == "upcase"
-
-    assert :ok = in_source(src, fn -> Helyx.Tool.put_tools("g", {:ok, [entry("g__two")]}) end)
-    assert :ok = in_source(src, fn -> Helyx.Tool.put_tools("g", :starting) end)
-    assert turn_text(session) == "upcase"
-    assert map_size(:sys.get_state(hands(session)).tools) == 1
-  end
-
-  test "parameters of 16,384 bytes of JSON pass, of 16,385 do not", %{core: core} do
-    {session, src} = start(core)
-    # `{"type":"object","x":""}` is 24 bytes; `é` is 2 bytes and 2 in JSON.
-    params = fn pad -> %{"type" => "object", "x" => pad} end
-
-    assert :ok =
-             put(src, "g", [
-               entry("g__at", %{parameters: params.(String.duplicate("p", 16_360))}),
-               entry("g__under", %{parameters: params.(String.duplicate("p", 16_359))}),
-               entry("g__over", %{parameters: params.(String.duplicate("p", 16_361))}),
-               entry("g__multi", %{parameters: params.(String.duplicate("é", 8_180))}),
-               entry("g__multi_over", %{parameters: params.(String.duplicate("é", 8_180) <> "p")})
-             ])
-
-    assert turn_text(session) == "g__at,g__multi,g__under,upcase"
-  end
-
-  test "a group name of 64 bytes passes, multibyte too", %{core: core} do
-    {session, src} = start(core)
-    groups = [String.duplicate("g", 64), String.duplicate("é", 32), "g"]
-    assert in_source(src, fn -> Helyx.Tool.announce(groups) end) == {:ok, Enum.sort(groups)}
-
-    # Each starts as `:starting`, with no tools.
-    registry = :sys.get_state(Session.pid(session)).registry
-
-    for group <- groups,
-        do: assert(registry.groups[{Source, group}] == %{state: :starting, entries: []})
-  end
-
-  test "exactly 64 groups need no notice, and 65 leave one out", %{core: core} do
-    {_session, src} = start(core)
-    groups = for n <- 1..64, do: "g#{n}"
-    assert in_source(src, fn -> Helyx.Tool.announce(groups) end) == {:ok, Enum.sort(groups)}
-    refute_receive {:helyx_event, %Helyx.Event{type: :notice}}, 100
-
-    {_session, src} = start(core)
-
-    assert in_source(src, fn -> Helyx.Tool.announce(["z" | groups]) end) ==
-             {:ok, Enum.sort(groups)}
-
-    assert notice() =~ "1 tool groups over the cap of 64 were left out: z"
-  end
-
-  test "1,024 source tools pass, and the cap counts only the kept entries", %{core: core} do
-    {session, src} = start(core)
-    names = for n <- 1..1_023, do: entry("a__#{n}")
-
-    assert :ok =
-             in_source(src, fn ->
-               {:ok, ["a", "b"]} = Helyx.Tool.announce(["a", "b"])
-               :ok = Helyx.Tool.put_tools("a", {:ok, names})
-               Helyx.Tool.put_tools("b", {:ok, [entry("b__one"), entry("b.bad")]})
-             end)
-
-    assert notice() =~ "tool group b: 1 tools were left out"
-    assert length(String.split(turn_text(session), ",")) == 1_025
-  end
-
-  test "a notice is valid UTF-8 of at most 2,000 bytes", %{core: core} do
-    {_session, src} = start(core)
-    group = String.duplicate("é", 32)
-    taken = for _ <- 1..200, do: entry("upcase")
-    assert :ok = put(src, group, taken)
-    text = notice()
-    assert byte_size(text) <= 2_000
-    assert byte_size(text) > 1_990
-    assert String.valid?(text)
-  end
-
-  test "a resume starts the tool source again", %{core: core} do
-    dir = Helyx.Core.config(core, :sessions_dir)
-    {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-    assert_receive {:source_up, _src, %{session_id: id}}
-    assert id == session.id
-    :ok = Helyx.Sessions.stop(session)
-
-    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: id)
-    assert_receive {:source_up, _src, %{session_id: ^id}}
-    assert Process.alive?(Session.pid(resumed))
-  end
-
-  test "an abort leaves the source and its server Tasks running", %{core: core} do
-    {session, src} = start(core, "test/hang")
-    {_ref, server} = launch(src, {:test, self(), :server})
-    :ok = Session.prompt(session, "go")
-    assert_receive {:helyx_event, %Helyx.Event{type: :turn_start}}
-    :ok = Session.abort(session)
-    assert Process.alive?(src)
-    assert Process.alive?(server)
-    refute_received {:released, :server, _}
-  end
-
-  test "a source tool is never concurrent", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [entry("g__one")])
-    assert :sys.get_state(Session.pid(session)).registry.tools["g__one"] == {Source, false}
-  end
-
-  test "a launch whose source ended before the hands took it runs nothing", %{core: core} do
-    {_session, src} = start(core)
-    {_ref, blocker} = launch(src, {:block, self(), :slow})
-    Process.exit(blocker, :kill)
-    assert_receive {:releasing, :slow, release}
-
-    test = self()
-    in_source(src, fn -> Helyx.Tool.launch(fn -> send(test, :ran) end) end)
-    Process.exit(src, :kill)
-    send(release, :go)
-
-    assert_receive {:released, :slow, :deliver}
-    refute_receive :ran, 200
-  end
-
-  test "a kill of the hands ends the source, which traps exits", %{core: core} do
-    {session, src} = start(core)
-    monitor = Process.monitor(src)
-    Process.exit(hands(session), :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^src, :killed}
-  end
-
-  test "a call that the hands take after the end of its source is unknown", %{core: core} do
-    {session, src} = start(core, "test/call.g__echo")
-    assert :ok = put(src, "g", [entry("g__echo")])
-    # The provider process runs before the hands are held: the hands start it.
-    assert turn_text(session) == "ran g__echo from #{inspect(src)}"
-    {_ref, blocker} = launch(src, {:block, self(), :slow})
-    hands = hands(session)
-
-    # The hands release in their own process; the end of the source and the
-    # call wait behind it, in that order.
-    Process.exit(blocker, :kill)
-    assert_receive {:releasing, :slow, release}
-    Process.exit(src, :kill)
-    :ok = Session.prompt(session, "go")
-    wait_for_run(hands)
-    send(release, :go)
-
-    assert final_text(collect_until(:turn_end)) ==
-             "ran g__echo from #{inspect(src)}|unknown tool: g__echo"
-  end
-
-  defp wait_for_run(hands) do
-    {:messages, messages} = Process.info(hands, :messages)
-
-    unless Enum.any?(messages, &match?({:"$gen_cast", {:run, _, _, _}}, &1)) do
-      Process.sleep(10)
-      wait_for_run(hands)
-    end
   end
 
   defmodule OtherSource do
@@ -643,134 +490,88 @@ defmodule Helyx.Session.ToolSourceTest do
     defdelegate release(handles, mode, deadline), to: Source
   end
 
-  test "a tool map that names a source that ended runs none of its tools" do
-    core = start_core([Helyx.Test.Provider, Source, OtherSource])
-    observe(core)
-    {:ok, session} = Session.start(core, model: "test/call.a__echo")
-    assert_receive {:source_up, one, _}
-    assert_receive {:source_up, two, _}
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    sources = :sys.get_state(Session.pid(session)).sources
-    [a, b] = Enum.sort_by([one, two], &(sources[&1] == OtherSource))
+  test "startup runs check/0, skips explicit tools, and sets nil source", %{core: core} do
+    # A session that names its tools opens no source.
+    {:ok, session} = Session.start(core, model: "test/tools", tools: ["upcase"])
+    tasks = :sys.get_state(hands(session)).tasks
+    refute Enum.any?(tasks, fn {_ref, entry} -> match?({:source, _plugin}, entry.kind) end)
+    refute_received {:source_up, _, _}
 
+    # The check/0 of a tool source runs at session start.
+    unavailable_core = start_core([Helyx.Test.Provider, Unavailable])
+
+    assert Session.start(unavailable_core, model: "test/ok") ==
+             {:error, {:tool_unavailable, inspect(Unavailable), "the program is missing"}}
+
+    # A fixed tool's call has no source.
+    fixed_core = start_core([Helyx.Test.Provider, SourceOfCall])
+    {:ok, fixed_session} = Session.start(fixed_core, model: "test/call.source_of_call")
+    {:ok, _snapshot, _ref} = Session.subscribe(fixed_session)
+    assert turn_text(fixed_session) == "nil"
+  end
+
+  test "calls taken after a source ends return unknown even after a tool map", %{core: core} do
+    {session, src, ref} = start(core, model: "test/call.g__echo")
+    assert :ok = put(src, "g", [entry("g__echo")])
+    # The provider process runs before the hands are held: the hands start it.
+    ran = "ran g__echo from #{inspect(src)}"
+    assert turn_text(session) == ran
+
+    # The hands release in their own process; the end of the source and the
+    # call wait behind it, in that order.
+    {_ref, _blocker, release} = hold_release(src)
+    Process.exit(src, :kill)
+    assert finish_blocked_call(session, release) == "#{ran}|unknown tool: g__echo"
+    assert_receive {:released, :slow, :deliver}
+    stop(session, ref)
+
+    # A tool map that still names a source that ended runs none of its tools.
+    {session, a, b, _ref} = start_two(two_sources_core(), "test/call.a__echo")
     assert :ok = put(a, "a", [entry("a__echo")])
-    assert turn_text(session) == "ran a__echo from #{inspect(a)}"
-
-    # The hands are held in a release: the end of a, a tool map of the
-    # session that still names its tool, and the call wait behind it, in
-    # that order.
-    {_ref, blocker} = launch(b, {:block, self(), :slow})
-    Process.exit(blocker, :kill)
-    assert_receive {:releasing, :slow, release}
+    ran_a = "ran a__echo from #{inspect(a)}"
+    assert turn_text(session) == ran_a
+    {_ref, _blocker, release} = hold_release(b)
     monitor = Process.monitor(a)
     Process.exit(a, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^a, :killed}
     assert :ok = put(b, "b", [entry("b__one")])
-    :ok = Session.prompt(session, "go")
-    wait_for_run(hands(session))
-    send(release, :go)
-
-    assert final_text(collect_until(:turn_end)) ==
-             "ran a__echo from #{inspect(a)}|unknown tool: a__echo"
+    assert finish_blocked_call(session, release) == "#{ran_a}|unknown tool: a__echo"
   end
 
-  defp two_sources do
-    core = start_core([Helyx.Test.Provider, Source, OtherSource])
-    observe(core)
-    {:ok, session} = Session.start(core, model: "test/tools")
-    assert_receive {:source_up, one, _}
-    assert_receive {:source_up, two, _}
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    sources = :sys.get_state(Session.pid(session)).sources
-    [a, b] = Enum.sort_by([one, two], &(sources[&1] == OtherSource))
-    {session, a, b}
-  end
+  test "64-group cap spans sources and left-out notices keep whole names in 2,000 bytes" do
+    two_core = two_sources_core()
 
-  test "the 64-group cap counts the groups of every source", %{core: _core} do
-    {session, a, b} = two_sources()
+    # Cap counts groups across every source; a source puts only to groups it kept.
+    {session, a, b, ref} = start_two(two_core)
     a_groups = for n <- 1..60, do: "a#{n}"
-    b_groups = for n <- 1..10, do: "b#{String.pad_leading("#{n}", 2, "0")}"
-
-    assert in_source(a, fn -> Helyx.Tool.announce(a_groups) end) == {:ok, Enum.sort(a_groups)}
-    assert {:ok, kept} = in_source(b, fn -> Helyx.Tool.announce(b_groups) end)
-    assert kept == ["b01", "b02", "b03", "b04"]
-
-    assert notice() ==
-             "6 tool groups over the cap of 64 were left out: b05, b06, b07, b08, b09, b10"
-
-    # A source puts only to the groups that it kept.
-    assert in_source(b, fn -> Helyx.Tool.put_tools("b04", {:ok, [entry("b04__one")]}) end) == :ok
+    b_groups = for n <- 1..10, do: pad("b", n, 2)
+    assert announce(a, a_groups) == {:ok, Enum.sort(a_groups)}
+    assert announce(b, b_groups) == {:ok, ~w(b01 b02 b03 b04)}
+    expected = "6 tool groups over the cap of 64 were left out: b05, b06, b07, b08, b09, b10"
+    assert notice() == expected
+    assert put_tools(b, "b04", {:ok, [entry("b04__one")]}) == :ok
     assert turn_text(session) == "b04__one"
-  end
+    stop(session, ref)
 
-  test "a long left-out list gives a notice of at most 2,000 bytes with the full count" do
-    {_session, a, b} = two_sources()
-    assert {:ok, _kept} = in_source(a, fn -> Helyx.Tool.announce(for n <- 1..64, do: "a#{n}") end)
-    groups = for n <- 1..10_000, do: "b#{String.pad_leading("#{n}", 5, "0")}"
-
-    assert in_source(b, fn -> Helyx.Tool.announce(groups) end) == {:ok, []}
-    text = notice()
+    # A long left-out list gives the full count and a whole-name prefix within 2,000 bytes.
+    a64 = for n <- 1..64, do: "a#{n}"
+    groups = for n <- 1..10_000, do: pad("b", n, 5)
+    text = overflow_notice(two_core, a64, groups)
     assert text =~ "10000 tool groups over the cap of 64 were left out: b00001, b00002"
     assert byte_size(text) <= 2_000 and String.valid?(text)
-    # Only whole names, a prefix of the left-out list.
-    [_head, names] = String.split(text, ": ", parts: 2)
-    listed = String.split(names, ", ")
+    listed = listed_names(text)
     assert listed == Enum.take(groups, length(listed))
     assert byte_size(text) + byte_size(", b00000") > 2_000
-  end
 
-  test "a left-out name that does not fit whole is not in the notice" do
-    {_session, a, b} = two_sources()
-
-    assert {:ok, _kept} =
-             in_source(a, fn -> Helyx.Tool.announce(["k" | for(n <- 1..63, do: "a#{n}")]) end)
-
-    long =
-      for n <- 1..29, do: "j#{String.pad_leading("#{n}", 2, "0")}" <> String.duplicate("x", 61)
-
-    groups = long ++ ["j99" <> String.duplicate("y", 31), "k" <> String.duplicate("z", 63)]
-
-    assert in_source(b, fn -> Helyx.Tool.announce(groups) end) == {:ok, []}
-    text = notice()
-    [_head, names] = String.split(text, ": ", parts: 2)
-    listed = String.split(names, ", ")
-    assert Enum.all?(listed, &(&1 in groups))
-  end
-
-  test "a kept error text is valid UTF-8 cut to 2,000 bytes", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [entry("g__one")])
-
-    assert in_source(src, fn ->
-             Helyx.Tool.put_tools("g", {:error, "a" <> String.duplicate("é", 1_500)})
-           end) == :ok
-
-    # The cut at 2,000 bytes falls inside a 2-byte character, which goes.
-    {:error, kept} = :sys.get_state(Session.pid(session)).registry.groups[{Source, "g"}].state
-    assert byte_size(kept) == 1_999
-    assert String.valid?(kept)
-  end
-
-  test "an exit signal of another process reaches the source as a message", %{core: core} do
-    {_session, src} = start(core)
-    Process.exit(src, {:shutdown, :elsewhere})
-    assert_receive {:source_got, ^src, {:EXIT, _pid, {:shutdown, :elsewhere}}}
-    assert Process.alive?(src)
-  end
-
-  test "a left-out name that ends the notice at exactly 2,000 bytes is in it" do
-    {_session, a, b} = two_sources()
-    assert {:ok, _kept} = in_source(a, fn -> Helyx.Tool.announce(for n <- 1..64, do: "a#{n}") end)
-
-    long =
-      for n <- 1..29, do: "j#{String.pad_leading("#{n}", 2, "0")}" <> String.duplicate("x", 61)
+    # A left-out name that does not fit whole is omitted; one ending at 2,000 bytes stays.
+    long = for n <- 1..29, do: pad("j", n, 2) <> String.duplicate("x", 61)
+    mixed = long ++ ["j99" <> String.duplicate("y", 31), "k" <> String.duplicate("z", 63)]
+    omitted = overflow_notice(two_core, ["k" | for(n <- 1..63, do: "a#{n}")], mixed)
+    assert Enum.all?(listed_names(omitted), &(&1 in mixed))
 
     head = "30 tool groups over the cap of 64 were left out: "
     last = "jz" <> String.duplicate("y", 2_000 - byte_size(head) - 29 * 66 - 2)
-
-    assert in_source(b, fn -> Helyx.Tool.announce(long ++ [last]) end) == {:ok, []}
-    text = notice()
-    assert byte_size(text) == 2_000
-    assert String.ends_with?(text, ", " <> last)
+    exact = overflow_notice(two_core, a64, long ++ [last])
+    assert byte_size(exact) == 2_000 and String.ends_with?(exact, ", " <> last)
   end
 end
