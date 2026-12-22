@@ -4,59 +4,38 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
   # and the cost as the difference of the process totals.
   use ExUnit.Case, async: true
 
-  import Helyx.Test.ClaudeCodeFake,
-    only: [
-      aborted: 0,
-      begin: 0,
-      init: 0,
-      delta: 1,
-      ended?: 1,
-      events_of: 1,
-      interrupted: 0,
-      j: 1,
-      lifecycle: 1,
-      lost: 1,
-      prompt: 2,
-      replayed: 0,
-      request: 2,
-      resume: 1,
-      resume_flag?: 2,
-      run_direct: 2,
-      running_to: 2,
-      script: 3,
-      script: 4,
-      sid: 0,
-      start: 1,
-      start: 2,
-      tool_result: 2,
-      tool_use: 2,
-      turn: 4
-    ]
-
+  import Helyx.Test.ClaudeCodeFake, except: [result: 1, result: 2]
+  import Helyx.Test.Events, only: [collect_until: 1, messages: 1, of_type: 2]
   import Helyx.Test.HarnessDriver, only: [pump: 4]
 
-  import Helyx.Test.Events, only: [collect_until: 1, messages: 1, of_type: 2]
-
-  alias Helyx.{Message, Session}
+  alias Helyx.{Message, Session, Usage}
   alias Helyx.Provider.ClaudeCode
   alias Helyx.Provider.ClaudeCode.Meter
+  alias Helyx.Test.{ClaudeCodeFake, SessionFile}
 
   # Two turns of one process, from a recorded run (`claude` 2.1.296,
   # `--model=opus`, 2026-10-13). `usage` is for the turn; `total_cost_usd`
   # and `modelUsage` add up over the process.
   @model "claude-opus-5-5"
-  @usage1 %{
-    "input_tokens" => 2,
-    "cache_creation_input_tokens" => 17_836,
-    "cache_read_input_tokens" => 10_960,
-    "output_tokens" => 4
+  @zero %{"input_tokens" => 0, "output_tokens" => 0}
+  @cut %{
+    "subtype" => "error_during_execution",
+    "is_error" => true,
+    "terminal_reason" => "aborted_streaming",
+    "num_turns" => 2
   }
-  @usage2 %{
-    "input_tokens" => 2,
-    "cache_creation_input_tokens" => 17_994,
-    "cache_read_input_tokens" => 13_902,
-    "output_tokens" => 4
-  }
+
+  defp tok(w, r) do
+    %{
+      "input_tokens" => 2,
+      "output_tokens" => 4,
+      "cache_creation_input_tokens" => w,
+      "cache_read_input_tokens" => r
+    }
+  end
+
+  defp u1, do: tok(17_836, 10_960)
+  defp u2, do: tok(17_994, 13_902)
 
   defp entry(basis \\ "list", window \\ 1_000_000),
     do: %{"costBasis" => basis, "contextWindow" => window, "costUSD" => 0.1}
@@ -64,16 +43,19 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
   defp result(usage, total, model_usage \\ %{@model => entry()}),
     do: %{"usage" => usage, "total_cost_usd" => total, "modelUsage" => model_usage}
 
-  defp line(meter, usage), do: Meter.assistant(meter, %{"model" => @model, "usage" => usage})
-
   defp call(meter, usage, total, model_usage \\ %{@model => entry()}) do
-    meter |> line(usage) |> Meter.result(result(usage, total, model_usage))
+    meter
+    |> Meter.assistant(%{"model" => @model, "usage" => usage})
+    |> Meter.result(result(usage, total, model_usage))
   end
 
-  test "two turns of one process: the tokens of each, and the difference of the totals" do
-    {first, meter} = Meter.done(call(%Meter{}, @usage1, 0.144968))
+  defp done(meter, usage, total, model_usage \\ %{@model => entry()}),
+    do: Meter.done(call(meter, usage, total, model_usage))
 
-    assert first == %Helyx.Usage{
+  test "accumulates tokens, cost deltas, pending results, and empty-modelUsage replays" do
+    {first, meter} = done(%Meter{}, u1(), 0.144968)
+
+    assert first == %Usage{
              input: 2,
              output: 4,
              cache_read: 10_960,
@@ -84,122 +66,82 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
              context_window: 1_000_000
            }
 
-    {second, _meter} = Meter.done(call(meter, @usage2, 0.2917884))
-    assert %Helyx.Usage{input: 2, cache_read: 13_902, context_tokens: 31_902} = second
+    {second, _} = done(meter, u2(), 0.2917884)
+    assert %Usage{input: 2, cache_read: 13_902, context_tokens: 31_902} = second
     assert_in_delta second.cost, 0.2917884 - 0.144968, 1.0e-12
+
+    # An unresolved steer, a positive `queued_turn_count`, and an aborted
+    # turn all give results with no `done` in between.
+    {batched, _} = %Meter{} |> call(u1(), 0.1) |> call(u2(), 0.25) |> Meter.done()
+    assert %Usage{input: 4, output: 8, cache_read: 24_862, cache_write: 35_830} = batched
+    assert {batched.cost, batched.context_tokens} == {0.25, 31_902}
+
+    # A replayed line's result, as a real program sends it (research note,
+    # 2026-10-13): no model call, and the cost of the turn stays known.
+    replayed_meter = Meter.result(%Meter{}, result(@zero, 0, %{}))
+    assert {%Usage{input: 2, cost: 0.1, cost_kind: :list}, _} = done(replayed_meter, u1(), 0.1)
   end
 
-  # An unresolved steer, a positive `queued_turn_count`, and an aborted
-  # turn all give results with no `done` in between.
-  test "results with no done between them go into the next done" do
-    {usage, _meter} = %Meter{} |> call(@usage1, 0.1) |> call(@usage2, 0.25) |> Meter.done()
-
-    assert %Helyx.Usage{input: 4, output: 8, cache_read: 24_862, cache_write: 35_830} = usage
-    assert usage.cost == 0.25
-    assert usage.context_tokens == 31_902
-  end
-
-  test "a result with no valid usage adds no tokens and makes the cost nil" do
+  test "yields nil cost on invalid usage, cut streams, non-list basis, or falling totals" do
     for bad <- [nil, %{"input_tokens" => "2"}, %{"input_tokens" => -1}] do
-      meter = %Meter{} |> call(@usage1, 0.1) |> Meter.result(result(bad, 0.2))
+      meter = %Meter{} |> call(u1(), 0.1) |> Meter.result(result(bad, 0.2))
       {usage, meter} = Meter.done(meter)
-      assert %Helyx.Usage{input: 2, output: 4, cost: nil, cost_kind: nil} = usage
-
+      assert %Usage{input: 2, output: 4, cost: nil, cost_kind: nil} = usage
       # The mark is not known, so the next cost is not known either.
-      assert {%Helyx.Usage{cost: nil}, _meter} = Meter.done(call(meter, @usage2, 0.3))
-    end
-  end
-
-  # The results of two real runs (`claude` 2.1.296, haiku, 2026-10-13):
-  # an interrupt while a call streamed. The cut call is in no total, so
-  # the next done has cost nil; the done after it is known again.
-  test "a call cut while it streamed makes the cost of the next done nil" do
-    zero = %{"input_tokens" => 0, "output_tokens" => 0}
-
-    cut = fn total, model_usage ->
-      result(zero, total, model_usage)
-      |> Map.merge(%{"subtype" => "error_during_execution", "is_error" => true})
-      |> Map.merge(%{"terminal_reason" => "aborted_streaming", "num_turns" => 2})
+      assert {%Usage{cost: nil}, _} = done(meter, u2(), 0.3)
     end
 
-    # During the first call of a process.
-    meter = Meter.result(%Meter{}, cut.(0, %{}))
-    {usage, meter} = Meter.done(call(meter, @usage1, 0.00347625))
-    assert %Helyx.Usage{input: 2, cost: nil, cost_kind: nil} = usage
-
-    assert {%Helyx.Usage{cost: cost, cost_kind: :list}, _} =
-             Meter.done(call(meter, @usage1, 0.005))
-
+    # The results of two real runs (`claude` 2.1.296, haiku, 2026-10-13):
+    # an interrupt while a call streamed. The cut call is in no total, so
+    # the next done has cost nil; the done after it is known again.
+    cut_meter = Meter.result(%Meter{}, Map.merge(result(@zero, 0, %{}), @cut))
+    {usage, meter} = done(cut_meter, u1(), 0.00347625)
+    assert %Usage{input: 2, cost: nil, cost_kind: nil} = usage
+    assert {%Usage{cost: cost, cost_kind: :list}, _} = done(meter, u1(), 0.005)
     assert_in_delta cost, 0.005 - 0.00347625, 1.0e-12
 
     # During a later call: the total stays at the value before it.
-    {_usage, meter} = Meter.done(call(%Meter{}, @usage1, 0.00344765))
-    meter = Meter.result(meter, cut.(0.00344765, %{@model => entry()}))
-    assert {%Helyx.Usage{cost: nil}, _} = Meter.done(call(meter, @usage1, 0.004))
-  end
+    {_, meter} = done(%Meter{}, u1(), 0.00344765)
+    meter = Meter.result(meter, Map.merge(result(@zero, 0.00344765, %{@model => entry()}), @cut))
+    assert {%Usage{cost: nil}, _} = done(meter, u1(), 0.004)
 
-  # A replayed line's result, as a real program sends it (research note,
-  # 2026-10-13): no model call, and the cost of the turn stays known.
-  test "a result with an empty modelUsage keeps the cost known" do
-    zero = %{"input_tokens" => 0, "output_tokens" => 0}
-    meter = Meter.result(%Meter{}, result(zero, 0, %{}))
-
-    assert {%Helyx.Usage{input: 2, cost: 0.1, cost_kind: :list}, _} =
-             Meter.done(call(meter, @usage1, 0.1))
-  end
-
-  test "an assistant line with a bad usage or model keeps the context and the model before it" do
-    meter = line(%Meter{}, @usage1)
-
-    for bad <- [%{"usage" => %{"input_tokens" => -1}, "model" => 7}, %{}] do
-      assert Meter.assistant(meter, bad) == meter
-    end
-  end
-
-  test "a costBasis other than list, or a total below the mark, gives cost nil" do
     for model_usage <- [%{@model => entry("billed")}, %{@model => %{}}, nil] do
-      meter = call(%Meter{}, @usage1, 0.1, model_usage)
-      assert {%Helyx.Usage{input: 2, cost: nil}, _meter} = Meter.done(meter)
+      assert {%Usage{input: 2, cost: nil}, _} = done(%Meter{}, u1(), 0.1, model_usage)
     end
 
-    {_usage, meter} = Meter.done(call(%Meter{}, @usage1, 0.5))
-    assert {%Helyx.Usage{input: 2, cost: nil}, _meter} = Meter.done(call(meter, @usage1, 0.4))
+    {_, meter} = done(%Meter{}, u1(), 0.5)
+    assert {%Usage{input: 2, cost: nil}, _} = done(meter, u1(), 0.4)
   end
 
-  test "the window is of the only entry, or of the entry of the last model" do
+  test "resolves context windows, ignores bad assistant lines, and enforces wire bounds" do
+    base = Meter.assistant(%Meter{}, %{"model" => @model, "usage" => u1()})
+
+    for bad <- [%{"usage" => %{"input_tokens" => -1}, "model" => 7}, %{}],
+        do: assert(Meter.assistant(base, bad) == base)
+
     other = %{"other" => entry("list", 200_000), @model => entry("list", 300_000)}
-
-    assert {%Helyx.Usage{context_window: 300_000}, _} =
-             Meter.done(call(%Meter{}, @usage1, 0, other))
-
     only = %{"alias-key" => entry("list", 400_000)}
-
-    assert {%Helyx.Usage{context_window: 400_000}, _} =
-             Meter.done(call(%Meter{}, @usage1, 0, only))
-
     none = %{"a" => entry(), "b" => entry()}
-
-    assert {%Helyx.Usage{context_window: nil, cost: 0}, _} =
-             Meter.done(call(%Meter{}, @usage1, 0, none))
-
-    # The serving side wins over config; config gives a window it lacks.
     config = Meter.start(nil, 500_000)
 
-    assert {%Helyx.Usage{context_window: 300_000}, _} =
-             Meter.done(call(config, @usage1, 0, other))
+    # The window is of the only entry, or of the entry of the last model;
+    # the serving side wins over config, and config gives a window it lacks.
+    for {label, start_meter, model_usage, expected} <- [
+          {"last model", %Meter{}, other, 300_000},
+          {"only entry", %Meter{}, only, 400_000},
+          {"ambiguous", %Meter{}, none, nil},
+          {"serving beats config", config, other, 300_000},
+          {"config fallback", config, none, 500_000}
+        ] do
+      {usage, _} = done(start_meter, u1(), 0, model_usage)
+      assert {usage.context_window, usage.cost} == {expected, 0}, label
+    end
 
-    assert {%Helyx.Usage{context_window: 500_000}, _} =
-             Meter.done(call(config, @usage1, 0, none))
-  end
-
-  # The wire bound: tokens 0 to 10^9, cost 0 to 10^6, window 1 to 10^9. A
-  # result with a value outside it is a result with no valid usage.
-  test "a value at the wire bound is mapped; one outside it adds nothing" do
+    # The wire bound: tokens 0 to 10^9, cost 0 to 10^6, window 1 to 10^9. A
+    # result with a value outside it is a result with no valid usage.
     at = %{"input_tokens" => 10 ** 9, "output_tokens" => 10 ** 9}
-    meter = call(%Meter{}, at, 10 ** 6, %{@model => entry("list", 10 ** 9)})
-
-    assert {%Helyx.Usage{input: 1_000_000_000, cost: 1_000_000, context_window: 1_000_000_000}, _} =
-             Meter.done(meter)
+    {bound, _} = done(%Meter{}, at, 10 ** 6, %{@model => entry("list", 10 ** 9)})
+    assert %Usage{input: 1_000_000_000, cost: 1_000_000, context_window: 1_000_000_000} = bound
 
     for {usage, total, window} <- [
           {%{at | "input_tokens" => 10 ** 9 + 1}, 1, 1},
@@ -211,7 +153,7 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
           {at, 1, 0}
         ] do
       meter = Meter.result(%Meter{}, result(usage, total, %{@model => entry("list", window)}))
-      assert {%Helyx.Usage{input: 0, cost: nil, context_window: nil}, _} = Meter.done(meter)
+      assert {%Usage{input: 0, cost: nil, context_window: nil}, _} = Meter.done(meter)
     end
   end
 
@@ -219,76 +161,31 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
     @describetag :tmp_dir
     setup {Helyx.Test.ClaudeCodeFake, :setup_fake}
 
-    defp result_line(usage, total, queued \\ 0) do
-      result("ok")
-      |> Map.merge(result(usage, total))
-      |> Map.put("queued_turn_count", queued)
-      |> j()
+    @sum %Usage{input: 4, output: 8, cache_read: 24_862, cache_write: 35_830}
+
+    defp sandbox(ctx, name) do
+      root = Path.join(ctx.tmp_dir, name)
+      {bin, work} = {Path.join(root, "bin"), Path.join(root, "work")}
+      Enum.each([bin, work], &File.mkdir_p!/1)
+      for f <- ~w(claude out.quiet), do: File.cp!(Path.join(ctx.bin, f), Path.join(bin, f))
+      File.chmod!(Path.join(bin, "claude"), 0o755)
+      %{ctx | bin: bin, work: work}
     end
 
-    test "an aborted turn, then a completed turn: the message holds both", %{bin: bin} = ctx do
-      turn(bin, 1, 1, begin() ++ [delta("a"), j(aborted_line())])
-      turn(bin, 1, 2, begin() ++ [delta("b"), result_line(@usage2, 0.3)])
+    defp merge_json(base, fields), do: base |> JSON.decode!() |> Map.merge(fields) |> j()
+    defp ok_json(fields), do: merge_json(ClaudeCodeFake.result("ok"), fields)
 
-      session = start(ctx)
-      assert [%{outcome: :error}] = of_type(prompt(session, "one"), :turn_end)
-      events = prompt(session, "two")
+    defp result_line(usage, total, queued \\ 0),
+      do: ok_json(Map.put(result(usage, total), "queued_turn_count", queued))
 
-      assert [_user, %Message{role: :assistant, usage: usage}] = messages(events)
+    # A result with `total_cost_usd` `total`; `:unknown` has no
+    # `modelUsage` and `:bad` no valid `usage`, so the cost is not known.
+    defp total_line({:unknown, total}), do: ok_json(result(u1(), total, nil))
+    defp total_line({:bad, total}), do: ok_json(result(nil, total))
+    defp total_line(total), do: result_line(u1(), total)
 
-      assert %Helyx.Usage{input: 4, output: 8, cache_write: 35_830, cost: 0.3, cost_kind: :list} =
-               usage
-    end
-
-    defp done_usage(actions) do
-      assert [{:done, %{usage: usage}}] = for({:done, _} = done <- events_of(actions), do: done)
-      usage
-    end
-
-    @sum %Helyx.Usage{input: 4, output: 8, cache_read: 24_862, cache_write: 35_830}
-
-    test "a positive queued_turn_count: the done holds both results", %{bin: bin, work: work} do
-      lines = [delta("a"), result_line(@usage1, 0.1, 2), delta("b"), result_line(@usage2, 0.25)]
-      turn(bin, 1, 1, begin() ++ lines)
-
-      usage = done_usage(run_direct([Message.user("x")], work))
-      assert %{@sum | cost: 0.25, cost_kind: :list} == %{usage | context_window: nil}
-    end
-
-    test "an unresolved steer: the done holds the result before it and the one after",
-         %{bin: bin, work: work} do
-      turn(bin, 1, 1, begin() ++ [delta("a")])
-      rest = [result_line(@usage1, 0.1), lifecycle("started"), delta("b")]
-      turn(bin, 1, 2, rest ++ [result_line(@usage2, 0.25)])
-
-      state = running_to(work, {:text_delta, "a"})
-      {_from, [{:reply, _, :ok}], state} = request(state, {:steer, "t1", "s1", "more"})
-      {actions, _state} = pump(ClaudeCode, state, [], &ended?/1)
-
-      usage = done_usage(actions)
-      assert %{@sum | cost: 0.25, cost_kind: :list} == %{usage | context_window: nil}
-    end
-
-    test "a user abort: the aborted result goes into the next done", %{bin: bin} = ctx do
-      call = tool_use("toolu_01", %{"command" => "sleep 20"})
-      turn(bin, 1, 1, begin() ++ [delta("so far"), call])
-      aborted = aborted_line()
-      script(bin, "ctl.1", [interrupted(), tool_result("toolu_01", "interrupted"), j(aborted)])
-      turn(bin, 1, 2, begin() ++ [delta("b"), result_line(@usage2, 0.3)])
-
-      session = start(ctx)
-      :ok = Session.prompt(session, "sleep")
-      until_tool_call()
-      :ok = Session.abort(session)
-      assert [%{outcome: :aborted}] = of_type(collect_until(:turn_end), :turn_end)
-
-      assert [_user, %Message{role: :assistant, usage: usage}] = messages(prompt(session, "next"))
-
-      assert %{@sum | cost: 0.3, cost_kind: :list, context_tokens: 19} == %{
-               usage
-               | context_window: nil
-             }
-    end
+    # An aborted turn's result, with the usage of one call.
+    defp aborted_line(total \\ 0.1), do: merge_json(aborted(), result(u1(), total))
 
     # The real shape: the interrupt answers the open call with an
     # `is_error` result, then `aborted_tools`.
@@ -297,17 +194,38 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
       j(%{type: "user", message: %{role: "user", content: [block]}})
     end
 
-    # A program turn before the start of the turn's line: its lines belong
-    # to no Helyx turn, and its calls are in the totals. The only assistant
-    # line is of the program turn, so the context is of it.
-    test "a program turn before the turn's line: its usage and context are in the done",
-         %{bin: bin, work: work} do
-      program = [lifecycle("queued"), init(), tool_use("p1", %{}), rejected("p1")]
-      program = program ++ [j(aborted_line())]
-      turn(bin, 1, 1, program ++ [lifecycle("started"), init(), result_line(@usage2, 0.3)])
+    defp finish_direct(state, actions \\ []) do
+      {actions, state} = pump(ClaudeCode, state, actions, &ended?/1)
+      closed(state)
+      assert [{:done, %{usage: usage}}] = for({:done, _} = d <- events_of(actions), do: d)
+      usage
+    end
 
-      assert %Helyx.Usage{input: 4, cost: 0.3, cost_kind: :list, context_tokens: 19} =
-               done_usage(run_direct([Message.user("x")], work))
+    defp direct_usage(work) do
+      ctx = %Helyx.Context{messages: [Message.user("x")]}
+      {_from, actions, state} = request(harness(work), {:turn, "t1", ctx})
+      finish_direct(state, actions)
+    end
+
+    defp prompt_usage(session, text) do
+      [_user, %Message{role: :assistant, usage: %Usage{} = u}] = messages(prompt(session, text))
+      u
+    end
+
+    defp resume_usage(ctx, session, check \\ fn _ -> :ok end) do
+      SessionFile.stop(session)
+      resumed = resume(ctx)
+      check.(resumed)
+      u = prompt_usage(resumed, "back")
+      SessionFile.stop(resumed)
+      u
+    end
+
+    defp abort_turn(session) do
+      :ok = Session.prompt(session, "sleep")
+      until_tool_call()
+      :ok = Session.abort(session)
+      assert [%{outcome: :aborted}] = of_type(collect_until(:turn_end), :turn_end)
     end
 
     defp until_tool_call do
@@ -317,24 +235,55 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
       end
     end
 
-    # A result with `total_cost_usd` `total`; `:unknown` has no
-    # `modelUsage` and `:bad` no valid `usage`, so the cost is not known.
-    defp total_line({:unknown, total}),
-      do: result("ok") |> Map.merge(result(@usage1, total, nil)) |> j()
+    defp norm(cost) when is_float(cost), do: Float.round(cost, 12)
+    defp norm(cost), do: cost
 
-    defp total_line({:bad, total}),
-      do: result("ok") |> Map.merge(result(nil, total)) |> j()
+    test "direct turns fold queued_turn_count, unresolved steers, and prior program turns",
+         %{bin: bin, work: work} do
+      # Program 1 — positive queued_turn_count: the done holds both results.
+      lines = [delta("a"), result_line(u1(), 0.1, 2), delta("b"), result_line(u2(), 0.25)]
+      turn(bin, 1, 1, begin() ++ lines)
+      assert %{direct_usage(work) | context_window: nil} == %{@sum | cost: 0.25, cost_kind: :list}
 
-    defp total_line(total), do: result_line(@usage1, total)
+      # Program 2 — unresolved steer: the done holds the result before and after.
+      turn(bin, 2, 1, begin() ++ [delta("a")])
+      rest = [result_line(u1(), 0.1), lifecycle("started"), delta("b"), result_line(u2(), 0.25)]
+      turn(bin, 2, 2, rest)
+      state = running_to(work, {:text_delta, "a"})
+      {_from, [{:reply, _, :ok}], state} = request(state, {:steer, "t1", "s1", "more"})
+      steered = finish_direct(state)
+      assert %{steered | context_window: nil} == %{@sum | cost: 0.25, cost_kind: :list}
 
-    defp result(text), do: JSON.decode!(Helyx.Test.ClaudeCodeFake.result(text))
+      # Program 3 — a program turn before the turn's line: its lines belong to
+      # no Helyx turn, and its calls are in the totals. The only assistant line
+      # is of the program turn, so the context is of it.
+      program = [lifecycle("queued"), init(), tool_use("p1", %{}), rejected("p1"), aborted_line()]
+      turn(bin, 3, 1, program ++ [lifecycle("started"), init(), result_line(u2(), 0.3)])
+      usage = direct_usage(work)
+      assert %Usage{input: 4, cost: 0.3, cost_kind: :list, context_tokens: 19} = usage
+    end
 
-    # An aborted turn's result, with the usage of one call.
-    defp aborted_line, do: JSON.decode!(aborted()) |> Map.merge(result(@usage1, 0.1))
+    test "errored and user-aborted session turns carry their usage into the next done",
+         %{bin: bin} = ctx do
+      turn(bin, 1, 1, begin() ++ [delta("a"), aborted_line()])
+      turn(bin, 1, 2, begin() ++ [delta("b"), result_line(u2(), 0.3)])
+      session = start(ctx)
+      assert [%{outcome: :error}] = of_type(prompt(session, "one"), :turn_end)
+      next = prompt_usage(session, "two")
+      assert %Usage{input: 4, output: 8, cache_write: 35_830, cost: 0.3, cost_kind: :list} = next
+      SessionFile.stop(session)
 
-    defp usage(events) do
-      [_user, %Message{role: :assistant, usage: %Helyx.Usage{} = usage}] = messages(events)
-      usage
+      call = tool_use("toolu_01", %{"command" => "sleep 20"})
+      turn(bin, 2, 1, begin() ++ [delta("so far"), call])
+      ctl = [interrupted(), tool_result("toolu_01", "interrupted"), aborted_line()]
+      script(bin, "ctl.2", ctl)
+      turn(bin, 2, 2, begin() ++ [delta("b"), result_line(u2(), 0.3)])
+      session = start(ctx)
+      abort_turn(session)
+      next = prompt_usage(session, "next")
+      expected = %{@sum | cost: 0.3, cost_kind: :list, context_tokens: 19}
+      assert %{next | context_window: nil} == expected
+      SessionFile.stop(session)
     end
 
     # The costs of the dones of program 1, one turn for each total, and
@@ -345,98 +294,69 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
           do: turn(bin, 1, k, begin() ++ [total_line(total)])
 
       turn(bin, 2, 1, begin() ++ [total_line(resumed_total)])
-
       session = start(ctx)
-      before = for _total <- totals, do: usage(prompt(session, "p"))
-      Helyx.Test.SessionFile.stop(session)
+      before = for _ <- totals, do: prompt_usage(session, "p")
 
-      {:ok, session, _} = Session.resume(ctx.core, sessions_dir: ctx.sessions, cwd: ctx.work)
-      {:ok, _, _} = Session.subscribe(session)
-      assert for(%Message{role: :assistant, usage: u} <- transcript(session), do: u) == before
-      Enum.map(before ++ [usage(prompt(session, "back"))], & &1.cost)
+      check = fn s ->
+        stored = :sys.get_state(Session.pid(s)).transcript
+        assert for(%Message{role: :assistant, usage: u} <- stored, do: u) == before
+      end
+
+      Enum.map(before ++ [resume_usage(ctx, session, check)], &norm(&1.cost))
     end
 
-    defp transcript(session), do: :sys.get_state(Session.pid(session)).transcript
-
-    # `docs/features/usage-and-limits.md`, "Per provider": a resumed
-    # program reports the totals of its harness session, so the mark is the
-    # sum of the stored costs.
-    test "a resume: the first done costs only the calls since the last stored done", ctx do
-      [first, second, resumed] = resumed_costs(ctx, [0.1, 0.25], 0.4)
-      assert first == 0.1
-      assert_in_delta second, 0.15, 1.0e-12
-      assert_in_delta resumed, 0.15, 1.0e-12
-    end
-
-    test "a resume after a stored cost that is not known: the cost is nil", ctx do
-      assert [0.1, nil, nil] = resumed_costs(ctx, [0.1, {:unknown, 0.2}], 0.3)
-    end
-
-    test "a resume after a result with no valid usage: the cost is nil", ctx do
-      assert [0.1, nil, nil] = resumed_costs(ctx, [0.1, {:bad, 0.2}], 0.3)
-    end
-
-    test "a resume where the total is below the stored sum: the cost is nil", ctx do
-      assert [0.5, nil] = resumed_costs(ctx, [0.5], 0.3)
-    end
-
-    # A done at 0.1, then a user abort with `lines`, then the turns of
-    # `between`, then a reconnect. The costs of the dones after
+    # A done at 0.1, then a user abort of a plain call, then the turns of
+    # `between`, then a reconnect. Returns the costs of the dones after
     # the abort; the last one is of the resumed program.
-    defp resumed_after_abort(%{bin: bin} = ctx, lines, open_id, between) do
-      cut = JSON.decode!(aborted()) |> Map.merge(result(@usage1, 0.12)) |> j()
+    defp resumed_after_abort(%{bin: bin} = ctx, between) do
       turn(bin, 1, 1, begin() ++ [total_line(0.1)])
-      turn(bin, 1, 2, begin() ++ [delta("so far")] ++ lines)
-      script(bin, "ctl.1", [interrupted(), rejected(open_id), cut])
+      turn(bin, 1, 2, begin() ++ [delta("so far"), tool_use("toolu_02", %{})])
+      script(bin, "ctl.1", [interrupted(), rejected("toolu_02"), aborted_line(0.12)])
 
       for {total, k} <- Enum.with_index(between, 3),
           do: turn(bin, 1, k, begin() ++ [total_line(total)])
 
       turn(bin, 2, 1, begin() ++ [total_line(0.4)])
-
       session = start(ctx)
       prompt(session, "one")
-      :ok = Session.prompt(session, "sleep")
-      until_tool_call()
-      :ok = Session.abort(session)
-      assert [%{outcome: :aborted}] = of_type(collect_until(:turn_end), :turn_end)
-      costs = for _total <- between, do: usage(prompt(session, "p")).cost
-      Helyx.Test.SessionFile.stop(session)
-
-      costs = costs ++ [usage(prompt(resume(ctx), "back")).cost]
+      abort_turn(session)
+      costs = for _ <- between, do: norm(prompt_usage(session, "p").cost)
+      costs = costs ++ [norm(resume_usage(ctx, session).cost)]
       assert resume_flag?(bin, 2)
       costs
     end
 
-    # The over-mark: the live cost is known, since the main call is in the
-    # total, but the transcript does not show which call the abort cut.
-    test "an abort of a plain call, then a reconnect: the first done has no cost", ctx do
-      assert [nil] = resumed_after_abort(ctx, [tool_use("toolu_02", %{})], "toolu_02", [])
-    end
+    # `docs/features/usage-and-limits.md`, "Per provider": a resumed
+    # program reports the totals of its harness session, so the mark is the
+    # sum of the stored costs.
+    test "resumed sessions track stored cost mark, cut-call over-mark, and lost-resume reset",
+         ctx do
+      for {label, totals, resumed, expected} <- [
+            {"delta", [0.1, 0.25], 0.4, [0.1, 0.15, 0.15]},
+            {"unknown_cost", [0.1, {:unknown, 0.2}], 0.3, [0.1, nil, nil]},
+            {"invalid_usage", [0.1, {:bad, 0.2}], 0.3, [0.1, nil, nil]},
+            {"below_mark", [0.5], 0.3, [0.5, nil]}
+          ] do
+        assert resumed_costs(sandbox(ctx, label), totals, resumed) == expected, label
+      end
 
-    test "a done with a usage after the cut message: the resumed cost is known again", ctx do
-      [live, resumed] = resumed_after_abort(ctx, [tool_use("toolu_02", %{})], "toolu_02", [0.3])
-      assert_in_delta live, 0.2, 1.0e-12
-      assert_in_delta resumed, 0.1, 1.0e-12
-    end
+      # The over-mark: the live cost is known, since the main call is in the
+      # total, but the transcript does not show which call the abort cut.
+      assert resumed_after_abort(sandbox(ctx, "abort_reconnect"), []) == [nil]
+      assert resumed_after_abort(sandbox(ctx, "abort_recover"), [0.3]) == [0.2, 0.1]
 
-    # A lost resume starts a new harness session, so its mark is 0. The new
-    # meter keeps the window of config (#622): this result gives none.
-    test "a lost resume: the new program has its own cost and the window of config",
-         %{bin: bin} = ctx do
-      no_window = result("ok") |> Map.merge(result(@usage1, 0.05, %{})) |> j()
-      turn(bin, 1, 1, begin() ++ [total_line(0.4)])
-      script(bin, "start.2", [lost(sid())], "exit 1\n")
-      turn(bin, 3, 1, [init(), replayed() | begin()] ++ [no_window])
+      # A lost resume starts a new harness session, so its mark is 0. The new
+      # meter keeps the window of config (#622): this result gives none.
+      sub = sandbox(ctx, "lost_resume")
+      no_window = ok_json(result(u1(), 0.05, %{}))
+      turn(sub.bin, 1, 1, begin() ++ [total_line(0.4)])
+      script(sub.bin, "start.2", [lost(sid())], "exit 1\n")
+      turn(sub.bin, 3, 1, [init(), replayed() | begin()] ++ [no_window])
 
       # The catalog snapshot has the window of this model.
-      session = start(ctx, "claude-code/claude-haiku-4-5")
-      assert usage(prompt(session, "p")).cost == 0.4
-      Helyx.Test.SessionFile.stop(session)
-
-      {:ok, session, _} = Session.resume(ctx.core, sessions_dir: ctx.sessions, cwd: ctx.work)
-      {:ok, _, _} = Session.subscribe(session)
-      assert %Helyx.Usage{cost: 0.05, context_window: 200_000} = usage(prompt(session, "back"))
+      session = start(sub, "claude-code/claude-haiku-4-5")
+      assert prompt_usage(session, "p").cost == 0.4
+      assert %Usage{cost: 0.05, context_window: 200_000} = resume_usage(sub, session)
     end
   end
 end
