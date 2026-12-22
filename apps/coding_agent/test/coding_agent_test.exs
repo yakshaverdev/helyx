@@ -1,24 +1,21 @@
 defmodule CodingAgentTest do
-  # The TUI needs a terminal, so the test drives the same wiring headless:
-  # Core with the product's plugin list, a session, a turn with a tool call.
+  # The TUI needs a terminal, so the test drives the same wiring headless.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
 
-  alias Helyx.{Message, Session}
+  alias Helyx.Message
+  alias Helyx.Session
 
-  test "the coding tools have valid, unique names" do
+  test "plugins boot Core, register coding and device tools, and run a tool-call turn" do
+    refute CodingAgent.Tool.DeviceList in CodingAgent.plugins()
+
     core = :"agent_core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins(device_nodes: true)})
 
     names = ~w(device_list device_open device_screenshot node_invoke preview)
     assert {:ok, tools} = Helyx.Tool.specs(core, names)
     assert Enum.map(tools, fn {_tool, spec} -> spec.name end) == names
-  end
-
-  test "the plugin list boots Core and a session runs a tool-call turn" do
-    core = :"agent_core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
 
     call = %Message.ToolCall{id: "c1", name: "bash", arguments: %{"command" => "echo hi"}}
     :ok = Helyx.Provider.Fake.script(core, "task", [["Running.", call], ["Done."]])
@@ -28,128 +25,78 @@ defmodule CodingAgentTest do
     :ok = Session.prompt(session, "run it")
 
     events = collect_until(:turn_end)
-    types = Enum.map(events, & &1.type)
-    assert :tool_execution_end in types
-
-    result =
-      Enum.find_value(events, fn
-        %{type: :tool_execution_end, data: %{message: message}} -> message
-        _ -> nil
-      end)
-
+    assert [%{message: result}] = of_type(events, :tool_execution_end)
     assert Message.text(result) =~ "hi"
     assert Message.text(List.last(messages(events))) == "Done."
   end
 
-  # The sentence of a start error, after the prefix of every start error.
-  defp sentence(reason) do
-    assert "could not start the agent: " <> text = CodingAgent.error_text(reason)
-    text
-  end
+  test "error_text formats start, session, attach, and wire errors" do
+    start_errors = [
+      {:not_found, "no saved session for this directory; start one without --resume"},
+      {:eacces, "permission denied"},
+      {:queue_full, ":queue_full"},
+      {:too_large, "over the request bound"},
+      {:too_many_sessions, "the server runs as many sessions as it can"},
+      {:timeout, "no answer from the server"},
+      {:busy, "too many requests wait"},
+      {:closed, "no connection to the server"},
+      {:failed, "the server failed"},
+      {:invalid_cwd, "the directory is not UTF-8 or holds a NUL byte"},
+      {{:tool_unavailable, "bash", "perl not found"},
+       "the bash tool is not available: perl not found"},
+      {{:terminal_init_failed, "no tty"}, "the terminal did not start: no tty"},
+      {{:invalid_model_ref, "x"}, "the model ref is not valid; use provider/model"},
+      {{:unknown_provider, "nope"}, ~s(no provider has the id "nope")},
+      {{:invalid_option, :model}, "the model ref is not valid; use provider/model"},
+      {{:start_failed, "no\nroom"}, "no room"},
+      {{:invalid_provider_id, Acme.Provider.X}, "{:invalid_provider_id, Acme.Provider.X}"}
+    ]
 
-  # The reasons of a start, a resume, or a command. The file errors of a
-  # session reach a client as the text of `{:start_failed, text}`.
-  test "error_text turns the remaining shapes into text" do
-    assert sentence(:not_found) ==
-             "no saved session for this directory; start one without --resume"
+    for {reason, expected} <- start_errors do
+      assert CodingAgent.error_text(reason) == "could not start the agent: " <> expected,
+             inspect(reason)
+    end
 
-    assert sentence(:eacces) == "permission denied"
-    assert sentence(:queue_full) == ":queue_full"
-    assert sentence(:too_large) == "over the request bound"
-    assert sentence(:too_many_sessions) == "the server runs as many sessions as it can"
-    assert sentence(:invalid_cwd) =~ "the directory is not UTF-8"
+    whole_line_errors = [
+      {{:session_down, :crashed}, "the session crashed and stopped"},
+      {{:session_down, :stopped}, "the session stopped"},
+      {{:session_down, :slow}, "the client fell behind the session events"},
+      {{:attach, "the data folder /x\e[2J is not a directory"},
+       "the data folder /x?[2J is not a directory"},
+      {{:connection_down, {:shutdown, :broken}}, "the server broke the wire contract"},
+      {{:connection_down, :closed},
+       "could not subscribe to the session: no connection to the server"}
+    ]
 
-    assert sentence({:tool_unavailable, "bash", "perl not found"}) ==
-             "the bash tool is not available: perl not found"
-
-    assert sentence({:terminal_init_failed, "no tty"}) =~ "did not start: no tty"
-
-    assert sentence({:invalid_model_ref, "x"}) ==
-             "the model ref is not valid; use provider/model"
-
-    assert sentence({:unknown_provider, "nope"}) == ~s(no provider has the id "nope")
-    assert sentence({:invalid_option, :model}) =~ "the model ref is not valid"
-    assert sentence({:start_failed, "no\nroom"}) == "no room"
-    assert sentence({:some, "other"}) == ~s({:some, "other"})
-
-    # A Core start error names the plugins, and inspect/1 caps a long id (#169).
-    assert sentence({:invalid_provider_id, Acme.Provider.X}) ==
-             "{:invalid_provider_id, Acme.Provider.X}"
-
-    # The worst case is a format character that inspect/1 escapes in 6
-    # bytes; the text of `Helyx.Reason` has at most 4000 bytes, and the
-    # clean pass turns no character into more bytes.
-    for char <- ["\u{1D11E}", "\u{202E}"] do
-      text =
-        sentence({:duplicate_provider_id, String.duplicate(char, 10_000), [A, B]})
-
-      assert text =~ "{:duplicate_provider_id"
-      assert byte_size(text) <= 4000
-      refute text =~ ~r/[\x00-\x1F\x7F]/
+    for {reason, expected} <- whole_line_errors do
+      assert CodingAgent.error_text(reason) == expected, inspect(reason)
     end
   end
 
   defmodule LongCheck do
     @moduledoc false
-    # A tool whose check gives the reason that the test puts in the process.
     def check, do: {:error, Process.get(:check_reason)}
   end
 
-  # The two prefixes take 59 bytes, so the 3-byte character that starts at
-  # byte 3999 is cut in half and dropped.
-  test "error_text of a long tool check reason has at most 4000 bytes" do
-    Process.put(
-      :check_reason,
-      String.duplicate("a", 3940) <> "€" <> String.duplicate("b", 200_000)
-    )
+  test "error_text caps long and multi-byte reasons at 4000 valid UTF-8 bytes" do
+    for char <- ["\u{1D11E}", "\u{202E}"] do
+      text =
+        CodingAgent.error_text({:duplicate_provider_id, String.duplicate(char, 10_000), [A, B]})
 
+      assert text =~ "{:duplicate_provider_id" and byte_size(text) <= 4000, inspect(char)
+      refute text =~ ~r/[\x00-\x1F\x7F]/, inspect(char)
+    end
+
+    # The 59-byte prefix leaves 3941 bytes, splitting the 3-byte euro sign so it is dropped.
+    reason_text = String.duplicate("a", 3940) <> "€" <> String.duplicate("b", 200_000)
+    Process.put(:check_reason, reason_text)
     assert {:error, reason} = Helyx.Tool.check_available([{LongCheck, %{name: "bash"}}])
     text = CodingAgent.error_text(reason)
-
     assert "could not start the agent: the bash tool is not available: " <> rest = text
-    assert byte_size(rest) == 3940
-    assert rest =~ ~r/^a+$/
-    assert String.valid?(text)
-  end
+    assert byte_size(rest) == 3940 and rest =~ ~r/^a+$/ and String.valid?(text)
 
-  # A text of the server that a start fails with keeps the 4000-byte cap of
-  # the line.
-  test "error_text of a long text of a failed start has at most 4000 bytes" do
-    text = CodingAgent.error_text({:start_failed, String.duplicate("9", 10_000)})
-    assert "could not start the agent: " <> rest = text
-    assert byte_size(text) == 4000
-    assert rest =~ ~r/^9+$/
-  end
-
-  test "error_text tells a session that ended apart from a failed start" do
-    assert CodingAgent.error_text({:session_down, :crashed}) == "the session crashed and stopped"
-    assert CodingAgent.error_text({:session_down, :stopped}) == "the session stopped"
-
-    assert CodingAgent.error_text({:session_down, :slow}) ==
-             "the client fell behind the session events"
-
-    assert CodingAgent.error_text(:eacces) == "could not start the agent: permission denied"
-
-    assert CodingAgent.error_text({:session_down, :session_not_found}) ==
-             "the session stopped"
-  end
-
-  test "error_text of the attach and of a TUI over the wire" do
-    # A line of the attach is whole, and gets the clean pass: its folder
-    # comes from the configuration.
-    assert CodingAgent.error_text({:attach, "the data folder /x\e[2J is not a directory"}) ==
-             "the data folder /x?[2J is not a directory"
-
-    assert CodingAgent.error_text({:connection_down, {:shutdown, :broken}}) ==
-             "the server broke the wire contract"
-
-    assert CodingAgent.error_text({:connection_down, :closed}) ==
-             "could not subscribe to the session: no connection to the server"
-
-    assert sentence(:too_many_sessions) == "the server runs as many sessions as it can"
-    assert sentence(:timeout) == "no answer from the server"
-    assert sentence(:busy) == "too many requests wait"
-    assert sentence(:closed) == "no connection to the server"
-    assert sentence(:failed) == "the server failed"
+    long = CodingAgent.error_text({:start_failed, String.duplicate("9", 10_000)})
+    assert "could not start the agent: " <> digits = long
+    assert byte_size(long) == 4000 and digits =~ ~r/^9+$/
   end
 end

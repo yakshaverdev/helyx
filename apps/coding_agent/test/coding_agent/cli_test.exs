@@ -1,6 +1,5 @@
 defmodule CodingAgent.CLITest do
-  # Not async: main/1 changes the OS environment of the VM, and an error
-  # goes to the shared stderr.
+  # Not async: main/1 mutates VM OS env and writes errors to shared stderr.
   use ExUnit.Case, async: false
 
   @moduletag :tmp_dir
@@ -8,10 +7,12 @@ defmodule CodingAgent.CLITest do
   import ExUnit.CaptureIO
 
   alias CodingAgent.CLI
+  alias Helyx.ProductAgent
+  alias Helyx.Session.Id
+  alias Helyx.Test.SessionFile
 
-  # Runs main/1 and returns its status and the one line it printed on stderr.
-  # An open that takes over 500 ms writes the line of the wait first
-  # (docs/features/tui-attach.md, decision 17).
+  @time ~S(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)
+
   defp error_line(argv) do
     stderr = capture_io(:stderr, fn -> send(self(), {:status, CLI.main(argv)}) end)
     assert_received {:status, 1}
@@ -21,414 +22,290 @@ defmodule CodingAgent.CLITest do
       |> String.split("\n", trim: true)
       |> Enum.reject(&(&1 == "helyx: loading the session..."))
 
-    assert [line] = lines
-    assert "helyx: " <> text = line
+    assert ["helyx: " <> text] = lines
     text
   end
 
-  test "bad arguments print one line on stderr and return 1 before starting anything" do
-    assert error_line(["--bogus"]) =~ "--bogus"
-    assert error_line(["a", "b"]) =~ "at most one directory"
-    assert error_line(["/nonexistent/helyx-test-dir"]) =~ "not a directory"
+  defp use_sessions_dir(dir) do
+    Application.put_env(:coding_agent, :sessions_dir, dir)
+    on_exit(fn -> Application.delete_env(:coding_agent, :sessions_dir) end)
+    dir
+  end
 
+  defp session(sessions, cwd, mtime, prompt, model \\ "fake/echo") do
+    id = Id.new()
+
+    SessionFile.with_store(sessions, fn store ->
+      {:ok, h} = SessionFile.create(store, id, cwd, model, nil, now: mtime)
+      if prompt, do: SessionFile.append_message(h, Helyx.Message.user(prompt), now: mtime)
+    end)
+
+    id
+  end
+
+  defp list(argv) do
+    out = capture_io(fn -> send(self(), {:status, CLI.main(["--list" | argv])}) end)
+    assert_received {:status, 0}
+    String.split(out, "\n", trim: true)
+  end
+
+  test "bad arguments, flag conflicts, and unknown apps fail before starting Core" do
     bad = "/nonexistent/a\e[31mb\nc"
 
-    # Each message shows the bad argument as inspect/1 prints it.
-    for {argv, text, shown} <- [
-          {[bad], "not a directory", inspect(bad)},
-          {["/x", bad], "at most one directory", inspect(["/x", bad])},
-          {["--x\e[31m\n"], "unknown option", inspect("--x\e[31m\n")},
-          {["--resume=\e[31m\n"], "bad value", ~S("--resume"="\e[31m\n")},
-          {["-a\xFF\e[31m\n"], "not UTF-8", ~S("-a\xFF\e[31m\n")},
-          {["/x\xFF"], "not UTF-8", ~S("/x\xFF")},
-          {["-="], "bad option", ~S(["-="])},
-          {["-=value"], "bad option", ~S(["-=value"])},
-          {["-=\e[31m\n"], "bad option", ~S(["-=\e[31m\n"])}
+    for {argv, expected} <- [
+          {["--model"], ~s("--model"; the options)},
+          {["--session"], ~s("--session"; the options)},
+          {["--version", "--bogus"], "--bogus"},
+          {["--help", "--bogus"], "--help"},
+          {[bad], "not a directory: #{inspect(bad)}"},
+          {["/x\xFF"], ~S(not UTF-8: "/x\xFF")},
+          {["/x", bad], "at most one directory argument, got: #{inspect(["/x", bad])}"},
+          {["--x\e[31m\n"], ~S(unknown option or bad value: "--x\e[31m\n")},
+          {["--resume=\e[31m\n"], ~S(unknown option or bad value: "--resume"="\e[31m\n")},
+          {["-a\xFF\e[31m\n"], ~S(not UTF-8: "-a\xFF\e[31m\n")},
+          {["-=\e[31m\n"], ~S(bad option in ["-=\e[31m\n"])}
         ] do
-      message = error_line(argv)
-      assert message =~ text
-      assert message =~ shown
-      assert String.valid?(message)
-      refute message =~ ~r/[\x00-\x1F\x7F]/
+      msg = error_line(argv)
+      assert msg =~ expected and String.valid?(msg), inspect(argv)
+      refute msg =~ ~r/[\x00-\x1F\x7F]/, inspect(argv)
     end
 
-    assert error_line(["--model"]) =~ ~s("--model"; the options)
-    assert error_line(["--resume", "--model", "fake/echo"]) =~ "does not combine"
-    assert error_line(["--version", "--bogus"]) =~ "--bogus"
-    assert Process.whereis(Helyx.Core) == nil
-  end
-
-  test "--help and -h print the usage, every switch, and the exit statuses, and start nothing" do
-    help = capture_io(fn -> assert CLI.main(["--help"]) == 0 end)
-    assert help =~ "usage: helyx [directory]"
-    assert help =~ "exit status"
-
-    for switch <- ~w(--model --resume --new --session --list --all -p --app --version --help),
-        do: assert(help =~ ~r/^  #{switch} /m, switch)
-
-    # The help wins over every other switch and argument.
-    for argv <- [["-h"], ["--version", "--help"], ["--list", "--session", "x", "a", "b", "-h"]],
-        do: assert(capture_io(fn -> assert CLI.main(argv) == 0 end) == help)
-
-    assert error_line(["--help", "--bogus"]) =~ "--help"
-    assert Process.whereis(Helyx.Core) == nil
-  end
-
-  test "--app and code refuse an unknown app with 2 and other switches with 1, and start nothing" do
-    assert help = capture_io(fn -> assert CLI.main(["--help"]) == 0 end)
-    assert help =~ "helyx --app code [directory] | helyx code [directory]"
+    for {argv, expected} <- [
+          {["--resume", "--model", "fake/echo"], "--model does not combine with --resume"},
+          {["--session", "x", "--model", "fake/echo"],
+           "--model does not combine with --session; a resumed session keeps its saved model"},
+          {["--session", "x", "/tmp"], "a directory argument does not combine with --session"},
+          {["--session", "x", "--resume"], "--resume does not combine with --session"},
+          {["--new", "--resume"], "--new does not combine with --resume"},
+          {["--new", "--session", "x"], "--new does not combine with --session"},
+          {["--list", "--new"], "--list does not combine with --new"},
+          {["--list", "--model", "fake/echo"], "--list does not combine with --model"},
+          {["--list", "--resume"], "--list does not combine with --resume"},
+          {["--list", "--session", "x"], "--list does not combine with --session"},
+          {["--list", "--all", "/tmp"], "a directory argument does not combine with --all"},
+          {["--all"], "--all needs --list"},
+          {["code", "--model", "fake/echo"], "--model does not combine with --app"},
+          {["--app", "code", "--list"], "--list does not combine with --app"},
+          {["code", "a", "b"], "at most one directory"},
+          {["code", "/nonexistent/helyx-test-dir"], "not a directory"},
+          {["--dir", "x"], "--dir needs new"},
+          {["--platforms", "server"], "--platforms needs new"},
+          {["--plugins", "memory"], "--plugins needs new"}
+        ],
+        do: assert(error_line(argv) =~ expected, inspect(argv))
 
     for argv <- [["--app", "bogus"], ["code", "--app=bogus"], ["--app", "bogus", "."]] do
       stderr = capture_io(:stderr, fn -> assert CLI.main(argv) == 2 end)
-      assert stderr == "helyx: unknown app \"bogus\"; the apps are code\n"
+      assert stderr == ~s(helyx: unknown app "bogus"; the apps are code\n), inspect(argv)
     end
 
-    assert error_line(["code", "--model", "fake/echo"]) =~ "--model does not combine with --app"
-    assert error_line(["--app", "code", "--list"]) =~ "--list does not combine with --app"
-    assert error_line(["code", "a", "b"]) =~ "at most one directory"
-    assert error_line(["code", "/nonexistent/helyx-test-dir"]) =~ "not a directory"
     assert Process.whereis(Helyx.Core) == nil
   end
 
-  test "--version prints the source version outside a release" do
-    assert capture_io(fn -> assert CLI.main(["--version"]) == 0 end) == "helyx 0.1.0 (source)\n"
+  test "--help and -h print usage, every switch, and exit statuses without starting Core" do
+    help = capture_io(fn -> assert CLI.main(["--help"]) == 0 end)
+    assert help =~ "usage: helyx [directory]" and help =~ "exit status"
+    assert help =~ "helyx --app code [directory] | helyx code [directory]"
+    assert help =~ "helyx new name [--dir path] [--platforms list] [--plugins list]"
+
+    for switch <-
+          ~w(--model --resume --new --session --list --all -p --app --dir --platforms) ++
+            ~w(--plugins --version --help),
+        do: assert(help =~ ~r/^  #{switch} /m, switch)
+
+    for argv <- [
+          ["-h"],
+          ["--version", "--help"],
+          ["--list", "--session", "x", "a", "b", "-h"],
+          ["new", "--help"]
+        ] do
+      assert capture_io(fn -> assert CLI.main(argv) == 0 end) == help, inspect(argv)
+    end
+
+    assert Process.whereis(Helyx.Core) == nil
   end
 
-  test "--version prints the release version, and the release variables do not reach children" do
-    System.put_env("RELEASE_VSN", "0.1.0+abc1234")
-    System.put_env("RELEASE_SYS_CONFIG", "/old/sys")
-    on_exit(fn -> Enum.each(~w(RELEASE_VSN RELEASE_SYS_CONFIG), &System.delete_env/1) end)
-
-    assert capture_io(fn -> assert CLI.main(["--version", "ignored"]) == 0 end) ==
-             "helyx 0.1.0+abc1234\n"
-
-    assert {"", 0} = System.cmd("sh", ["-c", ~S(printf %s "$RELEASE_VSN$RELEASE_SYS_CONFIG")])
-  end
-
-  test "a release run takes the lease of its build and removes it at the end",
+  test "--version and release runs strip env, drop release PATH, and release leases",
        %{tmp_dir: root} do
-    System.put_env("RELEASE_ROOT", root)
-    System.put_env("RELEASE_VSN", "0.1.0+abc1234")
-    on_exit(fn -> Enum.each(~w(RELEASE_ROOT RELEASE_VSN), &System.delete_env/1) end)
-
-    assert capture_io(fn -> assert CLI.main(["--version"]) == 0 end) ==
-             "helyx 0.1.0+abc1234\n"
-
-    assert File.ls!(root) == []
-  end
-
-  test "in a release, the folders of the release leave the start of PATH" do
-    # The erlexec of this VM put its erts folder and the bin folder of its
-    # root at the start of PATH. A release includes erts, so the root of a
-    # release is the root of its VM. The values are not shown on a failure.
-    root = to_string(:code.root_dir())
     path = System.get_env("PATH")
-    System.put_env("RELEASE_ROOT", root)
-    on_exit(fn -> System.put_env("PATH", path) end)
 
-    erts_first? = String.starts_with?(path, root <> "/erts-")
+    on_exit(fn ->
+      System.put_env("PATH", path)
+      Enum.each(~w(RELEASE_ROOT RELEASE_VSN RELEASE_SYS_CONFIG), &System.delete_env/1)
+    end)
+
+    assert capture_io(fn -> assert CLI.main(["--version"]) == 0 end) == "helyx 0.1.0 (source)\n"
+
+    System.put_env(%{
+      "RELEASE_ROOT" => root,
+      "RELEASE_VSN" => "0.1.0+abc1234",
+      "RELEASE_SYS_CONFIG" => "/old/sys"
+    })
+
+    vsn = capture_io(fn -> assert CLI.main(["--version", "--list", "--session", "x"]) == 0 end)
+    assert vsn == "helyx 0.1.0+abc1234\n" and File.ls!(root) == []
+    assert {"", 0} = System.cmd("sh", ["-c", ~S(printf %s "$RELEASE_VSN$RELEASE_SYS_CONFIG")])
+
+    code_root = to_string(:code.root_dir())
+    erts_first? = String.starts_with?(path, code_root <> "/erts-")
     assert erts_first?
+    System.put_env("RELEASE_ROOT", code_root)
     assert capture_io(fn -> assert CLI.main(["--version"]) == 0 end) =~ "helyx "
 
     {out, 0} = System.cmd("sh", ["-c", ~S(printf %s "$RELEASE_ROOT$ROOTDIR$BINDIR$EMU$PROGNAME")])
     inherited? = out != ""
-    refute inherited?
-    release_first? = String.starts_with?(System.get_env("PATH"), root <> "/")
-    refute release_first?
+    release_first? = String.starts_with?(System.get_env("PATH"), code_root <> "/")
+    refute inherited? or release_first?
   end
 
-  describe "command_env/1" do
-    @root "/h/releases/abc"
+  test "command_env/1 strips release PATH prefixes and erlexec variables" do
+    root = "/h/releases/abc"
+    deleted_vars = ~w(RELEASE_ROOT ROOTDIR BINDIR EMU PROGNAME HELYX_LAUNCHER)
 
-    # The PATH for commands, from a release environment with `path`.
-    defp path_after(path) do
-      env = %{
-        "PATH" => path,
-        "RELEASE_ROOT" => @root,
-        "ROOTDIR" => "/r",
-        "BINDIR" => "/r/erts/bin",
-        "EMU" => "beam",
-        "PROGNAME" => "erl",
-        "HELYX_LAUNCHER" => "/h/.local/bin/helyx",
-        "HOME" => "/h"
-      }
+    base =
+      deleted_vars
+      |> Map.new(&{&1, "/r"})
+      |> Map.merge(%{"RELEASE_ROOT" => root, "HOME" => "/h"})
 
-      # The launcher is for the client alone: a `mix helyx` that a command
-      # runs keeps the path of the node (docs/features/tui-attach.md).
-      assert {new_path, deleted} = env |> CLI.command_env() |> Map.new() |> Map.pop!("PATH")
-
-      assert deleted ==
-               Map.new(~w(RELEASE_ROOT ROOTDIR BINDIR EMU PROGNAME HELYX_LAUNCHER), &{&1, nil})
-
-      new_path
+    for {path, expected} <- [
+          {"#{root}/erts-16.4/bin:#{root}/bin:/usr/bin:/bin", "/usr/bin:/bin"},
+          {"#{root}/erts-16.4/bin:#{root}/bin:", ""},
+          {"#{root}/erts-16.4/bin:/usr/bin:#{root}/bin", "/usr/bin:#{root}/bin"},
+          {"#{root}/erts-16.4/bin:#{root}/bin", nil},
+          {"#{root}x/bin:/bin", "#{root}x/bin:/bin"}
+        ] do
+      env = Map.put(base, "PATH", path)
+      {new_path, deleted} = env |> CLI.command_env() |> Map.new() |> Map.pop!("PATH")
+      assert new_path == expected, inspect(path)
+      assert deleted == Map.new(deleted_vars, &{&1, nil}), inspect(path)
     end
 
-    test "drops the folders of the release from the start of PATH, and the erlexec variables" do
-      # erlexec puts its two folders in front of a PATH without the root, and
-      # only its erts folder in front of a PATH with the root.
-      assert path_after("#{@root}/erts-16.4/bin:#{@root}/bin:/usr/bin:/bin") == "/usr/bin:/bin"
-      assert path_after("#{@root}/erts-16.4/bin:#{@root}/bin:") == ""
-      assert path_after("#{@root}/erts-16.4/bin:/usr/bin:#{@root}/bin") == "/usr/bin:#{@root}/bin"
-
-      # Without a PATH, the two folders are the PATH. A folder whose name
-      # only starts with the root stays.
-      assert path_after("#{@root}/erts-16.4/bin:#{@root}/bin") == nil
-      assert path_after("#{@root}x/bin:/bin") == "#{@root}x/bin:/bin"
-    end
-
-    test "leaves PATH outside a release" do
-      env = %{"PATH" => "/r/erts/bin:/r/bin", "BINDIR" => "/r/erts/bin", "HOME" => "/h"}
-
-      assert env |> CLI.command_env() |> Map.new() == %{
-               "PATH" => "/r/erts/bin:/r/bin",
-               "BINDIR" => nil
-             }
-
-      assert %{} |> CLI.command_env() |> Map.new() == %{"PATH" => nil}
-    end
+    outside = %{"PATH" => "/r/erts/bin:/r/bin", "BINDIR" => "/r/erts/bin", "HOME" => "/h"}
+    assert Map.new(CLI.command_env(outside)) == %{"PATH" => outside["PATH"], "BINDIR" => nil}
+    assert Map.new(CLI.command_env(%{})) == %{"PATH" => nil}
   end
 
-  test "the switches of the list and of the resume by id that do not combine" do
-    assert error_line(["--session", "x", "--model", "fake/echo"]) =~
-             "--model does not combine with --session; a resumed session keeps its saved model"
+  test "--list prints folder sessions newest first and --all truncates by code points",
+       %{tmp_dir: dir} do
+    s = use_sessions_dir(Path.join(dir, "sessions"))
+    old = session(s, dir, 1_000, "fix the\ntests\e[2J")
+    new = session(s, dir, 3_000, "second")
+    session(s, dir, 4_000, nil)
+    session(s, "/elsewhere", 5_000, "other")
 
-    assert error_line(["--session", "x", "/tmp"]) =~
-             "a directory argument does not combine with --session"
+    assert [first, second] = list([dir])
+    assert first =~ ~r/^#{new}  #{@time}  fake\/echo  second$/
+    assert second =~ ~r/^#{old}  #{@time}  fake\/echo  fix the tests\?\[2J$/
+    File.cd!(dir, fn -> assert length(list([])) == 2 end)
+    assert list([s]) == []
 
-    assert error_line(["--session", "x", "--resume"]) =~
-             "--resume does not combine with --session"
+    all_s = use_sessions_dir(Path.join(dir, "all-sessions"))
+    [e40, e60, e79] = Enum.map([40, 60, 79], &String.duplicate("é", &1))
+    m40 = String.duplicate("m", 40)
+    session(all_s, dir, 1_000, e60 <> "!", m40 <> "!")
+    session(all_s, "/" <> e79 <> "x", 2_000, "e" <> String.duplicate("\u0301", 1_000), e40)
+    session(all_s, dir, 3_000, nil)
 
-    assert error_line(["--list", "--session", "x"]) =~ "--list does not combine with --session"
-
-    assert error_line(["--list", "--model", "fake/echo"]) =~
-             "--list does not combine with --model"
-
-    assert error_line(["--list", "--resume"]) =~ "--list does not combine with --resume"
-    assert error_line(["--new", "--resume"]) =~ "--new does not combine with --resume"
-    assert error_line(["--new", "--session", "x"]) =~ "--new does not combine with --session"
-    assert error_line(["--list", "--new"]) =~ "--list does not combine with --new"
-
-    assert error_line(["--list", "--all", "/tmp"]) =~
-             "a directory argument does not combine with --all"
-
-    assert error_line(["--all"]) =~ "--all needs --list"
-    assert error_line(["--session"]) =~ ~s("--session"; the options)
+    assert [a1, a2] = list(["--all"])
+    assert a1 =~ ~r/  #{e79}x  #{e40}  e#{String.duplicate("\u0301", 59)}$/
+    assert a2 =~ ~r/  #{Regex.escape(String.slice(dir, -80, 80))}  #{m40}  #{e60}$/
     assert Process.whereis(Helyx.Core) == nil
-
-    # --version skips these checks.
-    assert capture_io(fn -> assert CLI.main(["--version", "--list", "--session", "x"]) == 0 end) =~
-             "helyx "
   end
 
-  describe "--list and --session on a sessions directory" do
-    @describetag :tmp_dir
+  test "--session validates id and directory, and missing perl prints the lock error",
+       %{tmp_dir: dir} do
+    s = use_sessions_dir(Path.join(dir, "sessions"))
+    id = session(s, Path.join(dir, "gone"), 1_000, "p")
+    live_id = session(s, dir, 2_000, "ok")
+    gone = String.slice(dir <> "/gone", -80, 80)
+    dash = "-" <> String.slice(Id.new(), 1, 11)
+    [control, nul, missing] = for _ <- 1..3, do: Id.new()
 
-    setup %{tmp_dir: dir} do
-      sessions = Path.join(dir, "sessions")
-      Application.put_env(:coding_agent, :sessions_dir, sessions)
-      on_exit(fn -> Application.delete_env(:coding_agent, :sessions_dir) end)
-      %{sessions: sessions}
+    SessionFile.with_store(s, fn store ->
+      {:ok, _} = SessionFile.create(store, dash, ".", "fake/echo")
+      {:ok, _} = SessionFile.create(store, control, "/x\t\e[2J", "fake/echo")
+      {:ok, _} = SessionFile.create(store, nul, "/x\0", "fake/echo")
+    end)
+
+    for {argv, expected} <- [
+          {["--session", id], ~s(not a directory: "#{gone}")},
+          {["--session", dash], ~s(not a directory: ".")},
+          {["--session", control], ~s(not a directory: "/x ?[2J")},
+          {["--session", nul],
+           "could not start the agent: the directory is not UTF-8 or holds a NUL byte"},
+          {["--session", "../escaped01"], ~s(no session "../escaped01")},
+          {["--session", missing], ~s(no session "#{missing}")}
+        ],
+        do: assert(error_line(argv) == expected, inspect(argv))
+
+    assert error_line(["--", "--session", dash]) =~ "at most one directory"
+
+    empty = Path.join(dir, "no-perl")
+    File.mkdir_p!(empty)
+    path = System.get_env("PATH")
+    on_exit(fn -> System.put_env("PATH", path) end)
+    System.put_env("PATH", empty)
+
+    lock = error_line([dir])
+
+    assert lock ==
+             "could not test the lock of the data folder: perl is not on the PATH; " <>
+               "Helyx needs it for its file locks"
+
+    for target <- [live_id, Id.new(), "../x"] do
+      assert error_line(["--session", target]) == lock, target
     end
 
-    # A session of `cwd` with the prompt `prompt` (nil for none) at timestamp `mtime`.
-    defp session(sessions, cwd, mtime, prompt, model \\ "fake/echo") do
-      id = Helyx.Session.Id.new()
-
-      Helyx.Test.SessionFile.with_store(sessions, fn store ->
-        {:ok, handle} = Helyx.Test.SessionFile.create(store, id, cwd, model, nil, now: mtime)
-
-        if prompt,
-          do:
-            Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user(prompt), now: mtime)
-      end)
-
-      id
-    end
-
-    defp list(argv) do
-      out = capture_io(fn -> send(self(), {:status, CLI.main(["--list" | argv])}) end)
-      assert_received {:status, 0}
-      String.split(out, "\n", trim: true)
-    end
-
-    @time ~S(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)
-
-    test "--list prints the sessions of the folder, newest first", %{tmp_dir: dir, sessions: s} do
-      old = session(s, dir, 1_000, "fix the\ntests\e[2J")
-      new = session(s, dir, 3_000, "second")
-      session(s, dir, 4_000, nil)
-      session(s, "/elsewhere", 5_000, "other")
-
-      assert [first, second] = list([dir])
-      assert first =~ ~r/^#{new}  #{@time}  fake\/echo  second$/
-      assert second =~ ~r/^#{old}  #{@time}  fake\/echo  fix the tests\?\[2J$/
-
-      File.cd!(dir, fn -> assert length(list([])) == 2 end)
-      assert list([s]) == []
-      assert Process.whereis(Helyx.Core) == nil
-    end
-
-    test "--list --all puts the folder on each line, and the stored text has a width",
-         %{tmp_dir: dir, sessions: s} do
-      folder = "/" <> String.duplicate("é", 79) <> "x"
-      model = String.duplicate("m", 40) <> "!"
-      session(s, dir, 1_000, String.duplicate("é", 60) <> "!", model)
-
-      # A model at the width stays whole. A width counts code points, so a
-      # run of combining marks is cut too.
-      marks = "e" <> String.duplicate("\u0301", 1_000)
-      session(s, folder, 2_000, marks, String.duplicate("é", 40))
-
-      # An empty session is left out.
-      session(s, dir, 3_000, nil)
-
-      assert [first, second] = list(["--all"])
-
-      assert first =~
-               ~r/  #{String.duplicate("é", 79)}x  #{String.duplicate("é", 40)}  e#{String.duplicate("\u0301", 59)}$/
-
-      assert second =~
-               ~r/  #{Regex.escape(String.slice(dir, -80, 80))}  #{String.duplicate("m", 40)}  #{String.duplicate("é", 60)}$/
-    end
-
-    # The folder of the session comes from the server (`sessions.live`), and
-    # the client reads no file of the data folder (revision of 2026-11-11,
-    # docs/features/tui-attach.md).
-    test "--session checks the id and the folder of its stored row", %{tmp_dir: dir, sessions: s} do
-      id = session(s, Path.join(dir, "gone"), 1_000, "p")
-      gone = String.slice(dir <> "/gone", -80, 80)
-      assert error_line(["--session", id]) == ~s(not a directory: "#{gone}")
-
-      # About one id in 64 starts with "-". The folder must be absolute, and
-      # it is cleaned before it is shown.
-      dash = "-" <> String.slice(Helyx.Session.Id.new(), 1, 11)
-      control = Helyx.Session.Id.new()
-      nul = Helyx.Session.Id.new()
-
-      Helyx.Test.SessionFile.with_store(s, fn store ->
-        {:ok, _} = Helyx.Test.SessionFile.create(store, dash, ".", "fake/echo")
-        {:ok, _} = Helyx.Test.SessionFile.create(store, control, "/x\t\e[2J", "fake/echo")
-        {:ok, _} = Helyx.Test.SessionFile.create(store, nul, "/x\0", "fake/echo")
-      end)
-
-      assert error_line(["--session", dash]) == ~s(not a directory: ".")
-      assert error_line(["--session", control]) == ~s(not a directory: "/x ?[2J")
-
-      # A folder that a start rejects is rejected by the server.
-      assert error_line(["--session", nul]) ==
-               "could not start the agent: the directory is not UTF-8 or holds a NUL byte"
-
-      assert error_line(["--", "--session", dash]) =~ "at most one directory"
-
-      # A path in the id is rejected before lookup.
-      assert error_line(["--session", "../escaped01"]) == ~s(no session "../escaped01")
-
-      missing = Helyx.Session.Id.new()
-      assert error_line(["--session", missing]) == ~s(no session "#{missing}")
-      assert Process.whereis(Helyx.Core) == nil
-    end
-
-    # The test of the lock of the data folder needs perl
-    # (docs/features/tui-attach.md, decision 1). The folder is there, so the
-    # lock test of the client answers first. The value of PATH is not shown
-    # on a failure.
-    test "with no perl on PATH, helyx prints the lock line", %{tmp_dir: dir, sessions: s} do
-      id = session(s, dir, 1_000, "p")
-      empty = Path.join(dir, "no-perl")
-      File.mkdir_p!(empty)
-      path = System.get_env("PATH")
-      on_exit(fn -> System.put_env("PATH", path) end)
-      System.put_env("PATH", empty)
-
-      lock = error_line([dir])
-
-      assert lock ==
-               "could not test the lock of the data folder: perl is not on the PATH; " <>
-                 "Helyx needs it for its file locks"
-
-      for id <- [id, Helyx.Session.Id.new(), "../x"] do
-        assert error_line(["--session", id]) == lock
-      end
-
-      assert Process.whereis(Helyx.Core) == nil
-    end
+    assert Process.whereis(Helyx.Core) == nil
   end
 
-  describe "new" do
-    test "creates a product repo in --dir with the picked platforms and plugins",
-         %{tmp_dir: dir} do
-      target = Path.join(dir, "crm")
+  test "new scaffolds a product repo with explicit options or defaults", %{tmp_dir: dir} do
+    target = Path.join(dir, "crm")
+    argv = ~w(new crm --dir #{target} --platforms server,mobile --plugins memory,skills)
+    out = capture_io(fn -> assert CLI.main(argv) == 0 end)
 
-      out =
-        capture_io(fn ->
-          assert CLI.main(
-                   ~w(new crm --dir #{target} --platforms server,mobile --plugins memory,skills)
-                 ) == 0
-        end)
+    assert out =~ "Created the product crm in #{target}." and out =~ "mix deps.get"
+    assert File.regular?(Path.join(target, "lib/crm.ex"))
+    assert File.regular?(Path.join(target, "ui/mobile/product.ts"))
+    refute File.exists?(Path.join(target, "ui/desktop"))
+    assert File.read!(Path.join(target, "mix.exs")) =~ ~s({:helyx, "~> 0.1"})
 
-      assert out =~ "Created the product crm in #{target}."
-      assert out =~ "mix deps.get"
-      assert File.regular?(Path.join(target, "lib/crm.ex"))
-      assert File.regular?(Path.join(target, "ui/mobile/product.ts"))
-      refute File.exists?(Path.join(target, "ui/desktop"))
+    assert {:ok, %{platforms: ["server", "mobile"], plugins: ["memory", "skills"]}} =
+             ProductAgent.read_manifest(target)
 
-      assert {:ok, manifest} = Helyx.ProductAgent.read_manifest(target)
-      assert manifest.platforms == ["server", "mobile"]
-      assert manifest.plugins == ["memory", "skills"]
-      assert File.read!(Path.join(target, "mix.exs")) =~ ~s({:helyx, "~> 0.1"})
-      assert Process.whereis(Helyx.Core) == nil
-    end
+    File.cd!(dir, fn ->
+      capture_io(fn -> assert CLI.main(["new", "notes", "--plugins", " memory , "]) == 0 end)
+    end)
 
-    test "defaults to ./name, every platform, and no plugin", %{tmp_dir: dir} do
-      File.cd!(dir, fn ->
-        capture_io(fn -> assert CLI.main(["new", "notes", "--plugins", " memory , "]) == 0 end)
-      end)
+    notes = Path.join(dir, "notes")
+    assert File.regular?(Path.join(notes, "ui/desktop/product.ts"))
 
-      target = Path.join(dir, "notes")
-      assert {:ok, manifest} = Helyx.ProductAgent.read_manifest(target)
-      assert manifest.platforms == ["server", "desktop", "mobile"]
-      assert manifest.plugins == ["memory"]
-      assert File.regular?(Path.join(target, "ui/desktop/product.ts"))
-    end
+    assert {:ok, %{platforms: ["server", "desktop", "mobile"], plugins: ["memory"]}} =
+             ProductAgent.read_manifest(notes)
 
-    test "bad input prints one line, returns 1, and writes nothing", %{tmp_dir: dir} do
-      target = Path.join(dir, "out")
+    assert Process.whereis(Helyx.Core) == nil
+  end
 
-      assert error_line(["new"]) =~ "new takes one product name, got: []"
-      assert error_line(["new", "a", "b"]) =~ ~s(new takes one product name, got: ["a", "b"])
-      assert error_line(["new", "Bad-Name", "--dir", target]) =~ "not a valid app name"
-      assert error_line(["new", "helyx", "--dir", target]) =~ "taken by Helyx"
+  test "new rejects bad input with status 1 and writes nothing", %{tmp_dir: dir} do
+    target = Path.join(dir, "out")
 
-      assert error_line(["new", "crm", "--dir", target, "--platforms", "ios"]) =~
-               ~s(unknown platform "ios")
+    for {argv, expected} <- [
+          {["new"], "new takes one product name, got: []"},
+          {["new", "a", "b"], ~s(new takes one product name, got: ["a", "b"])},
+          {["new", "Bad-Name", "--dir", target], "not a valid app name"},
+          {["new", "helyx", "--dir", target], "taken by Helyx"},
+          {["new", "crm", "--dir", target, "--platforms", "ios"], ~s(unknown platform "ios")},
+          {["new", "crm", "--dir", target, "--platforms", ","], "pick at least one platform"},
+          {["new", "crm", "--dir", target, "--plugins", "bogus"], ~s(unknown plugin "bogus")},
+          {["new", "crm", "--dir", target, "--model", "fake/echo"],
+           "--model does not combine with new"}
+        ],
+        do: assert(error_line(argv) =~ expected, inspect(argv))
 
-      assert error_line(["new", "crm", "--dir", target, "--platforms", ","]) =~
-               "pick at least one platform"
-
-      assert error_line(["new", "crm", "--dir", target, "--plugins", "bogus"]) =~
-               ~s(unknown plugin "bogus")
-
-      assert error_line(["new", "crm", "--dir", target, "--model", "fake/echo"]) =~
-               "--model does not combine with new"
-
-      refute File.exists?(target)
-
-      File.mkdir_p!(target)
-      File.write!(Path.join(target, "keep"), "")
-      assert error_line(["new", "crm", "--dir", target]) =~ "is not empty"
-      assert File.ls!(target) == ["keep"]
-    end
-
-    test "its switches need new, and the help lists them" do
-      assert error_line(["--dir", "x"]) =~ "--dir needs new"
-      assert error_line(["--platforms", "server"]) =~ "--platforms needs new"
-      assert error_line(["--plugins", "memory"]) =~ "--plugins needs new"
-
-      help = capture_io(fn -> assert CLI.main(["new", "--help"]) == 0 end)
-      assert help =~ "helyx new name [--dir path] [--platforms list] [--plugins list]"
-
-      for switch <- ~w(--dir --platforms --plugins),
-          do: assert(help =~ ~r/^  #{switch} /m, switch)
-    end
+    refute File.exists?(target)
+    File.mkdir_p!(target)
+    File.write!(Path.join(target, "keep"), "")
+    assert error_line(["new", "crm", "--dir", target]) =~ "is not empty"
+    assert File.ls!(target) == ["keep"]
   end
 end

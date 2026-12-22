@@ -4,19 +4,19 @@ defmodule CodingAgent.Tool.DeviceToolsTest do
   alias CodingAgent.Node.Registry
   alias CodingAgent.Tool.{DeviceList, DeviceOpen, DeviceScreenshot}
 
-  @open %{name: "device_open", description: "Open a device", parameters: %{"type" => "object"}}
-  @shot %{
-    name: "device_screenshot",
-    description: "Screenshot a device",
-    parameters: %{"type" => "object"}
-  }
+  @shot_args %{"node_id" => "mac", "device_id" => "iphone-16"}
 
   setup do
     %{registry: start_supervised!({Registry, name: nil})}
   end
 
-  # A node process that answers one call with `reply.(tool, args)`.
-  defp node(registry, id, reply) do
+  defp tool(name), do: %{name: name, description: name, parameters: %{"type" => "object"}}
+
+  defp register(reg, id, name, kind, tools, pid \\ self()) do
+    :ok = Registry.register(reg, id, %{name: name, kind: kind, tools: tools}, pid)
+  end
+
+  defp node(reg, id, reply) do
     test = self()
 
     pid =
@@ -28,132 +28,82 @@ defmodule CodingAgent.Tool.DeviceToolsTest do
         end
       end)
 
-    :ok =
-      Registry.register(registry, id, %{name: "Sim", kind: :device, tools: [@open, @shot]}, pid)
+    register(reg, id, "Sim", :device, [tool("device_open"), tool("device_screenshot")], pid)
   end
 
-  describe "device_list" do
-    test "reports no device nodes", %{registry: registry} do
-      assert {:ok, "no connected device nodes"} = DeviceList.run(%{}, "/", registry: registry)
+  test "device_list filters to device nodes and reports missing registry", %{registry: reg} do
+    assert DeviceList.run(%{}, "/", registry: reg) == {:ok, "no connected device nodes"}
+    register(reg, "box", "Box", :server, [tool("device_open")])
+    assert DeviceList.run(%{}, "/", registry: reg) == {:ok, "no connected device nodes"}
 
-      :ok = Registry.register(registry, "box", %{name: "Box", kind: :server, tools: [@open]})
-      assert {:ok, "no connected device nodes"} = DeviceList.run(%{}, "/", registry: registry)
-    end
+    register(reg, "mac", "Mac", :device, [tool("device_open"), tool("device_screenshot")])
+    register(reg, "pixel", "Pixel", :device, [])
 
-    test "lists only device nodes", %{registry: registry} do
-      :ok = Registry.register(registry, "box", %{name: "Box", kind: :server, tools: [@open]})
+    assert DeviceList.run(%{}, "/", registry: reg) ==
+             {:ok, "mac (Mac): tools: device_open, device_screenshot\npixel (Pixel): no tools"}
 
-      :ok =
-        Registry.register(registry, "mac", %{name: "Mac", kind: :device, tools: [@open, @shot]})
-
-      :ok = Registry.register(registry, "pixel", %{name: "Pixel", kind: :device, tools: []})
-
-      assert {:ok, text} = DeviceList.run(%{}, "/", registry: registry)
-
-      assert text ==
-               "mac (Mac): tools: device_open, device_screenshot\npixel (Pixel): no tools"
-    end
-
-    test "reports a missing registry" do
-      assert {:error, "device_list: the node registry is not running"} =
-               DeviceList.run(%{}, "/", registry: :no_such_registry)
-    end
+    assert DeviceList.run(%{}, "/", registry: :no_such_registry) ==
+             {:error, "device_list: the node registry is not running"}
   end
 
-  describe "device_open" do
-    test "calls device_open on the node", %{registry: registry} do
-      node(registry, "mac", fn "device_open", _args -> {:ok, "opened"} end)
-      args = %{"node_id" => "mac", "device_id" => "iphone-16", "app" => "com.example"}
+  test "device_open forwards args without node_id and reports errors", %{registry: reg} do
+    node(reg, "mac", fn "device_open", _args -> {:ok, "opened"} end)
+    args = %{"node_id" => "mac", "device_id" => "iphone-16", "app" => "com.example"}
 
-      assert {:ok, "opened"} = DeviceOpen.run(args, "/", registry: registry)
+    assert DeviceOpen.run(args, "/", registry: reg) == {:ok, "opened"}
 
-      assert_received {:called, "device_open",
-                       %{"device_id" => "iphone-16", "app" => "com.example"} = sent}
+    assert_received {:called, "device_open",
+                     %{"device_id" => "iphone-16", "app" => "com.example"} = sent}
 
-      refute Map.has_key?(sent, "node_id")
-    end
+    refute Map.has_key?(sent, "node_id")
 
-    test "reports an unknown node and a node error", %{registry: registry} do
-      assert {:error, "device_open: unknown node"} =
-               DeviceOpen.run(%{"node_id" => "x", "device_id" => "d"}, "/", registry: registry)
+    assert DeviceOpen.run(%{"node_id" => "x", "device_id" => "d"}, "/", registry: reg) ==
+             {:error, "device_open: unknown node"}
 
-      node(registry, "mac", fn _tool, _args -> {:error, "no such device"} end)
+    node(reg, "mac", fn _tool, _args -> {:error, "no such device"} end)
 
-      assert {:error, "device_open: no such device"} =
-               DeviceOpen.run(%{"node_id" => "mac", "device_id" => "d"}, "/", registry: registry)
-    end
+    assert DeviceOpen.run(%{"node_id" => "mac", "device_id" => "d"}, "/", registry: reg) ==
+             {:error, "device_open: no such device"}
 
-    test "rejects bad arguments", %{registry: registry} do
-      assert {:error, "device_open: " <> _} =
-               DeviceOpen.run(%{"node_id" => "mac"}, "/", registry: registry)
-
-      assert {:error, "device_open: " <> _} =
-               DeviceOpen.run(%{"node_id" => "mac", "device_id" => 1}, "/", registry: registry)
+    for bad <- [%{"node_id" => "mac"}, %{"node_id" => "mac", "device_id" => 1}] do
+      assert {:error, "device_open: " <> _} = DeviceOpen.run(bad, "/", registry: reg)
     end
   end
 
-  describe "device_screenshot" do
-    @args %{"node_id" => "mac", "device_id" => "iphone-16"}
+  test "device_screenshot builds media blocks and handles text/errors", %{registry: reg} do
+    assert DeviceScreenshot.run(@shot_args, "/", registry: reg) ==
+             {:error, "device_screenshot: unknown node"}
 
-    test "returns a media block for a path", %{registry: registry} do
-      reply = ~s({"path": "/tmp/shot.png", "width": 1179, "height": 2556, "alt": "Home screen"})
-      node(registry, "mac", fn "device_screenshot", _args -> {:ok, reply} end)
+    assert {:error, "device_screenshot: " <> _} =
+             DeviceScreenshot.run(%{"node_id" => "mac"}, "/", registry: reg)
 
-      assert {:ok, text, [block]} = DeviceScreenshot.run(@args, "/", registry: registry)
-      assert text == "[media: Home screen] /tmp/shot.png"
-      assert {:ok, ^block} = Helyx.UIBlock.check(block)
+    reply = ~s({"path": "/tmp/shot.png", "width": 1179, "height": 2556, "alt": "Home screen"})
+    node(reg, "mac", fn "device_screenshot", _args -> {:ok, reply} end)
 
-      assert block == %{
-               "kind" => "media",
-               "text" => text,
-               "mime" => "image/png",
-               "path" => "/tmp/shot.png",
-               "alt" => "Home screen",
-               "width" => 1179,
-               "height" => 2556
-             }
+    assert {:ok, text, [block]} = DeviceScreenshot.run(@shot_args, "/", registry: reg)
+    assert text == "[media: Home screen] /tmp/shot.png"
+    assert {:ok, ^block} = Helyx.UIBlock.check(block)
+    assert {block["kind"], block["text"], block["mime"]} == {"media", text, "image/png"}
+    assert {block["path"], block["alt"]} == {"/tmp/shot.png", "Home screen"}
+    assert {block["width"], block["height"]} == {1179, 2556}
+    assert_received {:called, "device_screenshot", %{"device_id" => "iphone-16"}}
 
-      assert_received {:called, "device_screenshot", %{"device_id" => "iphone-16"}}
+    url_reply = ~s({"url": "https://x.test/s.jpg", "mime": "image/jpeg", "width": "wide"})
+    node(reg, "mac", fn _tool, _args -> {:ok, url_reply} end)
+    assert {:ok, _text, [block]} = DeviceScreenshot.run(@shot_args, "/", registry: reg)
+    assert {:ok, ^block} = Helyx.UIBlock.check(block)
+    assert %{"mime" => "image/jpeg", "url" => "https://x.test/s.jpg"} = block
+    refute Map.has_key?(block, "width")
+
+    for plain <- ["saved somewhere", ~s({"ok": true})] do
+      node(reg, "mac", fn _tool, _args -> {:ok, plain} end)
+      assert DeviceScreenshot.run(@shot_args, "/", registry: reg) == {:ok, plain}, plain
     end
 
-    test "returns a media block for a url and drops ill-typed fields", %{registry: registry} do
-      reply = ~s({"url": "https://x.test/s.jpg", "mime": "image/jpeg", "width": "wide"})
-      node(registry, "mac", fn _tool, _args -> {:ok, reply} end)
+    pid = spawn(fn -> receive do: ({:helyx_node_invoke, _, _, _, _} -> exit(:boom)) end)
+    register(reg, "mac", "Sim", :device, [tool("device_screenshot")], pid)
 
-      assert {:ok, _text, [block]} = DeviceScreenshot.run(@args, "/", registry: registry)
-      assert {:ok, ^block} = Helyx.UIBlock.check(block)
-      assert %{"mime" => "image/jpeg", "url" => "https://x.test/s.jpg"} = block
-      refute Map.has_key?(block, "width")
-    end
-
-    test "returns plain text for other answers", %{registry: registry} do
-      node(registry, "mac", fn _tool, _args -> {:ok, "saved somewhere"} end)
-      assert {:ok, "saved somewhere"} = DeviceScreenshot.run(@args, "/", registry: registry)
-
-      node(registry, "mac", fn _tool, _args -> {:ok, ~s({"ok": true})} end)
-      assert {:ok, ~s({"ok": true})} = DeviceScreenshot.run(@args, "/", registry: registry)
-    end
-
-    test "reports errors", %{registry: registry} do
-      assert {:error, "device_screenshot: unknown node"} =
-               DeviceScreenshot.run(@args, "/", registry: registry)
-
-      assert {:error, "device_screenshot: " <> _} =
-               DeviceScreenshot.run(%{"node_id" => "mac"}, "/", registry: registry)
-
-      node(registry, "mac", fn _tool, _args -> {:ok, "never"} end)
-      :ok = Registry.unregister(registry, "mac")
-
-      :ok =
-        Registry.register(
-          registry,
-          "mac",
-          %{name: "Sim", kind: :device, tools: [@shot]},
-          spawn(fn -> :ok end)
-        )
-
-      assert {:error, "device_screenshot: " <> _} =
-               DeviceScreenshot.run(@args, "/", registry: registry, timeout_ms: 50)
-    end
+    assert DeviceScreenshot.run(@shot_args, "/", registry: reg) ==
+             {:error, "device_screenshot: the node disconnected"}
   end
 end

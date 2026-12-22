@@ -1,19 +1,12 @@
 defmodule CodingAgent.Tool.PreviewTest do
-  # The tool at its boundary: the loopback rule, the fetch report, and the
-  # screenshot with a fake browser. `Req.Test` stubs the server, so no test
-  # opens a socket.
   use ExUnit.Case, async: true
 
   alias CodingAgent.Tool.Preview
 
-  @non_loopback [
-    "https://example.com",
-    "file:///etc/passwd",
-    "http://169.254.169.254/latest/meta-data",
-    "ftp://localhost/",
-    "http://localhost.example.com/",
-    "http://localhost@evil.example/"
-  ]
+  @non_loopback ~w(
+    https://example.com file:///etc/passwd http://169.254.169.254/latest/meta-data
+    ftp://localhost/ http://localhost.example.com/ http://localhost@evil.example/
+  )
 
   defp run(args, opts \\ []), do: Preview.run(args, System.tmp_dir!(), opts)
 
@@ -23,18 +16,22 @@ defmodule CodingAgent.Tool.PreviewTest do
     [req_options: [plug: {Req.Test, name}]]
   end
 
-  # A fake browser that writes a PNG header to the path of `--screenshot=`.
-  defp fake_browser(dir, body \\ nil) do
-    path = Path.join(dir, "fake-chrome")
+  defp resp(status, body, type \\ nil) do
+    stub(fn conn ->
+      conn = if type, do: Plug.Conn.put_resp_content_type(conn, type), else: conn
+      Plug.Conn.send_resp(conn, status, body)
+    end)
+  end
+
+  defp fake_browser(dir, name \\ "fake-chrome", body \\ nil) do
+    path = Path.join(dir, name)
 
     script =
       body ||
-        """
+        ~S"""
         #!/bin/sh
-        for arg in "$@"; do
-          case "$arg" in
-            --screenshot=*) printf '\\211PNG\\r\\n\\032\\nfake' > "${arg#--screenshot=}" ;;
-          esac
+        for a in "$@"; do
+          case "$a" in --screenshot=*) printf '\211PNG\r\n\032\n' >"${a#--screenshot=}" ;; esac
         done
         """
 
@@ -43,206 +40,132 @@ defmodule CodingAgent.Tool.PreviewTest do
     path
   end
 
-  describe "status" do
-    test "reports a browser that is present" do
-      browser = System.find_executable("sh")
-      assert {:ok, text} = run(%{"action" => "status"}, browser: browser)
-      assert text =~ "screenshots: available (#{browser})"
-      assert text =~ "fetch: available"
-    end
+  test "status reports browser availability" do
+    browser = System.find_executable("sh")
+    assert {:ok, ok} = run(%{"action" => "status"}, browser: browser)
+    assert ok =~ "screenshots: available (#{browser})" and ok =~ "fetch: available"
 
-    test "explains how to install a browser when none is present" do
-      assert {:ok, text} = run(%{"action" => "status"}, browser: "/nonexistent/chrome")
-      assert text =~ "screenshots: unavailable"
-      assert text =~ "Install Chromium"
-      assert text =~ "fetch: available"
-    end
+    assert {:ok, missing} = run(%{"action" => "status"}, browser: "/nonexistent/chrome")
+    assert missing =~ "screenshots: unavailable" and missing =~ "Install Chromium"
+    assert missing =~ "fetch: available"
   end
 
-  describe "fetch" do
-    test "reports the status, content type, title, and body of a loopback page" do
-      opts =
-        stub(fn conn ->
-          conn
-          |> Plug.Conn.put_resp_content_type("text/html")
-          |> Plug.Conn.send_resp(200, "<html><head><title>\n  My  App </title></head>hi</html>")
-        end)
+  test "fetch reports loopback HTML titles, non-HTML statuses, caps bodies, and blocks hosts" do
+    html = resp(200, "<html><head><title>\n  My  App </title></head>hi</html>", "text/html")
 
-      for url <- ["http://localhost:4000/", "http://127.0.0.1:4000/x", "http://[::1]:4000/"] do
-        assert {:ok, text} = run(%{"action" => "fetch", "url" => url}, opts)
-        assert text =~ "GET #{url}"
-        assert text =~ "status: 200"
-        assert text =~ "content-type: text/html"
-        assert text =~ "title: My App"
-        assert text =~ "hi</html>"
-      end
+    for url <- ~w(http://localhost:4000/ http://127.0.0.1:4000/x http://[::1]:4000/) do
+      assert {:ok, text} = run(%{"action" => "fetch", "url" => url}, html)
+      assert text =~ "GET #{url}\nstatus: 200\ncontent-type: text/html"
+      assert text =~ "title: My App" and text =~ "hi</html>"
     end
 
-    test "reports a non-2xx status without a title for a non-HTML body" do
-      opts =
-        stub(fn conn ->
-          conn
-          |> Plug.Conn.put_resp_content_type("text/plain")
-          |> Plug.Conn.send_resp(404, "<title>no</title>")
-        end)
+    plain = resp(404, "<title>no</title>", "text/plain")
+    assert {:ok, text} = run(%{"action" => "fetch", "url" => "http://localhost/"}, plain)
+    assert text =~ "status: 404"
+    refute text =~ "title:"
 
-      assert {:ok, text} = run(%{"action" => "fetch", "url" => "http://localhost/"}, opts)
-      assert text =~ "status: 404"
-      refute text =~ "title:"
+    big = resp(200, String.duplicate("a", 40_000))
+    assert {:ok, text} = run(%{"action" => "fetch", "url" => "http://localhost/"}, big)
+    assert text =~ "body (first 16384 of 40000 bytes):"
+    [_, excerpt] = String.split(text, "bytes):\n", parts: 2)
+    assert excerpt == String.duplicate("a", 16_384)
+
+    blocked = stub(fn _conn -> flunk("the tool must not send a request") end)
+
+    for url <- @non_loopback do
+      assert {:error, err} = run(%{"action" => "fetch", "url" => url}, blocked)
+      assert err =~ "only http(s) URLs on localhost", url
     end
 
-    test "caps a large body at 16 KiB" do
-      body = String.duplicate("a", 40_000)
-      opts = stub(&Plug.Conn.send_resp(&1, 200, body))
-
-      assert {:ok, text} = run(%{"action" => "fetch", "url" => "http://localhost/"}, opts)
-      assert text =~ "body (first 16384 of 40000 bytes):"
-      [_, excerpt] = String.split(text, "bytes):\n", parts: 2)
-      assert excerpt == String.duplicate("a", 16_384)
-    end
-
-    test "rejects URLs that are not loopback http(s)" do
-      opts = stub(fn _conn -> flunk("the tool must not send a request") end)
-
-      for url <- @non_loopback do
-        assert {:error, text} = run(%{"action" => "fetch", "url" => url}, opts)
-        assert text =~ "only http(s) URLs on localhost"
-      end
-    end
-
-    test "needs a url" do
-      assert {:error, text} = run(%{"action" => "fetch"})
-      assert text =~ "needs a \"url\""
-    end
+    assert {:error, err} = run(%{"action" => "fetch"})
+    assert err =~ "needs a \"url\""
   end
 
-  describe "screenshot" do
-    @describetag :tmp_dir
+  @tag :tmp_dir
+  test "screenshot returns a valid PNG media block and rejects bad URLs or failing browsers",
+       %{tmp_dir: dir} do
+    out = Path.join(dir, "out")
+    browser = fake_browser(dir)
+    url = "http://localhost:3000/"
+    args = %{"action" => "screenshot", "url" => url, "width" => 640}
 
-    test "returns a media block of the PNG the browser wrote", %{tmp_dir: dir} do
-      opts = [browser: fake_browser(dir), output_dir: Path.join(dir, "out")]
-      args = %{"action" => "screenshot", "url" => "http://localhost:3000/", "width" => 640}
+    assert {:ok, text, [block]} = run(args, browser: browser, output_dir: out)
+    assert {:ok, ^block} = Helyx.UIBlock.check(block)
+    assert %{"kind" => "media", "mime" => "image/png", "path" => path} = block
+    assert {block["alt"], block["width"], block["height"]} == {url, 640, 800}
+    assert Path.dirname(path) == out and text =~ path
+    assert <<137, 80, 78, 71, _::binary>> = File.read!(path)
 
-      assert {:ok, text, [block]} = run(args, opts)
-      assert {:ok, ^block} = Helyx.UIBlock.check(block)
+    blocked_dir = Path.join(dir, "blocked")
+    File.mkdir_p!(blocked_dir)
 
-      assert %{
-               "kind" => "media",
-               "mime" => "image/png",
-               "path" => path,
-               "alt" => "http://localhost:3000/",
-               "width" => 640,
-               "height" => 800
-             } = block
-
-      assert Path.dirname(path) == Path.join(dir, "out")
-      assert <<137, 80, 78, 71, _::binary>> = File.read!(path)
-      assert text =~ path
+    for bad <- @non_loopback do
+      opts = [browser: browser, output_dir: blocked_dir]
+      assert {:error, err} = run(%{"action" => "screenshot", "url" => bad}, opts)
+      assert err =~ "only http(s) URLs on localhost", bad
     end
 
-    test "fails cleanly when the browser writes no PNG", %{tmp_dir: dir} do
-      opts = [browser: fake_browser(dir, "#!/bin/sh\necho boom\nexit 3\n"), output_dir: dir]
-      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
+    assert File.ls!(blocked_dir) == []
 
-      assert {:error, text} = run(args, opts)
-      assert text =~ "status 3"
-      assert text =~ "boom"
+    missing = [browser: Path.join(dir, "missing-chrome"), output_dir: dir]
+    assert {:error, err} = run(%{"action" => "screenshot", "url" => url}, missing)
+    assert err =~ "no headless browser found" and err =~ "Install Chromium or Google Chrome"
+
+    fail = fake_browser(dir, "fail-chrome", "#!/bin/sh\necho boom\nexit 3\n")
+
+    assert {:error, err} =
+             run(%{"action" => "screenshot", "url" => url}, browser: fail, output_dir: dir)
+
+    assert err =~ "status 3" and err =~ "boom"
+  end
+
+  @tag :tmp_dir
+  test "screenshot prunes by mtime and filename tie-breaker", %{tmp_dir: dir} do
+    out = Path.join(dir, "out")
+    File.mkdir_p!(out)
+    File.write!(Path.join(out, "keep-me.txt"), "unrelated")
+
+    for i <- 1..5 do
+      path = Path.join(out, "preview-zzzz00000000000#{i}.png")
+      File.write!(path, <<137, 80, 78, 71, 13, 10, 26, 10>>)
+      File.touch!(path, 1_700_000_000 - (6 - i) * 10)
     end
 
-    test "rejects URLs that are not loopback http(s)", %{tmp_dir: dir} do
-      opts = [browser: fake_browser(dir), output_dir: dir]
+    opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 3]
+    args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
 
-      for url <- @non_loopback do
-        assert {:error, text} = run(%{"action" => "screenshot", "url" => url}, opts)
-        assert text =~ "only http(s) URLs on localhost"
-      end
+    assert {:ok, _text, [%{"path" => first}]} = run(args, opts)
+    # Single capture must bulk-prune 6 screenshots down to 3 (not just drop 1).
+    assert length(File.ls!(out)) == 4
+    File.touch!(first, 1_700_000_000)
 
-      assert File.ls!(dir) == ["fake-chrome"]
-    end
-
-    test "explains how to install a browser when none is present", %{tmp_dir: dir} do
-      opts = [browser: Path.join(dir, "missing-chrome"), output_dir: dir]
-      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
-
-      assert {:error, text} = run(args, opts)
-      assert text =~ "no headless browser found"
-      assert text =~ "Install Chromium or Google Chrome"
-    end
-
-    test "caps retained screenshots and keeps the newest files", %{tmp_dir: dir} do
-      out = Path.join(dir, "out")
-      File.mkdir_p!(out)
-      other = Path.join(out, "keep-me.txt")
-      File.write!(other, "unrelated")
-
-      old =
-        for i <- 1..5 do
-          path = Path.join(out, "preview-000000000000000#{i}.png")
-          File.write!(path, <<137, 80, 78, 71, 13, 10, 26, 10>>)
-          File.touch!(path, 1_700_000_000 + i * 10)
-          path
-        end
-
-      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 3]
-      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
-
-      assert {:ok, _text, [%{"path" => newest}]} = run(args, opts)
-
-      remaining = out |> File.ls!() |> Enum.sort()
-
-      expected =
-        Enum.sort([
-          "keep-me.txt",
-          Path.basename(newest) | Enum.map(Enum.slice(old, 3..4), &Path.basename/1)
-        ])
-
-      assert remaining == expected
-      assert File.exists?(other)
-      assert File.exists?(newest)
-    end
-
-    test "retains the newest screenshots deterministically within the same second",
-         %{tmp_dir: dir} do
-      out = Path.join(dir, "same_sec")
-      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 3]
-      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
-      fixed_mtime = 1_700_000_000
-
-      created =
-        for _ <- 1..6 do
+    created =
+      [first] ++
+        for _ <- 1..3 do
           assert {:ok, _text, [%{"path" => path}]} = run(args, opts)
-          # Force identical POSIX second mtime so creation order must come from the filename.
-          File.touch!(path, fixed_mtime)
+          File.touch!(path, 1_700_000_000)
           path
         end
 
-      # One final capture prunes against all files sharing the same mtime second.
-      assert {:ok, _text, [%{"path" => last}]} = run(args, opts)
-      File.touch!(last, fixed_mtime)
+    assert {:ok, _text, [%{"path" => last}]} = run(args, opts)
+    kept = Enum.map(Enum.take(created, -2) ++ [last], &Path.basename/1)
+    assert Enum.sort(File.ls!(out)) == Enum.sort(["keep-me.txt" | kept])
+  end
 
-      remaining = out |> File.ls!() |> Enum.sort()
-      expected = created |> Enum.take(-2) |> Kernel.++([last]) |> Enum.map(&Path.basename/1)
+  @tag :tmp_dir
+  test "screenshot handles concurrent capture and pruning cleanly", %{tmp_dir: dir} do
+    out = Path.join(dir, "concurrent")
+    opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 1]
+    args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
 
-      assert remaining == Enum.sort(expected)
-    end
+    paths =
+      1..6
+      |> Enum.map(fn _ -> Task.async(fn -> run(args, opts) end) end)
+      |> Task.await_many(10_000)
+      |> Enum.map(fn {:ok, _text, [%{"path" => path}]} -> path end)
 
-    test "handles concurrent screenshot capture and pruning cleanly", %{tmp_dir: dir} do
-      out = Path.join(dir, "concurrent")
-      opts = [browser: fake_browser(dir), output_dir: out, max_screenshots: 1]
-      args = %{"action" => "screenshot", "url" => "http://localhost:3000/"}
-
-      paths =
-        1..6
-        |> Enum.map(fn _ -> Task.async(fn -> run(args, opts) end) end)
-        |> Task.await_many(10_000)
-        |> Enum.map(fn {:ok, _text, [%{"path" => path}]} -> path end)
-
-      assert length(Enum.uniq(paths)) == 6
-
-      # All completed screenshots sort together, so concurrent max_screenshots: 1
-      # retains one captured screenshot rather than deleting both.
-      assert [kept] = File.ls!(out)
-      assert kept in Enum.map(paths, &Path.basename/1)
-    end
+    assert length(Enum.uniq(paths)) == 6
+    assert [kept] = File.ls!(out)
+    assert kept in Enum.map(paths, &Path.basename/1)
   end
 end

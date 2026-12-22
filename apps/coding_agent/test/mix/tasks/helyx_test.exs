@@ -1,109 +1,83 @@
 defmodule Mix.Tasks.HelyxTest do
-  # Not async: the sessions directory is application env, and the task
-  # starts a server in this VM, under its default name.
+  # Not async: sessions_dir is application env and the task starts CodingAgent.Serve.
   use ExUnit.Case, async: false
+
+  @moduletag :tmp_dir
 
   import ExUnit.CaptureIO
 
   alias Helyx.Store
   alias Helyx.Test.SessionFile
 
-  describe "a resume error is one line: a sentence for a wire code, a term for any other" do
-    @describetag :tmp_dir
+  defp stop_server do
+    if server = Process.whereis(CodingAgent.Serve),
+      do: Task.Supervisor.terminate_child(CodingAgent.Servers, server)
+  end
 
-    # The task has no terminal here. Every case fails before the TUI starts.
-    setup %{tmp_dir: dir} do
-      File.chmod!(dir, 0o700)
-      Application.put_env(:coding_agent, :sessions_dir, dir)
-      on_exit(fn -> Application.delete_env(:coding_agent, :sessions_dir) end)
-
-      on_exit(fn ->
-        if server = Process.whereis(CodingAgent.Serve),
-          do: Task.Supervisor.terminate_child(CodingAgent.Servers, server)
+  defp resume_error(dir) do
+    stderr =
+      capture_io(:stderr, fn ->
+        assert catch_exit(Mix.Tasks.Helyx.run([dir, "--resume"])) == {:shutdown, 1}
       end)
 
-      # A session with no message is not resumed, so the session has a prompt.
+    lines =
+      stderr
+      |> String.split("\n", trim: true)
+      |> Enum.filter(&String.starts_with?(&1, "helyx: could not start the agent: "))
+
+    assert ["helyx: could not start the agent: " <> rest] = lines
+    rest
+  end
+
+  defp mutate(store, id, :delete),
+    do: :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [id])
+
+  defp mutate(store, id, {type, data}), do: :ok = Store.append_entry(store, id, type, data)
+
+  defp check_error(rest, :exact, expected, label), do: assert(rest == expected, label)
+
+  defp check_error(rest, :term, expected, label) do
+    assert String.starts_with?(rest, "{") and not String.contains?(rest, "\n"), label
+    assert rest =~ expected, label
+  end
+
+  test "runs --version and formats resume errors as one stderr line", %{tmp_dir: dir} do
+    on_exit(fn ->
+      stop_server()
+      Application.delete_env(:coding_agent, :sessions_dir)
+    end)
+
+    assert capture_io(fn -> assert Mix.Tasks.Helyx.run(["--version"]) == :ok end) =~ "helyx "
+
+    bad_msg = %{
+      "type" => "message",
+      "id" => "message00001",
+      "role" => "user",
+      "origin" => %{"kind" => "user", "id" => nil}
+    }
+
+    for {name, mutation, kind, expected} <- [
+          {:missing, :delete, :exact,
+           "no saved session for this directory; start one without --resume"},
+          {:damaged, {"bogus", %{"type" => "bogus"}}, :term, "{:invalid_entry, "},
+          {:multiline, {"message", bad_msg}, :term, "{:invalid_entry, "},
+          {:bad_model, {"model_change", %{"type" => "model_change", "model" => "nope"}}, :exact,
+           "the model ref is not valid; use provider/model"}
+        ] do
+      case_dir = Path.join(dir, Atom.to_string(name))
+      File.mkdir_p!(case_dir)
+      File.chmod!(case_dir, 0o700)
+      Application.put_env(:coding_agent, :sessions_dir, case_dir)
       id = Helyx.Session.Id.new()
 
-      SessionFile.with_store(dir, fn store ->
-        {:ok, handle} = SessionFile.create(store, id, dir, "fake/echo")
+      SessionFile.with_store(case_dir, fn store ->
+        {:ok, handle} = SessionFile.create(store, id, case_dir, "fake/echo")
         SessionFile.append_message(handle, Helyx.Message.user("hi"))
+        mutate(store, id, mutation)
       end)
 
-      %{id: id}
-    end
-
-    # The task stops Mix with status 1 after one line on stderr. An open that
-    # takes over 500 ms writes the line of the wait first
-    # (docs/features/tui-attach.md, decision 17).
-    defp message(args) do
-      stderr =
-        capture_io(:stderr, fn ->
-          assert catch_exit(Mix.Tasks.Helyx.run(args)) == {:shutdown, 1}
-        end)
-
-      lines = String.split(stderr, "\n", trim: true)
-      start = "helyx: could not start the agent: "
-
-      assert ["helyx: could not start the agent: " <> rest] =
-               Enum.filter(lines, &String.starts_with?(&1, start))
-
-      rest
-    end
-
-    defp resume_message(dir), do: message([dir, "--resume"])
-
-    # The TUI asks the server, whose `start_failed` holds the term of an
-    # error that the wire has no code for (docs/features/tui-attach.md,
-    # Accepted holes): still one line on stderr.
-    defp term(args) do
-      rest = message(args)
-      assert "{" <> _ = rest
-      refute rest =~ "\n"
-      rest
-    end
-
-    test "an atom: no saved session", %{tmp_dir: dir, id: id} do
-      SessionFile.with_store(dir, fn store ->
-        :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [id])
-      end)
-
-      assert resume_message(dir) ==
-               "no saved session for this directory; start one without --resume"
-    end
-
-    test "a tagged text: a damaged entry", %{tmp_dir: dir, id: id} do
-      SessionFile.with_store(dir, fn store ->
-        :ok = Store.append_entry(store, id, "bogus", %{"type" => "bogus"})
-      end)
-
-      assert term([dir, "--resume"]) =~ "{:invalid_entry, "
-    end
-
-    test "a tagged text: an exception message of many lines", %{tmp_dir: dir, id: id} do
-      SessionFile.with_store(dir, fn store ->
-        :ok =
-          Store.append_entry(store, id, "message", %{
-            "type" => "message",
-            "id" => "message00001",
-            "role" => "user",
-            "origin" => %{"kind" => "user", "id" => nil}
-          })
-      end)
-
-      assert term([dir, "--resume"]) =~ "{:invalid_entry, "
-    end
-
-    test "a saved model ref that is not valid", %{tmp_dir: dir, id: id} do
-      SessionFile.with_store(dir, fn store ->
-        :ok =
-          Store.append_entry(store, id, "model_change", %{
-            "type" => "model_change",
-            "model" => "nope"
-          })
-      end)
-
-      assert resume_message(dir) == "the model ref is not valid; use provider/model"
+      check_error(resume_error(case_dir), kind, expected, "#{name}")
+      stop_server()
     end
   end
 end
