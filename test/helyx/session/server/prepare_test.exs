@@ -5,33 +5,34 @@ defmodule Helyx.Session.Server.PrepareTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]
-  import Helyx.Test.SessionCase, only: [start_core: 1, final_text: 1]
+  import Helyx.Test.SessionCase, only: [final_text: 1, start_core: 1]
 
   alias Helyx.Session
+  alias Helyx.Session.Server.State
 
-  # The budget of the prepare Task in this test, and the time that the
-  # build leaves before the deadline: the margin for load of the steps
-  # after the build, the compaction and the reply.
+  # The budget of the prepare Task in the margin check, and the time that the
+  # build leaves before the deadline: the margin for load of the steps after
+  # the build, the compaction and the reply.
   @prepare_ms 600
   @load_margin_ms 300
 
   defmodule DeadlineContext do
     @moduledoc false
-    # Sends its `:deadline` and the time of the read to the process
-    # registered as `name(core)`. A last message "until <ms>" waits
-    # until `ms` before the deadline, then returns.
+    # Sends its `:deadline` and the time of the read to the process registered
+    # as `:"deadline_#{core}"`. A last message "until <ms>" waits until `ms`
+    # before the deadline, then returns.
     @behaviour Helyx.ModelContext
 
     @impl true
     def build(context, opts) do
       now = System.monotonic_time(:millisecond)
-      send(Helyx.Session.Server.PrepareTest.name(opts[:core]), {:build, opts[:deadline], now})
+      send(:"deadline_#{opts[:core]}", {:build, opts[:deadline], now})
 
       case Helyx.Message.text(List.last(context.messages)) do
         "until " <> margin ->
           Process.sleep(max(opts[:deadline] - String.to_integer(margin) - now, 0))
 
-        _ ->
+        _other ->
           :ok
       end
 
@@ -46,64 +47,45 @@ defmodule Helyx.Session.Server.PrepareTest do
 
     @impl true
     def compact(context, opts) do
-      send(Helyx.Session.Server.PrepareTest.name(opts[:core]), {:compact, opts[:deadline]})
+      send(:"deadline_#{opts[:core]}", {:compact, opts[:deadline]})
       context
     end
   end
 
-  def name(core), do: :"deadline_#{core}"
-
-  setup do
-    core = start_core([Helyx.Test.Provider, DeadlineContext, DeadlineCompaction])
-    Process.register(self(), name(core))
-    %{core: core}
-  end
-
-  defp start(core, prepare_ms) do
-    {:ok, session} = Session.start(core, model: "test/system")
-
-    :sys.replace_state(Session.pid(session), fn state ->
-      put_in(state.deadline_ms.prepare, prepare_ms)
-    end)
-
-    {:ok, _, _} = Session.subscribe(session)
-    session
-  end
-
-  test "both plugins of one prepare Task get its deadline, the start plus the budget",
-       %{core: core} do
-    # The moduledocs of the two interfaces name this budget.
-    assert Session.Server.State.prepare_ms() == 10_000
-    session = start(core, Session.Server.State.prepare_ms())
+  defp prompt_deadline(session, text) do
     before = System.monotonic_time(:millisecond)
-    :ok = Session.prompt(session, "one")
-
+    :ok = Session.prompt(session, text)
     assert_receive {:build, deadline, read}
     assert_receive {:compact, ^deadline}
-    assert is_integer(deadline)
-    # The Task starts after `before` and before the read in the build: an
-    # order of two instants, which load cannot break.
-    assert deadline >= before + Session.Server.State.prepare_ms()
-    assert deadline <= read + Session.Server.State.prepare_ms()
     assert final_text(collect_until(:turn_end)) == "built"
-
-    # The next prepare Task has its own deadline.
-    before = System.monotonic_time(:millisecond)
-    :ok = Session.prompt(session, "two")
-    assert_receive {:build, next, _read}
-    assert_receive {:compact, ^next}
-    assert next >= before + Session.Server.State.prepare_ms()
-    assert final_text(collect_until(:turn_end)) == "built"
+    {before, deadline, read}
   end
 
-  test "a build that returns before its deadline less a margin does not fail the turn",
-       %{core: core} do
-    session = start(core, @prepare_ms)
-    :ok = Session.prompt(session, "until #{@load_margin_ms}")
+  test "prepare Task shares deadline across plugins, refreshes per turn, and respects margin" do
+    core = start_core([Helyx.Test.Provider, DeadlineContext, DeadlineCompaction])
+    Process.register(self(), :"deadline_#{core}")
+    {:ok, session} = Session.start(core, model: "test/system")
+    {:ok, _, ref} = Session.subscribe(session)
 
-    assert_receive {:build, deadline, _read}
-    assert_receive {:compact, ^deadline}
+    # The moduledocs of the two interfaces name this budget.
+    budget = State.prepare_ms()
+    assert budget == 10_000
+
+    # The Task starts after `before` and before the read in the build: an order
+    # of two instants, which load cannot break.
+    {before, deadline, read} = prompt_deadline(session, "one")
+    assert is_integer(deadline)
+    assert deadline >= before + budget
+    assert deadline <= read + budget
+
+    # The next prepare Task has its own deadline.
+    {before, next, _read} = prompt_deadline(session, "two")
+    assert next >= before + budget
+
+    # A build returning before its deadline less a margin still succeeds.
+    :sys.replace_state(Session.pid(session), &put_in(&1.deadline_ms.prepare, @prepare_ms))
+    {_before, deadline, _read} = prompt_deadline(session, "until #{@load_margin_ms}")
     assert System.monotonic_time(:millisecond) >= deadline - @load_margin_ms
-    assert final_text(collect_until(:turn_end)) == "built"
+    Process.demonitor(ref, [:flush])
   end
 end
