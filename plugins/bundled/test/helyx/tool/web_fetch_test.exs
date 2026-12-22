@@ -99,118 +99,72 @@ defmodule Helyx.Tool.WebFetchTest do
     :counters.get(counter, 1)
   end
 
-  test "a missing url, and a url that is not a string, are error results" do
-    stub(200, "text/plain", "x")
+  test "validates url, scheme, port, max_bytes, and unknown arguments" do
+    stub(200, "text/plain", "abcdef")
+    head = "http://docs.example/ (200, text/plain)\n"
 
-    assert run(%{}) == {:error, "url is required"}
-    assert run(%{"url" => nil}) == {:error, "url is required"}
-    assert run(%{"url" => 1}) == {:error, "url must be a string"}
-  end
-
-  test "the url bound counts bytes: the bound is fetched, one byte over is an error" do
-    stub(200, "text/plain", "ok")
+    # URL byte bound (including multibyte characters over byte limit but under char count)
     prefix = "http://docs.example/"
-
     at = prefix <> String.duplicate("a", WebFetch.max_url_bytes() - byte_size(prefix))
     assert byte_size(at) == WebFetch.max_url_bytes()
     assert {:ok, text} = run(%{"url" => at})
     assert String.starts_with?(text, at)
+    assert {:ok, _} = run(%{"url" => binary_part(at, 0, byte_size(at) - 1)})
 
-    under = binary_part(at, 0, byte_size(at) - 1)
-    assert {:ok, _text} = run(%{"url" => under})
+    long_utf8 = prefix <> String.duplicate("é", 1_020)
 
-    assert run(%{"url" => at <> "a"}) ==
-             {:error, "url must be a string of 1 to #{WebFetch.max_url_bytes()} bytes"}
-  end
+    assert byte_size(long_utf8) > WebFetch.max_url_bytes() and
+             String.length(long_utf8) < WebFetch.max_url_bytes()
 
-  test "the url bound counts bytes, so a multibyte url of fewer characters is over it" do
-    stub(200, "text/plain", "ok")
-
-    # 1,020 characters of two bytes each: over the byte bound, under the
-    # character count.
-    long = "http://docs.example/" <> String.duplicate("é", 1_020)
-    assert byte_size(long) > WebFetch.max_url_bytes()
-    assert String.length(long) < WebFetch.max_url_bytes()
-
-    assert run(%{"url" => long}) ==
-             {:error, "url must be a string of 1 to #{WebFetch.max_url_bytes()} bytes"}
-  end
-
-  test "max_bytes is an integer from 1 to the bound, and the default is the bound" do
-    stub(200, "text/plain", "abcdef")
-    head = "http://docs.example/ (200, text/plain)\n"
-
+    # max_bytes truncation, UTF-8 char boundary, and default bound
     assert run(%{"url" => url(), "max_bytes" => 3}) == {:ok, head <> "abc\n[… cut …]"}
     assert run(%{"url" => url(), "max_bytes" => WebFetch.max_bytes()}) == {:ok, head <> "abcdef"}
     assert run(%{"url" => url()}) == {:ok, head <> "abcdef"}
 
-    for bad <- [0, -1, WebFetch.max_bytes() + 1] do
-      assert run(%{"url" => url(), "max_bytes" => bad}) ==
-               {:error, "max_bytes must be an integer from 1 to #{WebFetch.max_bytes()}"},
-             inspect(bad)
-    end
-
-    for bad <- [1.0, "3", true] do
-      assert run(%{"url" => url(), "max_bytes" => bad}) ==
-               {:error, "max_bytes must be an integer"},
-             inspect(bad)
-    end
-  end
-
-  test "a text over the default is cut at the bound with the marker" do
-    body = String.duplicate("a", WebFetch.max_bytes() + 10)
-    stub(200, "text/plain", body)
-
-    assert {:ok, text} = run(%{"url" => url()})
-    assert String.ends_with?(text, "\n[… cut …]")
-
-    assert byte_size(text) ==
-             byte_size("http://docs.example/ (200, text/plain)\n") + WebFetch.max_bytes() +
-               byte_size("\n[… cut …]")
-  end
-
-  test "the cut of max_bytes keeps a character that it does not split" do
     stub(200, "text/plain", "aéé")
-    head = "http://docs.example/ (200, text/plain)\n"
-
-    # Four bytes of "aéé" split the second "é", so it is dropped.
     assert run(%{"url" => url(), "max_bytes" => 4}) == {:ok, head <> "aé\n[… cut …]"}
     assert run(%{"url" => url(), "max_bytes" => 5}) == {:ok, head <> "aéé"}
-  end
 
-  test "an argument that the schema does not name is an error result" do
+    stub(200, "text/plain", String.duplicate("a", WebFetch.max_bytes() + 10))
+    assert {:ok, cut_default} = run(%{"url" => url()})
+    assert String.ends_with?(cut_default, "\n[… cut …]")
+
+    assert byte_size(cut_default) ==
+             byte_size(head) + WebFetch.max_bytes() + byte_size("\n[… cut …]")
+
+    # Argument / URL / scheme / port rejections
     stub(200, "text/plain", "ok")
-    assert run(%{"url" => url(), "bytes" => 3}) == {:error, "bytes is not an argument"}
-  end
 
-  test "a url that is not http or https, and one that does not parse, are error results" do
-    stub(200, "text/plain", "ok")
-
-    for bad <- [
-          "ftp://docs.example/x",
-          "file:///etc/passwd",
-          "javascript:alert(1)",
-          "//docs.example/x"
+    for {args, expected} <- [
+          {%{}, "url is required"},
+          {%{"url" => nil}, "url is required"},
+          {%{"url" => 1}, "url must be a string"},
+          {%{"url" => at <> "a"},
+           "url must be a string of 1 to #{WebFetch.max_url_bytes()} bytes"},
+          {%{"url" => long_utf8},
+           "url must be a string of 1 to #{WebFetch.max_url_bytes()} bytes"},
+          {%{"url" => url(), "bytes" => 3}, "bytes is not an argument"},
+          {%{"url" => url(), "max_bytes" => 0},
+           "max_bytes must be an integer from 1 to #{WebFetch.max_bytes()}"},
+          {%{"url" => url(), "max_bytes" => -1},
+           "max_bytes must be an integer from 1 to #{WebFetch.max_bytes()}"},
+          {%{"url" => url(), "max_bytes" => WebFetch.max_bytes() + 1},
+           "max_bytes must be an integer from 1 to #{WebFetch.max_bytes()}"},
+          {%{"url" => url(), "max_bytes" => 1.0}, "max_bytes must be an integer"},
+          {%{"url" => url(), "max_bytes" => "3"}, "max_bytes must be an integer"},
+          {%{"url" => url(), "max_bytes" => true}, "max_bytes must be an integer"},
+          {%{"url" => "ftp://docs.example/x"}, "url must be an http or https URL"},
+          {%{"url" => "file:///etc/passwd"}, "url must be an http or https URL"},
+          {%{"url" => "javascript:alert(1)"}, "url must be an http or https URL"},
+          {%{"url" => "//docs.example/x"}, "url must be an http or https URL"},
+          {%{"url" => "not a url"}, "url is not a valid URL"},
+          {%{"url" => "http://exa mple.com/"}, "url is not a valid URL"},
+          {%{"url" => "http://"}, "url has no host"},
+          {%{"url" => "https://docs.example:99999/"}, "url has an invalid port"},
+          {%{"url" => "http://docs.example:0/"}, "url has an invalid port"},
+          {%{"url" => "http://docs.example:65536/"}, "url has an invalid port"}
         ] do
-      assert run(%{"url" => bad}) == {:error, "url must be an http or https URL"}, bad
-    end
-
-    for bad <- ["not a url", "http://exa mple.com/"] do
-      assert run(%{"url" => bad}) == {:error, "url is not a valid URL"}, bad
-    end
-
-    assert run(%{"url" => "http://"}) == {:error, "url has no host"}
-  end
-
-  test "a url with a port outside 1..65_535 is an error result" do
-    stub(200, "text/plain", "ok")
-
-    for bad <- [
-          "https://docs.example:99999/",
-          "http://docs.example:0/",
-          "http://docs.example:65536/"
-        ] do
-      assert run(%{"url" => bad}) == {:error, "url has an invalid port"}, bad
+      assert run(args) == {:error, expected}, inspect(args)
     end
   end
 
@@ -408,14 +362,13 @@ defmodule Helyx.Tool.WebFetchTest do
     assert String.ends_with?(text, "(200, text/plain)\nend")
   end
 
-  test "a redirect with no location is an error result" do
+  test "handles download bounds, content types, charsets, and error status codes" do
+    # Missing redirect location
     stub(301, "text/plain", "")
     assert run(%{"url" => url()}) == {:error, "the 301 response has no location"}
-  end
 
-  test "a body of the download bound is read whole, and one byte more is cut at the bound" do
+    # Download byte bound (at bound, 1 byte over, and split multibyte char at bound)
     stub(200, "text/plain", String.duplicate("a", WebFetch.download_bytes()))
-
     assert {:ok, at_bound} = run(%{"url" => url()})
     refute at_bound =~ "download bound"
     assert String.ends_with?(at_bound, "a\n[… cut …]")
@@ -423,90 +376,54 @@ defmodule Helyx.Tool.WebFetchTest do
     stub(200, "text/plain", String.duplicate("a", WebFetch.download_bytes() + 1))
     assert {:ok, over} = run(%{"url" => url()})
     assert over =~ "[the body is over the #{WebFetch.download_bytes()}-byte download bound]"
-  end
 
-  test "html becomes text, and a text, json, or xml body is returned as it is" do
+    stub(200, "text/plain", "a" <> String.duplicate("é", div(WebFetch.download_bytes(), 2)))
+    assert {:ok, split_utf8} = run(%{"url" => url()})
+    assert split_utf8 =~ "download bound"
+
+    # Accepted content types and HTML-to-text conversion
     stub(200, "text/html; charset=utf-8", "<h1>Title</h1><p>Body</p>")
+    assert run(%{"url" => url()}) == {:ok, "http://docs.example/ (200, text/html)\nTitle\n\nBody"}
 
-    assert run(%{"url" => url()}) ==
-             {:ok, "http://docs.example/ (200, text/html)\nTitle\n\nBody"}
-
-    for {type, body} <- [
-          {"text/plain", "plain"},
-          {"text/markdown", "# md"},
-          {"application/json", "{\"a\":1}"},
-          {"application/xml", "<x/>"},
-          {"application/ld+json", "{}"},
-          {"image/svg+xml", "<svg/>"}
+    for {type, body, expected_tail} <- [
+          {"text/plain", "plain", "plain"},
+          {"text/markdown", "# md", "# md"},
+          {"application/json", "{\"a\":1}", "{\"a\":1}"},
+          {"application/xml", "<x/>", "<x/>"},
+          {"application/ld+json", "{}", "{}"},
+          {"image/svg+xml", "<svg/>", "<svg/>"},
+          {"text/plain; charset=utf-8", "héllo", "héllo"},
+          {"text/plain; charset=ISO-8859-1", "h" <> <<0xE9>> <> "llo", "héllo"},
+          {"text/plain; charset=latin1", <<0xE9>>, "é"}
         ] do
       stub(200, type, body)
       assert {:ok, text} = run(%{"url" => url()})
-      assert String.ends_with?(text, "\n" <> body), type
+      assert String.ends_with?(text, "\n" <> expected_tail), type
     end
-  end
 
-  test "another content type is an error result that names it" do
-    stub(200, "application/octet-stream", <<0, 1, 2>>)
+    # Rejected content types and charsets
+    for {type, body, expected} <- [
+          {"application/octet-stream", <<0, 1, 2>>,
+           "the content type is application/octet-stream, which the tool does not read"},
+          {"image/png", "png", "the content type is image/png, which the tool does not read"},
+          {nil, "x", "the response has no content type"},
+          {"text/plain; charset=windows-1252", "x", "the charset windows-1252 is not supported"},
+          {"text/plain; charset=utf-8", <<0xFF, 0xFE>>, "the page is not valid UTF-8"}
+        ] do
+      stub(200, type, body)
+      assert run(%{"url" => url()}) == {:error, expected}, inspect(type)
+    end
 
-    assert run(%{"url" => url()}) ==
-             {:error,
-              "the content type is application/octet-stream, which the tool does not read"}
-
-    stub(200, "image/png", "png")
-
-    assert run(%{"url" => url()}) ==
-             {:error, "the content type is image/png, which the tool does not read"}
-  end
-
-  test "a response with no content type is an error result" do
-    stub(200, nil, "x")
-    assert run(%{"url" => url()}) == {:error, "the response has no content type"}
-  end
-
-  test "the charset decides the decode: utf-8, latin1, and iso-8859-1" do
-    stub(200, "text/plain; charset=utf-8", "héllo")
-    assert {:ok, text} = run(%{"url" => url()})
-    assert String.ends_with?(text, "\nhéllo")
-
-    stub(200, "text/plain; charset=ISO-8859-1", "h" <> <<0xE9>> <> "llo")
-    assert {:ok, text} = run(%{"url" => url()})
-    assert String.ends_with?(text, "\nhéllo")
-
-    stub(200, "text/plain; charset=latin1", <<0xE9>>)
-    assert {:ok, text} = run(%{"url" => url()})
-    assert String.ends_with?(text, "\né")
-  end
-
-  test "another charset, and a body that is not valid utf-8, are error results" do
-    stub(200, "text/plain; charset=windows-1252", "x")
-    assert run(%{"url" => url()}) == {:error, "the charset windows-1252 is not supported"}
-
-    stub(200, "text/plain; charset=utf-8", <<0xFF, 0xFE>>)
-    assert run(%{"url" => url()}) == {:error, "the page is not valid UTF-8"}
-  end
-
-  test "a character that the download bound splits is dropped, not an error" do
-    body = String.duplicate("é", div(WebFetch.download_bytes(), 2)) <> "é"
-    stub(200, "text/plain", body)
-
-    assert {:ok, text} = run(%{"url" => url()})
-    assert text =~ "download bound"
-  end
-
-  test "a status of 400 or more is an error result with the status and the text" do
+    # HTTP >= 400 error responses and error body truncation
     stub(404, "text/html", "<h1>Not found</h1><p>no page</p>")
 
     assert run(%{"url" => url()}) ==
              {:error, "http://docs.example/ (404, text/html)\nNot found\n\nno page"}
-  end
 
-  test "the text of an error status is cut at the error bound" do
-    body = String.duplicate("x", WebFetch.max_error_bytes() + 100)
-    stub(500, "text/plain", body)
+    stub(500, "text/plain", String.duplicate("x", WebFetch.max_error_bytes() + 100))
+    assert {:error, err_cut} = run(%{"url" => url()})
 
-    assert {:error, text} = run(%{"url" => url()})
-
-    assert byte_size(text) ==
+    assert byte_size(err_cut) ==
              byte_size("http://docs.example/ (500, text/plain)\n") + WebFetch.max_error_bytes()
   end
 

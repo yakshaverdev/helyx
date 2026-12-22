@@ -39,8 +39,7 @@ Decisions:
   keeps its arguments, unknown keys included, as before.
 - `CodingAgent.plugins/0` adds the two tools.
 - The tests of the bundled tools that list the tool names and the concurrent
-  tools add the two names (`plugins/bundled/test/helyx/tool/bundled_names_test.exs`,
-  `plugins/bundled/test/helyx/tool/read_test.exs`).
+  tools add the two names (`plugins/bundled/test/helyx/tool/read_test.exs`).
 - `docs/features/coding-agent.md`, "Out of scope": `grep` and `find` are no
   longer out of scope; `ls` stays out.
 
