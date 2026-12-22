@@ -7,412 +7,124 @@ defmodule Helyx.Session.BackgroundDeliveryTest do
   import Helyx.Test.Events
   import Helyx.Test.SessionCase
 
-  alias Helyx.{Event, Session}
+  alias Helyx.{Event, Message, Session}
   alias Helyx.Session.Background
+  alias Helyx.Test.{Connected, Gate}
 
   @done {:done, %{stop_reason: :end_turn, usage: nil}}
+  @plugins [Helyx.Test.Provider, Connected, Gate, Helyx.Test.Tool.Background]
 
   # The test process holds the name of a gate, so a proxy holds the name
   # of the controller of `Helyx.Test.Connected` and forwards its messages.
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
-    core =
-      start_core(
-        [
-          Helyx.Test.Provider,
-          Helyx.Test.Connected,
-          Helyx.Test.Gate,
-          Helyx.Test.Tool.Background
-        ],
-        sessions_dir: dir
-      )
-
+    core = start_core(@plugins, sessions_dir: dir)
     test = self()
     proxy = spawn_link(fn -> forward(test) end)
-    Process.register(proxy, Helyx.Test.Connected.controller(core))
-    %{core: core}
+    Process.register(proxy, Connected.controller(core))
+    %{core: core, gate: Gate.open()}
   end
 
   defp forward(pid) do
-    receive do
-      message -> send(pid, message)
-    end
-
+    receive do: (message -> send(pid, message))
     forward(pid)
   end
 
-  # A session of the model "bg.<gate>": its first turn starts a background
-  # run and ends. Returns the session, the waiting run, its id and its
-  # output path, and the gate.
-  defp started(core, opts \\ []) do
-    gate = Helyx.Test.Gate.open()
+  # Starts a "bg.<gate>" session whose first turn launches a background run and ends.
+  defp started(core, gate, opts \\ []) do
     {:ok, session} = Session.start(core, [model: "test/bg." <> gate] ++ opts)
-    {:ok, _, _} = Session.subscribe(session)
+    {:ok, %{queue: %{running: 0}}, ref} = Session.subscribe(session)
     :ok = Session.prompt(session, "hello")
     assert_receive {:waiting, run}
-
     events = collect_until(:turn_end)
     assert final_text(events) == "hello"
     [answer] = for %{type: :tool_execution_end, data: %{message: m}} <- events, do: m
     refute answer.is_error
-
-    [_all, id, path] =
-      Regex.run(
-        ~r/\A<background id="(\S+)" status="started">\nstarted (\S+)\n/,
-        Helyx.Message.text(answer)
-      )
-
-    %{session: session, run: run, id: id, path: path, gate: gate}
+    rx = ~r/\A<background id="(\S+)" status="started">\nstarted (\S+)\n/
+    [_, id, path] = Regex.run(rx, Message.text(answer))
+    %{session: session, run: run, id: id, path: path, ref: ref, events: events}
   end
 
-  defp done(id), do: Helyx.Message.text(Background.end_message(id, {:ok, "done"}))
+  defp start_in_turn(core, gate, model) do
+    bg = started(core, gate)
+    target = if model == :gate, do: "test/gate." <> gate, else: model
+    :ok = Session.set_model(bg.session, target)
+    :ok = Session.prompt(bg.session, "two")
 
-  # Sends :go to the run, and returns the queue counts once the session has
-  # handled its end.
-  defp finish(session, run) do
-    pid = Session.pid(session)
-    :erlang.trace(pid, true, [:receive])
-    send(run, :go)
-    assert_receive {:trace, ^pid, :receive, {:background_end, _text}}
-    :erlang.trace(pid, false, [:receive])
-    queue(session)
+    if model == :gate do
+      assert_receive {:waiting, stream}
+      Map.put(bg, :stream, stream)
+    else
+      assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
+      collect_until(:message_update)
+      Map.merge(bg, %{proc: proc, turn_id: turn_id})
+    end
   end
 
-  # The queue counts of a new snapshot. The subscribe call is a barrier: the
-  # session handled each message that it got before the call.
-  defp queue(session) do
-    {:ok, %{queue: queue}, ref} = Session.subscribe(session)
+  defp close_session(session, ref) do
     Process.demonitor(ref, [:flush])
-    queue
+    stop_session(session, &GenServer.stop/1)
   end
 
-  # The hands of the session, to trace the `taken/2` casts.
-  defp hands(session), do: :sys.get_state(Session.pid(session)).hands
-
-  test "an end while idle opens a turn with the end as its user message", %{core: core} do
-    %{run: run, id: id} = started(core)
-    send(run, :go)
-
-    events = collect_until(:turn_end)
-    assert [:queue_update, :turn_start | _] = Enum.map(events, & &1.type)
-    assert user_texts(events) == [done(id)]
-    assert final_text(events) == "hello|" <> done(id)
-    # The end is marked by its origin, not by its text (#649).
-    assert [%{kind: :background, id: ^id}] = user_origins(events)
-  end
-
-  defp user_origins(events) do
-    for %{type: :message_end, data: %{message: %{role: :user} = m}} <- events, do: m.origin
-  end
-
-  # #591: a run counts as running from its start answer to its end; its
-  # end then waits until the turn that it opens takes it.
-  test "queue_update and the snapshot count the running runs and the waiting ends",
-       %{core: core} do
-    gate = Helyx.Test.Gate.open()
-    {:ok, session} = Session.start(core, model: "test/bg." <> gate)
-    {:ok, %{queue: %{running: 0}}, _} = Session.subscribe(session)
-    :ok = Session.prompt(session, "hello")
-    assert_receive {:waiting, run}
-    events = collect_until(:turn_end)
-    assert of_type(events, :queue_update) == [counts(1, 0, 0)]
-    assert {:ok, %{queue: queue}, _ref} = Session.subscribe(session)
-    assert queue == counts(1, 0, 0)
-
-    send(run, :go)
-    events = collect_until(:turn_end)
-    assert of_type(events, :queue_update) == [counts(0, 0, 1), counts(0, 0, 0)]
-  end
-
-  # #595, ADR 0014 invariant 4: an abort revokes the lease of the turn's
-  # background runs. The run ends, and its end joins no later turn.
-  test "an abort revokes the run of its turn: the run ends and no end joins a later turn",
-       %{core: core} do
-    gate = Helyx.Test.Gate.open()
-    {:ok, session} = Session.start(core, model: "conn/tools")
-    {:ok, _, _} = Session.subscribe(session)
-    :ok = Session.prompt(session, "hello")
-    assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
-
-    # The call starts while the turn is open: the provider does not end it.
-    send(proc, {:tool_request, turn_id, "bg", "background", %{"gate" => gate}})
-    assert_receive {:waiting, run}
-
-    assert_receive {:conn, :tool_result, ^proc, {:tool_result, _turn_id, "bg", {:ok, start}}}
-
-    [_, id] = Regex.run(~r/\A<background id="(\S+)"/, start)
-    assert queue(session) == counts(1, 0, 0)
-
-    ref = Process.monitor(run)
-    :ok = Session.abort(session)
-
-    assert_receive {:DOWN, ^ref, :process, ^run, _reason}
-
-    events = collect_until(:turn_end)
-
-    refute Enum.any?(events, fn
-             %{type: :message_end, data: %{message: %{origin: %{id: ^id}}}} -> true
-             _other -> false
-           end)
-
-    # The run's count went with it, so no client sees a run that is gone.
-    assert queue(session) == counts(0, 0, 0)
-
-    :ok = Session.prompt(session, "next")
-    assert_receive {:conn, :turn, next, {:turn, next_id, _}}
-    send(next, {:finish, next_id})
-    assert user_texts(collect_until(:turn_end)) == ["next"]
-  end
-
-  test "a run that crashes counts down at its end", %{core: core} do
-    %{run: run} = started(core)
-    Process.exit(run, :kill)
-
-    events = collect_until(:turn_end)
-    assert of_type(events, :queue_update) == [counts(0, 0, 1), counts(0, 0, 0)]
-  end
+  defp done(id), do: Message.text(Background.end_message(id, {:ok, "done"}))
+  defp queue(session), do: snapshot(session).queue
+  defp compact_done(id), do: {:batch, [{:event, id, {:compaction, 300, 40}}, {:event, id, @done}]}
 
   defp counts(running, held, waiting),
     do: %{steers: 0, follow_ups: 0, running: running, held: held, waiting: waiting}
 
-  # #587: a held end keeps its place among the 16 until a turn takes it.
-  test "after an abort an end waits, wakes nothing, and joins the next turn", %{core: core} do
-    %{session: session, run: run, id: id} = started(core)
-    :ok = Session.abort(session)
-    assert finish(session, run) == counts(0, 1, 0)
-    refute_received {:helyx_event, %Event{type: :turn_start}}
+  defp user_origins(events),
+    do: for(%{type: :message_end, data: %{message: %{role: :user} = m}} <- events, do: m.origin)
 
-    hands = hands(session)
-    :erlang.trace(hands, true, [:receive])
-    :ok = Session.prompt(session, "next")
-    events = collect_until(:turn_end)
-    assert Enum.count(events, &(&1.type == :turn_start)) == 1
-    assert user_texts(events) == ["next", done(id)]
-    assert_receive {:trace, ^hands, :receive, {:"$gen_cast", {:taken, ^id}}}
-  end
-
-  # #591: a client sees the held ends, so print mode does not wait for them.
-  test "the held ends are counted in queue_update and in the snapshot", %{core: core} do
-    %{session: session, run: run} = started(core)
-    :ok = Session.abort(session)
-    finish(session, run)
-    held = counts(0, 1, 0)
-    assert_receive {:helyx_event, %Event{type: :queue_update, data: ^held}}
-    assert {:ok, %{queue: ^held}, _ref} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "next")
-    events = collect_until(:turn_end)
-    assert of_type(events, :queue_update) == [counts(0, 0, 1), counts(0, 0, 0)]
-  end
-
-  test "an end during a submitted turn goes to the provider as a steer", %{core: core} do
-    %{session: session, run: run, id: id, gate: gate} = started(core)
-    :ok = Session.set_model(session, "test/gate." <> gate)
-    :ok = Session.prompt(session, "two")
-    assert_receive {:waiting, stream}
-
-    pid = Session.pid(session)
+  defp with_trace(pid, fun) do
     :erlang.trace(pid, true, [:receive])
-    send(run, :go)
-    assert_receive {:trace, ^pid, :receive, {:provider_reply, _, :steer, :ok}}
-    :erlang.trace(pid, false, [:receive])
-    # #591: the sent end counts as waiting until its user_message.
-    assert {:ok, %{queue: queue}, _} = Session.subscribe(session)
-    assert queue == counts(0, 0, 1)
-    hands = hands(session)
-    :erlang.trace(hands, true, [:receive])
-    send(stream, :go)
 
-    assert_receive {:waiting, stream}
-    send(stream, :go)
-    events = collect_until(:turn_end)
-    assert Enum.count(events, &(&1.type == :turn_start)) == 1
-    assert user_texts(events) == ["two", done(id)]
-    assert [%{kind: :user}, %{kind: :background, id: ^id}] = user_origins(events)
-    assert_receive {:trace, ^hands, :receive, {:"$gen_cast", {:taken, ^id}}}
+    try do
+      fun.(pid)
+    after
+      :erlang.trace(pid, false, [:receive])
+    end
   end
 
-  test "an end that waits for steer room goes in the same turn once a steer frees its place",
-       %{core: core} do
-    %{session: session, run: run, id: id, gate: gate} = started(core)
-    :ok = Session.set_model(session, "test/gate." <> gate)
-    :ok = Session.prompt(session, "two")
-    assert_receive {:waiting, stream}
-
-    pid = Session.pid(session)
-    :erlang.trace(pid, true, [:receive])
-    for n <- 1..32, do: :ok = Session.steer(session, "s#{n}")
-
-    for _n <- 1..32,
-        do: assert_receive({:trace, ^pid, :receive, {:provider_reply, _, :steer, :ok}})
-
-    :erlang.trace(pid, false, [:receive])
-    assert finish(session, run) == counts(0, 0, 1)
-
-    send(stream, :go)
-    assert List.last(user_texts(drive([]))) == done(id)
+  # Traces the `taken/2` cast to the session's hands while running `fun`.
+  defp trace_taken(session, id, fun) do
+    with_trace(:sys.get_state(Session.pid(session)).hands, fn hands ->
+      result = fun.()
+      assert_receive {:trace, ^hands, :receive, {:"$gen_cast", {:taken, ^id}}}
+      result
+    end)
   end
 
-  test "a compaction does not end the hold of the ends", %{core: core} do
-    %{session: session, run: run} = started(core)
-    :ok = Session.abort(session)
-    :ok = Session.set_model(session, "conn/hang")
+  # Sends :go to the run and returns queue counts once the session handles its end.
+  defp finish(session, run) do
+    with_trace(Session.pid(session), fn pid ->
+      send(run, :go)
+      assert_receive {:trace, ^pid, :receive, {:background_end, _text}}
+    end)
+
+    queue(session)
+  end
+
+  defp steer_run(session, run, reply) do
+    with_trace(Session.pid(session), fn pid ->
+      send(run, :go)
+      assert_receive {:trace, ^pid, :receive, {:provider_reply, _, :steer, ^reply}}
+    end)
+  end
+
+  defp run_compact(session, reply_fn) do
     :ok = Session.compact(session)
-    assert_receive {:conn, :compact, proc, {:compact, turn_id, _}}
-    send(proc, {:batch, [{:event, turn_id, {:compaction, 300, 40}}, {:event, turn_id, @done}]})
-    assert List.last(collect_until(:turn_end)).data == %{outcome: :done}
-
-    finish(session, run)
-    refute_received {:helyx_event, %Event{type: :turn_start}}
+    assert_receive {:conn, :compact, proc, {:compact, cid, _}}
+    reply_fn.(proc, cid)
+    List.last(collect_until(:turn_end)).data
   end
 
-  test "a failed compaction sets the hold, so a later end wakes nothing", %{core: core} do
-    %{session: session, run: run} = started(core)
-    :ok = Session.set_model(session, "conn/hang")
-    :ok = Session.compact(session)
-    assert_receive {:conn, :compact, proc, {:compact, turn_id, _}}
-    send(proc, {:event, turn_id, @done})
-    refute List.last(collect_until(:turn_end)).data == %{outcome: :done}
-
-    assert finish(session, run) == counts(0, 1, 0)
-    refute_received {:helyx_event, %Event{type: :turn_start}}
-  end
-
-  test "an end that the provider rejects waits for the next turn and is not sent again in its turn",
-       %{core: core} do
-    %{session: session, run: run, id: id} = started(core)
-    :ok = Session.set_model(session, "conn/steer_reject")
-    :ok = Session.prompt(session, "two")
-    assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
-    collect_until(:message_update)
-
-    pid = Session.pid(session)
-    :erlang.trace(pid, true, [:receive])
-    send(run, :go)
-    assert_receive {:trace, ^pid, :receive, {:provider_reply, _, :steer, :rejected}}
-    :erlang.trace(pid, false, [:receive])
-    assert queue(session) == counts(0, 0, 1)
-    assert_receive {:conn, :steer, ^proc, _request}
-    refute_received {:conn, :steer, _, _}
-
-    send(proc, {:finish, turn_id})
-    collect_until(:turn_end)
+  defp finish_conn_turn(expected_last) do
     assert_receive {:conn, :turn, next, {:turn, next_id, context}}
-    assert Helyx.Message.text(List.last(context.messages)) == done(id)
+    assert Message.text(List.last(context.messages)) == expected_last
     send(next, {:finish, next_id})
     collect_until(:turn_end)
-  end
-
-  test "an end sent with no answer in a turn that ended goes back held when the provider process ends, and joins the next prompt",
-       %{core: core} do
-    %{session: session, run: run, id: id} = started(core)
-    :ok = Session.set_model(session, "conn/steer_hold")
-    :ok = Session.prompt(session, "two")
-    assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
-    collect_until(:message_update)
-
-    finish(session, run)
-    assert_receive {:held, _from}
-    send(proc, {:finish, turn_id})
-    collect_until(:turn_end)
-    refute_received {:helyx_event, %Event{type: :turn_start}}
-
-    pid = Session.pid(session)
-    :erlang.trace(pid, true, [:receive])
-    send(proc, :stop)
-    assert_receive {:trace, ^pid, :receive, {:provider_down, ^proc, _reason}}
-    :erlang.trace(pid, false, [:receive])
-    assert queue(session) == counts(0, 1, 0)
-    refute_received {:helyx_event, %Event{type: :turn_start}}
-
-    :ok = Session.prompt(session, "three")
-    assert_receive {:conn, :turn, next, {:turn, next_id, context}}
-    assert Helyx.Message.text(List.last(context.messages)) == done(id)
-    send(next, {:finish, next_id})
-    assert user_texts(collect_until(:turn_end)) == ["three", done(id)]
-  end
-
-  # #587: the turn that prepares takes the given-back end, so no hold
-  # outlasts it.
-  test "an end given back by an old provider process while a turn prepares joins that turn and does not hold",
-       %{core: core} do
-    %{session: session, run: run, id: id} = started(core)
-    :ok = Session.set_model(session, "conn/steer_hold")
-    :ok = Session.prompt(session, "two")
-    assert_receive {:conn, :turn, old, {:turn, turn_id, _}}
-    collect_until(:message_update)
-    finish(session, run)
-    assert_receive {:held, _from}
-    :ok = Session.follow_up(session, "three")
-
-    pid = Session.pid(session)
-    :erlang.suspend_process(pid)
-    send(old, {:finish, turn_id})
-    send(old, :stop)
-    # Before its `:DOWN` of `old`, the session could send the next turn to it.
-    await_down(pid, old, "the session to get the end of the old process")
-    :erlang.resume_process(pid)
-    collect_until(:turn_end)
-
-    assert_receive {:conn, :turn, new, {:turn, next_id, context}}
-    assert Helyx.Message.text(List.last(context.messages)) == done(id)
-    send(new, {:finish, next_id})
-    assert user_texts(collect_until(:turn_end)) == ["three", done(id)]
-    assert queue(session) == counts(0, 0, 0)
-  end
-
-  # #587: a compaction takes no end, so a give-back in its turn holds.
-  test "an end given back by a late answer in a compaction turn holds", %{core: core} do
-    %{session: session, run: run, id: id} = started(core)
-    :ok = Session.set_model(session, "conn/steer_hold")
-    :ok = Session.prompt(session, "two")
-    assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
-    collect_until(:message_update)
-    finish(session, run)
-    assert_receive {:held, from}
-    send(proc, {:finish, turn_id})
-    collect_until(:turn_end)
-
-    :ok = Session.compact(session)
-    assert_receive {:conn, :compact, ^proc, {:compact, compact_id, _}}
-    send(proc, {:answer, from, :ok})
-
-    send(
-      proc,
-      {:batch, [{:event, compact_id, {:compaction, 300, 40}}, {:event, compact_id, @done}]}
-    )
-
-    assert List.last(collect_until(:turn_end)).data == %{outcome: :done}
-    assert queue(session) == counts(0, 1, 0)
-    refute_received {:helyx_event, %Event{type: :turn_start}}
-    assert_next_prompt_takes(session, done(id))
-  end
-
-  test "an end whose steer gets an error answer and no user_message goes back held, with no notice",
-       %{core: core} do
-    %{session: session, run: run, id: id} = started(core)
-    :ok = Session.set_model(session, "conn/steer_error")
-    :ok = Session.prompt(session, "two")
-    assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
-    collect_until(:message_update)
-
-    finish(session, run)
-    send(proc, {:finish, turn_id})
-    events = collect_until(:turn_end)
-    refute Enum.any?(events, &(&1.type == :steer_unconfirmed))
-    assert queue(session) == counts(0, 1, 0)
-    refute_received {:helyx_event, %Event{type: :turn_start}}
-    assert_next_prompt_takes(session, done(id))
-  end
-
-  # The next prompt sends the held end, unchanged, after its own text.
-  defp assert_next_prompt_takes(session, ended) do
-    :ok = Session.prompt(session, "three")
-    assert_receive {:conn, :turn, next, {:turn, next_id, context}}
-    assert Helyx.Message.text(List.last(context.messages)) == ended
-    send(next, {:finish, next_id})
-    assert user_texts(collect_until(:turn_end)) == ["three", ended]
   end
 
   # Opens each gate of the turn and collects its events until `turn_end`.
@@ -422,48 +134,260 @@ defmodule Helyx.Session.BackgroundDeliveryTest do
         send(stream, :go)
         drive(events)
 
-      {:helyx_event, %Event{type: :turn_end} = event} ->
-        Enum.reverse([event | events])
+      {:helyx_event, %Event{type: :turn_end} = e} ->
+        Enum.reverse([e | events])
 
-      {:helyx_event, event} ->
-        drive([event | events])
+      {:helyx_event, e} ->
+        drive([e | events])
     after
       wait_ms() -> flunk("no turn_end")
     end
   end
 
+  defp unconfirm_steer(:provider_down, s, proc, tid) do
+    assert_receive {:held, _from}
+    send(proc, {:finish, tid})
+    collect_until(:turn_end)
+    refute_received {:helyx_event, %Event{type: :turn_start}}
+
+    with_trace(Session.pid(s), fn pid ->
+      send(proc, :stop)
+      assert_receive {:trace, ^pid, :receive, {:provider_down, ^proc, _reason}}
+    end)
+  end
+
+  # #587: a compaction takes no end, so a late steer answer during compaction holds.
+  defp unconfirm_steer(:late_in_compaction, s, proc, tid) do
+    assert_receive {:held, from}
+    send(proc, {:finish, tid})
+    collect_until(:turn_end)
+
+    outcome =
+      run_compact(s, fn ^proc, cid ->
+        send(proc, {:answer, from, :ok})
+        send(proc, compact_done(cid))
+      end)
+
+    assert outcome == %{outcome: :done}
+  end
+
+  # Steer error with no user_message goes back held with no steer_unconfirmed notice.
+  defp unconfirm_steer(:steer_error, _s, proc, tid) do
+    send(proc, {:finish, tid})
+    refute Enum.any?(collect_until(:turn_end), &(&1.type == :steer_unconfirmed))
+  end
+
+  # #591: a run counts as running from its start answer to its end; its end
+  # then waits until the turn that it opens takes it.
+  test "idle end opens a turn, tracks counts, and counts down on crash",
+       %{core: core, gate: gate} do
+    %{session: s, run: run, id: id, ref: ref, events: start_events} = started(core, gate)
+    assert queue_counts(start_events) == [counts(1, 0, 0)]
+    assert queue(s) == counts(1, 0, 0)
+
+    send(run, :go)
+    events = collect_until(:turn_end)
+    assert [:queue_update, :turn_start | _] = Enum.map(events, & &1.type)
+    assert queue_counts(events) == [counts(0, 0, 1), counts(0, 0, 0)]
+    assert user_texts(events) == [done(id)]
+    assert final_text(events) == "hello|" <> done(id)
+    # The end is marked by its origin, not by its text (#649).
+    assert [%{kind: :background, id: ^id}] = user_origins(events)
+    close_session(s, ref)
+
+    %{run: run} = started(core, gate)
+    Process.exit(run, :kill)
+    assert queue_counts(collect_until(:turn_end)) == [counts(0, 0, 1), counts(0, 0, 0)]
+  end
+
+  # #595, ADR 0014 invariant 4: an abort revokes the lease of the turn's
+  # background runs. The run ends, and its end joins no later turn.
+  test "abort revokes the turn's background run and leaves no end for later turns",
+       %{core: core, gate: gate} do
+    {:ok, s} = Session.start(core, model: "conn/tools")
+    {:ok, _, _} = Session.subscribe(s)
+    :ok = Session.prompt(s, "hello")
+    assert_receive {:conn, :turn, proc, {:turn, turn_id, _}}
+    # The call starts while the turn is open: the provider does not end it.
+    send(proc, {:tool_request, turn_id, "bg", "background", %{"gate" => gate}})
+    assert_receive {:waiting, run}
+    assert_receive {:conn, :tool_result, ^proc, {:tool_result, _, "bg", {:ok, start}}}
+    [_, id] = Regex.run(~r/\A<background id="(\S+)"/, start)
+    assert queue(s) == counts(1, 0, 0)
+
+    ref = Process.monitor(run)
+    :ok = Session.abort(s)
+    assert_receive {:DOWN, ^ref, :process, ^run, _reason}
+    events = collect_until(:turn_end)
+    refute Enum.any?(messages(events), &match?(%{origin: %{id: ^id}}, &1))
+    # The run's count went with it, so no client sees a run that is gone.
+    assert queue(s) == counts(0, 0, 0)
+    :ok = Session.prompt(s, "next")
+    assert user_texts(finish_conn_turn("next")) == ["next"]
+  end
+
+  # #587, #591: a held end keeps its place among the 16 until a turn takes it,
+  # and is reported in queue_update and the snapshot so print mode does not wait.
+  test "hold after abort or compaction: ends wait without waking and join next turn",
+       %{core: core, gate: gate} do
+    held = counts(0, 1, 0)
+
+    assert_held = fn s, run, label ->
+      actual = finish(s, run)
+      assert actual == held, "#{label}: expected held queue, got #{inspect(actual)}"
+      assert_receive {:helyx_event, %Event{type: :queue_update, data: ^held}}
+      refute_received {:helyx_event, %Event{type: :turn_start}}
+    end
+
+    %{session: s, run: run, id: id, ref: ref} = started(core, gate)
+    :ok = Session.abort(s)
+    assert_held.(s, run, :after_abort)
+
+    events =
+      trace_taken(s, id, fn ->
+        :ok = Session.prompt(s, "next")
+        collect_until(:turn_end)
+      end)
+
+    assert Enum.count(events, &(&1.type == :turn_start)) == 1
+    assert user_texts(events) == ["next", done(id)]
+    assert queue_counts(events) == [counts(0, 0, 1), counts(0, 0, 0)]
+    close_session(s, ref)
+
+    # A compaction does not end an existing hold; a failed compaction sets it.
+    for {label, abort?, reply_fn, expected_outcome} <- [
+          {:keeps_hold, true, &compact_done/1, :done},
+          {:failed_sets_hold, false, &{:event, &1, @done}, :error}
+        ] do
+      %{session: s, run: run, ref: ref} = started(core, gate)
+      if abort?, do: :ok = Session.abort(s)
+      :ok = Session.set_model(s, "conn/hang")
+      outcome = run_compact(s, &send(&1, reply_fn.(&2)))
+
+      assert outcome.outcome == expected_outcome,
+             "#{label}: expected #{expected_outcome}, got #{inspect(outcome)}"
+
+      assert_held.(s, run, label)
+      close_session(s, ref)
+    end
+  end
+
+  test "an end during a turn steers the provider, waiting if steer slots are full",
+       %{core: core, gate: gate} do
+    %{session: s, run: run, id: id, ref: ref, stream: stream} = start_in_turn(core, gate, :gate)
+    steer_run(s, run, :ok)
+    # #591: the sent end counts as waiting until its user_message.
+    assert queue(s) == counts(0, 0, 1)
+
+    events =
+      trace_taken(s, id, fn ->
+        send(stream, :go)
+        assert_receive {:waiting, stream}
+        send(stream, :go)
+        collect_until(:turn_end)
+      end)
+
+    assert Enum.count(events, &(&1.type == :turn_start)) == 1
+    assert user_texts(events) == ["two", done(id)]
+    assert [%{kind: :user}, %{kind: :background, id: ^id}] = user_origins(events)
+    close_session(s, ref)
+
+    # An end that waits for steer room goes in the same turn once a steer frees its place.
+    %{session: s, run: run, id: id, stream: stream} = start_in_turn(core, gate, :gate)
+
+    with_trace(Session.pid(s), fn pid ->
+      for n <- 1..32, do: :ok = Session.steer(s, "s#{n}")
+
+      for _ <- 1..32,
+          do: assert_receive({:trace, ^pid, :receive, {:provider_reply, _, :steer, :ok}})
+    end)
+
+    assert finish(s, run) == counts(0, 0, 1)
+    send(stream, :go)
+    assert List.last(user_texts(drive([]))) == done(id)
+  end
+
+  test "a rejected steer end waits for the next turn and is not re-sent in its turn",
+       %{core: core, gate: gate} do
+    %{session: s, run: run, id: id, proc: proc, turn_id: tid} =
+      start_in_turn(core, gate, "conn/steer_reject")
+
+    steer_run(s, run, :rejected)
+    assert queue(s) == counts(0, 0, 1)
+    assert_receive {:conn, :steer, ^proc, _request}
+    refute_received {:conn, :steer, _, _}
+    send(proc, {:finish, tid})
+    collect_until(:turn_end)
+    finish_conn_turn(done(id))
+  end
+
+  test "unconfirmed steer ends return held without waking and join the next prompt",
+       %{core: core, gate: gate} do
+    for {label, model} <- [
+          {:provider_down, "conn/steer_hold"},
+          {:late_in_compaction, "conn/steer_hold"},
+          {:steer_error, "conn/steer_error"}
+        ] do
+      %{session: s, run: run, id: id, ref: ref, proc: proc, turn_id: tid} =
+        start_in_turn(core, gate, model)
+
+      finish(s, run)
+      unconfirm_steer(label, s, proc, tid)
+      ended = done(id)
+      actual = queue(s)
+      assert actual == counts(0, 1, 0), "#{label}: expected held queue, got #{inspect(actual)}"
+      refute_received {:helyx_event, %Event{type: :turn_start}}
+      :ok = Session.prompt(s, "three")
+      assert user_texts(finish_conn_turn(ended)) == ["three", ended]
+      close_session(s, ref)
+    end
+  end
+
+  # #587: the turn that prepares takes the given-back end, so no hold outlasts it.
+  test "an end given back by an old provider while a turn prepares joins without holding",
+       %{core: core, gate: gate} do
+    %{session: s, run: run, id: id, proc: old, turn_id: tid} =
+      start_in_turn(core, gate, "conn/steer_hold")
+
+    finish(s, run)
+    assert_receive {:held, _from}
+    :ok = Session.follow_up(s, "three")
+    pid = Session.pid(s)
+    :erlang.suspend_process(pid)
+    send(old, {:finish, tid})
+    send(old, :stop)
+    # Before its `:DOWN` of `old`, the session could send the next turn to it.
+    await_down(pid, old, "the session to get the end of the old process")
+    :erlang.resume_process(pid)
+    collect_until(:turn_end)
+    assert user_texts(finish_conn_turn(done(id))) == ["three", done(id)]
+    assert queue(s) == counts(0, 0, 0)
+  end
+
   @tag :tmp_dir
-  test "a resume gives each run that was live at the stop a lost end, held for the next turn",
-       %{core: core, tmp_dir: dir} do
-    %{session: session, id: id} = started(core, sessions_dir: dir)
-    stop_session(session, &GenServer.stop/1)
+  test "stop deletes the 0o700 background folder and resume gives live runs a held lost end",
+       %{core: core, gate: gate, tmp_dir: dir} do
+    %{session: s, id: id, path: path, ref: ref} = started(core, gate, sessions_dir: dir)
+    bg_dir = Path.dirname(path)
+    assert File.dir?(bg_dir)
+    assert %File.Stat{mode: mode} = File.stat!(bg_dir)
+    assert Bitwise.band(mode, 0o777) == 0o700
+    close_session(s, ref)
+    refute File.exists?(bg_dir)
 
     {:ok, resumed, _} = Session.resume(core, sessions_dir: dir)
     # #591: a lost run is not live, so it does not count as running.
-    assert {:ok, %{queue: queue}, _} = Session.subscribe(resumed)
+    assert {:ok, %{queue: queue}, resumed_ref} = Session.subscribe(resumed)
     assert queue == counts(0, 1, 0)
     :ok = Session.prompt(resumed, "again")
-
     events = collect_until(:turn_end)
     assert Enum.count(events, &(&1.type == :turn_start)) == 1
     assert ["again", lost] = user_texts(events)
     assert String.starts_with?(lost, ~s(<background id="#{id}" status="lost">\n))
 
     # Once it joined a turn, the lost end is a user message of the file.
-    stop_session(resumed, &GenServer.stop/1)
+    close_session(resumed, resumed_ref)
     {:ok, again, _} = Session.resume(core, sessions_dir: dir)
-    {:ok, snapshot, _} = Session.subscribe(again)
-    assert Background.lost(snapshot.messages) == []
-  end
-
-  test "the stop of the session deletes its background folder", %{core: core} do
-    %{session: session, path: path} = started(core)
-    dir = Path.dirname(path)
-    assert File.dir?(dir)
-    assert %File.Stat{mode: mode} = File.stat!(dir)
-    assert Bitwise.band(mode, 0o777) == 0o700
-
-    stop_session(session, &GenServer.stop/1)
-    refute File.exists?(dir)
+    assert Background.lost(snapshot(again).messages) == []
   end
 end
