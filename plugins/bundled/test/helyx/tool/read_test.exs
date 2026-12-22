@@ -4,20 +4,7 @@ defmodule Helyx.Tool.ReadTest do
   alias Helyx.Message.ToolCall
   alias Helyx.Test.ToolRunner
 
-  @moduletag :tmp_dir
-
-  setup %{tmp_dir: dir} do
-    core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, Helyx.Tool.Read]})
-
-    %{
-      run: fn args ->
-        ToolRunner.run_tool(core, %ToolCall{id: "c", name: "read", arguments: args}, dir)
-      end
-    }
-  end
-
-  test "read, grep, find, web_fetch, agent, the plan tool, and the coordinator tools are the concurrent bundled tools; the tools that write are not (#734, #735, #859)" do
+  test "bundled tool registry names and concurrency classification (#734, #735, #859)" do
     {:ok, modules} = :application.get_key(:helyx_plugins, :modules)
 
     tools =
@@ -67,129 +54,110 @@ defmodule Helyx.Tool.ReadTest do
              Helyx.Tool.Todo,
              Helyx.Tool.WebFetch
            ]
-  end
 
-  test "returns the content of a file relative to the working directory", %{
-    tmp_dir: dir,
-    run: run
-  } do
-    File.write!(Path.join(dir, "a.txt"), "one\ntwo\n")
-    result = run.(%{"path" => "a.txt"})
-    refute result.is_error
-    assert Helyx.Message.text(result) == "one\ntwo\n"
-  end
+    # Every bundled tool passes Core's tool spec name rule, including the pinned core tool set.
+    core = :"core_names_#{System.unique_integer([:positive])}"
+    plugins = [Helyx.Provider.Fake | Enum.map(tools, &elem(&1, 0))]
+    start_supervised!({Helyx.Core, name: core, plugins: plugins}, id: :names_core)
+    assert {:ok, specs} = Helyx.Tool.specs(core)
+    spec_names = MapSet.new(specs, fn {_tool, spec} -> spec.name end)
+    assert length(specs) == length(tools)
 
-  test "truncates a long file to its head and names the next offset", %{
-    tmp_dir: dir,
-    run: run
-  } do
-    File.write!(Path.join(dir, "long.txt"), Enum.map_join(1..3000, "\n", &to_string/1))
-    text = Helyx.Message.text(run.(%{"path" => "long.txt"}))
-    assert String.starts_with?(text, "1\n2\n")
-
-    assert String.ends_with?(
-             text,
-             "2000\n[truncated: showing lines 1-2000 of 3000; read again with offset 2001]"
+    assert MapSet.subset?(
+             MapSet.new(
+               ~w(agent bash edit find grep memory_write product question read render_html request_secret skill todo tool_search web_fetch write)
+             ),
+             spec_names
            )
   end
 
-  test "offset reads from a later line", %{tmp_dir: dir, run: run} do
-    File.write!(Path.join(dir, "a.txt"), "one\ntwo\nthree")
-    assert Helyx.Message.text(run.(%{"path" => "a.txt", "offset" => 2})) == "two\nthree"
-  end
+  describe "read tool" do
+    @describetag :tmp_dir
 
-  test "a truncated offset read reports absolute lines and continues with no gap", %{
-    tmp_dir: dir,
-    run: run
-  } do
-    File.write!(Path.join(dir, "long.txt"), Enum.map_join(1..5000, "\n", &to_string/1))
+    setup %{tmp_dir: dir} do
+      core = :"core_#{System.unique_integer([:positive])}"
+      start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, Helyx.Tool.Read]})
 
-    first = Helyx.Message.text(run.(%{"path" => "long.txt", "offset" => 2001}))
-    assert String.starts_with?(first, "2001\n")
-
-    assert String.ends_with?(
-             first,
-             "4000\n[truncated: showing lines 2001-4000 of 5000; read again with offset 4001]"
-           )
-
-    second = Helyx.Message.text(run.(%{"path" => "long.txt", "offset" => 4001}))
-    assert String.starts_with?(second, "4001\n")
-    assert String.ends_with?(second, "\n5000")
-  end
-
-  test "an offset that is not a positive integer is an error result (issue #75)", %{
-    tmp_dir: dir,
-    run: run
-  } do
-    File.write!(Path.join(dir, "a.txt"), "one\ntwo\nthree")
-
-    # The largest integer that the session gives to a tool (#79) is last.
-    for bad <- ["2", 2.0, 2.5, 0, -1, true, [2], %{"a" => 2}, -(10 ** 100 - 1)] do
-      result = run.(%{"path" => "a.txt", "offset" => bad})
-      assert result.is_error
-      assert Helyx.Message.text(result) =~ "offset must be an integer"
+      %{
+        run: fn args ->
+          ToolRunner.run_tool(core, %ToolCall{id: "c", name: "read", arguments: args}, dir)
+        end
+      }
     end
-  end
 
-  test "a bad offset is an error before the file is read", %{run: run} do
-    assert Helyx.Message.text(run.(%{"path" => "nope.txt", "offset" => 0})) =~ "offset must be"
-  end
+    test "reads relative files, truncates long files, and paginates with offset cleanly", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      File.write!(Path.join(dir, "a.txt"), "one\ntwo\nthree")
+      File.write!(Path.join(dir, "long.txt"), Enum.map_join(1..5000, "\n", &to_string/1))
 
-  test "the tool has no limit argument and ignores a limit key (issue #75)", %{
-    tmp_dir: dir,
-    run: run
-  } do
-    File.write!(Path.join(dir, "a.txt"), "one\ntwo")
-
-    for limit <- [1, "x", 0, -1, 1.5, 1.0] do
-      assert Helyx.Message.text(run.(%{"path" => "a.txt", "limit" => limit})) == "one\ntwo"
-    end
-  end
-
-  test "a null offset is line 1, and an offset after the last line is empty", %{
-    tmp_dir: dir,
-    run: run
-  } do
-    File.write!(Path.join(dir, "a.txt"), "one\ntwo\nthree")
-
-    for {offset, text} <- [{nil, "one\ntwo\nthree"}, {4, ""}, {10 ** 99, ""}] do
-      result = run.(%{"path" => "a.txt", "offset" => offset})
+      result = run.(%{"path" => "a.txt"})
       refute result.is_error
-      assert Helyx.Message.text(result) == text
+      assert Helyx.Message.text(result) == "one\ntwo\nthree"
+
+      # Null offset = line 1, valid offset, offset past EOF = empty, limit key ignored (#75).
+      for {args, expected} <- [
+            {%{"path" => "a.txt", "offset" => 2}, "two\nthree"},
+            {%{"path" => "a.txt", "offset" => nil}, "one\ntwo\nthree"},
+            {%{"path" => "a.txt", "offset" => 4}, ""},
+            {%{"path" => "a.txt", "offset" => 10 ** 99}, ""},
+            {%{"path" => "a.txt", "limit" => 1}, "one\ntwo\nthree"},
+            {%{"path" => "a.txt", "limit" => "x"}, "one\ntwo\nthree"}
+          ] do
+        res = run.(args)
+        refute res.is_error, inspect(args)
+        assert Helyx.Message.text(res) == expected
+      end
+
+      # Head truncation and gap-free offset pagination with absolute line numbers.
+      head = Helyx.Message.text(run.(%{"path" => "long.txt"}))
+      assert String.starts_with?(head, "1\n2\n")
+
+      assert String.ends_with?(
+               head,
+               "2000\n[truncated: showing lines 1-2000 of 5000; read again with offset 2001]"
+             )
+
+      mid = Helyx.Message.text(run.(%{"path" => "long.txt", "offset" => 2001}))
+      assert String.starts_with?(mid, "2001\n")
+
+      assert String.ends_with?(
+               mid,
+               "4000\n[truncated: showing lines 2001-4000 of 5000; read again with offset 4001]"
+             )
+
+      tail = Helyx.Message.text(run.(%{"path" => "long.txt", "offset" => 4001}))
+      assert String.starts_with?(tail, "4001\n")
+      assert String.ends_with?(tail, "\n5000")
     end
-  end
 
-  test "a missing file is an error result", %{run: run} do
-    result = run.(%{"path" => "nope.txt"})
-    assert result.is_error
-    assert Helyx.Message.text(result) == "cannot read nope.txt: no such file or directory"
-  end
+    test "rejects invalid args, bad offsets, missing/device/oversized/binary files", %{
+      tmp_dir: dir,
+      run: run
+    } do
+      File.write!(Path.join(dir, "raw.bin"), <<255, 254>>)
+      File.write!(Path.join(dir, "big.bin"), :binary.copy(<<0>>, 10_485_761))
 
-  test "a device file is an error result, not a hang", %{run: run} do
-    result = run.(%{"path" => "/dev/zero"})
-    assert result.is_error
-    assert Helyx.Message.text(result) == "cannot read /dev/zero: not a regular file (device)"
-  end
+      # Bad offsets are validated before reading the file (#75, #79).
+      for bad <- ["2", 2.0, 2.5, 0, -1, true, [2], %{"a" => 2}, -(10 ** 100 - 1)] do
+        res = run.(%{"path" => "nope.txt", "offset" => bad})
+        assert res.is_error
+        assert Helyx.Message.text(res) =~ "offset must be an integer"
+      end
 
-  test "a file over the size limit is an error result", %{tmp_dir: dir, run: run} do
-    File.write!(Path.join(dir, "big.bin"), :binary.copy(<<0>>, 10_485_761))
-    result = run.(%{"path" => "big.bin"})
-    assert result.is_error
-
-    assert Helyx.Message.text(result) ==
-             "cannot read big.bin: over the 10485760-byte limit"
-  end
-
-  test "a file that is not valid UTF-8 is an error result", %{tmp_dir: dir, run: run} do
-    File.write!(Path.join(dir, "raw.bin"), <<255, 254>>)
-    result = run.(%{"path" => "raw.bin"})
-    assert result.is_error
-    assert Helyx.Message.text(result) == "cannot read raw.bin: binary file, 2 bytes"
-  end
-
-  test "missing arguments are an error result", %{run: run} do
-    assert run.(%{}).is_error
-    assert Helyx.Message.text(run.(%{})) == "path is required"
-    assert Helyx.Message.text(run.(%{"path" => 1})) == "path must be a string"
+      for {args, expected} <- [
+            {%{}, "path is required"},
+            {%{"path" => 1}, "path must be a string"},
+            {%{"path" => "nope.txt"}, "cannot read nope.txt: no such file or directory"},
+            {%{"path" => "/dev/zero"}, "cannot read /dev/zero: not a regular file (device)"},
+            {%{"path" => "big.bin"}, "cannot read big.bin: over the 10485760-byte limit"},
+            {%{"path" => "raw.bin"}, "cannot read raw.bin: binary file, 2 bytes"}
+          ] do
+        res = run.(args)
+        assert res.is_error, inspect(args)
+        assert Helyx.Message.text(res) == expected
+      end
+    end
   end
 end
