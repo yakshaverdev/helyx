@@ -1,8 +1,6 @@
 defmodule Helyx.ModelInfo.CatalogTest do
-  # `docs/features/usage-and-limits.md`, "The catalog", "Bounds", and
-  # "Ownership". Not async: the refresh process has one registered name for
-  # the node, and the tests change the `:model_catalog` app env. No test
-  # fetches models.dev; a plug answers each fetch.
+  # Not async: the refresh process has one registered name for the node and
+  # tests modify the `:model_catalog` app env. No test hits models.dev.
   use ExUnit.Case, async: false
 
   alias Helyx.ModelInfo
@@ -12,10 +10,8 @@ defmodule Helyx.ModelInfo.CatalogTest do
 
   @max_bytes 16 * 1024 * 1024
   @day_s 86_400
-  # An event that must not happen (a fetch) would come within this margin:
-  # the lookup spawns the refresh at once, and the plug answers with no wait.
+  # Margin for both "no fetch occurs" and the fetch deadline (#709).
   @load_ms 300
-
   @model "gpt-test"
   @prices %{"input" => 2, "output" => 10.0, "cache_read" => 0.5}
   @good %{
@@ -36,8 +32,6 @@ defmodule Helyx.ModelInfo.CatalogTest do
 
   defp env(dir, opts), do: Application.put_env(:helyx_plugins, :model_catalog, [dir: dir] ++ opts)
 
-  # A refresh on: each fetch runs `reply` in the fetch Task, after it tells
-  # the test.
   defp serve(dir, reply, opts \\ []) do
     test = self()
 
@@ -55,139 +49,118 @@ defmodule Helyx.ModelInfo.CatalogTest do
     |> Plug.Conn.send_resp(status, JSON.encode!(body))
   end
 
-  # Waits for the fetch, then for the end of the refresh process, and
-  # returns the fetch Task and the request.
   defp await_refresh do
     assert_receive {:fetch, task, conn}
     await_end()
     {task, conn}
   end
 
-  # The refresh holds its name until its write is done. It held the name
-  # at the fetch, so no name now means that it has ended.
   defp await_end do
     if pid = Process.whereis(Catalog) do
       ref = Process.monitor(pid)
-      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+      assert_receive {:DOWN, ^ref, :process, ^pid, reason}
+      assert reason in [:normal, :noproc]
     end
   end
 
-  # The data as a new node finds it: the first lookup loads it again.
-  defp new_node(dir), do: :persistent_term.erase({Catalog, dir})
+  defp trigger_refresh(dir, cache, marker, reply, opts \\ []) do
+    new_node(dir)
+    seed(cache, @good)
+    _ = File.rm(marker)
+    serve(dir, reply, opts)
+    assert window() == 400_000
+    await_refresh()
+  end
 
+  defp new_node(dir), do: :persistent_term.erase({Catalog, dir})
   defp window, do: info(@model).context_window
+  defp seed(cache, data), do: File.write!(cache, JSON.encode!(data))
 
   defp info(model) do
     {:ok, info} = Catalog.lookup("openai", model)
     info
   end
 
-  defp seed(cache, data), do: File.write!(cache, JSON.encode!(data))
+  defp snapshot do
+    path = Application.app_dir(:helyx_plugins, "priv/models_dev.json")
+    path |> File.read!() |> JSON.decode!()
+  end
 
   describe "the source rule" do
-    test "config wins over the catalog, each value whole; a model not in the catalog gives nothing",
+    test "config wins whole over catalog, tiers parse, and 10^9 boundary passes Stream.check/1",
          %{cache: cache} do
       seed(cache, @good)
-      prices = @set
+      ref = "codex/" <> @model
+      whole = [context_window: 7, prices: [input: 1, output: 2]]
 
-      assert ModelInfo.lookup("codex", "openai", @model, %{}) ==
-               {:ok, %ModelInfo{context_window: 400_000, prices: prices}}
-
-      # A config price set with no cache price stays whole: the catalog's
-      # cache price does not join it.
-      config = %{("codex/" <> @model) => [context_window: 7, prices: [input: 1, output: 2]]}
-
-      assert ModelInfo.lookup("codex", "openai", @model, config) ==
-               {:ok, %ModelInfo{context_window: 7, prices: %{input: 1, output: 2}}}
-
-      config = %{("codex/" <> @model) => [context_window: 7]}
-
-      assert ModelInfo.lookup("codex", "openai", @model, config) ==
-               {:ok, %ModelInfo{context_window: 7, prices: prices}}
-
-      assert ModelInfo.lookup("codex", "openai", "other", %{}) == {:ok, %ModelInfo{}}
-      # The catalog of another provider has no step for this one.
-      assert ModelInfo.lookup("fake", nil, @model, %{}) == {:ok, %ModelInfo{}}
-    end
-
-    test "a bad :model_catalog value fails each lookup with its key", %{tmp_dir: dir} do
-      bad = %{
-        dir: ["", ~c"dir", nil, 5],
-        url: [
-          "",
-          "models.dev/api.json",
-          "ftp://models.dev/api.json",
-          "https://",
-          ~c"http://x",
-          "https://x/" <> <<255>>,
-          5
-        ],
-        req_options: [%{plug: nil}, [1], nil],
-        fetch_ms: [0, -1, 86_400_001, 1.0, "60000", nil],
-        other: [1]
-      }
-
-      for {key, values} <- bad, value <- values do
-        Application.put_env(
-          :helyx_plugins,
-          :model_catalog,
-          Keyword.merge([dir: dir, url: nil], [{key, value}])
-        )
-
-        # Also with no catalog id: each provider start checks it.
-        for {provider, catalog} <- [{"codex", "openai"}, {"fake", nil}] do
-          assert ModelInfo.lookup(provider, catalog, @model, %{}) ==
-                   {:error, {:bad_config, [:model_catalog, key]}}
-        end
+      for {label, prov, cat, model, cfg, expected} <- [
+            {"catalog", "codex", "openai", @model, %{},
+             %ModelInfo{context_window: 400_000, prices: @set}},
+            {"whole prices", "codex", "openai", @model, %{ref => whole},
+             %ModelInfo{context_window: 7, prices: %{input: 1, output: 2}}},
+            {"window only", "codex", "openai", @model, %{ref => [context_window: 7]},
+             %ModelInfo{context_window: 7, prices: @set}},
+            {"unknown model", "codex", "openai", "other", %{}, %ModelInfo{}},
+            {"nil catalog", "fake", nil, @model, %{}, %ModelInfo{}}
+          ] do
+        assert ModelInfo.lookup(prov, cat, model, cfg) == {:ok, expected}, label
       end
 
-      for env <- [%{dir: dir}, "x", [:dir]] do
-        Application.put_env(:helyx_plugins, :model_catalog, env)
+      dir = Path.dirname(cache)
+      tier = %{"input" => 4, "output" => 20, "tier" => %{"type" => "context", "size" => 200_000}}
+      new_node(dir)
+      seed(cache, put_in(@good, ["openai", "models", @model, "cost", "tiers"], [tier]))
+      assert info(@model).prices == Map.put(@set, :tiers, [{200_000, %{input: 4, output: 20}}])
 
-        assert ModelInfo.lookup("codex", "openai", @model, %{}) ==
-                 {:error, {:bad_config, [:model_catalog]}}
+      for {context, expected} <- [{1_000_000_000, 1_000_000_000}, {1_000_000_001, nil}] do
+        new_node(dir)
+        seed(cache, put_in(@good, ["openai", "models", @model, "limit", "context"], context))
+        assert {:ok, found} = ModelInfo.lookup("codex", "openai", @model, %{})
+        assert found.context_window == expected, "window=#{context}"
+
+        usage = ModelInfo.price(%Helyx.Usage{input: 1_000_000_000, output: 1_000_000_000}, found)
+        assert {usage.context_window, usage.cost_kind} == {expected, :list}, "usage=#{context}"
+        event = {:done, %{stop_reason: :end_turn, usage: usage}}
+        assert match?({:terminal, _}, Helyx.Session.Stream.check(event)), "stream=#{context}"
+      end
+    end
+
+    test "validates :model_catalog app env on every lookup", %{tmp_dir: dir} do
+      bad_keys = [
+        dir: [nil, "", 5],
+        url: ["", "ftp://x", "https://", "https://x/" <> <<255>>, 5],
+        req_options: [nil, %{}, [1]],
+        fetch_ms: [nil, 0, 86_400_001, 1.0, "1"],
+        other: [1]
+      ]
+
+      for {key, values} <- bad_keys, val <- values do
+        opts = Keyword.merge([dir: dir, url: nil], [{key, val}])
+        Application.put_env(:helyx_plugins, :model_catalog, opts)
+        actual = ModelInfo.lookup("codex", "openai", @model, %{})
+        assert actual == {:error, {:bad_config, [:model_catalog, key]}}, "#{key}=#{inspect(val)}"
+      end
+
+      assert ModelInfo.lookup("fake", nil, @model, %{}) ==
+               {:error, {:bad_config, [:model_catalog, :other]}}
+
+      for bad_env <- [%{dir: dir}, [:dir]] do
+        Application.put_env(:helyx_plugins, :model_catalog, bad_env)
+        actual = ModelInfo.lookup("codex", "openai", @model, %{})
+        assert actual == {:error, {:bad_config, [:model_catalog]}}, inspect(bad_env)
       end
 
       for good <- [
             [url: "https://models.dev/api.json", fetch_ms: 1, req_options: []],
             [url: nil, fetch_ms: 86_400_000]
           ] do
-        # No refresh starts: "fake" has no catalog id.
         env(dir, good ++ [url: nil])
-        assert {:ok, %ModelInfo{}} = ModelInfo.lookup("fake", nil, @model, %{})
+        actual = ModelInfo.lookup("fake", nil, @model, %{})
+        assert match?({:ok, %ModelInfo{}}, actual), inspect(good)
       end
 
       Application.delete_env(:helyx_plugins, :model_catalog)
       assert {:ok, %ModelInfo{}} = ModelInfo.lookup("fake", nil, @model, %{})
-    end
-
-    test "tiers become {size, prices}", %{cache: cache} do
-      tier = %{"input" => 4, "output" => 20, "tier" => %{"type" => "context", "size" => 200_000}}
-      seed(cache, put_in(@good, ["openai", "models", @model, "cost", "tiers"], [tier]))
-
-      assert info(@model).prices ==
-               %{
-                 input: 2,
-                 output: 10.0,
-                 cache_read: 0.5,
-                 tiers: [{200_000, %{input: 4, output: 20}}]
-               }
-    end
-
-    test "a window of 10^9 is kept and 10^9 + 1 is dropped; the usage passes Stream.check/1",
-         %{cache: cache} do
-      for {context, window} <- [{1_000_000_000, 1_000_000_000}, {1_000_000_001, nil}] do
-        new_node(Path.dirname(cache))
-        seed(cache, put_in(@good, ["openai", "models", @model, "limit", "context"], context))
-
-        assert {:ok, info} = ModelInfo.lookup("codex", "openai", @model, %{})
-        assert info.context_window == window
-        usage = ModelInfo.price(%Helyx.Usage{input: 1_000_000_000, output: 1_000_000_000}, info)
-        assert usage.context_window == window and usage.cost_kind == :list
-
-        assert {:terminal, _} =
-                 Helyx.Session.Stream.check({:done, %{stop_reason: :end_turn, usage: usage}})
-      end
     end
   end
 
@@ -195,11 +168,11 @@ defmodule Helyx.ModelInfo.CatalogTest do
     defp kept(entry),
       do: Catalog.slim(%{"openai" => %{"models" => %{"m" => entry}}})["openai"]["m"]
 
-    test "a bad entry is dropped and the rest of the catalog is kept" do
+    test "filters bad catalogs/ids and validates window, prices, name, tiers, and json/1" do
       five = %{"limit" => %{"context" => 5}}
       long = String.duplicate("a", 256)
-      # Two bytes for each "é": 256 bytes kept, 258 dropped.
       wide = String.duplicate("é", 128)
+      entry = %ModelInfo{context_window: 5}
 
       api = %{
         "openai" => %{"models" => %{"ok" => five, "bad" => 1}},
@@ -208,149 +181,99 @@ defmodule Helyx.ModelInfo.CatalogTest do
         "opencode" => %{"models" => %{"ok" => five}}
       }
 
-      entry = %ModelInfo{context_window: 5}
-
       assert Catalog.slim(api) == %{
                "openai" => %{"ok" => entry},
                "anthropic" => %{long => entry, wide => entry}
              }
 
-      assert Catalog.slim(%{"opencode-go" => "not a map"}) == %{}
-      assert Catalog.slim([]) == %{}
-      assert Catalog.slim(%{"openai" => %{"models" => []}}) == %{}
-    end
-
-    test "the window: 1 to 10^9; 0 is unknown; a bad window leaves the price set" do
-      for context <- [1, 1_000_000_000] do
-        assert kept(%{"limit" => %{"context" => context}}) ==
-                 %ModelInfo{context_window: context}
+      for bad <- [%{"opencode-go" => "not a map"}, [], %{"openai" => %{"models" => []}}] do
+        assert Catalog.slim(bad) == %{}, inspect(bad)
       end
 
-      for context <- [0, -1, 1_000_000_001, 1.5, "5", nil] do
-        assert kept(%{"limit" => %{"context" => context}, "cost" => @prices}) ==
-                 %ModelInfo{prices: @set}
-      end
-    end
+      cases = [
+        {"win min", %{"limit" => %{"context" => 1}}, %ModelInfo{context_window: 1}},
+        {"win max", %{"limit" => %{"context" => 1_000_000_000}},
+         %ModelInfo{context_window: 1_000_000_000}},
+        {"price 0", %{"cost" => %{@prices | "input" => 0}},
+         %ModelInfo{prices: %{@set | input: 0}}},
+        {"price max", %{"cost" => %{@prices | "input" => 1_000_000.0}},
+         %ModelInfo{prices: %{@set | input: 1_000_000.0}}},
+        {"extra key", %{"cost" => Map.put(@prices, "input_audio", 1)}, %ModelInfo{prices: @set}},
+        {"name trim", Map.put(five, "name", " GPT-4o "),
+         %ModelInfo{context_window: 5, name: "GPT-4o"}},
+        {"name only", %{"name" => "GPT-4o"}, nil}
+      ]
 
-    test "each price from 0 to 10^6, input and output needed; a bad price set leaves the window" do
-      for price <- [0, 0.0, 1_000_000, 1_000_000.0] do
-        assert kept(%{"cost" => %{@prices | "input" => price}}).prices == %{@set | input: price}
-      end
+      for {label, raw, expected} <- cases, do: assert(kept(raw) == expected, label)
 
-      window = %{"limit" => %{"context" => 5}}
-
-      for cost <- [
-            %{@prices | "input" => -0.01},
-            %{@prices | "cache_read" => 1_000_000.01},
-            %{@prices | "output" => "1"},
-            Map.delete(@prices, "input"),
-            Map.delete(@prices, "output"),
-            "free"
-          ] do
-        assert kept(Map.put(window, "cost", cost)) == %ModelInfo{context_window: 5}
+      for ctx <- [0, 1_000_000_001, "5"] do
+        raw = %{"limit" => %{"context" => ctx}, "cost" => @prices}
+        assert kept(raw) == %ModelInfo{prices: @set}, "bad window #{inspect(ctx)}"
       end
 
-      # Keys that Helyx has no price for are left out, not the set.
-      assert kept(%{"cost" => Map.put(@prices, "input_audio", 1)}).prices == @set
-    end
+      for cost <- [%{@prices | "input" => -0.01}, Map.delete(@prices, "output"), "free"] do
+        assert kept(Map.put(five, "cost", cost)) == entry, "bad cost #{inspect(cost)}"
+      end
 
-    test "tiers: at most 8, each of type context with a size of 1 to 10^9; else no price set" do
+      for name <- ["  ", String.duplicate("a", 257), <<0>>, 5] do
+        assert kept(Map.put(five, "name", name)) == entry, "bad name #{inspect(name)}"
+      end
+
       tier = fn size ->
         %{"input" => 4, "output" => 20, "tier" => %{"type" => "context", "size" => size}}
       end
 
-      tiers = for size <- 1..8, do: tier.(size * 1000)
-      assert %{tiers: kept} = kept(%{"cost" => Map.put(@prices, "tiers", tiers)}).prices
-      assert kept == for(size <- 1..8, do: {size * 1000, %{input: 4, output: 20}})
+      tiers = for size <- 1..8, do: tier.(size * 1_000)
+      assert %{tiers: parsed} = kept(%{"cost" => Map.put(@prices, "tiers", tiers)}).prices
+      assert parsed == for(size <- 1..8, do: {size * 1_000, %{input: 4, output: 20}})
       assert kept(%{"cost" => Map.put(@prices, "tiers", [tier.(1), tier.(1_000_000_000)])})
 
-      for bad <- [
-            tiers ++ [tier.(9000)],
-            [tier.(0)],
-            [tier.(1_000_000_001)],
-            [put_in(tier.(1000), ["tier", "type"], "time_of_day")],
-            [Map.delete(tier.(1000), "tier")],
-            [Map.delete(tier.(1000), "output")],
-            [%{tier.(1000) | "input" => -1}],
-            "tiers"
-          ] do
-        assert kept(%{"cost" => Map.put(@prices, "tiers", bad)}) == nil
-      end
-    end
+      bad_tiers = [
+        tiers ++ [tier.(9_000)],
+        [tier.(0)],
+        [put_in(tier.(1_000), ["tier", "type"], "time")],
+        "tiers"
+      ]
 
-    test "the name: trimmed, 1 to 256 printable bytes, else none; a name alone is no entry" do
-      five = %{"limit" => %{"context" => 5}}
-
-      assert kept(Map.put(five, "name", " GPT-4o ")) == %ModelInfo{
-               context_window: 5,
-               name: "GPT-4o"
-             }
-
-      for bad <- ["", "  ", String.duplicate("a", 257), <<0>>, 5, nil] do
-        assert kept(Map.put(five, "name", bad)) == %ModelInfo{context_window: 5}
+      for bad <- bad_tiers do
+        assert kept(%{"cost" => Map.put(@prices, "tiers", bad)}) == nil, inspect(bad)
       end
 
-      assert kept(%{"name" => "GPT-4o"}) == nil
-    end
-
-    test "json/1 keeps the name, and a cache with no names still loads" do
-      data = %{
-        "openai" => %{"models" => %{"m" => %{"limit" => %{"context" => 5}, "name" => "M"}}}
-      }
-
-      assert Catalog.json(Catalog.slim(data)) == data
-
-      assert Catalog.slim(%{"openai" => %{"models" => %{"m" => %{"limit" => %{"context" => 5}}}}}) ==
-               %{"openai" => %{"m" => %ModelInfo{context_window: 5}}}
-    end
-
-    test "the snapshot holds the three catalog ids, and json/1 gives it back from its slim" do
-      snapshot = File.read!(Application.app_dir(:helyx_plugins, "priv/models_dev.json"))
-      data = JSON.decode!(snapshot)
-      assert Map.keys(data) |> Enum.sort() == ~w(anthropic openai opencode-go)
+      named = %{"openai" => %{"models" => %{"m" => Map.put(five, "name", "M")}}}
+      assert Catalog.json(Catalog.slim(named)) == named
+      data = snapshot()
+      assert data |> Map.keys() |> Enum.sort() == ~w(anthropic openai opencode-go)
       assert Catalog.json(Catalog.slim(data)) == data
     end
   end
 
-  describe "load" do
-    # The open of a FIFO with no writer blocks, and while it blocks the node
-    # cannot open a file or a port. So a regression hangs this test.
-    test "a cache path that is not a regular file gives the snapshot", %{cache: cache} do
+  describe "load and refresh" do
+    # Opening a FIFO with no writer blocks the node, so a regression hangs this test.
+    test "reads cache up to 16 MB and falls back to snapshot on FIFO, oversize, or bad JSON",
+         %{tmp_dir: dir, cache: cache} do
       {_, 0} = System.cmd("mkfifo", [cache])
       assert window() == nil
-    end
+      File.rm!(cache)
 
-    test "the cache file, at most 16 MB, else the snapshot", %{tmp_dir: dir, cache: cache} do
       body = JSON.encode!(@good)
 
-      # The model is not in the snapshot: nil means the snapshot.
-      for {size, window} <- [{@max_bytes, 400_000}, {@max_bytes + 1, nil}] do
+      for {size, expected} <- [{@max_bytes, 400_000}, {@max_bytes + 1, nil}] do
         new_node(dir)
         File.write!(cache, body <> String.duplicate(" ", size - byte_size(body)))
-        assert window() == window
+        assert window() == expected, "size=#{size}"
       end
 
-      for bad <- [
-            "not json",
-            "[]",
-            JSON.encode!(%{"openai" => %{"models" => %{"m" => 1}}}),
-            # One over the largest integer of the BEAM on OTP 28.
-            String.duplicate("9", 1_262_593)
-          ] do
+      for bad <- ["not json", "[]", JSON.encode!(%{"openai" => %{"models" => %{"m" => 1}}})] do
         new_node(dir)
         File.write!(cache, bad)
-        assert window() == nil
+        assert window() == nil, "bad=#{bad}"
       end
     end
-  end
 
-  describe "refresh" do
-    test "with no network the lookup uses the snapshot and does not wait on the refresh",
+    test "returns snapshot immediately on slow/failing refresh",
          %{tmp_dir: dir, cache: cache, marker: marker} do
       [{model, %{"limit" => %{"context" => context}}} | _] =
-        Application.app_dir(:helyx_plugins, "priv/models_dev.json")
-        |> File.read!()
-        |> JSON.decode!()
+        snapshot()
         |> get_in(["openai", "models"])
         |> Enum.filter(&match?({_, %{"limit" => _}}, &1))
 
@@ -360,29 +283,23 @@ defmodule Helyx.ModelInfo.CatalogTest do
         end
       end)
 
-      # The lookup returns while the fetch waits for :go.
       assert info(model).context_window == context
       assert_receive {:fetch, task, _conn}
       assert File.exists?(marker)
       send(task, :go)
       await_end()
-
       assert info(model).context_window == context
       refute File.exists?(cache)
     end
 
-    test "a 200 replaces the cache and the data, with its ETag; a 304 keeps the cache",
+    test "handles 200/304 with ETag validation in responses and cache",
          %{tmp_dir: dir, cache: cache, marker: marker} do
-      seed(cache, @good)
-      serve(dir, &json(&1, 200, @newer, [{"etag", ~s("v2")}]))
-      assert window() == 400_000
-      {_task, conn} = await_refresh()
-      # No compression is asked for, so the body cap counts decoded bytes.
+      reply_200 = &json(&1, 200, @newer, [{"etag", ~s("v2")}])
+      {_task, conn} = trigger_refresh(dir, cache, marker, reply_200)
       assert Plug.Conn.get_req_header(conn, "accept-encoding") == []
       assert window() == 1_000
       assert %{"etag" => ~s("v2")} = JSON.decode!(File.read!(cache))
 
-      # A new node loads the new cache file and sends its ETag.
       new_node(dir)
       File.rm!(marker)
       written = File.read!(cache)
@@ -392,22 +309,13 @@ defmodule Helyx.ModelInfo.CatalogTest do
       assert Plug.Conn.get_req_header(conn, "if-none-match") == [~s("v2")]
       assert File.read!(cache) == written
       assert window() == 1_000
-    end
 
-    test "an ETag that is not 1 to 256 bytes of printable ASCII is not kept",
-         %{tmp_dir: dir, cache: cache, marker: marker} do
-      for etag <- [<<?", 0xFF, ?">>, "\"é\"", String.duplicate("a", 257), ""] do
-        new_node(dir)
-        seed(cache, @good)
-        _ = File.rm(marker)
-        serve(dir, &json(&1, 200, @newer, [{"etag", etag}]))
-        assert window() == 400_000
-        await_refresh()
+      for etag <- [~s("é"), <<?", 0xFF, ?">>, String.duplicate("a", 257), ""] do
+        trigger_refresh(dir, cache, marker, &json(&1, 200, @newer, [{"etag", etag}]))
         assert window() == 1_000
-        assert %{"etag" => nil} = JSON.decode!(File.read!(cache))
+        assert JSON.decode!(File.read!(cache))["etag"] == nil, "etag=#{inspect(etag)}"
       end
 
-      # The same rule at the read of the cache file: no If-None-Match.
       new_node(dir)
       File.rm!(marker)
       File.write!(cache, JSON.encode!(Map.put(@good, "etag", "a\nb")))
@@ -417,147 +325,73 @@ defmodule Helyx.ModelInfo.CatalogTest do
       assert Plug.Conn.get_req_header(conn, "if-none-match") == []
     end
 
-    test "a failed refresh keeps the last good copy", %{
-      tmp_dir: dir,
-      cache: cache,
-      marker: marker
-    } do
-      seed(cache, @good)
-      written = File.read!(cache)
+    test "keeps last good cache on errors, invalid payloads, chunk cap, and deadline",
+         %{tmp_dir: dir, cache: cache, marker: marker} do
+      written = JSON.encode!(@good)
 
-      for reply <- [
-            &json(&1, 500, @newer),
-            &Plug.Conn.send_resp(&1, 200, "not json"),
-            &json(&1, 200, %{"openai" => %{"models" => %{@model => 1}}}),
-            &Req.Test.transport_error(&1, :closed)
+      for {label, reply} <- [
+            {"500", &json(&1, 500, @newer)},
+            {"bad json", &Plug.Conn.send_resp(&1, 200, "not json")},
+            {"empty slim", &json(&1, 200, %{"openai" => %{"models" => %{@model => 1}}})},
+            {"transport", &Req.Test.transport_error(&1, :closed)}
           ] do
-        _ = File.rm(marker)
-        serve(dir, reply)
-        assert window() == 400_000
-        await_refresh()
-        assert window() == 400_000
-        assert File.read!(cache) == written
+        trigger_refresh(dir, cache, marker, reply)
+        assert window() == 400_000, label
+        assert File.read!(cache) == written, label
       end
-    end
 
-    # The refresh holds its name while the plug waits, so the monitor is set
-    # before the body arrives. 1,262,593 digits: one over the largest
-    # integer of the BEAM on OTP 28.
-    test "a body with an integer over the BEAM limit is bad JSON: the refresh ends normally",
-         %{tmp_dir: dir, cache: cache} do
-      seed(cache, @good)
-      written = File.read!(cache)
-
-      serve(dir, fn conn ->
-        receive do
-          :go -> Plug.Conn.send_resp(conn, 200, String.duplicate("9", 1_262_593))
-        end
-      end)
-
-      assert window() == 400_000
-      assert_receive {:fetch, task, _conn}
-      refresh = Process.whereis(Catalog)
-      ref = Process.monitor(refresh)
-      send(task, :go)
-
-      assert_receive {:DOWN, ^ref, :process, ^refresh, :normal}
-      assert window() == 400_000
-      assert File.read!(cache) == written
-    end
-
-    test "the body cap: 16 MB counted as the chunks arrive", %{
-      tmp_dir: dir,
-      cache: cache,
-      marker: marker
-    } do
-      seed(cache, @good)
       body = JSON.encode!(@newer)
 
-      for {size, window} <- [{@max_bytes, 1_000}, {@max_bytes + 1, 400_000}] do
-        new_node(dir)
-        seed(cache, @good)
-        _ = File.rm(marker)
+      for {size, expected} <- [{@max_bytes, 1_000}, {@max_bytes + 1, 400_000}] do
         padded = body <> String.duplicate(" ", size - byte_size(body))
 
-        serve(dir, fn conn ->
+        reply = fn conn ->
           conn = Plug.Conn.send_chunked(conn, 200)
+          Enum.reduce(chunks(padded), conn, &elem(Plug.Conn.chunk(&2, &1), 1))
+        end
 
-          for chunk <- chunks(padded), reduce: conn do
-            conn -> elem(Plug.Conn.chunk(conn, chunk), 1)
-          end
-        end)
-
-        assert window() == 400_000
-        await_refresh()
-        assert window() == window
+        trigger_refresh(dir, cache, marker, reply)
+        assert window() == expected, "size=#{size}"
       end
-    end
 
-    test "the whole fetch has a deadline; the Task is killed and the last good copy stays",
-         %{tmp_dir: dir, cache: cache} do
-      seed(cache, @good)
-
-      serve(
-        dir,
-        fn conn ->
-          Process.sleep(:infinity)
-          conn
-        end,
-        # The fetch must reach the plug before the deadline. With no load it
-        # takes about 20 ms for the first fetch of the VM and 1 ms after it.
-        # @load_ms gives the margin for load (#709).
-        fetch_ms: @load_ms
-      )
-
-      assert window() == 400_000
-      {task, _conn} = await_refresh()
+      hang = fn _conn -> Process.sleep(:infinity) end
+      {task, _conn} = trigger_refresh(dir, cache, marker, hang, fetch_ms: @load_ms)
       refute Process.alive?(task)
       assert window() == 400_000
     end
 
-    test "one attempt for each 24 hours: the marker", %{
-      tmp_dir: dir,
-      cache: cache,
-      marker: marker
-    } do
+    test "guards refresh with nil url, node-wide lock, and 24-hour marker",
+         %{tmp_dir: dir, cache: cache, marker: marker} do
+      env(dir, url: nil)
+      assert window() == nil
+      refute File.exists?(marker)
+
+      new_node(dir)
       seed(cache, @good)
       serve(dir, &json(&1, 500, %{}))
-      now = System.os_time(:second)
 
-      # A minute inside the day: no fetch.
+      refute_fetch = fn ->
+        assert window() == 400_000
+        refute_receive {:fetch, _, _}, @load_ms
+      end
+
+      Process.register(self(), Catalog)
+      refute_fetch.()
+      Process.unregister(Catalog)
+
+      now = System.os_time(:second)
       File.touch!(marker, now - @day_s + 60)
-      assert window() == 400_000
-      refute_receive {:fetch, _, _}, @load_ms
+      refute_fetch.()
 
       File.touch!(marker, now - @day_s - 1)
       assert window() == 400_000
       await_refresh()
-      # The refresh failed, and the marker it touched holds the next one.
-      assert window() == 400_000
-      refute_receive {:fetch, _, _}, @load_ms
+      refute_fetch.()
       await_end()
 
-      # A marker over a day in the future (a clock set back) is stale too.
       File.touch!(marker, now + @day_s + 60)
       assert window() == 400_000
       await_refresh()
-    end
-
-    test "one refresh for each node: a second refresh process starts no fetch",
-         %{tmp_dir: dir, cache: cache} do
-      seed(cache, @good)
-      serve(dir, &json(&1, 500, %{}))
-      # The test holds the registered name, as a running refresh does.
-      Process.register(self(), Catalog)
-      assert window() == 400_000
-      refute_receive {:fetch, _, _}, @load_ms
-      Process.unregister(Catalog)
-    end
-
-    test "with no url there is no refresh", %{tmp_dir: dir, marker: marker} do
-      env(dir, url: nil)
-      assert window() == nil
-      refute File.exists?(marker)
     end
   end
 

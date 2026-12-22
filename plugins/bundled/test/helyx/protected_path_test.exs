@@ -5,147 +5,81 @@ defmodule Helyx.ProtectedPathTest do
 
   @moduletag :tmp_dir
 
-  describe "direct protected paths" do
-    test "rejects .git files in root or subdirectories", %{tmp_dir: dir} do
-      for rel <- [".git", "sub/.git", "a/b/c/.git"] do
-        assert {:error, msg} = ProtectedPath.check(Path.join(dir, rel)), rel
-        assert msg =~ ".git"
+  test "rejects protected .git, .helyx/safe_mode, traversal, and NUL paths", %{tmp_dir: dir} do
+    git_paths = ~w(
+      .git sub/.git a/b/c/.git sub/../.git/config
+      .git/hooks .git/hooks/pre-commit .git/hooks/nested/run
+      .git/config .git/config.worktree .git/commondir .git/gitdir
+      .GIT/hooks/pre-commit .Git/Config .git/HOOKS/post-merge
+      .git/worktrees/wt1/commondir .git/worktrees/wt1/gitdir
+      .git/worktrees/wt1/config .git/worktrees/wt1/config.worktree
+      .git/worktrees/wt1/hooks/post-checkout
+      .git/modules/sub/hooks .git/modules/sub/hooks/pre-commit
+      .git/modules/sub/config .git/modules/sub/config.worktree
+      .git/modules/sub/gitdir .git/modules/a/modules/b/hooks/pre-push
+    )
+
+    safe_mode_paths = ~w(
+      .helyx/safe_mode .helyx/SAFE_MODE .HELYX/Safe_Mode.tmp-99
+      .helyx/safe_mode.tmp-1234 .helyx/safe_mode.tmp-abc
+      nested/.helyx/safe_mode .helyx/worktrees/app/.helyx/safe_mode
+      .helyx/.helyx/safe_mode
+    )
+
+    for rel <- git_paths, do: assert_rejected(Path.join(dir, rel), ".git", rel)
+    for rel <- safe_mode_paths, do: assert_rejected(Path.join(dir, rel), "safe_mode", rel)
+    assert_rejected(Path.join(dir, "ok" <> <<0>> <> "x"), "NUL", "NUL byte")
+  end
+
+  test "rejects file and directory symlink bypasses and symlink loops", %{tmp_dir: dir} do
+    for sub <- [".git/hooks", ".helyx", "wt"], do: File.mkdir_p!(Path.join(dir, sub))
+    File.write!(Path.join(dir, ".git/config"), "[core]\n")
+    File.write!(Path.join(dir, ".helyx/safe_mode"), "safe\n")
+    File.write!(Path.join(dir, "wt/.git"), "gitdir: ../main/.git/worktrees/wt\n")
+
+    symlinks = [
+      {"cfg_link", ".git/config", ["cfg_link"], ".git"},
+      {"hook_link", ".git/hooks/pre-commit", ["hook_link"], ".git"},
+      {"wt_git_link", "wt/.git", ["wt_git_link"], ".git"},
+      {"sm_link", ".helyx/safe_mode", ["sm_link"], "safe_mode"},
+      {"hooks_link", ".git/hooks", ["hooks_link/pre-commit"], ".git"},
+      {"git_link", ".git", ~w(git_link git_link/config git_link/hooks/post-merge), ".git"},
+      {"helyx_link", ".helyx", ~w(helyx_link/safe_mode helyx_link/safe_mode.tmp-99), "safe_mode"}
+    ]
+
+    for {link, target, checks, substr} <- symlinks do
+      File.ln_s!(Path.join(dir, target), Path.join(dir, link))
+
+      for rel <- checks do
+        assert_rejected(Path.join(dir, rel), substr, "#{link} -> #{rel}")
       end
     end
 
-    test "rejects .git hooks, config, config.worktree, and gitdir across repos, worktrees, and submodules",
-         %{tmp_dir: dir} do
-      for rel <- [
-            ".git/hooks",
-            ".git/hooks/pre-commit",
-            ".git/hooks/nested/run",
-            ".git/config",
-            ".git/config.worktree",
-            ".git/commondir",
-            ".git/gitdir",
-            ".git/worktrees/wt1/commondir",
-            ".git/worktrees/wt1/gitdir",
-            ".GIT/hooks/pre-commit",
-            ".Git/Config",
-            ".git/HOOKS/post-merge",
-            ".git/worktrees/wt1/config",
-            ".git/worktrees/wt1/config.worktree",
-            ".git/worktrees/wt1/hooks/post-checkout",
-            ".git/modules/sub/hooks/pre-commit",
-            ".git/modules/sub/hooks",
-            ".git/modules/sub/config",
-            ".git/modules/sub/config.worktree",
-            ".git/modules/sub/gitdir",
-            ".git/modules/a/modules/b/hooks/pre-push"
-          ] do
-        assert {:error, msg} = ProtectedPath.check(Path.join(dir, rel)), rel
-        assert msg =~ ".git"
-      end
-    end
+    File.ln_s!("../.git/config", Path.join(dir, "wt/rel_cfg"))
+    assert_rejected(Path.join(dir, "wt/rel_cfg"), ".git", "relative symlink")
 
-    test "rejects .helyx/safe_mode and safe_mode.tmp-* markers", %{tmp_dir: dir} do
-      for rel <- [
-            ".helyx/safe_mode",
-            ".helyx/SAFE_MODE",
-            ".HELYX/Safe_Mode.tmp-99",
-            ".helyx/safe_mode.tmp-1234",
-            ".helyx/safe_mode.tmp-abc",
-            "nested/.helyx/safe_mode",
-            ".helyx/worktrees/app/.helyx/safe_mode",
-            ".helyx/.helyx/safe_mode"
-          ] do
-        assert {:error, msg} = ProtectedPath.check(Path.join(dir, rel)), rel
-        assert msg =~ "safe_mode"
-      end
-    end
+    {a, b} = {Path.join(dir, "loop_a"), Path.join(dir, "loop_b")}
+    File.ln_s!(b, a)
+    File.ln_s!(a, b)
+    assert_rejected(a, "symbolic links", "symlink loop")
+  end
 
-    test "rejects paths containing NUL bytes", %{tmp_dir: dir} do
-      assert {:error, msg} = ProtectedPath.check(Path.join(dir, "ok" <> <<0>> <> "x"))
-      assert msg =~ "NUL"
+  test "allows normal repository, config, github, and .helyx files", %{tmp_dir: dir} do
+    allowed = ~w(
+      .gitignore .gitattributes .gitmodules .github/workflows/ci.yml
+      .helyx/product.json .helyx/worktrees/wt1/lib/app.ex .helyx/safe_mode_docs.md
+      config/config.exs lib/hooks/pre_commit.ex docs/gitdir.md README.md
+    )
+
+    for rel <- allowed do
+      assert ProtectedPath.check(Path.join(dir, rel)) == :ok, rel
     end
   end
 
-  describe "symlink bypasses" do
-    test "rejects file symlinks pointing to protected paths (existing or dangling)", %{
-      tmp_dir: dir
-    } do
-      File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
-      File.mkdir_p!(Path.join(dir, ".helyx"))
-      File.write!(Path.join([dir, ".git", "config"]), "[core]\n")
-      File.write!(Path.join([dir, ".helyx", "safe_mode"]), "safe\n")
-
-      # Existing target symlink
-      config_link = Path.join(dir, "cfg_link")
-      File.ln_s!(Path.join([dir, ".git", "config"]), config_link)
-      assert {:error, _} = ProtectedPath.check(config_link)
-
-      # Dangling symlink to hook
-      hook_link = Path.join(dir, "hook_link")
-      File.ln_s!(Path.join([dir, ".git", "hooks", "pre-commit"]), hook_link)
-      assert {:error, _} = ProtectedPath.check(hook_link)
-
-      # Symlink to .git worktree file
-      wt_dir = Path.join(dir, "wt")
-      File.mkdir_p!(wt_dir)
-      File.write!(Path.join(wt_dir, ".git"), "gitdir: ../main/.git/worktrees/wt\n")
-      wt_git_link = Path.join(dir, "wt_git_link")
-      File.ln_s!(Path.join(wt_dir, ".git"), wt_git_link)
-      assert {:error, _} = ProtectedPath.check(wt_git_link)
-
-      # Symlink to .helyx/safe_mode
-      sm_link = Path.join(dir, "sm_link")
-      File.ln_s!(Path.join([dir, ".helyx", "safe_mode"]), sm_link)
-      assert {:error, _} = ProtectedPath.check(sm_link)
-    end
-
-    test "rejects directory symlinks traversing into protected paths", %{tmp_dir: dir} do
-      File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
-      File.mkdir_p!(Path.join(dir, ".helyx"))
-
-      hooks_link = Path.join(dir, "hooks_link")
-      File.ln_s!(Path.join([dir, ".git", "hooks"]), hooks_link)
-      assert {:error, _} = ProtectedPath.check(Path.join(hooks_link, "pre-commit"))
-
-      git_link = Path.join(dir, "git_link")
-      File.ln_s!(Path.join(dir, ".git"), git_link)
-      assert {:error, _} = ProtectedPath.check(git_link)
-      assert {:error, _} = ProtectedPath.check(Path.join(git_link, "config"))
-      assert {:error, _} = ProtectedPath.check(Path.join([git_link, "hooks", "post-merge"]))
-
-      helyx_link = Path.join(dir, "helyx_link")
-      File.ln_s!(Path.join(dir, ".helyx"), helyx_link)
-      assert {:error, _} = ProtectedPath.check(Path.join(helyx_link, "safe_mode"))
-      assert {:error, _} = ProtectedPath.check(Path.join(helyx_link, "safe_mode.tmp-99"))
-    end
-
-    test "rejects symlink loops instead of hanging or bypassing", %{tmp_dir: dir} do
-      a = Path.join(dir, "loop_a")
-      b = Path.join(dir, "loop_b")
-      File.ln_s!(b, a)
-      File.ln_s!(a, b)
-
-      assert {:error, msg} = ProtectedPath.check(a)
-      assert msg =~ "symbolic links"
-    end
-  end
-
-  describe "allowed paths" do
-    test "allows normal repository, config, github, and .helyx files", %{tmp_dir: dir} do
-      for rel <- [
-            ".gitignore",
-            ".gitattributes",
-            ".gitmodules",
-            ".github/workflows/ci.yml",
-            ".helyx/product.json",
-            ".helyx/worktrees/wt1/lib/app.ex",
-            ".helyx/safe_mode_docs.md",
-            "config/config.exs",
-            "lib/hooks/pre_commit.ex",
-            "docs/gitdir.md",
-            "README.md"
-          ] do
-        assert :ok == ProtectedPath.check(Path.join(dir, rel)), rel
-      end
-    end
+  defp assert_rejected(path, substr, label) do
+    result = ProtectedPath.check(path)
+    assert match?({:error, _}, result), "#{label}: expected error, got #{inspect(result)}"
+    {:error, msg} = result
+    assert msg =~ substr, "#{label}: expected #{inspect(substr)} in #{inspect(msg)}"
   end
 end
