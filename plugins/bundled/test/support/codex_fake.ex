@@ -223,7 +223,7 @@ defmodule Helyx.Test.CodexFake do
     {:ok, state} = connect(work)
     {_from, actions, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: messages}})
     {actions, state} = pump(Codex, state, actions, &turn_ended?/1)
-    if not match?({:stop, _}, List.last(actions)), do: close(state)
+    if match?({:stop, _}, List.last(actions)), do: Helyx.HarnessIO.stop(state), else: close(state)
     events(actions)
   end
 
@@ -231,7 +231,8 @@ defmodule Helyx.Test.CodexFake do
   def opening_stop(work, opts \\ []) do
     {:ok, state} = Codex.init("m", [], [cwd: work] ++ opts)
     {_from, actions, state} = turn_on(state)
-    {actions, _state} = pump(Codex, state, actions, &match?({:stop, _}, List.last(&1)))
+    {actions, state} = pump(Codex, state, actions, &match?({:stop, _}, List.last(&1)))
+    Helyx.HarnessIO.stop(state)
     List.last(actions)
   end
 

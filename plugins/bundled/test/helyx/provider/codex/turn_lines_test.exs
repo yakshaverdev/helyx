@@ -5,28 +5,79 @@ defmodule Helyx.Provider.Codex.TurnLinesTest do
   import Helyx.Test.CodexFake
   import Helyx.Test.HarnessDriver
 
-  alias Helyx.Message
+  alias Helyx.{HarnessIO, ProviderError}
   alias Helyx.Provider.Codex
 
   @moduletag :tmp_dir
   setup {Helyx.Test.CodexFake, :setup_fake}
 
-  test "a turn/start answer with both an error and a result stops the provider process",
-       %{bin: bin, work: work} do
-    initialize(bin, 1)
-    on(bin, 1, "thread/start", [j(%{id: "@", result: %{thread: thread(tid())}})])
-    on(bin, 1, "thread/inject_items", [j(%{id: "@", result: %{}})])
+  defp setup_turn(bin, n, :in_turn, lines), do: fresh(bin, n, tid(), lines)
 
-    on(bin, 1, "turn/start", [
-      j(%{id: "@", error: %{message: "boom"}, result: %{turn: %{id: "turn1"}}})
-    ])
+  defp setup_turn(bin, n, mode, lines) do
+    method = if mode == :interrupt, do: "turn/interrupt", else: "turn/start"
+    fresh(bin, n, tid(), [])
+    on(bin, n, method, lines)
+  end
 
+  defp with_codex(work, fun) do
     {:ok, state} = connect(work)
-    {turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-    {actions, _state} = pump(Codex, state, [], fn _ -> false end)
 
-    assert {:stop, {:malformed, "turn/start"}} = List.last(actions)
-    refute Enum.any?(actions, &match?({:reply, ^turn, _}, &1))
+    try do
+      fun.(state)
+    after
+      HarnessIO.finish(state)
+    end
+  end
+
+  defp pump_stop(work, mode \\ :in_turn) do
+    with_codex(work, fn state ->
+      {turn, actions, state} = turn_on(state)
+      {ref, state} = if mode == :interrupt, do: interrupt(state), else: {turn, state}
+      {actions, _state} = pump(Codex, state, actions, fn _ -> false end)
+      {ref, actions}
+    end)
+  end
+
+  defp interrupt(state) do
+    {from, [], state} = ask(state, {:interrupt, "t1"})
+    {from, state}
+  end
+
+  test "malformed turn and interrupt frames stop the provider without replying",
+       %{bin: bin, work: work} do
+    item = %{turnId: "turn1", item: %{type: "agentMessage", id: "msg_1", text: ""}}
+
+    bad_item =
+      j(%{
+        id: nil,
+        method: "item/started",
+        params: %{threadId: tid(), item: command("exec-1", %{status: "inProgress"})}
+      })
+
+    cases = [
+      {"error and result", :raw,
+       [j(%{id: "@", error: %{message: "boom"}, result: %{turn: %{id: "turn1"}}})], "turn/start"},
+      {"non-string turn/start id", :raw, [j(%{id: "@", result: %{turn: %{id: 7}}})],
+       "turn/start"},
+      {"nil turn/started id", :raw, [note(tid(), "turn/started", %{turn: %{id: nil}})],
+       "turn/started"},
+      {"item fields on turn/started", :in_turn, [note(tid(), "turn/started", item)],
+       "turn/started"},
+      {"item fields on turn/completed", :in_turn,
+       [note(tid(), "turn/completed", Map.put(item, :turn, %{id: "turn1", items: []}))],
+       "turn/completed"},
+      {"non-object interrupt error", :interrupt, [j(%{id: "@", error: "boom"})],
+       "turn/interrupt"},
+      {"item/started with request id", :interrupt,
+       [bad_item, j(%{id: "@", result: %{}}), turn_end(tid(), "interrupted")], "item/started"}
+    ]
+
+    for {{label, mode, lines, method}, n} <- Enum.with_index(cases, 1) do
+      setup_turn(bin, n, mode, lines)
+      {ref, actions} = pump_stop(work, mode)
+      assert List.last(actions) == {:stop, {:malformed, method}}, label
+      if mode != :in_turn, do: refute(Enum.any?(actions, &match?({:reply, ^ref, _}, &1)), label)
+    end
   end
 
   test "an answer with an id that is not due is dropped: the thread stays, and the turn ends",
@@ -41,147 +92,61 @@ defmodule Helyx.Provider.Codex.TurnLinesTest do
     ]
 
     fresh(bin, 1, tid(), late ++ reply(tid(), "Hi."))
-    {:ok, state} = connect(work)
-    {turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-    {actions, state} = pump(Codex, state, [], &turn_ended?/1)
 
-    assert {:reply, turn, :ok} in actions
-    assert {:event, "t1", {:done, _}} = List.last(actions)
-    assert state.thread == tid()
-    assert state.due == %{}
+    with_codex(work, fn state ->
+      {turn, _, state} = turn_on(state)
+      {actions, state} = pump(Codex, state, [], &turn_ended?/1)
+      assert {:reply, turn, :ok} in actions
+      assert {:event, "t1", {:done, _}} = List.last(actions)
+      assert state.thread == tid()
+      assert state.due == %{}
+    end)
   end
 
-  test "a turn line with the fields of an item line and not its own shape stops the provider process",
+  test "unexpected turn/started or premature turn/completed stops the provider",
        %{bin: bin, work: work} do
-    item = %{turnId: "turn1", item: %{type: "agentMessage", id: "msg_1", text: ""}}
+    setup_turn(bin, 1, :raw, [turn_end(tid(), "completed")])
 
-    cases = [
-      {note(tid(), "turn/started", item), "turn/started"},
-      {note(tid(), "turn/completed", Map.put(item, :turn, %{id: "turn1", items: []})),
-       "turn/completed"}
-    ]
+    assert {_turn, [{:event, "t1", {:resume_id, _, 0}}, {:stop, :turn_not_asked}]} =
+             pump_stop(work)
 
-    for {{line, method}, n} <- Enum.with_index(cases, 1) do
-      fresh(bin, n, tid(), [line])
-      {:ok, state} = connect(work)
-
-      {_turn, _, state} =
-        ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-
-      {actions, _state} = pump(Codex, state, [], fn _ -> false end)
-      assert {:stop, {:malformed, ^method}} = List.last(actions)
-    end
-  end
-
-  test "a turn/start answer or a turn/started with no string turn id stops the provider process",
-       %{bin: bin, work: work} do
-    cases = [
-      {[j(%{id: "@", result: %{turn: %{id: 7}}})], "turn/start"},
-      {[note(tid(), "turn/started", %{turn: %{id: nil}})], "turn/started"}
-    ]
-
-    for {{lines, method}, n} <- Enum.with_index(cases, 1) do
-      fresh(bin, n, tid(), [])
-      on(bin, n, "turn/start", lines)
-      {:ok, state} = connect(work)
-
-      {_turn, _, state} =
-        ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-
-      {actions, _state} = pump(Codex, state, [], fn _ -> false end)
-      assert {:stop, {:malformed, ^method}} = List.last(actions)
-    end
-  end
-
-  test "a turn/interrupt error that is not an object stops the provider process",
-       %{bin: bin, work: work} do
-    fresh(bin, 1, tid(), [])
-    on(bin, 1, "turn/interrupt", [j(%{id: "@", error: "boom"})])
-    {:ok, state} = connect(work)
-    {_turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-    {from, [], state} = ask(state, {:interrupt, "t1"})
-    {actions, _state} = pump(Codex, state, [], fn _ -> false end)
-    assert {:stop, {:malformed, "turn/interrupt"}} = List.last(actions)
-    refute Enum.any?(actions, &match?({:reply, ^from, _}, &1))
-  end
-
-  test "an item/started with a request id stops the provider process, and a pending interrupt gets no answer",
-       %{bin: bin, work: work} do
-    start =
-      j(%{
-        id: nil,
-        method: "item/started",
-        params: %{threadId: tid(), item: command("exec-1", %{status: "inProgress"})}
-      })
-
-    fresh(bin, 1, tid(), [])
-
-    on(bin, 1, "turn/interrupt", [
-      start,
-      j(%{id: "@", result: %{}}),
-      turn_end(tid(), "interrupted")
-    ])
-
-    {:ok, state} = connect(work)
-    {_turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-    {from, [], state} = ask(state, {:interrupt, "t1"})
-    {actions, _state} = pump(Codex, state, [], fn _ -> false end)
-
-    assert {:stop, {:malformed, "item/started"}} = List.last(actions)
-    refute Enum.any?(actions, &match?({:reply, ^from, _}, &1))
-  end
-
-  test "a turn that Helyx did not ask for stops the provider process", %{bin: bin, work: work} do
     other = note(tid(), "turn/started", %{turn: %{id: "turn9", status: "inProgress"}})
-    File.write!(Path.join(bin, "other"), other <> "\n")
-    fresh(bin, 1, tid(), reply(tid(), "ok"), ~s{sleep 0.2; cat "$d/other"\n})
+    lines_file(bin, "other", [other])
+    fresh(bin, 2, tid(), reply(tid(), "ok"), ~s{sleep 0.2; cat "$d/other"\n})
 
-    {:ok, state} = connect(work)
-    {_turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-    {actions, state} = pump(Codex, state, [], &turn_ended?/1)
-    assert {:event, "t1", {:done, _}} = List.last(actions)
-    assert {[{:stop, :turn_not_asked}], _state} = pump(Codex, state, [], fn _ -> false end)
-  end
-
-  test "an error answer to turn/start answers the turn with it", %{bin: bin, work: work} do
-    fresh(bin, 1, tid(), [])
-    on(bin, 1, "turn/start", [j(%{id: "@", error: %{code: -1, message: "busy"}})])
-    {:ok, state} = connect(work)
-    {turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-    {actions, _state} = pump(Codex, state, [], replied?(turn))
-
-    assert {:reply, turn,
-            {:error, %Helyx.ProviderError{provider: "codex", kind: "turn/start", text: "busy"}}} in actions
+    with_codex(work, fn state ->
+      {_turn, _, state} = turn_on(state)
+      {actions, state} = pump(Codex, state, [], &turn_ended?/1)
+      assert {:event, "t1", {:done, _}} = List.last(actions)
+      assert {[{:stop, :turn_not_asked}], _state} = pump(Codex, state, [], fn _ -> false end)
+    end)
   end
 
   # With no `message` the text is Helyx's; an empty one is no text.
-  for {error, reason} <- [
-        {%{code: -1},
-         quote(do: %Helyx.ProviderError{kind: "turn/start", text: "unexpected response"})},
-        {%{code: -1, message: ""}, quote(do: {:codex, "turn/start", ""})}
-      ] do
-    test "an error answer to turn/start with #{inspect(error)}", %{bin: bin, work: work} do
-      fresh(bin, 1, tid(), [])
-      on(bin, 1, "turn/start", [j(%{id: "@", error: unquote(Macro.escape(error))})])
-      {:ok, state} = connect(work)
-      {turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
-      {actions, _state} = pump(Codex, state, [], replied?(turn))
-
-      assert [{:reply, ^turn, {:error, unquote(reason)}}] =
-               Enum.filter(actions, &match?({:reply, ^turn, _}, &1))
-    end
-  end
-
-  test "a turn/completed before the turn is known stops the provider process",
+  test "error answers to turn/start reply with the expected error shape",
        %{bin: bin, work: work} do
-    fresh(bin, 1, tid(), [])
-    on(bin, 1, "turn/start", [turn_end(tid(), "completed")])
+    cases = [
+      {"with message", %{code: -1, message: "busy"},
+       %ProviderError{provider: "codex", kind: "turn/start", text: "busy"}},
+      {"without message", %{code: -1},
+       %ProviderError{provider: "codex", kind: "turn/start", text: "unexpected response"}},
+      {"empty message", %{code: -1, message: ""}, {:codex, "turn/start", ""}}
+    ]
 
-    {:ok, state} = connect(work)
-    {_turn, _, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
+    for {{label, error, reason}, n} <- Enum.with_index(cases, 1) do
+      setup_turn(bin, n, :raw, [j(%{id: "@", error: error})])
 
-    assert {[{:event, "t1", {:resume_id, _, 0}}, {:stop, :turn_not_asked}], _state} =
-             pump(Codex, state, [], fn _ -> false end)
+      {turn, actions} =
+        with_codex(work, fn state ->
+          {turn, _, state} = turn_on(state)
+          {actions, _state} = pump(Codex, state, [], replied?(turn))
+          {turn, actions}
+        end)
+
+      assert Enum.filter(actions, &match?({:reply, ^turn, _}, &1)) ==
+               [{:reply, turn, {:error, reason}}],
+             label
+    end
   end
 
   @tag :slow
@@ -196,7 +161,8 @@ defmodule Helyx.Provider.Codex.TurnLinesTest do
 
     for {{method, line}, n} <- Enum.with_index(lines, 1) do
       fresh(bin, n, tid(), [line])
-      assert {:stop, {:malformed, ^method}} = List.last(run_direct([Message.user("go")], work))
+      {_turn, actions} = pump_stop(work)
+      assert List.last(actions) == {:stop, {:malformed, method}}, "#{method} ##{n}"
     end
   end
 end

@@ -15,38 +15,35 @@ defmodule Helyx.Provider.Codex.ModesTest do
     options[:trust]
   end
 
+  defp run_turn(work, opts) do
+    {:ok, state} = connect(work, opts)
+    {_from, actions, state} = turn_on(state)
+    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
+    close(state)
+  end
+
   test "each permission mode has its approval policy, sandbox, and reviewer" do
-    assert trust(:supervised) ==
-             %{approvalPolicy: "untrusted", sandbox: "read-only", approvalsReviewer: "user"}
+    modes = [
+      {:supervised, "untrusted", "read-only", "user"},
+      {:auto_accept_edits, "on-request", "workspace-write", "user"},
+      {:auto, "on-request", "workspace-write", "auto_review"},
+      {:full_access, "never", "danger-full-access", "user"}
+    ]
 
-    assert trust(:auto_accept_edits) ==
-             %{
-               approvalPolicy: "on-request",
-               sandbox: "workspace-write",
-               approvalsReviewer: "user"
-             }
-
-    assert trust(:auto) == %{
-             approvalPolicy: "on-request",
-             sandbox: "workspace-write",
-             approvalsReviewer: "auto_review"
-           }
-
-    assert trust(:full_access) ==
-             %{approvalPolicy: "never", sandbox: "danger-full-access", approvalsReviewer: "user"}
+    for {mode, policy, sandbox, reviewer} <- modes do
+      expected = %{approvalPolicy: policy, sandbox: sandbox, approvalsReviewer: reviewer}
+      assert trust(mode) == expected, inspect(mode)
+    end
 
     assert trust(:supervised, codex_sandbox: "danger-full-access").sandbox == "danger-full-access"
   end
 
-  test "a resume sends the trust of the mode", %{bin: bin, work: work} do
+  test "resume sends mode trust and turns send effort and plan collaboration settings",
+       %{bin: bin, work: work} do
     initialize(bin, 1)
     on(bin, 1, "thread/resume", [j(%{id: "@", result: %{thread: thread(tid())}})])
     on(bin, 1, "turn/start", turn(tid(), reply(tid(), "back")))
-
-    {:ok, state} = connect(work, resume_id: stored(tid()), permission_mode: :auto)
-    {_from, actions, state} = turn_on(state)
-    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
-    close(state)
+    run_turn(work, resume_id: stored(tid()), permission_mode: :auto)
 
     assert %{
              "sandbox" => "workspace-write",
@@ -56,81 +53,48 @@ defmodule Helyx.Provider.Codex.ModesTest do
 
     refute Map.has_key?(request(bin, 1, "turn/start")["params"], "collaborationMode")
     refute Map.has_key?(request(bin, 1, "initialize")["params"], "capabilities")
-  end
 
-  test "plan mode asks for the experimental API and sends the plan mode on each turn",
-       %{bin: bin, work: work} do
-    fresh(bin, 1, tid(), reply(tid(), "a plan"))
+    exp = %{"capabilities" => %{"experimentalApi" => true}}
+    plan = &%{"collaborationMode" => %{"mode" => "plan", "settings" => &1}}
 
-    {:ok, state} = connect(work, interaction_mode: :plan)
-    {_from, actions, state} = turn_on(state)
-    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
-    close(state)
+    cases = [
+      {"no effort", [], %{}, %{}},
+      {"effort", [effort: "high"], %{}, %{"effort" => "high"}},
+      {"plan without effort", [interaction_mode: :plan], exp, plan.(%{"model" => "m"})},
+      {"plan with effort", [interaction_mode: :plan, effort: "low"], exp,
+       plan.(%{"model" => "m", "reasoning_effort" => "low"})}
+    ]
 
-    assert %{"capabilities" => %{"experimentalApi" => true}} =
-             request(bin, 1, "initialize")["params"]
-
-    assert %{"mode" => "plan", "settings" => %{"model" => "m"}} =
-             request(bin, 1, "turn/start")["params"]["collaborationMode"]
-  end
-
-  test "the session's effort is the effort of each turn; without one no effort is sent",
-       %{bin: bin, work: work} do
-    for {n, opts} <- [{1, [effort: "high"]}, {2, []}] do
+    for {{label, opts, caps, turn_opts}, n} <- Enum.with_index(cases, 2) do
       fresh(bin, n, tid(), reply(tid(), "ok"))
-      {:ok, state} = connect(work, opts)
-      {_from, actions, state} = turn_on(state)
-      {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
-      close(state)
+      run_turn(work, opts)
+      init_caps = Map.take(request(bin, n, "initialize")["params"], ["capabilities"])
+      actual = Map.take(request(bin, n, "turn/start")["params"], ~w(effort collaborationMode))
+      assert init_caps == caps, label
+      assert actual == turn_opts, label
     end
-
-    assert request(bin, 1, "turn/start")["params"]["effort"] == "high"
-    refute Map.has_key?(request(bin, 2, "turn/start")["params"], "effort")
-  end
-
-  test "plan mode carries the effort in its settings", %{bin: bin, work: work} do
-    fresh(bin, 1, tid(), reply(tid(), "a plan"))
-
-    {:ok, state} = connect(work, interaction_mode: :plan, effort: "low")
-    {_from, actions, state} = turn_on(state)
-    {_actions, state} = pump(Codex, state, actions, &turn_ended?/1)
-    close(state)
-
-    assert %{"mode" => "plan", "settings" => %{"model" => "m", "reasoning_effort" => "low"}} =
-             request(bin, 1, "turn/start")["params"]["collaborationMode"]
   end
 
   test "an open approval is cancelled before the interrupt; a later answer writes nothing",
        %{bin: bin, work: work} do
-    fresh(bin, 1, tid(), [
-      started(tid(), command("call_1", %{status: "inProgress"})),
+    approval =
       j(%{
         id: 7,
         method: "item/commandExecution/requestApproval",
         params: %{threadId: tid(), turnId: "turn1", itemId: "call_1"}
       })
-    ])
 
+    fresh(bin, 1, tid(), [started(tid(), command("call_1", %{status: "inProgress"})), approval])
     {:ok, state} = connect(work, permission_mode: :supervised)
     {_from, actions, state} = turn_on(state)
-
-    {_actions, state} =
-      pump(
-        Codex,
-        state,
-        actions,
-        &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-      )
+    approval? = &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
+    {_actions, state} = pump(Codex, state, actions, approval?)
 
     {_from, _actions, state} = ask(state, {:interrupt, "t1"})
     {from, [{:reply, from, :ok}], state} = ask(state, {:approval, "t1", "7", :allow})
     close(state)
 
-    assert [{7, %{"result" => %{"decision" => "cancel"}}}] =
-             for(
-               %{"id" => id} = line <- stdin(bin, 1),
-               not is_map_key(line, "method"),
-               do: {id, line}
-             )
+    replies = for %{"id" => id} = l <- stdin(bin, 1), not is_map_key(l, "method"), do: {id, l}
+    assert [{7, %{"result" => %{"decision" => "cancel"}}}] = replies
   end
 end
