@@ -5,7 +5,7 @@ defmodule Helyx.Session.ToolActivationTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
-  import Helyx.Test.SessionCase, only: [start_core: 2]
+  import Helyx.Test.SessionCase, only: [start_core: 2, stop_session: 2]
   import Helyx.Test.SourceCase
 
   alias Helyx.Session
@@ -22,20 +22,32 @@ defmodule Helyx.Session.ToolActivationTest do
     %{core: core}
   end
 
-  defp start(core, opts \\ []) do
-    {:ok, session} = Session.start(core, [model: "test/call.in_call"] ++ opts)
-    {session, up(session)}
-  end
-
-  defp up(session) do
+  defp attach(session) do
     id = session.id
     assert_receive {:source_up, src, %{session_id: ^id}}
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    src
+    {:ok, snapshot, ref} = Session.subscribe(session)
+    {session, src, snapshot, ref}
   end
 
-  # Runs `fun` in a tool call of a turn; gives its result and the events
-  # of the turn.
+  defp start(core, opts \\ []) do
+    {:ok, session} = Session.start(core, [model: "test/call.in_call"] ++ opts)
+    {session, src, _snapshot, ref} = attach(session)
+    {session, src, ref}
+  end
+
+  defp restart(core, dir, session, ref) do
+    Process.demonitor(ref, [:flush])
+    :ok = Helyx.Sessions.stop(session)
+    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: session.id)
+    attach(resumed)
+  end
+
+  defp stop(session, ref) do
+    Process.demonitor(ref, [:flush])
+    stop_session(session, &GenServer.stop/1)
+  end
+
+  # Runs `fun` in a tool call of a turn; gives its result and the events of the turn.
   defp in_call(session, fun) do
     InCall.put(session.id, fun)
     :ok = Session.prompt(session, "go")
@@ -49,6 +61,9 @@ defmodule Helyx.Session.ToolActivationTest do
     {activated, Enum.filter(events, &(&1.type == :tools_change))}
   end
 
+  defp deferred_view(session, version, wait_ms),
+    do: elem(in_call(session, fn -> Helyx.Tool.deferred(version, wait_ms) end), 0)
+
   # The names of the tools of a provider call.
   defp context_tools(session) do
     :ok = Session.set_model(session, "test/tools")
@@ -59,137 +74,117 @@ defmodule Helyx.Session.ToolActivationTest do
 
   defp names(prefix, range), do: for(n <- range, do: "#{prefix}#{n}")
 
-  test "a deferred tool reaches the context only when activated", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [deferred("g__a"), deferred("g__b"), entry("g__direct")])
+  defp put_deferred(src, list, bytes \\ 0),
+    do: put(src, "g", Enum.map(list, &deferred(&1, bytes)))
+
+  defp spec_bytes(entry) do
+    {:ok, bytes} = Helyx.Message.encoded_size(Map.take(entry, [:name, :description, :parameters]))
+    bytes
+  end
+
+  defp raises?(exception, fun) do
+    fun.()
+    false
+  rescue
+    e -> e.__struct__ == exception
+  end
+
+  test "deferred tools reach context on activation, emit events, and re-rank", %{core: core} do
+    {session, src, _ref} = start(core)
+    entries = Enum.map(~w(g__a g__b g__c g__d), &deferred/1) ++ [entry("g__direct")]
+    assert :ok = put(src, "g", entries)
     assert context_tools(session) == "g__direct,in_call"
 
-    InCall.put(session.id, fn -> Helyx.Tool.activate(["g__b", "nope", "g__direct", "in_call"]) end)
+    {["g__b"], events} =
+      in_call(session, fn -> Helyx.Tool.activate(["g__b", "nope", "g__direct", "in_call"]) end)
 
-    :ok = Session.prompt(session, "go")
-    events = collect_until(:turn_end)
-    assert_receive {:in_call, ["g__b"]}
     [%{turn_id: turn_id}] = Enum.filter(events, &(&1.type == :turn_start))
     assert [event] = Enum.filter(events, &(&1.type == :tools_change))
-    assert event.data == %{activated: ["g__b"]}
-    assert event.turn_id == turn_id
+    assert event.data == %{activated: ["g__b"]} and event.turn_id == turn_id
     assert context_tools(session) == "g__b,g__direct,in_call"
 
-    # No change, no entry and no event.
+    # No change, no entry and no event; re-activating moves a name to its new rank.
     assert {["g__b"], []} = activate(session, ["g__b", "nope"])
+    assert {["g__c", "g__b", "g__a"], [_]} = activate(session, ~w(g__a g__b g__c))
+    assert {["g__c", "g__a", "g__d", "g__b"], [_]} = activate(session, ~w(g__b g__d))
   end
 
-  test "at 32 names the oldest leave first, and in one call the lowest ranked", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", for(name <- names("n", 1..40), do: deferred(name)))
-
-    # One call over the cap keeps its best 32.
-    {activated, _events} = activate(session, names("n", 1..40))
+  test "activation caps at 32 names and 65,536 spec bytes, evicting oldest", %{core: core} do
+    # At 32 names, one call keeps its best 32; later calls evict oldest lowest-ranked first.
+    {session, src, ref} = start(core)
+    assert :ok = put_deferred(src, names("n", 1..40))
+    assert {activated, _} = activate(session, names("n", 1..40))
     assert activated == Enum.reverse(names("n", 1..32))
-
-    # An older call leaves first, its lowest ranked first.
-    {activated, _events} = activate(session, names("n", 33..40))
+    assert {activated, _} = activate(session, names("n", 33..40))
     assert activated == Enum.reverse(names("n", 1..24)) ++ Enum.reverse(names("n", 33..40))
-  end
+    stop(session, ref)
 
-  test "one call over 65,536 bytes of specs keeps its best matches", %{core: core} do
-    {session, src} = start(core)
+    # One call over 65,536 bytes of specs keeps its best matches.
+    {session, src, ref} = start(core)
     big = names("e", 1..5)
-    assert :ok = put(src, "g", for(name <- big, do: deferred(name, 15_900)))
-
+    assert :ok = put_deferred(src, big, 15_900)
     assert {["e4", "e3", "e2", "e1"], [_event]} = activate(session, big)
-  end
+    stop(session, ref)
 
-  test "past 65,536 bytes the older call leaves first", %{core: core} do
-    {session, src} = start(core)
-
-    assert :ok =
-             put(
-               src,
-               "g",
-               for(name <- names("a", 1..2) ++ names("b", 1..3), do: deferred(name, 15_900))
-             )
-
+    # Past 65,536 bytes across calls, the older call leaves first.
+    {session, src, ref} = start(core)
+    assert :ok = put_deferred(src, names("a", 1..2) ++ names("b", 1..3), 15_900)
     assert {["a2", "a1"], _} = activate(session, ["a1", "a2"])
     assert {["a1", "b3", "b2", "b1"], _} = activate(session, ["b1", "b2", "b3"])
-  end
+    stop(session, ref)
 
-  test "a name activated again moves to its rank in the new call", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", for(name <- ~w(a b c d), do: deferred(name)))
-    assert {["c", "b", "a"], _} = activate(session, ["a", "b", "c"])
-    assert {["c", "a", "d", "b"], _} = activate(session, ["b", "d"])
-  end
-
-  test "a put with larger schemas drops the oldest with a tools_change of no turn",
-       %{core: core} do
-    {session, src} = start(core)
-    small = names("y", 1..5)
-    assert :ok = put(src, "g", for(name <- small, do: deferred(name)))
-    assert {["y5", "y4", "y3", "y2", "y1"], _} = activate(session, small)
-
-    assert in_source(src, fn ->
-             Helyx.Tool.put_tools("g", {:ok, for(name <- small, do: deferred(name, 15_900))})
-           end) == :ok
-
+    # Four specs of 16,384 bytes each make exactly 65,536; one byte more on put drops oldest.
+    {session, src, ref} = start(core)
+    pad = 16_384 - spec_bytes(deferred("a1", 0))
+    three = for name <- names("a", 1..3), do: deferred(name, pad)
+    four = three ++ [deferred("a4", pad)]
+    assert :ok = put(src, "g", four)
+    assert Enum.sum(Enum.map(four, &spec_bytes/1)) == 65_536
+    assert {["a4", "a3", "a2", "a1"], _} = activate(session, names("a", 1..4))
+    over = three ++ [deferred("a4", pad + 1)]
+    assert :ok = in_source(src, fn -> Helyx.Tool.put_tools("g", {:ok, over}) end)
     assert_receive {:helyx_event, %Helyx.Event{type: :tools_change, turn_id: nil, data: data}}
-    assert data == %{activated: ["y4", "y3", "y2", "y1"]}
+    assert data == %{activated: ["a3", "a2", "a1"]}
+    stop(session, ref)
   end
 
   @tag :tmp_dir
-  test "a resume restores the list, in its order, and the cap after the put", %{
+  test "resume restores order, caps on larger put, and persists capped list", %{
     core: core,
     tmp_dir: dir
   } do
-    {session, src} = start(core, sessions_dir: dir)
+    {session, src, ref} = start(core, sessions_dir: dir)
     small = names("r", 1..5)
-    assert :ok = put(src, "g", for(name <- small, do: deferred(name)))
-    assert {["r3", "r1", "r5", "r4", "r2"], _} = activate(session, ["r2", "r4", "r5", "r1", "r3"])
-    id = session.id
-    :ok = Helyx.Sessions.stop(session)
+    assert :ok = put_deferred(src, small)
+    assert {["r3", "r1", "r5", "r4", "r2"], _} = activate(session, ~w(r2 r4 r5 r1 r3))
 
-    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: id)
-    src = up(resumed)
-    {:ok, snapshot, _ref} = Session.subscribe(resumed)
+    {resumed, src, snapshot, ref2} = restart(core, dir, session, ref)
     assert snapshot.activated == ["r3", "r1", "r5", "r4", "r2"]
-
     # Not registered yet: the names stay, and no provider call has them.
     assert context_tools(resumed) == "in_call"
 
     # The group lists them again, larger: in the context, and over the cap
-    # the oldest leaves, with a tools_change of no turn.
-    assert :ok = put(src, "g", for(name <- small, do: deferred(name, 15_900)))
+    # the oldest leaves, with a tools_change of no turn, persisted on disk.
+    assert :ok = put_deferred(src, small, 15_900)
     assert_receive {:helyx_event, %Helyx.Event{type: :tools_change, turn_id: nil, data: data}}
     assert data == %{activated: ["r1", "r5", "r4", "r2"]}
     assert context_tools(resumed) == "in_call,r1,r2,r4,r5"
+    {_resumed2, _src2, snapshot2, _ref3} = restart(core, dir, resumed, ref2)
+    assert snapshot2.activated == ["r1", "r5", "r4", "r2"]
   end
 
-  test "deferred/2 shows a pending source and answers at once with nil", %{core: core} do
-    {session, _src} = start(core)
-    {view, _events} = in_call(session, fn -> Helyx.Tool.deferred(nil, 30_000) end)
+  test "deferred/2 reports pending, timeout, wait, behind, and source-down", %{core: core} do
+    {session, src, _ref} = start(core)
+    expected = %{version: 0, entries: [], activated: [], groups: [], pending: [inspect(Source)]}
+    assert deferred_view(session, nil, 30_000) == expected
 
-    assert view == %{
-             version: 0,
-             entries: [],
-             activated: [],
-             groups: [],
-             pending: [inspect(Source)]
-           }
-  end
-
-  test "deferred/2 answers at once when its version is behind", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [deferred("g__a")])
-    {view, _events} = in_call(session, fn -> Helyx.Tool.deferred(0, 30_000) end)
-
-    assert %{version: 2, pending: [], groups: [%{group: "g", state: :ready, tools: 1}]} = view
-    assert [%{name: "g__a", group: "g", description: "d"}] = view.entries
-  end
-
-  test "deferred/2 waits for the next change", %{core: core} do
-    {session, src} = start(core)
-    test = self()
+    # Timeout returns the state as it is.
     {:ok, ["g"]} = in_source(src, fn -> Helyx.Tool.announce(["g"]) end)
+    view = deferred_view(session, 1, 100)
+    assert %{version: 1, groups: [%{group: "g", state: :starting}]} = view
+
+    # Waits for the next change.
+    test = self()
 
     InCall.put(session.id, fn ->
       %{version: version} = Helyx.Tool.deferred(nil, 0)
@@ -200,90 +195,40 @@ defmodule Helyx.Session.ToolActivationTest do
     :ok = Session.prompt(session, "go")
     assert_receive {:waiting, 1}
     refute_received {:in_call, _}
-
     :ok = in_source(src, fn -> Helyx.Tool.put_tools("g", {:ok, [deferred("g__a")]}) end)
     assert_receive {:in_call, %{version: 2, entries: [%{name: "g__a"}]}}
     collect_until(:turn_end)
+
+    # Answers at once when its version is behind; source death bumps version.
+    view = deferred_view(session, 0, 30_000)
+    assert %{version: 2, pending: [], groups: [%{group: "g", state: :ready, tools: 1}]} = view
+    assert [%{name: "g__a", group: "g", description: "d"}] = view.entries
+
+    Process.exit(src, :kill)
+    assert notice() =~ "tool group g ended"
+    assert %{version: 3, groups: [], pending: []} = deferred_view(session, nil, 0)
   end
 
-  test "deferred/2 ends at its bound with the state as it is", %{core: core} do
-    {session, src} = start(core)
-    {:ok, ["g"]} = in_source(src, fn -> Helyx.Tool.announce(["g"]) end)
-
-    {view, _events} = in_call(session, fn -> Helyx.Tool.deferred(1, 100) end)
-    assert %{version: 1, groups: [%{group: "g", state: :starting}]} = view
-  end
-
-  test "deferred/2 and activate/1 raise outside a tool call, and activate/1 on a bad list" do
+  test "deferred/2 and activate/1 validate caller context and arguments", %{core: core} do
     assert_raise ArgumentError, fn -> Helyx.Tool.deferred(nil, 0) end
     assert_raise ArgumentError, fn -> Helyx.Tool.activate(["a"]) end
-  end
 
-  test "activate/1 takes at most 1,024 names", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [deferred("g__a")])
-
-    {result, _events} =
-      in_call(session, fn ->
-        try do
-          Helyx.Tool.activate(["g__a" | names("x", 1..1_024)])
-        rescue
-          ArgumentError -> :raised
-        end
-      end)
-
-    assert result == :raised
+    {session, src, _ref} = start(core)
+    assert :ok = put_deferred(src, ["g__a"])
+    bad_lists = ["a", ["a" | "b"], [:a], [1], nil, ["g__a" | names("x", 1..1_024)]]
+    {results, _events} = in_call(session, fn -> check_bad_inputs(bad_lists) end)
+    for {x, ok?} <- results, do: assert(ok? == true, "#{inspect(x)} did not raise")
     assert {["g__a"], _} = activate(session, ["g__a" | names("x", 1..1_023)])
   end
 
-  defp spec_bytes(entry) do
-    {:ok, bytes} = Helyx.Message.encoded_size(Map.take(entry, [:name, :description, :parameters]))
-    bytes
-  end
-
-  test "65,536 bytes of specs pass, and one byte more drops the oldest", %{core: core} do
-    {session, src} = start(core)
-    # Four specs of 16,384 bytes each, within the bound of one entry's
-    # parameters, make exactly 65,536.
-    pad = 16_384 - spec_bytes(deferred("a1", 0))
-    three = for name <- names("a", 1..3), do: deferred(name, pad)
-    assert :ok = put(src, "g", three ++ [deferred("a4", pad)])
-    assert Enum.sum(Enum.map(three ++ [deferred("a4", pad)], &spec_bytes/1)) == 65_536
-
-    assert {["a4", "a3", "a2", "a1"], _} = activate(session, names("a", 1..4))
-
-    # One byte more: the oldest name leaves, with a tools_change of no turn.
-    assert in_source(src, fn ->
-             Helyx.Tool.put_tools("g", {:ok, three ++ [deferred("a4", pad + 1)]})
-           end) == :ok
-
-    assert_receive {:helyx_event, %Helyx.Event{type: :tools_change, turn_id: nil, data: data}}
-    assert data == %{activated: ["a3", "a2", "a1"]}
-  end
-
-  @tag :tmp_dir
-  test "the list that a put drops at the cap is on disk", %{core: core, tmp_dir: dir} do
-    {session, src} = start(core, sessions_dir: dir)
-    small = names("y", 1..5)
-    assert :ok = put(src, "g", for(name <- small, do: deferred(name)))
-    assert {_, _} = activate(session, small)
-
-    assert in_source(src, fn ->
-             Helyx.Tool.put_tools("g", {:ok, for(name <- small, do: deferred(name, 15_900))})
-           end) == :ok
-
-    assert_receive {:helyx_event, %Helyx.Event{type: :tools_change, turn_id: nil}}
-    id = session.id
-    :ok = Helyx.Sessions.stop(session)
-    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: id)
-    _src = up(resumed)
-    {:ok, snapshot, _ref} = Session.subscribe(resumed)
-    assert snapshot.activated == ["y4", "y3", "y2", "y1"]
+  defp check_bad_inputs(bad_lists) do
+    bad = for x <- bad_lists, do: {x, raises?(ArgumentError, fn -> Helyx.Tool.activate(x) end)}
+    [{:neg_wait, raises?(FunctionClauseError, fn -> Helyx.Tool.deferred(nil, -1) end)} | bad]
   end
 
   test "an activation of a background run has no turn", %{core: core} do
-    {session, src} = start(core)
-    assert :ok = put(src, "g", [deferred("g__a")])
+    {session, src, _ref} = start(core)
+    assert :ok = put_deferred(src, ["g__a"])
     test = self()
 
     InCall.put(session.id, fn ->
@@ -308,75 +253,16 @@ defmodule Helyx.Session.ToolActivationTest do
     assert_receive {:call, call}
     send(run, :go)
     assert_receive {:helyx_event, %Helyx.Event{type: :tools_change, turn_id: turn_id, data: data}}
-    assert data == %{activated: ["g__a"]}
-    assert turn_id == nil
-    refute later == nil
+    assert data == %{activated: ["g__a"]} and turn_id == nil and not is_nil(later)
+
     # The end of the run joins this turn and calls the tool again.
     InCall.put(session.id, fn -> :again end)
     send(call, :done)
     collect_until(:turn_end)
   end
 
-  test "the end of a source raises the version", %{core: core} do
-    {session, src} = start(core)
-    {:ok, ["g"]} = in_source(src, fn -> Helyx.Tool.announce(["g"]) end)
-    {%{version: 1}, _} = in_call(session, fn -> Helyx.Tool.deferred(nil, 0) end)
-    Process.exit(src, :kill)
-    assert notice() =~ "tool group g ended"
-
-    assert {%{version: 2, groups: [], pending: []}, _} =
-             in_call(session, fn -> Helyx.Tool.deferred(nil, 0) end)
-  end
-
-  test "activate/1 raises on anything but a list of strings", %{core: core} do
-    {session, _src} = start(core)
-
-    for bad <- ["a", ["a" | "b"], [:a], [1], nil] do
-      {result, _events} =
-        in_call(session, fn ->
-          try do
-            Helyx.Tool.activate(bad)
-          rescue
-            ArgumentError -> :raised
-          end
-        end)
-
-      assert result == :raised, inspect(bad)
-    end
-  end
-
-  test "deferred/2 waits at most 30,000 ms, and a negative wait raises", %{core: core} do
-    {session, src} = start(core)
-    {:ok, ["g"]} = in_source(src, fn -> Helyx.Tool.announce(["g"]) end)
-    test = self()
-
-    InCall.put(session.id, fn ->
-      send(test, :waiting)
-      Helyx.Tool.deferred(1, 10_000_000)
-    end)
-
-    :ok = Session.prompt(session, "go")
-    assert_receive :waiting
-    {_from, timer} = wait_for_live_waiter(session)
-    assert :erlang.read_timer(timer) <= 30_000
-    :ok = in_source(src, fn -> Helyx.Tool.put_tools("g", :starting) end)
-    assert_receive {:in_call, %{version: 2}}
-    collect_until(:turn_end)
-
-    {result, _events} =
-      in_call(session, fn ->
-        try do
-          Helyx.Tool.deferred(nil, -1)
-        rescue
-          FunctionClauseError -> :raised
-        end
-      end)
-
-    assert result == :raised
-  end
-
-  test "a waiter whose call ended does not fill the waiters", %{core: core} do
-    {session, src} = start(core)
+  test "deferred/2 caps wait at 30,000 ms and drops dead waiters from cap", %{core: core} do
+    {session, src, _ref} = start(core)
     {:ok, ["g"]} = in_source(src, fn -> Helyx.Tool.announce(["g"]) end)
 
     # 33 calls wait, and each turn is aborted: their waiters stay until
@@ -389,17 +275,18 @@ defmodule Helyx.Session.ToolActivationTest do
       collect_until(:turn_end)
     end
 
-    # A new call still waits for the next change.
+    # A new call still waits for the next change, capped at 30,000 ms.
     test = self()
 
     InCall.put(session.id, fn ->
       send(test, :waiting)
-      Helyx.Tool.deferred(1, 30_000)
+      Helyx.Tool.deferred(1, 10_000_000)
     end)
 
     :ok = Session.prompt(session, "go")
     assert_receive :waiting
-    wait_for_live_waiter(session)
+    {_from, timer} = wait_for_live_waiter(session)
+    assert :erlang.read_timer(timer) <= 30_000
     refute_received {:in_call, _}
     :ok = in_source(src, fn -> Helyx.Tool.put_tools("g", :starting) end)
     assert_receive {:in_call, %{version: 2}}
@@ -408,19 +295,14 @@ defmodule Helyx.Session.ToolActivationTest do
 
   # A waiter of the session whose caller runs.
   defp wait_for_live_waiter(session) do
-    live =
-      for {_ref, {{pid, _tag}, _timer} = waiter} <-
-            :sys.get_state(Session.pid(session)).registry.waiters,
-          Process.alive?(pid),
-          do: waiter
+    waiters = :sys.get_state(Session.pid(session)).registry.waiters
+    live = Enum.find_value(waiters, fn {_, {{p, _}, _} = w} -> Process.alive?(p) && w end)
 
-    case live do
-      [waiter | _] ->
-        waiter
-
-      [] ->
-        Process.sleep(5)
-        wait_for_live_waiter(session)
+    if live do
+      live
+    else
+      Process.sleep(5)
+      wait_for_live_waiter(session)
     end
   end
 end
