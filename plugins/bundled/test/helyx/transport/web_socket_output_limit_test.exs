@@ -1,8 +1,5 @@
 defmodule Helyx.Transport.WebSocketOutputLimitTest do
-  # A wire switch to a provider that cannot apply the session's
-  # `:max_output_tokens` answers `failed`, and the model stays
-  # (docs/features/output-limit.md, "Interface changes"). Nothing here
-  # touches the network: the endpoint is never called.
+  # Wire switches that cannot apply `:max_output_tokens` answer `failed` and keep the model.
   use ExUnit.Case, async: true
 
   alias Helyx.Session
@@ -17,27 +14,23 @@ defmodule Helyx.Transport.WebSocketOutputLimitTest do
     use Helyx.Provider.OpenAI, id: "limited", base_url: "http://localhost:11434/v1"
   end
 
-  test "a switch that the limit refuses answers failed, and the model stays", %{tmp_dir: dir} do
+  test "a switch refused by output limit answers failed and keeps the model", %{tmp_dir: dir} do
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Limited, Helyx.Provider.Fake]})
-    transport = start_supervised!({WebSocket, core: core, port: 0})
-    socket = Client.open(WebSocket.port(transport))
+    ws = start_supervised!({WebSocket, core: core, port: 0})
+    socket = Client.open(WebSocket.port(ws))
 
     {:ok, session} = Session.start(core, model: "limited/m", cwd: dir, max_output_tokens: 5)
-    params = %{"session" => session.id, "model" => "fake/echo"}
+    set = &Client.request(socket, "r", "set_model", %{"session" => session.id, "model" => &1})
 
-    assert %{"ok" => false, "error" => %{"code" => "failed"}} =
-             Client.request(socket, "1", "set_model", params)
+    assert %{"ok" => false, "error" => %{"code" => "failed"}} = set.("fake/echo")
 
-    # The op maps the error; it does not crash on it.
-    assert Ops.run(fn -> Session.set_model(session, "fake/echo") end) ==
-             Outbound.error("failed")
+    # Ops.run must map the error rather than crash (worker exits also reply `failed`).
+    assert Ops.run(fn -> Session.set_model(session, "fake/echo") end) == Outbound.error("failed")
 
     {:ok, snapshot, _ref} = Session.subscribe(session)
     assert snapshot.model == "limited/m"
-
-    # A switch that the limit allows answers as before.
-    params = %{"session" => session.id, "model" => "limited/n"}
-    assert %{"ok" => true} = Client.request(socket, "2", "set_model", params)
+    assert %{"ok" => true} = set.("limited/n")
+    :gen_tcp.close(socket)
   end
 end

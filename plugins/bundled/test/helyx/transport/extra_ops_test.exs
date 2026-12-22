@@ -10,6 +10,7 @@ defmodule Helyx.Transport.ExtraOpsTest do
   alias Helyx.Transport.WebSocket
 
   @moduletag :tmp_dir
+  @token "ExponentPushToken[abcdefgh]"
 
   # A synthesizer that sends its text and options to the test.
   defmodule Speaker do
@@ -37,176 +38,120 @@ defmodule Helyx.Transport.ExtraOpsTest do
     start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
     push_dir = Path.join(dir, "push")
     File.mkdir_p!(push_dir)
-    push = start_supervised!({Helyx.Push, dir: push_dir})
-    %{core: core, push: push, dir: dir}
+    %{core: core, push: start_supervised!({Helyx.Push, dir: push_dir})}
   end
 
-  defp serve(context, opts) do
-    transport =
-      start_supervised!({WebSocket, [core: context.core, port: 0] ++ opts},
-        id: make_ref()
-      )
-
-    Client.open(WebSocket.port(transport))
+  defp ws_port(context, opts) do
+    ws = start_supervised!({WebSocket, [core: context.core, port: 0] ++ opts}, id: make_ref())
+    WebSocket.port(ws)
   end
 
+  defp serve(context, opts), do: Client.open(ws_port(context, opts))
+  defp req(socket, op, params), do: Client.request(socket, "r", op, params)
   defp code(%{"ok" => false, "error" => %{"code" => code}}), do: code
-
-  @token "ExponentPushToken[abcdefgh]"
+  defp put_voice(opts), do: Application.put_env(:helyx_plugins, :voice, opts)
 
   describe "push.register and push.unregister" do
-    test "with :push, a device registers and unregisters", context do
+    test "registers, unregisters, validates params, and requires :push", context do
       socket = serve(context, push: context.push)
       params = %{"device_id" => "phone", "token" => @token, "platform" => "ios"}
 
-      assert %{"ok" => true, "result" => %{}} =
-               Client.request(socket, "1", "push.register", params)
-
+      assert %{"ok" => true, "result" => result} = req(socket, "push.register", params)
+      assert result == %{}
       assert [%{device_id: "phone", platform: "ios"}] = Helyx.Push.list(context.push)
 
-      assert %{"ok" => true} =
-               Client.request(socket, "2", "push.unregister", %{"device_id" => "phone"})
-
+      assert %{"ok" => true} = req(socket, "push.unregister", %{"device_id" => "phone"})
       assert Helyx.Push.list(context.push) == []
-    end
 
-    test "bad params: a bad token, a bad platform, a missing or unknown key", context do
-      socket = serve(context, push: context.push)
-
-      for {params, n} <-
-            Enum.with_index([
-              %{"device_id" => "phone", "token" => "not a token"},
-              %{"device_id" => "phone", "token" => @token, "platform" => "palm"},
-              %{"device_id" => "phone"},
-              %{"device_id" => "phone", "token" => @token, "extra" => 1},
-              %{"device_id" => 7, "token" => @token}
-            ]) do
-        reply = Client.request(socket, "#{n}", "push.register", params)
-        assert code(reply) == "bad_params", inspect(params)
+      for bad <- [
+            %{"device_id" => "phone", "token" => "not a token"},
+            %{"device_id" => "phone", "token" => @token, "platform" => "palm"},
+            %{"device_id" => "phone"},
+            %{"device_id" => "phone", "token" => @token, "extra" => 1},
+            %{"device_id" => 7, "token" => @token}
+          ] do
+        assert code(req(socket, "push.register", bad)) == "bad_params", inspect(bad)
       end
 
-      assert code(Client.request(socket, "u", "push.unregister", %{})) == "bad_params"
+      assert code(req(socket, "push.unregister", %{})) == "bad_params"
       assert Helyx.Push.list(context.push) == []
+      :gen_tcp.close(socket)
+
+      no_push = serve(context, [])
+      reg = %{"device_id" => "phone", "token" => @token}
+      assert code(req(no_push, "push.register", reg)) == "unavailable"
+      assert code(req(no_push, "push.unregister", %{"device_id" => "phone"})) == "unavailable"
+      :gen_tcp.close(no_push)
     end
 
-    test "without :push, the ops answer unavailable", context do
-      socket = serve(context, [])
-      params = %{"device_id" => "phone", "token" => @token}
-      assert code(Client.request(socket, "1", "push.register", params)) == "unavailable"
-
-      assert code(Client.request(socket, "2", "push.unregister", %{"device_id" => "phone"})) ==
-               "unavailable"
-    end
-
-    test "through a Hub authority, only the default owner registers a device", context do
-      server_token = "the server token"
-
-      hub =
-        start_supervised!(
-          Supervisor.child_spec(
-            {Hub,
-             [core: context.core, default_owner: "owner", server_token: fn -> server_token end]},
-            id: :hub
-          )
-        )
-
+    test "through a Hub authority, only the default owner manages devices", context do
+      tok = "the server token"
+      hub_opts = [core: context.core, default_owner: "owner", server_token: fn -> tok end]
+      hub = start_supervised!({Hub, hub_opts}, id: :hub)
       {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
       {:ok, token} = Hub.create_token(hub, ann, "phone")
 
-      transport =
-        start_supervised!(
-          {WebSocket,
-           core: context.core, port: 0, authority: Hub.authority(hub), push: context.push},
-          id: :hub_transport
-        )
-
-      port = WebSocket.port(transport)
-      {:ok, socket} = Client.upgrade(port)
-      nonce = Client.challenge(socket)
-      hello = Map.put(Client.hello(nonce, token), "token", hd(String.split(token, ".")))
-      Client.send_frame(socket, hello)
-      {:frame, %{"type" => "welcome"}} = Client.recv(socket)
+      port = ws_port(context, authority: Hub.authority(hub), push: context.push)
+      {:ok, user} = Client.upgrade(port)
+      token_id = hd(String.split(token, "."))
+      hello = Map.put(Client.hello(Client.challenge(user), token), "token", token_id)
+      Client.send_frame(user, hello)
+      {:frame, %{"type" => "welcome"}} = Client.recv(user)
 
       # A device gets the alerts of every user, so a user token may not register one.
       params = %{"device_id" => "phone", "token" => @token}
-      assert code(Client.request(socket, "1", "push.register", params)) == "forbidden"
-      unregister = %{"device_id" => "phone"}
-      assert code(Client.request(socket, "u", "push.unregister", unregister)) == "forbidden"
+      assert code(req(user, "push.register", params)) == "forbidden"
+      assert code(req(user, "push.unregister", %{"device_id" => "phone"})) == "forbidden"
       assert Helyx.Push.list(context.push) == []
+      :gen_tcp.close(user)
 
-      owner = Client.open(port, server_token)
-      assert %{"ok" => true} = Client.request(owner, "1", "push.register", params)
+      owner = Client.open(port, tok)
+      assert %{"ok" => true} = req(owner, "push.register", params)
       assert [%{device_id: "phone"}] = Helyx.Push.list(context.push)
+      :gen_tcp.close(owner)
     end
   end
 
   describe "voice.synthesize" do
-    test "the text goes to the synthesizer, and the audio comes back in base64", context do
-      Application.put_env(:helyx_plugins, :voice,
-        synthesizer: Speaker,
-        test: self(),
-        voice: "alloy"
-      )
-
+    test "synthesizes base64 audio, enforces bounds, and maps failures", context do
+      put_voice(synthesizer: Speaker, test: self(), voice: "alloy")
       socket = serve(context, [])
+      synth = &req(socket, "voice.synthesize", &1)
 
       assert %{"ok" => true, "result" => %{"audio" => audio, "mime_type" => "audio/mpeg"}} =
-               Client.request(socket, "1", "voice.synthesize", %{
-                 "text" => "hello",
-                 "format" => "mp3"
-               })
+               synth.(%{"text" => "hello", "format" => "mp3"})
 
       assert Base.decode64!(audio) == <<0, 1, 2>>
       assert_received {:synthesize, "hello", opts}
       assert opts[:voice] == "alloy" and opts[:format] == "mp3"
 
-      Client.request(socket, "2", "voice.synthesize", %{"text" => "hi", "voice" => "nova"})
+      assert %{"ok" => true} = synth.(%{"text" => "hi", "voice" => "nova"})
       assert_received {:synthesize, "hi", opts}
       assert opts[:voice] == "nova"
-    end
 
-    test "the text is bounded, and bad names are refused", context do
-      Application.put_env(:helyx_plugins, :voice, synthesizer: Speaker, test: self())
-      socket = serve(context, [])
       max = Helyx.Voice.max_speech_bytes()
+      assert %{"ok" => true} = synth.(%{"text" => String.duplicate("a", max)})
 
-      assert %{"ok" => true} =
-               Client.request(socket, "1", "voice.synthesize", %{
-                 "text" => String.duplicate("a", max)
-               })
-
-      for {params, n} <-
-            Enum.with_index([
-              %{"text" => String.duplicate("a", max + 1)},
-              %{"text" => ""},
-              %{"text" => "hi", "voice" => "../x y"},
-              %{"text" => "hi", "format" => String.duplicate("m", 65)},
-              %{"voice" => "nova"}
-            ]) do
-        assert code(Client.request(socket, "b#{n}", "voice.synthesize", params)) ==
-                 "bad_params"
+      for bad <- [
+            %{"text" => String.duplicate("a", max + 1)},
+            %{"text" => ""},
+            %{"text" => "hi", "voice" => "../x y"},
+            %{"text" => "hi", "format" => String.duplicate("m", 65)},
+            %{"voice" => "nova"}
+          ] do
+        assert code(synth.(bad)) == "bad_params"
       end
 
       assert Helyx.Voice.synthesize(String.duplicate("a", max + 1), synthesizer: Speaker) ==
                {:error, :text_too_large}
-    end
 
-    test "no synthesizer answers unavailable; a failed one answers failed", context do
-      Application.put_env(:helyx_plugins, :voice, transcriber: Speaker)
-      socket = serve(context, [])
+      put_voice(transcriber: Speaker)
+      assert code(synth.(%{"text" => "hi"})) == "unavailable"
 
-      assert code(Client.request(socket, "1", "voice.synthesize", %{"text" => "hi"})) ==
-               "unavailable"
-
-      Application.put_env(:helyx_plugins, :voice, synthesizer: Speaker, test: self(), fail: true)
-
-      log =
-        capture_log(fn ->
-          assert code(Client.request(socket, "2", "voice.synthesize", %{"text" => "hi"})) ==
-                   "failed"
-        end)
-
+      put_voice(synthesizer: Speaker, test: self(), fail: true)
+      log = capture_log(fn -> assert code(synth.(%{"text" => "hi"})) == "failed" end)
       assert log =~ "voice.synthesize failed"
+      :gen_tcp.close(socket)
     end
   end
 end

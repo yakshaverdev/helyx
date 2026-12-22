@@ -11,11 +11,9 @@ defmodule Helyx.Transport.WebSocketSubscribeTest do
   defmodule Burst do
     @moduledoc false
     use Helyx.Provider.Loop
-
     @impl true
     def id, do: "burst"
-
-    # More deltas than the credits of a subscription.
+    # More deltas than a subscription's credits.
     @impl true
     def stream(_model, _context, opts), do: {:ok, Helyx.Test.Burst.stream(17_000, opts)}
   end
@@ -23,12 +21,9 @@ defmodule Helyx.Transport.WebSocketSubscribeTest do
   defmodule Paced do
     @moduledoc false
     use Helyx.Provider.Loop
-
     @impl true
     def id, do: "paced"
-
-    # The model is the count of deltas; 1 ms after each 5, so the stream
-    # runs while a client acts.
+    # Model is delta count; 1 ms pause every 5 so the stream runs while a client acts.
     @impl true
     def stream(count, _context, _opts) do
       deltas =
@@ -44,497 +39,347 @@ defmodule Helyx.Transport.WebSocketSubscribeTest do
   setup do
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Gated.Loop, Gate, Burst, Paced]})
-    transport = start_supervised!({WebSocket, core: core, port: 0})
-    port = WebSocket.port(transport)
+    port = WebSocket.port(start_supervised!({WebSocket, core: core, port: 0}))
     socket = Client.open(port)
-    gate = Gate.open()
-
-    session = start(socket, "gated/#{gate}")
-
-    %{core: core, port: port, socket: socket, session: session}
+    %{core: core, port: port, socket: socket, session: start(socket, "gated/#{Gate.open()}")}
   end
 
-  defp start(socket, model) do
-    %{"result" => %{"session" => session}} =
-      Client.request(socket, "start", "start", %{"cwd" => File.cwd!(), "model" => model})
-
-    session
+  defp ok!(sock, op, params) do
+    assert %{"ok" => true, "result" => res} = Client.request(sock, "r", op, params)
+    res
   end
 
-  defp prompt(socket, session) do
-    params = %{"session" => session, "text" => "go"}
-    assert %{"ok" => true} = Client.request(socket, "p", "prompt", params)
+  defp err!(sock, op, params, code) do
+    assert %{"ok" => false, "error" => %{"code" => ^code}} =
+             Client.request(sock, "r", op, params)
   end
 
-  defp contiguous?(events, after_seq),
-    do:
-      Enum.map(events, & &1["seq"]) == Enum.to_list((after_seq + 1)..(after_seq + length(events)))
-
-  # The event frames of `sub` until its `session_end`.
-  defp until_end(socket, sub, acc \\ []) do
-    case Client.recv(socket) do
-      {:frame, %{"type" => "session_end", "sub" => ^sub}} ->
-        Enum.reverse(acc)
-
-      {:frame, %{"type" => "event", "sub" => ^sub, "event" => event}} ->
-        until_end(socket, sub, [event | acc])
-
-      {:frame, _other} ->
-        until_end(socket, sub, acc)
-    end
-  end
-
-  # The subscription process waits in the session for its subscribe reply.
-  defp subscriber(session_pid) do
-    Events.wait_until(fn ->
-      match?({:messages, [_ | _]}, Process.info(session_pid, :messages))
-    end)
-
-    {:messages, [{:"$gen_call", {sub, _tag}, _call}]} = Process.info(session_pid, :messages)
-    {:links, [connection]} = Process.info(sub, :links)
-    {sub, connection}
-  end
-
-  defp subscribe(socket, session, params \\ %{}) do
-    %{"ok" => true, "result" => result} =
-      Client.request(socket, "s", "subscribe", Map.put(params, "session", session))
-
-    result
-  end
-
-  # The event frames of `sub` until `stop?` holds for one, all in order.
-  defp events(socket, sub, stop?, acc \\ []) do
-    case Client.recv(socket) do
-      {:frame, %{"type" => "event", "sub" => ^sub, "event" => event}} ->
-        if stop?.(event),
-          do: Enum.reverse([event | acc]),
-          else: events(socket, sub, stop?, [event | acc])
-
-      {:frame, _other} ->
-        events(socket, sub, stop?, acc)
-    end
-  end
-
+  defp start(sock, m), do: ok!(sock, "start", %{"cwd" => File.cwd!(), "model" => m})["session"]
+  defp prompt(sock, s, text \\ "go"), do: ok!(sock, "prompt", %{"session" => s, "text" => text})
+  defp subscribe(sock, s, p \\ %{}), do: ok!(sock, "subscribe", Map.put(p, "session", s))
+  defp after_(inst, seq), do: %{"after" => %{"instance_id" => inst, "seq" => seq}}
+  defp session_pid(core, s), do: Helyx.Session.pid(%Helyx.Session{id: s, core: core})
+  defp monitors(pid), do: length(elem(Process.info(pid, :monitored_by), 1))
   defp turn_end?(event), do: event["type"] == "turn_end"
 
-  test "a client joins during streaming, gets every live event once, then session_end", context do
-    %{port: port, socket: socket, session: session} = context
-
-    assert %{"ok" => true} =
-             Client.request(socket, "p", "prompt", %{"session" => session, "text" => "ok"})
-
-    assert_receive {:waiting, provider}, 5_000
-
-    joiner = Client.open(port)
-    %{"sub" => sub, "snapshot" => snapshot} = subscribe(joiner, session)
-    assert %{"turn" => %{"partial" => %{"content" => [%{"text" => "hel"}]}}} = snapshot
-
-    send(provider, :go)
-    assert_receive {:waiting, tool}, 5_000
-    send(tool, :go)
-    events = events(joiner, sub, &turn_end?/1)
-
-    assert contiguous?(events, snapshot["seq"])
-
-    Client.send_frame(joiner, %{"type" => "ack", "sub" => sub, "seq" => List.last(events)["seq"]})
-    assert %{"ok" => true} = Client.request(socket, "stop", "stop", %{"session" => session})
-
-    assert {:frame, %{"type" => "session_end", "sub" => ^sub, "reason" => "stopped"}} =
-             Client.recv(joiner)
+  defp open_sub(port, s, p \\ %{}) do
+    sock = Client.open(port)
+    {sock, subscribe(sock, s, p)}
   end
 
-  test "a reconnect with after gets the events it missed, then a page before the tail", context do
-    %{port: port, socket: socket, session: session} = context
+  defp ack(sock, sub, seq),
+    do: Client.send_frame(sock, %{"type" => "ack", "sub" => sub, "seq" => seq})
 
-    %{"sub" => sub, "snapshot" => %{"instance_id" => instance, "seq" => seq}} =
-      subscribe(socket, session)
-
-    # Another client sends the prompt: `Client.request/4` skips the events before its reply.
-    driver = Client.open(port)
-
-    assert %{"ok" => true} =
-             Client.request(driver, "p", "prompt", %{"session" => session, "text" => "hi"})
-
-    missed = events(socket, sub, &turn_end?/1)
-
-    late = Client.open(port)
-    after_ = %{"instance_id" => instance, "seq" => seq}
-    assert %{"replay" => ^missed} = subscribe(late, session, %{"after" => after_})
-
-    %{"snapshot" => %{"messages" => [newest]}} =
-      subscribe(late, session, %{"tail" => 1})
-
-    assert %{"ok" => true, "result" => %{"messages" => [%{"role" => "user"}]}} =
-             Client.request(late, "h", "history", %{
-               "session" => session,
-               "instance_id" => instance,
-               "before" => newest["id"]
-             })
+  defp assert_session_end(sock, sub, reason) do
+    assert {:frame, %{"type" => "session_end", "sub" => ^sub, "reason" => ^reason}} =
+             Client.recv(sock)
   end
 
-  test "a session that crashes gives session_end crashed", context do
-    %{core: core, socket: socket, session: session} = context
-    %{"sub" => sub} = subscribe(socket, session)
-    Process.exit(Helyx.Session.pid(%Helyx.Session{id: session, core: core}), :kill)
+  defp contiguous?(evs, seq),
+    do: Enum.map(evs, & &1["seq"]) == Enum.to_list((seq + 1)..(seq + length(evs)))
 
-    assert {:frame, %{"type" => "session_end", "sub" => ^sub, "reason" => "crashed"}} =
-             Client.recv(socket)
-  end
+  # Event frames of `sub` until `stop?.(ev)` holds, or until `session_end` when `stop? == :end`.
+  defp events(sock, sub, stop?, acc \\ []) do
+    case Client.recv(sock) do
+      {:frame, %{"type" => "session_end", "sub" => ^sub}} when stop? == :end ->
+        Enum.reverse(acc)
 
-  test "an ack above the last seq sent closes with 4400; one of an unknown sub is ignored",
-       context do
-    %{socket: socket, session: session} = context
-    %{"sub" => sub, "snapshot" => %{"seq" => seq}} = subscribe(socket, session)
-    Client.send_frame(socket, %{"type" => "ack", "sub" => "nope", "seq" => 99})
-    Client.send_frame(socket, %{"type" => "ack", "sub" => sub, "seq" => seq})
-    assert %{"ok" => true} = Client.request(socket, "l", "sessions.live", %{})
-    Client.send_frame(socket, %{"type" => "ack", "sub" => sub, "seq" => seq + 1})
-    assert {:close, 4400} = Client.recv(socket)
-  end
+      {:frame, %{"type" => "event", "sub" => ^sub, "event" => ev}} ->
+        if is_function(stop?, 1) and stop?.(ev),
+          do: Enum.reverse([ev | acc]),
+          else: events(sock, sub, stop?, [ev | acc])
 
-  test "a subscription that dies before its subscribe reply answers its unsubscribe too",
-       context do
-    %{core: core, socket: socket, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    :ok = :sys.suspend(pid)
-
-    req = %{
-      "type" => "req",
-      "id" => "s",
-      "op" => "subscribe",
-      "params" => %{"session" => session}
-    }
-
-    Client.send_frame(socket, req)
-    # The sub id "0" is the first of the connection; the client guesses it.
-    Client.send_frame(socket, %{
-      req
-      | "id" => "u",
-        "op" => "unsubscribe",
-        "params" => %{"sub" => "0"}
-    })
-
-    {sub, _connection} = subscriber(pid)
-    # The connection handled the unsubscribe before the sub dies.
-    Events.wait_until(fn -> {:unsubscribe, "u"} in elem(Process.info(sub, :messages), 1) end)
-
-    Process.exit(sub, :kill)
-    replies = for _ <- 1..2, do: Client.recv(socket)
-    failed = for {:frame, %{"id" => id, "error" => %{"code" => "failed"}}} <- replies, do: id
-    assert Enum.sort(failed) == ["s", "u"]
-    :ok = :sys.resume(pid)
-  end
-
-  test "acks before the subscribe reply wait in the connection as one, then go", context do
-    %{core: core, socket: socket, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    :ok = :sys.suspend(pid)
-
-    Client.send_frame(socket, %{
-      "type" => "req",
-      "id" => "s",
-      "op" => "subscribe",
-      "params" => %{"session" => session}
-    })
-
-    # The sub id "0" is the first of the connection; the client guesses it.
-    # Only the highest of them is above the seq: a connection that kept the
-    # first or the last would not close.
-    seqs = [0 | Enum.to_list(100_000..3//-1)] ++ [0]
-    acks = for seq <- seqs, do: %{"type" => "ack", "sub" => "0", "seq" => seq}
-    :ok = :gen_tcp.send(socket, Enum.map(acks, &Client.text_frame(JSON.encode!(&1))))
-    # The connection handles its frames in order, so it took every ack.
-    assert %{"ok" => false} = Client.request(socket, "u", "nope", %{})
-
-    {sub, _connection} = subscriber(pid)
-    assert {:message_queue_len, 0} = Process.info(sub, :message_queue_len)
-
-    # After the reply the sub gets the highest ack, above its last seq.
-    :ok = :sys.resume(pid)
-    assert %{"ok" => true, "result" => %{"sub" => "0"}} = Client.res(socket, "s")
-    assert {:close, 4400} = Client.recv(socket)
-  end
-
-  # An ack at the credit base and one above it: only the second reaches the
-  # session. One sender, so an ack at the base would come first.
-  defp assert_acks_from_base(socket, pid, sub, base, last) do
-    :ok = :sys.suspend(pid)
-    Client.send_frame(socket, %{"type" => "ack", "sub" => sub, "seq" => base})
-    Client.send_frame(socket, %{"type" => "ack", "sub" => sub, "seq" => last})
-
-    acks = fn ->
-      {:messages, messages} = Process.info(pid, :messages)
-      for {:ack, _sub, seq} <- messages, do: seq
+      {:frame, _other} ->
+        events(sock, sub, stop?, acc)
     end
+  end
 
+  defp recv_by_id(sock, count) do
+    Map.new(1..count, fn _ ->
+      {:frame, %{"id" => id} = frame} = Client.recv(sock)
+      {id, frame}
+    end)
+  end
+
+  # Suspends `session`, starts a subscribe on a fresh socket, returns `{socket, pid, sub, conn}`.
+  defp pending_sub(core, port, session) do
+    pid = session_pid(core, session)
+    client = Client.open(port)
+    :ok = :sys.suspend(pid)
+    Client.send_request(client, "s", "subscribe", %{"session" => session})
+    Events.wait_until(fn -> match?({:messages, [_ | _]}, Process.info(pid, :messages)) end)
+    {:messages, [{:"$gen_call", {sub, _tag}, _call}]} = Process.info(pid, :messages)
+    {:links, [conn]} = Process.info(sub, :links)
+    {client, pid, sub, conn}
+  end
+
+  # Ack at the credit base and one above it: only the second reaches the session.
+  defp assert_acks_from_base(sock, pid, sub, base, last) do
+    :ok = :sys.suspend(pid)
+    ack(sock, sub, base)
+    ack(sock, sub, last)
+    acks = fn -> for {:ack, _sub, seq} <- elem(Process.info(pid, :messages), 1), do: seq end
     Events.wait_until(fn -> acks.() != [] end)
     assert acks.() == [last]
     :ok = :sys.resume(pid)
   end
 
-  test "the credits start at the seq of the snapshot or of after", context do
-    %{core: core, port: port, socket: socket, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    %{"sub" => sub, "snapshot" => %{"instance_id" => instance}} = subscribe(socket, session)
+  defp waiting_for_slot?(conn) do
+    {:links, links} = Process.info(conn, :links)
+    waiting = {:current_function, {Outbound, :slot, 1}}
+    waiting in for(pid when is_pid(pid) <- links, do: Process.info(pid, :current_function))
+  end
+
+  test "join during streaming gets every live event once, then stopped/crashed session_end",
+       %{core: core, port: port, socket: socket, session: session} do
+    prompt(socket, session, "ok")
+    assert_receive {:waiting, provider}, 5_000
+    {joiner, %{"sub" => sub, "snapshot" => snapshot}} = open_sub(port, session)
+    assert %{"turn" => %{"partial" => %{"content" => [%{"text" => "hel"}]}}} = snapshot
+    send(provider, :go)
+    assert_receive {:waiting, tool}, 5_000
+    send(tool, :go)
+    evs = events(joiner, sub, &turn_end?/1)
+    assert contiguous?(evs, snapshot["seq"])
+    ack(joiner, sub, List.last(evs)["seq"])
+    ok!(socket, "stop", %{"session" => session})
+    assert_session_end(joiner, sub, "stopped")
+    :gen_tcp.close(joiner)
+
+    # Session crash emits session_end with reason "crashed".
+    crashed = start(socket, "gated/x")
+    %{"sub" => crash_sub} = subscribe(socket, crashed)
+    Process.exit(session_pid(core, crashed), :kill)
+    assert_session_end(socket, crash_sub, "crashed")
+  end
+
+  test "reconnect replay, tail/history pagination, and credit bases from snapshot and after",
+       %{core: core, port: port, socket: socket, session: s} do
+    pid = session_pid(core, s)
+    %{"sub" => sub, "snapshot" => %{"instance_id" => inst, "seq" => seq}} = subscribe(socket, s)
+    # Another client sends prompts: `Client.request/4` skips events before its reply.
     driver = Client.open(port)
-    prompt = %{"session" => session, "text" => "hi"}
-    assert %{"ok" => true} = Client.request(driver, "p1", "prompt", prompt)
+    prompt(driver, s, "hi")
     [first | _] = missed = events(socket, sub, &turn_end?/1)
 
-    # A snapshot after the first turn has a seq above 0.
-    late = Client.open(port)
-    %{"sub" => snap_sub, "snapshot" => %{"seq" => base}} = subscribe(late, session)
+    {late, %{"replay" => ^missed}} = open_sub(port, s, after_(inst, seq))
+    %{"snapshot" => %{"messages" => [newest]}} = subscribe(late, s, %{"tail" => 1})
+    hist = %{"session" => s, "instance_id" => inst, "before" => newest["id"]}
+    assert %{"messages" => [%{"role" => "user"}]} = ok!(late, "history", hist)
+    :gen_tcp.close(late)
+
+    # Snapshot after turn 1 starts credits at snapshot seq (> 0); after starts at after seq.
+    {snap, %{"sub" => snap_sub, "snapshot" => %{"seq" => base}}} = open_sub(port, s)
     assert base == List.last(missed)["seq"]
-    assert %{"ok" => true} = Client.request(driver, "p2", "prompt", prompt)
-    last = List.last(events(late, snap_sub, &turn_end?/1))["seq"]
-    assert_acks_from_base(late, pid, snap_sub, base, last)
+    prompt(driver, s, "hi")
+    last = List.last(events(snap, snap_sub, &turn_end?/1))["seq"]
+    assert_acks_from_base(snap, pid, snap_sub, base, last)
 
-    replay = Client.open(port)
-    after_ = %{"instance_id" => instance, "seq" => first["seq"]}
-    %{"sub" => replay_sub, "replay" => [_ | _]} = subscribe(replay, session, %{"after" => after_})
-    assert_acks_from_base(replay, pid, replay_sub, first["seq"], last)
+    {rep, %{"sub" => rsub, "replay" => [_ | _]}} = open_sub(port, s, after_(inst, first["seq"]))
+    assert_acks_from_base(rep, pid, rsub, first["seq"], last)
+    Enum.each([driver, snap, rep], &:gen_tcp.close/1)
   end
 
-  test "unsubscribe ends the sub, and the 17th subscription is refused", context do
-    %{socket: socket, session: session} = context
-    subs = for _ <- 1..16, do: subscribe(socket, session)["sub"]
+  test "mid-stream reconnect and abort preserve event continuity",
+       %{port: port, socket: driver} do
+    s1 = start(driver, "paced/900")
 
-    assert %{"error" => %{"code" => "too_many_subscriptions"}} =
-             Client.request(socket, "17", "subscribe", %{"session" => session})
+    {first, %{"sub" => sub, "snapshot" => %{"instance_id" => inst, "seq" => base}}} =
+      open_sub(port, s1)
 
-    # Two unsubscribes of one sub in a row: one reply each.
-    unsubscribe = %{"type" => "req", "op" => "unsubscribe", "params" => %{"sub" => hd(subs)}}
-    Client.send_frame(socket, Map.put(unsubscribe, "id", "u"))
-    Client.send_frame(socket, Map.put(unsubscribe, "id", "u2"))
-    replies = for _ <- 1..2, do: Client.recv(socket)
-    assert Enum.any?(replies, &match?({:frame, %{"id" => "u", "ok" => true}}, &1))
-
-    assert Enum.any?(
-             replies,
-             &match?({:frame, %{"id" => "u2", "error" => %{"code" => "unknown_sub"}}}, &1)
-           )
-
-    assert %{"sub" => _} = subscribe(socket, session)
-  end
-
-  test "a server close ends the subscriptions of the connection", context do
-    %{core: core, port: port, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    client = Client.open(port)
-    {:monitored_by, before} = Process.info(pid, :monitored_by)
-    subscribe(client, session)
-    assert {:monitored_by, [_ | _] = during} = Process.info(pid, :monitored_by)
-    assert length(during) == length(before) + 1
-    Client.send_text(client, "{}", 2)
-    assert {:close, 4400} = Client.recv(client)
-
-    Events.wait_until(fn ->
-      length(elem(Process.info(pid, :monitored_by), 1)) == length(before)
-    end)
-  end
-
-  test "a subscribe of no session gets session_not_found", %{socket: socket} do
-    assert %{"error" => %{"code" => "session_not_found"}} =
-             Client.request(socket, "s", "subscribe", %{"session" => "none"})
-  end
-
-  test "a consumer that does not ack closes with 4408", %{socket: socket} do
-    session = start(socket, "burst/x")
-
-    subscribe(socket, session)
-
-    assert %{"ok" => true} =
-             Client.request(socket, "p", "prompt", %{"session" => session, "text" => "go"})
-
-    assert {:close, 4408} = Client.until_close(socket)
-  end
-
-  test "the 17th request in flight gets busy, and a slot frees after the replies", context do
-    %{core: core, port: port, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    # A new connection: the worker of the `start` counts until it ends, which
-    # can be after its reply (#769).
-    socket = Client.open(port)
-    # Each call waits while the session is suspended, under its 5,000 ms timeout.
-    :erlang.suspend_process(pid)
-
-    for n <- 1..16 do
-      params = %{"session" => session, "text" => "t#{n}"}
-
-      Client.send_frame(socket, %{
-        "type" => "req",
-        "id" => "#{n}",
-        "op" => "follow_up",
-        "params" => params
-      })
-    end
-
-    # The session is suspended, so the next frame is the reply to "17": a
-    # `busy` to an earlier request would show here.
-    Client.send_frame(socket, %{
-      "type" => "req",
-      "id" => "17",
-      "op" => "sessions.live",
-      "params" => %{}
-    })
-
-    assert {:frame, %{"id" => "17", "error" => %{"code" => "busy"}}} = Client.recv(socket)
-    :erlang.resume_process(pid)
-    # The replies of parallel workers have no order.
-    replies = for _ <- 1..16, do: Client.recv(socket)
-
-    assert Enum.sort(for {:frame, %{"ok" => true, "id" => id}} <- replies, do: id) ==
-             Enum.sort(for n <- 1..16, do: "#{n}"),
-           "replies: #{inspect(replies)}"
-
-    Events.wait_until(fn ->
-      match?(%{"ok" => true}, Client.request(socket, "l", "sessions.live", %{}))
-    end)
-  end
-
-  @tag :slow
-  test "a call past its deadline answers timeout, and its late result is dropped", context do
-    %{core: core, socket: socket, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    :erlang.suspend_process(pid)
-    params = %{"session" => session, "model" => "gated/x"}
-    assert %{"error" => %{"code" => "timeout"}} = Client.request(socket, "m", "set_model", params)
-    :erlang.resume_process(pid)
-    assert %{"ok" => true} = Client.request(socket, "l", "sessions.live", %{})
-  end
-
-  test "a reconnect with after while the turn streams gets the replay, then the live events",
-       context do
-    %{port: port, socket: driver} = context
-    session = start(driver, "paced/900")
-    first = Client.open(port)
-
-    %{"sub" => sub, "snapshot" => %{"instance_id" => instance, "seq" => base}} =
-      subscribe(first, session)
-
-    prompt(driver, session)
+    prompt(driver, s1)
     seen = events(first, sub, &(&1["seq"] >= base + 20))
     assert contiguous?(seen, base)
-    # The connection is lost while the session still streams.
+    # Drop connection while the session still streams, then resume from last seen seq.
     :ok = :gen_tcp.close(first)
 
-    late = Client.open(port)
-    after_ = %{"instance_id" => instance, "seq" => List.last(seen)["seq"]}
-    %{"sub" => late_sub, "replay" => replay} = subscribe(late, session, %{"after" => after_})
+    after_seq = List.last(seen)["seq"]
+    {late, %{"sub" => late_sub, "replay" => replay}} = open_sub(port, s1, after_(inst, after_seq))
     live = if Enum.any?(replay, &turn_end?/1), do: [], else: events(late, late_sub, &turn_end?/1)
     missed = replay ++ live
-
-    assert contiguous?(missed, after_["seq"])
+    assert contiguous?(missed, after_seq)
     assert [%{"data" => %{"outcome" => "done"}}] = Enum.filter(missed, &turn_end?/1)
-  end
+    :gen_tcp.close(late)
 
-  test "an abort while the turn streams: the events before it come, then the aborted end",
-       context do
-    %{port: port, socket: driver} = context
-    session = start(driver, "paced/100000")
-    client = Client.open(port)
-    %{"sub" => sub, "snapshot" => %{"seq" => base}} = subscribe(client, session)
-    prompt(driver, session)
-    before = events(client, sub, &(&1["type"] == "message_update"))
-    assert %{"ok" => true} = Client.request(driver, "a", "abort", %{"session" => session})
-    rest = events(client, sub, &turn_end?/1)
-
-    assert contiguous?(before ++ rest, base)
+    # Mid-stream abort delivers prior events, aborted message_end/turn_end, and no late events.
+    s2 = start(driver, "paced/100000")
+    {client, %{"sub" => sub2, "snapshot" => %{"seq" => base2}}} = open_sub(port, s2)
+    prompt(driver, s2)
+    before = events(client, sub2, &(&1["type"] == "message_update"))
+    ok!(driver, "abort", %{"session" => s2})
+    rest = events(client, sub2, &turn_end?/1)
+    assert contiguous?(before ++ rest, base2)
     %{"turn_id" => turn} = turn_end = List.last(rest)
     assert %{"data" => %{"outcome" => "aborted"}} = turn_end
 
-    assert Enum.any?(
-             rest,
-             &match?(
-               %{"type" => "message_end", "data" => %{"error" => %{"kind" => "aborted"}}},
-               &1
-             )
-           )
+    assert Enum.any?(rest, fn e ->
+             e["type"] == "message_end" and get_in(e, ["data", "error", "kind"]) == "aborted"
+           end)
 
     # `session_end` comes after every event: none of the turn follows its end.
-    assert %{"ok" => true} = Client.request(driver, "stop", "stop", %{"session" => session})
-    assert [] = for(%{"turn_id" => ^turn} = event <- until_end(client, sub), do: event)
+    ok!(driver, "stop", %{"session" => s2})
+    assert [] = for(%{"turn_id" => ^turn} = ev <- events(client, sub2, :end), do: ev)
+    :gen_tcp.close(client)
   end
 
-  test "a request with bad params answers while the encoder slot is held; a waiting one holds no result",
-       context do
-    %{core: core, socket: socket, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    :ok = :sys.suspend(pid)
-    # The subscription takes the slot, then waits in the suspended session.
-    Client.send_request(socket, "s", "subscribe", %{"session" => session})
-    {_sub, connection} = subscriber(pid)
+  test "subscription limits, unknown session, acks, close cleanup, and slow consumer",
+       %{core: core, port: port, socket: socket, session: session} do
+    # Server close (binary frame -> 4400) ends all subscriptions on the connection.
+    pid = session_pid(core, session)
+    before = monitors(pid)
+    {client, _} = open_sub(port, session)
+    assert monitors(pid) == before + 1
+    Client.send_text(client, "{}", 2)
+    assert {:close, 4400} = Client.recv(client)
+    Events.wait_until(fn -> monitors(pid) == before end)
+
+    err!(socket, "subscribe", %{"session" => "none"}, "session_not_found")
+
+    # 17th subscription is refused; duplicate unsubscribe succeeds once then returns unknown_sub.
+    subs = for _ <- 1..16, do: subscribe(socket, session)["sub"]
+    err!(socket, "subscribe", %{"session" => session}, "too_many_subscriptions")
+    Client.send_request(socket, "u", "unsubscribe", %{"sub" => hd(subs)})
+    Client.send_request(socket, "u2", "unsubscribe", %{"sub" => hd(subs)})
+    replies = recv_by_id(socket, 2)
+    assert %{"ok" => true} = replies["u"]
+    assert %{"ok" => false, "error" => %{"code" => "unknown_sub"}} = replies["u2"]
+    %{"sub" => sub, "snapshot" => %{"seq" => seq}} = subscribe(socket, session)
+
+    # Unknown sub ack is ignored; ack above last seq closes with 4400.
+    ack(socket, "nope", 99)
+    ack(socket, sub, seq)
+    ok!(socket, "sessions.live", %{})
+    ack(socket, sub, seq + 1)
+    assert {:close, 4400} = Client.recv(socket)
+
+    # A consumer that does not ack closes with 4408.
+    slow = Client.open(port)
+    burst = start(slow, "burst/x")
+    subscribe(slow, burst)
+    prompt(slow, burst)
+    assert {:close, 4408} = Client.until_close(slow)
+  end
+
+  test "pre-reply races: sub death, coalesced acks, and unsubscribe before reply",
+       %{core: core, port: port, socket: socket, session: session} do
+    # Sub dying before subscribe reply fails both subscribe and queued unsubscribe.
+    {c1, p1, sub1, _} = pending_sub(core, port, session)
+    # Sub id "0" is the connection's first; client guesses it before reply.
+    Client.send_request(c1, "u", "unsubscribe", %{"sub" => "0"})
+    Events.wait_until(fn -> {:unsubscribe, "u"} in elem(Process.info(sub1, :messages), 1) end)
+    Process.exit(sub1, :kill)
+    replies = recv_by_id(c1, 2)
+    assert %{"ok" => false, "error" => %{"code" => "failed"}} = replies["s"]
+    assert %{"ok" => false, "error" => %{"code" => "failed"}} = replies["u"]
+    :ok = :sys.resume(p1)
+    :gen_tcp.close(c1)
+
+    # Acks before subscribe reply coalesce to the highest seq in the connection.
+    {c2, p2, sub2, _} = pending_sub(core, port, start(socket, "gated/x"))
+
+    # Only the highest ack exceeds seq: keeping first or last would not close with 4400.
+    acks =
+      for n <- [0 | Enum.to_list(100_000..3//-1)] ++ [0],
+          do: Client.text_frame(JSON.encode!(%{"type" => "ack", "sub" => "0", "seq" => n}))
+
+    :ok = :gen_tcp.send(c2, acks)
+    # Ordered frame handling ensures the connection processed every ack before replying.
+    assert %{"ok" => false} = Client.request(c2, "u", "nope", %{})
+    assert {:message_queue_len, 0} = Process.info(sub2, :message_queue_len)
+    :ok = :sys.resume(p2)
+    assert %{"ok" => true, "result" => %{"sub" => "0"}} = Client.res(c2, "s")
+    assert {:close, 4400} = Client.recv(c2)
+
+    # Unsubscribe handled before subscribe reply gets %{} when sub ends normally after reply.
+    {c3, p3, sub3, conn3} = pending_sub(core, port, start(socket, "gated/x"))
+    # Monitor before any step that can end sub so :DOWN carries the real reason (#805).
+    ref = Process.monitor(sub3)
+    :erlang.suspend_process(conn3)
+    Client.send_request(c3, "u", "unsubscribe", %{"sub" => "0"})
+    Events.wait_until(fn -> elem(Process.info(conn3, :message_queue_len), 1) > 0 end)
+    :ok = :sys.resume(p3)
+
+    Events.wait_until(fn ->
+      Process.info(sub3, :current_function) == {:current_function, {Subscription, :loop, 1}}
+    end)
+
+    # Session dies before sub receives the unsubscribe.
+    Process.exit(p3, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^sub3, :normal}
+    :erlang.resume_process(conn3)
+    assert %{"ok" => true, "result" => %{"sub" => "0"}} = Client.res(c3, "s")
+    assert %{"ok" => true, "result" => unsub_res} = Client.res(c3, "u")
+    assert unsub_res == %{}
+    :gen_tcp.close(c3)
+  end
+
+  test "in-flight limit, encoder slot isolation, and decoded binary retention",
+       %{core: core, port: port, socket: socket, session: session} do
+    # Bad params answers while encoder slot is held; a waiting op makes no session call yet.
+    {c1, p1, _sub, conn} = pending_sub(core, port, session)
     history = %{"session" => session, "instance_id" => "i", "before" => "b"}
-    Client.send_request(socket, "h", "history", history)
-    Client.send_request(socket, "bad", "history", %{history | "instance_id" => [0]})
-    assert {:frame, %{"id" => "bad", "error" => %{"code" => "bad_params"}}} = Client.recv(socket)
+    Client.send_request(c1, "h", "history", history)
+    Client.send_request(c1, "bad", "history", %{history | "instance_id" => [0]})
 
-    # The worker of "h" waits for the slot, with no call in the session.
-    Events.wait_until(fn ->
-      {:links, links} = Process.info(connection, :links)
-      waiting = {:current_function, {Outbound, :slot, 1}}
-      waiting in for(pid when is_pid(pid) <- links, do: Process.info(pid, :current_function))
-    end)
+    assert {:frame, %{"id" => "bad", "ok" => false, "error" => %{"code" => "bad_params"}}} =
+             Client.recv(c1)
 
-    assert {:messages, [_subscribe]} = Process.info(pid, :messages)
-    :ok = :sys.resume(pid)
-    assert %{"ok" => true} = Client.res(socket, "s")
-    assert %{"error" => %{"code" => "instance_changed"}} = Client.res(socket, "h")
-  end
+    Events.wait_until(fn -> waiting_for_slot?(conn) end)
+    assert {:messages, [_subscribe]} = Process.info(p1, :messages)
+    :ok = :sys.resume(p1)
+    assert %{"ok" => true} = Client.res(c1, "s")
+    assert %{"ok" => false, "error" => %{"code" => "instance_changed"}} = Client.res(c1, "h")
+    :gen_tcp.close(c1)
 
-  test "an unsubscribe handled before the subscribe reply gets {} when the sub ends after it",
-       context do
-    %{core: core, socket: socket, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    :ok = :sys.suspend(pid)
-    Client.send_request(socket, "s", "subscribe", %{"session" => session})
-    {sub, connection} = subscriber(pid)
-    # The sub waits in its call to the suspended session. The monitor comes
-    # before every step of the test that can end it, so its `:DOWN` has the
-    # real reason (#805).
-    ref = Process.monitor(sub)
+    # 17th in-flight request gets busy; slots free after replies.
+    s2 = start(socket, "gated/x")
+    p2 = session_pid(core, s2)
+    # Fresh connection: start's worker counts toward in-flight until it exits (#769).
+    c2 = Client.open(port)
+    :erlang.suspend_process(p2)
 
-    # The connection takes the unsubscribe before the subscribe reply.
-    :erlang.suspend_process(connection)
-    # The sub id "0" is the first of the connection; the client guesses it.
-    Client.send_request(socket, "u", "unsubscribe", %{"sub" => "0"})
+    for n <- 1..16,
+        do: Client.send_request(c2, "#{n}", "follow_up", %{"session" => s2, "text" => "t#{n}"})
+
+    Client.send_request(c2, "17", "sessions.live", %{})
+
+    assert {:frame, %{"id" => "17", "ok" => false, "error" => %{"code" => "busy"}}} =
+             Client.recv(c2)
+
+    :erlang.resume_process(p2)
+    replies = recv_by_id(c2, 16)
+    assert Enum.all?(1..16, &match?(%{"ok" => true}, replies["#{&1}"]))
 
     Events.wait_until(fn ->
-      Process.info(connection, :message_queue_len) != {:message_queue_len, 0}
+      match?(%{"ok" => true}, Client.request(c2, "l", "sessions.live", %{}))
     end)
 
-    :ok = :sys.resume(pid)
+    :gen_tcp.close(c2)
 
-    Events.wait_until(fn ->
-      Process.info(sub, :current_function) == {:current_function, {Subscription, :loop, 1}}
-    end)
+    # Decoded >64-byte string does not retain single or multi-part padded frame binary in session.
+    s3 = start(socket, "gated/x")
+    p3 = session_pid(core, s3)
+    {pad, params} = {900_000, %{"session" => s3, "text" => String.duplicate("t", 100)}}
 
-    # The session ends before the sub takes the unsubscribe.
-    Process.exit(pid, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^sub, :normal}
-    :erlang.resume_process(connection)
-
-    assert %{"ok" => true, "result" => %{"sub" => "0"}} = Client.res(socket, "s")
-    assert %{"ok" => true, "result" => %{}} = Client.res(socket, "u")
-  end
-
-  test "a decoded string does not keep the text of its frame in the session", context do
-    %{core: core, socket: socket, session: session} = context
-    pid = Helyx.Session.pid(%Helyx.Session{id: session, core: core})
-    pad = 900_000
-    text = String.duplicate("t", 100)
-
-    # A text over 64 bytes in a frame that a key pads: one frame, then parts.
-    for {id, op, pad_bytes} <- [{"p", "prompt", pad}, {"f", "follow_up", 2 * pad}] do
-      params = %{"session" => session, "text" => text}
-      frame = %{"type" => "req", "id" => id, "op" => op, "params" => params}
-      texts = Frame.encode(Map.put(frame, "pad", String.duplicate("p", pad_bytes)))
-      for text <- texts, do: Client.send_text(socket, IO.iodata_to_binary(text))
+    for {id, op, bytes} <- [{"p", "prompt", pad}, {"f", "follow_up", 2 * pad}] do
+      req = %{"type" => "req", "id" => id, "op" => op, "params" => params}
+      texts = Frame.encode(Map.put(req, "pad", String.duplicate("p", bytes)))
+      Enum.each(texts, &Client.send_text(socket, IO.iodata_to_binary(&1)))
       assert %{"ok" => true} = Client.res(socket, id)
     end
 
-    :erlang.garbage_collect(pid)
-    {:binary, binaries} = Process.info(pid, :binary)
+    :erlang.garbage_collect(p3)
+    {:binary, binaries} = Process.info(p3, :binary)
     assert Enum.all?(binaries, fn {_id, size, _refs} -> size < pad end)
+  end
+
+  @tag :slow
+  test "a call past its deadline answers timeout, and its late result is dropped",
+       %{core: core, socket: socket, session: session} do
+    pid = session_pid(core, session)
+    :erlang.suspend_process(pid)
+    err!(socket, "set_model", %{"session" => session, "model" => "gated/x"}, "timeout")
+    :erlang.resume_process(pid)
+    assert %{"sessions" => _} = ok!(socket, "sessions.live", %{})
   end
 end
