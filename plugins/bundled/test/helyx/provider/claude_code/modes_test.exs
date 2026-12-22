@@ -8,167 +8,115 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
 
   alias Helyx.Message
   alias Helyx.Provider.ClaudeCode
+  alias Helyx.Provider.ClaudeCode.Program
 
   @moduletag :tmp_dir
-
   setup {Helyx.Test.ClaudeCodeFake, :setup_fake}
 
-  defp can_use_tool(id, tool, input) do
-    j(%{
-      type: "control_request",
-      request_id: id,
-      request: %{subtype: "can_use_tool", tool_name: tool, input: input, tool_use_id: "toolu_1"}
-    })
-  end
+  defp user_turn, do: {:turn, "t1", %Helyx.Context{messages: [Message.user("x")]}}
 
-  defp permission_answers(bin) do
-    for %{"type" => "control_response", "response" => response} <- stdin(bin, 1),
-        do: {response["request_id"], response["response"]}
+  defp can_use_tool(id, tool, input) do
+    req = %{subtype: "can_use_tool", tool_name: tool, input: input, tool_use_id: "toolu_1"}
+    j(%{type: "control_request", request_id: id, request: req})
   end
 
   defp turn_to_approval(work, opts) do
-    {_from, _actions, state} =
-      request(
-        harness(work, opts),
-        {:turn, "t1", %Helyx.Context{messages: [Message.user("x")]}}
-      )
-
-    {actions, state} =
-      pump(
-        ClaudeCode,
-        state,
-        [],
-        &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-      )
-
-    {actions, state}
+    {_from, _actions, state} = request(harness(work, opts), user_turn())
+    approval? = &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
+    pump(ClaudeCode, state, [], approval?)
   end
 
-  test "each mode picks its permission mode, and every mode but full access asks Helyx" do
-    assert ClaudeCode.Program.mode_flags(:full_access, :default) ==
-             ["--permission-mode=bypassPermissions"]
+  defp allow_approval(bin, work, n, opts, call_line, tool, input) do
+    turn(bin, n, 1, begin() ++ [call_line, can_use_tool("req1", tool, input)])
+    script(bin, "resp.#{n}", [tool_result("toolu_1", ""), result("done")])
+    {actions, state} = turn_to_approval(work, opts)
+    assert {:event, "t1", {:approval, "req1", "toolu_1"}} in actions
+    {_from, [{:reply, _, :ok}], state} = request(state, {:approval, "t1", "req1", :allow})
+    {_actions, state} = pump(ClaudeCode, state, [], &ended?/1)
+    closed(state)
+
+    for %{"type" => "control_response", "response" => response} <- stdin(bin, n),
+        do: {response["request_id"], response["response"]}
+  end
+
+  test "maps permission, interaction, and effort options to CLI flags", %{bin: bin, work: work} do
+    ask = "--permission-prompt-tool=stdio"
+    assert Program.mode_flags(:full_access, :default) == ["--permission-mode=bypassPermissions"]
 
     for {mode, flag} <- [supervised: "manual", auto_accept_edits: "acceptEdits", auto: "auto"] do
-      assert ClaudeCode.Program.mode_flags(mode, :default) ==
-               ["--permission-mode=" <> flag, "--permission-prompt-tool=stdio"]
-
-      assert ClaudeCode.Program.mode_flags(mode, :plan) ==
-               ["--permission-mode=plan", "--permission-prompt-tool=stdio"]
+      assert Program.mode_flags(mode, :default) == ["--permission-mode=" <> flag, ask]
+      assert Program.mode_flags(mode, :plan) == ["--permission-mode=plan", ask]
     end
 
-    assert ClaudeCode.Program.mode_flags(:full_access, :plan) == [
-             "--permission-mode=plan",
-             "--permission-prompt-tool=stdio",
-             "--allow-dangerously-skip-permissions"
-           ]
-  end
+    assert Program.mode_flags(:full_access, :plan) ==
+             ["--permission-mode=plan", ask, "--allow-dangerously-skip-permissions"]
 
-  test "the program starts with the flags of the modes", %{bin: bin, work: work} do
-    turn(bin, 1, 1, reply("ok"))
-    opts = [permission_mode: :auto_accept_edits, interaction_mode: :default]
-
-    {_from, actions, state} =
-      request(harness(work, opts), {:turn, "t1", %Helyx.Context{messages: [Message.user("x")]}})
-
-    {_actions, _state} = pump(ClaudeCode, state, actions, &ended?/1)
-    assert "--permission-mode=acceptEdits" in args(bin, 1)
-    assert "--permission-prompt-tool=stdio" in args(bin, 1)
-    refute Enum.any?(args(bin, 1), &String.starts_with?(&1, "--mcp-config"))
-  end
-
-  test "the session's effort is --effort; without one the program gets no effort flag",
-       %{bin: bin, work: work} do
-    for {n, opts} <- [{1, [effort: "max"]}, {2, []}] do
+    for {n, opts} <- [
+          {1, [permission_mode: :auto_accept_edits, interaction_mode: :default, effort: "max"]},
+          {2, [permission_mode: :auto_accept_edits, interaction_mode: :default]}
+        ] do
       turn(bin, n, 1, reply("ok"))
-      context = %Helyx.Context{messages: [Message.user("x")]}
-      {_from, actions, state} = request(harness(work, opts), {:turn, "t1", context})
-      {_actions, _state} = pump(ClaudeCode, state, actions, &ended?/1)
+      {_from, actions, state} = request(harness(work, opts), user_turn())
+      {_actions, state} = pump(ClaudeCode, state, actions, &ended?/1)
+      closed(state)
     end
 
-    assert "--effort=max" in args(bin, 1)
-    refute Enum.any?(args(bin, 2), &String.starts_with?(&1, "--effort"))
+    {flags1, flags2} = {args(bin, 1), args(bin, 2)}
+    assert Enum.all?(["--permission-mode=acceptEdits", ask, "--effort=max"], &(&1 in flags1))
+    refute Enum.any?(flags1, &String.starts_with?(&1, "--mcp-config"))
+    assert Enum.all?(["--permission-mode=acceptEdits", ask], &(&1 in flags2))
+    refute Enum.any?(flags2, &String.starts_with?(&1, "--effort"))
   end
 
-  test "a can_use_tool request is an approval; an allow answers with the input",
+  test "routes can_use_tool approvals for allow, ExitPlanMode setMode, and deny-before-interrupt",
        %{bin: bin, work: work} do
-    input = %{"command" => "touch a"}
+    bash_in = %{"command" => "touch a"}
+    plan_in = %{"plan" => "1. do it"}
+    bash_call = tool_use("toolu_1", bash_in)
+    plan_block = %{type: "tool_use", id: "toolu_1", name: "ExitPlanMode", input: plan_in}
 
-    turn(bin, 1, 1, begin() ++ [tool_use("toolu_1", input), can_use_tool("req1", "Bash", input)])
-    script(bin, "resp.1", [tool_result("toolu_1", ""), result("done")])
+    # Program 1: regular allow answers with the original input.
+    opts1 = [permission_mode: :supervised]
+    answers1 = allow_approval(bin, work, 1, opts1, bash_call, "Bash", bash_in)
+    assert [{"req1", %{"behavior" => "allow", "updatedInput" => ^bash_in}}] = answers1
 
-    {actions, state} = turn_to_approval(work, permission_mode: :supervised)
-    assert {:event, "t1", {:approval, "req1", "toolu_1"}} in actions
-
-    {_from, [{:reply, _, :ok}], state} = request(state, {:approval, "t1", "req1", :allow})
-    {_actions, _state} = pump(ClaudeCode, state, [], &ended?/1)
-
-    assert [{"req1", %{"behavior" => "allow", "updatedInput" => ^input}}] =
-             permission_answers(bin)
-  end
-
-  test "an approved plan leaves plan mode for the permission mode of the session",
-       %{bin: bin, work: work} do
-    input = %{"plan" => "1. do it"}
-    exit_plan = assistant(%{type: "tool_use", id: "toolu_1", name: "ExitPlanMode", input: input})
-
-    turn(bin, 1, 1, begin() ++ [exit_plan, can_use_tool("req1", "ExitPlanMode", input)])
-    script(bin, "resp.1", [tool_result("toolu_1", ""), result("done")])
-
-    {_actions, state} =
-      turn_to_approval(work, permission_mode: :auto_accept_edits, interaction_mode: :plan)
-
-    {_from, _actions, state} = request(state, {:approval, "t1", "req1", :allow})
-    {_actions, _state} = pump(ClaudeCode, state, [], &ended?/1)
-
-    assert [{"req1", %{"behavior" => "allow", "updatedPermissions" => [set_mode]}}] =
-             permission_answers(bin)
-
+    # Program 2: an approved plan leaves plan mode for the session's permission mode.
+    opts2 = [permission_mode: :auto_accept_edits, interaction_mode: :plan]
+    answers2 = allow_approval(bin, work, 2, opts2, assistant(plan_block), "ExitPlanMode", plan_in)
+    assert [{"req1", %{"behavior" => "allow", "updatedPermissions" => [set_mode]}}] = answers2
     assert set_mode == %{"type" => "setMode", "mode" => "acceptEdits", "destination" => "session"}
-  end
 
-  test "an open permission request is denied before the interrupt; a later answer writes nothing",
-       %{bin: bin, work: work} do
-    input = %{"command" => "touch a"}
-
-    turn(bin, 1, 1, begin() ++ [tool_use("toolu_1", input), can_use_tool("req1", "Bash", input)])
-    script(bin, "ctl.1", [interrupted(), aborted()])
-
-    {_actions, state} = turn_to_approval(work, permission_mode: :supervised)
+    # Program 3: an open permission request is denied before the interrupt.
+    turn(bin, 3, 1, begin() ++ [bash_call, can_use_tool("req1", "Bash", bash_in)])
+    script(bin, "ctl.3", [interrupted(), aborted()])
+    {_actions, state} = turn_to_approval(work, opts1)
     {:ok, _actions} = interrupt(state)
 
     assert [
              %{"type" => "user"},
              %{"type" => "control_response", "response" => %{"request_id" => "req1"} = denied},
              %{"type" => "control_request", "request" => %{"subtype" => "interrupt"}}
-           ] = stdin(bin, 1)
+           ] = stdin(bin, 3)
 
     assert %{"behavior" => "deny"} = denied["response"]
   end
 
-  test "with a transport, the program gets the /mcp server and a call runs as a tool request",
+  test "with a transport, the program gets /mcp and routes tool calls",
        %{bin: bin, work: work, core: core} do
     start_supervised!({Helyx.Transport.WebSocket, core: core, port: 0})
     tools = [%{name: "read", description: "Reads.", parameters: %{"type" => "object"}}]
     turn(bin, 1, 1, begin())
 
     {:ok, state} = ClaudeCode.init("haiku", tools, cwd: work, core: core)
-    context = %Helyx.Context{messages: [Message.user("x")]}
-    {_from, _actions, state} = request(state, {:turn, "t1", context})
+    {_from, _actions, state} = request(state, user_turn())
     state = settle(ClaudeCode, state, &(&1.turn.phase == :started))
 
     ["--mcp-config=" <> config] =
       Enum.filter(args(bin, 1), &String.starts_with?(&1, "--mcp-config"))
 
-    assert %{
-             "mcpServers" => %{
-               "helyx" => %{
-                 "type" => "http",
-                 "url" => "http://127.0.0.1:" <> _,
-                 "headers" => %{"Authorization" => "Bearer ${HELYX_MCP_TOKEN}"}
-               }
-             }
-           } = JSON.decode!(config)
-
+    assert %{"mcpServers" => %{"helyx" => server}} = JSON.decode!(config)
+    assert %{"type" => "http", "url" => "http://127.0.0.1:" <> _} = server
+    assert server["headers"] == %{"Authorization" => "Bearer ${HELYX_MCP_TOKEN}"}
     assert [{"HELYX_MCP_TOKEN", _token}] = state.stream.env
 
     ref = make_ref()
@@ -177,9 +125,7 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     assert {:ok, [{:event, "t1", {:tool_request, call_id, "read", %{"path" => "a"}}}], state} =
              ClaudeCode.info(call, state)
 
-    {_from, [{:reply, _, :ok}], _state} =
-      request(state, {:tool_result, "t1", call_id, {:ok, "x"}})
-
+    {_from, [{:reply, _, :ok}], _} = request(state, {:tool_result, "t1", call_id, {:ok, "x"}})
     assert_received {^ref, {:ok, "x"}}
   end
 end
