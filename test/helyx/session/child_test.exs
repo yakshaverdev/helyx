@@ -5,145 +5,107 @@ defmodule Helyx.Session.ChildTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]
-  import Helyx.Test.SessionCase, only: [start_core: 2, final_text: 1]
+  import Helyx.Test.SessionCase, only: [final_text: 1, start_core: 2]
 
-  alias Helyx.{Session, Store}
+  alias Helyx.{Core, Session, Sessions, Store}
 
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
-    %{
-      core:
-        start_core([Helyx.Test.Provider, Helyx.Test.Tool.Upcase, Helyx.Test.Tool.Context],
-          sessions_dir: dir
-        )
-    }
+    plugins = [Helyx.Test.Provider, Helyx.Test.Tool.Upcase, Helyx.Test.Tool.Context]
+    %{core: start_core(plugins, sessions_dir: dir)}
   end
 
   defp parent(call_id), do: %{session_id: "parent000000", call_id: call_id}
 
-  defp start(core, dir, opts),
+  defp start(core, dir, opts \\ []),
     do: Session.start(core, [model: "test/tools", cwd: dir, sessions_dir: dir] ++ opts)
 
   defp tool_names(session) do
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
+    {:ok, _snapshot, ref} = Session.subscribe(session)
     :ok = Session.prompt(session, "names")
-    final_text(collect_until(:turn_end))
+    text = final_text(collect_until(:turn_end))
+    Process.demonitor(ref, [:flush])
+    text
   end
 
-  test "a session gets only the tools that `:tools` names", %{core: core, tmp_dir: dir} do
-    {:ok, all} = start(core, dir, [])
-    assert tool_names(all) == "context,upcase"
-
-    {:ok, child} = start(core, dir, tools: ["upcase", "no such tool"])
-    assert tool_names(child) == "upcase"
-    {:ok, other} = start(core, dir, tools: ["context"])
-    assert tool_names(other) == "context"
-  end
-
-  test "a bad tool list starts nothing", %{core: core, tmp_dir: dir} do
+  test "validates :tools/:parent and filters session tools", %{core: core, tmp_dir: dir} do
     for bad <- ["upcase", [:upcase], ["upcase" | "context"], %{}] do
-      assert start(core, dir, tools: bad) == {:error, :invalid_tools}
+      got = start(core, dir, tools: bad)
+      assert got == {:error, :invalid_tools}, "tools=#{inspect(bad)}, got: #{inspect(got)}"
     end
 
-    assert {:ok, []} = Store.list_sessions(Helyx.Core.store(core))
+    for bad <- [
+          %{session_id: "short", call_id: "c"},
+          %{session_id: nil, call_id: "c"},
+          Map.put(parent("c"), :extra, 1),
+          %{"session_id" => "parent000000", "call_id" => "c"},
+          "parent000000",
+          parent(String.duplicate("a", 257)),
+          parent(String.duplicate("é", 128) <> "a"),
+          parent(""),
+          parent(<<0xFF>>),
+          parent(1)
+        ] do
+      got = start(core, dir, parent: bad)
+      assert got == {:error, :invalid_parent}, "parent=#{inspect(bad)}, got: #{inspect(got)}"
+    end
+
+    assert {:ok, []} = Store.list_sessions(Core.store(core))
+
+    for {opts, expected} <- [
+          {[], "context,upcase"},
+          {[tools: ["upcase", "no such tool"]], "upcase"},
+          {[tools: ["context"]], "context"}
+        ] do
+      {:ok, session} = start(core, dir, opts)
+      got = tool_names(session)
+      assert got == expected, "opts=#{inspect(opts)}, got: #{inspect(got)}"
+    end
+
+    for ok <- [String.duplicate("a", 256), String.duplicate("é", 128), "a"] do
+      assert {:ok, _} = start(core, dir, parent: parent(ok))
+    end
   end
 
-  test "the session row links the parent; the list and the newest pick leave the child out", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    {:ok, top} = start(core, dir, [])
+  test "child links parent, gets child_id, hides from list/pick", %{core: core, tmp_dir: dir} do
+    {:ok, %{id: top_id} = top} = start(core, dir)
     tool_names(top)
-    {:ok, child} = start(core, dir, parent: parent("call_1"))
+    link = %{session_id: top_id, call_id: "c1"}
+    {:ok, %{id: child_id} = child} = start(core, dir, parent: link)
     tool_names(child)
 
-    store = Helyx.Core.store(core)
-    assert {:ok, meta} = Store.find(store, child.id)
-    assert meta.parent == %{session_id: "parent000000", call_id: "call_1"}
-    assert {:ok, [summary], nil} = Store.list_saved(store, :all, 50)
-    assert summary.id == top.id
-    assert {:ok, picked_id, _cwd} = Store.pick(store, dir, [])
-    assert picked_id == top.id
-  end
-
-  test "a child has the id of its link and is excluded from newest pick", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    {:ok, top} = start(core, dir, [])
-    tool_names(top)
-    {:ok, child} = start(core, dir, parent: %{session_id: top.id, call_id: "c1"})
-    tool_names(child)
-
-    store = Helyx.Core.store(core)
-    assert child.id == Helyx.Sessions.child_id(top.id, "c1")
+    store = Core.store(core)
+    assert child_id == Sessions.child_id(top_id, "c1")
     # The rule of the codec note in docs/features/wire-protocol.md.
-    assert Helyx.Sessions.child_id("parent000000", "call_1") == "cq72viQEpSGW"
-    assert {:ok, %{id: id}} = Store.find(store, child.id)
-    assert id == child.id
-    assert {:ok, picked_id, _cwd} = Store.pick(store, dir, [])
-    assert picked_id == top.id
+    assert Sessions.child_id("parent000000", "call_1") == "cq72viQEpSGW"
+    assert {:ok, %{id: ^child_id, parent: ^link}} = Store.find(store, child_id)
+    assert {:ok, [%{id: ^top_id}], nil} = Store.list_saved(store, :all, 50)
+    assert {:ok, ^top_id, _cwd} = Store.pick(store, dir, [])
   end
 
-  test "a second child of one link, in any folder, starts nothing and keeps the first session", %{
-    core: core,
-    tmp_dir: dir
-  } do
+  test "duplicate child link gets eexist live/stopped/concurrent", %{core: core, tmp_dir: dir} do
     link = parent("c1")
-    {:ok, first} = start(core, dir, parent: link)
+    {:ok, %{id: first_id} = first} = start(core, dir, parent: link)
     tool_names(first)
-    :ok = Helyx.Sessions.stop(first)
-    store = Helyx.Core.store(core)
-    {:ok, before} = Store.list_entries(store, session_id: first.id)
+    assert start(core, dir, parent: link) == {:error, {:create_failed, :eexist}}
+    assert Session.pid(first) != nil
 
-    assert {:error, {:create_failed, :eexist}} = start(core, dir, parent: link)
+    :ok = Sessions.stop(first)
+    store = Core.store(core)
+    {:ok, before} = Store.list_entries(store, session_id: first_id)
     other = Path.join(dir, "other")
     File.mkdir_p!(other)
-    opts = [model: "test/tools", cwd: other, sessions_dir: dir, parent: link]
-    assert {:error, {:create_failed, :eexist}} = Session.start(core, opts)
-    assert {:ok, ^before} = Store.list_entries(store, session_id: first.id)
-    assert {:ok, %{id: id}} = Store.find(store, first.id)
-    assert id == first.id
-  end
-
-  test "a second child of one link while the first runs, or at once, gets eexist and no attach",
-       %{
-         core: core,
-         tmp_dir: dir
-       } do
-    {:ok, first} = start(core, dir, parent: parent("c1"))
-    assert start(core, dir, parent: parent("c1")) == {:error, {:create_failed, :eexist}}
-    assert Session.pid(first) != nil
+    assert start(core, dir, parent: link) == {:error, {:create_failed, :eexist}}
+    other_opts = [model: "test/tools", cwd: other, sessions_dir: dir, parent: link]
+    assert Session.start(core, other_opts) == {:error, {:create_failed, :eexist}}
+    assert {:ok, ^before} = Store.list_entries(store, session_id: first_id)
+    assert {:ok, %{id: ^first_id}} = Store.find(store, first_id)
 
     # In memory too, where no file is created.
     opts = [model: "test/tools", cwd: dir, parent: parent("c2")]
     results = Task.await_many(for _ <- 1..4, do: Task.async(fn -> Session.start(core, opts) end))
     assert [{:ok, _}] = Enum.filter(results, &match?({:ok, _}, &1))
     assert Enum.count(results, &(&1 == {:error, {:create_failed, :eexist}})) == 3
-  end
-
-  test "the parent call id has 1 to 256 bytes of UTF-8", %{core: core, tmp_dir: dir} do
-    for ok <- [String.duplicate("a", 256), String.duplicate("é", 128), "a"] do
-      assert {:ok, _} = start(core, dir, parent: parent(ok))
-    end
-
-    for bad <- [String.duplicate("a", 257), String.duplicate("é", 128) <> "a", "", <<0xFF>>, 1] do
-      assert start(core, dir, parent: parent(bad)) == {:error, :invalid_parent}
-    end
-  end
-
-  test "a bad parent link starts nothing", %{core: core, tmp_dir: dir} do
-    for bad <- [
-          %{session_id: "short", call_id: "c"},
-          %{session_id: nil, call_id: "c"},
-          Map.put(parent("c"), :extra, 1),
-          %{"session_id" => "parent000000", "call_id" => "c"},
-          "parent000000"
-        ] do
-      assert start(core, dir, parent: bad) == {:error, :invalid_parent}
-    end
-
-    assert {:ok, []} = Store.list_sessions(Helyx.Core.store(core))
   end
 end
