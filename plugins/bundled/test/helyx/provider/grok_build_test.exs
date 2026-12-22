@@ -34,67 +34,51 @@ defmodule Helyx.Provider.GrokBuildTest do
   }
   """
 
-  setup %{tmp_dir: tmp} do
-    program = Path.join(tmp, "grok")
-    File.write!(program, @fake)
-    File.chmod!(program, 0o755)
-    Helyx.Test.Hands.fake()
+  @call %{toolCallId: "c1", title: "Run ls", kind: "execute"}
+  @tool Map.merge(@call, %{sessionUpdate: "tool_call", rawInput: %{command: "ls"}})
 
-    on(tmp, "initialize", [
-      %{id: "@", result: %{protocolVersion: 1, agentCapabilities: %{loadSession: true}}}
-    ])
-
-    on(tmp, "session/new", [
-      %{
-        id: "@",
-        result: %{sessionId: "s1", modes: %{availableModes: [%{id: "default"}, %{id: "plan"}]}}
-      }
-    ])
-
-    on(tmp, "session/set_mode", [%{id: "@", result: %{}}])
-    %{dir: tmp, program: program}
-  end
-
-  defp on(dir, name, lines) do
-    file =
-      if String.starts_with?(name, "reply."),
-        do: name,
-        else: "on." <> String.replace(name, "/", "_")
-
-    File.write!(Path.join(dir, file), Enum.map(lines, &[JSON.encode!(&1), "\n"]))
-  end
-
-  defp update(update), do: %{method: "session/update", params: %{sessionId: "s1", update: update}}
-  defp ended(reason), do: %{id: "@P", result: %{stopReason: reason}}
-
-  defp tool(status, fields \\ %{}) do
-    Map.merge(
-      %{
-        sessionUpdate: "tool_call",
-        toolCallId: "c1",
-        title: "Run ls",
-        kind: "execute",
-        status: status,
-        rawInput: %{command: "ls"}
-      },
-      fields
-    )
-  end
-
-  defp asking do
-    %{
-      id: 7,
-      method: "session/request_permission",
-      params: %{
-        sessionId: "s1",
-        toolCall: %{toolCallId: "c1", title: "Run ls", kind: "execute"},
-        options: [
-          %{optionId: "yes", name: "Allow", kind: "allow_once"},
-          %{optionId: "no", name: "Reject", kind: "reject_once"}
-        ]
-      }
+  @asking %{
+    id: 7,
+    method: "session/request_permission",
+    params: %{
+      sessionId: "s1",
+      toolCall: @call,
+      options: [%{optionId: "yes", kind: "allow_once"}, %{optionId: "no", kind: "reject_once"}]
     }
+  }
+
+  setup do
+    Helyx.Test.Hands.fake()
+    :ok
   end
+
+  defp fake(tmp, name, scripts \\ []) do
+    dir = Path.join(tmp, name)
+    File.mkdir_p!(dir)
+    exe = Path.join(dir, "grok")
+    File.write!(exe, @fake)
+    File.chmod!(exe, 0o755)
+    modes = %{availableModes: [%{id: "default"}, %{id: "plan"}]}
+    init = %{protocolVersion: 1, agentCapabilities: %{loadSession: true}}
+    on(dir, "initialize", [%{id: "@", result: init}])
+    on(dir, "session/new", [%{id: "@", result: %{sessionId: "s1", modes: modes}}])
+    on(dir, "session/set_mode", [%{id: "@", result: %{}}])
+    for {key, lines} <- scripts, do: on(dir, key, lines)
+    dir
+  end
+
+  defp on(dir, "reply." <> _ = f, lines), do: put(dir, f, lines)
+  defp on(dir, name, lines), do: put(dir, "on." <> String.replace(name, "/", "_"), lines)
+  defp put(d, f, ls), do: File.write!(Path.join(d, f), Enum.map(ls, &[JSON.encode!(&1), "\n"]))
+  defp update(u), do: %{method: "session/update", params: %{sessionId: "s1", update: u}}
+  defp chunk(kind, text), do: update(%{sessionUpdate: kind, content: %{type: "text", text: text}})
+  defp ended(reason), do: %{id: "@P", result: %{stopReason: reason}}
+  defp tool(status, fields \\ %{}), do: Map.merge(@tool, Map.put(fields, :status, status))
+  defp ended?(a), do: Enum.any?(a, &match?({:event, _, {k, _}} when k in [:done, :error], &1))
+  defp approval?(a), do: Enum.any?(a, &match?({:event, _, {:approval, _, _}}, &1))
+  defp events(actions), do: for({:event, "t1", event} <- actions, do: event)
+  defp sent_msg(dir, method), do: Enum.find(lines(dir), &(&1["method"] == method))
+  defp sent(dir, method), do: sent_msg(dir, method)["params"]
 
   defp lines(dir) do
     dir
@@ -104,13 +88,15 @@ defmodule Helyx.Provider.GrokBuildTest do
     |> Enum.map(&JSON.decode!/1)
   end
 
-  defp sent(dir, method), do: Enum.find(lines(dir), &(&1["method"] == method))
+  defp outcome(dir, id) do
+    dir
+    |> lines()
+    |> Enum.find(&(&1["id"] == id and not Map.has_key?(&1, "method")))
+    |> get_in(["result", "outcome"])
+  end
 
-  defp answer_to(dir, id),
-    do: Enum.find(lines(dir), &(&1["id"] == id and not Map.has_key?(&1, "method")))
-
-  defp connect(ctx, opts \\ []),
-    do: GrokBuild.init("m", [], [cwd: ctx.dir, program: ctx.program] ++ opts)
+  defp connect(dir, opts),
+    do: GrokBuild.init("m", [], [cwd: dir, program: Path.join(dir, "grok")] ++ opts)
 
   defp ask(state, request) do
     from = make_ref()
@@ -118,181 +104,124 @@ defmodule Helyx.Provider.GrokBuildTest do
     {from, actions, state}
   end
 
-  defp turn(state), do: ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
+  defp start_turn(dir, opts) do
+    {:ok, state} = connect(dir, opts)
+    ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("go")]}})
+  end
 
-  defp ended?(actions),
-    do: Enum.any?(actions, &match?({:event, _, {kind, _}} when kind in [:done, :error], &1))
+  defp run_turn(dir, opts \\ []) do
+    {from, actions, state} = start_turn(dir, opts)
+    assert [{:reply, ^from, :ok} | _] = actions
+    {actions, state} = pump(GrokBuild, state, actions, &ended?/1)
+    close(state)
+    events(actions)
+  end
 
-  defp events(actions), do: for({:event, "t1", event} <- actions, do: event)
+  defp open_approval(tmp, name, scripts \\ []) do
+    dir = fake(tmp, name, [{"session/prompt", [update(tool("pending")), @asking]} | scripts])
+    {_from, actions, state} = start_turn(dir, permission_mode: :supervised)
+    {actions, state} = pump(GrokBuild, state, actions, &approval?/1)
+    {dir, events(actions), state}
+  end
 
   defp close(state) do
     {from, [], state} = ask(state, :close)
     assert {[{:reply, ^from, :ok}], _state} = pump(GrokBuild, state, [], replied?(from))
   end
 
-  test "a turn streams thinking, text, and tool calls, and stores the session id", ctx do
-    on(ctx.dir, "session/prompt", [
-      update(%{sessionUpdate: "agent_thought_chunk", content: %{type: "text", text: "hmm"}}),
-      update(%{sessionUpdate: "agent_message_chunk", content: %{type: "text", text: "Listing."}}),
+  test "turn streams thinking, text, and tool calls, checks wire, and status", %{tmp_dir: tmp} do
+    content = [%{type: "content", content: %{type: "text", text: "a.txt"}}]
+
+    done = %{
+      sessionUpdate: "tool_call_update",
+      toolCallId: "c1",
+      status: "completed",
+      content: content
+    }
+
+    prompt = [
+      chunk("agent_thought_chunk", "hmm"),
+      chunk("agent_message_chunk", "Listing."),
       update(tool("pending")),
-      update(%{
-        sessionUpdate: "tool_call_update",
-        toolCallId: "c1",
-        status: "completed",
-        content: [%{type: "content", content: %{type: "text", text: "a.txt"}}]
-      }),
-      update(%{sessionUpdate: "agent_message_chunk", content: %{type: "text", text: "Done."}}),
+      update(done),
+      chunk("agent_message_chunk", "Done."),
       ended("end_turn")
-    ])
+    ]
 
-    {:ok, state} = connect(ctx)
-    {from, actions, state} = turn(state)
-    assert [{:reply, ^from, :ok} | _] = actions
-    {actions, state} = pump(GrokBuild, state, actions, &ended?/1)
-
+    dir = fake(tmp, "stream", [{"session/prompt", prompt}])
     stored = HarnessIO.session_id("s1", @args)
+    args = %{"command" => "ls", "title" => "Run ls"}
+    call = %Message.ToolCall{id: "c1", name: "execute", arguments: args}
 
     assert [
              {:resume_id, ^stored, 0},
              {:thinking_delta, "hmm"},
              {:text_delta, "Listing."},
-             {:tool_call,
-              %Message.ToolCall{
-                id: "c1",
-                name: "execute",
-                arguments: %{"command" => "ls", "title" => "Run ls"}
-              }},
+             {:tool_call, ^call},
              {:tool_result, "c1", {:ok, "a.txt"}},
              {:text_delta, "Done."},
              {:done, %{stop_reason: :end_turn, usage: nil}}
-           ] = events(actions)
+           ] = run_turn(dir)
 
-    close(state)
-    assert %{"params" => %{"protocolVersion" => 1}} = sent(ctx.dir, "initialize")
-    assert %{"params" => %{"cwd" => cwd, "mcpServers" => []}} = sent(ctx.dir, "session/new")
-    assert cwd == ctx.dir
+    assert %{"protocolVersion" => 1} = sent(dir, "initialize")
+    assert %{"cwd" => ^dir, "mcpServers" => []} = sent(dir, "session/new")
 
-    assert %{
-             "params" => %{"sessionId" => "s1", "prompt" => [%{"type" => "text", "text" => "go"}]}
-           } = sent(ctx.dir, "session/prompt")
+    assert %{"sessionId" => "s1", "prompt" => [%{"type" => "text", "text" => "go"}]} =
+             sent(dir, "session/prompt")
 
-    assert sent(ctx.dir, "session/set_mode") == nil
+    assert sent_msg(dir, "session/set_mode") == nil
+    assert %{kind: :harness, available: available, models: []} = GrokBuild.status()
+    assert is_boolean(available)
   end
 
-  test "plan mode selects the plan session mode", ctx do
-    {:ok, state} = connect(ctx, interaction_mode: :plan)
+  test "plan mode selects plan and resume loads session without replay", %{tmp_dir: tmp} do
+    plan = fake(tmp, "plan")
+    {:ok, state} = connect(plan, interaction_mode: :plan)
     close(state)
+    assert %{"sessionId" => "s1", "modeId" => "plan"} = sent(plan, "session/set_mode")
 
-    assert %{"params" => %{"sessionId" => "s1", "modeId" => "plan"}} =
-             sent(ctx.dir, "session/set_mode")
-  end
-
-  test "a saved resume id loads the session, and its replay is not streamed", ctx do
-    on(ctx.dir, "session/load", [
-      update(%{sessionUpdate: "agent_message_chunk", content: %{type: "text", text: "old"}}),
-      %{id: "@", result: %{}}
-    ])
-
-    on(ctx.dir, "session/prompt", [ended("end_turn")])
-
-    {:ok, state} = connect(ctx, resume_id: HarnessIO.session_id("s1", @args))
-    {_from, actions, state} = turn(state)
-    {actions, state} = pump(GrokBuild, state, actions, &ended?/1)
-    assert [{:done, %{stop_reason: :end_turn}}] = events(actions)
-    close(state)
-
-    assert %{"params" => %{"sessionId" => "s1"}} = sent(ctx.dir, "session/load")
-    assert sent(ctx.dir, "session/new") == nil
-  end
-
-  for {decision, option} <- [allow: "yes", deny: "no"] do
-    test "a supervised permission request is an approval: #{decision}", ctx do
-      on(ctx.dir, "session/prompt", [update(tool("pending")), asking()])
-
-      on(ctx.dir, "reply.7", [
-        update(tool("completed", %{sessionUpdate: "tool_call_update"})),
-        ended("end_turn")
+    resume =
+      fake(tmp, "resume", [
+        {"session/load", [chunk("agent_message_chunk", "old"), %{id: "@", result: %{}}]},
+        {"session/prompt", [ended("end_turn")]}
       ])
 
-      {:ok, state} = connect(ctx, permission_mode: :supervised)
-      {_from, actions, state} = turn(state)
+    assert [{:done, %{stop_reason: :end_turn}}] =
+             run_turn(resume, resume_id: HarnessIO.session_id("s1", @args))
 
-      {actions, state} =
-        pump(
-          GrokBuild,
-          state,
-          actions,
-          &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-        )
-
-      assert {:approval, "7", "c1"} = List.last(events(actions))
-
-      decision = if unquote(decision) == :allow, do: :allow, else: {:deny, "no"}
-      {_from, [{:reply, _, :ok}], state} = ask(state, {:approval, "t1", "7", decision})
-      {actions, state} = pump(GrokBuild, state, [], &ended?/1)
-      assert {:done, _} = List.last(events(actions))
-      close(state)
-
-      assert %{
-               "result" => %{
-                 "outcome" => %{"outcome" => "selected", "optionId" => unquote(option)}
-               }
-             } =
-               answer_to(ctx.dir, 7)
-    end
+    assert %{"sessionId" => "s1"} = sent(resume, "session/load")
+    assert sent_msg(resume, "session/new") == nil
   end
 
-  test "an interrupt settles a pending request and cancels the turn", ctx do
-    on(ctx.dir, "session/prompt", [update(tool("pending")), asking()])
-    on(ctx.dir, "session/cancel", [ended("cancelled")])
+  test "permissions: supervised allow/deny, interrupt, and close", %{tmp_dir: tmp} do
+    reply = [update(tool("completed", %{sessionUpdate: "tool_call_update"})), ended("end_turn")]
 
-    {:ok, state} = connect(ctx, permission_mode: :supervised)
-    {_from, actions, state} = turn(state)
+    for {label, decision, option} <- [{"allow", :allow, "yes"}, {"deny", {:deny, "no"}, "no"}] do
+      {dir, ev, state} = open_approval(tmp, "sup_" <> label, [{"reply.7", reply}])
+      assert List.last(ev) == {:approval, "7", "c1"}, label
+      {_from, replies, state} = ask(state, {:approval, "t1", "7", decision})
+      assert match?([{:reply, _, :ok}], replies), label
+      {actions, state} = pump(GrokBuild, state, [], &ended?/1)
+      assert match?({:done, _}, List.last(events(actions))), label
+      close(state)
+      assert outcome(dir, 7) == %{"outcome" => "selected", "optionId" => option}, label
+    end
 
-    {_actions, state} =
-      pump(
-        GrokBuild,
-        state,
-        actions,
-        &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-      )
-
+    {intr, _ev, state} = open_approval(tmp, "intr", [{"session/cancel", [ended("cancelled")]}])
     {from, [], state} = ask(state, {:interrupt, "t1"})
     {actions, state} = pump(GrokBuild, state, [], replied?(from))
 
     assert [
              {:tool_result, "c1", {:error, _}},
              {:error, %Helyx.ProviderError{provider: "grok-build", kind: "cancelled"}}
-           ] =
-             events(actions)
+           ] = events(actions)
 
     close(state)
+    assert %{"outcome" => "cancelled"} = outcome(intr, 7)
+    assert %{"sessionId" => "s1"} = sent(intr, "session/cancel")
 
-    assert %{"result" => %{"outcome" => %{"outcome" => "cancelled"}}} = answer_to(ctx.dir, 7)
-    assert %{"params" => %{"sessionId" => "s1"}} = sent(ctx.dir, "session/cancel")
-  end
-
-  test "a close settles a pending request", ctx do
-    on(ctx.dir, "session/prompt", [update(tool("pending")), asking()])
-
-    {:ok, state} = connect(ctx, permission_mode: :supervised)
-    {_from, actions, state} = turn(state)
-
-    {_actions, state} =
-      pump(
-        GrokBuild,
-        state,
-        actions,
-        &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-      )
-
+    {closing, _ev, state} = open_approval(tmp, "close")
     close(state)
-
-    assert %{"result" => %{"outcome" => %{"outcome" => "cancelled"}}} = answer_to(ctx.dir, 7)
-  end
-
-  test "status reports a harness with no catalog" do
-    assert %{kind: :harness, available: available, models: []} = GrokBuild.status()
-    assert is_boolean(available)
+    assert %{"outcome" => "cancelled"} = outcome(closing, 7)
   end
 end

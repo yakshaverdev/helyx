@@ -5,6 +5,8 @@ defmodule Helyx.Provider.FakeTest do
 
   import Helyx.Test.Events
 
+  alias Helyx.Message
+  alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
   alias Helyx.Session
 
@@ -18,110 +20,81 @@ defmodule Helyx.Provider.FakeTest do
 
   setup do
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, Upcase]})
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake, Upcase]})
     %{core: core}
   end
 
-  defp final_message(events), do: List.last(messages(events))
-
-  test "one prompt runs one turn and emits the loop events in order", %{core: core} do
-    {:ok, session} = Session.start(core, model: "fake/echo")
+  defp start_session(core, model) do
+    {:ok, session} = Session.start(core, model: model)
     {:ok, _, _} = Session.subscribe(session)
-    :ok = Session.prompt(session, "hello there")
+    session
+  end
 
-    events = collect_until(:turn_end)
+  defp run_turn(session, text) do
+    :ok = Session.prompt(session, text)
+    collect_until(:turn_end)
+  end
 
-    assert Enum.map(events, & &1.type) == [
-             :turn_start,
-             :message_start,
-             :message_end,
-             :message_start,
-             :message_update,
-             :message_update,
-             :message_end,
-             :turn_end
-           ]
+  defp final_text(events), do: events |> messages() |> List.last() |> Message.text()
+
+  test "echo emits ordered loop events and isolates concurrent sessions", %{core: core} do
+    session = start_session(core, "fake/echo")
+    events = run_turn(session, "hello there")
+
+    assert Enum.map(events, & &1.type) ==
+             ~w(turn_start message_start message_end message_start
+                message_update message_update message_end turn_end)a
 
     assert Enum.map(events, & &1.seq) == Enum.to_list(1..8)
     assert Enum.all?(events, &(&1.session_id == session.id))
     assert [turn_id] = events |> Enum.map(& &1.turn_id) |> Enum.uniq()
     assert is_binary(turn_id)
 
-    [_, user_start, _, _, delta1, delta2, assistant_end | _] = events
-    assert %Helyx.Message{role: :user} = user_start.data.message
-    assert delta1.data.text_delta == "hello"
-    assert delta2.data.text_delta == " there"
-    assert %Helyx.Message{role: :assistant, model: "fake/echo"} = assistant_end.data.message
-    assert Helyx.Message.text(assistant_end.data.message) == "hello there"
-  end
+    [_, user_ev, _, _, d1, d2, reply_ev | _] = events
+    assert %Message{role: :user} = user_ev.data.message
+    assert {d1.data.text_delta, d2.data.text_delta} == {"hello", " there"}
+    assert %Message{role: :assistant, model: "fake/echo"} = reply_ev.data.message
+    assert Message.text(reply_ev.data.message) == "hello there"
 
-  test "a scripted model replays its responses in order", %{core: core} do
-    :ok = Fake.script(core, "scripted", [["one"], ["two", " and", " three"]])
-    {:ok, session} = Session.start(core, model: "fake/scripted")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "first")
-    first = collect_until(:turn_end)
-    assert Helyx.Message.text(final_message(first)) == "one"
-
-    :ok = Session.prompt(session, "second")
-    second = collect_until(:turn_end)
-    assert Helyx.Message.text(final_message(second)) == "two and three"
-    assert hd(second).seq == length(first) + 1
-  end
-
-  test "two sessions run at once without interfering", %{core: core} do
-    {:ok, a} = Session.start(core, model: "fake/echo")
-    {:ok, b} = Session.start(core, model: "fake/echo")
-    {:ok, _, _} = Session.subscribe(a)
-    {:ok, _, _} = Session.subscribe(b)
+    {a, b} = {start_session(core, "fake/echo"), start_session(core, "fake/echo")}
     :ok = Session.prompt(a, "alpha")
     :ok = Session.prompt(b, "beta")
 
-    events = collect_until(:turn_end) ++ collect_until(:turn_end)
-    by_session = Enum.group_by(events, & &1.session_id)
-
+    both = collect_until(:turn_end) ++ collect_until(:turn_end)
+    by_session = Enum.group_by(both, & &1.session_id)
     assert map_size(by_session) == 2
-    assert Enum.map(by_session[a.id], & &1.seq) == Enum.to_list(1..7)
-    assert Enum.map(by_session[b.id], & &1.seq) == Enum.to_list(1..7)
-    assert Helyx.Message.text(final_message(by_session[a.id])) == "alpha"
-    assert Helyx.Message.text(final_message(by_session[b.id])) == "beta"
+
+    for {s, text} <- [{a, "alpha"}, {b, "beta"}] do
+      assert Enum.map(by_session[s.id], & &1.seq) == Enum.to_list(1..7), text
+      assert final_text(by_session[s.id]) == text, text
+    end
   end
 
-  test "an unknown provider prefix is rejected at start", %{core: core} do
-    assert {:error, {:unknown_provider, "nope"}} = Session.start(core, model: "nope/x")
-  end
+  test "scripted replay, tool calls, unknown provider rejection, and error isolation",
+       %{core: core} do
+    :ok = Fake.script(core, "scripted", [["one"], ["two", " and", " three"]])
+    session = start_session(core, "fake/scripted")
 
-  test "a scripted tool call runs and the next response sees the result", %{core: core} do
-    call = %Helyx.Message.ToolCall{id: "c1", name: "upcase", arguments: %{"text" => "hi"}}
+    first = run_turn(session, "first")
+    assert final_text(first) == "one"
+    second = run_turn(session, "second")
+    assert final_text(second) == "two and three"
+    assert hd(second).seq == length(first) + 1
+
+    call = %ToolCall{id: "c1", name: "upcase", arguments: %{"text" => "hi"}}
     :ok = Fake.script(core, "caller", [["Calling.", call], ["Done."]])
-    {:ok, session} = Session.start(core, model: "fake/caller")
-    {:ok, _, _} = Session.subscribe(session)
+    events = core |> start_session("fake/caller") |> run_turn("go")
 
-    :ok = Session.prompt(session, "go")
-    events = collect_until(:turn_end)
-    assert Helyx.Message.text(final_message(events)) == "Done."
+    assert final_text(events) == "Done."
+    assert [%{message: tool_end}] = of_type(events, :tool_execution_end)
+    assert Message.text(tool_end) == "HI"
+    assert [%{role: :user}, %{role: :assistant, stop_reason: :tool_use} | _] = messages(events)
 
-    [tool_end] = for %{type: :tool_execution_end, data: data} <- events, do: data.message
-    assert Helyx.Message.text(tool_end) == "HI"
+    assert {:error, {:unknown_provider, "nope"}} = Session.start(core, model: "nope/x")
 
-    [first | _] =
-      for %{type: :message_end, data: %{message: %{role: :assistant} = m}} <- events, do: m
-
-    assert first.stop_reason == :tool_use
-  end
-
-  test "a bad script item fails only its own turn", %{core: core} do
     :ok = Fake.script(core, "bad", [[42]])
     :ok = Fake.script(core, "good", [["fine"]])
-    {:ok, bad} = Session.start(core, model: "fake/bad")
-    {:ok, _, _} = Session.subscribe(bad)
-    :ok = Session.prompt(bad, "go")
-    assert List.last(collect_until(:turn_end)).data.outcome == :error
-
-    {:ok, good} = Session.start(core, model: "fake/good")
-    {:ok, _, _} = Session.subscribe(good)
-    :ok = Session.prompt(good, "go")
-    assert Helyx.Message.text(final_message(collect_until(:turn_end))) == "fine"
+    assert List.last(core |> start_session("fake/bad") |> run_turn("go")).data.outcome == :error
+    assert final_text(core |> start_session("fake/good") |> run_turn("go")) == "fine"
   end
 end

@@ -31,53 +31,49 @@ defmodule Helyx.Provider.OpenCodeTest do
   }
   """
 
-  setup %{tmp_dir: tmp} do
-    bin = Path.join(tmp, "bin")
-    File.mkdir_p!(bin)
-    File.write!(Path.join(bin, "opencode"), @fake)
-    File.chmod!(Path.join(bin, "opencode"), 0o755)
+  @permission %{
+    id: 100,
+    method: "session/request_permission",
+    params: %{
+      sessionId: "ses_1",
+      toolCall: %{toolCallId: "c1", kind: "edit", rawInput: %{"path" => "a"}},
+      options: [%{optionId: "once", kind: "allow_once"}, %{optionId: "no", kind: "reject_once"}]
+    }
+  }
+
+  setup do
     Helyx.Test.Hands.fake()
+    :ok
+  end
+
+  defp fake(tmp, name, scripts) do
+    bin = Path.join(tmp, name)
+    File.mkdir_p!(bin)
+    exe = Path.join(bin, "opencode")
+    File.write!(exe, @fake)
+    File.chmod!(exe, 0o755)
     on(bin, "initialize", [%{id: "@", result: %{protocolVersion: 1}}])
     on(bin, "session/new", [%{id: "@", result: %{sessionId: "ses_1"}}])
     on(bin, "session/set_config_option", [%{id: "@", result: %{}}])
-    %{bin: bin, work: tmp}
+    for {key, lines} <- scripts, do: on(bin, key, lines)
+    bin
   end
 
-  defp on(bin, key, lines),
-    do:
-      File.write!(
-        Path.join(bin, "on." <> String.replace(key, "/", "_")),
-        Enum.map(lines, &[JSON.encode!(Map.put(&1, :jsonrpc, "2.0")), "\n"])
-      )
+  defp on(bin, key, lines) do
+    path = Path.join(bin, "on." <> String.replace(key, "/", "_"))
+    File.write!(path, Enum.map(lines, &[JSON.encode!(Map.put(&1, :jsonrpc, "2.0")), "\n"]))
+  end
 
-  defp update(update),
-    do: %{method: "session/update", params: %{sessionId: "ses_1", update: update}}
-
+  defp update(u), do: %{method: "session/update", params: %{sessionId: "ses_1", update: u}}
   defp chunk(kind, text), do: update(%{sessionUpdate: kind, content: %{type: "text", text: text}})
   defp tool(kind, fields), do: update(Map.merge(%{sessionUpdate: kind, toolCallId: "c1"}, fields))
   defp stop(reason, id \\ 5), do: %{id: id, result: %{stopReason: reason}}
-
-  defp permission do
-    options = [%{optionId: "once", kind: "allow_once"}, %{optionId: "no", kind: "reject_once"}]
-
-    %{
-      id: 100,
-      method: "session/request_permission",
-      params: %{
-        sessionId: "ses_1",
-        toolCall: %{toolCallId: "c1", kind: "edit", rawInput: %{"path" => "a"}},
-        options: options
-      }
-    }
-  end
-
-  defp connect(bin, work, opts \\ []),
-    do:
-      OpenCode.init(
-        "opencode-go/glm-5.3",
-        [],
-        [cwd: work, program: Path.join(bin, "opencode")] ++ opts
-      )
+  defp ended?(a), do: Enum.any?(a, &match?({:event, "t1", {k, _}} when k in [:done, :error], &1))
+  defp approval?(a), do: Enum.any?(a, &match?({:event, _, {:approval, _, _}}, &1))
+  defp events(actions), do: for({:event, "t1", event} <- actions, do: event)
+  defp env_config(bin), do: JSON.decode!(File.read!(Path.join(bin, "env")))
+  defp sent_params(bin, m), do: for(%{"method" => ^m} = msg <- stdin(bin), do: msg["params"])
+  defp outcomes(bin), do: for(%{"id" => 100, "result" => r} <- stdin(bin), do: r["outcome"])
 
   defp ask(state, request) do
     from = make_ref()
@@ -85,37 +81,42 @@ defmodule Helyx.Provider.OpenCodeTest do
     {from, actions, state}
   end
 
-  defp turn(state), do: ask(state, {:turn, "t1", %Helyx.Context{messages: [Message.user("hi")]}})
+  defp start_turn(bin, work, opts, msgs \\ [Message.user("hi")]) do
+    opts = [cwd: work, program: Path.join(bin, "opencode")] ++ opts
+    {:ok, state} = OpenCode.init("opencode-go/glm-5.3", [], opts)
+    ask(state, {:turn, "t1", %Helyx.Context{messages: msgs}})
+  end
 
-  defp ended?(actions),
-    do: Enum.any?(actions, &match?({:event, "t1", {kind, _}} when kind in [:done, :error], &1))
+  defp run_turn(bin, work, opts \\ [], msgs \\ [Message.user("hi")]) do
+    {from, actions, state} = start_turn(bin, work, opts, msgs)
+    {actions, state} = pump(OpenCode, state, actions, &ended?/1)
+    assert {:reply, from, :ok} in actions
+    close(state)
+    events(actions)
+  end
 
-  defp events(actions), do: for({:event, "t1", event} <- actions, do: event)
+  defp open_approval(work, name, opts, scripts \\ []) do
+    bin = fake(work, name, [{"session/prompt", [@permission]} | scripts])
+    {_from, actions, state} = start_turn(bin, work, opts)
+    {actions, state} = pump(OpenCode, state, actions, &approval?/1)
+    {bin, events(actions), state}
+  end
 
-  defp stdin(bin),
-    do:
-      bin
-      |> Path.join("stdin")
-      |> File.read!()
-      |> String.split("\n", trim: true)
-      |> Enum.map(&JSON.decode!/1)
-
-  defp sent(bin, method), do: Enum.filter(stdin(bin), &(&1["method"] == method))
-
-  defp replies(bin),
-    do: Enum.filter(stdin(bin), &(&1["id"] == 100 and Map.has_key?(&1, "result")))
+  defp stdin(bin) do
+    bin
+    |> Path.join("stdin")
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.map(&JSON.decode!/1)
+  end
 
   defp close(state) do
     {from, [], state} = ask(state, :close)
-    assert {[{:reply, ^from, :ok}], state} = pump(OpenCode, state, [], replied?(from))
-    state
+    assert {[{:reply, ^from, :ok}], _state} = pump(OpenCode, state, [], replied?(from))
   end
 
-  test "a turn streams text, thinking, and a tool call, then ends with done", %{
-    bin: bin,
-    work: work
-  } do
-    on(bin, "session/prompt", [
+  test "turn streams thinking, text, and tool call, checks wire, and status", %{tmp_dir: work} do
+    prompt = [
       chunk("agent_thought_chunk", "hmm"),
       chunk("agent_message_chunk", "Hel"),
       chunk("agent_message_chunk", "lo"),
@@ -123,194 +124,112 @@ defmodule Helyx.Provider.OpenCodeTest do
       tool("tool_call_update", %{status: "in_progress", rawInput: %{command: "ls"}}),
       tool("tool_call_update", %{status: "completed", rawOutput: %{output: "a\n"}}),
       stop("end_turn")
-    ])
+    ]
 
-    {:ok, state} = connect(bin, work)
-    {from, actions, state} = turn(state)
-    {actions, state} = pump(OpenCode, state, actions, &ended?/1)
-
-    assert {:reply, from, :ok} in actions
+    bin = fake(work, "stream", [{"session/prompt", prompt}])
     stored = OpenCode.stored_id("ses_1")
+    call = %Message.ToolCall{id: "c1", name: "execute", arguments: %{"command" => "ls"}}
 
     assert [
              {:resume_id, ^stored, 0},
              {:thinking_delta, "hmm"},
              {:text_delta, "Hel"},
              {:text_delta, "lo"},
-             {:tool_call,
-              %Message.ToolCall{id: "c1", name: "execute", arguments: %{"command" => "ls"}}},
+             {:tool_call, ^call},
              {:tool_result, "c1", {:ok, "a\n"}},
              {:done, %{stop_reason: :end_turn, usage: nil}}
-           ] = events(actions)
+           ] = run_turn(bin, work)
 
-    close(state)
     assert File.read!(Path.join(bin, "args")) == "acp"
-    assert JSON.decode!(File.read!(Path.join(bin, "env"))) == %{"permission" => %{"*" => "allow"}}
-    assert [%{"params" => %{"cwd" => ^work, "mcpServers" => []}}] = sent(bin, "session/new")
+    assert env_config(bin) == %{"permission" => %{"*" => "allow"}}
+    assert [%{"cwd" => ^work, "mcpServers" => []}] = sent_params(bin, "session/new")
 
     assert [
              %{"configId" => "model", "value" => "opencode-go/glm-5.3"},
              %{"configId" => "mode", "value" => "build"}
-           ] =
-             Enum.map(sent(bin, "session/set_config_option"), & &1["params"])
+           ] = sent_params(bin, "session/set_config_option")
 
-    assert [
-             %{
-               "params" => %{
-                 "sessionId" => "ses_1",
-                 "prompt" => [%{"type" => "text", "text" => "hi"}]
-               }
-             }
-           ] =
-             sent(bin, "session/prompt")
+    assert [%{"sessionId" => "ses_1", "prompt" => [%{"type" => "text", "text" => "hi"}]}] =
+             sent_params(bin, "session/prompt")
+
+    assert %{kind: :harness, available: available, models: []} = OpenCode.status()
+    assert is_boolean(available)
   end
 
-  test "under supervised mode a permission request is an approval, and allow picks allow_once",
-       %{bin: bin, work: work} do
-    on(bin, "session/prompt", [permission()])
-
-    on(bin, "reply", [
-      tool("tool_call_update", %{status: "completed", rawOutput: "ok"}),
-      stop("end_turn")
-    ])
-
-    {:ok, state} = connect(bin, work, permission_mode: :supervised, interaction_mode: :plan)
-    {_from, actions, state} = turn(state)
-
-    {actions, state} =
-      pump(
-        OpenCode,
-        state,
-        actions,
-        &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-      )
-
-    assert [{:resume_id, _, 0}, {:tool_call, %{id: "c1", name: "edit"}}, {:approval, "100", "c1"}] =
-             events(actions)
-
-    assert JSON.decode!(File.read!(Path.join(bin, "env"))) == %{"permission" => %{"*" => "ask"}}
+  test "permissions: supervised/plan, full access, interrupt, and close", %{tmp_dir: work} do
+    reply = [tool("tool_call_update", %{status: "completed", rawOutput: "ok"}), stop("end_turn")]
+    opts = [permission_mode: :supervised, interaction_mode: :plan]
+    {bin, ev, state} = open_approval(work, "sup", opts, [{"reply", reply}])
+    assert [{:resume_id, _, 0}, {:tool_call, call}, {:approval, "100", "c1"}] = ev
+    assert %{id: "c1", name: "edit"} = call
+    assert env_config(bin) == %{"permission" => %{"*" => "ask"}}
 
     assert %{"configId" => "mode", "value" => "plan"} =
-             List.last(sent(bin, "session/set_config_option"))["params"]
+             List.last(sent_params(bin, "session/set_config_option"))
 
     {from, actions, state} = ask(state, {:approval, "t1", "100", :allow})
     assert actions == [{:reply, from, :ok}]
     {actions, state} = pump(OpenCode, state, [], &ended?/1)
     assert [{:tool_result, "c1", {:ok, "ok"}}, {:done, _}] = events(actions)
     close(state)
+    assert [%{"outcome" => "selected", "optionId" => "once"}] = outcomes(bin)
 
-    assert [%{"result" => %{"outcome" => %{"outcome" => "selected", "optionId" => "once"}}}] =
-             replies(bin)
-  end
+    full = fake(work, "full", [{"session/prompt", [@permission]}, {"reply", [stop("end_turn")]}])
+    refute Enum.any?(run_turn(full, work), &match?({:approval, _, _}, &1))
+    assert [%{"optionId" => "once"}] = outcomes(full)
 
-  test "under full access a permission request is allowed at once", %{bin: bin, work: work} do
-    on(bin, "session/prompt", [permission()])
-    on(bin, "reply", [stop("end_turn")])
-
-    {:ok, state} = connect(bin, work)
-    {_from, actions, state} = turn(state)
-    {actions, state} = pump(OpenCode, state, actions, &ended?/1)
-    refute Enum.any?(events(actions), &match?({:approval, _, _}, &1))
-    close(state)
-    assert [%{"result" => %{"outcome" => %{"optionId" => "once"}}}] = replies(bin)
-  end
-
-  test "an interrupt settles the open permission request, then cancels the session", %{
-    bin: bin,
-    work: work
-  } do
-    on(bin, "session/prompt", [permission()])
-    on(bin, "session/cancel", [stop("cancelled")])
-
-    {:ok, state} = connect(bin, work, permission_mode: :supervised)
-    {_from, actions, state} = turn(state)
-
-    {_actions, state} =
-      pump(
-        OpenCode,
-        state,
-        actions,
-        &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-      )
-
+    intr_scripts = [{"session/cancel", [stop("cancelled")]}]
+    {intr, _ev, state} = open_approval(work, "intr", [permission_mode: :supervised], intr_scripts)
     {from, [], state} = ask(state, {:interrupt, "t1"})
     {actions, state} = pump(OpenCode, state, [], replied?(from))
     assert [{:event, "t1", {:error, {:opencode, "cancelled"}}}, {:reply, ^from, :ok}] = actions
-
     # A later answer of the settled request writes nothing.
     {_from, _actions, state} = ask(state, {:approval, "t1", "100", :allow})
     close(state)
 
-    lines = stdin(bin)
+    lines = stdin(intr)
     settled = Enum.find_index(lines, &(&1["id"] == 100))
     cancel = Enum.find_index(lines, &(&1["method"] == "session/cancel"))
     assert settled < cancel
-    assert [%{"result" => %{"outcome" => %{"outcome" => "cancelled"}}}] = replies(bin)
-    assert [%{"params" => %{"sessionId" => "ses_1"}}] = sent(bin, "session/cancel")
-  end
+    assert [%{"outcome" => "cancelled"}] = outcomes(intr)
+    assert [%{"sessionId" => "ses_1"}] = sent_params(intr, "session/cancel")
 
-  test "a close settles the open permission request", %{bin: bin, work: work} do
-    on(bin, "session/prompt", [permission()])
-
-    {:ok, state} = connect(bin, work, permission_mode: :auto_accept_edits)
-    {_from, actions, state} = turn(state)
-
-    {_actions, state} =
-      pump(
-        OpenCode,
-        state,
-        actions,
-        &Enum.any?(&1, fn a -> match?({:event, _, {:approval, _, _}}, a) end)
-      )
-
+    {edit, _ev, state} = open_approval(work, "close_edit", permission_mode: :auto_accept_edits)
     close(state)
-
-    assert JSON.decode!(File.read!(Path.join(bin, "env"))) == %{
-             "permission" => %{"*" => "ask", "edit" => "allow"}
-           }
-
-    assert [%{"result" => %{"outcome" => %{"outcome" => "cancelled"}}}] = replies(bin)
+    assert env_config(edit) == %{"permission" => %{"*" => "ask", "edit" => "allow"}}
+    assert [%{"outcome" => "cancelled"}] = outcomes(edit)
   end
 
-  test "a resume loads the stored session and ignores its replayed history", %{
-    bin: bin,
-    work: work
-  } do
-    on(bin, "session/load", [chunk("agent_message_chunk", "old"), %{id: "@", result: %{}}])
-    on(bin, "session/prompt", [chunk("agent_message_chunk", "new"), stop("end_turn")])
+  test "resume loads session without replay and starts fresh when lost", %{tmp_dir: work} do
+    bin =
+      fake(work, "resume", [
+        {"session/load", [chunk("agent_message_chunk", "old"), %{id: "@", result: %{}}]},
+        {"session/prompt", [chunk("agent_message_chunk", "new"), stop("end_turn")]}
+      ])
 
-    {:ok, state} = connect(bin, work, resume_id: OpenCode.stored_id("ses_1"))
-    {_from, actions, state} = turn(state)
-    {actions, state} = pump(OpenCode, state, actions, &ended?/1)
-    close(state)
+    assert [{:text_delta, "new"}, {:done, _}] =
+             run_turn(bin, work, resume_id: OpenCode.stored_id("ses_1"))
 
-    assert [{:text_delta, "new"}, {:done, _}] = events(actions)
-    assert [%{"params" => %{"sessionId" => "ses_1", "cwd" => ^work}}] = sent(bin, "session/load")
-    assert sent(bin, "session/new") == []
-  end
+    assert [%{"sessionId" => "ses_1", "cwd" => ^work}] = sent_params(bin, "session/load")
+    assert sent_params(bin, "session/new") == []
 
-  test "a lost session starts fresh and reports the history it left out", %{bin: bin, work: work} do
-    on(bin, "session/load", [%{id: "@", error: %{code: -32_002, message: "not found"}}])
-    on(bin, "session/prompt", [stop("end_turn", "@")])
+    lost =
+      fake(work, "lost", [
+        {"session/load", [%{id: "@", error: %{code: -32_002, message: "not found"}}]},
+        {"session/prompt", [stop("end_turn", "@")]}
+      ])
 
-    messages = [
+    msgs = [
       Message.user("a"),
       %Message{role: :assistant, content: [%Message.Text{text: "b"}]},
       Message.user("c")
     ]
 
-    {:ok, state} = connect(bin, work, resume_id: OpenCode.stored_id("ses_0"))
-    {_from, actions, state} = ask(state, {:turn, "t1", %Helyx.Context{messages: messages}})
-    {actions, state} = pump(OpenCode, state, actions, &ended?/1)
-    close(state)
-
     stored = OpenCode.stored_id("ses_1")
-    assert [{:resume_id, ^stored, 2}, {:done, _}] = events(actions)
-    assert [_] = sent(bin, "session/new")
-  end
 
-  test "status/0 reports a harness for providers.list" do
-    assert %{kind: :harness, available: available, models: []} = OpenCode.status()
-    assert is_boolean(available)
+    assert [{:resume_id, ^stored, 2}, {:done, _}] =
+             run_turn(lost, work, [resume_id: OpenCode.stored_id("ses_0")], msgs)
+
+    assert [_] = sent_params(lost, "session/new")
   end
 end
