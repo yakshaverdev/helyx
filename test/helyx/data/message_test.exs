@@ -3,112 +3,92 @@ defmodule Helyx.MessageTest do
 
   alias Helyx.Message
 
-  test "cap_integers replaces only an integer of more than 100 digits, at any depth" do
+  @max 65_536
+
+  test "cap_integers/1 and big_integer?/1 match only integers over 100 digits at any depth" do
     at = 10 ** 100 - 1
     over = 10 ** 100
     marker = "integer of more than 100 digits removed"
 
-    small = %{
-      "under" => 10 ** 99 - 1,
-      at => "key",
-      "a" => at,
-      "b" => -at,
-      "c" => 1.0e300,
-      "d" => "é",
-      "e" => nil,
-      "f" => []
-    }
+    small = [
+      %{"under" => 10 ** 99 - 1, at => "key", "a" => at, "b" => -at, "c" => 1.0e300},
+      ["é", nil, [], {1, 2}, ~D[2026-09-19], self()]
+    ]
 
-    assert Message.cap_integers(small) == small
+    nested = %{"a" => over, "b" => [1, [-over], %{"c" => at}]}
+    nested_capped = %{"a" => marker, "b" => [1, [marker], %{"c" => at}]}
+    structs = [%Date{year: over, month: 1, day: 1}, %Duration{second: -over}]
 
-    assert Message.cap_integers(%{over => 1}) == %{marker => 1}
-
-    assert Message.cap_integers(%{"a" => over, "b" => [1, [-over], %{"c" => over - 1}]}) ==
-             %{"a" => marker, "b" => [1, [marker], %{"c" => over - 1}]}
-
-    # A tuple and an improper list are walked.
-    assert Message.cap_integers(%{"a" => {over, 1}, "b" => [1 | over]}) ==
-             %{"a" => {marker, 1}, "b" => [1 | marker]}
-
-    # A struct that holds such an integer becomes the marker as a whole: JSON
-    # encodes a Date and a Duration.
-    assert Message.cap_integers([%Date{year: over, month: 1, day: 1}, %Duration{second: -over}]) ==
-             [marker, marker]
-
-    assert Message.cap_integers([~D[2026-09-19], self()]) == [~D[2026-09-19], self()]
-
-    # The predicate takes the same walk and agrees with the cap.
-    refute Message.big_integer?([small, ~D[2026-09-19], self()])
-
-    for value <- [-over, %{over => 1}, {1, over}, [1 | over], %Duration{second: over}] do
-      assert Message.big_integer?(value)
+    for {label, input, expected, big?} <- [
+          {"within 100 digits", small, small, false},
+          {"negative over", -over, marker, true},
+          {"map key", %{over => 1}, %{marker => 1}, true},
+          {"nested map/list", nested, nested_capped, true},
+          {"tuple", {over, 1}, {marker, 1}, true},
+          {"improper list", [1 | over], [1 | marker], true},
+          {"structs", structs, [marker, marker], true}
+        ] do
+      assert Message.cap_integers(input) == expected, label
+      assert Message.big_integer?(input) == big?, label
     end
   end
 
-  test "resume_id? accepts valid UTF-8 of 1 to 256 bytes" do
-    assert Message.resume_id?("a")
-    assert Message.resume_id?(String.duplicate("a", 256))
-    refute Message.resume_id?("")
-    refute Message.resume_id?(String.duplicate("a", 257))
-    refute Message.resume_id?(<<255>>)
+  test "resume_id?/1 accepts valid UTF-8 of 1 to 256 bytes" do
+    for {label, id, expected} <- [
+          {"1 byte", "a", true},
+          {"256 bytes", String.duplicate("a", 256), true},
+          {"empty", "", false},
+          {"257 bytes", String.duplicate("a", 257), false},
+          {"invalid UTF-8", <<255>>, false}
+        ] do
+      assert Message.resume_id?(id) == expected, label
+    end
   end
 
-  describe "cut_result/1" do
-    @max 65_536
+  test "cut_result/1 keeps valid text up to 65_536 bytes and cuts longer text evenly" do
+    at = String.duplicate("x", @max)
+    assert Message.cut_result(at) == at
 
-    test "a valid result at the limit or one under is returned unchanged; one over is cut" do
-      for bytes <- [@max - 1, @max] do
-        text = String.duplicate("x", bytes)
-        assert Message.cut_result(text) == text
-      end
+    over = Message.cut_result(String.duplicate("x", @max + 1))
+    assert byte_size(over) <= @max
+    assert over =~ ~r/\A\[cut to \d+ of 65537 bytes, start and end kept\]\n/
 
-      cut = Message.cut_result(String.duplicate("x", @max + 1))
-      assert byte_size(cut) <= @max
-      assert cut =~ ~r/^\[cut to \d+ of 65537 bytes, start and end kept\]\n/
-    end
+    text = "first line\n" <> String.duplicate("x", 200_000) <> "\nexit 3"
+    cut = Message.cut_result(text)
 
-    test "a result over the limit becomes a notice line, its head, a marker line, and its tail" do
-      text = "first line\n" <> String.duplicate("x", 200_000) <> "\nexit 3"
+    assert byte_size(cut) <= @max
+    assert [notice, "first line", head, "[… cut …]", tail, "exit 3"] = String.split(cut, "\n")
+    kept_head = byte_size("first line\n" <> head)
+    kept_tail = byte_size(tail <> "\nexit 3")
+    kept = kept_head + kept_tail
+    assert notice == "[cut to #{kept} of #{byte_size(text)} bytes, start and end kept]"
+    assert head =~ ~r/^x+$/ and tail =~ ~r/^x+$/
+    assert abs(kept_head - kept_tail) <= 1
+    assert Message.cut_result(cut) == cut
+  end
+
+  test "cut_result/1 drops split runes cleanly and repairs invalid UTF-8 before cutting" do
+    emoji = String.duplicate("😀", 20_000)
+
+    for pad <- 0..3 do
+      label = "pad=#{pad}"
+      text = String.duplicate("x", pad) <> emoji <> String.duplicate("y", pad)
       cut = Message.cut_result(text)
-
-      assert byte_size(cut) <= @max
-      assert [notice, "first line", head, marker, tail, "exit 3"] = String.split(cut, "\n")
-      kept_head = byte_size("first line\n" <> head)
-      kept_tail = byte_size(tail <> "\nexit 3")
-      kept = kept_head + kept_tail
-      assert notice == "[cut to #{kept} of #{byte_size(text)} bytes, start and end kept]"
-      assert marker == "[… cut …]"
-      assert head =~ ~r/^x+$/ and tail =~ ~r/^x+$/
-      # The head and the tail each get half of the room.
-      assert abs(kept_head - kept_tail) <= 1
-      # A second cut changes nothing.
-      assert Message.cut_result(cut) == cut
+      assert String.valid?(cut), label
+      assert byte_size(cut) <= @max, label
+      assert String.ends_with?(cut, "😀" <> String.duplicate("y", pad)), label
+      assert Message.cut_result(cut) == cut, label
     end
 
-    test "the cut drops a character that it splits, at the end of the head and the start of the tail" do
-      for pad <- 0..3 do
-        emoji = String.duplicate("😀", 20_000)
-        text = String.duplicate("x", pad) <> emoji <> String.duplicate("y", pad)
-        cut = Message.cut_result(text)
-        assert String.valid?(cut)
-        assert byte_size(cut) <= @max
-        assert String.ends_with?(cut, "😀" <> String.duplicate("y", pad))
-        assert Message.cut_result(cut) == cut
-      end
-    end
+    repaired = Message.cut_result(:binary.copy(<<255>>, 60_000))
+    assert String.valid?(repaired)
+    assert byte_size(repaired) <= @max
 
-    test "invalid bytes are replaced before the cut, so the repaired text is cut to the limit" do
-      cut = Message.cut_result(:binary.copy(<<255>>, 60_000))
-
-      assert String.valid?(cut)
-      assert byte_size(cut) <= @max
-
-      assert cut =~
-               ~r/^\[cut to \d+ of 180000 bytes, start and end kept\]\n\x{FFFD}+\n\[… cut …\]\n\x{FFFD}+$/u
-    end
+    assert repaired =~
+             ~r/^\[cut to \d+ of 180000 bytes, start and end kept\]\n\x{FFFD}+\n\[… cut …\]\n\x{FFFD}+$/u
   end
 
-  test "bytes counts text, thinking, and the JSON arguments of a tool call" do
+  test "bytes/1 counts text, thinking, and the JSON arguments of a tool call" do
     call = %Message.ToolCall{id: "c", name: "bash", arguments: %{"cmd" => "ls"}}
 
     message = %Message{

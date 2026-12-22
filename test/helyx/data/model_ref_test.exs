@@ -3,40 +3,36 @@ defmodule Helyx.ModelRefTest do
 
   alias Helyx.ModelRef
 
-  test "a ref splits at the first slash and joins back" do
-    assert {:ok, %ModelRef{provider: "a", model: "b/c"} = ref} = ModelRef.parse("a/b/c")
-    assert ModelRef.to_string(ref) == "a/b/c"
-  end
+  test "parse/1 and to_string/1 split at the first slash and accept valid refs" do
+    # Blank-rendering chars outside category C are accepted by design.
+    invisible =
+      for ch <- ["\u3164", "\u2800", "\uFE0F", "\u034F"] do
+        {"non-C #{inspect(ch)}", "p/a#{ch}b", "p", "a#{ch}b"}
+      end
 
-  test "both parts must be present" do
-    for bad <- ["", "a", "a/", "/b", "/"] do
-      assert {:error, {:invalid_model_ref, ^bad}} = ModelRef.parse(bad)
+    base = [
+      {"multi-slash", "a/b/c", "a", "b/c"},
+      {"256 ASCII", "p/" <> String.duplicate("m", 254), "p", String.duplicate("m", 254)},
+      {"256 UTF-8", "p/" <> String.duplicate("é", 127), "p", String.duplicate("é", 127)}
+    ]
+
+    for {label, input, provider, model} <- base ++ invisible do
+      expected = %ModelRef{provider: provider, model: model}
+      assert ModelRef.parse(input) == {:ok, expected}, label
+      assert ModelRef.to_string(expected) == input, label
     end
   end
 
-  test "the limit is 256 bytes: at it, one under, one over, and multibyte" do
-    ref = fn bytes -> "p/" <> String.duplicate("m", bytes - 2) end
+  test "parse/1 rejects missing parts, >256 bytes, invalid UTF-8, whitespace, and category C" do
+    over_ascii = "p/" <> String.duplicate("m", 255)
+    over_utf8 = "p/" <> String.duplicate("é", 128)
+    parts = ["", "a", "a/", "/b", "/"]
+    chars = [<<"p/", 255>>, "p/a b", "p/a\n", "p/\e]0;x", "p/a\u200Bb", " p/a", "p/a\u00A0b"]
 
-    assert {:ok, _} = ModelRef.parse(ref.(255))
-    assert {:ok, _} = ModelRef.parse(ref.(256))
-    assert {:error, {:invalid_model_ref, _}} = ModelRef.parse(ref.(257))
-
-    # 127 two-byte characters: 256 bytes with the prefix, 258 with one more.
-    assert {:ok, _} = ModelRef.parse("p/" <> String.duplicate("é", 127))
-    assert {:error, {:invalid_model_ref, _}} = ModelRef.parse("p/" <> String.duplicate("é", 128))
-  end
-
-  test "characters that show as nothing but are outside category C are accepted" do
-    # The stated limit of the rule: two refs that look the same can differ.
-    for shown_as_nothing <- ["\u3164", "\u2800", "\uFE0F", "\u034F"] do
-      assert {:ok, %ModelRef{model: model}} = ModelRef.parse("p/a" <> shown_as_nothing <> "b")
-      assert model == "a" <> shown_as_nothing <> "b"
-    end
-  end
-
-  test "invalid UTF-8, whitespace, and category C characters are rejected" do
-    for bad <- [<<"p/", 255>>, "p/a b", "p/a\n", "p/\e]0;x", "p/a\u200Bb", " p/a", "p/a\u00A0b"] do
-      assert {:error, {:invalid_model_ref, ^bad}} = ModelRef.parse(bad)
+    for {group, inputs} <- [parts: parts, size: [over_ascii, over_utf8], chars: chars],
+        bad <- inputs do
+      label = "#{group}: #{inspect(bad)}"
+      assert ModelRef.parse(bad) == {:error, {:invalid_model_ref, bad}}, label
     end
   end
 end
