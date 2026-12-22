@@ -1,5 +1,7 @@
 defmodule Helyx.Product.ScaffoldTest do
-  use ExUnit.Case, async: true
+  # Not async: the boot tests start generated applications which configure the
+  # global `:approval_hook` and `:product_tool` app envs.
+  use ExUnit.Case, async: false
 
   alias Helyx.Product.Scaffold
 
@@ -196,43 +198,55 @@ defmodule Helyx.Product.ScaffoldTest do
           do: Code.compile_file(Path.join([dir, "lib", file]))
 
       app = String.to_atom(name)
+      prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
+      prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
       Application.put_env(app, :providers, [Helyx.Provider.Fake])
       Application.put_env(app, :server_token, "scaffold-secret")
 
       on_exit(fn ->
         Application.delete_env(app, :providers)
         Application.delete_env(app, :server_token)
+
+        if prev_approval == nil,
+          do: Application.delete_env(:helyx_plugins, :approval_hook),
+          else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
+
+        if prev_product_tool == nil,
+          do: Application.delete_env(:helyx_plugins, :product_tool),
+          else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
       end)
 
       assert mod.root() == dir
       assert mod.mode().model_context_opts == [product_root: dir]
       assert Helyx.Tool.Skill in mod.plugins()
 
-      # Ordinary domain Core must not silently receive developer/repair tools.
+      # Single Core includes both the product plugin and developer/product tools.
       for tool <- Helyx.ProductAgent.developer_tools() do
-        refute tool in mod.plugins()
-        assert tool in mod.repair_plugins()
+        assert tool in mod.plugins()
       end
 
       assert mod.approval_config() == [
-               default: :ask,
+               default: :allow,
                repo_root: dir,
                bash_outside_repo: :ask
              ]
 
       config = File.read!(Path.join(dir, "config/config.exs"))
       assert config =~ "config :helyx_plugins, :approval_hook"
+      assert config =~ "default: :allow"
       assert config =~ "repo_root: Path.expand(\"..\", __DIR__)"
       assert config =~ "bash_outside_repo: :ask"
       assert config =~ "safe_mode_file: nil"
 
       gitignore = File.read!(Path.join(dir, ".gitignore"))
       assert gitignore =~ "/.helyx/safe_mode*"
+      refute gitignore =~ "/.helyx/repair/"
 
       readme = File.read!(Path.join(dir, "README.md"))
-      assert readme =~ ":repair_port"
-      assert readme =~ ":repair_token"
       assert readme =~ ":safe_mode_file"
+      refute readme =~ ":repair_port"
+      refute readme =~ ":repair_token"
+      refute readme =~ "eject"
 
       assert mod.safe_mode_file() == Path.join(dir, ".helyx/safe_mode")
 
@@ -262,15 +276,14 @@ defmodule Helyx.Product.ScaffoldTest do
       assert {:ok, "Hello, Ada, from Scaffold Smoke " <> _} = plugin.run(%{"name" => "Ada"}, dir)
 
       assert is_pid(Process.whereis(Module.concat(mod, Hub)))
-      domain_sup = Module.concat(mod, DomainSupervisor)
+      top_sup = Module.concat(mod, Supervisor)
 
       assert {_, listener, _, _} =
-               List.keyfind(Supervisor.which_children(domain_sup), Helyx.Transport.WebSocket, 0)
+               List.keyfind(Supervisor.which_children(top_sup), Helyx.Transport.WebSocket, 0)
 
       port = mod.port()
       assert port > 0
       assert port == Helyx.Transport.WebSocket.port(listener)
-      assert mod.repair_port() == nil
 
       # A generated non-coding product rejects git, worktree, file, and checkpoint ops by default.
       socket = Helyx.Test.WireClient.open(port, "scaffold-secret")
@@ -306,7 +319,7 @@ defmodule Helyx.Product.ScaffoldTest do
       assert :ok = Helyx.ProductSupervisor.enter_safe_mode(ps)
       assert Process.alive?(listener)
       refute plugin in Helyx.Core.plugins(Module.concat(mod, Core), Helyx.Tool)
-      :ok = Supervisor.terminate_child(domain_sup, ps)
+      :ok = Supervisor.terminate_child(top_sup, ps)
       assert is_pid(Process.whereis(Module.concat(mod, Core)))
       Supervisor.stop(sup)
     end
@@ -333,12 +346,22 @@ defmodule Helyx.Product.ScaffoldTest do
           do: Code.compile_file(Path.join([dir, "lib", file]))
 
       app = String.to_atom(name)
+      prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
+      prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
       Application.put_env(app, :providers, [Helyx.Provider.Fake])
       Application.put_env(app, :safe_mode, true)
 
       on_exit(fn ->
         Application.delete_env(app, :providers)
         Application.delete_env(app, :safe_mode)
+
+        if prev_approval == nil,
+          do: Application.delete_env(:helyx_plugins, :approval_hook),
+          else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
+
+        if prev_product_tool == nil,
+          do: Application.delete_env(:helyx_plugins, :product_tool),
+          else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
       end)
 
       assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])
@@ -352,6 +375,7 @@ defmodule Helyx.Product.ScaffoldTest do
 
       refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
       refute plugin in mod.plugins()
+      assert Helyx.Tool.Product in Helyx.Core.plugins(core, Helyx.Tool)
       Supervisor.stop(sup)
     end
   end

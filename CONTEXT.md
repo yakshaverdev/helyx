@@ -33,16 +33,12 @@ Everything that Helyx ships to a product: Core, the transport, Hub, the bundled 
 _Avoid_: base, core layer, runtime
 
 **Full layer**:
-What a product repo adds to the bare layer: its plugins, its template code, and the pieces it ejected.
+What a product repo adds to the bare layer: its plugins and its template code.
 _Avoid_: user layer, overlay
 
 **Safe mode**:
 A start with the bare layer only: the server with no product plugins, or the app in the bare shell with no product views. The app starts in it after 2 launches that crash before it is healthy.
 _Avoid_: recovery mode, fallback
-
-**Eject**:
-Copying one piece of the bare layer into the product repo, with the developer's approval. The piece becomes product code, and safe mode no longer covers it.
-_Avoid_: fork, vendor
 
 ## Runtime
 

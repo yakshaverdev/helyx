@@ -106,6 +106,133 @@ defmodule Helyx.ProductSupervisorTest do
     end)
   end
 
+  defmodule SlowStopWorker do
+    use GenServer
+    def start_link(test), do: GenServer.start_link(__MODULE__, test)
+    @impl true
+    def init(test),
+      do:
+        (
+          Process.flag(:trap_exit, true)
+          send(test, {:slow, self()})
+          {:ok, test}
+        )
+
+    @impl true
+    def terminate(_reason, _state), do: Process.sleep(60)
+  end
+
+  defmodule RaisingWorker do
+    use GenServer
+    def start_link(test), do: GenServer.start_link(__MODULE__, test)
+    @impl true
+    def init(test),
+      do:
+        (
+          send(test, {:raiser, self()})
+          {:ok, test}
+        )
+
+    @impl true
+    def handle_cast({:boom, secret}, _state), do: raise("missing col (#{secret})")
+    def handle_cast(:bad_clause, _state), do: Function.identity(:bad) |> elem(0)
+  end
+
+  defmodule DupWriteTool do
+    @behaviour Helyx.Tool
+    @impl true
+    def name, do: "write"
+    @impl true
+    def description, do: "Duplicates Helyx.Tool.Write."
+    @impl true
+    def parameters, do: %{"type" => "object", "properties" => %{}}
+    @impl true
+    def run(_args, _cwd), do: {:ok, "dup"}
+  end
+
+  test "concurrent status/1 survives child crash and records sanitized frame; safe_mode_reason and duplicate tools are enforced",
+       %{tmp_dir: dir} do
+    state_file = Path.join(dir, ".helyx/concurrent_safe_mode")
+    me = self()
+    secret = "sk-secret-crash-1234"
+
+    capture_log(fn ->
+      server =
+        start(
+          [
+            children: [{SlowStopWorker, me}, {RaisingWorker, me}],
+            max_restarts: 1,
+            state_file: state_file
+          ],
+          :concurrent_status_ps
+        )
+
+      assert_receive {:slow, _}
+      assert_receive {:raiser, raiser1}
+      GenServer.cast(raiser1, {:boom, secret})
+      assert_receive {:raiser, raiser2}
+      GenServer.cast(raiser2, :bad_clause)
+
+      tasks =
+        for _ <- 1..3 do
+          Task.async(fn ->
+            for _ <- 1..10,
+                do:
+                  (
+                    ProductSupervisor.status(server)
+                    Process.sleep(2)
+                  )
+          end)
+        end
+
+      assert_receive {:product_error, {:crashed, {:child, RaisingWorker, {:badarg, _}}}}, 2_000
+
+      Enum.each(tasks, &Task.await(&1, 5_000))
+      summary = ProductSupervisor.format_error(ProductSupervisor.status(server).last_error)
+      assert summary =~ "RaisingWorker" and summary =~ ":badarg" and summary =~ "handle_cast/2"
+      refute summary =~ secret
+      assert File.regular?(state_file)
+    end)
+
+    # safe_mode_reason survives with state_file: nil; enter_safe_mode from full resets stale reload error to "manual".
+    in_mem =
+      start([safe_mode: true, safe_mode_reason: "boot_err", state_file: nil], :in_mem_reason_ps)
+
+    assert ProductSupervisor.status(in_mem).last_error == "boot_err"
+    assert :ok = ProductSupervisor.restart_full(in_mem)
+
+    capture_log(fn ->
+      assert {:error, :enoent} =
+               ProductSupervisor.reload_module(in_mem, Path.join(dir, "nope.ex"))
+    end)
+
+    assert :ok = ProductSupervisor.enter_safe_mode(in_mem)
+    assert ProductSupervisor.status(in_mem).last_error == "manual"
+
+    # Duplicate tool names are rejected both statically and on restart_full.
+    assert {:error, {:duplicate_tool_name, "write"}} =
+             ProductSupervisor.validate_plugins([
+               Helyx.Provider.Fake,
+               Helyx.Tool.Write,
+               DupWriteTool
+             ])
+
+    core = :"ps_dup_core_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {Helyx.Core, name: core, plugins: [Helyx.Provider.Fake, Helyx.Tool.Write, DupWriteTool]}
+    )
+
+    dup_ps = start([core: core, product_plugins: [DupWriteTool], safe_mode: true], :dup_tool_ps)
+
+    capture_log(fn ->
+      assert {:error, {:duplicate_tool_name, "write"}} = ProductSupervisor.restart_full(dup_ps)
+    end)
+
+    assert ProductSupervisor.status(dup_ps).mode == :safe
+    refute DupWriteTool in Helyx.Core.plugins(core, Helyx.Tool)
+  end
+
   test "a crash of on_error does not stop it" do
     capture_log(fn ->
       server = start(children: [BadStart], on_error: fn _error -> raise "bad callback" end)

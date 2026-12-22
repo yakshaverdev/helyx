@@ -148,7 +148,80 @@ defmodule Helyx.Hook.ApprovalTest do
       end
 
       assert {:allow, _} =
-               Approval.decide(at(call("patch", "x", %{"file_path" => "c.ex"}), root), env)
+               Approval.decide(at(call("patch", nil, %{"file_path" => "c.ex"}), root), env)
+
+      # Explicit rule for a provider-native tool inside the repo is allowed.
+      provider_env = env ++ [rules: [[tool: "patch", provider: "x", action: :allow]]]
+
+      assert {:allow, _} =
+               Approval.decide(
+                 at(call("patch", "x", %{"file_path" => "c.ex"}), root),
+                 provider_env
+               )
+    end
+
+    test "provider-native tools and unsandboxed bash under repo_root + default: :allow prompt unless explicitly allowed, while outside paths still enforce guards",
+         ctx do
+      outside = Path.join(ctx.outside, "secret.txt")
+
+      for {tool, provider, args} <- [
+            {"Bash", "claude-code", %{"command" => "rm -rf #{ctx.outside}"}},
+            {"NotebookEdit", "claude-code", %{"notebook_path" => outside}},
+            {"ExitPlanMode", "claude-code", %{}},
+            {"commandExecution", "codex", %{"command" => "ls", "cwd" => "/"}},
+            {"fileChange", "codex", %{"changes" => [%{"path" => outside}]}},
+            {"bash", "opencode", %{"command" => "ls"}}
+          ] do
+        assert_raise ArgumentError, @ask_raise, fn ->
+          Approval.decide(at(call(tool, provider, args), ctx.root), ctx.env)
+        end
+      end
+
+      # Provider-native Write outside repo_root and explicit-allow provider bash outside repo_root still deny.
+      assert Approval.decide(
+               at(call("Write", "claude-code", %{"file_path" => outside}), ctx.root),
+               ctx.env
+             ) == @path_deny
+
+      opencode_allow =
+        ctx.env ++
+          [
+            bash_outside_repo: :deny,
+            rules: [[tool: "bash", provider: "opencode", action: :allow]]
+          ]
+
+      assert {:deny, "edit guard: the command names a path outside" <> _} =
+               Approval.decide(
+                 at(call("bash", "opencode", %{"command" => "cat #{outside}"}), ctx.root),
+                 opencode_allow
+               )
+
+      assert {:allow, _} =
+               Approval.decide(
+                 at(call("bash", "opencode", %{"command" => "ls lib"}), ctx.root),
+                 opencode_allow
+               )
+
+      # Unsandboxed Helyx bash under default: :allow prompts unless explicitly allowed.
+      prev_sandbox = Application.get_env(:helyx_plugins, :bash_sandbox)
+
+      on_exit(fn ->
+        if prev_sandbox == nil,
+          do: Application.delete_env(:helyx_plugins, :bash_sandbox),
+          else: Application.put_env(:helyx_plugins, :bash_sandbox, prev_sandbox)
+      end)
+
+      Application.put_env(:helyx_plugins, :bash_sandbox, :off)
+
+      assert_raise ArgumentError, @ask_raise, fn ->
+        Approval.decide(at(call("bash", nil, %{"command" => "mix test"}), ctx.root), ctx.env)
+      end
+
+      assert {:allow, _} =
+               Approval.decide(
+                 at(call("bash", nil, %{"command" => "mix test"}), ctx.root),
+                 ctx.env ++ [rules: [[tool: "bash", action: :allow]]]
+               )
     end
 
     test "a relative cwd resolves against the repo root", %{root: root, env: env} do
@@ -289,6 +362,9 @@ defmodule Helyx.Hook.ApprovalTest do
     end
 
     test "bash in the repo on repo paths is allowed", ctx do
+      # Explicit allow rule keeps this path-parser test independent of host bwrap availability.
+      bash_env = ctx.env ++ [rules: [[tool: "bash", action: :allow]]]
+
       for command <- [
             "ls lib",
             "mix test > out.txt 2>/dev/null",
@@ -308,7 +384,7 @@ defmodule Helyx.Hook.ApprovalTest do
         assert {:allow, _} =
                  Approval.decide(
                    at(call("bash", nil, %{"command" => command}), ctx.root),
-                   ctx.env
+                   bash_env
                  ),
                command
       end

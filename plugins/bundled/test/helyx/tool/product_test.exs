@@ -72,7 +72,7 @@ defmodule Helyx.Tool.ProductTest do
     status = JSON.decode!(status_json)
     assert status["mode"] == "full"
     assert status["running"] == true
-    assert status["ejected"] == []
+    refute Map.has_key?(status, "ejected")
 
     assert {:ok, "Entered safe mode."} = Product.run(%{"action" => "enter_safe_mode"}, root)
     assert File.regular?(state_file)
@@ -214,22 +214,14 @@ defmodule Helyx.Tool.ProductTest do
     assert mod.value() == 3
   end
 
-  test "status surfaces invalid ejected.json and enter_safe_mode surfaces state_file errors", %{
+  test "enter_safe_mode surfaces state_file errors while entering safe mode in memory", %{
     root: root
   } do
     bad_state_path = Path.join(root, "state_dir")
     File.mkdir_p!(bad_state_path)
-    File.mkdir_p!(Path.join(root, ".helyx"))
-    File.write!(Path.join(root, ".helyx/ejected.json"), "{broken json")
 
     sup = start_supervised!({ProductSupervisor, children: [Worker], state_file: bad_state_path})
     configure(supervisor: sup, root: root)
-
-    assert {:ok, status_json} = Product.run(%{"action" => "status"}, root)
-    status = JSON.decode!(status_json)
-    assert status["ejected"] == nil
-    assert is_binary(status["ejected_error"])
-    assert status["ejected_error"] =~ ".helyx/ejected.json is invalid"
 
     capture_log(fn ->
       assert {:error, "entered safe mode in memory, but failed to persist state: " <> _} =
@@ -256,50 +248,45 @@ defmodule Helyx.Tool.ProductTest do
     Process.exit(busy, :kill)
   end
 
-  test "eject requires human approval over the wire (denied without client, denied on decline, allowed on approve)",
-       %{root: root, dir: dir} do
-    source = Path.join(dir, "bare_read.ex")
-    File.write!(source, "defmodule Helyx.Tool.Read do\n  def marker, do: :ejected\nend\n")
+  test "product lifecycle actions run without hardcoded prompts under Approval default: :allow and prompt when Approval asks",
+       %{root: root} do
+    prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
 
-    sup = start_supervised!({ProductSupervisor, safe_mode: true})
-    configure(supervisor: sup, root: root, pieces: %{"tool/read" => source})
+    on_exit(fn ->
+      if prev_approval == nil,
+        do: Application.delete_env(:helyx_plugins, :approval_hook),
+        else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
+    end)
 
-    core = :"product_tool_eject_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake, Product]}, id: core)
+    sup = start_supervised!({ProductSupervisor, children: [Worker], safe_mode: true})
+    configure(supervisor: sup, root: root)
 
-    # 1. Missing piece argument fails before ask.
-    assert {:error, "piece is required for eject"} = Product.run(%{"action" => "eject"}, root)
+    core = :"product_tool_approval_#{System.unique_integer([:positive])}"
 
-    # 2. No answering client attached -> denied immediately.
-    run_in_session(core, %{"action" => "eject", "piece" => "tool/read"}, [])
-    assert {true, text} = tool_result(collect_until(:turn_end))
-    assert text =~ "eject denied"
-    refute Helyx.Eject.ejected?(root, "tool/read")
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake, Product, Helyx.Hook.Approval]},
+      id: core
+    )
 
-    # 3. Answering client declines -> denied.
-    session_deny =
-      run_in_session(core, %{"action" => "eject", "piece" => "tool/read"}, answers: true)
+    # Under boundary-only dev defaults, restart_full runs without prompting.
+    Application.put_env(:helyx_plugins, :approval_hook, Helyx.ProductAgent.approval_config(root))
+    run_in_session(core, %{"action" => "restart_full"}, [])
+    events = collect_until(:turn_end)
+    assert of_type(events, :ask) == []
+    assert {false, "Restarted in full mode."} = tool_result(events)
+    assert %{mode: :full, running: true} = ProductSupervisor.status(sup)
 
-    [ask_deny] = of_type(collect_until(:ask), :ask)
-    assert ask_deny.tool == "product"
-    assert ask_deny.request["kind"] == "approval"
-    assert {:ok, _} = Helyx.UIBlock.check(ask_deny.request)
-    assert :ok = Session.answer(session_deny, ask_deny.ask_id, %{"decision" => "deny"})
+    # Tightening Approval with an explicit rule prompts on product calls.
+    Application.put_env(:helyx_plugins, :approval_hook,
+      default: :allow,
+      rules: [[tool: "product", action: :ask]]
+    )
+
+    session = run_in_session(core, %{"action" => "enter_safe_mode"}, answers: true)
+    [ask] = of_type(collect_until(:ask), :ask)
+    assert ask.tool == "product"
+    assert :ok = Session.answer(session, ask.ask_id, %{"decision" => "deny"})
     assert {true, deny_text} = tool_result(collect_until(:turn_end))
-    assert deny_text =~ "eject denied"
-    refute Helyx.Eject.ejected?(root, "tool/read")
-
-    # 4. Answering client approves -> eject succeeds and appears in status.
-    session_allow =
-      run_in_session(core, %{"action" => "eject", "piece" => "tool/read"}, answers: true)
-
-    [ask_allow] = of_type(collect_until(:ask), :ask)
-    assert :ok = Session.answer(session_allow, ask_allow.ask_id, %{"decision" => "allow"})
-    assert {false, ok_text} = tool_result(collect_until(:turn_end))
-    assert ok_text =~ "Ejected tool/read"
-    assert Helyx.Eject.ejected?(root, "tool/read")
-
-    assert {:ok, status_json} = Product.run(%{"action" => "status"}, root)
-    assert %{"ejected" => ["tool/read"]} = JSON.decode!(status_json)
+    assert deny_text =~ "denied"
+    assert %{mode: :full, running: true} = ProductSupervisor.status(sup)
   end
 end

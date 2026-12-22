@@ -1,32 +1,29 @@
 defmodule Helyx.Tool.Product do
   @moduledoc """
-  Developer/repair tool connecting the product agent to `Helyx.ProductSupervisor`
-  and `Helyx.Eject` (ADR 0015 §8).
+  Product lifecycle tool connecting the product agent to
+  `Helyx.ProductSupervisor` (ADR 0015 §8).
 
   Reads its configuration from `Application.get_env(:helyx_plugins, :product_tool)`:
 
     * `:supervisor` - GenServer name or pid of `Helyx.ProductSupervisor`
     * `:root` - product repository root path
-    * `:source_root` - optional source directory forwarded to `Helyx.Eject.eject/3`
-    * `:pieces` - optional pieces map forwarded to `Helyx.Eject.eject/3`
 
   Actions:
 
-    * `"status"` - returns `ProductSupervisor.status/1` and ejected pieces from
-      `Helyx.Eject.list/1`
+    * `"status"` - returns `ProductSupervisor.status/1`
     * `"reload"` - compiles and atomically reloads a regular `.ex` source file
       under `lib/` inside `:root` via `ProductSupervisor.reload_module/2`
     * `"enter_safe_mode"` - stops product children, disables product plugins,
       and persists safe mode via `ProductSupervisor.enter_safe_mode/1`
     * `"restart_full"` - restarts product children and re-enables product plugins
       via `ProductSupervisor.restart_full/1`
-    * `"eject"` - ejects a bare-layer piece into the product repo via
-      `Helyx.Eject.eject/3`, requiring live human approval via `Helyx.Tool.ask/1`
+
+  All actions are governed by `Helyx.Hook.Approval` (no hardcoded prompts).
   """
 
   @behaviour Helyx.Tool
 
-  alias Helyx.{Eject, ProductSupervisor}
+  alias Helyx.ProductSupervisor
   alias Helyx.Tool.Args
 
   @max_links 40
@@ -36,10 +33,9 @@ defmodule Helyx.Tool.Product do
 
   @impl true
   def description do
-    ~s|Manage the running product lifecycle: inspect status and ejected pieces ("status"), | <>
+    ~s|Manage the running product lifecycle: inspect status ("status"), | <>
       ~s|atomically reload an Elixir source file inside the product repo ("reload"), enter | <>
-      ~s|safe mode ("enter_safe_mode"), restart in full mode ("restart_full"), or eject a | <>
-      ~s|bare-layer piece with human approval ("eject").|
+      ~s|safe mode ("enter_safe_mode"), or restart in full mode ("restart_full").|
   end
 
   @impl true
@@ -49,7 +45,7 @@ defmodule Helyx.Tool.Product do
       "properties" => %{
         "action" => %{
           "type" => "string",
-          "enum" => ["status", "reload", "enter_safe_mode", "restart_full", "eject"],
+          "enum" => ["status", "reload", "enter_safe_mode", "restart_full"],
           "description" => "Product lifecycle action to perform"
         },
         "path" => %{
@@ -58,13 +54,6 @@ defmodule Helyx.Tool.Product do
           "maxLength" => 4_096,
           "description" =>
             "Path to a regular .ex source file under lib/ inside the product root (for reload)"
-        },
-        "piece" => %{
-          "type" => "string",
-          "minLength" => 1,
-          "maxLength" => 128,
-          "description" =>
-            "Bare-layer piece name to eject, e.g. \"hook/approval\" or \"tool/read\" (for eject)"
         }
       },
       "required" => ["action"],
@@ -80,22 +69,14 @@ defmodule Helyx.Tool.Product do
     end
   end
 
-  defp dispatch("status", _args, %{supervisor: sup, root: root}) do
+  defp dispatch("status", _args, %{supervisor: sup}) do
     with {:ok, status} <- call_supervisor(fn -> ProductSupervisor.status(sup) end) do
-      {ejected, ejected_error} = ejected_pieces(root)
-
       payload = %{
         "mode" => Atom.to_string(status.mode),
         "running" => status.running,
         "children" => Enum.map(status.children, &inspect/1),
-        "last_error" => format_last_error(status.last_error),
-        "ejected" => ejected
+        "last_error" => format_last_error(status.last_error)
       }
-
-      payload =
-        if ejected_error,
-          do: Map.put(payload, "ejected_error", ejected_error),
-          else: payload
 
       {:ok, JSON.encode!(payload)}
     end
@@ -145,76 +126,13 @@ defmodule Helyx.Tool.Product do
     end
   end
 
-  defp dispatch("eject", %{"piece" => piece}, %{root: root} = config) do
-    opts =
-      [approve: &approve_eject/1]
-      |> maybe_put(:source_root, config[:source_root])
-      |> maybe_put(:pieces, config[:pieces])
-
-    case Eject.eject(root, piece, opts) do
-      {:ok, entry} ->
-        details =
-          [
-            "Ejected #{entry.piece} to #{entry.destination}",
-            if(entry[:module], do: " (module #{entry.module})", else: "")
-          ]
-          |> IO.iodata_to_binary()
-
-        {:ok, details <> "."}
-
-      {:error, :denied} ->
-        {:error, "eject denied: developer approval is required"}
-
-      {:error, reason} ->
-        {:error, "eject failed: #{inspect(reason)}"}
-    end
-  end
-
-  defp dispatch("eject", _args, _config), do: {:error, "piece is required for eject"}
-
-  defp approve_eject(request) do
-    rel_dest = Path.relative_to(request.destination, request.repo_root)
-
-    block = %{
-      "kind" => "approval",
-      "text" => "approve eject of #{request.piece} to #{rel_dest}?",
-      "tool" => name(),
-      "provider" => nil,
-      "arguments" =>
-        JSON.encode!(%{
-          "action" => "eject",
-          "piece" => request.piece,
-          "destination" => rel_dest,
-          "module" => request.module,
-          "original_module" => request.original_module
-        })
-    }
-
-    case ask_approval(block) do
-      {:ok, %{"decision" => "allow"}} -> :allow
-      _other -> :deny
-    end
-  end
-
-  defp ask_approval(block) do
-    Helyx.Tool.ask(block)
-  rescue
-    ArgumentError -> {:error, :no_client}
-  end
-
   defp config do
     env = Application.get_env(:helyx_plugins, :product_tool)
 
     with true <- Keyword.keyword?(env),
          sup when not is_nil(sup) <- Keyword.get(env, :supervisor),
          root when is_binary(root) and root != "" <- Keyword.get(env, :root) do
-      {:ok,
-       %{
-         supervisor: sup,
-         root: Path.expand(root),
-         source_root: Keyword.get(env, :source_root),
-         pieces: Keyword.get(env, :pieces)
-       }}
+      {:ok, %{supervisor: sup, root: Path.expand(root)}}
     else
       _other -> {:error, "product tool is not configured"}
     end
@@ -228,15 +146,6 @@ defmodule Helyx.Tool.Product do
     :exit, {:shutdown, _} -> {:error, "product supervisor is not running"}
     :exit, {:timeout, _} -> {:error, "product supervisor timed out (it may be busy compiling)"}
   end
-
-  defp ejected_pieces(root) do
-    {root |> Eject.list() |> Enum.map(& &1.piece), nil}
-  rescue
-    e in ArgumentError -> {nil, Exception.message(e)}
-  end
-
-  defp maybe_put(opts, _key, nil), do: opts
-  defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
   defp format_last_error(nil), do: nil
   defp format_last_error(text) when is_binary(text), do: text

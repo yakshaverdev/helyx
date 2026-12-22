@@ -19,9 +19,13 @@ defmodule Helyx.Hook.Approval do
   Helyx tools `read`, `find`, and `grep` are exempt. A `bash` or `shell` call
   whose folder (`cwd`, or its `"workdir"` argument) is outside the root is
   denied; one whose command names a path outside the root takes the action
-  of `bash_outside_repo` (`:ask` by default, or `:deny`). The guard and the
-  rules give one action each, and the stricter wins. The guard stops
-  accidents, not a hostile agent: the agent runs as the same OS user. A config of another shape is a failed hook: the call is
+  of `bash_outside_repo` (`:ask` by default, or `:deny`). When `default: :allow`
+  is paired with `repo_root`, calls that lack Helyx containment — unmatched
+  provider-native tool requests (`provider != nil`) and Helyx shell calls when
+  `Helyx.Sandbox.active?/0` is false — fall back to `:ask` unless an explicit
+  rule allows them. The guard and the rules give one action each, and the
+  stricter wins. The guard stops accidents, not a hostile agent: the agent runs
+  as the same OS user. A config of another shape is a failed hook: the call is
   denied. `:ask` asks the clients with `Helyx.Hook.ask/1` and an `approval`
   UI block (`docs/features/ui-blocks.md`), its texts cut at
   #{@max_name_bytes} and #{@max_arguments_bytes} bytes; any answer but
@@ -37,6 +41,8 @@ defmodule Helyx.Hook.Approval do
   @guard_path "edit guard: path is outside the product repository"
   @guard_cwd "edit guard: the command runs outside the product repository"
   @guard_bash "edit guard: the command names a path outside the product repository"
+  @guard_unsandboxed "edit guard: OS sandbox is unavailable for bash"
+  @guard_provider "edit guard: provider-native tool requires explicit approval"
 
   @read_only ["read", "find", "grep"]
   @shells ["bash", "shell"]
@@ -74,7 +80,7 @@ defmodule Helyx.Hook.Approval do
   def decide(call, env) do
     case action(env, call) do
       {:ok, action, source} ->
-        env |> guard(call) |> guarded(action, source, call)
+        env |> guard(call, source) |> guarded(action, source, call)
 
       {:error, path} ->
         raise ArgumentError, "its config :approval_hook is invalid: #{inspect(path)}"
@@ -208,23 +214,27 @@ defmodule Helyx.Hook.Approval do
   # `--` removes each allowed key once, catching both unknown and duplicate keys.
   defp keyword?(value, keys), do: Keyword.keyword?(value) and Keyword.keys(value) -- keys == []
 
-  # The edit guard: :pass, or the action and reason of a call that leaves the root.
-  defp guard(nil, _call), do: :pass
+  # The edit guard: :pass, or the action and reason of a call that leaves the
+  # root or lacks Helyx containment under an unmatched default.
+  defp guard(nil, _call, _source), do: :pass
 
-  defp guard(env, call) do
+  defp guard(env, call, source) do
     case Keyword.fetch(env, :repo_root) do
-      {:ok, root} -> guard(call, realpath(root), Keyword.get(env, :bash_outside_repo, :ask))
-      :error -> :pass
+      {:ok, root} ->
+        guard(call, realpath(root), Keyword.get(env, :bash_outside_repo, :ask), source)
+
+      :error ->
+        :pass
     end
   end
 
-  defp guard(%{tool: tool} = call, root, bash_action) when tool in @shells do
+  defp guard(%{tool: tool} = call, root, bash_action, source) when tool in @shells do
     case folder(call, root) do
       {:ok, dir} ->
         cond do
           not inside?(dir, root) -> {:deny, @guard_cwd}
           names_outside?(call.arguments["command"], dir, root) -> {bash_action, @guard_bash}
-          true -> :pass
+          true -> shell_containment(call.provider, source)
         end
 
       :outside ->
@@ -232,10 +242,28 @@ defmodule Helyx.Hook.Approval do
     end
   end
 
-  defp guard(%{tool: tool, provider: nil}, _root, _bash_action) when tool in @read_only,
+  defp guard(%{provider: provider} = call, root, _bash_action, source)
+       when is_binary(provider) do
+    case path_guard(call, root) do
+      {:deny, _} = denied -> denied
+      :pass -> if source == :default, do: {:ask, @guard_provider}, else: :pass
+    end
+  end
+
+  defp guard(%{tool: tool, provider: nil}, _root, _bash_action, _source) when tool in @read_only,
     do: :pass
 
-  defp guard(call, root, _bash_action) do
+  defp guard(call, root, _bash_action, _source), do: path_guard(call, root)
+
+  defp shell_containment(provider, :default) when is_binary(provider),
+    do: {:ask, @guard_provider}
+
+  defp shell_containment(nil, :default),
+    do: if(Helyx.Sandbox.active?(), do: :pass, else: {:ask, @guard_unsandboxed})
+
+  defp shell_containment(_provider, _source), do: :pass
+
+  defp path_guard(call, root) do
     inside? =
       case expand_path(call.cwd, root) do
         {:ok, base} ->

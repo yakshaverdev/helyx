@@ -36,9 +36,8 @@ defmodule Helyx.ModelContext.ProductAgent do
   the client core, and the app shell. It is a versioned dependency (`:helyx`, \
   `:helyx_plugins`), never source in the repo. Never edit `deps/`, `_build/`, or a Helyx \
   checkout.
-  - To change a bare piece, ask the developer for an eject. An eject copies one piece into the \
-  repo and needs the developer's approval, which you cannot give. Safe mode no longer covers an \
-  ejected piece.
+  - To customize behavior, write a normal plugin in this product repo so safe mode keeps \
+  covering it while the bare layer stays clean and upgradeable.
   - Product processes run under the product supervisor, apart from the bare Core, so a crash \
   in product code never stops this chat.\
   """
@@ -48,8 +47,7 @@ defmodule Helyx.ModelContext.ProductAgent do
 
   - Server (Elixir in `lib/`): run `mix test`, then call the `product` tool \
   (`action: "reload"`, `path: ...`) to compile and reload the source file in place, or \
-  `action: "restart_full"` after fixing a safe-mode failure. Use `action: "eject"` only \
-  with developer approval.
+  `action: "restart_full"` after fixing a safe-mode failure.
   - Mobile JS UI (`ui/mobile/`): bundle it and publish it to `Helyx.MobileBundle`; the phone \
   takes it over the wire. No Mac is needed.
   - Native or Rust (Tauri, Swift, Kotlin, the Rust client kit, native modules): this needs a \
@@ -82,16 +80,20 @@ defmodule Helyx.ModelContext.ProductAgent do
   def build(context, opts) do
     cwd = Path.expand(Keyword.fetch!(opts, :cwd))
     root = opts[:product_root] || Helyx.ProductAgent.find_root(cwd) || cwd
+    runtime_status = runtime_status_section(opts)
 
     product =
-      Enum.join([@intro, product_section(root), @layers, @changes, @guide], "\n\n")
+      [@intro, product_section(root), runtime_status, @layers, @changes, @guide]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join("\n\n")
 
     default_opts =
       opts
       |> Keyword.merge(Helyx.ModelContext.HelyxDocs.opts(opts))
       |> Keyword.put(:base_prompt, product)
 
-    Helyx.ModelContext.Default.build(context, default_opts)
+    built = Helyx.ModelContext.Default.build(context, default_opts)
+    %{built | messages: prepend_runtime_status(built.messages, runtime_status)}
   end
 
   @impl true
@@ -119,6 +121,81 @@ defmodule Helyx.ModelContext.ProductAgent do
 
     Enum.join(["## This product" | facts], "\n")
   end
+
+  @status_timeout_ms 200
+
+  defp runtime_status_section(opts) do
+    with sup when not is_nil(sup) <- supervisor(opts),
+         %{mode: :safe, last_error: last_error} <- fetch_status(sup) do
+      if last_error in [nil, "manual"] do
+        Enum.join(
+          [
+            "## Runtime status",
+            "Mode: safe (entered manually; product plugins and children are stopped; bare server and chat remain active)",
+            "Do not call `restart_full` unless the developer asks to exit safe mode."
+          ],
+          "\n"
+        )
+      else
+        Enum.join(
+          [
+            "## Runtime status",
+            "Mode: safe (product plugins and children are stopped; bare server and chat remain active)",
+            line("Last error", format_last_error(last_error)),
+            "Fix the failing product code in `lib/`, run `mix test`, and call the `product` tool " <>
+              "(`action: \"reload\"` if needed, then `action: \"restart_full\"`) to restore full mode."
+          ],
+          "\n"
+        )
+      end
+    else
+      _other -> nil
+    end
+  end
+
+  # Harness providers (Claude Code, Codex) send trailing `:user` messages and
+  # ignore `Context.system`. Inject an ephemeral (id-less) user message before
+  # the trailing user prompt so every provider sees safe-mode status without
+  # persisting it to the transcript.
+  defp prepend_runtime_status(messages, nil), do: messages
+  defp prepend_runtime_status([], _status), do: []
+
+  defp prepend_runtime_status(messages, status) do
+    case Enum.reverse(messages) do
+      [%Helyx.Message{role: :user} | _] = reversed ->
+        {trailing_rev, before_rev} = Enum.split_while(reversed, &(&1.role == :user))
+        Enum.reverse(before_rev) ++ [Helyx.Message.user(status) | Enum.reverse(trailing_rev)]
+
+      _other ->
+        messages
+    end
+  end
+
+  defp supervisor(opts) do
+    case Keyword.get(opts, :supervisor) do
+      nil ->
+        env = Application.get_env(:helyx_plugins, :product_tool)
+        if Keyword.keyword?(env), do: Keyword.get(env, :supervisor), else: nil
+
+      sup ->
+        sup
+    end
+  end
+
+  defp fetch_status(sup) when is_atom(sup) do
+    if Process.whereis(sup), do: do_fetch_status(sup), else: nil
+  end
+
+  defp fetch_status(sup), do: do_fetch_status(sup)
+
+  defp do_fetch_status(sup) do
+    Helyx.ProductSupervisor.status(sup, @status_timeout_ms)
+  catch
+    :exit, _reason -> nil
+  end
+
+  defp format_last_error(text) when is_binary(text), do: text
+  defp format_last_error(error), do: Helyx.ProductSupervisor.format_error(error)
 
   defp list([]), do: "none"
   defp list(names), do: Enum.join(names, ", ")

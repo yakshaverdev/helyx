@@ -122,6 +122,19 @@ defmodule Helyx.Sandbox do
   end
 
   @doc """
+  Returns `true` when `:bash_sandbox` is enabled and a working native OS
+  sandbox is available on this host.
+  """
+  @spec active?() :: boolean()
+  def active? do
+    case Application.get_env(:helyx_plugins, :bash_sandbox, :auto) do
+      :off -> false
+      opts when is_list(opts) -> Keyword.get(opts, :enabled, true) != false and available?()
+      _other -> available?()
+    end
+  end
+
+  @doc """
   Wraps `argv` in the host OS's native sandbox for commands running in `cwd`.
 
   Returns `{:ok, argv}` unchanged when sandboxing is disabled via `:bash_sandbox`
