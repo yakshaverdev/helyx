@@ -1,7 +1,7 @@
 defmodule Helyx.Session.OutputLimitTest do
-  # The start option `:max_output_tokens`: checked at the start, kept for
-  # every model call of the session, and refused for a provider that cannot
-  # apply it, at the start and at a switch (docs/features/output-limit.md).
+  # The start option `:max_output_tokens`: checked at start, kept across turns,
+  # unaffected by `provider_opts`, cleared on resume, and refused for providers
+  # that cannot apply it at start or model switch (docs/features/output-limit.md).
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]
@@ -35,47 +35,42 @@ defmodule Helyx.Session.OutputLimitTest do
     session
   end
 
-  test "each model call gets the limit of the start, nil without it", %{core: core, tmp_dir: dir} do
+  test "applies max_output_tokens across turns, ignores provider_opts override, and clears on resume",
+       %{core: core, tmp_dir: dir} do
+    assert Helyx.Core.limit_providers(core) == [Helyx.Test.Provider]
+
     for {opts, seen} <- [
           {[], "nil"},
           {[max_output_tokens: nil], "nil"},
           {[max_output_tokens: 1], "1"},
           {[max_output_tokens: 7], "7"},
-          {[max_output_tokens: @max], "#{@max}"}
+          {[max_output_tokens: @max], "#{@max}"},
+          {[max_output_tokens: 7, provider_opts: [max_output_tokens: 99]], "7"},
+          {[provider_opts: [max_output_tokens: 99]], "nil"}
         ] do
       {:ok, session} = start(core, dir, "test/limit", opts)
       session = subscribed(session)
       assert text(session) == seen
-      # A second turn of the same provider process keeps it.
       assert text(session) == seen
     end
-  end
 
-  test "a provider option of the same name does not change the limit", %{
-    core: core,
-    tmp_dir: dir
-  } do
-    {:ok, session} =
-      start(core, dir, "test/limit", max_output_tokens: 7, provider_opts: [max_output_tokens: 99])
-
+    # Resume runs with no limit.
+    {:ok, session} = start(core, dir, "test/limit", max_output_tokens: 7)
     assert text(subscribed(session)) == "7"
+    :ok = Helyx.Sessions.stop(session)
 
-    {:ok, session} = start(core, dir, "test/limit", provider_opts: [max_output_tokens: 99])
-    assert text(subscribed(session)) == "nil"
+    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, cwd: dir, id: session.id)
+    assert text(subscribed(resumed)) == "nil"
   end
 
-  test "a bad value starts nothing", %{core: core, tmp_dir: dir} do
+  test "rejects bad values and unsupported providers on start and model switch without saving",
+       %{core: core, tmp_dir: dir} do
     for bad <- [0, -1, @max + 1, 1.0, 7.5, "7", :seven, [7], {7}, %{}, true] do
       assert start(core, dir, "test/limit", max_output_tokens: bad) ==
                {:error, :invalid_max_output_tokens},
              inspect(bad)
     end
 
-    assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
-  end
-
-  test "a provider that cannot apply the limit starts nothing", %{core: core, tmp_dir: dir} do
-    # A model provider and a provider with its own process loop.
     assert start(core, dir, "other/x", max_output_tokens: 7) ==
              {:error, {:max_output_tokens_unsupported, "other"}}
 
@@ -84,15 +79,11 @@ defmodule Helyx.Session.OutputLimitTest do
 
     assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
 
-    # Without the limit both start.
+    # Without the limit, unsupported providers start normally.
     assert {:ok, _} = start(core, dir, "other/x", [])
     assert {:ok, _} = start(core, dir, "conn/echo", [])
-  end
 
-  test "a switch to a provider that cannot apply the limit keeps the model", %{
-    core: core,
-    tmp_dir: dir
-  } do
+    # Model switch to unsupported provider keeps model and limit; same-provider switch keeps limit.
     {:ok, session} = start(core, dir, "test/limit", max_output_tokens: 7)
     session = subscribed(session)
 
@@ -100,8 +91,6 @@ defmodule Helyx.Session.OutputLimitTest do
              {:error, {:max_output_tokens_unsupported, "other"}}
 
     assert text(session) == "7"
-
-    # A switch within a provider that applies it keeps the limit.
     assert Session.set_model(session, "test/limit") == :ok
     assert text(session) == "7"
 
@@ -112,21 +101,15 @@ defmodule Helyx.Session.OutputLimitTest do
     assert text(free) == "from other"
   end
 
-  # Core reads the callback once, at its start, so a start or a switch
-  # runs no plugin code for it.
-  test "a max_output_tokens?/0 that is not a boolean fails the start of Core" do
-    core = :"core_#{System.unique_integer([:positive])}"
-    plugins = [Helyx.Test.Provider, Helyx.Test.BadLimit]
+  test "Helyx.Sessions.start/2 passes max_output_tokens and Core rejects non-boolean max_output_tokens?/0",
+       %{tmp_dir: dir} do
+    bad_core = :"core_#{System.unique_integer([:positive])}"
 
-    assert Helyx.Core.start_link(name: core, plugins: plugins) ==
-             {:error, {:invalid_max_output_tokens, Helyx.Test.BadLimit}}
-  end
+    assert Helyx.Core.start_link(
+             name: bad_core,
+             plugins: [Helyx.Test.Provider, Helyx.Test.BadLimit]
+           ) == {:error, {:invalid_max_output_tokens, Helyx.Test.BadLimit}}
 
-  test "Core keeps the providers whose max_output_tokens?/0 is true", %{core: core} do
-    assert Helyx.Core.limit_providers(core) == [Helyx.Test.Provider]
-  end
-
-  test "Helyx.Sessions.start/2 passes the option", %{tmp_dir: dir} do
     core = :"core_#{System.unique_integer([:positive])}"
     d = Path.join(dir, "sessions")
 
@@ -147,15 +130,5 @@ defmodule Helyx.Session.OutputLimitTest do
 
     assert Helyx.Sessions.start(core, cwd: dir, model: "other/x", max_output_tokens: 3) ==
              {:error, {:max_output_tokens_unsupported, "other"}}
-  end
-
-  test "a resume runs with no limit", %{core: core, tmp_dir: dir} do
-    {:ok, session} = start(core, dir, "test/limit", max_output_tokens: 7)
-    session = subscribed(session)
-    assert text(session) == "7"
-    :ok = Helyx.Sessions.stop(session)
-
-    {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, cwd: dir, id: session.id)
-    assert text(subscribed(resumed)) == "nil"
   end
 end
