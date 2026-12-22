@@ -156,8 +156,6 @@ defmodule Helyx.Test.Provider do
   #   "exception_error" an error that is an exception
   #   "wide_error" an error of 100 items, over the limit of `inspect/2`
   #   "error_bytes.<n>" an error text of n bytes
-  #   "throw_message" an error that is an exception whose message throws
-  #   "exit_inspect" an error that holds a struct whose `Inspect` exits
   #   "garbage"    one event that is not a stream event
   #   "raw_bytes"  a text delta that is not valid UTF-8
   #   "raw_call"   a tool call whose name is not valid UTF-8

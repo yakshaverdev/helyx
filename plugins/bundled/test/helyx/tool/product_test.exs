@@ -238,6 +238,8 @@ defmodule Helyx.Tool.ProductTest do
       spawn(fn ->
         receive do
           {:"$gen_call", _from, _req} -> exit(:timeout)
+        after
+          5_000 -> :ok
         end
       end)
 

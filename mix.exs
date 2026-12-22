@@ -185,22 +185,33 @@ defmodule Helyx.MixProject do
 
   defp run_project_tests(dir, plan) do
     cond do
+      MapSet.member?(plan.test_projects, dir) and plan.include_all_integration? ->
+        args = ["test", "--include", "integration"] ++ cargo_include_args(dir)
+        run_status(dir, "mix", args)
+
       MapSet.member?(plan.test_projects, dir) ->
         run_status(dir, "mix", ["test"]) ++
-          run_integration_files(dir, Map.get(plan.integration_tests, dir, []))
+          run_only_integration(dir, Map.get(plan.integration_tests, dir, []))
 
       Map.has_key?(plan.targeted_tests, dir) ->
-        run_integration_files(dir, Map.fetch!(plan.targeted_tests, dir))
+        files = Map.fetch!(plan.targeted_tests, dir)
+        run_status(dir, "mix", ["test", "--include", "integration" | files])
 
       true ->
         []
     end
   end
 
-  defp run_integration_files(_dir, []), do: []
+  defp cargo_include_args("plugins/bundled") do
+    if System.find_executable("cargo"), do: ["--include", "cargo"], else: []
+  end
 
-  defp run_integration_files(dir, files),
-    do: run_status(dir, "mix", ["test", "--include", "integration" | files])
+  defp cargo_include_args(_dir), do: []
+
+  defp run_only_integration(_dir, []), do: []
+
+  defp run_only_integration(dir, files),
+    do: run_status(dir, "mix", ["test", "--only", "integration" | files])
 
   defp run_status(dir, cmd, argv) do
     case run_argv(dir, cmd, argv) do
@@ -261,14 +272,28 @@ defmodule Helyx.MixProject do
       )
     end
 
+    diff_integration = diff_integration_tests(dirs)
+
     %{
       test_projects: MapSet.new(dirs),
       compile_projects: MapSet.new(),
       targeted_tests: %{},
-      integration_tests: %{},
+      integration_tests: diff_integration,
+      include_all_integration?: false,
       credo: :all,
       skip_reason: nil
     }
+  end
+
+  defp diff_integration_tests(dirs) do
+    case changed_files() do
+      {:ok, files} ->
+        plan_for_files(files).integration_tests
+        |> Map.take(dirs)
+
+      _ ->
+        %{}
+    end
   end
 
   defp full_plan do
@@ -277,6 +302,7 @@ defmodule Helyx.MixProject do
       compile_projects: MapSet.new(),
       targeted_tests: %{},
       integration_tests: %{},
+      include_all_integration?: true,
       credo: :all,
       skip_reason: nil
     }
@@ -288,6 +314,7 @@ defmodule Helyx.MixProject do
       compile_projects: MapSet.new(),
       targeted_tests: %{},
       integration_tests: %{},
+      include_all_integration?: false,
       credo: :none,
       skip_reason: reason
     }
@@ -457,9 +484,16 @@ defmodule Helyx.MixProject do
        "test/helyx/product/scaffold_lifecycle_test.exs",
        "test/helyx/product/scaffold_safe_mode_test.exs"
      ]},
+    {"plugins/bundled/lib/helyx/product_supervisor", "plugins/bundled",
+     [
+       "test/helyx/product/scaffold_lifecycle_test.exs",
+       "test/helyx/product/scaffold_safe_mode_test.exs"
+     ]},
     {"plugins/bundled/lib/helyx/tool/mcp", "plugins/bundled",
      ["test/helyx/tool/mcp/call_test.exs", "test/helyx/tool/mcp/start_test.exs"]},
     {"plugins/bundled/lib/helyx/tool/bash", "plugins/bundled",
+     ["test/helyx/tool/vm_kill_test.exs"]},
+    {"plugins/bundled/lib/helyx/watchdog", "plugins/bundled",
      ["test/helyx/tool/vm_kill_test.exs"]},
     {"apps/coding_agent/lib/coding_agent/wire_ops", "apps/coding_agent",
      [

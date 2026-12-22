@@ -40,8 +40,8 @@ defmodule Helyx.Worktree do
 
   With `hold: false`, the caller is not a tool call: each git process group
   is released when its command ends, as the hands would (ADR 0004). The
-  options `:setup_ms` and `:add_ms` replace the deadline of the setup and of
-  the add, for tests only.
+  options `:root`, `:setup_ms`, and `:add_ms` replace the worktree root and
+  the deadlines of the setup and of the add, for tests only.
   """
   @spec create(Path.t(), String.t(), String.t() | nil, keyword()) ::
           {:ok, %{path: Path.t(), branch: String.t(), setup: String.t() | nil, rel: Path.t()}}
@@ -126,7 +126,7 @@ defmodule Helyx.Worktree do
   Removes the worktree that `create/4` made at `path`, then prunes the
   worktree records of its repository. The branch stays. A worktree with a
   changed or untracked file gives `{:error, :dirty_worktree}` unless
-  `force: true`. Takes the option `:hold` of `create/4`.
+  `force: true`. Takes the `:hold` and test-only `:root` options of `create/4`.
   """
   @spec remove(Path.t(), keyword()) :: :ok | {:error, :dirty_worktree | String.t()}
   def remove(path, opts \\ []) do
