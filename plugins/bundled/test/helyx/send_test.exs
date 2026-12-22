@@ -11,89 +11,65 @@ defmodule Helyx.SendTest do
 
   @session %Session{id: "idle_unload1", core: __MODULE__}
 
-  # A send that answers the first value and then `:ok`, with the count of its
-  # calls, and a load that counts its calls.
-  defp sends(first) do
+  defp run_send(first, second \\ :ok, load_result \\ {:ok, @session}) do
     counter = :counters.new(2, [])
 
     send = fn _session ->
       :counters.add(counter, 1, 1)
-      if :counters.get(counter, 1) == 1, do: first, else: :ok
+      if :counters.get(counter, 1) == 1, do: first, else: second
     end
 
     load = fn ->
       :counters.add(counter, 2, 1)
-      {:ok, @session}
+      load_result
     end
 
-    {send, load, counter}
+    {Send.text(@session, send, load), :counters.get(counter, 1), :counters.get(counter, 2)}
   end
 
-  defp count(counter, index), do: :counters.get(counter, index)
+  test "retries once only when the first send proves the session took nothing" do
+    noproc = {:error, {:stopped, :noproc}}
+    not_found = {:error, :session_not_found}
+    too_many = {:error, :too_many_sessions}
 
-  for reason <- [:noproc, {:shutdown, :idle}] do
-    test "sends again when the session took nothing: #{inspect(reason)}" do
-      {send, load, counter} = sends({:error, {:stopped, unquote(reason)}})
-
-      assert Send.text(@session, send, load) == :ok
-      assert count(counter, 1) == 2
-      assert count(counter, 2) == 1
+    for {first, expected} <- [
+          # Session took nothing: reload and send again.
+          {noproc, {:ok, 2, 1}},
+          {{:error, {:stopped, {:shutdown, :idle}}}, {:ok, 2, 1}},
+          # Session may have taken the text (docs/features/hub.md, decision 12): no second send.
+          {{:error, {:stopped, :killed}}, {not_found, 1, 0}},
+          {{:error, {:stopped, :normal}}, {not_found, 1, 0}},
+          {{:error, {:stopped, {:shutdown, :boom}}}, {not_found, 1, 0}},
+          {{:error, {:stopped, {:badmatch, :boom}}}, {not_found, 1, 0}},
+          # Non-stop results pass through without reloading.
+          {{:error, :turn_running}, {{:error, :turn_running}, 1, 0}},
+          {:exit, {:exit, 1, 0}}
+        ] do
+      assert run_send(first) == expected, "first=#{inspect(first)}"
     end
-  end
 
-  # A session that died in its handler, or a killed one, may have taken the
-  # text: no second send (docs/features/hub.md, decision 12).
-  for reason <- [:killed, :normal, {:shutdown, :boom}, {:badmatch, :boom}] do
-    test "sends once when the session may have taken it: #{inspect(reason)}" do
-      {send, load, counter} = sends({:error, {:stopped, unquote(reason)}})
-
-      assert Send.text(@session, send, load) == {:error, :session_not_found}
-      assert count(counter, 1) == 1
-      assert count(counter, 2) == 0
-    end
-  end
-
-  test "sends once when the call timed out or the send failed for another reason" do
-    {send, load, counter} = sends({:error, :turn_running})
-    assert Send.text(@session, send, load) == {:error, :turn_running}
-    assert count(counter, 1) == 1 and count(counter, 2) == 0
-
-    {send, load, counter} = sends(:exit)
-    assert Send.text(@session, send, load) == :exit
-    assert count(counter, 1) == 1 and count(counter, 2) == 0
-  end
-
-  test "a second send that meets a stop is session_not_found" do
-    send = fn _session -> {:error, {:stopped, :noproc}} end
-    load = fn -> {:ok, @session} end
-
-    assert Send.text(@session, send, load) == {:error, :session_not_found}
-  end
-
-  test "a failed load is the error of the caller" do
-    send = fn _session -> {:error, {:stopped, :noproc}} end
-    load = fn -> {:error, :too_many_sessions} end
-
-    assert Send.text(@session, send, load) == {:error, :too_many_sessions}
+    assert run_send(noproc, noproc) == {not_found, 2, 1}, "second send stopped"
+    assert run_send(noproc, :ok, too_many) == {too_many, 1, 1}, "load error surfaces"
   end
 
   # The exact exit reason that the idle stop gives a caller that waits: the
   # sender matches this value, not a guess (docs/features/idle-unload.md).
   @tag :tmp_dir
   test "the exit reason of the idle stop is {:shutdown, :idle}", %{tmp_dir: dir} do
-    core = start_core(dir)
+    core = :"core_#{System.unique_integer([:positive])}"
 
-    {:ok, session} =
-      Helyx.Sessions.start(core, cwd: File.cwd!(), model: "fake/echo")
+    start_supervised!(
+      {Helyx.Core, name: core, plugins: [Helyx.Provider.Fake], sessions_dir: dir},
+      id: :core
+    )
 
+    {:ok, session} = Helyx.Sessions.start(core, cwd: File.cwd!(), model: "fake/echo")
     pid = Session.pid(session)
     ref = Process.monitor(pid)
-    # The suspend comes first: a suspended session still takes the system
-    # message that sets the timer, and it cannot take the timer message
-    # before the test is ready, however slow the host is (#193).
+
+    # Suspend first so the armed timer cannot fire before the prompt is queued (#193).
     :sys.suspend(pid)
     arm_timer(session)
-    # The timer message is in the mailbox before the prompt goes.
     Helyx.Test.Events.wait_until(fn -> mailbox(pid) == 1 end)
 
     call = Task.async(fn -> Session.send_text(session, :prompt, "hi", []) end)
@@ -102,17 +78,6 @@ defmodule Helyx.SendTest do
 
     assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :idle}}
     assert Task.await(call) == {:error, {:stopped, {:shutdown, :idle}}}
-  end
-
-  defp start_core(dir) do
-    core = :"core_#{System.unique_integer([:positive])}"
-
-    start_supervised!(
-      {Helyx.Core, name: core, plugins: [Helyx.Provider.Fake], sessions_dir: dir},
-      id: :core
-    )
-
-    core
   end
 
   defp mailbox(pid) do

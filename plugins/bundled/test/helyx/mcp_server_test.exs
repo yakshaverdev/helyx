@@ -6,9 +6,7 @@ defmodule Helyx.MCPServerTest do
   alias Helyx.MCPServer
   alias Helyx.Transport.WebSocket
 
-  @tools [
-    %{name: "read", description: "Reads a file.", parameters: %{"type" => "object"}}
-  ]
+  @tools [%{name: "read", description: "Reads a file.", parameters: %{"type" => "object"}}]
 
   setup do
     core = :"core_#{System.unique_integer([:positive])}"
@@ -25,52 +23,47 @@ defmodule Helyx.MCPServerTest do
   defp rpc(url, token, method, params \\ %{}),
     do: post(url, token, %{jsonrpc: "2.0", id: 1, method: method, params: params})
 
-  test "a grant gives the URL of the listener and a token", %{core: core, port: port} do
+  defp call_tool(url, token, params),
+    do: Task.async(fn -> rpc(url, token, "tools/call", params).body end)
+
+  test "grants tokens, guards HTTP, and serves JSON-RPC calls", %{core: core, port: port} do
     assert {:ok, url, token} = MCPServer.grant(core, @tools)
     assert url == "http://127.0.0.1:#{port}/mcp"
     assert byte_size(token) >= 43
     assert MCPServer.grant(:no_such_core, @tools) == :none
-  end
 
-  test "no token or another token gets 401", %{core: core} do
-    {:ok, url, token} = MCPServer.grant(core, @tools)
+    list = rpc(url, token, "tools/list")
+    notify = post(url, token, %{jsonrpc: "2.0", method: "notifications/initialized"})
 
-    assert rpc(url, nil, "tools/list").status == 401
-    assert rpc(url, token <> "x", "tools/list").status == 401
-    assert rpc(url, token, "tools/list").status == 200
-  end
+    for {label, resp, status} <- [
+          {"non-POST", Req.get!(url, retry: false), 405},
+          {"missing token", rpc(url, nil, "tools/list"), 401},
+          {"wrong token", rpc(url, token <> "x", "tools/list"), 401},
+          {"valid token", list, 200},
+          {"notification", notify, 202}
+        ] do
+      assert resp.status == status, label
+    end
 
-  test "initialize, tools/list, and a notification", %{core: core} do
-    {:ok, url, token} = MCPServer.grant(core, @tools)
+    init = rpc(url, token, "initialize", %{protocolVersion: "2025-03-26"}).body["result"]
+    assert {init["protocolVersion"], init["serverInfo"]["name"]} == {"2025-03-26", "helyx"}
 
-    assert %{
-             "result" => %{
-               "protocolVersion" => "2025-03-26",
-               "serverInfo" => %{"name" => "helyx"}
+    assert list.body["result"]["tools"] == [
+             %{
+               "name" => "read",
+               "description" => "Reads a file.",
+               "inputSchema" => %{"type" => "object"}
              }
-           } =
-             rpc(url, token, "initialize", %{protocolVersion: "2025-03-26"}).body
+           ]
 
-    assert %{"result" => %{"tools" => [tool]}} = rpc(url, token, "tools/list").body
+    for {label, method, params, code} <- [
+          {"unknown method", "resources/list", %{}, -32_601},
+          {"unknown tool", "tools/call", %{name: "write", arguments: %{}}, -32_602}
+        ] do
+      assert rpc(url, token, method, params).body["error"]["code"] == code, label
+    end
 
-    assert tool == %{
-             "name" => "read",
-             "description" => "Reads a file.",
-             "inputSchema" => %{"type" => "object"}
-           }
-
-    assert post(url, token, %{jsonrpc: "2.0", method: "notifications/initialized"}).status == 202
-    assert %{"error" => %{"code" => -32_601}} = rpc(url, token, "resources/list").body
-  end
-
-  test "tools/call goes to the provider process and answers with its result", %{core: core} do
-    {:ok, url, token} = MCPServer.grant(core, @tools)
-
-    task =
-      Task.async(fn ->
-        rpc(url, token, "tools/call", %{name: "read", arguments: %{path: "a"}}).body
-      end)
-
+    task = call_tool(url, token, %{name: "read", arguments: %{path: "a"}})
     assert_receive {:mcp_call, caller, ref, "read", %{"path" => "a"} = arguments}
 
     {[{:event, "t1", {:tool_request, call_id, "read", ^arguments}}], calls} =
@@ -78,25 +71,15 @@ defmodule Helyx.MCPServerTest do
 
     assert MCPServer.result(calls, call_id, {:error, "no such file"}) == %{}
 
-    assert %{
-             "result" => %{
-               "content" => [%{"type" => "text", "text" => "no such file"}],
-               "isError" => true
-             }
-           } =
-             Task.await(task)
+    assert Task.await(task)["result"] == %{
+             "content" => [%{"type" => "text", "text" => "no such file"}],
+             "isError" => true
+           }
 
-    assert %{"error" => %{"code" => -32_602}} =
-             rpc(url, token, "tools/call", %{name: "write", arguments: %{}}).body
-  end
-
-  test "a call with no running turn gets an error result", %{core: core} do
-    {:ok, url, token} = MCPServer.grant(core, @tools)
-    task = Task.async(fn -> rpc(url, token, "tools/call", %{name: "read"}).body end)
-
+    no_turn = call_tool(url, token, %{name: "read"})
     assert_receive {:mcp_call, _caller, _ref, "read", %{}} = call
     assert {[], %{}} = MCPServer.request(%{}, nil, call)
-    assert %{"result" => %{"isError" => true}} = Task.await(task)
+    assert Task.await(no_turn)["result"]["isError"] == true
   end
 
   test "the grant ends with the process that holds it", %{core: core} do
@@ -114,14 +97,10 @@ defmodule Helyx.MCPServerTest do
     ref = Process.monitor(holder)
     send(holder, :stop)
     assert_receive {:DOWN, ^ref, :process, _, _}
+
     # The server drops the grant when it takes the DOWN of the holder.
     assert Enum.any?(1..100, fn _ ->
              rpc(url, token, "ping").status == 401 or (Process.sleep(10) && false)
            end)
-  end
-
-  test "only POST is served", %{core: core} do
-    {:ok, url, _token} = MCPServer.grant(core, @tools)
-    assert Req.get!(url, retry: false).status == 405
   end
 end

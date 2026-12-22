@@ -1,24 +1,19 @@
 defmodule Helyx.HarnessIO.PathTest do
-  # The lookup of the harness program and of perl on PATH. PATH is global,
-  # so this module is not async; the provider tests run async because only
-  # these tests change PATH.
+  # Global PATH lookup for harness programs and perl; must stay async: false.
   use ExUnit.Case, async: false
 
   import Helyx.Test.OSHelpers
 
   alias Helyx.Provider.{ClaudeCode, Codex}
+  alias Helyx.Test.Hands
 
   @moduletag :tmp_dir
 
   setup %{tmp_dir: tmp} do
-    Helyx.Test.Hands.fake()
+    Hands.fake()
     bin = Path.join(tmp, "bin")
     File.mkdir_p!(bin)
-
-    for program <- ["claude", "codex"] do
-      File.write!(Path.join(bin, program), "#!/bin/sh\n")
-      File.chmod!(Path.join(bin, program), 0o755)
-    end
+    for program <- ["claude", "codex"], do: write_exe(bin, program)
 
     found = %{kill: System.find_executable("kill"), sleep: System.find_executable("sleep")}
     path = System.get_env("PATH")
@@ -27,58 +22,49 @@ defmodule Helyx.HarnessIO.PathTest do
     %{bin: bin, work: tmp, found: found}
   end
 
-  defp perl(bin, script) do
-    File.write!(Path.join(bin, "perl"), "#!/bin/sh\n" <> script)
-    File.chmod!(Path.join(bin, "perl"), 0o755)
+  defp write_exe(bin, name, script \\ "") do
+    path = Path.join(bin, name)
+    File.write!(path, "#!/bin/sh\n" <> script)
+    File.chmod!(path, 0o755)
   end
 
-  test "with no perl on PATH, the start of claude returns an error that names perl",
-       %{work: work} do
-    assert {:error, "perl not found" <> _} = ClaudeCode.init("m", [], cwd: work)
+  test "missing perl on PATH fails claude and codex", %{work: work} do
+    for provider <- [ClaudeCode, Codex] do
+      assert {:error, reason} = provider.init("m", [], cwd: work)
+      assert String.starts_with?(reason, "perl not found"), inspect(provider)
+    end
   end
 
-  test "with no perl on PATH, the connect of codex returns an error that names perl",
-       %{work: work} do
-    assert {:error, "perl not found" <> _} = Codex.init("m", [], cwd: work)
-  end
+  test "exiting perl cleans UTF-8 and unholds", %{bin: bin, work: work, found: found} do
+    # `Helyx.Watchdog.start/4` strips invalid UTF-8; without kill(1) the hold stays.
+    write_exe(bin, "perl", "printf 'bad \\351 byte'\nexit 1\n")
 
-  test "a perl that ends with no output fails the connect with an error that names perl",
-       %{bin: bin, work: work, found: found} do
-    perl(bin, "exit 1\n")
+    assert Codex.init("m", [], cwd: work) ==
+             {:error, {:not_started, "the perl watchdog gave no marker: bad  byte"}}
+
+    assert [{:watchdog, _, _}] = Hands.held()
+
+    # With kill(1) on PATH confirming exit, the failed start drops its hold (#802).
+    Hands.fake()
     File.ln_s!(found.kill, Path.join(bin, "kill"))
+    write_exe(bin, "perl", "exit 1\n")
 
-    assert {:error, {:not_started, "the perl watchdog gave no marker: "}} =
-             Codex.init("m", [], cwd: work)
+    assert Codex.init("m", [], cwd: work) ==
+             {:error, {:not_started, "the perl watchdog gave no marker: "}}
 
-    # The watchdog exited, so the start dropped its hold (#802).
-    assert Helyx.Test.Hands.held() == []
+    assert Hands.held() == []
   end
 
-  test "a watchdog that is not gone by the deadline keeps its hold and is not signalled",
-       %{bin: bin, work: work, found: found} do
-    # Output over the preamble limit with no marker, then a program that
-    # does not end at the close: a write after the close does not end it.
-    perl(bin, "trap '' PIPE\nprintf '%5000s' x\nexec #{found.sleep} 30\n")
+  test "watchdog alive past deadline keeps its hold", %{bin: bin, work: work, found: found} do
+    # Exceed preamble limit with no marker, then keep running after port close.
+    write_exe(bin, "perl", "trap '' PIPE\nprintf '%5000s' x\nexec #{found.sleep} 30\n")
     File.ln_s!(found.kill, Path.join(bin, "kill"))
 
     assert {:error, {:not_started, "the perl watchdog gave no marker: " <> _}} =
              Codex.init("m", [], cwd: work)
 
-    assert [{:watchdog, group, _record}] = Helyx.Test.Hands.held()
+    assert [{:watchdog, group, _record}] = Hands.held()
     assert os_alive?("-#{group}")
     signal_group("KILL", group)
-  end
-
-  # `Helyx.Watchdog.start/4` drops the invalid byte, so the error is
-  # valid UTF-8 for every reader, the model too.
-  test "a perl that writes an invalid byte and ends gives valid text that names perl",
-       %{bin: bin, work: work} do
-    perl(bin, "printf 'bad \\351 byte'\nexit 1\n")
-
-    assert {:error, {:not_started, "the perl watchdog gave no marker: bad  byte"}} =
-             Codex.init("m", [], cwd: work)
-
-    # No kill(1) on PATH confirms nothing, so the hold stays for the hands.
-    assert [{:watchdog, _, _}] = Helyx.Test.Hands.held()
   end
 end
