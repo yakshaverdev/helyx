@@ -10,15 +10,13 @@ defmodule Helyx.Hub.LiveTest do
   alias Helyx.Transport.WebSocket
 
   @moduletag :tmp_dir
-
   @server_token "the server token"
 
-  defp serve(%{tmp_dir: dir}, cap, before \\ fn _core -> :ok end) do
+  defp serve(%{tmp_dir: dir}, cap, before \\ fn _ -> :ok end) do
     core = :"core_#{System.unique_integer([:positive])}"
     data = Path.join(dir, "data")
-    File.chmod!(dir, 0o700)
     File.mkdir_p!(data)
-    File.chmod!(data, 0o700)
+    for d <- [dir, data], do: File.chmod!(d, 0o700)
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
     before.(core)
 
@@ -30,246 +28,186 @@ defmodule Helyx.Hub.LiveTest do
       max_live_sessions: cap
     ]
 
-    hub = start_supervised!(Supervisor.child_spec({Hub, opts}, id: :hub))
-    transport = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
-    %{hub: hub, port: WebSocket.port(transport), core: core, tmp_dir: dir}
+    hub = start_supervised!({Hub, opts}, id: :hub)
+    ws = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
+    %{hub: hub, port: WebSocket.port(ws), core: core, tmp_dir: dir}
   end
 
   defp open(port, token \\ nil) do
     {:ok, socket} = Client.upgrade(port)
     nonce = Client.challenge(socket)
-
-    hello =
-      case token do
-        nil -> Client.hello(nonce, @server_token)
-        _ -> Map.put(Client.hello(nonce, token), "token", hd(String.split(token, ".")))
-      end
-
+    hello = Client.hello(nonce, token || @server_token)
+    hello = if token, do: Map.put(hello, "token", hd(String.split(token, "."))), else: hello
     Client.send_frame(socket, hello)
     {:frame, %{"type" => "welcome"}} = Client.recv(socket)
     socket
   end
 
-  defp user(context, name) do
-    {:ok, %{id: id}} = Hub.add_user(context.hub, name)
-    {:ok, token} = Hub.create_token(context.hub, id, "laptop")
-    open(context.port, token)
+  defp user(ctx, name) do
+    {:ok, %{id: id}} = Hub.add_user(ctx.hub, name)
+    {:ok, token} = Hub.create_token(ctx.hub, id, "laptop")
+    open(ctx.port, token)
   end
 
   defp req(socket, id \\ "r", op, params), do: Client.request(socket, id, op, params)
+  defp resume(socket, params), do: req(socket, "resume", params)
 
   defp start(socket, model \\ "fake/echo"),
     do: req(socket, "start", %{"cwd" => File.cwd!(), "model" => model})
 
-  test "the cap of live sessions of a user; a resume of a running session needs no place",
-       context do
-    context = serve(context, 2)
-    ann = user(context, "ann")
-    bob = user(context, "bob")
-    %{"result" => %{"session" => first}} = start(ann)
-    %{"result" => %{"session" => _second}} = start(ann)
+  defp live?(hub, id), do: Live.running?(:sys.get_state(hub), id)
 
-    assert %{"error" => %{"code" => "too_many_sessions"}} = start(ann)
-    # The sessions of another user do not count.
-    assert %{"ok" => true} = start(bob)
-    # A resume of a running session attaches.
-    assert %{"result" => %{"session" => ^first}} = req(ann, "resume", %{"id" => first})
-
-    # The end of a session frees its place.
-    %{"ok" => true} = req(ann, "stop", %{"session" => first})
-    # The `:DOWN` of the session reaches the Hub after the stop answered.
-    Events.wait_until(fn -> not Live.running?(:sys.get_state(context.hub), first) end)
-    assert %{"ok" => true} = start(ann)
+  defp stop_and_wait(socket, hub, id) do
+    %{"ok" => true} = req(socket, "stop", %{"session" => id})
+    Events.wait_until(fn -> not live?(hub, id) end)
   end
 
-  test "two starts at the last place: one gets it", context do
-    context = serve(context, 1)
-    ann = user(context, "ann")
-    # The Hub handled its start, so no message of it comes later.
-    :sys.get_state(context.hub)
-    :erlang.suspend_process(context.hub)
-
-    for id <- ~w(a b),
-        do: Client.send_request(ann, id, "start", %{"cwd" => File.cwd!(), "model" => "fake/echo"})
-
-    Events.wait_until(fn ->
-      Process.info(context.hub, :message_queue_len) == {:message_queue_len, 2}
-    end)
-
-    :erlang.resume_process(context.hub)
-
-    answers = replies(ann, MapSet.new(~w(a b)), [])
-    assert Enum.count(answers, & &1["ok"]) == 1
-    assert Enum.count(answers, &(&1["error"]["code"] == "too_many_sessions")) == 1
-  end
-
-  test "a resume refused at the cap moves nothing; a folder resume attaches to a running session and is refused for a stopped one",
-       context do
-    context = serve(context, 1)
-    owner = open(context.port)
-    %{"result" => %{"session" => first}} = start(owner)
-    %{"ok" => true} = req(owner, "hub.records.update", %{"session" => first, "title" => "t"})
-    %{"ok" => true} = req(owner, "stop", %{"session" => first})
-    Events.wait_until(fn -> not Live.running?(:sys.get_state(context.hub), first) end)
-    %{"result" => %{"session" => second}} = start(owner)
-    # An old time on the row, so a touch would show: written on the
-    # connection inside the handle of the store, while the Hub waits for its
-    # next call.
-    %{db: %{db: db}} = :sys.get_state(context.hub)
-
-    :ok =
-      Exqlite.Sqlite3.execute(
-        db,
-        "UPDATE records SET active_at = 1 WHERE session_id = '#{first}'"
-      )
-
-    assert %{"error" => %{"code" => "too_many_sessions"}} = req(owner, "resume", %{"id" => first})
-    assert stored_active_at(owner, first) == 1
-
-    # The resume of its folder takes the newest record, the running `second`
-    # session that the feed wrote, and attaches to it: no place, no touch.
-    assert %{"result" => %{"session" => ^second}} = req(owner, "resume", %{"cwd" => File.cwd!()})
-    assert stored_active_at(owner, first) == 1
-
-    # A folder resume refused at the cap moves nothing: the newest record of
-    # the folder is a stopped session, and another session holds the place.
-    # `serve({:newest, ...})` takes the place before the touch.
-    %{"ok" => true} = req(owner, "stop", %{"session" => second})
-    Events.wait_until(fn -> not Live.running?(:sys.get_state(context.hub), second) end)
-    %{"result" => %{"session" => third}} = start(owner)
-
-    # The stopped `second` stays the newest record of the folder.
-    :ok =
-      Exqlite.Sqlite3.execute(
-        db,
-        "UPDATE records SET active_at = 9999999999 WHERE session_id = '#{second}'"
-      )
-
-    assert %{"error" => %{"code" => "too_many_sessions"}} =
-             req(owner, "resume", %{"cwd" => File.cwd!()})
-
-    assert stored_active_at(owner, second) == 9_999_999_999
-    assert Live.running?(:sys.get_state(context.hub), third)
-    refute Live.running?(:sys.get_state(context.hub), second)
-
-    # A session that runs outside the live set, the newest of its folder.
-    folder = Path.join(context.tmp_dir, "elsewhere") |> tap(&File.mkdir_p!/1)
-    {:ok, other} = Helyx.Sessions.start(context.core, cwd: folder, model: "fake/echo")
-    :ok = Helyx.Session.prompt(other, "hi")
-
-    Events.wait_until(fn ->
-      match?(
-        {:ok, [_ | _]},
-        Helyx.Store.list_entries(Helyx.Core.store(context.core), session_id: other.id)
-      )
-    end)
-
-    other_id = other.id
-    assert %{"result" => %{"session" => ^other_id}} = req(owner, "resume", %{"cwd" => folder})
+  defp set_active_at(hub, id, at) do
+    %{db: %{db: db}} = :sys.get_state(hub)
+    sql = "UPDATE records SET active_at = #{at} WHERE session_id = '#{id}'"
+    :ok = Exqlite.Sqlite3.execute(db, sql)
   end
 
   defp stored_active_at(socket, id) do
     %{"result" => %{"items" => items}} = req(socket, "sessions.saved", %{"limit" => 256})
-
     Enum.find_value(items, &(&1["id"] == id && &1["mtime"]))
   end
 
-  test "a start whose Core call fails gives its place back", context do
-    context = serve(context, 1)
-    ann = user(context, "ann")
-    assert %{"ok" => false} = start(ann, "nope/none")
-    assert %{"ok" => true} = start(ann)
-  end
+  defp sleeper, do: spawn_link(fn -> Process.sleep(:infinity) end)
 
-  test "the sessions of the Core at the start of Hub count for the default owner", context do
-    context =
-      serve(context, 1, fn core ->
-        {:ok, _session} = Helyx.Sessions.start(core, cwd: File.cwd!(), model: "fake/echo")
+  test "per-user cap, pre-existing Core sessions, and failed start release", ctx do
+    ctx =
+      serve(ctx, 2, fn core ->
+        {:ok, _} = Helyx.Sessions.start(core, cwd: File.cwd!(), model: "fake/echo")
       end)
 
-    owner = open(context.port)
+    # Pre-existing Core session counts toward the default owner's cap of 2.
+    owner = open(ctx.port)
+    assert %{"ok" => true} = start(owner)
     assert %{"error" => %{"code" => "too_many_sessions"}} = start(owner)
-    ann = user(context, "ann")
+
+    # Another user has an independent cap; a failed Core start frees the last slot immediately.
+    ann = user(ctx, "ann")
+    %{"result" => %{"session" => first}} = start(ann)
+    assert %{"ok" => false} = start(ann, "nope/none")
+    %{"result" => %{"session" => _second}} = start(ann)
+    assert %{"error" => %{"code" => "too_many_sessions"}} = start(ann)
+
+    # Resuming a running session needs no slot; stopping frees its slot.
+    assert %{"result" => %{"session" => ^first}} = resume(ann, %{"id" => first})
+    stop_and_wait(ann, ctx.hub, first)
     assert %{"ok" => true} = start(ann)
   end
 
-  # A Hub state on a store in memory, with a cap of one live session.
-  defp state(_context) do
+  test "two concurrent starts at the last slot: exactly one succeeds", ctx do
+    ctx = serve(ctx, 1)
+    ann = user(ctx, "ann")
+    :sys.get_state(ctx.hub)
+    :erlang.suspend_process(ctx.hub)
+    params = %{"cwd" => File.cwd!(), "model" => "fake/echo"}
+    for id <- ~w(a b), do: Client.send_request(ann, id, "start", params)
+
+    Events.wait_until(fn ->
+      Process.info(ctx.hub, :message_queue_len) == {:message_queue_len, 2}
+    end)
+
+    :erlang.resume_process(ctx.hub)
+    answers = replies(ann, ~w(a b), [])
+    assert Enum.count(answers, & &1["ok"]) == 1
+    assert Enum.count(answers, &(&1["error"]["code"] == "too_many_sessions")) == 1
+  end
+
+  test "resume at cap mutates nothing and attaches running or external folder sessions", ctx do
+    ctx = serve(ctx, 1)
+    cwd = File.cwd!()
+    owner = open(ctx.port)
+    %{"result" => %{"session" => first}} = start(owner)
+    %{"ok" => true} = req(owner, "hub.records.update", %{"session" => first, "title" => "t"})
+    stop_and_wait(owner, ctx.hub, first)
+
+    %{"result" => %{"session" => second}} = start(owner)
+    set_active_at(ctx.hub, first, 1)
+    assert %{"error" => %{"code" => "too_many_sessions"}} = resume(owner, %{"id" => first})
+    assert stored_active_at(owner, first) == 1
+
+    # Folder resume attaches to running newest record without a slot or touching first.
+    assert %{"result" => %{"session" => ^second}} = resume(owner, %{"cwd" => cwd})
+    assert stored_active_at(owner, first) == 1
+
+    # Folder resume refused when newest record is stopped and cap is full.
+    stop_and_wait(owner, ctx.hub, second)
+    %{"result" => %{"session" => third}} = start(owner)
+    set_active_at(ctx.hub, second, 9_999_999_999)
+    assert %{"error" => %{"code" => "too_many_sessions"}} = resume(owner, %{"cwd" => cwd})
+    assert stored_active_at(owner, second) == 9_999_999_999
+    assert live?(ctx.hub, third)
+    refute live?(ctx.hub, second)
+
+    # Folder resume attaches to a session running outside Hub's live set.
+    folder = Path.join(ctx.tmp_dir, "elsewhere")
+    File.mkdir_p!(folder)
+    {:ok, other} = Helyx.Sessions.start(ctx.core, cwd: folder, model: "fake/echo")
+    :ok = Helyx.Session.prompt(other, "hi")
+    store = Helyx.Core.store(ctx.core)
+
+    Events.wait_until(fn ->
+      match?({:ok, [_ | _]}, Helyx.Store.list_entries(store, session_id: other.id))
+    end)
+
+    other_id = other.id
+    assert %{"result" => %{"session" => ^other_id}} = resume(owner, %{"cwd" => folder})
+  end
+
+  test "Live tracks reservations, timer/:DOWN release, pid replacement, and starter ownership" do
     {:ok, db} = SQLite.open(path: nil)
     :ok = SQLite.add_user(db, %{id: "owner", name: "owner", created_at: 1}, 64, :infinity)
     on_exit(fn -> SQLite.close(db) end)
-    %{state: Live.init(%{store: SQLite, db: db, default_owner_id: "owner", max_live: 1})}
+    state = Live.init(%{store: SQLite, db: db, default_owner_id: "owner", max_live: 1})
+
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    {old, new, other} = {sleeper(), sleeper(), sleeper()}
+
+    {:ok, state} = Live.reserve(state, "owner", caller, false)
+    assert Live.reserve(state, "owner", other, false) == {:error, :too_many_sessions}
+    %{monitor: monitor} = state.reserved[caller]
+    assert Live.expired(state, caller, make_ref()) == state
+    state = Live.expired(state, caller, monitor)
+    assert state.reserved == %{}
+
+    {:ok, state} = Live.reserve(state, "owner", caller, false)
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ref, :process, ^caller, _}
+    state = Live.down(state, ref, caller)
+    assert {:ok, _} = Live.reserve(state, "owner", other, false)
+
+    state = state |> Live.watch("s1", old, "idle") |> Live.started(self(), "s1", new, "owner")
+    assert Map.values(state.live) == [{"s1", new, "idle"}]
+    assert Live.status(state, "s1") == "idle"
+    assert Live.status(state, "other") == "stopped"
+    {:monitors, monitors} = Process.info(self(), :monitors)
+    assert {:process, new} in monitors
+    refute {:process, old} in monitors
+
+    running = Live.watch(state, "s1", new, "running")
+
+    assert {Live.starter(running, "s1"), Map.values(running.live)} ==
+             {"owner", [{"s1", new, "running"}]}
+
+    replaced = Live.watch(state, "s1", other, "idle")
+
+    assert {Live.starter(replaced, "s1"), Map.values(replaced.live)} ==
+             {nil, [{"s1", other, "idle"}]}
   end
 
-  describe "an entry of the live set" do
-    setup :state
+  defp replies(_socket, [], acc), do: acc
 
-    test "of a new process of a session replaces the entry of the old one, and a Live of the same pid keeps the starter",
-         %{state: state} do
-      old = spawn_link(fn -> Process.sleep(:infinity) end)
-      new = spawn_link(fn -> Process.sleep(:infinity) end)
-
-      state =
-        state
-        |> Live.watch("s1", old, "idle")
-        |> Live.started(self(), "s1", new, "owner")
-
-      assert Map.values(state.live) == [{"s1", new, "idle"}]
-      assert Live.status(state, "s1") == "idle"
-      assert Live.status(state, "other") == "stopped"
-      {:monitors, monitors} = Process.info(self(), :monitors)
-      assert {:process, new} in monitors
-      refute {:process, old} in monitors
-
-      # The Live of the same process keeps the starter and moves the status.
-      running = Live.watch(state, "s1", new, "running")
-      assert Live.starter(running, "s1") == "owner"
-      assert Map.values(running.live) == [{"s1", new, "running"}]
-
-      # A Live of another process of the id drops it.
-      other = spawn_link(fn -> Process.sleep(:infinity) end)
-      replaced = Live.watch(state, "s1", other, "idle")
-      assert Live.starter(replaced, "s1") == nil
-      assert Map.values(replaced.live) == [{"s1", other, "idle"}]
-    end
-  end
-
-  describe "a place" do
-    setup :state
-
-    test "ends at the :DOWN of its caller", %{state: state} do
-      caller = spawn(fn -> Process.sleep(:infinity) end)
-      other = spawn_link(fn -> Process.sleep(:infinity) end)
-      {:ok, state} = Live.reserve(state, "owner", caller, false)
-      assert Live.reserve(state, "owner", other, false) == {:error, :too_many_sessions}
-      Process.exit(caller, :kill)
-      assert_receive {:DOWN, ref, :process, ^caller, _}
-      state = Live.down(state, ref, caller)
-      assert {:ok, _} = Live.reserve(state, "owner", other, false)
-    end
-
-    test "ends when its timer fires, and a stale timer changes nothing", %{state: state} do
-      caller = spawn_link(fn -> Process.sleep(:infinity) end)
-      {:ok, state} = Live.reserve(state, "owner", caller, false)
-      %{monitor: monitor} = state.reserved[caller]
-      assert Live.expired(state, caller, make_ref()) == state
-      state = Live.expired(state, caller, monitor)
-      assert state.reserved == %{}
-    end
-  end
-
-  # The replies of the ids, in any order.
   defp replies(socket, ids, acc) do
-    if MapSet.size(ids) == 0 do
-      acc
-    else
-      case Client.recv(socket) do
-        {:frame, %{"type" => "res", "id" => id} = res} ->
-          replies(socket, MapSet.delete(ids, id), [res | acc])
+    case Client.recv(socket) do
+      {:frame, %{"type" => "res", "id" => id} = res} ->
+        replies(socket, List.delete(ids, id), [res | acc])
 
-        {_tag, _frame} ->
-          replies(socket, ids, acc)
-      end
+      _other ->
+        replies(socket, ids, acc)
     end
   end
 end

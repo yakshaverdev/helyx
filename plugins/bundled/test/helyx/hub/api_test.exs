@@ -1,109 +1,73 @@
 defmodule Helyx.Hub.ApiTest do
-  # The Elixir API of the session (`docs/features/hub.md`, decision 5):
-  # `start_session/3`, `authorize/4`, and `owner/2` run the checks of the
-  # wire for the coordinator tools (`docs/features/coordinator.md`).
   use ExUnit.Case, async: true
 
-  alias Helyx.{Hub, Session}
+  alias Helyx.Hub
   alias Helyx.Provider.Fake
+  alias Helyx.Session
 
   @moduletag :tmp_dir
-
-  # A session id with no session and no file.
   @missing "AAAAAAAAAAAA"
 
-  setup %{tmp_dir: dir} = context do
+  setup %{tmp_dir: dir} = ctx do
     data = Path.join(dir, "data")
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
-    max = Map.get(context, :max_live, 64)
-    hub_opts = [core: core, default_owner: "owner", max_live_sessions: max]
-    hub = start_supervised!(Supervisor.child_spec({Hub, hub_opts}, id: :hub))
-    {:ok, users} = Hub.users(hub)
-    owner = Enum.find(users, &(&1.name == "owner")).id
+    opts = [core: core, default_owner: "owner", max_live_sessions: ctx[:max_live] || 64]
+    hub = start_supervised!({Hub, opts}, id: :hub)
+    {:ok, [%{id: owner}]} = Hub.users(hub)
     {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
     {:ok, %{id: bob}} = Hub.add_user(hub, "bob")
     %{hub: hub, core: core, owner: owner, ann: ann, bob: bob, dir: dir}
   end
 
-  defp start(context, user, opts \\ []),
-    do:
-      Hub.start_session(
-        context.hub,
-        user,
-        Keyword.merge([cwd: context.dir, model: "fake/echo"], opts)
-      )
+  defp start(ctx, user, opts \\ []),
+    do: Hub.start_session(ctx.hub, user, Keyword.merge([cwd: ctx.dir, model: "fake/echo"], opts))
 
-  test "a start writes the record of its user, and the owner is that user", context do
-    {:ok, %Session{id: id} = session} = start(context, context.ann)
+  test "owner and authorize enforce user isolation and default-owner fallback", ctx do
+    {:ok, %Session{id: id} = session} = start(ctx, ctx.ann)
     assert is_pid(Session.pid(session))
-    assert Hub.owner(context.hub, id) == {:ok, context.ann}
-  end
+    assert Hub.owner(ctx.hub, id) == {:ok, ctx.ann}
 
-  test "a session with no record is the default owner's; a missing id has no owner", context do
-    {:ok, session} = Session.start(context.core, model: "fake/echo", cwd: context.dir)
-    assert Hub.owner(context.hub, session.id) == {:ok, context.owner}
-    assert Hub.owner(context.hub, @missing) == {:error, :session_not_found}
-  end
+    {:ok, unrecorded} = Session.start(ctx.core, model: "fake/echo", cwd: ctx.dir)
+    assert Hub.owner(ctx.hub, unrecorded.id) == {:ok, ctx.owner}
+    assert Hub.owner(ctx.hub, @missing) == {:error, :session_not_found}
 
-  @tag max_live: 1
-  test "the cap of live sessions of a user, and a failed Core start gives its place back",
-       context do
-    assert {:error, {:invalid_model_ref, _}} = start(context, context.ann, model: "bad")
-    {:ok, _session} = start(context, context.ann)
-    assert start(context, context.ann) == {:error, :too_many_sessions}
-    # The cap is the user's own.
-    assert {:ok, _} = start(context, context.bob)
-  end
+    for {op, extra} <- [{"history", %{}}, {"subscribe", %{}}, {"prompt", %{"text" => "hi"}}] do
+      assert Hub.authorize(ctx.hub, ctx.ann, op, Map.put(extra, "session", id)) == :ok,
+             "owner #{op}"
+    end
 
-  test "a start needs a cwd string and a user that exists", context do
-    assert Hub.start_session(context.hub, context.ann, model: "fake/echo") ==
-             {:error, :invalid_cwd}
-
-    :ok = Hub.remove_user(context.hub, context.bob)
-    assert start(context, context.bob) == {:error, :unknown_user}
-    assert Helyx.Sessions.list_live(context.core) == []
-  end
-
-  test "authorize: the owner may, another user gets the answer of a missing session",
-       context do
-    {:ok, %Session{id: id}} = start(context, context.ann)
-    text = %{"session" => id, "text" => "hi"}
-
-    for op <- ~w(history subscribe),
-        do: assert(Hub.authorize(context.hub, context.ann, op, %{"session" => id}) == :ok)
-
-    assert Hub.authorize(context.hub, context.ann, "prompt", text) == :ok
-
-    for {op, params} <- [
-          {"history", %{"session" => id}},
-          {"steer", text},
-          {"stop", %{"session" => id}}
-        ] do
-      assert Hub.authorize(context.hub, context.bob, op, params) == {:error, :session_not_found}
-
-      assert Hub.authorize(context.hub, context.bob, op, Map.put(params, "session", @missing)) ==
-               {:error, :session_not_found}
+    for sid <- [id, @missing],
+        {op, extra} <- [{"history", %{}}, {"steer", %{"text" => "hi"}}, {"stop", %{}}] do
+      assert Hub.authorize(ctx.hub, ctx.bob, op, Map.put(extra, "session", sid)) ==
+               {:error, :session_not_found},
+             "bob #{op} #{sid}"
     end
   end
 
-  test "a Hub that is gone answers timeout", context do
-    File.chmod!(context.dir, 0o700)
+  @tag max_live: 1
+  test "start_session validates inputs, enforces cap, and releases failed starts", ctx do
+    assert Hub.start_session(ctx.hub, ctx.ann, model: "fake/echo") == {:error, :invalid_cwd}
 
-    {:ok, hub} =
-      Hub.start_link(
-        core: context.core,
-        default_owner: "owner",
-        path: Path.join(context.dir, "other.db")
-      )
+    {:ok, %{id: gone}} = Hub.add_user(ctx.hub, "gone")
+    :ok = Hub.remove_user(ctx.hub, gone)
+    assert start(ctx, gone) == {:error, :unknown_user}
+    assert Helyx.Sessions.list_live(ctx.core) == []
 
-    GenServer.stop(hub)
-    assert Hub.owner(hub, @missing) == {:error, :timeout}
-    assert Hub.start_session(hub, context.ann, cwd: context.dir) == {:error, :timeout}
+    assert {:error, {:invalid_model_ref, _}} = start(ctx, ctx.ann, model: "bad")
+    assert {:ok, _} = start(ctx, ctx.ann)
+    assert start(ctx, ctx.ann) == {:error, :too_many_sessions}
+    assert {:ok, _} = start(ctx, ctx.bob)
+  end
 
-    assert Hub.authorize(hub, context.ann, "history", %{"session" => @missing}) ==
+  test "stopped Hub returns :timeout across API calls", ctx do
+    :ok = stop_supervised(:hub)
+    assert Hub.owner(ctx.hub, @missing) == {:error, :timeout}
+    assert Hub.start_session(ctx.hub, ctx.ann, cwd: ctx.dir) == {:error, :timeout}
+
+    assert Hub.authorize(ctx.hub, ctx.ann, "history", %{"session" => @missing}) ==
              {:error, :timeout}
   end
 end
