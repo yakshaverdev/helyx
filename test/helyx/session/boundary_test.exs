@@ -6,14 +6,48 @@ defmodule Helyx.Session.BoundaryTest do
   import Helyx.Test.Events
   import Helyx.Test.SessionCase
 
-  alias Helyx.{Event, Session}
+  alias ExUnit.CaptureLog
+  alias Helyx.{Core, Event, Session, Sessions, Store}
+  alias Helyx.Test.{Provider, SessionFile}
+  alias Helyx.Test.Tool, as: TestTool
 
   setup :start_core
+
+  defp start_subscribed(core, opts) do
+    {:ok, session} = Session.start(core, opts)
+    {:ok, _, ref} = Session.subscribe(session)
+    {session, ref}
+  end
+
+  defp close_session(session, ref) do
+    Process.demonitor(ref, [:flush])
+    stop_session(session, &GenServer.stop/1)
+  end
+
+  defp prompt_turn(session, text) do
+    :ok = Session.prompt(session, text)
+    collect_until(:turn_end)
+  end
+
+  defp isolated_core(dir, module) do
+    d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
+    {start_core([Provider, TestTool.Upcase, module], sessions_dir: d), d}
+  end
+
+  defp assert_clean_core(core) do
+    assert DynamicSupervisor.count_children(Core.session_supervisor(core)).active == 0
+    assert Store.list_sessions(Core.store(core)) == {:ok, []}
+  end
+
+  defp assert_eq(actual, expected, label) do
+    assert actual == expected, "#{label}: got #{inspect(actual)}, want #{inspect(expected)}"
+  end
 
   describe "tool specs at the session boundary (#142)" do
     # One bad test tool per rule of `Helyx.Tool.specs/1`, with the label the
     # error gives. Each row holds the quoted callback bodies.
     @empty Macro.escape(%{})
+    @big_params Macro.escape(%{"type" => "object", "x" => String.duplicate("p", 16_384)})
     @bad_specs [
       {Helyx.SessionTest.EmptyName, "", "d", @empty, "Helyx.SessionTest.EmptyName"},
       {Helyx.SessionTest.AtomName, :bad, "d", @empty, "Helyx.SessionTest.AtomName"},
@@ -25,8 +59,7 @@ defmodule Helyx.Session.BoundaryTest do
       {Helyx.SessionTest.AtomKeys, "t", "d", Macro.escape(%{type: "object"}), "t"},
       {Helyx.SessionTest.TupleParams, "t", "d", Macro.escape(%{"type" => {:object}}), "t"},
       {Helyx.SessionTest.BytesParams, "t", "d", Macro.escape(%{"type" => <<255>>}), "t"},
-      {Helyx.SessionTest.BigParams, "t", "d",
-       Macro.escape(%{"type" => "object", "x" => String.duplicate("p", 16_384)}), "t"}
+      {Helyx.SessionTest.BigParams, "t", "d", @big_params, "t"}
     ]
 
     for {module, name, description, parameters, _label} <- @bad_specs do
@@ -50,9 +83,7 @@ defmodule Helyx.Session.BoundaryTest do
       # Each spec callback tells the test process that it ran.
       @behaviour Helyx.Tool
 
-      defp ran(callback) do
-        send(:persistent_term.get({__MODULE__, :observer}), {:spec_callback, callback})
-      end
+      defp ran(cb), do: send(:persistent_term.get({__MODULE__, :observer}), {:spec_callback, cb})
 
       @impl true
       def name, do: tap("counted", fn _ -> ran(:name) end)
@@ -65,67 +96,46 @@ defmodule Helyx.Session.BoundaryTest do
     end
 
     @tag :tmp_dir
-    test "start rejects each bad spec, names the tool, and makes nothing", %{
-      tmp_dir: dir
-    } do
+    test "start and resume reject each bad spec and make nothing", %{tmp_dir: dir} do
       for {module, _name, _description, _parameters, label} <- @bad_specs do
-        d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
-        core = start_core([Helyx.Test.Provider, Helyx.Test.Tool.Upcase, module], sessions_dir: d)
-
-        assert {:error, {:bad_tool_spec, ^label}} =
-                 Session.start(core, model: "test/ok", sessions_dir: d)
-
-        assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
-        assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
-      end
-    end
-
-    @tag :tmp_dir
-    test "resume rejects a bad spec before loading the session",
-         %{tmp_dir: dir} do
-      for {module, _name, _description, _parameters, label} <- @bad_specs do
-        d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
-        bad = start_core([Helyx.Test.Provider, module], sessions_dir: d)
-        assert {:error, {:bad_tool_spec, ^label}} = Session.resume(bad, sessions_dir: d)
-        assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(bad)).active == 0
+        {core, d} = isolated_core(dir, module)
+        expected = {:error, {:bad_tool_spec, label}}
+        opts = [sessions_dir: d]
+        assert_eq(Session.start(core, [model: "test/ok"] ++ opts), expected, "start #{module}")
+        assert_eq(Session.resume(core, opts), expected, "resume #{module}")
+        assert_clean_core(core)
       end
     end
 
     test "the spec callbacks run once per session, not per provider call" do
       :persistent_term.put({Counted, :observer}, self())
       on_exit(fn -> :persistent_term.erase({Counted, :observer}) end)
-      core = start_core([Helyx.Test.Provider, Counted])
-      {:ok, session} = Session.start(core, model: "test/ok")
-      {:ok, _, _} = Session.subscribe(session)
+      {session, _ref} = start_subscribed(start_core([Provider, Counted]), model: "test/ok")
 
-      for text <- ["one", "two"] do
-        :ok = Session.prompt(session, text)
-        assert stop_reason(collect_until(:turn_end)) == :end_turn
-      end
-
-      for callback <- [:name, :description, :parameters],
-          do: assert_received({:spec_callback, ^callback})
-
+      for t <- ["one", "two"], do: assert(stop_reason(prompt_turn(session, t)) == :end_turn)
+      for cb <- [:name, :description, :parameters], do: assert_received({:spec_callback, ^cb})
       refute_received {:spec_callback, _}
     end
   end
 
-  describe "tool checks at the session boundary (#150)" do
-    # One test tool per `check/0` value outside the contract: the quoted
-    # body, and the raise in the caller.
-    @bad_checks [
-      {Helyx.SessionTest.CheckBadValue, :yes, FunctionClauseError},
-      {Helyx.SessionTest.CheckAtomReason, {:error, :enoent}, FunctionClauseError},
-      {Helyx.SessionTest.CheckBytesReason, {:error, <<"x", 255>>}, MatchError}
+  describe "tool checks and concurrent?/0 at the session boundary (#150, #734)" do
+    # Tools exercising invalid `check/0` (#150) and `concurrent?/0` (#734) callbacks.
+    @fce FunctionClauseError
+    @check_tools [
+      {Helyx.SessionTest.CheckBadValue, "checked", :check, :yes, @fce},
+      {Helyx.SessionTest.CheckAtomReason, "checked", :check, {:error, :enoent}, @fce},
+      {Helyx.SessionTest.CheckBytesReason, "checked", :check, {:error, <<"x", 255>>}, MatchError},
+      {Helyx.SessionTest.ConcurrentBadValue, "maybe", :concurrent?, :yes, MatchError},
+      {Helyx.SessionTest.NotConcurrent, "alone", :concurrent?, false, nil}
     ]
 
-    for {module, body, _reason} <- @bad_checks do
+    for {module, name, callback, body, _expected} <- @check_tools do
       defmodule module do
         @moduledoc false
         @behaviour Helyx.Tool
 
         @impl true
-        def name, do: "checked"
+        def name, do: unquote(name)
         @impl true
         def description, do: "d"
         @impl true
@@ -133,218 +143,109 @@ defmodule Helyx.Session.BoundaryTest do
         @impl true
         def run(_args, _cwd), do: {:ok, ""}
         @impl true
-        def check, do: unquote(body)
+        def unquote(callback)(), do: unquote(body)
       end
     end
-
-    # A `concurrent?/0` outside the contract raises at the same place (#734).
-    defmodule ConcurrentBadValue do
-      @moduledoc false
-      @behaviour Helyx.Tool
-
-      @impl true
-      def name, do: "maybe"
-      @impl true
-      def description, do: "d"
-      @impl true
-      def parameters, do: %{}
-      @impl true
-      def run(_args, _cwd), do: {:ok, ""}
-      @impl true
-      def concurrent?, do: :yes
-    end
-
-    @cases [
-      {Helyx.Test.Tool.Unavailable,
-       {:error, {:tool_unavailable, "unavailable", "the frob is missing"}}},
-      {ConcurrentBadValue, MatchError}
-      | for({module, _body, exception} <- @bad_checks, do: {module, exception})
-    ]
 
     # A failed check is an error; a value outside the contract raises.
-    defp checked(exception, start) when is_atom(exception), do: assert_raise(exception, start)
-    defp checked(error, start), do: assert(start.() == error)
+    defp checked(exc, start, _label) when is_atom(exc), do: assert_raise(exc, start)
+    defp checked(error, start, label), do: assert_eq(start.(), error, label)
 
-    @tag :tmp_dir
-    test "start rejects a failed check, names the tool, and makes nothing", %{tmp_dir: dir} do
-      for {module, expected} <- @cases do
-        d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
-        core = start_core([Helyx.Test.Provider, Helyx.Test.Tool.Upcase, module], sessions_dir: d)
-        checked(expected, fn -> Session.start(core, model: "test/ok", sessions_dir: d) end)
+    # With no `:cwd`, the folder comes from the header of the id (#758); a
+    # lookup would give `:not_found`, and `"nope/x"` would give `:unknown_provider`.
+    defp assert_check_rejected(core, d, mod, expected) do
+      calls = [
+        {"start", fn -> Session.start(core, model: "test/ok", sessions_dir: d) end},
+        {"bad model", fn -> Session.start(core, model: "nope/x", sessions_dir: d) end},
+        {"resume", fn -> Session.resume(core, sessions_dir: d) end},
+        {"sessions id", fn -> Sessions.resume(core, id: Session.Id.new()) end},
+        {"session id", fn -> Session.resume(core, sessions_dir: d, id: Session.Id.new()) end}
+      ]
 
-        assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
-        assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
-      end
-    end
-
-    test "the check runs before the model ref resolves" do
-      core = start_core([Helyx.Test.Provider, Helyx.Test.Tool.Unavailable])
-
-      assert {:error, {:tool_unavailable, "unavailable", _reason}} =
-               Session.start(core, model: "nope/x")
+      for {label, call} <- calls, do: checked(expected, call, "#{inspect(mod)} #{label}")
+      assert_clean_core(core)
     end
 
     @tag :tmp_dir
-    test "resume rejects a failed check before loading the session",
-         %{tmp_dir: dir} do
-      for {module, expected} <- @cases do
-        d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
-        bad = start_core([Helyx.Test.Provider, module], sessions_dir: d)
-        checked(expected, fn -> Session.resume(bad, sessions_dir: d) end)
+    test "start and resume reject failed checks before model or lookup", %{tmp_dir: dir} do
+      unavail = {:error, {:tool_unavailable, "unavailable", "the frob is missing"}}
 
-        assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(bad)).active == 0
+      for {module, expected} <- [
+            {TestTool.Unavailable, unavail}
+            | for({m, _, _, _, e} <- @check_tools, e, do: {m, e})
+          ] do
+        {core, d} = isolated_core(dir, module)
+        assert_check_rejected(core, d, module, expected)
       end
     end
 
-    # With no `:cwd`, the folder comes from the header of the id (#758).
-    @tag :tmp_dir
-    test "a resume by id rejects a failed check before it looks for the id", %{tmp_dir: dir} do
-      for {module, expected} <- @cases do
-        bad = :"core_#{System.unique_integer([:positive])}"
-        d = Path.join(dir, "case_#{System.unique_integer([:positive])}")
-        plugins = [Helyx.Test.Provider, module]
-        start_supervised!({Helyx.Core, name: bad, plugins: plugins, sessions_dir: d}, id: bad)
-
-        # A find would give `:not_found`.
-        checked(expected, fn -> Helyx.Sessions.resume(bad, id: Session.Id.new()) end)
-        checked(expected, fn -> Session.resume(bad, sessions_dir: d, id: Session.Id.new()) end)
-
-        assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(bad)).active == 0
-      end
-    end
-  end
-
-  describe "concurrent?/0 at the session boundary (#734)" do
-    defmodule NotConcurrent do
-      @moduledoc false
-      @behaviour Helyx.Tool
-
-      @impl true
-      def name, do: "alone"
-      @impl true
-      def description, do: "d"
-      @impl true
-      def parameters, do: %{}
-      @impl true
-      def run(_args, _cwd), do: {:ok, ""}
-      @impl true
-      def concurrent?, do: false
-    end
-
-    test "a tool without the callback is not concurrent; one with it gives its value" do
+    test "a tool without concurrent?/0 is not concurrent; one with it gives its value" do
       # The Core registration loads each module, so `function_exported?/3` sees it.
-      tools = [Helyx.Test.Tool.Upcase, Helyx.Test.Tool.Together, NotConcurrent]
-      core = start_core([Helyx.Test.Provider | tools])
-      {:ok, tools} = Helyx.Tool.specs(core)
-
-      assert Helyx.Tool.concurrent(tools) == MapSet.new(["together"])
+      tools = [TestTool.Upcase, TestTool.Together, Helyx.SessionTest.NotConcurrent]
+      {:ok, specs} = Helyx.Tool.specs(start_core([Provider | tools]))
+      assert Helyx.Tool.concurrent(specs) == MapSet.new(["together"])
     end
   end
 
-  describe "cwd at the session boundary (#140)" do
-    @bad_cwds [:repo, ~c"/repo", <<"/repo", 255>>, "/re\0po"]
-
+  describe "cwd and provider options at the session boundary (#140, #750)" do
     @tag :tmp_dir
-    test "start rejects a cwd that is not a UTF-8 string without a NUL byte, and makes nothing",
-         %{core: core, tmp_dir: dir} do
-      for cwd <- @bad_cwds do
-        assert {:error, :invalid_cwd} =
-                 Session.start(core, model: "test/ok", cwd: cwd, sessions_dir: dir)
+    test "start and resume reject invalid cwd and provider_opts", %{core: core, tmp_dir: dir} do
+      for {key, values, reason} <- [
+            {:cwd, [:repo, ~c"/repo", <<"/repo", 255>>, "/re\0po"], :invalid_cwd},
+            {:provider_opts, [%{persist: false}, [{"persist", false}], [:persist], :none],
+             :invalid_provider_opts}
+          ],
+          value <- values do
+        label = "#{key}=#{inspect(value)}"
+        opts = [{key, value}, {:sessions_dir, dir}]
+        assert_eq(Session.start(core, [model: "test/ok"] ++ opts), {:error, reason}, label)
+        assert_eq(Session.resume(core, opts), {:error, reason}, "resume #{label}")
       end
 
-      assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
-      assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
-    end
-
-    @tag :tmp_dir
-    test "resume rejects the same cwds before it reads the sessions dir",
-         %{core: core, tmp_dir: dir} do
-      for cwd <- @bad_cwds do
-        assert {:error, :invalid_cwd} = Session.resume(core, cwd: cwd, sessions_dir: dir)
-      end
-
-      assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
-      assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
-    end
-  end
-
-  describe "provider options at the session boundary (#750)" do
-    @bad_provider_opts [%{persist: false}, [{"persist", false}], [:persist], :none]
-
-    @tag :tmp_dir
-    test "start and resume reject provider options that are not a keyword list, and make nothing",
-         %{core: core, tmp_dir: dir} do
-      for opts <- @bad_provider_opts do
-        assert {:error, :invalid_provider_opts} =
-                 Session.start(core, model: "test/ok", provider_opts: opts, sessions_dir: dir)
-
-        assert {:error, :invalid_provider_opts} =
-                 Session.resume(core, provider_opts: opts, sessions_dir: dir)
-      end
-
-      assert {:ok, []} = Helyx.Store.list_sessions(Helyx.Core.store(core))
-      assert DynamicSupervisor.count_children(Helyx.Core.session_supervisor(core)).active == 0
+      assert_clean_core(core)
     end
   end
 
   describe "user text at the session boundary (#672)" do
-    # 4-byte characters up to the bound exactly.
-    defp at_bound, do: String.duplicate("😀", div(Session.max_text_bytes(), 4))
-
-    # One byte over the bound. The size check comes first, so bytes that
-    # are not UTF-8 get it too.
+    # The size check comes first, so non-UTF-8 over the bound gets :text_too_large;
+    # at the bound the UTF-8 check runs.
     defp refused_everywhere(session, at) do
-      for text <- [at <> "a", <<255>> <> at] do
-        for op <- [:prompt, :steer, :follow_up] do
-          assert apply(Session, op, [session, text]) == {:error, :text_too_large}
-        end
-
-        assert Session.compact(session, text) == {:error, :text_too_large}
-      end
-
-      # At the bound the UTF-8 check runs.
       bad = <<255>> <> binary_part(at, 1, byte_size(at) - 1)
+      big = :text_too_large
+      cases = [{at <> "a", big}, {<<255>> <> at, big}, {bad, :invalid_utf8}]
 
-      for op <- [:prompt, :steer, :follow_up],
-          do: assert(apply(Session, op, [session, bad]) == {:error, :invalid_utf8})
-
-      assert Session.compact(session, bad) == {:error, :invalid_utf8}
+      for {text, reason} <- cases, op <- [:prompt, :steer, :follow_up, :compact] do
+        assert_eq(apply(Session, op, [session, text]), {:error, reason}, "#{op} #{reason}")
+      end
     end
 
-    test "a text over 4 MiB is :text_too_large and sends no event; each call takes one at it",
-         %{core: core} do
+    test "oversized or invalid UTF-8 text is refused; at-bound succeeds", %{core: core} do
       assert Session.max_text_bytes() == 4_194_304
-      at = at_bound()
-      {:ok, session} = Session.start(core, model: "test/ok")
-      {:ok, _, _} = Session.subscribe(session)
-
-      refused_everywhere(session, at)
+      # 4-byte characters up to the bound exactly.
+      at = String.duplicate("😀", div(Session.max_text_bytes(), 4))
+      {idle, i_ref} = start_subscribed(core, model: "test/ok")
+      refused_everywhere(idle, at)
       refute_received {:helyx_event, _}
 
       for op <- [:prompt, :steer, :follow_up] do
-        :ok = apply(Session, op, [session, at])
+        :ok = apply(Session, op, [idle, at])
         assert user_texts(collect_until(:turn_end)) == [at]
       end
 
-      :ok = Session.compact(session, at)
+      :ok = Session.compact(idle, at)
       assert %{origin: :compaction} = hd(collect_until(:turn_end)).data
-    end
+      close_session(idle, i_ref)
 
-    test "a text over 4 MiB during a turn leaves no queue entry", %{core: core} do
-      at = at_bound()
-      {:ok, session} = Session.start(core, model: gated_model())
-      {:ok, _, _} = Session.subscribe(session)
-
-      :ok = Session.prompt(session, "hello")
+      # Refused text during a running turn leaves no queue entry.
+      {running, _r_ref} = start_subscribed(core, model: gated_model())
+      :ok = Session.prompt(running, "hello")
       assert_receive {:waiting, stream}
-      refused_everywhere(session, at)
-      :ok = Session.follow_up(session, at)
+      refused_everywhere(running, at)
+      :ok = Session.follow_up(running, at)
       send(stream, :go)
-
       first = collect_until(:turn_end)
       assert user_texts(first) == ["hello"]
       assert queue_counts(first) == [%{steers: 0, follow_ups: 1, running: 0, held: 0, waiting: 0}]
-
       assert_receive {:waiting, stream}
       send(stream, :go)
       assert user_texts(collect_until(:turn_end)) == [at]
@@ -352,72 +253,73 @@ defmodule Helyx.Session.BoundaryTest do
   end
 
   describe "set_model/2" do
-    test "the next turn uses the new provider, and a switch back works", %{core: core} do
-      {:ok, session} = Session.start(core, model: "test/ok")
-      {:ok, _, _} = Session.subscribe(session)
+    defp switch_model(session, model) do
+      assert :ok = Session.set_model(session, model)
+      assert_receive {:helyx_event, %Event{type: :model_change} = event}
+      event
+    end
 
-      :ok = Session.prompt(session, "one")
-      first = collect_until(:turn_end)
+    defp entries(core, session), do: SessionFile.entries(core, session.id)
+
+    @tag :tmp_dir
+    test "switches, rejects bad refs, persists, and resumes", %{core: core, tmp_dir: dir} do
+      long = "test/" <> String.duplicate("m", 252)
+      assert Session.start(core, model: long) == {:error, {:invalid_model_ref, long}}
+      assert Session.start(core, model: "test/a b") == {:error, {:invalid_model_ref, "test/a b"}}
+
+      {session, ref} = start_subscribed(core, model: "test/ok", sessions_dir: dir)
+      last = fn -> List.last(entries(core, session)) end
+      first = prompt_turn(session, "one")
       assert final_text(first) == "ok"
 
-      assert :ok = Session.set_model(session, "other/any")
-      assert_receive {:helyx_event, %Event{type: :model_change} = change}
-      assert change.data == %{model: "other/any"}
-      assert change.turn_id == nil
+      # A rejected ref leaves the model, the store, and the event stream unchanged.
+      before = entries(core, session)
+      assert Session.set_model(session, "nope/model") == {:error, {:unknown_provider, "nope"}}
+      assert Session.set_model(session, "test") == {:error, {:invalid_model_ref, "test"}}
+      assert {:error, {:invalid_model_ref, _}} = Session.set_model(session, <<"test/", 255>>)
+      assert {snapshot(session).model, entries(core, session)} == {"test/ok", before}
+      refute_received {:helyx_event, _}
+
+      change = switch_model(session, "other/any")
+      assert {change.data, change.turn_id} == {%{model: "other/any"}, nil}
       assert change.seq == List.last(first).seq + 1
       refute_received {:helyx_event, _}
       assert snapshot(session).model == "other/any"
+      after_switch = entries(core, session)
+      assert length(after_switch) == length(before) + 1
+      assert %{"type" => "model_change", "model" => "other/any"} = List.last(after_switch)
 
-      :ok = Session.prompt(session, "two")
-      second = collect_until(:turn_end)
-      assert final_text(second) == "from other"
-      assert final_message(second).model == "other/any"
+      second = prompt_turn(session, "two")
+      assert {final_text(second), final_message(second).model} == {"from other", "other/any"}
       assert hd(second).seq == change.seq + 1
 
-      assert :ok = Session.set_model(session, "test/ok")
-      assert_receive {:helyx_event, %Event{type: :model_change}}
-      :ok = Session.prompt(session, "three")
-      assert final_text(collect_until(:turn_end)) == "ok"
-    end
-
-    @tag :tmp_dir
-    test "a rejected ref leaves the model, the store, and the event stream unchanged", %{
-      core: core,
-      tmp_dir: dir
-    } do
-      {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      {:ok, _, _} = Session.subscribe(session)
-      before = Helyx.Test.SessionFile.entries(core, session.id)
-
-      assert {:error, {:unknown_provider, "nope"}} = Session.set_model(session, "nope/model")
-      assert {:error, {:invalid_model_ref, "test"}} = Session.set_model(session, "test")
-      assert {:error, {:invalid_model_ref, _}} = Session.set_model(session, <<"test/", 255>>)
-
-      assert snapshot(session).model == "test/ok"
-      assert Helyx.Test.SessionFile.entries(core, session.id) == before
+      # Switching back works, and switching to the current model is recorded like any other.
+      switch_model(session, "test/ok")
+      assert final_text(prompt_turn(session, "three")) == "ok"
+      before_same = length(entries(core, session))
+      assert switch_model(session, "test/ok").data == %{model: "test/ok"}
       refute_received {:helyx_event, _}
-    end
+      after_same = entries(core, session)
+      assert length(after_same) == before_same + 1
+      assert %{"type" => "model_change", "model" => "test/ok"} = List.last(after_same)
 
-    @tag :tmp_dir
-    test "the switch is a model change entry and survives resume", %{core: core, tmp_dir: dir} do
-      {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      :ok = Session.set_model(session, "other/any")
+      # 256 bytes, every model byte doubled by the JSON encoding, stays under 660 bytes.
+      quoted = "test/" <> String.duplicate("\"", 251)
+      switch_model(session, quoted)
+      max_entry = last.()
+      assert %{"type" => "model_change", "model" => ^quoted} = max_entry
+      assert byte_size(JSON.encode!(max_entry)) <= 660
 
-      entries = Helyx.Test.SessionFile.entries(core, session.id)
-      assert [%{"type" => "model_change", "model" => "other/any"}] = entries
-
-      stop_session(session, &GenServer.stop/1)
-
+      # A persisted switch survives resume.
+      switch_model(session, "other/any")
+      close_session(session, ref)
       {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, id: session.id)
       assert {:ok, %{model: "other/any"}, _} = Session.subscribe(resumed)
-      :ok = Session.prompt(resumed, "hello")
-      assert final_text(collect_until(:turn_end)) == "from other"
+      assert final_text(prompt_turn(resumed, "hello")) == "from other"
     end
 
     test "a switch during a turn takes effect on the next turn", %{core: core} do
-      {:ok, session} = Session.start(core, model: "test/steer")
-      {:ok, _, _} = Session.subscribe(session)
-
+      {session, _ref} = start_subscribed(core, model: "test/steer")
       :ok = Session.prompt(session, "hello")
 
       assert_receive {:helyx_event,
@@ -429,69 +331,26 @@ defmodule Helyx.Session.BoundaryTest do
 
       # The running turn makes its second provider call on the old model.
       running = collect_until(:turn_end)
-      assert final_text(running) == "hello"
-      assert final_message(running).model == "test/steer"
+      assert {final_text(running), final_message(running).model} == {"hello", "test/steer"}
       assert final_text(collect_until(:turn_end)) == "from other"
     end
 
     @tag :tmp_dir
-    test "a switch to the current model is accepted and recorded like any other", %{
-      core: core,
-      tmp_dir: dir
-    } do
-      {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      {:ok, _, _} = Session.subscribe(session)
-
-      assert :ok = Session.set_model(session, "test/ok")
-      assert_receive {:helyx_event, %Event{type: :model_change, data: %{model: "test/ok"}}}
-      refute_received {:helyx_event, _}
-
-      assert [%{"type" => "model_change", "model" => "test/ok"}] =
-               Helyx.Test.SessionFile.entries(core, session.id)
-    end
-
-    test "a ref outside the bounds is rejected at start too", %{core: core} do
-      long = "test/" <> String.duplicate("m", 252)
-      assert {:error, {:invalid_model_ref, ^long}} = Session.start(core, model: long)
-      assert {:error, {:invalid_model_ref, "test/a b"}} = Session.start(core, model: "test/a b")
-    end
-
-    @tag :tmp_dir
-    test "a model change entry for the largest ref stays under the stated size", %{
-      core: core,
-      tmp_dir: dir
-    } do
-      {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      # 256 bytes, every model byte doubled by the JSON encoding.
-      :ok = Session.set_model(session, "test/" <> String.duplicate("\"", 251))
-
-      [change] = Helyx.Test.SessionFile.entries(core, session.id)
-      assert byte_size(JSON.encode!(change)) <= 660
-    end
-
-    @tag :tmp_dir
     test "a switch still works when the store cannot be written", %{core: core, tmp_dir: dir} do
-      {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
-      {:ok, _, _} = Session.subscribe(session)
-      store = Helyx.Core.store(core)
-      before = Helyx.Test.SessionFile.entries(core, session.id)
-      :ok = Helyx.Store.execute(store, "PRAGMA query_only = ON")
-
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert :ok = Session.set_model(session, "other/any")
-        end)
-
+      {session, _ref} = start_subscribed(core, model: "test/ok", sessions_dir: dir)
+      store = Core.store(core)
+      before = entries(core, session)
+      :ok = Store.execute(store, "PRAGMA query_only = ON")
+      log = CaptureLog.capture_log(fn -> assert :ok = Session.set_model(session, "other/any") end)
       assert log =~ "persistence off"
       assert_receive {:helyx_event, %Event{type: :notice, turn_id: nil}}
       assert_receive {:helyx_event, %Event{type: :model_change, turn_id: nil}}
       assert snapshot(session).model == "other/any"
 
       # Persistence stays off: with writes restored, a turn writes nothing.
-      :ok = Helyx.Store.execute(store, "PRAGMA query_only = OFF")
-      :ok = Session.prompt(session, "hello")
-      assert final_text(collect_until(:turn_end)) == "from other"
-      assert Helyx.Test.SessionFile.entries(core, session.id) == before
+      :ok = Store.execute(store, "PRAGMA query_only = OFF")
+      assert final_text(prompt_turn(session, "hello")) == "from other"
+      assert entries(core, session) == before
     end
   end
 end

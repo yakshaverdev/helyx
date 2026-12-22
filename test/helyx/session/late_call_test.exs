@@ -15,46 +15,41 @@ defmodule Helyx.Session.LateCallTest do
   # The call timeout of `Helyx.Session`.
   @call_ms 5_000
 
+  defp start_session(core) do
+    {:ok, session} = Session.start(core, model: "test/ok")
+    {:ok, _snapshot, _ref} = Session.subscribe(session)
+    {session, Session.pid(session)}
+  end
+
+  defp assert_idle(state) do
+    refute_received {:helyx_event, _}
+    assert %Flow.Idle{} = state.phase
+    assert Map.keys(state.subscribers) == [self()]
+  end
+
   # The request shape of `Helyx.Session`, with a deadline that has come and
   # one that has not.
   test "a call at or past its deadline does not act, a call before it acts", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/ok")
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    pid = Session.pid(session)
+    {_session, pid} = start_session(core)
     prompt = {:prompt, "hi", %{kind: :user, id: nil}, nil}
 
     # No client cleanup follows the late subscribe, so only the drop keeps
     # `other` out.
     other = spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Process.exit(other, :kill) end)
     now = System.monotonic_time(:millisecond)
-    request = :gen_server.send_request(pid, {:until, now, prompt})
-
-    subscribe =
-      :gen_server.send_request(
-        pid,
-        {:until, now, {:subscribe, other, make_ref(), {nil, nil, false}}}
-      )
-
-    state = :sys.get_state(pid)
-    assert Map.keys(state.subscribers) == [self()]
-    assert %Flow.Idle{} = state.phase
-    assert :gen_server.receive_response(request, 0) == :timeout
-    assert :gen_server.receive_response(subscribe, 0) == :timeout
-    refute_received {:helyx_event, _}
-
-    assert GenServer.call(pid, {:until, System.monotonic_time(:millisecond) + 60_000, prompt}) ==
-             :ok
-
+    sub = {:subscribe, other, make_ref(), {nil, nil, false, nil}}
+    reqs = for req <- [prompt, sub], do: :gen_server.send_request(pid, {:until, now, req})
+    assert_idle(:sys.get_state(pid))
+    for req <- reqs, do: assert(:gen_server.receive_response(req, 0) == :timeout)
+    assert GenServer.call(pid, {:until, now + 60_000, prompt}) == :ok
     assert Enum.any?(collect_until(:turn_end), &(&1.type == :turn_start))
   end
 
   @tag :slow
   test "calls that timed out in a stalled session do not act when it goes on", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/ok")
-    {:ok, _snapshot, _ref} = Session.subscribe(session)
-    pid = Session.pid(session)
+    {session, pid} = start_session(core)
     :ok = :sys.suspend(pid)
-
     product = %{kind: :product, id: "p1"}
 
     calls = [
@@ -72,13 +67,11 @@ defmodule Helyx.Session.LateCallTest do
 
     test = self()
 
-    for {name, call} <- calls do
-      spawn(fn -> send(test, {name, catch_exit(call.(session))}) end)
-    end
+    for {name, call} <- calls,
+        do: spawn(fn -> send(test, {name, catch_exit(call.(session))}) end)
 
-    for {name, _call} <- calls do
-      assert_receive {^name, {:timeout, _}}, @call_ms + wait_ms()
-    end
+    for {name, _call} <- calls,
+        do: assert_receive({^name, {:timeout, _}}, @call_ms + wait_ms())
 
     # The state is a barrier behind the late calls: the session took them all.
     {state, log} =
@@ -91,14 +84,13 @@ defmodule Helyx.Session.LateCallTest do
     lines = log |> String.split("\n") |> Enum.filter(&(&1 =~ "pid=#{:erlang.pid_to_list(pid)}"))
 
     for {name, _call} <- calls do
-      assert Enum.count(lines, &String.ends_with?(&1, "late session call dropped: #{name}")) == 1
+      count = Enum.count(lines, &String.ends_with?(&1, "late session call dropped: #{name}"))
+      assert count == 1, "#{name}: expected 1 dropped log line, got #{count}"
     end
 
     refute log =~ "late text"
-    refute_received {:helyx_event, _}
-    assert %Flow.Idle{} = state.phase
+    assert_idle(state)
     assert state.model.model == "ok"
-    assert Map.keys(state.subscribers) == [self()]
 
     # A call within its deadline still acts.
     :ok = Session.prompt(session, "hi")
