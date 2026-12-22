@@ -5,6 +5,8 @@ defmodule Helyx.Tool.MCP.CallTest do
   # tests set the app env of `helyx_plugins`, so they run one at a time.
   use ExUnit.Case, async: false
 
+  @moduletag :integration
+
   import Helyx.Test.MCPStub, only: [server: 2, tool: 1, config: 2, log: 1]
 
   alias Helyx.Message.ToolCall

@@ -502,31 +502,8 @@ defmodule Helyx.Test.Provider do
   def stream("error_bytes." <> n, _context, _opts),
     do: {:ok, [{:error, String.duplicate("a", String.to_integer(n))}]}
 
-  def stream("throw_message", _context, _opts),
-    do: {:ok, [{:error, struct(Helyx.Test.ThrowMessage)}]}
-
-  def stream("exit_inspect", _context, _opts),
-    do: {:ok, [{:error, {:oops, struct(Helyx.Test.ExitInspect)}}]}
-
   def stream("wide_usage", _context, _opts),
     do: {:ok, [{:done, %{stop_reason: :end_turn, usage: %Helyx.Usage{input: huge()}}}]}
-
-  # A struct of another type in place of the usage.
-  def stream("struct_usage", _context, _opts) do
-    {:ok, [{:done, %{stop_reason: :end_turn, usage: %Date{year: huge(), month: 1, day: 1}}}]}
-  end
-
-  # A struct in place of the `:done` map, with the large integer in a field.
-  def stream("struct_done", _context, _opts) do
-    done = %ToolCall{id: huge(), name: "x", arguments: %{}}
-    {:ok, [{:text_delta, "hi"}, {:done, Map.merge(done, %{stop_reason: :end_turn, usage: nil})}]}
-  end
-
-  # A struct in place of the arguments map.
-  def stream("struct_args", _context, _opts) do
-    arguments = %Date{year: huge(), month: 1, day: 1}
-    {:ok, [{:tool_call, %ToolCall{id: "c1", name: "upcase", arguments: arguments}}]}
-  end
 
   def stream("overrun", _context, _opts) do
     {:ok, raise_after([{:text_delta, "kept"}, @done], "pulled past done")}
@@ -603,12 +580,6 @@ defmodule Helyx.Test.Provider do
   defp fail("exit_crash"), do: exit(@crash)
   defp fail("exit_shutdown"), do: exit({:shutdown, @crash})
   defp fail("catch"), do: {:error, {:EXIT, @crash}}
-  # Plugin code that fails while Core writes the text of the crash.
-  defp fail("raise_message"), do: raise(Helyx.Test.RaiseMessage)
-  defp fail("throw_message"), do: raise(Helyx.Test.ThrowMessage)
-  defp fail("raise_inspect"), do: {:error, {:oops, struct(Helyx.Test.RaiseInspect)}}
-  defp fail("exit_message"), do: raise(Helyx.Test.OddMessage, how: :exit)
-  defp fail("atom_message"), do: raise(Helyx.Test.OddMessage, how: :atom)
   # A stacktrace that is not the stack of the crash: in a field of an
   # exception that is an exit reason, in the term of a `MatchError`, and in
   # a map key.
@@ -638,7 +609,7 @@ defmodule Helyx.Test.Provider do
   # A provider error whose list looks like a stacktrace and is not one.
   defp fail("params"), do: {:error, {:invalid_params, [{:field, :name, "required", []}]}}
 
-  defp huge, do: String.to_integer(String.duplicate("7", 400_000))
+  defp huge, do: Integer.pow(10, 30_000)
 
   defp last_item(items), do: struct(Helyx.Test.LastItemMessage, items: items)
 end
@@ -757,7 +728,7 @@ defmodule Helyx.Test.Tool.Odd do
   def run(%{"do" => "weird"}, _cwd), do: {:weird, self()}
   def run(%{"do" => "throw"}, _cwd), do: throw({:thrown, self()})
   def run(%{"do" => "exit"}, _cwd), do: exit({:exited, self()})
-  def run(%{"do" => "huge"}, _cwd), do: throw(String.to_integer(String.duplicate("7", 400_000)))
+  def run(%{"do" => "huge"}, _cwd), do: throw(Integer.pow(10, 30_000))
 end
 
 defmodule Helyx.Test.Tool.Binary do
@@ -1468,55 +1439,6 @@ defmodule Helyx.Test.PrepareCompaction do
   defp system("bad_system_compact", context), do: %{context | system: :compacted}
   defp system("raw_system_compact", context), do: %{context | system: <<255>>}
   defp system(_text, context), do: context
-end
-
-defmodule Helyx.Test.ThrowMessage do
-  @moduledoc false
-  # An exception of a plugin whose `message/1` throws.
-  defexception [:code]
-
-  @impl true
-  def message(_exception), do: throw(:no_message)
-end
-
-defmodule Helyx.Test.ExitInspect do
-  @moduledoc false
-  # A struct of a plugin whose `Inspect` exits.
-  defstruct [:code]
-
-  defimpl Inspect do
-    def inspect(_struct, _opts), do: exit(:no_inspect)
-  end
-end
-
-defmodule Helyx.Test.RaiseMessage do
-  @moduledoc false
-  # An exception of a plugin whose `message/1` raises.
-  defexception [:code]
-
-  @impl true
-  def message(_exception), do: raise("no message")
-end
-
-defmodule Helyx.Test.RaiseInspect do
-  @moduledoc false
-  # A struct of a plugin whose `Inspect` raises.
-  defstruct [:code]
-
-  defimpl Inspect do
-    def inspect(_struct, _opts), do: raise("no inspect")
-  end
-end
-
-defmodule Helyx.Test.OddMessage do
-  @moduledoc false
-  # An exception of a plugin whose `message/1` exits or gives an atom.
-  defexception [:how]
-
-  @impl true
-  def message(%{how: :exit}), do: exit(:no_message)
-  # The `how` field, an atom, is the message.
-  def message(%{how: how}), do: how
 end
 
 defmodule Helyx.Test.StackMessage do

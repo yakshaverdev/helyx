@@ -232,10 +232,12 @@ defmodule Helyx.Tool.ProductTest do
   end
 
   test "status returns a clean timeout error when the supervisor is busy", %{root: root} do
+    # Exiting with `:timeout` on receipt produces the exact `{:timeout, _}` exit
+    # from `GenServer.call/2` without sleeping 5 seconds.
     busy =
-      spawn_link(fn ->
+      spawn(fn ->
         receive do
-          :never_sent -> :ok
+          {:"$gen_call", _from, _req} -> exit(:timeout)
         end
       end)
 
@@ -243,9 +245,6 @@ defmodule Helyx.Tool.ProductTest do
 
     assert {:error, "product supervisor timed out (it may be busy compiling)"} =
              Product.run(%{"action" => "status"}, root)
-
-    Process.unlink(busy)
-    Process.exit(busy, :kill)
   end
 
   test "product lifecycle actions run without hardcoded prompts under Approval default: :allow and prompt when Approval asks",

@@ -208,15 +208,50 @@ defmodule Helyx.Hub.SavedTest do
     bob = user(context, "bob")
     visible = session(bob, cwd)
 
-    # Sessions without Hub records belong to the default owner.
-    store = Helyx.Core.store(context.core)
+    # Sessions without Hub records belong to the default owner. Bulk-insert in
+    # one SQLite transaction instead of 920 individual store round-trips.
+    db_path = Helyx.Store.db_path(Path.join(context.tmp_dir, "data"))
     now = System.os_time(:second) + 1_000
 
-    for n <- 1..920 do
-      id = Helyx.Session.Id.new()
-      {:ok, handle} = Helyx.Store.create_session(store, id, cwd, "fake/echo")
-      message = Helyx.Message.user("hello", %{kind: :user, id: nil})
-      {:ok, _} = Helyx.Store.append_message(handle, message, now: now + n)
+    payload =
+      JSON.encode!(%{"role" => "user", "content" => [%{"type" => "text", "text" => "hello"}]})
+
+    timestamp = DateTime.utc_now() |> DateTime.to_iso8601()
+
+    {:ok, conn} = Exqlite.Sqlite3.open(db_path)
+
+    try do
+      :ok = Exqlite.Sqlite3.execute(conn, "BEGIN IMMEDIATE")
+
+      {:ok, ins_session} =
+        Exqlite.Sqlite3.prepare(
+          conn,
+          "INSERT INTO sessions (id, cwd, model, created_at, updated_at) VALUES (?1, ?2, 'fake/echo', ?3, ?3)"
+        )
+
+      {:ok, ins_entry} =
+        Exqlite.Sqlite3.prepare(
+          conn,
+          "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, 'message', ?2, ?3)"
+        )
+
+      for n <- 1..920 do
+        id = Helyx.Session.Id.new()
+        ts = now + n
+        :ok = Exqlite.Sqlite3.bind(ins_session, [id, cwd, ts])
+        :done = Exqlite.Sqlite3.step(conn, ins_session)
+        :ok = Exqlite.Sqlite3.reset(ins_session)
+
+        :ok = Exqlite.Sqlite3.bind(ins_entry, [id, timestamp, payload])
+        :done = Exqlite.Sqlite3.step(conn, ins_entry)
+        :ok = Exqlite.Sqlite3.reset(ins_entry)
+      end
+
+      :ok = Exqlite.Sqlite3.release(conn, ins_session)
+      :ok = Exqlite.Sqlite3.release(conn, ins_entry)
+      :ok = Exqlite.Sqlite3.execute(conn, "COMMIT")
+    after
+      Exqlite.Sqlite3.close(conn)
     end
 
     for limit <- [1, 20, 21, 100] do

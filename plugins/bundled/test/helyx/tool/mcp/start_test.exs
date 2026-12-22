@@ -5,6 +5,8 @@ defmodule Helyx.Tool.MCP.StartTest do
   # one at a time.
   use ExUnit.Case, async: false
 
+  @moduletag :integration
+
   import Helyx.Test.MCPStub, only: [server: 2, tool: 1, tool: 2, config: 2, log: 1]
 
   alias Helyx.Message.ToolCall

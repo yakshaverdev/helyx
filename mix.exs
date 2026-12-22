@@ -368,11 +368,12 @@ defmodule Helyx.MixProject do
     |> maybe_add_integration_test(".", file)
   end
 
-  defp apply_segments(["plugins", "bundled", seg | _], _file, plan)
+  defp apply_segments(["plugins", "bundled", seg | _], file, plan)
        when seg in ["mix.exs", "mix.lock", "lib", "priv"] do
     plan
     |> add_test("plugins/bundled")
     |> add_compile(["plugins/tui", "apps/coding_agent"])
+    |> maybe_add_integration_for_lib("plugins/bundled", file)
   end
 
   defp apply_segments(["plugins", "bundled", "test", "support", name], _file, plan)
@@ -401,9 +402,11 @@ defmodule Helyx.MixProject do
     |> maybe_add_integration_test("plugins/tui", Path.join(["test" | rest]))
   end
 
-  defp apply_segments(["apps", "coding_agent", seg | _], _file, plan)
+  defp apply_segments(["apps", "coding_agent", seg | _], file, plan)
        when seg in ["mix.exs", "mix.lock", "lib", "dev"] do
-    add_test(plan, "apps/coding_agent")
+    plan
+    |> add_test("apps/coding_agent")
+    |> maybe_add_integration_for_lib("apps/coding_agent", file)
   end
 
   defp apply_segments(["apps", "coding_agent", "test" | rest], _file, plan) do
@@ -436,6 +439,50 @@ defmodule Helyx.MixProject do
     else
       plan
     end
+  end
+
+  # When subprocess/toolchain production code changes, include its matching
+  # `:integration` test file(s) so edits to sandbox/worktree/checkpoint/MCP/
+  # scaffold/install code are verified locally too.
+  @integration_lib_map [
+    {"plugins/bundled/lib/helyx/sandbox", "plugins/bundled", ["test/helyx/sandbox_test.exs"]},
+    {"plugins/bundled/lib/helyx/worktree", "plugins/bundled", ["test/helyx/worktree_test.exs"]},
+    {"plugins/bundled/lib/helyx/checkpoint", "plugins/bundled",
+     ["test/helyx/checkpoint_test.exs", "test/helyx/hook/checkpoint_test.exs"]},
+    {"plugins/bundled/lib/helyx/hook/checkpoint", "plugins/bundled",
+     ["test/helyx/hook/checkpoint_test.exs"]},
+    {"plugins/bundled/lib/helyx/product/scaffold", "plugins/bundled",
+     [
+       "test/helyx/product/scaffold_test.exs",
+       "test/helyx/product/scaffold_lifecycle_test.exs",
+       "test/helyx/product/scaffold_safe_mode_test.exs"
+     ]},
+    {"plugins/bundled/lib/helyx/tool/mcp", "plugins/bundled",
+     ["test/helyx/tool/mcp/call_test.exs", "test/helyx/tool/mcp/start_test.exs"]},
+    {"plugins/bundled/lib/helyx/tool/bash", "plugins/bundled",
+     ["test/helyx/tool/vm_kill_test.exs"]},
+    {"apps/coding_agent/lib/coding_agent/wire_ops", "apps/coding_agent",
+     [
+       "test/coding_agent/wire_ops_test.exs",
+       "test/coding_agent/transport/web_socket_worktree_test.exs",
+       "test/coding_agent/transport/web_socket_checkpoint_test.exs"
+     ]},
+    {"apps/coding_agent/lib/mix/tasks/helyx.install", "apps/coding_agent",
+     ["test/mix/tasks/helyx.install_test.exs"]}
+  ]
+
+  defp maybe_add_integration_for_lib(plan, dir, file) do
+    Enum.reduce(@integration_lib_map, plan, fn
+      {prefix, ^dir, tests}, acc ->
+        if String.starts_with?(file, prefix) do
+          Enum.reduce(tests, acc, &maybe_add_integration_test(&2, dir, &1))
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
+    end)
   end
 
   # When a changed test file uses `@tag :integration` or `@moduletag :integration`,

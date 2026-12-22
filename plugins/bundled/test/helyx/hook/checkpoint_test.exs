@@ -6,6 +6,7 @@ defmodule Helyx.Hook.CheckpointTest do
   alias Helyx.Hook.Checkpoint
 
   @moduletag :tmp_dir
+  @moduletag :integration
 
   defp settle(cwd, turn_id \\ "t1"),
     do: %{session_id: "s1", turn_id: turn_id, stop_reason: :stop, cwd: cwd}

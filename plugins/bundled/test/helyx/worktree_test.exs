@@ -1,31 +1,28 @@
 defmodule Helyx.WorktreeTest do
-  # `Helyx.Worktree.create/4` (`docs/features/worktree-sessions.md`). Not
-  # async: each test sets the application env `:worktree_root`, and the
-  # helper holds its process groups with the fake hands.
-  use ExUnit.Case, async: false
+  # `Helyx.Worktree.create/4` (`docs/features/worktree-sessions.md`).
+  use ExUnit.Case, async: true
 
   @moduletag :tmp_dir
+  @moduletag :integration
 
   alias Helyx.Worktree
 
   setup %{tmp_dir: dir} do
     Helyx.Test.Hands.fake()
     root = Path.join(dir, "worktrees")
-    previous = Application.get_env(:helyx_plugins, :worktree_root)
-    Application.put_env(:helyx_plugins, :worktree_root, root)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:helyx_plugins, :worktree_root, previous),
-        else: Application.delete_env(:helyx_plugins, :worktree_root)
-    end)
-
     %{root: root, repo: repo(Path.join(dir, "repo"))}
   end
 
-  test "it makes the folder and the branch helyx/<branch> at HEAD", %{repo: repo, root: root} do
+  defp create(ctx, folder, branch, base, opts \\ []),
+    do: Worktree.create(folder, branch, base, Keyword.put_new(opts, :root, ctx.root))
+
+  defp remove(ctx, path, opts \\ []),
+    do: Worktree.remove(path, Keyword.put_new(opts, :root, ctx.root))
+
+  test "it makes the folder and the branch helyx/<branch> at HEAD",
+       %{repo: repo, root: root} = ctx do
     assert {:ok, %{path: path, branch: "helyx/one", setup: nil, rel: "."}} =
-             Worktree.create(repo, "one", nil)
+             create(ctx, repo, "one", nil)
 
     assert path == Path.join([root, repo_dir(repo), "one"])
     assert File.dir?(path)
@@ -34,75 +31,76 @@ defmodule Helyx.WorktreeTest do
     assert git(repo, ["rev-parse", "refs/heads/helyx/one"]) == git(path, ["rev-parse", "HEAD"])
   end
 
-  test "a folder in a subfolder maps to the same subfolder", %{repo: repo} do
+  test "a folder in a subfolder maps to the same subfolder", %{repo: repo} = ctx do
     sub = Path.join(repo, "apps/web")
     File.mkdir_p!(sub)
     File.write!(Path.join(sub, "keep"), "")
     commit(repo, "sub")
 
-    assert {:ok, %{path: path, rel: "apps/web"}} = Worktree.create(sub, "sub", nil)
+    assert {:ok, %{path: path, rel: "apps/web"}} = create(ctx, sub, "sub", nil)
     assert File.dir?(Path.join(path, "apps/web"))
   end
 
-  test "a name of 64 bytes is accepted and one of 65 is refused", %{repo: repo} do
+  test "a name of 64 bytes is accepted and one of 65 is refused", %{repo: repo} = ctx do
     name = String.duplicate("a", 64)
 
-    assert {:ok, %{branch: "helyx/" <> ^name}} = Worktree.create(repo, name, nil)
-    assert {:error, text} = Worktree.create(repo, name <> "a", nil)
+    assert {:ok, %{branch: "helyx/" <> ^name}} = create(ctx, repo, name, nil)
+    assert {:error, text} = create(ctx, repo, name <> "a", nil)
     assert text =~ "the branch must be 1 to 64 bytes"
   end
 
-  test "an uppercase name, a leading -, and .. are refused", %{repo: repo} do
+  test "an uppercase name, a leading -, and .. are refused", %{repo: repo} = ctx do
     for name <- ["Upper", "-lead", "a..b", ""] do
-      assert {:error, text} = Worktree.create(repo, name, nil)
+      assert {:error, text} = create(ctx, repo, name, nil)
       assert text =~ "the branch must be 1 to 64 bytes"
     end
   end
 
-  test "an existing branch is refused and is not moved", %{repo: repo} do
-    assert {:ok, %{path: path}} = Worktree.create(repo, "taken", nil)
+  test "an existing branch is refused and is not moved", %{repo: repo} = ctx do
+    assert {:ok, %{path: path}} = create(ctx, repo, "taken", nil)
     before = git(path, ["rev-parse", "HEAD"])
 
     File.write!(Path.join(repo, "new"), "")
     commit(repo, "two")
 
-    assert {:error, text} = Worktree.create(repo, "taken", nil)
+    assert {:error, text} = create(ctx, repo, "taken", nil)
     assert text =~ "helyx/taken exists already"
     assert git(repo, ["rev-parse", "refs/heads/helyx/taken"]) == before
   end
 
-  test "a base that does not resolve, is too long, or starts with - is refused", %{repo: repo} do
-    assert {:error, text} = Worktree.create(repo, "missing-base", "no-such-ref")
+  test "a base that does not resolve, is too long, or starts with - is refused",
+       %{repo: repo} = ctx do
+    assert {:error, text} = create(ctx, repo, "missing-base", "no-such-ref")
     assert text =~ "no-such-ref does not resolve to a commit"
 
     at_limit = String.duplicate("a", 256)
-    assert {:error, text} = Worktree.create(repo, "limit-base", at_limit)
+    assert {:error, text} = create(ctx, repo, "limit-base", at_limit)
     assert text =~ "does not resolve to a commit"
 
     over = String.duplicate("a", 257)
-    assert {:error, text} = Worktree.create(repo, "long-base", over)
+    assert {:error, text} = create(ctx, repo, "long-base", over)
     assert text =~ "the base is over 256 bytes"
 
-    assert {:error, text} = Worktree.create(repo, "option-base", "--all")
+    assert {:error, text} = create(ctx, repo, "option-base", "--all")
     assert text =~ "must not start with '-'"
 
     File.write!(Path.join(repo, "new"), "")
     commit(repo, "two")
     first = git(repo, ["rev-parse", "HEAD~1"])
 
-    assert {:ok, %{path: path}} = Worktree.create(repo, "based", "HEAD~1")
+    assert {:ok, %{path: path}} = create(ctx, repo, "based", "HEAD~1")
     assert git(path, ["rev-parse", "HEAD"]) == first
   end
 
-  test "a folder outside a git repository is refused" do
+  test "a folder outside a git repository is refused", ctx do
     plain = Path.join(System.tmp_dir!(), "helyx-worktree-#{System.unique_integer([:positive])}")
     File.mkdir_p!(plain)
     on_exit(fn -> File.rm_rf!(plain) end)
 
-    assert {:error, "the folder is not in a git repository"} = Worktree.create(plain, "x", nil)
+    assert {:error, "the folder is not in a git repository"} = create(ctx, plain, "x", nil)
   end
 
-  test "the cap of worktrees for one repository", %{repo: repo, root: root} do
+  test "the cap of worktrees for one repository", %{repo: repo, root: root} = ctx do
     dir = Path.join(root, repo_dir(repo))
     File.mkdir_p!(dir)
 
@@ -117,13 +115,13 @@ defmodule Helyx.WorktreeTest do
       ])
     end
 
-    assert {:ok, _} = Worktree.create(repo, "cap-last", nil)
+    assert {:ok, _} = create(ctx, repo, "cap-last", nil)
 
-    assert {:error, text} = Worktree.create(repo, "cap-over", nil)
+    assert {:error, text} = create(ctx, repo, "cap-over", nil)
     assert text =~ "git worktree remove"
   end
 
-  test "a setup script runs with HELYX_SOURCE_REPO", %{repo: repo} do
+  test "a setup script runs with HELYX_SOURCE_REPO", %{repo: repo} = ctx do
     script(repo, """
     #!/bin/bash
     echo "$HELYX_SOURCE_REPO" > source.txt
@@ -132,24 +130,25 @@ defmodule Helyx.WorktreeTest do
 
     commit(repo, "script")
 
-    assert {:ok, %{path: path, setup: setup}} = Worktree.create(repo, "setup", nil)
+    assert {:ok, %{path: path, setup: setup}} = create(ctx, repo, "setup", nil)
     assert File.read!(Path.join(path, "source.txt")) == repo <> "\n"
     assert setup =~ "done"
   end
 
-  test "a setup script that is not checked in does not run", %{repo: repo} do
+  test "a setup script that is not checked in does not run", %{repo: repo} = ctx do
     script(repo, "echo ran > ran.txt\n")
 
-    assert {:ok, %{path: path, setup: nil}} = Worktree.create(repo, "untracked", nil)
+    assert {:ok, %{path: path, setup: nil}} = create(ctx, repo, "untracked", nil)
     refute File.exists?(Path.join(path, "ran.txt"))
   end
 
-  test "a failing setup script keeps the worktree and names it", %{repo: repo, root: root} do
+  test "a failing setup script keeps the worktree and names it",
+       %{repo: repo, root: root} = ctx do
     script(repo, "echo boom >&2\nexit 3\n")
     commit(repo, "script")
     path = Path.join([root, repo_dir(repo), "fails"])
 
-    assert {:error, text} = Worktree.create(repo, "fails", nil)
+    assert {:error, text} = create(ctx, repo, "fails", nil)
     assert text =~ path
     assert text =~ "helyx/fails"
     assert text =~ "exit status 3"
@@ -158,7 +157,7 @@ defmodule Helyx.WorktreeTest do
     assert git(repo, ["rev-parse", "--verify", "refs/heads/helyx/fails"]) != ""
   end
 
-  test "project scripts with runOnWorktreeCreate replace the setup script", %{repo: repo} do
+  test "project scripts with runOnWorktreeCreate replace the setup script", %{repo: repo} = ctx do
     script(repo, "echo legacy > legacy.txt\n")
 
     project(repo, [
@@ -179,24 +178,25 @@ defmodule Helyx.WorktreeTest do
 
     commit(repo, "project")
 
-    assert {:ok, %{path: path, setup: setup}} = Worktree.create(repo, "project", nil)
+    assert {:ok, %{path: path, setup: setup}} = create(ctx, repo, "project", nil)
     assert setup =~ "done"
     assert File.read!(Path.join(path, "two.txt")) == repo <> "\n"
     refute File.exists?(Path.join(path, "skip.txt"))
     refute File.exists?(Path.join(path, "legacy.txt"))
   end
 
-  test "a project config with no create scripts keeps the setup script", %{repo: repo} do
+  test "a project config with no create scripts keeps the setup script", %{repo: repo} = ctx do
     script(repo, "echo legacy > legacy.txt\n")
     project(repo, [%{"id" => "dev", "name" => "Dev", "command" => "touch dev.txt"}])
     commit(repo, "project")
 
-    assert {:ok, %{path: path}} = Worktree.create(repo, "legacy", nil)
+    assert {:ok, %{path: path}} = create(ctx, repo, "legacy", nil)
     assert File.exists?(Path.join(path, "legacy.txt"))
     refute File.exists?(Path.join(path, "dev.txt"))
   end
 
-  test "a failing project script keeps the worktree and names it", %{repo: repo, root: root} do
+  test "a failing project script keeps the worktree and names it",
+       %{repo: repo, root: root} = ctx do
     project(repo, [
       %{
         "id" => "bad",
@@ -209,19 +209,19 @@ defmodule Helyx.WorktreeTest do
     commit(repo, "project")
     path = Path.join([root, repo_dir(repo), "bad"])
 
-    assert {:error, text} = Worktree.create(repo, "bad", nil)
+    assert {:error, text} = create(ctx, repo, "bad", nil)
     assert text =~ "project script bad"
     assert text =~ "helyx/bad"
     assert text =~ "exit status 5"
     assert File.dir?(path)
   end
 
-  test "an invalid project config is an error", %{repo: repo} do
+  test "an invalid project config is an error", %{repo: repo} = ctx do
     File.mkdir_p!(Path.join(repo, ".helyx"))
     File.write!(Path.join(repo, ".helyx/project.json"), "{")
     commit(repo, "project")
 
-    assert {:error, text} = Worktree.create(repo, "invalid", nil)
+    assert {:error, text} = create(ctx, repo, "invalid", nil)
     assert text =~ "not valid UTF-8 JSON"
   end
 
@@ -229,10 +229,8 @@ defmodule Helyx.WorktreeTest do
   @load_add_ms 5_000
 
   @tag :slow
-  test "an add past the deadline leaves no partial worktree, so a retry works", %{
-    repo: repo,
-    root: root
-  } do
+  test "an add past the deadline leaves no partial worktree, so a retry works",
+       %{repo: repo, root: root} = ctx do
     # git runs this hook at the end of the add, with the checkout and the
     # branch made.
     hook = Path.join([repo, ".git", "hooks", "post-checkout"])
@@ -241,26 +239,26 @@ defmodule Helyx.WorktreeTest do
     File.chmod!(hook, 0o755)
     path = Path.join([root, repo_dir(repo), "slow"])
 
-    assert {:error, text} = Worktree.create(repo, "slow", nil, add_ms: @load_add_ms)
+    assert {:error, text} = create(ctx, repo, "slow", nil, add_ms: @load_add_ms)
     assert text =~ "git worktree add did not finish in time"
     assert text =~ "its partial worktree was removed"
     refute File.exists?(path)
 
     File.rm!(hook)
-    assert {:ok, %{path: ^path}} = Worktree.create(repo, "slow", nil)
+    assert {:ok, %{path: ^path}} = create(ctx, repo, "slow", nil)
   end
 
-  test "a setup script past the deadline is released", %{repo: repo, root: root} do
+  test "a setup script past the deadline is released", %{repo: repo, root: root} = ctx do
     script(repo, "sleep 30\n")
     commit(repo, "script")
     path = Path.join([root, repo_dir(repo), "late"])
 
-    assert {:error, text} = Worktree.create(repo, "late", nil, setup_ms: 2_000)
+    assert {:error, text} = create(ctx, repo, "late", nil, setup_ms: 2_000)
     assert text =~ "did not finish in 2 s: the group was released"
     assert File.dir?(path)
   end
 
-  test "the output tail is cut at the bound and stays valid UTF-8", %{repo: repo} do
+  test "the output tail is cut at the bound and stays valid UTF-8", %{repo: repo} = ctx do
     script(repo, """
     #!/bin/bash
     printf 'é%.0s' {1..3000}
@@ -269,37 +267,36 @@ defmodule Helyx.WorktreeTest do
 
     commit(repo, "script")
 
-    assert {:ok, %{setup: setup}} = Worktree.create(repo, "output", nil)
+    assert {:ok, %{setup: setup}} = create(ctx, repo, "output", nil)
     assert String.valid?(setup)
     assert byte_size(setup) <= Worktree.setup_output_bytes()
     assert String.ends_with?(setup, "END")
   end
 
-  test "start_from_origin fetches the remote default branch and starts on it", %{
-    repo: repo,
-    tmp_dir: dir
-  } do
+  test "start_from_origin fetches the remote default branch and starts on it",
+       %{repo: repo, tmp_dir: dir} = ctx do
     clone = Path.join(dir, "clone")
     git!(dir, ["clone", "--quiet", repo, clone])
     File.write!(Path.join(repo, "later"), "")
     commit(repo, "later")
     remote_head = git(repo, ["rev-parse", "HEAD"])
 
-    assert {:ok, %{path: path}} = Worktree.create(clone, "fresh", nil, start_from_origin: true)
+    assert {:ok, %{path: path}} = create(ctx, clone, "fresh", nil, start_from_origin: true)
     assert git(path, ["rev-parse", "HEAD"]) == remote_head
 
     assert {:ok, %{branch: "helyx/fresh", head: ^remote_head, ahead: 0, behind: 0, dirty: 0}} =
              Worktree.status(path)
   end
 
-  test "start_from_origin with no remote starts at HEAD", %{repo: repo} do
-    assert {:ok, %{path: path}} = Worktree.create(repo, "local", nil, start_from_origin: true)
+  test "start_from_origin with no remote starts at HEAD", %{repo: repo} = ctx do
+    assert {:ok, %{path: path}} = create(ctx, repo, "local", nil, start_from_origin: true)
     assert git(path, ["rev-parse", "HEAD"]) == git(repo, ["rev-parse", "HEAD"])
     assert {:ok, %{ahead: nil, behind: nil}} = Worktree.status(path)
   end
 
-  test "list gives the main checkout first, then each worktree with its status", %{repo: repo} do
-    assert {:ok, %{path: path}} = Worktree.create(repo, "listed", nil)
+  test "list gives the main checkout first, then each worktree with its status",
+       %{repo: repo} = ctx do
+    assert {:ok, %{path: path}} = create(ctx, repo, "listed", nil)
     File.write!(Path.join(path, "new"), "")
 
     assert {:ok, [main, listed]} = Worktree.list(repo)
@@ -308,37 +305,38 @@ defmodule Helyx.WorktreeTest do
     assert listed.head == git(repo, ["rev-parse", "HEAD"])
   end
 
-  test "remove refuses a dirty worktree unless forced, and keeps the branch", %{repo: repo} do
-    assert {:ok, %{path: path}} = Worktree.create(repo, "gone", nil)
+  test "remove refuses a dirty worktree unless forced, and keeps the branch",
+       %{repo: repo} = ctx do
+    assert {:ok, %{path: path}} = create(ctx, repo, "gone", nil)
     File.write!(Path.join(path, "new"), "")
 
-    assert {:error, :dirty_worktree} = Worktree.remove(path)
+    assert {:error, :dirty_worktree} = remove(ctx, path)
     assert File.dir?(path)
 
-    assert :ok = Worktree.remove(path, force: true)
+    assert :ok = remove(ctx, path, force: true)
     refute File.exists?(path)
     assert {:ok, [_main]} = Worktree.list(repo)
     assert git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/helyx/gone"]) != ""
   end
 
-  test "remove refuses the main checkout and a path outside the root", %{repo: repo, root: root} do
-    assert {:error, text} = Worktree.remove(repo)
+  test "remove refuses the main checkout and a path outside the root",
+       %{repo: repo, root: root} = ctx do
+    assert {:error, text} = remove(ctx, repo)
     assert text =~ "not a worktree that Helyx made"
 
     inside = Path.join(root, "x")
     File.mkdir_p!(inside)
-    assert {:error, text} = Worktree.remove(inside)
+    assert {:error, text} = remove(ctx, inside)
     assert text =~ "not"
   end
 
-  test "with hold: false, a caller with no hands makes, lists, and removes a worktree", %{
-    repo: repo
-  } do
+  test "with hold: false, a caller with no hands makes, lists, and removes a worktree",
+       %{repo: repo} = ctx do
     task =
       Task.async(fn ->
-        with {:ok, %{path: path}} <- Worktree.create(repo, "free", nil, hold: false),
+        with {:ok, %{path: path}} <- create(ctx, repo, "free", nil, hold: false),
              {:ok, [_main, %{path: ^path}]} <- Worktree.list(repo, hold: false),
-             do: Worktree.remove(path, hold: false)
+             do: remove(ctx, path, hold: false)
       end)
 
     assert Task.await(task, 60_000) == :ok

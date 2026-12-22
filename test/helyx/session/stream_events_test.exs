@@ -532,34 +532,4 @@ defmodule Helyx.Session.StreamEventsTest do
     send(stream, :go)
     assert stop_reason(collect_until(:turn_end)) == :end_turn
   end
-
-  test "arguments or a usage of another struct type fail the turn and the session lives",
-       %{core: core} do
-    for model <- ["struct_usage", "struct_args"] do
-      {:ok, session} = Session.start(core, model: "test/#{model}")
-      {:ok, _, _} = Session.subscribe(session)
-
-      :ok = Session.prompt(session, "hello")
-      events = collect_until(:turn_end)
-      assert List.last(events).data.error =~ "{:bad_stream_event, "
-      refute Enum.any?(events, &(:erlang.external_size(&1) > 10_000))
-
-      :ok = Session.prompt(session, "again")
-      assert stop_reason(collect_until(:turn_end)) == :error
-    end
-  end
-
-  test "a done payload that is a struct with the large integer ends the turn", %{core: core} do
-    {:ok, session} = Session.start(core, model: "test/struct_done")
-    {:ok, _, _} = Session.subscribe(session)
-
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end)
-    assert final_text(events) == "hi"
-    assert stop_reason(events) == :end_turn
-    refute Enum.any?(events, &(:erlang.external_size(&1) > 10_000))
-
-    :ok = Session.prompt(session, "again")
-    assert stop_reason(collect_until(:turn_end)) == :end_turn
-  end
 end

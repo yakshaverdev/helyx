@@ -4,6 +4,8 @@ defmodule CodingAgent.WireOpsTest do
   # explicitly with `CodingAgent.WireOps`.
   use ExUnit.Case, async: false
 
+  @moduletag :integration
+
   alias Helyx.{Checkpoint, Hub, Worktree}
   alias Helyx.Provider.Fake
   alias Helyx.Test.WireClient, as: Client

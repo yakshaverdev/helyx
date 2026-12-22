@@ -55,7 +55,7 @@ defmodule Helyx.Worktree do
          :ok <- check_new_branch(repo.top, branch, opts),
          {:ok, base} <- origin(base, repo.top, opts),
          :ok <- check_base(base, repo.top, opts),
-         {:ok, path} <- path(repo, branch),
+         {:ok, path} <- path(repo, branch, opts),
          :ok <- add(repo.top, path, branch, base, opts),
          {:ok, setup} <- setup(repo.top, path, branch, opts) do
       {:ok, %{path: path, branch: "helyx/" <> branch, setup: setup, rel: repo.rel}}
@@ -132,7 +132,7 @@ defmodule Helyx.Worktree do
   def remove(path, opts \\ []) do
     path = Path.expand(path)
 
-    with :ok <- check_owned(path),
+    with :ok <- check_owned(path, opts),
          {:ok, common} <- linked(path, opts),
          :ok <- check_clean(path, opts),
          :ok <- remove_worktree(common, path, opts) do
@@ -268,8 +268,8 @@ defmodule Helyx.Worktree do
     end
   end
 
-  defp path(repo, branch) do
-    dir = Path.join(root(), repo_dir(repo.top))
+  defp path(repo, branch, opts) do
+    dir = Path.join(root(opts), repo_dir(repo.top))
     path = Path.join(dir, String.replace(branch, "/", "-"))
 
     cond do
@@ -317,8 +317,9 @@ defmodule Helyx.Worktree do
     end
   end
 
-  defp root do
-    Application.get_env(:helyx_plugins, :worktree_root) ||
+  defp root(opts) do
+    Keyword.get(opts, :root) ||
+      Application.get_env(:helyx_plugins, :worktree_root) ||
       Path.join(System.user_home!(), ".helyx/worktrees")
   end
 
@@ -530,10 +531,12 @@ defmodule Helyx.Worktree do
   defp status_line("#" <> _header, status), do: status
   defp status_line(_entry, status), do: %{status | dirty: status.dirty + 1}
 
-  defp check_owned(path) do
-    if String.starts_with?(path, Path.expand(root()) <> "/"),
+  defp check_owned(path, opts) do
+    base = root(opts)
+
+    if String.starts_with?(path, Path.expand(base) <> "/"),
       do: :ok,
-      else: {:error, "the path is not a worktree that Helyx made under #{root()}"}
+      else: {:error, "the path is not a worktree that Helyx made under #{base}"}
   end
 
   # A linked worktree has its own git dir apart from the common one; the main checkout has not.

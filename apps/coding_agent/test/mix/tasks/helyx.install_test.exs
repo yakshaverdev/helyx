@@ -1,6 +1,8 @@
 defmodule Mix.Tasks.Helyx.InstallTest do
   use ExUnit.Case, async: true
 
+  @moduletag :integration
+
   import ExUnit.CaptureIO
   import Helyx.Test.Events, only: [wait_until: 1]
 
