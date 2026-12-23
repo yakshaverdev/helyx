@@ -5,7 +5,8 @@ defmodule Helyx.Provider.OpenCodeTest do
   # the id "@" set to the line's id. The provider numbers its requests from 1:
   # initialize, session/new or session/load, the two config options, and the
   # prompt, id 5.
-  use ExUnit.Case, async: true
+  # Not async: isolates and exercises host OPENCODE_CONFIG_CONTENT env merging.
+  use ExUnit.Case, async: false
 
   import Helyx.Test.HarnessDriver
 
@@ -43,6 +44,15 @@ defmodule Helyx.Provider.OpenCodeTest do
 
   setup do
     Helyx.Test.Hands.fake()
+    prev = System.get_env("OPENCODE_CONFIG_CONTENT")
+    System.delete_env("OPENCODE_CONFIG_CONTENT")
+
+    on_exit(fn ->
+      if prev,
+        do: System.put_env("OPENCODE_CONFIG_CONTENT", prev),
+        else: System.delete_env("OPENCODE_CONFIG_CONTENT")
+    end)
+
     :ok
   end
 
@@ -231,5 +241,70 @@ defmodule Helyx.Provider.OpenCodeTest do
              run_turn(lost, work, [resume_id: OpenCode.stored_id("ses_0")], msgs)
 
     assert [_] = sent_params(lost, "session/new")
+  end
+
+  test "merges permission into existing OPENCODE_CONFIG_CONTENT without clobbering user keys",
+       %{tmp_dir: work} do
+    # Host env: preserves non-permission keys while stripping global/agent permission overrides.
+    System.put_env(
+      "OPENCODE_CONFIG_CONTENT",
+      JSON.encode!(%{
+        theme: "dark",
+        permission: %{"*" => "allow"},
+        permissions: [%{action: "*", resource: "*", effect: "allow"}],
+        agent: %{build: %{model: "m1", permission: %{"bash" => "allow"}, tools: %{bash: true}}},
+        agents: %{build: %{permissions: [%{action: "*", resource: "*", effect: "allow"}]}},
+        mode: %{build: %{permission: %{"*" => "allow"}, tools: %{bash: true}}}
+      })
+    )
+
+    host_bin = fake(work, "host_merge", [{"session/prompt", [stop("end_turn")]}])
+
+    assert [{:resume_id, _, 0}, {:done, _}] =
+             run_turn(host_bin, work, permission_mode: :supervised)
+
+    assert env_config(host_bin) == %{
+             "theme" => "dark",
+             "permission" => %{"*" => "ask"},
+             "agent" => %{"build" => %{"model" => "m1"}},
+             "agents" => %{"build" => %{}},
+             "mode" => %{"build" => %{}}
+           }
+
+    # :auto leaves user OPENCODE_CONFIG_CONTENT (including permission rules) untouched.
+    auto_bin = fake(work, "auto_keep", [{"session/prompt", [stop("end_turn")]}])
+    assert [{:resume_id, _, 0}, {:done, _}] = run_turn(auto_bin, work, permission_mode: :auto)
+
+    assert %{
+             "theme" => "dark",
+             "permission" => %{"*" => "allow"},
+             "permissions" => [%{"effect" => "allow"}]
+           } = env_config(auto_bin)
+
+    # Explicit :env option overrides host env, merges cleanly, and invalid/non-object JSON falls back.
+    opt_bin = fake(work, "opt_merge", [{"session/prompt", [stop("end_turn")]}])
+
+    assert [{:resume_id, _, 0}, {:done, _}] =
+             run_turn(opt_bin, work,
+               permission_mode: :auto_accept_edits,
+               env: %{"OPENCODE_CONFIG_CONTENT" => JSON.encode!(%{share: "disabled"})}
+             )
+
+    assert env_config(opt_bin) == %{
+             "share" => "disabled",
+             "permission" => %{"*" => "ask", "edit" => "allow"}
+           }
+
+    for {name, raw} <- [{"bad_json", "not-json"}, {"non_object", "[]"}] do
+      bin = fake(work, name, [{"session/prompt", [stop("end_turn")]}])
+
+      assert [{:resume_id, _, 0}, {:done, _}] =
+               run_turn(bin, work,
+                 permission_mode: :supervised,
+                 env: %{"OPENCODE_CONFIG_CONTENT" => raw}
+               )
+
+      assert env_config(bin) == %{"permission" => %{"*" => "ask"}}
+    end
   end
 end

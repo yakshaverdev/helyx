@@ -10,8 +10,12 @@ defmodule Helyx.Provider.OpenCode do
   native tools, settings, and history. A turn is one `session/prompt`; steers
   are rejected and compaction is unsupported.
 
-  The permission mode picks the `permission` rules of the program's config
-  (`OPENCODE_CONFIG_CONTENT`): `:supervised` asks for every tool,
+  The permission mode merges its `permission` rules into any existing
+  `OPENCODE_CONFIG_CONTENT` JSON object (dropping top-level `permissions` and
+  per-agent `permission`/`permissions`/`tools` overrides under `agent`,
+  `agents`, or `mode` so that value cannot weaken the mode; non-JSON or JSONC
+  values fall back to Helyx's permission config): `:supervised` asks for every
+  tool,
   `:auto_accept_edits` allows edits, `:auto` keeps the user's rules and
   allows what they leave to ask, and `:full_access` allows everything. Under
   `:supervised` and `:auto_accept_edits`, each `session/request_permission`
@@ -26,6 +30,9 @@ defmodule Helyx.Provider.OpenCode do
   alias Helyx.{HarnessIO, MCPServer, Message, ProviderError}
 
   @args ["acp"]
+  @config_env "OPENCODE_CONFIG_CONTENT"
+  @agent_sections ~w(agent agents mode)
+  @permission_keys ~w(permission permissions tools)
   @rules %{
     supervised: %{"*" => "ask"},
     auto_accept_edits: %{"*" => "ask", "edit" => "allow"},
@@ -104,10 +111,50 @@ defmodule Helyx.Provider.OpenCode do
         state
 
       rules ->
-        config = JSON.encode!(%{permission: rules})
-        %{state | stream: %{stream | env: stream.env ++ [{"OPENCODE_CONFIG_CONTENT", config}]}}
+        existing =
+          case List.keyfind(stream.env, @config_env, 0) do
+            {@config_env, value} -> value
+            nil -> System.get_env(@config_env)
+          end
+
+        config = merge_config(existing, rules)
+        env = Enum.reject(stream.env, &(elem(&1, 0) == @config_env)) ++ [{@config_env, config}]
+        %{state | stream: %{stream | env: env}}
     end
   end
+
+  defp merge_config(raw, rules) do
+    raw
+    |> decode_config()
+    |> Map.delete("permissions")
+    |> strip_agent_permissions()
+    |> Map.put("permission", rules)
+    |> JSON.encode!()
+  end
+
+  defp strip_agent_permissions(config) do
+    Enum.reduce(@agent_sections, config, fn section, acc ->
+      case acc do
+        %{^section => %{} = entries} ->
+          Map.put(acc, section, Map.new(entries, &clean_agent_entry/1))
+
+        _other ->
+          acc
+      end
+    end)
+  end
+
+  defp clean_agent_entry({name, %{} = entry}), do: {name, Map.drop(entry, @permission_keys)}
+  defp clean_agent_entry(pair), do: pair
+
+  defp decode_config(raw) when is_binary(raw) do
+    case Helyx.JSON.decode(raw) do
+      {:ok, %{} = map} -> map
+      _other -> %{}
+    end
+  end
+
+  defp decode_config(_other), do: %{}
 
   def stored_id(session), do: HarnessIO.session_id(session, @args)
 
