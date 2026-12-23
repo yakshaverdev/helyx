@@ -11,6 +11,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 /// The prefix of a link and its version.
 pub const PREFIX: &str = "helyx-pair:1:";
+/// The URL of an app that carries a pairing link in its query.
+const PAIR_URL: &str = "helyx://pair?";
 /// The bytes of a link: the longest link that the server makes, plus a
 /// margin. The server's longest is under 700 bytes: a host name of 253
 /// bytes, a token of 43, a pin of 43, the kind, and a name of 64, in JSON,
@@ -75,6 +77,45 @@ impl Link {
             name: name.to_owned(),
         })
     }
+
+    /// Parses user input: either a raw pairing link or a `helyx://pair?link=`
+    /// URL whose `link` parameter is percent-decoded.
+    pub fn parse_input(text: &str) -> Result<Link, &'static str> {
+        let text = text.trim();
+        let decoded;
+        let text = match text.strip_prefix(PAIR_URL) {
+            Some(query) => {
+                let value = (query.split('&'))
+                    .find_map(|pair| pair.strip_prefix("link="))
+                    .ok_or("the URL has no link")?;
+                decoded = percent_decode(value).ok_or("the link is not valid")?;
+                decoded.as_str()
+            }
+            None => text,
+        };
+        Link::parse(text).map_err(|fault| fault.text())
+    }
+}
+
+/// `text` with each `%XX` as its byte, or none when an escape or the UTF-8 is
+/// not valid.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        match byte {
+            b'%' => {
+                let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
+                bytes.push(u8::from_str_radix(hex, 16).ok()?);
+                rest = &tail[2..];
+            }
+            _ => {
+                bytes.push(byte);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 impl std::fmt::Debug for Link {

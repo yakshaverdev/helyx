@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The provider that a test server registers; the app never offers it.
-pub const HIDDEN_PROVIDER: &str = "fake";
+pub use helyx_client_core::frame::HIDDEN_PROVIDER;
 /// The bytes of the server file.
 pub const MAX_SERVER_FILE_BYTES: u64 = 4_096;
 /// The replies that the bridge keeps for the webview, oldest first.
@@ -1039,9 +1039,6 @@ const PAIRINGS: &str = "pairings";
 const TARGET_FILE: &str = "desktop_server.json";
 /// The bytes of the target file.
 const MAX_TARGET_BYTES: u64 = 1_024;
-/// The URL of an app that carries a pairing link in its query, as
-/// `clients/rust/ffi` reads it.
-const PAIR_URL: &str = "helyx://pair?";
 
 /// The server that the app connects to. The file of `Servers` saves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1276,43 +1273,9 @@ pub fn paired_server(store: &dyn Store, name: &str) -> Result<Server, String> {
 }
 
 /// The link of `text`: the text of the link itself, or the `link` field of a
-/// `helyx://pair?link=` URL, percent-decoded. The same rule as `parse_link`
-/// of `clients/rust/ffi`.
+/// `helyx://pair?link=` URL, percent-decoded.
 pub fn parse_pair_link(text: &str) -> Result<Link, String> {
-    let text = text.trim();
-    let decoded;
-    let text = match text.strip_prefix(PAIR_URL) {
-        Some(query) => {
-            let value = (query.split('&'))
-                .find_map(|pair| pair.strip_prefix("link="))
-                .ok_or("the URL has no link")?;
-            decoded = percent_decode(value).ok_or("the link is not valid")?;
-            decoded.as_str()
-        }
-        None => text,
-    };
-    Link::parse(text).map_err(|fault| fault.text().to_owned())
-}
-
-/// `text` with each `%XX` as its byte, or none when an escape or the UTF-8 is
-/// not valid.
-fn percent_decode(text: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let Some((&byte, tail)) = rest.split_first() {
-        match byte {
-            b'%' => {
-                let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
-                bytes.push(u8::from_str_radix(hex, 16).ok()?);
-                rest = &tail[2..];
-            }
-            _ => {
-                bytes.push(byte);
-                rest = tail;
-            }
-        }
-    }
-    String::from_utf8(bytes).ok()
+    Link::parse_input(text).map_err(str::to_owned)
 }
 
 /// `host:port`, with an IPv6 host in brackets.

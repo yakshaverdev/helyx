@@ -15,7 +15,7 @@ use helyx_client_net::{RequestLine, Shared};
 
 /// The provider that a host never offers: the test provider of the server, as
 /// the desktop app hides it (`HIDDEN_PROVIDER`).
-pub const HIDDEN_PROVIDER: &str = "fake";
+pub use helyx_client_core::frame::HIDDEN_PROVIDER;
 
 /// The snapshot that the host receives: the state of `Shared`, with the
 /// outcomes and the git and helper replies that it has not read, which the

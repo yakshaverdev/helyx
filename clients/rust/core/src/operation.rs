@@ -1090,46 +1090,33 @@ impl Operation {
                 ("session", session.as_str().into()),
                 ("text", text.as_str().into()),
             ]),
-            Request::Abort { session } | Request::Stop { session } => {
+            Request::Abort { session }
+            | Request::Stop { session }
+            | Request::CheckpointsList { session } => {
                 object([("session", session.as_str().into())])
             }
             Request::SetModel {
                 session,
                 model,
                 effort,
-            } => {
-                let mut pairs: Vec<(String, Json)> = vec![
-                    ("session".to_owned(), session.as_str().into()),
-                    ("model".to_owned(), model.as_str().into()),
-                ];
-                if let Some(effort) = effort {
-                    pairs.push(("effort".to_owned(), effort.as_str().into()));
-                }
-                Json::Object(pairs)
-            }
+            } => Params::new()
+                .str("session", session)
+                .str("model", model)
+                .opt_str("effort", effort.as_deref())
+                .build(),
             Request::SetMode {
                 session,
                 permission,
                 interaction,
-            } => {
-                let mut pairs: Vec<(String, Json)> =
-                    vec![("session".to_owned(), session.as_str().into())];
-                if let Some(mode) = permission {
-                    pairs.push(("permission_mode".to_owned(), mode.as_str().into()));
-                }
-                if let Some(mode) = interaction {
-                    pairs.push(("interaction_mode".to_owned(), mode.as_str().into()));
-                }
-                Json::Object(pairs)
-            }
-            Request::Compact { session, text } => {
-                let mut pairs: Vec<(String, Json)> =
-                    vec![("session".to_owned(), session.as_str().into())];
-                if !text.is_empty() {
-                    pairs.push(("text".to_owned(), text.as_str().into()));
-                }
-                Json::Object(pairs)
-            }
+            } => Params::new()
+                .str("session", session)
+                .opt_str("permission_mode", permission.map(PermissionMode::as_str))
+                .opt_str("interaction_mode", interaction.map(InteractionMode::as_str))
+                .build(),
+            Request::Compact { session, text } => Params::new()
+                .str("session", session)
+                .opt_str("text", (!text.is_empty()).then_some(text.as_str()))
+                .build(),
             Request::Answer {
                 session,
                 ask_id,
@@ -1146,94 +1133,65 @@ impl Operation {
                 permission,
                 interaction,
                 effort,
-            } => {
-                let mut pairs: Vec<(String, Json)> = vec![("cwd".to_owned(), cwd.as_str().into())];
-                if let Some(model) = model {
-                    pairs.push(("model".to_owned(), model.as_str().into()));
-                }
-                if let Some(mode) = permission {
-                    pairs.push(("permission_mode".to_owned(), mode.as_str().into()));
-                }
-                if let Some(mode) = interaction {
-                    pairs.push(("interaction_mode".to_owned(), mode.as_str().into()));
-                }
-                if let Some(level) = effort {
-                    pairs.push(("effort".to_owned(), level.as_str().into()));
-                }
-                if let Some(worktree) = worktree {
-                    pairs.push(("worktree".to_owned(), new_worktree(worktree)));
-                }
-                Json::Object(pairs)
-            }
-            Request::WorktreesList { cwd } => object([("cwd", cwd.as_str().into())]),
-            Request::WorktreesRemove { path, force } => match force {
-                false => object([("path", path.as_str().into())]),
-                true => object([("path", path.as_str().into()), ("force", Json::Bool(true))]),
-            },
-            Request::GitDiff { cwd, scope, base } => {
-                let mut pairs: Vec<(String, Json)> = vec![
-                    ("cwd".to_owned(), cwd.as_str().into()),
-                    ("scope".to_owned(), scope.name().into()),
-                ];
-                if let Some(base) = base {
-                    pairs.push(("base".to_owned(), base.as_str().into()));
-                }
-                Json::Object(pairs)
-            }
+            } => Params::new()
+                .str("cwd", cwd)
+                .opt_str("model", model.as_deref())
+                .opt_str("permission_mode", permission.map(PermissionMode::as_str))
+                .opt_str("interaction_mode", interaction.map(InteractionMode::as_str))
+                .opt_str("effort", effort.as_deref())
+                .opt("worktree", worktree.as_ref().map(new_worktree))
+                .build(),
+            Request::WorktreesList { cwd }
+            | Request::GitPush { cwd }
+            | Request::ResumeFolder { cwd } => object([("cwd", cwd.as_str().into())]),
+            Request::WorktreesRemove { path, force } => Params::new()
+                .str("path", path)
+                .opt("force", force.then_some(Json::Bool(true)))
+                .build(),
+            Request::GitDiff { cwd, scope, base } => Params::new()
+                .str("cwd", cwd)
+                .str("scope", scope.name())
+                .opt_str("base", base.as_deref())
+                .build(),
             Request::GitCommit {
                 cwd,
                 message,
                 paths,
-            } => {
-                let mut pairs: Vec<(String, Json)> = vec![
-                    ("cwd".to_owned(), cwd.as_str().into()),
-                    ("message".to_owned(), message.as_str().into()),
-                ];
-                if let Some(paths) = paths {
-                    let paths = paths.iter().map(|path| path.as_str().into()).collect();
-                    pairs.push(("paths".to_owned(), Json::Array(paths)));
-                }
-                Json::Object(pairs)
-            }
-            Request::GitPush { cwd } => object([("cwd", cwd.as_str().into())]),
-            Request::CheckpointsList { session } => object([("session", session.as_str().into())]),
-            Request::CheckpointsDiff { session, from, to } => with_optional(
-                vec![
-                    ("session".to_owned(), session.as_str().into()),
-                    ("from".to_owned(), from.as_str().into()),
-                ],
-                [("to", to)],
-            ),
+            } => Params::new()
+                .str("cwd", cwd)
+                .str("message", message)
+                .opt(
+                    "paths",
+                    paths
+                        .as_ref()
+                        .map(|ps| Json::Array(ps.iter().map(|p| p.as_str().into()).collect())),
+                )
+                .build(),
+            Request::CheckpointsDiff { session, from, to } => Params::new()
+                .str("session", session)
+                .str("from", from)
+                .opt_str("to", to.as_deref())
+                .build(),
             Request::CheckpointsRestore { session, turn_id } => object([
                 ("session", session.as_str().into()),
                 ("turn_id", turn_id.as_str().into()),
             ]),
             Request::Resume { id } => object([("id", id.as_str().into())]),
-            Request::ResumeFolder { cwd } => object([("cwd", cwd.as_str().into())]),
-            Request::Saved(saved) => {
-                let mut pairs: Vec<(String, Json)> = vec![];
-                if let Some(cwd) = &saved.cwd {
-                    pairs.push(("cwd".to_owned(), cwd.as_str().into()));
-                }
-                if let Some(after) = &saved.after {
-                    pairs.push(("after".to_owned(), after.as_str().into()));
-                }
-                if let Some(limit) = saved.limit {
-                    pairs.push(("limit".to_owned(), limit.into()));
-                }
-                Json::Object(pairs)
-            }
+            Request::Saved(saved) => Params::new()
+                .opt_str("cwd", saved.cwd.as_deref())
+                .opt_str("after", saved.after.as_deref())
+                .opt("limit", saved.limit)
+                .build(),
             Request::Organize { session, action } => {
-                let mut pairs: Vec<(String, Json)> = vec![
-                    ("session".to_owned(), session.as_str().into()),
-                    ("action".to_owned(), action.name().into()),
-                ];
+                let mut params = Params::new()
+                    .str("session", session)
+                    .str("action", action.name());
                 match action {
-                    Organize::Snooze(at) => pairs.push(("snoozed_until".to_owned(), (*at).into())),
-                    Organize::MarkRead(Some(seq)) => pairs.push(("seq".to_owned(), (*seq).into())),
+                    Organize::Snooze(at) => params = params.set("snoozed_until", *at),
+                    Organize::MarkRead(Some(seq)) => params = params.set("seq", *seq),
                     _ => {}
                 }
-                Json::Object(pairs)
+                params.build()
             }
             Request::PushRegister {
                 device,
@@ -1252,51 +1210,36 @@ impl Operation {
                 ("version", version.as_str().into()),
                 ("status", status.as_str().into()),
             ]),
-            Request::VoiceTranscribe { audio, options } => {
-                let mut pairs: Vec<(String, Json)> =
-                    vec![("audio".to_owned(), audio.as_str().into())];
-                for (key, value) in [
-                    ("mime", &options.mime),
-                    ("language", &options.language),
-                    ("draft", &options.draft),
-                    ("cleanup_model", &options.cleanup_model),
-                ] {
-                    if let Some(value) = value {
-                        pairs.push((key.to_owned(), value.as_str().into()));
-                    }
-                }
-                Json::Object(pairs)
-            }
-            Request::SessionsSearch { query, cwd, limit } => {
-                let mut pairs: Vec<(String, Json)> =
-                    vec![("query".to_owned(), query.as_str().into())];
-                if let Some(cwd) = cwd {
-                    pairs.push(("cwd".to_owned(), cwd.as_str().into()));
-                }
-                if let Some(limit) = limit {
-                    pairs.push(("limit".to_owned(), (*limit).into()));
-                }
-                Json::Object(pairs)
-            }
+            Request::VoiceTranscribe { audio, options } => Params::new()
+                .str("audio", audio)
+                .opt_str("mime", options.mime.as_deref())
+                .opt_str("language", options.language.as_deref())
+                .opt_str("draft", options.draft.as_deref())
+                .opt_str("cleanup_model", options.cleanup_model.as_deref())
+                .build(),
+            Request::SessionsSearch { query, cwd, limit } => Params::new()
+                .str("query", query)
+                .opt_str("cwd", cwd.as_deref())
+                .opt("limit", *limit)
+                .build(),
             Request::Aside {
                 session,
                 text,
                 model,
-            } => with_optional(
-                vec![
-                    ("session".to_owned(), session.as_str().into()),
-                    ("text".to_owned(), text.as_str().into()),
-                ],
-                [("model", model)],
-            ),
+            } => Params::new()
+                .str("session", session)
+                .str("text", text)
+                .opt_str("model", model.as_deref())
+                .build(),
             Request::Handoff {
                 session,
                 goal,
                 model,
-            } => with_optional(
-                vec![("session".to_owned(), session.as_str().into())],
-                [("goal", goal), ("model", model)],
-            ),
+            } => Params::new()
+                .str("session", session)
+                .opt_str("goal", goal.as_deref())
+                .opt_str("model", model.as_deref())
+                .build(),
             Request::PairCreate { kind, name } | Request::PairRevoke { kind, name } => object([
                 ("kind", kind.as_str().into()),
                 ("name", name.as_str().into()),
@@ -1511,15 +1454,14 @@ fn effort_level(effort: &str) -> Result<(), Invalid> {
 }
 
 fn new_worktree(worktree: &NewWorktree) -> Json {
-    let mut pairs: Vec<(String, Json)> =
-        vec![("branch".to_owned(), worktree.branch.as_str().into())];
-    if let Some(base) = &worktree.base {
-        pairs.push(("base".to_owned(), base.as_str().into()));
-    }
-    if worktree.start_from_origin {
-        pairs.push(("start_from_origin".to_owned(), Json::Bool(true)));
-    }
-    Json::Object(pairs)
+    Params::new()
+        .str("branch", &worktree.branch)
+        .opt_str("base", worktree.base.as_deref())
+        .opt(
+            "start_from_origin",
+            worktree.start_from_origin.then_some(Json::Bool(true)),
+        )
+        .build()
 }
 
 /// The check of the branch name of `Helyx.Worktree`; git checks the rest.
@@ -1549,17 +1491,37 @@ fn aside_text(text: &str) -> Result<(), Invalid> {
     Ok(())
 }
 
-/// `pairs`, then each optional string that is present.
-fn with_optional<const N: usize>(
-    mut pairs: Vec<(String, Json)>,
-    optional: [(&str, &Option<String>); N],
-) -> Json {
-    for (key, value) in optional {
-        if let Some(value) = value {
-            pairs.push((key.to_owned(), value.as_str().into()));
+/// Compact JSON-object builder that preserves key insertion order.
+struct Params(Vec<(String, Json)>);
+
+impl Params {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn set(mut self, key: &str, value: impl Into<Json>) -> Self {
+        self.0.push((key.to_owned(), value.into()));
+        self
+    }
+
+    fn str(self, key: &str, value: &str) -> Self {
+        self.set(key, value)
+    }
+
+    fn opt<V: Into<Json>>(self, key: &str, value: Option<V>) -> Self {
+        match value {
+            Some(v) => self.set(key, v),
+            None => self,
         }
     }
-    Json::Object(pairs)
+
+    fn opt_str(self, key: &str, value: Option<&str>) -> Self {
+        self.opt(key, value)
+    }
+
+    fn build(self) -> Json {
+        Json::Object(self.0)
+    }
 }
 
 /// A checkpoint of `session`: a turn id, or a full ref of the session.
