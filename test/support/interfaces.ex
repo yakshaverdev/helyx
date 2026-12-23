@@ -134,89 +134,9 @@ end
 
 defmodule Helyx.Test.Provider do
   @moduledoc false
-  # A provider whose model name selects a stream shape, so session tests can
-  # exercise streams that end badly.
-  #
-  #   "ok"         one delta, then done
-  #   "gate.<name>" stops at the gate <name> (`Helyx.Test.Gate`), then
-  #                streams as "ok"
-  #   "empty"      an empty stream, no terminal event
-  #   "crash"      one delta, then the stream raises
-  #   "throw", "exit"  the stream throws or exits with :boom
-  #   "fail_after.<how>" one delta, then a crash: "badarg", "undef",
-  #                "throw", "exit_crash", "exit_shutdown", "catch", and
-  #                the other cases of `fail/1`
-  #   "exit_normal"  the stream ends its process with a :normal signal
-  #   "bad_event.<name>" the gate <name>, a message end, which only a
-  #                harness may send, then the gate again
-  #   "overrun"    a delta, done, then a raise if pulled further
-  #   "error_tail" an error event, then a raise if pulled further
-  #   "long_error" an error whose text is over 4000 bytes, with a
-  #                character of two bytes across the cut
-  #   "exception_error" an error that is an exception
-  #   "wide_error" an error of 100 items, over the limit of `inspect/2`
-  #   "error_bytes.<n>" an error text of n bytes
-  #   "garbage"    one event that is not a stream event
-  #   "raw_bytes"  a text delta that is not valid UTF-8
-  #   "raw_call"   a tool call whose name is not valid UTF-8
-  #   "bad_stop"   done with a stop reason outside the file format's set
-  #   "aborted_stop", "error_stop" done with a stop reason that only the
-  #                session gives
-  #   "harness_event" a message end, which only a harness may send
-  #   "bad_args"   a tool call whose arguments the file format cannot hold
-  #   "recover"    a first turn the file cannot hold, then a clean "again" turn
-  #   "wide"       a delta tuple with an extra element
-  #   "wide_usage" done with an integer over the digit limit in the usage
-  #   "tools"      the names of the tools in the context, as text
-  #   "system"     the system prompt in the context, as text
-  #   "bad_call"   a tool call whose name is not a string
-  #   "empty_id"   a tool call with an empty id, then done
-  #   "raw_args"   a tool call whose arguments are raw text that is not a
-  #                JSON object
-  #   "hang"       one delta, then the stream blocks forever
-  #   "priced"     one delta, then done with a usage that has a cost
-  #   "transcript" every message in the context as "role:text" lines
-  #   "burst.<n>"  n text deltas of one byte, then done (`Helyx.Test.Burst`)
-  #   "limit"      the `:max_output_tokens` of its opts, inspected, as text;
-  #                the provider applies the limit (`max_output_tokens?/0`)
-  #
-  # The models that call tools. Unless a line says otherwise, a model calls
-  # its tools until the last message is a tool result, then echoes the
-  # result texts so far; so a second prompt calls the tools again.
-  #
-  #   "blocks"     thinking, text, and a tool call; "done" after the result
-  #   "loop"       calls upcase and then a missing tool
-  #   "serial"     three calls to the slow tool
-  #   "kill"       calls the kill tool; echoes the last message text only
-  #   "binary"     calls the binary tool
-  #   "cut"        text and two calls with the stop reason `:max_tokens`:
-  #                the reply was cut at the token limit
-  #   "abort"      three calls to the slow tool that sleep for a minute;
-  #                echoes after any tool result
-  #   "stuck"      one call to the hold tool: a handle whose release waits
-  #                for the gate that the first user message names, and one
-  #                that stays held, a sleep of a minute; echoes after any
-  #                tool result
-  #   "steer"      one slow call; after any tool result, echoes the user
-  #                message texts so far, so tests see which steers reached
-  #                the call
-  #   "steer.<name>" "steer" with one call to the gate tool of the gate
-  #                <name> (`Helyx.Test.Gate`) in place of the slow call
-  #   "bg.<name>"  "steer" with one call to the background tool, which
-  #                waits for the gate <name> after its start answer
-  #   "big_int"    six calls with large integers; after the results, a done
-  #                map with the large integer
-  #   "ask"        one call to the ask tool with the request {"q": "one"}
-  #   "big_args"   one call to upcase with a text of 3,000 "é", 6,000 bytes
-  #   "call.<name>" one call to the tool <name> with no arguments
-  #   "reuse.<gate>" a call "1" to bg_ask, then a second call "1" to
-  #                gate_wait, both with the gate <gate>; then echoes
-  #   "release_ask.<gate>" a call to slow_release and one to gate_ask, both
-  #                with the gate <gate> (`test/support/hooks.ex`)
-  #   "ask2"       two calls to the ask tool, {"q": "one"} and {"q": "two"}
-  #   "ask_bad"    one call to the ask tool whose request is a string
-  #   "ask_twice"  one call to the ask tool that asks {"q": "one"}, then
-  #                {"q": "two"}
+  # Model-dispatched test provider (`"test/<model>"`) for session/loop tests.
+  # Fixed event lists live in `@fixed`; dynamic/tool-calling/error streams are
+  # defined in `stream/3` below.
   use Helyx.Provider.Loop
 
   alias Helyx.Message.ToolCall
@@ -491,17 +411,11 @@ defmodule Helyx.Test.Provider do
     end
   end
 
-  # The large integer in a malformed event, in an error reason of the
-  # stream, and in an error reason of `stream/3`.
-  def stream("wide_int", _context, _opts), do: {:ok, [{:text_delta, "hello", huge()}]}
-  def stream("error_int", _context, _opts), do: {:ok, [{:error, {:oops, huge()}}]}
+  # Large integer in a `stream/3` error reason.
   def stream("refuse_int", _context, _opts), do: {:error, {:oops, huge()}}
 
   def stream("error_bytes." <> n, _context, _opts),
     do: {:ok, [{:error, String.duplicate("a", String.to_integer(n))}]}
-
-  def stream("wide_usage", _context, _opts),
-    do: {:ok, [{:done, %{stop_reason: :end_turn, usage: %Helyx.Usage{input: huge()}}}]}
 
   def stream("overrun", _context, _opts) do
     {:ok, raise_after([{:text_delta, "kept"}, @done], "pulled past done")}
@@ -578,38 +492,8 @@ defmodule Helyx.Test.Provider do
   defp fail("exit_crash"), do: exit(@crash)
   defp fail("exit_shutdown"), do: exit({:shutdown, @crash})
   defp fail("catch"), do: {:error, {:EXIT, @crash}}
-  # A stacktrace that is not the stack of the crash: in a field of an
-  # exception that is an exit reason, in the term of a `MatchError`, and in
-  # a map key.
-  defp fail("exit_exception"),
-    do: exit(struct(Helyx.Test.StackMessage, message: "held", stack: elem(@crash, 1)))
-
-  defp fail("match"), do: {:ok, _} = Function.identity({:error, @crash})
-  defp fail("map_key"), do: {:error, %{elem(@crash, 1) => :key}}
-  # An exception that holds a list, a tuple, or a map of n items: the
-  # cleaning walk visits n + 3 terms (the exception, the key `:items`, and
-  # the list or tuple), or 2n + 3 for a map.
-  defp fail("nodes." <> n), do: {:error, last_item(List.duplicate(:x, String.to_integer(n)))}
-
-  defp fail("tuple_nodes." <> n),
-    do: {:error, last_item(List.to_tuple(List.duplicate(:x, String.to_integer(n))))}
-
-  defp fail("map_nodes." <> n),
-    do: {:error, last_item(Map.new(1..String.to_integer(n), &{&1, true}))}
-
-  # A stacktrace as the rest of a list, a stacktrace whose top frame is a
-  # fun, and an improper list.
-  defp fail("tail_stack"), do: {:error, [:context | elem(@crash, 1)]}
-  defp fail("fun_frame"), do: {:error, {:oops, [{&Function.identity/1, [1], [line: 1]}]}}
-  defp fail("improper"), do: {:error, {:failure, [:item | Function.identity(:tail)]}}
-  # A provider error that holds the marker of the cleaning walk.
-  defp fail("marker"), do: {:error, {:oops, :stacktrace}}
-  # A provider error whose list looks like a stacktrace and is not one.
-  defp fail("params"), do: {:error, {:invalid_params, [{:field, :name, "required", []}]}}
 
   defp huge, do: Integer.pow(10, 30_000)
-
-  defp last_item(items), do: struct(Helyx.Test.LastItemMessage, items: items)
 end
 
 defmodule Helyx.Test.Tool do
@@ -918,116 +802,11 @@ end
 
 defmodule Helyx.Test.Connected do
   @moduledoc false
-  # A connected provider (ADR 0007) whose model name selects its answers.
-  # It reports each callback to the test process that registered itself as
-  # `controller(core)`: `{:conn, :init, pid, {model, tools, opts}}`, and
-  # `{:conn, kind, pid, request}` for each request. It holds the handle
-  # `{:report, controller}` at init; its release reports through
-  # `Helyx.Test.Released`. At init it also links a process that
-  # never ends by itself and sends `{:linked, pid, linked}`.
-  #
-  #   "echo"             a turn answers :ok, then "echo:<system>|<last user
-  #                      text>" and done; an interrupt and a close answer :ok
-  #   "hang"             a turn answers :ok and sends "so far"; the message
-  #                      `{:finish, turn_id}` sends done
-  #                      and `{:fail, turn_id}` sends `{:error, :failed}`
-  #   "block_init"       `init/3` blocks
-  #   "fail_init"        `init/3` returns an error
-  #   "crash_init"       `init/3` returns a caught crash with its stack as the error
-  #   "child_init"       `init/3` returns the failure of a supervisor whose child crashed
-  #   "block_turn"       the turn callback blocks
-  #   "error_turn"       a turn answers `{:error, :refused}`
-  #   "text_error_turn"  a turn answers `{:error, exception}`
-  #   "crash_turn"       the turn callback raises
-  #   "late_turn"        a turn is held (see the end of this list)
-  #   "block_interrupt"  "hang", and the interrupt callback blocks
-  #   "error_interrupt"  "hang", and an interrupt answers an error
-  #   "late_interrupt"   "hang", and an interrupt is held
-  #   "block_close"      "echo", and the close callback blocks
-  #   "late_close"       "echo", and the first close is held; a later
-  #                      close, as the one of a session stop, answers :ok
-  #   "busy"             "echo", and an idle close answers :busy
-  #   "busy_turn"        "busy", and the idle close starts the program turn
-  #                      "p1" with the tool request "c1" and a context
-  #                      request before its answer
-  #   "late_idle"        "echo", and an idle close is held
-  #   "block_idle"       "echo", and the idle close callback blocks
-  #   "bad_action"       a turn gives an action that is not one
-  #   "bad_reply"        a turn answers `:maybe`
-  #   "bad_event"        a turn answers :ok and sends a malformed event
-  #   "flood"            "hang"; the message `{:flood, turn_id}` sends
-  #                      10,002 deltas and done
-  #   "stop"             "hang"; the message `:stop` stops the provider,
-  #                      `{:stop, actions}` stops it after `actions`,
-  #                      `:bad_return` returns a bad value from `info/2`,
-  #                      and `:exit_normal` calls `exit(:normal)` in it
-  #   "exit_init"        `init/3` calls `exit(:normal)`
-  #   "exit_turn"        the turn callback calls `exit(:normal)`
-  #   "context"          a turn answers :ok; the message `{:need_context,
-  #                      turn_id, text}` sends `text`, a `message_end`, and
-  #                      `{:need_context, turn_id}`; a context answers :ok,
-  #                      then done, or the error of the context
-  #   "context_hold"     "context", and a context is held
-  #   "tools"            "hang"; the message `{:tool_request, turn_id, id,
-  #                      name, args}` asks for a Helyx tool; `{:ping, pid}`
-  #                      sends `:pong` to pid
-  #   "label"            "echo"; a provider process started with no
-  #                      `:resume_id` reports a new label on its
-  #                      first turn
-  #   "lost_label"       `init/3` waits for the message `:started`, then
-  #                      "label" that lost its `:resume_id`
-  #   "events.<name>"    a turn answers :ok, sends the events of <name>, then
-  #                      a text delta "ok" and done:
-  #     "id1"     a resume id of 1 byte
-  #     "id256"   a resume id of 256 bytes, multibyte
-  #     "id257"   an id of 257 bytes
-  #     "id0"     an empty id
-  #     "raw_id"  an id that is not valid UTF-8
-  #     "orphan"  a tool result for a call of no completed message
-  #     "raw_result_id"  a tool result whose id is not valid UTF-8
-  #     "exit_big"  the turn callback exits with a reason of 101 digits
-  #     "big_cut" a cut of 101 digits, over the digit limit
-  #     "max_cut" a cut of 100 digits, at the digit limit
-  #     "neg_cut" a cut of -1
-  #     "compaction" a compaction with the counts 5 and nil, in a model turn
-  #     "compaction_max" a compaction with the counts 10^9 and 0
-  #     "compaction_over" a compaction with a count of 10^9 + 1
-  #     "compaction_neg" a compaction with a count of -1
-  #     "result_N" a tool call and its result of N bytes, with no
-  #                `message_end`: the result closes the message
-  #     "result_multibyte" a result of 65,537 bytes: a 2-byte character
-  #                across the limit of 65,536
-  #     "result_raw" a result of 60,000 bytes that are not valid UTF-8
-  #     "dup_id"  two tool calls with one id, then two results, with no
-  #               `message_end`
-  #     "open_call"  "dup_id" with no second result and no text after it
-  #     "message_at_bound"  two messages, each of exactly 8 MiB of text
-  #               and thinking deltas, with a `message_end` between them
-  #     "message_over_bound"  one byte under 8 MiB of deltas, then a
-  #               2-byte character across the bound
-  #     "call_at_bound"  8 MiB with a call of 16 bytes as its last part,
-  #               then the call's result
-  #     "call_over_bound"  8 MiB of deltas, then a call
-  #     "late_result"  a call, a text message, then the call's result
-  #     "empty_between"  text, an empty text and thinking delta, text
-  #     "empty_only"  only empty deltas, then done: no text "ok"
-  #     "blocks_over_bound"  1,025 deltas of text and thinking in turn: one
-  #               block over the bound of 1,024
-  #     "first_over_bound"  a first delta one byte over 8 MiB
-  #
-  # A steer answers :ok with no `user_message` unless the model says
-  # otherwise; the "steer_" models are "hang" for a turn:
-  #   "steer_take"       a steer answers :ok and the provider takes it
-  #   "steer_reject"     a steer answers :rejected
-  #   "steer_error"      a steer answers `{:error, :lost}`
-  #   "steer_hold"       a steer is held
-  #   "steer_block"      the steer callback blocks
-  #   "steer_early"      "steer_hold", and the provider takes the steer
-  #                      before its answer
-  #
-  # A held request gets no answer until the test gives one: the controller
-  # gets `{:held, from}`, and the message `{:answer, from, value}` or
-  # `{:batch, actions}` answers it.
+  # Connected test provider (`"conn/<model>"`, ADR 0007). Reports callbacks to
+  # `controller(core)`, holds `{:report, controller}` + a linked process at init,
+  # and dispatches responses/holds/events by model name (see `@held`, `@events`,
+  # `init/3`, `answer/3`, `info/2`, and `turn_events/1` below). Held requests send
+  # `{:held, from}` to the controller and wait for `{:answer, from, value}` or `{:batch, actions}`.
   @behaviour Helyx.Provider
 
   alias Helyx.Message.ToolCall
@@ -1118,9 +897,6 @@ defmodule Helyx.Test.Connected do
       "crash_init" ->
         {:error, caught_crash()}
 
-      "child_init" ->
-        {:error, {:shutdown, {:failed_to_start_child, :child, caught_crash()}}}
-
       "lost_label" ->
         receive do
           :started -> {:ok, %{model: "label", ctl: ctl, label: nil, closed: false}}
@@ -1172,7 +948,6 @@ defmodule Helyx.Test.Connected do
   def info({:stop, actions}, state), do: {:stop, :gone, actions, state}
   def info(:bad_return, _state), do: :nope
   def info(:exit_normal, _state), do: exit(:normal)
-  def info(:stop_huge, state), do: {:stop, Integer.pow(10, 5000), state}
   # The crash shapes of the BEAM in a callback, with no normalization.
   def info({:crash, :badarg}, _state), do: :erlang.error(:badarg)
   def info({:crash, :throw}, _state), do: throw(:boom)
@@ -1291,8 +1066,6 @@ defmodule Helyx.Test.Connected do
   end
 
   defp answer(_model, _request, from), do: [{:reply, from, :ok}]
-
-  defp turn_events("exit_big"), do: exit({:boom, Integer.pow(10, 100)})
 
   defp turn_events("open_call"),
     do: @events |> Map.fetch!("dup_id") |> Enum.drop(-1) |> Enum.concat([@done])
@@ -1437,33 +1210,6 @@ defmodule Helyx.Test.PrepareCompaction do
   defp system("bad_system_compact", context), do: %{context | system: :compacted}
   defp system("raw_system_compact", context), do: %{context | system: <<255>>}
   defp system(_text, context), do: context
-end
-
-defmodule Helyx.Test.StackMessage do
-  @moduledoc false
-  # An exception of a plugin that keeps a stacktrace in a field, and
-  # shows the field in its message.
-  defexception [:message, :stack]
-
-  @impl true
-  def message(%{message: message, stack: stack}), do: message <> " " <> inspect(stack)
-end
-
-defmodule Helyx.Test.LastItemMessage do
-  @moduledoc false
-  # An exception whose message tells the length and the last item of the
-  # list or tuple it got, or whether its map got the `:cut` key, so a test
-  # sees where the cleaning walk stopped.
-  defexception [:items]
-
-  @impl true
-  def message(%{items: items}) when is_list(items),
-    do: "#{length(items)} items, last #{inspect(List.last(items))}"
-
-  def message(%{items: items}) when is_tuple(items), do: message(%{items: Tuple.to_list(items)})
-
-  def message(%{items: items}) when is_map(items),
-    do: "#{map_size(items)} items, cut: #{Map.has_key?(items, :cut)}"
 end
 
 defmodule Helyx.Test.PromptContext do
