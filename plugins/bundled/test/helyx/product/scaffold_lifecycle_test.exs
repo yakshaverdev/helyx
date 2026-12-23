@@ -3,66 +3,70 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
   # and `Helyx.ProductSupervisor.reload_module/2` sets global compiler options.
   use ExUnit.Case, async: false
 
-  @moduletag :integration
+  import ExUnit.CaptureIO, only: [with_io: 2]
+  import ExUnit.CaptureLog, only: [capture_log: 1, with_log: 1]
+  import Helyx.Test.Events, only: [collect_until: 1, of_type: 2, wait_until: 1]
 
+  alias Helyx.{Core, Message, ModelRef, ProductAgent, ProductSupervisor, Session}
+  alias Helyx.Hook.Approval
+  alias Helyx.Message.ToolCall
+  alias Helyx.ModelContext.ProductAgent, as: ProductAgentContext
   alias Helyx.Product.Scaffold
-  alias Helyx.ProductSupervisor
+  alias Helyx.Provider.Fake
   alias Helyx.Test.WireClient
+  alias Helyx.Tool.Product, as: ProductTool
 
+  @moduletag :integration
   @moduletag :tmp_dir
   @token "lifecycle-secret"
 
-  # One product from `helyx new` to a served wire op, with the edits that its
-  # developer makes on the way: a wire extension, a live reload, a reload that
-  # fails, safe mode, and the return to full mode — all on a single server.
-  test "a generated product serves its extension through reloads and safe mode on a single server",
+  # One generated product from `helyx new` through wire extensions, live/failed
+  # reloads, product-tool actions, durable safe mode, `:rest_for_one` recovery,
+  # boot resilience, and `:approval_hook` preservation.
+  test "generated product serves extensions through reloads, safe mode, and boot recovery",
        %{tmp_dir: dir} do
     name = "scaffold_life_#{System.unique_integer([:positive])}"
     app = String.to_atom(name)
     root = Module.concat([Macro.camelize(name)])
-    plugin = Module.concat(root, Plugin)
-    core = Module.concat(root, Core)
+    app_mod = Module.concat(root, :Application)
+    core = Module.concat(root, :Core)
+    plugin = Module.concat(root, :Plugin)
     ps = Module.concat(root, :ProductSupervisor)
+    plugin_path = Path.join([dir, "lib", name, "plugin.ex"])
 
     assert {:ok, _} = Scaffold.generate(dir, name: name, platforms: ["server"])
     add_extension(dir, name, root)
 
     for file <- ~w(#{name}/plugin.ex #{name}.ex #{name}/wire.ex #{name}/application.ex) do
-      compile_and_purge(Path.join([dir, "lib", file]))
+      compiled = for {m, _} <- Code.compile_file(Path.join([dir, "lib", file])), do: m
+
+      on_exit(fn ->
+        for m <- compiled do
+          :code.purge(m)
+          :code.delete(m)
+        end
+      end)
     end
 
-    prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
-    prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
-    Application.put_env(app, :providers, [Helyx.Provider.Fake])
+    saved = for k <- [:approval_hook, :product_tool], do: {k, helyx_env(k)}
+    Application.put_env(app, :providers, [Fake])
     Application.put_env(app, :server_token, @token)
-    Application.delete_env(:helyx_plugins, :approval_hook)
-    Application.delete_env(:helyx_plugins, :product_tool)
+    for k <- [:approval_hook, :product_tool], do: Application.delete_env(:helyx_plugins, k)
 
     on_exit(fn ->
-      for key <- [:providers, :server_token], do: Application.delete_env(app, key)
-
-      if prev_approval == nil,
-        do: Application.delete_env(:helyx_plugins, :approval_hook),
-        else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
-
-      if prev_product_tool == nil,
-        do: Application.delete_env(:helyx_plugins, :product_tool),
-        else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
+      for k <- [:providers, :server_token, :safe_mode_file], do: Application.delete_env(app, k)
+      Enum.each(saved, &restore_helyx_env/1)
     end)
 
-    assert {:ok, sup} = Module.concat(root, Application).start(:normal, [])
+    sup = start_app!(app_mod)
 
     # Single Core holds both the product plugin and developer/product tools.
-    tools = Helyx.Core.plugins(core, Helyx.Tool)
+    tools = Core.plugins(core, Helyx.Tool)
     assert plugin in tools
+    for tool <- ProductAgent.developer_tools(), do: assert(tool in tools)
+    assert Core.plugins(core, Helyx.Hook) == [Approval]
 
-    for tool <- Helyx.ProductAgent.developer_tools() do
-      assert tool in tools
-    end
-
-    assert Helyx.Core.plugins(core, Helyx.Hook) == [Helyx.Hook.Approval]
-
-    # The extension of the product answers over the wire, with the token.
+    # The product extension answers over the authenticated wire.
     port = root.port()
     assert is_integer(port) and port > 0
     assert {:close, 4401} = refused(port)
@@ -78,7 +82,6 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
              Map.take(WireClient.request(socket, "empty", greet, %{"name" => ""}), ~w(ok error))
 
     # A live reload of a product module changes what the wire op answers.
-    plugin_path = Path.join([dir, "lib", name, "plugin.ex"])
     source = File.read!(plugin_path)
     reloaded = String.replace(source, ~s("Hello, ), ~s("Good day, ))
     assert reloaded != source
@@ -86,17 +89,17 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert {:ok, [^plugin]} = reload(ps, plugin_path)
     assert %{"greeting" => "Good day, Ada, from " <> _} = ok(socket, greet, %{"name" => "Ada"})
 
-    # A reload that fails leaves the live code: a syntax error, a compile
-    # error, and a file whose second module fails after its first compiled.
-    extra = Module.concat(root, Extra)
+    # Failed reloads leave live code intact (syntax, compile, and partial-file compile).
+    extra = Module.concat(root, :Extra)
 
-    for {broken, reason} <- [
-          {String.replace(reloaded, "def name, do:", "def name, do do:"), :syntax},
-          {String.replace(reloaded, ~s(def name, do: "greet"), "def name, do: missing()"),
-           :compile},
-          {String.replace(reloaded, ~s("Good day, ), ~s("Bad day, )) <>
-             "\ndefmodule #{inspect(extra)} do\n  missing()\nend\n", :compile}
-        ] do
+    broken_cases = [
+      {String.replace(reloaded, "def name, do:", "def name, do do:"), :syntax},
+      {String.replace(reloaded, ~s(def name, do: "greet"), "def name, do: missing()"), :compile},
+      {String.replace(reloaded, ~s("Good day, ), ~s("Bad day, )) <>
+         "\ndefmodule #{inspect(extra)} do\n  missing()\nend\n", :compile}
+    ]
+
+    for {broken, reason} <- broken_cases do
       assert broken != reloaded
       File.write!(plugin_path, broken)
       assert {:error, error} = reload(ps, plugin_path)
@@ -107,313 +110,208 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
       assert %{"greeting" => "Good day, Ada, from " <> _} = ok(socket, greet, %{"name" => "Ada"})
     end
 
-    File.write!(plugin_path, reloaded)
-
-    # Safe mode removes the product plugin from Core while keeping the listener,
-    # bare approval hook, and developer/product tools alive on the same connection.
-    assert :ok = ProductSupervisor.enter_safe_mode(ps)
-    assert %{mode: :safe, running: false} = ProductSupervisor.status(ps)
-    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
-    assert Helyx.Tool.Product in Helyx.Core.plugins(core, Helyx.Tool)
-    assert Helyx.Core.plugins(core, Helyx.Hook) == [Helyx.Hook.Approval]
-    assert %{"sessions" => []} = ok(socket, "sessions.live", %{})
-
-    assert :ok = ProductSupervisor.restart_full(ps)
-    assert %{mode: :full, running: true} = ProductSupervisor.status(ps)
-    assert Helyx.Core.plugins(core, Helyx.Tool) == tools
-    assert %{"greeting" => "Good day, Lin, from " <> _} = ok(socket, greet, %{"name" => "Lin"})
-    Supervisor.stop(sup)
-  end
-
-  test "single server runs product tool without nagging prompts, surfaces safe-mode errors to the agent, persists safe mode, and survives broken product plugins at boot",
-       %{tmp_dir: dir} do
-    name = "scaffold_recover_#{System.unique_integer([:positive])}"
-    app = String.to_atom(name)
-    root = Module.concat([Macro.camelize(name)])
-    app_mod = Module.concat(root, Application)
-    core = Module.concat(root, Core)
-    ps = Module.concat(root, :ProductSupervisor)
-    plugin = Module.concat(root, Plugin)
-
-    assert {:ok, _} = Scaffold.generate(dir, name: name, platforms: ["server"])
-
-    for file <- ~w(#{name}/plugin.ex #{name}.ex #{name}/application.ex) do
-      compile_and_purge(Path.join([dir, "lib", file]))
-    end
-
-    prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
-    prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
-    Application.put_env(app, :providers, [Helyx.Provider.Fake])
-    Application.put_env(app, :server_token, @token)
-    Application.delete_env(:helyx_plugins, :approval_hook)
-    Application.delete_env(:helyx_plugins, :product_tool)
-
-    on_exit(fn ->
-      for key <- [:providers, :server_token], do: Application.delete_env(app, key)
-
-      if prev_approval == nil,
-        do: Application.delete_env(:helyx_plugins, :approval_hook),
-        else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
-
-      if prev_product_tool == nil,
-        do: Application.delete_env(:helyx_plugins, :product_tool),
-        else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
-    end)
-
-    assert {:ok, sup} = app_mod.start(:normal, [])
-    port = root.port()
-    assert is_integer(port) and port > 0
-    socket = WireClient.open(port, @token)
-    assert %{"sessions" => []} = ok(socket, "sessions.live", %{})
-
-    # The agent drives `product` actions on the single Core without nagging prompts.
-    plugin_path = Path.join([dir, "lib", name, "plugin.ex"])
-    updated_plugin = String.replace(File.read!(plugin_path), ~s("Hello, ), ~s("Hi, ))
-    File.write!(plugin_path, updated_plugin)
-
-    run_product_tool = fn args ->
-      model = "prod_#{System.unique_integer([:positive])}"
-      call = %Helyx.Message.ToolCall{id: "c1", name: "product", arguments: args}
-      :ok = Helyx.Provider.Fake.script(core, model, [[call], ["Done."]])
-      {:ok, session} = Helyx.Session.start(core, model: "fake/#{model}", cwd: dir)
-      {:ok, _, _} = Helyx.Session.subscribe(session, answers: true)
-      :ok = Helyx.Session.prompt(session, "run product action")
-      refute_receive {:helyx_event, %{type: :ask}}, 200
-
-      assert_receive {:helyx_event,
-                      %{type: :tool_execution_end, data: %{message: %{tool_call_id: "c1"} = msg}}},
-                     5_000
-
-      assert_receive {:helyx_event, %{type: :turn_end}}, 5_000
-      {msg.is_error, Helyx.Message.text(msg)}
-    end
-
-    assert {false, status_text} = run_product_tool.(%{"action" => "status"})
+    # Agent drives `product` actions on the single Core without nagging prompts.
+    valid_plugin = String.replace(reloaded, ~s("Good day, ), ~s("Hi, ))
+    File.write!(plugin_path, valid_plugin)
+    assert {false, status_text} = run_product_tool(core, dir, %{"action" => "status"})
     assert %{"mode" => "full", "running" => true} = JSON.decode!(status_text)
 
-    {reload_res, _stderr} =
-      ExUnit.CaptureIO.with_io(:stderr, fn ->
-        run_product_tool.(%{"action" => "reload", "path" => "lib/#{name}/plugin.ex"})
-      end)
-
+    reload_args = %{"action" => "reload", "path" => "lib/#{name}/plugin.ex"}
+    {reload_res, _} = with_io(:stderr, fn -> run_product_tool(core, dir, reload_args) end)
     assert {false, reload_text} = reload_res
     assert reload_text =~ inspect(plugin)
     assert {:ok, "Hi, Ada" <> _} = plugin.run(%{"name" => "Ada"}, dir)
 
-    # Full mode omits the Runtime status section from ModelContext.ProductAgent.
+    # Full mode omits Runtime status; enter_safe_mode persists marker and keeps the wire up.
     refute build_system(dir) =~ "## Runtime status"
 
-    # enter_safe_mode persists .helyx/safe_mode across a full application restart
-    # and automatically surfaces safe-mode status to ModelContext.ProductAgent.
-    assert {false, "Entered safe mode."} = run_product_tool.(%{"action" => "enter_safe_mode"})
+    assert {false, "Entered safe mode."} =
+             run_product_tool(core, dir, %{"action" => "enter_safe_mode"})
+
     assert File.regular?(root.safe_mode_file())
+    assert %{mode: :safe, running: false} = ProductSupervisor.status(ps)
+    refute plugin in Core.plugins(core, Helyx.Tool)
+    assert ProductTool in Core.plugins(core, Helyx.Tool)
+    assert Core.plugins(core, Helyx.Hook) == [Approval]
     assert %{"sessions" => _} = ok(socket, "sessions.live", %{})
 
     safe_system = build_system(dir)
     assert safe_system =~ "## Runtime status"
     assert safe_system =~ "Mode: safe"
 
+    # Live full -> safe -> full recovery re-enables plugins on the same open wire connection.
+    assert {false, "Restarted in full mode."} =
+             run_product_tool(core, dir, %{"action" => "restart_full"})
+
+    assert %{mode: :full, running: true} = ProductSupervisor.status(ps)
+    assert Core.plugins(core, Helyx.Tool) == tools
+    assert %{"greeting" => "Hi, Lin, from " <> _} = ok(socket, greet, %{"name" => "Lin"})
+
+    # Re-enter safe mode so the marker persists across a full supervisor restart.
+    assert {false, "Entered safe mode."} =
+             run_product_tool(core, dir, %{"action" => "enter_safe_mode"})
+
     Supervisor.stop(sup)
 
-    assert {:ok, sup2} = app_mod.start(:normal, [])
+    # Safe mode persists across a full restart; restart_full restores full mode on same socket.
+    sup2 = start_app!(app_mod)
     assert %{mode: :safe, running: false, last_error: "manual"} = ProductSupervisor.status(ps)
-    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
+    refute plugin in Core.plugins(core, Helyx.Tool)
 
     restarted_system = build_system(dir)
     assert restarted_system =~ "## Runtime status"
     assert restarted_system =~ "Mode: safe (entered manually"
     assert restarted_system =~ "Do not call `restart_full`"
 
-    # restart_full clears the marker, restores full mode, and clears the safe-mode context note.
-    assert {false, "Restarted in full mode."} = run_product_tool.(%{"action" => "restart_full"})
+    socket2 = WireClient.open(root.port(), @token)
+    assert %{"sessions" => []} = ok(socket2, "sessions.live", %{})
+
+    assert {false, "Restarted in full mode."} =
+             run_product_tool(core, dir, %{"action" => "restart_full"})
+
     refute File.exists?(root.safe_mode_file())
     assert %{mode: :full, running: true, last_error: nil} = ProductSupervisor.status(ps)
-    assert plugin in Helyx.Core.plugins(core, Helyx.Tool)
+    assert Core.plugins(core, Helyx.Tool) == tools
     refute build_system(dir) =~ "## Runtime status"
+    assert %{"greeting" => "Hi, Lin, from " <> _} = ok(socket2, greet, %{"name" => "Lin"})
 
-    # Stopping Core after recovering from a safe-mode boot triggers :rest_for_one
-    # restart of Hub, WebSocket, and ProductSupervisor, which must stay in :full mode
-    # (not snap back to :safe mode). Use Supervisor.stop/2 so Core shuts down its
-    # Store child cleanly before the parent supervisor restarts it.
-    core_pid_after_recovery = Process.whereis(core)
-    ps_pid_after_recovery = Process.whereis(ps)
+    # Stopping Core after recovery triggers :rest_for_one restart and stays in :full mode.
+    core_pid = Process.whereis(core)
+    ps_pid = Process.whereis(ps)
 
-    ExUnit.CaptureLog.capture_log(fn ->
-      :ok = Supervisor.stop(core_pid_after_recovery, :shutdown)
+    capture_log(fn ->
+      :ok = Supervisor.stop(core_pid, :shutdown)
 
       wait_until(fn ->
-        Process.whereis(core) not in [nil, core_pid_after_recovery] and
-          Process.whereis(ps) not in [nil, ps_pid_after_recovery]
+        Process.whereis(core) not in [nil, core_pid] and Process.whereis(ps) not in [nil, ps_pid]
       end)
     end)
 
     assert %{mode: :full, running: true, last_error: nil} = ProductSupervisor.status(ps)
-    assert plugin in Helyx.Core.plugins(core, Helyx.Tool)
+    assert plugin in Core.plugins(core, Helyx.Tool)
     Supervisor.stop(sup2)
 
-    # Boot resilience: a broken product plugin (not a valid Helyx plugin) does NOT crash OTP boot;
-    # instead it records .helyx/safe_mode, starts Core bare, keeps WebSocket up, and feeds the
-    # boot error into ModelContext.ProductAgent automatically.
-    File.write!(plugin_path, """
+    # Boot resilience: a non-plugin drops to safe mode with marker instead of crashing OTP boot.
+    recompile_plugin(plugin_path, """
     defmodule #{inspect(plugin)} do
       def broken_non_plugin, do: :oops
       def children, do: []
     end
     """)
 
-    ExUnit.CaptureIO.with_io(:stderr, fn -> Code.compile_file(plugin_path) end)
-
-    assert {:ok, sup3} = app_mod.start(:normal, [])
+    sup3 = start_app!(app_mod)
     assert File.regular?(root.safe_mode_file())
-    assert %{mode: :safe, running: false, last_error: boot_err} = ProductSupervisor.status(ps)
-    assert boot_err =~ "boot_plugins_invalid"
-    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
-    assert Helyx.Tool.Product in Helyx.Core.plugins(core, Helyx.Tool)
-    socket3 = WireClient.open(root.port(), @token)
-    assert %{"sessions" => []} = ok(socket3, "sessions.live", %{})
-    assert build_system(dir) =~ "Last error: boot_plugins_invalid"
+    assert_boot_safe_mode(root, core, ps, plugin, dir)
     Supervisor.stop(sup3)
     File.rm!(root.safe_mode_file())
 
-    # Boot resilience: a product plugin that exports child_spec/1 (whether it succeeds or raises)
-    # is rejected into safe mode so product processes never run under Core outside ProductSupervisor.
-    File.write!(plugin_path, """
-    defmodule #{inspect(plugin)} do
-      @behaviour Helyx.Tool
-
-      @impl true
-      def name, do: "greet"
-
-      @impl true
-      def description, do: "Greets."
-
-      @impl true
-      def parameters, do: %{"type" => "object", "properties" => %{}}
-
-      @impl true
-      def run(_args, _cwd), do: {:ok, "hi"}
-
-      def child_spec(_opts),
-        do: %{id: __MODULE__, start: {Agent, :start_link, [fn -> :leaked end]}}
-
+    # Boot resilience: child_spec/1 plugins drop to safe mode even when safe_mode_file is nil.
+    leaked = """
+      def child_spec(_), do: %{id: __MODULE__, start: {Agent, :start_link, [fn -> :leaked end]}}
       def children, do: []
-    end
-    """)
+    """
 
-    ExUnit.CaptureIO.with_io(:stderr, fn -> Code.compile_file(plugin_path) end)
+    child_spec_plugin = String.replace(valid_plugin, "  def children, do: []\n", leaked)
+    assert child_spec_plugin != valid_plugin
+    recompile_plugin(plugin_path, child_spec_plugin)
     assert :ok = ProductSupervisor.validate_plugins(root.plugins(false))
 
-    # Even with safe_mode_file: nil, the boot error is preserved in memory and shown to the agent.
     Application.put_env(app, :safe_mode_file, nil)
-    on_exit(fn -> Application.delete_env(app, :safe_mode_file) end)
-
-    {start_result, _log} =
-      ExUnit.CaptureLog.with_log(fn -> app_mod.start(:normal, []) end)
-
-    assert {:ok, sup4} = start_result
-
-    assert %{mode: :safe, running: false, last_error: child_spec_err} =
-             ProductSupervisor.status(ps)
-
-    assert child_spec_err =~ "boot_plugins_invalid"
-    assert child_spec_err =~ "exports child_spec/1"
-    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
-    socket4 = WireClient.open(root.port(), @token)
-    assert %{"sessions" => []} = ok(socket4, "sessions.live", %{})
-    assert build_system(dir) =~ "Last error: boot_plugins_invalid"
+    {sup4, _log} = with_log(fn -> start_app!(app_mod) end)
+    boot_note = assert_boot_safe_mode(root, core, ps, plugin, dir)
+    assert boot_note =~ "exports child_spec/1"
     Supervisor.stop(sup4)
 
-    # Startup preserves malformed :approval_hook (fail-closed) and omits default: :allow on rule-only configs.
+    # Startup preserves malformed :approval_hook and omits :default on rule-only configs.
     malformed = %{default: :deny}
     Application.put_env(:helyx_plugins, :approval_hook, malformed)
-    assert {:ok, sup5} = app_mod.start(:normal, [])
-    assert Application.get_env(:helyx_plugins, :approval_hook) == malformed
+    sup5 = start_app!(app_mod)
+    assert helyx_env(:approval_hook) == malformed
     Supervisor.stop(sup5)
 
     Application.put_env(:helyx_plugins, :approval_hook, rules: [[tool: "read", action: :allow]])
-    assert {:ok, sup6} = app_mod.start(:normal, [])
-    merged = Application.get_env(:helyx_plugins, :approval_hook)
+    sup6 = start_app!(app_mod)
+    merged = helyx_env(:approval_hook)
     assert merged[:repo_root] == dir
     assert merged[:bash_outside_repo] == :ask
     refute Keyword.has_key?(merged, :default)
     Supervisor.stop(sup6)
   end
 
+  defp helyx_env(key), do: Application.get_env(:helyx_plugins, key)
+
+  defp start_app!(app_mod) do
+    assert {:ok, sup} = app_mod.start(:normal, [])
+    on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
+    sup
+  end
+
+  defp restore_helyx_env({key, nil}), do: Application.delete_env(:helyx_plugins, key)
+  defp restore_helyx_env({key, val}), do: Application.put_env(:helyx_plugins, key, val)
+
+  defp recompile_plugin(path, source) do
+    File.write!(path, source)
+    with_io(:stderr, fn -> Code.compile_file(path) end)
+  end
+
+  defp assert_boot_safe_mode(root, core, ps, plugin, dir) do
+    assert %{mode: :safe, running: false, last_error: boot_err} = ProductSupervisor.status(ps)
+    assert boot_err =~ "boot_plugins_invalid"
+    refute plugin in Core.plugins(core, Helyx.Tool)
+    assert ProductTool in Core.plugins(core, Helyx.Tool)
+    socket = WireClient.open(root.port(), @token)
+    assert %{"sessions" => []} = ok(socket, "sessions.live", %{})
+    assert build_system(dir) =~ "Last error: boot_plugins_invalid"
+    boot_err
+  end
+
+  defp run_product_tool(core, dir, args) do
+    model = "prod_#{System.unique_integer([:positive])}"
+    call = %ToolCall{id: "c1", name: "product", arguments: args}
+    :ok = Fake.script(core, model, [[call], ["Done."]])
+    {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
+    {:ok, _, _} = Session.subscribe(session, answers: true)
+    :ok = Session.prompt(session, "run product action")
+    # Dev defaults allow `product` tool calls without prompting the user.
+    events = collect_until(:turn_end)
+    assert of_type(events, :ask) == []
+    [%{message: %{tool_call_id: "c1"} = msg}] = of_type(events, :tool_execution_end)
+    {msg.is_error, Message.text(msg)}
+  end
+
   defp build_system(dir) do
-    Helyx.ModelContext.ProductAgent.build(%Helyx.Context{},
-      cwd: dir,
-      home: dir,
-      model: %Helyx.ModelRef{provider: "fake", model: "m1"},
-      session_id: "s1"
-    ).system
+    model = %ModelRef{provider: "fake", model: "m1"}
+    opts = [cwd: dir, home: dir, model: model, session_id: "s1"]
+    ProductAgentContext.build(%Helyx.Context{}, opts).system
   end
 
-  defp wait_until(fun, attempts \\ 50)
-  defp wait_until(_fun, 0), do: flunk("condition was not met in time")
+  # The compiler writes its diagnostics to stderr; a passing test shows none.
+  defp reload(ps, path),
+    do: elem(with_io(:stderr, fn -> ProductSupervisor.reload_module(ps, path) end), 0)
 
-  defp wait_until(fun, attempts) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(20)
-      wait_until(fun, attempts - 1)
-    end
-  end
-
-  defp compile_and_purge(path) do
-    modules = for {m, _} <- Code.compile_file(path), do: m
-
-    on_exit(fn ->
-      for m <- modules do
-        :code.purge(m)
-        :code.delete(m)
-      end
-    end)
-
-    modules
-  end
-
-  # The compiler writes its diagnostics to stderr; a test that passes shows none.
-  defp reload(ps, path) do
-    {result, _diagnostics} =
-      ExUnit.CaptureIO.with_io(:stderr, fn -> ProductSupervisor.reload_module(ps, path) end)
-
-    result
-  end
-
-  # What a developer adds to serve a product op: an extension module, and
-  # its name in the options of the generated listener.
+  # Adds a product wire extension module and registers it on the generated listener.
   defp add_extension(dir, name, root) do
     File.write!(Path.join([dir, "lib", name, "wire.ex"]), """
     defmodule #{inspect(root)}.Wire do
       @moduledoc false
       @behaviour Helyx.Transport.WebSocket.Extension
-
       @impl true
-      def ops(_opts),
-        do: %{"#{name}.greet" => %{access: :credential, params: %{"name" => {:required, :string}}}}
-
+      def ops(_) do
+        %{"#{name}.greet" => %{access: :credential, params: %{"name" => {:required, :string}}}}
+      end
       @impl true
-      def run("#{name}.greet", %{"name" => ""}, _env, _opts),
-        do: {:error, "#{name}.no_name", "say who"}
-
-      def run("#{name}.greet", values, _env, _opts) do
-        {:ok, greeting} = #{inspect(root)}.Plugin.run(values, #{inspect(root)}.root())
-        {:ok, %{"greeting" => greeting}}
+      def run("#{name}.greet", %{"name" => ""}, _, _), do: {:error, "#{name}.no_name", "say who"}
+      def run("#{name}.greet", values, _, _) do
+        {:ok, msg} = #{inspect(root)}.Plugin.run(values, #{inspect(root)}.root())
+        {:ok, %{"greeting" => msg}}
       end
     end
     """)
 
     path = Path.join([dir, "lib", name, "application.ex"])
     source = File.read!(path)
-
-    listener =
-      String.replace(
-        source,
-        "authority: Helyx.Hub.authority(#{inspect(root)}.Hub),",
-        "authority: Helyx.Hub.authority(#{inspect(root)}.Hub), extensions: [#{inspect(root)}.Wire],"
-      )
-
+    auth = "authority: Helyx.Hub.authority(#{inspect(root)}.Hub),"
+    listener = String.replace(source, auth, "#{auth} extensions: [#{inspect(root)}.Wire],")
     assert listener != source
     File.write!(path, listener)
   end
@@ -423,10 +321,10 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     result
   end
 
-  # A client with no proof of the token gets no welcome.
-  defp refused(port, token \\ "wrong") do
+  # A client without proof of the server token is closed before welcome.
+  defp refused(port) do
     {:ok, socket} = WireClient.upgrade(port)
-    WireClient.send_frame(socket, WireClient.hello(WireClient.challenge(socket), token))
+    WireClient.send_frame(socket, WireClient.hello(WireClient.challenge(socket), "wrong"))
     WireClient.until_close(socket)
   end
 end
