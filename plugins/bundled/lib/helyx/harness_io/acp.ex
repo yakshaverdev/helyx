@@ -907,7 +907,7 @@ defmodule Helyx.HarnessIO.ACP do
   defp flatten_options(_other), do: []
 
   defp valid_model_id?(provider_id, id) do
-    is_binary(id) and byte_size(id) in 1..@max_id_bytes and
+    byte_size(id) in 1..@max_id_bytes and
       match?({:ok, _}, Helyx.ModelRef.parse("#{provider_id}/#{id}"))
   end
 
