@@ -242,4 +242,60 @@ describe("replies and lifecycle", () => {
     });
     await expect(result).resolves.toEqual({ ok: true });
   });
+
+  it("loads slash commands via custom op, ignores stale replies, and degrades silently on unknown_op", async () => {
+    const { store, bridge } = await connected();
+    // Default mock server answers unknown_op; loadCommands must not pop a toast.
+    await store.loadCommands("/repo", "claude-code");
+    await settle();
+    expect(store.getState().commands).toEqual([]);
+    expect(store.getState().toast).toBeNull();
+
+    // Inject custom replies and verify latest-send wins and thread switch clears stale commands.
+    let emit!: (s: ReturnType<typeof store.getState>["snapshot"]) => void;
+    const orig = bridge.addSnapshotListener.bind(bridge);
+    const customBridge = Object.create(bridge) as typeof bridge;
+    customBridge.addSnapshotListener = (listener) => {
+      emit = listener;
+      return orig(listener);
+    };
+    let nextSend = 100;
+    customBridge.invokeOp = vi.fn(async () => ++nextSend);
+    const customStore = new Store({ bridge: customBridge, storage: memory({ "helyx.server": SAVED_SERVER }) });
+    await customStore.boot();
+    await settle();
+
+    await customStore.loadCommands("/repo-a", "claude-code"); // send 101
+    await customStore.loadCommands("/repo-b", "codex"); // send 102
+    emit({
+      ...customStore.getState().snapshot,
+      replies: [
+        { type: "custom", send: 101, op: "commands.list", json: JSON.stringify({ commands: [{ name: "stale", description: "", source: "command" }] }) },
+        { type: "custom", send: 102, op: "commands.list", json: JSON.stringify({ commands: [{ name: "review", description: "Review diff", hint: "<branch>", source: "command" }] }) },
+      ],
+    });
+    expect(customStore.getState().commands).toEqual([
+      { name: "review", description: "Review diff", hint: "<branch>", source: "command" },
+    ]);
+
+    await customStore.openThread("s-hero");
+    expect(customStore.getState().commands).toEqual([]);
+
+    // Early terminal failure before invokeOp resolves must not pop a toast for commands.list,
+    // while an unrelated failed send during the same window still shows its toast.
+    let resolveInvoke!: (send: number) => void;
+    customBridge.invokeOp = vi.fn(() => new Promise<number>((r) => { resolveInvoke = r; }));
+    const loading = customStore.loadCommands("/repo-c", "claude-code");
+    emit({
+      ...customStore.getState().snapshot,
+      outcomes: [
+        { send: 201, outcome: { type: "failed", reason: "unknown_op" } },
+        { send: 202, outcome: { type: "failed", reason: "unrelated failure" } },
+      ],
+    });
+    expect(customStore.getState().toast).toBeNull();
+    resolveInvoke(201);
+    await loading;
+    expect(customStore.getState().toast?.text).toBe("unrelated failure");
+  });
 });

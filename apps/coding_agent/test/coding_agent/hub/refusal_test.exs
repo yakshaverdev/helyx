@@ -17,7 +17,7 @@ defmodule CodingAgent.Hub.RefusalTest do
   @missing "AAAAAAAAAAAA"
 
   # Ops whose params name no user object (filtered ops are checked in saved_test.exs).
-  @no_object ~w(sessions.live providers.list sessions.saved start unsubscribe hub.me hub.projects.list
+  @no_object ~w(sessions.live providers.list commands.list sessions.saved start unsubscribe hub.me hub.projects.list
                 worktrees.list worktrees.remove git.diff git.commit git.push voice.transcribe
                 sessions.search voice.synthesize push.register push.unregister mobile.manifest mobile.health
                 files.tree files.read
@@ -61,6 +61,11 @@ defmodule CodingAgent.Hub.RefusalTest do
                "cwd" => context.tmp_dir,
                "path" => "a.txt"
              })
+
+    assert %{"ok" => true, "result" => %{"commands" => cmds}} =
+             Client.request(ann, "0b", "commands.list", %{"cwd" => repo})
+
+    assert is_list(cmds)
 
     start = %{"cwd" => repo, "model" => "fake/echo"}
     %{"result" => %{"session" => session}} = Client.request(ann, "1", "start", start)

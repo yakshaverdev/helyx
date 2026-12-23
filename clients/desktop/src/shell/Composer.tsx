@@ -1,6 +1,6 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { Cite } from "../lib/cites";
-import { isLargePaste } from "../lib/commands";
+import { applySlashCommand, filterSlashCommands, isLargePaste, slashQuery, type SlashCommand } from "../lib/commands";
 import type { ModelEntry, ModelMemory, ProviderEntry } from "../lib/models";
 import { Icon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
@@ -51,6 +51,8 @@ interface ComposerProps {
   pickerFoot?: ReactNode;
   /** The target strip: the lower part of the card. */
   tray?: ReactNode;
+  /** Slash commands and skills available for `/` autocomplete. */
+  commands?: SlashCommand[];
   /** The hero of the new-thread stage: a higher text area. */
   hero?: boolean;
 }
@@ -64,8 +66,35 @@ const MAX_HEIGHT = 132;
  */
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(p, ref) {
   const area = useRef<HTMLTextAreaElement>(null);
+  const slashPop = useRef<HTMLDivElement>(null);
   const [pasting, setPasting] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   const modelAnchor = useDismiss<HTMLDivElement>(p.pickerOpen, () => p.setPickerOpen(false));
+
+  const query = p.disabled ? null : slashQuery(p.draft);
+  const slashMatches = useMemo(
+    () => (query !== null ? filterSlashCommands(p.commands ?? [], query) : []),
+    [query, p.commands],
+  );
+  const slashOpen = query !== null && slashMatches.length > 0 && dismissedQuery !== query;
+  const activeSlash = slashMatches.length > 0 ? Math.min(slashIndex, slashMatches.length - 1) : 0;
+
+  useEffect(() => {
+    setSlashIndex(0);
+    if (query === null) setDismissedQuery(null);
+  }, [query]);
+
+  const pickSlash = (cmd: SlashCommand) => {
+    const next = applySlashCommand(cmd);
+    p.setDraft(next);
+    setDismissedQuery(null);
+    requestAnimationFrame(() => {
+      const el = area.current;
+      el?.focus();
+      el?.setSelectionRange(next.length, next.length);
+    });
+  };
 
   useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
@@ -89,11 +118,45 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     el.style.height = Math.min(el.scrollHeight, MAX_HEIGHT) + "px";
   }, [p.draft]);
 
+  // Keep the highlighted slash option scrolled into view during keyboard navigation.
+  useEffect(() => {
+    if (!slashOpen) return;
+    slashPop.current?.querySelector(".act")?.scrollIntoView({ block: "nearest" });
+  }, [slashOpen, activeSlash]);
+
   const canSend = (p.draft.trim() !== "" || p.cites.length > 0) && !p.disabled;
   const submit = (followUp: boolean) => canSend && p.onSubmit(p.draft, followUp);
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const mod = isMac ? e.metaKey : e.ctrlKey;
+    if (slashOpen && !e.nativeEvent.isComposing) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSlashIndex((i) => (i + 1) % slashMatches.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSlashIndex((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setDismissedQuery(query);
+        return;
+      }
+      const chosen = slashMatches[activeSlash];
+      const exactMatch = query !== null && chosen?.name.toLowerCase() === query.toLowerCase();
+      if (chosen && ((e.key === "Tab" && !e.shiftKey) || (e.key === "Enter" && !e.shiftKey && !mod && !exactMatch))) {
+        e.preventDefault();
+        e.stopPropagation();
+        pickSlash(chosen);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       if (p.sendKey === "mod-enter" && !mod) return;
       e.preventDefault();
@@ -131,6 +194,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   return (
     <div className={`composer ${p.running ? "working" : ""} ${p.hero ? "tall" : ""}`} onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
+      {slashOpen && (
+        <div ref={slashPop} className="pop up fresh slash-pop" role="listbox" aria-label="Slash commands">
+          {slashMatches.map((cmd, i) => (
+            <button
+              key={cmd.name}
+              type="button"
+              role="option"
+              aria-selected={i === activeSlash}
+              className={`mi slash-row ${i === activeSlash ? "act" : ""}`}
+              onMouseMove={() => setSlashIndex(i)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pickSlash(cmd)}
+            >
+              <span className="slash-name mono">/{cmd.name}</span>
+              {cmd.hint && <span className="slash-hint mono">{cmd.hint}</span>}
+              {cmd.description && <span className="slash-desc">{cmd.description}</span>}
+              <span className="slash-src">{cmd.source === "builtin" ? "helyx" : cmd.source}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {(p.cites.length > 0 || p.stashed) && (
         <div className="cites">
           {p.cites.map((c) => (

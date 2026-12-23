@@ -105,11 +105,21 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
        %{bin: bin, work: work, core: core} do
     start_supervised!({Helyx.Transport.WebSocket, core: core, port: 0})
     tools = [%{name: "read", description: "Reads.", parameters: %{"type" => "object"}}]
-    turn(bin, 1, 1, begin())
+
+    init_with_cmds =
+      init()
+      |> JSON.decode!()
+      |> Map.merge(%{"slash_commands" => ["compact", "review-pr"], "skills" => ["ship"]})
+      |> JSON.encode!()
+
+    turn(bin, 1, 1, [lifecycle("queued"), lifecycle("started"), init_with_cmds])
 
     {:ok, state} = ClaudeCode.init("haiku", tools, cwd: work, core: core)
     {_from, _actions, state} = request(state, user_turn())
     state = settle(ClaudeCode, state, &(&1.turn.phase == :started))
+
+    assert Enum.map(Helyx.MCPServer.commands(core, "claude-code", work), & &1["name"]) ==
+             ["compact", "review-pr", "ship"]
 
     ["--mcp-config=" <> config] =
       Enum.filter(args(bin, 1), &String.starts_with?(&1, "--mcp-config"))

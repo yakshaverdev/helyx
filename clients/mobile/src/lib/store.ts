@@ -11,6 +11,7 @@
 // store, timers) are injected, so the tests run it in Node.
 
 import { createContext, useContext, useSyncExternalStore } from "react";
+import { parseSlashCommands, type SlashCommand } from "../../../shared/commands";
 import { threadsOf, type Thread } from "./attention";
 import { startSessionFrom, type Bridge } from "./bridge";
 import { EMPTY_MODEL_MEMORY, parseModelMemory, togglePin, touchRecent, type ModelMemory } from "./models";
@@ -75,6 +76,8 @@ export interface AppState {
   dictating: string | null;
   /** The effort that the phone last set for each session; the snapshot does not carry it. */
   efforts: { [session: string]: string | null };
+  /** Discovered slash commands and skills for the active thread's folder and provider. */
+  commands: SlashCommand[];
 }
 
 export interface StoreDeps {
@@ -139,6 +142,14 @@ export class Store {
   private replyListeners = new Set<(snapshot: Snapshot) => void>();
   private resets = new Set<(scope: ResetScope) => void>();
   private turnEndListeners = new Set<(session: string) => void>();
+  private commandsSend: number | null = null;
+  private commandsKey: string | null = null;
+  private commandsSeq = 0;
+  private connectionGen = 0;
+  private commandsPendingIds = 0;
+  private commandsSends = new Set<number>();
+  private earlyCommandReplies = new Map<number, string>();
+  private earlyOutcomes = new Map<number, { type: "ok" } | { type: "failed"; reason: string }>();
 
   constructor(deps: StoreDeps) {
     this.deps = {
@@ -166,6 +177,7 @@ export class Store {
       appearance: "system",
       dictating: null,
       efforts: {},
+      commands: [],
     };
   }
 
@@ -239,6 +251,16 @@ export class Store {
 
   /** Tells each product of a reset. A new connection counts its sends again: no request of the connection before is open. */
   private reset(scope: ResetScope) {
+    this.commandsSend = null;
+    this.commandsKey = null;
+    this.commandsSeq += 1;
+    this.earlyCommandReplies.clear();
+    if (scope === "connection") {
+      this.connectionGen += 1;
+      this.commandsSends.clear();
+      this.earlyOutcomes.clear();
+    }
+    if (this.state.commands.length > 0) this.state = { ...this.state, commands: [] };
     this.resets.forEach((l) => l(scope));
   }
 
@@ -432,7 +454,24 @@ export class Store {
       }
       const sent = pending.find((p) => p.send === send);
       if (!sent) {
-        if (outcome.type === "failed" && session === undefined) this.showToast(outcome.reason, false);
+        if (this.commandsSends.has(send)) {
+          if (outcome.type !== "pending") {
+            this.commandsSends.delete(send);
+            if (outcome.type === "failed" && send === this.commandsSend) this.commandsSend = null;
+          }
+          continue;
+        }
+        if (session === undefined && outcome.type !== "pending") {
+          if (this.commandsPendingIds > 0) {
+            this.earlyOutcomes.set(send, outcome);
+            if (this.earlyOutcomes.size > 32) {
+              const oldest = this.earlyOutcomes.keys().next().value;
+              if (oldest !== undefined) this.earlyOutcomes.delete(oldest);
+            }
+          } else if (outcome.type === "failed") {
+            this.showToast(outcome.reason, false);
+          }
+        }
         continue;
       }
       if (outcome.type === "pending") continue;
@@ -478,6 +517,19 @@ export class Store {
           patch.dictating = null;
           break;
         }
+        case "custom":
+          if (reply.op === "commands.list") {
+            if (reply.send === this.commandsSend) {
+              patch.commands = parseCommandsJson(reply.json);
+            } else if (this.commandsPendingIds > 0) {
+              this.earlyCommandReplies.set(reply.send, reply.json);
+              if (this.earlyCommandReplies.size > 8) {
+                const oldest = this.earlyCommandReplies.keys().next().value;
+                if (oldest !== undefined) this.earlyCommandReplies.delete(oldest);
+              }
+            }
+          }
+          break;
       }
     }
   }
@@ -637,6 +689,46 @@ export class Store {
     await this.deps.bridge.searchSessions(query, null, 20).catch(() => {});
   }
 
+  /** Fetches slash commands and skills for `(cwd, provider)`; older servers fail silently. */
+  async loadCommands(cwd: string | null, provider: string | null): Promise<void> {
+    if (this.state.phase !== "ready") return;
+    const key = `${cwd ?? ""}\0${provider ?? ""}`;
+    if (this.commandsKey !== key) {
+      this.commandsKey = key;
+      this.commandsSend = null;
+      if (this.state.commands.length > 0) this.set({ commands: [] });
+    }
+    const conn = this.connectionGen;
+    const req = ++this.commandsSeq;
+    const params: { cwd?: string; provider?: string } = {};
+    if (cwd) params.cwd = cwd;
+    if (provider) params.provider = provider;
+    this.commandsPendingIds += 1;
+    try {
+      const send = await this.deps.bridge.invokeOp("commands.list", JSON.stringify(params));
+      if (conn !== this.connectionGen) return;
+      const settled = this.earlyOutcomes.get(send);
+      if (settled !== undefined) this.earlyOutcomes.delete(send);
+      else this.commandsSends.add(send);
+      const early = this.earlyCommandReplies.get(send);
+      if (early !== undefined) this.earlyCommandReplies.delete(send);
+      if (req !== this.commandsSeq || settled?.type === "failed") return;
+      this.commandsSend = send;
+      if (early !== undefined) this.set({ commands: parseCommandsJson(early) });
+    } catch {
+      // Older server or disconnected transport: keep empty list without toasting.
+    } finally {
+      this.commandsPendingIds = Math.max(0, this.commandsPendingIds - 1);
+      if (this.commandsPendingIds === 0 && this.earlyOutcomes.size > 0) {
+        const leftover = [...this.earlyOutcomes.values()];
+        this.earlyOutcomes.clear();
+        for (const outcome of leftover) {
+          if (outcome.type === "failed") this.showToast(outcome.reason, false);
+        }
+      }
+    }
+  }
+
   /** Sends recorded audio for a transcript; the text lands in the draft of `session`. */
   async transcribe(session: string, audioBase64: string, mime: string, thenSend = false): Promise<void> {
     this.sendAfterTranscript = thenSend;
@@ -734,6 +826,15 @@ export class Store {
   setAppearance(appearance: Appearance): void {
     this.set({ appearance });
     this.deps.storage.set(APPEARANCE_KEY, appearance).catch(() => {});
+  }
+}
+
+function parseCommandsJson(json: string): SlashCommand[] {
+  try {
+    const parsed = JSON.parse(json) as { commands?: unknown };
+    return parseSlashCommands(parsed?.commands);
+  } catch {
+    return [];
   }
 }
 

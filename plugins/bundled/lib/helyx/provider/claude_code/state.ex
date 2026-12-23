@@ -2,6 +2,7 @@ defmodule Helyx.Provider.ClaudeCode.State do
   @moduledoc false
   @enforce_keys [:exe, :model, :cwd]
   defstruct [
+    :core,
     :exe,
     :model,
     :cwd,

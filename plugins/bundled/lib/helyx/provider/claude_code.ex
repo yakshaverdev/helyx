@@ -46,6 +46,7 @@ defmodule Helyx.Provider.ClaudeCode do
          {:ok, options, resume} <- Program.resume(opts, tools),
          {:ok, exe} <- HarnessIO.find("claude") do
       state = %State{
+        core: opts[:core],
         exe: exe,
         model: model,
         cwd: Keyword.fetch!(opts, :cwd),
@@ -244,6 +245,14 @@ defmodule Helyx.Provider.ClaudeCode do
     caps = if is_list(init["capabilities"]), do: init["capabilities"], else: []
     missing = @required_caps -- caps
     state = %{state | init?: true, notified?: false}
+
+    raw_commands =
+      if(is_list(init["slash_commands"]), do: init["slash_commands"], else: []) ++
+        if(is_list(init["skills"]), do: init["skills"], else: [])
+
+    if raw_commands != [] do
+      Helyx.SlashCommands.record(state.core, id(), state.cwd, raw_commands)
+    end
 
     cond do
       missing != [] ->

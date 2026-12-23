@@ -4,8 +4,9 @@
 // runs and the field has no focus, the edge is ultramarine and an empty Send
 // is Stop. A long press on Send while a turn runs queues a follow-up.
 
-import { useState } from "react";
-import { Pressable, TextInput, View } from "react-native";
+import { useMemo, useState } from "react";
+import { Pressable, ScrollView, TextInput, View } from "react-native";
+import { applySlashCommand, filterSlashCommands, slashQuery, type SlashCommand } from "../../../shared/commands";
 import { formatDuration } from "../lib/attention";
 import { haptic } from "../lib/haptics";
 import { splitRef } from "../lib/models";
@@ -34,6 +35,8 @@ export interface ComposerProps {
   onOpenModel: () => void;
   /** A voice transcript of this composer is on its way. */
   dictating: boolean;
+  /** Slash commands and skills available for `/` autocomplete. */
+  commands?: SlashCommand[];
 }
 
 export function Composer(props: ComposerProps) {
@@ -46,6 +49,11 @@ export function Composer(props: ComposerProps) {
   const { session, draft, running, askOpen } = props;
   const hasText = draft.trim().length > 0;
   const dictating = props.dictating;
+  const query = askOpen ? null : slashQuery(draft);
+  const slashMatches = useMemo(
+    () => (query !== null ? filterSlashCommands(props.commands ?? [], query) : []),
+    [query, props.commands],
+  );
 
   const edge = focus ? c.youLine : running ? c.agentLine : c.line;
   const placeholder = askOpen ? "Tell Helyx what to do instead" : running ? "Steer this turn, or queue a follow-up" : "Tell Helyx what to do";
@@ -83,6 +91,46 @@ export function Composer(props: ComposerProps) {
 
   return (
     <View style={[{ backgroundColor: c.float, borderRadius: radius.float, borderWidth: 1, borderColor: edge, marginHorizontal: 12, paddingTop: 8 }, composerShadow]}>
+      {slashMatches.length > 0 ? (
+        <ScrollView
+          keyboardShouldPersistTaps="always"
+          style={{ maxHeight: 180, borderBottomWidth: 1, borderBottomColor: c.rule, marginBottom: 4 }}
+          accessibilityLabel="Slash commands"
+        >
+          {slashMatches.map((cmd) => (
+            <Pressable
+              key={cmd.name}
+              accessibilityRole="button"
+              accessibilityLabel={`Insert /${cmd.name}`}
+              onPress={() => {
+                haptic.light();
+                store.setDraft(session, applySlashCommand(cmd));
+              }}
+              style={({ pressed }) => ({
+                minHeight: TOUCH,
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                backgroundColor: pressed ? c.hoverF : "transparent",
+              })}
+            >
+              <T variant="mono" style={{ fontSize: 13 }}>
+                /{cmd.name}
+              </T>
+              {cmd.hint ? (
+                <T variant="mono" tone="ink3" style={{ fontSize: 11.5 }}>
+                  {cmd.hint}
+                </T>
+              ) : null}
+              <T variant="meta" tone="ink3" numberOfLines={1} style={{ flex: 1 }}>
+                {cmd.description}
+              </T>
+            </Pressable>
+          ))}
+        </ScrollView>
+      ) : null}
       <TextInput
         value={draft}
         onChangeText={(t) => store.setDraft(session, t)}

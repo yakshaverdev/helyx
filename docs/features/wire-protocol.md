@@ -67,6 +67,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 |---|---|---|---|
 | `sessions.live` | `{}` | `{sessions: [live_session]}`, at most 64 | |
 | `providers.list` | `{}` | `{providers: [provider]}`: the provider plugins of the Core, in registration order. `kind` is `"api"` or `"harness"`; `available` is a local check only (the key variable is set, or the program of the harness and perl are on PATH), with no model call; `models` are the model ids of the cached models.dev catalog of the provider, sorted, and `[]` for a harness or a provider with no catalog; `model_info` has one `model_info` for each of `models`, in the same order: `billing` is `"subscription"` for a harness (the plan of its login) and `"api"` for an API provider, `context_window` is that of the catalog or null, and `effort_levels` are the efforts that `start` and `set_model` take for the model, `[]` for none, with `default_effort` the one the provider uses with no effort (null with none). A server of protocol 17 before `model_info` sends no such key | `bad_params` |
+| `commands.list` | `{cwd?, provider?}`: `cwd` is an existing absolute folder, or absent for user-home entries only; `provider` is a provider id, or absent for shared skills only | `{commands: [slash_command]}`: sorted list of slash commands and skills discovered on disk (shared `.agents/skills`, provider-specific command/skill folders) merged with runtime commands advertised by a running harness for `(provider, cwd)` (`Helyx.SlashCommands`) | `bad_params`, `invalid_cwd` |
 | `sessions.saved` | `{cwd?, after?, limit?}`: `cwd` is a folder, or absent for every folder; `after` is the `next` of the page before; `limit` from 1 to 256, default 50 | `{items: [saved_session], next}`, newest first; `next` is null on the last page | `bad_params` |
 | `sessions.search` | `{query, cwd?, limit?}`: `query` is 1 to 1,000 bytes with at least one word; every word must appear in the text of a user or assistant message (SQLite FTS5, `Helyx.Store.search/3`); `cwd` is a folder, or absent for every folder; `limit` from 1 to 100, default 20 | `{items: [search_hit]}`: saved top-level sessions, best match first, one per session. A Hub applies read access before the limit | `bad_params`, `invalid_cwd` |
 | `session.aside` | `{session, text, model?}`: a `/btw` side question, at most 65,536 bytes; `model` is a model ref (default: the model of the session), of a provider that is not a harness | `{text}`: the answer of one `Helyx.UtilityModel` call on the saved transcript of the session (`Helyx.Aside`). A running turn goes on, and the transcript does not change | `session_not_found`, `text_too_large`, `invalid_model_ref`, `unknown_provider`, `failed`, and under a Hub `forbidden` |
@@ -239,7 +240,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "too_many_links" | "no_public_listener" | "dirty_worktree"
            | "unavailable"
 
-op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" | "subscribe"
+op = "sessions.live" | "providers.list" | "commands.list" | "sessions.saved" | "start" | "resume" | "subscribe"
    | "unsubscribe" | "history" | "prompt" | "steer" | "follow_up"
    | "abort" | "set_model" | "set_mode" | "compact" | "stop" | "answer"
    | "pair.create" | "pair.revoke" | "pair.list"
@@ -262,6 +263,7 @@ op = "sessions.live" | "providers.list" | "sessions.saved" | "start" | "resume" 
 
 params.sessions.live   = {}
 params.providers.list  = {}
+params.commands.list   = {cwd?: string, provider?: string}
 params.sessions.saved  = {cwd?: string, after?: string, limit?: int}
 params.start           = {cwd: string, model?: string, effort?: string,
                           worktree?: {branch: string, base?: string,
@@ -346,6 +348,7 @@ params.session.handoff      = {session: string, goal?: string, model?: string}
 
 result.sessions.live  = {sessions: [live_session]}
 result.providers.list = {providers: [provider]}
+result.commands.list  = {commands: [slash_command]}
 result.sessions.saved = {items: [saved_session], next: string | null}
 result.start          = {session: string, worktree?: {path: string, branch: string}}
 result.resume         = {session: string}
@@ -401,6 +404,8 @@ saved_session = {id: string, cwd: string, model: string, mtime: int, prompt: str
 search_hit    = {id: string, cwd: string, model: string, mtime: int, snippet: string}
 provider      = {id: string, kind: "api" | "harness", available: bool, models: [string],
                  model_info?: [model_info]}
+slash_command = {name: string, description: string, hint?: string,
+                 source: "skill" | "command" | "harness"}
 model_info    = {id: string, display_name: string, billing: "subscription" | "api",
                  context_window: int | null, effort_levels: [string],
                  default_effort: string | null}
@@ -563,7 +568,7 @@ What this doc does not pin down for an implementation that does not run on the B
 21. **Protocol 14** (#956, `docs/features/pairing.md`). Protocol 15 adds the client kind of a link and of the pairing: the field `client` of `hello`, the kind `"client"` in the params of `pair.create` and `pair.revoke` and in the shape `peer`. A paired client acts as the default owner of the Hub. Nothing else changes. A client of protocol 14 gets `refused` and the close `4426`, and the fixtures name protocol 15.
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
 23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17. Protocol 17 later adds, with no new number, fields that a client may ignore or leave out: `model_info` of `provider`, the `effort` param of `start` and `set_model`, and the `icon` of a Hub project; and the operations `voice.synthesize`, `push.register`, `push.unregister`, `files.tree`, and `files.read` (#984, #985), and the local wall-clock rule of a Hub schedule, `timezone`, `local_time`, and `weekdays` (#915), which a server before them answers with `unknown_op` and `bad_params`.
-24. **Protocol 17** (2026-12-20, ADR 0016 §2 retirement). Protocol 18 removes the retired ADR 0012 remote-hands runner wire surface: `role: "hands"`, `runner` in `hello`, peer kind `"hands"` in `pair.create`, `pair.revoke`, and `peer`, and the `hands.register` / `hands.live` lease protocol. A client of protocol 17 gets `refused` and close `4426`, and the fixtures name protocol 18.
+24. **Protocol 17** (2026-12-20, ADR 0016 §2 retirement). Protocol 18 removes the retired ADR 0012 remote-hands runner wire surface: `role: "hands"`, `runner` in `hello`, peer kind `"hands"` in `pair.create`, `pair.revoke`, and `peer`, and the `hands.register` / `hands.live` lease protocol. A client of protocol 17 gets `refused` and close `4426`, and the fixtures name protocol 18. Protocol 18 later adds, with no new number, `commands.list` with `slash_command`, which an older server answers with `unknown_op`.
 
 ## Bounds
 

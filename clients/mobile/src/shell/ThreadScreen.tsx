@@ -72,6 +72,14 @@ export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
   const modelRef = session?.model ?? thread?.model ?? null;
   const model = findModel(catalog, modelRef);
   const effort = state.efforts[id] ?? model?.defaultEffort ?? null;
+  const connected = state.snapshot.line === "connected";
+  const commandCwd = thread?.cwd ?? null;
+  const commandProvider = model?.provider ?? null;
+
+  useEffect(() => {
+    if (!connected || running) return;
+    void store.loadCommands(commandCwd, commandProvider);
+  }, [store, id, connected, commandCwd, commandProvider, running]);
   const usage = session?.usage;
   const contextPercent = usage?.contextTokens && usage.contextWindow ? Math.round((usage.contextTokens / usage.contextWindow) * 100) : null;
 
@@ -195,6 +203,7 @@ export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
               contextPercent={contextPercent}
               onOpenModel={() => setSheet({ kind: "model" })}
               dictating={state.dictating === id}
+              commands={state.commands}
             />
             {Strip && !ask ? <Strip ctx={ctx} /> : <View style={{ height: 8 }} />}
           </View>

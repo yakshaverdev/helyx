@@ -17,6 +17,7 @@ defmodule Helyx.MCPServer do
   @protocol "2025-06-18"
   @versions ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
   @max_body 1_048_576
+  @max_command_entries 64
 
   # Bundled coding/loop tools for direct API providers whose capabilities are already
   # provided natively by connected CLI harnesses. Omitting them from `/mcp` avoids
@@ -107,30 +108,67 @@ defmodule Helyx.MCPServer do
     end
   end
 
+  @doc false
+  @spec put_commands(Helyx.Core.name() | nil, String.t(), String.t(), [map()]) :: :ok
+  def put_commands(nil, _provider, _cwd, _commands), do: :ok
+
+  def put_commands(core, provider, cwd, commands)
+      when is_binary(provider) and is_binary(cwd) and is_list(commands) do
+    GenServer.call(name(core), {:put_commands, {:commands, provider, Path.expand(cwd)}, commands})
+  catch
+    :exit, _reason -> :ok
+  end
+
+  @doc false
+  @spec commands(Helyx.Core.name() | nil, String.t(), String.t()) :: [map()]
+  def commands(nil, _provider, _cwd), do: []
+
+  def commands(core, provider, cwd) when is_binary(provider) and is_binary(cwd) do
+    case :ets.lookup(name(core), {:commands, provider, Path.expand(cwd)}) do
+      [{_key, list}] when is_list(list) -> list
+      _ -> []
+    end
+  rescue
+    ArgumentError -> []
+  end
+
   @impl GenServer
   def init({core, url}) do
     table = name(core)
 
     if is_binary(url), do: :ets.insert(table, {:url, url})
 
-    grants =
-      Enum.reduce(:ets.tab2list(table), %{}, fn
-        {hash, pid, _tools}, acc when is_binary(hash) and is_pid(pid) ->
+    {grants, command_keys} =
+      Enum.reduce(:ets.tab2list(table), {%{}, []}, fn
+        {hash, pid, _tools}, {acc, keys} when is_binary(hash) and is_pid(pid) ->
           if Process.alive?(pid) do
-            Map.put(acc, Process.monitor(pid), hash)
+            {Map.put(acc, Process.monitor(pid), hash), keys}
           else
             :ets.delete(table, hash)
-            acc
+            {acc, keys}
           end
 
-        _other, acc ->
-          acc
+        {{:commands, _provider, _cwd} = key, _list}, {acc, keys} ->
+          {acc, [key | keys]}
+
+        _other, pair ->
+          pair
       end)
 
-    {:ok, %{table: table, grants: grants}}
+    {:ok, %{table: table, grants: grants, command_keys: Enum.reverse(command_keys)}}
   end
 
   @impl GenServer
+  def handle_call({:put_commands, key, commands}, _from, state) do
+    :ets.insert(state.table, {key, commands})
+    keys = [key | Enum.reject(state.command_keys, &(&1 == key))]
+
+    {kept, dropped} = Enum.split(keys, @max_command_entries)
+    Enum.each(dropped, &:ets.delete(state.table, &1))
+
+    {:reply, :ok, %{state | command_keys: kept}}
+  end
+
   def handle_call({:grant, pid, tools}, _from, state) do
     case :ets.lookup(state.table, :url) do
       [{:url, url}] ->

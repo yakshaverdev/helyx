@@ -78,6 +78,7 @@ defmodule Helyx.Provider.ClaudeCode.Program do
     if state.stream.port, do: HarnessIO.stop(state)
 
     keep = [
+      core: state.core,
       exe: state.exe,
       model: state.model,
       cwd: state.cwd,
