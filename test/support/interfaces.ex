@@ -238,11 +238,12 @@ defmodule Helyx.Test.Provider do
   def stream("serial", %Helyx.Context{messages: messages}, _opts),
     do: echo_after(messages, slow_calls([{"1", 60}, {"2", 30}, {"3", 0}]))
 
+  # Spawn gate_ask before slow_release so hands never block in release/3 before starting gate_ask.
   def stream("release_ask." <> gate, %Helyx.Context{messages: messages}, _opts),
     do:
       echo_after(messages, [
-        call("c1", "slow_release", %{"gate" => gate}),
         call("a1", "gate_ask", %{"gate" => gate}),
+        call("c1", "slow_release", %{"gate" => gate}),
         @tool_use
       ])
 

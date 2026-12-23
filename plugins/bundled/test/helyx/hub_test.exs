@@ -228,19 +228,24 @@ defmodule Helyx.HubTest do
 
   test "admission bound: 1,023 passes, 1,024 returns :busy", %{tmp_dir: dir} do
     hub = start_hub(dir)
+    assert {:ok, [%{name: "owner"}]} = Hub.users(hub)
     :erlang.suspend_process(hub)
-    for _ <- 1..1_023, do: send(hub, :filler)
-    task = Task.async(fn -> Hub.add_user(hub, "ann") end)
-    wait_queue(hub, 1_024)
 
-    assert Hub.add_user(hub, "bob") == {:error, :busy}
-    assert Process.info(hub, :message_queue_len) == {:message_queue_len, 1_024}
+    task =
+      try do
+        # Use a handled no-op message so resuming does not stall logging 1,023 unexpected messages.
+        for _ <- 1..1_023, do: send(hub, :rewatch_feed)
+        task = Task.async(fn -> Hub.add_user(hub, "ann") end)
+        wait_queue(hub, 1_024)
 
-    ExUnit.CaptureLog.capture_log(fn ->
-      :erlang.resume_process(hub)
-      assert {:ok, %{name: "ann"}} = Task.await(task)
-    end)
+        assert Hub.add_user(hub, "bob") == {:error, :busy}
+        assert Process.info(hub, :message_queue_len) == {:message_queue_len, 1_024}
+        task
+      after
+        :erlang.resume_process(hub)
+      end
 
+    assert {:ok, %{name: "ann"}} = Task.await(task)
     assert {:ok, [%{name: "ann"}, %{name: "owner"}]} = Hub.users(hub)
   end
 

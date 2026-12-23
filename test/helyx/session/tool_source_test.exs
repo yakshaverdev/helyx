@@ -520,7 +520,16 @@ defmodule Helyx.Session.ToolSourceTest do
     # The hands release in their own process; the end of the source and the
     # call wait behind it, in that order.
     {_ref, _blocker, release} = hold_release(src)
+    monitor = Process.monitor(src)
     Process.exit(src, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^src, :killed}
+    src_hands = hands(session)
+
+    await(
+      fn -> Enum.any?(mailbox(src_hands), &match?({:DOWN, _, :process, ^src, :killed}, &1)) end,
+      "hands to queue :DOWN"
+    )
+
     assert finish_blocked_call(session, release) == "#{ran}|unknown tool: g__echo"
     assert_receive {:released, :slow, :deliver}
     stop(session, ref)
@@ -534,6 +543,13 @@ defmodule Helyx.Session.ToolSourceTest do
     monitor = Process.monitor(a)
     Process.exit(a, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^a, :killed}
+    two_hands = hands(session)
+
+    await(
+      fn -> Enum.any?(mailbox(two_hands), &match?({:DOWN, _, :process, ^a, :killed}, &1)) end,
+      "hands to queue :DOWN"
+    )
+
     assert :ok = put(b, "b", [entry("b__one")])
     assert finish_blocked_call(session, release) == "#{ran_a}|unknown tool: a__echo"
   end
