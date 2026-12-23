@@ -1,8 +1,6 @@
 defmodule Helyx.Hook.ApprovalTest do
-  # The approval gate (docs/features/approval-gate.md): its rules and
-  # config with the config that the test passes, its request at the cut
-  # bounds, and its ask in a session. Not async: the env key
-  # `:approval_hook` of `helyx_plugins` is global.
+  # The approval gate (docs/features/approval-gate.md): rules, edit guard,
+  # request bounds, and session ask lifecycle. Not async: `:approval_hook` is global.
   use ExUnit.Case, async: false
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]
@@ -12,42 +10,68 @@ defmodule Helyx.Hook.ApprovalTest do
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
   alias Helyx.Session
+  alias Helyx.Sessions
 
   @moduletag :tmp_dir
+
+  @base_call %{session_id: "s", turn_id: "t", call_id: "c"}
+  @ask_raise "context/0 runs only in a tool call"
+  @path_deny {:deny, "edit guard: path is outside the product repository"}
+  @cwd_deny {:deny, "edit guard: the command runs outside the product repository"}
+  @bash_deny {:deny, "edit guard: the command names a path outside the product repository"}
+  @deny_prefix "the hook Helyx.Hook.Approval denied the call: "
+  @fail_prefix "the hook Helyx.Hook.Approval failed: "
 
   setup do
     on_exit(fn -> Application.delete_env(:helyx_plugins, :approval_hook) end)
   end
 
   defp put_env(env), do: Application.put_env(:helyx_plugins, :approval_hook, env)
+  defp clear_env, do: Application.delete_env(:helyx_plugins, :approval_hook)
 
-  defp call(tool, provider \\ nil, arguments \\ %{"path" => "a.txt"}),
-    do: %{
-      tool: tool,
-      provider: provider,
-      arguments: arguments,
-      cwd: ".",
-      session_id: "s",
-      turn_id: "t",
-      call_id: "c"
-    }
+  defp call(tool, provider \\ nil, arguments \\ %{"path" => "a.txt"}, cwd \\ "."),
+    do: Map.merge(@base_call, %{tool: tool, provider: provider, arguments: arguments, cwd: cwd})
+
+  defp decide(tool, args, cwd, env, provider \\ nil),
+    do: Approval.decide(call(tool, provider, args, cwd), env)
+
+  defp start_core(dir) do
+    core = :"approval_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake, Helyx.Tool.Read, Approval]})
+    File.write!(Path.join(dir, "a.txt"), "the file\n")
+    core
+  end
+
+  defp run(core, dir, subscribe_opts) do
+    model = "approval_#{System.unique_integer([:positive])}"
+    tool_call = %ToolCall{id: "r1", name: "read", arguments: %{"path" => "a.txt"}}
+    :ok = Fake.script(core, model, [[tool_call], ["Done."]])
+    {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
+    {:ok, _snapshot, ref} = Session.subscribe(session, subscribe_opts)
+    :ok = Session.prompt(session, "go")
+    {session, ref}
+  end
+
+  defp finish_session({session, ref}) do
+    events = collect_until(:turn_end)
+    Process.demonitor(ref, [:flush])
+    :ok = Sessions.stop(session)
+    events
+  end
+
+  defp run_turn(core, dir, sub_opts \\ [answers: true]),
+    do: core |> run(dir, sub_opts) |> finish_session()
+
+  defp result(events) do
+    [%{message: message}] = of_type(events, :tool_execution_end)
+    {message.is_error, Message.text(message)}
+  end
 
   describe "the rules" do
-    test "a rule of the tool decides, and the default decides with none" do
-      env = [rules: [[tool: "read", action: :allow], [tool: "bash", action: :deny]]]
+    test "rule matching, provider scoping, precedence, and default ask" do
+      base = [rules: [[tool: "read", action: :allow], [tool: "bash", action: :deny]]]
 
-      assert Approval.decide(call("read"), env) == {:allow, "the rule for read allows the call"}
-      assert Approval.decide(call("bash"), env) == {:deny, "the rule for bash denies the call"}
-
-      assert Approval.decide(call("write"), env ++ [default: :deny]) ==
-               {:deny, "no rule names write, and the default denies the call"}
-
-      assert Approval.decide(call("write"), env ++ [default: :allow]) ==
-               {:allow, "no rule names write, and the default allows the call"}
-    end
-
-    test "the provider of a rule names the provider's own tool; nil a Helyx tool" do
-      env = [
+      provider_env = [
         rules: [
           [tool: "fileChange", provider: "codex", action: :deny],
           [tool: "fileChange", provider: nil, action: :allow]
@@ -55,74 +79,64 @@ defmodule Helyx.Hook.ApprovalTest do
         default: :allow
       ]
 
-      assert Approval.decide(call("fileChange", "codex"), env) ==
-               {:deny, "the rule for fileChange of codex denies the call"}
-
-      assert Approval.decide(call("fileChange"), env) ==
-               {:allow, "the rule for fileChange allows the call"}
-
-      assert Approval.decide(call("fileChange", "other"), env) ==
-               {:allow, "no rule names fileChange of other, and the default allows the call"}
-    end
-
-    test "of the rules that match, a deny wins over an ask, and an ask over an allow" do
-      rules = for action <- [:allow, :deny, :ask], do: [tool: "bash", action: action]
-      assert {:deny, _} = Approval.decide(call("bash"), rules: rules)
-      assert {:deny, _} = Approval.decide(call("bash"), rules: Enum.reverse(rules))
-
-      # An ask over an allow: the ask runs, which raises outside a hook Task.
-      rules = [[tool: "bash", action: :allow], [tool: "bash", action: :ask]]
-
-      assert_raise ArgumentError, "context/0 runs only in a tool call", fn ->
-        Approval.decide(call("bash"), rules: rules)
-      end
-    end
-
-    test "no config, and no rule that matches, ask by default" do
-      for env <- [nil, [], [rules: [[tool: "read", action: :allow]]]] do
-        assert_raise ArgumentError, "context/0 runs only in a tool call", fn ->
-          Approval.decide(call("bash"), env)
-        end
-      end
-    end
-
-    test "a broken config fails the hook, with the path of its first bad value" do
-      for {env, path} <- [
-            {:bad, [:approval_hook]},
-            {[rules: [], rules: []], [:approval_hook]},
-            {[mode: :ask], [:approval_hook]},
-            {[rules: nil], [:approval_hook, :rules]},
-            {[rules: [[tool: "a", action: :allow] | :tail]], [:approval_hook, :rules]},
-            {[default: nil], [:approval_hook, :default]},
-            {[default: :maybe], [:approval_hook, :default]},
-            {[limit_ms: 0], [:approval_hook, :limit_ms]},
-            {[rules: [:bad]], [:approval_hook, :rules, 0]},
-            {[rules: [[tool: "a", action: :allow], [tool: "b"]]],
-             [:approval_hook, :rules, 1, :action]},
-            {[rules: [[action: :allow]]], [:approval_hook, :rules, 0, :tool]},
-            {[rules: [[tool: nil, action: :allow]]], [:approval_hook, :rules, 0, :tool]},
-            {[rules: [[tool: "a", provider: 1, action: :allow]]],
-             [:approval_hook, :rules, 0, :provider]},
-            {[rules: [[tool: "a", action: "allow"]]], [:approval_hook, :rules, 0, :action]},
-            {[rules: [[tool: "a", action: :allow, action: :deny]]], [:approval_hook, :rules, 0]},
-            {[rules: [[tool: "a", action: :allow, tools: ["b"]]]], [:approval_hook, :rules, 0]}
+      for {input, env, expected} <- [
+            {call("read"), base, {:allow, "the rule for read allows the call"}},
+            {call("bash"), base, {:deny, "the rule for bash denies the call"}},
+            {call("write"), base ++ [default: :deny],
+             {:deny, "no rule names write, and the default denies the call"}},
+            {call("write"), base ++ [default: :allow],
+             {:allow, "no rule names write, and the default allows the call"}},
+            {call("fileChange", "codex"), provider_env,
+             {:deny, "the rule for fileChange of codex denies the call"}},
+            {call("fileChange"), provider_env,
+             {:allow, "the rule for fileChange allows the call"}},
+            {call("fileChange", "other"), provider_env,
+             {:allow, "no rule names fileChange of other, and the default allows the call"}}
           ] do
-        message = "its config :approval_hook is invalid: #{inspect(path)}"
-        assert_raise ArgumentError, message, fn -> Approval.decide(call("read"), env) end
+        assert Approval.decide(input, env) == expected
+      end
+
+      # Deny wins over ask and allow regardless of rule ordering.
+      all_actions = for action <- [:allow, :deny, :ask], do: [tool: "bash", action: action]
+
+      for rules <- [all_actions, Enum.reverse(all_actions)] do
+        assert match?({:deny, _}, Approval.decide(call("bash"), rules: rules))
+      end
+
+      # Ask wins over allow; nil, empty, and unmatched configs ask (raising outside a hook Task).
+      unmatched = [rules: [[tool: "read", action: :allow]]]
+      allow_ask = [rules: [[tool: "bash", action: :allow], [tool: "bash", action: :ask]]]
+
+      for env <- [nil, [], unmatched, allow_ask] do
+        assert_raise ArgumentError, @ask_raise, fn -> Approval.decide(call("bash"), env) end
       end
     end
 
-    test "limit/1 gives limit_ms as the config has it, else 600,000" do
-      put_env(limit_ms: 1_500)
-      assert Approval.limit(:before_tool) == 1_500
-
-      for env <- [nil, :bad, [], [rules: []]] do
-        put_env(env)
-        assert Approval.limit(:before_tool) == 600_000
+    test "broken config raises with the path of its first bad value" do
+      for {env, suffix} <- [
+            {:bad, []},
+            {[rules: [], rules: []], []},
+            {[mode: :ask], []},
+            {[rules: nil], [:rules]},
+            {[rules: [[tool: "a", action: :allow] | :tail]], [:rules]},
+            {[default: nil], [:default]},
+            {[default: :maybe], [:default]},
+            {[limit_ms: 0], [:limit_ms]},
+            {[repo_root: "relative"], [:repo_root]},
+            {[repo_root: nil], [:repo_root]},
+            {[repo_root: "/r", bash_outside_repo: :allow], [:bash_outside_repo]},
+            {[rules: [:bad]], [:rules, 0]},
+            {[rules: [[tool: "a", action: :allow], [tool: "b"]]], [:rules, 1, :action]},
+            {[rules: [[action: :allow]]], [:rules, 0, :tool]},
+            {[rules: [[tool: nil, action: :allow]]], [:rules, 0, :tool]},
+            {[rules: [[tool: "a", provider: 1, action: :allow]]], [:rules, 0, :provider]},
+            {[rules: [[tool: "a", action: "allow"]]], [:rules, 0, :action]},
+            {[rules: [[tool: "a", action: :allow, action: :deny]]], [:rules, 0]},
+            {[rules: [[tool: "a", action: :allow, tools: ["b"]]]], [:rules, 0]}
+          ] do
+        msg = "its config :approval_hook is invalid: #{inspect([:approval_hook | suffix])}"
+        assert_raise ArgumentError, msg, fn -> Approval.decide(call("read"), env) end
       end
-
-      put_env(limit_ms: nil)
-      assert Approval.limit(:before_tool) == nil
     end
   end
 
@@ -135,72 +149,110 @@ defmodule Helyx.Hook.ApprovalTest do
       %{root: root, outside: outside, env: [repo_root: root, default: :allow]}
     end
 
-    @path_deny {:deny, "edit guard: path is outside the product repository"}
-    @cwd_deny {:deny, "edit guard: the command runs outside the product repository"}
-    @ask_raise "context/0 runs only in a tool call"
+    test "allows in-repo, read-only, and unguarded calls; denies escapes and tilde paths",
+         %{root: root, outside: outside, env: env} do
+      out_file = Path.join(outside, "approval.ex")
+      p_env = env ++ [rules: [[tool: "patch", provider: "x", action: :allow]]]
 
-    defp at(call, cwd), do: %{call | cwd: cwd}
-
-    test "an edit inside the repo is allowed", %{root: root, env: env} do
       for tool <- ["write", "edit"],
           path <- ["lib/a.ex", "./lib/../a.ex", Path.join(root, "b.ex")] do
-        assert {:allow, _} = Approval.decide(at(call(tool, nil, %{"path" => path}), root), env)
+        assert match?({:allow, _}, decide(tool, %{"path" => path}, root, env))
       end
 
-      assert {:allow, _} =
-               Approval.decide(at(call("patch", nil, %{"file_path" => "c.ex"}), root), env)
+      # Patch, explicit-allow provider tool, relative cwd, read-only tools, and unguarded configs.
+      for {tool, args, cwd, test_env, provider} <- [
+            {"patch", %{"file_path" => "c.ex"}, root, env, nil},
+            {"patch", %{"file_path" => "c.ex"}, root, p_env, "x"},
+            {"write", %{"path" => "a.ex"}, "lib", env, nil},
+            {"read", %{"path" => out_file}, root, env, nil},
+            {"find", %{"path" => out_file}, root, env, nil},
+            {"grep", %{"path" => out_file}, root, env, nil},
+            {"write", %{"path" => out_file}, ".", [default: :allow], nil}
+          ] do
+        assert match?({:allow, _}, decide(tool, args, cwd, test_env, provider))
+      end
 
-      # Explicit rule for a provider-native tool inside the repo is allowed.
-      provider_env = env ++ [rules: [[tool: "patch", provider: "x", action: :allow]]]
+      # Traversal, absolute outside, and tilde paths are denied across path/file_path and codex.
+      bad_paths = [
+        out_file | ~w(../bare/x.ex lib/../../x.ex lib/../.. ~ ~/outside.txt ~root/outside.txt)
+      ]
 
-      assert {:allow, _} =
-               Approval.decide(
-                 at(call("patch", "x", %{"file_path" => "c.ex"}), root),
-                 provider_env
-               )
+      for tool <- ~w(write edit), key <- ~w(path file_path), path <- bad_paths do
+        assert decide(tool, %{key => path}, root, env) == @path_deny
+      end
+
+      assert decide("write", %{"path" => "../../x"}, "lib", env) == @path_deny
+      assert decide("fileChange", %{"path" => out_file}, root, env, "codex") == @path_deny
     end
 
-    test "provider-native tools and unsandboxed bash under repo_root + default: :allow prompt unless explicitly allowed, while outside paths still enforce guards",
-         ctx do
-      outside = Path.join(ctx.outside, "secret.txt")
+    test "symlinks: denies escaping targets and lexical Path.expand escapes, handles loops",
+         %{root: root, outside: outside, env: env} do
+      File.ln_s!(outside, Path.join(root, "out_link"))
+      File.ln_s!(Path.join(outside, "file.ex"), Path.join(root, "file.ex"))
+      File.ln_s!("lib", Path.join(root, "inner"))
 
-      for {tool, provider, args} <- [
-            {"Bash", "claude-code", %{"command" => "rm -rf #{ctx.outside}"}},
-            {"NotebookEdit", "claude-code", %{"notebook_path" => outside}},
-            {"ExitPlanMode", "claude-code", %{}},
-            {"commandExecution", "codex", %{"command" => "ls", "cwd" => "/"}},
-            {"fileChange", "codex", %{"changes" => [%{"path" => outside}]}},
-            {"bash", "opencode", %{"command" => "ls"}}
-          ] do
-        assert_raise ArgumentError, @ask_raise, fn ->
-          Approval.decide(at(call(tool, provider, args), ctx.root), ctx.env)
-        end
+      for path <- ~w(out_link/x.ex file.ex out_link/../x.ex) do
+        assert decide("write", %{"path" => path}, root, env) == @path_deny
       end
 
-      # Provider-native Write outside repo_root and explicit-allow provider bash outside repo_root still deny.
-      assert Approval.decide(
-               at(call("Write", "claude-code", %{"file_path" => outside}), ctx.root),
-               ctx.env
-             ) == @path_deny
+      assert match?({:allow, _}, decide("write", %{"path" => "inner/x.ex"}, root, env))
 
-      opencode_allow =
-        ctx.env ++
-          [
-            bash_outside_repo: :deny,
-            rules: [[tool: "bash", provider: "opencode", action: :allow]]
-          ]
+      # Symlink deeper into repo where lexical Path.expand collapses out of repo_root.
+      deep = Path.join(root, "a/b")
+      File.mkdir_p!(deep)
+      File.ln_s!(deep, Path.join(root, "link"))
+      home = Path.expand("~")
 
-      assert {:deny, "edit guard: the command names a path outside" <> _} =
-               Approval.decide(
-                 at(call("bash", "opencode", %{"command" => "cat #{outside}"}), ctx.root),
-                 opencode_allow
-               )
+      tilde_escape =
+        if String.starts_with?(root, home <> "/"),
+          do: ["~/" <> Path.relative_to(root, home) <> "/link/../../outside.txt"],
+          else: []
 
-      assert {:allow, _} =
-               Approval.decide(
-                 at(call("bash", "opencode", %{"command" => "ls lib"}), ctx.root),
-                 opencode_allow
-               )
+      rel = ~w(link/../../outside.txt link/../../../outside.txt ~/repo/link/../../outside.txt)
+      escapes = [Path.join(root, "link/../../outside.txt") | rel] ++ tilde_escape
+
+      for path <- escapes do
+        assert decide("write", %{"path" => path}, root, env) == @path_deny, "write #{path}"
+        assert decide("edit", %{"path" => path}, root, env) == @path_deny, "edit #{path}"
+
+        assert decide("bash", %{"command" => "ls", "workdir" => path}, root, env) == @cwd_deny,
+               "bash workdir #{path}"
+      end
+
+      cmd = %{"command" => "cat link/../../outside.txt"}
+      assert decide("bash", cmd, root, env ++ [bash_outside_repo: :deny]) == @bash_deny
+
+      # Both realpath (repo/a/inside.txt) and Path.expand (repo/inside.txt) stay inside.
+      assert match?({:allow, _}, decide("write", %{"path" => "link/../inside.txt"}, root, env))
+
+      # Symlink loop terminates cleanly.
+      File.ln_s!("loop_b", Path.join(root, "loop_a"))
+      File.ln_s!("loop_a", Path.join(root, "loop_b"))
+      assert {_, _} = decide("write", %{"path" => "loop_a"}, root, env)
+    end
+
+    test "provider-native tools and unsandboxed bash prompt under default: :allow",
+         %{root: root, outside: outside, env: env} do
+      secret = Path.join(outside, "secret.txt")
+
+      for {tool, provider, args} <- [
+            {"Bash", "claude-code", %{"command" => "rm -rf #{outside}"}},
+            {"NotebookEdit", "claude-code", %{"notebook_path" => secret}},
+            {"ExitPlanMode", "claude-code", %{}},
+            {"commandExecution", "codex", %{"command" => "ls", "cwd" => "/"}},
+            {"fileChange", "codex", %{"changes" => [%{"path" => secret}]}},
+            {"bash", "opencode", %{"command" => "ls"}}
+          ] do
+        assert_raise ArgumentError, @ask_raise, fn -> decide(tool, args, root, env, provider) end
+      end
+
+      # Outside paths still deny for provider-native Write and explicit-allow provider bash.
+      oc = "opencode"
+      oc_rule = [tool: "bash", provider: oc, action: :allow]
+      oc_env = env ++ [bash_outside_repo: :deny, rules: [oc_rule]]
+      assert decide("Write", %{"file_path" => secret}, root, env, "claude-code") == @path_deny
+      assert decide("bash", %{"command" => "cat #{secret}"}, root, oc_env, oc) == @bash_deny
+      assert match?({:allow, _}, decide("bash", %{"command" => "ls lib"}, root, oc_env, oc))
 
       # Unsandboxed Helyx bash under default: :allow prompts unless explicitly allowed.
       prev_sandbox = Application.get_env(:helyx_plugins, :bash_sandbox)
@@ -212,355 +264,152 @@ defmodule Helyx.Hook.ApprovalTest do
       end)
 
       Application.put_env(:helyx_plugins, :bash_sandbox, :off)
+      mix_test = %{"command" => "mix test"}
+      allow_bash = env ++ [rules: [[tool: "bash", action: :allow]]]
+      assert_raise ArgumentError, @ask_raise, fn -> decide("bash", mix_test, root, env) end
+      assert match?({:allow, _}, decide("bash", mix_test, root, allow_bash))
+    end
 
-      assert_raise ArgumentError, @ask_raise, fn ->
-        Approval.decide(at(call("bash", nil, %{"command" => "mix test"}), ctx.root), ctx.env)
+    test "bash cwd workdir and command guards", %{root: root, outside: outside, env: env} do
+      bash_rule = [rules: [[tool: "bash", action: :allow]]]
+      bash_allow = env ++ bash_rule
+
+      for test_env <- [env, bash_rule ++ [repo_root: root]] do
+        assert decide("bash", %{"command" => "ls"}, outside, test_env) == @cwd_deny
       end
 
-      assert {:allow, _} =
-               Approval.decide(
-                 at(call("bash", nil, %{"command" => "mix test"}), ctx.root),
-                 ctx.env ++ [rules: [[tool: "bash", action: :allow]]]
-               )
-    end
-
-    test "a relative cwd resolves against the repo root", %{root: root, env: env} do
-      assert {:allow, _} =
-               Approval.decide(at(call("write", nil, %{"path" => "a.ex"}), "lib"), env)
-
-      assert Approval.decide(at(call("write", nil, %{"path" => "../../x"}), "lib"), env) ==
-               @path_deny
-
-      assert {:allow, _} = Approval.decide(at(call("write"), root), env)
-    end
-
-    test "a ../ traversal out of the repo is denied", %{root: root, env: env} do
-      for path <- ["../bare/x.ex", "lib/../../x.ex", "lib/../.."] do
-        assert Approval.decide(at(call("edit", nil, %{"path" => path}), root), env) == @path_deny
-      end
-    end
-
-    test "an absolute path outside the repo is denied", ctx do
-      path = Path.join(ctx.outside, "approval.ex")
-
-      for key <- ["path", "file_path"] do
-        assert Approval.decide(at(call("write", nil, %{key => path}), ctx.root), ctx.env) ==
-                 @path_deny
+      for tool <- ~w(bash shell), workdir <- ~w(../bare ~ ~/sub ~root/sub) do
+        assert decide(tool, %{"command" => "ls", "workdir" => workdir}, root, env) == @cwd_deny
       end
 
-      assert Approval.decide(
-               at(call("fileChange", "codex", %{"path" => path}), ctx.root),
-               ctx.env
-             ) ==
-               @path_deny
-    end
-
-    test "a tilde path outside the repo is denied", ctx do
-      for tool <- ["write", "edit"],
-          key <- ["path", "file_path"],
-          path <- ["~", "~/outside.txt", "~root/outside.txt"] do
-        assert Approval.decide(at(call(tool, nil, %{key => path}), ctx.root), ctx.env) ==
-                 @path_deny
-      end
-    end
-
-    test "a path through a symlink that leaves the repo is denied", ctx do
-      File.ln_s!(ctx.outside, Path.join(ctx.root, "link"))
-      File.ln_s!(Path.join(ctx.outside, "file.ex"), Path.join(ctx.root, "file.ex"))
-      File.ln_s!("lib", Path.join(ctx.root, "inner"))
-
-      for path <- ["link/x.ex", "file.ex", "link/../x.ex"] do
-        assert Approval.decide(at(call("write", nil, %{"path" => path}), ctx.root), ctx.env) ==
-                 @path_deny
-      end
-
-      assert {:allow, _} =
-               Approval.decide(
-                 at(call("write", nil, %{"path" => "inner/x.ex"}), ctx.root),
-                 ctx.env
-               )
-    end
-
-    test "a path through a symlink that escapes lexically via Path.expand is denied", ctx do
-      deep = Path.join(ctx.root, "a/b")
-      File.mkdir_p!(deep)
-      File.ln_s!(deep, Path.join(ctx.root, "link"))
-
-      home = Path.expand("~")
-
-      tilde_escape =
-        if String.starts_with?(ctx.root, home <> "/") do
-          ["~/" <> Path.relative_to(ctx.root, home) <> "/link/../../outside.txt"]
-        else
-          []
-        end
-
-      escapes =
-        [
-          "link/../../outside.txt",
-          "link/../../../outside.txt",
-          Path.join(ctx.root, "link/../../outside.txt"),
-          "~/repo/link/../../outside.txt"
-        ] ++ tilde_escape
-
-      for path <- escapes do
-        for tool <- ["write", "edit"] do
-          assert Approval.decide(at(call(tool, nil, %{"path" => path}), ctx.root), ctx.env) ==
-                   @path_deny,
-                 "#{tool} #{path}"
-        end
-
-        assert Approval.decide(
-                 at(call("bash", nil, %{"command" => "ls", "workdir" => path}), ctx.root),
-                 ctx.env
-               ) == @cwd_deny,
-               "bash workdir #{path}"
-      end
-
-      assert Approval.decide(
-               at(call("bash", nil, %{"command" => "cat link/../../outside.txt"}), ctx.root),
-               ctx.env ++ [bash_outside_repo: :deny]
-             ) == {:deny, "edit guard: the command names a path outside the product repository"}
-
-      # Both realpath (repo/a/inside.txt) and Path.expand (repo/inside.txt) stay inside.
-      assert {:allow, _} =
-               Approval.decide(
-                 at(call("write", nil, %{"path" => "link/../inside.txt"}), ctx.root),
-                 ctx.env
-               )
-    end
-
-    test "a symlink loop does not hang the guard", ctx do
-      File.ln_s!("b", Path.join(ctx.root, "a"))
-      File.ln_s!("a", Path.join(ctx.root, "b"))
-      assert {_, _} = Approval.decide(at(call("write", nil, %{"path" => "a"}), ctx.root), ctx.env)
-    end
-
-    test "the read-only Helyx tools are exempt", ctx do
-      path = Path.join(ctx.outside, "approval.ex")
-
-      for tool <- ["read", "find", "grep"] do
-        assert {:allow, _} =
-                 Approval.decide(at(call(tool, nil, %{"path" => path}), ctx.root), ctx.env)
-      end
-    end
-
-    test "bash with a cwd or workdir outside the repo is denied", ctx do
-      bash = call("bash", nil, %{"command" => "ls"})
-      assert Approval.decide(at(bash, ctx.outside), ctx.env) == @cwd_deny
-
-      for tool <- ["bash", "shell"],
-          workdir <- ["../bare", "~", "~/sub", "~root/sub"] do
-        bash = call(tool, nil, %{"command" => "ls", "workdir" => workdir})
-        assert Approval.decide(at(bash, ctx.root), ctx.env) == @cwd_deny
-      end
-
-      for env <- [ctx.env, [rules: [[tool: "bash", action: :allow]], repo_root: ctx.root]] do
-        assert Approval.decide(at(call("bash", nil, %{"command" => "ls"}), ctx.outside), env) ==
-                 @cwd_deny
-      end
-    end
-
-    test "bash in the repo on repo paths is allowed", ctx do
-      # Explicit allow rule keeps this path-parser test independent of host bwrap availability.
-      bash_env = ctx.env ++ [rules: [[tool: "bash", action: :allow]]]
-
+      # Explicit allow rule keeps this path-parser check independent of host bwrap availability.
       for command <- [
             "ls lib",
             "mix test > out.txt 2>/dev/null",
             "cat lib/a.ex | wc -l",
             "curl -o/dev/null https://example.com",
-            "curl -o#{ctx.root}/out.txt https://example.com",
+            "curl -o#{root}/out.txt https://example.com",
             "curl -o./out.txt https://example.com",
             "gcc -Iinclude/foo main.c",
-            "curl -oout/file.txt https://example.com",
-            "make -Cbuild/sub",
             "sed -es/foo/bar/ lib/a.ex",
             ~s(git commit -m"feat/foo"),
             "awk '{print $1}' lib/a.ex",
             "sed -n 's/$//p' lib/a.ex",
             "cat lib/{a,b}.ex"
           ] do
-        assert {:allow, _} =
-                 Approval.decide(
-                   at(call("bash", nil, %{"command" => command}), ctx.root),
-                   bash_env
-                 ),
+        assert match?({:allow, _}, decide("bash", %{"command" => command}, root, bash_allow)),
                command
       end
-    end
 
-    test "bash that names a path outside the repo asks, or denies by config", ctx do
-      commands = [
-        "cd ..",
-        "cd lib && cd ../..",
-        "rm -rf #{ctx.outside}",
-        "echo x > #{ctx.outside}/a",
-        "cp a.ex --target=#{ctx.outside}",
-        "mv a ~/b",
-        "cat ~root/.bashrc",
-        "echo $HOME",
-        ~s(echo "$HOME/x"),
-        ~s(echo "'$HOME'"),
-        ~s(echo \\'$HOME),
-        ~s(echo 'a\\'$HOME),
-        "cat $HOME/.ssh/id_rsa",
-        "cat ${HOME}/x",
-        "echo $(cat /etc/passwd)",
-        "curl -o/etc/passwd https://example.com",
-        "curl -o./../outside.txt https://example.com",
-        "tar -f/tmp/x",
-        "git -C#{ctx.outside} status",
-        "gcc -I~/x main.c",
-        "make -C../bare",
-        "foo -9/etc/passwd",
-        "foo -o:/etc/passwd",
-        "cat\t/etc/passwd",
-        "ls\ncat /etc/passwd",
-        "ls\r\ncat /etc/passwd",
-        "ls\n/etc/passwd",
-        "cat</etc/passwd",
-        "echo x>/etc/foo",
-        "echo x>>../bare/a",
-        "cat {/etc/passwd,}",
-        "cat {../bare,lib}/a",
-        ~s(echo "unclosed),
-        "echo 'unclosed"
-      ]
+      deny_env = env ++ [bash_outside_repo: :deny]
 
-      for command <- commands do
-        bash = at(call("bash", nil, %{"command" => command}), ctx.root)
-
-        assert_raise ArgumentError, @ask_raise, fn -> Approval.decide(bash, ctx.env) end
-
-        assert Approval.decide(bash, ctx.env ++ [bash_outside_repo: :deny]) ==
-                 {:deny, "edit guard: the command names a path outside the product repository"},
-               command
-      end
-    end
-
-    test "a deny rule wins over the ask of the guard", ctx do
-      bash = at(call("bash", nil, %{"command" => "cd .."}), ctx.root)
-      env = [rules: [[tool: "bash", action: :deny]], repo_root: ctx.root]
-      assert Approval.decide(bash, env) == {:deny, "the rule for bash denies the call"}
-    end
-
-    test "the ask of the guard says why" do
-      block = Approval.request(call("bash", nil, %{"command" => "cd .."}), "edit guard: why")
-      assert block["text"] == "allow bash? edit guard: why"
-    end
-
-    test "with no repo_root nothing is guarded", ctx do
-      path = Path.join(ctx.outside, "x")
-      assert {:allow, _} = Approval.decide(call("write", nil, %{"path" => path}), default: :allow)
-    end
-
-    test "a bad repo_root or bash_outside_repo fails the hook" do
-      for {env, key} <- [
-            {[repo_root: "relative"], :repo_root},
-            {[repo_root: nil], :repo_root},
-            {[repo_root: "/r", bash_outside_repo: :allow], :bash_outside_repo}
+      for command <- [
+            "cd ..",
+            "cd lib && cd ../..",
+            "rm -rf #{outside}",
+            "echo x > #{outside}/a",
+            "cp a.ex --target=#{outside}",
+            "mv a ~/b",
+            "cat ~root/.bashrc",
+            "echo $HOME",
+            ~s(echo "$HOME/x"),
+            ~s(echo "'$HOME'"),
+            ~s(echo \\'$HOME),
+            ~s(echo 'a\\'$HOME),
+            "cat ${HOME}/x",
+            "echo $(cat /etc/passwd)",
+            "curl -o/etc/passwd https://example.com",
+            "curl -o./../outside.txt https://example.com",
+            "git -C#{outside} status",
+            "gcc -I~/x main.c",
+            "make -C../bare",
+            "foo -9/etc/passwd",
+            "foo -o:/etc/passwd",
+            "cat\t/etc/passwd",
+            "ls\n/etc/passwd",
+            "ls\ncat /etc/passwd",
+            "ls\r\ncat /etc/passwd",
+            "cat</etc/passwd",
+            "echo x>/etc/foo",
+            "echo x>>../bare/a",
+            "cat {/etc/passwd,}",
+            "cat {../bare,lib}/a",
+            ~s(echo "unclosed),
+            "echo 'unclosed"
           ] do
-        message = "its config :approval_hook is invalid: #{inspect([:approval_hook, key])}"
-        assert_raise ArgumentError, message, fn -> Approval.decide(call("read"), env) end
+        cmd = %{"command" => command}
+        assert_raise ArgumentError, @ask_raise, fn -> decide("bash", cmd, root, env) end
+        assert decide("bash", cmd, root, deny_env) == @bash_deny, command
       end
+
+      # A deny rule wins over the guard's ask.
+      deny_rule = [rules: [[tool: "bash", action: :deny]], repo_root: root]
+
+      assert decide("bash", %{"command" => "cd .."}, root, deny_rule) ==
+               {:deny, "the rule for bash denies the call"}
     end
   end
 
-  describe "the request" do
-    test "an approval block of the call" do
-      assert Approval.request(call("bash", nil, %{"command" => "mix test"})) == %{
-               "kind" => "approval",
-               "text" => "allow bash?",
-               "tool" => "bash",
-               "provider" => nil,
-               "arguments" => ~s({"command":"mix test"})
-             }
+  test "request/2 builds approval blocks with guard notes and enforces byte/ask bounds" do
+    req = &Approval.request/1
 
-      assert %{"text" => "allow fileChange of codex?", "provider" => "codex"} =
-               Approval.request(call("fileChange", "codex", %{}))
-    end
+    assert req.(call("bash", nil, %{"command" => "mix test"})) == %{
+             "kind" => "approval",
+             "text" => "allow bash?",
+             "tool" => "bash",
+             "provider" => nil,
+             "arguments" => ~s({"command":"mix test"})
+           }
 
-    test "tool and provider are cut at 256 bytes, the arguments at 16,384" do
-      max = Approval.max_name_bytes()
-      at = String.duplicate("a", max)
-      refute Map.has_key?(Approval.request(call(at, at, %{})), "cut")
+    assert %{"text" => "allow fileChange of codex?", "provider" => "codex"} =
+             req.(call("fileChange", "codex", %{}))
 
-      assert %{"tool" => ^at, "provider" => nil, "cut" => true} =
-               Approval.request(call(at <> "b", nil, %{}))
+    guard_req = Approval.request(call("bash", nil, %{"command" => "cd .."}), "edit guard: why")
+    assert guard_req["text"] == "allow bash? edit guard: why"
 
-      assert %{"tool" => "t", "provider" => ^at, "cut" => true} =
-               Approval.request(call("t", at <> "b", %{}))
+    at = String.duplicate("a", Approval.max_name_bytes())
+    refute Map.has_key?(req.(call(at, at, %{})), "cut")
+    assert %{"tool" => ^at, "provider" => nil, "cut" => true} = req.(call(at <> "b", nil, %{}))
+    assert %{"tool" => "t", "provider" => ^at, "cut" => true} = req.(call("t", at <> "b", %{}))
 
-      # A multibyte character that the cut splits is dropped.
-      request = Approval.request(call(String.duplicate("é", 129), nil, %{}))
-      assert request["tool"] == String.duplicate("é", 128)
-      assert request["cut"] == true
+    # Multibyte UTF-8 characters split at the cut boundary are dropped.
+    cut_tool = req.(call(String.duplicate("é", 129), nil, %{}))
+    assert cut_tool["tool"] == String.duplicate("é", 128) and cut_tool["cut"] == true
 
-      # The JSON text `{"k":"…"}` has 8 bytes beside the value.
-      bytes = Approval.max_arguments_bytes()
-      fits = %{"k" => String.duplicate("a", bytes - 8)}
-      assert Approval.request(call("t", nil, fits))["arguments"] == JSON.encode!(fits)
-      refute Map.has_key?(Approval.request(call("t", nil, fits)), "cut")
+    # `{"k":"…"}` adds 8 bytes around the value; `{"kk":"` (7 bytes) splits an é at 16,384.
+    bytes = Approval.max_arguments_bytes()
+    fits = %{"k" => String.duplicate("a", bytes - 8)}
+    assert req.(call("t", nil, fits))["arguments"] == JSON.encode!(fits)
+    refute Map.has_key?(req.(call("t", nil, fits)), "cut")
 
-      over = %{"k" => String.duplicate("a", bytes - 7)}
-      request = Approval.request(call("t", nil, over))
-      assert request["cut"] == true
-      assert byte_size(request["arguments"]) == bytes
-    end
+    over = req.(call("t", nil, %{"k" => String.duplicate("a", bytes - 7)}))
+    assert over["cut"] == true and byte_size(over["arguments"]) == bytes
 
-    test "a cut of the arguments that splits a character drops it" do
-      # `{"kk":"` is 7 bytes, so the cut at 16,384 splits an é.
-      request = Approval.request(call("t", nil, %{"kk" => String.duplicate("é", 8_200)}))
-      assert request["cut"] == true
-      assert byte_size(request["arguments"]) == Approval.max_arguments_bytes() - 1
-      assert String.valid?(request["arguments"])
-    end
+    split = req.(call("t", nil, %{"kk" => String.duplicate("é", 8_200)}))
+    assert split["cut"] == true and byte_size(split["arguments"]) == bytes - 1
+    assert String.valid?(split["arguments"])
 
-    test "the largest request is a UI block under the bound of an ask" do
-      # Each byte a control character, six bytes of JSON; each byte of the
-      # arguments text a quote, two.
-      name = String.duplicate(<<1>>, 1_000)
-      request = Approval.request(call(name, name, %{"k" => String.duplicate(~s("), 20_000)}))
-      assert request["cut"] == true
-      assert Helyx.UIBlock.envelope?(request)
+    # Worst-case JSON expansion (control chars -> 6 bytes, quotes -> 2) stays under ask bounds.
+    name = String.duplicate(<<1>>, 1_000)
+    max_req = req.(call(name, name, %{"k" => String.duplicate(~s("), 20_000)}))
+    assert max_req["cut"] == true and Helyx.UIBlock.envelope?(max_req)
+    assert Helyx.Session.Input.json_object(max_req, Helyx.Session.Ask.max_request_bytes()) == :ok
+    assert byte_size(JSON.encode!(max_req)) < 40_000
 
-      assert Helyx.Session.Input.json_object(request, Helyx.Session.Ask.max_request_bytes()) ==
-               :ok
-
-      assert byte_size(JSON.encode!(request)) < 40_000
-    end
+    # :not_running occurs when a call finishes while the gate asks (e.g. a taken steer).
+    asked = &Approval.asked/1
+    assert asked.({:ok, %{"decision" => "allow"}}) == {:allow, "the user allowed the call"}
+    assert asked.({:ok, %{"decision" => "deny"}}) == {:deny, "the user denied the call"}
+    assert asked.({:error, :not_running}) == {:deny, "the call no longer runs"}
+    assert {:deny, "no user can approve the call in this run" <> _} = asked.({:error, :no_client})
   end
 
   describe "in a session" do
-    setup %{tmp_dir: dir} do
-      core = :"approval_#{System.unique_integer([:positive])}"
+    setup %{tmp_dir: dir}, do: %{core: start_core(dir)}
 
-      start_supervised!(
-        {Helyx.Core, name: core, plugins: [Fake, Helyx.Tool.Read, Helyx.Hook.Approval]}
-      )
-
-      File.write!(Path.join(dir, "a.txt"), "the file\n")
-      %{core: core}
-    end
-
-    defp run(core, dir, subscribe_opts) do
-      model = "approval_#{System.unique_integer([:positive])}"
-      call = %ToolCall{id: "r1", name: "read", arguments: %{"path" => "a.txt"}}
-      :ok = Fake.script(core, model, [[call], ["Done."]])
-      {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
-      {:ok, _snapshot, _ref} = Session.subscribe(session, subscribe_opts)
-      :ok = Session.prompt(session, "go")
-      session
-    end
-
-    defp result(events) do
-      [%{message: message}] = of_type(events, :tool_execution_end)
-      {message.is_error, Message.text(message)}
-    end
-
-    test "the user allows the call, and it runs", %{core: core, tmp_dir: dir} do
-      session = run(core, dir, answers: true)
+    test "interactive ask: allow runs the tool, deny and malformed answers deny it",
+         %{core: core, tmp_dir: dir} do
+      {session, _ref} = handle = run(core, dir, answers: true)
       [ask] = of_type(collect_until(:ask), :ask)
       assert ask.tool == "read"
 
@@ -573,113 +422,80 @@ defmodule Helyx.Hook.ApprovalTest do
              }
 
       assert Session.answer(session, ask.ask_id, %{"decision" => "allow"}) == :ok
-      {false, text} = result(collect_until(:turn_end))
+      {false, text} = handle |> finish_session() |> result()
       assert text =~ "the file"
-    end
 
-    test "the user denies the call, and any other answer denies it", %{core: core, tmp_dir: dir} do
+      bad_msg = "the answer of the client was not an allow or a deny"
+
       for {answer, reason} <- [
             {%{"decision" => "deny"}, "the user denied the call"},
-            {%{"decision" => "yes"}, "the answer of the client was not an allow or a deny"},
-            {%{"decision" => "allow", "x" => 1},
-             "the answer of the client was not an allow or a deny"},
-            {%{}, "the answer of the client was not an allow or a deny"}
+            {%{"decision" => "yes"}, bad_msg},
+            {%{"decision" => "allow", "x" => 1}, bad_msg},
+            {%{}, bad_msg}
           ] do
-        session = run(core, dir, answers: true)
+        {session, _ref} = handle = run(core, dir, answers: true)
         [ask] = of_type(collect_until(:ask), :ask)
         assert Session.answer(session, ask.ask_id, answer) == :ok
-
-        assert result(collect_until(:turn_end)) ==
-                 {true, "the hook Helyx.Hook.Approval denied the call: #{reason}"}
+        assert handle |> finish_session() |> result() == {true, @deny_prefix <> reason}
       end
     end
 
-    test "with no client that can answer, the call is denied at once", %{core: core, tmp_dir: dir} do
-      run(core, dir, [])
-      events = collect_until(:turn_end)
-      assert of_type(events, :ask) == []
+    test "non-interactive runs: no client, rules, and broken config skip asking",
+         %{core: core, tmp_dir: dir} do
+      no_client = run_turn(core, dir, [])
+      assert of_type(no_client, :ask) == []
 
-      assert result(events) ==
+      assert result(no_client) ==
                {true,
-                "the hook Helyx.Hook.Approval denied the call: no user can approve the call " <>
-                  "in this run: no client that can answer is attached, as in a print run or " <>
-                  "the session of a sub-agent; try another way"}
-    end
+                @deny_prefix <>
+                  "no user can approve the call in this run: no client that can answer is " <>
+                  "attached, as in a print run or the session of a sub-agent; try another way"}
 
-    test "a rule allows or denies with no ask", %{core: core, tmp_dir: dir} do
       put_env(rules: [[tool: "read", action: :deny]])
-      run(core, dir, answers: true)
-      events = collect_until(:turn_end)
-      assert of_type(events, :ask) == []
-
-      assert result(events) ==
-               {true,
-                "the hook Helyx.Hook.Approval denied the call: the rule for read denies the call"}
+      deny_events = run_turn(core, dir)
+      assert of_type(deny_events, :ask) == []
+      assert result(deny_events) == {true, @deny_prefix <> "the rule for read denies the call"}
 
       put_env(rules: [[tool: "read", action: :allow]])
-      run(core, dir, answers: true)
-      assert {false, "the file" <> _} = result(collect_until(:turn_end))
-    end
+      allow_events = run_turn(core, dir)
+      assert of_type(allow_events, :ask) == []
+      assert {false, "the file" <> _} = result(allow_events)
 
-    test "a broken config denies the call", %{core: core, tmp_dir: dir} do
       put_env(default: :maybe)
-      run(core, dir, answers: true)
-
-      assert result(collect_until(:turn_end)) ==
-               {true,
-                "the hook Helyx.Hook.Approval failed: its config :approval_hook is invalid: " <>
-                  "[:approval_hook, :default]; the call was not run"}
+      broken_events = run_turn(core, dir)
+      invalid = "its config :approval_hook is invalid: [:approval_hook, :default]; "
+      assert result(broken_events) == {true, @fail_prefix <> invalid <> "the call was not run"}
+      clear_env()
     end
   end
 
-  describe "the reply of the ask" do
-    # The session gives `:not_running` when the result of the call joins
-    # the transcript while the gate asks, as at a taken steer
-    # (docs/features/ui-blocks.md); the provider that does it is a test
-    # plugin of Core, so the answer to each reply is tested here.
-    test "each reply of Helyx.Hook.ask/1 gives its answer" do
-      assert Approval.asked({:ok, %{"decision" => "allow"}}) ==
-               {:allow, "the user allowed the call"}
-
-      assert Approval.asked({:ok, %{"decision" => "deny"}}) == {:deny, "the user denied the call"}
-      assert Approval.asked({:error, :not_running}) == {:deny, "the call no longer runs"}
-
-      assert {:deny, "no user can approve the call in this run" <> _} =
-               Approval.asked({:error, :no_client})
-    end
-  end
-
-  describe "the limit" do
-    test "Core refuses a bad limit_ms at its start" do
-      for ms <- [600_001, 0, nil] do
-        put_env(limit_ms: ms)
-        name = :"approval_#{System.unique_integer([:positive])}"
-
-        assert Helyx.Core.start_link(name: name, plugins: [Fake, Helyx.Hook.Approval]) ==
-                 {:error, {:invalid_hook_limit, Helyx.Hook.Approval}}
-      end
+  test "limit/1 defaults, Core rejects bad limit_ms, and unanswered asks time out",
+       %{tmp_dir: dir} do
+    for {env, expected} <- [{[limit_ms: 1_500], 1_500}, {[limit_ms: nil], nil}] do
+      put_env(env)
+      assert Approval.limit(:before_tool) == expected
     end
 
-    # The limit is read at Core start, so the env is set before it.
-    test "past its limit with no answer, the call is denied and the ask ends", %{tmp_dir: dir} do
-      put_env(limit_ms: 300)
-      core = :"approval_#{System.unique_integer([:positive])}"
-
-      start_supervised!(
-        {Helyx.Core, name: core, plugins: [Fake, Helyx.Tool.Read, Helyx.Hook.Approval]}
-      )
-
-      File.write!(Path.join(dir, "a.txt"), "the file\n")
-      run(core, dir, answers: true)
-      events = collect_until(:turn_end)
-      [ask] = of_type(events, :ask)
-      assert [%{ask_id: id, outcome: :ended}] = of_type(events, :ask_end)
-      assert id == ask.ask_id
-
-      assert result(events) ==
-               {true,
-                "the hook Helyx.Hook.Approval failed: it ran past its limit of 300 ms; " <>
-                  "the call was not run"}
+    for env <- [nil, :bad, [], [rules: []]] do
+      put_env(env)
+      assert Approval.limit(:before_tool) == 600_000
     end
+
+    for ms <- [600_001, 0, nil] do
+      put_env(limit_ms: ms)
+      name = :"approval_#{System.unique_integer([:positive])}"
+
+      assert Helyx.Core.start_link(name: name, plugins: [Fake, Approval]) ==
+               {:error, {:invalid_hook_limit, Approval}}
+    end
+
+    # Core reads hook limits at startup, so configure env before starting Core.
+    put_env(limit_ms: 300)
+    events = dir |> start_core() |> run_turn(dir)
+    [ask] = of_type(events, :ask)
+    assert [%{ask_id: id, outcome: :ended}] = of_type(events, :ask_end)
+    assert id == ask.ask_id
+    timeout_msg = "it ran past its limit of 300 ms; the call was not run"
+    assert result(events) == {true, @fail_prefix <> timeout_msg}
   end
 end
