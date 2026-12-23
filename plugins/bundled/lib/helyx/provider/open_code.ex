@@ -82,11 +82,12 @@ defmodule Helyx.Provider.OpenCode do
             cwd: Keyword.fetch!(opts, :cwd),
             resume: HarnessIO.resumable(opts[:resume_id], @args),
             permission: Keyword.get(opts, :permission_mode, :full_access),
-            mode: if(opts[:interaction_mode] == :plan, do: "plan", else: "build")
+            mode: if(opts[:interaction_mode] == :plan, do: "plan", else: "build"),
+            mcp_servers: MCPServer.http_servers(opts[:core], tools)
           ] ++ options
         )
 
-      {:ok, state |> rules() |> mcp(opts[:core], tools)}
+      {:ok, rules(state)}
     end
   end
 
@@ -105,18 +106,6 @@ defmodule Helyx.Provider.OpenCode do
       rules ->
         config = JSON.encode!(%{permission: rules})
         %{state | stream: %{stream | env: stream.env ++ [{"OPENCODE_CONFIG_CONTENT", config}]}}
-    end
-  end
-
-  defp mcp(state, core, tools) do
-    case MCPServer.grant(core, tools) do
-      {:ok, url, token} ->
-        header = %{name: "Authorization", value: "Bearer " <> token}
-        server = %{type: "http", name: MCPServer.server(), url: url, headers: [header]}
-        %{state | mcp_servers: [server]}
-
-      :none ->
-        state
     end
   end
 
