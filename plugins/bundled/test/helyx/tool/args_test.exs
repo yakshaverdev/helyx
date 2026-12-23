@@ -1,261 +1,174 @@
 defmodule Helyx.Tool.ArgsTest do
-  # The check of a tool's arguments from the schema of `parameters/0`:
-  # each supported keyword, the `null` rule, and a keyword that it does not
-  # know (`Helyx.Tool.Args`).
+  # Validates tool args against `parameters/0` schemas (`Helyx.Tool.Args`):
+  # types, bounds, null-as-absent/defaults, additionalProperties, and schema errors.
   use ExUnit.Case, async: true
 
   alias Helyx.Tool.Args
 
-  defp schema(properties, required \\ []) do
-    %{"type" => "object", "properties" => properties, "required" => required}
+  defp t(type, opts \\ %{}), do: Map.put(opts, "type", type)
+
+  defp schema(properties, required \\ []),
+    do: %{"type" => "object", "properties" => properties, "required" => required}
+
+  defp check_cases(schema, cases) do
+    for {input, expected} <- cases do
+      assert Args.check(input, schema) == expected, "input: #{inspect(input)}"
+    end
   end
 
-  test "type checks the value of each property" do
-    schema =
+  test "checks primitive types, enums, and descriptions" do
+    types =
       schema(
         %{
-          "text" => %{"type" => "string"},
-          "count" => %{"type" => "integer"},
-          "size" => %{"type" => "number"},
-          "on" => %{"type" => "boolean"}
+          "text" => t("string", %{"description" => "a file"}),
+          "count" => t("integer"),
+          "size" => t("number"),
+          "on" => t("boolean")
         },
         ~w(text count size on)
       )
 
-    assert Args.check(
-             %{"text" => "a", "count" => 1, "size" => 1.5, "on" => false},
-             schema
-           ) == {:ok, %{"text" => "a", "count" => 1, "size" => 1.5, "on" => false}}
+    valid = %{"text" => "a", "count" => 1, "size" => 1.5, "on" => false}
 
-    assert Args.check(%{"text" => 1, "count" => 1, "size" => 1, "on" => true}, schema) ==
-             {:error, "text must be a string"}
+    check_cases(types, [
+      {valid, {:ok, valid}},
+      {%{valid | "text" => 1}, {:error, "text must be a string"}},
+      {%{valid | "count" => 1.5}, {:error, "count must be an integer"}},
+      {%{valid | "size" => "1"}, {:error, "size must be a number"}},
+      {%{valid | "on" => "yes"}, {:error, "on must be true or false"}}
+    ])
 
-    assert Args.check(%{"text" => "a", "count" => 1.5, "size" => 1, "on" => true}, schema) ==
-             {:error, "count must be an integer"}
+    enum = schema(%{"disposition" => t("string", %{"enum" => ~w(prompt steer)})})
 
-    assert Args.check(%{"text" => "a", "count" => 1, "size" => "1", "on" => true}, schema) ==
-             {:error, "size must be a number"}
-
-    assert Args.check(%{"text" => "a", "count" => 1, "size" => 1, "on" => "yes"}, schema) ==
-             {:error, "on must be true or false"}
+    check_cases(enum, [
+      {%{"disposition" => "steer"}, {:ok, %{"disposition" => "steer"}}},
+      {%{"disposition" => "shout"}, {:error, "disposition must be one of prompt, steer"}},
+      {%{"disposition" => 1}, {:error, "disposition must be a string"}}
+    ])
   end
 
-  test "properties and required check a nested object, and keep the unknown keys" do
-    schema =
+  test "enforces required, null-as-absent, defaults, and nested object/list defaults" do
+    # Missing or nil required fields fail; optional nil is absent so defaults apply.
+    check_cases(schema(%{"path" => t("string")}, ["path"]), [
+      {%{}, {:error, "path is required"}},
+      {%{"path" => nil}, {:error, "path is required"}},
+      {%{"path" => "a"}, {:ok, %{"path" => "a"}}}
+    ])
+
+    defaults =
       schema(%{
-        "item" => %{
-          "type" => "object",
-          "properties" => %{"label" => %{"type" => "string"}},
-          "required" => ["label"]
-        }
+        "offset" => t("integer", %{"minimum" => 1, "default" => 1}),
+        "note" => t("string")
       })
 
-    assert Args.check(%{"item" => %{"label" => "a", "other" => 1}}, schema) ==
-             {:ok, %{"item" => %{"label" => "a", "other" => 1}}}
+    check_cases(defaults, [
+      {%{}, {:ok, %{"offset" => 1}}},
+      {%{"offset" => nil}, {:ok, %{"offset" => 1}}},
+      {%{"note" => nil}, {:ok, %{"offset" => 1}}},
+      {%{"offset" => 2, "note" => "a"}, {:ok, %{"offset" => 2, "note" => "a"}}}
+    ])
 
-    assert Args.check(%{"item" => %{}}, schema) == {:error, "item.label is required"}
+    # Nested objects keep unknown keys by default and report dotted error paths.
+    nested = schema(%{"item" => schema(%{"label" => t("string")}, ["label"])})
 
-    assert Args.check(%{"item" => %{"label" => 7}}, schema) ==
-             {:error, "item.label must be a string"}
-  end
+    check_cases(nested, [
+      {%{"item" => %{"label" => "a", "other" => 1}},
+       {:ok, %{"item" => %{"label" => "a", "other" => 1}}}},
+      {%{"item" => %{}}, {:error, "item.label is required"}},
+      {%{"item" => %{"label" => 7}}, {:error, "item.label must be a string"}}
+    ])
 
-  test "a required property that is missing or null is an error" do
-    schema = schema(%{"path" => %{"type" => "string"}}, ["path"])
-
-    assert Args.check(%{}, schema) == {:error, "path is required"}
-    assert Args.check(%{"path" => nil}, schema) == {:error, "path is required"}
-    assert Args.check(%{"path" => "a"}, schema) == {:ok, %{"path" => "a"}}
-  end
-
-  test "an optional property that is null is absent, so its default applies" do
-    schema =
-      schema(%{
-        "offset" => %{"type" => "integer", "minimum" => 1, "default" => 1},
-        "note" => %{"type" => "string"}
-      })
-
-    assert Args.check(%{}, schema) == {:ok, %{"offset" => 1}}
-    assert Args.check(%{"offset" => nil}, schema) == {:ok, %{"offset" => 1}}
-    assert Args.check(%{"note" => nil}, schema) == {:ok, %{"offset" => 1}}
-
-    assert Args.check(%{"offset" => 2, "note" => "a"}, schema) ==
-             {:ok, %{"offset" => 2, "note" => "a"}}
-  end
-
-  test "enum lists the values that the property takes" do
-    schema = schema(%{"disposition" => %{"type" => "string", "enum" => ~w(prompt steer)}})
-
-    assert Args.check(%{"disposition" => "steer"}, schema) ==
-             {:ok, %{"disposition" => "steer"}}
-
-    assert Args.check(%{"disposition" => "shout"}, schema) ==
-             {:error, "disposition must be one of prompt, steer"}
-
-    assert Args.check(%{"disposition" => 1}, schema) ==
-             {:error, "disposition must be a string"}
-  end
-
-  test "minimum and maximum bound an integer or a number" do
-    schema =
-      schema(%{
-        "from" => %{"type" => "integer", "minimum" => 1, "maximum" => 10},
-        "least" => %{"type" => "integer", "minimum" => 1},
-        "most" => %{"type" => "number", "maximum" => 2}
-      })
-
-    assert Args.check(%{"from" => 1, "least" => 1, "most" => 2}, schema) ==
-             {:ok, %{"from" => 1, "least" => 1, "most" => 2}}
-
-    assert Args.check(%{"from" => 0, "least" => 1, "most" => 1}, schema) ==
-             {:error, "from must be an integer from 1 to 10"}
-
-    assert Args.check(%{"from" => 11, "least" => 1, "most" => 1}, schema) ==
-             {:error, "from must be an integer from 1 to 10"}
-
-    assert Args.check(%{"from" => 1, "least" => 0, "most" => 1}, schema) ==
-             {:error, "least must be an integer of 1 or more"}
-
-    assert Args.check(%{"from" => 1, "least" => 1, "most" => 3}, schema) ==
-             {:error, "most must be a number of 2 or less"}
-  end
-
-  test "minLength and maxLength bound a string in bytes" do
-    schema =
-      schema(%{
-        "text" => %{"type" => "string", "minLength" => 1, "maxLength" => 3},
-        "short" => %{"type" => "string", "maxLength" => 2}
-      })
-
-    assert Args.check(%{"text" => "é", "short" => ""}, schema) ==
-             {:ok, %{"text" => "é", "short" => ""}}
-
-    assert Args.check(%{"text" => "", "short" => ""}, schema) ==
-             {:error, "text must be a string of 1 to 3 bytes"}
-
-    assert Args.check(%{"text" => "éé", "short" => ""}, schema) ==
-             {:error, "text must be a string of 1 to 3 bytes"}
-
-    assert Args.check(%{"text" => "a", "short" => "abc"}, schema) ==
-             {:error, "short must be a string of at most 2 bytes"}
-  end
-
-  test "items bounds and checks each item of a list" do
-    schema =
-      schema(%{
-        "ids" => %{
-          "type" => "array",
-          "items" => %{"type" => "string"},
-          "minItems" => 1,
-          "maxItems" => 2
-        }
-      })
-
-    assert Args.check(%{"ids" => ["a", "b"]}, schema) == {:ok, %{"ids" => ["a", "b"]}}
-
-    assert Args.check(%{"ids" => []}, schema) ==
-             {:error, "ids must be a list of 1 to 2 items"}
-
-    assert Args.check(%{"ids" => ["a", "b", "c"]}, schema) ==
-             {:error, "ids must be a list of 1 to 2 items"}
-
-    assert Args.check(%{"ids" => ["a", 2]}, schema) ==
-             {:error, "ids[1] must be a string"}
-
-    assert Args.check(%{"ids" => "a"}, schema) == {:error, "ids must be a list"}
-  end
-
-  test "a default fills a nullable property of an object of a list" do
-    schema =
-      schema(%{
-        "questions" => %{
-          "type" => "array",
-          "items" => %{
-            "type" => "object",
-            "properties" => %{"multi_select" => %{"type" => "boolean", "default" => false}},
-            "required" => ["question"]
-          }
-        }
-      })
-
+    # Defaults also fill omitted or nil properties on objects inside a list.
+    q_item = schema(%{"multi_select" => t("boolean", %{"default" => false})}, ["question"])
+    list_defaults = schema(%{"questions" => t("array", %{"items" => q_item})})
     item = %{"question" => "Which?"}
+    filled = %{"questions" => [Map.put(item, "multi_select", false)]}
 
-    assert Args.check(%{"questions" => [item]}, schema) ==
-             {:ok, %{"questions" => [Map.put(item, "multi_select", false)]}}
-
-    assert Args.check(%{"questions" => [Map.put(item, "multi_select", nil)]}, schema) ==
-             {:ok, %{"questions" => [Map.put(item, "multi_select", false)]}}
+    check_cases(list_defaults, [
+      {%{"questions" => [item]}, {:ok, filled}},
+      {%{"questions" => [Map.put(item, "multi_select", nil)]}, {:ok, filled}}
+    ])
   end
 
-  test "description is read and states no rule" do
-    schema = schema(%{"path" => %{"type" => "string", "description" => "a file"}})
-    assert Args.check(%{"path" => "a"}, schema) == {:ok, %{"path" => "a"}}
-  end
-
-  test "additionalProperties false refuses a key that properties does not name" do
-    schema =
+  test "bounds numbers, byte lengths, and array items" do
+    nums =
       schema(%{
-        "item" => %{
-          "type" => "object",
-          "properties" => %{"label" => %{"type" => "string"}},
-          "additionalProperties" => false
-        }
+        "from" => t("integer", %{"minimum" => 1, "maximum" => 10}),
+        "least" => t("integer", %{"minimum" => 1}),
+        "most" => t("number", %{"maximum" => 2})
       })
 
-    assert Args.check(%{"item" => %{"label" => "a"}}, schema) ==
-             {:ok, %{"item" => %{"label" => "a"}}}
+    base = %{"from" => 1, "least" => 1, "most" => 1}
 
-    assert Args.check(%{"item" => %{"label" => "a", "other" => 1}}, schema) ==
-             {:error, "item.other is not an argument"}
+    check_cases(nums, [
+      {%{base | "most" => 2}, {:ok, %{base | "most" => 2}}},
+      {%{base | "from" => 0}, {:error, "from must be an integer from 1 to 10"}},
+      {%{base | "from" => 11}, {:error, "from must be an integer from 1 to 10"}},
+      {%{base | "least" => 0}, {:error, "least must be an integer of 1 or more"}},
+      {%{base | "most" => 3}, {:error, "most must be a number of 2 or less"}}
+    ])
+
+    # minLength/maxLength count UTF-8 bytes ("é" is 2 bytes).
+    strings =
+      schema(%{
+        "text" => t("string", %{"minLength" => 1, "maxLength" => 3}),
+        "short" => t("string", %{"maxLength" => 2})
+      })
+
+    check_cases(strings, [
+      {%{"text" => "é", "short" => ""}, {:ok, %{"text" => "é", "short" => ""}}},
+      {%{"text" => "", "short" => ""}, {:error, "text must be a string of 1 to 3 bytes"}},
+      {%{"text" => "éé", "short" => ""}, {:error, "text must be a string of 1 to 3 bytes"}},
+      {%{"text" => "a", "short" => "abc"}, {:error, "short must be a string of at most 2 bytes"}}
+    ])
+
+    arrays =
+      schema(%{"ids" => t("array", %{"items" => t("string"), "minItems" => 1, "maxItems" => 2})})
+
+    check_cases(arrays, [
+      {%{"ids" => ["a", "b"]}, {:ok, %{"ids" => ["a", "b"]}}},
+      {%{"ids" => []}, {:error, "ids must be a list of 1 to 2 items"}},
+      {%{"ids" => ["a", "b", "c"]}, {:error, "ids must be a list of 1 to 2 items"}},
+      {%{"ids" => ["a", 2]}, {:error, "ids[1] must be a string"}},
+      {%{"ids" => "a"}, {:error, "ids must be a list"}}
+    ])
   end
 
-  test "additionalProperties true keeps the unknown keys, as a schema without it does" do
-    schema =
-      schema(%{"path" => %{"type" => "string"}})
-      |> Map.put("additionalProperties", true)
+  test "handles additionalProperties false, true, and sorted unknown-key errors" do
+    strict_item = Map.put(schema(%{"label" => t("string")}), "additionalProperties", false)
 
-    assert Args.check(%{"path" => "a", "extra" => 1}, schema) ==
+    check_cases(schema(%{"item" => strict_item}), [
+      {%{"item" => %{"label" => "a"}}, {:ok, %{"item" => %{"label" => "a"}}}},
+      {%{"item" => %{"label" => "a", "other" => 1}}, {:error, "item.other is not an argument"}}
+    ])
+
+    path_schema = schema(%{"path" => t("string")})
+    open = Map.put(path_schema, "additionalProperties", true)
+    strict_root = Map.put(path_schema, "additionalProperties", false)
+
+    assert Args.check(%{"path" => "a", "extra" => 1}, open) ==
              {:ok, %{"path" => "a", "extra" => 1}}
-  end
 
-  test "the first unknown key of a sorted order is the error" do
-    schema =
-      schema(%{"path" => %{"type" => "string"}})
-      |> Map.put("additionalProperties", false)
-
-    assert Args.check(%{"path" => "a", "b" => 1, "c" => 2}, schema) ==
+    # First unknown key in sorted order is reported.
+    assert Args.check(%{"path" => "a", "b" => 1, "c" => 2}, strict_root) ==
              {:error, "b is not an argument"}
   end
 
-  test "a value of additionalProperties that is not a boolean, and the keyword on another type, raise" do
-    schema = schema(%{}) |> Map.put("additionalProperties", "no")
+  test "raises ArgumentError on invalid schema keywords, types, or mismatched constraints" do
+    cases = [
+      {%{}, Map.put(schema(%{}), "additionalProperties", "no"),
+       ~r/"additionalProperties" takes true or false/},
+      {%{"path" => "a"}, schema(%{"path" => t("string", %{"additionalProperties" => false})}),
+       ~r/"additionalProperties" does not fit the type "string"/},
+      {%{"path" => "a"}, schema(%{"path" => t("string", %{"pattern" => "^a"})}),
+       ~r/unknown schema keyword "pattern" at path/},
+      {%{}, schema(%{"at" => t("date")}), ~r/unknown schema type "date"/},
+      {%{}, schema(%{"at" => t("string", %{"minimum" => 1})}),
+       ~r/"minimum" does not fit the type "string"/}
+    ]
 
-    assert_raise ArgumentError, ~r/"additionalProperties" takes true or false/, fn ->
-      Args.check(%{}, schema)
-    end
-
-    assert_raise ArgumentError, ~r/"additionalProperties" does not fit the type "string"/, fn ->
-      Args.check(
-        %{"path" => "a"},
-        schema(%{"path" => %{"type" => "string", "additionalProperties" => false}})
-      )
-    end
-  end
-
-  test "an unknown keyword raises at the first call" do
-    schema = schema(%{"path" => %{"type" => "string", "pattern" => "^a"}})
-
-    assert_raise ArgumentError, ~r/unknown schema keyword "pattern" at path/, fn ->
-      Args.check(%{"path" => "a"}, schema)
-    end
-  end
-
-  test "an unknown type, and a rule on another type, raise" do
-    assert_raise ArgumentError, ~r/unknown schema type "date"/, fn ->
-      Args.check(%{}, schema(%{"at" => %{"type" => "date"}}))
-    end
-
-    assert_raise ArgumentError, ~r/"minimum" does not fit the type "string"/, fn ->
-      Args.check(%{}, schema(%{"at" => %{"type" => "string", "minimum" => 1}}))
+    for {input, bad_schema, pattern} <- cases do
+      assert_raise ArgumentError, pattern, fn -> Args.check(input, bad_schema) end
     end
   end
 end

@@ -1,13 +1,10 @@
 defmodule Helyx.Tool.SubscriptionTest do
-  # The coordinator tools `subscription_list` and `subscription_delete`
-  # (`docs/features/coordinator.md`, decision 11; `docs/features/hub.md`,
-  # decision 17). Not async: the tools read the application env of
-  # `helyx_plugins`.
+  # Subscription tools over a Hub (`docs/features/coordinator.md`). Not async: reads app env.
   use ExUnit.Case, async: false
 
   import Helyx.Test.Events, only: [collect_until: 1]
 
-  alias Helyx.{Event, Hub, Message, Session}
+  alias Helyx.{Event, Hub, Message, Session, Sessions}
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
 
@@ -21,156 +18,120 @@ defmodule Helyx.Tool.SubscriptionTest do
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
-
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake | @tools], sessions_dir: data},
-      id: :core
-    )
-
-    hub =
-      start_supervised!(
-        Supervisor.child_spec({Hub, core: core, default_owner: "owner"}, id: :hub)
-      )
-
-    {:ok, users} = Hub.users(hub)
-    owner = Enum.find(users, &(&1.name == "owner")).id
+    core_opts = [name: core, plugins: [Fake | @tools], sessions_dir: data]
+    start_supervised!({Helyx.Core, core_opts}, id: :core)
+    hub_spec = Supervisor.child_spec({Hub, core: core, default_owner: "owner"}, id: :hub)
+    hub = start_supervised!(hub_spec)
     {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
     {:ok, %{id: bob}} = Hub.add_user(hub, "bob")
 
     Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
-
-    Application.put_env(:helyx_plugins, :coordinator_modes, %{
-      "echo" => [model: "fake/echo", tools: []]
-    })
+    modes = %{"echo" => [model: "fake/echo", tools: []]}
+    Application.put_env(:helyx_plugins, :coordinator_modes, modes)
 
     on_exit(fn ->
       Application.delete_env(:helyx_plugins, :coordinator_hubs)
       Application.delete_env(:helyx_plugins, :coordinator_modes)
     end)
 
-    %{core: core, hub: hub, owner: owner, ann: ann, bob: bob, dir: dir}
+    %{core: core, hub: hub, ann: ann, bob: bob, dir: dir}
   end
 
   defp call(name, args),
     do: %ToolCall{id: "c#{System.unique_integer([:positive])}", name: name, arguments: args}
 
-  defp coordinate(context, user, calls) do
-    model = "coord_#{System.unique_integer([:positive])}"
-    :ok = Fake.script(context.core, model, Enum.map(calls, &[&1]) ++ [["Done."]])
-    opts = [model: "fake/#{model}", cwd: context.dir]
-    {:ok, session} = Hub.start_session(context.hub, user, opts)
+  defp ok_text(%Message{is_error: false} = msg), do: Message.text(msg)
 
-    Task.await(
+  defp coordinate(ctx, user, calls) do
+    model = "coord_#{System.unique_integer([:positive])}"
+    :ok = Fake.script(ctx.core, model, Enum.map(calls, &[&1]) ++ [["Done."]])
+    {:ok, session} = Hub.start_session(ctx.hub, user, model: "fake/#{model}", cwd: ctx.dir)
+
+    task =
       Task.async(fn ->
         {:ok, _, _} = Session.subscribe(session)
         :ok = Session.prompt(session, "go")
-
-        for %Event{type: :tool_execution_end, data: %{message: message}} <-
-              collect_until(:turn_end),
-            do: message
+        collect_until(:turn_end)
       end)
-    )
+
+    events = Task.await(task, :infinity)
+    :ok = Sessions.stop(session)
+    for %Event{type: :tool_execution_end, data: %{message: m}} <- events, do: m
   end
 
-  defp subscribed(context, user) do
-    opts = [model: "fake/echo", cwd: context.dir]
-    {:ok, session} = Hub.start_session(context.hub, user, opts)
-
-    {:ok, %{subscription: subscription}} =
-      Hub.subscribe(context.hub, user, %{
-        "session" => session.id,
-        "prompt" => "event: {{payload}}",
-        "label" => "hook"
-      })
-
-    {session, subscription}
+  defp start_session(ctx, user) do
+    {:ok, session} = Hub.start_session(ctx.hub, user, model: "fake/echo", cwd: ctx.dir)
+    session
   end
 
-  test "subscription_list shows the subscriptions of the user, never the secret", context do
-    {_session, subscription} = subscribed(context, context.ann)
+  defp subscribe!(ctx, user, session, prompt, extra \\ %{}) do
+    params = Map.merge(%{"session" => session.id, "prompt" => prompt}, extra)
+    {:ok, %{subscription: sub, secret: secret}} = Hub.subscribe(ctx.hub, user, params)
+    {sub, secret}
+  end
 
-    [result] = coordinate(context, context.ann, [call("subscription_list", %{})])
-    assert %Message{is_error: false} = result
-    text = Message.text(result)
-
-    assert text =~ "subscription #{subscription.id}"
-    assert text =~ "session #{subscription.session}"
-    assert text =~ "label hook"
-    assert text =~ "endpoint: /hooks/#{subscription.id}"
-    assert text =~ "event: {{payload}}"
-
-    # The list of one session.
-    [one] =
-      coordinate(context, context.ann, [
-        call("subscription_list", %{"id" => subscription.session})
-      ])
-
-    assert Message.text(one) =~ subscription.id
+  test "subscription_list and subscription_delete enforce isolation, formatting, and CRUD", ctx do
+    ann_session = start_session(ctx, ctx.ann)
+    ann_other = start_session(ctx, ctx.ann)
+    label = %{"label" => "hook"}
+    {sub, secret} = subscribe!(ctx, ctx.ann, ann_session, "event: {{payload}}", label)
+    cut_tpl = "line\n\"q\" " <> String.duplicate("p", 300) <> "{{payload}}"
+    {cut_sub, cut_secret} = subscribe!(ctx, ctx.ann, ann_other, cut_tpl)
 
     # Another user sees none of ann's subscriptions.
-    [other] = coordinate(context, context.bob, [call("subscription_list", %{})])
-    assert Message.text(other) == "no event subscriptions"
-  end
+    [bob_empty] = coordinate(ctx, ctx.bob, [call("subscription_list", %{})])
+    assert ok_text(bob_empty) == "no event subscriptions"
 
-  test "subscription_delete deletes a subscription of the user", context do
-    {_session, subscription} = subscribed(context, context.ann)
-    {_bob_session, bob_subscription} = subscribed(context, context.bob)
+    {bob_sub, _} = subscribe!(ctx, ctx.bob, start_session(ctx, ctx.bob), "event: {{payload}}")
 
-    [other] =
-      coordinate(context, context.ann, [
-        call("subscription_delete", %{"id" => bob_subscription.id})
+    [all, one, other_del, del_sub, del_cut] =
+      coordinate(ctx, ctx.ann, [
+        call("subscription_list", %{}),
+        call("subscription_list", %{"id" => sub.session}),
+        call("subscription_delete", %{"id" => bob_sub.id}),
+        call("subscription_delete", %{"id" => sub.id}),
+        call("subscription_delete", %{"id" => cut_sub.id})
       ])
 
-    assert %Message{is_error: true} = other
-    assert Message.text(other) =~ "no such event subscription"
+    # List shows metadata, escaped/cut templates, and never the webhook secret.
+    text = ok_text(all)
+    assert text =~ "subscription #{sub.id}"
+    assert text =~ "session #{sub.session}"
+    assert text =~ "label hook"
+    assert text =~ "endpoint: /hooks/#{sub.id}"
+    assert text =~ "event: {{payload}}"
+    assert text =~ "(cut, #{byte_size(cut_tpl)} bytes)"
+    assert text =~ ~S(line\n\"q\")
+    one_text = ok_text(one)
+    assert one_text =~ sub.id
+    refute one_text =~ cut_sub.id
 
-    [result] =
-      coordinate(context, context.ann, [call("subscription_delete", %{"id" => subscription.id})])
+    for body <- [text, one_text], s <- [secret, cut_secret] do
+      refute body =~ s
+    end
 
-    assert %Message{is_error: false} = result
-    assert Message.text(result) == "subscription #{subscription.id} deleted"
-
-    assert {:ok, []} = Hub.subscriptions(context.hub, context.ann, nil)
+    # Cross-user delete is denied; owner's deletes succeed while bob's survives.
+    assert %Message{is_error: true} = other_del
+    assert Message.text(other_del) =~ "no such event subscription"
+    assert ok_text(del_sub) == "subscription #{sub.id} deleted"
+    assert ok_text(del_cut) == "subscription #{cut_sub.id} deleted"
+    assert {:ok, []} = Hub.subscriptions(ctx.hub, ctx.ann, nil)
+    assert {:ok, [%{id: bob_id}]} = Hub.subscriptions(ctx.hub, ctx.bob, nil)
+    assert bob_id == bob_sub.id
   end
 
-  test "the list stays under the result bound at the 256-subscription cap", context do
+  test "subscription_list stays under the result bound at the 256-subscription cap", ctx do
     template = String.duplicate("p", @max_template - 11) <> "{{payload}}"
 
     for _ <- 1..16 do
-      {:ok, session} =
-        Hub.start_session(context.hub, context.ann, model: "fake/echo", cwd: context.dir)
-
-      for _ <- 1..16 do
-        {:ok, _} =
-          Hub.subscribe(context.hub, context.ann, %{
-            "session" => session.id,
-            "prompt" => template
-          })
-      end
+      session = start_session(ctx, ctx.ann)
+      for _ <- 1..16, do: subscribe!(ctx, ctx.ann, session, template)
     end
 
-    [result] = coordinate(context, context.ann, [call("subscription_list", %{})])
-    assert %Message{is_error: false} = result
-    text = Message.text(result)
-
+    [result] = coordinate(ctx, ctx.ann, [call("subscription_list", %{})])
+    text = ok_text(result)
     assert byte_size(text) < 60_100
     assert text =~ ~r/\n\d+ more not shown; list the subscriptions of one session/
     assert text =~ "(cut, 16384 bytes)"
-  end
-
-  test "a cut template is escaped and marked", context do
-    template = "line\n\"q\" " <> String.duplicate("p", 300) <> "{{payload}}"
-
-    {:ok, session} =
-      Hub.start_session(context.hub, context.ann, model: "fake/echo", cwd: context.dir)
-
-    {:ok, _} =
-      Hub.subscribe(context.hub, context.ann, %{"session" => session.id, "prompt" => template})
-
-    [result] = coordinate(context, context.ann, [call("subscription_list", %{})])
-    assert %Message{is_error: false} = result
-    text = Message.text(result)
-
-    assert text =~ "(cut, #{byte_size(template)} bytes)"
-    assert text =~ ~S(line\n\"q\")
   end
 end
