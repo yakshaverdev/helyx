@@ -11,20 +11,18 @@ function thread(id: string, extra: Partial<Thread> = {}): Thread {
 }
 
 describe("sections", () => {
-  it("puts each waiting thread in Needs you across all projects, newest first", () => {
-    const s = sections(
+  it("puts waiting threads in Needs you newest-first across projects, even when snoozed", () => {
+    const waiting = sections(
       [thread("a", { status: "waiting", activeAt: NOW - 10, project: "site" }), thread("b", { status: "waiting", activeAt: NOW - 5 }), thread("c")],
       NOW,
       projectGrouping,
     );
-    expect(s.needs.map((t) => t.id)).toEqual(["b", "a"]);
-    expect(s.groups.flatMap((g) => g.threads.map((t) => t.id))).toEqual(["c"]);
-  });
+    expect(waiting.needs.map((t) => t.id)).toEqual(["b", "a"]);
+    expect(waiting.groups.flatMap((g) => g.threads.map((t) => t.id))).toEqual(["c"]);
 
-  it("keeps a thread that needs you in Needs you even when snoozed or settled", () => {
-    const s = sections([thread("a", { status: "waiting", inbox: { ...OPEN, snoozedUntil: NOW + 100 } })], NOW);
-    expect(s.needs).toHaveLength(1);
-    expect(s.snoozed).toHaveLength(0);
+    const snoozed = sections([thread("a", { status: "waiting", inbox: { ...OPEN, snoozedUntil: NOW + 100 } })], NOW);
+    expect(snoozed.needs).toHaveLength(1);
+    expect(snoozed.snoozed).toHaveLength(0);
   });
 
   it("groups open threads by project, pinned first, with the cwd for a new thread", () => {
@@ -42,13 +40,10 @@ describe("sections", () => {
     expect(s.groups[1].cwd).toBe("/home/dev/site");
   });
 
-  it("falls back to Working and Idle in the bare shell", () => {
+  it("falls back to Working and Idle in the bare shell and omits empty groups", () => {
     const s = sections([thread("run", { status: "running" }), thread("idle"), thread("other", { project: "site" })], NOW);
     expect(s.groups.map((g) => g.label)).toEqual(["Working", "Idle"]);
     expect(s.groups[1].threads.map((t) => t.id)).toEqual(["idle", "other"]);
-  });
-
-  it("draws no empty attention group", () => {
     expect(attentionGroups([thread("idle")]).map((g) => g.key)).toEqual(["idle"]);
   });
 
@@ -70,28 +65,20 @@ describe("sections", () => {
   });
 });
 
-describe("threadsOf", () => {
-  it("reads live sessions on a server with no Hub", () => {
+describe("threadsOf and helpers", () => {
+  it("maps live sessions without Hub and filters titles by each word", () => {
     const threads = threadsOf({ ...EMPTY_SNAPSHOT, live: [{ id: "x", instanceId: "i", cwd: "/a/b/proj", model: "m", running: true }] });
     expect(threads[0]).toMatchObject({ id: "x", title: "proj", status: "running" });
-  });
-});
-
-describe("helpers", () => {
-  it("filters titles by each word", () => {
     expect(filterThreads([thread("a", { title: "Fix the pairing race" }), thread("b", { title: "Docs" })], "pair race").map((t) => t.id)).toEqual(["a"]);
   });
 
-  it("formats relative times in tabular steps", () => {
-    expect(relativeTime(NOW - 30, NOW)).toBe("now");
-    expect(relativeTime(NOW - 120, NOW)).toBe("2m");
-    expect(relativeTime(NOW - 7_200, NOW)).toBe("2h");
-    expect(relativeTime(NOW - 172_800, NOW)).toBe("2d");
-  });
-
-  it("snoozes a swipe until tomorrow at 9:00", () => {
-    const at = new Date(2026, 11, 11, 22, 15);
-    const until = new Date(tomorrowAtNine(at) * 1000);
-    expect([until.getDate(), until.getHours(), until.getMinutes()]).toEqual([12, 9, 0]);
+  it("formats relative times in tabular steps and snoozes until tomorrow at 9:00", () => {
+    for (const [delta, want] of [[30, "now"], [120, "2m"], [7_200, "2h"], [172_800, "2d"]] as const) {
+      expect(relativeTime(NOW - delta, NOW), `${delta}s ago`).toBe(want);
+    }
+    const until = new Date(tomorrowAtNine(new Date(2026, 11, 11, 22, 15)) * 1000);
+    expect(until.getDate()).toBe(12);
+    expect(until.getHours()).toBe(9);
+    expect(until.getMinutes()).toBe(0);
   });
 });

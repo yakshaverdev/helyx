@@ -52,7 +52,7 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("the bare shell", () => {
-  it("asks for no checkpoint when a thread opens and when a turn ends", async () => {
+  it("asks for no checkpoint on open or turn end and gives turn footers no facts", async () => {
     const { store, list } = await connected();
     const stop = followTurnEnds(store, BARE);
     const ended = vi.fn();
@@ -67,10 +67,7 @@ describe("the bare shell", () => {
     expect(list).not.toHaveBeenCalled();
     expect(kept(store)).toEqual({});
     stop();
-  });
 
-  it("gives the footer of a turn no fact", async () => {
-    const { store } = await connected();
     await open(store, BARE, "s-docs");
     await codingOf(store).requestCheckpoints("s-docs");
     await settle();
@@ -80,12 +77,31 @@ describe("the bare shell", () => {
 });
 
 describe("Helyx Code", () => {
-  it("asks for the checkpoints when a thread opens", async () => {
-    const { store, list } = await connected();
+  it("loads checkpoints on open, exposes Restore only for finished checkpointed turns, and restores with Undo", async () => {
+    const { store, list, restore } = await connected();
     await open(store, CODE, "s-docs");
     await settle();
     expect(list.mock.calls).toEqual([["s-docs"]]);
     expect(idsOf(store, "s-docs")).toEqual(DOCS);
+
+    // Open and uncheckpointed turns receive no Restore menu.
+    expect(factsOf(store, CODE, "s-docs", turn("turn-docs-2", { open: true }))).toEqual([]);
+    expect(factsOf(store, CODE, "s-docs", turn("other", { paths: ["a.md"] }))).toEqual([{ key: "files", text: "1 file changed", opens: { inspector: "changes", focus: "turn" } }]);
+    const [newest] = kept(store)["s-docs"];
+    expect(checkpointOf(turn("unknown"), [newest])).toBeNull();
+
+    // Finished checkpointed turn exposes files + Restore menu with Undo.
+    const facts = factsOf(store, CODE, "s-docs", turn("turn-docs-1", { paths: ["a.md", "b.md"] }));
+    expect(facts.map((f) => [f.key, f.text])).toEqual([["files", "2 files changed"], ["restore", "Restore 4be01c2"]]);
+    expect(facts[0].opens).toEqual({ inspector: "changes", focus: "turn:turn-docs-1" });
+    expect(facts[1].menu).toMatchObject({ title: "Restore 4be01c2", items: [{ title: "Files" }] });
+
+    facts[1].menu!.items[0].onPress();
+    await settle();
+    expect(restore.mock.calls).toEqual([["s-docs", "turn-docs-1"]]);
+    expect(store.getState().toast).toMatchObject({ text: "Files restored", undo: true });
+    store.undo();
+    expect(restore).toHaveBeenLastCalledWith("s-docs", "turn-docs-2");
   });
 
   it("asks again when a turn of the followed thread ends, and stops with the shell", async () => {
@@ -105,36 +121,6 @@ describe("Helyx Code", () => {
     await store.send("s-hero", "Once more", false);
     await settle(4_000);
     expect(list).toHaveBeenCalledTimes(2);
-  });
-
-  it("gives a finished turn its Restore, and restores the files from its menu", async () => {
-    const { store, restore } = await connected();
-    await open(store, CODE, "s-docs");
-    await settle();
-    const facts = factsOf(store, CODE, "s-docs", turn("turn-docs-1", { paths: ["a.md", "b.md"] }));
-    expect(facts.map((f) => [f.key, f.text])).toEqual([
-      ["files", "2 files changed"],
-      ["restore", "Restore 4be01c2"],
-    ]);
-    expect(facts[0].opens).toEqual({ inspector: "changes", focus: "turn:turn-docs-1" });
-    expect(facts[1].menu).toMatchObject({ title: "Restore 4be01c2", items: [{ title: "Files" }] });
-
-    facts[1].menu!.items[0].onPress();
-    await settle();
-    expect(restore.mock.calls).toEqual([["s-docs", "turn-docs-1"]]);
-    expect(store.getState().toast).toMatchObject({ text: "Files restored", undo: true });
-    store.undo();
-    expect(restore).toHaveBeenLastCalledWith("s-docs", "turn-docs-2");
-  });
-
-  it("gives an open turn and a turn with no checkpoint no Restore", async () => {
-    const { store } = await connected();
-    await open(store, CODE, "s-docs");
-    await settle();
-    expect(factsOf(store, CODE, "s-docs", turn("turn-docs-2", { open: true }))).toEqual([]);
-    expect(factsOf(store, CODE, "s-docs", turn("other", { paths: ["a.md"] }))).toEqual([{ key: "files", text: "1 file changed", opens: { inspector: "changes", focus: "turn" } }]);
-    const [newest] = kept(store)["s-docs"];
-    expect(checkpointOf(turn("unknown"), [newest])).toBeNull();
   });
 });
 
@@ -178,53 +164,37 @@ describe("the reply of a checkpoint list", () => {
     expect(idsOf(store, "s-hero")).toBeUndefined();
   });
 
-  it("drops a reply that no request of this connection asked for", async () => {
-    const { store, bridge } = await connected();
+  it("drops unsolicited replies, keeps checkpoints on failure, and ignores older out-of-order replies", async () => {
+    const { store, bridge, list } = await connected();
     codingOf(store);
     await bridge.checkpointsList("s-docs");
     await settle();
-    expect(kept(store)).toEqual({});
-  });
+    expect(kept(store), "unsolicited reply dropped").toEqual({});
 
-  it("ignores an older reply for the same session that arrives after a newer one", async () => {
-    const { store, bridge } = await connected();
-    const baseAdd = bridge.addSnapshotListener.bind(bridge);
-    let current = store.getState().snapshot;
-    const unsub = baseAdd((s) => {
-      current = s;
-    });
+    // Failed refresh retains previously loaded checkpoints.
+    await codingOf(store).requestCheckpoints("s-docs");
+    await settle();
+    list.mockRejectedValueOnce(new Error("the connection is not open"));
+    await codingOf(store).requestCheckpoints("s-docs");
+    await settle();
+    expect(idsOf(store, "s-docs"), "kept after failure").toEqual(DOCS);
+
+    // Newer request (902) completes first, then older (901) arrives late and is ignored.
+    const base = store.getState().snapshot;
     const emit = (send: number, turnIds: string[]) => {
-      const checkpoints = turnIds.map((turnId, i) => ({
-        turnId,
-        refName: `refs/helyx/checkpoints/s-docs/${turnId}`,
-        sha: `aaa000${i}`,
-        createdAt: (i + 1) * 1000,
-      }));
-      (store as unknown as { onSnapshot: (s: typeof current) => void }).onSnapshot({
-        ...current,
+      const checkpoints = turnIds.map((turnId, i) => ({ turnId, refName: `refs/helyx/checkpoints/s-docs/${turnId}`, sha: `aaa000${i}`, createdAt: (i + 1) * 1000 }));
+      (store as unknown as { onSnapshot: (s: typeof base) => void }).onSnapshot({
+        ...base,
         replies: [{ type: "checkpointsList", send, checkpoints }],
         outcomes: [{ send, outcome: { type: "ok" } }],
       });
     };
-    const spy = vi.spyOn(bridge, "checkpointsList");
-    spy.mockResolvedValueOnce(901).mockResolvedValueOnce(902);
+    list.mockResolvedValueOnce(901).mockResolvedValueOnce(902);
     await codingOf(store).requestCheckpoints("s-docs");
     await codingOf(store).requestCheckpoints("s-docs");
-    // Newer request (902) completes first, then older (901) arrives late.
     emit(902, ["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
     expect(idsOf(store, "s-docs")).toEqual(["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
     emit(901, ["turn-docs-1"]);
-    expect(idsOf(store, "s-docs")).toEqual(["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
-    unsub();
-  });
-
-  it("keeps the checkpoints that it has when a request fails", async () => {
-    const { store, bridge } = await connected();
-    await codingOf(store).requestCheckpoints("s-docs");
-    await settle();
-    vi.spyOn(bridge, "checkpointsList").mockRejectedValueOnce(new Error("the connection is not open"));
-    await codingOf(store).requestCheckpoints("s-docs");
-    await settle();
-    expect(idsOf(store, "s-docs")).toEqual(DOCS);
+    expect(idsOf(store, "s-docs"), "older reply ignored").toEqual(["turn-docs-3", "turn-docs-2", "turn-docs-1"]);
   });
 });

@@ -1,12 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
-import { HEALTHY_MS, OtaController, checkManifest, matchesAsset, compareVersions, manifestUrlOf, parseManifest, pinnedKeyFor, type KeyValue, type UpdatesRuntime } from "../lib/ota";
+import {
+  HEALTHY_MS, OtaController, checkManifest, compareVersions, manifestUrlOf, matchesAsset, parseManifest, pinnedKeyFor,
+  type KeyValue, type OtaDeps, type UpdatesRuntime,
+} from "../lib/ota";
 
-function memory(): KeyValue & { data: Map<string, string> } {
+const ZERO_SHA = "00".repeat(32);
+
+type MemoryStore = KeyValue & { data: Map<string, string> };
+type MockRuntime = UpdatesRuntime & { calls: string[] };
+type ControllerOverrides = Omit<Partial<OtaDeps>, "storage" | "updates"> & { storage?: MemoryStore; updates?: MockRuntime };
+
+function memory(): MemoryStore {
   const data = new Map<string, string>();
   return { data, get: async (k) => data.get(k) ?? null, set: async (k, v) => void data.set(k, v) };
 }
 
-function runtime(current: string | null = "1.0.0"): UpdatesRuntime & { calls: string[] } {
+function runtime(current: string | null = "1.0.0", over: Partial<UpdatesRuntime> = {}): MockRuntime {
   const calls: string[] = [];
   return {
     calls,
@@ -15,239 +24,190 @@ function runtime(current: string | null = "1.0.0"): UpdatesRuntime & { calls: st
     fetchUpdate: async () => (calls.push("fetch"), true),
     reload: async () => void calls.push("reload"),
     prepareRollback: async () => (calls.push("prepareRollback"), true),
+    ...over,
   };
 }
 
-function controller(storage = memory(), updates = runtime(), fetchJson: (url: string) => Promise<unknown> = async () => ({ version: "1.1.0", runtimeVersion: "0.1.0" })) {
+const signedManifest = (over: Record<string, unknown> = {}) => ({
+  version: "1.1.0",
+  runtimeVersion: "0.1.0",
+  signature: "sig",
+  publicKey: "key",
+  sha256: ZERO_SHA,
+  ...over,
+});
+
+function controller(over: ControllerOverrides = {}) {
+  const storage = over.storage ?? memory();
+  const updates = over.updates ?? runtime();
   const timers: { fn: () => void; ms: number }[] = [];
   const ota = new OtaController({
-    storage,
-    updates,
     manifestUrl: () => "https://studio:7878/ota/manifest",
-    fetchJson,
+    fetchJson: async () => ({ version: "1.1.0", runtimeVersion: "0.1.0" }),
     setTimer: (fn, ms) => (timers.push({ fn, ms }), timers.length),
     clearTimer: () => {},
+    ...over,
+    storage,
+    updates,
   });
   return { ota, timers, storage, updates };
 }
 
-describe("safe mode", () => {
-  it("starts in safe mode after two launches in a row that crashed", async () => {
-    const storage = memory();
-    expect((await controller(storage).ota.boot()).safeMode).toBe(false);
-    expect((await controller(storage).ota.boot()).safeMode).toBe(false);
-    const third = await controller(storage).ota.boot();
-    expect(third).toEqual({ safeMode: true, failedLaunches: 2 });
+function reporting(over: ControllerOverrides = {}) {
+  const reports: unknown[] = [];
+  const ctx = controller({
+    manifestUrl: () => manifestUrlOf("studio", 7878),
+    fetchJson: async () => ({}),
+    canReportHealth: () => true,
+    sendHealth: async (body) => void reports.push(body),
+    ...over,
   });
+  return { ...ctx, reports };
+}
 
-  it("clears the count after 30 healthy seconds", async () => {
+describe("safe mode", () => {
+  it("trips safe mode after two failed launches and clears on heartbeat or clean background", async () => {
+    const cleanStorage = memory();
+    for (let i = 0; i < 2; i++) {
+      const { ota } = controller({ storage: cleanStorage });
+      await ota.boot();
+      await ota.markCleanBackground();
+    }
+    expect((await controller({ storage: cleanStorage }).ota.boot()).safeMode).toBe(false);
+
     const storage = memory();
-    await controller(storage).ota.boot();
-    await controller(storage).ota.boot();
-    const { ota, timers } = controller(storage);
-    await ota.boot();
+    expect((await controller({ storage }).ota.boot()).safeMode).toBe(false);
+    expect((await controller({ storage }).ota.boot()).safeMode).toBe(false);
+    const { ota, timers } = controller({ storage });
+    expect(await ota.boot()).toEqual({ safeMode: true, failedLaunches: 2 });
+
     const healthy = vi.fn();
     ota.startHeartbeat(healthy);
     expect(timers[0].ms).toBe(HEALTHY_MS);
     timers[0].fn();
     await vi.waitFor(() => expect(healthy).toHaveBeenCalled());
-    expect((await controller(storage).ota.boot()).safeMode).toBe(false);
+    expect((await controller({ storage }).ota.boot()).safeMode).toBe(false);
   });
 
-  it("rolls back with a clean count in one tap", async () => {
-    const { ota, storage, updates } = controller();
-    await ota.boot();
-    await ota.rollBack();
-    expect(storage.data.get("helyx.ota.failedLaunches")).toBe("0");
-    expect(updates.calls).toEqual(["prepareRollback", "reload"]);
-  });
+  it("rolls back with a clean count, or keeps safe mode when rollback preparation fails", async () => {
+    const ok = controller();
+    await ok.ota.boot();
+    await ok.ota.rollBack();
+    expect(ok.storage.data.get("helyx.ota.failedLaunches")).toBe("0");
+    expect(ok.updates.calls).toEqual(["prepareRollback", "reload"]);
 
-  it("keeps safe mode when Expo cannot prepare the embedded bundle", async () => {
-    const { ota, storage, updates } = controller();
-    await ota.boot();
-    await ota.boot();
-    updates.prepareRollback = async () => false;
-    expect(await ota.rollBack()).toBe(false);
-    expect((await controller(storage).ota.boot()).safeMode).toBe(true);
-    expect(updates.calls).toEqual([]);
+    const fail = controller({ updates: runtime("1.0.0", { prepareRollback: async () => false }) });
+    await fail.ota.boot();
+    await fail.ota.boot();
+    expect(await fail.ota.rollBack()).toBe(false);
+    expect((await controller({ storage: fail.storage }).ota.boot()).safeMode).toBe(true);
+    expect(fail.updates.calls).toEqual([]);
   });
 });
 
 describe("the manifest", () => {
-  it("compares dotted versions as numbers", () => {
-    expect(compareVersions("1.10.0", "1.9.9")).toBe(1);
-    expect(compareVersions("1.0", "1.0.0")).toBe(0);
-    expect(compareVersions("0.9.1", "1.0.0")).toBe(-1);
-  });
+  it("compares versions, checks compatibility, parses manifests, and formats URLs", () => {
+    for (const [a, b, expected] of [
+      ["1.10.0", "1.9.9", 1],
+      ["1.0", "1.0.0", 0],
+      ["0.9.1", "1.0.0", -1],
+    ] as const) {
+      expect(compareVersions(a, b), `compareVersions(${a}, ${b})`).toBe(expected);
+    }
 
-  it("offers a newer bundle of the same runtime", () => {
     const m = parseManifest({ version: "1.1.0", runtimeVersion: "0.1.0" })!;
-    expect(checkManifest(m, "1.0.0", "0.1.0").state).toBe("available");
-    expect(checkManifest(m, "1.1.0", "0.1.0").state).toBe("current");
-    expect(checkManifest(m, null, "0.1.0").state).toBe("available");
-    expect(checkManifest(m, "1.0.0", "0.2.0").state).toBe("incompatible");
-  });
+    for (const [current, rt, state] of [
+      ["1.0.0", "0.1.0", "available"],
+      ["1.1.0", "0.1.0", "current"],
+      [null, "0.1.0", "available"],
+      ["1.0.0", "0.2.0", "incompatible"],
+    ] as const) {
+      expect(checkManifest(m, current, rt).state, `checkManifest(${current}, ${rt})`).toBe(state);
+    }
 
-  it("refuses a manifest with no version", () => {
     expect(parseManifest({ runtimeVersion: "1" })).toBeNull();
     expect(parseManifest("1.0.0")).toBeNull();
-  });
-
-  it("checks the server and applies the update", async () => {
-    const signed = { version: "1.1.0", runtimeVersion: "0.1.0", signature: "sig", publicKey: "key", sha256: "00".repeat(32) };
-    const { ota, updates } = controller(memory(), runtime(), async () => signed);
-    const check = await ota.checkForUpdate();
-    expect(check.state).toBe("available");
-    expect(await ota.applyUpdate()).toBe(true);
-    expect(updates.calls).toEqual(["fetch", "reload"]);
-  });
-
-  it("refuses unsigned updates and checks the Expo asset against the signed digest", async () => {
-    const { ota, updates } = controller();
-    expect(await ota.applyUpdate()).toBe(false);
-    expect(updates.calls).toEqual([]);
-    const signed = { version: "1.1.0", runtimeVersion: "0.1.0", notes: null, sha256: "00".repeat(32) };
-    const asset = { runtimeVersion: "0.1.0", extra: { helyxVersion: "1.1.0" }, launchAsset: { hash: "A".repeat(43) } };
-    expect(matchesAsset(asset, signed)).toBe(true);
-    expect(matchesAsset(asset, { ...signed, sha256: "ff".repeat(32) })).toBe(false);
-  });
-
-  it("reports a failed fetch as an error", async () => {
-    const { ota } = controller(memory(), runtime(), async () => {
-      throw new Error("offline");
-    });
-    expect(await ota.checkForUpdate()).toEqual({ state: "error", reason: "offline" });
-  });
-});
-
-describe("signed manifests and health reports", () => {
-  it("keeps the signature fields of a Helyx manifest", () => {
-    const m = parseManifest({
-      version: "0.1.2",
-      runtimeVersion: "0.1.0",
-      notes: "Fix swipe gesture",
-      sha256: "ab",
-      signature: "sig",
-      publicKey: "key",
-      url: "/mobile/bundles/0.1.2",
-      publishedAt: 1,
-    });
-    expect(m).toEqual({
-      version: "0.1.2",
-      runtimeVersion: "0.1.0",
-      notes: "Fix swipe gesture",
-      sha256: "ab",
-      signature: "sig",
-      publicKey: "key",
-      url: "/mobile/bundles/0.1.2",
-    });
     expect(parseManifest({ version: "1.0.0", sha256: 1 })).toEqual({ version: "1.0.0", runtimeVersion: null, notes: null });
-  });
-
-  function reporting(storage = memory()) {
-    const reports: unknown[] = [];
-    const ota = new OtaController({
-      storage,
-      updates: runtime(),
-      manifestUrl: () => manifestUrlOf("studio", 7878),
-      fetchJson: async () => ({}),
-      canReportHealth: () => true,
-      sendHealth: async (body) => void reports.push(body),
-      setTimer: () => 0,
-      clearTimer: () => {},
-    });
-    return { ota, reports };
-  }
-
-  it("reports a healthy bundle", async () => {
-    const { ota, reports } = reporting();
-    await ota.markHealthy();
-    await vi.waitFor(() => expect(reports).toHaveLength(1));
-    expect(reports[0]).toEqual({ version: "1.0.0", status: "healthy" });
-  });
-
-  it("reports a failed bundle when safe mode starts", async () => {
-    const storage = memory();
-    await reporting(storage).ota.boot();
-    await reporting(storage).ota.boot();
-    const { ota, reports } = reporting(storage);
-    expect((await ota.boot()).safeMode).toBe(true);
-    await vi.waitFor(() => expect(reports).toHaveLength(1));
-    expect(reports[0]).toEqual({ version: "1.0.0", status: "failed", reason: "2 launches did not get healthy" });
-  });
-
-  it("does not report a roll back as healthy, and never throws", async () => {
-    const { ota, reports } = reporting();
-    await ota.rollBack();
-    expect(reports).toEqual([]);
-    const offline = new OtaController({
-      storage: memory(),
-      updates: runtime(),
-      manifestUrl: () => null,
-      fetchJson: async () => ({}),
-      canReportHealth: () => true,
-      sendHealth: async () => {
-        throw new Error("offline");
-      },
-      setTimer: () => 0,
-      clearTimer: () => {},
-    });
-    expect(await offline.reportHealth("healthy")).toBe(false);
-    expect(await controller().ota.reportHealth("healthy")).toBe(false);
-  });
-
-  it("serves the manifest under /mobile", () => {
+    const expected = {
+      version: "0.1.2",
+      runtimeVersion: "0.1.0",
+      notes: "Fix swipe gesture",
+      sha256: "ab",
+      signature: "sig",
+      publicKey: "key",
+      url: "/mobile/bundles/0.1.2",
+    };
+    expect(parseManifest({ ...expected, publishedAt: 1 })).toEqual(expected);
     expect(manifestUrlOf("::1", 7878)).toBe("https://[::1]:7878/mobile/manifest.json");
   });
 
-  it("clears launch count on clean background and skips failed reports for embedded launches", async () => {
-    const storage = memory();
-    const first = controller(storage);
-    await first.ota.boot();
-    await first.ota.markCleanBackground();
-    const second = controller(storage);
-    await second.ota.boot();
-    await second.ota.markCleanBackground();
-    expect((await controller(storage).ota.boot()).safeMode).toBe(false);
+  it("applies signed updates, rejects unsigned or mismatched assets, and reports fetch errors", async () => {
+    const ok = controller({ fetchJson: async () => signedManifest() });
+    expect((await ok.ota.checkForUpdate()).state).toBe("available");
+    expect(await ok.ota.applyUpdate()).toBe(true);
+    expect(ok.updates.calls).toEqual(["fetch", "reload"]);
 
-    const reports: unknown[] = [];
-    const embeddedStorage = memory();
-    const embeddedRuntime: UpdatesRuntime = { ...runtime("0.1.0"), isEmbedded: () => true };
-    const makeEmbedded = () =>
-      new OtaController({
-        storage: embeddedStorage,
-        updates: embeddedRuntime,
-        manifestUrl: () => manifestUrlOf("studio", 7878),
-        fetchJson: async () => ({}),
-        canReportHealth: () => true,
-        sendHealth: async (body) => void reports.push(body),
-        setTimer: () => 0,
-        clearTimer: () => {},
-      });
-    await makeEmbedded().boot();
-    await makeEmbedded().boot();
-    expect((await makeEmbedded().boot()).safeMode).toBe(true);
-    expect(reports).toEqual([]);
+    const unsigned = controller();
+    expect(await unsigned.ota.applyUpdate()).toBe(false);
+    expect(unsigned.updates.calls).toEqual([]);
+
+    const signed = { version: "1.1.0", runtimeVersion: "0.1.0", notes: null, sha256: ZERO_SHA };
+    const asset = { runtimeVersion: "0.1.0", extra: { helyxVersion: "1.1.0" }, launchAsset: { hash: "A".repeat(43) } };
+    expect(matchesAsset(asset, signed)).toBe(true);
+    expect(matchesAsset(asset, { ...signed, sha256: "ff".repeat(32) })).toBe(false);
+
+    const offline = controller({ fetchJson: () => Promise.reject(new Error("offline")) });
+    expect(await offline.ota.checkForUpdate()).toEqual({ state: "error", reason: "offline" });
   });
+});
 
-  it("pins the server signing key on first manifest and rejects a different key", async () => {
+describe("health reports", () => {
+  it("reports healthy and failed OTA bundles, and suppresses reports on rollback, errors, or embedded launches", async () => {
+    const healthy = reporting();
+    await healthy.ota.markHealthy();
+    await vi.waitFor(() => expect(healthy.reports).toHaveLength(1));
+    expect(healthy.reports[0]).toEqual({ version: "1.0.0", status: "healthy" });
+
+    const failedStorage = memory();
+    for (let i = 0; i < 2; i++) await reporting({ storage: failedStorage }).ota.boot();
+    const failed = reporting({ storage: failedStorage });
+    expect((await failed.ota.boot()).safeMode).toBe(true);
+    await vi.waitFor(() => expect(failed.reports).toHaveLength(1));
+    expect(failed.reports[0]).toEqual({ version: "1.0.0", status: "failed", reason: "2 launches did not get healthy" });
+
+    const embeddedStorage = memory();
+    const embeddedUpdates = runtime("0.1.0", { isEmbedded: () => true });
+    const embeddedReports: unknown[] = [];
+    const sendEmbedded = async (body: unknown) => {
+      embeddedReports.push(body);
+    };
+    for (let i = 0; i < 2; i++) {
+      await reporting({ storage: embeddedStorage, updates: embeddedUpdates, sendHealth: sendEmbedded }).ota.boot();
+    }
+    const embedded = reporting({ storage: embeddedStorage, updates: embeddedUpdates, sendHealth: sendEmbedded });
+    expect((await embedded.ota.boot()).safeMode).toBe(true);
+    expect(embeddedReports).toEqual([]);
+
+    const rolled = reporting();
+    await rolled.ota.rollBack();
+    expect(rolled.reports).toEqual([]);
+
+    const offline = reporting({ manifestUrl: () => null, sendHealth: () => Promise.reject(new Error("offline")) });
+    expect(await offline.ota.reportHealth("healthy")).toBe(false);
+    expect(await controller().ota.reportHealth("healthy")).toBe(false);
+  });
+});
+
+describe("signing key pinning and build gate", () => {
+  it("pins signing keys per server scope, rejects rotation until cleared, and encodes keys safely", async () => {
     const storage = memory();
-    const first = controller(storage, runtime(), async () => ({
-      version: "1.1.0",
-      runtimeVersion: "0.1.0",
-      publicKey: "key-A",
-      signature: "sig-A",
-      sha256: "00".repeat(32),
-    }));
+    const first = controller({ storage, fetchJson: async () => signedManifest({ publicKey: "key-A", signature: "sig-A" }) });
     expect((await first.ota.checkForUpdate()).state).toBe("available");
 
-    const rotated = controller(storage, runtime(), async () => ({
-      version: "1.2.0",
-      runtimeVersion: "0.1.0",
-      publicKey: "key-B",
-      signature: "sig-B",
-      sha256: "11".repeat(32),
-    }));
+    const rotated = controller({
+      storage,
+      fetchJson: async () => signedManifest({ version: "1.2.0", publicKey: "key-B", signature: "sig-B", sha256: "11".repeat(32) }),
+    });
     expect(await rotated.ota.checkForUpdate()).toEqual({
       state: "error",
       reason: "The server's signing key does not match the pinned key.",
@@ -255,50 +215,21 @@ describe("signed manifests and health reports", () => {
 
     await rotated.ota.clearPinnedKey();
     expect((await rotated.ota.checkForUpdate()).state).toBe("available");
-  });
 
-  it("scopes signing key pins by serverKey and disables update checks when OTA is off", async () => {
-    const storage = memory();
     let activeServer = "paired:server-a";
     let key = "key-A";
-    const ota = new OtaController({
-      storage,
-      updates: runtime(),
+    const scoped = controller({
       serverKey: () => activeServer,
       manifestUrl: () => manifestUrlOf("studio", 7878),
-      fetchJson: async () => ({
-        version: "1.1.0",
-        runtimeVersion: "0.1.0",
-        publicKey: key,
-        signature: "sig",
-        sha256: "00".repeat(32),
-      }),
-      setTimer: () => 0,
-      clearTimer: () => {},
+      fetchJson: async () => signedManifest({ publicKey: key }),
     });
-    expect((await ota.checkForUpdate()).state).toBe("available");
+    expect((await scoped.ota.checkForUpdate()).state).toBe("available");
     activeServer = "paired:server-b";
     key = "key-B";
-    expect((await ota.checkForUpdate()).state).toBe("available");
+    expect((await scoped.ota.checkForUpdate()).state).toBe("available");
     activeServer = "paired:server-a";
-    expect((await ota.checkForUpdate()).state).toBe("error");
+    expect((await scoped.ota.checkForUpdate()).state).toBe("error");
 
-    const disabled = new OtaController({
-      storage: memory(),
-      updates: { ...runtime(), isEnabled: () => false },
-      manifestUrl: () => manifestUrlOf("studio", 7878),
-      fetchJson: async () => ({ version: "1.1.0", runtimeVersion: "0.1.0" }),
-      setTimer: () => 0,
-      clearTimer: () => {},
-    });
-    expect(disabled.enabled).toBe(false);
-    expect(await disabled.checkForUpdate()).toEqual({
-      state: "error",
-      reason: "Over-the-wire updates are not enabled in this build.",
-    });
-  });
-
-  it("encodes scoped signing keys with only SecureStore-valid characters without collisions", () => {
     const keys = [
       pinnedKeyFor(null),
       pinnedKeyFor("paired:studio"),
@@ -307,9 +238,21 @@ describe("signed manifests and health reports", () => {
       pinnedKeyFor("paired:a_5f_b"),
       pinnedKeyFor("paired:my server/prod"),
     ];
-    for (const key of keys) {
-      expect(key).toMatch(/^[\w.-]+$/);
+    for (const encoded of keys) {
+      expect(encoded, `encoded key ${encoded}`).toMatch(/^[\w.-]+$/);
     }
     expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("disables update checks when OTA is off", async () => {
+    const disabled = controller({
+      updates: runtime("1.0.0", { isEnabled: () => false }),
+      manifestUrl: () => manifestUrlOf("studio", 7878),
+    });
+    expect(disabled.ota.enabled).toBe(false);
+    expect(await disabled.ota.checkForUpdate()).toEqual({
+      state: "error",
+      reason: "Over-the-wire updates are not enabled in this build.",
+    });
   });
 });
