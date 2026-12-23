@@ -10,6 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invokeError } from "./invoke";
 import { createMockBridge } from "./mock";
+import { providerBilling } from "../../../shared/models";
 import type {
   Ask,
   Checkpoint,
@@ -333,7 +334,19 @@ function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> 
 }
 
 function mapProvider(p: RawProvider): Provider {
-  const firstInfo = Array.isArray(p.modelInfo) ? p.modelInfo[0] : undefined;
+  const billingByModel = new Map<string, string>();
+  const rawEntries: [string, RawModelInfo][] = Array.isArray(p.modelInfo)
+    ? p.modelInfo.map((m) => [m.id, m])
+    : p.modelInfo
+      ? Object.entries(p.modelInfo)
+      : [];
+  for (const [id, info] of rawEntries) {
+    if (info.billing?.trim()) billingByModel.set(id, info.billing);
+  }
+  const hasBilling = !!p.billing?.trim() || billingByModel.size > 0;
+  const billing = hasBilling
+    ? providerBilling(p.models, (m) => billingByModel.get(m), p.harness, p.billing)
+    : undefined;
   return {
     id: p.id,
     name: p.name ?? undefined,
@@ -341,7 +354,7 @@ function mapProvider(p: RawProvider): Provider {
     available: p.available,
     models: p.models,
     model_info: mapModelInfo(p.modelInfo),
-    billing: p.billing ?? firstInfo?.billing ?? undefined,
+    billing,
     limit: p.limit ?? undefined,
   };
 }

@@ -141,9 +141,9 @@ export const MOCK_PROVIDERS: Provider[] = [
     available: true,
     models: ["large-4", "medium-4", "small-4"],
     modelInfo: [
-      { id: "large-4", displayName: "Kestrel Large 4", subscription: true, contextWindow: 1_000_000, effortLevels: ["low", "medium", "high", "max"], defaultEffort: "high" },
-      { id: "medium-4", displayName: "Kestrel Medium 4", subscription: true, contextWindow: 400_000, effortLevels: ["low", "medium", "high"], defaultEffort: "medium" },
-      { id: "small-4", displayName: "Kestrel Small 4", subscription: true, contextWindow: 200_000, effortLevels: [], defaultEffort: null },
+      { id: "large-4", displayName: "Kestrel Large 4", billing: "subscription", contextWindow: 1_000_000, effortLevels: ["low", "medium", "high", "max"], defaultEffort: "high" },
+      { id: "medium-4", displayName: "Kestrel Medium 4", billing: "subscription", contextWindow: 400_000, effortLevels: ["low", "medium", "high"], defaultEffort: "medium" },
+      { id: "small-4", displayName: "Kestrel Small 4", billing: "subscription", contextWindow: 200_000, effortLevels: [], defaultEffort: null },
     ],
   },
   {
@@ -152,8 +152,8 @@ export const MOCK_PROVIDERS: Provider[] = [
     available: true,
     models: ["pro-2", "flash-2"],
     modelInfo: [
-      { id: "pro-2", displayName: "Orrery Pro 2", subscription: true, contextWindow: 1_000_000, effortLevels: ["minimal", "low", "medium", "high"], defaultEffort: "medium" },
-      { id: "flash-2", displayName: "Orrery Flash 2", subscription: true, contextWindow: 1_000_000, effortLevels: [], defaultEffort: null },
+      { id: "pro-2", displayName: "Orrery Pro 2", billing: "unknown", contextWindow: 1_000_000, effortLevels: ["minimal", "low", "medium", "high"], defaultEffort: "medium" },
+      { id: "flash-2", displayName: "Orrery Flash 2", billing: "unknown", contextWindow: 1_000_000, effortLevels: [], defaultEffort: null },
     ],
   },
   {
@@ -162,8 +162,8 @@ export const MOCK_PROVIDERS: Provider[] = [
     available: true,
     models: ["code-3", "code-mini"],
     modelInfo: [
-      { id: "code-3", displayName: "Tessera Code 3", subscription: false, contextWindow: 256_000, effortLevels: ["low", "high"], defaultEffort: "low" },
-      { id: "code-mini", displayName: "Tessera Code Mini", subscription: false, contextWindow: 128_000, effortLevels: [], defaultEffort: null },
+      { id: "code-3", displayName: "Tessera Code 3", billing: "api", contextWindow: 256_000, effortLevels: ["low", "high"], defaultEffort: "low" },
+      { id: "code-mini", displayName: "Tessera Code Mini", billing: "api", contextWindow: 128_000, effortLevels: [], defaultEffort: null },
     ],
   },
   {
@@ -171,7 +171,7 @@ export const MOCK_PROVIDERS: Provider[] = [
     harness: false,
     available: true,
     models: ["halcyon-14b"],
-    modelInfo: [{ id: "halcyon-14b", displayName: "Halcyon 14B", subscription: false, contextWindow: 32_000, effortLevels: [], defaultEffort: null }],
+    modelInfo: [{ id: "halcyon-14b", displayName: "Halcyon 14B", billing: "api", contextWindow: 32_000, effortLevels: [], defaultEffort: null }],
   },
   { id: "lumen", harness: true, available: false, models: [], modelInfo: [] },
   { id: "fake", harness: false, available: true, models: ["echo"], modelInfo: [] },

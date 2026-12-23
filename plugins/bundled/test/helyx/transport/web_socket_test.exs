@@ -364,7 +364,7 @@ defmodule Helyx.Transport.WebSocketTest do
 
     assert %{
              "display_name" => _,
-             "billing" => "subscription",
+             "billing" => "unknown",
              "context_window" => _,
              "effort_levels" => ["low", "medium", "high", "xhigh"],
              "default_effort" => "medium",

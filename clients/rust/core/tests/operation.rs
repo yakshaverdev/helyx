@@ -7,8 +7,8 @@ mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
 use helyx_client_core::frame::{
-    CheckpointInfo, GitFile, ModelInfo, PairedPeer, Provider, Reply, SearchHit, StartedWorktree,
-    Worktree,
+    Billing, CheckpointInfo, GitFile, ModelInfo, PairedPeer, Provider, Reply, SearchHit,
+    StartedWorktree, Worktree,
 };
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{self, Json, decode};
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":18}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":19}"#;
 
 /// Decoded outbound frames among `outputs`.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -754,10 +754,15 @@ fn typed_replies_decode_results_errors_and_breaks() {
             Op::providers_list(),
             json!({"providers": [
                 {"id": "openai", "kind": "api", "available": false, "models": ["gpt-5", "o3"]},
-                {"id": "codex", "kind": "harness", "available": true, "models": ["gpt-5"],
-                 "model_info": [{"id": "gpt-5", "display_name": "gpt-5", "billing": "subscription",
-                                 "context_window": 400000, "effort_levels": ["low", "high"],
-                                 "default_effort": "low", "legacy": true}]}
+                {"id": "codex", "kind": "harness", "available": true, "models": ["gpt-5", "o4"],
+                 "model_info": [
+                     {"id": "gpt-5", "display_name": "gpt-5", "billing": "unknown",
+                      "context_window": 400000, "effort_levels": ["low", "high"],
+                      "default_effort": "low", "legacy": true},
+                     {"id": "o4", "display_name": "o4", "billing": "subscription",
+                      "context_window": null, "effort_levels": [],
+                      "default_effort": null}
+                 ]}
             ]}),
             Reply::Providers(vec![
                 Provider {
@@ -771,16 +776,27 @@ fn typed_replies_decode_results_errors_and_breaks() {
                     id: "codex".into(),
                     harness: true,
                     available: true,
-                    models: vec!["gpt-5".into()],
-                    model_info: vec![ModelInfo {
-                        id: "gpt-5".into(),
-                        display_name: "gpt-5".into(),
-                        subscription: true,
-                        context_window: Some(400_000),
-                        effort_levels: vec!["low".into(), "high".into()],
-                        default_effort: Some("low".into()),
-                        legacy: true,
-                    }],
+                    models: vec!["gpt-5".into(), "o4".into()],
+                    model_info: vec![
+                        ModelInfo {
+                            id: "gpt-5".into(),
+                            display_name: "gpt-5".into(),
+                            billing: Billing::Unknown,
+                            context_window: Some(400_000),
+                            effort_levels: vec!["low".into(), "high".into()],
+                            default_effort: Some("low".into()),
+                            legacy: true,
+                        },
+                        ModelInfo {
+                            id: "o4".into(),
+                            display_name: "o4".into(),
+                            billing: Billing::Subscription,
+                            context_window: None,
+                            effort_levels: vec![],
+                            default_effort: None,
+                            legacy: false,
+                        },
+                    ],
                 },
             ]),
         ),

@@ -65,8 +65,12 @@ defmodule Helyx.ModelInfo do
     end
   end
 
-  @typedoc "The billing of a model: a plan of the user (a harness login) or metered API calls."
-  @type billing :: :subscription | :api
+  @typedoc """
+  The billing of a model: `:subscription` when confirmed to bill a user's plan,
+  `:api` for metered API calls billed directly by key, or `:unknown` when a CLI
+  or external provider controls charges.
+  """
+  @type billing :: :subscription | :api | :unknown
 
   @typedoc "The effort levels of a model and the one it uses by default; `nil` for none."
   @type effort :: {[String.t()], String.t()} | nil

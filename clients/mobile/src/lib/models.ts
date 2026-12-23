@@ -2,7 +2,14 @@
 // names, the `Recent and pinned` default, the provider row, and the effort
 // levels of each model.
 
-import { isInternalProvider, modelRef, providerIdName as providerName, searchModels } from "../../../shared/models";
+import {
+  isInternalProvider,
+  modelRef,
+  providerBilling,
+  providerIdName as providerName,
+  searchModels,
+  type Billing,
+} from "../../../shared/models";
 import type { ModelInfo, Provider } from "./types";
 
 export { formatContext, modelRef, providerIdName as providerName, searchModels, togglePin } from "../../../shared/models";
@@ -21,7 +28,6 @@ export interface ModelEntry {
   name: string;
   provider: string;
   providerName: string;
-  subscription: boolean;
   context: number | null;
   /** The effort levels, as the server orders them. Empty: no Effort chip. */
   efforts: string[];
@@ -42,6 +48,20 @@ function infoOf(provider: Provider, model: string): ModelInfo | undefined {
   return provider.modelInfo.find((m) => m.id === model);
 }
 
+/**
+ * Resolves a model's billing from new `billing` or legacy `subscription` fields.
+ * Legacy `subscription: true` on a harness came from older servers/binaries that
+ * marked every CLI harness as a subscription, so treat it as `"unknown"`.
+ */
+export function modelBilling(info: ModelInfo | undefined, harness: boolean): Billing {
+  if (info?.billing === "subscription" || info?.billing === "api" || info?.billing === "unknown") {
+    return info.billing;
+  }
+  if (info?.subscription === false) return "api";
+  if (info?.subscription === true) return harness ? "unknown" : "subscription";
+  return harness ? "unknown" : "api";
+}
+
 export function modelCatalog(providers: Provider[]): ModelEntry[] {
   return ready(providers).flatMap((p) =>
     p.models.map((model): ModelEntry => {
@@ -52,7 +72,6 @@ export function modelCatalog(providers: Provider[]): ModelEntry[] {
         name: info?.displayName || model,
         provider: p.id,
         providerName: providerName(p.id),
-        subscription: info?.subscription ?? p.harness,
         context: info?.contextWindow ?? null,
         efforts: info?.effortLevels ?? [],
         defaultEffort: info?.defaultEffort ?? null,
@@ -62,8 +81,12 @@ export function modelCatalog(providers: Provider[]): ModelEntry[] {
 }
 
 export function billingOf(provider: Provider): string {
-  const sub = provider.modelInfo.some((m) => m.subscription) || provider.harness;
-  return sub ? "Subscription" : "Pay per token";
+  const byId = new Map(provider.modelInfo.map((m) => [m.id, m]));
+  return providerBilling(
+    provider.models,
+    (m) => modelBilling(byId.get(m), provider.harness),
+    provider.harness,
+  );
 }
 
 export function providerEntries(providers: Provider[]): ProviderEntry[] {

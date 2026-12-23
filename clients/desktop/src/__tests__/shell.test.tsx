@@ -213,8 +213,15 @@ describe("chrome primitives", () => {
     for (const alias of ["gemini-cli", "google"]) expect(stripIds(logo(alias)), alias).toBe(stripIds(logo("gemini")));
     expect(logo("custom")).toContain("plug");
     expect(logo("local")).toBe(logo("custom"));
-    const rows = shellSettings({ ...settingsInput, state: { ...STATE, providers: [KESTREL] } }).flatMap((g) => g.pages).find((p) => p.id === "providers")!.rows;
-    expect(rows.filter((r) => r.provider).map((r) => [r.provider, r.head])).toEqual([["kestrel", "Providers"]]);
+    const providersPage = shellSettings({
+      ...settingsInput,
+      state: { ...STATE, providers: [KESTREL, { id: "opencode", harness: true, available: true, models: [] }] },
+    }).flatMap((g) => g.pages).find((p) => p.id === "providers")!;
+    expect(providersPage.lede).toContain("CLI providers manage their own sign-in and billing");
+    expect(providersPage.rows.filter((r) => r.provider).map((r) => [r.provider, r.head, r.sentence, r.control])).toEqual([
+      ["kestrel", "Providers", "Subscription.", { kind: "value", text: "2 models" }],
+      ["opencode", undefined, "Managed by provider.", { kind: "value", text: "Ready" }],
+    ]);
   });
 });
 

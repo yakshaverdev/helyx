@@ -33,7 +33,8 @@ describe("the model catalogue", () => {
     const entries = providerEntries(PROVIDERS);
     expect(entries[0]).toEqual({ id: "kestrel", name: "Kestrel", count: 2, billing: "Subscription", limit: "62% of weekly limit", limited: false });
     expect(entries[1]).toMatchObject({ billing: "Pay per token", limit: null });
-    expect(entries[2]).toMatchObject({ limited: true });
+    // Harness with no billing / model_info defaults to Managed by provider, never Subscription.
+    expect(entries[2]).toMatchObject({ billing: "Managed by provider", limited: true });
     for (const [label, list, expected] of [["multiple ready", PROVIDERS, true], ["single ready", PROVIDERS.slice(0, 1), true], ["none ready", [PROVIDERS[3]], false]] as [string, Provider[], boolean][]) {
       expect(showRail(providerEntries(list)), label).toBe(expected);
     }

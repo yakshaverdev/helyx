@@ -227,7 +227,7 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
         let mut ws = tungstenite::accept(stream).unwrap();
         let _ = accepted_tx.send(());
         let _ = dropped_rx.recv_timeout(Duration::from_secs(2));
-        let _ = ws.send(Message::Text(r#"{"type":"welcome","protocol":18}"#.into()));
+        let _ = ws.send(Message::Text(r#"{"type":"welcome","protocol":19}"#.into()));
         keep_alive_pings(&mut ws, 20);
     });
     let (commands, thread) = spawn_client(

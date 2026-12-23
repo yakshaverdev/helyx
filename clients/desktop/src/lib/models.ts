@@ -1,7 +1,7 @@
 // The model catalogue of the picker: providers and models, the names and the
 // generations of the models, the favorites, and the search over all of them.
 
-import { isInternalProvider, modelRef, providerIdName, searchModels } from "../../../shared/models";
+import { billingLabel, isInternalProvider, modelRef, providerIdName, searchModels } from "../../../shared/models";
 import type { Provider } from "./types";
 
 export { formatContext, modelRef, searchModels, togglePin } from "../../../shared/models";
@@ -145,7 +145,7 @@ export function providerEntries(providers: Provider[]): ProviderEntry[] {
     id: p.id,
     name: providerName(p),
     count: p.models.length,
-    billing: p.billing ?? (p.harness ? "Subscription" : "Pay per token"),
+    billing: billingLabel(p.billing, p.harness),
     limit: p.limit?.text ?? null,
     limited: p.limit?.reached ?? false,
   }));
