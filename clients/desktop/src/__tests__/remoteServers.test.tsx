@@ -22,9 +22,11 @@ describe("remote servers", () => {
     const faults: [string, string, string | RegExp][] = [
       ["missing url link", "helyx://pair?x=1", "the URL has no link"],
       ["bad percent encoding", "helyx://pair?link=%E0%A4%A", "the link is not valid"],
+      ["too long", `helyx-pair:1:${"a".repeat(2040)}`, /over its size/],
       ["wrong version", "helyx-pair:2:abc", "the link does not start with helyx-pair:1:"],
       ["bad base64url", "helyx-pair:1:@@", "the link body is not base64url"],
       ["non-JSON body", "helyx-pair:1:bm90IGpzb24", "the link body is not JSON"],
+      ["non-object JSON", "helyx-pair:1:bnVsbA", /missing a field/],
       ["wrong kind", link({ k: "hands" }), "the link is not for a client"],
       ["bad name", link({ n: "Mac Book" }), /link name/],
       ["short pin", link({ p: "short" }), /link pin/],
