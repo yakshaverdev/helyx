@@ -59,7 +59,7 @@
      - **Rich Composer:**
        - Multiline editor (`↵` sends, `⇧↵` newline, `⌘V` auto-converts pastes ≥ 32 KiB into file attachments, drag-and-drop images/files).
        - **Inline Controls Bar inside composer:**
-         - **Provider / Model picker** (grouped by configured provider; never shows internal `fake` provider; shows subscription vs API key badge).
+         - **Provider / Model picker** (grouped by configured provider; never shows internal `fake` provider; shows billing label: Managed by provider, Subscription, or Pay per token).
          - **Permission Mode picker** (`Supervised`, `Auto-accept edits` [default], `Auto`, `Full access`).
          - **Interaction Mode toggle** (`Build` / `Plan`, `⇧Tab`).
          - **Worktree / Branch badge** (on New Thread: toggle `Local` vs `New worktree` + base branch picker).

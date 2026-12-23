@@ -97,7 +97,7 @@ fn closed_port() -> u16 {
 
 const RECORD: &str = r#"{"session":"s1","owner":{"id":"u1","name":"ada"},"project":"helyx","title":"fix the build","labels":["ci","urgent"],"visibility":"hub","archived":false,"created_at":5,"updated_at":9,"cwd":"/r","model":"anthropic/opus","prompt":"the prompt","active_at":8,"parent":{"session":"p0","kind":"thread"},"status":"running","pinned":true,"snoozed_until":100,"settled_at":null,"archived_at":null,"last_read_seq":7,"inbox":"working","unread":true}"#;
 
-const PROVIDERS: &str = r#"{"providers":[{"id":"fake","kind":"api","available":true,"models":["echo"]},{"id":"anthropic","kind":"harness","available":true,"models":["opus"],"model_info":[{"id":"opus","display_name":"Opus","billing":"subscription","context_window":200000,"effort_levels":["low","high"],"default_effort":"high"}]}]}"#;
+const PROVIDERS: &str = r#"{"providers":[{"id":"fake","kind":"api","available":true,"models":["echo"]},{"id":"anthropic","kind":"harness","available":true,"models":["opus"],"model_info":[{"id":"opus","display_name":"Opus","billing":"unknown","context_window":200000,"effort_levels":["low","high"],"default_effort":"high"}]}]}"#;
 
 fn result(op: &str, params: &Json) -> Result<String, &'static str> {
     let cwd = params.get("cwd").and_then(Json::as_str);
@@ -194,12 +194,19 @@ fn snapshot_inbox_providers_worktrees_and_start() {
         (
             info.id.as_str(),
             info.display_name.as_str(),
-            info.subscription,
+            info.billing,
             info.context_window,
             info.default_effort.as_deref(),
             info.legacy,
         ),
-        ("opus", "Opus", true, Some(200_000), Some("high"), false)
+        (
+            "opus",
+            "Opus",
+            helyx_client_ffi::Billing::Unknown,
+            Some(200_000),
+            Some("high"),
+            false
+        )
     );
     assert_eq!(info.effort_levels, ["low", "high"]);
 

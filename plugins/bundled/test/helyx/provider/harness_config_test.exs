@@ -28,6 +28,22 @@ defmodule Helyx.Provider.HarnessConfigTest do
              {:error, {:bad_config, [:models, "claude-code/m", :prices, :output]}}
   end
 
+  test "ClaudeCode configured with an API key reports :unknown billing rather than :subscription" do
+    prior = System.get_env("ANTHROPIC_API_KEY")
+
+    on_exit(fn ->
+      if prior,
+        do: System.put_env("ANTHROPIC_API_KEY", prior),
+        else: System.delete_env("ANTHROPIC_API_KEY")
+    end)
+
+    System.put_env("ANTHROPIC_API_KEY", "sk-ant-test-fixture")
+    status = ClaudeCode.status()
+    assert status.kind == :harness
+    assert status.model_info != []
+    assert Enum.all?(status.model_info, &(&1.billing == :unknown))
+  end
+
   describe "a Codex session" do
     setup {Helyx.Test.CodexFake, :setup_fake}
 

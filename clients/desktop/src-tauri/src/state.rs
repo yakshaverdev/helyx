@@ -5,8 +5,8 @@
 
 use helyx_client_core::fold::State as SessionState;
 use helyx_client_core::frame::{
-    CheckpointInfo, GitFile, LiveSession, ModelInfo, PairedPeer, Provider, Reply, SavedSession,
-    SearchHit, Worktree,
+    Billing, CheckpointInfo, GitFile, LiveSession, ModelInfo, PairedPeer, Provider, Reply,
+    SavedSession, SearchHit, Worktree,
 };
 use helyx_client_core::json::Json;
 use helyx_client_core::link::{Link, name_ok};
@@ -89,7 +89,7 @@ pub struct ProviderView {
 pub struct ModelInfoView {
     pub id: String,
     pub display_name: String,
-    /// `"subscription"` or `"api"`.
+    /// `"subscription"`, `"api"`, or `"unknown"`.
     pub billing: &'static str,
     pub context_window: Option<u64>,
     pub effort_levels: Vec<String>,
@@ -103,10 +103,10 @@ impl ModelInfoView {
         ModelInfoView {
             id: info.id.clone(),
             display_name: info.display_name.clone(),
-            billing: if info.subscription {
-                "subscription"
-            } else {
-                "api"
+            billing: match info.billing {
+                Billing::Subscription => "subscription",
+                Billing::Api => "api",
+                Billing::Unknown => "unknown",
             },
             context_window: info.context_window,
             effort_levels: info.effort_levels.clone(),
@@ -1470,23 +1470,41 @@ mod tests {
         assert_eq!(shown[0].models, vec!["anthropic/m".to_owned()]);
 
         let mut claude = provider("claude-code");
-        claude.model_info = vec![ModelInfo {
-            id: "claude-code/m".into(),
-            display_name: "M".into(),
-            subscription: true,
-            context_window: Some(200_000),
-            effort_levels: vec!["low".into(), "high".into()],
-            default_effort: Some("high".into()),
-            legacy: true,
-        }];
+        claude.model_info = vec![
+            ModelInfo {
+                id: "claude-code/m".into(),
+                display_name: "M".into(),
+                billing: Billing::Unknown,
+                context_window: Some(200_000),
+                effort_levels: vec!["low".into(), "high".into()],
+                default_effort: Some("high".into()),
+                legacy: true,
+            },
+            ModelInfo {
+                id: "claude-code/s".into(),
+                display_name: "S".into(),
+                billing: Billing::Subscription,
+                context_window: None,
+                effort_levels: vec![],
+                default_effort: None,
+                legacy: false,
+            },
+        ];
         let json = serde_json::to_value(ProviderView::visible(&[claude])).unwrap();
         assert_eq!(
             json[0]["modelInfo"],
-            serde_json::json!([{
-                "id": "claude-code/m", "displayName": "M", "billing": "subscription",
-                "contextWindow": 200_000, "effortLevels": ["low", "high"],
-                "defaultEffort": "high", "legacy": true
-            }])
+            serde_json::json!([
+                {
+                    "id": "claude-code/m", "displayName": "M", "billing": "unknown",
+                    "contextWindow": 200_000, "effortLevels": ["low", "high"],
+                    "defaultEffort": "high", "legacy": true
+                },
+                {
+                    "id": "claude-code/s", "displayName": "S", "billing": "subscription",
+                    "contextWindow": null, "effortLevels": [],
+                    "defaultEffort": null, "legacy": false
+                }
+            ])
         );
     }
 

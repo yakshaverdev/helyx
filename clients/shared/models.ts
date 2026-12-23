@@ -34,6 +34,53 @@ export function togglePin<M extends { pinned: string[] }>(memory: M, ref: string
   return { ...memory, pinned };
 }
 
+/** How a model or provider bills: confirmed plan, direct API key, or managed by the provider/CLI. */
+export type Billing = "subscription" | "api" | "unknown";
+
+export const BILLING_LABELS = {
+  subscription: "Subscription",
+  api: "Pay per token",
+  unknown: "Managed by provider",
+} as const;
+
+/** Human label for a billing value; never guesses `"Subscription"` when billing is absent. */
+export function billingLabel(billing: string | null | undefined, harness: boolean): string {
+  const raw = billing?.trim();
+  if (!raw) return harness ? BILLING_LABELS.unknown : BILLING_LABELS.api;
+  switch (raw.toLowerCase()) {
+    case "subscription":
+      return BILLING_LABELS.subscription;
+    case "api":
+    case "pay per token":
+      return BILLING_LABELS.api;
+    case "unknown":
+    case "managed by provider":
+      return BILLING_LABELS.unknown;
+    default:
+      return raw;
+  }
+}
+
+/**
+ * Resolves one consistent billing label for a provider across every listed model.
+ * Every listed model must agree on one label; missing per-model billing counts as
+ * unknown on a harness, and mixed billing falls back to `"Managed by provider"`.
+ */
+export function providerBilling(
+  models: readonly string[],
+  billingFor: (model: string) => string | null | undefined,
+  harness: boolean,
+  explicitBilling?: string | null,
+): string {
+  if (explicitBilling?.trim()) return billingLabel(explicitBilling, harness);
+  if (models.length === 0) return harness ? BILLING_LABELS.unknown : BILLING_LABELS.api;
+  const labels = new Set<string>();
+  for (const model of models) {
+    labels.add(billingLabel(billingFor(model), harness));
+  }
+  return labels.size === 1 ? [...labels][0] : BILLING_LABELS.unknown;
+}
+
 /** Each word of the query must be in the model name, the provider name, or the ref. */
 export function searchModels<M extends { name: string; providerName: string; ref: string }>(catalog: M[], query: string): M[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);

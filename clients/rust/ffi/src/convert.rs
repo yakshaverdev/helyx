@@ -106,7 +106,11 @@ fn provider(provider: &frame::Provider) -> ffi::Provider {
             .map(|info| ffi::ModelInfo {
                 id: info.id.clone(),
                 display_name: info.display_name.clone(),
-                subscription: info.subscription,
+                billing: match info.billing {
+                    frame::Billing::Subscription => ffi::Billing::Subscription,
+                    frame::Billing::Api => ffi::Billing::Api,
+                    frame::Billing::Unknown => ffi::Billing::Unknown,
+                },
                 context_window: info.context_window,
                 effort_levels: info.effort_levels.clone(),
                 default_effort: info.default_effort.clone(),

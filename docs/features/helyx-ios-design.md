@@ -208,7 +208,7 @@ A bottom sheet in `float`. It opens from the Model chip and from the Effort chip
 - **Search field** at the top. It matches model names and provider names. While it has text, the provider row hides and the list shows all hits with the provider as text.
 - **Provider row:** one row that scrolls sideways. First `Recent and pinned` with a clock, then each provider: the official logo, the name, the model count. The open provider has the `selected-f` fill. No item has an outline. With two providers or fewer, the row hides.
 - **Default view:** `Recent and pinned`. Pinned models first, then recent ones. The server stores the list, so each client shows the same list.
-- **List head:** when a provider is open, one line: the name, the billing kind, and the limit state (`Claude Code · Subscription · 62% of weekly limit`).
+- **List head:** when a provider is open, one line: the name, the billing kind, and the limit state (`Claude Code · Managed by provider · 62% of weekly limit`).
 - **Row:** 48 pt: a check for the current model, the name, the context size (and the provider, in a mixed list) in `ink-3`, and a pin button of 44 pt. A model of a provider at its limit is `ink-3` and reads `Limit reached`. A model row shows no logo.
 - **Effort:** a segmented bar at the foot of the sheet, with the levels that `providers.list` gives for the current model. A model with no levels shows no bar.
 - **A tap on a model selects it and keeps the sheet open,** so the person can set the effort in the same visit. `Done`, the grabber, and the dimmed ground close it.

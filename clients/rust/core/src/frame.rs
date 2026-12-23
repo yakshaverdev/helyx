@@ -1,4 +1,4 @@
-//! The server frames of protocol 18 after the handshake: `res`, `event`,
+//! The server frames of protocol 19 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`: by the schema of a typed op, or
@@ -53,13 +53,24 @@ pub struct Provider {
     pub model_info: Vec<ModelInfo>,
 }
 
+/// How a model is billed, from `providers.list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Billing {
+    /// Confirmed subscription plan.
+    Subscription,
+    /// Metered API calls billed directly by key.
+    Api,
+    /// Managed by the CLI or external provider (billing method not known to Helyx).
+    Unknown,
+}
+
 /// The facts of one model of a provider, from `providers.list`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
     pub id: String,
     pub display_name: String,
-    /// The plan of a harness login (`"subscription"`), else metered calls.
-    pub subscription: bool,
+    /// Confirmed subscription, direct metered API, or managed by the provider.
+    pub billing: Billing,
     pub context_window: Option<u64>,
     /// The efforts of `set_model` and `start` for the model; empty for none.
     pub effort_levels: Vec<String>,
@@ -71,11 +82,20 @@ pub struct ModelInfo {
 
 fn parse_model_info(value: &Json) -> Checked<ModelInfo> {
     let item = object(value, "model info")?;
+    let billing = match one_of(
+        item,
+        "billing",
+        &["subscription", "api", "unknown"],
+        "model info",
+    )? {
+        "subscription" => Billing::Subscription,
+        "api" => Billing::Api,
+        _ => Billing::Unknown,
+    };
     Ok(ModelInfo {
         id: string(item, "id", "model info")?.to_owned(),
         display_name: string(item, "display_name", "model info")?.to_owned(),
-        subscription: one_of(item, "billing", &["subscription", "api"], "model info")?
-            == "subscription",
+        billing,
         context_window: int_or_null(item, "context_window", "model info")?,
         effort_levels: strings(item, "effort_levels", "model info")?,
         default_effort: string_or_null(item, "default_effort", "model info")?.map(str::to_owned),

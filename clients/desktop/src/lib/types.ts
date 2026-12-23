@@ -37,7 +37,7 @@ export interface Provider {
   available: boolean;
   models: string[];
   model_info?: Record<string, ModelInfo>;
-  /** The billing kind, as `Subscription`. */
+  /** The billing kind, such as `Managed by provider`, `Subscription`, or `Pay per token`. */
   billing?: string;
   limit?: ProviderLimit;
   /** The command that installs or signs in to the provider, when unavailable. */

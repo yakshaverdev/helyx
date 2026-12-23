@@ -30,10 +30,31 @@ describe("models", () => {
     expect(showRail(entries)).toBe(true);
     expect(showRail(entries.slice(0, 2))).toBe(false);
     expect(entries[0].billing).toBe("Subscription");
+    expect(entries[1].billing).toBe("Managed by provider");
     expect(entries[2].billing).toBe("Pay per token");
 
-    const lumen = providerStates(MOCK_PROVIDERS).find((p) => p.id === "lumen");
-    expect(lumen?.state).toBe("Not installed on the server.");
+    const states = providerStates(MOCK_PROVIDERS);
+    expect(states.find((p) => p.id === "orrery")?.state).toBe("Ready · Managed by provider");
+    expect(states.find((p) => p.id === "lumen")?.state).toBe("Not installed on the server.");
+
+    // Old server responses (no modelInfo), partial modelInfo, and legacy native binaries (subscription boolean only).
+    const compat = providerEntries([
+      { id: "old-harness", harness: true, available: true, models: ["m"], modelInfo: [] },
+      { id: "old-api", harness: false, available: true, models: ["m"], modelInfo: [] },
+      { id: "partial-harness", harness: true, available: true, models: ["m1", "m2"], modelInfo: [{ id: "m1", displayName: "M1", billing: "subscription", contextWindow: null, effortLevels: [], defaultEffort: null }] },
+      { id: "legacy-bin-harness", harness: true, available: true, models: ["m"], modelInfo: [{ id: "m", displayName: "M", subscription: true, contextWindow: null, effortLevels: [], defaultEffort: null }] },
+      { id: "legacy-bin-api", harness: true, available: true, models: ["m"], modelInfo: [{ id: "m", displayName: "M", subscription: false, contextWindow: null, effortLevels: [], defaultEffort: null }] },
+    ]);
+    expect(compat.map((e) => [e.id, e.billing])).toEqual([
+      ["old-harness", "Managed by provider"],
+      ["old-api", "Pay per token"],
+      ["partial-harness", "Managed by provider"],
+      ["legacy-bin-harness", "Managed by provider"],
+      ["legacy-bin-api", "Pay per token"],
+    ]);
+    expect(providerStates([{ id: "opencode", harness: true, available: true, models: [], modelInfo: [] }])).toEqual([
+      { id: "opencode", name: "Opencode", state: "Ready · Managed by provider" },
+    ]);
   });
 
   it("matches search words across model and provider names and flattens into one mixed picker section", () => {

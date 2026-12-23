@@ -126,6 +126,12 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
               </View>
             </View>
           ))}
+          <Rule />
+          <View style={{ paddingHorizontal: 12, paddingVertical: 8 }}>
+            <T variant="meta" tone="ink3">
+              CLI providers manage their own sign-in and billing, which may charge a plan or an API key.
+            </T>
+          </View>
         </Group>
       ) : null}
 

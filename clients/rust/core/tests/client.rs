@@ -19,7 +19,7 @@ use std::ops::{Deref, DerefMut};
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":18}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":19}"#;
 const REFUSED_13: &str = r#"{"type":"refused","code":"protocol","server_protocol":13}"#;
 const RECORD_CHANGE: &str = r#"{"type":"record","change":{"kind":"removed","session":"s1"}}"#;
 
@@ -63,7 +63,7 @@ impl Peer {
     fn challenge(&mut self) {
         self.connect(Credential::none());
         let hello = self.recv(CHALLENGE);
-        assert_eq!(sent(&hello), [json!({"type": "hello", "protocol": 18})]);
+        assert_eq!(sent(&hello), [json!({"type": "hello", "protocol": 19})]);
     }
 
     /// Drive `self` through the handshake and return the welcome outputs.

@@ -3,6 +3,7 @@
 // product adds its pages to `Products` through the Settings region. With no
 // product, that group is not there.
 
+import { billingLabel } from "../../../shared/models";
 import { CODE_FONTS, CODE_SIZE } from "../lib/appearance";
 import type { ModelEntry } from "../lib/models";
 import { providerName, visibleProviders } from "../lib/models";
@@ -82,16 +83,17 @@ export function shellSettings({ state, catalog, products, commands, preview, not
   const active = state?.active_server;
 
   const providerRows = visibleProviders(state?.providers ?? []).map((p, i): ShellRow => {
-    const ready = p.available && p.models.length > 0;
-    const billing = p.billing ?? (p.harness ? "Subscription" : "Pay per token");
+    const ready = p.available;
+    const billing = billingLabel(p.billing, p.harness);
     const setup = p.setup_command;
+    const countText = p.models.length > 0 ? `${p.models.length} ${p.models.length === 1 ? "model" : "models"}` : "Ready";
     return {
       head: i === 0 ? "Providers" : undefined,
       provider: p.id,
       title: providerName(p),
       sentence: ready ? `${billing}.${p.limit ? ` ${p.limit.text}.` : ""}` : setup ? "Not set up. Run the setup command in a terminal, then start Helyx again." : "Not set up on this server.",
       control: ready
-        ? { kind: "value", text: `${p.models.length} ${p.models.length === 1 ? "model" : "models"}` }
+        ? { kind: "value", text: countText }
         : setup
           ? { kind: "action", label: "Copy the setup command", run: () => copy(setup, "The setup command is on the clipboard") }
           : { kind: "value", text: "Not available" },
@@ -191,7 +193,7 @@ export function shellSettings({ state, catalog, products, commands, preview, not
           id: "providers",
           name: "Providers",
           icon: "plug",
-          lede: "Where models come from, how each one bills, and the defaults of a new thread.",
+          lede: "Where models come from, how each one bills, and the defaults of a new thread. CLI providers manage their own sign-in and billing, which may charge a plan or an API key.",
           rows: [
             {
               title: "Default model",

@@ -161,13 +161,21 @@ pub struct Provider {
     pub model_info: Vec<ModelInfo>,
 }
 
+/// How a model is billed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Billing {
+    Subscription,
+    Api,
+    Unknown,
+}
+
 /// The facts of one model of a provider.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ModelInfo {
     pub id: String,
     pub display_name: String,
-    /// The plan of a harness login, else metered calls.
-    pub subscription: bool,
+    /// Confirmed subscription, direct metered API, or managed by the provider.
+    pub billing: Billing,
     pub context_window: Option<u64>,
     /// The efforts that `set_model_with_effort` takes for the model.
     pub effort_levels: Vec<String>,

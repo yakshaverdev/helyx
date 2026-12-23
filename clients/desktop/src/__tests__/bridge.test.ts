@@ -135,6 +135,24 @@ describe("mapSnapshot", () => {
     expect(legacyInfo["large-4"]).toMatchObject({ name: "Kestrel Large 4", legacy: false });
     expect(legacyInfo["large-3"]).toMatchObject({ name: "Kestrel Large 3", legacy: true });
     expect([legacyInfo["small-4"].name, "legacy" in legacyInfo["small-4"]]).toEqual(["Kestrel Small 4", false]);
+
+    // Wire billing strings normalize to user labels; partial or mixed model billing falls back to Managed by provider.
+    const billingCases = map({
+      providers: [
+        prov({ id: "claude-code", harness: true, models: ["m1"], modelInfo: [{ id: "m1", billing: "unknown" }] }),
+        prov({ id: "openai", harness: false, models: ["m1"], modelInfo: [{ id: "m1", billing: "api" }] }),
+        prov({ id: "plan", harness: true, models: ["m1"], modelInfo: [{ id: "m1", billing: "subscription" }] }),
+        prov({ id: "partial", harness: true, models: ["m1", "m2"], modelInfo: [{ id: "m1", billing: "subscription" }] }),
+        prov({ id: "mixed", harness: true, models: ["m1", "m2"], modelInfo: [{ id: "m1", billing: "subscription" }, { id: "m2", billing: "api" }] }),
+      ],
+    }).providers.map((p) => [p.id, p.billing]);
+    expect(billingCases).toEqual([
+      ["claude-code", "Managed by provider"],
+      ["openai", "Pay per token"],
+      ["plan", "Subscription"],
+      ["partial", "Managed by provider"],
+      ["mixed", "Managed by provider"],
+    ]);
   });
 
   it("maps followed session modes, effort, turn timing, and connection statuses", () => {

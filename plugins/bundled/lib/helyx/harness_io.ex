@@ -33,7 +33,8 @@ defmodule Helyx.HarnessIO do
   end
 
   # The fast local check of `providers.list`: a harness needs its program and perl on PATH.
-  # A harness runs on the plan of the user's login, so its models bill as `:subscription`.
+  # The CLI controls its own auth and billing (plan, API key, cloud account), so harness
+  # models report `:unknown` ("Managed by provider") rather than assuming a subscription.
   def status(program, catalog_id \\ nil, effort \\ nil) do
     models = Helyx.ModelInfo.Catalog.entries(catalog_id)
 
@@ -41,7 +42,7 @@ defmodule Helyx.HarnessIO do
       kind: :harness,
       available: match?({:ok, _exe}, find(program)),
       models: Enum.map(models, &elem(&1, 0)),
-      model_info: Helyx.ModelInfo.listing(models, :subscription, effort)
+      model_info: Helyx.ModelInfo.listing(models, :unknown, effort)
     }
   end
 
