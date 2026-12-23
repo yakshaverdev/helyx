@@ -214,7 +214,7 @@ part    = {type: "part", n: int, last: bool, data: base64}
 
 # server to client
 challenge   = {type: "challenge", nonce: base64}
-welcome     = {type: "welcome", protocol: int}
+welcome     = {type: "welcome", protocol: int, extensions?: [name]}
 refused     = {type: "refused", code: "protocol", server_protocol: int}
 res         = {type: "res", id: id, ok: true, result: object}
             | {type: "res", id: id, ok: false, error: error}
@@ -225,7 +225,10 @@ records_frame = {type: "records", records: [record], more: bool}
 records_end   = {type: "records_end"}
 part        (as above)
 
-error      = {code: error_code, text: string}
+# extension ops (ext_op and optional extensions) may return ext_error_code
+error          = {code: error_code | ext_error_code, text: string}
+ext_error_code = string (1 to 64 printable non-space ASCII bytes without ':')
+ext_op         = string (1 to 128 bytes, non-empty extension op not colliding with a core op)
 error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "session_not_found" | "too_many_sessions" | "too_many_subscriptions"
            | "unknown_sub" | "instance_changed" | "unknown_message"
@@ -252,22 +255,14 @@ op = "sessions.live" | "providers.list" | "commands.list" | "sessions.saved" | "
    | "hub.subscriptions.list" | "hub.subscriptions.create" | "hub.subscriptions.delete"
    | "session.organize"
    | "records.subscribe" | "records.unsubscribe"
-   | "worktrees.list" | "worktrees.remove"
-   | "git.diff" | "git.commit" | "git.push"
-   | "checkpoints.list" | "checkpoints.diff" | "checkpoints.restore"
-   | "voice.transcribe" | "voice.synthesize"
-   | "mobile.manifest" | "mobile.health"
-   | "push.register" | "push.unregister"
-   | "files.tree" | "files.read"
    | "sessions.search" | "session.aside" | "session.handoff"
+   | ext_op
 
 params.sessions.live   = {}
 params.providers.list  = {}
 params.commands.list   = {cwd?: string, provider?: string}
 params.sessions.saved  = {cwd?: string, after?: string, limit?: int}
 params.start           = {cwd: string, model?: string, effort?: string,
-                          worktree?: {branch: string, base?: string,
-                                      start_from_origin?: bool},
                           permission_mode?: permission_mode,
                           interaction_mode?: interaction_mode}
 params.resume          = {id: string} | {cwd: string}
@@ -323,25 +318,6 @@ params.session.organize = {session: string,
                            snoozed_until?: int, seq?: int}
 params.records.subscribe    = {}
 params.records.unsubscribe  = {}
-params.worktrees.list       = {cwd: string}
-params.worktrees.remove     = {path: string, force?: bool}
-params.git.diff             = {cwd: string, scope?: "uncommitted" | "branch", base?: string}
-params.git.commit           = {cwd: string, message: string, paths?: [string]}
-params.git.push             = {cwd: string}
-# from and to: a turn id of the session, or its ref refs/helyx/checkpoints/<session>/<turn_id>
-params.checkpoints.list     = {session: string}
-params.checkpoints.diff     = {session: string, from: string, to?: string}
-params.checkpoints.restore  = {session: string, turn_id: string}
-params.voice.transcribe     = {audio: string, mime?: string, language?: string,
-                               draft?: string, cleanup_model?: string}
-params.voice.synthesize     = {text: string, voice?: string, format?: string}
-params.mobile.manifest      = {platform: "ios" | "android"}
-params.mobile.health        = {version: string, status: "healthy" | "failed"}
-params.push.register        = {device_id: string, token: string,
-                               platform?: "ios" | "android" | "web"}
-params.push.unregister      = {device_id: string}
-params.files.tree           = {cwd: string, prefix?: string, max_entries?: int}
-params.files.read           = {cwd: string, path: string, offset?: int, limit?: int}
 params.sessions.search      = {query: string, cwd?: string, limit?: int}
 params.session.aside        = {session: string, text: string, model?: string}
 params.session.handoff      = {session: string, goal?: string, model?: string}
@@ -350,7 +326,7 @@ result.sessions.live  = {sessions: [live_session]}
 result.providers.list = {providers: [provider]}
 result.commands.list  = {commands: [slash_command]}
 result.sessions.saved = {items: [saved_session], next: string | null}
-result.start          = {session: string, worktree?: {path: string, branch: string}}
+result.start          = {session: string}
 result.resume         = {session: string}
 result.subscribe      = {sub: string, replay: [event]} | {sub: string, snapshot: snapshot}
 result.history        = {messages: [message], older: int, next: string | null}
@@ -376,24 +352,6 @@ result.hub.subscriptions.delete = {}
 result.session.organize    = {record: record}
 result.records.subscribe   = {records: [record], more: bool}
 result.records.unsubscribe = {}
-result.worktrees.list      = {worktrees: [worktree]}
-result.worktrees.remove    = {}
-result.git.diff            = {diff: string, truncated: bool, files: [git_file]}
-result.git.commit          = {sha: string}
-result.git.push            = {output: string}
-result.checkpoints.list    = {checkpoints: [checkpoint]}
-result.checkpoints.diff    = {diff: string, truncated: bool}
-result.checkpoints.restore = {restored: true, turn_id: string}
-result.voice.transcribe    = {text: string}
-result.voice.synthesize    = {audio: string, mime_type: string}
-result.mobile.manifest = {version: string, runtimeVersion: string, platform: string,
-                          notes: string | null, sha256: string, signature: string,
-                          publicKey: string, url: string, publishedAt: integer}
-result.mobile.health = {}
-result.push.register, result.push.unregister = {}
-result.files.tree          = {entries: [file_entry], truncated: bool}
-result.files.read          = {path: string, binary: bool, size: int,
-                              content: string | null, truncated: bool}
 result.sessions.search     = {items: [search_hit]}
 result.session.aside       = {text: string}
 result.session.handoff     = {prompt: string, source_session: string}
@@ -411,13 +369,6 @@ model_info    = {id: string, display_name: string, billing: "subscription" | "ap
                  context_window: int | null, effort_levels: [string],
                  default_effort: string | null}
 peer          = {kind: "client", name: name, created_at: int, connected: bool}
-worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
-                 ahead: int | null, behind: int | null}
-git_file      = {path: string, status: "added" | "modified" | "deleted" | "untracked",
-                 added: int | null, removed: int | null}
-# created_at in POSIX milliseconds
-checkpoint    = {turn_id: string, ref: string, sha: string, created_at: int}
-file_entry    = {path: string, type: "file" | "symlink" | "directory", size: int}
 
 user     = {id: string, name: string}
 # project: null for a user who does not own the record (the project is the owner's)
@@ -523,6 +474,75 @@ O7 the records.subscribe res comes before every record, records, and
 ```
 <!-- wire-schema:end -->
 
+### Optional extensions
+
+Optional product and server capabilities live outside the hashed core schema above, so adding or evolving an extension operation does not change `schema_sha256` or bump the global protocol number. When a server enables named `Helyx.Transport.WebSocket.Extension` modules (those implementing `id/0`) or optional server capabilities (`mobile`, `push`, `voice`), `welcome` advertises their sorted names in `extensions` (omitted when none are enabled).
+
+Rules for `welcome.extensions` and extension evolution:
+
+- **Bounds and shape:** `welcome.extensions` holds at most 64 `name` items (the server reserves 3 slots for built-in `mobile`, `push`, and `voice`, allowing up to 61 named `WebSocket.Extension` modules). Clients treat an absent or `null` key as empty, tolerate duplicate names, and treat a non-array, more than 64 items, or any invalid `name` as a contract break.
+- **Additive evolution:** Because advertised extension names carry no per-extension version and are not covered by `schema_sha256`, changes to an advertised extension must be additive (new optional fields, new extension error codes matching `ext_error_code` on custom ops, or new op names). An incompatible change to an existing op's params or result requires a new op name or a new extension `id/0`. Note that older protocol 19 Rust clients built before `#1030` validate error codes on typed optional ops (`worktrees.*`, `git.*`, `checkpoints.*`, `voice.transcribe`, `mobile.*`, `push.*`) against the closed `error_code` list; introducing a new error code on one of those existing typed ops requires a new op name if compatibility with those older protocol 19 clients must be preserved.
+- **Extension error codes:** Both custom ops (`Operation::custom`) and optional built-in extension ops may return any `ext_error_code` (1 to 64 printable non-space ASCII bytes without `:`); clients degrade malformed strings to `"failed"` rather than dropping the connection.
+
+```text
+# coding extension (`CodingAgent.WireOps`, advertised as "coding")
+params.start (extra)        = {worktree?: {branch: string, base?: string,
+                                           start_from_origin?: bool}}
+result.start (extra)        = {worktree?: {path: string, branch: string}}
+params.worktrees.list       = {cwd: string}
+params.worktrees.remove     = {path: string, force?: bool}
+params.git.diff             = {cwd: string, scope?: "uncommitted" | "branch", base?: string}
+params.git.commit           = {cwd: string, message: string, paths?: [string]}
+params.git.push             = {cwd: string}
+# from and to: a turn id of the session, or its ref refs/helyx/checkpoints/<session>/<turn_id>
+params.checkpoints.list     = {session: string}
+params.checkpoints.diff     = {session: string, from: string, to?: string}
+params.checkpoints.restore  = {session: string, turn_id: string}
+params.files.tree           = {cwd: string, prefix?: string, max_entries?: int}
+params.files.read           = {cwd: string, path: string, offset?: int, limit?: int}
+
+result.worktrees.list       = {worktrees: [worktree]}
+result.worktrees.remove     = {}
+result.git.diff             = {diff: string, truncated: bool, files: [git_file]}
+result.git.commit           = {sha: string}
+result.git.push             = {output: string}
+result.checkpoints.list     = {checkpoints: [checkpoint]}
+result.checkpoints.diff     = {diff: string, truncated: bool}
+result.checkpoints.restore  = {restored: true, turn_id: string}
+result.files.tree           = {entries: [file_entry], truncated: bool}
+result.files.read           = {path: string, binary: bool, size: int,
+                               content: string | null, truncated: bool}
+
+worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
+                 ahead: int | null, behind: int | null}
+git_file      = {path: string, status: "added" | "modified" | "deleted" | "untracked",
+                 added: int | null, removed: int | null}
+# created_at in POSIX milliseconds
+checkpoint    = {turn_id: string, ref: string, sha: string, created_at: int}
+file_entry    = {path: string, type: "file" | "symlink" | "directory", size: int}
+
+# voice capability (advertised as "voice" when transcriber or synthesizer is configured)
+params.voice.transcribe     = {audio: string, mime?: string, language?: string,
+                               draft?: string, cleanup_model?: string}
+params.voice.synthesize     = {text: string, voice?: string, format?: string}
+result.voice.transcribe     = {text: string}
+result.voice.synthesize     = {audio: string, mime_type: string}
+
+# mobile OTA capability (advertised as "mobile" when :mobile_bundle is configured)
+params.mobile.manifest      = {platform: "ios" | "android"}
+params.mobile.health        = {version: string, status: "healthy" | "failed"}
+result.mobile.manifest      = {version: string, runtimeVersion: string, platform: string,
+                               notes: string | null, sha256: string, signature: string,
+                               publicKey: string, url: string, publishedAt: integer}
+result.mobile.health        = {}
+
+# push capability (advertised as "push" when :push is configured)
+params.push.register        = {device_id: string, token: string,
+                               platform?: "ios" | "android" | "web"}
+params.push.unregister      = {device_id: string}
+result.push.register, result.push.unregister = {}
+```
+
 Notes on the codec:
 
 - `origin`: `id` is null for `"user"` (`docs/features/message-identity.md`). `"hook"` is the user message of a continue of a `before_settle` hook, with the name of the hook module as its `id` (`docs/features/before-settle.md`); a client cannot send it, as it cannot send `"user"`. Protocol 4 added it (#880).
@@ -570,7 +590,7 @@ What this doc does not pin down for an implementation that does not run on the B
 22. **Protocol 15** (#978). Protocol 16 adds the operation `providers.list` and the shape `provider`, so a client can show the providers of the server, whether each is ready, and their models before it starts a session. Nothing else changes. A client of protocol 15 gets `refused` and the close `4426`, and the fixtures name protocol 16.
 23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17. Protocol 17 later adds, with no new number, fields that a client may ignore or leave out: `model_info` of `provider`, the `effort` param of `start` and `set_model`, and the `icon` of a Hub project; and the operations `voice.synthesize`, `push.register`, `push.unregister`, `files.tree`, and `files.read` (#984, #985), and the local wall-clock rule of a Hub schedule, `timezone`, `local_time`, and `weekdays` (#915), which a server before them answers with `unknown_op` and `bad_params`.
 24. **Protocol 17** (2026-12-20, ADR 0016 §2 retirement). Protocol 18 removes the retired ADR 0012 remote-hands runner wire surface: `role: "hands"`, `runner` in `hello`, peer kind `"hands"` in `pair.create`, `pair.revoke`, and `peer`, and the `hands.register` / `hands.live` lease protocol. A client of protocol 17 gets `refused` and close `4426`, and the fixtures name protocol 18. Protocol 18 later adds, with no new number, `commands.list` with `slash_command`, which an older server answers with `unknown_op`.
-25. **Protocol 18** (#1002). Protocol 19 adds `"unknown"` to `model_info.billing` (`"subscription" | "api" | "unknown"`), so CLI harnesses whose billing method is controlled by the provider do not claim `"subscription"`. A client of protocol 18 gets `refused` and close `4426`, and the fixtures name protocol 19. Protocol 19 also adds optional `reason` on `provider` (`"not_found" | "unauthenticated" | "no_models" | "unavailable"`), which older clients ignore.
+25. **Protocol 18** (#1002). Protocol 19 adds `"unknown"` to `model_info.billing` (`"subscription" | "api" | "unknown"`), so CLI harnesses whose billing method is controlled by the provider do not claim `"subscription"`. A client of protocol 18 gets `refused` and close `4426`, and the fixtures name protocol 19. Protocol 19 also adds, with no new number, optional `reason` on `provider` (`"not_found" | "unauthenticated" | "no_models" | "unavailable"`), and optional `extensions` on `welcome` (`[name]`, at most 64) while moving optional extension ops (`coding`, `voice`, `mobile`, `push`) outside the hashed core schema (#1030); older protocol 19 clients ignore unknown keys on `welcome` and `provider`.
 
 ## Bounds
 
@@ -595,6 +615,7 @@ What this doc does not pin down for an implementation that does not run on the B
 | live sessions per server | 64 | `start` or `resume` gets `too_many_sessions`; a `resume` of a session that runs attaches | the session supervisor of Core, for every caller (`docs/features/server-management.md`, #657) |
 | auth wait | 5,000 ms from the upgrade to `hello` | close `4401` | transport |
 | challenge | one for each connection, a nonce of 32 random bytes | a second `hello`: close `4400` | transport |
+| `welcome.extensions` | at most 64 `name` items (server reserves 3 slots for `mobile`, `push`, `voice` and allows up to 61 named `WebSocket.Extension` ids) | server rejects >61 named extensions at start; clients treat non-array, >64 items, or invalid `name` as a contract break | transport, client |
 | the wait of a client for `challenge` | 5,000 ms, the auth wait: the server sends `challenge` at the upgrade, inside the auth wait | the client closes; the conformance client fails | client |
 | a peer that is gone | a ping every 15,000 ms; 45,000 ms with no inbound frame or pong | close `4408` | transport |
 | replay ring per session | 1,024 events and 4,194,304 bytes, each event counted by `:erlang.external_size/1`. A message is in the ring twice, as its deltas and as its `message_end`, so the ring holds about 2 MiB of new text | the oldest events go; an event over 4 MiB empties the ring and marks a gap, so a replay over it gives a snapshot | session (#659) |

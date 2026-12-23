@@ -205,6 +205,8 @@ pub struct Shared {
     /// The provider plugins of the server and their models, from the
     /// `providers.list` that each welcome asks.
     pub providers: Vec<Provider>,
+    /// Enabled extension names advertised by the connected server in `welcome.extensions`.
+    pub extensions: Vec<String>,
     /// The worktrees of the `worktrees.list` replies, one for each path, at
     /// most `MAX_WORKTREES`.
     pub worktrees: Vec<Worktree>,
@@ -233,6 +235,7 @@ impl Shared {
             git: vec![],
             replies: vec![],
             providers: vec![],
+            extensions: vec![],
             worktrees: vec![],
             saved_asked: false,
             saved_page: None,
@@ -765,6 +768,7 @@ fn connection(
                             Err(reason) => {
                                 drop(guard);
                                 let _ = ws.close(None);
+                                let _ = close(shared, None);
                                 let line = format!(
                                     "the link is used; make a new link and pair again: {reason}"
                                 );
@@ -773,6 +777,7 @@ fn connection(
                         }
                     }
                     guard.line = "connected".into();
+                    guard.extensions = guard.client.extensions().to_vec();
                     // The records feed first: a server with a Hub answers
                     // it, and then no `sessions.live` goes on this
                     // connection. A server with no Hub answers `unknown_op`,
@@ -1247,6 +1252,7 @@ fn first_line(text: &str, max: usize) -> String {
 fn close(shared: &Mutex<Shared>, code: Option<u16>) -> Next {
     let mut guard = shared.lock().unwrap();
     let closed = guard.client.closed(code);
+    guard.extensions.clear();
     let lost: Vec<&str> = (closed.unknown.iter()).map(|(id, _)| id.as_str()).collect();
     guard.unknown(&lost);
     closed.next

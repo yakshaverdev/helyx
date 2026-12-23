@@ -275,8 +275,9 @@ pub enum Reply {
 /// The op of a request in flight, which says how its `res` is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sent<'a> {
-    /// A typed op: the result has the shape of the schema, and the error one
-    /// of `ERROR_CODES`.
+    /// A typed op: the result has the shape of the schema; core ops validate
+    /// error codes against `ERROR_CODES`, while known optional extension ops
+    /// accept `ext_error_code` via `custom_code`.
     Known(&'static str),
     /// A custom op (`Operation::custom`), whatever its name: the result is
     /// any JSON object, and the error has any code of the form of a wire
@@ -343,6 +344,25 @@ pub const OPS: &[&str] = &[
     "pair.create",
     "pair.list",
     "pair.revoke",
+    "mobile.manifest",
+    "mobile.health",
+    "push.register",
+    "push.unregister",
+];
+
+/// Optional extension ops whose typed replies this client knows, while still
+/// allowing extension-specific error codes (`ext_error_code`) without breaking
+/// the connection.
+const EXTENSION_OPS: &[&str] = &[
+    "worktrees.list",
+    "worktrees.remove",
+    "git.diff",
+    "git.commit",
+    "git.push",
+    "checkpoints.list",
+    "checkpoints.diff",
+    "checkpoints.restore",
+    "voice.transcribe",
     "mobile.manifest",
     "mobile.health",
     "push.register",
@@ -421,6 +441,7 @@ pub fn parse<'a>(
             } else {
                 let error = object(field(map, "error", "res error")?, "res error")?;
                 let code = match sent {
+                    Sent::Known(op) if EXTENSION_OPS.contains(&op) => custom_code(error)?,
                     Sent::Known(_) => one_of(error, "code", ERROR_CODES, "res error code")?,
                     Sent::Custom(_) => custom_code(error)?,
                 };

@@ -297,8 +297,10 @@ defmodule Helyx.Client.Wire do
     protocol = WebSocket.protocol()
 
     case text(socket, ws, queue, deadline, timeout) do
-      {:ok, %{"type" => "welcome", "protocol" => ^protocol}, ws, queue} ->
-        {:ok, ws, queue}
+      {:ok, %{"type" => "welcome", "protocol" => ^protocol} = frame, ws, queue} ->
+        if valid_extensions?(Map.get(frame, "extensions")),
+          do: {:ok, ws, queue},
+          else: {:error, :broken}
 
       {:ok, %{"type" => "refused", "code" => "protocol", "server_protocol" => server}, _ws,
        _queue}
@@ -312,6 +314,14 @@ defmodule Helyx.Client.Wire do
         error
     end
   end
+
+  defp valid_extensions?(nil), do: true
+
+  defp valid_extensions?(list) when is_list(list) and length(list) <= 64 do
+    Enum.all?(list, &(is_binary(&1) and Regex.match?(~r/\A[a-z0-9_]{1,64}\z/, &1)))
+  end
+
+  defp valid_extensions?(_other), do: false
 
   defp send_frame(socket, ws, frame, timeout) do
     case Mint.WebSocket.encode(ws, {:text, JSON.encode!(frame)}) do
