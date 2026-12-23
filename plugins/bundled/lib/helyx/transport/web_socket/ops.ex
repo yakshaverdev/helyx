@@ -724,14 +724,21 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  @provider_reasons [:not_found, :unauthenticated, :no_models, :unavailable]
+
   defp provider(id, status) do
-    %{
+    base = %{
       "id" => id,
       "kind" => Atom.to_string(status.kind),
       "available" => status.available,
       "models" => status.models,
       "model_info" => status |> Map.get(:model_info, []) |> Enum.map(&model_info/1)
     }
+
+    case Map.get(status, :reason) do
+      reason when reason in @provider_reasons -> Map.put(base, "reason", Atom.to_string(reason))
+      _other -> base
+    end
   end
 
   defp model_info(info) do

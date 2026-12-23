@@ -24,7 +24,7 @@ pub use types::{
     Ask, AskAnswer, Billing, Block, BlockView, Checkpoint, DiffHunk, DiffLine, DiffLineKind,
     DiffScope, FormAnswerItem, FormOption, FormQuestion, GitFile, Inbox, InboxState,
     InteractionMode, LiveSession, Message, ModelInfo, NetError, NewWorktree, OrganizeAction,
-    Outcome, ParentKind, PermissionMode, Provider, Queue, Record, RequestLine, RequestState, Role,
-    Route, Row, SavedSession, SearchHit, SendOutcome, SessionState, Shown, Snapshot, Status,
-    Transcribe, TurnOutcome, Usage, WireReply, Worktree,
+    Outcome, ParentKind, PermissionMode, Provider, ProviderReason, Queue, Record, RequestLine,
+    RequestState, Role, Route, Row, SavedSession, SearchHit, SendOutcome, SessionState, Shown,
+    Snapshot, Status, Transcribe, TurnOutcome, Usage, WireReply, Worktree,
 };

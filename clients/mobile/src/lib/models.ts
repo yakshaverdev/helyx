@@ -7,6 +7,7 @@ import {
   modelRef,
   providerBilling,
   providerIdName as providerName,
+  providerReasonText,
   searchModels,
   type Billing,
 } from "../../../shared/models";
@@ -103,11 +104,15 @@ export function providerEntries(providers: Provider[]): ProviderEntry[] {
 export function providerStates(providers: Provider[]): { id: string; name: string; state: string }[] {
   return providers
     .filter((p) => !isInternalProvider(p.id))
-    .map((p) => ({
-      id: p.id,
-      name: providerName(p.id),
-      state: p.available ? `Ready · ${billingOf(p)}` : p.harness ? "Not installed on the server." : "No key. Add one on the server.",
-    }));
+    .map((p) => {
+      const reasonText = providerReasonText(p.reason, p.harness);
+      const state = p.available
+        ? reasonText && p.models.length === 0
+          ? `Ready · ${billingOf(p)} · ${reasonText}`
+          : `Ready · ${billingOf(p)}`
+        : (reasonText ?? (p.harness ? "Not installed on the server." : "No key. Add one on the server."));
+      return { id: p.id, name: providerName(p.id), state };
+    });
 }
 
 /** The provider row shows only with more than two providers. */

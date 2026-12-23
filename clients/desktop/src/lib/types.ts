@@ -42,6 +42,8 @@ export interface Provider {
   limit?: ProviderLimit;
   /** The command that installs or signs in to the provider, when unavailable. */
   setup_command?: string;
+  /** Optional reason why the provider is unavailable or has no models. */
+  reason?: string;
 }
 
 /** The marks of a thread, with the inbox state that the server derives. */

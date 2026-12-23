@@ -337,11 +337,26 @@ defmodule Helyx.Transport.WebSocketTest do
 
   test "providers.list gives each provider plugin with its kind, availability, and models",
        context do
-    plugins = [Fake, Helyx.Provider.Codex, Helyx.Provider.OpenAI]
+    defmodule ReasonProvider do
+      @behaviour Helyx.Provider
+      @impl true
+      def id, do: "reason-harness"
+      @impl true
+      def init(_, _, _), do: {:error, :unused}
+      @impl true
+      def request(_, _, state), do: {:ok, [], state}
+      @impl true
+      def info(_, state), do: {:ok, [], state}
+      def status, do: %{kind: :harness, available: false, models: [], reason: :unauthenticated}
+    end
+
+    plugins = [Fake, Helyx.Provider.Codex, Helyx.Provider.OpenAI, ReasonProvider]
     %{port: port} = serve(context, [], plugins: plugins)
 
-    assert %{"ok" => true, "result" => %{"providers" => [fake, codex, openai, openrouter]}} =
-             req(Client.open(port), "providers.list")
+    assert %{
+             "ok" => true,
+             "result" => %{"providers" => [fake, codex, openai, openrouter, reported]}
+           } = req(Client.open(port), "providers.list")
 
     assert fake == %{
              "id" => "fake",
@@ -387,6 +402,15 @@ defmodule Helyx.Transport.WebSocketTest do
     assert %{"billing" => "api", "effort_levels" => [], "default_effort" => nil} = oa_first
     assert %{"id" => "openrouter", "kind" => "api", "models" => or_models} = openrouter
     assert or_models == Enum.sort(or_models)
+
+    assert %{
+             "id" => "reason-harness",
+             "kind" => "harness",
+             "available" => false,
+             "models" => [],
+             "model_info" => [],
+             "reason" => "unauthenticated"
+           } = reported
   end
 
   describe "requests" do

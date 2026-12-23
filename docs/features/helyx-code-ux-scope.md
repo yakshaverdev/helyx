@@ -216,7 +216,7 @@ Every menu item is reachable from the native macOS menu bar, Command Palette (`�
    - App connects to local Helyx server (or auto-starts `helyx serve` if not running).
    - **Starting state:** Clean centered splash (`Starting Helyx server…`).
    - **Failure state:** Actionable error card showing exact reason (e.g., port conflict, missing binary, version mismatch), `Retry` button, and `Open Server Log` button.
-   - **Login-shell PATH:** On Finder-launched `.app`, resolve the user's login shell `PATH` before probing provider CLIs so `claude`, `codex`, `opencode`, `grok`, `antigravity` are found.
+   - **Login-shell PATH:** On Finder-launched `.app`, resolve the user's login shell `PATH` before probing provider CLIs so `claude`, `codex`, `opencode`, `grok`, `agy` are found.
 2. **Provider Setup (when 0 providers are available):**
    - Composer is disabled; onboarding shows clean provider cards:
      - **CLI Subscriptions:** Claude Code, Codex, Antigravity, Grok Build, OpenCode Go — each shows detected status (`✓ Ready` or install/login command with `Copy` button + `Re-check`).

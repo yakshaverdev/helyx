@@ -182,7 +182,7 @@ defmodule Helyx.Provider.GrokBuildTest do
 
     resume =
       fake(tmp, "resume", [
-        {"session/load", [chunk("agent_message_chunk", "old"), %{id: "@", result: %{}}]},
+        {"session/load", [chunk("agent_message_chunk", "old"), %{id: "@", result: nil}]},
         {"session/prompt", [ended("end_turn")]}
       ])
 

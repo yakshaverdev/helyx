@@ -3,7 +3,7 @@
 // product adds its pages to `Products` through the Settings region. With no
 // product, that group is not there.
 
-import { billingLabel } from "../../../shared/models";
+import { billingLabel, providerReasonText } from "../../../shared/models";
 import { CODE_FONTS, CODE_SIZE } from "../lib/appearance";
 import type { ModelEntry } from "../lib/models";
 import { providerName, visibleProviders } from "../lib/models";
@@ -86,17 +86,29 @@ export function shellSettings({ state, catalog, products, commands, preview, not
     const ready = p.available;
     const billing = billingLabel(p.billing, p.harness);
     const setup = p.setup_command;
-    const countText = p.models.length > 0 ? `${p.models.length} ${p.models.length === 1 ? "model" : "models"}` : "Ready";
+    const reasonText = providerReasonText(p.reason, p.harness);
+    const countText =
+      p.models.length > 0
+        ? `${p.models.length} ${p.models.length === 1 ? "model" : "models"}`
+        : p.reason === "unavailable"
+          ? "Check failed"
+          : "Ready";
+    const readySentence = [billing + ".", p.limit ? `${p.limit.text}.` : null, p.models.length === 0 ? reasonText : null]
+      .filter(Boolean)
+      .join(" ");
+    const unreadySentence =
+      reasonText ??
+      (setup ? "Not set up. Run the setup command in a terminal, then start Helyx again." : "Not set up on this server.");
     return {
       head: i === 0 ? "Providers" : undefined,
       provider: p.id,
       title: providerName(p),
-      sentence: ready ? `${billing}.${p.limit ? ` ${p.limit.text}.` : ""}` : setup ? "Not set up. Run the setup command in a terminal, then start Helyx again." : "Not set up on this server.",
+      sentence: ready ? readySentence : unreadySentence,
       control: ready
         ? { kind: "value", text: countText }
         : setup
           ? { kind: "action", label: "Copy the setup command", run: () => copy(setup, "The setup command is on the clipboard") }
-          : { kind: "value", text: "Not available" },
+          : { kind: "value", text: p.reason === "unauthenticated" ? "Sign in required" : "Not available" },
     };
   });
 
