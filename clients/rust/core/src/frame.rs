@@ -36,6 +36,9 @@ pub struct LiveSession {
     pub running: bool,
 }
 
+/// The test provider that a test server registers; client apps never offer it.
+pub const HIDDEN_PROVIDER: &str = "fake";
+
 /// A provider plugin of the server, from `providers.list`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Provider {
