@@ -35,8 +35,8 @@ export interface Bridge {
   follow(session: string): Promise<void>;
   liveSessions(): Promise<void>;
   savedSessions(after: string | null): Promise<void>;
-  startSession(cwd: string): Promise<number>;
-  startSessionWith(cwd: string, model: string | null, worktree: NewWorktree | null, permission: PermissionMode, effort: string | null): Promise<number>;
+  startSession(cwd: string | null): Promise<number>;
+  startSessionWith(cwd: string | null, model: string | null, worktree: NewWorktree | null, permission: PermissionMode, effort: string | null): Promise<number>;
   resumeSession(id: string): Promise<number>;
   resumeFolder(cwd: string): Promise<number>;
   prompt(session: string, text: string): Promise<number>;

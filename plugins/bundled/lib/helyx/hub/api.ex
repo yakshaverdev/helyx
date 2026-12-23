@@ -120,6 +120,7 @@ defmodule Helyx.Hub.Api do
   defp revoked(:revoked), do: {:error, :unknown_user}
   defp revoked(other), do: other
 
+  defp cwd(nil), do: :ok
   defp cwd(cwd) when is_binary(cwd), do: :ok
   defp cwd(_cwd), do: {:error, :invalid_cwd}
 

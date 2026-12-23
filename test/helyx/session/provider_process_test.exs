@@ -206,10 +206,9 @@ defmodule Helyx.Session.ProviderProcessTest do
     # release) does not hold the turn back.
     test "starts once with tool specs, runs while hands is held, and lives on", %{core: core} do
       {session, _pid, hands} = start(core, "echo")
-      cwd = File.cwd!()
       assert final_text(turn(session, "one")) == "echo:prepared|one"
       assert_receive {:conn, :init, proc, {"echo", [%{name: "upcase"}], opts}}
-      assert opts[:cwd] == cwd and opts[:resume_id] == nil
+      assert opts[:cwd] == nil and opts[:resume_id] == nil
       assert_receive {:conn, :turn, ^proc, {:turn, _turn_id, _context}}
 
       :ok = :sys.suspend(hands)

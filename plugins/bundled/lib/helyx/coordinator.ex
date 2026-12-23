@@ -85,6 +85,9 @@ defmodule Helyx.Coordinator do
 
   def id?(id), do: is_binary(id) and byte_size(id) in 1..@max_id_bytes
 
+  def optional_folder(nil), do: :ok
+  def optional_folder(folder), do: folder(folder)
+
   def folder(folder) do
     if is_binary(folder) and Path.type(folder) == :absolute and File.dir?(folder),
       do: :ok,
@@ -126,6 +129,7 @@ defmodule Helyx.Coordinator do
   defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
   defp create_worktree(nil, _folder, _opts), do: {:ok, nil}
+  defp create_worktree(_worktree, nil, _opts), do: {:error, "worktree requires a folder"}
 
   defp create_worktree(worktree, folder, opts),
     do:

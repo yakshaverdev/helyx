@@ -38,14 +38,13 @@ export function parseComposerCommand(input: string): ComposerCommand {
   return { kind: "handoff", goal: rest };
 }
 
-/** Resolves the folder context from the active thread, new-thread request, or workspace snapshot. */
+/** Resolves the folder context from the active thread or new-thread request. */
 export function commandScopeOf(state: DesktopState, thread: Thread | null, draftRequest: StartRequest): string | null {
   if (thread) {
-    return state.workspaces.threads[thread.session]?.cwd ?? (thread.project ? state.workspaces.projects[thread.project]?.path ?? null : null);
+    return state.workspaces.threads[thread.session]?.cwd ?? null;
   }
   if (draftRequest.cwd) return draftRequest.cwd;
   if (draftRequest.project) return state.workspaces.projects[draftRequest.project]?.path ?? null;
-  if (state.workspaces.initial) return state.workspaces.projects[state.workspaces.initial]?.path ?? null;
   return null;
 }
 

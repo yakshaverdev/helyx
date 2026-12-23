@@ -773,7 +773,7 @@ export function createMockBridge(): Bridge {
           .join(" ");
         const at = text.toLowerCase().indexOf(q);
         if (q && at >= 0) {
-          hits.push({ id: t.session, cwd: state.workspaces.threads[t.session]?.cwd ?? "", model: t.model, mtime: t.active_at, snippet: "…" + text.slice(Math.max(0, at - 30), at + q.length + 50) + "…" });
+          hits.push({ id: t.session, cwd: state.workspaces.threads[t.session]?.cwd ?? null, model: t.model, mtime: t.active_at, snippet: "…" + text.slice(Math.max(0, at - 30), at + q.length + 50) + "…" });
         }
       }
       return hits;

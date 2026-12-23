@@ -175,10 +175,10 @@ impl Connection {
         self.send(Command::Saved { after })
     }
 
-    /// Starts a session in `cwd`, and follows the one that the server makes.
+    /// Starts a session, optionally in `cwd`, and follows the one that the server makes.
     /// Gives the number of the send, whose outcome comes in the snapshot.
-    pub fn start_session(&self, cwd: String) -> Result<u64, NetError> {
-        self.perform(Operation::start(&cwd, None))
+    pub fn start_session(&self, cwd: Option<String>) -> Result<u64, NetError> {
+        self.perform(Operation::start(cwd.as_deref(), None))
     }
 
     /// Resumes the session `id`, and follows it. Gives the number of the send,
@@ -246,12 +246,12 @@ impl Connection {
         ))
     }
 
-    /// Starts a session in `cwd` with `model` (the default of the server when
+    /// Starts a session, optionally in `cwd`, with `model` (the default of the server when
     /// none), in a new git worktree of `cwd` when `worktree` is some, and
     /// follows the session that the server makes.
     pub fn start_session_with(
         &self,
-        cwd: String,
+        cwd: Option<String>,
         model: Option<String>,
         worktree: Option<NewWorktree>,
         permission: PermissionMode,
@@ -263,7 +263,7 @@ impl Connection {
             start_from_origin: w.start_from_origin,
         });
         self.perform(Operation::start_with(
-            &cwd,
+            cwd.as_deref(),
             model.as_deref(),
             tree,
             Some(permission_mode(permission)),

@@ -78,8 +78,8 @@ defmodule Helyx.ModelContext.ProductAgent do
 
   @impl true
   def build(context, opts) do
-    cwd = Path.expand(Keyword.fetch!(opts, :cwd))
-    root = opts[:product_root] || Helyx.ProductAgent.find_root(cwd) || cwd
+    cwd = if dir = opts[:cwd], do: Path.expand(dir)
+    root = opts[:product_root] || (cwd && Helyx.ProductAgent.find_root(cwd)) || cwd
     runtime_status = runtime_status_section(opts)
 
     product =
@@ -98,6 +98,8 @@ defmodule Helyx.ModelContext.ProductAgent do
 
   @impl true
   def user_text(text, opts), do: Helyx.ModelContext.Default.user_text(text, opts)
+
+  defp product_section(nil), do: nil
 
   defp product_section(root) do
     facts =

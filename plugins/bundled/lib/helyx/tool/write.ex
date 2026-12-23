@@ -29,6 +29,8 @@ defmodule Helyx.Tool.Write do
   end
 
   @impl true
+  def run(_args, nil), do: {:error, "no working directory is set for this session"}
+
   def run(args, cwd) do
     with {:ok, args} <- Args.check(args, parameters()) do
       path = args["path"]

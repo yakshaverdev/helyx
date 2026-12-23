@@ -44,7 +44,9 @@ defmodule Helyx.TUI.Footer do
   when it is not nil. A character of Unicode category C, or a run of
   bytes that is not UTF-8, shows as `?`.
   """
-  @spec location(String.t(), String.t() | nil) :: String.t()
+  @spec location(String.t() | nil, String.t() | nil) :: String.t()
+  def location(nil, _branch), do: ""
+
   def location(cwd, branch) do
     suffix = if branch, do: " (#{branch})", else: ""
     clean(tilde(Path.expand(cwd)) <> suffix)
@@ -63,7 +65,8 @@ defmodule Helyx.TUI.Footer do
   the TUI calls it in a task. No git, a port that cannot open, a timeout,
   a non-zero exit, or no output (a detached HEAD) gives nil.
   """
-  @spec branch(String.t()) :: String.t() | nil
+  @spec branch(String.t() | nil) :: String.t() | nil
+  def branch(nil), do: nil
   def branch(cwd), do: branch(cwd, System.find_executable("git"), @git_ms)
 
   @doc false

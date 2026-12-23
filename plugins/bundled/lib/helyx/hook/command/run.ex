@@ -25,7 +25,8 @@ defmodule Helyx.Hook.Command.Run do
       ]
 
       try do
-        case Helyx.Watchdog.start(argv, cwd, :open) do
+        # Run in the private 0700 temp dir when the session has no working directory.
+        case Helyx.Watchdog.start(argv, cwd || dir, :open) do
           {:started, port, _pre, _handles} ->
             # JSON contains no raw NUL, so `<<0>>` safely signals watchdog stdin EOF.
             Helyx.Watchdog.write(port, [input, <<0>>])

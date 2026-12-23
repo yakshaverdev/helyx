@@ -238,8 +238,9 @@ defmodule Helyx.Hub do
 
   @doc """
   Starts a session for `user_id` enforcing user caps (`too_many_sessions`,
-  `too_many_records`) and recording ownership. `opts` requires `:cwd` (a
-  string), else `{:error, :invalid_cwd}`; `:thread_of` links the record as a
+  `too_many_records`) and recording ownership. `:cwd` is optional (string or
+  `nil`; any other value gives `{:error, :invalid_cwd}`); `:thread_of` links
+  the record as a
   thread of the calling session. Core errors pass through; if recording fails,
   the session is stopped. Returns `{:error, :unknown_user}` if the user no
   longer exists, and `{:error, :timeout}` on a Hub call exit.

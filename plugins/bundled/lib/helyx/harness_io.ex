@@ -32,6 +32,13 @@ defmodule Helyx.HarnessIO do
     end
   end
 
+  def require_cwd(opts) do
+    case Keyword.get(opts, :cwd) do
+      cwd when is_binary(cwd) and cwd != "" -> {:ok, cwd}
+      _other -> {:error, "this provider requires a working directory"}
+    end
+  end
+
   # The fast local check of `providers.list`: a harness needs its program and perl on PATH.
   # The CLI controls its own auth and billing (plan, API key, cloud account), so harness
   # models report `:unknown` ("Managed by provider") rather than assuming a subscription.

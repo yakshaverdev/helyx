@@ -44,7 +44,7 @@ defmodule Helyx.Client.Wire.Connection do
   @type live :: %{
           id: String.t(),
           instance_id: String.t(),
-          cwd: String.t(),
+          cwd: String.t() | nil,
           model: String.t(),
           status: :idle | :running
         }

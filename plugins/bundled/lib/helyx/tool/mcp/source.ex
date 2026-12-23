@@ -16,7 +16,12 @@ defmodule Helyx.Tool.MCP.Source do
     Enum.each(notices, &Helyx.Tool.notice/1)
     {:ok, kept} = Helyx.Tool.announce(Enum.map(servers, & &1.name))
     wait_ms = Helyx.PluginConfig.get(core, :mcp_wait_ms, @wait_ms)
-    state = %__MODULE__{core: core, cwd: cwd, wait_ms: wait_ms}
+    # Avoid the shared /tmp directory when a session has no working directory.
+    state = %__MODULE__{
+      core: core,
+      cwd: cwd || System.user_home() || File.cwd!(),
+      wait_ms: wait_ms
+    }
 
     servers
     |> Enum.filter(&(&1.name in kept))

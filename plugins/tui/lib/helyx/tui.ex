@@ -64,7 +64,7 @@ defmodule Helyx.TUI do
 
   @impl true
   def mount(opts) do
-    cwd = Keyword.get_lazy(opts, :cwd, &File.cwd!/0)
+    cwd = if Keyword.has_key?(opts, :cwd), do: opts[:cwd], else: File.cwd!()
     home = Keyword.get_lazy(opts, :home, &System.user_home!/0)
 
     state = %{
@@ -109,7 +109,9 @@ defmodule Helyx.TUI do
 
   def handle_info({ref, result}, %{switch: %Switch{task: %Task{ref: ref}}} = state) do
     Process.demonitor(ref, [:flush])
-    {:noreply, settle(sync_busy(Switch.done(state, result)))}
+    state = Switch.done(state, result)
+    state = if match?({:ok, _, _}, result), do: read_branch(state), else: state
+    {:noreply, settle(sync_busy(state))}
   end
 
   # ExRatatui traps exits, so switch Task crashes arrive as `:DOWN`.
@@ -141,6 +143,8 @@ defmodule Helyx.TUI do
   def handle_info(_msg, state), do: {:noreply, state}
 
   # Run git in a Task so slow git never blocks rendering.
+  defp read_branch(%{cwd: nil} = state), do: state
+
   defp read_branch(%{cwd: cwd} = state),
     do: %{state | branch_ref: Task.async(fn -> Footer.branch(cwd) end).ref}
 
@@ -162,10 +166,17 @@ defmodule Helyx.TUI do
   def handle_event(%Key{code: code, kind: kind}, %{list: %SessionList{} = list} = state)
       when kind == "press" or (kind == "repeat" and code in ["up", "down"]) do
     case SessionList.key(list, code) do
-      {:move, list} -> {:noreply, %{state | list: list}}
-      {:pick, id} -> {:noreply, settle(Switch.start(%{state | list: nil}, {:resume, id}))}
-      :close -> {:noreply, settle(%{state | list: SessionList.close(list)})}
-      :none -> {:noreply, state}
+      {:move, list} ->
+        {:noreply, %{state | list: list}}
+
+      {:pick, id, cwd} ->
+        {:noreply, settle(Switch.start(%{state | list: nil}, {:resume, id, cwd}))}
+
+      :close ->
+        {:noreply, settle(%{state | list: SessionList.close(list)})}
+
+      :none ->
+        {:noreply, state}
     end
   end
 

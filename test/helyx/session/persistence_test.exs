@@ -22,8 +22,7 @@ defmodule Helyx.Session.PersistenceTest do
     {session, _ref} = start_subscribed(core, model: "test/blocks", sessions_dir: dir)
     assert {:error, :invalid_utf8} = Session.prompt(session, <<255, 254>>)
     turn(session, "hello")
-    assert {:ok, %{cwd: cwd, model: "test/blocks"}} = Store.find(Core.store(core), session.id)
-    assert cwd == File.cwd!()
+    assert {:ok, %{cwd: nil, model: "test/blocks"}} = Store.find(Core.store(core), session.id)
     entries = SessionFile.entries(core, session.id)
 
     assert [
@@ -232,7 +231,7 @@ defmodule Helyx.Session.PersistenceTest do
     mon = Idle.monitor(session)
     send(watcher, :stop)
     assert Idle.down(mon) == {:shutdown, :idle}
-    assert {:ok, resumed} = Store.load_session(store_name, session.id, File.cwd!())
+    assert {:ok, resumed} = Store.load_session(store_name, session.id, nil)
     assert roles_texts(resumed.messages) == [{:user, "final prompt"}, {:assistant, "so far"}]
   end
 

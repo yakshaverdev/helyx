@@ -167,7 +167,11 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   defp upgrade_8(db) do
-    with :ok <- exec(db, Schema.grant_token_sql()), do: set_version(db)
+    with :ok <- exec(db, Schema.grant_token_sql()), do: upgrade_9(db)
+  end
+
+  defp upgrade_9(db) do
+    with :ok <- exec(db, Schema.nullable_record_cwd_sql()), do: set_version(db)
   end
 
   # Refuse version-0 databases that already contain another application's schema.
@@ -187,7 +191,32 @@ defmodule Helyx.Hub.Store.SQLite do
   defp schema(db) do
     case one(db, "PRAGMA user_version", []) do
       {:ok, [@version]} -> :ok
-      {:ok, _} -> transaction(db, :infinity, fn -> migrate(db) end)
+      {:ok, _} -> migrate_without_fks(db)
+      {:error, _} = error -> error
+    end
+  end
+
+  # Disable foreign_keys outside the transaction so table rebuilds (v10)
+  # do not trigger ON DELETE CASCADE on child tables like `labels`.
+  defp migrate_without_fks(db) do
+    with :ok <- exec(db, "PRAGMA foreign_keys = OFF") do
+      result =
+        try do
+          transaction(db, :infinity, fn -> migrate_and_verify(db) end)
+        after
+          _ = exec(db, "PRAGMA foreign_keys = ON")
+        end
+
+      with :ok <- result, do: exec(db, "PRAGMA foreign_keys = ON")
+    end
+  end
+
+  defp migrate_and_verify(db) do
+    with :ok <- migrate(db),
+         {:ok, []} <- all(db, "PRAGMA foreign_key_check", []) do
+      :ok
+    else
+      {:ok, _violations} -> {:error, :failed}
       {:error, _} = error -> error
     end
   end
@@ -208,6 +237,7 @@ defmodule Helyx.Hub.Store.SQLite do
   defp upgrade(db, 6), do: upgrade_6(db)
   defp upgrade(db, 7), do: upgrade_7(db)
   defp upgrade(db, 8), do: upgrade_8(db)
+  defp upgrade(db, 9), do: upgrade_9(db)
   defp upgrade(_db, n), do: {:error, {:store_version, n}}
 
   defp create_schema(db) do

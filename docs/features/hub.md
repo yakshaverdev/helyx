@@ -149,7 +149,7 @@ User stories:
 - `Helyx.Hub.Store.SQLite`: Hub's SQLite store module (decision 9, backed by `exqlite` in WAL mode), providing `open/1`, `close/1`, and all user, token, record, project, schedule, subscription, delivery, and peer queries (`owned/3`, `rows/2`, `put_peer/4`, `peer/3`, `delete_peer/4`, `peers/1`, etc.).
 - `Helyx.Hub.Subscriptions` and `Helyx.Hub.Webhook` (new, internal): the event subscription operations of decision 17 and the acceptance of a webhook. `Helyx.Hub.Access` delegates them to `Helyx.Hub.Access.Subscriptions`, and its schedule operations to `Helyx.Hub.Access.Schedules`.
 
-### Store schema (SQLite, `user_version` 6)
+### Store schema (SQLite, `user_version` 10)
 
 ```sql
 CREATE TABLE users (
@@ -180,7 +180,7 @@ CREATE TABLE records (
   owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
   title TEXT NOT NULL DEFAULT '',    -- 0 to 256 bytes
-  cwd TEXT NOT NULL,                 -- the folder of the session, 1 to 4,096 bytes
+  cwd TEXT,                          -- the folder of the session, null or 1 to 4,096 bytes
   model TEXT NOT NULL,               -- the model ref of the start, at most 256 bytes (Helyx.ModelRef)
   prompt TEXT NOT NULL DEFAULT '',   -- the first user text that Hub authorized or sent, cut to 1,024 bytes
   active_at INTEGER NOT NULL,        -- the last start, resume, or user text that Hub authorized or sent
@@ -255,7 +255,7 @@ CREATE TABLE peers (
 ) STRICT;
 ```
 
-The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store is version 6; a store of version 2 gets `parent_id` and `parent_kind` of `records` at the open, then the `peers` table, a store of version 3 gets the `peers` table, and each of them and a store of version 4 then gets the inbox columns of decision 19, with `archived_at` from `updated_at` for an archived row, and each of them and a store of version 5 then gets the nullable `icon` of `projects`, each in one transaction, before Hub serves. SQLite cannot add a table check with `ALTER`, so the pair rule of `parent_id` and `parent_kind` holds in the schema of a new file and in the store code of every write, which sets both or neither. A store of any other version stops the start with `{:error, {:store_version, n}}`.
+The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store is version 10; older stores migrate forward in one transaction before Hub serves, ending with v10 making `records.cwd` nullable (#1029). SQLite cannot add a table check with `ALTER`, so the pair rule of `parent_id` and `parent_kind` holds in the schema of a new file and in the store code of every write, which sets both or neither. A store of any other version stops the start with `{:error, {:store_version, n}}`.
 
 The columns of a listing (decision 7): the feed writes `cwd` and `model` at the start of a session and at each change of model, and the `active_at` of each start and status change; the first `hub.records.update` of a session with no row writes them from the check of decision 8; a scan of `sessions.saved` writes the `cwd`, `model`, and `prompt` of a file that has no row, with the `mtime` of the file as `active_at`. The Hub call of the `check` of `resume`, `prompt`, `steer`, and `follow_up` of a session with a row, and the write of a delivered wake-up, set `active_at` to the time of the call, and set `prompt` when it is empty: the caller cuts the text to 1,024 bytes on a UTF-8 boundary before the Hub call, so no Hub call carries more of a text. A session with no row gets no write. So `mtime` of a record is the last time that Hub saw the session start, resume, change status, or take a text, not the file time, except for the row that a scan writes, whose `mtime` is the file time until Hub sees the session again; a text that reached the session around Hub (a tool, print mode) does not move them.
 
@@ -330,7 +330,7 @@ user     = {id: string, name: string}
 # project: null for a user who does not own the record (the project is the owner's)
 record   = {session: string, owner: user, project: string | null, title: string,
             labels: [string], visibility: "private" | "hub", archived: bool,
-            created_at: int, updated_at: int, cwd: string, model: string,
+            created_at: int, updated_at: int, cwd: string | null, model: string,
             prompt: string, active_at: int, parent: parent | null,
             status: "idle" | "running" | "stopped"}
 # the link of a child to the call that started it, or of a thread to its session
@@ -405,7 +405,7 @@ The authorization of a connection, when the transport has an authority. A transp
 | the page of `sessions.saved` under a Hub | `limit`, 1 to 256: one Hub call that reads at most `limit` + 1 rows through the indexes on owner and visibility, 5,000 ms; for the default owner also the scan of Core, 256 heads of 64 KiB, 10,000 ms, and the rows that the same Hub call writes, at most the 256 ids of the scan; the `run` 15,000 ms in all | `bad_params`; `timeout` | Hub, Core, the transport |
 | the write of a row of the feed | `Helyx.Hub.Server`'s `@seen_ms` from the notice: a watcher of the feed never waits for the store, and a write that passes its deadline rolls back | the write is dropped; the repair path writes the row later (decision 8) | Hub |
 | the existence check before an operation on an id with no row (decision 8) | a Registry lookup for an operation that needs a running session; else the lookup, then a `Helyx.Store` SQLite query for the session id (within 5,000 ms) | `session_not_found`, and Hub writes no row | the caller |
-| `cwd` of a stored record | 1 to 4,096 bytes; Core puts no length bound on a `cwd` (`Helyx.Session.Input.cwd/1`), but a folder that exists has a path under the `PATH_MAX` of the OS, 4,096 bytes on Linux and 1,024 on macOS | the `check` of a `start` of a user who is not the default owner: `bad_params` | Hub |
+| `cwd` of a stored record | null, or 1 to 4,096 bytes; Core puts no length bound on a `cwd` (`Helyx.Session.Input.optional_cwd/1`), but a folder that exists has a path under the `PATH_MAX` of the OS, 4,096 bytes on Linux and 1,024 on macOS | the `check` of a `start` of a user who is not the default owner: `bad_params` | Hub |
 | `model` of a stored record | `Helyx.Hub.Params.max_model_bytes/0`, the bound of a model ref (`Helyx.ModelRef`) | n/a: Core refuses a longer ref | Core |
 | `prompt` of a stored record | 1,024 bytes, cut on a UTF-8 boundary in the caller | cut | Hub |
 | parent kind of a record | `"child"` or `"thread"`, and a row has the pair or neither | a write of one without the other is a failed query, which the store code never makes | the store (the schema of a new file, and the code of each write) |

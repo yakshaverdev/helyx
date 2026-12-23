@@ -169,7 +169,7 @@ fn record(session: &str, status: Status, active_at: u64) -> Record {
         archived: false,
         created_at: 1,
         updated_at: 1,
-        cwd: "/tmp".into(),
+        cwd: Some("/tmp".into()),
         model: "fake/echo".into(),
         prompt: String::new(),
         active_at,

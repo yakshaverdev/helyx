@@ -95,7 +95,7 @@ fn handshake_token_proof_and_second_challenge() {
     };
     assert_eq!(
         s(&hello),
-        json!({"type": "hello", "protocol": 19, "proof": proof})
+        json!({"type": "hello", "protocol": 20, "proof": proof})
     );
     assert!(!hello.encode().contains("secret") && authed.step(&challenge).is_err());
 }

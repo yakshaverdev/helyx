@@ -22,7 +22,7 @@ fn record(archived: bool, edit: impl FnOnce(&mut Inbox)) -> Record {
         archived,
         created_at: 1,
         updated_at: 1,
-        cwd: "/r".into(),
+        cwd: Some("/r".into()),
         model: "fake/echo".into(),
         prompt: String::new(),
         active_at: 1,

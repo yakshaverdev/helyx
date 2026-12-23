@@ -66,9 +66,25 @@ describe("sections", () => {
 });
 
 describe("threadsOf and helpers", () => {
-  it("maps live sessions without Hub and filters titles by each word", () => {
-    const threads = threadsOf({ ...EMPTY_SNAPSHOT, live: [{ id: "x", instanceId: "i", cwd: "/a/b/proj", model: "m", running: true }] });
+  it("maps live sessions without Hub, handles null cwd, and filters titles by each word", () => {
+    const threads = threadsOf({
+      ...EMPTY_SNAPSHOT,
+      live: [
+        { id: "x", instanceId: "i", cwd: "/a/b/proj", model: "m", running: true },
+        { id: "no-cwd", instanceId: "i2", cwd: null, model: "m", running: false },
+      ],
+    });
     expect(threads[0]).toMatchObject({ id: "x", title: "proj", status: "running" });
+    expect(threads[1]).toMatchObject({ id: "no-cwd", title: "no-cwd", cwd: null, status: "idle" });
+    const grouped = projectGrouping([
+      thread("n1", { project: null, cwd: null }),
+      thread("p1", { project: "helyx", cwd: null }),
+      thread("p2", { project: "helyx", cwd: "/home/dev/helyx" }),
+    ]);
+    expect(grouped).toMatchObject([
+      { key: "No project", cwd: null },
+      { key: "helyx", cwd: "/home/dev/helyx" },
+    ]);
     expect(filterThreads([thread("a", { title: "Fix the pairing race" }), thread("b", { title: "Docs" })], "pair race").map((t) => t.id)).toEqual(["a"]);
   });
 

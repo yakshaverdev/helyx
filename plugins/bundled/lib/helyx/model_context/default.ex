@@ -25,7 +25,7 @@ defmodule Helyx.ModelContext.Default do
 
   @impl true
   def build(context, opts) do
-    cwd = Path.expand(Keyword.fetch!(opts, :cwd))
+    cwd = if dir = opts[:cwd], do: Path.expand(dir)
     home = Path.expand(opts[:home] || System.user_home!())
 
     candidates = for dir <- folders(cwd), do: Enum.map(@file_names, &Path.join(dir, &1))
@@ -58,7 +58,7 @@ defmodule Helyx.ModelContext.Default do
 
   @impl true
   def user_text(text, opts) do
-    cwd = Path.expand(Keyword.fetch!(opts, :cwd))
+    cwd = if dir = opts[:cwd], do: Path.expand(dir)
     home = Path.expand(opts[:home] || System.user_home!())
     Helyx.Skills.expand(text, cwd, home) || text
   end
@@ -102,20 +102,24 @@ defmodule Helyx.ModelContext.Default do
   end
 
   defp session_section(cwd, opts) do
-    """
-    ## This session
+    lines =
+      [
+        if(cwd, do: line("Working directory", cwd)),
+        line("Model", Helyx.ModelRef.to_string(Keyword.fetch!(opts, :model))),
+        line("Session id", Keyword.fetch!(opts, :session_id)),
+        line("Session directory", opts[:session_dir] || "not saved")
+      ]
+      |> Enum.reject(&is_nil/1)
 
-    #{line("Working directory", cwd)}
-    #{line("Model", Helyx.ModelRef.to_string(Keyword.fetch!(opts, :model)))}
-    #{line("Session id", Keyword.fetch!(opts, :session_id))}
-    #{line("Session directory", opts[:session_dir] || "not saved")}\
-    """
+    "## This session\n\n" <> Enum.join(lines, "\n")
   end
 
   # Cap first so `Text.cap/3` strips invalid UTF-8 before running the `/u` regex.
   defp line(label, value) do
     "#{label}: " <> String.replace(Helyx.Text.cap(value, @max_value_bytes, :head), ~r/\R/u, " ")
   end
+
+  defp folders(nil), do: []
 
   defp folders(cwd) do
     [root | below] = Path.split(cwd)

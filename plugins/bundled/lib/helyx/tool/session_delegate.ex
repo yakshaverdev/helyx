@@ -100,7 +100,7 @@ defmodule Helyx.Tool.SessionDelegate do
   def run(args, cwd) do
     with {:ok, args} <- Args.check(args, parameters()),
          folder = args["folder"] || cwd,
-         :ok <- Coordinator.folder(folder),
+         :ok <- Coordinator.optional_folder(folder),
          {:ok, model} <- model(args["model"]),
          {:ok, env} <- Coordinator.setup(),
          {:ok, mode_opts} <- mode(args["mode"]),

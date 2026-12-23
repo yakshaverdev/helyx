@@ -28,7 +28,7 @@ defmodule Helyx.Session.ToolSourceTest do
   defp start(core, opts \\ []) do
     {:ok, session} = Session.start(core, Keyword.put_new(opts, :model, "test/tools"))
     id = session.id
-    cwd = File.cwd!()
+    cwd = Keyword.get(opts, :cwd)
     assert_receive {:source_up, src, %{session_id: ^id, core: ^core, cwd: ^cwd}}
     {:ok, _snapshot, ref} = Session.subscribe(session)
     {session, src, ref}

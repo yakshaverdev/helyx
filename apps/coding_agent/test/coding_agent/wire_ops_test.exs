@@ -138,6 +138,25 @@ defmodule CodingAgent.WireOpsTest do
     assert %{"session" => id, "worktree" => %{"path" => path, "branch" => "helyx/enabled"}} =
              ok!(socket, "start", params)
 
+    for no_cwd <- [
+          %{"model" => "fake/echo", "worktree" => %{"branch" => "no-cwd"}},
+          %{"cwd" => nil, "model" => "fake/echo", "worktree" => %{"branch" => "null-cwd"}},
+          %{"cwd" => "", "model" => "fake/echo", "worktree" => %{"branch" => "empty-cwd"}},
+          %{"cwd" => "   ", "model" => "fake/echo", "worktree" => %{"branch" => "blank-cwd"}}
+        ] do
+      assert error_code(req(socket, "start", no_cwd)) == "start_failed"
+    end
+
+    %{"session" => nocwd_id} = ok!(socket, "start", %{"model" => "fake/echo"})
+    assert %{"checkpoints" => []} = ok!(socket, "checkpoints.list", %{"session" => nocwd_id})
+
+    assert error_code(req(socket, "checkpoints.diff", %{"session" => nocwd_id, "from" => "t1"})) ==
+             "failed"
+
+    assert error_code(
+             req(socket, "checkpoints.restore", %{"session" => nocwd_id, "turn_id" => "t1"})
+           ) == "failed"
+
     cwd = %{"cwd" => repo}
     assert File.dir?(path)
     %{"worktrees" => trees} = ok!(socket, "worktrees.list", cwd)

@@ -165,7 +165,8 @@ defmodule Helyx.Hub.Params do
 
   @doc false
   def record_fields?(cwd, model) do
-    is_binary(cwd) and byte_size(cwd) in 1..@max_cwd_bytes//1 and String.valid?(cwd) and
+    (is_nil(cwd) or
+       (is_binary(cwd) and byte_size(cwd) in 1..@max_cwd_bytes//1 and String.valid?(cwd))) and
       text?(model, 1, @max_model_bytes)
   end
 

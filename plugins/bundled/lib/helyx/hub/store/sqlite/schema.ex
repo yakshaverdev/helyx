@@ -63,8 +63,60 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
   ALTER TABLE subscriptions ADD COLUMN token_id TEXT;
   """
 
+  # Version 10: make records.cwd nullable so sessions without a working directory
+  # can be recorded without a dummy folder path. Runs with foreign_keys = OFF
+  # outside the transaction so `labels` ON DELETE CASCADE is not triggered.
+  @nullable_record_cwd """
+  CREATE TABLE records_v10 (
+    session_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL DEFAULT '',
+    cwd TEXT,
+    model TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    active_at INTEGER NOT NULL,
+    visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'hub')),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    parent_id TEXT,
+    parent_kind TEXT CHECK (parent_kind IN ('child', 'thread')),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    snoozed_until INTEGER,
+    settled_at INTEGER,
+    archived_at INTEGER,
+    last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
+    CHECK ((parent_id IS NULL) = (parent_kind IS NULL))
+  ) STRICT;
+
+  INSERT INTO records_v10 (
+    session_id, owner, project_id, title, cwd, model, prompt, active_at,
+    visibility, archived, created_at, updated_at, parent_id, parent_kind,
+    pinned, snoozed_until, settled_at, archived_at, last_read_seq
+  )
+  SELECT
+    session_id, owner, project_id, title, cwd, model, prompt, active_at,
+    visibility, archived, created_at, updated_at, parent_id, parent_kind,
+    pinned, snoozed_until, settled_at, archived_at, last_read_seq
+  FROM records;
+
+  DROP TABLE records;
+  ALTER TABLE records_v10 RENAME TO records;
+
+  CREATE INDEX records_owner ON records (owner, updated_at);
+  CREATE INDEX records_visibility ON records (visibility, updated_at);
+  CREATE INDEX records_owner_active ON records (owner, cwd, active_at);
+  CREATE INDEX records_visibility_active ON records (visibility, cwd, active_at);
+  #{@records_owner_active_all}
+  """
+
   @doc false
-  def version, do: 9
+  def version, do: 10
+
+  @doc "The SQL that rebuilds records with a nullable cwd column."
+  @spec nullable_record_cwd_sql() :: String.t()
+  def nullable_record_cwd_sql, do: @nullable_record_cwd
 
   @doc "The SQL that adds the granting token_id column to schedules and subscriptions."
   @spec grant_token_sql() :: String.t()
@@ -123,7 +175,7 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
       owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
       title TEXT NOT NULL DEFAULT '',
-      cwd TEXT NOT NULL,
+      cwd TEXT,
       model TEXT NOT NULL,
       prompt TEXT NOT NULL DEFAULT '',
       active_at INTEGER NOT NULL,

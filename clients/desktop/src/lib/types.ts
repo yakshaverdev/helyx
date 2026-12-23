@@ -255,7 +255,7 @@ export interface Checkpoint {
 
 export interface SearchHit {
   id: string;
-  cwd: string;
+  cwd: string | null;
   model: string;
   mtime: number;
   snippet: string;
@@ -279,7 +279,7 @@ export type SendResult =
 /**
  * The start of a session. The shell gives the prompt, the model, the effort,
  * and the modes. A product adds the rest through its Context strip. With no
- * `cwd`, the bridge uses the folder of the server.
+ * `cwd`, the session starts without a working directory.
  */
 export interface StartRequest {
   prompt: string;

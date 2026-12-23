@@ -21,7 +21,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   }
 
   @start_params %{
-    "cwd" => {:required, :string},
+    "cwd" => {:optional, :opt_string},
     "model" => {:optional, :string},
     "effort" => {:optional, :effort},
     "permission_mode" => {:optional, :permission_mode},
@@ -589,6 +589,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
   end
 
   defp cast(_core, :string, value) when is_binary(value), do: {:ok, value}
+  defp cast(_core, :opt_string, nil), do: {:ok, nil}
+  defp cast(_core, :opt_string, value) when is_binary(value), do: {:ok, value}
   defp cast(_core, :int, value) when is_integer(value), do: {:ok, value}
   defp cast(_core, :bool, value) when is_boolean(value), do: {:ok, value}
   defp cast(_core, :object, value) when is_map(value), do: {:ok, value}

@@ -63,7 +63,8 @@ defmodule Helyx.HarnessIO.ACP do
   end
 
   def init(id, program, args, tools, opts) do
-    with {:ok, options} <- HarnessIO.options(opts),
+    with {:ok, cwd} <- HarnessIO.require_cwd(opts),
+         {:ok, options} <- HarnessIO.options(opts),
          {:ok, exe} <- HarnessIO.find(Keyword.get(opts, :program, program)) do
       model = non_empty_string(opts[:model])
 
@@ -71,7 +72,7 @@ defmodule Helyx.HarnessIO.ACP do
         core: opts[:core],
         id: id,
         args: args,
-        cwd: Keyword.fetch!(opts, :cwd),
+        cwd: cwd,
         model: model,
         effort: if(model, do: non_empty_string(opts[:effort])),
         resume: HarnessIO.resumable(opts[:resume_id], args),

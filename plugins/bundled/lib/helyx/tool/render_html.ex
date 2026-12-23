@@ -91,6 +91,10 @@ defmodule Helyx.Tool.RenderHTML do
   end
 
   defp content(html, nil, _cwd) when is_binary(html), do: {:ok, html}
+
+  defp content(nil, path, nil) when is_binary(path),
+    do: {:error, "no working directory is set for this session"}
+
   defp content(nil, path, cwd) when is_binary(path), do: read(path, Path.expand(path, cwd))
   defp content(nil, nil, _cwd), do: {:error, "give one of html or path"}
   defp content(_html, _path, _cwd), do: {:error, "give one of html or path, not both"}

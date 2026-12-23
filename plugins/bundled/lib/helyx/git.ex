@@ -45,10 +45,10 @@ defmodule Helyx.Git do
           {:ok, %{diff: String.t(), truncated: boolean(), files: [file()]}}
           | {:error, String.t()}
   def diff(cwd, opts \\ []) do
-    cwd = Path.expand(cwd)
     scope = Keyword.get(opts, :scope, "uncommitted")
 
-    with {:ok, range} <- range(cwd, scope, Keyword.get(opts, :base), opts),
+    with {:ok, cwd} <- expand_cwd(cwd),
+         {:ok, range} <- range(cwd, scope, Keyword.get(opts, :base), opts),
          {:ok, patch} <-
            run(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-renames", range, "--"], opts,
              keep: {:head, @diff_bytes + 1}
@@ -75,9 +75,8 @@ defmodule Helyx.Git do
   """
   @spec commit(Path.t(), String.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def commit(cwd, message, opts \\ []) do
-    cwd = Path.expand(cwd)
-
-    with :ok <- check_message(message),
+    with {:ok, cwd} <- expand_cwd(cwd),
+         :ok <- check_message(message),
          {:ok, paths} <- check_paths(Keyword.get(opts, :paths)),
          paths = Enum.map(paths, &(":(top,literal)" <> &1)),
          {:ok, _out} <- run(cwd, ["add", "-A", "--" | paths], opts),
@@ -95,17 +94,25 @@ defmodule Helyx.Git do
   """
   @spec push(Path.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def push(cwd, opts \\ []) do
-    cwd = Path.expand(cwd)
+    with {:ok, cwd} <- expand_cwd(cwd) do
+      args =
+        if verified?(cwd, "@{upstream}", opts),
+          do: ["push"],
+          else: ["push", "--set-upstream", "origin", "HEAD"]
 
-    args =
-      if verified?(cwd, "@{upstream}", opts),
-        do: ["push"],
-        else: ["push", "--set-upstream", "origin", "HEAD"]
-
-    with {:ok, out} <- run(cwd, args, opts, limit: @long_ms) do
-      {:ok, tail(out)}
+      with {:ok, out} <- run(cwd, args, opts, limit: @long_ms) do
+        {:ok, tail(out)}
+      end
     end
   end
+
+  defp expand_cwd(cwd) when is_binary(cwd) do
+    if String.trim(cwd) == "" or String.contains?(cwd, <<0>>),
+      do: {:error, "working directory is required"},
+      else: {:ok, Path.expand(cwd)}
+  end
+
+  defp expand_cwd(_cwd), do: {:error, "working directory is required"}
 
   defp range(_cwd, "uncommitted", nil, _opts), do: {:ok, "HEAD"}
   defp range(_cwd, "uncommitted", _base, _opts), do: {:error, "a base needs the scope branch"}

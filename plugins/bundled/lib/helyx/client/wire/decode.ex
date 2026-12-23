@@ -83,7 +83,8 @@ defmodule Helyx.Client.Wire.Decode do
        do: %{"kind" => "client", "name" => name, "created_at" => at, "connected" => connected}
 
   defp saved(%{"id" => id, "cwd" => cwd, "model" => model, "mtime" => mtime, "prompt" => prompt})
-       when is_binary(id) and is_binary(cwd) and is_binary(model) and count?(mtime) and
+       when is_binary(id) and (is_nil(cwd) or is_binary(cwd)) and is_binary(model) and
+              count?(mtime) and
               is_binary(prompt),
        do: %Summary{id: id, cwd: cwd, model: model, mtime: mtime, prompt: prompt}
 
@@ -94,7 +95,8 @@ defmodule Helyx.Client.Wire.Decode do
          "model" => model,
          "status" => status
        })
-       when is_binary(id) and is_binary(instance_id) and is_binary(cwd) and is_binary(model),
+       when is_binary(id) and is_binary(instance_id) and (is_nil(cwd) or is_binary(cwd)) and
+              is_binary(model),
        do: %{
          id: id,
          instance_id: instance_id,

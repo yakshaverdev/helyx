@@ -157,9 +157,11 @@ defmodule CodingAgent.LedgerTest do
     write(dir, "session00002", "/repo/b", [in_win.("m3")], updated_at: base + 200)
     write(dir, "session00003", "/repo/b", [in_win.("m4")], updated_at: base + 300)
     write(dir, "session00004", "/repo/old", [in_win.("m5")], updated_at: base - 1)
+    write(dir, "session00005", nil, [in_win.("m6")], updated_at: base + 50)
 
     all = read(dir)
-    assert all.files == 3 and all.skipped_files == 0
+    assert all.files == 4 and all.skipped_files == 0
+    assert Map.has_key?(all.by_project, "(no project)")
     refute Map.has_key?(all.sessions, "session00004")
 
     by_cwd = read(dir, cwd: "/repo/a")
@@ -169,7 +171,7 @@ defmodule CodingAgent.LedgerTest do
     assert Map.keys(by_cwd.sessions) == ["session00001"]
 
     capped = read(dir, max_files: 2)
-    assert capped.files == 2 and capped.skipped_files == 1
+    assert capped.files == 2 and capped.skipped_files == 2
     assert Enum.sort(Map.keys(capped.sessions)) == ["session00002", "session00003"]
   end
 

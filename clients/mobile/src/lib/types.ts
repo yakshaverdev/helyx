@@ -28,7 +28,7 @@ export interface Snapshot {
 export interface LiveSession {
   id: string;
   instanceId: string;
-  cwd: string;
+  cwd: string | null;
   model: string;
   running: boolean;
 }
@@ -39,7 +39,7 @@ export interface Record {
   session: string;
   title: string;
   prompt: string;
-  cwd: string;
+  cwd: string | null;
   model: string;
   status: Status;
   parent: string | null;
@@ -120,7 +120,7 @@ export interface GitFile {
 
 export interface SearchHit {
   id: string;
-  cwd: string;
+  cwd: string | null;
   model: string;
   mtime: number;
   snippet: string;
@@ -170,7 +170,7 @@ export type Status = "idle" | "running" | "waiting" | "stopped";
 
 export interface SavedSession {
   id: string;
-  cwd: string;
+  cwd: string | null;
   model: string;
   mtime: number;
   prompt: string;
@@ -350,7 +350,7 @@ export const EMPTY_SNAPSHOT: Snapshot = {
 
 /** The request of a new thread. A product adds its own fields through its start contribution. */
 export interface StartRequest {
-  cwd: string;
+  cwd: string | null;
   prompt: string;
   model: string | null;
   effort: string | null;

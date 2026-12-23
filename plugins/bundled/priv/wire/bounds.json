@@ -1,5 +1,5 @@
 {
-  "protocol": 19,
+  "protocol": 20,
   "frame_bytes": 1048576,
   "part_bytes": 786000,
   "integer_chars": 1024,

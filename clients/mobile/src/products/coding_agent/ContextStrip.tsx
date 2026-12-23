@@ -25,7 +25,9 @@ export function ContextStrip({ ctx }: { ctx: ShellContext }) {
   const provider = state.snapshot.providers.find((p) => p.id === splitRef(state.snapshot.session?.model ?? thread.model).provider);
   const mode = modeOf(thread.id);
   const elevated = mode ? MODES.find((m) => m.id === mode)?.elevated ?? false : false;
-  const parts = [projectOf(thread), facet ?? basename(thread.cwd), facet ? "worktree" : "main checkout"];
+  const parts = thread.cwd
+    ? [projectOf(thread), facet ?? basename(thread.cwd), facet ? "worktree" : "main checkout"]
+    : [projectOf(thread)];
   return (
     <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 18, minHeight: 32 }}>
       <T variant="meta" tone="ink3" numberOfLines={1} style={{ flex: 1 }}>

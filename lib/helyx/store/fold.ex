@@ -74,12 +74,14 @@ defmodule Helyx.Store.Fold do
   end
 
   def export_markdown(%Resumed{} = resumed) do
+    dir_line = if resumed.cwd, do: ["- **Directory:** `", resumed.cwd, "`\n"], else: []
+
     header = [
       "# Session ",
       resumed.id,
-      "\n\n- **Directory:** `",
-      resumed.cwd,
-      "`\n- **Model:** `",
+      "\n\n",
+      dir_line,
+      "- **Model:** `",
       resumed.model,
       "`\n"
     ]

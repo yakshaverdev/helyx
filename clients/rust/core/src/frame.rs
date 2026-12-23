@@ -1,4 +1,4 @@
-//! The server frames of protocol 19 after the handshake: `res`, `event`,
+//! The server frames of protocol 20 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`: by the schema of a typed op, or
@@ -21,7 +21,7 @@ pub enum Subscribed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedSession {
     pub id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub mtime: u64,
     pub prompt: String,
@@ -31,7 +31,7 @@ pub struct SavedSession {
 pub struct LiveSession {
     pub id: String,
     pub instance_id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub running: bool,
 }
@@ -127,7 +127,7 @@ pub struct StartedWorktree {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
     pub id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub mtime: u64,
     pub snippet: String,
@@ -629,7 +629,7 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
                 let item = object(value, "search hit")?;
                 Ok(SearchHit {
                     id: string(item, "id", "search hit")?.to_owned(),
-                    cwd: string(item, "cwd", "search hit")?.to_owned(),
+                    cwd: string_or_null(item, "cwd", "search hit")?.map(str::to_owned),
                     model: string(item, "model", "search hit")?.to_owned(),
                     mtime: int_key(item, "mtime", "search hit")?,
                     snippet: string(item, "snippet", "search hit")?.to_owned(),
@@ -647,7 +647,7 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
                 Ok(LiveSession {
                     id: string(item, "id", "live session")?.to_owned(),
                     instance_id: string(item, "instance_id", "live session")?.to_owned(),
-                    cwd: string(item, "cwd", "live session")?.to_owned(),
+                    cwd: string_or_null(item, "cwd", "live session")?.map(str::to_owned),
                     model: string(item, "model", "live session")?.to_owned(),
                     running: one_of(item, "status", &["idle", "running"], "live session")?
                         == "running",
@@ -686,7 +686,7 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
                 let item = object(value, "saved session")?;
                 Ok(SavedSession {
                     id: string(item, "id", "saved session")?.to_owned(),
-                    cwd: string(item, "cwd", "saved session")?.to_owned(),
+                    cwd: string_or_null(item, "cwd", "saved session")?.map(str::to_owned),
                     model: string(item, "model", "saved session")?.to_owned(),
                     mtime: int_key(item, "mtime", "saved session")?,
                     prompt: string(item, "prompt", "saved session")?.to_owned(),

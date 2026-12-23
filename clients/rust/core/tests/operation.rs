@@ -25,7 +25,7 @@ use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":19}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":20}"#;
 
 /// Decoded outbound frames among `outputs`.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -149,7 +149,7 @@ fn each_operation_gives_the_params_of_the_schema() {
         check(op, name, r#"{"session":"s1"}"#);
     }
     for (name, op) in [
-        ("start", Op::start("/r", None)),
+        ("start", Op::start(Some("/r"), None)),
         ("resume", Op::resume_folder("/r")),
         ("worktrees.list", Op::worktrees_list("/r")),
         ("git.push", Op::git_push("/r")),
@@ -157,6 +157,7 @@ fn each_operation_gives_the_params_of_the_schema() {
         check(op.unwrap(), name, r#"{"cwd":"/r"}"#);
     }
     for (name, op) in [
+        ("start", Op::start(None, None).unwrap()),
         ("sessions.saved", Op::saved(Saved::default()).unwrap()),
         ("providers.list", Op::providers_list()),
         ("pair.list", Op::pair_list()),
@@ -233,8 +234,12 @@ fn each_operation_gives_the_params_of_the_schema() {
             r#"answer {"session":"s1","ask_id":"a1","answer":{"decision":"allow"}}"#,
         ),
         (
-            Op::start("/r", Some("fake/echo")).unwrap(),
+            Op::start(Some("/r"), Some("fake/echo")).unwrap(),
             r#"start {"cwd":"/r","model":"fake/echo"}"#,
+        ),
+        (
+            Op::start(None, Some("fake/echo")).unwrap(),
+            r#"start {"model":"fake/echo"}"#,
         ),
         (Op::resume("abc"), r#"resume {"id":"abc"}"#),
         (
@@ -500,9 +505,9 @@ fn folder_limit_search_aside_voice_and_pair_inputs_are_checked() {
     // Folder length (`MAX_CWD_BYTES`) and `sessions.saved` limit (`1..=MAX_LIMIT`).
     let at_cwd = "/".repeat(MAX_CWD_BYTES);
     let over_cwd = format!("{at_cwd}/");
-    assert!(Op::start(&at_cwd, None).is_ok());
+    assert!(Op::start(Some(&at_cwd), None).is_ok());
     for op in [
-        Op::start(&over_cwd, None),
+        Op::start(Some(&over_cwd), None),
         Op::resume_folder(&over_cwd),
         Op::saved(Saved {
             cwd: Some(over_cwd.clone()),
@@ -606,6 +611,24 @@ fn worktree_git_and_checkpoint_inputs_are_checked() {
     for base in ["", "-x", "a\0b", &"a".repeat(257)] {
         assert_eq!(start("one", Some(base)), Err(Invalid::Base), "{base}");
     }
+    for bad_cwd in [None, Some(""), Some("   ")] {
+        assert_eq!(
+            Operation::start_with(
+                bad_cwd,
+                None,
+                Some(NewWorktree {
+                    branch: "one".into(),
+                    base: None,
+                    start_from_origin: false,
+                }),
+                None,
+                None,
+                None,
+            ),
+            Err(Invalid::WorktreeRequiresCwd),
+            "{bad_cwd:?}"
+        );
+    }
 
     // `git.diff` forbids `base` outside `Branch` scope and invalid commit refs.
     let diff = |scope, base| Operation::git_diff("/r", scope, base);
@@ -652,7 +675,7 @@ fn in_flight_lifecycle_close_and_protocol_breaks() {
     let frame = decode(&frames[0]).unwrap();
     assert_eq!(frame.get("op").and_then(Json::as_str), Some("prompt"));
     let (start, _) = client
-        .perform(Operation::start("/r", None).unwrap())
+        .perform(Operation::start(Some("/r"), None).unwrap())
         .unwrap();
     assert_eq!(
         client.outstanding(),
@@ -704,7 +727,7 @@ fn in_flight_lifecycle_close_and_protocol_breaks() {
 
     let mut client = ready_client();
     let (start, _) = client
-        .perform(Operation::start("/r", None).unwrap())
+        .perform(Operation::start(Some("/r"), None).unwrap())
         .unwrap();
     let (saved, _) = client
         .perform(Operation::saved(Saved::default()).unwrap())
@@ -812,15 +835,26 @@ fn typed_replies_decode_results_errors_and_breaks() {
             Op::sessions_search("flaky", None, None).unwrap(),
             json!({"items": [
                 {"id": "s1", "cwd": "/repo", "model": "fake/echo", "mtime": 7,
-                 "snippet": "the flaky test"}
+                 "snippet": "the flaky test"},
+                {"id": "s2", "cwd": null, "model": "fake/echo", "mtime": 8,
+                 "snippet": "no cwd"}
             ]}),
-            Reply::SessionsSearch(vec![SearchHit {
-                id: "s1".into(),
-                cwd: "/repo".into(),
-                model: "fake/echo".into(),
-                mtime: 7,
-                snippet: "the flaky test".into(),
-            }]),
+            Reply::SessionsSearch(vec![
+                SearchHit {
+                    id: "s1".into(),
+                    cwd: Some("/repo".into()),
+                    model: "fake/echo".into(),
+                    mtime: 7,
+                    snippet: "the flaky test".into(),
+                },
+                SearchHit {
+                    id: "s2".into(),
+                    cwd: None,
+                    model: "fake/echo".into(),
+                    mtime: 8,
+                    snippet: "no cwd".into(),
+                },
+            ]),
         ),
         (
             Op::session_aside("s1", "why?", None).unwrap(),

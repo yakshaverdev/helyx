@@ -124,7 +124,7 @@ defmodule Helyx.Session.HooksTest do
                cwd: cwd
              } = input
 
-      assert is_binary(cwd)
+      assert is_nil(cwd)
       base = %{"type" => "hook", "point" => "before_tool", "turn_id" => tid, "call_id" => "c1"}
       assert [first, second | _] = hook_entries(dir)
 

@@ -49,9 +49,10 @@ defmodule Helyx.Hub.Rules do
 
   def handle({:start, auth, cwd_bytes}, _deadline, state) do
     with :ok <- credential(auth, state) do
-      if auth.user == state.default_owner_id or cwd_bytes in 1..Params.max_cwd_bytes(),
-        do: :ok,
-        else: {:error, :bad_params}
+      if auth.user == state.default_owner_id or is_nil(cwd_bytes) or
+           cwd_bytes in 1..Params.max_cwd_bytes(),
+         do: :ok,
+         else: {:error, :bad_params}
     end
   end
 

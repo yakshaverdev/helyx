@@ -83,15 +83,22 @@ defmodule Helyx.TUI.Link do
     do: Connection.answer(conn, id, ask_id, answer)
 
   # Cap model before sending so an oversized server model string cannot trip the 4413 wire bound.
-  @spec open(t(), :new | {:resume, String.t()}, map()) :: {:ok, t()} | {:error, term()}
+  @spec open(t(), :new | {:resume, String.t(), Path.t() | nil}, map()) ::
+          {:ok, t()} | {:error, term()}
   def open(%__MODULE__{}, :new, %{model: model}) when byte_size(model) > @max_text_bytes,
     do: {:error, :text_too_large}
 
   def open(%__MODULE__{conn: conn}, target, opts) do
     result =
       case target do
-        :new -> Connection.start(conn, model: opts.model, cwd: opts.cwd)
-        {:resume, id} -> Connection.resume(conn, id: id)
+        :new ->
+          start_opts =
+            Enum.reject([model: opts.model, cwd: opts.cwd], fn {_k, v} -> is_nil(v) end)
+
+          Connection.start(conn, start_opts)
+
+        {:resume, id, _cwd} ->
+          Connection.resume(conn, id: id)
       end
 
     with {:ok, id} <- result, do: {:ok, %__MODULE__{conn: conn, id: id}}
@@ -106,9 +113,11 @@ defmodule Helyx.TUI.Link do
     end
   end
 
-  @spec saved(t(), Path.t()) :: {:ok, [Summary.t()]} | {:error, atom()}
+  @spec saved(t(), Path.t() | nil) :: {:ok, [Summary.t()]} | {:error, atom()}
   def saved(%__MODULE__{conn: conn}, cwd) do
-    with {:ok, items, _next} <- Connection.list_saved(conn, cwd: cwd, limit: 256),
+    opts = if cwd, do: [cwd: cwd, limit: 256], else: [limit: 256]
+
+    with {:ok, items, _next} <- Connection.list_saved(conn, opts),
          do: {:ok, items}
   end
 

@@ -72,7 +72,7 @@ defmodule Helyx.Session.LoopTest do
     pipeline_core = start_core([Provider, ModelContext, Compaction])
 
     for {label, target_core, model, expected} <- [
-          {"pipeline", pipeline_core, "test/system", "built for #{File.cwd!()}, compacted"},
+          {"pipeline", pipeline_core, "test/system", "built for , compacted"},
           {"no context plugins", core, "test/system", "no system"},
           {"registered tools", core, "test/tools", "binary,hold,kill,slow,upcase"}
         ] do
@@ -166,7 +166,7 @@ defmodule Helyx.Session.LoopTest do
     assert List.last(prompt_turn(recover, "hello")).data.error =~ ~s(usage: %{"in" => {1, 2}})
     prompt_turn(recover, "again")
     close_session(recover, r_ref)
-    {:ok, restored} = SessionFile.resume(core, File.cwd!())
+    {:ok, restored} = SessionFile.resume(core, nil)
     assert "recovered" in Enum.map(restored.messages, &Message.text/1)
   end
 

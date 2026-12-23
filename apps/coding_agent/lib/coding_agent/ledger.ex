@@ -35,7 +35,7 @@ defmodule CodingAgent.Ledger do
 
   @typedoc "One session of the ledger, keyed by its session id."
   @type session :: %{
-          cwd: String.t(),
+          cwd: String.t() | nil,
           prompt: String.t() | nil,
           totals: Totals.t(),
           parent: String.t() | nil
@@ -191,6 +191,7 @@ defmodule CodingAgent.Ledger do
   end
 
   defp match_cwd?(nil, _cwd), do: true
+  defp match_cwd?(_cwd, nil), do: false
 
   defp match_cwd?(cwd, session_cwd) when is_binary(session_cwd),
     do: Path.expand(session_cwd) == cwd
@@ -278,7 +279,7 @@ defmodule CodingAgent.Ledger do
 
   defp add_assistant(acc, message, dt) do
     model = message.model || "unknown"
-    project = acc.cwd
+    project = acc.cwd || "(no project)"
     id = acc.session_id
 
     ledger = %{acc.ledger | totals: Totals.add(acc.ledger.totals, message)}

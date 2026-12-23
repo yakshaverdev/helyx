@@ -43,14 +43,15 @@ defmodule Helyx.Provider.ClaudeCode do
 
   @impl true
   def init(model, tools, opts) do
-    with {:ok, info} <- ModelInfo.lookup_for(opts[:core], id(), "anthropic", model),
+    with {:ok, cwd} <- HarnessIO.require_cwd(opts),
+         {:ok, info} <- ModelInfo.lookup_for(opts[:core], id(), "anthropic", model),
          {:ok, options, resume} <- Program.resume(opts, tools),
          {:ok, exe} <- HarnessIO.find("claude") do
       state = %State{
         core: opts[:core],
         exe: exe,
         model: model,
-        cwd: Keyword.fetch!(opts, :cwd),
+        cwd: cwd,
         resume: resume,
         permission: Program.permission(opts),
         meter: Meter.start(resume && opts[:resume_usage], info.context_window)

@@ -122,7 +122,7 @@ export interface RawAppSnapshot {
     session: string;
     project: string | null;
     title: string;
-    cwd: string;
+    cwd: string | null;
     model: string;
     prompt: string;
     activeAt: number;
@@ -137,8 +137,8 @@ export interface RawAppSnapshot {
       state: InboxState;
     };
   }[];
-  live: { id: string; cwd: string; model: string; running: boolean }[];
-  saved: { id: string; cwd: string; model: string; mtime: number; prompt: string }[];
+  live: { id: string; cwd: string | null; model: string; running: boolean }[];
+  saved: { id: string; cwd: string | null; model: string; mtime: number; prompt: string }[];
   worktrees: { path: string; branch: string | null; dirty: number }[];
   outcomes: { send: number; state: "pending" | "ok" | "failed"; reason: string | null }[];
   replies: RawReplyEntry[];
@@ -465,7 +465,7 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     for (const path of memory.folders) addProject(path, path);
   }
 
-  const workspace = (session: string, cwd: string, hubProject: string | null): string | null => {
+  const workspace = (session: string, cwd: string | null, hubProject: string | null): string | null => {
     if (!cwd) return hubProject;
     const wt = wtByPath.get(cwd);
     facts[session] = {
@@ -869,14 +869,7 @@ export function createTauriBridge(): Bridge {
     followSession: (session) => invoke("follow_session", { sessionId: session }),
     startSession: async (r) => {
       const before = latestRaw?.followed ?? null;
-      const isRemote = latestRaw?.activeServer?.kind === "paired";
-      // The server needs a folder for the hands. On a local server a request
-      // with none falls back to `helyx code [dir]` or the data folder; on a
-      // paired remote server local paths do not exist, so never send them.
-      const cwd = r.cwd ?? (isRemote ? "" : latestRaw?.initialCwd ?? latestRaw?.dataDir ?? ".");
-      if (isRemote && !cwd) {
-        throw new Error("Choose a project on the remote server first.");
-      }
+      const cwd = r.cwd?.trim() ? r.cwd : null;
       await callOutcome("start_session", {
         cwd,
         model: r.model || null,

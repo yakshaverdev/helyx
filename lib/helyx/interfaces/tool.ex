@@ -37,7 +37,7 @@ defmodule Helyx.Tool do
   UTF-8 and cut a text over `Helyx.Message.max_result_bytes/0` to a notice
   line, its head, a marker line, and its tail (`Helyx.Message.cut_result/1`).
   """
-  @callback run(arguments :: map(), cwd :: String.t()) ::
+  @callback run(arguments :: map(), cwd :: String.t() | nil) ::
               {:ok | :error, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
 
   @doc """
@@ -76,7 +76,8 @@ defmodule Helyx.Tool do
   A tool call finds and activates the deferred tools of the sources with
   `deferred/2` and `activate/1` (`docs/features/mcp-client.md`).
   """
-  @callback source(%{core: Helyx.Core.name(), session_id: String.t(), cwd: String.t()}) :: term()
+  @callback source(%{core: Helyx.Core.name(), session_id: String.t(), cwd: String.t() | nil}) ::
+              term()
 
   @optional_callbacks name: 0, description: 0, parameters: 0, source: 1, check: 0
   @optional_callbacks concurrent?: 0, release: 3

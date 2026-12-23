@@ -19,7 +19,7 @@ use std::ops::{Deref, DerefMut};
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":19}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":20}"#;
 const REFUSED_13: &str = r#"{"type":"refused","code":"protocol","server_protocol":13}"#;
 const RECORD_CHANGE: &str = r#"{"type":"record","change":{"kind":"removed","session":"s1"}}"#;
 
@@ -63,7 +63,7 @@ impl Peer {
     fn challenge(&mut self) {
         self.connect(Credential::none());
         let hello = self.recv(CHALLENGE);
-        assert_eq!(sent(&hello), [json!({"type": "hello", "protocol": 19})]);
+        assert_eq!(sent(&hello), [json!({"type": "hello", "protocol": 20})]);
     }
 
     /// Drive `self` through the handshake and return the welcome outputs.
@@ -316,7 +316,7 @@ fn handshake_auth_and_order() {
     // Advertised welcome.extensions are exposed until the connection closes; absent defaults empty.
     assert!(Peer::welcomed().extensions().is_empty());
     let mut p = Peer::challenged();
-    let welcome_ext = r#"{"type":"welcome","protocol":19,"extensions":["coding","voice"]}"#;
+    let welcome_ext = r#"{"type":"welcome","protocol":20,"extensions":["coding","voice"]}"#;
     assert_eq!(p.recv(welcome_ext), [Output::Welcome]);
     assert_eq!(p.extensions(), &["coding", "voice"]);
     assert!(p.has_extension("coding") && !p.has_extension("push"));

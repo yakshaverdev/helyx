@@ -19,8 +19,12 @@ defmodule Helyx.Session.Input do
 
   def cwd(_cwd), do: {:error, :invalid_cwd}
 
-  @spec cwd_option(keyword()) :: {:ok, String.t()} | {:error, :invalid_cwd}
-  def cwd_option(opts), do: opts |> Keyword.get_lazy(:cwd, &File.cwd!/0) |> cwd()
+  @spec optional_cwd(term()) :: {:ok, String.t() | nil} | {:error, :invalid_cwd}
+  def optional_cwd(nil), do: {:ok, nil}
+  def optional_cwd(cwd), do: cwd(cwd)
+
+  @spec cwd_option(keyword()) :: {:ok, String.t() | nil} | {:error, :invalid_cwd}
+  def cwd_option(opts), do: opts |> Keyword.get(:cwd) |> optional_cwd()
 
   @spec sessions_dir(Helyx.Core.name(), keyword()) ::
           {:ok, String.t() | nil} | {:error, {:invalid_option, :sessions_dir}}

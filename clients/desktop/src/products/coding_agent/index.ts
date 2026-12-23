@@ -77,7 +77,7 @@ export const codingAgent: Product = {
       kind: "pick",
       label: "Project",
       icon: "folder",
-      options: (ctx) => [...ctx.state.projects.map((p) => ({ value: p.id, label: p.name, detail: ctx.state.workspaces.projects[p.id]?.path })), { value: "", label: "No project", detail: "Use the default folder of the server." }],
+      options: (ctx) => [...ctx.state.projects.map((p) => ({ value: p.id, label: p.name, detail: ctx.state.workspaces.projects[p.id]?.path })), { value: "", label: "No project", detail: "Start without a project folder." }],
       initial: (ctx) => ctx.state.workspaces.initial ?? ctx.state.projects[0]?.id ?? "",
       action: { label: "Add project", icon: "folderPlus", command: "code.project.add" },
       apply: (values, request, ctx) => {

@@ -342,7 +342,7 @@ defmodule Helyx.TUI.LinkTest do
 
     state = state |> command("/resume") |> listed()
     assert length(state.list.items) == 51
-    assert {^first, _line} = hd(state.list.items)
+    assert {^first, _cwd, _line} = hd(state.list.items)
     state = state |> key("enter") |> finish()
     assert state.session.id == first
     cells = ViewModel.cells(state.vm)

@@ -72,7 +72,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `sessions.search` | `{query, cwd?, limit?}`: `query` is 1 to 1,000 bytes with at least one word; every word must appear in the text of a user or assistant message (SQLite FTS5, `Helyx.Store.search/3`); `cwd` is a folder, or absent for every folder; `limit` from 1 to 100, default 20 | `{items: [search_hit]}`: saved top-level sessions, best match first, one per session. A Hub applies read access before the limit | `bad_params`, `invalid_cwd` |
 | `session.aside` | `{session, text, model?}`: a `/btw` side question, at most 65,536 bytes; `model` is a model ref (default: the model of the session), of a provider that is not a harness | `{text}`: the answer of one `Helyx.UtilityModel` call on the saved transcript of the session (`Helyx.Aside`). A running turn goes on, and the transcript does not change | `session_not_found`, `text_too_large`, `invalid_model_ref`, `unknown_provider`, `failed`, and under a Hub `forbidden` |
 | `session.handoff` | `{session, goal?, model?}`: `goal`, at most 65,536 bytes, is what the new session is to do; `model` as for `session.aside` | `{prompt, source_session}`: a draft of the first prompt of a fresh session, for the user to edit (`Helyx.Handoff`); the source session does not change | as for `session.aside` |
-| `start` | `{cwd, model?, effort?, worktree?, permission_mode?, interaction_mode?}`; no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `effort` is as in `set_model`. `worktree` is `{branch, base?, start_from_origin?}`: the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
+| `start` | `{cwd?, model?, effort?, worktree?, permission_mode?, interaction_mode?}`; `cwd` is an optional folder path (`null` or absent starts a session without a working directory); no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `effort` is as in `set_model`. `worktree` is `{branch, base?, start_from_origin?}` (requires `cwd`): the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
 | `worktrees.list` | `{cwd}` | `{worktrees: [worktree]}`: the worktrees of the repository of `cwd`, the main checkout first; `ahead` and `behind` count against the upstream, null with none | `failed`, with the reason as `text` |
 | `worktrees.remove` | `{path, force?}`: a worktree under the worktree root of the server | `{}`; the branch stays | `dirty_worktree` for a changed or untracked file with no `force`; `failed`, with the reason as `text` |
@@ -195,7 +195,7 @@ The schema below is the contract. The test of #660 computes the SHA-256 of the l
 
 <!-- wire-schema:start -->
 ```text
-protocol 19
+protocol 20
 
 notation: {k: T} an object; k? may be absent (absent = null or false);
   T | U either; [T] a list; "x" that string; int a JSON integer >= 0;
@@ -262,7 +262,7 @@ params.sessions.live   = {}
 params.providers.list  = {}
 params.commands.list   = {cwd?: string, provider?: string}
 params.sessions.saved  = {cwd?: string, after?: string, limit?: int}
-params.start           = {cwd: string, model?: string, effort?: string,
+params.start           = {cwd?: string | null, model?: string, effort?: string,
                           permission_mode?: permission_mode,
                           interaction_mode?: interaction_mode}
 params.resume          = {id: string} | {cwd: string}
@@ -356,10 +356,10 @@ result.sessions.search     = {items: [search_hit]}
 result.session.aside       = {text: string}
 result.session.handoff     = {prompt: string, source_session: string}
 
-live_session  = {id: string, instance_id: string, cwd: string, model: string,
+live_session  = {id: string, instance_id: string, cwd: string | null, model: string,
                  status: "idle" | "running"}
-saved_session = {id: string, cwd: string, model: string, mtime: int, prompt: string}
-search_hit    = {id: string, cwd: string, model: string, mtime: int, snippet: string}
+saved_session = {id: string, cwd: string | null, model: string, mtime: int, prompt: string}
+search_hit    = {id: string, cwd: string | null, model: string, mtime: int, snippet: string}
 provider      = {id: string, kind: "api" | "harness", available: bool, models: [string],
                  model_info?: [model_info],
                  reason?: "not_found" | "unauthenticated" | "no_models" | "unavailable"}
@@ -374,7 +374,7 @@ user     = {id: string, name: string}
 # project: null for a user who does not own the record (the project is the owner's)
 record   = {session: string, owner: user, project: string | null, title: string,
             labels: [string], visibility: "private" | "hub", archived: bool,
-            created_at: int, updated_at: int, cwd: string, model: string,
+            created_at: int, updated_at: int, cwd: string | null, model: string,
             prompt: string, active_at: int, parent: parent | null,
             status: "idle" | "running" | "waiting" | "stopped",
             pinned: bool, snoozed_until: int | null, settled_at: int | null,
@@ -554,7 +554,7 @@ Notes on the codec:
 
 ## Conformance fixtures
 
-`test/fixtures/wire/` holds fixtures of protocol 19 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
+`test/fixtures/wire/` holds fixtures of protocol 20 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
 
 What this doc does not pin down for an implementation that does not run on the BEAM. Each is open, not decided here:
 
@@ -591,6 +591,7 @@ What this doc does not pin down for an implementation that does not run on the B
 23. **Protocol 16** (#981, #979, #980, #982, `docs/features/worktree-sessions.md`, `docs/features/hub.md`, `docs/features/harness-modes.md`). Protocol 17 adds the `worktree` param of `start` and its `worktree` result, `worktrees.list` and `worktrees.remove` with `dirty_worktree`; the inbox of a Hub record (`pinned`, `snoozed_until`, `settled_at`, `archived_at`, `last_read_seq`, derived `inbox` and `unread`), `session.organize`, and optional `actor` on `prompt`, `steer`, `follow_up`, and `answer`; `set_mode` plus optional `permission_mode` and `interaction_mode` on `start`; `git.diff`, `git.commit`, and `git.push` with `git_file`; `voice.transcribe` with the error code `unavailable`; and `sessions.search` with `search_hit`, `session.aside`, and `session.handoff` (#983); and `checkpoints.list`, `checkpoints.diff`, and `checkpoints.restore` with `checkpoint` (#984). A client of protocol 16 gets `refused` and the close `4426`, and the fixtures name protocol 17. Protocol 17 later adds, with no new number, fields that a client may ignore or leave out: `model_info` of `provider`, the `effort` param of `start` and `set_model`, and the `icon` of a Hub project; and the operations `voice.synthesize`, `push.register`, `push.unregister`, `files.tree`, and `files.read` (#984, #985), and the local wall-clock rule of a Hub schedule, `timezone`, `local_time`, and `weekdays` (#915), which a server before them answers with `unknown_op` and `bad_params`.
 24. **Protocol 17** (2026-12-20, ADR 0016 §2 retirement). Protocol 18 removes the retired ADR 0012 remote-hands runner wire surface: `role: "hands"`, `runner` in `hello`, peer kind `"hands"` in `pair.create`, `pair.revoke`, and `peer`, and the `hands.register` / `hands.live` lease protocol. A client of protocol 17 gets `refused` and close `4426`, and the fixtures name protocol 18. Protocol 18 later adds, with no new number, `commands.list` with `slash_command`, which an older server answers with `unknown_op`.
 25. **Protocol 18** (#1002). Protocol 19 adds `"unknown"` to `model_info.billing` (`"subscription" | "api" | "unknown"`), so CLI harnesses whose billing method is controlled by the provider do not claim `"subscription"`. A client of protocol 18 gets `refused` and close `4426`, and the fixtures name protocol 19. Protocol 19 also adds, with no new number, optional `reason` on `provider` (`"not_found" | "unauthenticated" | "no_models" | "unavailable"`), and optional `extensions` on `welcome` (`[name]`, at most 64) while moving optional extension ops (`coding`, `voice`, `mobile`, `push`) outside the hashed core schema (#1030); older protocol 19 clients ignore unknown keys on `welcome` and `provider`.
+26. **Protocol 19** (#1029). Protocol 20 makes `cwd` optional on `start` (`cwd?: string | null`) and nullable on `live_session`, `saved_session`, `search_hit`, and `record` (`cwd: string | null`), so non-coding products can start and persist sessions without a filesystem working directory. A client of protocol 19 gets `refused` and close `4426`, and the fixtures name protocol 20.
 
 ## Bounds
 
