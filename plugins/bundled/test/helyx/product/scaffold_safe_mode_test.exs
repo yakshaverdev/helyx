@@ -3,157 +3,118 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
   # and `:product_tool` app envs.
   use ExUnit.Case, async: false
 
+  alias Helyx.{Core, Message, ProductSupervisor, Session}
+  alias Helyx.Message.ToolCall
   alias Helyx.Product.Scaffold
+  alias Helyx.Provider.Fake
+  alias Helyx.Tool.Product, as: ProductTool
 
   @moduletag :tmp_dir
   @moduletag :integration
 
-  test "safe mode blocks product tools in new, cached, and in-flight sessions while keeping chat and bare tools active on the same Core",
+  test "safe mode blocks product tools in new, cached, and in-flight sessions while chat runs",
        %{tmp_dir: dir} do
     name = "scaffold_safe_#{System.unique_integer([:positive])}"
+    app = String.to_atom(name)
     mod = Module.concat([Macro.camelize(name)])
     assert {:ok, _} = Scaffold.generate(dir, name: name)
 
-    for file <- ["#{name}/plugin.ex", "#{name}.ex", "#{name}/application.ex"],
-        do: Code.compile_file(Path.join([dir, "lib", file]))
+    for file <- ["#{name}/plugin.ex", "#{name}.ex", "#{name}/application.ex"] do
+      compiled = for {m, _} <- Code.compile_file(Path.join([dir, "lib", file])), do: m
 
-    app = String.to_atom(name)
-    prev_approval = Application.get_env(:helyx_plugins, :approval_hook)
-    prev_product_tool = Application.get_env(:helyx_plugins, :product_tool)
-    Application.put_env(app, :providers, [Helyx.Provider.Fake])
-    # Configure an explicit ask rule on `greet` so we can pause an in-flight call
-    # before entering safe mode, and verify startup preserves custom rules alongside repo_root.
-    Application.put_env(:helyx_plugins, :approval_hook,
-      default: :allow,
-      rules: [[tool: "greet", action: :ask]]
-    )
+      on_exit(fn ->
+        for m <- compiled do
+          :code.purge(m)
+          :code.delete(m)
+        end
+      end)
+    end
+
+    saved =
+      for k <- [:approval_hook, :product_tool], do: {k, Application.get_env(:helyx_plugins, k)}
+
+    Application.put_env(app, :providers, [Fake])
+    # Pause an in-flight `greet` call on approval and verify startup preserves custom rules.
+    rules = [[tool: "greet", action: :ask]]
+    Application.put_env(:helyx_plugins, :approval_hook, default: :allow, rules: rules)
 
     on_exit(fn ->
       Application.delete_env(app, :providers)
-
-      if prev_approval == nil,
-        do: Application.delete_env(:helyx_plugins, :approval_hook),
-        else: Application.put_env(:helyx_plugins, :approval_hook, prev_approval)
-
-      if prev_product_tool == nil,
-        do: Application.delete_env(:helyx_plugins, :product_tool),
-        else: Application.put_env(:helyx_plugins, :product_tool, prev_product_tool)
+      Enum.each(saved, &restore_helyx_env/1)
     end)
 
-    assert {:ok, sup} = Module.concat(mod, Application).start(:normal, [])
+    assert {:ok, sup} = Module.concat(mod, :Application).start(:normal, [])
+    on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
 
-    core = Module.concat(mod, Core)
-    ps = Module.concat(mod, ProductSupervisor)
-    plugin = Module.concat(mod, Plugin)
+    core = Module.concat(mod, :Core)
+    ps = Module.concat(mod, :ProductSupervisor)
+    plugin = Module.concat(mod, :Plugin)
 
-    assert plugin in Helyx.Core.plugins(core, Helyx.Tool)
-    assert Helyx.Tool.Product in Helyx.Core.plugins(core, Helyx.Tool)
-    assert Application.get_env(:helyx_plugins, :approval_hook)[:repo_root] == dir
+    assert plugin in Core.plugins(core, Helyx.Tool)
+    assert ProductTool in Core.plugins(core, Helyx.Tool)
+    approval = Application.get_env(:helyx_plugins, :approval_hook)
+    assert approval[:repo_root] == dir
+    assert approval[:rules] == rules
 
-    assert Application.get_env(:helyx_plugins, :approval_hook)[:rules] == [
-             [tool: "greet", action: :ask]
-           ]
+    # 1. Open a session before safe mode (caches `greet` in ToolRegistry and Hands).
+    cached_session = start_greet_session(core, "cached", "c_cached", "Ada")
 
-    # 1. Start a session BEFORE safe mode (caches `greet` in ToolRegistry and Hands).
-    call_cached = %Helyx.Message.ToolCall{
-      id: "c_cached",
-      name: "greet",
-      arguments: %{"name" => "Ada"}
-    }
+    # 2. Pause an in-flight `greet` call on the approval ask before entering safe mode.
+    ask_session = start_greet_session(core, "in_flight", "c_ask", "Grace")
+    :ok = Session.prompt(ask_session, "Greet Grace")
+    assert_receive {:helyx_event, %{type: :ask, data: %{ask_id: ask_id}}}
 
-    :ok = Helyx.Provider.Fake.script(core, "cached", [[call_cached], ["Done."]])
-    {:ok, cached_session} = Helyx.Session.start(core, model: "fake/cached", tools: ["greet"])
-    {:ok, _, _} = Helyx.Session.subscribe(cached_session, answers: true)
+    assert :ok = ProductSupervisor.enter_safe_mode(ps)
+    assert ProductSupervisor.status(ps).mode == :safe
+    refute plugin in Core.plugins(core, Helyx.Tool)
+    assert ProductTool in Core.plugins(core, Helyx.Tool)
 
-    # 2. Start a second session whose `greet` call is paused on the approval ask.
-    call_ask = %Helyx.Message.ToolCall{
-      id: "c_ask",
-      name: "greet",
-      arguments: %{"name" => "Grace"}
-    }
+    # In-flight, cached, and brand-new sessions must all fail without running `greet`.
+    assert {:error, :not_waiting} = Session.answer(ask_session, ask_id, %{"decision" => "allow"})
+    assert_greet_blocked("c_ask", "Grace")
 
-    :ok = Helyx.Provider.Fake.script(core, "in_flight", [[call_ask], ["Done."]])
-    {:ok, ask_session} = Helyx.Session.start(core, model: "fake/in_flight", tools: ["greet"])
-    {:ok, _, _} = Helyx.Session.subscribe(ask_session, answers: true)
-    :ok = Helyx.Session.prompt(ask_session, "Greet Grace")
-    assert_receive {:helyx_event, %{type: :ask, data: %{ask_id: ask_id}}}, 5_000
+    :ok = Session.prompt(cached_session, "Greet Ada")
+    assert_greet_blocked("c_cached", "Ada")
 
-    # Enter safe mode on the running product.
-    assert :ok = Helyx.ProductSupervisor.enter_safe_mode(ps)
-    assert Helyx.ProductSupervisor.status(ps).mode == :safe
-    refute plugin in Helyx.Core.plugins(core, Helyx.Tool)
-    assert Helyx.Tool.Product in Helyx.Core.plugins(core, Helyx.Tool)
-
-    # The in-flight `greet` call must fail without executing `greet`.
-    assert {:error, :not_waiting} =
-             Helyx.Session.answer(ask_session, ask_id, %{"decision" => "allow"})
-
-    assert_receive {:helyx_event,
-                    %{
-                      type: :tool_execution_end,
-                      data: %{message: %{tool_call_id: "c_ask"} = ask_msg}
-                    }},
-                   5_000
-
-    assert ask_msg.is_error
-    refute Helyx.Message.text(ask_msg) =~ "Hello, Grace"
-
-    # The already-open session with cached registry must NOT execute `greet`.
-    :ok = Helyx.Session.prompt(cached_session, "Greet Ada")
-
-    assert_receive {:helyx_event,
-                    %{
-                      type: :tool_execution_end,
-                      data: %{message: %{tool_call_id: "c_cached"} = cached_msg}
-                    }},
-                   5_000
-
-    assert cached_msg.is_error
-    refute Helyx.Message.text(cached_msg) =~ "Hello, Ada"
-
-    # A brand new session started in safe mode must NOT execute `greet`.
-    call_new = %Helyx.Message.ToolCall{
-      id: "c_new",
-      name: "greet",
-      arguments: %{"name" => "Lin"}
-    }
-
-    :ok = Helyx.Provider.Fake.script(core, "fresh", [[call_new], ["Done."]])
-    {:ok, fresh_session} = Helyx.Session.start(core, model: "fake/fresh", tools: ["greet"])
-    {:ok, _, _} = Helyx.Session.subscribe(fresh_session, answers: true)
-    :ok = Helyx.Session.prompt(fresh_session, "Greet Lin")
-
-    assert_receive {:helyx_event,
-                    %{
-                      type: :tool_execution_end,
-                      data: %{message: %{tool_call_id: "c_new"} = fresh_msg}
-                    }},
-                   5_000
-
-    assert fresh_msg.is_error
-    refute Helyx.Message.text(fresh_msg) =~ "Hello, Lin"
+    fresh_session = start_greet_session(core, "fresh", "c_new", "Lin")
+    :ok = Session.prompt(fresh_session, "Greet Lin")
+    assert_greet_blocked("c_new", "Lin")
 
     # Chat and bare recovery tools stay active on the same Core while safe mode is active.
-    :ok = Helyx.Provider.Fake.script(core, "recover", [["Safe mode chat ready."]])
-    {:ok, recover_session} = Helyx.Session.start(core, model: "fake/recover", cwd: dir)
-    recover_id = recover_session.id
-    {:ok, _, _} = Helyx.Session.subscribe(recover_session)
-    :ok = Helyx.Session.prompt(recover_session, "Diagnose")
+    :ok = Fake.script(core, "recover", [["Safe mode chat ready."]])
+    {:ok, recover} = Session.start(core, model: "fake/recover", cwd: dir)
+    rid = recover.id
+    {:ok, _, _} = Session.subscribe(recover)
+    :ok = Session.prompt(recover, "Diagnose")
 
     assert_receive {:helyx_event,
                     %{
-                      session_id: ^recover_id,
+                      session_id: ^rid,
                       type: :message_end,
                       data: %{message: %{role: :assistant} = reply}
-                    }},
-                   5_000
+                    }}
 
-    assert Helyx.Message.text(reply) == "Safe mode chat ready."
-
-    assert_receive {:helyx_event,
-                    %{session_id: ^recover_id, type: :turn_end, data: %{outcome: :done}}},
-                   5_000
-
+    assert Message.text(reply) == "Safe mode chat ready."
+    assert_receive {:helyx_event, %{session_id: ^rid, type: :turn_end, data: %{outcome: :done}}}
     Supervisor.stop(sup)
   end
+
+  defp start_greet_session(core, model, call_id, person) do
+    call = %ToolCall{id: call_id, name: "greet", arguments: %{"name" => person}}
+    :ok = Fake.script(core, model, [[call], ["Done."]])
+    {:ok, session} = Session.start(core, model: "fake/#{model}", tools: ["greet"])
+    {:ok, _, _} = Session.subscribe(session, answers: true)
+    session
+  end
+
+  defp assert_greet_blocked(id, person) do
+    assert_receive {:helyx_event,
+                    %{type: :tool_execution_end, data: %{message: %{tool_call_id: ^id} = m}}}
+
+    assert m.is_error
+    refute Message.text(m) =~ "Hello, #{person}"
+  end
+
+  defp restore_helyx_env({key, nil}), do: Application.delete_env(:helyx_plugins, key)
+  defp restore_helyx_env({key, val}), do: Application.put_env(:helyx_plugins, key, val)
 end
