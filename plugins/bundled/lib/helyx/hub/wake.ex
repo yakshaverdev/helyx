@@ -75,6 +75,7 @@ defmodule Helyx.Hub.Wake do
           schedule: row.id,
           session: row.session_id,
           owner: row.owner,
+          token: row.token_id,
           subscription: row.subscription_id
         }
 
@@ -146,6 +147,16 @@ defmodule Helyx.Hub.Wake do
     end
   end
 
+  def serve({:wake_reload, row}, caller, _deadline, state) do
+    with :ok <- writable(state, row),
+         {:ok, state} <- Live.reserve(state, row.owner, caller, false) do
+      {:ok, state}
+    else
+      :refused -> {{:error, :refused}, state}
+      error -> {error, state}
+    end
+  end
+
   def serve({:wake_resumed, row, pid}, caller, _deadline, state),
     do: {:ok, Live.started(state, caller, row.session_id, pid, row.owner)}
 
@@ -208,11 +219,24 @@ defmodule Helyx.Hub.Wake do
   end
 
   defp writable(state, row) do
-    with {:ok, access} <- Rules.access(row.session_id, true, state) do
+    with :ok <- grant_holds(state, row),
+         {:ok, access} <- Rules.access(row.session_id, true, state) do
       case Rules.allowed(:write, access, row.owner) do
         :ok -> :ok
         {:error, _} -> :refused
       end
+    end
+  end
+
+  defp grant_holds(_state, %{token_id: nil}), do: :refused
+
+  defp grant_holds(state, %{owner: owner, token_id: token_id}) do
+    token = if token_id == "", do: nil, else: token_id
+
+    case Rules.credential(%{user: owner, token: token}, state) do
+      :ok -> :ok
+      :revoked -> :refused
+      error -> error
     end
   end
 

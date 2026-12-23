@@ -2,29 +2,40 @@ defmodule Helyx.Session.Server.Calls do
   @moduledoc false
 
   alias Helyx.{Message, ModelRef}
-  alias Helyx.Session.{Hands, History, Input, Sync, ToolRegistry, Turn}
+  alias Helyx.Session.{Hands, History, Input, Limits, Queue, Sync, ToolRegistry, Turn}
   alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Prepare, Records}
-  alias Helyx.Session.Server.{Sources, State, TurnLoop, UIBlocks, Wait}
+  alias Helyx.Session.Server.{Settle, Sources, State, Steering, TurnLoop, UIBlocks, Wait}
 
   require Logger
 
   @spec handle(term(), GenServer.from(), State.t()) ::
           {:reply, term(), State.t()} | {:noreply, State.t()}
-  def handle({:until, deadline, request}, from, state) do
-    if System.monotonic_time(:millisecond) < deadline do
-      handle(request, from, state)
-    else
-      # Log only the op name, never the call payload.
-      Logger.info("late session call dropped: #{op(request)}")
-      {:noreply, state}
+  def handle({:until, deadline, request}, {caller, _tag} = from, state) do
+    cond do
+      System.monotonic_time(:millisecond) >= deadline ->
+        # Log only the op name, never the call payload.
+        Logger.info("late session call dropped: #{op(request)}")
+        {:noreply, state}
+
+      not caller_alive?(caller) ->
+        Logger.info("dead caller session call dropped: #{op(request)}")
+        {:noreply, state}
+
+      true ->
+        handle(request, from, state)
     end
   end
 
-  def handle({op, text, origin, actor}, _from, %State{} = state)
+  def handle({op, text, origin, actor, limits, grants}, _from, %State{} = state)
       when op in [:prompt, :steer, :follow_up] do
-    {reply, state} = TurnLoop.admit(op, Message.user(text, origin, actor), state)
-    {:reply, reply, IdleStop.arm(state)}
+    {reply, state} = TurnLoop.admit(op, Message.user(text, origin, actor), limits, grants, state)
+    state = if reply == :ok, do: IdleStop.arm(state), else: state
+    {:reply, reply, state}
   end
+
+  def handle({op, text, origin, actor, limits}, from, %State{} = state)
+      when op in [:prompt, :steer, :follow_up],
+      do: handle({op, text, origin, actor, limits, MapSet.new()}, from, state)
 
   def handle({:compact, text}, _from, %State{} = state) do
     {reply, state} = Compaction.admit(text, state)
@@ -55,22 +66,25 @@ defmodule Helyx.Session.Server.Calls do
     do: {:reply, History.page(state.transcript, before, limit), state}
 
   def handle(
-        {:set_model, %ModelRef{} = ref, provider, supported?, effort},
+        {:set_model, %ModelRef{} = ref, provider, supported?, native?, effort},
         _from,
         %State{} = state
       ) do
-    case Input.limit(supported? or state.init.max_output_tokens == nil, ref.provider) do
-      :ok ->
-        state = put_in(state.init.effort, effort)
-        {:reply, :ok, TurnLoop.settle(Records.set_model(state, ref, provider))}
-
-      error ->
-        {:reply, error, state}
+    with :ok <- Limits.check_provider(state.init.limits, ref.provider),
+         :ok <- Input.limit(supported? or state.init.max_output_tokens == nil, ref.provider),
+         :ok <- Limits.check_tools_support(state.init.limits, native?, ref.provider) do
+      state = put_in(state.init.effort, effort)
+      {:reply, :ok, TurnLoop.settle(Records.set_model(state, ref, provider))}
+    else
+      error -> {:reply, error, state}
     end
   end
 
-  def handle({:set_mode, modes}, _from, %State{} = state),
-    do: {:reply, :ok, TurnLoop.settle(%{state | init: Map.merge(state.init, modes)})}
+  def handle({:set_mode, modes}, _from, %State{} = state) do
+    state = %{state | init: Map.merge(state.init, modes)}
+    state = narrow_active_turn_modes(state)
+    {:reply, :ok, TurnLoop.settle(state)}
+  end
 
   def handle({:announce, _groups} = request, from, %State{} = state),
     do: source_call(request, from, state)
@@ -96,10 +110,17 @@ defmodule Helyx.Session.Server.Calls do
     do: {:reply, {:ok, state.plugins.model_context, state.cwd}, state}
 
   # Re-arm idle stop on attach so the resuming client gets a full window to subscribe.
-  def handle({:attach, opts}, _from, %State{init: %{provider_opts: opts}} = state),
-    do: {:reply, :ok, IdleStop.arm(state)}
+  def handle(
+        {:attach, opts, required_limits},
+        _from,
+        %State{init: %{provider_opts: opts}} = state
+      ) do
+    if attach_compatible?(state, required_limits),
+      do: {:reply, :ok, IdleStop.arm(state)},
+      else: {:reply, {:error, :limits_exceeded}, state}
+  end
 
-  def handle({:attach, _provider_opts}, _from, %State{} = state),
+  def handle({:attach, _provider_opts, _required_limits}, _from, %State{} = state),
     do: {:reply, {:error, :provider_opts_differ}, state}
 
   def handle(:live, _from, %State{} = state), do: {:reply, Feed.live(state), state}
@@ -118,7 +139,74 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
+  def handle({:revoke_grants, revoked}, from, %State{} = state) do
+    state = mark_provider_close(state, revoked)
+    finish_revoke_grants(Steering.revoke_grants(state, revoked), revoked, from)
+  end
+
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
+
+  defp narrow_active_turn_modes(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
+    strictest = Limits.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
+    %{state | phase: %{phase | turn: %{turn | tool_modes: strictest}}}
+  end
+
+  defp narrow_active_turn_modes(state), do: state
+
+  defp mark_provider_close(
+         %State{phase: %{provider: %{last_work: work} = p} = phase} = state,
+         revoked
+       ) do
+    held = if work, do: elem(work, 1), else: MapSet.new()
+
+    if MapSet.disjoint?(MapSet.union(held, Queue.sent_grants(state.queue)), revoked),
+      do: state,
+      else: %{state | phase: %{phase | provider: %{p | close_on_idle: true}}}
+  end
+
+  defp mark_provider_close(state, _revoked), do: state
+
+  defp finish_revoke_grants(%State{phase: %{turn: %Turn{grants: grants}}} = state, revoked, from) do
+    if MapSet.disjoint?(grants, revoked),
+      do: {:reply, :ok, state},
+      else: {:noreply, TurnLoop.abort_turn_only(state, from)}
+  end
+
+  defp finish_revoke_grants(
+         %State{phase: %Flow.Waiting{wait: %Wait{grants: grants} = wait} = phase} = state,
+         revoked,
+         from
+       ) do
+    if MapSet.disjoint?(grants, revoked) do
+      {:reply, :ok, state}
+    else
+      wait = %{wait | callers: [from | wait.callers], work_limits: nil}
+      state = %{state | phase: %{phase | wait: wait}}
+      state = if wait.settle != nil, do: Settle.abort(state), else: state
+      {:noreply, TurnLoop.progress(state)}
+    end
+  end
+
+  defp finish_revoke_grants(
+         %State{phase: %Flow.Idle{provider: %Flow.Up{close_on_idle: true}}} = state,
+         _revoked,
+         _from
+       ),
+       do: {:reply, :ok, close_idle_provider(state)}
+
+  defp finish_revoke_grants(state, _revoked, _from), do: {:reply, :ok, state}
+
+  defp caller_alive?(pid), do: node(pid) != node() or Process.alive?(pid)
+
+  defp attach_compatible?(_state, nil), do: true
+
+  defp attach_compatible?(%State{phase: %{turn: %Turn{} = turn}} = state, required) do
+    Limits.satisfies?(State.live_env(state), required) and
+      Limits.satisfies?(State.live_env(state, turn), required)
+  end
+
+  defp attach_compatible?(%State{} = state, required),
+    do: Limits.satisfies?(State.live_env(state), required)
 
   defp source_call(request, {pid, _tag}, state) do
     case Sources.call(state, pid, request) do

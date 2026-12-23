@@ -15,7 +15,9 @@ defmodule Helyx.Hub.WakeTest do
   setup context, do: serve(context)
 
   defp start_session(context, opts \\ []) do
-    merged = Keyword.merge([cwd: File.cwd!(), model: "fake/echo"], opts)
+    merged =
+      Keyword.merge([cwd: File.cwd!(), model: "fake/echo", permission_mode: :supervised], opts)
+
     {:ok, s} = Sessions.start(context.core, merged)
     s
   end
@@ -185,13 +187,68 @@ defmodule Helyx.Hub.WakeTest do
     assert Events.snapshot(session).permission_mode == :supervised
   end
 
-  test "wake preserves live permission mode and resumes idle or stopped sessions supervised",
+  test "wake preserves live permission mode, defers full_access, and resumes idle/stopped supervised",
        context do
-    for mode <- [:supervised, :full_access] do
-      session = start_session(context, permission_mode: mode)
-      deliver(context, due(context, context.owner, session.id))
-      assert Events.snapshot(session).permission_mode == mode
-    end
+    sup = start_session(context, permission_mode: :supervised)
+    deliver(context, due(context, context.owner, sup.id))
+    assert Events.snapshot(sup).permission_mode == :supervised
+
+    interactive = start_session(context, permission_mode: :full_access)
+    sched_id = due(context, context.owner, interactive.id, %{"every" => 300})
+
+    {:ok, %{secret: secret, path: path, subscription: sub}} =
+      Hub.subscribe(context.hub, context.owner, %{
+        "session" => interactive.id,
+        "prompt" => "hook: {{payload}}"
+      })
+
+    sig = "sha256=" <> Base.encode16(:crypto.mac(:hmac, :sha256, secret, "p"), case: :lower)
+
+    assert Req.post!(
+             url: "http://127.0.0.1:#{context.port}" <> path,
+             body: "p",
+             headers: [{"x-hub-signature-256", sig}],
+             retry: false
+           ).status == 202
+
+    # Incompatible live full_access defers both schedule and webhook without altering mode or poisoning either.
+    poll(context.hub)
+    deferred = wait_row(context.hub, sched_id, &(&1.next_try_at in (now() + 20)..(now() + 31)))
+    assert deferred.last_outcome == nil
+    Events.wait_until(fn -> idle?(context.hub) end)
+    poll(context.hub)
+    Events.wait_until(fn -> idle?(context.hub) end)
+    {:ok, [pending_sub]} = Hub.subscriptions(context.hub, context.owner, nil)
+    assert pending_sub.id == sub.id and pending_sub.last_outcome == nil
+    assert woken(context.core, interactive.id) == []
+    assert Events.snapshot(interactive).permission_mode == :full_access
+
+    # Switching to :supervised lets both the recurring schedule and webhook complete.
+    :ok = Session.set_mode(interactive, permission_mode: :supervised)
+    set(context.hub, sched_id, next_try_at: now() - 1)
+    deliver(context, sched_id)
+    Events.wait_until(fn -> idle?(context.hub) and settled?(context.core, interactive.id) end)
+
+    sub_row_id =
+      in_hub(context.hub, fn s ->
+        {:ok, rows} = s.store.due(s.db, now() + 60, 10)
+        Enum.find(rows, &(&1.subscription_id == sub.id)).id
+      end)
+
+    set(context.hub, sub_row_id, next_try_at: now() - 1)
+    poll(context.hub)
+
+    Events.wait_until(fn ->
+      {:ok, [s]} = Hub.subscriptions(context.hub, context.owner, nil)
+      s.id == sub.id and s.last_outcome == "delivered"
+    end)
+
+    assert Req.post!(
+             url: "http://127.0.0.1:#{context.port}" <> path,
+             body: "p",
+             headers: [{"x-hub-signature-256", sig}],
+             retry: false
+           ).status == 202
 
     idle = hub_start(context, :supervised)
     first = Task.await(Task.async(fn -> Events.snapshot(idle) end))
@@ -212,5 +269,174 @@ defmodule Helyx.Hub.WakeTest do
     assert {:ok, attached} = Task.await(attach)
     assert Events.snapshot(attached).permission_mode == :supervised
     assert Events.snapshot(stopped).permission_mode == :supervised
+
+    # Temporary :supervised resumes from Hub/Delivery do not permanently downgrade stored limits.
+    :ok = Sessions.stop(attached)
+    {:ok, reopened, :started} = Sessions.resume(context.core, id: stopped.id)
+    assert Events.snapshot(reopened).permission_mode == :full_access
+  end
+
+  test "revoking a token or removing a user stops deliveries, running turns, and legacy null grants",
+       context do
+    {:ok, %{id: ann}} = Hub.add_user(context.hub, "ann")
+
+    connect = fn uid, name ->
+      {:ok, tok} = Hub.create_token(context.hub, uid, name)
+      tid = hd(String.split(tok, "."))
+      {:ok, sock} = Client.upgrade(context.port)
+      Client.send_frame(sock, Map.put(Client.hello(Client.challenge(sock), tok), "token", tid))
+      {:frame, %{"type" => "welcome"}} = Client.recv(sock)
+      {tid, sock}
+    end
+
+    {token_id, socket} = connect.(ann, "ci")
+
+    start_sup = fn sock, model ->
+      %{"result" => %{"session" => id}} =
+        ws(sock, "start", %{
+          "cwd" => File.cwd!(),
+          "model" => model,
+          "permission_mode" => "supervised"
+        })
+
+      id
+    end
+
+    live_id = start_sup.(socket, "fake/echo")
+    stopped_id = start_sup.(socket, "fake/echo")
+    %{"ok" => true} = ws(socket, "stop", %{"session" => stopped_id})
+
+    future = now() + 600
+
+    %{"result" => %{"schedule" => %{"id" => live_sched}}} =
+      ws(socket, "hub.schedules.create", %{
+        "session" => live_id,
+        "at" => future,
+        "prompt" => "live timer"
+      })
+
+    %{"result" => %{"schedule" => %{"id" => stopped_sched}}} =
+      ws(socket, "hub.schedules.create", %{
+        "session" => stopped_id,
+        "at" => future,
+        "prompt" => "stopped timer"
+      })
+
+    %{"result" => %{"secret" => secret, "path" => path, "subscription" => %{"id" => sub_id}}} =
+      ws(socket, "hub.subscriptions.create", %{
+        "session" => live_id,
+        "prompt" => "hook: {{payload}}"
+      })
+
+    sig = "sha256=" <> Base.encode16(:crypto.mac(:hmac, :sha256, secret, "evt"), case: :lower)
+
+    assert Req.post!(
+             url: "http://127.0.0.1:#{context.port}" <> path,
+             body: "evt",
+             headers: [{"x-hub-signature-256", sig}],
+             retry: false
+           ).status == 202
+
+    # In-flight race: suspend live session so live_sched's prompt sits in mailbox, then revoke token.
+    rewind(context.hub, live_sched, now() - 1)
+    live_pid = Session.pid(%Session{id: live_id, core: context.core})
+    :erlang.suspend_process(live_pid)
+    poll(context.hub)
+
+    Events.wait_until(fn ->
+      Process.info(live_pid, :message_queue_len) == {:message_queue_len, 1}
+    end)
+
+    revoke = Task.async(fn -> Hub.revoke_token(context.hub, token_id) end)
+    Events.wait_until(fn -> idle?(context.hub) end)
+    :erlang.resume_process(live_pid)
+    assert Task.await(revoke) == :ok
+
+    assert Req.post!(
+             url: "http://127.0.0.1:#{context.port}" <> path,
+             body: "evt",
+             headers: [{"x-hub-signature-256", sig}],
+             retry: false
+           ).status == 404
+
+    rewind(context.hub, stopped_sched, now() - 1)
+    poll(context.hub)
+    assert %{last_outcome: "refused"} = settled_row(context.hub, stopped_sched)
+
+    Events.wait_until(fn ->
+      {:ok, [sub]} = Hub.subscriptions(context.hub, ann, nil)
+      sub.id == sub_id and sub.last_outcome == "refused"
+    end)
+
+    # Legacy migrated row (token_id = NULL) is also refused.
+    legacy_session = start_session(context)
+    legacy_sched = due(context, context.owner, legacy_session.id)
+    set(context.hub, legacy_sched, token_id: "NULL")
+    poll(context.hub)
+    assert %{last_outcome: "refused"} = settled_row(context.hub, legacy_sched)
+
+    assert woken(context.core, live_id) == []
+    assert woken(context.core, legacy_session.id) == []
+    assert Session.pid(%Session{id: stopped_id, core: context.core}) == nil
+
+    # Two-token isolation, follow-up revocation, deferred-schedule preservation, and remove_user.
+    gate = :"rev_abort_#{System.unique_integer([:positive])}"
+    Process.register(self(), gate)
+    block1 = %ToolCall{id: "b1", name: "block", arguments: %{"to" => Atom.to_string(gate)}}
+    block2 = %ToolCall{id: "b2", name: "block", arguments: %{"to" => Atom.to_string(gate)}}
+
+    {tok_a_id, sock_a} = connect.(ann, "tok-a")
+    {tok_b_id, sock_b} = connect.(ann, "tok-b")
+    model = "abort_#{System.unique_integer([:positive])}"
+    running_id = start_sup.(sock_a, "fake/#{model}")
+    :ok = Fake.script(context.core, model, [[block1], ["t1 done"], [block1], [block2]])
+
+    %{"ok" => true} = ws(sock_b, "prompt", %{"session" => running_id, "text" => "turn 1"})
+    assert_receive {:blocked, ^running_id}
+    %{"ok" => true} = ws(sock_b, "follow_up", %{"session" => running_id, "text" => "turn 2"})
+
+    :ok = Hub.revoke_token(context.hub, tok_a_id)
+    running_session = %Session{id: running_id, core: context.core}
+    assert Events.snapshot(running_session).turn != nil
+
+    :ok = Hub.revoke_token(context.hub, tok_b_id)
+    assert Events.snapshot(running_session).turn == nil
+    refute_receive {:blocked, ^running_id}, 100
+
+    {tok_c_id, sock_c} = connect.(ann, "tok-c")
+    model_c = "abort_c_#{System.unique_integer([:positive])}"
+    sched_sid = start_sup.(sock_c, "fake/#{model_c}")
+    :ok = Fake.script(context.core, model_c, [["t1"], [block1], [block2]])
+    %{"ok" => true} = ws(sock_c, "prompt", %{"session" => sched_sid, "text" => "t1"})
+    %{"ok" => true} = ws(sock_c, "follow_up", %{"session" => sched_sid, "text" => "t2"})
+    assert_receive {:blocked, ^sched_sid}
+
+    %{"result" => %{"schedule" => %{"id" => defer_sched}}} =
+      ws(sock_c, "hub.schedules.create", %{
+        "session" => sched_sid,
+        "at" => future,
+        "prompt" => "deferred"
+      })
+
+    rewind(context.hub, defer_sched, now() - 1)
+    poll(context.hub)
+    wait_row(context.hub, defer_sched, &(&1.next_try_at > now() + 10))
+
+    :ok = Hub.revoke_token(context.hub, tok_c_id)
+    assert Events.snapshot(%Session{id: sched_sid, core: context.core}).turn == nil
+    refute_receive {:blocked, ^sched_sid}, 100
+
+    {:ok, %{id: carol}} = Hub.add_user(context.hub, "carol")
+    {_tok_d_id, sock_d} = connect.(carol, "tok-d")
+    model_d = "rm_#{System.unique_integer([:positive])}"
+    rm_sid = start_sup.(sock_d, "fake/#{model_d}")
+    :ok = Fake.script(context.core, model_d, [[block1], [block2]])
+    %{"ok" => true} = ws(sock_d, "prompt", %{"session" => rm_sid, "text" => "t1"})
+    %{"ok" => true} = ws(sock_d, "follow_up", %{"session" => rm_sid, "text" => "t2"})
+    assert_receive {:blocked, ^rm_sid}
+
+    :ok = Hub.remove_user(context.hub, carol)
+    assert Events.snapshot(%Session{id: rm_sid, core: context.core}).turn == nil
+    refute_receive {:blocked, ^rm_sid}, 100
   end
 end

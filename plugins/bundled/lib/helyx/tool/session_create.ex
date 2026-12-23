@@ -125,8 +125,8 @@ defmodule Helyx.Tool.SessionCreate do
   defp sent(env, session, prompt, started, worktree) do
     params = %{"session" => session.id, "text" => prompt}
 
-    with :ok <- Helyx.Hub.authorize(env.hub, env.user, "prompt", params),
-         :ok <- Session.prompt(session, prompt, Coordinator.origin(env)) do
+    with :ok <- Helyx.Hub.authorize(env.hub, env.user, "prompt", params, token: env.token),
+         :ok <- Session.prompt(session, prompt, Coordinator.send_opts(env)) do
       {:ok, started <> ", and it got the prompt."}
     else
       {:error, reason} ->

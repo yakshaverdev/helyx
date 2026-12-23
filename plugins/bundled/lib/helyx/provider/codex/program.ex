@@ -7,7 +7,9 @@ defmodule Helyx.Provider.Codex.Program do
   alias Helyx.Provider.Codex.State
 
   @sandboxes ~w(read-only workspace-write danger-full-access)
+  @sandbox_rank %{"read-only" => 0, "workspace-write" => 1, "danger-full-access" => 2}
   @approval_policies ~w(untrusted on-request never)
+  @policy_rank %{"untrusted" => 0, "on-request" => 1, "never" => 2}
   @args ~w(app-server)
 
   # {approvalPolicy, sandbox, approvalsReviewer} of each permission mode (t3code `CR:515-587`).
@@ -19,14 +21,15 @@ defmodule Helyx.Provider.Codex.Program do
   }
 
   # `approvalsReviewer: "user"` routes approvals to Helyx rather than user-configured reviewers;
-  # `codex_sandbox` and `codex_approval_policy` override the permission mode.
+  # `codex_sandbox` and `codex_approval_policy` can narrow the permission mode, never broaden it.
   def options(opts, tools) do
     {policy, sandbox, reviewer} =
       Map.fetch!(@modes, Keyword.get(opts, :permission_mode, :full_access))
 
     with {:ok, options} <- HarnessIO.options(opts),
-         {:ok, sandbox} <- pick(opts, :codex_sandbox, sandbox, @sandboxes),
-         {:ok, policy} <- pick(opts, :codex_approval_policy, policy, @approval_policies) do
+         {:ok, sandbox} <- pick(opts, :codex_sandbox, sandbox, @sandboxes, @sandbox_rank),
+         {:ok, policy} <-
+           pick(opts, :codex_approval_policy, policy, @approval_policies, @policy_rank) do
       trust = %{sandbox: sandbox, approvalPolicy: policy, approvalsReviewer: reviewer}
       plan? = opts[:interaction_mode] == :plan
       {:ok, [trust: trust, plan?: plan?, effort: opts[:effort]] ++ mcp(opts, tools, options)}
@@ -57,9 +60,17 @@ defmodule Helyx.Provider.Codex.Program do
     end
   end
 
-  defp pick(opts, key, default, values) do
+  defp pick(opts, key, default, values, ranks) do
     value = Keyword.get(opts, key, default)
-    if value in values, do: {:ok, value}, else: {:error, {:invalid_option, key}}
+
+    if value in values do
+      strictest =
+        if Map.fetch!(ranks, value) <= Map.fetch!(ranks, default), do: value, else: default
+
+      {:ok, strictest}
+    else
+      {:error, {:invalid_option, key}}
+    end
   end
 
   def resumable(stored), do: HarnessIO.resumable(stored, @args)

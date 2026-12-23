@@ -9,6 +9,8 @@ defmodule Helyx.Session.Turn do
     :last_user_id,
     :model,
     :provider,
+    :tool_modes,
+    :work_limits,
     :partial,
     :message_id,
     :context,
@@ -18,6 +20,8 @@ defmodule Helyx.Session.Turn do
     :started_ms,
     :recall,
     :inactivity,
+    grants: MapSet.new(),
+    modes: %{permission_mode: :full_access, interaction_mode: :default, effort: nil},
     recall_failed: false,
     bytes: 0,
     blocks: 0,
@@ -37,6 +41,20 @@ defmodule Helyx.Session.Turn do
           last_user_id: String.t() | nil,
           model: ModelRef.t(),
           provider: module(),
+          modes: %{
+            permission_mode: Helyx.Session.permission_mode(),
+            interaction_mode: Helyx.Session.interaction_mode(),
+            effort: String.t() | nil
+          },
+          tool_modes:
+            %{
+              permission_mode: Helyx.Session.permission_mode(),
+              interaction_mode: Helyx.Session.interaction_mode(),
+              effort: String.t() | nil
+            }
+            | nil,
+          work_limits: Helyx.Session.Limits.t() | nil,
+          grants: MapSet.t(String.t() | :provider),
           partial: [Message.block()] | nil,
           message_id: String.t() | nil,
           context: Helyx.Context.t() | nil,
@@ -107,6 +125,9 @@ defmodule Helyx.Session.Turn do
       fields
     )
   end
+
+  @spec new(keyword()) :: t()
+  def new(fields), do: struct!(__MODULE__, fields)
 
   @spec open(t(), non_neg_integer()) :: t()
   def open(%__MODULE__{} = turn, transcript_length),

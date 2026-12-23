@@ -23,10 +23,10 @@ defmodule Helyx.Hub.Access.Schedules do
     Hub.call(arg.hub, {:schedule_list, auth, id, exists?}, Map.get(arg, :until, :infinity))
   end
 
-  def schedule(arg, user_id, params) do
+  def schedule(arg, user_id, params, token \\ nil) do
     case Params.check("hub.schedules.create", params) do
       {:ok, {id, fields}} ->
-        case call(arg, %{user: user_id, token: nil}, id, fields) do
+        case call(arg, %{user: user_id, token: token}, id, fields) do
           {:ok, row} -> {:ok, Schedules.view(row)}
           :revoked -> {:error, :unknown_user}
           other -> other

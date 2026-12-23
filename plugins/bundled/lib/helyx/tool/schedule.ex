@@ -70,7 +70,8 @@ defmodule Helyx.Tool.Schedule do
     with {:ok, args} <- Args.check(args, parameters()),
          true <- Coordinator.id?(args["id"]) || {:error, "the id must be a session id"},
          {:ok, env} <- Coordinator.setup(),
-         {:ok, schedule} <- made(Helyx.Hub.schedule(env.hub, env.user, params(args))) do
+         {:ok, schedule} <-
+           made(Helyx.Hub.schedule(env.hub, env.user, params(args), token: env.token)) do
       {:ok,
        "schedule #{schedule.id}: session #{schedule.session} at #{schedule.at}#{period(schedule)}"}
     else

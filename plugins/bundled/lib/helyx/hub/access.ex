@@ -160,7 +160,11 @@ defmodule Helyx.Hub.Access do
   end
 
   defp resume_core(arg, auth, id) do
-    case Helyx.Sessions.resume(arg.core, id: id, permission_mode: :supervised) do
+    case Helyx.Sessions.resume(arg.core,
+           id: id,
+           permission_mode: :supervised,
+           persist_limits: false
+         ) do
       {:ok, session, origin} ->
         bind(arg, auth, id, session, origin)
 
@@ -298,9 +302,18 @@ defmodule Helyx.Hub.Access do
   def run(arg, auth, "hub.tokens.revoke", %{"token" => token_id} = params)
       when map_size(params) == 1 and is_binary(token_id) do
     case Hub.call(arg.hub, {:revoke, auth, token_id}) do
-      :ok when token_id == auth.token -> {:close, 4403}
-      :ok -> {:ok, %{}}
-      other -> error(other)
+      {:ok, ref} when token_id == auth.token ->
+        _ = Hub.await_revoke(ref)
+        {:close, 4403}
+
+      {:ok, ref} ->
+        case Hub.await_revoke(ref) do
+          :ok -> {:ok, %{}}
+          other -> error(other)
+        end
+
+      other ->
+        error(other)
     end
   end
 

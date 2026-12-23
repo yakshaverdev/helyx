@@ -19,10 +19,11 @@ A session has two modes. Both go to each `init/3` as Core options, after the opt
 | `:interaction_mode` | `:default`, `:plan` | `:default` |
 
 - `Helyx.Session.start/2` and `Helyx.Session.resume/2` take both options. Another value gives `{:error, :invalid_mode}`.
-- `Helyx.Session.set_mode/2` changes one or both. An absent key keeps its mode.
-- The session keeps the modes in memory only, as it keeps `:provider_opts`. A resume gives its own modes, and an attach keeps the modes of the running session.
+- `Helyx.Session.set_mode/2` changes one or both for later turns; an absent key keeps its mode. While a turn is running, mode increases never apply until the next turn, while decreases apply immediately to subsequent Helyx tool calls, approvals, and settle checks (and never undo within the same turn). A running native harness process keeps its launch modes until idle — call `Helyx.Session.abort/1` for an immediate stop.
+- Model providers (`Helyx.Provider.Loop`) do not enforce `interaction_mode: :plan` on their own; `:plan` is enforced by the harness providers below.
+- Persisted sessions store non-secret execution limits (`tools`, `permission_mode`, `interaction_mode`, `max_output_tokens`, `providers`) in `Helyx.Store` (schema v4). When resuming a stopped session, saved and requested limits combine monotonically so a restart or omitted option never silently broadens a restricted session (temporary `:supervised` resumes from Hub or WebSocket pass `persist_limits: false` so they enforce `:supervised` without permanently downgrading the stored policy). An interactive attach without `require_limits: true` keeps the running session's modes; passing `require_limits: true` (or explicit `limits:` on `prompt/3`, `steer/3`, `follow_up/3`) refuses incompatible live sessions with `{:error, :limits_exceeded}`.
 - A fresh subscription reports both modes in its snapshot. The desktop shows the server values and applies its own changes after the server confirms them. An event replay or an older server can omit the modes. The desktop then shows unknown access until it receives a fresh snapshot or confirms a selection.
-- A mode change does not reach a running provider process. When the session is idle, it closes a provider process whose modes are not the current modes (`Helyx.Session.Server.TurnLoop`, `close_switched/1`), as it does for a model switch. So a running turn keeps its modes, and the next turn starts the program again with the new modes. Both harnesses resume their stored session, so the history stays.
+- A mode change does not reach a running provider process. When the session is idle, it closes a provider process whose modes are not the current modes (`Helyx.Session.Server.TurnLoop`, `close_switched/1`), as it does for a model switch. A running provider process keeps its launch modes until the turn ends (so native harness tools do not see a mid-turn decrease — use `Helyx.Session.abort/1` to stop immediately), while subsequent Helyx tool calls and approvals during the turn see the stricter mode. The next turn starts the program again with the new modes, and both harnesses resume their stored session so the history stays.
 
 ### Claude Code
 
@@ -51,7 +52,7 @@ A session has two modes. Both go to each `init/3` as Core options, after the opt
 | `:full_access` | `never` | `danger-full-access` | `user` |
 
 - `thread/start` and every `thread/resume` send all three values, because a resume does not keep them (`docs/research/codex-app-server.md`).
-- The provider options `codex_sandbox` and `codex_approval_policy` override the value of the mode (`docs/features/long-lived-harness.md`).
+- The provider options `codex_sandbox` and `codex_approval_policy` can narrow the value of the mode, never broaden it (`docs/features/long-lived-harness.md`).
 - `:plan` sets `capabilities.experimentalApi` on `initialize` and sends `collaborationMode: {mode: "plan", settings: {model}}` on each `turn/start`. Not verified: whether a thread keeps the plan mode after a resume with no `collaborationMode`.
 
 ### Settle before an interrupt and a close
@@ -88,4 +89,3 @@ Protocol 17 (ADR 0008):
 - Deferred `tool_search` discovery over `/mcp`: `tools/list` lists the tools of the session as the provider got them.
 - Codex `item/permissions/requestApproval`, `item/tool/requestUserInput`, and `mcpServer/elicitation/request`.
 - `acceptForSession` answers.
-- Storing the modes in `Helyx.Store`.

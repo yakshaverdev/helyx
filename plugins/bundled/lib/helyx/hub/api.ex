@@ -7,21 +7,22 @@ defmodule Helyx.Hub.Api do
   @ops ~w(subscribe history prompt steer follow_up abort set_model set_mode compact answer stop)
 
   def start_session(arg, user_id, opts) do
-    auth = %{user: user_id, token: nil}
+    {token, core_opts} = Keyword.pop(opts, :token)
+    auth = %{user: user_id, token: token}
 
     params = %{
-      "cwd" => opts[:cwd],
-      "model" => opts[:model],
-      "thread_of" => opts[:thread_of]
+      "cwd" => core_opts[:cwd],
+      "model" => core_opts[:model],
+      "thread_of" => core_opts[:thread_of]
     }
 
-    with :ok <- cwd(opts[:cwd]),
+    with :ok <- cwd(core_opts[:cwd]),
          :ok <- answer(safe(fn -> Access.check(arg, auth, "start", params) end)),
-         do: core_start(arg, auth, params, opts)
+         do: core_start(arg, auth, params, core_opts)
   end
 
-  def resume(arg, user_id, session_id) do
-    auth = %{user: user_id, token: nil}
+  def resume(arg, user_id, session_id, token \\ nil) do
+    auth = %{user: user_id, token: token}
 
     case safe(fn -> Access.resume(arg, auth, session_id) end) do
       {:ok, session} -> {:ok, session}
@@ -56,8 +57,8 @@ defmodule Helyx.Hub.Api do
     end
   end
 
-  def authorize(arg, user_id, op, params) when op in @ops,
-    do: answer(safe(fn -> Access.check(arg, %{user: user_id, token: nil}, op, params) end))
+  def authorize(arg, user_id, op, params, token \\ nil) when op in @ops,
+    do: answer(safe(fn -> Access.check(arg, %{user: user_id, token: token}, op, params) end))
 
   def owner(arg, session_id) do
     exists? = Access.exists?(arg, session_id)

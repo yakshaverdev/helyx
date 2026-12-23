@@ -1,7 +1,18 @@
 defmodule Helyx.Session.Server.Open do
   @moduledoc false
 
-  alias Helyx.Session.{Background, Hands, Id, Input, Killer, Queue, Transcript}
+  alias Helyx.Session.{
+    Background,
+    Hands,
+    Id,
+    Input,
+    Killer,
+    Limits,
+    Queue,
+    ToolRegistry,
+    Transcript
+  }
+
   alias Helyx.Session.Server.{IdleStop, Sources, State}
 
   @bg_prefix "helyx-bg-"
@@ -57,8 +68,8 @@ defmodule Helyx.Session.Server.Open do
     ErlangError -> false
   end
 
-  def start(%State{} = state, tools, open, runs \\ 2) do
-    start = {state, tools, open, runs}
+  def start(%State{} = state, tools, open, attach_limits \\ nil, runs \\ 2) do
+    start = {state, tools, open, attach_limits, runs}
 
     case launch(state, tools, open) do
       {:error, {:already_started, pid}} ->
@@ -78,33 +89,65 @@ defmodule Helyx.Session.Server.Open do
   defp origin({:ok, session}, origin), do: {:ok, session, origin}
   defp origin(error, _origin), do: error
 
-  def load(state, store) do
+  def load(state, store, {tools, concurrent, sources}, requested_limits, persist_limits? \\ true) do
     with {:ok, resumed} <- Helyx.Store.load_session(store, state.id, state.cwd),
-         {:ok, {ref, provider}} <- Input.model(state.core, resumed.model) do
+         effective = Limits.narrow(resumed.limits, requested_limits),
+         {:ok, {ref, provider}} <- Input.model(state.core, resumed.model, effective),
+         :ok <-
+           persist_narrowed_limits(store, state.id, resumed.limits, effective, persist_limits?) do
+      {effective_tools, effective_sources} = filter_tools(tools, sources, effective.tools)
+      registry = ToolRegistry.new(effective_tools, concurrent, effective_sources, effective.tools)
+
+      registry =
+        if effective.tools == nil,
+          do: ToolRegistry.restore(registry, resumed.activated),
+          else: registry
+
+      init = %{
+        state.init
+        | permission_mode: effective.permission_mode || :full_access,
+          interaction_mode: effective.interaction_mode || :default,
+          max_output_tokens: effective.max_output_tokens,
+          limits: effective
+      }
+
       {:ok,
        %{
          state
          | model: ref,
            provider: provider,
            parent: resumed.parent,
+           init: init,
            save: {:saving, resumed.handle},
            transcript: Transcript.repair(resumed.messages),
            sync: {:replay, resumed.messages},
            summary: resumed.summary,
            resume_ids: resumed.resume_ids,
            compacted: resumed.compacted,
-           registry: Helyx.Session.ToolRegistry.restore(state.registry, resumed.activated)
+           registry: registry
        }}
     end
   end
 
-  def create_spec(_core, nil, _id, _cwd, _model, _parent), do: nil
+  defp persist_narrowed_limits(_store, _id, _saved, _effective, false), do: :ok
+  defp persist_narrowed_limits(_store, _id, same, same, true), do: :ok
 
-  def create_spec(core, _dir, id, cwd, model, parent) do
+  defp persist_narrowed_limits(store, id, _saved, effective, true),
+    do: Helyx.Store.update_limits(store, id, effective)
+
+  defp filter_tools(tools, sources, nil), do: {tools, sources}
+
+  defp filter_tools(tools, _sources, only),
+    do: {Enum.filter(tools, fn {_mod, spec} -> spec.name in only end), []}
+
+  def create_spec(_core, nil, _id, _cwd, _model, _parent, _limits), do: nil
+
+  def create_spec(core, _dir, id, cwd, model, parent, limits) do
     store = Helyx.Core.store(core)
 
     fn state ->
-      with {:ok, handle} <- Helyx.Store.create_session(store, id, cwd, model, parent),
+      with {:ok, handle} <-
+             Helyx.Store.create_session(store, id, cwd, model, parent, limits: limits),
            do: {:ok, %{state | save: {:saving, handle}}}
     end
   end
@@ -131,13 +174,13 @@ defmodule Helyx.Session.Server.Open do
 
   defp attach(nil, _session, _start), do: {:error, :too_many_sessions}
 
-  defp attach(pid, session, {state, tools, open, runs}) do
-    with :ok <- GenServer.call(pid, {:attach, state.init.provider_opts}, :infinity),
+  defp attach(pid, session, {state, tools, open, attach_limits, runs}) do
+    with :ok <- GenServer.call(pid, {:attach, state.init.provider_opts, attach_limits}, :infinity),
          do: {:ok, session}
   catch
     :exit, {{:shutdown, {:open_failed, reason}}, _call} -> {:error, reason}
     :exit, {:killed, _call} -> {:error, :open_timeout}
-    :exit, _reason when runs > 1 -> start(state, tools, open, runs - 1)
+    :exit, _reason when runs > 1 -> start(state, tools, open, attach_limits, runs - 1)
     :exit, _reason -> {:error, :session_not_found}
   end
 
@@ -160,9 +203,12 @@ defmodule Helyx.Session.Server.Open do
   end
 
   defp start_child(%State{} = state, {tools, concurrent, sources}, start),
-    do: start_child(state, {tools, concurrent, sources, nil}, start)
+    do: start_child(state, {tools, concurrent, sources, nil, []}, start)
 
-  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only}, start) do
+  defp start_child(%State{} = state, {tools, concurrent, sources, only}, start),
+    do: start_child(state, {tools, concurrent, sources, only, []}, start)
+
+  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only, exclude}, start) do
     plugins = %{
       model_context:
         state.plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
@@ -170,7 +216,7 @@ defmodule Helyx.Session.Server.Open do
       memory: List.first(Helyx.Core.plugins(core, Helyx.Memory))
     }
 
-    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only)
+    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only, exclude)
     session = %{state | plugins: plugins, registry: registry}
 
     DynamicSupervisor.start_child(

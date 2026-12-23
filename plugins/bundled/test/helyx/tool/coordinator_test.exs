@@ -92,8 +92,10 @@ defmodule Helyx.Tool.CoordinatorTest do
     )
   end
 
-  defp run(session),
-    do: for(%Event{type: :tool_execution_end, data: %{message: m}} <- turn(session, "go"), do: m)
+  defp run(session), do: results(turn(session, "go"))
+
+  defp results(events),
+    do: for(%Event{type: :tool_execution_end, data: %{message: m}} <- events, do: m)
 
   defp call(name, args),
     do: %ToolCall{id: "c#{System.unique_integer([:positive])}", name: name, arguments: args}
@@ -322,6 +324,76 @@ defmodule Helyx.Tool.CoordinatorTest do
       assert Hub.actor(ctx.hub, id) == {:ok, ctx.ann}
       assert_receive {:blocked, ^id}
     end
+
+    test "session_send enforces caller limits and propagates the granting token", ctx do
+      unrestricted = echo_session(ctx, ctx.ann)
+      {:ok, token} = Hub.create_token(ctx.hub, ctx.ann, "coord")
+      token_id = hd(String.split(token, "."))
+
+      model1 = "lim_send_#{System.unique_integer([:positive])}"
+
+      :ok =
+        Fake.script(ctx.core, model1, [
+          [call("session_send", %{"id" => unrestricted.id, "text" => "hi"})],
+          ["Done."]
+        ])
+
+      {:ok, restricted} =
+        Hub.start_session(ctx.hub, ctx.ann,
+          model: "fake/#{model1}",
+          cwd: ctx.dir,
+          permission_mode: :supervised,
+          tools: ["session_send"]
+        )
+
+      {:ok, _, _} = Session.subscribe(restricted)
+      :ok = Session.prompt(restricted, "go", grant: token_id)
+      [res] = results(collect_until(:turn_end))
+      assert res.is_error
+      assert Message.text(res) =~ "allows more than this session may grant"
+
+      holder = :"send_tok_#{System.unique_integer([:positive])}"
+      Process.register(self(), holder)
+      target_model = "blk_send_#{System.unique_integer([:positive])}"
+
+      :ok =
+        Fake.script(ctx.core, target_model, [
+          [call("block", %{"to" => Atom.to_string(holder)})]
+        ])
+
+      {:ok, target} =
+        Hub.start_session(ctx.hub, ctx.ann,
+          model: "fake/#{target_model}",
+          cwd: ctx.dir,
+          permission_mode: :supervised,
+          tools: ["block"]
+        )
+
+      model2 = "tok_send_#{System.unique_integer([:positive])}"
+
+      :ok =
+        Fake.script(ctx.core, model2, [
+          [call("session_send", %{"id" => target.id, "text" => "run"})],
+          ["Done."]
+        ])
+
+      {:ok, sender} =
+        Hub.start_session(ctx.hub, ctx.ann,
+          model: "fake/#{model2}",
+          cwd: ctx.dir,
+          permission_mode: :supervised
+        )
+
+      {:ok, _, _} = Session.subscribe(sender)
+      :ok = Session.prompt(sender, "go", grant: token_id)
+      [sent_res] = results(collect_until(:turn_end))
+      refute sent_res.is_error
+      assert_receive {:blocked, target_id}
+      assert target_id == target.id
+
+      :ok = Hub.revoke_token(ctx.hub, token_id)
+      assert Helyx.Test.Events.snapshot(target).turn == nil
+    end
   end
 
   describe "session_read" do
@@ -340,6 +412,43 @@ defmodule Helyx.Tool.CoordinatorTest do
       question = read.(%{"id" => id, "question" => "what was said?"})
       [answer] = coordinate(ctx, ctx.ann, [question], [["Two words."]])
       assert Message.text(answer) == "Two words."
+
+      defmodule NativeReader do
+        use Helyx.Provider.Loop
+        @impl Helyx.Provider
+        def id, do: "natread"
+        @impl Helyx.Provider
+        def native_tools?, do: true
+        @impl Helyx.Provider.Loop
+        def stream(sid, %Helyx.Context{messages: [m]}, _opts) do
+          if Message.text(m) =~ "what was said?" do
+            {:ok,
+             [{:text_delta, "Native answer."}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
+          else
+            tc = %ToolCall{
+              id: "nr1",
+              name: "session_read",
+              arguments: %{"id" => sid, "question" => "what was said?"}
+            }
+
+            {:ok, [{:tool_call, tc}, {:done, %{stop_reason: :tool_use, usage: nil}}]}
+          end
+        end
+
+        def stream(_sid, _ctx, _opts),
+          do: {:ok, [{:text_delta, "done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
+      end
+
+      :ok = Helyx.Core.enable_plugins(ctx.core, [NativeReader])
+
+      {:ok, native} =
+        Hub.start_session(ctx.hub, ctx.ann, cwd: ctx.dir, model: "natread/#{id}")
+
+      {:ok, _, _} = Session.subscribe(native)
+      :ok = Session.prompt(native, "go")
+      [nat_res] = results(collect_until(:turn_end))
+      refute nat_res.is_error
+      assert Message.text(nat_res) == "Native answer."
 
       [other, missing] =
         coordinate(ctx, ctx.bob, [read.(%{"id" => id}), read.(%{"id" => @missing})])
@@ -483,7 +592,15 @@ defmodule Helyx.Tool.CoordinatorTest do
           {mode_opts, [model: "fake/explicit"], "fake/explicit", Helyx.ModelContext.Default,
            ["read"]}
         ] do
-      opts = [cwd: dir, model: model, model_context: mctx, tools: tools, thread_of: "parent_1"]
+      opts = [
+        cwd: dir,
+        model: model,
+        model_context: mctx,
+        tools: tools,
+        permission_mode: :full_access,
+        interaction_mode: :default,
+        thread_of: "parent_1"
+      ]
 
       res =
         if extra == [],
@@ -492,6 +609,31 @@ defmodule Helyx.Tool.CoordinatorTest do
 
       assert res == {:ok, %{cwd: dir, model: model, worktree: nil, start_opts: opts}}
     end
+
+    restricted = %{
+      context: %{
+        model: "fake/context",
+        session_id: "parent_2",
+        tools_restricted?: true,
+        tools: ["session_create", "read"],
+        permission_mode: :supervised,
+        interaction_mode: :plan,
+        max_output_tokens: 100,
+        providers: ["fake"]
+      }
+    }
+
+    assert {:ok, inherited} = Coordinator.prepare_start(restricted, dir, [])
+    assert inherited.start_opts[:tools] == ["session_create", "read"]
+    assert inherited.start_opts[:permission_mode] == :supervised
+    assert inherited.start_opts[:interaction_mode] == :plan
+    assert inherited.start_opts[:max_output_tokens] == 100
+    assert inherited.start_opts[:providers] == ["fake"]
+
+    assert {:ok, intersected} =
+             Coordinator.prepare_start(restricted, dir, tools: ["read", "bash"])
+
+    assert intersected.start_opts[:tools] == ["read"]
 
     repo = git_repo(Path.join(dir, "prep_repo"), %{"nested/pkg/keep" => ""})
     wt_opts = [worktree: %{"branch" => "shared-prep"}, hold: false]

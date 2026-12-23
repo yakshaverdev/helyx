@@ -95,10 +95,10 @@ defmodule Helyx.StoreTest do
   end
 
   describe "WAL setup, migrations, and permissions" do
-    test "opens in WAL mode at v3 and rejects unknown schema versions", %{dir: dir, tmp_dir: tmp} do
+    test "opens in WAL mode at v4 and rejects unknown schema versions", %{dir: dir, tmp_dir: tmp} do
       assert File.regular?(Store.db_path(dir))
       assert query!(dir, "PRAGMA journal_mode") == [["wal"]]
-      assert query!(dir, "PRAGMA user_version") == [[3]]
+      assert query!(dir, "PRAGMA user_version") == [[4]]
 
       other = Path.join(tmp, "future")
       seed = start_supervised!({Store, dir: other}, id: :future_seed)
@@ -126,7 +126,8 @@ defmodule Helyx.StoreTest do
           store,
           "DROP INDEX idx_session_entries_session_msg_id;" <>
             " DROP TRIGGER session_search_insert; DROP TRIGGER session_search_delete;" <>
-            " DROP TABLE session_search; PRAGMA user_version = 1;"
+            " DROP TABLE session_search; ALTER TABLE sessions DROP COLUMN limits;" <>
+            " PRAGMA user_version = 1;"
         )
 
       payload = JSON.encode!(Store.Codec.encode(second))
@@ -134,7 +135,7 @@ defmodule Helyx.StoreTest do
       stop_supervised!(Store)
 
       store = start_supervised!({Store, dir: dir})
-      assert query!(dir, "PRAGMA user_version") == [[3]]
+      assert query!(dir, "PRAGMA user_version") == [[4]]
       assert {:ok, [%{session_id: ^v1_id}]} = Store.search(store, "migration")
       assert {:ok, resumed} = Store.load_session(store, id, "/repo")
 
@@ -148,6 +149,10 @@ defmodule Helyx.StoreTest do
       assert fts_count(dir, id) == 2
       {:ok, _} = Store.append_message(resumed.handle, second)
       assert {:ok, [_, _]} = Store.list_entries(store, session_id: id)
+
+      # Corrupt limits fail closed on load_session.
+      :ok = Store.execute(store, "UPDATE sessions SET limits = ?1 WHERE id = ?2", ["{bad", id])
+      assert {:error, {:invalid_entry, _}} = Store.load_session(store, id, "/repo")
     end
 
     test "enforces 0600 permissions on db/sidecars and rejects symlinks", %{tmp_dir: tmp} do

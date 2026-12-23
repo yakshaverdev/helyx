@@ -59,7 +59,7 @@ defmodule Helyx.Transport.WebSocket.Authorize do
   def proof?(_key, _nonce, _given), do: false
 
   def worker(conn, out, id, op, params, %{authority: authority, auth: auth} = state) do
-    env = Map.take(state, [:core, :push, :mobile, :extensions])
+    env = state |> Map.take([:core, :push, :mobile, :extensions]) |> Map.put(:grant, grant(auth))
 
     if Ops.run?(op) do
       {:ok, fn -> run(conn, out, id, op, params, authority, auth) end}
@@ -71,6 +71,9 @@ defmodule Helyx.Transport.WebSocket.Authorize do
       end
     end
   end
+
+  defp grant(%{token: token}) when is_binary(token) and token != "", do: token
+  defp grant(_auth), do: nil
 
   defp run(conn, out, id, op, params, {mod, arg}, auth) do
     facts = %{slot?: Ops.slot?(op), deadline: Ops.deadline(op, true)}

@@ -405,7 +405,13 @@ defmodule Helyx.Hub.RecordsFeedTest do
     feed = open(context.port)
     {[], false} = subscribe(feed)
 
-    session = start_core(context)
+    {:ok, session} =
+      Helyx.Sessions.start(context.core,
+        cwd: File.cwd!(),
+        model: "fake/echo",
+        permission_mode: :supervised
+      )
+
     _schedule = HubWake.due(context, context.owner, session.id)
     poll(context.hub)
     _ = wait_record(feed, session.id, &(&1["prompt"] == "wake up"))

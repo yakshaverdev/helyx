@@ -84,7 +84,7 @@ defmodule Helyx.Session.Server.Approvals do
   end
 
   defp effect(state, %Turn{model: model} = turn, {:run, _approval_id, call}) do
-    context = tool_context(state, model)
+    context = tool_context(state, turn)
     :ok = Hands.Approval.request(state.hands, turn.id, call, context, model.provider)
     state
   end

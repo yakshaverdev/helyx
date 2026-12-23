@@ -151,7 +151,15 @@ defmodule Helyx.Hub.SubscriptionsTest do
   test "the store counts 256 subscriptions of a user across sessions" do
     {:ok, db} = SQLite.open(path: nil)
     :ok = SQLite.add_user(db, %{id: "u1", name: "u", created_at: 1}, 64, :infinity)
-    base = %{owner: "u1", template: "{{payload}}", label: "", last_at: nil, last_outcome: nil}
+
+    base = %{
+      owner: "u1",
+      template: "{{payload}}",
+      label: "",
+      last_at: nil,
+      last_outcome: nil,
+      token_id: ""
+    }
 
     row = fn n ->
       Map.merge(base, %{id: "s#{n}", session_id: "session#{n}", secret: "sec#{n}", created_at: n})

@@ -30,7 +30,13 @@ defmodule Helyx.Hub.WakeTasksTest do
   end
 
   defp started(context) do
-    {:ok, session} = Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+    {:ok, session} =
+      Sessions.start(context.core,
+        cwd: File.cwd!(),
+        model: "fake/echo",
+        permission_mode: :supervised
+      )
+
     session.id
   end
 

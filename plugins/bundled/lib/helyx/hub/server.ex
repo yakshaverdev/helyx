@@ -246,6 +246,19 @@ defmodule Helyx.Hub.Server do
   defp serve({:actor, id}, _caller, deadline, state),
     do: {Rules.handle({:actor, id, Live.starter(state, id)}, deadline, state), state}
 
+  defp serve({:actor_auth, id, token}, _caller, deadline, state) do
+    reply =
+      with {:ok, user} <- Rules.handle({:actor, id, Live.starter(state, id)}, deadline, state),
+           :ok <- Rules.credential(%{user: user, token: token}, state) do
+        {:ok, %{user: user, token: token}}
+      else
+        :revoked -> {:error, :session_not_found}
+        error -> error
+      end
+
+    {reply, state}
+  end
+
   defp serve(:release, caller, _deadline, state),
     do: {:ok, state |> Live.release(caller) |> RecordFeed.flush_silent()}
 
@@ -261,22 +274,30 @@ defmodule Helyx.Hub.Server do
     {{:ok, auth}, Connections.add(state, connection, auth.user, auth.token)}
   end
 
-  defp serve({:revoke_token, token_id} = request, _caller, deadline, state),
-    do: revoked(handle(request, deadline, state), token_id, state)
+  defp serve({:revoke_token, token_id} = request, caller, deadline, state),
+    do: revoked(handle(request, deadline, state), token_id, caller, state)
 
-  defp serve({:revoke, _auth, token_id} = request, _caller, deadline, state),
-    do: revoked(handle(request, deadline, state), token_id, state)
+  defp serve({:revoke, _auth, token_id} = request, caller, deadline, state),
+    do: revoked(handle(request, deadline, state), token_id, caller, state)
 
   # Check for shared "hub" records before deletion; removing the user reverts them to default owner.
-  defp serve({:remove_user, user_id} = request, _caller, deadline, %{store: mod, db: db} = state) do
+  defp serve({:remove_user, user_id} = request, caller, deadline, %{store: mod, db: db} = state) do
     shared? = mod.hub_records?(db, user_id) != {:ok, false}
+
+    tokens =
+      case mod.tokens(db, user_id) do
+        {:ok, rows} -> Enum.map(rows, & &1.id)
+        _ -> []
+      end
 
     case handle(request, deadline, state) do
       :ok when shared? ->
-        {:ok, state |> Connections.close_others([state.default_owner_id]) |> killed(user_id)}
+        state = state |> Connections.close_others([state.default_owner_id]) |> killed(user_id)
+        {{:ok, revoke_in_core(state, caller, tokens)}, state}
 
       :ok ->
-        {:ok, state |> Connections.close_user(user_id) |> killed(user_id)}
+        state = state |> Connections.close_user(user_id) |> killed(user_id)
+        {{:ok, revoke_in_core(state, caller, tokens)}, state}
 
       error ->
         {error, state}
@@ -373,7 +394,13 @@ defmodule Helyx.Hub.Server do
   end
 
   defp serve(request, caller, deadline, state)
-       when elem(request, 0) in [:wake_place, :wake_resumed, :wake_retry, :wake_refused] or
+       when elem(request, 0) in [
+              :wake_place,
+              :wake_reload,
+              :wake_resumed,
+              :wake_retry,
+              :wake_refused
+            ] or
               elem(request, 0) in [:wake_decide, :wake_outcome],
        do: Wake.serve(request, caller, deadline, state)
 
@@ -413,8 +440,30 @@ defmodule Helyx.Hub.Server do
   defp deleted(:ok, key, id, state), do: {:ok, Wake.kill(state, &(Map.fetch!(&1, key) == id))}
   defp deleted(error, _key, _id, state), do: {error, state}
 
-  defp revoked(:ok, token_id, state), do: {:ok, Connections.close_token(state, token_id)}
-  defp revoked(error, _token_id, state), do: {error, state}
+  defp revoked(:ok, token_id, caller, state) do
+    state =
+      state
+      |> Connections.close_token(token_id)
+      |> Wake.kill(&(&1.token == token_id))
+
+    {{:ok, revoke_in_core(state, caller, [token_id])}, state}
+  end
+
+  defp revoked(error, _token_id, _caller, state), do: {error, state}
+
+  defp revoke_in_core(_state, _caller, []), do: nil
+
+  defp revoke_in_core(state, caller, grants) do
+    ref = make_ref()
+
+    _ =
+      Task.Supervisor.start_child(state.wake.sup, fn ->
+        result = Helyx.Sessions.revoke_grants(state.core, grants)
+        send(caller, {ref, result})
+      end)
+
+    ref
+  end
 
   defp touched(:ok, reply, _caller, state), do: {reply, state}
 

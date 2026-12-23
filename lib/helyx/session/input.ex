@@ -2,6 +2,7 @@ defmodule Helyx.Session.Input do
   @moduledoc false
 
   alias Helyx.Message
+  alias Helyx.Session.Limits
 
   @max_text_bytes 4 * 1_048_576
 
@@ -75,18 +76,21 @@ defmodule Helyx.Session.Input do
     do: is_binary(effort) and byte_size(effort) in 1..@max_effort_bytes and String.valid?(effort)
 
   @spec start_options(Helyx.Core.name(), keyword()) ::
-          {:ok, map() | nil, [String.t()] | nil, module() | nil, pos_integer() | nil}
+          {:ok, map() | nil, [String.t()] | nil, module() | nil, pos_integer() | nil,
+           [String.t()] | nil}
           | {:error,
              :invalid_parent
              | :invalid_tools
              | :invalid_model_context
-             | :invalid_max_output_tokens}
+             | :invalid_max_output_tokens
+             | :invalid_providers}
   def start_options(core, opts) do
     with {:ok, parent} <- parent(opts[:parent]),
          {:ok, names} <- tools(opts[:tools]),
          {:ok, model_context} <- model_context(core, opts[:model_context]),
          {:ok, limit} <- max_output_tokens(opts[:max_output_tokens]),
-         do: {:ok, parent, names, model_context, limit}
+         {:ok, providers} <- Limits.validate_providers(opts[:providers]),
+         do: {:ok, parent, names, model_context, limit, providers}
   end
 
   @max_call_id_bytes 256
@@ -122,12 +126,25 @@ defmodule Helyx.Session.Input do
   defp tools(nil), do: {:ok, nil}
 
   defp tools(names) when is_list(names) do
-    if not List.improper?(names) and Enum.all?(names, &is_binary/1),
+    if not List.improper?(names) and Enum.all?(names, &(is_binary(&1) and String.valid?(&1))),
       do: {:ok, names},
       else: {:error, :invalid_tools}
   end
 
   defp tools(_names), do: {:error, :invalid_tools}
+
+  @spec exclude_tools(keyword()) :: {:ok, [String.t()]} | {:error, :invalid_tools}
+  def exclude_tools(opts) do
+    case Keyword.get(opts, :exclude_tools, []) do
+      list when is_list(list) ->
+        if not List.improper?(list) and Enum.all?(list, &(is_binary(&1) and String.valid?(&1))),
+          do: {:ok, list},
+          else: {:error, :invalid_tools}
+
+      _other ->
+        {:error, :invalid_tools}
+    end
+  end
 
   defp model_context(_core, nil), do: {:ok, nil}
 
@@ -150,27 +167,52 @@ defmodule Helyx.Session.Input do
 
   defp max_output_tokens(_limit), do: {:error, :invalid_max_output_tokens}
 
-  def tools(core, only) do
+  def tools(core, only, opts \\ []) do
+    exclude = Keyword.get(opts, :exclude, [])
+    no_sources? = Keyword.get(opts, :no_sources?, false)
     plugins = Helyx.Core.plugins(core, Helyx.Tool)
-    sources = if only, do: [], else: Enum.filter(plugins, &Helyx.Tool.source?/1)
+
+    sources =
+      if only != nil or no_sources?, do: [], else: Enum.filter(plugins, &Helyx.Tool.source?/1)
+
     labelled = for source <- sources, do: {source, %{name: inspect(source)}}
 
     with {:ok, tools} <- Helyx.Tool.specs(core, only),
+         tools = Enum.reject(tools, fn {_mod, spec} -> spec.name in exclude end),
          :ok <- Helyx.Tool.check_available(tools ++ labelled),
          do: {:ok, tools, sources}
   end
 
-  @spec model(Helyx.Core.name(), String.t(), pos_integer() | nil) ::
-          {:ok, {Helyx.ModelRef.t(), module()}} | {:error, Helyx.Session.model_error()}
-  def model(core, string, limit \\ nil) do
+  @spec resolve_model(Helyx.Core.name(), String.t()) ::
+          {:ok,
+           {Helyx.ModelRef.t(),
+            %{module: module(), max_output_tokens?: boolean(), native_tools?: boolean()}}}
+          | {:error, Helyx.Session.model_error()}
+  def resolve_model(core, string) do
     with {:ok, ref} <- Helyx.ModelRef.parse(string),
-         {:ok, provider} <- Helyx.Provider.find(core, ref.provider),
-         :ok <- limit(limit == nil or limit_supported?(core, provider), ref.provider),
-         do: {:ok, {ref, provider}}
+         {:ok, info} <- Helyx.Core.resolve_provider(core, ref.provider),
+         do: {:ok, {ref, info}}
   end
 
-  @spec limit_supported?(Helyx.Core.name(), module()) :: boolean()
-  def limit_supported?(core, provider), do: provider in Helyx.Core.limit_providers(core)
+  @spec model(Helyx.Core.name(), String.t(), Limits.t() | pos_integer() | nil) ::
+          {:ok, {Helyx.ModelRef.t(), module()}} | {:error, Helyx.Session.model_error()}
+  def model(core, string, limits \\ nil)
+
+  def model(core, string, limit) when is_integer(limit),
+    do: model(core, string, %Limits{max_output_tokens: limit})
+
+  def model(core, string, limits) do
+    max_tokens = limits && limits.max_output_tokens
+
+    with {:ok, {ref, info}} <- resolve_model(core, string),
+         :ok <- Limits.check_provider(limits, ref.provider),
+         :ok <- limit(max_tokens == nil or info.max_output_tokens?, ref.provider),
+         :ok <- Limits.check_tools_support(limits, info.native_tools?, ref.provider),
+         do: {:ok, {ref, info.module}}
+  end
+
+  @spec native_tools?(Helyx.Core.name(), module()) :: boolean()
+  def native_tools?(core, provider), do: provider in Helyx.Core.native_tool_providers(core)
 
   @spec limit(boolean(), String.t()) ::
           :ok | {:error, {:max_output_tokens_unsupported, String.t()}}
@@ -178,7 +220,24 @@ defmodule Helyx.Session.Input do
   def limit(false, id), do: {:error, {:max_output_tokens_unsupported, id}}
 
   @spec origin(keyword()) :: {:ok, Message.origin()} | {:error, :invalid_origin}
-  def origin(opts), do: opts |> Keyword.delete(:actor) |> only_origin()
+  def origin(opts), do: opts |> Keyword.drop([:actor, :limits, :grant]) |> only_origin()
+
+  @spec limits(keyword()) :: {:ok, Limits.t() | nil} | {:error, :invalid_limits}
+  def limits(opts), do: Limits.parse(Keyword.get(opts, :limits))
+
+  @spec grant(keyword()) :: {:ok, MapSet.t(String.t())} | {:error, :invalid_grant}
+  def grant(opts) do
+    case Keyword.get(opts, :grant) do
+      nil ->
+        {:ok, MapSet.new()}
+
+      grant when is_binary(grant) and byte_size(grant) > 0 ->
+        if String.valid?(grant), do: {:ok, MapSet.new([grant])}, else: {:error, :invalid_grant}
+
+      _other ->
+        {:error, :invalid_grant}
+    end
+  end
 
   defp only_origin([]), do: {:ok, %{kind: :user, id: nil}}
 

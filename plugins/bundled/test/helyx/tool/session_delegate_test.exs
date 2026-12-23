@@ -288,6 +288,56 @@ defmodule Helyx.Tool.SessionDelegateTest do
     cleanup(ctx, handle)
   end
 
+  test "watcher refuses to wake a parent whose permission mode broadened after delegation",
+       context do
+    child_model = scripted(context, [[gate(context)], ["Child done."]])
+
+    p_model =
+      scripted(context, [
+        [delegate(%{"model" => child_model, "prompt" => "work"})],
+        ["Delegated."],
+        ["Should not run."]
+      ])
+
+    {:ok, parent} =
+      Hub.start_session(context.hub, context.ann,
+        model: p_model,
+        cwd: context.dir,
+        permission_mode: :supervised
+      )
+
+    {:ok, _, _} = Session.subscribe(parent)
+    :ok = Session.prompt(parent, "go")
+    info = launched(collect_until(:turn_end))
+    child_id = info["session_id"]
+    assert_receive {:gated, ^child_id, gate_pid}
+
+    :ok = Session.set_mode(parent, permission_mode: :full_access)
+    send(gate_pid, :go)
+    refute_receive {:helyx_event, %Event{type: :turn_start}}, 150
+
+    # A restricted parent whose tools list includes an uninstalled tool name still wakes normally.
+    p2_model =
+      scripted(context, [
+        [delegate(%{"mode" => "echo", "prompt" => "hello"})],
+        ["Delegated."],
+        ["Woken."]
+      ])
+
+    {:ok, p2} =
+      Hub.start_session(context.hub, context.ann,
+        model: p2_model,
+        cwd: context.dir,
+        tools: ["session_delegate", "not_installed"]
+      )
+
+    {:ok, _, _} = Session.subscribe(p2)
+    :ok = Session.prompt(p2, "go")
+    _ = launched(collect_until(:turn_end))
+    [text] = user_texts(collect_until(:turn_end))
+    assert text =~ "hello"
+  end
+
   defp git!(dir, args) do
     argv = ["-c", "user.name=t", "-c", "user.email=t@t" | args]
     {out, 0} = System.cmd("git", argv, cd: dir, stderr_to_stdout: true)

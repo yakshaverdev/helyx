@@ -23,7 +23,20 @@ defmodule Helyx.Coordinator.DelegateWatcher do
   @ready_ms 10_000
 
   @enforce_keys [:hub, :user, :core, :parent_id, :child_id, :title]
-  defstruct [:hub, :user, :core, :parent_id, :child_id, :title, :ref, :until, last: nil]
+
+  defstruct [
+    :hub,
+    :user,
+    :token,
+    :limits,
+    :core,
+    :parent_id,
+    :child_id,
+    :title,
+    :ref,
+    :until,
+    last: nil
+  ]
 
   @type t :: %__MODULE__{}
 
@@ -177,14 +190,21 @@ defmodule Helyx.Coordinator.DelegateWatcher do
   defp deliver(watch, text) do
     parent = %Session{id: watch.parent_id, core: watch.core}
     params = %{"session" => watch.parent_id, "text" => text}
-    origin = [origin: %{kind: :product, id: "delegate:" <> watch.child_id}]
 
-    with :ok <- Helyx.Hub.authorize(watch.hub, watch.user, "follow_up", params),
+    opts =
+      [origin: %{kind: :product, id: "delegate:" <> watch.child_id}] ++
+        if(watch.token, do: [grant: watch.token], else: []) ++
+        if(watch.limits, do: [limits: watch.limits], else: [])
+
+    with :ok <-
+           Helyx.Hub.authorize(watch.hub, watch.user, "follow_up", params, token: watch.token),
          :ok <-
            Helyx.Send.text(
              parent,
-             &follow_up(&1, text, origin),
-             fn -> Helyx.Hub.resume(watch.hub, watch.user, watch.parent_id) end
+             &follow_up(&1, text, opts),
+             fn ->
+               Helyx.Hub.resume(watch.hub, watch.user, watch.parent_id, token: watch.token)
+             end
            ) do
       :ok
     else

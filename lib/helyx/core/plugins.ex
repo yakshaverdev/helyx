@@ -86,11 +86,24 @@ defmodule Helyx.Core.Plugins do
   @spec limit_providers([module()]) ::
           {:ok, [module()]} | {:error, {:invalid_max_output_tokens, module()}}
   def limit_providers(providers) do
-    Enum.reduce_while(providers, {:ok, []}, fn plugin, {:ok, limited} ->
-      case function_exported?(plugin, :max_output_tokens?, 0) and plugin.max_output_tokens?() do
-        true -> {:cont, {:ok, [plugin | limited]}}
-        false -> {:cont, {:ok, limited}}
-        _other -> {:halt, {:error, {:invalid_max_output_tokens, plugin}}}
+    provider_flag(providers, :max_output_tokens?, false, :invalid_max_output_tokens)
+  end
+
+  @spec native_tool_providers([module()]) ::
+          {:ok, [module()]} | {:error, {:invalid_native_tools, module()}}
+  def native_tool_providers(providers) do
+    provider_flag(providers, :native_tools?, true, :invalid_native_tools)
+  end
+
+  defp provider_flag(providers, callback, default, error_tag) do
+    Enum.reduce_while(providers, {:ok, []}, fn plugin, {:ok, flagged} ->
+      value =
+        if function_exported?(plugin, callback, 0), do: apply(plugin, callback, []), else: default
+
+      case value do
+        true -> {:cont, {:ok, [plugin | flagged]}}
+        false -> {:cont, {:ok, flagged}}
+        _other -> {:halt, {:error, {error_tag, plugin}}}
       end
     end)
   end

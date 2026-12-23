@@ -10,7 +10,16 @@ defmodule Helyx.Session.Server.Wait do
   alias Helyx.Session.Server.{Approvals, Asks, Flow, Records, Settle, State, Steering}
   alias Helyx.Session.Server.{Summary, ToolRuns, TurnInactivity}
 
-  defstruct [:hands, :reply, :turn, :running, :settle, callers: []]
+  defstruct [
+    :hands,
+    :reply,
+    :turn,
+    :running,
+    :settle,
+    :work_limits,
+    grants: MapSet.new(),
+    callers: []
+  ]
 
   @type t :: %__MODULE__{
           hands: :gen_server.request_id() | nil,
@@ -24,6 +33,8 @@ defmodule Helyx.Session.Server.Wait do
             }
             | nil,
           settle: {:due, Helyx.Hook.settle(), map()} | :revoke | reference() | nil,
+          work_limits: Helyx.Session.Limits.t() | nil,
+          grants: MapSet.t(String.t()),
           callers: [GenServer.from()]
         }
 
@@ -37,15 +48,18 @@ defmodule Helyx.Session.Server.Wait do
   @spec finish(
           State.t(),
           {:done, Helyx.Message.stop_reason(), map()} | :aborted | {:error, term()},
-          Flow.provider()
+          Flow.provider(),
+          boolean()
         ) :: State.t()
-  def finish(%State{phase: %{turn: turn} = phase} = state, outcome, provider) do
+  def finish(state, outcome, provider, keep_queue? \\ false)
+
+  def finish(%State{phase: %{turn: turn} = phase} = state, outcome, provider, keep_queue?) do
     TurnInactivity.cancel(turn)
     outcome = with {:error, reason} <- outcome, do: {:error, error_text(reason)}
     kill_prepare(turn)
     state = state |> Asks.finish() |> Summary.stop() |> Records.finish(outcome)
     done? = match?({:done, _stop, _usage}, outcome)
-    state = Steering.end_turn(state, turn.id, done?)
+    state = Steering.end_turn(state, turn.id, done? or keep_queue?)
 
     state =
       if match?(%Flow.Up{}, provider),
@@ -58,12 +72,7 @@ defmodule Helyx.Session.Server.Wait do
     state = if running?, do: state, else: emit(state, :turn_end, data)
     chains? = turn.approval_chains.running != %{}
 
-    hands =
-      cond do
-        !done? -> Hands.request_revoke(state.hands, turn.id)
-        running? or chains? -> Hands.request_cancel(state.hands, turn.id)
-        true -> nil
-      end
+    hands = end_hands(state.hands, turn.id, done?, running? or chains?)
 
     wait = if outcome == :aborted, do: interrupt(state, phase, provider), else: %__MODULE__{}
 
@@ -71,10 +80,21 @@ defmodule Helyx.Session.Server.Wait do
       if running?,
         do: %{data: data, started_ms: turn.started_ms, ui_blocks: state.phase.turn.ui_blocks}
 
-    wait = %{wait | hands: hands, turn: turn.id, running: running}
+    wait = %{
+      wait
+      | hands: hands,
+        turn: turn.id,
+        running: running,
+        work_limits: turn.work_limits,
+        grants: turn.grants
+    }
 
     Settle.finish(%{state | phase: %Flow.Waiting{wait: wait, provider: provider}}, turn, outcome)
   end
+
+  defp end_hands(hands, turn_id, false, _busy?), do: Hands.request_revoke(hands, turn_id)
+  defp end_hands(hands, turn_id, true, true), do: Hands.request_cancel(hands, turn_id)
+  defp end_hands(_hands, _turn_id, true, false), do: nil
 
   # Keep turn visible in snapshots while turn_end waits for hands cleanup.
   @spec snapshot_turn(:idle | t()) :: Helyx.Session.Snapshot.turn() | nil

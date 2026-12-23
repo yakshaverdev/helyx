@@ -64,8 +64,12 @@ defmodule Helyx.Hub do
   @doc "Removes a user with its tokens and records. The default owner stays."
   @spec remove_user(hub(), String.t()) ::
           :ok | {:error, :unknown_user | :default_owner | :busy | :timeout | :failed}
-  def remove_user(hub, user_id) when is_binary(user_id),
-    do: call(hub, {:remove_user, user_id})
+  def remove_user(hub, user_id) when is_binary(user_id) do
+    case call(hub, {:remove_user, user_id}) do
+      {:ok, ref} -> await_revoke(ref)
+      other -> other
+    end
+  end
 
   @doc "Every user of the Hub, by name."
   @spec users(hub()) :: {:ok, [user()]} | {:error, :busy | :failed}
@@ -90,8 +94,24 @@ defmodule Helyx.Hub do
   @doc "Revokes a token of any user."
   @spec revoke_token(hub(), String.t()) ::
           :ok | {:error, :unknown_token | :busy | :timeout | :failed}
-  def revoke_token(hub, token_id) when is_binary(token_id),
-    do: call(hub, {:revoke_token, token_id})
+  def revoke_token(hub, token_id) when is_binary(token_id) do
+    case call(hub, {:revoke_token, token_id}) do
+      {:ok, ref} -> await_revoke(ref)
+      other -> other
+    end
+  end
+
+  @doc false
+  @spec await_revoke(reference() | nil) :: :ok | {:error, :timeout}
+  def await_revoke(nil), do: :ok
+
+  def await_revoke(ref) when is_reference(ref) do
+    receive do
+      {^ref, result} -> result
+    after
+      @call_ms -> {:error, :timeout}
+    end
+  end
 
   @doc "The most peers that a Hub stores."
   @spec max_peers() :: pos_integer()
@@ -135,7 +155,7 @@ defmodule Helyx.Hub do
   Saves a prompt that Hub sends to a session of `user_id` at a scheduled time,
   using the wire params map of `hub.schedules.create`.
   """
-  @spec schedule(hub(), String.t(), map()) ::
+  @spec schedule(hub(), String.t(), map(), keyword()) ::
           {:ok, map()}
           | {:error,
              :bad_params
@@ -147,9 +167,16 @@ defmodule Helyx.Hub do
              | :busy
              | :timeout
              | :failed}
-  def schedule(hub, user_id, params) when is_binary(user_id) and is_map(params) do
+  def schedule(hub, user_id, params, opts \\ [])
+      when is_binary(user_id) and is_map(params) and is_list(opts) do
     with {:ok, config} <- call(hub, :authority),
-         do: Helyx.Hub.Access.Schedules.schedule(Map.put(config, :hub, hub), user_id, params)
+         do:
+           Helyx.Hub.Access.Schedules.schedule(
+             Map.put(config, :hub, hub),
+             user_id,
+             params,
+             Keyword.get(opts, :token)
+           )
   end
 
   @doc "Creates an event subscription; the reply holds its secret once."
@@ -230,10 +257,12 @@ defmodule Helyx.Hub do
   missing, `{:error, :unknown_user}` if the user no longer exists, and
   `{:error, :timeout}` on a Hub call exit.
   """
-  @spec resume(hub(), String.t(), String.t()) :: {:ok, Helyx.Session.t()} | {:error, term()}
-  def resume(hub, user_id, session_id)
-      when is_binary(user_id) and is_binary(session_id) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.resume(arg, user_id, session_id)
+  @spec resume(hub(), String.t(), String.t(), keyword()) ::
+          {:ok, Helyx.Session.t()} | {:error, term()}
+  def resume(hub, user_id, session_id, opts \\ [])
+      when is_binary(user_id) and is_binary(session_id) and is_list(opts) do
+    with {:ok, arg} <- api_arg(hub),
+         do: Helyx.Hub.Api.resume(arg, user_id, session_id, Keyword.get(opts, :token))
   end
 
   @doc """
@@ -244,11 +273,13 @@ defmodule Helyx.Hub do
   record). Returns `:ok`, `:session_not_found` when unreadable/missing, or
   `:forbidden` when readable but not owned.
   """
-  @spec authorize(hub(), String.t(), String.t(), map()) ::
+  @spec authorize(hub(), String.t(), String.t(), map(), keyword()) ::
           :ok
           | {:error, :session_not_found | :forbidden | :unknown_user | :busy | :timeout | :failed}
-  def authorize(hub, user_id, op, params) when is_binary(user_id) and is_map(params) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.authorize(arg, user_id, op, params)
+  def authorize(hub, user_id, op, params, opts \\ [])
+      when is_binary(user_id) and is_map(params) and is_list(opts) do
+    with {:ok, arg} <- api_arg(hub),
+         do: Helyx.Hub.Api.authorize(arg, user_id, op, params, Keyword.get(opts, :token))
   end
 
   @doc """

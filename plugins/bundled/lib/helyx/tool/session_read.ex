@@ -110,7 +110,12 @@ defmodule Helyx.Tool.SessionRead do
       "Answer the question from the transcript of a session below. Give only the answer.\n\n" <>
         "Question: " <> question <> "\n\nTranscript:\n\n" <> text
 
-    case Helyx.Subagent.run(env.context, cwd, [], prompt) do
+    tools_spec =
+      if env.context.tools_restricted?,
+        do: [],
+        else: {:exclude, env.context.tools}
+
+    case Helyx.Subagent.run(env.context, cwd, tools_spec, prompt) do
       {:error, {:start, reason}} ->
         {:error, "session_read: the helper agent did not start: " <> Coordinator.text(reason)}
 
