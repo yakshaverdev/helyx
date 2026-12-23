@@ -53,7 +53,7 @@ defmodule Helyx.HarnessIO.ACP do
         resume: HarnessIO.resumable(opts[:resume_id], args),
         permission: Keyword.get(opts, :permission_mode, :full_access),
         plan?: opts[:interaction_mode] == :plan,
-        servers: servers(opts[:core], tools)
+        servers: MCPServer.http_servers(opts[:core], tools)
       }
 
       state = HarnessIO.launch(exe, args, state.cwd, struct!(state, options))
@@ -71,17 +71,6 @@ defmodule Helyx.HarnessIO.ACP do
       clientCapabilities: %{fs: %{readTextFile: false, writeTextFile: false}, terminal: false},
       clientInfo: %{name: "helyx", version: "0"}
     }
-  end
-
-  defp servers(core, tools) do
-    case MCPServer.grant(core, tools) do
-      {:ok, url, token} ->
-        header = %{name: "Authorization", value: "Bearer " <> token}
-        [%{type: "http", name: MCPServer.server(), url: url, headers: [header]}]
-
-      :none ->
-        []
-    end
   end
 
   # Receive only port messages until the session opens, so other messages stay queued.

@@ -2,7 +2,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
-  import Helyx.Test.Idle, only: [monitor: 1, start: 2, watch: 1, watch: 2]
+  import Helyx.Test.Idle, only: [monitor: 1, set_idle: 2, start: 2, watch: 1, watch: 2]
   import Helyx.Test.SessionCase
 
   alias Helyx.{Event, Message, Session, Sessions}
@@ -69,8 +69,10 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     end
   end
 
-  defp inactivity_core(plugins, dir, turn_ms, idle_ms) do
-    start_core(plugins, sessions_dir: dir, turn_inactivity_ms: turn_ms, idle_stop_ms: idle_ms)
+  # Arm `:idle_stop_ms` per session after `watch/2` subscribes so startup/resume
+  # never races idle unload on loaded runners (`Helyx.Test.Idle`).
+  defp inactivity_core(plugins, dir, turn_ms) do
+    start_core(plugins, sessions_dir: dir, turn_inactivity_ms: turn_ms)
   end
 
   defp stop_watch(watcher) do
@@ -83,6 +85,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     {:ok, session} = start(core, model: model, provider_opts: [notify: self()])
     session_mon = monitor(session)
     watchers = Enum.map(watcher_opts, &watch(session, &1))
+    set_idle(session, 80)
     :ok = Session.prompt(session, "go")
     assert_receive {:provider_pid, provider_pid}, wait_ms()
     {session, session_mon, provider_pid, Process.monitor(provider_pid), watchers}
@@ -139,7 +142,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
 
   test "attending subscribers suppress inactivity; detaching stops silent turn and unloads",
        %{tmp_dir: dir} do
-    core = inactivity_core([SilentProvider], dir, 100, 80)
+    core = inactivity_core([SilentProvider], dir, 100)
 
     # Default (attends: true) subscriber suppresses inactivity; detaching terminates and unloads.
     {session, session_mon, provider_pid, provider_ref, [watcher]} =
@@ -170,7 +173,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
 
   test "streaming deltas and accepted steering each reset the inactivity timer",
        %{tmp_dir: dir} do
-    core = inactivity_core([SilentProvider], dir, 600, 80)
+    core = inactivity_core([SilentProvider], dir, 600)
 
     cases = [
       {:delta, "silent/drip", "1-2-3-4-5-6-7-8-"},
@@ -181,10 +184,11 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
   end
 
   test "does not arm the inactivity timer while an ask is open", %{tmp_dir: dir} do
-    core = inactivity_core([Helyx.Test.Provider, Helyx.Test.Tool.Ask], dir, 100, 50)
+    core = inactivity_core([Helyx.Test.Provider, Helyx.Test.Tool.Ask], dir, 100)
     {:ok, session} = start(core, model: "test/ask")
     {session_pid, session_ref} = monitor(session)
     watcher = watch(session, answers: true)
+    set_idle(session, 50)
 
     :ok = Session.prompt(session, "go")
     assert %Event{data: %{ask_id: ask_id}} = List.last(collect_until(:ask))
@@ -201,10 +205,11 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
   end
 
   test "terminates an unattended hung summary on turn inactivity", %{tmp_dir: dir} do
-    core = inactivity_core([SummaryProvider, SummaryPlugin], dir, 120, 80)
+    core = inactivity_core([SummaryProvider, SummaryPlugin], dir, 120)
     {:ok, session} = start(core, model: "sum/m")
     session_mon = monitor(session)
     watcher = watch(session)
+    set_idle(session, 80)
 
     :ok = Session.prompt(session, "summarize:hang")
     stop_watch(watcher)
@@ -221,11 +226,12 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
 
   test "summary streaming output past the inactivity interval resets the timer and completes",
        %{tmp_dir: dir} do
-    core = inactivity_core([DripSummaryProvider, SummaryPlugin], dir, 600, 80)
+    core = inactivity_core([DripSummaryProvider, SummaryPlugin], dir, 600)
     Process.register(self(), :"drip_#{core}")
     {:ok, session} = start(core, model: "drip/m")
     {session_pid, session_ref} = session_mon = monitor(session)
     watcher = watch(session)
+    set_idle(session, 80)
 
     :ok = Session.prompt(session, "summarize:drip")
     assert_receive {:summary_stream, stream_pid}, wait_ms()

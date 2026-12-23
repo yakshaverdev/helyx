@@ -57,6 +57,20 @@ defmodule Helyx.MCPServer do
     :exit, _reason -> :none
   end
 
+  # Call from the provider process: the underlying grant binds to `self()`.
+  @doc false
+  @spec http_servers(Helyx.Core.name() | nil, [Helyx.Tool.spec()]) :: [map()]
+  def http_servers(core, tools) do
+    case grant(core, tools) do
+      {:ok, url, token} ->
+        header = %{name: "Authorization", value: "Bearer " <> token}
+        [%{type: "http", name: @server, url: url, headers: [header]}]
+
+      :none ->
+        []
+    end
+  end
+
   @impl GenServer
   def init({core, url}) do
     table = name(core)
