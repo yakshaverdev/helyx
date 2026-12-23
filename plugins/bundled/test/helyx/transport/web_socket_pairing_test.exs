@@ -1,52 +1,51 @@
 defmodule Helyx.Transport.WebSocket.PairingTest do
-  # The links, the pairing operations, and the two handshakes
-  # (`docs/features/pairing.md`).
+  # The links, the pairing operations, and the two handshakes (`docs/features/pairing.md`).
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
 
   alias Helyx.Hub
   alias Helyx.Provider.Fake
-  alias Helyx.Test.TlsClient
-  alias Helyx.Test.WireClient
+  alias Helyx.Test.{Events, TlsClient, WireClient}
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.{Pairing, TLS}
 
   @moduletag :tmp_dir
 
   @token "secret"
+  @test_pin "sha256:test"
+  @mac %{"kind" => "client", "name" => "mac"}
 
-  defp serve(context, opts \\ []) do
+  defp start_core(id \\ :core) do
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: id)
+    core
+  end
+
+  defp start_hub(context) do
+    core = start_core()
+    hub_spec = {Hub, core: core, default_owner: "owner", server_token: fn -> @token end}
+    hub = start_supervised!(Supervisor.child_spec(hub_spec, id: :hub))
+    Map.merge(context, %{core: core, hub: hub})
+  end
+
+  defp serve(context) do
+    context = start_hub(context)
     {:ok, tls} = TLS.ensure(context.tmp_dir)
-
-    hub =
-      start_supervised!(
-        Supervisor.child_spec(
-          {Hub, core: core, default_owner: "owner", server_token: fn -> @token end},
-          id: :hub
-        )
-      )
-
     public = [ip: {127, 0, 0, 1}, port: 0, address: "127.0.0.1:0"]
 
     transport =
       start_supervised!(
         {WebSocket,
-         [
-           core: core,
-           port: 0,
-           authority: Hub.authority(hub),
-           public: public,
-           tls: tls,
-           pairing: hub
-         ] ++ opts}
+         core: context.core,
+         port: 0,
+         authority: Hub.authority(context.hub),
+         public: public,
+         tls: tls,
+         pairing: context.hub}
       )
 
     Map.merge(context, %{
-      core: core,
-      hub: hub,
       tls: tls,
       transport: transport,
       port: WebSocket.public_port(transport),
@@ -54,155 +53,139 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
     })
   end
 
+  defp start_pairing(context, opts \\ []) do
+    defaults = [hub: context.hub, address: "127.0.0.1:0", pin: @test_pin, clock: fn -> 0 end]
+    {:ok, pairing} = Pairing.start_link(Keyword.merge(defaults, opts))
+    pairing
+  end
+
+  defp req(socket, id, op, params \\ %{}), do: WireClient.request(socket, id, op, params)
+
   # A pairing link over the loopback listener, with the server token.
   defp link(context, name \\ "mac") do
     socket = WireClient.open(context.loop, @token)
 
     %{"ok" => true, "result" => %{"link" => link, "expires_ms" => expires_ms}} =
-      WireClient.request(socket, "1", "pair.create", %{"kind" => "client", "name" => name})
+      req(socket, "1", "pair.create", %{"kind" => "client", "name" => name})
 
     :gen_tcp.close(socket)
     {link, expires_ms}
   end
 
-  defp link_parts(link) do
-    "helyx-pair:1:" <> encoded = link
-    JSON.decode!(Base.url_decode64!(encoded, padding: false))
-  end
+  defp link_parts("helyx-pair:1:" <> encoded),
+    do: JSON.decode!(Base.url_decode64!(encoded, padding: false))
 
   defp key_pair, do: :crypto.generate_key(:eddsa, :ed25519)
+
+  defp sign(private_key, bytes),
+    do: Base.encode64(:crypto.sign(:eddsa, :none, bytes, [private_key, :ed25519]))
+
+  defp hello_frame(fields),
+    do: Map.merge(%{"type" => "hello", "protocol" => WebSocket.protocol()}, fields)
 
   defp pair_hello(nonce, link, keys \\ nil) do
     keys = keys || key_pair()
     {public_key, private_key} = keys
-    parts = link_parts(link)
-    token = parts["t"]
-    nonce_bytes = Base.decode64!(nonce)
-    text = Pairing.signature_text(parts["p"], parts["k"], parts["n"], nonce_bytes)
+    %{"p" => pin, "k" => kind, "n" => name, "t" => token} = link_parts(link)
+    text = Pairing.signature_text(pin, kind, name, Base.decode64!(nonce))
 
-    hello = %{
-      "type" => "hello",
-      "protocol" => WebSocket.protocol(),
-      "role" => parts["k"],
-      "client" => parts["n"],
-      "pair" => %{
-        "proof" =>
-          Base.encode64(:crypto.mac(:hmac, :sha256, :crypto.hash(:sha256, token), nonce_bytes)),
-        "public_key" => Base.encode64(public_key),
-        "signature" => Base.encode64(:crypto.sign(:eddsa, :none, text, [private_key, :ed25519]))
-      }
-    }
+    hello =
+      hello_frame(%{
+        "role" => kind,
+        "client" => name,
+        "pair" => %{
+          "proof" => WireClient.proof(nonce, token),
+          "public_key" => Base.encode64(public_key),
+          "signature" => sign(private_key, text)
+        }
+      })
 
     {hello, keys}
   end
 
-  # A pairing hello of a link, for one connection.
-  defp hello(link) do
-    fn nonce ->
-      {hello, _keys} = pair_hello(nonce, link)
-      hello
-    end
+  defp signature_hello(nonce, pin, {_public_key, private_key}, name) do
+    text = Pairing.signature_text(pin, "client", name, Base.decode64!(nonce))
+    hello_frame(%{"role" => "client", "client" => name, "signature" => sign(private_key, text)})
   end
 
-  defp signature_hello(nonce, pin, {_public_key, private_key}, name) do
-    nonce_bytes = Base.decode64!(nonce)
-    text = Pairing.signature_text(pin, "client", name, nonce_bytes)
+  # A pairing over TLS, its welcome, and the keys that paired.
+  defp pair(context, link) do
+    keys = key_pair()
 
-    %{
-      "type" => "hello",
-      "protocol" => WebSocket.protocol(),
-      "role" => "client",
-      "client" => name,
-      "signature" => Base.encode64(:crypto.sign(:eddsa, :none, text, [private_key, :ed25519]))
-    }
+    {socket, reply} =
+      TlsClient.open(context.port, context.tls.pin, fn nonce ->
+        elem(pair_hello(nonce, link, keys), 0)
+      end)
+
+    {socket, reply, keys}
+  end
+
+  defp direct_hello(link) do
+    nonce = :crypto.strong_rand_bytes(32)
+    {hello, _keys} = pair_hello(Base.encode64(nonce), link)
+    {nonce, hello}
   end
 
   describe "the pairing operations on the loopback listener" do
     setup context, do: serve(context)
 
-    test "a link carries the address, the token, the pin, the kind, and the name",
-         %{tls: tls} = context do
-      {link, expires_ms} = link(context)
-
+    test "link payload, pair.list, and idempotent pair.revoke lifecycle", context do
+      {link1, expires_ms} = link(context)
       assert expires_ms == Pairing.link_ms()
 
       assert %{"a" => "127.0.0.1:0", "p" => pin, "k" => "client", "n" => "mac", "t" => token} =
-               link_parts(link)
+               link_parts(link1)
 
-      assert pin == tls.pin
+      assert pin == context.tls.pin
       assert String.length(token) == 43
-    end
-
-    test "pair.list shows the peer after the pairing, and pair.revoke closes it", context do
-      {link, _expires} = link(context)
-      peer = TlsClient.open(context.port, context.tls.pin, hello(link))
-
-      {_socket, {:frame, %{"type" => "welcome"}}} = peer
 
       socket = WireClient.open(context.loop, @token)
+      {peer1, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link1)
 
-      %{"ok" => true, "result" => %{"peers" => [peer_row]}} =
-        WireClient.request(socket, "2", "pair.list", %{})
+      assert %{"ok" => true, "result" => %{"peers" => [peer]}} = req(socket, "1", "pair.list")
+      assert %{"kind" => "client", "name" => "mac", "connected" => true} = peer
+      assert %{"ok" => true, "result" => res} = req(socket, "2", "pair.revoke", @mac)
+      assert res == %{}
+      assert %{"ok" => true, "result" => %{"peers" => []}} = req(socket, "3", "pair.list")
+      assert {:close, 4401} = TlsClient.until_close(peer1)
+      :ssl.close(peer1)
 
-      assert %{"kind" => "client", "name" => "mac", "connected" => true} = peer_row
-
-      assert %{"ok" => true, "result" => %{}} =
-               WireClient.request(socket, "3", "pair.revoke", %{
-                 "kind" => "client",
-                 "name" => "mac"
-               })
-
-      assert %{"ok" => true, "result" => %{"peers" => []}} =
-               WireClient.request(socket, "4", "pair.list", %{})
-
-      assert {:close, 4401} = TlsClient.until_close(elem(peer, 0))
-      :gen_tcp.close(socket)
-    end
-
-    test "pair.revoke closes a connection whose row is gone", context do
-      {link, _expires} = link(context)
-
-      {peer, {:frame, %{"type" => "welcome"}}} =
-        TlsClient.open(context.port, context.tls.pin, hello(link))
-
-      # The operator path deletes the row and does not own the connection.
+      # Operator path deletes the Hub row without owning the socket; pair.revoke still closes it.
+      {link2, _expires} = link(context)
+      {peer2, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link2)
       assert :ok = Hub.revoke_peer(context.hub, "client", "mac")
-
-      socket = WireClient.open(context.loop, @token)
-
-      assert %{"ok" => true, "result" => %{}} =
-               WireClient.request(socket, "1", "pair.revoke", %{
-                 "kind" => "client",
-                 "name" => "mac"
-               })
-
-      assert {:close, 4401} = TlsClient.until_close(peer)
+      assert %{"ok" => true, "result" => res} = req(socket, "4", "pair.revoke", @mac)
+      assert res == %{}
+      assert {:close, 4401} = TlsClient.until_close(peer2)
+      :ssl.close(peer2)
       :gen_tcp.close(socket)
     end
 
-    test "pair.create with a bad name or kind (including retired hands) answers bad_params",
-         context do
+    test "pair.create and pair.revoke reject invalid params (including retired hands)", context do
       socket = WireClient.open(context.loop, @token)
 
-      for params <- [
-            %{"kind" => "client", "name" => "Mac"},
-            %{"kind" => "client", "name" => "maç"},
-            %{"kind" => "client", "name" => String.duplicate("a", 65)},
-            %{"kind" => "hands", "name" => "mac"},
-            %{"kind" => "robot", "name" => "mac"},
-            %{"kind" => "client", "name" => "mac", "extra" => true}
+      for {op, params} <- [
+            {"pair.create", %{"kind" => "client", "name" => "Mac"}},
+            {"pair.create", %{"kind" => "client", "name" => "maç"}},
+            {"pair.create", %{"kind" => "client", "name" => String.duplicate("a", 65)}},
+            {"pair.create", %{"kind" => "hands", "name" => "mac"}},
+            {"pair.create", %{"kind" => "robot", "name" => "mac"}},
+            {"pair.create", Map.put(@mac, "extra", true)},
+            {"pair.revoke", %{"kind" => 1, "name" => 2}},
+            {"pair.revoke", %{"kind" => "client", "name" => 2}},
+            {"pair.revoke", %{"kind" => "hands", "name" => "mac"}}
           ] do
         assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
-                 WireClient.request(socket, "1", "pair.create", params)
+                 req(socket, "1", op, params)
       end
 
-      # A name of 64 bytes is the longest that fits.
-      assert %{"ok" => true, "result" => %{"link" => _link}} =
-               WireClient.request(socket, "2", "pair.create", %{
-                 "kind" => "client",
-                 "name" => String.duplicate("a", 64)
-               })
+      # 64 bytes is the longest valid name; pairing and listeners still serve after bad_params.
+      max_name = String.duplicate("a", 64)
 
+      assert %{"ok" => true, "result" => %{"link" => _link}} =
+               req(socket, "2", "pair.create", %{"kind" => "client", "name" => max_name})
+
+      assert %{"ok" => true} = req(socket, "3", "sessions.live")
       :gen_tcp.close(socket)
     end
 
@@ -220,26 +203,29 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       end
 
       socket = WireClient.open(context.loop, @token)
-
-      assert %{"ok" => true, "result" => %{"peers" => []}} =
-               WireClient.request(socket, "1", "pair.list", %{})
+      assert %{"ok" => true, "result" => %{"peers" => []}} = req(socket, "1", "pair.list")
 
       {client_link, _expires} = link(context, "laptop")
       {peer, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, client_link)
-
-      assert %{
-               "ok" => true,
-               "result" => %{"peers" => [%{"kind" => "client", "name" => "laptop"}]}
-             } =
-               WireClient.request(socket, "2", "pair.list", %{})
+      assert %{"ok" => true, "result" => %{"peers" => [row]}} = req(socket, "2", "pair.list")
+      assert %{"kind" => "client", "name" => "laptop"} = row
 
       :ssl.close(peer)
       :gen_tcp.close(socket)
     end
 
-    test "the public gate takes no place of the loopback listener", context do
-      # Fill the public gate with upgrades that send no `hello`: each holds
-      # its place until the hello wait ends.
+    test "each listener has its own connection gate and public saturation spares loopback",
+         context do
+      {:transport, inner, :supervisor, _} =
+        List.keyfind(Supervisor.which_children(context.transport), :transport, 0)
+
+      children = Supervisor.which_children(inner)
+      {_, loop_gate, :worker, _} = List.keyfind(children, Helyx.Transport.WebSocket.Gate, 0)
+      {_, public_gate, :worker, _} = List.keyfind(children, :public_gate, 0)
+      assert loop_gate != public_gate
+      assert WebSocket.max_connections() == 64
+
+      # Fill the public gate with upgrades that send no `hello`; loopback must stay open.
       public =
         for _ <- 1..WebSocket.max_connections() do
           {:ok, socket} = TlsClient.upgrade(context.port, context.tls.pin)
@@ -247,116 +233,62 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
         end
 
       loop = WireClient.open(context.loop, @token)
-      assert %{"ok" => true} = WireClient.request(loop, "1", "sessions.live", %{})
+      assert %{"ok" => true} = req(loop, "1", "sessions.live")
       :gen_tcp.close(loop)
       Enum.each(public, &:ssl.close/1)
     end
 
-    test "pair.revoke with a kind or name that is not valid is bad_params", context do
-      socket = WireClient.open(context.loop, @token)
-
-      for params <- [
-            %{"kind" => 1, "name" => 2},
-            %{"kind" => "client", "name" => 2},
-            %{"kind" => "hands", "name" => "mac"}
-          ] do
-        assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
-                 WireClient.request(socket, "1", "pair.revoke", params)
-      end
-
-      # The pairing process and both listeners still serve.
-      assert %{"ok" => true} = WireClient.request(socket, "2", "sessions.live", %{})
-      :gen_tcp.close(socket)
-    end
-
-    test "a server with no public listener answers no_public_listener", _context do
-      core = :"core_#{System.unique_integer([:positive])}"
-      start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :plain_core)
-      plain = start_supervised!({WebSocket, core: core, port: 0, token: @token}, id: :plain)
-      socket = WireClient.open(WebSocket.port(plain), @token)
-
-      assert %{"ok" => false, "error" => %{"code" => "no_public_listener"}} =
-               WireClient.request(socket, "1", "pair.create", %{
-                 "kind" => "client",
-                 "name" => "mac"
-               })
-
-      assert %{"ok" => false, "error" => %{"code" => "no_public_listener"}} =
-               WireClient.request(socket, "2", "pair.list", %{})
-
-      :gen_tcp.close(socket)
-    end
-
-    test "a Hub user token on the loopback listener cannot pair", %{tmp_dir: dir} do
-      core = :"core_#{System.unique_integer([:positive])}"
-      start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :auth_core)
-      {:ok, tls} = TLS.ensure(Path.join(dir, "auth"))
-
-      hub =
-        start_supervised!(
-          Supervisor.child_spec(
-            {Hub, core: core, default_owner: "owner", server_token: fn -> "server" end},
-            id: :auth_hub
-          )
-        )
-
-      {:ok, user} = Hub.add_user(hub, "ann")
-      {:ok, token} = Hub.create_token(hub, user.id, "phone")
+    test "a Hub user token on the loopback listener cannot pair", context do
+      {:ok, user} = Hub.add_user(context.hub, "ann")
+      {:ok, token} = Hub.create_token(context.hub, user.id, "phone")
       token_id = token |> String.split(".") |> hd()
 
-      transport =
-        start_supervised!(
-          {WebSocket,
-           core: core,
-           port: 0,
-           authority: Hub.authority(hub),
-           public: [ip: {127, 0, 0, 1}, port: 0, address: "127.0.0.1:0"],
-           tls: tls,
-           pairing: hub},
-          id: :auth_transport
-        )
-
-      port = WebSocket.port(transport)
-
-      {:ok, socket} = WireClient.upgrade(port)
+      {:ok, socket} = WireClient.upgrade(context.loop)
       nonce = WireClient.challenge(socket)
-
-      WireClient.send_frame(
-        socket,
-        Map.merge(WireClient.hello(nonce, token), %{"token" => token_id})
-      )
-
+      WireClient.send_frame(socket, Map.put(WireClient.hello(nonce, token), "token", token_id))
       assert {:frame, %{"type" => "welcome"}} = WireClient.recv(socket)
 
       assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
-               WireClient.request(socket, "1", "pair.create", %{
-                 "kind" => "client",
-                 "name" => "mac"
-               })
+               req(socket, "1", "pair.create", @mac)
 
       :gen_tcp.close(socket)
 
-      server = WireClient.open(port, "server")
+      server = WireClient.open(context.loop, @token)
 
       assert %{"ok" => true, "result" => %{"link" => _link}} =
-               WireClient.request(server, "2", "pair.create", %{
-                 "kind" => "client",
-                 "name" => "mac"
-               })
+               req(server, "2", "pair.create", @mac)
 
       :gen_tcp.close(server)
+    end
+
+    test "a server with no public listener answers no_public_listener", _context do
+      core = start_core(:plain_core)
+      plain = start_supervised!({WebSocket, core: core, port: 0, token: @token}, id: :plain)
+      socket = WireClient.open(WebSocket.port(plain), @token)
+
+      for {op, params} <- [{"pair.create", @mac}, {"pair.list", %{}}] do
+        assert %{"ok" => false, "error" => %{"code" => "no_public_listener"}} =
+                 req(socket, "1", op, params)
+      end
+
+      :gen_tcp.close(socket)
     end
   end
 
   describe "the pairing handshake on the public listener" do
     setup context, do: serve(context)
 
-    test "a pairing, then a second connection with the key alone", %{tls: tls} = context do
+    test "a pairing, then a second connection with the key alone, and pair.create is unknown_op",
+         %{tls: tls} = context do
       {link, _expires} = link(context)
       {socket, reply, keys} = pair(context, link)
       assert {:frame, %{"type" => "welcome"}} = reply
-
       assert %{"ok" => true} = TlsClient.request(socket, "1", "sessions.live", %{})
+
+      # Pairing ops are loopback-only; the public listener must reject them.
+      assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
+               TlsClient.request(socket, "2", "pair.create", @mac)
+
       :ssl.close(socket)
 
       {second, reply} =
@@ -365,82 +297,68 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
         end)
 
       assert {:frame, %{"type" => "welcome"}} = reply
-      assert %{"ok" => true} = TlsClient.request(second, "2", "sessions.live", %{})
+      assert %{"ok" => true} = TlsClient.request(second, "3", "sessions.live", %{})
       :ssl.close(second)
     end
 
-    test "a wrong signature closes with 4401", %{tls: tls} = context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link)
-      :ssl.close(socket)
-
-      {_public, private} = key_pair()
-
-      {other, reply} =
-        TlsClient.open(context.port, tls.pin, fn nonce ->
-          signature_hello(nonce, tls.pin, {nil, private}, "mac")
-        end)
-
-      assert {:close, 4401} = reply
-      _ = other
-    end
-
-    test "a signature over the nonce alone is refused", %{tls: tls} = context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, keys} = pair(context, link)
-      :ssl.close(socket)
-      {_public, private} = keys
-
-      {_other, reply} =
-        TlsClient.open(context.port, tls.pin, fn nonce ->
-          %{
-            "type" => "hello",
-            "protocol" => WebSocket.protocol(),
-            "role" => "client",
-            "client" => "mac",
-            "signature" =>
-              Base.encode64(
-                :crypto.sign(:eddsa, :none, Base.decode64!(nonce), [private, :ed25519])
-              )
-          }
-        end)
-
-      assert {:close, 4401} = reply
-    end
-
-    test "a signature for another name is refused", %{tls: tls} = context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, keys} = pair(context, link)
-      :ssl.close(socket)
-
-      {_other, reply} =
-        TlsClient.open(context.port, tls.pin, fn nonce ->
-          signature_hello(nonce, tls.pin, keys, "other")
-        end)
-
-      assert {:close, 4401} = reply
-    end
-
-    test "a used link closes with 4401", %{tls: tls} = context do
-      {link, _expires} = link(context)
-      {socket, {:frame, %{"type" => "welcome"}}, _keys} = pair(context, link)
-      :ssl.close(socket)
-
-      {_other, reply} = TlsClient.open(context.port, tls.pin, hello(link))
-      assert {:close, 4401} = reply
-    end
-
-    test "a pairing with a public key that is not 32 bytes closes with 4401",
+    test "invalid pairing keys, bad signatures, wrong names, and reused links close with 4401",
          %{tls: tls} = context do
       {link, _expires} = link(context)
+      other_keys = key_pair()
 
-      {_socket, reply} =
-        TlsClient.open(context.port, tls.pin, fn nonce ->
-          {hello, _keys} = pair_hello(nonce, link)
-          put_in(hello, ["pair", "public_key"], Base.encode64(<<1, 2, 3>>))
-        end)
+      # Bad key, wrong proof, and wrong signature are rejected without consuming the link.
+      pre_pair_cases = [
+        {:bad_public_key,
+         fn nonce ->
+           {hello, _keys} = pair_hello(nonce, link)
+           put_in(hello, ["pair", "public_key"], Base.encode64(<<1, 2, 3>>))
+         end},
+        {:wrong_proof,
+         fn nonce ->
+           {hello, _keys} = pair_hello(nonce, link)
+           put_in(hello, ["pair", "proof"], WireClient.proof(nonce, "wrong"))
+         end},
+        {:wrong_initial_signature,
+         fn nonce ->
+           {hello, _keys} = pair_hello(nonce, link)
+           {_pub, other_priv} = other_keys
+           put_in(hello, ["signature"], sign(other_priv, Base.decode64!(nonce)))
+         end}
+      ]
 
-      assert {:close, 4401} = reply
+      for {label, build_hello} <- pre_pair_cases do
+        {sock, reply} = TlsClient.open(context.port, tls.pin, build_hello)
+        assert reply == {:close, 4401}, "expected 4401 for #{label}"
+        :ssl.close(sock)
+      end
+
+      {socket, {:frame, %{"type" => "welcome"}}, keys} = pair(context, link)
+      :ssl.close(socket)
+
+      {_public, private} = keys
+
+      nonce_only_hello = fn nonce ->
+        hello_frame(%{
+          "role" => "client",
+          "client" => "mac",
+          "signature" => sign(private, Base.decode64!(nonce))
+        })
+      end
+
+      # Reconnect must sign domain-separated signature_text with the paired key and name;
+      # a consumed link cannot be replayed.
+      cases = [
+        {:wrong_key, fn nonce -> signature_hello(nonce, tls.pin, other_keys, "mac") end},
+        {:nonce_only, nonce_only_hello},
+        {:unknown_peer, fn nonce -> signature_hello(nonce, tls.pin, keys, "other") end},
+        {:reused_link, fn nonce -> elem(pair_hello(nonce, link), 0) end}
+      ]
+
+      for {label, build_hello} <- cases do
+        {sock, reply} = TlsClient.open(context.port, tls.pin, build_hello)
+        assert reply == {:close, 4401}, "expected 4401 for #{label}"
+        :ssl.close(sock)
+      end
     end
 
     test "a bad hello (including retired role hands) closes only that connection", context do
@@ -455,13 +373,9 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           ] do
         {:ok, socket} = TlsClient.upgrade(context.port, context.tls.pin)
         TlsClient.challenge(socket)
-
-        TlsClient.send_frame(
-          socket,
-          Map.merge(%{"type" => "hello", "protocol" => WebSocket.protocol()}, hello)
-        )
-
+        TlsClient.send_frame(socket, hello_frame(hello))
         assert {:close, 4401} = TlsClient.until_close(socket)
+        :ssl.close(socket)
       end
 
       # Loopback listener also rejects role: "hands" with 4400.
@@ -474,16 +388,16 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       )
 
       assert {:close, 4400} = WireClient.until_close(loop_bad)
+      :gen_tcp.close(loop_bad)
 
       # The loopback listener of the same transport still answers.
       loop = WireClient.open(context.loop, @token)
-      assert %{"ok" => true} = WireClient.request(loop, "1", "sessions.live", %{})
+      assert %{"ok" => true} = req(loop, "1", "sessions.live")
       :gen_tcp.close(loop)
     end
 
     @tag :slow
-    test "a Hub that does not answer closes with 4503, not a connection crash",
-         %{tls: tls} = context do
+    test "a Hub that does not answer closes with 4503, not a connection crash", context do
       {link, _expires} = link(context)
       {socket, {:frame, %{"type" => "welcome"}}, keys} = pair(context, link)
       :ssl.close(socket)
@@ -491,155 +405,87 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       :sys.suspend(context.hub)
 
       try do
-        {_other, reply} =
-          TlsClient.open(context.port, tls.pin, fn nonce ->
-            signature_hello(nonce, tls.pin, keys, "mac")
+        {other, reply} =
+          TlsClient.open(context.port, context.tls.pin, fn nonce ->
+            signature_hello(nonce, context.tls.pin, keys, "mac")
           end)
 
-        assert {:close, 4503} = reply
+        assert reply == {:close, 4503}
+        :ssl.close(other)
       after
         :sys.resume(context.hub)
       end
     end
-
-    test "pair.create on the public listener is unknown_op", %{tls: tls} = context do
-      {link, _expires} = link(context)
-
-      {socket, {:frame, %{"type" => "welcome"}}} =
-        TlsClient.open(context.port, tls.pin, hello(link))
-
-      assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
-               TlsClient.request(socket, "1", "pair.create", %{
-                 "kind" => "client",
-                 "name" => "mac"
-               })
-
-      :ssl.close(socket)
-    end
-
-    test "each listener has its own connection gate", context do
-      {:transport, inner, :supervisor, _} =
-        List.keyfind(Supervisor.which_children(context.transport), :transport, 0)
-
-      children = Supervisor.which_children(inner)
-      {_, loop_gate, :worker, _} = List.keyfind(children, Helyx.Transport.WebSocket.Gate, 0)
-      {_, public_gate, :worker, _} = List.keyfind(children, :public_gate, 0)
-      assert loop_gate != public_gate
-      assert WebSocket.max_connections() == 64
-    end
   end
 
-  describe "the lifetime and the cap of links" do
-    setup context, do: serve(context)
+  describe "Pairing lifecycle, caps, Hub failures, and secret redaction" do
+    setup context, do: start_hub(context)
 
-    test "an expired link is refused, with an injected clock", context do
+    test "an expired link is refused, and at most max_links links wait", context do
       clock = :counters.new(1, [])
       :counters.put(clock, 1, 0)
-
-      {:ok, pairing} =
-        Pairing.start_link(
-          hub: context.hub,
-          address: "127.0.0.1:0",
-          pin: context.tls.pin,
-          clock: fn -> :counters.get(clock, 1) end
-        )
+      pairing = start_pairing(context, clock: fn -> :counters.get(clock, 1) end)
 
       {:ok, %{"link" => link}} = Pairing.create(pairing, "client", "mac")
-      nonce = :crypto.strong_rand_bytes(32)
-      {hello, _keys} = pair_hello(Base.encode64(nonce), link)
-
+      {nonce, hello} = direct_hello(link)
       :counters.put(clock, 1, Pairing.link_ms() + 1)
 
       assert {:close, 4401} = Pairing.hello(pairing, nonce, hello, self())
       assert Pairing.list(pairing) == {:ok, []}
-    end
 
-    test "at most max_links links wait", context do
-      {:ok, pairing} =
-        Pairing.start_link(
-          hub: context.hub,
-          address: "127.0.0.1:0",
-          pin: context.tls.pin,
-          clock: fn -> 0 end
-        )
+      # Separate Pairing instance with frozen clock enforces the max_links cap.
+      capped = start_pairing(context)
+      assert Pairing.max_links() == 16
 
       for n <- 1..Pairing.max_links() do
-        assert {:ok, %{"link" => _link}} = Pairing.create(pairing, "client", "mac#{n}")
+        assert {:ok, %{"link" => _link}} = Pairing.create(capped, "client", "mac#{n}")
       end
 
-      assert Pairing.create(pairing, "client", "one_too_many") == {:error, :too_many_links}
-    end
-  end
-
-  describe "a Hub that does not answer, and the state of the links" do
-    setup context, do: serve(context)
-
-    test "a pairing closes with 4503 when the Hub does not answer", context do
-      {:ok, pairing} =
-        Pairing.start_link(
-          hub: :no_such_hub,
-          address: "127.0.0.1:0",
-          pin: context.tls.pin,
-          clock: fn -> 0 end
-        )
-
-      {:ok, %{"link" => link}} = Pairing.create(pairing, "client", "mac")
-      nonce = :crypto.strong_rand_bytes(32)
-      {hello, _keys} = pair_hello(Base.encode64(nonce), link)
-
-      assert {:close, 4503} = Pairing.hello(pairing, nonce, hello, self())
+      assert Pairing.create(capped, "client", "one_too_many") == {:error, :too_many_links}
     end
 
-    test "a link is not consumed for a caller that dies during the Hub call", context do
-      {:ok, pairing} =
-        Pairing.start_link(
-          hub: context.hub,
-          address: "127.0.0.1:0",
-          pin: context.tls.pin,
-          clock: fn -> 0 end
-        )
+    test "Pairing closes 4503 on unreachable Hub and preserves link on caller death", context do
+      unreachable = start_pairing(context, hub: :no_such_hub)
+      {:ok, %{"link" => bad_link}} = Pairing.create(unreachable, "client", "mac")
+      {bad_nonce, bad_hello} = direct_hello(bad_link)
+      assert {:close, 4503} = Pairing.hello(unreachable, bad_nonce, bad_hello, self())
 
+      pairing = start_pairing(context)
       {:ok, %{"link" => link}} = Pairing.create(pairing, "client", "mac")
-      nonce = :crypto.strong_rand_bytes(32)
-      {hello, _keys} = pair_hello(Base.encode64(nonce), link)
-
+      {nonce, hello} = direct_hello(link)
+      hub_pid = GenServer.whereis(context.hub)
       :sys.suspend(context.hub)
 
-      caller = spawn(fn -> Pairing.hello(pairing, nonce, hello, self()) end)
-      # The Hub is suspended, so the Hub call of the Pairing stays in its
-      # mailbox; the caller dies before the row is written.
-      Helyx.Test.Events.wait_until(fn ->
-        {:message_queue_len, n} = Process.info(GenServer.whereis(context.hub), :message_queue_len)
-        n > 0
-      end)
+      try do
+        {caller, ref} = spawn_monitor(fn -> Pairing.hello(pairing, nonce, hello, self()) end)
 
-      Process.exit(caller, :kill)
-      :sys.resume(context.hub)
+        # Hub is suspended so Pairing's Hub call queues; kill caller before the row is written.
+        Events.wait_until(fn ->
+          {:message_queue_len, n} = Process.info(hub_pid, :message_queue_len)
+          n > 0
+        end)
 
-      # The hello of the dead caller ends; the link is still pending.
+        Process.exit(caller, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^caller, :killed}
+      after
+        :sys.resume(context.hub)
+      end
+
+      # Sync through Pairing.list so the dead caller's hello finishes; link stays pending.
       assert {:ok, _peers} = Pairing.list(pairing)
-      nonce2 = :crypto.strong_rand_bytes(32)
-      {hello2, _keys2} = pair_hello(Base.encode64(nonce2), link)
-
+      {nonce2, hello2} = direct_hello(link)
       assert {:ok, "client", "mac"} = Pairing.hello(pairing, nonce2, hello2, self())
     end
 
     test "the link hash is out of the state and out of a crash report", context do
-      {:ok, pairing} =
-        Pairing.start_link(
-          hub: context.hub,
-          address: "127.0.0.1:0",
-          pin: context.tls.pin,
-          clock: fn -> 0 end
-        )
-
+      pairing = start_pairing(context)
       {:ok, %{"link" => client_link}} = Pairing.create(pairing, "client", "phone")
       %{"t" => client_token} = link_parts(client_link)
-      client_hash = Base.encode16(:crypto.hash(:sha256, client_token))
+      raw_hash = :crypto.hash(:sha256, client_token)
+      secrets = [client_token, Base.encode16(raw_hash), inspect(raw_hash)]
 
-      for secret <- [client_token, client_hash] do
-        refute inspect(:sys.get_state(pairing)) =~ secret
-      end
+      state = inspect(:sys.get_state(pairing), limit: :infinity)
+      Enum.each(secrets, fn secret -> refute state =~ secret end)
 
       Process.flag(:trap_exit, true)
 
@@ -649,22 +495,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
           assert_receive {:EXIT, ^pairing, _reason}
         end)
 
-      for secret <- [client_token, client_hash] do
-        refute log =~ secret
-      end
+      Enum.each(secrets, fn secret -> refute log =~ secret end)
     end
-  end
-
-  # A pairing over TLS, its welcome, and the keys that paired.
-  defp pair(context, link) do
-    keys = key_pair()
-
-    {socket, reply} =
-      TlsClient.open(context.port, context.tls.pin, fn nonce ->
-        {hello, _keys} = pair_hello(nonce, link, keys)
-        hello
-      end)
-
-    {socket, reply, keys}
   end
 end
