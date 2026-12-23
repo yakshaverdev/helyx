@@ -5,35 +5,25 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
   alias Helyx.Test.WireClient, as: Client
   alias Helyx.Transport.WebSocket
 
-  # An authority that reports each call to the test and answers with the
-  # function of its callback in the arg; with none, it passes.
+  # Reports each callback to the test and reads dynamic callback overrides from ETS.
   defmodule Recorder do
     @behaviour Helyx.Transport.WebSocket.Authority
-
     @impl true
-    def hello({test, answers}, hello), do: answer(test, answers, :hello, [hello], {:ok, :user})
-
+    def hello(ctx, hello), do: answer(ctx, :hello, [hello], {:ok, :user})
     @impl true
-    def check({test, answers}, auth, op, params),
-      do: answer(test, answers, :check, [auth, op, params], {:ok, params})
-
+    def check(ctx, auth, op, p), do: answer(ctx, :check, [auth, op, p], {:ok, p})
     @impl true
-    def run({test, answers}, auth, op, params),
-      do: answer(test, answers, :run, [auth, op, params], {:ok, %{"ran" => op}})
-
+    def run(ctx, auth, op, p), do: answer(ctx, :run, [auth, op, p], {:ok, %{"ran" => op}})
     @impl true
-    def result({test, answers}, auth, op, params, result),
-      do: answer(test, answers, :result, [auth, op, params, result], {:ok, result})
-
+    def result(ctx, auth, op, p, r), do: answer(ctx, :result, [auth, op, p, r], {:ok, r})
     @impl true
-    def release({test, answers}, auth, op, params),
-      do: answer(test, answers, :release, [auth, op, params], :ok)
+    def release(ctx, auth, op, p), do: answer(ctx, :release, [auth, op, p], :ok)
 
-    defp answer(test, answers, callback, args, default) do
-      send(test, {callback, args})
+    defp answer({test, table}, cb, args, default) do
+      send(test, {cb, args})
 
-      case answers do
-        %{^callback => fun} -> apply(fun, args)
+      case :ets.lookup(table, :answers) do
+        [{:answers, %{^cb => fun}}] -> apply(fun, args)
         _ -> default
       end
     end
@@ -42,288 +32,235 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
   defmodule NotAnAuthority do
   end
 
-  defp serve(answers \\ %{}) do
-    core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
-
-    transport =
-      start_supervised!(
-        {WebSocket, core: core, port: 0, authority: {Recorder, {self(), answers}}}
-      )
-
-    WebSocket.port(transport)
-  end
-
-  defp serve_again(answers) do
-    stop_supervised!(WebSocket)
-    stop_supervised!(:core)
-    serve(answers)
-  end
-
-  defp open(port) do
-    {:ok, socket} = Client.upgrade(port)
-    nonce = Client.challenge(socket)
-    Client.send_frame(socket, Client.hello(nonce, nil))
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    socket
-  end
-
   # A session id with no session and no file.
   @missing "AAAAAAAAAAAA"
 
-  describe "the options" do
-    test "an authority with a token, or a module that is not an authority, is refused" do
-      authority = {Recorder, {self(), %{}}}
-
-      assert WebSocket.start_link(core: :c, port: 0, authority: authority, token: "t") ==
-               {:error, :invalid_options}
-
-      for bad <- [{NotAnAuthority, nil}, {"Recorder", nil}, Recorder] do
-        assert WebSocket.start_link(core: :c, port: 0, authority: bad) ==
-                 {:error, :invalid_options}
-      end
-
-      assert WebSocket.start_link(core: :c, port: 0, ip: {0, 0, 0, 0}) ==
-               {:error, :token_required}
-    end
+  defp serve do
+    core = :"core_#{System.unique_integer([:positive])}"
+    table = :ets.new(__MODULE__, [:public, :set])
+    set_answers(table, %{})
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    auth = {Recorder, {self(), table}}
+    ws = start_supervised!({WebSocket, core: core, port: 0, authority: auth})
+    %{core: core, port: WebSocket.port(ws), table: table}
   end
 
-  describe "the hello" do
-    test "the authority gets the nonce, the token, the proof, and the connection" do
-      port = serve()
-      {:ok, socket} = Client.upgrade(port)
-      nonce = Client.challenge(socket)
-      hello = Client.hello(nonce, "secret") |> Map.put("token", "tokenid12345")
-      Client.send_frame(socket, hello)
-      assert {:frame, %{"type" => "welcome"}} = Client.recv(socket)
+  defp set_answers(table, answers), do: :ets.insert(table, {:answers, answers})
+  defp req(socket, id, op, params \\ %{}), do: Client.request(socket, id, op, params)
 
+  defp assert_err(s, id, op, code, params \\ %{}) do
+    assert %{"ok" => false, "error" => %{"code" => ^code}} = req(s, id, op, params)
+  end
+
+  defp hello_reply(port, build_hello) do
+    {:ok, socket} = Client.upgrade(port)
+    Client.send_frame(socket, build_hello.(Client.challenge(socket)))
+    {socket, Client.recv(socket)}
+  end
+
+  defp assert_hello_close(port, build_hello, code) do
+    {socket, reply} = hello_reply(port, build_hello)
+    assert reply == {:close, code}
+    :gen_tcp.close(socket)
+  end
+
+  defp assert_req_closes(port, op, params \\ %{}) do
+    socket = Client.open(port)
+    Client.send_request(socket, "1", op, params)
+    assert {:close, 4403} = Client.until_close(socket)
+    :gen_tcp.close(socket)
+  end
+
+  test "options refuse authority+token, non-authority modules, and non-loopback without auth" do
+    authority = {Recorder, {self(), nil}}
+
+    assert WebSocket.start_link(core: :c, port: 0, authority: authority, token: "t") ==
+             {:error, :invalid_options}
+
+    for bad <- [{NotAnAuthority, nil}, {"Recorder", nil}, Recorder] do
+      assert WebSocket.start_link(core: :c, port: 0, authority: bad) == {:error, :invalid_options}
+    end
+
+    assert WebSocket.start_link(core: :c, port: 0, ip: {0, 0, 0, 0}) == {:error, :token_required}
+  end
+
+  describe "authority" do
+    setup do: serve()
+
+    test "hello enforces protocol/token bounds and maps errors", %{port: port, table: table} do
+      # Protocol mismatch (4426) and malformed tokens (4401) reject before calling authority.
+      {proto_s, proto_reply} = hello_reply(port, &%{Client.hello(&1, nil) | "protocol" => 1})
+      assert {:frame, %{"type" => "refused"}} = proto_reply
+      assert {:close, 4426} = Client.until_close(proto_s)
+      :gen_tcp.close(proto_s)
+
+      for token <- [String.duplicate("t", 65), "", 7],
+          do: assert_hello_close(port, &Map.put(Client.hello(&1, nil), "token", token), 4401)
+
+      refute_received {:hello, _}
+
+      # Valid hello passes nonce, token, proof, connection, and forwards credential to callbacks.
+      {:ok, s} = Client.upgrade(port)
+      nonce = Client.challenge(s)
+      hello = Map.put(Client.hello(nonce, "secret"), "token", "tokenid12345")
+      Client.send_frame(s, hello)
+      assert {:frame, %{"type" => "welcome"}} = Client.recv(s)
       assert_receive {:hello, [fields]}
       assert fields.nonce == Base.decode64!(nonce)
       assert fields.token == "tokenid12345"
       assert fields.proof == hello["proof"]
       assert is_pid(fields.connection)
+      assert %{"ok" => true} = req(s, "1", "sessions.live")
+      assert_receive {:check, [:user, "sessions.live", params]}
+      assert params == %{}
+      :gen_tcp.close(s)
 
-      # The credential goes to every later callback.
-      Client.request(socket, "1", "sessions.live", %{})
-      assert_receive {:check, [:user, "sessions.live", %{}]}
-    end
+      # Absent token and proof arrive as nil; 64-byte tokens are the maximum accepted length.
+      plain = Client.open(port)
+      assert_receive {:hello, [%{proof: nil, token: nil}]}
+      refute_received {:hello, _}
+      assert %{"ok" => true} = req(plain, "1", "sessions.live")
+      :gen_tcp.close(plain)
 
-    test ":error closes with 4401; busy and an exit close with 4503" do
-      for {answer, code} <- [
+      {max_s, reply} =
+        hello_reply(port, &Map.put(Client.hello(&1, nil), "token", String.duplicate("t", 64)))
+
+      assert {:frame, %{"type" => "welcome"}} = reply
+      assert_receive {:hello, [%{token: token}]}
+      assert byte_size(token) == 64
+      refute_received {:hello, _}
+      :gen_tcp.close(max_s)
+
+      for {ans, code} <- [
             {fn _ -> :error end, 4401},
             {fn _ -> {:error, :busy} end, 4503},
             {fn _ -> exit(:timeout) end, 4503}
           ] do
-        port = serve(%{hello: answer})
-        {:ok, socket} = Client.upgrade(port)
-        Client.send_frame(socket, Client.hello(Client.challenge(socket), nil))
-        assert {:close, ^code} = Client.recv(socket)
-        stop_supervised!(WebSocket)
-        stop_supervised!(:core)
+        set_answers(table, %{hello: ans})
+        assert_hello_close(port, &Client.hello(&1, nil), code)
       end
     end
 
-    test "a token that is not an id closes with 4401 before the authority" do
-      port = serve()
+    test "check matches missing errors, rewrites/releases, and closes 4403", %{
+      port: port,
+      table: table
+    } do
+      # Test exit/bad_params first so no earlier abort :check messages exist in the mailbox.
+      set_answers(table, %{check: fn _, _, _ -> exit(:timeout) end})
+      s = Client.open(port)
+      on_exit(fn -> :gen_tcp.close(s) end)
 
-      for token <- [String.duplicate("t", 65), "", 7] do
-        {:ok, socket} = Client.upgrade(port)
-        hello = Client.hello(Client.challenge(socket), nil) |> Map.put("token", token)
-        Client.send_frame(socket, hello)
-        assert {:close, 4401} = Client.recv(socket)
-      end
-
-      {:ok, socket} = Client.upgrade(port)
-
-      Client.send_frame(
-        socket,
-        Client.hello(Client.challenge(socket), nil) |> Map.put("token", String.duplicate("t", 64))
-      )
-
-      assert {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-      assert_receive {:hello, [%{token: token}]}
-      assert byte_size(token) == 64
-      refute_received {:hello, _}
-    end
-  end
-
-  describe "check" do
-    test "a refusal reads as the answer of a missing session, code and text" do
-      missing_answers =
-        for op <- ~w(prompt history abort subscribe) do
-          port = serve()
-          socket = open(port)
-          answer = Client.request(socket, "1", op, params(op, @missing))
-          stop_supervised!(WebSocket)
-          stop_supervised!(:core)
-          {op, answer["error"]}
-        end
-
-      port = serve(%{check: fn _, _, _ -> {:error, "session_not_found"} end})
-      socket = open(port)
-
-      for {op, missing} <- missing_answers do
-        assert %{"code" => "session_not_found"} = missing
-        assert Client.request(socket, op, op, params(op, "BBBBBBBBBBBB"))["error"] == missing
-      end
-    end
-
-    test "{:close, 4403} closes the connection in place of the reply" do
-      port = serve(%{check: fn _, _, _ -> {:close, 4403} end})
-
-      for op <- ~w(sessions.live subscribe) do
-        socket = open(port)
-        Client.send_request(socket, "1", op, params(op, @missing))
-        assert {:close, 4403} = Client.until_close(socket)
-      end
-    end
-
-    test "an exit of check answers timeout; bad params never reach it" do
-      port = serve(%{check: fn _, _, _ -> exit(:timeout) end})
-      socket = open(port)
-
-      assert %{"error" => %{"code" => "timeout"}} =
-               Client.request(socket, "1", "sessions.live", %{})
-
-      assert %{"error" => %{"code" => "bad_params"}} = Client.request(socket, "2", "abort", %{})
+      assert_err(s, "1", "sessions.live", "timeout")
+      assert_err(s, "2", "abort", "bad_params")
       assert_receive {:check, [_, "sessions.live", _]}
       refute_received {:check, [_, "abort", _]}
-    end
 
-    test "check can give other params of the operation" do
-      port = serve(%{check: fn _, "resume", _ -> {:ok, %{"id" => @missing}} end})
-      socket = open(port)
+      # Refusal must read identically (code and text) to a missing session.
+      set_answers(table, %{})
 
-      assert %{"error" => %{"code" => "not_found"}} =
-               Client.request(socket, "1", "resume", %{"cwd" => File.cwd!()})
+      missing_answers =
+        for op <- ~w(prompt history abort subscribe) do
+          ans = req(s, "m_" <> op, op, params(op, @missing))
+          assert %{"ok" => false, "error" => %{"code" => "session_not_found"}} = ans
+          {op, ans["error"]}
+        end
 
-      # The Core call failed: the reserved place goes back.
+      set_answers(table, %{check: fn _, _, _ -> {:error, "session_not_found"} end})
+
+      for {op, missing} <- missing_answers do
+        assert %{"ok" => false, "error" => ^missing} =
+                 req(s, "r_" <> op, op, params(op, "BBBBBBBBBBBB"))
+      end
+
+      # Rewritten params apply to Core ops (releasing on failure) and subscribe.
+      set_answers(table, %{
+        check: fn
+          _, "resume", _ -> {:ok, %{"id" => @missing}}
+          _, "subscribe", _ -> {:ok, %{"session" => @missing}}
+          _, _op, p -> {:ok, p}
+        end
+      })
+
+      assert_err(s, "3", "resume", "not_found", %{"cwd" => File.cwd!()})
       assert_receive {:release, [:user, "resume", %{"id" => @missing}]}
       refute_received {:result, _}
-    end
-  end
 
-  describe "the hello, more" do
-    test "a client of another protocol gets 4426 before the authority; no proof is nil" do
-      port = serve()
-      {:ok, socket} = Client.upgrade(port)
-      hello = Client.hello(Client.challenge(socket), nil)
-      Client.send_frame(socket, %{hello | "protocol" => 1})
-      assert {:frame, %{"type" => "refused"}} = Client.recv(socket)
-
-      socket = open(port)
-      assert_receive {:hello, [%{proof: nil, token: nil}]}
-      refute_received {:hello, _}
-      Client.request(socket, "1", "sessions.live", %{})
-    end
-  end
-
-  describe "subscribe" do
-    test "the subscription uses the params that check gave" do
-      port =
-        serve(%{
-          check: fn
-            _, "subscribe", _ -> {:ok, %{"session" => @missing}}
-            _, _op, params -> {:ok, params}
-          end
-        })
-
-      socket = open(port)
       start = %{"cwd" => File.cwd!(), "model" => "fake/echo"}
-      %{"result" => %{"session" => id}} = Client.request(socket, "1", "start", start)
+      assert %{"ok" => true, "result" => %{"session" => id}} = req(s, "4", "start", start)
+      assert_err(s, "5", "subscribe", "session_not_found", %{"session" => id})
 
-      assert %{"error" => %{"code" => "session_not_found"}} =
-               Client.request(socket, "2", "subscribe", %{"session" => id})
-    end
-  end
-
-  describe "run, result" do
-    test "an exit of run answers timeout; {:close, 4403} from run or result closes" do
-      port =
-        serve(%{
-          run: fn _, _, _ -> exit(:timeout) end,
-          result: fn _, _, _, _ -> {:close, 4403} end
-        })
-
-      socket = open(port)
-      assert %{"error" => %{"code" => "timeout"}} = Client.request(socket, "1", "hub.me", %{})
-      Client.send_request(socket, "2", "sessions.live", %{})
-      assert {:close, 4403} = Client.until_close(socket)
-
-      port = serve_again(%{run: fn _, _, _ -> {:close, 4403} end})
-      socket = open(port)
-      Client.send_request(socket, "1", "hub.me", %{})
-      assert {:close, 4403} = Client.until_close(socket)
+      set_answers(table, %{check: fn _, _, _ -> {:close, 4403} end})
+      for op <- ~w(sessions.live subscribe), do: assert_req_closes(port, op, params(op, @missing))
     end
 
-    @tag :slow
-    test "the deadline of the op ends with its Core call; result has its own bound" do
-      # The deadline of sessions.live is 6,000 ms; result takes longer.
-      port = serve(%{result: fn _, _, _, result -> Process.sleep(6_500) && {:ok, result} end})
-      socket = open(port)
+    test "run, result, plain WS hub.* rejection, exits, and 4403 closes", %{
+      core: core,
+      port: port,
+      table: table
+    } do
+      set_answers(table, %{
+        run: fn
+          _, "hub.records.get", _ -> {:error, "session_not_found", "session not found"}
+          _, op, _ -> {:ok, %{"ran" => op}}
+        end,
+        result: fn
+          _, "sessions.live", _, _ -> {:ok, %{"sessions" => []}}
+          _, _op, _p, res -> {:ok, res}
+        end
+      })
 
-      assert %{"ok" => true, "result" => %{"sessions" => _}} =
-               Client.request(socket, "1", "sessions.live", %{})
-    end
+      s = Client.open(port)
+      assert_receive {:hello, [%{connection: conn}]}
+      assert %{"ok" => true, "result" => %{"ran" => "hub.me"}} = req(s, "1", "hub.me")
 
-    test "hub.* and sessions.saved go to run; with no authority hub.* is unknown_op" do
-      port =
-        serve(%{
-          run: fn
-            _, "hub.records.get", _ -> {:error, "session_not_found", "session not found"}
-            _, op, _ -> {:ok, %{"ran" => op}}
-          end
-        })
+      assert %{"ok" => true, "result" => %{"ran" => "sessions.saved"}} =
+               req(s, "2", "sessions.saved", %{"limit" => 5})
 
-      socket = open(port)
-      assert %{"result" => %{"ran" => "hub.me"}} = Client.request(socket, "1", "hub.me", %{})
+      assert_err(s, "3", "hub.records.get", "session_not_found", %{"session" => @missing})
 
-      assert %{"result" => %{"ran" => "sessions.saved"}} =
-               Client.request(socket, "2", "sessions.saved", %{"limit" => 5})
-
-      assert %{"error" => %{"code" => "session_not_found"}} =
-               Client.request(socket, "3", "hub.records.get", %{"session" => @missing})
-
-      # A check of an op would come from its worker before its run.
+      # Run ops bypass check; check only fires once start/sessions.live run below.
       for op <- ~w(hub.me sessions.saved hub.records.get),
           do: assert_receive({:run, [:user, ^op, _]})
 
       refute_received {:check, _}
 
-      core = :"core_#{System.unique_integer([:positive])}"
-      start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :plain_core)
-      plain = start_supervised!({WebSocket, core: core, port: 0}, id: :plain)
-      socket = Client.open(WebSocket.port(plain))
-
-      assert %{"error" => %{"code" => "unknown_op"}} =
-               Client.request(socket, "1", "hub.me", %{})
-    end
-
-    test "result filters sessions.live and sees a start" do
-      port =
-        serve(%{
-          result: fn
-            _, "sessions.live", _, _ -> {:ok, %{"sessions" => []}}
-            _, _op, _params, result -> {:ok, result}
-          end
-        })
-
-      socket = open(port)
       start = %{"cwd" => File.cwd!(), "model" => "fake/echo"}
-      assert %{"result" => %{"session" => id}} = Client.request(socket, "1", "start", start)
+      assert %{"ok" => true, "result" => %{"session" => id}} = req(s, "4", "start", start)
       assert_receive {:result, [:user, "start", ^start, %{"session" => ^id}]}
+      assert %{"ok" => true, "result" => %{"sessions" => []}} = req(s, "5", "sessions.live")
 
-      assert %{"result" => %{"sessions" => []}} =
-               Client.request(socket, "2", "sessions.live", %{})
+      assert WebSocket.close(conn, 4403) == :ok
+      assert {:close, 4403} = Client.until_close(s)
+      :gen_tcp.close(s)
+
+      set_answers(table, %{
+        run: fn _, _, _ -> exit(:timeout) end,
+        result: fn _, _, _, _ -> {:close, 4403} end
+      })
+
+      s2 = Client.open(port)
+      assert_err(s2, "1", "hub.me", "timeout")
+      Client.send_request(s2, "2", "sessions.live", %{})
+      assert {:close, 4403} = Client.until_close(s2)
+      :gen_tcp.close(s2)
+
+      set_answers(table, %{run: fn _, _, _ -> {:close, 4403} end})
+      assert_req_closes(port, "hub.me")
+
+      plain = start_supervised!({WebSocket, core: core, port: 0}, id: :plain)
+      ps = Client.open(WebSocket.port(plain))
+      assert_err(ps, "1", "hub.me", "unknown_op")
+      :gen_tcp.close(ps)
     end
-  end
 
-  test "close/2 closes a connection with 4403" do
-    port = serve()
-    socket = open(port)
-    assert_receive {:hello, [%{connection: connection}]}
-    assert WebSocket.close(connection, 4403) == :ok
-    assert {:close, 4403} = Client.until_close(socket)
+    @tag :slow
+    test "op deadline ends with Core call; result has own bound", %{port: port, table: table} do
+      # The deadline of sessions.live is 6,000 ms; result takes longer.
+      set_answers(table, %{result: fn _, _, _, r -> Process.sleep(6_500) && {:ok, r} end})
+      s = Client.open(port)
+      on_exit(fn -> :gen_tcp.close(s) end)
+      assert %{"ok" => true, "result" => %{"sessions" => _}} = req(s, "1", "sessions.live")
+    end
   end
 
   defp params("prompt", id), do: %{"session" => id, "text" => "hi"}
