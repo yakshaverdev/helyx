@@ -174,7 +174,7 @@ defmodule Helyx.ModelContext.ProductAgent do
   defp supervisor(opts) do
     case Keyword.get(opts, :supervisor) do
       nil ->
-        env = Application.get_env(:helyx_plugins, :product_tool)
+        env = Helyx.PluginConfig.get(Keyword.get(opts, :core), :product_tool)
         if Keyword.keyword?(env), do: Keyword.get(env, :supervisor), else: nil
 
       sup ->

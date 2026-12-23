@@ -137,6 +137,28 @@ defmodule Helyx.Provider.OpenAITest do
     assert OpenAI.stream("m", %Context{}, provider_id: "gone", session_id: "s") ==
              {:error, {:unknown_provider, "gone"}}
 
+    # Removing a legacy env endpoint after startup reports unavailable without breaking providers.list.
+    Application.put_env(:helyx_plugins, :openai_endpoints, [
+      [id: "ollama", base_url: "http://localhost:11434/v1"]
+    ])
+
+    {:ok, ws} =
+      start_supervised(
+        {Helyx.Transport.WebSocket, core: core, ip: {127, 0, 0, 1}, port: 0, token: "t"}
+      )
+
+    sock = Helyx.Test.WireClient.open(Helyx.Transport.WebSocket.port(ws), "t")
+
+    assert %{"ok" => true, "result" => %{"providers" => listed}} =
+             Helyx.Test.WireClient.request(sock, "p1", "providers.list", %{})
+
+    assert Enum.map(listed, &{&1["id"], &1["available"], &1["reason"]}) == [
+             {"ollama", true, nil},
+             {"groq", false, "unavailable"},
+             {"opencode-go", true, nil},
+             {"local", true, nil}
+           ]
+
     dup = [[id: "a", base_url: "http://h"], [id: "a", base_url: "http://g"]]
 
     for entries <- [:x, [[id: "a/b", base_url: "http://h"]], dup] do

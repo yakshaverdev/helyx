@@ -93,8 +93,8 @@ defmodule CodingAgent.WireOps do
 
   # A failed session start leaves the new worktree available to worktrees.list.
   @impl true
-  def prepare_start(%{"worktree" => wt} = values, _env, _opts) do
-    opts = [start_from_origin: wt.start_from_origin, hold: false]
+  def prepare_start(%{"worktree" => wt} = values, env, _opts) do
+    opts = [start_from_origin: wt.start_from_origin, hold: false, core: env.core]
 
     case Worktree.create(values["cwd"], wt.branch, wt.base, opts) do
       {:ok, made} ->
@@ -109,15 +109,19 @@ defmodule CodingAgent.WireOps do
   def prepare_start(values, _env, _opts), do: {:ok, values, %{}}
 
   @impl true
-  def run("worktrees.list", values, _env, _opts) do
-    case Worktree.list(values["cwd"], hold: false) do
+  def run("worktrees.list", values, env, _opts) do
+    case Worktree.list(values["cwd"], hold: false, core: env.core) do
       {:ok, items} -> {:ok, %{"worktrees" => Enum.map(items, &Wire.value/1)}}
       {:error, text} -> {:error, "failed", text}
     end
   end
 
-  def run("worktrees.remove", values, _env, _opts) do
-    case Worktree.remove(values["path"], force: Map.get(values, "force", false), hold: false) do
+  def run("worktrees.remove", values, env, _opts) do
+    case Worktree.remove(values["path"],
+           force: Map.get(values, "force", false),
+           hold: false,
+           core: env.core
+         ) do
       :ok -> :ok
       {:error, :dirty_worktree} -> {:error, "dirty_worktree", "the worktree has changes"}
       {:error, text} -> {:error, "failed", text}

@@ -3,7 +3,8 @@ defmodule Helyx.Tool.Product do
   Product lifecycle tool connecting the product agent to
   `Helyx.ProductSupervisor` (ADR 0015 §8).
 
-  Reads its configuration from `Application.get_env(:helyx_plugins, :product_tool)`:
+  Reads its configuration from Core's `plugin_config:` key `:product_tool`
+  (falling back to `Application.get_env(:helyx_plugins, :product_tool)`):
 
     * `:supervisor` - GenServer name or pid of `Helyx.ProductSupervisor`
     * `:root` - product repository root path
@@ -127,7 +128,7 @@ defmodule Helyx.Tool.Product do
   end
 
   defp config do
-    env = Application.get_env(:helyx_plugins, :product_tool)
+    env = Helyx.PluginConfig.get(Helyx.PluginConfig.current_core(), :product_tool)
 
     with true <- Keyword.keyword?(env),
          sup when not is_nil(sup) <- Keyword.get(env, :supervisor),

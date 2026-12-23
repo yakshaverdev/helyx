@@ -24,7 +24,7 @@ defmodule Helyx.Coordinator do
     do: {:error, "this turn combines multiple tokens, so coordinator tools cannot run"}
 
   def hub(core) do
-    case Application.get_env(:helyx_plugins, :coordinator_hubs, %{}) do
+    case Helyx.PluginConfig.get(core, :coordinator_hubs, %{}) do
       %{^core => hub} when is_atom(hub) or is_pid(hub) -> {:ok, hub}
       %{^core => {:via, mod, _name} = hub} when is_atom(mod) -> {:ok, hub}
       _ -> {:error, "no Hub serves this server, so the coordinator tools cannot run"}
@@ -50,23 +50,26 @@ defmodule Helyx.Coordinator do
     :exit, _reason -> {:error, :timeout}
   end
 
-  def mode(name) do
-    modes = Application.get_env(:helyx_plugins, :coordinator_modes, %{})
+  def mode(name, core \\ nil) do
+    core = core || Helyx.PluginConfig.current_core()
+    modes = Helyx.PluginConfig.get(core, :coordinator_modes, %{})
 
     case modes do
       %{^name => opts} ->
         if mode?(opts), do: {:ok, opts}, else: {:error, "the mode #{name} is not set up right"}
 
       %{} ->
-        {:error, "no mode #{name}; the modes are: " <> Enum.join(mode_names(), ", ")}
+        {:error, "no mode #{name}; the modes are: " <> Enum.join(mode_names(core), ", ")}
 
       _ ->
         {:error, "the modes are not set up right"}
     end
   end
 
-  def mode_names do
-    case Application.get_env(:helyx_plugins, :coordinator_modes, %{}) do
+  def mode_names(core \\ nil) do
+    core = core || Helyx.PluginConfig.current_core()
+
+    case Helyx.PluginConfig.get(core, :coordinator_modes, %{}) do
       %{} = modes -> modes |> Map.keys() |> Enum.filter(&is_binary/1) |> Enum.sort()
       _ -> []
     end
@@ -89,7 +92,9 @@ defmodule Helyx.Coordinator do
   end
 
   def prepare_start(env, folder, mode_opts, opts \\ []) do
-    with {:ok, worktree} <- create_worktree(opts[:worktree], folder, opts) do
+    wt_opts = Keyword.put_new(opts, :core, Map.get(env, :core))
+
+    with {:ok, worktree} <- create_worktree(opts[:worktree], folder, wt_opts) do
       cwd = if worktree, do: Worktree.cwd(worktree), else: folder
       model = opts[:model] || mode_opts[:model] || env.context.model
 
@@ -123,7 +128,13 @@ defmodule Helyx.Coordinator do
   defp create_worktree(nil, _folder, _opts), do: {:ok, nil}
 
   defp create_worktree(worktree, folder, opts),
-    do: Worktree.create(folder, worktree["branch"], worktree["base"], Keyword.take(opts, [:hold]))
+    do:
+      Worktree.create(
+        folder,
+        worktree["branch"],
+        worktree["base"],
+        Keyword.take(opts, [:hold, :core])
+      )
 
   def start_session(env, start_opts) do
     start_opts = maybe_put(start_opts, :token, Map.get(env, :token))

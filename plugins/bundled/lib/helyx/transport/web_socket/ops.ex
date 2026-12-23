@@ -456,7 +456,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, "providers.list", _values) do
     fn ->
-      providers = Enum.flat_map(Helyx.Core.plugins(core, Helyx.Provider), &providers/1)
+      providers =
+        Enum.flat_map(Helyx.Core.plugins(core, Helyx.Provider), &providers(core, &1))
+
       {:ok, %{"providers" => providers}}
     end
   end
@@ -465,9 +467,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, "voice.transcribe", values) do
     fn ->
-      opts = Application.get_env(:helyx_plugins, :voice, [])
+      opts = Helyx.PluginConfig.get(core, :voice, [])
 
-      with {:transcriber, true} <- {:transcriber, Keyword.has_key?(opts, :transcriber)},
+      with {:transcriber, true} <-
+             {:transcriber, Keyword.keyword?(opts) and Keyword.has_key?(opts, :transcriber)},
            {:ok, audio} <- Base.decode64(values["audio"]) do
         audio |> Helyx.Voice.transcribe(voice_opts(core, opts, values)) |> transcribed()
       else
@@ -477,8 +480,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp call(_core, "voice.synthesize", values),
-    do: fn -> synthesize(Application.get_env(:helyx_plugins, :voice, []), values) end
+  defp call(core, "voice.synthesize", values),
+    do: fn -> synthesize(Helyx.PluginConfig.get(core, :voice, []), values) end
 
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
     do: call(core, op, values, &plain_load(core, op, &1), nil)
@@ -709,18 +712,28 @@ defmodule Helyx.Transport.WebSocket.Ops do
     }
   end
 
-  # A provider of several ids gives the `status/1` of each.
-  # A provider with no `status/0` (a test or product plugin) is an API provider that needs no key.
-  defp providers(module) do
+  # A provider of several ids gives the `status/2` (or `status/1`) of each registered id.
+  # A provider with no `status` callback (a test or product plugin) is an API provider that needs no key.
+  defp providers(core, module) do
+    ids = Helyx.Core.provider_ids_for(core, module)
+    multi? = function_exported?(module, :ids, 1) or function_exported?(module, :ids, 0)
+
+    for id <- ids, do: provider(id, provider_status(core, module, id, multi?))
+  end
+
+  defp provider_status(core, module, id, true) do
     cond do
-      function_exported?(module, :ids, 0) ->
-        for id <- module.ids(), do: provider(id, module.status(id))
+      function_exported?(module, :status, 2) -> module.status(id, core)
+      function_exported?(module, :status, 1) -> module.status(id)
+      true -> %{kind: :api, available: true, models: []}
+    end
+  end
 
-      function_exported?(module, :status, 0) ->
-        [provider(module.id(), module.status())]
-
-      true ->
-        [provider(module.id(), %{kind: :api, available: true, models: []})]
+  defp provider_status(core, module, _id, false) do
+    cond do
+      function_exported?(module, :status, 1) -> module.status(core: core)
+      function_exported?(module, :status, 0) -> module.status()
+      true -> %{kind: :api, available: true, models: []}
     end
   end
 
@@ -781,7 +794,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   # The wire `voice` and `format` take the place of the server options.
   defp synthesize(opts, values) do
-    if Keyword.has_key?(opts, :synthesizer) do
+    if Keyword.keyword?(opts) and Keyword.has_key?(opts, :synthesizer) do
       wire = [voice: values["voice"], format: values["format"]]
       opts = Keyword.merge(opts, Enum.reject(wire, fn {_key, value} -> is_nil(value) end))
       values["text"] |> Helyx.Voice.synthesize(opts) |> synthesized()

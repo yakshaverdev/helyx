@@ -44,18 +44,30 @@ defmodule Helyx.ModelInfo do
   @size ~r/^\d+(?:\.\d+)?[bkmt]$/
 
   @doc false
+  @spec lookup(String.t(), String.t() | nil, String.t()) ::
+          {:ok, t()} | {:error, {:bad_config, [term()]}}
+  def lookup(provider_id, catalog_id, model),
+    do: lookup_for(nil, provider_id, catalog_id, model)
+
+  @doc false
   @spec lookup(String.t(), String.t() | nil, String.t(), term()) ::
           {:ok, t()} | {:error, {:bad_config, [term()]}}
-  def lookup(
-        provider_id,
-        catalog_id,
-        model,
-        config \\ Application.get_env(:helyx_plugins, :models, %{})
-      ) do
+  def lookup(provider_id, catalog_id, model, config),
+    do: do_lookup(provider_id, catalog_id, model, config, nil)
+
+  @doc false
+  @spec lookup_for(Helyx.Core.name() | nil, String.t(), String.t() | nil, String.t()) ::
+          {:ok, t()} | {:error, {:bad_config, [term()]}}
+  def lookup_for(core, provider_id, catalog_id, model) do
+    config = Helyx.PluginConfig.get(core, :models, %{})
+    do_lookup(provider_id, catalog_id, model, config, core)
+  end
+
+  defp do_lookup(provider_id, catalog_id, model, config, core) do
     ref = provider_id <> "/" <> model
 
     with {:ok, entry} <- entry(config, ref),
-         {:ok, catalog} <- Helyx.ModelInfo.Catalog.lookup(catalog_id, model) do
+         {:ok, catalog} <- Helyx.ModelInfo.Catalog.lookup(catalog_id, model, core) do
       {:ok,
        %__MODULE__{
          context_window: entry[:context_window] || catalog.context_window,

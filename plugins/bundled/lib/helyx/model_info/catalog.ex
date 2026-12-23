@@ -26,10 +26,10 @@ defmodule Helyx.ModelInfo.Catalog do
   }
 
   @doc false
-  @spec lookup(String.t() | nil, String.t()) ::
+  @spec lookup(String.t() | nil, String.t(), Helyx.Core.name() | nil) ::
           {:ok, Helyx.ModelInfo.t()} | {:error, {:bad_config, [term()]}}
-  def lookup(catalog_id, model) do
-    with {:ok, config} <- config() do
+  def lookup(catalog_id, model, core \\ nil) do
+    with {:ok, config} <- config(core) do
       {:ok, entry(catalog_id, model, config)}
     end
   end
@@ -43,11 +43,12 @@ defmodule Helyx.ModelInfo.Catalog do
   end
 
   @doc "The models of the catalog `catalog_id` with their entries, sorted by id."
-  @spec entries(String.t() | nil) :: [{String.t(), Helyx.ModelInfo.t()}]
-  def entries(nil), do: []
+  @spec entries(String.t() | nil, Helyx.Core.name() | nil) :: [{String.t(), Helyx.ModelInfo.t()}]
+  def entries(catalog_id, core \\ nil)
+  def entries(nil, _core), do: []
 
-  def entries(catalog_id) do
-    case config() do
+  def entries(catalog_id, core) do
+    case config(core) do
       {:ok, config} ->
         data = load(config.dir).data
         refresh(config)
@@ -62,8 +63,8 @@ defmodule Helyx.ModelInfo.Catalog do
   @spec ids() :: [String.t()]
   def ids, do: @catalog_ids
 
-  defp config do
-    env = Application.get_env(:helyx_plugins, :model_catalog, [])
+  defp config(core) do
+    env = Helyx.PluginConfig.get(core, :model_catalog, [])
 
     with {:ok, keys} <- Helyx.ModelInfo.check(env, [:model_catalog], &config_key/2) do
       config = Map.merge(@defaults, Map.new(keys))

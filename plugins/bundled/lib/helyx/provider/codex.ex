@@ -32,11 +32,12 @@ defmodule Helyx.Provider.Codex do
   defdelegate release(handles, mode, deadline), to: HarnessIO
 
   @doc false
-  def status, do: HarnessIO.status("codex", "openai", {~w(low medium high xhigh), "medium"})
+  def status(opts \\ []),
+    do: HarnessIO.status("codex", "openai", {~w(low medium high xhigh), "medium"}, opts[:core])
 
   @impl true
   def init(model, tools, opts) do
-    with {:ok, info} <- ModelInfo.lookup(id(), "openai", model),
+    with {:ok, info} <- ModelInfo.lookup_for(opts[:core], id(), "openai", model),
          {:ok, options} <- Program.options(opts, tools),
          {:ok, exe} <- HarnessIO.find("codex") do
       state = %State{

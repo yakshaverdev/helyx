@@ -9,20 +9,25 @@ defmodule CodingAgent.Permissions do
   def limit(point), do: Helyx.Hook.Approval.limit(point)
 
   @impl true
-  def before_tool(call) do
-    mode = Helyx.Tool.context().permission_mode
-    default = mode_default(call, mode)
+  def limit(point, config), do: Helyx.Hook.Approval.limit(point, config)
 
-    case Application.get_env(:helyx_plugins, :approval_hook) do
+  @impl true
+  def before_tool(call) do
+    ctx = Helyx.Tool.context()
+    default = mode_default(call, ctx.permission_mode)
+
+    case Helyx.PluginConfig.get(ctx.core, :approval_hook) do
       nil ->
-        if default == :allow, do: :allow, else: Helyx.Hook.Approval.decide(call, default: :ask)
+        if default == :allow,
+          do: :allow,
+          else: Helyx.Hook.Approval.decide(call, [default: :ask], ctx.core)
 
       env when is_list(env) ->
         config = if Keyword.keyword?(env), do: Keyword.put_new(env, :default, default), else: env
-        Helyx.Hook.Approval.decide(call, config)
+        Helyx.Hook.Approval.decide(call, config, ctx.core)
 
       invalid ->
-        Helyx.Hook.Approval.decide(call, invalid)
+        Helyx.Hook.Approval.decide(call, invalid, ctx.core)
     end
   end
 

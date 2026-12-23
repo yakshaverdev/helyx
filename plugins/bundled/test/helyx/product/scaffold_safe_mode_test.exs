@@ -52,9 +52,10 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
 
     assert plugin in Core.plugins(core, Helyx.Tool)
     assert ProductTool in Core.plugins(core, Helyx.Tool)
-    approval = Application.get_env(:helyx_plugins, :approval_hook)
+    approval = Core.plugin_config(core, :approval_hook)
     assert approval[:repo_root] == dir
     assert approval[:rules] == rules
+    assert Application.get_env(:helyx_plugins, :product_tool) == nil
 
     # 1. Open a session before safe mode (caches `greet` in ToolRegistry and Hands).
     cached_session = start_greet_session(core, "cached", "c_cached", "Ada")

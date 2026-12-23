@@ -8,7 +8,8 @@ defmodule Helyx.Hook.Approval do
   or asks the user about each tool call by a rule of its config
   (`docs/features/approval-gate.md`, ADR 0013 §7).
 
-  The config is the env key `:approval_hook` of `helyx_plugins`: `rules`, a
+  The config is `:approval_hook` (from Core's `plugin_config:`, falling back
+  to the `:helyx_plugins` application env): `rules`, a
   list of rules of `tool`, `provider`, and `action`; `default`; and
   `limit_ms`. Of the rules that match, a deny wins over an ask, and an ask
   over an allow.
@@ -60,8 +61,11 @@ defmodule Helyx.Hook.Approval do
 
   # Return a present `:limit_ms` raw so Core rejects invalid values at startup.
   @impl true
-  def limit(:before_tool) do
-    env = env()
+  def limit(:before_tool), do: limit(:before_tool, %{})
+
+  @impl true
+  def limit(:before_tool, config) when is_map(config) do
+    env = Helyx.PluginConfig.from_map(config, :approval_hook)
 
     with true <- Keyword.keyword?(env),
          {:ok, ms} <- Keyword.fetch(env, :limit_ms) do
@@ -72,15 +76,20 @@ defmodule Helyx.Hook.Approval do
   end
 
   @impl true
-  def before_tool(call), do: decide(call, env())
+  def before_tool(call) do
+    core = Helyx.PluginConfig.current_core()
+    decide(call, env(core), core)
+  end
 
-  defp env, do: Application.get_env(:helyx_plugins, :approval_hook)
+  defp env(core), do: Helyx.PluginConfig.get(core, :approval_hook)
 
   @doc false
-  def decide(call, env) do
+  def decide(call, env, core \\ nil) do
+    core = core || Helyx.PluginConfig.current_core()
+
     case action(env, call) do
       {:ok, action, source} ->
-        env |> guard(call, source) |> guarded(action, source, call)
+        env |> guard(call, source, core) |> guarded(action, source, call)
 
       {:error, path} ->
         raise ArgumentError, "its config :approval_hook is invalid: #{inspect(path)}"
@@ -216,25 +225,25 @@ defmodule Helyx.Hook.Approval do
 
   # The edit guard: :pass, or the action and reason of a call that leaves the
   # root or lacks Helyx containment under an unmatched default.
-  defp guard(nil, _call, _source), do: :pass
+  defp guard(nil, _call, _source, _core), do: :pass
 
-  defp guard(env, call, source) do
+  defp guard(env, call, source, core) do
     case Keyword.fetch(env, :repo_root) do
       {:ok, root} ->
-        guard(call, realpath(root), Keyword.get(env, :bash_outside_repo, :ask), source)
+        guard(call, realpath(root), Keyword.get(env, :bash_outside_repo, :ask), source, core)
 
       :error ->
         :pass
     end
   end
 
-  defp guard(%{tool: tool} = call, root, bash_action, source) when tool in @shells do
+  defp guard(%{tool: tool} = call, root, bash_action, source, core) when tool in @shells do
     case folder(call, root) do
       {:ok, dir} ->
         cond do
           not inside?(dir, root) -> {:deny, @guard_cwd}
           names_outside?(call.arguments["command"], dir, root) -> {bash_action, @guard_bash}
-          true -> shell_containment(call.provider, source)
+          true -> shell_containment(call.provider, source, core)
         end
 
       :outside ->
@@ -242,7 +251,7 @@ defmodule Helyx.Hook.Approval do
     end
   end
 
-  defp guard(%{provider: provider} = call, root, _bash_action, source)
+  defp guard(%{provider: provider} = call, root, _bash_action, source, _core)
        when is_binary(provider) do
     case path_guard(call, root) do
       {:deny, _} = denied -> denied
@@ -250,18 +259,19 @@ defmodule Helyx.Hook.Approval do
     end
   end
 
-  defp guard(%{tool: tool, provider: nil}, _root, _bash_action, _source) when tool in @read_only,
-    do: :pass
+  defp guard(%{tool: tool, provider: nil}, _root, _bash_action, _source, _core)
+       when tool in @read_only,
+       do: :pass
 
-  defp guard(call, root, _bash_action, _source), do: path_guard(call, root)
+  defp guard(call, root, _bash_action, _source, _core), do: path_guard(call, root)
 
-  defp shell_containment(provider, :default) when is_binary(provider),
+  defp shell_containment(provider, :default, _core) when is_binary(provider),
     do: {:ask, @guard_provider}
 
-  defp shell_containment(nil, :default),
-    do: if(Helyx.Sandbox.active?(), do: :pass, else: {:ask, @guard_unsandboxed})
+  defp shell_containment(nil, :default, core),
+    do: if(Helyx.Sandbox.active?(core), do: :pass, else: {:ask, @guard_unsandboxed})
 
-  defp shell_containment(_provider, _source), do: :pass
+  defp shell_containment(_provider, _source, _core), do: :pass
 
   defp path_guard(call, root) do
     inside? =

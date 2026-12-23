@@ -8,14 +8,15 @@ defmodule Helyx.Tool.MCP.Source do
   @call_ms 60_000
   @max_restarts 3
 
-  defstruct [:cwd, :wait_ms, servers: %{}, launches: %{}, tasks: %{}]
+  defstruct [:core, :cwd, :wait_ms, servers: %{}, launches: %{}, tasks: %{}]
 
-  def run(%{cwd: cwd}) do
-    {servers, notices} = Config.read(Config.path())
+  def run(%{cwd: cwd} = info) do
+    core = Map.get(info, :core)
+    {servers, notices} = Config.read(Config.path(core))
     Enum.each(notices, &Helyx.Tool.notice/1)
     {:ok, kept} = Helyx.Tool.announce(Enum.map(servers, & &1.name))
-    wait_ms = Application.get_env(:helyx_plugins, :mcp_wait_ms, @wait_ms)
-    state = %__MODULE__{cwd: cwd, wait_ms: wait_ms}
+    wait_ms = Helyx.PluginConfig.get(core, :mcp_wait_ms, @wait_ms)
+    state = %__MODULE__{core: core, cwd: cwd, wait_ms: wait_ms}
 
     servers
     |> Enum.filter(&(&1.name in kept))
@@ -30,7 +31,10 @@ defmodule Helyx.Tool.MCP.Source do
     %{config: config} = server = state.servers[name]
     deadline = System.monotonic_time(:millisecond) + state.wait_ms
     source = self()
-    opts = [wait_ms: state.wait_ms, call_ms: call_ms()] ++ watchdog_exe(name)
+
+    opts =
+      [wait_ms: state.wait_ms, call_ms: call_ms(state.core)] ++ watchdog_exe(state.core, name)
+
     ref = Helyx.Tool.launch(fn -> Server.run(config, source, state.cwd, deadline, opts) end)
 
     server = Map.merge(server, %{ref: ref, pid: nil, status: :starting, handles: []})
@@ -42,8 +46,8 @@ defmodule Helyx.Tool.MCP.Source do
     }
   end
 
-  defp watchdog_exe(name) do
-    case Application.get_env(:helyx_plugins, :mcp_watchdog_exe, %{}) do
+  defp watchdog_exe(core, name) do
+    case Helyx.PluginConfig.get(core, :mcp_watchdog_exe, %{}) do
       %{^name => exe} -> [watchdog_exe: exe]
       _none -> []
     end
@@ -205,9 +209,9 @@ defmodule Helyx.Tool.MCP.Source do
   @answer_ms 5_000
 
   def call(args) do
-    call_ms = call_ms()
+    %{core: core, tool: tool, source: source} = Helyx.Tool.context()
+    call_ms = call_ms(core)
     deadline = System.monotonic_time(:millisecond) + call_ms
-    %{tool: tool, source: source} = Helyx.Tool.context()
 
     not_run =
       {:error,
@@ -236,7 +240,7 @@ defmodule Helyx.Tool.MCP.Source do
     end
   end
 
-  defp call_ms, do: Application.get_env(:helyx_plugins, :mcp_call_ms, @call_ms)
+  defp call_ms(core), do: Helyx.PluginConfig.get(core, :mcp_call_ms, @call_ms)
 
   defp ask(pid, request, deadline, margin) do
     monitor = Process.monitor(pid)

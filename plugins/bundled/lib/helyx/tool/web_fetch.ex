@@ -146,7 +146,8 @@ defmodule Helyx.Tool.WebFetch do
   end
 
   defp options do
-    options = Application.get_env(:helyx_plugins, :web_fetch_req_options, [])
+    options =
+      Helyx.PluginConfig.get(Helyx.PluginConfig.current_core(), :web_fetch_req_options, [])
 
     if is_list(options) and Keyword.keyword?(options) and
          is_function(Keyword.get(options, :resolver, &default_resolver/2), 2),

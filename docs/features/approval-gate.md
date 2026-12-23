@@ -19,10 +19,10 @@ Helyx separates **tool visibility** (which tools a session receives via `Helyx.C
 
 ### Config
 
-The plugin reads the application env key `:approval_hook` of `helyx_plugins` (AGENTS.md, "Module naming"):
+The plugin reads `:approval_hook` from Core's `plugin_config:` option first, falling back to the application env key `:approval_hook` of `:helyx_plugins` (AGENTS.md, "Module naming"). Scaffolded products configure their own app namespace (`config :<product>, :approval_hook, ...`) and pass it into `Helyx.Core`'s `plugin_config:` so settings never leak across Cores in the same VM; a legacy global `:helyx_plugins, :approval_hook` override applies only when the app-scoped key is unset.
 
 ```elixir
-config :helyx_plugins, :approval_hook,
+config :my_product, :approval_hook,
   rules: [
     [tool: "read", action: :allow],
     [tool: "send_email", action: :ask],
