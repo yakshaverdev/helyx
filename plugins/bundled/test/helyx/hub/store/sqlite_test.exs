@@ -29,9 +29,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     db
   end
 
-  defp check_v9(path, fun) do
+  defp check_v10(path, fun) do
     {:ok, db} = SQLite.open(path: path)
-    assert Query.one(db, "PRAGMA user_version", []) == {:ok, [9]}
+    assert Query.one(db, "PRAGMA user_version", []) == {:ok, [10]}
     fun.(db)
     :ok = SQLite.close(db)
   end
@@ -140,7 +140,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.close(db2)
     :ok = SQLite.close(db1)
 
-    check_v9(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
+    check_v10(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
 
     # In-memory store ends with its connection.
     :ok = SQLite.close(open_mem(["ann"]))
@@ -151,9 +151,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     # Unknown schema version refuses to open.
     bad = Path.join(dir, "bad.db")
     {:ok, raw} = Exqlite.Sqlite3.open(bad)
-    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 10")
+    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 11")
     :ok = Exqlite.Sqlite3.close(raw)
-    assert SQLite.open(path: bad) == {:error, {:store_version, 10}}
+    assert SQLite.open(path: bad) == {:error, {:store_version, 11}}
   end
 
   test "concurrent opens on a brand-new path all succeed", %{tmp_dir: dir} do
@@ -164,14 +164,14 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     for {:ok, db} <- results, do: :ok = SQLite.close(db)
   end
 
-  test "upgrades v2, v3, v4, v5, and v7 stores to v9 preserving data", %{tmp_dir: dir} do
+  test "upgrades v2, v3, v4, v5, v7, and v9 stores to v10 preserving data", %{tmp_dir: dir} do
     ann = user("ann").id
     old = rec("OLDxxxxxxxxx", ann)
 
     p2 = Path.join(dir, "v2.db")
     version_2(p2)
 
-    check_v9(p2, fn db ->
+    check_v10(p2, fn db ->
       assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
       assert {:ok, %{parent_id: nil, parent_kind: nil}} = SQLite.record(db, "OLDxxxxxxxxx")
       assert SQLite.peers(db) == {:ok, []}
@@ -182,7 +182,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
                SQLite.record(db, "NEWxxxxxxxxx")
     end)
 
-    check_v9(downgrade(dir, 3), fn db ->
+    check_v10(downgrade(dir, 3), fn db ->
       assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
       assert SQLite.peers(db) == {:ok, []}
     end)
@@ -190,14 +190,18 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     p4 =
       downgrade(dir, 4, fn db ->
         :ok = SQLite.put_record(db, old, :none, :infinity)
-        :ok = SQLite.update_record(db, "OLDxxxxxxxxx", %{archived: true}, :infinity)
+
+        :ok =
+          SQLite.update_record(db, "OLDxxxxxxxxx", %{archived: true, labels: ["keep"]}, :infinity)
       end)
 
-    check_v9(p4, fn db ->
+    check_v10(p4, fn db ->
       assert {:ok, %{archived: true, archived_at: at, updated_at: at} = row} =
                SQLite.record(db, "OLDxxxxxxxxx")
 
       assert %{pinned: false, snoozed_until: nil, settled_at: nil, last_read_seq: 0} = row
+      # Rebuilding records for v10 must not cascade-delete existing labels.
+      assert {:ok, %{"OLDxxxxxxxxx" => ["keep"]}} = SQLite.labels(db, ["OLDxxxxxxxxx"])
     end)
 
     p5 =
@@ -206,7 +210,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
         :ok = SQLite.put_project(db, proj, 64, :infinity)
       end)
 
-    check_v9(p5, fn db ->
+    check_v10(p5, fn db ->
       assert {:ok, [%{id: "Pxxxxxxxxxxx", name: "web", icon: nil}]} = SQLite.projects(db, ann)
       assert :ok = SQLite.update_project(db, ann, "Pxxxxxxxxxxx", %{icon: "globe"}, :infinity)
       assert {:ok, %{name: "web", icon: "globe"}} = SQLite.project(db, ann, "Pxxxxxxxxxxx")
@@ -214,12 +218,47 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     p7 = downgrade(dir, 7, &(:ok = SQLite.put_record(&1, old, :none, :infinity)))
 
-    check_v9(p7, fn db ->
+    check_v10(p7, fn db ->
       idx = "records_owner_active_all"
       sql = "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?1"
       assert Query.all(db, sql, [idx]) == {:ok, [[idx]]}
       assert {:ok, [%{session_id: "OLDxxxxxxxxx"}]} = SQLite.owned(db, ann, 10)
     end)
+
+    # v9 -> v10 migration accepts NULL cwd records and preserves labels & FK cascade.
+    p9 =
+      downgrade(dir, 9, fn db ->
+        :ok = SQLite.put_record(db, old, :none, :infinity)
+        :ok = SQLite.update_record(db, "OLDxxxxxxxxx", %{labels: ["important"]}, :infinity)
+      end)
+
+    check_v10(p9, fn db ->
+      assert {:ok, %{"OLDxxxxxxxxx" => ["important"]}} = SQLite.labels(db, ["OLDxxxxxxxxx"])
+      null_rec = rec("NULLxxxxxxxx", ann, %{cwd: nil})
+      assert :ok = SQLite.put_record(db, null_rec, :none, :infinity)
+      assert {:ok, %{cwd: nil}} = SQLite.record(db, "NULLxxxxxxxx")
+      :ok = SQLite.delete_record(db, "OLDxxxxxxxxx", :infinity)
+      assert {:ok, %{}} = SQLite.labels(db, ["OLDxxxxxxxxx"])
+    end)
+
+    # A v9 store with an orphan label rolls back v9->v10 so user_version stays 9 on retry.
+    bad_dir = Path.join(dir, "bad9")
+    File.mkdir_p!(bad_dir)
+
+    bad9 =
+      downgrade(bad_dir, 9, fn db ->
+        :ok = Exqlite.Sqlite3.execute(db.db, "PRAGMA foreign_keys = OFF")
+
+        :ok =
+          Exqlite.Sqlite3.execute(
+            db.db,
+            "INSERT INTO labels (session_id, label) VALUES ('ORPHANxxxxxx', 'x')"
+          )
+      end)
+
+    for _ <- 1..2 do
+      assert SQLite.open(path: bad9) == {:error, :failed}
+    end
   end
 
   test "expired deadlines roll back writes and failed queries return :failed" do

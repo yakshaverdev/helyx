@@ -336,6 +336,33 @@ defmodule Helyx.Tool.SessionDelegateTest do
     _ = launched(collect_until(:turn_end))
     [text] = user_texts(collect_until(:turn_end))
     assert text =~ "hello"
+
+    # A cwd-less parent can delegate text-only tasks without a folder, and refuses worktrees.
+    p3_model =
+      scripted(context, [
+        [
+          delegate(%{"mode" => "echo", "prompt" => "no-cwd task"}),
+          delegate(%{"mode" => "echo", "prompt" => "wt task", "worktree" => %{"branch" => "b1"}})
+        ],
+        ["Delegated."],
+        ["Woken."]
+      ])
+
+    {:ok, p3} = Hub.start_session(context.hub, context.ann, model: p3_model)
+    {:ok, _, _} = Session.subscribe(p3)
+    :ok = Session.prompt(p3, "go")
+    events = collect_until(:turn_end)
+
+    results =
+      for %Event{type: :tool_execution_end, data: %{message: m}} <- events,
+          m.tool_name == "session_delegate",
+          do: {m.is_error, Message.text(m)}
+
+    assert [{false, ok_json}, {true, err_text}] = results
+    refute Map.has_key?(JSON.decode!(ok_json), "cwd")
+    assert err_text =~ "worktree requires a folder"
+    [wake_text] = user_texts(collect_until(:turn_end))
+    assert wake_text =~ "no-cwd task"
   end
 
   defp git!(dir, args) do

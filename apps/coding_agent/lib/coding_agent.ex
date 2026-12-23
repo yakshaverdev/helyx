@@ -127,7 +127,7 @@ defmodule CodingAgent do
   end
 
   defp folder(conn, id) do
-    with {:ok, cwd} <- session_cwd(conn, id), do: directory(cwd)
+    with {:ok, cwd} <- session_cwd(conn, id), do: resume_directory(cwd)
   end
 
   defp open(conn, opts) do
@@ -154,11 +154,16 @@ defmodule CodingAgent do
   defp end_session(conn, id, true), do: fn -> Connection.stop(conn, id) end
   defp end_session(conn, id, false), do: fn -> Connection.abort(conn, id) end
 
-  defp directory(cwd) do
+  defp resume_directory(nil), do: {:ok, nil}
+  defp resume_directory(cwd), do: directory(cwd)
+
+  defp directory(cwd) when is_binary(cwd) do
     if Path.type(cwd) == :absolute and File.dir?(cwd),
       do: {:ok, cwd},
       else: {:error, {:not_a_directory, cwd}}
   end
+
+  defp directory(cwd), do: {:error, {:not_a_directory, cwd}}
 
   @doc """
   Runs the TUI over the wire until the user quits
@@ -225,7 +230,7 @@ defmodule CodingAgent do
       id when is_binary(id) ->
         with {:ok, id} <- Connection.resume(conn, id: id),
              {:ok, cwd} <- session_cwd(conn, id),
-             {:ok, cwd} <- folder(cwd),
+             {:ok, cwd} <- resume_folder(cwd),
              do: {:ok, id, cwd, true}
 
       resume ->
@@ -235,11 +240,18 @@ defmodule CodingAgent do
     end
   end
 
-  defp folder(cwd) do
+  defp resume_folder(nil), do: {:ok, nil}
+  defp resume_folder(cwd), do: folder(cwd)
+
+  defp folder(nil), do: {:error, :no_cwd}
+
+  defp folder(cwd) when is_binary(cwd) do
     if String.valid?(cwd) and not String.contains?(cwd, <<0>>),
       do: directory(cwd),
       else: {:error, :invalid_cwd}
   end
+
+  defp folder(_cwd), do: {:error, :invalid_cwd}
 
   defp start_or_resume(conn, false, opts) do
     with {:ok, id} <- Connection.start(conn, Keyword.take(opts, [:cwd, :model])),
@@ -306,6 +318,7 @@ defmodule CodingAgent do
   defp sentence({:not_a_directory, cwd}),
     do: ~s(not a directory: "#{Helyx.TUI.SessionList.folder(cwd)}")
 
+  defp sentence(:no_cwd), do: "the session has no working directory"
   defp sentence(:invalid_cwd), do: "the directory is not UTF-8 or holds a NUL byte"
   defp sentence(:too_many_sessions), do: "the server runs as many sessions as it can"
   defp sentence({:start_failed, text}), do: text

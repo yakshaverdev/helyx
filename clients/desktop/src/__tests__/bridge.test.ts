@@ -112,10 +112,16 @@ describe("mapSnapshot", () => {
     expect(state.projects).toEqual([{ id: "/Users/dev/code/helyx", name: "helyx" }, { id: "/Users/dev/notes", name: "notes" }, { id: "ledger", name: "ledger" }]);
 
     const fallback = map({
-      hasRecords: false, records: [], live: [{ id: "l1", cwd: "/a", model: "m", running: true }],
-      saved: [{ id: "l1", cwd: "/a", model: "m", mtime: 5, prompt: "dup" }, { id: "v1", cwd: "/b", model: "m", mtime: 7, prompt: "Saved" }],
+      hasRecords: false, records: [], live: [{ id: "l1", cwd: "/a", model: "m", running: true }, { id: "l2", cwd: null, model: "m", running: false }],
+      saved: [{ id: "l1", cwd: "/a", model: "m", mtime: 5, prompt: "dup" }, { id: "v1", cwd: null, model: "m", mtime: 7, prompt: "Saved" }],
     });
-    expect(fallback.threads.map((t) => [t.session, t.status, t.title])).toEqual([["l1", "running", "l1"], ["v1", "stopped", "Saved"]]);
+    expect(fallback.threads.map((t) => [t.session, t.status, t.title, t.project])).toEqual([
+      ["l1", "running", "l1", "/a"],
+      ["l2", "idle", "l2", null],
+      ["v1", "stopped", "Saved", null],
+    ]);
+    expect(fallback.workspaces.threads.l2).toBeUndefined();
+    expect(fallback.workspaces.threads.v1).toBeUndefined();
   });
 
   it("maps provider metadata, modelInfo as record or list, efforts, displayName, and legacy", () => {
@@ -267,21 +273,20 @@ describe("the Tauri bridge", () => {
     expect((await refused.getSnapshot()).followed?.modes.permission).toBe("supervised");
   });
 
-  it("starts sessions with explicit folder/worktree, local fallback, and remote guard", async () => {
-    const startCases: [string, StartRequest, Record<string, unknown>, string][] = [
+  it("starts sessions with explicit folder/worktree or without a cwd on local and remote servers", async () => {
+    const startCases: [string, StartRequest, Record<string, unknown>, string, Partial<RawAppSnapshot>?][] = [
       ["explicit cwd + worktree", { prompt: "Go", model: "kestrel/large-4", effort: "High", modes: { permission: "auto" }, cwd: "/code/x", worktree: { base: "main" } }, { cwd: "/code/x", model: "kestrel/large-4", worktree: true, base: "main", permissionMode: "auto", interactionMode: null, prompt: "Go", effort: "High" }, "s9"],
-      ["local server cwd fallback", { prompt: "Go", model: "kestrel/large-4" }, { cwd: "/Users/dev/code/helyx", model: "kestrel/large-4", worktree: false, base: null, permissionMode: "auto_accept_edits", interactionMode: null, prompt: "Go" }, "s8"],
+      ["local server without cwd", { prompt: "Go", model: "kestrel/large-4" }, { cwd: null, model: "kestrel/large-4", worktree: false, base: null, permissionMode: "auto_accept_edits", interactionMode: null, prompt: "Go" }, "s8"],
+      ["remote server without cwd", { prompt: "Go", model: "kestrel/large-4", effort: null }, { cwd: null, model: "kestrel/large-4", worktree: false, base: null, permissionMode: "auto_accept_edits", interactionMode: null, prompt: "Go" }, "s7", { activeServer: { kind: "paired", name: "vps", address: "100.64.0.2:4443" } }],
     ];
-    for (const [label, req, expectedArgs, nextSession] of startCases) {
-      const bridge = await initBridge();
+    for (const [label, req, expectedArgs, nextSession, extra] of startCases) {
+      const bridge = await initBridge(extra);
       const started = bridge.startSession(req);
       await vi.waitFor(() => expect(last()?.command, label).toBe("start_session"));
       expect(last().args, label).toEqual(expectedArgs);
       emitRev(2, { followed: nextSession });
       await expect(started, label).resolves.toEqual({ session: nextSession });
     }
-    const remote = await initBridge({ activeServer: { kind: "paired", name: "vps", address: "100.64.0.2:4443" } });
-    await expect(remote.startSession({ prompt: "Go", model: "kestrel/large-4", effort: null })).rejects.toThrow("Choose a project on the remote server first.");
   });
 
   it("invokes custom ops, matches out-of-order replies, parses extension errors, and handles delayed replies", async () => {

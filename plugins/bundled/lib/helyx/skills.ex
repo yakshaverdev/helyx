@@ -43,9 +43,10 @@ defmodule Helyx.Skills do
   def tool, do: @tool
   def max_catalog_bytes, do: @max_catalog_bytes
 
-  @spec scan(String.t(), String.t()) :: scan()
+  @spec scan(String.t() | nil, String.t()) :: scan()
   def scan(cwd, home \\ System.user_home!()) do
-    {candidates, rest} = cwd |> Path.expand() |> folders(Path.expand(home)) |> candidates()
+    expanded_cwd = if is_binary(cwd), do: Path.expand(cwd), else: nil
+    {candidates, rest} = expanded_cwd |> folders(Path.expand(home)) |> candidates()
     {skills, notices} = Enum.reduce(candidates, {[], []}, &take/2)
     {kept, catalog} = skills |> Enum.reverse() |> catalog()
     cut = length(skills) - length(kept)
@@ -84,6 +85,11 @@ defmodule Helyx.Skills do
   end
 
   # Deduplicate by `(major_device, inode)` while keeping `~/.agents/skills` last in precedence.
+  defp folders(nil, home) do
+    user = Path.join(home, @folder)
+    if id(user), do: [user], else: []
+  end
+
   defp folders(cwd, home) do
     user = Path.join(home, @folder)
     user_id = id(user)
@@ -262,7 +268,7 @@ defmodule Helyx.Skills do
 
   defp body(%Helyx.Message{content: [%Helyx.Message.Text{text: text} | _]}), do: text
 
-  @spec expand(String.t(), String.t(), String.t()) :: String.t() | nil
+  @spec expand(String.t(), String.t() | nil, String.t()) :: String.t() | nil
   def expand(text, cwd, home \\ System.user_home!()) do
     with [_, name, args] <- Regex.run(~r/\A\s*\/([a-z0-9-]+)(\s.*|)\z/su, text),
          %Skill{} = skill <- find(scan(cwd, home), name) do

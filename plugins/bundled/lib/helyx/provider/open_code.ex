@@ -79,7 +79,8 @@ defmodule Helyx.Provider.OpenCode do
 
   @impl true
   def init(model, tools, opts) do
-    with {:ok, program} <- program(opts),
+    with {:ok, cwd} <- HarnessIO.require_cwd(opts),
+         {:ok, program} <- program(opts),
          {:ok, options} <- HarnessIO.options(opts),
          {:ok, exe} <- HarnessIO.find(program) do
       state =
@@ -89,7 +90,7 @@ defmodule Helyx.Provider.OpenCode do
             core: opts[:core],
             exe: exe,
             model: model,
-            cwd: Keyword.fetch!(opts, :cwd),
+            cwd: cwd,
             resume: HarnessIO.resumable(opts[:resume_id], @args),
             permission: Keyword.get(opts, :permission_mode, :full_access),
             mode: if(opts[:interaction_mode] == :plan, do: "plan", else: "build"),

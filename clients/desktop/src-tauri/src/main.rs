@@ -116,7 +116,7 @@ fn follow_session(desktop: State<'_, Desktop>, session_id: String) -> Result<(),
 #[allow(clippy::too_many_arguments)]
 fn start_session(
     desktop: State<'_, Desktop>,
-    cwd: String,
+    cwd: Option<String>,
     model: Option<String>,
     worktree: bool,
     base: Option<String>,
@@ -128,7 +128,7 @@ fn start_session(
     let branch = ops::worktree_branch(unix_millis());
     let modes = ops::modes(permission_mode.as_deref(), interaction_mode.as_deref())?;
     let operation = ops::start(
-        &cwd,
+        cwd.as_deref(),
         model.as_deref(),
         worktree,
         base.as_deref(),

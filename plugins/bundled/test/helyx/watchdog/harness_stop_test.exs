@@ -16,7 +16,7 @@ defmodule Helyx.Watchdog.HarnessStopTest do
 
   # Default 60 s reply bound exceeds Events.wait_ms/0 so unrelated tests do not time out (#228).
   defp start_turn(core, model, opts \\ []) do
-    {:ok, session} = Session.start(core, model: "wdh/#{model}")
+    {:ok, session} = Session.start(core, model: "wdh/#{model}", cwd: File.cwd!())
     on_exit(fn -> File.rm(WatchdogHarness.pid_path(session.id)) end)
     reply_ms = Keyword.get(opts, :reply_ms, 60_000)
     pid = Session.pid(session)

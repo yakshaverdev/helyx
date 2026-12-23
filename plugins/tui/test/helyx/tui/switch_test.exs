@@ -66,6 +66,8 @@ defmodule Helyx.TUI.SwitchTest do
     struct!(Switch, [task: task, target: target] ++ attrs)
   end
 
+  defp branch_reply(%{branch_ref: nil} = state), do: state
+
   defp branch_reply(%{branch_ref: ref} = state) do
     assert_receive {^ref, _branch} = reply
     info(reply, state)
@@ -204,7 +206,7 @@ defmodule Helyx.TUI.SwitchTest do
        %{core: core, opts: opts} do
     {_current, state} = busy_state(core, opts)
     link = state.session
-    state = %{type(state, "draft") | switch: dummy_switch({:resume, "AAAAAAAAAAAA"})}
+    state = %{type(state, "draft") | switch: dummy_switch({:resume, "AAAAAAAAAAAA", nil})}
 
     state = state |> key("esc") |> until(&(&1.type == :queue_dropped))
     assert value(state) == "draft"
@@ -217,7 +219,7 @@ defmodule Helyx.TUI.SwitchTest do
   test "failed switch before session_end restores queue, then session_end exits the TUI",
        %{core: core, opts: opts} do
     {current, state} = busy_state(core, opts)
-    switch = dummy_switch({:resume, "AAAAAAAAAAAA"})
+    switch = dummy_switch({:resume, "AAAAAAAAAAAA", nil})
     state = %{type(state, "draft") | switch: switch}
     sub = state.session_ref
 
@@ -242,7 +244,7 @@ defmodule Helyx.TUI.SwitchTest do
         messages: [Message.user("queued")]
       })
 
-    switch = dummy_switch({:resume, "AAAAAAAAAAAA"}, dropped: [dropped])
+    switch = dummy_switch({:resume, "AAAAAAAAAAAA", nil}, dropped: [dropped])
     state = info({:helyx_end, state.session_ref, :crashed}, %{state | switch: switch})
     assert state.switch.down == {:down, :crashed}
 
@@ -268,7 +270,10 @@ defmodule Helyx.TUI.SwitchTest do
     state = current |> mount!(opts) |> command("/resume") |> listed()
 
     {:ok, saved_items, _} = Store.list_saved(Helyx.Core.store(core), dir, 256)
-    expected = for s <- saved_items, s.id != current.id, do: {s.id, SessionList.line(s, false)}
+
+    expected =
+      for s <- saved_items, s.id != current.id, do: {s.id, s.cwd, SessionList.line(s, false)}
+
     assert Enum.sort(Enum.map(expected, &elem(&1, 0))) == Enum.sort([first.id, second.id])
     assert state.list.items == expected
     assert value(state) == ""
@@ -276,7 +281,7 @@ defmodule Helyx.TUI.SwitchTest do
     [_transcript, {%Rows{items: items, selected: 0}, rect}, _footer] =
       TUI.render(state, %{width: 160, height: 20})
 
-    assert items == Enum.map(expected, &elem(&1, 1))
+    assert items == Enum.map(expected, &elem(&1, 2))
     assert rect.height == 4
 
     assert key(state, "up").list.selected == 0
@@ -284,7 +289,7 @@ defmodule Helyx.TUI.SwitchTest do
     assert state.list.selected == 1
     assert key(state, "down").list.selected == 1
 
-    {target, _line} = Enum.at(expected, 1)
+    {target, _cwd, _line} = Enum.at(expected, 1)
     state = key(state, "enter")
     assert state.list == nil
     state = finish(state)
@@ -293,6 +298,16 @@ defmodule Helyx.TUI.SwitchTest do
     assert state.session.id == target
     cells = ViewModel.cells(state.vm)
     assert List.last(cells) == {:infos, ["resumed session"]}
+
+    # Resuming a folder-backed session from a cwd-less TUI updates cwd, footer, and `/new`.
+    {:ok, nocwd} = Helyx.Sessions.start(core, model: opts[:model])
+    nocwd_state = nocwd |> mount!(Keyword.put(opts, :cwd, nil)) |> command("/resume") |> listed()
+    assert nocwd_state.cwd == nil and nocwd_state.location == ""
+    nocwd_state = nocwd_state |> key("enter") |> finish()
+    assert nocwd_state.cwd == dir and nocwd_state.location != ""
+    after_new = nocwd_state |> command("/new") |> finish()
+    assert after_new.cwd == dir
+    assert Enum.find(Helyx.Sessions.list_live(core), &(&1.id == after_new.session.id)).cwd == dir
     prompt = if target == first.id, do: "first prompt", else: "second prompt"
     assert match?(%Message{role: :user}, hd(cells)) and Message.text(hd(cells)) == prompt
   end
@@ -343,7 +358,7 @@ defmodule Helyx.TUI.SwitchTest do
     {:ok, current} = start(core, opts)
     state = current |> mount!(opts) |> command("/resume") |> listed()
     link = state.session
-    assert [{id, _line}] = state.list.items
+    assert [{id, _cwd, _line}] = state.list.items
     assert id == broken.id
 
     state = state |> key("enter") |> finish()
@@ -449,7 +464,7 @@ defmodule Helyx.TUI.SwitchTest do
   end
 
   test "the list keeps one item row, and the transcript one row from 4 rows of room" do
-    list = %SessionList{items: for(n <- 1..5, do: {"id#{n}", "line #{n}"})}
+    list = %SessionList{items: for(n <- 1..5, do: {"id#{n}", "/r", "line #{n}"})}
 
     for {room, expected} <- [{3, 3}, {4, 3}, {5, 4}, {8, 7}, {9, 7}],
         do: assert(SessionList.rows(list, room) == expected)

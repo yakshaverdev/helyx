@@ -47,9 +47,8 @@ defmodule Helyx.Worktree do
           {:ok, %{path: Path.t(), branch: String.t(), setup: String.t() | nil, rel: Path.t()}}
           | {:error, String.t()}
   def create(folder, branch, base, opts \\ []) do
-    folder = Path.expand(folder)
-
-    with :ok <- check_name(branch),
+    with {:ok, folder} <- expand_folder(folder),
+         :ok <- check_name(branch),
          {:ok, repo} <- repository(folder, opts),
          :ok <- check_git_name(folder, branch, opts),
          :ok <- check_new_branch(repo.top, branch, opts),
@@ -89,9 +88,8 @@ defmodule Helyx.Worktree do
   @spec list(Path.t(), keyword()) ::
           {:ok, [%{:path => Path.t(), optional(atom()) => term()}]} | {:error, String.t()}
   def list(folder, opts \\ []) do
-    folder = Path.expand(folder)
-
-    with {:ok, repo} <- repository(folder, opts),
+    with {:ok, folder} <- expand_folder(folder),
+         {:ok, repo} <- repository(folder, opts),
          {:ok, paths} <- worktrees(repo.top, opts),
          do: statuses(paths, opts)
   end
@@ -130,15 +128,22 @@ defmodule Helyx.Worktree do
   """
   @spec remove(Path.t(), keyword()) :: :ok | {:error, :dirty_worktree | String.t()}
   def remove(path, opts \\ []) do
-    path = Path.expand(path)
-
-    with :ok <- check_owned(path, opts),
+    with {:ok, path} <- expand_folder(path),
+         :ok <- check_owned(path, opts),
          {:ok, common} <- linked(path, opts),
          :ok <- check_clean(path, opts),
          :ok <- remove_worktree(common, path, opts) do
       prune(common, opts)
     end
   end
+
+  defp expand_folder(folder) when is_binary(folder) do
+    if String.trim(folder) == "" or String.contains?(folder, <<0>>),
+      do: {:error, "working directory is required"},
+      else: {:ok, Path.expand(folder)}
+  end
+
+  defp expand_folder(_folder), do: {:error, "working directory is required"}
 
   defp check_name(branch) do
     if Regex.match?(@name, branch) and not String.contains?(branch, ".."),

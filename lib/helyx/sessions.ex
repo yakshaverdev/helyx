@@ -44,7 +44,7 @@ defmodule Helyx.Sessions do
     @type t :: %__MODULE__{
             id: String.t(),
             instance_id: String.t(),
-            cwd: String.t(),
+            cwd: String.t() | nil,
             model: String.t(),
             status: :idle | :running,
             parent: parent()
@@ -62,7 +62,7 @@ defmodule Helyx.Sessions do
 
     @type t :: %__MODULE__{
             id: String.t(),
-            cwd: String.t(),
+            cwd: String.t() | nil,
             model: String.t(),
             mtime: non_neg_integer(),
             prompt: String.t()

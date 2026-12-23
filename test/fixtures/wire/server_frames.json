@@ -1,5 +1,5 @@
 {
-  "protocol": 19,
+  "protocol": 20,
   "handshake": [
     {
       "name": "challenge, then welcome",
@@ -10,7 +10,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19
+          "protocol": 20
         }
       ],
       "expect": "welcome"
@@ -24,7 +24,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19,
+          "protocol": 20,
           "extensions": [
             "coding",
             "voice"
@@ -42,7 +42,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19,
+          "protocol": 20,
           "extensions": "coding"
         }
       ],
@@ -57,7 +57,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19,
+          "protocol": 20,
           "extensions": [
             "Bad Name!"
           ]
@@ -74,7 +74,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19,
+          "protocol": 20,
           "extensions": null
         }
       ],
@@ -89,7 +89,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19,
+          "protocol": 20,
           "extensions": [
             123
           ]
@@ -106,7 +106,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19,
+          "protocol": 20,
           "extensions": [
             "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08",
             "e09", "e10", "e11", "e12", "e13", "e14", "e15", "e16",
@@ -130,7 +130,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19,
+          "protocol": 20,
           "extensions": [
             "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08",
             "e09", "e10", "e11", "e12", "e13", "e14", "e15", "e16",
@@ -155,7 +155,7 @@
         },
         {
           "type": "welcome",
-          "protocol": 19
+          "protocol": 20
         }
       ],
       "expect": "broken"
@@ -165,7 +165,7 @@
       "frames": [
         {
           "type": "welcome",
-          "protocol": 19
+          "protocol": 20
         }
       ],
       "expect": "broken"
@@ -211,7 +211,7 @@
         {
           "type": "refused",
           "code": "protocol",
-          "server_protocol": 19
+          "server_protocol": 20
         }
       ],
       "expect": "broken"
@@ -875,6 +875,49 @@
             }
           ],
           "next": null
+        }
+      }
+    },
+    {
+      "name": "sessions.saved: null cwd",
+      "op": "sessions.saved",
+      "expect": "valid",
+      "frame": {
+        "type": "res",
+        "id": "1",
+        "ok": true,
+        "result": {
+          "items": [
+            {
+              "id": "AAAAAAAAAAAA",
+              "cwd": null,
+              "model": "fake/echo",
+              "mtime": 0,
+              "prompt": "hi"
+            }
+          ],
+          "next": null
+        }
+      }
+    },
+    {
+      "name": "sessions.live: null cwd",
+      "op": "sessions.live",
+      "expect": "valid",
+      "frame": {
+        "type": "res",
+        "id": "1",
+        "ok": true,
+        "result": {
+          "sessions": [
+            {
+              "id": "AAAAAAAAAAAA",
+              "instance_id": "BBBBBBBBBBBB",
+              "cwd": null,
+              "model": "fake/echo",
+              "status": "idle"
+            }
+          ]
         }
       }
     },

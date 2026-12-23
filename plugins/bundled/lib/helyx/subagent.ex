@@ -4,7 +4,7 @@ defmodule Helyx.Subagent do
   alias Helyx.{Event, Message, Session}
 
   @doc false
-  @spec run(map(), String.t(), [String.t()] | {:exclude, [String.t()]}, String.t()) ::
+  @spec run(map(), String.t() | nil, [String.t()] | {:exclude, [String.t()]}, String.t()) ::
           {:ok, String.t()} | {:error, String.t() | {:start, term()}}
   def run(context, cwd, tools, prompt) do
     tools_opt =

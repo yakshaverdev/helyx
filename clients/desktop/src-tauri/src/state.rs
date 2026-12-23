@@ -148,7 +148,7 @@ pub struct RecordView {
     pub project: Option<String>,
     pub title: String,
     pub labels: Vec<String>,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub prompt: String,
     pub created_at: u64,
@@ -231,7 +231,7 @@ impl From<&Record> for RecordView {
 #[serde(rename_all = "camelCase")]
 pub struct LiveView {
     pub id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub running: bool,
 }
@@ -251,7 +251,7 @@ impl From<&LiveSession> for LiveView {
 #[serde(rename_all = "camelCase")]
 pub struct SavedView {
     pub id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub mtime: u64,
     pub prompt: String,
@@ -486,7 +486,7 @@ impl From<GitFile> for GitFileView {
 #[serde(rename_all = "camelCase")]
 pub struct SearchHitView {
     pub id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub mtime: u64,
     pub snippet: String,

@@ -110,7 +110,7 @@ defmodule Helyx.Session.TailSnapshotTest do
     |> SessionFile.append_message(open)
     |> SessionFile.append_message(Message.user("later"))
 
-    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
+    {:ok, session, _} = Session.resume(core, sessions_dir: dir, cwd: File.cwd!())
     {:ok, tail, _} = Session.subscribe(session, tail: 1)
     assert [%{role: :user} = later] = tail.messages
     assert Message.text(later) == "later"

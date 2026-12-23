@@ -49,7 +49,8 @@ defmodule Helyx.Hub.ApiTest do
 
   @tag max_live: 1
   test "start_session validates inputs, enforces cap, and releases failed starts", ctx do
-    assert Hub.start_session(ctx.hub, ctx.ann, model: "fake/echo") == {:error, :invalid_cwd}
+    assert Hub.start_session(ctx.hub, ctx.ann, cwd: 123, model: "fake/echo") ==
+             {:error, :invalid_cwd}
 
     {:ok, %{id: gone}} = Hub.add_user(ctx.hub, "gone")
     :ok = Hub.remove_user(ctx.hub, gone)
@@ -57,8 +58,12 @@ defmodule Helyx.Hub.ApiTest do
     assert Helyx.Sessions.list_live(ctx.core) == []
 
     assert {:error, {:invalid_model_ref, _}} = start(ctx, ctx.ann, model: "bad")
-    assert {:ok, _} = start(ctx, ctx.ann)
-    assert start(ctx, ctx.ann) == {:error, :too_many_sessions}
+    assert {:ok, s_nil} = Hub.start_session(ctx.hub, ctx.ann, model: "fake/echo")
+
+    assert Hub.start_session(ctx.hub, ctx.ann, cwd: ctx.dir, model: "fake/echo") ==
+             {:error, :too_many_sessions}
+
+    :ok = Helyx.Sessions.stop(s_nil)
     assert {:ok, _} = start(ctx, ctx.bob)
   end
 

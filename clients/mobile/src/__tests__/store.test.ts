@@ -82,6 +82,8 @@ describe("threads and sends", () => {
     expect(start).toHaveBeenCalledWith("/repo", null, null, "supervised", null);
     await store.startThread({ ...request, permission: "autoAcceptEdits" });
     expect(start).toHaveBeenLastCalledWith("/repo", null, null, "autoAcceptEdits", null);
+    await store.startThread({ ...request, cwd: null });
+    expect(start).toHaveBeenLastCalledWith(null, null, null, "supervised", null);
   });
 
   it("manages drafts, pending sends, failure recovery, and steer/follow-up routing", async () => {

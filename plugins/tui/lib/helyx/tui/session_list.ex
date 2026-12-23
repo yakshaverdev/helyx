@@ -21,22 +21,22 @@ defmodule Helyx.TUI.SessionList do
   defstruct [:items, :task, selected: 0, empty: @empty]
 
   @type t :: %__MODULE__{
-          items: [{String.t(), String.t()}] | nil,
+          items: [{String.t(), Path.t() | nil, String.t()}] | nil,
           task: Task.t() | nil,
           selected: non_neg_integer(),
           empty: String.t()
         }
 
-  @spec new(Link.t(), Path.t()) :: t()
+  @spec new(Link.t(), Path.t() | nil) :: t()
   def new(session, cwd),
     do: %__MODULE__{items: nil, task: Task.async(fn -> items(session, cwd) end)}
 
   defp items(session, cwd) do
     with {:ok, summaries} <- Link.saved(session, cwd),
-         do: for(s <- summaries, s.id != session.id, do: {s.id, line(s, false)})
+         do: for(s <- summaries, s.id != session.id, do: {s.id, s.cwd, line(s, is_nil(cwd))})
   end
 
-  @spec read(t(), [{String.t(), String.t()}] | {:error, atom()}) :: t()
+  @spec read(t(), [{String.t(), Path.t() | nil, String.t()}] | {:error, atom()}) :: t()
   def read(list, {:error, reason}) when Link.wire_error?(reason),
     do: %{list | items: [], empty: "could not list the sessions: " <> Link.error_text(reason)}
 
@@ -48,7 +48,8 @@ defmodule Helyx.TUI.SessionList do
     nil
   end
 
-  @spec key(t(), String.t()) :: {:move, t()} | {:pick, String.t()} | :close | :none
+  @spec key(t(), String.t()) ::
+          {:move, t()} | {:pick, String.t(), Path.t() | nil} | :close | :none
   def key(%__MODULE__{items: nil}, code) when code != "esc", do: :none
   def key(%__MODULE__{selected: at} = list, "up"), do: {:move, %{list | selected: max(at - 1, 0)}}
 
@@ -57,8 +58,10 @@ defmodule Helyx.TUI.SessionList do
 
   def key(%__MODULE__{items: []}, "enter"), do: :close
 
-  def key(%__MODULE__{items: items, selected: at}, "enter"),
-    do: {:pick, elem(Enum.at(items, at), 0)}
+  def key(%__MODULE__{items: items, selected: at}, "enter") do
+    {id, cwd, _line} = Enum.at(items, at)
+    {:pick, id, cwd}
+  end
 
   def key(_list, "esc"), do: :close
   def key(_list, _code), do: :none
@@ -73,7 +76,7 @@ defmodule Helyx.TUI.SessionList do
 
   def widget(%__MODULE__{items: items, selected: at}) do
     %Rows{
-      items: Enum.map(items, &elem(&1, 1)),
+      items: Enum.map(items, &elem(&1, 2)),
       selected: at,
       highlight_style: %Style{modifiers: [:reversed]},
       block: box()
@@ -100,7 +103,8 @@ defmodule Helyx.TUI.SessionList do
   end
 
   @doc "A folder from a file, cleaned, as its last #{@folder_width} code points: the end tells folders apart."
-  @spec folder(String.t()) :: String.t()
+  @spec folder(String.t() | nil) :: String.t()
+  def folder(nil), do: ""
   def folder(cwd), do: cwd |> one_line() |> take(-@folder_width)
 
   @doc """

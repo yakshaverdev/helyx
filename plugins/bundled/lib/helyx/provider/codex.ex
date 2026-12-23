@@ -37,14 +37,15 @@ defmodule Helyx.Provider.Codex do
 
   @impl true
   def init(model, tools, opts) do
-    with {:ok, info} <- ModelInfo.lookup_for(opts[:core], id(), "openai", model),
+    with {:ok, cwd} <- HarnessIO.require_cwd(opts),
+         {:ok, info} <- ModelInfo.lookup_for(opts[:core], id(), "openai", model),
          {:ok, options} <- Program.options(opts, tools),
          {:ok, exe} <- HarnessIO.find("codex") do
       state = %State{
         exe: exe,
         model: model,
         items: %Items{info: info},
-        cwd: Keyword.fetch!(opts, :cwd),
+        cwd: cwd,
         resume: Program.resumable(opts[:resume_id])
       }
 

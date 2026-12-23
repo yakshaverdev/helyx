@@ -95,10 +95,10 @@ defmodule Helyx.StoreTest do
   end
 
   describe "WAL setup, migrations, and permissions" do
-    test "opens in WAL mode at v4 and rejects unknown schema versions", %{dir: dir, tmp_dir: tmp} do
+    test "opens in WAL mode at v5 and rejects unknown schema versions", %{dir: dir, tmp_dir: tmp} do
       assert File.regular?(Store.db_path(dir))
       assert query!(dir, "PRAGMA journal_mode") == [["wal"]]
-      assert query!(dir, "PRAGMA user_version") == [[4]]
+      assert query!(dir, "PRAGMA user_version") == [[5]]
 
       other = Path.join(tmp, "future")
       seed = start_supervised!({Store, dir: other}, id: :future_seed)
@@ -135,9 +135,24 @@ defmodule Helyx.StoreTest do
       stop_supervised!(Store)
 
       store = start_supervised!({Store, dir: dir})
-      assert query!(dir, "PRAGMA user_version") == [[4]]
+      assert query!(dir, "PRAGMA user_version") == [[5]]
       assert {:ok, [%{session_id: ^v1_id}]} = Store.search(store, "migration")
       assert {:ok, resumed} = Store.load_session(store, id, "/repo")
+
+      # Migrated v5 store accepts NULL cwd sessions while preserving foreign-key cascade.
+      {null_id, null_h} = seed_session(store, nil, "test/ok", "cwdless after migration")
+      assert {:ok, %{cwd: nil}} = Store.find(store, null_id)
+      assert {:ok, ^null_id, nil} = Store.pick(store, nil)
+      assert {:ok, ^null_id, nil} = Store.pick(store, :any, id: null_id)
+      assert {:error, :not_found} = Store.pick(store, "/repo", id: null_id)
+      assert {:ok, [%{session_id: ^null_id, cwd: nil}]} = Store.search(store, "cwdless")
+      assert {:ok, md} = Store.export_markdown(store, null_id)
+      refute md =~ "**Directory:**"
+      assert {:ok, jsonl} = Store.export_jsonl(store, null_id)
+      assert jsonl =~ ~s("cwd":null)
+      _ = null_h
+      :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [null_id])
+      assert {:ok, []} = Store.list_entries(store, session_id: null_id)
 
       assert Enum.map(resumed.messages, &{&1.id, Message.text(&1)}) == [
                {dup_id, "earliest copy"},
@@ -153,6 +168,42 @@ defmodule Helyx.StoreTest do
       # Corrupt limits fail closed on load_session.
       :ok = Store.execute(store, "UPDATE sessions SET limits = ?1 WHERE id = ?2", ["{bad", id])
       assert {:error, {:invalid_entry, _}} = Store.load_session(store, id, "/repo")
+
+      # Store.pick/2 with :any selects the newest session across all folders (not literal "any").
+      {newest_id, _} = seed_session(store, "/other", "test/ok", "newest across folders")
+      assert {:ok, ^newest_id, "/other"} = Store.pick(store, :any)
+
+      # A v4 database with an orphan session_entry rolls back v4->v5 and keeps user_version at 4.
+      bad_dir = Path.join(dir, "fk_fail")
+      File.mkdir_p!(bad_dir)
+      bad_db_path = Store.db_path(bad_dir)
+      {:ok, bad_db} = Sqlite3.open(bad_db_path)
+
+      :ok =
+        Sqlite3.execute(bad_db, """
+        PRAGMA foreign_keys = OFF;
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, cwd TEXT NOT NULL, model TEXT NOT NULL,
+          parent_session_id TEXT, parent_call_id TEXT,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          prompt TEXT NOT NULL DEFAULT '', limits TEXT
+        );
+        CREATE TABLE session_entries (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          type TEXT NOT NULL, timestamp TEXT NOT NULL, payload TEXT NOT NULL
+        );
+        INSERT INTO session_entries (session_id, type, timestamp, payload)
+        VALUES ('orphan000001', 'message', '2026-01-01T00:00:00Z', '{}');
+        PRAGMA user_version = 4;
+        """)
+
+      :ok = Sqlite3.close(bad_db)
+
+      for _ <- 1..2 do
+        assert {:error, {:foreign_key_check_failed, _}} =
+                 Helyx.Store.Sqlite.open_and_prepare(bad_db_path)
+      end
     end
 
     test "enforces 0600 permissions on db/sidecars and rejects symlinks", %{tmp_dir: tmp} do
@@ -309,7 +360,7 @@ defmodule Helyx.StoreTest do
       {:ok, _} = Store.append_model_change(h3, "test/c2")
 
       assert {:ok, ^s3, "/repo"} = Store.pick(store, "/repo")
-      assert {:ok, ^child, "/repo"} = Store.pick(store, nil, id: child)
+      assert {:ok, ^child, "/repo"} = Store.pick(store, :any, id: child)
 
       assert {:ok, [%SessionSummary{id: ^s3, model: "test/c2", prompt: "third"}, %{id: ^s2}],
               next} = Store.list_saved(store, :all, 2)

@@ -54,9 +54,8 @@ export function NewThreadSheet({ visible, cwd: preset, onClose, onStarted }: { v
   const entry = findModel(catalog, model);
 
   const submit = async () => {
-    if (!cwd.trim()) return;
     setBusy(true);
-    const base: StartRequest = { cwd: cwd.trim(), prompt, model, effort };
+    const base: StartRequest = { cwd: cwd.trim() || null, prompt, model, effort };
     const request = start ? start.apply(values, base) : base;
     const previous = state.snapshot.followed;
     const send = await store.startThread(request);
@@ -91,14 +90,14 @@ export function NewThreadSheet({ visible, cwd: preset, onClose, onStarted }: { v
         ))}
       </ScrollView>
       <View style={{ paddingHorizontal: 16, paddingTop: 4 }}>
-        <Field mono value={cwd} onChangeText={setCwd} placeholder="/path/to/folder" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Folder path" />
+        <Field mono value={cwd} onChangeText={setCwd} placeholder="/path/to/folder (optional)" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Folder path" />
       </View>
       {start ? <start.Fields ctx={ctx} cwd={cwd} values={values} onChange={setValues} /> : null}
       <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingTop: 16, gap: 4 }}>
         <Chip label={entry?.name ?? "Model"} leading={entry ? <ProviderIcon id={splitRef(entry.ref).provider} /> : null} onPress={() => setPicking(true)} />
         {entry?.efforts.length ? <Chip label={effort ?? "Effort"} onPress={() => setPicking(true)} /> : null}
         <View style={{ flex: 1 }} />
-        <Button label={busy ? "Starting…" : "Start thread"} kind="ink" disabled={busy || !cwd.trim()} onPress={() => void submit()} />
+        <Button label={busy ? "Starting…" : "Start thread"} kind="ink" disabled={busy} onPress={() => void submit()} />
       </View>
       <ModelSheet
         visible={picking}

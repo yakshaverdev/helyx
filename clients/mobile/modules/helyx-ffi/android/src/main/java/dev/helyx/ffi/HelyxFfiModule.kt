@@ -96,8 +96,8 @@ class HelyxFfiModule : Module() {
 
     // Operations: each gives the number of its send.
 
-    AsyncFunction("startSession") { cwd: String -> current().startSession(cwd).toDouble() }
-    AsyncFunction("startSessionWith") { cwd: String, model: String?, worktree: Map<String, Any?>?, permission: String, effort: String? ->
+    AsyncFunction("startSession") { cwd: String? -> current().startSession(cwd).toDouble() }
+    AsyncFunction("startSessionWith") { cwd: String?, model: String?, worktree: Map<String, Any?>?, permission: String, effort: String? ->
       current().startSessionWith(cwd, model, worktree?.let(Decode::worktree), Decode.permission(permission), effort).toDouble()
     }
     AsyncFunction("resumeSession") { id: String -> current().resumeSession(id).toDouble() }

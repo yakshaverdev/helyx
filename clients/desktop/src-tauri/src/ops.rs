@@ -61,11 +61,11 @@ pub fn message(session: &str, text: &str, kind: &str) -> Result<Operation, Strin
     .map_err(invalid)
 }
 
-/// A start in `cwd`. With `worktree`, the session runs in a new worktree on
-/// the branch `helyx/<branch>`, at `base`, or at the local HEAD
-/// when no base is given.
+/// A start, optionally in `cwd`. With `worktree`, `cwd` is required and the
+/// session runs in a new worktree on the branch `helyx/<branch>`, at `base`, or
+/// at the local HEAD when no base is given.
 pub fn start(
-    cwd: &str,
+    cwd: Option<&str>,
     model: Option<&str>,
     worktree: bool,
     base: Option<&str>,
@@ -73,9 +73,7 @@ pub fn start(
     modes: (Option<PermissionMode>, Option<InteractionMode>),
     effort: Option<&str>,
 ) -> Result<Operation, String> {
-    if cwd.trim().is_empty() {
-        return Err("choose a project folder to start a thread".to_owned());
-    }
+    let cwd = cwd.filter(|s| !s.trim().is_empty());
     let tree = worktree.then(|| NewWorktree {
         branch: branch.to_owned(),
         base: base
@@ -271,7 +269,16 @@ mod tests {
     fn start_handles_worktree_base_and_blank_cwd() {
         let branch = worktree_branch(42);
         assert_eq!(
-            start("/r", Some(""), true, Some(" "), &branch, (None, None), None).unwrap(),
+            start(
+                Some("/r"),
+                Some(""),
+                true,
+                Some(" "),
+                &branch,
+                (None, None),
+                None
+            )
+            .unwrap(),
             Operation::start_worktree(
                 "/r",
                 None,
@@ -285,7 +292,7 @@ mod tests {
         );
         assert_eq!(
             start(
-                "/r",
+                Some("/r"),
                 Some("a/b"),
                 false,
                 Some("main"),
@@ -294,9 +301,31 @@ mod tests {
                 None
             )
             .unwrap(),
-            Operation::start("/r", Some("a/b")).unwrap()
+            Operation::start(Some("/r"), Some("a/b")).unwrap()
         );
-        assert!(start(" ", None, false, None, &branch, (None, None), None).is_err());
+        assert_eq!(
+            start(
+                Some("/repo "),
+                None,
+                false,
+                None,
+                &branch,
+                (None, None),
+                None
+            )
+            .unwrap(),
+            Operation::start(Some("/repo "), None).unwrap()
+        );
+        assert_eq!(
+            start(None, None, false, None, &branch, (None, None), None).unwrap(),
+            Operation::start(None, None).unwrap()
+        );
+        assert_eq!(
+            start(Some(" "), None, false, None, &branch, (None, None), None).unwrap(),
+            Operation::start(None, None).unwrap()
+        );
+        assert!(start(None, None, true, None, &branch, (None, None), None).is_err());
+        assert!(start(Some(" "), None, true, None, &branch, (None, None), None).is_err());
     }
 
     #[test]

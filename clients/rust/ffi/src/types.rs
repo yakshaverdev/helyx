@@ -84,7 +84,7 @@ pub struct Snapshot {
 pub struct LiveSession {
     pub id: String,
     pub instance_id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub running: bool,
 }
@@ -96,7 +96,7 @@ pub struct Record {
     pub title: String,
     /// The first prompt of the session, uncut: a host cuts it for its row.
     pub prompt: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub status: Status,
     /// The session of the parent, when the record has one.
@@ -295,7 +295,7 @@ pub struct GitFile {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SearchHit {
     pub id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub mtime: u64,
     pub snippet: String,
@@ -406,7 +406,7 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SavedSession {
     pub id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub model: String,
     pub mtime: u64,
     pub prompt: String,

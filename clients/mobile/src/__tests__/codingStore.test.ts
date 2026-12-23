@@ -83,6 +83,14 @@ describe("the coding store", () => {
     expect(state().changes?.files.map((f) => f.path)).toEqual(["clients/rust/net/src/pair.rs", "clients/rust/net/tests/pair.rs"]);
     expect(state().checkpoints["s-docs"]?.length).toBeGreaterThan(0);
 
+    // Inspector pill hides stale cached changes when thread has no cwd or a different cwd.
+    const { changesPill } = await import("../products/coding_agent/thread");
+    const current = store.getState();
+    const baseThread = { id: "t", title: "t", project: null, model: "m", status: "idle" as const, activeAt: 0, inbox: { pinned: false, snoozedUntil: null, settledAt: null, archivedAt: null, lastReadSeq: 0, state: "active" as const, unread: false }, child: false };
+    expect(changesPill({ state: current, thread: { ...baseThread, cwd: null } })).toBeNull();
+    expect(changesPill({ state: current, thread: { ...baseThread, cwd: "/home/dev/other" } })).toBeNull();
+    expect(changesPill({ state: current, thread: { ...baseThread, cwd: "/home/dev/helyx" } })).not.toBeNull();
+
     // Rejects empty path list; awaits explicit paths commit outcome.
     expect(await coding.commit("/home/dev/helyx", "Guard the reconnect", [])).toBe(false);
     expect(commitSpy).not.toHaveBeenCalled();

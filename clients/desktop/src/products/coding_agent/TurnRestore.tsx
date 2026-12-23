@@ -14,19 +14,20 @@ import { byTurnId, checkpointOf } from "./checkpoints";
 export function useCheckpoints(api: ShellApi): TurnFoot {
   const { bridge, toast } = api;
   const session = api.view?.session ?? null;
+  const hasWorkspace = Boolean(api.thread && api.state.workspaces.threads[api.thread.session]);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   /** The checkpoint that the person restored last. */
   const [restored, setRestored] = useState<string | null>(null);
   const finished = api.turns.filter((t) => !t.open).length;
 
   useEffect(() => {
-    if (!session) return setCheckpoints([]);
+    if (!session || !hasWorkspace) return setCheckpoints([]);
     let live = true;
     bridge.checkpointsList(session).then((list) => live && setCheckpoints(list), () => live && setCheckpoints([]));
     return () => {
       live = false;
     };
-  }, [bridge, session, finished]);
+  }, [bridge, session, hasWorkspace, finished]);
 
   // The control does not change while a turn streams: the transcript changes, and the checkpoints do not.
   return useMemo(() => {

@@ -1388,11 +1388,11 @@ mod tests {
             .unwrap();
         shared
             .client
-            .receive(r#"{"type":"welcome","protocol":19}"#)
+            .receive(r#"{"type":"welcome","protocol":20}"#)
             .unwrap();
         shared.saved.push(helyx_client_core::frame::SavedSession {
             id: "s1".into(),
-            cwd: "/tmp".into(),
+            cwd: Some("/tmp".into()),
             model: "fake/echo".into(),
             mtime: 1,
             prompt: "q".into(),

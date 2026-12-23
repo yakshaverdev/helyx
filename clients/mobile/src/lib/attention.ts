@@ -13,7 +13,7 @@ export interface Thread {
   id: string;
   title: string;
   project: string | null;
-  cwd: string;
+  cwd: string | null;
   model: string;
   status: Status;
   activeAt: number;
@@ -39,7 +39,8 @@ export function titleOf(title: string, prompt: string, fallback: string): string
   return text.length > 80 ? `${text.slice(0, 79)}…` : text;
 }
 
-export function basename(path: string): string {
+export function basename(path: string | null): string {
+  if (!path) return "";
   const parts = path.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? path;
 }
@@ -47,7 +48,7 @@ export function basename(path: string): string {
 export function threadOfRecord(r: Record): Thread {
   return {
     id: r.session,
-    title: titleOf(r.title, r.prompt, basename(r.cwd)),
+    title: titleOf(r.title, r.prompt, basename(r.cwd) || r.session),
     project: r.project,
     cwd: r.cwd,
     model: r.model,

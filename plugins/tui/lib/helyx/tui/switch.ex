@@ -2,13 +2,13 @@ defmodule Helyx.TUI.Switch do
   @moduledoc false
 
   alias Helyx.Event
-  alias Helyx.TUI.{Composer, Link, Question, ViewModel}
+  alias Helyx.TUI.{Composer, Footer, Link, Question, ViewModel}
   require Link
 
   @enforce_keys [:task, :target]
   defstruct [:task, :target, down: nil, dropped: []]
 
-  @type target :: :new | {:resume, String.t()}
+  @type target :: :new | {:resume, String.t(), Path.t() | nil}
 
   @type down :: {:down, :stopped | :crashed} | nil
   @type t :: %__MODULE__{
@@ -87,9 +87,15 @@ defmodule Helyx.TUI.Switch do
   end
 
   defp run(target, old, opts, sub) do
+    cwd =
+      case target do
+        :new -> opts.cwd
+        {:resume, _id, target_cwd} -> target_cwd
+      end
+
     with {:ok, new} <- Link.open(old, target, opts),
          :ok <- Link.unsubscribe(old, sub),
-         do: {:ok, new}
+         do: {:ok, new, cwd}
   end
 
   @spec down(map(), :stopped | :crashed) :: map()
@@ -111,10 +117,15 @@ defmodule Helyx.TUI.Switch do
 
   defp event(state, _event), do: state
 
-  @spec done(map(), {:ok, Link.t()} | {:error, term()}) :: map()
-  def done(%{switch: switch} = state, {:ok, session}) do
+  @spec done(map(), {:ok, Link.t(), Path.t() | nil} | {:error, term()}) :: map()
+  def done(%{switch: switch} = state, {:ok, session, cwd}) do
     info = if switch.target == :new, do: "new session", else: "resumed session"
-    state = bind(%{state | switch: nil}, session, info)
+
+    state =
+      state
+      |> Map.merge(%{switch: nil, cwd: cwd, location: Footer.location(cwd, nil), branch_ref: nil})
+      |> bind(session, info)
+
     %{state | composer: Composer.end_recall(state.composer)}
   end
 

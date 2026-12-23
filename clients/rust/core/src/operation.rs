@@ -133,7 +133,7 @@ enum Request {
         answer: Json,
     },
     Start {
-        cwd: String,
+        cwd: Option<String>,
         model: Option<String>,
         worktree: Option<NewWorktree>,
         permission: Option<PermissionMode>,
@@ -427,6 +427,8 @@ pub enum Invalid {
     Limit,
     /// A folder over `MAX_CWD_BYTES`.
     CwdTooLarge,
+    /// A `start` with a worktree but no working directory.
+    WorktreeRequiresCwd,
     /// A model ref over `MAX_MODEL_BYTES`, with whitespace or a control
     /// character, or with an empty provider or model.
     ModelRef,
@@ -491,6 +493,7 @@ impl Invalid {
             Invalid::AnswerInteger => "the answer has an integer over 100 digits",
             Invalid::Limit => "the limit of a page is 1 to 256",
             Invalid::CwdTooLarge => "the folder is over 1024 bytes",
+            Invalid::WorktreeRequiresCwd => "a worktree requires a working directory",
             Invalid::ModelRef => "not a model ref: use provider/model",
             Invalid::Branch => {
                 "the branch must be 1 to 64 bytes of a-z, 0-9, '.', '_', '/', and '-'"
@@ -622,9 +625,9 @@ impl Operation {
         }))
     }
 
-    /// A `start` of a new session in `cwd`, with the default model of the
-    /// server when `model` is none.
-    pub fn start(cwd: &str, model: Option<&str>) -> Result<Operation, Invalid> {
+    /// A `start` of a new session, optionally in `cwd`, with the default model
+    /// of the server when `model` is none.
+    pub fn start(cwd: Option<&str>, model: Option<&str>) -> Result<Operation, Invalid> {
         Self::start_with(cwd, model, None, None, None, None)
     }
 
@@ -634,20 +637,25 @@ impl Operation {
         model: Option<&str>,
         worktree: NewWorktree,
     ) -> Result<Operation, Invalid> {
-        Self::start_with(cwd, model, Some(worktree), None, None, None)
+        Self::start_with(Some(cwd), model, Some(worktree), None, None, None)
     }
 
     /// Bind all session options before the first prompt can run.
     pub fn start_with(
-        cwd: &str,
+        cwd: Option<&str>,
         model: Option<&str>,
         worktree: Option<NewWorktree>,
         permission: Option<PermissionMode>,
         interaction: Option<InteractionMode>,
         effort: Option<&str>,
     ) -> Result<Operation, Invalid> {
-        folder(cwd)?;
+        if let Some(cwd) = cwd {
+            folder(cwd)?;
+        }
         if let Some(tree) = &worktree {
+            if cwd.is_none_or(|c| c.trim().is_empty()) {
+                return Err(Invalid::WorktreeRequiresCwd);
+            }
             branch(&tree.branch)?;
             if let Some(base) = &tree.base {
                 commit(base)?;
@@ -657,7 +665,7 @@ impl Operation {
             effort_level(value)?;
         }
         Ok(Operation(Request::Start {
-            cwd: cwd.to_owned(),
+            cwd: cwd.map(str::to_owned),
             model: model.map(str::to_owned),
             worktree,
             permission,
@@ -1134,7 +1142,7 @@ impl Operation {
                 interaction,
                 effort,
             } => Params::new()
-                .str("cwd", cwd)
+                .opt_str("cwd", cwd.as_deref())
                 .opt_str("model", model.as_deref())
                 .opt_str("permission_mode", permission.map(PermissionMode::as_str))
                 .opt_str("interaction_mode", interaction.map(InteractionMode::as_str))

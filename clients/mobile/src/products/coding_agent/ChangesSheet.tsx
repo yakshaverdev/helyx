@@ -70,10 +70,10 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
   const chosen = scope === "uncommitted" && activeChanges ? files.filter(isSelected) : [];
   const totals = totalsOfFiles(files);
   const ahead = worktree?.ahead ?? 0;
-  const pushable = ahead > 0 || code.lastCommit !== null;
+  const pushable = Boolean(cwd) && (ahead > 0 || code.lastCommit !== null);
 
   const commit = async () => {
-    if (!chosen.length || !activeChanges) return;
+    if (!cwd || !chosen.length || !activeChanges) return;
     setBusy(true);
     const ok = await coding.commit(
       cwd,
@@ -238,6 +238,7 @@ export function ChangesSheet({ ctx, visible, onClose, focus }: { ctx: ShellConte
             style={{ flex: 1 }}
             disabled={!pushable}
             onPress={() => {
+              if (!cwd) return;
               void coding.pushCommits(cwd).then(() => haptic.success());
             }}
           />

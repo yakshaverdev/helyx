@@ -11,6 +11,9 @@ defmodule Helyx.Store do
   `max_output_tokens`, `providers`). Migrated pre-v4 rows have `limits = NULL`
   (no stored restriction); callers such as Hub or transports narrow them on
   resume. Malformed `limits` data fails closed on load.
+
+  Schema version 5 makes `sessions.cwd` nullable so sessions without a
+  filesystem working directory store `NULL` instead of a dummy folder path.
   """
 
   use GenServer
@@ -40,7 +43,7 @@ defmodule Helyx.Store do
 
   @type session_meta :: %{
           :id => String.t(),
-          :cwd => String.t(),
+          :cwd => String.t() | nil,
           :model => String.t(),
           :parent => Helyx.Sessions.Live.parent(),
           :prompt => String.t(),
@@ -59,7 +62,7 @@ defmodule Helyx.Store do
 
   @type search_hit :: %{
           session_id: String.t(),
-          cwd: String.t(),
+          cwd: String.t() | nil,
           model: String.t(),
           snippet: String.t(),
           updated_at: integer()
@@ -87,7 +90,7 @@ defmodule Helyx.Store do
     @type t :: %__MODULE__{
             handle: Helyx.Store.t(),
             id: String.t(),
-            cwd: String.t(),
+            cwd: String.t() | nil,
             model: String.t(),
             messages: [Message.t()],
             parent: Helyx.Sessions.Live.parent(),
@@ -143,7 +146,7 @@ defmodule Helyx.Store do
   @spec create_session(
           GenServer.server(),
           String.t(),
-          String.t(),
+          String.t() | nil,
           String.t(),
           Helyx.Sessions.Live.parent(),
           keyword()
@@ -269,20 +272,21 @@ defmodule Helyx.Store do
 
   @doc """
   Loads a session and folds its ordered entries into a `%Helyx.Store.Resumed{}`
-  struct. When `cwd` is non-nil, verifies that the stored session belongs to `cwd`.
+  struct. When `cwd` is not `:any`, verifies that the stored session matches `cwd`.
   """
-  @spec load_session(GenServer.server(), String.t(), String.t() | nil) ::
+  @spec load_session(GenServer.server(), String.t(), String.t() | nil | :any) ::
           {:ok, Resumed.t()} | {:error, term()}
-  def load_session(store, id, cwd \\ nil) do
+  def load_session(store, id, cwd \\ :any) do
     read(store, &do_load_session(&1, store, &2, id, cwd), {:load_session, store, id, cwd})
   end
 
   @doc """
-  Picks the session to resume: either by `:id` (checking `cwd` if non-nil) or the
-  most recent top-level session for `cwd` that has at least one message.
+  Picks the session to resume: either by `:id` (checking `cwd` unless `:any`) or
+  the most recent top-level session matching `cwd` (including `nil`) that has at
+  least one message.
   """
-  @spec pick(GenServer.server(), String.t() | nil, keyword()) ::
-          {:ok, String.t(), String.t()}
+  @spec pick(GenServer.server(), String.t() | nil | :any, keyword()) ::
+          {:ok, String.t(), String.t() | nil}
           | {:error, :not_found | :invalid_id | :invalid_cwd | term()}
   def pick(store, cwd, opts \\ []) do
     GenServer.call(store, {:pick, cwd, opts}, :infinity)
@@ -359,7 +363,7 @@ defmodule Helyx.Store do
          [first | entries] <- String.split(bytes, "\n", trim: true),
          {:ok, %{"type" => "session", "version" => 1, "cwd" => cwd, "model" => model} = header} <-
            Limits.decode_unique_json(first),
-         {:ok, cwd} <- Input.cwd(cwd),
+         {:ok, cwd} <- Input.optional_cwd(cwd),
          true <- is_binary(model) or {:error, :invalid_model},
          {:ok, _} <- Helyx.ModelRef.parse(model),
          {:ok, parent} <- Input.header_parent(header["parent"]),
@@ -664,15 +668,58 @@ defmodule Helyx.Store do
     end
   end
 
-  defp match_cwd(id, found, cwd) when found == cwd and is_binary(found), do: {:ok, id, cwd}
+  defp match_cwd(id, found, :any) do
+    with {:ok, found} <- Input.optional_cwd(found), do: {:ok, id, found}
+  end
 
-  defp match_cwd(id, found, nil) when is_binary(found) do
-    with {:ok, found} <- Input.cwd(found), do: {:ok, id, found}
+  defp match_cwd(id, found, cwd) when found == cwd do
+    with {:ok, found} <- Input.optional_cwd(found), do: {:ok, id, found}
   end
 
   defp match_cwd(_id, _found, _cwd), do: {:error, :not_found}
 
-  defp pick_most_recent(db, cwd) do
+  defp pick_most_recent(db, :any) do
+    sql = """
+    SELECT s.id, s.cwd
+    FROM sessions s
+    WHERE s.parent_session_id IS NULL
+      AND EXISTS (
+        SELECT 1 FROM session_entries e
+        WHERE e.session_id = s.id AND e.type = 'message'
+      )
+    ORDER BY s.updated_at DESC, s.created_at DESC, s.rowid DESC
+    LIMIT 1
+    """
+
+    case Sqlite.query_all(db, sql, []) do
+      {:ok, [[id, row_cwd]]} -> {:ok, id, row_cwd}
+      {:ok, []} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp pick_most_recent(db, nil) do
+    sql = """
+    SELECT s.id, s.cwd
+    FROM sessions s
+    WHERE s.cwd IS NULL
+      AND s.parent_session_id IS NULL
+      AND EXISTS (
+        SELECT 1 FROM session_entries e
+        WHERE e.session_id = s.id AND e.type = 'message'
+      )
+    ORDER BY s.updated_at DESC, s.created_at DESC, s.rowid DESC
+    LIMIT 1
+    """
+
+    case Sqlite.query_all(db, sql, []) do
+      {:ok, [[id, row_cwd]]} -> {:ok, id, row_cwd}
+      {:ok, []} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp pick_most_recent(db, cwd) when is_binary(cwd) do
     sql = """
     SELECT s.id, s.cwd
     FROM sessions s

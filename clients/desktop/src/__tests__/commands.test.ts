@@ -3,6 +3,7 @@ import {
   BUILTIN_SLASH_COMMANDS,
   LARGE_PASTE_BYTES,
   applySlashCommand,
+  commandScopeOf,
   filterSlashCommands,
   isLargePaste,
   mergeSlashCommands,
@@ -78,5 +79,29 @@ describe("slash command autocomplete helpers", () => {
     // Matches names only, not descriptions (avoid hijacking unrelated commands on Enter).
     expect(filterSlashCommands(merged, "helper")).toEqual([]);
     expect(applySlashCommand(parsed[0])).toBe("/commit ");
+
+    // Selecting "No project" leaves command scope null instead of falling back to initialCwd.
+    const state = {
+      workspaces: {
+        threads: {},
+        projects: { "/code/helyx": { path: "/code/helyx", git: true } },
+        initial: "/code/helyx",
+      },
+    } as unknown as Parameters<typeof commandScopeOf>[0];
+    expect(commandScopeOf(state, null, { prompt: "", model: "m" })).toBeNull();
+    expect(commandScopeOf(state, null, { prompt: "", model: "m", cwd: "/code/helyx" })).toBe("/code/helyx");
+
+    // An active thread with no workspace never inherits another session's folder via its Hub project.
+    const shared = {
+      workspaces: {
+        threads: { s1: { cwd: "/work", branch: null, worktree: false, dirty: 0 } },
+        projects: { proj: { path: "/work", git: true } },
+        initial: null,
+      },
+    } as unknown as Parameters<typeof commandScopeOf>[0];
+    const noCwdThread = { session: "s2", project: "proj" } as Parameters<typeof commandScopeOf>[1];
+    const withCwdThread = { session: "s1", project: "proj" } as Parameters<typeof commandScopeOf>[1];
+    expect(commandScopeOf(shared, noCwdThread, { prompt: "", model: "m" })).toBeNull();
+    expect(commandScopeOf(shared, withCwdThread, { prompt: "", model: "m" })).toBe("/work");
   });
 });

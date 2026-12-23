@@ -12,8 +12,13 @@ export const projectGrouping: Grouping = (open) => {
   const groups = new Map<string, ThreadGroup>();
   for (const t of open) {
     const key = projectOf(t);
-    if (!groups.has(key)) groups.set(key, { key, label: key, threads: [], cwd: rootOf(t.cwd) });
-    groups.get(key)!.threads.push(t);
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, { key, label: key, threads: [t], cwd: t.cwd ? rootOf(t.cwd) : null });
+    } else {
+      if (!group.cwd && t.cwd) group.cwd = rootOf(t.cwd);
+      group.threads.push(t);
+    }
   }
   return [...groups.values()];
 };
@@ -25,7 +30,8 @@ export function rootOf(cwd: string): string {
 }
 
 /** The worktree of a cwd: the longest worktree path that holds it. */
-export function worktreeOf(cwd: string, worktrees: Worktree[]): Worktree | null {
+export function worktreeOf(cwd: string | null, worktrees: Worktree[]): Worktree | null {
+  if (!cwd) return null;
   let best: Worktree | null = null;
   for (const w of worktrees) if ((cwd === w.path || cwd.startsWith(`${w.path}/`)) && (!best || w.path.length > best.path.length)) best = w;
   return best;
@@ -33,6 +39,7 @@ export function worktreeOf(cwd: string, worktrees: Worktree[]): Worktree | null 
 
 /** The second line of a row: the branch of a thread that runs in a worktree, none in the main checkout. */
 export function workspaceFacet(t: Pick<Thread, "cwd">, worktrees: Worktree[]): string | null {
+  if (!t.cwd) return null;
   const w = worktreeOf(t.cwd, worktrees);
   if (!w || w.path === rootOf(t.cwd)) return null;
   return w.branch ? `wt/${w.branch.replace(/^helyx\//, "")}` : "detached worktree";

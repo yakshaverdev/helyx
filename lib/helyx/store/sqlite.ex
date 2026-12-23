@@ -3,7 +3,7 @@ defmodule Helyx.Store.Sqlite do
 
   alias Exqlite.Sqlite3
 
-  @schema_version 4
+  @schema_version 5
   @sidecars ["-wal", "-shm", "-journal"]
 
   @pragmas """
@@ -104,6 +104,40 @@ defmodule Helyx.Store.Sqlite do
   ALTER TABLE sessions ADD COLUMN limits TEXT;
 
   PRAGMA user_version = 4;
+  """
+
+  # Version 5: make sessions.cwd nullable so non-coding sessions do not require a
+  # filesystem working directory. Rebuilds `sessions` with foreign_keys disabled
+  # outside the transaction so `session_entries` ON DELETE CASCADE is not triggered.
+  @nullable_cwd_sql """
+  CREATE TABLE sessions_v5 (
+    id TEXT PRIMARY KEY,
+    cwd TEXT,
+    model TEXT NOT NULL,
+    parent_session_id TEXT,
+    parent_call_id TEXT,
+    prompt TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    limits TEXT
+  );
+
+  INSERT INTO sessions_v5 (
+    id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, limits
+  )
+  SELECT id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, limits
+  FROM sessions;
+
+  DROP TABLE sessions;
+  ALTER TABLE sessions_v5 RENAME TO sessions;
+
+  CREATE INDEX IF NOT EXISTS idx_sessions_updated
+    ON sessions (updated_at DESC, id DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_sessions_cwd_updated
+    ON sessions (cwd, updated_at DESC, id DESC);
+
+  PRAGMA user_version = 5;
   """
 
   @stmt_specs [
@@ -378,6 +412,29 @@ defmodule Helyx.Store.Sqlite do
   defp migrate(db, 3) do
     with :ok <- transaction(db, fn -> Sqlite3.execute(db, @limits_sql) end),
          do: migrate(db, 4)
+  end
+
+  defp migrate(db, 4) do
+    with :ok <- Sqlite3.execute(db, "PRAGMA foreign_keys = OFF;") do
+      result =
+        try do
+          transaction(db, fn ->
+            with :ok <- Sqlite3.execute(db, @nullable_cwd_sql),
+                 {:ok, []} <- query_all(db, "PRAGMA foreign_key_check", []) do
+              :ok
+            else
+              {:ok, violations} -> {:error, {:foreign_key_check_failed, violations}}
+              {:error, _} = error -> error
+            end
+          end)
+        after
+          _ = Sqlite3.execute(db, "PRAGMA foreign_keys = ON;")
+        end
+
+      with :ok <- result,
+           :ok <- Sqlite3.execute(db, "PRAGMA foreign_keys = ON;"),
+           do: migrate(db, 5)
+    end
   end
 
   defp migrate(_db, @schema_version), do: :ok

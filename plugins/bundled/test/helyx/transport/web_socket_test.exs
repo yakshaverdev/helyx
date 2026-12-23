@@ -725,6 +725,97 @@ defmodule Helyx.Transport.WebSocketTest do
     assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", port2, [])
   end
 
+  @tag :tmp_dir
+  test "sessions start, persist, search, and resume without a cwd; fs tools and harnesses refuse cleanly",
+       %{tmp_dir: dir} = context do
+    %{core: core, port: port} = serve(context, [], sessions_dir: dir)
+    socket = Client.open(port)
+
+    assert %{"ok" => true, "result" => %{"session" => s1}} =
+             req(socket, "start", %{"model" => "fake/echo"})
+
+    assert %{"ok" => true, "result" => %{"session" => s2}} =
+             req(socket, "start", %{"cwd" => nil, "model" => "fake/echo"})
+
+    assert %{"ok" => true, "result" => %{"sessions" => live}} = req(socket, "sessions.live")
+    assert Enum.find(live, &(&1["id"] == s1))["cwd"] == nil
+    assert Enum.find(live, &(&1["id"] == s2))["cwd"] == nil
+
+    assert %{"ok" => true} =
+             req(socket, "prompt", %{"session" => s1, "text" => "unique-nocwd-needle"})
+
+    Events.wait_until(fn ->
+      %{"ok" => true, "result" => %{"sessions" => current}} = req(socket, "sessions.live")
+      Enum.find(current, &(&1["id"] == s1))["status"] == "idle"
+    end)
+
+    assert %{"ok" => true} = req(socket, "stop", %{"session" => s1})
+
+    assert %{"ok" => true, "result" => %{"items" => saved}} = req(socket, "sessions.saved")
+    assert Enum.find(saved, &(&1["id"] == s1))["cwd"] == nil
+
+    assert %{"ok" => true, "result" => %{"items" => [hit]}} =
+             req(socket, "sessions.search", %{"query" => "unique-nocwd-needle"})
+
+    assert hit["id"] == s1 and hit["cwd"] == nil
+
+    assert %{"ok" => true, "result" => %{"session" => ^s1}} = req(socket, "resume", %{"id" => s1})
+    assert %{"ok" => true, "result" => %{"sessions" => live_after}} = req(socket, "sessions.live")
+    assert Enum.find(live_after, &(&1["id"] == s1))["cwd"] == nil
+
+    # Filesystem tools and CLI harnesses fail cleanly when cwd is nil; inline tools/context/hooks work.
+    for {mod, args} <- [
+          {Helyx.Tool.Read, %{"path" => "a.txt"}},
+          {Helyx.Tool.Write, %{"path" => "a.txt", "content" => "x"}},
+          {Helyx.Tool.Edit, %{"path" => "a.txt", "old_text" => "a", "new_text" => "b"}},
+          {Helyx.Tool.Find, %{"pattern" => "*"}},
+          {Helyx.Tool.Grep, %{"pattern" => "x"}},
+          {Helyx.Tool.Bash, %{"command" => "echo hi"}},
+          {Helyx.Tool.RenderHTML, %{"title" => "Card", "path" => "index.html"}}
+        ] do
+      assert {:error, msg} = mod.run(args, nil)
+      assert msg =~ "working directory"
+    end
+
+    assert {:ok, _, _} =
+             Helyx.Tool.RenderHTML.run(%{"html" => "<p>ok</p>", "title" => "Card"}, nil)
+
+    built =
+      Helyx.ModelContext.Default.build(%{messages: [], system: "hi", tools: []},
+        cwd: nil,
+        home: dir,
+        model: %Helyx.ModelRef{provider: "fake", model: "echo"},
+        session_id: s1
+      )
+
+    refute built.system =~ "Working directory:"
+
+    assert {:allow, _} =
+             Helyx.Hook.Approval.decide(
+               %{tool: "custom", arguments: %{}, provider: nil, cwd: nil},
+               [repo_root: dir, default: :allow],
+               core
+             )
+
+    assert {:deny, _} =
+             Helyx.Hook.Approval.decide(
+               %{tool: "bash", arguments: %{"command" => "ls"}, provider: nil, cwd: nil},
+               [repo_root: dir, default: :allow],
+               core
+             )
+
+    for provider <- [
+          Helyx.Provider.ClaudeCode,
+          Helyx.Provider.Codex,
+          Helyx.Provider.OpenCode,
+          Helyx.Provider.Antigravity,
+          Helyx.Provider.GrokBuild
+        ] do
+      assert {:error, msg} = provider.init(self(), %{cwd: nil, session_id: s1}, [])
+      assert msg =~ "working directory"
+    end
+  end
+
   @tag :slow
   test "a request leaves no deadline timer after its reply", context do
     %{port: port, transport: transport} = serve(context)

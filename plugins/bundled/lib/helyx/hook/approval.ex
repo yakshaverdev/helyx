@@ -273,6 +273,19 @@ defmodule Helyx.Hook.Approval do
 
   defp shell_containment(_provider, _source, _core), do: :pass
 
+  defp path_guard(%{cwd: nil} = call, root) do
+    inside? =
+      call.arguments
+      |> Map.take(["path", "file_path"])
+      |> Map.values()
+      |> Enum.all?(fn
+        path when is_binary(path) -> Path.type(path) == :absolute and inside?(path, root)
+        _other -> true
+      end)
+
+    if inside?, do: :pass, else: {:deny, @guard_path}
+  end
+
   defp path_guard(call, root) do
     inside? =
       case expand_path(call.cwd, root) do
@@ -288,6 +301,8 @@ defmodule Helyx.Hook.Approval do
 
     if inside?, do: :pass, else: {:deny, @guard_path}
   end
+
+  defp folder(%{cwd: nil}, _root), do: :outside
 
   defp folder(call, root) do
     with {:ok, base} <- expand_path(call.cwd, root) do

@@ -147,7 +147,7 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     :ok = Exqlite.Sqlite3.close(raw)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [9]} = SQLite.Query.one(db, "PRAGMA user_version", [])
+    assert {:ok, [10]} = SQLite.Query.one(db, "PRAGMA user_version", [])
     assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
 
     new = schedule_row("NEW", rule("Asia/Kolkata", "09:00", [1, 5]))

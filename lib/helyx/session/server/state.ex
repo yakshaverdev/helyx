@@ -73,7 +73,7 @@ defmodule Helyx.Session.Server.State do
           core: Helyx.Core.name(),
           model: Helyx.ModelRef.t(),
           provider: module(),
-          cwd: Path.t(),
+          cwd: Path.t() | nil,
           parent: Helyx.Sessions.Live.parent(),
           hands: pid() | nil,
           background_dir: Path.t() | nil,

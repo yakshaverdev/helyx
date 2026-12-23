@@ -27,7 +27,7 @@ defmodule Helyx.Hook do
   @type call :: %{
           tool: String.t(),
           arguments: map(),
-          cwd: String.t(),
+          cwd: String.t() | nil,
           session_id: String.t(),
           turn_id: String.t(),
           call_id: String.t(),
@@ -39,7 +39,7 @@ defmodule Helyx.Hook do
           required(:turn_id) => String.t(),
           optional(:last_user_id) => String.t(),
           required(:stop_reason) => Helyx.Message.stop_reason(),
-          required(:cwd) => String.t()
+          required(:cwd) => String.t() | nil
         }
 
   @doc """

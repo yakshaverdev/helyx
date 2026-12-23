@@ -78,8 +78,8 @@ public final class HelyxFfiModule: Module {
 
     // Operations: each gives the number of its send.
 
-    AsyncFunction("startSession") { (cwd: String) -> Double in Double(try self.current().startSession(cwd: cwd)) }
-    AsyncFunction("startSessionWith") { (cwd: String, model: String?, worktree: [String: Any]?, permission: String, effort: String?) -> Double in
+    AsyncFunction("startSession") { (cwd: String?) -> Double in Double(try self.current().startSession(cwd: cwd)) }
+    AsyncFunction("startSessionWith") { (cwd: String?, model: String?, worktree: [String: Any]?, permission: String, effort: String?) -> Double in
       Double(try self.current().startSessionWith(cwd: cwd, model: model, worktree: try worktree.map(Decode.worktree), permission: try Decode.permission(permission), effort: effort))
     }
     AsyncFunction("resumeSession") { (id: String) -> Double in Double(try self.current().resumeSession(id: id)) }

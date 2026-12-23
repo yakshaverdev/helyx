@@ -1,5 +1,5 @@
 {
-  "protocol": 19,
+  "protocol": 20,
   "cases": [
     {"name": "a turn after a tail snapshot",
      "steps": [

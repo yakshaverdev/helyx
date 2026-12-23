@@ -77,8 +77,15 @@ defmodule Helyx.Hub.Access do
       when op in ~w(push.register push.unregister mobile.manifest mobile.health),
       do: passed(Hub.call(arg.hub, {:operator, auth}), params)
 
-  def check(arg, auth, "start", %{"cwd" => cwd} = params),
-    do: passed(Hub.call(arg.hub, {:start, auth, byte_size(cwd)}), params)
+  def check(arg, auth, "start", params) do
+    cwd_bytes =
+      case Map.get(params, "cwd") do
+        cwd when is_binary(cwd) -> byte_size(cwd)
+        nil -> nil
+      end
+
+    passed(Hub.call(arg.hub, {:start, auth, cwd_bytes}), params)
+  end
 
   def check(arg, auth, "resume", %{"id" => id} = params),
     do:

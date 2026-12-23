@@ -37,7 +37,7 @@ export interface MockOptions {
 
 interface MockSession {
   state: SessionState;
-  cwd: string;
+  cwd: string | null;
   checkpoints: Checkpoint[];
   /** The rest of the played turn, after an ask is answered. */
   resume: (() => void) | null;
@@ -482,14 +482,14 @@ export class MockServer implements Bridge {
       this.connected = true;
     });
 
-  startSession(cwd: string) {
+  startSession(cwd: string | null) {
     return this.startSessionWith(cwd, null, null);
   }
 
-  startSessionWith(cwd: string, model: string | null, _worktree: NewWorktree | null = null): Promise<number> {
+  startSessionWith(cwd: string | null, model: string | null, _worktree: NewWorktree | null = null): Promise<number> {
     return this.op(() => {
       const id = nextId("s");
-      const parts = cwd.split("/").filter(Boolean);
+      const parts = cwd ? cwd.split("/").filter(Boolean) : [];
       this.records.unshift({
         session: id,
         title: "",

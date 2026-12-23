@@ -57,6 +57,7 @@ defmodule Helyx.Client.WireFixturesTest do
   defp send_op(conn, "start", _res), do: Connection.start(conn, cwd: "/", model: "fake/echo")
   defp send_op(conn, "resume", _res), do: Connection.resume(conn, id: "AAAAAAAAAAAA")
   defp send_op(conn, "sessions.saved", _res), do: Connection.list_saved(conn)
+  defp send_op(conn, "sessions.live", _res), do: Connection.list_live(conn)
   defp send_op(conn, "steer", _res), do: Connection.steer(conn, "s1", "hi")
 
   defp assert_broken(conn, ref, name) do

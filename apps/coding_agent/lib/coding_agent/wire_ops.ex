@@ -93,18 +93,26 @@ defmodule CodingAgent.WireOps do
 
   # A failed session start leaves the new worktree available to worktrees.list.
   @impl true
-  def prepare_start(%{"worktree" => wt} = values, env, _opts) do
-    opts = [start_from_origin: wt.start_from_origin, hold: false, core: env.core]
+  def prepare_start(%{"worktree" => wt, "cwd" => cwd} = values, env, _opts)
+      when is_binary(cwd) do
+    if String.trim(cwd) == "" do
+      {:error, "start_failed", "worktree requires a working directory"}
+    else
+      opts = [start_from_origin: wt.start_from_origin, hold: false, core: env.core]
 
-    case Worktree.create(values["cwd"], wt.branch, wt.base, opts) do
-      {:ok, made} ->
-        extra = %{"worktree" => %{"path" => made.path, "branch" => made.branch}}
-        {:ok, Map.put(values, "cwd", Worktree.cwd(made)), extra}
+      case Worktree.create(cwd, wt.branch, wt.base, opts) do
+        {:ok, made} ->
+          extra = %{"worktree" => %{"path" => made.path, "branch" => made.branch}}
+          {:ok, Map.put(values, "cwd", Worktree.cwd(made)), extra}
 
-      {:error, text} ->
-        {:error, "start_failed", text}
+        {:error, text} ->
+          {:error, "start_failed", text}
+      end
     end
   end
+
+  def prepare_start(%{"worktree" => _wt}, _env, _opts),
+    do: {:error, "start_failed", "worktree requires a working directory"}
 
   def prepare_start(values, _env, _opts), do: {:ok, values, %{}}
 
@@ -180,11 +188,18 @@ defmodule CodingAgent.WireOps do
   end
 
   defp checkpoints_list(core, session) do
-    with {:ok, cwd} <- session_cwd(core, session) do
-      case Checkpoint.list(cwd, session, hold: false) do
-        {:ok, items} -> {:ok, %{"checkpoints" => Enum.map(items, &checkpoint/1)}}
-        {:error, text} -> {:error, "failed", text}
-      end
+    case session_cwd(core, session) do
+      {:ok, nil} ->
+        {:ok, %{"checkpoints" => []}}
+
+      {:ok, cwd} ->
+        case Checkpoint.list(cwd, session, hold: false) do
+          {:ok, items} -> {:ok, %{"checkpoints" => Enum.map(items, &checkpoint/1)}}
+          {:error, text} -> {:error, "failed", text}
+        end
+
+      error ->
+        error
     end
   end
 
@@ -193,7 +208,7 @@ defmodule CodingAgent.WireOps do
 
     with {:ok, from} <- checkpoint_ref(session, values["from"]),
          {:ok, to} <- checkpoint_ref(session, values["to"]),
-         {:ok, cwd} <- session_cwd(core, session) do
+         {:ok, cwd} <- require_session_cwd(core, session) do
       case Checkpoint.diff(cwd, from, to, hold: false) do
         {:ok, diff} -> {:ok, Wire.value(diff)}
         {:error, text} -> {:error, "failed", text}
@@ -202,11 +217,18 @@ defmodule CodingAgent.WireOps do
   end
 
   defp checkpoints_restore(core, %{"session" => session, "turn_id" => turn_id}) do
-    with {:ok, cwd} <- session_cwd(core, session) do
+    with {:ok, cwd} <- require_session_cwd(core, session) do
       case Checkpoint.restore(cwd, session, turn_id, hold: false) do
         :ok -> {:ok, %{"restored" => true, "turn_id" => turn_id}}
         {:error, text} -> {:error, "failed", text}
       end
+    end
+  end
+
+  defp require_session_cwd(core, session) do
+    case session_cwd(core, session) do
+      {:ok, nil} -> {:error, "failed", "session has no working directory"}
+      other -> other
     end
   end
 

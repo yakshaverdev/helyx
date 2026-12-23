@@ -1188,7 +1188,7 @@ fn welcome_providers_and_start_operations_follow_created_sessions() {
     assert_eq!(h.lock().providers[0].models, ["echo"]);
 
     // Plain start creates and follows s2.
-    h.send_op(None, Operation::start("/r", None).unwrap());
+    h.send_op(None, Operation::start(Some("/r"), None).unwrap());
     let start = request(&mut ws, "start");
     assert_params(&start, r#"{"cwd":"/r"}"#);
     ok_req(&mut ws, &start, r#"{"session":"s2"}"#);

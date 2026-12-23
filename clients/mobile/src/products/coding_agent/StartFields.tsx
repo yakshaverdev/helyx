@@ -21,20 +21,21 @@ function slug(text: string): string {
   );
 }
 
-function Fields({ values, onChange }: { ctx: ShellContext; cwd: string; values: Values; onChange: (v: Values) => void }) {
+function Fields({ cwd, values, onChange }: { ctx: ShellContext; cwd: string; values: Values; onChange: (v: Values) => void }) {
   const { c } = useTheme();
-  const on = values.worktree === "on";
+  const hasCwd = Boolean(cwd.trim());
+  const on = hasCwd && values.worktree === "on";
   const mode = resolveMode(values.permission);
   return (
     <View>
-      <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingTop: 12, minHeight: 44 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingTop: 12, minHeight: 44, opacity: hasCwd ? 1 : 0.45 }}>
         <View style={{ flex: 1 }}>
           <T variant="ui">New worktree</T>
           <T variant="meta" tone="ink3">
-            The thread runs on its own branch, apart from the main checkout.
+            {hasCwd ? "The thread runs on its own branch, apart from the main checkout." : "Choose a folder to run in a new worktree."}
           </T>
         </View>
-        <Switch value={on} onValueChange={(v) => onChange({ ...values, worktree: v ? "on" : "off" })} trackColor={{ true: c.ink, false: c.hover }} thumbColor={c.float} accessibilityLabel="New worktree" />
+        <Switch disabled={!hasCwd} value={on} onValueChange={(v) => onChange({ ...values, worktree: v ? "on" : "off" })} trackColor={{ true: c.ink, false: c.hover }} thumbColor={c.float} accessibilityLabel="New worktree" />
       </View>
       {on ? (
         <View style={{ paddingHorizontal: 16, paddingTop: 8, gap: 8 }}>
@@ -61,7 +62,7 @@ export const startContribution: StartContribution = {
   Fields,
   apply: (values, request): StartRequest => ({
     ...request,
-    worktree: values.worktree === "on" ? { branch: values.branch?.trim() || slug(request.prompt), base: values.base?.trim() || null, startFromOrigin: false } : null,
+    worktree: values.worktree === "on" && request.cwd ? { branch: values.branch?.trim() || slug(request.prompt), base: values.base?.trim() || null, startFromOrigin: false } : null,
     permission: resolveMode(values.permission).id,
   }),
 };

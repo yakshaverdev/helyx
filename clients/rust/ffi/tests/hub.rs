@@ -245,7 +245,7 @@ fn snapshot_inbox_providers_worktrees_and_start() {
     // Starting a session with a new worktree sends its branch and base.
     let send = conn
         .start_session_with(
-            "/r".into(),
+            Some("/r".into()),
             Some("anthropic/opus".into()),
             Some(NewWorktree {
                 branch: "fix-ci".into(),
@@ -366,7 +366,7 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
         WireReply::SessionsSearch {
             hits: vec![SearchHit {
                 id: "s2".into(),
-                cwd: "/r".into(),
+                cwd: Some("/r".into()),
                 model: "m/x".into(),
                 mtime: 3,
                 snippet: "the hit".into(),

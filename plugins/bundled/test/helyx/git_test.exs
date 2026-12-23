@@ -84,6 +84,13 @@ defmodule Helyx.GitTest do
     assert {:ok, pushed_sha} = Git.commit(repo, "two", hold: false)
     assert {:ok, _output} = Git.push(repo, hold: false)
     assert git!(remote, ~w(rev-parse main)) == pushed_sha <> "\n"
+
+    # Empty or blank working directories are rejected instead of expanding to the server's cwd.
+    for bad <- ["", "   "] do
+      assert {:error, "working directory is required"} = Git.diff(bad, hold: false)
+      assert {:error, "working directory is required"} = Git.commit(bad, "msg", hold: false)
+      assert {:error, "working directory is required"} = Git.push(bad, hold: false)
+    end
   end
 
   defp commit_all!(repo, msg) do

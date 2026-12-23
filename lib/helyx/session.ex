@@ -64,7 +64,7 @@ defmodule Helyx.Session do
 
   @doc """
   Starts a session under Core. `:model` is required, and the ref resolves as in
-  `set_model/2`. `:cwd` defaults to the current directory. `:tools` names the
+  `set_model/2`. `:cwd` is an optional working directory path (default `nil`). `:tools` names the
   tools, all if nil (a non-nil list also disables dynamic tool sources and
   refuses providers with native tools); `:providers` restricts allowed provider
   ids (model ref prefixes), all if nil; `:parent` links a child to a tool call
@@ -132,7 +132,10 @@ defmodule Helyx.Session do
 
   @doc """
   Resumes from `:sessions_dir` the session `Helyx.Store.pick/3` picks:
-  the newest of the working directory, or with `:id` that session. `:cwd`,
+  with `:id`, that session (matching `:cwd` only if explicitly passed);
+  with `:cwd`, the newest top-level session for that working directory;
+  with neither, the newest top-level session that has no working directory
+  (`cwd: nil`). `:cwd`,
   the tool checks, the model ref, `:provider_opts`, the modes, `:tools`,
   `:providers`, and `:max_output_tokens` are as in `start/2`. When starting a
   stopped session, persisted limits and requested limits combine monotonically
@@ -156,7 +159,7 @@ defmodule Helyx.Session do
     persist_limits? = Keyword.get(opts, :persist_limits, true)
 
     with {:ok, dir} <- Input.sessions_dir(core, opts),
-         {:ok, cwd} <- if(header?, do: {:ok, nil}, else: Input.cwd_option(opts)),
+         {:ok, cwd} <- if(header?, do: {:ok, :any}, else: Input.cwd_option(opts)),
          {:ok, provider_opts} <- Input.provider_opts(opts),
          true <- Input.effort?(effort) || {:error, :invalid_mode},
          true <- is_boolean(persist_limits?) || {:error, :invalid_limits},

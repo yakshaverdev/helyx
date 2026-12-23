@@ -125,6 +125,8 @@ defmodule Helyx.Tool.Bash do
 
   # Reject NUL bytes explicitly because port argv entries are NUL-terminated C strings.
   @impl true
+  def run(_args, nil), do: {:error, "no working directory is set for this session"}
+
   def run(args, cwd) do
     with {:ok, args} <- Args.check(args, parameters()),
          :ok <- no_nul(args["command"]),
