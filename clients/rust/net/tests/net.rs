@@ -3,144 +3,306 @@
 //! server with no Hub, a follow, the `4408` slow close, the reconnect with
 //! `after`, the waits before the welcome, and the breaks of the wire contract.
 
-use net::stub;
-
+use helyx_client_core::client::{Follow, Hold, Wait};
 use helyx_client_core::frame::Reply;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{NewWorktree, Operation};
+use helyx_client_core::parts::FRAME_BYTES;
 use helyx_client_core::records::Status;
 use helyx_client_net as net;
-use net::Server;
 use net::send::SendOutcome;
 use net::socket::{WAITS, Waits};
-use net::{Command, RequestState, Shared};
+use net::stub::{self, LIVE, challenge, next_text, welcome};
+use net::{Command, RequestState, Server, Shared};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use stub::{LIVE, challenge, next_text, welcome};
 use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket, accept};
 
-/// The next request of the client, as its frame; a response is skipped.
-fn next_request(ws: &mut WebSocket<TcpStream>) -> Json {
-    loop {
-        let text = next_text(ws);
-        let value = decode(&text).unwrap();
-        if value.get("type").and_then(Json::as_str) == Some("req") {
-            return value;
+const TOKEN: &str = "tok-q4";
+const LIVE_SESSIONS: &str = r#"{"sessions":[{"id":"s1","instance_id":"i1","cwd":"/r","model":"fake/echo","status":"idle"}]}"#;
+const FRAME_WAIT: Duration = Duration::from_secs(5);
+const QUIET_MARGIN: Duration = Duration::from_millis(500);
+const LOAD_MARGIN: Duration = Duration::from_secs(10);
+const SHORT_MARGIN: Duration = Duration::from_secs(3);
+
+type DynamicState = Arc<Mutex<Result<Server, String>>>;
+
+fn pause_waits(pause: Duration) -> Waits {
+    Waits { pause, ..WAITS }
+}
+
+fn server_with(port: u16, token: &str) -> Server {
+    Server::local("127.0.0.1".parse().unwrap(), port, token)
+}
+
+#[track_caller]
+fn bind() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+#[track_caller]
+fn accept_ws(listener: &TcpListener) -> WebSocket<TcpStream> {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + LOAD_MARGIN;
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    panic!("timed out waiting for client connection");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
+    let _ = listener.set_nonblocking(false);
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(FRAME_WAIT)).unwrap();
+    let mut ws = accept(stream).unwrap();
+    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
+    ws
+}
+
+/// Drives the network thread and cleans up socket/thread resources on drop.
+struct Harness {
+    shared: Arc<Mutex<Shared>>,
+    commands: Option<Sender<Command>>,
+    lines: Receiver<String>,
+    thread: Option<JoinHandle<String>>,
+    listener: Option<TcpListener>,
+    port: u16,
+}
+
+impl Harness {
+    fn spawn_inner<F>(
+        source: F,
+        waits: Waits,
+        listener: Option<TcpListener>,
+        port: u16,
+        init: impl FnOnce(&Sender<Command>),
+    ) -> Harness
+    where
+        F: Fn() -> Result<Server, String> + Send + Sync + 'static,
+    {
+        let shared = Arc::new(Mutex::new(Shared::new()));
+        let (commands, receive) = channel();
+        init(&commands);
+        let (lines_tx, lines) = channel();
+        let thread_shared = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let read = thread_shared.clone();
+            let notify = move || {
+                let _ = lines_tx.send(read.lock().unwrap().line.clone());
+            };
+            net::run_with(&source, None, &thread_shared, &receive, &notify, waits)
+        });
+        Harness {
+            shared,
+            commands: Some(commands),
+            lines,
+            thread: Some(thread),
+            listener,
+            port,
+        }
+    }
+
+    fn spawn<F>(source: F, waits: Waits) -> Harness
+    where
+        F: Fn() -> Result<Server, String> + Send + Sync + 'static,
+    {
+        Harness::spawn_inner(source, waits, None, 0, |_| {})
+    }
+
+    fn dynamic_with(
+        init: Result<Server, String>,
+        waits: Waits,
+        init_cmds: impl FnOnce(&Sender<Command>),
+    ) -> (Harness, DynamicState) {
+        let state = Arc::new(Mutex::new(init));
+        let source_state = state.clone();
+        (
+            Harness::spawn_inner(
+                move || source_state.lock().unwrap().clone(),
+                waits,
+                None,
+                0,
+                init_cmds,
+            ),
+            state,
+        )
+    }
+
+    fn dynamic(init: Result<Server, String>, waits: Waits) -> (Harness, DynamicState) {
+        Harness::dynamic_with(init, waits, |_| {})
+    }
+
+    #[track_caller]
+    fn listen_with(token: &str, waits: Waits, init: impl FnOnce(&Sender<Command>)) -> Harness {
+        let (listener, port) = bind();
+        let server = server_with(port, token);
+        Harness::spawn_inner(stub::fixed(&server), waits, Some(listener), port, init)
+    }
+
+    #[track_caller]
+    fn listen(token: &str, waits: Waits) -> Harness {
+        Harness::listen_with(token, waits, |_| {})
+    }
+
+    #[track_caller]
+    fn welcomed(waits: Waits) -> (Harness, WebSocket<TcpStream>) {
+        let h = Harness::listen(TOKEN, waits);
+        let mut ws = h.accept();
+        welcome(&mut ws, TOKEN);
+        (h, ws)
+    }
+
+    #[track_caller]
+    fn started(waits: Waits) -> (Harness, WebSocket<TcpStream>) {
+        let h = Harness::listen(TOKEN, waits);
+        let mut ws = h.accept();
+        start_no_hub(&mut ws, TOKEN);
+        (h, ws)
+    }
+
+    #[track_caller]
+    fn accept(&self) -> WebSocket<TcpStream> {
+        accept_ws(self.listener.as_ref().expect("listener dropped"))
+    }
+
+    fn drop_listener(&mut self) {
+        self.listener.take();
+    }
+
+    #[track_caller]
+    fn rebind(&mut self) {
+        self.listener = Some(TcpListener::bind(("127.0.0.1", self.port)).unwrap());
+    }
+
+    #[track_caller]
+    fn send(&self, cmd: Command) {
+        self.commands
+            .as_ref()
+            .expect("commands dropped")
+            .send(cmd)
+            .unwrap();
+    }
+
+    #[track_caller]
+    fn send_op(&self, send: Option<u64>, operation: Operation) {
+        self.send(Command::Operation { send, operation });
+    }
+
+    #[track_caller]
+    fn became_active(&self) {
+        net::became_active(self.commands.as_ref().expect("commands dropped"));
+    }
+
+    #[track_caller]
+    fn until(&self, done: impl Fn(&Shared) -> bool) {
+        let deadline = Instant::now() + LOAD_MARGIN;
+        while !done(&self.shared.lock().unwrap()) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                panic!("timed out waiting for shared state");
+            }
+            match self.lines.recv_timeout(left) {
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for shared state: {e}"),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn wait_lines(&self, mut count: usize, label: &str, pred: impl Fn(&str) -> bool) {
+        let deadline = Instant::now() + LOAD_MARGIN;
+        while count > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                panic!("timed out waiting for {label}");
+            }
+            let line = match self.lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(e) => panic!("timed out waiting for {label}: {e}"),
+            };
+            if pred(&line) {
+                count -= 1;
+            }
+        }
+    }
+
+    #[track_caller]
+    fn wait_line(&self, want: &str) {
+        self.wait_lines(1, want, |line| line == want);
+    }
+
+    fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    #[track_caller]
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap()
+    }
+
+    fn drop_commands(&mut self) {
+        self.commands.take();
+    }
+
+    /// Joins without dropping `commands`, asserting the thread stops on its own.
+    #[track_caller]
+    fn join_alive(&mut self) -> String {
+        self.thread.take().expect("thread joined").join().unwrap()
+    }
+
+    #[track_caller]
+    fn join(&mut self) -> String {
+        self.drop_commands();
+        self.join_alive()
+    }
+
+    #[track_caller]
+    fn disconnect_and_join(&mut self, ws: WebSocket<TcpStream>) -> String {
+        self.drop_commands();
+        drop(ws);
+        self.drop_listener();
+        self.join_alive()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(commands) = self.commands.take() {
+            net::stop(&commands);
+        }
+        self.listener.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
 
-/// The next request of `op`, with any other request before it read and left
-/// unanswered; a test names the replies that it gives.
-fn request(ws: &mut WebSocket<TcpStream>, op: &str) -> Json {
-    loop {
-        let value = next_request(ws);
-        if value.get("op").and_then(Json::as_str) == Some(op) {
-            return value;
-        }
-    }
-}
-
-/// The `id` of a request or a reply.
-fn id_of(frame: &Json) -> &str {
-    frame.get("id").and_then(Json::as_str).unwrap()
-}
-
-fn snapshot(seq: u64) -> String {
-    format!(
-        r#"{{"older":0,"instance_id":"i1","seq":{seq},"messages":[{{"id":"u1","role":"user","content":[{{"type":"text","text":"hi"}}]}}],"turn":null,"model":"fake/echo","persisting":true,"context":null,"asks":[],"ui_blocks":[],"activated":[],"queue":{{"steers":0,"follow_ups":0,"running":0,"held":0,"waiting":0}},"usage":{{"input":0,"output":0,"cache_read":0,"cache_write":0,"cost":null,"unknown":false,"list":false}}}}"#
+fn run_once(port: u16) -> String {
+    let shared = Mutex::new(Shared::new());
+    let (_commands, receive) = channel();
+    net::run(
+        &stub::fixed(&stub::local(port)),
+        None,
+        &shared,
+        &receive,
+        &|| {},
     )
 }
 
-#[test]
-fn a_follow_survives_a_slow_close() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let token = "secret-token";
-    let server = Server::local("127.0.0.1".parse().unwrap(), port, token);
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (changed, changes) = channel();
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        net::run(
-            &stub::fixed(&server),
-            None,
-            &thread_shared,
-            &receive,
-            &|| {
-                let _ = changed.send(());
-            },
-        )
-    });
-
-    // The first connection: the records subscription refused, the live list
-    // and the saved list, a follow, an event, then 4408.
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    welcome(&mut ws, token);
-    let records = request(&mut ws, "records.subscribe");
-    assert_eq!(id_of(&records), "0");
-    error(&mut ws, id_of(&records), "unknown_op");
-    let live = request(&mut ws, "sessions.live");
-    ws.send(Message::text(
-        LIVE.replace(r#""id":"0""#, &format!(r#""id":"{}""#, id_of(&live))),
-    ))
-    .unwrap();
-    while shared.lock().unwrap().live.is_empty() {
-        changes.recv().unwrap();
-    }
-    commands.send(Command::Follow("s1".into())).unwrap();
-    let subscribe = request(&mut ws, "subscribe");
-    assert_eq!(
-        subscribe.get("params"),
-        Some(&decode(r#"{"session":"s1","answers":true}"#).unwrap())
-    );
-    ws.send(Message::text(format!(
-        r#"{{"type":"res","id":"{}","ok":true,"result":{{"sub":"0","snapshot":{}}}}}"#,
-        id_of(&subscribe),
-        snapshot(4)
-    )))
-    .unwrap();
-    ws.send(Message::text(
-        r#"{"type":"event","sub":"0","event":{"type":"notice","session_id":"s1","instance_id":"i1","turn_id":null,"seq":5,"data":{"text":"n"}}}"#,
-    ))
-    .unwrap();
-    let close = CloseFrame {
-        code: CloseCode::from(4408),
-        reason: "slow".into(),
-    };
-    ws.close(Some(close)).unwrap();
-    let _ = ws.flush();
-
-    // The second connection: the records subscription refused again, the
-    // subscribe with `after` of the state, and the live list.
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    welcome(&mut ws, token);
-    let records = request(&mut ws, "records.subscribe");
-    let subscribe = next_text(&mut ws);
-    let after = r#""params":{"session":"s1","after":{"instance_id":"i1","seq":5},"answers":true}"#;
-    assert!(subscribe.contains(after), "{subscribe}");
-    error(&mut ws, id_of(&records), "unknown_op");
-    let live = next_text(&mut ws);
-    assert!(live.contains(r#""op":"sessions.live""#), "{live}");
-    // The window is gone: the thread ends at the end of the connection.
-    drop(commands);
-    drop(ws);
-    drop(listener);
-    let line = thread.join().unwrap();
-    assert_eq!(line, "reconnecting");
-    let shared = shared.lock().unwrap();
-    let state = shared.client.state("s1").unwrap();
-    assert_eq!((state.seq.to_u64(), state.notices.len()), (Some(5), 1));
-}
-
-/// Runs the network thread against one stub connection, `serve`, and gives
-/// the line that the thread ends with and its state. The window is gone, so
-/// the thread ends at the end of the connection.
+#[track_caller]
 fn against_state(serve: impl FnOnce(WebSocket<TcpStream>) + Send + 'static) -> (String, Shared) {
     let (server, stub) = stub::one(serve);
     let shared = Mutex::new(Shared::new());
@@ -150,8 +312,313 @@ fn against_state(serve: impl FnOnce(WebSocket<TcpStream>) + Send + 'static) -> (
     (line, shared.into_inner().unwrap())
 }
 
+#[track_caller]
 fn against(serve: impl FnOnce(WebSocket<TcpStream>) + Send + 'static) -> String {
     against_state(serve).0
+}
+
+#[track_caller]
+fn json(s: &str) -> Json {
+    decode(s).unwrap()
+}
+
+fn op_of(frame: &Json) -> Option<&str> {
+    frame.get("op").and_then(Json::as_str)
+}
+
+#[track_caller]
+fn id_of(frame: &Json) -> &str {
+    frame.get("id").and_then(Json::as_str).unwrap()
+}
+
+#[track_caller]
+fn assert_params(frame: &Json, expected: &str) {
+    assert_eq!(frame.get("params"), Some(&json(expected)));
+}
+
+#[track_caller]
+fn send_text(ws: &mut WebSocket<TcpStream>, text: impl Into<String>) {
+    ws.send(Message::text(text.into())).unwrap();
+}
+
+#[track_caller]
+fn next_request(ws: &mut WebSocket<TcpStream>) -> Json {
+    loop {
+        let value = json(&next_text(ws));
+        if value.get("type").and_then(Json::as_str) == Some("req") {
+            return value;
+        }
+    }
+}
+
+#[track_caller]
+fn request(ws: &mut WebSocket<TcpStream>, op: &str) -> Json {
+    loop {
+        let value = next_request(ws);
+        if op_of(&value) == Some(op) {
+            return value;
+        }
+    }
+}
+
+#[track_caller]
+fn ok(ws: &mut WebSocket<TcpStream>, id: &str, result: &str) {
+    send_text(
+        ws,
+        format!(r#"{{"type":"res","id":"{id}","ok":true,"result":{result}}}"#),
+    );
+}
+
+#[track_caller]
+fn ok_req(ws: &mut WebSocket<TcpStream>, frame: &Json, result: &str) {
+    ok(ws, id_of(frame), result);
+}
+
+#[track_caller]
+fn err_req(ws: &mut WebSocket<TcpStream>, frame: &Json, code: &str) {
+    let id = id_of(frame);
+    send_text(
+        ws,
+        format!(
+            r#"{{"type":"res","id":"{id}","ok":false,"error":{{"code":"{code}","text":"x"}}}}"#
+        ),
+    );
+}
+
+fn close_clean(ws: &mut WebSocket<TcpStream>) {
+    let _ = ws.close(None);
+    let _ = ws.flush();
+}
+
+#[track_caller]
+fn close_with(ws: &mut WebSocket<TcpStream>, code: u16, reason: &str) {
+    ws.close(Some(CloseFrame {
+        code: CloseCode::from(code),
+        reason: reason.into(),
+    }))
+    .unwrap();
+    let _ = ws.flush();
+}
+
+#[track_caller]
+fn subscribe_ok(ws: &mut WebSocket<TcpStream>, frame: &Json, seq: u64) {
+    let snap = format!(
+        r#"{{"older":0,"instance_id":"i1","seq":{seq},"messages":[{{"id":"u1","role":"user","content":[{{"type":"text","text":"hi"}}]}}],"turn":null,"model":"fake/echo","persisting":true,"context":null,"asks":[],"ui_blocks":[],"activated":[],"queue":{{"steers":0,"follow_ups":0,"running":0,"held":0,"waiting":0}},"usage":{{"input":0,"output":0,"cache_read":0,"cache_write":0,"cost":null,"unknown":false,"list":false}}}}"#
+    );
+    ok_req(ws, frame, &format!(r#"{{"sub":"0","snapshot":{snap}}}"#));
+}
+
+fn after_param(session: &str, seq: u64) -> String {
+    format!(
+        r#""params":{{"session":"{session}","after":{{"instance_id":"i1","seq":{seq}}},"answers":true}}"#
+    )
+}
+
+fn session_seq(shared: &Shared, session: &str) -> Option<u64> {
+    shared.client.state(session).and_then(|s| s.seq.to_u64())
+}
+
+#[track_caller]
+fn no_hub(ws: &mut WebSocket<TcpStream>, token: &str) -> (Json, Json) {
+    welcome(ws, token);
+    let records = request(ws, "records.subscribe");
+    err_req(ws, &records, "unknown_op");
+    (request(ws, "sessions.saved"), request(ws, "sessions.live"))
+}
+
+#[track_caller]
+fn start_no_hub(ws: &mut WebSocket<TcpStream>, token: &str) {
+    let (saved, live) = no_hub(ws, token);
+    ok_req(ws, &live, r#"{"sessions":[]}"#);
+    ok_req(ws, &saved, r#"{"items":[],"next":null}"#);
+}
+
+#[track_caller]
+fn reconnect_no_hub(ws: &mut WebSocket<TcpStream>, token: &str) {
+    welcome(ws, token);
+    let records = next_request(ws);
+    assert_eq!(op_of(&records), Some("records.subscribe"));
+    err_req(ws, &records, "unknown_op");
+    let live = next_request(ws);
+    assert_eq!(op_of(&live), Some("sessions.live"));
+    ok_req(ws, &live, r#"{"sessions":[]}"#);
+}
+
+fn record(session: &str, title: &str, prompt: &str, status: &str, active_at: u64) -> String {
+    format!(
+        r#"{{"session":"{session}","owner":{{"id":"u1","name":"ada"}},"project":null,"title":"{title}","labels":[],"visibility":"private","archived":false,"created_at":1,"updated_at":1,"cwd":"/r/{session}","model":"fake/echo","prompt":"{prompt}","active_at":{active_at},"parent":null,"status":"{status}","pinned":false,"snoozed_until":null,"settled_at":null,"archived_at":null,"last_read_seq":0,"inbox":"active","unread":false}}"#
+    )
+}
+
+fn idle_reply(session: &str, active_at: u64) -> String {
+    records_reply(&[record(session, "", "", "idle", active_at)], false)
+}
+
+fn records_reply(records: &[String], more: bool) -> String {
+    format!(r#"{{"records":[{}],"more":{more}}}"#, records.join(","))
+}
+
+fn saved_page(id: &str, prompt: &str, next: Option<&str>) -> String {
+    let next = next.map_or_else(|| "null".into(), |c| format!(r#""{c}""#));
+    format!(
+        r#"{{"items":[{{"id":"{id}","cwd":"/r","model":"m","mtime":0,"prompt":"{prompt}"}}],"next":{next}}}"#
+    )
+}
+
+fn saved_ids(shared: &Shared) -> Vec<&str> {
+    shared.saved.iter().map(|s| s.id.as_str()).collect()
+}
+
+fn err_state(code: &str, text: &str) -> RequestState {
+    RequestState::Error {
+        code: code.into(),
+        text: text.into(),
+    }
+}
+
+fn has_req(shared: &Shared, op: &str, state: &RequestState) -> bool {
+    shared
+        .requests
+        .iter()
+        .any(|l| l.op == op && l.state == *state)
+}
+
+fn has_failed(shared: &Shared, send: u64, reason: &str) -> bool {
+    shared
+        .outcomes
+        .iter()
+        .any(|(id, out)| *id == send && matches!(out, SendOutcome::Failed(r) if r == reason))
+}
+
+#[track_caller]
+fn custom_reply(send: u64, op: &str, result: &str) -> (Option<u64>, Reply) {
+    (
+        Some(send),
+        Reply::Custom {
+            op: op.into(),
+            result: json(result),
+        },
+    )
+}
+
+#[track_caller]
+fn silent(ws: &mut WebSocket<TcpStream>) -> bool {
+    ws.get_mut().set_read_timeout(Some(QUIET_MARGIN)).unwrap();
+    let quiet = loop {
+        match ws.read() {
+            Ok(Message::Text(text)) if text.contains(r#""op":"providers.list""#) => continue,
+            read => break matches!(read, Err(tungstenite::Error::Io(_))),
+        }
+    };
+    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
+    quiet
+}
+
+#[track_caller]
+fn assert_no_records_line(shared: &Shared) {
+    assert!(
+        shared.requests.iter().all(|l| l.op != "records.subscribe"),
+        "records.subscribe should not appear in requests: {:?}",
+        shared.requests
+    );
+}
+
+#[test]
+fn token_redaction_and_follow_lines() {
+    assert!(!format!("{:?}", Shared::new()).contains("tok-5b1e"));
+    assert!(!format!("{:?}", server_with(1, "tok-5b1e")).contains("tok-5b1e"));
+
+    let places = Follow::Waiting(Wait::Places {
+        unwanted: vec!["s05".into()],
+    });
+    let line = net::follow_line("a", &places).unwrap();
+    assert!(
+        line.contains("16 subscriptions") && line.contains("s05"),
+        "{line}"
+    );
+    assert_eq!(
+        net::follow_line("a", &Follow::Waiting(Wait::Places { unwanted: vec![] })).as_deref(),
+        Some("a waits for a free place of the 16 subscriptions")
+    );
+    assert_eq!(
+        net::follow_line("a", &Follow::Held(Hold::Ended)).as_deref(),
+        Some("a ended")
+    );
+    assert!(
+        net::follow_line("a", &Follow::Waiting(Wait::Requests))
+            .unwrap()
+            .contains("16 requests")
+    );
+    for (label, quiet) in [
+        ("live", Follow::Live),
+        ("subscribing", Follow::Subscribing),
+        ("unwanted", Follow::Unwanted),
+        ("held refused", Follow::Held(Hold::Refused)),
+        ("waiting connection", Follow::Waiting(Wait::Connection)),
+        ("waiting ending", Follow::Waiting(Wait::Ending)),
+    ] {
+        assert_eq!(net::follow_line("a", &quiet), None, "{label}");
+    }
+}
+
+#[test]
+fn wire_contract_breaks_and_refusal() {
+    let refused = against(|mut ws| {
+        challenge(&mut ws);
+        next_text(&mut ws);
+        send_text(
+            &mut ws,
+            r#"{"type":"refused","code":"protocol","server_protocol":13}"#,
+        );
+        let _ = ws.read();
+    });
+    assert_eq!(refused, "the server speaks protocol 13: update the app");
+
+    type SendBad = fn(&mut WebSocket<TcpStream>);
+    let breaks: [(&str, SendBad); 3] = [
+        ("frame over bound", |ws| {
+            let _ = ws.send(Message::text(format!("\"{}\"", "a".repeat(FRAME_BYTES))));
+        }),
+        ("non-utf8 text frame", |ws| {
+            let _ = ws.get_mut().write_all(&[0x81, 0x02, 0xff, 0xfe]);
+        }),
+        ("binary frame", |ws| {
+            let _ = ws.send(Message::Binary(vec![b'x'].into()));
+        }),
+    ];
+    for (label, send_bad) in breaks {
+        let line = against(move |mut ws| {
+            welcome(&mut ws, TOKEN);
+            send_bad(&mut ws);
+            while ws.read().is_ok() {}
+        });
+        assert_eq!(line, "the server broke the wire contract", "{label}");
+    }
+
+    // Frames coalesced ahead of a binary frame (with or without a leading ping)
+    // are processed before the binary frame breaks the connection.
+    for (label, ping) in [("without ping", vec![]), ("with ping", vec![0x89, 0x00])] {
+        let (line, shared) = against_state(move |mut ws| {
+            welcome(&mut ws, TOKEN);
+            let records = json(&next_text(&mut ws));
+            let refused = format!(
+                r#"{{"type":"res","id":"{}","ok":false,"error":{{"code":"unknown_op","text":"x"}}}}"#,
+                id_of(&records)
+            );
+            // Live request takes id 3: records is 0, saved is 1, providers is 2.
+            let live = LIVE.replace(r#""id":"0""#, r#""id":"3""#);
+            let mut bytes = ping;
+            for frame in [refused.as_str(), live.as_str()] {
+                bytes.extend([0x81, 126, (frame.len() >> 8) as u8, frame.len() as u8]);
+                bytes.extend(frame.as_bytes());
+            }
+            bytes.extend([0x82, 0x01, b'x']);
+            let _ = ws.get_mut().write_all(&bytes);
+            while ws.read().is_ok() {}
+        });
+        assert_eq!(line, "the server broke the wire contract", "{label}");
+        assert_eq!(shared.live.len(), 1, "{label}");
+    }
 }
 
 #[test]
@@ -159,7 +626,7 @@ fn pings_do_not_hold_the_welcome_wait_open() {
     let started = Instant::now();
     let line = against(|mut ws| {
         challenge(&mut ws);
-        let until = Instant::now() + WAITS.welcome + Duration::from_secs(3);
+        let until = Instant::now() + WAITS.welcome + SHORT_MARGIN;
         while Instant::now() < until {
             if ws.send(Message::Ping(vec![].into())).is_err() {
                 return;
@@ -168,83 +635,34 @@ fn pings_do_not_hold_the_welcome_wait_open() {
         }
     });
     assert_eq!(line, "the server did not answer in 5000 ms");
-    // Ends at the wait, not when the stub stops at 8 s; the margin is for load.
     assert!(started.elapsed() >= WAITS.welcome);
 }
 
 #[test]
-fn refused_keeps_its_line() {
-    let line = against(|mut ws| {
-        challenge(&mut ws);
-        next_text(&mut ws);
-        ws.send(Message::text(
-            r#"{"type":"refused","code":"protocol","server_protocol":13}"#,
-        ))
-        .unwrap();
-        let _ = ws.read();
-    });
-    assert_eq!(line, "the server speaks protocol 13: update the app");
-}
-
-#[test]
-fn a_frame_over_the_bound_is_a_break() {
-    let line = against(|mut ws| {
-        welcome(&mut ws, "tok-q4");
-        let big = format!("\"{}\"", "a".repeat(helyx_client_core::parts::FRAME_BYTES));
-        let _ = ws.send(Message::text(big));
-        while ws.read().is_ok() {}
-    });
-    assert_eq!(line, "the server broke the wire contract");
-}
-
-#[test]
-fn no_debug_form_holds_the_token() {
-    let shared = Shared::new();
-    assert!(!format!("{shared:?}").contains("tok-5b1e"));
-    let server = Server::local("127.0.0.1".parse().unwrap(), 1, "tok-5b1e");
-    assert!(!format!("{server:?}").contains("tok-5b1e"));
-}
-
-/// A stub that answers the upgrade one byte each 400 ms: the upgrade ends
-/// at its wait, not when the stub stops.
-#[test]
 fn a_slow_upgrade_ends_at_its_wait() {
-    use std::io::{Read, Write};
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = bind();
     let stub = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0u8; 1024];
-        let _ = stream.read(&mut request);
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
         for byte in b"HTTP/1.1 101 Switching Protocols\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaa" {
-            if stream.write_all(&[*byte]).is_err() {
+            if stream.write_all(std::slice::from_ref(byte)).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(400));
         }
     });
-    let shared = Mutex::new(Shared::new());
-    let (_commands, receive) = channel();
-    let line = net::run(
-        &stub::fixed(&stub::local(port)),
-        None,
-        &shared,
-        &receive,
-        &|| {},
-    );
+    let line = run_once(port);
     assert!(line.ends_with("the upgrade took over 5000 ms"), "{line}");
     stub.join().unwrap();
 }
 
-/// A text frame that comes one byte each 50 ms before `welcome`: the wait
-/// for `welcome` ends it.
 #[test]
 fn a_slow_frame_does_not_hold_the_welcome_wait_open() {
     let line = against(|mut ws| {
         challenge(&mut ws);
         let _hello = next_text(&mut ws);
         let stream = ws.get_mut();
-        use std::io::Write;
         if stream.write_all(&[0x81, 0x7e, 0x03, 0xe8]).is_err() {
             return;
         }
@@ -259,541 +677,239 @@ fn a_slow_frame_does_not_hold_the_welcome_wait_open() {
 }
 
 #[test]
-fn a_text_that_is_not_utf8_is_a_break() {
-    let line = against(|mut ws| {
-        welcome(&mut ws, "tok-q4");
-        use std::io::Write;
-        let _ = ws.get_mut().write_all(&[0x81, 0x02, 0xff, 0xfe]);
-        while ws.read().is_ok() {}
-    });
-    assert_eq!(line, "the server broke the wire contract");
-}
-
-/// A binary frame breaks the wire contract: the schema uses text frames only.
-#[test]
-fn a_binary_frame_is_a_break() {
-    let line = against(|mut ws| {
-        welcome(&mut ws, "tok-q4");
-        let _ = ws.send(Message::Binary(vec![b'x'].into()));
-        while ws.read().is_ok() {}
-    });
-    assert_eq!(line, "the server broke the wire contract");
-}
-
-/// A text frame and a binary frame in one write, and a ping, a text frame,
-/// and a binary frame: every frame before the binary frame is taken, then
-/// the app stops.
-#[test]
-fn every_frame_before_a_binary_frame_is_taken() {
-    for ping in [vec![], vec![0x89, 0x00]] {
-        let (line, shared) = against_state(move |mut ws| {
-            welcome(&mut ws, "tok-q4");
-            // The records subscription of the welcome, refused: the live
-            // list of a server with no Hub follows.
-            let records = decode(&next_text(&mut ws)).unwrap();
-            let refused = format!(
-                r#"{{"type":"res","id":"{}","ok":false,"error":{{"code":"unknown_op","text":"x"}}}}"#,
-                id_of(&records)
-            );
-            // The live request takes id 3: the records subscription is 0,
-            // the saved list is 1, and the providers are 2.
-            let live = LIVE.replace(r#""id":"0""#, r#""id":"3""#);
-            let mut bytes = ping;
-            bytes.extend([0x81, 126, (refused.len() >> 8) as u8, refused.len() as u8]);
-            bytes.extend(refused.as_bytes());
-            bytes.extend([0x81, 126, (live.len() >> 8) as u8, live.len() as u8]);
-            bytes.extend(live.as_bytes());
-            bytes.extend([0x82, 0x01, b'x']);
-            use std::io::Write;
-            let _ = ws.get_mut().write_all(&bytes);
-            while ws.read().is_ok() {}
-        });
-        assert_eq!(line, "the server broke the wire contract");
-        assert_eq!(shared.live.len(), 1);
-    }
-}
-
-/// The line of a followed session that waits or is held says why.
-#[test]
-fn the_line_of_a_follow_says_why_it_waits() {
-    use helyx_client_core::client::{Follow, Hold, Wait};
-    let places = Follow::Waiting(Wait::Places {
-        unwanted: vec!["s05".into()],
-    });
-    let line = net::follow_line("a", &places).unwrap();
-    assert!(
-        line.contains("16 subscriptions") && line.contains("s05"),
-        "{line}"
-    );
-    let none = Follow::Waiting(Wait::Places { unwanted: vec![] });
-    assert_eq!(
-        net::follow_line("a", &none).as_deref(),
-        Some("a waits for a free place of the 16 subscriptions")
-    );
-    assert_eq!(
-        net::follow_line("a", &Follow::Held(Hold::Ended)).as_deref(),
-        Some("a ended")
-    );
-    let requests = Follow::Waiting(Wait::Requests);
-    assert!(
-        net::follow_line("a", &requests)
-            .unwrap()
-            .contains("16 requests")
-    );
-    // These keep the line of the connection, or of `Output::Failed`.
-    for quiet in [
-        Follow::Live,
-        Follow::Subscribing,
-        Follow::Unwanted,
-        Follow::Held(Hold::Refused),
-        Follow::Waiting(Wait::Connection),
-        Follow::Waiting(Wait::Ending),
-    ] {
-        assert_eq!(net::follow_line("a", &quiet), None);
-    }
-}
-
-/// After a welcome, a failed open reconnects: a connection ends, the next two
-/// connects are refused, and the third subscribes again with `after` of the
-/// state. Before any welcome, a failed open stops (`net::run` of the upgrade
-/// test above), as the first connect of the TUI does.
-#[test]
-fn a_failed_open_after_a_welcome_reconnects() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = stub::local(port);
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (lines, notified) = channel();
-    let waits = net::socket::Waits {
-        pause: Duration::from_millis(50),
-        ..WAITS
-    };
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        let read = thread_shared.clone();
-        let notify = move || {
-            let _ = lines.send(read.lock().unwrap().line.clone());
-        };
-        net::run_with(
-            &stub::fixed(&server),
-            None,
-            &thread_shared,
-            &receive,
-            &notify,
-            waits,
-        )
-    });
-
-    // The first connection: a follow and its snapshot, then a lost end.
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    let (saved, live) = no_hub(&mut ws, "tok-q4");
-    ok(&mut ws, id_of(&live), r#"{"sessions":[]}"#);
-    ok(&mut ws, id_of(&saved), r#"{"items":[],"next":null}"#);
-    commands.send(Command::Follow("s1".into())).unwrap();
-    let subscribe = request(&mut ws, "subscribe");
-    ws.send(Message::text(format!(
-        r#"{{"type":"res","id":"{}","ok":true,"result":{{"sub":"0","snapshot":{}}}}}"#,
-        id_of(&subscribe),
-        snapshot(4)
-    )))
-    .unwrap();
-    let seq = |shared: &Mutex<Shared>| {
-        let shared = shared.lock().unwrap();
-        shared.client.state("s1").and_then(|s| s.seq.to_u64())
-    };
-    while seq(&shared) != Some(4) {
-        notified.recv().unwrap();
-    }
-    drop(ws);
-    drop(listener);
-
-    // Two connects refused, with no listener on the port.
-    let mut refused = 0;
-    while refused < 2 {
-        let line = notified.recv().unwrap();
-        refused += usize::from(line.starts_with("could not connect"));
-    }
-
-    // A listener on the port again: the subscribe goes with `after`.
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let records = request(&mut ws, "records.subscribe");
-    error(&mut ws, id_of(&records), "unknown_op");
-    let subscribe = next_text(&mut ws);
-    let after = r#""params":{"session":"s1","after":{"instance_id":"i1","seq":4},"answers":true}"#;
-    assert!(subscribe.contains(after), "{subscribe}");
-
-    // The window is gone: the thread ends at the end of the connection.
-    drop(commands);
-    drop(ws);
-    assert_eq!(thread.join().unwrap(), "reconnecting");
-}
-
-/// The app comes back to the foreground: a socket that a suspend left dead,
-/// with the server holding it open and silent, is dropped and replaced on the
-/// path of a lost connection, without the 45,000 ms silence.
-#[test]
-fn an_active_app_replaces_a_dead_socket_without_the_silence() {
-    /// A margin for load: other worktrees run tests on this machine.
-    const LOAD_MARGIN: Duration = Duration::from_secs(3);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = stub::local(port);
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (welcomed, at_welcome) = channel();
-    let (accepted, at_accept) = channel();
-    let (stop, stopped) = channel::<()>();
-    let stub = std::thread::spawn(move || {
-        // The first connection: the welcome, the two requests that it sends,
-        // and then silence. The stub holds the socket open, so the client
-        // cannot tell that the suspend killed it.
-        let mut ws = accept(listener.accept().unwrap().0).unwrap();
-        welcome(&mut ws, "tok-q4");
-        let _live = ws.read();
-        let _saved = ws.read();
-        let _providers = ws.read();
-        welcomed.send(()).unwrap();
-        // Only the wake-up ends it: the server sends nothing.
-        assert!(ws.read().is_err());
-        // The second connection: the same server, on the path of a lost
-        // connection.
-        let mut ws = accept(listener.accept().unwrap().0).unwrap();
-        welcome(&mut ws, "tok-q4");
-        accepted.send(()).unwrap();
-        let _ = stopped.recv();
-    });
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        net::run(
-            &stub::fixed(&server),
-            None,
-            &thread_shared,
-            &receive,
-            &|| {},
-        )
-    });
-    at_welcome.recv().unwrap();
-    let started = Instant::now();
-    net::became_active(&commands);
-    at_accept
-        .recv_timeout(WAITS.pause + LOAD_MARGIN)
-        .expect("the dead socket is replaced");
-    // The pause of the reconnect, far below the silence bound.
-    assert!(
-        started.elapsed() < WAITS.pause + LOAD_MARGIN,
-        "{:?}",
-        started.elapsed()
-    );
-    // The host is gone: the thread ends at the end of the connection.
-    drop(commands);
-    stop.send(()).unwrap();
-    stub.join().unwrap();
-    thread.join().unwrap();
-}
-
-/// A wake-up that comes before the first welcome names no socket that a
-/// suspend left dead: the connection goes on to the welcome, and its thread
-/// reconnects at its end rather than stopping as a connection that never came
-/// up.
-#[test]
-fn a_wake_up_before_the_welcome_leaves_the_connection() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = stub::local(port);
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    // The launch: the host reports that it is active before the thread meets
-    // the server.
-    net::became_active(&commands);
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        net::run(
-            &stub::fixed(&server),
-            None,
-            &thread_shared,
-            &receive,
-            &|| {},
-        )
-    });
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    welcome(&mut ws, "tok-q4");
-    // The requests of the welcome: the records subscription, refused on a
-    // server with no Hub, then the first page of the saved sessions, and the
-    // live sessions that the refusal allows.
-    let records = request(&mut ws, "records.subscribe");
-    error(&mut ws, id_of(&records), "unknown_op");
-    let _saved = request(&mut ws, "sessions.saved");
-    let live = request(&mut ws, "sessions.live");
-    ws.send(Message::text(
-        LIVE.replace(r#""id":"0""#, &format!(r#""id":"{}""#, id_of(&live))),
-    ))
-    .unwrap();
-    // The host is gone: the thread ends at the end of the connection.
-    drop(commands);
-    drop(ws);
-    assert_eq!(thread.join().unwrap(), "reconnecting");
-    assert_eq!(shared.lock().unwrap().live.len(), 1);
-}
-
-/// The pause of a reconnect is a wait on the commands: a host that goes during
-/// it ends the thread at once, and the server sees no second connection.
-#[test]
-fn a_drop_in_the_pause_opens_no_connection() {
-    /// A margin for load: other worktrees run tests on this machine.
-    const LOAD_MARGIN: Duration = Duration::from_secs(3);
-    let pause = Duration::from_secs(6);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = stub::local(port);
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (lines, notified) = channel();
-    let waits = Waits { pause, ..WAITS };
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        let read = thread_shared.clone();
-        let notify = move || {
-            let _ = lines.send(read.lock().unwrap().line.clone());
-        };
-        net::run_with(
-            &stub::fixed(&server),
-            None,
-            &thread_shared,
-            &receive,
-            &notify,
-            waits,
-        )
-    });
-    let (ended, at_end) = channel();
-    let (checked, at_check) = channel();
-    let stub = std::thread::spawn(move || {
-        let mut ws = accept(listener.accept().unwrap().0).unwrap();
-        welcome(&mut ws, "tok-q4");
-        let _live = ws.read();
-        let _saved = ws.read();
-        // A close: the thread reconnects after its pause.
-        let _ = ws.close(None);
-        let _ = ws.flush();
-        // Whether a connection comes while the host is gone.
-        at_end.recv().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        checked.send(listener.accept().is_ok()).unwrap();
-    });
-    // The end of the connection, then the return of the commands between
-    // connections: the pause starts after the second line.
-    let mut ended_once = 0;
-    while ended_once < 2 {
-        if notified.recv().unwrap() == "reconnecting" {
-            ended_once += 1;
-        }
-    }
-    let dropped = Instant::now();
-    drop(commands);
-    assert_eq!(thread.join().unwrap(), "reconnecting");
-    // Well before the pause, and the server took no second connection.
-    assert!(
-        dropped.elapsed() < pause - LOAD_MARGIN,
-        "{:?}",
-        dropped.elapsed()
-    );
-    ended.send(()).unwrap();
-    assert!(
-        !at_check.recv().unwrap(),
-        "the server took a second connection"
-    );
-    stub.join().unwrap();
-}
-
-/// The wait for a frame that a test expects: a bound of the stub, so a frame
-/// that does not come fails the test instead of blocking it.
-const FRAME_WAIT: Duration = Duration::from_secs(5);
-/// A margin for load when a test waits for a frame that must not come: other
-/// worktrees run tests on this machine.
-const QUIET_MARGIN: Duration = Duration::from_millis(500);
-
-/// The welcome of a server with no Hub: `records.subscribe` is refused with
-/// `unknown_op`, and the requests of the old path follow. Gives the
-/// `sessions.saved` and the `sessions.live` request, which the test answers.
-fn no_hub(ws: &mut WebSocket<TcpStream>, token: &str) -> (Json, Json) {
-    welcome(ws, token);
-    let records = request(ws, "records.subscribe");
-    error(ws, id_of(&records), "unknown_op");
-    let saved = request(ws, "sessions.saved");
-    let live = request(ws, "sessions.live");
-    (saved, live)
-}
-
-/// The welcome of a stub connection with no Hub, with the answers of the two
-/// requests of the old path: the live sessions and the saved ones.
-fn start(ws: &mut WebSocket<TcpStream>, token: &str) {
-    let (saved, live) = no_hub(ws, token);
-    ok(ws, id_of(&live), r#"{"sessions":[]}"#);
-    ok(ws, id_of(&saved), r#"{"items":[],"next":null}"#);
-}
-
-/// One `record` of the records feed, as the server sends it.
-fn record(
-    session: &str,
-    title: &str,
-    prompt: &str,
-    status: &str,
-    active_at: u64,
-    parent: Option<&str>,
-) -> String {
-    let parent = match parent {
-        None => "null".to_owned(),
-        Some(id) => format!(r#"{{"session":"{id}","kind":"child"}}"#),
-    };
-    format!(
-        r#"{{"session":"{session}","owner":{{"id":"u1","name":"ada"}},"project":null,"title":"{title}","labels":[],"visibility":"private","archived":false,"created_at":1,"updated_at":1,"cwd":"/r/{session}","model":"fake/echo","prompt":"{prompt}","active_at":{active_at},"parent":{parent},"status":"{status}","pinned":false,"snoozed_until":null,"settled_at":null,"archived_at":null,"last_read_seq":0,"inbox":"active","unread":false}}"#
-    )
-}
-
-/// Whether the stub reads no frame within the margin. The margin holds the
-/// poll of the network thread, 100 ms, so a frame that the thread sends goes
-/// before the end of it.
-fn silent(ws: &mut WebSocket<TcpStream>) -> bool {
-    ws.get_mut().set_read_timeout(Some(QUIET_MARGIN)).unwrap();
-    let quiet = loop {
-        match ws.read() {
-            // Each welcome asks `providers.list`, which no test answers.
-            Ok(Message::Text(text)) if text.contains(r#""op":"providers.list""#) => continue,
-            read => break matches!(read, Err(tungstenite::Error::Io(_))),
-        }
-    };
-    ws.get_mut().set_read_timeout(None).unwrap();
-    quiet
-}
-
-fn ok(ws: &mut WebSocket<TcpStream>, id: &str, result: &str) {
-    ws.send(Message::text(format!(
-        r#"{{"type":"res","id":"{id}","ok":true,"result":{result}}}"#
-    )))
-    .unwrap();
-}
-
-fn error(ws: &mut WebSocket<TcpStream>, id: &str, code: &str) {
-    ws.send(Message::text(format!(
-        r#"{{"type":"res","id":"{id}","ok":false,"error":{{"code":"{code}","text":"x"}}}}"#
-    )))
-    .unwrap();
-}
-
-/// Waits until the window state passes `done`, on the changes of the thread.
-fn until(changes: &Receiver<()>, shared: &Mutex<Shared>, done: impl Fn(&Shared) -> bool) {
-    while !(done)(&shared.lock().unwrap()) {
-        changes.recv().unwrap();
-    }
-}
-
-/// The network thread of a test and the channel that drives it.
-fn drive(
-    server: Server,
-    shared: Arc<Mutex<Shared>>,
-) -> (std::sync::mpsc::Sender<Command>, Receiver<()>) {
-    drive_with(server, shared, WAITS)
-}
-
-/// `drive` with other waits.
-fn drive_with(
-    server: Server,
-    shared: Arc<Mutex<Shared>>,
-    waits: Waits,
-) -> (std::sync::mpsc::Sender<Command>, Receiver<()>) {
-    let (commands, receive) = channel();
-    let (changed, changes) = channel();
-    std::thread::spawn(move || {
-        net::run_with(
-            &stub::fixed(&server),
-            None,
-            &shared,
-            &receive,
-            &|| {
-                let _ = changed.send(());
-            },
-            waits,
-        )
-    });
-    (commands, changes)
-}
-
-#[test]
-fn the_welcome_asks_for_the_records_first() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (_commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let records = next_request(&mut ws);
-    assert_eq!(
-        records.get("op").and_then(Json::as_str),
-        Some("records.subscribe")
-    );
-    assert_eq!(records.get("params"), Some(&decode("{}").unwrap()));
-    let waiting = record("s1", "fix the build", "", "waiting", 100, None);
-    let idle = record("s2", "", "go", "idle", 200, None);
-    ok(
-        &mut ws,
-        id_of(&records),
-        &format!(r#"{{"records":[{waiting},{idle}],"more":true}}"#),
-    );
-    until(&changes, &shared, |s| {
-        s.records && s.client.records().rows().len() == 2
-    });
+fn follow_reconnects_after_slow_close_and_refused_opens() {
+    // 4408 slow close: followed session reconnects with `after` seq 5.
     {
-        let shared = shared.lock().unwrap();
-        let rows = shared.client.records().rows();
-        assert_eq!(rows[0].session, "s1");
-        assert_eq!(rows[0].status, Status::Waiting);
-        assert_eq!(rows[1].session, "s2");
-        assert!(shared.client.records().more());
-        // The request is not one of the host's, so it has no line.
+        let token = "secret-token";
+        let mut h = Harness::listen(token, WAITS);
+        let mut ws = h.accept();
+        welcome(&mut ws, token);
+        let records = request(&mut ws, "records.subscribe");
+        assert_eq!(id_of(&records), "0");
+        err_req(&mut ws, &records, "unknown_op");
+        let live = request(&mut ws, "sessions.live");
+        ok_req(&mut ws, &live, LIVE_SESSIONS);
+        h.until(|s| !s.live.is_empty());
+
+        h.send(Command::Follow("s1".into()));
+        let sub = request(&mut ws, "subscribe");
+        assert_params(&sub, r#"{"session":"s1","answers":true}"#);
+        subscribe_ok(&mut ws, &sub, 4);
+        send_text(
+            &mut ws,
+            r#"{"type":"event","sub":"0","event":{"type":"notice","session_id":"s1","instance_id":"i1","turn_id":null,"seq":5,"data":{"text":"n"}}}"#,
+        );
+        close_with(&mut ws, 4408, "slow");
+
+        let mut ws = h.accept();
+        welcome(&mut ws, token);
+        let records = request(&mut ws, "records.subscribe");
+        let subscribe = next_text(&mut ws);
         assert!(
-            shared
-                .requests
-                .iter()
-                .all(|line| line.op != "records.subscribe"),
+            subscribe.contains(&after_param("s1", 5)),
+            "slow close: {subscribe}"
+        );
+        err_req(&mut ws, &records, "unknown_op");
+        let live = next_text(&mut ws);
+        assert!(live.contains(r#""op":"sessions.live""#), "{live}");
+
+        assert_eq!(h.disconnect_and_join(ws), "reconnecting");
+        let shared = h.lock();
+        let state = shared.client.state("s1").unwrap();
+        assert_eq!((state.seq.to_u64(), state.notices.len()), (Some(5), 1));
+    }
+
+    // Failed opens after a welcome retry until the server returns, then resume with `after`.
+    {
+        let (mut h, mut ws) = Harness::started(pause_waits(Duration::from_millis(50)));
+        h.send(Command::Follow("s1".into()));
+        let sub = request(&mut ws, "subscribe");
+        subscribe_ok(&mut ws, &sub, 4);
+        h.until(|s| session_seq(s, "s1") == Some(4));
+        drop(ws);
+        h.drop_listener();
+
+        // Each failed attempt notifies twice; 3 notifications guarantee at least two attempts.
+        h.wait_lines(3, "two refused connects", |l| {
+            l.starts_with("could not connect")
+        });
+
+        h.rebind();
+        let mut ws = h.accept();
+        welcome(&mut ws, TOKEN);
+        let records = request(&mut ws, "records.subscribe");
+        err_req(&mut ws, &records, "unknown_op");
+        let subscribe = next_text(&mut ws);
+        assert!(
+            subscribe.contains(&after_param("s1", 4)),
+            "refused open: {subscribe}"
+        );
+        assert_eq!(h.disconnect_and_join(ws), "reconnecting");
+    }
+}
+
+#[test]
+fn active_wakeup_replaces_dead_socket_and_preserves_pre_welcome_connect() {
+    // Post-welcome wake-up drops a silent socket without waiting the 45 s silence bound.
+    {
+        let (listener, port) = bind();
+        let (welcomed, at_welcome) = channel();
+        let (accepted, at_accept) = channel();
+        let (stop, stopped) = channel::<()>();
+        let stub = std::thread::spawn(move || {
+            // No read timeout: only the wake-up should end this socket.
+            let mut ws = accept(listener.accept().unwrap().0).unwrap();
+            welcome(&mut ws, TOKEN);
+            for _ in 0..3 {
+                let _ = ws.read();
+            }
+            welcomed.send(()).unwrap();
+            assert!(ws.read().is_err());
+            let mut ws = accept(listener.accept().unwrap().0).unwrap();
+            welcome(&mut ws, TOKEN);
+            accepted.send(()).unwrap();
+            let _ = stopped.recv();
+        });
+        let mut h = Harness::spawn(stub::fixed(&stub::local(port)), WAITS);
+        at_welcome.recv().unwrap();
+        let started = Instant::now();
+        h.became_active();
+        at_accept
+            .recv_timeout(WAITS.pause + SHORT_MARGIN)
+            .expect("dead socket replaced");
+        assert!(
+            started.elapsed() < WAITS.pause + SHORT_MARGIN,
             "{:?}",
-            shared.requests
+            started.elapsed()
+        );
+        h.drop_commands();
+        stop.send(()).unwrap();
+        stub.join().unwrap();
+        h.join();
+    }
+
+    // Pre-welcome wake-up does not tear down the initial connection.
+    {
+        let mut h = Harness::listen_with(TOKEN, WAITS, net::became_active);
+        let mut ws = h.accept();
+        let (_saved, live) = no_hub(&mut ws, TOKEN);
+        ok_req(&mut ws, &live, LIVE_SESSIONS);
+        assert_eq!(h.disconnect_and_join(ws), "reconnecting");
+        assert_eq!(h.lock().live.len(), 1);
+    }
+}
+
+#[test]
+fn drop_in_pause_exits_without_reconnecting() {
+    let pause = Duration::from_secs(6);
+
+    // Dropping the host during a reconnect pause ends immediately with no second connect.
+    {
+        let (listener, port) = bind();
+        let mut h = Harness::spawn(stub::fixed(&stub::local(port)), pause_waits(pause));
+        let mut ws = accept_ws(&listener);
+        welcome(&mut ws, TOKEN);
+        let _ = ws.read();
+        let _ = ws.read();
+        close_clean(&mut ws);
+        drop(ws);
+        h.wait_lines(2, "reconnecting twice", |l| l == "reconnecting");
+        let dropped = Instant::now();
+        assert_eq!(h.join(), "reconnecting");
+        assert!(
+            dropped.elapsed() < pause - SHORT_MARGIN,
+            "reconnect: {:?}",
+            dropped.elapsed()
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "the server took a second connection"
         );
     }
-    // The saved page of the welcome is not a live list: read it, so the next
-    // read waits for a frame of the feed or the live list only.
-    let _saved = request(&mut ws, "sessions.saved");
-    // A server with a feed gets no `sessions.live` on this connection.
-    assert!(silent(&mut ws));
+
+    // Dropping the host while the server source fails ends the pause immediately.
+    {
+        let down = "no server runs for the data folder";
+        let mut h = Harness::spawn(move || Err(down.into()), pause_waits(pause));
+        h.wait_line(down);
+        let dropped = Instant::now();
+        assert_eq!(h.join(), down);
+        assert!(
+            dropped.elapsed() < pause - SHORT_MARGIN,
+            "source fail: {:?}",
+            dropped.elapsed()
+        );
+    }
 }
 
 #[test]
-fn a_record_change_notifies_the_host_and_moves_a_waiting_row_first() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (_commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
+fn records_feed_subscribe_changes_and_live_suppression() {
+    let (h, mut ws) = Harness::welcomed(WAITS);
+
+    // Welcome asks for records.subscribe first with empty params.
     let records = next_request(&mut ws);
-    let idle = record("s2", "", "go", "idle", 200, None);
-    ok(
+    assert_eq!(op_of(&records), Some("records.subscribe"));
+    assert_params(&records, "{}");
+    ok_req(
         &mut ws,
-        id_of(&records),
-        &format!(r#"{{"records":[{idle}],"more":false}}"#),
+        &records,
+        &records_reply(
+            &[
+                record("s1", "fix the build", "", "waiting", 100),
+                record("s2", "", "go", "idle", 200),
+            ],
+            true,
+        ),
     );
-    until(&changes, &shared, |s| {
-        s.records && s.client.records().rows().len() == 1
+    h.until(|s| s.records && s.client.records().rows().len() == 2);
+    {
+        let shared = h.lock();
+        let rows = shared.client.records().rows();
+        assert_eq!(
+            (rows[0].session.as_str(), rows[0].status),
+            ("s1", Status::Waiting)
+        );
+        assert_eq!(rows[1].session, "s2");
+        assert!(shared.client.records().more());
+        assert_no_records_line(&shared);
+    }
+
+    // A server with a feed gets no sessions.live; Command::Live sends nothing.
+    let saved = request(&mut ws, "sessions.saved");
+    assert!(
+        silent(&mut ws),
+        "feed connection should not ask sessions.live"
+    );
+    ok_req(&mut ws, &saved, &saved_page("a", "first", None));
+    h.until(|s| s.saved.len() == 1);
+    h.send(Command::Live);
+    h.send(Command::Saved { after: None });
+    assert_eq!(op_of(&next_request(&mut ws)), Some("sessions.saved"));
+
+    // A new connection resubscribes while keeping previous rows until the reply.
+    drop(ws);
+    let mut ws = h.accept();
+    welcome(&mut ws, TOKEN);
+    let again = request(&mut ws, "records.subscribe");
+    {
+        let shared = h.lock();
+        assert!(shared.records);
+        assert_eq!(shared.client.records().rows().len(), 2);
+    }
+    ok_req(&mut ws, &again, &idle_reply("s2", 200));
+    h.until(|s| {
+        let rows = s.client.records().rows();
+        s.records && rows.len() == 1 && rows[0].session == "s2"
     });
-    let waiting = record("s1", "", "", "waiting", 400, None);
-    ws.send(Message::text(format!(
-        r#"{{"type":"record","change":{{"kind":"changed","record":{waiting}}}}}"#
-    )))
-    .unwrap();
-    until(&changes, &shared, |s| {
+
+    // A record change notifies the host and moves a waiting row first.
+    let waiting = record("s1", "", "", "waiting", 400);
+    send_text(
+        &mut ws,
+        format!(r#"{{"type":"record","change":{{"kind":"changed","record":{waiting}}}}}"#),
+    );
+    h.until(|s| {
         let rows = s.client.records().rows();
         rows.len() == 2
             && rows[0].session == "s1"
@@ -803,1153 +919,474 @@ fn a_record_change_notifies_the_host_and_moves_a_waiting_row_first() {
 }
 
 #[test]
-fn a_server_without_a_hub_falls_back_to_the_live_list() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (_commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let records = next_request(&mut ws);
-    error(&mut ws, id_of(&records), "unknown_op");
-    let live = request(&mut ws, "sessions.live");
-    ok(
-        &mut ws,
-        id_of(&live),
-        r#"{"sessions":[{"id":"s1","instance_id":"i1","cwd":"/r","model":"fake/echo","status":"idle"}]}"#,
-    );
-    until(&changes, &shared, |s| s.live.len() == 1);
-    let shared = shared.lock().unwrap();
-    assert!(!shared.records);
-    assert!(
-        shared
-            .requests
-            .iter()
-            .all(|line| line.op != "records.subscribe"),
-        "{:?}",
-        shared.requests
-    );
-}
-
-#[test]
-fn records_end_subscribes_again_after_the_pause() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let waits = Waits {
-        pause: Duration::from_millis(150),
-        ..WAITS
-    };
-    let (_commands, changes) = drive_with(stub::local(port), shared.clone(), waits);
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let first = request(&mut ws, "records.subscribe");
-    ok(
-        &mut ws,
-        id_of(&first),
-        &format!(
-            r#"{{"records":[{}],"more":false}}"#,
-            record("s1", "", "", "idle", 1, None)
-        ),
-    );
-    until(&changes, &shared, |s| {
-        s.records && s.client.records().rows().len() == 1
-    });
-    let ended = Instant::now();
-    ws.send(Message::text(r#"{"type":"records_end"}"#)).unwrap();
-    let second = request(&mut ws, "records.subscribe");
-    // The subscribe waits the pause of a reconnect; load only makes it later.
-    assert!(ended.elapsed() >= waits.pause, "{:?}", ended.elapsed());
-    // The connection keeps its feed across the end: the window keeps its
-    // list while the new one waits.
-    assert!(shared.lock().unwrap().records);
-    ok(
-        &mut ws,
-        id_of(&second),
-        &format!(
-            r#"{{"records":[{}],"more":false}}"#,
-            record("s2", "", "", "idle", 2, None)
-        ),
-    );
-    until(&changes, &shared, |s| {
-        let rows = s.client.records().rows();
-        s.records && rows.len() == 1 && rows[0].session == "s2"
-    });
-    // A second end does the same.
-    ws.send(Message::text(r#"{"type":"records_end"}"#)).unwrap();
-    let third = request(&mut ws, "records.subscribe");
-    ok(
-        &mut ws,
-        id_of(&third),
-        &format!(
-            r#"{{"records":[{}],"more":false}}"#,
-            record("s3", "", "", "idle", 3, None)
-        ),
-    );
-    until(&changes, &shared, |s| {
-        let rows = s.client.records().rows();
-        s.records && rows.len() == 1 && rows[0].session == "s3"
-    });
-}
-
-#[test]
-fn a_new_connection_subscribes_again() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (_commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let first = request(&mut ws, "records.subscribe");
-    ok(
-        &mut ws,
-        id_of(&first),
-        &format!(
-            r#"{{"records":[{}],"more":false}}"#,
-            record("s1", "", "", "idle", 1, None)
-        ),
-    );
-    until(&changes, &shared, |s| {
-        s.records && s.client.records().rows().len() == 1
-    });
-    drop(ws);
-    // The next connection opens after the pause of a reconnect, and
-    // subscribes again.
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let again = request(&mut ws, "records.subscribe");
-    // The rows of the old connection stay until the new reply.
+fn records_feed_recovery_and_fallback() {
+    // Transient errors retry, and repeated records_end resubscribes after the pause.
     {
-        let shared = shared.lock().unwrap();
-        assert!(shared.records);
-        assert_eq!(shared.client.records().rows().len(), 1);
+        let waits = pause_waits(Duration::from_millis(150));
+        let (h, mut ws) = Harness::welcomed(waits);
+        for code in ["timeout", "busy"] {
+            let req = request(&mut ws, "records.subscribe");
+            err_req(&mut ws, &req, code);
+        }
+        let req = request(&mut ws, "records.subscribe");
+        ok_req(&mut ws, &req, &idle_reply("s1", 1));
+        h.until(|s| s.records && s.client.records().rows().len() == 1);
+
+        for (session, active_at, check_pause) in [("s2", 2, true), ("s3", 3, false)] {
+            let ended = Instant::now();
+            send_text(&mut ws, r#"{"type":"records_end"}"#);
+            let req = request(&mut ws, "records.subscribe");
+            if check_pause {
+                assert!(ended.elapsed() >= waits.pause, "{:?}", ended.elapsed());
+                assert!(h.lock().records);
+            }
+            ok_req(&mut ws, &req, &idle_reply(session, active_at));
+            h.until(|s| {
+                let rows = s.client.records().rows();
+                s.records && rows.len() == 1 && rows[0].session == session
+            });
+        }
     }
-    let second = record("s2", "", "", "idle", 2, None);
-    let first = record("s1", "", "", "idle", 1, None);
-    ok(
-        &mut ws,
-        id_of(&again),
-        &format!(r#"{{"records":[{first},{second}],"more":false}}"#),
-    );
-    until(&changes, &shared, |s| {
-        s.records && s.client.records().rows().len() == 2
-    });
-}
 
-#[test]
-fn a_transient_error_of_the_records_subscribe_asks_again() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (_commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let first = request(&mut ws, "records.subscribe");
-    error(&mut ws, id_of(&first), "timeout");
-    let second = request(&mut ws, "records.subscribe");
-    error(&mut ws, id_of(&second), "busy");
-    let third = request(&mut ws, "records.subscribe");
-    ok(
-        &mut ws,
-        id_of(&third),
-        &format!(
-            r#"{{"records":[{}],"more":false}}"#,
-            record("s1", "", "", "idle", 1, None)
-        ),
-    );
-    until(&changes, &shared, |s| {
-        s.records && s.client.records().rows().len() == 1
-    });
-}
-
-#[test]
-fn another_error_of_the_records_subscribe_is_one_line() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (_commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let records = next_request(&mut ws);
-    error(&mut ws, id_of(&records), "too_many_subscriptions");
-    let _saved = request(&mut ws, "sessions.saved");
-    until(&changes, &shared, |s| {
-        s.line.contains("too_many_subscriptions")
-    });
+    // Server without a Hub falls back to sessions.live.
     {
-        let shared = shared.lock().unwrap();
+        let (h, mut ws) = Harness::welcomed(WAITS);
+        let records = next_request(&mut ws);
+        err_req(&mut ws, &records, "unknown_op");
+        let live = request(&mut ws, "sessions.live");
+        ok_req(&mut ws, &live, LIVE_SESSIONS);
+        h.until(|s| s.live.len() == 1);
+        let shared = h.lock();
         assert!(!shared.records);
-        assert!(
+        assert_no_records_line(&shared);
+    }
+
+    // Non-transient error reports a single status line and does not retry.
+    {
+        let (h, mut ws) = Harness::welcomed(WAITS);
+        let records = next_request(&mut ws);
+        err_req(&mut ws, &records, "too_many_subscriptions");
+        let _saved = request(&mut ws, "sessions.saved");
+        h.until(|s| s.line.contains("too_many_subscriptions"));
+        {
+            let shared = h.lock();
+            assert!(!shared.records);
+            assert_no_records_line(&shared);
+        }
+        assert!(silent(&mut ws), "non-transient error should not retry");
+    }
+}
+
+#[test]
+fn operations_update_request_lines_and_send_outcomes() {
+    let (mut h, mut ws) = Harness::started(WAITS);
+
+    // Prompt sends its text, moves Pending -> Ok, and reports SendOutcome::Ok.
+    h.send_op(Some(3), Operation::prompt("s1", "a text").unwrap());
+    let prompt = request(&mut ws, "prompt");
+    assert_params(&prompt, r#"{"session":"s1","text":"a text"}"#);
+    h.until(|s| has_req(s, "prompt", &RequestState::Pending));
+    ok_req(&mut ws, &prompt, "{}");
+    h.until(|s| has_req(s, "prompt", &RequestState::Ok));
+    {
+        let shared = h.lock();
+        assert_eq!(
             shared
                 .requests
                 .iter()
-                .all(|line| line.op != "records.subscribe"),
+                .find(|l| l.op == "prompt")
+                .unwrap()
+                .label,
+            "prompt \"a text\""
+        );
+        assert!(
+            shared.outcomes.contains(&(3, SendOutcome::Ok)),
             "{:?}",
-            shared.requests
+            shared.outcomes
         );
     }
-    // The line is once, and the thread does not ask again on this connection.
-    assert!(silent(&mut ws));
-}
 
-#[test]
-fn a_live_command_sends_nothing_with_a_feed() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let records = next_request(&mut ws);
-    ok(
-        &mut ws,
-        id_of(&records),
-        &format!(
-            r#"{{"records":[{}],"more":false}}"#,
-            record("s1", "", "", "idle", 1, None)
-        ),
-    );
-    until(&changes, &shared, |s| {
-        s.records && s.client.records().rows().len() == 1
-    });
-    // The saved page of the welcome is answered and taken, so the command
-    // below goes: a saved command while a page is on the way sends nothing.
-    let saved = request(&mut ws, "sessions.saved");
-    let page =
-        r#"{"items":[{"id":"a","cwd":"/r","model":"m","mtime":0,"prompt":"first"}],"next":null}"#;
-    ok(&mut ws, id_of(&saved), page);
-    until(&changes, &shared, |s| s.saved.len() == 1);
-    // The live command sends nothing; the saved one that follows sends its
-    // page. The commands go in order, so the first request is the saved one.
-    commands.send(Command::Live).unwrap();
-    commands.send(Command::Saved { after: None }).unwrap();
-    let next = next_request(&mut ws);
-    assert_eq!(
-        next.get("op").and_then(Json::as_str),
-        Some("sessions.saved")
-    );
-}
-
-#[test]
-fn a_prompt_goes_with_its_text_and_its_reply_is_ok() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    commands
-        .send(Command::Operation {
-            send: Some(3),
-            operation: helyx_client_core::operation::Operation::prompt("s1", "a text").unwrap(),
-        })
-        .unwrap();
-    let prompt = request(&mut ws, "prompt");
-    assert_eq!(
-        prompt.get("params"),
-        Some(&decode(r#"{"session":"s1","text":"a text"}"#).unwrap())
-    );
-    // The line of the request waits for its reply.
-    until(&changes, &shared, |s| {
-        s.requests
-            .iter()
-            .any(|line| line.op == "prompt" && line.state == RequestState::Pending)
-    });
-    ok(&mut ws, id_of(&prompt), "{}");
-    until(&changes, &shared, |s| {
-        s.requests
-            .iter()
-            .any(|line| line.op == "prompt" && line.state == RequestState::Ok)
-    });
-    let shared = shared.lock().unwrap();
-    let line = (shared.requests.iter())
-        .find(|line| line.op == "prompt")
-        .cloned()
-        .unwrap();
-    assert_eq!(line.label, "prompt \"a text\"");
-    // The send's outcome is `ok`: the input empties its composer.
-    assert!(
-        shared
-            .outcomes
-            .iter()
-            .any(|(send, outcome)| *send == 3 && *outcome == net::send::SendOutcome::Ok),
-        "{:?}",
-        shared.outcomes
-    );
-}
-
-#[test]
-fn an_error_of_the_server_is_its_line() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    commands
-        .send(Command::Operation {
-            send: None,
-            operation: helyx_client_core::operation::Operation::abort("s1"),
-        })
-        .unwrap();
+    // Server error populates the request line with code and text.
+    h.send_op(None, Operation::abort("s1"));
     let abort = request(&mut ws, "abort");
-    error(&mut ws, id_of(&abort), "session_not_found");
-    until(&changes, &shared, |s| {
-        (s.requests.iter()).any(|line| {
-            line.op == "abort"
-                && line.state
-                    == (RequestState::Error {
-                        code: "session_not_found".into(),
-                        text: "x".into(),
-                    })
-        })
-    });
+    err_req(&mut ws, &abort, "session_not_found");
+    let expected_err = err_state("session_not_found", "x");
+    h.until(|s| has_req(s, "abort", &expected_err));
+
+    // Lost reply on a composer send fails its outcome so the input keeps its text.
+    h.send_op(Some(5), Operation::prompt("s1", "lost").unwrap());
+    let _prompt = request(&mut ws, "prompt");
+    drop(ws);
+    h.drop_listener();
+    h.until(|s| has_failed(s, 5, "the reply was lost"));
 }
 
 #[test]
-fn a_close_with_a_request_out_takes_its_reply_as_unknown_and_never_resends() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    commands
-        .send(Command::Operation {
-            send: None,
-            operation: helyx_client_core::operation::Operation::abort("s1"),
-        })
-        .unwrap();
+fn disconnect_marks_inflight_unknown_and_rejects_offline_sends() {
+    let (mut h, mut ws) = Harness::started(WAITS);
+
+    // In-flight request becomes Unknown when the connection drops.
+    h.send_op(None, Operation::abort("s1"));
     let _abort = request(&mut ws, "abort");
-    // The connection ends before the reply: the abort is unknown.
     drop(ws);
-    drop(listener);
-    until(&changes, &shared, |s| {
-        (s.requests.iter()).any(|line| line.op == "abort" && line.state == RequestState::Unknown)
-    });
-    // The next connection sends no abort of its own: its first request is
-    // the records subscription of every welcome, then the live list of a
-    // server with no Hub, and the request lines still hold only the abort.
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let records = next_request(&mut ws);
-    assert_eq!(
-        records.get("op").and_then(Json::as_str),
-        Some("records.subscribe")
-    );
-    error(&mut ws, id_of(&records), "unknown_op");
-    let frame = next_request(&mut ws);
-    assert_eq!(
-        frame.get("op").and_then(Json::as_str),
-        Some("sessions.live")
-    );
-    ok(&mut ws, id_of(&frame), r#"{"sessions":[]}"#);
-    let shared = shared.lock().unwrap();
-    let ops: Vec<&str> = (shared.requests.iter())
-        .map(|line| line.op.as_str())
-        .collect();
+    h.drop_listener();
+    h.until(|s| s.line != "connected" && has_req(s, "abort", &RequestState::Unknown));
+
+    // A send between connections is rejected locally as `not sent`.
+    h.send_op(Some(9), Operation::prompt("s1", "kept").unwrap());
+    let not_sent = err_state("not sent", "the connection is not ready");
+    h.until(|s| has_failed(s, 9, "the connection is not ready"));
+    {
+        let shared = h.lock();
+        let line = shared
+            .requests
+            .iter()
+            .find(|l| l.state == not_sent)
+            .unwrap();
+        assert_eq!(
+            (line.op.as_str(), line.label.as_str()),
+            ("prompt", "prompt \"kept\"")
+        );
+    }
+
+    // Reconnect never resends abort or prompt and preserves both request lines.
+    h.rebind();
+    let mut ws = h.accept();
+    reconnect_no_hub(&mut ws, TOKEN);
+    let shared = h.lock();
+    let ops: Vec<&str> = shared.requests.iter().map(|l| l.op.as_str()).collect();
     assert_eq!(
         ops,
-        ["sessions.saved", "sessions.live", "abort", "sessions.live"]
+        [
+            "sessions.saved",
+            "sessions.live",
+            "abort",
+            "prompt",
+            "sessions.live"
+        ]
     );
-    let abort = (shared.requests.iter())
-        .find(|line| line.op == "abort")
-        .unwrap();
-    assert_eq!(abort.state, RequestState::Unknown);
-    let _ = commands;
-}
-
-#[test]
-fn a_lost_reply_of_a_composer_send_fails_its_outcome() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    commands
-        .send(Command::Operation {
-            send: Some(5),
-            operation: helyx_client_core::operation::Operation::prompt("s1", "lost").unwrap(),
-        })
-        .unwrap();
-    let _prompt = request(&mut ws, "prompt");
-    // The connection ends before the reply: the outcome is `Failed`, so the
-    // input keeps the text and the user decides whether to send it again.
-    drop(ws);
-    drop(listener);
-    until(&changes, &shared, |s| {
-        (s.outcomes.iter()).any(|(send, outcome)| {
-            *send == 5 && *outcome == net::send::SendOutcome::Failed("the reply was lost".into())
-        })
-    });
-    let _ = commands;
-}
-
-/// A custom op `todo.add` of the host as the send `send`: the network
-/// thread, its state, and the socket of the server with the request on it.
-#[allow(clippy::type_complexity)]
-fn custom(
-    send: u64,
-) -> (
-    std::sync::mpsc::Sender<Command>,
-    Receiver<()>,
-    Arc<Mutex<Shared>>,
-    WebSocket<TcpStream>,
-    Json,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    commands
-        .send(Command::Operation {
-            send: Some(send),
-            operation: Operation::custom_json("todo.add", r#"{"title":"milk"}"#).unwrap(),
-        })
-        .unwrap();
-    let request = request(&mut ws, "todo.add");
-    assert_eq!(
-        request.get("params").map(Json::encode).as_deref(),
-        Some(r#"{"title":"milk"}"#)
-    );
-    (commands, changes, shared, ws, request)
-}
-
-#[test]
-fn the_result_of_a_custom_op_comes_with_the_number_of_its_send() {
-    let (commands, changes, shared, mut ws, request) = custom(7);
-    ok(&mut ws, id_of(&request), r#"{"id":4,"tags":["a"]}"#);
-    until(&changes, &shared, |s| !s.replies.is_empty());
-    let mut shared = shared.lock().unwrap();
-    assert_eq!(
-        shared.replies,
-        [(
-            Some(7),
-            Reply::Custom {
-                op: "todo.add".into(),
-                result: decode(r#"{"id":4,"tags":["a"]}"#).unwrap(),
-            }
-        )]
-    );
-    assert!(shared.outcomes.contains(&(7, SendOutcome::Ok)));
-    let line = (shared.requests.iter())
-        .find(|line| line.op == "todo.add")
-        .unwrap();
-    assert_eq!(line.state, RequestState::Ok);
-    assert_eq!(line.label, "todo.add");
-    shared.replies.clear();
-    let _ = commands;
-}
-
-#[test]
-fn the_error_of_a_custom_op_keeps_the_code_of_its_extension() {
-    let (commands, changes, shared, mut ws, request) = custom(8);
-    // No code of the wire: a typed op would take it as a break.
-    error(&mut ws, id_of(&request), "todo_list_full");
-    until(&changes, &shared, |s| {
-        (s.outcomes).contains(&(8, SendOutcome::Failed("todo_list_full: x".into())))
-    });
-    let shared = shared.lock().unwrap();
-    assert!(shared.replies.is_empty());
-    assert!(shared.requests.iter().any(|line| {
-        line.op == "todo.add"
-            && line.state
-                == RequestState::Error {
-                    code: "todo_list_full".into(),
-                    text: "x".into(),
-                }
-    }));
-    let _ = commands;
-}
-
-#[test]
-fn a_lost_reply_of_a_custom_op_fails_its_send() {
-    let (commands, changes, shared, ws, _request) = custom(9);
-    drop(ws);
-    until(&changes, &shared, |s| {
-        (s.outcomes).contains(&(9, SendOutcome::Failed("the reply was lost".into())))
-    });
-    let shared = shared.lock().unwrap();
-    assert!(shared.replies.is_empty());
+    assert!(has_req(&shared, "abort", &RequestState::Unknown));
     assert!(
-        (shared.requests.iter())
-            .any(|line| line.op == "todo.add" && line.state == RequestState::Unknown)
-    );
-    let _ = commands;
-}
-
-#[test]
-fn expired_custom_ops_recover_slots_and_ignore_late_replies() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let waits = Waits {
-        custom_timeout: Duration::from_millis(80),
-        poll: Duration::from_millis(10),
-        ..WAITS
-    };
-    let (commands, changes) = drive_with(stub::local(port), shared.clone(), waits);
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-
-    // Fill all 16 in-flight slots with unanswered custom requests.
-    let mut expired_ids = vec![];
-    for send in 1..=16 {
-        commands
-            .send(Command::Operation {
-                send: Some(send),
-                operation: Operation::custom_json("todo.hang", &format!(r#"{{"n":{send}}}"#))
-                    .unwrap(),
-            })
-            .unwrap();
-        let req = request(&mut ws, "todo.hang");
-        expired_ids.push(id_of(&req).to_owned());
-    }
-
-    // All 16 expire locally, freeing their slots.
-    until(&changes, &shared, |s| {
-        (1..=16).all(|send| {
-            s.outcomes
-                .contains(&(send, SendOutcome::Failed("request timed out".into())))
-        })
-    });
-
-    // A late reply for an expired id is ignored without dropping the connection.
-    ok(&mut ws, &expired_ids[0], r#"{"stale":true}"#);
-
-    // Slot recovered: a 17th custom op completes normally on the same connection.
-    commands
-        .send(Command::Operation {
-            send: Some(17),
-            operation: Operation::custom_json("todo.ok", "{}").unwrap(),
-        })
-        .unwrap();
-    let next = request(&mut ws, "todo.ok");
-    ok(&mut ws, id_of(&next), r#"{"fresh":true}"#);
-    until(&changes, &shared, |s| !s.replies.is_empty());
-    let shared = shared.lock().unwrap();
-    assert_eq!(
-        shared.replies,
-        [(
-            Some(17),
-            Reply::Custom {
-                op: "todo.ok".into(),
-                result: decode(r#"{"fresh":true}"#).unwrap(),
-            }
-        )]
-    );
-    let _ = commands;
-}
-
-#[test]
-fn a_start_follows_the_session_that_it_made() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    commands
-        .send(Command::Operation {
-            send: None,
-            operation: helyx_client_core::operation::Operation::start("/r", None).unwrap(),
-        })
-        .unwrap();
-    let start = request(&mut ws, "start");
-    assert_eq!(
-        start.get("params"),
-        Some(&decode(r#"{"cwd":"/r"}"#).unwrap())
-    );
-    ok(&mut ws, id_of(&start), r#"{"session":"s2"}"#);
-    let subscribe = request(&mut ws, "subscribe");
-    assert_eq!(
-        subscribe.get("params"),
-        Some(&decode(r#"{"session":"s2","answers":true}"#).unwrap())
-    );
-    ok(
-        &mut ws,
-        id_of(&subscribe),
-        &format!(r#"{{"sub":"0","snapshot":{}}}"#, snapshot(1)),
-    );
-    until(&changes, &shared, |s| s.followed.as_deref() == Some("s2"));
-}
-
-#[test]
-fn more_saved_sessions_append_the_next_page() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    let (saved, live) = no_hub(&mut ws, "tok-q4");
-    ok(&mut ws, id_of(&live), r#"{"sessions":[]}"#);
-    let page =
-        r#"{"items":[{"id":"a","cwd":"/r","model":"m","mtime":0,"prompt":"first"}],"next":"c1"}"#;
-    ok(&mut ws, id_of(&saved), page);
-    until(&changes, &shared, |s| s.saved.len() == 1);
-    commands
-        .send(Command::Saved {
-            after: Some("c1".into()),
-        })
-        .unwrap();
-    let more = request(&mut ws, "sessions.saved");
-    assert_eq!(
-        more.get("params"),
-        Some(&decode(r#"{"after":"c1","limit":256}"#).unwrap())
-    );
-    let page =
-        r#"{"items":[{"id":"b","cwd":"/r2","model":"m","mtime":0,"prompt":"second"}],"next":null}"#;
-    ok(&mut ws, id_of(&more), page);
-    until(&changes, &shared, |s| s.saved.len() == 2);
-    let shared = shared.lock().unwrap();
-    assert_eq!(
-        shared
-            .saved
-            .iter()
-            .map(|s| s.id.as_str())
-            .collect::<Vec<_>>(),
-        ["a", "b"]
-    );
-    assert_eq!(shared.saved_next, None);
-}
-
-#[test]
-fn two_more_pages_before_a_reply_do_not_replace_the_first_page() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    let (saved, live) = no_hub(&mut ws, "tok-q4");
-    ok(&mut ws, id_of(&live), r#"{"sessions":[]}"#);
-    let page =
-        r#"{"items":[{"id":"a","cwd":"/r","model":"m","mtime":0,"prompt":"first"}],"next":"c1"}"#;
-    ok(&mut ws, id_of(&saved), page);
-    until(&changes, &shared, |s| s.saved.len() == 1);
-    for _ in 0..2 {
-        commands
-            .send(Command::Saved {
-                after: Some("c1".into()),
-            })
-            .unwrap();
-    }
-    let more = request(&mut ws, "sessions.saved");
-    let page =
-        r#"{"items":[{"id":"b","cwd":"/r","model":"m","mtime":0,"prompt":"second"}],"next":null}"#;
-    ok(&mut ws, id_of(&more), page);
-    until(&changes, &shared, |s| s.saved.len() == 2);
-    let shared = shared.lock().unwrap();
-    assert_eq!(
-        (shared.saved.iter())
-            .map(|session| session.id.as_str())
-            .collect::<Vec<_>>(),
-        ["a", "b"]
-    );
-}
-
-#[test]
-fn a_refresh_then_a_more_keeps_the_first_page() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    let (saved, live) = no_hub(&mut ws, "tok-q4");
-    ok(&mut ws, id_of(&live), r#"{"sessions":[]}"#);
-    let page =
-        r#"{"items":[{"id":"a","cwd":"/r","model":"m","mtime":0,"prompt":"first"}],"next":"c1"}"#;
-    ok(&mut ws, id_of(&saved), page);
-    until(&changes, &shared, |s| s.saved.len() == 1);
-    // The refresh and the more are sent before either reply.
-    commands.send(Command::Saved { after: None }).unwrap();
-    commands
-        .send(Command::Saved {
-            after: Some("c1".into()),
-        })
-        .unwrap();
-    let refresh = request(&mut ws, "sessions.saved");
-    assert!(
-        more_after(&refresh).is_none(),
-        "{:?}",
-        refresh.get("params")
-    );
-    let page = r#"{"items":[{"id":"a2","cwd":"/r","model":"m","mtime":0,"prompt":"first again"}],"next":"c1"}"#;
-    ok(&mut ws, id_of(&refresh), page);
-    until(&changes, &shared, |s| {
-        s.saved.first().is_some_and(|session| session.id == "a2")
-    });
-    assert_eq!(shared.lock().unwrap().saved.len(), 1);
-    // A later more appends at the next page.
-    commands
-        .send(Command::Saved {
-            after: Some("c1".into()),
-        })
-        .unwrap();
-    let more = request(&mut ws, "sessions.saved");
-    let page =
-        r#"{"items":[{"id":"b","cwd":"/r","model":"m","mtime":0,"prompt":"second"}],"next":null}"#;
-    ok(&mut ws, id_of(&more), page);
-    until(&changes, &shared, |s| s.saved.len() == 2);
-    let shared = shared.lock().unwrap();
-    assert_eq!(
-        (shared.saved.iter())
-            .map(|session| session.id.as_str())
-            .collect::<Vec<_>>(),
-        ["a2", "b"]
-    );
-}
-
-/// The `after` of the params of a `sessions.saved` request, if it has one.
-fn more_after(frame: &Json) -> Option<&str> {
-    frame
-        .get("params")
-        .and_then(|params| params.get("after"))
-        .and_then(Json::as_str)
-}
-
-#[test]
-fn a_send_between_connections_is_not_sent_and_its_line_stays() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    drop(ws);
-    drop(listener);
-    // The connection is over before the command goes: a send between
-    // connections.
-    until(&changes, &shared, |s| s.line != "connected");
-    // No connection takes it: the line is `not sent` and the composer keeps
-    // the text.
-    commands
-        .send(Command::Operation {
-            send: Some(9),
-            operation: helyx_client_core::operation::Operation::prompt("s1", "kept").unwrap(),
-        })
-        .unwrap();
-    until(&changes, &shared, |s| {
-        (s.outcomes.iter()).any(|(send, outcome)| {
-            *send == 9
-                && *outcome == net::send::SendOutcome::Failed("the connection is not ready".into())
-        })
-    });
-    {
-        let shared = shared.lock().unwrap();
-        let line = (shared.requests.iter())
-            .find(|line| {
-                line.state
-                    == RequestState::Error {
-                        code: "not sent".into(),
-                        text: "the connection is not ready".into(),
-                    }
-            })
-            .unwrap();
-        assert_eq!(line.op, "prompt");
-        assert_eq!(line.label, "prompt \"kept\"");
-    }
-    // The next connection does not overwrite the line.
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    welcome(&mut ws, "tok-q4");
-    let records = request(&mut ws, "records.subscribe");
-    error(&mut ws, id_of(&records), "unknown_op");
-    let live = request(&mut ws, "sessions.live");
-    ok(&mut ws, id_of(&live), r#"{"sessions":[]}"#);
-    let shared = shared.lock().unwrap();
-    assert!(
-        shared.requests.iter().any(|line| {
-            line.op == "prompt"
-                && line.state
-                    == (RequestState::Error {
-                        code: "not sent".into(),
-                        text: "the connection is not ready".into(),
-                    })
-        }),
+        has_req(&shared, "prompt", &not_sent),
         "{:?}",
         shared.requests
     );
     assert_eq!(shared.line, "connected");
 }
 
-/// A margin for load on the notify channel: other worktrees run tests on this
-/// machine.
-const LOAD_MARGIN: Duration = Duration::from_secs(10);
+#[test]
+fn custom_op_ok_error_and_lost_reply() {
+    let (mut h, mut ws) = Harness::started(WAITS);
+    let send_todo = |ws: &mut WebSocket<TcpStream>, send: u64| -> Json {
+        h.send_op(
+            Some(send),
+            Operation::custom_json("todo.add", r#"{"title":"milk"}"#).unwrap(),
+        );
+        let req = request(ws, "todo.add");
+        assert_eq!(
+            req.get("params").map(Json::encode).as_deref(),
+            Some(r#"{"title":"milk"}"#),
+            "send {send}"
+        );
+        req
+    };
 
-/// Waits for the line `want` among the changes of the network thread.
-fn line_is(lines: &Receiver<String>, want: &str) {
-    loop {
-        let line = lines.recv_timeout(LOAD_MARGIN).expect("the line");
-        if line == want {
-            return;
-        }
+    // Ok reply arrives with its send number and updates line + outcome.
+    let req = send_todo(&mut ws, 7);
+    ok_req(&mut ws, &req, r#"{"id":4,"tags":["a"]}"#);
+    h.until(|s| !s.replies.is_empty());
+    {
+        let mut shared = h.lock();
+        assert_eq!(
+            shared.replies,
+            [custom_reply(7, "todo.add", r#"{"id":4,"tags":["a"]}"#)]
+        );
+        assert!(shared.outcomes.contains(&(7, SendOutcome::Ok)));
+        let line = shared.requests.iter().find(|l| l.op == "todo.add").unwrap();
+        assert_eq!(
+            (&line.state, line.label.as_str()),
+            (&RequestState::Ok, "todo.add")
+        );
+        shared.replies.clear();
     }
+
+    // Extension error code is preserved rather than treated as a wire break.
+    let req = send_todo(&mut ws, 8);
+    err_req(&mut ws, &req, "todo_list_full");
+    h.until(|s| has_failed(s, 8, "todo_list_full: x"));
+    {
+        let shared = h.lock();
+        assert!(shared.replies.is_empty());
+        assert!(has_req(
+            &shared,
+            "todo.add",
+            &err_state("todo_list_full", "x")
+        ));
+    }
+
+    // Lost reply fails the send and marks the request line Unknown.
+    let _req = send_todo(&mut ws, 9);
+    drop(ws);
+    h.drop_listener();
+    h.until(|s| has_failed(s, 9, "the reply was lost"));
+    let shared = h.lock();
+    assert!(shared.replies.is_empty());
+    assert!(has_req(&shared, "todo.add", &RequestState::Unknown));
 }
 
-/// The owner restarts the server at another port with another token: the
-/// source gives the new server, the client proves the new token, and the
-/// followed session subscribes again with `after` of its state.
 #[test]
-fn a_restarted_server_at_another_port_and_token_is_followed_again() {
-    // The first server: the welcome, a follow with its snapshot, then its end.
-    let (first, first_stub) = stub::one(|mut ws| {
-        welcome(&mut ws, "tok-q4");
-        // The requests of the welcome: the records subscription, refused on
-        // a server with no Hub, the first page of the saved sessions, and the
-        // live sessions that the refusal allows.
-        let records = request(&mut ws, "records.subscribe");
-        error(&mut ws, id_of(&records), "unknown_op");
-        let saved = request(&mut ws, "sessions.saved");
-        ok(&mut ws, id_of(&saved), r#"{"items":[],"next":null}"#);
-        // The follow and the live list of the welcome: the order of the two
-        // depends on the step of the thread that sends them, so read both.
-        for _ in 0..2 {
-            let frame = next_request(&mut ws);
-            match frame.get("op").and_then(Json::as_str) {
-                Some("subscribe") => ok(
-                    &mut ws,
-                    id_of(&frame),
-                    &format!(r#"{{"sub":"0","snapshot":{}}}"#, snapshot(4)),
-                ),
-                Some("sessions.live") => ok(&mut ws, id_of(&frame), r#"{"sessions":[]}"#),
-                other => panic!("unexpected op {other:?}"),
-            }
-        }
-        let _ = ws.close(None);
-        let _ = ws.flush();
-    });
-    let current = Arc::new(Mutex::new(first.clone()));
-    let source = {
-        let current = current.clone();
-        move || -> Result<Server, String> { Ok(current.lock().unwrap().clone()) }
-    };
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (lines, notified) = channel();
+fn expired_custom_ops_recover_slots_and_ignore_late_replies() {
     let waits = Waits {
-        pause: Duration::from_millis(20),
+        custom_timeout: Duration::from_millis(80),
+        poll: Duration::from_millis(10),
         ..WAITS
     };
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        let read = thread_shared.clone();
-        let notify = move || {
-            let _ = lines.send(read.lock().unwrap().line.clone());
-        };
-        net::run_with(&source, None, &thread_shared, &receive, &notify, waits)
-    });
-    commands.send(Command::Follow("s1".into())).unwrap();
-    first_stub.join().unwrap();
-    // The first connection ended, and the thread is on the reconnect path.
-    line_is(&notified, "reconnecting");
+    let (h, mut ws) = Harness::started(waits);
 
-    // The second server, at another port and with another token. The source
-    // gives it from now on.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let second = Server::local("127.0.0.1".parse().unwrap(), port, "tok-second");
-    *current.lock().unwrap() = second;
-    let (subscribed, at_subscribe) = channel();
-    let (stop, stopped) = channel::<()>();
-    let second_stub = std::thread::spawn(move || {
-        let mut ws = accept(listener.accept().unwrap().0).unwrap();
-        // The proof of the second token, as the handshake of this server has
-        // it.
-        welcome(&mut ws, "tok-second");
-        // The live list and the subscribe with `after`; the saved list went
-        // at the first welcome of the run.
-        let mut texts = vec![];
-        for _ in 0..2 {
-            texts.push(next_text(&mut ws));
-        }
-        let after =
-            r#""params":{"session":"s1","after":{"instance_id":"i1","seq":4},"answers":true}"#;
-        assert!(texts.iter().any(|text| text.contains(after)), "{texts:?}");
-        subscribed.send(()).unwrap();
-        let _ = stopped.recv();
-    });
-    at_subscribe
-        .recv_timeout(LOAD_MARGIN)
-        .expect("the second server took the subscribe with after");
-    assert_eq!(shared.lock().unwrap().line, "connected");
+    let mut expired_ids = vec![];
+    for send in 1..=16 {
+        h.send_op(
+            Some(send),
+            Operation::custom_json("todo.hang", &format!(r#"{{"n":{send}}}"#)).unwrap(),
+        );
+        expired_ids.push(id_of(&request(&mut ws, "todo.hang")).to_owned());
+    }
+    h.until(|s| (1..=16).all(|send| has_failed(s, send, "request timed out")));
 
-    // The window is gone: the thread ends at the end of the connection.
-    drop(commands);
-    stop.send(()).unwrap();
-    second_stub.join().unwrap();
-    assert_eq!(thread.join().unwrap(), "reconnecting");
-    let shared = shared.lock().unwrap();
-    assert_eq!(shared.followed.as_deref(), Some("s1"));
+    // Late reply for an expired id is ignored without dropping the connection.
+    ok(&mut ws, &expired_ids[0], r#"{"stale":true}"#);
+
+    // Slot recovered: a 17th custom op completes normally on the same connection.
+    h.send_op(Some(17), Operation::custom_json("todo.ok", "{}").unwrap());
+    let next = request(&mut ws, "todo.ok");
+    ok_req(&mut ws, &next, r#"{"fresh":true}"#);
+    h.until(|s| !s.replies.is_empty());
     assert_eq!(
-        shared
-            .client
-            .state("s1")
-            .and_then(|state| state.seq.to_u64()),
-        Some(4)
+        h.lock().replies,
+        [custom_reply(17, "todo.ok", r#"{"fresh":true}"#)]
     );
 }
 
-/// A source that fails after a welcome: its error is the line, the loop does
-/// not end, and when the source gives a server again the client connects.
 #[test]
-fn a_source_that_fails_after_a_welcome_waits_for_the_server() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let first = stub::local(port);
-    let state = Arc::new(Mutex::new(Ok(first.clone())));
-    let source = {
-        let state = state.clone();
-        move || state.lock().unwrap().clone()
-    };
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (lines, notified) = channel();
-    let waits = Waits {
-        pause: Duration::from_millis(20),
-        ..WAITS
-    };
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        let read = thread_shared.clone();
-        let notify = move || {
-            let _ = lines.send(read.lock().unwrap().line.clone());
-        };
-        net::run_with(&source, None, &thread_shared, &receive, &notify, waits)
-    });
+fn welcome_providers_and_start_operations_follow_created_sessions() {
+    let (h, mut ws) = Harness::welcomed(WAITS);
 
-    // The first connection comes up. The source fails before the close: the
-    // thread asks it only before a connection, so the order holds at any load.
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    let down = "no server runs for the data folder";
-    *state.lock().unwrap() = Err(down.into());
-    let _ = ws.close(None);
-    let _ = ws.flush();
-
-    // The line is the error of the source, and the loop goes on.
-    line_is(&notified, down);
-    assert!(!thread.is_finished(), "the loop ended at a failed source");
-
-    // The source gives a server again: the client connects.
-    *state.lock().unwrap() = Ok(first.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    welcome(&mut ws, "tok-q4");
-    // The saved list went at the first welcome of the run: this welcome has
-    // the records subscription, refused on a server with no Hub, and the live
-    // sessions that the refusal allows.
-    let records = request(&mut ws, "records.subscribe");
-    error(&mut ws, id_of(&records), "unknown_op");
-    let live = request(&mut ws, "sessions.live");
-    ok(&mut ws, id_of(&live), r#"{"sessions":[]}"#);
-    line_is(&notified, "connected");
-
-    // The window is gone: the thread ends at the end of the connection.
-    drop(commands);
-    drop(ws);
-    drop(listener);
-    assert_eq!(thread.join().unwrap(), "reconnecting");
-}
-
-/// A source that fails before the first welcome: the loop does not end, and it
-/// connects when the source gives a server.
-#[test]
-fn a_source_that_fails_before_the_first_welcome_waits_for_the_server() {
-    let state: Arc<Mutex<Result<Server, String>>> = Arc::new(Mutex::new(Err(
-        "no server runs for the data folder".to_string(),
-    )));
-    let source = {
-        let state = state.clone();
-        move || state.lock().unwrap().clone()
-    };
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (lines, notified) = channel();
-    let waits = Waits {
-        pause: Duration::from_millis(20),
-        ..WAITS
-    };
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        let read = thread_shared.clone();
-        let notify = move || {
-            let _ = lines.send(read.lock().unwrap().line.clone());
-        };
-        net::run_with(&source, None, &thread_shared, &receive, &notify, waits)
-    });
-
-    let down = "no server runs for the data folder";
-    line_is(&notified, down);
-    assert!(!thread.is_finished(), "the loop ended before a connection");
-
-    // A server starts: the source gives it, and the client connects.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    *state.lock().unwrap() = Ok(stub::local(port));
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    line_is(&notified, "connected");
-
-    // The window is gone: the thread ends at the end of the connection.
-    drop(commands);
-    drop(ws);
-    drop(listener);
-    assert_eq!(thread.join().unwrap(), "reconnecting");
-}
-
-/// A source that gives a server keeps the rule of a failed first connect: a
-/// connect that fails before the welcome stops the loop.
-#[test]
-fn a_source_that_gives_a_server_that_does_not_answer_stops() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = stub::local(port);
-    drop(listener);
-    let shared = Mutex::new(Shared::new());
-    let (_commands, receive) = channel();
-    let line = net::run(&stub::fixed(&server), None, &shared, &receive, &|| {});
-    assert!(line.starts_with("could not connect"), "{line}");
-}
-
-/// A `4401` of the second server stops the loop: with a fresh read before each
-/// connection, the token of the file is wrong for the server at that address,
-/// and a retry cannot pass.
-#[test]
-fn a_second_server_that_refuses_the_token_stops_the_loop() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let first = stub::local(port);
-    let state = Arc::new(Mutex::new(Ok(first)));
-    let source = {
-        let state = state.clone();
-        move || state.lock().unwrap().clone()
-    };
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (_commands, receive) = channel();
-    let waits = Waits {
-        pause: Duration::from_millis(20),
-        ..WAITS
-    };
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        net::run_with(&source, None, &thread_shared, &receive, &|| {}, waits)
-    });
-
-    // The first connection comes up and ends.
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    start(&mut ws, "tok-q4");
-    let _ = ws.close(None);
-    let _ = ws.flush();
-    drop(listener);
-
-    // The second server refuses the proof of the token.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let second = Server::local("127.0.0.1".parse().unwrap(), port, "tok-second");
-    *state.lock().unwrap() = Ok(second);
-    let second_stub = std::thread::spawn(move || {
-        let mut ws = accept(listener.accept().unwrap().0).unwrap();
-        challenge(&mut ws);
-        let _hello = next_text(&mut ws);
-        let close = CloseFrame {
-            code: CloseCode::from(4401),
-            reason: "token".into(),
-        };
-        ws.close(Some(close)).unwrap();
-        let _ = ws.flush();
-    });
-
-    assert_eq!(thread.join().unwrap(), "the server refused the token");
-    second_stub.join().unwrap();
-}
-
-/// The host that goes away while the source fails ends the loop: the pause is
-/// a wait on the commands, so no thread waits for a server that the host gave
-/// up on.
-#[test]
-fn a_host_that_goes_while_the_source_fails_ends_the_loop() {
-    /// A margin for load: other worktrees run tests on this machine.
-    const LOAD_MARGIN: Duration = Duration::from_secs(3);
-    let pause = Duration::from_secs(6);
-    let waits = Waits { pause, ..WAITS };
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (lines, notified) = channel();
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        let read = thread_shared.clone();
-        let notify = move || {
-            let _ = lines.send(read.lock().unwrap().line.clone());
-        };
-        let source =
-            || -> Result<Server, String> { Err("no server runs for the data folder".into()) };
-        net::run_with(&source, None, &thread_shared, &receive, &notify, waits)
-    });
-    let down = "no server runs for the data folder";
-    line_is(&notified, down);
-    // Well before the pause, as the commands are the pause.
-    let dropped = Instant::now();
-    drop(commands);
-    assert_eq!(thread.join().unwrap(), down);
-    assert!(
-        dropped.elapsed() < pause - LOAD_MARGIN,
-        "{:?}",
-        dropped.elapsed()
-    );
-}
-
-/// Each welcome asks the providers, which fill `Shared::providers`, and the
-/// reply of a `start` with a worktree is followed as a plain `start` is.
-#[test]
-fn the_welcome_asks_the_providers_and_a_worktree_start_is_followed() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, changes) = drive(stub::local(port), shared.clone());
-    let mut ws = accept(listener.accept().unwrap().0).unwrap();
-    ws.get_mut().set_read_timeout(Some(FRAME_WAIT)).unwrap();
-    welcome(&mut ws, "tok-q4");
-    // `next_text` skips the providers request, so the raw read finds it.
+    // `next_text` skips providers.list, so read raw frames to capture it.
     let providers = loop {
         if let Message::Text(text) = ws.read().unwrap()
             && text.contains(r#""op":"providers.list""#)
         {
-            break decode(&text).unwrap();
+            break json(&text);
         }
     };
-    let list = r#"{"providers":[{"id":"fake","kind":"api","available":true,"models":["echo"]}]}"#;
-    ok(&mut ws, id_of(&providers), list);
-    until(&changes, &shared, |s| s.providers.len() == 1);
-    assert_eq!(shared.lock().unwrap().providers[0].models, ["echo"]);
+    ok_req(
+        &mut ws,
+        &providers,
+        r#"{"providers":[{"id":"fake","kind":"api","available":true,"models":["echo"]}]}"#,
+    );
+    h.until(|s| s.providers.len() == 1);
+    assert_eq!(h.lock().providers[0].models, ["echo"]);
 
+    // Plain start creates and follows s2.
+    h.send_op(None, Operation::start("/r", None).unwrap());
+    let start = request(&mut ws, "start");
+    assert_params(&start, r#"{"cwd":"/r"}"#);
+    ok_req(&mut ws, &start, r#"{"session":"s2"}"#);
+    let sub = request(&mut ws, "subscribe");
+    assert_params(&sub, r#"{"session":"s2","answers":true}"#);
+    subscribe_ok(&mut ws, &sub, 1);
+    h.until(|s| s.followed.as_deref() == Some("s2"));
+
+    // Worktree start creates and follows s9.
     let worktree = NewWorktree {
         branch: "one".into(),
         base: None,
         start_from_origin: true,
     };
-    commands
-        .send(Command::Operation {
-            send: None,
-            operation: Operation::start_worktree("/r", None, worktree).unwrap(),
-        })
-        .unwrap();
-    let start = request(&mut ws, "start");
-    let started = r#"{"session":"s9","worktree":{"path":"/w/one","branch":"helyx/one"}}"#;
-    ok(&mut ws, id_of(&start), started);
-    let subscribe = request(&mut ws, "subscribe");
-    assert!(
-        subscribe.encode().contains(r#""session":"s9""#),
-        "{subscribe:?}"
+    h.send_op(
+        None,
+        Operation::start_worktree("/r", None, worktree).unwrap(),
     );
-    until(&changes, &shared, |s| s.followed.as_deref() == Some("s9"));
+    let start = request(&mut ws, "start");
+    ok_req(
+        &mut ws,
+        &start,
+        r#"{"session":"s9","worktree":{"path":"/w/one","branch":"helyx/one"}}"#,
+    );
+    let sub = request(&mut ws, "subscribe");
+    assert!(sub.encode().contains(r#""session":"s9""#), "{sub:?}");
+    h.until(|s| s.followed.as_deref() == Some("s9"));
+}
+
+#[test]
+fn saved_sessions_pagination_single_flight_and_preserves_order() {
+    let h = Harness::listen(TOKEN, WAITS);
+    let mut ws = h.accept();
+    let (saved, live) = no_hub(&mut ws, TOKEN);
+    ok_req(&mut ws, &live, r#"{"sessions":[]}"#);
+    ok_req(&mut ws, &saved, &saved_page("a", "first", Some("c1")));
+    h.until(|s| s.saved.len() == 1);
+
+    // Refresh followed by a more before either reply keeps the refreshed page.
+    h.send(Command::Saved { after: None });
+    h.send(Command::Saved {
+        after: Some("c1".into()),
+    });
+    let refresh = request(&mut ws, "sessions.saved");
+    assert!(
+        refresh
+            .get("params")
+            .and_then(|p| p.get("after"))
+            .and_then(Json::as_str)
+            .is_none(),
+        "refresh params: {:?}",
+        refresh.get("params")
+    );
+    ok_req(
+        &mut ws,
+        &refresh,
+        &saved_page("a2", "first again", Some("c1")),
+    );
+    h.until(|s| s.saved.first().is_some_and(|session| session.id == "a2"));
+    assert_eq!(h.lock().saved.len(), 1);
+
+    // A more request sends after + limit and appends the next page.
+    h.send(Command::Saved {
+        after: Some("c1".into()),
+    });
+    let more = request(&mut ws, "sessions.saved");
+    assert_params(&more, r#"{"after":"c1","limit":256}"#);
+    ok_req(&mut ws, &more, &saved_page("b", "second", Some("c2")));
+    h.until(|s| s.saved.len() == 2);
+    assert_eq!(saved_ids(&h.lock()), ["a2", "b"]);
+
+    // Two more requests queued before a reply do not replace earlier pages.
+    for _ in 0..2 {
+        h.send(Command::Saved {
+            after: Some("c2".into()),
+        });
+    }
+    let more = request(&mut ws, "sessions.saved");
+    ok_req(&mut ws, &more, &saved_page("c", "third", None));
+    h.until(|s| s.saved.len() == 3);
+    let shared = h.lock();
+    assert_eq!(saved_ids(&shared), ["a2", "b", "c"]);
+    assert_eq!(shared.saved_next, None);
+}
+
+#[test]
+fn server_source_restarts_and_recovers_from_missing_server() {
+    // Source failing before first welcome and again after welcome keeps retrying until recovery.
+    {
+        let down = "no server runs for the data folder";
+        let (mut h, state) =
+            Harness::dynamic(Err(down.into()), pause_waits(Duration::from_millis(20)));
+        h.wait_line(down);
+        assert!(!h.is_finished(), "loop ended before first connection");
+
+        let (listener, port) = bind();
+        let server = stub::local(port);
+        *state.lock().unwrap() = Ok(server.clone());
+        let mut ws = accept_ws(&listener);
+        start_no_hub(&mut ws, TOKEN);
+        h.wait_line("connected");
+
+        *state.lock().unwrap() = Err(down.into());
+        close_clean(&mut ws);
+        h.wait_line(down);
+        assert!(!h.is_finished(), "loop ended after failed source");
+
+        *state.lock().unwrap() = Ok(server);
+        let mut ws = accept_ws(&listener);
+        reconnect_no_hub(&mut ws, TOKEN);
+        h.wait_line("connected");
+
+        assert_eq!(h.disconnect_and_join(ws), "reconnecting");
+        drop(listener);
+    }
+
+    // Restarted server at another port and token proves the new token and resumes with `after`.
+    {
+        let (listener1, port1) = bind();
+        let (mut h, state) = Harness::dynamic_with(
+            Ok(stub::local(port1)),
+            pause_waits(Duration::from_millis(20)),
+            |cmds| cmds.send(Command::Follow("s1".into())).unwrap(),
+        );
+        let mut ws = accept_ws(&listener1);
+        welcome(&mut ws, TOKEN);
+        let records = request(&mut ws, "records.subscribe");
+        err_req(&mut ws, &records, "unknown_op");
+        let saved = request(&mut ws, "sessions.saved");
+        ok_req(&mut ws, &saved, r#"{"items":[],"next":null}"#);
+        let mut saw_sub = false;
+        for _ in 0..2 {
+            let frame = next_request(&mut ws);
+            match op_of(&frame) {
+                Some("subscribe") => {
+                    saw_sub = true;
+                    subscribe_ok(&mut ws, &frame, 4);
+                }
+                Some("sessions.live") => ok_req(&mut ws, &frame, r#"{"sessions":[]}"#),
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+        assert!(saw_sub, "queued Follow before welcome did not subscribe");
+        h.until(|s| session_seq(s, "s1") == Some(4));
+
+        let (listener2, port2) = bind();
+        *state.lock().unwrap() = Ok(server_with(port2, "tok-second"));
+        close_clean(&mut ws);
+        drop(ws);
+        drop(listener1);
+        h.wait_line("reconnecting");
+
+        let mut ws = accept_ws(&listener2);
+        welcome(&mut ws, "tok-second");
+        let texts = [next_text(&mut ws), next_text(&mut ws)];
+        let after = after_param("s1", 4);
+        assert!(texts.iter().any(|t| t.contains(&after)), "{texts:?}");
+        assert_eq!(h.lock().line, "connected");
+
+        assert_eq!(h.disconnect_and_join(ws), "reconnecting");
+        drop(listener2);
+        let shared = h.lock();
+        assert_eq!(
+            (shared.followed.as_deref(), session_seq(&shared, "s1")),
+            (Some("s1"), Some(4))
+        );
+    }
+}
+
+#[test]
+fn terminal_source_and_auth_failures_stop_the_loop() {
+    // Source returning a non-answering server stops before first welcome.
+    {
+        let (listener, port) = bind();
+        drop(listener);
+        let line = run_once(port);
+        assert!(line.starts_with("could not connect"), "{line}");
+    }
+
+    // A 4401 from a second server stops the loop on its own while the host stays alive.
+    {
+        let (listener, port) = bind();
+        let (mut h, state) = Harness::dynamic(
+            Ok(stub::local(port)),
+            pause_waits(Duration::from_millis(20)),
+        );
+        let mut ws = accept_ws(&listener);
+        start_no_hub(&mut ws, TOKEN);
+        let (listener2, port2) = bind();
+        *state.lock().unwrap() = Ok(server_with(port2, "tok-second"));
+        close_clean(&mut ws);
+        drop(ws);
+        drop(listener);
+
+        let mut ws2 = accept_ws(&listener2);
+        challenge(&mut ws2);
+        let _hello = next_text(&mut ws2);
+        close_with(&mut ws2, 4401, "token");
+        assert_eq!(h.join_alive(), "the server refused the token");
+    }
 }
