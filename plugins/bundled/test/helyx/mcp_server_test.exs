@@ -222,13 +222,15 @@ defmodule Helyx.MCPServerTest do
 
     assert turn_tools.("go") == ["agent", "question"]
 
-    :ok = Helyx.Core.swap_plugins(core, [Helyx.Tool.Read], [CustomRead])
+    :ok = Helyx.Core.disable_plugins(core, [Helyx.Tool.Read])
+    :ok = Helyx.Core.enable_plugins(core, [CustomRead])
     assert turn_tools.("go") == ["agent", "question", "read"]
 
-    # Swapping back mid-turn marks the active provider to close on idle so the next turn updates.
+    # Replacing back mid-turn marks the active provider to close on idle so the next turn updates.
     :ok = Helyx.Session.prompt(session, "hold")
     assert_receive {:holding, provider_pid, _id}
-    :ok = Helyx.Core.swap_plugins(core, [CustomRead], [Helyx.Tool.Read])
+    :ok = Helyx.Core.disable_plugins(core, [CustomRead])
+    :ok = Helyx.Core.enable_plugins(core, [Helyx.Tool.Read])
     send(provider_pid, :release)
     Helyx.Test.Events.collect_until(:turn_end)
 
