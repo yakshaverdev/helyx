@@ -10,11 +10,18 @@ use helyx_client_core::records::{self, Feed, InboxState, Record, RecordFrame, St
 mod common;
 use common::{at, load, matches};
 
+#[track_caller]
 fn text(value: &Json) -> &str {
     value.as_str().unwrap()
 }
 
+#[track_caller]
+fn list(value: &Json) -> &[Json] {
+    value.as_array().unwrap()
+}
+
 /// `value` as the server sends it: its text, decoded as a frame.
+#[track_caller]
 fn decode(value: &Json) -> Json {
     json::decode(&value.encode()).unwrap()
 }
@@ -40,120 +47,88 @@ fn inbox(state: InboxState) -> &'static str {
 
 /// The state of the feed in the shape of an `expect` of the fixture.
 fn observe(feed: &Feed) -> Json {
-    let strings = |items: Vec<&str>| Json::Array(items.into_iter().map(Json::from).collect());
-
+    let col = |f: fn(&Record) -> Json| Json::Array(feed.rows().iter().map(f).collect());
     object([
-        (
-            "rows",
-            strings(feed.rows().iter().map(|row| row.session.as_str()).collect()),
-        ),
-        (
-            "statuses",
-            strings(feed.rows().iter().map(|row| status(row.status)).collect()),
-        ),
+        ("rows", col(|r: &Record| Json::from(r.session.as_str()))),
+        ("statuses", col(|r: &Record| Json::from(status(r.status)))),
         (
             "inboxes",
-            strings(
-                feed.rows()
-                    .iter()
-                    .map(|row| inbox(row.inbox.state))
-                    .collect(),
-            ),
+            col(|r: &Record| Json::from(inbox(r.inbox.state))),
         ),
-        ("unread", flags(feed, |row| row.inbox.unread)),
-        ("pinned", flags(feed, |row| row.inbox.pinned)),
+        ("unread", col(|r: &Record| Json::Bool(r.inbox.unread))),
+        ("pinned", col(|r: &Record| Json::Bool(r.inbox.pinned))),
         ("more", Json::Bool(feed.more())),
         ("ended", Json::Bool(feed.ended())),
     ])
 }
 
-fn flags(feed: &Feed, flag: fn(&Record) -> bool) -> Json {
-    Json::Array(
-        feed.rows()
-            .iter()
-            .map(|row| Json::Bool(flag(row)))
-            .collect(),
-    )
+#[track_caller]
+fn assert_feed(name: &str, feed: &Feed, expect: &Json) {
+    let held = observe(feed);
+    assert!(matches(expect, &held), "{name}: {}", held.encode());
 }
 
-fn apply(feed: &mut Feed, parsed: ServerFrame) {
+#[track_caller]
+fn apply(name: &str, feed: &mut Feed, parsed: ServerFrame) {
     match parsed {
+        ServerFrame::Res {
+            result: Ok(Reply::Records { records, more }),
+            ..
+        } => *feed = Feed::subscribed(records, more),
         ServerFrame::Record(RecordFrame::Change(change)) => feed.applied(change),
         ServerFrame::Record(RecordFrame::Full { records, more }) => feed.full(records, more),
         ServerFrame::RecordsEnd => feed.end(),
-        other => panic!("{other:?}"),
+        other => panic!("{name}: {other:?}"),
     }
 }
 
 #[test]
-fn reply() {
-    for case in at(&load("records.json"), "reply").as_array().unwrap() {
-        let name = text(at(case, "name"));
-        let parsed = frame::parse(&decode(at(case, "frame")), |_| {
-            Some(frame::Sent::Known("records.subscribe"))
-        });
-        let expect = at(case, "expect");
-
-        match (parsed, expect) {
-            (Err(_), Json::String(what)) => assert!(what == "broken", "{name}"),
-            (Err(broken), _) => panic!("{name}: {broken:?}"),
-            (Ok(ServerFrame::Res { result, .. }), Json::Object(_)) => {
-                let Ok(Reply::Records { records, more }) = result else {
-                    panic!("{name}: {result:?}")
-                };
-                let held = observe(&Feed::subscribed(records, more));
-                assert!(matches(expect, &held), "{name}: {}", held.encode());
-            }
-            (Ok(other), _) => panic!("{name}: {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn frames() {
-    for case in at(&load("records.json"), "frames").as_array().unwrap() {
-        let name = text(at(case, "name"));
-        let mut feed = match case.get("start") {
-            Some(start) => {
-                let records = (start.as_array().unwrap().iter())
-                    .map(|value| records::parse_record(&decode(value)).unwrap())
+fn reply_and_frames() {
+    let fixture = load("records.json");
+    for (section, sent) in [
+        ("reply", Some(frame::Sent::Known("records.subscribe"))),
+        ("frames", None),
+    ] {
+        for case in list(at(&fixture, section)) {
+            let name = text(at(case, "name"));
+            let mut feed = case.get("start").map_or_else(Feed::default, |start| {
+                let records = list(start)
+                    .iter()
+                    .map(|v: &Json| records::parse_record(&decode(v)).unwrap())
                     .collect();
                 Feed::subscribed(records, false)
+            });
+            let parsed = frame::parse(&decode(at(case, "frame")), |_| sent);
+            let expect = at(case, "expect");
+            if let Json::String(what) = expect {
+                assert_eq!(what, "broken", "{name}");
+                assert!(parsed.is_err(), "{name}");
+                continue;
             }
-            None => Feed::default(),
-        };
-        let expect = at(case, "expect");
-
-        if let Json::String(what) = expect {
-            assert!(what == "broken", "{name}");
-            assert!(
-                frame::parse(&decode(at(case, "frame")), |_| None).is_err(),
-                "{name}"
-            );
-            continue;
+            let frame = parsed.unwrap_or_else(|broken| panic!("{name}: {broken:?}"));
+            if sent.is_some() {
+                let is_res = matches!(frame, ServerFrame::Res { .. });
+                assert!(is_res, "{name}: {frame:?}");
+            }
+            apply(name, &mut feed, frame);
+            assert_feed(name, &feed, expect);
         }
-
-        let parsed = frame::parse(&decode(at(case, "frame")), |_| None)
-            .unwrap_or_else(|broken| panic!("{name}: {broken:?}"));
-        apply(&mut feed, parsed);
-        let held = observe(&feed);
-        assert!(matches(expect, &held), "{name}: {}", held.encode());
     }
 }
 
 #[test]
 fn folds() {
-    for case in at(&load("records.json"), "folds").as_array().unwrap() {
+    for case in list(at(&load("records.json"), "folds")) {
         let name = text(at(case, "name"));
         let mut feed = Feed::default();
         let mut in_flight: Option<(String, frame::Sent<'static>)> = None;
 
-        for step in at(case, "steps").as_array().unwrap() {
+        for step in list(at(case, "steps")) {
             if let Some(request) = step.get("client") {
                 assert_eq!(text(at(request, "op")), "records.subscribe", "{name}");
                 let params = at(request, "params");
-                let sent = Json::Object(vec![]);
-                assert!(matches(params, &sent), "{name}: {}", params.encode());
+                let empty = Json::Object(vec![]);
+                assert!(matches(params, &empty), "{name}: {}", params.encode());
                 in_flight = Some((
                     text(at(request, "id")).to_owned(),
                     frame::Sent::Known("records.subscribe"),
@@ -167,19 +142,12 @@ fn folds() {
                 })
                 .unwrap_or_else(|broken| panic!("{name}: {broken:?}"));
 
-                match parsed {
-                    ServerFrame::Res {
-                        result: Ok(Reply::Records { records, more }),
-                        ..
-                    } => {
-                        feed = Feed::subscribed(records, more);
-                        in_flight = None;
-                    }
-                    other => apply(&mut feed, other),
+                if matches!(parsed, ServerFrame::Res { .. }) {
+                    in_flight = None;
                 }
+                apply(name, &mut feed, parsed);
             } else if let Some(expect) = step.get("expect") {
-                let held = observe(&feed);
-                assert!(matches(expect, &held), "{name}: {}", held.encode());
+                assert_feed(name, &feed, expect);
             } else {
                 assert!(step.get("close").is_some(), "{name}: {}", step.encode());
             }
@@ -214,31 +182,31 @@ fn record(session: &str, status: Status, active_at: u64) -> Record {
 #[test]
 fn the_fold_stays_at_its_bound() {
     let max = records::MAX_ROWS;
-
-    // A stopped record leaves before an idle one.
-    let mut rows: Vec<Record> = (0..max)
+    let base: Vec<Record> = (0..max)
         .map(|n| record(&format!("i{n}"), Status::Idle, n as u64 + 1))
         .collect();
-    rows.push(record("s0", Status::Stopped, 0));
-    let feed = Feed::subscribed(rows, false);
-    assert_eq!(feed.rows().len(), max);
-    assert!(!feed.rows().iter().any(|row| row.session == "s0"));
-
-    // With no stopped record, the oldest record that does not wait leaves.
-    let mut rows: Vec<Record> = (0..max)
-        .map(|n| record(&format!("i{n}"), Status::Idle, n as u64 + 1))
-        .collect();
-    rows.push(record("old", Status::Idle, 0));
-    let feed = Feed::subscribed(rows, false);
-    assert_eq!(feed.rows().len(), max);
-    assert!(!feed.rows().iter().any(|row| row.session == "old"));
-
-    // A waiting record stays while another can leave.
-    let mut rows: Vec<Record> = (0..max)
-        .map(|n| record(&format!("i{n}"), Status::Idle, n as u64 + 1))
-        .collect();
-    rows.push(record("waits", Status::Waiting, 0));
-    let feed = Feed::subscribed(rows, false);
-    assert_eq!(feed.rows().len(), max);
-    assert!(feed.rows().iter().any(|row| row.session == "waits"));
+    for (label, session, status, active_at, kept) in [
+        (
+            "stopped drops before idle even when newer",
+            "s0",
+            Status::Stopped,
+            max as u64 + 10,
+            false,
+        ),
+        ("oldest non-waiting drops", "old", Status::Idle, 0, false),
+        (
+            "waiting stays while another can drop",
+            "waits",
+            Status::Waiting,
+            0,
+            true,
+        ),
+    ] {
+        let mut rows = base.clone();
+        rows.push(record(session, status, active_at));
+        let feed = Feed::subscribed(rows, false);
+        assert_eq!(feed.rows().len(), max, "{label}");
+        let present = feed.rows().iter().any(|row| row.session == session);
+        assert_eq!(present, kept, "{label}");
+    }
 }
