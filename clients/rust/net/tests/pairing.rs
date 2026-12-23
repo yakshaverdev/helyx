@@ -392,6 +392,40 @@ fn pairing_and_revocation_refusals_preserve_state() {
         line, "the server closed this app: another connection uses its name, or it was revoked",
         "revoked-app"
     );
+
+    // 4. A failed pairing save closes cleanly and clears advertised extensions on both client and Shared.
+    struct FailingStore;
+    impl net::Store for FailingStore {
+        fn load(&self, _name: &str) -> Result<Option<net::State>, String> {
+            Ok(None)
+        }
+        fn save(&self, _state: &net::State, _replace: bool) -> Result<(), String> {
+            Err("disk full".into())
+        }
+    }
+    let (port, stub) = net::stub::tls_one(|mut ws| {
+        let challenge =
+            r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
+        ws.send(Message::text(challenge)).unwrap();
+        let _hello = net::stub::next_text(&mut ws);
+        let welcome = r#"{"type":"welcome","protocol":19,"extensions":["coding"]}"#;
+        ws.send(Message::text(welcome)).unwrap();
+    });
+    let shared = Mutex::new(Shared::new());
+    let (_commands, receive) = channel();
+    let line = net::run_pair_with(
+        &net::stub::link(port, "phone", "boot-1"),
+        &FailingStore,
+        &shared,
+        &receive,
+        &|| {},
+        fast(),
+    );
+    stub.join().unwrap();
+    assert!(line.contains("disk full"), "failed-save: {line}");
+    let guard = shared.lock().unwrap();
+    assert!(guard.extensions.is_empty());
+    assert!(guard.client.extensions().is_empty());
 }
 
 #[test]

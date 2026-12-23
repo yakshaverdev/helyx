@@ -105,6 +105,8 @@ pub struct Client {
     /// A connection of the client took the handshake: a fact of the frames
     /// of the server, which outlives the connection (`closed`).
     welcomed: bool,
+    /// Enabled extension names advertised by the current connection's `welcome`.
+    extensions: Vec<String>,
 }
 
 impl Client {
@@ -122,7 +124,18 @@ impl Client {
             connection: None,
             records: Feed::default(),
             welcomed: false,
+            extensions: Vec::new(),
         }
+    }
+
+    /// Enabled extension names advertised by the server in `welcome.extensions`.
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    /// Whether the server advertised `name` in `welcome.extensions`.
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.extensions.iter().any(|ext| ext == name)
     }
 
     /// The records feed of the user, from its reply and its changes
@@ -156,6 +169,7 @@ impl Client {
     /// Starts a new connection: the host has opened the socket and gives the
     /// credential of this connection.
     pub fn connect(&mut self, credential: Credential) {
+        self.extensions.clear();
         self.connection = Some(Connection::new(credential));
     }
 
@@ -170,6 +184,7 @@ impl Client {
     /// requests that were in flight lose their replies: they come back in
     /// `unknown`, and none of them goes again (ADR 0006 §4).
     pub fn closed(&mut self, code: Option<u16>) -> Closed {
+        self.extensions.clear();
         let connection = self.connection.take();
         let ended = connection
             .as_ref()
@@ -394,9 +409,10 @@ impl Client {
                 c.link = Link::Ended;
                 Ok(vec![Output::Refused(n)])
             }
-            Step::Welcome => {
+            Step::Welcome(extensions) => {
                 c.link = Link::Open;
                 self.welcomed = true;
+                self.extensions = extensions;
                 Ok(vec![Output::Welcome])
             }
         }

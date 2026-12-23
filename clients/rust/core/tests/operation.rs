@@ -1238,7 +1238,7 @@ fn custom_op_wire_round_trip_untyped_replies_and_error_codes() {
     let res = format!(r#"{{"type":"res","id":"{typed}","ok":true,"result":{{"other":1}}}}"#);
     assert!(client.receive(&res).is_err());
 
-    // Extension error codes pass through; quirky codes degrade to "failed"; typed ops stay strict.
+    // Extension error codes pass through for custom AND known optional extension ops; core ops stay strict.
     let todo_add = || Operation::custom_json("todo.add", "{}").unwrap();
     let mut err_client = ready_client();
     for code in ["todo_list_full", "not-found", "todo.full", &"a".repeat(64)] {
@@ -1248,6 +1248,15 @@ fn custom_op_wire_round_trip_untyped_replies_and_error_codes() {
             "{code}"
         );
     }
+    assert_eq!(
+        reply_err(
+            &mut err_client,
+            Operation::git_diff("/r", DiffScope::Uncommitted, None).unwrap(),
+            "git.custom",
+            "new coding extension error"
+        ),
+        ("git.custom".into(), "new coding extension error".into())
+    );
     for quirky in ["", "Bad Code", "has:colon", &"a".repeat(65)] {
         assert_eq!(
             reply_err(&mut err_client, todo_add(), quirky, "detail"),

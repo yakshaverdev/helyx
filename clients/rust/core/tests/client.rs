@@ -313,6 +313,16 @@ fn handshake_auth_and_order() {
     // After welcome, a handshake frame is rejected as an invalid post-handshake frame type.
     Peer::following(4).broken(WELCOME, "frame type");
 
+    // Advertised welcome.extensions are exposed until the connection closes; absent defaults empty.
+    assert!(Peer::welcomed().extensions().is_empty());
+    let mut p = Peer::challenged();
+    let welcome_ext = r#"{"type":"welcome","protocol":19,"extensions":["coding","voice"]}"#;
+    assert_eq!(p.recv(welcome_ext), [Output::Welcome]);
+    assert_eq!(p.extensions(), &["coding", "voice"]);
+    assert!(p.has_extension("coding") && !p.has_extension("push"));
+    assert_eq!(p.closed(None).next, Next::Reconnect);
+    assert!(p.extensions().is_empty());
+
     // Refused handshake, duplicate challenge, and wrong-size nonce all end the connection.
     let mut p = Peer::challenged();
     assert_eq!(p.recv(REFUSED_13), [Output::Refused(13)]);

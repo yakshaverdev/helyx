@@ -1,7 +1,7 @@
 defmodule Helyx.Transport.WebSocket.Hello do
   @moduledoc false
 
-  alias Helyx.Transport.WebSocket.{Authorize, Frame, Handshake}
+  alias Helyx.Transport.WebSocket.{Authorize, Extension, Frame, Handshake}
 
   # Check protocol version before auth so mismatched clients know to update.
   def frame(state, %{"protocol" => protocol} = hello) do
@@ -15,12 +15,18 @@ defmodule Helyx.Transport.WebSocket.Hello do
 
       case authenticate(fields, hello) do
         {:ok, auth} ->
-          welcome = texts(%{"type" => "welcome", "protocol" => server})
-          {:push, welcome, %{state | phase: :open, auth: auth}}
+          {:push, texts(welcome_frame(state, server)), %{state | phase: :open, auth: auth}}
 
         {:close, code} ->
           close(code, state)
       end
+    end
+  end
+
+  defp welcome_frame(state, server) do
+    case Extension.advertised(state) do
+      [] -> %{"type" => "welcome", "protocol" => server}
+      extensions -> %{"type" => "welcome", "protocol" => server, "extensions" => extensions}
     end
   end
 

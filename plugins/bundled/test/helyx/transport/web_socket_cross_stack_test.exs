@@ -20,6 +20,9 @@ defmodule Helyx.Transport.WebSocketCrossStackTest do
     @behaviour WebSocket.Extension
 
     @impl true
+    def id, do: "todo"
+
+    @impl true
     def ops(_opts) do
       %{
         "todo.add" => %{

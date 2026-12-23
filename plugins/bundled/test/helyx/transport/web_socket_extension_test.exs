@@ -46,8 +46,30 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
 
   defmodule Secondary do
     @behaviour Extension
+    def id, do: "billing"
     def ops(_opts), do: %{"billing.status" => %{access: :credential, params: %{}}}
     def run("billing.status", _values, _env, _opts), do: {:ok, %{"status" => "ok"}}
+  end
+
+  defmodule DuplicateId do
+    @behaviour Extension
+    def id, do: "billing"
+    def ops(_opts), do: %{"billing.extra" => %{access: :credential, params: %{}}}
+    def run(_, _, _, _), do: :ok
+  end
+
+  defmodule BadId do
+    @behaviour Extension
+    def id, do: "Bad-Name!"
+    def ops(_opts), do: %{"bad.op" => %{access: :credential, params: %{}}}
+    def run(_, _, _, _), do: :ok
+  end
+
+  defmodule ReservedId do
+    @behaviour Extension
+    def id, do: "voice"
+    def ops(_opts), do: %{"custom.voice" => %{access: :credential, params: %{}}}
+    def run(_, _, _, _), do: :ok
   end
 
   defmodule DenyAuthority do
@@ -119,7 +141,10 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
           {[Product, {Product, start: %{}}], nil},
           {[Product, {Product, ops: %{}}], nil},
           {[{Product, start: %{"cwd" => {:optional, :string}}}], nil},
-          {[{Product, start: %{"custom" => {:required, :string}}}], nil}
+          {[{Product, start: %{"custom" => {:required, :string}}}], nil},
+          {[BadId], nil},
+          {[ReservedId], nil},
+          {[Secondary, DuplicateId], nil}
         ] do
       invalid(entries, authority)
     end
@@ -148,6 +173,32 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
 
     bounded = {Product, ops: %{"bounded" => Map.put(cred, :deadline, 300_000)}}
     assert {:ok, _} = Extension.index([bounded], nil)
+
+    # Cap registered extension ids at 61 so adding mobile/push/voice never exceeds 64 advertised names.
+    many =
+      for i <- 1..62 do
+        mod = Module.concat(__MODULE__, :"CapExt#{i}")
+        id = "ext_#{i}"
+
+        unless Code.ensure_loaded?(mod) do
+          Module.create(
+            mod,
+            quote do
+              @behaviour Helyx.Transport.WebSocket.Extension
+              def id, do: unquote(id)
+              def ops(_opts), do: %{}
+              def run(_, _, _, _), do: :ok
+            end,
+            Macro.Env.location(__ENV__)
+          )
+        end
+
+        mod
+      end
+
+    assert {:ok, %{names: names}} = Extension.index(Enum.take(many, 61), nil)
+    assert length(names) == 61
+    assert {:error, :invalid_options} = Extension.index(many, nil)
     assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :unknown, %{})
     assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :read, %{})
 
@@ -163,6 +214,31 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     answer = start_supervised!({Agent, fn -> nil end})
     responder = fn values -> Agent.get(answer, &(&1 || {:ok, values})) end
     socket = open_ws(core, extensions: [{Product, answer: responder}, Secondary])
+
+    # Welcome advertises sorted extension & optional server capability names, omitting the key when empty.
+    bare_ws = start_supervised!({WebSocket, core: core, port: 0}, id: make_ref())
+    {:ok, bare_sock} = Client.upgrade(WebSocket.port(bare_ws))
+    Client.send_frame(bare_sock, Client.hello(Client.challenge(bare_sock), nil))
+
+    assert {:frame, %{"type" => "welcome", "protocol" => _} = bare_welcome} =
+             Client.recv(bare_sock)
+
+    refute Map.has_key?(bare_welcome, "extensions")
+    :gen_tcp.close(bare_sock)
+
+    ext_ws =
+      start_supervised!(
+        {WebSocket, core: core, port: 0, extensions: [Secondary], push: self()},
+        id: make_ref()
+      )
+
+    {:ok, ext_sock} = Client.upgrade(WebSocket.port(ext_ws))
+    Client.send_frame(ext_sock, Client.hello(Client.challenge(ext_sock), nil))
+
+    assert {:frame, %{"type" => "welcome", "extensions" => ["billing", "push"]}} =
+             Client.recv(ext_sock)
+
+    :gen_tcp.close(ext_sock)
 
     assert %{"result" => %{"value" => "2"}} = req(socket, "crm.ping", %{"value" => 2})
     assert %{"result" => %{"status" => "ok"}} = req(socket, "billing.status")

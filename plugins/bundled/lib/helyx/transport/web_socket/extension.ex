@@ -2,6 +2,8 @@ defmodule Helyx.Transport.WebSocket.Extension do
   @moduledoc """
   Adds product operations and optional start parameters to a WebSocket listener.
   Supply a module (options default to `[]`) or `{module, options}` in `:extensions`.
+  Product extensions should implement `id/0` so clients can detect them in
+  `welcome.extensions` without probing `unknown_op`.
   Casters must be pure. They run in the connection before authorization.
   A configured authority must grant the declared access before the worker runs.
   Without an authority, all authenticated connections have full access.
@@ -10,6 +12,10 @@ defmodule Helyx.Transport.WebSocket.Extension do
   alias Helyx.Transport.WebSocket.{Bounds, Ops}
 
   @max_deadline_ms 300_000
+  @max_advertised 64
+  @name_rule ~r/\A[a-z0-9_]{1,64}\z/
+  @reserved_ids ~w(mobile push voice)
+  @max_registered @max_advertised - length(@reserved_ids)
 
   @type access :: :credential | :operator | :read | :write
   @type caster :: (term() -> {:ok, term()} | :error)
@@ -39,6 +45,8 @@ defmodule Helyx.Transport.WebSocket.Extension do
           access: access()
         }
 
+  @doc "Optional wire capability name advertised in `welcome.extensions` (1–64 bytes of `a-z`, `0-9`, `_`)."
+  @callback id() :: String.t()
   @doc "Declare operations. Read and write require a session string. The encoder slot defaults to false."
   @callback ops(term()) :: %{String.t() => op_spec()}
   @doc "Run with validated values in the request worker."
@@ -57,14 +65,16 @@ defmodule Helyx.Transport.WebSocket.Extension do
   """
   @callback prepare_start(map(), env(), term()) ::
               {:ok, map(), map()} | {:error, String.t(), String.t()}
-  @optional_callbacks start_params: 1, prepare_start: 3
+  @optional_callbacks id: 0, start_params: 1, prepare_start: 3
 
   @doc false
   def index(entries, authority) do
     if is_list(entries) and
          (entries == [] or is_nil(authority) or function_exported?(elem(authority, 0), :access, 4)) do
-      initial = %{ops: %{}, start_params: Ops.start_params(), hooks: []}
-      {:ok, Enum.reduce(entries, initial, &register/2)}
+      initial = %{ops: %{}, start_params: Ops.start_params(), hooks: [], names: []}
+      indexed = Enum.reduce(entries, initial, &register/2)
+      validate(length(indexed.names) <= @max_registered)
+      {:ok, %{indexed | names: Enum.sort(indexed.names)}}
     else
       {:error, :invalid_options}
     end
@@ -72,10 +82,31 @@ defmodule Helyx.Transport.WebSocket.Extension do
     :invalid_extension -> {:error, :invalid_options}
   end
 
+  @doc false
+  def advertised(%{extensions: %{names: names}} = state) do
+    builtin =
+      [
+        if(state.mobile != nil, do: "mobile"),
+        if(state.push != nil, do: "push"),
+        if(voice_configured?(), do: "voice")
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    if builtin == [], do: names, else: Enum.sort(builtin ++ names)
+  end
+
+  defp voice_configured? do
+    opts = Application.get_env(:helyx_plugins, :voice, [])
+
+    Keyword.keyword?(opts) and
+      (Keyword.has_key?(opts, :transcriber) or Keyword.has_key?(opts, :synthesizer))
+  end
+
   defp register(mod, table) when is_atom(mod), do: register({mod, []}, table)
 
   defp register({mod, opts}, table) when is_atom(mod) do
     validate(extension?(mod))
+    names = register_id(mod, table.names)
     ops = mod.ops(opts)
     validate(is_map(ops))
     params = if function_exported?(mod, :start_params, 1), do: mod.start_params(opts), else: %{}
@@ -100,10 +131,25 @@ defmodule Helyx.Transport.WebSocket.Extension do
         Map.put(acc, name, operation(name, spec, mod, opts))
       end)
 
-    %{ops: ops, start_params: Map.merge(table.start_params, params), hooks: hooks}
+    %{ops: ops, start_params: Map.merge(table.start_params, params), hooks: hooks, names: names}
   end
 
   defp register(_, _), do: throw(:invalid_extension)
+
+  defp register_id(mod, names) do
+    if function_exported?(mod, :id, 0) do
+      id = mod.id()
+
+      validate(
+        is_binary(id) and Regex.match?(@name_rule, id) and id not in @reserved_ids and
+          id not in names
+      )
+
+      [id | names]
+    else
+      names
+    end
+  end
 
   defp extension?(mod) do
     Code.ensure_loaded?(mod) and function_exported?(mod, :ops, 1) and

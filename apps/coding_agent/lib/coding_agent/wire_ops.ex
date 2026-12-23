@@ -6,6 +6,10 @@ defmodule CodingAgent.WireOps do
 
   # The git runner of `CodingAgent.Files` takes at most 15,000 ms, plus a margin.
   @files_ms 20_000
+
+  @impl true
+  def id, do: "coding"
+
   @impl true
   def ops(_opts),
     do: %{

@@ -95,10 +95,21 @@ defmodule CodingAgent.Hub.RefusalTest do
   end
 
   test "every wire schema op is either no-object or covered by refusal cases" do
-    [_, rest] = String.split(File.read!(@doc_path), "<!-- wire-schema:start -->\n")
+    doc = File.read!(@doc_path)
+    [_, rest] = String.split(doc, "<!-- wire-schema:start -->\n")
     [_, ops] = String.split(rest, "\nop = ")
     [ops | _] = String.split(ops, "\n\n")
-    schema = for [_, op] <- Regex.scan(~r/"([a-z_.]+)"/, ops), into: MapSet.new(), do: op
+    core_ops = for [_, op] <- Regex.scan(~r/"([a-z_.]+)"/, ops), into: MapSet.new(), do: op
+
+    [_, ext_section] = String.split(doc, "### Optional extensions\n", parts: 2)
+    [ext_block | _] = String.split(ext_section, "\nNotes on the codec:", parts: 2)
+
+    ext_ops =
+      for [_, op] <- Regex.scan(~r/^params\.([a-z_.]+)\s*=/m, ext_block),
+          into: MapSet.new(),
+          do: op
+
+    schema = MapSet.union(core_ops, ext_ops)
 
     s_ops = MapSet.new(session_cases(), fn {op, _} -> op end)
     obj = object_cases("s")

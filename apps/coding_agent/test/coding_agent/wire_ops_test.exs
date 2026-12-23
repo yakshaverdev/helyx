@@ -43,6 +43,8 @@ defmodule CodingAgent.WireOpsTest do
 
   test "binding validates coding parameters and file deadlines" do
     {:ok, extensions} = Extension.index([CodingAgent.WireOps], nil)
+    assert CodingAgent.WireOps.id() == "coding"
+    assert extensions.names == ["coding"]
     env = %{core: :none, extensions: extensions}
     assert Ops.deadline("files.tree", true) == 20_000
     assert Ops.deadline("files.read", true) == 20_000

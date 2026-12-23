@@ -175,6 +175,7 @@ fn pair(code: &str, text: &str) -> (String, String) {
 #[ignore = "needs the live server of the Elixir cross-stack test"]
 fn custom_ops_reach_the_extension_of_a_live_server() {
     let live = Live::connect();
+    assert_eq!(live.shared.lock().unwrap().extensions, vec!["todo"]);
 
     // An `ok` result is the object of the extension, with its typed params.
     let milk = live.ok(1, "todo.add", r#"{"title":"milk","tags":["a","b"]}"#);

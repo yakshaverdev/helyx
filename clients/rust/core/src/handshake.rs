@@ -7,7 +7,7 @@
 //! with the Ed25519 signature of the signature text, or the signature alone of
 //! a paired client (ADR 0012).
 
-use crate::check::{Broken, Checked, int_key, object, one_of, string};
+use crate::check::{Broken, Checked, int_key, object, one_of, optional, string};
 use crate::json::Json;
 use crate::key::Key;
 use base64::Engine;
@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 
 /// The protocol number of this client.
 pub const PROTOCOL: u64 = 19;
+
+/// Maximum advertised extension names accepted in `welcome.extensions`.
+const MAX_EXTENSIONS: usize = 64;
 
 /// The context text that both pairing handshakes sign.
 pub const CONTEXT: &str = "helyx-handshake-v1";
@@ -28,8 +31,9 @@ pub const CLIENT: &str = "client";
 pub enum Step {
     /// Send this `hello` frame, then wait for the answer.
     Send(Json),
-    /// The server took the `hello`: requests may go.
-    Welcome,
+    /// The server took the `hello`: requests may go. Holds the enabled
+    /// extension names advertised in `welcome.extensions` (empty when omitted).
+    Welcome(Vec<String>),
     /// The server speaks protocol `n`: the client must update.
     Refused(u64),
 }
@@ -128,7 +132,7 @@ impl Handshake {
                 Ok(Step::Send(hello(&self.credential, &nonce)))
             }
             (Phase::Answer, "welcome") if int_key(map, "protocol", "welcome")? == PROTOCOL => {
-                Ok(Step::Welcome)
+                Ok(Step::Welcome(parse_extensions(map)?))
             }
             (Phase::Answer, "refused") => {
                 one_of(map, "code", &["protocol"], "refused")?;
@@ -142,6 +146,29 @@ impl Handshake {
             _ => Err(Broken("handshake order")),
         }
     }
+}
+
+fn parse_extensions(map: &Json) -> Checked<Vec<String>> {
+    let Some(value) = optional(map, "extensions") else {
+        return Ok(Vec::new());
+    };
+    let items = value.as_array().ok_or(Broken("welcome extensions"))?;
+    if items.len() > MAX_EXTENSIONS {
+        return Err(Broken("welcome extensions"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.as_str().ok_or(Broken("welcome extensions"))?;
+        if !(1..=64).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(Broken("welcome extensions"));
+        }
+        out.push(name.to_owned());
+    }
+    Ok(out)
 }
 
 /// The `hello` of a credential for `nonce`. The keys are in the order that the

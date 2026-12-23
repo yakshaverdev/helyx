@@ -48,7 +48,7 @@ fn server_frames() {
             }
         }
         let got = match outcome {
-            Ok(Some(Step::Welcome)) => "welcome".into(),
+            Ok(Some(Step::Welcome(_))) => "welcome".into(),
             Ok(Some(Step::Refused(n))) => object([("refused", n.into())]),
             Err(Broken(_)) => "broken".into(),
             other => panic!("{}: {other:?}", text(at(case, "name"))),
