@@ -4,6 +4,7 @@ import { pinnedKeyFor, type KeyValue } from "../lib/ota";
 import { Store, UNDO_MS } from "../lib/store";
 
 const NOW_MS = 1_800_000_000_000;
+const SAVED_SERVER = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20", port: 7878 }], pairedAt: 1 });
 
 function memory(seed: { [k: string]: string } = {}): KeyValue & { data: Map<string, string> } {
   const data = new Map(Object.entries(seed));
@@ -20,6 +21,19 @@ async function setup(seed?: { [k: string]: string }) {
 
 const settle = (ms = 200) => vi.advanceTimersByTimeAsync(ms);
 
+async function connected() {
+  const ctx = await setup();
+  const paired = ctx.store.pair(MOCK_LINK);
+  await settle();
+  await paired;
+  return ctx;
+}
+
+async function open(store: Store, id: string) {
+  await store.openThread(id);
+  await settle();
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW_MS);
@@ -27,13 +41,15 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("connect", () => {
-  it("shows the gate with no saved server", async () => {
-    const { store } = await setup();
+  it("starts unpaired, rejects bad links before native calls, and pairs with a link", async () => {
+    const { store, storage, bridge } = await setup();
     expect(store.getState().phase).toBe("unpaired");
-  });
 
-  it("pairs with a link, saves the server, and receives the threads", async () => {
-    const { store, storage } = await setup();
+    const connectPair = vi.spyOn(bridge, "connectPair");
+    expect(await store.pair("helyx-pair:1:nope")).toBe(false);
+    expect(connectPair).not.toHaveBeenCalled();
+    expect(store.getState().connectError).toMatch(/damaged/);
+
     const paired = store.pair(`helyx://pair?link=${encodeURIComponent(MOCK_LINK)}`);
     await settle();
     expect(await paired).toBe(true);
@@ -44,42 +60,21 @@ describe("connect", () => {
     expect(store.threads().length).toBeGreaterThan(3);
   });
 
-  it("refuses a bad link before any native call", async () => {
-    const { store, bridge } = await setup();
-    const spy = vi.spyOn(bridge, "connectPair");
-    expect(await store.pair("helyx-pair:1:nope")).toBe(false);
-    expect(spy).not.toHaveBeenCalled();
-    expect(store.getState().connectError).toMatch(/damaged/);
-  });
-
-  it("connects again to the saved server at boot", async () => {
-    const server = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20", port: 7878 }], pairedAt: 1 });
-    const { store } = await setup({ "helyx.server": server });
+  it("reconnects to a saved server at boot and notifies the bridge on foreground", async () => {
+    const { store, bridge } = await setup({ "helyx.server": SAVED_SERVER });
+    const becameActive = vi.spyOn(bridge, "becameActive");
     await settle();
     expect(store.getState().phase).toBe("ready");
     expect(store.getState().snapshot.recordsFeed).toBe(true);
-  });
 
-  it("tells the bridge when the app comes to the foreground", async () => {
-    const server = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "h", port: 1 }], pairedAt: 1 });
-    const { store, bridge } = await setup({ "helyx.server": server });
-    const spy = vi.spyOn(bridge, "becameActive");
     store.appStateChanged("background");
     store.appStateChanged("active");
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(becameActive).toHaveBeenCalledTimes(1);
   });
 });
 
-async function connected() {
-  const ctx = await setup();
-  const paired = ctx.store.pair(MOCK_LINK);
-  await settle();
-  await paired;
-  return ctx;
-}
-
-describe("new thread permissions", () => {
-  it("uses supervision for a repair chat without product fields", async () => {
+describe("threads and sends", () => {
+  it("defaults new repair threads to supervised permission and honors explicit overrides", async () => {
     const { store, bridge } = await connected();
     const start = vi.spyOn(bridge, "startSessionWith");
     const request = { cwd: "/repo", model: null, prompt: "Repair", effort: null };
@@ -88,38 +83,26 @@ describe("new thread permissions", () => {
     await store.startThread({ ...request, permission: "autoAcceptEdits" });
     expect(start).toHaveBeenLastCalledWith("/repo", null, null, "autoAcceptEdits", null);
   });
-});
 
-describe("send", () => {
-  it("clears the draft, keeps the send pending, and drops it at its outcome", async () => {
-    const { store } = await connected();
-    await store.openThread("s-docs");
-    await settle();
-    store.setDraft("s-docs", "Add a table of gestures");
-    const send = await store.send("s-docs", "Add a table of gestures", false);
-    expect(send).not.toBeNull();
-    expect(store.getState().drafts["s-docs"]).toBe("");
-    expect(store.getState().pending).toHaveLength(1);
-    await settle();
-    expect(store.getState().pending).toHaveLength(0);
-    expect(store.getState().snapshot.session?.running).toBe(true);
-  });
+  it("manages drafts, pending sends, failure recovery, and steer/follow-up routing", async () => {
+    const { store, bridge } = await connected();
+    await open(store, "s-docs");
 
-  it("restores the draft when the server refuses the send", async () => {
-    const { store } = await connected();
-    await store.openThread("s-docs");
-    await settle();
     store.setDraft("s-docs", "");
     await store.send("s-docs", "please /fail", false);
     await settle();
     expect(store.getState().drafts["s-docs"]).toBe("please /fail");
     expect(store.getState().toast?.text).toMatch(/Not sent/);
-  });
 
-  it("steers while a turn runs, or queues a follow-up", async () => {
-    const { store, bridge } = await connected();
-    await store.openThread("s-ffi");
+    store.setDraft("s-docs", "Add a table of gestures");
+    expect(await store.send("s-docs", "Add a table of gestures", false)).not.toBeNull();
+    expect(store.getState().drafts["s-docs"]).toBe("");
+    expect(store.getState().pending).toHaveLength(1);
     await settle();
+    expect(store.getState().pending).toHaveLength(0);
+    expect(store.getState().snapshot.session?.running).toBe(true);
+
+    await open(store, "s-ffi");
     const steer = vi.spyOn(bridge, "steer");
     const followUp = vi.spyOn(bridge, "followUp");
     await store.send("s-ffi", "Also run clippy", false);
@@ -128,10 +111,9 @@ describe("send", () => {
     expect(followUp).toHaveBeenCalledWith("s-ffi", "Then update the doc");
   });
 
-  it("times a turn from start to end and tells who listens that it ended", async () => {
+  it("times a turn from start to end and notifies onTurnEnd subscribers until unsubscribed", async () => {
     const { store } = await connected();
-    await store.openThread("s-hero");
-    await settle();
+    await open(store, "s-hero");
     const ended = vi.fn();
     const stop = store.onTurnEnd(ended);
     await store.send("s-hero", "Again", false);
@@ -148,114 +130,93 @@ describe("send", () => {
   });
 });
 
-describe("asks", () => {
-  it("approves an approval and the thread leaves Needs you", async () => {
-    const { store } = await connected();
-    await store.openThread("s-pairing");
-    await settle();
+describe("asks and triage", () => {
+  it("handles approval, form, and secret-cancel asks", async () => {
+    const { store, bridge } = await connected();
+    const answerSpy = vi.spyOn(bridge, "answer");
+
+    await open(store, "s-pairing");
     expect(store.getState().snapshot.session?.answering).toBe("ask-approval");
     await store.answer("s-pairing", "ask-approval", { type: "approval", allow: true });
     await settle();
     expect(store.getState().snapshot.session?.asks).toEqual([]);
     expect(store.threads().find((t) => t.id === "s-pairing")?.status).toBe("running");
-  });
 
-  it("answers a form with a pick and an Other line", async () => {
-    const { store, bridge } = await connected();
-    const spy = vi.spyOn(bridge, "answer");
-    await store.openThread("s-store");
-    await settle();
+    await open(store, "s-store");
     await store.answer("s-store", "ask-form", { type: "form", items: [{ selected: ["The Hub database"], other: null }] });
     await settle();
-    expect(spy).toHaveBeenCalledWith("s-store", "ask-form", { type: "form", items: [{ selected: ["The Hub database"], other: null }] });
+    expect(answerSpy).toHaveBeenCalledWith("s-store", "ask-form", { type: "form", items: [{ selected: ["The Hub database"], other: null }] });
     expect(store.getState().snapshot.session?.asks).toEqual([]);
-  });
 
-  it("submits a secret, and a cancel ends the turn", async () => {
-    const { store } = await connected();
-    await store.openThread("s-preview");
-    await settle();
+    await open(store, "s-preview");
     expect(store.getState().snapshot.session?.asks[0].request.type).toBe("secret");
     await store.answer("s-preview", "ask-secret", { type: "cancel" });
     await settle();
     expect(store.getState().snapshot.session?.outcome).toEqual({ type: "aborted" });
   });
-});
 
-describe("triage", () => {
-  it("settles at once, offers Undo for 5 seconds, and Undo reopens", async () => {
+  it("applies optimistic triage, supports 5s undo, expires undo, and replaces the toast on a new action", async () => {
     const { store, bridge } = await connected();
-    const spy = vi.spyOn(bridge, "organizeSession");
+    const organizeSpy = vi.spyOn(bridge, "organizeSession");
+
     await store.organize("s-hero", { type: "settle" }, "Thread settled");
     expect(store.threads().find((t) => t.id === "s-hero")?.inbox.state).toBe("settled");
     expect(store.getState().toast).toMatchObject({ text: "Thread settled", undo: true });
     await settle();
     expect(store.undo()).toBe(true);
-    expect(spy).toHaveBeenLastCalledWith("s-hero", { type: "reopen" });
+    expect(organizeSpy).toHaveBeenLastCalledWith("s-hero", { type: "reopen" });
     await settle();
     expect(store.threads().find((t) => t.id === "s-hero")?.inbox.state).toBe("active");
-  });
 
-  it("drops the Undo after 5 seconds", async () => {
-    const { store } = await connected();
     await store.organize("s-hero", { type: "pin" }, "Thread pinned");
     await settle(UNDO_MS + 10);
     expect(store.getState().toast).toBeNull();
     expect(store.undo()).toBe(false);
-  });
 
-  it("replaces the toast with a new triage action", async () => {
-    const { store, bridge } = await connected();
-    const spy = vi.spyOn(bridge, "organizeSession");
     await store.organize("s-hero", { type: "pin" }, "Thread pinned");
     await store.organize("s-docs", { type: "snooze", until: 1 }, "Thread snoozed");
     expect(store.getState().toast?.text).toBe("Thread snoozed");
     store.undo();
-    expect(spy).toHaveBeenLastCalledWith("s-docs", { type: "unsnooze" });
+    expect(organizeSpy).toHaveBeenLastCalledWith("s-docs", { type: "unsnooze" });
   });
 });
 
-describe("replies", () => {
-  it("puts a voice transcript into the draft of the composer", async () => {
+describe("replies and lifecycle", () => {
+  it("appends voice transcripts to drafts and stores search hits", async () => {
     const { store } = await connected();
     store.setDraft("s-docs", "Then");
     await store.transcribe("s-docs", "AAAA", "audio/mp4");
     await settle(800);
     expect(store.getState().drafts["s-docs"]).toBe("Then Run the tests again and fix the failure.");
     expect(store.getState().dictating).toBeNull();
-  });
 
-  it("unregisters push notifications and clears scoped signing keys when forgetting the server", async () => {
-    const { store, bridge, storage } = await connected();
-    await storage.set("helyx.push.device", "ios-dev-1");
-    await storage.set("helyx.ota.signingKey", "pinned-key");
-    const server = store.getState().server!;
-    const scopedKey = pinnedKeyFor(`${server.kind}:${server.name}`);
-    await storage.set(scopedKey, "scoped-key");
-    const spy = vi.spyOn(bridge, "pushUnregister");
-    const forgot = store.forget();
-    await settle(400);
-    await forgot;
-    expect(spy).toHaveBeenCalledWith("ios-dev-1");
-    expect(await storage.get("helyx.ota.signingKey")).toBe("");
-    expect(await storage.get(scopedKey)).toBe("");
-    expect(store.getState().connectError).toBeNull();
-  });
-
-  it("surfaces a visible warning on the pairing screen when push unregister fails during forget", async () => {
-    const { store, bridge, storage } = await connected();
-    await storage.set("helyx.push.device", "ios-dev-1");
-    vi.spyOn(bridge, "pushUnregister").mockRejectedValueOnce(new Error("offline"));
-    await store.forget();
-    expect(store.getState().phase).toBe("unpaired");
-    expect(store.getState().connectError).toContain("could not unregister push notifications");
-  });
-
-  it("keeps the hits of a search", async () => {
-    const { store } = await connected();
     await store.search("pairing");
     await settle();
     expect(store.getState().searchHits?.map((h) => h.id)).toEqual(["s-pairing"]);
+  });
+
+  it("unregisters push and clears signing keys on forget, surfacing a warning if unregister fails", async () => {
+    const ok = await connected();
+    await ok.storage.set("helyx.push.device", "ios-dev-1");
+    await ok.storage.set("helyx.ota.signingKey", "pinned-key");
+    const server = ok.store.getState().server!;
+    const scopedKey = pinnedKeyFor(`${server.kind}:${server.name}`);
+    await ok.storage.set(scopedKey, "scoped-key");
+    const unregister = vi.spyOn(ok.bridge, "pushUnregister");
+    const forgot = ok.store.forget();
+    await settle(400);
+    await forgot;
+    expect(unregister).toHaveBeenCalledWith("ios-dev-1");
+    expect(await ok.storage.get("helyx.ota.signingKey")).toBe("");
+    expect(await ok.storage.get(scopedKey)).toBe("");
+    expect(ok.store.getState().connectError).toBeNull();
+
+    const fail = await connected();
+    await fail.storage.set("helyx.push.device", "ios-dev-1");
+    vi.spyOn(fail.bridge, "pushUnregister").mockRejectedValueOnce(new Error("offline"));
+    await fail.store.forget();
+    expect(fail.store.getState().phase).toBe("unpaired");
+    expect(fail.store.getState().connectError).toContain("could not unregister push notifications");
   });
 
   it("awaitSend resolves on terminal ok even when a snapshot carries pending and ok for the same send", async () => {
