@@ -5,6 +5,7 @@
 // real providers and models.
 
 import type { Bridge } from "./bridge";
+import { parseUnifiedDiff } from "./diff";
 import { parsePairLink } from "./pairing";
 import type {
   Ask,
@@ -130,14 +131,7 @@ index 1b0c9de..4e8d0a2 100644
 `;
 
 function filesOf(diff: string): GitFile[] {
-  const files: GitFile[] = [];
-  for (const line of diff.split("\n")) {
-    const head = / b\/(.*)$/.exec(line);
-    if (line.startsWith("diff --git ") && head) files.push({ path: head[1], status: "modified", added: 0, removed: 0 });
-    else if (files.length && line.startsWith("+") && !line.startsWith("+++")) files[files.length - 1].added! += 1;
-    else if (files.length && line.startsWith("-") && !line.startsWith("---")) files[files.length - 1].removed! += 1;
-  }
-  return files;
+  return parseUnifiedDiff(diff).map((f) => ({ path: f.path, status: "modified", added: f.added, removed: f.removed }));
 }
 
 export const MOCK_PROVIDERS: Provider[] = [

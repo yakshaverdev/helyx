@@ -23,12 +23,16 @@ describe("tokens and payloads", () => {
   it("validates Expo push tokens and formats registration payloads", () => {
     expect(isPushToken("ExponentPushToken[abc]")).toBe(true);
     expect(isPushToken("ExpoPushToken[a_b-C9]")).toBe(true);
+    expect(isPushToken(`ExpoPushToken[${"a".repeat(256)}]`)).toBe(true);
+    expect(isPushToken(`ExpoPushToken[${"a".repeat(257)}]`)).toBe(false);
     expect(isPushToken("ExpoPushToken[]")).toBe(false);
     expect(isPushToken("ExpoPushToken[a b]")).toBe(false);
     expect(isPushToken("https://hooks.example/x")).toBe(false);
     expect(isPushToken(42)).toBe(false);
 
     expect(registrationPayload(" phone-1 ", "ExpoPushToken[t]", "ios")).toEqual({ deviceId: "phone-1", token: "ExpoPushToken[t]", platform: "ios" });
+    expect(registrationPayload("x".repeat(128), "ExpoPushToken[t]", "ios")?.deviceId).toHaveLength(128);
+    expect(registrationPayload("x".repeat(129), "ExpoPushToken[t]", "ios")).toBeNull();
     expect(registrationPayload("", "ExpoPushToken[t]", "ios")).toBeNull();
     expect(registrationPayload("p", "nope", "android")).toBeNull();
     expect(registrationPayload("p", "ExpoPushToken[t]", "windows")).toBeNull();

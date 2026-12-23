@@ -810,6 +810,24 @@ export function createTauriBridge(): Bridge {
     return res.ok;
   }
 
+  const callOutcome = async (cmd: string, args?: Record<string, unknown>, timeoutMs: number | null = DEFAULT_WAIT_MS) =>
+    waitOutcome(await invoke<number>(cmd, args), timeoutMs);
+
+  async function callReply<K extends RawReplyEntry["kind"]>(
+    cmd: string,
+    kind: K,
+    args?: Record<string, unknown>,
+    timeoutMs = DEFAULT_WAIT_MS,
+  ): Promise<Extract<RawReplyEntry, { kind: K }>> {
+    return waitReply(await invoke<number>(cmd, args), kind, timeoutMs);
+  }
+
+  async function sendCustomOp(op: string, params: Record<string, unknown> = {}): Promise<number> {
+    const paramsJson = JSON.stringify(params);
+    if (typeof paramsJson !== "string") throw new Error("params must be a JSON object");
+    return invoke<number>("invoke_op", { op, paramsJson });
+  }
+
   return {
     preview: false,
     getSnapshot: async () => mapSnapshot(await refresh(), memory),
@@ -844,7 +862,7 @@ export function createTauriBridge(): Bridge {
       if (isRemote && !cwd) {
         throw new Error("Choose a project on the remote server first.");
       }
-      const send = await invoke<number>("start_session", {
+      await callOutcome("start_session", {
         cwd,
         model: r.model || null,
         worktree: Boolean(r.worktree),
@@ -853,24 +871,14 @@ export function createTauriBridge(): Bridge {
         interactionMode: r.modes?.interaction ?? null,
         prompt: r.prompt || null,
         ...(r.effort ? { effort: r.effort } : {}),
-      });
-      await waitOutcome(send, null);
-      const next = await waitFor((raw) =>
-        raw.followed && raw.followed !== before ? raw.followed : undefined,
-      );
+      }, null);
+      const next = await waitFor((raw) => (raw.followed && raw.followed !== before ? raw.followed : undefined));
       if (r.effort) memory.efforts.set(next, r.effort);
       return { session: next };
     },
-    resumeSession: async (session) => {
-      const send = await invoke<number>("resume_session", { sessionId: session });
-      await waitOutcome(send, null);
-    },
+    resumeSession: (session) => callOutcome("resume_session", { sessionId: session }, null),
     sendMessage: async (session, text, delivery) => {
-      const send = await invoke<number>("send_message", {
-        sessionId: session,
-        text,
-        kind: delivery,
-      });
+      const send = await invoke<number>("send_message", { sessionId: session, text, kind: delivery });
       if (delivery === "aside") {
         const rep = await waitReply(send, "aside", OP_TIMEOUT_MS["session.aside"]);
         return { kind: "aside", answer: rep.text };
@@ -886,20 +894,11 @@ export function createTauriBridge(): Bridge {
       let payload = answer;
       if (payload == null) {
         const ask = latestRaw?.session?.asks.find((a) => a.askId === askId);
-        payload =
-          ask?.request.kind === "approval" ? { decision: "deny" } : { cancelled: true };
+        payload = ask?.request.kind === "approval" ? { decision: "deny" } : { cancelled: true };
       }
-      const send = await invoke<number>("answer_ask", {
-        sessionId: session,
-        askId,
-        answer: payload,
-      });
-      await waitOutcome(send);
+      await callOutcome("answer_ask", { sessionId: session, askId, answer: payload });
     },
-    abortTurn: async (session) => {
-      const send = await invoke<number>("abort_turn", { sessionId: session });
-      await waitOutcome(send, OP_TIMEOUT_MS.abort);
-    },
+    abortTurn: (session) => callOutcome("abort_turn", { sessionId: session }, OP_TIMEOUT_MS.abort),
     setModel: async (session, model, effort) => {
       // `effort` goes only when it is set: a server that does not know it ignores it.
       const send = await invoke<number>("set_model", {
@@ -914,85 +913,58 @@ export function createTauriBridge(): Bridge {
     },
     setMode: async (session, modes) => {
       const before = latestRaw?.session;
-      const send = await invoke<number>("set_mode", {
+      await callOutcome("set_mode", {
         sessionId: session,
         permissionMode: modes.permission ?? null,
         interactionMode: modes.interaction ?? null,
       });
-      await waitOutcome(send);
       if (latestRaw?.session?.id === session && latestRaw.session.instanceId === before?.instanceId) {
         memory.modes.set(session, { ...memory.modes.get(session), ...modes });
         emitLocal();
       }
     },
-    organizeSession: async (session, action) => {
-      const send = await invoke<number>("organize_session", {
+    organizeSession: (session, action) =>
+      callOutcome("organize_session", {
         sessionId: session,
         action: action.action,
         snoozedUntil: action.action === "snooze" ? action.until : null,
-      });
-      await waitOutcome(send);
-    },
-    searchSessions: async (query) => {
-      const send = await invoke<number>("search_sessions", { query, limit: 25 });
-      const rep = await waitReply(send, "sessions_search");
-      return rep.hits;
-    },
+      }),
+    searchSessions: async (query) => (await callReply("search_sessions", "sessions_search", { query, limit: 25 })).hits,
     gitDiff: async (cwd, scope) => {
-      const send = await invoke<number>("git_diff", { cwd, scope, base: null });
-      const rep = await waitReply(send, "git_diff", OP_TIMEOUT_MS["git.diff"]);
-      return { diff: rep.diff, truncated: rep.truncated, files: rep.files };
+      const { diff, truncated, files } = await callReply("git_diff", "git_diff", { cwd, scope, base: null }, OP_TIMEOUT_MS["git.diff"]);
+      return { diff, truncated, files };
     },
     gitCommit: async (cwd, message, paths) => {
       if (!paths.length) throw new Error("No files selected");
-      const send = await invoke<number>("git_commit", { cwd, message, paths });
-      const rep = await waitReply(send, "git_commit", OP_TIMEOUT_MS["git.commit"]);
-      return rep.sha;
+      return (await callReply("git_commit", "git_commit", { cwd, message, paths }, OP_TIMEOUT_MS["git.commit"])).sha;
     },
-    gitPush: async (cwd) => {
-      const send = await invoke<number>("git_push", { cwd });
-      const rep = await waitReply(send, "git_push", OP_TIMEOUT_MS["git.push"]);
-      return rep.output;
-    },
-    checkpointsList: async (session) => {
-      const send = await invoke<number>("checkpoints_list", { sessionId: session });
-      const rep = await waitReply(send, "checkpoints_list", OP_TIMEOUT_MS["checkpoints.list"]);
-      return rep.checkpoints.map((c): Checkpoint => ({
-        turn_id: c.turnId,
-        ref_name: c.refName,
-        sha: c.sha,
-        created_at: c.createdAt,
-      }));
-    },
+    gitPush: async (cwd) => (await callReply("git_push", "git_push", { cwd }, OP_TIMEOUT_MS["git.push"])).output,
+    checkpointsList: async (session) =>
+      (await callReply("checkpoints_list", "checkpoints_list", { sessionId: session }, OP_TIMEOUT_MS["checkpoints.list"])).checkpoints.map(
+        (c): Checkpoint => ({ turn_id: c.turnId, ref_name: c.refName, sha: c.sha, created_at: c.createdAt }),
+      ),
     checkpointsDiff: async (session, from, to) => {
-      const send = await invoke<number>("checkpoints_diff", {
-        sessionId: session,
-        from,
-        to: to ?? null,
-      });
-      const rep = await waitReply(send, "checkpoints_diff", OP_TIMEOUT_MS["checkpoints.diff"]);
-      return { diff: rep.diff, truncated: rep.truncated };
+      const { diff, truncated } = await callReply(
+        "checkpoints_diff",
+        "checkpoints_diff",
+        { sessionId: session, from, to: to ?? null },
+        OP_TIMEOUT_MS["checkpoints.diff"],
+      );
+      return { diff, truncated };
     },
     checkpointsRestore: async (session, turnId) => {
-      const send = await invoke<number>("checkpoints_restore", {
-        sessionId: session,
-        turnId,
-      });
-      await waitReply(send, "checkpoints_restore", OP_TIMEOUT_MS["checkpoints.restore"]);
+      await callReply("checkpoints_restore", "checkpoints_restore", { sessionId: session, turnId }, OP_TIMEOUT_MS["checkpoints.restore"]);
     },
     pairCreate: async (name) => {
-      const send = await invoke<number>("pair_create", { name });
-      const rep = await waitReply(send, "pair_created");
-      return { link: rep.link, expires_ms: rep.expiresMs };
+      const { link, expiresMs } = await callReply("pair_create", "pair_created", { name });
+      return { link, expires_ms: expiresMs };
     },
-    pairList: async () => {
-      const send = await invoke<number>("pair_list");
-      const rep = await waitReply(send, "pair_list");
-      return rep.peers.map((p): PairedPeer => ({ kind: p.kind, name: p.name, created_at: p.createdAt, connected: p.connected }));
-    },
+    pairList: async () =>
+      (await callReply("pair_list", "pair_list")).peers.map(
+        (p): PairedPeer => ({ kind: p.kind, name: p.name, created_at: p.createdAt, connected: p.connected }),
+      ),
     pairRevoke: async (kind, name) => {
-      const send = await invoke<number>("pair_revoke", { kind, name });
-      await waitReply(send, "pair_revoked");
+      await callReply("pair_revoke", "pair_revoked", { kind, name });
     },
     invoke: async <T,>(
       op: string,
@@ -1001,9 +973,7 @@ export function createTauriBridge(): Bridge {
     ) => {
       let send: number;
       try {
-        const paramsJson = JSON.stringify(params);
-        if (typeof paramsJson !== "string") throw new Error("params must be a JSON object");
-        send = await invoke<number>("invoke_op", { op, paramsJson });
+        send = await sendCustomOp(op, params);
       } catch (refused) {
         // The bridge refused the name or the params: nothing went.
         throw invokeError(refused instanceof Error ? refused.message : String(refused));
@@ -1014,13 +984,7 @@ export function createTauriBridge(): Bridge {
         throw invokeError(failed instanceof Error ? failed.message : String(failed));
       }
     },
-    invokeOp: async (op, params = {}) => {
-      const paramsJson = JSON.stringify(params);
-      if (typeof paramsJson !== "string") {
-        throw new Error("params must be a JSON object");
-      }
-      return invoke<number>("invoke_op", { op, paramsJson });
-    },
+    invokeOp: sendCustomOp,
     connectPair: (link) => invoke<PairedServer>("connect_pair", { link }),
     selectServer: (target) =>
       invoke("select_server", { kind: target.kind, name: target.kind === "paired" ? target.name : null }),
