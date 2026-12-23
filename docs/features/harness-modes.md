@@ -69,7 +69,7 @@ A later answer of the session for a settled request writes nothing.
 `Helyx.MCPServer` serves `POST /mcp` on the loopback listener of `Helyx.Transport.WebSocket`. The public listener answers 404 on that path.
 
 - **Protocol.** Streamable HTTP, with JSON answers only (no SSE stream). Methods: `initialize`, `ping`, `tools/list`, `tools/call`. A notification gets 202. Another method gets the JSON-RPC error -32601. Another HTTP method gets 405. The body is at most 1 MiB (413).
-- **Grants.** At `init/3`, a harness provider asks `Helyx.MCPServer.grant/2` for a grant with the tool specs of the session. The grant is a random token of 32 bytes. The server keeps only its SHA-256, with the pid of the provider process, and drops it when that process ends. A request with no `Authorization: Bearer <token>`, or with a token of no grant, gets 401. With no transport for the Core, there is no grant and no MCP config.
+- **Grants.** At `init/3`, a harness provider asks `Helyx.MCPServer.grant/2` for a grant with the tool specs of the session. `MCPServer` omits bundled coding/loop tools that duplicate harness-native tools (`Helyx.Tool.Read`, `Write`, `Edit`, `Bash`, `Grep`, `Find`, `WebFetch`, `Skill`, `Todo`, `ToolSearch`) when those bundled modules are registered on `core`, keeping additive Helyx tools (`agent`, `question`, `product`, `session_*`, `schedule*`, `preview_*`, etc.) and any custom product tools (even if a custom tool reuses one of those names). When no tools remain after filtering, `grant/2` returns `:none` and no `/mcp` server is attached to the harness. Otherwise the grant is a random token of 32 bytes. The server keeps only its SHA-256, with the pid of the provider process, and drops it when that process ends. A request with no `Authorization: Bearer <token>`, or with a token of no grant, gets 401. With no transport for the Core, there is no grant and no MCP config.
 - **The program gets the server beside its native tools.** The token goes in the environment variable `HELYX_MCP_TOKEN` of the program, not in its arguments.
   - Claude Code: `--mcp-config={"mcpServers":{"helyx":{"type":"http","url":...,"headers":{"Authorization":"Bearer ${HELYX_MCP_TOKEN}"}}}}`.
   - Codex: `-c mcp_servers.helyx.url="..."` and `-c mcp_servers.helyx.bearer_token_env_var=HELYX_MCP_TOKEN`.
@@ -86,6 +86,6 @@ Protocol 17 (ADR 0008):
 
 ## Out of scope
 
-- Deferred `tool_search` discovery over `/mcp`: `tools/list` lists the tools of the session as the provider got them.
+- Deferred `tool_search` discovery over `/mcp`: `tools/list` lists the filtered tools granted to the provider.
 - Codex `item/permissions/requestApproval`, `item/tool/requestUserInput`, and `mcpServer/elicitation/request`.
 - `acceptForSession` answers.

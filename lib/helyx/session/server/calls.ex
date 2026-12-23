@@ -249,6 +249,7 @@ defmodule Helyx.Session.Server.Calls do
 
   defp refresh_plugins(%State{core: core} = state) do
     old_specs = state.registry.specs
+    old_fixed = state.registry.fixed
     old_memory = state.plugins.memory
     registry = ToolRegistry.refresh_fixed(state.registry, core)
 
@@ -267,7 +268,7 @@ defmodule Helyx.Session.Server.Calls do
     state = %{state | registry: registry, plugins: plugins}
     state = if old_memory == nil and plugins.memory != nil, do: Sync.open(state), else: state
 
-    if registry.specs != old_specs,
+    if registry.specs != old_specs or registry.fixed != old_fixed,
       do: close_idle_provider(state),
       else: state
   end
@@ -275,6 +276,7 @@ defmodule Helyx.Session.Server.Calls do
   defp swap_plugins(%State{core: core} = state, disabled) do
     old_version = state.registry.version
     old_specs = state.registry.specs
+    old_fixed = state.registry.fixed
     old_plugins = state.plugins
     old_memory = old_plugins.memory
 
@@ -312,7 +314,7 @@ defmodule Helyx.Session.Server.Calls do
     state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
     state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
 
-    if registry.specs != old_specs,
+    if registry.specs != old_specs or registry.fixed != old_fixed,
       do: close_idle_provider(state),
       else: state
   end
@@ -343,6 +345,10 @@ defmodule Helyx.Session.Server.Calls do
     State.ask(state, pid, :close, :close)
     %{state | phase: %Flow.Waiting{wait: %Wait{}, provider: Flow.dying(p)}}
   end
+
+  defp close_idle_provider(%State{phase: %{provider: p} = phase} = state)
+       when is_map(p) and is_map_key(p, :close_on_idle),
+       do: %{state | phase: %{phase | provider: %{p | close_on_idle: true}}}
 
   defp close_idle_provider(state), do: state
 end

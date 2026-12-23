@@ -18,6 +18,23 @@ defmodule Helyx.MCPServer do
   @versions ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
   @max_body 1_048_576
 
+  # Bundled coding/loop tools for direct API providers whose capabilities are already
+  # provided natively by connected CLI harnesses. Omitting them from `/mcp` avoids
+  # duplicate schemas, prompt bloat, and double approval prompts, while still allowing
+  # custom product tools (even with the same name) and additive Helyx tools through.
+  @harness_duplicates [
+    Helyx.Tool.Read,
+    Helyx.Tool.Write,
+    Helyx.Tool.Edit,
+    Helyx.Tool.Bash,
+    Helyx.Tool.Grep,
+    Helyx.Tool.Find,
+    Helyx.Tool.WebFetch,
+    Helyx.Tool.Skill,
+    Helyx.Tool.Todo,
+    Helyx.Tool.ToolSearch
+  ]
+
   def server, do: @server
   def token_env, do: @token_env
 
@@ -45,16 +62,35 @@ defmodule Helyx.MCPServer do
 
   @doc """
   A grant for the calling provider process: `{:ok, url, token}`, or `:none` when no
-  transport of `core` serves `/mcp`.
+  transport of `core` serves `/mcp` or no additive tools remain after filtering
+  bundled coding tools that duplicate harness-native tools.
   """
   @spec grant(Helyx.Core.name() | nil, [Helyx.Tool.spec()]) ::
           {:ok, String.t(), String.t()} | :none
   def grant(nil, _tools), do: :none
+  def grant(_core, []), do: :none
 
   def grant(core, tools) do
-    GenServer.call(name(core), {:grant, self(), tools})
+    case bridged_tools(core, tools) do
+      [] -> :none
+      filtered -> GenServer.call(name(core), {:grant, self(), filtered})
+    end
+  rescue
+    ArgumentError -> :none
   catch
     :exit, _reason -> :none
+  end
+
+  defp bridged_tools(core, tools) do
+    skip = duplicate_names(core)
+    Enum.reject(tools, &MapSet.member?(skip, &1.name))
+  end
+
+  defp duplicate_names(core) do
+    core
+    |> Helyx.Core.plugins(Helyx.Tool)
+    |> Enum.filter(&(&1 in @harness_duplicates))
+    |> MapSet.new(& &1.name())
   end
 
   # Call from the provider process: the underlying grant binds to `self()`.
