@@ -122,4 +122,92 @@ defmodule Helyx.CoreTest do
     assert File.dir?(live_dir) and File.dir?(unrelated_dir) and File.dir?(target_dir)
     assert {:ok, %File.Stat{type: :symlink}} = File.lstat(symlink_path)
   end
+
+  defmodule ConfigProvider do
+    @moduledoc false
+    @behaviour Helyx.Provider
+    @impl true
+    def ids(config), do: Map.get(config, :provider_ids, ["default"])
+    @impl true
+    def init(_model, _tools, _opts), do: {:ok, %{}}
+    @impl true
+    def request(_req, from, state), do: {:ok, [{:reply, from, :ok}], state}
+    @impl true
+    def info(_msg, state), do: {:ok, [], state}
+  end
+
+  defmodule ConfigHook do
+    @moduledoc false
+    @behaviour Helyx.Hook
+    @impl true
+    def limit(:before_tool, config), do: Map.get(config, :hook_limit, 1_000)
+    @impl true
+    def before_tool(_call), do: :allow
+  end
+
+  test "isolates per-Core plugin_config, validates shape, and passes it to ids/1 and limit/2" do
+    for bad <- [nil, [], [a: 1], %{"str" => 1}, URI.parse("https://example.com")] do
+      assert reject(plugins: [Test.Provider], plugin_config: bad) ==
+               {:error, {:invalid_option, :plugin_config}}
+    end
+
+    assert reject(
+             plugins: [Test.Provider, ConfigHook],
+             plugin_config: %{hook_limit: 0}
+           ) == {:error, {:invalid_hook_limit, ConfigHook}}
+
+    core_a = unique_name()
+    core_b = unique_name()
+
+    start_supervised!(
+      {Core,
+       name: core_a,
+       plugins: [ConfigProvider, ConfigHook],
+       plugin_config: %{provider_ids: ["alpha"], hook_limit: 1_500, explicit_nil: nil}},
+      id: core_a
+    )
+
+    start_supervised!(
+      {Core,
+       name: core_b,
+       plugins: [ConfigProvider],
+       plugin_config: %{provider_ids: ["beta"], hook_limit: 2_500}},
+      id: core_b
+    )
+
+    assert Helyx.Provider.find(core_a, "alpha") == {:ok, ConfigProvider}
+    assert Helyx.Provider.find(core_a, "beta") == {:error, {:unknown_provider, "beta"}}
+    assert Helyx.Provider.find(core_b, "beta") == {:ok, ConfigProvider}
+    assert Core.provider_ids_for(core_a, ConfigProvider) == ["alpha"]
+    assert Core.hooks(core_a) == %{before_tool: [{ConfigHook, 1_500}]}
+
+    # Explicit nil is stored and distinguishable from unset (:error).
+    assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
+    assert Core.fetch_plugin_config(core_a, :missing) == :error
+    assert Core.plugin_config(core_a, :missing, :fallback) == :fallback
+    assert Core.plugin_config(core_a, :explicit_nil, :fallback) == nil
+
+    # enable_plugins/2 passes the Core's plugin_config to newly enabled hooks.
+    assert :ok = Core.enable_plugins(core_b, [ConfigHook])
+    assert Core.hooks(core_b) == %{before_tool: [{ConfigHook, 2_500}]}
+
+    # Survives both Sessions Registry restart and PluginState restart.
+    registry = Core.sessions_registry(core_a)
+    :ok = Supervisor.terminate_child(core_a, registry)
+    {:ok, _} = Supervisor.restart_child(core_a, registry)
+    assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
+
+    :ok = Supervisor.terminate_child(core_a, Helyx.Core.PluginState)
+    assert_raise ArgumentError, fn -> Core.fetch_plugin_config(core_a, :explicit_nil) end
+    {:ok, _} = Supervisor.restart_child(core_a, Helyx.Core.PluginState)
+    assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
+    assert Core.plugin_config(core_a, :hook_limit) == 1_500
+
+    assert_raise ArgumentError, fn -> Core.fetch_plugin_config(:"#{core_a}_gone", :a) end
+
+    # An uninitialized ETS table (without :state) raises rather than returning :error.
+    uninit = unique_name()
+    :ets.new(Helyx.Core.PluginState.table_name(uninit), [:named_table, :public, :set])
+    assert_raise ArgumentError, fn -> Core.fetch_plugin_config(uninit, :a) end
+  end
 end

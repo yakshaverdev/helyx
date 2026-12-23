@@ -224,8 +224,9 @@ defmodule Helyx.Product.Scaffold do
     # Containment + boundary-only approval default (Helyx.Hook.Approval):
     # reversible in-repo tools run freely while outside-repo edits are denied
     # and outside-repo bash prompts. Tighten with explicit `rules:` or
-    # `default: :ask` as needed.
-    config :helyx_plugins, :approval_hook,
+    # `default: :ask` as needed. Scoped to this product's Core via
+    # `plugin_config:` so it never leaks to other Cores in the same VM.
+    config :#{p.name}, :approval_hook,
       default: :allow,
       repo_root: Path.expand("..", __DIR__),
       bash_outside_repo: :ask
@@ -313,11 +314,62 @@ defmodule Helyx.Product.Scaffold do
         end
       end
 
+      @doc "The per-Core plugin configuration of `#{p.mod}.Core`."
+      @spec plugin_config() :: %{atom() => term()}
+      def plugin_config do
+        %{
+          approval_hook: resolved_approval_config(),
+          product_tool: resolved_product_tool_config()
+        }
+      end
+
       @doc "The options of `#{p.mod}.Core`."
       @spec core_opts([module()]) :: keyword()
       def core_opts(plugins \\\\ plugins()) do
         dir = Application.get_env(:#{p.name}, :data_dir, Path.join(@root, ".helyx/data"))
-        [name: #{p.mod}.Core, plugins: plugins, sessions_dir: dir]
+
+        [
+          name: #{p.mod}.Core,
+          plugins: plugins,
+          sessions_dir: dir,
+          plugin_config: plugin_config()
+        ]
+      end
+
+      defp resolved_approval_config do
+        configured =
+          case Application.fetch_env(:#{p.name}, :approval_hook) do
+            {:ok, value} -> {:ok, value}
+            :error -> Application.fetch_env(:helyx_plugins, :approval_hook)
+          end
+
+        case configured do
+          :error ->
+            approval_config()
+
+          {:ok, nil} ->
+            approval_config()
+
+          {:ok, current} when is_list(current) ->
+            if Keyword.keyword?(current) and not Keyword.has_key?(current, :repo_root) do
+              Keyword.merge([repo_root: @root, bash_outside_repo: :ask], current)
+            else
+              current
+            end
+
+          {:ok, invalid} ->
+            invalid
+        end
+      end
+
+      defp resolved_product_tool_config do
+        current = Application.get_env(:helyx_plugins, :product_tool)
+
+        if Keyword.keyword?(current) and Keyword.has_key?(current, :supervisor) do
+          current
+        else
+          [supervisor: #{p.mod}.ProductSupervisor, root: @root]
+        end
       end
 
       defp listener_port(supervisor, child_id) do
@@ -344,9 +396,6 @@ defmodule Helyx.Product.Scaffold do
         token =
           Application.get_env(:#{p.name}, :server_token) ||
             Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
-
-        ensure_approval_guard()
-        ensure_product_tool()
 
         children = [
           %{id: #{p.mod}.Core, type: :supervisor, start: {__MODULE__, :start_core, []}},
@@ -417,7 +466,7 @@ defmodule Helyx.Product.Scaffold do
 
       defp start_candidate_core(candidate) do
         with :ok <- check_product_plugins(#{p.mod}.product_plugins()),
-             :ok <- Helyx.ProductSupervisor.validate_plugins(candidate) do
+             :ok <- Helyx.ProductSupervisor.validate_plugins(candidate, #{p.mod}.plugin_config()) do
           Helyx.Core.start_link(#{p.mod}.core_opts(candidate))
         end
       end
@@ -437,39 +486,6 @@ defmodule Helyx.Product.Scaffold do
         do: already_started_error?(reason)
 
       defp already_started_error?(_other), do: false
-
-      defp ensure_approval_guard do
-        case Application.get_env(:helyx_plugins, :approval_hook) do
-          nil ->
-            Application.put_env(:helyx_plugins, :approval_hook, #{p.mod}.approval_config())
-
-          current when is_list(current) ->
-            if Keyword.keyword?(current) and not Keyword.has_key?(current, :repo_root) do
-              Application.put_env(
-                :helyx_plugins,
-                :approval_hook,
-                Keyword.merge(
-                  [repo_root: #{p.mod}.root(), bash_outside_repo: :ask],
-                  current
-                )
-              )
-            end
-
-          _invalid ->
-            :ok
-        end
-      end
-
-      defp ensure_product_tool do
-        current = Application.get_env(:helyx_plugins, :product_tool)
-
-        if not Keyword.keyword?(current) or not Keyword.has_key?(current, :supervisor) do
-          Application.put_env(:helyx_plugins, :product_tool,
-            supervisor: #{p.mod}.ProductSupervisor,
-            root: #{p.mod}.root()
-          )
-        end
-      end
     end
     """
   end

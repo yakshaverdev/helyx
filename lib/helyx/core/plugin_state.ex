@@ -12,15 +12,16 @@ defmodule Helyx.Core.PluginState do
           all_plugins: [module()],
           plugins: %{module() => [module()]},
           provider_ids: %{String.t() => module()},
+          provider_ids_by_module: %{module() => [String.t()]},
           limit_providers: [module()],
           native_tool_providers: [module()],
           hooks: %{Helyx.Hook.point() => [{module(), pos_integer()}]},
           disabled_plugins: MapSet.t(module())
         }
 
-  @spec start_link({Helyx.Core.name(), snapshot()}) :: GenServer.on_start()
-  def start_link({core, initial}) do
-    GenServer.start_link(__MODULE__, {core, initial}, name: server_name(core))
+  @spec start_link({Helyx.Core.name(), snapshot(), %{atom() => term()}}) :: GenServer.on_start()
+  def start_link({core, initial, plugin_config}) do
+    GenServer.start_link(__MODULE__, {core, initial, plugin_config}, name: server_name(core))
   end
 
   @spec snapshot!(Helyx.Core.name()) :: snapshot()
@@ -28,17 +29,28 @@ defmodule Helyx.Core.PluginState do
     :ets.lookup_element(table_name(core), :state, 2)
   end
 
-  @spec disable_plugins(Helyx.Core.name(), [module()]) :: :ok
-  def disable_plugins(core, modules) do
-    GenServer.call(server_name(core), {:disable_plugins, modules}, :infinity)
-  catch
-    :exit, {:noproc, _} ->
+  @spec fetch_plugin_config(Helyx.Core.name(), atom()) :: {:ok, term()} | :error
+  def fetch_plugin_config(core, key) when is_atom(core) and is_atom(key) do
+    tid = :ets.whereis(table_name(core))
+
+    if tid == :undefined or not :ets.member(tid, :state) do
       raise ArgumentError, "the Core #{inspect(core)} is not running"
+    end
+
+    case :ets.lookup(tid, {:plugin_config, key}) do
+      [{_, value}] -> {:ok, value}
+      [] -> :error
+    end
   end
 
+  @spec disable_plugins(Helyx.Core.name(), [module()]) :: :ok
+  def disable_plugins(core, modules), do: call_server(core, {:disable_plugins, modules})
+
   @spec enable_plugins(Helyx.Core.name(), [module()]) :: :ok | {:error, term()}
-  def enable_plugins(core, modules) do
-    GenServer.call(server_name(core), {:enable_plugins, modules}, :infinity)
+  def enable_plugins(core, modules), do: call_server(core, {:enable_plugins, modules})
+
+  defp call_server(core, message) do
+    GenServer.call(server_name(core), message, :infinity)
   catch
     :exit, {:noproc, _} ->
       raise ArgumentError, "the Core #{inspect(core)} is not running"
@@ -51,7 +63,7 @@ defmodule Helyx.Core.PluginState do
   def table_name(core), do: Module.concat(core, PluginTable)
 
   @impl true
-  def init({core, initial}) do
+  def init({core, initial, plugin_config}) do
     table =
       :ets.new(table_name(core), [
         :named_table,
@@ -60,8 +72,11 @@ defmodule Helyx.Core.PluginState do
         read_concurrency: true
       ])
 
+    entries = for {key, value} <- plugin_config, do: {{:plugin_config, key}, value}
+    if entries != [], do: :ets.insert(table, entries)
+    # Insert :state last so concurrent readers never observe an uninitialized config table.
     :ets.insert(table, {:state, initial})
-    {:ok, %{core: core, table: table, snapshot: initial}}
+    {:ok, %{core: core, table: table, snapshot: initial, plugin_config: plugin_config}}
   end
 
   @impl true
@@ -79,7 +94,14 @@ defmodule Helyx.Core.PluginState do
     all_plugins = Enum.uniq(state.snapshot.all_plugins ++ missing)
     active = Enum.reject(all_plugins, &MapSet.member?(next_disabled, &1))
 
-    case rebuild_snapshot(state.snapshot, all_plugins, active, missing, next_disabled) do
+    case rebuild_snapshot(
+           state.snapshot,
+           all_plugins,
+           active,
+           missing,
+           next_disabled,
+           state.plugin_config
+         ) do
       {:ok, snapshot} ->
         :ets.insert(state.table, {:state, snapshot})
         notify_sessions(state.core, :refresh_plugins)
@@ -90,14 +112,14 @@ defmodule Helyx.Core.PluginState do
     end
   end
 
-  defp rebuild_snapshot(snapshot, all_plugins, active, missing, disabled) do
+  defp rebuild_snapshot(snapshot, all_plugins, active, missing, disabled, plugin_config) do
     with {:ok, table} <- Helyx.Core.Plugins.resolve(active),
          :ok <- check_no_child_spec(missing),
          providers = Map.get(table, Helyx.Provider, []),
-         {:ok, ids} <- Helyx.Core.Plugins.provider_ids(providers),
+         {:ok, ids, ids_by_mod} <- Helyx.Core.Plugins.provider_ids(providers, plugin_config),
          {:ok, limited} <- Helyx.Core.Plugins.limit_providers(providers),
          {:ok, native_tools} <- Helyx.Core.Plugins.native_tool_providers(providers),
-         {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])),
+         {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, []), plugin_config),
          :ok <- Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, [])) do
       {:ok,
        %{
@@ -105,6 +127,7 @@ defmodule Helyx.Core.PluginState do
          | all_plugins: all_plugins,
            plugins: table,
            provider_ids: ids,
+           provider_ids_by_module: ids_by_mod,
            limit_providers: limited,
            native_tool_providers: native_tools,
            hooks: hooks,

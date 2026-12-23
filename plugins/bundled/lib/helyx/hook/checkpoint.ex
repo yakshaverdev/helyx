@@ -9,7 +9,8 @@ defmodule Helyx.Hook.Checkpoint do
   that fails, change nothing.
 
   After capturing a checkpoint, older checkpoints for the session are pruned
-  to keep at most `:max_checkpoints` (configured via
+  to keep at most `:max_checkpoints` (configured via Core's `plugin_config:`
+  key `:checkpoint_hook`, falling back to
   `Application.get_env(:helyx_plugins, :checkpoint_hook, [])`, default
   #{@default_max_checkpoints}; set `:max_checkpoints` to `nil` or `:infinity`
   to disable pruning).
@@ -39,5 +40,5 @@ defmodule Helyx.Hook.Checkpoint do
 
   def before_settle(_settle, _opts), do: :settle
 
-  defp env, do: Application.get_env(:helyx_plugins, :checkpoint_hook, [])
+  defp env, do: Helyx.PluginConfig.get(Helyx.PluginConfig.current_core(), :checkpoint_hook, [])
 end

@@ -69,23 +69,25 @@ defmodule Helyx.Hook.Notify do
   end
 
   defp env do
-    case Application.fetch_env(:helyx_plugins, :notify_hook) do
-      :error -> if default_push = default_push(), do: [push: default_push], else: nil
-      {:ok, [_ | _] = opts} -> put_default_push(opts)
+    core = Helyx.PluginConfig.current_core()
+
+    case Helyx.PluginConfig.fetch(core, :notify_hook) do
+      :error -> if default_push = default_push(core), do: [push: default_push], else: nil
+      {:ok, [_ | _] = opts} -> put_default_push(opts, core)
       {:ok, other} -> other
     end
   end
 
-  defp put_default_push(opts) do
+  defp put_default_push(opts, core) do
     if Keyword.keyword?(opts) and not Keyword.has_key?(opts, :push) do
-      if default_push = default_push(), do: Keyword.put(opts, :push, default_push), else: opts
+      if default_push = default_push(core), do: Keyword.put(opts, :push, default_push), else: opts
     else
       opts
     end
   end
 
-  defp default_push do
-    case Application.get_env(:helyx_plugins, :notify_hook_push) do
+  defp default_push(core) do
+    case Helyx.PluginConfig.get(core, :notify_hook_push) do
       name when is_atom(name) and name != nil -> if Process.whereis(name), do: name
       {:via, _, _} = via -> if via_running?(via), do: via
       pid when is_pid(pid) -> if Process.alive?(pid), do: pid

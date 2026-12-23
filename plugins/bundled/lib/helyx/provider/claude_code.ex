@@ -38,11 +38,12 @@ defmodule Helyx.Provider.ClaudeCode do
   defdelegate release(handles, mode, deadline), to: HarnessIO
 
   @doc false
-  def status, do: HarnessIO.status("claude", "anthropic", {~w(low medium high max), "high"})
+  def status(opts \\ []),
+    do: HarnessIO.status("claude", "anthropic", {~w(low medium high max), "high"}, opts[:core])
 
   @impl true
   def init(model, tools, opts) do
-    with {:ok, info} <- ModelInfo.lookup(id(), "anthropic", model),
+    with {:ok, info} <- ModelInfo.lookup_for(opts[:core], id(), "anthropic", model),
          {:ok, options, resume} <- Program.resume(opts, tools),
          {:ok, exe} <- HarnessIO.find("claude") do
       state = %State{

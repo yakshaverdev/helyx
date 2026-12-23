@@ -110,13 +110,13 @@ defmodule Helyx.ProductSupervisor do
   Validates a candidate plugin list against `Helyx.Core`'s plugin rules
   without starting Core, catching exceptions or exits from plugin callbacks.
   """
-  @spec validate_plugins([module()]) :: :ok | {:error, term()}
-  def validate_plugins(plugins) do
+  @spec validate_plugins([module()], %{atom() => term()}) :: :ok | {:error, term()}
+  def validate_plugins(plugins, plugin_config \\ %{}) do
     with {:ok, table} <- Helyx.Core.Plugins.resolve(plugins),
          {:ok, providers} <- check_providers(table),
-         {:ok, _ids} <- Helyx.Core.Plugins.provider_ids(providers),
+         {:ok, _ids, _by_mod} <- Helyx.Core.Plugins.provider_ids(providers, plugin_config),
          {:ok, _limited} <- Helyx.Core.Plugins.limit_providers(providers),
-         {:ok, _hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, [])),
+         {:ok, _hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, []), plugin_config),
          tools = Map.get(table, Helyx.Tool, []),
          :ok <- Helyx.Core.Plugins.tools(tools) do
       check_tool_specs(tools)

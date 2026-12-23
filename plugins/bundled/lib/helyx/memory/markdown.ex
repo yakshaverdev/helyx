@@ -304,7 +304,7 @@ defmodule Helyx.Memory.Markdown do
   end
 
   defp dir(opts) do
-    opts[:dir] || Application.get_env(:helyx_plugins, :memory_markdown_dir) ||
+    opts[:dir] || Helyx.PluginConfig.get(opts[:core], :memory_markdown_dir) ||
       Path.join(System.user_home!(), ".helyx/memory")
   end
 
@@ -324,7 +324,9 @@ defmodule Helyx.Memory.Markdown do
   end
 
   @impl Helyx.Tool
-  def run(%{"text" => text}, _cwd) when is_binary(text), do: write_note(text, dir([]))
+  def run(%{"text" => text}, _cwd) when is_binary(text),
+    do: write_note(text, dir(core: Helyx.PluginConfig.current_core()))
+
   def run(_args, _cwd), do: {:error, "text must be a string"}
 
   @doc false

@@ -5,9 +5,10 @@ defmodule Helyx.Provider.OpenAI do
   `Helyx.Provider.OpenAI.Endpoint`, and its id is the prefix of the model
   ref.
 
-  Registered as a plugin, this module serves every endpoint of the
-  `:openai_endpoints` application env of `:helyx_plugins`, a list of
-  keyword lists, read once by Core at start:
+  Registered as a plugin, this module serves every endpoint of
+  `:openai_endpoints` (from Core's `plugin_config:`, falling back to the
+  `:helyx_plugins` application env), a list of keyword lists, read once by Core
+  at start:
 
       config :helyx_plugins, :openai_endpoints, [
         [id: "openai", base_url: "https://api.openai.com/v1", key_env: "OPENAI_API_KEY"],
@@ -63,15 +64,20 @@ defmodule Helyx.Provider.OpenAI do
         do: Helyx.Provider.OpenAI.stream(@helyx_endpoint, model, context, opts)
 
       @doc false
-      def status, do: Helyx.Provider.OpenAI.endpoint_status(@helyx_endpoint)
+      def status(opts \\ []),
+        do: Helyx.Provider.OpenAI.endpoint_status(@helyx_endpoint, Keyword.get(opts, :core))
     end
   end
 
   @doc "The configured endpoints, checked; a bad entry raises `ArgumentError`."
-  @spec endpoints() :: [Endpoint.t()]
-  def endpoints do
-    entries = Application.get_env(:helyx_plugins, :openai_endpoints, @default_endpoints)
+  @spec endpoints(Helyx.Core.name() | nil) :: [Endpoint.t()]
+  def endpoints(core \\ nil) when is_atom(core) do
+    core
+    |> Helyx.PluginConfig.get(:openai_endpoints, @default_endpoints)
+    |> check_endpoints()
+  end
 
+  defp check_endpoints(entries) do
     unless is_list(entries),
       do: raise(ArgumentError, "bad :openai_endpoints: #{inspect(entries)}")
 
@@ -89,26 +95,41 @@ defmodule Helyx.Provider.OpenAI do
   def ids, do: Enum.map(endpoints(), & &1.id)
 
   @impl Helyx.Provider
+  def ids(config) when is_map(config) do
+    config
+    |> Helyx.PluginConfig.from_map(:openai_endpoints, @default_endpoints)
+    |> check_endpoints()
+    |> Enum.map(& &1.id)
+  end
+
+  @impl Helyx.Provider
   def max_output_tokens?, do: true
 
   @impl Helyx.Provider.Loop
   def stream(model, context, opts) do
     id = Keyword.fetch!(opts, :provider_id)
+    core = Keyword.get(opts, :core)
 
-    case Enum.find(endpoints(), &(&1.id == id)) do
+    case Enum.find(endpoints(core), &(&1.id == id)) do
       nil -> {:error, {:unknown_provider, id}}
       endpoint -> stream(endpoint, model, context, opts)
     end
   end
 
   @doc false
-  @spec status(String.t()) :: %{
+  @spec status(String.t(), Helyx.Core.name() | nil) :: %{
+          optional(:reason) => :unavailable,
           kind: :api,
           available: boolean(),
           models: [String.t()],
           model_info: [map()]
         }
-  def status(id), do: endpoints() |> Enum.find(&(&1.id == id)) |> endpoint_status()
+  def status(id, core \\ nil) do
+    case Enum.find(endpoints(core), &(&1.id == id)) do
+      nil -> %{kind: :api, available: false, models: [], model_info: [], reason: :unavailable}
+      endpoint -> endpoint_status(endpoint, core)
+    end
+  end
 
   @chunk_idle_ms 120_000
   @max_key_bytes 4_096
@@ -117,8 +138,10 @@ defmodule Helyx.Provider.OpenAI do
   @spec stream(Endpoint.t(), String.t(), Helyx.Context.t(), keyword()) ::
           {:ok, Enumerable.t()} | {:error, term()}
   def stream(endpoint, model, context, opts) do
-    with {:ok, info} <- Helyx.ModelInfo.lookup(endpoint.id, endpoint.catalog, model),
-         {:ok, req_options} <- req_options(),
+    core = Keyword.get(opts, :core)
+
+    with {:ok, info} <- Helyx.ModelInfo.lookup_for(core, endpoint.id, endpoint.catalog, model),
+         {:ok, req_options} <- req_options(core),
          {:ok, key} <- key(endpoint.key_env) do
       request = request(endpoint, model, context, opts, key, req_options)
       mask = mask(key)
@@ -130,14 +153,14 @@ defmodule Helyx.Provider.OpenAI do
 
   # The chat completions request sends no reasoning effort, so no model has effort levels.
   @doc false
-  @spec endpoint_status(Endpoint.t()) :: %{
+  @spec endpoint_status(Endpoint.t(), Helyx.Core.name() | nil) :: %{
           kind: :api,
           available: boolean(),
           models: [String.t()],
           model_info: [map()]
         }
-  def endpoint_status(endpoint) do
-    models = Helyx.ModelInfo.Catalog.entries(endpoint.catalog)
+  def endpoint_status(endpoint, core \\ nil) do
+    models = Helyx.ModelInfo.Catalog.entries(endpoint.catalog, core)
 
     %{
       kind: :api,
@@ -180,8 +203,8 @@ defmodule Helyx.Provider.OpenAI do
   defp key?(key),
     do: byte_size(key) <= @max_key_bytes and key =~ ~r/\A[A-Za-z0-9\-._~+\/]+=*\z/
 
-  defp req_options do
-    options = Application.get_env(:helyx_plugins, :openai_req_options, [])
+  defp req_options(core) do
+    options = Helyx.PluginConfig.get(core, :openai_req_options, [])
 
     if Keyword.keyword?(options),
       do: {:ok, options},

@@ -57,7 +57,7 @@ defmodule Helyx.Compaction.Summary do
   defp triggered(trigger, context, sent, summary, opts) do
     tokens = estimate(context, sent, summary)
 
-    case {trigger, window(context.messages, opts[:model])} do
+    case {trigger, window(context.messages, opts[:model], opts[:core])} do
       {:manual, nil} -> {:error, @unknown_window}
       {:auto, nil} -> sent
       {:auto, window} when tokens <= window - min(@reserve_tokens, window) -> sent
@@ -169,17 +169,17 @@ defmodule Helyx.Compaction.Summary do
   defp size(%Context{system: system, messages: messages}),
     do: div(byte_size(system || "") + Enum.sum_by(messages, &Message.bytes/1), 4)
 
-  defp window(messages, %ModelRef{} = model) do
+  defp window(messages, %ModelRef{} = model, core) do
     ref = ModelRef.to_string(model)
 
     Enum.find_value(Enum.reverse(messages), fn
       %Message{model: ^ref, usage: %Helyx.Usage{context_window: window}} -> window
       _message -> nil
-    end) || catalog_window(model)
+    end) || catalog_window(model, core)
   end
 
-  defp catalog_window(model) do
-    case Helyx.ModelInfo.lookup(model.provider, nil, model.model) do
+  defp catalog_window(model, core) do
+    case Helyx.ModelInfo.lookup_for(core, model.provider, nil, model.model) do
       {:ok, info} -> info.context_window
       {:error, _reason} -> nil
     end

@@ -66,21 +66,30 @@ defmodule Helyx.Core.Plugins do
   defp not_a_plugin({plugin, []}), do: {:not_a_plugin, plugin}
   defp not_a_plugin(_implemented), do: nil
 
-  @doc "Maps each provider id to its plugin, after one call of `ids/0` or `id/0` of each provider."
-  @spec provider_ids([module()]) :: {:ok, %{String.t() => module()}} | {:error, term()}
-  def provider_ids(providers) do
-    pairs = for plugin <- providers, id <- checked_ids(plugin), do: {id, plugin}
+  @doc "Maps each provider id to its plugin and each plugin to its ordered ids, after one call of `ids/1`, `ids/0`, or `id/0`."
+  @spec provider_ids([module()], %{atom() => term()}) ::
+          {:ok, %{String.t() => module()}, %{module() => [String.t()]}} | {:error, term()}
+  def provider_ids(providers, plugin_config) do
+    pairs = for plugin <- providers, id <- checked_ids(plugin, plugin_config), do: {id, plugin}
 
-    Enum.reduce_while(pairs, {:ok, %{}}, fn
+    pairs
+    |> Enum.reduce_while({:ok, %{}, %{}}, fn
       {:error, plugin}, _acc ->
         {:halt, {:error, {:invalid_provider_id, plugin}}}
 
-      {id, plugin}, {:ok, ids} when is_map_key(ids, id) ->
+      {id, plugin}, {:ok, ids, _by_mod} when is_map_key(ids, id) ->
         {:halt, {:error, {:duplicate_provider_id, id, [ids[id], plugin]}}}
 
-      {id, plugin}, {:ok, ids} ->
-        {:cont, {:ok, Map.put(ids, id, plugin)}}
+      {id, plugin}, {:ok, ids, by_mod} ->
+        {:cont, {:ok, Map.put(ids, id, plugin), Map.update(by_mod, plugin, [id], &[id | &1])}}
     end)
+    |> case do
+      {:ok, ids, by_mod} ->
+        {:ok, ids, Map.new(by_mod, fn {mod, list} -> {mod, Enum.reverse(list)} end)}
+
+      error ->
+        error
+    end
   end
 
   @spec limit_providers([module()]) ::
@@ -109,13 +118,13 @@ defmodule Helyx.Core.Plugins do
   end
 
   @doc "The hook modules of each point with their limits, in plugin order."
-  @spec hooks([module()]) ::
+  @spec hooks([module()], %{atom() => term()}) ::
           {:ok, %{Helyx.Hook.point() => [{module(), pos_integer()}]}}
           | {:error, {:no_hook_point | :invalid_hook_limit | :invalid_hook_name, module()}}
-  def hooks(plugins) do
+  def hooks(plugins, plugin_config) do
     checked =
       Enum.reduce_while(plugins, {:ok, []}, fn plugin, {:ok, acc} ->
-        case hook_limits(plugin) do
+        case hook_limits(plugin, plugin_config) do
           {:ok, limits} ->
             {:cont, {:ok, acc ++ for({point, ms} <- limits, do: {point, {plugin, ms}})}}
 
@@ -128,9 +137,9 @@ defmodule Helyx.Core.Plugins do
          do: {:ok, Enum.group_by(pairs, &elem(&1, 0), &elem(&1, 1))}
   end
 
-  defp hook_limits(plugin) do
+  defp hook_limits(plugin, plugin_config) do
     points = Enum.filter(Helyx.Hook.points(), &function_exported?(plugin, &1, 1))
-    limits = for point <- points, do: {point, limit(plugin, point)}
+    limits = for point <- points, do: {point, limit(plugin, point, plugin_config)}
 
     cond do
       points == [] -> {:error, {:no_hook_point, plugin}}
@@ -142,8 +151,13 @@ defmodule Helyx.Core.Plugins do
 
   defp name?(plugin), do: Helyx.Message.origin?(Helyx.Message.hook_origin(plugin))
 
-  defp limit(plugin, point),
-    do: if(function_exported?(plugin, :limit, 1), do: plugin.limit(point))
+  defp limit(plugin, point, plugin_config) do
+    cond do
+      function_exported?(plugin, :limit, 2) -> plugin.limit(point, plugin_config)
+      function_exported?(plugin, :limit, 1) -> plugin.limit(point)
+      true -> nil
+    end
+  end
 
   defp limit?(ms), do: is_integer(ms) and ms in 1..Helyx.Hook.max_limit_ms()//1
 
@@ -166,9 +180,14 @@ defmodule Helyx.Core.Plugins do
       )
   end
 
-  # A bad id list maps to `:error`, which `provider_ids/1` refuses with the plugin.
-  defp checked_ids(plugin) do
-    ids = if function_exported?(plugin, :ids, 0), do: plugin.ids(), else: [plugin.id()]
+  # A bad id list maps to `:error`, which `provider_ids/2` refuses with the plugin.
+  defp checked_ids(plugin, plugin_config) do
+    ids =
+      cond do
+        function_exported?(plugin, :ids, 1) -> plugin.ids(plugin_config)
+        function_exported?(plugin, :ids, 0) -> plugin.ids()
+        true -> [plugin.id()]
+      end
 
     if is_list(ids) and ids != [] and Enum.all?(ids, &is_binary/1),
       do: ids,

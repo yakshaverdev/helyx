@@ -84,19 +84,21 @@ defmodule Helyx.Transport.WebSocket.Extension do
 
   @doc false
   def advertised(%{extensions: %{names: names}} = state) do
+    core = Map.get(state, :core)
+
     builtin =
       [
         if(state.mobile != nil, do: "mobile"),
         if(state.push != nil, do: "push"),
-        if(voice_configured?(), do: "voice")
+        if(voice_configured?(core), do: "voice")
       ]
       |> Enum.reject(&is_nil/1)
 
     if builtin == [], do: names, else: Enum.sort(builtin ++ names)
   end
 
-  defp voice_configured? do
-    opts = Application.get_env(:helyx_plugins, :voice, [])
+  defp voice_configured?(core) do
+    opts = Helyx.PluginConfig.get(core, :voice, [])
 
     Keyword.keyword?(opts) and
       (Keyword.has_key?(opts, :transcriber) or Keyword.has_key?(opts, :synthesizer))

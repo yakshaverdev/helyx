@@ -93,7 +93,7 @@ defmodule Helyx.Coordinator.DelegateWatcher do
     case Session.subscribe(child(watch), tail: 1, attends: false) do
       {:ok, _snapshot, ref} ->
         send(caller, {tag, :ok})
-        until = System.monotonic_time(:millisecond) + max_ms()
+        until = System.monotonic_time(:millisecond) + max_ms(watch.core)
         loop(%{watch | ref: ref, until: until})
 
       {:error, reason} ->
@@ -101,8 +101,8 @@ defmodule Helyx.Coordinator.DelegateWatcher do
     end
   end
 
-  defp max_ms do
-    case Application.get_env(:helyx_plugins, :delegate_watch_ms, @default_max_ms) do
+  defp max_ms(core) do
+    case Helyx.PluginConfig.get(core, :delegate_watch_ms, @default_max_ms) do
       ms when is_integer(ms) and ms > 0 -> ms
       _ -> @default_max_ms
     end
@@ -167,7 +167,7 @@ defmodule Helyx.Coordinator.DelegateWatcher do
     notify(
       watch,
       "waiting",
-      "the task still runs after #{div(max_ms(), 1_000)} s and is no longer watched; " <>
+      "the task still runs after #{div(max_ms(watch.core), 1_000)} s and is no longer watched; " <>
         "follow it with session_wait or session_read"
     )
   end

@@ -14,9 +14,10 @@ defmodule CodingAgent.Serve do
 
   The Hub, push server, and mobile bundles run under the registered names
   `CodingAgent.Hub`, `CodingAgent.Push`, and `CodingAgent.MobileBundle`.
-  `CodingAgent.Application` wires `CodingAgent.Hub` for `Helyx.Coordinator`
-  and `CodingAgent.Push` for `Helyx.Hook.Notify` while it runs unless
-  `:notify_hook` already names a `:push` or is disabled.
+  `CodingAgent.Serve` passes `CodingAgent.Hub` (for `Helyx.Coordinator`) and
+  `CodingAgent.Push` (for `Helyx.Hook.Notify`) through `Helyx.Core`'s per-Core
+  `plugin_config:` without mutating global application env, leaving explicit
+  caller overrides untouched.
 
   Auxiliary services (`CodingAgent.Node.Registry` when enabled, `Helyx.Push`,
   and `Helyx.MobileBundle`) run under a `:one_for_one` supervisor so a crash
@@ -363,11 +364,27 @@ defmodule CodingAgent.Serve do
     with {:error, reason} <-
            Helyx.Core.start_link(
              plugins: CodingAgent.plugins(),
+             plugin_config: plugin_config(),
              sessions_dir: dir,
              model: Keyword.fetch!(opts, :model),
              idle_stop_ms: idle_stop_ms()
            ),
          do: {:error, CodingAgent.error_text(reason)}
+  end
+
+  defp plugin_config do
+    hubs =
+      case Application.get_env(:helyx_plugins, :coordinator_hubs, %{}) do
+        %{} = map -> Map.put_new(map, Helyx.Core, @hub_name)
+        other -> other
+      end
+
+    config = %{coordinator_hubs: hubs}
+
+    case Application.fetch_env(:helyx_plugins, :notify_hook_push) do
+      :error -> Map.put(config, :notify_hook_push, @push_name)
+      {:ok, _} -> config
+    end
   end
 
   defp listen(lock, parts, dir, opts, token, authority, tls) do

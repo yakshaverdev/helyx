@@ -39,7 +39,8 @@ defmodule Helyx.Sandbox do
   `Helyx.Tool.Bash` uses `Helyx.Sandbox` — hook commands, MCP server launches,
   and harness-native tools are not wrapped.
 
-  Configured via `Application.get_env(:helyx_plugins, :bash_sandbox, :auto)`:
+  Configured via Core's `plugin_config:` key `:bash_sandbox` (falling back to
+  `Application.get_env(:helyx_plugins, :bash_sandbox, :auto)`):
 
   - `:auto` (default) — sandbox when available on the host OS, otherwise log one
     warning per VM and fall back to running unsandboxed.
@@ -125,9 +126,11 @@ defmodule Helyx.Sandbox do
   Returns `true` when `:bash_sandbox` is enabled and a working native OS
   sandbox is available on this host.
   """
-  @spec active?() :: boolean()
-  def active? do
-    case Application.get_env(:helyx_plugins, :bash_sandbox, :auto) do
+  @spec active?(Helyx.Core.name() | nil) :: boolean()
+  def active?(core \\ nil) do
+    core = core || Helyx.PluginConfig.current_core()
+
+    case Helyx.PluginConfig.get(core, :bash_sandbox, :auto) do
       :off -> false
       opts when is_list(opts) -> Keyword.get(opts, :enabled, true) != false and available?()
       _other -> available?()
@@ -389,8 +392,12 @@ defmodule Helyx.Sandbox do
   end
 
   defp merge_config(opts) do
+    core =
+      if(Keyword.keyword?(opts), do: Keyword.get(opts, :core), else: nil) ||
+        Helyx.PluginConfig.current_core()
+
     with {:ok, base} <-
-           normalize_config(Application.get_env(:helyx_plugins, :bash_sandbox, :auto)),
+           normalize_config(Helyx.PluginConfig.get(core, :bash_sandbox, :auto)),
          {:ok, override} <- normalize_opts(opts) do
       merged =
         Keyword.merge(base, override, fn
@@ -964,14 +971,16 @@ defmodule Helyx.Sandbox do
   end
 
   defp resolve_write_root(cwd_exp, opts) do
+    core = Keyword.get(opts, :core) || Helyx.PluginConfig.current_core()
+
     non_empty(Keyword.get(opts, :repo_root)) ||
-      approval_repo_root() ||
+      approval_repo_root(core) ||
       non_empty(Keyword.get(opts, :default_root)) ||
       cwd_exp
   end
 
-  defp approval_repo_root do
-    with env when is_list(env) <- Application.get_env(:helyx_plugins, :approval_hook),
+  defp approval_repo_root(core) do
+    with env when is_list(env) <- Helyx.PluginConfig.get(core, :approval_hook),
          true <- Keyword.keyword?(env),
          root when is_binary(root) and root != "" <- Keyword.get(env, :repo_root) do
       root

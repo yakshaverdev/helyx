@@ -318,8 +318,10 @@ defmodule Helyx.Worktree do
   end
 
   defp root(opts) do
+    core = Keyword.get(opts, :core) || Helyx.PluginConfig.current_core()
+
     Keyword.get(opts, :root) ||
-      Application.get_env(:helyx_plugins, :worktree_root) ||
+      Helyx.PluginConfig.get(core, :worktree_root) ||
       Path.join(System.user_home!(), ".helyx/worktrees")
   end
 

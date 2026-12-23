@@ -28,10 +28,10 @@ defmodule Helyx.Tool.MCP.Config do
   @kept_bytes 43
 
   @doc false
-  @spec path() :: Path.t()
-  def path,
+  @spec path(Helyx.Core.name() | nil) :: Path.t()
+  def path(core \\ nil),
     do:
-      Application.get_env(:helyx_plugins, :mcp_config) ||
+      Helyx.PluginConfig.get(core, :mcp_config) ||
         Path.join(System.user_home!(), ".helyx/mcp.json")
 
   @doc false

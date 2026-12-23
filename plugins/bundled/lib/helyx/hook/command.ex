@@ -23,8 +23,11 @@ defmodule Helyx.Hook.Command do
 
   # Return a present `:limit_ms` raw so Core rejects invalid values at startup.
   @impl true
-  def limit(point) do
-    env = env()
+  def limit(point), do: limit(point, %{})
+
+  @impl true
+  def limit(point, config) when is_map(config) do
+    env = Helyx.PluginConfig.from_map(config, :command_hook)
 
     with true <- Keyword.keyword?(env),
          config = env[point],
@@ -48,7 +51,7 @@ defmodule Helyx.Hook.Command do
   @impl true
   defdelegate release(handles, mode, deadline), to: Helyx.Watchdog.Group
 
-  defp env, do: Application.get_env(:helyx_plugins, :command_hook)
+  defp env, do: Helyx.PluginConfig.get(Helyx.PluginConfig.current_core(), :command_hook)
 
   @doc false
   def run(point, input, env) do

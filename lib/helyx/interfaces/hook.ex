@@ -70,14 +70,21 @@ defmodule Helyx.Hook do
 
   @doc """
   The limit of the hook at a point, in ms from 1 to #{@max_limit_ms}. Core
-  reads it once at its start; a bad limit refuses the plugin
+  reads it once at its start (preferring `limit/2` with Core's `plugin_config`
+  when exported, else `limit/1`); a bad limit refuses the plugin
   (`{:invalid_hook_limit, module}`).
   """
   @callback limit(point()) :: pos_integer()
+  @callback limit(point(), config :: %{atom() => term()}) :: pos_integer()
   @callback release(handles :: [term()], mode :: :deliver | :cancel, deadline :: integer()) ::
               [term()]
 
-  @optional_callbacks before_tool: 1, after_tool: 1, before_settle: 1, release: 3
+  @optional_callbacks before_tool: 1,
+                      after_tool: 1,
+                      before_settle: 1,
+                      limit: 1,
+                      limit: 2,
+                      release: 3
 
   @doc false
   def max_limit_ms, do: @max_limit_ms

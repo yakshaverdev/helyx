@@ -170,21 +170,36 @@ defmodule CodingAgent.ServeTest do
     assert Process.whereis(push_name) == p2.push and p2.push != p.push
     assert %{active: "1.0.0"} = Helyx.MobileBundle.status(p2.bundles)
     assert Application.fetch_env(:helyx_plugins, :notify_hook) == :error
+    assert Application.fetch_env(:helyx_plugins, :notify_hook_push) == :error
+    assert Helyx.Core.plugin_config(Helyx.Core, :notify_hook_push) == push_name
 
-    settle = %{session_id: "s1", turn_id: "t1", cwd: dir, stop_reason: :done}
-    notify = fn -> Helyx.Hook.Notify.before_settle(settle) end
-    assert push_targets(notify) == [push_name]
+    {:ok, session} = Helyx.Session.start(Helyx.Core, model: "fake/echo", cwd: dir)
+
+    run_turn = fn ->
+      {:ok, _, _} = Helyx.Session.subscribe(session)
+      :ok = Helyx.Session.prompt(session, "ping")
+      Helyx.Test.Events.collect_until(:turn_end)
+
+      wait_until(fn ->
+        Enum.any?(
+          Helyx.Sessions.list_live(Helyx.Core),
+          &(&1.id == session.id and &1.status == :idle)
+        )
+      end)
+    end
+
+    assert push_targets(run_turn) == [push_name]
     test_pid = self()
 
-    Req.Test.stub(__MODULE__, fn conn ->
+    webhook_plug = fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       send(test_pid, {:webhook_posted, JSON.decode!(body)})
       Req.Test.json(conn, %{})
-    end)
+    end
 
-    user_env = Keyword.put(hook_env, :req_options, plug: {Req.Test, __MODULE__})
+    user_env = Keyword.put(hook_env, :req_options, plug: webhook_plug)
     Application.put_env(:helyx_plugins, :notify_hook, user_env)
-    assert push_targets(notify) == [push_name]
+    assert push_targets(run_turn) == [push_name]
     assert_receive {:webhook_posted, %{"event" => "turn_end"}}
     assert Application.get_env(:helyx_plugins, :notify_hook) == user_env
 
@@ -196,12 +211,15 @@ defmodule CodingAgent.ServeTest do
           {Keyword.put(user_env, :push, nil), []}
         ] do
       Application.put_env(:helyx_plugins, :notify_hook, env)
-      assert push_targets(notify) == expected, "notify_hook: #{inspect(env)}"
+      assert push_targets(run_turn) == expected, "notify_hook: #{inspect(env)}"
     end
 
     Application.delete_env(:helyx_plugins, :notify_hook)
     stop_clean(task)
-    assert Process.whereis(push_name) == nil and push_targets(notify) == []
+    settle = %{session_id: "s1", turn_id: "t1", cwd: dir, stop_reason: :done}
+
+    assert Process.whereis(push_name) == nil and
+             push_targets(fn -> Helyx.Hook.Notify.before_settle(settle) end) == []
   end
 
   test "name collisions on Hub, Push, or MobileBundle fail startup cleanly without side effects",

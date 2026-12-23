@@ -37,7 +37,7 @@ defmodule Helyx.ModelContext.Coordinator do
 
   @impl true
   def build(context, opts) do
-    modes = Helyx.Coordinator.mode_names() |> Enum.take(@max_modes) |> Enum.join(", ")
+    modes = Helyx.Coordinator.mode_names(opts[:core]) |> Enum.take(@max_modes) |> Enum.join(", ")
     now = DateTime.utc_now() |> DateTime.truncate(:second) |> Map.put(:second, 0)
 
     section = """

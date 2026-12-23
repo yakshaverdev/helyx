@@ -1,5 +1,5 @@
 defmodule Helyx.Product.ScaffoldLifecycleTest do
-  # Not async: the generated app sets global `:approval_hook` and `:product_tool`,
+  # Not async: the test exercises legacy global `:approval_hook` fallback,
   # and `Helyx.ProductSupervisor.reload_module/2` sets global compiler options.
   use ExUnit.Case, async: false
 
@@ -123,7 +123,7 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert {:ok, "Hi, Ada" <> _} = plugin.run(%{"name" => "Ada"}, dir)
 
     # Full mode omits Runtime status; enter_safe_mode persists marker and keeps the wire up.
-    refute build_system(dir) =~ "## Runtime status"
+    refute build_system(core, dir) =~ "## Runtime status"
 
     assert {false, "Entered safe mode."} =
              run_product_tool(core, dir, %{"action" => "enter_safe_mode"})
@@ -135,7 +135,7 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert Core.plugins(core, Helyx.Hook) == [Approval]
     assert %{"sessions" => _} = ok(socket, "sessions.live", %{})
 
-    safe_system = build_system(dir)
+    safe_system = build_system(core, dir)
     assert safe_system =~ "## Runtime status"
     assert safe_system =~ "Mode: safe"
 
@@ -158,7 +158,7 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert %{mode: :safe, running: false, last_error: "manual"} = ProductSupervisor.status(ps)
     refute plugin in Core.plugins(core, Helyx.Tool)
 
-    restarted_system = build_system(dir)
+    restarted_system = build_system(core, dir)
     assert restarted_system =~ "## Runtime status"
     assert restarted_system =~ "Mode: safe (entered manually"
     assert restarted_system =~ "Do not call `restart_full`"
@@ -172,7 +172,7 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     refute File.exists?(root.safe_mode_file())
     assert %{mode: :full, running: true, last_error: nil} = ProductSupervisor.status(ps)
     assert Core.plugins(core, Helyx.Tool) == tools
-    refute build_system(dir) =~ "## Runtime status"
+    refute build_system(core, dir) =~ "## Runtime status"
     assert %{"greeting" => "Hi, Lin, from " <> _} = ok(socket2, greet, %{"name" => "Lin"})
 
     # Stopping Core after recovery triggers :rest_for_one restart and stays in :full mode.
@@ -222,20 +222,31 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert boot_note =~ "exports child_spec/1"
     Supervisor.stop(sup4)
 
-    # Startup preserves malformed :approval_hook and omits :default on rule-only configs.
+    # Startup scopes :approval_hook and :product_tool to Core without mutating global env,
+    # preserving malformed :approval_hook and omitting :default on rule-only configs.
+    assert helyx_env(:product_tool) == nil
     malformed = %{default: :deny}
     Application.put_env(:helyx_plugins, :approval_hook, malformed)
     sup5 = start_app!(app_mod)
-    assert helyx_env(:approval_hook) == malformed
+    assert Core.plugin_config(core, :approval_hook) == malformed
+    assert helyx_env(:product_tool) == nil
     Supervisor.stop(sup5)
 
     Application.put_env(:helyx_plugins, :approval_hook, rules: [[tool: "read", action: :allow]])
     sup6 = start_app!(app_mod)
-    merged = helyx_env(:approval_hook)
+    merged = Core.plugin_config(core, :approval_hook)
     assert merged[:repo_root] == dir
     assert merged[:bash_outside_repo] == :ask
     refute Keyword.has_key?(merged, :default)
+    assert helyx_env(:approval_hook) == [rules: [[tool: "read", action: :allow]]]
     Supervisor.stop(sup6)
+
+    # App-scoped :approval_hook takes precedence over legacy global :helyx_plugins config.
+    Application.put_env(app, :approval_hook, default: :deny, repo_root: dir)
+    on_exit(fn -> Application.delete_env(app, :approval_hook) end)
+    sup7 = start_app!(app_mod)
+    assert Core.plugin_config(core, :approval_hook) == [default: :deny, repo_root: dir]
+    Supervisor.stop(sup7)
   end
 
   defp helyx_env(key), do: Application.get_env(:helyx_plugins, key)
@@ -261,7 +272,7 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert ProductTool in Core.plugins(core, Helyx.Tool)
     socket = WireClient.open(root.port(), @token)
     assert %{"sessions" => []} = ok(socket, "sessions.live", %{})
-    assert build_system(dir) =~ "Last error: boot_plugins_invalid"
+    assert build_system(core, dir) =~ "Last error: boot_plugins_invalid"
     boot_err
   end
 
@@ -279,9 +290,9 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     {msg.is_error, Message.text(msg)}
   end
 
-  defp build_system(dir) do
+  defp build_system(core, dir) do
     model = %ModelRef{provider: "fake", model: "m1"}
-    opts = [cwd: dir, home: dir, model: model, session_id: "s1"]
+    opts = [core: core, cwd: dir, home: dir, model: model, session_id: "s1"]
     ProductAgentContext.build(%Helyx.Context{}, opts).system
   end
 
