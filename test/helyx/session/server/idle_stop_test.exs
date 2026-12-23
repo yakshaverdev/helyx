@@ -85,9 +85,10 @@ defmodule Helyx.Session.Server.IdleStopTest do
     assert down(gated_mon) == {:shutdown, :idle}
 
     # Queued follow-up holds the session until aborted.
-    {:ok, queued} = start(core, model: "test/serial")
+    {:ok, queued} = start(core, model: "test/gate." <> gate)
     q_watcher = watch(queued)
     :ok = Session.prompt(queued, "go")
+    assert_receive {:waiting, _q_run}
     :ok = Session.follow_up(queued, "next")
     assert %{phase: %{turn: _turn}, idle_stop: nil, queue: %{follow_ups: [_]}} = state(queued)
 
