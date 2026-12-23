@@ -1,54 +1,46 @@
 defmodule Helyx.Watchdog.GroupTest do
-  # The release of the handles of `Helyx.Watchdog`. A fake kill(1) makes a group that
-  # survives KILL testable without an unkillable OS process.
+  # Release of `Helyx.Watchdog` handles. A fake kill(1) tests groups that survive KILL
+  # and PGID reuse without needing an unkillable OS process.
   use ExUnit.Case, async: true
 
   import Helyx.Test.OSHelpers, only: [group_gone_within?: 2]
 
+  alias Helyx.Test.Events
   alias Helyx.Watchdog.Group
 
   defp deadline(ms), do: System.monotonic_time(:millisecond) + ms
 
-  # `Group.release/4` of handles given as `{kind, group}`, each with a new
-  # record, and the handles still held in the same shape.
+  defp handle(kind, group), do: {kind, group, Group.record()}
+
   defp release(groups, mode, deadline, opts \\ []) do
     groups
-    |> Enum.map(fn {kind, group} -> {kind, group, Group.record()} end)
+    |> Enum.map(fn {kind, group} -> handle(kind, group) end)
     |> Group.release(mode, deadline, opts)
     |> Enum.map(fn {kind, group, _record} -> {kind, group} end)
   end
 
-  # A kill(1) fake over a set of live groups: KILL removes a group unless it
-  # is in `unkillable`, a probe checks the set. A watchdog in `reaps`, a map
-  # of watchdog to command group, exits by itself once its command group is
-  # gone. Every run is echoed to the test process with the monotonic time of
-  # its start.
-  defp fake_kill(live, unkillable \\ [], reaps \\ %{}) do
+  # Fake kill(1) backed by a live PGID set; `reaps` removes watchdogs once their command dies,
+  # and `reuse.(pgid)` simulates OS PGID recycling. Every call is echoed with monotonic ms.
+  defp start_kill(live, opts) do
     {:ok, agent} = Agent.start_link(fn -> MapSet.new(live) end)
+    unkillable = MapSet.new(Keyword.get(opts, :unkillable, []))
+    reaps = Keyword.get(opts, :reaps, %{})
+    term_kills? = Keyword.get(opts, :term_kills?, false)
     test = self()
 
-    fn args ->
+    kill = fn args ->
       send(test, {:kill, args, System.monotonic_time(:millisecond)})
-
-      case args do
-        ["-0", "--", target] ->
-          probe(Agent.get(agent, & &1), reaps, target)
-
-        ["-KILL", "--" | targets] ->
-          killed =
-            MapSet.new(targets, &(-String.to_integer(&1)))
-            |> MapSet.difference(MapSet.new(unkillable))
-
-          Agent.update(agent, &MapSet.difference(&1, killed))
-          {"", 0}
-
-        ["-TERM", "--" | _targets] ->
-          {"", 0}
-      end
+      apply_kill(agent, args, unkillable, reaps, term_kills?)
     end
+
+    {kill, fn group -> Agent.update(agent, &MapSet.put(&1, group)) end}
   end
 
-  defp probe(live, reaps, target) do
+  defp fake_kill(live, opts \\ []), do: elem(start_kill(live, opts), 0)
+  defp reusable(live), do: start_kill(live, term_kills?: true)
+
+  defp apply_kill(agent, ["-0", "--", target], _unkillable, reaps, _term_kills?) do
+    live = Agent.get(agent, & &1)
     group = -String.to_integer(target)
     reaped? = Map.has_key?(reaps, group) and not MapSet.member?(live, reaps[group])
 
@@ -57,7 +49,15 @@ defmodule Helyx.Watchdog.GroupTest do
       else: {"kill: #{target}: No such process", 1}
   end
 
-  # The kill runs so far, as `{args, started_at}`.
+  defp apply_kill(agent, [sig, "--" | targets], unkillable, _reaps, term_kills?)
+       when sig == "-KILL" or (sig == "-TERM" and term_kills?) do
+    killed = MapSet.difference(MapSet.new(targets, &(-String.to_integer(&1))), unkillable)
+    Agent.update(agent, &MapSet.difference(&1, killed))
+    {"", 0}
+  end
+
+  defp apply_kill(_agent, ["-TERM", "--" | _targets], _unkillable, _reaps, false), do: {"", 0}
+
   defp runs(acc \\ []) do
     receive do
       {:kill, args, at} -> runs([{args, at} | acc])
@@ -70,67 +70,71 @@ defmodule Helyx.Watchdog.GroupTest do
     for {[signal, "--" | targets], _at} <- runs, signal != "-0", do: {signal, targets}
   end
 
-  # The wait after `signal` ends `ms` after a time that is before its first
-  # probe, and it stops at the first probe at or after its end. So every probe
-  # of the wait but the last starts before `ms` after the first. Load only
-  # delays the probes, so it cannot fail this.
+  # Every probe after `signal` except the final check must start within `ms` of the first.
   defp assert_polls_within(runs, signal, ms) do
     assert [_signal | rest] = Enum.drop_while(runs, fn {[name | _], _} -> name != signal end)
     assert [{_, first} | _] = probes = Enum.take_while(rest, &match?({["-0" | _], _}, &1))
     assert Enum.all?(Enum.drop(probes, -1), fn {_, at} -> at < first + ms end)
   end
 
-  # Room for scheduler load in a check of a wait that must not happen: above
-  # the 524 ms that a parallel precommit run added (#295), below the KILL
-  # wait of 5,000 ms that the checks rule out.
+  # Load headroom above parallel precommit jitter (524 ms, #295) and below the 5 s KILL wait.
   @load_ms 2_000
 
-  # The deadline of 1,000 ms leaves room for load before the first KILL
-  # (#271). The KILL wait is 5,000 ms, so a wait that the deadline does not
-  # bound ends about 4,000 ms after it, above `@load_ms`.
   @tag :slow
   test "a group that survives KILL is still held, and the deadline bounds the wait" do
-    kill = fake_kill([4242], [4242])
+    kill = fake_kill([4242], unkillable: [4242])
+    # 1 s deadline leaves margin before KILL; an unbounded 5 s wait exceeds @load_ms.
     until = deadline(1_000)
 
-    assert release([{:command, 4242}], :deliver, until, kill: kill) == [
-             {:command, 4242}
-           ]
-
+    assert release([command: 4242], :deliver, until, kill: kill) == [command: 4242]
     assert System.monotonic_time(:millisecond) - until < @load_ms
     assert signals() == [{"-KILL", ["-4242"]}]
   end
 
-  # A watchdog that does not exit by itself gets its KILL after one wait of
-  # 5,000 ms, only after the command group is gone.
+  # A watchdog that does not exit on its own is KILLed after the 5 s wait, once command dies.
   @tag :slow
   test "the watchdog is KILLed only after the command group is gone" do
     kill = fake_kill([100, 200])
-
-    assert release([{:watchdog, 200}, {:command, 100}], :deliver, deadline(20_000), kill: kill) ==
-             []
-
+    assert release([watchdog: 200, command: 100], :deliver, deadline(20_000), kill: kill) == []
     assert signals() == [{"-KILL", ["-100"]}, {"-KILL", ["-200"]}]
   end
 
-  test "a cancel TERMs the command group before the KILL, and never the watchdog" do
-    kill = fake_kill([100, 200], [], %{200 => 100})
+  @tag :slow
+  test "a longer grace waits up to its limit before the KILL" do
+    start = System.monotonic_time(:millisecond)
+    opts = [kill: fake_kill([100]), grace_ms: 1_000]
+    assert release([command: 100], :cancel, deadline(20_000), opts) == []
+    assert System.monotonic_time(:millisecond) - start >= 1_000
+    runs = runs()
+    assert_polls_within(runs, "-TERM", 1_000)
+    assert signals(runs) == [{"-TERM", ["-100"]}, {"-KILL", ["-100"]}]
+  end
 
-    assert release([{:command, 100}, {:watchdog, 200}], :cancel, deadline(2_000), kill: kill) ==
-             []
+  @tag :slow
+  test "a KILL wait ends after 5,000 ms" do
+    kill = fake_kill([4242], unkillable: [4242])
+    start = System.monotonic_time(:millisecond)
+    assert release([command: 4242], :deliver, deadline(20_000), kill: kill) == [command: 4242]
+    assert System.monotonic_time(:millisecond) - start >= 5_000
+    assert_polls_within(runs(), "-KILL", 5_000)
+  end
 
-    assert signals() == [{"-TERM", ["-100"]}, {"-KILL", ["-100"]}]
+  test "cancel TERMs command for 500 ms grace before KILL and never signals reaped watchdog" do
+    kill = fake_kill([100, 200], reaps: %{200 => 100})
+    start = System.monotonic_time(:millisecond)
+    assert release([command: 100, watchdog: 200], :cancel, deadline(10_000), kill: kill) == []
+    assert System.monotonic_time(:millisecond) - start >= 500
+    runs = runs()
+    assert_polls_within(runs, "-TERM", 500)
+    assert signals(runs) == [{"-TERM", ["-100"]}, {"-KILL", ["-100"]}]
   end
 
   test "a group that stays to the deadline does not keep the handles of gone groups" do
     handles = [command: 7, watchdog: 6, command: 9, watchdog: 8, command: 11, watchdog: 10]
-    assert [command: 7] = release_probed(handles, 300)
+    assert release_probed(handles, 300) == [command: 7]
   end
 
-  # A release whose first probes all ran before the deadline. A test
-  # process that is late past the deadline skips them, and a skipped probe
-  # keeps its group held: that run proves nothing, so it runs again with
-  # twice the room, up to `@load_ms`.
+  # Retry with doubled room up to @load_ms if load delayed initial probes past the deadline.
   defp release_probed(handles, ms) do
     held = release(handles, :cancel, deadline(ms), grace_ms: 5_000, kill: fake_kill([7]))
     probed = for {["-0", "--", target], _at} <- runs(), uniq: true, do: target
@@ -142,228 +146,114 @@ defmodule Helyx.Watchdog.GroupTest do
     end
   end
 
-  test "a group below 2 is never signalled" do
-    kill = fake_kill([])
-    handles = [{:command, 1}, {:watchdog, 0}, {:command, -1}]
-    assert release(handles, :cancel, deadline(100), kill: kill) == []
-    assert signals() == []
-  end
+  test "drops pgids below 2 and invalid handles; keeps groups on non-ESRCH probe errors" do
+    kill = fake_kill([100])
+    low = [command: 1, watchdog: 0, command: -1]
+    assert release(low, :cancel, deadline(5_000), kill: kill) == []
+    assert runs() == []
 
-  test "a probe that fails for another reason than a missing group keeps it held" do
-    kill = fn
+    bad = [{:command, 100}, {:command, 100, :not_a_record}, {:other, 100, Group.record()}]
+    assert Group.release(bad, :deliver, deadline(5_000), kill: kill) == []
+    assert runs() == []
+
+    eperm = fn
       ["-0" | _] -> {"kill: -340: Operation not permitted", 1}
       _ -> {"", 0}
     end
 
-    assert release([{:command, 340}], :deliver, deadline(100), kill: kill) == [
-             {:command, 340}
-           ]
+    assert release([command: 340], :deliver, deadline(100), kill: eperm) == [command: 340]
   end
 
-  test "no kill run starts after the deadline, and every group stays held" do
-    kill = fake_kill([100, 200])
-    handles = [{:command, 100}, {:watchdog, 200}]
-    assert release(handles, :deliver, deadline(0), kill: kill) == handles
+  test "deadline prevents late kill runs and bounds the TERM wait" do
+    handles = [command: 100, watchdog: 200]
+
+    # Expired deadline skips every probe and signal.
+    assert release(handles, :deliver, deadline(0), kill: fake_kill([100, 200])) == handles
     refute_received {:kill, _, _}
-  end
 
-  test "a deadline that passes during the release stops the kill runs" do
-    kill = fake_kill([100, 200], [100, 200])
-    slow = fn args -> Process.sleep(30) && kill.(args) end
-    handles = [{:command, 100}, {:watchdog, 200}]
-
+    # Passing deadline mid-release halts further runs (30 ms/run => <= 2 runs within 50 ms).
+    base = fake_kill([100, 200], unkillable: [100, 200])
+    slow = fn args -> Process.sleep(30) && base.(args) end
     assert release(handles, :cancel, deadline(50), kill: slow) == handles
-    # Each run takes 30 ms, so a third run would start 60 ms or more after the
-    # first, which is after the deadline. Load only makes the count smaller.
     assert length(runs()) <= 2
-  end
 
-  test "the TERM grace is 500 ms" do
-    kill = fake_kill([100])
-    start = System.monotonic_time(:millisecond)
-    assert release([{:command, 100}], :cancel, deadline(10_000), kill: kill) == []
-    assert System.monotonic_time(:millisecond) - start >= 500
-    assert_polls_within(runs(), "-TERM", 500)
-  end
-
-  @tag :slow
-  test "a longer grace waits up to its limit before the KILL" do
-    kill = fake_kill([100])
-    start = System.monotonic_time(:millisecond)
-
-    assert release([{:command, 100}], :cancel, deadline(20_000),
-             kill: kill,
-             grace_ms: 1_000
-           ) ==
-             []
-
-    assert System.monotonic_time(:millisecond) - start >= 1_000
-    runs = runs()
-    assert_polls_within(runs, "-TERM", 1_000)
-    assert signals(runs) == [{"-TERM", ["-100"]}, {"-KILL", ["-100"]}]
-  end
-
-  @tag :slow
-  test "a KILL wait ends after 5,000 ms" do
-    kill = fake_kill([4242], [4242])
-    start = System.monotonic_time(:millisecond)
-
-    assert release([{:command, 4242}], :deliver, deadline(20_000), kill: kill) == [
-             {:command, 4242}
-           ]
-
-    assert System.monotonic_time(:millisecond) - start >= 5_000
-    assert_polls_within(runs(), "-KILL", 5_000)
-  end
-
-  # A TERM grace that does not stop at the deadline ends 10 s after it, far
-  # above `@load_ms`.
-  test "no wait passes the deadline" do
-    kill = fake_kill([4242], [4242])
+    # A 10 s TERM grace stops at the 50 ms deadline rather than waiting past @load_ms.
     until = deadline(50)
-    release([{:command, 4242}], :cancel, until, kill: kill, grace_ms: 10_000)
+    opts = [kill: fake_kill([4242], unkillable: [4242]), grace_ms: 10_000]
+    assert release([command: 4242], :cancel, until, opts) == [command: 4242]
     assert System.monotonic_time(:millisecond) - until < @load_ms
   end
 
   describe "the release record (docs/features/tool-resource-release.md)" do
-    # A handle with a new record.
-    defp handle(kind, group), do: {kind, group, Group.record()}
+    test "confirmed records prevent re-signaling recycled PGIDs across callers and tasks" do
+      # Single command (timeout then delivery), shared call/server handles, and Task cleanup.
+      assert_no_resignal([100], [handle(:command, 100)], :cancel, :deliver, [{"-TERM", ["-100"]}])
 
-    # The fake kill(1) of `fake_kill/3`, and a function that gives `group`
-    # to a new group of the OS, as a reuse of its number does.
-    defp reusable(live) do
-      {:ok, agent} = Agent.start_link(fn -> MapSet.new(live) end)
-      test = self()
+      server = [handle(:command, 100), handle(:watchdog, 200)]
+      assert_no_resignal([100], server, :cancel, :cancel, [{"-TERM", ["-100"]}])
 
-      kill = fn args ->
-        send(test, {:kill, args, System.monotonic_time(:millisecond)})
-        run_kill(agent, args)
-      end
-
-      {kill, fn group -> Agent.update(agent, &MapSet.put(&1, group)) end}
+      assert_no_resignal([], [handle(:watchdog, 200)], :deliver, :cancel, [], in_task?: true)
     end
 
-    defp run_kill(agent, ["-0", "--", target]) do
-      if MapSet.member?(Agent.get(agent, & &1), -String.to_integer(target)),
-        do: {"", 0},
-        else: {"kill: #{target}: No such process", 1}
-    end
-
-    defp run_kill(agent, [_signal, "--" | targets]) do
-      Agent.update(agent, &MapSet.difference(&1, groups(targets)))
-      {"", 0}
-    end
-
-    defp groups(targets), do: MapSet.new(targets, &(-String.to_integer(&1)))
-
-    test "a second release of a confirmed handle never signals the number of a new group" do
-      {kill, reuse} = reusable([100])
-      command = handle(:command, 100)
-      # The bash timeout, then the delivery.
-      assert Group.release([command], :cancel, deadline(5_000), kill: kill, grace_ms: 0) == []
-      assert [{"-TERM", ["-100"]}] = signals()
-      reuse.(100)
-      assert Group.release([command], :deliver, deadline(5_000), kill: kill) == []
+    defp assert_no_resignal(live, handles, m1, m2, expected_signals, opts \\ []) do
+      {kill, reuse} = reusable(live)
+      first = fn -> Group.release(handles, m1, deadline(5_000), kill: kill, grace_ms: 0) end
+      res = if opts[:in_task?], do: Task.await(Task.async(first)), else: first.()
+      assert res == []
+      assert signals() == expected_signals
+      Enum.each(handles, fn {_, pgid, _} -> reuse.(pgid) end)
+      assert Group.release(handles, m2, deadline(5_000), kill: kill) == []
       assert runs() == []
     end
 
-    test "two handles with one record in one release take it once and get one outcome" do
+    test "deduplicates shared records in one release and retries unconfirmed or raised ones" do
+      # Duplicate handles with one record signal once and share one outcome.
       {kill, _reuse} = reusable([100])
       command = handle(:command, 100)
-      # The stop of the session releases a call Task and its server Task.
       assert Group.release([command, command], :deliver, deadline(5_000), kill: kill) == []
-      assert [{"-KILL", ["-100"]}] = signals()
+      assert signals() == [{"-KILL", ["-100"]}]
 
       stuck = handle(:command, 4242)
-      kill = fake_kill([4242], [4242])
+      kill = fake_kill([4242], unkillable: [4242])
       assert Group.release([stuck, stuck], :deliver, deadline(100), kill: kill) == [stuck, stuck]
-    end
-
-    test "the abort of a call handle, then the release of the server Task's handles, signals once" do
-      # The watchdog reaped the command and is gone at the first probe.
-      {kill, reuse} = reusable([100])
-      server = [handle(:command, 100), handle(:watchdog, 200)]
-      # The call Task holds copies of the server's handles.
-      call = server
-      assert Group.release(call, :cancel, deadline(5_000), kill: kill, grace_ms: 0) == []
       _ = runs()
-      reuse.(100)
-      reuse.(200)
-      assert Group.release(server, :cancel, deadline(5_000), kill: kill) == []
-      assert runs() == []
-    end
 
-    test "a handle that a killed Task kept after its own confirmed release gets no signal" do
-      # The watchdog of a failed start read to its exit: gone at the probe.
-      {kill, reuse} = reusable([])
-      watchdog = handle(:watchdog, 200)
-      # The cleanup of a failed start releases, and its Task is killed
-      # before its unhold/1: the hands still hold the handle.
-      task =
-        Task.async(fn -> Group.release([watchdog], :deliver, deadline(5_000), kill: kill) end)
-
-      assert Task.await(task) == []
-      _ = runs()
-      reuse.(200)
-      assert Group.release([watchdog], :cancel, deadline(5_000), kill: kill) == []
-      assert runs() == []
-    end
-
-    test "a release that raises leaves the record unconfirmed, and the next tries again" do
-      command = handle(:command, 100)
+      # Raising release leaves the record unconfirmed so the next release retries.
+      retry_cmd = handle(:command, 100)
       raising = fn _args -> raise ErlangError, original: :emfile end
 
       assert_raise ErlangError, fn ->
-        Group.release([command], :deliver, deadline(5_000), kill: raising)
+        Group.release([retry_cmd], :deliver, deadline(5_000), kill: raising)
       end
 
       {kill, _reuse} = reusable([100])
-      assert Group.release([command], :deliver, deadline(5_000), kill: kill) == []
+      assert Group.release([retry_cmd], :deliver, deadline(5_000), kill: kill) == []
       assert {"-KILL", ["-100"]} in signals()
-    end
 
-    test "a record of a group not confirmed gone lets the next release try again" do
-      command = handle(:command, 4242)
-      kill = fake_kill([4242], [4242])
-      assert Group.release([command], :deliver, deadline(100), kill: kill) == [command]
-      _ = runs()
-
+      # Unconfirmed survival on a prior release allows a later release to retry and succeed.
       {kill, _reuse} = reusable([4242])
-      assert Group.release([command], :deliver, deadline(5_000), kill: kill) == []
+      assert Group.release([stuck], :deliver, deadline(5_000), kill: kill) == []
       assert {"-KILL", ["-4242"]} in signals()
-    end
-
-    test "a handle of another shape is dropped with no signal" do
-      kill = fake_kill([100])
-      handles = [{:command, 100}, {:command, 100, :not_a_record}, {:other, 100, Group.record()}]
-      assert Group.release(handles, :deliver, deadline(100), kill: kill) == []
-      assert runs() == []
     end
   end
 
   test "two real groups are both killed" do
     g1 = spawn_group()
     g2 = spawn_group()
-    assert release([{:command, g1}, {:command, g2}], :deliver, deadline(5_000)) == []
+    assert release([command: g1, command: g2], :deliver, deadline(5_000)) == []
     assert group_gone_within?(g1, 0)
     assert group_gone_within?(g2, 0)
   end
 
-  # A real OS process group: perl makes itself a group leader, reports its
-  # pid, and sleeps.
   defp spawn_group do
     perl = System.find_executable("perl")
-
-    port =
-      Port.open({:spawn_executable, perl}, [
-        :binary,
-        {:args, ["-e", ~S|setpgrp(0, 0); syswrite(STDOUT, "$$\n"); exec "sleep", "60"|]}
-      ])
+    script = ~S|setpgrp(0, 0); syswrite(STDOUT, "$$\n"); exec "sleep", "60"|
+    port = Port.open({:spawn_executable, perl}, [:binary, {:args, ["-e", script]}])
 
     receive do
       {^port, {:data, line}} -> String.to_integer(String.trim(line))
     after
-      Helyx.Test.Events.wait_ms() -> flunk("no group pid")
+      Events.wait_ms() -> flunk("no group pid")
     end
   end
 end
