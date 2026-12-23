@@ -3,10 +3,10 @@ defmodule Helyx.Tool.CoordinatorTest do
   # async: the tools read the application env of `helyx_plugins`.
   use ExUnit.Case, async: false
 
-  import Helyx.Test.Events, only: [collect_until: 1]
+  import Helyx.Test.Events, only: [collect_until: 1, wait_until: 1]
   import Helyx.Test.HubWake, only: [in_hub: 2]
 
-  alias Helyx.{Event, Hub, Message, Session}
+  alias Helyx.{Coordinator, Event, Hub, Message, Session, Sessions}
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
   alias Helyx.Test.Tool.Block
@@ -29,27 +29,20 @@ defmodule Helyx.Tool.CoordinatorTest do
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
-    plugins = [Fake, Block | @tools]
     core_opts = if ms = context[:idle_stop_ms], do: [idle_stop_ms: ms], else: []
+    opts = [name: core, plugins: [Fake, Block | @tools], sessions_dir: data] ++ core_opts
+    start_supervised!({Helyx.Core, opts}, id: :core)
 
-    start_supervised!(
-      {Helyx.Core, [name: core, plugins: plugins, sessions_dir: data] ++ core_opts},
-      id: :core
-    )
-
-    hub_opts = [
-      core: core,
-      default_owner: "owner",
-      max_live_sessions: Map.get(context, :max_live, 64)
-    ]
-
+    hub_opts = [core: core, default_owner: "owner", max_live_sessions: context[:max_live] || 64]
     hub = start_supervised!(Supervisor.child_spec({Hub, hub_opts}, id: :hub))
-    {:ok, users} = Hub.users(hub)
-    owner = Enum.find(users, &(&1.name == "owner")).id
+    {:ok, [%{id: owner}]} = Hub.users(hub)
     {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
     {:ok, %{id: bob}} = Hub.add_user(hub, "bob")
 
+    wt_root = Path.join(dir, "worktrees")
+    prev_wt = Application.get_env(:helyx_plugins, :worktree_root)
     Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
+    Application.put_env(:helyx_plugins, :worktree_root, wt_root)
 
     Application.put_env(:helyx_plugins, :coordinator_modes, %{
       "echo" => [model: "fake/echo", tools: []],
@@ -59,36 +52,48 @@ defmodule Helyx.Tool.CoordinatorTest do
     on_exit(fn ->
       Application.delete_env(:helyx_plugins, :coordinator_hubs)
       Application.delete_env(:helyx_plugins, :coordinator_modes)
+
+      if prev_wt,
+        do: Application.put_env(:helyx_plugins, :worktree_root, prev_wt),
+        else: Application.delete_env(:helyx_plugins, :worktree_root)
     end)
 
-    %{core: core, hub: hub, owner: owner, ann: ann, bob: bob, dir: dir}
+    %{core: core, hub: hub, owner: owner, ann: ann, bob: bob, dir: dir, wt_root: wt_root}
   end
 
-  # Runs the calls in one coordinator session that `user` started through
-  # Hub (nil: the default owner), each in its own response, and gives the
-  # result messages.
-  defp coordinate(context, user, calls, extra \\ []) do
-    session = coordinator(context, user || context.owner, calls, extra)
-    run(session)
-  end
+  # Runs `calls` in one Hub coordinator session (nil user: default owner).
+  defp coordinate(ctx, user, calls, extra \\ []),
+    do: ctx |> coordinator(user || ctx.owner, calls, extra) |> run()
 
-  defp coordinator(context, user, calls, extra \\ []) do
+  defp coordinator(ctx, user, calls, extra \\ []) do
     model = "coord_#{System.unique_integer([:positive])}"
-    :ok = Fake.script(context.core, model, Enum.map(calls, &[&1]) ++ extra ++ [["Done."]])
-    opts = [model: "fake/#{model}", cwd: context.dir]
-    {:ok, session} = Hub.start_session(context.hub, user, opts)
+    :ok = Fake.script(ctx.core, model, Enum.map(calls, &[&1]) ++ extra ++ [["Done."]])
+    start_session(ctx, user, "fake/#{model}")
+  end
+
+  defp start_session(ctx, user, model) do
+    opts = [model: model, cwd: ctx.dir]
+
+    {:ok, session} =
+      if user, do: Hub.start_session(ctx.hub, user, opts), else: Session.start(ctx.core, opts)
+
     session
   end
 
-  defp run(session) do
-    {:ok, _, _} = Session.subscribe(session)
-    :ok = Session.prompt(session, "go")
-    results(collect_until(:turn_end))
+  # Runs a turn in a Task so subscription events never leak to the test mailbox.
+  defp turn(session, text) do
+    Task.await(
+      Task.async(fn ->
+        {:ok, _, _} = Session.subscribe(session)
+        :ok = Session.prompt(session, text)
+        collect_until(:turn_end)
+      end),
+      :infinity
+    )
   end
 
-  defp results(events) do
-    for %Event{type: :tool_execution_end, data: %{message: message}} <- events, do: message
-  end
+  defp run(session),
+    do: for(%Event{type: :tool_execution_end, data: %{message: m}} <- turn(session, "go"), do: m)
 
   defp call(name, args),
     do: %ToolCall{id: "c#{System.unique_integer([:positive])}", name: name, arguments: args}
@@ -101,52 +106,21 @@ defmodule Helyx.Tool.CoordinatorTest do
     id
   end
 
-  # A session of `user` (nil: the default owner's) that echoes, idle after
-  # its first turn. A Task of its own subscribes, so no event of the
-  # session reaches the test process.
-  defp echo_session(context, user) do
-    opts = [model: "fake/echo", cwd: context.dir]
-
-    {:ok, session} =
-      if user,
-        do: Hub.start_session(context.hub, user, opts),
-        else: Session.start(context.core, opts)
-
-    Task.await(
-      Task.async(fn ->
-        {:ok, _, _} = Session.subscribe(session)
-        :ok = Session.prompt(session, "first words")
-        collect_until(:turn_end)
-      end)
-    )
-
+  defp echo_session(ctx, user) do
+    session = start_session(ctx, user, "fake/echo")
+    turn(session, "first words")
     session
   end
 
-  # A session of `user` whose one turn is held by a blocked call: the test
-  # gets `{:blocked, id}` when the call runs, and the turn holds the session
-  # (docs/features/idle-unload.md).
-  defp blocked_session(context, user) do
+  # A session whose turn is held by a blocked call; sends `{:blocked, id}` to the test.
+  defp blocked_session(ctx, user) do
     holder = :"block_#{System.unique_integer([:positive])}"
     Process.register(self(), holder)
-
-    :ok =
-      Fake.script(context.core, "block", [
-        [
-          %Message.ToolCall{
-            id: "b1",
-            name: "block",
-            arguments: %{"to" => Atom.to_string(holder)}
-          }
-        ]
-      ])
-
-    opts = [model: "fake/block", cwd: context.dir]
-    {:ok, session} = Hub.start_session(context.hub, user, opts)
-    session
+    model = "block_#{System.unique_integer([:positive])}"
+    :ok = Fake.script(ctx.core, model, [[call("block", %{"to" => Atom.to_string(holder)})]])
+    start_session(ctx, user, "fake/#{model}")
   end
 
-  # The messages of a session, read by a Task of its own.
   defp messages(session) do
     Task.await(
       Task.async(fn ->
@@ -156,77 +130,39 @@ defmodule Helyx.Tool.CoordinatorTest do
     )
   end
 
+  defp live_by_id(core, id), do: Enum.filter(Sessions.list_live(core), &(&1.id == id))
+
   describe "session_create" do
-    test "starts a session of the user in the folder with the mode; it outlives the call",
-         context do
-      [result] = coordinate(context, context.ann, [create(%{"folder" => context.dir})])
+    test "starts sessions with mode, thread record, empty prompt, and worktrees", ctx do
+      dir = ctx.dir
+      coord = coordinator(ctx, ctx.ann, [create(%{"folder" => dir})])
+      coord_id = coord.id
+      [result] = run(coord)
       id = created_id(result)
       assert Message.text(result) =~ "and it got the prompt"
-      assert Hub.owner(context.hub, id) == {:ok, context.ann}
+      assert Hub.owner(ctx.hub, id) == {:ok, ctx.ann}
+      assert is_pid(Session.pid(%Session{id: id, core: ctx.core}))
+      assert [%{cwd: ^dir, model: "fake/echo"}] = live_by_id(ctx.core, id)
 
-      session = %Session{id: id, core: context.core}
-      assert is_pid(Session.pid(session))
+      assert {:ok, %{parent_id: ^coord_id, parent_kind: "thread"}} =
+               in_hub(ctx.hub, & &1.store.record(&1.db, id))
 
-      assert [%{cwd: cwd, model: "fake/echo"}] =
-               Enum.filter(Helyx.Sessions.list_live(context.core), &(&1.id == id))
+      [empty] = coordinate(ctx, nil, [create(%{"folder" => dir, "prompt" => ""})])
+      refute empty.is_error
+      assert Message.text(empty) =~ ~r/^session \S+ started in .* with the mode echo\.$/
 
-      assert cwd == context.dir
-    end
-
-    test "a bad mode, a bad folder, or a bad mode setup gives an error and starts nothing",
-         context do
-      calls = [
-        create(%{"folder" => context.dir, "mode" => "nope"}),
-        create(%{"folder" => "relative/folder"}),
-        create(%{"folder" => Path.join(context.dir, "missing")}),
-        create(%{"folder" => context.dir, "mode" => "broken"}),
-        call("session_create", %{"mode" => "echo", "folder" => 1, "prompt" => ""})
-      ]
-
-      texts = context |> coordinate(context.ann, calls) |> Enum.map(&Message.text/1)
-      assert Enum.at(texts, 0) =~ "no mode nope; the modes are: broken, echo"
-      assert Enum.at(texts, 1) =~ "the folder must be the absolute path"
-      assert Enum.at(texts, 2) =~ "the folder must be the absolute path"
-      assert Enum.at(texts, 3) =~ "the mode broken is not set up right"
-      assert Enum.at(texts, 4) =~ "folder must be a string"
-      assert length(Helyx.Sessions.list_live(context.core)) == 1
-    end
-
-    @tag max_live: 2
-    test "the cap of the user gives an error result", context do
-      calls = [create(%{"folder" => context.dir}), create(%{"folder" => context.dir})]
-      [first, second] = coordinate(context, context.ann, calls)
-      refute first.is_error
-      assert second.is_error
-      assert Message.text(second) =~ "you run as many sessions as you may"
-    end
-
-    test "an empty prompt sends none", context do
-      [result] = coordinate(context, nil, [create(%{"folder" => context.dir, "prompt" => ""})])
-      assert Message.text(result) =~ ~r/^session \S+ started in .* with the mode echo\.$/
-    end
-
-    test "with worktree, the session starts in the new worktree", context do
-      repo = git_repo(Path.join(context.dir, "repo"))
+      files = %{"apps/web/keep" => "", ".helyx/worktree-setup" => "echo ok\n"}
+      repo = git_repo(Path.join(dir, "repo"), files)
       sub = Path.join(repo, "apps/web")
-      File.mkdir_p!(sub)
-      File.write!(Path.join(sub, "keep"), "")
-      script = Path.join([repo, ".helyx", "worktree-setup"])
-      File.mkdir_p!(Path.dirname(script))
-      File.write!(script, "echo ok\n")
-      git!(repo, ["add", "."])
-      git!(repo, ["commit", "-m", "script"])
-      worktree_root(context)
 
       [rooted, nested] =
-        coordinate(context, context.ann, [
+        coordinate(ctx, ctx.ann, [
           create(%{"folder" => repo, "worktree" => %{"branch" => "task"}}),
           create(%{"folder" => sub, "worktree" => %{"branch" => "nested"}})
         ])
 
       refute rooted.is_error
       refute nested.is_error
-
       rooted_text = Message.text(rooted)
       assert rooted_text =~ "on the branch helyx/task (setup ran)"
       [_, root] = Regex.run(~r/in the worktree (\S+) on the branch helyx\/task/, rooted_text)
@@ -236,252 +172,195 @@ defmodule Helyx.Tool.CoordinatorTest do
 
       refute path == root
       assert File.dir?(root)
-
-      live = Helyx.Sessions.list_live(context.core)
-      assert [%{cwd: ^root}] = Enum.filter(live, &(&1.id == created_id(rooted)))
-      assert [%{cwd: cwd}] = Enum.filter(live, &(&1.id == created_id(nested)))
-      assert cwd == Path.join(path, "apps/web")
+      assert [%{cwd: ^root}] = live_by_id(ctx.core, created_id(rooted))
+      assert [%{cwd: nested_cwd}] = live_by_id(ctx.core, created_id(nested))
+      assert nested_cwd == Path.join(path, "apps/web")
     end
 
-    @tag max_live: 1
-    test "a failure after the add names the worktree, which stays", context do
-      repo = git_repo(Path.join(context.dir, "repo"))
-      worktree_root(context)
+    test "refuses bad mode, folder, or worktree arguments and starts nothing", ctx do
+      dir = ctx.dir
+      repo = git_repo(Path.join(dir, "repo"))
+      f = &create(%{"folder" => &1})
+      m = &create(%{"folder" => dir, "mode" => &1})
+      wt = &create(%{"folder" => dir, "worktree" => &1})
 
-      [result] =
-        coordinate(context, context.ann, [
+      cases = [
+        {m.("nope"), "no mode nope; the modes are: broken, echo"},
+        {f.("relative/folder"), "the folder must be the absolute path"},
+        {f.(Path.join(dir, "missing")), "the folder must be the absolute path"},
+        {m.("broken"), "the mode broken is not set up right"},
+        {call("session_create", %{"mode" => "echo", "folder" => 1, "prompt" => ""}),
+         "folder must be a string"},
+        {create(%{"folder" => repo, "mode" => "nope", "worktree" => %{"branch" => "none"}}),
+         "no mode nope"},
+        {wt.(%{"branch" => "task", "extra" => 1}), "worktree.extra is not an argument"},
+        {wt.(%{}), "worktree.branch is required"},
+        {wt.(%{"branch" => "Bad"}), "the branch must be 1 to 64 bytes"}
+      ]
+
+      results = coordinate(ctx, ctx.ann, Enum.map(cases, &elem(&1, 0)))
+      assert length(results) == length(cases)
+
+      for {result, {_call, expected}} <- Enum.zip(results, cases) do
+        assert result.is_error, expected
+        assert Message.text(result) =~ expected
+      end
+
+      refute File.exists?(ctx.wt_root)
+      assert length(Sessions.list_live(ctx.core)) == 1
+    end
+
+    @tag max_live: 2
+    test "enforces the user's cap and names the worktree that stays on cap failure", ctx do
+      repo = git_repo(Path.join(ctx.dir, "repo"))
+
+      [first, second, wt_fail] =
+        coordinate(ctx, ctx.ann, [
+          create(%{"folder" => ctx.dir}),
+          create(%{"folder" => ctx.dir}),
           create(%{"folder" => repo, "worktree" => %{"branch" => "left"}})
         ])
 
-      assert result.is_error
-      text = Message.text(result)
-      assert text =~ "you run as many sessions as you may"
-      [_, path] = Regex.run(~r/the worktree (\S+) on the branch helyx\/left stays/, text)
+      refute first.is_error
+      assert second.is_error
+      assert Message.text(second) =~ "you run as many sessions as you may"
+      assert wt_fail.is_error
+      wt_text = Message.text(wt_fail)
+      assert wt_text =~ "you run as many sessions as you may"
+      [_, path] = Regex.run(~r/the worktree (\S+) on the branch helyx\/left stays/, wt_text)
       assert File.dir?(path)
     end
-
-    test "a mode that does not exist makes no worktree", context do
-      repo = git_repo(Path.join(context.dir, "repo"))
-      root = worktree_root(context)
-
-      [result] =
-        coordinate(context, context.ann, [
-          create(%{"folder" => repo, "mode" => "nope", "worktree" => %{"branch" => "none"}})
-        ])
-
-      assert Message.text(result) =~ "no mode nope"
-      refute File.exists?(root)
-    end
-
-    test "a worktree with an unknown key, no branch, or a bad name is refused by its checks",
-         context do
-      calls = [
-        create(%{"folder" => context.dir, "worktree" => %{"branch" => "task", "extra" => 1}}),
-        create(%{"folder" => context.dir, "worktree" => %{}}),
-        create(%{"folder" => context.dir, "worktree" => %{"branch" => "Bad"}})
-      ]
-
-      texts = context |> coordinate(context.ann, calls) |> Enum.map(&Message.text/1)
-      assert Enum.at(texts, 0) =~ "worktree.extra is not an argument"
-      assert Enum.at(texts, 1) =~ "worktree.branch is required"
-      assert Enum.at(texts, 2) =~ "the branch must be 1 to 64 bytes"
-    end
-
-    test "its record names the calling session as a thread", context do
-      session = coordinator(context, context.owner, [create(%{"folder" => context.dir})])
-      [result] = run(session)
-      id = created_id(result)
-
-      row =
-        in_hub(context.hub, fn state ->
-          {:ok, row} = state.store.record(state.db, id)
-          row
-        end)
-
-      assert %{parent_id: parent_id, parent_kind: "thread"} = row
-      assert parent_id == session.id
-    end
   end
 
-  test "no Hub for the Core gives an error result", context do
-    Application.put_env(:helyx_plugins, :coordinator_hubs, %{})
-    [result] = coordinate(context, nil, [create(%{"folder" => context.dir})])
-    assert result.is_error
-    assert Message.text(result) =~ "no Hub serves this server"
-  end
+  test "authority refuses non-Hub sessions, deleted records, removed users, and unmapped cores",
+       ctx do
+    model = "around_#{System.unique_integer([:positive])}"
+    :ok = Fake.script(ctx.core, model, [[create(%{"folder" => ctx.dir})], ["Done."]])
+    direct = start_session(ctx, nil, "fake/#{model}")
+    [direct_res] = run(direct)
+    assert direct_res.is_error
+    assert Message.text(direct_res) =~ "this session acts for no user"
+    assert length(Sessions.list_live(ctx.core)) == 1
+    :ok = Sessions.stop(direct)
 
-  describe "the user of a coordinator session" do
-    test "a session that Hub did not start acts for no user", context do
-      model = "around_#{System.unique_integer([:positive])}"
-      :ok = Fake.script(context.core, model, [[create(%{"folder" => context.dir})], ["Done."]])
-      {:ok, session} = Session.start(context.core, model: "fake/#{model}", cwd: context.dir)
+    secret = echo_session(ctx, nil)
+    read = call("session_read", %{"id" => secret.id})
+    {Helyx.Hub.Access, arg} = Hub.authority(ctx.hub)
+    deleted = coordinator(ctx, ctx.ann, [read])
+    auth = %{user: ctx.ann, token: nil}
+    del_res = Helyx.Hub.Access.run(arg, auth, "hub.records.delete", %{"session" => deleted.id})
+    assert del_res == {:ok, %{}}
+
+    removed = coordinator(ctx, ctx.bob, [read])
+    :ok = Hub.remove_user(ctx.hub, ctx.bob)
+
+    for session <- [deleted, removed] do
       [result] = run(session)
+      assert result.is_error
       assert Message.text(result) =~ "this session acts for no user"
-      assert length(Helyx.Sessions.list_live(context.core)) == 1
+      refute Message.text(result) =~ "first words"
     end
 
-    test "a deleted record or a removed user takes the rights of the session; the default owner's do not pass to it",
-         context do
-      secret = echo_session(context, nil)
-      read = call("session_read", %{"id" => secret.id})
-      {Helyx.Hub.Access, arg} = Hub.authority(context.hub)
-
-      deleted = coordinator(context, context.ann, [read])
-
-      assert {:ok, %{}} =
-               Helyx.Hub.Access.run(
-                 arg,
-                 %{user: context.ann, token: nil},
-                 "hub.records.delete",
-                 %{
-                   "session" => deleted.id
-                 }
-               )
-
-      removed = coordinator(context, context.bob, [read])
-      :ok = Hub.remove_user(context.hub, context.bob)
-
-      for session <- [deleted, removed] do
-        [result] = run(session)
-        assert Message.text(result) =~ "this session acts for no user"
-        refute Message.text(result) =~ "first words"
-      end
-    end
+    Application.put_env(:helyx_plugins, :coordinator_hubs, %{})
+    [no_hub] = coordinate(ctx, nil, [create(%{"folder" => ctx.dir})])
+    assert no_hub.is_error
+    assert Message.text(no_hub) =~ "no Hub serves this server"
   end
 
   describe "session_send" do
-    test "prompts a session of the user; another user gets the answer of a missing one",
-         context do
-      session = echo_session(context, context.ann)
+    test "prompts owned sessions (including nil disposition) and rejects bad input or others",
+         ctx do
+      session = echo_session(ctx, ctx.ann)
+      id = session.id
+      send_call = &call("session_send", &1)
 
-      [sent] =
-        coordinate(context, context.ann, [
-          call("session_send", %{"id" => session.id, "text" => "again"})
-        ])
-
-      assert Message.text(sent) == "sent to session #{session.id} as prompt"
-
-      # The echo turn of the text ran; the text has the product origin.
+      [sent] = coordinate(ctx, ctx.ann, [send_call.(%{"id" => id, "text" => "again"})])
+      assert Message.text(sent) == "sent to session #{id} as prompt"
+      # Wait for the echo turn to complete before issuing another prompt.
       wait_until(fn -> length(messages(session)) == 4 end)
       assert [_, _, %Message{origin: %{kind: :product}, role: :user}, _] = messages(session)
 
-      calls = [
-        call("session_send", %{"id" => session.id, "text" => "x"}),
-        call("session_send", %{"id" => @missing, "text" => "x"}),
-        call("session_send", %{"id" => session.id, "text" => "x", "disposition" => "shout"})
-      ]
+      oversized = String.duplicate("a", Session.max_text_bytes() + 1)
 
-      [other, missing, bad] = coordinate(context, context.bob, calls)
+      [nil_disp, too_long] =
+        coordinate(ctx, ctx.ann, [
+          send_call.(%{"id" => id, "text" => "x", "disposition" => nil}),
+          send_call.(%{"id" => id, "text" => oversized})
+        ])
+
+      assert Message.text(nil_disp) == "sent to session #{id} as prompt"
+      assert too_long.is_error
+      assert Message.text(too_long) =~ "text must be a string of at most"
+
+      [other, missing, bad] =
+        coordinate(ctx, ctx.bob, [
+          send_call.(%{"id" => id, "text" => "x"}),
+          send_call.(%{"id" => @missing, "text" => "x"}),
+          send_call.(%{"id" => id, "text" => "x", "disposition" => "shout"})
+        ])
+
       assert Message.text(other) == Message.text(missing)
       assert Message.text(other) =~ "no such session runs"
       assert Message.text(bad) =~ "disposition must be one of"
     end
 
-    test "a text over the bound of a prompt gives an error", context do
-      session = echo_session(context, context.ann)
-      text = String.duplicate("a", Session.max_text_bytes() + 1)
-
-      [result] =
-        coordinate(context, context.ann, [
-          call("session_send", %{"id" => session.id, "text" => text})
-        ])
-
-      assert Message.text(result) =~ "text must be a string of at most"
-    end
-
-    test "a null disposition is an absent one, so it is the default", context do
-      session = echo_session(context, context.ann)
-
-      [sent] =
-        coordinate(context, context.ann, [
-          call("session_send", %{"id" => session.id, "text" => "x", "disposition" => nil})
-        ])
-
-      assert Message.text(sent) == "sent to session #{session.id} as prompt"
-    end
-
-    # A coordinator could reach a session that it started at any later time
-    # before the idle stop; the load keeps that (docs/features/idle-unload.md).
-    # The target's turn is held by a blocked call, so nothing in the test
-    # races the idle stop.
+    # The target's turn is held by a blocked call, so nothing races the idle stop.
     @tag idle_stop_ms: Helyx.Test.Idle.idle_ms()
-    test "a session that its idle stop unloaded gets the text, and keeps the starter", context do
-      session = blocked_session(context, context.ann)
-      wait_until(fn -> Session.pid(session) == nil end, 500)
+    test "a session that its idle stop unloaded gets the text, and keeps the starter", ctx do
+      session = blocked_session(ctx, ctx.ann)
+      id = session.id
+      wait_until(fn -> Session.pid(session) == nil end)
 
       [sent, missing] =
-        coordinate(context, context.ann, [
-          call("session_send", %{"id" => session.id, "text" => "again"}),
+        coordinate(ctx, ctx.ann, [
+          call("session_send", %{"id" => id, "text" => "again"}),
           call("session_send", %{"id" => @missing, "text" => "x"})
         ])
 
-      assert Message.text(sent) == "sent to session #{session.id} as prompt"
+      assert Message.text(sent) == "sent to session #{id} as prompt"
       assert Message.text(missing) =~ "no such session runs"
-
-      # The load took the place of the user and bound the starter, as the
-      # wire `resume` does.
-      assert Hub.actor(context.hub, session.id) == {:ok, context.ann}
-
-      # The turn of the text runs in the loaded session.
-      assert_receive {:blocked, id}
-      assert id == session.id
+      assert Hub.actor(ctx.hub, id) == {:ok, ctx.ann}
+      assert_receive {:blocked, ^id}
     end
   end
 
   describe "session_read" do
-    # A session that a stop unloaded is read from its file, and a wait on it
-    # answers at once, as on a live idle session (docs/features/idle-unload.md).
-    test "a stopped session is read from its file, and a wait answers at once", context do
-      session = echo_session(context, context.ann)
-      :ok = Helyx.Sessions.stop(session)
+    test "reads live and stopped transcripts, answers via child, and hides others' sessions",
+         ctx do
+      session = echo_session(ctx, ctx.ann)
+      id = session.id
+      read = &call("session_read", &1)
 
-      [read, wait] =
-        coordinate(context, context.ann, [
-          call("session_read", %{"id" => session.id}),
-          call("session_wait", %{"ids" => [session.id]})
-        ])
+      [live, nil_q] =
+        coordinate(ctx, ctx.ann, [read.(%{"id" => id}), read.(%{"id" => id, "question" => nil})])
 
-      text = Message.text(read)
-      assert text =~ "session #{session.id}, no turn runs"
-      assert text =~ "user: first words"
-      assert text =~ "assistant: first words"
-      assert Message.text(wait) =~ "no turn runs"
-    end
+      assert Message.text(nil_q) =~ "session #{id}, no turn runs"
 
-    test "the transcript of a session; another user gets the answer of a missing one", context do
-      session = echo_session(context, context.ann)
-      [read] = coordinate(context, context.ann, [call("session_read", %{"id" => session.id})])
-      text = Message.text(read)
-      assert text =~ "session #{session.id}, no turn runs"
-      assert text =~ "user: first words"
-      assert text =~ "assistant: first words"
+      # The helper child shares the coordinator's model, so it takes the extra scripted response.
+      question = read.(%{"id" => id, "question" => "what was said?"})
+      [answer] = coordinate(ctx, ctx.ann, [question], [["Two words."]])
+      assert Message.text(answer) == "Two words."
 
       [other, missing] =
-        coordinate(context, context.bob, [
-          call("session_read", %{"id" => session.id}),
-          call("session_read", %{"id" => @missing})
-        ])
+        coordinate(ctx, ctx.bob, [read.(%{"id" => id}), read.(%{"id" => @missing})])
 
+      assert other.is_error and missing.is_error
       assert Message.text(other) == Message.text(missing)
-    end
+      assert Message.text(other) =~ "no such session"
 
-    test "a null question is an absent one, so no child reads the transcript", context do
-      session = echo_session(context, context.ann)
+      :ok = Sessions.stop(session)
 
-      [read] =
-        coordinate(context, context.ann, [
-          call("session_read", %{"id" => session.id, "question" => nil})
-        ])
+      [stopped, wait] =
+        coordinate(ctx, ctx.ann, [read.(%{"id" => id}), call("session_wait", %{"ids" => [id]})])
 
-      assert Message.text(read) =~ "session #{session.id}, no turn runs"
-    end
+      for msg <- [live, stopped] do
+        text = Message.text(msg)
+        assert text =~ "session #{id}, no turn runs"
+        assert text =~ "user: first words"
+        assert text =~ "assistant: first words"
+      end
 
-    test "with a question, a child reads the transcript and gives its answer", context do
-      session = echo_session(context, context.ann)
-      question = call("session_read", %{"id" => session.id, "question" => "what was said?"})
-      # The child has the coordinator's model, so it takes the next response.
-      [answer] = coordinate(context, context.ann, [question], [["Two words."]])
-      assert Message.text(answer) == "Two words."
+      assert Message.text(wait) =~ "no turn runs"
     end
 
     test "the render keeps the newest messages within the budget" do
@@ -490,11 +369,9 @@ defmodule Helyx.Tool.CoordinatorTest do
 
       for budget <- [300, 1_000, 5_000] do
         text = Helyx.Tool.SessionRead.render("id", snapshot, budget)
-        assert byte_size(text) <= budget
-        assert String.valid?(text)
-        assert text =~ "[earlier messages left out]"
+        assert byte_size(text) <= budget and String.valid?(text)
+        assert text =~ "[earlier messages left out]" and text =~ "message 50"
         assert String.ends_with?(text, "\n\n")
-        assert text =~ "message 50"
       end
 
       all = Helyx.Tool.SessionRead.render("id", snapshot, 1_000_000)
@@ -504,210 +381,158 @@ defmodule Helyx.Tool.CoordinatorTest do
   end
 
   describe "session_wait" do
-    test "an idle session answers at once; a turn end ends the wait", context do
-      idle = echo_session(context, nil)
-      Process.register(self(), :"wait_#{context.core}")
-      model = "blocked_#{System.unique_integer([:positive])}"
-      blocker = call("block", %{"to" => "wait_#{context.core}"})
-      :ok = Fake.script(context.core, model, [[blocker]])
-      {:ok, busy} = Session.start(context.core, model: "fake/#{model}", cwd: context.dir)
+    test "answers at once for idle, waits for turn end, and rejects bad args or other users",
+         ctx do
+      idle = echo_session(ctx, ctx.ann)
+      id = idle.id
+      wait_call = &call("session_wait", &1)
+
+      [nil_dl] = coordinate(ctx, ctx.ann, [wait_call.(%{"ids" => [id], "deadline" => nil})])
+      assert Message.text(nil_dl) == "session #{id}: no turn runs"
+
+      bad = [
+        {wait_call.(%{"ids" => []}), "ids must be a list of 1 to 64"},
+        {wait_call.(%{"ids" => List.duplicate(id, 65)}), "ids must be a list of 1 to 64"},
+        {wait_call.(%{"ids" => [id], "deadline" => 0}), "deadline must be"},
+        {wait_call.(%{"ids" => [id], "deadline" => 3_601}), "deadline must be"}
+      ]
+
+      calls =
+        Enum.map(bad, &elem(&1, 0)) ++
+          [wait_call.(%{"ids" => [id]}), wait_call.(%{"ids" => [@missing]})]
+
+      results = coordinate(ctx, ctx.bob, calls)
+      assert length(results) == length(calls)
+
+      for {res, {_call, expected}} <- Enum.zip(results, bad) do
+        assert res.is_error, expected
+        assert Message.text(res) =~ expected
+      end
+
+      [other_wait, missing_wait] = Enum.drop(results, length(bad))
+      assert other_wait.is_error and missing_wait.is_error
+      assert Message.text(other_wait) =~ "no such session"
+
+      assert String.replace(Message.text(other_wait), id, "X") ==
+               String.replace(Message.text(missing_wait), @missing, "X")
+
+      busy = blocked_session(ctx, ctx.ann)
+      busy_id = busy.id
       :ok = Session.prompt(busy, "go")
-      assert_receive {:blocked, _}
+      assert_receive {:blocked, ^busy_id}
 
       task =
         Task.async(fn ->
-          coordinate(context, nil, [
-            call("session_wait", %{"ids" => [idle.id]}),
-            call("session_wait", %{"ids" => [busy.id], "deadline" => 60})
+          coordinate(ctx, ctx.ann, [
+            wait_call.(%{"ids" => [id]}),
+            wait_call.(%{"ids" => [busy_id], "deadline" => 60})
           ])
         end)
 
-      # The wait subscribed: the busy session has its subscriber.
+      # Wait until session_wait subscribes before aborting the busy turn.
       wait_until(fn -> map_size(:sys.get_state(Session.pid(busy)).subscribers) == 1 end)
       :ok = Session.abort(busy)
       [first, second] = Task.await(task)
-      assert Message.text(first) == "session #{idle.id}: no turn runs"
-      assert Message.text(second) == "session #{busy.id}: the turn ended (aborted)"
+      assert Message.text(first) == "session #{id}: no turn runs"
+      assert Message.text(second) == "session #{busy_id}: the turn ended (aborted)"
     end
 
     @tag :slow
-    test "a wait past its deadline tells the model to wait again", context do
-      Process.register(self(), :"late_#{context.core}")
-      model = "late_#{System.unique_integer([:positive])}"
-      :ok = Fake.script(context.core, model, [[call("block", %{"to" => "late_#{context.core}"})]])
-      {:ok, busy} = Session.start(context.core, model: "fake/#{model}", cwd: context.dir)
+    test "a wait past its deadline tells the model to wait again", ctx do
+      busy = blocked_session(ctx, nil)
+      busy_id = busy.id
       :ok = Session.prompt(busy, "go")
-      assert_receive {:blocked, _}
+      assert_receive {:blocked, ^busy_id}
       started = System.monotonic_time(:millisecond)
-      wait = call("session_wait", %{"ids" => [busy.id], "deadline" => 1})
-      [result] = coordinate(context, nil, [wait])
+      wait = call("session_wait", %{"ids" => [busy_id], "deadline" => 1})
+      [result] = coordinate(ctx, nil, [wait])
       assert Message.text(result) =~ "within 1 s; call session_wait again"
       assert System.monotonic_time(:millisecond) - started >= 1_000
     end
+  end
 
-    test "a null deadline is an absent one, so it is the default", context do
-      idle = echo_session(context, context.ann)
+  test "schedule creates one-shot and recurring wake-ups and enforces Hub rules", ctx do
+    id = echo_session(ctx, ctx.ann).id
+    at = System.os_time(:second) + 600
+    sched = &call("schedule", Map.merge(%{"id" => id, "prompt" => "wake"}, &1))
 
-      [wait] =
-        coordinate(context, context.ann, [
-          call("session_wait", %{"ids" => [idle.id], "deadline" => nil})
-        ])
+    [once, every, past] =
+      coordinate(ctx, ctx.ann, [
+        sched.(%{"at" => at}),
+        sched.(%{"at" => at, "every" => 300}),
+        sched.(%{"at" => at - 1_200})
+      ])
 
-      assert Message.text(wait) == "session #{idle.id}: no turn runs"
+    assert Message.text(once) =~ ~r/^schedule \S+: session #{id} at #{at} once$/
+    assert Message.text(every) =~ "each 300 s"
+    assert Message.text(past) =~ "at must be from now to 366 days on"
+
+    [other] = coordinate(ctx, ctx.bob, [sched.(%{"at" => at, "prompt" => "x"})])
+    assert Message.text(other) =~ "no such session runs"
+  end
+
+  test "Helyx.Coordinator.prepare_start/4 resolves options and worktree cwd; folder/1 validates",
+       ctx do
+    dir = ctx.dir
+    env = %{context: %{model: "fake/context", session_id: "parent_1"}}
+    mode_opts = [model: "fake/mode", model_context: Helyx.ModelContext.Default, tools: ["read"]]
+
+    for {m_opts, extra, model, mctx, tools} <- [
+          {[], [], "fake/context", nil, nil},
+          {mode_opts, [], "fake/mode", Helyx.ModelContext.Default, ["read"]},
+          {mode_opts, [model: "fake/explicit"], "fake/explicit", Helyx.ModelContext.Default,
+           ["read"]}
+        ] do
+      opts = [cwd: dir, model: model, model_context: mctx, tools: tools, thread_of: "parent_1"]
+
+      res =
+        if extra == [],
+          do: Coordinator.prepare_start(env, dir, m_opts),
+          else: Coordinator.prepare_start(env, dir, m_opts, extra)
+
+      assert res == {:ok, %{cwd: dir, model: model, worktree: nil, start_opts: opts}}
     end
 
-    test "bad ids or a bad deadline give an error; another user gets the answer of a missing one",
-         context do
-      session = echo_session(context, context.ann)
+    repo = git_repo(Path.join(dir, "prep_repo"), %{"nested/pkg/keep" => ""})
+    wt_opts = [worktree: %{"branch" => "shared-prep"}, hold: false]
 
-      calls = [
-        call("session_wait", %{"ids" => []}),
-        call("session_wait", %{"ids" => List.duplicate(session.id, 65)}),
-        call("session_wait", %{"ids" => [session.id], "deadline" => 0}),
-        call("session_wait", %{"ids" => [session.id], "deadline" => 3_601}),
-        call("session_wait", %{"ids" => [session.id]}),
-        call("session_wait", %{"ids" => [@missing]})
-      ]
+    assert {:ok, with_wt} =
+             Coordinator.prepare_start(env, Path.join(repo, "nested/pkg"), mode_opts, wt_opts)
 
-      texts = context |> coordinate(context.bob, calls) |> Enum.map(&Message.text/1)
-      assert Enum.at(texts, 0) =~ "ids must be a list of 1 to 64"
-      assert Enum.at(texts, 1) =~ "ids must be a list of 1 to 64"
-      assert Enum.at(texts, 2) =~ "deadline must be"
-      assert Enum.at(texts, 3) =~ "deadline must be"
+    assert with_wt.worktree.branch == "helyx/shared-prep"
+    assert with_wt.cwd == Path.join(with_wt.worktree.path, "nested/pkg")
+    assert with_wt.start_opts[:cwd] == with_wt.cwd
+    assert with_wt.start_opts[:thread_of] == "parent_1"
 
-      assert String.replace(Enum.at(texts, 4), session.id, "X") ==
-               String.replace(Enum.at(texts, 5), @missing, "X")
+    assert Coordinator.folder(dir) == :ok
+
+    for bad <- [".", "relative/path", Path.join(dir, "nope"), nil] do
+      assert {:error, _} = Coordinator.folder(bad)
     end
   end
 
-  describe "schedule" do
-    test "a wake-up of a session of the user; the Hub rules hold", context do
-      session = echo_session(context, context.ann)
-      at = System.os_time(:second) + 600
-
-      calls = [
-        call("schedule", %{"id" => session.id, "at" => at, "prompt" => "wake"}),
-        call("schedule", %{"id" => session.id, "at" => at, "prompt" => "wake", "every" => 300}),
-        call("schedule", %{"id" => session.id, "at" => at - 1_200, "prompt" => "wake"})
-      ]
-
-      [once, every, past] = coordinate(context, context.ann, calls)
-      assert Message.text(once) =~ ~r/^schedule \S+: session #{session.id} at #{at} once$/
-      assert Message.text(every) =~ "each 300 s"
-      assert Message.text(past) =~ "at must be from now to 366 days on"
-
-      [other] =
-        coordinate(context, context.bob, [
-          call("schedule", %{"id" => session.id, "at" => at, "prompt" => "x"})
-        ])
-
-      assert Message.text(other) =~ "no such session runs"
-    end
-  end
-
-  describe "prepare_start/4" do
-    test "resolves model precedence, mode options, thread_of, and worktree cwd", context do
-      env = %{context: %{model: "fake/context", session_id: "parent_1"}}
-
-      assert {:ok, from_context} = Helyx.Coordinator.prepare_start(env, context.dir, [])
-      assert from_context.cwd == context.dir
-      assert from_context.model == "fake/context"
-      assert from_context.worktree == nil
-
-      assert from_context.start_opts == [
-               cwd: context.dir,
-               model: "fake/context",
-               model_context: nil,
-               tools: nil,
-               thread_of: "parent_1"
-             ]
-
-      mode_opts = [model: "fake/mode", model_context: Helyx.ModelContext.Default, tools: ["read"]]
-      assert {:ok, from_mode} = Helyx.Coordinator.prepare_start(env, context.dir, mode_opts)
-      assert from_mode.model == "fake/mode"
-
-      assert from_mode.start_opts == [
-               cwd: context.dir,
-               model: "fake/mode",
-               model_context: Helyx.ModelContext.Default,
-               tools: ["read"],
-               thread_of: "parent_1"
-             ]
-
-      assert {:ok, from_override} =
-               Helyx.Coordinator.prepare_start(env, context.dir, mode_opts,
-                 model: "fake/explicit"
-               )
-
-      assert from_override.model == "fake/explicit"
-      assert from_override.start_opts[:model] == "fake/explicit"
-
-      repo = git_repo(Path.join(context.dir, "prep_repo"))
-      sub = Path.join(repo, "nested/pkg")
-      File.mkdir_p!(sub)
-      File.write!(Path.join(sub, "keep"), "")
-      git!(repo, ["add", "."])
-      git!(repo, ["commit", "-m", "sub"])
-      worktree_root(context)
-
-      assert {:ok, with_wt} =
-               Helyx.Coordinator.prepare_start(env, sub, mode_opts,
-                 worktree: %{"branch" => "shared-prep"},
-                 hold: false
-               )
-
-      assert with_wt.worktree.branch == "helyx/shared-prep"
-      assert with_wt.cwd == Path.join(with_wt.worktree.path, "nested/pkg")
-      assert with_wt.start_opts[:cwd] == with_wt.cwd
-      assert with_wt.start_opts[:thread_of] == "parent_1"
-    end
-
-    test "folder/1 rejects relative, missing, and non-binary folders", context do
-      assert :ok == Helyx.Coordinator.folder(context.dir)
-      assert {:error, _} = Helyx.Coordinator.folder("relative/path")
-      assert {:error, _} = Helyx.Coordinator.folder(Path.join(context.dir, "nope"))
-      assert {:error, _} = Helyx.Coordinator.folder(nil)
-    end
-  end
-
-  defp wait_until(fun, tries \\ 200) do
-    cond do
-      fun.() -> :ok
-      tries == 0 -> flunk("the condition did not hold")
-      true -> Process.sleep(10) && wait_until(fun, tries - 1)
-    end
-  end
-
-  defp git_repo(dir) do
+  defp git_repo(dir, files \\ %{}) do
     File.mkdir_p!(dir)
     git!(dir, ["init"])
     git!(dir, ["commit", "--allow-empty", "-m", "one"])
+
+    for {rel, content} <- files do
+      path = Path.join(dir, rel)
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, content)
+    end
+
+    if files != %{} do
+      git!(dir, ["add", "."])
+      git!(dir, ["commit", "-m", "files"])
+    end
+
     dir
   end
 
-  # The worktree root of the test, put back at its end. The tools read the
-  # application env of `helyx_plugins`.
-  defp worktree_root(context) do
-    root = Path.join(context.dir, "worktrees")
-    previous = Application.get_env(:helyx_plugins, :worktree_root)
-    Application.put_env(:helyx_plugins, :worktree_root, root)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:helyx_plugins, :worktree_root, previous),
-        else: Application.delete_env(:helyx_plugins, :worktree_root)
-    end)
-
-    root
-  end
-
   defp git!(dir, args) do
-    {out, 0} =
-      System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t" | args],
-        cd: dir,
-        stderr_to_stdout: true
-      )
-
+    argv = ["-c", "user.name=t", "-c", "user.email=t@t" | args]
+    {out, 0} = System.cmd("git", argv, cd: dir, stderr_to_stdout: true)
     out
   end
 end
