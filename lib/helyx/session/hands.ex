@@ -129,20 +129,6 @@ defmodule Helyx.Session.Hands do
   def sync_plugins(hands, tools, hooks),
     do: GenServer.call(hands, {:sync_plugins, tools, hooks}, :infinity)
 
-  @doc """
-  Atomically cancels any running tasks belonging to `disabled` and installs
-  replacement `tools` and `hooks` tables in one call so live sessions never
-  observe an intermediate state without active hooks.
-  """
-  @spec swap_plugins(
-          pid(),
-          MapSet.t(module()),
-          %{String.t() => module()},
-          %{Helyx.Hook.point() => [{module(), pos_integer()}]}
-        ) :: [String.t()]
-  def swap_plugins(hands, disabled, tools, hooks),
-    do: GenServer.call(hands, {:swap_plugins, disabled, tools, hooks}, :infinity)
-
   @impl true
   def init(%State{} = state) do
     Process.flag(:trap_exit, true)
@@ -265,20 +251,6 @@ defmodule Helyx.Session.Hands do
           into: %{},
           do: {point, kept}
 
-    {call_ids, state} = cancel_and_replace_plugins(state, disabled, tools, hooks)
-    {:reply, call_ids, state}
-  end
-
-  defp call({:swap_plugins, disabled, tools, hooks}, _from, state) do
-    {call_ids, state} = cancel_and_replace_plugins(state, disabled, tools, hooks)
-    {:reply, call_ids, state}
-  end
-
-  defp call({:sync_plugins, tools, hooks}, _from, state) do
-    {:reply, :ok, %{state | tools: tools, hooks: hooks}}
-  end
-
-  defp cancel_and_replace_plugins(state, disabled, tools, hooks) do
     direct_refs =
       for {ref, %Entry{tool: tool}} <- state.tasks,
           tool != nil and MapSet.member?(disabled, tool),
@@ -308,7 +280,11 @@ defmodule Helyx.Session.Hands do
       end)
 
     call_ids = for {_turn_id, call_id} <- cancelled_calls, do: call_id
-    {call_ids, state}
+    {:reply, call_ids, state}
+  end
+
+  defp call({:sync_plugins, tools, hooks}, _from, state) do
+    {:reply, :ok, %{state | tools: tools, hooks: hooks}}
   end
 
   defp call_id_of({:call, call_id}), do: call_id

@@ -133,10 +133,6 @@ defmodule Helyx.Session.Server.Calls do
     {:reply, :ok, refresh_plugins(state)}
   end
 
-  def handle({:swap_plugins, disabled}, _from, %State{} = state) do
-    {:reply, :ok, swap_plugins(state, disabled)}
-  end
-
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
   def handle({:revoke_grants, revoked}, from, %State{} = state) do
@@ -227,6 +223,7 @@ defmodule Helyx.Session.Server.Calls do
   defp disable_plugins(state, disabled) do
     old_version = state.registry.version
     old_specs = state.registry.specs
+    old_fixed = state.registry.fixed
     old_memory = state.plugins.memory
     registry = ToolRegistry.disable(state.registry, disabled)
     plugins = State.disable_plugins(state.plugins, disabled)
@@ -242,7 +239,7 @@ defmodule Helyx.Session.Server.Calls do
     state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
     state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
 
-    if registry.specs != old_specs,
+    if registry.specs != old_specs or registry.fixed != old_fixed,
       do: close_idle_provider(state),
       else: state
   end
@@ -271,59 +268,6 @@ defmodule Helyx.Session.Server.Calls do
     if registry.specs != old_specs or registry.fixed != old_fixed,
       do: close_idle_provider(state),
       else: state
-  end
-
-  defp swap_plugins(%State{core: core} = state, disabled) do
-    old_version = state.registry.version
-    old_specs = state.registry.specs
-    old_fixed = state.registry.fixed
-    old_plugins = state.plugins
-    old_memory = old_plugins.memory
-
-    registry =
-      state.registry
-      |> ToolRegistry.disable(disabled)
-      |> ToolRegistry.refresh_fixed(core)
-
-    pruned_plugins = State.disable_plugins(old_plugins, disabled)
-
-    plugins = %{
-      model_context:
-        pruned_plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
-      compaction:
-        pruned_plugins.compaction || List.first(Helyx.Core.plugins(core, Helyx.Compaction)),
-      memory: pruned_plugins.memory || List.first(Helyx.Core.plugins(core, Helyx.Memory))
-    }
-
-    sources = Map.reject(state.sources, fn {_pid, plugin} -> MapSet.member?(disabled, plugin) end)
-
-    cancelled_calls =
-      if state.hands != nil,
-        do:
-          Hands.swap_plugins(
-            state.hands,
-            disabled,
-            ToolRegistry.modules(registry),
-            Helyx.Core.hooks(core)
-          ),
-        else: []
-
-    state = %{state | registry: registry, plugins: plugins, sources: sources}
-    state = sync_memory_change(state, old_memory, plugins.memory)
-    state = if pruned_plugins != old_plugins, do: stop_prepare(state), else: state
-    state = Enum.reduce(cancelled_calls, state, &Asks.call_end(&2, &1))
-    state = if registry.version != old_version, do: Sources.wake_waiters(state), else: state
-
-    if registry.specs != old_specs or registry.fixed != old_fixed,
-      do: close_idle_provider(state),
-      else: state
-  end
-
-  defp sync_memory_change(state, same, same), do: state
-
-  defp sync_memory_change(state, old_memory, new_memory) do
-    state = if old_memory != nil, do: Sync.close(state), else: state
-    if new_memory != nil, do: Sync.open(state), else: state
   end
 
   defp stop_prepare(%State{phase: %{turn: %Turn{prepare: {ref, pid, _messages}}}} = state) do

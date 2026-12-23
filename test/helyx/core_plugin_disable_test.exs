@@ -273,7 +273,7 @@ defmodule Helyx.CorePluginDisableTest do
     assert Core.plugins(core, Helyx.Tool) == []
   end
 
-  test "disable, re-enable, and swap refresh live hooks and reject invalid swaps" do
+  test "disable and enable refresh live hooks and reject invalid plugins" do
     turns = [
       [call("c1", "second_tool")],
       ["d1"],
@@ -283,12 +283,13 @@ defmodule Helyx.CorePluginDisableTest do
       ["d3"]
     ]
 
-    # Start without DenyToolHook so swap_plugins proves a newly introduced denial hook takes effect.
+    # Start without DenyToolHook so enable_plugins proves a newly introduced denial hook takes effect.
     {core, session} = start_session([ScriptProvider, SecondTool, SettleHook], turns)
 
-    assert :ok = Core.swap_plugins(core, [SettleHook], [DenyToolHook])
+    assert :ok = Core.disable_plugins(core, [SettleHook])
+    assert :ok = Core.enable_plugins(core, [DenyToolHook])
     assert Core.plugins(core, Helyx.Hook) == [DenyToolHook]
-    {msg1, turn1} = prompt_tool(session, "after swap")
+    {msg1, turn1} = prompt_tool(session, "after enable")
     assert msg1.is_error and Message.text(msg1) =~ "denied by hook"
     assert turn1.outcome == :done
 
@@ -304,11 +305,9 @@ defmodule Helyx.CorePluginDisableTest do
     assert turn3.outcome == :done
 
     assert {:error, {:plugin_callback_failed, %RuntimeError{message: "boom in id/0"}}} =
-             Core.swap_plugins(core, [DenyToolHook], [RaisingProvider])
+             Core.enable_plugins(core, [RaisingProvider])
 
     assert Core.plugins(core, Helyx.Hook) == [SettleHook, DenyToolHook]
-    assert :ok = Core.swap_plugins(core, [DenyToolHook], [SettleHook])
-    assert Core.plugins(core, Helyx.Hook) == [SettleHook]
   end
 
   test "disabling a running provider delivers provider_down and rejects subsequent starts" do
@@ -379,7 +378,7 @@ defmodule Helyx.CorePluginDisableTest do
     refute_receive {:memory_synced, _count}, 100
   end
 
-  test "swap_plugins/3 replaces fixed tools both ways while preserving restrictions" do
+  test "disable and enable replace fixed tools both ways while preserving restrictions" do
     turns = [
       [call("t1", "product_greet")],
       ["ok"],
@@ -391,7 +390,8 @@ defmodule Helyx.CorePluginDisableTest do
     {core, session} =
       start_session([ScriptProvider, ProductTool, SecondTool], turns, tools: ["product_greet"])
 
-    assert :ok = Core.swap_plugins(core, [ProductTool], [ReplacementProductTool])
+    assert :ok = Core.disable_plugins(core, [ProductTool])
+    assert :ok = Core.enable_plugins(core, [ReplacementProductTool])
     {msg1, _} = prompt_tool(session, "replacement")
     assert msg1.tool_call_id == "t1" and not msg1.is_error
     assert Message.text(msg1) == "hello from replacement"
@@ -401,7 +401,8 @@ defmodule Helyx.CorePluginDisableTest do
     assert msg2.tool_call_id == "t2" and msg2.is_error
     assert Message.text(msg2) =~ "unknown tool: second_tool"
 
-    assert :ok = Core.swap_plugins(core, [ReplacementProductTool], [ProductTool])
+    assert :ok = Core.disable_plugins(core, [ReplacementProductTool])
+    assert :ok = Core.enable_plugins(core, [ProductTool])
     {msg3, _} = prompt_tool(session, "original")
     assert msg3.tool_call_id == "t3" and not msg3.is_error
     assert Message.text(msg3) == "hello from product"

@@ -38,12 +38,7 @@ defmodule Helyx.Core.PluginState do
 
   @spec enable_plugins(Helyx.Core.name(), [module()]) :: :ok | {:error, term()}
   def enable_plugins(core, modules) do
-    swap_plugins(core, [], modules)
-  end
-
-  @spec swap_plugins(Helyx.Core.name(), [module()], [module()]) :: :ok | {:error, term()}
-  def swap_plugins(core, disable, enable) do
-    GenServer.call(server_name(core), {:swap_plugins, disable, enable}, :infinity)
+    GenServer.call(server_name(core), {:enable_plugins, modules}, :infinity)
   catch
     :exit, {:noproc, _} ->
       raise ArgumentError, "the Core #{inspect(core)} is not running"
@@ -78,12 +73,8 @@ defmodule Helyx.Core.PluginState do
     {:reply, :ok, %{state | snapshot: snapshot}}
   end
 
-  def handle_call({:swap_plugins, disable, enable}, _from, state) do
-    next_disabled =
-      state.snapshot.disabled_plugins
-      |> MapSet.union(MapSet.new(disable))
-      |> MapSet.difference(MapSet.new(enable))
-
+  def handle_call({:enable_plugins, enable}, _from, state) do
+    next_disabled = MapSet.difference(state.snapshot.disabled_plugins, MapSet.new(enable))
     missing = Enum.reject(enable, &(&1 in state.snapshot.all_plugins))
     all_plugins = Enum.uniq(state.snapshot.all_plugins ++ missing)
     active = Enum.reject(all_plugins, &MapSet.member?(next_disabled, &1))
@@ -91,24 +82,13 @@ defmodule Helyx.Core.PluginState do
     case rebuild_snapshot(state.snapshot, all_plugins, active, missing, next_disabled) do
       {:ok, snapshot} ->
         :ets.insert(state.table, {:state, snapshot})
-        notify_transition(state.core, disable, enable, next_disabled)
+        notify_sessions(state.core, :refresh_plugins)
         {:reply, :ok, %{state | snapshot: snapshot}}
 
       {:error, _reason} = error ->
         {:reply, error, state}
     end
   end
-
-  defp notify_transition(_core, [], [], _disabled), do: :ok
-
-  defp notify_transition(core, [], _enable, _disabled),
-    do: notify_sessions(core, :refresh_plugins)
-
-  defp notify_transition(core, _disable, [], disabled),
-    do: notify_sessions(core, {:disable_plugins, disabled})
-
-  defp notify_transition(core, _disable, _enable, disabled),
-    do: notify_sessions(core, {:swap_plugins, disabled})
 
   defp rebuild_snapshot(snapshot, all_plugins, active, missing, disabled) do
     with {:ok, table} <- Helyx.Core.Plugins.resolve(active),
