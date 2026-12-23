@@ -5,7 +5,7 @@
 // An enum with fields is an object whose `type` is the lowerCamel case name.
 // A u64 crosses as a JS number.
 
-import type { Billing } from "../../../shared/models";
+import type { Billing, ProviderReason } from "../../../shared/models";
 
 export interface Snapshot {
   line: string;
@@ -72,6 +72,7 @@ export interface Provider {
   available: boolean;
   models: string[];
   modelInfo: ModelInfo[];
+  reason?: ProviderReason | null;
 }
 
 export interface ModelInfo {

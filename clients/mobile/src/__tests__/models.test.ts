@@ -55,6 +55,38 @@ describe("models", () => {
     expect(providerStates([{ id: "opencode", harness: true, available: true, models: [], modelInfo: [] }])).toEqual([
       { id: "opencode", name: "Opencode", state: "Ready · Managed by provider" },
     ]);
+
+    // Antigravity harness with discovered models flows into Mobile picker cleanly.
+    const agy = {
+      id: "antigravity",
+      harness: true,
+      available: true,
+      models: ["gemini-4-carbon", "gemini-4-neon"],
+      modelInfo: [
+        { id: "gemini-4-carbon", displayName: "Gemini 4 Carbon", billing: "unknown" as const, contextWindow: null, effortLevels: ["low", "high"], defaultEffort: "high" },
+        { id: "gemini-4-neon", displayName: "Gemini 4 Neon", billing: "unknown" as const, contextWindow: null, effortLevels: ["low", "high"], defaultEffort: "high" },
+      ],
+    };
+    expect(providerEntries([agy])).toEqual([
+      { id: "antigravity", name: "Antigravity", count: 2, billing: "Managed by provider", available: true },
+    ]);
+    expect(modelCatalog([agy]).map((m) => [m.ref, m.name, m.defaultEffort])).toEqual([
+      ["antigravity/gemini-4-carbon", "Gemini 4 Carbon", "high"],
+      ["antigravity/gemini-4-neon", "Gemini 4 Neon", "high"],
+    ]);
+    expect(
+      providerStates([
+        { id: "agy-auth", harness: true, available: false, models: [], modelInfo: [], reason: "unauthenticated" },
+        { id: "agy-missing", harness: true, available: false, models: [], modelInfo: [], reason: "notFound" },
+        { id: "agy-empty", harness: true, available: true, models: [], modelInfo: [], reason: "noModels" },
+        { id: "agy-down", harness: true, available: true, models: [], modelInfo: [], reason: "unavailable" },
+      ]).map((s) => [s.id, s.state]),
+    ).toEqual([
+      ["agy-auth", "Not signed in. Run the CLI login command on the server."],
+      ["agy-missing", "Not installed on the server."],
+      ["agy-empty", "Ready · Managed by provider · No models available for this account."],
+      ["agy-down", "Ready · Managed by provider · Could not check models right now. Try again."],
+    ]);
   });
 
   it("matches search words across model and provider names and flattens into one mixed picker section", () => {

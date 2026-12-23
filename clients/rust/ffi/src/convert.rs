@@ -117,6 +117,12 @@ fn provider(provider: &frame::Provider) -> ffi::Provider {
                 legacy: info.legacy,
             })
             .collect(),
+        reason: provider.reason.map(|r| match r {
+            frame::ProviderReason::NotFound => ffi::ProviderReason::NotFound,
+            frame::ProviderReason::Unauthenticated => ffi::ProviderReason::Unauthenticated,
+            frame::ProviderReason::NoModels => ffi::ProviderReason::NoModels,
+            frame::ProviderReason::Unavailable => ffi::ProviderReason::Unavailable,
+        }),
     }
 }
 

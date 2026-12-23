@@ -148,6 +148,15 @@ pub enum InboxState {
     Archived,
 }
 
+/// Why a provider is unavailable or has no models, when reported by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ProviderReason {
+    NotFound,
+    Unauthenticated,
+    NoModels,
+    Unavailable,
+}
+
 /// A provider plugin of the server, from `providers.list`.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Provider {
@@ -159,6 +168,8 @@ pub struct Provider {
     pub models: Vec<String>,
     /// The facts of each of `models`; empty from a server that sends none.
     pub model_info: Vec<ModelInfo>,
+    /// Optional reason why the provider is unavailable or has no models.
+    pub reason: Option<ProviderReason>,
 }
 
 /// How a model is billed.

@@ -516,6 +516,22 @@ describe("Settings", () => {
 
     const providerRows = pages({ ...settingsInput, state: { ...STATE, providers: PROVIDERS } }).providers.rows;
     expect(providerRows.map((r) => r.title)).toEqual(["Default model", "Default thinking level", "OpenAI", "Kestrel", "Tessera"]);
+    const reasonRows = pages({
+      ...settingsInput,
+      state: {
+        ...STATE,
+        providers: [
+          { id: "agy-auth", harness: true, available: false, models: [], reason: "unauthenticated" },
+          { id: "agy-empty", harness: true, available: true, models: [], reason: "no_models" },
+          { id: "agy-down", harness: true, available: true, models: [], reason: "unavailable" },
+        ],
+      },
+    }).providers.rows.slice(2);
+    expect(reasonRows.map((r) => [r.sentence, r.control])).toEqual([
+      ["Not signed in. Run the CLI login command on the server.", { kind: "value", text: "Sign in required" }],
+      ["Managed by provider. No models available for this account.", { kind: "value", text: "Ready" }],
+      ["Managed by provider. Could not check models right now. Try again.", { kind: "value", text: "Check failed" }],
+    ]);
     const modelOpts = (providerRows[0].control as { options: { value: string }[] }).options.map((o) => o.value);
     expect(modelOpts).toContain("openai/gpt-5.1");
     expect(modelOpts).not.toContain("openai/gpt-4.1");

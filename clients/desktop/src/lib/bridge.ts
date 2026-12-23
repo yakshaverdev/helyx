@@ -169,6 +169,7 @@ export interface RawProvider {
   name?: string | null;
   billing?: string | null;
   limit?: ProviderLimit | null;
+  reason?: string | null;
   modelInfo?: Record<string, RawModelInfo> | (RawModelInfo & { id: string })[] | null;
 }
 
@@ -356,6 +357,7 @@ function mapProvider(p: RawProvider): Provider {
     model_info: mapModelInfo(p.modelInfo),
     billing,
     limit: p.limit ?? undefined,
+    ...(p.reason ? { reason: p.reason } : {}),
   };
 }
 

@@ -5,8 +5,8 @@
 
 use helyx_client_core::fold::State as SessionState;
 use helyx_client_core::frame::{
-    Billing, CheckpointInfo, GitFile, LiveSession, ModelInfo, PairedPeer, Provider, Reply,
-    SavedSession, SearchHit, Worktree,
+    Billing, CheckpointInfo, GitFile, LiveSession, ModelInfo, PairedPeer, Provider, ProviderReason,
+    Reply, SavedSession, SearchHit, Worktree,
 };
 use helyx_client_core::json::Json;
 use helyx_client_core::link::{Link, name_ok};
@@ -81,6 +81,8 @@ pub struct ProviderView {
     pub models: Vec<String>,
     /// The facts of each of `models`; empty from a server that sends none.
     pub model_info: Vec<ModelInfoView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 /// The facts of one model: its name, billing, context window, and efforts.
@@ -127,6 +129,12 @@ impl ProviderView {
                 available: provider.available,
                 models: provider.models.clone(),
                 model_info: provider.model_info.iter().map(ModelInfoView::new).collect(),
+                reason: provider.reason.map(|r| match r {
+                    ProviderReason::NotFound => "not_found",
+                    ProviderReason::Unauthenticated => "unauthenticated",
+                    ProviderReason::NoModels => "no_models",
+                    ProviderReason::Unavailable => "unavailable",
+                }),
             })
             .collect()
     }
@@ -1459,6 +1467,7 @@ mod tests {
             available: true,
             models: vec![format!("{id}/m")],
             model_info: vec![],
+            reason: None,
         }
     }
 
@@ -1506,6 +1515,14 @@ mod tests {
                 }
             ])
         );
+        assert!(json[0].get("reason").is_none());
+
+        let mut unauth = provider("antigravity");
+        unauth.available = false;
+        unauth.models.clear();
+        unauth.reason = Some(ProviderReason::Unauthenticated);
+        let unauth_json = serde_json::to_value(ProviderView::visible(&[unauth])).unwrap();
+        assert_eq!(unauth_json[0]["reason"], "unauthenticated");
     }
 
     #[test]

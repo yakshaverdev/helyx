@@ -153,6 +153,12 @@ describe("mapSnapshot", () => {
       ["partial", "Managed by provider"],
       ["mixed", "Managed by provider"],
     ]);
+
+    expect(
+      map({
+        providers: [prov({ id: "antigravity", available: false, models: [], reason: "unauthenticated" })],
+      }).providers[0].reason,
+    ).toBe("unauthenticated");
   });
 
   it("maps followed session modes, effort, turn timing, and connection statuses", () => {

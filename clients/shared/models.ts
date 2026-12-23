@@ -81,6 +81,27 @@ export function providerBilling(
   return labels.size === 1 ? [...labels][0] : BILLING_LABELS.unknown;
 }
 
+/** Why a provider is unavailable or has no models (wire snake_case or UniFFI camelCase). */
+export type ProviderReason = "not_found" | "unauthenticated" | "no_models" | "unavailable" | "notFound" | "noModels";
+
+/** Normalizes a provider reason into a short user-facing status note, or null when none applies. */
+export function providerReasonText(reason: string | null | undefined, harness: boolean): string | null {
+  switch (reason) {
+    case "not_found":
+    case "notFound":
+      return harness ? "Not installed on the server." : "No key. Add one on the server.";
+    case "unauthenticated":
+      return "Not signed in. Run the CLI login command on the server.";
+    case "no_models":
+    case "noModels":
+      return "No models available for this account.";
+    case "unavailable":
+      return "Could not check models right now. Try again.";
+    default:
+      return null;
+  }
+}
+
 /** Each word of the query must be in the model name, the provider name, or the ref. */
 export function searchModels<M extends { name: string; providerName: string; ref: string }>(catalog: M[], query: string): M[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);

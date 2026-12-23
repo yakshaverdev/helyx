@@ -72,9 +72,9 @@ defmodule Helyx.HarnessIO do
   def update(%{stream: stream} = state, fields),
     do: %{state | stream: struct!(stream, fields)}
 
-  def launch(exe, args, cwd, %{stream: %Stream{env: env}} = state) do
+  def launch(exe, args, cwd, %{stream: %Stream{env: env}} = state, opts \\ []) do
     ["/bin/sh", "-c", ~S(exec "$0" "$@" 2>/dev/null), exe | args]
-    |> start(cwd, :open, state, grace_ms: @term_grace_ms, env: env)
+    |> start(cwd, :open, state, Keyword.merge([grace_ms: @term_grace_ms, env: env], opts))
   end
 
   def stop(%{stream: %Stream{port: port}}), do: Helyx.Watchdog.close(port)

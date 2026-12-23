@@ -7,8 +7,8 @@ mod common;
 
 use helyx_client_core::client::{Client, Next, Output, Refusal};
 use helyx_client_core::frame::{
-    Billing, CheckpointInfo, GitFile, ModelInfo, PairedPeer, Provider, Reply, SearchHit,
-    StartedWorktree, Worktree,
+    Billing, CheckpointInfo, GitFile, ModelInfo, PairedPeer, Provider, ProviderReason, Reply,
+    SearchHit, StartedWorktree, Worktree,
 };
 use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{self, Json, decode};
@@ -753,7 +753,8 @@ fn typed_replies_decode_results_errors_and_breaks() {
         (
             Op::providers_list(),
             json!({"providers": [
-                {"id": "openai", "kind": "api", "available": false, "models": ["gpt-5", "o3"]},
+                {"id": "openai", "kind": "api", "available": false, "models": ["gpt-5", "o3"],
+                 "reason": "unauthenticated"},
                 {"id": "codex", "kind": "harness", "available": true, "models": ["gpt-5", "o4"],
                  "model_info": [
                      {"id": "gpt-5", "display_name": "gpt-5", "billing": "unknown",
@@ -771,6 +772,7 @@ fn typed_replies_decode_results_errors_and_breaks() {
                     available: false,
                     models: vec!["gpt-5".into(), "o3".into()],
                     model_info: vec![],
+                    reason: Some(ProviderReason::Unauthenticated),
                 },
                 Provider {
                     id: "codex".into(),
@@ -797,6 +799,7 @@ fn typed_replies_decode_results_errors_and_breaks() {
                             legacy: false,
                         },
                     ],
+                    reason: None,
                 },
             ]),
         ),

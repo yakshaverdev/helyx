@@ -35,6 +35,26 @@ describe("the model catalogue", () => {
     expect(entries[1]).toMatchObject({ billing: "Pay per token", limit: null });
     // Harness with no billing / model_info defaults to Managed by provider, never Subscription.
     expect(entries[2]).toMatchObject({ billing: "Managed by provider", limited: true });
+
+    // Antigravity harness with discovered models and efforts flows into Desktop picker cleanly.
+    const agy: Provider = {
+      id: "antigravity",
+      harness: true,
+      available: true,
+      models: ["gemini-4-carbon", "gemini-4-neon"],
+      billing: "Managed by provider",
+      model_info: {
+        "gemini-4-carbon": { name: "Gemini 4 Carbon", efforts: ["low", "high"], default_effort: "high" },
+        "gemini-4-neon": { name: "Gemini 4 Neon", efforts: ["low", "high"], default_effort: "high" },
+      },
+    };
+    expect(providerEntries([agy])).toEqual([
+      { id: "antigravity", name: "Antigravity", count: 2, billing: "Managed by provider", limit: null, limited: false },
+    ]);
+    expect(modelCatalog([agy]).map((m) => [m.ref, m.name, m.defaultEffort])).toEqual([
+      ["antigravity/gemini-4-carbon", "Gemini 4 Carbon", "high"],
+      ["antigravity/gemini-4-neon", "Gemini 4 Neon", "high"],
+    ]);
     for (const [label, list, expected] of [["multiple ready", PROVIDERS, true], ["single ready", PROVIDERS.slice(0, 1), true], ["none ready", [PROVIDERS[3]], false]] as [string, Provider[], boolean][]) {
       expect(showRail(providerEntries(list)), label).toBe(expected);
     }

@@ -5,7 +5,7 @@
 //! with no schema for a custom op (`Sent`).
 use crate::check::{
     Broken, Checked, boolean, field, id, int_key, int_or_null, list_of, object, one_of, optional,
-    optional_bool, string, string_or_null, strings,
+    optional_bool, optional_one_of, string, string_or_null, strings,
 };
 use crate::event::{Event, parse_event};
 use crate::json::Json;
@@ -39,6 +39,15 @@ pub struct LiveSession {
 /// The test provider that a test server registers; client apps never offer it.
 pub const HIDDEN_PROVIDER: &str = "fake";
 
+/// Why a provider is unavailable or has no models, when reported by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderReason {
+    NotFound,
+    Unauthenticated,
+    NoModels,
+    Unavailable,
+}
+
 /// A provider plugin of the server, from `providers.list`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Provider {
@@ -51,6 +60,8 @@ pub struct Provider {
     /// The facts of each of `models`, in their order; empty from a server
     /// that sends no `model_info`.
     pub model_info: Vec<ModelInfo>,
+    /// Optional reason why the provider is unavailable or has no models.
+    pub reason: Option<ProviderReason>,
 }
 
 /// How a model is billed, from `providers.list`.
@@ -634,6 +645,18 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
                         Some(_) => list_of(item, "model_info", "provider", parse_model_info)?,
                         None => Vec::new(),
                     },
+                    reason: optional_one_of(
+                        item,
+                        "reason",
+                        &["not_found", "unauthenticated", "no_models", "unavailable"],
+                        "provider",
+                    )?
+                    .map(|r| match r {
+                        "not_found" => ProviderReason::NotFound,
+                        "unauthenticated" => ProviderReason::Unauthenticated,
+                        "no_models" => ProviderReason::NoModels,
+                        _ => ProviderReason::Unavailable,
+                    }),
                 })
             })?)
         }
