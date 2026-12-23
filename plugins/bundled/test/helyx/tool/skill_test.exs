@@ -1,13 +1,12 @@
 defmodule Helyx.Tool.SkillTest do
   use ExUnit.Case, async: true
 
-  import Helyx.Test.Events, only: [wait_ms: 0]
+  import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]
 
-  alias Helyx.Message
+  alias Helyx.{Message, Session, Sessions, Skills}
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
-  alias Helyx.Skills
-  alias Helyx.Test.ToolRunner
+  alias Helyx.Tool.Skill
 
   @moduletag :tmp_dir
 
@@ -15,136 +14,87 @@ defmodule Helyx.Tool.SkillTest do
   @name "probe-skill-471"
 
   setup %{tmp_dir: dir} do
-    core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake, Helyx.Tool.Skill]})
-    File.mkdir_p!(Path.join(dir, ".git"))
     folder = Path.join(dir, ".agents/skills/#{@name}")
-    File.mkdir_p!(folder)
-
-    File.write!(
-      Path.join(folder, "SKILL.md"),
-      "---\nname: #{@name}\ndescription: Probe.\n---\nDo it.\n"
-    )
-
+    Enum.each([Path.join(dir, ".git"), folder], &File.mkdir_p!/1)
+    body = "---\nname: #{@name}\ndescription: Probe.\n---\nDo it.\n"
+    File.write!(Path.join(folder, "SKILL.md"), body)
     [skill] = Enum.filter(Skills.scan(dir, System.user_home!()).skills, &(&1.name == @name))
-    %{core: core, skill: skill}
+    %{skill: skill}
   end
 
-  defp call(args),
-    do: %ToolCall{id: "c#{System.unique_integer([:positive])}", name: "skill", arguments: args}
+  defp load_call do
+    id = "c#{System.unique_integer([:positive])}"
+    [%ToolCall{id: id, name: "skill", arguments: %{"name" => @name}}]
+  end
 
-  # Runs `responses` in one turn of a new session after `prompt`, and gives
-  # the tool result messages in order.
-  defp results(core, dir, prompt, responses) do
+  # Runs one scripted turn, drains events through :turn_end, and stops the session.
+  defp run_turn(core, dir, prompt, responses) do
     model = "skill_#{System.unique_integer([:positive])}"
     :ok = Fake.script(core, model, responses ++ [["Done."]])
-    {:ok, session} = Helyx.Session.start(core, model: "fake/#{model}", cwd: dir)
-    {:ok, _, _} = Helyx.Session.subscribe(session)
-    :ok = Helyx.Session.prompt(session, prompt)
-    for _ <- responses, do: result()
+    {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
+    {:ok, _snapshot, ref} = Session.subscribe(session)
+    :ok = Session.prompt(session, prompt)
+    messages = Enum.map(of_type(collect_until(:turn_end), :tool_execution_end), & &1.message)
+    Process.demonitor(ref, [:flush])
+    :ok = Sessions.stop(session)
+    {session.id, messages}
   end
 
-  defp result do
-    assert_receive {:helyx_event,
-                    %Helyx.Event{type: :tool_execution_end, data: %{message: message}}},
-                   wait_ms()
-
-    message
-  end
-
-  test "a first load gives the load text, a second load in the session gives the note", %{
-    core: core,
+  test "loads skill once per transcript across repeats, slash commands, and child sessions", %{
     tmp_dir: dir,
     skill: skill
   } do
-    [first, second] =
-      results(core, dir, "go", [[call(%{"name" => @name})], [call(%{"name" => @name})]])
+    core = :"core_#{System.unique_integer([:positive])}"
+    plugins = [Fake, Helyx.Tool.Agent, Skill]
+    opts = [name: core, plugins: plugins, sessions_dir: Path.join(dir, "sessions")]
+    start_supervised!({Helyx.Core, opts}, id: core)
 
+    # First load returns full text; second load in the same session returns a short note.
+    {_id, [first, second]} = run_turn(core, dir, "go", [load_call(), load_call()])
     refute first.is_error
     assert Message.text(first) == Skills.text(skill)
     refute second.is_error
     assert Message.text(second) == Skills.note(skill)
     assert Message.text(second) =~ Path.join(skill.folder, "SKILL.md")
-  end
 
-  test "a user command counts as a load", %{core: core, tmp_dir: dir, skill: skill} do
+    # A slash-command expansion in the prompt already counts as a load.
     prompt = Skills.expand("/#{@name} 730", dir, System.user_home!())
-    [result] = results(core, dir, prompt, [[call(%{"name" => @name})]])
-    assert Message.text(result) == Skills.note(skill)
-  end
+    {_id, [expanded]} = run_turn(core, dir, prompt, [load_call()])
+    assert Message.text(expanded) == Skills.note(skill)
 
-  test "an unknown name and a missing name are errors", %{core: core, tmp_dir: dir} do
-    long = String.duplicate("x", 1_000)
+    # docs/features/skills.md, decision 9: a child of agent has its own transcript.
+    agent_args = %{"description" => "a task", "prompt" => "load it"}
+    agent = %ToolCall{id: "a1", name: "agent", arguments: agent_args}
 
-    unknown = ToolRunner.run_tool(core, call(%{"name" => long}), dir)
-    assert unknown.is_error
+    {session_id, [parent_load, child_answer]} =
+      run_turn(core, dir, "go", [load_call(), [agent], load_call(), ["child answer"]])
 
-    assert Message.text(unknown) ==
-             "unknown skill: #{String.duplicate("x", 64)}; the skills are listed in the system prompt"
-
-    # 64 bytes echo whole; 65 bytes, and 68 bytes of 4-byte characters, are
-    # cut to 64.
-    for {name, echo} <- [
-          {String.duplicate("x", 64), String.duplicate("x", 64)},
-          {String.duplicate("x", 65), String.duplicate("x", 64)},
-          {String.duplicate("😀", 17), String.duplicate("😀", 16)}
-        ] do
-      result = ToolRunner.run_tool(core, call(%{"name" => name}), dir)
-      assert Message.text(result) =~ "unknown skill: #{echo};"
-    end
-
-    for {args, text} <- [{%{}, "name is required"}, {%{"name" => 1}, "name must be a string"}] do
-      result = ToolRunner.run_tool(core, call(args), dir)
-      assert result.is_error
-      assert Message.text(result) == text
-    end
-  end
-
-  # docs/features/skills.md, decision 9: a child of the agent tool has the
-  # skill tool, and its transcript is its own.
-  test "a child session loads a skill with the full text after its parent loaded it", %{
-    tmp_dir: dir,
-    skill: skill
-  } do
-    core = :"core_#{System.unique_integer([:positive])}"
-    sessions = Path.join(dir, "sessions")
-
-    start_supervised!(
-      {Helyx.Core,
-       name: core, plugins: [Fake, Helyx.Tool.Agent, Helyx.Tool.Skill], sessions_dir: sessions},
-      id: core
-    )
-
-    agent = %ToolCall{
-      id: "a1",
-      name: "agent",
-      arguments: %{"description" => "a task", "prompt" => "load it"}
-    }
-
-    # The parent and the child share the script of the model, in the order
-    # of the calls: the parent loads, starts the child, the child loads.
-    model = "skill_#{System.unique_integer([:positive])}"
-
-    :ok =
-      Fake.script(core, model, [
-        [call(%{"name" => @name})],
-        [agent],
-        [call(%{"name" => @name})],
-        ["child answer"],
-        ["Done."]
-      ])
-
-    {:ok, session} = Helyx.Session.start(core, model: "fake/#{model}", cwd: dir)
-    {:ok, _, _} = Helyx.Session.subscribe(session)
-    :ok = Helyx.Session.prompt(session, "go")
-
-    assert Message.text(result()) == Skills.text(skill)
-    assert Message.text(result()) == "child answer"
+    assert Message.text(parent_load) == Skills.text(skill)
+    assert Message.text(child_answer) == "child answer"
 
     {:ok, child} =
-      Helyx.Store.export_jsonl(Helyx.Core.store(core), Helyx.Sessions.child_id(session.id, "a1"))
+      Helyx.Store.export_jsonl(Helyx.Core.store(core), Sessions.child_id(session_id, "a1"))
 
     assert child =~ "Do it."
     refute child =~ "is already loaded"
+  end
+
+  test "rejects missing, non-string, and unknown names with a 64-byte echo cap", %{tmp_dir: dir} do
+    suffix = "; the skills are listed in the system prompt"
+    x64 = String.duplicate("x", 64)
+
+    # 64 bytes echo whole; 65+ bytes and 68 bytes of 4-byte chars are cut to 64.
+    for {name, echo} <- [
+          {x64, x64},
+          {x64 <> "x", x64},
+          {String.duplicate("x", 1_000), x64},
+          {String.duplicate("😀", 17), String.duplicate("😀", 16)}
+        ] do
+      assert Skill.run(%{"name" => name}, dir) == {:error, "unknown skill: #{echo}#{suffix}"}
+    end
+
+    for {args, text} <- [{%{}, "name is required"}, {%{"name" => 1}, "name must be a string"}] do
+      assert Skill.run(args, dir) == {:error, text}
+    end
   end
 end
