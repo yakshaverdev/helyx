@@ -6,7 +6,9 @@ use helyx_client_core::records::{Inbox, Record, Status, User, Visibility};
 use helyx_client_core::undo::{UNDO_WINDOW, UndoStack, inverse};
 use std::time::{Duration, Instant};
 
-fn record(inbox: Inbox, archived: bool) -> Record {
+fn record(archived: bool, edit: impl FnOnce(&mut Inbox)) -> Record {
+    let mut inbox = Inbox::default();
+    edit(&mut inbox);
     Record {
         session: "s1".into(),
         owner: User {
@@ -32,71 +34,41 @@ fn record(inbox: Inbox, archived: bool) -> Record {
 
 #[test]
 fn each_action_has_the_inverse_of_the_record_before_it() {
-    let plain = record(Inbox::default(), false);
-    let pinned = record(
-        Inbox {
-            pinned: true,
-            ..Inbox::default()
-        },
-        false,
-    );
-    let snoozed = record(
-        Inbox {
-            snoozed_until: Some(500),
-            ..Inbox::default()
-        },
-        false,
-    );
-    let settled = record(
-        Inbox {
-            settled_at: Some(10),
-            ..Inbox::default()
-        },
-        false,
-    );
-    let archived = record(
-        Inbox {
-            archived_at: Some(10),
-            ..Inbox::default()
-        },
-        true,
-    );
+    use Organize::{Archive, MarkRead, Pin, Reopen, Settle, Snooze, Unpin, Unsnooze};
 
-    assert_eq!(inverse(&plain, Organize::Pin), Some(Organize::Unpin));
-    assert_eq!(inverse(&pinned, Organize::Pin), None);
-    assert_eq!(inverse(&pinned, Organize::Unpin), Some(Organize::Pin));
-    assert_eq!(inverse(&plain, Organize::Unpin), None);
-    assert_eq!(
-        inverse(&plain, Organize::Snooze(900)),
-        Some(Organize::Unsnooze)
-    );
-    assert_eq!(
-        inverse(&snoozed, Organize::Snooze(900)),
-        Some(Organize::Snooze(500))
-    );
-    assert_eq!(
-        inverse(&snoozed, Organize::Unsnooze),
-        Some(Organize::Snooze(500))
-    );
-    assert_eq!(inverse(&plain, Organize::Unsnooze), None);
-    assert_eq!(inverse(&plain, Organize::Settle), Some(Organize::Reopen));
-    assert_eq!(inverse(&settled, Organize::Settle), None);
-    assert_eq!(inverse(&settled, Organize::Reopen), Some(Organize::Settle));
-    assert_eq!(inverse(&plain, Organize::Archive), Some(Organize::Reopen));
-    assert_eq!(inverse(&archived, Organize::Archive), None);
-    assert_eq!(
-        inverse(&archived, Organize::Reopen),
-        Some(Organize::Archive)
-    );
-    assert_eq!(inverse(&plain, Organize::Reopen), None);
-    assert_eq!(inverse(&plain, Organize::MarkRead(Some(3))), None);
+    let plain = record(false, |_: &mut Inbox| {});
+    let pinned = record(false, |i: &mut Inbox| i.pinned = true);
+    let snoozed = record(false, |i: &mut Inbox| i.snoozed_until = Some(500));
+    let settled = record(false, |i: &mut Inbox| i.settled_at = Some(10));
+    let archived = record(true, |i: &mut Inbox| i.archived_at = Some(10));
+
+    for (label, before, action, expected) in [
+        ("pin plain", &plain, Pin, Some(Unpin)),
+        ("pin pinned", &pinned, Pin, None),
+        ("unpin pinned", &pinned, Unpin, Some(Pin)),
+        ("unpin plain", &plain, Unpin, None),
+        ("snooze plain", &plain, Snooze(900), Some(Unsnooze)),
+        ("resnooze", &snoozed, Snooze(900), Some(Snooze(500))),
+        ("unsnooze snoozed", &snoozed, Unsnooze, Some(Snooze(500))),
+        ("unsnooze plain", &plain, Unsnooze, None),
+        ("settle plain", &plain, Settle, Some(Reopen)),
+        ("settle settled", &settled, Settle, None),
+        ("reopen settled", &settled, Reopen, Some(Settle)),
+        ("archive plain", &plain, Archive, Some(Reopen)),
+        ("archive archived", &archived, Archive, None),
+        ("reopen archived", &archived, Reopen, Some(Archive)),
+        ("reopen plain", &plain, Reopen, None),
+        ("mark read", &plain, MarkRead(Some(3)), None),
+    ] {
+        assert_eq!(inverse(before, action), expected, "{label}");
+    }
 }
 
 #[test]
-fn undo_sends_the_inverse_of_the_newest_action_in_the_window() {
+fn undo_stack_lifo_and_window_expiry() {
     let now = Instant::now();
     let mut stack = UndoStack::new();
-    let plain = record(Inbox::default(), false);
+    let plain = record(false, |_: &mut Inbox| {});
 
     assert!(!stack.can_undo(now));
     assert!(stack.push(&plain, Organize::Pin, now));
@@ -105,24 +77,22 @@ fn undo_sends_the_inverse_of_the_newest_action_in_the_window() {
 
     let later = now + Duration::from_secs(2);
     assert!(stack.can_undo(later));
-    assert_eq!(
-        stack.undo(later),
-        Some(Operation::session_organize("s1", Organize::Reopen))
-    );
-    assert_eq!(
-        stack.undo(later),
-        Some(Operation::session_organize("s1", Organize::Unpin))
-    );
-    assert_eq!(stack.undo(later), None);
-}
+    for (step, expected) in [
+        (
+            "newest (settle)",
+            Some(Operation::session_organize("s1", Organize::Reopen)),
+        ),
+        (
+            "older (pin)",
+            Some(Operation::session_organize("s1", Organize::Unpin)),
+        ),
+        ("empty", None),
+    ] {
+        assert_eq!(stack.undo(later), expected, "{step}");
+    }
 
-#[test]
-fn an_action_past_the_window_cannot_be_undone() {
-    let now = Instant::now();
-    let mut stack = UndoStack::new();
-    assert!(stack.push(&record(Inbox::default(), false), Organize::Archive, now));
-
-    let past = now + UNDO_WINDOW + Duration::from_millis(1);
+    assert!(stack.push(&plain, Organize::Archive, later));
+    let past = later + UNDO_WINDOW + Duration::from_millis(1);
     assert!(!stack.can_undo(past));
     assert_eq!(stack.undo(past), None);
 }

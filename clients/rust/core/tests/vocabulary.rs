@@ -7,21 +7,17 @@ use common::{at, j, load};
 use helyx_client_core::event::EventData;
 use helyx_client_core::frame::{self, OPS, Reply, ServerFrame, Subscribed};
 use helyx_client_core::json::{self, Json};
-use helyx_client_core::message::{Ask, Message};
+use helyx_client_core::message::Ask;
 use helyx_client_core::vocabulary::{
-    Approval, Choice, DEFAULT_HTML_HEIGHT, DiffLine, HtmlBlock, LineKind, MAX_ARGUMENTS_BYTES,
+    Approval, Choice, DEFAULT_HTML_HEIGHT, HtmlBlock, LineKind, MAX_ARGUMENTS_BYTES,
     MAX_DIFF_LINES, MAX_HTML_HEIGHT, MIN_HTML_HEIGHT, Question, SHOWN_DIFF_LINES, UiBlock, View,
     head,
 };
 use serde_json::{Value, json};
 
 /// The UI blocks of a valid frame of the fixtures: those of a tool result,
-/// of a `ui_block` event, of a snapshot, and the request of an ask with a
-/// kind, each with the name of its case.
+/// of a `ui_block` event, of a snapshot, and the request of an ask with a kind.
 fn blocks_of(frame: ServerFrame) -> Vec<Json> {
-    let messages = |messages: &[Message]| -> Vec<Json> {
-        messages.iter().flat_map(|m| m.ui_blocks.clone()).collect()
-    };
     let ask = |ask: &Ask| ask.request.get("kind").map(|_| ask.request.clone());
     match frame {
         ServerFrame::Event { event, .. } => match event.data {
@@ -37,7 +33,10 @@ fn blocks_of(frame: ServerFrame) -> Vec<Json> {
                     ..
                 }),
             ..
-        } => (messages(&snapshot.messages).into_iter())
+        } => snapshot
+            .messages
+            .into_iter()
+            .flat_map(|m| m.ui_blocks)
             .chain(snapshot.ui_blocks.into_iter().map(|s| s.block))
             .chain(snapshot.asks.iter().filter_map(ask))
             .collect(),
@@ -46,6 +45,7 @@ fn blocks_of(frame: ServerFrame) -> Vec<Json> {
 }
 
 /// Every UI block of the valid cases of `server_frames.json`, by case name.
+#[track_caller]
 fn fixture_blocks() -> Vec<(String, Json)> {
     let fixture = load("server_frames.json");
     let mut found = vec![];
@@ -66,8 +66,27 @@ fn fixture_blocks() -> Vec<(String, Json)> {
     found
 }
 
-fn read(value: Value) -> UiBlock {
-    UiBlock::read(&j(&value)).unwrap()
+#[track_caller]
+fn block_with(kind: &str, text: &str, fields: Value) -> UiBlock {
+    let mut block = json!({"kind": kind, "text": text});
+    block
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    UiBlock::read(&j(&block)).unwrap()
+}
+
+#[track_caller]
+fn diff_view(fields: Value) -> View {
+    block_with("diff", "the text", fields).view
+}
+
+/// A hunk of `n` context lines, from line 1.
+fn context_hunk(n: usize) -> Value {
+    json!({
+        "old_start": 1, "old_lines": n, "new_start": 1, "new_lines": n,
+        "lines": Value::Array(vec![json!(" x"); n])
+    })
 }
 
 #[test]
@@ -75,16 +94,10 @@ fn every_ui_block_of_the_fixtures_reads_as_a_model() {
     let found = fixture_blocks();
     assert!(found.len() >= 8, "{}", found.len());
     for (name, value) in &found {
-        let block = UiBlock::read(value).unwrap_or_else(|b| panic!("{name}: {b:?}"));
-        assert_eq!(
-            Some(block.kind.as_str()),
-            value.get("kind").unwrap().as_str()
-        );
-        assert_eq!(
-            Some(block.text.as_str()),
-            value.get("text").unwrap().as_str()
-        );
-        assert_eq!(block.cut, value.get("cut") == Some(&Json::Bool(true)));
+        let b = UiBlock::read(value).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(Some(b.kind.as_str()), at(value, "kind").as_str(), "{name}");
+        assert_eq!(Some(b.text.as_str()), at(value, "text").as_str(), "{name}");
+        assert_eq!(b.cut, value.get("cut") == Some(&Json::Bool(true)), "{name}");
     }
     // Each kind of the document draws natively, any other kind as its text.
     let view = |case: &str| {
@@ -138,149 +151,21 @@ fn every_ui_block_of_the_fixtures_reads_as_a_model() {
 }
 
 #[test]
-fn a_value_that_fails_the_envelope_is_not_a_ui_block() {
-    for value in [
-        json!("form"),
-        json!({"kind": "form"}),
-        json!({"kind": "Form", "text": ""}),
-        json!({"kind": "form", "text": "", "cut": "yes"}),
+fn envelope_and_ask_block_gating() {
+    for (case, value) in [
+        ("not an object", json!("form")),
+        ("missing text", json!({"kind": "form"})),
+        ("uppercase kind", json!({"kind": "Form", "text": ""})),
+        (
+            "non-bool cut",
+            json!({"kind": "form", "text": "", "cut": "yes"}),
+        ),
     ] {
-        assert!(UiBlock::read(&j(&value)).is_err(), "{value}");
+        assert!(UiBlock::read(&j(&value)).is_err(), "{case}");
     }
-    let cut = read(json!({"kind": "future_kind", "text": "x", "cut": true}));
+    let cut = block_with("future_kind", "x", json!({"cut": true}));
     assert!(cut.cut && cut.view == View::Text);
-}
 
-fn question(question: &str, header: &str, options: Value) -> Value {
-    json!({"question": question, "header": header, "multi_select": true, "options": options})
-}
-
-fn options(n: usize) -> Value {
-    (0..n)
-        .map(|i| json!({"label": format!("o{i}"), "description": ""}))
-        .collect()
-}
-
-fn form(questions: Value) -> View {
-    read(json!({"kind": "form", "text": "q", "questions": questions})).view
-}
-
-#[test]
-fn a_form_reads_within_the_bounds_of_its_fields() {
-    let ok = question("q", "h", options(2));
-    let is_form = |questions: Value| matches!(form(questions), View::Form(_));
-    // 1 to 4 questions.
-    assert!(!is_form(json!([])));
-    assert!(is_form(json!([ok, ok, ok, ok])));
-    assert!(!is_form(json!([ok, ok, ok, ok, ok])));
-    assert!(!is_form(json!("q")));
-    // A question of 1 to 1,000 bytes, multibyte too.
-    assert!(!is_form(json!([question("", "h", options(2))])));
-    assert!(is_form(json!([question(
-        &"é".repeat(500),
-        "h",
-        options(2)
-    )])));
-    assert!(!is_form(json!([question(
-        &format!("{}a", "é".repeat(500)),
-        "h",
-        options(2)
-    )])));
-    // A header of 1 to 12 code points, not bytes.
-    assert!(!is_form(json!([question("q", "", options(2))])));
-    assert!(is_form(json!([question("q", &"é".repeat(12), options(2))])));
-    assert!(!is_form(json!([question(
-        "q",
-        &"é".repeat(13),
-        options(2)
-    )])));
-    // 2 to 4 options.
-    assert!(!is_form(json!([question("q", "h", options(1))])));
-    assert!(is_form(json!([question("q", "h", options(4))])));
-    assert!(!is_form(json!([question("q", "h", options(5))])));
-    // A label of 1 to 60 bytes, unique; a description of at most 300 bytes.
-    let option =
-        |label: &str, description: &str| json!({"label": label, "description": description});
-    let with = |a: Value, b: Value| json!([question("q", "h", json!([a, b]))]);
-    assert!(is_form(with(option(&"l".repeat(60), ""), option("b", ""))));
-    assert!(!is_form(with(option(&"l".repeat(61), ""), option("b", ""))));
-    assert!(!is_form(with(option("", ""), option("b", ""))));
-    assert!(!is_form(with(option("a", ""), option("a", "other"))));
-    assert!(is_form(with(
-        option("a", &"d".repeat(300)),
-        option("b", "")
-    )));
-    assert!(!is_form(with(
-        option("a", &"d".repeat(301)),
-        option("b", "")
-    )));
-    assert!(!is_form(with(json!({"label": "a"}), option("b", ""))));
-    // `multi_select`: absent is a single pick; a value is a boolean.
-    let mut single = question("q", "h", options(2));
-    single.as_object_mut().unwrap().remove("multi_select");
-    let View::Form(read) = form(json!([single])) else {
-        panic!()
-    };
-    assert!(!read.questions[0].multi_select);
-    single["multi_select"] = Value::Null;
-    assert!(!is_form(json!([single])));
-}
-
-#[test]
-fn an_approval_reads_its_fields_and_draws_at_most_the_arguments_bound() {
-    let approval = |fields: Value| {
-        let mut block = json!({"kind": "approval", "text": "allow bash?"});
-        block
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        read(block).view
-    };
-    let View::Approval(of) = approval(json!({"tool": "t", "provider": "p", "arguments": "{}"}))
-    else {
-        panic!()
-    };
-    assert_eq!(of.provider.as_deref(), Some("p"));
-    assert!(matches!(
-        approval(json!({"tool": "t", "arguments": "{}"})),
-        View::Approval(Approval { provider: None, .. })
-    ));
-    for unreadable in [
-        json!({"arguments": "{}"}),
-        json!({"tool": "t"}),
-        json!({"tool": "t", "arguments": {}}),
-        json!({"tool": "t", "provider": 1, "arguments": "{}"}),
-    ] {
-        assert_eq!(approval(unreadable.clone()), View::Text, "{unreadable}");
-    }
-}
-
-#[test]
-fn a_drawn_text_keeps_its_head_within_the_bound() {
-    let shown = |text: String| {
-        let (kept, more) = head(&text, MAX_ARGUMENTS_BYTES);
-        (kept.len(), more)
-    };
-    // At the bound, one over it, and characters of 2 to 4 bytes across it.
-    assert_eq!(
-        shown("a".repeat(MAX_ARGUMENTS_BYTES)),
-        (MAX_ARGUMENTS_BYTES, false)
-    );
-    assert_eq!(
-        shown("a".repeat(MAX_ARGUMENTS_BYTES + 1)),
-        (MAX_ARGUMENTS_BYTES, true)
-    );
-    for wide in ["é", "€", "𝄞"] {
-        for before in 1..wide.len() {
-            let across = format!("{}{wide}", "a".repeat(MAX_ARGUMENTS_BYTES - before));
-            assert_eq!(shown(across), (MAX_ARGUMENTS_BYTES - before, true));
-        }
-    }
-    assert_eq!(head("", 0), ("", false));
-}
-
-#[test]
-fn an_ask_draws_the_block_of_its_request_only_when_it_has_a_kind() {
     let ask = |request: Value| {
         Ask::parse(&j(
             &json!({"ask_id": "k1", "call_id": "c1", "tool": "question", "request": request}),
@@ -294,223 +179,283 @@ fn an_ask_draws_the_block_of_its_request_only_when_it_has_a_kind() {
     assert_eq!((block.text.as_str(), block.view), ("pick one", View::Text));
 }
 
-/// A `diff` block with the fallback text `the text` and the fields of `fields`.
-fn diff_block(fields: Value) -> Value {
-    let mut block = json!({"kind": "diff", "text": "the text"});
-    block
-        .as_object_mut()
-        .unwrap()
-        .extend(fields.as_object().unwrap().clone());
-    block
-}
+#[test]
+fn form_reads_within_field_bounds() {
+    let opt = |l: &str, d: &str| json!({"label": l, "description": d});
+    let opts = |n: usize| Value::Array((0..n).map(|i| opt(&format!("o{i}"), "")).collect());
+    let q_obj = |q: &str, h: &str, o: Value| json!({"question": q, "header": h, "multi_select": true, "options": o});
+    let form = |qs: Value| block_with("form", "q", json!({"questions": qs})).view;
+    let q = |t: &str, h: &str, n: usize| json!([q_obj(t, h, opts(n))]);
+    let with = |a: Value, b: Value| json!([q_obj("q", "h", json!([a, b]))]);
+    let ok = q_obj("q", "h", opts(2));
 
-fn diff_view(fields: Value) -> View {
-    read(diff_block(fields)).view
-}
+    let mut no_ms = q_obj("q", "h", opts(2));
+    no_ms.as_object_mut().unwrap().remove("multi_select");
+    let mut null_ms = no_ms.clone();
+    null_ms["multi_select"] = Value::Null;
 
-/// A hunk of `n` context lines, from line 1.
-fn context_hunk(n: usize) -> Value {
-    json!({
-        "old_start": 1, "old_lines": n, "new_start": 1, "new_lines": n,
-        "lines": Value::Array((0..n).map(|_| json!(" x")).collect())
-    })
+    for (case, questions, want) in [
+        ("0 questions", json!([]), false),
+        ("4 questions", json!([ok, ok, ok, ok]), true),
+        ("5 questions", json!([ok, ok, ok, ok, ok]), false),
+        ("non-array questions", json!("q"), false),
+        ("empty question", q("", "h", 2), false),
+        ("1000-byte question", q(&"é".repeat(500), "h", 2), true),
+        (
+            "1001-byte question",
+            q(&format!("{}a", "é".repeat(500)), "h", 2),
+            false,
+        ),
+        ("empty header", q("q", "", 2), false),
+        ("12-char header", q("q", &"é".repeat(12), 2), true),
+        ("13-char header", q("q", &"é".repeat(13), 2), false),
+        ("1 option", q("q", "h", 1), false),
+        ("4 options", q("q", "h", 4), true),
+        ("5 options", q("q", "h", 5), false),
+        (
+            "60-byte label",
+            with(opt(&"l".repeat(60), ""), opt("b", "")),
+            true,
+        ),
+        (
+            "61-byte label",
+            with(opt(&"l".repeat(61), ""), opt("b", "")),
+            false,
+        ),
+        ("empty label", with(opt("", ""), opt("b", "")), false),
+        (
+            "duplicate label",
+            with(opt("a", ""), opt("a", "other")),
+            false,
+        ),
+        (
+            "300-byte description",
+            with(opt("a", &"d".repeat(300)), opt("b", "")),
+            true,
+        ),
+        (
+            "301-byte description",
+            with(opt("a", &"d".repeat(301)), opt("b", "")),
+            false,
+        ),
+        (
+            "missing description",
+            with(json!({"label": "a"}), opt("b", "")),
+            false,
+        ),
+        ("null multi_select", json!([null_ms]), false),
+    ] {
+        assert_eq!(matches!(form(questions), View::Form(_)), want, "{case}");
+    }
+    let View::Form(read) = form(json!([no_ms])) else {
+        panic!()
+    };
+    assert!(!read.questions[0].multi_select);
 }
 
 #[test]
-fn a_diff_reads_its_hunks_and_the_line_numbers_of_each_line() {
+fn approval_fields_and_text_head_bound() {
+    let approval = |fields: Value| block_with("approval", "allow bash?", fields).view;
+    let View::Approval(of) = approval(json!({"tool": "t", "provider": "p", "arguments": "{}"}))
+    else {
+        panic!()
+    };
+    assert_eq!(of.provider.as_deref(), Some("p"));
+    assert!(matches!(
+        approval(json!({"tool": "t", "arguments": "{}"})),
+        View::Approval(Approval { provider: None, .. })
+    ));
+    for (case, fields) in [
+        ("missing tool", json!({"arguments": "{}"})),
+        ("missing arguments", json!({"tool": "t"})),
+        (
+            "non-string arguments",
+            json!({"tool": "t", "arguments": {}}),
+        ),
+        (
+            "non-string provider",
+            json!({"tool": "t", "provider": 1, "arguments": "{}"}),
+        ),
+    ] {
+        assert_eq!(approval(fields), View::Text, "{case}");
+    }
+
+    const N: usize = MAX_ARGUMENTS_BYTES;
+    for (case, text, want) in [
+        ("at bound", "a".repeat(N), (N, false)),
+        ("one over", "a".repeat(N + 1), (N, true)),
+    ] {
+        let (kept, more) = head(&text, N);
+        assert_eq!((kept.len(), more), want, "{case}");
+    }
+    for wide in ["é", "€", "𝄞"] {
+        for before in 1..wide.len() {
+            let across = format!("{}{wide}", "a".repeat(N - before));
+            let (kept, more) = head(&across, N);
+            assert_eq!((kept.len(), more), (N - before, true), "{wide}:-{before}");
+        }
+    }
+    assert_eq!(head("", 0), ("", false));
+}
+
+#[test]
+fn diff_reads_hunks_line_numbers_and_multibyte() {
+    use LineKind::{Added, Context, Removed};
     let View::Diff(diff) = diff_view(json!({
         "path": "lib/a.ex",
-        "added": 2,
+        "added": 3,
         "removed": 2,
         "hunks": [
             {"old_start": 10, "old_lines": 2, "new_start": 10, "new_lines": 2,
              "lines": [" a", "-b", "+c"]},
             {"old_start": 20, "old_lines": 2, "new_start": 22, "new_lines": 2,
-             "lines": [" d", "-e", "+f"]}
+             "lines": [" d", "-e", "+f"]},
+            {"old_start": 1, "old_lines": 0, "new_start": 1, "new_lines": 1,
+             "lines": ["+é𝄞"]}
         ]
     })) else {
         panic!()
     };
+    let lines = |i: usize| -> Vec<_> {
+        diff.hunks[i]
+            .lines
+            .iter()
+            .map(|l| (l.kind, l.text.as_str(), l.old, l.new))
+            .collect()
+    };
     assert_eq!(diff.path, "lib/a.ex");
-    assert_eq!((diff.added, diff.removed), (2, 2));
+    assert_eq!((diff.added, diff.removed), (3, 2));
     assert_eq!(
-        diff.hunks[0].lines,
+        lines(0),
         [
-            DiffLine {
-                kind: LineKind::Context,
-                text: "a".into(),
-                old: Some(10),
-                new: Some(10),
-            },
-            DiffLine {
-                kind: LineKind::Removed,
-                text: "b".into(),
-                old: Some(11),
-                new: None,
-            },
-            DiffLine {
-                kind: LineKind::Added,
-                text: "c".into(),
-                old: None,
-                new: Some(11),
-            },
+            (Context, "a", Some(10), Some(10)),
+            (Removed, "b", Some(11), None),
+            (Added, "c", None, Some(11)),
         ]
     );
     assert_eq!((diff.hunks[1].old_start, diff.hunks[1].new_start), (20, 22));
     assert_eq!(
-        diff.hunks[1].lines,
+        lines(1),
         [
-            DiffLine {
-                kind: LineKind::Context,
-                text: "d".into(),
-                old: Some(20),
-                new: Some(22),
-            },
-            DiffLine {
-                kind: LineKind::Removed,
-                text: "e".into(),
-                old: Some(21),
-                new: None,
-            },
-            DiffLine {
-                kind: LineKind::Added,
-                text: "f".into(),
-                old: None,
-                new: Some(23),
-            },
+            (Context, "d", Some(20), Some(22)),
+            (Removed, "e", Some(21), None),
+            (Added, "f", None, Some(23)),
         ]
     );
+    assert_eq!(lines(2), [(Added, "é𝄞", None, Some(1))]);
 }
 
 #[test]
-fn a_diff_with_no_hunk_reads() {
-    let View::Diff(diff) = diff_view(json!({
-        "path": "lib/a.ex", "added": 0, "removed": 0, "hunks": []
-    })) else {
+fn diff_bounds_and_unreadable_fallback() {
+    let diff_of =
+        |hunks: Value| diff_view(json!({"path": "p", "added": 0, "removed": 0, "hunks": hunks}));
+    let shown = |case: &str, n: Option<usize>| {
+        let hunks = n.map(context_hunk).into_iter().collect::<Vec<_>>();
+        let View::Diff(diff) = diff_of(json!(hunks)) else {
+            panic!("{case}")
+        };
+        let (shown, more) = diff.shown();
+        let lines: usize = shown.iter().map(|(_, lines)| lines.len()).sum();
+        (diff.hunks.len(), lines, more)
+    };
+    for (case, n, want) in [
+        ("empty hunks", None, (0, 0, 0)),
+        (
+            "at shown cap",
+            Some(SHOWN_DIFF_LINES),
+            (1, SHOWN_DIFF_LINES, 0),
+        ),
+        (
+            "over shown cap",
+            Some(SHOWN_DIFF_LINES + 1),
+            (1, SHOWN_DIFF_LINES, 1),
+        ),
+    ] {
+        assert_eq!(shown(case, n), want, "{case}");
+    }
+
+    let two = |a, b| diff_of(json!([context_hunk(a), context_hunk(b)]));
+    let View::Diff(diff) = two(MAX_DIFF_LINES - 1, 1) else {
         panic!()
     };
-    assert!(diff.hunks.is_empty());
-    let (shown, more) = diff.shown();
-    assert!(shown.is_empty());
-    assert_eq!(more, 0);
-}
+    assert_eq!(
+        diff.hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
+        MAX_DIFF_LINES
+    );
+    assert_eq!(two(MAX_DIFF_LINES, 1), View::Text);
 
-#[test]
-fn a_diff_that_the_client_cannot_read_shows_its_text() {
-    let unreadable = [
-        // No path.
-        json!({"added": 0, "removed": 0, "hunks": []}),
-        // A negative count.
-        json!({"path": "p", "added": -1, "removed": 0, "hunks": []}),
-        // A line with no sign.
-        json!({"path": "p", "added": 0, "removed": 0, "hunks": [
-            {"old_start": 1, "old_lines": 1, "new_start": 1, "new_lines": 1, "lines": ["x"]}
-        ]}),
-        // A hunk with no old start.
-        json!({"path": "p", "added": 0, "removed": 0, "hunks": [
-            {"old_lines": 1, "new_start": 1, "new_lines": 1, "lines": [" a"]}
-        ]}),
-        // Lines that are not a list.
-        json!({"path": "p", "added": 0, "removed": 0, "hunks": [
-            {"old_start": 1, "old_lines": 1, "new_start": 1, "new_lines": 1, "lines": " a"}
-        ]}),
-    ];
-    for fields in unreadable {
-        let block = read(diff_block(fields.clone()));
-        assert_eq!(block.view, View::Text, "{fields}");
-        assert_eq!(block.text, "the text", "{fields}");
+    let bad_hunk = |h: Value| json!({"path": "p", "added": 0, "removed": 0, "hunks": [h]});
+    let h = |lines: Value| json!({"old_start": 1, "old_lines": 1, "new_start": 1, "new_lines": 1, "lines": lines});
+    for (case, fields) in [
+        ("no path", json!({"added": 0, "removed": 0, "hunks": []})),
+        (
+            "negative count",
+            json!({"path": "p", "added": -1, "removed": 0, "hunks": []}),
+        ),
+        ("line without sign", bad_hunk(h(json!(["x"])))),
+        ("non-list lines", bad_hunk(h(json!(" a")))),
+        (
+            "no old_start",
+            bad_hunk(json!({"old_lines": 1, "new_start": 1, "new_lines": 1, "lines": [" a"]})),
+        ),
+    ] {
+        let block = block_with("diff", "the text", fields);
+        assert_eq!(block.view, View::Text, "{case}");
+        assert_eq!(block.text, "the text", "{case}");
     }
 }
 
 #[test]
-fn a_diff_reads_at_most_the_line_bound() {
-    let read_lines = |first: usize, second: usize| {
-        diff_view(json!({
-            "path": "p", "added": 0, "removed": 0,
-            "hunks": [context_hunk(first), context_hunk(second)]
-        }))
-    };
-    let View::Diff(diff) = read_lines(MAX_DIFF_LINES - 1, 1) else {
-        panic!()
-    };
-    let lines: usize = diff.hunks.iter().map(|hunk| hunk.lines.len()).sum();
-    assert_eq!(lines, MAX_DIFF_LINES);
-    assert_eq!(read_lines(MAX_DIFF_LINES, 1), View::Text);
-}
-
-#[test]
-fn a_diff_shows_its_first_lines_and_counts_the_rest() {
-    let shown = |n: usize| {
-        let View::Diff(diff) = diff_view(json!({
-            "path": "p", "added": 0, "removed": 0, "hunks": [context_hunk(n)]
-        })) else {
-            panic!()
-        };
-        let (shown, more) = diff.shown();
-        let lines: usize = shown.iter().map(|(_, lines)| lines.len()).sum();
-        (lines, more)
-    };
-    assert_eq!(shown(SHOWN_DIFF_LINES), (SHOWN_DIFF_LINES, 0));
-    assert_eq!(shown(SHOWN_DIFF_LINES + 1), (SHOWN_DIFF_LINES, 1));
-}
-
-#[test]
-fn a_multibyte_line_keeps_its_text() {
-    let View::Diff(diff) = diff_view(json!({
-        "path": "p", "added": 1, "removed": 0, "hunks": [
-            {"old_start": 1, "old_lines": 0, "new_start": 1, "new_lines": 1, "lines": ["+é𝄞"]}
-        ]
-    })) else {
-        panic!()
-    };
-    let line = &diff.hunks[0].lines[0];
-    assert_eq!(line.kind, LineKind::Added);
-    assert_eq!(line.text, "é𝄞");
-    assert_eq!((line.old, line.new), (None, Some(1)));
-}
-
-fn html_view(fields: Value) -> View {
-    let mut block = json!({"kind": "html", "text": "[html: T]"});
-    block
-        .as_object_mut()
-        .unwrap()
-        .extend(fields.as_object().unwrap().clone());
-    read(block).view
-}
-
-#[test]
-fn an_html_block_reads_its_title_html_and_height() {
+fn html_block_reads_clamps_and_falls_back() {
+    let html = |fields: Value| block_with("html", "[html: T]", fields).view;
     assert_eq!(
-        html_view(json!({"title": "Chart", "html": "<p>hi</p>", "height": 480})),
+        html(json!({"title": "Chart", "html": "<p>hi</p>", "height": 480})),
         View::Html(HtmlBlock {
             title: "Chart".into(),
             html: "<p>hi</p>".into(),
             height: 480
         })
     );
-}
-
-#[test]
-fn an_html_height_is_clamped_and_defaults_and_the_title_falls_back_to_text() {
-    let height = |h: Value| match html_view(json!({"html": "x", "height": h})) {
-        View::Html(block) => block.height,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(height(json!(119)), MIN_HTML_HEIGHT);
-    assert_eq!(height(json!(120)), 120);
-    assert_eq!(height(json!(1_200)), 1_200);
-    assert_eq!(height(json!(1_201)), MAX_HTML_HEIGHT);
-    assert_eq!(height(json!(-5)), DEFAULT_HTML_HEIGHT);
-    assert_eq!(height(json!("tall")), DEFAULT_HTML_HEIGHT);
-    assert_eq!(height(json!(null)), DEFAULT_HTML_HEIGHT);
-    let View::Html(block) = html_view(json!({"html": "x"})) else {
-        panic!()
-    };
-    assert_eq!((block.title.as_str(), block.height), ("[html: T]", 360));
-}
-
-#[test]
-fn an_html_block_with_no_string_html_draws_as_text() {
-    assert_eq!(html_view(json!({"title": "T"})), View::Text);
-    assert_eq!(html_view(json!({"html": 3})), View::Text);
+    for (case, fields, want_h) in [
+        (
+            "below min",
+            json!({"html": "x", "height": 119}),
+            MIN_HTML_HEIGHT,
+        ),
+        ("at min", json!({"html": "x", "height": 120}), 120),
+        ("at max", json!({"html": "x", "height": 1_200}), 1_200),
+        (
+            "above max",
+            json!({"html": "x", "height": 1_201}),
+            MAX_HTML_HEIGHT,
+        ),
+        (
+            "negative",
+            json!({"html": "x", "height": -5}),
+            DEFAULT_HTML_HEIGHT,
+        ),
+        (
+            "non-number",
+            json!({"html": "x", "height": "tall"}),
+            DEFAULT_HTML_HEIGHT,
+        ),
+        (
+            "null",
+            json!({"html": "x", "height": null}),
+            DEFAULT_HTML_HEIGHT,
+        ),
+        ("omitted", json!({"html": "x"}), 360),
+    ] {
+        let View::Html(block) = html(fields) else {
+            panic!("{case}")
+        };
+        assert_eq!(block.height, want_h, "{case}");
+        assert_eq!(block.title, "[html: T]", "{case}");
+    }
+    for (case, fields) in [
+        ("missing html", json!({"title": "T"})),
+        ("non-string html", json!({"html": 3})),
+    ] {
+        assert_eq!(html(fields), View::Text, "{case}");
+    }
 }
