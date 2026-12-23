@@ -417,7 +417,7 @@ impl ReplyView {
             } => ReplyView::GitDiff {
                 diff,
                 truncated,
-                files: files.iter().map(GitFileView::from).collect(),
+                files: files.into_iter().map(GitFileView::from).collect(),
             },
             Reply::GitCommit(sha) => ReplyView::GitCommit { sha },
             Reply::GitPush(output) => ReplyView::GitPush { output },
@@ -430,11 +430,11 @@ impl ReplyView {
                 source_session,
             },
             Reply::SessionsSearch(hits) => ReplyView::SessionsSearch {
-                hits: hits.iter().map(SearchHitView::from).collect(),
+                hits: hits.into_iter().map(SearchHitView::from).collect(),
             },
             Reply::Transcript(text) => ReplyView::Transcript { text },
             Reply::CheckpointsList(list) => ReplyView::CheckpointsList {
-                checkpoints: list.iter().map(CheckpointView::from).collect(),
+                checkpoints: list.into_iter().map(CheckpointView::from).collect(),
             },
             Reply::CheckpointsDiff { diff, truncated } => {
                 ReplyView::CheckpointsDiff { diff, truncated }
@@ -442,7 +442,7 @@ impl ReplyView {
             Reply::CheckpointsRestore { turn_id } => ReplyView::CheckpointsRestore { turn_id },
             Reply::PairCreated { link, expires_ms } => ReplyView::PairCreated { link, expires_ms },
             Reply::PairList { peers } => ReplyView::PairList {
-                peers: peers.iter().map(PeerView::from).collect(),
+                peers: peers.into_iter().map(PeerView::from).collect(),
             },
             Reply::PairRevoked => ReplyView::PairRevoked,
             Reply::Custom { op, result } => ReplyView::Custom {
@@ -463,11 +463,11 @@ pub struct GitFileView {
     pub removed: Option<u64>,
 }
 
-impl From<&GitFile> for GitFileView {
-    fn from(file: &GitFile) -> GitFileView {
+impl From<GitFile> for GitFileView {
+    fn from(file: GitFile) -> GitFileView {
         GitFileView {
-            path: file.path.clone(),
-            status: file.status.clone(),
+            path: file.path,
+            status: file.status,
             added: file.added,
             removed: file.removed,
         }
@@ -484,14 +484,14 @@ pub struct SearchHitView {
     pub snippet: String,
 }
 
-impl From<&SearchHit> for SearchHitView {
-    fn from(hit: &SearchHit) -> SearchHitView {
+impl From<SearchHit> for SearchHitView {
+    fn from(hit: SearchHit) -> SearchHitView {
         SearchHitView {
-            id: hit.id.clone(),
-            cwd: hit.cwd.clone(),
-            model: hit.model.clone(),
+            id: hit.id,
+            cwd: hit.cwd,
+            model: hit.model,
             mtime: hit.mtime,
-            snippet: hit.snippet.clone(),
+            snippet: hit.snippet,
         }
     }
 }
@@ -505,12 +505,12 @@ pub struct CheckpointView {
     pub created_at: u64,
 }
 
-impl From<&CheckpointInfo> for CheckpointView {
-    fn from(info: &CheckpointInfo) -> CheckpointView {
+impl From<CheckpointInfo> for CheckpointView {
+    fn from(info: CheckpointInfo) -> CheckpointView {
         CheckpointView {
-            turn_id: info.turn_id.clone(),
-            ref_name: info.ref_name.clone(),
-            sha: info.sha.clone(),
+            turn_id: info.turn_id,
+            ref_name: info.ref_name,
+            sha: info.sha,
             created_at: info.created_at,
         }
     }
@@ -526,11 +526,11 @@ pub struct PeerView {
     pub connected: bool,
 }
 
-impl From<&PairedPeer> for PeerView {
-    fn from(peer: &PairedPeer) -> PeerView {
+impl From<PairedPeer> for PeerView {
+    fn from(peer: PairedPeer) -> PeerView {
         PeerView {
-            kind: peer.kind.clone(),
-            name: peer.name.clone(),
+            kind: peer.kind,
+            name: peer.name,
             created_at: peer.created_at,
             connected: peer.connected,
         }
@@ -891,18 +891,17 @@ impl Bridge {
 
 /// Session modes are part of start. Only the prompt follows it.
 fn follow_up_commands(session: &str, start: StartFollowUp) -> Vec<Command> {
-    let mut operations = vec![];
-    if let Some(prompt) = start.prompt.filter(|prompt| !prompt.trim().is_empty())
-        && let Ok(operation) = Operation::prompt(session, &prompt)
-    {
-        operations.push(operation);
-    }
-    (operations.into_iter())
-        .map(|operation| Command::Operation {
-            send: None,
-            operation,
+    let Some(prompt) = start.prompt.filter(|prompt| !prompt.trim().is_empty()) else {
+        return vec![];
+    };
+    Operation::prompt(session, &prompt)
+        .map(|operation| {
+            vec![Command::Operation {
+                send: None,
+                operation,
+            }]
         })
-        .collect()
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,15 +1463,12 @@ mod tests {
     }
 
     #[test]
-    fn the_fake_provider_is_never_offered() {
+    fn provider_views_filter_fake_and_serialize_model_info_in_camel_case() {
         let shown = ProviderView::visible(&[provider("fake"), provider("anthropic")]);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].id, "anthropic");
         assert_eq!(shown[0].models, vec!["anthropic/m".to_owned()]);
-    }
 
-    #[test]
-    fn a_provider_gives_the_webview_its_model_info_in_camel_case() {
         let mut claude = provider("claude-code");
         claude.model_info = vec![ModelInfo {
             id: "claude-code/m".into(),
@@ -1483,50 +1479,49 @@ mod tests {
             default_effort: Some("high".into()),
             legacy: true,
         }];
-        let shown = serde_json::to_value(ProviderView::visible(&[claude])).unwrap();
+        let json = serde_json::to_value(ProviderView::visible(&[claude])).unwrap();
         assert_eq!(
-            shown[0]["modelInfo"],
+            json[0]["modelInfo"],
             serde_json::json!([{
-                "id": "claude-code/m",
-                "displayName": "M",
-                "billing": "subscription",
-                "contextWindow": 200_000,
-                "effortLevels": ["low", "high"],
-                "defaultEffort": "high",
-                "legacy": true
+                "id": "claude-code/m", "displayName": "M", "billing": "subscription",
+                "contextWindow": 200_000, "effortLevels": ["low", "high"],
+                "defaultEffort": "high", "legacy": true
             }])
         );
     }
 
     #[test]
-    fn the_data_dir_takes_the_argument_then_the_env_then_home() {
+    fn host_paths_and_login_path() {
         let os = |s: &str| Some(OsString::from(s));
-        assert_eq!(
-            resolve_data_dir(os("/a"), os("/b"), os("/h")),
-            Some(PathBuf::from("/a"))
-        );
-        assert_eq!(
-            resolve_data_dir(os(""), os("/b"), os("/h")),
-            Some(PathBuf::from("/b"))
-        );
-        assert_eq!(
-            resolve_data_dir(None, None, os("/h")),
-            Some(PathBuf::from("/h/.helyx/sessions"))
-        );
-        assert_eq!(resolve_data_dir(None, None, None), None);
-    }
+        for (label, got, want) in [
+            (
+                "arg",
+                resolve_data_dir(os("/a"), os("/b"), os("/h")),
+                Some(PathBuf::from("/a")),
+            ),
+            (
+                "env",
+                resolve_data_dir(os(""), os("/b"), os("/h")),
+                Some(PathBuf::from("/b")),
+            ),
+            (
+                "home",
+                resolve_data_dir(None, None, os("/h")),
+                Some(PathBuf::from("/h/.helyx/sessions")),
+            ),
+            ("none", resolve_data_dir(None, None, None), None),
+        ] {
+            assert_eq!(got, want, "{label}");
+        }
 
-    #[test]
-    fn the_initial_cwd_takes_the_env_then_the_current_dir_but_not_root() {
         let dir = tmp("cwd");
         let other = tmp("cwd-other");
         assert_eq!(
             initial_cwd(Some(dir.clone().into()), Some(other.clone())),
             Some(dir.clone())
         );
-        let missing = dir.join("missing");
         assert_eq!(
-            initial_cwd(Some(missing.into()), Some(other.clone())),
+            initial_cwd(Some(dir.join("missing").into()), Some(other.clone())),
             Some(other.clone())
         );
         assert_eq!(
@@ -1534,29 +1529,46 @@ mod tests {
             Some(other)
         );
         assert_eq!(initial_cwd(None, Some(PathBuf::from("/"))), None);
-    }
 
-    #[test]
-    fn a_login_path_must_hold_an_absolute_folder() {
         assert_eq!(
             login_path(b"/opt/homebrew/bin:/usr/bin\n"),
             Some("/opt/homebrew/bin:/usr/bin".to_owned())
         );
         assert_eq!(login_path(b""), None);
         assert_eq!(login_path(b"motd\n/usr/bin"), None);
+
+        assert_eq!(
+            paste_dir(Some("/h".into())),
+            PathBuf::from("/h/.helyx/pastes")
+        );
+        assert!(paste_dir(None).ends_with("helyx-pastes"));
+        assert_eq!(
+            client_dir(Some("/h".into()), Path::new("/d")),
+            PathBuf::from("/h/.helyx")
+        );
+        assert_eq!(client_dir(None, Path::new("/d")), PathBuf::from("/d"));
     }
 
     #[cfg(unix)]
     #[test]
     fn the_login_path_comes_from_the_shell() {
-        let path = resolve_login_path(Path::new("/bin/sh")).expect("a PATH");
-        assert!(path.contains('/'));
+        assert!(
+            resolve_login_path(Path::new("/bin/sh"))
+                .expect("a PATH")
+                .contains('/')
+        );
         assert_eq!(resolve_login_path(Path::new("/no/such/shell")), None);
     }
 
     #[test]
-    fn a_server_file_gives_the_local_server() {
+    fn local_server_file_parses_valid_and_refuses_bad_files_and_dirs() {
         let dir = tmp("server");
+        for missing in [dir.join("missing"), dir.clone()] {
+            assert_eq!(
+                read_local_server(&missing).unwrap_err(),
+                "no server runs for the data folder"
+            );
+        }
         std::fs::write(
             dir.join("server.json"),
             r#"{"address":"127.0.0.1","port":4000,"token":"t"}"#,
@@ -1568,25 +1580,15 @@ mod tests {
             (address.to_string(), port, token),
             ("127.0.0.1".into(), 4000, "t")
         );
-    }
 
-    #[test]
-    fn a_bad_server_file_or_folder_is_refused() {
-        let dir = tmp("bad-server");
-        assert_eq!(
-            read_local_server(&dir.join("missing")).unwrap_err(),
-            "no server runs for the data folder"
-        );
-        assert_eq!(
-            read_local_server(&dir).unwrap_err(),
-            "no server runs for the data folder"
-        );
+        let oversized = " ".repeat(5_000);
         for text in [
             r#"{"address":"x","port":4000,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":0,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":70000,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":4000}"#,
             "not json",
+            oversized.as_str(),
         ] {
             std::fs::write(dir.join("server.json"), text).unwrap();
             assert_eq!(
@@ -1594,11 +1596,6 @@ mod tests {
                 "the server file is not valid"
             );
         }
-        std::fs::write(dir.join("server.json"), " ".repeat(5_000)).unwrap();
-        assert_eq!(
-            read_local_server(&dir).unwrap_err(),
-            "the server file is not valid"
-        );
         #[cfg(unix)]
         {
             set_mode(&dir, 0o777);
@@ -1608,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_paste_goes_to_a_private_file() {
+    fn large_paste_writes_private_unique_files_and_hardens_existing_dir() {
         let dir = tmp("paste").join("pastes");
         let text = "x".repeat(40_000);
         let first = save_large_paste(&text, &dir).unwrap();
@@ -1621,40 +1618,26 @@ mod tests {
         {
             assert_eq!(mode(&dir), 0o700);
             assert_eq!(mode(Path::new(&first.path)), 0o600);
+            let open = tmp("paste-open");
+            set_mode(&open, 0o755);
+            save_large_paste("text", &open).unwrap();
+            assert_eq!(mode(&open), 0o700);
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_paste_folder_that_was_open_becomes_private() {
-        let dir = tmp("paste-open");
-        set_mode(&dir, 0o755);
-        save_large_paste("text", &dir).unwrap();
-        assert_eq!(mode(&dir), 0o700);
-    }
-
-    #[test]
-    fn the_paste_folder_is_under_home() {
-        assert_eq!(
-            paste_dir(Some("/h".into())),
-            PathBuf::from("/h/.helyx/pastes")
-        );
-        assert!(paste_dir(None).ends_with("helyx-pastes"));
-    }
-
-    fn start(send: SendId, before: Option<&str>) -> StartFollowUp {
+    fn start(send: SendId, before: Option<&str>, prompt: &str) -> StartFollowUp {
         StartFollowUp {
             send,
             before: before.map(str::to_owned),
-            prompt: Some("hello".into()),
+            prompt: Some(prompt.into()),
         }
     }
 
     #[test]
-    fn a_start_sends_only_its_prompt_once_its_session_comes() {
+    fn start_follow_up_sends_prompt_once_and_skips_failed_or_blank() {
         let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
         let send = bridge.send_id();
-        bridge.wait_for_start(start(send, Some("old")));
+        bridge.wait_for_start(start(send, Some("old"), "hello"));
         let mut shared = Shared::new();
         shared.followed = Some("old".into());
         shared.outcomes.push((send, SendOutcome::Pending));
@@ -1662,48 +1645,35 @@ mod tests {
 
         shared.outcomes.push((send, SendOutcome::Ok));
         shared.followed = Some("new".into());
-        let commands = bridge.absorb(&mut shared);
         assert_eq!(
-            commands,
+            bridge.absorb(&mut shared),
             vec![Command::Operation {
                 send: None,
                 operation: Operation::prompt("new", "hello").unwrap(),
-            },]
+            }]
         );
         assert!(bridge.absorb(&mut shared).is_empty());
+
+        let mut failed = Bridge::new("/d".into(), None, Servers::new("/c".into()));
+        let fid = failed.send_id();
+        failed.wait_for_start(start(fid, None, "hello"));
+        let mut fs = Shared::new();
+        fs.outcomes.push((fid, SendOutcome::Failed("x".into())));
+        assert!(failed.absorb(&mut fs).is_empty());
+        fs.followed = Some("new".into());
+        assert!(failed.absorb(&mut fs).is_empty());
+
+        let mut blank = Bridge::new("/d".into(), None, Servers::new("/c".into()));
+        let bid = blank.send_id();
+        blank.wait_for_start(start(bid, None, "  "));
+        let mut bs = Shared::new();
+        bs.outcomes.push((bid, SendOutcome::Ok));
+        bs.followed = Some("new".into());
+        assert!(blank.absorb(&mut bs).is_empty());
     }
 
     #[test]
-    fn a_failed_start_sends_nothing() {
-        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let send = bridge.send_id();
-        bridge.wait_for_start(start(send, None));
-        let mut shared = Shared::new();
-        shared
-            .outcomes
-            .push((send, SendOutcome::Failed("x".into())));
-        assert!(bridge.absorb(&mut shared).is_empty());
-        shared.followed = Some("new".into());
-        assert!(bridge.absorb(&mut shared).is_empty());
-    }
-
-    #[test]
-    fn a_start_with_nothing_to_follow_up_sends_nothing() {
-        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let send = bridge.send_id();
-        bridge.wait_for_start(StartFollowUp {
-            send,
-            before: None,
-            prompt: Some("  ".into()),
-        });
-        let mut shared = Shared::new();
-        shared.outcomes.push((send, SendOutcome::Ok));
-        shared.followed = Some("new".into());
-        assert!(bridge.absorb(&mut shared).is_empty());
-    }
-
-    #[test]
-    fn the_snapshot_keeps_drained_outcomes_and_numbers_replies() {
+    fn bridge_absorbs_drains_bounds_and_serializes_snapshot_and_replies() {
         let mut bridge = Bridge::new("/d".into(), Some("/p".into()), Servers::new("/c".into()));
         let mut shared = Shared::new();
         shared.outcomes.push((1, SendOutcome::Ok));
@@ -1745,102 +1715,109 @@ mod tests {
         assert_eq!(json["replies"][1]["kind"], "aside");
         assert_eq!(json["dataDir"], "/d");
         assert_eq!(json["session"], serde_json::Value::Null);
-    }
 
-    #[test]
-    fn the_bridge_keeps_bounded_outcomes_and_replies() {
-        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let mut shared = Shared::new();
+        let mut fresh = Bridge::new("/d".into(), None, Servers::new("/c".into()));
+        let fresh_json = serde_json::to_value(fresh.snapshot(&Shared::new())).unwrap();
+        assert_eq!(
+            fresh_json["activeServer"],
+            serde_json::json!({"kind": "local"})
+        );
+        assert_eq!(fresh_json["pairedServers"], serde_json::json!([]));
+        assert_eq!(
+            serde_json::to_value(ActiveServerView::Paired {
+                name: "vps".into(),
+                address: "h:1".into(),
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "paired", "name": "vps", "address": "h:1"})
+        );
+
+        let mut bounded = Bridge::new("/d".into(), None, Servers::new("/c".into()));
+        let mut s = Shared::new();
         for send in 0..(MAX_OUTCOMES as u64 + 10) {
-            shared.outcomes.push((send, SendOutcome::Ok));
-            bridge.absorb(&mut shared);
+            s.outcomes.push((send, SendOutcome::Ok));
+            bounded.absorb(&mut s);
         }
         for _ in 0..(MAX_REPLIES + 5) {
-            shared.replies.push((Some(1), Reply::Aside("a".into())));
-            bridge.absorb(&mut shared);
+            s.replies.push((Some(1), Reply::Aside("a".into())));
+            bounded.absorb(&mut s);
         }
-        let snapshot = bridge.snapshot(&shared);
-        assert_eq!(snapshot.outcomes.len(), MAX_OUTCOMES);
-        assert_eq!(snapshot.outcomes[0].send, 10);
-        assert_eq!(snapshot.replies.len(), MAX_REPLIES);
-        assert_eq!(snapshot.replies[0].seq, 6);
-    }
-
-    #[test]
-    fn a_handoff_reply_serializes_in_camel_case() {
-        let view = ReplyView::of(Reply::Handoff {
-            prompt: "p".into(),
-            source_session: "s".into(),
-        })
-        .unwrap();
-        let json = serde_json::to_value(ReplyEntry {
-            send: None,
-            seq: 1,
-            reply: view,
-        })
-        .unwrap();
+        let bsnap = bounded.snapshot(&s);
         assert_eq!(
-            json,
-            serde_json::json!({"seq": 1, "kind": "handoff", "prompt": "p", "sourceSession": "s"})
+            (bsnap.outcomes.len(), bsnap.outcomes[0].send),
+            (MAX_OUTCOMES, 10)
         );
-    }
-
-    #[test]
-    fn a_custom_reply_carries_its_send_and_its_result_as_it_came() {
-        let result = helyx_client_core::json::decode(r#"{"item_id":4,"tags":["a"]}"#).unwrap();
-        let view = ReplyView::of(Reply::Custom {
-            op: "todo.add".into(),
-            result,
-        })
-        .unwrap();
-        let json = serde_json::to_value(ReplyEntry {
-            send: Some(7),
-            seq: 1,
-            reply: view,
-        })
-        .unwrap();
-        // The keys of the result are those of the extension: none is renamed.
         assert_eq!(
-            json,
-            serde_json::json!({"send": 7, "seq": 1, "kind": "custom", "op": "todo.add",
-                "result": {"item_id": 4, "tags": ["a"]}})
+            (bsnap.replies.len(), bsnap.replies[0].seq),
+            (MAX_REPLIES, 6)
         );
-    }
 
-    #[test]
-    fn the_pair_replies_serialize_in_camel_case() {
-        let entry = |reply| {
-            serde_json::to_value(ReplyEntry {
-                send: None,
-                seq: 2,
+        let custom_result =
+            helyx_client_core::json::decode(r#"{"item_id":4,"tags":["a"]}"#).unwrap();
+        for (label, send, seq, reply, want) in [
+            (
+                "handoff",
+                None,
+                1,
+                Reply::Handoff {
+                    prompt: "p".into(),
+                    source_session: "s".into(),
+                },
+                serde_json::json!({"seq": 1, "kind": "handoff", "prompt": "p", "sourceSession": "s"}),
+            ),
+            (
+                "custom",
+                Some(7),
+                1,
+                Reply::Custom {
+                    op: "todo.add".into(),
+                    result: custom_result,
+                },
+                // Extension result keys stay verbatim (none renamed).
+                serde_json::json!({"send": 7, "seq": 1, "kind": "custom", "op": "todo.add",
+                    "result": {"item_id": 4, "tags": ["a"]}}),
+            ),
+            (
+                "pair_created",
+                None,
+                2,
+                Reply::PairCreated {
+                    link: "helyx-pair:1:abc".into(),
+                    expires_ms: 600_000,
+                },
+                serde_json::json!({"seq": 2, "kind": "pair_created", "link": "helyx-pair:1:abc", "expiresMs": 600_000}),
+            ),
+            (
+                "pair_list",
+                None,
+                2,
+                Reply::PairList {
+                    peers: vec![PairedPeer {
+                        kind: "client".into(),
+                        name: "iphone".into(),
+                        created_at: 7,
+                        connected: true,
+                    }],
+                },
+                serde_json::json!({"seq": 2, "kind": "pair_list", "peers": [
+                    {"kind": "client", "name": "iphone", "createdAt": 7, "connected": true}
+                ]}),
+            ),
+            (
+                "pair_revoked",
+                None,
+                2,
+                Reply::PairRevoked,
+                serde_json::json!({"seq": 2, "kind": "pair_revoked"}),
+            ),
+        ] {
+            let entry = ReplyEntry {
+                send,
+                seq,
                 reply: ReplyView::of(reply).unwrap(),
-            })
-            .unwrap()
-        };
-        assert_eq!(
-            entry(Reply::PairCreated {
-                link: "helyx-pair:1:abc".into(),
-                expires_ms: 600_000,
-            }),
-            serde_json::json!({"seq": 2, "kind": "pair_created", "link": "helyx-pair:1:abc", "expiresMs": 600_000})
-        );
-        assert_eq!(
-            entry(Reply::PairList {
-                peers: vec![PairedPeer {
-                    kind: "client".into(),
-                    name: "iphone".into(),
-                    created_at: 7,
-                    connected: true,
-                }],
-            }),
-            serde_json::json!({"seq": 2, "kind": "pair_list", "peers": [
-                {"kind": "client", "name": "iphone", "createdAt": 7, "connected": true}
-            ]})
-        );
-        assert_eq!(
-            entry(Reply::PairRevoked),
-            serde_json::json!({"seq": 2, "kind": "pair_revoked"})
-        );
+            };
+            assert_eq!(serde_json::to_value(entry).unwrap(), want, "{label}");
+        }
     }
 
     const LINK: &str = "helyx-pair:1:eyJhIjoiMTAwLjY0LjAuMjo0NDQzIiwidCI6InRvayIsInAiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4IiwiayI6ImNsaWVudCIsIm4iOiJtYWNib29rIn0";
@@ -1859,52 +1836,44 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_link_comes_raw_or_in_a_url() {
+    fn pair_link_and_server_target_parsing() {
         let raw = parse_pair_link(&format!("  {LINK}\n")).unwrap();
         assert_eq!(
             (raw.host.as_str(), raw.port, raw.name.as_str()),
             ("100.64.0.2", 4443, "macbook")
         );
         let encoded = LINK.replace(':', "%3A");
-        let url = parse_pair_link(&format!("helyx://pair?v=1&link={encoded}")).unwrap();
-        assert_eq!(url, raw);
         assert_eq!(
-            parse_pair_link("helyx://pair?x=1").unwrap_err(),
-            "the URL has no link"
+            parse_pair_link(&format!("helyx://pair?v=1&link={encoded}")).unwrap(),
+            raw
         );
-        assert_eq!(
-            parse_pair_link("helyx://pair?link=%zz").unwrap_err(),
-            "the link is not valid"
-        );
-        assert_eq!(
-            parse_pair_link("helyx-pair:2:abc").unwrap_err(),
-            "the link does not start with helyx-pair:1:"
-        );
-    }
+        for (input, want) in [
+            ("helyx://pair?x=1", "the URL has no link"),
+            ("helyx://pair?link=%zz", "the link is not valid"),
+            (
+                "helyx-pair:2:abc",
+                "the link does not start with helyx-pair:1:",
+            ),
+        ] {
+            assert_eq!(parse_pair_link(input).unwrap_err(), want, "{input}");
+        }
 
-    #[test]
-    fn a_server_target_comes_from_the_webview() {
         assert_eq!(ServerTarget::parse("local", None), Ok(ServerTarget::Local));
         assert_eq!(
             ServerTarget::parse("paired", Some("vps".into())),
             Ok(ServerTarget::Paired { name: "vps".into() })
         );
-        assert!(ServerTarget::parse("paired", None).is_err());
-        assert!(ServerTarget::parse("paired", Some("../x".into())).is_err());
-        assert!(ServerTarget::parse("cloud", None).is_err());
+        for (kind, name) in [
+            ("paired", None),
+            ("paired", Some("../x".into())),
+            ("cloud", None),
+        ] {
+            assert!(ServerTarget::parse(kind, name).is_err(), "{kind}");
+        }
     }
 
     #[test]
-    fn the_client_dir_is_under_home_else_the_data_dir() {
-        assert_eq!(
-            client_dir(Some("/h".into()), Path::new("/d")),
-            PathBuf::from("/h/.helyx")
-        );
-        assert_eq!(client_dir(None, Path::new("/d")), PathBuf::from("/d"));
-    }
-
-    #[test]
-    fn servers_switch_between_local_and_a_saved_pairing() {
+    fn servers_manage_pairings_switching_persistence_and_errors() {
         let dir = tmp("servers");
         let mut servers = Servers::open(dir.clone());
         assert_eq!(servers.target(), &ServerTarget::Local);
@@ -1948,18 +1917,16 @@ mod tests {
         assert_eq!(servers.target(), &ServerTarget::Local);
         assert!(servers.paired().is_empty());
         assert!(servers.remove("vps").is_err());
-        assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
+        assert_eq!(Servers::open(dir).target(), &ServerTarget::Local);
         assert!(
             matches!(servers.connect(Path::new("/d")), Connect::Local(path) if path == Path::new("/d"))
         );
-    }
 
-    #[test]
-    fn a_pairing_is_active_before_its_state_is_saved() {
-        let dir = tmp("pairing");
-        let mut servers = Servers::open(dir.clone());
+        // Pending pairing stays active in memory until finish_pairing persists target.
+        let pdir = tmp("pairing");
+        let mut pending = Servers::open(pdir.clone());
         let link = parse_pair_link(LINK).unwrap();
-        let view = servers.begin_pairing(&link).unwrap();
+        let view = pending.begin_pairing(&link).unwrap();
         assert_eq!(
             view,
             PairedServerView {
@@ -1967,74 +1934,55 @@ mod tests {
                 address: "100.64.0.2:4443".into()
             }
         );
-        assert!(servers.waits_for_save());
+        assert!(pending.waits_for_save());
         assert_eq!(
-            servers.active(),
+            pending.active(),
             ActiveServerView::Paired {
                 name: "macbook".into(),
                 address: "100.64.0.2:4443".into()
             }
         );
-        assert!(servers.paired().is_empty());
-        // Before the pairing succeeds, the saved target stays local on disk.
-        assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
-        save_pairing(&servers, "macbook", "100.64.0.2");
+        assert!(pending.paired().is_empty());
+        assert_eq!(Servers::open(pdir.clone()).target(), &ServerTarget::Local);
+        save_pairing(&pending, "macbook", "100.64.0.2");
         // Merely refreshing does not mark a re-pairing complete before welcome.
-        servers.refresh();
-        assert!(servers.waits_for_save());
-        assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
-        servers.finish_pairing().unwrap();
-        assert!(!servers.waits_for_save());
-        assert_eq!(servers.paired().len(), 1);
+        pending.refresh();
+        assert!(pending.waits_for_save());
+        assert_eq!(Servers::open(pdir.clone()).target(), &ServerTarget::Local);
+        pending.finish_pairing().unwrap();
+        assert!(!pending.waits_for_save());
+        assert_eq!(pending.paired().len(), 1);
         assert_eq!(
-            Servers::open(dir.clone()).target(),
+            Servers::open(pdir).target(),
             &ServerTarget::Paired {
                 name: "macbook".into()
             }
         );
-        // A pairing that never saved its state can be removed.
-        let mut other = Servers::open(tmp("pairing-removed"));
-        other.begin_pairing(&link).unwrap();
-        assert_eq!(other.remove("macbook"), Ok(true));
-        assert_eq!(other.target(), &ServerTarget::Local);
-    }
 
-    #[test]
-    fn a_bad_target_file_is_the_local_server() {
-        let dir = tmp("bad-target");
+        let mut removed = Servers::open(tmp("pairing-removed"));
+        removed.begin_pairing(&link).unwrap();
+        assert_eq!(removed.remove("macbook"), Ok(true));
+        assert_eq!(removed.target(), &ServerTarget::Local);
+
+        let bad_dir = tmp("bad-target");
         for text in [
             "not json",
             r#"{"kind":"paired"}"#,
             r#"{"kind":"paired","name":"../x"}"#,
             r#"{"kind":"cloud"}"#,
         ] {
-            std::fs::write(dir.join(TARGET_FILE), text).unwrap();
-            assert_eq!(Servers::open(dir.clone()).target(), &ServerTarget::Local);
+            std::fs::write(bad_dir.join(TARGET_FILE), text).unwrap();
+            assert_eq!(
+                Servers::open(bad_dir.clone()).target(),
+                &ServerTarget::Local,
+                "{text}"
+            );
         }
-    }
 
-    #[test]
-    fn a_missing_pairing_is_the_line_of_the_connection() {
-        let servers = Servers::new(tmp("missing"));
+        let missing = Servers::new(tmp("missing"));
         assert_eq!(
-            paired_server(&servers.store(), "vps").unwrap_err(),
+            paired_server(&missing.store(), "vps").unwrap_err(),
             "the pairing vps is not saved; pair this computer again"
-        );
-    }
-
-    #[test]
-    fn the_snapshot_names_the_active_server() {
-        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let json = serde_json::to_value(bridge.snapshot(&Shared::new())).unwrap();
-        assert_eq!(json["activeServer"], serde_json::json!({"kind": "local"}));
-        assert_eq!(json["pairedServers"], serde_json::json!([]));
-        let view = ActiveServerView::Paired {
-            name: "vps".into(),
-            address: "h:1".into(),
-        };
-        assert_eq!(
-            serde_json::to_value(view).unwrap(),
-            serde_json::json!({"kind": "paired", "name": "vps", "address": "h:1"})
         );
     }
 }

@@ -195,31 +195,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_custom_op_takes_an_object_and_checks_its_name() {
+    fn custom_ops_and_answers_validate_name_and_json_object() {
         let params = r#"{"title":"milk","n":1.5}"#;
         let operation = custom("todo.add", params).unwrap();
         assert_eq!(operation.name(), "todo.add");
         assert_eq!(operation.params().encode(), r#"{"n":1.5,"title":"milk"}"#);
         assert_eq!(
-            custom("todo add", params).unwrap_err(),
-            "the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'"
+            custom("todo.add", r#"{"title":"milk"}"#).unwrap().name(),
+            "todo.add"
+        );
+        for (op, body, want) in [
+            (
+                "todo add",
+                params,
+                "the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'",
+            ),
+            ("todo.add", "[1]", "the params are not a JSON object"),
+            (
+                "subscribe",
+                r#"{"session":"s"}"#,
+                "a subscription does not go as a custom op",
+            ),
+        ] {
+            assert_eq!(custom(op, body).unwrap_err(), want, "{op}");
+        }
+
+        assert_eq!(
+            answer("s", "a", &serde_json::json!({"allow": true}))
+                .unwrap()
+                .name(),
+            "answer"
         );
         assert_eq!(
-            custom("todo.add", "[1]").unwrap_err(),
-            "the params are not a JSON object"
-        );
-        assert_eq!(
-            custom("subscribe", r#"{"session":"s"}"#).unwrap_err(),
-            "a subscription does not go as a custom op"
+            answer("s", "a", &serde_json::json!([1])).unwrap_err(),
+            Invalid::AnswerNotObject.text()
         );
     }
 
     #[test]
-    fn each_message_kind_is_its_operation() {
-        assert_eq!(message("s", "hi", "prompt").unwrap().name(), "prompt");
-        assert_eq!(message("s", "hi", "steer").unwrap().name(), "steer");
-        assert_eq!(message("s", "hi", "follow_up").unwrap().name(), "follow_up");
-        assert_eq!(message("s", "hi", "aside").unwrap().name(), "session.aside");
+    fn message_kinds_and_modes_map_to_core() {
+        for (kind, want) in [
+            ("prompt", "prompt"),
+            ("steer", "steer"),
+            ("follow_up", "follow_up"),
+            ("aside", "session.aside"),
+        ] {
+            assert_eq!(message("s", "hi", kind).unwrap().name(), want, "{kind}");
+        }
         assert_eq!(
             message("s", "  ", "handoff").unwrap(),
             Operation::session_handoff("s", None, None).unwrap()
@@ -229,10 +251,7 @@ mod tests {
             Operation::session_handoff("s", Some("goal"), None).unwrap()
         );
         assert!(message("s", "hi", "shout").unwrap_err().contains("shout"));
-    }
 
-    #[test]
-    fn the_modes_are_the_names_of_the_schema() {
         assert_eq!(
             modes(Some("auto_accept_edits"), Some("plan")).unwrap(),
             (
@@ -249,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_start_without_a_base_starts_at_local_head() {
+    fn start_handles_worktree_base_and_blank_cwd() {
         let branch = worktree_branch(42);
         assert_eq!(
             start("/r", Some(""), true, Some(" "), &branch, (None, None), None).unwrap(),
@@ -281,17 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_must_be_an_object() {
-        let ok = answer("s", "a", &serde_json::json!({"allow": true})).unwrap();
-        assert_eq!(ok.name(), "answer");
-        assert_eq!(
-            answer("s", "a", &serde_json::json!([1])).unwrap_err(),
-            Invalid::AnswerNotObject.text()
-        );
-    }
-
-    #[test]
-    fn organize_actions_map_to_the_core() {
+    fn organize_diff_and_search_validate_arguments() {
         assert_eq!(organize("snooze", Some(9)).unwrap(), Organize::Snooze(9));
         assert!(organize("snooze", None).is_err());
         assert_eq!(
@@ -299,10 +308,7 @@ mod tests {
             Organize::MarkRead(None)
         );
         assert!(organize("delete", None).is_err());
-    }
 
-    #[test]
-    fn a_diff_scope_is_checked() {
         assert_eq!(
             git_diff("/r", "uncommitted", Some(" ")).unwrap().name(),
             "git.diff"
@@ -313,26 +319,11 @@ mod tests {
         );
         assert!(git_diff("/r", "branch", Some("main")).is_ok());
         assert!(git_diff("/r", "last_turn", None).is_err());
-    }
 
-    #[test]
-    fn a_search_limit_is_checked() {
         assert!(search("auth race", Some(20)).is_ok());
         assert_eq!(
             search("auth", Some(0)).unwrap_err(),
             Invalid::SearchLimit.text()
-        );
-    }
-
-    #[test]
-    fn custom_op_decodes_json_text_with_bounds() {
-        assert_eq!(
-            custom("todo.add", r#"{"title":"milk"}"#).unwrap().name(),
-            "todo.add"
-        );
-        assert_eq!(
-            custom("todo.add", "[1]").unwrap_err(),
-            Invalid::ParamsNotObject.text()
         );
     }
 }
