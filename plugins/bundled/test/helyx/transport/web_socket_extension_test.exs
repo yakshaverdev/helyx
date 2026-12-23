@@ -15,46 +15,38 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
 
     def ops(opts) do
       session = %{"session" => {:required, :string}}
+      ping = %{access: :credential, params: %{"value" => {:optional, &pos/1}}, slot?: true}
 
       Keyword.get(opts, :ops, %{
-        "crm.ping" => %{
-          access: :credential,
-          params: %{"value" => {:optional, &positive/1}},
-          slot?: true
-        },
+        "crm.ping" => ping,
         "crm.read" => %{access: :read, params: session},
         "crm.write" => %{access: :write, params: session},
         "crm.admin" => %{access: :operator, params: %{}}
       })
     end
 
-    defp positive(n) when is_integer(n) and n > 0, do: {:ok, Integer.to_string(n)}
-    defp positive(_), do: :error
+    defp pos(n) when is_integer(n) and n > 0, do: {:ok, Integer.to_string(n)}
+    defp pos(_), do: :error
 
-    def start_params(opts),
-      do: Keyword.get(opts, :start, %{"account" => {:optional, &positive/1}})
+    def start_params(opts), do: Keyword.get(opts, :start, %{"account" => {:optional, &pos/1}})
 
     def prepare_start(%{"account" => account} = values, _env, opts) do
-      case Keyword.get(opts, :fail_start) do
-        nil -> {:ok, Map.put(values, "cwd", opts[:dir]), %{"account" => account}}
-        reason -> {:error, "start_failed", reason}
-      end
+      if opts[:fail_account] == account,
+        do: {:error, "start_failed", "account blocked"},
+        else: {:ok, Map.put(values, "cwd", opts[:dir]), %{"account" => account}}
     end
 
-    def prepare_start(values, _, _), do: {:ok, values, %{}}
+    def prepare_start(values, _env, _opts), do: {:ok, values, %{}}
 
     def run(_op, values, _env, opts) do
       if pid = opts[:notify], do: send(pid, :ran)
-      Keyword.get(opts, :answer, {:ok, values})
+      if fun = opts[:answer], do: fun.(values), else: {:ok, values}
     end
   end
 
   defmodule Secondary do
     @behaviour Extension
-
-    def ops(_opts),
-      do: %{"billing.status" => %{access: :credential, params: %{}}}
-
+    def ops(_opts), do: %{"billing.status" => %{access: :credential, params: %{}}}
     def run("billing.status", _values, _env, _opts), do: {:ok, %{"status" => "ok"}}
   end
 
@@ -82,101 +74,13 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
              WebSocket.start_link(core: :none, port: 0, extensions: entries, authority: authority)
   end
 
-  test "rejects invalid modules, names, duplicate registrations and an incompatible authority" do
-    assert {:error, :invalid_options} =
-             WebSocket.start_link(core: :none, port: 0, coding: true)
+  defp token, do: @token
+  defp req(socket, op, params \\ %{}), do: Client.request(socket, "request", op, params)
+  defp set_answer(agent, value), do: Agent.update(agent, fn _ -> value end)
 
-    invalid([String])
-    invalid([Product], {Legacy, nil})
-    invalid([Product, {Product, start: %{}}])
-    invalid([Product, {Product, ops: %{}}])
-    invalid([{Product, start: %{"cwd" => {:optional, :string}}}])
-    invalid([{Product, start: %{"custom" => {:required, :string}}}])
-
-    for name <-
-          ~w(start voice.transcribe pair.other subscribe unsubscribe records.other hub.other session.organize) do
-      invalid([{Product, ops: %{name => %{access: :credential, params: %{}}}}])
-    end
-  end
-
-  test "rejects incomplete access and invalid operation facts" do
-    for spec <- [
-          %{params: %{}},
-          %{params: %{}, access: :other},
-          %{params: %{}, access: :read},
-          %{params: %{"session" => {:optional, :string}}, access: :write},
-          %{params: %{"session" => {:required, :int}}, access: :read},
-          %{params: %{}, access: :credential, slot?: 1},
-          %{params: %{}, access: :credential, deadline: 0},
-          %{params: %{}, access: :credential, deadline: :infinity},
-          %{params: %{}, access: :credential, deadline: 300_001},
-          %{params: %{"id" => {:required, :unknown}}, access: :credential}
-        ] do
-      invalid([{Product, ops: %{"invalid" => spec}}])
-    end
-
-    assert {:ok, _} =
-             Extension.index(
-               [
-                 {Product,
-                  ops: %{"bounded" => %{access: :credential, params: %{}, deadline: 300_000}}}
-               ],
-               nil
-             )
-
-    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :unknown, %{})
-    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :read, %{})
-  end
-
-  test "a custom authority denying access/4 prevents extension execution" do
-    core = :"extension_deny_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
-
-    ws =
-      start_supervised!(
-        {WebSocket,
-         core: core,
-         port: 0,
-         authority: {DenyAuthority, nil},
-         extensions: [{Product, notify: self()}]}
-      )
-
-    socket = Client.open(WebSocket.port(ws))
-    assert %{"error" => %{"code" => "forbidden"}} = req(socket, "crm.ping")
-    refute_receive :ran
-  end
-
-  test "binding validates custom parameters and preserves encoder and deadline facts" do
-    {:ok, extensions} = Extension.index([Product], nil)
-    env = %{core: :none, extensions: extensions}
-    assert {:ok, %{deadline: 6_000, slot?: false}} = Ops.bind(env, "crm.admin", %{})
-    assert :bad_params = Ops.bind(env, "start", %{"cwd" => "/", "account" => -1})
-  end
-
-  test "standalone operations keep the bound caster and wire errors" do
-    core = :"extension_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
-
-    for {answer, expected} <- [
-          {{:error, :session_not_found},
-           %{"code" => "session_not_found", "text" => "session not found"}},
-          {{:error, :bad_params},
-           %{
-             "code" => "bad_params",
-             "text" => "a param is missing, of the wrong type, or unknown"
-           }},
-          {{:error, "custom", "details"}, %{"code" => "custom", "text" => "details"}}
-        ] do
-      ws =
-        start_supervised!(
-          {WebSocket, core: core, port: 0, extensions: [{Product, answer: answer}]},
-          id: answer
-        )
-
-      socket = Client.open(WebSocket.port(ws))
-      assert %{"error" => %{"code" => "bad_params"}} = req(socket, "crm.ping", %{"value" => -1})
-      assert %{"error" => ^expected} = req(socket, "crm.ping")
-    end
+  defp open_ws(core, opts) do
+    ws = start_supervised!({WebSocket, [core: core, port: 0] ++ opts}, id: make_ref())
+    Client.open(WebSocket.port(ws))
   end
 
   defp serve(%{tmp_dir: dir}) do
@@ -186,53 +90,12 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     File.chmod!(data, 0o700)
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
 
-    hub =
-      start_supervised!(
-        {Hub,
-         core: core, default_owner: "owner", server_token: fn -> @token end, max_live_sessions: 1},
-        id: :hub
-      )
-
-    ws =
-      start_supervised!(
-        {WebSocket,
-         core: core, port: 0, authority: Hub.authority(hub), extensions: [{Product, dir: dir}]}
-      )
-
-    port = WebSocket.port(ws)
+    hub_opts = [core: core, default_owner: "owner", server_token: &token/0, max_live_sessions: 1]
+    hub = start_supervised!({Hub, hub_opts}, id: :hub)
+    ext = [{Product, dir: dir, fail_account: "1"}]
+    ws_opts = [core: core, port: 0, authority: Hub.authority(hub), extensions: ext]
+    port = WebSocket.port(start_supervised!({WebSocket, ws_opts}))
     %{core: core, hub: hub, port: port, owner: Client.open(port, @token)}
-  end
-
-  defp req(socket, op, params \\ %{}), do: Client.request(socket, "request", op, params)
-
-  test "Hub grants extension access by credential, session and operator status", context do
-    %{hub: hub, port: port, owner: owner, core: core} = serve(context)
-    {:ok, %{id: user}} = Hub.add_user(hub, "ann")
-    {:ok, token} = Hub.create_token(hub, user, "phone")
-    token_id = hd(String.split(token, "."))
-    {:ok, ann} = Client.upgrade(port)
-    Client.send_frame(ann, Map.put(Client.hello(Client.challenge(ann), token), "token", token_id))
-    {:frame, %{"type" => "welcome"}} = Client.recv(ann)
-
-    assert %{"result" => %{"value" => "1"}} = req(ann, "crm.ping", %{"value" => 1})
-    assert %{"error" => %{"code" => "bad_params"}} = req(ann, "crm.ping", %{"value" => 0})
-    assert %{"error" => %{"code" => "forbidden"}} = req(ann, "crm.admin")
-    assert %{"ok" => true} = req(owner, "crm.admin")
-
-    %{"result" => session} =
-      req(ann, "start", %{"cwd" => context.tmp_dir, "model" => "fake/echo"})
-
-    for op <- ~w(crm.read crm.write) do
-      assert %{"ok" => true} = req(ann, op, session)
-      assert %{"error" => %{"code" => "session_not_found"}} = req(owner, op, session)
-    end
-
-    assert %{"ok" => true} = req(ann, "stop", session)
-    assert %{"ok" => true} = req(ann, "crm.write", session)
-    assert [] = Helyx.Sessions.list_live(core)
-    :ok = Hub.revoke_token(hub, token_id)
-    Client.send_request(ann, "revoked", "crm.ping", %{})
-    assert {:close, 4403} = Client.until_close(ann)
   end
 
   defp open_user(hub, port, name) do
@@ -240,82 +103,144 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     {:ok, token} = Hub.create_token(hub, user, "phone")
     token_id = hd(String.split(token, "."))
     {:ok, socket} = Client.upgrade(port)
-
-    Client.send_frame(
-      socket,
-      Map.put(Client.hello(Client.challenge(socket), token), "token", token_id)
-    )
-
+    hello = Map.put(Client.hello(Client.challenge(socket), token), "token", token_id)
+    Client.send_frame(socket, hello)
     {:frame, %{"type" => "welcome"}} = Client.recv(socket)
     {socket, token_id}
   end
 
-  test "start passes the effective directory to both the session and Hub for a non-default owner",
-       context do
-    %{hub: hub, port: port, core: core} = serve(context)
-    {ann, _token_id} = open_user(hub, port, "ann")
-    params = %{"cwd" => File.cwd!(), "model" => "fake/echo", "account" => 7}
+  test "validates extension registrations, specs, reserved names, and binding facts" do
+    assert {:error, :invalid_options} = WebSocket.start_link(core: :none, port: 0, coding: true)
+    cred = %{access: :credential, params: %{}}
 
-    assert %{"result" => %{"session" => id, "account" => "7"} = reply} =
-             req(ann, "start", params)
+    for {entries, authority} <- [
+          {[String], nil},
+          {[Product], {Legacy, nil}},
+          {[Product, {Product, start: %{}}], nil},
+          {[Product, {Product, ops: %{}}], nil},
+          {[{Product, start: %{"cwd" => {:optional, :string}}}], nil},
+          {[{Product, start: %{"custom" => {:required, :string}}}], nil}
+        ] do
+      invalid(entries, authority)
+    end
 
-    assert map_size(reply) == 2
-    assert_directory(ann, core, id, context.tmp_dir)
+    reserved = ~w(
+      start voice.transcribe pair.other subscribe unsubscribe
+      records.other hub.other session.organize
+    )
+
+    for name <- reserved, do: invalid([{Product, ops: %{name => cred}}])
+
+    for spec <- [
+          %{params: %{}},
+          %{params: %{}, access: :other},
+          %{params: %{}, access: :read},
+          %{params: %{"session" => {:optional, :string}}, access: :write},
+          %{params: %{"session" => {:required, :int}}, access: :read},
+          Map.put(cred, :slot?, 1),
+          Map.put(cred, :deadline, 0),
+          Map.put(cred, :deadline, :infinity),
+          Map.put(cred, :deadline, 300_001),
+          %{cred | params: %{"id" => {:required, :unknown}}}
+        ] do
+      invalid([{Product, ops: %{"invalid" => spec}}])
+    end
+
+    bounded = {Product, ops: %{"bounded" => Map.put(cred, :deadline, 300_000)}}
+    assert {:ok, _} = Extension.index([bounded], nil)
+    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :unknown, %{})
+    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :read, %{})
+
+    {:ok, extensions} = Extension.index([Product], nil)
+    env = %{core: :none, extensions: extensions}
+    assert {:ok, %{deadline: 6_000, slot?: false}} = Ops.bind(env, "crm.admin", %{})
+    assert :bad_params = Ops.bind(env, "start", %{"cwd" => "/", "account" => -1})
   end
 
-  test "a failing prepare_start returns start_failed and releases the Hub session slot",
-       %{tmp_dir: dir} do
-    core = :"extension_fail_#{System.unique_integer([:positive])}"
-    data = Path.join(dir, "data")
-    File.mkdir_p!(data)
-    File.chmod!(data, 0o700)
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
-
-    hub =
-      start_supervised!(
-        {Hub,
-         core: core, default_owner: "owner", server_token: fn -> @token end, max_live_sessions: 1},
-        id: :hub
-      )
-
-    ws =
-      start_supervised!(
-        {WebSocket,
-         core: core,
-         port: 0,
-         authority: Hub.authority(hub),
-         extensions: [{Product, dir: dir, fail_start: "account blocked"}]}
-      )
-
-    socket = Client.open(WebSocket.port(ws), @token)
-
-    assert %{"error" => %{"code" => "start_failed", "text" => "account blocked"}} =
-             req(socket, "start", %{"cwd" => dir, "model" => "fake/echo", "account" => 1})
-
-    # The only Hub live-session slot was released, so a normal start succeeds.
-    assert %{"result" => %{"session" => _id}} =
-             req(socket, "start", %{"cwd" => dir, "model" => "fake/echo"})
-  end
-
-  test "two compatible extensions keep all of their operations on one server" do
-    core = :"extension_two_#{System.unique_integer([:positive])}"
+  test "standalone extensions compose modules, bind casters, map errors, and honor authority" do
+    core = :"extension_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    answer = start_supervised!({Agent, fn -> nil end})
+    responder = fn values -> Agent.get(answer, &(&1 || {:ok, values})) end
+    socket = open_ws(core, extensions: [{Product, answer: responder}, Secondary])
 
-    ws =
-      start_supervised!(
-        {WebSocket, core: core, port: 0, extensions: [Product, Secondary]},
-        id: :ws_two
-      )
-
-    socket = Client.open(WebSocket.port(ws))
     assert %{"result" => %{"value" => "2"}} = req(socket, "crm.ping", %{"value" => 2})
     assert %{"result" => %{"status" => "ok"}} = req(socket, "billing.status")
+
+    for {reply, code, text} <- [
+          {{:error, :session_not_found}, "session_not_found", "session not found"},
+          {{:error, :bad_params}, "bad_params",
+           "a param is missing, of the wrong type, or unknown"},
+          {{:error, "custom", "details"}, "custom", "details"}
+        ] do
+      set_answer(answer, reply)
+
+      assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
+               req(socket, "crm.ping", %{"value" => -1})
+
+      assert %{"ok" => false, "error" => err} = req(socket, "crm.ping")
+      assert err == %{"code" => code, "text" => text}
+    end
+
+    :gen_tcp.close(socket)
+
+    deny_opts = [authority: {DenyAuthority, nil}, extensions: [{Product, notify: self()}]]
+    denied = open_ws(core, deny_opts)
+    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = req(denied, "crm.ping")
+    refute_receive :ran
+    :gen_tcp.close(denied)
   end
 
-  defp assert_directory(owner, core, id, cwd) do
+  test "Hub enforces extension access, start hooks, slot release, and revocation", context do
+    %{hub: hub, port: port, owner: owner, core: core} = serve(context)
+    {ann, token_id} = open_user(hub, port, "ann")
+    cwd = context.tmp_dir
+
+    assert %{"result" => %{"value" => "1"}} = req(ann, "crm.ping", %{"value" => 1})
+
+    assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
+             req(ann, "crm.ping", %{"value" => 0})
+
+    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = req(ann, "crm.admin")
+    assert %{"ok" => true} = req(owner, "crm.admin")
+
+    # Failing prepare_start returns start_failed and immediately frees ann's only Hub slot.
+    assert %{
+             "ok" => false,
+             "error" => %{"code" => "start_failed", "text" => "account blocked"}
+           } = req(ann, "start", %{"cwd" => cwd, "model" => "fake/echo", "account" => 1})
+
+    # Same user retries immediately (proving slot release); prepare_start rewrites cwd and reply.
+    params = %{"cwd" => File.cwd!(), "model" => "fake/echo", "account" => 7}
+    assert %{"result" => %{"session" => id, "account" => "7"} = reply} = req(ann, "start", params)
+    assert map_size(reply) == 2
     assert [%{id: ^id, cwd: ^cwd}] = Helyx.Sessions.list_live(core)
 
     assert %{"result" => %{"record" => %{"cwd" => ^cwd}}} =
-             req(owner, "hub.records.get", %{"session" => id})
+             req(ann, "hub.records.get", %{"session" => id})
+
+    session = %{"session" => id}
+
+    for op <- ~w(crm.read crm.write) do
+      assert %{"ok" => true} = req(ann, op, session)
+
+      assert %{"ok" => false, "error" => %{"code" => "session_not_found"}} =
+               req(owner, op, session)
+    end
+
+    assert %{"ok" => true} = req(ann, "stop", session)
+    assert %{"ok" => true} = req(ann, "crm.write", session)
+    assert Helyx.Sessions.list_live(core) == []
+
+    :ok = Hub.revoke_token(hub, token_id)
+    Client.send_request(ann, "revoked", "crm.ping", %{})
+    assert {:close, 4403} = Client.until_close(ann)
+    :gen_tcp.close(ann)
+
+    # Starts without optional extension params also succeed.
+    assert %{"result" => %{"session" => _id}} =
+             req(owner, "start", %{"cwd" => cwd, "model" => "fake/echo"})
+
+    :gen_tcp.close(owner)
   end
 end
