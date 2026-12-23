@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
-// The checkpoints of Helyx Code. The bare shell asks for none and draws no
-// `Restore`. With the product, one request gives the checkpoints of all turns
-// of the thread, and it runs again after each turn that ends.
+// Checkpoints of Helyx Code: bare shell asks for none; with the product,
+// checkpoints fetch once per thread open and on turn end, never while streaming.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -31,42 +30,25 @@ const MESSAGES = [
 ];
 
 describe("assignCheckpoints", () => {
-  it("gives each finished turn its checkpoint and the one before", () => {
-    const turns = foldTurns(MESSAGES, NONE, false);
-    const map = assignCheckpoints(turns, [checkpoint(2), checkpoint(1)]);
-    expect(map.get("u1")).toEqual({ checkpoint: checkpoint(1), previous: null });
-    expect(map.get("u2")).toEqual({ checkpoint: checkpoint(2), previous: checkpoint(1) });
-  });
+  it("assigns checkpoints to finished turns and skips open, unrelated, or missing ones", () => {
+    const finished = foldTurns(MESSAGES, NONE, false);
+    const matched = assignCheckpoints(finished, [checkpoint(2), checkpoint(1)]);
+    expect(matched.get("u1")).toEqual({ checkpoint: checkpoint(1), previous: null });
+    expect(matched.get("u2")).toEqual({ checkpoint: checkpoint(2), previous: checkpoint(1) });
 
-  it("gives an open turn no checkpoint", () => {
-    const turns = foldTurns(MESSAGES, NONE, true);
-    const map = assignCheckpoints(turns, [checkpoint(1)]);
-    expect(map.get("u1")?.checkpoint.turn_id).toBe("u1");
-    expect(map.has("u2")).toBe(false);
-  });
+    const open = assignCheckpoints(foldTurns(MESSAGES, NONE, true), [checkpoint(1)]);
+    expect(open.get("u1")?.checkpoint.turn_id).toBe("u1");
+    expect(open.has("u2")).toBe(false);
 
-  it("does not attach an unrelated checkpoint to a failed turn", () => {
-    const turns = foldTurns(MESSAGES, NONE, false);
-    const map = assignCheckpoints(turns, [checkpoint(7)]);
-    expect(map.has("u1")).toBe(false);
-    expect(map.has("u2")).toBe(false);
-  });
-
-  it("shows no Restore for a thread with no checkpoint", () => {
-    expect(assignCheckpoints(foldTurns(MESSAGES, NONE, false), []).size).toBe(0);
+    const unrelated = assignCheckpoints(finished, [checkpoint(7)]);
+    expect(unrelated.has("u1")).toBe(false);
+    expect(unrelated.has("u2")).toBe(false);
+    expect(assignCheckpoints(finished, []).size).toBe(0);
   });
 
   it("preserves the previous checkpoint across a pre-steer prompt with no checkpoint", () => {
-    const steered = [
-      user("u1", "First"),
-      text("a1", "Done."),
-      user("u2", "Second"),
-      text("a2", "Halfway"),
-      user("u3", "Steer"),
-      text("a3", "Finished steered turn."),
-    ];
-    const turns = foldTurns(steered, NONE, false);
-    const map = assignCheckpoints(turns, [checkpoint(3), checkpoint(1)]);
+    const steered = [user("u1", "First"), text("a1", "Done."), user("u2", "Second"), text("a2", "Halfway"), user("u3", "Steer"), text("a3", "Finished steered turn.")];
+    const map = assignCheckpoints(foldTurns(steered, NONE, false), [checkpoint(3), checkpoint(1)]);
     expect(map.get("u1")).toEqual({ checkpoint: checkpoint(1), previous: null });
     expect(map.has("u2")).toBe(false);
     expect(map.get("u3")).toEqual({ checkpoint: checkpoint(3), previous: checkpoint(1) });
@@ -101,7 +83,6 @@ describe("the checkpoints in the frame", () => {
     window.location.hash = "";
   });
 
-  /** Draws the frame with the thread of the hash on the stage, and lets the requests end. */
   async function draw(products: Product[], snap: DesktopState, selected = "s1") {
     window.location.hash = `#thread=${selected}`;
     await act(async () => root.render(<Frame bridge={bridge} products={products} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />));
@@ -122,22 +103,14 @@ describe("the checkpoints in the frame", () => {
     expect(host.innerHTML).not.toContain("abc000");
   });
 
-  it("asks one time for the checkpoints of all turns when a thread opens", async () => {
-    await draw([codingAgent], snapshot("s1", TWO_TURNS));
-    expect(list.mock.calls).toEqual([["s1"]]);
-    expect(feet()).toEqual(["Turn 1Restore abc0001", "Turn 2Restore abc0002"]);
-  });
-
-  it("waits for the followed view before fetching checkpoints", async () => {
+  it("waits for followed view, fetches on open and turn end (not streaming), and hides Restore when disconnected", async () => {
     await draw([codingAgent], state({ threads: THREADS, followed: null }, { s1: {}, s2: {} }));
     expect(list).not.toHaveBeenCalled();
+
     await draw([codingAgent], snapshot("s1", TWO_TURNS));
     expect(list.mock.calls).toEqual([["s1"]]);
     expect(feet()).toEqual(["Turn 1Restore abc0001", "Turn 2Restore abc0002"]);
-  });
 
-  it("asks again when a turn ends, and not while it streams", async () => {
-    await draw([codingAgent], snapshot("s1", TWO_TURNS));
     const third = [...TWO_TURNS, user("u3", "Third")];
     await draw([codingAgent], snapshot("s1", third, true));
     await draw([codingAgent], snapshot("s1", [...third, text("a3", "Half")], true));
@@ -147,6 +120,9 @@ describe("the checkpoints in the frame", () => {
     await draw([codingAgent], snapshot("s1", [...third, text("a3", "Done.")]));
     expect(list.mock.calls).toEqual([["s1"], ["s1"]]);
     expect(feet()).toEqual(["Turn 1Restore abc0001", "Turn 2Restore abc0002", "Turn 3Restore abc0003"]);
+
+    await draw([codingAgent], { ...snapshot("s1", TWO_TURNS), server: { kind: "starting" } });
+    expect(buttons("Restore")).toEqual([]);
   });
 
   it("gives an open turn and a turn with no checkpoint no Restore", async () => {
@@ -179,12 +155,5 @@ describe("the checkpoints in the frame", () => {
     expect(restore.mock.calls).toEqual([["s1", "u2"]]);
     expect(host.textContent).toContain("turn_open: a turn runs");
     expect(buttons("Restored")).toEqual([]);
-  });
-
-  it("draws no Restore while the server is not connected", async () => {
-    await draw([codingAgent], snapshot("s1", TWO_TURNS));
-    expect(buttons("Restore")).toHaveLength(2);
-    await draw([codingAgent], { ...snapshot("s1", TWO_TURNS), server: { kind: "starting" } });
-    expect(buttons("Restore")).toEqual([]);
   });
 });
