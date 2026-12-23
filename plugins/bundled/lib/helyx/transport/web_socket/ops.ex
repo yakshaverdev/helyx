@@ -39,6 +39,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
        |> Map.merge(%{
          "sessions.live" => [params: nil, result: true],
          "providers.list" => [params: %{}],
+         "commands.list" => [
+           params: %{
+             "cwd" => {:optional, :string},
+             "provider" => {:optional, :name}
+           }
+         ],
          "sessions.saved" => [
            params: %{
              "cwd" => {:optional, :string},
@@ -455,6 +461,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  defp call(core, "commands.list", values), do: fn -> commands_list(core, values) end
+
   defp call(core, "voice.transcribe", values) do
     fn ->
       opts = Application.get_env(:helyx_plugins, :voice, [])
@@ -525,6 +533,19 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp grant_opt(nil), do: []
   defp grant_opt(grant), do: [grant: grant]
+
+  defp commands_list(core, %{"cwd" => raw} = values) do
+    with {:ok, cwd} <- Helyx.Session.Input.cwd(raw),
+         true <- Path.type(cwd) == :absolute and File.dir?(cwd) do
+      {:ok, %{"commands" => Helyx.SlashCommands.list(core, cwd, provider: values["provider"])}}
+    else
+      _ -> {:error, :invalid_cwd}
+    end
+  end
+
+  defp commands_list(core, values) do
+    {:ok, %{"commands" => Helyx.SlashCommands.list(core, nil, provider: values["provider"])}}
+  end
 
   defp params_spec(op) do
     case Map.fetch(@ops, op) do

@@ -10,6 +10,7 @@ import type { Bridge } from "../lib/bridge";
 import { attentionOf, formatDuration, sidebarSections } from "../lib/attention";
 import { bootParams } from "../lib/boot";
 import type { Cite } from "../lib/cites";
+import { BUILTIN_SLASH_COMMANDS, commandScopeOf, fetchSlashCommands, mergeSlashCommands, type SlashCommand } from "../lib/commands";
 import { formatContext, modelCatalog, providerEntries, unknownModel } from "../lib/models";
 import type { ThemePref } from "../lib/prefs";
 import { markHealthy } from "../lib/safeMode";
@@ -36,7 +37,7 @@ import { useToasts } from "./useToasts";
 import { InspectorPane, InspectorProbes, InspectorRail } from "./Inspector";
 import { Palette } from "./Palette";
 import { RemoteServers } from "./RemoteServers";
-import { createRegistry, inspectorBlocks, pathOpener, rowFacets, safely, threadFacts, turnFacts, visibleCommands, type Product, type ShellApi, type TurnFoot } from "./regions";
+import { applyStrip, createRegistry, inspectorBlocks, pathOpener, rowFacets, safely, threadFacts, turnFacts, visibleCommands, type Product, type ShellApi, type TurnFoot } from "./regions";
 import type { ServerChoice } from "./ServerMenu";
 import { Settings } from "./Settings";
 import { Sidebar } from "./Sidebar";
@@ -180,6 +181,40 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
   const send = useSend({ bridge, registry, state, pref, selected, setSelected, running, model, effort, stripValues: strip.values, drafts, toast, fail });
   const { sideChat, handoff, abort } = send;
   const inspector = useInspector({ registry, selected, thread, connected, bootPane: boot.pane });
+
+  // Slash commands and skills for `/` autocomplete: refresh when folder, provider, or turn settles.
+  const commandScope = useMemo(() => {
+    const req = applyStrip(registry, { state, values: strip.values, pref }, { prompt: "", model: model?.ref ?? "", effort, project: strip.values.project || null });
+    return commandScopeOf(state, thread, req);
+  }, [thread, registry, state, strip.values, pref, model?.ref, effort]);
+  const activeProvider = model?.provider ?? null;
+  const commandScopeKey = `${commandScope ?? ""}\0${activeProvider ?? ""}`;
+  const prevCommandKey = useRef(commandScopeKey);
+  const [remoteCommands, setRemoteCommands] = useState<SlashCommand[]>([]);
+
+  useEffect(() => {
+    if (!connected) {
+      setRemoteCommands([]);
+      return;
+    }
+    if (prevCommandKey.current !== commandScopeKey) {
+      prevCommandKey.current = commandScopeKey;
+      setRemoteCommands([]);
+    }
+    if (running) return;
+    let cancelled = false;
+    void fetchSlashCommands(bridge, commandScope, activeProvider).then((list) => {
+      if (!cancelled) setRemoteCommands(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, connected, commandScope, activeProvider, commandScopeKey, running]);
+
+  const slashCommands = useMemo(
+    () => mergeSlashCommands(selected ? BUILTIN_SLASH_COMMANDS : [], remoteCommands),
+    [selected, remoteCommands],
+  );
 
   // --- Actions ---
 
@@ -361,6 +396,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
       elevated={strip.elevated}
       pickerFoot={strip.footModes.map((mode) => <ModeTrigger key={mode.key} item={mode} modes={modes} onMode={setMode} className="perm" />)}
       tray={targetStrip}
+      commands={slashCommands}
       hero={hero}
     />
   );

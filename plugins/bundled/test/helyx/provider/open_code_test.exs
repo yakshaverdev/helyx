@@ -126,6 +126,18 @@ defmodule Helyx.Provider.OpenCodeTest do
   end
 
   test "turn streams thinking, text, and tool call, checks wire, and status", %{tmp_dir: work} do
+    core = :"oc_cmd_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: core, plugins: [Helyx.Provider.Fake]})
+    start_supervised!({Helyx.Transport.WebSocket, core: core, port: 0})
+
+    avail =
+      update(%{
+        sessionUpdate: "available_commands_update",
+        availableCommands: [
+          %{name: "plan", description: "Switch to plan", input: %{hint: "<goal>"}}
+        ]
+      })
+
     prompt = [
       chunk("agent_thought_chunk", "hmm"),
       chunk("agent_message_chunk", "Hel"),
@@ -136,7 +148,13 @@ defmodule Helyx.Provider.OpenCodeTest do
       stop("end_turn")
     ]
 
-    bin = fake(work, "stream", [{"session/prompt", prompt}])
+    bin =
+      fake(work, "stream", [
+        # Advertise commands BEFORE the session/new response arrives to verify buffering.
+        {"session/new", [avail, %{id: "@", result: %{sessionId: "ses_1"}}]},
+        {"session/prompt", prompt}
+      ])
+
     stored = OpenCode.stored_id("ses_1")
     call = %Message.ToolCall{id: "c1", name: "execute", arguments: %{"command" => "ls"}}
 
@@ -148,7 +166,16 @@ defmodule Helyx.Provider.OpenCodeTest do
              {:tool_call, ^call},
              {:tool_result, "c1", {:ok, "a\n"}},
              {:done, %{stop_reason: :end_turn, usage: nil}}
-           ] = run_turn(bin, work)
+           ] = run_turn(bin, work, core: core)
+
+    assert Helyx.MCPServer.commands(core, "opencode", work) == [
+             %{
+               "name" => "plan",
+               "description" => "Switch to plan",
+               "hint" => "<goal>",
+               "source" => "harness"
+             }
+           ]
 
     assert File.read!(Path.join(bin, "args")) == "acp"
     assert env_config(bin) == %{"permission" => %{"*" => "allow"}}

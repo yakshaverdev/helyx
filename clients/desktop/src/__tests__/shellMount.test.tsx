@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 // Shell state subscription retry when `bridge.onState` fails on startup.
 
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bridge } from "../lib/bridge";
+import { BUILTIN_SLASH_COMMANDS } from "../lib/commands";
 import { createMockBridge } from "../lib/mock";
 import type { DesktopState } from "../lib/types";
+import { Composer } from "../shell/Composer";
 import { Shell } from "../shell/Shell";
 import { state, thread } from "./fixtures";
 
@@ -51,5 +53,74 @@ describe("Shell onState subscription", () => {
     if (unmountFirst) { expect(onState).toHaveBeenCalledTimes(1); await unmount(); }
     await tick(advanceMs);
     expect(onState).toHaveBeenCalledTimes(expectedCalls);
+  });
+
+  it("handles slash popover Escape, Shift+Tab, Tab, and exact-name Enter without leaking Escape to window", async () => {
+    const onSubmit = vi.fn();
+    const windowKeys: string[] = [];
+    const onWindowKey = (e: globalThis.KeyboardEvent) => windowKeys.push(`${e.shiftKey ? "Shift+" : ""}${e.key}`);
+    window.addEventListener("keydown", onWindowKey);
+
+    function Harness({ initial }: { initial: string }) {
+      const [draft, setDraft] = useState(initial);
+      return (
+        <Composer
+          draft={draft}
+          setDraft={setDraft}
+          cites={[]}
+          onCite={() => {}}
+          onUncite={() => {}}
+          stashed={false}
+          placeholder="Ask"
+          running={true}
+          disabled={false}
+          hero={false}
+          sendKey="enter"
+          model={null}
+          effort={null}
+          catalog={[]}
+          providers={[]}
+          memory={{ pinned: [] }}
+          pickerOpen={false}
+          setPickerOpen={() => {}}
+          onModel={() => {}}
+          onEffort={() => {}}
+          onPin={() => {}}
+          onProviders={() => {}}
+          onAttach={() => {}}
+          onSubmit={onSubmit}
+          onStop={() => {}}
+          queued={0}
+          elevated={[]}
+          onSaveLargePaste={async () => ""}
+          commands={BUILTIN_SLASH_COMMANDS}
+        />
+      );
+    }
+
+    try {
+      await act(async () => { root.render(<Harness initial="/h" />); });
+      const area = host.querySelector("textarea")!;
+      expect(host.querySelector('[role="listbox"]')).not.toBeNull();
+
+      // Shift+Tab must NOT pick a slash command and MUST still bubble for mode cycling.
+      await act(async () => { area.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true })); });
+      expect(area.value).toBe("/h");
+      expect(windowKeys).toContain("Shift+Tab");
+
+      // Escape dismisses the popover and stops propagation so a running turn is not aborted.
+      windowKeys.length = 0;
+      await act(async () => { area.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      expect(host.querySelector('[role="listbox"]')).toBeNull();
+      expect(windowKeys).toEqual([]);
+
+      // Exact command name + Enter submits directly instead of requiring Enter twice.
+      await act(async () => { root.render(<Harness key="exact" initial="/handoff" />); });
+      const exactArea = host.querySelector("textarea")!;
+      await act(async () => { exactArea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+      expect(onSubmit).toHaveBeenCalledWith("/handoff", false);
+    } finally {
+      window.removeEventListener("keydown", onWindowKey);
+    }
   });
 });

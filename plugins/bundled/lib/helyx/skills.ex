@@ -124,9 +124,12 @@ defmodule Helyx.Skills do
     {Enum.take(all, @max_skills), max(length(all) - @max_skills, 0)}
   end
 
-  defp read(dir) do
+  @doc false
+  def read_skill(dir, opts \\ []), do: read(dir, opts)
+
+  defp read(dir, opts \\ []) do
     with {:ok, content} <- Helyx.Text.read_file(Path.join(dir, "SKILL.md"), @max_file_bytes),
-         {:ok, keys} <- Helyx.Skills.Frontmatter.read(content),
+         {:ok, keys} <- Helyx.Skills.Frontmatter.read(content, opts),
          {:ok, name, description} <- fields(keys, Path.basename(dir)) do
       {:ok, %Skill{name: name, description: description, folder: dir, content: content}}
     end

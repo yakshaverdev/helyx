@@ -46,12 +46,14 @@ defmodule Helyx.Provider.OpenCode do
 
   @enforce_keys [:exe, :model, :cwd]
   defstruct [
+    :core,
     :exe,
     :model,
     :cwd,
     :resume,
     :session,
     :turn,
+    :pending_commands,
     permission: :full_access,
     mode: "build",
     mcp_servers: [],
@@ -84,6 +86,7 @@ defmodule Helyx.Provider.OpenCode do
         struct!(
           __MODULE__,
           [
+            core: opts[:core],
             exe: exe,
             model: model,
             cwd: Keyword.fetch!(opts, :cwd),
@@ -360,6 +363,41 @@ defmodule Helyx.Provider.OpenCode do
     answered(tag, response, %{state | due: due})
   end
 
+  defp translate(
+         %{
+           "method" => "session/update",
+           "params" => %{
+             "sessionId" => session,
+             "update" => %{
+               "sessionUpdate" => "available_commands_update",
+               "availableCommands" => commands
+             }
+           }
+         },
+         %{session: session} = state
+       )
+       when is_list(commands) do
+    Helyx.SlashCommands.record(state.core, id(), state.cwd, commands)
+    {[], state}
+  end
+
+  defp translate(
+         %{
+           "method" => "session/update",
+           "params" => %{
+             "sessionId" => session,
+             "update" => %{
+               "sessionUpdate" => "available_commands_update",
+               "availableCommands" => commands
+             }
+           }
+         },
+         %{session: nil} = state
+       )
+       when is_binary(session) and session != "" and is_list(commands) do
+    {[], %{state | pending_commands: {session, Enum.take(commands, 400)}}}
+  end
+
   # `session/load` replays history before its answer; only updates of a sent prompt count.
   defp translate(
          %{
@@ -373,18 +411,29 @@ defmodule Helyx.Provider.OpenCode do
   defp translate(_object, state), do: {[], state}
 
   defp answered(:initialize, %{"result" => _}, state), do: {[], open_session(state)}
-  defp answered(:load, %{"result" => _}, state), do: setup(%{state | session: state.resume})
-  defp answered(:load, _error, state), do: {[], open_session(%{state | resume: nil})}
+
+  defp answered(:load, %{"result" => _}, state),
+    do: %{state | session: state.resume} |> flush_pending_commands() |> setup()
+
+  defp answered(:load, _error, state),
+    do: {[], open_session(%{state | resume: nil, pending_commands: nil})}
 
   defp answered(:new, %{"result" => %{"sessionId" => session}}, state)
        when is_binary(session) and session != "",
-       do: setup(%{state | session: session, fresh?: true})
+       do: %{state | session: session, fresh?: true} |> flush_pending_commands() |> setup()
 
   defp answered(:config, %{"result" => _}, state), do: step(state)
   defp answered(:prompt, response, state), do: finish(response, state)
 
   defp answered(tag, response, state),
     do: {[], HarnessIO.update(state, terminal: {:error, failure(tag, response)})}
+
+  defp flush_pending_commands(%{session: sid, pending_commands: {sid, commands}} = state) do
+    Helyx.SlashCommands.record(state.core, id(), state.cwd, commands)
+    %{state | pending_commands: nil}
+  end
+
+  defp flush_pending_commands(state), do: %{state | pending_commands: nil}
 
   defp finish(response, %{turn: turn} = state) do
     terminal =

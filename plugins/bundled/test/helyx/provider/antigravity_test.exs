@@ -146,7 +146,24 @@ defmodule Helyx.Provider.AntigravityTest do
       ended("end_turn")
     ]
 
-    dir = fake(tmp, "stream", [{"session/prompt", prompt}])
+    dir =
+      fake(tmp, "stream", [
+        {"session/new",
+         [
+           %{id: "@", result: %{sessionId: "s1", modes: %{availableModes: [%{id: "default"}]}}},
+           update(%{
+             sessionUpdate: "available_commands_update",
+             availableCommands: [
+               %{name: "plan", description: "Create a plan", input: %{hint: "<topic>"}}
+             ]
+           })
+         ]},
+        {"session/prompt", prompt}
+      ])
+
+    core = :"agy_cmd_#{System.unique_integer([:positive])}"
+    Helyx.MCPServer.ensure_table(core)
+    start_supervised!({Helyx.MCPServer, {core, "http://127.0.0.1:0/mcp"}})
     stored = HarnessIO.session_id("s1", ["acp"])
     args = %{"command" => "ls", "title" => "Run ls"}
     call = %Message.ToolCall{id: "c1", name: "execute", arguments: args}
@@ -159,7 +176,16 @@ defmodule Helyx.Provider.AntigravityTest do
              {:tool_result, "c1", {:ok, "a.txt"}},
              {:text_delta, "Done."},
              {:done, %{stop_reason: :end_turn, usage: nil}}
-           ] = run_turn(dir)
+           ] = run_turn(dir, core: core)
+
+    assert [
+             %{
+               "name" => "plan",
+               "description" => "Create a plan",
+               "hint" => "<topic>",
+               "source" => "harness"
+             }
+           ] = Helyx.MCPServer.commands(core, "antigravity", dir)
 
     assert %{"protocolVersion" => 1} = sent(dir, "initialize")
     assert %{"cwd" => ^dir, "mcpServers" => []} = sent(dir, "session/new")

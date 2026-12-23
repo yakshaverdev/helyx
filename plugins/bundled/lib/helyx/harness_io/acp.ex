@@ -21,6 +21,7 @@ defmodule Helyx.HarnessIO.ACP do
     @derive {Inspect, except: [:servers]}
     @enforce_keys [:id, :args, :cwd]
     defstruct [
+      :core,
       :id,
       :args,
       :cwd,
@@ -34,6 +35,7 @@ defmodule Helyx.HarnessIO.ACP do
       load?: false,
       servers: [],
       mcp: %{},
+      pending_commands: nil,
       phase: :opening,
       due: %{},
       next_id: 1,
@@ -47,6 +49,7 @@ defmodule Helyx.HarnessIO.ACP do
     with {:ok, options} <- HarnessIO.options(opts),
          {:ok, exe} <- HarnessIO.find(Keyword.get(opts, :program, program)) do
       state = %State{
+        core: opts[:core],
         id: id,
         args: args,
         cwd: Keyword.fetch!(opts, :cwd),
@@ -201,6 +204,41 @@ defmodule Helyx.HarnessIO.ACP do
   end
 
   defp translate(
+         %{
+           "method" => "session/update",
+           "params" => %{
+             "sessionId" => sid,
+             "update" => %{
+               "sessionUpdate" => "available_commands_update",
+               "availableCommands" => commands
+             }
+           }
+         },
+         %State{session: sid} = state
+       )
+       when is_list(commands) do
+    Helyx.SlashCommands.record(state.core, state.id, state.cwd, commands)
+    {[], state}
+  end
+
+  defp translate(
+         %{
+           "method" => "session/update",
+           "params" => %{
+             "sessionId" => sid,
+             "update" => %{
+               "sessionUpdate" => "available_commands_update",
+               "availableCommands" => commands
+             }
+           }
+         },
+         %State{session: nil} = state
+       )
+       when is_binary(sid) and sid != "" and is_list(commands) do
+    {[], %{state | pending_commands: {sid, Enum.take(commands, 400)}}}
+  end
+
+  defp translate(
          %{"method" => "session/update", "params" => %{"sessionId" => sid, "update" => update}},
          %State{session: sid, phase: {:running, id, _rpc_id}} = state
        ),
@@ -214,14 +252,19 @@ defmodule Helyx.HarnessIO.ACP do
   end
 
   defp answered("session/load", %{"result" => result}, state),
-    do: {[], opened(%{state | session: state.resume}, result)}
+    do:
+      {[], state |> Map.put(:session, state.resume) |> flush_pending_commands() |> opened(result)}
 
   defp answered("session/load", %{"error" => _}, state),
-    do: {[], open_session(%{state | resume: nil})}
+    do: {[], open_session(%{state | resume: nil, pending_commands: nil})}
 
   defp answered("session/new", %{"result" => %{"sessionId" => sid} = result}, state)
        when is_binary(sid) and sid != "",
-       do: {[], opened(%{state | session: sid, fresh?: true}, result)}
+       do:
+         {[],
+          %{state | session: sid, fresh?: true}
+          |> flush_pending_commands()
+          |> opened(result)}
 
   defp answered("session/set_mode", _response, state), do: {[], %{state | phase: :idle}}
 
@@ -242,6 +285,13 @@ defmodule Helyx.HarnessIO.ACP do
 
   defp open_session(state),
     do: rpc(state, "session/new", %{cwd: state.cwd, mcpServers: state.servers})
+
+  defp flush_pending_commands(%State{session: sid, pending_commands: {sid, commands}} = state) do
+    Helyx.SlashCommands.record(state.core, state.id, state.cwd, commands)
+    %{state | pending_commands: nil}
+  end
+
+  defp flush_pending_commands(state), do: %{state | pending_commands: nil}
 
   defp opened(%State{plan?: true} = state, %{"modes" => %{"availableModes" => modes}})
        when is_list(modes) do

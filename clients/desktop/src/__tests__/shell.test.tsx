@@ -546,6 +546,20 @@ describe("Usage and notices", () => {
     expect(noticesOf(before, before)).toEqual([]);
     expect(noticesOf(before, [thread({ session: "a", status: "waiting", parent: { session: "x", kind: "child" } })])).toEqual([]);
   });
+
+  it("renders the composer slash-command popover for a leading /query and hides it after a space", () => {
+    const commands = [
+      { name: "btw", description: "Side chat", hint: "<question>", source: "builtin" as const },
+      { name: "ship", description: "Ship changes", source: "skill" as const },
+    ];
+    const open = composer({ draft: "/", commands });
+    hasAll(open, ['role="listbox"', 'aria-label="Slash commands"', "/btw", "&lt;question&gt;", "/ship", "Ship changes", "helyx", "skill"]);
+    const filtered = composer({ draft: "/sh", commands });
+    hasAll(filtered, ["/ship"]);
+    lacksAll(filtered, ["/btw"]);
+    const closed = composer({ draft: "/ship ", commands });
+    lacksAll(closed, ['role="listbox"']);
+  });
 });
 
 describe("the shell sources", () => {
