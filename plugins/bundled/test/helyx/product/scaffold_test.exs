@@ -1,7 +1,5 @@
 defmodule Helyx.Product.ScaffoldTest do
-  # Not async: the boot tests start generated applications which configure the
-  # global `:approval_hook` and `:product_tool` app envs.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog, only: [capture_log: 1]
 
@@ -284,9 +282,6 @@ defmodule Helyx.Product.ScaffoldTest do
       on_exit(fn -> purge_modules(compiled) end)
     end
 
-    saved =
-      for k <- [:approval_hook, :product_tool], do: {k, Application.get_env(:helyx_plugins, k)}
-
     Application.put_env(app, :providers, [Fake])
     if token = opts[:server_token], do: Application.put_env(app, :server_token, token)
     if opts[:safe_mode], do: Application.put_env(app, :safe_mode, true)
@@ -294,8 +289,6 @@ defmodule Helyx.Product.ScaffoldTest do
     on_exit(fn ->
       for k <- [:providers, :server_token, :safe_mode, :safe_mode_file],
           do: Application.delete_env(app, k)
-
-      Enum.each(saved, &restore_helyx_env/1)
     end)
 
     %{
@@ -312,9 +305,6 @@ defmodule Helyx.Product.ScaffoldTest do
     on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
     sup
   end
-
-  defp restore_helyx_env({key, nil}), do: Application.delete_env(:helyx_plugins, key)
-  defp restore_helyx_env({key, val}), do: Application.put_env(:helyx_plugins, key, val)
 
   defp purge_modules(modules) do
     for m <- modules do

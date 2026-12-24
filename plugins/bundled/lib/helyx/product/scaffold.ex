@@ -319,7 +319,7 @@ defmodule Helyx.Product.Scaffold do
       def plugin_config do
         %{
           approval_hook: resolved_approval_config(),
-          product_tool: resolved_product_tool_config()
+          product_tool: [supervisor: #{p.mod}.ProductSupervisor, root: @root]
         }
       end
 
@@ -337,13 +337,7 @@ defmodule Helyx.Product.Scaffold do
       end
 
       defp resolved_approval_config do
-        configured =
-          case Application.fetch_env(:#{p.name}, :approval_hook) do
-            {:ok, value} -> {:ok, value}
-            :error -> Application.fetch_env(:helyx_plugins, :approval_hook)
-          end
-
-        case configured do
+        case Application.fetch_env(:#{p.name}, :approval_hook) do
           :error ->
             approval_config()
 
@@ -359,16 +353,6 @@ defmodule Helyx.Product.Scaffold do
 
           {:ok, invalid} ->
             invalid
-        end
-      end
-
-      defp resolved_product_tool_config do
-        current = Application.get_env(:helyx_plugins, :product_tool)
-
-        if Keyword.keyword?(current) and Keyword.has_key?(current, :supervisor) do
-          current
-        else
-          [supervisor: #{p.mod}.ProductSupervisor, root: @root]
         end
       end
 

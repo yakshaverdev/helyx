@@ -20,8 +20,8 @@ defmodule Helyx.Voice.Synthesizer.Local do
       `ogg`, or `flac`.
     * `:timeout_ms` - the time limit of the command (default 120 000).
 
-  `available?/0` reads these options from the `:voice_synthesizer` config
-  of `:helyx_plugins`; see `available?/1`.
+  Use `available?/1` with the synthesizer options to check whether the
+  executable and cached model are ready.
   """
 
   @behaviour Helyx.Voice.Synthesizer
@@ -56,9 +56,6 @@ defmodule Helyx.Voice.Synthesizer.Local do
       Command.read_audio(output, mime)
     end
   end
-
-  @impl true
-  def available?, do: available?(Application.get_env(:helyx_plugins, :voice_synthesizer, []))
 
   @doc """
   Tells if the executable of `opts[:command]` is found and the model

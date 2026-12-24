@@ -16,8 +16,8 @@ defmodule Helyx.Voice.Synthesizer.Cloud do
     * `:timeout_ms` - the receive timeout (default 60 000).
     * `:req_options` - more `Req` options, last (a test seam).
 
-  `available?/0` is true when `OPENAI_API_KEY` is set, or when the
-  `:voice_synthesizer` config of `:helyx_plugins` has an `:api_key`.
+  `available?/0` is true when `OPENAI_API_KEY` is set; `available?/1` checks
+  `opts[:api_key]` and falls back to `OPENAI_API_KEY` when `:api_key` is absent.
   """
 
   @behaviour Helyx.Voice.Synthesizer
@@ -45,12 +45,14 @@ defmodule Helyx.Voice.Synthesizer.Cloud do
   end
 
   @impl true
-  def available? do
-    key = System.get_env("OPENAI_API_KEY") || config()[:api_key]
-    key not in [nil, ""]
-  end
+  def available?, do: available?([])
 
-  defp config, do: Application.get_env(:helyx_plugins, :voice_synthesizer, [])
+  @doc "Tells if `opts[:api_key]` or `OPENAI_API_KEY` is configured."
+  @spec available?(keyword()) :: boolean()
+  def available?(opts) when is_list(opts) do
+    key = Keyword.get_lazy(opts, :api_key, fn -> System.get_env("OPENAI_API_KEY") end)
+    is_binary(key) and key != ""
+  end
 
   defp post(text, format, opts) do
     body =

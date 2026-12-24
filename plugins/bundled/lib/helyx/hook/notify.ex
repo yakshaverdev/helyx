@@ -13,19 +13,18 @@ defmodule Helyx.Hook.Notify do
   (`before_tool`). It never changes a call or a turn: it allows, keeps, and
   settles.
 
-  The config is the env key `:notify_hook` of `helyx_plugins`: `:url`, an
-  `http` or `https` URL; `:headers`, a list of `{name, value}` strings;
-  `:events`, the events to post, of `#{inspect(@events)}` (default all); and
-  `:req_options`, more `Req` options (a test seam); and `:push`, the pid or
-  name of a `Helyx.Push` server. A config needs `:url`, `:push`, or both.
-  A product may also set `:notify_hook_push` to a default push server name or
-  via-tuple used while that process is running whenever `:notify_hook` is
-  unset or omits `:push`. With no config nothing goes; a config of another
-  shape logs a warning and nothing goes. A product may also set `:notify_hook_push` to a registered
-  push server name: while that process is running, it serves as the default
-  `:push` when `:notify_hook` is unset or is a non-empty keyword list without
-  a `:push` key, leaving caller overrides (including `nil`, `[]`, `false`, or
-  explicit `:push`) untouched.
+  The config is `:notify_hook` (from Core's `plugin_config:`, falling back to
+  the `:helyx_plugins` application env): `:url`, an `http` or `https` URL;
+  `:headers`, a list of `{name, value}` strings; `:events`, the events to post,
+  of `#{inspect(@events)}` (default all); `:req_options`, more `Req` options (a
+  test seam); and `:push`, the pid or name of a `Helyx.Push` server. A config
+  needs `:url`, `:push`, or both. A product may also set `:notify_hook_push` to
+  a default push server name, pid, or via-tuple: while that process is running,
+  it serves as the default `:push` when `:notify_hook` is unset or is a
+  non-empty keyword list without a `:push` key, leaving caller overrides
+  (including `nil`, `[]`, `false`, or explicit `:push`) untouched. With no
+  config nothing goes; a config of another shape logs a warning and nothing
+  goes.
 
   With `:push`, an ask and a turn end also go as a push alert to the paired
   phones: an ask has the title "Needs you" and the question as its body; a

@@ -132,6 +132,8 @@ defmodule CodingAgent.ServeTest do
     hook_env = [url: "https://example.test/hook"]
     {push_name, bundle_name} = {Serve.push_name(), Serve.mobile_bundle_name()}
     put_env(:helyx_plugins, :notify_hook, hook_env)
+    put_env(:helyx_plugins, :coordinator_hubs, %{Helyx.Core => :other_hub})
+    put_env(:helyx_plugins, :notify_hook_push, :other_push)
 
     {task, %{"port" => port, "token" => token}} = start_serve(file)
     p = linked()
@@ -139,6 +141,12 @@ defmodule CodingAgent.ServeTest do
     [tasks] = links -- [p.aux]
     assert Process.whereis(push_name) == p.push and Process.whereis(bundle_name) == p.bundles
     assert Application.get_env(:helyx_plugins, :notify_hook) == hook_env
+
+    assert Helyx.Core.plugin_config(Helyx.Core, :coordinator_hubs) == %{
+             Helyx.Core => Serve.hub_name()
+           }
+
+    assert Helyx.Core.plugin_config(Helyx.Core, :notify_hook_push) == push_name
 
     socket = WireClient.open(port, token)
     req!(socket, "push.register", @test_device)
@@ -164,7 +172,9 @@ defmodule CodingAgent.ServeTest do
     assert Application.get_env(:helyx_plugins, :notify_hook) == hook_env
 
     # Second start registers a fresh push server, loads persisted bundles, and routes Notify.
-    Application.delete_env(:helyx_plugins, :notify_hook)
+    for key <- [:notify_hook, :coordinator_hubs, :notify_hook_push],
+        do: Application.delete_env(:helyx_plugins, key)
+
     {task, _info} = start_serve(file)
     p2 = linked()
     assert Process.whereis(push_name) == p2.push and p2.push != p.push

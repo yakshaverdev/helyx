@@ -17,7 +17,7 @@ defmodule CodingAgent.Serve do
   `CodingAgent.Serve` passes `CodingAgent.Hub` (for `Helyx.Coordinator`) and
   `CodingAgent.Push` (for `Helyx.Hook.Notify`) through `Helyx.Core`'s per-Core
   `plugin_config:` without mutating global application env, leaving explicit
-  caller overrides untouched.
+  `:notify_hook` overrides untouched.
 
   Auxiliary services (`CodingAgent.Node.Registry` when enabled, `Helyx.Push`,
   and `Helyx.MobileBundle`) run under a `:one_for_one` supervisor so a crash
@@ -373,18 +373,10 @@ defmodule CodingAgent.Serve do
   end
 
   defp plugin_config do
-    hubs =
-      case Application.get_env(:helyx_plugins, :coordinator_hubs, %{}) do
-        %{} = map -> Map.put_new(map, Helyx.Core, @hub_name)
-        other -> other
-      end
-
-    config = %{coordinator_hubs: hubs}
-
-    case Application.fetch_env(:helyx_plugins, :notify_hook_push) do
-      :error -> Map.put(config, :notify_hook_push, @push_name)
-      {:ok, _} -> config
-    end
+    %{
+      coordinator_hubs: %{Helyx.Core => @hub_name},
+      notify_hook_push: @push_name
+    }
   end
 
   defp listen(lock, parts, dir, opts, token, authority, tls) do

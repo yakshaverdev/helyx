@@ -1,7 +1,5 @@
 defmodule Helyx.Product.ScaffoldSafeModeTest do
-  # Not async: exercises the generated single server's global `:approval_hook`
-  # and `:product_tool` app envs.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Helyx.{Core, Message, ProductSupervisor, Session}
   alias Helyx.Message.ToolCall
@@ -30,17 +28,13 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
       end)
     end
 
-    saved =
-      for k <- [:approval_hook, :product_tool], do: {k, Application.get_env(:helyx_plugins, k)}
-
     Application.put_env(app, :providers, [Fake])
     # Pause an in-flight `greet` call on approval and verify startup preserves custom rules.
     rules = [[tool: "greet", action: :ask]]
-    Application.put_env(:helyx_plugins, :approval_hook, default: :allow, rules: rules)
+    Application.put_env(app, :approval_hook, default: :allow, rules: rules)
 
     on_exit(fn ->
-      Application.delete_env(app, :providers)
-      Enum.each(saved, &restore_helyx_env/1)
+      for k <- [:providers, :approval_hook], do: Application.delete_env(app, k)
     end)
 
     assert {:ok, sup} = Module.concat(mod, :Application).start(:normal, [])
@@ -55,7 +49,6 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
     approval = Core.plugin_config(core, :approval_hook)
     assert approval[:repo_root] == dir
     assert approval[:rules] == rules
-    assert Application.get_env(:helyx_plugins, :product_tool) == nil
 
     # 1. Open a session before safe mode (caches `greet` in ToolRegistry and Hands).
     cached_session = start_greet_session(core, "cached", "c_cached", "Ada")
@@ -115,7 +108,4 @@ defmodule Helyx.Product.ScaffoldSafeModeTest do
     assert m.is_error
     refute Message.text(m) =~ "Hello, #{person}"
   end
-
-  defp restore_helyx_env({key, nil}), do: Application.delete_env(:helyx_plugins, key)
-  defp restore_helyx_env({key, val}), do: Application.put_env(:helyx_plugins, key, val)
 end

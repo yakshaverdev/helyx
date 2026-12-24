@@ -1,6 +1,5 @@
 defmodule Helyx.Transport.ExtraOpsTest do
-  # The voice tests set the application env `:voice`.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
 
@@ -24,23 +23,6 @@ defmodule Helyx.Transport.ExtraOpsTest do
     end
   end
 
-  setup %{tmp_dir: dir} do
-    previous = Application.fetch_env(:helyx_plugins, :voice)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:helyx_plugins, :voice, value)
-        :error -> Application.delete_env(:helyx_plugins, :voice)
-      end
-    end)
-
-    core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
-    push_dir = Path.join(dir, "push")
-    File.mkdir_p!(push_dir)
-    %{core: core, push: start_supervised!({Helyx.Push, dir: push_dir})}
-  end
-
   defp ws_port(context, opts) do
     ws = start_supervised!({WebSocket, [core: context.core, port: 0] ++ opts}, id: make_ref())
     WebSocket.port(ws)
@@ -49,9 +31,28 @@ defmodule Helyx.Transport.ExtraOpsTest do
   defp serve(context, opts), do: Client.open(ws_port(context, opts))
   defp req(socket, op, params), do: Client.request(socket, "r", op, params)
   defp code(%{"ok" => false, "error" => %{"code" => code}}), do: code
-  defp put_voice(opts), do: Application.put_env(:helyx_plugins, :voice, opts)
+
+  defp serve_voice(voice_opts) do
+    core = :"voice_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {Helyx.Core, name: core, plugins: [Fake], plugin_config: %{voice: voice_opts}},
+      id: core
+    )
+
+    ws = start_supervised!({WebSocket, core: core, port: 0}, id: {:ws, core})
+    Client.open(WebSocket.port(ws))
+  end
 
   describe "push.register and push.unregister" do
+    setup %{tmp_dir: dir} do
+      core = :"core_#{System.unique_integer([:positive])}"
+      start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
+      push_dir = Path.join(dir, "push")
+      File.mkdir_p!(push_dir)
+      %{core: core, push: start_supervised!({Helyx.Push, dir: push_dir})}
+    end
+
     test "registers, unregisters, validates params, and requires :push", context do
       socket = serve(context, push: context.push)
       params = %{"device_id" => "phone", "token" => @token, "platform" => "ios"}
@@ -113,9 +114,8 @@ defmodule Helyx.Transport.ExtraOpsTest do
   end
 
   describe "voice.synthesize" do
-    test "synthesizes base64 audio, enforces bounds, and maps failures", context do
-      put_voice(synthesizer: Speaker, test: self(), voice: "alloy")
-      socket = serve(context, [])
+    test "synthesizes base64 audio, enforces bounds, and maps failures" do
+      socket = serve_voice(synthesizer: Speaker, test: self(), voice: "alloy")
       synth = &req(socket, "voice.synthesize", &1)
 
       assert %{"ok" => true, "result" => %{"audio" => audio, "mime_type" => "audio/mpeg"}} =
@@ -145,13 +145,21 @@ defmodule Helyx.Transport.ExtraOpsTest do
       assert Helyx.Voice.synthesize(String.duplicate("a", max + 1), synthesizer: Speaker) ==
                {:error, :text_too_large}
 
-      put_voice(transcriber: Speaker)
-      assert code(synth.(%{"text" => "hi"})) == "unavailable"
-
-      put_voice(synthesizer: Speaker, test: self(), fail: true)
-      log = capture_log(fn -> assert code(synth.(%{"text" => "hi"})) == "failed" end)
-      assert log =~ "voice.synthesize failed"
       :gen_tcp.close(socket)
+
+      unavail = serve_voice(transcriber: Speaker)
+      assert code(req(unavail, "voice.synthesize", %{"text" => "hi"})) == "unavailable"
+      :gen_tcp.close(unavail)
+
+      failing = serve_voice(synthesizer: Speaker, test: self(), fail: true)
+
+      log =
+        capture_log(fn ->
+          assert code(req(failing, "voice.synthesize", %{"text" => "hi"})) == "failed"
+        end)
+
+      assert log =~ "voice.synthesize failed"
+      :gen_tcp.close(failing)
     end
   end
 end

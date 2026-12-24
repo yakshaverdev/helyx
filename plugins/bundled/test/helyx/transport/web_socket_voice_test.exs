@@ -1,6 +1,5 @@
 defmodule Helyx.Transport.WebSocketVoiceTest do
-  # The `voice.transcribe` op. Not async: mutates the `:voice` application env.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
 
@@ -23,21 +22,20 @@ defmodule Helyx.Transport.WebSocketVoiceTest do
 
   defp code(%{"ok" => false, "error" => %{"code" => code}}), do: code
 
-  test "voice.transcribe passes wire options, validates bounds, and maps failures" do
-    previous = Application.fetch_env(:helyx_plugins, :voice)
-    Application.put_env(:helyx_plugins, :voice, transcriber: Echo, test: self(), language: "de")
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:helyx_plugins, :voice, value)
-        :error -> Application.delete_env(:helyx_plugins, :voice)
-      end
-    end)
-
+  defp open_voice(voice_opts) do
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
-    ws = start_supervised!({WebSocket, core: core, port: 0})
-    socket = Client.open(WebSocket.port(ws))
+
+    start_supervised!(
+      {Helyx.Core, name: core, plugins: [Fake], plugin_config: %{voice: voice_opts}},
+      id: core
+    )
+
+    ws = start_supervised!({WebSocket, core: core, port: 0}, id: {:ws, core})
+    Client.open(WebSocket.port(ws))
+  end
+
+  test "voice.transcribe passes wire options, validates bounds, and maps failures" do
+    socket = open_voice(transcriber: Echo, test: self(), language: "de")
     req = &Client.request(socket, "r", "voice.transcribe", &1)
 
     params = %{
@@ -61,10 +59,17 @@ defmodule Helyx.Transport.WebSocketVoiceTest do
     check = &Ops.check(:core, "voice.transcribe", %{"audio" => String.duplicate("A", &1)})
     assert {:ok, _call} = check.(max)
     assert check.(max + 4) == :bad_params
-
-    Application.put_env(:helyx_plugins, :voice, transcriber: Echo, test: self(), fail: true)
-    log = capture_log(fn -> assert code(req.(%{"audio" => "AAAA"})) == "failed" end)
-    assert log =~ "voice.transcribe failed"
     :gen_tcp.close(socket)
+
+    fail_socket = open_voice(transcriber: Echo, test: self(), fail: true)
+
+    log =
+      capture_log(fn ->
+        assert code(Client.request(fail_socket, "r", "voice.transcribe", %{"audio" => "AAAA"})) ==
+                 "failed"
+      end)
+
+    assert log =~ "voice.transcribe failed"
+    :gen_tcp.close(fail_socket)
   end
 end
