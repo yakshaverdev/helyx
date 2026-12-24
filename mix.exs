@@ -54,8 +54,17 @@ defmodule Helyx.MixProject do
   defp aliases do
     [
       precommit: &precommit/1,
-      "precommit.full": &precommit_full/1
+      "precommit.full": &precommit_full/1,
+      "helyx.audit": &helyx_audit/1
     ]
+  end
+
+  defp helyx_audit(args) do
+    unless Code.ensure_loaded?(Mix.Tasks.Helyx.Audit) do
+      Code.require_file("lib/mix/tasks/helyx.audit.ex", __DIR__)
+    end
+
+    Mix.Tasks.Helyx.Audit.run(args)
   end
 
   # Scoped, machine-locked local gate: checks only Mix projects affected by
@@ -585,17 +594,25 @@ defmodule Helyx.MixProject do
 
   defp project_exists?(dir), do: File.regular?(Path.join([__DIR__, dir, "mix.exs"]))
 
-  defp all_projects do
+  defp all_projects, do: projects(__DIR__)
+
+  @doc false
+  def projects(root \\ __DIR__) do
     discovered =
       for parent <- ["plugins", "apps"],
-          root = Path.join(__DIR__, parent),
-          File.dir?(root),
-          name <- Enum.sort(File.ls!(root)),
-          dir = Path.join(root, name),
+          parent_dir = Path.join(root, parent),
+          File.dir?(parent_dir),
+          name <- Enum.sort(File.ls!(parent_dir)),
+          dir = Path.join(parent_dir, name),
           File.regular?(Path.join(dir, "mix.exs")),
-          do: Path.relative_to(dir, __DIR__)
+          do: Path.relative_to(dir, root)
 
-    ordered_projects(MapSet.new(["." | discovered]))
+    base =
+      if File.regular?(Path.join(root, "mix.exs")),
+        do: ["." | discovered],
+        else: discovered
+
+    ordered_projects(MapSet.new(base))
   end
 
   defp ordered_projects(set) do

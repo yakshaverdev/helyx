@@ -43,6 +43,7 @@ Run from the repository root:
 - `mix format`: format Elixir code
 - `mix precommit`: **scoped, machine-locked local gate.** Detects changed Mix projects relative to `origin/master`, restores/publishes the local deps cache, runs `deps.get --check-locked`, `format`, `compile --warnings-as-errors`, scoped `credo --strict`, and sequential `mix test` only for affected projects (compile-checking downstream dependents). **Skips Dialyzer locally.** Pass `--all` or project paths (e.g., `mix precommit plugins/bundled`) to override scoping.
 - `mix precommit.full`: full 4-project gate including Dialyzer (slow; only run when explicitly asked).
+- `mix helyx.audit`: pre-release Hex advisory/retirement audit across every shipped Mix project (root, `plugins/*`, `apps/*`) against locked versions without modifying files. Requires Hex `>= 2.8.0`, fetched locked deps (`mix deps.get --check-locked` per project), and network access; routine local tests stay offline (`docs/features/local-release.md`).
 - `cd clients/rust && cargo test`: run Rust client kit tests (use `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`)
 
 ### Verification & testing discipline (overrides global TDD / "test every property" rules)
