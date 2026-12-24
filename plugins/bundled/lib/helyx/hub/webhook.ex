@@ -35,8 +35,6 @@ defmodule Helyx.Hub.Webhook do
     end
   end
 
-  defp grant_holds(%{token_id: nil}, _state), do: :revoked
-
   defp grant_holds(%{owner: owner, token_id: ""}, state),
     do: Rules.credential(%{user: owner, token: nil}, state)
 

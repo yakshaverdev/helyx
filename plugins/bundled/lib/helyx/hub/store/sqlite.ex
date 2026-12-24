@@ -125,120 +125,41 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   defp version(db) do
-    case one(db, "PRAGMA user_version", []) do
-      {:ok, [0]} -> empty(db)
-      {:ok, [n]} when n in 2..@version -> :ok
-      {:ok, [n]} -> {:error, {:store_version, n}}
-      {:error, _} = error -> error
-    end
-  end
-
-  # SQLite cannot add table-level CHECK constraints via ALTER TABLE; pair invariant is enforced in code.
-  defp upgrade_2(db) do
-    with :ok <- exec(db, "ALTER TABLE records ADD COLUMN parent_id TEXT"),
-         :ok <-
-           exec(
-             db,
-             "ALTER TABLE records ADD COLUMN parent_kind TEXT " <>
-               "CHECK (parent_kind IN ('child', 'thread'))"
-           ),
-         :ok <- exec(db, Schema.peers_sql()),
-         do: upgrade_4(db)
-  end
-
-  defp upgrade_3(db) do
-    with :ok <- exec(db, Schema.peers_sql()), do: upgrade_4(db)
-  end
-
-  defp upgrade_4(db) do
-    with :ok <- exec(db, Schema.inbox_sql()), do: upgrade_5(db)
-  end
-
-  defp upgrade_5(db) do
-    with :ok <- exec(db, Schema.project_icon_sql()), do: upgrade_6(db)
-  end
-
-  defp upgrade_6(db) do
-    with :ok <- exec(db, Schema.schedule_rule_sql()), do: upgrade_7(db)
-  end
-
-  defp upgrade_7(db) do
-    with :ok <- exec(db, Schema.records_owner_active_all_sql()), do: upgrade_8(db)
-  end
-
-  defp upgrade_8(db) do
-    with :ok <- exec(db, Schema.grant_token_sql()), do: upgrade_9(db)
-  end
-
-  defp upgrade_9(db) do
-    with :ok <- exec(db, Schema.nullable_record_cwd_sql()), do: set_version(db)
-  end
-
-  # Refuse version-0 databases that already contain another application's schema.
-  defp empty(db) do
-    case one(
-           db,
-           "SELECT user_version, (SELECT count(*) FROM sqlite_schema) FROM pragma_user_version",
-           []
-         ) do
-      {:ok, [0, 0]} -> :ok
-      {:ok, [@version, _]} -> :ok
-      {:ok, [n, _]} -> {:error, {:store_version, n}}
+    case schema_state(db) do
+      {:ok, [0, 0, _]} -> :ok
+      {:ok, [@version, _, 1]} -> :ok
+      {:ok, [n, _, _]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
   end
 
   defp schema(db) do
-    case one(db, "PRAGMA user_version", []) do
-      {:ok, [@version]} -> :ok
-      {:ok, _} -> migrate_without_fks(db)
+    case schema_state(db) do
+      {:ok, [@version, _, 1]} -> :ok
+      {:ok, [0, 0, _]} -> transaction(db, :infinity, fn -> init_schema(db) end)
+      {:ok, [n, _, _]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
   end
 
-  # Disable foreign_keys outside the transaction so table rebuilds (v10)
-  # do not trigger ON DELETE CASCADE on child tables like `labels`.
-  defp migrate_without_fks(db) do
-    with :ok <- exec(db, "PRAGMA foreign_keys = OFF") do
-      result =
-        try do
-          transaction(db, :infinity, fn -> migrate_and_verify(db) end)
-        after
-          _ = exec(db, "PRAGMA foreign_keys = ON")
-        end
-
-      with :ok <- result, do: exec(db, "PRAGMA foreign_keys = ON")
-    end
-  end
-
-  defp migrate_and_verify(db) do
-    with :ok <- migrate(db),
-         {:ok, []} <- all(db, "PRAGMA foreign_key_check", []) do
-      :ok
-    else
-      {:ok, _violations} -> {:error, :failed}
+  defp init_schema(db) do
+    case schema_state(db) do
+      {:ok, [0, 0, _]} -> create_schema(db)
+      {:ok, [@version, _, 1]} -> :ok
+      {:ok, [n, _, _]} -> {:error, {:store_version, n}}
       {:error, _} = error -> error
     end
   end
 
-  defp migrate(db) do
-    case one(db, "PRAGMA user_version", []) do
-      {:ok, [@version]} -> :ok
-      {:ok, [n]} -> upgrade(db, n)
-      {:error, _} = error -> error
-    end
+  defp schema_state(db) do
+    one(
+      db,
+      "SELECT user_version, (SELECT count(*) FROM sqlite_schema), " <>
+        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'users') " <>
+        "FROM pragma_user_version",
+      []
+    )
   end
-
-  defp upgrade(db, 0), do: create_schema(db)
-  defp upgrade(db, 2), do: upgrade_2(db)
-  defp upgrade(db, 3), do: upgrade_3(db)
-  defp upgrade(db, 4), do: upgrade_4(db)
-  defp upgrade(db, 5), do: upgrade_5(db)
-  defp upgrade(db, 6), do: upgrade_6(db)
-  defp upgrade(db, 7), do: upgrade_7(db)
-  defp upgrade(db, 8), do: upgrade_8(db)
-  defp upgrade(db, 9), do: upgrade_9(db)
-  defp upgrade(_db, n), do: {:error, {:store_version, n}}
 
   defp create_schema(db) do
     with :ok <- exec(db, Schema.sql()), do: set_version(db)

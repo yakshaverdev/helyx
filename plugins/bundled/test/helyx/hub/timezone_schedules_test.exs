@@ -33,7 +33,7 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
   end
 
   defp schedule_row(id, extra) do
-    base = %{id: id, delivery_id: "d" <> id, subscription_id: nil}
+    base = %{id: id, delivery_id: "d" <> id, subscription_id: nil, token_id: ""}
     @row_a |> Map.merge(@row_b) |> Map.merge(base) |> Map.merge(extra)
   end
 
@@ -127,32 +127,41 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     for bad <- invalid, do: assert(check(bad) == :bad_params, inspect(bad))
   end
 
-  test "SQLite migrates version 6 to 8 with nullable rule columns", %{tmp_dir: dir} do
+  test "SQLite persists nullable and local-rule schedule columns", %{tmp_dir: dir} do
     path = Path.join(dir, "hub.db")
     {:ok, db} = SQLite.open(path: path)
     :ok = SQLite.add_user(db, %{id: "annxxxxxxxxx", name: "ann", created_at: 1}, 64, :infinity)
     :ok = SQLite.put_schedule(db, schedule_row("OLD", %{}), 16, 256, :infinity)
-    :ok = SQLite.close(db)
-
-    {:ok, raw} = Exqlite.Sqlite3.open(path)
-
-    for col <- ~w(timezone local_time weekdays),
-        do: :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN #{col}")
-
-    :ok = Exqlite.Sqlite3.execute(raw, "DROP INDEX IF EXISTS records_owner_active_all")
-    :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE schedules DROP COLUMN token_id")
-    :ok = Exqlite.Sqlite3.execute(raw, "ALTER TABLE subscriptions DROP COLUMN token_id")
-    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 6")
-    :ok = Exqlite.Sqlite3.close(raw)
-
-    {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [10]} = SQLite.Query.one(db, "PRAGMA user_version", [])
     assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
 
     new = schedule_row("NEW", rule("Asia/Kolkata", "09:00", [1, 5]))
     :ok = SQLite.put_schedule(db, new, 16, 256, :infinity)
     assert {:ok, stored} = SQLite.schedule(db, "NEW")
     assert %{timezone: "Asia/Kolkata", local_time: "09:00", weekdays: [1, 5]} = stored
+
+    # Schema enforces (timezone, local_time) pair and NOT NULL token_id on schedules & subscriptions.
+    for bad <- [
+          schedule_row("HALF_TZ", %{timezone: "Asia/Kolkata", local_time: nil}),
+          schedule_row("HALF_TM", %{timezone: nil, local_time: "09:00"}),
+          schedule_row("NO_TOK", %{token_id: nil})
+        ] do
+      assert SQLite.put_schedule(db, bad, 16, 256, :infinity) == {:error, :failed}
+    end
+
+    bad_sub = %{
+      id: "SUBNO_TOKxxx",
+      owner: "annxxxxxxxxx",
+      session_id: "S",
+      template: "{{payload}}",
+      label: "",
+      secret: "s",
+      created_at: 1,
+      last_at: nil,
+      last_outcome: nil,
+      token_id: nil
+    }
+
+    assert SQLite.put_subscription(db, bad_sub, 16, 256, :infinity) == {:error, :failed}
     :ok = SQLite.close(db)
 
     {:ok, db} = SQLite.open(path: path)
