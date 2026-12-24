@@ -8,8 +8,7 @@ use crate::client::{Client, Output};
 use crate::connection::{MAX_IN_FLIGHT, Op, Refusal, Stop};
 use crate::fold::State;
 use crate::frame::Reply;
-use crate::json::object;
-use crate::parts::REQUEST_BYTES;
+use crate::json::{REQUEST_BYTES, object};
 
 impl Client {
     /// The requests that reconcile each session that is not held and has no

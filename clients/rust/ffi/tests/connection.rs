@@ -143,7 +143,7 @@ fn surface_connects_lists_sends_and_reports_refused_ops() {
     assert!(!first.records_more);
 
     // Oversized operation is refused locally with its send number before hitting the wire.
-    let huge = "x".repeat(helyx_client_core::parts::REQUEST_BYTES);
+    let huge = "x".repeat(helyx_client_core::json::REQUEST_BYTES);
     let refused_send = conn.prompt(huge, "a text".into()).unwrap();
     assert_eq!(refused_send, 1);
     conn.live_sessions().unwrap();

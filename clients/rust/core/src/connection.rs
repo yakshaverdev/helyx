@@ -1,14 +1,13 @@
-//! The state of one connection to the server: the handshake, the parts of a
-//! frame, the requests in flight, and the live subscriptions. It turns the
-//! text of each server frame into a decoded frame, and a request into its
-//! frames; `Client` keeps what outlives the connection.
+//! The state of one connection to the server: the handshake, the requests
+//! in flight, and the live subscriptions. It turns the text of each server
+//! frame into a decoded frame, and a request into its frame; `Client` keeps
+//! what outlives the connection.
 
 use crate::check::{Broken, Checked};
 use crate::follow::Hold;
 use crate::frame::Sent;
 use crate::handshake::{Credential, Handshake};
-use crate::json::{self, Json, Limits, object};
-use crate::parts::{self, FRAME_BYTES, Joiner, TooLarge};
+use crate::json::{self, Json, Limits, REQUEST_BYTES, object};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
@@ -104,12 +103,10 @@ pub(crate) struct Request {
     pub deadline: Option<Duration>,
 }
 
-/// A server frame, decoded and joined from its parts.
+/// A decoded server frame.
 pub(crate) enum Decoded {
     Handshake(Json),
     Frame(Json),
-    /// A part of a frame whose other parts have not come.
-    Pending,
 }
 
 /// The state of one connection's link to the server: the handshake is on, the
@@ -128,7 +125,6 @@ pub(crate) enum Link {
 #[derive(Debug)]
 pub(crate) struct Connection {
     pub link: Link,
-    joiner: Joiner,
     next_id: u64,
     pub requests: HashMap<String, Request>,
     /// The session of each live subscription.
@@ -157,7 +153,6 @@ impl Connection {
     pub fn new(credential: Credential) -> Connection {
         Connection {
             link: Link::Handshake(Handshake::new(credential)),
-            joiner: Joiner::default(),
             next_id: 0,
             requests: HashMap::new(),
             subs: HashMap::new(),
@@ -202,41 +197,18 @@ impl Connection {
         matches!(self.link, Link::Open)
     }
 
-    /// The text of one server frame, decoded within `limits`; the parts of a
-    /// frame are joined first. A frame over `FRAME_BYTES`, a frame while the
-    /// parts of another wait, and a part inside parts are breaks.
+    /// The text of one server frame, decoded within `limits`.
     pub fn decode(&mut self, text: &str, limits: Limits) -> Checked<Decoded> {
-        if text.len() > FRAME_BYTES {
-            return Err(Broken("frame size"));
-        }
         let value = json::decode_within(text, limits)?;
         match self.link {
-            Link::Handshake(_) => return Ok(Decoded::Handshake(value)),
-            Link::Open => {}
+            Link::Handshake(_) => Ok(Decoded::Handshake(value)),
+            Link::Open => Ok(Decoded::Frame(value)),
             // `Client::take` refuses a frame of an ended connection.
-            Link::Ended => return Err(Broken("no connection")),
-        }
-        if !is_part(&value) {
-            return if self.joiner.pending() {
-                Err(Broken("frame in parts"))
-            } else {
-                Ok(Decoded::Frame(value))
-            };
-        }
-        match self.joiner.take(&value, limits.frame_bytes)? {
-            None => Ok(Decoded::Pending),
-            Some(joined) => {
-                let value = json::decode_within(&joined, limits)?;
-                if is_part(&value) {
-                    Err(Broken("part in parts"))
-                } else {
-                    Ok(Decoded::Frame(value))
-                }
-            }
+            Link::Ended => Err(Broken("no connection")),
         }
     }
 
-    /// The id and the frames of `request` with `params`, kept in flight until
+    /// The id and the frame of `request` with `params`, kept in flight until
     /// its reply.
     pub fn request(
         &mut self,
@@ -257,10 +229,12 @@ impl Connection {
             ("params", params),
         ])
         .encode();
-        let frames = parts::split(text).map_err(|TooLarge| Refusal::TooLarge)?;
+        if text.len() > REQUEST_BYTES {
+            return Err(Refusal::TooLarge);
+        }
         self.next_id += 1;
         self.requests.insert(id.clone(), request);
-        Ok((id, frames))
+        Ok((id, vec![text]))
     }
 
     /// Why `session` is held for the statement `stated` of the host, derived
@@ -318,8 +292,4 @@ impl Connection {
                 .filter(|r| r.op.known() == Some("subscribe"))
                 .count()
     }
-}
-
-fn is_part(value: &Json) -> bool {
-    value.get("type").and_then(Json::as_str) == Some("part")
 }

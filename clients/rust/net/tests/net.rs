@@ -5,9 +5,9 @@
 
 use helyx_client_core::client::{Follow, Hold, Wait};
 use helyx_client_core::frame::Reply;
+use helyx_client_core::json::SERVER_FRAME_BYTES;
 use helyx_client_core::json::{Json, decode};
 use helyx_client_core::operation::{NewWorktree, Operation};
-use helyx_client_core::parts::FRAME_BYTES;
 use helyx_client_core::records::Status;
 use helyx_client_net as net;
 use net::send::SendOutcome;
@@ -574,10 +574,27 @@ fn wire_contract_breaks_and_refusal() {
     });
     assert_eq!(refused, "the server speaks protocol 13: update the app");
 
+    // Pre-welcome frame over the 64 KiB handshake bound breaks immediately before buffering.
+    let oversized_handshake = against(|mut ws| {
+        let len = (65_536u64 + 1).to_be_bytes();
+        let mut header = [0u8; 10];
+        header[0] = 0x81;
+        header[1] = 0x7f;
+        header[2..].copy_from_slice(&len);
+        let _ = ws.get_mut().write_all(&header);
+        while ws.read().is_ok() {}
+    });
+    assert_eq!(oversized_handshake, "the server broke the wire contract");
+
     type SendBad = fn(&mut WebSocket<TcpStream>);
     let breaks: [(&str, SendBad); 3] = [
         ("frame over bound", |ws| {
-            let _ = ws.send(Message::text(format!("\"{}\"", "a".repeat(FRAME_BYTES))));
+            let len = (SERVER_FRAME_BYTES as u64 + 1).to_be_bytes();
+            let mut header = [0u8; 10];
+            header[0] = 0x81;
+            header[1] = 0x7f;
+            header[2..].copy_from_slice(&len);
+            let _ = ws.get_mut().write_all(&header);
         }),
         ("non-utf8 text frame", |ws| {
             let _ = ws.get_mut().write_all(&[0x81, 0x02, 0xff, 0xfe]);

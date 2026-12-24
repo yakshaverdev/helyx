@@ -17,8 +17,7 @@
 //! core checks its size, and no text reaches the wire that fails the UTF-8
 //! check of the server.
 
-use crate::json::{self, Json, object};
-use crate::parts::REQUEST_BYTES;
+use crate::json::{self, Json, REQUEST_BYTES, object};
 use crate::ui_block;
 use std::time::Duration;
 
@@ -32,6 +31,8 @@ pub const MAX_EFFORT_BYTES: usize = 32;
 /// The largest answer of an ask, as its JSON encode
 /// (`Helyx.Session.max_answer_bytes/0`).
 pub const MAX_ANSWER_BYTES: usize = 16_384;
+/// The deepest container nesting of an ask answer (`Helyx.Session.check_answer/1`).
+pub const MAX_ANSWER_DEPTH: usize = 64;
 /// The prefix of the ref of a turn checkpoint (`Helyx.Checkpoint`).
 const CHECKPOINT_PREFIX: &str = "refs/helyx/checkpoints/";
 /// The largest `limit` of a `sessions.saved` page.
@@ -62,10 +63,8 @@ pub const MAX_PEER_NAME_BYTES: usize = 64;
 pub const MAX_CUSTOM_DEADLINE: Duration = Duration::from_secs(300);
 /// The largest name of a custom op, in bytes.
 pub const MAX_OP_BYTES: usize = 128;
-/// The JSON values of the params of a custom op: the 65,536 values that the
-/// server decodes in one request (`request_values` of the wire), less the 8
-/// of the `req` frame around the params. Each value and each object key
-/// counts one.
+/// The JSON values of the params of a custom op (each value and object key
+/// counts one).
 pub const MAX_PARAMS_VALUES: usize = 65_536 - 8;
 /// The deepest nesting of the params of a custom op, the object of the
 /// params included: 63 levels, so the enclosing `req` / `res` envelope fits
@@ -413,6 +412,8 @@ pub enum Invalid {
     AnswerNotObject,
     /// An answer whose JSON encode is over `MAX_ANSWER_BYTES`.
     AnswerTooLarge,
+    /// An answer that exceeds `MAX_ANSWER_DEPTH` nested containers.
+    AnswerTooDeep,
     /// An answer that holds a text which is not a JSON number or container,
     /// such as a number of `NaN`: the server would close the connection.
     AnswerNotJson,
@@ -488,6 +489,7 @@ impl Invalid {
             Invalid::TextTooLarge => "the text is over 4 MiB",
             Invalid::AnswerNotObject => "the answer is not a JSON object",
             Invalid::AnswerTooLarge => "the answer is over 16 KiB",
+            Invalid::AnswerTooDeep => "the answer is nested too deeply",
             Invalid::AnswerNotJson => "the answer is not JSON",
             Invalid::AnswerNumber => "the answer has a number that is not an integer",
             Invalid::AnswerInteger => "the answer has an integer over 100 digits",
@@ -961,17 +963,17 @@ impl Operation {
     }
 
     /// `Operation::custom` with the params as JSON text, for a host that
-    /// holds them so. Enforces request byte, value, and depth bounds during
-    /// decode so oversized payloads never allocate an unbounded tree.
+    /// holds them so. Enforces request byte, value, and container-depth bounds
+    /// during decode so oversized payloads never allocate an unbounded tree.
     pub fn custom_json(op: &str, params_json: &str) -> Result<Operation, Invalid> {
         check_custom_op(op)?;
-        let limits = json::Limits {
-            frame_bytes: REQUEST_BYTES,
-            values: MAX_PARAMS_VALUES,
-            integer_chars: json::WIRE.integer_chars,
-            depth: MAX_PARAMS_DEPTH,
-        };
-        let params = json::decode_within(params_json, limits).map_err(|broken| match broken.0 {
+        let params = json::decode_bounded(
+            params_json,
+            REQUEST_BYTES,
+            MAX_PARAMS_VALUES,
+            MAX_PARAMS_DEPTH,
+        )
+        .map_err(|broken| match broken.0 {
             "frame size" | "values" | "depth" => Invalid::ParamsTooLarge,
             _ => Invalid::ParamsNotJson,
         })?;
@@ -1298,7 +1300,7 @@ fn check_answer(answer: &Json) -> Result<(), Invalid> {
     if !matches!(answer, Json::Object(_)) {
         return Err(Invalid::AnswerNotObject);
     }
-    check_texts(answer)?;
+    check_texts(answer, 0)?;
     let bytes = ui_block::size(answer).map_err(|_| Invalid::AnswerNotJson)?;
     if bytes > MAX_ANSWER_BYTES {
         return Err(Invalid::AnswerTooLarge);
@@ -1306,7 +1308,7 @@ fn check_answer(answer: &Json) -> Result<(), Invalid> {
     Ok(())
 }
 
-fn check_texts(value: &Json) -> Result<(), Invalid> {
+fn check_texts(value: &Json, depth: usize) -> Result<(), Invalid> {
     match value {
         Json::Null | Json::Bool(_) | Json::String(_) => Ok(()),
         Json::Number(text) => {
@@ -1320,19 +1322,28 @@ fn check_texts(value: &Json) -> Result<(), Invalid> {
             }
             Ok(())
         }
-        Json::Array(items) => items.iter().try_for_each(check_texts),
-        Json::Object(pairs) => pairs.iter().try_for_each(|(_, value)| check_texts(value)),
+        Json::Array(items) => {
+            if depth >= MAX_ANSWER_DEPTH {
+                return Err(Invalid::AnswerTooDeep);
+            }
+            items.iter().try_for_each(|v| check_texts(v, depth + 1))
+        }
+        Json::Object(pairs) => {
+            if depth >= MAX_ANSWER_DEPTH {
+                return Err(Invalid::AnswerTooDeep);
+            }
+            pairs
+                .iter()
+                .try_for_each(|(_, v)| check_texts(v, depth + 1))
+        }
     }
 }
 
-/// The check of the params of a custom op `op`, at the bounds that the
-/// server decodes a request within (`docs/features/wire-protocol.md`,
-/// "Bounds"): a JSON object whose `req` frame is at most `REQUEST_BYTES`
-/// with the longest request id, of at most `MAX_PARAMS_VALUES` values, nested
-/// at most `MAX_PARAMS_DEPTH` deep, whose numbers are JSON. The values come
-/// first, so the size is counted of a value within its bounds. The encode
-/// writes each number again in at most 25 characters, so none passes the
-/// `integer_chars` of the wire.
+/// The check of the params of a custom op `op`: a JSON object whose `req`
+/// frame is at most `REQUEST_BYTES` with the longest request id, of at most
+/// `MAX_PARAMS_VALUES` values, nested at most `MAX_PARAMS_DEPTH` deep, whose
+/// numbers are JSON. The values come first, so the size is counted of a value
+/// within its bounds.
 fn check_custom_op(op: &str) -> Result<(), Invalid> {
     let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
     if op.is_empty() || op.len() > MAX_OP_BYTES || !op.bytes().all(name) {
@@ -1366,20 +1377,33 @@ fn check_params(op: &str, params: &Json) -> Result<(), Invalid> {
 
 fn check_param(value: &Json, depth: usize, values: &mut usize) -> Result<(), Invalid> {
     *values += 1;
-    if *values > MAX_PARAMS_VALUES || depth > MAX_PARAMS_DEPTH {
+    if *values > MAX_PARAMS_VALUES {
         return Err(Invalid::ParamsTooLarge);
     }
     match value {
         // The size check encodes each number, and refuses one that is not JSON.
         Json::Null | Json::Bool(_) | Json::String(_) | Json::Number(_) => Ok(()),
-        Json::Array(items) => items
-            .iter()
-            .try_for_each(|item| check_param(item, depth + 1, values)),
-        Json::Object(pairs) => pairs.iter().try_for_each(|(_, item)| {
-            // The key counts one value, as the server counts it.
-            *values += 1;
-            check_param(item, depth + 1, values)
-        }),
+        Json::Array(items) => {
+            if depth > MAX_PARAMS_DEPTH {
+                return Err(Invalid::ParamsTooLarge);
+            }
+            items
+                .iter()
+                .try_for_each(|item| check_param(item, depth + 1, values))
+        }
+        Json::Object(pairs) => {
+            if depth > MAX_PARAMS_DEPTH {
+                return Err(Invalid::ParamsTooLarge);
+            }
+            pairs.iter().try_for_each(|(_, item)| {
+                // The key counts one value, as the server counts it.
+                *values += 1;
+                if *values > MAX_PARAMS_VALUES {
+                    return Err(Invalid::ParamsTooLarge);
+                }
+                check_param(item, depth + 1, values)
+            })
+        }
     }
 }
 

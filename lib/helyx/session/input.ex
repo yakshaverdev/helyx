@@ -254,53 +254,62 @@ defmodule Helyx.Session.Input do
   def text(text) when byte_size(text) > @max_text_bytes, do: {:error, :text_too_large}
   def text(text), do: if(String.valid?(text), do: :ok, else: {:error, :invalid_utf8})
 
-  @spec json_object(term(), pos_integer()) :: :ok | :error
-  def json_object(value, max) when is_map(value) do
-    case size(value, max) do
+  @spec json_object(term(), pos_integer(), pos_integer() | :infinity) :: :ok | :error
+  def json_object(value, max, max_depth \\ :infinity)
+
+  def json_object(value, max, max_depth) when is_map(value) do
+    case size(value, max, 0, max_depth) do
       left when is_integer(left) and left >= 0 -> :ok
       _error_or_past -> :error
     end
   end
 
-  def json_object(_value, _max), do: :error
+  def json_object(_value, _max, _max_depth), do: :error
 
-  defp size(_value, left) when left < 0, do: :error
-  defp size(value, _left) when is_struct(value), do: :error
+  defp size(_value, left, _depth, _max_depth) when left < 0, do: :error
+  defp size(value, _left, _depth, _max_depth) when is_struct(value), do: :error
 
   # Short-circuit before scanning or encoding strings already over the remaining budget.
-  defp size(value, left) when is_binary(value) do
+  defp size(value, left, _depth, _max_depth) when is_binary(value) do
     if byte_size(value) + 2 <= left and String.valid?(value),
       do: left - byte_size(JSON.encode!(value)),
       else: :error
   end
 
   # Reject big integers before encoding (quadratic in digit count).
-  defp size(value, left) when is_number(value) or is_boolean(value) or is_nil(value),
-    do: if(Message.big_integer?(value), do: :error, else: left - byte_size(JSON.encode!(value)))
+  defp size(value, left, _depth, _max_depth)
+       when is_number(value) or is_boolean(value) or is_nil(value),
+       do:
+         if(Message.big_integer?(value), do: :error, else: left - byte_size(JSON.encode!(value)))
 
-  defp size(value, left) when is_list(value), do: items(value, left - 2, 0)
+  defp size(_value, _left, depth, max_depth) when is_integer(max_depth) and depth >= max_depth,
+    do: :error
 
-  defp size(value, left) when is_map(value),
-    do: pairs(:maps.next(:maps.iterator(value)), left - 2, 0)
+  defp size(value, left, depth, max_depth) when is_list(value),
+    do: items(value, left - 2, 0, depth + 1, max_depth)
 
-  defp size(_value, _left), do: :error
+  defp size(value, left, depth, max_depth) when is_map(value),
+    do: pairs(:maps.next(:maps.iterator(value)), left - 2, 0, depth + 1, max_depth)
 
-  defp items([], left, _comma), do: left
+  defp size(_value, _left, _depth, _max_depth), do: :error
 
-  defp items([value | rest], left, comma) do
-    with left when is_integer(left) <- size(value, left - comma), do: items(rest, left, 1)
+  defp items([], left, _comma, _depth, _max_depth), do: left
+
+  defp items([value | rest], left, comma, depth, max_depth) do
+    with left when is_integer(left) <- size(value, left - comma, depth, max_depth),
+         do: items(rest, left, 1, depth, max_depth)
   end
 
-  defp items(_improper_tail, _left, _comma), do: :error
+  defp items(_improper_tail, _left, _comma, _depth, _max_depth), do: :error
 
   # Stream map via iterator to avoid allocating a pair list.
-  defp pairs(:none, left, _comma), do: left
+  defp pairs(:none, left, _comma, _depth, _max_depth), do: left
 
-  defp pairs({key, value, next}, left, comma) when is_binary(key) do
-    with left when is_integer(left) <- size(key, left - comma - 1),
-         left when is_integer(left) <- size(value, left),
-         do: pairs(:maps.next(next), left, 1)
+  defp pairs({key, value, next}, left, comma, depth, max_depth) when is_binary(key) do
+    with left when is_integer(left) <- size(key, left - comma - 1, depth, max_depth),
+         left when is_integer(left) <- size(value, left, depth, max_depth),
+         do: pairs(:maps.next(next), left, 1, depth, max_depth)
   end
 
-  defp pairs(_pair, _left, _comma), do: :error
+  defp pairs(_pair, _left, _comma, _depth, _max_depth), do: :error
 end

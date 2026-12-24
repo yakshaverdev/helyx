@@ -188,11 +188,11 @@ fn all_hello_forms_match_the_server() {
     let cases = [
         (
             Credential::token("secret"),
-            format!(r#"{{"type":"hello","protocol":20,"proof":"{p_sec}"}}"#),
+            format!(r#"{{"type":"hello","protocol":1,"proof":"{p_sec}"}}"#),
         ),
         (
             Credential::none(),
-            r#"{"type":"hello","protocol":20}"#.into(),
+            r#"{"type":"hello","protocol":1}"#.into(),
         ),
         (
             Credential::Pair {
@@ -202,7 +202,7 @@ fn all_hello_forms_match_the_server() {
                 key: key(),
             },
             format!(
-                r#"{{"client":"phone","pair":{{"proof":"{p_boot}","public_key":"{PUBLIC_KEY}","signature":"{SIGNATURE}"}},"protocol":20,"role":"client","type":"hello"}}"#
+                r#"{{"client":"phone","pair":{{"proof":"{p_boot}","public_key":"{PUBLIC_KEY}","signature":"{SIGNATURE}"}},"protocol":1,"role":"client","type":"hello"}}"#
             ),
         ),
         (
@@ -212,7 +212,7 @@ fn all_hello_forms_match_the_server() {
                 key: key(),
             },
             format!(
-                r#"{{"client":"phone","protocol":20,"role":"client","signature":"{SIGNATURE}","type":"hello"}}"#
+                r#"{{"client":"phone","protocol":1,"role":"client","signature":"{SIGNATURE}","type":"hello"}}"#
             ),
         ),
     ];

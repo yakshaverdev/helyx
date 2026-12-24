@@ -19,26 +19,18 @@ defmodule Helyx.Transport.WebSocketTest do
   @load_stop_ms 5_000
 
   describe "protocol contracts and options" do
-    test "schema fingerprint, Frame 1 MiB parts, Ops deadlines, idle/outbound/Gate bounds" do
+    test "schema fingerprint, Frame round-trip, Ops deadlines, idle/outbound/Gate bounds" do
       [_, rest] = String.split(File.read!(@doc_path), "<!-- wire-schema:start -->\n")
       [schema, _] = String.split(rest, "<!-- wire-schema:end -->")
       digest = Base.encode16(:crypto.hash(:sha256, schema), case: :lower)
       assert digest == WebSocket.schema_sha256()
       assert String.starts_with?(schema, "```text\nprotocol #{WebSocket.protocol()}\n")
 
-      # Exactly 1 MiB goes whole; > 1 MiB splits into < 1 MiB parts that rejoin identically.
-      assert [json] = Frame.encode(%{"t" => String.duplicate("a", 1_048_576 - 8)})
-      assert IO.iodata_length(json) == 1_048_576
+      # Multi-megabyte payloads encode and decode in one frame without splitting.
       over = %{"type" => "x", "t" => String.duplicate("é", 1_048_576)}
-      texts = parts(over)
-      assert length(texts) == 3 and Enum.all?(texts, &(byte_size(&1) < 1_048_576))
-
-      assert Enum.reduce(texts, nil, fn text, acc ->
-               case Frame.decode(text, acc) do
-                 {:more, next} -> next
-                 {:joined, frame} -> frame
-               end
-             end) == over
+      encoded = IO.iodata_to_binary(Frame.encode(over))
+      assert byte_size(encoded) > 1_048_576
+      assert {:frame, ^over} = Frame.decode(encoded)
 
       # Abort covers two hands releases, armed idle close kill, and 1s margin; stop adds shutdown.
       abort =
@@ -207,7 +199,7 @@ defmodule Helyx.Transport.WebSocketTest do
       refused = %{"type" => "refused", "code" => "protocol", "server_protocol" => proto}
 
       assert_hello_close(port, 4426, fn sock, n ->
-        Client.send_frame(sock, %{Client.hello(n, nil) | "protocol" => 1})
+        Client.send_frame(sock, %{Client.hello(n, nil) | "protocol" => proto + 1})
         assert {:frame, refused} == Client.recv(sock)
       end)
 
@@ -219,21 +211,22 @@ defmodule Helyx.Transport.WebSocketTest do
       for build <- proof_builders,
           do: assert_hello_close(port, 4401, &Client.send_frame(&1, build.(&2)))
 
-      # Pre-welcome req, bad protocol, part hello, trailing bytes, bad JSON, binary -> 4400.
+      # Pre-welcome req, bad protocol, trailing bytes, bad JSON, binary -> 4400.
       hello = Map.put(Client.hello(nil, nil), "proof", "fake")
-      [hello_part | _] = parts(Map.put(hello, "pad", String.duplicate("p", 1_048_576)))
       req_frame = %{"type" => "req", "id" => "1", "op" => "x", "params" => %{}}
-      data = Base.encode64(JSON.encode!(hello))
-      one_part = %{"type" => "part", "n" => 0, "last" => true, "data" => data}
       bad_protos = for p <- [-1, 2.0, "2"], do: %{hello | "protocol" => p}
 
-      for frame <- [req_frame, one_part | bad_protos],
+      for frame <- [req_frame | bad_protos],
           do: assert_hello_close(port, 4400, fn sock, _ -> Client.send_frame(sock, frame) end)
 
-      bad_texts = [{JSON.encode!(hello) <> " x", 1}, {hello_part, 1}, {"{", 1}, {"{}", 2}]
+      bad_texts = [{JSON.encode!(hello) <> " x", 1}, {"{", 1}, {"{}", 2}]
 
       for {text, op} <- bad_texts,
           do: assert_hello_close(port, 4400, fn sock, _ -> Client.send_text(sock, text, op) end)
+
+      # Pre-auth hello over 64 KiB closes 4413 before JSON decode.
+      big_hello = JSON.encode!(Map.put(hello, "pad", String.duplicate("p", 65_536)))
+      assert_hello_close(port, 4413, fn sock, _ -> Client.send_text(sock, big_hello) end)
     end
 
     test "a bad frame around the hello logs nothing that holds its bytes",
@@ -519,57 +512,33 @@ defmodule Helyx.Transport.WebSocketTest do
       :gen_tcp.close(s3)
     end
 
-    test "inbound parts, frame, fragment, integer-length, and value-count bounds enforce limits",
+    test "inbound frame, fragment, depth, value-count, and integer-length bounds enforce limits",
          %{port: port} do
-      # Parts: UTF-8 split across 786,000 bytes, 25 MiB exact/under pass, >25 MiB closes 4413.
-      ps = Client.open(port)
-
-      utf8_json =
-        Enum.find_value(0..1, fn pad ->
-          text = String.duplicate("a", 700_000 + pad) <> String.duplicate("é", 300_000)
-          json = req_json("1", "prompt", %{"session" => "none", "text" => text})
-          if not String.valid?(binary_part(json, 0, 786_000)), do: json
-        end)
-
-      for part <- parts(JSON.decode!(utf8_json)), do: Client.send_text(ps, part)
-      assert %{"error" => %{"code" => "session_not_found"}} = Client.res(ps, "1")
-
-      for {size, id} <- [{26_214_400, "at"}, {26_214_399, "under"}] do
-        for part <- Client.parts(pad_req(id, size)), do: Client.send_text(ps, part)
-        assert %{"ok" => true} = Client.res(ps, id)
-      end
-
-      # 33 pieces = 25,938,000 bytes; the 34th exceeds 26,214,400 bytes.
-      piece = Base.encode64(String.duplicate("x", 786_000))
-      part = &%{"type" => "part", "n" => &1, "last" => false, "data" => piece}
-      for n <- 0..33, do: Client.send_frame(ps, part.(n))
-      assert {:close, 4413} = Client.recv(ps)
-      :gen_tcp.close(ps)
-
-      # Integer chars (1,024), value count (65,536), single frame (1 MiB), fragments (1 MiB).
-      zeros = &"[#{Enum.join(List.duplicate("0", &1), ",")}]"
+      # Integer digits (310), nesting depth (128), values (65,536), single/fragmented frame (25 MiB).
       nines = &String.duplicate("9", &1)
+      zeros = &"[#{Enum.join(List.duplicate("0", &1), ",")}]"
+      nested = fn n -> String.duplicate(~s({"":), n) <> "0" <> String.duplicate("}", n) end
+      max_req = Frame.max_request()
       at = req_json("1")
-      pad = String.duplicate(" ", 1_048_576 - byte_size(at))
+      pad = String.duplicate(" ", max_req - byte_size(at))
 
       # Value-count envelope uses 11 values before array items (11 + 65,525 = 65,536).
       # {close code, passing {id, text} pairs, sender of the first payload over the bound}
       text_bounds = [
         {4400,
          [
-           {"at", extra_req("at", ~s("n":#{nines.(1_024)}))},
-           {"under", extra_req("under", ~s("n":-#{nines.(1_022)}))}
-         ], &Client.send_text(&1, extra_req("over", ~s("n":-#{nines.(1_024)})))},
-        {4400,
-         [
-           {"at", extra_req("at", ~s("v":#{zeros.(65_525)}))},
-           {"under", extra_req("under", ~s("v":#{zeros.(65_524)}))}
-         ], &Client.send_text(&1, extra_req("over", ~s("v":#{zeros.(65_526)})))},
+           {"at", extra_req("at", ~s("n":#{nines.(310)}))},
+           {"neg", extra_req("neg", ~s("n":-#{nines.(310)}))}
+         ], &Client.send_text(&1, extra_req("over", ~s("n":-#{nines.(311)})))},
+        {4400, [{"at", extra_req("at", ~s("v":#{nested.(127)}))}],
+         &Client.send_text(&1, extra_req("over", ~s("v":#{nested.(128)})))},
+        {4400, [{"at", extra_req("at", ~s("v":#{zeros.(65_525)}))}],
+         &Client.send_text(&1, extra_req("over", ~s("v":#{zeros.(65_526)})))},
         {
           1009,
-          [{"1", pad_req("1", 1_048_576)}, {"2", pad_req("2", 1_048_575)}],
+          [{"1", pad_req("1", max_req)}, {"2", pad_req("2", max_req - 1)}],
           # Header only so close arrives before unread payload could reset the socket.
-          &:gen_tcp.send(&1, <<0x81, 1::1, 127::7, 1_048_577::64, 0::32>>)
+          &:gen_tcp.send(&1, <<0x81, 1::1, 127::7, max_req + 1::64, 0::32>>)
         }
       ]
 
@@ -968,10 +937,5 @@ defmodule Helyx.Transport.WebSocketTest do
   defp connections(transport) do
     {:monitors, monitors} = Process.info(inner_child(transport, Gate), :monitors)
     for {:process, pid} <- monitors, do: pid
-  end
-
-  defp parts(frame) do
-    [_, _ | _] = list = Frame.encode(frame)
-    Enum.map(list, &IO.iodata_to_binary/1)
   end
 end

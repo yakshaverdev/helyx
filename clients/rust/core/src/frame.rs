@@ -1,4 +1,4 @@
-//! The server frames of protocol 20 after the handshake: `res`, `event`,
+//! The server frames of protocol 1 after the handshake: `res`, `event`,
 //! `session_end`, and the records feed frames, each checked by the schema of
 //! `docs/features/wire-protocol.md`. A `res` is read by the op of its
 //! request, which the caller keeps by `id`: by the schema of a typed op, or

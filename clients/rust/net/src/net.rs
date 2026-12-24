@@ -18,10 +18,9 @@ use crate::socket::{Transport, WAITS, Waits, Watchdog};
 use crate::state::Store;
 use helyx_client_core::client::{Client, Follow, Hold, Next, Output, Refusal, UNAUTHORIZED, Wait};
 use helyx_client_core::frame::{LiveSession, Provider, Reply, SavedSession, Worktree};
-use helyx_client_core::json::object;
+use helyx_client_core::json::{SERVER_FRAME_BYTES, object};
 use helyx_client_core::link::Link;
 use helyx_client_core::operation::{MAX_LIMIT, Operation, Saved};
-use helyx_client_core::parts::FRAME_BYTES;
 use helyx_client_core::vocabulary::head;
 use std::io::ErrorKind;
 use std::sync::Mutex;
@@ -38,6 +37,9 @@ use tungstenite::{Error, Message, WebSocket};
 /// which the thread shows and retries (`docs/features/client-kit.md`, "The
 /// network layer").
 pub type Source = dyn Fn() -> Result<Server, String> + Send + Sync;
+
+/// Maximum server frame size accepted during the handshake (before `welcome`).
+const HANDSHAKE_FRAME_BYTES: usize = 65_536;
 
 /// The request lines that the host keeps: the pending ones stay, so a
 /// request in flight is never dropped from the list.
@@ -749,7 +751,11 @@ fn connection(
                 Output::Send(text) => frames.push(text),
                 Output::Welcome => {
                     welcomed = true;
-                    heard(&watchdog, welcomed, waits);
+                    ws.set_config(|cfg| {
+                        cfg.max_message_size = Some(SERVER_FRAME_BYTES);
+                        cfg.max_frame_size = Some(SERVER_FRAME_BYTES);
+                    });
+                    watchdog.mark_welcomed(waits.silence);
                     // The state goes before any other frame of the
                     // connection, so the first use needs no second one. A
                     // save that fails stops the thread: the link is used at
@@ -1008,10 +1014,11 @@ fn open(server: &Server, route: &Route, waits: Waits) -> Result<(Socket, Watchdo
         .map_err(|e| e.to_string())?;
     let watchdog =
         Watchdog::start(&stream, waits.welcome, waits.poll).map_err(|e| e.to_string())?;
+    let progress = watchdog.progress(waits.silence);
     let transport = match server {
-        Server::Local { .. } => Transport::Plain(stream),
+        Server::Local { .. } => Transport::plain(stream, progress),
         Server::Remote { state, .. } => match crate::tls::handshake(stream, host, &state.pin) {
-            Ok(tls) => Transport::Tls(Box::new(tls)),
+            Ok(tls) => Transport::tls(tls, progress),
             Err(text) => {
                 return Err(match watchdog.fired() {
                     true => format!("the upgrade took over {} ms", waits.welcome.as_millis()),
@@ -1021,8 +1028,8 @@ fn open(server: &Server, route: &Route, waits: Waits) -> Result<(Socket, Watchdo
         },
     };
     let config = WebSocketConfig::default()
-        .max_message_size(Some(FRAME_BYTES))
-        .max_frame_size(Some(FRAME_BYTES));
+        .max_message_size(Some(HANDSHAKE_FRAME_BYTES))
+        .max_frame_size(Some(HANDSHAKE_FRAME_BYTES));
     // A read of the upgrade that times out is retried until the watchdog
     // shuts the socket down.
     let mut handshake = tungstenite::client::client_with_config(
@@ -1388,7 +1395,7 @@ mod tests {
             .unwrap();
         shared
             .client
-            .receive(r#"{"type":"welcome","protocol":20}"#)
+            .receive(r#"{"type":"welcome","protocol":1}"#)
             .unwrap();
         shared.saved.push(helyx_client_core::frame::SavedSession {
             id: "s1".into(),

@@ -408,7 +408,7 @@ fn pairing_and_revocation_refusals_preserve_state() {
             r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
         ws.send(Message::text(challenge)).unwrap();
         let _hello = net::stub::next_text(&mut ws);
-        let welcome = r#"{"type":"welcome","protocol":20,"extensions":["coding"]}"#;
+        let welcome = r#"{"type":"welcome","protocol":1,"extensions":["coding"]}"#;
         ws.send(Message::text(welcome)).unwrap();
     });
     let shared = Mutex::new(Shared::new());

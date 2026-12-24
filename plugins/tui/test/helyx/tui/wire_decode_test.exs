@@ -51,16 +51,14 @@ defmodule Helyx.TUI.WireDecodeTest do
   defp ev(type, data, seq \\ 7, turn_id \\ "t1"),
     do: %{@ev | type: type, data: data, seq: seq, turn_id: turn_id}
 
-  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/2` `:outbound`).
   defp wire(value) do
-    {tag, %{"v" => decoded}} =
+    {:frame, %{"v" => decoded}} =
       %{"type" => "x", "v" => value}
       |> Frame.encode()
-      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
-        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
-      end)
+      |> IO.iodata_to_binary()
+      |> Frame.decode(:outbound)
 
-    assert tag in [:frame, :joined]
     decoded
   end
 
@@ -89,7 +87,7 @@ defmodule Helyx.TUI.WireDecodeTest do
     for {args, n} <- [
           {%{"n" => 10 ** 100 - 1}, 10 ** 100 - 1},
           {%{"n" => [10 ** 100]}, 10 ** 100},
-          {%{"n" => 10 ** 1_023}, 10 ** 1_023}
+          {%{"n" => 10 ** 309}, 10 ** 309}
         ] do
       assert {:ok, %Event{data: %{tool_call: call}}} =
                decode_event(:message_update, %{tool_call: %{@call | arguments: args}})
@@ -158,7 +156,7 @@ defmodule Helyx.TUI.WireDecodeTest do
   end
 
   test "compaction and footer render counts and capped costs past the float range" do
-    big = 10 ** 1_023
+    big = 10 ** 309
 
     assert {:ok, %Event{} = compacted} =
              decode_event(:compaction, %{trigger: :auto, tokens_before: big, tokens_after: big})

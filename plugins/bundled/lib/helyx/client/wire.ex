@@ -8,12 +8,12 @@ defmodule Helyx.Client.Wire do
   connection process reads and the writer process writes.
   """
 
-  alias Helyx.Client.Wire.Reader
+  alias Helyx.Client.Wire.{Reader, Writer}
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
 
   # Mint.WebSocket opaque types cause false-positive unmatched-branch warnings in these functions.
-  @dialyzer {:nowarn_function, [reply: 5, recv_reply: 6, early: 2, next: 5]}
+  @dialyzer {:nowarn_function, [reply: 5, recv_reply: 6]}
 
   @max_head 64 * 8_192
 
@@ -31,8 +31,8 @@ defmodule Helyx.Client.Wire do
   @doc """
   Whether the frame of a request of `op` with `params` fits the request
   bound of the server (`Helyx.Transport.WebSocket.Frame.max_request/0`),
-  which closes the connection with `4413` over it. Requests exceeding the
-  bound are refused before sending.
+  over which the server closes the connection (`1009`/`4413`). Requests
+  exceeding the bound are refused before sending.
   """
   @spec fits?(String.t(), map()) :: boolean()
   def fits?(op, params) do
@@ -200,12 +200,14 @@ defmodule Helyx.Client.Wire do
   end
 
   defp handshake(socket, ws, early, token, deadline, timeout) do
-    with {:ok, ws, queue} <- early(ws, early),
-         {:ok, nonce, ws, queue} <- challenge(socket, ws, queue, deadline, timeout),
-         {:ok, ws} <- send_frame(socket, ws, hello(nonce, token), timeout),
-         {:ok, ws, queue} <- welcome(socket, ws, queue, deadline, timeout),
+    reader = Reader.new(Reader.handshake_max_frame())
+
+    with {:ok, reader, queue} <- early(reader, early),
+         {:ok, nonce, reader, queue} <- challenge(socket, reader, queue, deadline, timeout),
+         :ok <- send_frame(socket, hello(nonce, token), timeout),
+         {:ok, reader, queue} <- welcome(socket, reader, queue, deadline, timeout),
          :ok <- settle(queue) do
-      {:ok, ws}
+      {:ok, {ws, Reader.set_max_frame(reader, Frame.max_server_frame())}}
     end
   end
 
@@ -214,28 +216,28 @@ defmodule Helyx.Client.Wire do
   defp settle([{:close, code, _reason} | _rest]), do: {:error, close_text(code)}
   defp settle([_text_or_broken | _rest]), do: {:error, :broken}
 
-  defp early(ws, ""), do: {:ok, ws, []}
+  defp early(reader, ""), do: {:ok, reader, []}
 
-  defp early(ws, bytes) do
-    case Reader.read(ws, bytes) do
-      {:ok, messages, ws} -> {:ok, ws, messages}
-      {:partial, messages, ws} -> {:ok, ws, messages ++ [:broken]}
+  defp early(reader, bytes) do
+    case Reader.read(reader, bytes) do
+      {:ok, messages, reader} -> {:ok, reader, messages}
+      {:partial, messages, reader} -> {:ok, reader, messages ++ [:broken]}
       :broken -> {:error, :broken}
     end
   end
 
-  defp text(socket, ws, queue, deadline, timeout) do
-    case next(socket, ws, queue, deadline, timeout) do
-      {:ok, {:text, text}, ws, queue} ->
-        case Frame.decode(text, nil) do
-          {:frame, frame} -> {:ok, frame, ws, queue}
+  defp text(socket, reader, queue, deadline, timeout) do
+    case next(socket, reader, queue, deadline, timeout) do
+      {:ok, {:text, text}, reader, queue} ->
+        case Frame.decode(text, :outbound) do
+          {:frame, frame} -> {:ok, frame, reader, queue}
           _ -> {:error, :broken}
         end
 
-      {:ok, {:ping, _data}, ws, queue} ->
-        text(socket, ws, queue, deadline, timeout)
+      {:ok, {:ping, _data}, reader, queue} ->
+        text(socket, reader, queue, deadline, timeout)
 
-      {:ok, {:close, code, _reason}, _ws, _queue} ->
+      {:ok, {:close, code, _reason}, _reader, _queue} ->
         {:error, close_text(code)}
 
       {:error, _} = error ->
@@ -243,44 +245,50 @@ defmodule Helyx.Client.Wire do
     end
   end
 
-  defp next(socket, ws, messages, deadline, timeout, pending \\ 0)
-  defp next(_socket, _ws, [:broken | _rest], _deadline, _timeout, _pending), do: {:error, :broken}
+  defp next(_socket, _reader, [:broken | _rest], _deadline, _timeout), do: {:error, :broken}
 
-  defp next(_socket, ws, [message | rest], _deadline, _timeout, _pending),
-    do: {:ok, message, ws, rest}
+  defp next(_socket, reader, [message | rest], _deadline, _timeout),
+    do: {:ok, message, reader, rest}
 
-  defp next(socket, ws, [], deadline, timeout, pending) do
+  defp next(socket, reader, [], deadline, timeout) do
     case left(deadline) do
       0 -> {:error, "no welcome from the server in #{timeout} ms"}
-      wait -> recv_next(socket, ws, deadline, timeout, wait, pending)
+      wait -> recv_next(socket, reader, deadline, timeout, wait)
     end
   end
 
-  defp recv_next(socket, ws, deadline, timeout, wait, pending) do
+  defp recv_next(socket, reader, deadline, timeout, wait) do
     case :gen_tcp.recv(socket, 0, wait) do
-      {:ok, data} -> next_read(socket, ws, data, deadline, timeout, pending)
+      {:ok, data} -> next_read(socket, reader, data, deadline, timeout)
       {:error, reason} -> {:error, error_text(%Mint.TransportError{reason: reason}, timeout)}
     end
   end
 
-  defp next_read(socket, ws, data, deadline, timeout, pending) do
-    case Reader.read(ws, data, pending) do
-      {:ok, [], ws, pending} -> next(socket, ws, [], deadline, timeout, pending)
-      {:ok, messages, ws, _pending} -> next(socket, ws, messages, deadline, timeout, 0)
-      {:partial, messages, ws} -> next(socket, ws, messages ++ [:broken], deadline, timeout, 0)
-      :broken -> {:error, :broken}
+  defp next_read(socket, reader, data, deadline, timeout) do
+    case Reader.read(reader, data) do
+      {:ok, [], reader} ->
+        next(socket, reader, [], deadline, timeout)
+
+      {:ok, messages, reader} ->
+        next(socket, reader, messages, deadline, timeout)
+
+      {:partial, messages, reader} ->
+        next(socket, reader, messages ++ [:broken], deadline, timeout)
+
+      :broken ->
+        {:error, :broken}
     end
   end
 
-  defp challenge(socket, ws, queue, deadline, timeout) do
-    case text(socket, ws, queue, deadline, timeout) do
-      {:ok, %{"type" => "challenge", "nonce" => nonce}, ws, queue} when is_binary(nonce) ->
+  defp challenge(socket, reader, queue, deadline, timeout) do
+    case text(socket, reader, queue, deadline, timeout) do
+      {:ok, %{"type" => "challenge", "nonce" => nonce}, reader, queue} when is_binary(nonce) ->
         case Base.decode64(nonce) do
-          {:ok, <<_::binary-size(32)>> = bytes} -> {:ok, bytes, ws, queue}
+          {:ok, <<_::binary-size(32)>> = bytes} -> {:ok, bytes, reader, queue}
           _ -> {:error, :broken}
         end
 
-      {:ok, _other, _ws, _queue} ->
+      {:ok, _other, _reader, _queue} ->
         {:error, :broken}
 
       {:error, _} = error ->
@@ -293,21 +301,21 @@ defmodule Helyx.Client.Wire do
     %{"type" => "hello", "protocol" => WebSocket.protocol(), "proof" => Base.encode64(proof)}
   end
 
-  defp welcome(socket, ws, queue, deadline, timeout) do
+  defp welcome(socket, reader, queue, deadline, timeout) do
     protocol = WebSocket.protocol()
 
-    case text(socket, ws, queue, deadline, timeout) do
-      {:ok, %{"type" => "welcome", "protocol" => ^protocol} = frame, ws, queue} ->
+    case text(socket, reader, queue, deadline, timeout) do
+      {:ok, %{"type" => "welcome", "protocol" => ^protocol} = frame, reader, queue} ->
         if valid_extensions?(Map.get(frame, "extensions")),
-          do: {:ok, ws, queue},
+          do: {:ok, reader, queue},
           else: {:error, :broken}
 
-      {:ok, %{"type" => "refused", "code" => "protocol", "server_protocol" => server}, _ws,
+      {:ok, %{"type" => "refused", "code" => "protocol", "server_protocol" => server}, _reader,
        _queue}
       when is_integer(server) and server >= 0 and server != protocol ->
         {:error, {:refused, server}}
 
-      {:ok, _other, _ws, _queue} ->
+      {:ok, _other, _reader, _queue} ->
         {:error, :broken}
 
       {:error, _} = error ->
@@ -323,16 +331,12 @@ defmodule Helyx.Client.Wire do
 
   defp valid_extensions?(_other), do: false
 
-  defp send_frame(socket, ws, frame, timeout) do
-    case Mint.WebSocket.encode(ws, {:text, JSON.encode!(frame)}) do
-      {:ok, ws, bytes} ->
-        case :gen_tcp.send(socket, bytes) do
-          :ok -> {:ok, ws}
-          {:error, reason} -> {:error, error_text(%Mint.TransportError{reason: reason}, timeout)}
-        end
+  defp send_frame(socket, frame, timeout) do
+    bytes = Writer.encode_frame({:text, JSON.encode!(frame)})
 
-      {:error, _ws, _reason} ->
-        {:error, :broken}
+    case :gen_tcp.send(socket, bytes) do
+      :ok -> :ok
+      {:error, reason} -> {:error, error_text(%Mint.TransportError{reason: reason}, timeout)}
     end
   end
 

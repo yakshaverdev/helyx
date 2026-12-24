@@ -16,7 +16,7 @@ pub struct Waits {
     /// The upgrade and the wait for `welcome`, in all: the auth wait of the
     /// server (`docs/features/wire-protocol.md`, "Bounds").
     pub welcome: Duration,
-    /// A server that is gone: no inbound frame for this long after the
+    /// A server that is gone: no inbound bytes or frame for this long after the
     /// welcome. The server pings every 15,000 ms and ends a silent client
     /// at 45,000 ms; the app does the same.
     pub silence: Duration,
@@ -65,18 +65,39 @@ pub fn live_watchdogs() -> usize {
 }
 
 /// The deadlines of one socket, as instants in milliseconds from its start:
-/// the read deadline, which only a message read moves, and the deadline of a
-/// batch of sends. A thread checks them every `poll` and shuts the socket
-/// down when one has passed, whatever read or write is in progress; it ends
-/// then, or within `poll` of the drop of the `Watchdog`. It sends no close
-/// frame: a write of the app can be in progress on the socket, and a frame
-/// in its middle would break the stream.
+/// the read deadline (fixed during handshake; extended on inbound read progress
+/// after welcome), and the deadline of a batch of sends. A thread checks them
+/// every `poll` and shuts the socket down when one has passed, whatever read or
+/// write is in progress; it ends then, or within `poll` of the drop of the
+/// `Watchdog`. It sends no close frame: a write of the app can be in progress
+/// on the socket, and a frame in its middle would break the stream.
 pub(crate) struct Watchdog {
     start: Instant,
     read_at: Arc<AtomicU64>,
     send_at: Arc<AtomicU64>,
+    welcomed: Arc<AtomicBool>,
     fired: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+}
+
+/// Shared read-progress handle that extends the post-welcome silence deadline
+/// whenever inbound bytes arrive, so large frames over slow links do not hit
+/// false silence timeouts while trickle bytes during handshake still cannot
+/// extend the welcome wait.
+pub(crate) struct ReadProgress {
+    start: Instant,
+    read_at: Arc<AtomicU64>,
+    welcomed: Arc<AtomicBool>,
+    silence: Duration,
+}
+
+impl ReadProgress {
+    fn touch(&self) {
+        if self.welcomed.load(Ordering::Relaxed) {
+            let at = (self.start.elapsed() + self.silence).as_millis() as u64;
+            self.read_at.store(at, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Watchdog {
@@ -86,6 +107,7 @@ impl Watchdog {
         let start = Instant::now();
         let read_at = Arc::new(AtomicU64::new(wait.as_millis() as u64));
         let send_at = Arc::new(AtomicU64::new(NONE));
+        let welcomed = Arc::new(AtomicBool::new(false));
         let fired = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let (r, s, f, d) = (
@@ -111,9 +133,24 @@ impl Watchdog {
             start,
             read_at,
             send_at,
+            welcomed,
             fired,
             done,
         })
+    }
+
+    pub fn progress(&self, silence: Duration) -> ReadProgress {
+        ReadProgress {
+            start: self.start,
+            read_at: self.read_at.clone(),
+            welcomed: self.welcomed.clone(),
+            silence,
+        }
+    }
+
+    pub fn mark_welcomed(&self, silence: Duration) {
+        self.welcomed.store(true, Ordering::SeqCst);
+        self.heard(silence);
     }
 
     fn at(&self, wait: Duration) -> u64 {
@@ -148,33 +185,61 @@ impl Drop for Watchdog {
 }
 
 /// The stream under the WebSocket: the plain socket of a local server, or the
-/// TLS stream of a remote one.
-pub(crate) enum Transport {
+/// TLS stream of a remote one, paired with its watchdog read-progress handle.
+pub(crate) struct Transport {
+    stream: Stream,
+    progress: ReadProgress,
+}
+
+enum Stream {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
+impl Transport {
+    pub fn plain(stream: TcpStream, progress: ReadProgress) -> Self {
+        Self {
+            stream: Stream::Plain(stream),
+            progress,
+        }
+    }
+
+    pub fn tls(
+        stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        progress: ReadProgress,
+    ) -> Self {
+        Self {
+            stream: Stream::Tls(Box::new(stream)),
+            progress,
+        }
+    }
+}
+
 impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Transport::Plain(stream) => stream.read(buf),
-            Transport::Tls(stream) => stream.read(buf),
+        let n = match &mut self.stream {
+            Stream::Plain(stream) => stream.read(buf)?,
+            Stream::Tls(stream) => stream.read(buf)?,
+        };
+        if n > 0 {
+            self.progress.touch();
         }
+        Ok(n)
     }
 }
 
 impl Write for Transport {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Transport::Plain(stream) => stream.write(buf),
-            Transport::Tls(stream) => stream.write(buf),
+        match &mut self.stream {
+            Stream::Plain(stream) => stream.write(buf),
+            Stream::Tls(stream) => stream.write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Transport::Plain(stream) => stream.flush(),
-            Transport::Tls(stream) => stream.flush(),
+        match &mut self.stream {
+            Stream::Plain(stream) => stream.flush(),
+            Stream::Tls(stream) => stream.flush(),
         }
     }
 }

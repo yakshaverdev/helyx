@@ -5,7 +5,6 @@ defmodule Helyx.Client.WireTest do
 
   alias Helyx.Client.Wire
   alias Helyx.Transport.WebSocket
-  alias Helyx.Transport.WebSocket.Frame
 
   @token "the-token"
   @loopback {127, 0, 0, 1}
@@ -70,10 +69,29 @@ defmodule Helyx.Client.WireTest do
            }
 
     assert {:ok, [active: false, packet: 0]} = :inet.getopts(socket, [:active, :packet])
+
+    # A partial post-welcome ping arriving in the same TCP read as welcome is preserved.
+    test = self()
+    ping = IO.iodata_to_binary(server_frame(1, 9, "ok"))
+    <<ping_head::binary-size(1), ping_tail::binary>> = ping
+
+    port2 =
+      server(fn sock ->
+        send(test, {:partial_ping_srv, self()})
+        :ok = :gen_tcp.send(sock, [server_frame(1, 1, welcome()), ping_head])
+        receive do: (:rest -> :ok = :gen_tcp.send(sock, ping_tail))
+        send(test, {:pong, client_raw(sock)})
+      end)
+
+    assert {:ok, sock2, ws2} = connect(port2)
+    assert_receive {:partial_ping_srv, srv}
+    {:ok, _conn, _ref} = Helyx.Client.Wire.Connection.open(sock2, ws2)
+    send(srv, :rest)
+    assert_receive {:pong, {10, "ok"}}
   end
 
   test "refused gives the protocol of the server; any other value is a contract break" do
-    longest = String.to_integer(String.duplicate("9", 1_024))
+    longest = String.to_integer(String.duplicate("9", 310))
 
     cases =
       [{99, {:refused, 99}}, {0, {:refused, 0}}, {longest, {:refused, longest}}] ++
@@ -89,7 +107,6 @@ defmodule Helyx.Client.WireTest do
     bad_frames = [
       server_frame(1, 1, "not json"),
       server_frame(1, 1, JSON.encode!(%{type: "welcome", protocol: WebSocket.protocol() + 1})),
-      server_frame(1, 1, JSON.encode!(%{type: "part", n: 0, last: true, data: ""})),
       server_frame(1, 2, welcome()),
       # Masked frame, reserved bit, unexpected continuation, ping over 125 bytes.
       [<<1::1, 0::3, 1::4, 1::1, 0::7>>, <<0::32>>],
@@ -113,8 +130,8 @@ defmodule Helyx.Client.WireTest do
     end
   end
 
-  test "enforces upgrade header and whole or fragmented frame bounds with max-size ping" do
-    max = Frame.max_frame()
+  test "enforces handshake frame and upgrade header bounds with whole or fragmented welcome" do
+    max = Helyx.Client.Wire.Reader.handshake_max_frame()
 
     for {size, ok?} <- [{max - 1, true}, {max, true}, {max + 1, false}] do
       {text, _cut} = padded_welcome(size)

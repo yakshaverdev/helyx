@@ -6,7 +6,6 @@ defmodule Helyx.Client.WireIntegrationTest do
   alias Helyx.Provider.Fake
   alias Helyx.Test.{Events, WireClient}
   alias Helyx.Transport.WebSocket
-  alias Helyx.Transport.WebSocket.Frame
 
   @loopback {127, 0, 0, 1}
 
@@ -23,10 +22,10 @@ defmodule Helyx.Client.WireIntegrationTest do
   end
 
   defp send_ws(port, frame) do
-    {socket, ws} = connect(port)
+    {socket, {ws, reader}} = connect(port)
     assert {:ok, ws, bytes} = Mint.WebSocket.encode(ws, frame)
     :ok = :gen_tcp.send(socket, bytes)
-    {socket, ws}
+    {socket, ws, reader}
   end
 
   test "upgrade, oversized steer, ping/pong, invalid frame 4400, and protocol refusal 4426", c do
@@ -41,12 +40,12 @@ defmodule Helyx.Client.WireIntegrationTest do
     assert {:close, 4426} = WireClient.recv(raw)
     :gen_tcp.close(raw)
 
-    {ping_sock, ping_ws} = send_ws(c.port, {:ping, "hello"})
+    {ping_sock, ping_ws, _ping_reader} = send_ws(c.port, {:ping, "hello"})
     assert {:pong, "hello"} in until(ping_sock, ping_ws, &({:pong, "hello"} in &1))
     :gen_tcp.close(ping_sock)
 
-    {bad_sock, bad_ws} = send_ws(c.port, {:text, "not json"})
-    assert {:close, 4400, _reason} = read_close(bad_sock, bad_ws)
+    {bad_sock, _bad_ws, bad_reader} = send_ws(c.port, {:text, "not json"})
+    assert {:close, 4400, _reason} = read_close(bad_sock, bad_reader)
     :gen_tcp.close(bad_sock)
 
     {socket, ws} = connect(c.port)
@@ -55,7 +54,7 @@ defmodule Helyx.Client.WireIntegrationTest do
 
     assert {:ok, id} = Connection.start(conn, cwd: File.cwd!(), model: "fake/echo")
     assert {:ok, _snapshot, sub} = Connection.subscribe(conn, id)
-    text = String.duplicate("é", Frame.max_frame())
+    text = String.duplicate("é", 1_048_576)
     assert :ok = Connection.steer(conn, id, text)
 
     assert_receive {:helyx_event, ^sub,
@@ -101,9 +100,9 @@ defmodule Helyx.Client.WireIntegrationTest do
     if done?.(frames), do: frames, else: until(socket, ws, done?, frames)
   end
 
-  defp read_close(socket, ws) do
-    {:ok, messages, ws} = Reader.read(ws, next_bytes(socket))
-    Enum.find(messages, &match?({:close, _code, _reason}, &1)) || read_close(socket, ws)
+  defp read_close(socket, reader) do
+    {:ok, messages, reader} = Reader.read(reader, next_bytes(socket))
+    Enum.find(messages, &match?({:close, _code, _reason}, &1)) || read_close(socket, reader)
   end
 
   defp next_bytes(socket) do

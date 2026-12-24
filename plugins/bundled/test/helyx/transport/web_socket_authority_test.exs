@@ -89,7 +89,9 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
 
     test "hello enforces protocol/token bounds and maps errors", %{port: port, table: table} do
       # Protocol mismatch (4426) and malformed tokens (4401) reject before calling authority.
-      {proto_s, proto_reply} = hello_reply(port, &%{Client.hello(&1, nil) | "protocol" => 1})
+      {proto_s, proto_reply} =
+        hello_reply(port, &%{Client.hello(&1, nil) | "protocol" => WebSocket.protocol() + 1})
+
       assert {:frame, %{"type" => "refused"}} = proto_reply
       assert {:close, 4426} = Client.until_close(proto_s)
       :gen_tcp.close(proto_s)
