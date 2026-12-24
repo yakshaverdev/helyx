@@ -183,7 +183,7 @@ defmodule Helyx.Tool.BashTest do
     for {:watchdog, group, _record} <- left, do: assert(group_gone_within?(group, 0))
   end
 
-  test "tool spec description and perl availability check" do
+  test "tool spec description and watchdog availability check" do
     params = Bash.parameters()
     props = params["properties"]
     assert %{"type" => "integer", "minimum" => 1, "maximum" => 86_400} = props["timeout"]
@@ -194,12 +194,14 @@ defmodule Helyx.Tool.BashTest do
         do: assert(Bash.description() =~ token)
 
     assert :ok = Bash.check()
-    assert {:error, message} = Bash.check(fn _ -> nil end)
-    assert message =~ "perl"
   end
 
   test "detached children and aborts with TERM grace or hard kill end the process group",
        %{core: core, tmp_dir: dir, run: run} do
+    # Background child keeping stdout open holds the call until it exits and finishes writing.
+    late = run.(%{"command" => "(sleep 0.2; echo late) & echo hi"}) |> Message.text()
+    assert late =~ "hi\n" and late =~ "late\n"
+
     pid =
       run.(%{"command" => "sleep 60 >/dev/null 2>&1 & echo $!"})
       |> Message.text()

@@ -455,7 +455,7 @@ defmodule CodingAgent.CLI do
 
     case connect(dir) do
       {:error, text} -> {:error, {:attach, text}}
-      found -> with :ok <- perl(found), do: held_server(found, dir, launcher, opts, run)
+      found -> with :ok <- check_tools(found), do: held_server(found, dir, launcher, opts, run)
     end
   end
 
@@ -473,7 +473,7 @@ defmodule CodingAgent.CLI do
         fun.({:error, text})
 
       found ->
-        with :ok <- perl(found), do: server(found, dir, launcher, fun)
+        with :ok <- check_tools(found), do: server(found, dir, launcher, fun)
     end
   end
 
@@ -483,13 +483,26 @@ defmodule CodingAgent.CLI do
   defp server(:none, dir, nil, fun), do: CodingAgent.Attach.serve(dir, @default_model, fun)
   defp server(:none, dir, launcher, fun), do: fun.(CodingAgent.Attach.start(dir, launcher))
 
-  # Only check for perl before launching a new server; a running server already checked.
-  defp perl(:none), do: available()
-  defp perl(_found), do: :ok
+  # Only check tools and lock before launching a new server; a running server already checked.
+  defp check_tools(:none) do
+    with :ok <- available(), do: lock_available()
+  end
+
+  defp check_tools(_found), do: :ok
 
   defp available do
     with {:error, reason} <- Bash.check(),
          do: {:error, {:tool_unavailable, Bash.name(), reason}}
+  end
+
+  defp lock_available do
+    case CodingAgent.Lock.check() do
+      :ok ->
+        :ok
+
+      {:error, {:lock_failed, reason}} ->
+        {:error, {:attach, "could not test the lock of the data folder: " <> reason}}
+    end
   end
 
   defp log_to_stderr do

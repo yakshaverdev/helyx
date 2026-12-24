@@ -1,5 +1,5 @@
 defmodule Helyx.WatchdogTest do
-  # Direct tests of the perl watchdog through the launcher: marker/go-ahead
+  # Direct tests of the native watchdog through the launcher: marker/go-ahead
   # protocol, status passthrough, open stdin cap, preamble limit, and deadlines.
   use ExUnit.Case, async: true
 
@@ -30,13 +30,17 @@ defmodule Helyx.WatchdogTest do
     {port, group}
   end
 
-  defp read_marker(port) do
-    receive do
-      {^port, {:data, data}} ->
-        ["nonce " <> group, rest] = String.split(data, "\n", parts: 2)
+  defp read_marker(port, acc \\ "") do
+    case String.split(acc, "\n", parts: 2) do
+      ["nonce " <> group, rest] ->
         {String.to_integer(group), rest}
-    after
-      Events.wait_ms() -> flunk("no group marker")
+
+      [_] ->
+        receive do
+          {^port, {:data, data}} -> read_marker(port, acc <> data)
+        after
+          Events.wait_ms() -> flunk("no group marker; got #{inspect(acc)}")
+        end
     end
   end
 
@@ -181,7 +185,9 @@ defmodule Helyx.WatchdogTest do
       end
     end
 
-    test "the stdin cap counts unread bytes, not cumulative bytes read (#196)" do
+    @tag :tmp_dir
+    test "the stdin cap counts unread bytes and preserves data across ring-buffer wraps (#196)",
+         %{tmp_dir: dir} do
       port = open("cat", feed: -2)
       {_group, ""} = read_marker(port)
       true = Port.command(port, "\n")
@@ -194,6 +200,56 @@ defmodule Helyx.WatchdogTest do
 
       true = Port.command(port, <<0>>)
       assert collect(port, "") == {"", 0}
+
+      # Pace partial reads against writes while unread bytes stay buffered so tail wraps past cap.
+      out_path = Path.join(dir, "ring.out")
+      ctl_path = Path.join(dir, "ring.ctl")
+      {_, 0} = System.cmd("mkfifo", [ctl_path])
+
+      script = """
+      exec 3>"#{out_path}"
+      echo ready
+      for i in 1 2 3 4; do
+        read _ <"#{ctl_path}"
+        head -c 100000 >&3
+        echo "step$i"
+      done
+      read _ <"#{ctl_path}"
+      cat >&3
+      """
+
+      {port, _group} = open_ready(script, feed: -2)
+
+      # Fill > 64 KiB OS pipe + ~176 KiB into the 256 KiB ring buffer (head = 0).
+      wait_drained = fn ->
+        Events.wait_until(fn -> Port.info(port, :queue_size) == {:queue_size, 0} end, 5_000)
+      end
+
+      first = :binary.copy("A", 240_000)
+      true = Port.command(port, first)
+      wait_drained.()
+
+      extra =
+        for i <- 1..4 do
+          # Drain 100 KB (advancing head > 0 while unread bytes stay buffered),
+          # then write 120 KB of non-repeating non-NUL bytes so tail wraps past cap.
+          File.write!(ctl_path, "go\n")
+          assert await(port, "", "step#{i}\n") == ""
+          chunk = for n <- 1..30_000, into: "", do: <<i * 100_000 + n::32>>
+          chunk = :binary.replace(chunk, <<0>>, <<1>>, [:global])
+          true = Port.command(port, chunk)
+          wait_drained.()
+          chunk
+        end
+
+      true = Port.command(port, <<0>>)
+      File.write!(ctl_path, "go\n")
+      assert collect(port, "") == {"", 0}
+
+      expected = IO.iodata_to_binary([first | extra])
+      actual = File.read!(out_path)
+      assert byte_size(actual) == byte_size(expected)
+      assert :crypto.hash(:sha256, actual) == :crypto.hash(:sha256, expected)
     end
 
     # Reads `n` echoed bytes from `cat`, confirming each chunk drained through the watchdog.
@@ -249,20 +305,76 @@ defmodule Helyx.WatchdogTest do
     end
 
     test "parses not-started markers after noise and ignores forged or invalid marker lines" do
-      assert marker("perl: warning\nN 0\nwhy") == {:not_started, "perl: warning\nwhy"}
+      assert marker("warning\nN 0\nwhy") == {:not_started, "warning\nwhy"}
 
       for forged <- ["4242", "0", "M 4242", "N 4242 1", "N  4242", " N 4242", "N 1", "N -5"] do
         assert marker("#{forged}\nN 77\n") == {77, "#{forged}\n"}
       end
     end
+
+    @tag :tmp_dir
+    test "ignores unknown locales and perl env vars, masks/cleans errors, and tracks failed holds",
+         %{tmp_dir: dir} do
+      Hands.fake()
+      assert Watchdog.check() == :ok
+      assert {:error, _} = Watchdog.start(["true"], dir, nil, watchdog_exe: nil)
+
+      # Native watchdog is unaffected by unknown locale or PERL5OPT injection.
+      env = [
+        {"LC_ALL", "xx_NOPE.UTF-8"},
+        {"PERL5OPT", "-MNoSuchModule"},
+        {"LC_MESSAGES", String.duplicate("x", 5000)}
+      ]
+
+      assert {:started, port, "", _handles} = Watchdog.start(["echo", "ok"], dir, nil, env: env)
+      assert collect(port, "") == {"ok\n", 0}
+
+      # Missing directory masks `:env` values (including overlapping ones) in start errors.
+      gone = Path.join(dir, "gone-AAAbbbCCC-end")
+      overlap = [{"HELYX_A", "AAAbbb"}, {"HELYX_B", "bbbCCC"}]
+      assert {:error, err} = Watchdog.start(["true"], gone, nil, env: overlap)
+      assert err =~ "gone-<env>-end"
+      refute err =~ "AAAbbb"
+      refute err =~ "bbbCCC"
+
+      # Exiting stub cleans invalid UTF-8 and drops its hold once confirmed gone.
+      bad_utf8 = Path.join(dir, "bad-utf8")
+      File.write!(bad_utf8, "#!/bin/sh\nprintf 'bad \\351 byte'\nexit 1\n")
+      File.chmod!(bad_utf8, 0o755)
+      Hands.fake()
+
+      assert Watchdog.start(["true"], dir, nil, watchdog_exe: bad_utf8) ==
+               {:error, "the watchdog gave no marker: bad  byte"}
+
+      assert Hands.held() == []
+
+      # Overlong preamble with `:env` suppresses raw bytes; alive stub keeps its hold.
+      noisy = Path.join(dir, "noisy")
+      File.write!(noisy, "#!/bin/sh\ntrap '' PIPE\nprintf '%5000s' SECRET_VAL\nexec sleep 30\n")
+      File.chmod!(noisy, 0o755)
+      Hands.fake()
+
+      assert {:error, msg} =
+               Watchdog.start(["true"], dir, nil,
+                 watchdog_exe: noisy,
+                 env: [{"SECRET", "SECRET_VAL"}]
+               )
+
+      assert msg ==
+               "the watchdog gave no marker: the watchdog wrote 4096 bytes or more, not shown"
+
+      assert [{:watchdog, group, _record}] = Hands.held()
+      assert os_alive?("-#{group}")
+      signal_group("KILL", group)
+    end
   end
 
   describe "the deadline of a start (docs/features/mcp-client.md, slice 9)" do
-    @late "the perl watchdog gave no marker before the deadline"
+    @late "the watchdog gave no marker before the deadline"
     # 2 s load margin so the marker read finishes before the deadline in full runs.
     @load_marker_ms 2_000
 
-    # Stub executable in place of perl that prints `line` (`$4` = nonce) and waits for stdin EOF.
+    # Stub executable in place of the watchdog that prints `line` (`$1` = nonce) and waits for stdin EOF.
     defp stall(dir, line) do
       path = Path.join(dir, "stall-#{System.unique_integer([:positive])}")
       File.write!(path, "#!/bin/sh\n#{line}\nread x\n")
@@ -276,7 +388,7 @@ defmodule Helyx.WatchdogTest do
     test "marker/reason read deadlines drop holds; no-deadline start runs", %{tmp_dir: dir} do
       Hands.fake()
 
-      for line <- ["", ~S|echo "$4 0"|] do
+      for line <- ["", ~S|echo "$1 0"|] do
         opts = [deadline: deadline(200), watchdog_exe: stall(dir, line)]
         assert Watchdog.start(["true"], dir, :open, opts) == {:error, @late}
         # Stalled stub sees stdin EOF and exits, so release confirms it and drops the hold.

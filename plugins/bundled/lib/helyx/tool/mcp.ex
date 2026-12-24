@@ -5,10 +5,10 @@ defmodule Helyx.Tool.MCP do
   `helyx_plugins` (`docs/features/mcp-client.md`).
 
   Its source process reads the config at each session start and resume,
-  starts each server that passes the checks over stdio under the perl
-  watchdog, and puts its tools as one deferred group per server, named
+  starts each server that passes the checks over stdio under `Helyx.Watchdog`,
+  and puts its tools as one deferred group per server, named
   `<server>__<tool>`; `tool_search` finds and activates them. `run/2` sends
-  a call to the server of the called tool. perl is required.
+  a call to the server of the called tool.
   """
 
   @behaviour Helyx.Tool
@@ -22,11 +22,7 @@ defmodule Helyx.Tool.MCP do
   def run(args, _cwd), do: Source.call(args)
 
   @impl true
-  def check do
-    if System.find_executable("perl"),
-      do: :ok,
-      else: {:error, "perl not found: MCP servers run under a perl watchdog"}
-  end
+  def check, do: Helyx.Watchdog.check()
 
   @grace_ms 2_000
 

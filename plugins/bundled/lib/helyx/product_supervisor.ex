@@ -39,7 +39,7 @@ defmodule Helyx.ProductSupervisor do
     * `:compile_timeout_ms` - maximum milliseconds allowed for a
       `reload_module/2` compilation before it is aborted (default `30_000`)
     * `:compiler` - compiler launcher for `reload_module/2`: `:auto` (default,
-      resolves `<code.root_dir>/bin/erl`, `perl`, and Elixir's compiler beams),
+      resolves `<code.root_dir>/bin/erl`, the native `helyx_watchdog` helper, and Elixir's compiler beams),
       an explicit `erl` executable path, or `nil` (returns
       `{:error, :compiler_unavailable}`, as in packaged releases without a
       compiler)

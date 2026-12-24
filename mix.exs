@@ -414,7 +414,7 @@ defmodule Helyx.MixProject do
   end
 
   defp apply_segments(["plugins", "bundled", seg | _], file, plan)
-       when seg in ["mix.exs", "mix.lock", "lib", "priv"] do
+       when seg in ["mix.exs", "mix.lock", "lib", "priv", "c_src"] do
     plan
     |> add_test("plugins/bundled")
     |> add_compile(["plugins/tui", "apps/coding_agent"])
@@ -512,6 +512,8 @@ defmodule Helyx.MixProject do
     {"plugins/bundled/lib/helyx/tool/bash", "plugins/bundled",
      ["test/helyx/tool/vm_kill_test.exs"]},
     {"plugins/bundled/lib/helyx/watchdog", "plugins/bundled",
+     ["test/helyx/tool/vm_kill_test.exs"]},
+    {"plugins/bundled/c_src/helyx_watchdog.c", "plugins/bundled",
      ["test/helyx/tool/vm_kill_test.exs"]},
     {"apps/coding_agent/lib/coding_agent/wire_ops", "apps/coding_agent",
      [

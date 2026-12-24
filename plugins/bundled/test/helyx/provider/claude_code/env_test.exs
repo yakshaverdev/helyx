@@ -24,13 +24,6 @@ defmodule Helyx.Provider.ClaudeCode.EnvTest do
                   POSIXLY_CORRECT PPID PS1 PS2 PS4 PWD RANDOM SHELLOPTS SHLVL SRANDOM XPC_FLAGS
                   XPC_SERVICE_NAME)
 
-  # perl reads PERL5LIB and PERL5OPT itself: a module that is not there
-  # stops it before the marker, and its error lists the folders of
-  # PERL5LIB (the merge gate of #751). The checks print no text: perl's
-  # output can quote the machine's own variables.
-  @perl_env %{"PERL5LIB" => "/tmp/HELYX_751_PRIVATE_CANARY", "PERL5OPT" => "-MHelyx751Missing"}
-  @perl_canaries ["HELYX_751_PRIVATE_CANARY", "-MHelyx751Missing"]
-
   # Program `n` writes `env.n`: `map` when it has the value of the map,
   # `home` when it has `home` in place of the inherited HOME, `folder`
   # when its state folder is `home`, and `inherited` when it has the PATH
@@ -116,33 +109,23 @@ defmodule Helyx.Provider.ClaudeCode.EnvTest do
     assert_masked(log <> inspect(events), [], secrets, "crash log and events")
   end
 
-  test "masks env values in failed-start errors across OS limits, perl, and locale",
+  test "masks env values in failed-start errors across OS limits and missing folders",
        %{work: work} = ctx do
     # The OS bounds argv and the environment together; 1,100,000 bytes is
     # over the 1,048,576 of macOS and the 131,072 of one Linux string.
     over_limit = %{"HELYX_TEST_751" => String.duplicate("v", 1_100_000)}
-    assert failed_start(work, over_limit) == "the perl watchdog gave no marker: "
+    assert failed_start(work, over_limit) == "the watchdog gave no marker: "
 
-    # The read of perl's output stops at 4,096 bytes (Codex review of #751,
-    # round 5); overlapping values in a missing folder name are masked as one;
-    # perl's locale warning quotes LC_ALL before the missing-folder failure.
-    long_lib = "/tmp/HELYX_751_LONG_" <> String.duplicate("x", 100_000)
+    # Overlapping values in a missing folder name are masked as one in both direct and session errors.
     overlap_dir = Path.join(work, "gone-AAAbbbCCC-end")
     overlap_env = %{"HELYX_A" => "AAAbbb", "HELYX_B" => "bbbCCC"}
-    locale_dir = Path.join(work, "missing")
+    canaries = ["AAAbbb", "bbbCCC"]
 
-    for {label, cwd, env, expected, forbidden} <- [
-          {"perl", work, @perl_env, ["<env>"], @perl_canaries},
-          {"truncated", work, %{@perl_env | "PERL5LIB" => long_lib}, [], ["HELYX_751_LONG"]},
-          {"overlap", overlap_dir, overlap_env, ["gone-<env>-end"], []},
-          {"locale", locale_dir, %{"LC_ALL" => "zz_ZZ.HELYX751"}, [~s("<env>")], ["HELYX751"]}
-        ] do
-      assert_masked(failed_start(cwd, env), expected, forbidden, label)
-    end
+    assert_masked(failed_start(overlap_dir, overlap_env), ["gone-<env>-end"], canaries, "overlap")
 
-    {events, log} = run_session(ctx, @perl_env)
+    {events, log} = run_session(%{ctx | work: overlap_dir}, overlap_env)
     errors = for %{type: :turn_end, data: %{outcome: :error, error: error}} <- events, do: error
-    assert_masked(Enum.join(errors, "\n"), ["<env>"], [], "session turn_end")
-    assert_masked(log <> inspect(events), [], @perl_canaries, "session log and events")
+    assert_masked(Enum.join(errors, "\n"), ["gone-<env>-end"], canaries, "session turn_end")
+    assert_masked(log <> inspect(events), [], canaries, "session log and events")
   end
 end

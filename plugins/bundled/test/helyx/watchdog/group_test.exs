@@ -5,7 +5,6 @@ defmodule Helyx.Watchdog.GroupTest do
 
   import Helyx.Test.OSHelpers, only: [group_gone_within?: 2]
 
-  alias Helyx.Test.Events
   alias Helyx.Watchdog.Group
 
   defp deadline(ms), do: System.monotonic_time(:millisecond) + ms
@@ -246,14 +245,9 @@ defmodule Helyx.Watchdog.GroupTest do
   end
 
   defp spawn_group do
-    perl = System.find_executable("perl")
-    script = ~S|setpgrp(0, 0); syswrite(STDOUT, "$$\n"); exec "sleep", "60"|
-    port = Port.open({:spawn_executable, perl}, [:binary, {:args, ["-e", script]}])
+    {:started, _port, _pre, [{:command, group, _cmd}, {:watchdog, _wd, _wd_rec}]} =
+      Helyx.Watchdog.start(["sleep", "60"], File.cwd!(), nil, hold: false)
 
-    receive do
-      {^port, {:data, line}} -> String.to_integer(String.trim(line))
-    after
-      Events.wait_ms() -> flunk("no group pid")
-    end
+    group
   end
 end

@@ -8,7 +8,7 @@ defmodule Helyx.Hook.Command.Run do
   def max_output_bytes, do: @max_output_bytes
 
   def run(input, command, cwd) do
-    with {:ok, _perl} <- find_perl(),
+    with :ok <- Helyx.Watchdog.check(),
          {:ok, dir} <- make_temp_dir() do
       out_path = Path.join(dir, "out")
       err_path = Path.join(dir, "err")
@@ -41,13 +41,6 @@ defmodule Helyx.Hook.Command.Run do
       end
     else
       {:error, reason} -> {:not_started, reason}
-    end
-  end
-
-  defp find_perl do
-    case System.find_executable("perl") do
-      nil -> {:error, "perl not found: the command runs under a perl watchdog"}
-      perl -> {:ok, perl}
     end
   end
 

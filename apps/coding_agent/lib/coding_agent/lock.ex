@@ -52,6 +52,10 @@ defmodule CodingAgent.Lock do
 
   def release_ms, do: @release_ms
 
+  def check do
+    with {:ok, _perl} <- find_perl(), do: :ok
+  end
+
   def take(path) do
     with {:ok, perl} <- find_perl() do
       nonce = Base.encode16(:crypto.strong_rand_bytes(8))

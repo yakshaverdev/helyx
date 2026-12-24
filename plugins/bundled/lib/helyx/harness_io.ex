@@ -25,10 +25,11 @@ defmodule Helyx.HarnessIO do
   end
 
   def find(program) do
-    case {System.find_executable(program), System.find_executable("perl")} do
-      {nil, _} -> {:error, program <> " not found on PATH"}
-      {_, nil} -> {:error, "perl not found on PATH: #{program} runs under a perl watchdog"}
-      {exe, _} -> {:ok, exe}
+    with {:ok, _watchdog} <- Helyx.Watchdog.executable() do
+      case System.find_executable(program) do
+        nil -> {:error, program <> " not found on PATH"}
+        exe -> {:ok, exe}
+      end
     end
   end
 
@@ -39,7 +40,7 @@ defmodule Helyx.HarnessIO do
     end
   end
 
-  # The fast local check of `providers.list`: a harness needs its program and perl on PATH.
+  # The fast local check of `providers.list`: a harness needs its program on PATH and the watchdog.
   # The CLI controls its own auth and billing (plan, API key, cloud account), so harness
   # models report `:unknown` ("Managed by provider") rather than assuming a subscription.
   def status(program, catalog_id \\ nil, effort \\ nil, core \\ nil) do

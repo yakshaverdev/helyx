@@ -1,9 +1,7 @@
 defmodule Helyx.Provider.HarnessEpipeTest do
-  # A write to a dead watchdog after the go-ahead (#167, #390). A `perl` on
-  # PATH leaves a `sleep` with the port's stdout, but not its stdin, so the
-  # port stays open after the watchdog dies. The `sleep` runs in a group of
-  # its own, so the release does not wait for it in the watchdog's group.
-  # PATH is global, so the module is not async.
+  # A write to a dead watchdog after the go-ahead (#167, #390). The fake codex
+  # holds the port's stdout open (but not its stdin, which is the watchdog's),
+  # so the port stays open after the watchdog dies. PATH is global, so not async.
   use ExUnit.Case, async: false
 
   import Helyx.Test.CodexFake, only: [j: 1, start: 1, thread: 1]
@@ -18,22 +16,10 @@ defmodule Helyx.Provider.HarnessEpipeTest do
   setup %{tmp_dir: dir} do
     bin = Path.join(dir, "bin")
     File.mkdir_p!(bin)
-    real_perl = System.find_executable("perl")
-    sleep_file = Path.join(dir, "sleep")
-
-    program(bin, "perl", """
-    #{real_perl} -e 'setpgrp(0, 0); exec "sleep", 30' </dev/null &
-    echo $! > #{sleep_file}
-    exec #{real_perl} "$@"
-    """)
 
     path = System.get_env("PATH")
     System.put_env("PATH", bin <> ":" <> path)
-
-    on_exit(fn ->
-      System.put_env("PATH", path)
-      System.cmd("kill", ["-KILL", wait_for_pid(sleep_file)])
-    end)
+    on_exit(fn -> System.put_env("PATH", path) end)
 
     %{bin: bin, dir: dir}
   end
@@ -91,8 +77,7 @@ defmodule Helyx.Provider.HarnessEpipeTest do
   end
 
   # The provider process does not trap exits: an abort while the start at the
-  # first turn waits for the command group hold ends it at once. The test name
-  # holds no quote: `tmp_dir` embeds it in the unquoted fake perl path above.
+  # first turn waits for the command group hold ends it at once.
   test "Claude Code: a shutdown of the hands during the start ends the harness at once",
        %{bin: bin} do
     program(bin, "claude", "exec sleep 30\n")
