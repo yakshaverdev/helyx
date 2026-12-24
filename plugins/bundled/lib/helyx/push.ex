@@ -333,15 +333,23 @@ defmodule Helyx.Push do
   defp token_kind(token, webhooks) when is_binary(token) and byte_size(token) <= 512 do
     cond do
       Regex.match?(~r/^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{1,256}\]$/, token) -> :expo
-      webhooks and https?(URI.parse(token)) -> :webhook
+      webhooks and https?(token) -> :webhook
       true -> nil
     end
   end
 
   defp token_kind(_token, _webhooks), do: nil
 
-  defp https?(%URI{scheme: "https", host: host}), do: is_binary(host) and host != ""
-  defp https?(_uri), do: false
+  defp https?(url) do
+    case URI.new(url) do
+      {:ok, %URI{scheme: "https", host: host, port: port}}
+      when is_binary(host) and host != "" and port in 1..65_535 ->
+        true
+
+      _ ->
+        false
+    end
+  end
 
   defp save_reply(state, devices) do
     case write(state.path, devices) do

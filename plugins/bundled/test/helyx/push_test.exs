@@ -97,6 +97,8 @@ defmodule Helyx.PushTest do
     refute_receive {:posted, _, _, _}, 50
 
     hook = start(ctx, dir: Path.join(ctx.tmp_dir, "wh"), webhooks: true)
+    assert Push.register(hook, "bad1", "https://hooks.example:99999/push") == {:error, :token}
+    assert Push.register(hook, "bad2", "https://hooks.example:0/push") == {:error, :token}
     :ok = Push.register(hook, "relay", "https://hooks.example/push/abc")
     assert [%{token: "https://hooks.example/…"}] = Push.list(hook)
     assert Push.notify(hook, @alert) == {:ok, 1}

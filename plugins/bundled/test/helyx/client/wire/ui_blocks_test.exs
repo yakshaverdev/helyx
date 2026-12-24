@@ -39,7 +39,19 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
     }
   end
 
-  defp wire(value), do: value |> JSON.encode!() |> JSON.decode!()
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  defp wire(value) do
+    {tag, %{"v" => decoded}} =
+      %{"type" => "x", "v" => value}
+      |> Frame.encode()
+      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
+        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
+      end)
+
+    assert tag in [:frame, :joined]
+    decoded
+  end
+
   defp wire_event(ev), do: wire(Wire.event(ev))
 
   defp subscribe(snap_json) do

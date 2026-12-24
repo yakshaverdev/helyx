@@ -360,10 +360,10 @@ defmodule Helyx.Provider.OpenAITest do
              %{"role" => "tool", "tool_call_id" => "call_0", "content" => "/repo"}
            ]
 
-    # 1,262,593 digits: one over the largest integer of the BEAM on OTP 28.
-    # One SSE line of 1 MiB cannot hold them; the deltas of one call can.
-    raw = ~s({"n":#{String.duplicate("9", 1_262_593)}})
-    {one, two} = String.split_at(raw, 700_000)
+    # 311 digits: one over Elixir 1.19.7's default JSON.decode/1 integer limit.
+    # Unparseable tool-call arguments pass through as raw text so Core rejects the call.
+    raw = ~s({"n":#{String.duplicate("9", 311)}})
+    {one, two} = String.split_at(raw, 160)
     chunks = [tc_delta(0, id: "c1", name: "bash", arguments: one), tc_delta(0, arguments: two)]
     stub(chunks ++ [delta(%{}, "tool_calls"), "[DONE]"])
 
@@ -371,6 +371,11 @@ defmodule Helyx.Provider.OpenAITest do
              {:tool_call, %ToolCall{id: "c1", name: "bash", arguments: ^raw}},
              {:done, %{stop_reason: :tool_use}}
            ] = stream_events(Local, "gpt-5")
+
+    # An SSE chunk containing a 311-digit integer halts cleanly with scrubbed :bad_chunk.
+    bad_chunk = ~s({"n":#{String.duplicate("9", 311)}})
+    stub([bad_chunk])
+    assert [{:error, {:bad_chunk, ""}}] = stream_events(Local, "gpt-5")
   end
 
   test "a tool result with invalid bytes from the hands encodes and sends" do

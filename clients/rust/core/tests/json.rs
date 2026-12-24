@@ -1,3 +1,4 @@
+use helyx_client_core::Broken;
 use helyx_client_core::json::{Json, Limits, WIRE, decode, decode_within};
 
 #[test]
@@ -21,4 +22,28 @@ fn enforces_frame_byte_limit_and_rejects_malformed_json() {
     assert!(decode_within(r#"{"a":1}"#, small).is_ok());
     assert!(decode_within(&"a".repeat(17), small).is_err());
     assert!(decode("{not json").is_err());
+}
+
+#[test]
+fn rejects_oversized_wire_integers_cleanly_at_serde_json_f64_bound() {
+    // Core-admitted integers (u64::MAX and 100-digit tool-call/UI-block cap) decode cleanly
+    // (note: serde_json reads integers > u64::MAX via IEEE 754 f64).
+    assert!(decode(&format!(r#"{{"n":{}}}"#, u64::MAX)).is_ok());
+    assert!(decode(&format!(r#"{{"n":{}}}"#, "9".repeat(100))).is_ok());
+
+    // 310, 311, 1,024, and 1,025-digit integers all exceed f64::MAX (~1.8e308, 309 digits)
+    // and fail cleanly as Broken("json").
+    for digits in [310, 311, WIRE.integer_chars, WIRE.integer_chars + 1] {
+        let raw = "9".repeat(digits);
+        assert_eq!(
+            decode(&format!(r#"{{"n":{raw}}}"#)),
+            Err(Broken("json")),
+            "{digits}"
+        );
+        assert_eq!(
+            decode(&format!(r#"{{"n":-{raw}}}"#)),
+            Err(Broken("json")),
+            "-{digits}"
+        );
+    }
 }

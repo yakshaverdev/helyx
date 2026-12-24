@@ -6,7 +6,7 @@ defmodule Helyx.Client.Wire.DecodeTest do
   alias Helyx.Message.{Text, Thinking, ToolCall}
   alias Helyx.Session.{Snapshot, Totals}
   alias Helyx.Sessions.Summary
-  alias Helyx.Transport.WebSocket.Wire
+  alias Helyx.Transport.WebSocket.{Frame, Wire}
 
   @call %ToolCall{id: "c1", name: "bash", arguments: %{"command" => "ls", "n" => [1, 2.5]}}
   @usage %Usage{
@@ -42,7 +42,19 @@ defmodule Helyx.Client.Wire.DecodeTest do
     %Event{type: type, session_id: "s1", instance_id: "i1", turn_id: turn_id, seq: 7, data: data}
   end
 
-  defp wire(value), do: value |> JSON.encode!() |> JSON.decode!()
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  defp wire(value) do
+    {tag, %{"v" => decoded}} =
+      %{"type" => "x", "v" => value}
+      |> Frame.encode()
+      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
+        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
+      end)
+
+    assert tag in [:frame, :joined]
+    decoded
+  end
+
   defp wire_event(ev), do: wire(Wire.event(ev))
   defp ok_res(result), do: %{"ok" => true, "result" => result}
 

@@ -35,10 +35,20 @@ defmodule Helyx.MCPServerTest do
     list = rpc(url, token, "tools/list")
     notify = post(url, token, %{jsonrpc: "2.0", method: "notifications/initialized"})
 
+    oversized_int =
+      Req.post!(url,
+        body:
+          ~s({"jsonrpc":"2.0","id":1,"method":"ping","params":{"n":#{String.duplicate("9", 311)}}}),
+        headers: [authorization: "Bearer " <> token, "content-type": "application/json"],
+        retry: false,
+        receive_timeout: 5_000
+      )
+
     for {label, resp, status} <- [
           {"non-POST", Req.get!(url, retry: false), 405},
           {"missing token", rpc(url, nil, "tools/list"), 401},
           {"wrong token", rpc(url, token <> "x", "tools/list"), 401},
+          {"oversized integer", oversized_int, 400},
           {"valid token", list, 200},
           {"notification", notify, 202}
         ] do

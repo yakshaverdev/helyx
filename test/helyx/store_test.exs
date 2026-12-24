@@ -165,9 +165,37 @@ defmodule Helyx.StoreTest do
       {:ok, _} = Store.append_message(resumed.handle, second)
       assert {:ok, [_, _]} = Store.list_entries(store, session_id: id)
 
-      # Corrupt limits fail closed on load_session.
+      # Corrupt limits and oversized (>310-digit) entry integers fail closed on load_session.
       :ok = Store.execute(store, "UPDATE sessions SET limits = ?1 WHERE id = ?2", ["{bad", id])
       assert {:error, {:invalid_entry, _}} = Store.load_session(store, id, "/repo")
+
+      {big_int_id, _} = seed_session(store, "/repo", "test/ok", "seed")
+      {:ok, [entry]} = Store.list_entries(store, session_id: big_int_id)
+      base_json = JSON.encode!(entry.payload)
+
+      # Preserve all valid message fields: 310-digit extra integer loads; 311-digit fails decode.
+      with_int = fn digits ->
+        String.replace_suffix(base_json, "}", ~s(,"n":#{String.duplicate("9", digits)}}))
+      end
+
+      :ok =
+        Store.execute(
+          store,
+          "UPDATE session_entries SET payload = ?1 WHERE session_id = ?2",
+          [with_int.(310), big_int_id]
+        )
+
+      assert {:ok, _} = Store.load_session(store, big_int_id, "/repo")
+
+      :ok =
+        Store.execute(
+          store,
+          "UPDATE session_entries SET payload = ?1 WHERE session_id = ?2",
+          [with_int.(311), big_int_id]
+        )
+
+      assert {:error, {:invalid_entry, "entry payload is not a JSON object"}} =
+               Store.load_session(store, big_int_id, "/repo")
 
       # Store.pick/2 with :any selects the newest session across all folders (not literal "any").
       {newest_id, _} = seed_session(store, "/other", "test/ok", "newest across folders")

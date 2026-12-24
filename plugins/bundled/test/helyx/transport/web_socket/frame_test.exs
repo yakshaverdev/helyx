@@ -4,7 +4,7 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
 
   import Helyx.Test.WireClient, only: [parts: 1]
 
-  alias Helyx.Transport.WebSocket.Frame
+  alias Helyx.Transport.WebSocket.{Bounds, Frame}
 
   # 64 MiB of 64-bit words: heap bound for refused frames.
   @max_heap_words 8_388_608
@@ -39,7 +39,7 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
     assert {:frame, _frame} = Frame.decode(large, nil, :outbound)
   end
 
-  test "accepts max Core answer frame and documents BEAM JSON.decode/1 integer limit" do
+  test "accepts max Core answer frame, enforces wire integer_chars bound, and checks default JSON.decode/1" do
     # 8,189 zeros: 16,384 bytes of JSON and 8,206 values in the frame.
     answer = %{"" => List.duplicate(0, 8_189)}
     assert byte_size(JSON.encode!(answer)) == Helyx.Session.max_answer_bytes()
@@ -48,9 +48,32 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
     frame = %{"type" => "req", "id" => "1", "op" => "answer", "params" => params}
     assert {:frame, ^frame} = Frame.decode(JSON.encode!(frame), nil)
 
-    # Wire doc cites this BEAM JSON.decode/1 digit limit for other boundaries.
-    assert {:ok, _} = JSON.decode(String.duplicate("9", 1_262_592))
-    assert_raise SystemLimitError, fn -> JSON.decode(String.duplicate("9", 1_262_593)) end
+    max_chars = Bounds.get("integer_chars")
+    assert max_chars == 1_024
+
+    # Wire frames honor shared `integer_chars` (1,024 chars incl. sign) on both paths,
+    # independent of Elixir 1.19.7's stricter 310-digit default JSON.decode/1 limit.
+    for direction <- [:inbound, :outbound] do
+      for raw <- [
+            String.duplicate("9", 310),
+            String.duplicate("9", 311),
+            String.duplicate("9", max_chars),
+            "-" <> String.duplicate("9", max_chars - 1)
+          ] do
+        expected = String.to_integer(raw)
+
+        assert {:frame, %{"type" => "x", "v" => ^expected}} =
+                 Frame.decode(~s({"type":"x","v":#{raw}}), nil, direction)
+      end
+
+      for over <- [String.duplicate("9", max_chars + 1), "-" <> String.duplicate("9", max_chars)] do
+        assert {:close, 4400} = Frame.decode(~s({"type":"x","v":#{over}}), nil, direction)
+      end
+    end
+
+    # Default JSON.decode/1 caps integers at 310 digits on Elixir 1.19.7+.
+    assert {:ok, _} = JSON.decode(String.duplicate("9", 310))
+    assert JSON.decode(String.duplicate("9", 311)) == {:error, {:integer_too_large, 311}}
   end
 
   # 5 values around the zeros; each decode takes ~1 GiB heap.

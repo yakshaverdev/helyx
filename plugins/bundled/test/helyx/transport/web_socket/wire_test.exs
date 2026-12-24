@@ -4,7 +4,7 @@ defmodule Helyx.Transport.WebSocket.WireTest do
 
   alias Helyx.{Event, Message, UIBlock}
   alias Helyx.Session.{Snapshot, Totals}
-  alias Helyx.Transport.WebSocket.Wire
+  alias Helyx.Transport.WebSocket.{Frame, Wire}
 
   @call %Message.ToolCall{id: "c1", name: "bash", arguments: %{}}
   # String keys, nested values, every JSON type, and text requiring JSON escaping.
@@ -32,7 +32,18 @@ defmodule Helyx.Transport.WebSocket.WireTest do
   defp event(type, data),
     do: %Event{type: type, session_id: "s1", instance_id: "i1", turn_id: "t1", seq: 3, data: data}
 
-  defp wire(value), do: value |> JSON.encode!() |> JSON.decode!()
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  defp wire(value) do
+    {tag, %{"v" => decoded}} =
+      %{"type" => "x", "v" => value}
+      |> Frame.encode()
+      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
+        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
+      end)
+
+    assert tag in [:frame, :joined]
+    decoded
+  end
 
   test "encodes ui_blocks on tool results/events and preserves the 101-digit Core boundary" do
     result = %{Message.tool_result(@call, {:ok, "ok"}) | id: "r1"}
