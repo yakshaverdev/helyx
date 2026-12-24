@@ -353,11 +353,10 @@ defmodule CodingAgent.Serve do
   defp hub_error(reason), do: {:error, "could not start the Hub: " <> hub_text(reason)}
 
   defp hub_text({:invalid_option, :path}),
-    do: "hub.db in the data folder is not a regular file, or it cannot be made"
+    do: "helyx.db in the data folder is not a regular file, or it cannot be made"
 
-  defp hub_text(:store_locked), do: "another process holds hub.db in the data folder"
-  defp hub_text({:store_version, n}), do: "hub.db in the data folder has the version #{n}"
-  defp hub_text(:failed), do: "hub.db in the data folder cannot be opened as a store"
+  defp hub_text({:store_version, n}), do: "helyx.db in the data folder has the version #{n}"
+  defp hub_text(:failed), do: "helyx.db in the data folder cannot be opened as a store"
   defp hub_text(reason), do: Helyx.Reason.text(reason)
 
   defp start_core(dir, opts) do

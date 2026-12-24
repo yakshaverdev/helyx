@@ -3,7 +3,8 @@ defmodule Helyx.Store do
   Unified SQLite WAL store for Helyx sessions and transcript entries.
 
   When `Helyx.Core` starts with `:sessions_dir`, it supervises one `Helyx.Store`
-  process that opens `<sessions_dir>/helyx.db` in WAL mode (`user_version = 1`).
+  process that opens `<sessions_dir>/helyx.db` in WAL mode (`_helyx_meta`
+  component `"core"`, version `1`).
   Offline readers can read the same database concurrently via `with_db/2`.
 
   `sessions.cwd` is nullable for sessions without a filesystem working

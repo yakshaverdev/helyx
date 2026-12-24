@@ -7,6 +7,11 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
   @doc false
   def sql do
     """
+    CREATE TABLE IF NOT EXISTS _helyx_meta (
+      component TEXT PRIMARY KEY,
+      version INTEGER NOT NULL
+    ) STRICT;
+
     CREATE TABLE users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
@@ -113,6 +118,8 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
     CREATE INDEX schedules_next_try ON schedules (next_try_at);
     CREATE INDEX schedules_session ON schedules (session_id);
     CREATE INDEX schedules_subscription ON schedules (subscription_id);
+
+    INSERT INTO _helyx_meta (component, version) VALUES ('hub', #{version()});
     """
   end
 end

@@ -74,17 +74,18 @@ defmodule Helyx.StoreTest do
   end
 
   describe "WAL setup, schema invariants, and permissions" do
-    test "opens in WAL mode at v1 and rejects unknown versions or foreign version-0 databases", %{
+    test "opens in WAL mode with _helyx_meta v1 and rejects unknown or foreign databases", %{
       dir: dir,
       tmp_dir: tmp
     } do
       assert File.regular?(Store.db_path(dir))
       assert query!(dir, "PRAGMA journal_mode") == [["wal"]]
-      assert query!(dir, "PRAGMA user_version") == [[1]]
+
+      assert query!(dir, "SELECT version FROM _helyx_meta WHERE component = 'core'") == [[1]]
 
       other = Path.join(tmp, "future")
       seed = start_supervised!({Store, dir: other}, id: :future_seed)
-      :ok = Store.execute(seed, "PRAGMA user_version = 99;")
+      :ok = Store.execute(seed, "UPDATE _helyx_meta SET version = 99 WHERE component = 'core';")
       stop_supervised!(:future_seed)
       Process.flag(:trap_exit, true)
       assert {:error, {:unknown_version, 99}} = Store.start_link(dir: other)
@@ -96,13 +97,74 @@ defmodule Helyx.StoreTest do
       :ok = Sqlite3.close(raw)
       assert {:error, {:unknown_version, 0}} = Store.start_link(dir: foreign)
 
-      # Version-1 database from another schema (missing `sessions`) is also refused.
-      wrong_v1 = Path.join(tmp, "wrong_v1")
-      File.mkdir!(wrong_v1)
-      {:ok, wraw} = Sqlite3.open(Store.db_path(wrong_v1))
-      :ok = Sqlite3.execute(wraw, "CREATE TABLE users (id TEXT); PRAGMA user_version = 1;")
-      :ok = Sqlite3.close(wraw)
-      assert {:error, {:unknown_version, 1}} = Store.start_link(dir: wrong_v1)
+      # Legacy PRAGMA user_version database without `_helyx_meta` is refused.
+      legacy = Path.join(tmp, "legacy_v1")
+      File.mkdir!(legacy)
+      {:ok, lraw} = Sqlite3.open(Store.db_path(legacy))
+      :ok = Sqlite3.execute(lraw, "CREATE TABLE sessions (id TEXT); PRAGMA user_version = 1;")
+      :ok = Sqlite3.close(lraw)
+      assert {:error, {:unknown_version, 1}} = Store.start_link(dir: legacy)
+
+      # Malformed non-STRICT `_helyx_meta` (even with duplicate rows) fails cleanly.
+      bad_meta = Path.join(tmp, "bad_meta")
+      File.mkdir!(bad_meta)
+      {:ok, mraw} = Sqlite3.open(Store.db_path(bad_meta))
+
+      :ok =
+        Sqlite3.execute(
+          mraw,
+          "CREATE TABLE _helyx_meta (component, version); " <>
+            "INSERT INTO _helyx_meta VALUES ('core', 1), ('core', 1);"
+        )
+
+      :ok = Sqlite3.close(mraw)
+      assert {:error, {:unknown_version, 0}} = Store.start_link(dir: bad_meta)
+
+      # Incomplete Core schema (missing required table) is refused.
+      incomplete = Path.join(tmp, "incomplete")
+      inc_seed = start_supervised!({Store, dir: incomplete}, id: :inc_seed)
+      :ok = Store.execute(inc_seed, "DROP TABLE session_entries;")
+      stop_supervised!(:inc_seed)
+      assert {:error, {:unknown_version, 1}} = Store.start_link(dir: incomplete)
+
+      # Read-only or non-0600 valid DB is normalized to 0600 and immediately writable.
+      for {label, perm} <- [
+            {"readonly_0444", 0o444},
+            {"readonly_0400", 0o400},
+            {"exec_0700", 0o700}
+          ] do
+        ro = Path.join(tmp, label)
+        _ = start_supervised!({Store, dir: ro}, id: :"seed_#{label}")
+        stop_supervised!(:"seed_#{label}")
+        db_file = Store.db_path(ro)
+        File.chmod!(db_file, perm)
+        reopened = start_supervised!({Store, dir: ro}, id: :"open_#{label}")
+        assert Bitwise.band(File.stat!(db_file).mode, 0o777) == 0o600, label
+        assert {:ok, _} = Store.create_session(reopened, Id.new(), ro, "test/ok")
+        stop_supervised!(:"open_#{label}")
+      end
+
+      # Coexisting component in `_helyx_meta` (e.g. Hub) lets Core initialize cleanly.
+      shared = Path.join(tmp, "shared_meta")
+      File.mkdir!(shared)
+      {:ok, sraw} = Sqlite3.open(Store.db_path(shared))
+
+      :ok =
+        Sqlite3.execute(
+          sraw,
+          "CREATE TABLE _helyx_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT;" <>
+            "CREATE TABLE users (id TEXT PRIMARY KEY) STRICT;" <>
+            "INSERT INTO _helyx_meta (component, version) VALUES ('hub', 1);"
+        )
+
+      :ok = Sqlite3.close(sraw)
+      shared_store = start_supervised!({Store, dir: shared}, id: :shared_meta)
+      assert {:ok, []} = Store.list_sessions(shared_store)
+
+      assert query!(shared, "SELECT component, version FROM _helyx_meta ORDER BY component") ==
+               [["core", 1], ["hub", 1]]
+
+      stop_supervised!(:shared_meta)
 
       # Concurrent opens on a brand-new database path all succeed atomically.
       conc = Path.join(tmp, "concurrent.db")
