@@ -7,7 +7,7 @@ defmodule Helyx.TUI.WireDecodeTest do
   alias Helyx.{Event, Message}
   alias Helyx.Message.{Text, ToolCall}
   alias Helyx.Session.{Snapshot, Totals}
-  alias Helyx.Transport.WebSocket.Wire
+  alias Helyx.Transport.WebSocket.{Frame, Wire}
   alias Helyx.TUI.{CallLine, Footer, Link, Transcript, ViewModel}
   alias Helyx.TUI.Transcript.Item
   alias Helyx.TUI.ViewModel.Cut
@@ -51,7 +51,18 @@ defmodule Helyx.TUI.WireDecodeTest do
   defp ev(type, data, seq \\ 7, turn_id \\ "t1"),
     do: %{@ev | type: type, data: data, seq: seq, turn_id: turn_id}
 
-  defp wire(value), do: value |> JSON.encode!() |> JSON.decode!()
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  defp wire(value) do
+    {tag, %{"v" => decoded}} =
+      %{"type" => "x", "v" => value}
+      |> Frame.encode()
+      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
+        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
+      end)
+
+    assert tag in [:frame, :joined]
+    decoded
+  end
 
   defp decode_event(type, data, turn_id \\ "t1"),
     do: Decode.event(wire(Wire.event(ev(type, data, 7, turn_id))))

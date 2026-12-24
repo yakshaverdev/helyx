@@ -134,7 +134,7 @@ The fixed tool set of a session.
 | `tools/list` pages | 16 per listing | server failed |
 | tools of one server | 256, by MCP name order | the rest dropped, notice |
 | a line from a server | 16 MiB, as `Helyx.HarnessIO` (`harness_io.ex:8,159-182`) | server failed: the client cannot tell which request the line answered |
-| a line that is not a JSON object | skipped, as `Helyx.HarnessIO.lines/3` does | skipped |
+| a line that is not a JSON object (including integers past Elixir 1.19.7's 310-digit `JSON.decode/1` bound) | skipped, as `Helyx.HarnessIO.lines/3` does | skipped |
 | open requests to one server | 1 call (source tools run alone) plus 1 listing; a cancelled call never overlaps the next, because its server stops first (decision 14) | none over: the hands run source tools one at a time |
 | a re-list after `list_changed` | one listing at a time; at most one more queued; at least 1,000 ms apart | further notices fold into the queued one |
 | one re-list | 30,000 ms from its request to its last page, and 16 pages | server failed, stopped, its group `{:error, text}` |

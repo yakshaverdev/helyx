@@ -77,10 +77,13 @@ defmodule Helyx.Provider.ClaudeCode.LimitsTest do
     File.write!(Path.join(bin, "turn.1.1"), ~s(cat "$d/line"\n))
     assert {:stop, {:line_over_limit, 16_777_216}} = List.last(run_hi(work))
 
-    # Program 2: 1,262,593 digits — one over the largest integer of the BEAM on OTP 28.
-    line = ~s({"type":"assistant","n":#{dup("9", 1_262_593)}})
-    turn(bin, 2, 1, [line | reply("ok")])
-    assert [{:resume_id, _id, 0}, {:text_delta, "ok"}, {:done, _}] = events_of(run_hi(work))
+    # Program 2: valid stream_event deltas with a 310-digit integer (decodes) and 311-digit integer (skipped).
+    with_int = fn text, digits ->
+      String.replace_suffix(delta(text), "}", ~s(,"n":#{dup("9", digits)}}))
+    end
+
+    turn(bin, 2, 1, begin() ++ [with_int.("fit", 310), with_int.("skip", 311), result("fit")])
+    assert [{:resume_id, _id, 0}, {:text_delta, "fit"}, {:done, _}] = events_of(run_hi(work))
 
     # Program 3: a tool result over the limits arrives cut, with the notice.
     big = dup("x\n", 3_000)

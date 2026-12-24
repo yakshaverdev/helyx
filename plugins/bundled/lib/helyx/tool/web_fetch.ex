@@ -210,8 +210,23 @@ defmodule Helyx.Tool.WebFetch do
   end
 
   defp follow(url, location, max_bytes, options, redirects, deadline) do
-    with {:ok, next} <- url(URI.merge(url, location) |> URI.to_string()) do
+    with {:ok, rel} <- parse_location(location),
+         {:ok, next} <- url(URI.merge(url, rel) |> URI.to_string()) do
       hop(next, max_bytes, options, redirects - 1, deadline)
+    end
+  end
+
+  # Parse redirect Location with URI.new/1 before URI.merge/2 so Elixir 1.19.7+'s
+  # URI.parse/1 cannot silently drop ports > 65_535 as nil.
+  defp parse_location(location) when byte_size(location) > @max_url_bytes,
+    do: {:error, "url must be a string of 1 to #{@max_url_bytes} bytes"}
+
+  defp parse_location(location) do
+    with true <- String.valid?(location),
+         {:ok, %URI{} = uri} <- URI.new(location) do
+      {:ok, uri}
+    else
+      _ -> {:error, "url is not a valid URL"}
     end
   end
 

@@ -1,9 +1,21 @@
 defmodule Helyx.JSONTest do
   use ExUnit.Case, async: true
 
-  test "an integer over the largest BEAM integer is an error, not a raise" do
-    # 1,262,593 nines are over the largest integer of the BEAM (OTP 28).
-    assert {:error, _reason} = Helyx.JSON.decode(String.duplicate("9", 1_262_593))
+  test "enforces the Elixir 1.19.7 default 310-digit integer limit without raising" do
+    max_ok = String.duplicate("9", 310)
+    assert {:ok, int} = Helyx.JSON.decode(max_ok)
+    assert int == String.to_integer(max_ok)
+    assert {:ok, neg} = Helyx.JSON.decode("-" <> max_ok)
+    assert neg == -int
+
+    for digits <- [311, 1_024, 1_025] do
+      raw = String.duplicate("9", digits)
+      assert Helyx.JSON.decode(raw) == {:error, {:integer_too_large, digits}}
+      assert Helyx.JSON.decode("-" <> raw) == {:error, {:integer_too_large, digits}}
+      assert Helyx.JSON.decode(raw, :unique_keys) == {:error, {:integer_too_large, digits}}
+    end
+
+    assert {:ok, %{"n" => ^int}} = Helyx.JSON.decode(~s({"n":#{max_ok}}), :unique_keys)
   end
 
   test "other text decodes or fails as with JSON.decode/1" do
