@@ -1,7 +1,6 @@
 defmodule Helyx.Hub.TimezoneSchedulesTest do
-  # Local wall-clock schedules in an IANA zone (#915). Not async: the tool
-  # test reads the application env of `helyx_plugins`.
-  use ExUnit.Case, async: false
+  # Local wall-clock schedules in an IANA zone (#915).
+  use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]
 
@@ -166,13 +165,23 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
+    hub_name = :"hub_#{System.unique_integer([:positive])}"
     plugins = [Fake, Helyx.Tool.Schedule, Helyx.Tool.ScheduleList]
-    start_supervised!({Helyx.Core, name: core, plugins: plugins, sessions_dir: data}, id: :core)
-    hub_spec = Supervisor.child_spec({Hub, [core: core, default_owner: "owner"]}, id: :hub)
+
+    core_opts = [
+      name: core,
+      plugins: plugins,
+      sessions_dir: data,
+      plugin_config: %{coordinator_hubs: %{core => hub_name}}
+    ]
+
+    start_supervised!({Helyx.Core, core_opts}, id: :core)
+
+    hub_spec =
+      Supervisor.child_spec({Hub, [name: hub_name, core: core, default_owner: "owner"]}, id: :hub)
+
     hub = start_supervised!(hub_spec)
     {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
-    Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
-    on_exit(fn -> Application.delete_env(:helyx_plugins, :coordinator_hubs) end)
 
     {:ok, target} = Hub.start_session(hub, ann, model: "fake/echo", cwd: dir)
     base = %{"id" => target.id, "prompt" => "standup", "local_time" => "09:30"}

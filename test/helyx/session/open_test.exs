@@ -117,6 +117,32 @@ defmodule Helyx.Session.OpenTest do
     assert {:error, {%RuntimeError{message: "open"}, [_ | _]}} = res
   end
 
+  test "live sessions and their hands carry distinct opaque OTP process labels",
+       %{core: core, tmp_dir: dir} do
+    secret_dir = Path.join(dir, "secret-project-path")
+    File.mkdir_p!(secret_dir)
+    {:ok, s1} = Session.start(core, model: "test/ok", cwd: secret_dir)
+    {:ok, s2} = Session.start(core, model: "test/ok", cwd: secret_dir)
+
+    children =
+      for {:undefined, pid, :worker, _} <-
+            DynamicSupervisor.which_children(Core.session_supervisor(core)),
+          do: {pid, :proc_lib.get_label(pid)}
+
+    p1 = Session.pid(s1)
+    p2 = Session.pid(s2)
+    assert {p1, {Helyx.Session.Server, s1.id}} in children
+    assert {p2, {Helyx.Session.Server, s2.id}} in children
+    assert Process.info(p1, :label) == {:label, {Helyx.Session.Server, s1.id}}
+    assert Process.info(p1, :registered_name) == {:registered_name, []}
+
+    for {session, pid} <- [{s1, p1}, {s2, p2}] do
+      {:links, links} = Process.info(pid, :links)
+      hands_labels = for link <- links, is_pid(link), do: :proc_lib.get_label(link)
+      assert {Helyx.Session.Hands, session.id} in hands_labels
+    end
+  end
+
   defp create_stopped_session(core, dir) do
     {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)
     {:ok, _, ref} = Session.subscribe(session)

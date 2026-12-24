@@ -34,9 +34,9 @@ defmodule Helyx.Session.Hands do
   }
 
   @doc """
-  Starts the hands for a session, with `core:`, `cwd:`, `background_dir:`,
-  `session:`, `tools:`, and `hooks:`, the hook modules and their limits of each
-  point (`Helyx.Core.hooks/1`).
+  Starts the hands for a session, with `core:`, optional `session_id:`, `cwd:`,
+  `background_dir:`, `session:`, `tools:`, and `hooks:`, the hook modules and
+  their limits of each point (`Helyx.Core.hooks/1`).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, struct!(State, opts))
@@ -131,6 +131,7 @@ defmodule Helyx.Session.Hands do
 
   @impl true
   def init(%State{} = state) do
+    Process.set_label({__MODULE__, state.session_id || state.core})
     Process.flag(:trap_exit, true)
     {:ok, state}
   end

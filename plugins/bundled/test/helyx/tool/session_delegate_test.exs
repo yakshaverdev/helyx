@@ -23,9 +23,8 @@ defmodule Helyx.Tool.SessionDelegateTest.Gate do
 end
 
 defmodule Helyx.Tool.SessionDelegateTest do
-  # `session_delegate` over a Hub. Not async: the tools read the application
-  # env of `helyx_plugins`.
-  use ExUnit.Case, async: false
+  # `session_delegate` over a Hub.
+  use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, wait_until: 1]
 
@@ -41,28 +40,30 @@ defmodule Helyx.Tool.SessionDelegateTest do
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
-    plugins = [Fake, Gate, Helyx.Tool.Question, Helyx.Tool.SessionDelegate]
-    start_supervised!({Helyx.Core, name: core, plugins: plugins, sessions_dir: data}, id: :core)
-
-    hub = start_supervised!({Hub, core: core, default_owner: "owner"}, id: :hub)
-    {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
+    hub_name = :"hub_#{System.unique_integer([:positive])}"
     root = Path.join(dir, "worktrees")
-    prev_wt = Application.get_env(:helyx_plugins, :worktree_root)
-    Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
-    Application.put_env(:helyx_plugins, :coordinator_modes, %{"echo" => [model: "fake/echo"]})
-    Application.put_env(:helyx_plugins, :worktree_root, root)
+    plugins = [Fake, Gate, Helyx.Tool.Question, Helyx.Tool.SessionDelegate]
+
+    plugin_config = %{
+      coordinator_hubs: %{core => hub_name},
+      coordinator_modes: %{"echo" => [model: "fake/echo"]},
+      worktree_root: root
+    }
+
+    core_opts = [
+      name: core,
+      plugins: plugins,
+      sessions_dir: data,
+      plugin_config: plugin_config
+    ]
+
+    start_supervised!({Helyx.Core, core_opts}, id: :core)
+
+    hub = start_supervised!({Hub, name: hub_name, core: core, default_owner: "owner"}, id: :hub)
+    {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
 
     gate = :"gate_#{System.unique_integer([:positive])}"
     Process.register(self(), gate)
-
-    on_exit(fn ->
-      Application.delete_env(:helyx_plugins, :coordinator_hubs)
-      Application.delete_env(:helyx_plugins, :coordinator_modes)
-
-      if prev_wt,
-        do: Application.put_env(:helyx_plugins, :worktree_root, prev_wt),
-        else: Application.delete_env(:helyx_plugins, :worktree_root)
-    end)
 
     %{core: core, hub: hub, ann: ann, dir: dir, wt_root: root, gate: Atom.to_string(gate)}
   end

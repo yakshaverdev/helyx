@@ -1,7 +1,37 @@
+defmodule Helyx.Tool.CoordinatorTest.NativeReader do
+  @moduledoc false
+  use Helyx.Provider.Loop
+
+  alias Helyx.Message
+  alias Helyx.Message.ToolCall
+
+  @impl Helyx.Provider
+  def id, do: "natread"
+  @impl Helyx.Provider
+  def native_tools?, do: true
+
+  @impl Helyx.Provider.Loop
+  def stream(sid, %Helyx.Context{messages: [m]}, _opts) do
+    if Message.text(m) =~ "what was said?" do
+      {:ok, [{:text_delta, "Native answer."}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
+    else
+      tc = %ToolCall{
+        id: "nr1",
+        name: "session_read",
+        arguments: %{"id" => sid, "question" => "what was said?"}
+      }
+
+      {:ok, [{:tool_call, tc}, {:done, %{stop_reason: :tool_use, usage: nil}}]}
+    end
+  end
+
+  def stream(_sid, _ctx, _opts),
+    do: {:ok, [{:text_delta, "done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
+end
+
 defmodule Helyx.Tool.CoordinatorTest do
-  # The coordinator tools over a Hub (`docs/features/coordinator.md`). Not
-  # async: the tools read the application env of `helyx_plugins`.
-  use ExUnit.Case, async: false
+  # The coordinator tools over a Hub (`docs/features/coordinator.md`).
+  use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, wait_until: 1]
   import Helyx.Test.HubWake, only: [in_hub: 2]
@@ -10,6 +40,7 @@ defmodule Helyx.Tool.CoordinatorTest do
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
   alias Helyx.Test.Tool.Block
+  alias Helyx.Tool.CoordinatorTest.NativeReader
 
   @moduletag :tmp_dir
 
@@ -29,34 +60,40 @@ defmodule Helyx.Tool.CoordinatorTest do
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
+    hub_name = :"hub_#{System.unique_integer([:positive])}"
+    wt_root = Path.join(dir, "worktrees")
     core_opts = if ms = context[:idle_stop_ms], do: [idle_stop_ms: ms], else: []
-    opts = [name: core, plugins: [Fake, Block | @tools], sessions_dir: data] ++ core_opts
+
+    plugin_config = %{
+      coordinator_hubs: %{core => hub_name},
+      worktree_root: wt_root,
+      coordinator_modes: %{
+        "echo" => [model: "fake/echo", tools: []],
+        "broken" => [tools: "all"]
+      }
+    }
+
+    opts =
+      [
+        name: core,
+        plugins: [Fake, Block | @tools],
+        sessions_dir: data,
+        plugin_config: plugin_config
+      ] ++ core_opts
+
     start_supervised!({Helyx.Core, opts}, id: :core)
 
-    hub_opts = [core: core, default_owner: "owner", max_live_sessions: context[:max_live] || 64]
+    hub_opts = [
+      name: hub_name,
+      core: core,
+      default_owner: "owner",
+      max_live_sessions: context[:max_live] || 64
+    ]
+
     hub = start_supervised!(Supervisor.child_spec({Hub, hub_opts}, id: :hub))
     {:ok, [%{id: owner}]} = Hub.users(hub)
     {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
     {:ok, %{id: bob}} = Hub.add_user(hub, "bob")
-
-    wt_root = Path.join(dir, "worktrees")
-    prev_wt = Application.get_env(:helyx_plugins, :worktree_root)
-    Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
-    Application.put_env(:helyx_plugins, :worktree_root, wt_root)
-
-    Application.put_env(:helyx_plugins, :coordinator_modes, %{
-      "echo" => [model: "fake/echo", tools: []],
-      "broken" => [tools: "all"]
-    })
-
-    on_exit(fn ->
-      Application.delete_env(:helyx_plugins, :coordinator_hubs)
-      Application.delete_env(:helyx_plugins, :coordinator_modes)
-
-      if prev_wt,
-        do: Application.put_env(:helyx_plugins, :worktree_root, prev_wt),
-        else: Application.delete_env(:helyx_plugins, :worktree_root)
-    end)
 
     %{core: core, hub: hub, owner: owner, ann: ann, bob: bob, dir: dir, wt_root: wt_root}
   end
@@ -263,8 +300,23 @@ defmodule Helyx.Tool.CoordinatorTest do
       refute Message.text(result) =~ "first words"
     end
 
-    Application.put_env(:helyx_plugins, :coordinator_hubs, %{})
-    [no_hub] = coordinate(ctx, nil, [create(%{"folder" => ctx.dir})])
+    unmapped_core = :"core_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {Helyx.Core,
+       name: unmapped_core, plugins: [Fake | @tools], plugin_config: %{coordinator_hubs: %{}}},
+      id: :unmapped_core
+    )
+
+    unmapped_model = "unmapped_#{System.unique_integer([:positive])}"
+
+    :ok =
+      Fake.script(unmapped_core, unmapped_model, [[create(%{"folder" => ctx.dir})], ["Done."]])
+
+    {:ok, unmapped} =
+      Session.start(unmapped_core, model: "fake/#{unmapped_model}", cwd: ctx.dir)
+
+    [no_hub] = run(unmapped)
     assert no_hub.is_error
     assert Message.text(no_hub) =~ "no Hub serves this server"
   end
@@ -413,32 +465,6 @@ defmodule Helyx.Tool.CoordinatorTest do
       [answer] = coordinate(ctx, ctx.ann, [question], [["Two words."]])
       assert Message.text(answer) == "Two words."
 
-      defmodule NativeReader do
-        use Helyx.Provider.Loop
-        @impl Helyx.Provider
-        def id, do: "natread"
-        @impl Helyx.Provider
-        def native_tools?, do: true
-        @impl Helyx.Provider.Loop
-        def stream(sid, %Helyx.Context{messages: [m]}, _opts) do
-          if Message.text(m) =~ "what was said?" do
-            {:ok,
-             [{:text_delta, "Native answer."}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
-          else
-            tc = %ToolCall{
-              id: "nr1",
-              name: "session_read",
-              arguments: %{"id" => sid, "question" => "what was said?"}
-            }
-
-            {:ok, [{:tool_call, tc}, {:done, %{stop_reason: :tool_use, usage: nil}}]}
-          end
-        end
-
-        def stream(_sid, _ctx, _opts),
-          do: {:ok, [{:text_delta, "done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
-      end
-
       :ok = Helyx.Core.enable_plugins(ctx.core, [NativeReader])
 
       {:ok, native} =
@@ -583,7 +609,7 @@ defmodule Helyx.Tool.CoordinatorTest do
   test "Helyx.Coordinator.prepare_start/4 resolves options and worktree cwd; folder/1 validates",
        ctx do
     dir = ctx.dir
-    env = %{context: %{model: "fake/context", session_id: "parent_1"}}
+    env = %{core: ctx.core, context: %{model: "fake/context", session_id: "parent_1"}}
     mode_opts = [model: "fake/mode", model_context: Helyx.ModelContext.Default, tools: ["read"]]
 
     for {m_opts, extra, model, mctx, tools} <- [
@@ -642,6 +668,7 @@ defmodule Helyx.Tool.CoordinatorTest do
              Coordinator.prepare_start(env, Path.join(repo, "nested/pkg"), mode_opts, wt_opts)
 
     assert with_wt.worktree.branch == "helyx/shared-prep"
+    assert String.starts_with?(with_wt.worktree.path, ctx.wt_root)
     assert with_wt.cwd == Path.join(with_wt.worktree.path, "nested/pkg")
     assert with_wt.start_opts[:cwd] == with_wt.cwd
     assert with_wt.start_opts[:thread_of] == "parent_1"

@@ -53,9 +53,14 @@ defmodule Helyx.HubTest do
     h1 = start_supervised!({Hub, core: c1, default_owner: "owner"}, id: :h1)
     assert {:ok, [_]} = Hub.users(h1)
     assert File.exists?(Path.join(data, "hub.db"))
+    assert :proc_lib.get_label(h1) == {Helyx.Hub.Server, c1}
+    assert Process.info(h1, :label) == {:label, {Helyx.Hub.Server, c1}}
+    assert Process.info(h1, :registered_name) == {:registered_name, []}
 
     # Core without sessions_dir uses an in-memory store.
     h2 = start_supervised!({Hub, core: core(), default_owner: "owner"}, id: :h2)
+    assert :proc_lib.get_label(h2) == {Helyx.Hub.Server, core()}
+    refute :proc_lib.get_label(h1) == :proc_lib.get_label(h2)
     assert {:ok, _} = Hub.add_user(h2, "ann")
     assert {:ok, [_, _]} = Hub.users(h2)
   end

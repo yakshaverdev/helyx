@@ -6,7 +6,15 @@ defmodule Helyx.ModelContext.CoordinatorTest do
   alias Helyx.ModelContext.Coordinator
 
   setup do
-    on_exit(fn -> Application.delete_env(:helyx_plugins, :coordinator_modes) end)
+    previous = Application.fetch_env(:helyx_plugins, :coordinator_modes)
+    Application.delete_env(:helyx_plugins, :coordinator_modes)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:helyx_plugins, :coordinator_modes, value)
+        :error -> Application.delete_env(:helyx_plugins, :coordinator_modes)
+      end
+    end)
   end
 
   defp build(session_id \\ "abc") do
