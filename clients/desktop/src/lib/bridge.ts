@@ -170,15 +170,14 @@ export interface RawProvider {
   billing?: string | null;
   limit?: ProviderLimit | null;
   reason?: string | null;
-  modelInfo?: Record<string, RawModelInfo> | (RawModelInfo & { id: string })[] | null;
+  modelInfo?: RawModelInfo[] | null;
 }
 
 export interface RawModelInfo {
-  name?: string | null;
+  id: string;
   displayName?: string | null;
   billing?: string | null;
   contextWindow?: number | null;
-  efforts?: string[] | null;
   effortLevels?: string[] | null;
   defaultEffort?: string | null;
   /** The model is of an earlier generation. A server that does not know sends nothing. */
@@ -316,16 +315,13 @@ function mapMessage(m: RawMessage): Message {
 }
 
 function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> | undefined {
-  if (!raw) return undefined;
-  const entries: [string, RawModelInfo][] = Array.isArray(raw) ? raw.map((m) => [m.id, m]) : Object.entries(raw);
-  if (entries.length === 0) return undefined;
+  if (!raw || raw.length === 0) return undefined;
   const out: Record<string, ModelInfo> = {};
-  for (const [id, info] of entries) {
-    const efforts = info.effortLevels?.length ? info.effortLevels : info.efforts?.length ? info.efforts : undefined;
-    out[id] = {
-      name: info.displayName ?? info.name ?? undefined,
+  for (const info of raw) {
+    out[info.id] = {
+      name: info.displayName ?? undefined,
       context_window: info.contextWindow ?? undefined,
-      efforts,
+      efforts: info.effortLevels?.length ? info.effortLevels : undefined,
       default_effort: info.defaultEffort ?? undefined,
       // With no flag from the server, `lib/models.ts` decides from the model ids.
       ...(info.legacy == null ? {} : { legacy: Boolean(info.legacy) }),
@@ -336,13 +332,8 @@ function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> 
 
 function mapProvider(p: RawProvider): Provider {
   const billingByModel = new Map<string, string>();
-  const rawEntries: [string, RawModelInfo][] = Array.isArray(p.modelInfo)
-    ? p.modelInfo.map((m) => [m.id, m])
-    : p.modelInfo
-      ? Object.entries(p.modelInfo)
-      : [];
-  for (const [id, info] of rawEntries) {
-    if (info.billing?.trim()) billingByModel.set(id, info.billing);
+  for (const info of p.modelInfo ?? []) {
+    if (info.billing?.trim()) billingByModel.set(info.id, info.billing);
   }
   const hasBilling = !!p.billing?.trim() || billingByModel.size > 0;
   const billing = hasBilling

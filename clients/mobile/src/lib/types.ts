@@ -79,8 +79,6 @@ export interface ModelInfo {
   id: string;
   displayName: string;
   billing?: Billing;
-  /** Legacy field from older native binaries before `billing`. */
-  subscription?: boolean;
   contextWindow: number | null;
   effortLevels: string[];
   defaultEffort: string | null;

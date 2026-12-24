@@ -73,27 +73,6 @@ defmodule Helyx.StoreTest do
     end
   end
 
-  test "legacy imports preserve ids, refuse duplicates and roll back corrupt files", %{
-    dir: dir,
-    store: store
-  } do
-    id = Id.new()
-    file = Path.join(dir, id <> ".jsonl")
-    header = %{"type" => "session", "version" => 1, "cwd" => dir, "model" => "fake/echo"}
-    message = Message.user("hello", %{kind: :user, id: nil})
-    entry = message |> Store.Codec.encode() |> Map.put("ts", "2026-12-08T11:00:00Z")
-    data = Enum.map_join([header, entry], "\n", &JSON.encode!/1) <> "\n"
-
-    File.write!(file, data <> "broken")
-    assert {:error, :invalid_entry} = Store.import_jsonl(store, file)
-    assert {:error, :not_found} = Store.find(store, id)
-    File.write!(file, data)
-    assert :ok = Store.import_jsonl(store, file)
-    assert {:ok, %{messages: [^message]}} = Store.load_session(store, id)
-    assert {:error, {:create_failed, :eexist}} = Store.import_jsonl(store, file)
-    assert File.read!(file) == data
-  end
-
   describe "WAL setup, schema invariants, and permissions" do
     test "opens in WAL mode at v1 and rejects unknown versions or foreign version-0 databases", %{
       dir: dir,

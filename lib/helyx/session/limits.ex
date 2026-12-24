@@ -171,7 +171,7 @@ defmodule Helyx.Session.Limits do
   def decode(nil), do: {:ok, %__MODULE__{}}
 
   def decode(json) when is_binary(json) do
-    case decode_unique_json(json) do
+    case Helyx.JSON.decode(json, :unique_keys) do
       {:ok, map} when is_map(map) -> decode(map)
       _ -> {:error, :invalid_limits}
     end
@@ -197,20 +197,6 @@ defmodule Helyx.Session.Limits do
   end
 
   def decode(_other), do: {:error, :invalid_limits}
-
-  def decode_unique_json(json) when is_binary(json) do
-    push = fn key, val, acc ->
-      if List.keymember?(acc, key, 0), do: throw(:duplicate_key), else: [{key, val} | acc]
-    end
-
-    case JSON.decode(json, nil, object_push: push) do
-      {value, nil, ""} -> {:ok, value}
-      _ -> :error
-    end
-  catch
-    :throw, :duplicate_key -> :error
-    :error, _ -> :error
-  end
 
   defp build(map) do
     with {:ok, tools} <- validate_names(Map.get(map, :tools), :invalid_tools, true),

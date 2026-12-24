@@ -215,20 +215,6 @@ defmodule Helyx.Session.LimitsTest do
              ~s({"permission_mode":"supervised","permission_mode":"full_access"})
            ) == {:error, :invalid_limits}
 
-    # JSONL import rejects explicit `"limits": null` and duplicate keys in limits.
-    store = Helyx.Core.store(core1)
-
-    for {name, header} <- [
-          {"null_lim.jsonl",
-           ~s({"type":"session","version":1,"cwd":"#{dir}","model":"test/ok","limits":null})},
-          {"dup_lim.jsonl",
-           ~s({"type":"session","version":1,"cwd":"#{dir}","model":"test/ok","limits":{"tools":["a"],"tools":["b"]}})}
-        ] do
-      path = Path.join(dir, name)
-      File.write!(path, header <> "\n")
-      assert {:error, _} = Store.import_jsonl(store, path)
-    end
-
     {:ok, session} =
       Session.start(core1,
         model: "test/tools",

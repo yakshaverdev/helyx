@@ -124,19 +124,18 @@ describe("mapSnapshot", () => {
     expect(fallback.workspaces.threads.v1).toBeUndefined();
   });
 
-  it("maps provider metadata, modelInfo as record or list, efforts, displayName, and legacy", () => {
+  it("maps provider metadata, modelInfo, effortLevels, displayName, and legacy", () => {
     expect(map().providers[0]).toEqual({ id: "kestrel", name: undefined, harness: true, available: true, models: ["large-4"], model_info: undefined, billing: undefined, limit: undefined });
-    const info = { name: "Kestrel Large 4", contextWindow: 400_000, efforts: ["Low", "High"] };
+    const info = { id: "large-4", displayName: "Kestrel Large 4", contextWindow: 400_000, effortLevels: ["Low", "High"] };
     const expected = { "large-4": { name: "Kestrel Large 4", context_window: 400_000, efforts: ["Low", "High"] } };
     const base = { name: "Kestrel", billing: "Subscription", limit: { text: "62%", reached: false } };
-    const asRecord = map({ providers: [prov({ ...base, modelInfo: { "large-4": info } })] }).providers[0];
-    const asList = map({ providers: [prov({ ...base, modelInfo: [{ id: "large-4", ...info }] })] }).providers[0];
-    expect([asRecord.model_info, asList.model_info]).toEqual([expected, expected]);
-    expect(asRecord).toMatchObject(base);
-    expect(map({ providers: [prov({ ...base, modelInfo: { "large-4": { efforts: [] } } })] }).providers[0].model_info?.["large-4"].efforts).toBeUndefined();
+    const mapped = map({ providers: [prov({ ...base, modelInfo: [info] })] }).providers[0];
+    expect(mapped.model_info).toEqual(expected);
+    expect(mapped).toMatchObject(base);
+    expect(map({ providers: [prov({ ...base, modelInfo: [{ id: "large-4", effortLevels: [] }] })] }).providers[0].model_info?.["large-4"].efforts).toBeUndefined();
 
     const legacyInfo = map({
-      providers: [prov({ models: ["large-4", "large-3", "small-4"], modelInfo: { "large-4": { displayName: "Kestrel Large 4", name: "large-4", legacy: false }, "large-3": { displayName: "Kestrel Large 3", legacy: true }, "small-4": { name: "Kestrel Small 4", legacy: null } } })],
+      providers: [prov({ models: ["large-4", "large-3", "small-4"], modelInfo: [{ id: "large-4", displayName: "Kestrel Large 4", legacy: false }, { id: "large-3", displayName: "Kestrel Large 3", legacy: true }, { id: "small-4", displayName: "Kestrel Small 4", legacy: null }] })],
     }).providers[0].model_info!;
     expect(legacyInfo["large-4"]).toMatchObject({ name: "Kestrel Large 4", legacy: false });
     expect(legacyInfo["large-3"]).toMatchObject({ name: "Kestrel Large 3", legacy: true });
