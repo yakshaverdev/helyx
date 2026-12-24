@@ -13,7 +13,7 @@ defmodule Helyx.Client.Wire do
   alias Helyx.Transport.WebSocket.Frame
 
   # Mint.WebSocket opaque types cause false-positive unmatched-branch warnings in these functions.
-  @dialyzer {:nowarn_function, [reply: 5, recv_reply: 6, early: 2, next: 5]}
+  @dialyzer {:nowarn_function, [reply: 5, recv_reply: 6]}
 
   @max_head 64 * 8_192
 
@@ -187,7 +187,7 @@ defmodule Helyx.Client.Wire do
   defp responses(conn, [_other | rest], ref, acc), do: responses(conn, rest, ref, acc)
 
   @spec websocket(Mint.HTTP.t(), reference(), 101, Mint.Types.headers()) ::
-          {:ok, Mint.HTTP.t(), term()}
+          {:ok, Mint.HTTP.t(), Mint.WebSocket.t()}
           | {:error, Mint.HTTP.t(), String.t()}
   defp websocket(conn, ref, 101, headers) do
     case Mint.WebSocket.new(conn, ref, 101, headers, mode: :passive) do
