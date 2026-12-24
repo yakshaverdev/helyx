@@ -1,7 +1,6 @@
 defmodule Helyx.TUI.ApprovalTest do
   # Approval picker in a live session and pure selection/layout rules.
-  # Not async: `:approval_hook` on `:helyx_plugins` is global application env.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias ExRatatui.Event.{Key, Paste}
   alias ExRatatui.Layout.Rect
@@ -40,10 +39,16 @@ defmodule Helyx.TUI.ApprovalTest do
 
   describe "in a session" do
     setup %{tmp_dir: dir} do
-      on_exit(fn -> Application.delete_env(:helyx_plugins, :approval_hook) end)
       core = :"tui_approval_#{System.unique_integer([:positive])}"
       plugins = [Fake, Helyx.Tool.Read, Helyx.Hook.Approval]
-      spec = {Helyx.Core, name: core, plugins: plugins, sessions_dir: Path.join(dir, "sessions")}
+
+      spec =
+        {Helyx.Core,
+         name: core,
+         plugins: plugins,
+         plugin_config: %{approval_hook: []},
+         sessions_dir: Path.join(dir, "sessions")}
+
       start_supervised!(spec)
       File.write!(Path.join(dir, "a.txt"), "the file\n")
       %{core: core}

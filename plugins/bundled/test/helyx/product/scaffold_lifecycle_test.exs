@@ -1,5 +1,6 @@
 defmodule Helyx.Product.ScaffoldLifecycleTest do
-  # Not async: the test exercises legacy global `:approval_hook` fallback.
+  # Not async: uses `ExUnit.CaptureIO.with_io(:stderr, ...)` and tests isolation
+  # from global `:helyx_plugins` app env.
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO, only: [with_io: 2]
@@ -47,13 +48,17 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
       end)
     end
 
-    saved = for k <- [:approval_hook, :product_tool], do: {k, helyx_env(k)}
+    saved =
+      for k <- [:approval_hook, :product_tool], do: {k, Application.fetch_env(:helyx_plugins, k)}
+
     Application.put_env(app, :providers, [Fake])
     Application.put_env(app, :server_token, @token)
     for k <- [:approval_hook, :product_tool], do: Application.delete_env(:helyx_plugins, k)
 
     on_exit(fn ->
-      for k <- [:providers, :server_token, :safe_mode_file], do: Application.delete_env(app, k)
+      for k <- [:providers, :server_token, :safe_mode_file, :approval_hook],
+          do: Application.delete_env(app, k)
+
       Enum.each(saved, &restore_helyx_env/1)
     end)
 
@@ -221,34 +226,29 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     assert boot_note =~ "exports child_spec/1"
     Supervisor.stop(sup4)
 
-    # Startup scopes :approval_hook and :product_tool to Core without mutating global env,
-    # preserving malformed :approval_hook and omitting :default on rule-only configs.
-    assert helyx_env(:product_tool) == nil
-    malformed = %{default: :deny}
-    Application.put_env(:helyx_plugins, :approval_hook, malformed)
+    # Startup scopes :approval_hook and :product_tool to Core, ignores global :helyx_plugins
+    # config, preserves malformed app config, and omits :default on rule-only configs.
+    Application.put_env(:helyx_plugins, :approval_hook, default: :deny)
+    Application.put_env(:helyx_plugins, :product_tool, supervisor: :wrong_sup, root: "/wrong")
     sup5 = start_app!(app_mod)
-    assert Core.plugin_config(core, :approval_hook) == malformed
-    assert helyx_env(:product_tool) == nil
+    assert Core.plugin_config(core, :approval_hook) == root.approval_config()
+    assert Core.plugin_config(core, :product_tool) == [supervisor: ps, root: dir]
     Supervisor.stop(sup5)
 
-    Application.put_env(:helyx_plugins, :approval_hook, rules: [[tool: "read", action: :allow]])
+    malformed = %{default: :deny}
+    Application.put_env(app, :approval_hook, malformed)
     sup6 = start_app!(app_mod)
+    assert Core.plugin_config(core, :approval_hook) == malformed
+    Supervisor.stop(sup6)
+
+    Application.put_env(app, :approval_hook, rules: [[tool: "read", action: :allow]])
+    sup7 = start_app!(app_mod)
     merged = Core.plugin_config(core, :approval_hook)
     assert merged[:repo_root] == dir
     assert merged[:bash_outside_repo] == :ask
     refute Keyword.has_key?(merged, :default)
-    assert helyx_env(:approval_hook) == [rules: [[tool: "read", action: :allow]]]
-    Supervisor.stop(sup6)
-
-    # App-scoped :approval_hook takes precedence over legacy global :helyx_plugins config.
-    Application.put_env(app, :approval_hook, default: :deny, repo_root: dir)
-    on_exit(fn -> Application.delete_env(app, :approval_hook) end)
-    sup7 = start_app!(app_mod)
-    assert Core.plugin_config(core, :approval_hook) == [default: :deny, repo_root: dir]
     Supervisor.stop(sup7)
   end
-
-  defp helyx_env(key), do: Application.get_env(:helyx_plugins, key)
 
   defp start_app!(app_mod) do
     assert {:ok, sup} = app_mod.start(:normal, [])
@@ -256,8 +256,8 @@ defmodule Helyx.Product.ScaffoldLifecycleTest do
     sup
   end
 
-  defp restore_helyx_env({key, nil}), do: Application.delete_env(:helyx_plugins, key)
-  defp restore_helyx_env({key, val}), do: Application.put_env(:helyx_plugins, key, val)
+  defp restore_helyx_env({key, :error}), do: Application.delete_env(:helyx_plugins, key)
+  defp restore_helyx_env({key, {:ok, val}}), do: Application.put_env(:helyx_plugins, key, val)
 
   defp recompile_plugin(path, source) do
     File.write!(path, source)

@@ -1,7 +1,7 @@
 defmodule CodingAgent.WebSocketWorktreeTest do
   # The worktree params of `start`, `worktrees.*`, and `git.*` ops
-  # (`docs/features/worktree-sessions.md`). Not async: sets `:worktree_root`.
-  use ExUnit.Case, async: false
+  # (`docs/features/worktree-sessions.md`).
+  use ExUnit.Case, async: true
 
   @moduletag :tmp_dir
   @moduletag :integration
@@ -12,17 +12,15 @@ defmodule CodingAgent.WebSocketWorktreeTest do
 
   test "worktree start/list/remove, taken branch error, and git diff/commit/push",
        %{tmp_dir: dir} do
-    previous = Application.get_env(:helyx_plugins, :worktree_root)
-    Application.put_env(:helyx_plugins, :worktree_root, Path.join(dir, "worktrees"))
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:helyx_plugins, :worktree_root, previous),
-        else: Application.delete_env(:helyx_plugins, :worktree_root)
-    end)
-
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake], model: "fake/echo"})
+
+    start_supervised!(
+      {Helyx.Core,
+       name: core,
+       plugins: [Fake],
+       model: "fake/echo",
+       plugin_config: %{worktree_root: Path.join(dir, "worktrees")}}
+    )
 
     transport =
       start_supervised!({WebSocket, core: core, port: 0, extensions: [CodingAgent.WireOps]})
