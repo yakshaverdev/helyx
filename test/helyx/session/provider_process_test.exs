@@ -1044,10 +1044,7 @@ defmodule Helyx.Session.ProviderProcessTest do
         assert_receive {:linked, proc, linked}
         linked_ref = Process.monitor(linked)
 
-        if message = unquote(message) do
-          assert_receive {:conn, :turn, ^proc, _}
-          send(proc, message)
-        end
+        maybe_send_turn(proc, unquote(message))
 
         assert error(collect_until(:turn_end)) == inspect(unquote(Macro.escape(reason)))
         refute Process.alive?(proc)
@@ -1055,6 +1052,13 @@ defmodule Helyx.Session.ProviderProcessTest do
         assert_receive {:DOWN, ^linked_ref, :process, _, down}
         assert down != :normal
       end
+    end
+
+    defp maybe_send_turn(_proc, nil), do: :ok
+
+    defp maybe_send_turn(proc, message) do
+      assert_receive {:conn, :turn, ^proc, _}
+      send(proc, message)
     end
   end
 

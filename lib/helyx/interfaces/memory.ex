@@ -25,9 +25,9 @@ defmodule Helyx.Memory do
   """
 
   @type query :: %{text: String.t(), origin: Helyx.Message.origin()}
-  @type record :: %{id: String.t(), source: String.t(), text: String.t()}
+  @type memory_record :: %{id: String.t(), source: String.t(), text: String.t()}
   @type entry :: %{message: Helyx.Message.t(), persisted: boolean()}
 
-  @callback recall(query(), opts :: keyword()) :: {:ok, [record()]} | {:error, String.t()}
+  @callback recall(query(), opts :: keyword()) :: {:ok, [memory_record()]} | {:error, String.t()}
   @callback sync([entry()], opts :: keyword()) :: :ok | {:error, String.t()}
 end

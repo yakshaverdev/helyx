@@ -216,7 +216,7 @@ defmodule Helyx.Tool.WebFetch do
     end
   end
 
-  # Parse redirect Location with URI.new/1 before URI.merge/2 so Elixir 1.19.7+'s
+  # Parse redirect Location with URI.new/1 before URI.merge/2 so Elixir 1.20.5+'s
   # URI.parse/1 cannot silently drop ports > 65_535 as nil.
   defp parse_location(location) when byte_size(location) > @max_url_bytes,
     do: {:error, "url must be a string of 1 to #{@max_url_bytes} bytes"}

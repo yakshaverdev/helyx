@@ -220,8 +220,6 @@ defmodule Helyx.Session do
     end
   end
 
-  defp saved_tools_limit(nil, _id), do: nil
-
   defp saved_tools_limit(store, id) do
     case Helyx.Store.find(store, id) do
       {:ok, %{limits: %Limits{tools: tools}}} -> tools

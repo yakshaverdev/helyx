@@ -7,7 +7,7 @@ defmodule Helyx.TUI.MixProject do
     [
       app: :helyx_tui,
       version: "0.1.0",
-      elixir: "~> 1.19",
+      elixir: ">= 1.20.5 and < 2.0.0",
       description: "Optional terminal user interface client for Helyx.",
       package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),

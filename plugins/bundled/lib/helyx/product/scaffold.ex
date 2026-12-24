@@ -191,7 +191,7 @@ defmodule Helyx.Product.Scaffold do
         [
           app: :#{p.name},
           version: "0.1.0",
-          elixir: "~> 1.19",
+          elixir: ">= 1.20.5 and < 2.0.0",
           start_permanent: Mix.env() == :prod,
           deps: deps()
         ]

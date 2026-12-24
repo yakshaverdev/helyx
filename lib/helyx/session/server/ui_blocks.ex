@@ -6,8 +6,6 @@ defmodule Helyx.Session.Server.UIBlocks do
   alias Helyx.Session.Server.{Asks, Flow, State, Wait}
   alias Helyx.Session.{Transcript, Turn}
 
-  require Asks
-
   @typedoc "A block of `ui_blocks`: its pair of call id and key, and the block."
   @type entry :: {{String.t() | nil, String.t()}, Helyx.UIBlock.t()}
 
@@ -63,21 +61,29 @@ defmodule Helyx.Session.Server.UIBlocks do
     })
   end
 
-  def tool_block(%State{phase: %{turn: %Turn{} = turn}} = state, pid, call_id, _key, _block)
-      when Asks.caller?(turn, pid, {:tool, call_id}) and not is_map_key(turn.helyx_calls, call_id),
-      do: {:reply, {:error, :too_many_blocks}, state}
+  def tool_block(%State{phase: %{turn: %Turn{} = turn}} = state, pid, call_id, key, block) do
+    cond do
+      not Asks.caller?(turn, pid, {:tool, call_id}) ->
+        {:reply, {:error, :not_running}, state}
 
-  def tool_block(%State{phase: %{turn: %Turn{} = turn}} = state, pid, call_id, key, block)
-      when Asks.caller?(turn, pid, {:tool, call_id}) do
+      not is_map_key(turn.helyx_calls, call_id) ->
+        {:reply, {:error, :too_many_blocks}, state}
+
+      true ->
+        put_tool_block(state, call_id, key, block)
+    end
+  end
+
+  def tool_block(state, _pid, _call_id, _key, _block),
+    do: {:reply, {:error, :not_running}, state}
+
+  defp put_tool_block(state, call_id, key, block) do
     case put(state, call_id, key, block) do
       {:ok, state} -> {:reply, :ok, state}
       :too_many -> {:reply, :too_many, state}
       :full -> {:reply, {:error, :too_many_blocks}, state}
     end
   end
-
-  def tool_block(state, _pid, _call_id, _key, _block),
-    do: {:reply, {:error, :not_running}, state}
 
   def provider_block(%State{} = state, call_id, key, block) do
     if call_id == nil or provider_call?(state, call_id) do

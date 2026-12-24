@@ -8,7 +8,7 @@ defmodule Helyx.MixProject do
     [
       app: :helyx,
       version: "0.1.0",
-      elixir: "~> 1.19",
+      elixir: ">= 1.20.5 and < 2.0.0",
       description: "BEAM-native substrate for malleable, agent-native software.",
       package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),

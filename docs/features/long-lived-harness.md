@@ -95,7 +95,7 @@ A fresh harness session (no resume id or a lost session) gets the rest of the tr
 | What | Bound | Over the bound | Owner |
 | --- | --- | --- | --- |
 | stdout line | 16 MiB (`@line_max_bytes` in `Helyx.HarnessIO`) | the provider process stops | provider |
-| JSON in a stdout line | a JSON object, with each integer within Elixir's default `JSON.decode/1` bound: on Elixir 1.19.7+ every integer of 310 digits or fewer decodes, and 311+ digits return `{:error, {:integer_too_large, digits}}` (`docs/features/wire-protocol.md`, "Bounds") | the line is skipped, as perl's own text and any other line that does not decode to a JSON object | provider (`Helyx.HarnessIO.lines/3`) |
+| JSON in a stdout line | a JSON object, with each integer within Elixir's default `JSON.decode/1` bound: on Elixir 1.20.5+ every integer of 310 digits or fewer decodes, and 311+ digits return `{:error, {:integer_too_large, digits}}` (`docs/features/wire-protocol.md`, "Bounds") | the line is skipped, as perl's own text and any other line that does not decode to a JSON object | provider (`Helyx.HarnessIO.lines/3`) |
 | bytes written to the program and not yet read | 16 MiB (`@stdin_max_bytes` in `Helyx.Watchdog`) | the watchdog stops the program group and exits with a status; the provider process stops on that exit | watchdog |
 | TERM grace | 5,000 ms (`@term_grace_ms` in `Helyx.HarnessIO`) | KILL. The program's own command groups can stay after a KILL | watchdog |
 | replay | 400,000 bytes (`@replay_max_bytes` in `Helyx.HarnessIO`) | the oldest messages are left out; `cut` counts them. The last assistant message and its results stay, or the turn fails with a `:replay_over_limit` error when they alone pass the bound | provider |

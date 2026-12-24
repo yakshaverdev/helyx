@@ -7,7 +7,7 @@ defmodule Helyx.Plugins.MixProject do
     [
       app: :helyx_plugins,
       version: "0.1.0",
-      elixir: "~> 1.19",
+      elixir: ">= 1.20.5 and < 2.0.0",
       description: "Bundled plugins, Hub, and WebSocket transport/client for Helyx.",
       package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),

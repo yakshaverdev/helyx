@@ -1,7 +1,7 @@
 defmodule Helyx.JSONTest do
   use ExUnit.Case, async: true
 
-  test "enforces the Elixir 1.19.7 default 310-digit integer limit without raising" do
+  test "enforces the Elixir 1.20.5+ default 310-digit integer limit without raising" do
     max_ok = String.duplicate("9", 310)
     assert {:ok, int} = Helyx.JSON.decode(max_ok)
     assert int == String.to_integer(max_ok)

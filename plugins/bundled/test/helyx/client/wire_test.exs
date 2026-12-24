@@ -127,7 +127,7 @@ defmodule Helyx.Client.WireTest do
 
       port =
         server(fn socket ->
-          <<first::binary-size(cut), rest::binary>> = text
+          <<first::binary-size(^cut), rest::binary>> = text
           :ok = :gen_tcp.send(socket, server_frame(0, 1, first))
           :ok = :gen_tcp.send(socket, server_frame(1, 9, String.duplicate("p", 125)))
           _ = :gen_tcp.send(socket, server_frame(1, 0, rest))

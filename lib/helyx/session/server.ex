@@ -203,14 +203,13 @@ defmodule Helyx.Session.Server do
 
   defp info({:ack, pid, seq}, state), do: {:noreply, Events.ack(state, pid, seq)}
 
-  defp info({:DOWN, ref, :process, pid, _reason}, %State{subscribers: subscribers} = state)
-       when elem(:erlang.map_get(pid, subscribers), 0) == ref,
-       do: {:noreply, Events.subscriber_down(state, pid)}
-
-  defp info({:DOWN, ref, :process, pid, _reason} = message, state) do
-    case Asks.down(state, ref, pid) do
-      {:ok, state} -> {:noreply, state}
-      :error -> {:noreply, TurnLoop.handle(message, state)}
+  defp info(
+         {:DOWN, ref, :process, pid, _reason} = message,
+         %State{subscribers: subscribers} = state
+       ) do
+    case subscribers do
+      %{^pid => {^ref, _, _, _, _}} -> {:noreply, Events.subscriber_down(state, pid)}
+      _other -> non_subscriber_down(message, ref, pid, state)
     end
   end
 
@@ -220,6 +219,13 @@ defmodule Helyx.Session.Server do
   defp info({:helyx_sync, watcher}, state), do: {:noreply, Feed.reply(state, watcher)}
 
   defp info(message, state), do: {:noreply, TurnLoop.handle(message, state)}
+
+  defp non_subscriber_down(message, ref, pid, state) do
+    case Asks.down(state, ref, pid) do
+      {:ok, state} -> {:noreply, state}
+      :error -> {:noreply, TurnLoop.handle(message, state)}
+    end
+  end
 
   # Hands must finish before session terminates; release Tasks run under task_supervisor,
   # which Core stops after sessions.
