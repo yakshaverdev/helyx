@@ -21,7 +21,6 @@ User stories:
    - **No secret in a term.** The key is in a closure in the plug options and in the state of every process of the transport. `child_spec/1` puts the token in a closure in the child spec that the supervisor of the product keeps. `inspect/1` of a closure does not print what it holds. So a log of the options, of a process state, or of a crash report holds neither the token nor the key. A product that writes its own child spec, not through `child_spec/1`, keeps its options there as it wrote them.
    - **The logs of the WebSocket server.** Three logs of the WebSocket server hold frame bytes, `conn`, or the plug options, and none of them holds a secret now. The first is the crash report of a socket error that comes as a message (`:tcp_error`, such as `:etimedout`), with the fragment buffer. The second is the log of an exception in the handshake (a bad `Sec-WebSocket-Extensions` header), with `conn` in its metadata. The third is the warning for a TLS packet on a clear channel, with the plug options. A test captures each one on a loopback socket. Where the log holds a frame, the frame has a mask of zero, so the log holds the text of the frame.
    - **Other logs.** A stop on a bad frame or a closed socket logs no crash report, and an HTTP or WebSocket protocol error logs nothing. The server speaks only HTTP/1.1 and closes any other protocol. A refused upgrade (`403`, `503`, or a bad handshake) closes the connection at once, so the server does not read the bytes after it as the next HTTP request.
-   - **Parts.** A `hello` comes in one frame: a part before `welcome` closes the connection with `4400`. So a client that did not give its proof gets no buffer of parts.
    - **Proxy.** A proxy that gives remote access to a server bound to loopback connects from loopback. Such a server has a token configured, or the proxy authenticates the remote client itself.
    - **Protocol.** A protocol number that is not the server's gets `refused` and the close `4426`. The server checks the protocol number before the proof, so a client of another protocol learns that it must update. `refused` holds only the protocol number of the server.
    - **Authority.** A server under a Hub has an authority in place of the one token (`docs/features/hub.md`, decisions 3 and 5): the `hello` names the `token` id of a user with the proof of that token, or no `token` with the proof of the server token, and the authority checks each later request but `unsubscribe`, and each subscription. A `token` that is not an id of 1 to 64 bytes, unknown, or revoked, closes with `4401`. A server with no authority does not read `token`, and answers a `hub.*` op and `records.subscribe` with `unknown_op`, and `records.unsubscribe` with `unknown_sub` (no subscription exists).
@@ -37,13 +36,13 @@ The same listener serves the webhook of an event subscription: `POST /hooks/<id>
 
 | Code | Meaning |
 |---|---|
-| `4400` | a frame that the contract does not allow: a text that the server cannot decode (bad JSON, a text that is not UTF-8, a float out of range, or a text over the decode bounds, see "Bounds"), an unknown `type`, a frame or a part before `welcome`, a `hello` whose `protocol` is not an integer of 0 or more, a part out of order, a request `id` whose reply was not sent, an `ack` of a `seq` that the subscription did not send |
+| `4400` | a frame that the contract does not allow: a text that the server cannot decode (bad JSON, a text that is not UTF-8, a float out of range, or an integer over Elixir's 310-digit limit), an unknown `type`, a frame before `welcome`, a `hello` whose `protocol` is not an integer of 0 or more, a request `id` whose reply was not sent, an `ack` of a `seq` that the subscription did not send |
 | `4401` | no `hello` within 5,000 ms, or a missing or wrong proof; under a Hub also a `token` that is not an id, unknown, or revoked; on the public listener a field of the `hello` of the wrong type or size, the proof of the server token, a wrong pairing proof, a link that is expired or used, a pairing whose role or name does not match the link's kind, a wrong peer signature, and a pairing over the peer cap |
 | `4408` | a slow client: a subscription passed its credits (`:slow`), the outbound queue held more than 64 MiB when a frame was added, or no inbound frame or pong for 45,000 ms |
-| `4413` | an inbound frame joined from parts over 25 MiB |
+| `4413` | an inbound frame over 25 MiB |
 | `1002` | a WebSocket frame that RFC 6455 does not allow, such as a continuation with no frame before it or a new message frame before a fragmented message ends: the WebSocket server closes |
 | `1011` | a crash of the connection process from a bug: the WebSocket server closes |
-| `1009` | an inbound WebSocket frame over 1 MiB: the WebSocket server closes with the code of RFC 6455 before it reads the payload, so the frame takes no memory |
+| `1009` | an inbound WebSocket frame or fragmented message over 25 MiB: the WebSocket server closes with the code of RFC 6455 before it reads the payload, so the frame takes no memory |
 | `4426` | a protocol number that is not the server's, after `refused` |
 | `4403` | under a Hub: the access of the user changed (a revoked token, a removed user, a record change that takes read access), at once or at the next request or subscription (`docs/features/hub.md`, decision 13) |
 | `4503` | under a Hub: the authority gave no answer to the `hello` (its Hub call exited or got `busy`); also a Hub that gave no answer to a pairing on the public listener, which the connection waits for as `Helyx.Transport.WebSocket.Pairing.call_ms/0`; the client connects again later |
@@ -51,11 +50,7 @@ The same listener serves the webhook of an event subscription: `POST /hooks/<id>
 
 At each of these closes the connection process ends: the server handles no later frame of the client, and the writers of the connection end with it. A close that a subscription or a writer decides (a full outbound queue, `:slow`, an `ack` above the `seq` that the subscription sent) reaches the connection as a message, so the frames that the connection took before it run first.
 
-The server sends a WebSocket ping every 15,000 ms, so a connection whose peer is gone (a laptop lid that closed) ends within 45,000 ms. A ping is not an add to the outbound queue: the connection sends it between two frames. The parts of one frame go out together, so a ping waits for the last part.
-
-### Parts
-
-A frame whose JSON text is over 1,048,576 bytes goes as `part` frames. Part `n` (from 0) carries in `data` the base64 (RFC 4648, with padding) of the next piece of the JSON text, at most 786,000 bytes, and `last` is true on the final part. The base64 of a piece is at most 1,048,000 bytes, so a whole part frame stays under 1,048,576 bytes. A piece can end inside a UTF-8 character: base64 carries any bytes, and the receiver joins the decoded pieces as bytes, then decodes the whole text. The parts of one frame are consecutive. A receiver that gets a part with another `n` than the next, or another frame between two parts, closes with `4400`.
+The server sends a WebSocket ping every 15,000 ms, so a connection whose peer is gone (a laptop lid that closed) ends within 45,000 ms. A ping is not an add to the outbound queue: the connection sends it between two frames. Each protocol message is one standard RFC 6455 WebSocket text message (fragmented by the WebSocket layer when needed).
 
 ### Operations
 
@@ -195,12 +190,12 @@ The schema below is the contract. The test of #660 computes the SHA-256 of the l
 
 <!-- wire-schema:start -->
 ```text
-protocol 20
+protocol 1
 
 notation: {k: T} an object; k? may be absent (absent = null or false);
   T | U either; [T] a list; "x" that string; int a JSON integer >= 0;
   number a JSON number >= 0; id a string of 1 to 64 bytes;
-  base64 a string of RFC 4648 base64 of at most 786,000 bytes;
+  base64 a string of RFC 4648 base64;
   name a string of 1 to 64 bytes of a-z, 0-9, and _; json any JSON value
 
 # client to server
@@ -210,7 +205,6 @@ hello   = {type: "hello", protocol: int, proof?: base64, token?: id,
            signature?: base64}
 req     = {type: "req", id: id, op: op, params: object}
 ack     = {type: "ack", sub: string, seq: int}
-part    = {type: "part", n: int, last: bool, data: base64}
 
 # server to client
 challenge   = {type: "challenge", nonce: base64}
@@ -223,7 +217,6 @@ session_end = {type: "session_end", sub: string, reason: "stopped" | "crashed"}
 record_frame  = {type: "record", change: record_change}
 records_frame = {type: "records", records: [record], more: bool}
 records_end   = {type: "records_end"}
-part        (as above)
 
 # extension ops (ext_op and optional extensions) may return ext_error_code
 error          = {code: error_code | ext_error_code, text: string}
@@ -461,14 +454,13 @@ O1 challenge is the first server frame, once; hello is the first client
    welcome or refused after it, and the client sends nothing else before
    welcome. proof = base64(HMAC-SHA256(SHA-256(token), the 32 bytes of nonce)).
 O2 each req gets exactly one res, also at timeout; none after the close.
-O3 the parts of one frame are consecutive, n from 0, last on the final one.
-O4 per subscription: the subscribe res, which carries the replayed events,
+O3 per subscription: the subscribe res, which carries the replayed events,
    then its live events in seq order with no gap and no duplicate after the
    replay, then at most one session_end, last. No frame of a sub follows its unsubscribe res.
-O5 session_end comes after every event of the session.
-O6 frames of two subscriptions, and a res and an event, have no order
+O4 session_end comes after every event of the session.
+O5 frames of two subscriptions, and a res and an event, have no order
    between them.
-O7 the records.subscribe res comes before every record, records, and
+O6 the records.subscribe res comes before every record, records, and
    records_end frame of the connection; no such frame comes after the
    records.unsubscribe res, and records_end is the last frame of the feed.
 ```
@@ -548,13 +540,13 @@ Notes on the codec:
 - `origin`: `id` is null for `"user"` (`docs/features/message-identity.md`). `"hook"` is the user message of a continue of a `before_settle` hook, with the name of the hook module as its `id` (`docs/features/before-settle.md`); a client cannot send it, as it cannot send `"user"`. Protocol 4 added it (#880).
 - `error` of `message_end`: `{kind: "aborted"}` for an aborted turn, `{kind: "failed", text}` for a failed one, where `text` is the error text of the turn (ADR 0006 §2). The two are kept apart, because a failure text can be the word "aborted".
 - `turn_end` `error` and `notice` `text` are text for a person; a client shows them as they are.
-- `arguments` of a tool call is a JSON object whose integers have at most 100 digits (`Helyx.Message.cap_integers/1`). The schema does not bound them: the Elixir client preserves exact integers up to `integer_chars` (1,024 characters), while the Rust client's `serde_json` decoder parses integers past `u64::MAX` through IEEE 754 `f64` (losing precision past 2^53 and rejecting values past `f64::MAX`, ~1.8×10^308).
+- `arguments` of a tool call is a JSON object whose integers have at most 100 digits (`Helyx.Message.cap_integers/1`). The Elixir transport enforces Elixir 1.20.5's native 310-digit JSON integer limit (`JSON.decode/3`), while the Rust client's `serde_json` decoder parses integers outside `i64::MIN..=u64::MAX` through IEEE 754 `f64` (losing precision past 2^53 and rejecting values past `f64::MAX`, ~1.8×10^308).
 - A `cost` is in USD. `elapsed_ms` is by the clock of the session; a client starts its busy clock at that age.
 - The session that a tool call starts with a parent link, such as a child of the `agent` tool, has an id that a client derives from the session id and the call id: the first 9 bytes of SHA-256 of the session id followed by the call id, as URL-safe Base64 with no padding (`Helyx.Sessions.child_id/2`, `docs/features/agent-tool.md`). No frame carries it.
 
 ## Conformance fixtures
 
-`test/fixtures/wire/` holds fixtures of protocol 20 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
+`test/fixtures/wire/` holds fixtures of protocol 1 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the TUI tests run the server frames and the folds against the client and its view model, and the Rust client core runs `records.json`, so the fixtures and the code cannot drift.
 
 What this doc does not pin down for an implementation that does not run on the BEAM. Each is open, not decided here:
 
@@ -593,16 +585,17 @@ What this doc does not pin down for an implementation that does not run on the B
 25. **Protocol 18** (#1002). Protocol 19 adds `"unknown"` to `model_info.billing` (`"subscription" | "api" | "unknown"`), so CLI harnesses whose billing method is controlled by the provider do not claim `"subscription"`. A client of protocol 18 gets `refused` and close `4426`, and the fixtures name protocol 19. Protocol 19 also adds, with no new number, optional `reason` on `provider` (`"not_found" | "unauthenticated" | "no_models" | "unavailable"`), and optional `extensions` on `welcome` (`[name]`, at most 64) while moving optional extension ops (`coding`, `voice`, `mobile`, `push`) outside the hashed core schema (#1030); older protocol 19 clients ignore unknown keys on `welcome` and `provider`.
 26. **Protocol 19** (#1029). Protocol 20 makes `cwd` optional on `start` (`cwd?: string | null`) and nullable on `live_session`, `saved_session`, `search_hit`, and `record` (`cwd: string | null`), so non-coding products can start and persist sessions without a filesystem working directory. A client of protocol 19 gets `refused` and close `4426`, and the fixtures name protocol 20.
 
+27. **Protocol 1 reset** (ADR 0016 §4). Removes custom base64-in-JSON `part` chunking and hand-rolled JSON value/digit counters; every wire message travels as a single RFC 6455 WebSocket text message up to `request_bytes` (25 MiB inbound) or `server_frame_bytes` (outbound), decoded directly with Elixir 1.20.5 `JSON.decode/3` and Rust `serde_json`. Resets protocol version to `1`.
+
 ## Bounds
 
 | What | Bound | Over the bound | Where enforced |
 |---|---|---|---|
-| WebSocket frame, both ways | 1,048,576 bytes of JSON text; a larger frame goes as parts | an inbound frame over it: close `1009` | transport |
-| inbound WebSocket message of fragments | 1,048,576 bytes of the joined fragments | close `1009` | transport (the WebSocket server) |
-| one inbound frame joined from parts (the request size) | 26,214,400 bytes (25 MiB): a text at the Core bound of 4,194,304 bytes in its worst JSON form, six bytes for each byte (`\u0001`), is 25,165,824 bytes, and the rest, 1,048,576 bytes, is for the other fields of the request | close `4413`; the parts are dropped as they come | transport |
-| the decode bounds of one inbound frame (#787) | 65,536 values, and integers of at most 1,024 characters, the minus sign included. Each array, object, string, number, `true`, `false`, and `null`, and each object key, counts one value. An array or an object counts at its start, with its key, so a nesting of arrays of more than 65,536 levels, or of objects of more than 32,766 levels, is refused before its end; a key of another value counts with that value. The decode stops at the first value over the bound, and at the first integer over the bound before it converts it. A float is in the range of a 64-bit float: `1e400` does not decode. So the decoded value of a frame holds at most 65,536 values, each integer of at most 55 words; the strings of more than 64 bytes are off the heap, at most the bytes of their text. The peak heap of a decode has no stated bound, only measurements (open, see the review of #787). Measurements and margin: "The decode bounds, measured" | close `4400`, the answer of bad JSON: the connection ends, and its subscriptions with it | transport (`Helyx.Transport.WebSocket.Frame`) |
-| the decode bounds of one outbound frame, for a client (#814) | 1,611,661,312 bytes of a frame joined from parts, 38,797,312 values counted as for an inbound frame, and integers of at most 1,024 characters on the Elixir client (`Helyx.Transport.WebSocket.Frame.decode/3` with `:outbound`; the Rust client's `serde_json` decoder parses integers past `u64::MAX` through IEEE 754 `f64`, losing precision past 2^53 and rejecting values past `f64::MAX`, ~1.8×10^308, where every 308-digit integer decodes and 310+ digits fail): the largest frame that the server sends by its bounds (`queue_dropped` of 64 texts of 4 MiB in their worst JSON form, or a largest tail snapshot). The derivation and measurements are in `docs/features/tui-attach.md`, decision 13 | a contract break of the server: the client ends the connection | the client (`Helyx.Transport.WebSocket.Frame.decode/3` with `:outbound`, `helyx_client_core::json`) |
-| the default JSON integer limit for other boundaries (#1010) | 310 digits on Elixir 1.20.5+ (`JSON.decode/1` returns `{:error, {:integer_too_large, digits}}` at 311+ digits). The WebSocket transport enforces its own 1,024-character `integer_chars` bound via `JSON.decode/3` | `Helyx.JSON.decode/1` returns `{:error, _}`, never raising; the decoder of each boundary states its answer | Elixir `JSON.decode/1`; `Helyx.JSON.decode/1` at the other boundaries |
+| inbound WebSocket frame / fragmented message (the request size) | 26,214,400 bytes (25 MiB): a text at the Core bound of 4,194,304 bytes in its worst JSON form, six bytes for each byte (`\u0001`), is 25,165,824 bytes, and the rest, 1,048,576 bytes, is for the other fields of the request | WebSocket frame/fragment over 25 MiB: close `1009` (or `4413` if passed directly to `Frame.decode/2`) | transport (Bandit & `Helyx.Transport.WebSocket.Frame`) |
+| `hello` frame (before authentication) | 65,536 bytes checked in `Connection` before JSON decode (Bandit still buffers up to 25 MiB per WebSocket message on the connection before `handle_in`) | close `4413` (or `1009` over 25 MiB) | transport (`Helyx.Transport.WebSocket.Connection`) |
+| inbound JSON decoding | Elixir 1.20.5+ native `JSON.decode/3` (`string: &:binary.copy/1`): caps container nesting at 128 levels, caps total JSON values/keys at 65,536, and rejects invalid UTF-8, invalid JSON, out-of-range floats, and integers over 310 digits (`{:integer_too_large, n}`) | close `4400` | transport (`Helyx.Transport.WebSocket.Frame`) |
+| outbound server frame, for a client | 65,536 bytes during handshake, then 1,611,661,312 bytes (`server_frame_bytes`) after `welcome`: covers the largest frame the server can emit by its bounds (`queue_dropped` of 64 texts of 4 MiB in worst-case JSON, or a largest tail snapshot). Decoded directly via Elixir 1.20.5 `JSON.decode/3` (310-digit integer limit, no artificial depth/value cap) and Rust `serde_json` (`f64::MAX` ~309-digit integer limit, depth 128) | a contract break of the server: the client ends the connection | the client (`Helyx.Client.Wire.Reader`, `Helyx.Transport.WebSocket.Frame.decode/2` with `:outbound`, `helyx_client_core::json`) |
+| the default JSON integer limit across boundaries (#1010) | 310 digits on Elixir 1.20.5+ (`JSON.decode/1` returns `{:error, {:integer_too_large, digits}}` at 311+ digits); Rust `serde_json` rejects integers past `f64::MAX` (310+ digits always fail) | `Helyx.JSON.decode/1` returns `{:error, _}`, never raising; WebSocket closes with `4400` | Elixir `JSON.decode`; Rust `serde_json` |
 | requests in flight per connection | 16, from the `req` to the end of its worker; a `subscribe` from the `req` to its reply | `res` with `busy` | transport |
 | requests in flight per server | 2,048: two groups of 64 connections of 16, one group for each listener | as above | transport |
 | calls that a session holds after their caller timed out | unbounded, ticket #677: Core does not count them. A caller adds one call for each call timeout while the session stalls. A call that the session takes past its deadline does not act (`docs/features/session-lifecycle.md`, "Late calls", #679). The worker of a remote request must keep its slot until the session answers or the call passes its deadline (#660) | the late call does not act and gets no reply | Core (#679), transport (#660) |
@@ -622,15 +615,15 @@ What this doc does not pin down for an implementation that does not run on the B
 | replay ring per session | 1,024 events and 4,194,304 bytes, each event counted by `:erlang.external_size/1`. A message is in the ring twice, as its deltas and as its `message_end`, so the ring holds about 2 MiB of new text | the oldest events go; an event over 4 MiB empties the ring and marks a gap, so a replay over it gives a snapshot | session (#659) |
 | replay rings of the server | 268,435,456 bytes: 64 live sessions of 4 MiB. No accounting across sessions is needed | as above | the live-session cap |
 | tail snapshot and page, count | default 200, at most 1,000; or the newest group alone | a value over 1,000: `bad_params` | session (#658) |
-| tail snapshot and page, bytes | 16,777,216 bytes of message content (`:erlang.external_size/1`); or the newest group alone. A group is one assistant message of at most 1,024 blocks (`Helyx.Session.Turn`, `@max_message_blocks` and `@max_message_bytes`, 8 MiB live), with at most one tool result for each call (at resume, `Helyx.Session.Transcript.repair/1` drops a second one), each text block of a result at most 64 KiB (`Helyx.Message.cut_result/1`, also applied by `Helyx.Store.Codec.decode/1`). The snapshot also carries the turn partial, at most 8 MiB | the tail ends; it goes as parts | session (#658) |
+| tail snapshot and page, bytes | 16,777,216 bytes of message content (`:erlang.external_size/1`); or the newest group alone. A group is one assistant message of at most 1,024 blocks (`Helyx.Session.Turn`, `@max_message_blocks` and `@max_message_bytes`, 8 MiB live), with at most one tool result for each call (at resume, `Helyx.Session.Transcript.repair/1` drops a second one), each text block of a result at most 64 KiB (`Helyx.Message.cut_result/1`, also applied by `Helyx.Store.Codec.decode/1`). The snapshot also carries the turn partial, at most 8 MiB | the tail ends; sent as one WebSocket text message | session (#658) |
 | request results per connection | 1: a `subscribe`, `history`, or `sessions.saved` request takes the one encoder slot of the connection before it reads its data from Core, and holds it until its reply is in the outbound queue. So at most one snapshot or page result exists per connection, and a waiting request holds no result. The wait for the slot is not in the deadline of the request; the request counts against the requests in flight while it waits. The connection checks the keys and the types of the params before the wait, so a request that fails that check gets `bad_params` while another holds the slot; a value that only Core checks, such as a `limit` out of its range, gets its answer after the wait. Another operation has a small result and takes no slot, and an event takes no slot: its subscription process encodes it | | transport |
 | credits per subscription | 16,384 unacked events, a replayed event too. The bound is for each subscription, not for each process: each subscription of a connection is its own process, a connection holds at most 16 of them, and the outbound queue bounds the encoded frames of each connection. The acks of a client hold one entry in the connection and at most one message in each subscription process ("Subscriptions"). The count is chosen above the 10,000 provider messages that the session can hold waiting (`lib/helyx/session/stream.ex`, `@max_session_queue`), a heuristic: that number bounds messages, not events, and the burst test checks it. The credits count events only: the byte bound is the outbound queue | the subscription ends with `:slow`; close `4408` | session (#659) |
 | outbound queue per connection | 67,108,864 bytes of frames added and not yet taken by the socket. A subscription process encodes each event when it takes it, and a writer adds each frame with a message to the connection process and a shared byte count, with no wait for room. Before each add, the writer checks the bytes of the queue without the frames that the connection already took for the socket, so one large frame does not close the connection at the next add | the queue holds more than 64 MiB at an add: close `4408` | transport |
 | text of `prompt`, `steer`, `follow_up`, `compact` | 4,194,304 bytes of UTF-8: Core refuses a longer text from any caller with `{:error, :text_too_large}` (#672). The request size has room for this text in any JSON form, so the wire refuses no text that Core admits | `res` with `text_too_large` | Core (#672) |
-| `queue_dropped` | 64 messages (32 steers, 32 follow-ups, `lib/helyx/session/queue.ex`, `@limit`), each of one text of at most 4 MiB (#672). It reaches only the subscribers that are connected when the session emits it; a client that connects later gets a tail snapshot, which does not hold the texts | goes as parts | Core |
-| `answer` | a JSON object, else `bad_params`; 16,384 bytes of JSON of valid UTF-8, checked in the connection before the worker | `res` with `invalid_answer`; an answer whose frame is also over the decode bounds closes with `4400` | Core (`Helyx.Session.check_answer/1`) |
+| `queue_dropped` | 64 messages (32 steers, 32 follow-ups, `lib/helyx/session/queue.ex`, `@limit`), each of one text of at most 4 MiB (#672). It reaches only the subscribers that are connected when the session emits it; a client that connects later gets a tail snapshot, which does not hold the texts | sent as one WebSocket text message (up to `server_frame_bytes`) | Core |
+| `answer` | a JSON object, else `bad_params`; 16,384 bytes of JSON of valid UTF-8 and at most 64 container levels, checked in the connection before the worker | `res` with `invalid_answer`; an answer whose frame is also over the decode bounds closes with `4400` | Core (`Helyx.Session.check_answer/1`) |
 | `request` of an `ask` | 65,536 bytes of JSON | the tool call fails | Core (`Helyx.Tool.ask/1`) |
-| a UI block, in `ui_blocks` of a message and in a `ui_block` event | 65,536 bytes of JSON, and integers of at most 100 digits; at most 8 blocks in a tool result, 8 keys of `ui_block` for one call and for `call_id` null in one turn, and 72 blocks of `ui_block` events that a turn holds, so at most 72 in the snapshot `ui_blocks` (`docs/features/ui-blocks.md`) | Core cuts a block over the byte bound to `{kind, text, cut: true}` and refuses any other break at its carrier, so a client never gets one: for a client it is a contract break | Core (`Helyx.UIBlock.check/1`) |
+| a UI block, in `ui_blocks` of a message and in a `ui_block` event | 65,536 bytes of JSON, at most 64 container levels, and integers of at most 100 digits; at most 8 blocks in a tool result, 8 keys of `ui_block` for one call and for `call_id` null in one turn, and 72 blocks of `ui_block` events that a turn holds, so at most 72 in the snapshot `ui_blocks` (`docs/features/ui-blocks.md`) | Core cuts a block over the byte bound to `{kind, text, cut: true}` and refuses any other break at its carrier, so a client never gets one: for a client it is a contract break | Core (`Helyx.UIBlock.check/1`) |
 | request `id` | 1 to 64 bytes | `bad_params`; with no readable `id`, close `4400` | transport |
 | `sessions.saved` page | 1 to 256 items, default 50 | `bad_params` | Core (`Helyx.Sessions.list_saved/2`) |
 | `effort` of `start` and `set_model` | 1 to 32 bytes of `a`-`z`, `0`-`9`, `_`, and `-` (`effort_bytes`) | `bad_params` | transport; Core takes 1 to 32 bytes of UTF-8, else `invalid_mode` |
@@ -645,16 +638,15 @@ What this doc does not pin down for an implementation that does not run on the B
 | webhook call to the Hub | 5,000 ms (the Hub call of decision 5) | HTTP 503, and the sender tries again later | the authority |
 | records feed of a connection | one subscription; the first list and each full list of `Helyx.Hub.RecordFeed.max_reply/0`; the changes that wait for one subscriber `Helyx.Hub.RecordFeed.max_pending/0` | `too_many_subscriptions` for a second subscription; a subscriber over the bound gets a full list at the next poll | Hub, the transport (`docs/features/live-records.md`, "Bounds") |
 
-The decode bounds, measured (#787; OTP 28, Elixir 1.19.5, the dev machine; a second run of the spec review gave times up to 25% higher):
-
-- **Memory.** The peak heap of a decode, the smallest `max_heap_size` with which it ends: about 69 MiB for an object of 30,200 pairs of 64-byte keys and 800-digit integers (the largest found, round 2 of the review), 58 to 59 MiB for 25 MiB of 368-digit to 450-digit integers, about 48 MiB for 25 MiB of 1,024-digit integers (the decoded integers are on the heap), about 22 MiB for a frame at the value bound of 64-byte strings, and about 10 MiB for nested arrays, nested objects, floats, and objects at the value bound and for 25 MiB of `[`. Before #787, 25 MiB of `[` took about 1.1 GB (extrapolated from 171 MB for 4 million levels, review of #782). The tests run three refused frames of 25 MiB (nesting, integers near the BEAM limit, and 1,024-digit integers with one integer over the bound) in a process with a heap bound of 64 MiB; that bound holds for these frames, not for every frame.
-- **Work.** Linear in the text. An integer of 1,024 digits converts in 4 to 6 µs, less work per byte than the other JSON of a frame; a float of 1,000,000 digits decodes in 2 to 4 ms. The slowest frames of 25 MiB measured, a string of `\n` escapes and 25,000 integers of 1,024 digits, decode in 0.25 to 0.35 s. Before #787, 20 integers just under the largest integer of the BEAM took about 4.4 s; now the decode stops at the first of them, after 1 to 3 ms.
-- **Cost.** A prompt frame of 1 MiB decodes in 1,266 µs, against 1,195 µs with no bound (median of 21 runs, +71 µs, 6%); the spec review measured +0 µs for plain text and +100 µs for a text of escapes.
-- **Margin.** A real client sends at most 8,206 values: an `answer` of 16,384 bytes of JSON holds at most 8,192, as `{"":[0,0,…]}` with 8,189 zeros, and the other fields of its frame 14. It sends integers of at most 100 digits: `Helyx.Session.check_answer/1` refuses a larger integer in an answer, and the other integers of a frame are a `seq`, `limit`, `tail`, `n`, or `protocol`. The bounds are 7.9 and 10 times these. A prompt frame holds 13 values, 19 with `origin`, whatever its text.
+Inbound JSON decoding uses Elixir 1.20.5+ native `JSON.decode/3` callbacks (`Helyx.Transport.WebSocket.Frame`):
+- Wide payloads stop at 65,536 values/keys, deeply nested payloads stop at 128 container levels, and oversized integers stop at 310 digits — all rejecting within a 64 MiB process heap bound in milliseconds.
+- Pre-authentication `hello` frames are capped at 65,536 bytes in `Connection` before JSON decoding (Bandit still buffers up to 25 MiB per WebSocket message on the connection before `handle_in`, bounded by the 5,000 ms `hello` timeout).
+- The server's 45,000 ms idle timer (`last_in`) updates when a complete WebSocket message reaches `handle_in`, so a single multi-megabyte client upload taking longer than 45 s on a slow link closes with `4408` (Rust clients already bound send batches to 5,000 ms).
+- Real clients send at most 8,206 values in an `answer` (16 KiB) and 64 container levels in an `answer` or `UIBlock` (well under the 65,536-value and 128-depth server bounds).
 
 The memory of a connection follows from these bounds and the Core bounds of #672, #673, and the 8 MiB message (`Helyx.Session.Turn.max_message_bytes/0`); this doc claims no single number for it.
 
-Each numeric limit gets tests at the limit, one under, and one over, and the frame limits a multibyte case at the edge of a part (#660).
+Each numeric limit gets tests at the limit, one under, and one over.
 
 ## Ownership
 
@@ -674,6 +666,6 @@ Each numeric limit gets tests at the limit, one under, and one over, and the fra
 - Code: #657 to #662, and the Core bounds that they build on: #672 (a text of at most 4 MiB) and #673 (at file read, a message of at most 1,024 blocks and 8 MiB).
 - Push to an app that is closed: `Helyx.Hub` sends it, and the client host receives it (ADR 0010).
 - A browser client.
-- Paging inside one message body: parts carry any size (#658).
+- Paging inside one message body: RFC 6455 WebSocket messages carry up to `server_frame_bytes` outbound and `request_bytes` inbound (#658, Protocol 1 reset).
 - stdio framing code: same frames, a later ticket when a client needs it (#660).
 - The public TLS listener, Ed25519 peer pairing (`pair.*`), and `helyx pair`: see `docs/features/pairing.md` (#927, #956). Split-session Remote Hands (`Hands.Term`) and `helyx hands` were removed per ADR 0016.

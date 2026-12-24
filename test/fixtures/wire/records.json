@@ -1,5 +1,5 @@
 {
-  "protocol": 20,
+  "protocol": 1,
   "reply": [
     {
       "name": "a reply orders the waiting record first, then the newest activity",

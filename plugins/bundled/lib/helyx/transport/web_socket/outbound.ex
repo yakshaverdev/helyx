@@ -59,14 +59,14 @@ defmodule Helyx.Transport.WebSocket.Outbound do
 
   defp put(out, frame, message) do
     # Convert iodata to binary so frames pass to the connection by reference rather than copying.
-    texts = frame |> Frame.encode() |> Enum.map(&IO.iodata_to_binary/1)
-    size = Enum.sum_by(texts, &byte_size/1)
+    text = frame |> Frame.encode() |> IO.iodata_to_binary()
+    size = byte_size(text)
 
     if :atomics.add_get(out.bytes, 1, size) - size > @max_bytes do
       close(out, 4408)
       :full
     else
-      send(out.conn, message.(texts, size))
+      send(out.conn, message.(text, size))
       :ok
     end
   end

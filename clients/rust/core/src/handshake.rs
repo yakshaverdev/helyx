@@ -1,4 +1,4 @@
-//! The handshake of protocol 20 (rule O1 of `docs/features/wire-protocol.md`):
+//! The handshake of protocol 1 (rule O1 of `docs/features/wire-protocol.md`):
 //! the server sends `challenge`, the client sends `hello`, the server sends
 //! `welcome` or `refused`. Any other frame is a break.
 //!
@@ -16,7 +16,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 /// The protocol number of this client.
-pub const PROTOCOL: u64 = 20;
+pub const PROTOCOL: u64 = 1;
 
 /// Maximum advertised extension names accepted in `welcome.extensions`.
 const MAX_EXTENSIONS: usize = 64;

@@ -394,7 +394,6 @@ impl Client {
         match c.decode(text, limits)? {
             Decoded::Handshake(value) => self.handshake(&value),
             Decoded::Frame(value) => self.frame(&value),
-            Decoded::Pending => Ok(vec![]),
         }
     }
 

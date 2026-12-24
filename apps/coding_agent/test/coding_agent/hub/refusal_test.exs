@@ -28,9 +28,6 @@ defmodule CodingAgent.Hub.RefusalTest do
   @bare_session_ops ~w(abort stop checkpoints.list resume hub.records.get hub.records.delete
                        hub.schedules.list hub.subscriptions.list)
 
-  # A frame of the client is at most 1 MiB; a larger request goes as parts.
-  @max_frame 1_000_000
-
   setup %{tmp_dir: dir} do
     data = Path.join(dir, "data")
     File.mkdir_p!(data)
@@ -264,11 +261,7 @@ defmodule CodingAgent.Hub.RefusalTest do
 
   defp request(socket, op, params) do
     json = JSON.encode!(%{"type" => "req", "id" => "r", "op" => op, "params" => params})
-
-    if byte_size(json) > @max_frame,
-      do: for(part <- Client.parts(json), do: :ok = Client.send_text(socket, part)),
-      else: :ok = Client.send_text(socket, json)
-
+    :ok = Client.send_text(socket, json)
     Client.res(socket, "r")
   end
 

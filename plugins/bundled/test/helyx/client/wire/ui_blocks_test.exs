@@ -39,16 +39,14 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
     }
   end
 
-  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/2` `:outbound`).
   defp wire(value) do
-    {tag, %{"v" => decoded}} =
+    {:frame, %{"v" => decoded}} =
       %{"type" => "x", "v" => value}
       |> Frame.encode()
-      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
-        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
-      end)
+      |> IO.iodata_to_binary()
+      |> Frame.decode(:outbound)
 
-    assert tag in [:frame, :joined]
     decoded
   end
 
@@ -147,7 +145,7 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
         n = Integer.pow(10, digits - 1),
         value <- [n, -n, [%{"n" => n}]] do
       frame = %{"type" => "event", "sub" => "1", "event" => shown(%{@block | "done" => value})}
-      assert {:frame, %{"event" => decoded}} = Frame.decode(JSON.encode!(frame), nil, :outbound)
+      assert {:frame, %{"event" => decoded}} = Frame.decode(JSON.encode!(frame), :outbound)
 
       if taken? do
         assert match?({:ok, %Event{}}, Decode.event(decoded)), "#{digits} digits"
@@ -156,8 +154,8 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
       end
     end
 
-    # Past the 1,024-digit frame bound, Frame.decode itself refuses the frame.
-    over_frame = ~s({"type":"event","sub":"1","event":{"n":#{String.duplicate("9", 1_025)}}})
-    assert Frame.decode(over_frame, nil, :outbound) == {:close, 4400}
+    # Past Elixir 1.20.5's 310-digit integer limit, Frame.decode itself refuses the frame.
+    over_frame = ~s({"type":"event","sub":"1","event":{"n":#{String.duplicate("9", 311)}}})
+    assert Frame.decode(over_frame, :outbound) == {:close, 4400}
   end
 end

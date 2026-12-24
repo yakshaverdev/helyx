@@ -68,8 +68,8 @@ defmodule Helyx.Transport.WebSocket do
 
   require Logger
 
-  @protocol 20
-  @schema_sha256 "b18a174282ed6b9c5ac74b0097b0cbb9f3f644c7262ee29cf2af88f39bdbfecc"
+  @protocol 1
+  @schema_sha256 "b9a23f3d67484af4ffdf86d04b80429bbf7d2813d1cc7048d967c1c7db3372d4"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_mcp_requests 64
@@ -347,8 +347,8 @@ defmodule Helyx.Transport.WebSocket do
           shutdown_timeout: 15_000
         ] ++ tls_options(tls, ip) ++ read_options(tls),
       websocket_options: [
-        max_frame_size: Helyx.Transport.WebSocket.Frame.max_frame() + 14,
-        max_fragmented_message_size: Helyx.Transport.WebSocket.Frame.max_frame(),
+        max_frame_size: Helyx.Transport.WebSocket.Frame.max_request() + 14,
+        max_fragmented_message_size: Helyx.Transport.WebSocket.Frame.max_request(),
         # `Frame.decode/2` validates UTF-8 once and closes with 4400 on failure.
         validate_text_frames: false,
         log_protocol_errors: false

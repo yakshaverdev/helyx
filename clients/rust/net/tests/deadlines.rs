@@ -6,7 +6,7 @@ use helyx_client_net as net;
 use net::socket::{WAITS, Waits};
 use net::stub::{self, next_text, welcome};
 use net::{Command, Server, Shared};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -170,6 +170,44 @@ fn a_batch_of_sends_has_a_deadline_of_its_own() {
     }
 }
 
+/// Inbound bytes arriving after `welcome` extend the silence deadline so a slow
+/// multi-second frame completes instead of timing out mid-transfer.
+#[test]
+fn inbound_read_progress_extends_post_welcome_silence() {
+    let waits = Waits {
+        silence: Duration::from_millis(700),
+        pause: Duration::ZERO,
+        poll: Duration::from_millis(50),
+        ..WAITS
+    };
+    let (_, elapsed) = after_welcome(waits, vec![], move |ws, stopped| {
+        // Read `records.subscribe` (id "0") and trickle a valid error reply over ~1.2 s
+        // (longer than the 700 ms silence), then stay silent so silence ends it after ~1.9 s.
+        let _req = next_text(ws);
+        let body = format!(
+            r#"{{"type":"res","id":"0","ok":false,"error":{{"code":"unknown_op","text":"{}"}}}}"#,
+            "a".repeat(45)
+        );
+        let len = body.len() as u8;
+        let mut raw = Vec::with_capacity(2 + body.len());
+        raw.push(0x81);
+        raw.push(len);
+        raw.extend_from_slice(body.as_bytes());
+        let stream = ws.get_mut();
+        for chunk in raw.chunks(10) {
+            if stream.write_all(chunk).is_err() || stopped.try_recv().is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = stopped.recv();
+    });
+    assert!(
+        elapsed >= Duration::from_millis(1_500),
+        "slow frame should outlive 700 ms silence and then wait for silence: {elapsed:?}"
+    );
+}
+
 /// The TCP connect ends at its wait: a listener whose backlog is full takes
 /// no connection.
 #[test]
@@ -227,7 +265,7 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
         let mut ws = tungstenite::accept(stream).unwrap();
         let _ = accepted_tx.send(());
         let _ = dropped_rx.recv_timeout(Duration::from_secs(2));
-        let _ = ws.send(Message::Text(r#"{"type":"welcome","protocol":20}"#.into()));
+        let _ = ws.send(Message::Text(r#"{"type":"welcome","protocol":1}"#.into()));
         keep_alive_pings(&mut ws, 20);
     });
     let (commands, thread) = spawn_client(

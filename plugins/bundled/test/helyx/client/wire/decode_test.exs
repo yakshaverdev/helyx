@@ -42,16 +42,14 @@ defmodule Helyx.Client.Wire.DecodeTest do
     %Event{type: type, session_id: "s1", instance_id: "i1", turn_id: turn_id, seq: 7, data: data}
   end
 
-  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/2` `:outbound`).
   defp wire(value) do
-    {tag, %{"v" => decoded}} =
+    {:frame, %{"v" => decoded}} =
       %{"type" => "x", "v" => value}
       |> Frame.encode()
-      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
-        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
-      end)
+      |> IO.iodata_to_binary()
+      |> Frame.decode(:outbound)
 
-    assert tag in [:frame, :joined]
     decoded
   end
 
@@ -293,7 +291,7 @@ defmodule Helyx.Client.Wire.DecodeTest do
 
     empty = %{snapshot | messages: [], turn: nil, context: nil, asks: [], activated: []}
     at = %{snapshot_of([]) | usage: %Totals{cost: 1.0e300}}
-    big = 10 ** 1_023
+    big = 10 ** 309
 
     usage = %{@usage | cost: 1.0e12, cost_kind: :billed}
     costly = [%{assistant() | id: "a1", usage: usage}, %{assistant() | id: "a3", usage: usage}]
@@ -353,7 +351,7 @@ defmodule Helyx.Client.Wire.DecodeTest do
     failed = put_in(message_end(assistant(), %{}), ["data", "error"], err)
     assert {:ok, %Event{data: %{error: ^cut}}} = Decode.event(failed)
 
-    big = 10 ** 1_023
+    big = 10 ** 309
 
     for args <- [%{"n" => 10 ** 100 - 1}, %{"n" => [10 ** 100]}, %{"n" => big}] do
       ev = event(:message_update, %{tool_call: %{@call | arguments: args}})

@@ -56,7 +56,7 @@ defmodule Helyx.Transport.WebSocket.Hello do
   defp role(%{"role" => _other}), do: :error
   defp role(_hello), do: :ok
 
-  defp texts(frame), do: Enum.map(Frame.encode(frame), &{:text, &1})
+  defp texts(frame), do: [{:text, Frame.encode(frame)}]
 
   defp close(code, state), do: {:stop, {:shutdown, :closed}, code, state}
 end

@@ -303,7 +303,7 @@ defmodule Helyx.TUI.LinkTest do
     base = %Summary{id: "a", cwd: "/w", model: "m", mtime: 0, prompt: "p"}
     assert SessionList.line(%{base | id: "a\e[2J\nb"}, false) =~ ~r/\Aa\?\[2J b  /
 
-    for mtime <- [253_402_300_800, 2 ** 64, 10 ** 1_023],
+    for mtime <- [253_402_300_800, 2 ** 64, 10 ** 309],
         do: assert(SessionList.line(%{base | mtime: mtime}, false) == "a  >9999-12-31  m  p")
 
     assert SessionList.line(%{base | mtime: 253_402_300_799}, false) =~ ~r/\Aa  \d{4,5}-/

@@ -23,7 +23,7 @@ fn handshake_nonce_and_protocol_refusal_bounds() {
         let step = Handshake::new(Credential::none()).step(&j(&challenge(n)));
         assert_eq!(matches!(step, Ok(Step::Send(_))), n == 32, "{n}");
     }
-    for p in [PROTOCOL - 2, PROTOCOL - 1, PROTOCOL, PROTOCOL + 1] {
+    for p in [0, PROTOCOL, PROTOCOL + 1, PROTOCOL + 2] {
         let mut hs = Handshake::new(Credential::none());
         hs.step(&j(&challenge(32))).unwrap();
         let refused = json!({"type": "refused", "code": "protocol", "server_protocol": p});

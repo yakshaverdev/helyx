@@ -43,11 +43,10 @@ WebSocket, one JSON object per text frame. The same objects can go over stdio, o
 | `event` | server | one session event of a subscription |
 | `session_end` | server | the end signal of a subscription |
 | `ack` | client | the credits of a subscription |
-| `part` | both | one piece of a frame over 1 MiB |
 
 - A request `id` is a client string of 1 to 64 bytes, unique among the requests on the connection whose reply was not sent. It correlates a reply. It does not allow a retry: a lost reply keeps the rule of ADR 0006 §4. The result is unknown, the client subscribes again, and the user decides.
 - An error is `{"code": C, "text": X}`. `code` is from a closed list (`wire-protocol.md`), and `text` is for a person. The start-error map of ADR 0006 §2 is built here.
-- **Parts.** A frame whose JSON is over 1 MiB goes as `part` frames: each carries the base64 of the next piece of the JSON text of the whole frame, so that a piece can end inside a UTF-8 character and the part frame stays under 1 MiB, and the last part says so. The receiver joins the pieces in order and then reads the whole frame. A connection sends every part of one frame before any other frame. So every WebSocket frame is at most 1 MiB, and no content limit of Core has to fit a frame. Reason: a projection that cuts content to fit a frame cannot bound a legal message (a message of 8 MiB of control characters is 48 MiB of JSON, and a group of 1,024 tool results with a text block of 64 KiB each is 64 MiB), and it makes a client read content in a second step.
+- **Framing.** Every wire message is one RFC 6455 WebSocket text message up to `request_bytes` (25 MiB inbound; 64 KiB before authentication in `Connection`, though Bandit buffers up to 25 MiB per connection until the 5 s `hello` timeout) or `server_frame_bytes` (1,611,661,312 bytes outbound; 64 KiB during handshake). No content limit of Core has to fit a 1 MiB frame.
 - An unknown `op` gets a `res` with `unknown_op`. Any other frame that the contract does not allow closes the connection with `4400`.
 
 ### 3. Operations
@@ -64,7 +63,7 @@ WebSocket, one JSON object per text frame. The same objects can go over stdio, o
 ### 4. Join and reconnect
 
 - **Join.** `subscribe` returns a tail snapshot: the newest messages of the transcript (default 200, at most 1,000), plus the full current state: the turn partial, the model, the queue counts, `persisting`, `seq`, the usage totals, and the context-usage state (the context tokens, window, and model of the last usage, and the bytes added after it). A tail can leave out the last usage, so the totals and the context state are fields, not derived from the messages (#658).
-- **Cut.** A tail holds at most `tail` messages and 16 MiB of message content. A cut is before a user or an assistant message, so an assistant message and its tool results stay together: the cut moves to newer messages until it is at such a message. When that leaves no message, the tail is the newest group alone (the last user or assistant message and the messages after it), whatever its size. So a legal session is always joinable, and a cut never fails and never drops content of the messages it holds. Parts carry any size.
+- **Cut.** A tail holds at most `tail` messages and 16 MiB of message content. A cut is before a user or an assistant message, so an assistant message and its tool results stay together: the cut moves to newer messages until it is at such a message. When that leaves no message, the tail is the newest group alone (the last user or assistant message and the messages after it), whatever its size. So a legal session is always joinable, and a cut never fails and never drops content of the messages it holds. RFC 6455 WebSocket messages carry up to `server_frame_bytes`.
 - **Older pages.** `history` serves the live transcript, keyed by the message ids of #649, with the same cut. A page changes neither the totals nor the context state, does not count usage twice, and does not move the live cursor.
 - **Credits.** The session counts the events that it sent to each subscription and that the subscription did not ack. The bound is for each subscription, not for each process: each subscription of a connection is its own process, a connection holds at most 16 of them, and the transport bounds its own outbound queue and so the memory of each connection. Acks are cumulative: `ack` with `seq` acks every event up to it. Past 16,384 unacked events, the session ends that subscription with the fixed reason `:slow` and never waits (#659). The transport then closes the connection with `4408`. The client connects again and subscribes with `after`.
 - **Reconnect.** `subscribe` with `after: {instance_id, seq}` returns the events after `seq` from the replay ring of the session, contiguous, and live events follow with no gap. When the instance changed, the interval is gone from the ring, or `seq` is in the future, it returns a tail snapshot instead. The client keeps the `seq` of the last event it applied, not of the last one it received. The ring records events also while no client is connected.
@@ -75,8 +74,8 @@ Every bound has a number and the place that enforces it in `wire-protocol.md`, "
 
 | Bound | Value |
 |---|---|
-| WebSocket frame, both ways | 1 MiB; a larger frame goes as `part` frames |
-| One inbound frame joined from parts (the request size) | 25 MiB: a 4 MiB text in its worst JSON form (six bytes for each byte) plus 1 MiB for the other fields |
+| Inbound client WebSocket message (`request_bytes`) | 25 MiB (64 KiB enforced in `Connection` before authentication; Bandit still buffers up to 25 MiB until the 5 s `hello` timeout): a 4 MiB text in its worst JSON form (six bytes for each byte) plus 1 MiB for the other fields |
+| Outbound server WebSocket message (`server_frame_bytes`) | 1,611,661,312 bytes (64 KiB during handshake) |
 | Requests in flight per connection | 16; a `subscribe` until its reply |
 | Subscriptions per connection | 16 |
 | Connections per server | 64 |

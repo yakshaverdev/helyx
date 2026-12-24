@@ -170,7 +170,7 @@ defmodule Helyx.Client.Wire.ConnectionTest do
 
   defp text(frame) when is_map(frame), do: text(JSON.encode!(frame))
   defp text(iodata), do: server_frame(1, 1, IO.iodata_to_binary(iodata))
-  defp texts(frame), do: frame |> Frame.encode() |> Enum.map(&text/1)
+  defp texts(frame), do: [text(Frame.encode(frame))]
 
   defp res(id, result), do: %{type: "res", id: id, ok: true, result: result}
 
@@ -232,8 +232,6 @@ defmodule Helyx.Client.Wire.ConnectionTest do
     %{notice(1) | type: "message_end", turn_id: "t1", data: data}
   end
 
-  defp part(n, last), do: text(%{type: "part", n: n, last: last, data: Base.encode64("{")})
-
   defp padded_res(id, size) do
     res = res(id, %{session: "s", x: ""})
     put_in(res.result.x, String.duplicate("a", size - byte_size(JSON.encode!(res))))
@@ -271,7 +269,7 @@ defmodule Helyx.Client.Wire.ConnectionTest do
 
     worst = String.duplicate(<<1>>, @max_carried)
     assert Wire.carries?(worst) and not Wire.carries?(worst <> "s")
-    ack = %{"type" => "ack", "sub" => worst, "seq" => 10 ** 1_023}
+    ack = %{"type" => "ack", "sub" => worst, "seq" => 10 ** 309}
     assert IO.iodata_length(JSON.encode_to_iodata!(ack)) <= Frame.max_request()
 
     test = self()
@@ -350,10 +348,7 @@ defmodule Helyx.Client.Wire.ConnectionTest do
       [<<1::1, 0::3, 1::4, 1::1, 0::7>>, <<0::32>>],
       server_frame(1, 0, "continuation"),
       [<<1::1, 1::3, 1::4, 0::1, 0::7>>],
-      server_frame(1, 9, String.duplicate("p", 126)),
-      text(%{type: "part", n: 1, last: true, data: ""}),
-      [part(0, false), part(2, true)],
-      [part(0, false), text(res("1", %{}))]
+      server_frame(1, 9, String.duplicate("p", 126))
     ]
 
     for frame <- broken do
@@ -382,7 +377,6 @@ defmodule Helyx.Client.Wire.ConnectionTest do
 
     messages = for n <- 1..200, do: %Message{role: :assistant, id: "a#{n}", content: calls}
     big = ServerWire.snapshot(%{snapshot() | messages: messages})
-    assert {:close, 4400} = Frame.decode(JSON.encode!(big), nil)
 
     {conn, _ref} = replies(&texts(res(&1, %{sub: "x", snapshot: big})))
     assert {:ok, %Snapshot{messages: ^messages}, "x"} = Connection.subscribe(conn, "s1")
@@ -394,17 +388,76 @@ defmodule Helyx.Client.Wire.ConnectionTest do
     assert Connection.subscribe(conn, "s1") == {:error, :closed}
     assert_receive {:DOWN, ^ref, :process, ^conn, {:shutdown, :broken}}
 
-    {_conn, _ref} = subscribed([event("x", Map.put(notice(1), :x, 10 ** 1_023))])
+    {_conn, _ref} = subscribed([event("x", Map.put(notice(1), :x, 10 ** 309))])
     assert_receive {:helyx_event, "x", %Event{seq: 1}}
 
-    {conn, ref} = subscribed([event("x", Map.put(notice(1), :x, 10 ** 1_024))])
+    {conn, ref} = subscribed([event("x", Map.put(notice(1), :x, 10 ** 310))])
     assert_receive {:DOWN, ^ref, :process, ^conn, {:shutdown, :broken}}
 
-    {conn, _ref} = replies(&text(padded_res(&1, Frame.max_frame())))
+    {conn, _ref} = replies(&text(padded_res(&1, 2 * 1_048_576)))
     assert Connection.start(conn, cwd: "/") == {:ok, "s"}
-    {conn, ref} = replies(&text(padded_res(&1, Frame.max_frame() + 1)))
-    assert Connection.start(conn, cwd: "/") == {:error, :closed}
-    assert_receive {:DOWN, ^ref, :process, ^conn, {:shutdown, :broken}}
+
+    # Reader rejects oversized headers at parse time, preserves trailing partial bytes,
+    # and keeps fragment byte counts across interleaved pings.
+    alias Helyx.Client.Wire.Reader
+
+    over_header = <<0x81, 0::1, 127::7, Frame.max_server_frame() + 1::64>>
+    assert Reader.read(Reader.new(), over_header) == :broken
+
+    small_r = Reader.new(10)
+    f1 = IO.iodata_to_binary(server_frame(1, 1, "hello"))
+    f2 = IO.iodata_to_binary(server_frame(1, 1, "world!"))
+    <<f2_head::binary-size(4), f2_tail::binary>> = f2
+    assert {:ok, [{:text, "hello"}], r1} = Reader.read(small_r, f1 <> f2_head)
+    assert r1.buffered == 4
+    assert {:ok, [{:text, "world!"}], r2} = Reader.read(r1, f2_tail)
+    assert r2.buffered == 0
+
+    frag1 = IO.iodata_to_binary(server_frame(0, 1, "123456"))
+    ping = IO.iodata_to_binary(server_frame(1, 9, "p"))
+    frag_over = IO.iodata_to_binary(server_frame(1, 0, "78901"))
+    assert {:ok, [{:ping, "p"}], r_frag} = Reader.read(small_r, frag1 <> ping)
+    assert Reader.read(r_frag, frag_over) == :broken
+
+    # Empty continuations are skipped without growing fragment state; RFC 6455 non-minimal
+    # payload lengths, invalid close codes, and non-UTF-8 close reasons are rejected.
+    empty_cont = IO.iodata_to_binary(server_frame(0, 0, ""))
+    r_empty = Enum.reduce(1..100, r_frag, fn _, r -> elem(Reader.read(r, empty_cont), 2) end)
+    assert {{[], ["123456"], 6}, 6} = r_empty.frag
+
+    assert {:ok, [{:text, "12345678"}], _} =
+             Reader.read(r_empty, IO.iodata_to_binary(server_frame(1, 0, "78")))
+
+    # IANA registered close codes 1012-1014 are accepted; invalid codes and UTF-8 are rejected.
+    for code <- [1012, 1013, 1014] do
+      close = IO.iodata_to_binary(server_frame(1, 8, <<code::16, "restart">>))
+      assert {:ok, [{:close, ^code, "restart"}], _} = Reader.read(Reader.new(), close)
+    end
+
+    # Tiny TCP reads coalesce into 64 KiB blocks rather than retaining one list cell per read.
+    big_hdr = <<0x81, 0::1, 127::7, 200_000::64>>
+    {:ok, [], r_hdr} = Reader.read(Reader.new(), big_hdr)
+    r_1b = Enum.reduce(1..131_072, r_hdr, fn _, r -> elem(Reader.read(r, "a"), 2) end)
+    assert {blocks, [], 0} = r_1b.buf
+    assert length(blocks) == 2
+
+    for bad_ws <- [
+          <<0x81, 126, 5::16, "hello">>,
+          <<0x81, 127, 100::64, :binary.copy("a", 100)::binary>>,
+          IO.iodata_to_binary(server_frame(1, 8, <<1005::16>>)),
+          IO.iodata_to_binary(server_frame(1, 8, <<999::16>>)),
+          IO.iodata_to_binary(server_frame(1, 8, <<1000::16, 0xFF>>))
+        ] do
+      assert Reader.read(Reader.new(), bad_ws) == :broken, inspect(bad_ws)
+    end
+
+    # Outbound server frames with deep tool arguments (> 64 levels) decode cleanly.
+    deep_args = Enum.reduce(1..70, 0, fn _, acc -> %{"a" => acc} end)
+    deep_call = %Message.ToolCall{id: "dc", name: "bash", arguments: deep_args}
+    deep_msg = %Message{role: :assistant, id: "da1", content: [deep_call]}
+    deep_snap = ServerWire.snapshot(%{snapshot() | messages: [deep_msg]})
+    {conn, _ref} = replies(&texts(res(&1, %{sub: "x", snapshot: deep_snap})))
+    assert {:ok, %Snapshot{messages: [^deep_msg]}, "x"} = Connection.subscribe(conn, "s1")
 
     {conn, _ref} =
       replies(fn id ->
@@ -462,7 +515,7 @@ defmodule Helyx.Client.Wire.ConnectionTest do
         send(test, {:server, :coalesce, self()})
         %{"id" => id} = client_frame(socket)
         :ok = :gen_tcp.send(socket, sub_ok(id, "x2"))
-        {1, _first_part} = client_raw(socket)
+        receive do: (:send_burst -> :ok)
         pings = for n <- 1..1_000, do: server_frame(1, 9, Integer.to_string(n))
         events = for seq <- [1_024, 2_048, 3_072], do: event("x2", notice(seq))
         :ok = :gen_tcp.send(socket, [pings | events])
@@ -472,23 +525,27 @@ defmodule Helyx.Client.Wire.ConnectionTest do
 
     {:ok, _snapshot, "x2"} = Connection.subscribe(conn2, "s1")
     assert_receive {:server, :coalesce, server2}
-    steer = Task.async(fn -> Connection.steer(conn2, "s1", String.duplicate("a", 16_777_216)) end)
+    w2 = writer(conn2)
+    :erlang.suspend_process(w2)
+    send(server2, :send_burst)
 
     for seq <- [1_024, 2_048, 3_072] do
       assert_receive {:helyx_event, "x2", %Event{seq: ^seq} = event}
       :ok = Connection.ack(conn2, "x2", event)
     end
 
+    # Sync via an observable call so all 1,000 pings and 3 acks coalesce before resuming writer.
+    assert Connection.unsubscribe(conn2, "nope") == {:error, :unknown_sub}
+    :erlang.resume_process(w2)
     send(server2, :read)
     assert_receive {:control, control}
 
-    # Either the 1,000th ping coalesced before "end" or was replaced by "end".
+    # First ping started writing before suspend; remaining 999 coalesced to "1000" (or "end").
     assert control in [
              [{:pong, "1"}, {:ack, 3_072}],
-             [{:pong, "1"}, {:ack, 3_072}, {:pong, "1000"}]
+             [{:pong, "1"}, {:ack, 3_072}, {:pong, "1000"}],
+             [{:pong, "1000"}, {:ack, 3_072}]
            ]
-
-    Task.shutdown(steer, :brutal_kill)
   end
 
   test "at most 16 requests wait for a reply or wait for the writer before returning busy" do
@@ -517,8 +574,6 @@ defmodule Helyx.Client.Wire.ConnectionTest do
         %{"id" => id, "op" => "subscribe"} = client_frame(socket)
         :gen_tcp.send(socket, sub_ok(id))
         send(test, {:writer_server, self()})
-        {1, _first_part} = client_raw(socket)
-        send(test, :writing)
 
         for _n <- 3..17,
             do: receive(do: ({:reply, id} -> :ok = :gen_tcp.send(socket, text(res(id, %{})))))
@@ -526,19 +581,31 @@ defmodule Helyx.Client.Wire.ConnectionTest do
 
     assert {:ok, %Snapshot{}, "x"} = Connection.subscribe(conn2, "s1")
     assert_receive {:writer_server, server2}
-    steer = Task.async(fn -> Connection.steer(conn2, "s1", String.duplicate("a", 16_777_216)) end)
-    assert_receive :writing
+    w2 = writer(conn2)
+    :erlang.suspend_process(w2)
+
+    sync_call = fn task ->
+      wait_until(fn ->
+        Process.info(task.pid, :current_function) == {:current_function, {:gen, :do_call, 4}}
+      end)
+
+      assert Connection.unsubscribe(conn2, "nope") == {:error, :unknown_sub}
+    end
+
+    steer = Task.async(fn -> Connection.steer(conn2, "s1", "hold") end)
+    sync_call.(steer)
 
     for n <- 3..17 do
       id = Integer.to_string(n)
       abort = Task.async(fn -> Connection.abort(conn2, "s1") end)
-      wait_until(fn -> Map.has_key?(:sys.get_state(conn2).waiting, id) end)
+      sync_call.(abort)
       send(server2, {:reply, id})
       assert Task.await(abort) == :ok
     end
 
     assert Connection.abort(conn2, "s1") == {:error, :busy}
     assert Connection.unsubscribe(conn2, "x") == {:error, :busy}
+    :erlang.resume_process(w2)
     Task.shutdown(steer, :brutal_kill)
   end
 
@@ -628,11 +695,11 @@ defmodule Helyx.Client.Wire.ConnectionTest do
   end
 
   @tag :slow
-  test "joined parts over inbound bound pass and write past send timeout closes with no code" do
+  test "server frames over inbound bound pass and write past send timeout closes with no code" do
     {conn, _ref} =
       replies(fn id ->
-        [first | rest] = id |> padded_res(@max_joined + 1) |> texts()
-        [first, server_frame(1, 9, "between") | rest]
+        <<first::binary-size(1024), rest::binary>> = JSON.encode!(padded_res(id, @max_joined + 1))
+        [server_frame(0, 1, first), server_frame(1, 9, "between"), server_frame(1, 0, rest)]
       end)
 
     assert Connection.start(conn, cwd: "/") == {:ok, "s"}

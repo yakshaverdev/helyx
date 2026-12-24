@@ -20,6 +20,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
   @idle_ms Bounds.get("idle_ms")
   @max_in_flight Bounds.get("requests_in_flight")
   @max_subscriptions Bounds.get("subscriptions")
+  @max_hello_bytes 65_536
 
   @impl true
   def init(config) do
@@ -35,7 +36,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
        phase: :hello,
        nonce: nonce,
        auth: nil,
-       parts: nil,
        out: Outbound.new(self()),
        writers: %{},
        next_sub: 0,
@@ -45,16 +45,17 @@ defmodule Helyx.Transport.WebSocket.Connection do
   end
 
   @impl true
+  def handle_in({text, opcode: :text}, %{phase: :hello} = state)
+      when byte_size(text) > @max_hello_bytes do
+    close(4413, %{state | last_in: now()})
+  end
+
   def handle_in({text, opcode: :text}, state) do
     state = %{state | last_in: now()}
 
-    case Frame.decode(text, state.parts) do
+    case Frame.decode(text) do
       {:frame, frame} -> frame(frame, state)
       {:close, code} -> close(code, state)
-      # Reject multi-part frames before auth so unauthenticated clients cannot buffer parts.
-      {tag, _} when tag in [:joined, :more] and state.phase == :hello -> close(4400, state)
-      {:joined, frame} -> frame(frame, %{state | parts: nil})
-      {:more, parts} -> {:ok, %{state | parts: parts}}
     end
   end
 
@@ -241,17 +242,17 @@ defmodule Helyx.Transport.WebSocket.Connection do
   end
 
   @impl true
-  def handle_info({:out, texts, size}, state) do
+  def handle_info({:out, text, size}, state) do
     Outbound.taken(state.out, size)
-    {:push, Enum.map(texts, &{:text, &1}), state}
+    {:push, [{:text, text}], state}
   end
 
-  def handle_info({:reply, pid, id, texts, size}, state) do
+  def handle_info({:reply, pid, id, text, size}, state) do
     Outbound.taken(state.out, size)
     state = release(state, pid)
 
     if owed?(state, pid, id),
-      do: {:push, Enum.map(texts, &{:text, &1}), replied(state, pid, id)},
+      do: {:push, [{:text, text}], replied(state, pid, id)},
       else: {:ok, state}
   end
 
@@ -378,7 +379,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp error(id, code, state), do: {:push, texts(Outbound.res(id, Outbound.error(code))), state}
 
-  defp texts(frame), do: Enum.map(Frame.encode(frame), &{:text, &1})
+  defp texts(frame), do: [{:text, Frame.encode(frame)}]
 
   # Use `{:shutdown, :closed}` rather than `:normal`; Bandit keeps `:normal` connections open.
   defp close(code, state), do: {:stop, {:shutdown, :closed}, code, state}

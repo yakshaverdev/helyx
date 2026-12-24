@@ -29,11 +29,11 @@ The plugins that ship with Helyx live in one Mix project, `plugins/bundled` (app
 
 ## Architecture
 
-One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 20; `docs/features/wire-protocol.md`). Shipped clients include the optional TUI (`plugins/tui`, via `Helyx.Client.Wire`), the Tauri v2 desktop app (`clients/desktop`), and the Expo/React Native mobile app (`clients/mobile`), with the native apps sharing `clients/rust/core` + `net` (+ `ffi` on mobile).
+One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 1; `docs/features/wire-protocol.md`). Shipped clients include the optional TUI (`plugins/tui`, via `Helyx.Client.Wire`), the Tauri v2 desktop app (`clients/desktop`), and the Expo/React Native mobile app (`clients/mobile`), with the native apps sharing `clients/rust/core` + `net` (+ `ffi` on mobile).
 
 ```text
 Clients (TUI via Helyx.Client.Wire, Tauri v2 desktop, mobile)
-  ↕ the wire: WebSocket, JSON frames (protocol 20)
+  ↕ the wire: WebSocket, JSON frames (protocol 1)
 Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
   ├── Session processes (OTP supervised)
   ├── Helyx.Store (SQLite WAL)

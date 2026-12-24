@@ -15,6 +15,7 @@ defmodule Helyx.UIBlock do
   @type t :: %{required(String.t()) => term()}
 
   @max_bytes Message.max_result_bytes()
+  @max_depth 64
   @max_result_blocks 8
   @max_keys 8
   @max_turn_blocks 72
@@ -102,45 +103,48 @@ defmodule Helyx.UIBlock do
 
   defp kind?(_kind), do: false
 
-  defp size(value) when is_binary(value) do
+  defp size(value), do: size(value, 0)
+
+  defp size(value, _depth) when is_binary(value) do
     if String.valid?(value), do: {:ok, string_bytes(value)}, else: :error
   end
 
   # Reject big integers before encoding (quadratic in digit count).
-  defp size(value) when is_integer(value) do
+  defp size(value, _depth) when is_integer(value) do
     if Message.big_integer?(value),
       do: :error,
       else: {:ok, byte_size(Integer.to_string(value))}
   end
 
-  defp size(value) when is_float(value), do: {:ok, byte_size(JSON.encode!(value))}
-  defp size(true), do: {:ok, 4}
-  defp size(false), do: {:ok, 5}
-  defp size(nil), do: {:ok, 4}
-  defp size(value) when is_list(value), do: items(value, 2, 0)
+  defp size(value, _depth) when is_float(value), do: {:ok, byte_size(JSON.encode!(value))}
+  defp size(true, _depth), do: {:ok, 4}
+  defp size(false, _depth), do: {:ok, 5}
+  defp size(nil, _depth), do: {:ok, 4}
+  defp size(_value, @max_depth), do: :error
+  defp size(value, depth) when is_list(value), do: items(value, 2, 0, depth + 1)
   # Stream map via iterator to avoid allocating a pair list.
-  defp size(value) when is_map(value) and not is_struct(value),
-    do: pairs(:maps.next(:maps.iterator(value)), 2, 0)
+  defp size(value, depth) when is_map(value) and not is_struct(value),
+    do: pairs(:maps.next(:maps.iterator(value)), 2, 0, depth + 1)
 
-  defp size(_value), do: :error
+  defp size(_value, _depth), do: :error
 
-  defp items([], acc, _comma), do: {:ok, acc}
+  defp items([], acc, _comma, _depth), do: {:ok, acc}
 
-  defp items([value | rest], acc, comma) do
-    with {:ok, bytes} <- size(value), do: items(rest, acc + comma + bytes, 1)
+  defp items([value | rest], acc, comma, depth) do
+    with {:ok, bytes} <- size(value, depth), do: items(rest, acc + comma + bytes, 1, depth)
   end
 
-  defp items(_improper_tail, _acc, _comma), do: :error
+  defp items(_improper_tail, _acc, _comma, _depth), do: :error
 
-  defp pairs(:none, acc, _comma), do: {:ok, acc}
+  defp pairs(:none, acc, _comma, _depth), do: {:ok, acc}
 
-  defp pairs({key, value, next}, acc, comma) when is_binary(key) do
-    with {:ok, key_bytes} <- size(key),
-         {:ok, bytes} <- size(value),
-         do: pairs(:maps.next(next), acc + comma + key_bytes + 1 + bytes, 1)
+  defp pairs({key, value, next}, acc, comma, depth) when is_binary(key) do
+    with {:ok, key_bytes} <- size(key, depth),
+         {:ok, bytes} <- size(value, depth),
+         do: pairs(:maps.next(next), acc + comma + key_bytes + 1 + bytes, 1, depth)
   end
 
-  defp pairs(_pairs, _acc, _comma), do: :error
+  defp pairs(_pairs, _acc, _comma, _depth), do: :error
 
   defp string_bytes(string),
     do: byte_size(string) + 2 + extra(string, :binary.matches(string, @escaped))

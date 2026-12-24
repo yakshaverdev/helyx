@@ -312,7 +312,7 @@ defmodule Helyx.Session do
   """
   @spec check_answer(term()) :: :ok | {:error, :invalid_answer}
   def check_answer(answer) do
-    case Input.json_object(answer, @max_answer_bytes) do
+    case Input.json_object(answer, @max_answer_bytes, 64) do
       :ok -> :ok
       :error -> {:error, :invalid_answer}
     end

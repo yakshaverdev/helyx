@@ -32,16 +32,14 @@ defmodule Helyx.Transport.WebSocket.WireTest do
   defp event(type, data),
     do: %Event{type: type, session_id: "s1", instance_id: "i1", turn_id: "t1", seq: 3, data: data}
 
-  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/3` `:outbound`).
+  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/2` `:outbound`).
   defp wire(value) do
-    {tag, %{"v" => decoded}} =
+    {:frame, %{"v" => decoded}} =
       %{"type" => "x", "v" => value}
       |> Frame.encode()
-      |> Enum.reduce({:more, nil}, fn chunk, {:more, parts} ->
-        Frame.decode(IO.iodata_to_binary(chunk), parts, :outbound)
-      end)
+      |> IO.iodata_to_binary()
+      |> Frame.decode(:outbound)
 
-    assert tag in [:frame, :joined]
     decoded
   end
 

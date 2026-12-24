@@ -356,15 +356,15 @@ defmodule Helyx.Transport.WebSocketSubscribeTest do
 
     :gen_tcp.close(c2)
 
-    # Decoded >64-byte string does not retain single or multi-part padded frame binary in session.
+    # Decoded >64-byte string does not retain padded frame binary in session.
     s3 = start(socket, "gated/x")
     p3 = session_pid(core, s3)
     {pad, params} = {900_000, %{"session" => s3, "text" => String.duplicate("t", 100)}}
 
     for {id, op, bytes} <- [{"p", "prompt", pad}, {"f", "follow_up", 2 * pad}] do
       req = %{"type" => "req", "id" => id, "op" => op, "params" => params}
-      texts = Frame.encode(Map.put(req, "pad", String.duplicate("p", bytes)))
-      Enum.each(texts, &Client.send_text(socket, IO.iodata_to_binary(&1)))
+      text = IO.iodata_to_binary(Frame.encode(Map.put(req, "pad", String.duplicate("p", bytes))))
+      Client.send_text(socket, text)
       assert %{"ok" => true} = Client.res(socket, id)
     end
 

@@ -17,20 +17,20 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
+/// The largest client request frame (25 MiB).
+pub const REQUEST_BYTES: usize = 26_214_400;
+
+/// The largest server frame (`server_frame_bytes` of the wire).
+pub const SERVER_FRAME_BYTES: usize = 1_611_661_312;
+
 /// Frame decode bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub frame_bytes: usize,
-    pub values: usize,
-    pub integer_chars: usize,
-    pub depth: usize,
 }
 
 pub const WIRE: Limits = Limits {
-    frame_bytes: 1_611_661_312,
-    values: 38_797_312,
-    integer_chars: 1_024,
-    depth: 64,
+    frame_bytes: SERVER_FRAME_BYTES,
 };
 
 pub fn decode(text: &str) -> Checked<Json> {
@@ -41,17 +41,35 @@ pub fn decode_within(text: &str, limits: Limits) -> Checked<Json> {
     if text.len() > limits.frame_bytes {
         return Err(Broken("frame size"));
     }
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(from_value)
+        .map_err(|_| Broken("json"))
+}
+
+/// Streaming bounded decode for caller-supplied JSON (`Operation::custom_json`):
+/// enforces byte size, total value/key count, and container nesting depth during
+/// decode so oversized payloads never allocate an unbounded tree.
+pub(crate) fn decode_bounded(
+    text: &str,
+    frame_bytes: usize,
+    max_values: usize,
+    max_depth: usize,
+) -> Checked<Json> {
+    if text.len() > frame_bytes {
+        return Err(Broken("frame size"));
+    }
     let mut budget = Budget {
-        values_left: limits.values,
-        max_depth: limits.depth,
+        values_left: max_values,
+        max_depth,
         overflow: None,
     };
     let mut de = serde_json::Deserializer::from_str(text);
-    let seed = JsonSeed {
+    match (BoundedSeed {
         budget: &mut budget,
-        depth: 1,
-    };
-    match seed.deserialize(&mut de) {
+        depth: 0,
+    })
+    .deserialize(&mut de)
+    {
         Ok(value) => {
             de.end().map_err(|_| Broken("json"))?;
             Ok(value)
@@ -76,8 +94,8 @@ impl Budget {
         Ok(())
     }
 
-    fn check_depth<E: de::Error>(&mut self, depth: usize) -> Result<(), E> {
-        if depth > self.max_depth {
+    fn enter_container<E: de::Error>(&mut self, next_depth: usize) -> Result<(), E> {
+        if next_depth > self.max_depth {
             self.overflow = Some("depth");
             return Err(E::custom("depth"));
         }
@@ -85,30 +103,29 @@ impl Budget {
     }
 }
 
-struct JsonSeed<'a> {
+struct BoundedSeed<'a> {
     budget: &'a mut Budget,
     depth: usize,
 }
 
-impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
+impl<'de> DeserializeSeed<'de> for BoundedSeed<'_> {
     type Value = Json;
 
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
-        self.budget.check_depth(self.depth)?;
         self.budget.take_value()?;
-        deserializer.deserialize_any(JsonVisitor {
+        deserializer.deserialize_any(BoundedVisitor {
             budget: self.budget,
             depth: self.depth,
         })
     }
 }
 
-struct JsonVisitor<'a> {
+struct BoundedVisitor<'a> {
     budget: &'a mut Budget,
     depth: usize,
 }
 
-impl<'de> Visitor<'de> for JsonVisitor<'_> {
+impl<'de> Visitor<'de> for BoundedVisitor<'_> {
     type Value = Json;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -146,10 +163,12 @@ impl<'de> Visitor<'de> for JsonVisitor<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        let next = self.depth + 1;
+        self.budget.enter_container(next)?;
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(JsonSeed {
+        while let Some(item) = seq.next_element_seed(BoundedSeed {
             budget: self.budget,
-            depth: self.depth + 1,
+            depth: next,
         })? {
             items.push(item);
         }
@@ -157,17 +176,31 @@ impl<'de> Visitor<'de> for JsonVisitor<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        let next = self.depth + 1;
+        self.budget.enter_container(next)?;
         let mut pairs = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
-            // Each object key counts as one value, matching the server bound.
             self.budget.take_value()?;
-            let value = map.next_value_seed(JsonSeed {
+            let value = map.next_value_seed(BoundedSeed {
                 budget: self.budget,
-                depth: self.depth + 1,
+                depth: next,
             })?;
             pairs.insert(key, value);
         }
         Ok(Json::Object(pairs.into_iter().collect()))
+    }
+}
+
+fn from_value(value: serde_json::Value) -> Json {
+    match value {
+        serde_json::Value::Null => Json::Null,
+        serde_json::Value::Bool(b) => Json::Bool(b),
+        serde_json::Value::Number(n) => Json::Number(n.to_string()),
+        serde_json::Value::String(s) => Json::String(s),
+        serde_json::Value::Array(items) => Json::Array(items.into_iter().map(from_value).collect()),
+        serde_json::Value::Object(pairs) => {
+            Json::Object(pairs.into_iter().map(|(k, v)| (k, from_value(v))).collect())
+        }
     }
 }
 

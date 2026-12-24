@@ -11,7 +11,7 @@ use helyx_client_core::frame::{
     SearchHit, StartedWorktree, Worktree,
 };
 use helyx_client_core::handshake::Credential;
-use helyx_client_core::json::{self, Json, decode};
+use helyx_client_core::json::{self, Json, REQUEST_BYTES, decode};
 use helyx_client_core::operation::{
     DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_ASIDE_BYTES,
     MAX_AUDIO_BASE64_BYTES, MAX_CUSTOM_DEADLINE, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT,
@@ -19,13 +19,12 @@ use helyx_client_core::operation::{
     MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
     PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
 };
-use helyx_client_core::parts::REQUEST_BYTES;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 const CHALLENGE: &str =
     r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
-const WELCOME: &str = r#"{"type":"welcome","protocol":20}"#;
+const WELCOME: &str = r#"{"type":"welcome","protocol":1}"#;
 
 /// Decoded outbound frames among `outputs`.
 fn sent(outputs: &[Output]) -> Vec<Json> {
@@ -1154,11 +1153,31 @@ fn custom_op_names_and_param_bounds_are_checked() {
     let nan = Json::Object(vec![("n".into(), Json::Number("NaN".into()))]);
     assert_eq!(c("x.y", nan), Err(Invalid::ParamsNotJson));
 
-    // Depth counts the outer params object; value count includes object, key, array, and items.
+    // Depth counts containers only (outer params object included); value count includes keys/items.
     assert!(c("x.y", nested_object(MAX_PARAMS_DEPTH)).is_ok());
     assert_eq!(
         c("x.y", nested_object(MAX_PARAMS_DEPTH + 1)),
         Err(Invalid::ParamsTooLarge)
+    );
+    // 63 nested containers with a scalar leaf fit; 64 nested containers with a scalar leaf do not.
+    let deep_scalar_ok = format!(
+        "{}0{}",
+        r#"{"k":"#.repeat(MAX_PARAMS_DEPTH),
+        "}".repeat(MAX_PARAMS_DEPTH)
+    );
+    let deep_scalar_over = format!(
+        "{}0{}",
+        r#"{"k":"#.repeat(MAX_PARAMS_DEPTH + 1),
+        "}".repeat(MAX_PARAMS_DEPTH + 1)
+    );
+    assert!(cj(&deep_scalar_ok).is_ok());
+    assert_eq!(cj(&deep_scalar_over), Err(Invalid::ParamsTooLarge));
+
+    // Ask answers cap container nesting at 64 (`Helyx.Session.check_answer/1`).
+    assert!(Operation::answer("s1", "a1", nested_object(64)).is_ok());
+    assert_eq!(
+        Operation::answer("s1", "a1", nested_object(65)),
+        Err(Invalid::AnswerTooDeep)
     );
     let items = |n: usize| Json::Object(vec![("k".into(), Json::Array(vec![Json::Null; n]))]);
     assert!(c("x.y", items(MAX_PARAMS_VALUES - 3)).is_ok());

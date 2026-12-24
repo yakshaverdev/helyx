@@ -172,19 +172,23 @@ defmodule Helyx.Client.Wire.Connection do
   end
 
   @impl true
-  def init({owner, socket, ws}) do
+  def init({owner, socket, {ws, %Reader{} = reader}}),
+    do: init_state(owner, socket, ws, reader)
+
+  def init({owner, socket, ws}),
+    do: init_state(owner, socket, ws, Reader.new())
+
+  defp init_state(owner, socket, ws, reader) do
     {:ok,
      %{
        owner: owner,
        monitor: Process.monitor(owner),
        socket: socket,
        writer: Writer.start_link(socket, ws),
-       ws: ws,
-       pending: 0,
+       reader: reader,
        unwritten: 0,
        control: :idle,
        pong: nil,
-       parts: nil,
        next: 1,
        waiting: %{},
        replays: MapSet.new(),
@@ -226,12 +230,12 @@ defmodule Helyx.Client.Wire.Connection do
   def handle_info(:read, state), do: active(state)
 
   def handle_info({:tcp, socket, data}, %{socket: socket} = state) do
-    case Reader.read(state.ws, data, state.pending) do
-      {:ok, messages, ws, pending} ->
-        messages(messages, %{state | ws: ws, pending: pending})
+    case Reader.read(state.reader, data) do
+      {:ok, messages, reader} ->
+        messages(messages, %{state | reader: reader})
 
-      {:partial, messages, ws} ->
-        messages(messages ++ [:broken], %{state | ws: ws, pending: 0})
+      {:partial, messages, reader} ->
+        messages(messages ++ [:broken], %{state | reader: reader})
 
       :broken ->
         broken(state)
@@ -292,10 +296,9 @@ defmodule Helyx.Client.Wire.Connection do
   defp message(:broken, state), do: broken(state)
 
   defp message({:text, text}, state) do
-    case Frame.decode(text, state.parts, :outbound) do
-      {:more, parts} -> {:noreply, %{state | parts: parts}}
+    case Frame.decode(text, :outbound) do
+      {:frame, frame} -> frame(frame, state)
       {:close, _code} -> broken(state)
-      {_whole, frame} -> frame(frame, %{state | parts: nil})
     end
   end
 
