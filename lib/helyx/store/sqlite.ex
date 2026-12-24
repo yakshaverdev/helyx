@@ -4,6 +4,9 @@ defmodule Helyx.Store.Sqlite do
   alias Exqlite.Sqlite3
 
   @schema_version 1
+  @core_tables ~w(sessions session_entries session_search)
+  @meta_table_list [["table", 2, 0, 1]]
+  @meta_table_info [["component", "TEXT", 1, 1], ["version", "INTEGER", 1, 0]]
   @busy_ms 5_000
   @sidecars ["-wal", "-shm", "-journal"]
 
@@ -19,6 +22,11 @@ defmodule Helyx.Store.Sqlite do
   """
 
   @schema_sql """
+  CREATE TABLE IF NOT EXISTS _helyx_meta (
+    component TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+  ) STRICT;
+
   CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
     cwd TEXT,
@@ -66,7 +74,7 @@ defmodule Helyx.Store.Sqlite do
     DELETE FROM session_search WHERE rowid = OLD.seq;
   END;
 
-  PRAGMA user_version = 1;
+  INSERT INTO _helyx_meta (component, version) VALUES ('core', #{@schema_version});
   """
 
   @stmt_specs [
@@ -239,46 +247,128 @@ defmodule Helyx.Store.Sqlite do
   defp restrict_dir(_dir, error), do: error
 
   defp open_and_init(path) do
-    with :ok <- prepare_file(path),
+    with {:ok, readonly?} <- prepare_private_file(path),
          {:ok, db} <- Sqlite3.open(path) do
-      case init_db(db, path) do
+      init_db(db, path, readonly?)
+    end
+  end
+
+  defp init_db(db, path, readonly?) do
+    with :ok <- Sqlite3.execute(db, @init_pragmas),
+         {:ok, status} <- check_core_schema(db, in_tx?: false),
+         {:ok, restored?} <- restrict_db_files(path),
+         {:ok, db} <- maybe_reopen(db, path, readonly? or restored?) do
+      finish_init(db, path, status)
+    else
+      {:error, reason} ->
+        _ = Sqlite3.close(db)
+        {:error, reason}
+    end
+  end
+
+  defp maybe_reopen(db, _path, false), do: {:ok, db}
+
+  defp maybe_reopen(db, path, true) do
+    _ = Sqlite3.close(db)
+
+    with {:ok, fresh} <- Sqlite3.open(path) do
+      case Sqlite3.execute(fresh, @init_pragmas) do
         :ok ->
-          {:ok, db}
+          {:ok, fresh}
 
         {:error, reason} ->
-          _ = Sqlite3.close(db)
+          _ = Sqlite3.close(fresh)
           {:error, reason}
       end
     end
   end
 
-  defp init_db(db, path) do
-    with :ok <- Sqlite3.execute(db, @init_pragmas),
-         {:ok, version} <- check_version(db),
-         :ok <- set_wal(db),
+  defp finish_init(db, path, status) do
+    with :ok <- set_wal(db),
          :ok <- Sqlite3.execute(db, "PRAGMA synchronous = NORMAL;"),
-         :ok <- ensure_schema(db, version) do
-      restrict_db_files(path)
+         :ok <- ensure_schema(db, status),
+         {:ok, _} <- restrict_db_files(path) do
+      {:ok, db}
+    else
+      {:error, reason} ->
+        _ = Sqlite3.close(db)
+        {:error, reason}
     end
   end
 
-  defp check_version(db) do
-    case query_all(
-           db,
-           "SELECT user_version, (SELECT count(*) FROM sqlite_schema), " <>
-             "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'sessions') " <>
-             "FROM pragma_user_version",
-           []
-         ) do
-      {:ok, [[0, 0, _]]} -> {:ok, 0}
-      {:ok, [[@schema_version, _, 1]]} -> {:ok, @schema_version}
-      {:ok, [[version, _, _]]} -> {:error, {:unknown_version, version}}
+  defp check_core_schema(db, opts) do
+    case check_component_schema(db, "core", @core_tables, @schema_version, opts) do
+      {:error, {:version, n}} -> {:error, {:unknown_version, n}}
+      other -> other
+    end
+  end
+
+  @doc false
+  def check_component_schema(db, component, required_tables, expected_version, opts \\ []) do
+    check = fn -> do_check_component_schema(db, component, required_tables, expected_version) end
+    if Keyword.get(opts, :in_tx?, false), do: check.(), else: read_transaction(db, check)
+  end
+
+  defp do_check_component_schema(db, component, required_tables, expected_version) do
+    placeholders = Enum.map_join(1..length(required_tables), ", ", &"?#{&1}")
+
+    sql =
+      "SELECT user_version, (SELECT count(*) FROM sqlite_schema), " <>
+        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '_helyx_meta'), " <>
+        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN (#{placeholders})) " <>
+        "FROM pragma_user_version"
+
+    case query_all(db, sql, required_tables) do
+      {:ok, [[0, 0, 0, 0]]} ->
+        {:ok, :init}
+
+      {:ok, [[0, _, 1, present]]} ->
+        check_meta_component(db, component, present, length(required_tables), expected_version)
+
+      {:ok, [[version, _, _, _]]} ->
+        {:error, {:version, version}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp check_meta_component(db, component, present, required, expected_version) do
+    with :ok <- valid_meta_table(db),
+         {:ok, rows} <-
+           query_all(db, "SELECT version FROM _helyx_meta WHERE component = ?1", [component]) do
+      case rows do
+        [[version]] when version == expected_version and present == required -> {:ok, :ready}
+        [[version]] -> {:error, {:version, version}}
+        [] when present == 0 -> {:ok, :init}
+        _ -> {:error, {:version, 0}}
+      end
+    end
+  end
+
+  defp valid_meta_table(db) do
+    with {:ok, @meta_table_list} <-
+           query_all(
+             db,
+             "SELECT type, ncol, wr, strict FROM pragma_table_list('_helyx_meta')",
+             []
+           ),
+         {:ok, @meta_table_info} <-
+           query_all(
+             db,
+             ~s|SELECT name, type, "notnull", pk FROM pragma_table_info('_helyx_meta') ORDER BY cid|,
+             []
+           ) do
+      :ok
+    else
+      {:ok, _other} -> {:error, {:version, 0}}
       {:error, _} = error -> error
     end
   end
 
   # SQLite can return BUSY immediately when concurrent connections switch to WAL mode.
-  defp set_wal(db), do: set_wal(db, System.monotonic_time(:millisecond) + @busy_ms)
+  @doc false
+  def set_wal(db), do: set_wal(db, System.monotonic_time(:millisecond) + @busy_ms)
 
   defp set_wal(db, deadline) do
     case Sqlite3.execute(db, "PRAGMA journal_mode = WAL;") do
@@ -295,27 +385,47 @@ defmodule Helyx.Store.Sqlite do
     end
   end
 
-  defp busy_error?(:busy), do: true
+  @doc false
+  def busy_error?(:busy), do: true
 
-  defp busy_error?(reason) when is_binary(reason),
+  def busy_error?(reason) when is_binary(reason),
     do: String.contains?(reason, "database is locked") or String.contains?(reason, "busy")
 
-  defp busy_error?(_reason), do: false
+  def busy_error?(_reason), do: false
 
-  defp prepare_file(path) when path in [":memory:", ""], do: :ok
+  @doc false
+  def prepare_private_file(path) when path in [":memory:", ""], do: {:ok, false}
 
-  defp prepare_file(path) do
-    with :ok <- restrict_db_files(path) do
+  def prepare_private_file(path) do
+    with {:ok, readonly?} <- check_db_files(path) do
       case File.lstat(path) do
-        {:ok, %File.Stat{type: :regular}} -> :ok
-        {:error, :enoent} -> create_private_file(path)
+        {:ok, %File.Stat{type: :regular}} -> {:ok, readonly?}
+        {:error, :enoent} -> create_private_file(path, readonly?)
         {:ok, _other} -> {:error, :not_regular}
         {:error, reason} -> {:error, reason}
       end
     end
   end
 
-  defp create_private_file(path) do
+  defp check_db_files(path) do
+    Enum.reduce_while(["" | @sidecars], {:ok, false}, fn suffix, {:ok, readonly?} ->
+      case File.lstat(path <> suffix) do
+        {:ok, %File.Stat{type: :regular, mode: mode}} ->
+          {:cont, {:ok, readonly? or Bitwise.band(mode, 0o200) == 0}}
+
+        {:error, :enoent} ->
+          {:cont, {:ok, readonly?}}
+
+        {:ok, _other} ->
+          {:halt, {:error, :not_regular}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp create_private_file(path, readonly?) do
     parent = Path.dirname(path)
     token = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
     tmp_dir = Path.join(parent, ".helyx-init-" <> token)
@@ -328,8 +438,8 @@ defmodule Helyx.Store.Sqlite do
              :ok <- File.touch(tmp_file),
              :ok <- File.chmod(tmp_file, 0o600) do
           case File.ln(tmp_file, path) do
-            :ok -> :ok
-            {:error, :eexist} -> restrict_path(path)
+            :ok -> {:ok, readonly?}
+            {:error, :eexist} -> check_db_files(path)
             {:error, reason} -> {:error, reason}
           end
         end
@@ -340,12 +450,13 @@ defmodule Helyx.Store.Sqlite do
     end
   end
 
-  defp restrict_db_files(path) when path in [":memory:", ""], do: :ok
+  @doc false
+  def restrict_db_files(path) when path in [":memory:", ""], do: {:ok, false}
 
-  defp restrict_db_files(path) do
-    Enum.reduce_while(["" | @sidecars], :ok, fn suffix, :ok ->
+  def restrict_db_files(path) do
+    Enum.reduce_while(["" | @sidecars], {:ok, false}, fn suffix, {:ok, reopen?} ->
       case restrict_path(path <> suffix) do
-        :ok -> {:cont, :ok}
+        {:ok, restored_write?} -> {:cont, {:ok, reopen? or restored_write?}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
@@ -354,26 +465,33 @@ defmodule Helyx.Store.Sqlite do
   defp restrict_path(path) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :regular, mode: mode}} ->
-        if Bitwise.band(mode, 0o077) == 0, do: :ok, else: File.chmod(path, 0o600)
+        ensure_mode(path, Bitwise.band(mode, 0o777))
 
       {:ok, _other} ->
         {:error, :not_regular}
 
       {:error, :enoent} ->
-        :ok
+        {:ok, false}
 
       {:error, reason} ->
         {:error, reason}
     end
   end
 
-  defp ensure_schema(_db, @schema_version), do: :ok
+  defp ensure_mode(_path, 0o600), do: {:ok, false}
 
-  defp ensure_schema(db, 0) do
+  defp ensure_mode(path, perms) do
+    with :ok <- File.chmod(path, 0o600),
+         do: {:ok, Bitwise.band(perms, 0o200) == 0}
+  end
+
+  defp ensure_schema(_db, :ready), do: :ok
+
+  defp ensure_schema(db, :init) do
     transaction(db, fn ->
-      case check_version(db) do
-        {:ok, 0} -> Sqlite3.execute(db, @schema_sql)
-        {:ok, @schema_version} -> :ok
+      case check_core_schema(db, in_tx?: true) do
+        {:ok, :init} -> Sqlite3.execute(db, @schema_sql)
+        {:ok, :ready} -> :ok
         {:error, _} = error -> error
       end
     end)

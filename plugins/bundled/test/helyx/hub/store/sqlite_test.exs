@@ -31,7 +31,10 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
   defp check_v1(path, fun) do
     {:ok, db} = SQLite.open(path: path)
-    assert Query.one(db, "PRAGMA user_version", []) == {:ok, [1]}
+
+    assert Query.one(db, "SELECT version FROM _helyx_meta WHERE component = 'hub'", []) ==
+             {:ok, [1]}
+
     fun.(db)
     :ok = SQLite.close(db)
   end
@@ -73,12 +76,25 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert SQLite.users(mem) == {:ok, []}
     :ok = SQLite.close(mem)
 
-    # Unknown schema versions and non-empty version-0 databases refuse to open.
+    # Unknown schema versions and unrecognized databases refuse to open.
     bad = Path.join(dir, "bad.db")
     {:ok, raw} = Exqlite.Sqlite3.open(bad)
     :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 2")
     :ok = Exqlite.Sqlite3.close(raw)
     assert SQLite.open(path: bad) == {:error, {:store_version, 2}}
+
+    bad_meta = Path.join(dir, "bad_meta.db")
+    {:ok, mraw} = Exqlite.Sqlite3.open(bad_meta)
+
+    :ok =
+      Exqlite.Sqlite3.execute(
+        mraw,
+        "CREATE TABLE _helyx_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT;" <>
+          "INSERT INTO _helyx_meta (component, version) VALUES ('hub', 99)"
+      )
+
+    :ok = Exqlite.Sqlite3.close(mraw)
+    assert SQLite.open(path: bad_meta) == {:error, {:store_version, 99}}
 
     foreign = Path.join(dir, "foreign.db")
     {:ok, fraw} = Exqlite.Sqlite3.open(foreign)
@@ -86,23 +102,112 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = Exqlite.Sqlite3.close(fraw)
     assert SQLite.open(path: foreign) == {:error, {:store_version, 0}}
 
-    # Version-1 database from another schema (e.g. Core `helyx.db`) is refused.
-    core_db = Path.join(dir, "core.db")
-    {:ok, craw} = Exqlite.Sqlite3.open(core_db)
+    # Legacy PRAGMA user_version database without `_helyx_meta` is refused.
+    legacy = Path.join(dir, "legacy.db")
+    {:ok, lraw} = Exqlite.Sqlite3.open(legacy)
 
     :ok =
-      Exqlite.Sqlite3.execute(craw, "CREATE TABLE sessions (id TEXT); PRAGMA user_version = 1")
+      Exqlite.Sqlite3.execute(lraw, "CREATE TABLE sessions (id TEXT); PRAGMA user_version = 1")
 
-    :ok = Exqlite.Sqlite3.close(craw)
-    assert SQLite.open(path: core_db) == {:error, {:store_version, 1}}
+    :ok = Exqlite.Sqlite3.close(lraw)
+    assert SQLite.open(path: legacy) == {:error, {:store_version, 1}}
+
+    # Malformed non-STRICT `_helyx_meta` is refused without crashing.
+    malformed = Path.join(dir, "malformed_meta.db")
+    {:ok, mal_raw} = Exqlite.Sqlite3.open(malformed)
+
+    :ok =
+      Exqlite.Sqlite3.execute(
+        mal_raw,
+        "CREATE TABLE _helyx_meta (component, version); CREATE TABLE other (x INTEGER);"
+      )
+
+    :ok = Exqlite.Sqlite3.close(mal_raw)
+    assert SQLite.open(path: malformed) == {:error, {:store_version, 0}}
+
+    # Incomplete Hub schema (e.g. missing `tokens`) is refused.
+    incomplete = Path.join(dir, "incomplete.db")
+    {:ok, idb} = SQLite.open(path: incomplete)
+    :ok = Exqlite.Sqlite3.execute(idb.db, "DROP TABLE tokens")
+    :ok = SQLite.close(idb)
+    assert SQLite.open(path: incomplete) == {:error, {:store_version, 1}}
+
+    # Non-regular sidecar (e.g. directory at `-shm`) is refused without altering its mode.
+    bad_sidecar = Path.join(dir, "sidecar.db")
+    File.mkdir!(bad_sidecar <> "-shm")
+    File.chmod!(bad_sidecar <> "-shm", 0o750)
+    assert SQLite.open(path: bad_sidecar) == {:error, {:invalid_option, :path}}
+    assert mode(bad_sidecar <> "-shm") == 0o750
+
+    # Read-only valid Hub DB (even opened concurrently) and read-only WAL recover to writable 0600.
+    File.chmod!(path, 0o444)
+
+    ro_results =
+      1..4
+      |> Enum.map(fn _ -> Task.async(fn -> SQLite.open(path: path) end) end)
+      |> Task.await_many(10_000)
+
+    assert mode(path) == 0o600
+    assert Enum.all?(ro_results, &match?({:ok, _}, &1)), inspect(ro_results)
+
+    for {{:ok, ro_db}, idx} <- Enum.with_index(ro_results) do
+      assert :ok = SQLite.add_user(ro_db, user("ro#{idx}"), 64, :infinity)
+      :ok = SQLite.close(ro_db)
+    end
+
+    File.write!(path <> "-wal", "")
+    File.chmod!(path <> "-wal", 0o444)
+    {:ok, wal_db} = SQLite.open(path: path)
+    assert mode(path <> "-wal") == 0o600
+    assert :ok = SQLite.add_user(wal_db, user("wal"), 64, :infinity)
+    :ok = SQLite.close(wal_db)
   end
 
-  test "concurrent opens on a brand-new path all succeed", %{tmp_dir: dir} do
-    path = Path.join(dir, "concurrent.db")
-    tasks = Enum.map(1..8, fn _ -> Task.async(fn -> SQLite.open(path: path) end) end)
-    results = Task.await_many(tasks, 10_000)
-    assert Enum.all?(results, &match?({:ok, _}, &1)), inspect(results)
-    for {:ok, db} <- results, do: :ok = SQLite.close(db)
+  test "concurrent Core and Hub opens on a brand-new shared helyx.db all succeed", %{tmp_dir: dir} do
+    path = Path.join(dir, "helyx.db")
+
+    hub_tasks = Enum.map(1..4, fn _ -> Task.async(fn -> {:hub, SQLite.open(path: path)} end) end)
+
+    core_tasks =
+      Enum.map(1..4, fn _ ->
+        Task.async(fn -> {:core, Helyx.Store.Sqlite.open_and_prepare(path)} end)
+      end)
+
+    results = Task.await_many(hub_tasks ++ core_tasks, 10_000)
+
+    for result <- results do
+      case result do
+        {:hub, {:ok, db}} ->
+          assert {:ok, _} = SQLite.users(db)
+          :ok = SQLite.close(db)
+
+        {:core, {:ok, db, stmts}} ->
+          :ok = Helyx.Store.Sqlite.release_and_close(db, stmts)
+
+        other ->
+          flunk("unexpected open result: #{inspect(other)}")
+      end
+    end
+
+    {:ok, db} = SQLite.open(path: path)
+
+    assert Query.all(db, "SELECT component, version FROM _helyx_meta ORDER BY component", []) ==
+             {:ok, [["core", 1], ["hub", 1]]}
+
+    :ok = SQLite.close(db)
+
+    # Core-first followed by 8 concurrent Hub opens never hits a split-snapshot version error.
+    core_first = Path.join(dir, "core_first.db")
+    {:ok, cdb, cstmts} = Helyx.Store.Sqlite.open_and_prepare(core_first)
+    :ok = Helyx.Store.Sqlite.release_and_close(cdb, cstmts)
+
+    hub_results =
+      1..8
+      |> Enum.map(fn _ -> Task.async(fn -> SQLite.open(path: core_first) end) end)
+      |> Task.await_many(10_000)
+
+    assert Enum.all?(hub_results, &match?({:ok, _}, &1)), inspect(hub_results)
+    for {:ok, hdb} <- hub_results, do: :ok = SQLite.close(hdb)
   end
 
   test "expired deadlines roll back writes and failed queries return :failed" do

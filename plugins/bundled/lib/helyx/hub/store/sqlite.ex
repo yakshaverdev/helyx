@@ -5,14 +5,15 @@ defmodule Helyx.Hub.Store.SQLite do
 
   alias Exqlite.Sqlite3
   alias Helyx.Hub.Store.SQLite.{Projects, Records, Schedules, Schema, Subscriptions, Tables}
+  alias Helyx.Store.Sqlite, as: CoreSqlite
 
   @version Schema.version()
+  @hub_tables ~w(users tokens projects records labels subscriptions peers schedules)
 
   @users Tables.select_sql(:users)
   @tokens Tables.select_sql(:tokens)
 
   @busy_ms 5_000
-  @sidecars ["-wal", "-shm", "-journal"]
 
   def open(opts) do
     case Keyword.get(opts, :path) do
@@ -35,49 +36,73 @@ defmodule Helyx.Hub.Store.SQLite do
   end
 
   defp open_file(path) do
-    with :ok <- prepare_path(path),
+    with {:ok, readonly?} <- prepare_path(path),
          {:ok, db} <- open_connection(path),
-         {:ok, db} <-
-           started(db, [
-             &exec(&1, "PRAGMA busy_timeout = #{@busy_ms}"),
-             &exec(&1, "PRAGMA foreign_keys = ON"),
-             &version/1,
-             fn _db -> own_files(path) end,
-             &wal/1,
-             &exec(&1, "PRAGMA synchronous = NORMAL"),
-             &schema/1
-           ]) do
+         {:ok, db} <- init_file(db, path, readonly?) do
       {:ok, %{db: db}}
     end
   end
 
+  defp init_file(db, path, readonly?) do
+    with :ok <- apply_pragmas(db),
+         {:ok, status} <- check_schema(db, in_tx?: false),
+         {:ok, restored?} <- own_files(path),
+         {:ok, db} <- maybe_reopen(db, path, readonly? or restored?) do
+      finish_file(db, path, status)
+    else
+      {:error, _} = error ->
+        :ok = Sqlite3.close(db)
+        error
+    end
+  end
+
+  defp maybe_reopen(db, _path, false), do: {:ok, db}
+
+  defp maybe_reopen(db, path, true) do
+    :ok = Sqlite3.close(db)
+
+    with {:ok, fresh} <- open_connection(path) do
+      case apply_pragmas(fresh) do
+        :ok ->
+          {:ok, fresh}
+
+        {:error, _} = error ->
+          :ok = Sqlite3.close(fresh)
+          error
+      end
+    end
+  end
+
+  defp finish_file(db, path, status) do
+    with :ok <- wal(db),
+         :ok <- exec(db, "PRAGMA synchronous = NORMAL"),
+         :ok <- ensure_schema(db, status),
+         {:ok, _} <- own_files(path) do
+      {:ok, db}
+    else
+      {:error, _} = error ->
+        :ok = Sqlite3.close(db)
+        error
+    end
+  end
+
+  defp apply_pragmas(db) do
+    with :ok <- exec(db, "PRAGMA busy_timeout = #{@busy_ms}"),
+         do: exec(db, "PRAGMA foreign_keys = ON")
+  end
+
   defp prepare_path(path) do
-    case File.lstat(path) do
-      {:ok, %File.Stat{type: :regular}} ->
-        :ok
-
-      {:error, :enoent} ->
-        with :ok <- File.mkdir_p(Path.dirname(path)),
-             :ok <- File.touch(path),
-             :ok <- File.chmod(path, 0o600) do
-          :ok
-        else
-          _ -> {:error, {:invalid_option, :path}}
-        end
-
-      _ ->
-        {:error, {:invalid_option, :path}}
+    case CoreSqlite.prepare_private_file(path) do
+      {:ok, readonly?} -> {:ok, readonly?}
+      {:error, _} -> {:error, {:invalid_option, :path}}
     end
   end
 
   defp own_files(path) do
-    Enum.reduce_while(["" | @sidecars], :ok, fn suffix, :ok ->
-      case File.chmod(path <> suffix, 0o600) do
-        :ok -> {:cont, :ok}
-        {:error, :enoent} -> {:cont, :ok}
-        {:error, _} -> {:halt, {:error, {:invalid_option, :path}}}
-      end
-    end)
+    case CoreSqlite.restrict_db_files(path) do
+      {:ok, reopen?} -> {:ok, reopen?}
+      {:error, _} -> {:error, {:invalid_option, :path}}
+    end
   end
 
   defp open_connection(path) do
@@ -105,67 +130,38 @@ defmodule Helyx.Hub.Store.SQLite do
     end
   end
 
-  # SQLite can return BUSY immediately when two new connections switch
-  # journal mode. Retry that step only, within the normal busy timeout.
-  defp wal(db), do: wal(db, System.monotonic_time(:millisecond) + @busy_ms)
-
-  defp wal(db, deadline) do
-    case exec(db, "PRAGMA journal_mode = WAL") do
-      {:error, :busy} = error ->
-        if System.monotonic_time(:millisecond) < deadline do
-          Process.sleep(10)
-          wal(db, deadline)
-        else
-          error
-        end
-
-      result ->
-        result
-    end
-  end
-
-  defp version(db) do
-    case schema_state(db) do
-      {:ok, [0, 0, _]} -> :ok
-      {:ok, [@version, _, 1]} -> :ok
-      {:ok, [n, _, _]} -> {:error, {:store_version, n}}
-      {:error, _} = error -> error
+  defp wal(db) do
+    case CoreSqlite.set_wal(db) do
+      :ok -> :ok
+      {:error, reason} -> {:error, sqlite_error(reason)}
     end
   end
 
   defp schema(db) do
-    case schema_state(db) do
-      {:ok, [@version, _, 1]} -> :ok
-      {:ok, [0, 0, _]} -> transaction(db, :infinity, fn -> init_schema(db) end)
-      {:ok, [n, _, _]} -> {:error, {:store_version, n}}
-      {:error, _} = error -> error
-    end
+    with {:ok, status} <- check_schema(db, in_tx?: false),
+         do: ensure_schema(db, status)
   end
+
+  defp ensure_schema(_db, :ready), do: :ok
+  defp ensure_schema(db, :init), do: transaction(db, :infinity, fn -> init_schema(db) end)
 
   defp init_schema(db) do
-    case schema_state(db) do
-      {:ok, [0, 0, _]} -> create_schema(db)
-      {:ok, [@version, _, 1]} -> :ok
-      {:ok, [n, _, _]} -> {:error, {:store_version, n}}
+    case check_schema(db, in_tx?: true) do
+      {:ok, :init} -> exec(db, Schema.sql())
+      {:ok, :ready} -> :ok
       {:error, _} = error -> error
     end
   end
 
-  defp schema_state(db) do
-    one(
-      db,
-      "SELECT user_version, (SELECT count(*) FROM sqlite_schema), " <>
-        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'users') " <>
-        "FROM pragma_user_version",
-      []
-    )
+  defp check_schema(db, opts) do
+    case CoreSqlite.check_component_schema(db, "hub", @hub_tables, @version, opts) do
+      {:ok, status} -> {:ok, status}
+      {:error, {:version, n}} -> {:error, {:store_version, n}}
+      {:error, reason} -> {:error, sqlite_error(reason)}
+    end
   end
 
-  defp create_schema(db) do
-    with :ok <- exec(db, Schema.sql()), do: set_version(db)
-  end
-
-  defp set_version(db), do: exec(db, "PRAGMA user_version = #{@version}")
+  defp sqlite_error(reason), do: if(CoreSqlite.busy_error?(reason), do: :busy, else: :failed)
 
   def close(%{db: db}) do
     :ok = Sqlite3.close(db)

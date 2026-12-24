@@ -91,11 +91,11 @@ User stories:
 
 9. **The store.** `Helyx.Hub.Store.SQLite` is Hub's SQLite store, backed by `exqlite` in standard WAL mode (`journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`). The Hub process is the only caller of the store, so cap checks and inserts run atomically in one process:
 
-   - **Under `helyx serve`**: `<data folder>/hub.db`, where the data folder is the `:sessions_dir` of Core. The server lock (`server.lock`) makes one server per data folder (`serve.md`, decision 4).
-   - **Outside `helyx serve`** (a product that starts Hub itself): the option `:path`, default `<sessions_dir>/hub.db`. File stores require a regular file (or missing path, created with mode `0600`) and enforce mode `0600` on the DB file and any existing `-wal`, `-shm`, or `-journal` sidecars; non-regular paths fail with `{:error, {:invalid_option, :path}}`. Standard SQLite WAL + `busy_timeout = 5000` handles concurrency without a separate Perl `flock` daemon or `locking_mode = EXCLUSIVE` dance.
+   - **Under `helyx serve`**: `<data folder>/helyx.db`, shared with Core (`:sessions_dir`). The server lock (`server.lock`) makes one server per data folder (`serve.md`, decision 4).
+   - **Outside `helyx serve`** (a product that starts Hub itself): the option `:path`, default `<sessions_dir>/helyx.db`. File stores require a regular file (or missing path, created with mode `0600`) and enforce mode `0600` on the DB file and any existing `-wal`, `-shm`, or `-journal` sidecars; non-regular paths fail with `{:error, {:invalid_option, :path}}`. Standard SQLite WAL + `busy_timeout = 5000` handles concurrency without a separate Perl `flock` daemon or `locking_mode = EXCLUSIVE` dance.
    - **A Core with no data folder** (`:sessions_dir` nil, and no `:path`): the store is an in-memory SQLite database (`:memory:`), which ends with the Hub process. A product that wants lasting users passes `:path`.
 
-   The schema version is stored in `PRAGMA user_version` (`1`), and unknown versions stop startup with `{:error, {:store_version, n}}`.
+   Component schema versions are stored in `_helyx_meta` (`component = 'hub'`, `version = 1`), so Core and Hub share `helyx.db` safely in any startup order. Unknown versions or unrecognized databases stop startup with `{:error, {:store_version, n}}`.
 
 10. **Routing.** A Hub serves one Core, its option `:core`, and every session id routes to that Core. A product with several Cores in one node starts one Hub and one transport for each, each Hub with its own store: two Cores can hold one id with two instances (`CONTEXT.md`, "Session instance"), and one record over two instances would give one owner to two sessions. A client reaches one Core through the transport that it connects to. The map across nodes waits for a deployment with more than one node (ADR 0010 §2).
 
@@ -149,9 +149,14 @@ User stories:
 - `Helyx.Hub.Store.SQLite`: Hub's SQLite store module (decision 9, backed by `exqlite` in WAL mode), providing `open/1`, `close/1`, and all user, token, record, project, schedule, subscription, delivery, and peer queries (`owned/3`, `rows/2`, `put_peer/4`, `peer/3`, `delete_peer/4`, `peers/1`, etc.).
 - `Helyx.Hub.Subscriptions` and `Helyx.Hub.Webhook` (new, internal): the event subscription operations of decision 17 and the acceptance of a webhook. `Helyx.Hub.Access` delegates them to `Helyx.Hub.Access.Subscriptions`, and its schedule operations to `Helyx.Hub.Access.Schedules`.
 
-### Store schema (SQLite, `user_version` 1)
+### Store schema (SQLite, `_helyx_meta` component `'hub'` = 1)
 
 ```sql
+CREATE TABLE IF NOT EXISTS _helyx_meta (
+  component TEXT PRIMARY KEY,
+  version INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE users (
   id TEXT PRIMARY KEY,               -- 12 characters of base64url
   name TEXT NOT NULL UNIQUE,         -- 1 to 64 bytes
@@ -263,7 +268,7 @@ CREATE TABLE peers (
 ) STRICT;
 ```
 
-The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store is created directly at `user_version = 1` with nullable `records.cwd`, `token_id TEXT NOT NULL`, and the `CHECK` constraints on `records` (`parent_id`/`parent_kind`) and `schedules` (`timezone`/`local_time`). A store of any other version stops startup with `{:error, {:store_version, n}}`.
+The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store registers `('hub', 1)` in `_helyx_meta` with nullable `records.cwd`, `token_id TEXT NOT NULL`, and the `CHECK` constraints on `records` (`parent_id`/`parent_kind`) and `schedules` (`timezone`/`local_time`). A store of any other version stops startup with `{:error, {:store_version, n}}`.
 
 The columns of a listing (decision 7): the feed writes `cwd` and `model` at the start of a session and at each change of model, and the `active_at` of each start and status change; the first `hub.records.update` of a session with no row writes them from the check of decision 8; a scan of `sessions.saved` writes the `cwd`, `model`, and `prompt` of a file that has no row, with the `mtime` of the file as `active_at`. The Hub call of the `check` of `resume`, `prompt`, `steer`, and `follow_up` of a session with a row, and the write of a delivered wake-up, set `active_at` to the time of the call, and set `prompt` when it is empty: the caller cuts the text to 1,024 bytes on a UTF-8 boundary before the Hub call, so no Hub call carries more of a text. A session with no row gets no write. So `mtime` of a record is the last time that Hub saw the session start, resume, change status, or take a text, not the file time, except for the row that a scan writes, whose `mtime` is the file time until Hub sees the session again; a text that reached the session around Hub (a tool, print mode) does not move them.
 
@@ -459,7 +464,7 @@ The authorization of a connection, when the transport has an authority. A transp
 | webhook payload | 1,048,576 bytes; the prompt that a payload becomes stays under 16,384 bytes | HTTP 413, no delivery | the webhook endpoint (#921) |
 | the stop of Hub | 5,000 ms | the supervisor of the product kills it; each wake-up keeps its row (decision 16) | Hub |
 | SQLite busy wait | 5,000 ms (`busy_timeout`) | the query fails: the operation answers `failed` | the store |
-| the store file | no bound of its own: the row bounds above, at most about 2 KB a record with its labels and 17 KB a schedule, give about 1.6 GB at every cap | n/a | Hub |
+| the store file (Hub tables) | no bound of its own: the Hub row bounds above (at most about 2 KB a record with its labels and 17 KB a schedule) give about 1.6 GB at every cap, alongside Core's transcripts and search index in the same `helyx.db` | n/a | Hub |
 
 Every numeric limit gets tests at the limit, one under, one over, and, for the byte bounds of a text, a multibyte character at the edge.
 
@@ -486,7 +491,7 @@ A refusal looks the same as a missing session, so the tests of #869 run each ope
 |---|---|---|---|---|---|
 | the Hub process | the supervisor of the product | the supervisor of the product | the stop of Hub (decision 16) | the supervisor of the product starts it again; the store reopens | n/a |
 | the SQLite connection | `open/1` of `Helyx.Hub.Store.SQLite` in the Hub process | the Hub process | `close/1` at the stop | the NIF resource is freed with the process heap | n/a |
-| the store file `hub.db` and its WAL files | the store, mode 0600 | the disk | stay | stay; SQLite recovers the WAL at the next open | n/a |
+| the store file `helyx.db` and its WAL files | Core and Hub stores, mode 0600 | the disk | stay | stay; SQLite recovers the WAL at the next open | n/a |
 | a delivery Task | the Hub process, under the task supervisor of Hub, linked to the Hub process | the task supervisor | it ends after its last write | its row stays as the last write left it: pending, due again at its `next_try_at`, or with an outcome; a session that it resumed keeps running | Hub kills it at 120,000 ms, and the stop of Hub kills it; the same |
 | an event subscription | `subscribe/3` or `hub.subscriptions.create` in the Hub process | the store; the secret only in the create reply and the webhook callback | stays until `unsubscribe/3` or `hub.subscriptions.delete` | stays | n/a |
 | a webhook delivery row | the webhook acceptance in the Hub process | the store; the poll of decision 12 starts its Task | ends with its outcome or with `missed` | stays as its last write left it | n/a |
@@ -540,6 +545,6 @@ A refusal looks the same as a missing session, so the tests of #869 run each ope
 - Event subscriptions over OIDC and a product UI that makes one: the subscriptions of #921 are made by the Elixir API and the wire, and the agent lists and deletes them; no product screen or command makes one yet.
 - An event filter on a subscription: the sender chooses its events, and the agent reads the payload and can ignore it.
 - Users made or removed over the wire, and a command of `helyx` that does it: a product ticket when a second user is needed.
-- Legacy schema migrations: Hub creates fresh stores directly at `user_version = 1` and refuses databases of any other version or missing the Hub schema.
+- Legacy schema migrations: Hub creates fresh stores directly at `_helyx_meta` version `1` and refuses databases of any other version or unrecognized schema.
 - Several humans in one session, billing, and a web client (ADR 0010).
 - A calendar rule with time zones for schedules (Accepted holes).

@@ -327,6 +327,15 @@ defmodule CodingAgent do
   defp sentence({:session_down, :slow}), do: "the client fell behind the session events"
   defp sentence({:session_down, _reason}), do: "the session stopped"
 
+  defp sentence(:not_regular),
+    do: "helyx.db in the data folder is not a regular file, or it cannot be made"
+
+  defp sentence({:unknown_version, n}),
+    do: "helyx.db in the data folder has an incompatible schema (version #{n})"
+
+  defp sentence("file is not a database"),
+    do: "helyx.db in the data folder cannot be opened as a store"
+
   defp sentence(reason) when is_atom(reason) do
     case :file.format_error(reason) do
       ~c"unknown POSIX error" ++ _ -> inspect(reason)

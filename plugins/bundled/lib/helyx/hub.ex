@@ -7,7 +7,7 @@ defmodule Helyx.Hub do
   Options of `start_link/1`: `:core` (required, the name of the Core),
   `:default_owner` (required, a user name; made at start when missing),
   `:server_token` (a 0-arity closure returning the server token text),
-  `:path` (store file, default `<sessions_dir>/hub.db`, or in-memory when Core
+  `:path` (store file, default `<sessions_dir>/helyx.db`, or in-memory when Core
   has no data folder), `:store` (default SQLite), `:max_live_sessions` (1 to
   64, default 64), and `:name`. Invalid options, a `:core` that names no
   running Core, or an invalid `:path` return `{:error, {:invalid_option, key}}`;
@@ -417,7 +417,7 @@ defmodule Helyx.Hub do
       {{:ok, path}, _} when is_binary(path) and path != "" -> safe_folder(Path.expand(path))
       {{:ok, _}, _} -> {:error, {:invalid_option, :path}}
       {:error, nil} -> {:ok, nil}
-      {:error, dir} -> safe_folder(Path.join(dir, "hub.db"))
+      {:error, dir} -> safe_folder(Helyx.Store.db_path(dir))
     end
   end
 

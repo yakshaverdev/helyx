@@ -56,7 +56,8 @@ defmodule CodingAgent.ServeTest do
     assert info["protocol"] == WebSocket.protocol() and map_size(info) == 5
     assert info["pid"] == String.to_integer(System.pid())
     assert byte_size(Base.url_decode64!(token, padding: false)) == 32
-    assert mode(file) == 0o600 and mode(Path.join(sessions, "hub.db")) == 0o600
+    assert mode(file) == 0o600 and mode(Path.join(sessions, "helyx.db")) == 0o600
+    refute File.exists?(Path.join(sessions, "hub.db"))
     refute File.exists?(file <> ".tmp")
 
     socket = WireClient.open(port, token)
@@ -77,7 +78,7 @@ defmodule CodingAgent.ServeTest do
     assert {:ok, {:ok, %{id: ^id}}} = Helyx.Store.with_db(sessions, &Helyx.Store.find(&1, id))
     assert_lock_free(sessions)
 
-    # Second start spawns a fresh Hub opening the existing hub.db.
+    # Second start spawns a fresh Hub opening the existing unified helyx.db.
     {task, %{"port" => port2, "token" => token2}} = start_serve(file)
     second_hub = Process.whereis(hub_name)
     assert is_pid(second_hub) and second_hub != first_hub
@@ -409,9 +410,9 @@ defmodule CodingAgent.ServeTest do
     free()
   end
 
-  test "startup refuses bad data folders, stale files, corrupt hub.db, and invalid models",
+  test "startup refuses bad data folders, stale files, corrupt helyx.db, and invalid models",
        %{tmp_dir: dir} do
-    hub = "could not start the Hub: hub.db in the data folder "
+    hub = "could not start the Hub: helyx.db in the data folder "
     bad_model = Path.join(dir, "bad_model")
     Application.put_env(:coding_agent, :sessions_dir, bad_model)
     model_err = "could not start the agent: the model ref is not valid; use provider/model"
@@ -430,10 +431,21 @@ defmodule CodingAgent.ServeTest do
          File.write!(Path.join(s, "server.json"), "stale")
          File.chmod!(s, 0o500)
        end, :lock_free},
-      {"hub.db dir", fn _ -> hub <> "is not a regular file, or it cannot be made" end,
-       &File.mkdir_p!(Path.join(&1, "hub.db")), :clean},
-      {"hub.db corrupt", fn _ -> hub <> "cannot be opened as a store" end,
-       &File.write!(Path.join(&1, "hub.db"), String.duplicate("not sqlite ", 100)), :clean}
+      {"helyx.db dir",
+       fn _ ->
+         "could not start the agent: helyx.db in the data folder is not a regular file, or it cannot be made"
+       end, &File.mkdir_p!(Path.join(&1, "helyx.db")), :clean},
+      {"helyx.db corrupt",
+       fn _ ->
+         "could not start the agent: helyx.db in the data folder cannot be opened as a store"
+       end, &File.write!(Path.join(&1, "helyx.db"), String.duplicate("not sqlite ", 100)),
+       :clean},
+      {"hub version mismatch", fn _ -> hub <> "has the version 99" end,
+       fn s ->
+         {:ok, store} = Helyx.Store.start_link(dir: s)
+         :ok = Helyx.Store.execute(store, "INSERT INTO _helyx_meta VALUES ('hub', 99)")
+         GenServer.stop(store)
+       end, :clean}
     ]
 
     for {{label, msg, setup_fn, check}, i} <- Enum.with_index(cases) do

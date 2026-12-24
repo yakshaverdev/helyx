@@ -52,7 +52,8 @@ defmodule Helyx.HubTest do
     start_supervised!({Helyx.Core, name: c1, plugins: [Fake], sessions_dir: data}, id: :c1)
     h1 = start_supervised!({Hub, core: c1, default_owner: "owner"}, id: :h1)
     assert {:ok, [_]} = Hub.users(h1)
-    assert File.exists?(Path.join(data, "hub.db"))
+    assert File.exists?(Path.join(data, "helyx.db"))
+    refute File.exists?(Path.join(data, "hub.db"))
     assert :proc_lib.get_label(h1) == {Helyx.Hub.Server, c1}
     assert Process.info(h1, :label) == {:label, {Helyx.Hub.Server, c1}}
     assert Process.info(h1, :registered_name) == {:registered_name, []}
