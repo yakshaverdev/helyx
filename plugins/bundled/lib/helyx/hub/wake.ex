@@ -228,8 +228,6 @@ defmodule Helyx.Hub.Wake do
     end
   end
 
-  defp grant_holds(_state, %{token_id: nil}), do: :refused
-
   defp grant_holds(state, %{owner: owner, token_id: token_id}) do
     token = if token_id == "", do: nil, else: token_id
 

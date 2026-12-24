@@ -3,17 +3,14 @@ defmodule Helyx.Store do
   Unified SQLite WAL store for Helyx sessions and transcript entries.
 
   When `Helyx.Core` starts with `:sessions_dir`, it supervises one `Helyx.Store`
-  process that opens `<sessions_dir>/helyx.db` in WAL mode. Offline readers
-  can read the same database concurrently via `with_db/2`.
+  process that opens `<sessions_dir>/helyx.db` in WAL mode (`user_version = 1`).
+  Offline readers can read the same database concurrently via `with_db/2`.
 
-  Schema version 4 adds a nullable `limits` JSON column on `sessions` storing
-  non-secret execution limits (`tools`, `permission_mode`, `interaction_mode`,
-  `max_output_tokens`, `providers`). Migrated pre-v4 rows have `limits = NULL`
-  (no stored restriction); callers such as Hub or transports narrow them on
-  resume. Malformed `limits` data fails closed on load.
-
-  Schema version 5 makes `sessions.cwd` nullable so sessions without a
-  filesystem working directory store `NULL` instead of a dummy folder path.
+  `sessions.cwd` is nullable for sessions without a filesystem working
+  directory. `sessions.limits` is a nullable JSON column storing non-secret
+  execution limits (`tools`, `permission_mode`, `interaction_mode`,
+  `max_output_tokens`, `providers`); malformed `limits` data fails closed on
+  load.
   """
 
   use GenServer

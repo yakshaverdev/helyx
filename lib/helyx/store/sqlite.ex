@@ -3,35 +3,41 @@ defmodule Helyx.Store.Sqlite do
 
   alias Exqlite.Sqlite3
 
-  @schema_version 5
+  @schema_version 1
+  @busy_ms 5_000
   @sidecars ["-wal", "-shm", "-journal"]
 
-  @pragmas """
-  PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = NORMAL;
-  PRAGMA foreign_keys = ON;
+  @init_pragmas """
   PRAGMA busy_timeout = 5000;
+  PRAGMA foreign_keys = ON;
+  """
+
+  @message_text """
+  (SELECT group_concat(json_extract(c.value, '$.text'), ' ')
+     FROM json_each(NEW.payload, '$.content') c
+    WHERE json_extract(c.value, '$.type') = 'text')
   """
 
   @schema_sql """
-  CREATE TABLE IF NOT EXISTS sessions (
+  CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
-    cwd TEXT NOT NULL,
+    cwd TEXT,
     model TEXT NOT NULL,
     parent_session_id TEXT,
     parent_call_id TEXT,
     prompt TEXT,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    limits TEXT
   );
 
-  CREATE INDEX IF NOT EXISTS idx_sessions_updated
+  CREATE INDEX idx_sessions_updated
     ON sessions (updated_at DESC, id DESC);
 
-  CREATE INDEX IF NOT EXISTS idx_sessions_cwd_updated
+  CREATE INDEX idx_sessions_cwd_updated
     ON sessions (cwd, updated_at DESC, id DESC);
 
-  CREATE TABLE IF NOT EXISTS session_entries (
+  CREATE TABLE session_entries (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     type TEXT NOT NULL,
@@ -39,21 +45,13 @@ defmodule Helyx.Store.Sqlite do
     payload TEXT NOT NULL
   );
 
-  CREATE INDEX IF NOT EXISTS idx_session_entries_session_seq
+  CREATE INDEX idx_session_entries_session_seq
     ON session_entries (session_id, seq);
 
-  PRAGMA user_version = 1;
-  """
+  CREATE UNIQUE INDEX idx_session_entries_session_msg_id
+    ON session_entries (session_id, json_extract(payload, '$.id'))
+    WHERE type = 'message' AND json_extract(payload, '$.id') IS NOT NULL;
 
-  # Version 2: a full-text index of the text of user and assistant messages,
-  # one row per entry (rowid = seq), kept in sync by triggers.
-  @message_text """
-  (SELECT group_concat(json_extract(c.value, '$.text'), ' ')
-     FROM json_each(NEW.payload, '$.content') c
-    WHERE json_extract(c.value, '$.type') = 'text')
-  """
-
-  @search_sql """
   CREATE VIRTUAL TABLE session_search USING fts5(text, session_id UNINDEXED);
 
   CREATE TRIGGER session_search_insert AFTER INSERT ON session_entries
@@ -68,76 +66,7 @@ defmodule Helyx.Store.Sqlite do
     DELETE FROM session_search WHERE rowid = OLD.seq;
   END;
 
-  INSERT INTO session_search (rowid, text, session_id)
-  SELECT NEW.seq, #{@message_text}, NEW.session_id
-    FROM session_entries NEW
-   WHERE NEW.type = 'message' AND json_extract(NEW.payload, '$.role') IN ('user', 'assistant');
-
-  PRAGMA user_version = 2;
-  """
-
-  # Version 3: deduplicate legacy duplicate message IDs and enforce uniqueness
-  # per session so retried appends are idempotent without an extra lookup.
-  @message_id_index_sql """
-  DELETE FROM session_entries
-  WHERE type = 'message'
-    AND json_extract(payload, '$.id') IS NOT NULL
-    AND seq NOT IN (
-      SELECT MIN(seq)
-      FROM session_entries
-      WHERE type = 'message'
-        AND json_extract(payload, '$.id') IS NOT NULL
-      GROUP BY session_id, json_extract(payload, '$.id')
-    );
-
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_session_entries_session_msg_id
-    ON session_entries (session_id, json_extract(payload, '$.id'))
-    WHERE type = 'message' AND json_extract(payload, '$.id') IS NOT NULL;
-
-  PRAGMA user_version = 3;
-  """
-
-  # Version 4: persist non-secret session execution limits (tools, modes, token
-  # cap, provider allowlist). Existing v3 rows keep NULL (unrestricted unless
-  # narrowed by the resuming caller).
-  @limits_sql """
-  ALTER TABLE sessions ADD COLUMN limits TEXT;
-
-  PRAGMA user_version = 4;
-  """
-
-  # Version 5: make sessions.cwd nullable so non-coding sessions do not require a
-  # filesystem working directory. Rebuilds `sessions` with foreign_keys disabled
-  # outside the transaction so `session_entries` ON DELETE CASCADE is not triggered.
-  @nullable_cwd_sql """
-  CREATE TABLE sessions_v5 (
-    id TEXT PRIMARY KEY,
-    cwd TEXT,
-    model TEXT NOT NULL,
-    parent_session_id TEXT,
-    parent_call_id TEXT,
-    prompt TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    limits TEXT
-  );
-
-  INSERT INTO sessions_v5 (
-    id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, limits
-  )
-  SELECT id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, limits
-  FROM sessions;
-
-  DROP TABLE sessions;
-  ALTER TABLE sessions_v5 RENAME TO sessions;
-
-  CREATE INDEX IF NOT EXISTS idx_sessions_updated
-    ON sessions (updated_at DESC, id DESC);
-
-  CREATE INDEX IF NOT EXISTS idx_sessions_cwd_updated
-    ON sessions (cwd, updated_at DESC, id DESC);
-
-  PRAGMA user_version = 5;
+  PRAGMA user_version = 1;
   """
 
   @stmt_specs [
@@ -209,7 +138,7 @@ defmodule Helyx.Store.Sqlite do
   end
 
   def open_and_prepare(path) do
-    with {:ok, db} <- open_and_migrate(path) do
+    with {:ok, db} <- open_and_init(path) do
       case prepare_stmts(db) do
         {:ok, stmts} ->
           {:ok, db, stmts}
@@ -309,7 +238,7 @@ defmodule Helyx.Store.Sqlite do
 
   defp restrict_dir(_dir, error), do: error
 
-  defp open_and_migrate(path) do
+  defp open_and_init(path) do
     with :ok <- prepare_file(path),
          {:ok, db} <- Sqlite3.open(path) do
       case init_db(db, path) do
@@ -324,12 +253,54 @@ defmodule Helyx.Store.Sqlite do
   end
 
   defp init_db(db, path) do
-    with :ok <- Sqlite3.execute(db, @pragmas),
-         {:ok, [[version]]} <- query_all(db, "PRAGMA user_version", []),
-         :ok <- migrate(db, version) do
+    with :ok <- Sqlite3.execute(db, @init_pragmas),
+         {:ok, version} <- check_version(db),
+         :ok <- set_wal(db),
+         :ok <- Sqlite3.execute(db, "PRAGMA synchronous = NORMAL;"),
+         :ok <- ensure_schema(db, version) do
       restrict_db_files(path)
     end
   end
+
+  defp check_version(db) do
+    case query_all(
+           db,
+           "SELECT user_version, (SELECT count(*) FROM sqlite_schema), " <>
+             "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'sessions') " <>
+             "FROM pragma_user_version",
+           []
+         ) do
+      {:ok, [[0, 0, _]]} -> {:ok, 0}
+      {:ok, [[@schema_version, _, 1]]} -> {:ok, @schema_version}
+      {:ok, [[version, _, _]]} -> {:error, {:unknown_version, version}}
+      {:error, _} = error -> error
+    end
+  end
+
+  # SQLite can return BUSY immediately when concurrent connections switch to WAL mode.
+  defp set_wal(db), do: set_wal(db, System.monotonic_time(:millisecond) + @busy_ms)
+
+  defp set_wal(db, deadline) do
+    case Sqlite3.execute(db, "PRAGMA journal_mode = WAL;") do
+      :ok ->
+        :ok
+
+      {:error, reason} = error ->
+        if busy_error?(reason) and System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(10)
+          set_wal(db, deadline)
+        else
+          error
+        end
+    end
+  end
+
+  defp busy_error?(:busy), do: true
+
+  defp busy_error?(reason) when is_binary(reason),
+    do: String.contains?(reason, "database is locked") or String.contains?(reason, "busy")
+
+  defp busy_error?(_reason), do: false
 
   defp prepare_file(path) when path in [":memory:", ""], do: :ok
 
@@ -396,49 +367,17 @@ defmodule Helyx.Store.Sqlite do
     end
   end
 
-  defp migrate(db, 0) do
-    with :ok <- Sqlite3.execute(db, @schema_sql), do: migrate(db, 1)
+  defp ensure_schema(_db, @schema_version), do: :ok
+
+  defp ensure_schema(db, 0) do
+    transaction(db, fn ->
+      case check_version(db) do
+        {:ok, 0} -> Sqlite3.execute(db, @schema_sql)
+        {:ok, @schema_version} -> :ok
+        {:error, _} = error -> error
+      end
+    end)
   end
-
-  defp migrate(db, 1) do
-    with :ok <- transaction(db, fn -> Sqlite3.execute(db, @search_sql) end), do: migrate(db, 2)
-  end
-
-  defp migrate(db, 2) do
-    with :ok <- transaction(db, fn -> Sqlite3.execute(db, @message_id_index_sql) end),
-         do: migrate(db, 3)
-  end
-
-  defp migrate(db, 3) do
-    with :ok <- transaction(db, fn -> Sqlite3.execute(db, @limits_sql) end),
-         do: migrate(db, 4)
-  end
-
-  defp migrate(db, 4) do
-    with :ok <- Sqlite3.execute(db, "PRAGMA foreign_keys = OFF;") do
-      result =
-        try do
-          transaction(db, fn ->
-            with :ok <- Sqlite3.execute(db, @nullable_cwd_sql),
-                 {:ok, []} <- query_all(db, "PRAGMA foreign_key_check", []) do
-              :ok
-            else
-              {:ok, violations} -> {:error, {:foreign_key_check_failed, violations}}
-              {:error, _} = error -> error
-            end
-          end)
-        after
-          _ = Sqlite3.execute(db, "PRAGMA foreign_keys = ON;")
-        end
-
-      with :ok <- result,
-           :ok <- Sqlite3.execute(db, "PRAGMA foreign_keys = ON;"),
-           do: migrate(db, 5)
-    end
-  end
-
-  defp migrate(_db, @schema_version), do: :ok
-  defp migrate(_db, version), do: {:error, {:unknown_version, version}}
 
   defp prepare_stmts(db) do
     Enum.reduce_while(@stmt_specs, {:ok, %{}}, fn {key, sql}, {:ok, acc} ->

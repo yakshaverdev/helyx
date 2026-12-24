@@ -29,9 +29,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     db
   end
 
-  defp check_v10(path, fun) do
+  defp check_v1(path, fun) do
     {:ok, db} = SQLite.open(path: path)
-    assert Query.one(db, "PRAGMA user_version", []) == {:ok, [10]}
+    assert Query.one(db, "PRAGMA user_version", []) == {:ok, [1]}
     fun.(db)
     :ok = SQLite.close(db)
   end
@@ -39,81 +39,6 @@ defmodule Helyx.Hub.Store.SQLiteTest do
   defp plan_details(db, sql, args) do
     {:ok, plan} = Query.all(db, "EXPLAIN QUERY PLAN " <> sql, args)
     Enum.map(plan, &List.last/1)
-  end
-
-  defp drop_cols(table, cols), do: Enum.map(cols, &"ALTER TABLE #{table} DROP COLUMN #{&1}")
-
-  defp downgrade(dir, version, seed \\ fn _ -> :ok end) do
-    path = Path.join(dir, "v#{version}.db")
-    {:ok, db} = SQLite.open(path: path)
-    :ok = SQLite.add_user(db, user("ann"), 64, :infinity)
-    seed.(db)
-    :ok = SQLite.close(db)
-
-    {:ok, raw} = Exqlite.Sqlite3.open(path)
-
-    drops = [
-      {3, ["DROP TABLE peers"]},
-      {4, drop_cols("records", ~w(pinned snoozed_until settled_at archived_at last_read_seq))},
-      {5, ["ALTER TABLE projects DROP COLUMN icon"]},
-      {6, drop_cols("schedules", ~w(timezone local_time weekdays))},
-      {7, ["DROP INDEX IF EXISTS records_owner_active_all"]},
-      {8,
-       [
-         "ALTER TABLE schedules DROP COLUMN token_id",
-         "ALTER TABLE subscriptions DROP COLUMN token_id"
-       ]}
-    ]
-
-    for {v, stmts} <- drops, version <= v, sql <- stmts do
-      :ok = Exqlite.Sqlite3.execute(raw, sql)
-    end
-
-    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = #{version}")
-    :ok = Exqlite.Sqlite3.close(raw)
-    path
-  end
-
-  # A store of version 2, the schema before the parent columns of a record.
-  defp version_2(path) do
-    {:ok, db} = Exqlite.Sqlite3.open(path)
-
-    :ok =
-      Exqlite.Sqlite3.execute(db, """
-      PRAGMA user_version = 2;
-      CREATE TABLE users (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
-      ) STRICT;
-      CREATE TABLE records (
-        session_id TEXT PRIMARY KEY,
-        owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        project_id TEXT, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, model TEXT NOT NULL,
-        prompt TEXT NOT NULL DEFAULT '', active_at INTEGER NOT NULL,
-        visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'hub')),
-        archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      ) STRICT;
-      CREATE TABLE projects (
-        id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (owner, name)
-      ) STRICT;
-      CREATE TABLE schedules (
-        id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        session_id TEXT NOT NULL, prompt TEXT NOT NULL, at INTEGER NOT NULL, every INTEGER,
-        run INTEGER NOT NULL DEFAULT 0, delivery_id TEXT, due_at INTEGER, next_try_at INTEGER,
-        last_at INTEGER, last_outcome TEXT, created_at INTEGER NOT NULL, subscription_id TEXT
-      ) STRICT;
-      CREATE TABLE subscriptions (
-        id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        session_id TEXT NOT NULL, template TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
-        secret TEXT NOT NULL, created_at INTEGER NOT NULL, last_at INTEGER, last_outcome TEXT
-      ) STRICT;
-      INSERT INTO users VALUES ('ann', 'ann', 1);
-      INSERT INTO records (session_id, owner, cwd, model, active_at, created_at, updated_at)
-        VALUES ('OLDxxxxxxxxx', 'ann', '/w', 'fake/echo', 10, 10, 10);
-      """)
-
-    :ok = Exqlite.Sqlite3.close(db)
   end
 
   test "file mode, WAL pragmas, persistence, memory store, and version guard", %{tmp_dir: dir} do
@@ -140,7 +65,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.close(db2)
     :ok = SQLite.close(db1)
 
-    check_v10(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
+    check_v1(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
 
     # In-memory store ends with its connection.
     :ok = SQLite.close(open_mem(["ann"]))
@@ -148,12 +73,28 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert SQLite.users(mem) == {:ok, []}
     :ok = SQLite.close(mem)
 
-    # Unknown schema version refuses to open.
+    # Unknown schema versions and non-empty version-0 databases refuse to open.
     bad = Path.join(dir, "bad.db")
     {:ok, raw} = Exqlite.Sqlite3.open(bad)
-    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 11")
+    :ok = Exqlite.Sqlite3.execute(raw, "PRAGMA user_version = 2")
     :ok = Exqlite.Sqlite3.close(raw)
-    assert SQLite.open(path: bad) == {:error, {:store_version, 11}}
+    assert SQLite.open(path: bad) == {:error, {:store_version, 2}}
+
+    foreign = Path.join(dir, "foreign.db")
+    {:ok, fraw} = Exqlite.Sqlite3.open(foreign)
+    :ok = Exqlite.Sqlite3.execute(fraw, "CREATE TABLE other (x INTEGER)")
+    :ok = Exqlite.Sqlite3.close(fraw)
+    assert SQLite.open(path: foreign) == {:error, {:store_version, 0}}
+
+    # Version-1 database from another schema (e.g. Core `helyx.db`) is refused.
+    core_db = Path.join(dir, "core.db")
+    {:ok, craw} = Exqlite.Sqlite3.open(core_db)
+
+    :ok =
+      Exqlite.Sqlite3.execute(craw, "CREATE TABLE sessions (id TEXT); PRAGMA user_version = 1")
+
+    :ok = Exqlite.Sqlite3.close(craw)
+    assert SQLite.open(path: core_db) == {:error, {:store_version, 1}}
   end
 
   test "concurrent opens on a brand-new path all succeed", %{tmp_dir: dir} do
@@ -162,103 +103,6 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     results = Task.await_many(tasks, 10_000)
     assert Enum.all?(results, &match?({:ok, _}, &1)), inspect(results)
     for {:ok, db} <- results, do: :ok = SQLite.close(db)
-  end
-
-  test "upgrades v2, v3, v4, v5, v7, and v9 stores to v10 preserving data", %{tmp_dir: dir} do
-    ann = user("ann").id
-    old = rec("OLDxxxxxxxxx", ann)
-
-    p2 = Path.join(dir, "v2.db")
-    version_2(p2)
-
-    check_v10(p2, fn db ->
-      assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
-      assert {:ok, %{parent_id: nil, parent_kind: nil}} = SQLite.record(db, "OLDxxxxxxxxx")
-      assert SQLite.peers(db) == {:ok, []}
-      extra = %{active_at: 20, created_at: 20, parent_id: "PARENTxxxxxx", parent_kind: "child"}
-      assert :ok = SQLite.seen_record(db, rec("NEWxxxxxxxxx", "ann", extra), :infinity)
-
-      assert {:ok, %{parent_id: "PARENTxxxxxx", parent_kind: "child"}} =
-               SQLite.record(db, "NEWxxxxxxxxx")
-    end)
-
-    check_v10(downgrade(dir, 3), fn db ->
-      assert {:ok, [%{name: "ann"}]} = SQLite.users(db)
-      assert SQLite.peers(db) == {:ok, []}
-    end)
-
-    p4 =
-      downgrade(dir, 4, fn db ->
-        :ok = SQLite.put_record(db, old, :none, :infinity)
-
-        :ok =
-          SQLite.update_record(db, "OLDxxxxxxxxx", %{archived: true, labels: ["keep"]}, :infinity)
-      end)
-
-    check_v10(p4, fn db ->
-      assert {:ok, %{archived: true, archived_at: at, updated_at: at} = row} =
-               SQLite.record(db, "OLDxxxxxxxxx")
-
-      assert %{pinned: false, snoozed_until: nil, settled_at: nil, last_read_seq: 0} = row
-      # Rebuilding records for v10 must not cascade-delete existing labels.
-      assert {:ok, %{"OLDxxxxxxxxx" => ["keep"]}} = SQLite.labels(db, ["OLDxxxxxxxxx"])
-    end)
-
-    p5 =
-      downgrade(dir, 5, fn db ->
-        proj = %{id: "Pxxxxxxxxxxx", owner: ann, name: "web", icon: nil, created_at: 1}
-        :ok = SQLite.put_project(db, proj, 64, :infinity)
-      end)
-
-    check_v10(p5, fn db ->
-      assert {:ok, [%{id: "Pxxxxxxxxxxx", name: "web", icon: nil}]} = SQLite.projects(db, ann)
-      assert :ok = SQLite.update_project(db, ann, "Pxxxxxxxxxxx", %{icon: "globe"}, :infinity)
-      assert {:ok, %{name: "web", icon: "globe"}} = SQLite.project(db, ann, "Pxxxxxxxxxxx")
-    end)
-
-    p7 = downgrade(dir, 7, &(:ok = SQLite.put_record(&1, old, :none, :infinity)))
-
-    check_v10(p7, fn db ->
-      idx = "records_owner_active_all"
-      sql = "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?1"
-      assert Query.all(db, sql, [idx]) == {:ok, [[idx]]}
-      assert {:ok, [%{session_id: "OLDxxxxxxxxx"}]} = SQLite.owned(db, ann, 10)
-    end)
-
-    # v9 -> v10 migration accepts NULL cwd records and preserves labels & FK cascade.
-    p9 =
-      downgrade(dir, 9, fn db ->
-        :ok = SQLite.put_record(db, old, :none, :infinity)
-        :ok = SQLite.update_record(db, "OLDxxxxxxxxx", %{labels: ["important"]}, :infinity)
-      end)
-
-    check_v10(p9, fn db ->
-      assert {:ok, %{"OLDxxxxxxxxx" => ["important"]}} = SQLite.labels(db, ["OLDxxxxxxxxx"])
-      null_rec = rec("NULLxxxxxxxx", ann, %{cwd: nil})
-      assert :ok = SQLite.put_record(db, null_rec, :none, :infinity)
-      assert {:ok, %{cwd: nil}} = SQLite.record(db, "NULLxxxxxxxx")
-      :ok = SQLite.delete_record(db, "OLDxxxxxxxxx", :infinity)
-      assert {:ok, %{}} = SQLite.labels(db, ["OLDxxxxxxxxx"])
-    end)
-
-    # A v9 store with an orphan label rolls back v9->v10 so user_version stays 9 on retry.
-    bad_dir = Path.join(dir, "bad9")
-    File.mkdir_p!(bad_dir)
-
-    bad9 =
-      downgrade(bad_dir, 9, fn db ->
-        :ok = Exqlite.Sqlite3.execute(db.db, "PRAGMA foreign_keys = OFF")
-
-        :ok =
-          Exqlite.Sqlite3.execute(
-            db.db,
-            "INSERT INTO labels (session_id, label) VALUES ('ORPHANxxxxxx', 'x')"
-          )
-      end)
-
-    for _ <- 1..2 do
-      assert SQLite.open(path: bad9) == {:error, :failed}
-    end
   end
 
   test "expired deadlines roll back writes and failed queries return :failed" do
@@ -404,10 +248,16 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     assert %{title: "mine", created_at: 10, parent_id: "PARENTxxxxxx", parent_kind: "child"} = row
     assert SQLite.labels(db, ["SEENxxxxxxxx"]) == {:ok, %{"SEENxxxxxxxx" => ["l"]}}
 
-    # Thread parent, plain nil pair, and schema CHECK refusal on half-pair.
+    # Thread parent, NULL cwd, label cascade, and schema CHECK refusal on half-pair.
     thread = rec("THREADxxxxxx", ann, %{parent_id: "SESSIONxxxxx", parent_kind: "thread"})
     :ok = SQLite.put_record(db, thread, 10_000, :infinity)
     assert {:ok, %{parent_id: "SESSIONxxxxx", parent_kind: "thread"}} = get.("THREADxxxxxx")
+    :ok = SQLite.put_record(db, rec("NULLxxxxxxxx", ann, %{cwd: nil}), :none, :infinity)
+    :ok = SQLite.update_record(db, "NULLxxxxxxxx", %{labels: ["important"]}, :infinity)
+    assert {:ok, %{cwd: nil}} = get.("NULLxxxxxxxx")
+    assert {:ok, %{"NULLxxxxxxxx" => ["important"]}} = SQLite.labels(db, ["NULLxxxxxxxx"])
+    :ok = SQLite.delete_record(db, "NULLxxxxxxxx", :infinity)
+    assert {:ok, %{}} = SQLite.labels(db, ["NULLxxxxxxxx"])
     :ok = SQLite.seen_record(db, rec("PLAINxxxxxxx", ann), :infinity)
     assert {:ok, %{parent_id: nil, parent_kind: nil}} = get.("PLAINxxxxxxx")
 

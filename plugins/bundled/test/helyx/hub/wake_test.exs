@@ -368,15 +368,7 @@ defmodule Helyx.Hub.WakeTest do
       sub.id == sub_id and sub.last_outcome == "refused"
     end)
 
-    # Legacy migrated row (token_id = NULL) is also refused.
-    legacy_session = start_session(context)
-    legacy_sched = due(context, context.owner, legacy_session.id)
-    set(context.hub, legacy_sched, token_id: "NULL")
-    poll(context.hub)
-    assert %{last_outcome: "refused"} = settled_row(context.hub, legacy_sched)
-
     assert woken(context.core, live_id) == []
-    assert woken(context.core, legacy_session.id) == []
     assert Session.pid(%Session{id: stopped_id, core: context.core}) == nil
 
     # Two-token isolation, follow-up revocation, deferred-schedule preservation, and remove_user.

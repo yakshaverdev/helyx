@@ -95,11 +95,11 @@ User stories:
    - **Outside `helyx serve`** (a product that starts Hub itself): the option `:path`, default `<sessions_dir>/hub.db`. File stores require a regular file (or missing path, created with mode `0600`) and enforce mode `0600` on the DB file and any existing `-wal`, `-shm`, or `-journal` sidecars; non-regular paths fail with `{:error, {:invalid_option, :path}}`. Standard SQLite WAL + `busy_timeout = 5000` handles concurrency without a separate Perl `flock` daemon or `locking_mode = EXCLUSIVE` dance.
    - **A Core with no data folder** (`:sessions_dir` nil, and no `:path`): the store is an in-memory SQLite database (`:memory:`), which ends with the Hub process. A product that wants lasting users passes `:path`.
 
-   The schema version is stored in `PRAGMA user_version`; older versions upgrade in one transaction at open (adding parent columns, the `peers` table, the inbox columns, and the icon of a project), and unknown versions stop startup with `{:error, {:store_version, n}}`.
+   The schema version is stored in `PRAGMA user_version` (`1`), and unknown versions stop startup with `{:error, {:store_version, n}}`.
 
 10. **Routing.** A Hub serves one Core, its option `:core`, and every session id routes to that Core. A product with several Cores in one node starts one Hub and one transport for each, each Hub with its own store: two Cores can hold one id with two instances (`CONTEXT.md`, "Session instance"), and one record over two instances would give one owner to two sessions. A client reaches one Core through the transport that it connects to. The map across nodes waits for a deployment with more than one node (ADR 0010 §2).
 
-11. **Schedules** (#870). A schedule belongs to a user and a session that the user owns, and holds a prompt of at most 16,384 bytes, the next time `at` (POSIX seconds, UTC), and `every`: null for one run, or a period of 300 to 2,678,400 seconds (31 days). After each run the next time is `at + every`, then again until it is past now, so a stop of the server that spans several periods gives one run, not one for each. A period is in seconds of UTC: "each day at 08:00" in a zone with daylight saving moves by one hour twice a year. For that, a schedule can hold a local wall-clock rule in place of `every` (#915): `timezone`, an IANA zone name of at most 64 bytes that the `tz` database knows, `local_time`, `"HH:MM"` from `00:00` to `23:59`, and optional `weekdays`, ISO days from 1 (Monday) to 7 (Sunday). With a rule, `at` is optional and is the earliest run; each next time is `Helyx.Hub.Schedules.next_local_run/3`: the first local `local_time` of one of the weekdays strictly after the later of now and the last `at`. A local time in a spring-forward gap runs at the first instant after the gap (02:30 in `America/New_York` on 2026-03-08 runs at 03:00 EDT), and a local time that a fall-back gives twice runs once, at the first of the two. Store schema version 7 adds the three columns; an older file gets them as NULL. A schedule of a session that the user no longer owns (a record delete) ends at its next run with the outcome `refused`: its row keeps the outcome with no pending wake-up, as a schedule of one run after its run, so the user reads it in `hub.schedules.list` and deletes it. Every `refused` run ends its schedule so (decisions 8 and 12). A user removed takes its schedules with it (Store schema), and Hub kills their delivery Tasks.
+11. **Schedules** (#870). A schedule belongs to a user and a session that the user owns, and holds a prompt of at most 16,384 bytes, the next time `at` (POSIX seconds, UTC), and `every`: null for one run, or a period of 300 to 2,678,400 seconds (31 days). After each run the next time is `at + every`, then again until it is past now, so a stop of the server that spans several periods gives one run, not one for each. A period is in seconds of UTC: "each day at 08:00" in a zone with daylight saving moves by one hour twice a year. For that, a schedule can hold a local wall-clock rule in place of `every` (#915): `timezone`, an IANA zone name of at most 64 bytes that the `tz` database knows, `local_time`, `"HH:MM"` from `00:00` to `23:59`, and optional `weekdays`, ISO days from 1 (Monday) to 7 (Sunday). With a rule, `at` is optional and is the earliest run; each next time is `Helyx.Hub.Schedules.next_local_run/3`: the first local `local_time` of one of the weekdays strictly after the later of now and the last `at`. A local time in a spring-forward gap runs at the first instant after the gap (02:30 in `America/New_York` on 2026-03-08 runs at 03:00 EDT), and a local time that a fall-back gives twice runs once, at the first of the two. A schedule of a session that the user no longer owns (a record delete) ends at its next run with the outcome `refused`: its row keeps the outcome with no pending wake-up, as a schedule of one run after its run, so the user reads it in `hub.schedules.list` and deletes it. Every `refused` run ends its schedule so (decisions 8 and 12). A user removed takes its schedules with it (Store schema), and Hub kills their delivery Tasks.
 
 12. **Wake-ups** (#870): at most once (decision of the owner of 2026-11-06 on #868). A wake-up is the run of one schedule at one time. Its delivery id is a random id that Hub makes for each pending wake-up, the base64url of 9 random bytes (12 characters), kept in the schedule row; it is the `id` of the product origin of its prompt, `origin: %{kind: :product, id: delivery_id}` of `Helyx.Session.prompt/3`. The delivery id names no schedule and no run: Core keeps the origin in the message, and the wire sends it in events and `history` to every reader of the session (decision 4), so an id made of the schedule id and the run number would show a reader of a `"hub"` session the private schedule of its owner and its run count. Hub sends a wake-up into its session at most once and never sends it again, with one exception: the first prompt call proves that the session took nothing because no process held its id (`{:error, {:stopped, :noproc}}`) or because it stopped for idleness (`{:error, {:stopped, {:shutdown, :idle}}}`, the reason that the idle stop gives a caller). Then the Task loads the session through `Helyx.Hub.resume/3` and sends the prompt again, once, so a stop at the moment of the send does not lose the wake-up (`Helyx.Send.text/3`, `docs/features/idle-unload.md`). The second send is safe because the first took nothing: a session that took the text may have written the user message of its turn (`TurnLoop.admit/3`), and a call that ends after that gives another reason (`:killed`, `:normal`, or the crash), not `:noproc` or the idle stop. A wake-up in doubt, whose prompt call went out with any other end and so with no answer that says the session took nothing, ends with the outcome `unconfirmed`; the user reads the outcome in `hub.schedules.list` and sends the prompt again by hand. Reason: the first three rounds of the review found a new double or lost send in each design that tried to learn after a crash whether an earlier send could still run (a prompt in the queue of a wait, a newer instance of the session, a subscription that ended); at most once needs no such knowledge, and a doubled prompt can repeat work that changes files, which a lost one cannot.
 
@@ -149,7 +149,7 @@ User stories:
 - `Helyx.Hub.Store.SQLite`: Hub's SQLite store module (decision 9, backed by `exqlite` in WAL mode), providing `open/1`, `close/1`, and all user, token, record, project, schedule, subscription, delivery, and peer queries (`owned/3`, `rows/2`, `put_peer/4`, `peer/3`, `delete_peer/4`, `peers/1`, etc.).
 - `Helyx.Hub.Subscriptions` and `Helyx.Hub.Webhook` (new, internal): the event subscription operations of decision 17 and the acceptance of a webhook. `Helyx.Hub.Access` delegates them to `Helyx.Hub.Access.Subscriptions`, and its schedule operations to `Helyx.Hub.Access.Schedules`.
 
-### Store schema (SQLite, `user_version` 10)
+### Store schema (SQLite, `user_version` 1)
 
 ```sql
 CREATE TABLE users (
@@ -165,6 +165,7 @@ CREATE TABLE tokens (
   key BLOB NOT NULL,                 -- SHA-256 of the token text, 32 bytes
   created_at INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX tokens_user ON tokens (user_id);
 
 CREATE TABLE projects (
   id TEXT PRIMARY KEY,               -- 12 characters
@@ -201,6 +202,7 @@ CREATE INDEX records_owner ON records (owner, updated_at);
 CREATE INDEX records_visibility ON records (visibility, updated_at);
 CREATE INDEX records_owner_active ON records (owner, cwd, active_at);
 CREATE INDEX records_visibility_active ON records (visibility, cwd, active_at);
+CREATE INDEX records_owner_active_all ON records (owner, active_at DESC, session_id ASC);
 
 CREATE TABLE labels (
   session_id TEXT NOT NULL REFERENCES records(session_id) ON DELETE CASCADE,
@@ -223,7 +225,12 @@ CREATE TABLE schedules (
   last_at INTEGER,
   last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed')),
   created_at INTEGER NOT NULL,
-  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE -- #921: nil for a schedule
+  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE, -- #921: nil for a schedule
+  timezone TEXT CHECK (length(CAST(timezone AS BLOB)) BETWEEN 1 AND 64),
+  local_time TEXT CHECK (local_time GLOB '[0-2][0-9]:[0-5][0-9]'),
+  weekdays TEXT CHECK (weekdays GLOB '[1-7]*'),
+  token_id TEXT NOT NULL,            -- granting user token id, or '' for owner/server grant
+  CHECK ((timezone IS NULL) = (local_time IS NULL))
 ) STRICT;
 CREATE INDEX schedules_at ON schedules (at);
 CREATE INDEX schedules_next_try ON schedules (next_try_at);
@@ -240,7 +247,8 @@ CREATE TABLE subscriptions (
   secret TEXT NOT NULL,              -- 43 characters, the base64url of 32 random bytes; the HMAC key
   created_at INTEGER NOT NULL,
   last_at INTEGER,
-  last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed'))
+  last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed')),
+  token_id TEXT NOT NULL             -- granting user token id, or '' for owner/server grant
 ) STRICT;
 CREATE INDEX subscriptions_owner ON subscriptions (owner);
 CREATE INDEX subscriptions_session ON subscriptions (session_id);
@@ -255,7 +263,7 @@ CREATE TABLE peers (
 ) STRICT;
 ```
 
-The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store is version 10; older stores migrate forward in one transaction before Hub serves, ending with v10 making `records.cwd` nullable (#1029). SQLite cannot add a table check with `ALTER`, so the pair rule of `parent_id` and `parent_kind` holds in the schema of a new file and in the store code of every write, which sets both or neither. A store of any other version stops the start with `{:error, {:store_version, n}}`.
+The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store is created directly at `user_version = 1` with nullable `records.cwd`, `token_id TEXT NOT NULL`, and the `CHECK` constraints on `records` (`parent_id`/`parent_kind`) and `schedules` (`timezone`/`local_time`). A store of any other version stops startup with `{:error, {:store_version, n}}`.
 
 The columns of a listing (decision 7): the feed writes `cwd` and `model` at the start of a session and at each change of model, and the `active_at` of each start and status change; the first `hub.records.update` of a session with no row writes them from the check of decision 8; a scan of `sessions.saved` writes the `cwd`, `model`, and `prompt` of a file that has no row, with the `mtime` of the file as `active_at`. The Hub call of the `check` of `resume`, `prompt`, `steer`, and `follow_up` of a session with a row, and the write of a delivered wake-up, set `active_at` to the time of the call, and set `prompt` when it is empty: the caller cuts the text to 1,024 bytes on a UTF-8 boundary before the Hub call, so no Hub call carries more of a text. A session with no row gets no write. So `mtime` of a record is the last time that Hub saw the session start, resume, change status, or take a text, not the file time, except for the row that a scan writes, whose `mtime` is the file time until Hub sees the session again; a text that reached the session around Hub (a tool, print mode) does not move them.
 
@@ -532,6 +540,6 @@ A refusal looks the same as a missing session, so the tests of #869 run each ope
 - Event subscriptions over OIDC and a product UI that makes one: the subscriptions of #921 are made by the Elixir API and the wire, and the agent lists and deletes them; no product screen or command makes one yet.
 - An event filter on a subscription: the sender chooses its events, and the agent reads the payload and can ignore it.
 - Users made or removed over the wire, and a command of `helyx` that does it: a product ticket when a second user is needed.
-- A migration of the store schema beyond version 4: the open upgrades a version 2 store to 5 with the parent columns of `records`, the `peers` table, and the inbox columns, a version 3 store with the `peers` table and the inbox columns, and a version 4 store with the inbox columns, and a store of any other version is refused.
+- Legacy schema migrations: Hub creates fresh stores directly at `user_version = 1` and refuses databases of any other version or missing the Hub schema.
 - Several humans in one session, billing, and a web client (ADR 0010).
 - A calendar rule with time zones for schedules (Accepted holes).
