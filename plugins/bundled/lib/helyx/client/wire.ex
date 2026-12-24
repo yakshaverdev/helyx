@@ -8,7 +8,7 @@ defmodule Helyx.Client.Wire do
   connection process reads and the writer process writes.
   """
 
-  alias Helyx.Client.Wire.Reader
+  alias Helyx.Client.Wire.{Reader, Writer}
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
 
@@ -187,12 +187,10 @@ defmodule Helyx.Client.Wire do
   defp responses(conn, [_other | rest], ref, acc), do: responses(conn, rest, ref, acc)
 
   @spec websocket(Mint.HTTP.t(), reference(), 101, Mint.Types.headers()) ::
-          {:ok, Mint.HTTP.t(), Mint.WebSocket.t()}
+          {:ok, Mint.HTTP.t(), term()}
           | {:error, Mint.HTTP.t(), String.t()}
   defp websocket(conn, ref, 101, headers) do
-    # Use the 4-arity form so Dialyzer sees Mint.WebSocket.new/4's opaque `t()` spec
-    # (`:mode` only affects `Mint.WebSocket.stream/2`, which we never call).
-    case Mint.WebSocket.new(conn, ref, 101, headers) do
+    case Mint.WebSocket.new(conn, ref, 101, headers, mode: :passive) do
       {:ok, conn, ws} ->
         {:ok, conn, ws}
 
@@ -206,7 +204,7 @@ defmodule Helyx.Client.Wire do
 
     with {:ok, reader, queue} <- early(reader, early),
          {:ok, nonce, reader, queue} <- challenge(socket, reader, queue, deadline, timeout),
-         {:ok, ws} <- send_frame(socket, ws, hello(nonce, token), timeout),
+         :ok <- send_frame(socket, hello(nonce, token), timeout),
          {:ok, reader, queue} <- welcome(socket, reader, queue, deadline, timeout),
          :ok <- settle(queue) do
       {:ok, {ws, Reader.set_max_frame(reader, Frame.max_server_frame())}}
@@ -333,16 +331,12 @@ defmodule Helyx.Client.Wire do
 
   defp valid_extensions?(_other), do: false
 
-  defp send_frame(socket, ws, frame, timeout) do
-    case Mint.WebSocket.encode(ws, {:text, JSON.encode!(frame)}) do
-      {:ok, ws, bytes} ->
-        case :gen_tcp.send(socket, bytes) do
-          :ok -> {:ok, ws}
-          {:error, reason} -> {:error, error_text(%Mint.TransportError{reason: reason}, timeout)}
-        end
+  defp send_frame(socket, frame, timeout) do
+    bytes = Writer.encode_frame({:text, JSON.encode!(frame)})
 
-      {:error, _ws, _reason} ->
-        {:error, :broken}
+    case :gen_tcp.send(socket, bytes) do
+      :ok -> :ok
+      {:error, reason} -> {:error, error_text(%Mint.TransportError{reason: reason}, timeout)}
     end
   end
 
