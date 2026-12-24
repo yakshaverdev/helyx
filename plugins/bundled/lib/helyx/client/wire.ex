@@ -190,7 +190,9 @@ defmodule Helyx.Client.Wire do
           {:ok, Mint.HTTP.t(), Mint.WebSocket.t()}
           | {:error, Mint.HTTP.t(), String.t()}
   defp websocket(conn, ref, 101, headers) do
-    case Mint.WebSocket.new(conn, ref, 101, headers, mode: :passive) do
+    # Use the 4-arity form so Dialyzer sees Mint.WebSocket.new/4's opaque `t()` spec
+    # (`:mode` only affects `Mint.WebSocket.stream/2`, which we never call).
+    case Mint.WebSocket.new(conn, ref, 101, headers) do
       {:ok, conn, ws} ->
         {:ok, conn, ws}
 
