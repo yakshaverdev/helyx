@@ -171,6 +171,32 @@ defmodule Helyx.Tool.Product do
   defp format_reload_error({:old_code_in_use, mods}),
     do: "old code still in use for: #{Enum.map_join(mods, ", ", &inspect/1)}"
 
+  defp format_reload_error({:load, reasons}) when is_list(reasons) do
+    "atomic load rejected: " <>
+      Enum.map_join(reasons, ", ", fn
+        {mod, why} -> "#{inspect(mod)} (#{inspect(why)})"
+        other -> inspect(other)
+      end)
+  end
+
+  defp format_reload_error(:compile_timeout), do: "compilation timed out"
+
+  defp format_reload_error(:compiler_unavailable),
+    do: "Elixir compiler is not available in this runtime"
+
+  defp format_reload_error(:invalid_utf8), do: "source file is not valid UTF-8"
+
+  defp format_reload_error(:stale_build),
+    do: "reload superseded or file changed during compilation; retry reload"
+
+  defp format_reload_error(:cancelled), do: "reload was cancelled"
+
+  defp format_reload_error({:compile_crashed, {:exit_status, status}}),
+    do: "compiler process exited with status #{status}"
+
+  defp format_reload_error({:compile_crashed, reason}),
+    do: "compiler process crashed (#{ProductSupervisor.format_error(reason)})"
+
   defp format_reload_error(reason), do: inspect(reason)
 
   defp format_position({line, col}) when is_integer(line) and is_integer(col),

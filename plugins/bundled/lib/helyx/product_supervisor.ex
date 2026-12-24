@@ -13,14 +13,17 @@ defmodule Helyx.ProductSupervisor do
   product plugins after a fix or a rollback; `enter_safe_mode/1` disables
   product plugins and stops product children.
 
-  `reload_module/2` compiles a trusted local source file to a temporary
-  folder first (module bodies execute during compilation, while
-  `CompileGuard` blocks `@compile :autoload`), refuses to purge or load
-  modules under the bare-layer `Helyx` namespace (or outside `:namespace`
-  when configured), checks `:code.soft_purge/1` (refusing cleanly when old
-  code is still referenced by a process, never hard-purging), and loads the
-  batch with `:code.atomic_load/1` so a load failure or `@on_load` callback
-  rejects the whole batch without leaving partial code loaded.
+  `reload_module/2` compiles a trusted local source file inside a separate
+  compiler BEAM OS process (under `Helyx.Watchdog`) to a temporary directory,
+  verifies the file has not changed during compilation (rejecting stale builds),
+  refuses to purge or load modules under the bare-layer `Helyx` namespace (or
+  outside `:namespace` when configured), checks `:code.soft_purge/1` (refusing
+  cleanly when old code is still referenced by a process, never hard-purging),
+  and loads the batch atomically with `:code.atomic_load/1` so a compile
+  failure, load rejection, or `@on_load` callback leaves every previously loaded
+  module intact and callable. Compiling trusted code in a separate VM protects
+  already-loaded code in the server VM; it does not sandbox untrusted code or
+  undo external side effects executed at compile time.
 
   Options of `start_link/1`:
 
@@ -35,6 +38,11 @@ defmodule Helyx.ProductSupervisor do
       (bare-layer `Helyx.*` modules are always refused)
     * `:compile_timeout_ms` - maximum milliseconds allowed for a
       `reload_module/2` compilation before it is aborted (default `30_000`)
+    * `:compiler` - compiler launcher for `reload_module/2`: `:auto` (default,
+      resolves `<code.root_dir>/bin/erl`, `perl`, and Elixir's compiler beams),
+      an explicit `erl` executable path, or `nil` (returns
+      `{:error, :compiler_unavailable}`, as in packaged releases without a
+      compiler)
     * `:safe_mode` - start with no product child running and product plugins
       disabled (default `false`)
     * `:safe_mode_reason` - optional sanitized reason string recorded in
@@ -54,9 +62,10 @@ defmodule Helyx.ProductSupervisor do
 
   require Logger
 
-  alias Helyx.ProductSupervisor.CompileGuard
+  alias Helyx.ProductSupervisor.Compiler
 
   @default_compile_timeout_ms 30_000
+  @stop_workers_timeout_ms 2_000
 
   @type mode :: :full | :safe
   @type status :: %{
@@ -93,14 +102,24 @@ defmodule Helyx.ProductSupervisor do
   def restart_full(server), do: GenServer.call(server, :restart_full, :infinity)
 
   @doc """
-  Compiles trusted local source `file_path` in-VM (so module bodies run during
-  compilation), while `CompileGuard` blocks `@compile :autoload` and `load/2`
-  refuses to purge or load any bare-layer `Helyx.*` module or module outside
-  `:namespace`. Before loading, verifies no process still references old code
-  with `:code.soft_purge/1` and loads the compiled modules atomically with
-  `:code.atomic_load/1`. A syntax, compile, namespace, busy-old-code, or
-  atomic-load error leaves the currently loaded code untouched and returns
-  `{:error, reason}`.
+  Compiles an immutable snapshot of trusted local source `file_path` inside a
+  separate compiler BEAM OS process (preserving product code paths, loaded
+  application specs, prior reloaded modules, portable `Application.compile_env/3`
+  values including structs, regexes, and external captures, `Mix.env()` and
+  `Mix.Project.config()` when Mix is running, and compiler options except
+  parent-VM `:tracers`), verifies neither the file nor the supervisor's load
+  generation changed during compilation, refuses to purge or load any
+  bare-layer `Helyx.*` module or module outside `:namespace`, checks
+  `:code.soft_purge/1` without killing active callers, and loads the batch
+  atomically with `:code.atomic_load/1`.
+
+  A syntax, invalid-UTF-8, compile, timeout, stale-build, cancelled,
+  missing-compiler, namespace, busy-old-code, or atomic-load error leaves
+  currently loaded code untouched and returns `{:error, reason}`. Compiling
+  trusted code in another VM protects loaded code; it does not isolate
+  untrusted code or undo external effects, and live VM-only application env
+  values (PIDs, ports, non-Regex refs, anonymous closures) cannot cross into
+  the compiler VM.
   """
   @spec reload_module(GenServer.server(), Path.t()) :: {:ok, [module()]} | {:error, term()}
   def reload_module(server, file_path),
@@ -176,6 +195,7 @@ defmodule Helyx.ProductSupervisor do
       product_plugins: Keyword.get(opts, :product_plugins, []),
       namespace: normalize_namespace(Keyword.get(opts, :namespace)),
       compile_timeout_ms: Keyword.get(opts, :compile_timeout_ms, @default_compile_timeout_ms),
+      compiler: Keyword.get(opts, :compiler, :auto),
       state_file: state_file,
       on_error: Keyword.get(opts, :on_error),
       intensity: [
@@ -185,7 +205,11 @@ defmodule Helyx.ProductSupervisor do
       sup: nil,
       child_monitors: %{},
       last_child_exit: nil,
-      last_error: nil
+      last_error: nil,
+      active_reload: nil,
+      reload_queue: [],
+      cancelling: %{},
+      reload_seq: 0
     }
 
     marker_exists? = state_file != nil and File.exists?(state_file)
@@ -223,6 +247,7 @@ defmodule Helyx.ProductSupervisor do
   end
 
   def handle_call(:enter_safe_mode, _from, state) do
+    state = cancel_all_reloads(state, :cancelled, true)
     disable_product_plugins(state)
 
     {last_error, marker_reason} =
@@ -250,31 +275,53 @@ defmodule Helyx.ProductSupervisor do
     {:reply, result, state}
   end
 
-  def handle_call({:reload, file_path}, _from, state) do
-    case reload(file_path, state.compile_timeout_ms, state.namespace) do
-      {:ok, modules} -> {:reply, {:ok, modules}, clear_reload_error(state)}
-      {:error, reason} -> {:reply, {:error, reason}, fail(state, {:reload, reason})}
+  def handle_call({:reload, file_path}, {caller_pid, _tag} = from, state) do
+    abs_path = Path.expand(file_path)
+    state = supersede_path(state, abs_path)
+
+    case Compiler.resolve(state.compiler) do
+      {:ok, spec} ->
+        caller_ref = Process.monitor(caller_pid)
+        req = %{abs_path: abs_path, from: from, caller_ref: caller_ref, spec: spec}
+        state = %{state | reload_queue: state.reload_queue ++ [req]}
+        {:noreply, maybe_start_next_reload(state)}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, fail(state, {:reload, reason})}
     end
   end
 
   @impl true
-  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
-    case Map.pop(state.child_monitors, ref) do
-      {nil, _monitors} ->
+  def handle_info({:reload_done, abs_path, seq, result}, state) do
+    case state.active_reload do
+      %{abs_path: ^abs_path, seq: ^seq, from: from, ref: ref, caller_ref: caller_ref} = entry ->
+        Process.demonitor(ref, [:flush])
+        Process.demonitor(caller_ref, [:flush])
+        state = %{state | active_reload: nil}
+        state = finish_reload(state, abs_path, entry, from, result)
+        {:noreply, maybe_start_next_reload(state)}
+
+      _stale ->
         {:noreply, state}
+    end
+  end
 
-      {{id, _child_pid}, monitors} ->
-        last_exit =
-          if reason in [:normal, :shutdown, :killed, :noproc],
-            do: state.last_child_exit,
-            else: {id, reason}
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    cond do
+      Map.has_key?(state.child_monitors, ref) ->
+        handle_child_down(ref, reason, state)
 
-        monitors = if state.sup, do: refresh_child_monitors(state.sup, monitors), else: monitors
-        {:noreply, %{state | child_monitors: monitors, last_child_exit: last_exit}}
+      Map.has_key?(state.cancelling, ref) ->
+        state = %{state | cancelling: Map.delete(state.cancelling, ref)}
+        {:noreply, maybe_start_next_reload(state)}
+
+      true ->
+        handle_reload_down(ref, reason, state)
     end
   end
 
   def handle_info({:EXIT, sup, reason}, %{sup: sup} = state) do
+    state = cancel_all_reloads(state, :cancelled, false)
     error = crash_error(reason, state.last_child_exit)
     demonitor_children(state.child_monitors)
     disable_product_plugins(state)
@@ -286,8 +333,43 @@ defmodule Helyx.ProductSupervisor do
   # Exits of other linked processes, such as a supervisor whose start failed.
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
-  # Late tracer report arriving after compile cleanup.
-  def handle_info({:compile_worker, _pid}, state), do: {:noreply, state}
+  @impl true
+  def terminate(_reason, state) do
+    _ = cancel_all_reloads(state, :cancelled, true)
+    :ok
+  end
+
+  defp handle_child_down(ref, reason, state) do
+    {{id, _child_pid}, monitors} = Map.pop!(state.child_monitors, ref)
+
+    last_exit =
+      if reason in [:normal, :shutdown, :killed, :noproc],
+        do: state.last_child_exit,
+        else: {id, reason}
+
+    monitors = if state.sup, do: refresh_child_monitors(state.sup, monitors), else: monitors
+    {:noreply, %{state | child_monitors: monitors, last_child_exit: last_exit}}
+  end
+
+  defp handle_reload_down(ref, reason, %{active_reload: %{ref: ref} = entry} = state) do
+    Process.demonitor(entry.caller_ref, [:flush])
+    err = {:compile_crashed, reason}
+    GenServer.reply(entry.from, {:error, err})
+    state = fail(%{state | active_reload: nil}, {:reload, err})
+    {:noreply, maybe_start_next_reload(state)}
+  end
+
+  defp handle_reload_down(ref, _reason, %{active_reload: %{caller_ref: ref} = entry} = state) do
+    send(entry.worker, :cancel)
+    cancelling = Map.put(state.cancelling, entry.ref, entry.worker)
+    state = %{state | active_reload: nil, cancelling: cancelling}
+    {:noreply, maybe_start_next_reload(state)}
+  end
+
+  defp handle_reload_down(ref, _reason, state) do
+    queue = Enum.reject(state.reload_queue, &(&1.caller_ref == ref))
+    {:noreply, %{state | reload_queue: queue}}
+  end
 
   defp start_full(state) do
     opts = [strategy: :one_for_one] ++ state.intensity
@@ -549,6 +631,9 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
+  defp reason_summary({:exit_status, status}) when is_integer(status),
+    do: "exit_status #{status}"
+
   defp reason_summary(%mod{}), do: inspect(mod)
   defp reason_summary(atom) when is_atom(atom), do: inspect(atom)
   defp reason_summary({tag, inner}) when is_atom(tag), do: "#{tag}: #{reason_summary(inner)}"
@@ -596,148 +681,166 @@ defmodule Helyx.ProductSupervisor do
   defp id_summary(id) when is_atom(id), do: inspect(id)
   defp id_summary(_id), do: "child"
 
-  defp reload(file_path, timeout_ms, namespace) do
-    abs_path = Path.expand(file_path)
+  defp maybe_start_next_reload(
+         %{active_reload: nil, cancelling: cancelling, reload_queue: [req | rest]} = state
+       )
+       when map_size(cancelling) == 0 do
+    state = %{state | reload_queue: rest}
 
+    case read_reload_source(req.abs_path) do
+      {:ok, source, source_hash} ->
+        start_reload_worker(state, req, source, source_hash)
+
+      {:error, reason} ->
+        Process.demonitor(req.caller_ref, [:flush])
+        GenServer.reply(req.from, {:error, reason})
+        state |> fail({:reload, reason}) |> maybe_start_next_reload()
+    end
+  end
+
+  defp maybe_start_next_reload(state), do: state
+
+  defp read_reload_source(abs_path) do
     with {:ok, source} <- File.read(abs_path),
-         {:ok, _quoted} <- Code.string_to_quoted(source, file: abs_path),
-         {:ok, binaries} <- compile(abs_path, timeout_ms),
-         {:ok, modules} <- load(binaries, namespace) do
-      {:ok, modules}
-    else
-      {:error, {meta, message, token}} -> {:error, {:syntax, meta, message, token}}
-      {:error, reason} -> {:error, reason}
+         :ok <- check_utf8(source) do
+      {:ok, source, :crypto.hash(:sha256, source)}
     end
   end
 
-  # Compile in-VM to a temporary folder so reloaded modules see the running
-  # VM's code, `Application.compile_env/3`, and `Mix.env()`, while
-  # `CompileGuard` blocks any `@compile` autoload option (including computed
-  # attributes and `@before_compile` callbacks) ahead of `soft_purge/1` +
-  # `atomic_load/1` and a monitored worker enforces `timeout_ms`.
-  defp compile(abs_path, timeout_ms) do
-    dir =
-      Path.expand(
-        Path.join(System.tmp_dir!(), "helyx-reload-#{System.unique_integer([:positive])}")
-      )
-
-    File.mkdir_p!(dir)
-
-    try do
-      :global.trans({{__MODULE__, :compile}, self()}, fn ->
-        compile_guarded(abs_path, dir, timeout_ms)
-      end)
-    after
-      File.rm_rf!(dir)
-    end
+  defp check_utf8(source) do
+    if String.valid?(source), do: :ok, else: {:error, :invalid_utf8}
   end
 
-  defp compile_guarded(abs_path, dir, timeout_ms) do
-    loaded_before = MapSet.new(:code.all_loaded(), &elem(&1, 0))
-    prev_tracers = Code.get_compiler_option(:tracers)
-    CompileGuard.set_target(abs_path, self())
-    Code.put_compiler_option(:tracers, [CompileGuard | prev_tracers])
+  defp start_reload_worker(state, req, source, source_hash) do
+    parent = self()
+    seq = state.reload_seq + 1
+    timeout_ms = state.compile_timeout_ms
+    abs_path = req.abs_path
 
-    try do
-      run_compile_worker(abs_path, dir, timeout_ms)
-    after
-      Code.put_compiler_option(:tracers, prev_tracers)
-      CompileGuard.clear_target()
-      drain_worker_messages([])
-      cleanup_compiled_dir(dir, loaded_before)
-    end
-  end
-
-  defp cleanup_compiled_dir(dir, loaded_before) do
-    expanded_dir = Path.expand(dir)
-    _ = :code.del_path(String.to_charlist(expanded_dir))
-    prefix = expanded_dir <> "/"
-
-    for {mod, file} <- :code.all_loaded(),
-        not MapSet.member?(loaded_before, mod),
-        is_list(file),
-        String.starts_with?(Path.expand(List.to_string(file)), prefix) do
-      :code.delete(mod)
-      :code.soft_purge(mod)
-    end
-
-    :ok
-  end
-
-  defp run_compile_worker(abs_path, dir, timeout_ms) do
-    {pid, ref} =
+    {worker, ref} =
       spawn_monitor(fn ->
-        result =
-          case Kernel.ParallelCompiler.compile_to_path([abs_path], dir, return_diagnostics: true) do
-            {:ok, modules, _warnings} ->
-              {:ok, for(module <- modules, do: {module, File.read!(beam(dir, module))})}
+        parent_ref = Process.monitor(parent)
 
-            {:error, errors, _warnings} ->
-              {:error, {:compile, Enum.map(errors, &diagnostic/1)}}
-          end
-
-        exit({:compile_result, result})
+        case Compiler.compile(req.spec, abs_path, source, timeout_ms, parent_ref) do
+          :cancelled -> :ok
+          result -> send(parent, {:reload_done, abs_path, seq, result})
+        end
       end)
 
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    await_compile(pid, ref, deadline, [])
+    entry = %{
+      abs_path: abs_path,
+      seq: seq,
+      from: req.from,
+      worker: worker,
+      ref: ref,
+      caller_ref: req.caller_ref,
+      source_hash: source_hash
+    }
+
+    %{state | reload_seq: seq, active_reload: entry}
   end
 
-  defp await_compile(pid, ref, deadline, workers) do
-    rem_ms = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    receive do
-      {:compile_worker, worker} ->
-        await_compile(pid, ref, deadline, [worker | workers])
-
-      {:DOWN, ^ref, :process, ^pid, {:compile_result, result}} ->
-        result
-
-      {:DOWN, ^ref, :process, ^pid, reason} ->
-        {:error, {:compile_crashed, reason}}
-    after
-      rem_ms ->
-        kill_compile_tree(pid, ref, workers)
-        {:error, :compile_timeout}
+  defp finish_reload(state, abs_path, entry, from, {:ok, binaries}) do
+    with :ok <- verify_source_current(abs_path, entry.source_hash),
+         {:ok, modules} <- load(binaries, state.namespace) do
+      Compiler.record_reloaded_beams(binaries)
+      GenServer.reply(from, {:ok, modules})
+      clear_reload_error(state)
+    else
+      {:error, reason} ->
+        GenServer.reply(from, {:error, reason})
+        fail(state, {:reload, reason})
     end
   end
 
-  defp kill_compile_tree(coord, coord_ref, workers) do
-    monitored =
-      case Process.info(coord, :monitors) do
-        {:monitors, list} -> for {:process, p} <- list, is_pid(p), do: p
-        _ -> []
-      end
+  defp finish_reload(state, _abs_path, _entry, from, {:error, reason}) do
+    GenServer.reply(from, {:error, reason})
+    fail(state, {:reload, reason})
+  end
 
-    all = Enum.uniq([coord | monitored ++ drain_worker_messages(workers)])
-    refs = Enum.map(all, &{&1, Process.monitor(&1)})
-    Enum.each(all, &Process.exit(&1, :kill))
+  defp verify_source_current(abs_path, expected_hash) do
+    case File.read(abs_path) do
+      {:ok, current} ->
+        if :crypto.hash(:sha256, current) == expected_hash,
+          do: :ok,
+          else: {:error, :stale_build}
 
-    Enum.each(refs, fn {p, r} ->
-      receive do
-        {:DOWN, ^r, :process, ^p, _reason} -> :ok
-      end
+      {:error, _reason} ->
+        {:error, :stale_build}
+    end
+  end
+
+  defp supersede_path(state, abs_path) do
+    state = cancel_active_if_path(state, abs_path, :stale_build)
+    {stale, kept} = Enum.split_with(state.reload_queue, &(&1.abs_path == abs_path))
+
+    Enum.each(stale, fn req ->
+      Process.demonitor(req.caller_ref, [:flush])
+      GenServer.reply(req.from, {:error, :stale_build})
     end)
 
-    receive do
-      {:DOWN, ^coord_ref, :process, ^coord, _reason} -> :ok
-    after
-      0 -> :ok
-    end
+    %{state | reload_queue: kept}
   end
 
-  defp drain_worker_messages(acc) do
-    receive do
-      {:compile_worker, worker} -> drain_worker_messages([worker | acc])
-    after
-      0 -> acc
-    end
+  defp cancel_active_if_path(
+         %{active_reload: %{abs_path: abs_path} = entry} = state,
+         abs_path,
+         reason
+       ) do
+    Process.demonitor(entry.caller_ref, [:flush])
+    send(entry.worker, :cancel)
+    GenServer.reply(entry.from, {:error, reason})
+    cancelling = Map.put(state.cancelling, entry.ref, entry.worker)
+    %{state | active_reload: nil, cancelling: cancelling}
   end
 
-  defp beam(dir, module), do: Path.join(dir, "#{module}.beam")
+  defp cancel_active_if_path(state, _abs_path, _reason), do: state
 
-  defp diagnostic(%{message: message, position: position}),
-    do: %{message: message, position: position}
+  defp cancel_all_reloads(state, reason, await?) do
+    cancelling =
+      case state.active_reload do
+        nil ->
+          state.cancelling
+
+        entry ->
+          Process.demonitor(entry.caller_ref, [:flush])
+          send(entry.worker, :cancel)
+          GenServer.reply(entry.from, {:error, reason})
+          Map.put(state.cancelling, entry.ref, entry.worker)
+      end
+
+    Enum.each(state.reload_queue, fn req ->
+      Process.demonitor(req.caller_ref, [:flush])
+      GenServer.reply(req.from, {:error, reason})
+    end)
+
+    cancelling = if await?, do: await_cancelling(cancelling), else: cancelling
+    %{state | active_reload: nil, reload_queue: [], cancelling: cancelling}
+  end
+
+  defp await_cancelling(cancelling) when map_size(cancelling) == 0, do: %{}
+
+  defp await_cancelling(cancelling) do
+    deadline = System.monotonic_time(:millisecond) + @stop_workers_timeout_ms
+    await_cancelling_loop(cancelling, deadline)
+  end
+
+  defp await_cancelling_loop(cancelling, _deadline) when map_size(cancelling) == 0, do: %{}
+
+  defp await_cancelling_loop(cancelling, deadline) do
+    rem_ms = deadline - System.monotonic_time(:millisecond)
+
+    if rem_ms <= 0 do
+      cancelling
+    else
+      receive do
+        {:DOWN, ref, :process, _pid, _reason} when is_map_key(cancelling, ref) ->
+          await_cancelling_loop(Map.delete(cancelling, ref), deadline)
+      after
+        rem_ms -> cancelling
+      end
+    end
+  end
 
   defp load([], _namespace), do: {:ok, []}
 
