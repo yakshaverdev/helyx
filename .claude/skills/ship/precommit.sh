@@ -51,10 +51,14 @@ if [ "$run_rust" -eq 0 ]; then
 fi
 
 if [ "$run_rust" -eq 1 ] && [ -f clients/rust/Cargo.toml ]; then
-  for step in "fmt --check" "clippy --locked --workspace --all-targets -- -D warnings" "test --locked --workspace"; do
-    echo "==> precommit clients/rust: cargo $step"
+  # `dejatest`, when it is installed, skips a test run that already passed on
+  # this exact tree (`.dejatest.toml`).
+  cached=""
+  command -v dejatest >/dev/null 2>&1 && cached="dejatest -- "
+  for step in "cargo fmt --check" "cargo clippy --locked --workspace --all-targets -- -D warnings" "${cached}cargo test --locked --workspace"; do
+    echo "==> precommit clients/rust: $step"
     # shellcheck disable=SC2086 # the step is a list of words
-    (cd clients/rust && run_cmd cargo $step) || failed+=("clients/rust: cargo $step")
+    (cd clients/rust && run_cmd $step) || failed+=("clients/rust: $step")
   done
 fi
 

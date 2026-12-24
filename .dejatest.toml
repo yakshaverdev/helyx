@@ -1,0 +1,22 @@
+# Config of dejatest (https://github.com/yakshaverdev/dejatest), which skips a
+# test run that already passed on identical code. See "Test cache" in AGENTS.md.
+
+# HELYX_SLOW selects the test tier (test_helper.exs). The voice and OpenCode
+# code reads the other names from the environment.
+env = ["HELYX_*", "OPENAI_API_KEY", "OPENCODE_*"]
+
+# No test reads these paths. Do not add:
+# - docs/features/ or docs/adr/: tests read wire-protocol.md and check that
+#   the files of the docs map exist.
+# - AGENTS.md, CLAUDE.md or README.md: the model context code reads context
+#   files from each parent folder of a test tmp_dir.
+ignore = [
+  "docs/research/",
+  "docs/agents/",
+  "docs/launch.md",
+  ".impeccable/",
+  ".github/",
+  "CONTEXT.md",
+  "DESIGN.md",
+  "PRODUCT.md",
+]

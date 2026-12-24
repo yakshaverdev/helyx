@@ -60,6 +60,15 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs all 7 required jobs — all 
 After changing dependencies in any `mix.exs`, update locks across projects:
 `for d in . plugins/* apps/*; do (cd "$d" && mix deps.get); done`
 
+### Test cache (dejatest)
+
+[`dejatest`](https://github.com/yakshaverdev/dejatest) skips a test run that already passed on identical code. All worktrees of a clone share the cache. The config is `.dejatest.toml`. If `dejatest` is not installed, run the bare command.
+
+- Put `dejatest --` before a local test command, in the folder of the project: `dejatest -- mix test path/to/file_test.exs`, `cd clients/rust && dejatest -- cargo test --locked -p helyx-client-core`.
+- `dejatest: cached` means that the tests passed on this exact tree. Accept it as the result. To look for a flaky test, use `dejatest --fresh -- <cmd>`.
+- Do not wrap `mix precommit` or `.claude/skills/ship/precommit.sh`: they call `dejatest` for the steps that it can cache.
+- Do not wrap `mix test --failed` or `--stale` (stored state), `--include integration`, `--include cargo` or `--include real_claude` (external programs), or Vitest in `clients/` (`node_modules` is not in the cache key).
+
 ## Elixir guidelines
 
 - Pattern matching and multiple function clauses over conditional chains.

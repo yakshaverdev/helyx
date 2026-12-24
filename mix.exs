@@ -199,7 +199,7 @@ defmodule Helyx.MixProject do
         run_status(dir, "mix", args)
 
       MapSet.member?(plan.test_projects, dir) ->
-        run_status(dir, "mix", ["test"]) ++
+        run_cached(dir, "mix", ["test"]) ++
           run_only_integration(dir, Map.get(plan.integration_tests, dir, []))
 
       Map.has_key?(plan.targeted_tests, dir) ->
@@ -221,6 +221,15 @@ defmodule Helyx.MixProject do
 
   defp run_only_integration(dir, files),
     do: run_status(dir, "mix", ["test", "--only", "integration" | files])
+
+  # `dejatest`, when it is installed, skips a step that already passed on this
+  # exact tree (`.dejatest.toml`). Do not use it for `:integration` or `:cargo`
+  # tests: they depend on programs that its key does not see.
+  defp run_cached(dir, cmd, argv) do
+    if System.find_executable("dejatest"),
+      do: run_status(dir, "dejatest", ["--", cmd | argv]),
+      else: run_status(dir, cmd, argv)
+  end
 
   defp run_status(dir, cmd, argv) do
     case run_argv(dir, cmd, argv) do
