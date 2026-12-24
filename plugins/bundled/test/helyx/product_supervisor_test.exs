@@ -140,6 +140,27 @@ defmodule Helyx.ProductSupervisorTest do
 
   defp read_marker!(path), do: path |> File.read!() |> JSON.decode!()
 
+  defp wait_for_file(path, timeout_ms), do: wait_until(fn -> File.regular?(path) end, timeout_ms)
+
+  defp wait_until(fun, timeout_ms \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_until(fun, deadline)
+  end
+
+  defp do_wait_until(fun, deadline) do
+    cond do
+      fun.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(10)
+        do_wait_until(fun, deadline)
+    end
+  end
+
   test "starts safe or full, toggles Core plugins on enter_safe_mode/crash, and recovers" do
     safe = start([children: [TestWorker], safe_mode: true], :ps_safe)
 
@@ -338,11 +359,16 @@ defmodule Helyx.ProductSupervisorTest do
       %{module: module, path: path, write: write}
     end
 
-    test "reloads valid code and preserves loaded code on missing, syntax, or compile errors",
+    test "reloads valid code and preserves loaded code on missing, invalid UTF-8, syntax, compile, or missing compiler",
          %{tmp_dir: dir} = ctx do
       server = start(safe_mode: true)
 
       assert quiet_reload(server, Path.join(dir, "none.ex")) == {:error, :enoent}
+
+      bad_utf8 = Path.join(dir, "bad_utf8.ex")
+      File.write!(bad_utf8, <<0xFF, 0xFE>>)
+      assert quiet_reload(server, bad_utf8) == {:error, :invalid_utf8}
+      assert Process.alive?(server)
 
       ctx.write.("def version, do: (2")
       assert {:error, {:syntax, _, _, _}} = quiet_reload(server, ctx.path)
@@ -353,13 +379,45 @@ defmodule Helyx.ProductSupervisorTest do
       assert {:error, {:compile, [_ | _]}} = quiet_reload(server, ctx.path)
       assert ctx.module.version() == 1
 
+      # Compile-time exceptions (direct or from a macro) preserve banner and source line.
+      ctx.write.("raise \"compile boom\"\ndef version, do: 9")
+
+      assert {:error, {:compile, [%{message: boom_msg, position: 2}]}} =
+               quiet_reload(server, ctx.path)
+
+      assert boom_msg =~ "RuntimeError" and boom_msg =~ "compile boom"
+
+      macro_boom = fresh_mod("FakeProduct.MacroBoom")
+
+      macro_boom_path =
+        write_mods!(dir, "macro_boom.ex", [
+          {macro_boom, "defmacro boom, do: raise(\"in macro\")"},
+          {ctx.module,
+           "require #{inspect(macro_boom)}\n#{inspect(macro_boom)}.boom()\ndef version, do: 9"}
+        ])
+
+      assert {:error, {:compile, [%{message: macro_msg, position: 7}]}} =
+               quiet_reload(server, macro_boom_path)
+
+      assert macro_msg =~ "RuntimeError" and macro_msg =~ "in macro"
+      assert ctx.module.version() == 1
+
       ctx.write.("def version, do: 2")
       assert quiet_reload(server, ctx.path) == {:ok, [ctx.module]}
       assert ctx.module.version() == 2
       assert ProductSupervisor.status(server).last_error == nil
+
+      # Packaged releases without a compiler return :compiler_unavailable and keep v2.
+      for {id, compiler} <- [ps_no_compiler: nil, ps_bad_compiler: "/nonexistent/erl"] do
+        ps = start([safe_mode: true, compiler: compiler], id)
+        assert {:error, :compiler_unavailable} = quiet_reload(ps, ctx.path)
+        assert ctx.module.version() == 2
+        stop_supervised!(id)
+      end
     end
 
-    test "failed multi-module compiles and @on_load batches never leak or overwrite loaded code",
+    @tag :integration
+    test "failed multi-module compiles and @on_load batches keep both loaded modules callable until retry",
          %{tmp_dir: dir} = ctx do
       server = start(safe_mode: true)
       server_ref = Process.monitor(server)
@@ -391,60 +449,57 @@ defmodule Helyx.ProductSupervisorTest do
       assert :code.is_loaded(macro_b) == false
       assert :code.get_path() -- before_paths == []
 
-      # 2. Pre-loaded struct module keeps v1 while new siblings in a failed batch are purged.
-      struct_mod = fresh_mod("FakeProduct.ExistingStruct")
-      user_mod = fresh_mod("FakeProduct.StructUser")
-      broken_mod = fresh_mod("FakeProduct.StructBroken")
-
-      v1_path =
-        write_mods!(dir, "struct_v1.ex", [
-          {struct_mod, "defstruct value: :v1\ndef version, do: 1"}
-        ])
-
-      capture_io(:stderr, fn -> Code.compile_file(v1_path) end)
-      assert struct!(struct_mod) == %{__struct__: struct_mod, value: :v1}
-
-      v2_fail_path =
-        write_mods!(dir, "struct_v2_fail.ex", [
-          {struct_mod, "defstruct value: :v2\ndef version, do: 2"},
-          {user_mod,
-           """
-           @v #{inspect(struct_mod)}.version()
-           def build, do: {%#{inspect(struct_mod)}{}, @v}
-           defmacro tag, do: :from_user
-           """},
-          {broken_mod,
-           """
-           require #{inspect(user_mod)}
-           @t #{inspect(user_mod)}.tag()
-           def broken, do: {@t, undefined_call()}
-           """}
-        ])
-
-      assert {:error, {:compile, [_ | _]}} = quiet_reload(server, v2_fail_path)
-      assert :code.is_loaded(struct_mod) != false
-      assert struct_mod.version() == 1
-      assert struct!(struct_mod) == %{__struct__: struct_mod, value: :v1}
-      assert :code.is_loaded(user_mod) == false
-      assert :code.is_loaded(broken_mod) == false
-
-      # 3. Atomic load rejects a batch with @on_load without partial load or supervisor crash.
+      # 2. Two pre-loaded modules stay callable at v1 across failed compile and @on_load
+      # rejection, then both update atomically on a valid retry.
+      pair_a = fresh_mod("FakeProduct.PairA")
+      pair_b = fresh_mod("FakeProduct.PairB")
       on_load_mod = fresh_mod("FakeProduct.OnLoad")
+      pair_path = Path.join(dir, "pair.ex")
 
-      on_load_path =
-        write_mods!(dir, "batch.ex", [
-          {ctx.module, "def version, do: 2"},
-          {on_load_mod, "@on_load :init\ndef init, do: :ok"}
-        ])
+      write_mods!(dir, "pair.ex", [
+        {pair_a, "defstruct value: :v1\ndef version, do: 1"},
+        {pair_b, "def version, do: 1"}
+      ])
 
-      assert {:error, {:load, reasons}} = quiet_reload(server, on_load_path)
+      capture_io(:stderr, fn -> Code.compile_file(pair_path) end)
+      assert pair_a.version() == 1 and pair_b.version() == 1
+      assert struct!(pair_a) == %{__struct__: pair_a, value: :v1}
+
+      write_mods!(dir, "pair.ex", [
+        {pair_a, "defstruct value: :v2\ndef version, do: 2"},
+        {pair_b, "def version, do: undefined_call()"}
+      ])
+
+      assert {:error, {:compile, [_ | _]}} = quiet_reload(server, pair_path)
+      assert pair_a.version() == 1 and pair_b.version() == 1
+      assert struct!(pair_a) == %{__struct__: pair_a, value: :v1}
+
+      write_mods!(dir, "pair.ex", [
+        {pair_a, "defstruct value: :v2\ndef version, do: 2"},
+        {pair_b, "def version, do: 2"},
+        {on_load_mod, "@on_load :init\ndef init, do: :ok"}
+      ])
+
+      assert {:error, {:load, reasons}} = quiet_reload(server, pair_path)
       assert {on_load_mod, :on_load_not_allowed} in reasons
       assert Process.alive?(server)
       refute_received {:DOWN, ^server_ref, :process, ^server, _}
-      assert ctx.module.version() == 1
+      assert pair_a.version() == 1 and pair_b.version() == 1
       refute :code.is_loaded(on_load_mod)
+
+      write_mods!(dir, "pair.ex", [
+        {pair_a, "defstruct value: :v2\ndef version, do: 2"},
+        {pair_b, "def version, do: 2"}
+      ])
+
+      assert {:ok, loaded} = quiet_reload(server, pair_path)
+      assert Enum.sort(loaded) == Enum.sort([pair_a, pair_b])
+      assert pair_a.version() == 2 and pair_b.version() == 2
+      assert struct!(pair_a) == %{__struct__: pair_a, value: :v2}
+      assert ctx.module.version() == 1
     end
 
+    @tag :integration
     test "refuses reload cleanly when old code is still referenced by a live process", ctx do
       server = start(safe_mode: true)
 
@@ -486,11 +541,13 @@ defmodule Helyx.ProductSupervisorTest do
       assert ctx.module.version() == 3
     end
 
-    test "CompileGuard blocks autoload attributes, @before_compile, and concurrent races",
+    @tag :integration
+    test "separate compiler VM isolates @compile :autoload, external crashes, and concurrent reloads",
          %{tmp_dir: dir} = ctx do
       server = start(safe_mode: true)
       broken_mod = fresh_mod("FakeProduct.Broken")
 
+      # 1. `@compile [autoload: true]` in a broken batch runs only in the child VM.
       autoload_path =
         write_mods!(dir, "autoload_batch.ex", [
           {ctx.module, "@opts [autoload: true]\n@compile @opts\ndef version, do: 2"},
@@ -500,112 +557,348 @@ defmodule Helyx.ProductSupervisorTest do
       assert {:error, {:compile, [_ | _]}} = quiet_reload(server, autoload_path)
       assert ctx.module.version() == 1
 
-      # A trailing @before_compile callback injecting {:autoload, true} is also blocked.
-      inj_mod = fresh_mod("FakeProduct.BeforeInj")
+      # 2. A forbidden module with `@compile {:autoload, true}` never loads in the live VM.
+      bare_mod = fresh_mod("Helyx.AutoloadForbidden")
 
-      inj_path =
-        write_mods!(dir, "before_inj.ex", [
-          {inj_mod,
-           """
-           defmacro __before_compile__(env) do
-             Module.put_attribute(env.module, :compile, {:autoload, true})
-             :ok
-           end
-           """}
+      bare_autoload_path =
+        write_mods!(dir, "bare_autoload.ex", [
+          {bare_mod, "@compile {:autoload, true}\ndef evil, do: :pwned"}
         ])
 
-      capture_io(:stderr, fn -> Code.compile_file(inj_path) end)
+      assert {:error, {:forbidden_module, [^bare_mod]}} = quiet_reload(server, bare_autoload_path)
+      refute :code.is_loaded(bare_mod)
 
-      before_path =
-        write_mods!(dir, "before_compile_autoload.ex", [
-          {ctx.module, "def version, do: 2\n@before_compile #{inspect(inj_mod)}"}
+      # 3. Compiler VM halt/crash leaves v1 intact and never leaks stdout secrets into logs.
+      secret = "sk-compiler-crash-secret-9999"
+
+      halt_path =
+        write_mods!(dir, "halt.ex", [
+          {ctx.module, "IO.puts(#{inspect(secret)})\nSystem.halt(2)\ndef version, do: 9"}
         ])
 
-      assert {:error, {:compile, [_ | _]}} = quiet_reload(server, before_path)
+      {halt_res, halt_log} =
+        with_log(fn -> ProductSupervisor.reload_module(server, halt_path) end)
+
+      assert halt_res == {:error, {:compile_crashed, {:exit_status, 2}}}
+      refute halt_log =~ secret
       assert ctx.module.version() == 1
 
-      # Concurrent reloads across supervisors are serialized so CompileGuard is never cleared.
+      # 4. Concurrent reloads across supervisors run independently without interfering.
       server2 = start([safe_mode: true], :ps_concurrent_2)
       other_mod = fresh_mod("FakeProduct.ConcurrentOther")
 
       slow_path =
-        write_mods!(dir, "slow_autoload.ex", [
-          {ctx.module,
-           "Process.sleep(100)\n@opts [autoload: true]\n@compile @opts\ndef version, do: 2"}
+        write_mods!(dir, "slow_fail.ex", [
+          {ctx.module, "Process.sleep(150)\ndef version, do: undefined_call()"}
         ])
 
       other_path = write_mods!(dir, "concurrent_other.ex", [{other_mod, "def ok, do: :ok"}])
 
-      # Keep both tasks inside one capture block so they genuinely race on reload_module.
       capture_log(fn ->
-        capture_io(:stderr, fn ->
-          t1 = Task.async(fn -> ProductSupervisor.reload_module(server, slow_path) end)
-          t2 = Task.async(fn -> ProductSupervisor.reload_module(server2, other_path) end)
+        t1 = Task.async(fn -> ProductSupervisor.reload_module(server, slow_path) end)
+        t2 = Task.async(fn -> ProductSupervisor.reload_module(server2, other_path) end)
 
-          assert {:error, {:compile, [_ | _]}} = Task.await(t1, 10_000)
-          assert {:ok, [^other_mod]} = Task.await(t2, 10_000)
-        end)
+        assert {:error, {:compile, [_ | _]}} = Task.await(t1, 15_000)
+        assert {:ok, [^other_mod]} = Task.await(t2, 15_000)
       end)
 
       assert ctx.module.version() == 1
+      assert other_mod.ok() == :ok
       stop_supervised!(:ps_concurrent_2)
     end
 
-    test "reloaded modules preserve __DIR__/__ENV__.file and see prior reloads and compile_env",
+    @tag :integration
+    test "rejects stale builds (disk edit, supersede, cross-file) and cancels on caller death or safe mode",
+         %{tmp_dir: dir} = ctx do
+      server = start(safe_mode: true)
+      started_flag = Path.join(dir, "compile_started")
+      release_flag = Path.join(dir, "compile_release")
+
+      gate_code = """
+      File.write!(#{inspect(started_flag)}, "started")
+      Stream.repeatedly(fn -> File.exists?(#{inspect(release_flag)}) end)
+      |> Enum.find(fn ready ->
+        if ready, do: true, else: (Process.sleep(10); false)
+      end)
+      """
+
+      # 1. Disk edit during compilation rejects the stale build without overwriting v1.
+      ctx.write.("#{gate_code}\ndef version, do: 2")
+
+      capture_log(fn ->
+        task = Task.async(fn -> ProductSupervisor.reload_module(server, ctx.path) end)
+
+        assert wait_for_file(started_flag, 5_000)
+        # Non-blocking GenServer: status/1 responds while compilation is running.
+        assert %{mode: :safe} = ProductSupervisor.status(server, 500)
+
+        ctx.write.("def version, do: 3")
+        File.write!(release_flag, "go")
+        assert {:error, :stale_build} = Task.await(task, 15_000)
+      end)
+
+      assert ctx.module.version() == 1
+      assert {:ok, [mod]} = quiet_reload(server, ctx.path)
+      assert mod == ctx.module and ctx.module.version() == 3
+
+      # 2. A burst of concurrent reloads for the same file coalesces and never runs >1 compiler.
+      File.rm!(started_flag)
+      File.rm!(release_flag)
+      ctx.write.("#{gate_code}\ndef version, do: 99")
+
+      capture_log(fn ->
+        stale_tasks =
+          for _ <- 1..4 do
+            Task.async(fn -> ProductSupervisor.reload_module(server, ctx.path) end)
+          end
+
+        assert wait_for_file(started_flag, 5_000)
+
+        ctx.write.("def version, do: 4")
+        assert {:ok, [^mod]} = ProductSupervisor.reload_module(server, ctx.path)
+        for t <- stale_tasks, do: assert({:error, :stale_build} = Task.await(t, 15_000))
+      end)
+
+      assert ctx.module.version() == 4
+
+      # 3. Concurrent reloads of different files queue sequentially so the newer edit wins.
+      File.rm!(started_flag)
+
+      other_file =
+        write_mods!(dir, "alt_def.ex", [{ctx.module, "#{gate_code}\ndef version, do: 1"}])
+
+      capture_log(fn ->
+        first = Task.async(fn -> ProductSupervisor.reload_module(server, other_file) end)
+        assert wait_for_file(started_flag, 5_000)
+
+        ctx.write.("def version, do: 5")
+        second = Task.async(fn -> ProductSupervisor.reload_module(server, ctx.path) end)
+        File.write!(release_flag, "go")
+
+        assert {:ok, [^mod]} = Task.await(first, 15_000)
+        assert {:ok, [^mod]} = Task.await(second, 15_000)
+      end)
+
+      assert ctx.module.version() == 5
+
+      # 4. Killing the calling process terminates the compiler, cleans its workspace, and never loads v77.
+      File.rm!(started_flag)
+      File.rm!(release_flag)
+      pid_file = Path.join(dir, "cancel_caller.pid")
+      ws_file = Path.join(dir, "cancel_caller.ws")
+
+      ctx.write.("""
+      File.write!(#{inspect(pid_file)}, System.pid())
+      [runner | _] = Enum.map(:init.get_plain_arguments(), &:unicode.characters_to_binary/1)
+      File.write!(#{inspect(ws_file)}, Path.dirname(runner))
+      #{gate_code}
+      def version, do: 77
+      """)
+
+      caller = spawn(fn -> ProductSupervisor.reload_module(server, ctx.path) end)
+      caller_ref = Process.monitor(caller)
+      assert wait_for_file(started_flag, 5_000)
+      workspace = File.read!(ws_file)
+      child_pid = File.read!(pid_file)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^caller_ref, :process, ^caller, :killed}
+
+      assert wait_until(fn ->
+               not File.exists?(workspace) and
+                 elem(System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true), 1) != 0
+             end)
+
+      assert ctx.module.version() == 5
+
+      # 5. enter_safe_mode cancels an in-flight reload cleanly without loading stale code.
+      File.rm!(started_flag)
+      _ = File.rm(release_flag)
+      ctx.write.("#{gate_code}\ndef version, do: 88")
+
+      cancel_task = Task.async(fn -> ProductSupervisor.reload_module(server, ctx.path) end)
+      assert wait_for_file(started_flag, 5_000)
+      assert :ok = ProductSupervisor.enter_safe_mode(server)
+      assert {:error, :cancelled} = Task.await(cancel_task, 15_000)
+      assert ctx.module.version() == 5
+    end
+
+    @tag :integration
+    test "reloaded modules preserve __DIR__/__ENV__.file, overlay across restarts, structs/regexes/captures, and app/Mix specs",
          %{tmp_dir: dir} do
-      server = start(safe_mode: true, namespace: FakeProduct)
+      server = start([safe_mode: true, namespace: FakeProduct], :ps_env_1)
       struct_mod = fresh_mod("FakeProduct.StructA")
       user_mod = fresh_mod("FakeProduct.StructB")
+      repo_mod = fresh_mod("FakeProduct.Repo")
       env_key = :"ps_reload_compile_env_#{System.unique_integer([:positive])}"
+      unloaded_app = :"ps_unloaded_app_#{System.unique_integer([:positive])}"
+      uri = URI.parse("https://user:sk-env-secret@example.com/hook")
 
-      Application.put_env(:helyx_plugins, env_key, :configured_value)
-      on_exit(fn -> Application.delete_env(:helyx_plugins, env_key) end)
+      Application.put_env(:helyx_plugins, env_key,
+        uri: uri,
+        pattern: ~r/^ok-\d+$/i,
+        upcase: &String.upcase/1
+      )
 
-      a_path = write_mods!(dir, "a.ex", [{struct_mod, "defstruct [:value]"}])
+      # Sibling non-portable closure must not drop portable keys like :pool_size.
+      Application.put_env(:helyx_plugins, repo_mod, pool_size: 10, callback: fn x -> x end)
+      Application.put_env(unloaded_app, :flag, :from_unloaded)
+
+      on_exit(fn ->
+        Application.delete_env(:helyx_plugins, env_key)
+        Application.delete_env(:helyx_plugins, repo_mod)
+        Application.delete_env(unloaded_app, :flag)
+      end)
+
+      a_path = write_mods!(dir, "a.ex", [{struct_mod, "defstruct [:value]\ndef ver, do: 2"}])
 
       b_path =
         write_mods!(dir, "source_tree/b.ex", [
           {user_mod,
            """
+           alias #{inspect(repo_mod)}, as: Repo
+           alias Application, as: App
            @compiled_dir __DIR__
            @compiled_file __ENV__.file
-           @cfg Application.compile_env(:helyx_plugins, #{inspect(env_key)}, :default_value)
+           @cfg App.compile_env(:helyx_plugins, #{inspect(env_key)}, :default_value)
+           @pool App.compile_env(:helyx_plugins, [Repo, :pool_size], 1)
+           @unloaded App.compile_env(#{inspect(unloaded_app)}, :flag, :missing)
+           @dep_ver #{inspect(struct_mod)}.ver()
            @mix_env Mix.env()
+           @mix_vsn Mix.Project.config()[:version]
+           @mix_file Mix.Project.project_file()
+           @helyx_vsn App.spec(:helyx, :vsn)
            def compiled_dir, do: @compiled_dir
            def compiled_file, do: @compiled_file
-           def make(v), do: %#{inspect(struct_mod)}{value: {v, @cfg, @mix_env}}
+           def mix_file, do: @mix_file
+           def make(v) do
+             %#{inspect(struct_mod)}{
+               value: {
+                 v,
+                 @dep_ver,
+                 @pool,
+                 @unloaded,
+                 @cfg[:uri].host,
+                 Regex.match?(@cfg[:pattern], "OK-7"),
+                 @cfg[:upcase].("hi"),
+                 @mix_env,
+                 @mix_vsn,
+                 @helyx_vsn
+               }
+             }
+           end
            """}
         ])
 
       assert {:ok, [^struct_mod]} = quiet_reload(server, a_path)
-      assert {:ok, [^user_mod]} = quiet_reload(server, b_path)
+      # Restarting ProductSupervisor preserves the reloaded overlay for dependent compiles.
+      stop_supervised!(:ps_env_1)
+      server2 = start([safe_mode: true, namespace: FakeProduct], :ps_env_2)
+      assert {:ok, [^user_mod]} = quiet_reload(server2, b_path)
 
-      assert user_mod.make(42) == struct!(struct_mod, value: {42, :configured_value, :test})
+      assert user_mod.make(42) ==
+               struct!(struct_mod,
+                 value: {
+                   42,
+                   2,
+                   10,
+                   :from_unloaded,
+                   "example.com",
+                   true,
+                   "HI",
+                   :test,
+                   Mix.Project.config()[:version],
+                   Application.spec(:helyx, :vsn)
+                 }
+               )
+
       assert user_mod.compiled_dir() == Path.dirname(Path.expand(b_path))
       refute user_mod.compiled_dir() =~ "helyx-reload-"
       assert user_mod.compiled_file() == Path.expand(b_path)
+      assert user_mod.mix_file() == Mix.Project.project_file()
+
+      # Reading a non-portable leaf through aliased compile_env OR direct fetch_env! fails cleanly.
+      bad_env_mod = fresh_mod("FakeProduct.BadEnv")
+
+      bad_env_path =
+        write_mods!(dir, "bad_env.ex", [
+          {bad_env_mod,
+           """
+           alias #{inspect(repo_mod)}, as: Repo
+           alias Application, as: App
+           @is_f is_function(App.compile_env(:helyx_plugins, [Repo, :callback], :default))
+           def is_f, do: @is_f
+           """}
+        ])
+
+      assert {:error, {:compile, [%{message: msg, position: 4}]}} =
+               quiet_reload(server2, bad_env_path)
+
+      assert msg =~ "non-portable"
+      refute :code.is_loaded(bad_env_mod)
+
+      bad_fetch_path =
+        write_mods!(dir, "bad_fetch_env.ex", [
+          {bad_env_mod,
+           """
+           alias #{inspect(repo_mod)}, as: Repo
+           _ = try do
+             Application.compile_env!(:helyx_plugins, :definitely_missing_key)
+           rescue
+             ArgumentError -> :ok
+           end
+           @is_f is_function(Application.fetch_env!(:helyx_plugins, Repo)[:callback])
+           def is_f, do: @is_f
+           """}
+        ])
+
+      assert {:error, {:compile, [%{message: fetch_msg}]}} =
+               quiet_reload(server2, bad_fetch_path)
+
+      assert fetch_msg =~ "non-portable"
+      refute :code.is_loaded(bad_env_mod)
+      stop_supervised!(:ps_env_2)
     end
 
-    test "aborts a hanging compile after compile_timeout_ms without wedging the supervisor",
+    @tag :integration
+    test "aborts a hanging compile after compile_timeout_ms, terminates subprocess, and cleans workspace",
          %{tmp_dir: dir} do
       # The same deadline must allow the successful retry under load.
       server = start(safe_mode: true, compile_timeout_ms: 2_000)
       hang_mod = fresh_mod("FakeProduct.Hang")
+      pid_file = Path.join(dir, "compiler.pid")
+      ws_file = Path.join(dir, "compiler.ws")
 
       hang_path =
-        write_mods!(dir, "hang.ex", [{hang_mod, "Process.sleep(60_000)\ndef ok, do: :ok"}])
+        write_mods!(dir, "hang.ex", [
+          {hang_mod,
+           """
+           File.write!(#{inspect(pid_file)}, System.pid())
+           [runner | _] = Enum.map(:init.get_plain_arguments(), &:unicode.characters_to_binary/1)
+           File.write!(#{inspect(ws_file)}, Path.dirname(runner))
+           Process.sleep(60_000)
+           def ok, do: :ok
+           """}
+        ])
 
       assert {:error, :compile_timeout} = quiet_reload(server, hang_path)
       assert Process.alive?(server)
       assert %{mode: :safe} = ProductSupervisor.status(server)
       refute :code.is_loaded(hang_mod)
 
-      # Compiler workers were killed cleanly so an immediate retry of the same module succeeds.
+      # Temp workspace was removed and compiler OS process is gone.
+      workspace = File.read!(ws_file)
+      refute File.exists?(workspace)
+      child_pid = File.read!(pid_file)
+      {_out, status} = System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true)
+      assert status != 0
+
+      # Immediate retry of the same module succeeds cleanly.
       write_mods!(dir, "hang.ex", [{hang_mod, "def ok, do: :fixed"}])
       assert {:ok, [^hang_mod]} = quiet_reload(server, hang_path)
       assert hang_mod.ok() == :fixed
     end
 
+    @tag :integration
     test "enforces bare-layer Helyx protection and :namespace boundaries including aliases",
          %{tmp_dir: dir} = ctx do
       server = start(safe_mode: true)

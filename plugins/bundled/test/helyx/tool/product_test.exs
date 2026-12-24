@@ -203,6 +203,38 @@ defmodule Helyx.Tool.ProductTest do
     end)
 
     assert mod.value() == 3
+
+    # Compiler crash never leaks stdout secrets into the chat error.
+    secret = "sk-tool-crash-secret-4242"
+
+    File.write!(
+      abs_path,
+      "defmodule #{inspect(mod)} do\n  IO.puts(#{inspect(secret)})\n  System.halt(2)\n  def value, do: 9\nend\n"
+    )
+
+    capture_log(fn ->
+      assert {:error, text} = reload(abs_path, root)
+      assert text =~ "status 2"
+      refute text =~ secret
+    end)
+
+    assert mod.value() == 3
+
+    # Missing compiler surfaces a clear diagnostic in the surviving chat.
+    :ok = stop_supervised!(:sup_reload)
+
+    start_sup!(
+      root,
+      [safe_mode: true, namespace: ToolProductTest, compiler: nil],
+      :sup_no_compiler
+    )
+
+    capture_log(fn ->
+      assert {:error, text} = reload(abs_path, root)
+      assert text =~ "reload failed:" and text =~ "compiler"
+    end)
+
+    assert mod.value() == 3
   end
 
   test "Approval hook governs product actions without hardcoded prompts", %{root: root} do

@@ -1,6 +1,5 @@
 defmodule Helyx.Product.ScaffoldLifecycleTest do
-  # Not async: the test exercises legacy global `:approval_hook` fallback,
-  # and `Helyx.ProductSupervisor.reload_module/2` sets global compiler options.
+  # Not async: the test exercises legacy global `:approval_hook` fallback.
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO, only: [with_io: 2]
