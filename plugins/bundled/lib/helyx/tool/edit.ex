@@ -187,10 +187,10 @@ defmodule Helyx.Tool.Edit do
         {text, 0, nil}
 
       {pos, 1} ->
-        <<line::binary-size(pos), ?\n, rest::binary>> = text
+        <<line::binary-size(^pos), ?\n, rest::binary>> = text
 
         case line do
-          <<body::binary-size(pos - 1), ?\r>> -> {body, 2, rest}
+          <<body::binary-size(^pos - 1), ?\r>> -> {body, 2, rest}
           _ -> {line, 1, rest}
         end
     end

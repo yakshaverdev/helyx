@@ -9,7 +9,7 @@ From the TUI, prompt the agent about a repository. It reads, edits, and runs she
 ## Shape
 
 - Root `helyx` Mix project. Bundled server plugins live in `plugins/bundled` (app `helyx_plugins`), the optional terminal UI lives in `plugins/tui` (app `helyx_tui`, depending on `ex_ratatui`), and the product lives in `apps/coding_agent`. All depend on Helyx by path, and the coding agent depends on `helyx_plugins` and `helyx_tui` (ADR 0005). No umbrella.
-- Elixir 1.19 and OTP 28, pinned in `.tool-versions`. Started with a Mix task.
+- Elixir 1.20 and OTP 28, pinned in `.tool-versions`. Started with a Mix task.
 
 ## Runtime
 
@@ -73,7 +73,7 @@ The bounds of the turn, the provider process, and the hands release are in `docs
 | provider error text (`Helyx.ProviderError`: a harness error, an OpenAI error status and error-object fields) | 2,000 bytes | the rest is dropped | `Helyx.ProviderError.cap/1` |
 | SSE line from the model gateway | 1,048,576 bytes | `{:error, {:line_over_limit, limit}}` ends the stream | `Helyx.Provider.OpenAI.Events` (`@max_line_bytes`) |
 | tool calls of one response | 10,485,760 bytes; a call index from 0 to 10,000 | `{:error, {:tool_call_bytes_over_limit, limit}}`, or `{:error, {:bad_chunk, payload}}` for an index out of range | `Helyx.Provider.OpenAI.Events` (`@max_tool_call_bytes`, `@max_call_index`) |
-| JSON number from the model gateway | an integer within Elixir's default `JSON.decode/1` bound: on Elixir 1.19.7+ every integer of 310 digits or fewer decodes, and 311+ digits return `{:error, {:integer_too_large, digits}}` (`docs/features/wire-protocol.md`, "Bounds") | in an SSE chunk, `{:error, {:bad_chunk, payload}}` halts the stream; in joined tool-call arguments, the call goes on with its raw text, as arguments that are not a JSON object, and Core fails the turn (`Helyx.Session.Stream.check/1`, `docs/features/one-provider-path.md`) | `Helyx.Provider.OpenAI.Events` |
+| JSON number from the model gateway | an integer within Elixir's default `JSON.decode/1` bound: on Elixir 1.20.5+ every integer of 310 digits or fewer decodes, and 311+ digits return `{:error, {:integer_too_large, digits}}` (`docs/features/wire-protocol.md`, "Bounds") | in an SSE chunk, `{:error, {:bad_chunk, payload}}` halts the stream; in joined tool-call arguments, the call goes on with its raw text, as arguments that are not a JSON object, and Core fails the turn (`Helyx.Session.Stream.check/1`, `docs/features/one-provider-path.md`) | `Helyx.Provider.OpenAI.Events` |
 | HTTP error response body | 2,000 bytes read for the `type` and `code` of an error object, the text bound of `Helyx.ProviderError` (#760) | the body is not text: a body cut at the bound does not decode, so the text is the status alone | `Helyx.ProviderError.max_text_bytes/0` |
 | wait for the next chunk from the model gateway | 120,000 ms; the whole response is unbounded, accepted | the model call fails | `Helyx.Provider.OpenAI` (`@chunk_idle_ms`) |
 | `:openai_req_options` env of `helyx_plugins` | a keyword list; it goes to Req after the options of the provider, so it can replace them, and Req merges it in its own order: a later key wins, `headers` merge by name, and the first `plugins` wins. The names and the values are Req's to check in the model call: an unknown name or a bad value fails the turn when Req raises, accepted as for the `req_options` of `:model_catalog` (#560, #571) | `{:error, {:bad_config, [:openai_req_options]}}` at the start of each model call, before any request | `Helyx.Provider.OpenAI.stream/4` |

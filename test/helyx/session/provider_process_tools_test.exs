@@ -33,7 +33,12 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     do: request(ctx, id, "together", Map.merge(%{"gate" => gate, "text" => id}, args))
 
   # The run pids of `n` calls that wait at their gate, all at once.
-  defp waiting(n), do: for(_ <- 1..n, do: assert_receive({:waiting, run}) && run)
+  defp waiting(n) do
+    for _ <- 1..n do
+      assert_receive {:waiting, run}
+      run
+    end
+  end
 
   # The running and waiting call ids of the session's queue, after syncing.
   defp queue(%{session: session} = ctx) do
@@ -54,12 +59,17 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     end
   end
 
-  defp receive_result(%{proc: proc}),
-    do: assert_receive({:conn, :tool_result, ^proc, request}) && request
+  defp receive_result(%{proc: proc}) do
+    assert_receive {:conn, :tool_result, ^proc, request}
+    request
+  end
 
   defp results(ctx, n), do: for(_ <- 1..n, do: receive_result(ctx))
 
-  defp release(ctx, run), do: send(run, :go) && receive_result(ctx)
+  defp release(ctx, run) do
+    send(run, :go)
+    receive_result(ctx)
+  end
 
   # The tool Tasks of the hands; the provider process is a Task there too.
   defp running(%{hands: hands}),

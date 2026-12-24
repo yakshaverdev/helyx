@@ -34,11 +34,13 @@ defmodule Helyx.Session.Server.Asks do
 
   def started(state, _call_id, pid), do: go(state, pid)
 
-  defguard caller?(turn, pid, kind)
-           when (is_map_key(turn.tool_queue.running, elem(kind, 1)) or
-                   (elem(kind, 0) == :hook and
-                      is_map_key(turn.approval_chains.running, elem(kind, 1)))) and
-                  elem(:erlang.map_get(pid, turn.askers), 1) == kind
+  def caller?(%Turn{} = turn, pid, {kind_name, call_id} = kind) do
+    running? =
+      is_map_key(turn.tool_queue.running, call_id) or
+        (kind_name == :hook and is_map_key(turn.approval_chains.running, call_id))
+
+    running? and match?(%{^pid => {_ref, ^kind}}, turn.askers)
+  end
 
   def ask(
         %State{phase: %{turn: %Turn{} = turn}} = state,
@@ -46,13 +48,17 @@ defmodule Helyx.Session.Server.Asks do
         {_kind_name, call_id} = kind,
         tool,
         request
-      )
-      when caller?(turn, pid, kind) do
-    if Enum.any?(state.subscribers, fn {_pid, entry} -> elem(entry, 3) end) do
-      ask = %{ask_id: Id.new(), call_id: call_id, tool: tool, request: request}
-      state |> put_asks(asks(state) ++ [{ask.ask_id, from, ask, pid}]) |> emit(:ask, ask)
-    else
-      reply(state, from, {:error, :no_client})
+      ) do
+    cond do
+      not caller?(turn, pid, kind) ->
+        reply(state, from, {:error, :not_running})
+
+      Enum.any?(state.subscribers, fn {_pid, entry} -> elem(entry, 3) end) ->
+        ask = %{ask_id: Id.new(), call_id: call_id, tool: tool, request: request}
+        state |> put_asks(asks(state) ++ [{ask.ask_id, from, ask, pid}]) |> emit(:ask, ask)
+
+      true ->
+        reply(state, from, {:error, :no_client})
     end
   end
 
@@ -63,9 +69,12 @@ defmodule Helyx.Session.Server.Asks do
     state
   end
 
-  def down(%State{phase: %{turn: %Turn{askers: %{} = askers}}} = state, monitor, pid)
-      when :erlang.map_get(pid, askers) |> elem(0) == monitor,
-      do: {:ok, ended(state, pid)}
+  def down(%State{phase: %{turn: %Turn{askers: askers}}} = state, monitor, pid) do
+    case askers do
+      %{^pid => {^monitor, _kind}} -> {:ok, ended(state, pid)}
+      _other -> :error
+    end
+  end
 
   def down(_state, _monitor, _pid), do: :error
 

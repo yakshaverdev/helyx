@@ -138,7 +138,7 @@ defmodule Helyx.TUI.Markdown do
     do: take(segments, n - byte_size(text), [{text, tags} | acc])
 
   defp take([{text, tags} | segments], n, acc) do
-    <<shown::binary-size(n), text::binary>> = text
+    <<shown::binary-size(^n), text::binary>> = text
     {Enum.reverse(acc, [{shown, tags}]), [{text, tags} | segments]}
   end
 
@@ -346,7 +346,7 @@ defmodule Helyx.TUI.Markdown do
 
       need ->
         size = grapheme_end(line, need)
-        <<piece::binary-size(size), line::binary>> = line
+        <<piece::binary-size(^size), line::binary>> = line
         cut(segments, line, size - need, [{piece, tags} | acc])
     end
   end
@@ -354,9 +354,14 @@ defmodule Helyx.TUI.Markdown do
   # Fast path: adjacent ASCII bytes are distinct graphemes (CR LF stripped by sanitize).
   defp grapheme_end(line, need) do
     case line do
-      <<_::binary-size(need - 1), last, next, _::binary>> when last < 0x80 and next < 0x80 -> need
-      <<_::binary-size(need)>> -> need
-      _ -> walk(line, need, 0)
+      <<_::binary-size(^need - 1), last, next, _::binary>> when last < 0x80 and next < 0x80 ->
+        need
+
+      <<_::binary-size(^need)>> ->
+        need
+
+      _ ->
+        walk(line, need, 0)
     end
   end
 

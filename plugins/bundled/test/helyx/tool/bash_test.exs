@@ -119,7 +119,7 @@ defmodule Helyx.Tool.BashTest do
     at = String.duplicate("x", 2 * keep)
     assert Bash.keep_tail(under) == {under, false}
     assert Bash.keep_tail(at) == {at, false}
-    assert {<<_::binary-size(keep)>>, true} = Bash.keep_tail(at <> "x")
+    assert {<<_::binary-size(^keep)>>, true} = Bash.keep_tail(at <> "x")
 
     long = Message.text(run.(%{"command" => "seq 1 3000"}))
     assert String.starts_with?(long, "[truncated: showing lines 1001-3000 of 3000]\n1001\n")

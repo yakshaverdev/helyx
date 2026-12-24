@@ -18,7 +18,12 @@ defmodule CodingAgent.AppLauncherTest do
 
   defp launch(bin, dir, cwd, root, extra \\ []) do
     opts = [env: %{"HELYX_DESKTOP_BIN" => bin}, root: root] ++ extra
-    ready = fn fun -> send(self(), {:server, fun.(:ok)}) && :sent end
+
+    ready = fn fun ->
+      send(self(), {:server, fun.(:ok)})
+      :sent
+    end
+
     assert AppLauncher.run("code", dir, cwd, ready, opts) == :sent
     assert_received {:server, reply}
     reply

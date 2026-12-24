@@ -52,7 +52,7 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
     assert max_chars == 1_024
 
     # Wire frames honor shared `integer_chars` (1,024 chars incl. sign) on both paths,
-    # independent of Elixir 1.19.7's stricter 310-digit default JSON.decode/1 limit.
+    # independent of Elixir 1.20.5+'s stricter 310-digit default JSON.decode/1 limit.
     for direction <- [:inbound, :outbound] do
       for raw <- [
             String.duplicate("9", 310),
@@ -71,7 +71,7 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
       end
     end
 
-    # Default JSON.decode/1 caps integers at 310 digits on Elixir 1.19.7+.
+    # Default JSON.decode/1 caps integers at 310 digits on Elixir 1.20.5+.
     assert {:ok, _} = JSON.decode(String.duplicate("9", 310))
     assert JSON.decode(String.duplicate("9", 311)) == {:error, {:integer_too_large, 311}}
   end

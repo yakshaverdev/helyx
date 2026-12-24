@@ -557,7 +557,6 @@ defmodule Helyx.HarnessIO.ACP do
   defp extract_set_model_actual(_result), do: nil
 
   defp method_name(method) when is_binary(method), do: method
-  defp method_name({:set_model, _}), do: "session/set_model"
   defp method_name(_other), do: "session/set_config_option"
 
   defp open_session(%State{resume: sid, load?: true} = state) when is_binary(sid),
@@ -685,8 +684,6 @@ defmodule Helyx.HarnessIO.ACP do
       text: "agent did not confirm model #{expected}"
     }
   end
-
-  defp plan_effort_steps(nil, _options), do: []
 
   defp plan_effort_steps(effort, options) do
     case find_config_option(options, "thought_level") do

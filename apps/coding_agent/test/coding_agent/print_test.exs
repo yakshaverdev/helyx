@@ -182,7 +182,12 @@ defmodule CodingAgent.PrintTest do
     :ok = :gen_event.add_handler(:erl_signal_server, :erl_signal_handler, [])
   end
 
-  defp halt(test), do: &(send(test, {:halt, &1}) && &1)
+  defp halt(test) do
+    fn code ->
+      send(test, {:halt, code})
+      code
+    end
+  end
 
   defp end_wait(task) do
     await_sleep(task)

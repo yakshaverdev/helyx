@@ -5,7 +5,7 @@ defmodule Mix.Tasks.Helyx.AuditTest do
 
   @moduletag :tmp_dir
 
-  @hex_info_ok "Hex:    2.8.0\nElixir: 1.19.7\nOTP:    28.5.0.6\n"
+  @hex_info_ok "Hex:    2.8.0\nElixir: 1.20.5\nOTP:    28.5.0.6\n"
   @clean_out "No retired or security advisory packages found\n"
   @advisory_out """
   Advisories:

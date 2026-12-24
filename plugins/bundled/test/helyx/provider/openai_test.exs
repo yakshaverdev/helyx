@@ -235,7 +235,7 @@ defmodule Helyx.Provider.OpenAITest do
 
     assert_raise KeyError, fn -> Endpoint.new!(good ++ [base: "x"]) end
     assert_raise ArgumentError, fn -> Endpoint.new!(base_url: "http://h") end
-    assert_raise ArgumentError, fn -> Endpoint.new!(%{id: "x"}) end
+    assert_raise ArgumentError, fn -> Endpoint.new!(Function.identity(%{id: "x"})) end
 
     # Through `use`, the compile of the endpoint module fails.
     assert_raise ArgumentError, ~r/option headers:/, fn ->
@@ -360,7 +360,7 @@ defmodule Helyx.Provider.OpenAITest do
              %{"role" => "tool", "tool_call_id" => "call_0", "content" => "/repo"}
            ]
 
-    # 311 digits: one over Elixir 1.19.7's default JSON.decode/1 integer limit.
+    # 311 digits: one over Elixir 1.20.5+'s default JSON.decode/1 integer limit.
     # Unparseable tool-call arguments pass through as raw text so Core rejects the call.
     raw = ~s({"n":#{String.duplicate("9", 311)}})
     {one, two} = String.split_at(raw, 160)

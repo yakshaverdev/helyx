@@ -1,15 +1,9 @@
 defmodule Helyx.JSON do
   @moduledoc false
 
-  # Elixir >= 1.19.7 rejects integers over 310 digits with {:error, {:integer_too_large, n}}.
-  # Keep the SystemLimitError rescue so the `~> 1.19` library range still normalizes huge
-  # integers on Elixir 1.19.0..1.19.6.
+  # Elixir >= 1.20.5 rejects integers over 310 digits with {:error, {:integer_too_large, n}}.
   @spec decode(binary()) :: {:ok, term()} | {:error, term()}
-  def decode(text) do
-    JSON.decode(text)
-  rescue
-    SystemLimitError -> {:error, :system_limit}
-  end
+  def decode(text), do: JSON.decode(text)
 
   # Reject duplicate keys at any depth (JSON.decode/1 keeps first; JS keeps last).
   # Second pass runs only after decode/1 succeeds, so oversized integers are already rejected.
