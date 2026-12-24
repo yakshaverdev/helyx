@@ -306,7 +306,7 @@ defmodule CodingAgent.AttachTest do
     refute File.exists?(Path.join(dir, "args"))
   end
 
-  test "missing or broken perl on PATH fails tool check and lock test without starting a server",
+  test "missing or broken perl on PATH fails lock check without creating a folder or starting a server",
        %{tmp_dir: dir, sessions: sessions} do
     path = System.get_env("PATH")
     on_exit(fn -> System.put_env("PATH", path) end)
@@ -318,8 +318,8 @@ defmodule CodingAgent.AttachTest do
     System.put_env("PATH", empty)
 
     line =
-      "helyx: could not start the agent: the bash tool is not available: " <>
-        "perl not found: the bash tool needs perl to watch its commands\n"
+      "helyx: could not test the lock of the data folder: perl is not on the PATH; " <>
+        "Helyx needs it for its file locks\n"
 
     assert helyx([dir]) == line
     System.put_env("HELYX_LAUNCHER", l)

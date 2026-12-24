@@ -11,6 +11,7 @@ defmodule Helyx.Plugins.MixProject do
       description: "Bundled plugins, Hub, and WebSocket transport/client for Helyx.",
       package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),
+      compilers: Mix.compilers() ++ [:helyx_watchdog],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       # The test helpers in test/support call ExUnit.Assertions, and the
@@ -22,7 +23,7 @@ defmodule Helyx.Plugins.MixProject do
 
   defp package do
     [
-      files: ~w(lib priv mix.exs),
+      files: ~w(lib c_src priv/models_dev.json priv/wire mix.exs),
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url}
     ]

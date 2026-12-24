@@ -1,12 +1,10 @@
 defmodule Helyx.Watchdog do
   @moduledoc false
-  # Runs a command in its own process group under `watchdog/watchdog.pl`.
+  # Runs a command in its own process group under the native `priv/helyx_watchdog` helper.
+
+  import Bitwise
 
   alias Helyx.Watchdog.Mask
-
-  @watchdog_path Path.join(__DIR__, "watchdog/watchdog.pl")
-  @external_resource @watchdog_path
-  @watchdog File.read!(@watchdog_path)
 
   @grace_ms 500
 
@@ -24,21 +22,48 @@ defmodule Helyx.Watchdog do
   def reason_max_bytes, do: @reason_max_bytes
 
   @doc false
-  def start(argv, cwd, input, opts \\ []) do
-    nonce = random_word()
-    grace = Keyword.get(opts, :grace_ms, @grace_ms)
-    env = Keyword.get(opts, :env, [])
-    unset = for name <- Keyword.get(opts, :unset, []), do: {to_charlist(name), false}
-    {exe, options} = launcher(argv, cwd, nonce, feed(input), grace)
-    exe = Keyword.get(opts, :watchdog_exe, exe)
-    env = for({name, value} <- env, do: {to_charlist(name), chars(value)})
-    options = [{:env, unset ++ env} | options]
-    port = Port.open({:spawn_executable, exe}, options)
-    values = opts |> Keyword.get(:env, []) |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
-    handshake(port, nonce, values, Keyword.get(opts, :deadline), Keyword.get(opts, :hold, true))
+  def executable do
+    path = Application.app_dir(:helyx_plugins, "priv/helyx_watchdog")
+
+    case File.stat(path) do
+      {:ok, %{type: :regular, mode: mode}} when band(mode, 0o111) != 0 ->
+        {:ok, path}
+
+      _other ->
+        {:error, "helyx_watchdog executable not found at #{path}"}
+    end
   end
 
-  @late "the perl watchdog gave no marker before the deadline"
+  @doc false
+  def check do
+    with {:ok, _path} <- executable(), do: :ok
+  end
+
+  @doc false
+  def start(argv, cwd, input, opts \\ []) do
+    with {:ok, exe} <- resolve_exe(opts) do
+      nonce = random_word()
+      grace = Keyword.get(opts, :grace_ms, @grace_ms)
+      env = Keyword.get(opts, :env, [])
+      unset = for name <- Keyword.get(opts, :unset, []), do: {to_charlist(name), false}
+      options = port_options(argv, cwd, nonce, feed(input), grace)
+      env = for({name, value} <- env, do: {to_charlist(name), chars(value)})
+      options = [{:env, unset ++ env} | options]
+      port = Port.open({:spawn_executable, exe}, options)
+      values = opts |> Keyword.get(:env, []) |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+      handshake(port, nonce, values, Keyword.get(opts, :deadline), Keyword.get(opts, :hold, true))
+    end
+  end
+
+  defp resolve_exe(opts) do
+    case Keyword.fetch(opts, :watchdog_exe) do
+      {:ok, exe} when is_binary(exe) -> {:ok, exe}
+      {:ok, _other} -> {:error, "helyx_watchdog executable not found"}
+      :error -> executable()
+    end
+  end
+
+  @late "the watchdog gave no marker before the deadline"
 
   # Under a latin1 locale, pass raw UTF-8 bytes as byte-chars so Port.open preserves them.
   defp chars(value) do
@@ -79,7 +104,7 @@ defmodule Helyx.Watchdog do
 
       {:no_marker, text} ->
         let_go(port, watchdog, hold?)
-        reason = "the perl watchdog gave no marker: " <> preamble(text, values)
+        reason = "the watchdog gave no marker: " <> preamble(text, values)
         {:error, Helyx.Text.cap(reason, @reason_max_bytes, :head)}
 
       {group, pre} ->
@@ -138,23 +163,29 @@ defmodule Helyx.Watchdog do
   @doc false
   def launcher(argv, cwd, nonce, feed, grace_ms \\ @grace_ms) do
     # Let the watchdog chdir to `cwd` (no `:cd` port option) so failures report a clean error.
-    {System.find_executable("perl"),
-     [
-       :binary,
-       :exit_status,
-       :stderr_to_stdout,
-       {:args,
-        [
-          "-e",
-          @watchdog,
-          "--",
-          nonce,
-          Integer.to_string(feed),
-          cwd,
-          Integer.to_string(grace_ms),
-          Integer.to_string(@stdin_max_bytes)
-        ] ++ argv}
-     ]}
+    path =
+      case executable() do
+        {:ok, exe} -> exe
+        {:error, _} -> nil
+      end
+
+    {path, port_options(argv, cwd, nonce, feed, grace_ms)}
+  end
+
+  defp port_options(argv, cwd, nonce, feed, grace_ms) do
+    [
+      :binary,
+      :exit_status,
+      :stderr_to_stdout,
+      {:args,
+       [
+         nonce,
+         Integer.to_string(feed),
+         cwd,
+         Integer.to_string(grace_ms),
+         Integer.to_string(@stdin_max_bytes)
+       ] ++ argv}
+    ]
   end
 
   defp random_word, do: Base.encode16(:crypto.strong_rand_bytes(8))
@@ -203,7 +234,7 @@ defmodule Helyx.Watchdog do
 
   # Suppress truncated preamble when `:env` was set because a secret may be split across the cut.
   defp preamble(text, [_ | _]) when byte_size(text) >= @max_preamble_bytes,
-    do: "perl wrote #{@max_preamble_bytes} bytes or more, not shown"
+    do: "the watchdog wrote #{@max_preamble_bytes} bytes or more, not shown"
 
   defp preamble(text, values), do: Mask.mask(text, values)
 

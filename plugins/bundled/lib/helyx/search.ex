@@ -86,10 +86,11 @@ defmodule Helyx.Search do
   defp find_rg(opts) do
     rg = Keyword.get_lazy(opts, :rg, fn -> System.find_executable("rg") end)
 
-    case {rg, System.find_executable("perl")} do
-      {nil, _} -> {:error, "rg (ripgrep) is not on PATH"}
-      {_, nil} -> {:error, "perl not found on PATH: rg runs under a perl watchdog"}
-      {path, _} -> {:ok, path}
+    with :ok <- Helyx.Watchdog.check() do
+      case rg do
+        nil -> {:error, "rg (ripgrep) is not on PATH"}
+        path -> {:ok, path}
+      end
     end
   end
 

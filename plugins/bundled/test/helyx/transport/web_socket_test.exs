@@ -380,7 +380,7 @@ defmodule Helyx.Transport.WebSocketTest do
            } = codex_first
 
     assert is_boolean(legacy) and Enum.any?(codex_info, &(&1["legacy"] == false))
-    has_bins = System.find_executable("codex") != nil and System.find_executable("perl") != nil
+    has_bins = System.find_executable("codex") != nil
     assert available == has_bins
 
     assert %{

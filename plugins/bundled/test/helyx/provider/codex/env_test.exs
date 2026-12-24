@@ -53,15 +53,15 @@ defmodule Helyx.Provider.Codex.EnvTest do
       assert connect(work, env: bad) == {:error, {:invalid_option, :env}}, inspect(bad)
     end
 
-    # As in the Claude Code test: perl stops before the marker, and its error lists PERL5LIB.
-    env = %{"PERL5LIB" => "/tmp/HELYX_751_PRIVATE_CANARY", "PERL5OPT" => "-MHelyx751Missing"}
-    assert {:error, {:not_started, text}} = connect(work, env: env)
-    assert text =~ "<env>"
+    # Overlapping values in a missing folder name are masked in the start error.
+    gone = Path.join(work, "gone-HELYX_751_PRIVATE_CANARY")
+    env = %{"HELYX_SECRET" => "HELYX_751_PRIVATE_CANARY"}
+    assert {:error, {:not_started, text}} = connect(gone, env: env)
+    assert text =~ "gone-<env>"
     refute text =~ "HELYX_751_PRIVATE_CANARY"
-    refute text =~ "-MHelyx751Missing"
 
     # An env over the OS limit fails connect with an error that holds no value.
     assert connect(work, env: %{"HELYX_TEST_751" => String.duplicate("v", 1_100_000)}) ==
-             {:error, {:not_started, "the perl watchdog gave no marker: "}}
+             {:error, {:not_started, "the watchdog gave no marker: "}}
   end
 end

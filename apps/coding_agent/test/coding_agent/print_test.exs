@@ -392,7 +392,7 @@ defmodule CodingAgent.PrintTest do
       assert failed_stderr =~ ~s(\nhelyx: the turn failed: {:no_script, "unscripted"}\n)
     end
 
-    test "with no perl on PATH a server starts for no command, and one line names perl",
+    test "with no perl on PATH the lock check fails without creating a folder or starting a server",
          %{tmp_dir: dir, sessions: s} do
       path = System.get_env("PATH")
       empty = Path.join(dir, "no-perl")
@@ -400,21 +400,17 @@ defmodule CodingAgent.PrintTest do
       on_exit(fn -> System.put_env("PATH", path) end)
       System.put_env("PATH", empty)
 
-      tool =
-        "helyx: could not start the agent: the bash tool is not available: " <>
-          "perl not found: the bash tool needs perl to watch its commands\n"
+      lock =
+        "helyx: could not test the lock of the data folder: perl is not on the PATH; " <>
+          "Helyx needs it for its file locks\n"
 
-      assert {1, "", ^tool} =
+      assert {1, "", ^lock} =
                io("", fn -> CLI.main(["-p", "x", "--model", "fake/echo", dir], halt(self())) end)
 
       refute File.exists?(s)
 
       File.mkdir_p!(s)
       File.chmod!(s, 0o700)
-
-      lock =
-        "helyx: could not test the lock of the data folder: perl is not on the PATH; " <>
-          "Helyx needs it for its file locks\n"
 
       for argv <- [["-p", "x", "--model", "fake/echo", dir], ["--list", dir]] do
         assert {1, "", ^lock} = io("", fn -> CLI.main(argv, halt(self())) end)

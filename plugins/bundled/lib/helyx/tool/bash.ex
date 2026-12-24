@@ -112,16 +112,7 @@ defmodule Helyx.Tool.Bash do
   end
 
   @impl true
-  def check, do: check(&System.find_executable/1)
-
-  @doc false
-  def check(find) do
-    if find.("perl") do
-      :ok
-    else
-      {:error, "perl not found: the bash tool needs perl to watch its commands"}
-    end
-  end
+  def check, do: Helyx.Watchdog.check()
 
   # Reject NUL bytes explicitly because port argv entries are NUL-terminated C strings.
   @impl true

@@ -45,7 +45,7 @@ The bounds of the turn, the provider process, and the hands release are in `docs
 | bash output while the command runs | at most 409,600 bytes; past that, the last 204,800 bytes | older output is dropped, and the result says so | `Helyx.Tool.Bash.keep_tail/1` (`@keep_bytes`) |
 | bash command | no NUL byte | an error result; nothing runs | `Helyx.Tool.Bash.run/2` |
 | reason of a watchdog start that failed | 2,000 bytes of valid UTF-8: the tail of a failed `chdir`, `pipe`, or `fork`, the head of a text with no marker | the rest is dropped | `Helyx.Watchdog.start/4` (`@reason_max_bytes`) |
-| watchdog marker | the marker line ends within the first 4,096 bytes of output | no command runs; the error says that the perl watchdog gave no marker | `Helyx.Watchdog.read_marker/4` (`@max_preamble_bytes`) |
+| watchdog marker | the marker line ends within the first 4,096 bytes of output | no command runs; the error says that the watchdog gave no marker | `Helyx.Watchdog.read_marker/4` (`@max_preamble_bytes`) |
 | bash `timeout` argument | an integer from 1 to 600 seconds; missing or `null` is 120. With `background: true`, from 1 to 86,400; missing or `null` is 3,600 | an error result; nothing runs | `timeout/2` in `Helyx.Tool.Bash` (`@default_timeout_s`, `@max_timeout_s`, `@default_background_s`, `@max_background_s`) |
 | live background bash runs of a session and their ends that no turn took | 16 (`@max_places` in `Helyx.Session.Background`) | an error result; nothing runs | hands (`docs/features/background-bash.md`) |
 | background bash output file | 64 MiB (`@max_output_bytes` in `Helyx.Tool.Bash`) | the bytes past it are not written; the end says so | bash |
@@ -91,7 +91,7 @@ The bounds of the turn, the provider process, and the hands release are in `docs
 
 ## Ownership
 
-When anything above a command dies, the command stops (ADR 0004). Inside the VM, work is linked to its owner, and the owner traps exits. At the OS boundary, the perl watchdog ties the life of a command to its port. perl is required: without it the bash tool's `check/0` fails the session start or resume, and `Helyx.HarnessIO.find/1` fails the `init/3` of a harness provider. Recorded risk: a future macOS may ship without perl; the watchdog is small enough to rewrite in sh with job control if that happens. The provider process and the prepare Task are in the Ownership table of `docs/features/session-lifecycle.md`, and the harness programs in that of `docs/features/long-lived-harness.md`.
+When anything above a command dies, the command stops (ADR 0004). Inside the VM, work is linked to its owner, and the owner traps exits. At the OS boundary, the native POSIX C watchdog (`plugins/bundled/c_src/helyx_watchdog.c`, compiled to `priv/helyx_watchdog`) ties the life of a command to its port with no runtime `perl` requirement: without the compiled binary, `Helyx.Watchdog.check/0` fails the bash tool's `check/0` and `Helyx.HarnessIO.find/1`. The provider process and the prepare Task are in the Ownership table of `docs/features/session-lifecycle.md`, and the harness programs in that of `docs/features/long-lived-harness.md`.
 
 | Resource | Created by | Held by | Released on normal end | Released when the holder crashes | Released on abort |
 | -------- | ---------- | ------- | ---------------------- | -------------------------------- | ----------------- |

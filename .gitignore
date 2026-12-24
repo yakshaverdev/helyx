@@ -23,6 +23,10 @@ tmp/
 # Output of mix precommit
 precommit.log
 
+# Compiled native watchdog binary
+plugins/bundled/priv/helyx_watchdog
+plugins/bundled/priv/.helyx_watchdog.*
+
 # Cargo (clients/rust)
 target/
 # The generated Swift bindings (clients/rust/ffi/bindgen.sh)

@@ -317,7 +317,7 @@ defmodule Helyx.ProductSupervisor.Compiler do
 
   defp resolve_with_erl(erl) do
     with erl_bin when is_binary(erl_bin) <- System.find_executable(erl),
-         perl when is_binary(perl) <- System.find_executable("perl"),
+         :ok <- Helyx.Watchdog.check(),
          elixir_dir when is_list(elixir_dir) <- :code.lib_dir(:elixir),
          ebin_str = Path.join(List.to_string(elixir_dir), "ebin"),
          true <- File.regular?(Path.join(ebin_str, "Elixir.Kernel.ParallelCompiler.beam")) do
