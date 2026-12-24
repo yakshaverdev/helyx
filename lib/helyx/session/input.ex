@@ -109,15 +109,6 @@ defmodule Helyx.Session.Input do
 
   def parent(_parent), do: {:error, :invalid_parent}
 
-  @doc false
-  def header_parent(nil), do: {:ok, nil}
-
-  def header_parent(%{"session_id" => session_id, "call_id" => call_id} = header)
-      when map_size(header) == 2,
-      do: parent(%{session_id: session_id, call_id: call_id})
-
-  def header_parent(_link), do: {:error, :invalid_parent}
-
   defp parent?(session_id, call_id)
        when is_binary(call_id) and byte_size(call_id) in 1..@max_call_id_bytes do
     if Helyx.Session.Id.valid?(session_id) and String.valid?(call_id),

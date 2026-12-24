@@ -49,17 +49,11 @@ function infoOf(provider: Provider, model: string): ModelInfo | undefined {
   return provider.modelInfo.find((m) => m.id === model);
 }
 
-/**
- * Resolves a model's billing from new `billing` or legacy `subscription` fields.
- * Legacy `subscription: true` on a harness came from older servers/binaries that
- * marked every CLI harness as a subscription, so treat it as `"unknown"`.
- */
+/** Resolves a model's billing, defaulting when `modelInfo` is absent. */
 export function modelBilling(info: ModelInfo | undefined, harness: boolean): Billing {
   if (info?.billing === "subscription" || info?.billing === "api" || info?.billing === "unknown") {
     return info.billing;
   }
-  if (info?.subscription === false) return "api";
-  if (info?.subscription === true) return harness ? "unknown" : "subscription";
   return harness ? "unknown" : "api";
 }
 

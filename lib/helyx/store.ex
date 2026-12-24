@@ -350,32 +350,6 @@ defmodule Helyx.Store do
     end
   end
 
-  @doc "Imports one version 1 session file without replacing an existing session."
-  def import_jsonl(store, path) do
-    id = Path.basename(path, ".jsonl")
-
-    with true <- Id.valid?(id) or {:error, :invalid_id},
-         {:ok, %File.Stat{type: :regular, mtime: mtime}} <- File.lstat(path, time: :posix),
-         {:ok, bytes} <- File.read(path),
-         [first | entries] <- String.split(bytes, "\n", trim: true),
-         {:ok, %{"type" => "session", "version" => 1, "cwd" => cwd, "model" => model} = header} <-
-           Limits.decode_unique_json(first),
-         {:ok, cwd} <- Input.optional_cwd(cwd),
-         true <- is_binary(model) or {:error, :invalid_model},
-         {:ok, _} <- Helyx.ModelRef.parse(model),
-         {:ok, parent} <- Input.header_parent(header["parent"]),
-         {:ok, limits} <- decode_header_limits(header) do
-      GenServer.call(store, {:import, id, cwd, model, parent, limits, mtime, entries}, :infinity)
-    else
-      {:error, reason} -> {:error, reason}
-      _ -> {:error, :invalid_header}
-    end
-  end
-
-  defp decode_header_limits(%{"limits" => nil}), do: {:error, :invalid_limits}
-  defp decode_header_limits(%{"limits" => limits}), do: Limits.decode(limits)
-  defp decode_header_limits(_header), do: {:ok, %Limits{}}
-
   @doc "Exports a session as JSONL (header line followed by entry lines)."
   @spec export_jsonl(GenServer.server(), String.t()) :: {:ok, String.t()} | {:error, term()}
   def export_jsonl(store, session_id) do
@@ -419,19 +393,6 @@ defmodule Helyx.Store do
   def terminate(_reason, %{db: db, stmts: stmts}), do: Sqlite.release_and_close(db, stmts)
 
   @impl true
-  def handle_call({:import, id, cwd, model, parent, limits, mtime, entries}, _from, state) do
-    result =
-      Sqlite.transaction(state.db, fn ->
-        with :ok <-
-               do_create_session(state.db, id, cwd, model, parent, now: mtime, limits: limits),
-             :ok <- import_entries(state.db, state.stmts, id, mtime, entries),
-             {:ok, _} <- do_load_session_in_tx(state.db, self(), state.dir, id, cwd),
-             do: :ok
-      end)
-
-    {:reply, result, state}
-  end
-
   def handle_call({:create_session, store, id, cwd, model, parent, opts}, _from, state) do
     reply =
       with :ok <- do_create_session(state.db, id, cwd, model, parent, opts) do
@@ -582,20 +543,6 @@ defmodule Helyx.Store do
 
     Sqlite.transaction(db, fn ->
       insert_entry(db, stmts, session_id, type, payload, meta, ts, now)
-    end)
-  end
-
-  defp import_entries(db, stmts, id, now, entries) do
-    Enum.reduce_while(entries, :ok, fn line, :ok ->
-      with {:ok, %{"type" => type, "ts" => ts} = entry} when is_binary(type) and is_binary(ts) <-
-             Helyx.JSON.decode(line),
-           {:ok, _, _} <- DateTime.from_iso8601(ts),
-           meta = entry_meta_update(type, entry),
-           :ok <- insert_entry(db, stmts, id, type, line, meta, ts, now) do
-        {:cont, :ok}
-      else
-        _ -> {:halt, {:error, :invalid_entry}}
-      end
     end)
   end
 
@@ -939,12 +886,6 @@ defmodule Helyx.Store do
   defp do_load_session(db, store, dir, id, cwd) do
     with {:ok, {meta, checked_cwd, rows}} <-
            Sqlite.read_transaction(db, fn -> load_session_rows(db, id, cwd) end) do
-      Fold.rows(rows, meta, store, dir, checked_cwd)
-    end
-  end
-
-  defp do_load_session_in_tx(db, store, dir, id, cwd) do
-    with {:ok, {meta, checked_cwd, rows}} <- load_session_rows(db, id, cwd) do
       Fold.rows(rows, meta, store, dir, checked_cwd)
     end
   end
