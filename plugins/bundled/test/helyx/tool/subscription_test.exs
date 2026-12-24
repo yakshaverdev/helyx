@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.SubscriptionTest do
-  # Subscription tools over a Hub (`docs/features/coordinator.md`). Not async: reads app env.
-  use ExUnit.Case, async: false
+  # Subscription tools over a Hub (`docs/features/coordinator.md`).
+  use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]
 
@@ -18,21 +18,28 @@ defmodule Helyx.Tool.SubscriptionTest do
     File.mkdir_p!(data)
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
-    core_opts = [name: core, plugins: [Fake | @tools], sessions_dir: data]
+    hub_name = :"hub_#{System.unique_integer([:positive])}"
+
+    plugin_config = %{
+      coordinator_hubs: %{core => hub_name},
+      coordinator_modes: %{"echo" => [model: "fake/echo", tools: []]}
+    }
+
+    core_opts = [
+      name: core,
+      plugins: [Fake | @tools],
+      sessions_dir: data,
+      plugin_config: plugin_config
+    ]
+
     start_supervised!({Helyx.Core, core_opts}, id: :core)
-    hub_spec = Supervisor.child_spec({Hub, core: core, default_owner: "owner"}, id: :hub)
+
+    hub_spec =
+      Supervisor.child_spec({Hub, name: hub_name, core: core, default_owner: "owner"}, id: :hub)
+
     hub = start_supervised!(hub_spec)
     {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
     {:ok, %{id: bob}} = Hub.add_user(hub, "bob")
-
-    Application.put_env(:helyx_plugins, :coordinator_hubs, %{core => hub})
-    modes = %{"echo" => [model: "fake/echo", tools: []]}
-    Application.put_env(:helyx_plugins, :coordinator_modes, modes)
-
-    on_exit(fn ->
-      Application.delete_env(:helyx_plugins, :coordinator_hubs)
-      Application.delete_env(:helyx_plugins, :coordinator_modes)
-    end)
 
     %{core: core, hub: hub, ann: ann, bob: bob, dir: dir}
   end

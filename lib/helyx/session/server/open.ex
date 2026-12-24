@@ -227,6 +227,7 @@ defmodule Helyx.Session.Server.Open do
 
   # Keep init/1 non-blocking so the supervisor never blocks; defer open to handle_continue.
   def init({%State{} = state, {open, caller, ref}}) do
+    Process.set_label({Helyx.Session.Server, state.id})
     # Trap exits so linked hands crashes arrive as messages and session death kills hands.
     Process.flag(:trap_exit, true)
     {:ok, state, {:continue, {open, caller, ref, Process.monitor(caller)}}}
@@ -281,6 +282,7 @@ defmodule Helyx.Session.Server.Open do
     {:ok, hands} =
       Hands.start_link(
         core: state.core,
+        session_id: state.id,
         cwd: state.cwd,
         background_dir: background_dir,
         session: self(),

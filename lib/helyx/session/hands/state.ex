@@ -37,6 +37,7 @@ defmodule Helyx.Session.Hands.State do
 
   defstruct [
     :core,
+    :session_id,
     :cwd,
     :background_dir,
     :session,

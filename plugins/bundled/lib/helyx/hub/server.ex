@@ -26,6 +26,7 @@ defmodule Helyx.Hub.Server do
 
   @impl true
   def init(config) do
+    Process.set_label({__MODULE__, config.core})
     Process.flag(:trap_exit, true)
 
     with {:ok, store} <- config.store.open(path: config.path) do
