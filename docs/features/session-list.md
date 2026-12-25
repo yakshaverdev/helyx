@@ -25,7 +25,7 @@ Decisions:
 ## Interface changes
 
 - `Helyx.Store.list_saved/4`, `Helyx.Store.pick/3`, and `Helyx.Store.load_session/3` back `Helyx.Sessions.list_saved/2`, `Helyx.Session.resume/2`, and offline `helyx --list`.
-- `CodingAgent.print/3`: `:resume` is `true` (the newest non-empty session of `:cwd`) or a session id, and `--session` runs in the stored folder returned by the server.
+- `CodingAgent.print/2`: `:resume` is `true` (the newest non-empty session of `:cwd`) or a session id, and `--session` runs in the stored folder returned by the server.
 - `CodingAgent.CLI`: the switches `--list`, `--all`, and `--session <id>`.
   - `--list` combines only with `--all` or a directory argument. `--all` needs `--list` and does not combine with a directory argument.
   - `--session` needs `--print` and does not combine with `--model`, `--resume`, `--list`, or a directory argument. `--model` with `--resume` stays an error.

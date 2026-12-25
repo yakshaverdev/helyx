@@ -2,14 +2,13 @@ defmodule CodingAgent.Attach do
   @moduledoc """
   The client side of `helyx serve`: finds the server of a data folder by its
   server file and its lock, or waits for one that the launcher or this VM
-  starts, and connects to it over the wire (`Helyx.Client.Wire`). The rules
+  starts, and connects to it over the wire (`CodingAgent.Wire`). The rules
   are in `docs/features/serve.md`.
   """
 
   import Bitwise
 
-  alias CodingAgent.{Lock, Serve}
-  alias Helyx.Client.Wire
+  alias CodingAgent.{Lock, Serve, Wire}
   alias Helyx.Transport.WebSocket
 
   @poll_ms 100
@@ -22,17 +21,15 @@ defmodule CodingAgent.Attach do
   def start_ms, do: @start_ms
 
   @doc """
-  Connects to the server of the data folder `dir`. Returns
-  `{:ok, socket, reader}` after `welcome`, with the socket owned by the caller
-  and the `Helyx.Client.Wire.Reader` state for `Helyx.Client.Wire.Connection.open/2`,
-  `:none` when no server runs, or `{:error, text}` with one line. While the lock is
-  held, a missing or invalid server file and a failed connect mean that the
-  server is starting: the attempt runs again every #{@poll_ms} ms, and none
-  starts after `CodingAgent.Serve.wait_ms/0`. The client never writes or
-  removes the server file.
+  Connects to the server of the data folder `dir`. Returns `{:ok, client}` after
+  `welcome`, with the socket owned by the caller, `:none` when no server runs,
+  or `{:error, text}` with one line. While the lock is held, a missing or
+  invalid server file and a failed connect mean that the server is starting:
+  the attempt runs again every #{@poll_ms} ms, and none starts after
+  `CodingAgent.Serve.wait_ms/0`. The client never writes or removes the server
+  file.
   """
-  @spec connect(Path.t()) ::
-          {:ok, :gen_tcp.socket(), Helyx.Client.Wire.Reader.t()} | :none | {:error, String.t()}
+  @spec connect(Path.t()) :: {:ok, Wire.t()} | :none | {:error, String.t()}
   def connect(dir) do
     with :ok <- folder(dir), do: attempt(dir, deadline(Serve.wait_ms()), :none)
   end
@@ -45,10 +42,9 @@ defmodule CodingAgent.Attach do
   "Client discovery and auto-start"). The server runs in a
   session of its own, so no signal of the terminal reaches it, with stdin
   on `/dev/null` and its output added to `<dir>/server.log`, which must be
-  a regular file or not there. Returns `{:ok, socket, reader}` or `{:error, text}`.
+  a regular file or not there. Returns `{:ok, client}` or `{:error, text}`.
   """
-  @spec start(Path.t(), Path.t()) ::
-          {:ok, :gen_tcp.socket(), Helyx.Client.Wire.Reader.t()} | {:error, String.t()}
+  @spec start(Path.t(), Path.t()) :: {:ok, Wire.t()} | {:error, String.t()}
   def start(dir, launcher) do
     log = Path.join(dir, "server.log")
     free = {:starting, "the server did not start; see #{log}"}
@@ -63,15 +59,11 @@ defmodule CodingAgent.Attach do
   default model `model` and a port of the loopback that the OS picks
   (`CodingAgent.Serve.start/2`), when no launcher is set, as for `mix
   helyx` (`docs/features/serve.md`, "Client discovery and auto-start"). It
-  connects to it as `start/2` does, then calls `fun` with `{:ok, socket, ws}`
+  connects to it as `start/2` does, then calls `fun` with `{:ok, client}`
   or `{:error, text}`, and stops the server when `fun` returns. Returns the
   result of `fun`.
   """
-  @spec serve(
-          Path.t(),
-          String.t(),
-          ({:ok, :gen_tcp.socket(), term()} | {:error, String.t()} -> result)
-        ) :: result
+  @spec serve(Path.t(), String.t(), ({:ok, Wire.t()} | {:error, String.t()} -> result)) :: result
         when result: term()
   def serve(dir, model, fun) do
     case Serve.mkdir(dir) do
@@ -215,8 +207,8 @@ defmodule CodingAgent.Attach do
 
   defp open(dir, wait, free, ip, port, token) do
     case Wire.connect(ip, port, token, @connect_ms) do
-      {:ok, socket, ws} ->
-        {:ok, socket, ws}
+      {:ok, client} ->
+        {:ok, client}
 
       {:error, {:refused, server}} ->
         {:error,

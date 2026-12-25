@@ -1,14 +1,12 @@
 defmodule CodingAgent do
   @moduledoc """
   The coding agent product: `CodingAgent.Serve` runs the headless server
-  (`docs/features/serve.md`), `print/3` runs one prompt over the wire
+  (`docs/features/serve.md`), `print/2` runs one prompt over the wire
   (`docs/features/print-mode.md`), and `CodingAgent.CLI` dispatches the
   `helyx` release and `mix helyx` commands.
   """
 
-  alias CodingAgent.SessionList
-  alias Helyx.Client.Wire
-  alias Helyx.Client.Wire.Connection
+  alias CodingAgent.{SessionList, Wire}
 
   require Wire
 
@@ -58,82 +56,113 @@ defmodule CodingAgent do
   def plugins, do: @plugins
 
   @doc """
-  Runs print mode over the wire (`docs/features/print-mode.md`). `socket`
-  and `ws` are from `CodingAgent.Attach.connect/1`, which the caller owns
-  and which the connection takes for this run. The options are `:prompt`,
-  which is required; `:cwd`; `:model`, optional, so that a new session
-  takes the default model of the server; and `:resume`: `false`, `true`
-  for the newest session of `:cwd`, or the id of a session. The result is
-  the exit status of `CodingAgent.Print.run/5`, or `{:error, reason}` for
-  a failed open or prompt, with the errors of the wire. A session that
-  this run opened stops at its end, also at a signal; a session that was
-  live before keeps running and only gets its turn aborted.
+  Runs print mode over the wire (`docs/features/print-mode.md`). `client` is
+  from `CodingAgent.Attach.connect/1`, which `print/2` owns and closes at the
+  end. The options are `:prompt`, which is required; `:cwd`; `:model`,
+  optional, so that a new session takes the default model of the server; and
+  `:resume`: `false`, `true` for the newest session of `:cwd`, or the id of a
+  session. The result is the exit status of `CodingAgent.Print.run/4`, or
+  `{:error, reason}` for a failed open or prompt, with the errors of the wire.
+  A session that this run opened stops at its end, also at a signal; a session
+  that was live before keeps running and only gets its turn aborted.
   """
-  @spec print(:gen_tcp.socket(), term(), keyword()) ::
-          CodingAgent.Print.status() | {:error, term()}
-  def print(socket, ws, opts) do
-    {:ok, conn, ref} = Connection.open(socket, ws)
-
-    try do
-      run_prompt(conn, ref, opts)
-    after
-      Process.exit(conn, :kill)
-      Process.demonitor(ref, [:flush])
-    end
+  @spec print(Wire.t(), keyword()) :: CodingAgent.Print.status() | {:error, term()}
+  def print(%Wire{} = client, opts) do
+    run_prompt(client, opts)
+  after
+    Wire.close(client)
   end
 
-  defp run_prompt(conn, ref, opts) do
-    with {:ok, live_before} <- Connection.list_live(conn),
-         {:ok, id} <- open(conn, opts) do
+  defp run_prompt(client, opts) do
+    with {:ok, live_before, client} <- list_live(client),
+         {:ok, id, client} <- open(client, opts) do
       # Keep sessions that were already live before this run (owned by another client).
-      own? = not Enum.any?(live_before, &(&1.id == id))
+      own? = not Enum.any?(live_before, &(&1["id"] == id))
 
-      case folder(conn, id) do
-        {:ok, cwd} ->
+      case folder(client, id) do
+        {:ok, cwd, client} ->
           home = Application.get_env(:coding_agent, :home, System.user_home!())
           :ok = CodingAgent.Print.skill_notices(cwd, home)
           prompt = Keyword.fetch!(opts, :prompt)
+          signal_stop = end_session(client, id, own?, timeout: CodingAgent.Print.abort_ms())
 
           try do
-            CodingAgent.Print.run(conn, ref, id, prompt, end_session(conn, id, own?))
+            CodingAgent.Print.run(client, id, prompt, signal_stop)
           after
-            _ = stop_session(conn, id, own?)
+            end_session(client, id, own?).()
           end
 
-        {:error, _reason} = error ->
-          _ = own? and Connection.stop(conn, id)
-          error
+        {:error, reason, client} ->
+          maybe_stop_owned(client, id, own?)
+          {:error, reason}
+      end
+    else
+      {:error, reason, _client} -> {:error, reason}
+    end
+  end
+
+  defp folder(client, id) do
+    with {:ok, cwd, client} <- session_cwd(client, id) do
+      case resume_directory(cwd) do
+        {:ok, cwd} -> {:ok, cwd, client}
+        {:error, reason} -> {:error, reason, client}
       end
     end
   end
 
-  defp folder(conn, id) do
-    with {:ok, cwd} <- session_cwd(conn, id), do: resume_directory(cwd)
-  end
+  defp open(client, opts) do
+    {op, params} =
+      case Keyword.get(opts, :resume, false) do
+        false -> {"start", opts |> Keyword.take([:cwd, :model]) |> Map.new(&to_string_pair/1)}
+        true -> {"resume", %{"cwd" => Keyword.fetch!(opts, :cwd)}}
+        id -> {"resume", %{"id" => id}}
+      end
 
-  defp open(conn, opts) do
-    case Keyword.get(opts, :resume, false) do
-      false -> Connection.start(conn, Keyword.take(opts, [:cwd, :model]))
-      true -> Connection.resume(conn, cwd: Keyword.fetch!(opts, :cwd))
-      id -> Connection.resume(conn, id: id)
+    case Wire.request(client, op, params) do
+      {:ok, %{"session" => id}, client} when is_binary(id) -> {:ok, id, client}
+      {:ok, _other, client} -> {:error, :broken, client}
+      {:error, reason, client} -> {:error, reason, client}
     end
   end
 
-  defp session_cwd(conn, id) do
-    with {:ok, live} <- Connection.list_live(conn) do
-      case Enum.find(live, &(&1.id == id)) do
-        nil -> {:error, :session_not_found}
-        %{cwd: cwd} -> {:ok, cwd}
+  defp to_string_pair({k, v}), do: {Atom.to_string(k), v}
+
+  defp list_live(client) do
+    case Wire.request(client, "sessions.live", %{}) do
+      {:ok, %{"sessions" => sessions}, client} when is_list(sessions) -> {:ok, sessions, client}
+      {:ok, _other, client} -> {:error, :broken, client}
+      {:error, reason, client} -> {:error, reason, client}
+    end
+  end
+
+  defp session_cwd(client, id) do
+    with {:ok, live, client} <- list_live(client) do
+      case Enum.find(live, &(&1["id"] == id)) do
+        %{"cwd" => cwd} -> {:ok, cwd, client}
+        _ -> {:error, :session_not_found, client}
       end
     end
   end
 
-  # Stop sessions opened by this print run so scripted runs don't exhaust the 64-session cap.
-  defp stop_session(conn, id, true), do: Connection.stop(conn, id)
-  defp stop_session(conn, id, false), do: Connection.abort(conn, id)
+  defp maybe_stop_owned(client, id, true), do: end_session(client, id, true).()
+  defp maybe_stop_owned(_client, _id, false), do: :ok
 
-  defp end_session(conn, id, true), do: fn -> Connection.stop(conn, id) end
-  defp end_session(conn, id, false), do: fn -> Connection.abort(conn, id) end
+  # Cleanup opens a dedicated connection so it still works when the primary socket is
+  # busy in `Print.run/4` (signal path) or already closed (e.g., 4408 / drop).
+  defp end_session(client, id, own?, req_opts \\ []) do
+    op = if own?, do: "stop", else: "abort"
+    connect_ms = Keyword.get(req_opts, :timeout, CodingAgent.Print.abort_ms())
+
+    fn ->
+      with {:ok, ctrl} <- Wire.reconnect(client, connect_ms) do
+        try do
+          _ = Wire.request(ctrl, op, %{"session" => id}, req_opts)
+        after
+          Wire.close(ctrl)
+        end
+      end
+    end
+  end
 
   defp resume_directory(nil), do: {:ok, nil}
   defp resume_directory(cwd), do: directory(cwd)
@@ -152,7 +181,7 @@ defmodule CodingAgent do
   sentence; any other error is a failed start, and its sentence comes after
   `could not start the agent: `; `{:not_a_directory, cwd}`, `{:attach, text}`,
   and `{:connection_down, reason}` are whole lines with no prefix. The errors
-  of the wire are texts of `Helyx.Client.Wire`, and `{:start_failed, text}` is
+  of the wire are texts of `CodingAgent.Wire`, and `{:start_failed, text}` is
   the text of the server. An error with no clause prints through
   `Helyx.Reason.text/1`, so it holds no stacktrace. Every result gets the
   clean pass of `clean_line/1`.

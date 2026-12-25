@@ -8,21 +8,20 @@ defmodule CodingAgent.Print do
   ends the session first. The design is in `docs/features/print-mode.md`.
   """
 
-  alias Helyx.Client.Wire
-  alias Helyx.Client.Wire.Connection
-  alias Helyx.{Event, Message, Reason}
+  alias CodingAgent.Wire
+  alias Helyx.Reason
 
   require Wire
 
   defmodule Wait do
     @moduledoc false
-    defstruct [:conn, :sub, :last, :queue, idle?: false]
+    defstruct [:client, :sub, :last, :queue, idle?: false]
   end
 
   @max_stdin_bytes 1_048_576
   @abort_ms 3_000
 
-  @typedoc "The exit status that `run/5` returns; a signal halts with 129 or 143."
+  @typedoc "The exit status that `run/4` returns; a signal halts with 129 or 143."
   @type status :: 0 | 1
 
   @typedoc "Ends the VM with the status; tests pass a function that reports it."
@@ -40,7 +39,7 @@ defmodule CodingAgent.Print do
   Runs `fun` as the whole of print mode, and ends it with `halt` and the
   status. The first step traps SIGTERM and SIGHUP, before any output, and
   the trap stays for the life of the VM: the first of them ends the
-  session that `run/5` runs, waits at most `abort_ms/0`, and calls `halt`
+  session that `run/4` runs, waits at most `abort_ms/0`, and calls `halt`
   with 143 or 129; later ones are ignored, and so is every other signal while
   the stop runs. The run, in a process of its own, sends the log to
   stderr, so stdout holds only the answer, and calls `fun`. A raise, throw,
@@ -138,89 +137,188 @@ defmodule CodingAgent.Print do
   end
 
   @doc """
-  Sends `prompt` to the session `id` over the connection `conn`, waits until
-  the session settles, prints the answer of the last turn, and returns the
-  exit status: 0 for a normal end, 1 for a failed or aborted turn, an answer
-  cut at the output limit, a session or a connection that ends, or
-  background runs whose ends hold
-  (`docs/features/print-background-wait.md`). It must run inside `main/2`,
-  in the process that owns `conn` and its monitor `ref`: the events of the
-  subscription come to that process. `stop` is what the signal handler
-  calls; the caller ends the session and the connection after it. The
-  design is in `docs/features/print-mode.md`.
+  Sends `prompt` to the session `id` over `client`, waits until the session
+  settles, prints the answer of the last turn, and returns the exit status: 0
+  for a normal end, 1 for a failed or aborted turn, an answer cut at the output
+  limit, a session or a connection that ends, or background runs whose ends hold
+  (`docs/features/print-background-wait.md`). Subscribes without `answers: true`
+  so non-interactive runs fail asks instead of blocking. It must run inside
+  `main/2`. `stop` is what the signal handler calls; the caller ends the session
+  and closes `client` after it. The design is in `docs/features/print-mode.md`.
   """
-  @spec run(pid(), reference(), String.t(), String.t(), (-> term())) :: status()
-  def run(conn, ref, id, prompt, stop) do
+  @spec run(Wire.t(), String.t(), String.t(), (-> term())) :: status()
+  def run(%Wire{} = client, id, prompt, stop) do
     :ok = :gen_event.call(:erl_signal_server, __MODULE__.Signal, {:session, stop})
 
-    with {:ok, snapshot, sub} <- Connection.subscribe(conn, id),
+    with {:ok, sub, persisting, queue, client} <- subscribe(client, id),
          stderr("session " <> id),
-         if(not snapshot.persisting, do: stderr(Reason.text(:not_saved))),
-         :ok <- Connection.prompt(conn, id, prompt) do
-      wait(ref, sub, %Wait{conn: conn, sub: sub, queue: snapshot.queue})
+         if(not persisting, do: stderr(Reason.text(:not_saved))),
+         {:ok, _res, client} <-
+           Wire.request(client, "prompt", %{"session" => id, "text" => prompt}) do
+      wait(%Wait{client: client, sub: sub, queue: queue})
     else
-      {:error, reason} -> fail("could not run the prompt: " <> prompt_error(reason))
+      {:error, :broken, _client} -> fail({:connection_down, {:shutdown, :broken}})
+      {:error, reason, _client} -> fail("could not run the prompt: " <> prompt_error(reason))
+    end
+  end
+
+  defp subscribe(client, id) do
+    # Do not pass `answers: true`: print mode is non-interactive and must not block on asks.
+    case Wire.request(client, "subscribe", %{"session" => id}) do
+      {:ok,
+       %{
+         "sub" => sub,
+         "snapshot" => %{"persisting" => persisting, "queue" => %{} = queue}
+       }, client}
+      when is_binary(sub) and is_boolean(persisting) ->
+        case decode_queue(queue) do
+          {:ok, q} -> {:ok, sub, persisting, q, client}
+          :error -> {:error, :broken, client}
+        end
+
+      {:ok, _other, client} ->
+        {:error, :broken, client}
+
+      {:error, reason, client} ->
+        {:error, reason, client}
     end
   end
 
   defp prompt_error(reason) when Wire.wire_error?(reason), do: Wire.error_text(reason)
   defp prompt_error(reason), do: inspect(reason)
 
-  defp wait(ref, sub, state) do
-    receive do
-      {:helyx_event, ^sub, %Event{} = event} ->
-        :ok = Connection.ack(state.conn, sub, event)
-        on_event(event, ref, sub, state)
+  defp wait(%Wait{client: client, sub: sub} = state) do
+    case Wire.next_event(client, sub) do
+      {:event, event, client} -> on_event(event, %{state | client: client})
+      {:session_end, reason} -> fail({:session_down, reason})
+      {:closed, code} -> fail({:connection_down, {:shutdown, {:closed, code}}})
+      :broken -> fail({:connection_down, {:shutdown, :broken}})
+    end
+  end
 
-      {:helyx_end, ^sub, reason} ->
-        fail({:session_down, reason})
+  @known_events ~w(message_end queue_update notice turn_start turn_end)
 
-      {:DOWN, ^ref, :process, _pid, reason} ->
-        fail({:connection_down, reason})
+  defp on_event(
+         %{
+           "type" => "message_end",
+           "data" =>
+             %{
+               "message" => %{"role" => "assistant", "content" => content} = message
+             } = data
+         },
+         state
+       )
+       when is_list(content) do
+    with true <- valid_message_error?(data["error"]),
+         {:ok, last} <- decode_assistant(content, message["stop_reason"]) do
+      wait(%{state | last: last})
+    else
+      _ -> fail({:connection_down, {:shutdown, :broken}})
     end
   end
 
   defp on_event(
-         %Event{type: :message_end, data: %{message: %Message{role: :assistant} = m}},
-         ref,
-         sub,
+         %{
+           "type" => "message_end",
+           "data" => %{"message" => %{"role" => role, "content" => c}} = data
+         },
          state
-       ),
-       do: wait(ref, sub, %{state | last: m})
+       )
+       when role in ["user", "tool_result"] and is_list(c) do
+    if valid_message_error?(data["error"]),
+      do: wait(state),
+      else: fail({:connection_down, {:shutdown, :broken}})
+  end
 
-  defp on_event(%Event{type: :queue_update, data: queue}, ref, sub, state) do
-    # Revocation during settlement removes a run without delivering an end.
-    cond do
-      not state.idle? ->
-        wait(ref, sub, %{state | queue: queue})
+  defp on_event(%{"type" => "queue_update", "data" => %{} = raw}, state) do
+    case decode_queue(raw) do
+      {:ok, queue} ->
+        # Revocation during settlement removes a run without delivering an end.
+        cond do
+          not state.idle? ->
+            wait(%{state | queue: queue})
 
-      queue.held > 0 ->
-        settle(ref, sub, %{state | queue: queue})
+          queue.held > 0 ->
+            settle(%{state | queue: queue})
 
-      state.queue.running > 0 and queue.running + queue.waiting == 0 ->
-        undelivered(state.last, state.queue.running)
+          state.queue.running > 0 and queue.running + queue.waiting == 0 ->
+            undelivered(state.last, state.queue.running)
 
-      true ->
-        wait(ref, sub, %{state | queue: queue})
+          true ->
+            wait(%{state | queue: queue})
+        end
+
+      :error ->
+        fail({:connection_down, {:shutdown, :broken}})
     end
   end
 
-  defp on_event(%Event{type: :notice, data: %{text: text}}, ref, sub, state) do
-    stderr(text)
-    wait(ref, sub, state)
+  defp on_event(%{"type" => "notice", "data" => %{"text" => text}}, state)
+       when is_binary(text) do
+    stderr(Reason.text(text))
+    wait(state)
   end
 
-  defp on_event(%Event{type: :turn_start}, ref, sub, state),
-    do: wait(ref, sub, %{state | last: nil, idle?: false})
+  defp on_event(%{"type" => "turn_start", "data" => %{} = _data}, state),
+    do: wait(%{state | last: nil, idle?: false})
 
-  defp on_event(%Event{type: :turn_end, data: %{outcome: :done}}, ref, sub, state),
-    do: settle(ref, sub, state)
+  defp on_event(%{"type" => "turn_end", "data" => %{"outcome" => "done"}}, state),
+    do: settle(state)
 
-  defp on_event(%Event{type: :turn_end, data: data}, _ref, _sub, _state), do: finish(data)
-  defp on_event(%Event{}, ref, sub, state), do: wait(ref, sub, state)
+  defp on_event(%{"type" => "turn_end", "data" => %{"outcome" => "aborted"}}, _state),
+    do: fail("the turn was aborted")
+
+  defp on_event(
+         %{"type" => "turn_end", "data" => %{"outcome" => "error", "error" => text}},
+         _state
+       )
+       when is_binary(text),
+       do: fail("the turn failed: " <> Reason.text(text))
+
+  defp on_event(%{"type" => type}, state) when is_binary(type) and type not in @known_events,
+    do: wait(state)
+
+  defp on_event(_other, _state), do: fail({:connection_down, {:shutdown, :broken}})
+
+  defp valid_message_error?(nil), do: true
+  defp valid_message_error?(%{"kind" => "aborted"}), do: true
+  defp valid_message_error?(%{"kind" => "failed", "text" => text}) when is_binary(text), do: true
+  defp valid_message_error?(_other), do: false
+
+  defp decode_queue(%{
+         "running" => running,
+         "held" => held,
+         "waiting" => waiting
+       })
+       when is_integer(running) and running >= 0 and is_integer(held) and held >= 0 and
+              is_integer(waiting) and waiting >= 0,
+       do: {:ok, %{running: running, held: held, waiting: waiting}}
+
+  defp decode_queue(_other), do: :error
+
+  defp decode_assistant(content, stop_reason) do
+    with {:ok, text} <- join_text(content, []),
+         true <- is_nil(stop_reason) or is_binary(stop_reason) do
+      {:ok, %{text: text, stop_reason: stop_reason}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp join_text([], acc), do: {:ok, IO.iodata_to_binary(Enum.reverse(acc))}
+
+  defp join_text([%{"type" => "text", "text" => text} | rest], acc) when is_binary(text),
+    do: join_text(rest, [text | acc])
+
+  defp join_text([%{"type" => "text"} | _rest], _acc), do: :error
+
+  defp join_text([%{"type" => type} | rest], acc) when is_binary(type),
+    do: join_text(rest, acc)
+
+  defp join_text(_other, _acc), do: :error
 
   # Held background runs will never trigger a new turn in print mode since no user can prompt.
-  defp settle(ref, sub, %Wait{queue: queue, last: last} = state) do
+  defp settle(%Wait{queue: queue, last: last} = state) do
     case {queue.running + queue.waiting, queue.held} do
       {0, 0} ->
         answer(last)
@@ -230,7 +328,7 @@ defmodule CodingAgent.Print do
 
       {n, 0} ->
         stderr("waiting for background runs: #{n}")
-        wait(ref, sub, %{state | idle?: true})
+        wait(%{state | idle?: true})
     end
   end
 
@@ -241,19 +339,16 @@ defmodule CodingAgent.Print do
   end
 
   defp answer(last) do
-    IO.puts(if last, do: Message.text(last), else: "")
+    IO.puts(if last, do: last.text, else: "")
     status(last)
   end
 
-  defp finish(%{outcome: :aborted}), do: fail("the turn was aborted")
-  defp finish(%{outcome: :error, error: text}), do: fail("the turn failed: " <> text)
-
-  defp status(%Message{stop_reason: :max_tokens}) do
+  defp status(%{stop_reason: "max_tokens"}) do
     stderr("the answer stopped at the token limit")
     1
   end
 
-  defp status(%Message{stop_reason: :refused}) do
+  defp status(%{stop_reason: "refused"}) do
     stderr("the answer stopped: the provider refused or filtered it")
     0
   end

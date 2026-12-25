@@ -303,7 +303,7 @@ defmodule Helyx.Transport.WebSocket do
       websocket_options: [
         max_frame_size: Helyx.Transport.WebSocket.Frame.max_request() + 14,
         max_fragmented_message_size: Helyx.Transport.WebSocket.Frame.max_request(),
-        # `Frame.decode/2` validates UTF-8 once and closes with 4400 on failure.
+        # `Frame.decode/1` validates UTF-8 once and closes with 4400 on failure.
         validate_text_frames: false,
         log_protocol_errors: false
       ]

@@ -1,15 +1,15 @@
 defmodule CodingAgent.CLI.Pair do
   @moduledoc false
 
-  alias Helyx.Client.Wire.Connection
+  alias CodingAgent.Wire
   alias Helyx.Transport.WebSocket.Pairing
 
   def run(opts, [], dir) do
     with :ok <- switches(opts),
          {:ok, kind, name} <- peer_name(opts),
          {:ok, _apps} <- Application.ensure_all_started(:coding_agent),
-         {:ok, socket, ws} <- find_server(dir) do
-      result = create_link(socket, ws, kind, name)
+         {:ok, client} <- find_server(dir) do
+      result = create_link(client, kind, name)
       with {:error, text} <- result, do: {:error, CodingAgent.clean_line(text)}
     end
   end
@@ -86,33 +86,32 @@ defmodule CodingAgent.CLI.Pair do
 
   defp find_server(dir) do
     case CodingAgent.Attach.connect(dir) do
-      {:ok, socket, ws} -> {:ok, socket, ws}
+      {:ok, client} -> {:ok, client}
       :none -> {:error, "no server runs for #{dir}; start one with helyx serve"}
       {:error, text} -> {:error, text}
     end
   end
 
-  defp create_link(socket, ws, kind, name) do
-    {:ok, conn, ref} = Connection.open(socket, ws)
+  defp create_link(client, kind, name) do
+    case Wire.request(client, "pair.create", %{"kind" => kind, "name" => name}) do
+      {:ok, %{"link" => link, "expires_ms" => expires_ms}, _client}
+      when is_binary(link) and is_integer(expires_ms) and expires_ms >= 0 ->
+        IO.puts(link)
 
-    try do
-      case Connection.pair(conn, kind, name) do
-        {:ok, %{"link" => link, "expires_ms" => expires_ms}} ->
-          IO.puts(link)
+        IO.puts(
+          "helyx: the link is valid for #{div(expires_ms, 60_000)} minutes, for one pairing"
+        )
 
-          IO.puts(
-            "helyx: the link is valid for #{div(expires_ms, 60_000)} minutes, for one pairing"
-          )
+        :ok
 
-          :ok
+      {:ok, _other, _client} ->
+        {:error, pair_error(:broken)}
 
-        {:error, code} ->
-          {:error, pair_error(code)}
-      end
-    after
-      Process.exit(conn, :kill)
-      Process.demonitor(ref, [:flush])
+      {:error, code, _client} ->
+        {:error, pair_error(code)}
     end
+  after
+    Wire.close(client)
   end
 
   defp pair_error(:no_public_listener),
@@ -123,5 +122,6 @@ defmodule CodingAgent.CLI.Pair do
 
   defp pair_error(:bad_params), do: "the server refused the peer name"
   defp pair_error(:closed), do: "the connection to the server closed"
+  defp pair_error(:broken), do: "the server broke the wire contract"
   defp pair_error(code), do: "the server answered #{code}"
 end
