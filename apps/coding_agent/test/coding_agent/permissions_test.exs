@@ -80,11 +80,10 @@ defmodule CodingAgent.PermissionsTest do
 
   @tag :tmp_dir
   test "supervised tool ask kinds: approval-gated tools vs request_secret", %{tmp_dir: dir} do
-    core = start_core(CodingAgent.plugins(device_nodes: true))
+    core = start_core(CodingAgent.plugins())
     deny = %{"decision" => "deny"}
 
     cases = [
-      {"device_screenshot", %{"node_id" => "node", "device_id" => "phone"}, "approval", deny},
       {"render_html", %{"title" => "Chart", "html" => "<p>hi</p>"}, "approval", deny},
       {"request_secret", %{"label" => "API key"}, "secret", %{"cancelled" => true}}
     ]

@@ -222,19 +222,4 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     dt = local(schedule.at, "Asia/Kolkata")
     assert {dt.hour, dt.minute} == {9, 30} and Date.day_of_week(dt) in 1..5
   end
-
-  test "coordinator model context adds local time only for known zones" do
-    {:ok, model} = Helyx.ModelRef.parse("fake/echo")
-    opts = [model: model, session_id: "S"]
-    ctx = %Helyx.Context{messages: []}
-    build = &Helyx.ModelContext.Coordinator.build(ctx, &1 ++ opts).system
-
-    base = build.([])
-    assert base =~ "Time: "
-    refute base =~ "Local time"
-    ist = build.(timezone: "Asia/Kolkata")
-    assert [_, iso] = Regex.run(~r/Local time: (\S+) Asia\/Kolkata/, ist)
-    assert String.ends_with?(iso, "+05:30")
-    refute build.(timezone: "Nowhere/Land") =~ "Local time"
-  end
 end

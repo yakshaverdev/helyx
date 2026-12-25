@@ -19,13 +19,9 @@ defmodule CodingAgent.Serve do
   `plugin_config:` without mutating global application env, leaving explicit
   `:notify_hook` overrides untouched.
 
-  Auxiliary services (`CodingAgent.Node.Registry` when enabled, `Helyx.Push`,
-  and `Helyx.MobileBundle`) run under a `:one_for_one` supervisor so a crash
-  in one restarts only that child without disturbing `Core`, `Hub`,
-  `WebSocket`, or live sessions.
-
-  `CodingAgent.Node.Registry` and the device-node tools are opt-in and off by
-  default; set `config :coding_agent, device_nodes: true` to enable them.
+  Auxiliary services (`Helyx.Push` and `Helyx.MobileBundle`) run under a
+  `:one_for_one` supervisor so a crash in one restarts only that child without
+  disturbing `Core`, `Hub`, `WebSocket`, or live sessions.
   """
 
   import Bitwise
@@ -143,24 +139,10 @@ defmodule CodingAgent.Serve do
           {:error, "could not remove the stale server file: " <> text}
 
         :ok ->
-          telemetry(dir)
           start(lock, dir, opts)
       end
     end
   end
-
-  defp telemetry(dir) do
-    case CodingAgent.Telemetry.Recorder.open(
-           Path.join(dir, "telemetry.jsonl"),
-           CodingAgent.LogFile.max_bytes()
-         ) do
-      :ok -> :ok
-      {:error, reason} -> _ = print("helyx: telemetry is off: " <> telemetry_error(reason))
-    end
-  end
-
-  defp telemetry_error(:not_regular), do: "is not a regular file"
-  defp telemetry_error(reason), do: to_string(:file.format_error(reason))
 
   defp register do
     Process.register(self(), __MODULE__)
@@ -307,12 +289,10 @@ defmodule CodingAgent.Serve do
   end
 
   defp start_aux(lock, parts, dir, opts, token, authority, tls) do
-    children =
-      if(CodingAgent.device_nodes?(), do: [{CodingAgent.Node.Registry, []}], else: []) ++
-        [
-          {Helyx.Push, name: @push_name, dir: Path.join(dir, "push")},
-          {Helyx.MobileBundle, name: @mobile_bundle_name, dir: Path.join(dir, "mobile_bundles")}
-        ]
+    children = [
+      {Helyx.Push, name: @push_name, dir: Path.join(dir, "push")},
+      {Helyx.MobileBundle, name: @mobile_bundle_name, dir: Path.join(dir, "mobile_bundles")}
+    ]
 
     case Supervisor.start_link(children, strategy: :one_for_one) do
       {:ok, aux} ->
@@ -322,9 +302,6 @@ defmodule CodingAgent.Serve do
         stop(parts, lock, dir, aux_error(reason))
     end
   end
-
-  defp aux_error({:shutdown, {:failed_to_start_child, CodingAgent.Node.Registry, reason}}),
-    do: {:error, "could not start the node registry: " <> part_text(reason)}
 
   defp aux_error({:shutdown, {:failed_to_start_child, Helyx.Push, reason}}),
     do: {:error, "could not start the push server: " <> part_text(reason)}
@@ -480,16 +457,9 @@ defmodule CodingAgent.Serve do
   # successor's file), and release the lock.
   defp stop(parts, lock, dir, result) do
     Enum.each(parts, &stop_part/1)
-    close_telemetry()
     _ = Lock.remove_file(lock, server_file(dir))
     Lock.release(lock)
     result
-  end
-
-  defp close_telemetry do
-    CodingAgent.Telemetry.Recorder.close()
-  catch
-    :exit, _ -> :ok
   end
 
   defp stop_part(pid) do

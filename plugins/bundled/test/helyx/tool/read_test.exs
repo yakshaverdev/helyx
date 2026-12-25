@@ -18,7 +18,7 @@ defmodule Helyx.Tool.ReadTest do
           do: {module, %{name: module.name()}}
 
     names = MapSet.new(tools, fn {_module, spec} -> spec.name end)
-    assert MapSet.subset?(MapSet.new(["bash", "edit", "memory_write", "read", "write"]), names)
+    assert MapSet.subset?(MapSet.new(["bash", "edit", "read", "write"]), names)
 
     coordinator =
       ~w(schedule schedule_delete schedule_list session_create session_delegate session_read session_send
@@ -65,7 +65,7 @@ defmodule Helyx.Tool.ReadTest do
 
     assert MapSet.subset?(
              MapSet.new(
-               ~w(agent bash edit find grep memory_write product question read render_html request_secret skill todo tool_search web_fetch write)
+               ~w(agent bash edit find grep question read render_html request_secret skill todo tool_search web_fetch write)
              ),
              spec_names
            )

@@ -54,17 +54,8 @@ defmodule Helyx.MixProject do
   defp aliases do
     [
       precommit: &precommit/1,
-      "precommit.full": &precommit_full/1,
-      "helyx.audit": &helyx_audit/1
+      "precommit.full": &precommit_full/1
     ]
-  end
-
-  defp helyx_audit(args) do
-    unless Code.ensure_loaded?(Mix.Tasks.Helyx.Audit) do
-      Code.require_file("lib/mix/tasks/helyx.audit.ex", __DIR__)
-    end
-
-    Mix.Tasks.Helyx.Audit.run(args)
   end
 
   # Scoped, machine-locked local gate: checks only Mix projects affected by
@@ -488,7 +479,7 @@ defmodule Helyx.MixProject do
 
   # When subprocess/toolchain production code changes, include its matching
   # `:integration` test file(s) so edits to sandbox/worktree/checkpoint/MCP/
-  # scaffold/install code are verified locally too.
+  # install code are verified locally too.
   @integration_lib_map [
     {"plugins/bundled/lib/helyx/sandbox", "plugins/bundled", ["test/helyx/sandbox_test.exs"]},
     {"plugins/bundled/lib/helyx/worktree", "plugins/bundled", ["test/helyx/worktree_test.exs"]},
@@ -496,17 +487,6 @@ defmodule Helyx.MixProject do
      ["test/helyx/checkpoint_test.exs", "test/helyx/hook/checkpoint_test.exs"]},
     {"plugins/bundled/lib/helyx/hook/checkpoint", "plugins/bundled",
      ["test/helyx/hook/checkpoint_test.exs"]},
-    {"plugins/bundled/lib/helyx/product/scaffold", "plugins/bundled",
-     [
-       "test/helyx/product/scaffold_test.exs",
-       "test/helyx/product/scaffold_lifecycle_test.exs",
-       "test/helyx/product/scaffold_safe_mode_test.exs"
-     ]},
-    {"plugins/bundled/lib/helyx/product_supervisor", "plugins/bundled",
-     [
-       "test/helyx/product/scaffold_lifecycle_test.exs",
-       "test/helyx/product/scaffold_safe_mode_test.exs"
-     ]},
     {"plugins/bundled/lib/helyx/tool/mcp", "plugins/bundled",
      ["test/helyx/tool/mcp/call_test.exs", "test/helyx/tool/mcp/start_test.exs"]},
     {"plugins/bundled/lib/helyx/tool/bash", "plugins/bundled",

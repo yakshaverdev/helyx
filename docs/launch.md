@@ -36,7 +36,7 @@ This is a useful feature even for a developer who never builds a Helyx product. 
 | 4 | Connect the developer's product repo to the product agent. Stage and test a real product change. Add recovery outside product code. | Pass the unscripted rule test above. Reject a stale proposal. Recover from a broken change with the provider offline. |
 | 5 | Package a reproducible macOS preview, a sample project, recovery instructions and a short recording. | A second developer repeats the demo from a clean install using only public instructions. |
 
-Do steps 1 and 3 by hand first. A feature nobody wants to run twice is a poor reason to build a general system for generating it. The [Inky build brief](features/inky-preview.md) describes the two levels of change.
+Do steps 1 and 3 by hand first. A feature nobody wants to run twice is a poor reason to build a general system for generating it.
 
 Keep mobile pairing, character animation, autonomous monitoring, multiple-user installs, public extension distribution and additional OS launches outside the first promise. Keep current features available. Do not require a second provider for setup. Offer another configured model or a fresh review with the same model. Label the choice accurately.
 

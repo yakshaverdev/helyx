@@ -33,7 +33,7 @@ defmodule CodingAgent.ServeTest do
     %{sessions: sessions, server_file: Path.join(sessions, "server.json")}
   end
 
-  test "serve replaces stale files, runs Hub/WireOps/telemetry, persists data, and stops cleanly",
+  test "serve replaces stale files, runs Hub/WireOps, persists data, and stops cleanly",
        %{tmp_dir: dir, sessions: sessions, server_file: file} do
     data_folder(sessions)
     File.write!(file, "stale")
@@ -41,13 +41,10 @@ defmodule CodingAgent.ServeTest do
     File.write!(Path.join(dir, "hello.txt"), "hi\n")
     handlers = :gen_event.which_handlers(:erl_signal_server)
     hub_name = Serve.hub_name()
-    telemetry = Path.join(sessions, "telemetry.jsonl")
 
     {task, info} = start_serve(file)
     assert Helyx.Core.config(Helyx.Core, :idle_stop_ms) == Serve.idle_stop_ms()
     assert :gen_event.which_handlers(:erl_signal_server) == handlers
-    assert CodingAgent.Telemetry.Recorder.path() == telemetry
-    assert Process.whereis(CodingAgent.Node.Registry) == nil
     assert Helyx.Coordinator.hub(Helyx.Core) == {:ok, hub_name}
     first_hub = Process.whereis(hub_name)
     assert is_pid(first_hub) and Process.alive?(first_hub)
@@ -74,7 +71,6 @@ defmodule CodingAgent.ServeTest do
     assert stop_clean(task) == "helyx: serving on ws://127.0.0.1:#{port}\n"
     assert not File.exists?(file) and Process.whereis(hub_name) == nil
     assert {:close, _code} = WireClient.until_close(socket)
-    assert CodingAgent.Telemetry.Recorder.path() == nil and File.exists?(telemetry)
     assert {:ok, {:ok, %{id: ^id}}} = Helyx.Store.with_db(sessions, &Helyx.Store.find(&1, id))
     assert_lock_free(sessions)
 
@@ -502,10 +498,9 @@ defmodule CodingAgent.ServeTest do
   end
 
   @tag capture_log: true
-  test "plugins, device_nodes startup, and isolated auxiliary service crash recovery",
+  test "plugins and isolated auxiliary service crash recovery",
        %{tmp_dir: dir, server_file: file} do
     plugins = CodingAgent.plugins()
-    device_plugins = CodingAgent.plugins(device_nodes: true)
 
     tools = ~w(RequestSecret SessionDelegate RenderHTML Schedule ScheduleList ScheduleDelete
                SubscriptionList SubscriptionDelete)a
@@ -513,22 +508,9 @@ defmodule CodingAgent.ServeTest do
     for mod <- tools, do: assert(Module.concat(Helyx.Tool, mod) in plugins, inspect(mod))
     assert CodingAgent.Permissions in plugins and Helyx.Hook.Notify in plugins
 
-    for mod <- ~w(NodeInvoke DeviceList DeviceOpen DeviceScreenshot)a do
-      tool = Module.concat(CodingAgent.Tool, mod)
-      refute tool in plugins, inspect(tool)
-      assert tool in device_plugins, inspect(tool)
-    end
-
-    put_env(:coding_agent, :device_nodes, true)
     {task, %{"port" => port, "token" => token}} = start_serve(file)
     p = linked()
-
-    {push_name, bundle_name, node_name} =
-      {Serve.push_name(), Serve.mobile_bundle_name(), CodingAgent.Node.Registry}
-
-    nodes = Process.whereis(node_name)
-    assert is_pid(nodes)
-    assert CodingAgent.Tool.NodeInvoke in Helyx.Core.plugins(Helyx.Core, Helyx.Tool)
+    {push_name, bundle_name} = {Serve.push_name(), Serve.mobile_bundle_name()}
 
     assert_alive = fn expected ->
       assert Process.whereis(Serve) == p.server and Process.whereis(Helyx.Core) == p.core
@@ -542,23 +524,18 @@ defmodule CodingAgent.ServeTest do
     {:ok, _entry} = publish_bundle(bundle_name, "1.0.0")
 
     bundles2 = restart_named(bundle_name, p.bundles)
-    assert_alive.(%{push_name => p.push, node_name => nodes})
+    assert_alive.(%{push_name => p.push})
     assert %{"version" => "1.0.0"} = req!(socket, "mobile.manifest", %{"platform" => "ios"})
     assert %{status: 200, body: body} = http_get(port, "/mobile/manifest.json")
     assert %{"version" => "1.0.0"} = JSON.decode!(body)
 
     push2 = restart_named(push_name, p.push)
-    assert_alive.(%{bundle_name => bundles2, node_name => nodes})
+    assert_alive.(%{bundle_name => bundles2})
     req!(socket, "push.register", @test_device)
     assert [%{device_id: "phone"}] = Helyx.Push.list(push_name)
-
-    nodes2 = restart_named(node_name, nodes)
-    assert_alive.(%{push_name => push2, bundle_name => bundles2})
-    assert :ok = node_name.register("n1", %{name: "P", kind: :device, tools: []})
-    assert [%{id: "n1"}] = node_name.list()
     assert %{"sessions" => [%{"id" => ^session_id}]} = req!(socket, "sessions.live")
 
-    refs = monitor_all([nodes2])
+    refs = monitor_all([push2, bundles2])
     stop_clean(task)
     assert_down(refs)
   end

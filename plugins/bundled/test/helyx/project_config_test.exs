@@ -12,19 +12,13 @@ defmodule Helyx.ProjectConfigTest do
 
     write_scripts(dir, [
       script("deps", "mix deps.get", %{"name" => "Deps", "runOnWorktreeCreate" => true}),
-      script("dev", "mix phx.server", %{
-        "name" => "Dev",
-        "stopOnSettle" => true,
-        "previewUrl" => "http://localhost:4000",
-        "icon" => "play"
-      })
+      script("dev", "mix phx.server", %{"name" => "Dev", "icon" => "play"})
     ])
 
     assert {:ok, %ProjectConfig{scripts: [deps, dev]}} = ProjectConfig.load(dir)
     assert %Script{id: "deps", name: "Deps", command: "mix deps.get"} = deps
-    assert deps.run_on_worktree_create and not deps.run_on_settle and not deps.stop_on_settle
-    assert %Script{id: "dev", name: "Dev", stop_on_settle: true, run_on_settle: false} = dev
-    assert dev.preview_url == "http://localhost:4000"
+    assert deps.run_on_worktree_create
+    assert %Script{id: "dev", name: "Dev", run_on_worktree_create: false} = dev
 
     write_scripts(dir, List.duplicate(script("a", "true"), ProjectConfig.max_scripts()))
     assert {:ok, _config} = ProjectConfig.load(dir)
@@ -46,8 +40,7 @@ defmodule Helyx.ProjectConfigTest do
       {"over max_scripts", over_s, "over #{max_s} scripts"},
       {"missing command", enc.([%{"id" => "a", "name" => "a"}]), "script 0"},
       {"non-string id", enc.([%{base | "id" => 1}]), "script 0"},
-      {"non-boolean flag", enc.([Map.put(base, "runOnSettle", "yes")]), "script 0"},
-      {"non-string previewUrl", enc.([Map.put(base, "previewUrl", 1)]), "script 0"}
+      {"non-boolean flag", enc.([Map.put(base, "runOnWorktreeCreate", "yes")]), "script 0"}
     ]
 
     for {label, raw, substr} <- cases do
@@ -57,33 +50,6 @@ defmodule Helyx.ProjectConfigTest do
       {:error, reason} = res
       assert reason =~ substr, "#{label}: expected #{inspect(substr)} in #{inspect(reason)}"
     end
-  end
-
-  test "run_settle_hooks/2 handles empty, order, failures, and deadline", %{tmp_dir: dir} do
-    assert ProjectConfig.run_settle_hooks(dir) == {:ok, nil}
-    settle = %{"runOnSettle" => true}
-
-    write_scripts(dir, [
-      script("one", "echo one >> log", settle),
-      script("skip", "echo skip >> log"),
-      script("two", "echo two >> log; echo done", settle)
-    ])
-
-    assert {:ok, out} = ProjectConfig.run_settle_hooks(dir)
-    assert out =~ "done" and File.read!(Path.join(dir, "log")) == "one\ntwo\n"
-
-    write_scripts(dir, [
-      script("bad", "echo boom; exit 4", settle),
-      script("after", "touch after", settle)
-    ])
-
-    assert {:error, reason} = ProjectConfig.run_settle_hooks(dir)
-    for substr <- ["bad", "exit status 4", "boom"], do: assert(reason =~ substr, substr)
-    refute File.exists?(Path.join(dir, "after"))
-
-    write_scripts(dir, [script("slow", "sleep 30", settle)])
-    assert {:error, timeout} = ProjectConfig.run_settle_hooks(dir, settle_ms: 2_000)
-    assert timeout =~ "the group was released"
   end
 
   defp script(id, command, extra \\ %{}),
