@@ -14,26 +14,21 @@ defmodule Helyx.Session.Hands.Hooks do
   defp start(state, from, request, turn_id, call_id) do
     run = Map.merge(request, %{from: from, turn_id: turn_id, call_id: call_id})
 
-    cond do
-      state.unconfirmed != [] ->
-        answer(state, run, {:failed, Outcome.unreleased()})
+    if state.unconfirmed != [] do
+      answer(state, run, {:failed, Outcome.unreleased()})
+    else
+      {task, state} =
+        Hands.spawn_task(state, {:hook, call_id, run}, turn_id, request.module, fn ->
+          # Arm kill timer inside the Task so the limit holds even if hands is busy releasing.
+          {:ok, _tref} = :timer.kill_after(request.ms)
+          Helyx.Session.Ask.await_go()
+          Process.put(:helyx_call, request.context)
+          Run.hook(request.module, request.point, request.input)
+        end)
 
-      Helyx.Core.plugin_disabled?(state.core, request.module) ->
-        answer(state, run, {:failed, "the hook plugin is disabled"})
-
-      true ->
-        {task, state} =
-          Hands.spawn_task(state, {:hook, call_id, run}, turn_id, request.module, fn ->
-            # Arm kill timer inside the Task so the limit holds even if hands is busy releasing.
-            {:ok, _tref} = :timer.kill_after(request.ms)
-            Helyx.Session.Ask.await_go()
-            Process.put(:helyx_call, request.context)
-            Run.hook(request.module, request.point, request.input)
-          end)
-
-        run = Map.put(run, :started_ms, System.monotonic_time(:millisecond))
-        entry = Map.fetch!(state.tasks, task.ref)
-        State.put(state, task.ref, %{entry | kind: {:hook, call_id, run}})
+      run = Map.put(run, :started_ms, System.monotonic_time(:millisecond))
+      entry = Map.fetch!(state.tasks, task.ref)
+      State.put(state, task.ref, %{entry | kind: {:hook, call_id, run}})
     end
   end
 

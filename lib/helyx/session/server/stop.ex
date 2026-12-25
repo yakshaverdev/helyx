@@ -31,8 +31,6 @@ defmodule Helyx.Session.Server.Stop do
     end
 
     left = stop_hands(state.hands)
-    # Push in-flight turn messages before sync sees session :DOWN.
-    Helyx.Session.Sync.push_turn(state)
 
     # Remove temp dir only after hands stop so no background Task writes to it.
     File.rm_rf(state.background_dir)

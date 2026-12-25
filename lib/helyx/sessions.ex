@@ -91,7 +91,6 @@ defmodule Helyx.Sessions do
   """
   @spec list_live(Helyx.Core.name()) :: [Live.t()]
   def list_live(core) do
-    # Registry also holds {:edit, id} keys; session keys are binaries.
     pids =
       Registry.select(Helyx.Core.sessions_registry(core), [
         {{:"$1", :"$2", :_}, [{:is_binary, :"$1"}], [:"$2"]}

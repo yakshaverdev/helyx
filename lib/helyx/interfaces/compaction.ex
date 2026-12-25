@@ -13,8 +13,8 @@ defmodule Helyx.Compaction do
   summary (a provider that keeps its own history, or the build after a
   summary or a failed one). It also carries `:deadline`, the monotonic time
   in milliseconds at which the session kills the prepare Task, the same
-  value that `Helyx.ModelContext.build/2` got. The build, the compaction,
-  and the `Helyx.Memory` recall share the budget of that Task, 10,000 ms
+  value that `Helyx.ModelContext.build/2` got. The build and the compaction
+  share the budget of that Task, 10,000 ms
   from its start; at the kill the turn fails with `:context_timeout` (see
   `Helyx.ModelContext`).
 

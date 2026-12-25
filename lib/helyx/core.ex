@@ -1,6 +1,4 @@
 defmodule Helyx.Core do
-  @recall_ms 2_000
-
   @moduledoc """
   Registers, resolves, and supervises plugins.
 
@@ -30,10 +28,7 @@ defmodule Helyx.Core do
   A plugin that exports `child_spec/1` gets its process tree started under
   Core, with `[core: name]` as the argument.
 
-  `recall_ms` is the limit of a `Helyx.Memory` recall, an integer from 1 to
-  9,000, default #{@recall_ms}; any other value stops the start with
-  `{:invalid_recall_ms, value}` (`docs/features/memory.md`). The server
-  configuration of `Helyx.Sessions` adds `:sessions_dir`, the data folder for
+  The server configuration of `Helyx.Sessions` adds `:sessions_dir`, the data folder for
   `Helyx.Store` (`<sessions_dir>/helyx.db`), and `:model`, the default model
   ref; a path that is not
   absolute and valid, or a model that does not parse, refuses the start with
@@ -68,7 +63,7 @@ defmodule Helyx.Core do
 
   @max_sessions 64
 
-  @doc "Child spec for a product's supervision tree. Takes `name:`, `plugins:`, `plugin_config:`, `recall_ms:`, `sessions_dir:`, `model:`, `idle_stop_ms:`, and `turn_inactivity_ms:`."
+  @doc "Child spec for a product's supervision tree. Takes `name:`, `plugins:`, `plugin_config:`, `sessions_dir:`, `model:`, `idle_stop_ms:`, and `turn_inactivity_ms:`."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
     %{
@@ -84,7 +79,6 @@ defmodule Helyx.Core do
     name = Keyword.get(opts, :name, __MODULE__)
     plugins = Keyword.get(opts, :plugins, [])
     plugin_config = Keyword.get(opts, :plugin_config, %{})
-    recall_ms = Keyword.get(opts, :recall_ms, @recall_ms)
     idle_stop_ms = Keyword.get(opts, :idle_stop_ms)
 
     turn_inactivity_ms =
@@ -101,30 +95,22 @@ defmodule Helyx.Core do
          {:ok, limited} <- Helyx.Core.Plugins.limit_providers(providers),
          {:ok, native_tools} <- Helyx.Core.Plugins.native_tool_providers(providers),
          {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, []), plugin_config),
-         :ok <- Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, [])),
-         :ok <- check_recall_ms(recall_ms) do
-      plugin_state = %{
-        all_plugins: plugins,
+         :ok <- Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, [])) do
+      meta = [
         plugins: table,
         provider_ids: ids,
         provider_ids_by_module: ids_by_mod,
         limit_providers: limited,
         native_tool_providers: native_tools,
         hooks: hooks,
-        disabled_plugins: MapSet.new()
-      }
-
-      meta = [
-        recall_ms: recall_ms,
+        plugin_config: plugin_config,
         sessions_dir: opts[:sessions_dir],
         model: opts[:model],
         idle_stop_ms: idle_stop_ms,
         turn_inactivity_ms: turn_inactivity_ms
       ]
 
-      case Supervisor.start_link(__MODULE__, {name, plugins, plugin_state, plugin_config, meta},
-             name: name
-           ) do
+      case Supervisor.start_link(__MODULE__, {name, plugins, meta}, name: name) do
         {:error, {:shutdown, {:failed_to_start_child, Helyx.Store, reason}}} ->
           {:error, reason}
 
@@ -141,12 +127,6 @@ defmodule Helyx.Core do
   end
 
   defp check_plugin_config(_other), do: {:error, {:invalid_option, :plugin_config}}
-
-  defp check_recall_ms(ms) do
-    if is_integer(ms) and ms in 1..Helyx.Session.Recall.max_ms()//1,
-      do: :ok,
-      else: {:error, {:invalid_recall_ms, ms}}
-  end
 
   defp check_timer_ms(_key, nil), do: :ok
 
@@ -179,9 +159,7 @@ defmodule Helyx.Core do
   defp providers(_table), do: {:error, {:missing_plugin, Helyx.Provider}}
 
   @impl true
-  def init({name, plugins, plugin_state, plugin_config, meta}) do
-    Helyx.Session.Server.Open.sweep_temp_dirs()
-
+  def init({name, plugins, meta}) do
     plugin_children =
       for plugin <- plugins, function_exported?(plugin, :child_spec, 1) do
         plugin.child_spec(core: name)
@@ -197,15 +175,11 @@ defmodule Helyx.Core do
     children =
       store_child ++
         [
-          {Helyx.Core.PluginState, {name, plugin_state, plugin_config}},
           # Meta lives in the child spec so Registry restarts preserve it.
           {Registry, keys: :unique, name: sessions_registry(name), meta: meta},
           # Before session_supervisor so the feed outlives stopping sessions.
           {Registry, keys: :duplicate, name: feed_registry(name)},
           {Task.Supervisor, name: task_supervisor(name)},
-          # Separate from session_supervisor so max_children counts only sessions,
-          # and stops after sessions to drain final memory sync batches.
-          {DynamicSupervisor, name: sync_supervisor(name), strategy: :one_for_one},
           {DynamicSupervisor,
            name: session_supervisor(name), strategy: :one_for_one, max_children: @max_sessions}
         ] ++ plugin_children
@@ -216,7 +190,7 @@ defmodule Helyx.Core do
   @doc "Fetches the per-Core plugin configuration entry for `key`, or `:error` if unset."
   @spec fetch_plugin_config(name(), atom()) :: {:ok, term()} | :error
   def fetch_plugin_config(name, key) when is_atom(name) and is_atom(key) do
-    Helyx.Core.PluginState.fetch_plugin_config(name, key)
+    Map.fetch(meta!(name, :plugin_config), key)
   end
 
   @doc "Returns the per-Core plugin configuration value for `key`, or `default` if unset."
@@ -228,103 +202,40 @@ defmodule Helyx.Core do
     end
   end
 
-  @doc "Returns the plugins registered for an interface, in registration order, excluding disabled plugins."
+  @doc "Returns the plugins registered for an interface, in registration order."
   @spec plugins(name(), module()) :: [module()]
-  def plugins(name, interface) do
-    %{plugins: table, disabled_plugins: disabled} = Helyx.Core.PluginState.snapshot!(name)
-    table |> Map.get(interface, []) |> Enum.reject(&MapSet.member?(disabled, &1))
-  end
-
-  @doc """
-  Disables `modules` in `name`: excludes them from plugin and hook lookups,
-  evicts them from all live sessions' tool registries and hands, and cancels
-  any running tool calls, hooks, providers, sources, or background runs
-  belonging to them. Returns `:ok` only after every live session has applied
-  the change.
-  """
-  @spec disable_plugins(name(), [module()]) :: :ok
-  def disable_plugins(_name, []), do: :ok
-
-  def disable_plugins(name, modules) when is_list(modules) do
-    Helyx.Core.PluginState.disable_plugins(name, modules)
-  end
-
-  @doc """
-  Re-enables `modules` in `name` and refreshes live sessions' active plugin
-  and hook registrations. Modules not registered at startup are validated and
-  merged into Core's plugin tables; a module that fails validation or exports
-  `child_spec/1` is rejected without mutating Core.
-  """
-  @spec enable_plugins(name(), [module()]) :: :ok | {:error, term()}
-  def enable_plugins(_name, []), do: :ok
-
-  def enable_plugins(name, modules) when is_list(modules) do
-    Helyx.Core.PluginState.enable_plugins(name, modules)
-  end
-
-  @doc false
-  @spec disabled_plugins(name()) :: MapSet.t(module())
-  def disabled_plugins(name), do: Helyx.Core.PluginState.snapshot!(name).disabled_plugins
-
-  @doc false
-  @spec plugin_disabled?(name(), module()) :: boolean()
-  def plugin_disabled?(name, module), do: MapSet.member?(disabled_plugins(name), module)
+  def plugins(name, interface), do: Map.get(meta!(name, :plugins), interface, [])
 
   @doc false
   @spec provider_ids(name()) :: %{String.t() => module()}
-  def provider_ids(name) do
-    %{provider_ids: ids, disabled_plugins: disabled} = Helyx.Core.PluginState.snapshot!(name)
-    Map.reject(ids, fn {_id, mod} -> MapSet.member?(disabled, mod) end)
-  end
+  def provider_ids(name), do: meta!(name, :provider_ids)
 
   @doc false
   @spec provider_ids_for(name(), module()) :: [String.t()]
-  def provider_ids_for(name, module) do
-    %{provider_ids_by_module: by_mod, disabled_plugins: disabled} =
-      Helyx.Core.PluginState.snapshot!(name)
-
-    if MapSet.member?(disabled, module), do: [], else: Map.get(by_mod, module, [])
-  end
+  def provider_ids_for(name, module),
+    do: Map.get(meta!(name, :provider_ids_by_module), module, [])
 
   @doc false
   @spec limit_providers(name()) :: [module()]
-  def limit_providers(name) do
-    %{limit_providers: limited, disabled_plugins: disabled} =
-      Helyx.Core.PluginState.snapshot!(name)
-
-    Enum.reject(limited, &MapSet.member?(disabled, &1))
-  end
+  def limit_providers(name), do: meta!(name, :limit_providers)
 
   @doc false
   @spec native_tool_providers(name()) :: [module()]
-  def native_tool_providers(name) do
-    Helyx.Core.PluginState.snapshot!(name).native_tool_providers
-  end
+  def native_tool_providers(name), do: meta!(name, :native_tool_providers)
 
   @doc false
   @spec resolve_provider(name(), String.t()) ::
           {:ok, %{module: module(), max_output_tokens?: boolean(), native_tools?: boolean()}}
           | {:error, {:unknown_provider, String.t()}}
   def resolve_provider(name, id) do
-    %{
-      provider_ids: ids,
-      limit_providers: limited,
-      native_tool_providers: native,
-      disabled_plugins: disabled
-    } = Helyx.Core.PluginState.snapshot!(name)
-
-    case Map.fetch(ids, id) do
+    case Map.fetch(meta!(name, :provider_ids), id) do
       {:ok, mod} ->
-        if MapSet.member?(disabled, mod) do
-          {:error, {:unknown_provider, id}}
-        else
-          {:ok,
-           %{
-             module: mod,
-             max_output_tokens?: mod in limited,
-             native_tools?: mod in native
-           }}
-        end
+        {:ok,
+         %{
+           module: mod,
+           max_output_tokens?: mod in meta!(name, :limit_providers),
+           native_tools?: mod in meta!(name, :native_tool_providers)
+         }}
 
       :error ->
         {:error, {:unknown_provider, id}}
@@ -333,19 +244,7 @@ defmodule Helyx.Core do
 
   @doc false
   @spec hooks(name()) :: %{Helyx.Hook.point() => [{module(), pos_integer()}]}
-  def hooks(name) do
-    %{hooks: hooks, disabled_plugins: disabled} = Helyx.Core.PluginState.snapshot!(name)
-
-    for {point, list} <- hooks,
-        kept = Enum.reject(list, fn {mod, _ms} -> MapSet.member?(disabled, mod) end),
-        kept != [],
-        into: %{},
-        do: {point, kept}
-  end
-
-  @doc false
-  @spec recall_ms(name()) :: pos_integer()
-  def recall_ms(name), do: meta!(name, :recall_ms)
+  def hooks(name), do: meta!(name, :hooks)
 
   @doc false
   @spec config(name(), :sessions_dir | :model | :idle_stop_ms | :turn_inactivity_ms) ::
@@ -375,6 +274,4 @@ defmodule Helyx.Core do
   def task_supervisor(name), do: Module.concat(name, Tasks)
   @doc false
   def session_supervisor(name), do: Module.concat(name, SessionSupervisor)
-  @doc false
-  def sync_supervisor(name), do: Module.concat(name, SyncSupervisor)
 end

@@ -1,5 +1,7 @@
 # A Memory interface: recall and sync
 
+> **Superseded (#1142):** `Helyx.Memory`, `Helyx.Session.Recall`, and `Helyx.Session.Sync` have been removed from Core (zero production implementations after `Helyx.Memory.Markdown` was removed in #1140). Products that need memory can inject recalled context via `Helyx.ModelContext` and observe sessions via `Helyx.Sessions.watch/2` or `Helyx.Store`.
+
 Ticket #650 (decided by the owner, 2026-10-17). Design: `docs/features/memory.md`.
 
 ## Context

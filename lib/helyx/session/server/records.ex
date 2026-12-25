@@ -288,22 +288,6 @@ defmodule Helyx.Session.Server.Records do
     emit(state, turn_id(state.phase), :notice, %{text: text})
   end
 
-  def turn_entries(%State{phase: %{turn: %Turn{start: start}}} = state) do
-    unsaved =
-      case state.save do
-        {:saving, _file} -> nil
-        {:stopped, from} -> from
-        :never -> 0
-      end
-
-    state.transcript
-    |> Enum.drop(start)
-    |> Enum.with_index(start)
-    |> Enum.map(fn {message, i} ->
-      %{message: message, persisted: unsaved == nil or i < unsaved}
-    end)
-  end
-
   defp turn_id(%{turn: %Turn{id: id}}), do: id
   defp turn_id(_phase), do: nil
 end

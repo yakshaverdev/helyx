@@ -152,8 +152,8 @@ defmodule Helyx.PluginConfigTest do
     assert Enum.map(provs_a, & &1["id"]) == ["fake", "local_a", "dyn_a"]
     assert Enum.map(provs_b, & &1["id"]) == ["fake", "local_b", "dyn_b"]
 
-    # Fail-closed: if PluginState is down, PluginConfig raises instead of falling back to global env.
-    :ok = Supervisor.terminate_child(core_b, Helyx.Core.PluginState)
+    # Fail-closed: if the Sessions Registry is down, PluginConfig raises instead of falling back to global env.
+    :ok = Supervisor.terminate_child(core_b, Helyx.Core.sessions_registry(core_b))
     assert_raise ArgumentError, fn -> Helyx.PluginConfig.get(core_b, :bash_sandbox, :auto) end
   end
 

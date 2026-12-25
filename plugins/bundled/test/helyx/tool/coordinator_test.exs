@@ -78,7 +78,7 @@ defmodule Helyx.Tool.CoordinatorTest do
     opts =
       [
         name: core,
-        plugins: [Fake, Block | @tools],
+        plugins: [Fake, NativeReader, Block | @tools],
         sessions_dir: data,
         plugin_config: plugin_config
       ] ++ core_opts
@@ -397,8 +397,6 @@ defmodule Helyx.Tool.CoordinatorTest do
       question = read.(%{"id" => id, "question" => "what was said?"})
       [answer] = coordinate(ctx, [question], [["Two words."]])
       assert Message.text(answer) == "Two words."
-
-      :ok = Helyx.Core.enable_plugins(ctx.core, [NativeReader])
 
       {:ok, native} =
         Hub.start_session(ctx.hub, cwd: ctx.dir, model: "natread/#{id}")

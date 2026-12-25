@@ -221,7 +221,7 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   defp call_provider(state, mode), do: Connect.run(state, mode)
 
-  # Append queued steers/ends as part of the prompt; recall message goes last.
+  # Append queued steers/ends as part of the prompt.
   def submit(
         %State{
           phase: %Preparing{turn: %Turn{context: context}, provider: %Up{pid: pid} = provider}
@@ -229,9 +229,9 @@ defmodule Helyx.Session.Server.TurnLoop do
       )
       when context != nil do
     {steers, %State{phase: %{turn: turn}} = state} = Steering.append_steers(state)
-    context = %{context | messages: context.messages ++ steers ++ List.wrap(turn.recall)}
+    context = %{context | messages: context.messages ++ steers}
     from = ask(state, pid, {:turn, turn.id, context}, :reply)
-    turn = %{turn | context: nil, recall: nil}
+    turn = %{turn | context: nil}
     %{state | phase: %Sending{turn: turn, provider: provider, pending: from}}
   end
 
@@ -312,10 +312,9 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def settle(state), do: state
 
-  # A provider started with another model or other modes, or marked to close on plugin change, closes on idle.
+  # A provider started with another model or other modes closes on idle.
   defp close_switched(%State{phase: %Idle{provider: %{pid: pid} = provider}} = state) do
-    if provider.close_on_idle or provider.model != state.model or
-         provider.modes != State.modes(state) do
+    if provider.model != state.model or provider.modes != State.modes(state) do
       ask(state, pid, :close, :close)
       %{state | phase: %Waiting{wait: %Wait{}, provider: Flow.dying(provider)}}
     else

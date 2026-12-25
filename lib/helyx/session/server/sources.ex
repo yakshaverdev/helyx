@@ -12,12 +12,8 @@ defmodule Helyx.Session.Server.Sources do
   end
 
   def started(%State{} = state, pid, plugin) do
-    if Helyx.Core.plugin_disabled?(state.core, plugin) do
-      state
-    else
-      send(pid, :helyx_go)
-      %{state | sources: Map.put(state.sources, pid, plugin)}
-    end
+    send(pid, :helyx_go)
+    %{state | sources: Map.put(state.sources, pid, plugin)}
   end
 
   def down(%State{} = state, pid) do
@@ -113,8 +109,6 @@ defmodule Helyx.Session.Server.Sources do
     state = if registry.version != old.version, do: wake(state), else: state
     Enum.reduce(notices, state, &Events.emit(&2, nil, :notice, %{text: &1}))
   end
-
-  def wake_waiters(%State{} = state), do: wake(state)
 
   defp wake(%State{registry: %{waiters: waiters}} = state) when map_size(waiters) == 0,
     do: state

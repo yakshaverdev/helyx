@@ -68,15 +68,8 @@ defmodule Helyx.Session.OpenTest do
     assert {:ok, _} = Store.find(Core.store(core), session.id)
   end
 
-  test "open runs concurrently, keeps long killer, handles death", %{core: core, tmp_dir: dir} do
-    # `receive` caps at 4,294,967,295 ms; longer deadlines keep a live killer monitor.
-    {caller, ref, pid} = start_held(core, %{open: 5_000_000_000, prepare: 1_000})
-
-    # Killer monitors the session after start; wait for a live watcher besides caller.
-    wait_until(fn ->
-      {:monitored_by, watchers} = Process.info(pid, :monitored_by)
-      Enum.any?(watchers, &(is_pid(&1) and &1 != caller and Process.alive?(&1)))
-    end)
+  test "open runs concurrently and handles caller death", %{core: core, tmp_dir: dir} do
+    {caller, ref, pid} = start_held(core)
 
     # Open runs inside the session process so a slow open does not block other starts (#605).
     other = Task.async(fn -> Session.start(core, model: "test/ok", sessions_dir: dir) end)

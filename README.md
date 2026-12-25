@@ -20,8 +20,8 @@ Helyx has four kinds of components.
 | Product | `<ProductName>` | Uses Helyx, selects plugins, and owns domain code. |
 
 Core stays small. It contains plugin registration, OTP supervision, clean session/turn/event execution, durable storage (`Helyx.Store`, SQLite WAL in `helyx.db`), and interface dispatch.
-Everything else, including providers, tools, model context, compaction, memory, and hooks, is a plugin.
-The six interfaces are `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, `Helyx.Memory` (`docs/adr/0009-memory-interface.md`), and `Helyx.Hook` (`docs/adr/0013-hooks.md`, `docs/features/hooks.md`).
+Everything else, including providers, tools, model context, compaction, and hooks, is a plugin.
+The five interfaces are `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook` (`docs/adr/0013-hooks.md`, `docs/features/hooks.md`).
 Bundled server modules beside Core — `Helyx.Transport.WebSocket` (`docs/adr/0008-client-server-wire.md`) and `Helyx.Hub` (identity, projects, records, schedules, webhooks; `docs/adr/0010-hub.md`) — are started in a product's supervision tree and use the public session API rather than registering as Core plugins.
 A user interface, such as the TUI, is a client host: it attaches over the wire (`Helyx.Client.Wire`) and is not registered as a Core plugin.
 
@@ -37,7 +37,7 @@ Clients (TUI via Helyx.Client.Wire, Tauri v2 desktop, mobile)
 Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
   ├── Session processes (OTP supervised)
   ├── Helyx.Store (SQLite WAL)
-  ├── Plugins (provider, tools, model context, compaction, memory, hooks)
+  ├── Plugins (provider, tools, model context, compaction, hooks)
   └── Event stream (every client renders from snapshots & events)
 ```
 

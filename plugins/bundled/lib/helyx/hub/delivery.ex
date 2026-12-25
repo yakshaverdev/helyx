@@ -78,7 +78,6 @@ defmodule Helyx.Hub.Delivery do
   end
 
   defp failed(:too_many_sessions), do: :wake_retry
-  defp failed(:editing), do: :wake_retry
   defp failed(:open_timeout), do: :wake_retry
   defp failed(:busy), do: :wake_retry
   defp failed(:timeout), do: :wake_retry

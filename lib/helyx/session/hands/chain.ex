@@ -9,38 +9,17 @@ defmodule Helyx.Session.Hands.Chain do
           {:ok | :error, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
   def run(tool, %ToolCall{} = call, cwd, _turn_id, hooks)
       when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool),
-      do: run_if_enabled(tool, call, cwd)
+      do: Run.tool(tool, call, cwd)
 
   def run(tool, %ToolCall{} = call, cwd, turn_id, hooks) do
-    if plugin_disabled?(tool) do
-      {:error, "tool disabled: plugin is disabled"}
-    else
-      input = input(call, cwd, turn_id, nil)
-      Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
+    input = input(call, cwd, turn_id, nil)
+    Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
 
-      case before(Map.get(hooks, :before_tool, []), input, :first) do
-        :allow -> run_after_approval(tool, call, cwd)
-        {:error, _text} = denied -> denied
-      end
+    case before(Map.get(hooks, :before_tool, []), input, :first) do
+      :allow -> after_tool(Run.tool(tool, call, cwd))
+      {:error, _text} = denied -> denied
     end
   end
-
-  defp run_after_approval(tool, call, cwd) do
-    if plugin_disabled?(tool) do
-      {:error, "tool disabled: plugin is disabled"}
-    else
-      after_tool(Run.tool(tool, call, cwd))
-    end
-  end
-
-  defp run_if_enabled(tool, call, cwd) do
-    if plugin_disabled?(tool),
-      do: {:error, "tool disabled: plugin is disabled"},
-      else: Run.tool(tool, call, cwd)
-  end
-
-  defp plugin_disabled?(tool),
-    do: Helyx.Core.plugin_disabled?(Helyx.Tool.context().core, tool)
 
   @spec approve(ToolCall.t(), String.t(), String.t(), [{module(), pos_integer()}], String.t()) ::
           :allow | {:deny, String.t()}

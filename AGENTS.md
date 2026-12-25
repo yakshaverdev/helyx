@@ -10,7 +10,7 @@ Key design principles:
 
 - **Keep essential complexity, remove accidental complexity.** Prefer small, cohesive modules and standard libraries over hand-rolled parsers, custom protocols, or speculative abstractions.
 - **Core stays small.** Core contains plugin registration, OTP supervision, clean session/turn/event execution, and interface dispatch. Product-specific logic belongs in plugins or apps.
-- **Extension surface:** `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, `Helyx.Memory`, and `Helyx.Hook`. Event is data, not an interface.
+- **Extension surface:** `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook`. Event is data, not an interface.
 - **Server owns state; native clients stay thin.** One server owns sessions and durable state; desktop (Tauri v2 in `clients/desktop`) and mobile (Expo/React Native in `clients/mobile`) clients share `clients/rust/core` + `net` (+ `ffi` on mobile) over the WebSocket wire (ADR 0017, ADR 0018).
 - **Validate at real boundaries, trust inner code.** Validate network input, model tool arguments, external subprocess output, and user config at entry. Do not add defensive layers or tests against in-VM bugs or constructed adversaries — let bugs crash.
 

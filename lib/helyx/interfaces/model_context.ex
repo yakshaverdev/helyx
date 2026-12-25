@@ -15,10 +15,9 @@ defmodule Helyx.ModelContext do
 
   `:deadline` is the monotonic time in milliseconds
   (`System.monotonic_time(:millisecond)`) at which the session kills the
-  prepare Task, 10,000 ms after its start. The build, the
-  `Helyx.Compaction.compact/2` call, and the `Helyx.Memory` recall run in
-  that Task and share the budget, in that order: the recall gets what is
-  left. At the kill the turn fails with `:context_timeout`
+  prepare Task, 10,000 ms after its start. The build and the
+  `Helyx.Compaction.compact/2` call run in
+  that Task and share the budget, in that order. At the kill the turn fails with `:context_timeout`
   (`docs/features/session-lifecycle.md`). A plugin that calls a slow
   service sets its own limit before the deadline, with room for the steps
   after it.
