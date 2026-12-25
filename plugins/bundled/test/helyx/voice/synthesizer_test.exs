@@ -58,9 +58,6 @@ defmodule Helyx.Voice.SynthesizerTest do
     assert Cloud.synthesize("hi", put.(err_plug)) == {:error, {:http_status, 401, "bad key"}}
     timeout = &Req.Test.transport_error(&1, :timeout)
     assert {:error, %Req.TransportError{reason: :timeout}} = Cloud.synthesize("hi", put.(timeout))
-    assert Cloud.available?(api_key: "sk-test")
-    refute Cloud.available?(api_key: "")
-    refute Cloud.available?(api_key: nil)
   end
 
   @tag :tmp_dir
@@ -107,7 +104,7 @@ defmodule Helyx.Voice.SynthesizerTest do
   end
 
   @tag :tmp_dir
-  test "Local runs command, maps formats/errors, and checks availability", %{tmp_dir: dir} do
+  test "Local runs command and maps formats/errors", %{tmp_dir: dir} do
     model = Path.join(dir, "voice.onnx")
     File.write!(model, "w")
     :ok = ModelCache.verify(model, Base.encode16(:crypto.hash(:sha256, "w"), case: :lower))
@@ -137,47 +134,5 @@ defmodule Helyx.Voice.SynthesizerTest do
         ] do
       assert Local.synthesize("x", Keyword.merge(base, extra)) == expected, label
     end
-
-    for {label, opts, expected} <- [
-          {"valid", [command: ["sh"]] ++ base, true},
-          {"missing bin", [command: [Path.join(dir, "missing")]] ++ base, false},
-          {"missing model", [command: ["sh"], model: "none.onnx", cache: [dir: dir]], false},
-          {"empty", [], false}
-        ] do
-      assert Local.available?(opts) == expected, label
-    end
-  end
-end
-
-defmodule Helyx.Voice.SynthesizerEnvTest do
-  # Not async: mutates `OPENAI_API_KEY` and global `:helyx_plugins` app env.
-  use ExUnit.Case, async: false
-
-  alias Helyx.Voice.Synthesizer.Cloud
-
-  test "Cloud.available? ignores legacy :voice_synthesizer app env" do
-    prev_env = System.get_env("OPENAI_API_KEY")
-    prev_app = Application.fetch_env(:helyx_plugins, :voice_synthesizer)
-
-    on_exit(fn ->
-      if prev_env,
-        do: System.put_env("OPENAI_API_KEY", prev_env),
-        else: System.delete_env("OPENAI_API_KEY")
-
-      case prev_app do
-        {:ok, val} -> Application.put_env(:helyx_plugins, :voice_synthesizer, val)
-        :error -> Application.delete_env(:helyx_plugins, :voice_synthesizer)
-      end
-    end)
-
-    System.delete_env("OPENAI_API_KEY")
-    Application.put_env(:helyx_plugins, :voice_synthesizer, api_key: "sk-legacy")
-    refute Cloud.available?()
-    refute Cloud.available?([])
-    assert Cloud.available?(api_key: "sk-explicit")
-
-    System.put_env("OPENAI_API_KEY", "sk-env")
-    assert Cloud.available?()
-    refute Cloud.available?(api_key: nil)
   end
 end

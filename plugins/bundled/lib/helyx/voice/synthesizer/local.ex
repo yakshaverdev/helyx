@@ -19,9 +19,6 @@ defmodule Helyx.Voice.Synthesizer.Local do
     * `:format` - the audio file extension: `wav` (default), `mp3`,
       `ogg`, or `flac`.
     * `:timeout_ms` - the time limit of the command (default 120 000).
-
-  Use `available?/1` with the synthesizer options to check whether the
-  executable and cached model are ready.
   """
 
   @behaviour Helyx.Voice.Synthesizer
@@ -54,21 +51,6 @@ defmodule Helyx.Voice.Synthesizer.Local do
 
     with {:ok, _out} <- Command.run(argv, Keyword.get(opts, :timeout_ms, @default_timeout_ms)) do
       Command.read_audio(output, mime)
-    end
-  end
-
-  @doc """
-  Tells if the executable of `opts[:command]` is found and the model
-  `opts[:model]` is verified in the cache.
-  """
-  @spec available?(keyword()) :: boolean()
-  def available?(opts) do
-    with [program | _] <- opts[:command],
-         path when is_binary(path) <- System.find_executable(program),
-         {:ok, _model} <- Helyx.Voice.ModelCache.find(opts[:model], opts[:cache] || []) do
-      true
-    else
-      _ -> false
     end
   end
 

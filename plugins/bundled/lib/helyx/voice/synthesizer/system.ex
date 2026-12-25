@@ -17,9 +17,6 @@ defmodule Helyx.Voice.Synthesizer.System do
     * `:voice` - the voice name (`say -v`, `espeak -v`).
     * `:rate` - the rate in words per minute (`say -r`, `espeak -s`).
     * `:timeout_ms` - the time limit of the command (default 60 000).
-
-  `available?/0` is true when one of `say`, `espeak-ng`, or `espeak` is on
-  `PATH`.
   """
 
   @behaviour Helyx.Voice.Synthesizer
@@ -36,9 +33,6 @@ defmodule Helyx.Voice.Synthesizer.System do
       path -> run(path, Path.basename(path) == "say", text, opts)
     end
   end
-
-  @impl true
-  def available?, do: Enum.any?(@programs, &System.find_executable/1)
 
   defp program(nil), do: Enum.find_value(@programs, &System.find_executable/1)
   defp program(name), do: System.find_executable(name)
