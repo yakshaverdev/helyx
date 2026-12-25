@@ -87,22 +87,19 @@ defmodule Helyx.Session.BackgroundDeliveryTest do
     end
   end
 
-  # Traces the `taken/2` cast to the session's hands while running `fun`.
+  # Verifies that `id` leaves `runs.background.waiting` while running `fun`.
   defp trace_taken(session, id, fun) do
-    with_trace(:sys.get_state(Session.pid(session)).hands, fn hands ->
-      result = fun.()
-      assert_receive {:trace, ^hands, :receive, {:"$gen_cast", {:taken, ^id}}}
-      result
-    end)
+    result = fun.()
+    pid = Session.pid(session)
+    wait_until(fn -> id not in :sys.get_state(pid).runs.background.waiting end)
+    result
   end
 
   # Sends :go to the run and returns queue counts once the session handles its end.
   defp finish(session, run) do
-    with_trace(Session.pid(session), fn pid ->
-      send(run, :go)
-      assert_receive {:trace, ^pid, :receive, {:background_end, _text}}
-    end)
-
+    before = queue(session)
+    send(run, :go)
+    wait_until(fn -> queue(session).running < before.running end)
     queue(session)
   end
 
@@ -150,10 +147,8 @@ defmodule Helyx.Session.BackgroundDeliveryTest do
     collect_until(:turn_end)
     refute_received {:helyx_event, %Event{type: :turn_start}}
 
-    with_trace(Session.pid(s), fn pid ->
-      send(proc, :stop)
-      assert_receive {:trace, ^pid, :receive, {:provider_down, ^proc, _reason}}
-    end)
+    send(proc, :stop)
+    wait_until(fn -> :sys.get_state(Session.pid(s)).phase.provider == :none end)
   end
 
   # #587: a compaction takes no end, so a late steer answer during compaction holds.

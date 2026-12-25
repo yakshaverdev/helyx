@@ -378,31 +378,38 @@ defmodule Helyx.Provider.OpenAITest do
     assert [{:error, {:bad_chunk, ""}}] = stream_events(Local, "gpt-5")
   end
 
-  test "a tool result with invalid bytes from the hands encodes and sends" do
+  test "a tool result with invalid bytes from the session encodes and sends" do
     core = start_core([Gateway, BinaryTool])
-    {:ok, tools} = Helyx.Tool.specs(core)
+    {:ok, session} = Helyx.Session.start(core, model: "opencode-go/kimi-k2", cwd: File.cwd!())
+    {:ok, _, _} = Helyx.Session.subscribe(session)
 
-    {:ok, hands} =
-      Helyx.Session.Hands.start_link(
-        core: core,
-        cwd: File.cwd!(),
-        background_dir: Path.join(System.tmp_dir!(), "helyx-unused"),
-        session: Helyx.Test.FakeSession.start(),
-        tools: Map.new(tools, fn {tool, spec} -> {spec.name, tool} end)
-      )
+    test = self()
+    req_num = :counters.new(1, [])
 
-    call = %ToolCall{id: "call_1", name: "binary", arguments: %{}}
-    :ok = Helyx.Session.Hands.run(hands, "t1", call, %{})
-    assert_receive {:tool_result, "t1", "call_1", result}
+    plug(fn conn ->
+      {:ok, raw, conn} = Conn.read_body(conn)
+      n = :counters.get(req_num, 1) + 1
+      :counters.put(req_num, 1, n)
+      send(test, {:request, n, JSON.decode!(raw)})
 
-    stub([delta(%{content: "ok"}, "stop"), "[DONE]"])
-    assistant = %Message{role: :assistant, content: [call]}
-    ctx = %Context{messages: [Message.user("go"), assistant, Message.tool_result(call, result)]}
+      chunks =
+        if n == 1 do
+          [
+            tc_delta(0, id: "call_1", name: "binary", arguments: "{}"),
+            delta(%{}, "tool_calls"),
+            "[DONE]"
+          ]
+        else
+          [delta(%{content: "ok"}, "stop"), "[DONE]"]
+        end
 
-    assert List.last(stream_events(Gateway, "kimi-k2", ctx)) ==
-             {:done, %{stop_reason: :end_turn, usage: %Usage{}}}
+      conn
+      |> Conn.put_resp_content_type("text/event-stream")
+      |> Conn.send_resp(200, sse(chunks))
+    end)
 
-    assert_received {:request, _conn, body}
+    :ok = Helyx.Session.prompt(session, "go")
+    assert_receive {:request, 2, body}, 5_000
 
     assert List.last(body["messages"]) ==
              %{"role" => "tool", "tool_call_id" => "call_1", "content" => "a\uFFFDb"}

@@ -5,9 +5,9 @@ defmodule Helyx.Session.Server.ToolRuns do
 
   alias Helyx.Message.ToolCall
   alias Helyx.Session
-  alias Helyx.Session.{ApprovalChains, Hands, ToolQueue, Turn}
+  alias Helyx.Session.{ApprovalChains, Runs, ToolQueue, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, State, UIBlocks}
-  alias Helyx.Session.Server.Flow.Up
+  alias Helyx.Session.Server.Flow.Provider
 
   # Reject call_id already owned by approval so one call never runs two chains.
   def request(%State{phase: %{turn: %Turn{} = turn}} = state, %ToolCall{} = call, bytes) do
@@ -27,7 +27,7 @@ defmodule Helyx.Session.Server.ToolRuns do
   def late(state, pid, turn_id, id),
     do: send_result(state, pid, turn_id, id, Session.aborted_result())
 
-  def end_turn(%State{phase: %{provider: %Up{}}} = state, %Turn{} = turn),
+  def end_turn(%State{phase: %{provider: %Provider{status: :up}}} = state, %Turn{} = turn),
     do: Enum.reduce(ToolQueue.end_turn(turn.tool_queue), state, &effect(&2, turn.id, &1))
 
   def end_turn(state, _turn), do: state
@@ -51,13 +51,24 @@ defmodule Helyx.Session.Server.ToolRuns do
     Enum.reduce(effects, state, &effect(&2, turn.id, &1))
   end
 
-  defp effect(%State{phase: %{turn: %Turn{} = turn}} = state, turn_id, {:run, call}) do
-    :ok = Hands.run(state.hands, turn_id, call, tool_context(state, turn))
-    state
-  end
+  defp effect(
+         %State{phase: %{turn: %Turn{} = turn, provider: %Provider{status: status}}} = state,
+         turn_id,
+         {:run, call}
+       )
+       when status != :dying,
+       do: Runs.run_tool(state, turn_id, call, tool_context(state, turn))
 
-  defp effect(%State{phase: %{provider: %{pid: pid}}} = state, turn_id, {:result, id, result}),
-    do: send_result(state, pid, turn_id, id, result)
+  defp effect(%State{} = state, _turn_id, {:run, _call}), do: state
+
+  defp effect(
+         %State{phase: %{provider: %Provider{status: :up, pid: pid}}} = state,
+         turn_id,
+         {:result, id, result}
+       ),
+       do: send_result(state, pid, turn_id, id, result)
+
+  defp effect(%State{} = state, _turn_id, {:result, _id, _result}), do: state
 
   defp send_result(state, pid, turn_id, id, result) do
     ask(state, pid, {:tool_result, turn_id, id, result}, :reply)

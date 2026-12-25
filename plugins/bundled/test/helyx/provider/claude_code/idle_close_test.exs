@@ -67,14 +67,9 @@ defmodule Helyx.Provider.ClaudeCode.IdleCloseTest do
 
     session = start(ctx)
     pid = Session.pid(session)
-    :erlang.trace(pid, true, [:receive])
     [%{resume_id: id}] = of_type(prompt(session, "hello"), :resume_id)
-    # A turn that starts before the session saw the end runs on the old
-    # provider process and fails (`docs/features/session-lifecycle.md`,
-    # "Current limits"). A later call returns after the session handled it.
-    assert_receive {:trace, ^pid, :receive, {:provider_down, _, _}}
-    :erlang.trace(pid, false, [:receive])
-    assert :sys.get_state(pid).phase.provider == :none
+    # Wait until the session handles the exited provider process.
+    wait_until(fn -> :sys.get_state(pid).phase.provider == :none end)
     assert [%{outcome: :done}] = of_type(prompt(session, "again"), :turn_end)
     assert "--resume=#{bare(id)}" in args(bin, 2)
 

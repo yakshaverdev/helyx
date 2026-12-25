@@ -53,11 +53,10 @@ defmodule Helyx.SessionsTest do
     core = start_core([Helyx.Test.Provider, Helyx.Test.Tool.Hold])
     {:ok, session} = Sessions.start(core, cwd: "/repo", model: "test/stuck")
     pid = Session.pid(session)
-    hands = :sys.get_state(pid).hands
     :ok = Session.prompt(session, Helyx.Test.Gate.open())
 
     holds = fn ->
-      :sys.get_state(hands).tasks
+      :sys.get_state(pid).runs.tasks
       |> Map.values()
       |> Enum.reduce(0, &(length(&1.handles) + &2))
     end
@@ -65,7 +64,7 @@ defmodule Helyx.SessionsTest do
     await(fn -> holds.() == 2 end, "the two holds")
     stop = Task.async(fn -> Sessions.stop(session) end)
     assert_receive {:waiting, release}, wait_ms()
-    {session, pid, hands, stop, release}
+    {session, pid, stop, release}
   end
 
   describe "start and resume" do
@@ -212,20 +211,17 @@ defmodule Helyx.SessionsTest do
     end
 
     test "reports the handles that a release left held" do
-      {session, _pid, _hands, stop, release} = start_held_stop()
+      {session, _pid, stop, release} = start_held_stop()
       send(release, :go)
       assert Task.await(stop, wait_ms()) == {:error, {:not_released, ["keep"]}}
       assert Session.pid(session) == nil
     end
 
     test "another end during the abort gives :unknown" do
-      {_session, pid, hands, stop, release} = start_held_stop()
-      :erlang.trace(hands, true, [:receive])
+      {_session, pid, stop, release} = start_held_stop()
       other = Task.async(fn -> GenServer.stop(pid) end)
-
-      assert_receive {:trace, ^hands, :receive, {:"$gen_call", _from, {:stop, _deadline}}},
-                     wait_ms()
-
+      # Wait for GenServer.stop to enter terminate/2 (where it joins the in-flight release).
+      assert Task.yield(other, 50) == nil
       send(release, :go)
       assert Task.await(stop, wait_ms()) == {:error, {:not_released, :unknown}}
       assert Task.await(other, wait_ms()) == :ok

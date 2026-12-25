@@ -19,24 +19,24 @@ defmodule Helyx.Session.SweepTest do
   defp start_stuck_turn(core) do
     {:ok, session} = Session.start(core, model: "test/stuck")
     {:ok, _, _} = Session.subscribe(session)
-    hands = :sys.get_state(Session.pid(session)).hands
-    :erlang.trace(hands, true, [:receive])
+    pid = Session.pid(session)
+    :erlang.trace(pid, true, [:receive])
     :ok = Session.prompt(session, Gate.open())
 
     assert_receive {:helyx_event,
                     %Event{type: :message_end, data: %{message: %{role: :assistant}}}}
 
-    assert_receive {:trace, ^hands, :receive, {:"$gen_call", {task, _}, {:hold, _}}}
-    assert_receive {:trace, ^hands, :receive, {:"$gen_call", {^task, _}, {:hold, _}}}
-    :erlang.trace(hands, false, [:receive])
+    assert_receive {:trace, ^pid, :receive, {:"$gen_call", {task, _}, {:hold, _}}}
+    assert_receive {:trace, ^pid, :receive, {:"$gen_call", {^task, _}, {:hold, _}}}
+    :erlang.trace(pid, false, [:receive])
 
     handles =
-      for {_ref, entry} <- :sys.get_state(hands).tasks,
+      for {_ref, entry} <- :sys.get_state(pid).runs.tasks,
           entry.task.pid == task,
           do: entry.handles
 
     assert [[_, _]] = handles
-    {session, hands, task}
+    {session, pid, task}
   end
 
   defp result_or_exit(fun) do
@@ -125,12 +125,12 @@ defmodule Helyx.Session.SweepTest do
     assert Helyx.Message.text(result) =~ "could not be released"
   end
 
-  test "hands that die during the sweep stop the session and the abort call", %{core: core} do
-    {session, hands, _task} = start_stuck_turn(core)
-    ref = Process.monitor(Session.pid(session))
+  test "killing the session during the sweep ends the abort call with no turn_end", %{core: core} do
+    {session, pid, _task} = start_stuck_turn(core)
+    ref = Process.monitor(pid)
     abort = Task.async(fn -> Session.abort(session) end)
     assert_receive {:waiting, _release}
-    Process.exit(hands, :kill)
+    Process.exit(pid, :kill)
 
     assert_receive {:DOWN, ^ref, :process, _pid, :killed}
     # The `:DOWN` comes after every event of the session: no turn_end (#595).

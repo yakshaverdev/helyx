@@ -5,7 +5,7 @@ defmodule Helyx.Session.Server.Steering do
   import Helyx.Session.Server.Events, only: [emit: 3, emit: 4]
 
   alias Helyx.Message
-  alias Helyx.Session.{Hands, Id, Input, Queue, Turn}
+  alias Helyx.Session.{Id, Input, Queue, Runs, Turn}
   alias Helyx.Session.Server.Flow.Live
   alias Helyx.Session.Server.{Records, State, TurnInactivity}
 
@@ -35,7 +35,7 @@ defmodule Helyx.Session.Server.Steering do
     {ends, queue} = Queue.drain_ends(queue)
     messages = steers ++ ends
     state = Enum.reduce(messages, state, &Records.append_user(&2, &1))
-    Enum.each(ends, &taken(state, &1))
+    state = Enum.reduce(ends, state, &taken(&2, &1))
     effects = if dropped == [], do: [], else: [{:dropped, dropped}]
     {messages, put(state, {queue, effects})}
   end
@@ -62,10 +62,10 @@ defmodule Helyx.Session.Server.Steering do
   defp steer_allowed?(state, turn, cap),
     do: Input.modes_at_most?(State.modes(state), cap) and Input.modes_at_most?(turn.modes, cap)
 
-  defp taken(%State{hands: nil}, _message), do: :ok
+  defp taken(%State{runs: nil} = state, _message), do: state
 
-  defp taken(%State{hands: hands}, %Message{origin: %{kind: :background, id: id}}),
-    do: Hands.taken(hands, id)
+  defp taken(%State{} = state, %Message{origin: %{kind: :background, id: id}}),
+    do: Runs.taken(state, id)
 
   def push_end(%State{} = state, message),
     do: send_ends(put(state, {Queue.ended(state.queue, message), []}))
@@ -148,10 +148,8 @@ defmodule Helyx.Session.Server.Steering do
     if counts == Queue.counts(old), do: state, else: emit(state, :queue_update, counts)
   end
 
-  defp effect({:take, {:end, message}}, state) do
-    taken(state, message)
-    Records.take_steer(state, message)
-  end
+  defp effect({:take, {:end, message}}, state),
+    do: state |> taken(message) |> Records.take_steer(message)
 
   defp effect({:take, message}, state), do: Records.take_steer(state, message)
 

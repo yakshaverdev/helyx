@@ -1,27 +1,20 @@
 defmodule Helyx.Session.Server.Flow do
   @moduledoc false
 
-  defmodule Connecting do
+  defmodule Provider do
     @moduledoc false
-    @enforce_keys [:start, :model, :turn]
-    defstruct [:pid, :start, :model, :turn, :resumed, :modes]
+    @enforce_keys [:status, :pid, :model, :turn]
+    defstruct [:status, :pid, :model, :turn, :resumed, :modes]
 
-    @type t :: %__MODULE__{}
-  end
-
-  defmodule Up do
-    @moduledoc false
-    @enforce_keys [:pid, :start, :model, :turn]
-    defstruct [:pid, :start, :model, :turn, :resumed, :modes]
-
-    @type t :: %__MODULE__{}
-  end
-
-  defmodule Dying do
-    @moduledoc false
-    defstruct [:pid, :start, :model, :turn, :resumed, :modes]
-
-    @type t :: %__MODULE__{}
+    @type status :: :connecting | :up | :dying
+    @type t :: %__MODULE__{
+            status: status(),
+            pid: pid(),
+            model: Helyx.ModelRef.t(),
+            turn: String.t(),
+            resumed: String.t() | nil,
+            modes: map() | nil
+          }
   end
 
   defmodule Idle do
@@ -63,7 +56,7 @@ defmodule Helyx.Session.Server.Flow do
     @type t :: %__MODULE__{}
   end
 
-  @type provider :: :none | Connecting.t() | Up.t() | Dying.t()
+  @type provider :: :none | Provider.t()
   @type t :: Idle.t() | Preparing.t() | Sending.t() | Live.t() | Waiting.t()
 
   defguard is_turn(phase)
@@ -74,23 +67,12 @@ defmodule Helyx.Session.Server.Flow do
   def idle?(%Idle{}), do: true
   def idle?(_phase), do: false
 
-  @spec up(Connecting.t()) :: Up.t()
-  def up(%Connecting{} = connecting), do: copy(Up, connecting)
+  @spec up(Provider.t()) :: Provider.t()
+  def up(%Provider{status: :connecting} = provider), do: %{provider | status: :up}
 
-  @spec dying(Connecting.t() | Up.t() | Dying.t()) :: Dying.t()
-  def dying(%{start: _} = provider), do: copy(Dying, provider)
+  @spec dying(Provider.t()) :: Provider.t()
+  def dying(%Provider{} = provider), do: %{provider | status: :dying}
 
   @spec no_provider(Idle.t() | Waiting.t()) :: Idle.t() | Waiting.t()
   def no_provider(%{provider: _provider} = phase), do: %{phase | provider: :none}
-
-  defp copy(module, provider) do
-    struct(module, %{
-      pid: provider.pid,
-      start: provider.start,
-      model: provider.model,
-      turn: provider.turn,
-      resumed: provider.resumed,
-      modes: provider.modes
-    })
-  end
 end

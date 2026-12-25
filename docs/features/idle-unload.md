@@ -50,15 +50,13 @@ A session holds the timer while all six facts hold, and only then:
 4. No ask is open (`Helyx.Session.Server.Asks.snapshot/1`).
 5. `save` is `{:saving, %Helyx.Store{}}`, so the session is persisted. An
    unsaved session never unloads, because it cannot come back.
-6. Its hands hold no live background run
-   (`Helyx.Session.Hands.live_runs/2`). Only the hands know a run that left
-   its turn.
+6. `Helyx.Session.Runs` holds no live background runs (`Runs.live_runs/1 == 0`)
+   and no active or queued handle releases (`not Runs.has_releases?(runs)`).
+   When the last release finishes, `Runs` calls `IdleStop.arm/1` to rearm the timer.
 
 Fact 4 is implied by fact 1 today, because asks live in a turn. The check
 reads it anyway, so a change to that rule does not unload a session with an
-open ask. A queued text and a live background run are facts of their own in
-the same way, and the live run is the fact that needs a call out of the
-session.
+open ask. All six checks are local to `Session.Server` state with no cross-process call.
 
 `Helyx.Session.Server.IdleStop.arm/1` cancels the old timer and arms a new
 one when the facts hold. A session that fails a fact holds no timer. The
@@ -255,7 +253,6 @@ bound a Core whose sessions all have work.
 | ---- | ----- | -------------- | -------------- |
 | the time with no turn, no subscriber, and no work before the stop | `idle_stop_ms` of the Core, a positive integer up to `Helyx.Session.Server.IdleStop.max_ms/0`; nil turns the rule off | a larger value is `{:error, {:invalid_option, :idle_stop_ms}}` at the Core start; the session checks the facts again and stops with `{:shutdown, :idle}` | `Helyx.Core.start_link/1`, `Helyx.Session.Server.IdleStop` |
 | silence on an unattended live turn or summary call | `turn_inactivity_ms` of the Core, a positive integer up to `Helyx.Session.Server.IdleStop.max_ms/0`, default 900,000 ms (15 min); nil turns the rule off | `{:error, {:invalid_option, :turn_inactivity_ms}}` at Core start; on fire, stops the hung summary or provider and fails the turn cleanly | `Helyx.Core.start_link/1`, `Helyx.Session.Server.TurnInactivity` |
-| the check of the live background runs | `@live_runs_ms` in `Helyx.Session.Server.IdleStop`: 1,000 ms for a call that reads one map of the hands; a map read takes well under a millisecond | the check is inconclusive: the session does not arm the timer and does not stop; the next change of a fact arms it again | `Helyx.Session.Hands.live_runs/2` |
 | a resume of a wire text op | the read bound of a session open, `deadline_ms.open` in `Helyx.Session.Server.State` | `{:error, :open_timeout}`, and the wire answers `failed` | `Helyx.Session.Server.Open`, `Helyx.Transport.WebSocket.Ops.load/3` |
 | live sessions per Core | 64, as before (`docs/features/server-management.md`) | `{:error, :too_many_sessions}` | the session supervisor |
 | the timers of a session | one idle stop timer (`state.idle_stop`), one turn inactivity timer (`turn.inactivity`), and one provider idle timer | an old timer message has an old ref and is dropped | the session process |

@@ -85,7 +85,7 @@ defmodule Helyx.Provider.HarnessEpipeTest do
 
     {pid, ref} =
       spawn_monitor(fn ->
-        Process.put(:helyx_hands, test)
+        Process.put(:helyx_session, test)
         {:ok, state} = ClaudeCode.init("haiku", [], cwd: File.cwd!())
         context = %Helyx.Context{messages: [Helyx.Message.user("x")]}
         ClaudeCode.request({:turn, "t1", context}, make_ref(), state)

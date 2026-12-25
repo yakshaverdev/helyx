@@ -20,7 +20,7 @@ defmodule Helyx.Test.UnsavedSession do
       :ok = Session.set_model(session, "#{provider}/unsaved")
 
       Events.wait_until(
-        fn -> match?({:stopped, _}, :sys.get_state(pid).save) end,
+        fn -> :sys.get_state(pid).save == :stopped end,
         Events.wait_ms(),
         "the session to stop saving"
       )

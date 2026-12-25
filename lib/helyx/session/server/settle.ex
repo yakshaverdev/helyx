@@ -4,10 +4,9 @@ defmodule Helyx.Session.Server.Settle do
   import Helyx.Session.Server.Events, only: [emit: 4]
 
   alias Helyx.Message
-  alias Helyx.Session.Hands
+  alias Helyx.Session.{Runs, Turn}
   alias Helyx.Session.Server.Flow.Waiting
   alias Helyx.Session.Server.{State, Steering, TurnLoop, Wait}
-  alias Helyx.Session.Turn
 
   @max_turns 8
 
@@ -32,13 +31,16 @@ defmodule Helyx.Session.Server.Settle do
 
   @spec start(State.t()) :: State.t()
   def start(%State{phase: %Waiting{wait: %Wait{settle: {:due, input, context}} = wait}} = state) do
-    ref = Hands.Settle.request(state.hands, wait.turn, input, context)
-    put_wait(state, settle: ref)
+    ref = make_ref()
+
+    state
+    |> put_wait(settle: ref)
+    |> Runs.start_settle(ref, wait.turn, input, context)
   end
 
   @spec revoke(State.t()) :: State.t()
-  def revoke(%State{phase: %Waiting{wait: %Wait{settle: :revoke} = wait}} = state),
-    do: put_wait(state, settle: nil, hands: Hands.request_revoke(state.hands, wait.turn))
+  def revoke(%State{phase: %Waiting{wait: %Wait{settle: :revoke}}} = state),
+    do: state |> put_wait(settle: nil) |> Wait.revoke_in_wait() |> TurnLoop.progress()
 
   @spec answer(State.t(), reference(), term()) :: State.t()
   def answer(%State{phase: %Waiting{wait: %Wait{settle: ref}}} = state, ref, answer),
@@ -60,16 +62,14 @@ defmodule Helyx.Session.Server.Settle do
   defp continue(state, {:continue, module, text}),
     do: Steering.continue(state, Message.user(text, Message.hook_origin(module)))
 
-  # Aborting during settle revokes the ended turn's background runs (or defers revoke if hands is busy).
+  # Aborting during settle revokes the ended turn's background runs (or defers revoke if cleanup is busy).
   @spec abort(State.t()) :: State.t()
-  def abort(%State{phase: %Waiting{wait: %Wait{settle: ref} = wait}} = state)
+  def abort(%State{phase: %Waiting{wait: %Wait{settle: ref}}} = state)
       when is_reference(ref),
-      do: put_wait(state, settle: nil, hands: Hands.request_revoke(state.hands, wait.turn))
+      do: state |> put_wait(settle: nil) |> Wait.revoke_in_wait()
 
-  def abort(
-        %State{phase: %Waiting{wait: %Wait{settle: {:due, _, _}, hands: nil} = wait}} = state
-      ),
-      do: put_wait(state, settle: nil, hands: Hands.request_revoke(state.hands, wait.turn))
+  def abort(%State{phase: %Waiting{wait: %Wait{settle: {:due, _, _}, cleanup: nil}}} = state),
+    do: state |> put_wait(settle: nil) |> Wait.revoke_in_wait()
 
   def abort(%State{phase: %Waiting{wait: %Wait{settle: {:due, _, _}}}} = state),
     do: put_wait(state, settle: :revoke)

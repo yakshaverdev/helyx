@@ -3,10 +3,10 @@ defmodule Helyx.Session.Server.Open do
 
   alias Helyx.Session.{
     Background,
-    Hands,
     Id,
     Input,
     Queue,
+    Runs,
     ToolRegistry,
     Transcript
   }
@@ -162,7 +162,8 @@ defmodule Helyx.Session.Server.Open do
   # Keep init/1 non-blocking so the supervisor never blocks; defer open to handle_continue.
   def init({%State{} = state, {open, caller, ref}}) do
     Process.set_label({Helyx.Session.Server, state.id})
-    # Trap exits so linked hands crashes arrive as messages and session death kills hands.
+
+    # Trap exits so linked Task crashes stay messages while supervisor/Registry/external exits stop us.
     Process.flag(:trap_exit, true)
     {:ok, state, {:continue, {open, caller, ref, Process.monitor(caller)}}}
   end
@@ -182,7 +183,7 @@ defmodule Helyx.Session.Server.Open do
         after
           0 ->
             Process.demonitor(monitor, [:flush])
-            state = state |> init_hands() |> Sources.start()
+            state = state |> init_runs() |> Sources.start()
             send(caller, {ref, :ok})
             {:noreply, IdleStop.arm(state)}
         end
@@ -202,21 +203,10 @@ defmodule Helyx.Session.Server.Open do
     result
   end
 
-  defp init_hands(state) do
+  defp init_runs(state) do
     instance_id = Id.new()
     # Scope temp folder to OS pid and instance_id so concurrent Cores never collide.
     background_dir = background_dir(instance_id)
-
-    {:ok, hands} =
-      Hands.start_link(
-        core: state.core,
-        session_id: state.id,
-        cwd: state.cwd,
-        background_dir: background_dir,
-        session: self(),
-        tools: Helyx.Session.ToolRegistry.modules(state.registry),
-        hooks: Helyx.Core.hooks(state.core)
-      )
 
     queue = %Queue{
       ends: %Queue.Ends{items: Background.lost(state.transcript), wake: :off}
@@ -224,7 +214,7 @@ defmodule Helyx.Session.Server.Open do
 
     %{
       state
-      | hands: hands,
+      | runs: %Runs{},
         instance_id: instance_id,
         background_dir: background_dir,
         queue: queue

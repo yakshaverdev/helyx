@@ -1,7 +1,7 @@
 defmodule Helyx.Session.Server.State do
   @moduledoc false
 
-  alias Helyx.Session.{ProviderRequest, Queue, Turn}
+  alias Helyx.Session.{ProviderRequest, Queue, Runs, Turn}
   alias Helyx.Session.Server.Flow
 
   @enforce_keys [:id, :core, :model, :provider, :cwd]
@@ -30,7 +30,7 @@ defmodule Helyx.Session.Server.State do
     :provider,
     :cwd,
     :parent,
-    :hands,
+    :runs,
     :background_dir,
     {:save, :never},
     plugins: %{model_context: nil, compaction: nil},
@@ -73,9 +73,9 @@ defmodule Helyx.Session.Server.State do
           provider: module(),
           cwd: Path.t() | nil,
           parent: Helyx.Sessions.Live.parent(),
-          hands: pid() | nil,
+          runs: Runs.t() | nil,
           background_dir: Path.t() | nil,
-          save: :never | {:saving, Helyx.Store.t()} | {:stopped, non_neg_integer()},
+          save: :never | {:saving, Helyx.Store.t()} | :stopped,
           plugins: %{
             model_context: module() | nil,
             compaction: module() | nil

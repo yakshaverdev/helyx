@@ -3,56 +3,39 @@ defmodule Helyx.Session.Server.Stop do
 
   import Helyx.Session.Server.State, only: [ask: 4]
 
-  alias Helyx.Session.Hands
+  alias Helyx.Session.{Runs, Turn}
   alias Helyx.Session.Server.State
-  alias Helyx.Session.Turn
 
-  @load_hands_stop_ms 2_000
-  @load_shutdown_ms 3_000
-  @hands_stop_ms Hands.State.release_ms() + @load_hands_stop_ms
-  def shutdown_ms, do: State.provider_close_ms() + @hands_stop_ms + @load_shutdown_ms
+  @load_shutdown_ms 5_000
+  def shutdown_ms, do: State.provider_close_ms() + Runs.release_ms() + @load_shutdown_ms
 
-  # Prepare Task is unlinked under task_supervisor so kill it explicitly; close providers in parallel.
+  # Prepare Task is unlinked under task_supervisor so kill it explicitly; close idle provider cleanly.
   def run(%State{} = state) do
     %{kill: kill, close: close} = work(state)
     Enum.each(kill, &Process.exit(&1, :kill))
 
+    # Bounded by provider_close_ms even if a closing provider calls hold/unhold during terminate/2.
     refs =
       for pid <- close do
         ref = Process.monitor(pid)
         ask(state, pid, :close, :close)
-        ref
+        {pid, ref}
       end
 
-    for ref <- refs do
-      receive do
-        {:DOWN, ^ref, :process, _pid, _reason} -> :ok
-      end
-    end
+    closed = for {pid, ref} <- refs, await_close(pid, ref) == :clean, do: pid
 
-    left = stop_hands(state.hands)
+    deadline = System.monotonic_time(:millisecond) + Runs.release_ms()
+    left = Runs.stop(state.runs, state.core, deadline, closed)
 
-    # Remove temp dir only after hands stop so no background Task writes to it.
+    # Remove temp dir only after all Tasks and releases finish so nothing writes to it.
     File.rm_rf(state.background_dir)
     if left == [], do: :ok, else: {:error, {:not_released, left}}
   end
 
-  # Wait for hands exit; if Hands.stop times out, kill hands and report :unknown.
-  defp stop_hands(hands) do
-    ref = Process.monitor(hands)
-    deadline = System.monotonic_time(:millisecond) + Hands.State.release_ms()
-
-    left =
-      try do
-        Hands.stop(hands, deadline, @hands_stop_ms)
-      catch
-        :exit, _reason ->
-          Process.exit(hands, :kill)
-          :unknown
-      end
-
+  defp await_close(pid, ref) do
     receive do
-      {:DOWN, ^ref, :process, _pid, _reason} -> left
+      {:DOWN, ^ref, :process, ^pid, {:shutdown, :closed}} -> :clean
+      {:DOWN, ^ref, :process, ^pid, _reason} -> :killed
     end
   end
 

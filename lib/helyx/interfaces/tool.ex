@@ -139,7 +139,7 @@ defmodule Helyx.Tool do
   """
   @spec hold(term()) :: :ok
   def hold(handle) do
-    case GenServer.call(Process.get(:helyx_hands), {:hold, handle}, :infinity) do
+    case GenServer.call(Process.get(:helyx_session), {:hold, handle}, :infinity) do
       :ok -> :ok
       :no_release -> raise ArgumentError, "a tool without release/3 cannot hold a resource"
     end
@@ -149,11 +149,11 @@ defmodule Helyx.Tool do
   Ends the hold of handles whose resources the caller released itself with
   its own `release/3`, such as the program of a provider process that
   another program replaced; only handles that the release confirmed go. A
-  handle that the caller does not hold changes nothing. Exits outside the hands.
+  handle that the caller does not hold changes nothing. Exits outside the session.
   """
   @spec unhold([term()]) :: :ok
   def unhold(handles) when is_list(handles) do
-    GenServer.call(Process.get(:helyx_hands), {:unhold, handles}, :infinity)
+    GenServer.call(Process.get(:helyx_session), {:unhold, handles}, :infinity)
   end
 
   @doc """
@@ -226,7 +226,7 @@ defmodule Helyx.Tool do
   @spec background() :: {:ok, %{id: String.t(), dir: String.t()}} | {:error, String.t()}
   def background do
     with {:ok, _place} = place <-
-           GenServer.call(Process.get(:helyx_hands), :background, :infinity) do
+           GenServer.call(Process.get(:helyx_session), :background, :infinity) do
       Process.put(:helyx_place, true)
       place
     end
@@ -251,17 +251,17 @@ defmodule Helyx.Tool do
   """
   @spec started(String.t()) :: :ok
   def started(text) when is_binary(text) do
-    result = Helyx.Session.Hands.Chain.after_start({:ok, text})
+    result = Helyx.Session.Runs.Chain.after_start({:ok, text})
 
-    case GenServer.call(Process.get(:helyx_hands), {:started, result}, :infinity) do
-      :ok -> Helyx.Session.Ask.await_go()
+    case GenServer.call(Process.get(:helyx_session), {:started, result}, :infinity) do
+      :ok -> :ok
       :no_place -> raise ArgumentError, "started/1 needs a place from background/0"
     end
   end
 
   @doc """
-  Starts `fun` in a server Task of the hands, from a source process, and
-  returns a ref at once. The hands answer `{ref, {:ok, pid}}`, or `{ref,
+  Starts `fun` in a server Task of the session, from a source process, and
+  returns a ref at once. The session answers `{ref, {:ok, pid}}`, or `{ref,
   {:error, :unconfirmed | :too_many_tasks}}` (16 server Tasks per source).
   The Task links to its source before `fun` runs and does not trap exits;
   its `hold/1` handles go to the plugin's `release/3` when it ends, then
@@ -271,7 +271,7 @@ defmodule Helyx.Tool do
   def launch(fun) when is_function(fun, 0) do
     source!()
     ref = make_ref()
-    GenServer.cast(Process.get(:helyx_hands), {:source, {:launch, ref, self(), fun}})
+    send(Process.get(:helyx_session), {:runs_launch, ref, self(), fun})
     ref
   end
 

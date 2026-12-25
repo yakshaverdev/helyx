@@ -50,10 +50,10 @@ defmodule Helyx.Watchdog.HarnessStopTest do
       core = start_core()
       {session, group} = start_turn(core, model)
       if wait_done?, do: assert(turn_end().data.outcome == :done)
-      hands = :sys.get_state(Session.pid(session)).hands
-      ref = Process.monitor(hands)
+      pid = Session.pid(session)
+      ref = Process.monitor(pid)
       :ok = stop_supervised(core)
-      refute Process.alive?(hands)
+      refute Process.alive?(pid)
       assert_receive {:DOWN, ^ref, :process, _, :shutdown}
       assert group_gone_within?(group)
     end

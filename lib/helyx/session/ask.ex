@@ -5,17 +5,6 @@ defmodule Helyx.Session.Ask do
 
   def max_request_bytes, do: @max_request_bytes
 
-  # Block plugin code until the session registers this Task so asks cannot race ahead.
-  def await_go do
-    receive do
-      :helyx_go -> :ok
-    end
-  end
-
-  def asker({:call, call_id}), do: {:tool, call_id}
-  def asker({:hook, chain_id, _run}), do: {:hook, chain_id}
-  def asker(_kind), do: nil
-
   def ask(kind, request) do
     %{core: core, session_id: id, call_id: call_id, tool: tool} = Helyx.Tool.context()
 

@@ -42,24 +42,21 @@ defmodule Helyx.Session.ProviderProcessTest do
     %{core: core}
   end
 
-  # Starts a session with bounds (`reply`, `close`, `idle`, `prepare`; `connect`
-  # of hands), subscribes, and returns `{session, pid, hands}`.
+  # Starts a session with bounds (`reply`, `close`, `idle`, `prepare`, `connect`),
+  # subscribes, and returns `{session, pid, nil}`.
   defp start(core, model, bounds \\ []) do
     {:ok, session} = Session.start(core, model: "conn/#{model}")
     pid = Session.pid(session)
     p_ms = Map.new(Keyword.take(bounds, [:reply, :close, :idle]))
-    :sys.replace_state(pid, &put_bounds(&1, p_ms, bounds[:prepare]))
-    hands = state(pid).hands
-    if ms = bounds[:connect], do: :sys.replace_state(hands, &%{&1 | connect_ms: ms})
+    :sys.replace_state(pid, &put_bounds(&1, p_ms, bounds[:prepare], bounds[:connect]))
     {:ok, _, _} = Session.subscribe(session)
-    {session, pid, hands}
+    {session, pid, nil}
   end
 
-  defp put_bounds(s, p_ms, nil), do: %{s | provider_ms: Map.merge(s.provider_ms, p_ms)}
-
-  defp put_bounds(s, p_ms, prep) do
-    dl = %{s.deadline_ms | prepare: prep}
-    %{s | provider_ms: Map.merge(s.provider_ms, p_ms), deadline_ms: dl}
+  defp put_bounds(s, p_ms, prep, connect) do
+    s = %{s | provider_ms: Map.merge(s.provider_ms, p_ms)}
+    s = if prep, do: put_in(s.deadline_ms.prepare, prep), else: s
+    if connect, do: put_in(s.runs.connect_ms, connect), else: s
   end
 
   defp after_turn(core, model, bounds \\ []) do
@@ -100,10 +97,25 @@ defmodule Helyx.Session.ProviderProcessTest do
   end
 
   defp stopped_idle(core) do
-    {session, pid, hands, old} = idle_stop(core)
-    :erlang.suspend_process(hands)
-    stop_seen(pid, old)
-    {session, pid, hands, old}
+    {session, pid, _hands, old} = idle_stop(core)
+    release = gate_stop(pid, old)
+    {session, pid, release, old}
+  end
+
+  defp gate_stop(pid, proc) do
+    send(proc, {:hold, {:gate, self()}})
+    send(proc, {:ping, self()})
+    assert_receive :pong
+    ref = Process.monitor(proc)
+    send(proc, :stop)
+    assert_receive {:DOWN, ^ref, :process, _, _}
+    assert_receive {:release_waiting, release}
+
+    wait_until(fn ->
+      match?(%{phase: %{provider: %Flow.Provider{status: :dying, pid: ^proc}}}, state(pid))
+    end)
+
+    release
   end
 
   defp state(pid), do: :sys.get_state(pid)
@@ -118,14 +130,13 @@ defmodule Helyx.Session.ProviderProcessTest do
     collect_until(:turn_end)
   end
 
-  # Stops `proc` and waits until `pid` holds it as `:ending`: the test's `:DOWN`
-  # has no order with the session's own (#620). Hands must be suspended, or
-  # `:provider_down` can drop `proc` between two polls.
-  defp stop_seen(pid, proc) do
+  defp assert_core_stop(core, proc, _hands) do
     ref = Process.monitor(proc)
-    send(proc, :stop)
-    assert_receive {:DOWN, ^ref, :process, _, _}
-    wait_until(fn -> match?(%{phase: %{provider: %Flow.Dying{pid: ^proc}}}, state(pid)) end)
+    Process.flag(:trap_exit, true)
+    :ok = stop_supervised(core)
+    refute Process.alive?(proc)
+    assert [{:deliver, [{:report, _}]}] = Released.take()
+    assert_receive {:DOWN, ^ref, :process, _, {:shutdown, :closed}}
   end
 
   defp stop_after_finish(pid, proc, turn_id) do
@@ -151,25 +162,13 @@ defmodule Helyx.Session.ProviderProcessTest do
     end
   end
 
-  defp assert_core_stop(core, proc, hands) do
-    ref = Process.monitor(proc)
-    hands_ref = Process.monitor(hands)
-    Process.flag(:trap_exit, true)
-    :ok = stop_supervised(core)
-    refute Process.alive?(proc)
-    refute Process.alive?(hands)
-    assert [{:deliver, [{:report, _}]}] = Released.take()
-    assert_receive {:DOWN, ^ref, :process, _, {:shutdown, :closed}}
-    assert_receive {:DOWN, ^hands_ref, :process, _, :shutdown}
-  end
-
-  defp assert_abort_in_wait(session, hands, text) do
+  defp assert_abort_in_wait(session, release, text) do
     abort = Task.async(fn -> Session.abort(session) end)
     assert_receive {:helyx_event, %{type: :queue_dropped, turn_id: nil, data: %{messages: [m]}}}
     assert Message.text(m) == text
-    # The call waits for the wait: the hands hold the provider_down / cleanup.
+    # The call waits for the async release to finish.
     assert Task.yield(abort, 0) == nil
-    :erlang.resume_process(hands)
+    send(release, :go)
     assert :ok = Task.await(abort, wait_ms())
     refute_receive {:helyx_event, %{type: :turn_start}}, 100
   end
@@ -199,19 +198,14 @@ defmodule Helyx.Session.ProviderProcessTest do
   end
 
   describe "the provider process" do
-    # The session owns the prepare Task (#386): a turn on a running provider
-    # process needs nothing of the hands, so a held hands loop (e.g. a 20 s
-    # release) does not hold the turn back.
-    test "starts once with tool specs, runs while hands is held, and lives on", %{core: core} do
-      {session, _pid, hands} = start(core, "echo")
+    test "starts once with tool specs and lives across turns", %{core: core} do
+      {session, _pid, _hands} = start(core, "echo")
       assert final_text(turn(session, "one")) == "echo:prepared|one"
       assert_receive {:conn, :init, proc, {"echo", [%{name: "upcase"}], opts}}
       assert opts[:cwd] == nil and opts[:resume_id] == nil
       assert_receive {:conn, :turn, ^proc, {:turn, _turn_id, _context}}
 
-      :ok = :sys.suspend(hands)
       assert final_text(turn(session, "two")) == "echo:prepared|two"
-      :ok = :sys.resume(hands)
       assert_receive {:conn, :turn, ^proc, _request}
       refute_received {:conn, :init, _, _}
       assert Process.alive?(proc)
@@ -251,26 +245,18 @@ defmodule Helyx.Session.ProviderProcessTest do
       assert final_text(collect_until(:turn_end)) == "echo:prepared|one"
     end
 
-    # The hands release the closed provider process and end before the session
-    # does, so no release runs after a Core stop took the task supervisor (#219).
-    test "the session end closes it, releases it, and stops the hands first", %{core: core} do
-      {_session, pid, hands, proc} = after_turn(core, "echo")
-      hands_ref = Process.monitor(hands)
+    test "the session end closes it and releases its handles", %{core: core} do
+      {_session, pid, _hands, proc} = after_turn(core, "echo")
       GenServer.stop(pid)
       refute Process.alive?(proc)
-      refute Process.alive?(hands)
       assert [{:deliver, [{:report, _}]}] = Released.take()
       assert_receive {:conn, :close, ^proc, :close}
-      assert_receive {:DOWN, ^hands_ref, :process, _, :shutdown}
     end
 
-    test "the session end during a turn stops the hands first", %{core: core} do
-      {_session, pid, hands, proc, _tid} = prompt_turn(core, "hang")
+    test "the session end during a turn stops the provider", %{core: core} do
+      {_session, pid, _hands, proc, _tid} = prompt_turn(core, "hang")
       ref = Process.monitor(proc)
-      hands_ref = Process.monitor(hands)
       GenServer.stop(pid)
-      refute Process.alive?(hands)
-      assert_receive {:DOWN, ^hands_ref, :process, _, :shutdown}
       assert_receive {:DOWN, ^ref, :process, _, _}
     end
 
@@ -307,15 +293,13 @@ defmodule Helyx.Session.ProviderProcessTest do
           {"block_init", :init, [connect: 300]},
           {"block_turn", :turn, [reply: 300]}
         ] do
-      test "#{model} is killed at bound while session and hands are suspended", %{core: core} do
-        {session, pid, hands} = start(core, unquote(model), unquote(bounds))
+      test "#{model} is killed at bound while session is suspended", %{core: core} do
+        {session, pid, _hands} = start(core, unquote(model), unquote(bounds))
         :ok = Session.prompt(session, "one")
         assert_receive {:conn, unquote(kind), proc, _}
         ref = Process.monitor(proc)
         :erlang.suspend_process(pid)
-        :erlang.suspend_process(hands)
         assert_receive {:DOWN, ^ref, :process, _, :killed}
-        :erlang.resume_process(hands)
         :erlang.resume_process(pid)
         assert error(collect_until(:turn_end)) == inspect(:provider_timeout)
         assert_receive {:release, :deliver, [{:report, _}]}
@@ -389,37 +373,31 @@ defmodule Helyx.Session.ProviderProcessTest do
     end
 
     test "a prompt after an idle process ends waits for handle release", %{core: core} do
-      {session, pid, hands, old} = stopped_idle(core)
+      {session, pid, release, old} = stopped_idle(core)
       assert :ok = Session.prompt(session, "two")
       refute_received {:conn, :init, _, _}
       # The ended process stays the session's one provider process until
-      # its `provider_down`, and no turn reuses it.
-      assert %{phase: %Flow.Waiting{wait: %Wait{}, provider: %Flow.Dying{pid: ^old}}} = state(pid)
-      :erlang.resume_process(hands)
-      assert_receive {:release, :deliver, [{:report, _}]}
+      # its release finishes, and no turn reuses it.
+      assert %{
+               phase: %Flow.Waiting{
+                 wait: %Wait{},
+                 provider: %Flow.Provider{status: :dying, pid: ^old}
+               }
+             } =
+               state(pid)
+
+      send(release, :go)
+      assert_receive {:release, :deliver, [{:gate, _}, {:report, _}]}
       assert_receive {:conn, :init, new, {"stop", _, _}}
       assert_receive {:conn, :turn, ^new, {:turn, _, context}}
       assert last_text(context.messages) == "two"
     end
 
     test "abort in wait for ended process drops queue at once, waits for end", %{core: core} do
-      {session, pid, hands, _old} = stopped_idle(core)
+      {session, pid, release, _old} = stopped_idle(core)
       :ok = Session.prompt(session, "two")
       assert %{phase: %Flow.Waiting{}} = state(pid)
-      assert_abort_in_wait(session, hands, "two")
-    end
-
-    test "abort in wait after failed turn drops queue at once, waits for end", %{core: core} do
-      # The prepare Task dies without the hands, which then hold the
-      # cleanup of the failed turn.
-      {session, _pid, hands} = start(core, "echo")
-      :ok = Session.prompt(session, "block_prepare")
-      assert_receive {:preparing, task}
-      :erlang.suspend_process(hands)
-      Process.exit(task, :kill)
-      assert error(collect_until(:turn_end)) == ":context_timeout"
-      :ok = Session.follow_up(session, "two")
-      assert_abort_in_wait(session, hands, "two")
+      assert_abort_in_wait(session, release, "two")
     end
 
     test "earlier process ending while turn prepares runs turn on a new one", %{core: core} do
@@ -433,7 +411,10 @@ defmodule Helyx.Session.ProviderProcessTest do
       assert_receive {:release, :deliver, [{:report, _}]}
       # The session's `:DOWN` has no order with the context of the Task:
       # before it, the turn would go to the ended process (#620).
-      wait_until(fn -> not match?(%{phase: %{provider: %Flow.Up{pid: ^old}}}, state(pid)) end)
+      wait_until(fn ->
+        not match?(%{phase: %{provider: %Flow.Provider{status: :up, pid: ^old}}}, state(pid))
+      end)
+
       send(prepare_task(pid), :continue)
       # The queued steer stays, and goes out with the turn.
       assert_receive {:conn, :turn, new, {:turn, two, context}}
@@ -458,10 +439,10 @@ defmodule Helyx.Session.ProviderProcessTest do
     end
 
     test "steer during wait for ended process opens first turn, prompt next", %{core: core} do
-      {session, _pid, hands, old} = stopped_idle(core)
+      {session, _pid, release, old} = stopped_idle(core)
       :ok = Session.prompt(session, "A")
       :ok = Session.steer(session, "B")
-      :erlang.resume_process(hands)
+      send(release, :go)
       assert_receive {:conn, :turn, new, {:turn, two, context}}
       assert new != old
       assert last_text(context.messages) == "B"
@@ -482,12 +463,9 @@ defmodule Helyx.Session.ProviderProcessTest do
       end
     end
 
-    # The suspended hands answer the start after the turn ended (#726).
     test "a prepare that raises fails the turn and keeps the provider process", %{core: core} do
-      {session, _pid, hands} = start(core, "echo")
-      :erlang.suspend_process(hands)
+      {session, _pid, _hands} = start(core, "echo")
       assert error(turn(session, "raise_prepare")) == "prepare failed"
-      :erlang.resume_process(hands)
       assert_receive {:conn, :init, proc, _}
       assert final_text(turn(session, "two")) == "echo:prepared|two"
       assert_receive {:conn, :turn, ^proc, _}
@@ -709,17 +687,19 @@ defmodule Helyx.Session.ProviderProcessTest do
 
     test "provider_down in the wait after an abort ends open steer requests", %{core: core} do
       {session, pid, proc, _tid, _from} = held_steer(core)
-      # The suspended hands hold the wait: their cleanup answer and their
-      # `:provider_down` come only after the resume.
-      hands = state(pid).hands
-      :erlang.suspend_process(hands)
+      send(proc, {:hold, {:gate, self()}})
+      send(proc, {:ping, self()})
+      assert_receive :pong
       abort = Task.async(fn -> Session.abort(session) end)
       assert unconfirmed(collect_until(:turn_end)) == ["more"]
-      stop_seen(pid, proc)
+      ref = Process.monitor(proc)
+      send(proc, :stop)
+      assert_receive {:DOWN, ^ref, :process, _, _}
+      assert_receive {:release_waiting, release}
       assert %{phase: %Flow.Waiting{}} = state(pid)
-      :erlang.resume_process(hands)
+      send(release, :go)
       assert :ok = Task.await(abort, wait_ms())
-      assert %{phase: %{provider: :none}} = state(pid)
+      wait_until(fn -> match?(%{phase: %{provider: :none}}, state(pid)) end)
       assert %{queue: %{steers: 0}} = snapshot(session)
       refute_received {:helyx_event, %{type: :steer_unconfirmed}}
     end
@@ -839,7 +819,11 @@ defmodule Helyx.Session.ProviderProcessTest do
       assert_receive {:conn, :interrupt, ^proc, _}
       assert_receive {:held, from}
       # The wait holds the answer; the provider process is only in `conn`.
-      assert %{phase: %Flow.Waiting{wait: wait, provider: %Flow.Up{pid: ^proc}}} = state(pid)
+      assert %{
+               phase: %Flow.Waiting{wait: wait, provider: %Flow.Provider{status: :up, pid: ^proc}}
+             } =
+               state(pid)
+
       refute proc in Map.values(Map.from_struct(wait))
       send(proc, {:answer, from, :ok})
       assert :ok = Task.await(abort, wait_ms())

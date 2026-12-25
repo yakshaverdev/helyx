@@ -4,8 +4,8 @@ defmodule Helyx.Session.Server.Approvals do
   import Helyx.Session.Server.State, only: [ask: 4, tool_context: 2]
 
   alias Helyx.Message
-  alias Helyx.Session.{ApprovalChains, Hands, ToolQueue, Transcript, Turn}
-  alias Helyx.Session.Server.Flow.Up
+  alias Helyx.Session.{ApprovalChains, Runs, ToolQueue, Transcript, Turn}
+  alias Helyx.Session.Server.Flow.Provider
   alias Helyx.Session.Server.{State, UIBlocks}
 
   @no_hook "no before_tool hook decides a call of the provider's own tools"
@@ -58,7 +58,7 @@ defmodule Helyx.Session.Server.Approvals do
   def result(%State{phase: %{turn: %Turn{approval_chains: chains}}} = state, call_id, decision),
     do: apply_step(state, ApprovalChains.result(chains, call_id, decision))
 
-  def end_turn(%State{phase: %{provider: %Up{}}} = state, %Turn{} = turn) do
+  def end_turn(%State{phase: %{provider: %Provider{status: :up}}} = state, %Turn{} = turn) do
     Enum.reduce(ApprovalChains.pending(turn.approval_chains), state, fn approval_id, state ->
       answer(state, turn.id, approval_id, {:deny, @ended})
     end)
@@ -83,17 +83,27 @@ defmodule Helyx.Session.Server.Approvals do
     Enum.reduce(effects, %{state | phase: %{phase | turn: turn}}, &effect(&2, turn, &1))
   end
 
-  defp effect(state, %Turn{model: model} = turn, {:run, _approval_id, call}) do
-    context = tool_context(state, turn)
-    :ok = Hands.Approval.request(state.hands, turn.id, call, context, model.provider)
-    state
-  end
+  defp effect(
+         %State{phase: %{provider: %Provider{status: :up}}} = state,
+         %Turn{model: model} = turn,
+         {:run, _approval_id, call}
+       ),
+       do: Runs.start_approval(state, turn.id, call, tool_context(state, turn), model.provider)
+
+  defp effect(state, _turn, {:run, _approval_id, _call}), do: state
 
   defp effect(state, %Turn{id: turn_id}, {:answer, approval_id, decision}),
     do: answer(state, turn_id, approval_id, decision)
 
-  defp answer(%State{phase: %{provider: %Up{pid: pid}}} = state, turn_id, approval_id, decision) do
+  defp answer(
+         %State{phase: %{provider: %Provider{status: :up, pid: pid}}} = state,
+         turn_id,
+         approval_id,
+         decision
+       ) do
     ask(state, pid, {:approval, turn_id, approval_id, decision}, :reply)
     state
   end
+
+  defp answer(state, _turn_id, _approval_id, _decision), do: state
 end

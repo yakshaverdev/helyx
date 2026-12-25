@@ -4,15 +4,14 @@ defmodule Helyx.Session.Server.Summary do
   import Helyx.Session.Server.Events, only: [emit: 3]
   import Helyx.Session.Server.State, only: [ask: 4]
 
-  alias Helyx.Session.{Hands, Id, ProviderProcess, Turn}
+  alias Helyx.Session.{Id, ProviderProcess, Runs, Turn}
   alias Helyx.Session.Server.{Prepare, Records, State, TurnLoop}
 
-  @enforce_keys [:start, :id, :plan]
-  defstruct [:pid, :start, :id, :plan, :next, text: [], bytes: 0, status: :running]
+  @enforce_keys [:pid, :id, :plan]
+  defstruct [:pid, :id, :plan, :next, text: [], bytes: 0, status: :running]
 
   @type t :: %__MODULE__{
-          pid: pid() | nil,
-          start: reference(),
+          pid: pid(),
           id: String.t(),
           plan: Helyx.Summary.Plan.t(),
           next: Helyx.Summary.Plan.t() | nil,
@@ -42,20 +41,15 @@ defmodule Helyx.Session.Server.Summary do
       session: self()
     }
 
-    start = Hands.start_provider(state.hands, turn.provider, ProviderProcess.run(args))
-    %{state | summary_call: %__MODULE__{start: start, id: Id.new(), plan: plan}}
+    case Runs.start_provider(state, turn.provider, ProviderProcess.run(args)) do
+      {:ok, pid, state} ->
+        send(pid, :start)
+        %{state | summary_call: %__MODULE__{pid: pid, id: Id.new(), plan: plan}}
+
+      {:error, text, state} ->
+        fail(state, text)
+    end
   end
-
-  @spec started(State.t(), {:ok, pid()} | {:error, String.t()}) :: State.t()
-  def started(%State{summary_call: call} = state, {:ok, pid}) do
-    if call.status == :ending,
-      do: Process.exit(pid, {:shutdown, :aborted}),
-      else: send(pid, :start)
-
-    %{state | summary_call: %{call | pid: pid}}
-  end
-
-  def started(state, {:error, text}), do: ended(state, text)
 
   @spec open?(State.t()) :: boolean()
   def open?(%State{summary_call: %__MODULE__{status: :running}}), do: true

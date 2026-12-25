@@ -14,7 +14,6 @@ defmodule Mix.Tasks.Helyx.GraphTest do
     out = capture_io(fn -> Mix.Tasks.Helyx.Graph.run(["turn"]) end)
     assert out =~ ~r/^sequenceDiagram\n/
     assert out =~ ~r/participant (p\d+) as Helyx.Session.Server\n/
-    assert out =~ ~r/participant p\d+ as Helyx.Session.Hands\n/
     assert out =~ "Note over"
     assert out =~ ": Helyx.Tool.Read.run/2"
     assert out =~ ": event turn_end"

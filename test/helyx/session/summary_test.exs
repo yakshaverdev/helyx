@@ -131,11 +131,9 @@ defmodule Helyx.Session.SummaryTest do
     assert_receive {:compact, nil}
   end
 
-  # A suspended hands process stands in for a release that blocks it (#677).
-  test "summary call abort, busy hands wait, and unconfirmed hands refusal", %{core: core} do
+  test "summary call abort and unconfirmed handle refusal", %{core: core} do
     session = start(core)
     :ok = Session.prompt(session, "summarize:hang")
-    # The pid is nil until the hands answer the start (#724).
     await_summary(session, &match?(%{status: :running, pid: p} when is_pid(p), &1))
     pid = state(session).summary_call.pid
     ref = Process.monitor(pid)
@@ -144,27 +142,9 @@ defmodule Helyx.Session.SummaryTest do
     assert %{phase: %Flow.Idle{}, summary_call: nil, summary: nil} = state(session)
     assert outcome(collect_until(:turn_end)) == %{outcome: :aborted}
 
-    # Abort before summary start is answered stops its process at the answer.
-    hands = park_summary(session, "summarize:hang")
-    abort = Task.async(fn -> Session.abort(session) end)
-    assert outcome(collect_until(:turn_end)) == %{outcome: :aborted}
-    assert Task.yield(abort, 0) == nil
-    :sys.resume(hands)
-    assert :ok = Task.await(abort)
-    assert %{phase: %Flow.Idle{}, summary_call: nil} = state(session)
-
-    # Summary start waits for busy hands while session stays responsive.
-    turn(session, "hello")
-    hands = park_summary(session, "summarize:ok")
-    assert {:error, :turn_running} = Session.prompt(session, "again")
-    :sys.resume(hands)
-    events = collect_until(:turn_end)
-    assert [%{trigger: :auto}] = compactions(events)
-    assert outcome(events) == %{outcome: :done}
-    await_call_end(session)
-
     # A refused summary start is a failed summary, and the turn goes on.
-    :sys.replace_state(hands, &%{&1 | unconfirmed: [:test]})
+    turn(session, "hello")
+    :sys.replace_state(Session.pid(session), &put_in(&1.runs.unconfirmed, [:test]))
     events = turn(session, "summarize:ok")
     assert [%{text: text}] = of_type(events, :notice)
     assert String.starts_with?(text, "the summary failed: a resource from an earlier call")
@@ -211,14 +191,6 @@ defmodule Helyx.Session.SummaryTest do
     {:ok, session} = Session.start(core, model: "sum/m")
     {:ok, _, _} = Session.subscribe(session)
     session
-  end
-
-  defp park_summary(session, text) do
-    hands = state(session).hands
-    :sys.suspend(hands)
-    :ok = Session.prompt(session, text)
-    await_summary(session, &match?(%{pid: nil, start: r} when is_reference(r), &1))
-    hands
   end
 
   defp turn(session, text) do

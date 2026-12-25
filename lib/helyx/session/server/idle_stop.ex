@@ -1,11 +1,8 @@
 defmodule Helyx.Session.Server.IdleStop do
   @moduledoc false
 
-  alias Helyx.Session.{Hands, Queue}
+  alias Helyx.Session.{Queue, Runs}
   alias Helyx.Session.Server.{Asks, Flow, State}
-
-  @live_runs_ms 1_000
-  def live_runs_ms, do: @live_runs_ms
 
   # :erlang.start_timer/3 limit; validated at Core startup.
   @max_ms 4_294_967_295
@@ -37,18 +34,13 @@ defmodule Helyx.Session.Server.IdleStop do
 
   @spec quiet?(State.t()) :: boolean()
   def quiet?(
-        %State{phase: %Flow.Idle{}, subscribers: subscribers, save: save, hands: hands} = state
+        %State{phase: %Flow.Idle{}, subscribers: subscribers, save: save, runs: %Runs{} = runs} =
+          state
       )
-      when map_size(subscribers) == 0 and is_pid(hands) do
+      when map_size(subscribers) == 0 do
     Queue.empty?(state.queue) and Asks.snapshot(state) == [] and
-      match?({:saving, _}, save) and quiet_hands?(hands)
+      match?({:saving, _}, save) and Runs.live_runs(runs) == 0 and not Runs.has_releases?(runs)
   end
 
   def quiet?(_state), do: false
-
-  defp quiet_hands?(hands) do
-    Hands.live_runs(hands, live_runs_ms()) == 0
-  catch
-    :exit, _reason -> false
-  end
 end

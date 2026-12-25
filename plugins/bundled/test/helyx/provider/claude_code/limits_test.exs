@@ -132,7 +132,7 @@ defmodule Helyx.Provider.ClaudeCode.LimitsTest do
 
     {pid, ref} =
       spawn_monitor(fn ->
-        Process.put(:helyx_hands, test)
+        Process.put(:helyx_session, test)
         ctx = %Helyx.Context{messages: [Message.user("hi")]}
         {_from, actions, state} = request(harness(work), {:turn, "t1", ctx})
         pump(ClaudeCode, state, actions, fn _ -> false end)

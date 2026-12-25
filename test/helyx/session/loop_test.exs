@@ -167,7 +167,7 @@ defmodule Helyx.Session.LoopTest do
   end
 
   test "abort during tools answers calls, drops late results and follow-ups", %{core: core} do
-    {session, _ref, started} = start_abort_turn(core)
+    {session, _ref, _started} = start_abort_turn(core)
     :ok = Session.steer(session, "s")
     :ok = Session.follow_up(session, "f")
     # The steer went to the provider; only the follow-up is queued.
@@ -184,12 +184,8 @@ defmodule Helyx.Session.LoopTest do
     assert List.last(queue_counts(events)) == @zero_queue
     refute_receive {:helyx_event, %Event{type: :turn_start}}, 100
 
-    # A late result for the aborted turn is dropped.
-    [{pid, _}] = Registry.lookup(Core.sessions_registry(core), session.id)
-    send(pid, {:tool_result, started.turn_id, "1", {:ok, "late"}})
     after_events = prompt_turn(session, "again")
     assert final_text(after_events) == "aborted|aborted|aborted"
-    refute Enum.any?(after_events, &(inspect(&1.data) =~ "late"))
   end
 
   # A crash of a linked process other than the provider (e.g. the sessions
@@ -215,26 +211,24 @@ defmodule Helyx.Session.LoopTest do
 
     {abort_sess, _ref} = start_subscribed(core, model: "test/abort")
     pid = Session.pid(abort_sess)
-    hands = :sys.get_state(pid).hands
-    :erlang.trace(hands, true, [:receive])
     :ok = Session.prompt(abort_sess, "go")
-    # `Hands.run/4` is a cast; hands start the Task before answering the next call.
-    assert_receive {:trace, ^hands, :receive, {:"$gen_cast", {:run, _, _, _}}}
-    :erlang.trace(hands, false, [:receive])
-    :sys.get_state(hands)
-    provider = :sys.get_state(pid).phase.provider.pid
 
-    # The provider process is a Task of the hands too.
+    wait_until(fn ->
+      Enum.any?(
+        Map.values(:sys.get_state(pid).runs.tasks),
+        &match?(%{kind: {:call, _}}, &1)
+      )
+    end)
+
     [tool_task] =
-      for task <- Task.Supervisor.children(Core.task_supervisor(core)),
-          task != provider,
-          {:dictionary, dict} = Process.info(task, :dictionary),
-          Keyword.has_key?(dict, :helyx_hands),
-          do: task
+      for entry <- Map.values(:sys.get_state(pid).runs.tasks),
+          match?(%{kind: {:call, _}}, entry),
+          do: entry.task.pid
 
-    {hands_ref, task_ref} = {Process.monitor(hands), Process.monitor(tool_task)}
+    provider = :sys.get_state(pid).phase.provider.pid
+    {provider_ref, task_ref} = {Process.monitor(provider), Process.monitor(tool_task)}
     Process.exit(pid, :kill)
-    assert_receive {:DOWN, ^hands_ref, :process, _, _}
+    assert_receive {:DOWN, ^provider_ref, :process, _, _}
     assert_receive {:DOWN, ^task_ref, :process, _, _}
   end
 
