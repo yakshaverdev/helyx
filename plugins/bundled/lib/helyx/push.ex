@@ -14,9 +14,7 @@ defmodule Helyx.Push do
   session needs the user (an open ask, or a turn that ended).
 
   A token is an Expo push token (`ExponentPushToken[...]` or
-  `ExpoPushToken[...]`), sent through the Expo Push API at `:endpoint`. With
-  `webhooks: true`, a token can also be an `https` URL: the alert then goes
-  as one JSON message to that URL.
+  `ExpoPushToken[...]`), sent through the Expo Push API at `:endpoint`.
 
   The devices persist as JSON in `#{@file_name}` of `:dir`, with mode
   `0600`; at most `:max_tokens` devices (default 64) register, one token for
@@ -70,7 +68,7 @@ defmodule Helyx.Push do
   @doc """
   Starts the server. Options: `:dir` (required), `:endpoint`,
   `:req_options` (more `Req` options, a test seam), `:cooldown_ms`,
-  `:max_tokens`, `:webhooks`, and `:name`.
+  `:max_tokens`, and `:name`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -117,12 +115,9 @@ defmodule Helyx.Push do
   def mask(token) do
     case Regex.run(~r/^(Expo(?:nent)?PushToken\[)(.*)\]$/, token) do
       [_, prefix, inner] -> prefix <> String.slice(inner, 0, 4) <> "…]"
-      nil -> mask_url(URI.parse(token))
+      nil -> "…"
     end
   end
-
-  defp mask_url(%URI{scheme: "https", host: host}) when is_binary(host), do: "https://#{host}/…"
-  defp mask_url(_uri), do: "…"
 
   # Server
 
@@ -137,20 +132,19 @@ defmodule Helyx.Push do
       req_options: Keyword.get(opts, :req_options, []),
       cooldown_ms: Keyword.get(opts, :cooldown_ms, 3_000),
       max_tokens: Keyword.get(opts, :max_tokens, 64),
-      webhooks: Keyword.get(opts, :webhooks, false),
       tasks: tasks,
       sends: %{},
       sent: %{},
       devices: %{}
     }
 
-    {:ok, %{state | devices: load(state.path, state.webhooks)}}
+    {:ok, %{state | devices: load(state.path)}}
   end
 
   @impl true
   def handle_call({:register, device_id, token, platform}, _from, state) do
     with :ok <- check(:device_id, device_id?(device_id)),
-         :ok <- check(:token, token_kind(token, state.webhooks) != nil),
+         :ok <- check(:token, expo_token?(token)),
          :ok <- check(:platform, platform == nil or platform in @platforms),
          :ok <-
            check(
@@ -246,14 +240,6 @@ defmodule Helyx.Push do
   # Delivery, in a Task: it answers the device ids to remove.
 
   defp deliver(config, devices, alert) do
-    {expo, hooks} = Enum.split_with(devices, &(token_kind(&1.token, false) == :expo))
-    Enum.each(hooks, &post_webhook(config, &1, alert))
-    post_expo(config, expo, alert)
-  end
-
-  defp post_expo(_config, [], _alert), do: []
-
-  defp post_expo(config, devices, alert) do
     messages = Enum.map(devices, &message(&1.token, alert))
 
     case post(config, config.endpoint, messages) do
@@ -267,13 +253,6 @@ defmodule Helyx.Push do
       answer ->
         warn("the Expo push API", answer)
         []
-    end
-  end
-
-  defp post_webhook(config, device, alert) do
-    case post(config, device.token, message(nil, alert)) do
-      {:ok, %Req.Response{status: status}} when status in 200..299 -> :ok
-      answer -> warn("a push webhook at #{mask(device.token)}", answer)
     end
   end
 
@@ -303,7 +282,7 @@ defmodule Helyx.Push do
   defp unregistered?(_ticket), do: false
 
   @doc false
-  @spec message(String.t() | nil, alert()) :: map()
+  @spec message(String.t(), alert()) :: map()
   def message(to, alert) do
     data =
       Map.merge(Map.get(alert, :data, %{}), %{
@@ -312,15 +291,14 @@ defmodule Helyx.Push do
         url: thread_url(alert.session_id)
       })
 
-    message = %{
+    %{
+      to: to,
       title: Helyx.Text.cap(alert.title, @max_title_bytes, :head),
       body: Helyx.Text.cap(alert.body, @max_body_bytes, :head),
       sound: "default",
       categoryId: if(alert.kind == :ask, do: "ask", else: "turn"),
       data: data
     }
-
-    if to, do: Map.put(message, :to, to), else: message
   end
 
   # Tokens and persistence.
@@ -330,26 +308,10 @@ defmodule Helyx.Push do
 
   defp device_id?(id), do: is_binary(id) and byte_size(id) in 1..128 and String.printable?(id)
 
-  defp token_kind(token, webhooks) when is_binary(token) and byte_size(token) <= 512 do
-    cond do
-      Regex.match?(~r/^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{1,256}\]$/, token) -> :expo
-      webhooks and https?(token) -> :webhook
-      true -> nil
-    end
-  end
+  defp expo_token?(token) when is_binary(token) and byte_size(token) <= 512,
+    do: Regex.match?(~r/^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{1,256}\]$/, token)
 
-  defp token_kind(_token, _webhooks), do: nil
-
-  defp https?(url) do
-    case URI.new(url) do
-      {:ok, %URI{scheme: "https", host: host, port: port}}
-      when is_binary(host) and host != "" and port in 1..65_535 ->
-        true
-
-      _ ->
-        false
-    end
-  end
+  defp expo_token?(_token), do: false
 
   defp save_reply(state, devices) do
     case write(state.path, devices) do
@@ -384,11 +346,11 @@ defmodule Helyx.Push do
     end
   end
 
-  defp load(path, webhooks) do
+  defp load(path) do
     with {:ok, text} <- File.read(path),
          {:ok, %{"devices" => entries}} when is_list(entries) <- JSON.decode(text) do
       entries
-      |> Enum.map(&device(&1, webhooks))
+      |> Enum.map(&device/1)
       |> Enum.reject(&is_nil/1)
       |> Map.new(&{&1.device_id, &1})
     else
@@ -401,15 +363,16 @@ defmodule Helyx.Push do
     end
   end
 
-  defp device(
-         %{"device_id" => id, "token" => token, "platform" => platform, "registered_at" => at},
-         webhooks
-       )
+  defp device(%{
+         "device_id" => id,
+         "token" => token,
+         "platform" => platform,
+         "registered_at" => at
+       })
        when is_binary(at) do
-    if device_id?(id) and token_kind(token, webhooks) != nil and
-         (platform == nil or platform in @platforms),
-       do: %Device{device_id: id, token: token, platform: platform, registered_at: at}
+    if device_id?(id) and expo_token?(token) and (platform == nil or platform in @platforms),
+      do: %Device{device_id: id, token: token, platform: platform, registered_at: at}
   end
 
-  defp device(_entry, _webhooks), do: nil
+  defp device(_entry), do: nil
 end

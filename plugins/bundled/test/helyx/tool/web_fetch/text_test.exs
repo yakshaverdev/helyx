@@ -30,6 +30,9 @@ defmodule Helyx.Tool.WebFetch.TextTest do
       {"<P>A</P><SCRIPT>x</SCRIPT><P>B</P>", "A\n\nB"},
       {"<!DOCTYPE html><p>a</p>", "a"},
       {"<p>a<img src=x /><input value=1>b</p>", "ab"},
+      {"I <3 don't <p>next</p> end", "I <3 don't\nnext\nend"},
+      {"<p don't>one</p><p>two isn't</p>three", "one\n\ntwo isn't\nthree"},
+      {"<p>хорошо и Ångström</p>", "хорошо и Ångström"},
       {"plain text", "plain text"},
       {"", ""}
     ]
@@ -42,7 +45,7 @@ defmodule Helyx.Tool.WebFetch.TextTest do
   test "decodes entities and formats links across attribute quoting styles" do
     cases = [
       {"<p>&amp; &lt; &gt; &quot; &#39; &nbsp;x</p>", ~s|& < > " ' x|},
-      {"<p>&#65;&#x42;</p>", "AB"},
+      {"<p>&#65;&#x42;&#X1F600;&#000000065;</p>", "AB😀A"},
       # Unknown, surrogate, zero, and out-of-range codepoints remain literal.
       {"<p>&unknown; &#xD800; &#0; &#x110000;</p>", "&unknown; &#xD800; &#0; &#x110000;"},
       {"<p>See <a href=\"/d?a=1&amp;b=2\">the docs</a>.</p>", "See the docs (/d?a=1&b=2)."},
@@ -51,6 +54,11 @@ defmodule Helyx.Tool.WebFetch.TextTest do
       {"<p><a>bare</a> and <a href=\"/y\">y</a></p>", "bare and y (/y)"},
       {"<a href='/a'>s</a>", "s (/a)"},
       {"<a href=/b>s</a>", "s (/b)"},
+      {"<a href=/search?q=elixir&p=1>s</a>", "s (/search?q=elixir&p=1)"},
+      {"<a href=/it's>x</a><p>one</p>", "x (/it's)\none"},
+      {~s|<a title="See href=example" href="/docs">Docs</a>|, "Docs (/docs)"},
+      {~s|<a class="x"href="/b">x</a>|, "x (/b)"},
+      {"<a/href=/x>y</a>", "y (/x)"},
       {~s|<a class="x" href="/c" id=y>s</a>|, "s (/c)"}
     ]
 

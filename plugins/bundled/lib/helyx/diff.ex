@@ -115,16 +115,13 @@ defmodule Helyx.Diff do
   end
 
   defp split(old, new) do
-    {prefix, old, new} = prefix(old, new, [])
-    {suffix, old, new} = suffix(Enum.reverse(old), Enum.reverse(new), [])
+    {prefix, old, new} = common_prefix(old, new, [])
+    {suffix, old, new} = common_prefix(Enum.reverse(old), Enum.reverse(new), [])
     {prefix, Enum.reverse(old), Enum.reverse(new), Enum.reverse(suffix)}
   end
 
-  defp prefix([line | old], [line | new], acc), do: prefix(old, new, [line | acc])
-  defp prefix(old, new, acc), do: {Enum.reverse(acc), old, new}
-
-  defp suffix([line | old], [line | new], acc), do: suffix(old, new, [line | acc])
-  defp suffix(old, new, acc), do: {Enum.reverse(acc), old, new}
+  defp common_prefix([line | old], [line | new], acc), do: common_prefix(old, new, [line | acc])
+  defp common_prefix(old, new, acc), do: {Enum.reverse(acc), old, new}
 
   defp build(prefix, middle, suffix), do: context(prefix) ++ middle ++ context(suffix)
 
@@ -139,29 +136,20 @@ defmodule Helyx.Diff do
 
   defp rows([], _old, _new, acc), do: Enum.reverse(acc)
 
-  defp rows([{:eq, lines} | rest], old, new, acc),
-    do: rows(rest, old + length(lines), new + length(lines), equal(lines, old, new, acc))
+  defp rows([{tag, lines} | rest], old, new, acc) do
+    {do_, dn} = step(tag)
+    {acc, old, new} = emit(lines, tag, old, new, do_, dn, acc)
+    rows(rest, old, new, acc)
+  end
 
-  defp rows([{:del, lines} | rest], old, new, acc),
-    do: rows(rest, old + length(lines), new, deleted(lines, old, new, acc))
+  defp step(:eq), do: {1, 1}
+  defp step(:del), do: {1, 0}
+  defp step(:ins), do: {0, 1}
 
-  defp rows([{:ins, lines} | rest], old, new, acc),
-    do: rows(rest, old, new + length(lines), inserted(lines, old, new, acc))
+  defp emit([], _tag, old, new, _do, _dn, acc), do: {acc, old, new}
 
-  defp equal([], _old, _new, acc), do: acc
-
-  defp equal([line | rest], old, new, acc),
-    do: equal(rest, old + 1, new + 1, [{:eq, old, new, line} | acc])
-
-  defp deleted([], _old, _new, acc), do: acc
-
-  defp deleted([line | rest], old, new, acc),
-    do: deleted(rest, old + 1, new, [{:del, old, new, line} | acc])
-
-  defp inserted([], _old, _new, acc), do: acc
-
-  defp inserted([line | rest], old, new, acc),
-    do: inserted(rest, old, new + 1, [{:ins, old, new, line} | acc])
+  defp emit([line | rest], tag, old, new, do_, dn, acc),
+    do: emit(rest, tag, old + do_, new + dn, do_, dn, [{tag, old, new, line} | acc])
 
   defp ranges(rows) do
     count = length(rows)

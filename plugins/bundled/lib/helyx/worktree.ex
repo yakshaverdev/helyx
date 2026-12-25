@@ -389,84 +389,57 @@ defmodule Helyx.Worktree do
     script = Path.join([path, ".helyx", "worktree-setup"])
 
     case File.stat(script) do
-      {:ok, %File.Stat{type: :regular}} -> run_setup(top, path, branch, script, opts)
-      _other -> {:ok, nil}
+      {:ok, %File.Stat{type: :regular}} ->
+        bash = System.find_executable("bash") || "/bin/bash"
+        label = "the setup script of the worktree #{path} on the branch helyx/#{branch}"
+        run_setup_commands([{label, [bash, script], ""}], top, path, opts)
+
+      _other ->
+        {:ok, nil}
     end
   end
 
   defp run_project_setup(top, path, branch, scripts, opts) do
-    limit = Keyword.get(opts, :setup_ms, setup_ms())
-    env = [env: [{"HELYX_SOURCE_REPO", top}]]
+    bash = System.find_executable("bash") || "/bin/bash"
+    suffix = " (the branch helyx/#{branch})"
 
-    case run_scripts(scripts, path, limit, Keyword.take(opts, [:hold]) ++ env) do
-      {:ok, out} -> {:ok, out}
-      {:error, text} -> {:error, text <> " (the branch helyx/#{branch})"}
-    end
+    commands =
+      Enum.map(scripts, fn script ->
+        {"the project script #{script.id} in the worktree #{path}", [bash, "-c", script.command],
+         suffix}
+      end)
+
+    run_setup_commands(commands, top, path, opts)
   end
 
-  @doc """
-  Runs each project script in order with `bash -c` in `path`, all under one
-  deadline `limit` in milliseconds, through `Helyx.Watchdog` as the setup
-  script runs. Takes the options `:hold` and `:env`. The first failure
-  stops the run and names the script and `path`. The result is the output
-  tail of the scripts, `nil` when the list is empty.
-  """
-  @spec run_scripts([Helyx.ProjectConfig.Script.t()], Path.t(), non_neg_integer(), keyword()) ::
-          {:ok, String.t() | nil} | {:error, String.t()}
-  def run_scripts([], _path, _limit, _opts), do: {:ok, nil}
-
-  def run_scripts(scripts, path, limit, opts) do
-    bash = System.find_executable("bash") || "/bin/bash"
+  defp run_setup_commands(commands, top, path, opts) do
+    limit = Keyword.get(opts, :setup_ms, setup_ms())
     deadline = System.monotonic_time(:millisecond) + limit
-    opts = Keyword.take(opts, [:hold, :env])
 
-    Enum.reduce_while(scripts, {:ok, ""}, fn script, {:ok, acc} ->
+    run_opts =
+      Keyword.take(opts, [:hold]) ++
+        [env: [{"HELYX_SOURCE_REPO", top}], keep: {:tail, 2 * @output_bytes}]
+
+    Enum.reduce_while(commands, {:ok, ""}, fn {label, argv, suffix}, {:ok, acc} ->
       left = max(deadline - System.monotonic_time(:millisecond), 0)
-      name = "the project script #{script.id} in the worktree #{path}"
 
-      case run([bash, "-c", script.command], path, left, opts) do
+      case Helyx.Watchdog.run(argv, path, left, run_opts) do
         {:ok, out, 0} ->
           {:cont, {:ok, tail(acc <> out)}}
 
         {:ok, out, status} ->
-          {:halt, {:error, "#{name} failed with the exit status #{status}: #{tail(out)}"}}
+          {:halt,
+           {:error, "#{label} failed with the exit status #{status}: #{tail(out)}#{suffix}"}}
 
         {:timeout, out} ->
           {:halt,
            {:error,
-            "#{name} did not finish in #{div(limit, 1000)} s: the group was released: #{tail(out)}"}}
+            "#{label} did not finish in #{div(limit, 1000)} s: the group was released: #{tail(out)}#{suffix}"}}
 
         {:error, text} ->
-          {:halt, {:error, "#{name} did not start: " <> text}}
+          {:halt, {:error, "#{label} did not start: #{text}#{suffix}"}}
       end
     end)
-  end
-
-  defp run_setup(top, path, branch, script, opts) do
-    limit = Keyword.get(opts, :setup_ms, setup_ms())
-    bash = System.find_executable("bash") || "/bin/bash"
-
-    env = [env: [{"HELYX_SOURCE_REPO", top}]]
-
-    case run([bash, script], path, limit, Keyword.take(opts, [:hold]) ++ env) do
-      {:ok, out, 0} ->
-        {:ok, tail(out)}
-
-      {:ok, out, status} ->
-        {:error,
-         "the setup script of the worktree #{path} on the branch helyx/#{branch} " <>
-           "failed with the exit status #{status}: #{tail(out)}"}
-
-      {:timeout, out} ->
-        {:error,
-         "the setup script of the worktree #{path} on the branch helyx/#{branch} " <>
-           "did not finish in #{div(limit, 1000)} s: the group was released: #{tail(out)}"}
-
-      {:error, text} ->
-        {:error,
-         "the setup script of the worktree #{path} on the branch helyx/#{branch} " <>
-           "did not start: " <> text}
-    end
   end
 
   defp worktrees(top, opts) do
@@ -610,94 +583,7 @@ defmodule Helyx.Worktree do
     end
   end
 
-  @doc false
-  # The bounded git runner, shared with `Helyx.Git`: the output is kept by
-  # `:keep` (`{:head, bytes}` or `{:tail, bytes}`), and `hold: false`
-  # releases each group at its end (ADR 0004).
-  @spec git([String.t()], Path.t(), pos_integer(), keyword()) ::
-          {:ok, binary(), non_neg_integer()} | {:timeout, binary()} | {:error, String.t()}
-  def git(args, cwd, limit, opts) do
-    case System.find_executable("git") do
-      nil -> {:error, "git is not on PATH: a worktree needs git"}
-      exe -> run([exe | args], cwd, limit, Keyword.take(opts, [:hold, :env, :keep]))
-    end
-  end
-
-  # With `hold: false` no hands hold the handles, so the command releases its own groups at its end.
-  defp run(argv, cwd, limit, opts) do
-    deadline = System.monotonic_time(:millisecond) + limit
-    {keep, opts} = Keyword.pop(opts, :keep, {:tail, 2 * @output_bytes})
-    hold = Keyword.get(opts, :hold, true)
-
-    case Helyx.Watchdog.start(argv, cwd, nil, [deadline: deadline] ++ opts) do
-      {:error, reason} ->
-        {:error, reason}
-
-      {:started, port, pre, handles} ->
-        result =
-          case read(port, pre, deadline, keep) do
-            {:exit, out, status} -> {:ok, out, status}
-            {:timeout, out} -> {:timeout, stop(port, handles, out, keep)}
-          end
-
-        if not hold, do: release(handles)
-        result
-    end
-  end
-
-  defp release(handles) do
-    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
-    _held = Helyx.Watchdog.Group.release(handles, :deliver, deadline)
-    :ok
-  end
-
-  # Check the deadline before receiving so queued port messages cannot starve the timeout.
-  defp read(port, out, deadline, keep) do
-    case deadline - System.monotonic_time(:millisecond) do
-      left when left <= 0 ->
-        {:timeout, out}
-
-      left ->
-        receive do
-          {^port, {:data, data}} -> read(port, keep(out, data, keep), deadline, keep)
-          {^port, {:exit_status, status}} -> {:exit, out, status}
-        after
-          left -> {:timeout, out}
-        end
-    end
-  end
-
-  defp stop(port, handles, out, keep) do
-    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
-    release = Task.async(fn -> Helyx.Watchdog.Group.release(handles, :cancel, deadline) end)
-
-    out =
-      case read(port, out, deadline, keep) do
-        {:exit, out, _status} ->
-          out
-
-        {:timeout, out} ->
-          Helyx.Watchdog.close(port)
-          out
-      end
-
-    left = max(deadline - System.monotonic_time(:millisecond), 0)
-    _held = Task.yield(release, left) || Task.shutdown(release, :brutal_kill)
-    out
-  end
-
-  defp keep(out, data, {:tail, cap}) when byte_size(out) + byte_size(data) <= cap,
-    do: out <> data
-
-  defp keep(out, data, {:tail, cap}) do
-    all = out <> data
-    binary_part(all, byte_size(all) - cap, cap)
-  end
-
-  defp keep(out, _data, {:head, cap}) when byte_size(out) >= cap, do: out
-
-  defp keep(out, data, {:head, cap}),
-    do: binary_part(out <> data, 0, min(byte_size(out) + byte_size(data), cap))
+  defp git(args, cwd, limit, opts), do: Helyx.Git.git(args, cwd, limit, opts)
 
   defp tail(out), do: Helyx.Text.cap(out, setup_output_bytes(), :tail)
 end

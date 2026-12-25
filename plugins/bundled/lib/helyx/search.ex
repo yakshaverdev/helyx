@@ -158,68 +158,26 @@ defmodule Helyx.Search do
   end
 
   defp run_rg(rg, args, cwd, kind, limit, deadline_ms) do
-    deadline = System.monotonic_time(:millisecond) + deadline_ms
     output = %Output{kind: kind, left: limit, bytes: budget()}
 
-    case Helyx.Watchdog.start([rg | args], cwd, nil, deadline: deadline, hold: false) do
+    case Helyx.Watchdog.run([rg | args], cwd, deadline_ms,
+           hold: false,
+           into: {output, &Output.push/2}
+         ) do
+      {:ok, result, 0} ->
+        {:ok, format(Output.finish(result))}
+
+      {:ok, _result, 1} ->
+        {:ok, "no match"}
+
+      {:ok, result, _code} ->
+        {:error, String.trim(format(Output.finish(result)))}
+
+      {:timeout, _result} ->
+        {:error, "search timed out after #{deadline_ms} ms"}
+
       {:error, reason} ->
         {:error, reason}
-
-      {:started, port, pre, handles} ->
-        try do
-          case read_rg(port, Output.push(output, pre), deadline) do
-            {:exit, result, 0} ->
-              release(handles, :deliver)
-              {:ok, format(Output.finish(result))}
-
-            {:exit, _result, 1} ->
-              release(handles, :deliver)
-              {:ok, "no match"}
-
-            {:exit, result, _code} ->
-              release(handles, :deliver)
-              {:error, String.trim(format(Output.finish(result)))}
-
-            :timeout ->
-              release(handles, :cancel)
-              {:error, "search timed out after #{deadline_ms} ms"}
-          end
-        after
-          Helyx.Watchdog.close(port)
-          flush_port(port)
-        end
-    end
-  end
-
-  # Check the deadline before receiving so queued port messages cannot starve the timeout.
-  defp read_rg(port, output, deadline) do
-    case deadline - System.monotonic_time(:millisecond) do
-      left when left <= 0 ->
-        :timeout
-
-      left ->
-        receive do
-          {^port, {:data, data}} -> read_rg(port, Output.push(output, data), deadline)
-          {^port, {:exit_status, status}} -> {:exit, output, status}
-        after
-          left -> :timeout
-        end
-    end
-  end
-
-  defp release(handles, mode) do
-    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
-    _held = Helyx.Watchdog.Group.release(handles, mode, deadline)
-    :ok
-  rescue
-    ErlangError -> :ok
-  end
-
-  defp flush_port(port) do
-    receive do
-      {^port, _} -> flush_port(port)
-    after
-      0 -> :ok
     end
   end
 

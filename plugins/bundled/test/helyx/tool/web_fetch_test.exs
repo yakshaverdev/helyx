@@ -441,6 +441,22 @@ defmodule Helyx.Tool.WebFetchTest do
       assert {:error, text} = fetch()
       assert text =~ "web_fetch options", inspect(bad)
     end
+
+    # Configurable Req options cannot override mandatory redirect/into/retry invariants.
+    put_opts(
+      plug: fn conn ->
+        case conn.request_path do
+          "/from" -> send_redirect(conn, "/to")
+          "/to" -> send_text(conn, "hello world")
+        end
+      end,
+      redirect: true,
+      follow_redirects: true,
+      into: "",
+      resolver: public_resolver()
+    )
+
+    assert fetch(url("/from")) == {:ok, "http://docs.example/to (200, text/plain)\nhello world"}
   end
 
   test "mint tcp transport handles fallback, download cap, header pinning, and ipv6" do

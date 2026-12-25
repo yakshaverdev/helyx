@@ -189,7 +189,7 @@ defmodule Helyx.Provider.OpenCodeTest do
              {:done, %{stop_reason: :end_turn, usage: nil}}
            ] = run_turn(bin, work, core: core)
 
-    assert Helyx.MCPServer.commands(core, "opencode", work) == [
+    assert Helyx.SlashCommands.cached(core, "opencode", work) == [
              %{
                "name" => "plan",
                "description" => "Switch to plan",

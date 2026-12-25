@@ -84,22 +84,32 @@ defmodule Helyx.Skills do
     end
   end
 
-  # Deduplicate by `(major_device, inode)` while keeping `~/.agents/skills` last in precedence.
-  defp folders(nil, home) do
-    user = Path.join(home, @folder)
-    if id(user), do: [user], else: []
+  defp folders(cwd, home), do: scoped_dirs(cwd, @folder, Path.join(home, @folder))
+
+  # Deduplicate by `(major_device, inode)` while keeping `user_dir` last in precedence.
+  @doc false
+  @spec scoped_dirs(String.t() | nil, String.t(), String.t()) :: [String.t()]
+  def scoped_dirs(nil, _rel, user_dir), do: existing_dirs([user_dir])
+
+  def scoped_dirs(cwd, rel, user_dir) do
+    user_id = dir_id(user_dir)
+
+    for(dir <- up_to_root(cwd), do: Path.join(dir, rel))
+    |> Enum.map(&{&1, dir_id(&1)})
+    |> Enum.reject(fn {_path, id} -> id in [nil, user_id] end)
+    |> Enum.concat(if user_id, do: [{user_dir, user_id}], else: [])
+    |> Enum.uniq_by(&elem(&1, 1))
+    |> Enum.map(&elem(&1, 0))
   end
 
-  defp folders(cwd, home) do
-    user = Path.join(home, @folder)
-    user_id = id(user)
-
-    for(dir <- up_to_root(cwd), do: Path.join(dir, @folder))
-    |> Enum.map(&{&1, id(&1)})
-    |> Enum.reject(fn {_path, id} -> id in [nil, user_id] end)
-    |> Enum.concat(if user_id, do: [{user, user_id}], else: [])
-    |> Enum.uniq_by(fn {_path, id} -> id end)
-    |> Enum.map(fn {path, _id} -> path end)
+  @doc false
+  @spec existing_dirs([String.t()]) :: [String.t()]
+  def existing_dirs(paths) do
+    paths
+    |> Enum.map(&{&1, dir_id(&1)})
+    |> Enum.reject(&is_nil(elem(&1, 1)))
+    |> Enum.uniq_by(&elem(&1, 1))
+    |> Enum.map(&elem(&1, 0))
   end
 
   # Use `lstat` because a git worktree's `.git` is a regular file, not a directory.
@@ -111,7 +121,7 @@ defmodule Helyx.Skills do
       else: [dir | up_to_root(parent)]
   end
 
-  defp id(path) do
+  defp dir_id(path) do
     case File.stat(path) do
       {:ok, %File.Stat{type: :directory} = stat} -> {stat.major_device, stat.inode}
       _ -> nil

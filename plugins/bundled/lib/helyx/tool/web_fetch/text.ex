@@ -22,9 +22,8 @@ defmodule Helyx.Tool.WebFetch.Text do
     "quot" => "\""
   }
 
-  @entity_bytes 10
-
-  @spaces ~r/[ \t\r\f\v]+/
+  @entity ~r/&(#[xX][0-9a-fA-F]{1,8}|#[0-9]{1,9}|[a-zA-Z]{2,6});/
+  @spaces ~r/[ \t\r\f]+/u
 
   @doc "The text of an HTML page."
   @spec to_text(binary()) :: String.t()
@@ -33,50 +32,22 @@ defmodule Helyx.Tool.WebFetch.Text do
   end
 
   defp scan(<<>>, out, _link), do: out
-
-  defp scan(<<"<!--", rest::binary>>, out, link), do: scan(comment(rest), out, link)
+  defp scan(<<"<!--", rest::binary>>, out, link), do: scan(past(rest, "-->"), out, link)
   defp scan(<<"<", rest::binary>>, out, link), do: tag(rest, out, link)
 
   defp scan(bin, out, link) do
-    {text, rest} = span(bin)
+    {text, rest} =
+      case :binary.match(bin, "<") do
+        :nomatch -> {bin, <<>>}
+        {pos, 1} -> {binary_part(bin, 0, pos), binary_part(bin, pos, byte_size(bin) - pos)}
+      end
+
     scan(rest, [decode(text) | out], note_text(text, link))
   end
 
-  defp span(bin) do
-    case :binary.match(bin, "<") do
-      :nomatch -> {bin, <<>>}
-      {pos, 1} -> {binary_part(bin, 0, pos), binary_part(bin, pos, byte_size(bin) - pos)}
-    end
-  end
-
-  defp comment(rest) do
-    case :binary.match(rest, "-->") do
-      :nomatch -> <<>>
-      {pos, 3} -> binary_part(rest, pos + 3, byte_size(rest) - pos - 3)
-    end
-  end
-
-  defp tag(<<"/", rest::binary>>, out, link), do: close(rest, out, link)
-  defp tag(<<"!", rest::binary>>, out, link), do: scan(past_gt(rest), out, link)
-  defp tag(<<"?", rest::binary>>, out, link), do: scan(past_gt(rest), out, link)
-
-  defp tag(rest, out, link) do
-    {name, rest} = name(rest)
-    {href, rest} = attributes(rest, nil)
-
-    cond do
-      name in @skip -> scan(skip(name, rest), out, link)
-      name == "a" -> scan(rest, new_line(out, name), anchor(href, link))
-      true -> scan(rest, new_line(out, name), link)
-    end
-  end
-
-  defp anchor(nil, link), do: link
-  defp anchor(href, _link), do: %{href: href, text: false}
-
-  defp close(rest, out, link) do
-    {name, rest} = name(rest)
-    rest = past_gt(rest)
+  defp tag(<<"/", rest::binary>>, out, link) do
+    {name, rest} = tag_name(rest, 0)
+    rest = past(rest, ">")
 
     cond do
       name == "a" and link != nil ->
@@ -91,8 +62,26 @@ defmodule Helyx.Tool.WebFetch.Text do
     end
   end
 
-  defp new_line(out, name) when name in @block, do: ["\n" | out]
-  defp new_line(out, _name), do: out
+  defp tag(<<c, rest::binary>>, out, link) when c in [?!, ??],
+    do: scan(past(rest, ">"), out, link)
+
+  defp tag(<<c, _::binary>> = rest, out, link) when c in ?a..?z or c in ?A..?Z do
+    {name, rest} = tag_name(rest, 0)
+    {href, rest} = read_attrs(rest, nil)
+    out = if name in @block, do: ["\n" | out], else: out
+
+    cond do
+      name in @skip -> scan(skip(name, rest), out, link)
+      name == "a" -> scan(rest, out, anchor(href, link))
+      true -> scan(rest, out, link)
+    end
+  end
+
+  # Treat a stray `<` not followed by a tag name (e.g. `a < b`, `<3`) as literal text.
+  defp tag(rest, out, link), do: scan(rest, ["<" | out], note_text("<", link))
+
+  defp anchor(nil, link), do: link
+  defp anchor(href, _link), do: %{href: href, text: false}
 
   defp note_text(_text, nil), do: nil
 
@@ -101,56 +90,64 @@ defmodule Helyx.Tool.WebFetch.Text do
 
   defp skip(name, rest) do
     case Regex.run(@closing[name], rest, return: :index) do
-      [{pos, _length} | _] -> past_gt(binary_part(rest, pos, byte_size(rest) - pos))
+      [{pos, _len} | _] -> past(binary_part(rest, pos, byte_size(rest) - pos), ">")
       nil -> <<>>
     end
   end
 
-  defp past_gt(bin) do
-    case :binary.match(bin, ">") do
+  defp past(bin, delim) do
+    case :binary.match(bin, delim) do
       :nomatch -> <<>>
-      {pos, 1} -> binary_part(bin, pos + 1, byte_size(bin) - pos - 1)
+      {pos, len} -> binary_part(bin, pos + len, byte_size(bin) - pos - len)
     end
   end
 
-  defp name(rest), do: name(rest, [])
+  defp tag_name(bin, pos) do
+    case bin do
+      <<_::binary-size(^pos), c, _::binary>>
+      when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c in [?_, ?-, ?:] ->
+        tag_name(bin, pos + 1)
 
-  defp name(<<c, rest::binary>>, acc)
-       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c in [?_, ?-, ?:],
-       do: name(rest, [acc, <<c>>])
+      _ ->
+        {String.downcase(binary_part(bin, 0, pos)), binary_part(bin, pos, byte_size(bin) - pos)}
+    end
+  end
 
-  defp name(rest, acc), do: {String.downcase(IO.iodata_to_binary(acc)), rest}
+  defp read_attrs(<<>>, href), do: {href, <<>>}
+  defp read_attrs(<<">", rest::binary>>, href), do: {href, rest}
+  defp read_attrs(<<"/", ">", rest::binary>>, href), do: {href, rest}
 
-  defp attributes(<<>>, href), do: {href, <<>>}
-  defp attributes(<<">", rest::binary>>, href), do: {href, rest}
-  defp attributes(<<"/", ">", rest::binary>>, href), do: {href, rest}
+  defp read_attrs(<<c, rest::binary>>, href) when c in [?\s, ?\t, ?\n, ?\r, ?/],
+    do: read_attrs(rest, href)
 
-  defp attributes(<<c, rest::binary>>, href) when c in [?\s, ?\t, ?\n, ?\r],
-    do: attributes(rest, href)
-
-  defp attributes(rest, href) do
-    {name, rest} = attribute_name(rest, [])
+  defp read_attrs(rest, href) do
+    {attr, rest} = attr_name(rest, 0)
 
     case skip_space(rest) do
       <<"=", rest::binary>> ->
-        {value, rest} = rest |> skip_space() |> attribute_value()
-        attributes(rest, if(name == "href", do: value, else: href))
+        {value, rest} = rest |> skip_space() |> attr_value()
+        read_attrs(rest, if(attr == "href", do: value, else: href))
 
       rest ->
-        attributes(rest, href)
+        read_attrs(rest, href)
     end
   end
 
-  defp attribute_name(<<c, rest::binary>>, acc) when c in [?\s, ?\t, ?\n, ?\r, ?=, ?/, ?>],
-    do: {IO.iodata_to_binary(acc), <<c, rest::binary>>}
+  defp attr_name(bin, pos) do
+    case bin do
+      <<_::binary-size(^pos), c, _::binary>>
+      when c not in [?\s, ?\t, ?\n, ?\r, ?=, ?/, ?>] ->
+        attr_name(bin, pos + 1)
 
-  defp attribute_name(<<c, rest::binary>>, acc), do: attribute_name(rest, [acc, <<c>>])
-  defp attribute_name(<<>>, acc), do: {IO.iodata_to_binary(acc), <<>>}
+      _ ->
+        {String.downcase(binary_part(bin, 0, pos)), binary_part(bin, pos, byte_size(bin) - pos)}
+    end
+  end
 
   defp skip_space(<<c, rest::binary>>) when c in [?\s, ?\t, ?\n, ?\r], do: skip_space(rest)
   defp skip_space(rest), do: rest
 
-  defp attribute_value(<<quote, rest::binary>>) when quote in [?", ?'] do
+  defp attr_value(<<quote, rest::binary>>) when quote in [?", ?'] do
     case :binary.match(rest, <<quote>>) do
       :nomatch ->
         {rest, <<>>}
@@ -160,52 +157,23 @@ defmodule Helyx.Tool.WebFetch.Text do
     end
   end
 
-  defp attribute_value(rest) do
+  defp attr_value(rest) do
     case :binary.match(rest, [">", " ", "\t", "\n", "\r"]) do
       :nomatch -> {rest, <<>>}
-      {pos, _length} -> {binary_part(rest, 0, pos), binary_part(rest, pos, byte_size(rest) - pos)}
+      {pos, _len} -> {binary_part(rest, 0, pos), binary_part(rest, pos, byte_size(rest) - pos)}
     end
   end
 
   defp decode(text) do
-    if :binary.match(text, "&") == :nomatch, do: text, else: decode(text, [])
+    if :binary.match(text, "&") == :nomatch,
+      do: text,
+      else: Regex.replace(@entity, text, fn whole, name -> entity_char(name) || whole end)
   end
 
-  defp decode(<<>>, acc), do: Enum.reverse(acc)
-
-  defp decode(text, acc) do
-    case :binary.match(text, "&") do
-      :nomatch ->
-        Enum.reverse([text | acc])
-
-      {pos, 1} ->
-        prefix = binary_part(text, 0, pos)
-        rest = binary_part(text, pos, byte_size(text) - pos)
-        {value, rest} = entity(rest)
-        decode(rest, [value, prefix | acc])
-    end
-  end
-
-  defp entity(<<"&", rest::binary>>) do
-    case :binary.match(rest, ";", scope: {0, min(byte_size(rest), @entity_bytes)}) do
-      :nomatch ->
-        {"&", rest}
-
-      {pos, 1} ->
-        name = binary_part(rest, 0, pos)
-        after_semi = binary_part(rest, pos + 1, byte_size(rest) - pos - 1)
-
-        case char(name) do
-          nil -> {"&" <> name <> ";", after_semi}
-          char -> {char, after_semi}
-        end
-    end
-  end
-
-  defp char("#x" <> hex), do: code(hex, 16)
-  defp char("#X" <> hex), do: code(hex, 16)
-  defp char("#" <> decimal), do: code(decimal, 10)
-  defp char(name), do: Map.get(@named, name)
+  defp entity_char("#x" <> hex), do: code(hex, 16)
+  defp entity_char("#X" <> hex), do: code(hex, 16)
+  defp entity_char("#" <> decimal), do: code(decimal, 10)
+  defp entity_char(name), do: Map.get(@named, name)
 
   defp code(digits, base) do
     case Integer.parse(digits, base) do
@@ -220,17 +188,8 @@ defmodule Helyx.Tool.WebFetch.Text do
   defp tidy(text) do
     text
     |> String.split("\n")
-    |> Enum.map(&line/1)
-    |> collapse([], true)
-    |> Enum.drop_while(&(&1 == ""))
-    |> Enum.reverse()
-    |> Enum.join("\n")
+    |> Enum.map_join("\n", &(&1 |> String.replace(@spaces, " ") |> String.trim()))
+    |> String.replace(~r/\n{3,}/, "\n\n")
+    |> String.trim("\n")
   end
-
-  defp line(line), do: line |> String.replace(@spaces, " ") |> String.trim()
-
-  defp collapse([], acc, _blank?), do: acc
-  defp collapse(["" | rest], acc, true), do: collapse(rest, acc, true)
-  defp collapse(["" | rest], acc, false), do: collapse(rest, ["" | acc], true)
-  defp collapse([line | rest], acc, _blank?), do: collapse(rest, [line | acc], false)
 end

@@ -62,11 +62,29 @@ defmodule Helyx.PushTest do
     :ok = stop_supervised!(:first)
     assert [%{device_id: "phone", platform: "android"}] = Push.list(start(ctx, id: :second))
     :ok = stop_supervised!(:second)
+
+    # Legacy persisted webhook URLs are dropped on load so they never reach Expo.
+    legacy = %{
+      "version" => 1,
+      "devices" => [
+        %{
+          "device_id" => "old-hook",
+          "token" => "https://hooks.example/push/abc",
+          "platform" => nil,
+          "registered_at" => "2026-01-01T00:00:00Z"
+        }
+      ]
+    }
+
+    File.write!(path, JSON.encode!(legacy))
+    assert Push.list(start(ctx, id: :third)) == []
+    :ok = stop_supervised!(:third)
+
     File.write!(path, "{nope")
     assert capture_log(fn -> assert Push.list(start(ctx)) == [] end) =~ "is invalid"
   end
 
-  test "notify sends Expo payload, enforces cooldown, skips empty, and posts webhooks", ctx do
+  test "notify sends Expo payload, enforces cooldown, and skips empty", ctx do
     push = start(ctx, cooldown_ms: 60_000)
     assert Push.notify(push, @alert) == {:skip, :no_devices}
     refute_receive {:posted, _, _, _}, 50
@@ -95,15 +113,6 @@ defmodule Helyx.PushTest do
     assert_receive {:posted, _, _, [%{"categoryId" => "turn"}]}
     assert_receive {:posted, _, _, [%{"data" => %{"session_id" => "s2"}}]}
     refute_receive {:posted, _, _, _}, 50
-
-    hook = start(ctx, dir: Path.join(ctx.tmp_dir, "wh"), webhooks: true)
-    assert Push.register(hook, "bad1", "https://hooks.example:99999/push") == {:error, :token}
-    assert Push.register(hook, "bad2", "https://hooks.example:0/push") == {:error, :token}
-    :ok = Push.register(hook, "relay", "https://hooks.example/push/abc")
-    assert [%{token: "https://hooks.example/…"}] = Push.list(hook)
-    assert Push.notify(hook, @alert) == {:ok, 1}
-    assert_receive {:posted, "hooks.example", "/push/abc", %{"title" => "Needs you"} = msg}
-    refute Map.has_key?(msg, "to")
   end
 
   test "delivery drops DeviceNotRegistered and warns on HTTP errors without dropping", ctx do

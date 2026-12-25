@@ -214,8 +214,6 @@ defmodule Helyx.Provider.AntigravityTest do
       ])
 
     core = :"agy_cmd_#{System.unique_integer([:positive])}"
-    Helyx.MCPServer.ensure_table(core)
-    start_supervised!({Helyx.MCPServer, {core, "http://127.0.0.1:0/mcp"}})
     stored = HarnessIO.session_id("s1", ["acp"])
     args = %{"command" => "ls", "title" => "Run ls"}
     call = %Message.ToolCall{id: "c1", name: "execute", arguments: args}
@@ -237,7 +235,7 @@ defmodule Helyx.Provider.AntigravityTest do
                "hint" => "<topic>",
                "source" => "harness"
              }
-           ] = Helyx.MCPServer.commands(core, "antigravity", dir)
+           ] = Helyx.SlashCommands.cached(core, "antigravity", dir)
 
     assert %{"protocolVersion" => 1} = sent(dir, "initialize")
     assert %{"cwd" => ^dir, "mcpServers" => []} = sent(dir, "session/new")

@@ -247,9 +247,9 @@ defmodule Helyx.Tool.Bash do
   end
 
   defp result(port, out, handles, deadline, limit_ms) do
-    case collect(port, out, deadline) do
+    case Helyx.Watchdog.collect(port, out, deadline, &add/2) do
       {:timeout, out} ->
-        out = stop(port, handles, out)
+        out = Helyx.Watchdog.cancel(port, handles, out, &add/2)
 
         {:error,
          render(out) <>
@@ -261,26 +261,6 @@ defmodule Helyx.Tool.Bash do
       {:exit, out, status} ->
         {:ok, render(out) <> "\nExit code: #{status}"}
     end
-  end
-
-  # Drain output concurrently with group release so TERM-trap output is bounded instead of piling up in the mailbox.
-  defp stop(port, handles, out) do
-    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
-    release = Task.async(fn -> release(handles, :cancel, deadline) end)
-
-    out =
-      case collect(port, out, deadline) do
-        {:timeout, out} ->
-          Helyx.Watchdog.close(port)
-          out
-
-        {:exit, out, _status} ->
-          out
-      end
-
-    left = max(deadline - System.monotonic_time(:millisecond), 0)
-    _held = Task.yield(release, left) || Task.shutdown(release, :brutal_kill)
-    out
   end
 
   @doc false
@@ -299,22 +279,6 @@ defmodule Helyx.Tool.Bash do
     ]
 
     IO.iodata_to_binary([for(note <- notes, note, do: note), text])
-  end
-
-  # Check the deadline before receiving so queued port output cannot starve the timeout.
-  defp collect(port, out, deadline) do
-    case deadline - System.monotonic_time(:millisecond) do
-      left when left <= 0 ->
-        {:timeout, out}
-
-      left ->
-        receive do
-          {^port, {:data, data}} -> collect(port, add(out, data), deadline)
-          {^port, {:exit_status, status}} -> {:exit, out, status}
-        after
-          left -> {:timeout, out}
-        end
-    end
   end
 
   @doc false
