@@ -409,7 +409,7 @@ defmodule Helyx.WatchdogTest do
 
       start =
         Task.async(fn ->
-          Process.put(:helyx_hands, hands)
+          Process.put(:helyx_session, hands)
           Watchdog.start(["sh", "-c", "touch #{ran}"], dir, nil, deadline: until)
         end)
 

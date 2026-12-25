@@ -18,6 +18,7 @@ defmodule Helyx.Session.Turn do
     :start,
     :started_ms,
     :inactivity,
+    :active_at,
     modes: %{permission_mode: :full_access, interaction_mode: :default, effort: nil},
     bytes: 0,
     blocks: 0,
@@ -25,7 +26,6 @@ defmodule Helyx.Session.Turn do
     approval_chains: %Helyx.Session.ApprovalChains{},
     owners: %{},
     asks: [],
-    askers: %{},
     held_results: %{},
     helyx_calls: %{}
   ]
@@ -55,13 +55,13 @@ defmodule Helyx.Session.Turn do
           start: non_neg_integer() | nil,
           started_ms: integer() | nil,
           inactivity: reference() | nil,
+          active_at: integer() | nil,
           bytes: non_neg_integer(),
           blocks: non_neg_integer(),
           tool_queue: Helyx.Session.ToolQueue.t(),
           approval_chains: Helyx.Session.ApprovalChains.t(),
           owners: %{String.t() => :tool | :approval},
           asks: [{String.t(), GenServer.from(), Helyx.Session.Snapshot.ask(), pid()}],
-          askers: %{pid() => {reference(), {:tool | :hook, String.t()}}},
           held_results: %{String.t() => [Helyx.UIBlock.t()]},
           helyx_calls: %{String.t() => true}
         }

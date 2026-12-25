@@ -3,54 +3,32 @@ defmodule Helyx.Session.Server.Asks do
 
   import Helyx.Session.Server.Events, only: [emit: 3]
 
-  alias Helyx.Session.{Id, Transcript, Turn}
+  alias Helyx.Session.{Id, Runs, Transcript, Turn}
   alias Helyx.Session.Server.State
 
-  # Send :helyx_go only after registering the Task so asks cannot race ahead of registration.
-  def asker(
-        %State{phase: %{turn: %Turn{id: turn_id} = turn}} = state,
-        turn_id,
-        pid,
-        {_, call_id} = kind
-      ) do
-    if Transcript.answered?(state.transcript, turn.partial, call_id) do
-      go(state, pid)
-    else
-      askers = Map.put(turn.askers, pid, {Process.monitor(pid), kind})
-      go(put_turn(state, askers: askers), pid)
-    end
-  end
-
-  def asker(state, _turn_id, pid, _kind), do: go(state, pid)
-
-  defp go(state, pid) do
-    send(pid, :helyx_go)
-    state
-  end
-
-  # Drop asker before sending :helyx_go so a backgrounded Task cannot ask after started/1 returns.
-  def started(%State{phase: %{turn: %Turn{}}} = state, call_id, pid),
-    do: go(drop_askers(state, fn {_pid, {_ref, kind}} -> kind == {:tool, call_id} end), pid)
-
-  def started(state, _call_id, pid), do: go(state, pid)
-
-  defp caller?(%Turn{} = turn, pid, {kind_name, call_id} = kind) do
+  defp caller?(
+         %State{phase: %{turn: %Turn{} = turn}, runs: runs} = state,
+         pid,
+         {kind_name, call_id} = kind
+       ) do
     running? =
       is_map_key(turn.tool_queue.running, call_id) or
         (kind_name == :hook and is_map_key(turn.approval_chains.running, call_id))
 
-    running? and match?(%{^pid => {_ref, ^kind}}, turn.askers)
+    running? and
+      Runs.asker?(runs, turn.id, pid, kind) and
+      not Transcript.answered?(state.transcript, turn.partial, call_id)
   end
 
   def ask(
-        %State{phase: %{turn: %Turn{} = turn}} = state,
+        %State{phase: %{turn: %Turn{}}} = state,
         {pid, _tag} = from,
         {_kind_name, call_id} = kind,
         tool,
         request
       ) do
     cond do
-      not caller?(turn, pid, kind) ->
+      not caller?(state, pid, kind) ->
         reply(state, from, {:error, :not_running})
 
       Enum.any?(state.subscribers, fn {_pid, entry} -> elem(entry, 3) end) ->
@@ -69,22 +47,9 @@ defmodule Helyx.Session.Server.Asks do
     state
   end
 
-  def down(%State{phase: %{turn: %Turn{askers: askers}}} = state, monitor, pid) do
-    case askers do
-      %{^pid => {^monitor, _kind}} -> {:ok, ended(state, pid)}
-      _other -> :error
-    end
-  end
-
-  def down(_state, _monitor, _pid), do: :error
-
-  def ended(%State{phase: %{turn: %Turn{askers: askers}}} = state, pid)
-      when is_map_key(askers, pid) do
-    {{monitor, _kind}, askers} = Map.pop!(askers, pid)
-    Process.demonitor(monitor, [:flush])
-    state = put_turn(state, askers: askers)
+  def ended(%State{phase: %{turn: %Turn{}}} = state, pid) when is_pid(pid) do
     {ended, rest} = Enum.split_with(asks(state), &(elem(&1, 3) == pid))
-    state |> put_asks(rest) |> end_asks(ended)
+    if ended == [], do: state, else: state |> put_asks(rest) |> end_asks(ended)
   end
 
   def ended(state, _pid), do: state
@@ -112,24 +77,11 @@ defmodule Helyx.Session.Server.Asks do
     for {_id, from, %{call_id: ^call_id}, _pid} <- asks(state),
         do: GenServer.reply(from, {:error, :not_running})
 
-    state |> drop_askers(&of_call?(&1, call_id)) |> call_end(call_id)
-  end
-
-  defp of_call?({_pid, {_ref, {_kind, id}}}, call_id), do: id == call_id
-
-  defp drop_askers(%State{phase: %{turn: %Turn{askers: askers}}} = state, drop?) do
-    {gone, kept} = Map.split_with(askers, drop?)
-    Enum.each(gone, fn {_pid, {monitor, _kind}} -> Process.demonitor(monitor, [:flush]) end)
-    put_turn(state, askers: kept)
+    call_end(state, call_id)
   end
 
   def finish(state) do
     open = asks(state)
-
-    Enum.each(askers(state), fn {_pid, {monitor, _kind}} ->
-      Process.demonitor(monitor, [:flush])
-    end)
-
     state |> put_asks([]) |> end_asks(open)
   end
 
@@ -143,9 +95,6 @@ defmodule Helyx.Session.Server.Asks do
 
   defp asks(%State{phase: %{turn: %Turn{asks: asks}}}), do: asks
   defp asks(_state), do: []
-
-  defp askers(%State{phase: %{turn: %Turn{askers: askers}}}), do: askers
-  defp askers(_state), do: %{}
 
   defp put_asks(state, asks), do: put_turn(state, asks: asks)
 

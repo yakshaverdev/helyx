@@ -42,18 +42,17 @@ defmodule Helyx.Test.ToolRunner do
   end
 
   @doc """
-  The hands of `session` and the Task of its one running tool call. The one
-  place where the tests read the state of the session and of the hands.
+  The session process and the Task of its one running tool call.
   """
-  @spec running_tool(Helyx.Session.t()) :: %{hands: pid(), task: pid()}
+  @spec running_tool(Helyx.Session.t()) :: %{session_pid: pid(), task: pid()}
   def running_tool(session) do
-    hands = :sys.get_state(Helyx.Session.pid(session)).hands
+    pid = Helyx.Session.pid(session)
 
     [task] =
-      for entry <- Map.values(:sys.get_state(hands).tasks),
+      for entry <- Map.values(:sys.get_state(pid).runs.tasks),
           match?({:call, _call_id}, entry.kind),
           do: entry.task.pid
 
-    %{hands: hands, task: task}
+    %{session_pid: pid, task: task}
   end
 end

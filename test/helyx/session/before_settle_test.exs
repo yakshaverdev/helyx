@@ -121,7 +121,10 @@ defmodule Helyx.Session.BeforeSettleTest do
   defp due_chain_behind_hands(session) do
     wait_state(
       session,
-      &match?(%{phase: %{wait: %{hands: hands, settle: {:due, _, _}}}} when hands != nil, &1)
+      &match?(
+        %{phase: %{wait: %{cleanup: cleanup, settle: {:due, _, _}}}} when cleanup != nil,
+        &1
+      )
     )
   end
 
@@ -431,7 +434,11 @@ defmodule Helyx.Session.BeforeSettleTest do
       send(proc2, {:finish, turn2})
       due_chain_behind_hands(s2)
       send(proc2, :stop)
-      wait_state(s2, &match?(%{phase: %{provider: %Helyx.Session.Server.Flow.Dying{}}}, &1))
+
+      wait_state(
+        s2,
+        &match?(%{phase: %{provider: %Helyx.Session.Server.Flow.Provider{status: :dying}}}, &1)
+      )
 
       abort2 = Task.async(fn -> Session.abort(s2) end)
       wait_state(s2, &match?(%{phase: %{wait: %{callers: [_ | _]}}}, &1))
@@ -464,7 +471,7 @@ defmodule Helyx.Session.BeforeSettleTest do
       release = slow_release(proc2, turn2, gate())
 
       send(proc2, {:finish, turn2})
-      wait_state(s2, &match?(%{phase: %{wait: %{hands: hands}}} when hands != nil, &1))
+      wait_state(s2, &match?(%{phase: %{wait: %{cleanup: cleanup}}} when cleanup != nil, &1))
       abort = Task.async(fn -> Session.abort(s2) end)
       wait_state(s2, &match?(%{phase: %{wait: %{callers: [_ | _]}}}, &1))
       send(release, :go)

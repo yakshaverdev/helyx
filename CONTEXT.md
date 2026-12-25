@@ -66,9 +66,9 @@ _Avoid_: state dump, sync
 The notices that a Core sends to a watcher of it: the `Live` of each session at its open and at each change of status or model, and the events of the types that the watcher names (`docs/features/session-feed.md`).
 _Avoid_: subscription, broadcast, observer
 
-**Hands**:
-The local process on the session's node that owns a working directory, runs tools for a session, and hosts the provider process (ADR 0003, ADR 0016 §2).
-_Avoid_: sandbox, executor, worker
+**Runs (`Helyx.Session.Runs`)**:
+The session-owned Task and resource runner inside `Helyx.Session.Server` that runs tool calls, hooks, provider processes, tool sources, and asynchronous handle releases in the session's working directory (replaced the separate `Hands` process in #1142; ADR 0003 superseded, ADR 0004).
+_Avoid_: hands, sandbox, executor, worker
 
 **Device node**:
 A paired companion device connected over the wire that exposes remote tools via `node.invoke`; to Core those tools run as normal `Helyx.Tool` calls while the session and model stay on the server (ADR 0016 §2).
@@ -187,11 +187,11 @@ A plugin that produces assistant messages for a session. It runs in its provider
 _Avoid_: backend, model, LLM, driver
 
 **Provider process**:
-The process in which a provider runs for one session. The hands host it. It lives across turns. It ends when it fails, when the session ends, or when it closes. It closes when it is idle and agrees to close, or when its model is not the model of the session and no turn and no wait runs.
+The linked Task in which a provider runs for one session (`Helyx.Session.Runs`). It lives across turns. It ends when it fails, when the session ends, or when it closes. It closes when it is idle and agrees to close, or when its model is not the model of the session and no turn and no wait runs.
 _Avoid_: provider task, provider worker
 
 **Model provider**:
-A provider that calls a model API. Helyx runs the turn: the hands run the tools, and when each tool call of an answer has a result, Helyx calls the model again. An answer with no tool calls ends the turn, unless the provider holds a steer for the next model call.
+A provider that calls a model API. Helyx runs the turn: the session runs the tools, and when each tool call of an answer has a result, Helyx calls the model again. An answer with no tool calls ends the turn, unless the provider holds a steer for the next model call.
 _Avoid_: API provider, native provider
 
 **Model call**:
@@ -215,7 +215,7 @@ Why an assistant message ended: end turn, tool use, token limit (`max_tokens`), 
 _Avoid_: finish reason
 
 **Helyx tool request**:
-A stream event in which a provider asks the session to run one Helyx tool call on the hands.
+A stream event in which a provider asks the session to run one Helyx tool call.
 _Avoid_: tool callback, remote tool call
 
 **Interrupt**:
@@ -275,5 +275,5 @@ A fact emitted by a session that clients render from. Every event carries the se
 _Avoid_: message, notification, update
 
 **Tool**:
-A plugin that the hands can run on behalf of a session. A tool has a name, a description, and a parameter schema.
+A plugin that a session can run on behalf of a turn. A tool has a name, a description, and a parameter schema.
 _Avoid_: function, action, command, capability

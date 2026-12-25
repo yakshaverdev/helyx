@@ -1,19 +1,11 @@
 defmodule Helyx.Session.Server do
   @moduledoc false
 
-  alias Helyx.Session.{ApprovalChains, Turn}
-  alias Helyx.Session.Server.{Approvals, Asks, Calls, Events, Feed, Flow, IdleStop, Open, Records}
-  alias Helyx.Session.Server.Flow.Up
-  alias Helyx.Session.Server.{Settle, Sources, State, Steering}
-
-  alias Helyx.Session.Server.{
-    Stop,
-    Summary,
-    ToolRuns,
-    TurnInactivity,
-    TurnLoop,
-    Wait
-  }
+  alias Helyx.Session.{Runs, Turn}
+  alias Helyx.Session.Server.{Approvals, Calls, Events, Feed, Flow, IdleStop, Open, Records}
+  alias Helyx.Session.Server.Flow.Provider
+  alias Helyx.Session.Server.{Sources, State, Steering, Stop, Summary, ToolRuns, TurnInactivity}
+  alias Helyx.Session.Server.{TurnLoop, Wait}
 
   use GenServer, restart: :temporary, shutdown: Stop.shutdown_ms()
 
@@ -44,7 +36,23 @@ defmodule Helyx.Session.Server do
 
   defp synced(stop) when elem(stop, 0) == :stop, do: stop
 
-  # Summary call clauses come first because its turn id is no longer the active turn.
+  # Task and release completions come first so refs never collide with TurnLoop messages.
+  defp info({ref, result}, %State{runs: %Runs{tasks: tasks}} = state)
+       when is_map_key(tasks, ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, Runs.task_done(state, ref, result)}
+  end
+
+  defp info({ref, left}, %State{runs: %Runs{releases: releases}} = state)
+       when is_map_key(releases, ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, Runs.release_done(state, ref, left)}
+  end
+
+  defp info({:runs_launch, ref, source, fun}, %State{} = state),
+    do: {:noreply, Runs.launch_server(state, ref, source, fun)}
+
+  # Summary call clauses come before active-turn clauses because summary uses its own id.
   defp info(
          {:provider_ready, pid} = message,
          %State{summary_call: %Summary{pid: pid}} = state
@@ -57,12 +65,6 @@ defmodule Helyx.Session.Server do
 
   defp info({:need_context, id} = message, %State{summary_call: %Summary{id: id}} = state),
     do: {:noreply, Summary.handle(message, state)}
-
-  defp info(
-         {:provider_down, pid, _} = message,
-         %State{summary_call: %Summary{pid: pid}} = state
-       ),
-       do: {:noreply, Summary.handle(message, state)}
 
   defp info(
          {:tool_request, pid, _, _, _} = message,
@@ -78,7 +80,7 @@ defmodule Helyx.Session.Server do
 
   defp info(
          {:provider_activity, pid},
-         %State{phase: %Flow.Live{provider: %Up{pid: pid}}} = state
+         %State{phase: %Flow.Live{provider: %Provider{status: :up, pid: pid}}} = state
        ),
        do: {:noreply, TurnInactivity.touch(state)}
 
@@ -121,62 +123,25 @@ defmodule Helyx.Session.Server do
     do: {:noreply, Approvals.late(state, pid, turn_id, approval_id)}
 
   defp info(
-         {:approval_result, turn_id, call_id, decision},
-         %State{phase: %{turn: %Turn{id: turn_id, approval_chains: chains}}} = state
-       ) do
-    if ApprovalChains.running?(chains, call_id),
-      do: {:noreply, state |> TurnInactivity.touch() |> Approvals.result(call_id, decision)},
-      else: {:noreply, state}
-  end
-
-  defp info({:approval_result, _turn_id, _call_id, _decision}, state), do: {:noreply, state}
-
-  defp info(
          {:resume_id, pid, turn_id, id, cut},
-         %State{phase: %{turn: %Turn{id: turn_id}, provider: %Up{pid: pid}}} = state
+         %State{phase: %{turn: %Turn{id: turn_id}, provider: %Provider{status: :up, pid: pid}}} =
+           state
        ),
        do: {:noreply, state |> TurnInactivity.touch() |> Records.resume_id(turn_id, id, cut)}
 
   defp info(
          {:resume_id, pid, turn_id, id, cut},
-         %State{phase: %Flow.Waiting{wait: %Wait{turn: turn_id}, provider: %Up{pid: pid}}} =
-           state
+         %State{
+           phase: %Flow.Waiting{
+             wait: %Wait{turn: turn_id},
+             provider: %Provider{status: :up, pid: pid}
+           }
+         } = state
        ),
        do: {:noreply, Records.resume_id(state, turn_id, id, cut)}
 
   defp info({:resume_id, _pid, _turn_id, _id, _cut}, state), do: {:noreply, state}
-
-  defp info({:tool_result, turn_id, call_id, {:started, result, pid}}, state),
-    do:
-      info(
-        {:tool_result, turn_id, call_id, result},
-        Asks.started(Steering.started(state), call_id, pid)
-      )
-
-  defp info(
-         {:tool_result, turn_id, call_id, result},
-         %State{phase: %{turn: %Turn{id: turn_id, tool_queue: %{running: running}}}} = state
-       )
-       when is_map_key(running, call_id),
-       do: {:noreply, state |> TurnInactivity.touch() |> ToolRuns.result(call_id, result)}
-
-  defp info({:background_end, message}, state),
-    do: {:noreply, state |> Steering.push_end(message) |> TurnLoop.settle()}
-
-  defp info({:tool_result, _turn_id, _call_id, _result}, state), do: {:noreply, state}
   defp info({:stream_event, _turn_id, _event}, state), do: {:noreply, state}
-
-  defp info({:asker, turn_id, pid, kind}, state),
-    do: {:noreply, Asks.asker(state, turn_id, pid, kind)}
-
-  defp info({:hook_answer, turn_id, record}, state),
-    do: {:noreply, state |> Records.hook(turn_id, record) |> Asks.ended(record.pid)}
-
-  defp info({:settle_answer, ref, answer}, state),
-    do: {:noreply, Settle.answer(state, ref, answer)}
-
-  defp info({:source, pid, plugin}, state), do: {:noreply, Sources.started(state, pid, plugin)}
-  defp info({:source_down, pid}, state), do: {:noreply, Sources.down(state, pid)}
 
   defp info({:timeout, _timer, {:deferred, ref}}, state),
     do: {:noreply, Sources.timeout(state, ref)}
@@ -196,35 +161,46 @@ defmodule Helyx.Session.Server do
   defp info({:ack, pid, seq}, state), do: {:noreply, Events.ack(state, pid, seq)}
 
   defp info(
+         {:DOWN, ref, :process, _pid, reason},
+         %State{runs: %Runs{tasks: tasks}} = state
+       )
+       when is_map_key(tasks, ref),
+       do: {:noreply, Runs.task_done(state, ref, {:exit, reason})}
+
+  defp info(
+         {:DOWN, ref, :process, _pid, _reason},
+         %State{runs: %Runs{releases: releases}} = state
+       )
+       when is_map_key(releases, ref),
+       do: {:noreply, Runs.release_crashed(state, ref)}
+
+  defp info(
          {:DOWN, ref, :process, pid, _reason} = message,
          %State{subscribers: subscribers} = state
        ) do
     case subscribers do
       %{^pid => {^ref, _, _, _, _}} -> {:noreply, Events.subscriber_down(state, pid)}
-      _other -> non_subscriber_down(message, ref, pid, state)
+      _other -> {:noreply, TurnLoop.handle(message, state)}
     end
   end
 
-  # Stop on linked exits so a session never outlives its Registry entry.
-  defp info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
+  # Ignore EXIT signals from Tasks we spawned (handled via reply/:DOWN); stop on any other exit
+  # (parent supervisor, Registry partition, or external shutdown signal).
+  defp info({:EXIT, pid, reason}, %State{runs: runs} = state) do
+    if Runs.task_exit?(runs, pid),
+      do: {:noreply, Runs.drop_exit(state, pid)},
+      else: {:stop, reason, state}
+  end
 
   defp info({:helyx_sync, watcher}, state), do: {:noreply, Feed.reply(state, watcher)}
 
   defp info(message, state), do: {:noreply, TurnLoop.handle(message, state)}
 
-  defp non_subscriber_down(message, ref, pid, state) do
-    case Asks.down(state, ref, pid) do
-      {:ok, state} -> {:noreply, state}
-      :error -> {:noreply, TurnLoop.handle(message, state)}
-    end
-  end
-
-  # Hands must finish before session terminates; release Tasks run under task_supervisor,
-  # which Core stops after sessions.
+  # Releases run under task_supervisor, which Core stops after sessions.
   @impl true
   def terminate(_reason, state), do: stop(state)
 
-  defp stop(%State{hands: nil}), do: :ok
+  defp stop(%State{runs: nil}), do: :ok
 
   defp stop(state) do
     report = Stop.run(state)

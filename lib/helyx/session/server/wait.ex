@@ -4,14 +4,15 @@ defmodule Helyx.Session.Server.Wait do
   require Logger
 
   import Helyx.Session.Server.State, only: [ask: 4]
-  import Helyx.Session.Server.Events, only: [emit: 3, emit: 4]
+  import Helyx.Session.Server.Events, only: [emit: 4]
 
-  alias Helyx.Session.{Hands, ProviderRequest, Turn}
+  alias Helyx.Session.{ProviderRequest, Runs, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Flow, Records, Settle, State, Steering}
+  alias Helyx.Session.Server.Flow.Provider
   alias Helyx.Session.Server.{Summary, ToolRuns, TurnInactivity}
 
   defstruct [
-    :hands,
+    :cleanup,
     :reply,
     :turn,
     :running,
@@ -19,8 +20,15 @@ defmodule Helyx.Session.Server.Wait do
     callers: []
   ]
 
+  @type cleanup :: %{
+          turn_id: String.t(),
+          scope: :foreground | :all,
+          revoked_ids: [String.t()],
+          error: {:error, String.t()} | nil
+        }
+
   @type t :: %__MODULE__{
-          hands: :gen_server.request_id() | nil,
+          cleanup: cleanup() | nil,
           reply: reference() | nil,
           turn: String.t() | nil,
           running:
@@ -54,30 +62,64 @@ defmodule Helyx.Session.Server.Wait do
     state = Steering.end_turn(state, turn.id, done?)
 
     state =
-      if match?(%Flow.Up{}, provider),
+      if match?(%Provider{status: :up}, provider),
         do: state |> Approvals.end_turn(turn) |> ToolRuns.end_turn(turn),
         else: state
 
     running? = turn.tool_queue.running != %{}
     data = end_data(outcome)
-    state = if running?, do: state, else: emit(state, :turn_end, data)
     chains? = turn.approval_chains.running != %{}
-
-    hands = end_hands(state.hands, turn.id, done?, running? or chains?)
-
     wait = if outcome == :aborted, do: interrupt(state, phase, provider), else: %__MODULE__{}
 
-    running = if running?, do: %{data: data, started_ms: turn.started_ms}
-    wait = %{wait | hands: hands, turn: turn.id, running: running}
+    {cleanup, revoked_ids, state} = end_runs(state, turn.id, done?, running? or chains?)
 
-    Settle.finish(%{state | phase: %Flow.Waiting{wait: wait, provider: provider}}, turn, outcome)
+    {running, state} =
+      if running? and cleanup != nil do
+        {%{data: data, started_ms: turn.started_ms}, state}
+      else
+        {nil, emit(state, turn.id, :turn_end, data)}
+      end
+
+    wait = %{wait | cleanup: cleanup, turn: turn.id, running: running}
+    state = %{state | phase: %Flow.Waiting{wait: wait, provider: provider}}
+    state = if revoked_ids == [], do: state, else: Steering.revoked(state, revoked_ids)
+
+    Settle.finish(state, turn, outcome)
   end
 
-  defp end_hands(hands, turn_id, false, _busy?), do: Hands.request_revoke(hands, turn_id)
-  defp end_hands(hands, turn_id, true, true), do: Hands.request_cancel(hands, turn_id)
-  defp end_hands(_hands, _turn_id, true, false), do: nil
+  defp end_runs(state, turn_id, false, _busy?) do
+    {ids, releasing?, state} = Runs.revoke(state, turn_id)
 
-  # Keep turn visible in snapshots while turn_end waits for hands cleanup.
+    if releasing?,
+      do: {%{turn_id: turn_id, scope: :all, revoked_ids: ids, error: nil}, [], state},
+      else: {nil, ids, state}
+  end
+
+  defp end_runs(state, turn_id, true, true) do
+    {releasing?, state} = Runs.cancel(state, turn_id)
+
+    if releasing?,
+      do: {%{turn_id: turn_id, scope: :foreground, revoked_ids: [], error: nil}, [], state},
+      else: {nil, [], state}
+  end
+
+  defp end_runs(state, _turn_id, true, false), do: {nil, [], state}
+
+  @spec revoke_in_wait(State.t()) :: State.t()
+  def revoke_in_wait(
+        %State{phase: %Flow.Waiting{wait: %__MODULE__{turn: turn_id} = wait} = phase} = state
+      ) do
+    {ids, releasing?, state} = Runs.revoke(state, turn_id)
+
+    if releasing? do
+      cleanup = %{turn_id: turn_id, scope: :all, revoked_ids: ids, error: nil}
+      %{state | phase: %{phase | wait: %{wait | cleanup: cleanup}}}
+    else
+      if ids == [], do: state, else: Steering.revoked(state, ids)
+    end
+  end
+
+  # Keep turn visible in snapshots while turn_end waits for release cleanup.
   @spec snapshot_turn(:idle | t()) :: Helyx.Session.Snapshot.turn() | nil
   def snapshot_turn(%__MODULE__{turn: id, running: %{started_ms: started}}),
     do: %{id: id, partial: nil, elapsed_ms: Turn.elapsed_ms(started)}
@@ -88,10 +130,10 @@ defmodule Helyx.Session.Server.Wait do
   defp end_data(:aborted), do: %{outcome: :aborted}
   defp end_data({:error, text}), do: %{outcome: :error, error: text}
 
-  defp interrupt(state, %Flow.Sending{turn: %Turn{id: id}}, %Flow.Up{pid: pid}),
+  defp interrupt(state, %Flow.Sending{turn: %Turn{id: id}}, %Provider{status: :up, pid: pid}),
     do: %__MODULE__{reply: ask(state, pid, {:interrupt, id}, :reply)}
 
-  defp interrupt(state, %Flow.Live{turn: %Turn{id: id}}, %Flow.Up{pid: pid}),
+  defp interrupt(state, %Flow.Live{turn: %Turn{id: id}}, %Provider{status: :up, pid: pid}),
     do: %__MODULE__{reply: ask(state, pid, {:interrupt, id}, :reply)}
 
   defp interrupt(_state, _phase, _provider), do: %__MODULE__{}
@@ -99,7 +141,7 @@ defmodule Helyx.Session.Server.Wait do
   defp kill_prepare(%Turn{prepare: nil}), do: :ok
   defp kill_prepare(%Turn{prepare: {_ref, pid, _messages}}), do: Process.exit(pid, :kill)
 
-  # Mark provider Dying when reply triggers stop so Wait holds until :provider_down.
+  # Mark provider dying when reply triggers stop so Wait holds until :provider_down.
   @spec answered(State.t(), atom(), term()) :: State.t()
   def answered(%State{phase: %Flow.Waiting{wait: wait} = phase} = state, kind, reply) do
     state = %{state | phase: %{phase | wait: %{wait | reply: nil}}}
@@ -109,22 +151,22 @@ defmodule Helyx.Session.Server.Wait do
       else: state
   end
 
-  def cleanup(
-        %State{phase: %Flow.Waiting{wait: %__MODULE__{hands: request} = wait} = phase} = state,
-        message
+  @spec cleanup_done(State.t()) :: State.t()
+  def cleanup_done(
+        %State{phase: %Flow.Waiting{wait: %__MODULE__{cleanup: cleanup} = wait} = phase} = state
       ) do
-    {:reply, result} = :gen_server.check_response(message, request)
     state = if wait.running, do: emit(state, wait.turn, :turn_end, wait.running.data), else: state
-    state = revoke(result, state)
-    %{cleanup_notice(result, state) | phase: %{phase | wait: %{wait | hands: nil, running: nil}}}
+
+    state =
+      if cleanup.revoked_ids == [],
+        do: state,
+        else: Steering.revoked(state, cleanup.revoked_ids)
+
+    state = cleanup_notice(cleanup.error, state)
+    %{state | phase: %{phase | wait: %{wait | cleanup: nil, running: nil}}}
   end
 
-  defp revoke({:revoked, ids, _error}, state), do: Steering.revoked(state, ids)
-  defp revoke(_result, state), do: state
-
-  defp cleanup_notice(:ok, state), do: state
-  defp cleanup_notice({:revoked, _ids, nil}, state), do: state
-  defp cleanup_notice({:revoked, _ids, error}, state), do: cleanup_notice(error, state)
+  defp cleanup_notice(nil, state), do: state
 
   defp cleanup_notice({:error, reason}, state) do
     Logger.warning("abort cleanup failed: " <> reason)

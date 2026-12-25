@@ -9,10 +9,6 @@ defmodule Helyx.Session.Server.Records do
   alias Helyx.Session.{HookEntry, Id, Transcript, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Settle, State, UIBlocks}
 
-  # Retry backoff sleeps on transient store-restart exits (one immediate retry,
-  # then 20/50/100 ms waits). Individual Store GenServer calls use the Store's own timeout.
-  @retry_waits [20, 50, 100]
-
   def append_user(state, %Message{role: :user, id: id} = user) do
     state =
       case state.phase do
@@ -229,7 +225,12 @@ defmodule Helyx.Session.Server.Records do
     %{state | transcript: state.transcript ++ [message]}
   end
 
-  defp persist(%State{save: {:saving, handle}} = state, append) do
+  # Retry only confirmed :noproc exits (Store restarting; call never reached it).
+  @noproc_waits [20, 50, 100]
+
+  defp persist(state, append, waits \\ @noproc_waits)
+
+  defp persist(%State{save: {:saving, handle}} = state, append, waits) do
     case append.(handle) do
       {:ok, handle} ->
         %{state | save: {:saving, handle}}
@@ -238,44 +239,22 @@ defmodule Helyx.Session.Server.Records do
         stop_saving(state, stop_cause(reason), Helyx.Reason.text(reason))
     end
   catch
-    :exit, _reason ->
-      retry_after_exit(state, handle, append, @retry_waits)
-  end
-
-  defp persist(state, _append), do: state
-
-  defp retry_after_exit(state, handle, append, waits) do
-    case append.(handle) do
-      {:ok, updated} ->
-        %{state | save: {:saving, updated}}
-
-      {:error, reason} ->
-        stop_saving(state, stop_cause(reason), Helyx.Reason.text(reason))
-    end
-  catch
-    :exit, reason ->
-      handle_retry_exit(state, handle, append, reason, waits)
-  end
-
-  defp handle_retry_exit(state, handle, append, reason, [wait_ms | rest]) do
-    if transient_exit?(reason) do
+    :exit, {:noproc, {GenServer, :call, _}} when waits != [] ->
+      [wait_ms | rest] = waits
       Process.sleep(wait_ms)
-      retry_after_exit(state, handle, append, rest)
-    else
-      stop_saving(state, "the session store could not be written", Helyx.Reason.text(reason))
-    end
+      persist(state, append, rest)
+
+    :exit, reason ->
+      stop_saving(state, "the session store could not be written", exit_summary(reason))
   end
 
-  defp handle_retry_exit(state, _handle, _append, reason, []) do
-    stop_saving(state, "the session store could not be written", Helyx.Reason.text(reason))
-  end
+  defp persist(state, _append, _waits), do: state
 
-  defp transient_exit?({reason, {GenServer, :call, _}}), do: transient_exit?(reason)
-  defp transient_exit?({:shutdown, _}), do: true
-  defp transient_exit?(:noproc), do: true
-  defp transient_exit?(:normal), do: true
-  defp transient_exit?(:shutdown), do: true
-  defp transient_exit?(_reason), do: false
+  # Never log GenServer.call arguments (they carry prompt/message payloads).
+  defp exit_summary({reason, {GenServer, :call, _}}), do: exit_summary(reason)
+  defp exit_summary({tag, _}) when is_atom(tag), do: inspect(tag)
+  defp exit_summary(reason) when is_atom(reason), do: inspect(reason)
+  defp exit_summary(_reason), do: "exit"
 
   defp stop_cause(:not_found), do: "the session was removed from the store"
   defp stop_cause(_reason), do: "the session store could not be written"
@@ -284,7 +263,7 @@ defmodule Helyx.Session.Server.Records do
   defp stop_saving(%State{} = state, cause, detail) do
     Logger.warning("#{cause}, persistence off: #{detail}")
     text = cause <> "; the rest of this session is not saved"
-    state = %{state | save: {:stopped, length(state.transcript)}}
+    state = %{state | save: :stopped}
     emit(state, turn_id(state.phase), :notice, %{text: text})
   end
 

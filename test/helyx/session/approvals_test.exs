@@ -288,7 +288,7 @@ defmodule Helyx.Session.ApprovalsTest do
     send(pid, {:finish, turn_id2})
     wait_until(fn -> queued?(spid, &match?({:stream_end, ^turn_id2, _}, &1)) end)
     send(hook, :go)
-    wait_until(fn -> queued?(spid, &match?({:approval_result, ^turn_id2, "i1", :allow}, &1)) end)
+    wait_until(fn -> queued?(spid, &match?({_ref, {:answer, :allow}}, &1)) end)
     :ok = :sys.resume(spid)
     assert {:approval, ^turn_id2, "1", {:deny, _reason}} = next_request(pid, [:approval])
     refute_receive {:conn, :approval, ^pid, _}, @load_ms
@@ -300,16 +300,16 @@ defmodule Helyx.Session.ApprovalsTest do
     test = self()
 
     script(core, fn _ ->
-      send(test, {:hands, Process.get(:helyx_hands)})
+      send(test, {:session_pid, Process.get(:helyx_session)})
       Process.sleep(:infinity)
     end)
 
     {_session, pid, turn_id, _ref} = turn(core)
     events(pid, turn_id, [{:tool_call, @call}, {:approval, "0", "i1"}])
-    assert_receive {:hands, hands}
+    assert_receive {:session_pid, session_pid}
 
     [chain] =
-      for {_ref, %{task: task, kind: {:approval, "i1"}}} <- :sys.get_state(hands).tasks,
+      for {_ref, %{task: task, kind: {:approval, "i1"}}} <- :sys.get_state(session_pid).runs.tasks,
           do: task.pid
 
     Process.exit(chain, :crash)

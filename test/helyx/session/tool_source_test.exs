@@ -6,7 +6,7 @@ defmodule Helyx.Session.ToolSourceTest do
   import Helyx.Test.Events
 
   import Helyx.Test.SessionCase,
-    only: [await: 2, final_text: 1, mailbox: 1, start_core: 1, start_core: 2, stop_session: 2]
+    only: [start_core: 1, start_core: 2, stop_session: 2]
 
   import Helyx.Test.SourceCase
 
@@ -39,7 +39,6 @@ defmodule Helyx.Session.ToolSourceTest do
     stop_session(session, &GenServer.stop/1)
   end
 
-  defp hands(session), do: :sys.get_state(Session.pid(session)).hands
   defp announce(src, groups), do: in_source(src, fn -> Helyx.Tool.announce(groups) end)
   defp put_tools(src, group, val), do: in_source(src, fn -> Helyx.Tool.put_tools(group, val) end)
   defp launch_now(src, fun), do: in_source(src, fn -> Helyx.Tool.launch(fun) end)
@@ -61,7 +60,7 @@ defmodule Helyx.Session.ToolSourceTest do
     {ref, pid}
   end
 
-  # Blocks the hands inside a slow release and returns `{ref, blocker, release_pid}`.
+  # Starts a slow release and returns `{ref, blocker, release_pid}`.
   defp hold_release(src) do
     {ref, blocker} = launch(src, {:block, self(), :slow})
     Process.exit(blocker, :kill)
@@ -69,14 +68,8 @@ defmodule Helyx.Session.ToolSourceTest do
     {ref, blocker, release}
   end
 
-  defp finish_blocked_call(session, release) do
-    :ok = Session.prompt(session, "go")
-    hands = hands(session)
-    has_run? = fn -> Enum.any?(mailbox(hands), &match?({:"$gen_cast", {:run, _, _, _}}, &1)) end
-    await(has_run?, "hands to queue :run")
-    send(release, :go)
-    final_text(collect_until(:turn_end))
-  end
+  defp tool_modules(session),
+    do: Helyx.Session.ToolRegistry.modules(:sys.get_state(Session.pid(session)).registry)
 
   defp two_sources_core do
     core = start_core([Helyx.Test.Provider, Source, OtherSource])
@@ -175,7 +168,7 @@ defmodule Helyx.Session.ToolSourceTest do
     assert notice() =~ "tool group a: 1 tools were left out: shared: the name is taken"
     assert notice() =~ "tool group b: 2 tools were left out"
     # `upcase` is still the fixed tool, and `shared` the tool of group a.
-    tools = :sys.get_state(hands(session)).tools
+    tools = tool_modules(session)
     assert tools["upcase"] == Helyx.Test.Tool.Upcase
     assert tools["shared"] == Source and map_size(tools) == 2
   end
@@ -291,7 +284,7 @@ defmodule Helyx.Session.ToolSourceTest do
     assert :ok = put_tools(src, "g", {:ok, [entry("g__two")]})
     assert :ok = put_tools(src, "g", :starting)
     assert turn_text(session) == "upcase"
-    assert map_size(:sys.get_state(hands(session)).tools) == 1
+    assert map_size(tool_modules(session)) == 1
   end
 
   test "a source crash removes its groups and releases its handles", %{core: core} do
@@ -332,41 +325,41 @@ defmodule Helyx.Session.ToolSourceTest do
     assert_receive {:source_got, ^src, {^over_ref, {:error, :too_many_tasks}}}
   end
 
-  test "hands release runs off-source, gates replies, and drops dead launches", %{core: core} do
+  test "async release runs off-source, keeps session responsive, and drops dead launches",
+       %{core: core} do
     {session, src, sub_ref} = start(core)
     {blocker_ref, blocker, release} = hold_release(src)
-    # The hands release in their own process; the source sees the link exit at
-    # once, stays free, and gets :released only after the release finishes.
+    # Release runs asynchronously; the source sees the link exit at once, stays
+    # responsive, can launch another Task, and gets :released only after release finishes.
     assert_receive {:source_got, ^src, {:EXIT, ^blocker, :killed}}
     refute_received {:source_got, ^src, {^blocker_ref, :released, _}}
 
     ref = launch_now(src, fn -> Process.sleep(:infinity) end)
     assert in_source(src, fn -> :pong end) == :pong
-    refute_received {:source_got, ^src, {^ref, _}}
+    assert_receive {:source_got, ^src, {^ref, {:ok, late}}}
 
     send(release, :go)
     assert_receive {:released, :slow, :deliver}
     assert_receive {:source_got, ^src, {^blocker_ref, :released, :ok}}
-    assert_receive {:source_got, ^src, {^ref, {:ok, late}}}
 
-    # A late Task that the source kills goes, and its release follows.
+    # A Task that the source kills goes, and its release follows.
     in_source(src, fn -> Process.exit(late, :kill) end)
     assert_receive {:source_got, ^src, {^ref, :released, :ok}}
     refute Process.alive?(late)
     stop(session, sub_ref)
 
-    # A launch whose source ended before the hands took it runs nothing.
-    {_session, src, _ref} = start(core)
-    {_ref, _blocker, release} = hold_release(src)
+    # A launch whose source ended before the session took it runs nothing.
+    {session2, src, _ref} = start(core)
+    pid2 = Session.pid(session2)
     test = self()
+    :ok = :sys.suspend(pid2)
     launch_now(src, fn -> send(test, :ran) end)
     Process.exit(src, :kill)
-    send(release, :go)
-    assert_receive {:released, :slow, :deliver}
+    :ok = :sys.resume(pid2)
     refute_receive :ran, 200
   end
 
-  test "source exits end blocked Tasks and trap signals until hands kill", %{core: core} do
+  test "source exits end blocked Tasks and trap signals until session kill", %{core: core} do
     for {label, reason} <- [kill: :killed, return: :shutdown, exit_normal: :shutdown] do
       {session, src, ref} = start(core)
       {_ref, server} = launch(src, {:test, self(), label})
@@ -380,13 +373,13 @@ defmodule Helyx.Session.ToolSourceTest do
       stop(session, ref)
     end
 
-    # A non-kill exit signal reaches the source as a message; killing hands ends it.
+    # A non-kill exit signal reaches the source as a message; killing session ends it.
     {session, src, _ref} = start(core)
     Process.exit(src, {:shutdown, :elsewhere})
     assert_receive {:source_got, ^src, {:EXIT, _pid, {:shutdown, :elsewhere}}}
     assert Process.alive?(src)
     monitor = Process.monitor(src)
-    Process.exit(hands(session), :kill)
+    Process.exit(Session.pid(session), :kill)
     assert_receive {:DOWN, ^monitor, :process, ^src, :killed}
   end
 
@@ -492,7 +485,7 @@ defmodule Helyx.Session.ToolSourceTest do
   test "startup runs check/0, skips explicit tools, and sets nil source", %{core: core} do
     # A session that names its tools opens no source.
     {:ok, session} = Session.start(core, model: "test/tools", tools: ["upcase"])
-    tasks = :sys.get_state(hands(session)).tasks
+    tasks = :sys.get_state(Session.pid(session)).runs.tasks
     refute Enum.any?(tasks, fn {_ref, entry} -> match?({:source, _plugin}, entry.kind) end)
     refute_received {:source_up, _, _}
 
@@ -509,48 +502,42 @@ defmodule Helyx.Session.ToolSourceTest do
     assert turn_text(fixed_session) == "nil"
   end
 
-  test "calls taken after a source ends return unknown even after a tool map", %{core: core} do
+  test "calls taken after a source ends return unknown even while source releases", %{core: core} do
     {session, src, ref} = start(core, model: "test/call.g__echo")
     assert :ok = put(src, "g", [entry("g__echo")])
-    # The provider process runs before the hands are held: the hands start it.
     ran = "ran g__echo from #{inspect(src)}"
     assert turn_text(session) == ran
 
-    # The hands release in their own process; the end of the source and the
-    # call wait behind it, in that order.
-    {_ref, _blocker, release} = hold_release(src)
+    # Hold a slow release on the source itself so its tools stay in registry until release ends;
+    # lookup_tool still sees the source task is gone and refuses calls immediately.
+    test = self()
+    in_source(src, fn -> Helyx.Tool.hold({:block, test, :slow}) end)
     monitor = Process.monitor(src)
     Process.exit(src, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^src, :killed}
-    src_hands = hands(session)
+    assert_receive {:releasing, :slow, release}
 
-    await(
-      fn -> Enum.any?(mailbox(src_hands), &match?({:DOWN, _, :process, ^src, :killed}, &1)) end,
-      "hands to queue :DOWN"
-    )
-
-    assert finish_blocked_call(session, release) == "#{ran}|unknown tool: g__echo"
+    assert turn_text(session) == "#{ran}|unknown tool: g__echo"
+    send(release, :go)
     assert_receive {:released, :slow, :deliver}
     stop(session, ref)
 
-    # A tool map that still names a source that ended runs none of its tools.
+    # A second source updating its tools does not revive a dead source's tools.
     {session, a, b, _ref} = start_two(two_sources_core(), "test/call.a__echo")
     assert :ok = put(a, "a", [entry("a__echo")])
     ran_a = "ran a__echo from #{inspect(a)}"
     assert turn_text(session) == ran_a
-    {_ref, _blocker, release} = hold_release(b)
+    test = self()
+    in_source(a, fn -> Helyx.Tool.hold({:block, test, :slow}) end)
     monitor = Process.monitor(a)
     Process.exit(a, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^a, :killed}
-    two_hands = hands(session)
-
-    await(
-      fn -> Enum.any?(mailbox(two_hands), &match?({:DOWN, _, :process, ^a, :killed}, &1)) end,
-      "hands to queue :DOWN"
-    )
+    assert_receive {:releasing, :slow, release}
 
     assert :ok = put(b, "b", [entry("b__one")])
-    assert finish_blocked_call(session, release) == "#{ran_a}|unknown tool: a__echo"
+    assert turn_text(session) == "#{ran_a}|unknown tool: a__echo"
+    send(release, :go)
+    assert_receive {:released, :slow, :deliver}
   end
 
   test "64-group cap spans sources and left-out notices keep whole names in 2,000 bytes" do

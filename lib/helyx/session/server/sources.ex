@@ -1,19 +1,16 @@
 defmodule Helyx.Session.Server.Sources do
   @moduledoc false
 
-  alias Helyx.Session.Hands
+  alias Helyx.Session.{Runs, ToolRegistry}
   alias Helyx.Session.Server.{Events, Records, State}
-  alias Helyx.Session.ToolRegistry
 
   def start(%State{} = state) do
     info = %{core: state.core, session_id: state.id, cwd: state.cwd}
-    Enum.each(state.registry.sources, &Hands.Sources.start(state.hands, &1, info))
-    state
-  end
 
-  def started(%State{} = state, pid, plugin) do
-    send(pid, :helyx_go)
-    %{state | sources: Map.put(state.sources, pid, plugin)}
+    Enum.reduce(state.registry.sources, state, fn plugin, state ->
+      {pid, state} = Runs.start_source(state, plugin, info)
+      %{state | sources: Map.put(state.sources, pid, plugin)}
+    end)
   end
 
   def down(%State{} = state, pid) do
@@ -92,13 +89,8 @@ defmodule Helyx.Session.Server.Sources do
     ToolRegistry.view(state.registry, Enum.sort(pending))
   end
 
-  # Push tool map to hands before waking waiters so contexts never see unregistered tools.
   defp sync(state, registry, notices, turn_id \\ nil) do
     old = state.registry
-
-    if registry.tools != old.tools,
-      do: Hands.Sources.tools(state.hands, ToolRegistry.modules(registry))
-
     state = %{state | registry: registry}
 
     state =

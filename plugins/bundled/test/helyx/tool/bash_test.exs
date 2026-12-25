@@ -257,9 +257,9 @@ defmodule Helyx.Tool.BashTest do
     hands_dir = subdir(dir, "hands")
     session = start_command(core, hands_dir, "echo $$ > pid; exec sleep 30")
     pid = wait_for_pid(Path.join(hands_dir, "pid"))
-    %{hands: hands, task: task} = ToolRunner.running_tool(session)
+    %{session_pid: spid, task: task} = ToolRunner.running_tool(session)
     ref = Process.monitor(task)
-    Process.exit(hands, :kill)
+    Process.exit(spid, :kill)
     assert_receive {:DOWN, ^ref, :process, _, _}
     assert gone_within?(pid)
   end
@@ -470,7 +470,7 @@ defmodule Helyx.Tool.BashTest do
       assert File.exists?(ran)
 
       # Outside hands `Helyx.Tool.background/0` exits after timeout bounds pass.
-      Process.delete(:helyx_hands)
+      Process.delete(:helyx_session)
       ran2 = Path.join(dir, "ran2")
       run_bg = &bash("touch '#{ran2}'", dir, %{"background" => true, "timeout" => &1})
 
@@ -597,27 +597,15 @@ defmodule Helyx.Tool.BashTest do
       assert gone_within?(pid)
 
       revoke_dir = subdir(dir, "revoke")
-      {:ok, tools} = Helyx.Tool.specs(core)
-
-      {:ok, hands} =
-        Helyx.Session.Hands.start_link(
-          core: core,
-          cwd: revoke_dir,
-          background_dir: Path.join(revoke_dir, "background"),
-          session: Helyx.Test.FakeSession.start(),
-          tools: Map.new(tools, fn {tool, spec} -> {spec.name, tool} end)
-        )
-
-      call = bash_call(%{"command" => "echo $$ > pid; sleep 300", "background" => true})
-      :ok = Helyx.Session.Hands.run(hands, "t1", call, %{})
-      assert_receive {:tool_result, "t1", "c", {:started, {:ok, start}, _}}, Events.wait_ms()
-      [_, id] = Regex.run(~r/\A<background id="(\S+)"/, start)
+      {:ok, revoke_sess} = Session.start(core, model: "fake/bg_revoke", cwd: revoke_dir)
+      {:ok, _, _} = Session.subscribe(revoke_sess)
+      bg_call = bash_call(%{"command" => "echo $$ > pid; sleep 300", "background" => true})
+      hang_call = bash_call(%{"command" => "sleep 300"})
+      :ok = Fake.script(core, "bg_revoke", [[bg_call], [hang_call], ["done"]])
+      :ok = Session.prompt(revoke_sess, "go")
       pid = wait_for_pid(Path.join(revoke_dir, "pid"))
-
-      request = Helyx.Session.Hands.request_revoke(hands, "t1")
-      assert {:reply, {:revoked, [^id], nil}} = :gen_server.receive_response(request, :infinity)
+      assert :ok = Session.abort(revoke_sess)
       assert gone_within?(pid)
-      refute_received {:background_end, _}
     end
   end
 end

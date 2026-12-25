@@ -9,12 +9,12 @@ defmodule Helyx.Test.Hands do
 
   def fake(test \\ nil) do
     caller = self()
-    Process.put(:helyx_hands, spawn(fn -> ack(Process.monitor(caller), test, []) end))
+    Process.put(:helyx_session, spawn(fn -> ack(Process.monitor(caller), test, []) end))
     :ok
   end
 
   # The handles that the fake of the caller holds.
-  def held, do: GenServer.call(Process.get(:helyx_hands), :held)
+  def held, do: GenServer.call(Process.get(:helyx_session), :held)
 
   # Asserts that the fake holds `handles`, the handles of the provider
   # state. `started` is the monotonic ms before the step that launched the

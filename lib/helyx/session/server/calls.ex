@@ -2,7 +2,7 @@ defmodule Helyx.Session.Server.Calls do
   @moduledoc false
 
   alias Helyx.{Message, ModelRef}
-  alias Helyx.Session.{History, Input, Turn}
+  alias Helyx.Session.{History, Input, Runs, Turn}
   alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, IdleStop, Records}
   alias Helyx.Session.Server.{Sources, State, TurnLoop}
 
@@ -95,6 +95,27 @@ defmodule Helyx.Session.Server.Calls do
     {:reply, activated, state}
   end
 
+  def handle({:hold, handle}, {pid, _tag}, %State{} = state) do
+    {reply, state} = Runs.hold(state, pid, handle)
+    {:reply, reply, state}
+  end
+
+  def handle({:unhold, handles}, {pid, _tag}, %State{} = state),
+    do: {:reply, :ok, Runs.unhold(state, pid, handles)}
+
+  def handle(:background, {pid, _tag}, %State{} = state) do
+    {reply, state} = Runs.background(state, pid)
+    {:reply, reply, state}
+  end
+
+  def handle({:started, result}, {pid, _tag}, %State{} = state) do
+    {reply, state} = Runs.started(state, pid, result)
+    {:reply, reply, state}
+  end
+
+  def handle({:hook, request}, {pid, _tag} = from, %State{} = state),
+    do: {:noreply, Runs.start_hook(state, from, pid, request)}
+
   def handle(:transcript, _from, %State{} = state),
     do: {:reply, Helyx.Summary.kept(state.transcript, state.summary), state}
 
@@ -151,9 +172,9 @@ defmodule Helyx.Session.Server.Calls do
     end
   end
 
-  defp call_turn(%State{phase: %{turn: %Helyx.Session.Turn{id: id, askers: askers}}}, pid)
-       when is_map_key(askers, pid),
-       do: id
+  defp call_turn(%State{phase: %{turn: %Turn{id: id}}, runs: runs}, pid) do
+    if Runs.turn_task?(runs, id, pid), do: id
+  end
 
   defp call_turn(_state, _pid), do: nil
 

@@ -120,7 +120,7 @@ defmodule Helyx.Session.TurnRecordTest do
     assert final_text(broken_events) == "same"
     assert [_notice] = of_type(broken_events, :notice)
     assert [%{"role" => "user"}] = entries(broken)
-    assert {:stopped, _} = :sys.get_state(Session.pid(broken)).save
+    assert :sys.get_state(Session.pid(broken)).save == :stopped
   end
 
   test "the answer to a context request writes the prompt that it sends", %{tmp_dir: dir} do

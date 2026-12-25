@@ -3,6 +3,7 @@ defmodule Helyx.Session.PersistenceTest do
   # after a resume. Also the UTF-8 check of prompts.
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog, only: [capture_log: 1]
   import Helyx.Test.Events
   import Helyx.Test.SessionCase
 
@@ -267,7 +268,14 @@ defmodule Helyx.Session.PersistenceTest do
     try do
       {^store_name, _pid} = kill_store(core)
       assert Process.whereis(store_name) == nil
-      assert_stops_saving(s2, "during outage", @write_failed, "still during outage")
+
+      log =
+        capture_log(fn ->
+          assert_stops_saving(s2, "secret_during_outage", @write_failed, "still during outage")
+        end)
+
+      assert log =~ ":noproc"
+      refute log =~ "secret_during_outage"
     after
       :ok = :sys.resume(core)
     end

@@ -672,11 +672,18 @@ defmodule Helyx.Test.Tool.Hold do
 
   @impl true
   def run(%{"handles" => handles} = args, _cwd) do
-    Enum.each(handles, &Helyx.Tool.hold/1)
-    with %{"unhold" => gone} <- args, do: Helyx.Tool.unhold(gone)
+    Enum.each(handles, &Helyx.Tool.hold(decode(&1)))
+    with %{"unhold" => gone} <- args, do: Helyx.Tool.unhold(Enum.map(gone, &decode/1))
     Process.sleep(Map.get(args, "ms", 0))
     {:ok, "held"}
   end
+
+  defp decode(%{"slow" => ms}), do: {:slow, ms}
+  defp decode(%{"report" => name}), do: {:report, Process.whereis(String.to_existing_atom(name))}
+  defp decode("raise"), do: :raise
+  defp decode("exit"), do: :exit
+  defp decode("bad"), do: :bad
+  defp decode(other), do: other
 
   @impl true
   def release(handles, mode, _deadline) do
@@ -697,18 +704,6 @@ defmodule Helyx.Test.Tool.Hold do
   defp kept?(_handle), do: false
 end
 
-defmodule Helyx.Test.Tool.HoldTwo do
-  @moduledoc false
-  # A second tool module with the release of the hold tool, so tests can see
-  # one release Task per module.
-  use Helyx.Test.Tool, name: "hold_two", description: "Holds handles."
-
-  @impl true
-  defdelegate run(args, cwd), to: Helyx.Test.Tool.Hold
-  @impl true
-  defdelegate release(handles, mode, deadline), to: Helyx.Test.Tool.Hold
-end
-
 defmodule Helyx.Test.Tool.HoldBare do
   @moduledoc false
   # Holds a handle but has no release/3.
@@ -726,34 +721,34 @@ defmodule Helyx.Test.Tool.Background do
   # A background run with no OS resource: it takes a place, holds the
   # handles in "handles" (the release of the hold tool), answers
   # "started <path>", then waits for the gate in "gate" and returns its
-  # "done". With "start" it answers that text; with "unplaced" it gives
-  # a start answer with no place; with "unstarted" it waits for the gate
-  # between its place and its start answer; with "gated_start" it waits
-  # for the gate there too, then answers; with "twice" it takes its place
-  # with two calls of `background/0`.
+  # "done". With "start" it answers that text; with "invalid_start" it answers
+  # that many invalid UTF-8 bytes; with "unplaced" it calls started/1 without
+  # reserving a place.
   use Helyx.Test.Tool, name: "background", description: "Runs until its gate opens."
 
   @impl true
   def run(%{"unplaced" => true}, _cwd), do: Helyx.Tool.started("no place")
 
-  def run(%{"unstarted" => true} = args, _cwd) do
-    {:ok, _place} = Helyx.Tool.background()
-    Helyx.Test.Gate.wait(args["gate"])
-  end
-
   def run(args, _cwd) do
-    with {:ok, %{id: id, dir: dir}} <- place(args["twice"]) do
-      Enum.each(Map.get(args, "handles", []), &Helyx.Tool.hold/1)
-      if args["gated_start"], do: Helyx.Test.Gate.wait(args["gate"])
-      :ok = Helyx.Tool.started(Map.get(args, "start", "started " <> Path.join(dir, id)))
+    with {:ok, %{id: id, dir: dir}} <- Helyx.Tool.background() do
+      Enum.each(Map.get(args, "handles", []), &Helyx.Tool.hold(decode_handle(&1)))
+
+      start =
+        case args do
+          %{"invalid_start" => n} -> String.duplicate(<<255>>, n)
+          %{"start" => text} -> text
+          _other -> "started " <> Path.join(dir, id)
+        end
+
+      :ok = Helyx.Tool.started(start)
       Helyx.Test.Gate.wait(args["gate"])
     end
   end
 
-  defp place(true),
-    do: with({:ok, _first} <- Helyx.Tool.background(), do: Helyx.Tool.background())
+  defp decode_handle(%{"report" => name}),
+    do: {:report, Process.whereis(String.to_existing_atom(name))}
 
-  defp place(_once), do: Helyx.Tool.background()
+  defp decode_handle(other), do: other
 
   @impl true
   defdelegate release(handles, mode, deadline), to: Helyx.Test.Tool.Hold
@@ -840,6 +835,11 @@ defmodule Helyx.Test.Connected do
 
   @impl true
   def release(handles, mode, _deadline) do
+    for {:gate, ctl} <- handles do
+      send(ctl, {:release_waiting, self()})
+      receive do: (:go -> :ok)
+    end
+
     Helyx.Test.Released.report(handles, mode)
     for {:keep, _pid} = handle <- handles, do: handle
   end
@@ -943,6 +943,11 @@ defmodule Helyx.Test.Connected do
 
   def info({:tool_request, turn_id, id, name, args}, state),
     do: {:ok, [{:event, turn_id, {:tool_request, id, name, args}}], state}
+
+  def info({:hold, handle}, state) do
+    Helyx.Tool.hold(handle)
+    {:ok, [], state}
+  end
 
   def info({:ping, pid}, state) do
     send(pid, :pong)

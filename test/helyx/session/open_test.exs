@@ -128,12 +128,6 @@ defmodule Helyx.Session.OpenTest do
     assert {p2, {Helyx.Session.Server, s2.id}} in children
     assert Process.info(p1, :label) == {:label, {Helyx.Session.Server, s1.id}}
     assert Process.info(p1, :registered_name) == {:registered_name, []}
-
-    for {session, pid} <- [{s1, p1}, {s2, p2}] do
-      {:links, links} = Process.info(pid, :links)
-      hands_labels = for link <- links, is_pid(link), do: :proc_lib.get_label(link)
-      assert {Helyx.Session.Hands, session.id} in hands_labels
-    end
   end
 
   defp create_stopped_session(core, dir) do

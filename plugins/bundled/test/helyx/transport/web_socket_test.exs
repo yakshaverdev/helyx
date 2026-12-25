@@ -34,7 +34,7 @@ defmodule Helyx.Transport.WebSocketTest do
 
       # Abort covers two hands releases, armed idle close kill, and 1s margin; stop adds shutdown.
       abort =
-        2 * Helyx.Session.Hands.State.release_ms() +
+        2 * Helyx.Session.Runs.release_ms() +
           Helyx.Session.Server.State.provider_close_ms() + 1_000
 
       assert Ops.deadline("abort") == abort
@@ -447,8 +447,8 @@ defmodule Helyx.Transport.WebSocketTest do
 
       # The wire omits the stop report even when a handle is unreleased (#752).
       id2 = start_session(socket)
-      hands = :sys.get_state(Session.pid(%Session{id: id2, core: core})).hands
-      :sys.replace_state(hands, &%{&1 | unconfirmed: [:held]})
+      pid2 = Session.pid(%Session{id: id2, core: core})
+      :sys.replace_state(pid2, &put_in(&1.runs.unconfirmed, [:held]))
       assert %{"ok" => true, "result" => result} = req(socket, "stop", %{"session" => id2})
       assert result == %{}
       :gen_tcp.close(socket)

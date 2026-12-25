@@ -11,7 +11,15 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
   alias Helyx.{Event, Session}
   alias Helyx.Test.{Connected, PrepareContext, Tool}
 
-  @plugins [Connected, PrepareContext, Tool.Upcase, Tool.Slow, Tool.Together, Tool.Background]
+  @plugins [
+    Connected,
+    PrepareContext,
+    Tool.Upcase,
+    Tool.Slow,
+    Tool.Together,
+    Tool.Background,
+    Tool.Hold
+  ]
 
   setup do
     core = start_core(@plugins)
@@ -20,8 +28,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     {:ok, _, _} = Session.subscribe(session)
     :ok = Session.prompt(session, "go")
     assert_receive {:conn, :turn, proc, {:turn, turn_id, _context}}
-    hands = :sys.get_state(Session.pid(session)).hands
-    %{core: core, session: session, proc: proc, turn_id: turn_id, hands: hands}
+    %{core: core, session: session, proc: proc, turn_id: turn_id}
   end
 
   defp request(%{proc: proc, turn_id: turn_id}, id, name, args),
@@ -71,9 +78,13 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     receive_result(ctx)
   end
 
-  # The tool Tasks of the hands; the provider process is a Task there too.
-  defp running(%{hands: hands}),
-    do: Enum.count(:sys.get_state(hands).tasks, &match?({_, %{kind: {:call, _}}}, &1))
+  # The tool Tasks of the session; the provider process is a Task there too.
+  defp running(%{session: session}),
+    do:
+      Enum.count(
+        :sys.get_state(Session.pid(session)).runs.tasks,
+        &match?({_, %{kind: {:call, _}}}, &1)
+      )
 
   # The provider process sent its events before the pong; snapshot reaches the session after.
   defp sync(%{proc: proc, session: session}) do
@@ -271,52 +282,58 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     assert_receive {:helyx_event, %Event{type: :queue_update, data: %{running: 0, waiting: 1}}}
   end
 
-  # #595: the turn ends with the call open, and the hands, held, have its
-  # start answer queued before the cleanup request. The run lives, so
-  # `turn_end` waits for the cleanup and the count comes before it.
-  test "a start answer taken before cleanup comes before turn_end",
-       %{session: session, proc: proc, turn_id: turn_id, hands: hands} = ctx do
-    request(ctx, "c1", "background", %{"gate" => gate(), "gated_start" => true})
-    [run] = waiting(1)
+  test "turn_end keeps turn elapsed_ms visible while a running tool releases handles",
+       %{session: session, proc: proc, turn_id: turn_id} = ctx do
+    g = gate()
+    request(ctx, "c1", "hold", %{"handles" => [%{"gate" => g}], "ms" => 60_000})
+    pid = Session.pid(session)
+
+    wait_until(fn ->
+      :sys.get_state(pid).runs.tasks
+      |> Map.values()
+      |> Enum.any?(&(&1.kind == {:call, "c1"} and &1.handles != []))
+    end)
+
     %{turn: %{elapsed_ms: early}} = snapshot(session)
     mark = System.monotonic_time(:millisecond)
-    # A gap that a clock restarted at the turn end would leave out.
     Process.sleep(50)
 
-    :ok = :sys.suspend(hands)
-    :erlang.trace(hands, true, [:receive])
-    send(run, :go)
-    assert_receive {:trace, ^hands, :receive, {:"$gen_call", _, {:started, _}}}
     send(proc, {:finish, turn_id})
-    assert_receive {:trace, ^hands, :receive, {:"$gen_call", _, {:cancel, ^turn_id}}}
-    :erlang.trace(hands, false, [:receive])
-    # Until its turn_end the turn still runs for a client that joins, with
-    # the clock of its start.
+    assert_receive {:waiting, release}, wait_ms()
     waited = System.monotonic_time(:millisecond) - mark
+
+    assert %{phase: %Helyx.Session.Server.Flow.Waiting{wait: %{running: %{}}}} =
+             :sys.get_state(pid)
+
     assert %{turn: %{id: ^turn_id, partial: nil, elapsed_ms: late}} = snapshot(session)
-    # A lower bound: the order of two instants on one clock, so load cannot break it.
     # credo:disable-for-next-line
     assert late >= early + waited
-    :ok = :sys.resume(hands)
 
-    events = collect_until(:turn_end)
-    assert [%{running: 1}] = of_type(events, :queue_update)
-    assert List.last(events).data == %{outcome: :done}
-    assert {:tool_result, ^turn_id, "c1", {:error, "aborted"}} = receive_result(ctx)
-
-    # The run lives, and its end waits for a later turn.
-    assert_receive {:waiting, ^run}
-    send(run, :go)
-    assert_receive {:helyx_event, %Event{type: :queue_update, data: %{running: 0, waiting: 1}}}
+    send(release, :go)
+    assert List.last(collect_until(:turn_end)).data == %{outcome: :done}
   end
 
-  # An abort sends the cleanup request too, but with no Helyx call open
-  # `turn_end` does not wait for its answer.
-  test "abort turn_end with no open call skips hands wait", %{session: session, hands: hands} do
-    :ok = :sys.suspend(hands)
-    abort = Task.async(fn -> Session.abort(session) end)
-    assert List.last(collect_until(:turn_end)).data == %{outcome: :aborted}
-    :ok = :sys.resume(hands)
-    assert Task.await(abort, wait_ms()) == :ok
+  test "queued tools do not start after provider dies and enters :dying",
+       %{session: session, proc: proc} = ctx do
+    g = gate()
+    send(proc, {:hold, {:gate, self()}})
+    send(proc, {:ping, self()})
+    assert_receive :pong
+
+    request(ctx, "c1", "slow", %{"gate" => g, "text" => "one"})
+    request(ctx, "c2", "slow", %{"gate" => g, "text" => "two"})
+    [run1] = waiting(1)
+
+    send(proc, :stop)
+    assert_receive {:release_waiting, release}, wait_ms()
+
+    # Finish tool 1 while provider is :dying; tool 2 must never start.
+    send(run1, :go)
+    refute_receive {:waiting, _run2}, 150
+    assert running(ctx) == 0
+
+    send(release, :go)
+    assert List.last(collect_until(:turn_end)).data.outcome == :error
+    assert snapshot(session).turn == nil
   end
 end

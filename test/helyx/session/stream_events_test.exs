@@ -32,7 +32,9 @@ defmodule Helyx.Session.StreamEventsTest do
   defp tool_pairs(msgs), do: Enum.map(msgs, &{&1.tool_name, Message.text(&1)})
   defp roles(msgs), do: Enum.map(msgs, & &1.role)
   defp state(session), do: :sys.get_state(Session.pid(session))
-  defp stopped?(provider), do: provider == :none or match?(%Flow.Dying{}, provider)
+
+  defp stopped?(provider),
+    do: provider == :none or match?(%Flow.Provider{status: :dying}, provider)
 
   defp single_tool_text(events) do
     assert [res] = tool_results(events)
