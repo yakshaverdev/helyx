@@ -32,32 +32,10 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
     @impl true
     def paired(_arg, _kind, _name, _conn), do: {:ok, :non_operator}
     @impl true
-    def access(_arg, :non_operator, :operator, _params), do: {:error, "forbidden"}
-    def access(_arg, _auth, _level, _params), do: :ok
-    @impl true
-    def check(_arg, _auth, _op, params), do: {:ok, params}
+    def check(_arg, :non_operator, :operator, _params), do: {:error, "forbidden"}
+    def check(_arg, _auth, _target, _params), do: :ok
     @impl true
     def run(_arg, _auth, _op, _params), do: {:error, "unknown_op", "unknown operation"}
-    @impl true
-    def result(_arg, _auth, _op, _params, result), do: {:ok, result}
-    @impl true
-    def release(_arg, _auth, _op, _params), do: :ok
-  end
-
-  defmodule NoAccessAuthority do
-    @behaviour Helyx.Transport.WebSocket.Authority
-    @impl true
-    def hello(_arg, _hello), do: {:ok, :caller}
-    @impl true
-    def paired(_arg, _kind, _name, _conn), do: {:ok, :caller}
-    @impl true
-    def check(_arg, _auth, _op, params), do: {:ok, params}
-    @impl true
-    def run(_arg, _auth, _op, _params), do: {:error, "unknown_op", "unknown operation"}
-    @impl true
-    def result(_arg, _auth, _op, _params, result), do: {:ok, result}
-    @impl true
-    def release(_arg, _auth, _op, _params), do: :ok
   end
 
   defp start_hub(context) do
@@ -252,18 +230,11 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       :gen_tcp.close(socket)
     end
 
-    test "each listener has its own connection gate and public saturation spares loopback",
+    test "public saturation uses its own gate bucket and spares loopback",
          context do
-      {:transport, inner, :supervisor, _} =
-        List.keyfind(Supervisor.which_children(context.transport), :transport, 0)
-
-      children = Supervisor.which_children(inner)
-      {_, loop_gate, :worker, _} = List.keyfind(children, Helyx.Transport.WebSocket.Gate, 0)
-      {_, public_gate, :worker, _} = List.keyfind(children, :public_gate, 0)
-      assert loop_gate != public_gate
       assert WebSocket.max_connections() == 64
 
-      # Fill the public gate with upgrades that send no `hello`; loopback must stay open.
+      # Fill the public bucket with upgrades that send no `hello`; loopback must stay open.
       public =
         for _ <- 1..WebSocket.max_connections() do
           {:ok, socket} = TlsClient.upgrade(context.port, context.tls.pin)
@@ -276,30 +247,28 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       Enum.each(public, &:ssl.close/1)
     end
 
-    test "pairing enforces operator access on custom authorities and fails closed without access/4",
+    test "pairing enforces operator access on custom authorities",
          context do
       public = [ip: {127, 0, 0, 1}, port: 0, address: "127.0.0.1:0"]
 
-      for {id, mod} <- [deny: DenyOperatorAuthority, no_access: NoAccessAuthority] do
-        ws =
-          start_supervised!(
-            {WebSocket,
-             core: context.core,
-             port: 0,
-             authority: {mod, nil},
-             public: public,
-             tls: context.tls,
-             pairing: context.hub},
-            id: id
-          )
+      ws =
+        start_supervised!(
+          {WebSocket,
+           core: context.core,
+           port: 0,
+           authority: {DenyOperatorAuthority, nil},
+           public: public,
+           tls: context.tls,
+           pairing: context.hub},
+          id: :deny
+        )
 
-        socket = WireClient.open(WebSocket.port(ws))
+      socket = WireClient.open(WebSocket.port(ws))
 
-        assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
-                 req(socket, "1", "pair.create", @mac)
+      assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
+               req(socket, "1", "pair.create", @mac)
 
-        :gen_tcp.close(socket)
-      end
+      :gen_tcp.close(socket)
 
       server = WireClient.open(context.loop, @token)
 

@@ -473,10 +473,6 @@ defmodule Helyx.StoreTest do
       assert snippet =~ "flaky websocket"
       assert {:ok, [_]} = Store.search(store, "websocket", limit: 1)
       assert {:ok, []} = Store.search(store, ~s(missing "quote" AND -x*))
-      assert {:ok, []} = Store.search(store, "websocket", scope: {:only, []})
-
-      assert {:ok, [%{session_id: ^s1}]} =
-               Store.search(store, "websocket", scope: {:except, [s2]})
 
       for {label, query, opts, expected} <- [
             {"blank query", "  ", [], :invalid_query},

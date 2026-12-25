@@ -48,7 +48,7 @@ The JSON payload is `{"a": "<host>:<port>", "t": "<bootstrap token>", "p": "<pin
 
 ## Operations and CLI
 
-`Helyx.Transport.WebSocket.PairOps` handles pairing requests on the loopback listener in a linked worker process (so Hub SQLite calls never block the socket). When an authority is configured, the worker verifies `authority.access(arg, auth, :operator, params)` (failing closed with `forbidden` if `access/4` is not exported); a transport with no authority permits loopback connections, and public connections receive `unknown_op`.
+`Helyx.Transport.WebSocket.PairOps` handles pairing requests on the loopback listener in a linked worker process (so Hub SQLite calls never block the socket). When an authority is configured, the worker verifies `authority.check(arg, auth, :operator, params)`; a transport with no authority permits loopback connections, and public connections receive `unknown_op`.
 
 - `pair.create {kind, name}` → `{link, expires_ms}`. Validates `kind` (`"client"`) and `name` (`Pairing.name?/1`). Creating a `"client"` link requires an authority implementing `paired/4`; otherwise it returns `bad_params`. Re-pairing an already paired `(kind, name)` replaces its public key and closes the old connection.
 - `pair.revoke {kind, name}` → `{}`. Calls `Pairing.revoke/3`, deleting the `peers` row (idempotent if already absent) and immediately closing any active connection for that peer.
@@ -80,4 +80,4 @@ After the server sends `challenge` with a 32-byte nonce, the peer sends `hello`:
 | Public `hello` fields | valid role + name + single handshake (`32`/`64`-byte base64 parts) | `4401` | `Helyx.Transport.WebSocket.Pairing` |
 | Connections per `(kind, name)` | 1 | new connection closes old | `Helyx.Transport.WebSocket.Pairing` |
 | TLS handshake + upgrade | `TLS.handshake_ms/0` (5,000 ms); two `TLS.request_ms/0` waits | connection closes / HTTP `408` | `Helyx.Transport.WebSocket.TLS.Transport` |
-| Listener connection gates | separate gate per listener (`max_connections/0` = 64; TCP limits `tcp_connections/0` = 129 loopback, `65` public) | HTTP `503` / TCP wait | `Helyx.Transport.WebSocket` |
+| Listener connection gates | separate bucket per listener in the transport `Gate` (`max_connections/0` = 64; TCP limits `tcp_connections/0` = 129 loopback, `65` public) | HTTP `503` / TCP wait | `Helyx.Transport.WebSocket` |

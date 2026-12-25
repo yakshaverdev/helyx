@@ -12,13 +12,10 @@ defmodule Helyx.Transport.ExtraOpsTest do
   defmodule DenyOperator do
     @behaviour WebSocket.Authority
     def hello(_, _), do: {:ok, :caller}
-    def access(_, _, :operator, _), do: {:error, "forbidden"}
-    def access(_, _, _, _), do: :ok
+    def check(_, _, :operator, _), do: {:error, "forbidden"}
     def check(_, _, "push." <> _, _), do: {:error, "forbidden"}
-    def check(_, _, _, params), do: {:ok, params}
+    def check(_, _, _, _), do: :ok
     def run(_, _, _, _), do: {:error, "unknown_op", "unknown operation"}
-    def result(_, _, _, _, res), do: {:ok, res}
-    def release(_, _, _, _), do: :ok
   end
 
   defp ws_port(context, opts) do

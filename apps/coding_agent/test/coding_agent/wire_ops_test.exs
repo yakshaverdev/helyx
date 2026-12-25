@@ -42,7 +42,7 @@ defmodule CodingAgent.WireOpsTest do
   end
 
   test "binding validates coding parameters" do
-    {:ok, extensions} = Extension.index([CodingAgent.WireOps], nil)
+    {:ok, extensions} = Extension.index([CodingAgent.WireOps])
     assert CodingAgent.WireOps.id() == "coding"
     assert extensions.names == ["coding"]
     env = %{core: :none, extensions: extensions}

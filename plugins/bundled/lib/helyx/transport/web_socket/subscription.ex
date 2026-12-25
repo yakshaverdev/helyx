@@ -8,9 +8,9 @@ defmodule Helyx.Transport.WebSocket.Subscription do
 
   defp start(out, sub, req_id, session, opts, nil), do: init(out, sub, req_id, session, opts)
 
-  defp start(out, sub, req_id, _session, _opts, {authority, core, params}) do
-    case Authorize.subscribe(authority, core, params) do
-      {:ok, session, opts} -> init(out, sub, req_id, session, opts)
+  defp start(out, sub, req_id, session, opts, {authority, auth, params}) do
+    case Authorize.check(authority, auth, "subscribe", params) do
+      :ok -> init(out, sub, req_id, session, opts)
       answer -> Authorize.answer(out, req_id, "subscribe", answer)
     end
   end

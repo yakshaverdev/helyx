@@ -1194,8 +1194,7 @@ impl Operation {
 /// The deadline of the server for `op` from its `req`, or none for an op that
 /// the server does not bound (`docs/features/wire-protocol.md`,
 /// "Deadlines"). The core keeps no timer: the host shows it with the request
-/// (`client::Client::outstanding`). A `sessions.saved` of a session under a
-/// Hub takes 15,000 ms, so that is the bound the client knows.
+/// (`client::Client::outstanding`).
 pub fn deadline(op: &str) -> Option<Duration> {
     let ms = match op {
         // The open of a session waits for its file, so the server gives it no
@@ -1203,7 +1202,7 @@ pub fn deadline(op: &str) -> Option<Duration> {
         "start" | "resume" => return None,
         "abort" => 46_000,
         "stop" => 77_000,
-        "sessions.saved" => 15_000,
+        "sessions.saved" => 10_000,
         "worktrees.list" => 30_000,
         "worktrees.remove" => 95_000,
         "git.diff" => 65_000,

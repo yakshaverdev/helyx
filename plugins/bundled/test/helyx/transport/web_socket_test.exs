@@ -41,11 +41,8 @@ defmodule Helyx.Transport.WebSocketTest do
       stop_deadline = Ops.deadline("stop")
       assert is_integer(stop_deadline)
       assert stop_deadline >= abort + Helyx.Session.Server.Stop.shutdown_ms()
-      # Authority adds 5s to sessions.saved and gives hub.* 6s; start/resume have no wire limit.
-      assert Ops.deadline("sessions.saved", true) == Ops.deadline("sessions.saved") + 5_000
-      assert Ops.deadline("sessions.saved", true) == 15_000
-      assert Ops.deadline("hub.projects.list", true) == 6_000
-      assert Ops.deadline("set_model", true) == Ops.deadline("set_model")
+      assert Ops.deadline("sessions.saved") == 10_000
+      assert Ops.deadline("hub.projects.list") == 6_000
       assert Ops.deadline("subscribe") == 5_000
       assert Ops.deadline("start") == :infinity
       assert Ops.deadline("resume") == :infinity
@@ -69,10 +66,10 @@ defmodule Helyx.Transport.WebSocketTest do
       # Accepted frame is drained; the :full add's bytes remain until the connection closes.
       Outbound.taken(out, 67_108_864 + size)
       assert :atomics.get(out.bytes, 1) == size
-      {:ok, gate} = Gate.start_link(64)
-      assert :ok = Gate.enter(gate)
-      assert Gate.close(gate) == [self()]
-      assert :full = Task.await(Task.async(fn -> Gate.enter(gate) end))
+      {:ok, gate} = Gate.start_link(%{loopback: 64})
+      assert :ok = Gate.enter(gate, :loopback)
+      assert Gate.close(gate, :loopback) == [self()]
+      assert :full = Task.await(Task.async(fn -> Gate.enter(gate, :loopback) end))
     end
 
     test "start options validate token/origins and warn on plain ws:// outside loopback" do

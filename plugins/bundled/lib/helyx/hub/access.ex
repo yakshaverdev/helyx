@@ -5,7 +5,6 @@ defmodule Helyx.Hub.Access do
 
   alias Helyx.Hub
   alias Helyx.Hub.Params
-  alias Helyx.Transport.WebSocket.Ops
 
   # 6s wire deadline minus 500ms reply margin so writes commit before timeout or not at all.
   @run_ms 6_000 - 500
@@ -49,9 +48,9 @@ defmodule Helyx.Hub.Access do
   end
 
   @impl true
-  def access(_arg, :owner, level, _params) when level in [:credential, :operator], do: :ok
+  def check(_arg, :owner, level, _params) when level in [:credential, :operator], do: :ok
 
-  def access(arg, :owner, level, %{"session" => id}) when level in [:read, :write] do
+  def check(arg, :owner, level, %{"session" => id}) when level in [:read, :write] do
     if Helyx.Session.pid(%Helyx.Session{id: id, core: arg.core}) != nil do
       :ok
     else
@@ -63,15 +62,12 @@ defmodule Helyx.Hub.Access do
     end
   end
 
-  def access(_arg, _auth, _level, _params), do: {:error, "forbidden"}
-
-  @impl true
-  def check(_arg, :owner, "resume", %{"id" => id} = params) do
-    if Helyx.Session.Id.valid?(id), do: {:ok, params}, else: {:error, "not_found"}
+  def check(_arg, :owner, "resume", %{"id" => id}) do
+    if Helyx.Session.Id.valid?(id), do: :ok, else: {:error, "not_found"}
   end
 
-  def check(_arg, :owner, _op, params), do: {:ok, params}
-  def check(_arg, _auth, _op, _params), do: {:error, "forbidden"}
+  def check(_arg, :owner, op, _params) when is_binary(op), do: :ok
+  def check(_arg, _auth, _target, _params), do: {:error, "forbidden"}
 
   @impl true
   def run(arg, :owner, "hub.projects.list", params) when map_size(params) == 0 do
@@ -92,12 +88,6 @@ defmodule Helyx.Hub.Access do
       :text_too_large -> error({:error, :text_too_large})
     end
   end
-
-  def run(arg, :owner, "sessions.search", params),
-    do: Ops.scoped_search(arg.core, params, :all)
-
-  def run(arg, :owner, "sessions.saved", params),
-    do: Ops.saved(arg.core, params)
 
   def run(_arg, :owner, _op, _params), do: {:error, "unknown_op", "unknown operation"}
   def run(_arg, _auth, _op, _params), do: {:error, "forbidden", "forbidden"}
@@ -200,10 +190,4 @@ defmodule Helyx.Hub.Access do
   end
 
   def records(_arg, _auth, _pid), do: {:error, "forbidden", "forbidden"}
-
-  @impl true
-  def result(_arg, _auth, _op, _params, result), do: {:ok, result}
-
-  @impl true
-  def release(_arg, _auth, _op, _params), do: :ok
 end

@@ -75,20 +75,9 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
   defmodule DenyAuthority do
     @behaviour WebSocket.Authority
     def hello(_, _), do: {:ok, :caller}
-    def access(_, _, _, _), do: {:error, "forbidden"}
-    def check(_, _, _, params), do: {:ok, params}
-    def run(_, _, _, _), do: {:error, "forbidden"}
-    def result(_, _, _, _, _), do: :ok
-    def release(_, _, _, _), do: :ok
-  end
-
-  defmodule Legacy do
-    @behaviour WebSocket.Authority
-    def hello(_, _), do: :error
-    def check(_, _, _, _), do: {:close, 4403}
-    def run(_, _, _, _), do: {:close, 4403}
-    def result(_, _, _, _, _), do: {:close, 4403}
-    def release(_, _, _, _), do: :ok
+    def check(_, _, level, _) when is_atom(level), do: {:error, "forbidden"}
+    def check(_, _, _, _), do: :ok
+    def run(_, _, _, _), do: {:error, "forbidden", "forbidden"}
   end
 
   defp invalid(entries, authority \\ nil) do
@@ -126,7 +115,6 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
 
     for {entries, authority} <- [
           {[String], nil},
-          {[Product], {Legacy, nil}},
           {[Product, {Product, start: %{}}], nil},
           {[Product, {Product, ops: %{}}], nil},
           {[{Product, start: %{"cwd" => {:optional, :string}}}], nil},
@@ -161,7 +149,7 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     end
 
     bounded = {Product, ops: %{"bounded" => Map.put(cred, :deadline, 300_000)}}
-    assert {:ok, _} = Extension.index([bounded], nil)
+    assert {:ok, _} = Extension.index([bounded])
 
     # Cap registered extension ids at 63 so adding push never exceeds 64 advertised names.
     many =
@@ -185,13 +173,13 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
         mod
       end
 
-    assert {:ok, %{names: names}} = Extension.index(Enum.take(many, 63), nil)
+    assert {:ok, %{names: names}} = Extension.index(Enum.take(many, 63))
     assert length(names) == 63
-    assert {:error, :invalid_options} = Extension.index(many, nil)
-    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :unknown, %{})
-    assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :read, %{})
+    assert {:error, :invalid_options} = Extension.index(many)
+    assert {:error, "forbidden"} = Helyx.Hub.Access.check(nil, nil, :unknown, %{})
+    assert {:error, "forbidden"} = Helyx.Hub.Access.check(nil, nil, :read, %{})
 
-    {:ok, extensions} = Extension.index([Product], nil)
+    {:ok, extensions} = Extension.index([Product])
     env = %{core: :none, extensions: extensions}
     assert {:ok, %{deadline: 6_000, slot?: false}} = Ops.bind(env, "crm.admin", %{})
     assert :bad_params = Ops.bind(env, "start", %{"cwd" => "/", "account" => -1})

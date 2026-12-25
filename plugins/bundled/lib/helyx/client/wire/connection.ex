@@ -355,7 +355,7 @@ defmodule Helyx.Client.Wire.Connection do
   defp start_request(state, op, params, pending, from) do
     id = Integer.to_string(state.next)
     state = if params["after"], do: update_in(state.replays, &MapSet.put(&1, id)), else: state
-    timer = arm(id, Ops.deadline(op, true))
+    timer = arm(id, Ops.deadline(op))
     write_request(register(state, id, pending, {from, timer}), id, op, params)
   end
 

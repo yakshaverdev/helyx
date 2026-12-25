@@ -11,13 +11,9 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
     @impl true
     def hello(ctx, hello), do: answer(ctx, :hello, [hello], {:ok, :user})
     @impl true
-    def check(ctx, auth, op, p), do: answer(ctx, :check, [auth, op, p], {:ok, p})
+    def check(ctx, auth, target, p), do: answer(ctx, :check, [auth, target, p], :ok)
     @impl true
     def run(ctx, auth, op, p), do: answer(ctx, :run, [auth, op, p], {:ok, %{"ran" => op}})
-    @impl true
-    def result(ctx, auth, op, p, r), do: answer(ctx, :result, [auth, op, p, r], {:ok, r})
-    @impl true
-    def release(ctx, auth, op, p), do: answer(ctx, :release, [auth, op, p], :ok)
 
     defp answer({test, table}, cb, args, default) do
       send(test, {cb, args})
@@ -61,13 +57,6 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
   defp assert_hello_close(port, build_hello, code) do
     {socket, reply} = hello_reply(port, build_hello)
     assert reply == {:close, code}
-    :gen_tcp.close(socket)
-  end
-
-  defp assert_req_closes(port, op, params \\ %{}) do
-    socket = Client.open(port)
-    Client.send_request(socket, "1", op, params)
-    assert {:close, 4403} = Client.until_close(socket)
     :gen_tcp.close(socket)
   end
 
@@ -143,11 +132,7 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
       end
     end
 
-    test "check matches missing errors, rewrites/releases, and closes 4403", %{
-      port: port,
-      table: table
-    } do
-      # Test exit/bad_params first so no earlier abort :check messages exist in the mailbox.
+    test "check matches missing errors and exits cleanly", %{port: port, table: table} do
       set_answers(table, %{check: fn _, _, _ -> exit(:timeout) end})
       s = Client.open(port)
       on_exit(fn -> :gen_tcp.close(s) end)
@@ -173,29 +158,9 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
         assert %{"ok" => false, "error" => ^missing} =
                  req(s, "r_" <> op, op, params(op, "BBBBBBBBBBBB"))
       end
-
-      # Rewritten params apply to Core ops (releasing on failure) and subscribe.
-      set_answers(table, %{
-        check: fn
-          _, "resume", _ -> {:ok, %{"id" => @missing}}
-          _, "subscribe", _ -> {:ok, %{"session" => @missing}}
-          _, _op, p -> {:ok, p}
-        end
-      })
-
-      assert_err(s, "3", "resume", "not_found", %{"cwd" => File.cwd!()})
-      assert_receive {:release, [:user, "resume", %{"id" => @missing}]}
-      refute_received {:result, _}
-
-      start = %{"cwd" => File.cwd!(), "model" => "fake/echo"}
-      assert %{"ok" => true, "result" => %{"session" => id}} = req(s, "4", "start", start)
-      assert_err(s, "5", "subscribe", "session_not_found", %{"session" => id})
-
-      set_answers(table, %{check: fn _, _, _ -> {:close, 4403} end})
-      for op <- ~w(sessions.live subscribe), do: assert_req_closes(port, op, params(op, @missing))
     end
 
-    test "run, result, plain WS hub.* rejection, exits, and 4403 closes", %{
+    test "run handles hub.* ops, plain WS rejects hub.*, and exits map to timeout", %{
       core: core,
       port: port,
       table: table
@@ -204,66 +169,45 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
         run: fn
           _, "hub.records.get", _ -> {:error, "session_not_found", "session not found"}
           _, op, _ -> {:ok, %{"ran" => op}}
-        end,
-        result: fn
-          _, "sessions.live", _, _ -> {:ok, %{"sessions" => []}}
-          _, _op, _p, res -> {:ok, res}
         end
       })
 
       s = Client.open(port)
-      assert_receive {:hello, [%{connection: conn}]}
 
       assert %{"ok" => true, "result" => %{"ran" => "hub.projects.list"}} =
                req(s, "1", "hub.projects.list")
 
-      assert %{"ok" => true, "result" => %{"ran" => "sessions.saved"}} =
-               req(s, "2", "sessions.saved", %{"limit" => 5})
+      assert_err(s, "2", "hub.records.get", "session_not_found", %{"session" => @missing})
 
-      assert_err(s, "3", "hub.records.get", "session_not_found", %{"session" => @missing})
-
-      # Run ops bypass check; check only fires once start/sessions.live run below.
-      for op <- ~w(hub.projects.list sessions.saved hub.records.get),
+      for op <- ~w(hub.projects.list hub.records.get),
           do: assert_receive({:run, [:user, ^op, _]})
 
       refute_received {:check, _}
 
-      start = %{"cwd" => File.cwd!(), "model" => "fake/echo"}
-      assert %{"ok" => true, "result" => %{"session" => id}} = req(s, "4", "start", start)
-      assert_receive {:result, [:user, "start", ^start, %{"session" => ^id}]}
-      assert %{"ok" => true, "result" => %{"sessions" => []}} = req(s, "5", "sessions.live")
+      # sessions.saved and sessions.search run through normal Ops after check.
+      assert %{"ok" => true, "result" => %{"items" => [], "next" => nil}} =
+               req(s, "3", "sessions.saved", %{"limit" => 5})
 
-      assert WebSocket.close(conn, 4403) == :ok
-      assert {:close, 4403} = Client.until_close(s)
+      assert_receive {:check, [:user, "sessions.saved", %{"limit" => 5}]}
+
+      assert %{"ok" => true, "result" => %{"items" => []}} =
+               req(s, "4", "sessions.search", %{"query" => "hello"})
+
+      assert_receive {:check, [:user, "sessions.search", %{"query" => "hello"}]}
+
+      set_answers(table, %{check: fn _, "sessions.search", _ -> {:error, "forbidden"} end})
+      assert_err(s, "5", "sessions.search", "forbidden", %{"query" => "hello"})
       :gen_tcp.close(s)
 
-      set_answers(table, %{
-        run: fn _, _, _ -> exit(:timeout) end,
-        result: fn _, _, _, _ -> {:close, 4403} end
-      })
-
+      set_answers(table, %{run: fn _, _, _ -> exit(:timeout) end})
       s2 = Client.open(port)
       assert_err(s2, "1", "hub.projects.list", "timeout")
-      Client.send_request(s2, "2", "sessions.live", %{})
-      assert {:close, 4403} = Client.until_close(s2)
       :gen_tcp.close(s2)
-
-      set_answers(table, %{run: fn _, _, _ -> {:close, 4403} end})
-      assert_req_closes(port, "hub.projects.list")
 
       plain = start_supervised!({WebSocket, core: core, port: 0}, id: :plain)
       ps = Client.open(WebSocket.port(plain))
       assert_err(ps, "1", "hub.projects.list", "unknown_op")
       :gen_tcp.close(ps)
-    end
-
-    @tag :slow
-    test "op deadline ends with Core call; result has own bound", %{port: port, table: table} do
-      # The deadline of sessions.live is 6,000 ms; result takes longer.
-      set_answers(table, %{result: fn _, _, _, r -> Process.sleep(6_500) && {:ok, r} end})
-      s = Client.open(port)
-      on_exit(fn -> :gen_tcp.close(s) end)
-      assert %{"ok" => true, "result" => %{"sessions" => _}} = req(s, "1", "sessions.live")
     end
   end
 

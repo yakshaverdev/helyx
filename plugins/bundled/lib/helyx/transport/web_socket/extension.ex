@@ -64,9 +64,8 @@ defmodule Helyx.Transport.WebSocket.Extension do
   @optional_callbacks id: 0, start_params: 1, prepare_start: 3
 
   @doc false
-  def index(entries, authority) do
-    if is_list(entries) and
-         (entries == [] or is_nil(authority) or function_exported?(elem(authority, 0), :access, 4)) do
+  def index(entries) do
+    if is_list(entries) do
       initial = %{ops: %{}, start_params: Ops.start_params(), hooks: [], names: []}
       indexed = Enum.reduce(entries, initial, &register/2)
       validate(length(indexed.names) <= @max_registered)

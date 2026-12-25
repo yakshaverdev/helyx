@@ -3,46 +3,67 @@ defmodule Helyx.Transport.WebSocket.Gate do
 
   use GenServer
 
-  def start_link(max), do: GenServer.start_link(__MODULE__, max)
+  def start_link(limits) when is_map(limits), do: GenServer.start_link(__MODULE__, limits)
 
-  def enter(gate), do: GenServer.call(gate, :enter)
+  def enter(gate, bucket), do: GenServer.call(gate, {:enter, bucket})
 
-  def leave(gate) do
-    GenServer.call(gate, :leave)
+  def leave(gate, bucket) do
+    GenServer.call(gate, {:leave, bucket})
   catch
     :exit, _reason -> :ok
   end
 
-  def close(gate), do: GenServer.call(gate, :close)
+  def close(gate, bucket), do: GenServer.call(gate, {:close, bucket})
 
   @impl true
-  def init(max), do: {:ok, {max, %{}}}
-
-  @impl true
-  def handle_call(:enter, {pid, _tag}, {max, inside}) do
-    if map_size(inside) < max,
-      do: {:reply, :ok, {max, Map.put(inside, Process.monitor(pid), pid)}},
-      else: {:reply, :full, {max, inside}}
+  def init(limits) do
+    buckets = Map.new(limits, fn {bucket, max} -> {bucket, {max, %{}}} end)
+    {:ok, %{buckets: buckets, refs: %{}}}
   end
 
-  def handle_call(:leave, {pid, _tag}, {max, inside}) do
-    case Enum.find(inside, fn {_ref, p} -> p == pid end) do
-      {ref, ^pid} ->
-        Process.demonitor(ref, [:flush])
-        {:reply, :ok, {max, Map.delete(inside, ref)}}
+  @impl true
+  def handle_call({:enter, bucket}, {pid, _tag}, state) do
+    {max, inside} = Map.fetch!(state.buckets, bucket)
 
-      nil ->
-        {:reply, :ok, {max, inside}}
+    if map_size(inside) < max do
+      ref = Process.monitor(pid)
+      buckets = Map.put(state.buckets, bucket, {max, Map.put(inside, ref, pid)})
+      {:reply, :ok, %{state | buckets: buckets, refs: Map.put(state.refs, ref, bucket)}}
+    else
+      {:reply, :full, state}
     end
   end
 
-  def handle_call(:close, _from, {_max, inside}) do
-    # Gate monitors only admitted connections.
-    {:monitors, monitors} = Process.info(self(), :monitors)
-    {:reply, for({:process, pid} <- monitors, do: pid), {0, inside}}
+  def handle_call({:leave, bucket}, {pid, _tag}, state) do
+    {max, inside} = Map.fetch!(state.buckets, bucket)
+
+    case Enum.find(inside, fn {_ref, p} -> p == pid end) do
+      {ref, ^pid} ->
+        Process.demonitor(ref, [:flush])
+        buckets = Map.put(state.buckets, bucket, {max, Map.delete(inside, ref)})
+        {:reply, :ok, %{state | buckets: buckets, refs: Map.delete(state.refs, ref)}}
+
+      nil ->
+        {:reply, :ok, state}
+    end
+  end
+
+  def handle_call({:close, bucket}, _from, state) do
+    {_max, inside} = Map.fetch!(state.buckets, bucket)
+    buckets = Map.put(state.buckets, bucket, {0, inside})
+    {:reply, Map.values(inside), %{state | buckets: buckets}}
   end
 
   @impl true
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, {max, inside}),
-    do: {:noreply, {max, Map.delete(inside, ref)}}
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    case Map.pop(state.refs, ref) do
+      {nil, _refs} ->
+        {:noreply, state}
+
+      {bucket, refs} ->
+        {max, inside} = Map.fetch!(state.buckets, bucket)
+        buckets = Map.put(state.buckets, bucket, {max, Map.delete(inside, ref)})
+        {:noreply, %{state | buckets: buckets, refs: refs}}
+    end
+  end
 end

@@ -152,7 +152,7 @@ whether it resumes a stopped session first:
 
 | Path | Resumes first |
 | ---- | ------------- |
-| the wire ops `prompt`, `steer`, and `follow_up` | yes: the authority's `load/4`, `Helyx.Hub.Access.load/4` under a Hub, runs before the operation and its deadline, in the worker of `Helyx.Transport.WebSocket.Connection` and in `Helyx.Transport.WebSocket.Authorize.checked/8`, through `Helyx.Hub.Access.resume/3`. The text check counts a session stored in `Helyx.Store` as existing, so a session that stopped before its Hub saw it loads too. A running session gives a Registry lookup. Without an authority that exports `load/4`, `Helyx.Transport.WebSocket.Ops.load/3` resumes the id. A missing session answers `session_not_found`; another resume error answers `failed` |
+| the wire ops `prompt`, `steer`, and `follow_up` | yes: `Helyx.Transport.WebSocket.Ops.load/3` resumes the id in the worker before the operation and its deadline (after `authority.check/4` when an authority is configured). A missing session answers `session_not_found`; another resume error answers `failed` |
 | the Hub `Helyx.Hub.Delivery` | yes: `Delivery.running/4` takes a place of the live set, resumes the id, and records the starter before it sends (`docs/features/hub.md`, decision 12); a send that proves the session took nothing and then finds it stopped loads it once more (`Helyx.Send.text/3`) |
 | a schedule | yes: a schedule sends through `Helyx.Hub.Delivery` |
 | a webhook | yes: a webhook writes a delivery row that `Helyx.Hub.Delivery` sends |
@@ -230,13 +230,9 @@ decision 12).
 `Helyx.Session.resume/2` and `Helyx.Sessions.resume/2` return
 `{:ok, session, :started | :attached}`.
 
-`Helyx.Transport.WebSocket.Authority.load/4` is a new optional callback, and
-`Helyx.Hub.Access.load/4` implements it. The worker of
-`Helyx.Transport.WebSocket.Connection` and
-`Helyx.Transport.WebSocket.Authorize.checked/8` load a session before the
-deadline of a text operation; an authority without the callback, and a
-transport with no authority, fall back to
-`Helyx.Transport.WebSocket.Ops.load/3`.
+`Helyx.Transport.WebSocket.Ops.load/3` loads a stopped session before the
+deadline of a wire text operation (`prompt`, `steer`, `follow_up`), after
+`authority.check/4` when an authority is configured.
 
 `CodingAgent.Serve.idle_stop_ms/0` is new, and the Core of `helyx serve`
 starts with it.
@@ -260,8 +256,7 @@ bound a Core whose sessions all have work.
 | the time with no turn, no subscriber, and no work before the stop | `idle_stop_ms` of the Core, a positive integer up to `Helyx.Session.Server.IdleStop.max_ms/0`; nil turns the rule off | a larger value is `{:error, {:invalid_option, :idle_stop_ms}}` at the Core start; the session checks the facts again and stops with `{:shutdown, :idle}` | `Helyx.Core.start_link/1`, `Helyx.Session.Server.IdleStop` |
 | silence on an unattended live turn or summary call | `turn_inactivity_ms` of the Core, a positive integer up to `Helyx.Session.Server.IdleStop.max_ms/0`, default 900,000 ms (15 min); nil turns the rule off | `{:error, {:invalid_option, :turn_inactivity_ms}}` at Core start; on fire, stops the hung summary or provider and fails the turn cleanly | `Helyx.Core.start_link/1`, `Helyx.Session.Server.TurnInactivity` |
 | the check of the live background runs | `@live_runs_ms` in `Helyx.Session.Server.IdleStop`: 1,000 ms for a call that reads one map of the hands; a map read takes well under a millisecond | the check is inconclusive: the session does not arm the timer and does not stop; the next change of a fact arms it again | `Helyx.Session.Hands.live_runs/2` |
-| a resume of a wire text op | the read bound of a session open, `deadline_ms.open` in `Helyx.Session.Server.State` | `{:error, :open_timeout}`, and the wire answers `failed` | `Helyx.Session.Server.Open` |
-| the load of a wire text op under a Hub | the find of the existence check, `@find_ms` in `Helyx.Hub.Access`, 5,000 ms, and the Hub call bounds of `hub.md`, decision 5 | the find finds nothing, and the text op answers `session_not_found`; another failure answers `failed`, and a revoked credential closes the connection | `Helyx.Hub.Access.load/4` |
+| a resume of a wire text op | the read bound of a session open, `deadline_ms.open` in `Helyx.Session.Server.State` | `{:error, :open_timeout}`, and the wire answers `failed` | `Helyx.Session.Server.Open`, `Helyx.Transport.WebSocket.Ops.load/3` |
 | live sessions per Core | 64, as before (`docs/features/server-management.md`) | `{:error, :too_many_sessions}` | the session supervisor |
 | the timers of a session | one idle stop timer (`state.idle_stop`), one turn inactivity timer (`turn.inactivity`), and one provider idle timer | an old timer message has an old ref and is dropped | the session process |
 

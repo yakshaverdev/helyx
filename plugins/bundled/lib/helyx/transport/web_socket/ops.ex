@@ -32,7 +32,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @ops Map.new(@hub_ops, &{&1, [run: true]})
        |> Map.merge(%{
-         "sessions.live" => [params: nil, result: true],
+         "sessions.live" => [params: nil],
          "providers.list" => [params: %{}],
          "commands.list" => [
            params: %{
@@ -46,16 +46,14 @@ defmodule Helyx.Transport.WebSocket.Ops do
              "after" => {:optional, :string},
              "limit" => {:optional, :int}
            },
-           slot: true,
-           run: true
+           slot: true
          ],
          "sessions.search" => [
            params: %{
              "query" => {:required, :string},
              "cwd" => {:optional, :string},
              "limit" => {:optional, :int}
-           },
-           run: true
+           }
          ],
          "session.aside" => [
            params: %{
@@ -71,13 +69,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
              "model" => {:optional, :string}
            }
          ],
-         "start" => [
-           params: @start_params,
-           deadline: :infinity,
-           result: true,
-           release: true
-         ],
-         "resume" => [params: nil, deadline: :infinity, result: true, release: true],
+         "start" => [params: @start_params, deadline: :infinity],
+         "resume" => [params: nil, deadline: :infinity],
          "push.register" => [
            params: %{
              "device_id" => {:required, :string},
@@ -172,14 +165,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   def deadline(op), do: Keyword.get(facts(op), :deadline, Bounds.deadline(op))
 
   def slot?(op), do: fact(op, :slot)
-
-  @saved_run_ms 10_000 + 5_000
-  @spec deadline(String.t(), boolean()) :: pos_integer() | :infinity
-  def deadline("sessions.saved", true), do: @saved_run_ms
-  def deadline(op, _authority?), do: deadline(op)
-
-  def result?(op), do: fact(op, :result)
-  def release?(op), do: fact(op, :release)
   def run?(op), do: fact(op, :run)
 
   # Large-result ops acquire the encoder slot before starting the deadline timer.
@@ -231,10 +216,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  def bind(state, op, params, load \\ nil) do
+  def bind(state, op, params) do
     case state.extensions.ops[op] do
       nil ->
-        with {:ok, call} <- builtin(state, op, params, load) do
+        with {:ok, call} <- builtin(state, op, params) do
           {:ok, %{call: call, access: nil, slot?: slot?(op), deadline: deadline(op)}}
         end
 
@@ -257,21 +242,21 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp builtin(env, op, params, _) when op in @push_ops, do: push(env.push, op, params)
+  defp builtin(env, op, params) when op in @push_ops, do: push(env.push, op, params)
 
-  defp builtin(%{core: core, extensions: extensions}, "start", params, _) do
+  defp builtin(%{core: core, extensions: extensions}, "start", params) do
     with {:ok, values} <- typed(core, extensions.start_params, params) do
       {:ok, fn -> start(core, values, extensions) end}
     end
   end
 
-  defp builtin(env, op, params, load), do: check(env.core, op, params, load)
+  defp builtin(env, op, params), do: check(env.core, op, params)
 
   defp start(core, values, extensions) do
     with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
          core_values = Map.take(values, Map.keys(@start_params)),
          {:ok, result} <- start_session(core, core_values) do
-      {:started, Map.merge(extra, result), values["cwd"]}
+      {:ok, Map.merge(extra, result)}
     end
   end
 
@@ -306,15 +291,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  def check(core, op, params, load \\ nil)
-
-  def check(core, op, params, _) when op in ~w(sessions.live resume compact answer),
+  def check(core, op, params) when op in ~w(sessions.live resume compact answer),
     do: check_special(core, op, params)
 
-  def check(core, op, params, load) do
+  def check(core, op, params) do
     with {:ok, spec} <- params_spec(op),
          {:ok, values} <- typed(core, spec, params) do
-      {:ok, call(core, op, values, load)}
+      {:ok, call(core, op, values)}
     end
   end
 
@@ -369,7 +352,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     do: fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end
 
   defp call(core, "sessions.search", values) do
-    fn -> search(core, values, :all) end
+    fn -> search(core, values) end
   end
 
   defp call(core, "session.aside", values) do
@@ -402,8 +385,19 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, "commands.list", values), do: fn -> commands_list(core, values) end
 
-  defp call(core, op, values) when op in ~w(prompt steer follow_up),
-    do: call(core, op, values, &plain_load(core, op, &1))
+  defp call(core, op, values) when op in ~w(prompt steer follow_up) do
+    fn ->
+      session = values["session"]
+
+      Helyx.Send.text(
+        session,
+        fn current ->
+          Session.send_text(current, String.to_existing_atom(op), values["text"], origin(values))
+        end,
+        fn -> plain_load(core, op, session) end
+      )
+    end
+  end
 
   defp call(_core, "history", values) do
     fn ->
@@ -432,25 +426,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(_core, "stop", values),
     do: fn -> stopped(Helyx.Sessions.stop(values["session"])) end
-
-  defp call(core, op, values, nil) when op in ~w(prompt steer follow_up),
-    do: call(core, op, values, &plain_load(core, op, &1))
-
-  defp call(_core, op, values, load) when op in ~w(prompt steer follow_up) do
-    fn ->
-      session = values["session"]
-
-      Helyx.Send.text(
-        session,
-        fn current ->
-          Session.send_text(current, String.to_existing_atom(op), values["text"], origin(values))
-        end,
-        fn -> load.(session) end
-      )
-    end
-  end
-
-  defp call(core, op, values, _load), do: call(core, op, values)
 
   defp commands_list(core, %{"cwd" => raw} = values) do
     with {:ok, cwd} <- Helyx.Session.Input.cwd(raw),
@@ -657,29 +632,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
     }
   end
 
-  @doc false
-  def saved(core, params) do
-    with {:ok, spec} <- params_spec("sessions.saved"),
-         {:ok, values} <- typed(core, spec, params) do
-      run(fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end)
-    else
-      :bad_params -> Outbound.error("bad_params")
-    end
-  end
-
-  @doc false
-  def scoped_search(core, params, scope) do
-    with {:ok, spec} <- params_spec("sessions.search"),
-         {:ok, values} <- typed(core, spec, params) do
-      run(fn -> search(core, values, scope) end)
-    else
-      :bad_params -> Outbound.error("bad_params")
-    end
-  end
-
-  defp search(core, values, scope) do
+  defp search(core, values) do
     store = if Helyx.Core.config(core, :sessions_dir), do: Helyx.Core.store(core)
-    opts = values |> Map.take(~w(cwd limit)) |> keyword() |> Keyword.put(:scope, scope)
+    opts = values |> Map.take(~w(cwd limit)) |> keyword()
     store |> Helyx.Store.search(values["query"], opts) |> searched()
   end
 
@@ -741,7 +696,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp page({:error, :invalid_limit}), do: :bad_params
   defp page(error), do: error
 
-  defp result({:started, _, _} = started), do: started
   defp result(:ok), do: {:ok, %{}}
   defp result({:ok, %{} = result}), do: {:ok, result}
 
