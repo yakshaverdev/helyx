@@ -62,8 +62,24 @@ defmodule Helyx.Provider.OpenCodeTest do
     exe = Path.join(bin, "opencode")
     File.write!(exe, @fake)
     File.chmod!(exe, 0o755)
-    on(bin, "initialize", [%{id: "@", result: %{protocolVersion: 1}}])
+
+    on(bin, "initialize", [
+      %{id: "@", result: %{protocolVersion: 1, agentCapabilities: %{loadSession: true}}}
+    ])
+
     on(bin, "session/new", [%{id: "@", result: %{sessionId: "ses_1"}}])
+
+    on(bin, "session/set_config_option.1", [
+      %{
+        id: "@",
+        result: %{
+          configOptions: [
+            %{id: "model", category: "model", currentValue: "opencode-go/glm-5.3"}
+          ]
+        }
+      }
+    ])
+
     on(bin, "session/set_config_option", [%{id: "@", result: %{}}])
     for {key, lines} <- scripts, do: on(bin, key, lines)
     bin
@@ -156,7 +172,12 @@ defmodule Helyx.Provider.OpenCodeTest do
       ])
 
     stored = OpenCode.stored_id("ses_1")
-    call = %Message.ToolCall{id: "c1", name: "execute", arguments: %{"command" => "ls"}}
+
+    call = %Message.ToolCall{
+      id: "c1",
+      name: "execute",
+      arguments: %{"command" => "ls", "title" => "bash"}
+    }
 
     assert [
              {:resume_id, ^stored, 0},
@@ -199,7 +220,20 @@ defmodule Helyx.Provider.OpenCodeTest do
     {bin, ev, state} = open_approval(work, "sup", opts, [{"reply", reply}])
     assert [{:resume_id, _, 0}, {:tool_call, call}, {:approval, "100", "c1"}] = ev
     assert %{id: "c1", name: "edit"} = call
-    assert env_config(bin) == %{"permission" => %{"*" => "ask"}}
+    assert env_config(bin) == %{"permission" => %{"*" => "ask", "edit" => "deny"}}
+
+    # Plan mode under full_access and auto_accept_edits must explicitly deny edits.
+    for {name, perm, expected} <- [
+          {"plan_full", :full_access, %{"*" => "allow", "edit" => "deny"}},
+          {"plan_edits", :auto_accept_edits, %{"*" => "ask", "edit" => "deny"}}
+        ] do
+      pbin = fake(work, name, [{"session/prompt", [stop("end_turn")]}])
+
+      assert [{:resume_id, _, 0}, {:done, _}] =
+               run_turn(pbin, work, permission_mode: perm, interaction_mode: :plan)
+
+      assert env_config(pbin) == %{"permission" => expected}
+    end
 
     assert %{"configId" => "mode", "value" => "plan"} =
              List.last(sent_params(bin, "session/set_config_option"))
@@ -219,7 +253,14 @@ defmodule Helyx.Provider.OpenCodeTest do
     {intr, _ev, state} = open_approval(work, "intr", [permission_mode: :supervised], intr_scripts)
     {from, [], state} = ask(state, {:interrupt, "t1"})
     {actions, state} = pump(OpenCode, state, [], replied?(from))
-    assert [{:event, "t1", {:error, {:opencode, "cancelled"}}}, {:reply, ^from, :ok}] = actions
+
+    assert [
+             {:event, "t1", {:tool_result, "c1", {:error, "not completed"}}},
+             {:event, "t1",
+              {:error, %Helyx.ProviderError{provider: "opencode", kind: "cancelled"}}},
+             {:reply, ^from, :ok}
+           ] = actions
+
     # A later answer of the settled request writes nothing.
     {_from, _actions, state} = ask(state, {:approval, "t1", "100", :allow})
     close(state)
