@@ -717,7 +717,7 @@ defmodule CodingAgent.ServeTest do
   @tag :slow
   test "a real SIGTERM stops a serve VM with 0; a start in another VM names its address",
        %{tmp_dir: dir} do
-    paths = Enum.flat_map(:code.get_path(), &["-pa", List.to_string(&1)])
+    paths = Enum.flat_map(:code.get_path() -- [~c"."], &["-pa", List.to_string(&1)])
     code = ~s|System.halt(CodingAgent.CLI.main(["serve", "--model", "fake/echo"]))|
     script = ~S|"$@" >"$0/out" 2>"$0/err" </dev/null; echo $? >"$0/status"|
 
@@ -880,7 +880,7 @@ defmodule CodingAgent.ServeTest do
   defp lock_port(before) do
     Enum.find(Port.list() -- before, fn port ->
       case Port.info(port, :name) do
-        {:name, name} -> Path.basename(to_string(name)) == "perl"
+        {:name, name} -> Path.basename(to_string(name)) == "helyx_lock"
         nil -> false
       end
     end)

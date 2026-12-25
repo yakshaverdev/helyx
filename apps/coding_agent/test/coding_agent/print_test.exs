@@ -392,30 +392,22 @@ defmodule CodingAgent.PrintTest do
       assert failed_stderr =~ ~s(\nhelyx: the turn failed: {:no_script, "unscripted"}\n)
     end
 
-    test "with no perl on PATH the lock check fails without creating a folder or starting a server",
-         %{tmp_dir: dir, sessions: s} do
+    test "print mode and --list run with no perl on PATH", %{tmp_dir: dir} do
       path = System.get_env("PATH")
       empty = Path.join(dir, "no-perl")
       File.mkdir_p!(empty)
       on_exit(fn -> System.put_env("PATH", path) end)
       System.put_env("PATH", empty)
 
-      lock =
-        "helyx: could not test the lock of the data folder: perl is not on the PATH; " <>
-          "Helyx needs it for its file locks\n"
+      assert System.find_executable("perl") == nil
 
-      assert {1, "", ^lock} =
-               io("", fn -> CLI.main(["-p", "x", "--model", "fake/echo", dir], halt(self())) end)
+      assert {0, "x\n", "helyx: session " <> _} =
+               io("", fn ->
+                 CLI.main(["-p", "x", "--model", "fake/echo", dir], halt(self()))
+               end)
 
-      refute File.exists?(s)
-
-      File.mkdir_p!(s)
-      File.chmod!(s, 0o700)
-
-      for argv <- [["-p", "x", "--model", "fake/echo", dir], ["--list", dir]] do
-        assert {1, "", ^lock} = io("", fn -> CLI.main(argv, halt(self())) end)
-      end
-
+      assert {0, list, ""} = io("", fn -> CLI.main(["--list", dir], halt(self())) end)
+      assert list =~ "fake/echo"
       assert Process.whereis(Helyx.Core) == nil and Process.whereis(CodingAgent.Serve) == nil
     end
 

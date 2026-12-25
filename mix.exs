@@ -448,7 +448,7 @@ defmodule Helyx.MixProject do
   end
 
   defp apply_segments(["apps", "coding_agent", seg | _], file, plan)
-       when seg in ["mix.exs", "mix.lock", "lib", "dev"] do
+       when seg in ["mix.exs", "mix.lock", "lib", "dev", "c_src"] do
     plan
     |> add_test("apps/coding_agent")
     |> maybe_add_integration_for_lib("apps/coding_agent", file)
@@ -522,6 +522,8 @@ defmodule Helyx.MixProject do
        "test/coding_agent/transport/web_socket_checkpoint_test.exs"
      ]},
     {"apps/coding_agent/lib/mix/tasks/helyx.install", "apps/coding_agent",
+     ["test/mix/tasks/helyx.install_test.exs"]},
+    {"apps/coding_agent/c_src/helyx_serve.c", "apps/coding_agent",
      ["test/mix/tasks/helyx.install_test.exs"]}
   ]
 

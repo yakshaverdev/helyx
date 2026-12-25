@@ -78,11 +78,18 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       while :; do sleep 0.1; done
       """)
 
+      # POSIX sh cannot reset a signal that was SIG_IGN on entry, so reset via perl in the test harness.
       perl = System.find_executable("perl")
       reset = ~S|$SIG{shift()} = "DEFAULT"; exec { $ARGV[0] } @ARGV|
       expected_args = "eval\nSystem.halt(CodingAgent.CLI.main(System.argv()))\nserve\n--port\n1\n"
 
-      for signal <- ["INT", "TERM", "HUP", "USR1"] do
+      signals =
+        case :os.type() do
+          {:unix, :linux} -> ["INT", "TERM", "HUP", "USR1", "IO", "STKFLT", "RTMIN"]
+          _other -> ["INT", "TERM", "HUP", "USR1"]
+        end
+
+      for signal <- signals do
         out = Path.join(dir, signal)
         File.mkdir_p!(out)
         args = ["-e", reset, signal, launcher_bin, "serve", "--port", "1"]
@@ -168,6 +175,20 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       File.chmod!(locked, 0o755)
       install(context, "0.1.0+efg5678")
       assert builds(prefix) == ["def4567", "efg5678"]
+
+      # An interrupted upgrade before swapping `current` leaves the previous launcher intact
+      # even when the previous release pre-dates `bin/helyx_serve`.
+      old_launcher = "#!/bin/sh\necho old-launcher\n"
+      File.write!(Path.join(bin_dir, "helyx"), old_launcher)
+      File.chmod!(Path.join(bin_dir, "helyx"), 0o755)
+      File.rm!(Path.join(prefix, "releases/efg5678/bin/helyx_serve"))
+      File.chmod!(prefix, 0o500)
+      on_exit(fn -> File.chmod(prefix, 0o755) end)
+
+      assert_raise File.RenameError, fn -> install(context, "0.1.0+fgh6789") end
+      assert File.read!(Path.join(bin_dir, "helyx")) == old_launcher
+      assert {"old-launcher\n", 0} = System.cmd(Path.join(bin_dir, "helyx"), ["serve"])
+      File.chmod!(prefix, 0o755)
     end
 
     test "rejects bad arguments and non-symlink current before making changes",

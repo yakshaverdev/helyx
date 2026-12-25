@@ -306,35 +306,21 @@ defmodule CodingAgent.AttachTest do
     refute File.exists?(Path.join(dir, "args"))
   end
 
-  test "missing or broken perl on PATH fails lock check without creating a folder or starting a server",
+  test "lock and attach probes succeed without perl on PATH",
        %{tmp_dir: dir, sessions: sessions} do
     path = System.get_env("PATH")
     on_exit(fn -> System.put_env("PATH", path) end)
-    on_exit(fn -> System.delete_env("HELYX_LAUNCHER") end)
 
-    l = launcher(dir)
     empty = Path.join(dir, "bin")
     File.mkdir_p!(empty)
     System.put_env("PATH", empty)
 
-    line =
-      "helyx: could not test the lock of the data folder: perl is not on the PATH; " <>
-        "Helyx needs it for its file locks\n"
+    assert System.find_executable("perl") == nil
+    assert Helyx.Tool.Bash.check() == :ok
+    assert Lock.check() == :ok
 
-    assert helyx([dir]) == line
-    System.put_env("HELYX_LAUNCHER", l)
-    assert helyx([dir]) == line
-    refute File.exists?(Path.join(dir, "args"))
-    refute File.exists?(sessions)
-    assert Process.whereis(Serve) == nil
-
-    # A perl that exits with no answer fails the lock test immediately.
     data_folder(sessions)
-    File.write!(Path.join(empty, "perl"), "#!/bin/sh\nexit 0\n")
-    File.chmod!(Path.join(empty, "perl"), 0o755)
-
-    assert Attach.connect(sessions) ==
-             {:error, "could not test the lock of the data folder: perl ended with no answer: "}
+    assert Attach.connect(sessions) == :none
   end
 
   test "connect handles missing dir, free lock, insecure permissions, protocol mismatch, and contract breaks",

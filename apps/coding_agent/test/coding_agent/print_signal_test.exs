@@ -119,7 +119,7 @@ defmodule CodingAgent.PrintSignalTest do
   end
 
   defp launch(dir, mode, run) do
-    paths = Enum.flat_map(:code.get_path(), &["-pa", List.to_string(&1)])
+    paths = Enum.flat_map(:code.get_path() -- [~c"."], &["-pa", List.to_string(&1)])
     pid_file = Path.join(dir, "pid")
 
     code = """
