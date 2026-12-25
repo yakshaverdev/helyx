@@ -366,12 +366,12 @@ defmodule CodingAgent.ServeTest do
       {mute, port} = listen_port()
       write_file(file, port)
       start = System.monotonic_time(:millisecond)
-      {result, traces} = calls([{Helyx.Client.Wire, :connect, 4}], fn -> run([]) end)
+      {result, traces} = calls([{CodingAgent.Wire, :connect, 4}], fn -> run([]) end)
       elapsed = System.monotonic_time(:millisecond) - start
       assert result == {1, "", line}
 
       timeouts =
-        for {:trace, _, :call, {Helyx.Client.Wire, :connect, [_, ^port, _, t]}} <- traces, do: t
+        for {:trace, _, :call, {CodingAgent.Wire, :connect, [_, ^port, _, t]}} <- traces, do: t
 
       assert [_ | _] = timeouts
       assert Enum.uniq(timeouts) == [5_000]

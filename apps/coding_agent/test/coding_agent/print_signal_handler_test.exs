@@ -25,7 +25,7 @@ defmodule CodingAgent.Print.SignalHandlerTest do
     assert done.phase == :finished
   end
 
-  # The handler calls the function that `run/5` registers once, and the
+  # The handler calls the function that `run/4` registers once, and the
   # halt follows it with the status of the first signal.
   test "the first signal calls the registered end once, and halts with 143" do
     test = self()

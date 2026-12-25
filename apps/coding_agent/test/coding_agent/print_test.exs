@@ -6,8 +6,8 @@ defmodule CodingAgent.PrintTest do
   import ExUnit.CaptureIO
   import Helyx.Test.Events, only: [wait_until: 1]
 
-  alias CodingAgent.{Attach, CLI, Print}
-  alias Helyx.Client.Wire.Connection
+  alias CodingAgent.{Attach, CLI, Print, Wire}
+  alias Helyx.Test.WireClient
 
   @moduletag :tmp_dir
 
@@ -42,6 +42,18 @@ defmodule CodingAgent.PrintTest do
     def id, do: "stop"
 
     @impl true
+    def stream("continuous", _context, _opts) do
+      deltas =
+        1..20_000
+        |> Stream.chunk_every(500)
+        |> Stream.flat_map(fn chunk ->
+          Process.sleep(15)
+          Enum.map(chunk, fn _ -> {:text_delta, "x"} end)
+        end)
+
+      {:ok, Stream.concat(deltas, [{:done, %{stop_reason: :end_turn, usage: nil}}])}
+    end
+
     def stream("burst." <> gate, _context, opts),
       do:
         {:ok,
@@ -156,15 +168,15 @@ defmodule CodingAgent.PrintTest do
   defp print_run(server, opts, test \\ self()) do
     Print.main(
       fn ->
-        {:ok, socket, ws} =
-          Helyx.Client.Wire.connect(
+        {:ok, client} =
+          Wire.connect(
             {127, 0, 0, 1},
             server.port,
             fn -> "token" end,
             Helyx.Test.Events.wait_ms()
           )
 
-        CodingAgent.print(socket, ws, opts)
+        CodingAgent.print(client, opts)
       end,
       halt(test)
     )
@@ -206,29 +218,59 @@ defmodule CodingAgent.PrintTest do
   end
 
   defp find_run_process(task) do
-    with {:monitors, [process: run]} <- Process.info(task.pid, :monitors),
-         {:monitors, monitors} <- Process.info(run, :monitors),
-         {:process, conn} <- Enum.find(monitors, &connection_monitor?/1) do
-      {run, conn}
-    else
+    case Process.info(task.pid, :monitors) do
+      {:monitors, [process: run]} -> run
       _ -> nil
     end
   end
 
-  defp connection_monitor?({:process, pid}) do
-    case Process.info(pid, :dictionary) do
-      {:dictionary, dict} ->
-        match?({Helyx.Client.Wire.Connection, :init, _}, Keyword.get(dict, :"$initial_call"))
+  defp fake_print_server(extra_events) do
+    WireClient.fake_server(fn socket ->
+      WireClient.fake_upgrade(socket)
+      WireClient.fake_challenge(socket)
+      _hello = WireClient.client_frame(socket)
 
-      _ ->
-        false
-    end
-  end
+      send_json = fn frame ->
+        :ok = :gen_tcp.send(socket, WireClient.server_frame(1, 1, JSON.encode!(frame)))
+      end
 
-  defp connection_monitor?(_other), do: false
+      send_json.(%{"type" => "welcome", "protocol" => Helyx.Transport.WebSocket.protocol()})
 
-  defp subscription(conn) do
-    conn |> :sys.get_state() |> Map.fetch!(:subs) |> Map.fetch!(:subs) |> Map.keys() |> hd()
+      reply = fn expected_op, result ->
+        %{"type" => "req", "id" => id, "op" => ^expected_op} = WireClient.client_frame(socket)
+        send_json.(%{"type" => "res", "id" => id, "ok" => true, "result" => result})
+      end
+
+      reply.("sessions.live", %{
+        "sessions" => [%{"id" => "s1", "cwd" => nil, "model" => "fake/echo", "status" => "idle"}]
+      })
+
+      reply.("resume", %{"session" => "s1"})
+
+      reply.("sessions.live", %{
+        "sessions" => [%{"id" => "s1", "cwd" => nil, "model" => "fake/echo", "status" => "idle"}]
+      })
+
+      reply.("subscribe", %{
+        "sub" => "sub1",
+        "snapshot" => %{
+          "persisting" => true,
+          "queue" => %{"running" => 0, "held" => 0, "waiting" => 0}
+        }
+      })
+
+      reply.("prompt", %{})
+
+      for {event, seq} <- Enum.with_index(extra_events, 1) do
+        send_json.(%{
+          "type" => "event",
+          "sub" => "sub1",
+          "event" => Map.put(event, "seq", seq)
+        })
+      end
+
+      Process.sleep(100)
+    end)
   end
 
   describe "the CLI and prompt/1" do
@@ -294,20 +336,24 @@ defmodule CodingAgent.PrintTest do
                  assert Helyx.Sessions.list_live(Helyx.Core) == []
 
                  # A session already open for another client stays live.
-                 {:ok, socket, ws} = Attach.connect(sessions)
-                 {:ok, conn, ref} = Connection.open(socket, ws)
-                 assert {:ok, id} = Connection.start(conn, cwd: dir, model: "fake/echo")
-                 assert {:ok, _snapshot, _sub} = Connection.subscribe(conn, id)
+                 {:ok, client} = Attach.connect(sessions)
+
+                 assert {:ok, %{"session" => id}, client} =
+                          Wire.request(client, "start", %{"cwd" => dir, "model" => "fake/echo"})
+
+                 assert {:ok, %{"sub" => _sub}, client} =
+                          Wire.request(client, "subscribe", %{"session" => id})
 
                  assert {0, "two\n", "helyx: session " <> line} =
                           io("", fn -> CLI.main(["-p", "two", "--session", id], halt(self())) end)
 
                  assert_received {:halt, 0}
                  assert String.trim_trailing(line, "\n") == id
-                 assert {:ok, [%{id: ^id, status: :idle}]} = Connection.list_live(conn)
 
-                 Process.exit(conn, :kill)
-                 Process.demonitor(ref, [:flush])
+                 assert {:ok, %{"sessions" => [%{"id" => ^id, "status" => "idle"}]}, client} =
+                          Wire.request(client, "sessions.live", %{})
+
+                 Wire.close(client)
                  :ok
                end)
 
@@ -431,7 +477,7 @@ defmodule CodingAgent.PrintTest do
     end
   end
 
-  describe "run/5" do
+  describe "run/4" do
     test "stop reasons, not-saved notice, main/2 logger/errors/throws/exits, and skill expansion",
          %{tmp_dir: dir} do
       # Start server and trigger the unsaved warning before Print.main redirects
@@ -535,6 +581,36 @@ defmodule CodingAgent.PrintTest do
                Enum.filter(snapshot.messages, &(&1.role == :user))
 
       assert Helyx.Message.text(user) =~ load
+
+      # Regression: print mode does not subscribe with `answers: true`, so a valid `question`
+      # tool call (>= 2 options) fails immediately instead of hanging forever.
+      ask_call = %Helyx.Message.ToolCall{
+        id: "q1",
+        name: "question",
+        arguments: %{
+          "questions" => [
+            %{
+              "question" => "Pick one?",
+              "header" => "Choice",
+              "options" => [
+                %{"label" => "A", "description" => "Option A"},
+                %{"label" => "B", "description" => "Option B"}
+              ]
+            }
+          ]
+        }
+      }
+
+      :ok =
+        Helyx.Provider.Fake.script(srv.core, "ask_non_interactive", [[ask_call], ["continued"]])
+
+      assert {0, "continued\n", ask_stderr} =
+               io("", fn ->
+                 print_run(srv, prompt: "q", cwd: dir, model: "fake/ask_non_interactive")
+               end)
+
+      assert_received {:halt, 0}
+      assert ask_stderr =~ ~r/helyx: session \S+\n\z/
     end
 
     # Flow control: acking every 1,024th seq lets 20,000 deltas pass; suspending acks triggers 4408 close.
@@ -563,6 +639,15 @@ defmodule CodingAgent.PrintTest do
       assert_received {:halt, 0}
       assert out == String.duplicate("x", 20_000) <> "\n"
 
+      # Continuous unpaused stream past the 16,384-event ring window acks in time without 4408.
+      assert {0, cont_out, _stderr} =
+               io("", fn ->
+                 print_run(srv, [prompt: "q", cwd: dir, model: "stop/continuous"], test)
+               end)
+
+      assert_received {:halt, 0}
+      assert cont_out == String.duplicate("x", 20_000) <> "\n"
+
       assert {1, "", slow_stderr} =
                io("", fn ->
                  task =
@@ -571,16 +656,25 @@ defmodule CodingAgent.PrintTest do
                    end)
 
                  assert_receive {:waiting, model}
-                 {run, conn} = run_process(task)
+                 run = run_process(task)
+
+                 %{id: burst_id} =
+                   Enum.find(Helyx.Sessions.list_live(srv.core), &(&1.id != session.id))
+
+                 burst_pid = Helyx.Session.pid(%Helyx.Session{core: srv.core, id: burst_id})
+                 [sub_pid] = Map.keys(:sys.get_state(burst_pid).subscribers)
+                 {:links, [ws_conn]} = Process.info(sub_pid, :links)
                  true = :erlang.suspend_process(run)
                  send(model, :go)
-                 wait_until(fn -> not Process.alive?(conn) end)
+                 wait_until(fn -> not Process.alive?(ws_conn) end)
                  true = :erlang.resume_process(run)
                  Task.await(task, :infinity)
                end)
 
       assert_received {:halt, 1}
       assert slow_stderr =~ ~r/\nhelyx: the server closed a slow connection\n\z/
+      # Owned session must be cleaned up via reconnect even after 4408 closed the primary socket.
+      assert Enum.map(Helyx.Sessions.list_live(srv.core), & &1.id) == [session.id]
     end
 
     defp await_ack(session) do
@@ -644,30 +738,15 @@ defmodule CodingAgent.PrintTest do
       assert stop_stderr =~ ~r/\nhelyx: the session stopped\n\z/
 
       # 3. Oversized notice -> single stderr line <= 4000 bytes.
-      {:ok, s3} =
-        Helyx.Session.start(srv.core, model: "gated/" <> gate, sessions_dir: dir, cwd: dir)
-
-      notice = %Helyx.Event{
-        type: :notice,
-        session_id: s3.id,
-        instance_id: nil,
-        turn_id: nil,
-        seq: 0,
-        data: %{text: String.duplicate("n", 10_000) <> "\nnext"}
-      }
+      notice_port =
+        fake_print_server([
+          %{"type" => "notice", "data" => %{"text" => String.duplicate("n", 10_000) <> "\nnext"}},
+          %{"type" => "turn_end", "data" => %{"outcome" => "error", "error" => "boom"}}
+        ])
 
       assert {1, "", notice_stderr} =
                io("", fn ->
-                 task =
-                   Task.async(fn ->
-                     print_run(srv, [prompt: "fail", cwd: dir, resume: s3.id], test)
-                   end)
-
-                 assert_receive {:waiting, gate_pid}
-                 {run, conn} = run_process(task)
-                 send(run, {:helyx_event, subscription(conn), notice})
-                 send(gate_pid, :go)
-                 Task.await(task, :infinity)
+                 print_run(%{port: notice_port}, [prompt: "fail", resume: "s1"], test)
                end)
 
       assert_received {:halt, 1}
@@ -675,6 +754,43 @@ defmodule CodingAgent.PrintTest do
       assert ["helyx: " <> line] = Enum.filter(lines, &String.starts_with?(&1, "helyx: nn"))
       assert byte_size(line) <= 4000
       refute "next" in lines
+
+      # 4. Malformed known events fail with contract break rather than false success or hang.
+      for bad_events <- [
+            [
+              %{
+                "type" => "message_end",
+                "data" => %{
+                  "message" => %{"role" => "assistant", "content" => [%{"type" => "text"}]}
+                }
+              },
+              %{"type" => "turn_end", "data" => %{"outcome" => "done"}}
+            ],
+            [
+              %{
+                "type" => "message_end",
+                "data" => %{
+                  "message" => %{
+                    "role" => "assistant",
+                    "content" => [%{"type" => "text", "text" => "he"}]
+                  },
+                  "error" => %{"kind" => "failed"}
+                }
+              },
+              %{"type" => "turn_end", "data" => %{"outcome" => "done"}}
+            ],
+            [%{"type" => "turn_end", "data" => %{"outcome" => "error"}}]
+          ] do
+        bad_port = fake_print_server(bad_events)
+
+        assert {1, "", bad_stderr} =
+                 io("", fn ->
+                   print_run(%{port: bad_port}, [prompt: "x", resume: "s1"], test)
+                 end)
+
+        assert_received {:halt, 1}
+        assert bad_stderr =~ "the server broke the wire contract\n"
+      end
     end
 
     defp bg_session(srv, dir, model, answers, gate_name, opts \\ []) do
@@ -759,35 +875,27 @@ defmodule CodingAgent.PrintTest do
       assert stderr2 =~ @held_line
 
       # 3. Normal turn end with a held count arrives without competing background queue_updates.
-      gate = Helyx.Test.Gate.open()
-      fg_call = %Helyx.Message.ToolCall{id: "c1", name: "gate", arguments: %{"gate" => gate}}
-      :ok = Helyx.Provider.Fake.script(srv.core, "bg_held", [[fg_call], ["started"]])
-
-      {:ok, s3} =
-        Helyx.Session.start(srv.core, model: "fake/bg_held", cwd: dir, sessions_dir: dir)
-
-      hold = %Helyx.Event{
-        type: :queue_update,
-        session_id: s3.id,
-        instance_id: nil,
-        turn_id: nil,
-        seq: 0,
-        data: %{steers: 0, follow_ups: 0, running: 0, held: 1, waiting: 0}
-      }
+      held_port =
+        fake_print_server([
+          %{
+            "type" => "queue_update",
+            "data" => %{"running" => 0, "held" => 1, "waiting" => 0}
+          },
+          %{
+            "type" => "message_end",
+            "data" => %{
+              "message" => %{
+                "id" => "m1",
+                "role" => "assistant",
+                "content" => [%{"type" => "text", "text" => "started"}]
+              }
+            }
+          },
+          %{"type" => "turn_end", "data" => %{"outcome" => "done"}}
+        ])
 
       assert {1, "started\n", stderr3} =
-               io("", fn ->
-                 task =
-                   Task.async(fn ->
-                     print_run(srv, [prompt: "q", cwd: dir, resume: s3.id], test)
-                   end)
-
-                 assert_receive {:waiting, fg_pid}
-                 {run, conn} = run_process(task)
-                 send(run, {:helyx_event, subscription(conn), hold})
-                 send(fg_pid, :go)
-                 Task.await(task, :infinity)
-               end)
+               io("", fn -> print_run(%{port: held_port}, [prompt: "q", resume: "s1"], test) end)
 
       assert_received {:halt, 1}
       assert stderr3 =~ @held_line
@@ -858,6 +966,24 @@ defmodule CodingAgent.PrintTest do
       assert sig_stderr =~ ~r/\nhelyx: (the turn was aborted|the session stopped)\n/
       refute_received {:halt, _}
 
+      # 1b. SIGTERM on a session opened by print mode stops it (0 live owned sessions) and halts 143.
+      reset_signal_server()
+
+      io("", fn ->
+        task =
+          Task.async(fn ->
+            print_run(srv, [prompt: "fail", cwd: dir, model: "gated/" <> gate], test)
+          end)
+
+        assert_receive {:waiting, _}
+        :gen_event.notify(:erl_signal_server, :sigterm)
+        assert_receive {:halt, 143}
+        end_wait(task)
+      end)
+
+      assert Enum.map(Helyx.Sessions.list_live(srv.core), & &1.id) == [s1.id]
+      refute_received {:halt, _}
+
       # 2. SIGHUP first sets status 129 even if SIGTERM follows.
       reset_signal_server()
 
@@ -887,7 +1013,7 @@ defmodule CodingAgent.PrintTest do
             Task.async(fn -> print_run(srv, [prompt: "q", cwd: dir, resume: bg.id], test) end)
 
           assert turn_end(bg) == %{outcome: :done}
-          {run, _conn} = run_process(task)
+          run = run_process(task)
           :gen_event.notify(:erl_signal_server, signal)
           assert_receive {:halt, ^status}
           Process.exit(run, :kill)

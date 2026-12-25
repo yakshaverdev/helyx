@@ -9,8 +9,7 @@ defmodule CodingAgent.AttachTest do
   import Helyx.Test.WireClient,
     only: [fake_challenge: 1, fake_server: 1, fake_upgrade: 1, server_frame: 3, client_frame: 1]
 
-  alias CodingAgent.{Attach, CLI, Lock, LogFile, Serve}
-  alias Helyx.Test.WireClient
+  alias CodingAgent.{Attach, CLI, Lock, LogFile, Serve, Wire}
   alias Helyx.Transport.WebSocket
 
   @moduletag :tmp_dir
@@ -81,12 +80,11 @@ defmodule CodingAgent.AttachTest do
        %{tmp_dir: dir, sessions: sessions, server_file: file} do
     task = start_serve(file)
 
-    assert {{:ok, socket, _ws}, ""} =
+    assert {{:ok, client}, ""} =
              with_io(:stderr, fn ->
-               {:ok, s, ws} = Attach.connect(sessions)
+               {:ok, c} = Attach.connect(sessions)
 
-               assert %{"ok" => true, "result" => %{"sessions" => []}} =
-                        WireClient.request(s, "1", "sessions.live", %{})
+               assert {:ok, %{"sessions" => []}, c} = Wire.request(c, "sessions.live", %{})
 
                # Second server in same VM is rejected immediately (and creates target dir with 0700).
                other = Path.join(dir, "other")
@@ -95,7 +93,7 @@ defmodule CodingAgent.AttachTest do
                         {:error, "could not start a server: a server runs in this VM already"}
 
                assert (File.stat!(other).mode &&& 0o777) == 0o700
-               {:ok, s, ws}
+               {:ok, c}
              end)
 
     # Wire start/resume error paths, path-traversal id check, and missing session folder via `-p`.
@@ -113,8 +111,8 @@ defmodule CodingAgent.AttachTest do
     gone = Path.join(dir, "gone")
     File.mkdir_p!(gone)
 
-    assert %{"ok" => true, "result" => %{"session" => id}} =
-             WireClient.request(socket, "2", "start", %{"cwd" => gone})
+    assert {:ok, %{"session" => id}, client} = Wire.request(client, "start", %{"cwd" => gone})
+    Wire.close(client)
 
     File.rmdir!(gone)
 
@@ -151,10 +149,9 @@ defmodule CodingAgent.AttachTest do
   test "launcher boots detached server with 0700 dir, rotates server.log at cap, and CLI falls back to in-VM server without launcher",
        %{tmp_dir: dir, sessions: sessions, server_file: file} do
     # 1. Start with no data dir: creates 0700 dir, spawns detached launcher, attaches.
-    assert {:ok, socket, _ws} = Attach.start(sessions, launcher(dir, "fake/echo"))
-
-    assert %{"ok" => true, "result" => %{"sessions" => []}} =
-             WireClient.request(socket, "1", "sessions.live", %{})
+    assert {:ok, client} = Attach.start(sessions, launcher(dir, "fake/echo"))
+    assert {:ok, %{"sessions" => []}, client} = Wire.request(client, "sessions.live", %{})
+    Wire.close(client)
 
     assert File.read!(Path.join(dir, "args")) == "serve\n"
     assert [pid, pid] = dir |> Path.join("group") |> File.read!() |> String.split()
@@ -332,7 +329,8 @@ defmodule CodingAgent.AttachTest do
       send(test, :written)
     end)
 
-    assert {:ok, _socket, _ws} = Attach.connect(sessions)
+    assert {:ok, client} = Attach.connect(sessions)
+    Wire.close(client)
     assert_receive :written
     Lock.release(lock2)
 
@@ -344,10 +342,9 @@ defmodule CodingAgent.AttachTest do
   test "a launcher whose boot passes the read wait is still attached to",
        %{tmp_dir: dir, sessions: sessions} do
     path = launcher(dir, "fake/echo", Serve.wait_ms() + 1_000)
-    assert {:ok, socket, _ws} = Attach.start(sessions, path)
-
-    assert %{"ok" => true, "result" => %{"sessions" => []}} =
-             WireClient.request(socket, "1", "sessions.live", %{})
+    assert {:ok, client} = Attach.start(sessions, path)
+    assert {:ok, %{"sessions" => []}, client} = Wire.request(client, "sessions.live", %{})
+    Wire.close(client)
   end
 
   @tag :slow

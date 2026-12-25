@@ -1,34 +1,26 @@
 defmodule CodingAgent.LogFile do
   @moduledoc """
-  Holds the log of the VM while the TUI owns the terminal: no log line
-  reaches the terminal, and the lines go to a file.
+  Routes VM logs to a rotating file (`server.log`) while a detached
+  `helyx serve` runs, suppressing duplicate output on `:default`.
   """
 
-  @filter :helyx_tui_log
-  @handler :helyx_tui_log
+  @filter :helyx_server_log
+  @handler :helyx_server_log
   @max_log_bytes 10_485_760
 
-  @typedoc "`:ok` when the lines go to the file, or the notice of a run with no file log."
+  @typedoc "`:ok` when logs route to the file, or `{:error, notice}` when the path cannot be opened."
   @type held() :: :ok | {:error, String.t()}
 
   @doc """
-  The cap of a log file, in bytes, before the sink rotates it: the log of
-  the TUI at this size and the log of `server.log` before a write passes
-  it. Each keeps one older file, `<path>.0`.
+  The cap of `server.log`, in bytes, before rotation (keeping one older file, `<path>.0`).
   """
   @spec max_bytes() :: pos_integer()
   def max_bytes, do: @max_log_bytes
 
   @doc """
-  Runs `fun` with the log held: the file handler `:helyx_tui_log` writes
-  the events to `path`, then a filter on the `:default` handler drops
-  every event, and the events that `:default` has queued go to the
-  terminal before `fun` starts. `fun` gets `:ok`, or `{:error, notice}` when
-  `path` is there and not a regular file, or does not open: then no file
-  log runs, and no line reaches the terminal either. At the end the
-  filter on `:default` goes, then a filter closes the file handler, also
-  when `fun` raises; the file handler stays for the next hold. One process holds at a time. Returns the result of `fun`
-  (`docs/features/coding-agent.md`, "TUI").
+  Runs `fun` with VM logs routed to the rotating file handler `:helyx_server_log`
+  at `path` and `:default` suppressed. Restores `:default` and flushes/removes
+  the file handler on exit.
   """
   @spec run(Path.t(), (held() -> result)) :: result when result: term()
   def run(path, fun) do
@@ -36,10 +28,9 @@ defmodule CodingAgent.LogFile do
 
     try do
       hush()
-      drain()
       fun.(held)
     after
-      release()
+      _ = :logger.remove_handler_filter(:default, @filter)
       close()
     end
   end
@@ -52,16 +43,13 @@ defmodule CodingAgent.LogFile do
     end
   end
 
-  # Flush events queued on `:default` before the TUI takes over the terminal.
-  defp drain do
-    case :logger.get_handler_config(:default) do
-      {:ok, %{module: :logger_std_h}} -> sync(:default)
-      _none_or_other -> :ok
-    end
-  end
+  @doc false
+  @spec drop(:logger.log_event(), term()) :: :stop
+  def drop(_event, _args), do: :stop
 
-  defp release do
-    _ = :logger.remove_handler_filter(:default, @filter)
+  defp close do
+    _ = sync(@handler)
+    _ = :logger.remove_handler(@handler)
     :ok
   end
 
@@ -70,18 +58,6 @@ defmodule CodingAgent.LogFile do
     :ok
   catch
     :exit, {_reason, {:gen_server, :call, _args}} -> :ok
-  end
-
-  @doc false
-  @spec drop(:logger.log_event(), term()) :: :stop
-  def drop(_event, _args), do: :stop
-
-  # Flush before exit because the VM may halt right after the TUI returns.
-  defp close do
-    case :logger.add_handler_filter(@handler, @filter, {&__MODULE__.drop/2, :closed}) do
-      :ok -> sync(@handler)
-      {:error, _not_found_or_closed} -> :ok
-    end
   end
 
   # Use `lstat` so a FIFO or symlink is rejected before opening can block the logger.
@@ -97,25 +73,8 @@ defmodule CodingAgent.LogFile do
   end
 
   defp open(:ok, path) do
+    _ = :logger.remove_handler(@handler)
     file = path |> Path.absname() |> String.to_charlist()
-
-    case :logger.get_handler_config(@handler) do
-      {:ok, %{config: %{file: ^file}}} ->
-        _ = :logger.remove_handler_filter(@handler, @filter)
-        :ok
-
-      {:ok, _other} ->
-        :ok = :logger.remove_handler(@handler)
-        add(file)
-
-      {:error, {:not_found, @handler}} ->
-        add(file)
-    end
-  end
-
-  defp open(error, _path), do: error
-
-  defp add(file) do
     config = %{file: file, max_no_bytes: @max_log_bytes, max_no_files: 1}
     handler = Map.put(settings(), :config, config)
 
@@ -124,6 +83,8 @@ defmodule CodingAgent.LogFile do
       {:error, {:handler_not_added, {:open_failed, _file, reason}}} -> {:error, posix(reason)}
     end
   end
+
+  defp open(error, _path), do: error
 
   # Mirror `:default` config while stripping any leftover drop filter from a killed holder.
   defp settings do

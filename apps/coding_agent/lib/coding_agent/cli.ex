@@ -292,8 +292,8 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  defp server_ready({:ok, socket, _ws}, fun) do
-    :ok = :gen_tcp.close(socket)
+  defp server_ready({:ok, client}, fun) do
+    :ok = CodingAgent.Wire.close(client)
     fun.(:ok)
   end
 
@@ -378,8 +378,8 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  defp answer(opts, run, {:ok, socket, ws}),
-    do: CodingAgent.print(socket, ws, Keyword.take(opts, [:model]) ++ run)
+  defp answer(opts, run, {:ok, client}),
+    do: CodingAgent.print(client, Keyword.take(opts, [:model]) ++ run)
 
   defp answer(_opts, _run, {:error, text}), do: {:error, {:attach, text}}
 
@@ -397,7 +397,7 @@ defmodule CodingAgent.CLI do
 
   defp connect(dir), do: CodingAgent.Attach.connect(dir)
 
-  defp server({:ok, socket, ws}, _dir, _launcher, fun), do: fun.({:ok, socket, ws})
+  defp server({:ok, client}, _dir, _launcher, fun), do: fun.({:ok, client})
   defp server(:none, dir, nil, fun), do: CodingAgent.Attach.serve(dir, @default_model, fun)
   defp server(:none, dir, launcher, fun), do: fun.(CodingAgent.Attach.start(dir, launcher))
 

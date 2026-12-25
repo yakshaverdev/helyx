@@ -32,13 +32,13 @@ defmodule Helyx.Transport.WebSocket.WireTest do
   defp event(type, data),
     do: %Event{type: type, session_id: "s1", instance_id: "i1", turn_id: "t1", seq: 3, data: data}
 
-  # Exercise the real outbound frame path (`Frame.encode/1` + `Frame.decode/2` `:outbound`).
+  # Exercise the real outbound frame encoding path.
   defp wire(value) do
-    {:frame, %{"v" => decoded}} =
+    %{"v" => decoded} =
       %{"type" => "x", "v" => value}
       |> Frame.encode()
       |> IO.iodata_to_binary()
-      |> Frame.decode(:outbound)
+      |> JSON.decode!()
 
     decoded
   end

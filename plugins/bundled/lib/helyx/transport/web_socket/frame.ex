@@ -4,7 +4,6 @@ defmodule Helyx.Transport.WebSocket.Frame do
   alias Helyx.Transport.WebSocket.Bounds
 
   @max_request Bounds.get("request_bytes")
-  @max_server_frame Bounds.get("server_frame_bytes")
   @max_inbound_depth 128
   @max_inbound_values 65_536
 
@@ -12,30 +11,13 @@ defmodule Helyx.Transport.WebSocket.Frame do
   @spec max_request() :: pos_integer()
   def max_request, do: @max_request
 
-  @doc "The largest outbound server frame in bytes."
-  @spec max_server_frame() :: pos_integer()
-  def max_server_frame, do: @max_server_frame
-
   def encode(frame), do: JSON.encode_to_iodata!(frame)
 
-  def decode(text, direction \\ :inbound)
-
-  def decode(text, :inbound) do
+  def decode(text) do
     if byte_size(text) > @max_request do
       {:close, 4413}
     else
       decode_inbound(text)
-    end
-  end
-
-  def decode(text, :outbound) do
-    if byte_size(text) > @max_server_frame do
-      {:close, 4413}
-    else
-      case JSON.decode(text, :ok, string: &:binary.copy/1) do
-        {%{"type" => type} = frame, :ok, ""} when is_binary(type) -> {:frame, frame}
-        _ -> {:close, 4400}
-      end
     end
   end
 

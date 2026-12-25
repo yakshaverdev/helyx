@@ -1,5 +1,5 @@
 defmodule Helyx.Transport.WebSocket.FrameTest do
-  # Decode bounds of one frame, inbound and outbound (docs/features/wire-protocol.md).
+  # Decode bounds of one inbound frame (docs/features/wire-protocol.md).
   use ExUnit.Case, async: true
 
   alias Helyx.Transport.WebSocket.Frame
@@ -19,7 +19,7 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
              decode_bounded(~s({"type":"x","v":[#{nines.(310, 25_000)},#{over}]}))
   end
 
-  test "enforces inbound depth/value bounds while keeping outbound server frames uncapped" do
+  test "enforces inbound depth, value, and request-size bounds" do
     # Outer object is depth 1; 127 nested objects reach depth 128; 128 nested objects exceed it.
     nested = fn n ->
       ~s({"type":"x","v":) <> String.duplicate(~s({"":), n) <> "0" <> String.duplicate("}", n + 1)
@@ -27,8 +27,6 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
 
     assert {:frame, _} = Frame.decode(nested.(127))
     assert {:close, 4400} = Frame.decode(nested.(128))
-    # Outbound frames do not apply the inbound depth cap so deep tool arguments still decode.
-    assert {:frame, _} = Frame.decode(nested.(128), :outbound)
 
     assert {:close, 4400} = Frame.decode(~s({"type":"x","v":1e400}))
     assert {:close, 4400} = Frame.decode(~s({"type":"x","v":-1e400}))
@@ -40,12 +38,10 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
     zeros = &(~s({"type":"x","v":[) <> String.duplicate("0,", &1 - 1) <> "0]}")
     assert {:frame, _} = Frame.decode(zeros.(65_531))
     assert {:close, 4400} = Frame.decode(zeros.(65_532))
-    assert {:frame, _} = Frame.decode(zeros.(65_532), :outbound)
 
-    # Inbound frames over max_request close with 4413; outbound admits larger server frames.
+    # Inbound frames over max_request close with 4413.
     over_req = ~s({"type":"x","v":"#{String.duplicate("a", Frame.max_request())}"})
     assert {:close, 4413} = Frame.decode(over_req)
-    assert {:frame, %{"type" => "x"}} = Frame.decode(over_req, :outbound)
   end
 
   test "accepts max Core answer/UIBlock depth and enforces native 310-digit JSON integer limit" do
@@ -79,20 +75,16 @@ defmodule Helyx.Transport.WebSocket.FrameTest do
     block_over = %{"kind" => "k", "text" => "t", "d" => nest.(64)}
     assert {:ok, ^block_ok} = Helyx.UIBlock.check(block_ok)
     assert :error = Helyx.UIBlock.check(block_over)
-    ev_frame = %{"type" => "event", "sub" => "0", "event" => %{"data" => %{"block" => block_ok}}}
-    assert {:frame, ^ev_frame} = Frame.decode(JSON.encode!(ev_frame), :outbound)
 
-    for direction <- [:inbound, :outbound] do
-      for raw <- [String.duplicate("9", 310), "-" <> String.duplicate("9", 310)] do
-        expected = String.to_integer(raw)
+    for raw <- [String.duplicate("9", 310), "-" <> String.duplicate("9", 310)] do
+      expected = String.to_integer(raw)
 
-        assert {:frame, %{"type" => "x", "v" => ^expected}} =
-                 Frame.decode(~s({"type":"x","v":#{raw}}), direction)
-      end
+      assert {:frame, %{"type" => "x", "v" => ^expected}} =
+               Frame.decode(~s({"type":"x","v":#{raw}}))
+    end
 
-      for over <- [String.duplicate("9", 311), "-" <> String.duplicate("9", 311)] do
-        assert {:close, 4400} = Frame.decode(~s({"type":"x","v":#{over}}), direction)
-      end
+    for over <- [String.duplicate("9", 311), "-" <> String.duplicate("9", 311)] do
+      assert {:close, 4400} = Frame.decode(~s({"type":"x","v":#{over}}))
     end
   end
 
