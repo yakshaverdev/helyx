@@ -20,7 +20,7 @@ defmodule Helyx.Hub.Server do
   @seen_ms 1_000
   @max_users 64
   @max_tokens 16
-  @feed_events [:ask, :ask_end, :turn_end]
+  @feed_events [:ask, :ask_end, :message_end, :turn_end]
   @feed_keys [:live | @feed_events]
   @rewatch_ms 100
 
@@ -30,25 +30,25 @@ defmodule Helyx.Hub.Server do
     Process.flag(:trap_exit, true)
 
     with {:ok, store} <- config.store.open(path: config.path) do
-      case default_owner(config.store, store, config.default_owner) do
-        {:ok, owner_id} ->
-          state =
-            Map.merge(config, %{
-              db: store,
-              default_owner_id: owner_id,
-              feed: nil,
-              feed_dropped: 0,
-              feed_ref: nil,
-              feed_timer: nil
-            })
-            |> Live.init()
-            |> Connections.init()
-            |> Wake.init()
-            |> RecordFeed.init()
-            |> watch_feed()
+      with {:ok, owner_id} <- default_owner(config.store, store, config.default_owner),
+           :ok <- config.store.sync_sessions(store, owner_id) do
+        state =
+          Map.merge(config, %{
+            db: store,
+            default_owner_id: owner_id,
+            feed: nil,
+            feed_dropped: 0,
+            feed_ref: nil,
+            feed_timer: nil
+          })
+          |> Live.init()
+          |> Connections.init()
+          |> Wake.init()
+          |> RecordFeed.init()
+          |> watch_feed()
 
-          {:ok, state, {:continue, :live}}
-
+        {:ok, state, {:continue, :live}}
+      else
         {:error, _} = error ->
           config.store.close(store)
           error
@@ -80,8 +80,7 @@ defmodule Helyx.Hub.Server do
     {:noreply, poll(state)}
   end
 
-  defp poll(state),
-    do: state |> synced() |> RecordFeed.flush_silent() |> RecordFeed.repaired() |> Wake.poll()
+  defp poll(state), do: state |> synced() |> RecordFeed.repaired() |> Wake.poll()
 
   # Store count before syncing so drops during the sync trigger another repair next poll.
   defp synced(%{feed: nil} = state), do: state
@@ -167,22 +166,11 @@ defmodule Helyx.Hub.Server do
     if Live.stale?(state, live.id, pid) do
       state
     else
-      existed? = RecordFeed.row?(state, live.id)
-      in_flight? = Live.start_in_flight?(state)
+      kind = if Live.running?(state, live.id), do: "changed", else: "new"
       state = Live.watch(state, live.id, pid, Atom.to_string(live.status))
-      deadline = System.monotonic_time(:millisecond) + @seen_ms
-
-      case Records.seen(live, deadline, state) do
-        :ok -> announce(state, live.id, existed?, in_flight?)
-        _error -> RecordFeed.failed(state)
-      end
+      RecordFeed.changed(state, live.id, kind)
     end
   end
-
-  defp announce(state, session_id, :absent, true), do: RecordFeed.silent(state, session_id)
-
-  defp announce(state, session_id, existed?, _in_flight?),
-    do: RecordFeed.changed(state, session_id, if(existed? == :absent, do: "new", else: "changed"))
 
   @impl true
   def handle_call({:hub, deadline, request}, {caller, _tag}, state) do
@@ -195,53 +183,61 @@ defmodule Helyx.Hub.Server do
     end
   end
 
-  defp serve({:start, auth, _cwd_bytes} = request, caller, deadline, state) do
-    with :ok <- Rules.handle(request, deadline, state),
-         {:ok, state} <-
-           Live.reserve(state, auth.user, caller, auth.user != state.default_owner_id) do
-      {:ok, state}
+  defp serve({:start, auth, cwd_bytes}, caller, deadline, state),
+    do: serve({:start, auth, cwd_bytes, nil}, caller, deadline, state)
+
+  defp serve({:start, auth, cwd_bytes, reserved_id}, caller, deadline, state) do
+    record? = auth.user != state.default_owner_id
+
+    with :ok <- Rules.handle({:start, auth, cwd_bytes}, deadline, state),
+         {:ok, state} <- Live.reserve(state, auth.user, caller, record?, reserved_id) do
+      reply = if record?, do: {:ok, Live.reserved_id(state, caller)}, else: :ok
+      {reply, state}
     else
       error -> {error, state}
     end
   end
 
-  # Reserve slot before touching the record so cap rejections mutate nothing.
-  defp serve({:resume, auth, id, exists?, running?}, caller, deadline, state) do
-    with :ok <- Rules.handle({:session, auth, :resume, id, exists?, nil}, deadline, state),
+  # Reserve slot before returning so cap rejections mutate nothing.
+  defp serve({:resume, auth, id, running?}, caller, deadline, state) do
+    with :ok <- Rules.handle({:session, auth, :resume, id}, deadline, state),
          {:ok, state} <- place(state, auth.user, caller, id, running?) do
-      {reply, state} =
-        touched(Rules.touch(id, {:touch, nil}, deadline, state), :ok, caller, state)
-
-      {reply, if(reply == :ok, do: RecordFeed.changed(state, id, "changed"), else: state)}
+      {:ok, RecordFeed.changed(state, id, "changed")}
     else
       error -> {error, state}
     end
   end
 
-  defp serve({:newest, auth, _cwd, _scanned} = request, caller, deadline, state) do
+  defp serve({:newest, auth, _cwd} = request, caller, deadline, state) do
     case Records.handle(request, deadline, state) do
-      {:ok, id} ->
-        state = RecordFeed.refresh(state, auth.user)
-        newest_place(auth, id, caller, deadline, state)
-
-      error ->
-        {error, state}
+      {:ok, id} -> newest_place(auth, id, caller, state)
+      error -> {error, state}
     end
   end
 
   defp serve({:started, auth, start, pid}, caller, deadline, state) do
-    existed? = RecordFeed.row?(state, start.session_id)
-    prior_owner = RecordFeed.owner(state, start.session_id)
+    was_pending? = Live.pending?(state, start.session_id)
+
+    prior_access =
+      if was_pending?, do: {:ok, :missing}, else: Rules.access(start.session_id, state)
+
+    prior_owner = access_owner(prior_access)
     reply = Rules.handle({:started, auth, start}, deadline, state)
     state = Live.started(state, caller, start.session_id, pid, auth.user)
-    state = started_change(reply, state, auth.user, start.session_id, existed?, prior_owner)
 
-    {reply, RecordFeed.flush_silent(state)}
+    state =
+      if reply == :ok or reply == {:error, :failed},
+        do: lost_readers(prior_access, auth.user, start.session_id, state),
+        else: state
+
+    state = started_change(reply, state, auth.user, start.session_id, prior_owner)
+
+    {reply, state}
   end
 
   defp serve({:resumed, auth, id, pid}, caller, deadline, state) do
     reply = Rules.handle({:credential, auth}, deadline, state)
-    {reply, state |> Live.started(caller, id, pid, auth.user) |> RecordFeed.flush_silent()}
+    {reply, Live.started(state, caller, id, pid, auth.user)}
   end
 
   defp serve({:actor, id}, _caller, deadline, state),
@@ -260,8 +256,10 @@ defmodule Helyx.Hub.Server do
     {reply, state}
   end
 
-  defp serve(:release, caller, _deadline, state),
-    do: {:ok, state |> Live.release(caller) |> RecordFeed.flush_silent()}
+  defp serve(:release, caller, _deadline, state) do
+    released_id = Live.pending_for(state, caller)
+    {:ok, state |> Live.release(caller) |> RecordFeed.flush_pending(released_id)}
+  end
 
   defp serve({:hello, token_id, connection}, _caller, deadline, state) do
     case Rules.handle({:hello, token_id}, deadline, state) do
@@ -293,11 +291,21 @@ defmodule Helyx.Hub.Server do
 
     case handle(request, deadline, state) do
       :ok when shared? ->
-        state = state |> Connections.close_others([state.default_owner_id]) |> killed(user_id)
+        state =
+          state
+          |> Connections.close_others([state.default_owner_id])
+          |> killed(user_id)
+          |> RecordFeed.refresh(state.default_owner_id)
+
         {{:ok, revoke_in_core(state, caller, tokens)}, state}
 
       :ok ->
-        state = state |> Connections.close_user(user_id) |> killed(user_id)
+        state =
+          state
+          |> Connections.close_user(user_id)
+          |> killed(user_id)
+          |> RecordFeed.refresh(state.default_owner_id)
+
         {{:ok, revoke_in_core(state, caller, tokens)}, state}
 
       error ->
@@ -305,55 +313,37 @@ defmodule Helyx.Hub.Server do
     end
   end
 
-  defp serve({:record_get, _auth, id, _found} = request, _caller, deadline, state) do
-    existed? = RecordFeed.row?(state, id)
-    reply = handle(request, deadline, state)
-
-    {reply,
-     if(match?({:ok, _}, reply) and existed? == :absent,
-       do: RecordFeed.changed(state, id, "new"),
-       else: state
-     )}
-  end
-
-  defp serve({:record_delete, auth, id, found} = request, _caller, deadline, state) do
+  defp serve({:record_delete, auth, id} = request, _caller, deadline, state) do
     owner = RecordFeed.owner(state, id)
-    {reply, state} = readers_change(request, auth.user, id, found != nil, deadline, state)
-    {reply, if(reply == :ok, do: RecordFeed.removed(state, id, owner), else: state)}
+    {reply, state} = readers_change(request, auth.user, id, deadline, state)
+    {reply, deleted_record(reply, state, id, owner)}
   end
 
-  defp serve({:record_update, auth, id, found, _changes} = request, _caller, deadline, state) do
-    {reply, state} = readers_change(request, auth.user, id, found != nil, deadline, state)
+  defp serve({:record_update, auth, id, _changes} = request, _caller, deadline, state) do
+    {reply, state} = readers_change(request, auth.user, id, deadline, state)
 
     {reply,
      if(match?({:ok, _}, reply), do: RecordFeed.changed(state, id, "changed"), else: state)}
   end
 
-  defp serve({:record_organize, _auth, id, _found, _action} = request, _caller, deadline, state) do
+  defp serve({:record_organize, _auth, id, action} = request, _caller, deadline, state) do
     reply = handle(request, deadline, state)
 
-    {reply,
-     if(match?({:ok, _}, reply), do: RecordFeed.changed(state, id, "changed"), else: state)}
+    state =
+      if match?({:ok, _}, reply) do
+        state
+        |> Records.mark_read_synced(id, action)
+        |> RecordFeed.changed(id, "changed")
+      else
+        state
+      end
+
+    {reply, state}
   end
 
   defp serve({:project_delete, auth, _project} = request, _caller, deadline, state) do
     reply = handle(request, deadline, state)
     {reply, if(reply == :ok, do: RecordFeed.refresh(state, auth.user), else: state)}
-  end
-
-  defp serve(
-         {:session, _auth, _kind, id, _exists?, {:touch, _prompt}} = request,
-         _caller,
-         deadline,
-         state
-       ) do
-    reply = handle(request, deadline, state)
-    {reply, if(reply == :ok, do: RecordFeed.changed(state, id, "changed"), else: state)}
-  end
-
-  defp serve({:saved, auth, _cwd, _cursor, _limit, _scanned} = request, _caller, deadline, state) do
-    reply = Records.handle(request, deadline, state)
-    {reply, if(match?({:ok, _}, reply), do: RecordFeed.refresh(state, auth.user), else: state)}
   end
 
   defp serve({:records_subscribe, auth, pid}, _caller, deadline, state) do
@@ -383,11 +373,11 @@ defmodule Helyx.Hub.Server do
   defp serve({:wake_gone, row}, caller, deadline, state) do
     {reply, state} = Wake.serve({:wake_refused, row}, caller, deadline, state)
     id = row.session_id
-    {_, state} = readers_change({:record_gone, id}, row.owner, id, false, deadline, state)
+    {_, state} = readers_change({:record_gone, id}, row.owner, id, deadline, state)
     {reply, RecordFeed.removed(state, id, row.owner)}
   end
 
-  defp serve({:wake_outcome, row, {:delivered, _head}} = request, caller, deadline, state) do
+  defp serve({:wake_outcome, row, :delivered} = request, caller, deadline, state) do
     {reply, state} = Wake.serve(request, caller, deadline, state)
 
     {reply,
@@ -410,31 +400,34 @@ defmodule Helyx.Hub.Server do
 
   defp serve(request, _caller, deadline, state), do: {handle(request, deadline, state), state}
 
-  defp newest_place(auth, id, caller, deadline, state) do
+  defp access_owner({:ok, %{owner: owner}}), do: owner
+  defp access_owner(_other), do: nil
+
+  defp newest_place(auth, id, caller, state) do
     running? = Helyx.Session.pid(%Helyx.Session{id: id, core: state.core}) != nil
 
     case place(state, auth.user, caller, id, running?) do
-      {:ok, state} -> newest_touch(id, caller, deadline, state)
+      {:ok, state} -> {{:ok, id}, RecordFeed.changed(state, id, "changed")}
       error -> {error, state}
     end
   end
 
-  defp newest_touch(id, caller, deadline, state) do
-    {reply, state} =
-      touched(Rules.touch(id, {:touch, nil}, deadline, state), {:ok, id}, caller, state)
+  defp deleted_record(:ok, %{default_owner_id: owner} = state, id, owner),
+    do: RecordFeed.changed(state, id, "changed")
 
-    {reply, if(reply == {:ok, id}, do: RecordFeed.changed(state, id, "changed"), else: state)}
+  defp deleted_record(:ok, state, id, prior_owner) do
+    state |> RecordFeed.removed(id, prior_owner) |> RecordFeed.changed(id, "changed")
   end
 
-  defp started_change(:ok, %{default_owner_id: user} = state, user, id, existed?, _prior) do
-    state = RecordFeed.forget(state, id)
-    RecordFeed.changed(state, id, if(existed? == :absent, do: "new", else: "changed"))
-  end
+  defp deleted_record(_error, state, _id, _owner), do: state
 
-  defp started_change(:ok, state, _user, id, _existed?, prior_owner),
+  defp started_change(:ok, %{default_owner_id: user} = state, user, id, _prior),
+    do: RecordFeed.changed(state, id, "changed")
+
+  defp started_change(:ok, state, _user, id, prior_owner),
     do: RecordFeed.moved(state, id, prior_owner)
 
-  defp started_change(_error, state, _user, _id, _existed?, _prior), do: state
+  defp started_change(_error, state, _user, _id, _prior), do: state
 
   defp killed(state, user_id), do: Wake.kill(state, &(&1.owner == user_id))
 
@@ -466,41 +459,61 @@ defmodule Helyx.Hub.Server do
     ref
   end
 
-  defp touched(:ok, reply, _caller, state), do: {reply, state}
-
-  defp touched(error, _reply, caller, state),
-    do: {error, state |> Live.release(caller) |> RecordFeed.flush_silent()}
-
   defp place(state, user, caller, id, running?) do
     if running? or Live.running?(state, id),
       do: {:ok, state},
       else: Live.reserve(state, user, caller, false)
   end
 
-  defp readers_change(request, user, id, exists?, deadline, state) do
-    before = Rules.access(id, exists?, state)
+  defp readers_change(request, user, id, deadline, state) do
+    before = Rules.access(id, state)
 
     case handle(request, deadline, state) do
       # On `:failed`, the write may have committed, so close readers conservatively.
-      {:error, :failed} = reply -> {reply, lost_readers(reply, user, id, exists?, state)}
+      {:error, :failed} = reply -> {reply, lost_readers(reply, user, id, state)}
       {:error, _} = reply -> {reply, state}
-      reply -> {reply, lost_readers(before, user, id, exists?, state)}
+      reply -> {reply, lost_readers(before, user, id, state)}
     end
   end
 
-  # Keep the prior owner (caller) and new owner connected so the caller receives its reply.
-  defp lost_readers({:ok, %{visibility: "hub", owner: owner}}, _user, id, exists?, state) do
-    case Rules.access(id, exists?, state) do
-      {:ok, %{visibility: "hub"}} -> state
-      {:ok, %{owner: now}} -> Connections.close_others(state, [owner, now])
-      _missing_or_failed -> Connections.close_others(state, [owner])
+  # Keep the prior owner (caller) and new owner connected so unsubscribed callers receive replies,
+  # while revoking any open session subscriptions if ownership moved away from the prior owner.
+  defp lost_readers({:ok, %{visibility: "hub", owner: owner}}, _user, id, state) do
+    case Rules.access(id, state) do
+      {:ok, %{visibility: "hub"}} ->
+        state
+
+      {:ok, %{owner: now}} ->
+        state
+        |> Connections.close_others([owner, now])
+        |> maybe_revoke_owner(owner, now, id)
+
+      _missing_or_failed ->
+        state
+        |> Connections.close_others([owner])
+        |> Connections.revoke_session(owner, id)
     end
   end
 
-  defp lost_readers({:ok, _not_shared}, _user, _id, _exists?, state), do: state
+  defp lost_readers({:ok, %{owner: owner}}, _user, id, state) do
+    case Rules.access(id, state) do
+      {:ok, %{owner: ^owner}} -> state
+      _changed_or_failed -> Connections.revoke_session(state, owner, id)
+    end
+  end
 
-  defp lost_readers(_failed, user, _id, _exists?, state),
-    do: Connections.close_others(state, [user])
+  defp lost_readers({:ok, :missing}, _user, _id, state), do: state
+
+  defp lost_readers(_failed, user, id, state) do
+    state
+    |> Connections.close_others([user])
+    |> Connections.revoke_session(user, id)
+  end
+
+  defp maybe_revoke_owner(state, owner, owner, _id), do: state
+
+  defp maybe_revoke_owner(state, owner, _now, id),
+    do: Connections.revoke_session(state, owner, id)
 
   @impl true
   def handle_info({:helyx_feed, pid, %Helyx.Sessions.Live{} = live}, state),
@@ -521,6 +534,20 @@ defmodule Helyx.Hub.Server do
 
     if Live.running?(state, id),
       do: {:noreply, state |> ask(type, id, ask_id) |> RecordFeed.changed(id, "changed")},
+      else: {:noreply, state}
+  end
+
+  def handle_info(
+        {:helyx_feed, _pid,
+         %Helyx.Event{
+           type: :message_end,
+           session_id: id,
+           data: %{message: %Helyx.Message{role: :user}}
+         }},
+        state
+      ) do
+    if Live.running?(state, id),
+      do: {:noreply, RecordFeed.changed(state, id, "changed")},
       else: {:noreply, state}
   end
 
@@ -545,6 +572,7 @@ defmodule Helyx.Hub.Server do
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
     id = Live.watched(state, ref)
+    released_id = if id == nil, do: Live.pending_for(state, pid, ref)
     state = state |> Live.down(ref, pid) |> Connections.down(ref) |> Wake.ended(ref)
 
     state =
@@ -555,11 +583,10 @@ defmodule Helyx.Hub.Server do
         id ->
           state
           |> RecordFeed.clear_asks(id)
-          |> RecordFeed.forget(id)
           |> RecordFeed.changed(id, "changed")
       end
 
-    {:noreply, state |> RecordFeed.down(ref) |> RecordFeed.flush_silent()}
+    {:noreply, state |> RecordFeed.down(ref) |> RecordFeed.flush_pending(released_id)}
   end
 
   def handle_info(:rewatch_feed, %{feed_ref: nil} = state),
@@ -576,8 +603,10 @@ defmodule Helyx.Hub.Server do
     end
   end
 
-  def handle_info({:place_expired, caller, monitor}, state),
-    do: {:noreply, state |> Live.expired(caller, monitor) |> RecordFeed.flush_silent()}
+  def handle_info({:place_expired, caller, monitor}, state) do
+    released_id = Live.pending_for(state, caller, monitor)
+    {:noreply, state |> Live.expired(caller, monitor) |> RecordFeed.flush_pending(released_id)}
+  end
 
   def handle_info(:wake_poll, state), do: {:noreply, poll(state)}
   def handle_info({:wake_kill, ref}, state), do: {:noreply, Wake.expired(state, ref)}
@@ -620,8 +649,8 @@ defmodule Helyx.Hub.Server do
   defp handle({:revoke_peer, kind, name}, deadline, %{store: mod, db: db}),
     do: mod.delete_peer(db, kind, name, deadline)
 
-  defp handle({:record_gone, id}, deadline, %{store: mod, db: db}) do
-    case mod.delete_record(db, id, deadline) do
+  defp handle({:record_gone, id}, deadline, %{store: mod, db: db, default_owner_id: owner}) do
+    case mod.delete_record(db, id, owner, deadline) do
       {:error, :not_found} -> :ok
       other -> other
     end
@@ -630,8 +659,8 @@ defmodule Helyx.Hub.Server do
   defp handle({:remove_user, id}, _deadline, %{default_owner_id: id}),
     do: {:error, :default_owner}
 
-  defp handle({:remove_user, id}, deadline, %{store: mod, db: db}) do
-    case mod.remove_user(db, id, deadline) do
+  defp handle({:remove_user, id}, deadline, %{store: mod, db: db, default_owner_id: owner}) do
+    case mod.remove_user(db, id, owner, deadline) do
       {:error, :not_found} -> {:error, :unknown_user}
       other -> other
     end

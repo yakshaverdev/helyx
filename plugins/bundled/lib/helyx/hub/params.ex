@@ -163,13 +163,6 @@ defmodule Helyx.Hub.Params do
 
   def max_model_bytes, do: @max_model_bytes
 
-  @doc false
-  def record_fields?(cwd, model) do
-    (is_nil(cwd) or
-       (is_binary(cwd) and byte_size(cwd) in 1..@max_cwd_bytes//1 and String.valid?(cwd))) and
-      text?(model, 1, @max_model_bytes)
-  end
-
   def max_text_bytes, do: @max_text_bytes
 
   def max_limit, do: @max_limit
@@ -394,7 +387,7 @@ defmodule Helyx.Hub.Params do
   # Cut on a UTF-8 boundary in the caller so Hub calls never carry full prompts.
   def cut(text) do
     head = binary_part(text, 0, min(byte_size(text), @max_record_prompt_bytes))
-    Enum.find([head | trims(head)], &String.valid?/1)
+    Enum.find([head | trims(head)], "", &String.valid?/1)
   end
 
   defp trims(head) do

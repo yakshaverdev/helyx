@@ -1,6 +1,7 @@
 defmodule Helyx.Hub.Rules do
   @moduledoc false
 
+  alias Helyx.Hub.Live, as: HubLive
   alias Helyx.Hub.Params
 
   @max_records 10_000
@@ -56,29 +57,33 @@ defmodule Helyx.Hub.Rules do
     end
   end
 
-  def handle({:session, auth, kind, session_id, exists?, touch}, deadline, state) do
+  def handle({:session, auth, kind, session_id}, _deadline, state) do
     with :ok <- credential(auth, state),
-         {:ok, access} <- access(session_id, exists?, state),
-         :ok <- allowed(kind, access, auth.user) do
-      touch(session_id, touch, deadline, state)
+         {:ok, access} <- access(session_id, state) do
+      allowed(kind, access, auth.user)
     end
   end
 
   def handle({:search_scope, auth}, _deadline, %{store: mod, db: db} = state) do
-    with :ok <- credential(auth, state),
-         do: mod.search_scope(db, auth.user, auth.user == state.default_owner_id)
-  end
+    default_owner? = auth.user == state.default_owner_id
 
-  def handle({:readable, auth, session_ids}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- credential(auth, state),
-         {:ok, rows} <- mod.records(db, session_ids) do
-      derived = derived(state)
-      {:ok, Enum.filter(session_ids, &readable?(Map.get(rows, &1, derived), auth.user))}
+         {:ok, scope} <- mod.search_scope(db, auth.user, default_owner?) do
+      {:ok, exclude_pending(scope, state, default_owner?)}
     end
   end
 
-  def handle({:owner, session_id, exists?}, _deadline, state) do
-    case access(session_id, exists?, state) do
+  def handle({:readable, auth, session_ids}, _deadline, %{store: mod, db: db} = state) do
+    visible = Enum.reject(session_ids, &HubLive.pending?(state, &1))
+
+    with :ok <- credential(auth, state),
+         {:ok, rows} <- mod.records(db, visible) do
+      {:ok, Enum.filter(visible, &readable?(Map.get(rows, &1, :missing), auth.user))}
+    end
+  end
+
+  def handle({:owner, session_id}, _deadline, state) do
+    case access(session_id, state) do
       {:ok, :missing} -> {:error, :session_not_found}
       {:ok, %{owner: owner}} -> {:ok, owner}
       error -> error
@@ -89,7 +94,7 @@ defmodule Helyx.Hub.Rules do
 
   def handle({:actor, session_id, user}, _deadline, state) do
     with :ok <- credential(%{user: user, token: nil}, state),
-         {:ok, %{owner: ^user}} <- access(session_id, true, state) do
+         {:ok, %{owner: ^user}} <- access(session_id, state) do
       {:ok, user}
     else
       {:error, :failed} -> {:error, :failed}
@@ -107,33 +112,11 @@ defmodule Helyx.Hub.Rules do
 
   def handle(request, deadline, state), do: Helyx.Hub.Records.handle(request, deadline, state)
 
-  # Default owner's normal starts are recorded by the feed; thread starts write directly with no cap.
-  defp record(owner, start, deadline, %{store: mod, db: db} = state) do
-    with {:ok, model} <- model(start.model, state.core) do
-      now = System.os_time(:second)
-      max = if owner == state.default_owner_id, do: :none, else: @max_records
-
-      fields = %{
-        owner: owner,
-        model: model,
-        prompt: "",
-        active_at: now,
-        created_at: now,
-        parent_id: start[:thread_of],
-        parent_kind: if(start[:thread_of], do: "thread")
-      }
-
-      mod.put_record(db, Map.merge(start, fields), max, deadline)
-    end
+  # Default owner's normal starts use the trigger-created row; non-default owners and threads update it.
+  defp record(owner, start, deadline, %{store: mod, db: db, default_owner_id: default_owner}) do
+    max = if owner == default_owner, do: :none, else: @max_records
+    mod.put_record(db, start.session_id, owner, start[:thread_of], max, deadline)
   end
-
-  defp model(nil, core) do
-    {:ok, Helyx.Core.config(core, :model)}
-  rescue
-    ArgumentError -> {:error, :failed}
-  end
-
-  defp model(model, _core), do: {:ok, model}
 
   def credential(auth, state) do
     with {:ok, _user} <- holder(auth, state), do: :ok
@@ -161,17 +144,23 @@ defmodule Helyx.Hub.Rules do
 
   def max_records, do: @max_records
 
-  # Sessions without a row default to private records owned by the default owner when `exists?` holds.
-  def access(session_id, exists?, %{store: mod, db: db} = state) do
-    case mod.record(db, session_id) do
-      {:ok, row} -> {:ok, %{owner: row.owner, visibility: row.visibility}}
-      {:error, :not_found} when exists? -> {:ok, derived(state)}
-      {:error, :not_found} -> {:ok, :missing}
-      error -> error
+  # Resolves ownership directly from `records` (strictly 1:1 with Core's `sessions`).
+  def access(session_id, %{store: mod, db: db} = state) do
+    if HubLive.pending?(state, session_id) do
+      {:ok, :missing}
+    else
+      case mod.access(db, session_id) do
+        {:ok, access} -> {:ok, access}
+        {:error, :not_found} -> {:ok, :missing}
+        error -> error
+      end
     end
   end
 
-  defp derived(state), do: %{owner: state.default_owner_id, visibility: "private"}
+  defp exclude_pending({:except, ids}, state, true),
+    do: {:except, ids ++ HubLive.pending_ids(state)}
+
+  defp exclude_pending(scope, _state, _default_owner?), do: scope
 
   defp readable?(:missing, _user), do: false
   defp readable?(%{owner: user}, user), do: true
@@ -189,9 +178,4 @@ defmodule Helyx.Hub.Rules do
 
   def allowed(:write, access, user),
     do: if(readable?(access, user), do: {:error, :forbidden}, else: {:error, :session_not_found})
-
-  def touch(_session_id, nil, _deadline, _state), do: :ok
-
-  def touch(session_id, {:touch, prompt}, deadline, %{store: mod, db: db}),
-    do: mod.touch_record(db, session_id, System.os_time(:second), prompt, deadline)
 end

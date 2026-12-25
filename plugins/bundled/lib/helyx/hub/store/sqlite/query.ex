@@ -27,6 +27,13 @@ defmodule Helyx.Hub.Store.SQLite.Query do
     end
   end
 
+  def read_transaction(db, body) do
+    case exec(db, "BEGIN DEFERRED") do
+      :ok -> finish(db, :infinity, body.())
+      {:error, _} -> {:error, :failed}
+    end
+  end
+
   defp finish(db, deadline, :ok), do: commit(db, deadline, :ok)
   defp finish(db, deadline, {:ok, _} = result), do: commit(db, deadline, result)
   defp finish(db, _deadline, result), do: rollback(db, result)

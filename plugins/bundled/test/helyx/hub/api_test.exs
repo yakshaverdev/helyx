@@ -30,7 +30,7 @@ defmodule Helyx.Hub.ApiTest do
     assert is_pid(Session.pid(session))
     assert Hub.owner(ctx.hub, id) == {:ok, ctx.ann}
 
-    {:ok, unrecorded} = Session.start(ctx.core, model: "fake/echo", cwd: ctx.dir)
+    {:ok, unrecorded} = Helyx.Sessions.start(ctx.core, model: "fake/echo", cwd: ctx.dir)
     assert Hub.owner(ctx.hub, unrecorded.id) == {:ok, ctx.owner}
     assert Hub.owner(ctx.hub, @missing) == {:error, :session_not_found}
 
@@ -64,7 +64,87 @@ defmodule Helyx.Hub.ApiTest do
              {:error, :too_many_sessions}
 
     :ok = Helyx.Sessions.stop(s_nil)
-    assert {:ok, _} = start(ctx, ctx.bob)
+    assert {:ok, bob_parent} = start(ctx, ctx.bob)
+    :ok = Helyx.Sessions.stop(bob_parent)
+
+    # Non-default user can start a child session via `:parent` with derived child ID, and
+    # explicit `parent: nil` still uses the reserved ID.
+    parent_link = %{session_id: bob_parent.id, call_id: "call_1"}
+    expected_child_id = Helyx.Sessions.child_id(bob_parent.id, "call_1")
+
+    assert {:ok, %Helyx.Session{id: ^expected_child_id} = child} =
+             Hub.start_session(ctx.hub, ctx.ann,
+               cwd: ctx.dir,
+               model: "fake/echo",
+               parent: parent_link
+             )
+
+    assert Hub.owner(ctx.hub, expected_child_id) == {:ok, ctx.ann}
+    :ok = Helyx.Sessions.stop(child)
+
+    # Explicit `parent: nil` uses the Hub-reserved ID so default owner's feed never sees it.
+    assert {:ok, _} =
+             Hub.call(ctx.hub, {:records_subscribe, %{user: ctx.owner, token: nil}, self()})
+
+    assert {:ok, nil_parent} =
+             Hub.start_session(ctx.hub, ctx.ann,
+               cwd: ctx.dir,
+               model: "fake/echo",
+               parent: nil
+             )
+
+    assert Hub.owner(ctx.hub, nil_parent.id) == {:ok, ctx.ann}
+    refute_receive {:record_change, _}, 50
+    :ok = Helyx.Sessions.stop(nil_parent)
+
+    # Concurrent duplicate child reservation returns :eexist for every user (including default
+    # owner) and keeps the first caller's reservation intact until released.
+    dup_link = %{session_id: bob_parent.id, call_id: "call_2"}
+    dup_id = Helyx.Sessions.child_id(bob_parent.id, "call_2")
+
+    assert {:ok, ^dup_id} =
+             Hub.call(ctx.hub, {:start, %{user: ctx.ann, token: nil}, byte_size(ctx.dir), dup_id})
+
+    for user <- [ctx.bob, ctx.owner] do
+      assert Task.await(
+               Task.async(fn ->
+                 Hub.start_session(ctx.hub, user,
+                   cwd: ctx.dir,
+                   model: "fake/echo",
+                   parent: dup_link
+                 )
+               end)
+             ) == {:error, :eexist}
+    end
+
+    # Reservation is still held after failed duplicates; releasing lets owner start it, then
+    # starting an already-existing child ID returns :eexist.
+    assert Task.await(
+             Task.async(fn ->
+               Hub.start_session(ctx.hub, ctx.owner,
+                 cwd: ctx.dir,
+                 model: "fake/echo",
+                 parent: dup_link
+               )
+             end)
+           ) == {:error, :eexist}
+
+    assert :ok = Hub.call(ctx.hub, :release)
+
+    assert {:ok, %Helyx.Session{id: ^dup_id} = owned_child} =
+             Hub.start_session(ctx.hub, ctx.owner,
+               cwd: ctx.dir,
+               model: "fake/echo",
+               parent: dup_link
+             )
+
+    assert Hub.start_session(ctx.hub, ctx.ann,
+             cwd: ctx.dir,
+             model: "fake/echo",
+             parent: dup_link
+           ) == {:error, :eexist}
+
+    :ok = Helyx.Sessions.stop(owned_child)
   end
 
   test "stopped Hub returns :timeout across API calls", ctx do

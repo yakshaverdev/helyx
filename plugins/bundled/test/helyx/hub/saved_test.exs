@@ -126,18 +126,15 @@ defmodule Helyx.Hub.SavedTest do
     end
   end
 
-  defmodule LateTouch do
+  defmodule LateNewest do
     alias Helyx.Hub.Store.SQLite
 
-    for {name, arity} <- SQLite.__info__(:functions), name != :touch_record do
+    for {name, arity} <- SQLite.__info__(:functions), name != :newest do
       args = Macro.generate_arguments(arity, __MODULE__)
       def unquote(name)(unquote_splicing(args)), do: SQLite.unquote(name)(unquote_splicing(args))
     end
 
-    def touch_record(_db, _id, _at, nil, _deadline), do: {:error, :timeout}
-
-    def touch_record(db, id, at, prompt, deadline),
-      do: SQLite.touch_record(db, id, at, prompt, deadline)
+    def newest(_db, _owner, _cwd, _excluded \\ []), do: {:error, :timeout}
   end
 
   test "sessions.saved enforces visibility, cwd, cursors, schema, and bulk isolation", context do
@@ -160,13 +157,32 @@ defmodule Helyx.Hub.SavedTest do
     %{"ok" => true} = update_record(owner, own1, %{"title" => "t"})
     %{store: store, db: db} = :sys.get_state(context.hub)
     now = System.os_time(:second)
-    base = %{owner: ann_id, model: "fake/echo", prompt: "", created_at: now}
+    payload = JSON.encode!(%{role: "user", content: [%{type: "text", text: "hello"}]})
+    ts = DateTime.to_iso8601(DateTime.utc_now())
+
+    :ok = Sqlite3.execute(db.db, "BEGIN")
 
     for n <- 1..257 do
       id = Base.url_encode64(<<n::72>>, padding: false)
       cwd = if rem(n, 2) == 0, do: one, else: two
-      row = Map.merge(base, %{session_id: id, cwd: cwd, active_at: now + 1_000 + n})
-      :ok = store.put_record(db, row, 10_000, :infinity)
+      at = now + 1_000 + n
+      cwd_sql = String.replace(cwd, "'", "''")
+
+      :ok =
+        Sqlite3.execute(
+          db.db,
+          "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
+            "VALUES ('#{id}', '#{cwd_sql}', 'fake/echo', #{now}, #{at});" <>
+            "INSERT INTO session_entries (session_id, type, timestamp, payload) " <>
+            "VALUES ('#{id}', 'message', '#{ts}', '#{payload}');"
+        )
+    end
+
+    :ok = Sqlite3.execute(db.db, "COMMIT")
+
+    for n <- 1..257 do
+      id = Base.url_encode64(<<n::72>>, padding: false)
+      :ok = store.put_record(db, id, ann_id, nil, 10_000, :infinity)
     end
 
     assert all_bob_pages.() == before
@@ -267,7 +283,7 @@ defmodule Helyx.Hub.SavedTest do
     assert err_code(req(bob, "resume", %{"cwd" => two})) == "not_found"
 
     # Timeout of the Hub call on folder resume makes no second Hub call.
-    %{hub: hub} = late = start_hub(dir, "late", store: LateTouch)
+    %{hub: hub} = late = start_hub(dir, "late", store: LateNewest)
     {_, late_bob} = user(late, "bob")
     session(late_bob, one)
     :erlang.trace(hub, true, [:receive])
@@ -275,7 +291,7 @@ defmodule Helyx.Hub.SavedTest do
     ref = :erlang.trace_delivered(hub)
     assert_receive {:trace_delivered, ^hub, ^ref}
     :erlang.trace(hub, false, [:receive])
-    assert_received {:trace, ^hub, :receive, {:"$gen_call", _, {:hub, _, {:newest, _, _, _}}}}
+    assert_received {:trace, ^hub, :receive, {:"$gen_call", _, {:hub, _, {:newest, _, _}}}}
     refute_received {:trace, ^hub, :receive, {:"$gen_call", _, {:hub, _, _}}}
   end
 

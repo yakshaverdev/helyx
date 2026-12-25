@@ -18,17 +18,15 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
 
   defp serve(context) do
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
-    File.chmod!(context.tmp_dir, 0o700)
+    data = Path.join(context.tmp_dir, "data")
+    File.mkdir_p!(data)
+    Enum.each([context.tmp_dir, data], &File.chmod!(&1, 0o700))
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
     {:ok, tls} = TLS.ensure(context.tmp_dir)
 
     hub =
       start_supervised!(
-        {Hub,
-         core: core,
-         default_owner: "owner",
-         server_token: fn -> @token end,
-         path: Path.join(context.tmp_dir, "hub.db")},
+        {Hub, core: core, default_owner: "owner", server_token: fn -> @token end},
         id: :hub
       )
 
@@ -418,8 +416,22 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       :ssl.close(client1)
       :gen_tcp.close(server)
 
-      # Deleting a stopped session's record revokes non-owner read access and closes with 4403.
+      # Deleting a shared record hands ownership to the default owner (paired client stays open;
+      # another non-owner reader closes with 4403).
       id2 = start_hub_session(ann, context.tmp_dir, "b")
+      {:ok, %{id: bob_id}} = Hub.add_user(context.hub, "bob")
+      {:ok, bob_token} = Hub.create_token(context.hub, bob_id, "laptop")
+      {:ok, bob} = WireClient.upgrade(context.loop)
+      bob_nonce = WireClient.challenge(bob)
+
+      WireClient.send_frame(
+        bob,
+        Map.put(WireClient.hello(bob_nonce, bob_token), "token", hd(String.split(bob_token, ".")))
+      )
+
+      assert {:frame, %{"type" => "welcome"}} = WireClient.recv(bob)
+      assert %{"ok" => true} = WireClient.request(bob, "1", "subscribe", %{"session" => id2})
+
       {client2, {:frame, %{"type" => "welcome"}}, _keys} = open(context, "phone", keys)
       assert %{"ok" => true} = TlsClient.request(client2, "1", "subscribe", %{"session" => id2})
       assert %{"ok" => true} = WireClient.request(ann, "b3", "stop", %{"session" => id2})
@@ -427,7 +439,12 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       assert %{"ok" => true} =
                WireClient.request(ann, "b4", "hub.records.delete", %{"session" => id2})
 
-      assert {:close, 4403} = TlsClient.until_close(client2)
+      assert {:close, 4403} = WireClient.until_close(bob)
+
+      assert %{"ok" => true} =
+               TlsClient.request(client2, "2", "hub.records.get", %{"session" => id2})
+
+      :gen_tcp.close(bob)
       :ssl.close(client2)
       :gen_tcp.close(ann)
     end

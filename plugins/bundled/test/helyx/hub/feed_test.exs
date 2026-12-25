@@ -13,7 +13,7 @@ defmodule Helyx.Hub.FeedTest do
   @moduletag :tmp_dir
 
   @server_token "the server token"
-  @feed_keys [:live, :ask, :ask_end, :turn_end]
+  @feed_keys [:live, :ask, :ask_end, :message_end, :turn_end]
 
   defp serve(%{tmp_dir: dir} = context, opts \\ []) do
     {before, opts} = Keyword.pop(opts, :before, fn _ -> :ok end)
@@ -26,9 +26,8 @@ defmodule Helyx.Hub.FeedTest do
     c_opts = [name: core, plugins: [Fake, Helyx.Test.Tool.Block], sessions_dir: data] ++ core_opts
     start_supervised!({Helyx.Core, c_opts}, id: :core)
     before.(core)
-    path = Path.join(dir, "hub.db")
     token = fn -> @server_token end
-    hub_opts = [core: core, default_owner: "owner", path: path, server_token: token] ++ hub_extra
+    hub_opts = [core: core, default_owner: "owner", server_token: token] ++ hub_extra
     hub = start_supervised!({Hub, hub_opts}, id: :hub)
     transport = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
     Map.merge(context, %{core: core, hub: hub, port: WebSocket.port(transport)})

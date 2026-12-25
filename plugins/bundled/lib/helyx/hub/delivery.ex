@@ -2,7 +2,6 @@ defmodule Helyx.Hub.Delivery do
   @moduledoc false
 
   alias Helyx.Hub
-  alias Helyx.Hub.Params
 
   @unattended_limits [permission_mode: :supervised]
 
@@ -59,7 +58,7 @@ defmodule Helyx.Hub.Delivery do
       )
 
     case result do
-      :ok -> Hub.call(hub, {:wake_outcome, row, {:delivered, Params.cut(row.prompt)}})
+      :ok -> Hub.call(hub, {:wake_outcome, row, :delivered})
       {:error, busy} when busy in [:turn_running, :queue_full, :limits_exceeded] -> back(hub, row)
       {:error, {:load, reason}} -> abandoned(hub, row, reason)
       {:error, :session_not_found} -> unconfirmed(hub, row)

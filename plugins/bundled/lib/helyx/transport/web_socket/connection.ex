@@ -38,6 +38,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
        auth: nil,
        out: Outbound.new(self()),
        writers: %{},
+       sub_sessions: %{},
        next_sub: 0,
        waiting: :queue.new(),
        last_in: now()
@@ -122,7 +123,13 @@ defmodule Helyx.Transport.WebSocket.Connection do
       access = state.authority && {{state.authority, state.auth}, state.core, params}
       pid = Subscription.start_link(state.out, sub, id, session, opts, access)
       writer = {:sub, sub, id, nil, 0, :none}
-      {:ok, %{put_writer(state, pid, writer) | next_sub: state.next_sub + 1}}
+
+      {:ok,
+       %{
+         put_writer(state, pid, writer)
+         | next_sub: state.next_sub + 1,
+           sub_sessions: Map.put(state.sub_sessions, pid, session.id)
+       }}
     else
       :bad_params -> error(id, "bad_params", state)
       code -> error(id, code, state)
@@ -264,6 +271,12 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   def handle_info({:close, code}, state), do: close(code, state)
 
+  def handle_info({:revoke_session, session_id}, state) do
+    if Enum.any?(state.sub_sessions, fn {_pid, id} -> id == session_id end),
+      do: close(4403, state),
+      else: {:ok, state}
+  end
+
   def handle_info({:acked, pid}, state), do: {:ok, next_ack(state, pid)}
 
   def handle_info({:records_ended, pid}, state) do
@@ -299,6 +312,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
     state = %{
       state
       | writers: Map.delete(state.writers, pid),
+        sub_sessions: Map.delete(state.sub_sessions, pid),
         waiting: :queue.delete(pid, state.waiting)
     }
 
@@ -442,6 +456,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
     state = %{
       state
       | writers: Map.delete(state.writers, pid),
+        sub_sessions: Map.delete(state.sub_sessions, pid),
         waiting: :queue.delete(pid, state.waiting)
     }
 

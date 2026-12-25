@@ -49,14 +49,12 @@ defmodule Helyx.Hub.Access.Subscriptions do
 
   @doc false
   def create_row(arg, auth, id, fields) do
-    request = {:subscription_create, auth, id, Access.found?(arg, id), fields}
-    Hub.call(arg.hub, request, Map.get(arg, :until, :infinity))
+    Hub.call(arg.hub, {:subscription_create, auth, id, fields}, Map.get(arg, :until, :infinity))
   end
 
   @doc false
   def list_rows(arg, auth, id) do
-    exists? = id != nil and Access.found?(arg, id)
-    Hub.call(arg.hub, {:subscription_list, auth, id, exists?}, Map.get(arg, :until, :infinity))
+    Hub.call(arg.hub, {:subscription_list, auth, id}, Map.get(arg, :until, :infinity))
   end
 
   defp wire(row),

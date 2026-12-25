@@ -74,18 +74,11 @@ defmodule Helyx.Hub.WebhookTest do
   defp wait_subscription(context, pred),
     do: Events.wait_until(fn -> pred.(sub_row(context)) end)
 
-  # Moves the row of a session to another user after waiting for the feed to write it.
+  # Moves ownership of a session to another user via the overlay table.
   defp move_row(context, session_id, owner) do
-    Events.wait_until(fn ->
-      in_hub(context.hub, &(&1.store.record(&1.db, session_id) != {:error, :not_found}))
-    end)
-
-    sql = "UPDATE records SET owner = '#{owner}' WHERE session_id = '#{session_id}'"
-
-    assert {:ok, 1} =
+    assert :ok =
              in_hub(context.hub, fn state ->
-               :ok = Query.exec(state.db, sql)
-               Exqlite.Sqlite3.changes(state.db.db)
+               state.store.put_record(state.db, session_id, owner, nil, :none, :infinity)
              end)
   end
 

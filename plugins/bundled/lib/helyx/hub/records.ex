@@ -2,58 +2,49 @@ defmodule Helyx.Hub.Records do
   @moduledoc false
 
   alias Helyx.Hub.Live, as: HubLive
-  alias Helyx.Hub.{Params, Rules}
-  alias Helyx.Sessions.{Live, Summary}
+  alias Helyx.Hub.Rules
 
   @max_projects 256
 
-  def handle({:record_get, auth, session_id, found}, deadline, state) do
+  def handle({:record_get, auth, session_id}, _deadline, state) do
     with :ok <- Rules.credential(auth, state),
-         :ok <- ensure(session_id, found, deadline, state),
-         {:ok, access} <- Rules.access(session_id, found != nil, state),
+         {:ok, access} <- Rules.access(session_id, state),
          :ok <- Rules.allowed(:read, access, auth.user),
          do: row_view(session_id, auth.user, state)
   end
 
-  def handle({:record_update, auth, session_id, found, changes}, deadline, state) do
-    %{store: mod, db: db} = state
-
+  def handle({:record_update, auth, session_id, changes}, deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state),
-         :ok <- ensure(session_id, found, deadline, state),
-         {:ok, access} <- Rules.access(session_id, found != nil, state),
+         {:ok, access} <- Rules.access(session_id, state),
          :ok <- Rules.allowed(:write, access, auth.user),
          :ok <- mod.update_record(db, session_id, changes, deadline),
          do: row_view(session_id, auth.user, state)
   end
 
-  def handle({:record_organize, auth, session_id, found, action}, deadline, state) do
-    %{store: mod, db: db} = state
-
+  def handle(
+        {:record_organize, auth, session_id, action},
+        deadline,
+        %{store: mod, db: db} = state
+      ) do
     with :ok <- Rules.credential(auth, state),
-         :ok <- ensure(session_id, found, deadline, state),
-         {:ok, access} <- Rules.access(session_id, found != nil, state),
+         {:ok, access} <- Rules.access(session_id, state),
          :ok <- Rules.allowed(:write, access, auth.user),
          changes = organize(action, session_id, state),
          :ok <- mod.organize_record(db, session_id, changes, deadline),
-         do: row_view(session_id, auth.user, state)
+         do: row_view(session_id, auth.user, mark_read_synced(state, session_id, action))
   end
 
-  def handle({:record_delete, auth, session_id, found}, deadline, %{store: mod, db: db} = state) do
+  def handle({:record_delete, auth, session_id}, deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, found != nil, state),
-         :ok <- Rules.allowed(:write, access, auth.user) do
-      case mod.delete_record(db, session_id, deadline) do
-        # A session never seen by the feed has no row to delete.
-        {:error, :not_found} -> :ok
-        other -> other
-      end
-    end
+         {:ok, access} <- Rules.access(session_id, state),
+         :ok <- Rules.allowed(:write, access, auth.user),
+         do: mod.delete_record(db, session_id, state.default_owner_id, deadline)
   end
 
   def handle({:record_search, auth, filters}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state),
          :ok <- own_project(auth.user, filters[:project_id], state),
-         {:ok, rows} <- mod.search(db, auth.user, filters) do
+         {:ok, rows} <- mod.search(db, auth.user, filters, HubLive.pending_ids(state)) do
       {page, more} = Enum.split(rows, filters.limit)
       next = if more != [], do: cursor(List.last(page))
 
@@ -61,19 +52,15 @@ defmodule Helyx.Hub.Records do
     end
   end
 
-  def handle({:saved, auth, cwd, cursor, limit, scanned}, deadline, state) do
-    %{store: mod, db: db} = state
-
-    with :ok <- Rules.credential(auth, state),
-         :ok <- ensure_scan(scanned, auth.user, deadline, state) do
-      mod.saved(db, auth.user, cwd, cursor, limit + 1)
+  def handle({:saved, auth, cwd, cursor, limit}, _deadline, %{store: mod, db: db} = state) do
+    with :ok <- Rules.credential(auth, state) do
+      mod.saved(db, auth.user, cwd, cursor, limit + 1, HubLive.pending_ids(state))
     end
   end
 
-  def handle({:newest, auth, cwd, scanned}, deadline, %{store: mod, db: db} = state) do
+  def handle({:newest, auth, cwd}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state),
-         :ok <- ensure_scan(scanned, auth.user, deadline, state),
-         {:ok, row} <- mod.newest(db, auth.user, cwd),
+         {:ok, row} <- mod.newest(db, auth.user, cwd, HubLive.pending_ids(state)),
          do: {:ok, row.session_id}
   end
 
@@ -108,31 +95,6 @@ defmodule Helyx.Hub.Records do
          do: mod.delete_project(db, auth.user, project_id, deadline) |> unknown()
   end
 
-  def seen(%Live{} = live, deadline, %{store: mod, db: db} = state) do
-    if Params.record_fields?(live.cwd, live.model) do
-      now = System.os_time(:second)
-
-      mod.seen_record(
-        db,
-        Map.merge(
-          %{
-            session_id: live.id,
-            owner: state.default_owner_id,
-            cwd: live.cwd,
-            model: live.model,
-            prompt: "",
-            active_at: now,
-            created_at: now
-          },
-          parent(live.parent)
-        ),
-        deadline
-      )
-    else
-      :ok
-    end
-  end
-
   defp organize(:pin, _id, _state), do: %{pinned: true}
   defp organize(:unpin, _id, _state), do: %{pinned: false}
   defp organize({:snooze, at}, _id, _state), do: %{snoozed_until: at}
@@ -152,76 +114,54 @@ defmodule Helyx.Hub.Records do
   @doc """
   Notes the `seq` of a turn end of a session. The seq counts again in each session
   instance, so the first turn end that the Hub sees of an instance resets the read mark.
+  If the reset fails, the entry stays `:pending` so `unread` remains true and the next
+  turn end retries the reset.
   """
   def turn_end(state, session_id, instance_id, seq, deadline) do
-    case Map.get(state.ends, session_id) do
-      {^instance_id, _seq} -> :ok
-      _new -> _ = state.store.organize_record(state.db, session_id, %{last_read_seq: 0}, deadline)
-    end
+    entry =
+      case Map.get(state.ends, session_id) do
+        {:ok, ^instance_id, _seq} ->
+          {:ok, instance_id, seq}
 
-    %{state | ends: Map.put(state.ends, session_id, {instance_id, seq})}
+        _new_or_pending ->
+          status =
+            case state.store.reset_read_seq(state.db, session_id, deadline) do
+              :ok -> :ok
+              _error -> :pending
+            end
+
+          {status, instance_id, seq}
+      end
+
+    %{state | ends: Map.put(state.ends, session_id, entry)}
   end
+
+  @doc false
+  def mark_read_synced(state, session_id, {:mark_read, _}) do
+    case Map.get(Map.get(state, :ends, %{}), session_id) do
+      {:pending, instance_id, seq} ->
+        %{state | ends: Map.put(state.ends, session_id, {:ok, instance_id, seq})}
+
+      _other ->
+        state
+    end
+  end
+
+  def mark_read_synced(state, _session_id, _action), do: state
 
   defp ended_seq(state, session_id) do
     case Map.get(Map.get(state, :ends, %{}), session_id) do
-      {_instance_id, seq} -> seq
+      {_status, _instance_id, seq} -> seq
       nil -> nil
     end
   end
 
-  defp ensure(_session_id, nil, _deadline, _state), do: :ok
-
-  defp ensure(session_id, found, deadline, %{store: mod, db: db} = state) do
-    if Params.record_fields?(found.cwd, found.model) and
-         mod.record(db, session_id) == {:error, :not_found} do
-      now = System.os_time(:second)
-
-      record =
-        Map.merge(
-          %{
-            session_id: session_id,
-            owner: state.default_owner_id,
-            cwd: found.cwd,
-            model: found.model,
-            prompt: "",
-            active_at: now,
-            created_at: now
-          },
-          parent(Map.get(found, :parent))
-        )
-
-      _ = mod.ensure_records(db, [record], deadline)
+  defp unread?(state, row) do
+    case Map.get(Map.get(state, :ends, %{}), row.session_id) do
+      {:pending, _instance_id, seq} -> seq > 0
+      {:ok, _instance_id, seq} -> seq > row.last_read_seq
+      nil -> false
     end
-
-    :ok
-  end
-
-  defp parent(nil), do: %{parent_id: nil, parent_kind: nil}
-  defp parent(%{session_id: id}), do: %{parent_id: id, parent_kind: "child"}
-
-  defp ensure_scan(summaries, user, deadline, %{default_owner_id: user} = state) do
-    rows =
-      for %Summary{} = summary <- summaries,
-          Params.record_fields?(summary.cwd, summary.model) do
-        %{
-          session_id: summary.id,
-          owner: user,
-          cwd: summary.cwd,
-          model: summary.model,
-          prompt: Params.cut(summary.prompt),
-          active_at: summary.mtime,
-          created_at: summary.mtime
-        }
-      end
-
-    if rows == [], do: :ok, else: ensure_rows(rows, deadline, state)
-  end
-
-  defp ensure_scan(_summaries, _user, _deadline, _state), do: :ok
-
-  defp ensure_rows(rows, deadline, %{store: mod, db: db}) do
-    _ = mod.ensure_records(db, rows, deadline)
-    :ok
   end
 
   defp unknown({:error, :not_found}), do: {:error, :unknown_project}
@@ -238,11 +178,10 @@ defmodule Helyx.Hub.Records do
 
   defp cursor(row), do: "#{row.updated_at}:#{row.session_id}"
 
-  # Return `:failed` if the preceding `ensure` did not persist a row.
   defp row_view(session_id, user, %{store: mod, db: db} = state) do
     case mod.record(db, session_id) do
       {:ok, row} -> with {:ok, [view]} <- views([row], user, state), do: {:ok, view}
-      {:error, :not_found} -> {:error, :failed}
+      {:error, :not_found} -> {:error, :session_not_found}
       error -> error
     end
   end
@@ -280,7 +219,7 @@ defmodule Helyx.Hub.Records do
            archived_at: row.archived_at,
            last_read_seq: row.last_read_seq,
            inbox: inbox(row, status),
-           unread: (ended_seq(state, row.session_id) || 0) > row.last_read_seq
+           unread: unread?(state, row)
          }
        end)}
     end

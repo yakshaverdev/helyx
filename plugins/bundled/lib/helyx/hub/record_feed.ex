@@ -13,7 +13,7 @@ defmodule Helyx.Hub.RecordFeed do
   def max_reply, do: page() + max_live()
 
   def init(state),
-    do: Map.merge(state, %{records: %{}, asks: %{}, ends: %{}, silent: MapSet.new()})
+    do: Map.merge(state, %{records: %{}, asks: %{}, ends: %{}})
 
   def subscribe(state, user, pid) when is_pid(pid) do
     if map_size(state.records) < max_subscribers() do
@@ -27,19 +27,15 @@ defmodule Helyx.Hub.RecordFeed do
 
   def down(state, ref), do: %{state | records: Map.delete(state.records, ref)}
 
-  # Over-read to skip silent rows and append any live records cut by the page limit.
-  def list(state, user) do
-    %{store: mod, db: db} = state
+  # Exclude in-flight non-default starts and append any live records cut by the page limit.
+  def list(%{store: mod, db: db} = state, user) do
+    excluded = Live.pending_ids(state)
 
-    taken = page() + 1 + MapSet.size(state.silent)
-
-    with {:ok, newest} <- mod.owned(db, user, taken),
-         {:ok, live} <- mod.rows(db, Live.ids(state)) do
-      newest = Enum.reject(newest, &silent?(state, &1))
-
+    with {:ok, newest} <- mod.owned(db, user, page() + 1, excluded),
+         {:ok, live} <- mod.rows(db, Live.ids(state), excluded) do
       live_rows =
         live
-        |> Enum.filter(&(&1.owner == user and not silent?(state, &1)))
+        |> Enum.filter(&(&1.owner == user))
         |> Enum.uniq_by(& &1.session_id)
 
       live_ids = MapSet.new(live_rows, & &1.session_id)
@@ -64,118 +60,69 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  defp silent?(state, row), do: MapSet.member?(state.silent, row.session_id)
-
   defp order(rows, state) do
     Enum.sort_by(rows, fn row ->
       {Live.status(state, row.session_id) != "waiting", -row.active_at, row.session_id}
     end)
   end
 
-  # Still check the store during an in-flight start so silent rows stay hidden from future subscribers.
-  def row?(%{records: records} = state, session_id) when map_size(records) == 0 do
-    if Live.start_in_flight?(state), do: row_of(state, session_id), else: :unknown
-  end
-
-  def row?(state, session_id), do: row_of(state, session_id)
-
-  defp row_of(state, session_id) do
-    case state.store.record(state.db, session_id) do
-      {:ok, _row} -> :present
-      _missing_or_failed -> :absent
-    end
-  end
-
   def owner(%{records: records}, _session_id) when map_size(records) == 0, do: nil
 
   def owner(state, session_id) do
-    case state.store.record(state.db, session_id) do
-      {:ok, row} -> row.owner
+    case state.store.access(state.db, session_id) do
+      {:ok, %{owner: owner}} -> owner
       _missing_or_failed -> nil
     end
   end
 
-  # Suppress notices while another user's start is in flight; `flush_silent/1` releases them when none remain.
-  def silent(state, session_id), do: %{state | silent: MapSet.put(state.silent, session_id)}
-
-  def forget(state, session_id), do: %{state | silent: MapSet.delete(state.silent, session_id)}
-
-  def flush_silent(%{reserved: reserved} = state) do
-    if Enum.any?(reserved, fn {_caller, place} -> place.record? end) do
-      state
-    else
-      Enum.reduce(MapSet.to_list(state.silent), state, fn session_id, state ->
-        state = forget(state, session_id)
-        state |> flush_row(session_id)
-      end)
-    end
-  end
-
-  defp flush_row(%{records: records} = state, _session_id) when map_size(records) == 0, do: state
-
-  defp flush_row(state, session_id) do
-    with {:ok, row} <- state.store.record(state.db, session_id),
-         {:ok, view} <- Records.view(row, row.owner, state) do
-      send_row(state, row.owner, change("changed", view))
-    else
-      _missing_or_failed -> state
-    end
-  end
+  def flush_pending(state, nil), do: state
+  def flush_pending(state, session_id), do: changed(state, session_id, "new")
 
   def changed(%{records: records} = state, _session_id, _kind) when map_size(records) == 0,
     do: state
 
   def changed(state, session_id, kind) do
+    if Live.pending?(state, session_id), do: state, else: push_changed(state, session_id, kind)
+  end
+
+  defp push_changed(state, session_id, kind) do
     case state.store.record(state.db, session_id) do
-      {:ok, row} ->
-        case Records.view(row, row.owner, state) do
-          {:ok, view} -> send_row(state, row.owner, change(kind, view))
-          _failed -> failed(state)
-        end
-
-      {:error, :not_found} ->
-        state
-
-      _failed ->
-        failed(state)
+      {:ok, row} -> push_view(state, row, kind)
+      {:error, :not_found} -> state
+      _failed -> failed(state)
     end
   end
 
-  def moved(%{records: records} = state, session_id, _prior_owner) when map_size(records) == 0,
-    do: forget(state, session_id)
+  defp push_view(state, row, kind) do
+    case Records.view(row, row.owner, state) do
+      {:ok, view} -> send_row(state, row.owner, change(kind, view))
+      _failed -> failed(state)
+    end
+  end
+
+  def moved(%{records: records} = state, _session_id, _prior_owner) when map_size(records) == 0,
+    do: state
 
   def moved(state, session_id, prior_owner) do
     with {:ok, row} <- state.store.record(state.db, session_id),
          {:ok, view} <- Records.view(row, row.owner, state) do
-      moved_change(state, row, change("changed", view), prior_owner)
+      state = send_row(state, row.owner, change("changed", view))
+
+      if prior_owner != nil and prior_owner != row.owner,
+        do: send_row(state, prior_owner, change("removed", row.session_id)),
+        else: state
     else
       _missing_or_failed -> failed(state)
     end
   end
 
-  defp moved_change(state, row, changed, prior_owner) do
-    if MapSet.member?(state.silent, row.session_id) do
-      state |> forget(row.session_id) |> send_row(row.owner, changed)
-    else
-      state = send_row(state, row.owner, changed)
+  def removed(%{records: records} = state, _session_id, _owner) when map_size(records) == 0,
+    do: state
 
-      if prior_owner != nil and prior_owner != row.owner,
-        do: send_row(state, prior_owner, change("removed", row.session_id)),
-        else: state
-    end
-  end
+  def removed(state, _session_id, nil), do: state
 
-  def removed(%{records: records} = state, session_id, _owner) when map_size(records) == 0,
-    do: forget(state, session_id)
-
-  def removed(state, session_id, owner) do
-    silent? = MapSet.member?(state.silent, session_id)
-    state = forget(state, session_id)
-
-    if owner != nil and not silent?,
-      do: send_row(state, owner, change("removed", session_id)),
-      else: state
-  end
+  def removed(state, session_id, owner),
+    do: send_row(state, owner, change("removed", session_id))
 
   def refresh(%{records: records} = state, _user) when map_size(records) == 0, do: state
 
@@ -273,21 +220,24 @@ defmodule Helyx.Hub.RecordFeed do
   end
 
   defp current(state, session_id, user) do
+    if Live.pending?(state, session_id),
+      do: {:ok, change("removed", session_id)},
+      else: current_row(state, session_id, user)
+  end
+
+  defp current_row(state, session_id, user) do
     case state.store.record(state.db, session_id) do
-      {:ok, %{owner: ^user} = row} ->
-        case Records.view(row, user, state) do
-          {:ok, view} -> {:ok, change("changed", view)}
-          _failed -> :error
-        end
+      {:ok, %{owner: ^user} = row} -> current_view(row, user, state)
+      {:ok, _other} -> {:ok, change("removed", session_id)}
+      {:error, :not_found} -> {:ok, change("removed", session_id)}
+      _failed -> :error
+    end
+  end
 
-      {:ok, _other} ->
-        {:ok, change("removed", session_id)}
-
-      {:error, :not_found} ->
-        {:ok, change("removed", session_id)}
-
-      _failed ->
-        :error
+  defp current_view(row, user, state) do
+    case Records.view(row, user, state) do
+      {:ok, view} -> {:ok, change("changed", view)}
+      _failed -> :error
     end
   end
 
@@ -295,16 +245,12 @@ defmodule Helyx.Hub.RecordFeed do
   defp change(kind, view), do: %{"kind" => kind, "record" => Records.wire(view)}
 
   defp send_row(state, user, change) do
-    if MapSet.member?(state.silent, change_id(change)) do
-      state
-    else
-      state = forget(state, change_id(change))
+    id = change_id(change)
 
-      Enum.reduce(state.records, state, fn
-        {ref, %{user: ^user}}, state -> send_change(state, ref, change_id(change), change)
-        {_ref, _other}, state -> state
-      end)
-    end
+    Enum.reduce(state.records, state, fn
+      {ref, %{user: ^user}}, state -> send_change(state, ref, id, change)
+      {_ref, _other}, state -> state
+    end)
   end
 
   defp change_id(%{"record" => %{"session" => session_id}}), do: session_id

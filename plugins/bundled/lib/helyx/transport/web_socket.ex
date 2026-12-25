@@ -469,6 +469,14 @@ defmodule Helyx.Transport.WebSocket do
     :ok
   end
 
+  @doc false
+  @spec revoke_session(pid(), String.t()) :: :ok
+  def revoke_session(connection, session_id)
+      when is_pid(connection) and is_binary(session_id) do
+    send(connection, {:revoke_session, session_id})
+    :ok
+  end
+
   defp mobile_option(nil), do: {:ok, nil}
 
   defp mobile_option(server)

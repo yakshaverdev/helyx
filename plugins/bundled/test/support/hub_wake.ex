@@ -26,7 +26,7 @@ defmodule Helyx.Test.HubWake do
       id: :core
     )
 
-    opts = [core: core, default_owner: "owner", path: Path.join(dir, "hub.db")] ++ hub_opts
+    opts = [core: core, default_owner: "owner"] ++ hub_opts
     hub = ExUnit.Callbacks.start_supervised!(Supervisor.child_spec({Hub, opts}, id: :hub))
 
     transport =

@@ -5,18 +5,51 @@ defmodule Helyx.Hub.Live do
 
   @place_ms 60_000
 
-  def init(state), do: Map.merge(state, %{live: %{}, reserved: %{}, starters: %{}})
+  def init(state), do: Map.merge(state, %{live: %{}, reserved: %{}, pending: %{}, starters: %{}})
 
-  def reserve(state, user, caller, record?) do
+  def reserve(state, user, caller, record?, reserved_id \\ nil) do
     state = release(state, caller)
     places = for {_caller, %{user: ^user} = place} <- state.reserved, do: place
 
     with :ok <- room(state, user, places),
-         :ok <- record_room(state, user, places, record?) do
+         :ok <- record_room(state, user, places, record?),
+         :ok <- pending_free(state, reserved_id) do
       monitor = Process.monitor(caller)
       timer = Process.send_after(self(), {:place_expired, caller, monitor}, @place_ms)
-      place = %{user: user, record?: record?, monitor: monitor, timer: timer}
-      {:ok, %{state | reserved: Map.put(state.reserved, caller, place)}}
+      session_id = if record?, do: reserved_id || Helyx.Session.Id.new(), else: reserved_id
+
+      place = %{
+        user: user,
+        record?: record?,
+        session_id: session_id,
+        monitor: monitor,
+        timer: timer
+      }
+
+      pending =
+        if record? and session_id != nil,
+          do: Map.put(state.pending, session_id, caller),
+          else: state.pending
+
+      {:ok, %{state | reserved: Map.put(state.reserved, caller, place), pending: pending}}
+    end
+  end
+
+  defp pending_free(_state, nil), do: :ok
+
+  defp pending_free(%{pending: pending, reserved: reserved} = state, id) do
+    in_flight? =
+      Map.has_key?(pending, id) or running?(state, id) or
+        Enum.any?(reserved, fn {_caller, place} -> place.session_id == id end)
+
+    if in_flight?, do: {:error, :eexist}, else: stored_free(state, id)
+  end
+
+  defp stored_free(%{store: mod, db: db}, id) do
+    case mod.access(db, id) do
+      {:ok, _access} -> {:error, :eexist}
+      {:error, :not_found} -> :ok
+      {:error, _} = error -> error
     end
   end
 
@@ -26,9 +59,30 @@ defmodule Helyx.Hub.Live do
     end
   end
 
-  # Reserved slots carry no session ID, so a `Live` notice for an unrecorded session may belong to an in-flight start.
-  def start_in_flight?(%{reserved: reserved}),
-    do: Enum.any?(reserved, fn {_caller, place} -> place.record? end)
+  def pending?(state, session_id), do: Map.has_key?(Map.get(state, :pending, %{}), session_id)
+
+  def pending_ids(state), do: state |> Map.get(:pending, %{}) |> Map.keys()
+
+  def reserved_id(state, caller) do
+    case Map.get(state.reserved, caller) do
+      %{session_id: id} -> id
+      nil -> nil
+    end
+  end
+
+  def pending_for(state, caller) do
+    case Map.get(state.reserved, caller) do
+      %{record?: true, session_id: id} -> id
+      _other -> nil
+    end
+  end
+
+  def pending_for(state, caller, monitor) do
+    case Map.get(state.reserved, caller) do
+      %{record?: true, monitor: ^monitor, session_id: id} -> id
+      _other -> nil
+    end
+  end
 
   defp record_room(_state, _user, _places, false), do: :ok
 
@@ -40,14 +94,11 @@ defmodule Helyx.Hub.Live do
     end
   end
 
-  defp live_of(%{live: live, store: mod, db: db} = state, user) do
-    ids = for {_ref, {id, _pid, _status}} <- live, do: id
+  defp live_of(%{live: live, pending: pending, store: mod, db: db}, user) do
+    ids = for {_ref, {id, _pid, _status}} <- live, not Map.has_key?(pending, id), do: id
 
     with {:ok, rows} <- mod.records(db, ids) do
-      {:ok,
-       Enum.count(ids, fn id ->
-         Map.get(rows, id, %{owner: state.default_owner_id}).owner == user
-       end)}
+      {:ok, Enum.count(ids, &match?(%{owner: ^user}, Map.get(rows, &1)))}
     end
   end
 
@@ -55,10 +106,18 @@ defmodule Helyx.Hub.Live do
   def started(state, caller, session_id, pid, user) when is_pid(pid) do
     status = status_of(state, pid) || "idle"
     state = state |> release(caller) |> watch(session_id, pid, status)
-    %{state | starters: Map.put(state.starters, session_id, user)}
+
+    %{
+      state
+      | pending: drop_pending(state.pending, session_id, caller),
+        starters: Map.put(state.starters, session_id, user)
+    }
   end
 
-  def started(state, caller, _session_id, nil, _user), do: release(state, caller)
+  def started(state, caller, session_id, nil, _user) do
+    state = release(state, caller)
+    %{state | pending: drop_pending(state.pending, session_id, caller)}
+  end
 
   defp status_of(%{live: live}, pid) do
     Enum.find_value(live, fn {_ref, {_id, entry, status}} ->
@@ -76,7 +135,21 @@ defmodule Helyx.Hub.Live do
       {place, reserved} ->
         Process.demonitor(place.monitor, [:flush])
         Process.cancel_timer(place.timer)
-        %{state | reserved: reserved}
+
+        %{
+          state
+          | reserved: reserved,
+            pending: drop_pending(state.pending, place.session_id, caller)
+        }
+    end
+  end
+
+  defp drop_pending(pending, nil, _caller), do: pending
+
+  defp drop_pending(pending, session_id, caller) do
+    case Map.fetch(pending, session_id) do
+      {:ok, ^caller} -> Map.delete(pending, session_id)
+      _other -> pending
     end
   end
 

@@ -16,14 +16,17 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
   @test_pin "sha256:test"
   @mac %{"kind" => "client", "name" => "mac"}
 
-  defp start_core(id \\ :core) do
+  defp start_core(dir, id \\ :core) do
+    data = Path.join(dir, "data_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(data)
+    File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: id)
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: id)
     core
   end
 
   defp start_hub(context) do
-    core = start_core()
+    core = start_core(context.tmp_dir)
     hub_spec = {Hub, core: core, default_owner: "owner", server_token: fn -> @token end}
     hub = start_supervised!(Supervisor.child_spec(hub_spec, id: :hub))
     Map.merge(context, %{core: core, hub: hub})
@@ -261,8 +264,8 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       :gen_tcp.close(server)
     end
 
-    test "a server with no public listener answers no_public_listener", _context do
-      core = start_core(:plain_core)
+    test "a server with no public listener answers no_public_listener", %{tmp_dir: dir} do
+      core = start_core(dir, :plain_core)
       plain = start_supervised!({WebSocket, core: core, port: 0, token: @token}, id: :plain)
       socket = WireClient.open(WebSocket.port(plain), @token)
 

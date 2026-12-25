@@ -44,7 +44,7 @@ defmodule Helyx.Hub.LoadTest do
 
   defp bind_stub(on_resumed) do
     stub(fn
-      {:resume, _auth, _id, _exists?, _running?} -> :ok
+      {:resume, _auth, _id, _running?} -> :ok
       {:resumed, _auth, _id, _pid} -> on_resumed.()
       :release -> :ok
     end)
@@ -95,7 +95,7 @@ defmodule Helyx.Hub.LoadTest do
 
     stub =
       stub(fn
-        {:resume, _auth, _id, _exists?, _running?} -> race_resume(test, counters)
+        {:resume, _auth, _id, _running?} -> race_resume(test, counters)
         {:resumed, _auth, _id, _pid} -> :ok
         :release -> :ok
       end)

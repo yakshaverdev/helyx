@@ -3,6 +3,8 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
 
   alias Helyx.Hub.Store.SQLite
 
+  @moduletag :tmp_dir
+
   @sched_base %{
     prompt: "p",
     every: nil,
@@ -56,10 +58,14 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
     n
   end
 
-  setup do
-    {:ok, db} = SQLite.open(path: nil)
+  setup %{tmp_dir: dir} do
+    path = Path.join(dir, "helyx.db")
+    {:ok, cdb, cstmts} = Helyx.Store.Sqlite.open_and_prepare(path)
+    :ok = Helyx.Store.Sqlite.release_and_close(cdb, cstmts)
+    {:ok, db} = SQLite.open(path: path)
     :ok = SQLite.add_user(db, user("a"), 64, :infinity)
     :ok = SQLite.add_user(db, user("b"), 64, :infinity)
+    on_exit(fn -> SQLite.close(db) end)
     %{db: db}
   end
 
@@ -97,7 +103,7 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
     assert SQLite.schedule(db, "s1") == {:error, :not_found}
 
     :ok = put_sched(db, schedule("s2", "a", "S1"))
-    :ok = SQLite.remove_user(db, uid("a"), :infinity)
+    :ok = SQLite.remove_user(db, uid("a"), uid("b"), :infinity)
     assert SQLite.schedule(db, "s2") == {:error, :not_found}
   end
 

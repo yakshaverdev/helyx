@@ -51,9 +51,10 @@ holds only the records that the user owns, as the sidebar of the user: unlike
   {type: "record", change: {kind: "removed", session: string}}
   ```
 
-  A `"new"` event names a record that the client did not hold; `"changed"`
-  gives the whole record, so the client replaces it in place. A client that
-  gets a `"changed"` event for an id that it does not hold adds it.
+  A `"new"` event names a record entering the live set (including a resumed
+  session); `"changed"` gives the whole record, so the client upserts both
+  identically. A client that gets either event for an id it does not hold adds
+  it, and replaces it in place when held.
 - A slow client gets a full list again, so its state is correct with no gap:
 
   ```text
@@ -126,67 +127,52 @@ carries no ask, so the set of a session also comes from its `Sync`:
   of the process before it.
 
 With no records subscription, Hub writes no record view and sends no frame.
-It keeps the open-ask set from the feed: one map update for each `:ask` and
-`:ask_end` that the feed sends it, and one replacement for each `Sync`. It
-also keeps the silent mark of a start in flight, with or without a subscriber,
-so a subscriber that arrives before the end of that start never gets the row
-in a list; a mark is one id for each session whose row was written while a
-start of another user was in flight, at most the 64 live sessions, and every
-mark goes when the last such start ends. No store query is made but the row
-read of a `Live` of a session with no row while such a start is in flight,
-which tells whether the notice is that start's.
+It keeps the open-ask set from the feed (one map update for each `:ask` and
+`:ask_end`, and one replacement for each `Sync`), tracks unread `turn_end`
+sequence numbers, and holds pre-allocated `pending` session IDs in
+`Helyx.Hub.Live` for in-flight non-default starts (at most 64 per user) so
+neither live frames nor full lists expose them before `started`.
 
 ### The server
 
 - `Helyx.Hub.RecordFeed` (new, internal): the subscribers of the records
   feed in the state of the Hub process, the ordered list of a user, the change
-  events, the full list of a slow subscriber, the open-ask sets, and the
-  silent marks of the starts below. It is the only writer of `records`,
-  `asks`, and `silent` in the Hub state.
-- `Helyx.Hub.Server` calls `RecordFeed.changed/3` after each write or derived
-  change of a record: the row of a `Live` of the feed, a start of a user who
-  is not the default owner, a resume, a prompt, a steer, a follow-up, a record
-  get that writes a row, a record update, a record delete, an `:ask`, an
-  `:ask_end`, a wake-up that the session took, and the `:DOWN` of a session.
-  A scan of `sessions.saved` and the scan of a `resume` of a folder send the
-  full list to the default owner, since each can write 256 rows at once, and
-  a project delete sends the full list to its owner, since its records lose
-  the project. No one place wraps every write: the writes go through
-  `Helyx.Hub.Store.SQLite` from `Helyx.Hub.Records`, `Helyx.Hub.Rules`,
-  `Helyx.Hub.Wake`, and the server, and the feed needs the row before a
-  delete, the two owners of a move, and whether a row existed for the kind of
-  its change, which a store wrapper cannot give without reading the row on
-  each write itself. Each write path names its change, and a test covers each
-  one.
+  events, the full list of a slow subscriber, and the open-ask sets. It is the
+  only writer of `records` and `asks` in the Hub state.
+- `Helyx.Hub.Server` calls `RecordFeed.changed/3` after each state or metadata
+  change of a record: a `Live` or `Sync` notice from the feed, a start of a
+  user who is not the default owner, a resume, a record update or organize, a
+  record delete, a user `:message_end` (updating prompt and `active_at` at turn
+  start, steer, and follow-up), an `:ask`, an `:ask_end`, a `turn_end`, a
+  wake-up that the session took, and the `:DOWN` of a session. A project delete
+  sends the full list to its owner, since its records lose the project, and a
+  user removal refreshes the default owner's feed as that user's sessions
+  revert. Because Hub joins `records` directly onto Core's `sessions` table,
+  `hub.records.get`, `sessions.saved`, and folder `resume` are pure reads and
+  need no scan or lazy repair writes.
 - **A start of another user.** A `start` of a user who is not the default
-  owner holds a reserved place of `Helyx.Hub.Live` (`record?: true`), and the
-  place names no session id. A `Live` or a `Sync` of a session with no row
-  while such a place is in flight cannot be told from that start, so its row is
-  written and its first change is **silent**: no client is told, with or
-  without a subscriber, and a `Sync` never sends a silent row. A mark lives
-  only while a start that could own its row is in flight: when the last such
-  place ends, by `started`, by `release`, by the `:DOWN` of its starter, or by
-  its expiry, every id that is still marked is unmarked and its record goes to
-  the feed of the owner that its row names (the default owner). The `started`
-  call for the id itself sends the record to its owner only, and, if the row
-  was the default owner's, the removal to the default owner's subscribers
-  only. A silent row is in **no** list: the live frames and every full list
-  (the first reply, a refresh, the poll) ask the same visibility rule, so the
-  default owner never sees the id of another user's start. A session of the
-  default owner that starts while a start of another user is in flight shows
-  in the default owner's list when that start ends, at most `Helyx.Hub.Live`'s
-  `@place_ms` later. A removal never names the id to a user who could not have
-  held the record: a record delete and a wake-up that loses its file tell the
-  subscribers of the owner that the row had.
+  owner pre-allocates its session id in `Helyx.Hub.Live` (`record?: true`,
+  stored in `pending`) and passes that `:id` to Core. While the id is in
+  `pending`, every Hub read (`Rules.access`, `readable`, `search_scope`,
+  `hub.records.search`, `sessions.saved`, folder `resume`, and `RecordFeed`)
+  excludes it and `Live`/`Sync` notices suppress feed pushes, so the default
+  owner and third users never see it before `started` writes the owner row.
+  `started` writes the `records` row before clearing `pending` and sends the
+  record to its owner only (and a removal to the default owner if the place had
+  expired before `started` arrived). If the place ends without `started` (by
+  `release`, caller `:DOWN`, or expiry), clearing `pending` flushes the record
+  to the default owner if Core already created it. A removal never names the id
+  to a user who could not have held the record: a record delete and a wake-up
+  that loses its file tell the subscribers of the owner that the row had.
 - `Helyx.Hub.Server` calls `Helyx.Sessions.sync/1` at its start and at a poll
   that finds a new drop of the feed. A `Sync` is the full state of one session
   at its send: the Hub applies it as a `Live` and replaces the ask set. No
   Task, no read bound, and no touched set: the state and every later notice of
   a session come from the session process, in send order
   (`docs/features/session-feed.md`).
-- `Helyx.Hub.Store.SQLite` gains `owned/3` (the rows of an owner, newest
-  `active_at` first, at most a limit) and `rows/2` (the rows of a list of
-  session ids).
+- `Helyx.Hub.Store.SQLite` provides `owned/4` (the joined `records JOIN sessions`
+  rows of an owner, newest `active_at` first, at most a limit) and `rows/3` (the
+  joined rows of a list of session ids).
 - `Helyx.Hub.Records` gains `views/3` (the public form of its batch view) and
   `wire/1` (a record as the wire shows it), so every answer of a record uses
   one shape.
@@ -246,10 +232,10 @@ which tells whether the notice is that start's.
 | records subscriptions of a Hub | `Helyx.Hub.RecordFeed.max_subscribers/0`, read from `record_subscribers` of `bounds.json`: the 64 connections of the transport, one subscription each | `busy` at the subscribe | Hub |
 | open asks of a session | one for each call that waits; Core bounds the calls of a turn (the concurrency of its tools) | n/a | Core |
 | the sessions of one `sync/1` | one message for each session of the Core, at most the Core cap of 64; the Hub gets at most one `Sync` for each session that is open, and a session that does not answer answers later | a dropped `Sync` adds one to the counter of the watch, and the next poll syncs again | Core, Hub |
-| the silent marks | one id for each session whose row was written while a start of another user was in flight, at most the 64 live sessions; every mark goes when the last such start ends, at most `Helyx.Hub.Live`'s `@place_ms` after its start | n/a | Hub |
+| pending start IDs | one pre-allocated session id in `Helyx.Hub.Live` per in-flight non-default start (bounded by the reserved places of `Live`); cleared at `started`, `release`, caller `:DOWN`, or `@place_ms` expiry | n/a | Hub |
 | the reply of `records.subscribe` | the 6,000 ms of every other operation: one Hub call of 5,000 ms | `timeout` | the transport, Hub |
 | records in the fold of the client | `records`'s `MAX_ROWS`: the first page plus the changes, and when a change passes it the fold drops the oldest stopped record, then the oldest record that does not wait | the fold stays at `MAX_ROWS` rows | the client core |
-| the cost with no records subscription | no store query, no record view, no frame; one map update for each `:ask` and `:ask_end` of the feed, which the feed sends to the Hub's watcher | n/a | Hub |
+| the cost with no records subscription | no store query for feed views and no frame; map updates for `:ask`, `:ask_end`, and `turn_end` from the session feed | n/a | Hub |
 
 A send to a records subscriber never blocks the Hub: it reads the mailbox of
 the process, sends a message, or drops the change for the full list. The
@@ -265,7 +251,7 @@ the Hub for its changes.
 | a records subscription of a connection | `records.subscribe` in the connection | the connection, as a linked writer; a process of the transport | `records.unsubscribe`, `records_end`, or the end of the connection | the connection monitor of the writer; the connection ends | the connection kills its writers |
 | a records subscriber of Hub | the Hub call of `records/3` | the Hub process, with a monitor of the records process | the `:DOWN` of the process | the `:DOWN` | n/a |
 | the monitor of the Hub by a records process | `Process.monitor/1` in the records process | the records process | the `records_end` that the `:DOWN` sends; the process ends | the process ends | the connection kills it |
-| the open-ask sets and the silent marks | the `:ask` and `:ask_end` notices, a `Sync`, and a `Live` or a `Sync` of a start in flight | the Hub process | the `:DOWN` of the session removes its set; the last start in flight clears the marks; the stop of Hub frees them | gone with Hub; the next `sync/1` sets them | n/a |
+| the open-ask sets and pending start IDs | `:ask` and `:ask_end` notices, a `Sync`, and `Live.reserve/5` for non-default starts | the Hub process | the `:DOWN` of the session removes its set; `started`, `release`, caller `:DOWN`, or expiry clears the pending id; the stop of Hub frees them | gone with Hub; the next `sync/1` sets them | n/a |
 
 ## Replaced mechanism
 

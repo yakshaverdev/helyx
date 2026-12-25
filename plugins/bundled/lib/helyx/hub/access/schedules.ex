@@ -19,8 +19,7 @@ defmodule Helyx.Hub.Access.Schedules do
   end
 
   def rows(arg, auth, id) do
-    exists? = id != nil and Helyx.Hub.Access.found?(arg, id)
-    Hub.call(arg.hub, {:schedule_list, auth, id, exists?}, Map.get(arg, :until, :infinity))
+    Hub.call(arg.hub, {:schedule_list, auth, id}, Map.get(arg, :until, :infinity))
   end
 
   def schedule(arg, user_id, params, token \\ nil) do
@@ -38,9 +37,7 @@ defmodule Helyx.Hub.Access.Schedules do
   end
 
   defp call(arg, auth, id, fields) do
-    request = {:schedule_create, auth, id, Helyx.Hub.Access.found?(arg, id), fields}
-
-    Hub.call(arg.hub, request, Map.get(arg, :until, :infinity))
+    Hub.call(arg.hub, {:schedule_create, auth, id, fields}, Map.get(arg, :until, :infinity))
   end
 
   defp wire(schedule), do: Helyx.Hub.Access.wire(schedule)

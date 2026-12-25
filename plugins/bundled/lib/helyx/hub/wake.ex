@@ -182,14 +182,13 @@ defmodule Helyx.Hub.Wake do
     {answered(state, row, sent, answer, deadline), state}
   end
 
-  defp answered(state, row, sent, {:delivered, head}, deadline) do
+  defp answered(state, row, sent, :delivered, deadline) do
     %{store: mod, db: db} = state
     changes = %{last_outcome: "delivered"}
     at = now()
 
     with :ok <- mod.update_schedule(db, row.id, sent, changes, deadline),
-         :ok <- settle(state, row, "delivered", at, deadline),
-         do: mod.touch_record(db, row.session_id, at, head, deadline)
+         do: settle(state, row, "delivered", at, deadline)
   end
 
   defp answered(state, row, sent, :back, deadline) do
@@ -220,7 +219,7 @@ defmodule Helyx.Hub.Wake do
 
   defp writable(state, row) do
     with :ok <- grant_holds(state, row),
-         {:ok, access} <- Rules.access(row.session_id, true, state) do
+         {:ok, access} <- Rules.access(row.session_id, state) do
       case Rules.allowed(:write, access, row.owner) do
         :ok -> :ok
         {:error, _} -> :refused

@@ -8,11 +8,11 @@ defmodule Helyx.Hub.Schedules do
   @tz_db Tz.TimeZoneDatabase
   @max_timezone_bytes 64
 
-  def handle({:schedule_create, auth, session_id, exists?, fields}, deadline, state) do
+  def handle({:schedule_create, auth, session_id, fields}, deadline, state) do
     %{store: mod, db: db} = state
 
     with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, exists?, state),
+         {:ok, access} <- Rules.access(session_id, state),
          :ok <- Rules.allowed(:write, access, auth.user) do
       row = %{
         id: new_id(),
@@ -39,15 +39,15 @@ defmodule Helyx.Hub.Schedules do
     end
   end
 
-  def handle({:schedule_list, auth, nil, _exists?}, _deadline, %{store: mod, db: db} = state) do
+  def handle({:schedule_list, auth, nil}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state), do: mod.schedules(db, auth.user, nil)
   end
 
-  def handle({:schedule_list, auth, session_id, exists?}, _deadline, state) do
+  def handle({:schedule_list, auth, session_id}, _deadline, state) do
     %{store: mod, db: db} = state
 
     with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, exists?, state),
+         {:ok, access} <- Rules.access(session_id, state),
          :ok <- Rules.allowed(:read, access, auth.user),
          do: mod.schedules(db, auth.user, session_id)
   end

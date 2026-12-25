@@ -16,14 +16,16 @@ defmodule Helyx.Hub.AccessTest do
 
   defp serve(%{tmp_dir: dir}, hub_opts \\ []) do
     File.chmod!(dir, 0o700)
+    data = Path.join(dir, "data")
+    File.mkdir_p!(data)
+    File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
 
     opts =
       [
         core: core,
         default_owner: "owner",
-        path: Path.join(dir, "hub.db"),
         server_token: fn -> @server_token end
       ]
       |> Keyword.merge(hub_opts)
@@ -33,7 +35,7 @@ defmodule Helyx.Hub.AccessTest do
     transport = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
     {:ok, users} = Hub.users(hub)
     %{id: owner} = Enum.find(users, &(&1.name == "owner"))
-    %{hub: hub, port: WebSocket.port(transport), owner: owner, core: core}
+    %{hub: hub, port: WebSocket.port(transport), owner: owner, core: core, data: data}
   end
 
   defp restart_serve(context, hub_opts) do
@@ -242,7 +244,7 @@ defmodule Helyx.Hub.AccessTest do
 
     stop_supervised!(WebSocket)
     stop_supervised!(:hub)
-    {:ok, db} = SQLite.open(path: Path.join(context.tmp_dir, "hub.db"))
+    {:ok, db} = SQLite.open(path: Helyx.Store.db_path(context.data))
 
     for {session, {_text, prompt}} <- Enum.zip(sessions, cases) do
       {:ok, record} = SQLite.record(db, session)

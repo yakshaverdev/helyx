@@ -148,8 +148,8 @@ defmodule Helyx.Hub.SubscriptionsTest do
     end
   end
 
-  test "the store counts 256 subscriptions of a user across sessions" do
-    {:ok, db} = SQLite.open(path: nil)
+  test "the store counts 256 subscriptions of a user across sessions", %{tmp_dir: dir} do
+    {:ok, db} = SQLite.open(path: Path.join(dir, "helyx.db"))
     :ok = SQLite.add_user(db, %{id: "u1", name: "u", created_at: 1}, 64, :infinity)
 
     base = %{
