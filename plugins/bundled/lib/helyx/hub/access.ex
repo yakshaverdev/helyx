@@ -66,6 +66,10 @@ defmodule Helyx.Hub.Access do
   def access(_arg, _auth, _level, _params), do: {:error, "forbidden"}
 
   @impl true
+  def check(_arg, :owner, "resume", %{"id" => id} = params) do
+    if Helyx.Session.Id.valid?(id), do: {:ok, params}, else: {:error, "not_found"}
+  end
+
   def check(_arg, :owner, _op, params), do: {:ok, params}
   def check(_arg, _auth, _op, _params), do: {:error, "forbidden"}
 

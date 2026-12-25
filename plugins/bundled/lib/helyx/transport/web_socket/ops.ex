@@ -335,7 +335,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
               |> Helyx.Sessions.resume(
                 Keyword.merge(opts, permission_mode: :supervised, persist_limits: false)
               )
-              |> resumed()
+              |> started()
             end}
   end
 
@@ -599,9 +599,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp object(value) when is_map(value), do: {:ok, value}
   defp object(_value), do: :bad_params
-
-  defp resumed({:error, :invalid_id}), do: {:error, :not_found}
-  defp resumed(other), do: started(other)
 
   defp started({:ok, %Session{id: id}, _origin}), do: {:ok, %{"session" => id}}
   defp started({:ok, %Session{id: id}}), do: {:ok, %{"session" => id}}
