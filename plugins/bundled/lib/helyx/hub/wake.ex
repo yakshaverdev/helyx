@@ -2,6 +2,7 @@ defmodule Helyx.Hub.Wake do
   @moduledoc false
 
   alias Helyx.Hub.{Delivery, Schedules}
+  alias Helyx.Hub.Store.SQLite
 
   @poll_ms 1_000
   @poll_rows 64
@@ -24,7 +25,7 @@ defmodule Helyx.Hub.Wake do
     now = System.os_time(:second)
 
     state =
-      case state.store.due(state.db, now, @poll_rows) do
+      case SQLite.due(state.db, now, @poll_rows) do
         {:ok, rows} -> Enum.reduce(rows, state, &due(&1, now, &2))
         {:error, _} -> state
       end
@@ -116,7 +117,7 @@ defmodule Helyx.Hub.Wake do
     }
 
   defp write(state, row, changes, deadline) do
-    state.store.update_schedule(
+    SQLite.update_schedule(
       state.db,
       row.id,
       Map.take(row, [:run, :next_try_at]),
@@ -127,7 +128,7 @@ defmodule Helyx.Hub.Wake do
 
   defp settle(state, %{subscription_id: sub}, outcome, at, deadline)
        when is_binary(sub) do
-    state.store.subscription_sent(state.db, sub, at, outcome, deadline)
+    SQLite.subscription_sent(state.db, sub, at, outcome, deadline)
   end
 
   defp settle(_state, _row, _outcome, _at, _deadline), do: :ok
@@ -174,24 +175,23 @@ defmodule Helyx.Hub.Wake do
   end
 
   defp answered(state, row, sent, :delivered, deadline) do
-    %{store: mod, db: db} = state
     changes = %{last_outcome: "delivered"}
     at = now()
 
-    with :ok <- mod.update_schedule(db, row.id, sent, changes, deadline),
+    with :ok <- SQLite.update_schedule(state.db, row.id, sent, changes, deadline),
          do: settle(state, row, "delivered", at, deadline)
   end
 
   defp answered(state, row, sent, :back, deadline) do
     before = Map.take(row, [:at, :run, :delivery_id, :due_at, :last_at, :last_outcome])
     changes = Map.put(before, :next_try_at, now() + @retry_s)
-    state.store.update_schedule(state.db, row.id, sent, changes, deadline)
+    SQLite.update_schedule(state.db, row.id, sent, changes, deadline)
   end
 
   defp answered(state, row, sent, :refused, deadline) do
     at = now()
 
-    case state.store.update_schedule(state.db, row.id, sent, refused(row, at), deadline) do
+    case SQLite.update_schedule(state.db, row.id, sent, refused(row, at), deadline) do
       :ok -> settle(state, row, "refused", at, deadline)
       other -> other
     end
@@ -200,16 +200,16 @@ defmodule Helyx.Hub.Wake do
   defp answered(state, row, _sent, :unconfirmed, deadline),
     do: settle(state, row, "unconfirmed", now(), deadline)
 
-  defp holds(%{store: mod, db: db}, row) do
-    case mod.schedule(db, row.id) do
+  defp holds(%{db: db}, row) do
+    case SQLite.schedule(db, row.id) do
       {:ok, %{run: run, next_try_at: at}} when run == row.run and at == row.next_try_at -> :ok
       {:ok, _} -> {:error, :stale}
       error -> error
     end
   end
 
-  defp writable(%{store: mod, db: db}, row) do
-    case mod.exists?(db, row.session_id) do
+  defp writable(%{db: db}, row) do
+    case SQLite.exists?(db, row.session_id) do
       {:ok, true} -> :ok
       {:ok, false} -> :refused
       error -> error

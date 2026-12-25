@@ -12,7 +12,7 @@ defmodule Helyx.Hub.RecordsTest do
   @server_token "the server token"
   @missing "AAAAAAAAAAAA"
 
-  setup %{tmp_dir: dir} = context do
+  setup %{tmp_dir: dir} do
     core = :"core_#{System.unique_integer([:positive])}"
     data = Path.join(dir, "data")
     File.mkdir_p!(data)
@@ -21,10 +21,7 @@ defmodule Helyx.Hub.RecordsTest do
 
     start_supervised!({Helyx.Core, core_opts}, id: :core)
 
-    hub_opts =
-      [core: core, server_token: fn -> @server_token end] ++
-        if(context[:store], do: [store: context.store], else: [])
-
+    hub_opts = [core: core, server_token: fn -> @server_token end]
     hub = start_supervised!(Supervisor.child_spec({Hub, hub_opts}, id: :hub))
     transport = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
     %{hub: hub, port: WebSocket.port(transport), core: core}
@@ -245,7 +242,13 @@ defmodule Helyx.Hub.RecordsTest do
       owner = open(context.port)
       running = start(owner)
 
-      assert :ok = Helyx.Store.delete_session(Helyx.Core.store(context.core), running)
+      assert :ok =
+               Helyx.Store.execute(
+                 Helyx.Core.store(context.core),
+                 "DELETE FROM sessions WHERE id = ?1",
+                 [running]
+               )
+
       assert_missing_eq(owner, "hub.records.get", running)
       assert_missing_eq(owner, "hub.records.update", running, %{"title" => "t"})
       assert {:ok, _} = Hub.peers(context.hub)

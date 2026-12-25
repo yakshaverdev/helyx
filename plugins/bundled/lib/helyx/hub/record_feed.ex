@@ -2,6 +2,7 @@ defmodule Helyx.Hub.RecordFeed do
   @moduledoc false
 
   alias Helyx.Hub.{Live, Records}
+  alias Helyx.Hub.Store.SQLite
   alias Helyx.Transport.WebSocket.Bounds
 
   def page, do: Bounds.get("record_page")
@@ -27,9 +28,9 @@ defmodule Helyx.Hub.RecordFeed do
   def down(state, ref), do: %{state | records: Map.delete(state.records, ref)}
 
   # Append any live records cut by the page limit.
-  def list(%{store: mod, db: db} = state) do
-    with {:ok, newest} <- mod.owned(db, page() + 1),
-         {:ok, live} <- mod.rows(db, Live.ids(state)) do
+  def list(%{db: db} = state) do
+    with {:ok, newest} <- SQLite.owned(db, page() + 1),
+         {:ok, live} <- SQLite.rows(db, Live.ids(state)) do
       live_rows = Enum.uniq_by(live, & &1.session_id)
       live_ids = MapSet.new(live_rows, & &1.session_id)
 
@@ -63,7 +64,7 @@ defmodule Helyx.Hub.RecordFeed do
     do: state
 
   def changed(state, session_id, kind) do
-    case state.store.record(state.db, session_id) do
+    case SQLite.record(state.db, session_id) do
       {:ok, row} -> push_view(state, row, kind)
       {:error, :not_found} -> state
       _failed -> failed(state)
@@ -166,7 +167,7 @@ defmodule Helyx.Hub.RecordFeed do
   end
 
   defp current_row(state, session_id) do
-    case state.store.record(state.db, session_id) do
+    case SQLite.record(state.db, session_id) do
       {:ok, row} -> current_view(row, state)
       {:error, :not_found} -> {:ok, change("removed", session_id)}
       _failed -> :error

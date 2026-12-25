@@ -10,7 +10,6 @@ defmodule Helyx.Store.Fold do
   alias Helyx.Store
   alias Helyx.Store.{Codec, Resumed}
 
-  @export_version 1
   @max_summary_bytes Helyx.Summary.max_bytes()
 
   def rows(rows, meta, store, dir, cwd) do
@@ -53,24 +52,6 @@ defmodule Helyx.Store.Fold do
     end
   rescue
     error -> {:error, {:invalid_entry, Exception.message(error)}}
-  end
-
-  def export_jsonl(meta, entries) do
-    header =
-      %{
-        "type" => "session",
-        "version" => @export_version,
-        "id" => meta.id,
-        "cwd" => meta.cwd,
-        "model" => meta.model,
-        "ts" => DateTime.from_unix!(meta.created_at) |> DateTime.to_iso8601()
-      }
-      |> maybe_put_parent(meta.parent)
-      |> maybe_put_tools(meta.tools)
-
-    [JSON.encode!(header) | Enum.map(entries, &encode_jsonl_entry/1)]
-    |> Enum.map(&[&1, "\n"])
-    |> IO.iodata_to_binary()
   end
 
   def export_markdown(%Resumed{} = resumed) do
@@ -210,18 +191,6 @@ defmodule Helyx.Store.Fold do
     do: {id, if(wire_tokens?(entry["tokens_after"]), do: entry["tokens_after"])}
 
   defp compacted(_entry), do: nil
-
-  defp maybe_put_parent(header, nil), do: header
-
-  defp maybe_put_parent(header, %{session_id: sid, call_id: cid}),
-    do: Map.put(header, "parent", %{"session_id" => sid, "call_id" => cid})
-
-  defp maybe_put_tools(header, nil), do: header
-  defp maybe_put_tools(header, tools) when is_list(tools), do: Map.put(header, "tools", tools)
-
-  defp encode_jsonl_entry(%{payload: payload, timestamp: ts}) do
-    payload |> Map.put("ts", ts) |> JSON.encode!()
-  end
 
   defp format_markdown_message(%Message{role: :user} = m),
     do: ["\n## User\n\n", Message.text(m), "\n"]

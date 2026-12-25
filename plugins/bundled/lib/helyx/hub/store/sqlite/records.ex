@@ -3,7 +3,6 @@ defmodule Helyx.Hub.Store.SQLite.Records do
 
   import Helyx.Hub.Store.SQLite.Query
 
-  alias Exqlite.Sqlite3
   alias Helyx.Hub.Params
   alias Helyx.Hub.Store.SQLite.{Projects, Tables}
 
@@ -58,17 +57,17 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   end
 
   def set_thread_of(db, session_id, thread_of, deadline) do
-    transaction(db, deadline, fn ->
-      case exists?(db, session_id) do
+    transaction(db, deadline, fn conn ->
+      case exists?(conn, session_id) do
         {:ok, true} ->
           run(
-            db,
+            conn,
             "UPDATE records SET thread_of = COALESCE(?2, thread_of) WHERE session_id = ?1",
             [session_id, thread_of]
           )
 
         {:ok, false} ->
-          insert_thread_of(db, session_id, thread_of)
+          insert_thread_of(conn, session_id, thread_of)
 
         error ->
           error
@@ -76,15 +75,12 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     end)
   end
 
-  defp insert_thread_of(db, session_id, thread_of) do
+  defp insert_thread_of(conn, session_id, thread_of) do
     sql =
       "INSERT INTO records (session_id, updated_at, thread_of) " <>
         "SELECT id, created_at, ?2 FROM sessions WHERE id = ?1"
 
-    with :ok <- run(db, sql, [session_id, thread_of]),
-         {:ok, n} <- Sqlite3.changes(db.db) do
-      if n > 0, do: :ok, else: {:error, :not_found}
-    end
+    with :ok <- run(conn, sql, [session_id, thread_of]), do: changed(conn)
   end
 
   defp row(values) do
@@ -105,11 +101,11 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   end
 
   def update_record(db, session_id, changes, deadline) do
-    transaction(db, deadline, fn ->
-      with :ok <- check_exists(db, session_id),
-           :ok <- project_exists(db, Map.get(changes, :project_id)),
-           :ok <- set(db, session_id, changes),
-           do: set_labels(db, session_id, Map.get(changes, :labels))
+    transaction(db, deadline, fn conn ->
+      with :ok <- check_exists(conn, session_id),
+           :ok <- project_exists(conn, Map.get(changes, :project_id)),
+           :ok <- set(conn, session_id, changes),
+           do: set_labels(conn, session_id, Map.get(changes, :labels))
     end)
   end
 
@@ -151,25 +147,23 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   # Inbox triage leaves `updated_at` alone, so it does not reorder a search.
   def organize_record(db, session_id, changes, deadline) do
     sets = for key <- @inbox, Map.has_key?(changes, key), do: {key, value(key, changes[key])}
-    transaction(db, deadline, fn -> organize(db, session_id, sets) end)
+    transaction(db, deadline, fn conn -> organize(conn, session_id, sets) end)
   end
 
-  defp organize(db, session_id, []), do: check_exists(db, session_id)
+  defp organize(conn, session_id, []), do: check_exists(conn, session_id)
 
-  defp organize(db, session_id, sets) do
+  defp organize(conn, session_id, sets) do
     columns = Enum.map_join(sets, ", ", fn {key, _} -> "#{key} = ?" end)
     sql = "UPDATE records SET #{columns} WHERE session_id = ?"
 
-    with :ok <- run(db, sql, Enum.map(sets, &elem(&1, 1)) ++ [session_id]),
-         {:ok, n} <- Sqlite3.changes(db.db) do
-      if n > 0, do: :ok, else: {:error, :not_found}
-    end
+    with :ok <- run(conn, sql, Enum.map(sets, &elem(&1, 1)) ++ [session_id]),
+         do: changed(conn)
   end
 
   def reset_read_seq(db, session_id, deadline) do
-    transaction(db, deadline, fn ->
+    transaction(db, deadline, fn conn ->
       run(
-        db,
+        conn,
         "UPDATE records SET last_read_seq = 0 WHERE session_id = ?1 AND last_read_seq != 0",
         [session_id]
       )
@@ -196,16 +190,14 @@ defmodule Helyx.Hub.Store.SQLite.Records do
 
   # Resets Hub metadata and labels while preserving the 1:1 row.
   def delete_record(db, session_id, deadline),
-    do: transaction(db, deadline, fn -> reset_record(db, session_id) end)
+    do: transaction(db, deadline, fn conn -> reset_record(conn, session_id) end)
 
-  defp reset_record(db, session_id) do
+  defp reset_record(conn, session_id) do
     sql = "UPDATE records SET #{@reset_cols}, thread_of = NULL WHERE session_id = ?1"
 
-    with :ok <- run(db, "DELETE FROM labels WHERE session_id = ?1", [session_id]),
-         :ok <- run(db, sql, [session_id]),
-         {:ok, n} <- Sqlite3.changes(db.db) do
-      if n > 0, do: :ok, else: {:error, :not_found}
-    end
+    with :ok <- run(conn, "DELETE FROM labels WHERE session_id = ?1", [session_id]),
+         :ok <- run(conn, sql, [session_id]),
+         do: changed(conn)
   end
 
   def search(db, filters) do
@@ -263,9 +255,9 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   # Walks `idx_sessions_updated` with a single-snapshot tie query at the page boundary
   # so neither query needs a temp B-tree sort.
   def owned(db, limit) do
-    read_transaction(db, fn ->
-      with {:ok, rows} <- run_owned(db, owned_query(limit)) do
-        resolve_ties(db, rows, limit)
+    read_transaction(db, fn conn ->
+      with {:ok, rows} <- run_owned(conn, owned_query(limit)) do
+        resolve_ties(conn, rows, limit)
       end
     end)
   end

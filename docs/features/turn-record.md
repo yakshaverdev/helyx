@@ -6,7 +6,7 @@ Ticket #553. Status: the five decisions below were decided by the owner on 2026-
 
 A user who opens an old session cannot see what the model got on a turn. The ModelContext builds the system prompt again before every provider call (`Helyx.ModelContext.Default.build/2`: the base prompt, optional caller-supplied docs, the session section, the skills catalog, and the context files, read from the disk at each build), and earlier sessions did not store it. A later edit to `AGENTS.md` hides what an earlier turn read. Since #490 a summary also stands in place of older messages.
 
-With this feature `Helyx.Store` (`session_entries`) holds the system prompt of each provider call, so a reader (or a JSONL export via `Helyx.Store.export_jsonl/2`) can give, for any assistant message, the system prompt and the summary that the model got.
+With this feature `Helyx.Store` (`session_entries`) holds the system prompt of each provider call, so a reader (via `Helyx.Store.list_entries/2` or SQLite) can give, for any assistant message, the system prompt and the summary that the model got.
 
 What the model got on a call is:
 
@@ -24,7 +24,7 @@ Entries are ordered in sequence in `Helyx.Store`, so the prompt of a call is the
 
 **Reason.** The prompt of the bundled ModelContext changes only when a context file, a skill, the model, or the session directory changes, so most calls would write the same text again. Writing once per change keeps storage and resume load time from growing with the number of calls. Entry order gives the reference for free: a stored reference is a second fact that can disagree with entry order.
 
-**User story.** The user runs a session of 50 turns with 400 tool calls and edits `AGENTS.md` once in the middle. The session gains two prompt entries, not 400. Later the user inspects the session (via `Helyx.Store.export_jsonl/2` or SQLite) and, for the assistant message of turn 30, finds the prompt that the model had: the second entry, with the edit.
+**User story.** The user runs a session of 50 turns with 400 tool calls and edits `AGENTS.md` once in the middle. The session gains two prompt entries, not 400. Later the user inspects the session (via `Helyx.Store.list_entries/2` or SQLite) and, for the assistant message of turn 30, finds the prompt that the model had: the second entry, with the edit.
 
 ### 2. The size bound of the stored text, and what happens over it — decided by the owner, 2026-11-06
 
@@ -42,7 +42,7 @@ Entries are ordered in sequence in `Helyx.Store`, so the prompt of a call is the
 
 ### 4. How the user sees it — decided by the owner, 2026-11-06
 
-**Decision.** Storage only (SQLite `session_entries` and JSONL export via `Helyx.Store.export_jsonl/2`, where `jq` reads `select(.type == "system_prompt")`). A view in the TUI or a wire call comes later, in its own ticket.
+**Decision.** Storage only (SQLite `session_entries`, readable via `Helyx.Store.list_entries/2` or direct SQLite queries). A view in the TUI or a wire call comes later, in its own ticket.
 
 ### 5. Compatibility — decided by the owner, 2026-11-06
 

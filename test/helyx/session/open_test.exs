@@ -45,7 +45,7 @@ defmodule Helyx.Session.OpenTest do
     {sup, caller, ref} = park_start(core, start)
     Process.exit(sup, :kill)
     assert_receive {:DOWN, ^ref, :process, ^caller, {:killed, _call}}
-    assert {:ok, []} = Store.list_sessions(Core.store(core))
+    assert {:ok, []} = Helyx.DB.all(Core.store(core), "SELECT id FROM sessions")
     await(fn -> Process.whereis(Core.session_supervisor(core)) not in [nil, sup] end, "restart")
 
     session = create_stopped_session(core, dir)

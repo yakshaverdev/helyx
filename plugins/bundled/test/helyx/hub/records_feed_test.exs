@@ -296,22 +296,21 @@ defmodule Helyx.Hub.RecordsFeedTest do
     Events.wait_until(fn -> Live.running?(hub_state(context.hub), session.id) end)
 
     :ok =
-      Exqlite.Sqlite3.execute(
-        state.db.db,
-        "UPDATE sessions SET updated_at = 0 WHERE id = '#{session.id}'"
-      )
+      Helyx.DB.transaction(state.db, fn conn ->
+        :ok = Helyx.DB.run(conn, "UPDATE sessions SET updated_at = 0 WHERE id = ?1", [session.id])
 
-    :ok = Exqlite.Sqlite3.execute(state.db.db, "BEGIN")
+        for n <- 1..300 do
+          :ok =
+            Helyx.DB.run(
+              conn,
+              "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
+                "VALUES (?1, '/w', 'fake/echo', ?2, ?2)",
+              ["r#{n}", n]
+            )
+        end
 
-    for n <- 1..300 do
-      sql =
-        "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
-          "VALUES ('r#{n}', '/w', 'fake/echo', #{n}, #{n})"
-
-      :ok = Exqlite.Sqlite3.execute(state.db.db, sql)
-    end
-
-    :ok = Exqlite.Sqlite3.execute(state.db.db, "COMMIT")
+        :ok
+      end)
 
     {records, true} = subscribe(open(context.port))
     assert session.id in ids(records)

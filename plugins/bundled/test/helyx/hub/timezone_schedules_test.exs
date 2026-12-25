@@ -128,8 +128,8 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
   end
 
   test "SQLite persists nullable and local-rule schedule columns", %{tmp_dir: dir} do
-    path = Path.join(dir, "hub.db")
-    {:ok, db} = SQLite.open(path: path)
+    db = start_supervised!({Helyx.Store, dir: dir}, id: :tz_store_1)
+    :ok = SQLite.init(db)
     :ok = SQLite.put_schedule(db, schedule_row("OLD", %{}), 16, 256, :infinity)
     assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
 
@@ -146,11 +146,11 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
       assert SQLite.put_schedule(db, bad, 16, 256, :infinity) == {:error, :failed}
     end
 
-    :ok = SQLite.close(db)
+    :ok = stop_supervised!(:tz_store_1)
 
-    {:ok, db} = SQLite.open(path: path)
+    db = start_supervised!({Helyx.Store, dir: dir}, id: :tz_store_2)
+    :ok = SQLite.init(db)
     assert {:ok, [_, _]} = SQLite.schedules(db, nil)
-    :ok = SQLite.close(db)
   end
 
   test "schedule and schedule_list tools accept and format local rules", %{tmp_dir: dir} do

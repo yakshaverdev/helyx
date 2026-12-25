@@ -15,9 +15,9 @@ defmodule Helyx.Hub.Store.SQLite.Projects do
   defp row(values), do: Tables.row(:projects, values)
 
   def put_project(db, project, max, deadline) do
-    transaction(db, deadline, fn ->
-      with {:ok, [count, taken]} <- counts(db, project.name),
-           do: insert(db, project, count < max, taken == 0)
+    transaction(db, deadline, fn conn ->
+      with {:ok, [count, taken]} <- counts(conn, project.name),
+           do: insert(conn, project, count < max, taken == 0)
     end)
   end
 
@@ -41,10 +41,10 @@ defmodule Helyx.Hub.Store.SQLite.Projects do
 
     sql = "UPDATE projects SET #{Enum.join(sets, ", ")} WHERE id = ?1"
 
-    transaction(db, deadline, fn ->
-      with :ok <- name_free(db, project_id, changes),
-           :ok <- run(db, sql, [project_id | values]),
-           do: changed(db)
+    transaction(db, deadline, fn conn ->
+      with :ok <- name_free(conn, project_id, changes),
+           :ok <- run(conn, sql, [project_id | values]),
+           do: changed(conn)
     end)
   end
 

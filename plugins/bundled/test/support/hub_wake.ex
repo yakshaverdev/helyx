@@ -1,8 +1,7 @@
 defmodule Helyx.Test.HubWake do
   @moduledoc false
   # Helpers of the wake-up tests of `Helyx.Hub` (decision 12): a Core with a
-  # data folder, a Hub on a file, and a transport; reads and writes of the
-  # store run in the Hub process, its only caller.
+  # data folder, a Hub sharing Core's `Helyx.Store` via `Helyx.DB`, and a transport.
 
   import ExUnit.Assertions
 
@@ -82,7 +81,7 @@ defmodule Helyx.Test.HubWake do
 
   def row(hub, id) do
     in_hub(hub, fn s ->
-      case s.store.schedule(s.db, id) do
+      case Helyx.Hub.Store.SQLite.schedule(s.db, id) do
         {:ok, row} -> row
         {:error, :not_found} -> nil
       end
@@ -95,14 +94,9 @@ defmodule Helyx.Test.HubWake do
     :ok =
       in_hub(
         hub,
-        &Exqlite.Sqlite3.execute(
-          conn(&1.db),
-          "UPDATE schedules SET #{sets} WHERE id = '#{id}'"
-        )
+        &Helyx.Store.execute(&1.db, "UPDATE schedules SET #{sets} WHERE id = '#{id}'")
       )
   end
-
-  defp conn(%{db: db}), do: db
 
   def poll(hub), do: send(hub, :wake_poll)
 

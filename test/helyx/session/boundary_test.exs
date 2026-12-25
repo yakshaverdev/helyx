@@ -36,7 +36,7 @@ defmodule Helyx.Session.BoundaryTest do
 
   defp assert_clean_core(core) do
     assert DynamicSupervisor.count_children(Core.session_supervisor(core)).active == 0
-    assert Store.list_sessions(Core.store(core)) == {:ok, []}
+    assert Helyx.DB.all(Core.store(core), "SELECT id FROM sessions") == {:ok, []}
   end
 
   defp assert_eq(actual, expected, label) do

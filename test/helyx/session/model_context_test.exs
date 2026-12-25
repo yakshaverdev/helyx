@@ -7,7 +7,7 @@ defmodule Helyx.Session.ModelContextTest do
   import Helyx.Test.Events, only: [collect_until: 1]
   import Helyx.Test.SessionCase, only: [final_text: 1, start_core: 2]
 
-  alias Helyx.{Core, Session, Sessions, Store}
+  alias Helyx.{Core, Session, Sessions}
   alias Helyx.Test.{Compaction, ModelContext, PrepareContext, Provider}
 
   @moduletag :tmp_dir
@@ -70,7 +70,7 @@ defmodule Helyx.Session.ModelContextTest do
       assert got == {:error, :invalid_model_context}, "bad=#{inspect(bad)}, got: #{inspect(got)}"
     end
 
-    assert {:ok, []} = Store.list_sessions(Core.store(core))
+    assert {:ok, []} = Helyx.DB.all(Core.store(core), "SELECT id FROM sessions")
     assert Sessions.list_live(core) == []
 
     d = Path.join(dir, "bare")

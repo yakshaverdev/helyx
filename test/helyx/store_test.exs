@@ -159,7 +159,7 @@ defmodule Helyx.StoreTest do
 
       :ok = Sqlite3.close(sraw)
       shared_store = start_supervised!({Store, dir: shared}, id: :shared_meta)
-      assert {:ok, []} = Store.list_sessions(shared_store)
+      assert {:ok, []} = Helyx.DB.all(shared_store, "SELECT id FROM sessions")
 
       assert query!(shared, "SELECT component, version FROM _helyx_meta ORDER BY component") ==
                [["core", 2], ["hub", 1]]
@@ -211,8 +211,6 @@ defmodule Helyx.StoreTest do
       assert {:ok, [%{session_id: ^null_id, cwd: nil}]} = Store.search(store, "cwdless")
       assert {:ok, md} = Store.export_markdown(store, null_id)
       refute md =~ "**Directory:**"
-      assert {:ok, jsonl} = Store.export_jsonl(store, null_id)
-      assert jsonl =~ ~s("cwd":null)
       :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [null_id])
       assert {:ok, []} = Store.list_entries(store, session_id: null_id)
 
@@ -370,7 +368,7 @@ defmodule Helyx.StoreTest do
       assert {:ok, %{updated_at: 1_500}} = Store.find(store, id)
       assert {:ok, %{messages: [^msg]}} = Store.load_session(store, id, "/repo")
       assert fts_count(dir, id) == 1
-      assert :ok = Store.delete_session(store, id)
+      assert :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [id])
       assert {:error, :not_found} = Store.append_message(handle, %{msg | id: Id.new()})
     end
 
@@ -429,27 +427,16 @@ defmodule Helyx.StoreTest do
       assert {:ok, [%{id: ^s3}, %{id: ^s1}], nil} = Store.list_saved(store, "/repo", 10)
     end
 
-    test "exports a session to valid JSONL and Markdown", %{store: store} do
+    test "exports a session to Markdown", %{store: store} do
       {id, handle} = seed_session(store, "/repo", "test/ok", "hello world")
       {:ok, _} = Store.append_message(handle, assistant_msg("hi there"))
 
-      assert {:ok, jsonl} = Store.export_jsonl(store, id)
-      lines = jsonl |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
-
-      assert Enum.map(lines, &{&1["type"], &1["role"]}) == [
-               {"session", nil},
-               {"message", "user"},
-               {"message", "assistant"}
-             ]
-
-      assert %{"version" => 1, "id" => ^id, "cwd" => "/repo", "model" => "test/ok"} = hd(lines)
       assert {:ok, md} = Store.export_markdown(store, id)
 
       for expected <- ["# Session #{id}", "## User", "hello world", "## Assistant", "hi there"] do
         assert md =~ expected, "markdown missing #{inspect(expected)}"
       end
 
-      assert {:error, :not_found} = Store.export_jsonl(store, Id.new())
       assert {:error, :not_found} = Store.export_markdown(store, Id.new())
     end
 
@@ -498,8 +485,10 @@ defmodule Helyx.StoreTest do
         for _ <- 1..4 do
           Task.async(fn ->
             for _ <- 1..10 do
-              assert {:ok, {:ok, sessions}} = Store.with_db(dir, &Store.list_sessions/1)
-              assert Enum.any?(sessions, &(&1.id == id))
+              assert {:ok, {:ok, rows}} =
+                       Store.with_db(dir, &Helyx.DB.all(&1, "SELECT id FROM sessions"))
+
+              assert Enum.any?(rows, &(&1 == [id]))
             end
           end)
         end
@@ -535,7 +524,10 @@ defmodule Helyx.StoreTest do
           id
         end
 
-      deleter = Task.async(fn -> Enum.each(ids, &Store.delete_session(store, &1)) end)
+      deleter =
+        Task.async(fn ->
+          Enum.each(ids, &Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [&1]))
+        end)
 
       readers =
         for _ <- 1..3 do
@@ -553,54 +545,80 @@ defmodule Helyx.StoreTest do
       Task.await_many([deleter | readers], 10_000)
     end
 
-    test "in-memory stores fall back to the GenServer for reads" do
-      mem = start_supervised!({Store, path: ":memory:"}, id: :memory_store)
-      {id, _} = seed_session(mem, "/repo", "test/ok", "memory fallback query")
-      assert {:ok, %{id: ^id}} = Store.find(mem, id)
-      assert {:ok, [%SessionSummary{id: ^id}], nil} = Store.list_saved(mem, :all, 10)
-      assert {:ok, %{id: ^id, messages: [_]}} = Store.load_session(mem, id, "/repo")
-      assert {:ok, [%{session_id: ^id}]} = Store.search(mem, "fallback")
-    end
-  end
+    test "Helyx.DB.transaction isolates callback raises, honors deadlines, and manages component schema",
+         %{store: store} do
+      alias Helyx.DB
 
-  describe "retention" do
-    test "delete_session cascades descendants, cleans FTS, keeps others, and validates ids", %{
-      store: store,
-      dir: dir
-    } do
-      {p_id, _} = seed_session(store, "/repo", "test/ok", "parent cascade needle")
-      {c_id, _} = seed_session(store, "/repo", "test/ok", "child", parent: link(p_id, "c1"))
-      {gc_id, _} = seed_session(store, "/repo", "test/ok", "grand", parent: link(c_id, "c2"))
-      {keeper_id, _} = seed_session(store, "/repo", "test/ok", "keeper needle")
+      assert :ok =
+               DB.ensure_schema(
+                 store,
+                 "ext",
+                 ["ext_items"],
+                 1,
+                 """
+                 CREATE TABLE ext_items (id TEXT PRIMARY KEY) STRICT;
+                 INSERT INTO _helyx_meta (component, version) VALUES ('ext', 1);
+                 """
+               )
 
-      missing_parent = Id.new()
-      orphan_id = Id.child(missing_parent, "call_1")
-      orphan_link = link(missing_parent, "call_1")
-      {:ok, _} = Store.create_session(store, orphan_id, "/repo", "test/ok", orphan_link)
+      assert :ok = DB.ensure_schema(store, "ext", ["ext_items"], 1, "INVALID SQL")
 
-      assert {:ok, [%{session_id: ^p_id}]} = Store.search(store, "parent")
-      assert :ok = Store.delete_session(store, p_id)
-      tree = [p_id, c_id, gc_id]
+      assert {:error, {:version, 1}} =
+               DB.ensure_schema(store, "ext", ["ext_items"], 2, "INVALID SQL")
 
-      for id <- tree do
-        assert Store.find(store, id) == {:error, :not_found}, "deleted #{id}"
-        assert Store.list_entries(store, session_id: id) == {:ok, []}, "entries #{id}"
+      # Exception inside writer transaction rolls back and keeps Store alive.
+      assert_raise RuntimeError, "boom", fn ->
+        DB.transaction(store, fn conn ->
+          :ok = DB.run(conn, "INSERT INTO ext_items (id) VALUES (?1)", ["rolled_back"])
+          raise "boom"
+        end)
       end
 
-      assert {:ok, []} = Store.search(store, "parent")
-      assert fts_count(dir, tree) == 0
-      assert {:ok, %{id: ^keeper_id}} = Store.find(store, keeper_id)
-      assert {:ok, [%{session_id: ^keeper_id}]} = Store.search(store, "keeper")
+      assert Process.alive?(store)
+      assert {:ok, []} = DB.all(store, "SELECT id FROM ext_items")
 
-      for {label, id, expected} <- [
-            {"already deleted", p_id, :not_found},
-            {"invalid id", "../bad", :invalid_id},
-            {"missing parent", missing_parent, :not_found}
-          ] do
-        assert Store.delete_session(store, id) == {:error, expected}, label
-      end
+      # Deadline elapsed before commit rolls back without writing.
+      past = System.monotonic_time(:millisecond)
+      assert {:error, :timeout} = DB.transaction(store, fn _ -> :ok end, deadline: past)
 
-      assert {:ok, _} = Store.find(store, orphan_id)
+      soon = System.monotonic_time(:millisecond) + 30
+
+      assert {:error, :timeout} =
+               DB.transaction(
+                 store,
+                 fn conn ->
+                   :ok = DB.run(conn, "INSERT INTO ext_items (id) VALUES (?1)", ["late"])
+                   Process.sleep(50)
+                   :ok
+                 end,
+                 deadline: soon
+               )
+
+      assert {:ok, []} = DB.all(store, "SELECT id FROM ext_items")
+
+      # Non-ok / wider tuples roll back instead of committing.
+      assert {:ok, :partial, :error} =
+               DB.transaction(store, fn conn ->
+                 :ok = DB.run(conn, "INSERT INTO ext_items (id) VALUES (?1)", ["wide_tuple"])
+                 {:ok, :partial, :error}
+               end)
+
+      assert {:ok, []} = DB.all(store, "SELECT id FROM ext_items")
+
+      # Normal write commits and is visible via concurrent DB.read.
+      assert :ok =
+               DB.transaction(store, fn conn ->
+                 DB.run(conn, "INSERT INTO ext_items (id) VALUES (?1)", ["kept"])
+               end)
+
+      assert {:ok, [["kept"]]} = DB.all(store, "SELECT id FROM ext_items")
+
+      # Unavailable store returns :failed (never :not_found or exit) so callers retry safely.
+      {id, _} = seed_session(store, "/repo", "test/ok", "survives outage")
+      missing_store = :"stopped_store_#{System.unique_integer([:positive])}"
+      assert {:error, :failed} = Store.pick(missing_store, :any, id: id)
+      assert {:error, :failed} = Store.load_session(missing_store, id)
+      assert {:error, :failed} = DB.transaction(missing_store, fn _ -> :ok end)
     end
   end
 end

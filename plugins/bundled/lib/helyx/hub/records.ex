@@ -2,30 +2,31 @@ defmodule Helyx.Hub.Records do
   @moduledoc false
 
   alias Helyx.Hub.Live, as: HubLive
+  alias Helyx.Hub.Store.SQLite
 
   @max_projects 256
 
   def handle({:record_get, session_id}, _deadline, state), do: row_view(session_id, state)
 
-  def handle({:record_update, session_id, changes}, deadline, %{store: mod, db: db} = state) do
-    with :ok <- mod.update_record(db, session_id, changes, deadline) |> missing(),
+  def handle({:record_update, session_id, changes}, deadline, %{db: db} = state) do
+    with :ok <- SQLite.update_record(db, session_id, changes, deadline) |> missing(),
          do: row_view(session_id, state)
   end
 
-  def handle({:record_organize, session_id, action}, deadline, %{store: mod, db: db} = state) do
+  def handle({:record_organize, session_id, action}, deadline, %{db: db} = state) do
     changes = organize(action, session_id, state)
 
-    with :ok <- mod.organize_record(db, session_id, changes, deadline) |> missing(),
+    with :ok <- SQLite.organize_record(db, session_id, changes, deadline) |> missing(),
          do: row_view(session_id, mark_read_synced(state, session_id, action))
   end
 
-  def handle({:record_delete, session_id}, deadline, %{store: mod, db: db}) do
-    mod.delete_record(db, session_id, deadline) |> missing()
+  def handle({:record_delete, session_id}, deadline, %{db: db}) do
+    SQLite.delete_record(db, session_id, deadline) |> missing()
   end
 
-  def handle({:record_search, filters}, _deadline, %{store: mod, db: db} = state) do
+  def handle({:record_search, filters}, _deadline, %{db: db} = state) do
     with :ok <- project_exists(filters[:project_id], state),
-         {:ok, rows} <- mod.search(db, filters) do
+         {:ok, rows} <- SQLite.search(db, filters) do
       {page, more} = Enum.split(rows, filters.limit)
       next = if more != [], do: cursor(List.last(page))
 
@@ -33,9 +34,9 @@ defmodule Helyx.Hub.Records do
     end
   end
 
-  def handle(:projects, _deadline, %{store: mod, db: db}), do: mod.projects(db)
+  def handle(:projects, _deadline, %{db: db}), do: SQLite.projects(db)
 
-  def handle({:project_create, fields}, deadline, %{store: mod, db: db}) do
+  def handle({:project_create, fields}, deadline, %{db: db}) do
     project = %{
       id: Helyx.Hub.Schedules.new_id(),
       name: fields.name,
@@ -43,16 +44,16 @@ defmodule Helyx.Hub.Records do
       created_at: System.os_time(:second)
     }
 
-    with :ok <- mod.put_project(db, project, @max_projects, deadline), do: {:ok, project}
+    with :ok <- SQLite.put_project(db, project, @max_projects, deadline), do: {:ok, project}
   end
 
-  def handle({:project_update, project_id, changes}, deadline, %{store: mod, db: db}) do
-    with :ok <- mod.update_project(db, project_id, changes, deadline) |> unknown(),
-         do: mod.project(db, project_id)
+  def handle({:project_update, project_id, changes}, deadline, %{db: db}) do
+    with :ok <- SQLite.update_project(db, project_id, changes, deadline) |> unknown(),
+         do: SQLite.project(db, project_id)
   end
 
-  def handle({:project_delete, project_id}, deadline, %{store: mod, db: db}) do
-    mod.delete_project(db, project_id, deadline) |> unknown()
+  def handle({:project_delete, project_id}, deadline, %{db: db}) do
+    SQLite.delete_project(db, project_id, deadline) |> unknown()
   end
 
   defp organize(:pin, _id, _state), do: %{pinned: true}
@@ -85,7 +86,7 @@ defmodule Helyx.Hub.Records do
 
         _new_or_pending ->
           status =
-            case state.store.reset_read_seq(state.db, session_id, deadline) do
+            case SQLite.reset_read_seq(state.db, session_id, deadline) do
               :ok -> :ok
               _error -> :pending
             end
@@ -132,8 +133,8 @@ defmodule Helyx.Hub.Records do
 
   defp project_exists(nil, _state), do: :ok
 
-  defp project_exists(project_id, %{store: mod, db: db}) do
-    case mod.project(db, project_id) do
+  defp project_exists(project_id, %{db: db}) do
+    case SQLite.project(db, project_id) do
       {:ok, _project} -> :ok
       error -> unknown(error)
     end
@@ -141,8 +142,8 @@ defmodule Helyx.Hub.Records do
 
   defp cursor(row), do: "#{row.updated_at}:#{row.session_id}"
 
-  defp row_view(session_id, %{store: mod, db: db} = state) do
-    case mod.record(db, session_id) do
+  defp row_view(session_id, %{db: db} = state) do
+    case SQLite.record(db, session_id) do
       {:ok, row} -> with {:ok, [view]} <- views([row], state), do: {:ok, view}
       {:error, :not_found} -> {:error, :session_not_found}
       error -> error
@@ -150,8 +151,8 @@ defmodule Helyx.Hub.Records do
   end
 
   @doc false
-  def views(rows, %{store: mod, db: db} = state) do
-    with {:ok, labels} <- mod.labels(db, Enum.map(rows, & &1.session_id)) do
+  def views(rows, %{db: db} = state) do
+    with {:ok, labels} <- SQLite.labels(db, Enum.map(rows, & &1.session_id)) do
       {:ok,
        Enum.map(rows, fn row ->
          status = HubLive.status(state, row.session_id)
