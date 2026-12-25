@@ -111,11 +111,6 @@ const EDIT: &[Entry] = &[
     native(Native::SelectAll),
     Separator,
     key("edit.stash_draft", "Stash / Restore Draft", "CmdOrCtrl+S"),
-    key(
-        "edit.dictation",
-        "Start / Stop Voice Dictation",
-        "CmdOrCtrl+Shift+D",
-    ),
     Separator,
     key("edit.find", "Find in Thread…", "CmdOrCtrl+F"),
     key("edit.search_threads", "Search All Threads…", "CmdOrCtrl+K"),

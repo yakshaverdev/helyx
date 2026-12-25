@@ -81,14 +81,12 @@ export interface KeyDeps {
   canCycleMode: boolean;
   cycleMode: () => void;
   composerFocused: () => boolean;
-  toast: (message: string) => void;
 }
 
 /** Listens to the keys of the window, and puts the handler of the native menu in `menu`. */
 export function useKeys(menu: { current: (id: MenuId) => void }, d: KeyDeps): void {
   const onMenu = (id: MenuId) => {
     if (id === "command_palette") return d.togglePalette(true);
-    if (id === "voice") return d.toast("Dictation is not part of this build");
     if (id === "toggle_plan") return d.cycleMode();
     const command = d.commands.find((c) => c.menu?.includes(id));
     if (command) d.run(command.id);

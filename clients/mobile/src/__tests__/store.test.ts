@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_LINK, MockServer } from "../lib/mock";
-import { pinnedKeyFor, type KeyValue } from "../lib/ota";
+import type { KeyValue } from "../lib/secureStorage";
 import { Store, UNDO_MS } from "../lib/store";
 
 const NOW_MS = 1_800_000_000_000;
@@ -184,33 +184,21 @@ describe("asks and triage", () => {
 });
 
 describe("replies and lifecycle", () => {
-  it("appends voice transcripts to drafts and stores search hits", async () => {
+  it("stores search hits", async () => {
     const { store } = await connected();
-    store.setDraft("s-docs", "Then");
-    await store.transcribe("s-docs", "AAAA", "audio/mp4");
-    await settle(800);
-    expect(store.getState().drafts["s-docs"]).toBe("Then Run the tests again and fix the failure.");
-    expect(store.getState().dictating).toBeNull();
-
     await store.search("pairing");
     await settle();
     expect(store.getState().searchHits?.map((h) => h.id)).toEqual(["s-pairing"]);
   });
 
-  it("unregisters push and clears signing keys on forget, surfacing a warning if unregister fails", async () => {
+  it("unregisters push on forget, surfacing a warning if unregister fails", async () => {
     const ok = await connected();
     await ok.storage.set("helyx.push.device", "ios-dev-1");
-    await ok.storage.set("helyx.ota.signingKey", "pinned-key");
-    const server = ok.store.getState().server!;
-    const scopedKey = pinnedKeyFor(`${server.kind}:${server.name}`);
-    await ok.storage.set(scopedKey, "scoped-key");
     const unregister = vi.spyOn(ok.bridge, "pushUnregister");
     const forgot = ok.store.forget();
     await settle(400);
     await forgot;
     expect(unregister).toHaveBeenCalledWith("ios-dev-1");
-    expect(await ok.storage.get("helyx.ota.signingKey")).toBe("");
-    expect(await ok.storage.get(scopedKey)).toBe("");
     expect(ok.store.getState().connectError).toBeNull();
 
     const fail = await connected();

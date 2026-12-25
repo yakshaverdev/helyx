@@ -7,7 +7,7 @@
 //! already decoded into `BlockView`s and ask answers passed as typed
 //! `AskAnswer`s. The snapshot also carries the providers, the worktrees, the
 //! inbox of each record, and, once each, the replies of the git, checkpoint,
-//! search, aside, handoff, and voice ops. One rule is of a mobile host: `Connection::became_active`
+//! search, aside, and handoff ops. One rule is of a mobile host: `Connection::became_active`
 //! drops a socket that a suspend killed and connects again.
 
 uniffi::setup_scaffolding!();
@@ -26,5 +26,5 @@ pub use types::{
     InteractionMode, LiveSession, Message, ModelInfo, NetError, NewWorktree, OrganizeAction,
     Outcome, ParentKind, PermissionMode, Provider, ProviderReason, Queue, Record, RequestLine,
     RequestState, Role, Route, Row, SavedSession, SearchHit, SendOutcome, SessionState, Shown,
-    Snapshot, Status, Transcribe, TurnOutcome, Usage, WireReply, Worktree,
+    Snapshot, Status, TurnOutcome, Usage, WireReply, Worktree,
 };

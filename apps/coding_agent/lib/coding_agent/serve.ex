@@ -2,9 +2,8 @@ defmodule CodingAgent.Serve do
   @moduledoc """
   `helyx serve`: Core with the plugins of the agent, `Helyx.Hub`,
   `Helyx.Push` (the push alerts of paired phones, in `push/` of the data
-  folder), `Helyx.MobileBundle` (the signed bundles of the mobile app, in
-  `mobile_bundles/`), and `Helyx.Transport.WebSocket` with the authority of
-  the Hub, the push server, and the mobile bundles, up until the
+  folder), and `Helyx.Transport.WebSocket` with the authority of
+  the Hub and the push server, up until the
   stop of the VM, which the OTP
   answer to SIGTERM starts; the launcher of the release sends SIGTERM for
   each signal that it catches. One server runs for each data
@@ -12,15 +11,15 @@ defmodule CodingAgent.Serve do
   writes `server.json` with mode 0600 when it is ready. The design is in
   `docs/features/serve.md`.
 
-  The Hub, push server, and mobile bundles run under the registered names
-  `CodingAgent.Hub`, `CodingAgent.Push`, and `CodingAgent.MobileBundle`.
+  The Hub and push server run under the registered names
+  `CodingAgent.Hub` and `CodingAgent.Push`.
   `CodingAgent.Serve` passes `CodingAgent.Hub` (for `Helyx.Coordinator`) and
   `CodingAgent.Push` (for `Helyx.Hook.Notify`) through `Helyx.Core`'s per-Core
   `plugin_config:` without mutating global application env, leaving explicit
   `:notify_hook` overrides untouched.
 
-  Auxiliary services (`Helyx.Push` and `Helyx.MobileBundle`) run under a
-  `:one_for_one` supervisor so a crash in one restarts only that child without
+  Auxiliary services (`Helyx.Push`) run under a
+  `:one_for_one` supervisor so a crash restarts only that child without
   disturbing `Core`, `Hub`, `WebSocket`, or live sessions.
   """
 
@@ -31,7 +30,6 @@ defmodule CodingAgent.Serve do
 
   @hub_name CodingAgent.Hub
   @push_name CodingAgent.Push
-  @mobile_bundle_name CodingAgent.MobileBundle
   @wait_ms 5_000
   @poll_ms 100
   @connect_ms 5_000
@@ -46,10 +44,6 @@ defmodule CodingAgent.Serve do
   @doc "The registered name of the push server started by `CodingAgent.Serve`."
   @spec push_name() :: atom()
   def push_name, do: @push_name
-
-  @doc "The registered name of the mobile bundle server started by `CodingAgent.Serve`."
-  @spec mobile_bundle_name() :: atom()
-  def mobile_bundle_name, do: @mobile_bundle_name
 
   @doc """
   The time with no work after which a session of `helyx serve` stops, in
@@ -290,8 +284,7 @@ defmodule CodingAgent.Serve do
 
   defp start_aux(lock, parts, dir, opts, token, authority, tls) do
     children = [
-      {Helyx.Push, name: @push_name, dir: Path.join(dir, "push")},
-      {Helyx.MobileBundle, name: @mobile_bundle_name, dir: Path.join(dir, "mobile_bundles")}
+      {Helyx.Push, name: @push_name, dir: Path.join(dir, "push")}
     ]
 
     case Supervisor.start_link(children, strategy: :one_for_one) do
@@ -305,9 +298,6 @@ defmodule CodingAgent.Serve do
 
   defp aux_error({:shutdown, {:failed_to_start_child, Helyx.Push, reason}}),
     do: {:error, "could not start the push server: " <> part_text(reason)}
-
-  defp aux_error({:shutdown, {:failed_to_start_child, @mobile_bundle_name, reason}}),
-    do: {:error, "could not start the mobile bundles: " <> part_text(reason)}
 
   defp aux_error(reason),
     do: {:error, "could not start auxiliary services: " <> part_text(reason)}
@@ -369,7 +359,6 @@ defmodule CodingAgent.Serve do
       tls: tls,
       pairing: @hub_name,
       push: @push_name,
-      mobile_bundle: @mobile_bundle_name,
       extensions: [CodingAgent.WireOps]
     ]
 

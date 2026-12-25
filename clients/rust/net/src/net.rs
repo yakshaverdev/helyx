@@ -61,7 +61,7 @@ const NOT_SENT: &str = "not sent";
 const MAX_OUTCOMES: usize = 64;
 /// The git replies that wait for the host (`Shared::git`).
 const MAX_GIT_REPLIES: usize = 8;
-/// The tool/helper replies (`aside`, `handoff`, `sessions.search`, `voice.transcribe`)
+/// The tool/helper replies (`aside`, `handoff`, `sessions.search`)
 /// that wait for the host (`Shared::replies`).
 const MAX_REPLIES: usize = 16;
 /// The worktrees that the host keeps (`Shared::worktrees`): an older one
@@ -198,10 +198,10 @@ pub struct Shared {
     /// numbered send.
     pub git: Vec<(Option<SendId>, Reply)>,
     /// The `ok` replies of helper ops (`session.aside`, `session.handoff`,
-    /// `sessions.search`, `voice.transcribe`, the checkpoint ops, the pair
+    /// `sessions.search`, the checkpoint ops, the pair
     /// ops, and the custom ops), oldest first, at most
     /// `MAX_REPLIES`: the host drains them to show side chats, handoff drafts,
-    /// search hits, or transcripts, or to give a product the result of its
+    /// or search hits, or to give a product the result of its
     /// op by the number of its send.
     pub replies: Vec<(Option<SendId>, Reply)>,
     /// The provider plugins of the server and their models, from the
@@ -461,8 +461,6 @@ pub fn run_with(
     // The first connection of a pairing carries the bootstrap token; a
     // connection after the state is saved carries the key alone.
     let mut saved = false;
-    // Persisted across reconnects even when `source()` clones the initial `Server`.
-    let mut pinned_bundle_key: Option<String> = None;
     loop {
         let (next, line) = match source() {
             // Each route of the server in turn, until one opens: a route that
@@ -474,15 +472,7 @@ pub fn run_with(
                 for route in server.routes() {
                     let pairing = server.is_pairing() && !saved;
                     let (next, line, stored, opened) = connection(
-                        &server,
-                        &route,
-                        store,
-                        pairing,
-                        &mut pinned_bundle_key,
-                        shared,
-                        commands,
-                        notify,
-                        waits,
+                        &server, &route, store, pairing, shared, commands, notify, waits,
                     );
                     saved |= stored;
                     if opened {
@@ -568,7 +558,6 @@ fn connection(
     route: &Route,
     store: Option<&dyn Store>,
     pairing: bool,
-    pinned_bundle_key: &mut Option<String>,
     shared: &Mutex<Shared>,
     commands: &Receiver<Command>,
     notify: &dyn Fn(),
@@ -598,9 +587,6 @@ fn connection(
 
     let mut welcomed = false;
     let mut stored = false;
-    if pinned_bundle_key.is_none() {
-        *pinned_bundle_key = server.state().and_then(|s| s.bundle_key.clone());
-    }
     // The records feed of this connection: whether a subscription is
     // wanted, the id of the one in flight, and when the pause after a feed
     // end or a transient error allows the next. One request is in flight at
@@ -850,46 +836,6 @@ fn connection(
                         }
                         continue;
                     }
-                    let result = match result {
-                        Ok(Reply::MobileManifest(manifest_json)) => {
-                            match helyx_client_core::frame::manifest_public_key(&manifest_json) {
-                                None => Err((
-                                    "invalid_key".into(),
-                                    "the mobile manifest has no signing key".into(),
-                                )),
-                                Some(key) => match pinned_bundle_key.as_deref() {
-                                    Some(expected) if expected != key.as_str() => Err((
-                                        "invalid_key".into(),
-                                        "the mobile bundle signing key does not match the pinned key"
-                                            .into(),
-                                    )),
-                                    Some(_) => Ok(Reply::MobileManifest(manifest_json)),
-                                    None => {
-                                        if let (Some(state), Some(store)) = (server.state(), store) {
-                                            let mut updated = state.clone();
-                                            updated.bundle_key = Some(key.clone());
-                                            drop(guard);
-                                            let saved_pin = store.save(&updated, true);
-                                            guard = shared.lock().unwrap();
-                                            if let Err(reason) = saved_pin {
-                                                Err((
-                                                    "invalid_key".into(),
-                                                    format!("could not pin mobile signing key: {reason}"),
-                                                ))
-                                            } else {
-                                                *pinned_bundle_key = Some(key);
-                                                Ok(Reply::MobileManifest(manifest_json))
-                                            }
-                                        } else {
-                                            *pinned_bundle_key = Some(key);
-                                            Ok(Reply::MobileManifest(manifest_json))
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                        other => other,
-                    };
                     let send = guard.answered(&id, &result);
                     // The reply ends the page on its way, ok or not: the mode
                     // belongs to this request, not to the latest one.
@@ -935,8 +881,6 @@ fn connection(
                             reply @ (Reply::Aside(_)
                             | Reply::Handoff { .. }
                             | Reply::SessionsSearch(_)
-                            | Reply::MobileManifest(_)
-                            | Reply::Transcript(_)
                             | Reply::CheckpointsList(_)
                             | Reply::CheckpointsDiff { .. }
                             | Reply::CheckpointsRestore { .. }

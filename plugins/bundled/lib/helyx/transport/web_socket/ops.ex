@@ -6,12 +6,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @default_tail 200
   @max_effort_bytes Bounds.get("effort_bytes")
-  @mobile_ops ~w(mobile.manifest mobile.health)
   @push_ops ~w(push.register push.unregister)
-  # The `Cloud` synthesizer takes at most 60,000 ms by default, plus a margin.
-  @synthesize_ms 65_000
   @max_name_bytes 64
-  @max_speech_bytes Helyx.Voice.max_speech_bytes()
 
   @prompt_params %{
     "session" => {:required, :session},
@@ -83,27 +79,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
            release: true
          ],
          "resume" => [params: nil, deadline: :infinity, result: true, release: true],
-         "voice.transcribe" => [
-           params: %{
-             "audio" => {:required, :audio},
-             "mime" => {:optional, :mime},
-             "language" => {:optional, :string},
-             "draft" => {:optional, :string},
-             "cleanup_model" => {:optional, :string}
-           }
-         ],
-         "voice.synthesize" => [
-           params: %{
-             "text" => {:required, :speech},
-             "voice" => {:optional, :name},
-             "format" => {:optional, :name}
-           },
-           deadline: @synthesize_ms
-         ],
-         "mobile.manifest" => [params: %{"platform" => {:required, :string}}],
-         "mobile.health" => [
-           params: %{"version" => {:required, :string}, "status" => {:required, :string}}
-         ],
          "push.register" => [
            params: %{
              "device_id" => {:required, :string},
@@ -184,9 +159,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   }
 
   @core_codes Enum.map(@core_errors, &Atom.to_string/1)
-
-  # The base64 of the largest audio of `Helyx.Voice`, checked before the decode.
-  @max_audio_base64 div(Helyx.Voice.max_audio_bytes() + 2, 3) * 4
 
   @modes %{
     permission_mode: Map.new(Helyx.Session.Input.permission_modes(), &{Atom.to_string(&1), &1}),
@@ -287,7 +259,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp builtin(env, op, params, _) when op in @mobile_ops, do: mobile(env.mobile, op, params)
   defp builtin(env, op, params, _) when op in @push_ops, do: push(env.push, op, params)
 
   defp builtin(%{core: core, extensions: extensions}, "start", params, _) do
@@ -312,35 +283,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
     opts = if reserved_id, do: [{:id, reserved_id} | keyword(values)], else: keyword(values)
     core |> Helyx.Sessions.start(opts) |> started()
   end
-
-  defp mobile(config, op, params) do
-    with {:ok, spec} <- params_spec(op),
-         {:ok, values} <- typed(nil, spec, params),
-         do: {:ok, fn -> mobile_call(config, op, values) end}
-  end
-
-  defp mobile_call(nil, _, _),
-    do: {:error, "unavailable", "no mobile bundle server is configured"}
-
-  defp mobile_call(%{server: server}, "mobile.manifest", %{"platform" => platform})
-       when platform in ["ios", "android"] do
-    case Helyx.MobileBundle.manifest(server, platform: platform) do
-      {:ok, manifest} -> {:ok, manifest}
-      :none -> {:error, "not_found", "no bundle for this platform"}
-    end
-  end
-
-  defp mobile_call(%{server: server}, "mobile.health", %{"version" => version, "status" => status})
-       when status in ["healthy", "failed"] do
-    report = if status == "healthy", do: :healthy, else: {:failed, "repeated launch failure"}
-
-    case Helyx.MobileBundle.report_health(server, version, report) do
-      {:ok, _} -> :ok
-      {:error, :not_found} -> {:error, "not_found", "unknown bundle"}
-    end
-  end
-
-  defp mobile_call(_, _, _), do: :bad_params
 
   defp push(server, op, params) do
     with {:ok, spec} <- params_spec(op),
@@ -470,24 +412,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, "commands.list", values), do: fn -> commands_list(core, values) end
 
-  defp call(core, "voice.transcribe", values) do
-    fn ->
-      opts = Helyx.PluginConfig.get(core, :voice, [])
-
-      with {:transcriber, true} <-
-             {:transcriber, Keyword.keyword?(opts) and Keyword.has_key?(opts, :transcriber)},
-           {:ok, audio} <- Base.decode64(values["audio"]) do
-        audio |> Helyx.Voice.transcribe(voice_opts(core, opts, values)) |> transcribed()
-      else
-        {:transcriber, false} -> {:error, "unavailable", "no voice transcriber is configured"}
-        :error -> :bad_params
-      end
-    end
-  end
-
-  defp call(core, "voice.synthesize", values),
-    do: fn -> synthesize(Helyx.PluginConfig.get(core, :voice, []), values) end
-
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
     do: call(core, op, values, &plain_load(core, op, &1), nil)
 
@@ -599,22 +523,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp cast(_core, :int, value) when is_integer(value), do: {:ok, value}
   defp cast(_core, :bool, value) when is_boolean(value), do: {:ok, value}
   defp cast(_core, :object, value) when is_map(value), do: {:ok, value}
-
-  defp cast(_core, :audio, audio) when is_binary(audio) and byte_size(audio) <= @max_audio_base64,
-    do: {:ok, audio}
-
-  defp cast(_core, :mime, mime) when is_binary(mime) do
-    case Regex.run(~r"^(?:audio|video)/(?:x-)?([a-z0-9]{1,8})\s*(?:;.*)?$", mime) do
-      [_, "mpeg"] -> {:ok, "mp3"}
-      [_, "wave"] -> {:ok, "wav"}
-      [_, format] -> {:ok, format}
-      nil -> :bad_params
-    end
-  end
-
-  defp cast(_core, :speech, text)
-       when is_binary(text) and byte_size(text) in 1..@max_speech_bytes,
-       do: {:ok, text}
 
   defp cast(_core, :name, name) when is_binary(name) and byte_size(name) in 1..@max_name_bytes do
     if name =~ ~r/\A[A-Za-z0-9_.-]+\z/, do: {:ok, name}, else: :bad_params
@@ -771,51 +679,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
       "default_effort" => info.default_effort,
       "legacy" => Map.get(info, :legacy, false)
     }
-  end
-
-  # `mime` names the format: `:filename` for `Cloud`, `:format` for `Local`.
-  defp voice_opts(core, opts, values) do
-    format = values["mime"]
-
-    wire =
-      [
-        language: values["language"],
-        draft: values["draft"],
-        cleanup_model: values["cleanup_model"]
-      ] ++
-        if format, do: [filename: "audio." <> format, format: format], else: []
-
-    opts = Keyword.merge(opts, Enum.reject(wire, fn {_key, value} -> is_nil(value) end))
-    if opts[:cleanup_model], do: Keyword.put(opts, :core, core), else: opts
-  end
-
-  defp transcribed({:ok, text}), do: {:ok, %{"text" => text}}
-
-  defp transcribed({:error, reason}) when reason in [:empty_audio, :audio_too_large],
-    do: :bad_params
-
-  defp transcribed({:error, reason}) do
-    Helyx.Reason.log_term("wire voice.transcribe failed", reason)
-    Outbound.error("failed")
-  end
-
-  # The wire `voice` and `format` take the place of the server options.
-  defp synthesize(opts, values) do
-    if Keyword.keyword?(opts) and Keyword.has_key?(opts, :synthesizer) do
-      wire = [voice: values["voice"], format: values["format"]]
-      opts = Keyword.merge(opts, Enum.reject(wire, fn {_key, value} -> is_nil(value) end))
-      values["text"] |> Helyx.Voice.synthesize(opts) |> synthesized()
-    else
-      {:error, "unavailable", "no voice synthesizer is configured"}
-    end
-  end
-
-  defp synthesized({:ok, %{audio: audio, mime: mime}}),
-    do: {:ok, %{"audio" => Base.encode64(audio), "mime_type" => mime}}
-
-  defp synthesized({:error, reason}) do
-    Helyx.Reason.log_term("wire voice.synthesize failed", reason)
-    Outbound.error("failed")
   end
 
   @doc false

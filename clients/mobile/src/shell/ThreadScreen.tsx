@@ -202,7 +202,6 @@ export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
               hasEfforts={(model?.efforts.length ?? 0) > 0}
               contextPercent={contextPercent}
               onOpenModel={() => setSheet({ kind: "model" })}
-              dictating={state.dictating === id}
               commands={state.commands}
             />
             {Strip && !ask ? <Strip ctx={ctx} /> : <View style={{ height: 8 }} />}

@@ -61,7 +61,7 @@ fn set_mode(path: &Path, file_mode: u32) {
 }
 
 #[test]
-fn save_round_trips_modes_replace_and_bundle_key() {
+fn save_round_trips_modes_and_replace() {
     let sb = Sandbox::new("lifecycle");
     assert!(sb.store.load("phone").unwrap().is_none());
 
@@ -78,25 +78,17 @@ fn save_round_trips_modes_replace_and_bundle_key() {
     assert_eq!(loaded.key.public_key(), first.key.public_key());
 
     // A second write without a new pairing fails and keeps the first state.
-    let mut second = state("phone");
-    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
-    second.bundle_key = Some(key.into());
+    let second = state("phone");
     let err = sb.store.save(&second, false).unwrap_err();
     assert!(err.contains("pair again"), "{err}");
     let kept = sb.store.load("phone").unwrap().unwrap();
     assert_eq!(kept.key.public_key(), first.key.public_key());
     assert_ne!(kept.key.public_key(), second.key.public_key());
 
-    // A new pairing replaces it and round-trips the pinned bundle key.
+    // A new pairing replaces it.
     sb.store.save(&second, true).unwrap();
     let replaced = sb.store.load("phone").unwrap().unwrap();
     assert_eq!(replaced.key.public_key(), second.key.public_key());
-    assert_eq!(replaced.bundle_key.as_deref(), Some(key));
-
-    let bad = String::from_utf8(second.to_bytes())
-        .unwrap()
-        .replace(key, "short");
-    assert!(State::from_bytes(&bad).is_none());
 }
 
 #[test]

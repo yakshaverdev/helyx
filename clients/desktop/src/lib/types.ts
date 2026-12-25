@@ -308,7 +308,6 @@ export type MenuId =
   | "checkpoints_drawer"
   | "command_palette"
   | "stash"
-  | "voice"
   | "interrupt"
   | "side_chat"
   | "handoff"

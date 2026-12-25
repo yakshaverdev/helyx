@@ -14,7 +14,7 @@ defmodule Helyx.Transport.WebSocket.Extension do
   @max_deadline_ms 300_000
   @max_advertised 64
   @name_rule ~r/\A[a-z0-9_]{1,64}\z/
-  @reserved_ids ~w(mobile push voice)
+  @reserved_ids ~w(push)
   @max_registered @max_advertised - length(@reserved_ids)
 
   @type access :: :credential | :operator | :read | :write
@@ -32,9 +32,6 @@ defmodule Helyx.Transport.WebSocket.Extension do
           | :effort
           | :permission_mode
           | :interaction_mode
-          | :audio
-          | :mime
-          | :speech
           | :name
           | caster()
   @type env :: %{core: Helyx.Core.name()}
@@ -84,24 +81,7 @@ defmodule Helyx.Transport.WebSocket.Extension do
 
   @doc false
   def advertised(%{extensions: %{names: names}} = state) do
-    core = Map.get(state, :core)
-
-    builtin =
-      [
-        if(state.mobile != nil, do: "mobile"),
-        if(state.push != nil, do: "push"),
-        if(voice_configured?(core), do: "voice")
-      ]
-      |> Enum.reject(&is_nil/1)
-
-    if builtin == [], do: names, else: Enum.sort(builtin ++ names)
-  end
-
-  defp voice_configured?(core) do
-    opts = Helyx.PluginConfig.get(core, :voice, [])
-
-    Keyword.keyword?(opts) and
-      (Keyword.has_key?(opts, :transcriber) or Keyword.has_key?(opts, :synthesizer))
+    if state.push != nil, do: Enum.sort(["push" | names]), else: names
   end
 
   defp register(mod, table) when is_atom(mod), do: register({mod, []}, table)
@@ -185,7 +165,7 @@ defmodule Helyx.Transport.WebSocket.Extension do
         {key, {need, type}} ->
           is_binary(key) and need in needs and
             (is_function(type, 1) or
-               type in ~w(string strings int bool object session origin actor after effort permission_mode interaction_mode audio mime speech name)a)
+               type in ~w(string strings int bool object session origin actor after effort permission_mode interaction_mode name)a)
 
         _ ->
           false

@@ -61,7 +61,6 @@ defmodule CodingAgent.ServeTest do
     assert %{"user" => %{"name" => "owner"}} = req!(socket, "hub.me")
     req!(socket, "start", %{"cwd" => dir})
     assert [%{"model" => "fake/echo", "id" => id}] = req!(socket, "sessions.live")["sessions"]
-    assert req!(socket, "files.read", %{"cwd" => dir, "path" => "hello.txt"})["content"] == "hi\n"
 
     {:ok, bad_tok} = WireClient.upgrade(port)
     hello = WireClient.hello(WireClient.challenge(bad_tok), token)
@@ -91,7 +90,6 @@ defmodule CodingAgent.ServeTest do
       Helyx.Core => :core,
       Helyx.Hub => :hub,
       Helyx.Push => :push,
-      Helyx.MobileBundle => :bundles,
       WebSocket => :transport
     }
 
@@ -120,14 +118,14 @@ defmodule CodingAgent.ServeTest do
       end)
 
     assert steps ==
-             [:remove, :core, :hub, :push, :bundles, :transport, :write] ++
+             [:remove, :core, :hub, :push, :transport, :write] ++
                [:stop_transport, :stop_aux, :stop_hub, :stop_core, :remove, :release]
   end
 
-  test "serve runs push, mobile bundles, and notify hook without mutating :notify_hook",
+  test "serve runs push and notify hook without mutating :notify_hook",
        %{tmp_dir: dir, sessions: sessions, server_file: file} do
     hook_env = [url: "https://example.test/hook"]
-    {push_name, bundle_name} = {Serve.push_name(), Serve.mobile_bundle_name()}
+    push_name = Serve.push_name()
     put_env(:helyx_plugins, :notify_hook, hook_env)
     put_env(:helyx_plugins, :coordinator_hubs, %{Helyx.Core => :other_hub})
     put_env(:helyx_plugins, :notify_hook_push, :other_push)
@@ -136,7 +134,7 @@ defmodule CodingAgent.ServeTest do
     p = linked()
     {:links, links} = Process.info(p.push, :links)
     [tasks] = links -- [p.aux]
-    assert Process.whereis(push_name) == p.push and Process.whereis(bundle_name) == p.bundles
+    assert Process.whereis(push_name) == p.push
     assert Application.get_env(:helyx_plugins, :notify_hook) == hook_env
 
     assert Helyx.Core.plugin_config(Helyx.Core, :coordinator_hubs) == %{
@@ -152,30 +150,19 @@ defmodule CodingAgent.ServeTest do
     req!(socket, "push.unregister", %{"device_id" => "phone"})
     assert Helyx.Push.list(push_name) == []
 
-    assert http_get(port, "/mobile/manifest.json").status == 404
-    {:ok, _entry} = publish_bundle(p.bundles, "1.0.0")
-    manifest = req!(socket, "mobile.manifest", %{"platform" => "ios"})
-    pubkey = Helyx.MobileBundle.public_key(p.bundles)
-    assert Helyx.MobileBundle.verify_signature(manifest, "console.log(1)", pubkey)
-    req!(socket, "mobile.health", %{"version" => "1.0.0", "status" => "healthy"})
-    assert %{status: 200, body: body} = http_get(port, "/mobile/manifest.json")
-    assert %{"version" => "1.0.0"} = JSON.decode!(body)
-    assert File.exists?(Path.join([sessions, "mobile_bundles", "signing.key"]))
-
-    refs = monitor_all([p.push, p.bundles, tasks])
+    refs = monitor_all([p.push, tasks])
     stop_clean(task)
     assert_down(refs)
     assert Process.whereis(push_name) == nil
     assert Application.get_env(:helyx_plugins, :notify_hook) == hook_env
 
-    # Second start registers a fresh push server, loads persisted bundles, and routes Notify.
+    # Second start registers a fresh push server and routes Notify.
     for key <- [:notify_hook, :coordinator_hubs, :notify_hook_push],
         do: Application.delete_env(:helyx_plugins, key)
 
     {task, _info} = start_serve(file)
     p2 = linked()
     assert Process.whereis(push_name) == p2.push and p2.push != p.push
-    assert %{active: "1.0.0"} = Helyx.MobileBundle.status(p2.bundles)
     assert Application.fetch_env(:helyx_plugins, :notify_hook) == :error
     assert Application.fetch_env(:helyx_plugins, :notify_hook_push) == :error
     assert Helyx.Core.plugin_config(Helyx.Core, :notify_hook_push) == push_name
@@ -229,12 +216,11 @@ defmodule CodingAgent.ServeTest do
              push_targets(fn -> Helyx.Hook.Notify.before_settle(settle) end) == []
   end
 
-  test "name collisions on Hub, Push, or MobileBundle fail startup cleanly without side effects",
+  test "name collisions on Hub or Push fail startup cleanly without side effects",
        %{sessions: sessions, server_file: file} do
     for {name, prefix} <- [
           {Serve.hub_name(), "helyx: could not start the Hub: "},
-          {Serve.push_name(), "helyx: could not start the push server: "},
-          {Serve.mobile_bundle_name(), "helyx: could not start the mobile bundles: "}
+          {Serve.push_name(), "helyx: could not start the push server: "}
         ] do
       holder = spawn(fn -> Process.sleep(:infinity) end)
       Process.register(holder, name)
@@ -510,32 +496,24 @@ defmodule CodingAgent.ServeTest do
 
     {task, %{"port" => port, "token" => token}} = start_serve(file)
     p = linked()
-    {push_name, bundle_name} = {Serve.push_name(), Serve.mobile_bundle_name()}
+    push_name = Serve.push_name()
 
-    assert_alive = fn expected ->
+    assert_alive = fn ->
       assert Process.whereis(Serve) == p.server and Process.whereis(Helyx.Core) == p.core
       assert Process.whereis(Serve.hub_name()) == p.hub and Process.alive?(p.aux)
       assert Process.alive?(p.transport)
-      for {name, pid} <- expected, do: assert(Process.whereis(name) == pid, inspect(name))
     end
 
     socket = WireClient.open(port, token)
     %{"session" => session_id} = req!(socket, "start", %{"cwd" => dir})
-    {:ok, _entry} = publish_bundle(bundle_name, "1.0.0")
-
-    bundles2 = restart_named(bundle_name, p.bundles)
-    assert_alive.(%{push_name => p.push})
-    assert %{"version" => "1.0.0"} = req!(socket, "mobile.manifest", %{"platform" => "ios"})
-    assert %{status: 200, body: body} = http_get(port, "/mobile/manifest.json")
-    assert %{"version" => "1.0.0"} = JSON.decode!(body)
 
     push2 = restart_named(push_name, p.push)
-    assert_alive.(%{bundle_name => bundles2})
+    assert_alive.()
     req!(socket, "push.register", @test_device)
     assert [%{device_id: "phone"}] = Helyx.Push.list(push_name)
     assert %{"sessions" => [%{"id" => ^session_id}]} = req!(socket, "sessions.live")
 
-    refs = monitor_all([push2, bundles2])
+    refs = monitor_all([push2])
     stop_clean(task)
     assert_down(refs)
   end
@@ -823,7 +801,6 @@ defmodule CodingAgent.ServeTest do
       hub: hub,
       aux: aux,
       push: Process.whereis(Serve.push_name()),
-      bundles: Process.whereis(Serve.mobile_bundle_name()),
       transport: transport
     }
   end
@@ -837,16 +814,6 @@ defmodule CodingAgent.ServeTest do
     end)
 
     Process.whereis(name)
-  end
-
-  defp publish_bundle(target, version) do
-    bundle = %{version: version, runtime_version: "0.1.0", notes: "first", platform: "all"}
-    Helyx.MobileBundle.publish(target, Map.put(bundle, :bundle_binary, "console.log(1)"))
-  end
-
-  defp http_get(port, path) do
-    opts = [retry: false, decode_body: false, receive_timeout: 5_000]
-    Req.get!("http://127.0.0.1:#{port}" <> path, opts)
   end
 
   defp push_targets(fun) do

@@ -14,10 +14,10 @@ use helyx_client_core::handshake::Credential;
 use helyx_client_core::json::{self, Json, REQUEST_BYTES, decode};
 use helyx_client_core::operation::{
     DiffScope, FormAnswer, InteractionMode, Invalid, MAX_ANSWER_BYTES, MAX_ASIDE_BYTES,
-    MAX_AUDIO_BASE64_BYTES, MAX_CUSTOM_DEADLINE, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT,
-    MAX_MODEL_BYTES, MAX_OP_BYTES, MAX_PARAMS_DEPTH, MAX_PARAMS_VALUES, MAX_PEER_NAME_BYTES,
-    MAX_QUERY_BYTES, MAX_SEARCH_LIMIT, MAX_TEXT_BYTES, NewWorktree, Operation, Organize,
-    PermissionMode, Saved, Transcribe, approval_answer, deadline, form_answer,
+    MAX_CUSTOM_DEADLINE, MAX_CWD_BYTES, MAX_EFFORT_BYTES, MAX_LIMIT, MAX_MODEL_BYTES, MAX_OP_BYTES,
+    MAX_PARAMS_DEPTH, MAX_PARAMS_VALUES, MAX_PEER_NAME_BYTES, MAX_QUERY_BYTES, MAX_SEARCH_LIMIT,
+    MAX_TEXT_BYTES, NewWorktree, Operation, Organize, PermissionMode, Saved, approval_answer,
+    deadline, form_answer,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -251,24 +251,6 @@ fn each_operation_gives_the_params_of_the_schema() {
             r#"sessions.saved {"cwd":"/r","after":"c1","limit":50}"#,
         ),
         (
-            Op::voice_transcribe("AAAA", Transcribe::default()).unwrap(),
-            r#"voice.transcribe {"audio":"AAAA"}"#,
-        ),
-        (
-            Op::voice_transcribe(
-                "AAAA",
-                Transcribe {
-                    mime: Some("audio/webm".into()),
-                    language: Some("en".into()),
-                    draft: Some("hi".into()),
-                    cleanup_model: Some("openai/gpt-5-mini".into()),
-                },
-            )
-            .unwrap(),
-            r#"voice.transcribe {"audio":"AAAA","mime":"audio/webm","language":"en","draft":"hi",
-                "cleanup_model":"openai/gpt-5-mini"}"#,
-        ),
-        (
             Op::start_worktree(
                 "/r",
                 None,
@@ -380,7 +362,6 @@ fn the_deadline_is_the_table_of_the_wire() {
         ("git.push", Some(80_000)),
         ("worktrees.remove", Some(95_000)),
         ("git.commit", Some(95_000)),
-        ("voice.transcribe", Some(155_000)),
         ("checkpoints.diff", Some(160_000)),
         ("checkpoints.restore", Some(220_000)),
         // The server bounds session open itself.
@@ -498,7 +479,7 @@ fn answer_helpers_and_bounds_are_checked() {
 }
 
 #[test]
-fn folder_limit_search_aside_voice_and_pair_inputs_are_checked() {
+fn folder_limit_search_aside_and_pair_inputs_are_checked() {
     use Operation as Op;
 
     // Folder length (`MAX_CWD_BYTES`) and `sessions.saved` limit (`1..=MAX_LIMIT`).
@@ -528,15 +509,6 @@ fn folder_limit_search_aside_voice_and_pair_inputs_are_checked() {
     assert!(saved_limit(MAX_LIMIT).is_ok());
     for limit in [0, MAX_LIMIT + 1] {
         assert_eq!(saved_limit(limit), Err(Invalid::Limit));
-    }
-
-    // Voice audio base64 bound (25 MiB encoded).
-    assert_eq!(MAX_AUDIO_BASE64_BYTES, 34_952_536);
-    let voice = |a: &str| Op::voice_transcribe(a, Transcribe::default());
-    assert!(voice(&"A".repeat(MAX_AUDIO_BASE64_BYTES)).is_ok());
-    let over_audio = "A".repeat(MAX_AUDIO_BASE64_BYTES + 1);
-    for audio in ["", over_audio.as_str()] {
-        assert_eq!(voice(audio), Err(Invalid::Audio));
     }
 
     // Search query and limit bounds.
@@ -826,11 +798,6 @@ fn typed_replies_decode_results_errors_and_breaks() {
             ]),
         ),
         (
-            Op::voice_transcribe("AAAA", Transcribe::default()).unwrap(),
-            json!({"text": "hello"}),
-            Reply::Transcript("hello".into()),
-        ),
-        (
             Op::sessions_search("flaky", None, None).unwrap(),
             json!({"items": [
                 {"id": "s1", "cwd": "/repo", "model": "fake/echo", "mtime": 7,
@@ -1040,9 +1007,9 @@ fn typed_replies_decode_results_errors_and_breaks() {
     // Expected error replies decode into `Err((code, text))` with non-zero IDs and keep connection live.
     for (op, code, text) in [
         (
-            Op::voice_transcribe("AAAA", Transcribe::default()).unwrap(),
+            Op::push_unregister("dev1".into()),
             "unavailable",
-            "no voice transcriber is configured",
+            "push notifications are not configured",
         ),
         (
             Op::pair_list(),
@@ -1085,10 +1052,6 @@ fn typed_replies_decode_results_errors_and_breaks() {
             bad_model(json!({"id": "m", "display_name": "m", "billing": "api",
                 "context_window": null, "effort_levels": [], "default_effort": null,
                 "legacy": "yes"})),
-        ),
-        (
-            Op::voice_transcribe("AAAA", Transcribe::default()).unwrap(),
-            json!({}),
         ),
         (
             Op::pair_list(),

@@ -3,7 +3,11 @@
 // routes, the token of a local server, and small preferences.
 
 import * as SecureStore from "expo-secure-store";
-import type { KeyValue } from "./ota";
+
+export interface KeyValue {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+}
 
 export const secureStorage: KeyValue = {
   get: (key) => SecureStore.getItemAsync(key),

@@ -4,21 +4,16 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use helyx_client_core::frame::Reply;
-use helyx_client_core::json::{Json, decode};
 use helyx_client_core::key::Key;
 use helyx_client_core::link::Link;
-use helyx_client_core::operation::Operation;
 use helyx_client_net as net;
-use net::send::{SendId, SendOutcome};
 use net::socket::{WAITS, Waits};
 use net::state::{State, Store};
 use net::{Server, Shared};
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::io::Read;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -159,80 +154,6 @@ fn assert_upgrade_timeout(label: &str, port: u16, stub: JoinHandle<()>, waits: W
         elapsed < waits.welcome + LOAD_MARGIN,
         "{label}: {elapsed:?}"
     );
-}
-
-fn signed_manifest(seed: u8, version: &str) -> (String, String) {
-    let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
-    let hash = "ab".repeat(32);
-    let sig = kp.sign(format!("{version}|1|ios|{hash}").as_bytes());
-    let pub_b64 = URL_SAFE_NO_PAD.encode(kp.public_key());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
-    let body = format!(
-        r#"{{"version":"{version}","runtimeVersion":"1","platform":"ios","sha256":"{hash}","publicKey":"{pub_b64}","signature":"{sig_b64}"}}"#
-    );
-    (pub_b64, body)
-}
-
-fn serve_manifests(
-    ws: &mut tungstenite::WebSocket<net::stub::TlsStream>,
-    manifests: Vec<String>,
-    close_after: bool,
-) {
-    let mut manifests = manifests.into_iter();
-    while let Ok(Message::Text(text)) = ws.read() {
-        let value = decode(text.as_str()).unwrap();
-        let op = value.get("op").and_then(Json::as_str).unwrap_or("");
-        let id = value.get("id").and_then(Json::as_str).unwrap_or("");
-        match op {
-            "mobile.manifest" => {
-                let Some(body) = manifests.next() else {
-                    break;
-                };
-                let frame = format!(r#"{{"type":"res","id":"{id}","ok":true,"result":{body}}}"#);
-                ws.send(Message::text(frame)).unwrap();
-                if close_after && manifests.as_slice().is_empty() {
-                    break;
-                }
-            }
-            "records.subscribe" => {
-                let frame = format!(
-                    r#"{{"type":"res","id":"{id}","ok":false,"error":{{"code":"unknown_op","text":"no hub"}}}}"#
-                );
-                ws.send(Message::text(frame)).unwrap();
-            }
-            _ => {}
-        }
-    }
-}
-
-#[track_caller]
-fn request_manifest(commands: &Sender<net::Command>, id: SendId) {
-    commands
-        .send(net::Command::Operation {
-            send: Some(id),
-            operation: Operation::mobile_manifest("ios".into()),
-        })
-        .unwrap();
-}
-
-#[track_caller]
-fn wait_shared(
-    shared: &Mutex<Shared>,
-    changes: &Receiver<()>,
-    label: &str,
-    pred: impl Fn(&Shared) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !pred(&shared.lock().unwrap()) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            panic!("{label}: timed out waiting for shared state");
-        }
-        match changes.recv_timeout(left) {
-            Ok(()) => {}
-            Err(e) => panic!("{label}: timed out waiting for shared state ({e})"),
-        }
-    }
 }
 
 #[test]
@@ -483,131 +404,4 @@ fn no_debug_form_holds_the_token_or_the_key() {
         !format!("{local:?}").contains(token),
         "Server::local leaked token"
     );
-}
-
-#[test]
-fn mobile_manifest_pins_signing_key_and_rejects_rotated_key_across_reconnect() {
-    for reconnect in [false, true] {
-        let case = if reconnect { "reconnect" } else { "same-conn" };
-        let (key_a, manifest_a) = signed_manifest(if reconnect { 3 } else { 1 }, "1.0.0");
-        let (_key_b, manifest_b) = signed_manifest(if reconnect { 4 } else { 2 }, "1.1.0");
-        let client_key = Key::generate();
-        let expected_pub = client_key.public_key();
-        let pin = net::stub::pin();
-
-        let (reconnected_tx, reconnected_rx) = channel();
-        let (port, stub) = if reconnect {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stub = std::thread::spawn(move || {
-                let config = net::stub::tls_config(&[&rustls::version::TLS13]);
-                for (i, manifest) in [manifest_a, manifest_b].into_iter().enumerate() {
-                    let mut ws =
-                        net::stub::tls_accept(listener.accept().unwrap().0, config.clone())
-                            .unwrap();
-                    net::stub::paired(&mut ws, &pin, "phone", &expected_pub);
-                    if i == 1 {
-                        let _ = reconnected_tx.send(());
-                    }
-                    serve_manifests(&mut ws, vec![manifest], true);
-                    drop(ws);
-                }
-            });
-            (port, stub)
-        } else {
-            net::stub::tls_one(move |mut ws| {
-                net::stub::paired(&mut ws, &pin, "phone", &expected_pub);
-                serve_manifests(&mut ws, vec![manifest_a, manifest_b], false);
-            })
-        };
-
-        // `fixed` clones the initial `Server` (with `bundle_key: None`) across reconnects.
-        let state = net::stub::state(port, "phone", client_key);
-        let store = Arc::new(Memory::default());
-        *store.state.lock().unwrap() = Some(state.clone());
-        let shared = Arc::new(Mutex::new(Shared::new()));
-        let (commands, receive) = channel();
-        let (changed, changes) = channel();
-        let thread_shared = shared.clone();
-        let thread_store = store.clone();
-        let thread = std::thread::spawn(move || {
-            net::run_with(
-                &net::stub::fixed(&Server::paired(state)),
-                Some(thread_store.as_ref()),
-                &thread_shared,
-                &receive,
-                &|| {
-                    let _ = changed.send(());
-                },
-                fast(),
-            )
-        });
-
-        wait_shared(&shared, &changes, &format!("{case}: connected"), |s| {
-            s.line == "connected"
-        });
-        request_manifest(&commands, 1);
-        wait_shared(&shared, &changes, &format!("{case}: manifest 1 ok"), |s| {
-            s.outcomes
-                .iter()
-                .any(|(id, o)| *id == 1 && matches!(o, SendOutcome::Ok))
-        });
-        assert_eq!(
-            store
-                .state
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .bundle_key
-                .as_deref(),
-            Some(key_a.as_str()),
-            "{case}: signing key should be pinned in store"
-        );
-        assert!(
-            shared
-                .lock()
-                .unwrap()
-                .replies
-                .iter()
-                .any(|(id, r)| *id == Some(1) && matches!(r, Reply::MobileManifest(_))),
-            "{case}: first manifest reply should be delivered"
-        );
-
-        if reconnect {
-            reconnected_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("reconnect: second TLS connection did not complete");
-            wait_shared(&shared, &changes, &format!("{case}: reconnected"), |s| {
-                s.line == "connected"
-            });
-        }
-
-        request_manifest(&commands, 2);
-        wait_shared(
-            &shared,
-            &changes,
-            &format!("{case}: manifest 2 rejected with invalid_key"),
-            |s| {
-                s.outcomes.iter().any(|(id, o)| {
-                    *id == 2
-                        && matches!(o, SendOutcome::Failed(msg) if msg.starts_with("invalid_key:"))
-                })
-            },
-        );
-        assert!(
-            !shared
-                .lock()
-                .unwrap()
-                .replies
-                .iter()
-                .any(|(id, _)| *id == Some(2)),
-            "{case}: rotated key manifest must not produce a reply"
-        );
-
-        net::became_active(&commands);
-        drop(commands);
-        let _ = thread.join().unwrap();
-        stub.join().unwrap();
-    }
 }

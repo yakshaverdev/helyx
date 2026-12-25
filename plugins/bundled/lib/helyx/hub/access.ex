@@ -9,7 +9,7 @@ defmodule Helyx.Hub.Access do
   # 6s wire deadline minus 500ms reply margin so writes commit before timeout or not at all.
   @run_ms 6_000 - 500
 
-  @credential_ops ~w(sessions.live providers.list commands.list voice.transcribe voice.synthesize)
+  @credential_ops ~w(sessions.live providers.list commands.list)
   @read_ops ~w(subscribe history session.aside session.handoff)
   @text_ops ~w(prompt steer follow_up)
   @write_ops ~w(abort set_model set_mode compact answer stop)
@@ -74,7 +74,7 @@ defmodule Helyx.Hub.Access do
     do: passed(Hub.call(arg.hub, {:credential, auth}), params)
 
   def check(arg, auth, op, params)
-      when op in ~w(push.register push.unregister mobile.manifest mobile.health),
+      when op in ~w(push.register push.unregister),
       do: passed(Hub.call(arg.hub, {:operator, auth}), params)
 
   def check(arg, auth, "start", params) do

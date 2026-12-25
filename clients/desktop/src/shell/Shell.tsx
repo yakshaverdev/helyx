@@ -328,7 +328,6 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
     canCycleMode: strip.canCycle,
     cycleMode: strip.cycleMode,
     composerFocused: () => !!composer.current?.isFocused(),
-    toast,
   });
 
   // --- Render ---

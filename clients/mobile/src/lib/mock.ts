@@ -622,8 +622,6 @@ export class MockServer implements Bridge {
 
   pushRegister = () => this.op(() => {});
   pushUnregister = () => this.op(() => {});
-  mobileHealth = () => this.op(() => {});
-  mobileManifest = async (): Promise<number> => { throw new Error("No bundle on the demo server"); };
   // The demo server has no product extension: each custom op is unknown.
   invokeOp = (op: string) => this.op(() => `unknown_op: the op ${op} is not known`);
   setMode = () => this.op(() => {});
@@ -756,10 +754,6 @@ export class MockServer implements Bridge {
       if (!this.sessions.get(id)?.checkpoints.some((c) => c.turnId === turnId)) return "no such checkpoint";
       return { type: "checkpointsRestore", turnId };
     });
-  }
-
-  voiceTranscribe(audioBase64: string): Promise<number> {
-    return this.op(() => (audioBase64 ? { type: "transcript", text: "Run the tests again and fix the failure." } : "the audio is empty"), 500);
   }
 }
 

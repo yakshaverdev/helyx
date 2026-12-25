@@ -179,8 +179,6 @@ fn reply(send: Option<u64>, reply: Reply) -> Option<ffi::WireReply> {
                 })
                 .collect(),
         },
-        Reply::MobileManifest(json) => ffi::WireReply::MobileManifest { send: send?, json },
-        Reply::Transcript(text) => ffi::WireReply::Transcript { text },
         Reply::CheckpointsList(list) => ffi::WireReply::CheckpointsList {
             send: send?,
             checkpoints: (list.into_iter())

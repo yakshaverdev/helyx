@@ -205,7 +205,6 @@ type RawReply =
   | { seq: number; kind: "aside"; text: string }
   | { seq: number; kind: "handoff"; prompt: string; sourceSession: string }
   | { seq: number; kind: "sessions_search"; hits: SearchHit[] }
-  | { seq: number; kind: "transcript"; text: string }
   | {
       seq: number;
       kind: "checkpoints_list";
@@ -230,7 +229,6 @@ const MENU_MAP: Record<string, MenuId> = {
   "file.new_worktree_thread": "new_worktree_thread",
   "file.open_project": "open_project",
   "edit.stash_draft": "stash",
-  "edit.dictation": "voice",
   "edit.search_threads": "command_palette",
   "view.toggle_sidebar": "toggle_sidebar",
   "view.group_inbox": "group_inbox",
@@ -273,9 +271,6 @@ export const OP_TIMEOUT_MS = {
   "checkpoints.list": 70_000 + OP_TIMEOUT_MARGIN_MS,
   "checkpoints.diff": 160_000 + OP_TIMEOUT_MARGIN_MS,
   "checkpoints.restore": 220_000 + OP_TIMEOUT_MARGIN_MS,
-  "files.tree": 20_000 + OP_TIMEOUT_MARGIN_MS,
-  "files.read": 20_000 + OP_TIMEOUT_MARGIN_MS,
-  "voice.transcribe": 155_000 + OP_TIMEOUT_MARGIN_MS,
   "session.aside": 35_000 + OP_TIMEOUT_MARGIN_MS,
   "session.handoff": 35_000 + OP_TIMEOUT_MARGIN_MS,
 } as const;

@@ -43,7 +43,7 @@ public final class HelyxFfiModule: Module {
       }
       let routes = try Decode.routes(fallbacks)
       let listener = Forwarder(module: self)
-      let next = try Connection.pairedWithStorage(state: state, fallbacks: routes, storage: KeychainPairing(), listener: listener)
+      let next = try Connection.pairedWithFallbacks(state: state, fallbacks: routes, listener: listener)
       self.replace(next)
     }
 
@@ -66,15 +66,6 @@ public final class HelyxFfiModule: Module {
     AsyncFunction("savedSessions") { (after: String?) in try self.current().savedSessions(after: after) }
     AsyncFunction("listWorktrees") { (cwd: String) in try self.current().listWorktrees(cwd: cwd) }
     AsyncFunction("becameActive") { try self.current().becameActive() }
-
-    Function("hasOtaCodeSigning") { () -> Bool in
-      guard let path = Bundle.main.path(forResource: "Expo", ofType: "plist"),
-            let dict = NSDictionary(contentsOfFile: path),
-            let cert = dict["EXUpdatesCodeSigningCertificate"] as? String else {
-        return false
-      }
-      return !cert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
 
     // Operations: each gives the number of its send.
 
@@ -135,20 +126,11 @@ public final class HelyxFfiModule: Module {
     AsyncFunction("pushUnregister") { (device: String) -> Double in
       Double(try self.current().pushUnregister(device: device))
     }
-    AsyncFunction("mobileManifest") { (platform: String) -> Double in
-      Double(try self.current().mobileManifest(platform: platform))
-    }
-    AsyncFunction("mobileHealth") { (version: String, status: String) -> Double in
-      Double(try self.current().mobileHealth(version: version, status: status))
-    }
     // An op with no method of its own, such as the op of a product extension:
     // its params are the JSON text of an object, and its result comes as the
     // `custom` reply of its send.
     AsyncFunction("invokeOp") { (op: String, paramsJson: String) -> Double in
       Double(try self.current().invokeOp(op: op, paramsJson: paramsJson))
-    }
-    AsyncFunction("voiceTranscribe") { (audioBase64: String, options: [String: Any]) -> Double in
-      Double(try self.current().voiceTranscribe(audioBase64: audioBase64, options: Decode.transcribe(options)))
     }
   }
 
@@ -328,10 +310,6 @@ enum Decode {
       throw Invalid(description: "unknown answer")
     }
   }
-
-  static func transcribe(_ value: [String: Any]) -> Transcribe {
-    Transcribe(mime: value["mime"] as? String, language: value["language"] as? String, draft: value["draft"] as? String, cleanupModel: value["cleanupModel"] as? String)
-  }
 }
 
 // MARK: - Swift to JS
@@ -343,7 +321,7 @@ enum Encode {
   /// The field name of each case with one field: Swift reflects a single
   /// associated value without its label.
   private static let singleField: [String: String] = [
-    "gitCommit": "sha", "gitPush": "output", "aside": "text", "sessionsSearch": "hits", "transcript": "text",
+    "gitCommit": "sha", "gitPush": "output", "aside": "text", "sessionsSearch": "hits",
     "checkpointsRestore": "turnId", "failed": "reason", "error": "text",
     "message": "message", "orphan": "message", "text": "text", "thinking": "text", "unknown": "kind",
     "snooze": "until", "markRead": "seq", "approval": "allow", "form": "items", "secret": "value",

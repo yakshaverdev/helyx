@@ -38,14 +38,6 @@ fn the_client_has_the_bounds_of_the_file() {
                 let ms = operation::deadline("sessions.saved").unwrap().as_millis() as u64;
                 assert_eq!(ms, bound_ms + 5_000, "sessions.saved");
             }
-            // Extension ops sent via `Request::Custom` do not have built-in arms in
-            // `operation::deadline`; verify they stay within `MAX_CUSTOM_DEADLINE`.
-            "files.tree" | "files.read" => {
-                assert!(
-                    bound_ms > 0 && bound_ms <= operation::MAX_CUSTOM_DEADLINE.as_millis() as u64,
-                    "{key}"
-                );
-            }
             "abort"
             | "stop"
             | "subscribe"
@@ -57,7 +49,6 @@ fn the_client_has_the_bounds_of_the_file() {
             | "checkpoints.list"
             | "checkpoints.diff"
             | "checkpoints.restore"
-            | "voice.transcribe"
             | "session.aside"
             | "session.handoff" => {
                 let ms = operation::deadline(key).unwrap().as_millis() as u64;
