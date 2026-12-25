@@ -59,7 +59,7 @@ None. The agent tool's child machinery moved to `Helyx.Subagent` with no change;
 | `schedule_delete` | a schedule id of the frame rule of an id; another user's schedule gives the answer of a missing one | an error result | `Helyx.Tool.ScheduleDelete`, `Helyx.Hub.delete_schedule/3` |
 | `subscription_list` result | the subscriptions of the user, at most 256 (the Hub cap of a user); each line shows a template cut to 256 bytes, as escaped text, with `(cut, N bytes)` after a cut template, and the lines stop at 60,000 bytes, under `Helyx.Message.max_result_bytes/0` (65,536): `inspect` can make a cut template about four times longer, so 256 full lines do not fit | a last line counts the subscriptions not shown and points to the list of one session | `Helyx.Tool.SubscriptionList` |
 | `subscription_list`, `subscription_delete` | the Hub rules of `hub.subscriptions.list` and `hub.subscriptions.delete`: 16 subscriptions of a session, 256 of a user, a template of 1 to 16,384 bytes with `{{payload}}` once; no secret in a listing or a result | an error result | `Helyx.Hub.subscriptions/3`, `Helyx.Hub.unsubscribe/3` |
-| Hub calls of the tools | one at a time per Task: at most the 8 calls of a turn in each of 64 sessions, 512, within the admission bound of Hub (`hub.md`, decision 5) | `busy`: an error result | `Helyx.Hub.call/3` |
+| Hub calls of the tools | caller-side `Helyx.DB` reads/writes plus bounded `RecordFeed` notifications (admission bound 1,024) | `busy`: an error result | `Helyx.Hub.RecordFeed` |
 | mode names in the system prompt | 32, sorted | the rest are left out | `Helyx.ModelContext.Coordinator` |
 | a value line of the system prompt | 4,096 bytes, one line | cut | `Helyx.ModelContext.Coordinator` |
 

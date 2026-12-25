@@ -254,12 +254,13 @@ defmodule Helyx.Hub.Store.SQLite.Records do
   # Ordered by `active_at DESC, session_id ASC` (`docs/features/live-records.md`).
   # Walks `idx_sessions_updated` with a single-snapshot tie query at the page boundary
   # so neither query needs a temp B-tree sort.
-  def owned(db, limit) do
-    read_transaction(db, fn conn ->
-      with {:ok, rows} <- run_owned(conn, owned_query(limit)) do
-        resolve_ties(conn, rows, limit)
-      end
-    end)
+  def owned(conn, limit) when is_reference(conn), do: do_owned(conn, limit)
+  def owned(db, limit), do: read_transaction(db, &do_owned(&1, limit))
+
+  defp do_owned(conn, limit) do
+    with {:ok, rows} <- run_owned(conn, owned_query(limit)) do
+      resolve_ties(conn, rows, limit)
+    end
   end
 
   def owned_query(limit) do

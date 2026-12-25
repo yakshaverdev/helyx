@@ -12,13 +12,14 @@ defmodule Helyx.Hub.WakeTasksTest do
 
   setup context, do: serve(context)
 
-  # Polls inside the Hub process and suspends every spawned Task before its first Hub call.
+  # Polls inside the Wake process and suspends every spawned Task before its first write.
   defp poll_suspended(hub) do
     test = self()
+    wake = Hub.wake(hub)
 
-    :sys.replace_state(hub, fn state ->
+    :sys.replace_state(wake, fn state ->
       state = Wake.poll(state)
-      tasks = for {ref, t} <- state.wake.tasks, do: Map.merge(t, %{pid: t.task.pid, ref: ref})
+      tasks = for {ref, t} <- state.tasks, do: Map.merge(t, %{pid: t.task.pid, ref: ref})
       Enum.each(tasks, &:erlang.suspend_process(&1.pid))
       send(test, {:polled, tasks})
       state
@@ -52,7 +53,11 @@ defmodule Helyx.Hub.WakeTasksTest do
     tasks = poll_suspended(context.hub)
     assert length(tasks) == 4
     assert tasks |> Enum.map(& &1.session) |> Enum.uniq() |> length() == 4
-    in_hub(context.hub, fn _ -> Enum.each(tasks, &:erlang.resume_process(&1.pid)) end)
+
+    :sys.replace_state(Hub.wake(context.hub), fn state ->
+      Enum.each(tasks, &:erlang.resume_process(&1.pid))
+      state
+    end)
 
     session = %Session{core: context.core, id: hd(sessions)}
     Events.wait_until(fn -> idle?(context.hub) and Events.snapshot(session).turn == nil end)
@@ -80,12 +85,82 @@ defmodule Helyx.Hub.WakeTasksTest do
     ref2 = Process.monitor(t2.pid)
     started_row = row(hub, id2)
 
-    send(hub, {:wake_kill, t2.ref})
+    send(Hub.wake(hub), {:wake_kill, t2.ref})
     assert_receive {:DOWN, ^ref2, :process, _, :killed}
     Events.wait_until(fn -> idle?(hub) end)
     assert row(hub, id2) == started_row
     assert started_row.next_try_at in (now() + 140)..(now() + 150)
     refute running?(context, stopped)
+
+    # Killing the delete caller while Store is blocked still cancels the delivery Task.
+    store = Process.whereis(Helyx.Core.store(context.core))
+    id3 = due(context, start(socket))
+    [t3] = poll_suspended(hub)
+    ref3 = Process.monitor(t3.pid)
+    :erlang.suspend_process(store)
+
+    try do
+      caller = spawn(fn -> Hub.delete_schedule(hub, id3) end)
+      Events.wait_until(fn -> elem(Process.info(store, :message_queue_len), 1) >= 1 end)
+      Process.exit(caller, :kill)
+    after
+      :erlang.resume_process(store)
+    end
+
+    assert_receive {:DOWN, ^ref3, :process, _, :killed}, 2_000
+    assert row(hub, id3) == nil
+    Events.wait_until(fn -> idle?(hub) end)
+
+    # Same atomicity for subscription delete.
+    s_sub = start(socket)
+
+    {:ok, %{subscription: sub}} =
+      Hub.subscribe(hub, %{"session" => s_sub, "prompt" => "hook: {{payload}}", "label" => "hook"})
+
+    now_s = now()
+
+    delivery = %{
+      id: "del_sub_kill",
+      session_id: s_sub,
+      prompt: "hi",
+      at: now_s - 1,
+      every: nil,
+      run: 0,
+      delivery_id: "del_sub_kill",
+      due_at: now_s - 1,
+      next_try_at: now_s - 1,
+      last_at: nil,
+      last_outcome: nil,
+      created_at: now_s,
+      subscription_id: sub.id
+    }
+
+    :ok =
+      Helyx.Hub.Store.SQLite.put_delivery(
+        Helyx.Core.store(context.core),
+        delivery,
+        16,
+        60,
+        3_600,
+        now_s,
+        :infinity
+      )
+
+    [t4] = poll_suspended(hub)
+    ref4 = Process.monitor(t4.pid)
+    :erlang.suspend_process(store)
+
+    try do
+      caller = spawn(fn -> Hub.unsubscribe(hub, sub.id) end)
+      Events.wait_until(fn -> elem(Process.info(store, :message_queue_len), 1) >= 1 end)
+      Process.exit(caller, :kill)
+    after
+      :erlang.resume_process(store)
+    end
+
+    assert_receive {:DOWN, ^ref4, :process, _, :killed}, 2_000
+    assert row(hub, delivery.id) == nil
+    Events.wait_until(fn -> idle?(hub) end)
   end
 
   test "stopping Hub kills in-flight Tasks and pending schedules fire after restart", context do

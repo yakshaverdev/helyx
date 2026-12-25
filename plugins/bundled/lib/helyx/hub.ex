@@ -6,42 +6,67 @@ defmodule Helyx.Hub do
 
   Options of `start_link/1`: `:core` (required, the name of a running Core
   started with `:sessions_dir`), `:server_token` (a 0-arity closure returning
-  the server token text), and `:name`. Hub shares Core's single `Helyx.Store`
-  writer over `<sessions_dir>/helyx.db` via `Helyx.DB` and joins its `records`
-  metadata directly against Core's `sessions` table. Invalid options or a
+  the server token text), and `:name`. Hub supervises `Helyx.Hub.RecordFeed`
+  and `Helyx.Hub.Wake`, shares Core's single `Helyx.Store` writer over
+  `<sessions_dir>/helyx.db` via `Helyx.DB`, and runs pure reads, simple writes,
+  and webhook verification directly in caller processes. Invalid options or a
   `:core` that names no running Core with `:sessions_dir` return
   `{:error, {:invalid_option, key}}`; a group- or world-writable data folder
   returns `{:error, :unsafe_folder}`.
   """
 
+  use Supervisor
+
   import Bitwise
+
+  alias Helyx.Hub.{Access, Api, RecordFeed, Wake}
+  alias Helyx.Hub.Store.SQLite
 
   @call_ms 5_000
   # Grace window past the commit deadline so replies from late commits arrive within @call_ms.
   @commit_margin_ms 1_000
-  @admission 1_024
   @max_peers 64
-  @shutdown_ms 5_000
 
-  @typedoc "A Hub: its pid or its registered name."
-  @type hub :: GenServer.server()
+  @typedoc "A Hub: its supervisor pid or its registered name."
+  @type hub :: Supervisor.supervisor()
 
   @doc false
   def child_spec(opts) do
     %{
       id: Keyword.get(opts, :name, __MODULE__),
       start: {__MODULE__, :start_link, [opts]},
-      shutdown: @shutdown_ms
+      type: :supervisor
     }
   end
 
-  @doc "Starts a Hub. See the moduledoc for the options."
-  @spec start_link(keyword()) :: GenServer.on_start()
+  @doc "Starts a Hub supervisor. See the moduledoc for the options."
+  @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(opts) do
-    with {:ok, config} <- options(opts) do
-      gen_opts = if opts[:name], do: [name: opts[:name]], else: []
-      GenServer.start_link(Helyx.Hub.Server, config, gen_opts)
+    with {:ok, config} <- options(opts),
+         :ok <- SQLite.init(config.db) do
+      sup_opts = if opts[:name], do: [name: opts[:name]], else: []
+      Supervisor.start_link(__MODULE__, config, sup_opts)
     end
+  end
+
+  @impl true
+  def init(config) do
+    Process.set_label({__MODULE__, config.core})
+
+    config =
+      Map.merge(config, %{
+        hub: self(),
+        feed_dirty: :atomics.new(1, signed: false)
+      })
+
+    Process.put(:helyx_hub_config, config)
+
+    children = [
+      {RecordFeed, config},
+      {Wake, config}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
   end
 
   @doc "The most peers that a Hub stores."
@@ -63,30 +88,30 @@ defmodule Helyx.Hub do
   @spec put_peer(hub(), peer(), pos_integer()) ::
           :ok | {:error, :too_many_peers | :busy | :timeout | :failed}
   def put_peer(hub, peer, max) when is_map(peer) and is_integer(max),
-    do: call(hub, {:put_peer, peer, max})
+    do: SQLite.put_peer(config!(hub).db, peer, max, deadline())
 
   @doc "The peer of a kind and a name, or `{:error, :not_found}`."
   @spec peer(hub(), String.t(), String.t()) ::
           {:ok, peer()} | {:error, :not_found | :busy | :timeout | :failed}
   def peer(hub, kind, name) when is_binary(kind) and is_binary(name),
-    do: call(hub, {:peer, kind, name})
+    do: SQLite.peer(config!(hub).db, kind, name)
 
   @doc false
   # Deletes the row only; use `Helyx.Transport.WebSocket.Pairing.revoke/3` to also close active connections.
   @spec revoke_peer(hub(), String.t(), String.t()) ::
           :ok | {:error, :not_found | :busy | :timeout | :failed}
   def revoke_peer(hub, kind, name) when is_binary(kind) and is_binary(name),
-    do: call(hub, {:revoke_peer, kind, name})
+    do: SQLite.delete_peer(config!(hub).db, kind, name, deadline())
 
   @doc "Every peer, by kind and name."
   @spec peers(hub()) :: {:ok, [peer()]} | {:error, :busy | :timeout | :failed}
-  def peers(hub), do: call(hub, :peers)
+  def peers(hub), do: SQLite.peers(config!(hub).db)
 
   @doc "Checks whether a persisted session record exists for `session_id`."
   @spec exists?(hub(), String.t()) ::
           {:ok, boolean()} | {:error, :busy | :timeout | :failed}
   def exists?(hub, session_id) when is_binary(session_id) do
-    call(hub, {:session_exists, session_id})
+    SQLite.exists?(config!(hub).db, session_id)
   catch
     :exit, _reason -> {:error, :timeout}
   end
@@ -106,7 +131,7 @@ defmodule Helyx.Hub do
              | :timeout
              | :failed}
   def schedule(hub, params) when is_map(params) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Access.Schedules.schedule(arg, params)
+    with {:ok, config} <- fetch_config(hub), do: Access.Schedules.schedule(config, params)
   end
 
   @doc "Creates an event subscription; the reply holds its secret once."
@@ -121,7 +146,7 @@ defmodule Helyx.Hub do
              | :timeout
              | :failed}
   def subscribe(hub, params) when is_map(params) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.subscribe(arg, params)
+    with {:ok, config} <- fetch_config(hub), do: Api.subscribe(config, params)
   end
 
   @doc "Event subscriptions, of one session or all."
@@ -129,14 +154,14 @@ defmodule Helyx.Hub do
           {:ok, [map()]} | {:error, :session_not_found | :busy | :timeout | :failed}
   def subscriptions(hub, session_id \\ nil)
       when is_binary(session_id) or is_nil(session_id) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.subscriptions(arg, session_id)
+    with {:ok, config} <- fetch_config(hub), do: Api.subscriptions(config, session_id)
   end
 
   @doc "Deletes an event subscription."
   @spec unsubscribe(hub(), String.t()) ::
           :ok | {:error, :unknown_subscription | :busy | :timeout | :failed}
   def unsubscribe(hub, id) when is_binary(id) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.unsubscribe(arg, id)
+    with {:ok, config} <- fetch_config(hub), do: Api.unsubscribe(config, id)
   end
 
   @doc "Schedules, all when `session_id` is nil or only those of that session."
@@ -144,14 +169,14 @@ defmodule Helyx.Hub do
           {:ok, [map()]} | {:error, :session_not_found | :busy | :timeout | :failed}
   def schedules(hub, session_id \\ nil)
       when is_nil(session_id) or is_binary(session_id) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.schedules(arg, session_id)
+    with {:ok, config} <- fetch_config(hub), do: Api.schedules(config, session_id)
   end
 
   @doc "Deletes a schedule."
   @spec delete_schedule(hub(), String.t()) ::
           :ok | {:error, :unknown_schedule | :busy | :timeout | :failed}
   def delete_schedule(hub, schedule_id) when is_binary(schedule_id) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.delete_schedule(arg, schedule_id)
+    with {:ok, config} <- fetch_config(hub), do: Api.delete_schedule(config, schedule_id)
   end
 
   @doc """
@@ -160,22 +185,13 @@ defmodule Helyx.Hub do
   """
   @spec start_session(hub(), keyword()) :: {:ok, Helyx.Session.t()} | {:error, atom() | term()}
   def start_session(hub, opts) when is_list(opts) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.start_session(arg, opts)
+    with {:ok, config} <- fetch_config(hub), do: Api.start_session(config, opts)
   end
 
   @doc "Resumes `session_id` through Core."
   @spec resume(hub(), String.t(), keyword()) :: {:ok, Helyx.Session.t()} | {:error, term()}
   def resume(hub, session_id, opts \\ []) when is_binary(session_id) and is_list(opts) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.resume(arg, session_id, opts)
-  end
-
-  defp api_arg(hub) do
-    case call(hub, :authority) do
-      {:ok, config} -> {:ok, Map.put(config, :hub, hub)}
-      error -> error
-    end
-  catch
-    :exit, _reason -> {:error, :timeout}
+    with {:ok, config} <- fetch_config(hub), do: Api.resume(config, session_id, opts)
   end
 
   @doc """
@@ -185,32 +201,59 @@ defmodule Helyx.Hub do
   """
   @spec authority(hub()) :: {module(), map()}
   def authority(hub) do
-    {:ok, config} = call(hub, :authority)
-    {Helyx.Hub.Access, Map.put(config, :hub, hub)}
+    config = config!(hub)
+
+    {Access,
+     %{
+       hub: hub,
+       core: config.core,
+       dir: config.sessions_dir,
+       server_token: config.server_token
+     }}
   end
 
   @doc "The longest wait of one Hub call, in milliseconds."
   @spec call_ms() :: pos_integer()
   def call_ms, do: @call_ms
 
-  # Uses mailbox length for admission; `until` caps commit deadline to the caller's.
   @doc false
-  @spec call(hub(), term(), integer() | :infinity) :: term()
-  def call(hub, request, until \\ :infinity) do
-    pid = GenServer.whereis(hub) || exit({:noproc, {__MODULE__, :call, [hub, request]}})
-    now = System.monotonic_time(:millisecond)
-    deadline = min(now + @call_ms - @commit_margin_ms, until)
+  def deadline(until \\ :infinity) do
+    min(System.monotonic_time(:millisecond) + @call_ms - @commit_margin_ms, until)
+  end
 
-    case Process.info(pid, :message_queue_len) do
-      _ when deadline <= now ->
-        {:error, :timeout}
+  @doc false
+  def call_timeout(deadline) do
+    max(deadline - System.monotonic_time(:millisecond) + @commit_margin_ms, @commit_margin_ms)
+  end
 
-      {:message_queue_len, n} when n >= @admission ->
-        {:error, :busy}
-
-      _ ->
-        GenServer.call(pid, {:hub, deadline, request}, deadline - now + @commit_margin_ms)
+  @doc false
+  def config!(hub) do
+    with pid when is_pid(pid) and node(pid) == node() <- GenServer.whereis(hub),
+         {{:dictionary, :helyx_hub_config}, config} <-
+           :erlang.process_info(pid, {:dictionary, :helyx_hub_config}) do
+      config
+    else
+      _ -> exit({:noproc, {__MODULE__, :config!, [hub]}})
     end
+  end
+
+  @doc false
+  def record_feed(hub), do: child_pid!(hub, RecordFeed)
+
+  @doc false
+  def wake(hub), do: child_pid!(hub, Wake)
+
+  defp child_pid!(hub, id) do
+    Enum.find_value(Supervisor.which_children(hub), fn
+      {^id, pid, _type, _mods} when is_pid(pid) -> pid
+      _ -> nil
+    end) || exit({:noproc, {__MODULE__, :child_pid!, [hub, id]}})
+  end
+
+  defp fetch_config(hub) do
+    {:ok, config!(hub)}
+  catch
+    :exit, _reason -> {:error, :timeout}
   end
 
   defp options(opts) do
@@ -231,7 +274,6 @@ defmodule Helyx.Hub do
     end
   end
 
-  # Admission check reads a local pid's mailbox; reject global names.
   defp name_option?({:global, _}), do: false
   defp name_option?({:via, :global, _}), do: false
 

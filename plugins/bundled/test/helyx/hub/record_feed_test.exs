@@ -3,7 +3,7 @@ defmodule Helyx.Hub.RecordFeedTest do
   use ExUnit.Case, async: true
 
   alias Helyx.Hub
-  alias Helyx.Hub.{Live, RecordFeed}
+  alias Helyx.Hub.RecordFeed
   alias Helyx.Provider.Fake
   alias Helyx.Test.Events
   alias Helyx.Transport.WebSocket.Bounds
@@ -21,12 +21,13 @@ defmodule Helyx.Hub.RecordFeedTest do
     hub = start_supervised!(Supervisor.child_spec({Hub, opts}, id: :hub))
     {:ok, session} = Helyx.Sessions.start(core, cwd: File.cwd!(), model: "fake/echo")
 
+    feed = Hub.record_feed(hub)
+
     Events.wait_until(fn ->
-      s = :sys.get_state(hub)
-      Live.running?(s, session.id)
+      RecordFeed.running?(feed, session.id)
     end)
 
-    state = :sys.get_state(hub)
+    state = :sys.get_state(feed)
     parent = self()
     slow = spawn(fn -> loop(parent) end)
     on_exit(fn -> Process.exit(slow, :kill) end)
@@ -65,7 +66,7 @@ defmodule Helyx.Hub.RecordFeedTest do
   end
 
   test "asks replace on sync, clear when empty, and failed store read drops subscribers" do
-    state = RecordFeed.init(%{db: "/nonexistent/helyx/dir"})
+    state = RecordFeed.init_state(%{db: "/nonexistent/helyx/dir"})
 
     state = state |> RecordFeed.ask("s1", "a1") |> RecordFeed.set_asks("s1", ["a2"])
     assert Map.get(state.asks, "s1") == MapSet.new(["a2"])

@@ -3,7 +3,6 @@ defmodule Helyx.Hub.FeedTest do
   use ExUnit.Case, async: true
 
   alias Helyx.Hub
-  alias Helyx.Hub.Live
   alias Helyx.Provider.Fake
   alias Helyx.Test.Events
   alias Helyx.Test.Idle
@@ -56,7 +55,7 @@ defmodule Helyx.Hub.FeedTest do
     record
   end
 
-  defp live?(hub, id), do: Live.running?(:sys.get_state(hub), id)
+  defp live?(hub, id), do: Helyx.Hub.RecordFeed.running?(Hub.record_feed(hub), id)
 
   defp wait_listed(socket, id) do
     Events.wait_until(fn ->
@@ -121,6 +120,8 @@ defmodule Helyx.Hub.FeedTest do
     owner = open(context.port)
 
     %{"result" => %{"session" => id}} = start(owner)
+    session = %Helyx.Session{id: id, core: context.core}
+    Events.wait_until(fn -> Helyx.Session.pid(session) == nil end)
     Events.wait_until(fn -> not live?(context.hub, id) end)
     wait_listed(owner, id)
     assert %{"status" => "stopped"} = record(owner, id)
@@ -154,17 +155,18 @@ defmodule Helyx.Hub.FeedTest do
     context = serve(context)
     owner = open(context.port)
     hub = context.hub
-    %{feed: counter} = :sys.get_state(hub)
+    feed = Hub.record_feed(hub)
+    %{feed: counter} = :sys.get_state(feed)
 
-    # Overflow Hub mailbox so the feed drops the notice; :wake_poll repairs live state.
-    :ok = :sys.suspend(hub)
-    for _ <- 1..Helyx.Sessions.max_feed_queue(), do: send(hub, :filler)
+    # Overflow RecordFeed mailbox so the feed drops the notice; repair restores live state.
+    :ok = :sys.suspend(feed)
+    for _ <- 1..Helyx.Sessions.max_feed_queue(), do: send(feed, :filler)
     dropped_session = start_core(context.core)
     Events.wait_until(fn -> Helyx.Sessions.dropped(counter) > 0 end)
-    :ok = :sys.resume(hub)
+    :ok = :sys.resume(feed)
     refute live?(hub, dropped_session.id)
 
-    send(hub, :wake_poll)
+    Helyx.Hub.RecordFeed.repair(feed)
     Events.wait_until(fn -> live?(hub, dropped_session.id) end)
     wait_listed(owner, dropped_session.id)
 
@@ -177,19 +179,19 @@ defmodule Helyx.Hub.FeedTest do
     assert :ok = Supervisor.terminate_child(context.core, feed_name)
     assert {:ok, _} = Hub.peers(hub)
 
-    :ok = :sys.suspend(hub)
+    :ok = :sys.suspend(feed)
 
     during =
       try do
         assert {:ok, new_pid} = Supervisor.restart_child(context.core, feed_name)
         assert new_pid != old_pid
-        refute watching_all?(feed_name, hub)
+        refute watching_all?(feed_name, feed)
         start_core(context.core)
       after
-        :ok = :sys.resume(hub)
+        :ok = :sys.resume(feed)
       end
 
-    Events.wait_until(fn -> watching_all?(feed_name, hub) end)
+    Events.wait_until(fn -> watching_all?(feed_name, feed) end)
     assert %{"type" => "records"} = recv_frame(sub)
     wait_listed(owner, during.id)
     assert %{"status" => "idle"} = record(owner, during.id)
@@ -203,7 +205,7 @@ defmodule Helyx.Hub.FeedTest do
       match?(
         [{_, pid, :worker, _}] when is_pid(pid) and pid != old_part_pid,
         Supervisor.which_children(Process.whereis(feed_name))
-      ) and watching_all?(feed_name, hub)
+      ) and watching_all?(feed_name, feed)
     end)
 
     assert_live_and_unread(context.core, owner, "after partition crash")

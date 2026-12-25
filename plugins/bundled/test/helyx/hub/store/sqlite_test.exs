@@ -107,9 +107,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.put_project(db, b, 64, :infinity)
     assert {:ok, [%{name: "a", icon: "🚀"}, %{name: "b", icon: nil}]} = SQLite.projects(db)
 
-    assert :ok = upd.(a.id, %{name: "c"})
+    assert {:ok, %{name: "c", icon: "🚀"}} = upd.(a.id, %{name: "c"})
     assert {:ok, %{name: "c", icon: "🚀"}} = SQLite.project(db, a.id)
-    assert :ok = upd.(a.id, %{name: "d", icon: nil})
+    assert {:ok, %{name: "d", icon: nil}} = upd.(a.id, %{name: "d", icon: nil})
     assert {:ok, %{name: "d", icon: nil}} = SQLite.project(db, a.id)
     assert upd.(a.id, %{name: "b", icon: "x"}) == {:error, :name_taken}
     assert {:ok, %{name: "d", icon: nil}} = SQLite.project(db, a.id)

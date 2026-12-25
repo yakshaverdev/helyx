@@ -73,9 +73,9 @@ defmodule Helyx.Transport.WebSocket.Authority do
 
   @doc """
   A records subscription of the connection: it registers `pid` and answers the
-  first list and the Hub process to monitor. The transport does not call
-  `check/4` first; this callback decides access. A transport whose authority
-  does not export it answers `unknown_op`.
+  first list and the feed process (`Helyx.Hub.RecordFeed`) to monitor. The
+  transport does not call `check/4` first; this callback decides access. A
+  transport whose authority does not export it answers `unknown_op`.
   """
   @callback records(arg(), auth(), pid()) ::
               {:ok, map(), pid() | nil} | {:error, code(), text :: String.t()}

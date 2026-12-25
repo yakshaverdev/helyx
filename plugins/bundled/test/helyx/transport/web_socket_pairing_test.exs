@@ -413,13 +413,12 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       :gen_tcp.close(loop)
     end
 
-    @tag :slow
-    test "a Hub that does not answer closes with 4503, not a connection crash", context do
+    test "an unavailable Store closes with 4503, not a connection crash", context do
       {link, _expires} = link(context)
       {socket, {:frame, %{"type" => "welcome"}}, keys} = pair(context, link)
       :ssl.close(socket)
 
-      :sys.suspend(context.hub)
+      :ok = Supervisor.terminate_child(context.core, Helyx.Store)
 
       try do
         {other, reply} =
@@ -430,7 +429,7 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
         assert reply == {:close, 4503}
         :ssl.close(other)
       after
-        :sys.resume(context.hub)
+        {:ok, _pid} = Supervisor.restart_child(context.core, Helyx.Store)
       end
     end
   end
@@ -470,22 +469,22 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       pairing = start_pairing(context)
       {:ok, %{"link" => link}} = Pairing.create(pairing, "client", "mac")
       {nonce, hello} = direct_hello(link)
-      hub_pid = GenServer.whereis(context.hub)
-      :sys.suspend(context.hub)
+      store_pid = GenServer.whereis(Helyx.Core.store(context.core))
+      :sys.suspend(store_pid)
 
       try do
         {caller, ref} = spawn_monitor(fn -> Pairing.hello(pairing, nonce, hello, self()) end)
 
-        # Hub is suspended so Pairing's Hub call queues; kill caller before the row is written.
+        # Store is suspended so Pairing's write queues; kill caller before the row is written.
         Events.wait_until(fn ->
-          {:message_queue_len, n} = Process.info(hub_pid, :message_queue_len)
+          {:message_queue_len, n} = Process.info(store_pid, :message_queue_len)
           n > 0
         end)
 
         Process.exit(caller, :kill)
         assert_receive {:DOWN, ^ref, :process, ^caller, :killed}
       after
-        :sys.resume(context.hub)
+        :sys.resume(store_pid)
       end
 
       # Sync through Pairing.list so the dead caller's hello finishes; link stays pending.

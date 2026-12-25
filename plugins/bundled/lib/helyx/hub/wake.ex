@@ -1,6 +1,9 @@
 defmodule Helyx.Hub.Wake do
   @moduledoc false
 
+  use GenServer
+
+  alias Helyx.Hub
   alias Helyx.Hub.{Delivery, Schedules}
   alias Helyx.Hub.Store.SQLite
 
@@ -9,20 +12,110 @@ defmodule Helyx.Hub.Wake do
   @max_tasks 4
   @life_s 3_600
   @task_ms 120_000
-  # Exceeds @task_ms + Hub call timeout so an in-flight call finishes before re-poll.
+  # Exceeds @task_ms + call timeout so an in-flight call finishes before re-poll.
   @hold_s 150
-  @retry_s 30
+  @shutdown_ms 5_000
 
   def poll_ms, do: @poll_ms
+  def life_s, do: @life_s
 
-  def init(state) do
-    {:ok, sup} = Task.Supervisor.start_link()
-    Map.put(state, :wake, %{sup: sup, tasks: %{}, poll: nil})
+  def child_spec(config) do
+    %{
+      id: __MODULE__,
+      start: {__MODULE__, :start_link, [config]},
+      shutdown: @shutdown_ms
+    }
   end
 
+  def start_link(config) do
+    GenServer.start_link(__MODULE__, config)
+  end
+
+  # Atomically deletes the schedule or subscription row and kills any matching delivery Tasks
+  # inside Wake so caller termination cannot leave an orphaned delivery running.
+  def delete(hub, key, id, until \\ :infinity) when key in [:schedule, :subscription] do
+    deadline = Hub.deadline(until)
+
+    if deadline <= System.monotonic_time(:millisecond) do
+      {:error, :timeout}
+    else
+      GenServer.call(Hub.wake(hub), {:delete, key, id, deadline}, Hub.call_timeout(deadline))
+    end
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, _reason -> {:error, :failed}
+  end
+
+  def poll_now(wake), do: send(wake, :wake_poll)
+  def idle?(wake), do: GenServer.call(wake, :idle?)
+
+  @impl true
+  def init(config) do
+    Process.set_label({__MODULE__, config.core})
+    Process.flag(:trap_exit, true)
+    {:ok, sup} = Task.Supervisor.start_link()
+
+    state = %{
+      hub: config.hub,
+      core: config.core,
+      db: config.db,
+      sup: sup,
+      tasks: %{},
+      poll: nil
+    }
+
+    {:ok, state, {:continue, :live}}
+  end
+
+  @impl true
+  def handle_continue(:live, state), do: {:noreply, poll(state)}
+
+  @impl true
+  def handle_call({:delete, key, id, deadline}, _from, state) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      {:noreply, state}
+    else
+      case delete_row(state.db, key, id, deadline) do
+        :ok -> {:reply, :ok, kill(state, &(Map.fetch!(&1, key) == id))}
+        {:error, :not_found} -> {:reply, {:error, not_found(key)}, state}
+        error -> {:reply, error, state}
+      end
+    end
+  end
+
+  def handle_call(:idle?, _from, state), do: {:reply, map_size(state.tasks) == 0, state}
+
+  defp delete_row(db, :schedule, id, deadline), do: SQLite.delete_schedule(db, id, deadline)
+
+  defp delete_row(db, :subscription, id, deadline),
+    do: SQLite.delete_subscription(db, id, deadline)
+
+  defp not_found(:schedule), do: :unknown_schedule
+  defp not_found(:subscription), do: :unknown_subscription
+
+  @impl true
+  def handle_info(:wake_poll, state), do: {:noreply, poll(state)}
+  def handle_info({:wake_kill, ref}, state), do: {:noreply, expired(state, ref)}
+
+  def handle_info({ref, _result}, state) when is_reference(ref),
+    do: {:noreply, ended(state, ref)}
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state),
+    do: {:noreply, ended(state, ref)}
+
+  def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    _ = kill(state, fn _ -> true end)
+    :ok
+  end
+
+  @doc false
   def poll(state) do
-    if state.wake.poll, do: Process.cancel_timer(state.wake.poll)
-    now = System.os_time(:second)
+    if state.poll, do: Process.cancel_timer(state.poll)
+    now = now()
 
     state =
       case SQLite.due(state.db, now, @poll_rows) do
@@ -30,7 +123,7 @@ defmodule Helyx.Hub.Wake do
         {:error, _} -> state
       end
 
-    put_in(state.wake.poll, next_poll())
+    %{state | poll: next_poll()}
   end
 
   # Tests disable the timer via `:hub_poll_timer` and drive polls manually.
@@ -44,18 +137,18 @@ defmodule Helyx.Hub.Wake do
       past_life?(row, now) ->
         at = now()
 
-        case write(state, row, outcome(row, "missed", at), :infinity) do
-          :ok -> _ = settle(state, row, "missed", at, :infinity)
+        case write_schedule(state.db, row, outcome(row, "missed", at), :infinity) do
+          :ok -> _ = settle_subscription(state.db, row, "missed", at, :infinity)
           _stale -> :ok
         end
 
         state
 
-      busy?(state.wake.tasks, row.session_id) ->
+      busy?(state.tasks, row.session_id) ->
         state
 
       true ->
-        start(state, row, now)
+        start_delivery(state, row, now)
     end
   end
 
@@ -64,27 +157,77 @@ defmodule Helyx.Hub.Wake do
       map_size(tasks) >= @max_tasks or Enum.any?(tasks, fn {_, t} -> t.session == session_id end)
 
   # Persist `next_try_at` before spawning so a crashed Task re-arms automatically.
-  defp start(state, row, now) do
-    case write(state, row, %{next_try_at: now + @hold_s}, :infinity) do
+  defp start_delivery(state, row, now) do
+    case write_schedule(state.db, row, %{next_try_at: now + @hold_s}, :infinity) do
       :ok ->
         row = %{row | next_try_at: now + @hold_s}
-        task = Task.Supervisor.async(state.wake.sup, Delivery, :run, [self(), state.core, row])
+
+        task =
+          Task.Supervisor.async(state.sup, Delivery, :run, [
+            state.hub,
+            state.core,
+            state.db,
+            row
+          ])
+
         timer = Process.send_after(self(), {:wake_kill, task.ref}, @task_ms)
 
         entry = %{
           task: task,
           schedule: row.id,
           session: row.session_id,
-          subscription: row.subscription_id
+          subscription: row.subscription_id,
+          timer: timer
         }
 
-        put_in(state.wake.tasks[task.ref], Map.put(entry, :timer, timer))
+        %{state | tasks: Map.put(state.tasks, task.ref, entry)}
 
       {:error, _} ->
         state
     end
   end
 
+  defp expired(state, ref) do
+    case Map.pop(state.tasks, ref) do
+      {nil, _} ->
+        state
+
+      {entry, tasks} ->
+        _ = Task.shutdown(entry.task, :brutal_kill)
+        %{state | tasks: tasks}
+    end
+  end
+
+  defp ended(state, ref) do
+    case Map.pop(state.tasks, ref) do
+      {nil, _} ->
+        state
+
+      {entry, tasks} ->
+        Process.cancel_timer(entry.timer)
+        Process.demonitor(ref, [:flush])
+        %{state | tasks: tasks}
+    end
+  end
+
+  defp kill(state, match?) do
+    {gone, keep} = Enum.split_with(state.tasks, fn {_, entry} -> match?.(entry) end)
+
+    Enum.each(gone, fn {ref, entry} ->
+      Process.cancel_timer(entry.timer)
+      _ = Task.shutdown(entry.task, :brutal_kill)
+      Process.demonitor(ref, [:flush])
+    end)
+
+    %{state | tasks: Map.new(keep)}
+  end
+
+  # -- Shared schedule outcome helpers (used by Wake and Delivery) --
+
+  @doc false
+  def past_life?(row, now), do: now >= row.due_at + @life_s
+
+  @doc false
   def outcome(row, outcome, now) do
     last = %{run: row.run + 1, last_at: now, last_outcome: outcome}
 
@@ -97,16 +240,8 @@ defmodule Helyx.Hub.Wake do
     end
   end
 
-  # A local wall-clock rule gives the next run in its zone, not a fixed UTC period.
-  defp next_at(%{timezone: timezone} = row, now) when is_binary(timezone),
-    do: Schedules.next_local_run(max(now, row.at), Schedules.rule(row), Schedules.tz_db())
-
-  defp next_at(%{every: nil}, _now), do: nil
-
-  defp next_at(%{every: every} = row, now),
-    do: row.at + every * max(div(now - row.at, every) + 1, 1)
-
-  defp refused(row, now),
+  @doc false
+  def refused(row, now),
     do: %{
       run: row.run + 1,
       last_at: now,
@@ -116,173 +251,27 @@ defmodule Helyx.Hub.Wake do
       next_try_at: nil
     }
 
-  defp write(state, row, changes, deadline) do
-    SQLite.update_schedule(
-      state.db,
-      row.id,
-      Map.take(row, [:run, :next_try_at]),
-      changes,
-      deadline
-    )
+  @doc false
+  def write_schedule(db, row, changes, deadline) do
+    SQLite.update_schedule(db, row.id, Map.take(row, [:run, :next_try_at]), changes, deadline)
   end
 
-  defp settle(state, %{subscription_id: sub}, outcome, at, deadline)
-       when is_binary(sub) do
-    SQLite.subscription_sent(state.db, sub, at, outcome, deadline)
+  @doc false
+  def settle_subscription(db, %{subscription_id: sub}, outcome, at, deadline)
+      when is_binary(sub) do
+    SQLite.subscription_sent(db, sub, at, outcome, deadline)
   end
 
-  defp settle(_state, _row, _outcome, _at, _deadline), do: :ok
+  def settle_subscription(_db, _row, _outcome, _at, _deadline), do: :ok
 
-  def serve({:wake_place, row}, _caller, deadline, state) do
-    with :ok <- holds(state, row),
-         :ok <- alive(state, row, deadline),
-         :ok <- writable(state, row) do
-      {:ok, state}
-    else
-      :refused -> {refuse(state, row, deadline), state}
-      error -> {error, state}
-    end
-  end
+  # A local wall-clock rule gives the next run in its zone, not a fixed UTC period.
+  defp next_at(%{timezone: timezone} = row, now) when is_binary(timezone),
+    do: Schedules.next_local_run(max(now, row.at), Schedules.rule(row), Schedules.tz_db())
 
-  def serve({:wake_reload, row}, _caller, _deadline, state) do
-    case writable(state, row) do
-      :ok -> {:ok, state}
-      :refused -> {{:error, :refused}, state}
-      error -> {error, state}
-    end
-  end
+  defp next_at(%{every: nil}, _now), do: nil
 
-  def serve({:wake_retry, row}, _caller, deadline, state),
-    do: {retry(state, row, deadline), state}
-
-  def serve({:wake_refused, row}, _caller, deadline, state),
-    do: {refuse(state, row, deadline), state}
-
-  # Persist `unconfirmed` before sending so delivery remains at-most-once across crashes.
-  def serve({:wake_decide, row}, _caller, deadline, state) do
-    with :ok <- alive(state, row, deadline),
-         :ok <- writable(state, row) do
-      {write(state, row, outcome(row, "unconfirmed", now()), deadline), state}
-    else
-      :refused -> {refuse(state, row, deadline), state}
-      error -> {error, state}
-    end
-  end
-
-  def serve({:wake_outcome, row, answer}, _caller, deadline, state) do
-    sent = %{run: row.run + 1, last_outcome: "unconfirmed"}
-    {answered(state, row, sent, answer, deadline), state}
-  end
-
-  defp answered(state, row, sent, :delivered, deadline) do
-    changes = %{last_outcome: "delivered"}
-    at = now()
-
-    with :ok <- SQLite.update_schedule(state.db, row.id, sent, changes, deadline),
-         do: settle(state, row, "delivered", at, deadline)
-  end
-
-  defp answered(state, row, sent, :back, deadline) do
-    before = Map.take(row, [:at, :run, :delivery_id, :due_at, :last_at, :last_outcome])
-    changes = Map.put(before, :next_try_at, now() + @retry_s)
-    SQLite.update_schedule(state.db, row.id, sent, changes, deadline)
-  end
-
-  defp answered(state, row, sent, :refused, deadline) do
-    at = now()
-
-    case SQLite.update_schedule(state.db, row.id, sent, refused(row, at), deadline) do
-      :ok -> settle(state, row, "refused", at, deadline)
-      other -> other
-    end
-  end
-
-  defp answered(state, row, _sent, :unconfirmed, deadline),
-    do: settle(state, row, "unconfirmed", now(), deadline)
-
-  defp holds(%{db: db}, row) do
-    case SQLite.schedule(db, row.id) do
-      {:ok, %{run: run, next_try_at: at}} when run == row.run and at == row.next_try_at -> :ok
-      {:ok, _} -> {:error, :stale}
-      error -> error
-    end
-  end
-
-  defp writable(%{db: db}, row) do
-    case SQLite.exists?(db, row.session_id) do
-      {:ok, true} -> :ok
-      {:ok, false} -> :refused
-      error -> error
-    end
-  end
-
-  defp alive(state, row, deadline) do
-    if past_life?(row, now()) do
-      at = now()
-
-      case write(state, row, outcome(row, "missed", at), deadline) do
-        :ok -> _ = settle(state, row, "missed", at, deadline)
-        _stale -> :ok
-      end
-
-      {:error, :missed}
-    else
-      :ok
-    end
-  end
-
-  defp past_life?(row, now), do: now >= row.due_at + @life_s
-
-  defp retry(state, row, deadline) do
-    _ = write(state, row, %{next_try_at: now() + @retry_s}, deadline)
-    {:error, :retry}
-  end
-
-  defp refuse(state, row, deadline) do
-    at = now()
-
-    case write(state, row, refused(row, at), deadline) do
-      :ok -> _ = settle(state, row, "refused", at, deadline)
-      _stale -> :ok
-    end
-
-    {:error, :refused}
-  end
+  defp next_at(%{every: every} = row, now),
+    do: row.at + every * max(div(now - row.at, every) + 1, 1)
 
   defp now, do: System.os_time(:second)
-
-  def kill(state, which?) do
-    Enum.reduce(state.wake.tasks, state, fn {ref, task}, state ->
-      if which?.(task) do
-        Task.shutdown(task.task, :brutal_kill)
-        ended(state, ref)
-      else
-        state
-      end
-    end)
-  end
-
-  # Keep the task entry until `:DOWN` so in-flight calls settle before another task starts.
-  def expired(state, ref) do
-    case state.wake.tasks do
-      %{^ref => task} -> Process.exit(task.task.pid, :kill)
-      _ -> :ok
-    end
-
-    state
-  end
-
-  def ended(state, ref) do
-    case Map.pop(state.wake.tasks, ref) do
-      {nil, _tasks} ->
-        state
-
-      {task, tasks} ->
-        Process.demonitor(ref, [:flush])
-        Process.cancel_timer(task.timer)
-        put_in(state.wake.tasks, tasks)
-    end
-  end
-
-  def stop(state), do: kill(state, fn _task -> true end)
 end

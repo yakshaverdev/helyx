@@ -2,10 +2,10 @@ defmodule Helyx.Hub.Access.Subscriptions do
   @moduledoc false
 
   alias Helyx.Hub
-  alias Helyx.Hub.{Access, Subscriptions}
+  alias Helyx.Hub.{Access, Subscriptions, Webhook}
 
-  def create(arg, {id, fields}) do
-    case create_row(arg, id, fields) do
+  def create(config, {id, fields}, until \\ :infinity) do
+    case Subscriptions.create(config, id, fields, until) do
       {:ok, row} ->
         {:ok,
          %{"subscription" => wire(row), "secret" => row.secret, "path" => Subscriptions.path(row)}}
@@ -15,23 +15,21 @@ defmodule Helyx.Hub.Access.Subscriptions do
     end
   end
 
-  def list(arg, id) do
-    case list_rows(arg, id) do
+  def list(config, id) do
+    case Subscriptions.list(config, id) do
       {:ok, rows} -> {:ok, %{"subscriptions" => Enum.map(rows, &wire/1)}}
       other -> Access.error(other)
     end
   end
 
-  # Return 503 on Hub overload/exit so the sender retries.
+  # Runs HMAC verification, payload rendering, and delivery insert in the caller process.
   def webhook(arg, id, %{headers: headers, body: body}) do
     if String.valid?(body) do
       signature = signature(headers)
 
       try do
-        case Hub.call(arg.hub, {:webhook, id, signature, body}) do
-          {:ok, status, text} -> {:ok, status, text}
-          _busy_or_failed -> {:ok, 503, ""}
-        end
+        config = Hub.config!(arg.hub)
+        Webhook.accept(id, signature, body, Hub.deadline(), config.db)
       catch
         :exit, _reason -> {:ok, 503, ""}
       end
@@ -45,16 +43,6 @@ defmodule Helyx.Hub.Access.Subscriptions do
       [value | _] -> value
       [] -> nil
     end
-  end
-
-  @doc false
-  def create_row(arg, id, fields) do
-    Hub.call(arg.hub, {:subscription_create, id, fields}, Map.get(arg, :until, :infinity))
-  end
-
-  @doc false
-  def list_rows(arg, id) do
-    Hub.call(arg.hub, {:subscription_list, id}, Map.get(arg, :until, :infinity))
   end
 
   defp wire(row),

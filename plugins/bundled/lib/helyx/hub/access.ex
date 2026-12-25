@@ -4,7 +4,7 @@ defmodule Helyx.Hub.Access do
   @behaviour Helyx.Transport.WebSocket.Authority
 
   alias Helyx.Hub
-  alias Helyx.Hub.Params
+  alias Helyx.Hub.{Params, RecordFeed, Records, Schedules, Subscriptions}
 
   # 6s wire deadline minus 500ms reply margin so writes commit before timeout or not at all.
   @run_ms 6_000 - 500
@@ -71,7 +71,7 @@ defmodule Helyx.Hub.Access do
 
   @impl true
   def run(arg, :owner, "hub.projects.list", params) when map_size(params) == 0 do
-    case Hub.call(arg.hub, :projects) do
+    case Records.projects(Hub.config!(arg.hub)) do
       {:ok, projects} -> {:ok, %{"projects" => Enum.map(projects, &project/1)}}
       other -> error(other)
     end
@@ -80,10 +80,10 @@ defmodule Helyx.Hub.Access do
   def run(_arg, :owner, "hub.projects.list", _params), do: @bad_params
 
   def run(arg, :owner, op, params) when op in @param_ops do
-    arg = Map.put(arg, :until, System.monotonic_time(:millisecond) + @run_ms)
+    until = System.monotonic_time(:millisecond) + @run_ms
 
     case Params.check(op, params) do
-      {:ok, checked} -> hub_op(arg, op, checked)
+      {:ok, checked} -> hub_op(Hub.config!(arg.hub), until, op, checked)
       :bad_params -> @bad_params
       :text_too_large -> error({:error, :text_too_large})
     end
@@ -92,20 +92,20 @@ defmodule Helyx.Hub.Access do
   def run(_arg, :owner, _op, _params), do: {:error, "unknown_op", "unknown operation"}
   def run(_arg, _auth, _op, _params), do: {:error, "forbidden", "forbidden"}
 
-  defp hub_op(arg, "hub.records.get", id),
-    do: record(Hub.call(arg.hub, {:record_get, id}, arg.until))
+  defp hub_op(config, until, "hub.records.get", id),
+    do: record(Records.get(config, id, until))
 
-  defp hub_op(arg, "hub.records.update", {id, changes}),
-    do: record(Hub.call(arg.hub, {:record_update, id, changes}, arg.until))
+  defp hub_op(config, until, "hub.records.update", {id, changes}),
+    do: record(Records.update(config, id, changes, until))
 
-  defp hub_op(arg, "session.organize", {id, action}),
-    do: record(Hub.call(arg.hub, {:record_organize, id, action}, arg.until))
+  defp hub_op(config, until, "session.organize", {id, action}),
+    do: record(Records.organize(config, id, action, until))
 
-  defp hub_op(arg, "hub.records.delete", id),
-    do: empty(Hub.call(arg.hub, {:record_delete, id}, arg.until))
+  defp hub_op(config, until, "hub.records.delete", id),
+    do: empty(Records.delete(config, id, until))
 
-  defp hub_op(arg, "hub.records.search", filters) do
-    case Hub.call(arg.hub, {:record_search, filters}, arg.until) do
+  defp hub_op(config, until, "hub.records.search", filters) do
+    case Records.search(config, filters, until) do
       {:ok, views, next} ->
         {:ok, %{"items" => Enum.map(views, &record_wire/1), "next" => next}}
 
@@ -114,32 +114,32 @@ defmodule Helyx.Hub.Access do
     end
   end
 
-  defp hub_op(arg, "hub.projects.create", fields),
-    do: project_answer(Hub.call(arg.hub, {:project_create, fields}, arg.until))
+  defp hub_op(config, until, "hub.projects.create", fields),
+    do: project_answer(Records.project_create(config, fields, until))
 
-  defp hub_op(arg, "hub.projects.update", {id, changes}),
-    do: project_answer(Hub.call(arg.hub, {:project_update, id, changes}, arg.until))
+  defp hub_op(config, until, "hub.projects.update", {id, changes}),
+    do: project_answer(Records.project_update(config, id, changes, until))
 
-  defp hub_op(arg, "hub.projects.delete", id),
-    do: empty(Hub.call(arg.hub, {:project_delete, id}, arg.until))
+  defp hub_op(config, until, "hub.projects.delete", id),
+    do: empty(Records.project_delete(config, id, until))
 
-  defp hub_op(arg, "hub.schedules.create", parsed),
-    do: Helyx.Hub.Access.Schedules.create(arg, parsed)
+  defp hub_op(config, until, "hub.schedules.create", parsed),
+    do: Helyx.Hub.Access.Schedules.create(config, parsed, until)
 
-  defp hub_op(arg, "hub.schedules.list", id),
-    do: Helyx.Hub.Access.Schedules.list(arg, id)
+  defp hub_op(config, _until, "hub.schedules.list", id),
+    do: Helyx.Hub.Access.Schedules.list(config, id)
 
-  defp hub_op(arg, "hub.schedules.delete", id),
-    do: empty(Hub.call(arg.hub, {:schedule_delete, id}, arg.until))
+  defp hub_op(config, until, "hub.schedules.delete", id),
+    do: empty(Schedules.delete(config, id, until))
 
-  defp hub_op(arg, "hub.subscriptions.create", parsed),
-    do: Helyx.Hub.Access.Subscriptions.create(arg, parsed)
+  defp hub_op(config, until, "hub.subscriptions.create", parsed),
+    do: Helyx.Hub.Access.Subscriptions.create(config, parsed, until)
 
-  defp hub_op(arg, "hub.subscriptions.list", id),
-    do: Helyx.Hub.Access.Subscriptions.list(arg, id)
+  defp hub_op(config, _until, "hub.subscriptions.list", id),
+    do: Helyx.Hub.Access.Subscriptions.list(config, id)
 
-  defp hub_op(arg, "hub.subscriptions.delete", id),
-    do: empty(Hub.call(arg.hub, {:subscription_delete, id}, arg.until))
+  defp hub_op(config, until, "hub.subscriptions.delete", id),
+    do: empty(Subscriptions.delete(config, id, until))
 
   defp record({:ok, view}), do: {:ok, %{"record" => record_wire(view)}}
   defp record(other), do: error(other)
@@ -156,7 +156,7 @@ defmodule Helyx.Hub.Access do
   defp project(p),
     do: %{"id" => p.id, "name" => p.name, "icon" => p.icon, "created_at" => p.created_at}
 
-  defp record_wire(view), do: Helyx.Hub.Records.wire(view)
+  defp record_wire(view), do: Records.wire(view)
 
   @codes ~w(session_not_found forbidden too_many_projects unknown_project
             invalid_cwd too_many_schedules unknown_schedule text_too_large
@@ -178,13 +178,13 @@ defmodule Helyx.Hub.Access do
   @impl true
   def webhook(arg, id, request), do: Helyx.Hub.Access.Subscriptions.webhook(arg, id, request)
 
-  # Return Hub pid so the transport monitors it and drops the subscription on restart.
+  # Return RecordFeed pid so the transport monitors it and sends `records_end` on restart.
   @impl true
   def records(arg, :owner, pid) do
-    hub = GenServer.whereis(arg.hub)
+    feed = Hub.record_feed(arg.hub)
 
-    case Hub.call(arg.hub, {:records_subscribe, pid}) do
-      {:ok, result} -> {:ok, result, hub}
+    case RecordFeed.subscribe_client(feed, pid) do
+      {:ok, result, feed_pid} -> {:ok, result, feed_pid}
       other -> error(other)
     end
   end

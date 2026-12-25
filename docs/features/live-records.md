@@ -61,8 +61,8 @@ Hub.
   ```
 
   The client replaces its list with it.
-- The subscription ends without the client's unsubscribe when the Hub process
-  that holds it ends, such as a restart of Hub under its supervisor: the
+- The subscription ends without the client's unsubscribe when `Helyx.Hub.RecordFeed`
+  ends, such as a restart under `Helyx.Hub`: the
   server sends
 
   ```text
@@ -132,43 +132,28 @@ sequence numbers.
 
 ### The server
 
-- `Helyx.Hub.RecordFeed` (new, internal): the subscribers of the records
-  feed in the state of the Hub process, the ordered list of records, the change
-  events, the full list of a slow subscriber, and the open-ask sets. It is the
-  only writer of `records` and `asks` in the Hub state.
-- `Helyx.Hub.Server` calls `RecordFeed.changed/3` after each state or metadata
-  change of a record: a `Live` or `Sync` notice from the feed, a resume, a
-  record update or organize, a record delete, a user `:message_end` (updating
-  prompt and `active_at` at turn start, steer, and follow-up), an `:ask`, an
-  `:ask_end`, a `turn_end`, a wake-up that the session took, and the `:DOWN` of
-  a session. A project delete sends the full list to subscribers, since its
-  records lose the project. Because Hub joins `records` directly onto Core's
-  `sessions` table, `hub.records.get`, `sessions.saved`, and folder `resume`
-  are pure reads and need no scan or lazy repair writes.
-- `Helyx.Hub.Server` calls `Helyx.Sessions.sync/1` at its start and at a poll
-  that finds a new drop of the feed. A `Sync` is the full state of one session
-  at its send: the Hub applies it as a `Live` and replaces the ask set. No
-  Task, no read bound, and no touched set: the state and every later notice of
-  a session come from the session process, in send order
-  (`docs/features/session-feed.md`).
-- `Helyx.Hub.Store.SQLite` provides `owned/3` (the joined `records JOIN sessions`
+- `Helyx.Hub.RecordFeed` (GenServer under `Helyx.Hub`): owns Core's session
+  feed watch, the live set (`Helyx.Hub.Live`), open-ask sets, unread `turn_end`
+  seqs, `mark_read` synchronization, and records-feed subscribers. It pushes
+  change events after each state or metadata update (live/sync notices, user
+  `:message_end`, `:ask`, `:ask_end`, `:turn_end`, `:DOWN`, record updates/deletes,
+  triage, delivered wake-ups) and sends a full refresh on project delete. It
+  calls `Helyx.Sessions.sync/1` on startup and on its periodic repair tick when
+  feed drops occur.
+- `Helyx.Hub.Store.SQLite` provides `owned/2` (the joined `records JOIN sessions`
   rows, newest `active_at` first, at most a limit) and `rows/2` (the
   joined rows of a list of session ids).
-- `Helyx.Hub.Records` gains `views/3` (the public form of its batch view) and
-  `wire/1` (a record as the wire shows it), so every answer of a record uses
-  one shape.
-- `Helyx.Hub.Access` implements the optional authority callback
-  `records/3`: it makes one Hub call, returns the reply of
-  `records.subscribe` and the Hub process that it registered, or the error of
-  the wire. The subscribe is one Hub call; a change is a message from the Hub
-  process to the records process, which writes it. The Hub process builds the
-  record view and decides the subscribers.
+- `Helyx.Hub.Records` builds record views (`wire/1`) directly in caller
+  processes using `Helyx.DB` reads plus `RecordFeed.overlay/3`.
+- `Helyx.Hub.Access` implements the optional authority callback `records/3`:
+  it subscribes to `Helyx.Hub.RecordFeed` and returns the `RecordFeed` pid so
+  the transport monitors it and emits `records_end` on restart.
 - `Helyx.Transport.WebSocket.Authority` gains the optional callback
   `records/3` (`arg`, `auth`, the pid of the records process).
 - `Helyx.Transport.WebSocket.Records` (new, internal): one process under the
   connection, like a session subscription. It calls the authority, replies
-  with the list once, writes each change, monitors the Hub process, and ends
-  at the unsubscribe, at the end of its Hub (with `records_end`), or with the
+  with the list once, writes each change, monitors the `RecordFeed` process, and ends
+  at the unsubscribe, at the end of `RecordFeed` (with `records_end`), or with the
   connection.
 - `Helyx.Transport.WebSocket.Connection` gains the two ops and the writer kind
   `{:records, req, unsub, slot}`. It holds at most one records writer that is
@@ -228,9 +213,9 @@ the Hub for its changes.
 | Resource | Created by | Held by | Released on normal end | Released when the holder crashes | Released on abort |
 | -------- | ---------- | ------- | ---------------------- | -------------------------------- | ----------------- |
 | a records subscription of a connection | `records.subscribe` in the connection | the connection, as a linked writer; a process of the transport | `records.unsubscribe`, `records_end`, or the end of the connection | the connection monitor of the writer; the connection ends | the connection kills its writers |
-| a records subscriber of Hub | the Hub call of `records/3` | the Hub process, with a monitor of the records process | the `:DOWN` of the process | the `:DOWN` | n/a |
-| the monitor of the Hub by a records process | `Process.monitor/1` in the records process | the records process | the `records_end` that the `:DOWN` sends; the process ends | the process ends | the connection kills it |
-| the open-ask sets | `:ask` and `:ask_end` notices, and a `Sync` | the Hub process | the `:DOWN` of the session removes its set; the stop of Hub frees them | gone with Hub; the next `sync/1` sets them | n/a |
+| a records subscriber of Hub | the `records/3` call to `Helyx.Hub.RecordFeed` | `Helyx.Hub.RecordFeed`, with a monitor of the records process | the `:DOWN` of the process | the `:DOWN` | n/a |
+| the monitor of `RecordFeed` by a records process | `Process.monitor/1` in the records process | the records process | the `records_end` that the `:DOWN` sends; the process ends | the process ends | the connection kills it |
+| the open-ask sets | `:ask` and `:ask_end` notices, and a `Sync` | `Helyx.Hub.RecordFeed` | the `:DOWN` of the session removes its set; stop frees them | gone with `RecordFeed`; restart calls `sync/1` | n/a |
 
 ## Replaced mechanism
 

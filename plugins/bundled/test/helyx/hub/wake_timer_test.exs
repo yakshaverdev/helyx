@@ -16,7 +16,9 @@ defmodule Helyx.Hub.WakeTimerTest do
   # The timer of the next poll: armed for at most 1,000 ms. `false` when it
   # fired while this read ran; its poll then comes next.
   defp armed(hub) do
-    {timer, ms} = in_hub(hub, &{&1.wake.poll, Process.read_timer(&1.wake.poll)})
+    wake = Helyx.Hub.wake(hub)
+    %{poll: timer} = :sys.get_state(wake)
+    ms = Process.read_timer(timer)
     assert ms == false or ms in 0..1_000
     timer
   end
@@ -26,14 +28,23 @@ defmodule Helyx.Hub.WakeTimerTest do
   @tag :slow
   test "the Hub polls by its own timer and arms it again at each poll", context do
     context = serve(context)
-    {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
+
+    {:ok, session} =
+      Helyx.Sessions.start(context.core,
+        cwd: File.cwd!(),
+        model: "fake/echo",
+        permission_mode: :supervised
+      )
+
     id = due(context, session.id)
     wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
     assert [{"wake up", _}] = woken(context.core, session.id)
 
+    wake = Helyx.Hub.wake(context.hub)
+
     for _ <- 1..2 do
       timer = armed(context.hub)
-      Events.wait_until(fn -> in_hub(context.hub, & &1.wake.poll) != timer end)
+      Events.wait_until(fn -> :sys.get_state(wake).poll != timer end)
     end
 
     armed(context.hub)
