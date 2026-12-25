@@ -153,7 +153,7 @@ defmodule Helyx.Client.WireTest do
       assert_frame_bound(port, ok?)
     end
 
-    # Upgrade reply header head bound (Mint 512 KiB).
+    # Upgrade reply header head bound (512 KiB) and split header terminator across chunks.
     challenge = JSON.encode!(%{type: "challenge", nonce: Base.encode64(<<0::256>>)})
     reply_frames = [server_frame(1, 1, challenge), server_frame(1, 1, welcome())]
 
@@ -167,6 +167,26 @@ defmodule Helyx.Client.WireTest do
       result = connect(port)
       assert match?({:ok, _socket, _ws}, result) == ok?, inspect(result)
     end
+
+    split_port =
+      hold_server(fn socket ->
+        accept = fake_accept(socket)
+
+        head =
+          "HTTP/1.1 101 Switching Protocols\r\n" <>
+            "Upgrade: WebSocket\r\n" <>
+            "Connection: keep-alive, Upgrade\r\n" <>
+            "Sec-WebSocket-Accept: \t#{accept}\t \r\n\r\n"
+
+        # Split right inside the \r\n\r\n terminator and coalesce early challenge+welcome bytes.
+        cut = byte_size(head) - 2
+        <<part1::binary-size(^cut), part2::binary>> = head
+        :ok = :gen_tcp.send(socket, part1)
+        Process.sleep(10)
+        :ok = :gen_tcp.send(socket, [part2, reply_frames])
+      end)
+
+    assert {:ok, _socket, _ws} = connect(split_port)
   end
 
   test "returns error texts for close, bad upgrade, truncated frames, timeout, and refused TCP" do
@@ -181,8 +201,37 @@ defmodule Helyx.Client.WireTest do
 
     assert connect(status) == {:error, "the upgrade got HTTP 503"}
 
+    # Fail fast on non-HTTP banners or non-101 status lines without waiting for \r\n\r\n.
+    for {reply, expected} <- [
+          {"SSH-2.0-OpenSSH_9.6\r\n", "the reply to the upgrade is not a WebSocket upgrade"},
+          {"HTTP/1.1 503 Service Unavailable\r\n", "the upgrade got HTTP 503"},
+          {"HTTP/1.0 503 Service Unavailable\r\n\r\n", "the upgrade got HTTP 503"},
+          {"HTTP/1.0 101 Switching Protocols\r\n\r\n",
+           "the reply to the upgrade is not a WebSocket upgrade"}
+        ] do
+      held =
+        hold_server(fn socket ->
+          fake_accept(socket)
+          :ok = :gen_tcp.send(socket, reply)
+        end)
+
+      assert connect(held, 5_000) == {:error, expected}, inspect(reply)
+    end
+
     assert connect(hold_server(&fake_upgrade(&1, [], "wrong"))) ==
              {:error, "the reply to the upgrade is not a WebSocket upgrade"}
+
+    for bad_headers <- [
+          ["Sec-WebSocket-Extensions: permessage-deflate"],
+          ["Sec-WebSocket-Protocol: chat"],
+          ["X-Smuggled: ok\nInjected: yes"],
+          ["X-Null: ok\0bad"],
+          ["Upgrade: h2c"]
+        ] do
+      assert connect(hold_server(&fake_upgrade(&1, bad_headers))) ==
+               {:error, "the reply to the upgrade is not a WebSocket upgrade"},
+             inspect(bad_headers)
+    end
 
     assert connect(hold_server(fn _s -> :ok end), 100) ==
              {:error, "no welcome from the server in 100 ms"}

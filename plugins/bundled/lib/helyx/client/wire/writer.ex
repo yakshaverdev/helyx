@@ -7,8 +7,8 @@ defmodule Helyx.Client.Wire.Writer do
 
   @chunk_bytes 65_536
 
-  @spec start_link(:gen_tcp.socket(), term()) :: pid()
-  def start_link(socket, _ws \\ nil) do
+  @spec start_link(:gen_tcp.socket()) :: pid()
+  def start_link(socket) do
     conn = self()
     spawn_link(fn -> loop(conn, socket) end)
   end

@@ -2,7 +2,7 @@ defmodule Helyx.Client.WireIntegrationTest do
   use ExUnit.Case, async: true
 
   alias Helyx.Client.Wire
-  alias Helyx.Client.Wire.{Connection, Reader}
+  alias Helyx.Client.Wire.{Connection, Reader, Writer}
   alias Helyx.Provider.Fake
   alias Helyx.Test.{Events, WireClient}
   alias Helyx.Transport.WebSocket
@@ -17,15 +17,22 @@ defmodule Helyx.Client.WireIntegrationTest do
   end
 
   defp connect(port) do
-    {:ok, socket, ws} = Wire.connect(@loopback, port, fn -> "token" end, Events.wait_ms())
-    {socket, ws}
+    {:ok, socket, reader} = Wire.connect(@loopback, port, fn -> "token" end, Events.wait_ms())
+    {socket, reader}
+  end
+
+  defp send_ws(port, {:ping, payload}) do
+    {socket, reader} = connect(port)
+    mask = <<0, 0, 0, 0>>
+    frame = [<<1::1, 0::3, 9::4, 1::1, byte_size(payload)::7>>, mask, payload]
+    :ok = :gen_tcp.send(socket, frame)
+    {socket, reader}
   end
 
   defp send_ws(port, frame) do
-    {socket, {ws, reader}} = connect(port)
-    assert {:ok, ws, bytes} = Mint.WebSocket.encode(ws, frame)
-    :ok = :gen_tcp.send(socket, bytes)
-    {socket, ws, reader}
+    {socket, reader} = connect(port)
+    :ok = :gen_tcp.send(socket, Writer.encode_frame(frame))
+    {socket, reader}
   end
 
   test "upgrade, oversized steer, ping/pong, invalid frame 4400, and protocol refusal 4426", c do
@@ -40,17 +47,20 @@ defmodule Helyx.Client.WireIntegrationTest do
     assert {:close, 4426} = WireClient.recv(raw)
     :gen_tcp.close(raw)
 
-    {ping_sock, ping_ws, _ping_reader} = send_ws(c.port, {:ping, "hello"})
-    assert {:pong, "hello"} in until(ping_sock, ping_ws, &({:pong, "hello"} in &1))
+    {ping_sock, _ping_reader} = send_ws(c.port, {:ping, "hello"})
+
+    assert {:ok, <<1::1, 0::3, 10::4, 0::1, 5::7, "hello">>} =
+             :gen_tcp.recv(ping_sock, 7, Events.wait_ms())
+
     :gen_tcp.close(ping_sock)
 
-    {bad_sock, _bad_ws, bad_reader} = send_ws(c.port, {:text, "not json"})
+    {bad_sock, bad_reader} = send_ws(c.port, {:text, "not json"})
     assert {:close, 4400, _reason} = read_close(bad_sock, bad_reader)
     :gen_tcp.close(bad_sock)
 
-    {socket, ws} = connect(c.port)
+    {socket, reader} = connect(c.port)
     assert {:ok, [active: false, packet: 0]} = :inet.getopts(socket, [:active, :packet])
-    {:ok, conn, _ref} = Connection.open(socket, ws)
+    {:ok, conn, _ref} = Connection.open(socket, reader)
 
     assert {:ok, id} = Connection.start(conn, cwd: File.cwd!(), model: "fake/echo")
     assert {:ok, _snapshot, sub} = Connection.subscribe(conn, id)
@@ -64,8 +74,8 @@ defmodule Helyx.Client.WireIntegrationTest do
   end
 
   test "killed server connection closes with no code and server stop closes with 1000", c do
-    {socket, ws} = connect(c.port)
-    {:ok, conn, ref} = Connection.open(socket, ws)
+    {socket, reader} = connect(c.port)
+    {:ok, conn, ref} = Connection.open(socket, reader)
 
     {:transport, inner, :supervisor, _} =
       List.keyfind(Supervisor.which_children(c.transport), :transport, 0)
@@ -87,17 +97,11 @@ defmodule Helyx.Client.WireIntegrationTest do
     wait = Events.wait_ms()
     assert_receive {:DOWN, ^ref, :process, ^conn, {:shutdown, {:closed, nil}}}, wait
 
-    {socket2, ws2} = connect(c.port)
-    {:ok, conn2, ref2} = Connection.open(socket2, ws2)
+    {socket2, reader2} = connect(c.port)
+    {:ok, conn2, ref2} = Connection.open(socket2, reader2)
 
     :ok = stop_supervised!(WebSocket)
     assert_receive {:DOWN, ^ref2, :process, ^conn2, {:shutdown, {:closed, 1000}}}, wait
-  end
-
-  defp until(socket, ws, done?, acc \\ []) do
-    {:ok, ws, frames} = Mint.WebSocket.decode(ws, next_bytes(socket))
-    frames = acc ++ frames
-    if done?.(frames), do: frames, else: until(socket, ws, done?, frames)
   end
 
   defp read_close(socket, reader) do

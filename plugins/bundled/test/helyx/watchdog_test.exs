@@ -443,5 +443,53 @@ defmodule Helyx.WatchdogTest do
         wait_until(until)
       end
     end
+
+    @tag :tmp_dir
+    @tag :integration
+    test "mix compile, clean, and rebuild succeed for the native watchdog compiler", %{
+      tmp_dir: dir
+    } do
+      root = File.cwd!()
+
+      for rel <- [
+            "c_src/helyx_watchdog.c",
+            "lib/helyx/native_build.ex",
+            "lib/mix/tasks/compile.helyx_watchdog.ex"
+          ] do
+        dst = Path.join(dir, rel)
+        File.mkdir_p!(Path.dirname(dst))
+        File.cp!(Path.join(root, rel), dst)
+      end
+
+      File.write!(Path.join(dir, "mix.exs"), """
+      defmodule WatchdogCompilerProbe.MixProject do
+        use Mix.Project
+
+        def project do
+          [
+            app: :watchdog_compiler_probe,
+            version: "0.1.0",
+            compilers: Mix.compilers() ++ [:helyx_watchdog]
+          ]
+        end
+      end
+      """)
+
+      env = [{"MIX_ENV", "dev"}]
+      bin = Path.join(dir, "priv/helyx_watchdog")
+      stamp = Path.join(dir, "priv/.helyx_watchdog.sha256")
+
+      assert {_, 0} = System.cmd("mix", ["compile"], cd: dir, env: env, stderr_to_stdout: true)
+      assert File.regular?(bin)
+      assert File.regular?(stamp)
+
+      assert {_, 0} = System.cmd("mix", ["clean"], cd: dir, env: env, stderr_to_stdout: true)
+      refute File.exists?(bin)
+      refute File.exists?(stamp)
+
+      assert {_, 0} = System.cmd("mix", ["compile"], cd: dir, env: env, stderr_to_stdout: true)
+      assert File.regular?(bin)
+      assert File.regular?(stamp)
+    end
   end
 end

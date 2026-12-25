@@ -3,19 +3,24 @@ defmodule Helyx.Client.Wire do
   Shared WebSocket wire client for `helyx serve` over TCP. Used by the TUI,
   print mode, `serve`, `attach`, and `pair`.
 
-  Mint upgrades the connection and encodes and decodes the WebSocket frames
-  (`Mint.WebSocket`); the socket stays a raw `:gen_tcp` socket that the
-  connection process reads and the writer process writes.
+  Performs the RFC 6455 HTTP/1.1 WebSocket upgrade directly over `:gen_tcp`
+  and hands the raw socket plus `Helyx.Client.Wire.Reader` to the connection
+  process.
   """
 
   alias Helyx.Client.Wire.{Reader, Writer}
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Frame
 
-  # Mint.WebSocket opaque types cause false-positive unmatched-branch warnings in these functions.
-  @dialyzer {:nowarn_function, [reply: 5, recv_reply: 6]}
-
+  @ws_guid "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
   @max_head 64 * 8_192
+  @head_chunk_flush 256
+  @bad_upgrade "the reply to the upgrade is not a WebSocket upgrade"
+  @upgrade_headers ~w(upgrade connection sec-websocket-accept sec-websocket-extensions sec-websocket-protocol)
+
+  defguardp tchar?(c)
+            when c in ?0..?9 or c in ?A..?Z or c in ?a..?z or
+                   c in ~c"!#$%&'*+-.^_`|~"
 
   @typedoc """
   `{:refused, server_protocol}` for a server of another protocol, `:broken`
@@ -81,133 +86,300 @@ defmodule Helyx.Client.Wire do
   Connects to the server at `ip` and `port`, upgrades the connection, and
   passes the handshake with the proof of the token that `token` returns,
   all within `timeout` milliseconds. Returns the socket after `welcome`,
-  passive and owned by the caller, and the WebSocket state that the caller
-  keeps for the frames after it. A failure up to the `101` reply, a close
-  of the server, and the timeout give a text; the socket is closed on every
-  error. No error holds the token.
+  passive and owned by the caller, and the `Helyx.Client.Wire.Reader` state
+  for frames after it. A failure up to the `101` reply, a close of the
+  server, and the timeout give a text; the socket is closed on every error.
+  No error holds the token.
   """
   @spec connect(:inet.ip_address(), :inet.port_number(), (-> binary()), pos_integer()) ::
-          {:ok, :gen_tcp.socket(), term()} | {:error, error()}
+          {:ok, :gen_tcp.socket(), Reader.t()} | {:error, error()}
   def connect(ip, port, token, timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    opts = [
-      protocols: [:http1],
-      mode: :passive,
-      hostname: host(ip),
-      case_sensitive_headers: true,
-      max_header_list_size: @max_head,
-      transport_opts: [timeout: left(deadline), send_timeout: timeout]
+    tcp_opts = [
+      :binary,
+      active: false,
+      packet: :raw,
+      buffer: 65_536,
+      send_timeout: timeout,
+      send_timeout_close: true
     ]
 
-    case Mint.HTTP.connect(:http, ip, port, opts) do
-      {:ok, conn} -> connected(conn, token, timeout, deadline)
-      {:error, error} -> {:error, error_text(error, timeout)}
+    case :gen_tcp.connect(ip, port, tcp_opts, left(deadline)) do
+      {:ok, socket} -> connected(socket, ip, port, token, timeout, deadline)
+      {:error, reason} -> {:error, tcp_error_text(reason, timeout)}
     end
   end
 
-  defp connected(conn, token, timeout, deadline) do
-    with {:ok, conn, ref} <- upgrade(conn, timeout),
-         {:ok, conn, status, headers, early} <- reply(conn, ref, deadline, timeout),
-         {:ok, conn, ws} <- websocket(conn, ref, status, headers) do
-      socket = Mint.HTTP.get_socket(conn)
-      :ok = :inet.setopts(socket, active: false, packet: :raw)
-
-      case handshake(socket, ws, early, token, deadline, timeout) do
-        {:ok, ws} ->
-          {:ok, socket, ws}
-
-        {:error, reason} ->
-          :gen_tcp.close(socket)
-          {:error, reason}
-      end
+  defp connected(socket, ip, port, token, timeout, deadline) do
+    with {:ok, early} <- upgrade(socket, ip, port, timeout, deadline),
+         {:ok, reader} <- handshake(socket, early, token, deadline, timeout) do
+      {:ok, socket, reader}
     else
-      {:error, conn, text} ->
-        Mint.HTTP.close(conn)
-        {:error, text}
+      {:error, reason} ->
+        :gen_tcp.close(socket)
+        {:error, reason}
     end
   end
 
-  defp upgrade(conn, timeout) do
-    case Mint.WebSocket.upgrade(:ws, conn, "/", []) do
-      {:ok, conn, ref} -> {:ok, conn, ref}
-      {:error, conn, error} -> {:error, conn, error_text(error, timeout)}
+  defp upgrade(socket, ip, port, timeout, deadline) do
+    key = Base.encode64(:crypto.strong_rand_bytes(16))
+
+    request = [
+      "GET / HTTP/1.1\r\n",
+      "Host: ",
+      host(ip),
+      ":",
+      Integer.to_string(port),
+      "\r\n",
+      "Upgrade: websocket\r\n",
+      "Connection: Upgrade\r\n",
+      "Sec-WebSocket-Key: ",
+      key,
+      "\r\n",
+      "Sec-WebSocket-Version: 13\r\n\r\n"
+    ]
+
+    with :ok <- send_upgrade(socket, request, timeout),
+         {:ok, head, early} <- read_head(socket, deadline, timeout),
+         :ok <- validate_upgrade(head, key),
+         :ok <- check_deadline(deadline, timeout) do
+      {:ok, early}
     end
   end
 
-  defp reply(conn, ref, deadline, timeout, acc \\ {nil, [], []}) do
+  defp send_upgrade(socket, request, timeout) do
+    case :gen_tcp.send(socket, request) do
+      :ok -> :ok
+      {:error, reason} -> {:error, tcp_error_text(reason, timeout)}
+    end
+  end
+
+  defp read_head(socket, deadline, timeout) do
+    state = %{blocks: [], pending: [], pending_n: 0, total: 0, tail: "", status_checked?: false}
+    recv_head(socket, state, deadline, timeout)
+  end
+
+  defp recv_head(socket, state, deadline, timeout) do
     case left(deadline) do
-      0 -> {:error, conn, "no welcome from the server in #{timeout} ms"}
-      wait -> recv_reply(conn, ref, deadline, timeout, acc, wait)
-    end
-  end
+      0 ->
+        {:error, "no welcome from the server in #{timeout} ms"}
 
-  defp recv_reply(conn, ref, deadline, timeout, acc, wait) do
-    case Mint.WebSocket.recv(conn, 0, wait) do
-      {:ok, conn, responses} ->
-        reply_responses(conn, ref, deadline, timeout, acc, responses)
-
-      {:error, conn, error, responses} ->
-        case responses(conn, responses, ref, acc) do
-          {:ok, _acc} -> {:error, conn, error_text(error, timeout)}
-          {:done, status, headers, early} -> {:ok, conn, status, headers, early}
-          {:error, conn, text} -> {:error, conn, text}
+      wait ->
+        case :gen_tcp.recv(socket, 0, wait) do
+          {:ok, data} -> consume_head(socket, state, data, deadline, timeout)
+          {:error, reason} -> {:error, tcp_error_text(reason, timeout)}
         end
     end
   end
 
-  defp reply_responses(conn, ref, deadline, timeout, acc, responses) do
-    case responses(conn, responses, ref, acc) do
-      {:ok, acc} -> reply(conn, ref, deadline, timeout, acc)
-      {:done, status, headers, early} -> {:ok, conn, status, headers, early}
-      {:error, conn, text} -> {:error, conn, text}
+  defp consume_head(socket, state, data, deadline, timeout) do
+    window = state.tail <> data
+    base = state.total - byte_size(state.tail)
+
+    case :binary.match(window, "\r\n\r\n") do
+      {pos, 4} ->
+        finish_head(state, data, base + pos)
+
+      :nomatch ->
+        continue_head(socket, state, data, window, base, deadline, timeout)
     end
   end
 
-  defp responses(_conn, [], _ref, acc), do: {:ok, acc}
+  defp finish_head(state, data, head_len) when head_len + 4 <= @max_head do
+    full = flatten_head(state, data)
+    head = binary_part(full, 0, head_len)
+    early = binary_part(full, head_len + 4, byte_size(full) - head_len - 4)
+    {:ok, head, early}
+  end
 
-  defp responses(conn, [{:status, ref, 101} | rest], ref, {_status, headers, early}),
-    do: responses(conn, rest, ref, {101, headers, early})
+  defp finish_head(_state, _data, _head_len), do: {:error, @bad_upgrade}
 
-  defp responses(conn, [{:status, ref, status} | _rest], ref, _acc),
-    do: {:error, conn, "the upgrade got HTTP #{status}"}
+  defp continue_head(socket, state, data, window, base, deadline, timeout) do
+    new_total = state.total + byte_size(data)
 
-  defp responses(conn, [{:headers, ref, headers} | rest], ref, {status, _old, early}),
-    do: responses(conn, rest, ref, {status, headers, early})
+    if new_total >= @max_head do
+      {:error, @bad_upgrade}
+    else
+      next_tail = :binary.copy(tail_bytes(window, 3))
+      next_state = push_head_chunk(state, data, new_total, next_tail)
 
-  defp responses(conn, [{:data, ref, data} | rest], ref, {status, headers, early}),
-    do: responses(conn, rest, ref, {status, headers, [early, data]})
-
-  defp responses(_conn, [{:done, ref} | _rest], ref, {101, headers, early}),
-    do: {:done, 101, headers, IO.iodata_to_binary(early)}
-
-  defp responses(conn, [{:done, ref} | _rest], ref, _acc),
-    do: {:error, conn, "the reply to the upgrade is not a WebSocket upgrade"}
-
-  defp responses(conn, [_other | rest], ref, acc), do: responses(conn, rest, ref, acc)
-
-  @spec websocket(Mint.HTTP.t(), reference(), 101, Mint.Types.headers()) ::
-          {:ok, Mint.HTTP.t(), term()}
-          | {:error, Mint.HTTP.t(), String.t()}
-  defp websocket(conn, ref, 101, headers) do
-    case Mint.WebSocket.new(conn, ref, 101, headers, mode: :passive) do
-      {:ok, conn, ws} ->
-        {:ok, conn, ws}
-
-      {:error, conn, _error} ->
-        {:error, conn, "the reply to the upgrade is not a WebSocket upgrade"}
+      case check_early_status(next_state, window, base, state.total) do
+        {:ok, next_state} -> recv_head(socket, next_state, deadline, timeout)
+        {:error, _} = error -> error
+      end
     end
   end
 
-  defp handshake(socket, ws, early, token, deadline, timeout) do
+  defp check_early_status(%{status_checked?: true} = state, _window, _base, _prev_total),
+    do: {:ok, state}
+
+  defp check_early_status(state, window, base, prev_total) do
+    case :binary.match(window, "\r\n") do
+      {pos, 2} ->
+        full = flatten_head(state)
+
+        with :ok <- parse_status(binary_part(full, 0, base + pos)) do
+          {:ok, %{state | status_checked?: true}}
+        end
+
+      :nomatch ->
+        check_status_prefix(state, prev_total)
+    end
+  end
+
+  defp check_status_prefix(state, prev_total) when prev_total < 7 do
+    full = flatten_head(state)
+    len = min(byte_size(full), 7)
+
+    if binary_part(full, 0, len) == binary_part("HTTP/1.", 0, len),
+      do: {:ok, state},
+      else: {:error, @bad_upgrade}
+  end
+
+  defp check_status_prefix(state, _prev_total), do: {:ok, state}
+
+  defp flatten_head(state, extra \\ "") do
+    IO.iodata_to_binary([Enum.reverse(state.blocks), Enum.reverse([extra | state.pending])])
+  end
+
+  defp push_head_chunk(%{pending_n: n} = state, data, total, tail)
+       when n + 1 >= @head_chunk_flush do
+    block = IO.iodata_to_binary(Enum.reverse([data | state.pending]))
+    %{state | blocks: [block | state.blocks], pending: [], pending_n: 0, total: total, tail: tail}
+  end
+
+  defp push_head_chunk(state, data, total, tail) do
+    %{
+      state
+      | pending: [data | state.pending],
+        pending_n: state.pending_n + 1,
+        total: total,
+        tail: tail
+    }
+  end
+
+  defp tail_bytes(bin, n) when byte_size(bin) <= n, do: bin
+  defp tail_bytes(bin, n), do: binary_part(bin, byte_size(bin) - n, n)
+
+  defp validate_upgrade(head, key) do
+    case String.split(head, "\r\n") do
+      [status_line | header_lines] ->
+        with :ok <- parse_status(status_line),
+             {:ok, headers} <- parse_headers(header_lines) do
+          check_upgrade_headers(headers, key)
+        end
+
+      _other ->
+        {:error, @bad_upgrade}
+    end
+  end
+
+  defp parse_status(<<"HTTP/1.", version, " ", code::binary-size(3), rest::binary>>)
+       when version in [?0, ?1] and (rest == "" or binary_part(rest, 0, 1) == " ") do
+    if :binary.match(rest, ["\r", "\n", <<0>>]) == :nomatch,
+      do: parse_status_code(version, code),
+      else: {:error, @bad_upgrade}
+  end
+
+  defp parse_status(_line), do: {:error, @bad_upgrade}
+
+  defp parse_status_code(?1, "101"), do: :ok
+  defp parse_status_code(?0, "101"), do: {:error, @bad_upgrade}
+
+  defp parse_status_code(_version, code) do
+    case Integer.parse(code) do
+      {status, ""} when status in 100..599 -> {:error, "the upgrade got HTTP #{status}"}
+      _other -> {:error, @bad_upgrade}
+    end
+  end
+
+  defp parse_headers(lines) do
+    Enum.reduce_while(lines, {:ok, %{}}, fn line, {:ok, acc} ->
+      case parse_header(line) do
+        {:keep, key, val} -> {:cont, {:ok, Map.update(acc, key, [val], &[val | &1])}}
+        :ignore -> {:cont, {:ok, acc}}
+        :error -> {:halt, {:error, @bad_upgrade}}
+      end
+    end)
+  end
+
+  defp parse_header(line) do
+    with [name, value] when name != "" <- String.split(line, ":", parts: 2),
+         true <- valid_header_name?(name),
+         :nomatch <- :binary.match(value, ["\r", "\n", <<0>>]) do
+      key = String.downcase(name, :ascii)
+      if key in @upgrade_headers, do: {:keep, key, trim_ows(value)}, else: :ignore
+    else
+      _other -> :error
+    end
+  end
+
+  defp valid_header_name?(<<c, rest::binary>>) when tchar?(c), do: valid_header_name_rest?(rest)
+  defp valid_header_name?(_other), do: false
+
+  defp valid_header_name_rest?(<<>>), do: true
+
+  defp valid_header_name_rest?(<<c, rest::binary>>) when tchar?(c),
+    do: valid_header_name_rest?(rest)
+
+  defp valid_header_name_rest?(_other), do: false
+
+  defp trim_ows(bin), do: bin |> trim_leading_ows() |> trim_trailing_ows()
+
+  defp trim_leading_ows(<<c, rest::binary>>) when c in [?\s, ?\t], do: trim_leading_ows(rest)
+  defp trim_leading_ows(bin), do: bin
+
+  defp trim_trailing_ows(<<>>), do: <<>>
+
+  defp trim_trailing_ows(bin) do
+    last = byte_size(bin) - 1
+
+    if :binary.at(bin, last) in [?\s, ?\t],
+      do: trim_trailing_ows(binary_part(bin, 0, last)),
+      else: bin
+  end
+
+  defp check_upgrade_headers(headers, key) do
+    expected_accept = Base.encode64(:crypto.hash(:sha, key <> @ws_guid))
+
+    upgrade_ok? =
+      case Map.get(headers, "upgrade") do
+        [val] -> String.downcase(val, :ascii) == "websocket"
+        _other -> false
+      end
+
+    connection_ok? = has_token?(Map.get(headers, "connection", []), "upgrade")
+    accept_ok? = Map.get(headers, "sec-websocket-accept") == [expected_accept]
+
+    no_unrequested? =
+      not Map.has_key?(headers, "sec-websocket-extensions") and
+        not Map.has_key?(headers, "sec-websocket-protocol")
+
+    if upgrade_ok? and connection_ok? and accept_ok? and no_unrequested?,
+      do: :ok,
+      else: {:error, @bad_upgrade}
+  end
+
+  defp has_token?(values, target) do
+    Enum.any?(values, fn value ->
+      value
+      |> String.split(",")
+      |> Enum.any?(fn part -> part |> trim_ows() |> String.downcase(:ascii) == target end)
+    end)
+  end
+
+  defp handshake(socket, early, token, deadline, timeout) do
     reader = Reader.new(Reader.handshake_max_frame())
 
     with {:ok, reader, queue} <- early(reader, early),
          {:ok, nonce, reader, queue} <- challenge(socket, reader, queue, deadline, timeout),
+         :ok <- check_deadline(deadline, timeout),
          :ok <- send_frame(socket, hello(nonce, token), timeout),
          {:ok, reader, queue} <- welcome(socket, reader, queue, deadline, timeout),
-         :ok <- settle(queue) do
-      {:ok, {ws, Reader.set_max_frame(reader, Frame.max_server_frame())}}
+         :ok <- settle(queue),
+         :ok <- check_deadline(deadline, timeout) do
+      {:ok, Reader.set_max_frame(reader, Frame.max_server_frame())}
     end
   end
 
@@ -260,7 +432,7 @@ defmodule Helyx.Client.Wire do
   defp recv_next(socket, reader, deadline, timeout, wait) do
     case :gen_tcp.recv(socket, 0, wait) do
       {:ok, data} -> next_read(socket, reader, data, deadline, timeout)
-      {:error, reason} -> {:error, error_text(%Mint.TransportError{reason: reason}, timeout)}
+      {:error, reason} -> {:error, tcp_error_text(reason, timeout)}
     end
   end
 
@@ -336,12 +508,18 @@ defmodule Helyx.Client.Wire do
 
     case :gen_tcp.send(socket, bytes) do
       :ok -> :ok
-      {:error, reason} -> {:error, error_text(%Mint.TransportError{reason: reason}, timeout)}
+      {:error, reason} -> {:error, tcp_error_text(reason, timeout)}
     end
   end
 
-  # Re-check remaining time before each read so buffered bytes cannot exceed the deadline.
+  # Re-check remaining time before each read and after buffered steps so work cannot bypass the deadline.
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
+  defp check_deadline(deadline, timeout) do
+    if left(deadline) == 0,
+      do: {:error, "no welcome from the server in #{timeout} ms"},
+      else: :ok
+  end
 
   defp host(ip) when tuple_size(ip) == 4, do: ip |> :inet.ntoa() |> to_string()
   defp host(ip), do: "[" <> (ip |> :inet.ntoa() |> to_string()) <> "]"
@@ -349,15 +527,7 @@ defmodule Helyx.Client.Wire do
   defp close_text(nil), do: "the server closed the connection"
   defp close_text(code), do: "the server closed the connection with #{code}"
 
-  defp error_text(%Mint.TransportError{reason: :timeout}, timeout),
-    do: "no welcome from the server in #{timeout} ms"
-
-  defp error_text(%Mint.TransportError{reason: :closed}, _timeout),
-    do: "the server closed the connection"
-
-  defp error_text(%Mint.TransportError{reason: reason}, _timeout),
-    do: to_string(:inet.format_error(reason))
-
-  defp error_text(_error, _timeout),
-    do: "the reply to the upgrade is not a WebSocket upgrade"
+  defp tcp_error_text(:timeout, timeout), do: "no welcome from the server in #{timeout} ms"
+  defp tcp_error_text(:closed, _timeout), do: "the server closed the connection"
+  defp tcp_error_text(reason, _timeout), do: to_string(:inet.format_error(reason))
 end
