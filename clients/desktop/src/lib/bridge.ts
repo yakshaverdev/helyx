@@ -175,13 +175,12 @@ export interface RawProvider {
 
 export interface RawModelInfo {
   id: string;
-  displayName?: string | null;
-  billing?: string | null;
-  contextWindow?: number | null;
-  effortLevels?: string[] | null;
-  defaultEffort?: string | null;
-  /** The model is of an earlier generation. A server that does not know sends nothing. */
-  legacy?: boolean | null;
+  displayName: string;
+  billing: "subscription" | "api" | "unknown";
+  contextWindow: number | null;
+  effortLevels: string[];
+  defaultEffort: string | null;
+  legacy: boolean;
 }
 
 interface RawMessage {
@@ -319,12 +318,11 @@ function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> 
   const out: Record<string, ModelInfo> = {};
   for (const info of raw) {
     out[info.id] = {
-      name: info.displayName ?? undefined,
+      name: info.displayName,
       context_window: info.contextWindow ?? undefined,
-      efforts: info.effortLevels?.length ? info.effortLevels : undefined,
+      efforts: info.effortLevels.length > 0 ? info.effortLevels : undefined,
       default_effort: info.defaultEffort ?? undefined,
-      // With no flag from the server, `lib/models.ts` decides from the model ids.
-      ...(info.legacy == null ? {} : { legacy: Boolean(info.legacy) }),
+      legacy: info.legacy,
     };
   }
   return out;
@@ -333,7 +331,7 @@ function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> 
 function mapProvider(p: RawProvider): Provider {
   const billingByModel = new Map<string, string>();
   for (const info of p.modelInfo ?? []) {
-    if (info.billing?.trim()) billingByModel.set(info.id, info.billing);
+    billingByModel.set(info.id, info.billing);
   }
   const hasBilling = !!p.billing?.trim() || billingByModel.size > 0;
   const billing = hasBilling

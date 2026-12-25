@@ -11,9 +11,4 @@ defmodule Helyx.Voice.Transcriber do
   @doc "Transcribes `audio` and returns the text."
   @callback transcribe(audio :: binary(), opts :: keyword()) ::
               {:ok, String.t()} | {:error, term()}
-
-  @doc "Tells if the backend can run on this machine now."
-  @callback available?() :: boolean()
-
-  @optional_callbacks available?: 0
 end

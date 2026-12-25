@@ -10,9 +10,4 @@ defmodule Helyx.Voice.Synthesizer do
   @doc "Synthesizes `text` and returns the audio and its MIME type."
   @callback synthesize(text :: String.t(), opts :: keyword()) ::
               {:ok, %{audio: binary(), mime: String.t()}} | {:error, term()}
-
-  @doc "Tells if the backend can run on this machine now."
-  @callback available?() :: boolean()
-
-  @optional_callbacks available?: 0
 end

@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   OP_TIMEOUT_MARGIN_MS, OP_TIMEOUT_MS, createClientMemory, createTauriBridge,
-  mapMenuId, mapSnapshot, observeTurn, type RawAppSnapshot,
+  mapMenuId, mapSnapshot, observeTurn, type RawAppSnapshot, type RawModelInfo,
 } from "../lib/bridge";
 import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
@@ -125,30 +125,38 @@ describe("mapSnapshot", () => {
   });
 
   it("maps provider metadata, modelInfo, effortLevels, displayName, and legacy", () => {
+    const mi = (over: Partial<RawModelInfo> & { id: string }): RawModelInfo => ({
+      displayName: over.id,
+      billing: "unknown",
+      contextWindow: null,
+      effortLevels: [],
+      defaultEffort: null,
+      legacy: false,
+      ...over,
+    });
     expect(map().providers[0]).toEqual({ id: "kestrel", name: undefined, harness: true, available: true, models: ["large-4"], model_info: undefined, billing: undefined, limit: undefined });
-    const info = { id: "large-4", displayName: "Kestrel Large 4", contextWindow: 400_000, effortLevels: ["Low", "High"] };
-    const expected = { "large-4": { name: "Kestrel Large 4", context_window: 400_000, efforts: ["Low", "High"] } };
+    const info = mi({ id: "large-4", displayName: "Kestrel Large 4", contextWindow: 400_000, effortLevels: ["Low", "High"] });
+    const expected = { "large-4": { name: "Kestrel Large 4", context_window: 400_000, efforts: ["Low", "High"], legacy: false } };
     const base = { name: "Kestrel", billing: "Subscription", limit: { text: "62%", reached: false } };
     const mapped = map({ providers: [prov({ ...base, modelInfo: [info] })] }).providers[0];
     expect(mapped.model_info).toEqual(expected);
     expect(mapped).toMatchObject(base);
-    expect(map({ providers: [prov({ ...base, modelInfo: [{ id: "large-4", effortLevels: [] }] })] }).providers[0].model_info?.["large-4"].efforts).toBeUndefined();
+    expect(map({ providers: [prov({ ...base, modelInfo: [mi({ id: "large-4", effortLevels: [] })] })] }).providers[0].model_info?.["large-4"].efforts).toBeUndefined();
 
     const legacyInfo = map({
-      providers: [prov({ models: ["large-4", "large-3", "small-4"], modelInfo: [{ id: "large-4", displayName: "Kestrel Large 4", legacy: false }, { id: "large-3", displayName: "Kestrel Large 3", legacy: true }, { id: "small-4", displayName: "Kestrel Small 4", legacy: null }] })],
+      providers: [prov({ models: ["large-4", "large-3"], modelInfo: [mi({ id: "large-4", displayName: "Kestrel Large 4", legacy: false }), mi({ id: "large-3", displayName: "Kestrel Large 3", legacy: true })] })],
     }).providers[0].model_info!;
     expect(legacyInfo["large-4"]).toMatchObject({ name: "Kestrel Large 4", legacy: false });
     expect(legacyInfo["large-3"]).toMatchObject({ name: "Kestrel Large 3", legacy: true });
-    expect([legacyInfo["small-4"].name, "legacy" in legacyInfo["small-4"]]).toEqual(["Kestrel Small 4", false]);
 
     // Wire billing strings normalize to user labels; partial or mixed model billing falls back to Managed by provider.
     const billingCases = map({
       providers: [
-        prov({ id: "claude-code", harness: true, models: ["m1"], modelInfo: [{ id: "m1", billing: "unknown" }] }),
-        prov({ id: "openai", harness: false, models: ["m1"], modelInfo: [{ id: "m1", billing: "api" }] }),
-        prov({ id: "plan", harness: true, models: ["m1"], modelInfo: [{ id: "m1", billing: "subscription" }] }),
-        prov({ id: "partial", harness: true, models: ["m1", "m2"], modelInfo: [{ id: "m1", billing: "subscription" }] }),
-        prov({ id: "mixed", harness: true, models: ["m1", "m2"], modelInfo: [{ id: "m1", billing: "subscription" }, { id: "m2", billing: "api" }] }),
+        prov({ id: "claude-code", harness: true, models: ["m1"], modelInfo: [mi({ id: "m1", billing: "unknown" })] }),
+        prov({ id: "openai", harness: false, models: ["m1"], modelInfo: [mi({ id: "m1", billing: "api" })] }),
+        prov({ id: "plan", harness: true, models: ["m1"], modelInfo: [mi({ id: "m1", billing: "subscription" })] }),
+        prov({ id: "partial", harness: true, models: ["m1", "m2"], modelInfo: [mi({ id: "m1", billing: "subscription" })] }),
+        prov({ id: "mixed", harness: true, models: ["m1", "m2"], modelInfo: [mi({ id: "m1", billing: "subscription" }), mi({ id: "m2", billing: "api" })] }),
       ],
     }).providers.map((p) => [p.id, p.billing]);
     expect(billingCases).toEqual([
@@ -195,7 +203,7 @@ describe("mapSnapshot", () => {
     const mapped = map({
       activeServer: { kind: "paired", name: "vps", address: "100.64.0.2:4443" },
       initialCwd: "/Users/dev/code/local-only",
-      providers: [prov({ modelInfo: [{ id: "large-4", displayName: "Kestrel Large 4", effortLevels: ["low", "medium", "high", "max"], defaultEffort: "medium" }] })],
+      providers: [prov({ modelInfo: [{ id: "large-4", displayName: "Kestrel Large 4", billing: "unknown", contextWindow: null, effortLevels: ["low", "medium", "high", "max"], defaultEffort: "medium", legacy: false }] })],
       worktrees: [{ path: "/srv/my-worktree-tool", branch: "main", dirty: 0 }, { path: "/srv/app/.worktrees/fix", branch: "helyx/fix", dirty: 0 }],
       records: [rec("r1", { project: "my-worktree-tool", title: "Main", cwd: "/srv/my-worktree-tool", parent: null }), rec("r2", { project: "app", title: "WT", cwd: "/srv/app/.worktrees/fix", activeAt: 2, parent: null })],
     }, ["/Users/dev/local-folder"]);
