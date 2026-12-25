@@ -168,7 +168,7 @@ defmodule Helyx.Session.StreamEventsTest do
     assert [%{cut: ^cut}] = of_type(ev_cut, :resume_id)
     assert stop_reason(ev_cut) == :end_turn
 
-    for model <- ["id257", "id0", "raw_id", "big_cut", "neg_cut"] do
+    for model <- ["id257", "id0", "raw_id", "neg_cut"] do
       err = turn_error(harness_turn(core, model))
       assert err =~ "{:bad_stream_event, {:resume_id, ", "#{model}: #{inspect(err)}"
     end

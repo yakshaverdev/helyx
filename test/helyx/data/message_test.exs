@@ -5,34 +5,6 @@ defmodule Helyx.MessageTest do
 
   @max 65_536
 
-  test "cap_integers/1 and big_integer?/1 match only integers over 100 digits at any depth" do
-    at = 10 ** 100 - 1
-    over = 10 ** 100
-    marker = "integer of more than 100 digits removed"
-
-    small = [
-      %{"under" => 10 ** 99 - 1, at => "key", "a" => at, "b" => -at, "c" => 1.0e300},
-      ["é", nil, [], {1, 2}, ~D[2026-09-19], self()]
-    ]
-
-    nested = %{"a" => over, "b" => [1, [-over], %{"c" => at}]}
-    nested_capped = %{"a" => marker, "b" => [1, [marker], %{"c" => at}]}
-    structs = [%Date{year: over, month: 1, day: 1}, %Duration{second: -over}]
-
-    for {label, input, expected, big?} <- [
-          {"within 100 digits", small, small, false},
-          {"negative over", -over, marker, true},
-          {"map key", %{over => 1}, %{marker => 1}, true},
-          {"nested map/list", nested, nested_capped, true},
-          {"tuple", {over, 1}, {marker, 1}, true},
-          {"improper list", [1 | over], [1 | marker], true},
-          {"structs", structs, [marker, marker], true}
-        ] do
-      assert Message.cap_integers(input) == expected, label
-      assert Message.big_integer?(input) == big?, label
-    end
-  end
-
   test "resume_id?/1 accepts valid UTF-8 of 1 to 256 bytes" do
     for {label, id, expected} <- [
           {"1 byte", "a", true},

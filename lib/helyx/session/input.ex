@@ -178,7 +178,7 @@ defmodule Helyx.Session.Input do
   def tools_option(nil), do: {:ok, nil}
 
   def tools_option(names) when is_list(names) do
-    if not List.improper?(names) and Enum.all?(names, &(is_binary(&1) and String.valid?(&1))),
+    if Enum.all?(names, &(is_binary(&1) and String.valid?(&1))),
       do: {:ok, names},
       else: {:error, :invalid_tools}
   end
@@ -194,7 +194,7 @@ defmodule Helyx.Session.Input do
   def exclude_tools(opts) do
     case Keyword.get(opts, :exclude_tools, []) do
       list when is_list(list) ->
-        if not List.improper?(list) and Enum.all?(list, &(is_binary(&1) and String.valid?(&1))),
+        if Enum.all?(list, &(is_binary(&1) and String.valid?(&1))),
           do: {:ok, list},
           else: {:error, :invalid_tools}
 
@@ -295,59 +295,45 @@ defmodule Helyx.Session.Input do
   @spec json_object(term(), pos_integer(), pos_integer() | :infinity) :: :ok | :error
   def json_object(value, max, max_depth \\ :infinity)
 
-  def json_object(value, max, max_depth) when is_map(value) do
-    case size(value, max, 0, max_depth) do
-      left when is_integer(left) and left >= 0 -> :ok
-      _error_or_past -> :error
+  def json_object(value, max, max_depth) when is_map(value) and not is_struct(value) do
+    # External term size is at most ~3x JSON size for valid JSON; short-circuit huge inputs before walking.
+    with true <- :erlang.external_size(value) <= 4 * max + 32,
+         true <- json_value?(value, 0, max_depth),
+         {:ok, bytes} <- Message.encoded_size(value),
+         true <- bytes <= max do
+      :ok
+    else
+      _ -> :error
     end
   end
 
   def json_object(_value, _max, _max_depth), do: :error
 
-  defp size(_value, left, _depth, _max_depth) when left < 0, do: :error
-  defp size(value, _left, _depth, _max_depth) when is_struct(value), do: :error
+  @integer_limit 10 ** Helyx.JSON.max_integer_digits()
+  @integer_floor -@integer_limit
 
-  # Short-circuit before scanning or encoding strings already over the remaining budget.
-  defp size(value, left, _depth, _max_depth) when is_binary(value) do
-    if byte_size(value) + 2 <= left and String.valid?(value),
-      do: left - byte_size(JSON.encode!(value)),
-      else: :error
+  @doc false
+  def json_value?(v, _depth, _max) when is_binary(v), do: String.valid?(v)
+
+  def json_value?(v, _depth, _max) when is_integer(v),
+    do: v < @integer_limit and v > @integer_floor
+
+  def json_value?(v, _depth, _max) when is_float(v) or is_boolean(v) or is_nil(v), do: true
+  def json_value?(_v, depth, max) when is_integer(max) and depth >= max, do: false
+  def json_value?(v, depth, max) when is_list(v), do: json_list?(v, depth + 1, max)
+
+  def json_value?(v, depth, max) when is_map(v) and not is_struct(v) do
+    Enum.all?(v, fn {k, val} ->
+      is_binary(k) and String.valid?(k) and json_value?(val, depth + 1, max)
+    end)
   end
 
-  # Reject big integers before encoding (quadratic in digit count).
-  defp size(value, left, _depth, _max_depth)
-       when is_number(value) or is_boolean(value) or is_nil(value),
-       do:
-         if(Message.big_integer?(value), do: :error, else: left - byte_size(JSON.encode!(value)))
+  def json_value?(_v, _depth, _max), do: false
 
-  defp size(_value, _left, depth, max_depth) when is_integer(max_depth) and depth >= max_depth,
-    do: :error
+  defp json_list?([], _depth, _max), do: true
 
-  defp size(value, left, depth, max_depth) when is_list(value),
-    do: items(value, left - 2, 0, depth + 1, max_depth)
+  defp json_list?([head | tail], depth, max),
+    do: json_value?(head, depth, max) and json_list?(tail, depth, max)
 
-  defp size(value, left, depth, max_depth) when is_map(value),
-    do: pairs(:maps.next(:maps.iterator(value)), left - 2, 0, depth + 1, max_depth)
-
-  defp size(_value, _left, _depth, _max_depth), do: :error
-
-  defp items([], left, _comma, _depth, _max_depth), do: left
-
-  defp items([value | rest], left, comma, depth, max_depth) do
-    with left when is_integer(left) <- size(value, left - comma, depth, max_depth),
-         do: items(rest, left, 1, depth, max_depth)
-  end
-
-  defp items(_improper_tail, _left, _comma, _depth, _max_depth), do: :error
-
-  # Stream map via iterator to avoid allocating a pair list.
-  defp pairs(:none, left, _comma, _depth, _max_depth), do: left
-
-  defp pairs({key, value, next}, left, comma, depth, max_depth) when is_binary(key) do
-    with left when is_integer(left) <- size(key, left - comma - 1, depth, max_depth),
-         left when is_integer(left) <- size(value, left, depth, max_depth),
-         do: pairs(:maps.next(next), left, 1, depth, max_depth)
-  end
-
-  defp pairs(_pair, _left, _comma, _depth, _max_depth), do: :error
+  defp json_list?(_improper, _depth, _max), do: false
 end

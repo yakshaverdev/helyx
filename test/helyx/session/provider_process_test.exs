@@ -17,12 +17,10 @@ defmodule Helyx.Session.ProviderProcessTest do
   @bad_contexts Enum.flat_map(
                   [
                     model_context: ~w(
-                      nil_build bad_build forged_build bad_system
-                      raw_system bad_messages_build improper_build improper_tools_build
+                      nil_build bad_build bad_system raw_system bad_messages_build
                     ),
                     compaction: ~w(
-                      nil_compact bad_compact forged_compact bad_system_compact
-                      raw_system_compact bad_messages improper_compact improper_tools_compact
+                      nil_compact bad_compact bad_system_compact raw_system_compact bad_messages
                     )
                   ],
                   fn {kind, prompts} -> Enum.map(prompts, &{&1, kind}) end

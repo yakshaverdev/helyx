@@ -153,8 +153,6 @@ defmodule Helyx.Tool do
   """
   @spec unhold([term()]) :: :ok
   def unhold(handles) when is_list(handles) do
-    # An improper list fails here, in the caller, and not in the hands.
-    false = List.improper?(handles)
     GenServer.call(Process.get(:helyx_hands), {:unhold, handles}, :infinity)
   end
 
@@ -336,9 +334,8 @@ defmodule Helyx.Tool do
   def activate(names) do
     context()
 
-    unless is_list(names) and not List.improper?(names) and length(names) <= 1_024 and
-             Enum.all?(names, &is_binary/1),
-           do: raise(ArgumentError, "activate/1 takes a list of at most 1,024 names")
+    unless is_list(names) and length(names) <= 1_024 and Enum.all?(names, &is_binary/1),
+      do: raise(ArgumentError, "activate/1 takes a list of at most 1,024 names")
 
     GenServer.call(Process.get(:helyx_session), {:activate, names}, :infinity)
   end

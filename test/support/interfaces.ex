@@ -328,33 +328,6 @@ defmodule Helyx.Test.Provider do
   def stream("bg." <> gate, %Helyx.Context{messages: messages}, _opts),
     do: steer_after(messages, [call("1", "background", %{"gate" => gate}), @tool_use])
 
-  # Six calls: an integer of 400,000 digits nested in the arguments, a good
-  # call whose struct has one more key with the large integer, the largest
-  # permitted integer (100 digits), a good call, the large integer as a map key, and the large integer in a struct
-  # that JSON encodes. After the results, one more key of the `:done` map
-  # holds the large integer.
-  def stream("big_int", %Helyx.Context{messages: messages}, _opts) do
-    huge = huge()
-
-    if last_result?(messages) do
-      [text, {:done, done}] = echo_results(messages)
-
-      {:ok,
-       [text, {:done, Map.put(%{done | usage: %Helyx.Usage{input: 2, output: 3}}, :extra, huge)}]}
-    else
-      {:ok,
-       [
-         call("c1", "upcase", %{"text" => "one", "n" => [%{"deep" => -huge}]}),
-         {:tool_call, Map.put(elem(call("c2", "upcase", %{"text" => "two"}), 1), :extra, huge)},
-         call("c3", "upcase", %{"text" => "three", "n" => 10 ** 100 - 1}),
-         call("c4", "upcase", %{"text" => "four"}),
-         call("c5", "upcase", %{"text" => "five", huge => 1}),
-         call("c6", "upcase", %{"text" => "six", "d" => %Date{year: huge, month: 1, day: 1}}),
-         @tool_use
-       ]}
-    end
-  end
-
   def stream("gate." <> gate, _context, _opts),
     do: {:ok, Helyx.Test.Gate.stream([:gate | Map.fetch!(@fixed, "ok")], gate)}
 
@@ -705,8 +678,6 @@ defmodule Helyx.Test.Tool.Hold do
     {:ok, "held"}
   end
 
-  # The improper list of `:improper` is on purpose.
-  @dialyzer {:nowarn_function, release: 3}
   @impl true
   def release(handles, mode, _deadline) do
     Helyx.Test.Released.report(handles, mode)
@@ -717,7 +688,6 @@ defmodule Helyx.Test.Tool.Hold do
       :raise in handles -> raise "release failed"
       :exit in handles -> exit(:release_failed)
       :bad in handles -> [:not_given]
-      :improper in handles -> [:improper | :tail]
       true -> Enum.filter(handles, &kept?/1)
     end
   end
@@ -834,7 +804,6 @@ defmodule Helyx.Test.Connected do
     "id257" => [{:resume_id, "a" <> String.duplicate("é", 128), 0}],
     "id0" => [{:resume_id, "", 0}],
     "raw_id" => [{:resume_id, <<255>>, 0}],
-    "big_cut" => [{:resume_id, "a", Integer.pow(10, 100)}],
     "max_cut" => [{:resume_id, "a", Integer.pow(10, 100) - 1}],
     "neg_cut" => [{:resume_id, "a", -1}],
     "compaction" => [{:compaction, 5, nil}],
@@ -1165,17 +1134,11 @@ defmodule Helyx.Test.PrepareContext do
       "raise_prepare" -> raise "prepare failed"
       "nil_build" -> nil
       "bad_build" -> Map.from_struct(context)
-      "forged_build" -> Map.delete(context, :system)
       "bad_system" -> %{context | system: :prepared}
       "bad_messages_build" -> %{context | messages: nil}
-      text when text in ["improper_build", "improper_tools_build"] -> improper(text, context)
       _ -> %{context | system: "prepared"}
     end
   end
-
-  # `++` makes the improper list: Dialyzer rejects a literal one.
-  defp improper("improper_build", context), do: %{context | messages: context.messages ++ :tail}
-  defp improper("improper_tools_build", context), do: %{context | tools: [:tool] ++ :tail}
 
   defp block(opts) do
     ctl = Process.whereis(Helyx.Test.Connected.controller(opts[:core]))
@@ -1200,10 +1163,7 @@ defmodule Helyx.Test.PrepareCompaction do
     case context.messages |> List.last() |> Helyx.Message.text() do
       "nil_compact" -> nil
       "bad_compact" -> Map.from_struct(context)
-      "forged_compact" -> Map.delete(context, :system)
       "bad_messages" -> %{context | messages: nil}
-      "improper_compact" -> %{context | messages: context.messages ++ :tail}
-      "improper_tools_compact" -> %{context | tools: [:tool] ++ :tail}
       text -> system(text, context)
     end
   end

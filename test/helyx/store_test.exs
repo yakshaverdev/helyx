@@ -214,7 +214,7 @@ defmodule Helyx.StoreTest do
       :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [null_id])
       assert {:ok, []} = Store.list_entries(store, session_id: null_id)
 
-      # Corrupt tools and oversized (>310-digit) entry integers fail closed on load_session.
+      # Corrupt tools and oversized (>100-digit) entry integers fail closed on load_session.
       :ok = Store.execute(store, "UPDATE sessions SET tools = ?1 WHERE id = ?2", ["{bad", id])
       assert {:error, {:invalid_entry, _}} = Store.load_session(store, id, "/repo")
 
@@ -222,7 +222,7 @@ defmodule Helyx.StoreTest do
       {:ok, [entry]} = Store.list_entries(store, session_id: big_int_id)
       base_json = JSON.encode!(entry.payload)
 
-      # Preserve all valid message fields: 310-digit extra integer loads; 311-digit fails decode.
+      # Preserve all valid message fields: 100-digit extra integer loads; 101-digit fails decode.
       with_int = fn digits ->
         String.replace_suffix(base_json, "}", ~s(,"n":#{String.duplicate("9", digits)}}))
       end
@@ -231,7 +231,7 @@ defmodule Helyx.StoreTest do
         Store.execute(
           store,
           "UPDATE session_entries SET payload = ?1 WHERE session_id = ?2",
-          [with_int.(310), big_int_id]
+          [with_int.(100), big_int_id]
         )
 
       assert {:ok, _} = Store.load_session(store, big_int_id, "/repo")
@@ -240,7 +240,7 @@ defmodule Helyx.StoreTest do
         Store.execute(
           store,
           "UPDATE session_entries SET payload = ?1 WHERE session_id = ?2",
-          [with_int.(311), big_int_id]
+          [with_int.(101), big_int_id]
         )
 
       assert {:error, {:invalid_entry, "entry payload is not a JSON object"}} =

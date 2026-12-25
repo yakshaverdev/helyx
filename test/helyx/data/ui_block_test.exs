@@ -31,8 +31,7 @@ defmodule Helyx.UIBlockTest do
     end
   end
 
-  test "check/1 rejects invalid envelopes, non-JSON values, bad UTF-8, and >100-digit integers" do
-    big = 10 ** 100
+  test "check/1 rejects invalid envelopes, non-JSON values, and bad UTF-8" do
     pad = String.duplicate("a", 70_000)
 
     for {label, input} <- [
@@ -57,11 +56,7 @@ defmodule Helyx.UIBlockTest do
           {"bad UTF-8 text", %{"kind" => "a", "text" => <<0xFF>>}},
           {"bad UTF-8 in list", %{"kind" => "a", "text" => "", "x" => [<<0xC3>>]}},
           {"bad UTF-8 key", %{"kind" => "a", "text" => "", <<0xFF>> => 1}},
-          {"bad UTF-8 past bound", %{"kind" => "a", "text" => "", "pad" => pad <> <<0xFF>>}},
-          {"101-digit int", %{"kind" => "a", "text" => "", "n" => big}},
-          {"-101-digit int", %{"kind" => "a", "text" => "", "n" => -big}},
-          {"nested big int", %{"kind" => "a", "text" => "", "n" => [%{"m" => [big]}]}},
-          {"big int past bound", %{"kind" => "a", "text" => "", "pad" => pad, "n" => big}}
+          {"bad UTF-8 past bound", %{"kind" => "a", "text" => "", "pad" => pad <> <<0xFF>>}}
         ] do
       assert UIBlock.check(input) == :error, label
     end

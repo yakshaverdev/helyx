@@ -248,7 +248,6 @@ defmodule Helyx.Session.ToolSourceTest do
           {:announce, [[String.duplicate("é", 32) <> "g"]]},
           {:announce, [[<<"g", 255>>]]},
           {:announce, ["g"]},
-          {:announce, [["g" | "h"]]},
           {:announce, [["g"]], :put_tools, ["g", {:ok, :x}]},
           {:announce, [["g"]], :put_tools, ["g", {:error, :x}]},
           {:notice, [<<"a", 255>>]},

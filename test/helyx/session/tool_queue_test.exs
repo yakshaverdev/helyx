@@ -11,7 +11,7 @@ defmodule Helyx.Session.ToolQueueTest do
   defp req!(tools, id, opts \\ []) do
     bytes = Keyword.get(opts, :bytes, 10)
     conc? = Keyword.get(opts, :concurrent?, false)
-    {:ok, step} = ToolQueue.request(tools, call(id), bytes, opts[:rejection], conc?)
+    {:ok, step} = ToolQueue.request(tools, call(id), bytes, conc?)
     step
   end
 
@@ -65,7 +65,7 @@ defmodule Helyx.Session.ToolQueueTest do
     assert {ids(runs), waiting(capped)} == {["a9"], ["a10"]}
   end
 
-  test "queue caps (8 running + 16 waiting), rejections, and duplicate open ids" do
+  test "queue caps (8 running + 16 waiting) and duplicate open ids" do
     full = enqueue(for(i <- 1..24, do: "c#{i}"), concurrent?: true)
     assert {map_size(full.running), length(full.waiting)} == {8, 16}
 
@@ -76,14 +76,9 @@ defmodule Helyx.Session.ToolQueueTest do
     assert length(serial.waiting) == 16
     assert {^serial, [{:result, "c18", {:error, "too many" <> _}}]} = req!(serial, "c18")
 
-    assert {rejected, [{:result, "c1", {:error, "tool call not run: bad"}}]} =
-             req!(%ToolQueue{}, "c1", rejection: "bad")
-
-    assert rejected.running == %{}
-
     open = enqueue(["c1", "c2"])
-    assert ToolQueue.request(open, call("c1"), 10, nil, false) == :open
-    assert ToolQueue.request(open, call("c2"), 10, "bad", true) == :open
+    assert ToolQueue.request(open, call("c1"), 10, false) == :open
+    assert ToolQueue.request(open, call("c2"), 10, true) == :open
     {done, _} = res(enqueue(["c1"]), "c1", {:ok, "a"})
     assert {_, [{:run, %ToolCall{id: "c1"}}]} = req!(done, "c1")
   end

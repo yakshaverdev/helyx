@@ -15,9 +15,8 @@ defmodule Helyx.Message do
   for its own wire has neither.
 
   The module also defines the rules of the values in a message and in a
-  turn: the stop reason set, the resume id, the JSON round trip,
-  and the integer limit. It does not check input; its callers are the
-  boundaries.
+  turn: the stop reason set, the resume id, and the JSON round trip.
+  It does not check input; its callers are the boundaries.
   """
 
   defmodule Text do
@@ -177,73 +176,8 @@ defmodule Helyx.Message do
     _ -> :error
   end
 
-  # Cap integer digits before JSON encoding, which is quadratic in digit count.
-  @max_integer_digits 100
-  @integer_limit 10 ** @max_integer_digits
-  # Two comparisons avoid copying large negative integers (unlike abs/1).
-  @integer_floor -@integer_limit
-  @integer_marker "integer of more than #{@max_integer_digits} digits removed"
-
   @max_result_bytes 65_536
   @cut_marker "\n[… cut …]\n"
-
-  @doc """
-  The digit limit of `cap_integers/1`.
-  """
-  @spec max_integer_digits() :: pos_integer()
-  def max_integer_digits, do: @max_integer_digits
-
-  @doc """
-  Replaces every integer of more than #{@max_integer_digits} digits in the
-  value with a short marker string. `big_integer?/1` tells whether the
-  value holds such an integer.
-
-  The walk covers every compound term: maps with their keys (JSON writes an
-  integer key as its digits), lists, tuples, and structs. A struct that holds
-  such an integer in a field becomes the marker as a whole, because a struct
-  with a string in an integer field is not a valid struct; JSON encodes some
-  structs, such as `Date`. A tuple is walked because the error reason of a
-  malformed stream event holds the value, and `inspect/1` makes digit text too.
-
-  Callers apply this before any JSON encode, because the encode time is
-  quadratic in the digits. The walk compares each integer with a constant
-  and never makes digit text, so its time is linear in the size of the value.
-  """
-  @spec cap_integers(term()) :: term()
-  def cap_integers(value)
-      when is_integer(value) and (value >= @integer_limit or value <= @integer_floor),
-      do: @integer_marker
-
-  def cap_integers(%_{} = struct),
-    do: if(big_integer?(struct), do: @integer_marker, else: struct)
-
-  def cap_integers(value) when is_map(value),
-    do: Map.new(value, fn {key, val} -> {cap_integers(key), cap_integers(val)} end)
-
-  def cap_integers(value) when is_tuple(value),
-    do: value |> Tuple.to_list() |> cap_integers() |> List.to_tuple()
-
-  # The head-tail walk never raises on an improper list.
-  def cap_integers([head | tail]), do: [cap_integers(head) | cap_integers(tail)]
-  def cap_integers(value), do: value
-
-  @doc """
-  Tells whether the value holds an integer of more than
-  #{@max_integer_digits} digits, with the walk of `cap_integers/1`. It
-  builds no term, so it suits a value that is rejected as a whole.
-  """
-  @spec big_integer?(term()) :: boolean()
-  def big_integer?(value) when is_integer(value),
-    do: value >= @integer_limit or value <= @integer_floor
-
-  def big_integer?(%_{} = struct), do: big_integer?(Map.from_struct(struct))
-
-  def big_integer?(value) when is_map(value),
-    do: Enum.any?(value, fn {key, val} -> big_integer?(key) or big_integer?(val) end)
-
-  def big_integer?(value) when is_tuple(value), do: big_integer?(Tuple.to_list(value))
-  def big_integer?([head | tail]), do: big_integer?(head) or big_integer?(tail)
-  def big_integer?(_value), do: false
 
   @doc "The byte limit of a tool result text, notice included (`cut_result/1`)."
   @spec max_result_bytes() :: pos_integer()

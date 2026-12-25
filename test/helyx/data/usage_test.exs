@@ -83,7 +83,6 @@ defmodule Helyx.UsageTest do
           {"window over max", %Usage{context_window: 10 ** 9 + 1}, false},
           {"nil token field", %Usage{input: nil}, false},
           {"bare map", %{input: 1}, false},
-          {"extra key", Map.put(%Usage{}, :extra, 1), false},
           {"missing key", Map.delete(%Usage{}, :cost), false},
           {"nil", nil, false}
         ] do

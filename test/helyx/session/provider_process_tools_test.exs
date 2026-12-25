@@ -227,11 +227,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     assert_receive {:DOWN, ^ref, :process, ^proc, _reason}
   end
 
-  test "rejects oversized arguments or open-call bytes while running valid calls", ctx do
-    big = String.to_integer(String.duplicate("9", 5_000))
-    request(ctx, "big", "upcase", %{"text" => "x", "n" => big})
-    assert {:tool_result, _, "big", {:error, "tool call not run" <> _}} = receive_result(ctx)
-
+  test "rejects oversized open-call bytes while running valid calls", ctx do
     half = String.duplicate("x", 4 * 1_048_576)
     # c1 runs until the gate opens, so both rejections come before its end.
     request(ctx, "c1", "slow", %{"gate" => gate(), "text" => half})

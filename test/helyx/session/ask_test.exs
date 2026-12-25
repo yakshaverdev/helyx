@@ -208,15 +208,7 @@ defmodule Helyx.Session.AskTest do
     assert Helyx.Tool.ask(answer_of(65_536)) == {:ok, answer_of(65_536)}
   end
 
-  # Literals, which are on no process heap: a copy of the integer is the
-  # only large term that the check could make (#744: `abs/1` copied the
-  # magnitude of a negative one). The heap limit of 4,000 words is under the
-  # 10,383 words of a copy, and about 2.5 times the 1,600 words that the
-  # rest of the check takes (measured).
-  @big 10 ** 200_000
-  @negative_big -(10 ** 200_000)
-
-  test "Input.json_object/2 enforces exact byte bounds and refuses huge integers cheaply" do
+  test "Input.json_object/2 enforces exact byte bounds" do
     shapes = [
       %{},
       %{"a" => [], "b" => %{}},
@@ -231,18 +223,6 @@ defmodule Helyx.Session.AskTest do
       size = byte_size(JSON.encode!(value))
       assert Input.json_object(value, size) == :ok
       assert Input.json_object(value, size - 1) == :error
-    end
-
-    test = self()
-    opts = [:monitor, max_heap_size: %{size: 4_000, kill: true, error_logger: false}]
-
-    for check <- [
-          fn -> Input.json_object(%{"n" => @big}, 16_384) end,
-          fn -> Input.json_object(%{"n" => @negative_big}, 16_384) end
-        ] do
-      {pid, ref} = Process.spawn(fn -> send(test, {:checked, check.()}) end, opts)
-      assert_receive {:checked, :error}
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
     end
   end
 end

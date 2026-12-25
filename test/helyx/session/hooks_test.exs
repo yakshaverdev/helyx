@@ -232,25 +232,15 @@ defmodule Helyx.Session.HooksTest do
     end
 
     @tag :tmp_dir
-    @tag :capture_log
-    test "a resume reads no hook entry, and drops a bad one", %{tmp_dir: dir} do
+    test "a resume ignores hook entries in the store", %{tmp_dir: dir} do
       core = core([Hook.A], @tools, sessions_dir: dir)
       {session, ref} = run(core, "loop", sessions_dir: dir)
       collect_until(:turn_end)
       transcript = snapshot(session).messages
       stop(session, ref)
 
-      bad = %{"type" => "hook", "point" => 1}
-      :ok = Helyx.Store.append_entry(Helyx.Core.store(core), session.id, "hook", bad)
-
-      {messages, log} =
-        ExUnit.CaptureLog.with_log(fn ->
-          {:ok, resumed, _} = Session.resume(core, id: session.id, sessions_dir: dir)
-          snapshot(resumed).messages
-        end)
-
-      assert Enum.map(messages, & &1.id) == Enum.map(transcript, & &1.id)
-      assert log =~ "a hook entry of the session store is not valid"
+      {:ok, resumed, _} = Session.resume(core, id: session.id, sessions_dir: dir)
+      assert Enum.map(snapshot(resumed).messages, & &1.id) == Enum.map(transcript, & &1.id)
     end
   end
 

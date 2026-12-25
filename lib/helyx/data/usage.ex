@@ -59,8 +59,7 @@ defmodule Helyx.Usage do
   10^15, the cost from 0 to 10^12 USD, the window from 1 to 10^9.
   """
   @spec valid?(term()) :: boolean()
-  # Nine keys: the eight fields and `__struct__`.
-  def valid?(%__MODULE__{cost: cost, cost_kind: kind} = usage) when map_size(usage) == 9 do
+  def valid?(%__MODULE__{cost: cost, cost_kind: kind} = usage) do
     Enum.all?(@token_fields, &tokens?(Map.fetch!(usage, &1))) and
       (usage.context_tokens == nil or tokens?(usage.context_tokens)) and
       (usage.context_window == nil or wire_window?(usage.context_window)) and

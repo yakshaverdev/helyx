@@ -156,7 +156,7 @@ One code path: the choice of the question picker in the TUI.
 | What | Bound | Over the bound | Where |
 | ---- | ----- | -------------- | ----- |
 | one UI block | 65,536 bytes of JSON (`Helyx.Message.max_result_bytes/0`) | cut to `{kind, text, cut: true}`, with the cut text within the bound | `Helyx.UIBlock.check/1`, in every carrier and on load |
-| an integer in any field | 100 digits (`Helyx.Message.max_integer_digits/0`), tested before any encode | not a UI block: the carrier's generic path; dropped on load | `Helyx.UIBlock.check/1` |
+| an integer in any field | 100 digits (`Helyx.JSON.max_integer_digits/0`), tested before any encode | not a UI block: the carrier's generic path; dropped on load | `Helyx.UIBlock.check/1` |
 | `kind` | 1 to 64 bytes of `a`-`z`, `0`-`9`, `_` | not a UI block | `Helyx.UIBlock.check/1` |
 | UI blocks of one tool result | 8, so at most 512 KiB a result | live: a return outside the contract; on load: the blocks past 8 are dropped | `Helyx.Session.Hands.Run`, `Helyx.Store.Codec` |
 | UI blocks held by one turn (`held_results`) | 72 together | a result whose blocks do not fit keeps none | `Helyx.Session.Server.UIBlocks` |

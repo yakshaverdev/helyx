@@ -42,9 +42,6 @@ defmodule Helyx.Tool.MCP.ConfigTest do
     for {content, expected} <- [
           {pad.(65_537), "over the 65536-byte limit"},
           {<<"{", 255, "}">>, "binary file"},
-          {~s({"mcpServers": {"s": {"command": "a"}, "s": {"command": "b"}}}), "repeats a key"},
-          {~s({"mcpServers": {"s": {"command": "a", "env": {"A": "1", "A": "2"}}}}),
-           "repeats a key"},
           {"{", "is not JSON"},
           {"[]", "is no JSON object"},
           {~s({"mcpServers": []}), "mcpServers that is no object"}

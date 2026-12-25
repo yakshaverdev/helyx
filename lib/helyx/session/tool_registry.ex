@@ -92,7 +92,7 @@ defmodule Helyx.Session.ToolRegistry do
   end
 
   defp group_names?(groups) do
-    is_list(groups) and not List.improper?(groups) and
+    is_list(groups) and
       Enum.all?(
         groups,
         &(is_binary(&1) and byte_size(&1) in 1..@max_group_bytes and String.valid?(&1))
@@ -129,17 +129,13 @@ defmodule Helyx.Session.ToolRegistry do
     do: {:ok, set(registry, key, {:error, cap(text)}, []), []}
 
   defp put_group(registry, {_source, group} = key, {:ok, entries}) when is_list(entries) do
-    if List.improper?(entries) do
-      :error
-    else
-      {kept, rejected} = check(entries, taken(registry, key), [], [])
+    {kept, rejected} = check(entries, taken(registry, key), [], [])
 
-      if length(kept) + others(registry, key) > @max_entries do
-        text = "the session holds at most #{@max_entries} source tools"
-        {:ok, set(registry, key, {:error, text}, []), [cap("tool group #{group}: " <> text)]}
-      else
-        {:ok, set(registry, key, :ready, kept), rejected(group, rejected)}
-      end
+    if length(kept) + others(registry, key) > @max_entries do
+      text = "the session holds at most #{@max_entries} source tools"
+      {:ok, set(registry, key, {:error, text}, []), [cap("tool group #{group}: " <> text)]}
+    else
+      {:ok, set(registry, key, :ready, kept), rejected(group, rejected)}
     end
   end
 
