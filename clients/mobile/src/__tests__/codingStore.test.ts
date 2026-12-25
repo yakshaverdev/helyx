@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MOCK_LINK, MockServer } from "../lib/mock";
+import { MOCK_LINK, createFakeMobileBridge } from "./fakeTransport";
 import type { KeyValue } from "../lib/secureStorage";
 import { Store } from "../lib/store";
 import { EMPTY_SNAPSHOT, type DiffScope, type Snapshot } from "../lib/types";
@@ -28,7 +28,7 @@ const diffChanges = (scope: DiffScope, diff: string, path: string, added = 1) =>
 });
 
 async function connected() {
-  const bridge = new MockServer({ now: () => Math.floor(Date.now() / 1000), pace: 1 });
+  const bridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
   let emitSnapshot: ((s: Snapshot) => void) | null = null;
   const origListen = bridge.addSnapshotListener.bind(bridge);
   vi.spyOn(bridge, "addSnapshotListener").mockImplementation((listener) => {

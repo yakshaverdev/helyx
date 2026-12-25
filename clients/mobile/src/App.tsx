@@ -1,6 +1,6 @@
-// The root of the companion: fonts, the store over the bridge (the native
-// Rust module, or the mock server when it is not compiled in), the theme,
-// deep links, and the stack of the shell.
+// The root of the companion: fonts, the store over the native `HelyxFfi`
+// tunnel + `clients/shared/wire/` (`WireClient`), the theme, deep links,
+// and the stack of the shell.
 
 import { HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold, useFonts } from "@expo-google-fonts/hanken-grotesk";
 import { DarkTheme, DefaultTheme, NavigationContainer, createNavigationContainerRef, type Theme as NavTheme } from "@react-navigation/native";
@@ -12,11 +12,9 @@ import { useEffect, useMemo, useRef } from "react";
 import { Alert, AppState, Platform, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
-import { onThreadTap, registrationPayload, requestPushToken, threadIdOf } from "./lib/push";
 import { nativeBridge } from "../modules/helyx-ffi";
-import { resolveBridge } from "./lib/bridge";
-import { createMockBridge } from "./lib/mock";
 import { parsePairLink } from "./lib/pairing";
+import { onThreadTap, registrationPayload, requestPushToken, threadIdOf } from "./lib/push";
 import { secureStorage } from "./lib/secureStorage";
 import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { bootCodingAgent, PRODUCTS } from "./products/coding_agent";
@@ -26,16 +24,28 @@ import type { RootStack } from "./shell/navigation";
 import { PairingScreen } from "./shell/PairingScreen";
 import { ThreadScreen } from "./shell/ThreadScreen";
 import { ThreadsScreen } from "./shell/ThreadsScreen";
+import { T } from "./shell/ui";
 import { ThemeProvider, useTheme } from "./theme/ThemeProvider";
 
 const Stack = createNativeStackNavigator<RootStack>();
 const navigation = createNavigationContainerRef<RootStack>();
 
+/** Single store instance per native app process (safe under React StrictMode). */
+let appStore: Store | null = null;
+function getAppStore(): Store | null {
+  if (appStore) return appStore;
+  const bridge = nativeBridge();
+  if (!bridge) return null;
+  appStore = new Store({ bridge, storage: secureStorage });
+  return appStore;
+}
+
 export default function App() {
   const [fontsLoaded] = useFonts({ HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold });
-  const store = useMemo(() => new Store({ bridge: resolveBridge(nativeBridge(), () => createMockBridge()), storage: secureStorage }), []);
+  const store = getAppStore();
 
   useEffect(() => {
+    if (!store) return;
     bootCodingAgent(store);
     void store.boot();
     const sub = AppState.addEventListener("change", (s) => {
@@ -45,6 +55,18 @@ export default function App() {
       sub.remove();
     };
   }, [store]);
+
+  if (!store) {
+    return (
+      <GestureHandlerRootView style={{ flex: 1 }}>
+        <SafeAreaProvider>
+          <ThemeProvider appearance="system">
+            <NativeRequired />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </GestureHandlerRootView>
+    );
+  }
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
@@ -56,6 +78,20 @@ export default function App() {
         </StoreProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
+  );
+}
+
+function NativeRequired() {
+  const { c, dark } = useTheme();
+  return (
+    <View style={{ flex: 1, backgroundColor: c.stage, alignItems: "center", justifyContent: "center", padding: 32, gap: 16 }}>
+      <StatusBar style={dark ? "light" : "dark"} />
+      <BrandMark size={40} tone="ink" />
+      <T variant="title">Native build required</T>
+      <T variant="body" tone="ink2" style={{ textAlign: "center" }}>
+        Helyx Mobile requires a development or release build with the HelyxFfi native module.
+      </T>
+    </View>
   );
 }
 
@@ -101,7 +137,10 @@ function Root({ ready }: { ready: boolean }) {
       if (live && payload) await store.registerPush(payload.deviceId, payload.token, payload.platform);
     }
     void register().catch(() => {});
-    return () => { live = false; stop(); };
+    return () => {
+      live = false;
+      stop();
+    };
   }, [connected, store, state.server]);
 
   // A `helyx://pair?link=` link asks for confirmation before pairing; a `helyx://thread/<id>` link opens the thread.
@@ -169,5 +208,3 @@ function Root({ ready }: { ready: boolean }) {
     </View>
   );
 }
-
-

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MOCK_PROVIDERS } from "../lib/mock";
+import { SAMPLE_PROVIDERS } from "./fakeTransport";
 import {
   EMPTY_MODEL_MEMORY,
   RECENT_TAB,
@@ -17,7 +17,7 @@ import {
   touchRecent,
 } from "../lib/models";
 
-const catalog = modelCatalog(MOCK_PROVIDERS);
+const catalog = modelCatalog(SAMPLE_PROVIDERS);
 
 describe("models", () => {
   it("builds the catalog from available providers, rail rules, billing, and Settings states", () => {
@@ -25,7 +25,7 @@ describe("models", () => {
     expect(catalog.some((m) => m.provider === "lumen")).toBe(false);
     expect(catalog[0]).toMatchObject({ ref: "kestrel/large-4", name: "Kestrel Large 4", context: 1_000_000, efforts: ["low", "medium", "high", "max"] });
 
-    const entries = providerEntries(MOCK_PROVIDERS);
+    const entries = providerEntries(SAMPLE_PROVIDERS);
     expect(entries.map((e) => e.id)).toEqual(["kestrel", "orrery", "tessera", "local"]);
     expect(showRail(entries)).toBe(true);
     expect(showRail(entries.slice(0, 2))).toBe(false);
@@ -33,7 +33,7 @@ describe("models", () => {
     expect(entries[1].billing).toBe("Managed by provider");
     expect(entries[2].billing).toBe("Pay per token");
 
-    const states = providerStates(MOCK_PROVIDERS);
+    const states = providerStates(SAMPLE_PROVIDERS);
     expect(states.find((p) => p.id === "orrery")?.state).toBe("Ready · Managed by provider");
     expect(states.find((p) => p.id === "lumen")?.state).toBe("Not installed on the server.");
 

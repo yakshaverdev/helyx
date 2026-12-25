@@ -1,9 +1,5 @@
-// The types of the Helyx client kit, as they cross the Expo bridge from the
-// UniFFI bindings of `clients/rust/ffi/src/types.rs`. The native module
-// encodes each record with the camelCase field names of the generated Swift
-// and Kotlin types. A plain enum is its lowerCamel case name ("autoAcceptEdits").
-// An enum with fields is an object whose `type` is the lowerCamel case name.
-// A u64 crosses as a JS number.
+// The view-model types that `src/lib/bridge.ts` projects from
+// `clients/shared/wire/` (`WireClient`) for Mobile's `Store` and UI screens.
 
 import type { Billing, ProviderReason } from "../../../shared/models";
 

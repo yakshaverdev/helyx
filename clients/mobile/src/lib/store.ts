@@ -681,8 +681,14 @@ export class Store {
   private async organizeQuietly(session: string, action: OrganizeAction) {
     const nowSeconds = Math.floor(this.deps.now() / 1000);
     this.set({ optimistic: { ...this.state.optimistic, [session]: { ...this.state.optimistic[session], ...inboxPatch(action, nowSeconds) } } });
-    const send = await this.deps.bridge.organizeSession(session, action).catch(() => null);
-    if (send !== null) this.organizeSends.set(send, session);
+    try {
+      const send = await this.deps.bridge.organizeSession(session, action);
+      this.organizeSends.set(send, session);
+    } catch (error) {
+      const { [session]: _, ...rest } = this.state.optimistic;
+      this.set({ optimistic: rest });
+      this.showToast(reason(error), false);
+    }
   }
 
   /** Shows `label` with an Undo button for 5 seconds; `run` is the undo. */
