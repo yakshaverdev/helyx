@@ -1,38 +1,54 @@
-// The typed bridge to `src-tauri`. Translates between the Rust `AppSnapshot` /
-// `SendId` / `ReplyEntry` wire-faithful bridge and the frontend `DesktopState`
-// & Promise-based `Bridge` interface.
-//
-// Outside Tauri (`window.__TAURI_INTERNALS__` absent) the bridge runs in
-// Browser Preview Mode over the in-memory server of `mock.ts`.
+// Desktop bridge over `clients/shared/wire/` (`WireClient` + thin `Tunnel`,
+// ADR 0019). Both the Tauri v2 desktop app (over Tauri `Channel<TunnelEvent>`)
+// and Browser Preview Mode / tests (`mock.ts` over `FakeTunnel`) run the exact
+// same `createWireBridge` protocol implementation.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { invokeError } from "./invoke";
-import { createMockBridge } from "./mock";
 import { normalizeDiffBlock } from "../../../shared/diff";
 import { providerBilling } from "../../../shared/models";
+import {
+  DEADLINES_MS,
+  HIDDEN_PROVIDER,
+  STREAM_OPS,
+  WireClient,
+  WireError,
+  deadlineMs,
+  isPlainObject,
+  type JsonObject,
+  type KnownOp,
+  type LiveSession,
+  type SavedSession,
+  type SessionFoldState,
+  type Tunnel,
+  type TunnelEvent,
+  type TunnelStatus,
+  type WireClientSnapshot,
+  type WireMessage,
+  type WireProvider,
+  type WireReply,
+  type WireWorktree,
+} from "../../../shared/wire";
+import { invokeError } from "./invoke";
+import { createMockBridge } from "./mock";
 import type {
+  ActiveServer,
   Ask,
   Checkpoint,
   ContentBlock,
   Delivery,
   DesktopState,
   GitDiff,
-  GitFile,
-  InboxState,
   MenuId,
   Message,
   ModelInfo,
   OrganizeAction,
-  ActiveServer,
+  PairLink,
   PairedPeer,
   PairedServer,
-  PairLink,
   Project,
   Provider,
-  ProviderLimit,
-  RecordStatus,
   SearchHit,
   SendResult,
   ServerStatus,
@@ -45,6 +61,27 @@ import type {
 } from "./types";
 
 export type Unlisten = () => void;
+
+export interface HostInfo {
+  dataDir: string;
+  initialCwd: string | null;
+  activeServer: ActiveServer;
+  pairedServers: PairedServer[];
+}
+
+export interface HostAdapter {
+  readonly preview: boolean;
+  getHostInfo(): Promise<HostInfo>;
+  onHostInfo?(handler: (info: HostInfo) => void): Promise<Unlisten> | Unlisten;
+  onMenu(handler: (id: MenuId) => void): Promise<Unlisten>;
+  connectPair(link: string): Promise<PairedServer>;
+  selectServer(target: ServerTarget): Promise<void>;
+  removePairedServer(name: string): Promise<void>;
+  saveLargePaste(text: string): Promise<string>;
+  openInFinder(path: string): Promise<void>;
+  pickFolder(defaultPath?: string | null): Promise<string | null>;
+  pickFiles(): Promise<string[]>;
+}
 
 export interface Bridge {
   /** True in Browser Preview Mode. */
@@ -107,121 +144,6 @@ export interface Bridge {
   pickFiles(): Promise<string[]>;
 }
 
-// ---------------------------------------------------------------------------
-// Raw shapes emitted by `clients/desktop/src-tauri/src/state.rs`
-// ---------------------------------------------------------------------------
-
-export interface RawAppSnapshot {
-  revision: number;
-  dataDir: string;
-  initialCwd: string | null;
-  connection: string;
-  hasRecords: boolean;
-  followed: string | null;
-  providers: RawProvider[];
-  records: {
-    session: string;
-    project: string | null;
-    title: string;
-    cwd: string | null;
-    model: string;
-    prompt: string;
-    activeAt: number;
-    status: RecordStatus;
-    parent?: { session: string; kind: string } | null;
-    inbox: {
-      pinned: boolean;
-      snoozedUntil: number | null;
-      settledAt: number | null;
-      archivedAt: number | null;
-      unread: boolean;
-      state: InboxState;
-    };
-  }[];
-  live: { id: string; cwd: string | null; model: string; running: boolean }[];
-  saved: { id: string; cwd: string | null; model: string; mtime: number; prompt: string }[];
-  worktrees: { path: string; branch: string | null; dirty: number }[];
-  outcomes: { send: number; state: "pending" | "ok" | "failed"; reason: string | null }[];
-  replies: RawReplyEntry[];
-  session: {
-    id: string;
-    instanceId?: string | null;
-    permissionMode?: string | null;
-    interactionMode?: string | null;
-    model: string;
-    running: boolean;
-    asks: { askId: string; callId: string; tool: string; request: UiBlock }[];
-    messages: RawMessage[];
-    partial: RawMessage | null;
-    queue: { steers: number; followUps: number };
-    usage: { contextTokens: number | null; contextWindow: number | null };
-  } | null;
-  /** Absent from a bridge that knows only the local server. */
-  activeServer?: ActiveServer;
-  pairedServers?: PairedServer[];
-}
-
-/** `modelInfo`, `name`, `billing`, and `limit` are optional: a server that does not send them still maps. */
-export interface RawProvider {
-  id: string;
-  harness: boolean;
-  available: boolean;
-  models: string[];
-  name?: string | null;
-  billing?: string | null;
-  limit?: ProviderLimit | null;
-  reason?: string | null;
-  modelInfo?: RawModelInfo[] | null;
-}
-
-export interface RawModelInfo {
-  id: string;
-  displayName: string;
-  billing: "subscription" | "api" | "unknown";
-  contextWindow: number | null;
-  effortLevels: string[];
-  defaultEffort: string | null;
-  legacy: boolean;
-}
-
-interface RawMessage {
-  id: string;
-  role: "user" | "assistant" | "tool_result";
-  content: (
-    | { type: "text"; text: string }
-    | { type: "thinking"; text: string }
-    | { type: "tool_call"; id: string; name: string; arguments: Record<string, unknown> }
-  )[];
-  toolCallId?: string | null;
-  toolName?: string | null;
-  isError?: boolean;
-  uiBlocks?: UiBlock[];
-}
-
-export type RawReplyEntry = { send: number } & RawReply;
-type RawReply =
-  | { seq: number; kind: "git_diff"; diff: string; truncated: boolean; files: GitFile[] }
-  | { seq: number; kind: "git_commit"; sha: string }
-  | { seq: number; kind: "git_push"; output: string }
-  | { seq: number; kind: "aside"; text: string }
-  | { seq: number; kind: "handoff"; prompt: string; sourceSession: string }
-  | { seq: number; kind: "sessions_search"; hits: SearchHit[] }
-  | {
-      seq: number;
-      kind: "checkpoints_list";
-      checkpoints: { turnId: string; refName: string; sha: string; createdAt: number }[];
-    }
-  | { seq: number; kind: "checkpoints_diff"; diff: string; truncated: boolean }
-  | { seq: number; kind: "checkpoints_restore"; turnId: string }
-  | { seq: number; kind: "pair_created"; link: string; expiresMs: number }
-  | {
-      seq: number;
-      kind: "pair_list";
-      peers: { kind: PairedPeer["kind"]; name: string; createdAt: number; connected: boolean }[];
-    }
-  | { seq: number; kind: "pair_revoked" }
-  | { seq: number; kind: "custom"; op: string; result: Record<string, unknown> };
-
 const MENU_MAP: Record<string, MenuId> = {
   "app.settings": "settings",
   "app.providers": "providers",
@@ -255,161 +177,64 @@ const MENU_MAP: Record<string, MenuId> = {
 };
 
 export const OP_TIMEOUT_MARGIN_MS = 15_000;
-const DEFAULT_WAIT_MS = 30_000;
 
-/**
- * Wait timeouts for wire ops whose server deadline (`test/fixtures/wire/bounds.json`)
- * exceeds 15 s: `server_deadline + 15_000`, matching `invoke`'s `315_000`
- * (`300_000 + 15_000`) convention.
- */
+/** Wait timeouts for wire ops whose server deadline exceeds 15 s (`bounds.json` + 15 s margin). */
 export const OP_TIMEOUT_MS = {
-  abort: 46_000 + OP_TIMEOUT_MARGIN_MS,
-  stop: 77_000 + OP_TIMEOUT_MARGIN_MS,
-  "worktrees.list": 30_000 + OP_TIMEOUT_MARGIN_MS,
-  "worktrees.remove": 95_000 + OP_TIMEOUT_MARGIN_MS,
-  "git.diff": 65_000 + OP_TIMEOUT_MARGIN_MS,
-  "git.commit": 95_000 + OP_TIMEOUT_MARGIN_MS,
-  "git.push": 80_000 + OP_TIMEOUT_MARGIN_MS,
-  "checkpoints.list": 70_000 + OP_TIMEOUT_MARGIN_MS,
-  "checkpoints.diff": 160_000 + OP_TIMEOUT_MARGIN_MS,
-  "checkpoints.restore": 220_000 + OP_TIMEOUT_MARGIN_MS,
-  "session.aside": 35_000 + OP_TIMEOUT_MARGIN_MS,
-  "session.handoff": 35_000 + OP_TIMEOUT_MARGIN_MS,
+  abort: DEADLINES_MS.abort + OP_TIMEOUT_MARGIN_MS,
+  stop: DEADLINES_MS.stop + OP_TIMEOUT_MARGIN_MS,
+  "worktrees.list": DEADLINES_MS["worktrees.list"] + OP_TIMEOUT_MARGIN_MS,
+  "worktrees.remove": DEADLINES_MS["worktrees.remove"] + OP_TIMEOUT_MARGIN_MS,
+  "git.diff": DEADLINES_MS["git.diff"] + OP_TIMEOUT_MARGIN_MS,
+  "git.commit": DEADLINES_MS["git.commit"] + OP_TIMEOUT_MARGIN_MS,
+  "git.push": DEADLINES_MS["git.push"] + OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.list": DEADLINES_MS["checkpoints.list"] + OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.diff": DEADLINES_MS["checkpoints.diff"] + OP_TIMEOUT_MARGIN_MS,
+  "checkpoints.restore": DEADLINES_MS["checkpoints.restore"] + OP_TIMEOUT_MARGIN_MS,
+  "session.aside": DEADLINES_MS["session.aside"] + OP_TIMEOUT_MARGIN_MS,
+  "session.handoff": DEADLINES_MS["session.handoff"] + OP_TIMEOUT_MARGIN_MS,
 } as const;
+
+const NEW_THREAD_PERMISSION = "auto_accept_edits";
+const FOLDERS_KEY = "helyx:folders";
+const CUSTOM_OP_RE = /^[A-Za-z0-9._-]{1,128}$/;
+/** Max concurrent background `worktrees.list` probes (reserves request slots for user ops). */
+const MAX_WORKTREE_IN_FLIGHT = 2;
+/** Pause background worktree probes once this many requests are already in flight. */
+const MAX_OUTSTANDING_FOR_BG = 8;
+/** Maximum retry attempts per folder and epoch for transient `busy`/`not_ready` errors. */
+const MAX_WORKTREE_RETRIES = 3;
+const WORKTREE_RETRY_BASE_MS = 100;
+
+function normalizeInteractionMode(mode: string): string {
+  return mode === "build" ? "default" : mode;
+}
+
+function sameActiveServer(a: ActiveServer, b: ActiveServer): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "local") return true;
+  return b.kind === "paired" && a.name === b.name && a.address === b.address;
+}
+
+/** Normalizes `[ipv6]:port` and `ipv6:port` into one canonical string for comparison. */
+function normalizeRemoteAddr(addr: string): string {
+  return addr.replace(/^\[([^\]]+)\]:(\d+)$/, "$1:$2");
+}
 
 export function mapMenuId(raw: string): MenuId | null {
   return MENU_MAP[raw] ?? null;
 }
 
-function mapConnection(line: string, dataDir: string, remote: boolean): ServerStatus {
-  const lower = line.toLowerCase();
-  if (lower === "connected" || lower.startsWith("connected ")) {
-    return { kind: "connected", remote: null };
-  }
-  if (lower.includes("connecting") && !lower.includes("reconnect")) {
-    return { kind: "starting" };
-  }
-  if (lower.includes("reconnect") || lower.includes("waiting")) {
-    return { kind: "reconnecting" };
-  }
-  return { kind: "error", reason: line, log_path: remote ? null : `${dataDir}/server.log` };
-}
-
-function mapUiBlock(block: UiBlock): UiBlock {
-  if (block && typeof block === "object" && block.kind === "diff") {
-    return normalizeDiffBlock(block as unknown as Record<string, unknown>);
-  }
-  return block;
-}
-
-function mapMessage(m: RawMessage): Message {
-  const content: ContentBlock[] = m.content.map((b) =>
-    b.type === "thinking" ? { type: "thinking", thinking: b.text } : b,
-  );
-  return {
-    id: m.id,
-    role: m.role,
-    content,
-    tool_call_id: m.toolCallId ?? undefined,
-    tool_name: m.toolName ?? undefined,
-    is_error: m.isError,
-    ui_blocks: m.uiBlocks && m.uiBlocks.length > 0 ? m.uiBlocks.map(mapUiBlock) : undefined,
-  };
-}
-
-function mapModelInfo(raw: RawProvider["modelInfo"]): Record<string, ModelInfo> | undefined {
-  if (!raw || raw.length === 0) return undefined;
-  const out: Record<string, ModelInfo> = {};
-  for (const info of raw) {
-    out[info.id] = {
-      name: info.displayName,
-      context_window: info.contextWindow ?? undefined,
-      efforts: info.effortLevels.length > 0 ? info.effortLevels : undefined,
-      default_effort: info.defaultEffort ?? undefined,
-      legacy: info.legacy,
-    };
-  }
-  return out;
-}
-
-function mapProvider(p: RawProvider): Provider {
-  const billingByModel = new Map<string, string>();
-  for (const info of p.modelInfo ?? []) {
-    billingByModel.set(info.id, info.billing);
-  }
-  const hasBilling = !!p.billing?.trim() || billingByModel.size > 0;
-  const billing = hasBilling
-    ? providerBilling(p.models, (m) => billingByModel.get(m), p.harness, p.billing)
-    : undefined;
-  return {
-    id: p.id,
-    name: p.name ?? undefined,
-    harness: p.harness,
-    available: p.available,
-    models: p.models,
-    model_info: mapModelInfo(p.modelInfo),
-    billing,
-    limit: p.limit ?? undefined,
-    ...(p.reason ? { reason: p.reason } : {}),
-  };
-}
-
-function sameJson(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if (Array.isArray(a) !== Array.isArray(b)) return false;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
-  }
-  const ak = Object.keys(a as Record<string, unknown>);
-  const bk = Object.keys(b as Record<string, unknown>);
-  if (ak.length !== bk.length) return false;
-  return ak.every(
-    (k) =>
-      Object.prototype.hasOwnProperty.call(b, k) &&
-      sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
-  );
-}
-
-function sameRawMessage(a: RawMessage, b: RawMessage): boolean {
-  if (
-    a.id !== b.id ||
-    a.role !== b.role ||
-    a.toolCallId !== b.toolCallId ||
-    a.toolName !== b.toolName ||
-    a.isError !== b.isError ||
-    a.content.length !== b.content.length ||
-    (a.uiBlocks?.length ?? 0) !== (b.uiBlocks?.length ?? 0)
-  ) {
-    return false;
-  }
-  for (let i = 0; i < a.content.length; i++) {
-    const x = a.content[i];
-    const y = b.content[i];
-    if (x.type !== y.type) return false;
-    if (x.type === "tool_call" && y.type === "tool_call") {
-      if (x.id !== y.id || x.name !== y.name || !sameJson(x.arguments, y.arguments)) return false;
-    } else if (x.type !== "tool_call" && y.type !== "tool_call") {
-      if (x.text !== y.text) return false;
-    }
-  }
-  return !a.uiBlocks?.length || sameJson(a.uiBlocks, b.uiBlocks);
-}
-
-/** What the client keeps of its own, because the snapshot does not hold it. */
+/** Client-local memory not owned by the wire protocol. */
 export interface ClientMemory {
   modes: Map<string, Record<string, string>>;
   efforts: Map<string, string>;
-  /** The folders that the person added as projects. */
   folders: string[];
-  /** The open turn of a session: the id of its first message, and when the client saw it start. */
   turns: Map<string, { key: string; started: number }>;
   durations: Map<string, Record<string, number>>;
-  /** Cached mapped completed messages for the followed session to preserve object identity. */
   messages?: {
     session: string;
     instance: string | null;
-    byId: Map<string, { raw: RawMessage; mapped: Message }>;
+    byId: Map<string, { raw: WireMessage; mapped: Message }>;
     list: Message[];
   };
 }
@@ -418,31 +243,128 @@ export function createClientMemory(folders: string[] = []): ClientMemory {
   return { modes: new Map(), efforts: new Map(), folders, turns: new Map(), durations: new Map() };
 }
 
-// An attached thread may belong to a different client. Only a new start
-// can use the product default. Older servers and replays omit the modes.
-const NEW_THREAD_PERMISSION = "auto_accept_edits";
+export interface WireBridgeViewInput {
+  wire: WireClientSnapshot;
+  host: HostInfo;
+  hasRecords: boolean;
+  providers: readonly WireProvider[];
+  live: readonly LiveSession[];
+  saved: readonly SavedSession[];
+  worktrees: readonly WireWorktree[];
+  followedId: string | null;
+}
 
 function folderName(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
   return parts[parts.length - 1] || path;
 }
 
-/** Times the followed turn: the snapshot says only that it runs. */
-export function observeTurn(raw: RawAppSnapshot, memory: ClientMemory, now: number): void {
-  const s = raw.session;
-  if (!s) return;
-  const open = memory.turns.get(s.id);
-  if (s.running && !open) {
-    const first = [...s.messages].reverse().find((m) => m.role === "user");
-    memory.turns.set(s.id, { key: first?.id ?? "", started: now });
-  } else if (!s.running && open) {
-    memory.turns.delete(s.id);
-    if (open.key) memory.durations.set(s.id, { ...memory.durations.get(s.id), [open.key]: now - open.started });
+function mapTunnelStatus(status: TunnelStatus, dataDir: string, isRemote: boolean): ServerStatus {
+  switch (status.kind) {
+    case "starting":
+      return { kind: "starting" };
+    case "connected":
+      return { kind: "connected", remote: status.remote };
+    case "reconnecting":
+      return { kind: "reconnecting" };
+    case "refused":
+      return {
+        kind: "error",
+        reason: `the server speaks protocol ${status.server_protocol}: update the app`,
+        log_path: isRemote ? null : `${dataDir}/server.log`,
+      };
+    case "closed":
+      return {
+        kind: "error",
+        reason: status.code ? `connection closed (${status.code})` : "the connection ended",
+        log_path: isRemote ? null : `${dataDir}/server.log`,
+      };
+    case "error":
+      return {
+        kind: "error",
+        reason: status.reason,
+        log_path: status.log_path !== undefined ? status.log_path : isRemote ? null : `${dataDir}/server.log`,
+      };
   }
 }
 
-export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Date.now()): DesktopState {
-  const wtByPath = new Map(raw.worktrees.map((w) => [w.path, w]));
+function mapUiBlock(raw: JsonObject): UiBlock {
+  if (raw.kind === "diff") {
+    return normalizeDiffBlock(raw);
+  }
+  return raw as unknown as UiBlock;
+}
+
+function mapWireMessage(m: WireMessage): Message {
+  const content: ContentBlock[] = [];
+  for (const b of m.content) {
+    if (b.type === "text" || b.type === "thinking" || b.type === "tool_call") {
+      content.push(b);
+    } else {
+      content.push({ type: "text", text: `[${b.kind}]` });
+    }
+  }
+  return {
+    id: m.id,
+    role: m.role,
+    content,
+    tool_call_id: m.tool_call_id ?? undefined,
+    tool_name: m.tool_name ?? undefined,
+    is_error: m.is_error || undefined,
+    ui_blocks: m.ui_blocks.length > 0 ? m.ui_blocks.map(mapUiBlock) : undefined,
+  };
+}
+
+function mapProvider(p: WireProvider): Provider {
+  const billingByModel = new Map<string, string>();
+  let modelInfo: Record<string, ModelInfo> | undefined;
+  if (p.model_info.length > 0) {
+    modelInfo = {};
+    for (const info of p.model_info) {
+      billingByModel.set(info.id, info.billing);
+      modelInfo[info.id] = {
+        name: info.display_name,
+        context_window: info.context_window ?? undefined,
+        efforts: info.effort_levels.length > 0 ? info.effort_levels : undefined,
+        default_effort: info.default_effort ?? undefined,
+        legacy: info.legacy,
+      };
+    }
+  }
+  const billing =
+    billingByModel.size > 0
+      ? providerBilling(p.models, (m) => billingByModel.get(m), p.harness)
+      : undefined;
+  return {
+    id: p.id,
+    harness: p.harness,
+    available: p.available,
+    models: p.models,
+    model_info: modelInfo,
+    billing,
+    ...(p.reason ? { reason: p.reason } : {}),
+  };
+}
+
+/** Tracks start/end timing of the followed turn in `memory`. */
+export function observeWireTurn(sessionId: string | null, state: SessionFoldState | null, memory: ClientMemory, now: number): void {
+  if (!sessionId || !state) return;
+  const open = memory.turns.get(sessionId);
+  if (state.running && !open) {
+    const first = [...state.messages].reverse().find((m) => m.role === "user");
+    memory.turns.set(sessionId, { key: first?.id ?? "", started: now });
+  } else if (!state.running && open) {
+    memory.turns.delete(sessionId);
+    if (open.key) {
+      memory.durations.set(sessionId, { ...memory.durations.get(sessionId), [open.key]: now - open.started });
+    }
+  }
+}
+
+/** Pure projection from `WireClient` + host metadata into Desktop's `DesktopState`. */
+export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, now = Date.now()): DesktopState {
+  const { wire, host, hasRecords, providers, live, saved, worktrees, followedId } = input;
+  const wtByPath = new Map(worktrees.map((w) => [w.path, w]));
   const facts: Record<string, WorkspaceFacts> = {};
   const folders: Record<string, { path: string; git: boolean }> = {};
   const projects: Project[] = [];
@@ -451,10 +373,12 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     folders[id] = { path, git: true };
     projects.push({ id, name: folderName(id) });
   };
-  const active = raw.activeServer ?? { kind: "local" };
-  const isRemote = active.kind === "paired";
+
+  const active = host.activeServer;
+  const isRemote =
+    active.kind === "paired" || (wire.status.kind === "connected" && wire.status.remote !== null);
   if (!isRemote) {
-    if (raw.initialCwd) addProject(raw.initialCwd, raw.initialCwd);
+    if (host.initialCwd) addProject(host.initialCwd, host.initialCwd);
     for (const path of memory.folders) addProject(path, path);
   }
 
@@ -472,26 +396,26 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
     return id;
   };
 
-  const threads: Thread[] = raw.hasRecords
-    ? raw.records.map((r) => ({
+  const threads: Thread[] = hasRecords
+    ? wire.records.rows.map((r) => ({
         session: r.session,
         title: r.title || r.prompt || r.session,
         project: workspace(r.session, r.cwd, r.project),
-        parent: r.parent ? { session: r.parent.session, kind: r.parent.kind === "child" ? "child" : "thread" } : null,
+        parent: r.parent ? { session: r.parent.session, kind: r.parent.kind } : null,
         model: r.model,
         status: r.status,
-        active_at: r.activeAt,
+        active_at: r.active_at,
         inbox: {
           pinned: r.inbox.pinned,
-          snoozed_until: r.inbox.snoozedUntil,
-          settled_at: r.inbox.settledAt,
-          archived_at: r.inbox.archivedAt,
+          snoozed_until: r.inbox.snoozed_until,
+          settled_at: r.inbox.settled_at,
+          archived_at: r.inbox.archived_at,
           state: r.inbox.state,
           unread: r.inbox.unread,
         },
       }))
     : [
-        ...raw.live.map(
+        ...live.map(
           (l): Thread => ({
             session: l.id,
             title: l.id,
@@ -510,8 +434,8 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
             },
           }),
         ),
-        ...raw.saved
-          .filter((s) => !raw.live.some((l) => l.id === s.id))
+        ...saved
+          .filter((s) => !live.some((l) => l.id === s.id))
           .map(
             (s): Thread => ({
               session: s.id,
@@ -534,80 +458,79 @@ export function mapSnapshot(raw: RawAppSnapshot, memory: ClientMemory, now = Dat
       ];
 
   let followed: SessionView | null = null;
-  if (raw.session) {
-    const id = raw.session.id;
-    const asks: Ask[] = raw.session.asks.map((a) => ({
-      ask_id: a.askId,
-      call_id: a.callId,
+  const foldState = followedId ? wire.sessions.get(followedId) ?? null : null;
+  if (followedId && foldState && foldState.instance_id !== null) {
+    const asks: Ask[] = foldState.asks.map((a) => ({
+      ask_id: a.ask_id,
+      call_id: a.call_id,
       tool: a.tool,
-      request: a.request,
+      request: mapUiBlock(a.request),
     }));
+    const ctx = foldState.context;
+    const contextTokens = ctx && ctx.tokens !== null ? ctx.tokens + Math.floor(ctx.bytes / 4) : null;
     const usage =
-      raw.session.usage.contextTokens != null && raw.session.usage.contextWindow != null
-        ? {
-            context_tokens: raw.session.usage.contextTokens,
-            context_window: raw.session.usage.contextWindow,
-          }
+      contextTokens !== null && ctx?.window != null
+        ? { context_tokens: contextTokens, context_window: ctx.window }
         : null;
-    const open = memory.turns.get(id);
-    const instance = raw.session.instanceId ?? null;
+
+    // Preserve mapped Message object identity across renders when WireMessage refs are unchanged.
     const prev =
-      memory.messages && memory.messages.session === id && memory.messages.instance === instance
+      memory.messages && memory.messages.session === followedId && memory.messages.instance === foldState.instance_id
         ? memory.messages
         : null;
-    const byId = new Map<string, { raw: RawMessage; mapped: Message }>();
-    let sameList = prev !== null && prev.list.length === raw.session.messages.length;
-    const mappedMessages = raw.session.messages.map((m, i) => {
+    const byId = new Map<string, { raw: WireMessage; mapped: Message }>();
+    let sameList = prev !== null && prev.list.length === foldState.messages.length;
+    const mappedMessages = foldState.messages.map((m, i) => {
       const hit = prev?.byId.get(m.id);
-      const mapped = hit && sameRawMessage(hit.raw, m) ? hit.mapped : mapMessage(m);
+      const mapped = hit && hit.raw === m ? hit.mapped : mapWireMessage(m);
       if (sameList && prev!.list[i] !== mapped) sameList = false;
       byId.set(m.id, { raw: m, mapped });
       return mapped;
     });
     const messages = sameList && prev ? prev.list : mappedMessages;
-    memory.messages = { session: id, instance, byId, list: messages };
+    memory.messages = { session: followedId, instance: foldState.instance_id, byId, list: messages };
+
+    const open = memory.turns.get(followedId);
     followed = {
-      session: id,
+      session: followedId,
       messages,
-      turn: raw.session.running
+      turn: foldState.running
         ? {
             id: "active",
-            partial: raw.session.partial ? mapMessage(raw.session.partial) : null,
+            partial: foldState.partial ? mapWireMessage(foldState.partial) : null,
             elapsed_ms: open ? Math.max(0, now - open.started) : 0,
           }
         : null,
       asks,
       queue: {
-        steers: raw.session.queue.steers,
-        follow_ups: raw.session.queue.followUps,
+        steers: foldState.queue.steers,
+        follow_ups: foldState.queue.follow_ups,
       },
-      model: raw.session.model,
-      effort: memory.efforts.get(id) ?? null,
+      model: foldState.model,
+      effort: memory.efforts.get(followedId) ?? null,
       modes: {
-        permission: raw.session.permissionMode ?? "Unknown",
-        interaction: raw.session.interactionMode ?? "Unknown",
-        ...memory.modes.get(id),
+        permission: foldState.permission_mode ?? "Unknown",
+        interaction: foldState.interaction_mode ?? "Unknown",
+        ...memory.modes.get(followedId),
       },
       usage,
-      durations: memory.durations.get(id) ?? {},
+      durations: memory.durations.get(followedId) ?? {},
     };
   } else {
     memory.messages = undefined;
   }
 
   return {
-    server: mapConnection(raw.connection, raw.dataDir, isRemote),
+    server: mapTunnelStatus(wire.status, host.dataDir, isRemote),
     active_server: active,
-    paired_servers: raw.pairedServers ?? [],
-    providers: raw.providers.map(mapProvider),
+    paired_servers: host.pairedServers,
+    providers: providers.filter((p) => p.id !== HIDDEN_PROVIDER).map(mapProvider),
     projects,
     threads,
     followed,
-    workspaces: { threads: facts, projects: folders, initial: isRemote ? null : raw.initialCwd },
+    workspaces: { threads: facts, projects: folders, initial: isRemote ? null : host.initialCwd },
   };
 }
-
-const FOLDERS_KEY = "helyx:folders";
 
 function loadFolders(): string[] {
   try {
@@ -618,411 +541,801 @@ function loadFolders(): string[] {
   }
 }
 
-export function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+function formatWireError(err: unknown): Error {
+  if (err instanceof WireError) {
+    return new Error(`${err.code}: ${err.message}`);
+  }
+  return err instanceof Error ? err : new Error(String(err));
 }
 
-/** The bridge over the commands and the events of `src-tauri`. */
-export function createTauriBridge(): Bridge {
-  const memory = createClientMemory(loadFolders());
-  let latestRaw: RawAppSnapshot | null = null;
-  const replies = new Map<number, RawReplyEntry>();
-  const waiters: Array<(raw: RawAppSnapshot) => void> = [];
+/**
+ * Full Desktop `Bridge` backed by `WireClient` over any `Tunnel` (Tauri `Channel`
+ * in production, `FakeTunnel` in preview mode and tests).
+ */
+export function createWireBridge(
+  tunnel: Tunnel,
+  host: HostAdapter,
+  initialHost: HostInfo = { dataDir: "", initialCwd: null, activeServer: { kind: "local" }, pairedServers: [] },
+): Bridge {
+  const memory = createClientMemory(host.preview ? [] : loadFolders());
   const handlers = new Set<(state: DesktopState) => void>();
 
-  // Single shared `helyx:state` listener for both `onState` handlers and `waitFor`
-  // waiters, so a state event never triggers duplicate `get_snapshot` IPCs.
-  let listenerUsers = 0;
-  let stateUnlisten: (() => void) | null = null;
-  let stateListenPromise: Promise<void> | null = null;
+  let hostInfo: HostInfo = initialHost;
+  let deferredLocalHost: HostInfo | null = null;
+  let hostLoaded = false;
+  let hasRecords = false;
+  let recordsEpoch = 0;
+  let liveEpoch = 0;
+  let bootstrappingEpoch = 0;
+  let providers: WireProvider[] = [];
+  let live: LiveSession[] = [];
+  let saved: SavedSession[] = [];
+  const worktrees = new Map<string, WireWorktree>();
+  const fetchedWorktreeCwds = new Set<string>();
+  const worktreeRetries = new Map<string, number>();
+  const worktreeRetryAfter = new Map<string, number>();
+  let worktreesInFlight = 0;
+  let worktreeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let worktreeRetryDueAt = 0;
+  let followedId: string | null = null;
+  let followSeq = 0;
+  let lastConnectedEpoch = 0;
+  let hostSyncedEpoch = 0;
+  let pausedForSwitchEpoch = 0;
+  let lastFollowedInstance: string | null = null;
+  let lastPermMode: string | null = null;
+  let lastInterMode: string | null = null;
+  let nextInvokeSend = 1;
 
-  // Coalesce concurrent `get_snapshot` IPC calls: at most one in flight, and
-  // re-fetch once if another refresh is requested while in flight.
-  let inFlight: Promise<RawAppSnapshot> | null = null;
-  let again = false;
-
-  function acquireStateListener(): { release: () => void; ready: Promise<void> } {
-    listenerUsers++;
-    let ready: Promise<void>;
-    if (stateUnlisten) {
-      ready = Promise.resolve();
-    } else if (stateListenPromise) {
-      ready = stateListenPromise;
-    } else {
-      stateListenPromise = listen<number>("helyx:state", (event) => {
-        if (handlers.size === 0 && waiters.length === 0) return;
-        const rev = typeof event.payload === "number" ? event.payload : null;
-        if (rev !== null && latestRaw !== null && rev <= latestRaw.revision) return;
-        void refresh().catch(() => {
-          // ignore transient snapshot read errors
-        });
-      }).then(
-        (off) => {
-          stateListenPromise = null;
-          if (listenerUsers === 0) {
-            off();
-          } else {
-            stateUnlisten = off;
-          }
-        },
-        (err) => {
-          stateListenPromise = null;
-          throw err;
-        },
-      );
-      ready = stateListenPromise;
-    }
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      listenerUsers = Math.max(0, listenerUsers - 1);
-      if (listenerUsers === 0 && stateUnlisten) {
-        const off = stateUnlisten;
-        stateUnlisten = null;
-        off();
+  const client = new WireClient(tunnel, {
+    onReconcileFailed: (_session, op, code) => {
+      if (op === "records.subscribe" && code === "unknown_op") {
+        hasRecords = false;
+        recordsEpoch = 0;
+        void fetchLiveFallback();
       }
-    };
-    return { release, ready };
+    },
+  });
+
+  function typedRequest<T extends WireReply = WireReply>(op: KnownOp, params: JsonObject = {}): Promise<T> {
+    const dl = deadlineMs(op);
+    return dl === null
+      ? client.request<T>(op, params)
+      : client.request<T>(op, params, { timeoutMs: dl + OP_TIMEOUT_MARGIN_MS });
   }
 
-  function emitHandlers(raw: RawAppSnapshot): void {
-    if (handlers.size === 0) return;
-    const state = mapSnapshot(raw, memory);
-    handlers.forEach((h) => h(state));
-  }
-
-  /** Sends the last snapshot again, after a change of the client memory. */
-  function emitLocal(): void {
-    if (!latestRaw) return;
-    emitHandlers(latestRaw);
-  }
-
-  function applyRaw(raw: RawAppSnapshot): RawAppSnapshot {
-    if (latestRaw !== null && raw.revision < latestRaw.revision) {
-      return latestRaw;
+  function clearWorktreeRetry(): void {
+    if (worktreeRetryTimer !== null) {
+      clearTimeout(worktreeRetryTimer);
+      worktreeRetryTimer = null;
     }
-    const newer = latestRaw === null || raw.revision > latestRaw.revision;
-    const switched = latestRaw && JSON.stringify(latestRaw.activeServer) !== JSON.stringify(raw.activeServer);
-    if (switched) replies.clear();
-    // A confirmed set_mode is local to the current subscription. Never
-    // carry it over a reconnect, server switch or session restart.
-    if (switched || latestRaw?.connection !== raw.connection ||
-        latestRaw?.session?.id !== raw.session?.id ||
-        latestRaw?.session?.instanceId !== raw.session?.instanceId ||
-        latestRaw?.session?.permissionMode !== raw.session?.permissionMode ||
-        latestRaw?.session?.interactionMode !== raw.session?.interactionMode) {
+    worktreeRetryDueAt = 0;
+  }
+
+  function snapshotNow(): DesktopState {
+    const wire = client.getSnapshot();
+    const fold = followedId ? wire.sessions.get(followedId) ?? null : null;
+    observeWireTurn(followedId, fold, memory, Date.now());
+    return mapWireState(
+      {
+        wire,
+        host: hostInfo,
+        hasRecords,
+        providers,
+        live,
+        saved,
+        worktrees: [...worktrees.values()],
+        followedId,
+      },
+      memory,
+    );
+  }
+
+  function emit(): void {
+    if (handlers.size === 0) return;
+    const state = snapshotNow();
+    for (const h of [...handlers]) h(state);
+  }
+
+  async function fetchLiveFallback(): Promise<void> {
+    const epoch = client.getSnapshot().epoch;
+    try {
+      const reply = await typedRequest("sessions.live");
+      if (client.getSnapshot().epoch !== epoch || reply.kind !== "sessions_live") return;
+      live = reply.sessions;
+      liveEpoch = epoch;
+      pumpWorktrees();
+      emit();
+    } catch {
+      // ignore transient startup errors
+    }
+  }
+
+  async function bootstrapEpoch(epoch: number): Promise<void> {
+    bootstrappingEpoch = epoch;
+    // Send provider and saved-session requests before `subscribeRecords()` notifies
+    // synchronously, so background worktree probes never starve startup requests.
+    const provP = typedRequest("providers.list");
+    const savedP = typedRequest("sessions.saved", { limit: 256 });
+    client.subscribeRecords();
+    const [provRes, savedRes] = await Promise.allSettled([provP, savedP]);
+    if (client.getSnapshot().epoch !== epoch) return;
+    if (bootstrappingEpoch === epoch) bootstrappingEpoch = 0;
+    let changed = false;
+    if (provRes.status === "fulfilled" && provRes.value.kind === "providers") {
+      providers = provRes.value.providers;
+      changed = true;
+    }
+    if (savedRes.status === "fulfilled" && savedRes.value.kind === "sessions_saved") {
+      saved = savedRes.value.items;
+      changed = true;
+    }
+    pumpWorktrees();
+    if (changed) emit();
+  }
+
+  function collectWorktreeCwds(snap: WireClientSnapshot, now: number): { ready: string[]; nextWaitMs: number | null } {
+    const cwds = new Set<string>();
+    // Require both the live tunnel transport (`remote === null`) AND host metadata
+    // to agree we are connected to the local server before probing local paths.
+    if (
+      snap.status.kind === "connected" &&
+      snap.status.remote === null &&
+      hostInfo.activeServer.kind === "local" &&
+      hostInfo.initialCwd
+    ) {
+      cwds.add(hostInfo.initialCwd);
+    }
+    // Never read stale record rows retained from a prior server/epoch.
+    if (hasRecords && recordsEpoch === snap.epoch) {
+      for (const r of snap.records.rows) if (r.cwd) cwds.add(r.cwd);
+    }
+    if (liveEpoch === snap.epoch) {
+      for (const l of live) if (l.cwd) cwds.add(l.cwd);
+    }
+    const ready: string[] = [];
+    let nextWaitMs: number | null = null;
+    for (const cwd of cwds) {
+      if (fetchedWorktreeCwds.has(cwd)) continue;
+      const retryAt = worktreeRetryAfter.get(cwd);
+      if (retryAt !== undefined && retryAt > now) {
+        const wait = retryAt - now;
+        nextWaitMs = nextWaitMs === null ? wait : Math.min(nextWaitMs, wait);
+        continue;
+      }
+      worktreeRetryAfter.delete(cwd);
+      ready.push(cwd);
+    }
+    return { ready, nextWaitMs };
+  }
+
+  function scheduleWorktreePump(delayMs: number): void {
+    const dueAt = Date.now() + delayMs;
+    if (worktreeRetryTimer !== null && worktreeRetryDueAt <= dueAt) return;
+    clearWorktreeRetry();
+    worktreeRetryDueAt = dueAt;
+    worktreeRetryTimer = setTimeout(() => {
+      worktreeRetryTimer = null;
+      worktreeRetryDueAt = 0;
+      pumpWorktrees();
+    }, delayMs);
+  }
+
+  function pumpWorktrees(): void {
+    const snap = client.getSnapshot();
+    if (snap.status.kind !== "connected") return;
+    if (snap.epoch === pausedForSwitchEpoch) return;
+    if (bootstrappingEpoch === snap.epoch) return;
+    const epoch = snap.epoch;
+    const { ready, nextWaitMs } = collectWorktreeCwds(snap, Date.now());
+    if (nextWaitMs !== null) scheduleWorktreePump(nextWaitMs);
+    for (const cwd of ready) {
+      if (worktreesInFlight >= MAX_WORKTREE_IN_FLIGHT) break;
+      if (client.getSnapshot().outstanding.length >= MAX_OUTSTANDING_FOR_BG) {
+        scheduleWorktreePump(50);
+        break;
+      }
+      fetchedWorktreeCwds.add(cwd);
+      worktreesInFlight++;
+      void typedRequest("worktrees.list", { cwd })
+        .then((reply) => {
+          if (client.getSnapshot().epoch !== epoch) return;
+          worktreesInFlight = Math.max(0, worktreesInFlight - 1);
+          worktreeRetries.delete(cwd);
+          worktreeRetryAfter.delete(cwd);
+          if (reply.kind === "worktrees") {
+            for (const wt of reply.worktrees) worktrees.set(wt.path, wt);
+            emit();
+          }
+          pumpWorktrees();
+        })
+        .catch((err: unknown) => {
+          if (client.getSnapshot().epoch !== epoch) return;
+          worktreesInFlight = Math.max(0, worktreesInFlight - 1);
+          const transient =
+            err instanceof WireError && (err.code === "busy" || err.code === "not_ready");
+          const attempt = (worktreeRetries.get(cwd) ?? 0) + 1;
+          if (transient && attempt <= MAX_WORKTREE_RETRIES) {
+            const delay = WORKTREE_RETRY_BASE_MS * 2 ** (attempt - 1);
+            worktreeRetries.set(cwd, attempt);
+            worktreeRetryAfter.set(cwd, Date.now() + delay);
+            fetchedWorktreeCwds.delete(cwd);
+            scheduleWorktreePump(delay);
+          } else {
+            pumpWorktrees();
+          }
+        });
+    }
+  }
+
+  /** Clears server-specific lists on server switches (`starting` / `activeServer` change). */
+  function clearServerCaches(): void {
+    hasRecords = false;
+    recordsEpoch = 0;
+    liveEpoch = 0;
+    bootstrappingEpoch = 0;
+    providers = [];
+    live = [];
+    saved = [];
+    worktrees.clear();
+    fetchedWorktreeCwds.clear();
+    worktreeRetries.clear();
+    worktreeRetryAfter.clear();
+    worktreesInFlight = 0;
+    clearWorktreeRetry();
+    memory.modes.clear();
+  }
+
+  function clearFollowedSession(): void {
+    if (!followedId) return;
+    followSeq++;
+    const prev = followedId;
+    followedId = null;
+    client.unsubscribe(prev);
+    client.forget(prev);
+  }
+
+  function syncFromWire(): void {
+    const snap = client.getSnapshot();
+    if (deferredLocalHost && (snap.status.kind !== "connected" || snap.status.remote === null)) {
+      hostInfo = deferredLocalHost;
+      deferredLocalHost = null;
+      hostSyncedEpoch = snap.epoch;
+    }
+    if (snap.recordsLive && snap.status.kind === "connected") {
+      hasRecords = true;
+      recordsEpoch = snap.epoch;
+    }
+
+    const fold = followedId ? snap.sessions.get(followedId) ?? null : null;
+    if (
+      snap.status.kind !== "connected" ||
+      fold?.instance_id !== lastFollowedInstance ||
+      fold?.permission_mode !== lastPermMode ||
+      fold?.interaction_mode !== lastInterMode
+    ) {
       memory.modes.clear();
     }
-    // A snapshot can arrive before invoke returns its send id.
-    for (const reply of raw.replies) {
-      replies.set(reply.send, reply);
-      if (replies.size > 64) replies.delete(replies.keys().next().value!);
-    }
-    latestRaw = raw;
-    observeTurn(raw, memory, Date.now());
+    lastFollowedInstance = fold?.instance_id ?? null;
+    lastPermMode = fold?.permission_mode ?? null;
+    lastInterMode = fold?.interaction_mode ?? null;
 
-    for (const fn of waiters.splice(0)) fn(raw);
-    if (newer) emitHandlers(raw);
-    return raw;
+    if (snap.status.kind === "starting") {
+      pausedForSwitchEpoch = 0;
+      clearServerCaches();
+      clearFollowedSession();
+    } else if (snap.status.kind === "connected" && snap.epoch !== lastConnectedEpoch) {
+      // On reconnect to the same server, preserve threads/providers/worktrees until
+      // the new epoch's replies replace them (`docs/features/client-kit.md:66`).
+      lastConnectedEpoch = snap.epoch;
+      fetchedWorktreeCwds.clear();
+      worktreeRetries.clear();
+      worktreeRetryAfter.clear();
+      worktreesInFlight = 0;
+      clearWorktreeRetry();
+      void bootstrapEpoch(snap.epoch);
+    } else if (snap.status.kind === "connected") {
+      pumpWorktrees();
+    }
+    emit();
   }
 
-  function refresh(): Promise<RawAppSnapshot> {
-    if (inFlight) {
-      again = true;
-      return inFlight;
+  client.subscribeStore(syncFromWire);
+
+  // If tunnel already replayed `connected` during `new WireClient(tunnel)`, bootstrap immediately.
+  if (client.getSnapshot().status.kind === "connected") {
+    syncFromWire();
+  }
+
+  function statusMatchesTarget(status: TunnelStatus, active: ActiveServer): boolean {
+    if (status.kind !== "connected") return false;
+    return active.kind === "local"
+      ? status.remote === null
+      : status.remote !== null && normalizeRemoteAddr(status.remote) === normalizeRemoteAddr(active.address);
+  }
+
+  function applyHostInfo(info: HostInfo): void {
+    const switched = !sameActiveServer(hostInfo.activeServer, info.activeServer);
+    const snap = client.getSnapshot();
+    // If the host switched back to Local while the old remote tunnel is still
+    // connected, defer exposing `active_server: local` until the remote connection
+    // ends (`starting` / `connected(remote: null)`), so the UI does not remount
+    // the Local frame while the remote guard still hides `workspaces.initial`.
+    if (
+      switched &&
+      info.activeServer.kind === "local" &&
+      snap.status.kind === "connected" &&
+      snap.status.remote !== null
+    ) {
+      hostLoaded = true;
+      deferredLocalHost = info;
+      followSeq++;
+      pausedForSwitchEpoch = snap.epoch;
+      clearServerCaches();
+      clearFollowedSession();
+      emit();
+      return;
     }
-    const p = (async () => {
-      try {
-        let latest: RawAppSnapshot;
-        do {
-          again = false;
-          latest = applyRaw(await invoke<RawAppSnapshot>("get_snapshot"));
-        } while (again);
-        return latest;
-      } finally {
-        again = false;
-        inFlight = null;
+    deferredLocalHost = null;
+    // If a delayed host refresh arrives AFTER the new server's tunnel epoch has
+    // already connected and started bootstrapping, keep the new epoch's caches.
+    const alreadyOnNewEpoch =
+      snap.epoch > hostSyncedEpoch && statusMatchesTarget(snap.status, info.activeServer);
+    hostInfo = info;
+    hostLoaded = true;
+    hostSyncedEpoch = snap.epoch;
+    if (switched) {
+      followSeq++;
+      if (!alreadyOnNewEpoch) {
+        // Only suppress probes on the OLD connected epoch; if we are already on the
+        // new epoch's `starting` status, do not block probes once it reaches `connected`.
+        pausedForSwitchEpoch = snap.status.kind === "connected" ? snap.epoch : 0;
+        clearServerCaches();
       }
-    })();
-    inFlight = p;
-    return p;
-  }
-
-  function waitFor<T>(
-    check: (raw: RawAppSnapshot) => T | undefined,
-    timeoutMs: number | null = DEFAULT_WAIT_MS,
-  ): Promise<T> {
-    if (latestRaw) {
-      const immediate = check(latestRaw);
-      if (immediate !== undefined) return Promise.resolve(immediate);
+      clearFollowedSession();
     }
-    return new Promise<T>((resolve, reject) => {
-      const { release, ready } = acquireStateListener();
-      ready.catch(() => {});
-      const timer =
-        timeoutMs === null
-          ? null
-          : setTimeout(() => {
-              const index = waiters.indexOf(onSnap);
-              if (index !== -1) waiters.splice(index, 1);
-              release();
-              reject(new Error("Timed out waiting for server reply"));
-            }, timeoutMs);
-      const onSnap = (raw: RawAppSnapshot) => {
-        const hit = check(raw);
-        if (hit !== undefined) {
-          if (timer !== null) clearTimeout(timer);
-          release();
-          resolve(hit);
-        } else {
-          waiters.push(onSnap);
-        }
-      };
-      waiters.push(onSnap);
-      void refresh().catch(() => {});
-    });
+    emit();
   }
 
-  async function waitOutcome(send: number, timeoutMs: number | null = DEFAULT_WAIT_MS): Promise<void> {
-    const out = await waitFor((raw) => {
-      const hit = raw.outcomes.find((o) => o.send === send && o.state !== "pending");
-      if (hit) return hit;
-      if (timeoutMs === null && raw.connection !== "connected") {
-        return { send, state: "failed" as const, reason: "Connection closed" };
-      }
-      return undefined;
-    }, timeoutMs);
-    if (out.state === "failed") {
-      throw new Error(out.reason ?? "Request failed");
+  if (host.onHostInfo) {
+    void Promise.resolve(host.onHostInfo(applyHostInfo)).catch(() => {});
+  }
+
+  async function ensureHostInfo(): Promise<void> {
+    if (hostLoaded) return;
+    hostInfo = await host.getHostInfo();
+    hostLoaded = true;
+  }
+
+  async function refreshHostInfo(): Promise<void> {
+    applyHostInfo(await host.getHostInfo());
+  }
+
+  function isSessionStopped(session: string): boolean {
+    const rec = client.getRecords().rows.find((r) => r.session === session);
+    if (rec) return rec.status === "stopped";
+    return saved.some((s) => s.id === session) && !live.some((l) => l.id === session);
+  }
+
+  function followInternal(session: string): void {
+    followSeq++;
+    if (followedId && followedId !== session) {
+      client.unsubscribe(followedId);
     }
-  }
-
-  async function waitReply<K extends RawReplyEntry["kind"]>(
-    send: number,
-    kind: K,
-    timeoutMs = DEFAULT_WAIT_MS,
-  ): Promise<Extract<RawReplyEntry, { kind: K }>> {
-    const res = await waitFor(
-      (raw) => {
-        const out = raw.outcomes.find((o) => o.send === send && o.state === "failed");
-        if (out) return { err: out.reason ?? "Request failed" } as const;
-        const rep = replies.get(send);
-        if (rep?.kind === kind) return { ok: rep as Extract<RawReplyEntry, { kind: K }> } as const;
-        return undefined;
-      },
-      timeoutMs,
-    );
-    replies.delete(send);
-    if ("err" in res) throw new Error(res.err);
-    return res.ok;
-  }
-
-  const callOutcome = async (cmd: string, args?: Record<string, unknown>, timeoutMs: number | null = DEFAULT_WAIT_MS) =>
-    waitOutcome(await invoke<number>(cmd, args), timeoutMs);
-
-  async function callReply<K extends RawReplyEntry["kind"]>(
-    cmd: string,
-    kind: K,
-    args?: Record<string, unknown>,
-    timeoutMs = DEFAULT_WAIT_MS,
-  ): Promise<Extract<RawReplyEntry, { kind: K }>> {
-    return waitReply(await invoke<number>(cmd, args), kind, timeoutMs);
-  }
-
-  async function sendCustomOp(op: string, params: Record<string, unknown> = {}): Promise<number> {
-    const paramsJson = JSON.stringify(params);
-    if (typeof paramsJson !== "string") throw new Error("params must be a JSON object");
-    return invoke<number>("invoke_op", { op, paramsJson });
+    followedId = session;
+    client.subscribe(session);
+    emit();
   }
 
   return {
-    preview: false,
-    getSnapshot: async () => mapSnapshot(await refresh(), memory),
+    preview: host.preview,
+    getSnapshot: async () => {
+      await ensureHostInfo();
+      return snapshotNow();
+    },
     onState: async (handler) => {
+      await ensureHostInfo();
       handlers.add(handler);
-      const { release, ready } = acquireStateListener();
-      try {
-        await ready;
-      } catch (err) {
-        handlers.delete(handler);
-        release();
-        throw err;
-      }
+      handler(snapshotNow());
       return () => {
         handlers.delete(handler);
-        release();
       };
     },
-    onMenu: (handler) =>
-      listen<string>("helyx:menu", (e) => {
-        const mapped = mapMenuId(e.payload);
-        if (mapped) handler(mapped);
-      }),
-    followSession: (session) => invoke("follow_session", { sessionId: session }),
-    startSession: async (r) => {
-      const before = latestRaw?.followed ?? null;
-      const cwd = r.cwd?.trim() ? r.cwd : null;
-      await callOutcome("start_session", {
-        cwd,
-        model: r.model || null,
-        worktree: Boolean(r.worktree),
-        base: r.worktree?.base ?? null,
-        permissionMode: r.modes?.permission ?? NEW_THREAD_PERMISSION,
-        interactionMode: r.modes?.interaction ?? null,
-        prompt: r.prompt || null,
-        ...(r.effort ? { effort: r.effort } : {}),
-      }, null);
-      const next = await waitFor((raw) => (raw.followed && raw.followed !== before ? raw.followed : undefined));
-      if (r.effort) memory.efforts.set(next, r.effort);
-      return { session: next };
-    },
-    resumeSession: (session) => callOutcome("resume_session", { sessionId: session }, null),
-    sendMessage: async (session, text, delivery) => {
-      const send = await invoke<number>("send_message", { sessionId: session, text, kind: delivery });
-      if (delivery === "aside") {
-        const rep = await waitReply(send, "aside", OP_TIMEOUT_MS["session.aside"]);
-        return { kind: "aside", answer: rep.text };
+    onMenu: (handler) => host.onMenu(handler),
+
+    followSession: async (session) => {
+      const seq = ++followSeq;
+      try {
+        if (isSessionStopped(session)) {
+          await typedRequest("resume", { id: session });
+          if (seq !== followSeq) return;
+        }
+        followInternal(session);
+      } catch (err) {
+        throw formatWireError(err);
       }
-      if (delivery === "handoff") {
-        const rep = await waitReply(send, "handoff", OP_TIMEOUT_MS["session.handoff"]);
-        return { kind: "handoff", prompt: rep.prompt, source_session: rep.sourceSession };
-      }
-      await waitOutcome(send);
-      return { kind: "queued" };
     },
+
+    startSession: async (r: StartRequest) => {
+      try {
+        const params: JsonObject = {};
+        if (r.cwd?.trim()) params.cwd = r.cwd;
+        if (r.model) params.model = r.model;
+        if (r.worktree) {
+          if (!params.cwd) throw new Error("a worktree needs a folder");
+          const wt: JsonObject = { branch: `thread-${Date.now()}` };
+          const base = r.worktree.base?.trim();
+          if (base) wt.base = base;
+          params.worktree = wt;
+        }
+        params.permission_mode = r.modes?.permission ?? NEW_THREAD_PERMISSION;
+        if (r.modes?.interaction) {
+          params.interaction_mode = normalizeInteractionMode(r.modes.interaction);
+        }
+        if (r.effort) params.effort = r.effort;
+
+        const reply = await typedRequest("start", params);
+        if (reply.kind !== "session" && reply.kind !== "worktree_session") {
+          throw new Error("unexpected start reply");
+        }
+        const session = reply.session;
+        if (r.effort) memory.efforts.set(session, r.effort);
+        followInternal(session);
+        if (r.prompt?.trim()) {
+          await typedRequest("prompt", { session, text: r.prompt });
+        }
+        return { session };
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
+    resumeSession: async (session) => {
+      try {
+        await typedRequest("resume", { id: session });
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
+    sendMessage: async (session, text, delivery: Delivery): Promise<SendResult> => {
+      try {
+        if (delivery === "aside") {
+          const rep = await typedRequest("session.aside", { session, text });
+          if (rep.kind !== "aside") throw new Error("unexpected aside reply");
+          return { kind: "aside", answer: rep.text };
+        }
+        if (delivery === "handoff") {
+          const params: JsonObject = { session };
+          const goal = text.trim();
+          if (goal) params.goal = goal;
+          const rep = await typedRequest("session.handoff", params);
+          if (rep.kind !== "handoff") throw new Error("unexpected handoff reply");
+          return { kind: "handoff", prompt: rep.prompt, source_session: rep.source_session };
+        }
+        await typedRequest(delivery, { session, text });
+        return { kind: "queued" };
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
     answerAsk: async (session, askId, answer) => {
-      let payload = answer;
-      if (payload == null) {
-        const ask = latestRaw?.session?.asks.find((a) => a.askId === askId);
-        payload = ask?.request.kind === "approval" ? { decision: "deny" } : { cancelled: true };
+      try {
+        let payload = answer;
+        if (payload == null) {
+          const ask = client.getSession(session)?.asks.find((a) => a.ask_id === askId);
+          payload = ask?.request.kind === "approval" ? { decision: "deny" } : { cancelled: true };
+        }
+        await typedRequest("answer", { session, ask_id: askId, answer: payload as JsonObject });
+      } catch (err) {
+        throw formatWireError(err);
       }
-      await callOutcome("answer_ask", { sessionId: session, askId, answer: payload });
     },
-    abortTurn: (session) => callOutcome("abort_turn", { sessionId: session }, OP_TIMEOUT_MS.abort),
+
+    abortTurn: async (session) => {
+      try {
+        await typedRequest("abort", { session });
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
     setModel: async (session, model, effort) => {
-      // `effort` goes only when it is set: a server that does not know it ignores it.
-      const send = await invoke<number>("set_model", {
-        sessionId: session,
-        model,
-        ...(effort ? { effort } : {}),
-      });
-      if (effort) memory.efforts.set(session, effort);
-      else memory.efforts.delete(session);
-      await waitOutcome(send);
-      emitLocal();
-    },
-    setMode: async (session, modes) => {
-      const before = latestRaw?.session;
-      await callOutcome("set_mode", {
-        sessionId: session,
-        permissionMode: modes.permission ?? null,
-        interactionMode: modes.interaction ?? null,
-      });
-      if (latestRaw?.session?.id === session && latestRaw.session.instanceId === before?.instanceId) {
-        memory.modes.set(session, { ...memory.modes.get(session), ...modes });
-        emitLocal();
+      try {
+        const params: JsonObject = { session, model };
+        if (effort) params.effort = effort;
+        await typedRequest("set_model", params);
+        if (effort) memory.efforts.set(session, effort);
+        else memory.efforts.delete(session);
+        emit();
+      } catch (err) {
+        throw formatWireError(err);
       }
     },
-    organizeSession: (session, action) =>
-      callOutcome("organize_session", {
-        sessionId: session,
-        action: action.action,
-        snoozedUntil: action.action === "snooze" ? action.until : null,
-      }),
-    searchSessions: async (query) => (await callReply("search_sessions", "sessions_search", { query, limit: 25 })).hits,
-    gitDiff: async (cwd, scope) => {
-      const { diff, truncated, files } = await callReply("git_diff", "git_diff", { cwd, scope, base: null }, OP_TIMEOUT_MS["git.diff"]);
-      return { diff, truncated, files };
+
+    setMode: async (session, modes) => {
+      const params: JsonObject = { session };
+      const normalized: Record<string, string> = {};
+      if (modes.permission) {
+        params.permission_mode = modes.permission;
+        normalized.permission = modes.permission;
+      }
+      if (modes.interaction) {
+        const mode = normalizeInteractionMode(modes.interaction);
+        params.interaction_mode = mode;
+        normalized.interaction = mode;
+      }
+      if (!params.permission_mode && !params.interaction_mode) {
+        throw new Error("set_mode needs a permission mode or an interaction mode");
+      }
+      const beforeInstance = client.getSession(session)?.instance_id ?? null;
+      try {
+        await typedRequest("set_mode", params);
+      } catch (err) {
+        throw formatWireError(err);
+      }
+      if (followedId === session && client.getSession(session)?.instance_id === beforeInstance) {
+        memory.modes.set(session, { ...memory.modes.get(session), ...normalized });
+        emit();
+      }
     },
+
+    organizeSession: async (session, action: OrganizeAction) => {
+      try {
+        const params: JsonObject = { session, action: action.action };
+        if (action.action === "snooze") params.snoozed_until = action.until;
+        await typedRequest("session.organize", params);
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
+    searchSessions: async (query) => {
+      try {
+        const rep = await typedRequest("sessions.search", { query, limit: 25 });
+        return rep.kind === "sessions_search" ? rep.items : [];
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
+    gitDiff: async (cwd, scope) => {
+      try {
+        const rep = await typedRequest("git.diff", { cwd, scope });
+        if (rep.kind !== "git_diff") throw new Error("unexpected git.diff reply");
+        return { diff: rep.diff, truncated: rep.truncated, files: rep.files };
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
     gitCommit: async (cwd, message, paths) => {
       if (!paths.length) throw new Error("No files selected");
-      return (await callReply("git_commit", "git_commit", { cwd, message, paths }, OP_TIMEOUT_MS["git.commit"])).sha;
+      try {
+        const rep = await typedRequest("git.commit", { cwd, message, paths });
+        if (rep.kind !== "git_commit") throw new Error("unexpected git.commit reply");
+        return rep.sha;
+      } catch (err) {
+        throw formatWireError(err);
+      }
     },
-    gitPush: async (cwd) => (await callReply("git_push", "git_push", { cwd }, OP_TIMEOUT_MS["git.push"])).output,
-    checkpointsList: async (session) =>
-      (await callReply("checkpoints_list", "checkpoints_list", { sessionId: session }, OP_TIMEOUT_MS["checkpoints.list"])).checkpoints.map(
-        (c): Checkpoint => ({ turn_id: c.turnId, ref_name: c.refName, sha: c.sha, created_at: c.createdAt }),
-      ),
+
+    gitPush: async (cwd) => {
+      try {
+        const rep = await typedRequest("git.push", { cwd });
+        if (rep.kind !== "git_push") throw new Error("unexpected git.push reply");
+        return rep.output;
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
+    checkpointsList: async (session) => {
+      try {
+        const rep = await typedRequest("checkpoints.list", { session });
+        return rep.kind === "checkpoints_list" ? rep.checkpoints : [];
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
     checkpointsDiff: async (session, from, to) => {
-      const { diff, truncated } = await callReply(
-        "checkpoints_diff",
-        "checkpoints_diff",
-        { sessionId: session, from, to: to ?? null },
-        OP_TIMEOUT_MS["checkpoints.diff"],
-      );
-      return { diff, truncated };
+      try {
+        const params: JsonObject = { session, from };
+        if (to) params.to = to;
+        const rep = await typedRequest("checkpoints.diff", params);
+        if (rep.kind !== "checkpoints_diff") throw new Error("unexpected checkpoints.diff reply");
+        return { diff: rep.diff, truncated: rep.truncated };
+      } catch (err) {
+        throw formatWireError(err);
+      }
     },
+
     checkpointsRestore: async (session, turnId) => {
-      await callReply("checkpoints_restore", "checkpoints_restore", { sessionId: session, turnId }, OP_TIMEOUT_MS["checkpoints.restore"]);
+      try {
+        await typedRequest("checkpoints.restore", { session, turn_id: turnId });
+      } catch (err) {
+        throw formatWireError(err);
+      }
     },
+
     pairCreate: async (name) => {
-      const { link, expiresMs } = await callReply("pair_create", "pair_created", { name });
-      return { link, expires_ms: expiresMs };
+      try {
+        const rep = await typedRequest("pair.create", { kind: "client", name });
+        if (rep.kind !== "pair_created") throw new Error("unexpected pair.create reply");
+        return { link: rep.link, expires_ms: rep.expires_ms };
+      } catch (err) {
+        throw formatWireError(err);
+      }
     },
-    pairList: async () =>
-      (await callReply("pair_list", "pair_list")).peers.map(
-        (p): PairedPeer => ({ kind: p.kind, name: p.name, created_at: p.createdAt, connected: p.connected }),
-      ),
+
+    pairList: async () => {
+      try {
+        const rep = await typedRequest("pair.list");
+        return rep.kind === "pair_list" ? rep.peers : [];
+      } catch (err) {
+        throw formatWireError(err);
+      }
+    },
+
     pairRevoke: async (kind, name) => {
-      await callReply("pair_revoke", "pair_revoked", { kind, name });
+      try {
+        await typedRequest("pair.revoke", { kind, name });
+      } catch (err) {
+        throw formatWireError(err);
+      }
     },
+
     invoke: async <T,>(
       op: string,
       params: Record<string, unknown> = {},
       opts?: { timeoutMs?: number },
     ) => {
-      let send: number;
       try {
-        send = await sendCustomOp(op, params);
-      } catch (refused) {
-        // The bridge refused the name or the params: nothing went.
-        throw invokeError(refused instanceof Error ? refused.message : String(refused));
-      }
-      try {
-        return (await waitReply(send, "custom", opts?.timeoutMs ?? 315_000)).result as T;
-      } catch (failed) {
-        throw invokeError(failed instanceof Error ? failed.message : String(failed));
+        return (await client.customRequest(op, params as JsonObject, opts)) as T;
+      } catch (err) {
+        if (err instanceof WireError) {
+          throw invokeError(`${err.code}: ${err.message}`);
+        }
+        throw invokeError(err instanceof Error ? err.message : String(err));
       }
     },
-    invokeOp: sendCustomOp,
+
+    invokeOp: async (op, params = {}) => {
+      if (!CUSTOM_OP_RE.test(op)) {
+        throw new Error("the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'");
+      }
+      if (STREAM_OPS.has(op)) {
+        throw new Error("a subscription does not go as a custom op");
+      }
+      if (!isPlainObject(params)) {
+        throw new Error("the params are not a JSON object");
+      }
+      // Validate JSON serializability upfront (e.g. rejects BigInt / cycles) before firing.
+      JSON.stringify(params);
+      const send = nextInvokeSend++;
+      client.customRequest(op, params as JsonObject).catch(() => {});
+      return send;
+    },
+
+    connectPair: async (link) => {
+      const paired = await host.connectPair(link);
+      await refreshHostInfo();
+      return paired;
+    },
+
+    selectServer: async (target) => {
+      await host.selectServer(target);
+      await refreshHostInfo();
+    },
+
+    removePairedServer: async (name) => {
+      await host.removePairedServer(name);
+      await refreshHostInfo();
+    },
+
+    saveLargePaste: (text) => host.saveLargePaste(text),
+    openInFinder: (path) => host.openInFinder(path),
+    pickFolder: (defaultPath) => host.pickFolder(defaultPath),
+    addProject: async (path) => {
+      if (!memory.folders.includes(path)) {
+        memory.folders.push(path);
+        if (!host.preview) {
+          try {
+            localStorage.setItem(FOLDERS_KEY, JSON.stringify(memory.folders));
+          } catch {
+            // The folder stays for this run of the app.
+          }
+        }
+      }
+      emit();
+      return { id: path, name: folderName(path) };
+    },
+    pickFiles: () => host.pickFiles(),
+  };
+}
+
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Desktop `Bridge` over Tauri v2's thin `Channel<TunnelEvent>` transport. */
+export function createTauriBridge(): Bridge {
+  let hostReady: Promise<HostInfo | null> | null = null;
+  let activeListener: ((event: TunnelEvent) => void) | null = null;
+
+  const tunnel: Tunnel = {
+    onEvent(listener) {
+      let active = true;
+      activeListener = listener;
+      const channel = new Channel<TunnelEvent>();
+      channel.onmessage = (event) => {
+        if (active) listener(event);
+      };
+      hostReady = invoke<HostInfo>("tunnel_attach", { onEvent: channel }).then(
+        (info) => {
+          hostReady = null;
+          return info;
+        },
+        (err: unknown) => {
+          hostReady = null;
+          const reason = err instanceof Error ? err.message : String(err);
+          if (active) {
+            listener({ kind: "status", epoch: 1, status: { kind: "error", reason } });
+          }
+          return null;
+        },
+      );
+      return () => {
+        active = false;
+        if (activeListener === listener) activeListener = null;
+      };
+    },
+    send(epoch, frames) {
+      void invoke("tunnel_send", { epoch, frames }).catch((err: unknown) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        activeListener?.({ kind: "status", epoch, status: { kind: "error", reason } });
+      });
+    },
+    breakConnection(epoch, reason) {
+      void invoke("tunnel_break", { epoch, reason }).catch(() => {});
+    },
+  };
+
+  const host: HostAdapter = {
+    preview: false,
+    getHostInfo: async () => {
+      if (hostReady) {
+        const info = await hostReady;
+        if (info) return info;
+      }
+      return invoke<HostInfo>("get_host_info");
+    },
+    onHostInfo: (handler) => listen<HostInfo>("helyx:host", (e) => handler(e.payload)),
+    onMenu: (handler) =>
+      listen<string>("helyx:menu", (e) => {
+        const mapped = mapMenuId(e.payload);
+        if (mapped) handler(mapped);
+      }),
     connectPair: (link) => invoke<PairedServer>("connect_pair", { link }),
     selectServer: (target) =>
       invoke("select_server", { kind: target.kind, name: target.kind === "paired" ? target.name : null }),
     removePairedServer: (name) => invoke("remove_paired_server", { name }),
-    saveLargePaste: async (text) => {
-      const saved = await invoke<{ path: string; bytes: number; reference: string }>(
-        "save_large_paste",
-        { text },
-      );
-      return saved.path;
-    },
+    saveLargePaste: async (text) =>
+      (await invoke<{ path: string; bytes: number; reference: string }>("save_large_paste", { text })).path,
     openInFinder: (path) => invoke("open_in_finder", { path }),
     pickFolder: async (defaultPath) => {
-      const picked = await open({
-        directory: true,
-        multiple: false,
-        defaultPath: defaultPath ?? undefined,
-      });
+      const picked = await open({ directory: true, multiple: false, defaultPath: defaultPath ?? undefined });
       return typeof picked === "string" ? picked : null;
-    },
-    addProject: async (path) => {
-      if (!memory.folders.includes(path)) {
-        memory.folders.push(path);
-        try {
-          localStorage.setItem(FOLDERS_KEY, JSON.stringify(memory.folders));
-        } catch {
-          // The folder stays for this run of the app.
-        }
-      }
-      emitLocal();
-      return { id: path, name: folderName(path) };
     },
     pickFiles: async () => {
       const picked = await open({ multiple: true });
       return Array.isArray(picked) ? picked : picked ? [picked] : [];
     },
   };
+
+  return createWireBridge(tunnel, host);
 }
 
 export function createBridge(): Bridge {

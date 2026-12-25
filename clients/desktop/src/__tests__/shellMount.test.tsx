@@ -1,12 +1,16 @@
 // @vitest-environment happy-dom
 // Shell state subscription retry when `bridge.onState` fails on startup.
 
-import { act, useState } from "react";
+import { StrictMode, act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Bridge } from "../lib/bridge";
+import { FakeTunnel, type JsonObject } from "../../../shared/wire";
+import { App } from "../App";
+import * as bridgeMod from "../lib/bridge";
+import { createWireBridge, type Bridge, type HostAdapter } from "../lib/bridge";
 import { BUILTIN_SLASH_COMMANDS } from "../lib/commands";
 import { createMockBridge } from "../lib/mock";
+import { codingAgent } from "../products/coding_agent";
 import type { DesktopState } from "../lib/types";
 import { Composer } from "../shell/Composer";
 import { Shell } from "../shell/Shell";
@@ -122,5 +126,163 @@ describe("Shell onState subscription", () => {
     } finally {
       window.removeEventListener("keydown", onWindowKey);
     }
+  });
+
+  it("creates only one bridge per webview when App mounts under React StrictMode", async () => {
+    const spy = vi.spyOn(bridgeMod, "createBridge").mockReturnValue(createMockBridge());
+    try {
+      await act(async () => {
+        root.render(
+          <StrictMode>
+            <App />
+          </StrictMode>,
+        );
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("does not send local folder paths to a paired server via commands.list when host metadata arrives late", async () => {
+    const tunnel = new FakeTunnel();
+    const sentCommands: { epoch: number; op: string; params: JsonObject }[] = [];
+    tunnel.onSend = (epoch, frames) => {
+      const out: JsonObject[] = [];
+      for (const raw of frames) {
+        const req = JSON.parse(raw) as { type: string; id?: string; op?: string; params?: JsonObject };
+        if (req.type !== "req" || !req.id || !req.op) continue;
+        sentCommands.push({ epoch, op: req.op, params: req.params ?? {} });
+        if (req.op === "records.subscribe") out.push({ type: "res", id: req.id, ok: true, result: { records: [], more: false } });
+        else if (req.op === "providers.list") out.push({ type: "res", id: req.id, ok: true, result: { providers: [] } });
+        else if (req.op === "sessions.saved") out.push({ type: "res", id: req.id, ok: true, result: { items: [], next: null } });
+        else if (req.op === "worktrees.list") out.push({ type: "res", id: req.id, ok: true, result: { worktrees: [] } });
+        else if (req.op === "commands.list") out.push({ type: "res", id: req.id, ok: true, result: { commands: [] } });
+        else out.push({ type: "res", id: req.id, ok: true, result: {} });
+      }
+      if (out.length > 0) queueMicrotask(() => tunnel.emitFrames(out, epoch));
+    };
+
+    const host: HostAdapter = {
+      preview: true,
+      getHostInfo: async () => ({
+        dataDir: "/tmp/helyx",
+        initialCwd: "/local/private",
+        activeServer: { kind: "local" },
+        pairedServers: [{ name: "vps", address: "100.64.0.2:4443" }],
+      }),
+      onMenu: async () => () => {},
+      connectPair: async () => ({ name: "vps", address: "100.64.0.2:4443" }),
+      selectServer: async () => {},
+      removePairedServer: async () => {},
+      saveLargePaste: async () => "/tmp/p",
+      openInFinder: async () => {},
+      pickFolder: async () => null,
+      pickFiles: async () => [],
+    };
+    const bridge = createWireBridge(tunnel, host);
+    // Remote tunnel connects BEFORE host metadata updates away from `{ kind: "local" }`.
+    tunnel.connect(["coding"], "100.64.0.2:4443");
+
+    await act(async () => {
+      root.render(<Shell bridge={bridge} products={[codingAgent]} />);
+    });
+    await tick(100);
+
+    const leaked = sentCommands.filter(
+      (c) => (c.op === "commands.list" || c.op === "worktrees.list") && c.params.cwd === "/local/private",
+    );
+    expect(leaked).toEqual([]);
+  });
+
+  it("preserves the local initial project folder when switching paired -> local before the old remote tunnel stops", async () => {
+    const tunnel = new FakeTunnel();
+    const starts: JsonObject[] = [];
+    tunnel.onSend = (epoch, frames) => {
+      const out: JsonObject[] = [];
+      for (const raw of frames) {
+        const req = JSON.parse(raw) as { type: string; id?: string; op?: string; params?: JsonObject };
+        if (req.type !== "req" || !req.id || !req.op) continue;
+        if (req.op === "records.subscribe") out.push({ type: "res", id: req.id, ok: true, result: { records: [], more: false } });
+        else if (req.op === "providers.list") {
+          out.push({
+            type: "res",
+            id: req.id,
+            ok: true,
+            result: { providers: [{ id: "kestrel", kind: "api", available: true, models: ["large-4"] }] },
+          });
+        } else if (req.op === "sessions.saved") out.push({ type: "res", id: req.id, ok: true, result: { items: [], next: null } });
+        else if (req.op === "worktrees.list") out.push({ type: "res", id: req.id, ok: true, result: { worktrees: [] } });
+        else if (req.op === "commands.list") out.push({ type: "res", id: req.id, ok: true, result: { commands: [] } });
+        else if (req.op === "start") {
+          starts.push(req.params ?? {});
+          out.push({ type: "res", id: req.id, ok: true, result: { session: "s-local" } });
+        } else out.push({ type: "res", id: req.id, ok: true, result: {} });
+      }
+      if (out.length > 0) queueMicrotask(() => tunnel.emitFrames(out, epoch));
+    };
+
+    let hostListener: ((info: bridgeMod.HostInfo) => void) | null = null;
+    const emitHost = (info: bridgeMod.HostInfo) => hostListener?.(info);
+    let activeServer: bridgeMod.HostInfo["activeServer"] = { kind: "paired", name: "vps", address: "100.64.0.2:4443" };
+    const currentHost = (): bridgeMod.HostInfo => ({
+      dataDir: "/tmp/helyx",
+      initialCwd: "/local/project",
+      activeServer,
+      pairedServers: [{ name: "vps", address: "100.64.0.2:4443" }],
+    });
+
+    const hostAdapter: HostAdapter = {
+      preview: true,
+      getHostInfo: async () => currentHost(),
+      onHostInfo: (cb) => {
+        hostListener = cb;
+        return () => {
+          hostListener = null;
+        };
+      },
+      onMenu: async () => () => {},
+      connectPair: async () => ({ name: "vps", address: "100.64.0.2:4443" }),
+      selectServer: async () => {},
+      removePairedServer: async () => {},
+      saveLargePaste: async () => "/tmp/p",
+      openInFinder: async () => {},
+      pickFolder: async () => null,
+      pickFiles: async () => [],
+    };
+    const bridge = createWireBridge(tunnel, hostAdapter, currentHost());
+    tunnel.connect(["coding"], "100.64.0.2:4443");
+
+    await act(async () => {
+      root.render(<Shell bridge={bridge} products={[codingAgent]} />);
+    });
+    await tick(50);
+
+    // Host publishes Local BEFORE the old remote tunnel stops (matching Desktop::switch order).
+    activeServer = { kind: "local" };
+    await act(async () => {
+      emitHost(currentHost());
+    });
+    // Now the old remote tunnel stops (`starting` on epoch 2) and Local connects.
+    await act(async () => {
+      tunnel.emitStatus({ kind: "starting" }, tunnel.epoch + 1);
+      tunnel.emitStatus({ kind: "connected", extensions: ["coding"], remote: null }, tunnel.epoch);
+    });
+    await tick(50);
+
+    // Submitting a prompt in the Local New Thread stage must include the initial local folder.
+    const area = host.querySelector("textarea")!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setNativeValue.call(area, "Hello local");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      area.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await tick(50);
+
+    expect(starts).toHaveLength(1);
+    expect(starts[0].cwd).toBe("/local/project");
   });
 });

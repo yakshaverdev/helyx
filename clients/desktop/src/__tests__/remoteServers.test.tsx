@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { createClientMemory, mapSnapshot, type RawAppSnapshot } from "../lib/bridge";
+import { createClientMemory, mapWireState, type WireBridgeViewInput } from "../lib/bridge";
+import { createRecordsFeed } from "../../../shared/wire";
 import { createMockBridge } from "../lib/mock";
 import { parsePairLink, pairUrl } from "../lib/pairing";
 import { PAIR_HINT, RemoteServers } from "../shell/RemoteServers";
@@ -42,18 +43,34 @@ describe("remote servers", () => {
   });
 
   it("maps snapshot server state for local (with log_path) and paired (without local log_path) servers", () => {
-    const raw = (partial: Partial<RawAppSnapshot> = {}): RawAppSnapshot => ({
-      revision: 1, dataDir: "/tmp/helyx", initialCwd: null, connection: "connection refused",
-      hasRecords: false, followed: null, providers: [], records: [], live: [], saved: [],
-      worktrees: [], outcomes: [], replies: [], session: null, ...partial,
+    const view = (
+      activeServer: WireBridgeViewInput["host"]["activeServer"] = { kind: "local" },
+      pairedServers: WireBridgeViewInput["host"]["pairedServers"] = [],
+    ): WireBridgeViewInput => ({
+      wire: {
+        epoch: 1,
+        status: { kind: "error", reason: "connection refused" },
+        extensions: [],
+        sessions: new Map(),
+        records: createRecordsFeed(),
+        recordsLive: false,
+        outstanding: [],
+      },
+      host: { dataDir: "/tmp/helyx", initialCwd: null, activeServer, pairedServers },
+      hasRecords: false,
+      providers: [],
+      live: [],
+      saved: [],
+      worktrees: [],
+      followedId: null,
     });
-    const local = mapSnapshot(raw(), createClientMemory());
+    const local = mapWireState(view(), createClientMemory());
     expect(local.active_server).toEqual({ kind: "local" });
     expect(local.paired_servers).toEqual([]);
     expect(local.server).toMatchObject({ kind: "error", log_path: "/tmp/helyx/server.log" });
 
     const vps = { name: "vps", address: "100.64.0.2:4443" };
-    const remote = mapSnapshot(raw({ activeServer: { kind: "paired", ...vps }, pairedServers: [vps] }), createClientMemory());
+    const remote = mapWireState(view({ kind: "paired", ...vps }, [vps]), createClientMemory());
     expect(remote.active_server).toEqual({ kind: "paired", ...vps });
     expect(remote.paired_servers).toEqual([vps]);
     expect(remote.server).toMatchObject({ kind: "error", log_path: null });

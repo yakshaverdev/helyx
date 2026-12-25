@@ -1,156 +1,382 @@
-//! The network thread of the active server, and the switch to another one.
-//! A switch ends the thread as the `Drop` of the connection of
-//! `clients/rust/ffi` does: an explicit stop command, then the closed channel,
-//! then a join, so no two threads write `Shared`. It holds no Tauri type.
+//! Thin tunnel manager for the desktop shell (ADR 0019).
+//!
+//! Runs one `helyx_client_net::tunnel` thread at a time, translates per-tunnel
+//! epochs onto a strictly monotonic epoch sequence across server switches, and
+//! serializes attach-replay with live event delivery under a single mutex so
+//! the webview `Channel` can never observe out-of-order status or frames.
 
 use crate::state::{Connect, paired_server, read_local_server};
-use helyx_client_net::{Command, Shared, stop};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use helyx_client_net::{TunnelEvent, TunnelHandle, TunnelSource, TunnelStatus, spawn_tunnel};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-/// The thread of one server at a time, its commands, and the state it shares.
+/// Wire-compatible status payload matching `TunnelStatus` in `clients/shared/wire/types.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireTunnelStatus {
+    Starting,
+    Connected {
+        extensions: Vec<String>,
+        remote: Option<String>,
+    },
+    Reconnecting,
+    Refused {
+        server_protocol: u64,
+    },
+    Closed {
+        code: Option<u16>,
+        will_reconnect: bool,
+    },
+    Error {
+        reason: String,
+    },
+}
+
+impl From<TunnelStatus> for WireTunnelStatus {
+    fn from(status: TunnelStatus) -> Self {
+        match status {
+            TunnelStatus::Starting => Self::Starting,
+            TunnelStatus::Connected { extensions, remote } => {
+                Self::Connected { extensions, remote }
+            }
+            TunnelStatus::Reconnecting => Self::Reconnecting,
+            TunnelStatus::Refused { server_protocol } => Self::Refused { server_protocol },
+            TunnelStatus::Closed {
+                code,
+                will_reconnect,
+            } => Self::Closed {
+                code,
+                will_reconnect,
+            },
+            TunnelStatus::Error { reason } => Self::Error { reason },
+        }
+    }
+}
+
+/// Wire-compatible single ordered event stream matching `TunnelEvent` in
+/// `clients/shared/wire/types.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireTunnelEvent {
+    Status {
+        epoch: u64,
+        status: WireTunnelStatus,
+    },
+    Frames {
+        epoch: u64,
+        frames: Vec<String>,
+    },
+}
+
+pub type EventSink = Arc<dyn Fn(WireTunnelEvent) + Send + Sync>;
+
+struct HubState {
+    last_epoch: u64,
+    last_status: WireTunnelStatus,
+    /// True once any attached sink has observed `Connected` on the current tunnel.
+    /// A subsequent `attach` (e.g. webview reload) must restart on a fresh epoch so
+    /// the new `WireClient` never shares an authenticated connection with an older
+    /// client's server-side subscriptions (ADR 0019 §2).
+    ever_connected: bool,
+    sink: Option<EventSink>,
+}
+
+struct ActiveTunnel {
+    base_epoch: u64,
+    muted: Arc<AtomicBool>,
+    handle: TunnelHandle,
+    thread: Option<JoinHandle<String>>,
+}
+
+/// Owns the active transport tunnel and atomic ordered event delivery.
 pub struct Network {
-    shared: Arc<Mutex<Shared>>,
-    commands: Mutex<Sender<Command>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-    /// Takes one wake-up of the pump for each change.
-    changed: SyncSender<()>,
+    hub: Arc<Mutex<HubState>>,
+    active: Mutex<ActiveTunnel>,
 }
 
 impl Network {
-    /// Starts the thread of `connect`.
-    pub fn start(connect: Connect, changed: SyncSender<()>) -> Network {
-        let shared = Arc::new(Mutex::new(Shared::new()));
-        let (commands, thread) = spawn(connect, shared.clone(), changed.clone());
+    /// Starts the initial tunnel for `connect`. `on_paired_connected` fires once
+    /// when a `Connect::Pairing` tunnel reaches `Connected` (after `Store::save`).
+    pub fn start(connect: Connect, on_paired_connected: Arc<dyn Fn() + Send + Sync>) -> Network {
+        let hub = Arc::new(Mutex::new(HubState {
+            last_epoch: 1,
+            last_status: WireTunnelStatus::Starting,
+            ever_connected: false,
+            sink: None,
+        }));
+        let active = spawn_active(connect, 0, hub.clone(), on_paired_connected);
         Network {
-            shared,
-            commands: Mutex::new(commands),
-            thread: Mutex::new(Some(thread)),
-            changed,
+            hub,
+            active: Mutex::new(active),
         }
     }
 
-    pub fn shared(&self) -> MutexGuard<'_, Shared> {
-        self.shared.lock().unwrap()
-    }
-
-    pub fn send(&self, command: Command) -> Result<(), String> {
-        (self.commands.lock().unwrap().send(command))
-            .map_err(|_| "the network thread stopped".to_owned())
-    }
-
-    /// Ends the thread, runs `reset` while no thread runs, and starts the
-    /// thread of `connect`. The pump then reads the new state.
-    pub fn switch(&self, connect: Connect, reset: impl FnOnce()) {
-        let mut thread = self.thread.lock().unwrap();
-        let (commands, next) = {
-            // The new channel takes the commands of the host from now on; the
-            // thread reads them once it starts.
-            let (sender, receive) = channel();
-            let old = std::mem::replace(&mut *self.commands.lock().unwrap(), sender.clone());
-            stop(&old);
-            drop(old);
-            (sender, receive)
+    /// Attaches a new ordered event sink and atomically replays the latest
+    /// `(epoch, status)` under the same lock as live event delivery (ADR 0019 §2).
+    /// If a prior sink already observed `Connected` (e.g., webview page reload),
+    /// restarts the active tunnel onto a fresh epoch so the new `WireClient` starts
+    /// with clean server-side subscriptions.
+    pub fn attach(
+        &self,
+        sink: EventSink,
+        reconnect: Connect,
+        on_paired_connected: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let mut active = self.active.lock().unwrap();
+        let needs_restart = {
+            let mut guard = self.hub.lock().unwrap();
+            if guard.sink.is_some() && guard.ever_connected {
+                // Mute the old tunnel while still holding `hub` so no in-flight frame
+                // from the old tunnel can reach the replacement sink before `Starting`.
+                active.muted.store(true, Ordering::SeqCst);
+                guard.sink = Some(sink);
+                true
+            } else {
+                let replay = WireTunnelEvent::Status {
+                    epoch: guard.last_epoch,
+                    status: guard.last_status.clone(),
+                };
+                if matches!(guard.last_status, WireTunnelStatus::Connected { .. }) {
+                    guard.ever_connected = true;
+                }
+                sink(replay);
+                guard.sink = Some(sink);
+                false
+            }
         };
-        if let Some(old) = thread.take() {
-            let _ = old.join();
+        if needs_restart {
+            self.switch_locked(&mut active, reconnect, on_paired_connected);
         }
-        reset();
-        *thread = Some(run(
-            connect,
-            self.shared.clone(),
-            commands,
-            next,
-            self.changed.clone(),
-        ));
-        let _ = self.changed.try_send(());
+    }
+
+    /// Sends outbound wire frames for `external_epoch` (stale epochs are dropped).
+    pub fn send(&self, external_epoch: u64, frames: Vec<String>) {
+        let guard = self.active.lock().unwrap();
+        if let Some(local_epoch) = external_epoch.checked_sub(guard.base_epoch)
+            && local_epoch > 0
+        {
+            guard.handle.send(local_epoch, frames);
+        }
+    }
+
+    /// Signals a server protocol break on `external_epoch` (stale epochs are dropped).
+    pub fn break_connection(&self, external_epoch: u64, reason: String) {
+        let guard = self.active.lock().unwrap();
+        if let Some(local_epoch) = external_epoch.checked_sub(guard.base_epoch)
+            && local_epoch > 0
+        {
+            guard.handle.break_connection(local_epoch, reason);
+        }
+    }
+
+    /// Stops and joins the current tunnel, emits a fresh `Starting` status at
+    /// `next_base + 1`, and starts a new tunnel for `connect`.
+    pub fn switch(&self, connect: Connect, on_paired_connected: Arc<dyn Fn() + Send + Sync>) {
+        let mut active = self.active.lock().unwrap();
+        self.switch_locked(&mut active, connect, on_paired_connected);
+    }
+
+    fn switch_locked(
+        &self,
+        active: &mut ActiveTunnel,
+        connect: Connect,
+        on_paired_connected: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        active.muted.store(true, Ordering::SeqCst);
+        active.handle.stop();
+        if let Some(thread) = active.thread.take() {
+            let _ = thread.join();
+        }
+        let next_base = {
+            let mut guard = self.hub.lock().unwrap();
+            let base = guard.last_epoch;
+            guard.last_epoch = base + 1;
+            guard.last_status = WireTunnelStatus::Starting;
+            guard.ever_connected = false;
+            if let Some(sink) = guard.sink.as_ref() {
+                sink(WireTunnelEvent::Status {
+                    epoch: guard.last_epoch,
+                    status: WireTunnelStatus::Starting,
+                });
+            }
+            base
+        };
+        *active = spawn_active(connect, next_base, self.hub.clone(), on_paired_connected);
     }
 }
 
-/// A new channel and the thread of `connect` on it.
-fn spawn(
-    connect: Connect,
-    shared: Arc<Mutex<Shared>>,
-    changed: SyncSender<()>,
-) -> (Sender<Command>, JoinHandle<()>) {
-    let (commands, receive) = channel();
-    let thread = run(connect, shared, commands.clone(), receive, changed);
-    (commands, thread)
+impl Drop for Network {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap();
+        active.muted.store(true, Ordering::SeqCst);
+        active.handle.stop();
+        if let Some(thread) = active.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
-/// Runs the network layer on the server of `connect` until the channel of
-/// `commands` closes. The saved sessions of the sidebar are asked once; the
-/// thread keeps them.
-fn run(
+fn spawn_active(
     connect: Connect,
-    shared: Arc<Mutex<Shared>>,
-    commands: Sender<Command>,
-    receive: Receiver<Command>,
-    changed: SyncSender<()>,
-) -> JoinHandle<()> {
-    let _ = commands.send(Command::Saved { after: None });
-    std::thread::spawn(move || {
-        // One slot: a change that finds it full is in the next read anyway.
-        let notify = move || {
-            let _ = changed.try_send(());
+    base_epoch: u64,
+    hub: Arc<Mutex<HubState>>,
+    on_paired_connected: Arc<dyn Fn() + Send + Sync>,
+) -> ActiveTunnel {
+    let is_pairing = matches!(connect, Connect::Pairing { .. });
+    let muted = Arc::new(AtomicBool::new(false));
+    let event_muted = muted.clone();
+    let (source, store): (
+        Box<TunnelSource>,
+        Option<Box<dyn helyx_client_net::Store + Send>>,
+    ) = match connect {
+        Connect::Local(data_dir) => (Box::new(move || read_local_server(&data_dir)), None),
+        Connect::Paired { store, name } => {
+            let saved = store.clone();
+            (
+                Box::new(move || paired_server(&saved, &name)),
+                Some(Box::new(store)),
+            )
+        }
+        Connect::Pairing { store, server } => {
+            (Box::new(move || Ok(server.clone())), Some(Box::new(store)))
+        }
+    };
+
+    let (handle, thread) = spawn_tunnel(source, store, move |event| {
+        if event_muted.load(Ordering::SeqCst) {
+            return;
+        }
+        let (wire_event, notify_paired) = match event {
+            TunnelEvent::Status { epoch, status } => {
+                let notify = is_pairing && matches!(status, TunnelStatus::Connected { .. });
+                let ext_epoch = base_epoch + epoch;
+                let wire_status = WireTunnelStatus::from(status);
+                (
+                    WireTunnelEvent::Status {
+                        epoch: ext_epoch,
+                        status: wire_status,
+                    },
+                    notify,
+                )
+            }
+            TunnelEvent::Frames { epoch, frames } => (
+                WireTunnelEvent::Frames {
+                    epoch: base_epoch + epoch,
+                    frames,
+                },
+                false,
+            ),
         };
-        let line = match connect {
-            // The server file is read again before each connection, so a
-            // server that restarted at another port and with another token is
-            // found.
-            Connect::Local(data_dir) => {
-                let source = move || read_local_server(&data_dir);
-                helyx_client_net::run(&source, None, &shared, &receive, &notify)
+        if notify_paired {
+            on_paired_connected();
+        }
+        let mut guard = hub.lock().unwrap();
+        if event_muted.load(Ordering::SeqCst) {
+            return;
+        }
+        match &wire_event {
+            WireTunnelEvent::Status { epoch, status } => {
+                guard.last_epoch = *epoch;
+                guard.last_status = status.clone();
+                if guard.sink.is_some() && matches!(status, WireTunnelStatus::Connected { .. }) {
+                    guard.ever_connected = true;
+                }
             }
-            Connect::Paired { store, name } => {
-                let saved = store.clone();
-                let source = move || paired_server(&saved, &name);
-                helyx_client_net::run(&source, Some(&store), &shared, &receive, &notify)
+            WireTunnelEvent::Frames { epoch, .. } => {
+                guard.last_epoch = *epoch;
             }
-            // The pairing keeps its server: its state is saved at the welcome
-            // of the first connection, and the later ones carry the key.
-            Connect::Pairing { store, server } => {
-                let source = move || Ok::<_, String>(server.clone());
-                helyx_client_net::run(&source, Some(&store), &shared, &receive, &notify)
-            }
-        };
-        eprintln!("helyx-code: the network thread ended: {line}");
-    })
+        }
+        if let Some(sink) = guard.sink.as_ref() {
+            sink(wire_event);
+        }
+    });
+
+    ActiveTunnel {
+        base_epoch,
+        muted,
+        handle,
+        thread: Some(thread),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::sync_channel;
+    use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
-    /// Waits for the line of the connection to be `line`.
-    fn wait_for_line(network: &Network, line: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while network.shared().line != line {
-            assert!(
-                Instant::now() < deadline,
-                "the line stays {:?}",
-                network.shared().line
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     #[test]
-    fn a_switch_ends_the_thread_and_starts_one_on_the_new_server() {
-        let (changed, _changes) = sync_channel(1);
-        let network = Network::start(Connect::Local("/no/helyx/a".into()), changed);
-        wait_for_line(&network, "no server runs for the data folder");
+    fn switch_advances_epochs_monotonically_and_replays_status_on_attach() {
+        let noop = Arc::new(|| {});
+        let network = Network::start(Connect::Local("/no/helyx/a".into()), noop.clone());
+        let (tx, rx) = channel();
+        network.attach(
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            Connect::Local("/no/helyx/a".into()),
+            noop.clone(),
+        );
 
-        let mut reset = false;
-        network.switch(Connect::Local("/no/helyx/b".into()), || {
-            *network.shared() = Shared::new();
-            reset = true;
-        });
-        assert!(reset);
-        wait_for_line(&network, "no server runs for the data folder");
-        assert_eq!(network.send(Command::Live), Ok(()));
+        // Wait for initial source error on epoch 1.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for error");
+            if let Ok(WireTunnelEvent::Status {
+                epoch: 1,
+                status: WireTunnelStatus::Error { reason },
+            }) = rx.recv_timeout(Duration::from_millis(50))
+            {
+                assert_eq!(reason, "no server runs for the data folder");
+                break;
+            }
+        }
+
+        // Switching to a new target advances the epoch strictly past 1.
+        network.switch(Connect::Local("/no/helyx/b".into()), noop.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let switched_epoch = loop {
+            assert!(Instant::now() < deadline, "timed out waiting for epoch 2");
+            if let Ok(WireTunnelEvent::Status {
+                epoch,
+                status: WireTunnelStatus::Error { reason },
+            }) = rx.recv_timeout(Duration::from_millis(50))
+            {
+                assert!(epoch >= 2, "expected epoch >= 2 after switch, got {epoch}");
+                assert_eq!(reason, "no server runs for the data folder");
+                break epoch;
+            }
+        };
+
+        // Re-attaching after a previous sink observed `Connected` (page reload)
+        // restarts the tunnel on a strictly newer epoch with `Starting`.
+        {
+            let mut guard = network.hub.lock().unwrap();
+            guard.last_status = WireTunnelStatus::Connected {
+                extensions: vec![],
+                remote: None,
+            };
+            guard.ever_connected = true;
+        }
+        let (tx2, rx2) = channel();
+        network.attach(
+            Arc::new(move |ev| {
+                let _ = tx2.send(ev);
+            }),
+            Connect::Local("/no/helyx/c".into()),
+            noop,
+        );
+        let first = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("starting event");
+        assert_eq!(
+            first,
+            WireTunnelEvent::Status {
+                epoch: switched_epoch + 1,
+                status: WireTunnelStatus::Starting,
+            }
+        );
     }
 }
