@@ -9,7 +9,7 @@ defmodule Helyx.ModelContext.HelyxDocs do
   @docs_root if Path.join(@checkout, "plugins/bundled/lib/helyx/model_context") == __DIR__,
                do: @checkout
   @docs_rule "You run in Helyx. Read these files only when the user asks about Helyx itself: its plugins, " <>
-               "tools, providers, TUI, sessions, or compaction. Use your normal tools to read them."
+               "tools, providers, clients, sessions, or compaction. Use your normal tools to read them."
   @docs_map [
     {"architecture and plugins",
      [
@@ -28,11 +28,10 @@ defmodule Helyx.ModelContext.HelyxDocs do
        "docs/features/coding-agent.md",
        "docs/adr/0003-hands-process.md"
      ]},
-    {"TUI and clients",
+    {"clients",
      [
        "docs/adr/0006-client-contract.md",
-       "docs/features/wire-protocol.md",
-       "docs/features/tui-session-switch.md"
+       "docs/features/wire-protocol.md"
      ]},
     {"sessions and hub",
      [

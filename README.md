@@ -23,16 +23,16 @@ Core stays small. It contains plugin registration, OTP supervision, clean sessio
 Everything else, including providers, tools, model context, compaction, and hooks, is a plugin.
 The five interfaces are `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook` (`docs/adr/0013-hooks.md`, `docs/features/hooks.md`).
 Bundled server modules beside Core — `Helyx.Transport.WebSocket` (`docs/adr/0008-client-server-wire.md`) and `Helyx.Hub` (identity, projects, records, schedules, webhooks; `docs/adr/0010-hub.md`) — are started in a product's supervision tree and use the public session API rather than registering as Core plugins.
-A user interface, such as the TUI, is a client host: it attaches over the wire (`Helyx.Client.Wire`) and is not registered as a Core plugin.
+A user interface — such as the Tauri v2 desktop app or Expo/React Native mobile app — is a client host: it attaches over the WebSocket wire and is not registered as a Core plugin.
 
-The plugins that ship with Helyx live in one Mix project, `plugins/bundled` (app `helyx_plugins`). A product depends on it and registers the modules it wants. The project also holds bundled server/client code that is not a Core plugin, including `Helyx.Transport.WebSocket`, `Helyx.Hub`, and `Helyx.Client.Wire` (`docs/adr/0005-one-project-for-bundled-plugins.md`). Building `helyx_plugins` and `coding_agent` requires a POSIX C compiler (`cc`, override via `CC`) to compile their native helpers (`helyx_watchdog`, `helyx_lock`, `helyx_serve`), with zero runtime Perl dependency. The optional terminal client lives in its own Mix package, `plugins/tui` (app `helyx_tui`), so headless products do not pull in `ex_ratatui`. External plugins are separate packages under their own module root.
+The plugins that ship with Helyx live in one Mix project, `plugins/bundled` (app `helyx_plugins`). A product depends on it and registers the modules it wants. The project also holds bundled server/client code that is not a Core plugin, including `Helyx.Transport.WebSocket`, `Helyx.Hub`, and `Helyx.Client.Wire` (`docs/adr/0005-one-project-for-bundled-plugins.md`). Building `helyx_plugins` and `coding_agent` requires a POSIX C compiler (`cc`, override via `CC`) to compile their native helpers (`helyx_watchdog`, `helyx_lock`, `helyx_serve`), with zero runtime Perl dependency. External plugins are separate packages under their own module root.
 
 ## Architecture
 
-One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 1; `docs/features/wire-protocol.md`). Shipped clients include the optional TUI (`plugins/tui`, via `Helyx.Client.Wire`), the Tauri v2 desktop app (`clients/desktop`), and the Expo/React Native mobile app (`clients/mobile`), with the native apps sharing `clients/rust/core` + `net` (+ `ffi` on mobile).
+One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 1; `docs/features/wire-protocol.md`). Shipped clients include the Tauri v2 desktop app (`clients/desktop`) and the Expo/React Native mobile app (`clients/mobile`), sharing `clients/rust/core` + `net` (+ `ffi` on mobile), plus the `helyx` CLI (`apps/coding_agent`).
 
 ```text
-Clients (TUI via Helyx.Client.Wire, Tauri v2 desktop, mobile)
+Clients (Tauri v2 desktop, Expo/RN mobile, helyx CLI)
   ↕ the wire: WebSocket, JSON frames (protocol 1)
 Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
   ├── Session processes (OTP supervised)

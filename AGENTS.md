@@ -27,7 +27,6 @@ docs/
 lib/helyx/         Helyx core, interfaces, session, and message shapes
 test/              Core tests (mirrors lib/)
 plugins/bundled/   Bundled plugins (`helyx_plugins`, path dep on root)
-plugins/tui/       Optional TUI client (`helyx_tui`, depends on `ex_ratatui`)
 apps/<name>/       Products, one Mix project each
 clients/rust/      Shared Rust client kit (`core`, `net`, `ffi`)
 clients/desktop/   Tauri v2 desktop app (`src/` React/TS UI, `src-tauri/` Rust bridge)
@@ -42,12 +41,12 @@ Run from the repository root:
 - `cd plugins/bundled && mix test path/to/file_test.exs`: run one bundled plugin test file
 - `mix format`: format Elixir code
 - `mix precommit`: **scoped, machine-locked local gate.** Detects changed Mix projects relative to `origin/master`, restores/publishes the local deps cache, runs `deps.get --check-locked`, `format`, `compile --warnings-as-errors`, scoped `credo --strict`, and sequential `mix test` only for affected projects (compile-checking downstream dependents). **Skips Dialyzer locally.** Pass `--all` or project paths (e.g., `mix precommit plugins/bundled`) to override scoping.
-- `mix precommit.full`: full 4-project gate including Dialyzer (slow; only run when explicitly asked).
+- `mix precommit.full`: full 3-project gate including Dialyzer (slow; only run when explicitly asked).
 - `cd clients/rust && cargo test`: run Rust client kit tests (use `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`)
 
 ### Verification & testing discipline (overrides global TDD / "test every property" rules)
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs all 7 required jobs — all 4 Elixir projects (with `format --check-formatted`, `credo --strict`, Dialyzer, `mix test --include integration`, `:cargo`, `mix hex.build`) plus Rust, Desktop, and Mobile — in **~2m40s total** on isolated runners. Running the full matrix or Dialyzer locally across fresh worktrees burns 7–9 minutes, oversubscribes the host, and adds almost no safety over CI.
+GitHub Actions CI (`.github/workflows/ci.yml`) runs all 6 required jobs — all 3 Elixir projects (with `format --check-formatted`, `credo --strict`, Dialyzer, `mix test --include integration`, `:cargo`, `mix hex.build`) plus Rust, Desktop, and Mobile — in **~2m40s total** on isolated runners. Running the full matrix or Dialyzer locally across fresh worktrees burns 7–9 minutes, oversubscribes the host, and adds almost no safety over CI.
 
 - **Local loop:** Run only the specific test file(s) you touched while iterating, and run scoped `mix precommit` **at most once** before committing/handing back. Never run `mix precommit.full`, `mix dialyzer`, or untouched project test suites locally unless the user explicitly asks.
 - **Regression bar (overrides any global `first-draft` or TDD "test every property" skill in this repo):** Each new test must name a concrete regression that no existing test catches. Prefer crisp behavioral tests at real external boundaries over permutation matrices or redundant layer tests.

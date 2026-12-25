@@ -89,8 +89,8 @@ defmodule CodingAgent.Serve do
   Starts the server as `run/1` does, with its output on the IO device
   `output`, and returns its Task, which the caller owns, with no wait:
   its result is the result of `run/1`. `stop/1` stops it.
-  `CodingAgent.Attach.serve/3` runs it in the VM of the TUI when no
-  launcher is set (`docs/features/tui-attach.md`, decision 12).
+  `CodingAgent.Attach.serve/3` runs it in the caller's VM when no
+  launcher is set (`docs/features/serve.md`, "Client discovery and auto-start").
   """
   @spec start(keyword(), IO.device()) :: Task.t()
   def start(opts, output) do

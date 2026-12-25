@@ -79,7 +79,7 @@ A remote Helyx server co-located with a remote workspace (repos, worktrees, and 
 _Avoid_: runner, remote hands
 
 **Client**:
-Anything that renders a session from its snapshot and events and sends prompts to it. A client holds only a rendered copy of the session state. A bundled client, such as the TUI, implements no interface.
+Anything that renders a session from its snapshot and events and sends prompts to it. A client holds only a rendered copy of the session state and implements no interface of Core.
 _Avoid_: frontend, UI, view
 
 **Provider turn**:

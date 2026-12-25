@@ -17,7 +17,9 @@ defmodule Mix.Tasks.HelyxTest do
   defp resume_error(dir) do
     stderr =
       capture_io(:stderr, fn ->
-        assert catch_exit(Mix.Tasks.Helyx.run([dir, "--resume"])) == {:shutdown, 1}
+        assert CodingAgent.Test.PrintEnv.run(fn ->
+                 CodingAgent.CLI.main(["-p", "hi", dir, "--resume"], & &1)
+               end) == 1
       end)
 
     lines =
@@ -48,6 +50,10 @@ defmodule Mix.Tasks.HelyxTest do
     end)
 
     assert capture_io(fn -> assert Mix.Tasks.Helyx.run(["--version"]) == :ok end) =~ "helyx "
+
+    assert capture_io(:stderr, fn ->
+             assert catch_exit(Mix.Tasks.Helyx.run(["--bogus"])) == {:shutdown, 1}
+           end) =~ "helyx: unknown option"
 
     bad_msg = %{
       "type" => "message",

@@ -53,13 +53,12 @@ defmodule CodingAgent.AttachTest do
   end
 
   defp helyx(argv) do
-    assert {1, stderr} = with_io(:stderr, fn -> CLI.main(argv) end)
+    assert {1, stderr} =
+             with_io(:stderr, fn ->
+               CodingAgent.Test.PrintEnv.run(fn -> CLI.main(argv, & &1) end)
+             end)
 
-    assert [line] =
-             stderr
-             |> String.split("\n", trim: true)
-             |> Enum.reject(&(&1 == "helyx: loading the session..."))
-
+    assert [line] = String.split(stderr, "\n", trim: true)
     line <> "\n"
   end
 
@@ -99,15 +98,15 @@ defmodule CodingAgent.AttachTest do
                {:ok, s, ws}
              end)
 
-    # Wire start/resume error paths, path-traversal id check, invalid cwd, and missing session folder.
+    # Wire start/resume error paths, path-traversal id check, and missing session folder via `-p`.
     missing = Helyx.Session.Id.new()
-    assert helyx(["--session", missing]) == ~s(helyx: no session "#{missing}"\n)
-    assert helyx(["--session", "../x"]) == ~s(helyx: no session "../x"\n)
+    assert helyx(["-p", "hi", "--session", missing]) == ~s(helyx: no session "#{missing}"\n)
+    assert helyx(["-p", "hi", "--session", "../x"]) == ~s(helyx: no session "../x"\n)
 
-    assert helyx([dir, "--model", "nope/m"]) ==
+    assert helyx(["-p", "hi", dir, "--model", "nope/m"]) ==
              ~s(helyx: could not start the agent: no provider has the id "nope"\n)
 
-    assert helyx([dir, "--resume"]) ==
+    assert helyx(["-p", "hi", dir, "--resume"]) ==
              "helyx: could not start the agent: no saved session for this directory; " <>
                "start one without --resume\n"
 
@@ -119,73 +118,11 @@ defmodule CodingAgent.AttachTest do
 
     File.rmdir!(gone)
 
-    live = Helyx.Sessions.list_live(Helyx.Core)
-
-    for cwd <- [dir <> <<0xFF>>, dir <> <<0>>] do
-      {:ok, s, ws} = Attach.connect(sessions)
-
-      assert CodingAgent.attach(s, ws, resume: false, sessions_dir: sessions, cwd: cwd) ==
-               {:error, :invalid_cwd}
-    end
-
-    assert Helyx.Sessions.list_live(Helyx.Core) == live
-
-    assert helyx(["--session", id]) ==
+    assert helyx(["-p", "hi", "--session", id]) ==
              ~s(helyx: not a directory: "#{String.slice(gone, -80, 80)}"\n)
 
     assert {{0, _out}, _stderr} = stop_serve(task)
     assert Attach.connect(sessions) == :none
-  end
-
-  @tag :capture_log
-  test "helyx reattaches to the newest session of its folder; --new and --model start one",
-       %{tmp_dir: dir, server_file: file} do
-    task = start_serve(file, "none/m")
-
-    for {model, age} <- [{"older/m", 60}, {"newest/m", 0}] do
-      at = System.os_time(:second) - age
-
-      {:ok, handle} =
-        Helyx.Test.SessionFile.create(Helyx.Core, Helyx.Session.Id.new(), dir, model, nil,
-          now: at
-        )
-
-      Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user("p"), now: at)
-    end
-
-    empty = Path.join(dir, "empty")
-    File.mkdir_p!(empty)
-    {:ok, _} = Helyx.Test.SessionFile.create(Helyx.Core, Helyx.Session.Id.new(), empty, "empty/m")
-
-    no_provider = &"helyx: could not start the agent: no provider has the id \"#{&1}\"\n"
-
-    assert helyx([dir]) ==
-             "helyx: could not reattach to the newest session (helyx --new starts one): " <>
-               ~s(no provider has the id "newest"\n)
-
-    assert helyx([dir, "--resume"]) == no_provider.("newest")
-    assert helyx([dir, "--new"]) == no_provider.("none")
-    assert helyx([dir, "--model", "nope/m"]) == no_provider.("nope")
-    assert helyx([empty]) == no_provider.("none")
-
-    broken = Path.join(dir, "broken")
-    File.mkdir_p!(broken)
-
-    {:ok, handle} =
-      Helyx.Test.SessionFile.create(Helyx.Core, Helyx.Session.Id.new(), broken, "x/m")
-
-    Helyx.Test.SessionFile.append_message(handle, Helyx.Message.user("p"))
-
-    assert helyx([broken]) ==
-             "helyx: could not reattach to the newest session (helyx --new starts one): " <>
-               ~s(no provider has the id "x"\n)
-
-    assert helyx([empty, "--resume"]) ==
-             "helyx: could not start the agent: no saved session for this directory; " <>
-               "start one without --resume\n"
-
-    assert Helyx.Sessions.list_live(Helyx.Core) == []
-    assert {{0, _out}, _stderr} = stop_serve(task)
   end
 
   defp launcher(dir, serve \\ nil, delay \\ 0) do
@@ -239,7 +176,9 @@ defmodule CodingAgent.AttachTest do
     System.put_env("HELYX_LAUNCHER", launcher(dir, "none/m"))
     on_exit(fn -> System.delete_env("HELYX_LAUNCHER") end)
 
-    assert helyx([dir]) == ~s(helyx: could not start the agent: no provider has the id "none"\n)
+    assert helyx(["-p", "hi", dir]) ==
+             ~s(helyx: could not start the agent: no provider has the id "none"\n)
+
     assert File.read!(Path.join(dir, "args")) == "serve\n"
     assert System.get_env("HELYX_LAUNCHER") == nil
 
@@ -249,21 +188,12 @@ defmodule CodingAgent.AttachTest do
 
     assert File.stat!(older_log).size == cap and File.stat!(live_log).size <= cap
 
-    # 3. Without HELYX_LAUNCHER, CLI runs an in-VM server, reattaches to newest session, and removes server.json on exit.
+    # 3. Without HELYX_LAUNCHER, CLI runs an in-VM server and removes server.json on exit.
     :ok = Task.Supervisor.terminate_child(CodingAgent.Servers, Process.whereis(Serve))
     wait_until(fn -> Attach.connect(sessions) == :none end)
     File.rm!(Path.join(dir, "args"))
 
-    Helyx.Test.SessionFile.with_store(sessions, fn store ->
-      {:ok, saved} = Helyx.Test.SessionFile.create(store, Helyx.Session.Id.new(), dir, "older/m")
-      Helyx.Test.SessionFile.append_message(saved, Helyx.Message.user("p"))
-    end)
-
-    assert helyx([dir]) ==
-             "helyx: could not reattach to the newest session (helyx --new starts one): " <>
-               ~s(no provider has the id "older"\n)
-
-    assert helyx([dir, "--model", "nope/m"]) ==
+    assert helyx(["-p", "hi", dir, "--model", "nope/m"]) ==
              ~s(helyx: could not start the agent: no provider has the id "nope"\n)
 
     assert Process.whereis(Serve) == nil
@@ -362,7 +292,7 @@ defmodule CodingAgent.AttachTest do
     refute line =~ "the-token"
 
     write_file(file, fake(%{type: "refused", code: "protocol", server_protocol: ours + 1}))
-    assert helyx([]) == "helyx: #{line}\n"
+    assert helyx(["-p", "hi", dir]) == "helyx: #{line}\n"
 
     bad_port = fake(%{type: "refused", code: "protocol", server_protocol: "#{ours + 1}"})
     write_file(file, bad_port)
@@ -374,8 +304,8 @@ defmodule CodingAgent.AttachTest do
     Lock.release(lock)
   end
 
-  test "connect retries across releasing lock, refused port, and missing token; slow open logs loading and handles close",
-       %{tmp_dir: dir, sessions: sessions, server_file: file} do
+  test "connect retries across releasing lock, refused port, and missing token",
+       %{sessions: sessions, server_file: file} do
     data_folder(sessions)
 
     # 1. Lock freed during retry returns :none.
@@ -405,31 +335,6 @@ defmodule CodingAgent.AttachTest do
     assert {:ok, _socket, _ws} = Attach.connect(sessions)
     assert_receive :written
     Lock.release(lock2)
-
-    # 3. Open waiting >500ms writes loading notice and reports :closed on disconnect.
-    port =
-      fake_server(fn socket ->
-        fake_upgrade(socket)
-        fake_challenge(socket)
-        _hello = client_frame(socket)
-        welcome = JSON.encode!(%{type: "welcome", protocol: WebSocket.protocol()})
-        :ok = :gen_tcp.send(socket, server_frame(1, 1, welcome))
-        %{"op" => "resume"} = client_frame(socket)
-        Process.sleep(1_000)
-        :gen_tcp.close(socket)
-      end)
-
-    {:ok, socket, ws} =
-      Helyx.Client.Wire.connect({127, 0, 0, 1}, port, fn -> "t" end, Helyx.Test.Events.wait_ms())
-
-    stderr =
-      capture_io(:stderr, fn ->
-        result = CodingAgent.attach(socket, ws, resume: true, sessions_dir: dir, cwd: dir)
-        send(self(), {:result, result})
-      end)
-
-    assert stderr == "helyx: loading the session...\n"
-    assert_received {:result, {:error, :closed}}
 
     assert CodingAgent.error_text(:closed) ==
              "could not start the agent: no connection to the server"

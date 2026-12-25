@@ -2,13 +2,12 @@ defmodule CodingAgent.CLI do
   @default_model "claude-code/sonnet"
 
   @usage """
-  helyx [directory] [--model provider/model] [--new | --resume]
-  helyx [directory] [--model provider/model | --resume] -p prompt
-  helyx --session id [-p prompt]
+  helyx code [directory] | helyx --app code [directory]
+  helyx -p prompt [directory] [--model provider/model | --resume]
+  helyx -p prompt --session id
   helyx --list [--all] [directory]
   helyx serve [--host ip] [--port n] [--public host:port] [--model provider/model]
   helyx pair --client name
-  helyx --app code [directory] | helyx code [directory]
   helyx --version | --help
   """
 
@@ -22,38 +21,34 @@ defmodule CodingAgent.CLI do
   `--model` takes the default model of the server, `#{@default_model}` unless a
   `helyx serve` sets another; `fake/echo` runs without a key. `--resume` and
   `--session` keep the saved model, so they do not combine with `--model`.
-  Every command is a client of the server of the data folder. Without `-p`,
-  `helyx` runs the TUI over the wire when a server runs, and reattaches to
-  the newest session of the directory, as `--resume` picks it
-  (`CodingAgent.attach/3`); `--new` and `--model` start one. With no server,
-  the `helyx` of the release starts `helyx serve` in the background and
-  attaches to it; `mix helyx` runs the server in its own VM. `-p`
-  (`--print`) runs one prompt over the wire with no TUI, and `serve` runs the
-  headless server. `--app code` (or `code`) opens Helyx Code, the desktop
-  app, on the server of the data folder, which it starts when none runs
-  (`CodingAgent.AppLauncher`). The design is in `docs/features/local-release.md`, and
-  the rest in `docs/features/session-list.md`, `docs/features/print-mode.md`,
-  `docs/features/serve.md`, `docs/features/pairing.md`, and
-  `docs/features/tui-attach.md`.
+  `-p` (`--print`) runs one prompt over the wire against the server of the data
+  folder (starting `helyx serve` in the background when installed, or in this VM
+  under `mix helyx`). `--list` reads saved sessions directly from `helyx.db`.
+  `serve` runs the headless server, `pair` mints a one-time pairing link, and
+  `code` (or `--app code`) opens Helyx Code, the desktop app, on the server of
+  the data folder (`CodingAgent.AppLauncher`). The design is in
+  `docs/features/local-release.md`, `docs/features/session-list.md`,
+  `docs/features/print-mode.md`, `docs/features/serve.md`, and
+  `docs/features/pairing.md`.
   """
 
   alias CodingAgent.AppLauncher
   alias CodingAgent.CLI.Pair
   alias CodingAgent.Lease
   alias CodingAgent.Print
-  alias Helyx.Client.Wire.Connection
+  alias CodingAgent.SessionList
   alias Helyx.Tool.Bash
-  alias Helyx.TUI.SessionList
 
   @switches [
     model: {:string, "--model provider/model", "the model, default #{@default_model}"},
     resume:
-      {:boolean, "--resume", "continue the newest session of the directory that has a message"},
-    new: {:boolean, "--new", "start a new session, not the newest of the directory on a server"},
-    session: {:string, "--session id", "continue the session with this id, in its folder"},
+      {:boolean, "--resume",
+       "with -p, continue the newest session of the directory with a message"},
+    session:
+      {:string, "--session id", "with -p, continue the session with this id, in its folder"},
     list: {:boolean, "--list", "print the sessions of the directory, newest first"},
     all: {:boolean, "--all", "with --list, the sessions of every folder"},
-    print: {:string, "-p prompt", "run one prompt with no TUI and print the answer (--print)"},
+    print: {:string, "-p prompt", "run one prompt and print the answer (--print)"},
     host: {:string, "--host ip", "with serve, the address to listen on, default 127.0.0.1"},
     port: {:integer, "--port n", "with serve, the port, 0 to 65535; default 0, a free port"},
     public:
@@ -83,14 +78,14 @@ defmodule CodingAgent.CLI do
   folder or runs in the VM, or when the server stops by a failure or a closed output.
   """
 
+  @no_tui_error "the terminal UI was removed; use `helyx code [directory]` for the desktop app, " <>
+                  "`helyx -p prompt [directory]` for print mode, or `helyx --help`"
+
   @conflicts [
     {:model, :resume, "; a resumed session keeps its saved model"},
     {:model, :session, "; a resumed session keeps its saved model"},
     {:directory, :session, "; the session runs in the folder of its header"},
     {:resume, :session, ""},
-    {:new, :resume, ""},
-    {:new, :session, ""},
-    {:list, :new, ""},
     {:list, :model, ""},
     {:list, :resume, ""},
     {:list, :session, ""},
@@ -100,6 +95,9 @@ defmodule CodingAgent.CLI do
 
   @needs [
     all: :list,
+    model: :print,
+    resume: :print,
+    session: :print,
     host: :serve,
     port: :serve,
     public: :serve,
@@ -107,12 +105,10 @@ defmodule CodingAgent.CLI do
   ]
 
   @doc """
-  Runs the agent with the command line `argv` until the user quits, and
-  returns the exit status. A bad argument prints one line on stderr and
-  returns 1. Without `-p`, so does a failed start or a session that stops
-  while the agent runs. `--version` prints the version and returns 0, and
-  so does `--list` after its lines. `-p` runs print mode (`CodingAgent.Print.main/2`)
-  and does not return. Tests pass their own `halt`.
+  Runs the CLI with `argv` and returns the exit status. A bad argument prints
+  one line on stderr and returns 1. `--version`, `--help`, bare `helyx`, and
+  `--list` return 0 on success. `-p` runs print mode (`CodingAgent.Print.main/2`)
+  and halts the VM. Tests pass their own `halt`.
   """
   @spec main([String.t()], Print.halt()) :: term()
   def main(argv, halt \\ &:erlang.halt(&1, flush: false)) do
@@ -207,26 +203,23 @@ defmodule CodingAgent.CLI do
   defp run_command(command, opts, args, launcher, _server_log, halt) do
     if command == "code" or opts[:app],
       do: app(opts[:app] || "code", opts, args, launcher),
-      else: start_agent(opts, args, launcher, halt)
+      else: run_default(opts, args, launcher, halt)
   end
 
   defp version(nil), do: "#{Application.spec(:coding_agent, :vsn)} (source)"
   defp version(release_version), do: release_version
 
-  defp start_agent(opts, args, launcher, halt) do
-    with :ok <- check_combination(opts, args), do: command(opts, args, launcher, halt)
+  defp run_default([], [], _launcher, _halt), do: IO.write(@help)
+
+  defp run_default(opts, args, launcher, halt) do
+    with :ok <- check_combination(opts, args), do: dispatch_default(opts, args, launcher, halt)
   end
 
-  defp command(opts, args, launcher, halt) do
+  defp dispatch_default(opts, args, launcher, halt) do
     cond do
-      opts[:list] ->
-        list(opts[:all] == true, args, launcher)
-
-      opts[:print] ->
-        Print.main(fn -> print(opts, args, launcher) end, halt)
-
-      true ->
-        with {:ok, run} <- run_opts(opts, args), do: launch(opts, run, launcher)
+      opts[:list] -> list(opts[:all] == true, args)
+      opts[:print] -> Print.main(fn -> print(opts, args, launcher) end, halt)
+      true -> {:error, @no_tui_error}
     end
   end
 
@@ -333,35 +326,32 @@ defmodule CodingAgent.CLI do
     if File.dir?(cwd), do: {:ok, cwd}, else: {:error, "not a directory: #{inspect(cwd)}"}
   end
 
-  defp list(all?, args, launcher) do
-    result =
-      with {:ok, scope} <- list_scope(all?, args),
-           {:ok, _apps} <- Application.ensure_all_started(:coding_agent) do
-        # Keep stdout clean for session list lines when running an in-VM server.
-        _ = log_to_stderr()
-        opts = [limit: 256] ++ if(scope == :all, do: [], else: [cwd: scope])
-
-        with_server([sessions_dir: sessions_dir()], launcher, fn
-          {:ok, socket, ws} -> sessions(socket, ws, opts, all?)
-          {:error, text} -> {:error, {:attach, text}}
-        end)
+  defp list(all?, args) do
+    with {:ok, scope} <- list_scope(all?, args) do
+      case read_saved(sessions_dir(), scope) do
+        {:ok, items} -> Enum.each(items, &IO.puts(SessionList.line(&1, all?)))
+        {:error, reason} -> {:error, CodingAgent.error_text({:list, reason})}
       end
-
-    with {:error, reason} <- result, do: {:error, error_text(reason, nil)}
+    end
   end
 
   defp list_scope(true, _args), do: {:ok, :all}
   defp list_scope(false, args), do: cwd(args)
 
-  defp sessions(socket, ws, opts, all?) do
-    {:ok, conn, ref} = Connection.open(socket, ws)
+  defp read_saved(dir, scope) do
+    case Helyx.Store.with_db(dir, &list_with_schema(&1, scope)) do
+      {:ok, {:ok, items, _next}} -> {:ok, items}
+      {:ok, {:error, reason}} -> {:error, reason}
+      {:error, :not_found} -> {:ok, []}
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
-    try do
-      with {:ok, items, _next} <- Connection.list_saved(conn, opts),
-           do: Enum.each(items, &IO.puts(SessionList.line(&1, all?)))
-    after
-      Process.exit(conn, :kill)
-      Process.demonitor(ref, [:flush])
+  defp list_with_schema(db, scope) do
+    case Helyx.Store.Sqlite.check_schema(db) do
+      {:ok, :ready} -> Helyx.Store.list_saved(db, scope, 256)
+      {:ok, :init} -> {:ok, [], nil}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -379,7 +369,8 @@ defmodule CodingAgent.CLI do
 
     result =
       with {:ok, _apps} <- Application.ensure_all_started(:coding_agent),
-           do: start_or_attach(opts, [sessions_dir: sessions_dir()] ++ run, launcher)
+           do:
+             with_server([sessions_dir: sessions_dir()] ++ run, launcher, &answer(opts, run, &1))
 
     case result do
       {:error, reason} -> {:error, error_text(reason, opts[:session])}
@@ -387,35 +378,10 @@ defmodule CodingAgent.CLI do
     end
   end
 
-  defp start_or_attach(opts, run, launcher) do
-    if run[:prompt],
-      do: print_over_wire(opts, run, launcher),
-      else: find_server(opts, run, launcher)
-  end
-
-  defp print_over_wire(opts, run, launcher),
-    do: with_server(run, launcher, &answer(opts, run, &1))
-
   defp answer(opts, run, {:ok, socket, ws}),
     do: CodingAgent.print(socket, ws, Keyword.take(opts, [:model]) ++ run)
 
   defp answer(_opts, _run, {:error, text}), do: {:error, {:attach, text}}
-
-  # Probe for an existing server before `LogFile.run/2` creates the data directory.
-  defp find_server(opts, run, launcher) do
-    dir = run[:sessions_dir]
-
-    case connect(dir) do
-      {:error, text} -> {:error, {:attach, text}}
-      found -> with :ok <- check_tools(found), do: held_server(found, dir, launcher, opts, run)
-    end
-  end
-
-  defp held_server(found, dir, launcher, opts, run) do
-    CodingAgent.LogFile.run(Path.join(dir, "tui.log"), fn held ->
-      server(found, dir, launcher, &attach(opts, [held: held] ++ run, &1))
-    end)
-  end
 
   defp with_server(run, launcher, fun) do
     dir = run[:sessions_dir]
@@ -455,24 +421,6 @@ defmodule CodingAgent.CLI do
       {:error, {:lock_failed, reason}} ->
         {:error, {:attach, "could not test the lock of the data folder: " <> reason}}
     end
-  end
-
-  defp log_to_stderr do
-    with {:ok, log} <- :logger.get_handler_config(:default) do
-      :ok = :logger.remove_handler(:default)
-      :ok = :logger.add_handler(:default, :logger_std_h, put_in(log.config.type, :standard_error))
-    end
-  end
-
-  defp attach(opts, run, {:ok, socket, ws}),
-    do: CodingAgent.attach(socket, ws, Keyword.take(opts, [:model]) ++ reattach(opts, run))
-
-  defp attach(_opts, _run, {:error, text}), do: {:error, {:attach, text}}
-
-  defp reattach(opts, run) do
-    if opts[:new] || opts[:model] || run[:resume],
-      do: run,
-      else: Keyword.put(run, :resume, :reattach)
   end
 
   defp error_text(:not_found, id) when is_binary(id),

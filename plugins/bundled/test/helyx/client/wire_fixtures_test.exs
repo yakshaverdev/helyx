@@ -1,6 +1,6 @@
 defmodule Helyx.Client.WireFixturesTest do
   # Server frames of the conformance fixtures (`test/fixtures/wire/README.md`).
-  # Fold cases run in `plugins/tui/test/helyx/tui/wire_folds_test.exs`.
+  # Fold cases run in `clients/rust/core/tests/fixtures.rs`.
   use ExUnit.Case, async: true
 
   import Helyx.Test.WireClient

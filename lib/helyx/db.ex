@@ -302,17 +302,25 @@ defmodule Helyx.DB do
   defp open_readonly(sessions_dir) do
     path = db_path(sessions_dir)
 
-    if File.regular?(path) do
-      case Sqlite3.open(path, mode: :readonly) do
-        {:ok, conn} ->
-          _ = Sqlite3.execute(conn, "PRAGMA busy_timeout = #{@busy_ms};")
-          {:ok, conn}
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} ->
+        case Sqlite3.open(path, mode: :readonly) do
+          {:ok, conn} ->
+            _ = Sqlite3.execute(conn, "PRAGMA busy_timeout = #{@busy_ms};")
+            {:ok, conn}
 
-        {:error, reason} ->
-          {:error, reason}
-      end
-    else
-      {:error, :not_found}
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      {:error, :enoent} ->
+        {:error, :not_found}
+
+      {:ok, _other} ->
+        {:error, :not_regular}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

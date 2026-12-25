@@ -13,15 +13,14 @@ defmodule CodingAgent.CLITest do
   @time ~S(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)
 
   defp error_line(argv) do
-    stderr = capture_io(:stderr, fn -> send(self(), {:status, CLI.main(argv)}) end)
+    stderr =
+      capture_io(:stderr, fn ->
+        status = CodingAgent.Test.PrintEnv.run(fn -> CLI.main(argv, & &1) end)
+        send(self(), {:status, status})
+      end)
+
     assert_received {:status, 1}
-
-    lines =
-      stderr
-      |> String.split("\n", trim: true)
-      |> Enum.reject(&(&1 == "helyx: loading the session..."))
-
-    assert ["helyx: " <> text] = lines
+    assert ["helyx: " <> text] = String.split(stderr, "\n", trim: true)
     text
   end
 
@@ -48,21 +47,25 @@ defmodule CodingAgent.CLITest do
     String.split(out, "\n", trim: true)
   end
 
-  test "bad arguments, flag conflicts, and unknown apps fail before starting Core" do
+  test "bad arguments, flag conflicts, TUI removal hint, and unknown apps fail before starting Core" do
     bad = "/nonexistent/a\e[31mb\nc"
 
     for {argv, expected} <- [
           {["--model"], ~s("--model"; the options)},
           {["--session"], ~s("--session"; the options)},
+          {["--new"], ~s("--new"; the options)},
           {["--version", "--bogus"], "--bogus"},
           {["--help", "--bogus"], "--help"},
-          {[bad], "not a directory: #{inspect(bad)}"},
+          {["--list", bad], "not a directory: #{inspect(bad)}"},
+          {["-p", "hi", bad], "not a directory: #{inspect(bad)}"},
           {["/x\xFF"], ~S(not UTF-8: "/x\xFF")},
-          {["/x", bad], "at most one directory argument, got: #{inspect(["/x", bad])}"},
+          {["--list", "/x", bad], "at most one directory argument, got: #{inspect(["/x", bad])}"},
           {["--x\e[31m\n"], ~S(unknown option or bad value: "--x\e[31m\n")},
           {["--resume=\e[31m\n"], ~S(unknown option or bad value: "--resume"="\e[31m\n")},
           {["-a\xFF\e[31m\n"], ~S(not UTF-8: "-a\xFF\e[31m\n")},
-          {["-=\e[31m\n"], ~S(bad option in ["-=\e[31m\n"])}
+          {["-=\e[31m\n"], ~S(bad option in ["-=\e[31m\n"])},
+          {["."], "the terminal UI was removed"},
+          {["attach"], "the terminal UI was removed"}
         ] do
       msg = error_line(argv)
       assert msg =~ expected and String.valid?(msg), inspect(argv)
@@ -70,14 +73,16 @@ defmodule CodingAgent.CLITest do
     end
 
     for {argv, expected} <- [
-          {["--resume", "--model", "fake/echo"], "--model does not combine with --resume"},
-          {["--session", "x", "--model", "fake/echo"],
+          {["--resume"], "--resume needs --print"},
+          {["--session", "x"], "--session needs --print"},
+          {["--model", "fake/echo"], "--model needs --print"},
+          {["-p", "x", "--resume", "--model", "fake/echo"],
+           "--model does not combine with --resume"},
+          {["-p", "x", "--session", "x", "--model", "fake/echo"],
            "--model does not combine with --session; a resumed session keeps its saved model"},
-          {["--session", "x", "/tmp"], "a directory argument does not combine with --session"},
-          {["--session", "x", "--resume"], "--resume does not combine with --session"},
-          {["--new", "--resume"], "--new does not combine with --resume"},
-          {["--new", "--session", "x"], "--new does not combine with --session"},
-          {["--list", "--new"], "--list does not combine with --new"},
+          {["-p", "x", "--session", "x", "/tmp"],
+           "a directory argument does not combine with --session"},
+          {["-p", "x", "--session", "x", "--resume"], "--resume does not combine with --session"},
           {["--list", "--model", "fake/echo"], "--list does not combine with --model"},
           {["--list", "--resume"], "--list does not combine with --resume"},
           {["--list", "--session", "x"], "--list does not combine with --session"},
@@ -98,15 +103,17 @@ defmodule CodingAgent.CLITest do
     assert Process.whereis(Helyx.Core) == nil
   end
 
-  test "--help and -h print usage, every switch, and exit statuses without starting Core" do
+  test "bare helyx, --help, and -h print usage, every switch, and exit statuses without starting Core" do
     help = capture_io(fn -> assert CLI.main(["--help"]) == 0 end)
-    assert help =~ "usage: helyx [directory]" and help =~ "exit status"
-    assert help =~ "helyx --app code [directory] | helyx code [directory]"
+    assert help =~ "usage: helyx code [directory]" and help =~ "exit status"
+    assert help =~ "helyx -p prompt [directory]"
+    refute help =~ "--new"
 
-    for switch <- ~w(--model --resume --new --session --list --all -p --app --version --help),
+    for switch <- ~w(--model --resume --session --list --all -p --app --version --help),
         do: assert(help =~ ~r/^  #{switch} /m, switch)
 
     for argv <- [
+          [],
           ["-h"],
           ["--version", "--help"],
           ["--list", "--session", "x", "a", "b", "-h"]
@@ -177,8 +184,14 @@ defmodule CodingAgent.CLITest do
     assert Map.new(CLI.command_env(%{})) == %{"PATH" => nil}
   end
 
-  test "--list prints folder sessions newest first and --all truncates by code points",
+  test "--list reads helyx.db directly without booting a server, handles missing/damaged DB, and truncates --all by code points",
        %{tmp_dir: dir} do
+    # Missing DB prints nothing and returns 0 without creating files or starting Core.
+    empty_s = use_sessions_dir(Path.join(dir, "missing-db"))
+    assert list([dir]) == []
+    refute File.exists?(empty_s)
+    assert Process.whereis(Helyx.Core) == nil and Process.whereis(CodingAgent.Serve) == nil
+
     s = use_sessions_dir(Path.join(dir, "sessions"))
     old = session(s, dir, 1_000, "fix the\ntests\e[2J")
     new = session(s, dir, 3_000, "second")
@@ -201,10 +214,42 @@ defmodule CodingAgent.CLITest do
     assert [a1, a2] = list(["--all"])
     assert a1 =~ ~r/  #{e79}x  #{e40}  e#{String.duplicate("\u0301", 59)}$/
     assert a2 =~ ~r/  #{Regex.escape(String.slice(dir, -80, 80))}  #{m40}  #{e60}$/
-    assert Process.whereis(Helyx.Core) == nil
+
+    # Damaged, non-regular, inaccessible, and incompatible-schema DBs all fail instead of listing empty.
+    bad_s = use_sessions_dir(Path.join(dir, "damaged"))
+    File.mkdir_p!(bad_s)
+    File.write!(Path.join(bad_s, "helyx.db"), "not a sqlite database")
+
+    assert error_line(["--list", dir]) ==
+             "could not list the sessions: helyx.db in the data folder cannot be opened as a store"
+
+    dir_db = use_sessions_dir(Path.join(dir, "dir-db"))
+    File.mkdir_p!(Path.join(dir_db, "helyx.db"))
+
+    assert error_line(["--list", dir]) ==
+             "could not list the sessions: helyx.db in the data folder is not a regular file, or it cannot be made"
+
+    no_perm = use_sessions_dir(Path.join(dir, "no-perm"))
+    File.mkdir_p!(no_perm)
+    File.chmod!(no_perm, 0o000)
+    on_exit(fn -> _ = File.chmod(no_perm, 0o700) end)
+    assert error_line(["--list", dir]) == "could not list the sessions: permission denied"
+
+    future_s = use_sessions_dir(Path.join(dir, "future-schema"))
+    session(future_s, dir, 1_000, "hello")
+
+    SessionFile.with_store(future_s, fn store ->
+      :ok =
+        Helyx.Store.execute(store, "UPDATE _helyx_meta SET version = 99 WHERE component = 'core'")
+    end)
+
+    assert error_line(["--list", dir]) ==
+             "could not list the sessions: helyx.db in the data folder has an incompatible schema (version 99)"
+
+    assert Process.whereis(Helyx.Core) == nil and Process.whereis(CodingAgent.Serve) == nil
   end
 
-  test "--session validates id and directory", %{tmp_dir: dir} do
+  test "-p --session validates id and directory", %{tmp_dir: dir} do
     s = use_sessions_dir(Path.join(dir, "sessions"))
     id = session(s, Path.join(dir, "gone"), 1_000, "p")
     gone = String.slice(dir <> "/gone", -80, 80)
@@ -218,17 +263,17 @@ defmodule CodingAgent.CLITest do
     end)
 
     for {argv, expected} <- [
-          {["--session", id], ~s(not a directory: "#{gone}")},
-          {["--session", dash], ~s(not a directory: ".")},
-          {["--session", control], ~s(not a directory: "/x ?[2J")},
-          {["--session", nul],
+          {["-p", "hi", "--session", id], ~s(not a directory: "#{gone}")},
+          {["-p", "hi", "--session", dash], ~s(not a directory: ".")},
+          {["-p", "hi", "--session", control], ~s(not a directory: "/x ?[2J")},
+          {["-p", "hi", "--session", nul],
            "could not start the agent: the directory is not UTF-8 or holds a NUL byte"},
-          {["--session", "../escaped01"], ~s(no session "../escaped01")},
-          {["--session", missing], ~s(no session "#{missing}")}
+          {["-p", "hi", "--session", "../escaped01"], ~s(no session "../escaped01")},
+          {["-p", "hi", "--session", missing], ~s(no session "#{missing}")}
         ],
         do: assert(error_line(argv) == expected, inspect(argv))
 
-    assert error_line(["--", "--session", dash]) =~ "at most one directory"
+    assert error_line(["-p", "hi", "--", "--session", dash]) =~ "at most one directory"
     assert Process.whereis(Helyx.Core) == nil
   end
 end

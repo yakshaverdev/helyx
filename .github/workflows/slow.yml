@@ -24,7 +24,6 @@ jobs:
         include:
           - { name: helyx, project: ., ripgrep: false }
           - { name: helyx_plugins, project: plugins/bundled, ripgrep: true }
-          - { name: helyx_tui, project: plugins/tui, ripgrep: false }
           - { name: coding_agent, project: apps/coding_agent, ripgrep: false }
     defaults:
       run:

@@ -8,8 +8,7 @@ A script or another program gives the coding agent one prompt and reads the answ
 helyx -p "fix the failing test"
 cat log | helyx -p "why does this fail"
 helyx --list                    # shows the print run
-helyx --session <id>            # continues it in the TUI
-helyx -p "now run the tests" --session <id>   # or with one more print run
+helyx -p "now run the tests" --session <id>   # continue with one more print run
 ```
 
 Decisions (owner, 2026-10-13, in #491):
@@ -69,7 +68,7 @@ Decisions (owner, 2026-11-11): every command of `helyx` uses the server over the
 
 ## Replaced mechanism
 
-none in #491. This change replaces the in-node path of print mode: `CodingAgent.run/1`, which started Core and a session in the CLI VM, and the in-node subscription of `CodingAgent.Print`. `CodingAgent.print/3` attaches to the server of the data folder, as the TUI does, with `prompt`, `sessions.live`, `start`, `resume`, `subscribe`, `ack`, `abort`, and `stop` over the wire. The design of the client is in `docs/features/tui-attach.md`.
+none in #491. This change replaces the in-node path of print mode: `CodingAgent.run/1`, which started Core and a session in the CLI VM, and the in-node subscription of `CodingAgent.Print`. `CodingAgent.print/3` attaches to the server of the data folder with `prompt`, `sessions.live`, `start`, `resume`, `subscribe`, `ack`, `abort`, and `stop` over the wire (`docs/features/serve.md`, "Client discovery and auto-start").
 
 Tests: the print tests run a server of the test VM (`Helyx.Core` with the providers of the tests and `Helyx.Transport.WebSocket`), and the CLI tests start one through `CodingAgent.Attach.serve/3`. The test of the node's `:slow` end of a subscription becomes the close `4408` of a slow client.
 

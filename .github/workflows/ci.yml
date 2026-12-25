@@ -32,7 +32,6 @@ jobs:
           # the root runs Credo.
           - { name: helyx, project: ., credo: true, hex: true, rust: false, test_args: "--include integration" }
           - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true, rust: true, test_args: "--include integration --include cargo" }
-          - { name: helyx_tui, project: plugins/tui, credo: false, hex: true, rust: false, test_args: "--include integration" }
           - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false, rust: false, test_args: "--include integration" }
     defaults:
       run:
