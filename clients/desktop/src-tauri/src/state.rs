@@ -1,897 +1,32 @@
-//! The pure half of the bridge: the serializable snapshot that the webview
-//! draws, the bridge state that the Tauri commands share, and the helpers of
-//! the host (paths, the server file, large pastes). It holds no Tauri type,
-//! so it compiles and its tests run on every platform.
+//! Pure host-side helpers for the Tauri desktop shell (ADR 0019): data/client
+//! paths, local server file reading, saved paired servers, pairing link
+//! parsing, and private large-paste files. Holds no Tauri type and no wire
+//! domain state (which lives in `clients/shared/wire/`).
 
-use helyx_client_core::fold::State as SessionState;
-use helyx_client_core::frame::{
-    Billing, CheckpointInfo, GitFile, LiveSession, ModelInfo, PairedPeer, Provider, ProviderReason,
-    Reply, SavedSession, SearchHit, Worktree,
-};
-use helyx_client_core::json::Json;
 use helyx_client_core::link::{Link, name_ok};
-use helyx_client_core::message::{Block, Message, Role};
-use helyx_client_core::operation::Operation;
-use helyx_client_core::records::{InboxState, ParentKind, Record, Status};
-use helyx_client_net::send::{SendId, SendOutcome};
-use helyx_client_net::{Command, FileStore, RequestLine, RequestState, Server, Shared, Store};
+use helyx_client_net::{FileStore, Server, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The provider that a test server registers; the app never offers it.
-pub use helyx_client_core::frame::HIDDEN_PROVIDER;
-/// The bytes of the server file.
+/// Maximum bytes of `<data_dir>/server.json`.
 pub const MAX_SERVER_FILE_BYTES: u64 = 4_096;
-/// The replies that the bridge keeps for the webview, oldest first.
-const MAX_REPLIES: usize = 64;
-/// The send outcomes that the bridge keeps; the lowest send drops first.
-const MAX_OUTCOMES: usize = 256;
 
-// ---------------------------------------------------------------------------
-// The snapshot
-// ---------------------------------------------------------------------------
-
-/// What the webview draws: one read of the bridge and of the network state.
-#[derive(Debug, Clone, Serialize)]
+/// Host metadata exposed to the webview on attach and on server switches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AppSnapshot {
-    /// Goes up with each change that the network thread reports.
-    pub revision: u64,
+pub struct HostInfo {
     pub data_dir: String,
-    /// The folder of `helyx code [dir]`, for the New Thread stage.
     pub initial_cwd: Option<String>,
-    /// One line of the state of the connection.
-    pub connection: String,
-    /// The connection has the records feed of a Hub: `records` is the list.
-    /// Otherwise the list is `live` and `saved`.
-    pub has_records: bool,
-    pub followed: Option<String>,
-    pub providers: Vec<ProviderView>,
-    pub records: Vec<RecordView>,
-    pub live: Vec<LiveView>,
-    pub saved: Vec<SavedView>,
-    pub saved_next: Option<String>,
-    pub worktrees: Vec<WorktreeView>,
-    pub requests: Vec<RequestView>,
-    /// The outcome of each numbered send that a command returned.
-    pub outcomes: Vec<OutcomeView>,
-    /// The replies of the git and helper ops, oldest first, each with a `seq`
-    /// that goes up, so the webview takes each one once.
-    pub replies: Vec<ReplyEntry>,
-    /// The followed session, as the client folds it.
-    pub session: Option<SessionView>,
-    /// The server that the app connects to: the local one, or a paired one.
     pub active_server: ActiveServerView,
-    /// The remote servers that this computer is paired with, by name.
     pub paired_servers: Vec<PairedServerView>,
 }
 
-/// A provider plugin and its models.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderView {
-    pub id: String,
-    pub harness: bool,
-    pub available: bool,
-    pub models: Vec<String>,
-    /// The facts of each of `models`; empty from a server that sends none.
-    pub model_info: Vec<ModelInfoView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
-}
-
-/// The facts of one model: its name, billing, context window, and efforts.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelInfoView {
-    pub id: String,
-    pub display_name: String,
-    /// `"subscription"`, `"api"`, or `"unknown"`.
-    pub billing: &'static str,
-    pub context_window: Option<u64>,
-    pub effort_levels: Vec<String>,
-    pub default_effort: Option<String>,
-    /// Older than the provider's current generation: behind "Show more".
-    pub legacy: bool,
-}
-
-impl ModelInfoView {
-    fn new(info: &ModelInfo) -> ModelInfoView {
-        ModelInfoView {
-            id: info.id.clone(),
-            display_name: info.display_name.clone(),
-            billing: match info.billing {
-                Billing::Subscription => "subscription",
-                Billing::Api => "api",
-                Billing::Unknown => "unknown",
-            },
-            context_window: info.context_window,
-            effort_levels: info.effort_levels.clone(),
-            default_effort: info.default_effort.clone(),
-            legacy: info.legacy,
-        }
-    }
-}
-
-impl ProviderView {
-    /// The providers that the app offers: all but `HIDDEN_PROVIDER`.
-    pub fn visible(providers: &[Provider]) -> Vec<ProviderView> {
-        (providers.iter())
-            .filter(|provider| provider.id != HIDDEN_PROVIDER)
-            .map(|provider| ProviderView {
-                id: provider.id.clone(),
-                harness: provider.harness,
-                available: provider.available,
-                models: provider.models.clone(),
-                model_info: provider.model_info.iter().map(ModelInfoView::new).collect(),
-                reason: provider.reason.map(|r| match r {
-                    ProviderReason::NotFound => "not_found",
-                    ProviderReason::Unauthenticated => "unauthenticated",
-                    ProviderReason::NoModels => "no_models",
-                    ProviderReason::Unavailable => "unavailable",
-                }),
-            })
-            .collect()
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecordView {
-    pub session: String,
-    pub project: Option<String>,
-    pub title: String,
-    pub labels: Vec<String>,
-    pub cwd: Option<String>,
-    pub model: String,
-    pub prompt: String,
-    pub created_at: u64,
-    pub updated_at: u64,
-    pub active_at: u64,
-    pub archived: bool,
-    /// `idle`, `running`, `waiting`, or `stopped`.
-    pub status: &'static str,
-    pub parent: Option<ParentView>,
-    pub inbox: InboxView,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ParentView {
-    pub session: String,
-    /// `child` or `thread`.
-    pub kind: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboxView {
-    pub pinned: bool,
-    pub snoozed_until: Option<u64>,
-    pub settled_at: Option<u64>,
-    pub archived_at: Option<u64>,
-    pub unread: bool,
-    /// `working`, `waiting`, `active`, `settled`, or `archived`.
-    pub state: &'static str,
-}
-
-impl From<&Record> for RecordView {
-    fn from(record: &Record) -> RecordView {
-        RecordView {
-            session: record.session.clone(),
-            project: record.project.clone(),
-            title: record.title.clone(),
-            labels: record.labels.clone(),
-            cwd: record.cwd.clone(),
-            model: record.model.clone(),
-            prompt: record.prompt.clone(),
-            created_at: record.created_at,
-            updated_at: record.updated_at,
-            active_at: record.active_at,
-            archived: record.archived,
-            status: match record.status {
-                Status::Idle => "idle",
-                Status::Running => "running",
-                Status::Waiting => "waiting",
-                Status::Stopped => "stopped",
-            },
-            parent: record.parent.as_ref().map(|parent| ParentView {
-                session: parent.session.clone(),
-                kind: match parent.kind {
-                    ParentKind::Child => "child",
-                    ParentKind::Thread => "thread",
-                },
-            }),
-            inbox: InboxView {
-                pinned: record.inbox.pinned,
-                snoozed_until: record.inbox.snoozed_until,
-                settled_at: record.inbox.settled_at,
-                archived_at: record.inbox.archived_at,
-                unread: record.inbox.unread,
-                state: match record.inbox.state {
-                    InboxState::Working => "working",
-                    InboxState::Waiting => "waiting",
-                    InboxState::Active => "active",
-                    InboxState::Settled => "settled",
-                    InboxState::Archived => "archived",
-                },
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LiveView {
-    pub id: String,
-    pub cwd: Option<String>,
-    pub model: String,
-    pub running: bool,
-}
-
-impl From<&LiveSession> for LiveView {
-    fn from(live: &LiveSession) -> LiveView {
-        LiveView {
-            id: live.id.clone(),
-            cwd: live.cwd.clone(),
-            model: live.model.clone(),
-            running: live.running,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SavedView {
-    pub id: String,
-    pub cwd: Option<String>,
-    pub model: String,
-    pub mtime: u64,
-    pub prompt: String,
-}
-
-impl From<&SavedSession> for SavedView {
-    fn from(saved: &SavedSession) -> SavedView {
-        SavedView {
-            id: saved.id.clone(),
-            cwd: saved.cwd.clone(),
-            model: saved.model.clone(),
-            mtime: saved.mtime,
-            prompt: saved.prompt.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeView {
-    pub path: String,
-    pub branch: Option<String>,
-    pub head: Option<String>,
-    pub dirty: u64,
-    pub ahead: Option<u64>,
-    pub behind: Option<u64>,
-}
-
-impl From<&Worktree> for WorktreeView {
-    fn from(worktree: &Worktree) -> WorktreeView {
-        WorktreeView {
-            path: worktree.path.clone(),
-            branch: worktree.branch.clone(),
-            head: worktree.head.clone(),
-            dirty: worktree.dirty,
-            ahead: worktree.ahead,
-            behind: worktree.behind,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RequestView {
-    pub op: String,
-    pub label: String,
-    /// `pending`, `ok`, `error`, or `unknown`.
-    pub state: &'static str,
-    /// The line of the request, for a person.
-    pub text: String,
-    pub send: Option<SendId>,
-}
-
-impl From<&RequestLine> for RequestView {
-    fn from(line: &RequestLine) -> RequestView {
-        RequestView {
-            op: line.op.clone(),
-            label: line.label.clone(),
-            state: match line.state {
-                RequestState::Pending => "pending",
-                RequestState::Ok => "ok",
-                RequestState::Error { .. } => "error",
-                RequestState::Unknown => "unknown",
-            },
-            text: line.text(),
-            send: line.send,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutcomeView {
-    pub send: SendId,
-    /// `pending`, `ok`, or `failed`.
-    pub state: &'static str,
-    pub reason: Option<String>,
-}
-
-impl OutcomeView {
-    fn of(send: SendId, outcome: SendOutcome) -> OutcomeView {
-        let (state, reason) = match outcome {
-            SendOutcome::Pending => ("pending", None),
-            SendOutcome::Ok => ("ok", None),
-            SendOutcome::Failed(reason) => ("failed", Some(reason)),
-        };
-        OutcomeView {
-            send,
-            state,
-            reason,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReplyEntry {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub send: Option<SendId>,
-    pub seq: u64,
-    #[serde(flatten)]
-    pub reply: ReplyView,
-}
-
-/// A reply of a git or helper op, tagged by `kind`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum ReplyView {
-    GitDiff {
-        diff: String,
-        truncated: bool,
-        files: Vec<GitFileView>,
-    },
-    GitCommit {
-        sha: String,
-    },
-    GitPush {
-        output: String,
-    },
-    Aside {
-        text: String,
-    },
-    Handoff {
-        prompt: String,
-        source_session: String,
-    },
-    SessionsSearch {
-        hits: Vec<SearchHitView>,
-    },
-    CheckpointsList {
-        checkpoints: Vec<CheckpointView>,
-    },
-    CheckpointsDiff {
-        diff: String,
-        truncated: bool,
-    },
-    CheckpointsRestore {
-        turn_id: String,
-    },
-    PairCreated {
-        link: String,
-        expires_ms: u64,
-    },
-    PairList {
-        peers: Vec<PeerView>,
-    },
-    PairRevoked,
-    /// The result of a custom op (`invoke_op`): its op, and the result
-    /// object of the server as it came.
-    Custom {
-        op: String,
-        result: serde_json::Value,
-    },
-}
-
-impl ReplyView {
-    /// The view of a reply that the webview shows; none for the others.
-    pub fn of(reply: Reply) -> Option<ReplyView> {
-        Some(match reply {
-            Reply::GitDiff {
-                diff,
-                truncated,
-                files,
-            } => ReplyView::GitDiff {
-                diff,
-                truncated,
-                files: files.into_iter().map(GitFileView::from).collect(),
-            },
-            Reply::GitCommit(sha) => ReplyView::GitCommit { sha },
-            Reply::GitPush(output) => ReplyView::GitPush { output },
-            Reply::Aside(text) => ReplyView::Aside { text },
-            Reply::Handoff {
-                prompt,
-                source_session,
-            } => ReplyView::Handoff {
-                prompt,
-                source_session,
-            },
-            Reply::SessionsSearch(hits) => ReplyView::SessionsSearch {
-                hits: hits.into_iter().map(SearchHitView::from).collect(),
-            },
-            Reply::CheckpointsList(list) => ReplyView::CheckpointsList {
-                checkpoints: list.into_iter().map(CheckpointView::from).collect(),
-            },
-            Reply::CheckpointsDiff { diff, truncated } => {
-                ReplyView::CheckpointsDiff { diff, truncated }
-            }
-            Reply::CheckpointsRestore { turn_id } => ReplyView::CheckpointsRestore { turn_id },
-            Reply::PairCreated { link, expires_ms } => ReplyView::PairCreated { link, expires_ms },
-            Reply::PairList { peers } => ReplyView::PairList {
-                peers: peers.into_iter().map(PeerView::from).collect(),
-            },
-            Reply::PairRevoked => ReplyView::PairRevoked,
-            Reply::Custom { op, result } => ReplyView::Custom {
-                op,
-                result: serde_json::to_value(&result).expect("a decoded Json is JSON"),
-            },
-            _ => return None,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitFileView {
-    pub path: String,
-    pub status: String,
-    pub added: Option<u64>,
-    pub removed: Option<u64>,
-}
-
-impl From<GitFile> for GitFileView {
-    fn from(file: GitFile) -> GitFileView {
-        GitFileView {
-            path: file.path,
-            status: file.status,
-            added: file.added,
-            removed: file.removed,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchHitView {
-    pub id: String,
-    pub cwd: Option<String>,
-    pub model: String,
-    pub mtime: u64,
-    pub snippet: String,
-}
-
-impl From<SearchHit> for SearchHitView {
-    fn from(hit: SearchHit) -> SearchHitView {
-        SearchHitView {
-            id: hit.id,
-            cwd: hit.cwd,
-            model: hit.model,
-            mtime: hit.mtime,
-            snippet: hit.snippet,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CheckpointView {
-    pub turn_id: String,
-    pub ref_name: String,
-    pub sha: String,
-    pub created_at: u64,
-}
-
-impl From<CheckpointInfo> for CheckpointView {
-    fn from(info: CheckpointInfo) -> CheckpointView {
-        CheckpointView {
-            turn_id: info.turn_id,
-            ref_name: info.ref_name,
-            sha: info.sha,
-            created_at: info.created_at,
-        }
-    }
-}
-
-/// A paired peer of `pair.list`; `created_at` is in POSIX seconds.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PeerView {
-    pub kind: String,
-    pub name: String,
-    pub created_at: u64,
-    pub connected: bool,
-}
-
-impl From<PairedPeer> for PeerView {
-    fn from(peer: PairedPeer) -> PeerView {
-        PeerView {
-            kind: peer.kind,
-            name: peer.name,
-            created_at: peer.created_at,
-            connected: peer.connected,
-        }
-    }
-}
-
-/// The followed session, as the client folds it.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionView {
-    pub id: String,
-    pub instance_id: Option<String>,
-    pub permission_mode: Option<String>,
-    pub interaction_mode: Option<String>,
-    pub model: String,
-    pub running: bool,
-    /// Older messages exist on the server.
-    pub more: bool,
-    /// `done`, `aborted`, or `error: <text>` of the last turn.
-    pub outcome: Option<String>,
-    pub asks: Vec<AskView>,
-    pub messages: Vec<MessageView>,
-    pub partial: Option<MessageView>,
-    pub notices: Vec<String>,
-    pub queue: QueueView,
-    pub usage: UsageView,
-}
-
-impl SessionView {
-    pub fn of(id: &str, state: &SessionState) -> SessionView {
-        use helyx_client_core::event::TurnOutcome;
-        SessionView {
-            id: id.to_owned(),
-            instance_id: state.instance_id.clone(),
-            permission_mode: state.permission_mode.clone(),
-            interaction_mode: state.interaction_mode.clone(),
-            model: state.model.clone(),
-            running: state.running,
-            more: state.more,
-            outcome: state.outcome.as_ref().map(|outcome| match outcome {
-                TurnOutcome::Done => "done".to_owned(),
-                TurnOutcome::Aborted => "aborted".to_owned(),
-                TurnOutcome::Error(text) => format!("error: {text}"),
-            }),
-            asks: (state.asks.iter())
-                .map(|ask| AskView {
-                    ask_id: ask.ask_id.clone(),
-                    call_id: ask.call_id.clone(),
-                    tool: ask.tool.clone(),
-                    request: ask.request.clone(),
-                })
-                .collect(),
-            messages: state.messages.iter().map(MessageView::from).collect(),
-            partial: state.partial.as_ref().map(MessageView::from),
-            notices: state.notices.clone(),
-            queue: QueueView {
-                steers: state.queue.steers,
-                follow_ups: state.queue.follow_ups,
-                running: state.queue.running,
-                held: state.queue.held,
-                waiting: state.queue.waiting,
-            },
-            usage: UsageView {
-                input: state.usage.input,
-                output: state.usage.output,
-                cache_read: state.usage.cache_read,
-                cache_write: state.usage.cache_write,
-                cost: state.usage.cost,
-                context_tokens: state.context.as_ref().and_then(|context| context.tokens),
-                context_window: state.context.as_ref().and_then(|context| context.window),
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AskView {
-    pub ask_id: String,
-    pub call_id: String,
-    pub tool: String,
-    pub request: Json,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueueView {
-    pub steers: u64,
-    pub follow_ups: u64,
-    pub running: u64,
-    pub held: u64,
-    pub waiting: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageView {
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub cost: Option<f64>,
-    pub context_tokens: Option<u64>,
-    pub context_window: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageView {
-    pub id: String,
-    /// `user`, `assistant`, or `tool_result`.
-    pub role: &'static str,
-    pub content: Vec<BlockView>,
-    pub model: Option<String>,
-    pub stop_reason: Option<String>,
-    pub tool_call_id: Option<String>,
-    pub tool_name: Option<String>,
-    pub is_error: bool,
-    pub ui_blocks: Vec<Json>,
-}
-
-impl From<&Message> for MessageView {
-    fn from(message: &Message) -> MessageView {
-        MessageView {
-            id: message.id.clone(),
-            role: match message.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::ToolResult => "tool_result",
-            },
-            content: message.content.iter().map(BlockView::from).collect(),
-            model: message.model.clone(),
-            stop_reason: message.stop_reason.clone(),
-            tool_call_id: message.tool_call_id.clone(),
-            tool_name: message.tool_name.clone(),
-            is_error: message.is_error,
-            ui_blocks: message.ui_blocks.clone(),
-        }
-    }
-}
-
-/// A block of a message, tagged by `type`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BlockView {
-    Text {
-        text: String,
-    },
-    Thinking {
-        text: String,
-    },
-    ToolCall {
-        id: String,
-        name: String,
-        arguments: Json,
-    },
-    Unknown {
-        kind: String,
-    },
-}
-
-impl From<&Block> for BlockView {
-    fn from(block: &Block) -> BlockView {
-        match block {
-            Block::Text(text) => BlockView::Text { text: text.clone() },
-            Block::Thinking(text) => BlockView::Thinking { text: text.clone() },
-            Block::ToolCall {
-                id,
-                name,
-                arguments,
-            } => BlockView::ToolCall {
-                id: id.clone(),
-                name: name.clone(),
-                arguments: arguments.clone(),
-            },
-            Block::Unknown(kind) => BlockView::Unknown { kind: kind.clone() },
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// The bridge state
-// ---------------------------------------------------------------------------
-
-/// What a start waits to send once the server made its session: the modes,
-/// then the first prompt. The wire `start` takes neither.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StartFollowUp {
-    pub send: SendId,
-    /// The session that the host followed before the start.
-    pub before: Option<String>,
-    pub prompt: Option<String>,
-}
-
-/// The state of the bridge that outlives one read of `Shared`: the send
-/// numbers, the outcomes and replies that it drained, and the start that
-/// waits for its session. Lock it before `Shared`, never after.
-#[derive(Debug)]
-pub struct Bridge {
-    pub data_dir: PathBuf,
-    pub initial_cwd: Option<PathBuf>,
-    revision: u64,
-    next_send: SendId,
-    next_seq: u64,
-    outcomes: BTreeMap<SendId, OutcomeView>,
-    replies: VecDeque<ReplyEntry>,
-    start: Option<StartFollowUp>,
-    /// The local server, the paired servers, and which one is active.
-    pub servers: Servers,
-}
-
-impl Bridge {
-    pub fn new(data_dir: PathBuf, initial_cwd: Option<PathBuf>, servers: Servers) -> Bridge {
-        Bridge {
-            data_dir,
-            initial_cwd,
-            servers,
-            revision: 0,
-            next_send: 1,
-            next_seq: 1,
-            outcomes: BTreeMap::new(),
-            replies: VecDeque::new(),
-            start: None,
-        }
-    }
-
-    /// The connection ended for a switch of the server: the outcomes and
-    /// replies that it left are kept, and the start that waits is dropped.
-    pub fn reset_connection(&mut self, shared: &mut Shared) {
-        drop(self.absorb(shared));
-        self.start = None;
-        *shared = Shared::new();
-    }
-
-    /// A new send number.
-    pub fn send_id(&mut self) -> SendId {
-        let send = self.next_send;
-        self.next_send += 1;
-        send
-    }
-
-    /// The network state changed: the revision goes up.
-    pub fn changed(&mut self) -> u64 {
-        self.revision += 1;
-        self.revision
-    }
-
-    /// Waits for the session of the start `follow_up.send`; a start before it
-    /// that still waits is dropped.
-    pub fn wait_for_start(&mut self, follow_up: StartFollowUp) {
-        self.start = Some(follow_up);
-    }
-
-    /// Drains the outcomes and replies of `shared` into the bridge, and gives
-    /// the commands of a start whose session came.
-    pub fn absorb(&mut self, shared: &mut Shared) -> Vec<Command> {
-        if shared.pairing_saved && self.servers.waits_for_save() {
-            shared.pairing_saved = false;
-            if let Err(err) = self.servers.finish_pairing() {
-                eprintln!("helyx-code: could not save active server target: {err}");
-            }
-        }
-        for (send, outcome) in shared.outcomes.drain(..) {
-            self.outcomes.insert(send, OutcomeView::of(send, outcome));
-        }
-        while self.outcomes.len() > MAX_OUTCOMES {
-            self.outcomes.pop_first();
-        }
-        let replies: Vec<_> = shared
-            .git
-            .drain(..)
-            .chain(shared.replies.drain(..))
-            .collect();
-        for (send, raw) in replies {
-            let Some(reply) = ReplyView::of(raw) else {
-                continue;
-            };
-            self.replies.push_back(ReplyEntry {
-                send,
-                seq: self.next_seq,
-                reply,
-            });
-            self.next_seq += 1;
-        }
-        while self.replies.len() > MAX_REPLIES {
-            self.replies.pop_front();
-        }
-        self.start_follow_ups(shared.followed.as_deref())
-    }
-
-    fn start_follow_ups(&mut self, followed: Option<&str>) -> Vec<Command> {
-        let Some(start) = &self.start else {
-            return vec![];
-        };
-        match self.outcomes.get(&start.send).map(|outcome| outcome.state) {
-            Some("failed") => {
-                self.start = None;
-                vec![]
-            }
-            Some("ok") if followed.is_some() && followed != start.before.as_deref() => {
-                let start = self.start.take().expect("a start waits");
-                let session = followed.expect("a followed session");
-                follow_up_commands(session, start)
-            }
-            _ => vec![],
-        }
-    }
-
-    /// The snapshot of the bridge and of `shared`, after `absorb`.
-    pub fn snapshot(&mut self, shared: &Shared) -> AppSnapshot {
-        let session = (shared.followed.as_deref()).and_then(|id| {
-            let state = shared.client.state(id)?;
-            Some(SessionView::of(id, state))
-        });
-        AppSnapshot {
-            revision: self.revision,
-            data_dir: self.data_dir.display().to_string(),
-            initial_cwd: self
-                .initial_cwd
-                .as_ref()
-                .map(|cwd| cwd.display().to_string()),
-            connection: shared.line.clone(),
-            has_records: shared.records,
-            followed: shared.followed.clone(),
-            providers: ProviderView::visible(&shared.providers),
-            records: (shared.client.records().rows().iter())
-                .map(RecordView::from)
-                .collect(),
-            live: shared.live.iter().map(LiveView::from).collect(),
-            saved: shared.saved.iter().map(SavedView::from).collect(),
-            saved_next: shared.saved_next.clone(),
-            worktrees: shared.worktrees.iter().map(WorktreeView::from).collect(),
-            requests: shared.requests.iter().map(RequestView::from).collect(),
-            outcomes: self.outcomes.values().cloned().collect(),
-            replies: self.replies.drain(..).collect(),
-            session,
-            active_server: self.servers.active(),
-            paired_servers: self.servers.paired().to_vec(),
-        }
-    }
-}
-
-/// Session modes are part of start. Only the prompt follows it.
-fn follow_up_commands(session: &str, start: StartFollowUp) -> Vec<Command> {
-    let Some(prompt) = start.prompt.filter(|prompt| !prompt.trim().is_empty()) else {
-        return vec![];
-    };
-    Operation::prompt(session, &prompt)
-        .map(|operation| {
-            vec![Command::Operation {
-                send: None,
-                operation,
-            }]
-        })
-        .unwrap_or_default()
-}
-
-// ---------------------------------------------------------------------------
-// The paths of the host
+// Host paths
 // ---------------------------------------------------------------------------
 
 /// The data folder of the server: the first argument (as `helyx code` gives
@@ -951,14 +86,13 @@ fn login_path(stdout: &[u8]) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// The server file
+// Local server file
 // ---------------------------------------------------------------------------
 
-/// The server of the data folder `dir`, from `<dir>/server.json`
-/// (`docs/features/tui-attach.md`): a regular file of at most 4,096 bytes, a
-/// JSON object with `address` an IP address, `port` from 1 to 65535, and
-/// `token` a string. A data folder that its group or other users can write is
-/// refused: such a user could send the prompts of the user to another server.
+/// The server of the data folder `dir`, from `<dir>/server.json`: a regular
+/// file of at most 4,096 bytes, a JSON object with `address` an IP address,
+/// `port` from 1 to 65535, and `token` a string. Refuses a folder writable by
+/// group or others.
 pub fn read_local_server(dir: &Path) -> Result<Server, String> {
     let shown = dir.display();
     let meta = std::fs::metadata(dir).map_err(|e| match e.kind() {
@@ -982,7 +116,6 @@ pub fn read_local_server(dir: &Path) -> Result<Server, String> {
     }
     let mut text = String::new();
     let file = std::fs::File::open(&path).map_err(|_| invalid())?;
-    // The file can grow between the stat and the read.
     file.take(MAX_SERVER_FILE_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|_| invalid())?;
@@ -1008,35 +141,27 @@ fn writable_by_others(meta: &std::fs::Metadata) -> bool {
     meta.permissions().mode() & 0o022 != 0
 }
 
-// No mode to check: refused, so no unchecked folder passes.
 #[cfg(not(unix))]
 fn writable_by_others(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
 // ---------------------------------------------------------------------------
-// The servers: the local one and the paired remote ones
+// Servers: local and paired remote
 // ---------------------------------------------------------------------------
 
-/// The folder of the saved pairings, under the client folder.
 const PAIRINGS: &str = "pairings";
-/// The file of the server that the app connects to, under the client folder.
 const TARGET_FILE: &str = "desktop_server.json";
-/// The bytes of the target file.
 const MAX_TARGET_BYTES: u64 = 1_024;
 
-/// The server that the app connects to. The file of `Servers` saves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ServerTarget {
-    /// The server of the data folder, on this computer.
     Local,
-    /// A remote server, by the name of its saved pairing.
     Paired { name: String },
 }
 
 impl ServerTarget {
-    /// The target that the webview names: `local`, or `paired` and a name.
     pub fn parse(kind: &str, name: Option<String>) -> Result<ServerTarget, String> {
         match (kind, name) {
             ("local", _) => Ok(ServerTarget::Local),
@@ -1047,15 +172,12 @@ impl ServerTarget {
     }
 }
 
-/// A remote server that this computer is paired with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairedServerView {
     pub name: String,
-    /// `host:port`, with an IPv6 host in brackets.
     pub address: String,
 }
 
-/// The server that the app connects to, for the webview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ActiveServerView {
@@ -1063,45 +185,33 @@ pub enum ActiveServerView {
     Paired { name: String, address: String },
 }
 
-/// What a network thread connects to.
 #[derive(Debug, Clone)]
 pub enum Connect {
-    /// The server of the data folder, whose file is read before each
-    /// connection.
     Local(PathBuf),
-    /// The paired server of a saved state, read before each connection.
     Paired { store: FileStore, name: String },
-    /// A new pairing: its first connection carries the token of the link, and
-    /// its state goes to `store` at the welcome.
     Pairing { store: FileStore, server: Server },
 }
 
-/// The server that the app connects to, and the paired servers that it can
-/// switch to. The files live in the client folder: `desktop_server.json`,
-/// and `pairings/<name>.json` (mode 0600 in a folder of mode 0700).
 #[derive(Debug)]
 pub struct Servers {
     dir: PathBuf,
     target: ServerTarget,
-    /// The pairing whose state is not saved yet: its name and address.
-    pairing: Option<PairedServerView>,
+    next_pairing_id: u64,
+    pairing: Option<(u64, PairedServerView)>,
     paired: Vec<PairedServerView>,
 }
 
 impl Servers {
-    /// The servers of the client folder `dir`, with the local one active and
-    /// no file read.
     pub fn new(dir: PathBuf) -> Servers {
         Servers {
             dir,
             target: ServerTarget::Local,
+            next_pairing_id: 0,
             pairing: None,
             paired: vec![],
         }
     }
 
-    /// The servers of the client folder `dir`, as its files save them. A
-    /// target file that is missing or not valid is the local server.
     pub fn open(dir: PathBuf) -> Servers {
         let mut servers = Servers::new(dir);
         servers.target = read_target(&servers.dir);
@@ -1113,7 +223,6 @@ impl Servers {
         servers
     }
 
-    /// The store of the paired states.
     pub fn store(&self) -> FileStore {
         FileStore::new(self.dir.join(PAIRINGS))
     }
@@ -1127,33 +236,38 @@ impl Servers {
         &self.paired
     }
 
-    /// Whether a pairing waits for its state to be saved.
+    #[cfg(test)]
     pub fn waits_for_save(&self) -> bool {
         self.pairing.is_some()
     }
 
-    /// Reads the paired servers again.
     pub fn refresh(&mut self) {
         self.paired = list_paired(&self.store(), &self.dir.join(PAIRINGS));
     }
 
-    /// Completes a pending pairing once the network thread reports that the
-    /// pairing state was saved on `welcome`, persisting the active target.
-    pub fn finish_pairing(&mut self) -> Result<(), String> {
+    /// Completes pairing only if `id` still matches the active pending pairing.
+    /// Returns `Ok(true)` when persisted, `Ok(false)` when superseded/canceled.
+    pub fn finish_pairing(&mut self, id: u64) -> Result<bool, String> {
+        if !self.pairing.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            return Ok(false);
+        }
         self.pairing = None;
         self.refresh();
-        write_target(&self.dir, &self.target)
+        write_target(&self.dir, &self.target)?;
+        Ok(true)
     }
 
-    /// The active server, with the address of its pairing.
     pub fn active(&self) -> ActiveServerView {
         match &self.target {
             ServerTarget::Local => ActiveServerView::Local,
             ServerTarget::Paired { name } => {
-                let address = (self.paired.iter().chain(&self.pairing))
-                    .find(|server| &server.name == name)
-                    .map(|server| server.address.clone())
-                    .unwrap_or_default();
+                let address = (self
+                    .paired
+                    .iter()
+                    .chain(self.pairing.as_ref().map(|(_, view)| view)))
+                .find(|server| &server.name == name)
+                .map(|server| server.address.clone())
+                .unwrap_or_default();
                 ActiveServerView::Paired {
                     name: name.clone(),
                     address,
@@ -1162,8 +276,6 @@ impl Servers {
         }
     }
 
-    /// What a network thread of the active server connects to; `data_dir` is
-    /// the folder of the local server.
     pub fn connect(&self, data_dir: &Path) -> Connect {
         match &self.target {
             ServerTarget::Local => Connect::Local(data_dir.to_path_buf()),
@@ -1174,8 +286,6 @@ impl Servers {
         }
     }
 
-    /// Makes `target` the active server and saves it. A paired server must
-    /// have a saved state. Gives whether the target changed.
     pub fn select(&mut self, target: ServerTarget) -> Result<bool, String> {
         if let ServerTarget::Paired { name } = &target {
             self.refresh();
@@ -1192,28 +302,25 @@ impl Servers {
         Ok(true)
     }
 
-    /// Makes the server of `link` the active one in memory while its pairing
-    /// runs; the target file is only written once `refresh` sees the saved state.
-    pub fn begin_pairing(&mut self, link: &Link) -> Result<PairedServerView, String> {
+    pub fn begin_pairing(&mut self, link: &Link) -> (u64, PairedServerView) {
+        self.next_pairing_id += 1;
+        let id = self.next_pairing_id;
         let view = PairedServerView {
             name: link.name.clone(),
             address: address(&link.host, link.port),
         };
-        let target = ServerTarget::Paired {
+        self.target = ServerTarget::Paired {
             name: link.name.clone(),
         };
-        self.target = target;
-        self.pairing = Some(view.clone());
-        Ok(view)
+        self.pairing = Some((id, view.clone()));
+        (id, view)
     }
 
-    /// Deletes the saved pairing `name`. When it was active, the local server
-    /// is active again. Gives whether it was active.
     pub fn remove(&mut self, name: &str) -> Result<bool, String> {
         if !name_ok(name) {
             return Err(format!("no paired server is named {name}"));
         }
-        let pending = (self.pairing.as_ref()).is_some_and(|p| p.name == name);
+        let pending = (self.pairing.as_ref()).is_some_and(|(_, p)| p.name == name);
         let path = self.store().path(name);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -1239,7 +346,6 @@ impl Servers {
     }
 }
 
-/// The client folder of the desktop app: `~/.helyx`, else the data folder.
 pub fn client_dir(home: Option<OsString>, data_dir: &Path) -> PathBuf {
     home.filter(|home| !home.is_empty()).map_or_else(
         || data_dir.to_path_buf(),
@@ -1247,7 +353,6 @@ pub fn client_dir(home: Option<OsString>, data_dir: &Path) -> PathBuf {
     )
 }
 
-/// The paired server of the state `name` of `store`.
 pub fn paired_server(store: &dyn Store, name: &str) -> Result<Server, String> {
     match store.load(name)? {
         Some(state) => Ok(Server::paired(state)),
@@ -1257,13 +362,10 @@ pub fn paired_server(store: &dyn Store, name: &str) -> Result<Server, String> {
     }
 }
 
-/// The link of `text`: the text of the link itself, or the `link` field of a
-/// `helyx://pair?link=` URL, percent-decoded.
 pub fn parse_pair_link(text: &str) -> Result<Link, String> {
     Link::parse_input(text).map_err(str::to_owned)
 }
 
-/// `host:port`, with an IPv6 host in brackets.
 fn address(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
@@ -1272,8 +374,6 @@ fn address(host: &str, port: u16) -> String {
     }
 }
 
-/// The valid saved states of `folder`, by name. A file that does not load is
-/// left out.
 fn list_paired(store: &FileStore, folder: &Path) -> Vec<PairedServerView> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return vec![];
@@ -1293,7 +393,6 @@ fn list_paired(store: &FileStore, folder: &Path) -> Vec<PairedServerView> {
     paired
 }
 
-/// The target of the file of `dir`, or the local server.
 fn read_target(dir: &Path) -> ServerTarget {
     let path = dir.join(TARGET_FILE);
     let Ok(file) = std::fs::File::open(path) else {
@@ -1313,7 +412,6 @@ fn read_target(dir: &Path) -> ServerTarget {
     }
 }
 
-/// Saves `target` in the file of `dir`, mode 0600, by a rename.
 fn write_target(dir: &Path, target: &ServerTarget) -> Result<(), String> {
     let path = dir.join(TARGET_FILE);
     let fail = |e: std::io::Error| format!("could not save {}: {e}", path.display());
@@ -1338,18 +436,14 @@ fn write_target(dir: &Path, target: &ServerTarget) -> Result<(), String> {
 // Large pastes
 // ---------------------------------------------------------------------------
 
-/// A paste that went to a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedPaste {
     pub path: String,
     pub bytes: usize,
-    /// The text of the composer: `@<path> (N KiB pasted)`.
     pub reference: String,
 }
 
-/// The folder of the paste files: `~/.helyx/pastes`, or a folder of the
-/// temporary directory when no home is set.
 pub fn paste_dir(home: Option<OsString>) -> PathBuf {
     home.map_or_else(
         || std::env::temp_dir().join("helyx-pastes"),
@@ -1357,8 +451,6 @@ pub fn paste_dir(home: Option<OsString>) -> PathBuf {
     )
 }
 
-/// Writes `text` to a new file of `dir`, mode 0600, in a folder of mode 0700.
-/// The file is new, so a paste never writes over another file.
 pub fn save_large_paste(text: &str, dir: &Path) -> std::io::Result<SavedPaste> {
     make_private_dir(dir)?;
     let nanos = SystemTime::now()
@@ -1396,7 +488,6 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
-    // A folder that was there keeps its mode under `create`.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1436,71 +527,6 @@ mod tests {
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    fn provider(id: &str) -> Provider {
-        Provider {
-            id: id.into(),
-            harness: false,
-            available: true,
-            models: vec![format!("{id}/m")],
-            model_info: vec![],
-            reason: None,
-        }
-    }
-
-    #[test]
-    fn provider_views_filter_fake_and_serialize_model_info_in_camel_case() {
-        let shown = ProviderView::visible(&[provider("fake"), provider("anthropic")]);
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].id, "anthropic");
-        assert_eq!(shown[0].models, vec!["anthropic/m".to_owned()]);
-
-        let mut claude = provider("claude-code");
-        claude.model_info = vec![
-            ModelInfo {
-                id: "claude-code/m".into(),
-                display_name: "M".into(),
-                billing: Billing::Unknown,
-                context_window: Some(200_000),
-                effort_levels: vec!["low".into(), "high".into()],
-                default_effort: Some("high".into()),
-                legacy: true,
-            },
-            ModelInfo {
-                id: "claude-code/s".into(),
-                display_name: "S".into(),
-                billing: Billing::Subscription,
-                context_window: None,
-                effort_levels: vec![],
-                default_effort: None,
-                legacy: false,
-            },
-        ];
-        let json = serde_json::to_value(ProviderView::visible(&[claude])).unwrap();
-        assert_eq!(
-            json[0]["modelInfo"],
-            serde_json::json!([
-                {
-                    "id": "claude-code/m", "displayName": "M", "billing": "unknown",
-                    "contextWindow": 200_000, "effortLevels": ["low", "high"],
-                    "defaultEffort": "high", "legacy": true
-                },
-                {
-                    "id": "claude-code/s", "displayName": "S", "billing": "subscription",
-                    "contextWindow": null, "effortLevels": [],
-                    "defaultEffort": null, "legacy": false
-                }
-            ])
-        );
-        assert!(json[0].get("reason").is_none());
-
-        let mut unauth = provider("antigravity");
-        unauth.available = false;
-        unauth.models.clear();
-        unauth.reason = Some(ProviderReason::Unauthenticated);
-        let unauth_json = serde_json::to_value(ProviderView::visible(&[unauth])).unwrap();
-        assert_eq!(unauth_json[0]["reason"], "unauthenticated");
     }
 
     #[test]
@@ -1638,201 +664,6 @@ mod tests {
         }
     }
 
-    fn start(send: SendId, before: Option<&str>, prompt: &str) -> StartFollowUp {
-        StartFollowUp {
-            send,
-            before: before.map(str::to_owned),
-            prompt: Some(prompt.into()),
-        }
-    }
-
-    #[test]
-    fn start_follow_up_sends_prompt_once_and_skips_failed_or_blank() {
-        let mut bridge = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let send = bridge.send_id();
-        bridge.wait_for_start(start(send, Some("old"), "hello"));
-        let mut shared = Shared::new();
-        shared.followed = Some("old".into());
-        shared.outcomes.push((send, SendOutcome::Pending));
-        assert!(bridge.absorb(&mut shared).is_empty());
-
-        shared.outcomes.push((send, SendOutcome::Ok));
-        shared.followed = Some("new".into());
-        assert_eq!(
-            bridge.absorb(&mut shared),
-            vec![Command::Operation {
-                send: None,
-                operation: Operation::prompt("new", "hello").unwrap(),
-            }]
-        );
-        assert!(bridge.absorb(&mut shared).is_empty());
-
-        let mut failed = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let fid = failed.send_id();
-        failed.wait_for_start(start(fid, None, "hello"));
-        let mut fs = Shared::new();
-        fs.outcomes.push((fid, SendOutcome::Failed("x".into())));
-        assert!(failed.absorb(&mut fs).is_empty());
-        fs.followed = Some("new".into());
-        assert!(failed.absorb(&mut fs).is_empty());
-
-        let mut blank = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let bid = blank.send_id();
-        blank.wait_for_start(start(bid, None, "  "));
-        let mut bs = Shared::new();
-        bs.outcomes.push((bid, SendOutcome::Ok));
-        bs.followed = Some("new".into());
-        assert!(blank.absorb(&mut bs).is_empty());
-    }
-
-    #[test]
-    fn bridge_absorbs_drains_bounds_and_serializes_snapshot_and_replies() {
-        let mut bridge = Bridge::new("/d".into(), Some("/p".into()), Servers::new("/c".into()));
-        let mut shared = Shared::new();
-        shared.outcomes.push((1, SendOutcome::Ok));
-        shared.outcomes.push((2, SendOutcome::Failed("no".into())));
-        shared.git.push((Some(1), Reply::GitCommit("abc".into())));
-        shared.replies.push((Some(1), Reply::Aside("side".into())));
-        shared.providers = vec![provider("fake"), provider("openai")];
-        bridge.absorb(&mut shared);
-        assert!(shared.outcomes.is_empty() && shared.git.is_empty() && shared.replies.is_empty());
-
-        shared
-            .replies
-            .push((Some(1), Reply::GitPush("pushed".into())));
-        bridge.absorb(&mut shared);
-        let snapshot = bridge.snapshot(&shared);
-        assert_eq!(snapshot.initial_cwd.as_deref(), Some("/p"));
-        assert_eq!(snapshot.providers.len(), 1);
-        assert_eq!(
-            snapshot.outcomes,
-            vec![
-                OutcomeView {
-                    send: 1,
-                    state: "ok",
-                    reason: None
-                },
-                OutcomeView {
-                    send: 2,
-                    state: "failed",
-                    reason: Some("no".into())
-                },
-            ]
-        );
-        let seqs: Vec<u64> = snapshot.replies.iter().map(|entry| entry.seq).collect();
-        assert_eq!(seqs, vec![1, 2, 3]);
-
-        let json = serde_json::to_value(&snapshot).unwrap();
-        assert_eq!(json["replies"][0]["kind"], "git_commit");
-        assert_eq!(json["replies"][0]["sha"], "abc");
-        assert_eq!(json["replies"][1]["kind"], "aside");
-        assert_eq!(json["dataDir"], "/d");
-        assert_eq!(json["session"], serde_json::Value::Null);
-
-        let mut fresh = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let fresh_json = serde_json::to_value(fresh.snapshot(&Shared::new())).unwrap();
-        assert_eq!(
-            fresh_json["activeServer"],
-            serde_json::json!({"kind": "local"})
-        );
-        assert_eq!(fresh_json["pairedServers"], serde_json::json!([]));
-        assert_eq!(
-            serde_json::to_value(ActiveServerView::Paired {
-                name: "vps".into(),
-                address: "h:1".into(),
-            })
-            .unwrap(),
-            serde_json::json!({"kind": "paired", "name": "vps", "address": "h:1"})
-        );
-
-        let mut bounded = Bridge::new("/d".into(), None, Servers::new("/c".into()));
-        let mut s = Shared::new();
-        for send in 0..(MAX_OUTCOMES as u64 + 10) {
-            s.outcomes.push((send, SendOutcome::Ok));
-            bounded.absorb(&mut s);
-        }
-        for _ in 0..(MAX_REPLIES + 5) {
-            s.replies.push((Some(1), Reply::Aside("a".into())));
-            bounded.absorb(&mut s);
-        }
-        let bsnap = bounded.snapshot(&s);
-        assert_eq!(
-            (bsnap.outcomes.len(), bsnap.outcomes[0].send),
-            (MAX_OUTCOMES, 10)
-        );
-        assert_eq!(
-            (bsnap.replies.len(), bsnap.replies[0].seq),
-            (MAX_REPLIES, 6)
-        );
-
-        let custom_result =
-            helyx_client_core::json::decode(r#"{"item_id":4,"tags":["a"]}"#).unwrap();
-        for (label, send, seq, reply, want) in [
-            (
-                "handoff",
-                None,
-                1,
-                Reply::Handoff {
-                    prompt: "p".into(),
-                    source_session: "s".into(),
-                },
-                serde_json::json!({"seq": 1, "kind": "handoff", "prompt": "p", "sourceSession": "s"}),
-            ),
-            (
-                "custom",
-                Some(7),
-                1,
-                Reply::Custom {
-                    op: "todo.add".into(),
-                    result: custom_result,
-                },
-                // Extension result keys stay verbatim (none renamed).
-                serde_json::json!({"send": 7, "seq": 1, "kind": "custom", "op": "todo.add",
-                    "result": {"item_id": 4, "tags": ["a"]}}),
-            ),
-            (
-                "pair_created",
-                None,
-                2,
-                Reply::PairCreated {
-                    link: "helyx-pair:1:abc".into(),
-                    expires_ms: 600_000,
-                },
-                serde_json::json!({"seq": 2, "kind": "pair_created", "link": "helyx-pair:1:abc", "expiresMs": 600_000}),
-            ),
-            (
-                "pair_list",
-                None,
-                2,
-                Reply::PairList {
-                    peers: vec![PairedPeer {
-                        kind: "client".into(),
-                        name: "iphone".into(),
-                        created_at: 7,
-                        connected: true,
-                    }],
-                },
-                serde_json::json!({"seq": 2, "kind": "pair_list", "peers": [
-                    {"kind": "client", "name": "iphone", "createdAt": 7, "connected": true}
-                ]}),
-            ),
-            (
-                "pair_revoked",
-                None,
-                2,
-                Reply::PairRevoked,
-                serde_json::json!({"seq": 2, "kind": "pair_revoked"}),
-            ),
-        ] {
-            let entry = ReplyEntry {
-                send,
-                seq,
-                reply: ReplyView::of(reply).unwrap(),
-            };
-            assert_eq!(serde_json::to_value(entry).unwrap(), want, "{label}");
-        }
-    }
-
     const LINK: &str = "helyx-pair:1:eyJhIjoiMTAwLjY0LjAuMjo0NDQzIiwidCI6InRvayIsInAiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4IiwiayI6ImNsaWVudCIsIm4iOiJtYWNib29rIn0";
     const PIN: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -1934,11 +765,10 @@ mod tests {
             matches!(servers.connect(Path::new("/d")), Connect::Local(path) if path == Path::new("/d"))
         );
 
-        // Pending pairing stays active in memory until finish_pairing persists target.
         let pdir = tmp("pairing");
         let mut pending = Servers::open(pdir.clone());
         let link = parse_pair_link(LINK).unwrap();
-        let view = pending.begin_pairing(&link).unwrap();
+        let (first_id, view) = pending.begin_pairing(&link);
         assert_eq!(
             view,
             PairedServerView {
@@ -1946,22 +776,15 @@ mod tests {
                 address: "100.64.0.2:4443".into()
             }
         );
+        // A newer pairing supersedes an older callback so the old one cannot persist the new target.
+        let (second_id, _) = pending.begin_pairing(&link);
+        assert_ne!(first_id, second_id);
+        assert_eq!(pending.finish_pairing(first_id), Ok(false));
         assert!(pending.waits_for_save());
-        assert_eq!(
-            pending.active(),
-            ActiveServerView::Paired {
-                name: "macbook".into(),
-                address: "100.64.0.2:4443".into()
-            }
-        );
-        assert!(pending.paired().is_empty());
-        assert_eq!(Servers::open(pdir.clone()).target(), &ServerTarget::Local);
         save_pairing(&pending, "macbook", "100.64.0.2");
-        // Merely refreshing does not mark a re-pairing complete before welcome.
         pending.refresh();
         assert!(pending.waits_for_save());
-        assert_eq!(Servers::open(pdir.clone()).target(), &ServerTarget::Local);
-        pending.finish_pairing().unwrap();
+        assert_eq!(pending.finish_pairing(second_id), Ok(true));
         assert!(!pending.waits_for_save());
         assert_eq!(pending.paired().len(), 1);
         assert_eq!(
@@ -1972,9 +795,10 @@ mod tests {
         );
 
         let mut removed = Servers::open(tmp("pairing-removed"));
-        removed.begin_pairing(&link).unwrap();
+        let (removed_id, _) = removed.begin_pairing(&link);
         assert_eq!(removed.remove("macbook"), Ok(true));
         assert_eq!(removed.target(), &ServerTarget::Local);
+        assert_eq!(removed.finish_pairing(removed_id), Ok(false));
 
         let bad_dir = tmp("bad-target");
         for text in [

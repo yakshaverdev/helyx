@@ -1,6 +1,6 @@
 import { Component, useMemo, type ReactNode } from "react";
 import { bootParams } from "./lib/boot";
-import { createBridge } from "./lib/bridge";
+import { createBridge, type Bridge } from "./lib/bridge";
 import { beginLaunch } from "./lib/safeMode";
 import { codingAgent } from "./products/coding_agent";
 import type { Product } from "./shell/regions";
@@ -9,6 +9,12 @@ import { Shell } from "./shell/Shell";
 /** The products of this app. Helyx Code is the bare shell with one product. */
 const PRODUCTS: Product[] = [codingAgent];
 const NO_PRODUCTS: Product[] = [];
+
+/** Single bridge instance per webview so React StrictMode never attaches twice. */
+let webviewBridge: Bridge | null = null;
+function defaultBridge(): Bridge {
+  return (webviewBridge ??= createBridge());
+}
 
 /**
  * Safe mode: a failure that the guards of the regions did not hold restarts
@@ -33,8 +39,8 @@ class SafeMode extends Component<{ children: (safe: boolean) => ReactNode; safe:
   }
 }
 
-export function App() {
-  const bridge = useMemo(createBridge, []);
+export function App({ bridge: given }: { bridge?: Bridge } = {}) {
+  const bridge = given ?? defaultBridge();
   const safe = useMemo(() => {
     const asked = bridge.preview && bootParams(window.location.hash).safe === "1";
     try {
