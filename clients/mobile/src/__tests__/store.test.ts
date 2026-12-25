@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MOCK_LINK, MockServer } from "../lib/mock";
+import { MOCK_LINK, createFakeMobileBridge } from "./fakeTransport";
 import type { KeyValue } from "../lib/secureStorage";
 import { Store, UNDO_MS } from "../lib/store";
 
@@ -12,7 +12,7 @@ function memory(seed: { [k: string]: string } = {}): KeyValue & { data: Map<stri
 }
 
 async function setup(seed?: { [k: string]: string }) {
-  const bridge = new MockServer({ now: () => Math.floor(Date.now() / 1000), pace: 1 });
+  const bridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
   const storage = memory(seed);
   const store = new Store({ bridge, storage });
   await store.boot();
@@ -207,6 +207,46 @@ describe("replies and lifecycle", () => {
     await fail.store.forget();
     expect(fail.store.getState().phase).toBe("unpaired");
     expect(fail.store.getState().connectError).toContain("could not unregister push notifications");
+
+    // Missing pairing credentials at boot leaves no open client; forget() must still recover cleanly.
+    const broken = await setup({ "helyx.server": SAVED_SERVER, "helyx.push.device": "ios-dev-2" });
+    await broken.bridge.disconnect();
+    await broken.store.forget();
+    expect(broken.store.getState().phase).toBe("unpaired");
+    expect(broken.storage.data.get("helyx.server")).toBe("");
+  });
+
+  it("restores draft and clears optimistic triage when sending while disconnected, busy, or failing Undo", async () => {
+    const { store, bridge } = await connected();
+    await open(store, "s-docs");
+
+    // 1. Saturate MAX_IN_FLIGHT (16) so the next send fails immediately with `busy`:
+    // deferred outcome must still settle after Store.send registers `pending`, restoring the draft.
+    for (let i = 0; i < 16; i++) void bridge.gitPush("/home/dev/helyx");
+    store.setDraft("s-docs", "busy draft");
+    const busySend = await store.send("s-docs", "busy draft", false);
+    expect(busySend).not.toBeNull();
+    await settle(10);
+    expect(store.getState().drafts["s-docs"]).toBe("busy draft");
+    expect(store.getState().pending).toEqual([]);
+    await settle(200);
+
+    // 2. Pin then trigger Undo (`organizeQuietly`) while disconnected: optimistic unpin must clear.
+    await store.organize("s-docs", { type: "pin" }, "Pinned");
+    await settle();
+    await bridge.disconnect();
+    expect(store.undo()).toBe(true);
+    await settle(0);
+    expect(store.getState().optimistic["s-docs"]).toBeUndefined();
+
+    // 3. Sending or organizing while disconnected rejects cleanly and restores draft/optimistic mark.
+    store.setDraft("s-docs", "important unsent draft");
+    expect(await store.send("s-docs", "important unsent draft", false)).toBeNull();
+    expect(store.getState().drafts["s-docs"]).toBe("important unsent draft");
+    expect(store.getState().pending).toEqual([]);
+
+    await store.organize("s-docs", { type: "archive" }, "Archived");
+    expect(store.getState().optimistic["s-docs"]).toBeUndefined();
   });
 
   it("awaitSend resolves on terminal ok even when a snapshot carries pending and ok for the same send", async () => {

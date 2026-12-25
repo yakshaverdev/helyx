@@ -1,6 +1,6 @@
 # Helyx Code mobile companion
 
-The phone client of Helyx Code: React Native (New Architecture) and Expo SDK 58, in TypeScript. It draws The Quiet Board of `DESIGN.md` and `docs/features/helyx-ios-design.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the UniFFI bindings of the Rust client kit (`clients/rust/ffi`). The server owns all thread state. The app draws each snapshot of one `Connection` and calls its methods.
+The phone client of Helyx Code: React Native (New Architecture) and Expo SDK 58, in TypeScript. It draws The Quiet Board of `DESIGN.md` and `docs/features/helyx-ios-design.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the thin UniFFI transport `Tunnel` of `clients/rust/ffi`, while `clients/shared/wire/` (`WireClient`) owns protocol state and operations (ADR 0019). The server owns all thread state.
 
 ## Layout
 
@@ -14,7 +14,7 @@ modules/helyx-ffi/         The local Expo module
   scripts/build-rust.sh    Builds the Rust library and generates the bindings into */Generated/
 src/
   App.tsx                  Fonts, store, theme, deep links, stack
-  lib/                     Logic with no view: types, store, bridge, mock server, attention,
+  lib/                     Logic with no view: types, store, wire bridge, attention,
                            models, transcript, diff, pairing
   theme/                   The tokens of DESIGN.md and the System / Light / Dark provider
   shell/                   The product-neutral shell (no coding-agent words; a test checks it)
@@ -36,7 +36,7 @@ npm test               # vitest run
 npx expo start         # Expo Go, or a dev build
 ```
 
-In Expo Go, on the web, or in a test, the native module is not compiled in. `src/lib/bridge.ts` then uses the mock server of `src/lib/mock.ts`. Every screen works with fixtures: open asks of each kind, a running turn, project groups, the Changes sheet, checkpoints, search, aside, and handoff. To pair with the mock, paste any valid link. A prompt that contains `/fail` shows how a failed send gives back its draft.
+The app talks to the Helyx server over the thin native `HelyxFfi` UniFFI transport tunnel (`clients/rust/ffi`, `modules/helyx-ffi/`) and the shared TypeScript wire protocol client in `clients/shared/wire/` (ADR 0019). Running in Expo Go or web without a native build shows a native-build-required screen; unit tests drive `createWireMobileBridge` over an in-memory protocol-1 transport in `src/__tests__/fakeTransport.ts`.
 
 ## Build the Rust library and the bindings
 
@@ -69,7 +69,7 @@ npx expo run:android           # Android Emulator
 
 `expo prebuild` writes `ios/` and `android/`. Git ignores both: `app.config.ts` is the source. Autolinking finds the local module in `modules/` (pod `HelyxFfi`, Android module `dev.helyx.ffi.HelyxFfiModule`).
 
-To pair, run `helyx pair --client phone` on the server. Then scan its code, paste the link, or open a `helyx://pair?link=…` URL on the phone. The app adds the fallback routes that the link carries, and the routes that you type (for example a Tailscale address after a LAN one), to `Connection.pairedWithFallbacks`. A `helyx://thread/<id>` URL opens a thread.
+To pair, run `helyx pair --client phone` on the server. Then scan its code, paste the link, or open a `helyx://pair?link=…` URL on the phone. The app passes the fallback routes that the link carries, and the routes that you type (for example a Tailscale address after a LAN one), to the tunnel. A `helyx://thread/<id>` URL opens a thread.
 
 ## Push notifications
 

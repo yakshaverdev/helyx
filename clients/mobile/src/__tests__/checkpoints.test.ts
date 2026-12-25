@@ -4,7 +4,7 @@
 // goes to the session that asked.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MOCK_LINK, MockServer } from "../lib/mock";
+import { MOCK_LINK, createFakeMobileBridge } from "./fakeTransport";
 import type { KeyValue } from "../lib/secureStorage";
 import { Store } from "../lib/store";
 import type { TurnSummary } from "../lib/transcript";
@@ -22,7 +22,7 @@ const settle = (ms = 200) => vi.advanceTimersByTimeAsync(ms);
 const turn = (key: string, extra: Partial<TurnSummary> = {}): TurnSummary => ({ index: 1, key, open: false, tools: 0, paths: [], ms: null, ...extra });
 
 async function connected() {
-  const bridge = new MockServer({ now: () => Math.floor(Date.now() / 1000), pace: 1 });
+  const bridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
   const data = new Map<string, string>();
   const storage: KeyValue = { get: async (k) => data.get(k) ?? null, set: async (k, v) => void data.set(k, v) };
   const store = new Store({ bridge, storage });
@@ -30,7 +30,8 @@ async function connected() {
   const paired = store.pair(MOCK_LINK);
   await settle();
   await paired;
-  return { bridge, store, list: vi.spyOn(bridge, "checkpointsList"), restore: vi.spyOn(bridge, "checkpointsRestore") };
+  const origCheckpointsList = bridge.checkpointsList.bind(bridge);
+  return { bridge, store, origCheckpointsList, list: vi.spyOn(bridge, "checkpointsList"), restore: vi.spyOn(bridge, "checkpointsRestore") };
 }
 
 const contextOf = (store: Store, id: string): ShellContext => ({ store, state: store.getState(), thread: store.threads().find((t) => t.id === id) ?? null });
@@ -152,9 +153,8 @@ describe("the reply of a checkpoint list", () => {
   });
 
   it("goes to its session when it arrives before the number of its send", async () => {
-    const { store, bridge, list } = await connected();
-    const send = (id: string) => MockServer.prototype.checkpointsList.call(bridge, id);
-    list.mockImplementation((id) => send(id).then((n) => new Promise<number>((done) => setTimeout(() => done(n), 500))));
+    const { store, origCheckpointsList, list } = await connected();
+    list.mockImplementation((id) => origCheckpointsList(id).then((n) => new Promise<number>((done) => setTimeout(() => done(n), 500))));
     void codingOf(store).requestCheckpoints("s-docs");
     await store.openThread("s-hero");
     await settle(300);

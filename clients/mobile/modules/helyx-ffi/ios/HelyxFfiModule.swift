@@ -2,53 +2,64 @@ import ExpoModulesCore
 import Foundation
 import Security
 
-/// The Expo module over the UniFFI `Connection` of `clients/rust/ffi`: one
-/// connection at a time, its operations as async functions, and each snapshot
-/// as the `onSnapshot` event. The generated Swift bindings
-/// (`Generated/helyx_client_ffi.swift`) compile into this pod, so their types
-/// need no import. The state of each pairing lives in the iOS Keychain.
+/// Thin Expo module over the UniFFI `Tunnel` of `clients/rust/ffi` (ADR 0018,
+/// ADR 0019): one transport tunnel at a time, raw JSON-encoded `TunnelEvent`s
+/// delivered via `onEvent`, and paired credentials stored in the iOS Keychain.
+/// Wire protocol state, operations, and UI blocks live in `clients/shared/wire/`.
 public final class HelyxFfiModule: Module {
-  private var connection: Connection?
+  private var currentId: Int = 0
+  private var tunnel: Tunnel?
   private let lock = NSLock()
 
   public func definition() -> ModuleDefinition {
     Name("HelyxFfi")
-    Events("onSnapshot")
+    Events("onEvent")
 
     OnDestroy {
-      self.replace(nil)
+      self.replace(connId: nil, next: nil)
     }
 
-    // Connect.
-
-    AsyncFunction("connectLocal") { (address: String, port: Int, token: String, fallbacks: [[String: Any]]) in
-      let listener = Forwarder(module: self)
+    AsyncFunction("connectLocal") { (connId: Int, address: String, port: Int, token: String, fallbacks: [[String: Any]]) in
       let routes = try Decode.routes(fallbacks)
-      let next = routes.isEmpty
-        ? try Connection(address: address, port: try Decode.port(port), token: token, listener: listener)
-        : try Connection.newWithFallbacks(address: address, port: try Decode.port(port), token: token, fallbacks: routes, listener: listener)
-      self.replace(next)
+      let listener = Forwarder(module: self, connId: connId)
+      let next = try Tunnel.newLocal(
+        address: address,
+        port: try Decode.port(port),
+        token: token,
+        fallbacks: routes,
+        listener: listener
+      )
+      self.replace(connId: connId, next: next)
     }
 
-    AsyncFunction("connectPair") { (link: String, _: [[String: Any]]) -> String in
+    AsyncFunction("connectPair") { (connId: Int, link: String, fallbacks: [[String: Any]]) -> String in
       let name = try pairingName(link: link)
-      let next = try Connection.pair(link: link, storage: KeychainPairing(), listener: Forwarder(module: self))
-      self.replace(next)
+      let routes = try Decode.routes(fallbacks)
+      let next = try Tunnel.newPair(
+        link: link,
+        fallbacks: routes,
+        storage: KeychainPairing(),
+        listener: Forwarder(module: self, connId: connId)
+      )
+      self.replace(connId: connId, next: next)
       return name
     }
 
-    AsyncFunction("connectPaired") { (name: String, fallbacks: [[String: Any]]) in
+    AsyncFunction("connectPaired") { (connId: Int, name: String, fallbacks: [[String: Any]]) in
       guard let state = KeychainPairing.state(name) else {
         throw Exception(name: "NoPairing", description: "the pairing \(name) has no saved state; pair again")
       }
       let routes = try Decode.routes(fallbacks)
-      let listener = Forwarder(module: self)
-      let next = try Connection.pairedWithFallbacks(state: state, fallbacks: routes, listener: listener)
-      self.replace(next)
+      let next = try Tunnel.newPaired(
+        state: state,
+        fallbacks: routes,
+        listener: Forwarder(module: self, connId: connId)
+      )
+      self.replace(connId: connId, next: next)
     }
 
-    AsyncFunction("disconnect") {
-      self.replace(nil)
+    AsyncFunction("disconnect") { (connId: Int?) in
+      self.disconnectMatching(connId: connId)
     }
 
     AsyncFunction("forgetPairing") { (name: String) in
@@ -59,122 +70,73 @@ public final class HelyxFfiModule: Module {
       try pairingName(link: link)
     }
 
-    // Commands with no send number.
-
-    AsyncFunction("follow") { (session: String) in try self.current().follow(session: session) }
-    AsyncFunction("liveSessions") { try self.current().liveSessions() }
-    AsyncFunction("savedSessions") { (after: String?) in try self.current().savedSessions(after: after) }
-    AsyncFunction("listWorktrees") { (cwd: String) in try self.current().listWorktrees(cwd: cwd) }
-    AsyncFunction("becameActive") { try self.current().becameActive() }
-
-    // Operations: each gives the number of its send.
-
-    AsyncFunction("startSession") { (cwd: String?) -> Double in Double(try self.current().startSession(cwd: cwd)) }
-    AsyncFunction("startSessionWith") { (cwd: String?, model: String?, worktree: [String: Any]?, permission: String, effort: String?) -> Double in
-      Double(try self.current().startSessionWith(cwd: cwd, model: model, worktree: try worktree.map(Decode.worktree), permission: try Decode.permission(permission), effort: effort))
-    }
-    AsyncFunction("resumeSession") { (id: String) -> Double in Double(try self.current().resumeSession(id: id)) }
-    AsyncFunction("resumeFolder") { (cwd: String) -> Double in Double(try self.current().resumeFolder(cwd: cwd)) }
-    AsyncFunction("prompt") { (session: String, text: String) -> Double in Double(try self.current().prompt(session: session, text: text)) }
-    AsyncFunction("steer") { (session: String, text: String) -> Double in Double(try self.current().steer(session: session, text: text)) }
-    AsyncFunction("followUp") { (session: String, text: String) -> Double in Double(try self.current().followUp(session: session, text: text)) }
-    AsyncFunction("abort") { (session: String) -> Double in Double(try self.current().abort(session: session)) }
-    AsyncFunction("stop") { (session: String) -> Double in Double(try self.current().stop(session: session)) }
-    AsyncFunction("setModel") { (session: String, model: String) -> Double in Double(try self.current().setModel(session: session, model: model)) }
-    AsyncFunction("setModelWithEffort") { (session: String, model: String, effort: String?) -> Double in
-      Double(try self.current().setModelWithEffort(session: session, model: model, effort: effort))
-    }
-    AsyncFunction("setMode") { (session: String, permission: String?, interaction: String?) -> Double in
-      Double(try self.current().setMode(session: session, permission: try permission.map(Decode.permission), interaction: try interaction.map(Decode.interaction)))
-    }
-    AsyncFunction("compact") { (session: String, text: String) -> Double in Double(try self.current().compact(session: session, text: text)) }
-    AsyncFunction("answer") { (session: String, askId: String, answer: [String: Any]) -> Double in
-      Double(try self.current().answer(session: session, askId: askId, answer: try Decode.answer(answer)))
-    }
-    AsyncFunction("organizeSession") { (session: String, action: [String: Any]) -> Double in
-      Double(try self.current().organizeSession(session: session, action: try Decode.organize(action)))
-    }
-    AsyncFunction("listProviders") { () -> Double in Double(try self.current().listProviders()) }
-    AsyncFunction("removeWorktree") { (path: String, force: Bool) -> Double in Double(try self.current().removeWorktree(path: path, force: force)) }
-    AsyncFunction("gitDiff") { (cwd: String, scope: String, base: String?) -> Double in
-      Double(try self.current().gitDiff(cwd: cwd, scope: try Decode.scope(scope), base: base))
-    }
-    AsyncFunction("gitCommit") { (cwd: String, message: String, paths: [String]?) -> Double in
-      Double(try self.current().gitCommit(cwd: cwd, message: message, paths: paths))
-    }
-    AsyncFunction("gitPush") { (cwd: String) -> Double in Double(try self.current().gitPush(cwd: cwd)) }
-    AsyncFunction("searchSessions") { (query: String, cwd: String?, limit: Int?) -> Double in
-      Double(try self.current().searchSessions(query: query, cwd: cwd, limit: limit.map { UInt32(clamping: $0) }))
-    }
-    AsyncFunction("aside") { (session: String, text: String, model: String?) -> Double in
-      Double(try self.current().aside(session: session, text: text, model: model))
-    }
-    AsyncFunction("handoff") { (session: String, goal: String?, model: String?) -> Double in
-      Double(try self.current().handoff(session: session, goal: goal, model: model))
-    }
-    AsyncFunction("checkpointsList") { (session: String) -> Double in Double(try self.current().checkpointsList(session: session)) }
-    AsyncFunction("checkpointsDiff") { (session: String, from: String, to: String?) -> Double in
-      Double(try self.current().checkpointsDiff(session: session, from: from, to: to))
-    }
-    AsyncFunction("checkpointsRestore") { (session: String, turnId: String) -> Double in
-      Double(try self.current().checkpointsRestore(session: session, turnId: turnId))
-    }
-    AsyncFunction("pushRegister") { (device: String, token: String, platform: String) -> Double in
-      Double(try self.current().pushRegister(device: device, token: token, platform: platform))
+    AsyncFunction("send") { (connId: Int, epoch: Double, frames: [String]) in
+      guard epoch >= 0, let active = self.activeTunnel(connId: connId) else { return }
+      active.send(epoch: UInt64(epoch), frames: frames)
     }
 
-    AsyncFunction("pushUnregister") { (device: String) -> Double in
-      Double(try self.current().pushUnregister(device: device))
+    AsyncFunction("breakConnection") { (connId: Int, epoch: Double, reason: String) in
+      guard epoch >= 0, let active = self.activeTunnel(connId: connId) else { return }
+      active.breakConnection(epoch: UInt64(epoch), reason: reason)
     }
-    // An op with no method of its own, such as the op of a product extension:
-    // its params are the JSON text of an object, and its result comes as the
-    // `custom` reply of its send.
-    AsyncFunction("invokeOp") { (op: String, paramsJson: String) -> Double in
-      Double(try self.current().invokeOp(op: op, paramsJson: paramsJson))
+
+    AsyncFunction("becameActive") { (connId: Int) in
+      self.activeTunnel(connId: connId)?.becameActive()
     }
   }
 
-  /// The connection of the module; a call with none throws, and nothing goes on the wire.
-  private func current() throws -> Connection {
+  private func activeTunnel(connId: Int) -> Tunnel? {
     lock.lock()
     defer { lock.unlock() }
-    guard let connection else { throw Exception(name: "NotConnected", description: "the connection is not open") }
-    return connection
+    return currentId == connId ? tunnel : nil
   }
 
-  /// Swaps the connection. The old one stops at its release, which waits for
-  /// its network thread, so the release runs off the lock.
-  private func replace(_ next: Connection?) {
+  private func disconnectMatching(connId: Int?) {
     lock.lock()
-    let old = connection
-    connection = next
+    let old: Tunnel?
+    if connId == nil || currentId == connId {
+      old = tunnel
+      tunnel = nil
+      currentId = 0
+    } else {
+      old = nil
+    }
     lock.unlock()
-    _ = old
+    old?.stop()
   }
 
-  fileprivate func emit(_ snapshot: Snapshot) {
-    guard let body = Encode.value(snapshot) as? [String: Any] else { return }
-    sendEvent("onSnapshot", body)
+  /// Swaps the tunnel, closing the previous one off the lock so its thread
+  /// joins cleanly without blocking callbacks.
+  private func replace(connId: Int?, next: Tunnel?) {
+    lock.lock()
+    let old = tunnel
+    tunnel = next
+    currentId = connId ?? 0
+    lock.unlock()
+    old?.stop()
+  }
+
+  fileprivate func emit(connId: Int, eventJson: String) {
+    sendEvent("onEvent", ["connId": connId, "json": eventJson])
   }
 }
 
-/// The listener of the network thread: it sends each snapshot to JS.
-private final class Forwarder: NetListener, @unchecked Sendable {
+private final class Forwarder: TunnelListener, @unchecked Sendable {
   private weak var module: HelyxFfiModule?
+  private let connId: Int
 
-  init(module: HelyxFfiModule) {
+  init(module: HelyxFfiModule, connId: Int) {
     self.module = module
+    self.connId = connId
   }
 
-  func onSnapshot(snapshot: Snapshot) throws {
-    module?.emit(snapshot)
+  func onEvent(eventJson: String) throws {
+    module?.emit(connId: connId, eventJson: eventJson)
   }
 }
 
-// MARK: - The Keychain
+// MARK: - Keychain
 
-/// The secrets of the module in the Keychain: one generic-password item for
-/// each pairing, readable after the first unlock and on this device only.
 enum Keychain {
   private static var service: String { (Bundle.main.bundleIdentifier ?? "dev.helyx.mobile") + ".pairing" }
 
@@ -206,9 +168,6 @@ enum Keychain {
   }
 }
 
-/// The states of the pairings, one Keychain item for each name. The bindings
-/// save the state at the welcome of a pairing and load it to check that a new
-/// link does not take the name of another server.
 final class KeychainPairing: PairingStorage, @unchecked Sendable {
   static func account(_ name: String) -> String { "pairing.\(name)" }
 
@@ -224,10 +183,8 @@ final class KeychainPairing: PairingStorage, @unchecked Sendable {
   func load(name: String) throws -> Data? { Self.state(name) }
 }
 
-// MARK: - JS to Swift
+// MARK: - Minimal route decoding
 
-/// The inputs of JS, as `src/lib/types.ts` writes them: a plain enum is its
-/// lowerCamel case name, and an enum with fields is an object with `type`.
 enum Decode {
   struct Invalid: Error, CustomStringConvertible {
     let description: String
@@ -245,136 +202,5 @@ enum Decode {
       }
       return Route(host: host, port: try Self.port(port))
     }
-  }
-
-  static func worktree(_ value: [String: Any]) throws -> NewWorktree {
-    guard let branch = value["branch"] as? String else { throw Invalid(description: "a new worktree needs a branch") }
-    return NewWorktree(branch: branch, base: value["base"] as? String, startFromOrigin: (value["startFromOrigin"] as? Bool) ?? false)
-  }
-
-  static func permission(_ value: String) throws -> PermissionMode {
-    switch value {
-    case "supervised": return .supervised
-    case "autoAcceptEdits": return .autoAcceptEdits
-    case "auto": return .auto
-    case "fullAccess": return .fullAccess
-    default: throw Invalid(description: "unknown permission mode \(value)")
-    }
-  }
-
-  static func interaction(_ value: String) throws -> InteractionMode {
-    switch value {
-    case "default": return .`default`
-    case "plan": return .plan
-    default: throw Invalid(description: "unknown interaction mode \(value)")
-    }
-  }
-
-  static func scope(_ value: String) throws -> DiffScope {
-    switch value {
-    case "uncommitted": return .uncommitted
-    case "branch": return .branch
-    default: throw Invalid(description: "unknown diff scope \(value)")
-    }
-  }
-
-  static func organize(_ value: [String: Any]) throws -> OrganizeAction {
-    switch value["type"] as? String {
-    case "pin": return .pin
-    case "unpin": return .unpin
-    case "snooze":
-      guard let until = (value["until"] as? NSNumber)?.uint64Value else { throw Invalid(description: "a snooze needs a time") }
-      return .snooze(until: until)
-    case "unsnooze": return .unsnooze
-    case "settle": return .settle
-    case "reopen": return .reopen
-    case "archive": return .archive
-    case "markRead": return .markRead(seq: (value["seq"] as? NSNumber)?.uint64Value)
-    default: throw Invalid(description: "unknown organize action")
-    }
-  }
-
-  static func answer(_ value: [String: Any]) throws -> AskAnswer {
-    switch value["type"] as? String {
-    case "approval":
-      return .approval(allow: (value["allow"] as? Bool) ?? false)
-    case "form":
-      let items = (value["items"] as? [[String: Any]]) ?? []
-      return .form(items: items.map { FormAnswerItem(selected: ($0["selected"] as? [String]) ?? [], other: $0["other"] as? String) })
-    case "secret":
-      guard let secret = value["value"] as? String else { throw Invalid(description: "a secret needs a value") }
-      return .secret(value: secret)
-    case "cancel":
-      return .cancel
-    default:
-      throw Invalid(description: "unknown answer")
-    }
-  }
-}
-
-// MARK: - Swift to JS
-
-/// Encodes a UniFFI value for the bridge by reflection: a record is an object
-/// of its fields, a plain enum is its case name, an enum with fields is an
-/// object with `type` and its fields, an optional is its value or null.
-enum Encode {
-  /// The field name of each case with one field: Swift reflects a single
-  /// associated value without its label.
-  private static let singleField: [String: String] = [
-    "gitCommit": "sha", "gitPush": "output", "aside": "text", "sessionsSearch": "hits",
-    "checkpointsRestore": "turnId", "failed": "reason", "error": "text",
-    "message": "message", "orphan": "message", "text": "text", "thinking": "text", "unknown": "kind",
-    "snooze": "until", "markRead": "seq", "approval": "allow", "form": "items", "secret": "value",
-  ]
-
-  /// The enums that have a case with fields and a case without: each case crosses as an object.
-  private static let enumsWithFields: Set<String> = ["TurnOutcome", "SendOutcome", "RequestState", "NetError", "AskAnswer", "OrganizeAction"]
-
-  static func value(_ any: Any) -> Any {
-    switch any {
-    case let s as String: return s
-    case let b as Bool: return b
-    case let n as UInt64: return Double(n)
-    case let n as UInt32: return Double(n)
-    case let n as UInt16: return Double(n)
-    case let n as Int: return n
-    case let n as Double: return n
-    case let d as Data: return d.base64EncodedString()
-    default: break
-    }
-    let mirror = Mirror(reflecting: any)
-    switch mirror.displayStyle {
-    case .optional:
-      guard let child = mirror.children.first else { return NSNull() }
-      return value(child.value)
-    case .collection, .set:
-      return mirror.children.map { value($0.value) }
-    case .struct, .class:
-      return fields(mirror)
-    case .enum:
-      guard let child = mirror.children.first, let name = child.label else {
-        // A case with no fields: a name in a plain enum, an object in an enum with fields.
-        let name = String(describing: any)
-        return enumsWithFields.contains(String(describing: type(of: any))) ? ["type": name] : name
-      }
-      var out: [String: Any] = ["type": name]
-      let payload = Mirror(reflecting: child.value)
-      if payload.displayStyle == .tuple, payload.children.allSatisfy({ $0.label.map { !$0.hasPrefix(".") } ?? false }) {
-        for field in payload.children { out[field.label!] = value(field.value) }
-      } else {
-        out[singleField[name] ?? "value"] = value(child.value)
-      }
-      return out
-    default:
-      return String(describing: any)
-    }
-  }
-
-  private static func fields(_ mirror: Mirror) -> [String: Any] {
-    var out: [String: Any] = [:]
-    for child in mirror.children {
-      if let label = child.label { out[label] = value(child.value) }
-    }
-    return out
   }
 }

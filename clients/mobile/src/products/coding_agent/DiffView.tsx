@@ -60,6 +60,11 @@ export function DiffBlock({ block }: { block: BlockView }) {
           {`${block.omittedLines} more lines`}
         </T>
       ) : null}
+      {block.cut ? (
+        <T variant="meta" tone="ink3" style={{ paddingHorizontal: 8, paddingBottom: 8 }}>
+          [cut]
+        </T>
+      ) : null}
     </View>
   );
 }
