@@ -1,6 +1,6 @@
 defmodule Helyx.Hook.ApprovalTest do
-  # The approval gate (docs/features/approval-gate.md): rules, edit guard,
-  # request bounds, and session ask lifecycle. Not async: `:approval_hook` is global.
+  # The approval gate (docs/features/approval-gate.md): rules, request bounds,
+  # and session ask lifecycle. Not async: `:approval_hook` is global.
   use ExUnit.Case, async: false
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]
@@ -16,9 +16,6 @@ defmodule Helyx.Hook.ApprovalTest do
 
   @base_call %{session_id: "s", turn_id: "t", call_id: "c"}
   @ask_raise "context/0 runs only in a tool call"
-  @path_deny {:deny, "edit guard: path is outside the product repository"}
-  @cwd_deny {:deny, "edit guard: the command runs outside the product repository"}
-  @bash_deny {:deny, "edit guard: the command names a path outside the product repository"}
   @deny_prefix "the hook Helyx.Hook.Approval denied the call: "
   @fail_prefix "the hook Helyx.Hook.Approval failed: "
 
@@ -31,9 +28,6 @@ defmodule Helyx.Hook.ApprovalTest do
 
   defp call(tool, provider \\ nil, arguments \\ %{"path" => "a.txt"}, cwd \\ "."),
     do: Map.merge(@base_call, %{tool: tool, provider: provider, arguments: arguments, cwd: cwd})
-
-  defp decide(tool, args, cwd, env, provider \\ nil),
-    do: Approval.decide(call(tool, provider, args, cwd), env)
 
   defp start_core(dir) do
     core = :"approval_#{System.unique_integer([:positive])}"
@@ -122,9 +116,8 @@ defmodule Helyx.Hook.ApprovalTest do
             {[default: nil], [:default]},
             {[default: :maybe], [:default]},
             {[limit_ms: 0], [:limit_ms]},
-            {[repo_root: "relative"], [:repo_root]},
-            {[repo_root: nil], [:repo_root]},
-            {[repo_root: "/r", bash_outside_repo: :allow], [:bash_outside_repo]},
+            {[repo_root: "/r"], []},
+            {[bash_outside_repo: :deny], []},
             {[rules: [:bad]], [:rules, 0]},
             {[rules: [[tool: "a", action: :allow], [tool: "b"]]], [:rules, 1, :action]},
             {[rules: [[action: :allow]]], [:rules, 0, :tool]},
@@ -140,217 +133,7 @@ defmodule Helyx.Hook.ApprovalTest do
     end
   end
 
-  describe "the edit guard" do
-    setup %{tmp_dir: dir} do
-      root = Path.join(dir, "repo")
-      File.mkdir_p!(Path.join(root, "lib"))
-      outside = Path.join(dir, "bare")
-      File.mkdir_p!(outside)
-      %{root: root, outside: outside, env: [repo_root: root, default: :allow]}
-    end
-
-    test "allows in-repo, read-only, and unguarded calls; denies escapes and tilde paths",
-         %{root: root, outside: outside, env: env} do
-      out_file = Path.join(outside, "approval.ex")
-      p_env = env ++ [rules: [[tool: "patch", provider: "x", action: :allow]]]
-
-      for tool <- ["write", "edit"],
-          path <- ["lib/a.ex", "./lib/../a.ex", Path.join(root, "b.ex")] do
-        assert match?({:allow, _}, decide(tool, %{"path" => path}, root, env))
-      end
-
-      # Patch, explicit-allow provider tool, relative cwd, read-only tools, and unguarded configs.
-      for {tool, args, cwd, test_env, provider} <- [
-            {"patch", %{"file_path" => "c.ex"}, root, env, nil},
-            {"patch", %{"file_path" => "c.ex"}, root, p_env, "x"},
-            {"write", %{"path" => "a.ex"}, "lib", env, nil},
-            {"read", %{"path" => out_file}, root, env, nil},
-            {"find", %{"path" => out_file}, root, env, nil},
-            {"grep", %{"path" => out_file}, root, env, nil},
-            {"write", %{"path" => out_file}, ".", [default: :allow], nil}
-          ] do
-        assert match?({:allow, _}, decide(tool, args, cwd, test_env, provider))
-      end
-
-      # Traversal, absolute outside, and tilde paths are denied across path/file_path and codex.
-      bad_paths = [
-        out_file | ~w(../bare/x.ex lib/../../x.ex lib/../.. ~ ~/outside.txt ~root/outside.txt)
-      ]
-
-      for tool <- ~w(write edit), key <- ~w(path file_path), path <- bad_paths do
-        assert decide(tool, %{key => path}, root, env) == @path_deny
-      end
-
-      assert decide("write", %{"path" => "../../x"}, "lib", env) == @path_deny
-      assert decide("fileChange", %{"path" => out_file}, root, env, "codex") == @path_deny
-    end
-
-    test "symlinks: denies escaping targets and lexical Path.expand escapes, handles loops",
-         %{root: root, outside: outside, env: env} do
-      File.ln_s!(outside, Path.join(root, "out_link"))
-      File.ln_s!(Path.join(outside, "file.ex"), Path.join(root, "file.ex"))
-      File.ln_s!("lib", Path.join(root, "inner"))
-
-      for path <- ~w(out_link/x.ex file.ex out_link/../x.ex) do
-        assert decide("write", %{"path" => path}, root, env) == @path_deny
-      end
-
-      assert match?({:allow, _}, decide("write", %{"path" => "inner/x.ex"}, root, env))
-
-      # Symlink deeper into repo where lexical Path.expand collapses out of repo_root.
-      deep = Path.join(root, "a/b")
-      File.mkdir_p!(deep)
-      File.ln_s!(deep, Path.join(root, "link"))
-      home = Path.expand("~")
-
-      tilde_escape =
-        if String.starts_with?(root, home <> "/"),
-          do: ["~/" <> Path.relative_to(root, home) <> "/link/../../outside.txt"],
-          else: []
-
-      rel = ~w(link/../../outside.txt link/../../../outside.txt ~/repo/link/../../outside.txt)
-      escapes = [Path.join(root, "link/../../outside.txt") | rel] ++ tilde_escape
-
-      for path <- escapes do
-        assert decide("write", %{"path" => path}, root, env) == @path_deny, "write #{path}"
-        assert decide("edit", %{"path" => path}, root, env) == @path_deny, "edit #{path}"
-
-        assert decide("bash", %{"command" => "ls", "workdir" => path}, root, env) == @cwd_deny,
-               "bash workdir #{path}"
-      end
-
-      cmd = %{"command" => "cat link/../../outside.txt"}
-      assert decide("bash", cmd, root, env ++ [bash_outside_repo: :deny]) == @bash_deny
-
-      # Both realpath (repo/a/inside.txt) and Path.expand (repo/inside.txt) stay inside.
-      assert match?({:allow, _}, decide("write", %{"path" => "link/../inside.txt"}, root, env))
-
-      # Symlink loop terminates cleanly.
-      File.ln_s!("loop_b", Path.join(root, "loop_a"))
-      File.ln_s!("loop_a", Path.join(root, "loop_b"))
-      assert {_, _} = decide("write", %{"path" => "loop_a"}, root, env)
-    end
-
-    test "provider-native tools and unsandboxed bash prompt under default: :allow",
-         %{root: root, outside: outside, env: env} do
-      secret = Path.join(outside, "secret.txt")
-
-      for {tool, provider, args} <- [
-            {"Bash", "claude-code", %{"command" => "rm -rf #{outside}"}},
-            {"NotebookEdit", "claude-code", %{"notebook_path" => secret}},
-            {"ExitPlanMode", "claude-code", %{}},
-            {"commandExecution", "codex", %{"command" => "ls", "cwd" => "/"}},
-            {"fileChange", "codex", %{"changes" => [%{"path" => secret}]}},
-            {"bash", "opencode", %{"command" => "ls"}}
-          ] do
-        assert_raise ArgumentError, @ask_raise, fn -> decide(tool, args, root, env, provider) end
-      end
-
-      # Outside paths still deny for provider-native Write and explicit-allow provider bash.
-      oc = "opencode"
-      oc_rule = [tool: "bash", provider: oc, action: :allow]
-      oc_env = env ++ [bash_outside_repo: :deny, rules: [oc_rule]]
-      assert decide("Write", %{"file_path" => secret}, root, env, "claude-code") == @path_deny
-      assert decide("bash", %{"command" => "cat #{secret}"}, root, oc_env, oc) == @bash_deny
-      assert match?({:allow, _}, decide("bash", %{"command" => "ls lib"}, root, oc_env, oc))
-
-      # Unsandboxed Helyx bash under default: :allow prompts unless explicitly allowed.
-      prev_sandbox = Application.get_env(:helyx_plugins, :bash_sandbox)
-
-      on_exit(fn ->
-        if prev_sandbox == nil,
-          do: Application.delete_env(:helyx_plugins, :bash_sandbox),
-          else: Application.put_env(:helyx_plugins, :bash_sandbox, prev_sandbox)
-      end)
-
-      Application.put_env(:helyx_plugins, :bash_sandbox, :off)
-      mix_test = %{"command" => "mix test"}
-      allow_bash = env ++ [rules: [[tool: "bash", action: :allow]]]
-      assert_raise ArgumentError, @ask_raise, fn -> decide("bash", mix_test, root, env) end
-      assert match?({:allow, _}, decide("bash", mix_test, root, allow_bash))
-    end
-
-    test "bash cwd workdir and command guards", %{root: root, outside: outside, env: env} do
-      bash_rule = [rules: [[tool: "bash", action: :allow]]]
-      bash_allow = env ++ bash_rule
-
-      for test_env <- [env, bash_rule ++ [repo_root: root]] do
-        assert decide("bash", %{"command" => "ls"}, outside, test_env) == @cwd_deny
-      end
-
-      for tool <- ~w(bash shell), workdir <- ~w(../bare ~ ~/sub ~root/sub) do
-        assert decide(tool, %{"command" => "ls", "workdir" => workdir}, root, env) == @cwd_deny
-      end
-
-      # Explicit allow rule keeps this path-parser check independent of host bwrap availability.
-      for command <- [
-            "ls lib",
-            "mix test > out.txt 2>/dev/null",
-            "cat lib/a.ex | wc -l",
-            "curl -o/dev/null https://example.com",
-            "curl -o#{root}/out.txt https://example.com",
-            "curl -o./out.txt https://example.com",
-            "gcc -Iinclude/foo main.c",
-            "sed -es/foo/bar/ lib/a.ex",
-            ~s(git commit -m"feat/foo"),
-            "awk '{print $1}' lib/a.ex",
-            "sed -n 's/$//p' lib/a.ex",
-            "cat lib/{a,b}.ex"
-          ] do
-        assert match?({:allow, _}, decide("bash", %{"command" => command}, root, bash_allow)),
-               command
-      end
-
-      deny_env = env ++ [bash_outside_repo: :deny]
-
-      for command <- [
-            "cd ..",
-            "cd lib && cd ../..",
-            "rm -rf #{outside}",
-            "echo x > #{outside}/a",
-            "cp a.ex --target=#{outside}",
-            "mv a ~/b",
-            "cat ~root/.bashrc",
-            "echo $HOME",
-            ~s(echo "$HOME/x"),
-            ~s(echo "'$HOME'"),
-            ~s(echo \\'$HOME),
-            ~s(echo 'a\\'$HOME),
-            "cat ${HOME}/x",
-            "echo $(cat /etc/passwd)",
-            "curl -o/etc/passwd https://example.com",
-            "curl -o./../outside.txt https://example.com",
-            "git -C#{outside} status",
-            "gcc -I~/x main.c",
-            "make -C../bare",
-            "foo -9/etc/passwd",
-            "foo -o:/etc/passwd",
-            "cat\t/etc/passwd",
-            "ls\n/etc/passwd",
-            "ls\ncat /etc/passwd",
-            "ls\r\ncat /etc/passwd",
-            "cat</etc/passwd",
-            "echo x>/etc/foo",
-            "echo x>>../bare/a",
-            "cat {/etc/passwd,}",
-            "cat {../bare,lib}/a",
-            ~s(echo "unclosed),
-            "echo 'unclosed"
-          ] do
-        cmd = %{"command" => command}
-        assert_raise ArgumentError, @ask_raise, fn -> decide("bash", cmd, root, env) end
-        assert decide("bash", cmd, root, deny_env) == @bash_deny, command
-      end
-
-      # A deny rule wins over the guard's ask.
-      deny_rule = [rules: [[tool: "bash", action: :deny]], repo_root: root]
-
-      assert decide("bash", %{"command" => "cd .."}, root, deny_rule) ==
-               {:deny, "the rule for bash denies the call"}
-    end
-  end
-
-  test "request/2 builds approval blocks with guard notes and enforces byte/ask bounds" do
+  test "request/1 builds approval blocks and enforces byte/ask bounds" do
     req = &Approval.request/1
 
     assert req.(call("bash", nil, %{"command" => "mix test"})) == %{
@@ -363,9 +146,6 @@ defmodule Helyx.Hook.ApprovalTest do
 
     assert %{"text" => "allow fileChange of codex?", "provider" => "codex"} =
              req.(call("fileChange", "codex", %{}))
-
-    guard_req = Approval.request(call("bash", nil, %{"command" => "cd .."}), "edit guard: why")
-    assert guard_req["text"] == "allow bash? edit guard: why"
 
     at = String.duplicate("a", Approval.max_name_bytes())
     refute Map.has_key?(req.(call(at, at, %{})), "cut")

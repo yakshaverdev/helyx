@@ -26,7 +26,7 @@ defmodule Helyx.PluginConfigTest do
   end
 
   @tag :tmp_dir
-  test "concurrent Cores isolate approval, repo_root, sandbox, and OpenAI",
+  test "concurrent Cores isolate approval rules, sandbox, and OpenAI",
        %{tmp_dir: dir} do
     repo_a = Path.join(dir, "repo_a")
     repo_b = Path.join(dir, "repo_b")
@@ -40,7 +40,11 @@ defmodule Helyx.PluginConfigTest do
        name: core_a,
        plugins: [Fake, OpenAI, IdsOnlyProvider, Approval, Write, Bash],
        plugin_config: %{
-         approval_hook: [default: :allow, repo_root: repo_a, limit_ms: 4_000],
+         approval_hook: [
+           default: :allow,
+           rules: [[tool: "bash", action: :deny]],
+           limit_ms: 4_000
+         ],
          bash_sandbox: :off,
          openai_endpoints: [[id: "local_a", base_url: "http://127.0.0.1:1/v1"]],
          custom_ids: ["dyn_a"]
@@ -53,7 +57,11 @@ defmodule Helyx.PluginConfigTest do
        name: core_b,
        plugins: [Fake, OpenAI, IdsOnlyProvider, Approval, Write, Bash],
        plugin_config: %{
-         approval_hook: [default: :allow, repo_root: repo_b, limit_ms: 8_000],
+         approval_hook: [
+           default: :deny,
+           rules: [[tool: "write", action: :allow]],
+           limit_ms: 8_000
+         ],
          bash_sandbox: [enabled: true, required: true],
          openai_endpoints: [[id: "local_b", base_url: "http://127.0.0.1:2/v1"]],
          custom_ids: ["dyn_b"]
@@ -69,8 +77,6 @@ defmodule Helyx.PluginConfigTest do
     assert Core.hooks(core_b) == %{before_tool: [{Approval, 8_000}]}
 
     # Sandbox policy resolves per Core (Core A disabled, Core B required).
-    refute Sandbox.active?(core_a)
-    assert Sandbox.active?(core_b) == Sandbox.available?()
     assert Sandbox.wrap(["echo", "ok"], repo_a, core: core_a) == {:ok, ["echo", "ok"]}
 
     case Sandbox.wrap(["echo", "ok"], repo_b, core: core_b) do
@@ -78,17 +84,12 @@ defmodule Helyx.PluginConfigTest do
       {:error, reason} -> assert reason =~ "sandbox"
     end
 
-    # repo_root edit guard + bash_sandbox containment stay isolated per Core.
+    # Approval rules stay isolated per Core.
     calls_a = [
       %ToolCall{
         id: "wa",
         name: "write",
         arguments: %{"path" => Path.join(repo_a, "ok.txt"), "content" => "a"}
-      },
-      %ToolCall{
-        id: "wb",
-        name: "write",
-        arguments: %{"path" => Path.join(repo_b, "bad.txt"), "content" => "x"}
       },
       %ToolCall{id: "sh", name: "bash", arguments: %{"command" => "echo hi"}}
     ]
@@ -99,11 +100,7 @@ defmodule Helyx.PluginConfigTest do
         name: "write",
         arguments: %{"path" => Path.join(repo_b, "ok.txt"), "content" => "b"}
       },
-      %ToolCall{
-        id: "wa",
-        name: "write",
-        arguments: %{"path" => Path.join(repo_a, "bad.txt"), "content" => "x"}
-      }
+      %ToolCall{id: "sh", name: "bash", arguments: %{"command" => "echo hi"}}
     ]
 
     :ok = Fake.script(core_a, "m", [calls_a, ["done"]])
@@ -117,17 +114,12 @@ defmodule Helyx.PluginConfigTest do
     :ok = Session.prompt(sa, "run A")
     res_a = tool_results(collect_until(:turn_end))
     refute res_a["wa"].is_error
-    assert res_a["wb"].is_error and Message.text(res_a["wb"]) =~ "outside the product repository"
-
-    # Core A has bash_sandbox: :off + repo_root + default: :allow -> falls back to :ask (no client -> denied).
-    assert res_a["sh"].is_error and Message.text(res_a["sh"]) =~ "no user can approve"
-    refute File.exists?(Path.join(repo_b, "bad.txt"))
+    assert res_a["sh"].is_error and Message.text(res_a["sh"]) =~ "the rule for bash denies"
 
     :ok = Session.prompt(sb, "run B")
     res_b = tool_results(collect_until(:turn_end))
     refute res_b["wb"].is_error
-    assert res_b["wa"].is_error and Message.text(res_b["wa"]) =~ "outside the product repository"
-    refute File.exists?(Path.join(repo_a, "bad.txt"))
+    assert res_b["sh"].is_error and Message.text(res_b["sh"]) =~ "default denies"
 
     # WebSocket providers.list (including ids/1-only) stays isolated per Core.
     {:ok, ws_a} =

@@ -135,11 +135,81 @@ defmodule Helyx.SandboxTest do
       for rel <- @sensitive_dirs, do: assert(profile =~ ~s[(subpath "#{Path.join(home, rel)}")])
       for rel <- @sensitive_files, do: assert(profile =~ ~s[(literal "#{Path.join(home, rel)}")])
 
-      # Ancestor ~/.helyx is skipped for worktrees under ~/.helyx/worktrees/...; sibling ~/.ssh2 is not.
-      wt = Path.join([home, ".helyx", "worktrees", "wt1"])
+      # Ancestor ~/.helyx is denied BEFORE re-allowing worktree root;
+      # sibling ~/.ssh2 still denies ~/.ssh; explicit repo_root == ~/.helyx + nested extra_read keeps ~/.helyx readable.
+      helyx = Path.join(home, ".helyx")
+      wt = Path.join([helyx, "worktrees", "wt1"])
       assert {:ok, wt_profile} = Sandbox.seatbelt_profile(wt, repo_root: wt, home: home)
-      refute wt_profile =~ ~s[(subpath "#{Path.join(home, ".helyx")}")]
+      {deny_helyx_pos, _} = :binary.match(wt_profile, ~s[(subpath "#{helyx}")])
+      {allow_wt_r, _} = :binary.match(wt_profile, "(allow file-read-data\n  (subpath \"#{wt}\")")
+      {allow_wt_w, _} = :binary.match(wt_profile, "(allow file-write*\n  (subpath \"#{wt}\")")
+      assert deny_helyx_pos < allow_wt_r
+      assert allow_wt_r < allow_wt_w
       assert wt_profile =~ ~s[(subpath "#{Path.join(home, ".ssh")}")]
+
+      helyx_logs = Path.join(helyx, "logs")
+
+      assert {:ok, explicit_helyx} =
+               Sandbox.seatbelt_profile(helyx,
+                 repo_root: helyx,
+                 extra_read: [helyx_logs],
+                 home: home
+               )
+
+      assert length(Regex.scan(~r/\(subpath "#{Regex.escape(helyx)}"\)/, explicit_helyx)) == 1
+      assert explicit_helyx =~ "(allow file-write*\n  (subpath \"#{helyx}\")"
+
+      # $HOME root + exact extra_read on ~/.claude keeps deny file-write* on ~/.claude while allowing read.
+      claude = Path.join(home, ".claude")
+
+      assert {:ok, exact_extra_read} =
+               Sandbox.seatbelt_profile(home,
+                 repo_root: home,
+                 extra_read: [claude],
+                 home: home,
+                 tmpdir: nil
+               )
+
+      {allow_home_exact, _} =
+        :binary.match(exact_extra_read, "(allow file-write*\n  (subpath \"#{home}\")")
+
+      [deny_claude_write_block] =
+        Regex.scan(~r/\(deny file-write\*\n(?:  [^\n]+\n)*  [^\n]+\)/, exact_extra_read)
+        |> Enum.map(&hd/1)
+        |> Enum.filter(&(&1 =~ ~s[(subpath "#{claude}")]))
+
+      {deny_claude_exact_w, _} = :binary.match(exact_extra_read, deny_claude_write_block)
+
+      {allow_claude_exact_r, _} =
+        :binary.match(exact_extra_read, "(allow file-read-data\n  (subpath \"#{claude}\")")
+
+      assert allow_home_exact < deny_claude_exact_w
+      assert deny_claude_exact_w < allow_claude_exact_r
+      refute exact_extra_read =~ "(allow file-write*\n  (subpath \"#{claude}\")"
+
+      # $HOME root + nested extra_read inside ~/.claude denies ~/.claude read+write
+      # after $HOME, then re-allows only skills read.
+      skills = Path.join(claude, "skills")
+
+      assert {:ok, home_extra_profile} =
+               Sandbox.seatbelt_profile(home,
+                 repo_root: home,
+                 extra_read: [skills],
+                 home: home,
+                 tmpdir: nil
+               )
+
+      {allow_home_w, _} =
+        :binary.match(home_extra_profile, "(allow file-write*\n  (subpath \"#{home}\")")
+
+      {deny_claude_w, _} = :binary.match(home_extra_profile, ~s[(subpath "#{claude}")])
+
+      {allow_skills_r, _} =
+        :binary.match(home_extra_profile, "(allow file-read-data\n  (subpath \"#{skills}\")")
+
+      assert allow_home_w < deny_claude_w
+      assert deny_claude_w < allow_skills_r
+      refute home_extra_profile =~ "(allow file-write*\n  (subpath \"#{skills}\")"
 
       ssh_sibling = Path.join(home, ".ssh2")
 
@@ -148,13 +218,12 @@ defmodule Helyx.SandboxTest do
 
       assert sibling_profile =~ ~s[(subpath "#{Path.join(home, ".ssh")}")]
 
-      # When home is nil, no sensitive read denies are emitted, while safe_mode stays protected.
+      # When home is nil, no sensitive read denies are emitted.
       assert {:ok, no_home} = Sandbox.seatbelt_profile(work, repo_root: work, home: nil)
       refute no_home =~ "deny file-read-data"
-      assert no_home =~ ~s[(literal "#{Path.join([work, ".helyx", "safe_mode"])}")]
     end
 
-    test "protects .git/hooks, .git/config, and .helyx/safe_mode while allowing worktree git dirs",
+    test "protects .git/hooks and .git/config while allowing worktree git dirs",
          %{tmp_dir: dir} do
       real_repo = Path.join(dir, "real_repo")
       link_repo = Path.join(dir, "link_repo")
@@ -176,9 +245,7 @@ defmodule Helyx.SandboxTest do
           pattern <- [
             ~s[(literal "#{Path.join(base, ".git")}")],
             ~s[(subpath "#{Path.join([base, ".git", "hooks"])}")],
-            ~s[(literal "#{Path.join([base, ".git", "config"])}")],
-            ~s[(literal "#{Path.join(base, ".helyx")}")],
-            ~s[(literal "#{Path.join([base, ".helyx", "safe_mode"])}")]
+            ~s[(literal "#{Path.join([base, ".git", "config"])}")]
           ] do
         assert repo_profile =~ pattern
       end
@@ -209,12 +276,7 @@ defmodule Helyx.SandboxTest do
         assert wt_profile =~ ~s[(literal "#{Path.join(git_dir, "config")}")]
       end
 
-      for path <- [
-            Path.join(link_worktree, ".git"),
-            Path.join(worktree, ".git"),
-            Path.join(worktree, ".helyx"),
-            Path.join([worktree, ".helyx", "safe_mode"])
-          ] do
+      for path <- [Path.join(link_worktree, ".git"), Path.join(worktree, ".git")] do
         assert wt_profile =~ ~s[(literal "#{path}")]
       end
 
@@ -331,32 +393,26 @@ defmodule Helyx.SandboxTest do
       end
     end
 
-    test "ro-binds protected git/safe_mode paths after writable binds, allows worktrees, and skips escaping symlinks",
+    test "ro-binds protected git paths after writable binds, allows worktrees, and skips escaping symlinks",
          %{tmp_dir: dir} do
       repo = Path.join(dir, "repo")
       sub = Path.join(repo, "nested")
       hooks = Path.join([repo, ".git", "hooks"])
       config = Path.join([repo, ".git", "config"])
-      safe_mode = Path.join([repo, ".helyx", "safe_mode"])
       File.mkdir_p!(hooks)
       File.mkdir_p!(sub)
-      File.mkdir_p!(Path.dirname(safe_mode))
       File.write!(config, "[core]\n")
-      File.write!(safe_mode, ~s({"mode":"safe"}))
 
       assert {:ok, repo_args} =
                Sandbox.bwrap_args(["true"], sub, repo_root: repo, home: nil, tmpdir: nil)
 
       git_dir = Path.join(repo, ".git")
-      helyx_dir = Path.join(repo, ".helyx")
       bind_idx = sequence_index!(repo_args, ["--bind", repo, repo])
       git_pin_idx = sequence_index!(repo_args, ["--bind", git_dir, git_dir])
-      helyx_pin_idx = sequence_index!(repo_args, ["--bind", helyx_dir, helyx_dir])
 
-      assert bind_idx < git_pin_idx and bind_idx < helyx_pin_idx
+      assert bind_idx < git_pin_idx
       assert git_pin_idx < sequence_index!(repo_args, ["--ro-bind", hooks, hooks])
       assert git_pin_idx < sequence_index!(repo_args, ["--ro-bind", config, config])
-      assert helyx_pin_idx < sequence_index!(repo_args, ["--ro-bind", safe_mode, safe_mode])
 
       # Subdirectory write_root does NOT bind parent .git writable.
       assert {:ok, sub_root_args} =
@@ -400,17 +456,15 @@ defmodule Helyx.SandboxTest do
         assert last_bind < sequence_index!(wt_args, ["--ro-bind", protected, protected])
       end
 
-      # Escaping symlinks at hooks/config/safe_mode are skipped.
+      # Escaping symlinks at hooks/config are skipped.
       esc_repo = Path.join(dir, "esc_repo")
       outside_dir = Path.join(dir, "outside_hooks")
       outside_file = Path.join(dir, "outside_file")
       File.mkdir_p!(Path.join(esc_repo, ".git"))
-      File.mkdir_p!(Path.join(esc_repo, ".helyx"))
       File.mkdir_p!(outside_dir)
       File.write!(outside_file, "x")
       File.ln_s!(outside_dir, Path.join([esc_repo, ".git", "hooks"]))
       File.ln_s!(outside_file, Path.join([esc_repo, ".git", "config"]))
-      File.ln_s!(outside_file, Path.join([esc_repo, ".helyx", "safe_mode"]))
 
       assert {:ok, esc_args} =
                Sandbox.bwrap_args(["true"], esc_repo, repo_root: esc_repo, home: nil, tmpdir: nil)
@@ -506,7 +560,7 @@ defmodule Helyx.SandboxTest do
       refute has_sequence?(args, ["--tmpfs", Path.join(home, ".aws")])
       refute has_sequence?(args, ["--ro-bind", "/dev/null", Path.join(home, ".npmrc")])
 
-      # Worktree under ~/.helyx/worktrees/wt1 does not mask ancestor ~/.helyx while masking others.
+      # Worktree under ~/.helyx/worktrees/wt1 masks ~/.helyx BEFORE binding wt1.
       helyx = Path.join(home, ".helyx")
       helyx_wt = Path.join([helyx, "worktrees", "wt1"])
       File.mkdir_p!(helyx_wt)
@@ -518,7 +572,22 @@ defmodule Helyx.SandboxTest do
                  tmpdir: nil
                )
 
-      refute has_sequence?(in_helyx, ["--tmpfs", helyx])
+      assert count_sequences(in_helyx, ["--tmpfs", helyx]) == 1
+
+      assert sequence_index!(in_helyx, ["--tmpfs", helyx]) <
+               sequence_index!(in_helyx, ["--bind", helyx_wt, helyx_wt])
+
+      # When ~/.helyx itself is in extra_write, ~/.helyx is not masked.
+      assert {:ok, writable_helyx} =
+               Sandbox.bwrap_args(["true"], helyx_wt,
+                 repo_root: helyx_wt,
+                 extra_write: [helyx],
+                 home: home,
+                 tmpdir: nil
+               )
+
+      refute has_sequence?(writable_helyx, ["--tmpfs", helyx])
+
       assert has_sequence?(in_helyx, ["--tmpfs", Path.join(home, ".ssh")])
 
       assert has_sequence?(in_helyx, [
@@ -591,6 +660,23 @@ defmodule Helyx.SandboxTest do
           end
         end
       end
+
+      # 5: forged symlink L -> c/worktrees/w inside root must not widen macOS write allow to parent of root.
+      parent_dir = Path.join(dir, "forged_parent")
+      proj = Path.join(parent_dir, "proj")
+      forged_common = Path.join(proj, "c")
+      forged_wt = Path.join([forged_common, "worktrees", "w"])
+      nested = Path.join(proj, "nested")
+      for d <- [forged_wt, nested], do: File.mkdir_p!(d)
+      File.write!(Path.join(forged_common, "HEAD"), "ref: refs/heads/main\n")
+      File.write!(Path.join(forged_wt, "gitdir"), Path.join(nested, ".git") <> "\n")
+      File.ln_s!(forged_wt, Path.join(proj, "L"))
+      File.write!(Path.join(nested, ".git"), "gitdir: #{Path.join(proj, "L")}\n")
+
+      assert {:ok, forged_sbpl} =
+               Sandbox.seatbelt_profile(nested, repo_root: proj, home: home, tmpdir: nil)
+
+      refute forged_sbpl =~ ~s[(subpath "#{parent_dir}")]
     end
   end
 
@@ -842,25 +928,16 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
     assert bash_err =~ "the command did not start: invalid :bash_sandbox config"
     Application.delete_env(:helyx_plugins, :bash_sandbox)
 
-    # write_root precedence: repo_root > approval_hook > default_root > cwd.
+    # write_root precedence: repo_root > default_root > cwd.
     repo = Path.join(dir, "repo")
-    approval_repo = Path.join(dir, "approval_repo")
     default_root = Path.join(dir, "default_root")
-    sub = Path.join(approval_repo, "sub")
-    for d <- [repo, sub, default_root], do: File.mkdir_p!(d)
-    Application.put_env(:helyx_plugins, :approval_hook, repo_root: approval_repo)
+    sub = Path.join(default_root, "sub")
+    for d <- [repo, sub], do: File.mkdir_p!(d)
 
     assert {:ok, profile} =
              Sandbox.seatbelt_profile(sub, default_root: default_root, home: nil, tmpdir: nil)
 
-    assert profile =~ ~s[(subpath "#{approval_repo}")]
-    refute profile =~ ~s[(subpath "#{default_root}")]
-
-    assert {:ok, args} =
-             Sandbox.bwrap_args(["true"], sub, default_root: default_root, home: nil, tmpdir: nil)
-
-    assert ["--bind", approval_repo, approval_repo] in Enum.chunk_every(args, 3, 1, :discard)
-    refute ["--bind", default_root, default_root] in Enum.chunk_every(args, 3, 1, :discard)
+    assert profile =~ ~s[(subpath "#{default_root}")]
 
     assert {:ok, repo_args} =
              Sandbox.bwrap_args(["true"], sub,
@@ -871,7 +948,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
              )
 
     assert ["--bind", repo, repo] in Enum.chunk_every(repo_args, 3, 1, :discard)
-    refute ["--bind", approval_repo, approval_repo] in Enum.chunk_every(repo_args, 3, 1, :discard)
+    refute ["--bind", default_root, default_root] in Enum.chunk_every(repo_args, 3, 1, :discard)
 
     # HOME unset/empty falls back to System.user_home/0.
     user_home = System.user_home()
@@ -973,14 +1050,11 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
   end
 
   @tag :integration
-  test "live OS sandbox protects .git/hooks, .git/config, and .helyx/safe_mode while allowing git commit in normal repos",
+  test "live OS sandbox protects .git/hooks and .git/config while allowing git commit in normal repos",
        %{tmp_dir: dir} do
     if sandbox_ready?() and System.find_executable("git") do
       repo = Path.join(dir, "repo")
       init_git_repo(repo)
-      safe_mode = Path.join([repo, ".helyx", "safe_mode"])
-      File.mkdir_p!(Path.dirname(safe_mode))
-      File.write!(safe_mode, ~s({"mode":"safe"}))
       orig_config = File.read!(Path.join([repo, ".git", "config"]))
       Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
 
@@ -996,9 +1070,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
             "echo evil > .git/hooks/pre-commit",
             "echo evil >> .git/config",
             "git config core.fsmonitor evil",
-            "rm -f .helyx/safe_mode",
-            "mv .git .git.real",
-            "mv .helyx .helyx.old"
+            "mv .git .git.real"
           ] do
         assert {:ok, out} = Helyx.Tool.Bash.run(%{"command" => cmd}, repo)
         assert out =~ "Exit code:", cmd
@@ -1006,9 +1078,7 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
 
       refute File.exists?(Path.join([repo, ".git", "hooks", "pre-commit"]))
       refute File.exists?(Path.join(repo, ".git.real"))
-      refute File.exists?(Path.join(repo, ".helyx.old"))
       assert File.read!(Path.join([repo, ".git", "config"])) == orig_config
-      assert File.read!(safe_mode) == ~s({"mode":"safe"})
 
       assert {:ok, commit2_out} =
                Helyx.Tool.Bash.run(
@@ -1019,15 +1089,88 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
                )
 
       refute commit2_out =~ "Exit code:"
+
+      # Main checkout protects worktrees from `git worktree prune`, both when the first worktree
+      # is added concurrently after startup (.git/worktrees initially absent) and when it already exists.
+      if :os.type() == {:unix, :linux} do
+        fresh_repo = Path.join(dir, "fresh_main")
+        init_git_repo(fresh_repo)
+        refute File.exists?(Path.join([fresh_repo, ".git", "worktrees"]))
+
+        fake_home = Path.join(dir, "main_home")
+        wt_first = Path.join([fake_home, ".helyx", "worktrees", "first_wt"])
+        File.mkdir_p!(Path.dirname(wt_first))
+        put_os_env("HOME", fake_home)
+
+        ready = Path.join(fresh_repo, "main_ready")
+        go = Path.join(fresh_repo, "main_go")
+
+        main_task =
+          Task.async(fn ->
+            Helyx.Test.Hands.fake()
+
+            Helyx.Tool.Bash.run(
+              %{
+                "command" =>
+                  "touch '#{ready}'; while [ ! -f '#{go}' ]; do sleep 0.02; done; git worktree prune"
+              },
+              fresh_repo
+            )
+          end)
+
+        Enum.reduce_while(1..100, nil, fn _, _ ->
+          if File.exists?(ready) do
+            {:halt, :ok}
+          else
+            Process.sleep(20)
+            {:cont, nil}
+          end
+        end)
+
+        assert File.exists?(ready)
+
+        {_, 0} =
+          System.cmd("git", ["worktree", "add", wt_first, "-b", "first-wt"],
+            cd: fresh_repo,
+            stderr_to_stdout: true
+          )
+
+        File.write!(go, "go")
+        assert {:ok, _} = Task.await(main_task, 10_000)
+        assert {_, 0} = System.cmd("git", ["status"], cd: wt_first, stderr_to_stdout: true)
+
+        # Now .git/worktrees exists at startup: pruning from main checkout still preserves wt_first.
+        assert {:ok, _} = Helyx.Tool.Bash.run(%{"command" => "git worktree prune"}, fresh_repo)
+        assert {_, 0} = System.cmd("git", ["status"], cd: wt_first, stderr_to_stdout: true)
+
+        # Fresh repo without .git/worktrees rejects in-sandbox `git worktree add` (read-only tmpfs).
+        ro_repo = Path.join(dir, "ro_wt_main")
+        init_git_repo(ro_repo)
+        refute File.exists?(Path.join([ro_repo, ".git", "worktrees"]))
+
+        assert {:ok, add_out} =
+                 Helyx.Tool.Bash.run(%{"command" => "git worktree add -b child child"}, ro_repo)
+
+        assert add_out =~ "Exit code:"
+      end
     end
   end
 
   @tag :integration
-  test "live OS sandbox allows git add and git commit inside a git worktree while protecting hooks, config, and .git pointer file",
+  test "live OS sandbox allows git add and git commit inside a git worktree under ~/.helyx while hiding ~/.helyx/sessions and protecting hooks/config/.git",
        %{tmp_dir: dir} do
     if sandbox_ready?() and System.find_executable("git") do
+      fake_home = Path.join(dir, "fake_home")
+      helyx_dir = Path.join(fake_home, ".helyx")
+      sessions_dir = Path.join(helyx_dir, "sessions")
       main_repo = Path.join(dir, "main_repo")
-      worktree = Path.join(dir, "worktree")
+      worktree = Path.join([helyx_dir, "worktrees", "wt1"])
+      File.mkdir_p!(sessions_dir)
+      File.mkdir_p!(Path.dirname(worktree))
+      server_json = Path.join(sessions_dir, "server.json")
+      File.write!(server_json, ~s({"token":"SUPER-SECRET-TOKEN"}\n))
+      put_os_env("HOME", fake_home)
+
       init_git_repo(main_repo)
 
       {_, 0} =
@@ -1043,6 +1186,12 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
       main_config = Path.join([main_repo, ".git", "config"])
       main_pwned = Path.join(main_repo, "pwned")
       Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
+
+      assert {:ok, secret_out} =
+               Helyx.Tool.Bash.run(%{"command" => "cat '#{server_json}'"}, worktree)
+
+      assert secret_out =~ "Exit code:"
+      refute secret_out =~ "SUPER-SECRET-TOKEN"
 
       for cmd <- [
             "echo 'gitdir: ./fake/.git' > .git",
@@ -1075,6 +1224,215 @@ defmodule Helyx.Sandbox.ConfigAndLiveTest do
       refute commit_out =~ "Exit code:"
       {log_out, 0} = System.cmd("git", ["log", "-1", "--format=%s"], cd: worktree)
       assert String.trim(log_out) == "worktree commit"
+
+      # Sibling worktree survives `git worktree prune` inside sandbox; subfolder root still commits and hides sessions/.
+      worktree2 = Path.join([helyx_dir, "worktrees", "wt2"])
+
+      {_, 0} =
+        System.cmd("git", ["worktree", "add", worktree2, "-b", "wt-branch-2"],
+          cd: main_repo,
+          stderr_to_stdout: true
+        )
+
+      assert {:ok, _prune_out} =
+               Helyx.Tool.Bash.run(%{"command" => "git worktree prune"}, worktree)
+
+      assert {_, 0} = System.cmd("git", ["status"], cd: worktree2, stderr_to_stdout: true)
+
+      # Sibling created CONCURRENTLY after the sandbox starts also survives `git worktree prune`.
+      if :os.type() == {:unix, :linux} do
+        worktree3 = Path.join([helyx_dir, "worktrees", "wt3"])
+        ready_flag = Path.join(worktree, "sandbox_started")
+        go_flag = Path.join(worktree, "proceed_prune")
+
+        shell_task =
+          Task.async(fn ->
+            Helyx.Test.Hands.fake()
+
+            Helyx.Tool.Bash.run(
+              %{
+                "command" =>
+                  "touch '#{ready_flag}'; while [ ! -f '#{go_flag}' ]; do sleep 0.02; done; git worktree prune"
+              },
+              worktree
+            )
+          end)
+
+        Enum.reduce_while(1..100, nil, fn _, _ ->
+          if File.exists?(ready_flag) do
+            {:halt, :ok}
+          else
+            Process.sleep(20)
+            {:cont, nil}
+          end
+        end)
+
+        assert File.exists?(ready_flag)
+
+        {_, 0} =
+          System.cmd("git", ["worktree", "add", worktree3, "-b", "wt-branch-3"],
+            cd: main_repo,
+            stderr_to_stdout: true
+          )
+
+        File.write!(go_flag, "go")
+        assert {:ok, _out} = Task.await(shell_task, 10_000)
+        assert {_, 0} = System.cmd("git", ["status"], cd: worktree3, stderr_to_stdout: true)
+      end
+
+      sub = Path.join(worktree, "sub")
+      File.mkdir_p!(sub)
+      File.write!(Path.join(worktree, "root_marker.txt"), "root-visible\n")
+
+      assert {:ok, sub_out} =
+               Helyx.Tool.Bash.run(
+                 %{
+                   "command" =>
+                     "cat ../root_marker.txt && echo sub > s.txt && git add s.txt && git commit -m 'sub commit'"
+                 },
+                 sub
+               )
+
+      assert sub_out =~ "root-visible"
+      refute sub_out =~ "Exit code:"
+
+      assert {:ok, sub_secret} =
+               Helyx.Tool.Bash.run(%{"command" => "cat '#{server_json}'"}, sub)
+
+      assert sub_secret =~ "Exit code:"
+      refute sub_secret =~ "SUPER-SECRET-TOKEN"
+
+      # Symlinked worktree under ~/.helyx -> outside dir still hides ~/.helyx/sessions.
+      ext_wt = Path.join(dir, "ext_wt")
+      File.mkdir_p!(ext_wt)
+      wt_link = Path.join(helyx_dir, "wtlink")
+      File.ln_s!(ext_wt, wt_link)
+
+      assert {:ok, link_secret} =
+               Helyx.Tool.Bash.run(%{"command" => "cat '#{server_json}'"}, wt_link)
+
+      assert link_secret =~ "Exit code:"
+      refute link_secret =~ "SUPER-SECRET-TOKEN"
+
+      # $HOME root + nested extra_read (~/.claude/skills) still hides ~/.claude/creds and blocks writes to ~/.claude.
+      if :os.type() == {:unix, :linux} do
+        claude_dir = Path.join(fake_home, ".claude")
+        skills_dir = Path.join(claude_dir, "skills")
+        File.mkdir_p!(skills_dir)
+        File.write!(Path.join(claude_dir, "creds"), "CLAUDE-SECRET\n")
+        File.write!(Path.join(skills_dir, "a.md"), "SKILL-OK\n")
+        Application.put_env(:helyx_plugins, :bash_sandbox, extra_read: [skills_dir])
+
+        assert {:ok, skill_out} =
+                 Helyx.Tool.Bash.run(
+                   %{"command" => "cat '#{Path.join(skills_dir, "a.md")}'"},
+                   fake_home
+                 )
+
+        assert skill_out == "SKILL-OK\n"
+
+        assert {:ok, creds_out} =
+                 Helyx.Tool.Bash.run(
+                   %{
+                     "command" =>
+                       "cat '#{Path.join(claude_dir, "creds")}' 2>&1; echo evil > '#{Path.join(claude_dir, "pwned")}'"
+                   },
+                   fake_home
+                 )
+
+        refute creds_out =~ "CLAUDE-SECRET"
+        refute File.exists?(Path.join(claude_dir, "pwned"))
+
+        # $HOME root + workdir inside masked ~/.helyx/worktrees/wt1 or git repo
+        # ~/.password-store must NOT punch holes via .git binds.
+        Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
+
+        assert {:ok, wt_hole_out} =
+                 Helyx.Tool.Bash.run(
+                   %{"command" => "git add -A && git commit -m x", "workdir" => worktree},
+                   fake_home
+                 )
+
+        assert wt_hole_out =~ "Exit code:"
+        assert File.exists?(Path.join(worktree, "file.txt"))
+
+        pass_repo = Path.join(fake_home, ".password-store")
+        init_git_repo(pass_repo)
+        File.write!(Path.join(pass_repo, "secret.txt"), "PASS-STORE-SECRET\n")
+        {_, 0} = System.cmd("git", ["add", "secret.txt"], cd: pass_repo)
+        {_, 0} = System.cmd("git", ["commit", "-m", "secret"], cd: pass_repo)
+
+        assert {:ok, pass_out} =
+                 Helyx.Tool.Bash.run(
+                   %{
+                     "command" => "git show HEAD:secret.txt 2>&1; echo w > .git/pwn 2>&1",
+                     "workdir" => pass_repo
+                   },
+                   fake_home
+                 )
+
+        refute pass_out =~ "PASS-STORE-SECRET"
+        refute File.exists?(Path.join([pass_repo, ".git", "pwn"]))
+
+        # Custom :worktree_root under ~/.helyx (e.g. ~/.helyx/checkouts) still
+        # commits from subfolder and preserves siblings.
+        custom_wt_root = Path.join(helyx_dir, "checkouts")
+        cwt1 = Path.join(custom_wt_root, "cwt1")
+        cwt2 = Path.join(custom_wt_root, "cwt2")
+        File.mkdir_p!(custom_wt_root)
+
+        {_, 0} =
+          System.cmd("git", ["worktree", "add", cwt1, "-b", "cwt-1"],
+            cd: main_repo,
+            stderr_to_stdout: true
+          )
+
+        {_, 0} =
+          System.cmd("git", ["worktree", "add", cwt2, "-b", "cwt-2"],
+            cd: main_repo,
+            stderr_to_stdout: true
+          )
+
+        csub = Path.join(cwt1, "sub")
+        File.mkdir_p!(csub)
+
+        prev_wt_root = Application.get_env(:helyx_plugins, :worktree_root)
+        Application.put_env(:helyx_plugins, :worktree_root, custom_wt_root)
+        Application.put_env(:helyx_plugins, :bash_sandbox, :auto)
+
+        on_exit(fn ->
+          if prev_wt_root == nil,
+            do: Application.delete_env(:helyx_plugins, :worktree_root),
+            else: Application.put_env(:helyx_plugins, :worktree_root, prev_wt_root)
+        end)
+
+        assert {:ok, cwt_out} =
+                 Helyx.Tool.Bash.run(
+                   %{"command" => "echo c > c.txt && git add c.txt && git commit -m 'custom wt'"},
+                   csub
+                 )
+
+        refute cwt_out =~ "Exit code:"
+        assert {:ok, _} = Helyx.Tool.Bash.run(%{"command" => "git worktree prune"}, csub)
+
+        for survived <- [worktree, worktree2, cwt1, cwt2] do
+          assert {_, 0} = System.cmd("git", ["status"], cd: survived, stderr_to_stdout: true)
+        end
+
+        # Resetting :worktree_root back to default and pruning from default worktree also preserves custom worktrees.
+        Application.delete_env(:helyx_plugins, :worktree_root)
+        assert {:ok, _} = Helyx.Tool.Bash.run(%{"command" => "git worktree prune"}, worktree)
+
+        for survived <- [worktree, worktree2, cwt1, cwt2] do
+          assert {_, 0} = System.cmd("git", ["status"], cd: survived, stderr_to_stdout: true)
+        end
+
+        assert {:ok, cwt_secret} =
+                 Helyx.Tool.Bash.run(%{"command" => "cat '#{server_json}'"}, csub)
+
+        assert cwt_secret =~ "Exit code:"
+        refute cwt_secret =~ "SUPER-SECRET-TOKEN"
+      end
     end
   end
 end

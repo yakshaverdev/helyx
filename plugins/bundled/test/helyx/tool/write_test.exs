@@ -89,16 +89,13 @@ defmodule Helyx.Tool.WriteTest do
   end
 
   describe "protected paths" do
-    test "blocks writing .git files, hooks/config/submodules, .helyx/safe_mode, and symlink bypasses",
+    test "blocks writing .git files, hooks/config/submodules, and symlink bypasses",
          %{tmp_dir: dir, run: run} do
       File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
       File.mkdir_p!(Path.join([dir, ".git", "modules", "sub", "hooks"]))
-      File.mkdir_p!(Path.join(dir, ".helyx"))
       File.write!(Path.join([dir, ".git", "config"]), "[core]\n")
-      File.write!(Path.join([dir, ".helyx", "safe_mode"]), "safe\n")
       File.ln_s!(Path.join([dir, ".git", "hooks", "pre-commit"]), Path.join(dir, "hook_link"))
       File.ln_s!(Path.join([dir, ".git", "hooks"]), Path.join(dir, "hooks_dir_link"))
-      File.ln_s!(Path.join([dir, ".helyx", "safe_mode"]), Path.join(dir, "safe_link"))
 
       for path <- [
             ".git",
@@ -109,11 +106,8 @@ defmodule Helyx.Tool.WriteTest do
             ".git/worktrees/wt1/gitdir",
             ".git/modules/sub/hooks/pre-commit",
             ".git/modules/sub/config",
-            ".helyx/safe_mode",
-            ".helyx/safe_mode.tmp-123",
             "hook_link",
-            "hooks_dir_link/post-checkout",
-            "safe_link"
+            "hooks_dir_link/post-checkout"
           ] do
         full = Path.join(dir, path)
         before = File.read(full)

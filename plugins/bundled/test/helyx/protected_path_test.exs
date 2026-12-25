@@ -5,7 +5,7 @@ defmodule Helyx.ProtectedPathTest do
 
   @moduletag :tmp_dir
 
-  test "rejects protected .git, .helyx/safe_mode, traversal, and NUL paths", %{tmp_dir: dir} do
+  test "rejects protected .git, traversal, and NUL paths", %{tmp_dir: dir} do
     git_paths = ~w(
       .git sub/.git a/b/c/.git sub/../.git/config
       .git/hooks .git/hooks/pre-commit .git/hooks/nested/run
@@ -19,32 +19,21 @@ defmodule Helyx.ProtectedPathTest do
       .git/modules/sub/gitdir .git/modules/a/modules/b/hooks/pre-push
     )
 
-    safe_mode_paths = ~w(
-      .helyx/safe_mode .helyx/SAFE_MODE .HELYX/Safe_Mode.tmp-99
-      .helyx/safe_mode.tmp-1234 .helyx/safe_mode.tmp-abc
-      nested/.helyx/safe_mode .helyx/worktrees/app/.helyx/safe_mode
-      .helyx/.helyx/safe_mode
-    )
-
     for rel <- git_paths, do: assert_rejected(Path.join(dir, rel), ".git", rel)
-    for rel <- safe_mode_paths, do: assert_rejected(Path.join(dir, rel), "safe_mode", rel)
     assert_rejected(Path.join(dir, "ok" <> <<0>> <> "x"), "NUL", "NUL byte")
   end
 
   test "rejects file and directory symlink bypasses and symlink loops", %{tmp_dir: dir} do
-    for sub <- [".git/hooks", ".helyx", "wt"], do: File.mkdir_p!(Path.join(dir, sub))
+    for sub <- [".git/hooks", "wt"], do: File.mkdir_p!(Path.join(dir, sub))
     File.write!(Path.join(dir, ".git/config"), "[core]\n")
-    File.write!(Path.join(dir, ".helyx/safe_mode"), "safe\n")
     File.write!(Path.join(dir, "wt/.git"), "gitdir: ../main/.git/worktrees/wt\n")
 
     symlinks = [
       {"cfg_link", ".git/config", ["cfg_link"], ".git"},
       {"hook_link", ".git/hooks/pre-commit", ["hook_link"], ".git"},
       {"wt_git_link", "wt/.git", ["wt_git_link"], ".git"},
-      {"sm_link", ".helyx/safe_mode", ["sm_link"], "safe_mode"},
       {"hooks_link", ".git/hooks", ["hooks_link/pre-commit"], ".git"},
-      {"git_link", ".git", ~w(git_link git_link/config git_link/hooks/post-merge), ".git"},
-      {"helyx_link", ".helyx", ~w(helyx_link/safe_mode helyx_link/safe_mode.tmp-99), "safe_mode"}
+      {"git_link", ".git", ~w(git_link git_link/config git_link/hooks/post-merge), ".git"}
     ]
 
     for {link, target, checks, substr} <- symlinks do
