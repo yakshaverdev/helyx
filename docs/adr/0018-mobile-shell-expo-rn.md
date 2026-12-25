@@ -1,6 +1,6 @@
 # Mobile Shell: React Native and Expo over Rust `core` + `net` + `ffi`
 
-Status: accepted on 2026-12-11. Supersedes the SwiftUI-only iOS choice in `docs/adr/0015-malleable-products.md` §6 and `docs/adr/0017-desktop-shell-tauri.md` §2. The desktop shell stays Tauri v2 (ADR 0017 §1).
+Status: accepted on 2026-12-11. Supersedes the SwiftUI-only iOS choice in `docs/adr/0015-malleable-products.md` §6 and `docs/adr/0017-desktop-shell-tauri.md` §2. The desktop shell stays Tauri v2 (ADR 0017 §1). The client-kit domain ownership in §2 (Rust `core` + `ffi` domain mirrors) is superseded by `docs/adr/0019-shared-typescript-wire-client.md`: Expo/React Native remains the mobile shell, with Rust owning transport/security over a thin tunnel and `clients/shared/wire/` owning protocol state.
 
 ## Context
 

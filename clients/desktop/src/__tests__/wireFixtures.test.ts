@@ -1,0 +1,350 @@
+// Conformance test suite running all four wire protocol 1 fixtures from
+// `test/fixtures/wire/` against `clients/shared/wire/` (ADR 0019 §3).
+
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  DEADLINES_MS,
+  ERROR_CODES,
+  HELLO_MS,
+  IDLE_MS,
+  KNOWN_OPS_SET,
+  MAX_EFFORT_BYTES,
+  MAX_IN_FLIGHT,
+  MAX_RECORD_ROWS,
+  MAX_SUBSCRIPTIONS,
+  PING_MS,
+  PROTOCOL,
+  ProtocolBreakError,
+  REQUEST_BYTES,
+  SERVER_FRAME_BYTES,
+  applyEvent,
+  applyRecordChange,
+  applyRecordsEnd,
+  applyRecordsSubscribed,
+  applySubscribed,
+  createRecordsFeed,
+  createSessionState,
+  deadlineMs,
+  decodeFrameJson,
+  parseRecord,
+  parseServerFrame,
+  subscribeParams,
+  type JsonObject,
+  type RecordStatus,
+  type RecordsFeedState,
+  type SessionFoldState,
+  type SessionRecord,
+} from "../../../shared/wire";
+
+const FIXTURES_DIR = resolve(__dirname, "../../../../test/fixtures/wire");
+
+function loadFixture(name: string): Record<string, unknown> {
+  const raw = readFileSync(resolve(FIXTURES_DIR, name), "utf8");
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  expect(parsed.protocol, `${name} protocol`).toBe(PROTOCOL);
+  return parsed;
+}
+
+/** Match rule of `test/fixtures/wire/README.md`. */
+function fixtureMatches(expected: unknown, actual: unknown): boolean {
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual) || expected.length !== actual.length) return false;
+    return expected.every((item, i) => fixtureMatches(item, actual[i]));
+  }
+  if (expected !== null && typeof expected === "object") {
+    if (actual === null || typeof actual !== "object" || Array.isArray(actual)) return false;
+    const expObj = expected as Record<string, unknown>;
+    const actObj = actual as Record<string, unknown>;
+    return Object.entries(expObj).every(
+      ([k, v]) => Object.prototype.hasOwnProperty.call(actObj, k) && fixtureMatches(v, actObj[k]),
+    );
+  }
+  return expected === actual;
+}
+
+function observeSession(state: SessionFoldState): JsonObject {
+  return {
+    instance_id: state.instance_id,
+    seq: state.seq,
+    model: state.model,
+    running: state.running,
+    queue: {
+      steers: state.queue.steers,
+      follow_ups: state.queue.follow_ups,
+      running: state.queue.running,
+      held: state.queue.held,
+      waiting: state.queue.waiting,
+    },
+    asks: state.asks.map((a) => a.ask_id),
+    messages: state.messages.map((m) => m.id),
+  };
+}
+
+function observeRecords(feed: RecordsFeedState): JsonObject {
+  return {
+    rows: feed.rows.map((r) => r.session),
+    statuses: feed.rows.map((r) => r.status),
+    inboxes: feed.rows.map((r) => r.inbox.state),
+    unread: feed.rows.map((r) => r.inbox.unread),
+    pinned: feed.rows.map((r) => r.inbox.pinned),
+    more: feed.more,
+    ended: feed.ended,
+  };
+}
+
+describe("wire conformance fixtures (test/fixtures/wire)", () => {
+  it("matches bounds.json constants, deadlines, and error codes", () => {
+    const bounds = loadFixture("bounds.json");
+    expect(PROTOCOL).toBe(bounds.protocol);
+    expect(REQUEST_BYTES).toBe(bounds.request_bytes);
+    expect(SERVER_FRAME_BYTES).toBe(bounds.server_frame_bytes);
+    expect(HELLO_MS).toBe(bounds.hello_ms);
+    expect(PING_MS).toBe(bounds.ping_ms);
+    expect(IDLE_MS).toBe(bounds.idle_ms);
+    expect(MAX_IN_FLIGHT).toBe(bounds.requests_in_flight);
+    expect(MAX_SUBSCRIPTIONS).toBe(bounds.subscriptions);
+    expect(MAX_RECORD_ROWS).toBe(bounds.record_rows);
+    expect(MAX_EFFORT_BYTES).toBe(bounds.effort_bytes);
+
+    const deadlines = bounds.deadlines_ms as Record<string, number>;
+    expect(Object.keys(deadlines).length).toBeGreaterThan(0);
+    expect(DEADLINES_MS).toEqual(deadlines);
+    for (const [key, ms] of Object.entries(deadlines)) {
+      if (key === "default") {
+        expect(deadlineMs("prompt")).toBe(ms);
+      } else {
+        expect(deadlineMs(key), key).toBe(ms);
+      }
+    }
+    expect(deadlineMs("start")).toBeNull();
+    expect(deadlineMs("resume")).toBeNull();
+
+    expect([...ERROR_CODES]).toEqual(bounds.error_codes);
+  });
+
+  it("passes every res, event, and session_end case of server_frames.json", () => {
+    const fixture = loadFixture("server_frames.json");
+
+    const resCases = fixture.res as Array<{ name: string; op: string; frame: unknown; expect: string }>;
+    expect(resCases.length).toBeGreaterThan(0);
+    for (const c of resCases) {
+      expect(KNOWN_OPS_SET.has(c.op), c.name).toBe(true);
+      let got: string;
+      try {
+        const decoded = decodeFrameJson(JSON.stringify(c.frame));
+        parseServerFrame(decoded, (id) => (id === "1" ? { kind: "known", op: c.op } : null));
+        got = "valid";
+      } catch (err) {
+        if (!(err instanceof ProtocolBreakError)) throw err;
+        got = "broken";
+      }
+      expect(got, `res/${c.name}`).toBe(c.expect);
+    }
+
+    // Orphan res (id with no in-flight request) is a protocol break.
+    expect(() =>
+      parseServerFrame({ type: "res", id: "9", ok: true, result: {} }, () => null),
+    ).toThrow(ProtocolBreakError);
+
+    for (const section of ["event", "session_end"] as const) {
+      const cases = fixture[section] as Array<{ name: string; frame: unknown; expect: string }>;
+      expect(cases.length).toBeGreaterThan(0);
+      for (const c of cases) {
+        let got: string;
+        try {
+          const decoded = decodeFrameJson(JSON.stringify(c.frame));
+          const parsed = parseServerFrame(decoded, () => null);
+          if (section === "event" && parsed.type === "event") {
+            got = parsed.event.data === null ? "ignored" : "valid";
+          } else if (section === "session_end" && parsed.type === "session_end") {
+            got = "valid";
+          } else {
+            throw new Error(`unexpected frame type: ${parsed.type}`);
+          }
+        } catch (err) {
+          if (!(err instanceof ProtocolBreakError)) throw err;
+          got = "broken";
+        }
+        expect(got, `${section}/${c.name}`).toBe(c.expect);
+      }
+    }
+  });
+
+  it("passes every fold case of folds.json", () => {
+    const fixture = loadFixture("folds.json");
+    const cases = fixture.cases as Array<{
+      name: string;
+      steps: Array<{
+        client?: { id: string; op: string; params: Record<string, unknown> };
+        server?: unknown;
+        expect?: Record<string, unknown>;
+        close?: number | null;
+      }>;
+    }>;
+    expect(cases.length).toBeGreaterThan(0);
+
+    for (const c of cases) {
+      let state = createSessionState();
+      let inFlight: { id: string; op: string } | null = null;
+
+      for (const step of c.steps) {
+        if (step.client) {
+          const params = step.client.params;
+          const sent = subscribeParams(state, params.session as string);
+          expect(fixtureMatches(params, sent) && fixtureMatches(sent, params), `${c.name}: subscribe params`).toBe(true);
+          inFlight = { id: step.client.id, op: step.client.op };
+        } else if (step.server !== undefined) {
+          const decoded = decodeFrameJson(JSON.stringify(step.server));
+          const parsed = parseServerFrame(decoded, (id) =>
+            inFlight && inFlight.id === id ? { kind: "known", op: inFlight.op } : null,
+          );
+          if (parsed.type === "res" && parsed.ok && parsed.reply.kind === "subscribe") {
+            state = applySubscribed(state, parsed.reply.subscribed);
+          } else if (parsed.type === "event") {
+            state = applyEvent(state, parsed.event);
+          }
+        } else if (step.expect) {
+          const held = observeSession(state);
+          expect(
+            fixtureMatches(step.expect, held),
+            `${c.name}: expected ${JSON.stringify(step.expect)}, got ${JSON.stringify(held)}`,
+          ).toBe(true);
+        } else {
+          expect(Object.prototype.hasOwnProperty.call(step, "close"), c.name).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("passes every reply, frames, and folds case of records.json", () => {
+    const fixture = loadFixture("records.json");
+
+    const applyParsed = (feed: RecordsFeedState, parsed: ReturnType<typeof parseServerFrame>): RecordsFeedState => {
+      if (parsed.type === "res" && parsed.ok && parsed.reply.kind === "records") {
+        return applyRecordsSubscribed(parsed.reply.records, parsed.reply.more);
+      }
+      if (parsed.type === "record") {
+        return parsed.frame.kind === "change"
+          ? applyRecordChange(feed, parsed.frame.change)
+          : applyRecordsSubscribed(parsed.frame.records, parsed.frame.more);
+      }
+      if (parsed.type === "records_end") {
+        return applyRecordsEnd(feed);
+      }
+      throw new Error(`unexpected records frame: ${parsed.type}`);
+    };
+
+    for (const [section, sent] of [
+      ["reply", { kind: "known", op: "records.subscribe" } as const],
+      ["frames", null],
+    ] as const) {
+      const cases = fixture[section] as Array<{
+        name: string;
+        start?: unknown[];
+        frame: unknown;
+        expect: unknown;
+      }>;
+      expect(cases.length).toBeGreaterThan(0);
+
+      for (const c of cases) {
+        let feed = c.start
+          ? applyRecordsSubscribed(c.start.map((r) => parseRecord(decodeFrameJson(JSON.stringify(r)))), false)
+          : createRecordsFeed();
+
+        if (c.expect === "broken") {
+          expect(
+            () => parseServerFrame(decodeFrameJson(JSON.stringify(c.frame)), () => sent),
+            `${section}/${c.name}`,
+          ).toThrow(ProtocolBreakError);
+          continue;
+        }
+        const parsed = parseServerFrame(decodeFrameJson(JSON.stringify(c.frame)), () => sent);
+        feed = applyParsed(feed, parsed);
+        const held = observeRecords(feed);
+        expect(
+          fixtureMatches(c.expect, held),
+          `${section}/${c.name}: expected ${JSON.stringify(c.expect)}, got ${JSON.stringify(held)}`,
+        ).toBe(true);
+      }
+    }
+
+    const folds = fixture.folds as Array<{
+      name: string;
+      steps: Array<{
+        client?: { id: string; op: string; params: Record<string, unknown> };
+        server?: unknown;
+        expect?: Record<string, unknown>;
+        close?: number | null;
+      }>;
+    }>;
+    expect(folds.length).toBeGreaterThan(0);
+
+    for (const c of folds) {
+      let feed = createRecordsFeed();
+      let inFlight: { id: string; op: string } | null = null;
+      for (const step of c.steps) {
+        if (step.client) {
+          expect(step.client.op, c.name).toBe("records.subscribe");
+          expect(step.client.params, c.name).toEqual({});
+          inFlight = { id: step.client.id, op: step.client.op };
+        } else if (step.server !== undefined) {
+          const parsed = parseServerFrame(decodeFrameJson(JSON.stringify(step.server)), (id) =>
+            inFlight && inFlight.id === id ? { kind: "known", op: inFlight.op } : null,
+          );
+          if (parsed.type === "res") inFlight = null;
+          feed = applyParsed(feed, parsed);
+        } else if (step.expect) {
+          const held = observeRecords(feed);
+          expect(
+            fixtureMatches(step.expect, held),
+            `${c.name}: expected ${JSON.stringify(step.expect)}, got ${JSON.stringify(held)}`,
+          ).toBe(true);
+        } else {
+          expect(Object.prototype.hasOwnProperty.call(step, "close"), c.name).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("bounds records feed to MAX_RECORD_ROWS dropping stopped before idle and preserving waiting", () => {
+    const makeRecord = (session: string, status: RecordStatus, active_at: number): SessionRecord => ({
+      session,
+      project: null,
+      title: "",
+      labels: [],
+      archived: false,
+      created_at: 1,
+      updated_at: 1,
+      cwd: "/tmp",
+      model: "fake/echo",
+      prompt: "",
+      active_at,
+      parent: null,
+      status,
+      inbox: {
+        pinned: false,
+        snoozed_until: null,
+        settled_at: null,
+        archived_at: null,
+        last_read_seq: 0,
+        state: "active",
+        unread: false,
+      },
+    });
+
+    const base: SessionRecord[] = Array.from({ length: MAX_RECORD_ROWS }, (_, n) =>
+      makeRecord(`i${n}`, "idle", n + 1),
+    );
+    for (const [label, session, status, active_at, kept] of [
+      ["stopped drops before idle even when newer", "s0", "stopped", MAX_RECORD_ROWS + 10, false],
+      ["oldest non-waiting drops", "old", "idle", 0, false],
+      ["waiting stays while another can drop", "waits", "waiting", 0, true],
+    ] as const) {
+      const feed = applyRecordsSubscribed([...base, makeRecord(session, status, active_at)], false);
+      expect(feed.rows.length, label).toBe(MAX_RECORD_ROWS);
+      expect(feed.rows.some((r) => r.session === session), label).toBe(kept);
+    }
+  });
+});
