@@ -9,7 +9,6 @@ use helyx_client_core::frame::{self, LiveSession, Reply, SavedSession};
 use helyx_client_core::message::{Ask, Block, Message, Role};
 use helyx_client_core::records;
 use helyx_client_core::transcript::{Row, rows};
-use helyx_client_core::ui_block::Shown;
 use helyx_client_net::send::{SendId, SendOutcome};
 use helyx_client_net::{RequestLine, Shared};
 
@@ -78,7 +77,6 @@ fn state(state: &State) -> ffi::SessionState {
         answering,
         rows: rows(&state.messages).into_iter().map(row).collect(),
         partial: state.partial.as_ref().map(message),
-        ui_blocks: state.ui_blocks.iter().map(shown).collect(),
         outcome: state.outcome.as_ref().map(|outcome| match outcome {
             TurnOutcome::Done => ffi::TurnOutcome::Done,
             TurnOutcome::Aborted => ffi::TurnOutcome::Aborted,
@@ -315,14 +313,6 @@ fn ask(ask: &Ask) -> ffi::Ask {
         call_id: ask.call_id.clone(),
         tool: ask.tool.clone(),
         request: crate::blocks::view(&ask.request),
-    }
-}
-
-fn shown(shown: &Shown) -> ffi::Shown {
-    ffi::Shown {
-        call_id: shown.call_id.clone(),
-        key: shown.key.clone(),
-        block: crate::blocks::view(&shown.block),
     }
 }
 

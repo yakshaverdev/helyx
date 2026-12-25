@@ -559,7 +559,6 @@ pub struct SessionView {
     pub messages: Vec<MessageView>,
     pub partial: Option<MessageView>,
     pub notices: Vec<String>,
-    pub ui_blocks: Vec<UiBlockView>,
     pub queue: QueueView,
     pub usage: UsageView,
 }
@@ -591,13 +590,6 @@ impl SessionView {
             messages: state.messages.iter().map(MessageView::from).collect(),
             partial: state.partial.as_ref().map(MessageView::from),
             notices: state.notices.clone(),
-            ui_blocks: (state.ui_blocks.iter())
-                .map(|shown| UiBlockView {
-                    call_id: shown.call_id.clone(),
-                    key: shown.key.clone(),
-                    block: shown.block.clone(),
-                })
-                .collect(),
             queue: QueueView {
                 steers: state.queue.steers,
                 follow_ups: state.queue.follow_ups,
@@ -625,14 +617,6 @@ pub struct AskView {
     pub call_id: String,
     pub tool: String,
     pub request: Json,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UiBlockView {
-    pub call_id: Option<String>,
-    pub key: String,
-    pub block: Json,
 }
 
 #[derive(Debug, Clone, Serialize)]

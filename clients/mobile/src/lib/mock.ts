@@ -89,7 +89,6 @@ function session(model: string, rows: Row[], extra: Partial<SessionState> = {}):
     answering: null,
     rows,
     partial: null,
-    uiBlocks: [],
     outcome: null,
     usage: { input: 182_000, output: 9_400, cacheRead: 140_000, cacheWrite: 12_000, cost: null, contextTokens: 152_000, contextWindow: 400_000 },
     ...extra,

@@ -1,5 +1,7 @@
 # A typed UI block vocabulary on the wire
 
+> **Partially superseded (#1140):** The dedicated streaming `:ui_block` event carrier (`Helyx.Tool.show/2`, provider `:ui_block` events, and `snapshot.ui_blocks`) in §3 was removed because no tool or provider emitted it and neither native client rendered it. Tool-result `ui_blocks` and ask input blocks remain active.
+
 Ticket #858 (owner decision of 2026-11-06), part of #853. Built by later tickets; this ADR changes no code.
 
 User stories:

@@ -24,7 +24,7 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
 
   defp calls, do: %Message{role: :assistant, id: "a1", content: [@call], stop_reason: :tool_use}
 
-  defp snapshot(messages, ui_blocks) do
+  defp snapshot(messages) do
     %Snapshot{
       instance_id: "i1",
       seq: 3,
@@ -34,8 +34,7 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
       queue: %{steers: 0, follow_ups: 0, running: 0, held: 0, waiting: 0},
       persisting: true,
       usage: %Totals{},
-      context: nil,
-      ui_blocks: ui_blocks
+      context: nil
     }
   end
 
@@ -57,15 +56,10 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
     Decode.result("subscribe", res)
   end
 
-  defp shown(block, call_id \\ "c1"),
-    do: wire_event(event(:ui_block, %{call_id: call_id, key: "p", block: block}))
+  defp result_ev(block),
+    do: wire_event(event(:tool_execution_end, %{message: result([block])}))
 
-  test "decodes valid ui_block events, tool result ui_blocks, and snapshots" do
-    for call_id <- ["c1", nil], block <- [@block, @unknown] do
-      ev = event(:ui_block, %{call_id: call_id, key: "p", block: block})
-      assert Decode.event(wire_event(ev)) == {:ok, ev}
-    end
-
+  test "decodes valid tool result ui_blocks and snapshots" do
     for blocks <- [[], [@block], [@unknown | List.duplicate(@block, 7)]] do
       ev = event(:tool_execution_end, %{message: result(blocks)})
       assert Decode.event(wire_event(ev)) == {:ok, ev}
@@ -75,38 +69,23 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
     empty_wire = put_in(empty_ev, ["data", "message", "ui_blocks"], [])
     assert {:ok, %Event{data: %{message: %Message{ui_blocks: []}}}} = Decode.event(empty_wire)
 
-    shown_blocks = [
-      %{call_id: "c1", key: "p", block: @block},
-      %{call_id: nil, key: "plan", block: @unknown}
-    ]
-
-    for snap <- [
-          snapshot([calls()], shown_blocks),
-          snapshot([calls(), result([@block])], []),
-          snapshot([], [])
-        ] do
+    for snap <- [snapshot([calls(), result([@block])]), snapshot([])] do
       assert subscribe(wire(Wire.snapshot(snap))) == {:ok, {:ok, snap, "1"}}
     end
   end
 
-  test "rejects malformed ui_block events, message ui_blocks, and snapshot ui_blocks" do
-    good = shown(@block)
-    ok_res = wire_event(event(:tool_execution_end, %{message: result([@block])}))
+  test "rejects malformed message ui_blocks" do
+    ok_res = result_ev(@block)
     start = wire_event(event(:message_start, %{message: calls()}))
 
     for broken <- [
-          shown(%{@block | "kind" => 1}),
-          shown(%{@block | "kind" => "Progress"}),
-          shown(%{@block | "kind" => String.duplicate("k", 65)}),
-          shown(Map.delete(@block, "text")),
-          shown(%{@block | "text" => nil}),
-          shown(Map.put(@block, "cut", "yes")),
-          shown("1 of 3"),
-          put_in(good, ["data", "key"], ""),
-          put_in(good, ["data", "key"], String.duplicate("k", 65)),
-          put_in(good, ["data", "call_id"], 1),
-          update_in(good["data"], &Map.delete(&1, "call_id")),
-          update_in(good["data"], &Map.delete(&1, "block")),
+          result_ev(%{@block | "kind" => 1}),
+          result_ev(%{@block | "kind" => "Progress"}),
+          result_ev(%{@block | "kind" => String.duplicate("k", 65)}),
+          result_ev(Map.delete(@block, "text")),
+          result_ev(%{@block | "text" => nil}),
+          result_ev(Map.put(@block, "cut", "yes")),
+          result_ev("1 of 3"),
           put_in(ok_res, ["data", "message", "ui_blocks"], List.duplicate(@block, 9)),
           put_in(ok_res, ["data", "message", "ui_blocks"], @block),
           put_in(ok_res, ["data", "message", "ui_blocks"], [%{"text" => "t"}]),
@@ -115,18 +94,13 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
       assert Decode.event(broken) == :error, inspect(broken)
     end
 
-    # Upper bounds that must pass: 64-byte kind/key and 8 tool-result blocks.
+    # Upper bounds that must pass: 64-byte kind and 8 tool-result blocks.
     for valid <- [
-          shown(%{@block | "kind" => String.duplicate("k", 64)}),
-          put_in(good, ["data", "key"], String.duplicate("é", 32)),
+          result_ev(%{@block | "kind" => String.duplicate("k", 64)}),
           put_in(ok_res, ["data", "message", "ui_blocks"], List.duplicate(@block, 8))
         ] do
       assert match?({:ok, %Event{}}, Decode.event(valid)), inspect(valid)
     end
-
-    base_snap = wire(Wire.snapshot(snapshot([], [])))
-    assert subscribe(Map.delete(base_snap, "ui_blocks")) == :error
-    assert subscribe(%{base_snap | "ui_blocks" => [%{"key" => "p"}]}) == :error
   end
 
   test "enforces block byte size and integer digit bounds" do
@@ -137,14 +111,19 @@ defmodule Helyx.Client.Wire.UIBlocksTest do
     at = %{base | "text" => text}
     assert byte_size(JSON.encode!(at)) == UIBlock.max_bytes()
 
-    assert match?({:ok, %Event{}}, Decode.event(shown(at)))
-    assert Decode.event(shown(%{at | "text" => text <> "a"})) == :error
+    assert match?({:ok, %Event{}}, Decode.event(result_ev(at)))
+    assert Decode.event(result_ev(%{at | "text" => text <> "a"})) == :error
 
     # 100-digit ints pass; 101-digit ints pass Frame.decode but fail UIBlock check (ADR 0011 §2).
     for {digits, taken?} <- [{100, true}, {101, false}],
         n = Integer.pow(10, digits - 1),
         value <- [n, -n, [%{"n" => n}]] do
-      frame = %{"type" => "event", "sub" => "1", "event" => shown(%{@block | "done" => value})}
+      frame = %{
+        "type" => "event",
+        "sub" => "1",
+        "event" => result_ev(%{@block | "done" => value})
+      }
+
       assert {:frame, %{"event" => decoded}} = Frame.decode(JSON.encode!(frame), :outbound)
 
       if taken? do

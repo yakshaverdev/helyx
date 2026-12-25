@@ -16,13 +16,12 @@ use helyx_client_core::vocabulary::{
 use serde_json::{Value, json};
 
 /// The UI blocks of a valid frame of the fixtures: those of a tool result,
-/// of a `ui_block` event, of a snapshot, and the request of an ask with a kind.
+/// and the request of an ask with a kind.
 fn blocks_of(frame: ServerFrame) -> Vec<Json> {
     let ask = |ask: &Ask| ask.request.get("kind").map(|_| ask.request.clone());
     match frame {
         ServerFrame::Event { event, .. } => match event.data {
             Some(EventData::ToolExecutionEnd(message)) => message.ui_blocks,
-            Some(EventData::UiBlock(shown)) => vec![shown.block],
             Some(EventData::Ask(a)) => ask(&a).into_iter().collect(),
             _ => vec![],
         },
@@ -37,7 +36,6 @@ fn blocks_of(frame: ServerFrame) -> Vec<Json> {
             .messages
             .into_iter()
             .flat_map(|m| m.ui_blocks)
-            .chain(snapshot.ui_blocks.into_iter().map(|s| s.block))
             .chain(snapshot.asks.iter().filter_map(ask))
             .collect(),
         _ => vec![],
@@ -92,7 +90,7 @@ fn context_hunk(n: usize) -> Value {
 #[test]
 fn every_ui_block_of_the_fixtures_reads_as_a_model() {
     let found = fixture_blocks();
-    assert!(found.len() >= 8, "{}", found.len());
+    assert!(found.len() >= 5, "{}", found.len());
     for (name, value) in &found {
         let b = UiBlock::read(value).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(Some(b.kind.as_str()), at(value, "kind").as_str(), "{name}");
@@ -135,15 +133,13 @@ fn every_ui_block_of_the_fixtures_reads_as_a_model() {
     );
     for case in [
         "ask: a form whose fields a client cannot read, which shows its text",
-        "ui_block of a call",
-        "ui_block of the turn, of a kind that the client does not know",
         "tool_execution_end: a result with UI blocks",
-        "subscribe: a snapshot with the UI blocks of a call and of the turn",
     ] {
+        let matching: Vec<_> = found.iter().filter(|(name, _)| name == case).collect();
+        assert!(!matching.is_empty(), "{case}");
         assert!(
-            found
+            matching
                 .iter()
-                .filter(|(name, _)| name == case)
                 .all(|(_, value)| UiBlock::read(value).unwrap().view == View::Text),
             "{case}"
         );

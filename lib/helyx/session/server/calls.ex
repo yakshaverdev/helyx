@@ -4,7 +4,7 @@ defmodule Helyx.Session.Server.Calls do
   alias Helyx.{Message, ModelRef}
   alias Helyx.Session.{Hands, History, Input, Limits, Queue, Sync, ToolRegistry, Turn}
   alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Prepare, Records}
-  alias Helyx.Session.Server.{Settle, Sources, State, Steering, TurnLoop, UIBlocks, Wait}
+  alias Helyx.Session.Server.{Settle, Sources, State, Steering, TurnLoop, Wait}
 
   require Logger
 
@@ -49,9 +49,6 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle({:ask, kind, call_id, tool, request}, from, %State{} = state),
     do: {:noreply, Asks.ask(state, from, {kind, call_id}, tool, request)}
-
-  def handle({:ui_block, call_id, key, block}, {pid, _tag}, %State{} = state),
-    do: UIBlocks.tool_block(state, pid, call_id, key, block)
 
   def handle({:answer, ask_id, answer, actor}, _from, %State{} = state) do
     {reply, state} = Asks.answer(state, ask_id, answer, actor)

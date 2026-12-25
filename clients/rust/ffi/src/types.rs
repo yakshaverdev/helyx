@@ -452,8 +452,6 @@ pub struct SessionState {
     pub rows: Vec<Row>,
     /// The assistant message that streams now.
     pub partial: Option<Message>,
-    /// The UI blocks that the session shows, in their order.
-    pub ui_blocks: Vec<Shown>,
     /// The outcome of the last turn that ended after the snapshot, none
     /// before one ends.
     pub outcome: Option<TurnOutcome>,
@@ -632,16 +630,6 @@ pub enum AskAnswer {
     },
     /// Cancels a `form` or a `secret`, as the desktop app does.
     Cancel,
-}
-
-/// A UI block that the session shows: of a tool call, or of the turn when
-/// `call_id` is none.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct Shown {
-    pub call_id: Option<String>,
-    pub key: String,
-    /// The block, already decoded into a view by the core.
-    pub block: BlockView,
 }
 
 /// One row of the transcript.

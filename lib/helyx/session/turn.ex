@@ -30,10 +30,8 @@ defmodule Helyx.Session.Turn do
     owners: %{},
     asks: [],
     askers: %{},
-    ui_blocks: [],
     held_results: %{},
-    helyx_calls: %{},
-    helyx_calls_refused: false
+    helyx_calls: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -72,10 +70,8 @@ defmodule Helyx.Session.Turn do
           owners: %{String.t() => :tool | :approval},
           asks: [{String.t(), GenServer.from(), Helyx.Session.Snapshot.ask(), pid()}],
           askers: %{pid() => {reference(), {:tool | :hook, String.t()}}},
-          ui_blocks: [Helyx.Session.Server.UIBlocks.entry()],
           held_results: %{String.t() => [Helyx.UIBlock.t()]},
-          helyx_calls: %{String.t() => true},
-          helyx_calls_refused: boolean()
+          helyx_calls: %{String.t() => true}
         }
 
   @max_message_bytes 8 * 1_048_576

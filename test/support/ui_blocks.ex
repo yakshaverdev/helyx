@@ -25,53 +25,26 @@ defmodule Helyx.Test.UIBlocks.Result do
   def run(%{"mode" => "none"}, _cwd), do: {:ok, "r", []}
 end
 
-defmodule Helyx.Test.UIBlocks.Show do
+defmodule Helyx.Test.UIBlocks.GatedResult do
   @moduledoc false
-  # Shows a block for each [key, spec] of "shows" with `Helyx.Tool.show/2`,
-  # then, with "gate", waits for the gate (`Helyx.Test.Gate`), then shows
-  # each of "after", then each of "child" from a process that it starts
-  # with its call context. Gives the inspected replies, joined with ",",
-  # and with "result", that one block in its result. A spec is "max" or "big" for a
-  # block with an integer of 100 or 101 digits, "huge" for a block over the
-  # byte bound, and any other text for a block with that text.
-  use Helyx.Test.Tool, name: "show", description: "Shows UI blocks."
-
-  def block("max"), do: %{"kind" => "progress", "text" => "max", "n" => 10 ** 100 - 1}
-  def block("big"), do: %{"kind" => "progress", "text" => "big", "n" => 10 ** 100}
-  def block("huge"), do: %{"kind" => "table", "text" => String.duplicate("x", 70_000)}
-  def block(text), do: %{"kind" => "progress", "text" => text}
+  # Waits on a gate (`Helyx.Test.Gate`), then returns a text and optional UI block.
+  use Helyx.Test.Tool, name: "gated_result", description: "Waits on a gate and returns UI blocks."
 
   @impl true
-  def run(%{"shows" => shows} = args, _cwd) do
-    replies = for [key, spec] <- shows, do: Helyx.Tool.show(key, block(spec))
+  def run(args, _cwd) do
     with %{"gate" => gate} <- args, do: {:ok, "done"} = Helyx.Test.Gate.wait(gate)
-    later = for [key, spec] <- Map.get(args, "after", []), do: Helyx.Tool.show(key, block(spec))
-    context = Process.get(:helyx_call)
-
-    child =
-      for [key, spec] <- Map.get(args, "child", []) do
-        Task.await(
-          Task.async(fn ->
-            Process.put(:helyx_call, context)
-            Helyx.Tool.show(key, block(spec))
-          end)
-        )
-      end
-
-    text = Enum.map_join(replies ++ later ++ child, ",", &inspect/1)
 
     case args do
-      %{"result" => spec} -> {:ok, text, [block(spec)]}
-      _none -> {:ok, text}
+      %{"result" => text} -> {:ok, "ok", [%{"kind" => "progress", "text" => text}]}
+      _none -> {:ok, "ok"}
     end
   end
 end
 
 defmodule Helyx.Test.UIBlocks.Background do
   @moduledoc false
-  # A background run: takes a place, answers "started", shows a block, waits
-  # for the gate in "gate", then ends with a text that holds the reply of
-  # the show and one UI block.
+  # A background run: takes a place, answers "started", waits for the gate
+  # in "gate", then ends with one UI block (which background runs discard).
   use Helyx.Test.Tool, name: "bg_blocks", description: "Runs in the background."
 
   def block, do: %{"kind" => "progress", "text" => "end"}
@@ -80,9 +53,8 @@ defmodule Helyx.Test.UIBlocks.Background do
   def run(%{"gate" => gate}, _cwd) do
     {:ok, _place} = Helyx.Tool.background()
     :ok = Helyx.Tool.started("started")
-    shown = Helyx.Tool.show("k", block())
     {:ok, "done"} = Helyx.Test.Gate.wait(gate)
-    {:ok, "finished " <> inspect(shown), [block()]}
+    {:ok, "finished", [block()]}
   end
 end
 

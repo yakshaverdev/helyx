@@ -20,22 +20,16 @@ defmodule Helyx.Transport.WebSocket.Wire do
   defp data(:message_end, %{error: text} = data) when is_binary(text),
     do: value(%{data | error: %{kind: :failed, text: text}})
 
-  defp data(:ui_block, data), do: ui_block(data)
   defp data(_type, data), do: value(data)
 
-  def snapshot(%Helyx.Session.Snapshot{ui_blocks: blocks} = snapshot) do
+  def snapshot(%Helyx.Session.Snapshot{} = snapshot) do
     snapshot
     |> Map.from_struct()
-    |> Map.delete(:ui_blocks)
     |> Map.reject(fn {key, value} ->
       key in [:permission_mode, :interaction_mode] and is_nil(value)
     end)
     |> value()
-    |> Map.put("ui_blocks", Enum.map(blocks, &ui_block/1))
   end
-
-  defp ui_block(%{call_id: call_id, key: key, block: block}),
-    do: %{"call_id" => call_id, "key" => key, "block" => block}
 
   # `message_update` events carry bare blocks, so keep block clauses alongside `Message`.
   def value(%Message{} = message), do: Message.JSON.to_map(message)

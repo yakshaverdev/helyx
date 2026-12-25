@@ -12,7 +12,6 @@ defmodule Helyx.Session.Server do
     ToolRuns,
     TurnInactivity,
     TurnLoop,
-    UIBlocks,
     Wait
   }
 
@@ -253,13 +252,6 @@ defmodule Helyx.Session.Server do
 
   defp event(state, {:tool_result, call_id, result}),
     do: Records.tool_result(state, call_id, result)
-
-  defp event(state, {:ui_block, call_id, key, block}) do
-    case UIBlocks.provider_block(state, call_id, key, block) do
-      {:ok, state} -> state
-      {:error, reason} -> TurnLoop.stop_provider(state, reason)
-    end
-  end
 
   defp event(state, {:user_message, steer_id}), do: Steering.take(state, steer_id)
 

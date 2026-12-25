@@ -7,7 +7,7 @@ use helyx_client_core::frame::{self, Sent};
 use helyx_client_core::handshake::{Credential, Handshake, PROTOCOL, Step};
 use helyx_client_core::json::decode;
 use helyx_client_core::message::{Ask, Block, Message, Snapshot};
-use helyx_client_core::ui_block::{MAX_BYTES, Shown, block, envelope};
+use helyx_client_core::ui_block::{MAX_BYTES, block, envelope};
 use serde_json::{Value, json};
 
 mod common;
@@ -124,7 +124,7 @@ fn message_and_snapshot_edge_cases() {
 }
 
 /// UI blocks (envelope, 65,536-byte limit as the server encodes it, kind),
-/// their carriers (tool results, Shown, Ask), and the `hook` origin kind.
+/// their carriers (tool results, Ask), and the `hook` origin kind.
 #[test]
 fn ui_block_bounds_carriers_and_hook_origin() {
     let block_ok = |text: &str| block(&decode(text).unwrap()).is_ok();
@@ -159,13 +159,6 @@ fn ui_block_bounds_carriers_and_hook_origin() {
     assert!(result(1, "user").is_err());
     let none = json!({"id": "u1", "role": "user", "content": [], "ui_blocks": null});
     assert!(Message::parse(&j(&none)).unwrap().ui_blocks.is_empty());
-
-    let shown_ok = |key: &str| {
-        let value = json!({"call_id": null, "key": key, "block": item});
-        Shown::parse(&j(&value)).is_ok()
-    };
-    assert!(shown_ok(&"k".repeat(64)));
-    assert!(!shown_ok(&"k".repeat(65)) && !shown_ok(""));
 
     let ask_ok = |req: Value| {
         let ask = json!({"ask_id": "k1", "call_id": "c1", "tool": "t", "request": req});

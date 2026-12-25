@@ -106,18 +106,7 @@ defmodule Helyx.UIBlockTest do
     assert encoded(cut) <= @max, "64-byte kind with long control-char text"
   end
 
-  test "key?/1 and envelope?/1 validate event keys and block envelopes" do
-    for {label, key, expected} <- [
-          {"1 byte", "a", true},
-          {"64 UTF-8 bytes", String.duplicate("é", 32), true},
-          {"65 UTF-8 bytes", String.duplicate("é", 32) <> "a", false},
-          {"empty", "", false},
-          {"invalid UTF-8", <<0xFF>>, false},
-          {"non-binary", :a, false}
-        ] do
-      assert UIBlock.key?(key) == expected, label
-    end
-
+  test "envelope?/1 validates block envelopes" do
     for {label, map, expected} <- [
           {"valid with extra", %{"kind" => "form", "text" => "x", "questions" => []}, true},
           {"missing kind/text", %{"questions" => []}, false},

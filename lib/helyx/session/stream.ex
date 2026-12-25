@@ -128,16 +128,6 @@ defmodule Helyx.Session.Stream do
     if Message.approval_id?(approval_id), do: {:send, event, nil}, else: {:bad, malformed(event)}
   end
 
-  def check({:ui_block, call_id, key, block} = event)
-      when is_nil(call_id) or (is_binary(call_id) and call_id != "") do
-    with true <- Helyx.UIBlock.key?(key),
-         {:ok, block} <- Helyx.UIBlock.check(block) do
-      {:send, {:ui_block, call_id, key, block}, nil}
-    else
-      _ -> {:bad, malformed(event)}
-    end
-  end
-
   def check({:compaction, before, after_} = event)
       when is_token_count(before) and is_token_count(after_),
       do: {:send, event, nil}

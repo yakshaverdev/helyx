@@ -198,7 +198,6 @@ export interface SessionState {
   answering: string | null;
   rows: Row[];
   partial: Message | null;
-  uiBlocks: Shown[];
   outcome: TurnOutcome | null;
   usage: Usage;
 }
@@ -286,12 +285,6 @@ export type AskAnswer =
   | { type: "form"; items: FormAnswerItem[] }
   | { type: "secret"; value: string }
   | { type: "cancel" };
-
-export interface Shown {
-  callId: string | null;
-  key: string;
-  block: BlockView;
-}
 
 export type Row =
   | { type: "message"; message: Message }

@@ -8,7 +8,7 @@ defmodule Helyx.Client.Wire.Decode do
 
   @event_types ~w(turn_start message_start message_update message_end tool_execution_end
                   turn_end queue_update queue_dropped model_change resume_id
-                  steer_unconfirmed compaction notice ask ask_end ui_block tools_change)a
+                  steer_unconfirmed compaction notice ask ask_end tools_change)a
   @types Map.new(@event_types, &{Atom.to_string(&1), &1})
 
   @codes Map.new(Helyx.Transport.WebSocket.Bounds.error_codes(), &{Atom.to_string(&1), &1})
@@ -191,8 +191,6 @@ defmodule Helyx.Client.Wire.Decode do
   defp data(:ask_end, %{"ask_id" => id, "outcome" => outcome}) when is_binary(id),
     do: %{ask_id: id, outcome: ask_outcome(outcome)}
 
-  defp data(:ui_block, data), do: UIBlocks.shown!(data)
-
   defp turn_origin(nil), do: %{}
   defp turn_origin("provider"), do: %{origin: :provider}
   defp turn_origin("compaction"), do: %{origin: :compaction}
@@ -328,12 +326,11 @@ defmodule Helyx.Client.Wire.Decode do
            "usage" => usage,
            "context" => context,
            "asks" => asks,
-           "ui_blocks" => ui_blocks,
            "activated" => activated
          } = wire
        )
        when is_binary(instance_id) and count?(seq) and is_list(messages) and
-              is_boolean(persisting) and is_list(asks) and is_list(ui_blocks) do
+              is_boolean(persisting) and is_list(asks) do
     older = Map.fetch!(wire, "older")
     true = count?(older)
 
@@ -351,7 +348,6 @@ defmodule Helyx.Client.Wire.Decode do
       usage: totals(usage),
       context: context(context),
       asks: Enum.map(asks, &ask/1),
-      ui_blocks: Enum.map(ui_blocks, &UIBlocks.shown!/1),
       activated: activated!(activated)
     }
   end

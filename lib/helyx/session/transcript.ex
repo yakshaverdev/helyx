@@ -22,8 +22,7 @@ defmodule Helyx.Session.Transcript do
     end
   end
 
-  @spec open_call?([Message.t()], [Message.block()] | nil, String.t()) :: boolean()
-  def open_call?(transcript, partial, call_id) do
+  defp open_call?(transcript, partial, call_id) do
     Enum.any?(partial || [], &match?(%Message.ToolCall{id: ^call_id}, &1)) or
       Enum.any?(open_calls(transcript), &(&1.id == call_id))
   end
