@@ -743,7 +743,12 @@ defmodule CodingAgent.ServeTest do
     reply["result"]
   end
 
-  defp free, do: wait_until(fn -> Process.whereis(Serve) == nil end)
+  defp free do
+    wait_until(fn ->
+      Process.whereis(Serve) == nil and Process.whereis(Helyx.Core.Store) == nil
+    end)
+  end
+
   defp mode(path), do: File.stat!(path).mode &&& 0o777
 
   defp ready(file) do
@@ -790,7 +795,7 @@ defmodule CodingAgent.ServeTest do
     others = for pid <- links, is_pid(pid), pid not in [core, supervisor], do: pid
 
     %{
-      {Helyx.Hub.Server, :init, 1} => [hub],
+      {:supervisor, Helyx.Hub, 1} => [hub],
       {:supervisor, Supervisor.Default, 1} => [aux],
       {:supervisor, Helyx.Transport.WebSocket.Supervisor, 1} => [transport]
     } = Enum.group_by(others, &elem(Process.info(&1, :dictionary), 1)[:"$initial_call"])

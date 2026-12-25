@@ -3,8 +3,6 @@ defmodule Helyx.Test.HubWake do
   # Helpers of the wake-up tests of `Helyx.Hub` (decision 12): a Core with a
   # data folder, a Hub sharing Core's `Helyx.Store` via `Helyx.DB`, and a transport.
 
-  import ExUnit.Assertions
-
   alias Helyx.Hub
   alias Helyx.Test.WireClient, as: Client
   alias Helyx.Transport.WebSocket
@@ -65,47 +63,28 @@ defmodule Helyx.Test.HubWake do
     id
   end
 
-  # Runs `fun` on the state in the Hub process and gives its answer. The
-  # answer comes before the reply of the system call, from the same sender.
-  def in_hub(hub, fun) do
-    test = self()
-
-    :sys.replace_state(hub, fn state ->
-      send(test, {:in_hub, fun.(state)})
-      state
-    end)
-
-    assert_received {:in_hub, answer}
-    answer
-  end
-
   def row(hub, id) do
-    in_hub(hub, fn s ->
-      case Helyx.Hub.Store.SQLite.schedule(s.db, id) do
-        {:ok, row} -> row
-        {:error, :not_found} -> nil
-      end
-    end)
+    case Helyx.Hub.Store.SQLite.schedule(Hub.config!(hub).db, id) do
+      {:ok, row} -> row
+      {:error, :not_found} -> nil
+    end
   end
 
   def set(hub, id, columns) do
     sets = Enum.map_join(columns, ", ", fn {key, value} -> "#{key} = #{value}" end)
 
     :ok =
-      in_hub(
-        hub,
-        &Helyx.Store.execute(&1.db, "UPDATE schedules SET #{sets} WHERE id = '#{id}'")
-      )
+      Helyx.Store.execute(Hub.config!(hub).db, "UPDATE schedules SET #{sets} WHERE id = '#{id}'")
   end
 
-  def poll(hub), do: send(hub, :wake_poll)
+  def poll(hub), do: Helyx.Hub.Wake.poll_now(Hub.wake(hub))
 
   def wait_row(hub, id, check) do
     Helyx.Test.Events.wait_until(fn -> check.(row(hub, id)) end)
     row(hub, id)
   end
 
-  def idle?(hub), do: in_hub(hub, &(map_size(&1.wake.tasks) == 0))
+  def idle?(hub), do: Helyx.Hub.Wake.idle?(Hub.wake(hub))
 
   # The user messages of a session with a product origin.
   def woken(core, session_id) do

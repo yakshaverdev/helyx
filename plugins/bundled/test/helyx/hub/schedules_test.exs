@@ -133,13 +133,11 @@ defmodule Helyx.Hub.SchedulesTest do
     assert id2 == second.id
   end
 
-  test "an exit of the Hub call of a list or a delete is a timeout", context do
-    {:ok, config} = Hub.call(context.hub, :authority)
-    arg = Map.put(config, :hub, context.hub)
+  test "a stopped Hub returns :timeout on schedule list and delete", context do
     :ok = stop_supervised(Helyx.Transport.WebSocket)
     :ok = stop_supervised(:hub)
 
-    assert Helyx.Hub.Api.schedules(arg, nil) == {:error, :timeout}
-    assert Helyx.Hub.Api.delete_schedule(arg, @missing) == {:error, :timeout}
+    assert Hub.schedules(context.hub, nil) == {:error, :timeout}
+    assert Hub.delete_schedule(context.hub, @missing) == {:error, :timeout}
   end
 end

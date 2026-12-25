@@ -1,13 +1,15 @@
 defmodule Helyx.Hub.Subscriptions do
   @moduledoc false
 
+  alias Helyx.Hub
   alias Helyx.Hub.Store.SQLite
+  alias Helyx.Hub.Wake
 
   @per_session 16
   @max_total 256
 
-  def handle({:subscription_create, session_id, fields}, deadline, %{db: db}) do
-    with :ok <- session_exists(db, session_id) do
+  def create(config, session_id, fields, until \\ :infinity) do
+    with :ok <- session_exists(config.db, session_id) do
       row = %{
         id: Helyx.Hub.Schedules.new_id(),
         session_id: session_id,
@@ -19,23 +21,27 @@ defmodule Helyx.Hub.Subscriptions do
         last_outcome: nil
       }
 
-      with :ok <- SQLite.put_subscription(db, row, @per_session, @max_total, deadline),
+      with :ok <-
+             SQLite.put_subscription(
+               config.db,
+               row,
+               @per_session,
+               @max_total,
+               Hub.deadline(until)
+             ),
            do: {:ok, Map.put(row, :pending, false)}
     end
   end
 
-  def handle({:subscription_list, nil}, _deadline, %{db: db}),
-    do: SQLite.subscriptions(db, nil)
+  def list(config, nil), do: SQLite.subscriptions(config.db, nil)
 
-  def handle({:subscription_list, session_id}, _deadline, %{db: db}) do
-    with :ok <- session_exists(db, session_id), do: SQLite.subscriptions(db, session_id)
+  def list(config, session_id) do
+    with :ok <- session_exists(config.db, session_id),
+         do: SQLite.subscriptions(config.db, session_id)
   end
 
-  def handle({:subscription_delete, id}, deadline, %{db: db}) do
-    case SQLite.delete_subscription(db, id, deadline) do
-      {:error, :not_found} -> {:error, :unknown_subscription}
-      other -> other
-    end
+  def delete(config, id, until \\ :infinity) do
+    Wake.delete(config.hub, :subscription, id, until)
   end
 
   defp session_exists(db, session_id) do

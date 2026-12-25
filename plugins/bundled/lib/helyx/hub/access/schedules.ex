@@ -1,31 +1,26 @@
 defmodule Helyx.Hub.Access.Schedules do
   @moduledoc false
 
-  alias Helyx.Hub
-  alias Helyx.Hub.{Params, Schedules}
+  alias Helyx.Hub.{Access, Params, Schedules}
 
-  def create(arg, {id, fields}) do
-    case call(arg, id, fields) do
+  def create(config, {id, fields}, until \\ :infinity) do
+    case Schedules.create(config, id, fields, until) do
       {:ok, schedule} -> {:ok, %{"schedule" => wire(Schedules.view(schedule))}}
-      other -> Helyx.Hub.Access.error(other)
+      other -> Access.error(other)
     end
   end
 
-  def list(arg, id) do
-    case rows(arg, id) do
+  def list(config, id) do
+    case Schedules.list(config, id) do
       {:ok, rows} -> {:ok, %{"schedules" => Enum.map(rows, &wire(Schedules.view(&1)))}}
-      other -> Helyx.Hub.Access.error(other)
+      other -> Access.error(other)
     end
   end
 
-  def rows(arg, id) do
-    Hub.call(arg.hub, {:schedule_list, id}, Map.get(arg, :until, :infinity))
-  end
-
-  def schedule(arg, params) do
+  def schedule(config, params) do
     case Params.check("hub.schedules.create", params) do
       {:ok, {id, fields}} ->
-        case call(arg, id, fields) do
+        case Schedules.create(config, id, fields) do
           {:ok, row} -> {:ok, Schedules.view(row)}
           other -> other
         end
@@ -35,9 +30,5 @@ defmodule Helyx.Hub.Access.Schedules do
     end
   end
 
-  defp call(arg, id, fields) do
-    Hub.call(arg.hub, {:schedule_create, id, fields}, Map.get(arg, :until, :infinity))
-  end
-
-  defp wire(schedule), do: Helyx.Hub.Access.wire(schedule)
+  defp wire(schedule), do: Access.wire(schedule)
 end

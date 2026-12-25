@@ -2,7 +2,7 @@ defmodule Helyx.Hub.WebhookTest do
   # Event subscription webhook endpoint (`docs/features/hub.md`, decisions 12 & 17).
   use ExUnit.Case, async: true
 
-  import Helyx.Test.HubWake, only: [serve: 1, in_hub: 2, poll: 1, idle?: 1, woken: 2]
+  import Helyx.Test.HubWake, only: [serve: 1, poll: 1, idle?: 1, woken: 2]
 
   alias Helyx.Hub
   alias Helyx.Hub.Schedules
@@ -77,12 +77,10 @@ defmodule Helyx.Hub.WebhookTest do
       "SELECT id, delivery_id, next_try_at, last_outcome FROM schedules " <>
         "WHERE subscription_id = ?1 ORDER BY created_at, id"
 
-    in_hub(context.hub, fn state ->
-      {:ok, rows} = Query.all(state.db, sql, [subscription.id])
+    {:ok, rows} = Query.all(Helyx.Core.store(context.core), sql, [subscription.id])
 
-      Enum.map(rows, fn [id, delivery_id, next_try_at, last_outcome] ->
-        %{id: id, delivery_id: delivery_id, next_try_at: next_try_at, last_outcome: last_outcome}
-      end)
+    Enum.map(rows, fn [id, delivery_id, next_try_at, last_outcome] ->
+      %{id: id, delivery_id: delivery_id, next_try_at: next_try_at, last_outcome: last_outcome}
     end)
   end
 
@@ -113,20 +111,23 @@ defmodule Helyx.Hub.WebhookTest do
     )
   end
 
-  # Counts the HMAC calls of the Hub process, and no other.
-  defp trace_hmacs(hub) do
-    :erlang.trace_pattern({:crypto, :mac, 4}, true, [:global])
-    :erlang.trace(hub, true, [:call])
+  # Counts webhook HMAC signature checks for bodies carrying this test's unique tag.
+  defp trace_hmacs do
+    Code.ensure_loaded!(Helyx.Hub.Webhook)
 
-    on_exit(fn ->
-      if Process.alive?(hub), do: :erlang.trace(hub, false, [:call])
-      :erlang.trace_pattern({:crypto, :mac, 4}, false, [:global])
-    end)
+    session =
+      :trace.session_create(:"webhook_hmac_#{System.unique_integer([:positive])}", self(), [])
+
+    assert 1 = :trace.function(session, {Helyx.Hub.Webhook, :signed, 3}, true, [:local])
+    :trace.process(session, :all, true, [:call])
+    on_exit(fn -> :trace.session_destroy(session) end)
   end
 
-  defp hmacs do
+  defp hmacs(tag) do
     receive do
-      {:trace, _pid, :call, {:crypto, :mac, _args}} -> 1 + hmacs()
+      {:trace, _pid, :call, {Helyx.Hub.Webhook, :signed, [_secret, body, _sig]}}
+      when is_binary(body) ->
+        if(String.contains?(body, tag), do: 1, else: 0) + hmacs(tag)
     after
       100 -> 0
     end
@@ -135,32 +136,33 @@ defmodule Helyx.Hub.WebhookTest do
   test "refusals answer 404, compute one HMAC per Hub check, and enqueue no delivery", context do
     context = serve(context)
     {_session, subscription, %{secret: secret, path: path}} = subscribed(context)
-    trace_hmacs(context.hub)
-    body = "{}"
+    trace_hmacs()
+    tag = "t#{System.unique_integer([:positive])}"
+    body = ~s({"tag":"#{tag}"})
     sig = [{"x-hub-signature-256", sign(secret, body)}]
 
-    assert hmacs() == 0
+    assert hmacs(tag) == 0
 
     for {label, req_path, req_body, headers} <- [
           {"unknown id", "/hooks/AAAAAAAAAAAA", body, sig},
           {"wrong secret", path, body, [{"x-hub-signature-256", sign("wrong", body)}]},
           {"missing header", path, body, []},
-          {"wrong body", path, "other", sig}
+          {"wrong body", path, "other-" <> tag, sig}
         ] do
       assert post(context, req_path, req_body, headers).status == 404, label
-      assert hmacs() == 1, label
+      assert hmacs(tag) == 1, label
     end
 
     # Path IDs over 64 bytes stop at the transport boundary before Hub.
     assert post(context, "/hooks/" <> String.duplicate("a", 65), body).status == 404
-    assert hmacs() == 0
+    assert hmacs(tag) == 0
     refute sub_row(context).pending
 
     # Unsubscribing an active subscription turns its signed endpoint into 404 + 1 HMAC.
     {_s2, active_sub, %{secret: s2_secret, path: s2_path}} = subscribed(context)
     :ok = Hub.unsubscribe(context.hub, active_sub.id)
     assert post_signed(context, s2_path, s2_secret, body).status == 404
-    assert hmacs() == 1
+    assert hmacs(tag) == 1
 
     # Refused subscriptions also answer 404 and still compute one HMAC for timing parity.
     sql_exec(
@@ -169,7 +171,7 @@ defmodule Helyx.Hub.WebhookTest do
     )
 
     assert post_signed(context, path, secret, body).status == 404
-    assert hmacs() == 1
+    assert hmacs(tag) == 1
   end
 
   test "enforces payload size, rendered prompt size, and UTF-8 bounds", context do

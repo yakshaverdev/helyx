@@ -4,7 +4,6 @@ defmodule Helyx.Hub.WakeTest do
   import Helyx.Test.HubWake
 
   alias Helyx.{Hub, Session, Sessions}
-  alias Helyx.Hub.Live
   alias Helyx.Message.ToolCall
   alias Helyx.Provider.Fake
   alias Helyx.Test.Events
@@ -94,7 +93,7 @@ defmodule Helyx.Hub.WakeTest do
     %{"ok" => true} = ws(socket, "stop", %{"session" => resumed})
     deliver(context, due(context, resumed, %{"prompt" => String.duplicate("é", 600)}))
     assert Session.pid(%Session{id: resumed, core: context.core})
-    assert in_hub(context.hub, &Live.running?(&1, resumed))
+    assert Helyx.Hub.RecordFeed.running?(Hub.record_feed(context.hub), resumed)
     {:ok, record} = Helyx.Hub.Store.SQLite.record(Helyx.Core.store(context.core), resumed)
     assert record.prompt == String.duplicate("é", 512)
 
@@ -139,31 +138,32 @@ defmodule Helyx.Hub.WakeTest do
        context do
     sid = start_session(context).id
     hub = context.hub
+    db = Hub.config!(hub).db
 
     stale = row(hub, due(context, sid))
     shifted = %{stale | next_try_at: stale.next_try_at + 1}
-    assert Hub.call(hub, {:wake_decide, shifted}) == {:error, :stale}
+    assert Helyx.Hub.Delivery.decide(db, shifted) == {:error, :stale}
     assert row(hub, stale.id) == stale
 
     missed_id = due(context, sid, %{"every" => 300})
     set(hub, missed_id, due_at: now() - 3_600, next_try_at: now() + 150)
     missed = row(hub, missed_id)
-    assert Hub.call(hub, {:wake_decide, missed}) == {:error, :missed}
+    assert Helyx.Hub.Delivery.decide(db, missed) == {:error, :missed}
     assert %{last_outcome: "missed", run: 1, at: next} = row(hub, missed_id)
     assert next > missed.at and woken(context.core, sid) == []
 
     # Post-decide retry and refusal write against the post-decide row (`run + 1`).
     r1 = row(hub, due(context, sid))
-    :ok = Hub.call(hub, {:wake_decide, r1})
+    :ok = Helyx.Hub.Delivery.decide(db, r1)
     assert %{run: run1, last_outcome: "unconfirmed"} = row(hub, r1.id)
     assert run1 == r1.run + 1
-    :ok = Hub.call(hub, {:wake_outcome, r1, :back})
+    :ok = Helyx.Hub.Delivery.answered(db, r1, :back)
     assert %{run: back, next_try_at: retry_at} = row(hub, r1.id)
     assert back == r1.run and retry_at > now()
 
     r2 = row(hub, due(context, sid))
-    :ok = Hub.call(hub, {:wake_decide, r2})
-    :ok = Hub.call(hub, {:wake_outcome, r2, :refused})
+    :ok = Helyx.Hub.Delivery.decide(db, r2)
+    :ok = Helyx.Hub.Delivery.answered(db, r2, :refused)
     ref_row = row(hub, r2.id)
     assert %{last_outcome: "refused", next_try_at: nil, delivery_id: nil} = ref_row
     assert ref_row.run == r2.run + 1

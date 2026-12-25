@@ -1,15 +1,17 @@
 defmodule Helyx.Hub.Schedules do
   @moduledoc false
 
+  alias Helyx.Hub
   alias Helyx.Hub.Store.SQLite
+  alias Helyx.Hub.Wake
 
   @per_session 16
   @max_total 256
   @tz_db Tz.TimeZoneDatabase
   @max_timezone_bytes 64
 
-  def handle({:schedule_create, session_id, fields}, deadline, %{db: db}) do
-    with :ok <- session_exists(db, session_id) do
+  def create(config, session_id, fields, until \\ :infinity) do
+    with :ok <- session_exists(config.db, session_id) do
       row = %{
         id: new_id(),
         session_id: session_id,
@@ -29,21 +31,20 @@ defmodule Helyx.Hub.Schedules do
         subscription_id: nil
       }
 
-      with :ok <- SQLite.put_schedule(db, row, @per_session, @max_total, deadline), do: {:ok, row}
+      with :ok <-
+             SQLite.put_schedule(config.db, row, @per_session, @max_total, Hub.deadline(until)),
+           do: {:ok, row}
     end
   end
 
-  def handle({:schedule_list, nil}, _deadline, %{db: db}), do: SQLite.schedules(db, nil)
+  def list(config, nil), do: SQLite.schedules(config.db, nil)
 
-  def handle({:schedule_list, session_id}, _deadline, %{db: db}) do
-    with :ok <- session_exists(db, session_id), do: SQLite.schedules(db, session_id)
+  def list(config, session_id) do
+    with :ok <- session_exists(config.db, session_id), do: SQLite.schedules(config.db, session_id)
   end
 
-  def handle({:schedule_delete, id}, deadline, %{db: db}) do
-    case SQLite.delete_schedule(db, id, deadline) do
-      {:error, :not_found} -> {:error, :unknown_schedule}
-      other -> other
-    end
+  def delete(config, id, until \\ :infinity) do
+    Wake.delete(config.hub, :schedule, id, until)
   end
 
   defp session_exists(db, session_id) do

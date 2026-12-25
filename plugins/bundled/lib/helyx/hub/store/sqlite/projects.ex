@@ -44,7 +44,8 @@ defmodule Helyx.Hub.Store.SQLite.Projects do
     transaction(db, deadline, fn conn ->
       with :ok <- name_free(conn, project_id, changes),
            :ok <- run(conn, sql, [project_id | values]),
-           do: changed(conn)
+           :ok <- changed(conn),
+           do: project(conn, project_id)
     end)
   end
 

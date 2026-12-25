@@ -32,7 +32,7 @@ defmodule Helyx.Hub.ApiTest do
       Hub.start_session(ctx.hub, cwd: ctx.dir, model: "fake/echo", thread_of: parent_id)
 
     assert {:ok, %{parent: {^parent_id, "thread"}}} =
-             Hub.call(ctx.hub, {:record_get, thread_id})
+             Helyx.Hub.Records.get(Hub.config!(ctx.hub), thread_id)
 
     :ok = Helyx.Sessions.stop(parent)
     :ok = Helyx.Sessions.stop(thread)

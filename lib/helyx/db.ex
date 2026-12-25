@@ -129,9 +129,16 @@ defmodule Helyx.DB do
   end
 
   defp call_writer(store, deadline, fun) do
-    GenServer.call(store, {:db_transaction, deadline, fun}, :infinity)
+    timeout =
+      case deadline do
+        :infinity -> :infinity
+        ms -> max(ms - System.monotonic_time(:millisecond) + 1_000, 1_000)
+      end
+
+    GenServer.call(store, {:db_transaction, deadline, fun}, timeout)
   catch
     :exit, {:calling_self, _} = reason -> exit(reason)
+    :exit, {:timeout, _} -> {:error, :timeout}
     :exit, _reason -> {:error, :failed}
   end
 

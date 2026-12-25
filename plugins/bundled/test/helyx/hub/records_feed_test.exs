@@ -53,7 +53,7 @@ defmodule Helyx.Hub.RecordsFeedTest do
   defp hub_opts(context, opts),
     do: [core: context.core, server_token: fn -> @server_token end] ++ opts
 
-  defp hub_state(hub), do: :sys.get_state(hub)
+  defp hub_state(hub), do: :sys.get_state(Hub.record_feed(hub))
   defp open(port), do: Client.open(port, @server_token)
   defp req(socket, op, params), do: Client.request(socket, "r", op, params)
   defp ok!(socket, op, params), do: %{"ok" => true} = req(socket, op, params)
@@ -77,7 +77,7 @@ defmodule Helyx.Hub.RecordsFeedTest do
     {records, more}
   end
 
-  defp poll(hub), do: send(hub, :wake_poll)
+  defp poll(hub), do: RecordFeed.repair(Hub.record_feed(hub))
   defp ids(records), do: Enum.map(records, & &1["session"])
 
   defp next_change(socket) do
@@ -153,13 +153,14 @@ defmodule Helyx.Hub.RecordsFeedTest do
   end
 
   defp with_dropped_feed(hub, fun) do
-    :ok = :sys.suspend(hub)
+    feed = Hub.record_feed(hub)
+    :ok = :sys.suspend(feed)
 
     try do
-      for _ <- 1..Helyx.Sessions.max_feed_queue(), do: send(hub, :filler)
+      for _ <- 1..Helyx.Sessions.max_feed_queue(), do: send(feed, :filler)
       fun.()
     after
-      :ok = :sys.resume(hub)
+      :ok = :sys.resume(feed)
     end
   end
 
@@ -330,7 +331,7 @@ defmodule Helyx.Hub.RecordsFeedTest do
       )
 
     _schedule = HubWake.due(context, session.id)
-    poll(context.hub)
+    HubWake.poll(context.hub)
     _ = wait_record(feed, session.id, &(&1["prompt"] == "wake up"))
   end
 
@@ -347,6 +348,14 @@ defmodule Helyx.Hub.RecordsFeedTest do
 
     assert %{"result" => %{"record" => %{"status" => "waiting"}}} =
              req(owner, "hub.records.get", %{"session" => session.id})
+
+    # Killing only RecordFeed (while Hub supervisor stays up) still emits records_end.
+    old_feed = Hub.record_feed(context.hub)
+    Process.exit(old_feed, :kill)
+    assert {:frame, %{"type" => "records_end"}} = Client.recv(owner)
+    Events.wait_until(fn -> Hub.record_feed(context.hub) != old_feed end)
+    Events.wait_until(fn -> Live.status(hub_state(context.hub), session.id) == "waiting" end)
+    {_resub, false} = subscribe(owner)
 
     stop_supervised!(:hub)
     assert {:frame, %{"type" => "records_end"}} = Client.recv(owner)
@@ -469,7 +478,7 @@ defmodule Helyx.Hub.RecordsFeedTest do
       data: %{ask_id: "a1"}
     }
 
-    send(context.hub, {:helyx_feed, self(), event})
+    send(Hub.record_feed(context.hub), {:helyx_feed, self(), event})
     refute ask_open?(hub_state(context.hub), missing, "a1")
 
     owner = open(context.port)
@@ -493,7 +502,7 @@ defmodule Helyx.Hub.RecordsFeedTest do
       asks: []
     }
 
-    send(context.hub, {:helyx_feed, old_pid, old})
+    send(Hub.record_feed(context.hub), {:helyx_feed, old_pid, old})
 
     state = hub_state(context.hub)
     assert live_pid(context.hub, id) == new_pid
