@@ -35,7 +35,7 @@ track_tmp() {
 # Workspace path apps live in each worktree and must never be cached.
 is_workspace_app() {
   case "$1" in
-    helyx|helyx_plugins|helyx_tui|coding_agent) return 0 ;;
+    helyx|helyx_plugins|coding_agent) return 0 ;;
     *) return 1 ;;
   esac
 }

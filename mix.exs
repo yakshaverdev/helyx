@@ -2,7 +2,7 @@ defmodule Helyx.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/yakshaverdev/helyx"
-  @project_order [".", "plugins/bundled", "plugins/tui", "apps/coding_agent"]
+  @project_order [".", "plugins/bundled", "apps/coding_agent"]
 
   def project do
     [
@@ -61,7 +61,7 @@ defmodule Helyx.MixProject do
   # Scoped, machine-locked local gate: checks only Mix projects affected by
   # changes since merge-base with origin/master (or explicit args), compiles
   # downstream dependents without running their tests, runs Credo on changed
-  # Elixir files, and skips Dialyzer (CI runs all 7 required jobs in ~2m40s).
+  # Elixir files, and skips Dialyzer (CI runs all 6 required jobs in ~2m40s).
   # Pass `--all` or explicit project paths to override git-diff detection.
   defp precommit(args) do
     plan = build_plan(args)
@@ -73,7 +73,7 @@ defmodule Helyx.MixProject do
     end
   end
 
-  # Full 4-project local gate including Credo and Dialyzer. Acquires the same
+  # Full 3-project local gate including Credo and Dialyzer. Acquires the same
   # machine lock, runs tests sequentially per project so ExUnit never starves
   # timers, and runs Dialyzer afterwards with bounded concurrency.
   defp precommit_full(args) do
@@ -379,13 +379,13 @@ defmodule Helyx.MixProject do
   defp apply_segments([first | _], _file, plan) when first in ["mix.exs", "mix.lock", "lib"] do
     plan
     |> add_test(".")
-    |> add_compile(["plugins/bundled", "plugins/tui", "apps/coding_agent"])
+    |> add_compile(["plugins/bundled", "apps/coding_agent"])
   end
 
   defp apply_segments(["test", "support", "shared" | _], _file, plan) do
     plan
     |> add_test(".")
-    |> add_compile(["plugins/bundled", "plugins/tui", "apps/coding_agent"])
+    |> add_compile(["plugins/bundled", "apps/coding_agent"])
   end
 
   defp apply_segments(["test", "fixtures", "wire" | _], _file, plan) do
@@ -395,7 +395,6 @@ defmodule Helyx.MixProject do
       "apps/coding_agent",
       "test/coding_agent/transport/web_socket_fixtures_test.exs"
     )
-    |> add_targeted("plugins/tui", "test/helyx/tui/wire_folds_test.exs")
   end
 
   defp apply_segments(["test" | _], file, plan) do
@@ -408,7 +407,7 @@ defmodule Helyx.MixProject do
        when seg in ["mix.exs", "mix.lock", "lib", "priv", "c_src"] do
     plan
     |> add_test("plugins/bundled")
-    |> add_compile(["plugins/tui", "apps/coding_agent"])
+    |> add_compile(["apps/coding_agent"])
     |> maybe_add_integration_for_lib("plugins/bundled", file)
   end
 
@@ -416,26 +415,13 @@ defmodule Helyx.MixProject do
        when name in ["wire_client.ex", "wire_fixtures.ex"] do
     plan
     |> add_test("plugins/bundled")
-    |> add_compile(["plugins/tui", "apps/coding_agent"])
+    |> add_compile(["apps/coding_agent"])
   end
 
   defp apply_segments(["plugins", "bundled", "test" | rest], _file, plan) do
     plan
     |> add_test("plugins/bundled")
     |> maybe_add_integration_test("plugins/bundled", Path.join(["test" | rest]))
-  end
-
-  defp apply_segments(["plugins", "tui", seg | _], _file, plan)
-       when seg in ["mix.exs", "mix.lock", "lib"] do
-    plan
-    |> add_test("plugins/tui")
-    |> add_compile(["apps/coding_agent"])
-  end
-
-  defp apply_segments(["plugins", "tui", "test" | rest], _file, plan) do
-    plan
-    |> add_test("plugins/tui")
-    |> maybe_add_integration_test("plugins/tui", Path.join(["test" | rest]))
   end
 
   defp apply_segments(["apps", "coding_agent", seg | _], file, plan)

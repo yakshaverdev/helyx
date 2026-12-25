@@ -3,7 +3,7 @@ defmodule CodingAgent.Attach do
   The client side of `helyx serve`: finds the server of a data folder by its
   server file and its lock, or waits for one that the launcher or this VM
   starts, and connects to it over the wire (`Helyx.Client.Wire`). The rules
-  are in `docs/features/tui-attach.md`.
+  are in `docs/features/serve.md`.
   """
 
   import Bitwise
@@ -41,8 +41,8 @@ defmodule CodingAgent.Attach do
   Starts `helyx serve` for the data folder `dir` in the background with
   the launcher at the path `launcher`, then connects to it as
   `connect/1` does while a server starts; until the server takes the lock,
-  a free lock means that it is starting too
-  (`docs/features/tui-attach.md`, decision 10). The server runs in a
+  a free lock means that it is starting too (`docs/features/serve.md`,
+  "Client discovery and auto-start"). The server runs in a
   session of its own, so no signal of the terminal reaches it, with stdin
   on `/dev/null` and its output added to `<dir>/server.log`, which must be
   a regular file or not there. Returns `{:ok, socket, reader}` or `{:error, text}`.
@@ -62,12 +62,10 @@ defmodule CodingAgent.Attach do
   Starts `helyx serve` for the data folder `dir` in this VM, with the
   default model `model` and a port of the loopback that the OS picks
   (`CodingAgent.Serve.start/2`), when no launcher is set, as for `mix
-  helyx` (`docs/features/tui-attach.md`, decision 12). It connects to it
-  as `start/2` does, then calls `fun` with `{:ok, socket, ws}` or `{:error,
-  text}`, and stops the server when `fun` returns: `fun` runs the TUI. Neither
-  the line of the address nor the log goes to the terminal, which the TUI
-  owns: the log of the VM goes to `<dir>/tui.log` until the server stops
-  (`CodingAgent.LogFile.run/2`). Returns the result of `fun`.
+  helyx` (`docs/features/serve.md`, "Client discovery and auto-start"). It
+  connects to it as `start/2` does, then calls `fun` with `{:ok, socket, ws}`
+  or `{:error, text}`, and stops the server when `fun` returns. Returns the
+  result of `fun`.
   """
   @spec serve(
           Path.t(),

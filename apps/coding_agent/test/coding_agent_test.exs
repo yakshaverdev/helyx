@@ -1,5 +1,5 @@
 defmodule CodingAgentTest do
-  # The TUI needs a terminal, so the test drives the same wiring headless.
+  # Exercises CodingAgent plugin wiring and error formatting.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -41,7 +41,6 @@ defmodule CodingAgentTest do
       {:invalid_cwd, "the directory is not UTF-8 or holds a NUL byte"},
       {{:tool_unavailable, "bash", "perl not found"},
        "the bash tool is not available: perl not found"},
-      {{:terminal_init_failed, "no tty"}, "the terminal did not start: no tty"},
       {{:invalid_model_ref, "x"}, "the model ref is not valid; use provider/model"},
       {{:unknown_provider, "nope"}, ~s(no provider has the id "nope")},
       {{:invalid_option, :model}, "the model ref is not valid; use provider/model"},

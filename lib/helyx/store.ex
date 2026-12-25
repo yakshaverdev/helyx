@@ -279,14 +279,14 @@ defmodule Helyx.Store do
   least one message), newest first by `(updated_at DESC, id DESC)`.
   """
   @spec list_saved(
-          GenServer.server(),
+          server_or_db(),
           Path.t() | :all,
           pos_integer(),
           {integer(), String.t()} | nil
         ) ::
           {:ok, [Summary.t()], String.t() | nil} | {:error, term()}
-  def list_saved(store, scope, limit, cursor \\ nil) do
-    DB.read(store, &do_list_saved(&1, scope, limit, cursor))
+  def list_saved(store_or_db, scope, limit, cursor \\ nil) do
+    DB.read(store_or_db, &do_list_saved(&1, scope, limit, cursor))
   end
 
   @doc "Lists decoded entries ordered by `seq ASC`, optionally filtered by `:session_id`."

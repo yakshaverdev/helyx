@@ -13,7 +13,7 @@
         extra: [
           # Test exception fixtures are named for the message they produce.
           {Credo.Check.Consistency.ExceptionNames,
-           files: %{excluded: ["test/", "plugins/bundled/test/", "plugins/tui/test/"]}}
+           files: %{excluded: ["test/", "plugins/bundled/test/"]}}
         ],
         disabled: [
           # In Helyx.Core the alias for Helyx.Core.Plugins would expand inside

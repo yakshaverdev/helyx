@@ -326,7 +326,7 @@ defmodule CodingAgent.ServeTest do
     end)
   end
 
-  # Cited in docs/features/tui-attach.md:111.
+  # Cited in docs/features/serve.md (decision 5).
   test "a second start takes the lock when its holder lets it go, and serves",
        %{sessions: sessions, server_file: file} do
     with_lock(sessions, fn lock ->

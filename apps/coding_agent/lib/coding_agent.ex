@@ -1,15 +1,14 @@
 defmodule CodingAgent do
   @moduledoc """
-  The terminal coding agent: the TUI and print mode, both clients of the
-  server of the data folder over the wire. `attach/3` runs the TUI
-  (`docs/features/tui-attach.md`) and `print/3` runs one prompt
-  (`docs/features/print-mode.md`). Started by `CodingAgent.CLI`, from the
-  `helyx` release or `mix helyx`. The server is `CodingAgent.Serve`.
+  The coding agent product: `CodingAgent.Serve` runs the headless server
+  (`docs/features/serve.md`), `print/3` runs one prompt over the wire
+  (`docs/features/print-mode.md`), and `CodingAgent.CLI` dispatches the
+  `helyx` release and `mix helyx` commands.
   """
 
+  alias CodingAgent.SessionList
   alias Helyx.Client.Wire
   alias Helyx.Client.Wire.Connection
-  alias Helyx.TUI.Link
 
   require Wire
 
@@ -148,140 +147,32 @@ defmodule CodingAgent do
   defp directory(cwd), do: {:error, {:not_a_directory, cwd}}
 
   @doc """
-  Runs the TUI over the wire until the user quits
-  (`docs/features/tui-attach.md`, decisions 8 and 9). `socket` and `ws` are
-  from `CodingAgent.Attach.connect/1`, which the caller owns and gives to
-  the connection (`Helyx.Client.Wire.Connection`); the TUI takes the connection
-  and ends it at its quit. The options are `:cwd`, `:resume`, and `:model`
-  as for `print/3` with no `:prompt`; `:model` is optional: with none, a new
-  session gets the default model of the server; `resume: id` takes no
-  `:cwd`; and `resume: :reattach` resumes the newest session of `:cwd`, or
-  starts one (decision 16). `:held` is the result of the log hold of
-  `CodingAgent.LogFile.run/2`. The session runs on after the quit, which
-  aborts nothing. After a lost connection the TUI connects again and
-  subscribes with `after` (decision 11). Returns `{:error, reason}` as
-  `print/3` does, with the errors of the wire.
-  """
-  @spec attach(:gen_tcp.socket(), term(), keyword()) :: :ok | {:error, term()}
-  def attach(socket, ws, opts) do
-    {:ok, conn, ref} = Connection.open(socket, ws)
-
-    try do
-      with {:ok, id, cwd, resumed} <- loading(fn -> open_remote(conn, opts) end) do
-        dir = Keyword.fetch!(opts, :sessions_dir)
-
-        Helyx.TUI.run(
-          session: %Link{conn: conn, id: id},
-          resumed: resumed,
-          cwd: cwd,
-          reconnect: reconnect(dir),
-          notices: notices(Keyword.fetch!(opts, :held))
-        )
-      end
-    after
-      Process.exit(conn, :kill)
-      Process.demonitor(ref, [:flush])
-    end
-  end
-
-  @loading_ms 500
-
-  defp loading(open) do
-    {:ok, notice} =
-      :timer.apply_after(@loading_ms, IO, :puts, [:stderr, "helyx: loading the session..."])
-
-    try do
-      open.()
-    after
-      :timer.cancel(notice)
-    end
-  end
-
-  defp notices(:ok), do: []
-  defp notices({:error, notice}), do: [notice]
-
-  defp reconnect(dir) do
-    fn ->
-      with :none <- CodingAgent.Attach.connect(dir),
-           do: {:error, "no server runs for #{dir}"}
-    end
-  end
-
-  defp open_remote(conn, opts) do
-    case Keyword.get(opts, :resume, false) do
-      id when is_binary(id) ->
-        with {:ok, id} <- Connection.resume(conn, id: id),
-             {:ok, cwd} <- session_cwd(conn, id),
-             {:ok, cwd} <- resume_folder(cwd),
-             do: {:ok, id, cwd, true}
-
-      resume ->
-        with {:ok, cwd} <- folder(opts[:cwd]),
-             {:ok, id, resumed} <- start_or_resume(conn, resume, opts),
-             do: {:ok, id, cwd, resumed}
-    end
-  end
-
-  defp resume_folder(nil), do: {:ok, nil}
-  defp resume_folder(cwd), do: folder(cwd)
-
-  defp folder(nil), do: {:error, :no_cwd}
-
-  defp folder(cwd) when is_binary(cwd) do
-    if String.valid?(cwd) and not String.contains?(cwd, <<0>>),
-      do: directory(cwd),
-      else: {:error, :invalid_cwd}
-  end
-
-  defp folder(_cwd), do: {:error, :invalid_cwd}
-
-  defp start_or_resume(conn, false, opts) do
-    with {:ok, id} <- Connection.start(conn, Keyword.take(opts, [:cwd, :model])),
-         do: {:ok, id, false}
-  end
-
-  defp start_or_resume(conn, true, opts) do
-    with {:ok, id} <- Connection.resume(conn, cwd: opts[:cwd]), do: {:ok, id, true}
-  end
-
-  defp start_or_resume(conn, :reattach, opts) do
-    case start_or_resume(conn, true, opts) do
-      {:error, :not_found} -> start_or_resume(conn, false, opts)
-      {:error, {_code, _text} = reason} -> {:error, {:reattach, reason}}
-      result -> result
-    end
-  end
-
-  @doc """
   Returns the one line that tells the user about an error of a command. A
-  session that ended while the TUI ran (`{:session_down, reason}`) gives
-  its sentence; any other error is a failed start, and its sentence comes
-  after `could not start the agent: `; `{:not_a_directory, cwd}`,
-  `{:attach, text}`, and `{:connection_down, reason}` are whole lines with
-  no prefix. The errors of the wire are texts of `Helyx.Client.Wire`, and
-  `{:start_failed, text}` is the text of the server. An error with no
-  clause prints through `Helyx.Reason.text/1`, so it holds no stacktrace.
-  Every result gets the clean pass of `clean_line/1`.
+  session that ended while running (`{:session_down, reason}`) gives its
+  sentence; any other error is a failed start, and its sentence comes after
+  `could not start the agent: `; `{:not_a_directory, cwd}`, `{:attach, text}`,
+  and `{:connection_down, reason}` are whole lines with no prefix. The errors
+  of the wire are texts of `Helyx.Client.Wire`, and `{:start_failed, text}` is
+  the text of the server. An error with no clause prints through
+  `Helyx.Reason.text/1`, so it holds no stacktrace. Every result gets the
+  clean pass of `clean_line/1`.
   """
   @spec error_text(term()) :: String.t()
   def error_text(reason), do: reason |> line() |> clean_line()
 
   @doc """
-  The clean pass of `Helyx.TUI.SessionList.one_line/1`, then the cut of `Helyx.Reason.text/1`: at
-  most 4000 bytes of valid UTF-8; a character cut in half is dropped.
+  The clean pass of `CodingAgent.SessionList.one_line/1`, then the cut of
+  `Helyx.Reason.text/1`: at most 4000 bytes of valid UTF-8; a character cut
+  in half is dropped.
   """
   @spec clean_line(String.t()) :: String.t()
-  def clean_line(text), do: text |> Helyx.TUI.SessionList.one_line() |> Helyx.Reason.text()
+  def clean_line(text), do: text |> SessionList.one_line() |> Helyx.Reason.text()
 
   defp line({:session_down, _reason} = reason), do: sentence(reason)
   defp line({:not_a_directory, _cwd} = reason), do: sentence(reason)
   defp line({:attach, text}), do: text
   defp line({:connection_down, reason}), do: Wire.down_text(reason)
-
-  # Put the `--new` recovery hint first so line truncation preserves it.
-  defp line({:reattach, reason}),
-    do: "could not reattach to the newest session (helyx --new starts one): " <> sentence(reason)
-
+  defp line({:list, reason}), do: "could not list the sessions: " <> sentence(reason)
   defp line(reason), do: "could not start the agent: " <> sentence(reason)
 
   defp sentence(:not_found),
@@ -295,12 +186,9 @@ defmodule CodingAgent do
   defp sentence({:tool_unavailable, name, reason}),
     do: "the #{name} tool is not available: #{reason}"
 
-  defp sentence({:terminal_init_failed, text}), do: "the terminal did not start: " <> text
-
   defp sentence({:not_a_directory, cwd}),
-    do: ~s(not a directory: "#{Helyx.TUI.SessionList.folder(cwd)}")
+    do: ~s(not a directory: "#{SessionList.folder(cwd)}")
 
-  defp sentence(:no_cwd), do: "the session has no working directory"
   defp sentence(:invalid_cwd), do: "the directory is not UTF-8 or holds a NUL byte"
   defp sentence(:too_many_sessions), do: "the server runs as many sessions as it can"
   defp sentence({:start_failed, text}), do: text

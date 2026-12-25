@@ -177,6 +177,9 @@ defmodule Helyx.Store.Sqlite do
     end
   end
 
+  @doc false
+  def check_schema(db), do: check_core_schema(db, [])
+
   defp check_core_schema(db, opts) do
     check = fn conn -> DB.check_component_schema(conn, "core", @core_tables, @schema_version) end
 
