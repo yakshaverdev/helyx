@@ -2,7 +2,7 @@ defmodule Helyx.Hub.WebhookTest do
   # Event subscription webhook endpoint (`docs/features/hub.md`, decisions 12 & 17).
   use ExUnit.Case, async: true
 
-  import Helyx.Test.HubWake, only: [serve: 1, serve: 2, in_hub: 2, poll: 1, idle?: 1, woken: 2]
+  import Helyx.Test.HubWake, only: [serve: 1, in_hub: 2, poll: 1, idle?: 1, woken: 2]
 
   alias Helyx.Hub
   alias Helyx.Hub.Schedules
@@ -43,18 +43,20 @@ defmodule Helyx.Hub.WebhookTest do
   defp post_signed(context, path, secret, body \\ "{}"),
     do: post(context, path, body, [{"x-hub-signature-256", sign(secret, body)}])
 
-  defp subscribed(context, fields \\ %{}) do
+  defp subscribed(context, fields \\ %{}, session_opts \\ []) do
     {:ok, session} =
-      Helyx.Sessions.start(context.core,
-        cwd: File.cwd!(),
-        model: "fake/echo",
-        permission_mode: :supervised
+      Helyx.Sessions.start(
+        context.core,
+        Keyword.merge(
+          [cwd: File.cwd!(), model: "fake/echo", permission_mode: :supervised],
+          session_opts
+        )
       )
 
     base = %{"session" => session.id, "prompt" => "Webhook data:\n{{payload}}"}
 
     {:ok, %{subscription: subscription} = created} =
-      Hub.subscribe(context.hub, context.owner, Map.merge(base, fields))
+      Hub.subscribe(context.hub, Map.merge(base, fields))
 
     {session, subscription, created}
   end
@@ -67,20 +69,12 @@ defmodule Helyx.Hub.WebhookTest do
   defp sql_exec(context, sql), do: in_hub(context.hub, &(:ok = Query.exec(&1.db, sql)))
 
   defp sub_row(context) do
-    {:ok, [row]} = Hub.subscriptions(context.hub, context.owner, nil)
+    {:ok, [row]} = Hub.subscriptions(context.hub, nil)
     row
   end
 
   defp wait_subscription(context, pred),
     do: Events.wait_until(fn -> pred.(sub_row(context)) end)
-
-  # Moves ownership of a session to another user via the overlay table.
-  defp move_row(context, session_id, owner) do
-    assert :ok =
-             in_hub(context.hub, fn state ->
-               state.store.put_record(state.db, session_id, owner, nil, :none, :infinity)
-             end)
-  end
 
   defp delivery_rows(context, subscription) do
     sql =
@@ -168,7 +162,7 @@ defmodule Helyx.Hub.WebhookTest do
 
     # Unsubscribing an active subscription turns its signed endpoint into 404 + 1 HMAC.
     {_s2, active_sub, %{secret: s2_secret, path: s2_path}} = subscribed(context)
-    :ok = Hub.unsubscribe(context.hub, context.owner, active_sub.id)
+    :ok = Hub.unsubscribe(context.hub, active_sub.id)
     assert post_signed(context, s2_path, s2_secret, body).status == 404
     assert hmacs() == 1
 
@@ -250,7 +244,7 @@ defmodule Helyx.Hub.WebhookTest do
     params = %{"session" => session.id, "prompt" => "{{payload}}"}
 
     {:ok, %{subscription: subscription, secret: secret, path: path}} =
-      Hub.subscribe(context.hub, context.owner, params)
+      Hub.subscribe(context.hub, params)
 
     assert post_signed(context, path, secret, "one").status == 202
     poll(context.hub)
@@ -278,11 +272,11 @@ defmodule Helyx.Hub.WebhookTest do
     assert sub_row(context).last_outcome == "delivered"
   end
 
-  test "ownership loss ends refused and stays refused after a missed delivery", context do
+  test "missing session ends refused and stays refused after a missed delivery", context do
     context = serve(context)
     {session, subscription, %{secret: secret, path: path}} = subscribed(context)
-    {:ok, %{id: ann}} = Hub.add_user(context.hub, "ann")
-    move_row(context, session.id, ann)
+    :ok = Helyx.Sessions.stop(session)
+    sql_exec(context, "DELETE FROM sessions WHERE id = '#{session.id}'")
 
     assert post_signed(context, path, secret).status == 202
     poll(context.hub)
@@ -295,7 +289,6 @@ defmodule Helyx.Hub.WebhookTest do
     late = %{
       id: Schedules.new_id(),
       subscription_id: subscription.id,
-      owner: context.owner,
       session_id: session.id,
       prompt: "late",
       at: old,
@@ -306,8 +299,7 @@ defmodule Helyx.Hub.WebhookTest do
       next_try_at: old,
       last_at: nil,
       last_outcome: nil,
-      created_at: old,
-      token_id: ""
+      created_at: old
     }
 
     :ok = in_hub(context.hub, & &1.store.put_delivery(&1.db, late, 16, 60, 3_600, old, :infinity))
@@ -325,14 +317,11 @@ defmodule Helyx.Hub.WebhookTest do
   end
 
   test "429 past 16 pending deliveries, including in-flight unconfirmed rows", context do
-    # Hold the owner's single live slot so stopped-session deliveries back off and stay pending.
-    context = serve(context, max_live_sessions: 1)
+    # Live full_access session defers deliveries so all 16 back off and stay pending.
+    context = serve(context)
 
-    {:ok, _held} =
-      Hub.start_session(context.hub, context.owner, cwd: context.data, model: "fake/echo")
-
-    {session, subscription, %{secret: secret, path: path}} = subscribed(context)
-    :ok = Helyx.Sessions.stop(%Helyx.Session{id: session.id, core: context.core})
+    {_session, subscription, %{secret: secret, path: path}} =
+      subscribed(context, %{}, permission_mode: :full_access)
 
     for _ <- 1..16, do: assert(post_signed(context, path, secret).status == 202)
 

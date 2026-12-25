@@ -1,8 +1,8 @@
 defmodule Helyx.Tool.SubscriptionDelete do
   @moduledoc """
   The coordinator tool `subscription_delete`: deletes an event subscription
-  of the user of the calling session (`Helyx.Hub.unsubscribe/3`,
-  `docs/features/hub.md`, decision 17). A subscription of another user gives
+  of the Hub (`Helyx.Hub.unsubscribe/2`,
+  `docs/features/hub.md`, decision 17). A missing subscription gives
   the answer of a missing one. See `docs/features/coordinator.md`.
   """
 
@@ -38,7 +38,7 @@ defmodule Helyx.Tool.SubscriptionDelete do
     with {:ok, args} <- Args.check(args, parameters()),
          true <- Coordinator.id?(args["id"]) || {:error, "the id must be a subscription id"},
          {:ok, env} <- Coordinator.setup(),
-         :ok <- Helyx.Hub.unsubscribe(env.hub, env.user, args["id"]) do
+         :ok <- Helyx.Hub.unsubscribe(env.hub, args["id"]) do
       {:ok, "subscription #{args["id"]} deleted"}
     else
       {:error, text} when is_binary(text) -> {:error, "subscription_delete: " <> text}

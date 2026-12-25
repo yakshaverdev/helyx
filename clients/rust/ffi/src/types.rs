@@ -111,8 +111,6 @@ pub struct Record {
     pub archived: bool,
     pub created_at: u64,
     pub updated_at: u64,
-    /// The name of the owner of the record.
-    pub owner: String,
     /// The inbox triage of the record (`docs/features/hub.md`, "Inbox").
     pub inbox: Inbox,
 }

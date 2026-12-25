@@ -2,7 +2,7 @@ defmodule Helyx.Tool.SubscriptionList do
   @moduledoc """
   The coordinator tool `subscription_list`: the event subscriptions of a
   session, or of every session of the user of the calling session
-  (`Helyx.Hub.subscriptions/3`, `docs/features/hub.md`, decision 17). An
+  (`Helyx.Hub.subscriptions/2`, `docs/features/hub.md`, decision 17). An
   item never holds the secret of the webhook. See
   `docs/features/coordinator.md`.
   """
@@ -42,7 +42,7 @@ defmodule Helyx.Tool.SubscriptionList do
          :ok <- checked(args),
          {:ok, env} <- Coordinator.setup(),
          {:ok, subscriptions} <-
-           listed(Helyx.Hub.subscriptions(env.hub, env.user, args["id"])) do
+           listed(Helyx.Hub.subscriptions(env.hub, args["id"])) do
       {:ok, text(subscriptions)}
     else
       {:error, text} when is_binary(text) -> {:error, "subscription_list: " <> text}

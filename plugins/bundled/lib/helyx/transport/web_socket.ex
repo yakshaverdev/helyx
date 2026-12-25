@@ -66,7 +66,7 @@ defmodule Helyx.Transport.WebSocket do
   require Logger
 
   @protocol 1
-  @schema_sha256 "2efa13475cbaf33ac6c781e04a43d46385746f316b0c7d98ceff74618a644009"
+  @schema_sha256 "1bb4f2cf40ebd098c667d15182e01ac3d162819541f90ddbdd4a8084d9ef31a0"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_mcp_requests 64
@@ -461,14 +461,6 @@ defmodule Helyx.Transport.WebSocket do
   @spec close(pid(), 4403) :: :ok
   def close(connection, 4403 = code) when is_pid(connection) do
     send(connection, {:close, code})
-    :ok
-  end
-
-  @doc false
-  @spec revoke_session(pid(), String.t()) :: :ok
-  def revoke_session(connection, session_id)
-      when is_pid(connection) and is_binary(session_id) do
-    send(connection, {:revoke_session, session_id})
     :ok
   end
 

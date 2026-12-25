@@ -32,7 +32,7 @@ Paired peers are stored in the `peers` table of the Hub SQLite store (`Helyx.Hub
 - Primary key: `(kind, name)`.
 - Cap: `Helyx.Hub.max_peers/0` rows total across all kinds.
 - **No server-side peer secrets:** the server stores only the Ed25519 public key; a copy of the database cannot forge a peer handshake.
-- A paired `client` acts as the default owner of the Hub (`Helyx.Transport.WebSocket.Authority.paired/4`), receiving that owner's normal client operations. Operator-only pairing operations (`pair.create`, `pair.revoke`, `pair.list`) remain `unknown_op` on the public listener.
+- A paired `client` acts as the Hub owner (`Helyx.Transport.WebSocket.Authority.paired/4`), receiving normal client operations. Operator-only pairing operations (`pair.create`, `pair.revoke`, `pair.list`) remain `unknown_op` on the public listener.
 
 ## Pairing link format
 
@@ -48,7 +48,7 @@ The JSON payload is `{"a": "<host>:<port>", "t": "<bootstrap token>", "p": "<pin
 
 ## Operations and CLI
 
-`Helyx.Transport.WebSocket.PairOps` handles pairing requests on the loopback listener in a linked worker process (so Hub SQLite calls never block the socket). Only loopback connections authenticated with the server token (or no authority) are permitted; Hub user tokens receive `forbidden`, and public connections receive `unknown_op`.
+`Helyx.Transport.WebSocket.PairOps` handles pairing requests on the loopback listener in a linked worker process (so Hub SQLite calls never block the socket). When an authority is configured, the worker verifies `authority.access(arg, auth, :operator, params)` (failing closed with `forbidden` if `access/4` is not exported); a transport with no authority permits loopback connections, and public connections receive `unknown_op`.
 
 - `pair.create {kind, name}` → `{link, expires_ms}`. Validates `kind` (`"client"`) and `name` (`Pairing.name?/1`). Creating a `"client"` link requires an authority implementing `paired/4`; otherwise it returns `bad_params`. Re-pairing an already paired `(kind, name)` replaces its public key and closes the old connection.
 - `pair.revoke {kind, name}` → `{}`. Calls `Pairing.revoke/3`, deleting the `peers` row (idempotent if already absent) and immediately closing any active connection for that peer.

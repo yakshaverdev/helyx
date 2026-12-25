@@ -1,9 +1,9 @@
 defmodule Helyx.Hub.SubscriptionsTest do
   # Event subscriptions of a Hub (`docs/features/hub.md`, decision 17):
-  # API and wire, secret once, caps, and access. Webhook endpoint is in `webhook_test.exs`.
+  # API and wire, secret once, and caps. Webhook endpoint is in `webhook_test.exs`.
   use ExUnit.Case, async: true
 
-  import Helyx.Test.HubWake, only: [serve: 1, user: 2, start: 1]
+  import Helyx.Test.HubWake, only: [open: 1, serve: 1, start: 1]
 
   alias Helyx.Hub
   alias Helyx.Hub.Store.SQLite
@@ -31,24 +31,24 @@ defmodule Helyx.Hub.SubscriptionsTest do
 
     test "create returns secret once, lists omit it, delete ends it, and cap is 16/session",
          context do
-      {ann, ann_socket} = user(context, "ann")
-      session = start(ann_socket)
-      {:ok, created} = Hub.subscribe(context.hub, ann, Map.put(template(), "session", session))
+      socket = open(context)
+      session = start(socket)
+      {:ok, created} = Hub.subscribe(context.hub, Map.put(template(), "session", session))
 
       assert %{secret: secret, path: path, subscription: sub} = created
       assert byte_size(secret) == 43
       assert path == "/hooks/" <> sub.id
       assert {sub.session, sub.label} == {session, "github"}
 
-      {:ok, [listed]} = Hub.subscriptions(context.hub, ann, nil)
+      {:ok, [listed]} = Hub.subscriptions(context.hub, nil)
       assert listed.id == sub.id
       refute Map.has_key?(listed, :secret)
+      :ok = Hub.unsubscribe(context.hub, sub.id)
 
-      {_bob, socket} = user(context, "bob")
-      bob_session = start(socket)
+      session2 = start(socket)
 
       assert %{"result" => %{"secret" => wire_secret, "path" => wire_path}} =
-               sub_req(socket, "create", %{"session" => bob_session, "prompt" => "{{payload}}"})
+               sub_req(socket, "create", %{"session" => session2, "prompt" => "{{payload}}"})
 
       assert byte_size(wire_secret) == 43
       assert wire_path =~ "/hooks/"
@@ -59,13 +59,13 @@ defmodule Helyx.Hub.SubscriptionsTest do
       assert %{"result" => %{"subscriptions" => []}} = sub_req(socket, "list")
       assert outcome(sub_req(socket, "delete", %{"subscription" => id})) == "unknown_subscription"
 
-      for _ <- 1..16, do: assert(outcome(create(socket, bob_session)) == :ok)
-      assert outcome(create(socket, bob_session)) == "too_many_event_subscriptions"
+      for _ <- 1..16, do: assert(outcome(create(socket, session2)) == :ok)
+      assert outcome(create(socket, session2)) == "too_many_event_subscriptions"
       assert outcome(create(socket, start(socket))) == :ok
     end
 
     test "template and label bounds: one placeholder, 1..16,384 bytes, label 0..64", context do
-      {_ann, socket} = user(context, "ann")
+      socket = open(context)
       session = start(socket)
       p = &String.duplicate("p", &1)
       l = &String.duplicate("l", &1)
@@ -93,32 +93,9 @@ defmodule Helyx.Hub.SubscriptionsTest do
       for {label, fields, expected} <- cases do
         assert outcome(create(socket, session, fields)) == expected, label
       end
-    end
 
-    test "a session of another user: refused as missing, forbidden when shared", context do
-      {_ann, ann} = user(context, "ann")
-      {_bob, bob} = user(context, "bob")
-      private = start(ann)
-      shared = start(ann)
-
-      %{"ok" => true} =
-        req(ann, "hub.records.update", %{"session" => shared, "visibility" => "hub"})
-
-      assert create(bob, private)["error"] == create(bob, @missing)["error"]
-      assert outcome(create(bob, private)) == "session_not_found"
-
-      assert sub_req(bob, "list", %{"session" => private})["error"] ==
-               sub_req(bob, "list", %{"session" => @missing})["error"]
-
-      assert outcome(create(bob, shared)) == "forbidden"
-
-      assert %{"result" => %{"subscriptions" => []}} =
-               sub_req(bob, "list", %{"session" => shared})
-
-      %{"result" => %{"subscription" => %{"id" => id}}} = create(ann, private)
-      assert outcome(sub_req(bob, "delete", %{"subscription" => id})) == "unknown_subscription"
-      assert outcome(create(bob, private, %{"prompt" => "no placeholder"})) == "bad_params"
-      assert outcome(create(bob, @missing, %{"prompt" => "no placeholder"})) == "bad_params"
+      assert outcome(create(socket, @missing)) == "session_not_found"
+      assert outcome(sub_req(socket, "list", %{"session" => @missing})) == "session_not_found"
     end
 
     test "Hub API subscribe/subscriptions/unsubscribe rules and exit timeout", context do
@@ -126,40 +103,29 @@ defmodule Helyx.Hub.SubscriptionsTest do
       params = Map.put(template(), "session", session.id)
 
       assert {:ok, %{subscription: %{session: session_id, pending: false}, secret: secret}} =
-               Hub.subscribe(context.hub, context.owner, params)
+               Hub.subscribe(context.hub, params)
 
       assert session_id == session.id
       assert byte_size(secret) == 43
 
-      {:ok, %{id: ann}} = Hub.add_user(context.hub, "ann")
-      assert Hub.subscribe(context.hub, ann, params) == {:error, :session_not_found}
-      assert Hub.subscribe(context.hub, "nobody", params) == {:error, :unknown_user}
+      assert Hub.subscribe(context.hub, %{params | "session" => @missing}) ==
+               {:error, :session_not_found}
 
-      assert Hub.subscribe(context.hub, context.owner, %{params | "prompt" => "x"}) ==
-               {:error, :bad_params}
-
-      assert Hub.unsubscribe(context.hub, ann, @missing) == {:error, :unknown_subscription}
+      assert Hub.subscribe(context.hub, %{params | "prompt" => "x"}) == {:error, :bad_params}
+      assert Hub.unsubscribe(context.hub, @missing) == {:error, :unknown_subscription}
 
       :ok = stop_supervised(Helyx.Transport.WebSocket)
       :ok = stop_supervised(:hub)
-      assert Hub.subscribe(context.hub, "anyone", params) == {:error, :timeout}
-      assert Hub.subscriptions(context.hub, "anyone", nil) == {:error, :timeout}
-      assert Hub.unsubscribe(context.hub, "anyone", @missing) == {:error, :timeout}
+      assert Hub.subscribe(context.hub, params) == {:error, :timeout}
+      assert Hub.subscriptions(context.hub, nil) == {:error, :timeout}
+      assert Hub.unsubscribe(context.hub, @missing) == {:error, :timeout}
     end
   end
 
-  test "the store counts 256 subscriptions of a user across sessions", %{tmp_dir: dir} do
+  test "the store enforces the total subscription cap across sessions", %{tmp_dir: dir} do
     {:ok, db} = SQLite.open(path: Path.join(dir, "helyx.db"))
-    :ok = SQLite.add_user(db, %{id: "u1", name: "u", created_at: 1}, 64, :infinity)
 
-    base = %{
-      owner: "u1",
-      template: "{{payload}}",
-      label: "",
-      last_at: nil,
-      last_outcome: nil,
-      token_id: ""
-    }
+    base = %{template: "{{payload}}", label: "", last_at: nil, last_outcome: nil}
 
     row = fn n ->
       Map.merge(base, %{id: "s#{n}", session_id: "session#{n}", secret: "sec#{n}", created_at: n})

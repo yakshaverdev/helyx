@@ -9,6 +9,18 @@ defmodule Helyx.Transport.ExtraOpsTest do
   @moduletag :tmp_dir
   @token "ExponentPushToken[abcdefgh]"
 
+  defmodule DenyOperator do
+    @behaviour WebSocket.Authority
+    def hello(_, _), do: {:ok, :caller}
+    def access(_, _, :operator, _), do: {:error, "forbidden"}
+    def access(_, _, _, _), do: :ok
+    def check(_, _, "push." <> _, _), do: {:error, "forbidden"}
+    def check(_, _, _, params), do: {:ok, params}
+    def run(_, _, _, _), do: {:error, "unknown_op", "unknown operation"}
+    def result(_, _, _, _, res), do: {:ok, res}
+    def release(_, _, _, _), do: :ok
+  end
+
   defp ws_port(context, opts) do
     ws = start_supervised!({WebSocket, [core: context.core, port: 0] ++ opts}, id: make_ref())
     WebSocket.port(ws)
@@ -62,27 +74,21 @@ defmodule Helyx.Transport.ExtraOpsTest do
       :gen_tcp.close(no_push)
     end
 
-    test "through a Hub authority, only the default owner manages devices", context do
+    test "through a Hub authority the owner manages devices; non-operator authorities are refused",
+         context do
       tok = "the server token"
-      hub_opts = [core: context.core, default_owner: "owner", server_token: fn -> tok end]
+      hub_opts = [core: context.core, server_token: fn -> tok end]
       hub = start_supervised!({Hub, hub_opts}, id: :hub)
-      {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
-      {:ok, token} = Hub.create_token(hub, ann, "phone")
+      params = %{"device_id" => "phone", "token" => @token}
+
+      deny_port = ws_port(context, authority: {DenyOperator, nil}, push: context.push)
+      denied = Client.open(deny_port)
+      assert code(req(denied, "push.register", params)) == "forbidden"
+      assert code(req(denied, "push.unregister", %{"device_id" => "phone"})) == "forbidden"
+      assert Helyx.Push.list(context.push) == []
+      :gen_tcp.close(denied)
 
       port = ws_port(context, authority: Hub.authority(hub), push: context.push)
-      {:ok, user} = Client.upgrade(port)
-      token_id = hd(String.split(token, "."))
-      hello = Map.put(Client.hello(Client.challenge(user), token), "token", token_id)
-      Client.send_frame(user, hello)
-      {:frame, %{"type" => "welcome"}} = Client.recv(user)
-
-      # A device gets the alerts of every user, so a user token may not register one.
-      params = %{"device_id" => "phone", "token" => @token}
-      assert code(req(user, "push.register", params)) == "forbidden"
-      assert code(req(user, "push.unregister", %{"device_id" => "phone"})) == "forbidden"
-      assert Helyx.Push.list(context.push) == []
-      :gen_tcp.close(user)
-
       owner = Client.open(port, tok)
       assert %{"ok" => true} = req(owner, "push.register", params)
       assert [%{device_id: "phone"}] = Helyx.Push.list(context.push)

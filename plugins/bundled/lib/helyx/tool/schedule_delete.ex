@@ -1,8 +1,8 @@
 defmodule Helyx.Tool.ScheduleDelete do
   @moduledoc """
   The coordinator tool `schedule_delete`: deletes a schedule of the user of
-  the calling session (`Helyx.Hub.delete_schedule/3`,
-  `docs/features/hub.md`, decisions 11 and 12). A schedule of another user
+  the calling session (`Helyx.Hub.delete_schedule/2`,
+  `docs/features/hub.md`, decisions 11 and 12). A missing schedule gives
   gives the text of a missing one. See `docs/features/coordinator.md`.
   """
 
@@ -38,7 +38,7 @@ defmodule Helyx.Tool.ScheduleDelete do
     with {:ok, args} <- Args.check(args, parameters()),
          true <- Coordinator.id?(args["schedule"]) || {:error, "the id must be a schedule id"},
          {:ok, env} <- Coordinator.setup(),
-         :ok <- deleted(Helyx.Hub.delete_schedule(env.hub, env.user, args["schedule"])) do
+         :ok <- deleted(Helyx.Hub.delete_schedule(env.hub, args["schedule"])) do
       {:ok, "deleted schedule #{args["schedule"]}"}
     else
       {:error, text} -> {:error, "schedule_delete: " <> text}

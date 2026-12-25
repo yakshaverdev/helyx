@@ -4,53 +4,44 @@ defmodule Helyx.Hub.Access do
   @behaviour Helyx.Transport.WebSocket.Authority
 
   alias Helyx.Hub
-  alias Helyx.Hub.{Params, Saved}
+  alias Helyx.Hub.Params
+  alias Helyx.Transport.WebSocket.Ops
 
   # 6s wire deadline minus 500ms reply margin so writes commit before timeout or not at all.
   @run_ms 6_000 - 500
 
-  @credential_ops ~w(sessions.live providers.list commands.list)
-  @read_ops ~w(subscribe history session.aside session.handoff)
-  @text_ops ~w(prompt steer follow_up)
-  @write_ops ~w(abort set_model set_mode compact answer stop)
   @param_ops Params.ops()
   @bad_params {:error, "bad_params", "a param is missing, of the wrong type, or unknown"}
 
   @impl true
-  def hello(arg, %{nonce: nonce, token: token_id, proof: proof, connection: connection}) do
-    case Hub.call(arg.hub, {:hello, token_id, connection}) do
-      {:ok, found} ->
-        with {:ok, key} <- key(found),
-             true <- proof?(key, nonce, proof),
-             do: {:ok, Map.take(found, [:user, :token])},
-             else: (_ -> :error)
-
-      :error ->
-        # Dummy HMAC prevents timing oracle for unknown token IDs.
+  def hello(arg, %{nonce: nonce, token: nil, proof: proof}) do
+    with {:ok, key} <- server_key(arg.server_token),
+         true <- proof?(key, nonce, proof) do
+      {:ok, :owner}
+    else
+      _ ->
         _ = proof?(:crypto.strong_rand_bytes(32), nonce, proof)
         :error
-
-      {:error, :busy} ->
-        {:error, :busy}
     end
+  end
+
+  # Single-owner Hub rejects non-nil `hello.token` (reserved for product authorities).
+  def hello(_arg, %{nonce: nonce, proof: proof}) do
+    _ = proof?(:crypto.strong_rand_bytes(32), nonce, proof)
+    :error
   end
 
   @impl true
-  def paired(arg, _kind, _name, connection) do
-    case Hub.call(arg.hub, {:paired, connection}) do
-      {:ok, auth} -> {:ok, auth}
-      {:error, _passing} -> {:error, :busy}
-    end
-  end
+  def paired(_arg, _kind, _name, _connection), do: {:ok, :owner}
 
-  defp key(%{key: key}), do: {:ok, key}
-
-  defp key(%{server_token: token}) do
-    case token.() do
+  defp server_key(fun) when is_function(fun, 0) do
+    case fun.() do
       text when is_binary(text) and text != "" -> {:ok, :crypto.hash(:sha256, text)}
       _ -> :error
     end
   end
+
+  defp server_key(_nil), do: :error
 
   defp proof?(key, nonce, proof) do
     expected = Base.encode64(:crypto.mac(:hmac, :sha256, key, nonce))
@@ -58,286 +49,73 @@ defmodule Helyx.Hub.Access do
   end
 
   @impl true
-  def access(arg, auth, level, _) when level in [:credential, :operator],
-    do: grant(Hub.call(arg.hub, {level, auth}))
+  def access(_arg, :owner, level, _params) when level in [:credential, :operator], do: :ok
 
-  def access(arg, auth, level, %{"session" => id}) when level in [:read, :write],
-    do: grant(Hub.call(arg.hub, {:session, auth, level, id}))
+  def access(arg, :owner, level, %{"session" => id}) when level in [:read, :write] do
+    if Helyx.Session.pid(%Helyx.Session{id: id, core: arg.core}) != nil do
+      :ok
+    else
+      case Hub.exists?(arg.hub, id) do
+        {:ok, true} -> :ok
+        {:ok, false} -> {:error, "session_not_found"}
+        other -> refused(other)
+      end
+    end
+  end
 
   def access(_arg, _auth, _level, _params), do: {:error, "forbidden"}
 
-  defp grant(:ok), do: :ok
-  defp grant(other), do: refused(other)
+  @impl true
+  def check(_arg, :owner, "resume", %{"id" => id} = params) do
+    if Helyx.Session.Id.valid?(id), do: {:ok, params}, else: {:error, "not_found"}
+  end
+
+  def check(_arg, :owner, _op, params), do: {:ok, params}
+  def check(_arg, _auth, _op, _params), do: {:error, "forbidden"}
 
   @impl true
-  def check(arg, auth, op, params) when op in @credential_ops,
-    do: passed(Hub.call(arg.hub, {:credential, auth}), params)
-
-  def check(arg, auth, op, params)
-      when op in ~w(push.register push.unregister),
-      do: passed(Hub.call(arg.hub, {:operator, auth}), params)
-
-  def check(arg, auth, "start", params) do
-    cwd_bytes =
-      case Map.get(params, "cwd") do
-        cwd when is_binary(cwd) -> byte_size(cwd)
-        nil -> nil
-      end
-
-    request =
-      case Map.get(params, :child_id) do
-        nil -> {:start, auth, cwd_bytes}
-        child_id -> {:start, auth, cwd_bytes, child_id}
-      end
-
-    case Hub.call(arg.hub, request) do
-      :ok -> {:ok, params}
-      {:ok, id} -> {:ok, Map.put(params, :session_id, id)}
-      other -> refused(other)
-    end
-  end
-
-  def check(arg, auth, "resume", %{"id" => id} = params),
-    do: passed(Hub.call(arg.hub, {:resume, auth, id, running?(arg, id)}), params)
-
-  def check(arg, auth, "resume", %{"cwd" => cwd}) do
-    case Saved.newest(arg, auth, cwd) do
-      {:ok, id} -> {:ok, %{"id" => id}}
-      other -> refused(other)
-    end
-  end
-
-  def check(arg, auth, op, %{"session" => id} = params)
-      when op in @read_ops,
-      do: passed(Hub.call(arg.hub, {:session, auth, :read, id}), params)
-
-  def check(arg, auth, op, %{"session" => id} = params)
-      when op in @text_ops or op in @write_ops,
-      do: passed(Hub.call(arg.hub, {:session, auth, :write, id}), params)
-
-  @impl true
-  def load(arg, auth, op, %{"session" => id}) when op in @text_ops do
-    if running?(arg, id) do
-      :ok
-    else
-      case resume(arg, auth, id) do
-        {:ok, _session} -> :ok
-        {:close, 4403} = close -> close
-        {:error, reason} -> load_error(reason)
-      end
-    end
-  end
-
-  def load(_arg, _auth, _op, _params), do: :ok
-
-  @doc false
-  @spec resume(map(), map(), String.t()) ::
-          {:ok, Helyx.Session.t()} | {:error, term()} | {:close, 4403}
-  def resume(arg, auth, id) do
-    if running?(arg, id) do
-      resume_check(arg, auth, id)
-    else
-      load_stopped(arg, auth, id)
-    end
-  end
-
-  # Re-check running? on cap hit so concurrent loads of one session share a single slot.
-  defp load_stopped(arg, auth, id) do
-    case check(arg, auth, "resume", %{"id" => id}) do
-      {:ok, _params} ->
-        resume_core(arg, auth, id)
-
-      {:error, "too_many_sessions"} = error ->
-        if running?(arg, id), do: resume_check(arg, auth, id), else: error
-
-      {:error, code} ->
-        {:error, code_atom(code)}
-
-      {:close, 4403} = close ->
-        close
-    end
-  end
-
-  defp resume_check(arg, auth, id) do
-    case check(arg, auth, "resume", %{"id" => id}) do
-      {:ok, _params} -> resume_core(arg, auth, id)
-      {:error, code} -> {:error, code_atom(code)}
-      {:close, 4403} = close -> close
-    end
-  end
-
-  defp resume_core(arg, auth, id) do
-    case Helyx.Sessions.resume(arg.core,
-           id: id,
-           permission_mode: :supervised,
-           persist_limits: false
-         ) do
-      {:ok, session, origin} ->
-        bind(arg, auth, id, session, origin)
-
-      {:error, reason} ->
-        give_back(arg)
-        {:error, resume_error(reason)}
-    end
-  end
-
-  # Stop only if we started the process; an attached loader leaves an existing process running.
-  defp bind(arg, auth, id, session, origin) do
-    case hub_call(arg.hub, {:resumed, auth, id, Helyx.Session.pid(session)}) do
-      :ok ->
-        {:ok, session}
-
-      other ->
-        if origin == :started, do: Helyx.Sessions.stop(session)
-        give_back(arg)
-        {:error, hub_error(other)}
-    end
-  end
-
-  defp hub_call(hub, request) do
-    Hub.call(hub, request)
-  catch
-    :exit, _reason -> {:error, :timeout}
-  end
-
-  defp give_back(arg) do
-    _ = hub_call(arg.hub, :release)
-    :ok
-  end
-
-  defp hub_error(:revoked), do: :revoked
-  defp hub_error({:error, code}), do: code
-  defp hub_error(_other), do: :timeout
-
-  defp code_atom("session_not_found"), do: :session_not_found
-  defp code_atom("not_found"), do: :not_found
-  defp code_atom("forbidden"), do: :forbidden
-  defp code_atom("too_many_sessions"), do: :too_many_sessions
-  defp code_atom("busy"), do: :busy
-  defp code_atom("timeout"), do: :timeout
-  defp code_atom(_other), do: :failed
-
-  defp resume_error(reason) when reason in [:not_found, :invalid_id], do: :session_not_found
-  defp resume_error(reason), do: reason
-
-  defp load_error(:revoked), do: {:close, 4403}
-
-  defp load_error(reason) when reason in [:session_not_found, :not_found, :invalid_id],
-    do: {:error, "session_not_found"}
-
-  defp load_error(reason) when reason in [:forbidden, :busy, :timeout],
-    do: {:error, Atom.to_string(reason)}
-
-  defp load_error(_reason), do: {:error, "failed"}
-
-  defp running?(arg, id), do: session_pid(arg, id) != nil
-
-  defp session_pid(arg, id), do: Helyx.Session.pid(%Helyx.Session{id: id, core: arg.core})
-
-  defp passed(:ok, params), do: {:ok, params}
-  defp passed(other, _params), do: refused(other)
-
-  defp refused(:revoked), do: {:close, 4403}
-  defp refused({:error, code}), do: {:error, Atom.to_string(code)}
-
-  @impl true
-  def run(arg, auth, "hub.me", params) when map_size(params) == 0 do
-    case Hub.call(arg.hub, {:me, auth}) do
-      {:ok, user} -> {:ok, %{"user" => %{"id" => user.id, "name" => user.name}}}
-      other -> error(other)
-    end
-  end
-
-  def run(arg, auth, "hub.tokens.list", params) when map_size(params) == 0 do
-    case Hub.call(arg.hub, {:tokens, auth}) do
-      {:ok, tokens} -> {:ok, %{"tokens" => Enum.map(tokens, &token/1)}}
-      other -> error(other)
-    end
-  end
-
-  # Revoking the connection's own token closes it before replying.
-  def run(arg, auth, "hub.tokens.revoke", %{"token" => token_id} = params)
-      when map_size(params) == 1 and is_binary(token_id) do
-    case Hub.call(arg.hub, {:revoke, auth, token_id}) do
-      {:ok, ref} when token_id == auth.token ->
-        _ = Hub.await_revoke(ref)
-        {:close, 4403}
-
-      {:ok, ref} ->
-        case Hub.await_revoke(ref) do
-          :ok -> {:ok, %{}}
-          other -> error(other)
-        end
-
-      other ->
-        error(other)
-    end
-  end
-
-  def run(arg, auth, "hub.projects.list", params) when map_size(params) == 0 do
-    case Hub.call(arg.hub, {:projects, auth}) do
+  def run(arg, :owner, "hub.projects.list", params) when map_size(params) == 0 do
+    case Hub.call(arg.hub, :projects) do
       {:ok, projects} -> {:ok, %{"projects" => Enum.map(projects, &project/1)}}
       other -> error(other)
     end
   end
 
-  def run(arg, auth, op, params) when op in @param_ops do
+  def run(_arg, :owner, "hub.projects.list", _params), do: @bad_params
+
+  def run(arg, :owner, op, params) when op in @param_ops do
     arg = Map.put(arg, :until, System.monotonic_time(:millisecond) + @run_ms)
 
     case Params.check(op, params) do
-      {:ok, checked} -> hub_op(arg, auth, op, checked)
-      :bad_params -> after_credential(arg, auth, @bad_params)
-      :text_too_large -> after_credential(arg, auth, error({:error, :text_too_large}))
+      {:ok, checked} -> hub_op(arg, op, checked)
+      :bad_params -> @bad_params
+      :text_too_large -> error({:error, :text_too_large})
     end
   end
 
-  # Check credential even on bad/unknown ops so revoked connections close immediately.
-  def run(arg, auth, op, _params)
-      when op in ~w(hub.me hub.tokens.list hub.tokens.revoke hub.projects.list),
-      do: after_credential(arg, auth, @bad_params)
+  def run(arg, :owner, "sessions.search", params),
+    do: Ops.scoped_search(arg.core, params, :all)
 
-  def run(arg, auth, "sessions.search", params) do
-    # Check again after the search in case a token or shared record changed.
-    with {:ok, scope} <- Hub.call(arg.hub, {:search_scope, auth}),
-         {:ok, result} <- Helyx.Transport.WebSocket.Ops.scoped_search(arg.core, params, scope) do
-      readable(arg, auth, result, "items")
-    else
-      {:error, _, _} = response -> response
-      other -> error(other)
-    end
-  end
+  def run(arg, :owner, "sessions.saved", params),
+    do: Ops.saved(arg.core, params)
 
-  def run(arg, auth, "sessions.saved", params) do
-    case Saved.page(arg, auth, params) do
-      {:ok, _page} = ok -> ok
-      other -> error(other)
-    end
-  end
+  def run(_arg, :owner, _op, _params), do: {:error, "unknown_op", "unknown operation"}
+  def run(_arg, _auth, _op, _params), do: {:error, "forbidden", "forbidden"}
 
-  def run(arg, auth, _op, _params),
-    do: after_credential(arg, auth, {:error, "unknown_op", "unknown operation"})
+  defp hub_op(arg, "hub.records.get", id),
+    do: record(Hub.call(arg.hub, {:record_get, id}, arg.until))
 
-  defp after_credential(arg, auth, answer) do
-    case Hub.call(arg.hub, {:credential, auth}) do
-      :ok -> answer
-      other -> error(other)
-    end
-  end
+  defp hub_op(arg, "hub.records.update", {id, changes}),
+    do: record(Hub.call(arg.hub, {:record_update, id, changes}, arg.until))
 
-  defp hub_op(arg, auth, "hub.records.get", id),
-    do: record(Hub.call(arg.hub, {:record_get, auth, id}, arg.until))
+  defp hub_op(arg, "session.organize", {id, action}),
+    do: record(Hub.call(arg.hub, {:record_organize, id, action}, arg.until))
 
-  defp hub_op(arg, auth, "hub.records.update", {id, changes}),
-    do: record(Hub.call(arg.hub, {:record_update, auth, id, changes}, arg.until))
+  defp hub_op(arg, "hub.records.delete", id),
+    do: empty(Hub.call(arg.hub, {:record_delete, id}, arg.until))
 
-  defp hub_op(arg, auth, "session.organize", {id, action}),
-    do: record(Hub.call(arg.hub, {:record_organize, auth, id, action}, arg.until))
-
-  defp hub_op(arg, auth, "hub.records.delete", id),
-    do: empty(Hub.call(arg.hub, {:record_delete, auth, id}, arg.until))
-
-  defp hub_op(arg, auth, "hub.records.search", filters) do
-    case Hub.call(arg.hub, {:record_search, auth, filters}, arg.until) do
+  defp hub_op(arg, "hub.records.search", filters) do
+    case Hub.call(arg.hub, {:record_search, filters}, arg.until) do
       {:ok, views, next} ->
         {:ok, %{"items" => Enum.map(views, &record_wire/1), "next" => next}}
 
@@ -346,35 +124,32 @@ defmodule Helyx.Hub.Access do
     end
   end
 
-  defp hub_op(arg, auth, "hub.projects.create", fields),
-    do: project_answer(Hub.call(arg.hub, {:project_create, auth, fields}, arg.until))
+  defp hub_op(arg, "hub.projects.create", fields),
+    do: project_answer(Hub.call(arg.hub, {:project_create, fields}, arg.until))
 
-  defp hub_op(arg, auth, "hub.projects.update", {id, changes}),
-    do: project_answer(Hub.call(arg.hub, {:project_update, auth, id, changes}, arg.until))
+  defp hub_op(arg, "hub.projects.update", {id, changes}),
+    do: project_answer(Hub.call(arg.hub, {:project_update, id, changes}, arg.until))
 
-  defp hub_op(arg, auth, "hub.projects.delete", id),
-    do: empty(Hub.call(arg.hub, {:project_delete, auth, id}, arg.until))
+  defp hub_op(arg, "hub.projects.delete", id),
+    do: empty(Hub.call(arg.hub, {:project_delete, id}, arg.until))
 
-  defp hub_op(arg, auth, "hub.schedules.create", parsed),
-    do: Helyx.Hub.Access.Schedules.create(arg, auth, parsed)
+  defp hub_op(arg, "hub.schedules.create", parsed),
+    do: Helyx.Hub.Access.Schedules.create(arg, parsed)
 
-  defp hub_op(arg, auth, "hub.schedules.list", id),
-    do: Helyx.Hub.Access.Schedules.list(arg, auth, id)
+  defp hub_op(arg, "hub.schedules.list", id),
+    do: Helyx.Hub.Access.Schedules.list(arg, id)
 
-  defp hub_op(arg, auth, "hub.schedules.delete", id),
-    do: empty(Hub.call(arg.hub, {:schedule_delete, auth, id}, arg.until))
+  defp hub_op(arg, "hub.schedules.delete", id),
+    do: empty(Hub.call(arg.hub, {:schedule_delete, id}, arg.until))
 
-  defp hub_op(arg, auth, "hub.subscriptions.create", parsed),
-    do: Helyx.Hub.Access.Subscriptions.create(arg, auth, parsed)
+  defp hub_op(arg, "hub.subscriptions.create", parsed),
+    do: Helyx.Hub.Access.Subscriptions.create(arg, parsed)
 
-  defp hub_op(arg, auth, "hub.subscriptions.list", id),
-    do: Helyx.Hub.Access.Subscriptions.list(arg, auth, id)
+  defp hub_op(arg, "hub.subscriptions.list", id),
+    do: Helyx.Hub.Access.Subscriptions.list(arg, id)
 
-  defp hub_op(arg, auth, "hub.subscriptions.delete", id),
-    do: empty(Hub.call(arg.hub, {:subscription_delete, auth, id}, arg.until))
-
-  defp token(token),
-    do: %{"id" => token.id, "name" => token.name, "created_at" => token.created_at}
+  defp hub_op(arg, "hub.subscriptions.delete", id),
+    do: empty(Hub.call(arg.hub, {:subscription_delete, id}, arg.until))
 
   defp record({:ok, view}), do: {:ok, %{"record" => record_wire(view)}}
   defp record(other), do: error(other)
@@ -393,12 +168,11 @@ defmodule Helyx.Hub.Access do
 
   defp record_wire(view), do: Helyx.Hub.Records.wire(view)
 
-  @codes ~w(session_not_found forbidden too_many_records too_many_projects unknown_project
-            unknown_token invalid_cwd too_many_schedules unknown_schedule text_too_large
+  @codes ~w(session_not_found forbidden too_many_projects unknown_project
+            invalid_cwd too_many_schedules unknown_schedule text_too_large
             too_many_event_subscriptions unknown_subscription)a
 
   @doc false
-  def error(:revoked), do: {:close, 4403}
   def error({:error, :busy}), do: {:error, "busy", "too many requests in flight"}
   def error({:error, :timeout}), do: {:error, "timeout", "the operation passed its deadline"}
   def error({:error, :name_taken}), do: @bad_params
@@ -409,55 +183,27 @@ defmodule Helyx.Hub.Access do
 
   def error({:error, _}), do: {:error, "failed", "the operation failed"}
 
+  defp refused({:error, code}), do: {:error, Atom.to_string(code)}
+
   @impl true
   def webhook(arg, id, request), do: Helyx.Hub.Access.Subscriptions.webhook(arg, id, request)
 
   # Return Hub pid so the transport monitors it and drops the subscription on restart.
   @impl true
-  def records(arg, auth, pid) do
+  def records(arg, :owner, pid) do
     hub = GenServer.whereis(arg.hub)
 
-    case Hub.call(arg.hub, {:records_subscribe, auth, pid}) do
+    case Hub.call(arg.hub, {:records_subscribe, pid}) do
       {:ok, result} -> {:ok, result, hub}
       other -> error(other)
     end
   end
 
-  @impl true
-  def result(arg, auth, "sessions.live", _params, result),
-    do: readable(arg, auth, result, "sessions")
-
-  def result(arg, auth, "start", params, %{"session" => id} = result) do
-    start = %{
-      session_id: id,
-      thread_of: Map.get(params, "thread_of")
-    }
-
-    case Hub.call(arg.hub, {:started, auth, start, session_pid(arg, id)}) do
-      :ok -> {:ok, result}
-      other -> refused(other)
-    end
-  end
-
-  def result(arg, auth, "resume", _params, %{"session" => id} = result),
-    do: passed(Hub.call(arg.hub, {:resumed, auth, id, session_pid(arg, id)}), result)
-
-  defp readable(arg, auth, result, key) do
-    lines = Map.fetch!(result, key)
-
-    case Hub.call(arg.hub, {:readable, auth, Enum.map(lines, & &1["id"])}) do
-      {:ok, ids} ->
-        readable = MapSet.new(ids)
-        {:ok, %{result | key => Enum.filter(lines, &(&1["id"] in readable))}}
-
-      other ->
-        refused(other)
-    end
-  end
+  def records(_arg, _auth, _pid), do: {:error, "forbidden", "forbidden"}
 
   @impl true
-  def release(arg, _auth, _op, _params) do
-    _ = Hub.call(arg.hub, :release)
-    :ok
-  end
+  def result(_arg, _auth, _op, _params, result), do: {:ok, result}
+
+  @impl true
+  def release(_arg, _auth, _op, _params), do: :ok
 end

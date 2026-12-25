@@ -12,11 +12,11 @@ defmodule Helyx.Hub.Store.SQLite.Schedules do
 
   defp row(values), do: Tables.row(:schedules, values)
 
-  def schedules(db, owner, session_id) do
+  def schedules(db, session_id) do
     {where, args} =
       if session_id,
-        do: {"owner = ?1 AND session_id = ?2 AND subscription_id IS NULL", [owner, session_id]},
-        else: {"owner = ?1 AND subscription_id IS NULL", [owner]}
+        do: {"session_id = ?1 AND subscription_id IS NULL", [session_id]},
+        else: {"subscription_id IS NULL", []}
 
     with {:ok, rows} <- all(db, "#{@select} WHERE #{where} ORDER BY created_at, id", args),
          do: {:ok, Enum.map(rows, &row/1)}
@@ -30,16 +30,14 @@ defmodule Helyx.Hub.Store.SQLite.Schedules do
     end
   end
 
-  # Count the owner's rows plus any pending rows left by a prior owner.
-  def put_schedule(db, schedule, per_session, per_user, deadline) do
+  def put_schedule(db, schedule, per_session, max_total, deadline) do
     sql =
-      "SELECT count(*) FILTER (WHERE session_id = ?1 AND (owner = ?2 OR delivery_id IS NOT NULL)), " <>
-        "count(*) FILTER (WHERE owner = ?2) FROM schedules " <>
-        "WHERE subscription_id IS NULL AND (session_id = ?1 OR owner = ?2)"
+      "SELECT count(*) FILTER (WHERE session_id = ?1), count(*) FROM schedules " <>
+        "WHERE subscription_id IS NULL"
 
     transaction(db, deadline, fn ->
-      with {:ok, [session, user]} <- one(db, sql, [schedule.session_id, schedule.owner]),
-           do: insert(db, schedule, session < per_session and user < per_user)
+      with {:ok, [session, total]} <- one(db, sql, [schedule.session_id]),
+           do: insert(db, schedule, session < per_session and total < max_total)
     end)
   end
 
@@ -75,9 +73,8 @@ defmodule Helyx.Hub.Store.SQLite.Schedules do
         Enum.map(Tables.columns(:schedules), &Tables.stored(&1, Map.get(schedule, &1)))
       )
 
-  def delete_schedule(db, owner, id, deadline) do
-    sql = "DELETE FROM schedules WHERE id = ?1 AND owner = ?2 AND subscription_id IS NULL"
-    delete(db, deadline, sql, [id, owner])
+  def delete_schedule(db, id, deadline) do
+    delete(db, deadline, "DELETE FROM schedules WHERE id = ?1 AND subscription_id IS NULL", [id])
   end
 
   def due(db, now, limit) do

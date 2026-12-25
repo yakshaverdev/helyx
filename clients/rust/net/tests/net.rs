@@ -446,7 +446,7 @@ fn reconnect_no_hub(ws: &mut WebSocket<TcpStream>, token: &str) {
 
 fn record(session: &str, title: &str, prompt: &str, status: &str, active_at: u64) -> String {
     format!(
-        r#"{{"session":"{session}","owner":{{"id":"u1","name":"ada"}},"project":null,"title":"{title}","labels":[],"visibility":"private","archived":false,"created_at":1,"updated_at":1,"cwd":"/r/{session}","model":"fake/echo","prompt":"{prompt}","active_at":{active_at},"parent":null,"status":"{status}","pinned":false,"snoozed_until":null,"settled_at":null,"archived_at":null,"last_read_seq":0,"inbox":"active","unread":false}}"#
+        r#"{{"session":"{session}","project":null,"title":"{title}","labels":[],"archived":false,"created_at":1,"updated_at":1,"cwd":"/r/{session}","model":"fake/echo","prompt":"{prompt}","active_at":{active_at},"parent":null,"status":"{status}","pinned":false,"snoozed_until":null,"settled_at":null,"archived_at":null,"last_read_seq":0,"inbox":"active","unread":false}}"#
     )
 }
 

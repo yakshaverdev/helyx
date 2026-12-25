@@ -25,9 +25,44 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
     core
   end
 
+  defmodule DenyOperatorAuthority do
+    @behaviour Helyx.Transport.WebSocket.Authority
+    @impl true
+    def hello(_arg, _hello), do: {:ok, :non_operator}
+    @impl true
+    def paired(_arg, _kind, _name, _conn), do: {:ok, :non_operator}
+    @impl true
+    def access(_arg, :non_operator, :operator, _params), do: {:error, "forbidden"}
+    def access(_arg, _auth, _level, _params), do: :ok
+    @impl true
+    def check(_arg, _auth, _op, params), do: {:ok, params}
+    @impl true
+    def run(_arg, _auth, _op, _params), do: {:error, "unknown_op", "unknown operation"}
+    @impl true
+    def result(_arg, _auth, _op, _params, result), do: {:ok, result}
+    @impl true
+    def release(_arg, _auth, _op, _params), do: :ok
+  end
+
+  defmodule NoAccessAuthority do
+    @behaviour Helyx.Transport.WebSocket.Authority
+    @impl true
+    def hello(_arg, _hello), do: {:ok, :caller}
+    @impl true
+    def paired(_arg, _kind, _name, _conn), do: {:ok, :caller}
+    @impl true
+    def check(_arg, _auth, _op, params), do: {:ok, params}
+    @impl true
+    def run(_arg, _auth, _op, _params), do: {:error, "unknown_op", "unknown operation"}
+    @impl true
+    def result(_arg, _auth, _op, _params, result), do: {:ok, result}
+    @impl true
+    def release(_arg, _auth, _op, _params), do: :ok
+  end
+
   defp start_hub(context) do
     core = start_core(context.tmp_dir)
-    hub_spec = {Hub, core: core, default_owner: "owner", server_token: fn -> @token end}
+    hub_spec = {Hub, core: core, server_token: fn -> @token end}
     hub = start_supervised!(Supervisor.child_spec(hub_spec, id: :hub))
     Map.merge(context, %{core: core, hub: hub})
   end
@@ -241,20 +276,30 @@ defmodule Helyx.Transport.WebSocket.PairingTest do
       Enum.each(public, &:ssl.close/1)
     end
 
-    test "a Hub user token on the loopback listener cannot pair", context do
-      {:ok, user} = Hub.add_user(context.hub, "ann")
-      {:ok, token} = Hub.create_token(context.hub, user.id, "phone")
-      token_id = token |> String.split(".") |> hd()
+    test "pairing enforces operator access on custom authorities and fails closed without access/4",
+         context do
+      public = [ip: {127, 0, 0, 1}, port: 0, address: "127.0.0.1:0"]
 
-      {:ok, socket} = WireClient.upgrade(context.loop)
-      nonce = WireClient.challenge(socket)
-      WireClient.send_frame(socket, Map.put(WireClient.hello(nonce, token), "token", token_id))
-      assert {:frame, %{"type" => "welcome"}} = WireClient.recv(socket)
+      for {id, mod} <- [deny: DenyOperatorAuthority, no_access: NoAccessAuthority] do
+        ws =
+          start_supervised!(
+            {WebSocket,
+             core: context.core,
+             port: 0,
+             authority: {mod, nil},
+             public: public,
+             tls: context.tls,
+             pairing: context.hub},
+            id: id
+          )
 
-      assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
-               req(socket, "1", "pair.create", @mac)
+        socket = WireClient.open(WebSocket.port(ws))
 
-      :gen_tcp.close(socket)
+        assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
+                 req(socket, "1", "pair.create", @mac)
+
+        :gen_tcp.close(socket)
+      end
 
       server = WireClient.open(context.loop, @token)
 

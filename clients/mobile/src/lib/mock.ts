@@ -222,7 +222,6 @@ export class MockServer implements Bridge {
         archived: false,
         createdAt: now - 86_400,
         updatedAt: now - 600,
-        owner: "you",
         inbox: OPEN,
         ...r,
       });
@@ -504,7 +503,6 @@ export class MockServer implements Bridge {
         archived: false,
         createdAt: this.now(),
         updatedAt: this.now(),
-        owner: "you",
         inbox: OPEN,
       });
       this.sessions.set(id, { state: session(model ?? "kestrel/large-4", []), cwd, checkpoints: [], resume: null });

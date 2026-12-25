@@ -44,7 +44,7 @@ defmodule Helyx.Transport.WebSocketTest do
       # Authority adds 5s to sessions.saved and gives hub.* 6s; start/resume have no wire limit.
       assert Ops.deadline("sessions.saved", true) == Ops.deadline("sessions.saved") + 5_000
       assert Ops.deadline("sessions.saved", true) == 15_000
-      assert Ops.deadline("hub.me", true) == 6_000
+      assert Ops.deadline("hub.projects.list", true) == 6_000
       assert Ops.deadline("set_model", true) == Ops.deadline("set_model")
       assert Ops.deadline("subscribe") == 5_000
       assert Ops.deadline("start") == :infinity

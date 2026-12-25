@@ -10,8 +10,7 @@ defmodule Helyx.Hub.WakeTasksTest do
 
   @moduletag :tmp_dir
 
-  setup context,
-    do: serve(context, if(n = context[:max_live], do: [max_live_sessions: n], else: []))
+  setup context, do: serve(context)
 
   # Polls inside the Hub process and suspends every spawned Task before its first Hub call.
   defp poll_suspended(hub) do
@@ -45,8 +44,8 @@ defmodule Helyx.Hub.WakeTasksTest do
 
   test "runs at most 4 Tasks and at most 1 per session", context do
     sessions = for _ <- 1..5, do: started(context)
-    ids = for session <- sessions, do: due(context, context.owner, session)
-    second = due(context, context.owner, hd(sessions))
+    ids = for session <- sessions, do: due(context, session)
+    second = due(context, hd(sessions))
     set(context.hub, hd(ids), next_try_at: 1)
     set(context.hub, second, next_try_at: 2)
 
@@ -62,10 +61,10 @@ defmodule Helyx.Hub.WakeTasksTest do
   end
 
   test "deleting a schedule or expiring its Task kills the Task cleanly", context do
-    {ann, socket} = user(context, "ann")
+    socket = open(context)
     hub = context.hub
 
-    id1 = due(context, ann, start(socket))
+    id1 = due(context, start(socket))
     [t1] = poll_suspended(hub)
     ref1 = Process.monitor(t1.pid)
     assert %{"ok" => true} = ws(socket, "hub.schedules.delete", %{"schedule" => id1})
@@ -76,7 +75,7 @@ defmodule Helyx.Hub.WakeTasksTest do
 
     stopped = start(socket)
     %{"ok" => true} = ws(socket, "stop", %{"session" => stopped})
-    id2 = due(context, ann, stopped)
+    id2 = due(context, stopped)
     [t2] = poll_suspended(hub)
     ref2 = Process.monitor(t2.pid)
     started_row = row(hub, id2)
@@ -87,31 +86,16 @@ defmodule Helyx.Hub.WakeTasksTest do
     assert row(hub, id2) == started_row
     assert started_row.next_try_at in (now() + 140)..(now() + 150)
     refute running?(context, stopped)
-    assert in_hub(hub, &(&1.reserved == %{}))
-  end
-
-  @tag max_live: 1
-  test "a wake-up at the owner's live session cap retries later", context do
-    {ann, socket} = user(context, "ann")
-    stopped = start(socket)
-    %{"ok" => true} = ws(socket, "stop", %{"session" => stopped})
-    _running = start(socket)
-    id = due(context, ann, stopped)
-    poll(context.hub)
-
-    row = wait_row(context.hub, id, &(&1.next_try_at in (now() + 20)..(now() + 31)))
-    assert %{run: 0, last_outcome: nil} = row
-    refute running?(context, stopped)
   end
 
   test "stopping Hub kills in-flight Tasks and pending schedules fire after restart", context do
     [s1, s2] = [started(context), started(context)]
-    _inflight = due(context, context.owner, s1)
+    _inflight = due(context, s1)
     [task] = poll_suspended(context.hub)
     ref = Process.monitor(task.pid)
 
     params = %{"session" => s2, "at" => now() + 600, "prompt" => "after the restart"}
-    {:ok, %{id: id}} = Hub.schedule(context.hub, context.owner, params)
+    {:ok, %{id: id}} = Hub.schedule(context.hub, params)
     :ok = stop_supervised(Helyx.Transport.WebSocket)
     :ok = stop_supervised(:hub)
     assert_receive {:DOWN, ^ref, :process, _, _reason}

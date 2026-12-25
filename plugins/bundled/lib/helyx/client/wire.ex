@@ -48,8 +48,8 @@ defmodule Helyx.Client.Wire do
   @doc "Whether a frame of the wire client can carry the server string `s`, a sub id of an ack."
   defguard carries?(s) when byte_size(s) <= @max_carried
 
-  @wire_errors ~w(timeout busy closed failed too_large forbidden too_many_records
-                  too_many_projects unknown_project unknown_token too_many_schedules
+  @wire_errors ~w(timeout busy closed failed too_large forbidden
+                  too_many_projects unknown_project too_many_schedules
                   unknown_schedule)a
 
   @doc "Whether `reason` is a wire-level error code."
@@ -62,11 +62,9 @@ defmodule Helyx.Client.Wire do
   def error_text(:closed), do: "no connection to the server"
   def error_text(:failed), do: "the server failed"
   def error_text(:too_large), do: "over the request bound"
-  def error_text(:forbidden), do: "not allowed for this user"
-  def error_text(:too_many_records), do: "too many sessions of a user"
+  def error_text(:forbidden), do: "not allowed"
   def error_text(:too_many_projects), do: "too many projects"
   def error_text(:unknown_project), do: "no such project"
-  def error_text(:unknown_token), do: "no such token"
   def error_text(:too_many_schedules), do: "too many schedules"
   def error_text(:unknown_schedule), do: "no such schedule"
 

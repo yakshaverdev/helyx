@@ -50,7 +50,6 @@ export interface Record {
   archived: boolean;
   createdAt: number;
   updatedAt: number;
-  owner: string;
   inbox: Inbox;
 }
 

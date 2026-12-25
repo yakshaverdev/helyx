@@ -247,7 +247,6 @@ fn record(record: &records::Record) -> ffi::Record {
         archived: record.archived,
         created_at: record.created_at,
         updated_at: record.updated_at,
-        owner: record.owner.name.clone(),
         inbox: ffi::Inbox {
             pinned: record.inbox.pinned,
             snoozed_until: record.inbox.snoozed_until,

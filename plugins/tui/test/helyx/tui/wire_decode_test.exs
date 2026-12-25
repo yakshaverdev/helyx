@@ -77,8 +77,7 @@ defmodule Helyx.TUI.WireDecodeTest do
     assert Link.error_text(:too_large) == "over the request bound"
 
     for code <-
-          ~w(forbidden too_many_records too_many_projects unknown_project unknown_token
-             too_many_schedules unknown_schedule)a do
+          ~w(forbidden too_many_projects unknown_project too_many_schedules unknown_schedule)a do
       assert Link.wire_error?(code) and byte_size(Link.error_text(code)) <= 27
     end
   end

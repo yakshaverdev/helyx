@@ -1,7 +1,7 @@
 defmodule Helyx.Tool.ScheduleList do
   @moduledoc """
   The coordinator tool `schedule_list`: the schedules of the user of the
-  calling session, all of them or those of one session (`Helyx.Hub.schedules/3`,
+  calling session, all of them or those of one session (`Helyx.Hub.schedules/2`,
   `docs/features/hub.md`, decisions 11 and 12). A session that the user may
   not read gives the text of a missing one. See `docs/features/coordinator.md`.
   """
@@ -44,7 +44,7 @@ defmodule Helyx.Tool.ScheduleList do
     with {:ok, args} <- Args.check(args, parameters()),
          :ok <- checked(args),
          {:ok, env} <- Coordinator.setup(),
-         {:ok, schedules} <- listed(Helyx.Hub.schedules(env.hub, env.user, args["id"])) do
+         {:ok, schedules} <- listed(Helyx.Hub.schedules(env.hub, args["id"])) do
       {:ok, text(schedules)}
     else
       {:error, text} -> {:error, "schedule_list: " <> text}

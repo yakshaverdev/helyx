@@ -10,6 +10,8 @@ defmodule Helyx.Test.HubWake do
   alias Helyx.Test.WireClient, as: Client
   alias Helyx.Transport.WebSocket
 
+  @server_token "hub-wake-server-token"
+
   def serve(%{tmp_dir: dir} = context, hub_opts \\ []) do
     data = Path.join(dir, "data")
     File.chmod!(dir, 0o700)
@@ -26,7 +28,7 @@ defmodule Helyx.Test.HubWake do
       id: :core
     )
 
-    opts = [core: core, default_owner: "owner"] ++ hub_opts
+    opts = [core: core, server_token: fn -> @server_token end] ++ hub_opts
     hub = ExUnit.Callbacks.start_supervised!(Supervisor.child_spec({Hub, opts}, id: :hub))
 
     transport =
@@ -34,29 +36,17 @@ defmodule Helyx.Test.HubWake do
         {WebSocket, core: core, port: 0, authority: Hub.authority(hub)}
       )
 
-    {:ok, [%{id: owner}]} = Hub.users(hub)
-
     %{
       hub: hub,
       core: core,
       data: data,
-      owner: owner,
+      token: @server_token,
       hub_opts: opts,
       port: WebSocket.port(transport)
     }
   end
 
-  # A user with a connection of its own token.
-  def user(context, name) do
-    {:ok, %{id: id}} = Hub.add_user(context.hub, name)
-    {:ok, token} = Hub.create_token(context.hub, id, "laptop")
-    {:ok, socket} = Client.upgrade(context.port)
-    nonce = Client.challenge(socket)
-    hello = Map.put(Client.hello(nonce, token), "token", hd(String.split(token, ".")))
-    Client.send_frame(socket, hello)
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    {id, socket}
-  end
+  def open(context), do: Client.open(context.port, context.token)
 
   def start(socket, model \\ "fake/echo") do
     start = %{"cwd" => File.cwd!(), "model" => model}
@@ -66,12 +56,12 @@ defmodule Helyx.Test.HubWake do
 
   def now, do: System.os_time(:second)
 
-  # A schedule of `user` whose first wake-up is due now.
-  def due(context, user, session_id, fields \\ %{}) do
+  # A schedule whose first wake-up is due now.
+  def due(context, session_id, fields \\ %{}) do
     params =
       Map.merge(%{"session" => session_id, "at" => now() + 600, "prompt" => "wake up"}, fields)
 
-    {:ok, %{id: id}} = Hub.schedule(context.hub, user, params)
+    {:ok, %{id: id}} = Hub.schedule(context.hub, params)
     set(context.hub, id, at: now() - 1, due_at: now() - 1, next_try_at: now() - 1)
     id
   end
@@ -112,8 +102,6 @@ defmodule Helyx.Test.HubWake do
       )
   end
 
-  # The connection inside the handle of the store, for the row of a schedule
-  # that only SQL writes.
   defp conn(%{db: db}), do: db
 
   def poll(hub), do: send(hub, :wake_poll)

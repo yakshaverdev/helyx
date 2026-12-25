@@ -30,6 +30,9 @@ defmodule Helyx.Transport.WebSocket.Hello do
     end
   end
 
+  def authenticate(%{listener: :public}, %{"token" => token}) when token != nil,
+    do: {:close, 4401}
+
   def authenticate(%{listener: :public} = state, hello), do: Handshake.public(state, hello)
 
   def authenticate(%{listener: :loopback} = state, hello) do

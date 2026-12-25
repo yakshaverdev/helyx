@@ -987,8 +987,8 @@ fn typed_replies_decode_results_errors_and_breaks() {
     }
 
     // session.organize returns the updated record.
-    let record = json!({"session": "s1", "owner": {"id": "u1", "name": "ada"},
-        "project": null, "title": "", "labels": [], "visibility": "private",
+    let record = json!({"session": "s1",
+        "project": null, "title": "", "labels": [],
         "archived": false, "created_at": 1, "updated_at": 1, "cwd": "/r",
         "model": "fake/echo", "prompt": "", "active_at": 1, "parent": null,
         "status": "idle", "pinned": true, "snoozed_until": null, "settled_at": null,

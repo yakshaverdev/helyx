@@ -213,7 +213,9 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
 
       s = Client.open(port)
       assert_receive {:hello, [%{connection: conn}]}
-      assert %{"ok" => true, "result" => %{"ran" => "hub.me"}} = req(s, "1", "hub.me")
+
+      assert %{"ok" => true, "result" => %{"ran" => "hub.projects.list"}} =
+               req(s, "1", "hub.projects.list")
 
       assert %{"ok" => true, "result" => %{"ran" => "sessions.saved"}} =
                req(s, "2", "sessions.saved", %{"limit" => 5})
@@ -221,7 +223,7 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
       assert_err(s, "3", "hub.records.get", "session_not_found", %{"session" => @missing})
 
       # Run ops bypass check; check only fires once start/sessions.live run below.
-      for op <- ~w(hub.me sessions.saved hub.records.get),
+      for op <- ~w(hub.projects.list sessions.saved hub.records.get),
           do: assert_receive({:run, [:user, ^op, _]})
 
       refute_received {:check, _}
@@ -241,17 +243,17 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
       })
 
       s2 = Client.open(port)
-      assert_err(s2, "1", "hub.me", "timeout")
+      assert_err(s2, "1", "hub.projects.list", "timeout")
       Client.send_request(s2, "2", "sessions.live", %{})
       assert {:close, 4403} = Client.until_close(s2)
       :gen_tcp.close(s2)
 
       set_answers(table, %{run: fn _, _, _ -> {:close, 4403} end})
-      assert_req_closes(port, "hub.me")
+      assert_req_closes(port, "hub.projects.list")
 
       plain = start_supervised!({WebSocket, core: core, port: 0}, id: :plain)
       ps = Client.open(WebSocket.port(plain))
-      assert_err(ps, "1", "hub.me", "unknown_op")
+      assert_err(ps, "1", "hub.projects.list", "unknown_op")
       :gen_tcp.close(ps)
     end
 

@@ -1,7 +1,7 @@
 defmodule Helyx.Hub.Wake do
   @moduledoc false
 
-  alias Helyx.Hub.{Delivery, Live, Rules, Schedules}
+  alias Helyx.Hub.{Delivery, Schedules}
 
   @poll_ms 1_000
   @poll_rows 64
@@ -74,8 +74,6 @@ defmodule Helyx.Hub.Wake do
           task: task,
           schedule: row.id,
           session: row.session_id,
-          owner: row.owner,
-          token: row.token_id,
           subscription: row.subscription_id
         }
 
@@ -134,37 +132,30 @@ defmodule Helyx.Hub.Wake do
 
   defp settle(_state, _row, _outcome, _at, _deadline), do: :ok
 
-  def serve({:wake_place, row}, caller, deadline, state) do
+  def serve({:wake_place, row}, _caller, deadline, state) do
     with :ok <- holds(state, row),
          :ok <- alive(state, row, deadline),
-         :ok <- writable(state, row),
-         {:ok, state} <- Live.reserve(state, row.owner, caller, false) do
+         :ok <- writable(state, row) do
       {:ok, state}
     else
       :refused -> {refuse(state, row, deadline), state}
-      {:error, :too_many_sessions} -> {retry(state, row, deadline), state}
       error -> {error, state}
     end
   end
 
-  def serve({:wake_reload, row}, caller, _deadline, state) do
-    with :ok <- writable(state, row),
-         {:ok, state} <- Live.reserve(state, row.owner, caller, false) do
-      {:ok, state}
-    else
+  def serve({:wake_reload, row}, _caller, _deadline, state) do
+    case writable(state, row) do
+      :ok -> {:ok, state}
       :refused -> {{:error, :refused}, state}
       error -> {error, state}
     end
   end
 
-  def serve({:wake_resumed, row, pid}, caller, _deadline, state),
-    do: {:ok, Live.started(state, caller, row.session_id, pid, row.owner)}
+  def serve({:wake_retry, row}, _caller, deadline, state),
+    do: {retry(state, row, deadline), state}
 
-  def serve({:wake_retry, row}, caller, deadline, state),
-    do: {retry(state, row, deadline), Live.release(state, caller)}
-
-  def serve({:wake_refused, row}, caller, deadline, state),
-    do: {refuse(state, row, deadline), Live.release(state, caller)}
+  def serve({:wake_refused, row}, _caller, deadline, state),
+    do: {refuse(state, row, deadline), state}
 
   # Persist `unconfirmed` before sending so delivery remains at-most-once across crashes.
   def serve({:wake_decide, row}, _caller, deadline, state) do
@@ -217,22 +208,10 @@ defmodule Helyx.Hub.Wake do
     end
   end
 
-  defp writable(state, row) do
-    with :ok <- grant_holds(state, row),
-         {:ok, access} <- Rules.access(row.session_id, state) do
-      case Rules.allowed(:write, access, row.owner) do
-        :ok -> :ok
-        {:error, _} -> :refused
-      end
-    end
-  end
-
-  defp grant_holds(state, %{owner: owner, token_id: token_id}) do
-    token = if token_id == "", do: nil, else: token_id
-
-    case Rules.credential(%{user: owner, token: token}, state) do
-      :ok -> :ok
-      :revoked -> :refused
+  defp writable(%{store: mod, db: db}, row) do
+    case mod.exists?(db, row.session_id) do
+      {:ok, true} -> :ok
+      {:ok, false} -> :refused
       error -> error
     end
   end

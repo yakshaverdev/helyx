@@ -12,14 +12,9 @@
           "records": [
             {
               "session": "s2",
-              "owner": {
-                "id": "u1",
-                "name": "ada"
-              },
               "project": null,
               "title": "",
               "labels": [],
-              "visibility": "private",
               "archived": false,
               "created_at": 1,
               "updated_at": 1,
@@ -39,16 +34,11 @@
             },
             {
               "session": "s1",
-              "owner": {
-                "id": "u1",
-                "name": "ada"
-              },
               "project": "p1",
               "title": "work",
               "labels": [
                 "release"
               ],
-              "visibility": "hub",
               "archived": false,
               "created_at": 1,
               "updated_at": 2,
@@ -95,14 +85,9 @@
           "records": [
             {
               "session": "s3",
-              "owner": {
-                "id": "u1",
-                "name": "ada"
-              },
               "project": null,
               "title": "",
               "labels": [],
-              "visibility": "private",
               "archived": true,
               "created_at": 1,
               "updated_at": 1,
@@ -144,14 +129,9 @@
           "records": [
             {
               "session": "s1",
-              "owner": {
-                "id": "u1",
-                "name": "ada"
-              },
               "project": null,
               "title": "",
               "labels": [],
-              "visibility": "private",
               "archived": false,
               "created_at": 1,
               "updated_at": 1,
@@ -180,14 +160,9 @@
       "start": [
         {
           "session": "s1",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": null,
           "title": "",
           "labels": [],
-          "visibility": "private",
           "archived": false,
           "created_at": 1,
           "updated_at": 1,
@@ -207,14 +182,9 @@
         },
         {
           "session": "s2",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": null,
           "title": "",
           "labels": [],
-          "visibility": "private",
           "archived": false,
           "created_at": 1,
           "updated_at": 1,
@@ -239,14 +209,9 @@
           "kind": "changed",
           "record": {
             "session": "s1",
-            "owner": {
-              "id": "u1",
-              "name": "ada"
-            },
             "project": null,
             "title": "",
             "labels": [],
-            "visibility": "private",
             "archived": false,
             "created_at": 1,
             "updated_at": 2,
@@ -283,14 +248,9 @@
       "start": [
         {
           "session": "s2",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": null,
           "title": "",
           "labels": [],
-          "visibility": "private",
           "archived": false,
           "created_at": 1,
           "updated_at": 1,
@@ -315,14 +275,9 @@
           "kind": "new",
           "record": {
             "session": "s1",
-            "owner": {
-              "id": "u1",
-              "name": "ada"
-            },
             "project": null,
             "title": "",
             "labels": [],
-            "visibility": "private",
             "archived": false,
             "created_at": 2,
             "updated_at": 2,
@@ -359,14 +314,9 @@
       "start": [
         {
           "session": "s2",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": null,
           "title": "",
           "labels": [],
-          "visibility": "private",
           "archived": false,
           "created_at": 1,
           "updated_at": 1,
@@ -391,14 +341,9 @@
           "kind": "new",
           "record": {
             "session": "s1",
-            "owner": {
-              "id": "u1",
-              "name": "ada"
-            },
             "project": null,
             "title": "",
             "labels": [],
-            "visibility": "private",
             "archived": false,
             "created_at": 2,
             "updated_at": 2,
@@ -450,14 +395,9 @@
           "kind": "new",
           "record": {
             "session": "s1",
-            "owner": {
-              "id": "u1",
-              "name": "ada"
-            },
             "project": null,
             "title": "",
             "labels": [],
-            "visibility": "private",
             "archived": false,
             "created_at": 2,
             "updated_at": 2,
@@ -484,16 +424,11 @@
       "start": [
         {
           "session": "s1",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": "p1",
           "title": "work",
           "labels": [
             "release"
           ],
-          "visibility": "hub",
           "archived": false,
           "created_at": 1,
           "updated_at": 2,
@@ -516,14 +451,9 @@
         },
         {
           "session": "s2",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": null,
           "title": "",
           "labels": [],
-          "visibility": "private",
           "archived": false,
           "created_at": 1,
           "updated_at": 1,
@@ -564,14 +494,9 @@
       "start": [
         {
           "session": "s1",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": null,
           "title": "",
           "labels": [],
-          "visibility": "private",
           "archived": false,
           "created_at": 1,
           "updated_at": 1,
@@ -596,14 +521,9 @@
         "records": [
           {
             "session": "s2",
-            "owner": {
-              "id": "u1",
-              "name": "ada"
-            },
             "project": null,
             "title": "",
             "labels": [],
-            "visibility": "private",
             "archived": false,
             "created_at": 1,
             "updated_at": 1,
@@ -641,14 +561,9 @@
           "kind": "changed",
           "record": {
             "session": "s1",
-            "owner": {
-              "id": "u1",
-              "name": "ada"
-            },
             "project": null,
             "title": "",
             "labels": [],
-            "visibility": "private",
             "archived": false,
             "created_at": 1,
             "updated_at": 1,
@@ -704,14 +619,9 @@
       "start": [
         {
           "session": "s1",
-          "owner": {
-            "id": "u1",
-            "name": "ada"
-          },
           "project": null,
           "title": "",
           "labels": [],
-          "visibility": "private",
           "archived": false,
           "created_at": 1,
           "updated_at": 1,
@@ -766,14 +676,9 @@
               "records": [
                 {
                   "session": "s2",
-                  "owner": {
-                    "id": "u1",
-                    "name": "ada"
-                  },
                   "project": null,
                   "title": "",
                   "labels": [],
-                  "visibility": "private",
                   "archived": false,
                   "created_at": 1,
                   "updated_at": 1,
@@ -793,16 +698,11 @@
                 },
                 {
                   "session": "s1",
-                  "owner": {
-                    "id": "u1",
-                    "name": "ada"
-                  },
                   "project": "p1",
                   "title": "work",
                   "labels": [
                     "release"
                   ],
-                  "visibility": "hub",
                   "archived": false,
                   "created_at": 1,
                   "updated_at": 2,
@@ -847,14 +747,9 @@
               "kind": "changed",
               "record": {
                 "session": "s2",
-                "owner": {
-                  "id": "u1",
-                  "name": "ada"
-                },
                 "project": null,
                 "title": "",
                 "labels": [],
-                "visibility": "private",
                 "archived": false,
                 "created_at": 1,
                 "updated_at": 2,
@@ -915,14 +810,9 @@
             "records": [
               {
                 "session": "s3",
-                "owner": {
-                  "id": "u1",
-                  "name": "ada"
-                },
                 "project": null,
                 "title": "",
                 "labels": [],
-                "visibility": "private",
                 "archived": false,
                 "created_at": 1,
                 "updated_at": 1,

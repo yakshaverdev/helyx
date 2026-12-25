@@ -632,7 +632,7 @@ defmodule Helyx.Store do
         SELECT 1 FROM session_entries e
         WHERE e.session_id = s.id AND e.type = 'message'
       )
-    ORDER BY s.updated_at DESC, s.created_at DESC, s.rowid DESC
+    ORDER BY s.updated_at DESC, s.id DESC
     LIMIT 1
     """
 
@@ -653,7 +653,7 @@ defmodule Helyx.Store do
         SELECT 1 FROM session_entries e
         WHERE e.session_id = s.id AND e.type = 'message'
       )
-    ORDER BY s.updated_at DESC, s.created_at DESC, s.rowid DESC
+    ORDER BY s.updated_at DESC, s.id DESC
     LIMIT 1
     """
 
@@ -674,7 +674,7 @@ defmodule Helyx.Store do
         SELECT 1 FROM session_entries e
         WHERE e.session_id = s.id AND e.type = 'message'
       )
-    ORDER BY s.updated_at DESC, s.created_at DESC, s.rowid DESC
+    ORDER BY s.updated_at DESC, s.id DESC
     LIMIT 1
     """
 
@@ -685,11 +685,14 @@ defmodule Helyx.Store do
     end
   end
 
+  @max_saved_prompt_bytes 1_024
+
   defp do_list_saved(db, scope, limit, cursor) do
     {where, args} = build_saved_where(scope, cursor)
 
     sql = """
-    SELECT s.id, s.cwd, s.model, s.updated_at, s.prompt
+    SELECT s.id, s.cwd, s.model, s.updated_at,
+           CASE WHEN s.prompt IS NULL OR s.prompt = '' THEN '' ELSE substr(CAST(s.prompt AS BLOB), 1, #{@max_saved_prompt_bytes}) END
     FROM sessions s
     WHERE #{where}
     ORDER BY s.updated_at DESC, s.id DESC
@@ -704,7 +707,7 @@ defmodule Helyx.Store do
             cwd: cwd,
             model: model,
             mtime: max(updated_at, 0),
-            prompt: prompt || ""
+            prompt: cut_prompt(prompt || "")
           }
         end)
 
@@ -712,6 +715,12 @@ defmodule Helyx.Store do
       next = if rest != [], do: next_cursor(List.last(page))
       {:ok, page, next}
     end
+  end
+
+  defp cut_prompt(text) do
+    head = binary_part(text, 0, min(byte_size(text), @max_saved_prompt_bytes))
+    trims = for n <- 1..3, byte_size(head) > n, do: binary_part(head, 0, byte_size(head) - n)
+    Enum.find([head | trims], "", &String.valid?/1)
   end
 
   defp build_saved_where(scope, cursor) do

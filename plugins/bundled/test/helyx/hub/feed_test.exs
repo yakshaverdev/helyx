@@ -27,25 +27,13 @@ defmodule Helyx.Hub.FeedTest do
     start_supervised!({Helyx.Core, c_opts}, id: :core)
     before.(core)
     token = fn -> @server_token end
-    hub_opts = [core: core, default_owner: "owner", server_token: token] ++ hub_extra
+    hub_opts = [core: core, server_token: token] ++ hub_extra
     hub = start_supervised!({Hub, hub_opts}, id: :hub)
     transport = start_supervised!({WebSocket, core: core, port: 0, authority: Hub.authority(hub)})
     Map.merge(context, %{core: core, hub: hub, port: WebSocket.port(transport)})
   end
 
   defp open(port), do: Client.open(port, @server_token)
-
-  defp user(context, name) do
-    {:ok, %{id: id}} = Hub.add_user(context.hub, name)
-    {:ok, token} = Hub.create_token(context.hub, id, "laptop")
-    {:ok, socket} = Client.upgrade(context.port)
-    token_id = hd(String.split(token, "."))
-    hello = Map.put(Client.hello(Client.challenge(socket), token), "token", token_id)
-    Client.send_frame(socket, hello)
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    {id, socket}
-  end
-
   defp req(socket, op, params), do: Client.request(socket, "r", op, params)
 
   defp start(socket, model \\ "fake/echo"),
@@ -68,11 +56,6 @@ defmodule Helyx.Hub.FeedTest do
     record
   end
 
-  defp owner_id(hub) do
-    {:ok, users} = Hub.users(hub)
-    Enum.find(users, &(&1.name == "owner")).id
-  end
-
   defp live?(hub, id), do: Live.running?(:sys.get_state(hub), id)
 
   defp wait_listed(socket, id) do
@@ -80,11 +63,6 @@ defmodule Helyx.Hub.FeedTest do
       %{"result" => %{"items" => items}} = req(socket, "hub.records.search", %{"limit" => 256})
       Enum.any?(items, &(&1["session"] == id))
     end)
-  end
-
-  defp stop_and_wait(context, id) do
-    :ok = Helyx.Sessions.stop(%Helyx.Session{id: id, core: context.core})
-    Events.wait_until(fn -> not live?(context.hub, id) end)
   end
 
   defp script_block(core) do
@@ -119,7 +97,7 @@ defmodule Helyx.Hub.FeedTest do
     end)
   end
 
-  test "seeds live sessions, records Core starts, scans files, and keeps user owner", context do
+  test "seeds live sessions, records Core starts, and backfills pre-existing sessions", context do
     before = fn core -> send(self(), {:pre, start_core(core).id, saved_core(core)}) end
     context = serve(context, before: before)
     assert_received {:pre, pre_live_id, pre_stopped_id}
@@ -128,7 +106,7 @@ defmodule Helyx.Hub.FeedTest do
 
     for id <- [pre_live_id, post_live.id] do
       wait_listed(owner, id)
-      assert %{"owner" => %{"name" => "owner"}, "status" => "idle"} = record(owner, id)
+      assert %{"status" => "idle"} = record(owner, id)
     end
 
     cwd = File.cwd!()
@@ -136,14 +114,6 @@ defmodule Helyx.Hub.FeedTest do
     assert %{"prompt" => "hi", "cwd" => ^cwd} = Enum.find(saved, &(&1["id"] == pre_stopped_id))
     %{"result" => %{"items" => items}} = req(owner, "hub.records.search", %{"limit" => 256})
     assert %{"title" => ""} = Enum.find(items, &(&1["session"] == pre_stopped_id))
-
-    # Feed row and wire start race; the starting user always wins ownership.
-    {ann_id, ann} = user(context, "ann")
-
-    for _ <- 1..20 do
-      %{"result" => %{"session" => id}} = start(ann)
-      assert %{"owner" => %{"id" => ^ann_id}} = record(ann, id)
-    end
   end
 
   test "a session that stops for idleness keeps its row, leaves live set, and reloads", context do
@@ -155,37 +125,7 @@ defmodule Helyx.Hub.FeedTest do
     wait_listed(owner, id)
     assert %{"status" => "stopped"} = record(owner, id)
     assert %{"ok" => true} = req(owner, "prompt", %{"session" => id, "text" => "again"})
-    assert Hub.actor(context.hub, id) == {:ok, owner_id(context.hub)}
-  end
-
-  test "live cap counts Core starts and stopped-session loads, including unrecorded files",
-       context do
-    before = fn core -> send(self(), {:file_only, saved_core(core)}) end
-    context = serve(context, max_live_sessions: 1, before: before)
-    assert_received {:file_only, file_id}
-    owner = open(context.port)
-    owner_id = owner_id(context.hub)
-
-    # Text op to a stopped session with a file and no row derives default owner and loads it.
-    assert %{"ok" => true} = req(owner, "prompt", %{"session" => file_id, "text" => "again"})
-    assert Hub.actor(context.hub, file_id) == {:ok, owner_id}
-    stop_and_wait(context, file_id)
-
-    # A session started outside Hub via Core API counts against the default owner's cap.
-    external = start_core(context.core)
-    wait_listed(owner, external.id)
-    assert %{"error" => %{"code" => "too_many_sessions"}} = start(owner)
-    stop_and_wait(context, external.id)
-
-    # Prompting a stopped session takes the user's live slot and binds the starter.
-    script_block(context.core)
-    %{"result" => %{"session" => id}} = start(owner, "fake/block")
-    stop_and_wait(context, id)
-    assert %{"ok" => true} = req(owner, "prompt", %{"session" => id, "text" => "again"})
-    assert_receive {:blocked, ^id}
-    assert live?(context.hub, id)
-    assert %{"error" => %{"code" => "too_many_sessions"}} = start(owner)
-    assert Hub.actor(context.hub, id) == {:ok, owner_id}
+    Events.wait_until(fn -> live?(context.hub, id) end)
   end
 
   test "a prompt that meets the idle stop under a Hub loads it and sends again", context do
@@ -235,7 +175,7 @@ defmodule Helyx.Hub.FeedTest do
     old_pid = Process.whereis(feed_name)
     assert is_pid(old_pid)
     assert :ok = Supervisor.terminate_child(context.core, feed_name)
-    assert {:ok, _} = Hub.users(hub)
+    assert {:ok, _} = Hub.peers(hub)
 
     :ok = :sys.suspend(hub)
 
@@ -252,7 +192,7 @@ defmodule Helyx.Hub.FeedTest do
     Events.wait_until(fn -> watching_all?(feed_name, hub) end)
     assert %{"type" => "records"} = recv_frame(sub)
     wait_listed(owner, during.id)
-    assert %{"owner" => %{"name" => "owner"}, "status" => "idle"} = record(owner, during.id)
+    assert %{"status" => "idle"} = record(owner, during.id)
     assert_live_and_unread(context.core, owner, "after restart")
 
     # Also re-watches when a feed_registry partition worker crashes.

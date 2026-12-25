@@ -34,14 +34,10 @@ defmodule Helyx.Tool.SubscriptionTest do
 
     start_supervised!({Helyx.Core, core_opts}, id: :core)
 
-    hub_spec =
-      Supervisor.child_spec({Hub, name: hub_name, core: core, default_owner: "owner"}, id: :hub)
-
+    hub_spec = Supervisor.child_spec({Hub, name: hub_name, core: core}, id: :hub)
     hub = start_supervised!(hub_spec)
-    {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
-    {:ok, %{id: bob}} = Hub.add_user(hub, "bob")
 
-    %{core: core, hub: hub, ann: ann, bob: bob, dir: dir}
+    %{core: core, hub: hub, dir: dir}
   end
 
   defp call(name, args),
@@ -49,10 +45,10 @@ defmodule Helyx.Tool.SubscriptionTest do
 
   defp ok_text(%Message{is_error: false} = msg), do: Message.text(msg)
 
-  defp coordinate(ctx, user, calls) do
+  defp coordinate(ctx, calls) do
     model = "coord_#{System.unique_integer([:positive])}"
     :ok = Fake.script(ctx.core, model, Enum.map(calls, &[&1]) ++ [["Done."]])
-    {:ok, session} = Hub.start_session(ctx.hub, user, model: "fake/#{model}", cwd: ctx.dir)
+    {:ok, session} = Hub.start_session(ctx.hub, model: "fake/#{model}", cwd: ctx.dir)
 
     task =
       Task.async(fn ->
@@ -66,36 +62,34 @@ defmodule Helyx.Tool.SubscriptionTest do
     for %Event{type: :tool_execution_end, data: %{message: m}} <- events, do: m
   end
 
-  defp start_session(ctx, user) do
-    {:ok, session} = Hub.start_session(ctx.hub, user, model: "fake/echo", cwd: ctx.dir)
+  defp start_session(ctx) do
+    {:ok, session} = Hub.start_session(ctx.hub, model: "fake/echo", cwd: ctx.dir)
     session
   end
 
-  defp subscribe!(ctx, user, session, prompt, extra \\ %{}) do
+  defp subscribe!(ctx, session, prompt, extra \\ %{}) do
     params = Map.merge(%{"session" => session.id, "prompt" => prompt}, extra)
-    {:ok, %{subscription: sub, secret: secret}} = Hub.subscribe(ctx.hub, user, params)
+    {:ok, %{subscription: sub, secret: secret}} = Hub.subscribe(ctx.hub, params)
     {sub, secret}
   end
 
-  test "subscription_list and subscription_delete enforce isolation, formatting, and CRUD", ctx do
-    ann_session = start_session(ctx, ctx.ann)
-    ann_other = start_session(ctx, ctx.ann)
+  test "subscription_list and subscription_delete handle formatting, missing ids, and CRUD",
+       ctx do
+    [empty] = coordinate(ctx, [call("subscription_list", %{})])
+    assert ok_text(empty) == "no event subscriptions"
+
+    session1 = start_session(ctx)
+    session2 = start_session(ctx)
     label = %{"label" => "hook"}
-    {sub, secret} = subscribe!(ctx, ctx.ann, ann_session, "event: {{payload}}", label)
+    {sub, secret} = subscribe!(ctx, session1, "event: {{payload}}", label)
     cut_tpl = "line\n\"q\" " <> String.duplicate("p", 300) <> "{{payload}}"
-    {cut_sub, cut_secret} = subscribe!(ctx, ctx.ann, ann_other, cut_tpl)
+    {cut_sub, cut_secret} = subscribe!(ctx, session2, cut_tpl)
 
-    # Another user sees none of ann's subscriptions.
-    [bob_empty] = coordinate(ctx, ctx.bob, [call("subscription_list", %{})])
-    assert ok_text(bob_empty) == "no event subscriptions"
-
-    {bob_sub, _} = subscribe!(ctx, ctx.bob, start_session(ctx, ctx.bob), "event: {{payload}}")
-
-    [all, one, other_del, del_sub, del_cut] =
-      coordinate(ctx, ctx.ann, [
+    [all, one, missing_del, del_sub, del_cut] =
+      coordinate(ctx, [
         call("subscription_list", %{}),
         call("subscription_list", %{"id" => sub.session}),
-        call("subscription_delete", %{"id" => bob_sub.id}),
+        call("subscription_delete", %{"id" => "AAAAAAAAAAAA"}),
         call("subscription_delete", %{"id" => sub.id}),
         call("subscription_delete", %{"id" => cut_sub.id})
       ])
@@ -117,25 +111,22 @@ defmodule Helyx.Tool.SubscriptionTest do
       refute body =~ s
     end
 
-    # Cross-user delete is denied; owner's deletes succeed while bob's survives.
-    assert %Message{is_error: true} = other_del
-    assert Message.text(other_del) =~ "no such event subscription"
+    assert %Message{is_error: true} = missing_del
+    assert Message.text(missing_del) =~ "no such event subscription"
     assert ok_text(del_sub) == "subscription #{sub.id} deleted"
     assert ok_text(del_cut) == "subscription #{cut_sub.id} deleted"
-    assert {:ok, []} = Hub.subscriptions(ctx.hub, ctx.ann, nil)
-    assert {:ok, [%{id: bob_id}]} = Hub.subscriptions(ctx.hub, ctx.bob, nil)
-    assert bob_id == bob_sub.id
+    assert {:ok, []} = Hub.subscriptions(ctx.hub, nil)
   end
 
   test "subscription_list stays under the result bound at the 256-subscription cap", ctx do
     template = String.duplicate("p", @max_template - 11) <> "{{payload}}"
 
     for _ <- 1..16 do
-      session = start_session(ctx, ctx.ann)
-      for _ <- 1..16, do: subscribe!(ctx, ctx.ann, session, template)
+      session = start_session(ctx)
+      for _ <- 1..16, do: subscribe!(ctx, session, template)
     end
 
-    [result] = coordinate(ctx, ctx.ann, [call("subscription_list", %{})])
+    [result] = coordinate(ctx, [call("subscription_list", %{})])
     text = ok_text(result)
     assert byte_size(text) < 60_100
     assert text =~ ~r/\n\d+ more not shown; list the subscriptions of one session/

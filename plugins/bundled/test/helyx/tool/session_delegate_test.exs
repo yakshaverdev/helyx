@@ -59,13 +59,12 @@ defmodule Helyx.Tool.SessionDelegateTest do
 
     start_supervised!({Helyx.Core, core_opts}, id: :core)
 
-    hub = start_supervised!({Hub, name: hub_name, core: core, default_owner: "owner"}, id: :hub)
-    {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
+    hub = start_supervised!({Hub, name: hub_name, core: core}, id: :hub)
 
     gate = :"gate_#{System.unique_integer([:positive])}"
     Process.register(self(), gate)
 
-    %{core: core, hub: hub, ann: ann, dir: dir, wt_root: root, gate: Atom.to_string(gate)}
+    %{core: core, hub: hub, dir: dir, wt_root: root, gate: Atom.to_string(gate)}
   end
 
   defp call(name, args),
@@ -82,7 +81,7 @@ defmodule Helyx.Tool.SessionDelegateTest do
 
   defp parent(ctx, responses) do
     opts = [model: scripted(ctx, responses), cwd: ctx.dir]
-    {:ok, session} = Hub.start_session(ctx.hub, ctx.ann, opts)
+    {:ok, session} = Hub.start_session(ctx.hub, opts)
     {:ok, _, ref} = Session.subscribe(session)
     {session, ref}
   end
@@ -301,7 +300,7 @@ defmodule Helyx.Tool.SessionDelegateTest do
       ])
 
     {:ok, parent} =
-      Hub.start_session(context.hub, context.ann,
+      Hub.start_session(context.hub,
         model: p_model,
         cwd: context.dir,
         permission_mode: :supervised
@@ -326,7 +325,7 @@ defmodule Helyx.Tool.SessionDelegateTest do
       ])
 
     {:ok, p2} =
-      Hub.start_session(context.hub, context.ann,
+      Hub.start_session(context.hub,
         model: p2_model,
         cwd: context.dir,
         tools: ["session_delegate", "not_installed"]
@@ -349,7 +348,7 @@ defmodule Helyx.Tool.SessionDelegateTest do
         ["Woken."]
       ])
 
-    {:ok, p3} = Hub.start_session(context.hub, context.ann, model: p3_model)
+    {:ok, p3} = Hub.start_session(context.hub, model: p3_model)
     {:ok, _, _} = Session.subscribe(p3)
     :ok = Session.prompt(p3, "go")
     events = collect_until(:turn_end)

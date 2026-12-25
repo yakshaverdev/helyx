@@ -11,7 +11,7 @@ defmodule Helyx.Coordinator.DelegateWatcher do
   # to the turn end. The parent gets each notice as a follow-up, which starts
   # a turn at once when no turn runs and queues after the running turn
   # otherwise. A parent that its idle stop unloaded loads through
-  # `Helyx.Hub.resume/3` first (`Helyx.Send`).
+  # `Helyx.Hub.resume/2` first (`Helyx.Send`).
 
   require Logger
 
@@ -22,12 +22,10 @@ defmodule Helyx.Coordinator.DelegateWatcher do
   @default_max_ms :timer.hours(6)
   @ready_ms 10_000
 
-  @enforce_keys [:hub, :user, :core, :parent_id, :child_id, :title]
+  @enforce_keys [:hub, :core, :parent_id, :child_id, :title]
 
   defstruct [
     :hub,
-    :user,
-    :token,
     :limits,
     :core,
     :parent_id,
@@ -189,25 +187,19 @@ defmodule Helyx.Coordinator.DelegateWatcher do
 
   defp deliver(watch, text) do
     parent = %Session{id: watch.parent_id, core: watch.core}
-    params = %{"session" => watch.parent_id, "text" => text}
 
     opts =
       [origin: %{kind: :product, id: "delegate:" <> watch.child_id}] ++
-        if(watch.token, do: [grant: watch.token], else: []) ++
         if(watch.limits, do: [limits: watch.limits], else: [])
 
-    with :ok <-
-           Helyx.Hub.authorize(watch.hub, watch.user, "follow_up", params, token: watch.token),
-         :ok <-
-           Helyx.Send.text(
-             parent,
-             &follow_up(&1, text, opts),
-             fn ->
-               Helyx.Hub.resume(watch.hub, watch.user, watch.parent_id, token: watch.token)
-             end
-           ) do
-      :ok
-    else
+    case Helyx.Send.text(
+           parent,
+           &follow_up(&1, text, opts),
+           fn -> Helyx.Hub.resume(watch.hub, watch.parent_id) end
+         ) do
+      :ok ->
+        :ok
+
       {:error, reason} ->
         Logger.warning(
           "session_delegate: the outcome of #{watch.child_id} did not reach " <>

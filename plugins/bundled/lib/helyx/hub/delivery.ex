@@ -26,8 +26,8 @@ defmodule Helyx.Hub.Delivery do
              core,
              [id: session.id, require_limits: true, persist_limits: false] ++ @unattended_limits
            ) do
-        {:ok, resumed, _origin} ->
-          Hub.call(hub, {:wake_resumed, row, Helyx.Session.pid(resumed)})
+        {:ok, _resumed, _origin} ->
+          :ok
 
         {:error, reason} ->
           _ = Hub.call(hub, {failed(reason), row})
@@ -68,26 +68,18 @@ defmodule Helyx.Hub.Delivery do
 
   defp reload(hub, core, row) do
     case safe_hub_call(hub, {:wake_reload, row}) do
-      :ok ->
-        resume_reloaded(hub, core, row)
-
-      {:error, reason} ->
-        {:error, {:load, reason}}
+      :ok -> resume_reloaded(core, row)
+      {:error, reason} -> {:error, {:load, reason}}
     end
   end
 
-  defp resume_reloaded(hub, core, row) do
+  defp resume_reloaded(core, row) do
     case Helyx.Sessions.resume(
            core,
            [id: row.session_id, require_limits: true, persist_limits: false] ++ @unattended_limits
          ) do
-      {:ok, loaded, _origin} ->
-        _ = safe_hub_call(hub, {:wake_resumed, row, Helyx.Session.pid(loaded)})
-        {:ok, loaded}
-
-      {:error, reason} ->
-        _ = safe_hub_call(hub, :release)
-        {:error, {:load, reason}}
+      {:ok, loaded, _origin} -> {:ok, loaded}
+      {:error, reason} -> {:error, {:load, reason}}
     end
   end
 
@@ -113,11 +105,6 @@ defmodule Helyx.Hub.Delivery do
       origin: %{kind: :product, id: row.delivery_id},
       limits: @unattended_limits
     ]
-
-    opts =
-      if is_binary(row.token_id) and row.token_id != "",
-        do: Keyword.put(opts, :grant, row.token_id),
-        else: opts
 
     Helyx.Session.send_text(session, :prompt, row.prompt, opts)
   catch

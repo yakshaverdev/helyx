@@ -15,18 +15,6 @@ use crate::json::Json;
 /// (`test/fixtures/wire/bounds.json`, `record_rows`).
 pub const MAX_ROWS: usize = 1_024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct User {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Visibility {
-    Private,
-    Hub,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParentKind {
     Child,
@@ -78,11 +66,9 @@ pub struct Inbox {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub session: String,
-    pub owner: User,
     pub project: Option<String>,
     pub title: String,
     pub labels: Vec<String>,
-    pub visibility: Visibility,
     pub archived: bool,
     pub created_at: u64,
     pub updated_at: u64,
@@ -213,14 +199,9 @@ pub fn parse_record(value: &Json) -> Checked<Record> {
 
     Ok(Record {
         session: id(map, "session", "record")?.to_owned(),
-        owner: parse_user(field(map, "owner", "record")?)?,
         project: string_or_null(map, "project", "record")?.map(str::to_owned),
         title: string(map, "title", "record")?.to_owned(),
         labels: strings(map, "labels", "record")?,
-        visibility: match one_of(map, "visibility", &["private", "hub"], "record")? {
-            "private" => Visibility::Private,
-            _ => Visibility::Hub,
-        },
         archived: boolean(map, "archived", "record")?,
         created_at: int_key(map, "created_at", "record")?,
         updated_at: int_key(map, "updated_at", "record")?,
@@ -264,15 +245,6 @@ fn parse_inbox(map: &Json) -> Checked<Inbox> {
             _ => InboxState::Archived,
         },
         unread: boolean(map, "unread", "record")?,
-    })
-}
-
-fn parse_user(value: &Json) -> Checked<User> {
-    let map = object(value, "record owner")?;
-
-    Ok(User {
-        id: id(map, "id", "record owner")?.to_owned(),
-        name: string(map, "name", "record owner")?.to_owned(),
     })
 }
 

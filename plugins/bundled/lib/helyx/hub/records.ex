@@ -2,97 +2,57 @@ defmodule Helyx.Hub.Records do
   @moduledoc false
 
   alias Helyx.Hub.Live, as: HubLive
-  alias Helyx.Hub.Rules
 
   @max_projects 256
 
-  def handle({:record_get, auth, session_id}, _deadline, state) do
-    with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, state),
-         :ok <- Rules.allowed(:read, access, auth.user),
-         do: row_view(session_id, auth.user, state)
+  def handle({:record_get, session_id}, _deadline, state), do: row_view(session_id, state)
+
+  def handle({:record_update, session_id, changes}, deadline, %{store: mod, db: db} = state) do
+    with :ok <- mod.update_record(db, session_id, changes, deadline) |> missing(),
+         do: row_view(session_id, state)
   end
 
-  def handle({:record_update, auth, session_id, changes}, deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, state),
-         :ok <- Rules.allowed(:write, access, auth.user),
-         :ok <- mod.update_record(db, session_id, changes, deadline),
-         do: row_view(session_id, auth.user, state)
+  def handle({:record_organize, session_id, action}, deadline, %{store: mod, db: db} = state) do
+    changes = organize(action, session_id, state)
+
+    with :ok <- mod.organize_record(db, session_id, changes, deadline) |> missing(),
+         do: row_view(session_id, mark_read_synced(state, session_id, action))
   end
 
-  def handle(
-        {:record_organize, auth, session_id, action},
-        deadline,
-        %{store: mod, db: db} = state
-      ) do
-    with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, state),
-         :ok <- Rules.allowed(:write, access, auth.user),
-         changes = organize(action, session_id, state),
-         :ok <- mod.organize_record(db, session_id, changes, deadline),
-         do: row_view(session_id, auth.user, mark_read_synced(state, session_id, action))
+  def handle({:record_delete, session_id}, deadline, %{store: mod, db: db}) do
+    mod.delete_record(db, session_id, deadline) |> missing()
   end
 
-  def handle({:record_delete, auth, session_id}, deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, state),
-         :ok <- Rules.allowed(:write, access, auth.user),
-         do: mod.delete_record(db, session_id, state.default_owner_id, deadline)
-  end
-
-  def handle({:record_search, auth, filters}, _deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state),
-         :ok <- own_project(auth.user, filters[:project_id], state),
-         {:ok, rows} <- mod.search(db, auth.user, filters, HubLive.pending_ids(state)) do
+  def handle({:record_search, filters}, _deadline, %{store: mod, db: db} = state) do
+    with :ok <- project_exists(filters[:project_id], state),
+         {:ok, rows} <- mod.search(db, filters) do
       {page, more} = Enum.split(rows, filters.limit)
       next = if more != [], do: cursor(List.last(page))
 
-      with {:ok, views} <- views(page, auth.user, state), do: {:ok, views, next}
+      with {:ok, views} <- views(page, state), do: {:ok, views, next}
     end
   end
 
-  def handle({:saved, auth, cwd, cursor, limit}, _deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state) do
-      mod.saved(db, auth.user, cwd, cursor, limit + 1, HubLive.pending_ids(state))
-    end
-  end
+  def handle(:projects, _deadline, %{store: mod, db: db}), do: mod.projects(db)
 
-  def handle({:newest, auth, cwd}, _deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state),
-         {:ok, row} <- mod.newest(db, auth.user, cwd, HubLive.pending_ids(state)),
-         do: {:ok, row.session_id}
-  end
-
-  def handle({:projects, auth}, _deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state), do: mod.projects(db, auth.user)
-  end
-
-  def handle({:project_create, auth, fields}, deadline, %{store: mod, db: db} = state) do
+  def handle({:project_create, fields}, deadline, %{store: mod, db: db}) do
     project = %{
       id: Helyx.Hub.Schedules.new_id(),
-      owner: auth.user,
       name: fields.name,
       icon: Map.get(fields, :icon),
       created_at: System.os_time(:second)
     }
 
-    with :ok <- Rules.credential(auth, state),
-         :ok <- mod.put_project(db, project, @max_projects, deadline),
-         do: {:ok, Map.delete(project, :owner)}
+    with :ok <- mod.put_project(db, project, @max_projects, deadline), do: {:ok, project}
   end
 
-  def handle({:project_update, auth, project_id, changes}, deadline, state) do
-    %{store: mod, db: db} = state
-
-    with :ok <- Rules.credential(auth, state),
-         :ok <- mod.update_project(db, auth.user, project_id, changes, deadline) |> unknown(),
-         do: mod.project(db, auth.user, project_id)
+  def handle({:project_update, project_id, changes}, deadline, %{store: mod, db: db}) do
+    with :ok <- mod.update_project(db, project_id, changes, deadline) |> unknown(),
+         do: mod.project(db, project_id)
   end
 
-  def handle({:project_delete, auth, project_id}, deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state),
-         do: mod.delete_project(db, auth.user, project_id, deadline) |> unknown()
+  def handle({:project_delete, project_id}, deadline, %{store: mod, db: db}) do
+    mod.delete_project(db, project_id, deadline) |> unknown()
   end
 
   defp organize(:pin, _id, _state), do: %{pinned: true}
@@ -164,13 +124,16 @@ defmodule Helyx.Hub.Records do
     end
   end
 
+  defp missing({:error, :not_found}), do: {:error, :session_not_found}
+  defp missing(other), do: other
+
   defp unknown({:error, :not_found}), do: {:error, :unknown_project}
   defp unknown(other), do: other
 
-  defp own_project(_user, nil, _state), do: :ok
+  defp project_exists(nil, _state), do: :ok
 
-  defp own_project(user, project_id, %{store: mod, db: db}) do
-    case mod.project(db, user, project_id) do
+  defp project_exists(project_id, %{store: mod, db: db}) do
+    case mod.project(db, project_id) do
       {:ok, _project} -> :ok
       error -> unknown(error)
     end
@@ -178,32 +141,26 @@ defmodule Helyx.Hub.Records do
 
   defp cursor(row), do: "#{row.updated_at}:#{row.session_id}"
 
-  defp row_view(session_id, user, %{store: mod, db: db} = state) do
+  defp row_view(session_id, %{store: mod, db: db} = state) do
     case mod.record(db, session_id) do
-      {:ok, row} -> with {:ok, [view]} <- views([row], user, state), do: {:ok, view}
+      {:ok, row} -> with {:ok, [view]} <- views([row], state), do: {:ok, view}
       {:error, :not_found} -> {:error, :session_not_found}
       error -> error
     end
   end
 
-  # Expose `project` only to the record's owner; `status`, `inbox`, and `unread` are derived.
   @doc false
-  def views(rows, user, %{store: mod, db: db} = state) do
-    with {:ok, labels} <- mod.labels(db, Enum.map(rows, & &1.session_id)),
-         {:ok, users} <- mod.users(db) do
-      names = Map.new(users, &{&1.id, &1.name})
-
+  def views(rows, %{store: mod, db: db} = state) do
+    with {:ok, labels} <- mod.labels(db, Enum.map(rows, & &1.session_id)) do
       {:ok,
        Enum.map(rows, fn row ->
          status = HubLive.status(state, row.session_id)
 
          %{
            session: row.session_id,
-           owner: %{id: row.owner, name: Map.fetch!(names, row.owner)},
-           project: if(row.owner == user, do: row.project_id),
+           project: row.project_id,
            title: row.title,
            labels: Map.get(labels, row.session_id, []),
-           visibility: row.visibility,
            archived: row.archived,
            created_at: row.created_at,
            updated_at: row.updated_at,
@@ -226,19 +183,17 @@ defmodule Helyx.Hub.Records do
   end
 
   @doc false
-  def view(row, user, state) do
-    with {:ok, [view]} <- views([row], user, state), do: {:ok, view}
+  def view(row, state) do
+    with {:ok, [view]} <- views([row], state), do: {:ok, view}
   end
 
   @doc false
   def wire(view) do
     %{
       "session" => view.session,
-      "owner" => %{"id" => view.owner.id, "name" => view.owner.name},
       "project" => view.project,
       "title" => view.title,
       "labels" => view.labels,
-      "visibility" => view.visibility,
       "archived" => view.archived,
       "created_at" => view.created_at,
       "updated_at" => view.updated_at,

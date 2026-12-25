@@ -4,8 +4,8 @@ defmodule Helyx.Hub.Access.Subscriptions do
   alias Helyx.Hub
   alias Helyx.Hub.{Access, Subscriptions}
 
-  def create(arg, auth, {id, fields}) do
-    case create_row(arg, auth, id, fields) do
+  def create(arg, {id, fields}) do
+    case create_row(arg, id, fields) do
       {:ok, row} ->
         {:ok,
          %{"subscription" => wire(row), "secret" => row.secret, "path" => Subscriptions.path(row)}}
@@ -15,8 +15,8 @@ defmodule Helyx.Hub.Access.Subscriptions do
     end
   end
 
-  def list(arg, auth, id) do
-    case list_rows(arg, auth, id) do
+  def list(arg, id) do
+    case list_rows(arg, id) do
       {:ok, rows} -> {:ok, %{"subscriptions" => Enum.map(rows, &wire/1)}}
       other -> Access.error(other)
     end
@@ -48,13 +48,13 @@ defmodule Helyx.Hub.Access.Subscriptions do
   end
 
   @doc false
-  def create_row(arg, auth, id, fields) do
-    Hub.call(arg.hub, {:subscription_create, auth, id, fields}, Map.get(arg, :until, :infinity))
+  def create_row(arg, id, fields) do
+    Hub.call(arg.hub, {:subscription_create, id, fields}, Map.get(arg, :until, :infinity))
   end
 
   @doc false
-  def list_rows(arg, auth, id) do
-    Hub.call(arg.hub, {:subscription_list, auth, id}, Map.get(arg, :until, :infinity))
+  def list_rows(arg, id) do
+    Hub.call(arg.hub, {:subscription_list, id}, Map.get(arg, :until, :infinity))
   end
 
   defp wire(row),

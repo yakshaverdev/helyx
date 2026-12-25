@@ -16,11 +16,11 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
 
   defp row(values), do: Tables.row(:subscriptions, values)
 
-  def subscriptions(db, owner, session_id) do
+  def subscriptions(db, session_id) do
     {where, args} =
       if session_id,
-        do: {"WHERE s.owner = ?1 AND s.session_id = ?2", [owner, session_id]},
-        else: {"WHERE s.owner = ?1", [owner]}
+        do: {"WHERE s.session_id = ?1", [session_id]},
+        else: {"", []}
 
     sql = @select <> where <> " ORDER BY s.created_at, s.id"
 
@@ -40,14 +40,13 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
     Map.put(row(values), :pending, pending == 1)
   end
 
-  def put_subscription(db, subscription, per_session, per_user, deadline) do
+  def put_subscription(db, subscription, per_session, max_total, deadline) do
     sql =
-      "SELECT (SELECT count(*) FROM subscriptions WHERE session_id = ?1), " <>
-        "(SELECT count(*) FROM subscriptions WHERE owner = ?2)"
+      "SELECT count(*) FILTER (WHERE session_id = ?1), count(*) FROM subscriptions"
 
     transaction(db, deadline, fn ->
-      with {:ok, [session, user]} <- one(db, sql, [subscription.session_id, subscription.owner]),
-           do: insert(db, subscription, session < per_session and user < per_user)
+      with {:ok, [session, total]} <- one(db, sql, [subscription.session_id]),
+           do: insert(db, subscription, session < per_session and total < max_total)
     end)
   end
 
@@ -61,9 +60,8 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
     )
   end
 
-  def delete_subscription(db, owner, id, deadline),
-    do:
-      delete(db, deadline, "DELETE FROM subscriptions WHERE id = ?1 AND owner = ?2", [id, owner])
+  def delete_subscription(db, id, deadline),
+    do: delete(db, deadline, "DELETE FROM subscriptions WHERE id = ?1", [id])
 
   # Keep `refused` sticky so the webhook endpoint stays inactive until deleted.
   def subscription_sent(db, id, at, outcome, deadline) do

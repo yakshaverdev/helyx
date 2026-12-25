@@ -22,7 +22,7 @@ defmodule Helyx.Hub.RecordsTest do
     start_supervised!({Helyx.Core, core_opts}, id: :core)
 
     hub_opts =
-      [core: core, default_owner: "owner", server_token: fn -> @server_token end] ++
+      [core: core, server_token: fn -> @server_token end] ++
         if(context[:store], do: [store: context.store], else: [])
 
     hub = start_supervised!(Supervisor.child_spec({Hub, hub_opts}, id: :hub))
@@ -30,25 +30,7 @@ defmodule Helyx.Hub.RecordsTest do
     %{hub: hub, port: WebSocket.port(transport), core: core}
   end
 
-  defp open(port, token \\ nil) do
-    {:ok, socket} = Client.upgrade(port)
-    nonce = Client.challenge(socket)
-
-    hello =
-      if token,
-        do: Map.put(Client.hello(nonce, token), "token", hd(String.split(token, "."))),
-        else: Client.hello(nonce, @server_token)
-
-    Client.send_frame(socket, hello)
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    socket
-  end
-
-  defp user(context, name) do
-    {:ok, %{id: id}} = Hub.add_user(context.hub, name)
-    {:ok, token} = Hub.create_token(context.hub, id, "laptop")
-    {id, open(context.port, token)}
-  end
+  defp open(port), do: Client.open(port, @server_token)
 
   defp start(socket, model \\ "fake/echo") do
     params = %{"cwd" => File.cwd!(), "model" => model}
@@ -73,11 +55,6 @@ defmodule Helyx.Hub.RecordsTest do
     assert got["ok"] == false
   end
 
-  defp assert_unknown_project(got, missing, label \\ "") do
-    assert got["error"] == missing["error"], label
-    assert err_code(got) == "unknown_project", label
-  end
-
   defp page_all(search, cursor \\ nil) do
     params = if cursor, do: %{"limit" => 2, "after" => cursor}, else: %{"limit" => 2}
     %{"result" => %{"items" => items, "next" => next}} = search.(params)
@@ -85,57 +62,19 @@ defmodule Helyx.Hub.RecordsTest do
     if next, do: [ids | page_all(search, next)], else: [ids]
   end
 
-  describe "refused equals missing (decision 8, Boundaries)" do
-    test "every operation on a private session of another user, running and stopped", context do
-      {_, ann} = user(context, "ann")
-      running = start(ann)
-      stopped = start(ann)
-      %{"ok" => true} = req(ann, "stop", %{"session" => stopped})
-      owner = open(context.port)
-      {_, bob} = user(context, "bob")
-      big_answer = %{"a" => String.duplicate("b", Helyx.Session.max_answer_bytes())}
-      long_origin = %{"kind" => "product", "id" => String.duplicate("o", 300)}
-
-      cases = [
-        {"subscribe", %{}},
-        {"history", %{"instance_id" => "x", "before" => "y"}},
-        {"prompt", %{"text" => "hi"}},
-        {"prompt", %{"text" => "hi", "origin" => %{"kind" => "product", "id" => ""}}},
-        {"prompt", %{"text" => "hi", "origin" => long_origin}},
-        {"steer", %{"text" => "hi"}},
-        {"follow_up", %{"text" => "hi"}},
-        {"abort", %{}},
-        {"set_model", %{"model" => "fake/echo"}},
-        {"set_model", %{"model" => "not a model ref"}},
-        {"compact", %{}},
-        {"answer", %{"ask_id" => "a", "answer" => %{}}},
-        {"answer", %{"ask_id" => "a", "answer" => big_answer}},
-        {"stop", %{}},
-        {"resume", %{}},
-        {"hub.records.get", %{}},
-        {"hub.records.update", %{"title" => "t"}},
-        {"hub.records.delete", %{}}
-      ]
-
-      for socket <- [owner, bob], {op, params} <- cases, refused <- [running, stopped] do
-        assert_missing_eq(socket, op, refused, params)
-      end
-    end
-  end
-
   describe "hub.records" do
-    test "get returns owner, fields, prompt updates, child parent link, and omits stored",
+    test "get returns fields, prompt updates, child parent link, and omits owner/visibility/stored",
          context do
-      {ann_id, ann} = user(context, "ann")
-      session = start(ann)
-      rec = record(ann, session)
-      assert rec["session"] == session and rec["owner"] == %{"id" => ann_id, "name" => "ann"}
-      assert %{"visibility" => "private", "labels" => [], "title" => ""} = rec
-
       owner = open(context.port)
       own = start(owner)
-      assert %{"created_at" => at, "owner" => %{"name" => "owner"}} = record(owner, own)
+      rec = record(owner, own)
+      assert rec["session"] == own
+      assert %{"labels" => [], "title" => "", "created_at" => at} = rec
       assert is_integer(at)
+      refute Map.has_key?(rec, "owner")
+      refute Map.has_key?(rec, "visibility")
+      refute Map.has_key?(rec, "stored")
+
       assert %{"ok" => true} = req(owner, "prompt", %{"session" => own, "text" => "first words"})
       wait_rec(owner, own, &(&1["status"] == "idle" and &1["prompt"] == "first words"))
 
@@ -144,9 +83,8 @@ defmodule Helyx.Hub.RecordsTest do
       assert %{"parent" => nil} = own_rec
       assert own_rec["cwd"] == File.cwd!()
       assert is_integer(own_rec["active_at"])
-      refute Map.has_key?(own_rec, "stored")
 
-      # Child session parent link is recorded by the feed and repaired on get after delete.
+      # Child session parent link comes from Core's parent_session_id even after metadata reset.
       link = %{session_id: own, call_id: "call-1"}
       expected = %{"session" => own, "kind" => "child"}
 
@@ -178,11 +116,10 @@ defmodule Helyx.Hub.RecordsTest do
       end
     end
 
-    test "update bounds, hub visibility ACL, projects, and delete handoff", context do
-      {_, ann} = user(context, "ann")
-      {_, bob} = user(context, "bob")
-      session = start(ann)
-      upd = &ok_record(update(ann, session, &1))
+    test "update bounds, projects, and delete metadata reset", context do
+      owner = open(context.port)
+      session = start(owner)
+      upd = &ok_record(update(owner, session, &1))
 
       for fields <- [
             %{},
@@ -196,65 +133,47 @@ defmodule Helyx.Hub.RecordsTest do
             %{"labels" => [String.duplicate("l", 63) <> "é"]},
             %{"labels" => [""]},
             %{"labels" => "release"},
-            %{"visibility" => "public"},
+            %{"visibility" => "hub"},
             %{"archived" => "yes"},
             %{"project" => 7},
             %{"other" => 1}
           ] do
-        assert err_code(update(ann, session, fields)) == "bad_params", inspect(fields)
+        assert err_code(update(owner, session, fields)) == "bad_params", inspect(fields)
       end
 
       assert upd.(%{"title" => ""})["title"] == ""
       assert %{"labels" => [long]} = upd.(%{"labels" => [String.duplicate("l", 62) <> "é"]})
       assert byte_size(long) == 64
 
-      %{"id" => mine} = ok_project(req(ann, "hub.projects.create", %{"name" => "web"}))
-      %{"id" => bobs} = ok_project(req(bob, "hub.projects.create", %{"name" => "web"}))
+      %{"id" => mine} = ok_project(req(owner, "hub.projects.create", %{"name" => "web"}))
 
       updated =
         upd.(%{
           "title" => String.duplicate("t", 254) <> "é",
           "labels" => Enum.map(1..16, &"l#{&1}") ++ ["l1"],
-          "visibility" => "hub",
           "archived" => true,
           "project" => mine
         })
 
       assert length(updated["labels"]) == 16 and byte_size(updated["title"]) == 256
-      assert %{"visibility" => "hub", "archived" => true, "project" => ^mine} = updated
+      assert %{"archived" => true, "project" => ^mine} = updated
 
-      # Hub reader sees record with project redacted, can subscribe, cannot mutate.
-      assert %{"project" => nil} = record(bob, session)
-      assert %{"ok" => true} = req(bob, "subscribe", %{"session" => session})
-
-      for {op, params} <- [
-            {"hub.records.update", %{"session" => session, "title" => "x"}},
-            {"abort", %{"session" => session}},
-            {"hub.records.delete", %{"session" => session}}
-          ] do
-        assert err_code(req(bob, op, params)) == "forbidden", op
-      end
-
-      other = update(ann, session, %{"project" => bobs})
-      assert_unknown_project(other, update(ann, session, %{"project" => @missing}))
+      assert err_code(update(owner, session, %{"project" => @missing})) == "unknown_project"
       assert %{"project" => nil} = upd.(%{"project" => nil})
       assert %{"project" => ^mine} = upd.(%{"project" => mine})
-      assert %{"ok" => true} = req(ann, "hub.projects.delete", %{"project" => mine})
-      assert %{"project" => nil} = record(ann, session)
+      assert %{"ok" => true} = req(owner, "hub.projects.delete", %{"project" => mine})
+      assert %{"project" => nil} = record(owner, session)
 
-      # Deleting a record hands the session back to the default owner with defaults.
-      assert upd.(%{"title" => "mine"})["title"] == "mine"
-      assert %{"ok" => true} = req(ann, "hub.records.delete", %{"session" => session})
-      owner = open(context.port)
-      assert %{"title" => "", "owner" => %{"name" => "owner"}} = record(owner, session)
-      assert err_code(req(ann, "hub.records.get", %{"session" => session})) == "session_not_found"
+      # Deleting a record resets Hub metadata and labels while preserving the session row.
+      assert upd.(%{"title" => "mine", "labels" => ["keep"]})["title"] == "mine"
+      assert %{"ok" => true} = req(owner, "hub.records.delete", %{"session" => session})
+      assert %{"title" => "", "labels" => [], "archived" => false} = record(owner, session)
     end
   end
 
   describe "session.organize" do
-    test "actions, derived inbox, unread/mark_read, feed change, bounds, and access", context do
+    test "actions, derived inbox, unread/mark_read, feed change, and bounds", context do
       owner = open(context.port)
-      {_, bob} = user(context, "bob")
       session = start(owner)
       at = System.os_time(:second) + 3_600
 
@@ -293,9 +212,6 @@ defmodule Helyx.Hub.RecordsTest do
         assert err_code(organize(owner, session, params)) == "bad_params", inspect(params)
       end
 
-      assert err_code(organize(bob, session, %{"action" => "pin"})) == "session_not_found"
-      update(owner, session, %{"visibility" => "hub"})
-      assert err_code(organize(bob, session, %{"action" => "pin"})) == "forbidden"
       assert err_code(organize(owner, @missing, %{"action" => "pin"})) == "session_not_found"
 
       # Turn end marks record unread until mark_read; organize changes emit on the live feed.
@@ -309,11 +225,6 @@ defmodule Helyx.Hub.RecordsTest do
       assert seq > 0
       assert %{"ok" => true} = organize(owner, session, %{"action" => "pin"})
       assert pinned_change(feed, session)
-
-      # Non-default user can organize their own session too.
-      {_, ann} = user(context, "ann")
-      ann_session = start(ann)
-      assert %{"pinned" => true} = ok_record(organize(ann, ann_session, %{"action" => "pin"}))
     end
 
     defp pinned_change(socket, session) do
@@ -337,39 +248,33 @@ defmodule Helyx.Hub.RecordsTest do
       assert :ok = Helyx.Store.delete_session(Helyx.Core.store(context.core), running)
       assert_missing_eq(owner, "hub.records.get", running)
       assert_missing_eq(owner, "hub.records.update", running, %{"title" => "t"})
-      assert {:ok, [_ | _]} = Hub.users(context.hub)
+      assert {:ok, _} = Hub.peers(context.hub)
     end
   end
 
   describe "hub.records.search" do
-    test "access, filters, paging, and param bounds", context do
-      {_, ann} = user(context, "ann")
-      {_, bob} = user(context, "bob")
-      sessions = for _ <- 1..5, do: start(ann)
+    test "filters, paging, and param bounds", context do
+      owner = open(context.port)
+      sessions = for _ <- 1..5, do: start(owner)
       [s1, s2, s3 | _] = sessions
-      update(ann, s1, %{"title" => "Release Notes", "labels" => ["release"]})
-      s2_f = %{"title" => "release plan", "labels" => ["release", "plan"], "visibility" => "hub"}
-      update(ann, s2, s2_f)
-      update(ann, s3, %{"archived" => true})
-      bob_session = start(bob)
-      update(bob, bob_session, %{"title" => "bob release", "visibility" => "hub"})
+      update(owner, s1, %{"title" => "Release Notes", "labels" => ["release"]})
+      update(owner, s2, %{"title" => "release plan", "labels" => ["release", "plan"]})
+      update(owner, s3, %{"archived" => true})
 
       ids = fn res -> Enum.map(res["result"]["items"], & &1["session"]) end
-      search = &req(ann, "hub.records.search", &1)
+      search = &req(owner, "hub.records.search", &1)
 
-      for {socket, params, expected} <- [
-            {ann, %{"query" => "RELEASE"}, [s1, s2, bob_session]},
-            {ann, %{"query" => "release", "mine" => true}, [s1, s2]},
-            {ann, %{"labels" => ["release", "plan"]}, [s2]},
-            {ann, %{"archived" => true}, [s3]},
-            {bob, %{"query" => "release"}, [s2, bob_session]}
+      for {params, expected} <- [
+            {%{"query" => "RELEASE"}, [s1, s2]},
+            {%{"labels" => ["release", "plan"]}, [s2]},
+            {%{"archived" => true}, [s3]}
           ] do
-        got = ids.(req(socket, "hub.records.search", params))
+        got = ids.(search.(params))
         assert Enum.sort(got) == Enum.sort(expected), inspect(params)
       end
 
       pages = page_all(search)
-      assert pages |> List.flatten() |> Enum.sort() == Enum.sort(sessions ++ [bob_session])
+      assert pages |> List.flatten() |> Enum.sort() == Enum.sort(sessions)
       assert Enum.all?(pages, &(length(&1) <= 2))
 
       for {params, expected} <- [
@@ -380,7 +285,7 @@ defmodule Helyx.Hub.RecordsTest do
             {%{"after" => "9223372036854775808:AAAAAAAAAAAA"}, "bad_params"},
             {%{"query" => String.duplicate("q", 257)}, "bad_params"},
             {%{"query" => String.duplicate("q", 255) <> "é"}, "bad_params"},
-            {%{"mine" => "yes"}, "bad_params"},
+            {%{"mine" => true}, "bad_params"},
             {%{"other" => 1}, "bad_params"},
             {%{"limit" => 256, "query" => String.duplicate("q", 256)}, nil},
             {%{"limit" => 1, "query" => String.duplicate("q", 254) <> "é"}, nil},
@@ -390,17 +295,14 @@ defmodule Helyx.Hub.RecordsTest do
         assert {res["ok"], err_code(res)} == {is_nil(expected), expected}, inspect(params)
       end
 
-      assert {:ok, _} = Hub.users(context.hub)
-      %{"id" => bobs} = ok_project(req(bob, "hub.projects.create", %{"name" => "p"}))
-      assert_unknown_project(search.(%{"project" => bobs}), search.(%{"project" => @missing}))
+      assert err_code(search.(%{"project" => @missing})) == "unknown_project"
     end
   end
 
   describe "hub.projects" do
-    test "create, list, update (name and icon), delete, access, and bounds", context do
-      {_, ann} = user(context, "ann")
-      {_, bob} = user(context, "bob")
-      create = &req(ann, "hub.projects.create", &1)
+    test "create, list, update (name and icon), delete, and bounds", context do
+      owner = open(context.port)
+      create = &req(owner, "hub.projects.create", &1)
       list = fn s -> req(s, "hub.projects.list", %{})["result"]["projects"] end
       name = String.duplicate("p", 128)
       mb_name = String.duplicate("p", 126) <> "é"
@@ -410,7 +312,7 @@ defmodule Helyx.Hub.RecordsTest do
       mb = ok_project(create.(%{"name" => mb_name, "icon" => icon}))
       assert %{"name" => ^mb_name, "icon" => ^icon} = mb
 
-      upd_raw = &req(ann, "hub.projects.update", Map.put(&1, "project", id))
+      upd_raw = &req(owner, "hub.projects.update", Map.put(&1, "project", id))
       upd = &ok_project(upd_raw.(&1))
 
       bad_names = [String.duplicate("p", 129), String.duplicate("q", 127) <> "é", "", "a\tb", 7]
@@ -426,29 +328,30 @@ defmodule Helyx.Hub.RecordsTest do
       end
 
       assert err_code(upd_raw.(%{})) == "bad_params"
-      assert [%{"id" => ^id, "icon" => nil}, %{"icon" => ^icon}] = list.(ann)
-      assert list.(bob) == []
+      assert [%{"id" => ^id, "icon" => nil}, %{"icon" => ^icon}] = list.(owner)
 
       assert %{"name" => ^name, "icon" => "🚀"} = upd.(%{"icon" => "🚀"})
       assert %{"name" => "renamed", "icon" => "🚀"} = upd.(%{"name" => "renamed"})
-      assert [%{"name" => ^mb_name}, %{"icon" => "🚀"}] = list.(ann)
+      assert [%{"name" => ^mb_name}, %{"icon" => "🚀"}] = list.(owner)
       assert %{"icon" => nil} = upd.(%{"icon" => nil})
 
-      for {op, params} <- [
-            {"hub.projects.update", %{"project" => id, "name" => "x"}},
-            {"hub.projects.delete", %{"project" => id}}
-          ] do
-        missing = req(bob, op, %{params | "project" => @missing})
-        assert_unknown_project(req(bob, op, params), missing, op)
-      end
+      assert err_code(req(owner, "hub.projects.update", %{"project" => @missing, "name" => "x"})) ==
+               "unknown_project"
 
-      assert %{"ok" => true} = req(ann, "hub.projects.delete", %{"project" => id})
+      assert err_code(req(owner, "hub.projects.delete", %{"project" => @missing})) ==
+               "unknown_project"
+
+      assert %{"ok" => true} = req(owner, "hub.projects.delete", %{"project" => id})
     end
 
-    test "a user holds at most 256 projects", context do
-      {_, ann} = user(context, "ann")
-      for n <- 1..256, do: %{"ok" => true} = req(ann, "hub.projects.create", %{"name" => "p#{n}"})
-      assert err_code(req(ann, "hub.projects.create", %{"name" => "p257"})) == "too_many_projects"
+    test "holds at most 256 projects", context do
+      owner = open(context.port)
+
+      for n <- 1..256,
+          do: %{"ok" => true} = req(owner, "hub.projects.create", %{"name" => "p#{n}"})
+
+      assert err_code(req(owner, "hub.projects.create", %{"name" => "p257"})) ==
+               "too_many_projects"
     end
   end
 end

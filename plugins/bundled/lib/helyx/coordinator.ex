@@ -9,19 +9,10 @@ defmodule Helyx.Coordinator do
   def setup do
     context = Helyx.Tool.context()
 
-    with {:ok, hub} <- hub(context.core),
-         {:ok, token} <- turn_token(Map.get(context, :grants, [])),
-         {:ok, %{user: user, token: token}} <- owner(hub, context.session_id, token) do
-      {:ok, %{context: context, hub: hub, user: user, token: token, core: context.core}}
+    with {:ok, hub} <- hub(context.core) do
+      {:ok, %{context: context, hub: hub, core: context.core}}
     end
   end
-
-  defp turn_token([]), do: {:ok, nil}
-  defp turn_token([token]) when is_binary(token), do: {:ok, token}
-  defp turn_token([:provider]), do: {:error, "provider-origin turns have no user grant"}
-
-  defp turn_token(_multiple),
-    do: {:error, "this turn combines multiple tokens, so coordinator tools cannot run"}
 
   def hub(core) do
     case Helyx.PluginConfig.get(core, :coordinator_hubs, %{}) do
@@ -29,25 +20,6 @@ defmodule Helyx.Coordinator do
       %{^core => {:via, mod, _name} = hub} when is_atom(mod) -> {:ok, hub}
       _ -> {:error, "no Hub serves this server, so the coordinator tools cannot run"}
     end
-  end
-
-  defp owner(hub, session_id, token) do
-    case actor_auth(hub, session_id, token) do
-      {:ok, auth} ->
-        {:ok, auth}
-
-      {:error, :session_not_found} ->
-        {:error, "this session acts for no user: start or resume it through the Hub"}
-
-      {:error, reason} ->
-        {:error, "the user of this session is not known: " <> text(reason)}
-    end
-  end
-
-  defp actor_auth(hub, session_id, token) do
-    Helyx.Hub.call(hub, {:actor_auth, session_id, token})
-  catch
-    :exit, _reason -> {:error, :timeout}
   end
 
   def mode(name, core \\ nil) do
@@ -141,9 +113,7 @@ defmodule Helyx.Coordinator do
       )
 
   def start_session(env, start_opts) do
-    start_opts = maybe_put(start_opts, :token, Map.get(env, :token))
-
-    case Helyx.Hub.start_session(env.hub, env.user, start_opts) do
+    case Helyx.Hub.start_session(env.hub, start_opts) do
       {:ok, session} -> {:ok, session}
       {:error, reason} -> {:error, "the session did not start: " <> text(reason)}
     end
@@ -168,7 +138,6 @@ defmodule Helyx.Coordinator do
 
   def send_opts(env, opts \\ []) do
     origin(env)
-    |> maybe_put(:grant, Map.get(env, :token))
     |> maybe_put(:limits, if(opts[:limits], do: work_limits(env)))
   end
 
@@ -189,15 +158,12 @@ defmodule Helyx.Coordinator do
     do: "the target session allows more than this session may grant"
 
   def text(:too_many_sessions),
-    do: "you run as many sessions as you may; wait for one to end or stop one"
-
-  def text(:too_many_records), do: "you hold as many session records as you may"
+    do: "the server runs as many sessions as it may; wait for one to end or stop one"
 
   def text(:session_not_found),
-    do: "no such session runs, or you may not reach it; a session that stopped must be resumed"
+    do: "no such session runs; a session that stopped must be resumed"
 
-  def text(:forbidden), do: "you may read this session but not write to it"
-  def text(:unknown_user), do: "your user no longer exists"
+  def text(:forbidden), do: "operation forbidden"
   def text(:busy), do: "the Hub is busy; try again later"
   def text(:timeout), do: "the Hub did not answer in time; try again"
   def text(:failed), do: "the Hub failed"
@@ -209,9 +175,9 @@ defmodule Helyx.Coordinator do
   def text(:too_many_schedules), do: "the session holds as many schedules as it may"
 
   def text(:too_many_event_subscriptions),
-    do: "the session or you hold as many event subscriptions as you may"
+    do: "the session holds as many event subscriptions as it may"
 
-  def text(:unknown_subscription), do: "no such event subscription of yours"
+  def text(:unknown_subscription), do: "no such event subscription"
   def text(:bad_params), do: "a value is out of its range"
   def text(reason), do: Helyx.Reason.text(reason)
 

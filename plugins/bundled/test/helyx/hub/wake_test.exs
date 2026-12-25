@@ -24,7 +24,7 @@ defmodule Helyx.Hub.WakeTest do
 
   defp hub_start(context, mode) do
     opts = [cwd: File.cwd!(), model: "fake/echo", permission_mode: mode]
-    {:ok, s} = Hub.start_session(context.hub, context.owner, opts)
+    {:ok, s} = Hub.start_session(context.hub, opts)
     s
   end
 
@@ -44,7 +44,7 @@ defmodule Helyx.Hub.WakeTest do
 
   test "wake delivers one-shot and recurring schedules with product origins", context do
     s1 = start_session(context)
-    once = due(context, context.owner, s1.id)
+    once = due(context, s1.id)
     row = deliver(context, once)
     assert %{run: 1, delivery_id: nil, due_at: nil, next_try_at: nil, last_at: at} = row
     assert is_integer(at)
@@ -55,7 +55,7 @@ defmodule Helyx.Hub.WakeTest do
     assert idle?(context.hub) and length(woken(context.core, s1.id)) == 1
 
     s2 = start_session(context)
-    rec = due(context, context.owner, s2.id, %{"every" => 300})
+    rec = due(context, s2.id, %{"every" => 300})
     %{at: start_at, delivery_id: first} = row(context.hub, rec)
     poll(context.hub)
     r1 = wait_row(context.hub, rec, &(&1.run == 1 and &1.last_outcome == "delivered"))
@@ -73,8 +73,8 @@ defmodule Helyx.Hub.WakeTest do
   test "a wake-up past its life is missed and skips multiple periods in one step", context do
     session = start_session(context)
     old = now() - 3_600 - 10 * 300
-    once = due(context, context.owner, session.id)
-    every = due(context, context.owner, session.id, %{"every" => 300})
+    once = due(context, session.id)
+    every = due(context, session.id, %{"every" => 300})
     rewind(context.hub, once, old)
     rewind(context.hub, every, old)
     poll(context.hub)
@@ -86,28 +86,21 @@ defmodule Helyx.Hub.WakeTest do
     assert woken(context.core, session.id) == []
   end
 
-  test "wake resumes stopped sessions and refuses unowned or missing sessions", context do
-    {ann, socket} = user(context, "ann")
+  test "wake resumes stopped sessions and refuses missing sessions", context do
+    socket = open(context)
+    on_exit(fn -> :gen_tcp.close(socket) end)
 
     resumed = start(socket)
     %{"ok" => true} = ws(socket, "stop", %{"session" => resumed})
-    deliver(context, due(context, ann, resumed, %{"prompt" => String.duplicate("é", 600)}))
+    deliver(context, due(context, resumed, %{"prompt" => String.duplicate("é", 600)}))
     assert Session.pid(%Session{id: resumed, core: context.core})
     assert in_hub(context.hub, &Live.running?(&1, resumed))
     {:ok, record} = in_hub(context.hub, & &1.store.record(&1.db, resumed))
     assert record.prompt == String.duplicate("é", 512)
 
-    unowned = start(socket)
-    id1 = due(context, ann, unowned, %{"every" => 300})
-    %{"ok" => true} = ws(socket, "hub.records.delete", %{"session" => unowned})
-    poll(context.hub)
-    refused = settled_row(context.hub, id1)
-    assert %{last_outcome: "refused", delivery_id: nil, next_try_at: nil} = refused
-    assert woken(context.core, unowned) == []
-
     gone = start(socket)
     %{"ok" => true} = ws(socket, "stop", %{"session" => gone})
-    id2 = due(context, ann, gone)
+    id2 = due(context, gone)
     {:ok, db} = Exqlite.Sqlite3.open(Helyx.Store.db_path(context.data))
     :ok = Exqlite.Sqlite3.execute(db, "DELETE FROM sessions WHERE id = '#{gone}'")
     :ok = Exqlite.Sqlite3.close(db)
@@ -130,7 +123,7 @@ defmodule Helyx.Hub.WakeTest do
     :ok = Session.prompt(session, "go")
     assert_receive {:blocked, _}
 
-    id = due(context, context.owner, session.id)
+    id = due(context, session.id)
     before = row(context.hub, id)
     poll(context.hub)
     row = wait_row(context.hub, id, &(&1.next_try_at in (now() + 20)..(now() + 31)))
@@ -142,14 +135,14 @@ defmodule Helyx.Hub.WakeTest do
   test "wake_decide and wake_outcome enforce stale, missed, retry, and refused transitions",
        context do
     sid = start_session(context).id
-    {hub, owner} = {context.hub, context.owner}
+    hub = context.hub
 
-    stale = row(hub, due(context, owner, sid))
+    stale = row(hub, due(context, sid))
     shifted = %{stale | next_try_at: stale.next_try_at + 1}
     assert Hub.call(hub, {:wake_decide, shifted}) == {:error, :stale}
     assert row(hub, stale.id) == stale
 
-    missed_id = due(context, owner, sid, %{"every" => 300})
+    missed_id = due(context, sid, %{"every" => 300})
     set(hub, missed_id, due_at: now() - 3_600, next_try_at: now() + 150)
     missed = row(hub, missed_id)
     assert Hub.call(hub, {:wake_decide, missed}) == {:error, :missed}
@@ -157,7 +150,7 @@ defmodule Helyx.Hub.WakeTest do
     assert next > missed.at and woken(context.core, sid) == []
 
     # Post-decide retry and refusal write against the post-decide row (`run + 1`).
-    r1 = row(hub, due(context, owner, sid))
+    r1 = row(hub, due(context, sid))
     :ok = Hub.call(hub, {:wake_decide, r1})
     assert %{run: run1, last_outcome: "unconfirmed"} = row(hub, r1.id)
     assert run1 == r1.run + 1
@@ -165,7 +158,7 @@ defmodule Helyx.Hub.WakeTest do
     assert %{run: back, next_try_at: retry_at} = row(hub, r1.id)
     assert back == r1.run and retry_at > now()
 
-    r2 = row(hub, due(context, owner, sid))
+    r2 = row(hub, due(context, sid))
     :ok = Hub.call(hub, {:wake_decide, r2})
     :ok = Hub.call(hub, {:wake_outcome, r2, :refused})
     ref_row = row(hub, r2.id)
@@ -176,7 +169,7 @@ defmodule Helyx.Hub.WakeTest do
   # Arm the idle timer and suspend the session so the timer queues ahead of the wake prompt.
   test "a scheduled prompt that meets the idle stop of the session reloads it", context do
     session = start_session(context, permission_mode: :supervised)
-    id = due(context, context.owner, session.id)
+    id = due(context, session.id)
     pid = Session.pid(session)
     Helyx.Test.Idle.arm_timer(session)
     :erlang.suspend_process(pid)
@@ -193,14 +186,14 @@ defmodule Helyx.Hub.WakeTest do
   test "wake preserves live permission mode, defers full_access, and resumes idle/stopped supervised",
        context do
     sup = start_session(context, permission_mode: :supervised)
-    deliver(context, due(context, context.owner, sup.id))
+    deliver(context, due(context, sup.id))
     assert Events.snapshot(sup).permission_mode == :supervised
 
     interactive = start_session(context, permission_mode: :full_access)
-    sched_id = due(context, context.owner, interactive.id, %{"every" => 300})
+    sched_id = due(context, interactive.id, %{"every" => 300})
 
     {:ok, %{secret: secret, path: path, subscription: sub}} =
-      Hub.subscribe(context.hub, context.owner, %{
+      Hub.subscribe(context.hub, %{
         "session" => interactive.id,
         "prompt" => "hook: {{payload}}"
       })
@@ -221,7 +214,7 @@ defmodule Helyx.Hub.WakeTest do
     Events.wait_until(fn -> idle?(context.hub) end)
     poll(context.hub)
     Events.wait_until(fn -> idle?(context.hub) end)
-    {:ok, [pending_sub]} = Hub.subscriptions(context.hub, context.owner, nil)
+    {:ok, [pending_sub]} = Hub.subscriptions(context.hub, nil)
     assert pending_sub.id == sub.id and pending_sub.last_outcome == nil
     assert woken(context.core, interactive.id) == []
     assert Events.snapshot(interactive).permission_mode == :full_access
@@ -242,7 +235,7 @@ defmodule Helyx.Hub.WakeTest do
     poll(context.hub)
 
     Events.wait_until(fn ->
-      {:ok, [s]} = Hub.subscriptions(context.hub, context.owner, nil)
+      {:ok, [s]} = Hub.subscriptions(context.hub, nil)
       s.id == sub.id and s.last_outcome == "delivered"
     end)
 
@@ -259,15 +252,15 @@ defmodule Helyx.Hub.WakeTest do
     mon = Helyx.Test.Idle.monitor(idle)
     Helyx.Test.Idle.quiet(idle)
     assert {:shutdown, :idle} == Helyx.Test.Idle.down(mon)
-    deliver(context, due(context, context.owner, idle.id))
+    deliver(context, due(context, idle.id))
     last = Events.snapshot(idle)
     assert last.instance_id != first.instance_id and last.permission_mode == :supervised
 
     stopped = hub_start(context, :full_access)
     :ok = Sessions.stop(stopped)
-    id = due(context, context.owner, stopped.id)
+    id = due(context, stopped.id)
     poll(context.hub)
-    attach = Task.async(fn -> Hub.resume(context.hub, context.owner, stopped.id) end)
+    attach = Task.async(fn -> Hub.resume(context.hub, stopped.id) end)
     wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
     assert {:ok, attached} = Task.await(attach)
     assert Events.snapshot(attached).permission_mode == :supervised
@@ -277,161 +270,5 @@ defmodule Helyx.Hub.WakeTest do
     :ok = Sessions.stop(attached)
     {:ok, reopened, :started} = Sessions.resume(context.core, id: stopped.id)
     assert Events.snapshot(reopened).permission_mode == :full_access
-  end
-
-  test "revoking a token or removing a user stops deliveries, running turns, and legacy null grants",
-       context do
-    {:ok, %{id: ann}} = Hub.add_user(context.hub, "ann")
-
-    connect = fn uid, name ->
-      {:ok, tok} = Hub.create_token(context.hub, uid, name)
-      tid = hd(String.split(tok, "."))
-      {:ok, sock} = Client.upgrade(context.port)
-      Client.send_frame(sock, Map.put(Client.hello(Client.challenge(sock), tok), "token", tid))
-      {:frame, %{"type" => "welcome"}} = Client.recv(sock)
-      {tid, sock}
-    end
-
-    {token_id, socket} = connect.(ann, "ci")
-
-    start_sup = fn sock, model ->
-      %{"result" => %{"session" => id}} =
-        ws(sock, "start", %{
-          "cwd" => File.cwd!(),
-          "model" => model,
-          "permission_mode" => "supervised"
-        })
-
-      id
-    end
-
-    live_id = start_sup.(socket, "fake/echo")
-    stopped_id = start_sup.(socket, "fake/echo")
-    %{"ok" => true} = ws(socket, "stop", %{"session" => stopped_id})
-
-    future = now() + 600
-
-    %{"result" => %{"schedule" => %{"id" => live_sched}}} =
-      ws(socket, "hub.schedules.create", %{
-        "session" => live_id,
-        "at" => future,
-        "prompt" => "live timer"
-      })
-
-    %{"result" => %{"schedule" => %{"id" => stopped_sched}}} =
-      ws(socket, "hub.schedules.create", %{
-        "session" => stopped_id,
-        "at" => future,
-        "prompt" => "stopped timer"
-      })
-
-    %{"result" => %{"secret" => secret, "path" => path, "subscription" => %{"id" => sub_id}}} =
-      ws(socket, "hub.subscriptions.create", %{
-        "session" => live_id,
-        "prompt" => "hook: {{payload}}"
-      })
-
-    sig = "sha256=" <> Base.encode16(:crypto.mac(:hmac, :sha256, secret, "evt"), case: :lower)
-
-    assert Req.post!(
-             url: "http://127.0.0.1:#{context.port}" <> path,
-             body: "evt",
-             headers: [{"x-hub-signature-256", sig}],
-             retry: false
-           ).status == 202
-
-    # In-flight race: suspend live session so live_sched's prompt sits in mailbox, then revoke token.
-    rewind(context.hub, live_sched, now() - 1)
-    live_pid = Session.pid(%Session{id: live_id, core: context.core})
-    :erlang.suspend_process(live_pid)
-    poll(context.hub)
-
-    Events.wait_until(fn ->
-      Process.info(live_pid, :message_queue_len) == {:message_queue_len, 1}
-    end)
-
-    revoke = Task.async(fn -> Hub.revoke_token(context.hub, token_id) end)
-    Events.wait_until(fn -> idle?(context.hub) end)
-    :erlang.resume_process(live_pid)
-    assert Task.await(revoke) == :ok
-
-    assert Req.post!(
-             url: "http://127.0.0.1:#{context.port}" <> path,
-             body: "evt",
-             headers: [{"x-hub-signature-256", sig}],
-             retry: false
-           ).status == 404
-
-    rewind(context.hub, stopped_sched, now() - 1)
-    poll(context.hub)
-    assert %{last_outcome: "refused"} = settled_row(context.hub, stopped_sched)
-
-    Events.wait_until(fn ->
-      {:ok, [sub]} = Hub.subscriptions(context.hub, ann, nil)
-      sub.id == sub_id and sub.last_outcome == "refused"
-    end)
-
-    assert woken(context.core, live_id) == []
-    assert Session.pid(%Session{id: stopped_id, core: context.core}) == nil
-
-    # Two-token isolation, follow-up revocation, deferred-schedule preservation, and remove_user.
-    gate = :"rev_abort_#{System.unique_integer([:positive])}"
-    Process.register(self(), gate)
-    block1 = %ToolCall{id: "b1", name: "block", arguments: %{"to" => Atom.to_string(gate)}}
-    block2 = %ToolCall{id: "b2", name: "block", arguments: %{"to" => Atom.to_string(gate)}}
-
-    {tok_a_id, sock_a} = connect.(ann, "tok-a")
-    {tok_b_id, sock_b} = connect.(ann, "tok-b")
-    model = "abort_#{System.unique_integer([:positive])}"
-    running_id = start_sup.(sock_a, "fake/#{model}")
-    :ok = Fake.script(context.core, model, [[block1], ["t1 done"], [block1], [block2]])
-
-    %{"ok" => true} = ws(sock_b, "prompt", %{"session" => running_id, "text" => "turn 1"})
-    assert_receive {:blocked, ^running_id}
-    %{"ok" => true} = ws(sock_b, "follow_up", %{"session" => running_id, "text" => "turn 2"})
-
-    :ok = Hub.revoke_token(context.hub, tok_a_id)
-    running_session = %Session{id: running_id, core: context.core}
-    assert Events.snapshot(running_session).turn != nil
-
-    :ok = Hub.revoke_token(context.hub, tok_b_id)
-    assert Events.snapshot(running_session).turn == nil
-    refute_receive {:blocked, ^running_id}, 100
-
-    {tok_c_id, sock_c} = connect.(ann, "tok-c")
-    model_c = "abort_c_#{System.unique_integer([:positive])}"
-    sched_sid = start_sup.(sock_c, "fake/#{model_c}")
-    :ok = Fake.script(context.core, model_c, [["t1"], [block1], [block2]])
-    %{"ok" => true} = ws(sock_c, "prompt", %{"session" => sched_sid, "text" => "t1"})
-    %{"ok" => true} = ws(sock_c, "follow_up", %{"session" => sched_sid, "text" => "t2"})
-    assert_receive {:blocked, ^sched_sid}
-
-    %{"result" => %{"schedule" => %{"id" => defer_sched}}} =
-      ws(sock_c, "hub.schedules.create", %{
-        "session" => sched_sid,
-        "at" => future,
-        "prompt" => "deferred"
-      })
-
-    rewind(context.hub, defer_sched, now() - 1)
-    poll(context.hub)
-    wait_row(context.hub, defer_sched, &(&1.next_try_at > now() + 10))
-
-    :ok = Hub.revoke_token(context.hub, tok_c_id)
-    assert Events.snapshot(%Session{id: sched_sid, core: context.core}).turn == nil
-    refute_receive {:blocked, ^sched_sid}, 100
-
-    {:ok, %{id: carol}} = Hub.add_user(context.hub, "carol")
-    {_tok_d_id, sock_d} = connect.(carol, "tok-d")
-    model_d = "rm_#{System.unique_integer([:positive])}"
-    rm_sid = start_sup.(sock_d, "fake/#{model_d}")
-    :ok = Fake.script(context.core, model_d, [[block1], [block2]])
-    %{"ok" => true} = ws(sock_d, "prompt", %{"session" => rm_sid, "text" => "t1"})
-    %{"ok" => true} = ws(sock_d, "follow_up", %{"session" => rm_sid, "text" => "t2"})
-    assert_receive {:blocked, ^rm_sid}
-
-    :ok = Hub.remove_user(context.hub, carol)
-    assert Events.snapshot(%Session{id: rm_sid, core: context.core}).turn == nil
-    refute_receive {:blocked, ^rm_sid}, 100
   end
 end

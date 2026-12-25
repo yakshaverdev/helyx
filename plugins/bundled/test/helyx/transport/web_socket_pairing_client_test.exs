@@ -26,7 +26,7 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
 
     hub =
       start_supervised!(
-        {Hub, core: core, default_owner: "owner", server_token: fn -> @token end},
+        {Hub, core: core, server_token: fn -> @token end},
         id: :hub
       )
 
@@ -149,33 +149,6 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
     start_supervised!({Pairing, Keyword.merge(defaults, opts)}, id: :direct_pairing)
   end
 
-  defp ann_conn(context) do
-    {:ok, user} = Hub.add_user(context.hub, "ann")
-    {:ok, token} = Hub.create_token(context.hub, user.id, "laptop")
-    token_id = hd(String.split(token, "."))
-    {:ok, socket} = WireClient.upgrade(context.loop)
-    hello = Map.put(WireClient.hello(WireClient.challenge(socket), token), "token", token_id)
-    WireClient.send_frame(socket, hello)
-    {:frame, %{"type" => "welcome"}} = WireClient.recv(socket)
-    socket
-  end
-
-  defp start_hub_session(conn, tmp_dir, prefix) do
-    assert %{"ok" => true, "result" => %{"session" => id}} =
-             WireClient.request(conn, "#{prefix}1", "start", %{
-               "cwd" => tmp_dir,
-               "model" => "fake/echo"
-             })
-
-    assert %{"ok" => true} =
-             WireClient.request(conn, "#{prefix}2", "hub.records.update", %{
-               "session" => id,
-               "visibility" => "hub"
-             })
-
-    id
-  end
-
   describe "a client pairing" do
     setup context, do: serve(context)
 
@@ -210,9 +183,22 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       :ssl.close(reused)
     end
 
-    test "invalid signature and handshakeless client hellos close with 4401", context do
+    test "invalid signature, non-nil token, and handshakeless client hellos close with 4401",
+         context do
       pin = context.tls.pin
-      {socket, {:frame, %{"type" => "welcome"}}, keys} = open_as_new(context, "phone")
+      {link, _expires} = link(context, "client", "phone")
+
+      # Non-nil hello.token is rejected on public pairing without consuming the link.
+      {tok_pair, tok_reply} =
+        TlsClient.open(context.port, pin, fn nonce ->
+          {hello, _keys} = pair_hello(nonce, link)
+          Map.put(hello, "token", "u1")
+        end)
+
+      assert tok_reply == {:close, 4401}
+      :ssl.close(tok_pair)
+
+      {socket, {:frame, %{"type" => "welcome"}}, keys} = pair(context, link)
       :ssl.close(socket)
       {_other_public, other_private} = key_pair()
 
@@ -227,6 +213,8 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       with_proof = fn nonce -> Map.put(bare_hello, "proof", WireClient.proof(nonce, @token)) end
 
       hellos = [
+        {"non-nil token on reconnect",
+         fn nonce -> Map.put(sig_hello(pin, keys, "phone").(nonce), "token", "u1") end},
         {"wrong key", sig_hello(pin, {nil, other_private}, "phone")},
         {"wrong signed kind", sig_hello(pin, keys, "phone", signed_kind: "hands")},
         {"wrong signed name", sig_hello(pin, keys, "phone", signed_name: "other")},
@@ -344,8 +332,8 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
                  TlsClient.request(socket, id, "subscribe", %{"session" => session})
       end
 
-      assert %{"ok" => true, "result" => %{"user" => %{"name" => "owner"}}} =
-               TlsClient.request(socket, "5", "hub.me", %{})
+      assert %{"ok" => true, "result" => %{"projects" => []}} =
+               TlsClient.request(socket, "5", "hub.projects.list", %{})
 
       :ssl.close(socket)
       :gen_tcp.close(server)
@@ -387,66 +375,6 @@ defmodule Helyx.Transport.WebSocket.PairingClientTest do
       {bad, reply, _keys} = open(context, "phone", keys)
       assert reply == {:close, 4401}
       :ssl.close(bad)
-    end
-
-    test "losing read access via private visibility or record delete closes with 4403", context do
-      ann = ann_conn(context)
-
-      # Changing visibility to private closes both loopback server and paired client with 4403.
-      id1 = start_hub_session(ann, context.tmp_dir, "a")
-      server = WireClient.open(context.loop, @token)
-      assert %{"ok" => true} = WireClient.request(server, "1", "subscribe", %{"session" => id1})
-
-      {client1, {:frame, %{"type" => "welcome"}}, keys} = open_as_new(context, "phone")
-      assert %{"ok" => true} = TlsClient.request(client1, "1", "subscribe", %{"session" => id1})
-
-      assert %{"ok" => true} =
-               WireClient.request(ann, "a3", "hub.records.update", %{
-                 "session" => id1,
-                 "visibility" => "private"
-               })
-
-      assert %{"ok" => true} =
-               WireClient.request(ann, "a4", "prompt", %{"session" => id1, "text" => "next"})
-
-      assert {:close, 4403} = TlsClient.until_close(client1)
-      assert {:close, 4403} = WireClient.until_close(server)
-      # No frame from the private prompt turn reaches the closed client.
-      assert {:error, _reason} = TlsClient.recv(client1)
-      :ssl.close(client1)
-      :gen_tcp.close(server)
-
-      # Deleting a shared record hands ownership to the default owner (paired client stays open;
-      # another non-owner reader closes with 4403).
-      id2 = start_hub_session(ann, context.tmp_dir, "b")
-      {:ok, %{id: bob_id}} = Hub.add_user(context.hub, "bob")
-      {:ok, bob_token} = Hub.create_token(context.hub, bob_id, "laptop")
-      {:ok, bob} = WireClient.upgrade(context.loop)
-      bob_nonce = WireClient.challenge(bob)
-
-      WireClient.send_frame(
-        bob,
-        Map.put(WireClient.hello(bob_nonce, bob_token), "token", hd(String.split(bob_token, ".")))
-      )
-
-      assert {:frame, %{"type" => "welcome"}} = WireClient.recv(bob)
-      assert %{"ok" => true} = WireClient.request(bob, "1", "subscribe", %{"session" => id2})
-
-      {client2, {:frame, %{"type" => "welcome"}}, _keys} = open(context, "phone", keys)
-      assert %{"ok" => true} = TlsClient.request(client2, "1", "subscribe", %{"session" => id2})
-      assert %{"ok" => true} = WireClient.request(ann, "b3", "stop", %{"session" => id2})
-
-      assert %{"ok" => true} =
-               WireClient.request(ann, "b4", "hub.records.delete", %{"session" => id2})
-
-      assert {:close, 4403} = WireClient.until_close(bob)
-
-      assert %{"ok" => true} =
-               TlsClient.request(client2, "2", "hub.records.get", %{"session" => id2})
-
-      :gen_tcp.close(bob)
-      :ssl.close(client2)
-      :gen_tcp.close(ann)
     end
 
     test "max_peers caps paired clients and keeps the over-cap link unused", context do

@@ -3,8 +3,8 @@ defmodule Helyx.Tool.SessionSend do
   The coordinator tool `session_send`: sends a text to a session that the
   user of the calling session owns, as a prompt, a steer, or a follow-up
   (`Helyx.Session.prompt/3`, `steer/3`, `follow_up/3`), after the check of
-  the wire (`Helyx.Hub.authorize/4`). A session that its idle stop unloaded
-  loads first through `Helyx.Hub.resume/3`, so it takes the place of the
+  Sends a prompt, steer, or follow-up to a session. A session that its idle stop unloaded
+  loads first through `Helyx.Hub.resume/2` before sending the text.
   user and binds the starter (`docs/features/idle-unload.md`). The text has
   the bound of any prompt, `Helyx.Session.max_text_bytes/0`. See
   `docs/features/coordinator.md`.
@@ -69,12 +69,8 @@ defmodule Helyx.Tool.SessionSend do
   end
 
   defp send_text(env, id, text, disposition) do
-    params = %{"session" => id, "text" => text}
-
-    with :ok <- Helyx.Hub.authorize(env.hub, env.user, disposition, params, token: env.token),
-         {:ok, session} <- loaded(env, id) do
-      sent(env, id, text, disposition, session)
-    else
+    case loaded(env, id) do
+      {:ok, session} -> sent(env, id, text, disposition, session)
       {:error, reason} -> {:error, "session_send: " <> Coordinator.text(reason)}
     end
   end
@@ -86,7 +82,7 @@ defmodule Helyx.Tool.SessionSend do
       Helyx.Send.text(
         session,
         &Session.send_text(&1, String.to_existing_atom(disposition), text, opts),
-        fn -> Helyx.Hub.resume(env.hub, env.user, id, token: env.token) end
+        fn -> Helyx.Hub.resume(env.hub, id) end
       )
 
     case result do
@@ -100,6 +96,6 @@ defmodule Helyx.Tool.SessionSend do
 
     if Session.pid(session),
       do: {:ok, session},
-      else: Helyx.Hub.resume(env.hub, env.user, id, token: env.token)
+      else: Helyx.Hub.resume(env.hub, id)
   end
 end

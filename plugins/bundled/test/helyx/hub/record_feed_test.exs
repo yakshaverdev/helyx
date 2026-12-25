@@ -22,7 +22,7 @@ defmodule Helyx.Hub.RecordFeedTest do
     for path <- [dir, data], do: File.chmod!(path, 0o700)
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
 
-    opts = [core: core, default_owner: "owner", server_token: fn -> "token" end]
+    opts = [core: core, server_token: fn -> "token" end]
     hub = start_supervised!(Supervisor.child_spec({Hub, opts}, id: :hub))
     {:ok, session} = Helyx.Sessions.start(core, cwd: File.cwd!(), model: "fake/echo")
 
@@ -32,12 +32,11 @@ defmodule Helyx.Hub.RecordFeedTest do
     end)
 
     state = :sys.get_state(hub)
-    user = state.default_owner_id
     parent = self()
     slow = spawn(fn -> loop(parent) end)
     on_exit(fn -> Process.exit(slow, :kill) end)
-    {:ok, state} = RecordFeed.subscribe(state, user, slow)
-    %{state: state, user: user, session: session, slow: slow}
+    {:ok, state} = RecordFeed.subscribe(state, slow)
+    %{state: state, session: session, slow: slow}
   end
 
   # `:hold` pauses reading without draining the mailbox so outbound messages queue up.
@@ -71,12 +70,7 @@ defmodule Helyx.Hub.RecordFeedTest do
   end
 
   test "asks replace on sync, clear when empty, and failed store read drops subscribers" do
-    state =
-      RecordFeed.init(%{
-        store: Helyx.Hub.RecordFeedTest.FailingStore,
-        db: :db,
-        default_owner_id: "owner"
-      })
+    state = RecordFeed.init(%{store: Helyx.Hub.RecordFeedTest.FailingStore, db: :db})
 
     state = state |> RecordFeed.ask("s1", "a1") |> RecordFeed.set_asks("s1", ["a2"])
     assert Map.get(state.asks, "s1") == MapSet.new(["a2"])
@@ -84,13 +78,13 @@ defmodule Helyx.Hub.RecordFeedTest do
     state = RecordFeed.set_asks(state, "s1", [])
     refute Map.has_key?(state.asks, "s1")
 
-    {:ok, state} = RecordFeed.subscribe(state, "u1", self())
+    {:ok, state} = RecordFeed.subscribe(state, self())
     state = RecordFeed.changed(state, "s1", "changed")
     assert %{dropped: true} = sub_state(state)
   end
 
-  test "burst coalesces to newest row and pending rows are omitted from full lists", context do
-    %{state: state, user: user, session: session, slow: slow} = serve_subscribed(context)
+  test "burst coalesces to newest row on repair", context do
+    %{state: state, session: session, slow: slow} = serve_subscribed(context)
     send(slow, :hold)
     assert_receive :held
 
@@ -112,19 +106,6 @@ defmodule Helyx.Hub.RecordFeedTest do
     assert_receive {:change, %{"record" => %{"prompt" => "newest prompt"}}}
     assert %{pending: pending, dropped: false} = sub_state(state)
     assert map_size(pending) == 0
-
-    # A pending non-default start is excluded from list, refresh, and repair full lists.
-    state = %{state | pending: Map.put(state.pending, session.id, "other")}
-    assert {:ok, rows, _more} = RecordFeed.list(state, user)
-    refute Enum.any?(rows, &(&1["session"] == session.id))
-
-    state = RecordFeed.refresh(state, user)
-    assert_receive {:full, refreshed, _more}
-    refute Enum.any?(refreshed, &(&1["session"] == session.id))
-
-    _state = state |> RecordFeed.failed() |> RecordFeed.repaired()
-    assert_receive {:full, resent, _more}
-    refute Enum.any?(resent, &(&1["session"] == session.id))
   end
 
   test "a subscriber past the pending bound gets a full list on repair", context do
