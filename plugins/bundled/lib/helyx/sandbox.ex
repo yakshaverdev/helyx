@@ -4,36 +4,35 @@ defmodule Helyx.Sandbox do
 
   - **macOS (`{:unix, :darwin}`):** `/usr/bin/sandbox-exec` (Seatbelt) restricting
     filesystem writes to `write_root` (resolved from `:repo_root`,
-    `:approval_hook`'s `:repo_root`, `:default_root`, or `cwd`), linked git
-    worktree admin/common directories under `write_root`, standard
-    temporary/device paths (plus `TMPDIR` when set to an existing directory),
-    and configured `:extra_write` paths; denying writes to `.git` (literal,
-    including linked worktree `.git` pointer files), `.git/hooks`,
-    `.git/config`, `<write_root>/.helyx` (literal), and
-    `<write_root>/.helyx/safe_mode`; and denying both reads and writes to
-    sensitive home credential paths unless they are ancestors of a writable
-    directory.
+    `:default_root`, or `cwd`), linked git worktree admin/common directories
+    under `write_root`, standard temporary/device paths (plus `TMPDIR` when set
+    to an existing directory), and configured `:extra_write` paths; denying
+    writes to `.git` (literal, including linked worktree `.git` pointer files),
+    `.git/hooks`, `.git/config`, `.git/config.worktree`, `.git/commondir`, and
+    `.git/gitdir`; and denying reads and writes to sensitive home credential
+    paths (masking ancestor directories such as `~/.helyx` before re-allowing a
+    worktree root inside them so sibling data like `~/.helyx/sessions` stays
+    hidden).
   - **Linux (`{:unix, :linux}`):** `bwrap` (bubblewrap) mounting `/` read-only,
     fresh `/dev`, `/proc`, and private `--tmpfs /tmp` (plus `TMPDIR` when set to
-    an existing directory other than `/tmp`), bind-mounting existing
-    `write_root`, linked git worktree admin/common directories under
+    an existing directory other than `/tmp`), masking ancestor sensitive home
+    directories (such as `~/.helyx`) with `--tmpfs` before bind-mounting
+    existing `write_root`, linked git worktree admin/common directories under
     `write_root`, `:extra_write` directories, and read-only `:extra_read` paths
-    (such as the session's background output folder); pinning `.git` and
-    `<write_root>/.helyx` as mount points and remounting linked worktree `.git`
-    files, `.git/hooks`, `.git/config`, and `<write_root>/.helyx/safe_mode`
+    (such as the session's background output folder); pinning `.git` as a mount
+    point and remounting linked worktree `.git` files, `.git/hooks`,
+    `.git/config`, `.git/config.worktree`, `.git/commondir`, and `.git/gitdir`
     read-only; masking host socket paths (`/run/user` when not an ancestor of a
     trusted writable root, Docker sockets, and system D-Bus sockets); and
-    masking existing sensitive home credential
-    directories and files unless they are ancestors of a writable directory.
-    Because Linux protection is mount-based, non-existent `.git/hooks` or
-    `.helyx/safe_mode` paths and nested repos or submodules are outside
-    per-entry mount protection.
+    masking remaining existing sensitive home credential directories and files.
+    Because Linux protection is mount-based, non-existent `.git/hooks` paths
+    and nested repos or submodules are outside per-entry mount protection.
 
-  When an explicit root (`:repo_root`, `:approval_hook`'s `:repo_root`, or
-  `:default_root`) is configured, `cwd` itself is not mounted writable and is
-  not added to trusted roots — commands still run with `--chdir` to `cwd`, so
-  a model-supplied `workdir` outside `write_root` remains read-only (unless
-  masked) and cannot widen writable roots or suppress host masks.
+  When an explicit root (`:repo_root` or `:default_root`) is configured, `cwd`
+  itself is not mounted writable and is not added to trusted roots — commands
+  still run with `--chdir` to `cwd`, so a model-supplied `workdir` outside
+  `write_root` remains read-only (unless masked) and cannot widen writable
+  roots or suppress host masks.
 
   Network access is enabled by default (`network: false` disables it). Only
   `Helyx.Tool.Bash` uses `Helyx.Sandbox` — hook commands, MCP server launches,
@@ -69,7 +68,6 @@ defmodule Helyx.Sandbox do
   @sandbox_exec "/usr/bin/sandbox-exec"
   @probe_key {__MODULE__, :bwrap_probe}
   @warn_key {__MODULE__, :warned}
-  @max_links 40
 
   @sensitive_dirs [
     ".ssh",
@@ -119,21 +117,6 @@ defmodule Helyx.Sandbox do
       {:unix, :darwin} -> File.exists?(@sandbox_exec)
       {:unix, :linux} -> match?({:ok, _path}, bwrap_probe())
       _other -> false
-    end
-  end
-
-  @doc """
-  Returns `true` when `:bash_sandbox` is enabled and a working native OS
-  sandbox is available on this host.
-  """
-  @spec active?(Helyx.Core.name() | nil) :: boolean()
-  def active?(core \\ nil) do
-    core = core || Helyx.PluginConfig.current_core()
-
-    case Helyx.PluginConfig.get(core, :bash_sandbox, :auto) do
-      :off -> false
-      opts when is_list(opts) -> Keyword.get(opts, :enabled, true) != false and available?()
-      _other -> available?()
     end
   end
 
@@ -229,41 +212,24 @@ defmodule Helyx.Sandbox do
     {root_exp, root_real} = ctx.root
     root_paths = Enum.reject(Enum.uniq([root_exp, root_real]), &(&1 == "/"))
     git_paths = flatten_pairs(ctx.git)
-
-    extra_paths =
-      ctx.extra
-      |> flatten_pairs()
-      |> Enum.reject(&(&1 == "/"))
-
+    extra_paths = ctx.extra |> flatten_pairs() |> Enum.reject(&(&1 == "/"))
+    extra_read_paths = ctx.extra_read |> flatten_pairs() |> Enum.reject(&(&1 == "/"))
     tmpdir_paths = darwin_tmpdir_paths(ctx.tmpdir)
 
-    trusted_roots = (root_paths ++ extra_paths ++ tmpdir_paths) |> Enum.uniq()
-    write_paths = (trusted_roots ++ git_paths) |> Enum.uniq()
+    write_paths = Enum.uniq(root_paths ++ extra_paths ++ tmpdir_paths ++ git_paths)
 
-    write_predicates =
-      (Enum.map(write_paths, &{:subpath, &1}) ++
-         Enum.map(@darwin_write_subpaths, &{:subpath, &1}) ++
+    base_write_predicates =
+      (Enum.map(@darwin_write_subpaths, &{:subpath, &1}) ++
          Enum.map(@darwin_write_literals, &{:literal, &1}) ++
          [{:subpath, "/dev/fd"}])
-      |> Enum.uniq()
       |> Enum.map(&sbpl_predicate/1)
+
+    depth_blocks = darwin_depth_blocks(ctx, write_paths, extra_read_paths)
 
     protected_deny_blocks =
       case darwin_protected_write_predicates(ctx) do
         [] -> []
         preds -> [sbpl_block("deny file-write*", preds)]
-      end
-
-    deny_blocks =
-      case darwin_sensitive_predicates(ctx.home, trusted_roots) do
-        [] ->
-          []
-
-        preds ->
-          [
-            sbpl_block("deny file-read-data", preds),
-            sbpl_block("deny file-write*", preds)
-          ]
       end
 
     network_blocks = if ctx.network == false, do: ["(deny network*)"], else: []
@@ -273,8 +239,11 @@ defmodule Helyx.Sandbox do
         "(version 1)",
         "(allow default)",
         "(deny file-write*)",
-        sbpl_block("allow file-write*", write_predicates)
-      ] ++ protected_deny_blocks ++ deny_blocks ++ network_blocks
+        sbpl_block("allow file-write*", base_write_predicates)
+      ] ++
+        depth_blocks ++
+        protected_deny_blocks ++
+        network_blocks
 
     Enum.join(sections, "\n")
   end
@@ -283,20 +252,20 @@ defmodule Helyx.Sandbox do
     {_cwd_exp, cwd_real} = ctx.cwd
     base = [ctx.bwrap | bwrap_base_flags()]
     write_targets = bwrap_write_targets(ctx)
-    write_binds = Enum.flat_map(write_targets, &["--bind", &1, &1])
-    extra_read_binds = bwrap_extra_read_binds(ctx)
-    protected_ro_binds = bwrap_protected_ro_binds(ctx, write_targets)
+    extra_read_targets = bwrap_extra_read_targets(ctx) -- write_targets
+    target_set = MapSet.new(write_targets ++ extra_read_targets)
+
+    mount_entries = bwrap_depth_entries(ctx, write_targets, extra_read_targets, target_set)
+    mount_args = Enum.flat_map(mount_entries, &elem(&1, 3))
+    protected_ro_binds = bwrap_protected_ro_binds(ctx, mount_entries)
     roots = bwrap_trusted_roots(ctx)
     socket_masks = bwrap_host_socket_masks(roots)
-    sensitive_masks = bwrap_sensitive_masks(ctx.home, roots)
     network = if ctx.network == false, do: ["--unshare-net"], else: []
 
     base ++
-      write_binds ++
-      extra_read_binds ++
+      mount_args ++
       protected_ro_binds ++
       socket_masks ++
-      sensitive_masks ++
       network ++
       ["--chdir", cwd_real, "--" | argv]
   end
@@ -507,29 +476,52 @@ defmodule Helyx.Sandbox do
          :ok <- validate_no_nul(write_root) do
       {root_exp, root_real} = root_pair = resolve_pair(write_root)
       home = resolve_home(opts)
+      home_pair = if home, do: resolve_pair(home), else: nil
+      sensitive = resolve_sensitive(home_pair)
+      extra = Enum.map(Keyword.get(opts, :extra_write, []), &resolve_pair/1)
+      extra_read = Enum.map(Keyword.get(opts, :extra_read, []), &resolve_pair/1)
+      tmpdir = resolve_tmpdir_pair(opts)
+
+      base_write_reals =
+        ([root_pair | extra] ++ List.wrap(tmpdir))
+        |> Enum.map(&elem(&1, 1))
+        |> Enum.reject(&(&1 == "/"))
+
+      base_read_reals = Enum.map(extra_read, &elem(&1, 1))
+
       cwd_inside_root? = root_real != "/" and ancestor_or_equal?(root_real, cwd_real)
+
+      cwd_masked? =
+        path_masked?(cwd_real, sensitive, base_write_reals, base_read_reals)
 
       git_start_dirs =
         cond do
-          root_real == "/" -> []
-          cwd_inside_root? -> Enum.uniq([root_exp, root_real, cwd_exp, cwd_real])
-          true -> Enum.uniq([root_exp, root_real])
+          root_real == "/" ->
+            []
+
+          cwd_inside_root? and not cwd_masked? ->
+            Enum.uniq([root_exp, root_real, cwd_exp, cwd_real])
+
+          true ->
+            Enum.uniq([root_exp, root_real])
         end
 
-      {git_worktrees, git_files} = git_worktree_info(git_start_dirs, home)
+      {git_worktrees, git_files} = git_worktree_info(git_start_dirs, home_pair, sensitive)
       regular_git = regular_git_dir_pairs(git_start_dirs)
 
       {:ok,
        %{
          cwd: cwd_pair,
          root: root_pair,
-         extra: Enum.map(Keyword.get(opts, :extra_write, []), &resolve_pair/1),
-         extra_read: Enum.map(Keyword.get(opts, :extra_read, []), &resolve_pair/1),
+         extra: extra,
+         extra_read: extra_read,
          git: git_worktrees,
          protected_git: Enum.uniq(regular_git ++ git_worktrees),
          protected_git_files: git_files,
-         tmpdir: resolve_tmpdir_pair(opts),
+         tmpdir: tmpdir,
          home: home,
+         home_pair: home_pair,
+         sensitive: sensitive,
          network: Keyword.get(opts, :network, true),
          bwrap: non_empty(Keyword.get(opts, :bwrap)) || "bwrap"
        }}
@@ -564,54 +556,45 @@ defmodule Helyx.Sandbox do
     if real not in ["/", "/tmp", realpath("/tmp")] and File.dir?(real), do: [real], else: []
   end
 
-  defp bwrap_extra_read_binds(ctx) do
+  defp bwrap_extra_read_targets(ctx) do
     tmp_roots = ["/", "/tmp", realpath("/tmp")]
 
     ctx.extra_read
     |> Enum.map(&elem(&1, 1))
     |> Enum.filter(&(&1 not in tmp_roots and File.exists?(&1)))
     |> Enum.uniq()
-    |> Enum.flat_map(&["--ro-bind", &1, &1])
   end
 
-  defp bwrap_protected_ro_binds(ctx, write_targets) do
+  defp bwrap_protected_ro_binds(ctx, mount_entries) do
     protected_git_reals =
       ctx.protected_git
       |> Enum.map(&elem(&1, 1))
       |> Enum.uniq()
+      |> Enum.reject(&(covering_priority(&1, mount_entries) == 0))
 
-    git_pins = Enum.filter(protected_git_reals, &pinnable_dir?(&1, write_targets))
     git_ro = Enum.flat_map(protected_git_reals, &bwrap_git_ro_paths/1)
 
     git_file_ro =
       ctx.protected_git_files
       |> Enum.map(&elem(&1, 1))
       |> Enum.uniq()
+      |> Enum.reject(&(covering_priority(&1, mount_entries) == 0))
 
-    {_root_exp, root_real} = ctx.root
-    safe_mode_ro = bwrap_safe_mode_ro_paths(root_real)
+    (git_ro ++ git_file_ro)
+    |> Enum.uniq()
+    |> Enum.flat_map(&["--ro-bind", &1, &1])
+  end
 
-    helyx_pins =
-      if safe_mode_ro != [] do
-        root_real
-        |> Path.join(".helyx")
-        |> then(&resolve_contained_path(root_real, &1, :directory))
-        |> Enum.filter(&pinnable_dir?(&1, write_targets))
-      else
-        []
-      end
-
-    parent_pins =
-      (git_pins ++ helyx_pins)
-      |> Enum.uniq()
-      |> Enum.flat_map(&["--bind", &1, &1])
-
-    ro_binds =
-      (git_ro ++ git_file_ro ++ safe_mode_ro)
-      |> Enum.uniq()
-      |> Enum.flat_map(&["--ro-bind", &1, &1])
-
-    parent_pins ++ ro_binds
+  defp covering_priority(path, mount_entries) do
+    mount_entries
+    |> Enum.filter(fn {_depth, _priority, entry_path, _args} ->
+      ancestor_or_equal?(entry_path, path)
+    end)
+    |> List.last()
+    |> case do
+      {_depth, priority, _entry_path, _args} -> priority
+      nil -> nil
+    end
   end
 
   defp pinnable_dir?(path, write_targets) do
@@ -632,12 +615,6 @@ defmodule Helyx.Sandbox do
       end)
 
     hooks ++ files
-  end
-
-  defp bwrap_safe_mode_ro_paths("/"), do: []
-
-  defp bwrap_safe_mode_ro_paths(root_real) do
-    resolve_contained_path(root_real, Path.join([root_real, ".helyx", "safe_mode"]), :regular)
   end
 
   defp resolve_contained_path(container_real, path, expected_type) do
@@ -694,23 +671,7 @@ defmodule Helyx.Sandbox do
           path <- Enum.uniq([file_exp, file_real]),
           do: sbpl_predicate({:literal, path})
 
-    {root_exp, root_real} = ctx.root
-
-    helyx_dir_preds =
-      for root <- Enum.uniq([root_exp, root_real]),
-          root != "/",
-          path = Path.join(root, ".helyx"),
-          candidate <- [path | contained_realpath(root_real, path)],
-          do: sbpl_predicate({:literal, candidate})
-
-    safe_mode_preds =
-      for root <- Enum.uniq([root_exp, root_real]),
-          root != "/",
-          path = Path.join([root, ".helyx", "safe_mode"]),
-          candidate <- [path | contained_realpath(root_real, path)],
-          do: sbpl_predicate({:literal, candidate})
-
-    Enum.uniq(git_preds ++ git_file_preds ++ helyx_dir_preds ++ safe_mode_preds)
+    Enum.uniq(git_preds ++ git_file_preds)
   end
 
   defp darwin_git_protected_predicates(git_exp, git_real) do
@@ -745,53 +706,283 @@ defmodule Helyx.Sandbox do
     if real != "/" and File.dir?(real), do: Enum.uniq([exp, real]), else: []
   end
 
-  defp bwrap_sensitive_masks(nil, _roots), do: []
+  # Order sensitive masks, worktree read-only parent binds, extra_read binds,
+  # and writable binds shallowest-first so deeper paths override shallower ones
+  # (e.g. `--tmpfs ~/.helyx` -> `--ro-bind <worktree_root>` -> `--bind wt/sub`,
+  # and `--bind $HOME` -> `--tmpfs ~/.claude` -> `--ro-bind ~/.claude/skills`).
+  defp bwrap_depth_entries(ctx, write_targets, extra_read_targets, target_set) do
+    sensitive = bwrap_sensitive_entries(ctx.sensitive, target_set)
+    checkout_ro = bwrap_checkout_ro_entries(ctx, write_targets, target_set)
+    ro_entries = Enum.map(extra_read_targets, &{path_depth(&1), 1, &1, ["--ro-bind", &1, &1]})
+    rw_entries = Enum.map(write_targets, &{path_depth(&1), 2, &1, ["--bind", &1, &1]})
 
-  defp bwrap_sensitive_masks(home, roots) do
-    {home_exp, _home_real} = resolve_pair(home)
+    base_entries =
+      (sensitive ++ checkout_ro ++ ro_entries ++ rw_entries)
+      |> Enum.sort_by(fn {depth, priority, _path, _args} -> {depth, priority} end)
 
-    dir_masks =
-      for rel <- @sensitive_dirs,
-          exp = Path.join(home_exp, rel),
-          real = realpath(exp),
+    git_entries = bwrap_git_depth_entries(ctx, write_targets, target_set, base_entries)
+
+    (base_entries ++ git_entries)
+    |> Enum.sort_by(fn {depth, priority, _path, _args} -> {depth, priority} end)
+  end
+
+  defp bwrap_sensitive_entries(%{dirs: dirs, files: files}, target_set) do
+    dir_entries =
+      for {_exp, real} <- dirs,
           File.dir?(real),
-          not ancestor_of_any?([exp, real], roots),
-          do: ["--tmpfs", real]
+          not MapSet.member?(target_set, real),
+          do: {path_depth(real), 0, real, ["--tmpfs", real]}
 
-    file_masks =
-      for rel <- @sensitive_files,
-          exp = Path.join(home_exp, rel),
-          real = realpath(exp),
+    file_entries =
+      for {_exp, real} <- files,
           File.regular?(real),
-          not ancestor_of_any?([exp, real], roots),
-          do: ["--ro-bind", "/dev/null", real]
+          not MapSet.member?(target_set, real),
+          do: {path_depth(real), 0, real, ["--ro-bind", "/dev/null", real]}
 
-    List.flatten(dir_masks ++ file_masks)
+    dir_entries ++ file_entries
   end
 
-  defp darwin_sensitive_predicates(nil, _roots), do: []
+  # For a linked worktree session in a subfolder under a masked sensitive dir
+  # (e.g. `~/.helyx/worktrees/wt1/sub`), keep its own worktree checkout root
+  # readable so git reaches `<worktree>/.git` and parent repo files.
+  defp bwrap_checkout_ro_entries(ctx, write_targets, target_set) do
+    masked_dirs = masked_sensitive_dirs(ctx.sensitive, target_set)
 
-  defp darwin_sensitive_predicates(home, roots) do
-    {home_exp, _home_real} = resolve_pair(home)
+    entries =
+      for {_git_exp, git_real} <- ctx.protected_git_files,
+          checkout_real = Path.dirname(git_real),
+          File.dir?(checkout_real),
+          not MapSet.member?(target_set, checkout_real),
+          Enum.any?(write_targets, &strict_ancestor?(checkout_real, &1)),
+          Enum.any?(masked_dirs, &strict_ancestor?(&1, checkout_real)),
+          do:
+            {path_depth(checkout_real), 1, checkout_real,
+             ["--ro-bind", checkout_real, checkout_real]}
 
-    dir_preds =
-      for rel <- @sensitive_dirs,
-          exp = Path.join(home_exp, rel),
-          real = realpath(exp),
-          not ancestor_of_any?([exp, real], roots),
-          path <- Enum.uniq([exp, real]),
-          do: sbpl_predicate({:subpath, path})
-
-    file_preds =
-      for rel <- @sensitive_files,
-          exp = Path.join(home_exp, rel),
-          real = realpath(exp),
-          not ancestor_of_any?([exp, real], roots),
-          path <- Enum.uniq([exp, real]),
-          do: sbpl_predicate({:literal, path})
-
-    Enum.uniq(dir_preds ++ file_preds)
+    Enum.uniq_by(entries, &elem(&1, 2))
   end
+
+  # For each writable `.git` dir:
+  # 1. Pin `.git` as a mount point at depth D (so `mv .git` fails) BEFORE depth
+  #    D+1 mounts on `.git/worktrees`.
+  # 2. Protect `.git/worktrees` at depth D+1 (`--ro-bind` when present, or
+  #    `--tmpfs` when absent so a concurrently added first worktree on the host
+  #    is hidden from a running sandbox), before a linked worktree's own
+  #    `.git/worktrees/<name>` bind at depth D+2.
+  defp bwrap_git_depth_entries(ctx, write_targets, target_set, base_entries) do
+    writable_gits =
+      ctx.protected_git
+      |> Enum.map(&elem(&1, 1))
+      |> Enum.uniq()
+      |> Enum.filter(&(covering_priority(&1, base_entries) == 2))
+
+    pins =
+      for git_real <- writable_gits,
+          pinnable_dir?(git_real, write_targets),
+          do: {path_depth(git_real), 2, git_real, ["--bind", git_real, git_real]}
+
+    wt_protections =
+      Enum.flat_map(writable_gits, &bwrap_git_worktrees_entry(&1, target_set))
+
+    Enum.uniq_by(pins ++ wt_protections, &elem(&1, 2))
+  end
+
+  defp bwrap_git_worktrees_entry(git_real, target_set) do
+    wt_path = Path.join(git_real, "worktrees")
+
+    case File.lstat(wt_path) do
+      {:ok, %File.Stat{type: :directory}} ->
+        ro_worktree_entry(git_real, realpath(wt_path), target_set)
+
+      {:ok, %File.Stat{type: :symlink}} ->
+        real = realpath(wt_path)
+        if File.dir?(real), do: ro_worktree_entry(git_real, real, target_set), else: []
+
+      {:error, :enoent} ->
+        if MapSet.member?(target_set, wt_path),
+          do: [],
+          else: [{path_depth(wt_path), 1, wt_path, ["--tmpfs", wt_path, "--remount-ro", wt_path]}]
+
+      _other ->
+        []
+    end
+  end
+
+  defp ro_worktree_entry(git_real, real, target_set) do
+    if ancestor_or_equal?(git_real, real) and not MapSet.member?(target_set, real),
+      do: [{path_depth(real), 1, real, ["--ro-bind", real, real]}],
+      else: []
+  end
+
+  defp masked_sensitive_dirs(%{dirs: dirs}, target_set) do
+    for {_exp, real} <- dirs, not MapSet.member?(target_set, real), do: real
+  end
+
+  defp darwin_depth_blocks(ctx, write_paths, extra_read_paths) do
+    write_reals =
+      [ctx.root | ctx.extra ++ ctx.git ++ List.wrap(ctx.tmpdir)]
+      |> Enum.map(&elem(&1, 1))
+      |> Enum.reject(&(&1 == "/"))
+
+    write_real_set = MapSet.new(write_reals)
+
+    {sensitive_preds_by_depth, masked_dir_paths} =
+      darwin_sensitive_by_depth(ctx.sensitive, write_real_set)
+
+    {worktrees_ro_subpaths, wt_admin_write_denies} =
+      darwin_worktree_rules(ctx, write_reals, write_real_set)
+
+    reallow_read_paths =
+      (worktrees_ro_subpaths ++
+         extra_read_paths ++
+         Enum.filter(write_paths, &under_any?(masked_dir_paths, &1)))
+      |> Enum.uniq()
+
+    reads_by_depth = Enum.group_by(reallow_read_paths, &path_depth/1)
+    writes_by_depth = Enum.group_by(write_paths, &path_depth/1)
+    write_denies_by_depth = Enum.group_by(wt_admin_write_denies, &path_depth/1)
+
+    depths =
+      (Map.keys(sensitive_preds_by_depth) ++
+         Map.keys(reads_by_depth) ++
+         Map.keys(writes_by_depth) ++
+         Map.keys(write_denies_by_depth))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    Enum.flat_map(depths, fn depth ->
+      darwin_depth_section(
+        Map.get(sensitive_preds_by_depth, depth, []),
+        Map.get(write_denies_by_depth, depth, []),
+        Map.get(reads_by_depth, depth, []),
+        Map.get(writes_by_depth, depth, [])
+      )
+    end)
+  end
+
+  defp darwin_depth_section(deny_preds, write_deny_paths, read_paths, w_paths) do
+    deny_blocks =
+      if deny_preds == [] do
+        []
+      else
+        [
+          sbpl_block("deny file-read-data", deny_preds),
+          sbpl_block("deny file-write*", deny_preds)
+        ]
+      end
+
+    wt_deny_blocks =
+      if write_deny_paths == [] do
+        []
+      else
+        [
+          sbpl_block(
+            "deny file-write*",
+            Enum.map(write_deny_paths, &sbpl_predicate({:subpath, &1}))
+          )
+        ]
+      end
+
+    read_blocks =
+      if read_paths == [] do
+        []
+      else
+        [
+          sbpl_block(
+            "allow file-read-data",
+            Enum.map(read_paths, &sbpl_predicate({:subpath, &1}))
+          )
+        ]
+      end
+
+    write_blocks =
+      if w_paths == [] do
+        []
+      else
+        [sbpl_block("allow file-write*", Enum.map(w_paths, &sbpl_predicate({:subpath, &1})))]
+      end
+
+    deny_blocks ++ wt_deny_blocks ++ read_blocks ++ write_blocks
+  end
+
+  defp darwin_sensitive_by_depth(%{dirs: dirs, files: files}, write_real_set) do
+    dir_items =
+      for {exp, real} <- dirs,
+          not MapSet.member?(write_real_set, real),
+          path <- Enum.uniq([exp, real]),
+          do: {path, sbpl_predicate({:subpath, path})}
+
+    file_items =
+      for {exp, real} <- files,
+          not MapSet.member?(write_real_set, real),
+          path <- Enum.uniq([exp, real]),
+          do: {path, sbpl_predicate({:literal, path})}
+
+    by_depth =
+      (dir_items ++ file_items)
+      |> Enum.uniq()
+      |> Enum.group_by(fn {path, _pred} -> path_depth(path) end, fn {_path, pred} -> pred end)
+
+    {by_depth, Enum.map(dir_items, &elem(&1, 0))}
+  end
+
+  defp darwin_worktree_rules(ctx, write_reals, write_real_set) do
+    masked_dirs = masked_sensitive_dirs(ctx.sensitive, write_real_set)
+
+    checkout_subpaths =
+      for {git_exp, git_real} <- ctx.protected_git_files,
+          checkout_real = Path.dirname(git_real),
+          not MapSet.member?(write_real_set, checkout_real),
+          Enum.any?(write_reals, &strict_ancestor?(checkout_real, &1)),
+          Enum.any?(masked_dirs, &strict_ancestor?(&1, checkout_real)),
+          path <- Enum.uniq([Path.dirname(git_exp), checkout_real]),
+          do: path
+
+    admin_write_denies =
+      for {git_exp, git_real} <- ctx.protected_git,
+          base <- Enum.uniq([git_exp, git_real]),
+          path = Path.join(base, "worktrees"),
+          candidate <- [path | contained_realpath(git_real, path)],
+          not MapSet.member?(write_real_set, realpath(candidate)),
+          do: candidate
+
+    {Enum.uniq(checkout_subpaths), Enum.uniq(admin_write_denies)}
+  end
+
+  defp resolve_sensitive(nil), do: %{dirs: [], files: []}
+
+  defp resolve_sensitive({home_exp, _home_real}) do
+    %{
+      dirs: Enum.map(@sensitive_dirs, &resolve_pair(Path.join(home_exp, &1))),
+      files: Enum.map(@sensitive_files, &resolve_pair(Path.join(home_exp, &1)))
+    }
+  end
+
+  defp path_masked?(path, %{dirs: dirs}, write_reals, read_reals) do
+    target_set = MapSet.new(write_reals ++ read_reals)
+
+    mask_entries =
+      for {_exp, real} <- dirs,
+          not MapSet.member?(target_set, real),
+          do: {path_depth(real), 0, real}
+
+    allow_entries =
+      Enum.map(read_reals, &{path_depth(&1), 1, &1}) ++
+        Enum.map(write_reals, &{path_depth(&1), 2, &1})
+
+    (mask_entries ++ allow_entries)
+    |> Enum.filter(fn {_depth, _priority, entry_path} -> ancestor_or_equal?(entry_path, path) end)
+    |> Enum.sort_by(fn {depth, priority, _path} -> {depth, priority} end)
+    |> List.last()
+    |> case do
+      {_depth, 0, _entry_path} -> true
+      _other -> false
+    end
+  end
+
+  defp under_any?(ancestors, path), do: Enum.any?(ancestors, &strict_ancestor?(&1, path))
+
+  defp path_depth(path), do: length(Path.split(path))
 
   defp regular_git_dir_pairs(start_dirs) do
     start_dirs
@@ -826,12 +1017,12 @@ defmodule Helyx.Sandbox do
     end
   end
 
-  defp git_worktree_info(start_dirs, home) do
+  defp git_worktree_info(start_dirs, home_pair, sensitive) do
     {dirs, files} =
       start_dirs
       |> Enum.uniq()
       |> Enum.reduce({[], []}, fn dir, {dirs_acc, files_acc} ->
-        case find_git_worktree_pairs(dir, home) do
+        case find_git_worktree_pairs(dir, home_pair, sensitive) do
           {wt_dirs, git_file_pair} -> {dirs_acc ++ wt_dirs, [git_file_pair | files_acc]}
           nil -> {dirs_acc, files_acc}
         end
@@ -840,19 +1031,19 @@ defmodule Helyx.Sandbox do
     {Enum.uniq(dirs), Enum.uniq(files)}
   end
 
-  defp find_git_worktree_pairs(dir, home) do
+  defp find_git_worktree_pairs(dir, home_pair, sensitive) do
     git_path = Path.join(dir, ".git")
 
     cond do
       regular_file?(git_path) ->
-        parse_git_file(git_path, dir, home)
+        parse_git_file(git_path, dir, home_pair, sensitive)
 
       File.dir?(git_path) ->
         nil
 
       true ->
         parent = Path.dirname(dir)
-        if parent == dir, do: nil, else: find_git_worktree_pairs(parent, home)
+        if parent == dir, do: nil, else: find_git_worktree_pairs(parent, home_pair, sensitive)
     end
   end
 
@@ -861,11 +1052,11 @@ defmodule Helyx.Sandbox do
   end
 
   # Only grant writes to a verified linked worktree: `gitdir` must sit under
-  # `<commondir>/worktrees/<name>`, `<commondir>/HEAD` must exist, and
+  # `<common>/worktrees/<name>`, `<common>/HEAD` must exist, and
   # `<gitdir>/gitdir` must point back to this `.git` file (which a sandboxed
   # command cannot forge outside already-writable paths). Also reject `/` and
   # any path equal to/above `HOME` or overlapping sensitive credential paths.
-  defp parse_git_file(git_path, dir, home) do
+  defp parse_git_file(git_path, dir, home_pair, sensitive) do
     dir_real = realpath(dir)
 
     with {:ok, content} <- File.read(git_path),
@@ -875,12 +1066,14 @@ defmodule Helyx.Sandbox do
          gitdir_exp = resolve_relative_to(raw, dir_real),
          gitdir_real = realpath(gitdir_exp),
          true <- File.dir?(gitdir_real),
-         common_raw when is_binary(common_raw) <- read_commondir_raw(gitdir_real),
-         common_exp = resolve_relative_to(common_raw, gitdir_exp),
-         common_real = realpath(resolve_relative_to(common_raw, gitdir_real)),
+         "worktrees" <- Path.basename(Path.dirname(gitdir_real)),
+         common_real = Path.dirname(Path.dirname(gitdir_real)),
+         raw_common_exp = Path.dirname(Path.dirname(gitdir_exp)),
+         common_exp =
+           if(realpath(raw_common_exp) == common_real, do: raw_common_exp, else: common_real),
          true <- valid_linked_worktree?(dir_real, gitdir_real, common_real),
          pairs = [{common_exp, common_real}, {gitdir_exp, gitdir_real}],
-         true <- Enum.all?(pairs, &safe_git_pair?(&1, home)) do
+         true <- Enum.all?(pairs, &safe_git_pair?(&1, home_pair, sensitive)) do
       {pairs, {git_path, realpath(git_path)}}
     else
       # Always protect any regular `.git` pointer file read-only even when
@@ -892,7 +1085,6 @@ defmodule Helyx.Sandbox do
   defp valid_linked_worktree?(dir, gitdir_real, common_real) do
     File.dir?(common_real) and
       File.regular?(Path.join(common_real, "HEAD")) and
-      Path.dirname(gitdir_real) == Path.join(common_real, "worktrees") and
       valid_worktree_backpointer?(dir, gitdir_real)
   end
 
@@ -909,34 +1101,21 @@ defmodule Helyx.Sandbox do
     end
   end
 
-  defp safe_git_pair?({exp, real}, home) do
+  defp safe_git_pair?({exp, real}, home_pair, sensitive) do
     exp != "/" and real != "/" and
-      not overlaps_home_or_sensitive?(exp, real, home)
+      not overlaps_home_or_sensitive?(exp, real, home_pair, sensitive)
   end
 
-  defp overlaps_home_or_sensitive?(_exp, _real, nil), do: false
+  defp overlaps_home_or_sensitive?(_exp, _real, nil, _sensitive), do: false
 
-  defp overlaps_home_or_sensitive?(exp, real, home) do
-    {home_exp, home_real} = resolve_pair(home)
+  defp overlaps_home_or_sensitive?(exp, real, {home_exp, home_real}, %{dirs: dirs, files: files}) do
     candidates = [exp, real]
 
     ancestor_of_any?(candidates, [home_exp, home_real]) or
-      Enum.any?(@sensitive_dirs ++ @sensitive_files, fn rel ->
-        s_exp = Path.join(home_exp, rel)
-        s_real = realpath(s_exp)
+      Enum.any?(dirs ++ files, fn {s_exp, s_real} ->
         sensitive = [s_exp, s_real]
         ancestor_of_any?(candidates, sensitive) or ancestor_of_any?(sensitive, candidates)
       end)
-  end
-
-  defp read_commondir_raw(gitdir) do
-    with {:ok, content} <- File.read(Path.join(gitdir, "commondir")),
-         raw when raw != "" <- first_trimmed_line(content),
-         false <- String.contains?(raw, <<0>>) do
-      raw
-    else
-      _ -> nil
-    end
   end
 
   defp first_trimmed_line(content) do
@@ -971,22 +1150,9 @@ defmodule Helyx.Sandbox do
   end
 
   defp resolve_write_root(cwd_exp, opts) do
-    core = Keyword.get(opts, :core) || Helyx.PluginConfig.current_core()
-
     non_empty(Keyword.get(opts, :repo_root)) ||
-      approval_repo_root(core) ||
       non_empty(Keyword.get(opts, :default_root)) ||
       cwd_exp
-  end
-
-  defp approval_repo_root(core) do
-    with env when is_list(env) <- Helyx.PluginConfig.get(core, :approval_hook),
-         true <- Keyword.keyword?(env),
-         root when is_binary(root) and root != "" <- Keyword.get(env, :repo_root) do
-      root
-    else
-      _ -> nil
-    end
   end
 
   defp resolve_home(opts) do
@@ -1028,6 +1194,14 @@ defmodule Helyx.Sandbox do
     end)
   end
 
+  defp strict_ancestor?(ancestor, path) do
+    anc_parts = Path.split(ancestor)
+    path_parts = Path.split(path)
+
+    length(anc_parts) < length(path_parts) and
+      Enum.take(path_parts, length(anc_parts)) == anc_parts
+  end
+
   defp ancestor_or_equal?(ancestor, path) do
     anc_parts = Path.split(ancestor)
     path_parts = Path.split(path)
@@ -1036,24 +1210,10 @@ defmodule Helyx.Sandbox do
       Enum.take(path_parts, length(anc_parts)) == anc_parts
   end
 
-  # Resolves `.`, `..`, and symlinks from the left; non-existent tail components stay intact.
-  defp realpath(path), do: walk(Path.split(path), "/", 0)
-
-  defp walk([], acc, _links), do: acc
-  defp walk(["/" | rest], _acc, links), do: walk(rest, "/", links)
-  defp walk(["." | rest], acc, links), do: walk(rest, acc, links)
-  defp walk([".." | rest], acc, links), do: walk(rest, Path.dirname(acc), links)
-
-  defp walk([part | rest], acc, links) do
-    next = Path.join(acc, part)
-
-    case File.read_link(next) do
-      {:ok, target} when links < @max_links ->
-        full_target = if Path.type(target) == :absolute, do: target, else: Path.join(acc, target)
-        walk(Path.split(full_target) ++ rest, "/", links + 1)
-
-      _other ->
-        walk(rest, next, links)
+  defp realpath(path) do
+    case Helyx.ProtectedPath.realpath(path) do
+      {:ok, resolved} -> resolved
+      {:error, :symlink_loop} -> path
     end
   end
 end

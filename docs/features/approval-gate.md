@@ -8,18 +8,18 @@ A product adds `Helyx.Hook.Approval` to its plugin list, and each tool call, a H
 
 ## Permission philosophy (#1065)
 
-Helyx separates **tool visibility** (which tools a session receives via `Helyx.Core` / `Helyx.Session`), **containment** (`Helyx.Sandbox` OS filesystem/socket isolation, stripped/masked credentials, atomic reload rollback, safe mode, and Git), and **boundary approvals** (`Helyx.Hook.Approval`):
+Helyx separates **tool visibility** (which tools a session receives via `Helyx.Core` / `Helyx.Session`), **containment** (`Helyx.Sandbox` OS filesystem/socket isolation, stripped/masked credentials, and Git), and **boundary approvals** (`Helyx.Hook.Approval`):
 
-1. **Containment and reversibility over nagging.** In freshly scaffolded products (`Helyx.Product.Scaffold`), reversible in-repo actions — reading, editing app files inside `repo_root`, sandboxed `bash`, and `product` lifecycle actions (`reload`, `restart_full`) — run with `default: :allow` paired with `repo_root` edit guards and `bash_outside_repo: :ask`. Constant prompts on routine edits cause approval fatigue without improving safety.
-2. **Interrupt the human only at real boundaries.** Prompt or deny when crossing outside the repository/sandbox (`repo_root`, `bash_outside_repo: :ask`), taking irreversible actions, or causing external real-world side effects (sending messages/emails, spending money, mutating external accounts — gated by a product's own domain tools and approval rules).
-3. **Strictness is a dial, not a hardcoded wall.** `Helyx.Hook.Approval` itself keeps `default: :ask` when configured with no explicit `:default`, so products can tighten any environment, mode, or session with `default: :ask` or explicit `rules:` (for example, gating a product's `send_email` or `charge_card` tool with `[tool: "send_email", action: :ask]`). Reversible lifecycle tools such as `Helyx.Tool.Product` follow `Helyx.Hook.Approval` rather than hardcoded prompts.
+1. **Containment and reversibility over nagging.** Shell (`bash`) commands run inside `Helyx.Sandbox` containment and direct file tools guard `.git` metadata via `Helyx.ProtectedPath`, avoiding constant prompts on routine edits.
+2. **Interrupt the human only at real boundaries.** Prompt or deny via explicit approval rules when taking irreversible actions or causing external real-world side effects (sending messages/emails, spending money, mutating external accounts).
+3. **Strictness is a dial, not a hardcoded wall.** `Helyx.Hook.Approval` itself keeps `default: :ask` when configured with no explicit `:default`, so products can tighten any environment, mode, or session with `default: :ask` or explicit `rules:` (for example, gating a product's `send_email` or `charge_card` tool with `[tool: "send_email", action: :ask]`).
 4. **Follow-up direction.** Scoped human approval decisions (once / this session / ongoing rule), credential isolation so models and shells never hold raw host or third-party secrets, and product-level gating for external side effects build on this hook without adding policy into Core.
 
 ## Interface changes
 
 ### Config
 
-The plugin reads `:approval_hook` from Core's `plugin_config:` option first, falling back to the application env key `:approval_hook` of `:helyx_plugins` (AGENTS.md, "Module naming"). Scaffolded products configure their own app namespace (`config :<product>, :approval_hook, ...`) and pass it into `Helyx.Core`'s `plugin_config:` so settings never leak across Cores in the same VM.
+The plugin reads `:approval_hook` from Core's `plugin_config:` option first, falling back to the application env key `:approval_hook` of `:helyx_plugins` (AGENTS.md, "Module naming"). Products configure their own app namespace and pass it into `Helyx.Core`'s `plugin_config:` so settings never leak across Cores in the same VM.
 
 ```elixir
 config :my_product, :approval_hook,
@@ -29,14 +29,10 @@ config :my_product, :approval_hook,
     [tool: "fileChange", provider: "codex", action: :ask]
   ],
   default: :ask,
-  limit_ms: 600_000,
-  repo_root: Path.expand("..", __DIR__),
-  bash_outside_repo: :ask
+  limit_ms: 600_000
 ```
 
-- The value is a keyword list of `rules`, `default`, `limit_ms`, `repo_root`, and `bash_outside_repo`, each at most once and each optional. An unset env key, and a key that the list leaves out, give the default; a key that is there has a value of its type, so `nil` is a broken config (below), except for `provider`.
-- `repo_root` (optional absolute path) enables the repository edit guard: file-modifying calls whose `"path"` or `"file_path"` resolves outside `repo_root` are denied (read-only Helyx tools `read`, `find`, and `grep` are exempt), and `bash`/`shell` calls running outside `repo_root` are denied. When `default: :allow` is paired with `repo_root`, calls without Helyx containment — unmatched provider-native tool requests (`provider != nil`, such as Claude Code `Bash`/`ExitPlanMode` or Codex `commandExecution`/`fileChange`) and Helyx `bash`/`shell` calls when `Helyx.Sandbox.active?/0` is false — fall back to `:ask` unless an explicit rule allows them.
-- `bash_outside_repo` (`:ask` by default, or `:deny`) chooses the action when a `bash`/`shell` command running inside `repo_root` names a path outside `repo_root`. The edit guard and matching rules each yield an action, and the stricter action wins (`:deny` > `:ask` > `:allow`).
+- The value is a keyword list of `rules`, `default`, and `limit_ms`, each at most once and each optional. An unset env key, and a key that the list leaves out, give the default; a key that is there has a value of its type, so `nil` is a broken config (below), except for `provider`. Obsolete keys such as `repo_root` or `bash_outside_repo` fail config validation (denying the call).
 - `rules` is a list of rules, `[]` by default. A rule is a keyword list: `tool`, the tool name, a string, required; `provider`, nil or a provider id, a string, nil by default; and `action`, `:allow`, `:deny`, or `:ask`, required. A rule with `provider` nil names a Helyx tool; a rule with a provider id names a tool of that provider's own, which reaches the gate through an approval request of the provider (`docs/features/hooks.md`, "Harness approvals").
 - **Matching.** A rule matches a call when its `tool` is the call's tool name and its `provider` is the call's `provider`. When several rules match, the strictest wins: `:deny`, then `:ask`, then `:allow`. Prior art: Claude Code checks its deny rules first, then ask, then allow (`settings.json` `permissions`), so a deny that a user adds anywhere holds. opencode prompts per command (`docs/research/coding-tools.md`, "Sandbox"); a rule by a pattern of the arguments is out of scope here.
 - `default` is the action of a call that no rule matches: `:allow`, `:deny`, or `:ask`, `:ask` by default. Reason: a product adds the gate to gate calls, and a gate that lets unnamed calls through when its config is missing fails open.
@@ -100,7 +96,7 @@ The TUI shows the oldest open ask that it can answer in the place of the compose
 | `arguments` in the request | 16,384 bytes of JSON text | cut at a character boundary, `cut: true` | `Helyx.Hook.Approval` |
 | the request | under 40,000 bytes of JSON, by the cuts above; the ask bound is 65,536 | not reachable | `Helyx.Session.Ask` checks it |
 | an answer | 16,384 bytes of JSON, the answer bound of Core | `{:error, :invalid_answer}` to the client | `Helyx.Session.check_answer/1` |
-| the config | read at each run: five top keys, the rules a list of the config, not of the model | a failed hook: the call is denied | `Helyx.Hook.Approval` |
+| the config | read at each run: three top keys (`rules`, `default`, `limit_ms`), the rules a list of the config, not of the model | a failed hook: the call is denied | `Helyx.Hook.Approval` |
 | the arguments text that the TUI picker keeps | 16,384 bytes | the rest is left out, with a dim row | `Helyx.TUI.Approval` |
 | the title of the picker | 1,024 bytes of the `text` of the request, then one line | cut at a character boundary | `Helyx.TUI.Approval` |
 | the rows of arguments in the picker | 8, and the room of the screen after the dim row and the two options; the picker asks for at least 5 rows (`Helyx.TUI.Composer.fit/2` with a least of 5) | the rest is left out, with the dim row | `Helyx.TUI.Approval` |

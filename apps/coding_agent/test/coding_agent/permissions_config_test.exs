@@ -22,56 +22,48 @@ defmodule CodingAgent.PermissionsConfigTest do
   end
 
   @tag :tmp_dir
-  test "applies :approval_hook guard, rules, and defaults", %{tmp_dir: dir} do
+  test "applies :approval_hook rules, defaults, and fails closed on obsolete keys",
+       %{tmp_dir: dir} do
     repo = Path.join(dir, "repo")
-    outside = Path.join(dir, "outside.txt")
-    secret = Path.join(dir, "secret.txt")
     inside = Path.join(repo, "inside.txt")
     readable = Path.join(repo, "readable.txt")
     File.mkdir_p!(repo)
     File.write!(readable, "hello")
-    File.write!(secret, "secret")
 
     core = __MODULE__.Core
     start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
 
     cases = [
       %{
-        label: "repo_root edit guard and rules",
-        script: "guarded",
-        env: [repo_root: repo, rules: [[tool: "bash", action: :deny]]],
+        label: "explicit deny rule overrides permission_mode",
+        script: "rules",
+        env: [rules: [[tool: "bash", action: :deny]]],
         mode: :auto_accept_edits,
         calls: [
-          call("w1", "write", %{"path" => outside, "content" => "nope"}),
-          call("w2", "write", %{"path" => inside, "content" => "ok"}),
+          call("w1", "write", %{"path" => inside, "content" => "ok"}),
           call("b1", "bash", %{"command" => "echo hi"})
         ],
-        expected: %{"w1" => true, "w2" => false, "b1" => true}
-      },
-      %{
-        label: ":bash_outside_repo independent of :default",
-        script: "bash_guard",
-        env: [repo_root: repo, bash_outside_repo: :deny, default: :allow],
-        mode: :full_access,
-        calls: [
-          call("bo1", "bash", %{"command" => "cat #{secret}"}),
-          call("bi1", "bash", %{"command" => "cat readable.txt"})
-        ],
-        expected: %{"bo1" => true, "bi1" => false}
+        expected: %{"w1" => false, "b1" => true}
       },
       %{
         label: "configured :default overrides permission_mode",
         script: "strict",
-        env: [repo_root: repo, default: :deny],
+        env: [default: :deny],
         mode: :full_access,
         calls: [call("r1", "read", %{"path" => readable})],
         expected: %{"r1" => true}
+      },
+      %{
+        label: "obsolete repo_root key fails closed",
+        script: "obsolete",
+        env: [repo_root: repo, default: :allow],
+        mode: :full_access,
+        calls: [call("r2", "read", %{"path" => readable})],
+        expected: %{"r2" => true}
       }
     ]
 
     for c <- cases, do: run_case(core, repo, c)
-
-    refute File.exists?(outside)
     assert File.read!(inside) == "ok"
   end
 
@@ -82,7 +74,7 @@ defmodule CodingAgent.PermissionsConfigTest do
     repo_b = Path.join(dir, "repo_b")
     for p <- [repo_a, repo_b], do: File.mkdir_p!(p)
 
-    # Global env denies everything; Core A enforces repo_a, Core B explicitly shadows with nil.
+    # Global env denies everything; Core A denies bash only, Core B explicitly shadows with nil.
     Application.put_env(:helyx_plugins, :approval_hook, default: :deny)
 
     core_a = :"#{__MODULE__}.CoreA"
@@ -92,7 +84,7 @@ defmodule CodingAgent.PermissionsConfigTest do
       {Helyx.Core,
        name: core_a,
        plugins: CodingAgent.plugins(),
-       plugin_config: %{approval_hook: [repo_root: repo_a]}},
+       plugin_config: %{approval_hook: [rules: [[tool: "bash", action: :deny]]]}},
       id: core_a
     )
 
@@ -109,7 +101,7 @@ defmodule CodingAgent.PermissionsConfigTest do
       Fake.script(core_a, "s", [
         [
           call("a1", "write", %{"path" => in_a, "content" => "a"}),
-          call("a2", "write", %{"path" => in_b, "content" => "nope"})
+          call("a2", "bash", %{"command" => "echo nope"})
         ],
         ["done"]
       ])

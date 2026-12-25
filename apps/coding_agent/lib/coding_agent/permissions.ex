@@ -20,14 +20,14 @@ defmodule CodingAgent.Permissions do
       nil ->
         if default == :allow,
           do: :allow,
-          else: Helyx.Hook.Approval.decide(call, [default: :ask], ctx.core)
+          else: Helyx.Hook.Approval.decide(call, default: :ask)
 
       env when is_list(env) ->
         config = if Keyword.keyword?(env), do: Keyword.put_new(env, :default, default), else: env
-        Helyx.Hook.Approval.decide(call, config, ctx.core)
+        Helyx.Hook.Approval.decide(call, config)
 
       invalid ->
-        Helyx.Hook.Approval.decide(call, invalid, ctx.core)
+        Helyx.Hook.Approval.decide(call, invalid)
     end
   end
 

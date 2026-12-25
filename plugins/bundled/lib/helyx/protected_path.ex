@@ -13,12 +13,20 @@ defmodule Helyx.ProtectedPath do
       with :ok <- check_segments(Path.split(expanded)),
            {:ok, resolved} <- realpath(expanded) do
         check_segments(Path.split(resolved))
+      else
+        {:error, :symlink_loop} -> {:error, "too many symbolic links"}
+        {:error, reason} -> {:error, reason}
       end
     end
   end
 
+  @doc false
+  @spec realpath(Path.t()) :: {:ok, Path.t()} | {:error, :symlink_loop}
+  # Resolves `.`, `..`, and symlinks from the left; non-existent tail components stay intact.
+  def realpath(path), do: walk(Path.split(path), "/", 0)
+
   # Note: path checks are check-then-write (without O_NOFOLLOW opens); they
-  # guard direct file-tool writes and symlink targets against git/safe-mode tampering.
+  # guard direct file-tool writes and symlink targets against git metadata tampering.
   defp check_segments(segments) do
     lower = Enum.map(segments, &String.downcase/1)
 
@@ -28,9 +36,6 @@ defmodule Helyx.ProtectedPath do
 
       protected_git_subpath?(lower) ->
         {:error, "protected git metadata path (.git hooks/config/gitdir/commondir)"}
-
-      protected_safe_mode_path?(lower) ->
-        {:error, "protected safe-mode marker (.helyx/safe_mode)"}
 
       true ->
         :ok
@@ -47,18 +52,6 @@ defmodule Helyx.ProtectedPath do
 
   defp protected_git_subpath?([_ | rest]), do: protected_git_subpath?(rest)
 
-  defp protected_safe_mode_path?([]), do: false
-
-  defp protected_safe_mode_path?([".helyx", next | rest]) do
-    next == "safe_mode" or String.starts_with?(next, "safe_mode.tmp-") or
-      protected_safe_mode_path?([next | rest])
-  end
-
-  defp protected_safe_mode_path?([_ | rest]), do: protected_safe_mode_path?(rest)
-
-  # Resolves `.`, `..`, and symlinks from the left; non-existent tail components stay intact.
-  defp realpath(path), do: walk(Path.split(path), "/", 0)
-
   defp walk([], acc, _links), do: {:ok, acc}
   defp walk(["/" | rest], _acc, links), do: walk(rest, "/", links)
   defp walk(["." | rest], acc, links), do: walk(rest, acc, links)
@@ -69,7 +62,7 @@ defmodule Helyx.ProtectedPath do
 
     case File.read_link(next) do
       {:ok, _target} when links >= @max_links ->
-        {:error, "too many symbolic links"}
+        {:error, :symlink_loop}
 
       {:ok, target} ->
         full_target = if Path.type(target) == :absolute, do: target, else: Path.join(acc, target)

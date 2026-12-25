@@ -178,19 +178,16 @@ defmodule Helyx.Tool.EditTest do
   end
 
   describe "protected paths" do
-    test "blocks editing .git worktree files, hooks/config/submodules, .helyx/safe_mode, and symlink bypasses",
+    test "blocks editing .git worktree files, hooks/config/submodules, and symlink bypasses",
          %{tmp_dir: dir, run: run} do
       File.mkdir_p!(Path.join([dir, ".git", "hooks"]))
       File.mkdir_p!(Path.join([dir, ".git", "modules", "sub", "hooks"]))
-      File.mkdir_p!(Path.join(dir, ".helyx"))
       File.write!(Path.join([dir, ".git", "hooks", "pre-commit"]), "hook\n")
       File.write!(Path.join([dir, ".git", "config"]), "[core]\n")
       File.write!(Path.join([dir, ".git", "modules", "sub", "hooks", "pre-commit"]), "subhook\n")
       File.write!(Path.join([dir, ".git", "modules", "sub", "config"]), "[core]\n")
-      File.write!(Path.join([dir, ".helyx", "safe_mode"]), "safe\n")
       File.ln_s!(Path.join([dir, ".git", "config"]), Path.join(dir, "cfg_link"))
       File.ln_s!(Path.join([dir, ".git", "hooks"]), Path.join(dir, "hooks_dir_link"))
-      File.ln_s!(Path.join([dir, ".helyx", "safe_mode"]), Path.join(dir, "safe_link"))
 
       wt_dir = Path.join(dir, "wt")
       File.mkdir_p!(wt_dir)
@@ -202,10 +199,8 @@ defmodule Helyx.Tool.EditTest do
             {".git/config", "[core]"},
             {".git/modules/sub/hooks/pre-commit", "subhook"},
             {".git/modules/sub/config", "[core]"},
-            {".helyx/safe_mode", "safe"},
             {"cfg_link", "[core]"},
-            {"hooks_dir_link/pre-commit", "hook"},
-            {"safe_link", "safe"}
+            {"hooks_dir_link/pre-commit", "hook"}
           ] do
         full = Path.join(dir, path)
         before = File.read!(full)

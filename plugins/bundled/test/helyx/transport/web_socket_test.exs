@@ -678,7 +678,7 @@ defmodule Helyx.Transport.WebSocketTest do
   @tag :tmp_dir
   test "sessions start, persist, search, and resume without a cwd; fs tools and harnesses refuse cleanly",
        %{tmp_dir: dir} = context do
-    %{core: core, port: port} = serve(context, [], sessions_dir: dir)
+    %{port: port} = serve(context, [], sessions_dir: dir)
     socket = Client.open(port)
 
     assert %{"ok" => true, "result" => %{"session" => s1}} =
@@ -743,15 +743,14 @@ defmodule Helyx.Transport.WebSocketTest do
     assert {:allow, _} =
              Helyx.Hook.Approval.decide(
                %{tool: "custom", arguments: %{}, provider: nil, cwd: nil},
-               [repo_root: dir, default: :allow],
-               core
+               default: :allow
              )
 
     assert {:deny, _} =
              Helyx.Hook.Approval.decide(
                %{tool: "bash", arguments: %{"command" => "ls"}, provider: nil, cwd: nil},
-               [repo_root: dir, default: :allow],
-               core
+               rules: [[tool: "bash", action: :deny]],
+               default: :allow
              )
 
     for provider <- [
