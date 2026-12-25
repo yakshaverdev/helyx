@@ -72,8 +72,12 @@ defmodule Helyx.Tool.SkillTest do
     assert Message.text(parent_load) == Skills.text(skill)
     assert Message.text(child_answer) == "child answer"
 
-    {:ok, child} =
-      Helyx.Store.export_jsonl(Helyx.Core.store(core), Sessions.child_id(session_id, "a1"))
+    {:ok, entries} =
+      Helyx.Store.list_entries(Helyx.Core.store(core),
+        session_id: Sessions.child_id(session_id, "a1")
+      )
+
+    child = Enum.map_join(entries, "\n", &JSON.encode!(&1.payload))
 
     assert child =~ "Do it."
     refute child =~ "is already loaded"

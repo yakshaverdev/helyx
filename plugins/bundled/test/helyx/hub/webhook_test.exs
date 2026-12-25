@@ -62,7 +62,7 @@ defmodule Helyx.Hub.WebhookTest do
   defp delivery_id(%Req.Response{body: body}) when is_binary(body),
     do: JSON.decode!(body)["delivery"]
 
-  defp sql_exec(context, sql), do: in_hub(context.hub, &(:ok = Query.exec(&1.db, sql)))
+  defp sql_exec(context, sql), do: :ok = Helyx.Store.execute(Helyx.Core.store(context.core), sql)
 
   defp sub_row(context) do
     {:ok, [row]} = Hub.subscriptions(context.hub, nil)
@@ -298,7 +298,17 @@ defmodule Helyx.Hub.WebhookTest do
       created_at: old
     }
 
-    :ok = in_hub(context.hub, & &1.store.put_delivery(&1.db, late, 16, 60, 3_600, old, :infinity))
+    :ok =
+      Helyx.Hub.Store.SQLite.put_delivery(
+        Helyx.Core.store(context.core),
+        late,
+        16,
+        60,
+        3_600,
+        old,
+        :infinity
+      )
+
     poll(context.hub)
 
     Events.wait_until(fn ->

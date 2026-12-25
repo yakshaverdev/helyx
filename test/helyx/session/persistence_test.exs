@@ -253,7 +253,7 @@ defmodule Helyx.Session.PersistenceTest do
     assert stop_reason(turn(s1, "before delete")) == :end_turn
     {^store_name, store_pid} = kill_store(core)
     wait_until(fn -> Process.whereis(store_name) not in [nil, store_pid] end)
-    assert :ok = Store.delete_session(store_name, s1.id)
+    assert :ok = Store.execute(store_name, "DELETE FROM sessions WHERE id = ?1", [s1.id])
     assert_stops_saving(s1, "after delete", @removed, "still unsaved")
     assert {:error, :not_found} = Store.find(store_name, s1.id)
     close_session(s1, ref1)

@@ -6,6 +6,7 @@ defmodule Helyx.Hub.Server do
   require Logger
 
   alias Helyx.Hub.{Live, RecordFeed, Records, Schedules, Subscriptions, Wake, Webhook}
+  alias Helyx.Hub.Store.SQLite
 
   @seen_ms 1_000
   @feed_events [:ask, :ask_end, :message_end, :turn_end]
@@ -17,28 +18,20 @@ defmodule Helyx.Hub.Server do
     Process.set_label({__MODULE__, config.core})
     Process.flag(:trap_exit, true)
 
-    with {:ok, store} <- config.store.open(path: config.path) do
-      case config.store.sync_sessions(store) do
-        :ok ->
-          state =
-            Map.merge(config, %{
-              db: store,
-              feed: nil,
-              feed_dropped: 0,
-              feed_ref: nil,
-              feed_timer: nil
-            })
-            |> Live.init()
-            |> Wake.init()
-            |> RecordFeed.init()
-            |> watch_feed()
+    with :ok <- SQLite.init(config.db) do
+      state =
+        Map.merge(config, %{
+          feed: nil,
+          feed_dropped: 0,
+          feed_ref: nil,
+          feed_timer: nil
+        })
+        |> Live.init()
+        |> Wake.init()
+        |> RecordFeed.init()
+        |> watch_feed()
 
-          {:ok, state, {:continue, :live}}
-
-        {:error, _} = error ->
-          config.store.close(store)
-          error
-      end
+      {:ok, state, {:continue, :live}}
     end
   end
 
@@ -150,9 +143,9 @@ defmodule Helyx.Hub.Server do
     end
   end
 
-  defp serve({:thread, id, thread_of}, _caller, deadline, %{store: mod, db: db} = state) do
+  defp serve({:thread, id, thread_of}, _caller, deadline, %{db: db} = state) do
     reply =
-      case mod.set_thread_of(db, id, thread_of, deadline) do
+      case SQLite.set_thread_of(db, id, thread_of, deadline) do
         {:error, :not_found} -> {:error, :session_not_found}
         other -> other
       end
@@ -216,9 +209,9 @@ defmodule Helyx.Hub.Server do
   defp serve({:subscription_delete, id} = request, _caller, deadline, state),
     do: deleted(Subscriptions.handle(request, deadline, state), :subscription, id, state)
 
-  defp serve({:wake_gone, row}, caller, deadline, %{store: mod, db: db} = state) do
+  defp serve({:wake_gone, row}, caller, deadline, %{db: db} = state) do
     {reply, state} = Wake.serve({:wake_refused, row}, caller, deadline, state)
-    _ = mod.delete_record(db, row.session_id, deadline)
+    _ = SQLite.delete_record(db, row.session_id, deadline)
     {reply, RecordFeed.removed(state, row.session_id)}
   end
 
@@ -356,22 +349,21 @@ defmodule Helyx.Hub.Server do
   @impl true
   def terminate(_reason, state) do
     Wake.stop(state)
-    state.store.close(state.db)
   end
 
-  defp handle(:peers, _deadline, %{store: mod, db: db}), do: mod.peers(db)
+  defp handle(:peers, _deadline, %{db: db}), do: SQLite.peers(db)
 
-  defp handle({:put_peer, peer, max}, deadline, %{store: mod, db: db}),
-    do: mod.put_peer(db, peer, max, deadline)
+  defp handle({:put_peer, peer, max}, deadline, %{db: db}),
+    do: SQLite.put_peer(db, peer, max, deadline)
 
-  defp handle({:peer, kind, name}, _deadline, %{store: mod, db: db}),
-    do: mod.peer(db, kind, name)
+  defp handle({:peer, kind, name}, _deadline, %{db: db}),
+    do: SQLite.peer(db, kind, name)
 
-  defp handle({:revoke_peer, kind, name}, deadline, %{store: mod, db: db}),
-    do: mod.delete_peer(db, kind, name, deadline)
+  defp handle({:revoke_peer, kind, name}, deadline, %{db: db}),
+    do: SQLite.delete_peer(db, kind, name, deadline)
 
-  defp handle({:session_exists, id}, _deadline, %{store: mod, db: db}),
-    do: mod.exists?(db, id)
+  defp handle({:session_exists, id}, _deadline, %{db: db}),
+    do: SQLite.exists?(db, id)
 
   defp handle(:authority, _deadline, state),
     do: {:ok, %{core: state.core, dir: state.sessions_dir, server_token: state.server_token}}

@@ -44,9 +44,9 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
     sql =
       "SELECT count(*) FILTER (WHERE session_id = ?1), count(*) FROM subscriptions"
 
-    transaction(db, deadline, fn ->
-      with {:ok, [session, total]} <- one(db, sql, [subscription.session_id]),
-           do: insert(db, subscription, session < per_session and total < max_total)
+    transaction(db, deadline, fn conn ->
+      with {:ok, [session, total]} <- one(conn, sql, [subscription.session_id]),
+           do: insert(conn, subscription, session < per_session and total < max_total)
     end)
   end
 
@@ -65,9 +65,9 @@ defmodule Helyx.Hub.Store.SQLite.Subscriptions do
 
   # Keep `refused` sticky so the webhook endpoint stays inactive until deleted.
   def subscription_sent(db, id, at, outcome, deadline) do
-    transaction(db, deadline, fn ->
+    transaction(db, deadline, fn conn ->
       run(
-        db,
+        conn,
         "UPDATE subscriptions SET last_at = ?2, last_outcome = ?3 " <>
           "WHERE id = ?1 AND (last_outcome IS NULL OR last_outcome != 'refused')",
         [id, at, outcome]

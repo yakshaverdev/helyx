@@ -140,13 +140,11 @@ defmodule Helyx.Hub.AccessTest do
 
     stop_supervised!(WebSocket)
     stop_supervised!(:hub)
-    {:ok, db} = SQLite.open(path: Helyx.Store.db_path(context.data))
+    store = Helyx.Core.store(context.core)
 
     for {session, {_text, prompt}} <- Enum.zip(sessions, cases) do
-      {:ok, record} = SQLite.record(db, session)
+      {:ok, record} = SQLite.record(store, session)
       assert {record.prompt, record.model} == {prompt, "fake/echo"}
     end
-
-    :ok = SQLite.close(db)
   end
 end

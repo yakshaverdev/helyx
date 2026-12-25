@@ -164,8 +164,10 @@ defmodule Helyx.Tool.AgentTest do
   defp child_pid(core, id), do: Session.pid(%Session{id: id, core: core})
 
   defp child_jsonl(core, session, call_id) do
-    {:ok, jsonl} = Store.export_jsonl(Helyx.Core.store(core), child_id(session, call_id))
-    jsonl
+    {:ok, entries} =
+      Store.list_entries(Helyx.Core.store(core), session_id: child_id(session, call_id))
+
+    Enum.map_join(entries, "\n", &JSON.encode!(&1.payload))
   end
 
   test "returns child text, persists parent link, and stops child", %{core: core, tmp_dir: dir} do

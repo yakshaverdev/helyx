@@ -35,9 +35,9 @@ defmodule Helyx.Hub.Store.SQLite.Schedules do
       "SELECT count(*) FILTER (WHERE session_id = ?1), count(*) FROM schedules " <>
         "WHERE subscription_id IS NULL"
 
-    transaction(db, deadline, fn ->
-      with {:ok, [session, total]} <- one(db, sql, [schedule.session_id]),
-           do: insert(db, schedule, session < per_session and total < max_total)
+    transaction(db, deadline, fn conn ->
+      with {:ok, [session, total]} <- one(conn, sql, [schedule.session_id]),
+           do: insert(conn, schedule, session < per_session and total < max_total)
     end)
   end
 
@@ -50,11 +50,11 @@ defmodule Helyx.Hub.Store.SQLite.Schedules do
       "SELECT count(*) FILTER (WHERE last_outcome IS NULL OR last_outcome = 'unconfirmed'), " <>
         "count(*) FILTER (WHERE created_at > ?2) FROM schedules WHERE subscription_id = ?1"
 
-    transaction(db, deadline, fn ->
-      with :ok <- run(db, prune, [row.subscription_id, now - @prune_windows * window_s]),
+    transaction(db, deadline, fn conn ->
+      with :ok <- run(conn, prune, [row.subscription_id, now - @prune_windows * window_s]),
            {:ok, [pending, recent]} <-
-             one(db, count, [row.subscription_id, now - window_s]),
-           do: delivery(db, row, pending < per_pending, recent < per_hour)
+             one(conn, count, [row.subscription_id, now - window_s]),
+           do: delivery(conn, row, pending < per_pending, recent < per_hour)
     end)
   end
 
@@ -94,8 +94,8 @@ defmodule Helyx.Hub.Store.SQLite.Schedules do
 
     args = Enum.map(sets, &elem(&1, 1)) ++ [id] ++ Enum.map(checks, &elem(&1, 1))
 
-    transaction(db, deadline, fn ->
-      with :ok <- run(db, sql, args), do: stale(changed(db))
+    transaction(db, deadline, fn conn ->
+      with :ok <- run(conn, sql, args), do: stale(changed(conn))
     end)
   end
 

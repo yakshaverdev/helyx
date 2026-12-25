@@ -7,7 +7,7 @@ defmodule Helyx.Session.OutputLimitTest do
   import Helyx.Test.Events, only: [collect_until: 1]
   import Helyx.Test.SessionCase, only: [final_text: 1, start_core: 2]
 
-  alias Helyx.{Core, Session, Sessions, Store}
+  alias Helyx.{Core, Session, Sessions}
   alias Helyx.Test.{BadLimit, Connected, Provider, ProviderOther}
 
   @moduletag :tmp_dir
@@ -96,7 +96,7 @@ defmodule Helyx.Session.OutputLimitTest do
     assert Sessions.start(core, cwd: dir, model: "other/x", max_output_tokens: 3) ==
              {:error, {:max_output_tokens_unsupported, "other"}}
 
-    assert {:ok, []} = Store.list_sessions(Core.store(core))
+    assert {:ok, []} = Helyx.DB.all(Core.store(core), "SELECT id FROM sessions")
 
     # Without the limit, unsupported providers start normally.
     for model <- ["other/x", "conn/echo"] do

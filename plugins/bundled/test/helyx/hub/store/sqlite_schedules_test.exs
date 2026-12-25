@@ -54,12 +54,9 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
   end
 
   setup %{tmp_dir: dir} do
-    path = Path.join(dir, "helyx.db")
-    {:ok, cdb, cstmts} = Helyx.Store.Sqlite.open_and_prepare(path)
-    :ok = Helyx.Store.Sqlite.release_and_close(cdb, cstmts)
-    {:ok, db} = SQLite.open(path: path)
-    on_exit(fn -> SQLite.close(db) end)
-    %{db: db}
+    store = start_supervised!({Helyx.Store, dir: dir})
+    :ok = SQLite.init(store)
+    %{db: store}
   end
 
   test "put_schedule enforces per-session and total caps atomically", %{db: db} do

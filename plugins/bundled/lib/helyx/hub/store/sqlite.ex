@@ -3,145 +3,39 @@ defmodule Helyx.Hub.Store.SQLite do
 
   import Helyx.Hub.Store.SQLite.Query
 
-  alias Exqlite.Sqlite3
+  alias Helyx.DB
   alias Helyx.Hub.Store.SQLite.{Projects, Records, Schedules, Schema, Subscriptions, Tables}
-  alias Helyx.Store.Sqlite, as: CoreSqlite
 
   @version Schema.version()
   @hub_tables ~w(projects records labels subscriptions peers schedules)
 
-  @busy_ms 5_000
-
-  def open(opts) do
-    case Keyword.get(opts, :path) do
-      path when is_binary(path) and path != "" -> open_file(path)
-      _other -> {:error, {:invalid_option, :path}}
-    end
-  end
-
-  defp open_file(path) do
-    with {:ok, readonly?} <- prepare_path(path),
-         {:ok, db} <- open_connection(path),
-         {:ok, db} <- init_file(db, path, readonly?) do
-      {:ok, %{db: db}}
-    end
-  end
-
-  defp init_file(db, path, readonly?) do
-    with :ok <- apply_pragmas(db),
-         {:ok, status} <- check_schema(db, in_tx?: false),
-         {:ok, restored?} <- own_files(path),
-         {:ok, db} <- maybe_reopen(db, path, readonly? or restored?) do
-      finish_file(db, path, status)
-    else
-      {:error, _} = error ->
-        :ok = Sqlite3.close(db)
-        error
-    end
-  end
-
-  defp maybe_reopen(db, _path, false), do: {:ok, db}
-
-  defp maybe_reopen(db, path, true) do
-    :ok = Sqlite3.close(db)
-
-    with {:ok, fresh} <- open_connection(path) do
-      case apply_pragmas(fresh) do
-        :ok ->
-          {:ok, fresh}
-
-        {:error, _} = error ->
-          :ok = Sqlite3.close(fresh)
-          error
-      end
-    end
-  end
-
-  defp finish_file(db, path, status) do
-    with :ok <- wal(db),
-         :ok <- exec(db, "PRAGMA synchronous = NORMAL"),
-         :ok <- ensure_schema(db, status),
-         {:ok, _} <- own_files(path) do
-      {:ok, db}
-    else
-      {:error, _} = error ->
-        :ok = Sqlite3.close(db)
-        error
-    end
-  end
-
-  defp apply_pragmas(db) do
-    with :ok <- exec(db, "PRAGMA busy_timeout = #{@busy_ms}"),
-         do: exec(db, "PRAGMA foreign_keys = ON")
-  end
-
-  defp prepare_path(path) do
-    case CoreSqlite.prepare_private_file(path) do
-      {:ok, readonly?} -> {:ok, readonly?}
-      {:error, _} -> {:error, {:invalid_option, :path}}
-    end
-  end
-
-  defp own_files(path) do
-    case CoreSqlite.restrict_db_files(path) do
-      {:ok, reopen?} -> {:ok, reopen?}
-      {:error, _} -> {:error, {:invalid_option, :path}}
-    end
-  end
-
-  defp open_connection(path) do
-    case Sqlite3.open(path, mode: :readwrite) do
-      {:ok, db} -> {:ok, db}
-      {:error, _} -> {:error, {:invalid_option, :path}}
-    end
-  end
-
-  defp wal(db) do
-    case CoreSqlite.set_wal(db) do
+  # Initializes Hub's tables, installs the `sessions` insert trigger, and backfills
+  # pre-existing sessions in one writer transaction on Core's shared `Helyx.Store`.
+  def init(store) do
+    case DB.ensure_schema(
+           store,
+           "hub",
+           @hub_tables,
+           @version,
+           Schema.sql(),
+           &sync_sessions_in_tx/1
+         ) do
       :ok -> :ok
-      {:error, reason} -> {:error, sqlite_error(reason)}
-    end
-  end
-
-  defp ensure_schema(_db, :ready), do: :ok
-  defp ensure_schema(db, :init), do: transaction(db, :infinity, fn -> init_schema(db) end)
-
-  defp init_schema(db) do
-    case check_schema(db, in_tx?: true) do
-      {:ok, :init} -> exec(db, Schema.sql())
-      {:ok, :ready} -> :ok
-      {:error, _} = error -> error
-    end
-  end
-
-  defp check_schema(db, opts) do
-    case CoreSqlite.check_component_schema(db, "hub", @hub_tables, @version, opts) do
-      {:ok, status} -> {:ok, status}
       {:error, {:version, n}} -> {:error, {:store_version, n}}
-      {:error, reason} -> {:error, sqlite_error(reason)}
+      {:error, reason} -> {:error, if(DB.busy_error?(reason), do: :busy, else: :failed)}
     end
   end
 
-  defp sqlite_error(reason), do: if(CoreSqlite.busy_error?(reason), do: :busy, else: :failed)
-
-  def close(%{db: db}) do
-    :ok = Sqlite3.close(db)
-  end
-
-  # Installs the `sessions` insert trigger and backfills pre-existing sessions so `records`
-  # stays strictly 1:1 with Core's `sessions` table.
-  def sync_sessions(db) do
-    transaction(db, :infinity, fn ->
-      with :ok <- exec(db, Schema.session_trigger_sql()) do
-        run(
-          db,
-          "INSERT OR IGNORE INTO records (session_id, updated_at) " <>
-            "SELECT s.id, s.created_at FROM sessions s " <>
-            "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.session_id = s.id)",
-          []
-        )
-      end
-    end)
+  defp sync_sessions_in_tx(conn) do
+    with :ok <- exec(conn, Schema.session_trigger_sql()) do
+      run(
+        conn,
+        "INSERT OR IGNORE INTO records (session_id, updated_at) " <>
+          "SELECT s.id, s.created_at FROM sessions s " <>
+          "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.session_id = s.id)",
+        []
+      )
+    end
   end
 
   defdelegate record(db, session_id), to: Records
@@ -193,23 +87,23 @@ defmodule Helyx.Hub.Store.SQLite do
     sql =
       "SELECT count(*), count(*) FILTER (WHERE name = ?2) FROM peers WHERE kind = ?1"
 
-    transaction(db, deadline, fn ->
-      with {:ok, [count, taken]} <- one(db, sql, [peer.kind, peer.name]) do
-        insert_peer(db, peer, count >= max, taken > 0)
+    transaction(db, deadline, fn conn ->
+      with {:ok, [count, taken]} <- one(conn, sql, [peer.kind, peer.name]) do
+        insert_peer(conn, peer, count >= max, taken > 0)
       end
     end)
   end
 
-  defp insert_peer(_db, _peer, true, false), do: {:error, :too_many_peers}
+  defp insert_peer(_conn, _peer, true, false), do: {:error, :too_many_peers}
 
-  defp insert_peer(db, peer, _full, _taken) do
+  defp insert_peer(conn, peer, _full, _taken) do
     sql = """
     INSERT INTO peers (name, kind, public_key, created_at) VALUES (?1, ?2, ?3, ?4)
     ON CONFLICT (kind, name) DO UPDATE SET
       public_key = excluded.public_key, created_at = excluded.created_at
     """
 
-    run(db, sql, [peer.name, peer.kind, {:blob, peer.public_key}, peer.created_at])
+    run(conn, sql, [peer.name, peer.kind, {:blob, peer.public_key}, peer.created_at])
   end
 
   def delete_peer(db, kind, name, deadline),

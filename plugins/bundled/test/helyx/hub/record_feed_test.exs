@@ -10,11 +10,6 @@ defmodule Helyx.Hub.RecordFeedTest do
 
   @moduletag :tmp_dir
 
-  defmodule FailingStore do
-    @moduledoc false
-    def record(_db, _session_id), do: {:error, :failed}
-  end
-
   defp serve_subscribed(%{tmp_dir: dir}) do
     core = :"core_#{System.unique_integer([:positive])}"
     data = Path.join(dir, "data")
@@ -70,7 +65,7 @@ defmodule Helyx.Hub.RecordFeedTest do
   end
 
   test "asks replace on sync, clear when empty, and failed store read drops subscribers" do
-    state = RecordFeed.init(%{store: Helyx.Hub.RecordFeedTest.FailingStore, db: :db})
+    state = RecordFeed.init(%{db: "/nonexistent/helyx/dir"})
 
     state = state |> RecordFeed.ask("s1", "a1") |> RecordFeed.set_asks("s1", ["a2"])
     assert Map.get(state.asks, "s1") == MapSet.new(["a2"])
@@ -93,9 +88,10 @@ defmodule Helyx.Hub.RecordFeedTest do
 
     # Flushed change reads the latest row on repair, not the stale snapshot from enqueue time.
     :ok =
-      Exqlite.Sqlite3.execute(
-        state.db.db,
-        "UPDATE sessions SET prompt = 'newest prompt', updated_at = 10000 WHERE id = '#{session.id}'"
+      Helyx.Store.execute(
+        state.db,
+        "UPDATE sessions SET prompt = 'newest prompt', updated_at = 10000 WHERE id = ?1",
+        [session.id]
       )
 
     send(slow, :go)
@@ -111,17 +107,20 @@ defmodule Helyx.Hub.RecordFeedTest do
   test "a subscriber past the pending bound gets a full list on repair", context do
     %{state: state, session: session, slow: slow} = serve_subscribed(context)
 
-    :ok = Exqlite.Sqlite3.execute(state.db.db, "BEGIN")
+    :ok =
+      Helyx.DB.transaction(state.db, fn conn ->
+        for n <- 1..300 do
+          :ok =
+            Helyx.DB.run(
+              conn,
+              "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
+                "VALUES (?1, '/w', 'fake/echo', ?2, ?2)",
+              ["r#{n}", n]
+            )
+        end
 
-    for n <- 1..300 do
-      sql =
-        "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
-          "VALUES ('r#{n}', '/w', 'fake/echo', #{n}, #{n})"
-
-      :ok = Exqlite.Sqlite3.execute(state.db.db, sql)
-    end
-
-    :ok = Exqlite.Sqlite3.execute(state.db.db, "COMMIT")
+        :ok
+      end)
 
     send(slow, :hold)
     assert_receive :held

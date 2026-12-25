@@ -123,7 +123,8 @@ defmodule Helyx.Hub.SubscriptionsTest do
   end
 
   test "the store enforces the total subscription cap across sessions", %{tmp_dir: dir} do
-    {:ok, db} = SQLite.open(path: Path.join(dir, "helyx.db"))
+    store = start_supervised!({Helyx.Store, dir: dir}, id: :sub_store)
+    :ok = SQLite.init(store)
 
     base = %{template: "{{payload}}", label: "", last_at: nil, last_outcome: nil}
 
@@ -131,11 +132,9 @@ defmodule Helyx.Hub.SubscriptionsTest do
       Map.merge(base, %{id: "s#{n}", session_id: "session#{n}", secret: "sec#{n}", created_at: n})
     end
 
-    for n <- 1..2, do: :ok = SQLite.put_subscription(db, row.(n), 16, 2, :infinity)
+    for n <- 1..2, do: :ok = SQLite.put_subscription(store, row.(n), 16, 2, :infinity)
 
-    assert SQLite.put_subscription(db, row.(3), 16, 2, :infinity) ==
+    assert SQLite.put_subscription(store, row.(3), 16, 2, :infinity) ==
              {:error, :too_many_event_subscriptions}
-
-    :ok = SQLite.close(db)
   end
 end

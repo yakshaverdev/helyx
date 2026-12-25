@@ -124,7 +124,7 @@ Schema (`_helyx_meta` component `'core'` = 2, shared with Hub `'hub'` = 3):
 
 Rules:
 
-- **Export:** `Helyx.Store.export_jsonl/2` and `Helyx.Store.export_markdown/2` export a session from SQLite on demand; JSONL is an export format, not the live database (ADR 0016 §1).
+- **Export:** `Helyx.Store.export_markdown/2` exports a session transcript from SQLite on demand (ADR 0016 §1).
 - **Content blocks and stop reasons (`Helyx.Store.Codec`):** `text`, `thinking` (without `signature`), and `tool_call` blocks; at most 1,024 blocks per message. `Helyx.Message.stop_reasons/0` owns the closed `stop_reason` set (`end_turn`, `tool_use`, `max_tokens`, `refused`, `aborted`, `error`).
 - **Resume repair (`Helyx.Session.Transcript.repair/1`):** streamed partials are never stored; only closed messages are appended. On load, any open tool call without a matching result gets a derived interrupted result on read (never written), and orphan or duplicate tool results are dropped on read (`docs/features/interrupted-calls.md`).
 - **Write failure resilience:** a write failure mid-session logs a warning, emits one `:notice` event, sets `persisting: false` in the snapshot, and lets the turn continue in memory without crashing the session.

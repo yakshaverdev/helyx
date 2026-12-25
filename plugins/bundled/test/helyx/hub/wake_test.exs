@@ -95,19 +95,22 @@ defmodule Helyx.Hub.WakeTest do
     deliver(context, due(context, resumed, %{"prompt" => String.duplicate("é", 600)}))
     assert Session.pid(%Session{id: resumed, core: context.core})
     assert in_hub(context.hub, &Live.running?(&1, resumed))
-    {:ok, record} = in_hub(context.hub, & &1.store.record(&1.db, resumed))
+    {:ok, record} = Helyx.Hub.Store.SQLite.record(Helyx.Core.store(context.core), resumed)
     assert record.prompt == String.duplicate("é", 512)
 
     gone = start(socket)
     %{"ok" => true} = ws(socket, "stop", %{"session" => gone})
     id2 = due(context, gone)
-    {:ok, db} = Exqlite.Sqlite3.open(Helyx.Store.db_path(context.data))
-    :ok = Exqlite.Sqlite3.execute(db, "DELETE FROM sessions WHERE id = '#{gone}'")
-    :ok = Exqlite.Sqlite3.close(db)
+
+    :ok =
+      Helyx.Store.execute(Helyx.Core.store(context.core), "DELETE FROM sessions WHERE id = ?1", [
+        gone
+      ])
+
     poll(context.hub)
     assert %{last_outcome: "refused"} = settled_row(context.hub, id2)
 
-    assert in_hub(context.hub, & &1.store.record(&1.db, gone)) ==
+    assert Helyx.Hub.Store.SQLite.record(Helyx.Core.store(context.core), gone) ==
              {:error, :not_found}
 
     resp = ws(socket, "hub.records.get", %{"session" => gone})
@@ -226,10 +229,8 @@ defmodule Helyx.Hub.WakeTest do
     Events.wait_until(fn -> idle?(context.hub) and settled?(context.core, interactive.id) end)
 
     sub_row_id =
-      in_hub(context.hub, fn s ->
-        {:ok, rows} = s.store.due(s.db, now() + 60, 10)
-        Enum.find(rows, &(&1.subscription_id == sub.id)).id
-      end)
+      Helyx.Hub.Store.SQLite.due(Helyx.Core.store(context.core), now() + 60, 10)
+      |> then(fn {:ok, rows} -> Enum.find(rows, &(&1.subscription_id == sub.id)).id end)
 
     set(context.hub, sub_row_id, next_try_at: now() - 1)
     poll(context.hub)

@@ -6,11 +6,12 @@ defmodule Helyx.Hub do
 
   Options of `start_link/1`: `:core` (required, the name of a running Core
   started with `:sessions_dir`), `:server_token` (a 0-arity closure returning
-  the server token text), `:store` (default SQLite), and `:name`. Hub shares
-  `<sessions_dir>/helyx.db` with Core and joins its `records` metadata directly
-  against Core's `sessions` table. Invalid options or a `:core` that names no
-  running Core with `:sessions_dir` return `{:error, {:invalid_option, key}}`;
-  a group- or world-writable data folder returns `{:error, :unsafe_folder}`.
+  the server token text), and `:name`. Hub shares Core's single `Helyx.Store`
+  writer over `<sessions_dir>/helyx.db` via `Helyx.DB` and joins its `records`
+  metadata directly against Core's `sessions` table. Invalid options or a
+  `:core` that names no running Core with `:sessions_dir` return
+  `{:error, {:invalid_option, key}}`; a group- or world-writable data folder
+  returns `{:error, :unsafe_folder}`.
   """
 
   import Bitwise
@@ -214,19 +215,18 @@ defmodule Helyx.Hub do
 
   defp options(opts) do
     with :ok <- reject_option(opts, :path),
+         :ok <- reject_option(opts, :store),
          {:ok, core} <- required(opts, :core, &is_atom/1),
          {:ok, sessions_dir} <- sessions_dir(core),
          {:ok, _} <- optional(opts, :name, nil, &name_option?/1),
          {:ok, server_token} <- optional(opts, :server_token, nil, &is_function(&1, 0)),
-         {:ok, store} <- optional(opts, :store, Helyx.Hub.Store.SQLite, &store?/1),
-         {:ok, path} <- safe_folder(Helyx.Store.db_path(sessions_dir)) do
+         {:ok, _path} <- safe_folder(Helyx.Store.db_path(sessions_dir)) do
       {:ok,
        %{
          core: core,
          sessions_dir: sessions_dir,
          server_token: server_token,
-         store: store,
-         path: path
+         db: Helyx.Core.store(core)
        }}
     end
   end
@@ -239,13 +239,6 @@ defmodule Helyx.Hub do
     do: loaded?(mod) and function_exported?(mod, :register_name, 2)
 
   defp name_option?(name), do: is_atom(name)
-
-  defp store?(mod) do
-    loaded?(mod) and
-      function_exported?(mod, :open, 1) and
-      function_exported?(mod, :close, 1) and
-      function_exported?(mod, :peers, 1)
-  end
 
   defp loaded?(mod), do: is_atom(mod) and Code.ensure_loaded?(mod)
 

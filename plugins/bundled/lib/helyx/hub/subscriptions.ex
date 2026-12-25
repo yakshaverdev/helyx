@@ -1,11 +1,13 @@
 defmodule Helyx.Hub.Subscriptions do
   @moduledoc false
 
+  alias Helyx.Hub.Store.SQLite
+
   @per_session 16
   @max_total 256
 
-  def handle({:subscription_create, session_id, fields}, deadline, %{store: mod, db: db}) do
-    with :ok <- session_exists(mod, db, session_id) do
+  def handle({:subscription_create, session_id, fields}, deadline, %{db: db}) do
+    with :ok <- session_exists(db, session_id) do
       row = %{
         id: Helyx.Hub.Schedules.new_id(),
         session_id: session_id,
@@ -17,27 +19,27 @@ defmodule Helyx.Hub.Subscriptions do
         last_outcome: nil
       }
 
-      with :ok <- mod.put_subscription(db, row, @per_session, @max_total, deadline),
+      with :ok <- SQLite.put_subscription(db, row, @per_session, @max_total, deadline),
            do: {:ok, Map.put(row, :pending, false)}
     end
   end
 
-  def handle({:subscription_list, nil}, _deadline, %{store: mod, db: db}),
-    do: mod.subscriptions(db, nil)
+  def handle({:subscription_list, nil}, _deadline, %{db: db}),
+    do: SQLite.subscriptions(db, nil)
 
-  def handle({:subscription_list, session_id}, _deadline, %{store: mod, db: db}) do
-    with :ok <- session_exists(mod, db, session_id), do: mod.subscriptions(db, session_id)
+  def handle({:subscription_list, session_id}, _deadline, %{db: db}) do
+    with :ok <- session_exists(db, session_id), do: SQLite.subscriptions(db, session_id)
   end
 
-  def handle({:subscription_delete, id}, deadline, %{store: mod, db: db}) do
-    case mod.delete_subscription(db, id, deadline) do
+  def handle({:subscription_delete, id}, deadline, %{db: db}) do
+    case SQLite.delete_subscription(db, id, deadline) do
       {:error, :not_found} -> {:error, :unknown_subscription}
       other -> other
     end
   end
 
-  defp session_exists(mod, db, session_id) do
-    case mod.exists?(db, session_id) do
+  defp session_exists(db, session_id) do
+    case SQLite.exists?(db, session_id) do
       {:ok, true} -> :ok
       {:ok, false} -> {:error, :session_not_found}
       error -> error

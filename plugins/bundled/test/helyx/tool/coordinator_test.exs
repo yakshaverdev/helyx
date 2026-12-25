@@ -34,7 +34,7 @@ defmodule Helyx.Tool.CoordinatorTest do
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, wait_until: 1]
-  import Helyx.Test.HubWake, only: [in_hub: 2]
+  alias Helyx.Hub.Store.SQLite
 
   alias Helyx.{Coordinator, Event, Hub, Message, Session, Sessions}
   alias Helyx.Message.ToolCall
@@ -171,7 +171,7 @@ defmodule Helyx.Tool.CoordinatorTest do
       assert [%{cwd: ^dir, model: "fake/echo"}] = live_by_id(ctx.core, id)
 
       assert {:ok, %{parent_id: ^coord_id, parent_kind: "thread"}} =
-               in_hub(ctx.hub, & &1.store.record(&1.db, id))
+               SQLite.record(Helyx.Core.store(ctx.core), id)
 
       [empty] = coordinate(ctx, [create(%{"folder" => dir, "prompt" => ""})])
       refute empty.is_error

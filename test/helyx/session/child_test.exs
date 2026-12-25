@@ -51,7 +51,7 @@ defmodule Helyx.Session.ChildTest do
       assert got == {:error, :invalid_parent}, "parent=#{inspect(bad)}, got: #{inspect(got)}"
     end
 
-    assert {:ok, []} = Store.list_sessions(Core.store(core))
+    assert {:ok, []} = Helyx.DB.all(Core.store(core), "SELECT id FROM sessions")
 
     for {opts, expected} <- [
           {[], "context,upcase"},
