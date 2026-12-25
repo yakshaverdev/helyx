@@ -17,6 +17,7 @@ pub mod state;
 #[cfg(feature = "stub")]
 pub mod stub;
 pub mod tls;
+pub mod tunnel;
 
 pub use net::{
     BUSY, Command, MAX_LINES, MAX_PROMPT_BYTES, RequestLine, RequestState, Shared, Source,
@@ -24,3 +25,8 @@ pub use net::{
 };
 pub use server::{Route, Server};
 pub use state::{FileStore, State, Store};
+pub use tunnel::{
+    TunnelCommand, TunnelEvent, TunnelHandle, TunnelSnapshot, TunnelSource, TunnelStatus,
+    run_tunnel, run_tunnel_pair, run_tunnel_pair_with, run_tunnel_with, spawn_tunnel,
+    spawn_tunnel_pair, spawn_tunnel_pair_with, spawn_tunnel_with,
+};
