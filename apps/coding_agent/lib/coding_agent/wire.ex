@@ -700,7 +700,6 @@ defmodule CodingAgent.Wire do
   defp host(ip) when tuple_size(ip) == 4, do: ip |> :inet.ntoa() |> to_string()
   defp host(ip), do: "[" <> (ip |> :inet.ntoa() |> to_string()) <> "]"
 
-  defp close_text(nil), do: "the server closed the connection"
   defp close_text(code), do: "the server closed the connection with #{code}"
 
   defp tcp_error_text(:timeout, timeout), do: "no welcome from the server in #{timeout} ms"
