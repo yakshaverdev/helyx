@@ -49,10 +49,10 @@ defmodule Helyx.Client.Wire.Connection do
           status: :idle | :running
         }
 
-  @doc "Starts the connection on `socket` and the WebSocket state of `Helyx.Client.Wire.connect/4`. Returns the connection and the caller's monitor of it."
-  @spec open(:gen_tcp.socket(), term()) :: {:ok, pid(), reference()}
-  def open(socket, ws) do
-    {:ok, conn} = GenServer.start(__MODULE__, {self(), socket, ws})
+  @doc "Starts the connection on `socket` and the `Helyx.Client.Wire.Reader` state of `Helyx.Client.Wire.connect/4`. Returns the connection and the caller's monitor of it."
+  @spec open(:gen_tcp.socket(), Reader.t()) :: {:ok, pid(), reference()}
+  def open(socket, %Reader{} = reader) do
+    {:ok, conn} = GenServer.start(__MODULE__, {self(), socket, reader})
     ref = Process.monitor(conn)
     :ok = :gen_tcp.controlling_process(socket, conn)
     send(conn, :read)
@@ -172,19 +172,13 @@ defmodule Helyx.Client.Wire.Connection do
   end
 
   @impl true
-  def init({owner, socket, {ws, %Reader{} = reader}}),
-    do: init_state(owner, socket, ws, reader)
-
-  def init({owner, socket, ws}),
-    do: init_state(owner, socket, ws, Reader.new())
-
-  defp init_state(owner, socket, ws, reader) do
+  def init({owner, socket, %Reader{} = reader}) do
     {:ok,
      %{
        owner: owner,
        monitor: Process.monitor(owner),
        socket: socket,
-       writer: Writer.start_link(socket, ws),
+       writer: Writer.start_link(socket),
        reader: reader,
        unwritten: 0,
        control: :idle,

@@ -19,7 +19,7 @@ defmodule Helyx.Voice.SynthesizerTest do
     ok_plug = fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       auth = Plug.Conn.get_req_header(conn, "authorization")
-      send(test, {:req, conn.request_path, auth, Jason.decode!(body)})
+      send(test, {:req, conn.request_path, auth, JSON.decode!(body)})
 
       conn
       |> Plug.Conn.put_resp_content_type("application/octet-stream")

@@ -124,7 +124,7 @@ The comp is a proposal with demo data. The app shows only the facts that it has.
 | Usage | Cost by day and by model, and a weekly budget | The context of the thread, and the threads by model for 7 days | The server sends no token totals or cost |
 | Server switcher | A list of servers with a live dot | The local server and the paired servers of the client | The client keeps the list of paired servers |
 | Notifications | Not specified | The notification of the web view, when it is there | The app has no system notification plugin |
-| Earlier models | A flag on each model | `ModelInfo.legacy` when the server sends it. If not, a classifier in `src/lib/models.ts` decides | The server does not send the flag yet |
+| Earlier models | A flag on each model | `ModelInfo.legacy` from the server (`models.ts` falls back to its id classifier only when `model_info` is absent) | Matches server metadata |
 
 ## Open points
 

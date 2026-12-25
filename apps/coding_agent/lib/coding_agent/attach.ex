@@ -23,16 +23,16 @@ defmodule CodingAgent.Attach do
 
   @doc """
   Connects to the server of the data folder `dir`. Returns
-  `{:ok, socket, ws}` after `welcome`, with the socket owned by the caller
-  and the WebSocket state for `Helyx.Client.Wire.Connection.open/2`, `:none`
-  when no server runs, or `{:error, text}` with one line. While the lock is
+  `{:ok, socket, reader}` after `welcome`, with the socket owned by the caller
+  and the `Helyx.Client.Wire.Reader` state for `Helyx.Client.Wire.Connection.open/2`,
+  `:none` when no server runs, or `{:error, text}` with one line. While the lock is
   held, a missing or invalid server file and a failed connect mean that the
   server is starting: the attempt runs again every #{@poll_ms} ms, and none
   starts after `CodingAgent.Serve.wait_ms/0`. The client never writes or
   removes the server file.
   """
   @spec connect(Path.t()) ::
-          {:ok, :gen_tcp.socket(), term()} | :none | {:error, String.t()}
+          {:ok, :gen_tcp.socket(), Helyx.Client.Wire.Reader.t()} | :none | {:error, String.t()}
   def connect(dir) do
     with :ok <- folder(dir), do: attempt(dir, deadline(Serve.wait_ms()), :none)
   end
@@ -45,10 +45,10 @@ defmodule CodingAgent.Attach do
   (`docs/features/tui-attach.md`, decision 10). The server runs in a
   session of its own, so no signal of the terminal reaches it, with stdin
   on `/dev/null` and its output added to `<dir>/server.log`, which must be
-  a regular file or not there. Returns `{:ok, socket, ws}` or `{:error, text}`.
+  a regular file or not there. Returns `{:ok, socket, reader}` or `{:error, text}`.
   """
   @spec start(Path.t(), Path.t()) ::
-          {:ok, :gen_tcp.socket(), term()} | {:error, String.t()}
+          {:ok, :gen_tcp.socket(), Helyx.Client.Wire.Reader.t()} | {:error, String.t()}
   def start(dir, launcher) do
     log = Path.join(dir, "server.log")
     free = {:starting, "the server did not start; see #{log}"}
