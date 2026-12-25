@@ -144,9 +144,7 @@ defmodule CodingAgent.Hub.RefusalTest do
       %{"text" => over},
       %{"text" => "hi", "origin" => origin.("")},
       %{"text" => "hi", "origin" => origin.(String.duplicate("o", 300))},
-      %{"text" => 1},
-      %{"text" => "hi", "actor" => %{"id" => "u1", "name" => "Ada"}},
-      %{"text" => "hi", "actor" => %{"id" => ""}}
+      %{"text" => 1}
     ]
 
     text_cases = for op <- ~w(prompt steer follow_up), p <- variants, do: {op, p}

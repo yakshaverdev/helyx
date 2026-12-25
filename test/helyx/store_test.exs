@@ -74,14 +74,14 @@ defmodule Helyx.StoreTest do
   end
 
   describe "WAL setup, schema invariants, and permissions" do
-    test "opens in WAL mode with _helyx_meta v1 and rejects unknown or foreign databases", %{
+    test "opens in WAL mode with _helyx_meta v2 and rejects unknown or foreign databases", %{
       dir: dir,
       tmp_dir: tmp
     } do
       assert File.regular?(Store.db_path(dir))
       assert query!(dir, "PRAGMA journal_mode") == [["wal"]]
 
-      assert query!(dir, "SELECT version FROM _helyx_meta WHERE component = 'core'") == [[1]]
+      assert query!(dir, "SELECT version FROM _helyx_meta WHERE component = 'core'") == [[2]]
 
       other = Path.join(tmp, "future")
       seed = start_supervised!({Store, dir: other}, id: :future_seed)
@@ -125,7 +125,7 @@ defmodule Helyx.StoreTest do
       inc_seed = start_supervised!({Store, dir: incomplete}, id: :inc_seed)
       :ok = Store.execute(inc_seed, "DROP TABLE session_entries;")
       stop_supervised!(:inc_seed)
-      assert {:error, {:unknown_version, 1}} = Store.start_link(dir: incomplete)
+      assert {:error, {:unknown_version, 2}} = Store.start_link(dir: incomplete)
 
       # Read-only or non-0600 valid DB is normalized to 0600 and immediately writable.
       for {label, perm} <- [
@@ -162,7 +162,7 @@ defmodule Helyx.StoreTest do
       assert {:ok, []} = Store.list_sessions(shared_store)
 
       assert query!(shared, "SELECT component, version FROM _helyx_meta ORDER BY component") ==
-               [["core", 1], ["hub", 1]]
+               [["core", 2], ["hub", 1]]
 
       stop_supervised!(:shared_meta)
 
@@ -178,7 +178,7 @@ defmodule Helyx.StoreTest do
       for {:ok, db, stmts} <- results, do: :ok = Helyx.Store.Sqlite.release_and_close(db, stmts)
     end
 
-    test "supports NULL cwd, idempotent message IDs, FTS, and fail-closed limits/integers", %{
+    test "supports NULL cwd, idempotent message IDs, FTS, and fail-closed tools/integers", %{
       store: store,
       dir: dir
     } do
@@ -216,8 +216,8 @@ defmodule Helyx.StoreTest do
       :ok = Store.execute(store, "DELETE FROM sessions WHERE id = ?1", [null_id])
       assert {:ok, []} = Store.list_entries(store, session_id: null_id)
 
-      # Corrupt limits and oversized (>310-digit) entry integers fail closed on load_session.
-      :ok = Store.execute(store, "UPDATE sessions SET limits = ?1 WHERE id = ?2", ["{bad", id])
+      # Corrupt tools and oversized (>310-digit) entry integers fail closed on load_session.
+      :ok = Store.execute(store, "UPDATE sessions SET tools = ?1 WHERE id = ?2", ["{bad", id])
       assert {:error, {:invalid_entry, _}} = Store.load_session(store, id, "/repo")
 
       {big_int_id, _} = seed_session(store, "/repo", "test/ok", "seed")

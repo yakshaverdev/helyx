@@ -76,13 +76,14 @@ defmodule Helyx.Tool.SessionSend do
   end
 
   defp sent(env, id, text, disposition, session) do
-    opts = Coordinator.send_opts(env, limits: true)
+    opts = Coordinator.send_opts(env, at_most: true)
+    resume_opts = resume_opts(env)
 
     result =
       Helyx.Send.text(
         session,
         &Session.send_text(&1, String.to_existing_atom(disposition), text, opts),
-        fn -> Helyx.Hub.resume(env.hub, id) end
+        fn -> Helyx.Hub.resume(env.hub, id, resume_opts) end
       )
 
     case result do
@@ -96,6 +97,11 @@ defmodule Helyx.Tool.SessionSend do
 
     if Session.pid(session),
       do: {:ok, session},
-      else: Helyx.Hub.resume(env.hub, id)
+      else: Helyx.Hub.resume(env.hub, id, resume_opts(env))
   end
+
+  defp resume_opts(%{context: %{interaction_mode: mode}}) when mode != nil,
+    do: [interaction_mode: mode]
+
+  defp resume_opts(_env), do: []
 end

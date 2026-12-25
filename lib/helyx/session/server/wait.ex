@@ -16,8 +16,6 @@ defmodule Helyx.Session.Server.Wait do
     :turn,
     :running,
     :settle,
-    :work_limits,
-    grants: MapSet.new(),
     callers: []
   ]
 
@@ -32,8 +30,6 @@ defmodule Helyx.Session.Server.Wait do
             }
             | nil,
           settle: {:due, Helyx.Hook.settle(), map()} | :revoke | reference() | nil,
-          work_limits: Helyx.Session.Limits.t() | nil,
-          grants: MapSet.t(String.t()),
           callers: [GenServer.from()]
         }
 
@@ -47,18 +43,15 @@ defmodule Helyx.Session.Server.Wait do
   @spec finish(
           State.t(),
           {:done, Helyx.Message.stop_reason(), map()} | :aborted | {:error, term()},
-          Flow.provider(),
-          boolean()
+          Flow.provider()
         ) :: State.t()
-  def finish(state, outcome, provider, keep_queue? \\ false)
-
-  def finish(%State{phase: %{turn: turn} = phase} = state, outcome, provider, keep_queue?) do
+  def finish(%State{phase: %{turn: turn} = phase} = state, outcome, provider) do
     TurnInactivity.cancel(turn)
     outcome = with {:error, reason} <- outcome, do: {:error, error_text(reason)}
     kill_prepare(turn)
     state = state |> Asks.finish() |> Summary.stop() |> Records.finish(outcome)
     done? = match?({:done, _stop, _usage}, outcome)
-    state = Steering.end_turn(state, turn.id, done? or keep_queue?)
+    state = Steering.end_turn(state, turn.id, done?)
 
     state =
       if match?(%Flow.Up{}, provider),
@@ -76,15 +69,7 @@ defmodule Helyx.Session.Server.Wait do
     wait = if outcome == :aborted, do: interrupt(state, phase, provider), else: %__MODULE__{}
 
     running = if running?, do: %{data: data, started_ms: turn.started_ms}
-
-    wait = %{
-      wait
-      | hands: hands,
-        turn: turn.id,
-        running: running,
-        work_limits: turn.work_limits,
-        grants: turn.grants
-    }
+    wait = %{wait | hands: hands, turn: turn.id, running: running}
 
     Settle.finish(%{state | phase: %Flow.Waiting{wait: wait, provider: provider}}, turn, outcome)
   end

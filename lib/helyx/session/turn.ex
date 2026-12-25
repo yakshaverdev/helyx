@@ -10,7 +10,6 @@ defmodule Helyx.Session.Turn do
     :model,
     :provider,
     :tool_modes,
-    :work_limits,
     :partial,
     :message_id,
     :context,
@@ -20,7 +19,6 @@ defmodule Helyx.Session.Turn do
     :started_ms,
     :recall,
     :inactivity,
-    grants: MapSet.new(),
     modes: %{permission_mode: :full_access, interaction_mode: :default, effort: nil},
     recall_failed: false,
     bytes: 0,
@@ -51,8 +49,6 @@ defmodule Helyx.Session.Turn do
               effort: String.t() | nil
             }
             | nil,
-          work_limits: Helyx.Session.Limits.t() | nil,
-          grants: MapSet.t(String.t() | :provider),
           partial: [Message.block()] | nil,
           message_id: String.t() | nil,
           context: Helyx.Context.t() | nil,

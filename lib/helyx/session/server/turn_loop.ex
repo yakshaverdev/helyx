@@ -5,40 +5,40 @@ defmodule Helyx.Session.Server.TurnLoop do
   import Helyx.Session.Server.Events, only: [emit: 3]
   import Helyx.Session.Server.Flow, only: [is_turn: 1]
 
-  alias Helyx.Session.{Id, Limits, Queue, Turn}
+  alias Helyx.Session.{Id, Input, Queue, Turn}
   alias Helyx.Session.Server.{Compaction, Connect, IdleStop, Prepare, Records, Settle, State}
   alias Helyx.Session.Server.Flow
   alias Helyx.Session.Server.Flow.{Connecting, Dying, Idle, Live, Preparing, Sending, Up, Waiting}
   alias Helyx.Session.Server.{Steering, Summary, TurnInactivity, Wait}
 
   # Queue new client inputs during Waiting so a turn cannot call hands while hands is releasing.
-  def admit(op, user, limits, grants \\ MapSet.new(), %State{} = state) do
-    if admit_compatible?(op, limits, state),
-      do: admit_checked(op, user, limits, grants, state),
-      else: {{:error, :limits_exceeded}, state}
+  def admit(op, user, at_most, %State{} = state) do
+    if admit_compatible?(op, at_most, state),
+      do: admit_checked(op, user, at_most, state),
+      else: {{:error, :mode_exceeded}, state}
   end
 
   defp admit_compatible?(_op, nil, _state), do: true
 
-  defp admit_compatible?(:steer, limits, %State{phase: %{turn: %Turn{} = turn}} = state) do
-    Limits.satisfies?(State.live_env(state), limits) and
-      Limits.satisfies?(State.live_env(state, turn), limits)
+  defp admit_compatible?(:steer, at_most, %State{phase: %{turn: %Turn{} = turn}} = state) do
+    Input.modes_at_most?(State.modes(state), at_most) and
+      Input.modes_at_most?(turn.modes, at_most)
   end
 
-  defp admit_compatible?(_op, limits, %State{} = state),
-    do: Limits.satisfies?(State.live_env(state), limits)
+  defp admit_compatible?(_op, at_most, %State{} = state),
+    do: Input.modes_at_most?(State.modes(state), at_most)
 
-  defp admit_checked(_op, user, limits, grants, %State{phase: %Idle{}} = state),
-    do: {:ok, begin_turn(state, [user], limits, grants)}
+  defp admit_checked(_op, user, _at_most, %State{phase: %Idle{}} = state),
+    do: {:ok, begin_turn(state, [user])}
 
-  defp admit_checked(:prompt, _user, _limits, _grants, %State{phase: %{turn: %Turn{}}} = state),
+  defp admit_checked(:prompt, _user, _at_most, %State{phase: %{turn: %Turn{}}} = state),
     do: {{:error, :turn_running}, state}
 
-  defp admit_checked(:steer, user, limits, grants, state),
-    do: Steering.steer(state, user, limits, grants)
+  defp admit_checked(:steer, user, at_most, state),
+    do: Steering.steer(state, user, at_most)
 
-  defp admit_checked(_op, user, limits, grants, state),
-    do: Steering.queue(state, :follow_ups, user, limits, grants)
+  defp admit_checked(_op, user, at_most, state),
+    do: Steering.queue(state, :follow_ups, user, at_most)
 
   @spec handle(term(), State.t()) :: State.t()
   def handle(
@@ -168,7 +168,7 @@ defmodule Helyx.Session.Server.TurnLoop do
       when request != nil,
       do: progress(Wait.cleanup(state, message))
 
-  defp begin_turn(%State{} = state, users, work_limits, grants) do
+  defp begin_turn(%State{} = state, users) do
     # The opening prompt already has a durable id in history and live events.
     # Clients can join checkpoints on that id even when other turns failed.
     id =
@@ -184,9 +184,7 @@ defmodule Helyx.Session.Server.TurnLoop do
       model: state.model,
       provider: state.provider,
       modes: turn_modes,
-      tool_modes: turn_modes,
-      work_limits: work_limits,
-      grants: grants
+      tool_modes: turn_modes
     }
 
     state = Steering.open(open_turn(Steering.count(state, users), turn, %{}))
@@ -196,20 +194,12 @@ defmodule Helyx.Session.Server.TurnLoop do
   defp start_provider_turn(%State{} = state, provider, turn_id) do
     turn_modes = provider.modes || State.modes(state)
 
-    {work_limits, grants} =
-      case provider.last_work do
-        {limits, grants} -> {limits, grants}
-        nil -> {nil, MapSet.new([:provider])}
-      end
-
     turn = %Turn{
       id: turn_id,
       model: provider.model,
       provider: state.provider,
       modes: turn_modes,
-      tool_modes: turn_modes,
-      work_limits: work_limits,
-      grants: grants
+      tool_modes: turn_modes
     }
 
     phase = %Live{turn: Turn.open(turn, length(state.transcript)), provider: provider}
@@ -242,12 +232,6 @@ defmodule Helyx.Session.Server.TurnLoop do
     context = %{context | messages: context.messages ++ steers ++ List.wrap(turn.recall)}
     from = ask(state, pid, {:turn, turn.id, context}, :reply)
     turn = %{turn | context: nil, recall: nil}
-
-    provider = %{
-      provider
-      | last_work: Steering.merge_work(provider.last_work, {turn.work_limits, turn.grants})
-    }
-
     %{state | phase: %Sending{turn: turn, provider: provider, pending: from}}
   end
 
@@ -297,19 +281,6 @@ defmodule Helyx.Session.Server.TurnLoop do
   def abort(%State{phase: %{turn: %Turn{}}} = state, from),
     do: put_in(Wait.finish(state, :aborted).phase.wait.callers, [from])
 
-  def abort_turn_only(%State{phase: %{turn: %Turn{}}} = state, from),
-    do:
-      put_in(Wait.finish(state, :aborted, state.phase.provider, true).phase.wait.callers, [from])
-
-  def abort_revoked(%State{phase: %{turn: %Turn{}, provider: p}} = state) do
-    provider =
-      if is_map(p) and Map.has_key?(p, :close_on_idle), do: %{p | close_on_idle: true}, else: p
-
-    progress(Wait.finish(state, :aborted, provider, true))
-  end
-
-  def abort_revoked(state), do: state
-
   def progress(%State{phase: %Waiting{provider: %Dying{}}} = state), do: state
 
   def progress(%State{phase: %Waiting{}, summary_call: %Summary{}} = state), do: state
@@ -341,7 +312,7 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def settle(state), do: state
 
-  # A provider started with another model or other modes, or marked to close after grant revocation, closes on idle.
+  # A provider started with another model or other modes, or marked to close on plugin change, closes on idle.
   defp close_switched(%State{phase: %Idle{provider: %{pid: pid} = provider}} = state) do
     if provider.close_on_idle or provider.model != state.model or
          provider.modes != State.modes(state) do
@@ -372,22 +343,15 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   defp start_queued(%State{} = state) do
     case Steering.drain(state) do
-      {[], _work_limits, _grants, state} ->
+      {[], state} ->
         cond do
           pending_queue?(state.queue) -> start_queued(state)
-          Queue.wake?(state.queue) -> start_wake_ends(state)
+          Queue.wake?(state.queue) -> begin_turn(state, [])
           true -> state
         end
 
-      {users, work_limits, grants, state} ->
-        begin_turn(state, users, work_limits, grants)
-    end
-  end
-
-  defp start_wake_ends(state) do
-    case Steering.drain_wake_ends(state) do
-      {true, work_limits, grants, state} -> begin_turn(state, [], work_limits, grants)
-      {false, _work_limits, _grants, state} -> state
+      {users, state} ->
+        begin_turn(state, users)
     end
   end
 

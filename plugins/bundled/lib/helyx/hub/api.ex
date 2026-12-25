@@ -25,12 +25,11 @@ defmodule Helyx.Hub.Api do
     end
   end
 
-  def resume(arg, session_id) do
-    case Helyx.Sessions.resume(arg.core,
-           id: session_id,
-           permission_mode: :supervised,
-           persist_limits: false
-         ) do
+  def resume(arg, session_id, opts \\ []) do
+    resume_opts =
+      [id: session_id, permission_mode: :supervised] ++ Keyword.take(opts, [:interaction_mode])
+
+    case Helyx.Sessions.resume(arg.core, resume_opts) do
       {:ok, session, _origin} -> {:ok, session}
       {:error, reason} when reason in [:not_found, :invalid_id] -> {:error, :session_not_found}
       {:error, _} = error -> error

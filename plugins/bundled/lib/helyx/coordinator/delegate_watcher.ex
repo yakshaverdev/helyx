@@ -26,7 +26,7 @@ defmodule Helyx.Coordinator.DelegateWatcher do
 
   defstruct [
     :hub,
-    :limits,
+    :at_most,
     :core,
     :parent_id,
     :child_id,
@@ -190,12 +190,18 @@ defmodule Helyx.Coordinator.DelegateWatcher do
 
     opts =
       [origin: %{kind: :product, id: "delegate:" <> watch.child_id}] ++
-        if(watch.limits, do: [limits: watch.limits], else: [])
+        if(watch.at_most, do: [at_most: watch.at_most], else: [])
+
+    resume_opts =
+      case watch.at_most do
+        %{interaction_mode: mode} when mode != nil -> [interaction_mode: mode]
+        _other -> []
+      end
 
     case Helyx.Send.text(
            parent,
            &follow_up(&1, text, opts),
-           fn -> Helyx.Hub.resume(watch.hub, watch.parent_id) end
+           fn -> Helyx.Hub.resume(watch.hub, watch.parent_id, resume_opts) end
          ) do
       :ok ->
         :ok

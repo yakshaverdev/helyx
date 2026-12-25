@@ -22,11 +22,7 @@ defmodule Helyx.Session.Server.Settle do
         cwd: state.cwd
       }
 
-      put_wait(state,
-        settle: {:due, input, State.tool_context(state, turn)},
-        work_limits: turn.work_limits,
-        grants: turn.grants
-      )
+      put_wait(state, settle: {:due, input, State.tool_context(state, turn)})
     else
       state
     end
@@ -45,33 +41,14 @@ defmodule Helyx.Session.Server.Settle do
     do: put_wait(state, settle: nil, hands: Hands.request_revoke(state.hands, wait.turn))
 
   @spec answer(State.t(), reference(), term()) :: State.t()
-  def answer(
-        %State{
-          phase: %Waiting{wait: %Wait{settle: ref, work_limits: work_limits, grants: grants}}
-        } = state,
-        ref,
-        answer
-      ),
-      do:
-        TurnLoop.progress(
-          continue(
-            put_wait(state, settle: nil, work_limits: nil, grants: MapSet.new()),
-            answer,
-            work_limits,
-            grants
-          )
-        )
+  def answer(%State{phase: %Waiting{wait: %Wait{settle: ref}}} = state, ref, answer),
+    do: TurnLoop.progress(continue(put_wait(state, settle: nil), answer))
 
   def answer(state, _ref, _answer), do: state
 
-  defp continue(state, :settle, _work_limits, _grants), do: state
+  defp continue(state, :settle), do: state
 
-  defp continue(
-         %State{queue: %{hook_turns: turns}} = state,
-         {:continue, module, _text},
-         _limits,
-         _grants
-       )
+  defp continue(%State{queue: %{hook_turns: turns}} = state, {:continue, module, _text})
        when turns >= @max_turns do
     text =
       "the hook #{inspect(module)} asked for one more turn past the limit of " <>
@@ -80,14 +57,8 @@ defmodule Helyx.Session.Server.Settle do
     emit(state, nil, :notice, %{text: text})
   end
 
-  defp continue(state, {:continue, module, text}, work_limits, grants),
-    do:
-      Steering.continue(
-        state,
-        Message.user(text, Message.hook_origin(module)),
-        work_limits,
-        grants
-      )
+  defp continue(state, {:continue, module, text}),
+    do: Steering.continue(state, Message.user(text, Message.hook_origin(module)))
 
   # Aborting during settle revokes the ended turn's background runs (or defers revoke if hands is busy).
   @spec abort(State.t()) :: State.t()

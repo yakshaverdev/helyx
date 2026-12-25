@@ -377,7 +377,7 @@ defmodule Helyx.Tool.CoordinatorTest do
       :ok = Session.prompt(restricted, "go")
       [res] = results(collect_until(:turn_end))
       assert res.is_error
-      assert Message.text(res) =~ "allows more than this session may grant"
+      assert Message.text(res) =~ "allows broader modes than this session"
     end
   end
 
@@ -566,8 +566,7 @@ defmodule Helyx.Tool.CoordinatorTest do
         tools: ["session_create", "read"],
         permission_mode: :supervised,
         interaction_mode: :plan,
-        max_output_tokens: 100,
-        providers: ["fake"]
+        max_output_tokens: 100
       }
     }
 
@@ -576,7 +575,6 @@ defmodule Helyx.Tool.CoordinatorTest do
     assert inherited.start_opts[:permission_mode] == :supervised
     assert inherited.start_opts[:interaction_mode] == :plan
     assert inherited.start_opts[:max_output_tokens] == 100
-    assert inherited.start_opts[:providers] == ["fake"]
 
     assert {:ok, intersected} =
              Coordinator.prepare_start(restricted, dir, tools: ["read", "bash"])

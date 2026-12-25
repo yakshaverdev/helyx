@@ -28,8 +28,7 @@ defmodule Helyx.Event do
     * `:compaction` – `%{trigger: :manual | :auto, tokens_before: non_neg_integer | nil, tokens_after: non_neg_integer | nil}`
     * `:notice` – `%{text: String.t()}`, not in the transcript
     * `:ask` – `%{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map}`
-    * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`, and
-      `actor: Helyx.Message.actor()` when the answer named one
+    * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`
 
   The `error` of a failed turn is text for a person: Core writes it from the
   reason, valid UTF-8 of at most 4000 bytes, and logs the reason (ADR 0006 §2).

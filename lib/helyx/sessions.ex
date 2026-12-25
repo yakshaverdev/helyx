@@ -116,54 +116,6 @@ defmodule Helyx.Sessions do
   end
 
   @doc """
-  Drops queued work and aborts any active or settling turn across live sessions
-  of `core` that carries `grant`. Unrelated sessions and queued work stay intact.
-  Returns `{:error, :timeout}` if any session did not confirm within #{@call_timeout_ms} ms.
-  """
-  @spec revoke_grant(Helyx.Core.name(), String.t()) :: :ok | {:error, :timeout}
-  def revoke_grant(core, grant) when is_binary(grant) and byte_size(grant) > 0,
-    do: revoke_grants(core, [grant])
-
-  @doc """
-  Revokes one or more grants in a single pass across live sessions of `core`.
-  """
-  @spec revoke_grants(Helyx.Core.name(), [String.t()]) :: :ok | {:error, :timeout}
-  def revoke_grants(_core, []), do: :ok
-
-  def revoke_grants(core, grants) when is_list(grants) do
-    revoked = MapSet.new(grants)
-
-    pids =
-      Registry.select(Helyx.Core.sessions_registry(core), [
-        {{:"$1", :"$2", :_}, [{:is_binary, :"$1"}], [:"$2"]}
-      ])
-
-    timed_out? =
-      Helyx.Core.task_supervisor(core)
-      |> Task.Supervisor.async_stream(
-        pids,
-        fn pid -> call_revoke(pid, revoked) end,
-        max_concurrency: max(length(pids), 1),
-        timeout: :infinity
-      )
-      |> Enum.any?(fn
-        {:ok, :timeout} -> true
-        _other -> false
-      end)
-
-    if timed_out?, do: {:error, :timeout}, else: :ok
-  rescue
-    ArgumentError -> :ok
-  end
-
-  defp call_revoke(pid, revoked) do
-    GenServer.call(pid, {:revoke_grants, revoked}, @call_timeout_ms)
-  catch
-    :exit, {:timeout, _} -> :timeout
-    :exit, _reason -> :ok
-  end
-
-  @doc """
   Sends one message to every session process of `core`, with no call and no
   wait: each session that is open answers the calling watcher with a
   `Helyx.Sessions.Sync` notice of its full state, through the same deliver

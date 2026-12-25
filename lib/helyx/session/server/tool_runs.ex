@@ -17,7 +17,6 @@ defmodule Helyx.Session.Server.ToolRuns do
         rejection
       ) do
     concurrent? = match?({_tool, true}, state.registry.tools[call.name])
-    rejection = rejection || tool_rejection(turn.work_limits, call.name)
 
     with false <- ApprovalChains.pending_call?(turn.approval_chains, call.id),
          false <- turn.owners[call.id] == :approval,
@@ -29,12 +28,6 @@ defmodule Helyx.Session.Server.ToolRuns do
         {:stop, {:bad_action, {:event, turn.id, {:tool_request, call}}}}
     end
   end
-
-  defp tool_rejection(%Helyx.Session.Limits{tools: allowed}, name) when is_list(allowed) do
-    if name in allowed, do: nil, else: "tool not allowed in this turn: #{name}"
-  end
-
-  defp tool_rejection(_limits, _name), do: nil
 
   def late(state, pid, turn_id, id),
     do: send_result(state, pid, turn_id, id, Session.aborted_result())

@@ -12,8 +12,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   @prompt_params %{
     "session" => {:required, :session},
     "text" => {:required, :string},
-    "origin" => {:optional, :origin},
-    "actor" => {:optional, :actor}
+    "origin" => {:optional, :origin}
   }
 
   @start_params %{
@@ -134,8 +133,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @core_errors ~w(session_not_found too_many_sessions invalid_cwd not_found invalid_utf8
                   invalid_origin queue_full turn_running text_too_large instance_changed
-                  unknown_message invalid_answer not_waiting limits_exceeded invalid_limits
-                  invalid_providers)a
+                  unknown_message invalid_answer not_waiting)a
 
   # Explicit atom table so fresh VMs never crash on `String.to_existing_atom/1` before session modules load.
   @option_atoms %{
@@ -226,7 +224,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   def load(_core, _op, _params), do: :ok
 
   defp plain_load(core, op, %Session{id: id}) do
-    case Helyx.Sessions.resume(core, id: id, permission_mode: :supervised, persist_limits: false) do
+    case Helyx.Sessions.resume(core, id: id, permission_mode: :supervised) do
       {:ok, session, _origin} -> {:ok, session}
       {:error, reason} when reason in [:not_found, :invalid_id] -> error(op, "session_not_found")
       {:error, _reason} -> Outbound.error("failed")
@@ -332,9 +330,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
            {:ok,
             fn ->
               core
-              |> Helyx.Sessions.resume(
-                Keyword.merge(opts, permission_mode: :supervised, persist_limits: false)
-              )
+              |> Helyx.Sessions.resume(Keyword.merge(opts, permission_mode: :supervised))
               |> started()
             end}
   end
@@ -348,15 +344,12 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   # Validate answer bounds before spawning the worker so oversized answers are never retained.
   defp check_special(core, "answer", params) do
-    with :ok <- keys(params, ~w(session ask_id answer), ~w(actor)),
+    with :ok <- keys(params, ~w(session ask_id answer), []),
          {:ok, session} <- session(core, params),
          {:ok, ask_id} <- string(params["ask_id"]),
-         {:ok, answer} <- object(params["answer"]),
-         {:ok, actor} <- cast(core, :actor, params["actor"]) do
-      opts = if actor, do: [actor: actor], else: []
-
+         {:ok, answer} <- object(params["answer"]) do
       case Session.check_answer(answer) do
-        :ok -> {:ok, fn -> Session.answer(session, ask_id, answer, opts) end}
+        :ok -> {:ok, fn -> Session.answer(session, ask_id, answer) end}
         error -> {:ok, fn -> error end}
       end
     end
@@ -450,8 +443,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
       Helyx.Send.text(
         session,
         fn current ->
-          opts = origin(values) ++ actor(values)
-          Session.send_text(current, String.to_existing_atom(op), values["text"], opts)
+          Session.send_text(current, String.to_existing_atom(op), values["text"], origin(values))
         end,
         fn -> load.(session) end
       )
@@ -547,13 +539,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
        when map_size(origin) == 2 and is_binary(id),
        do: {:ok, %{kind: :product, id: id}}
 
-  defp cast(_core, :actor, nil), do: {:ok, nil}
-
-  defp cast(_core, :actor, %{"id" => id, "name" => name} = actor) when map_size(actor) == 2 do
-    actor = %{id: id, name: name}
-    if Helyx.Message.actor?(actor), do: {:ok, actor}, else: :bad_params
-  end
-
   defp cast(_core, :after, nil), do: {:ok, nil}
 
   defp cast(_core, :after, %{"instance_id" => instance_id, "seq" => seq} = after_)
@@ -567,9 +552,6 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp origin(%{"origin" => origin}) when origin != nil, do: [origin: origin]
   defp origin(_values), do: []
-
-  defp actor(%{"actor" => actor}) when actor != nil, do: [actor: actor]
-  defp actor(_values), do: []
 
   defp limit(%{"limit" => limit}), do: [limit: limit]
   defp limit(_values), do: []
@@ -771,11 +753,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     do: {:error, Atom.to_string(code), text}
 
   defp result({:error, {code, _id}})
-       when code in [
-              :max_output_tokens_unsupported,
-              :provider_not_allowed,
-              :tools_limit_unsupported
-            ],
+       when code in [:max_output_tokens_unsupported, :tools_limit_unsupported],
        do: Outbound.error("failed")
 
   defp result({:error, code}) when code in @core_errors,

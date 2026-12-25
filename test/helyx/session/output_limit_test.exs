@@ -63,27 +63,20 @@ defmodule Helyx.Session.OutputLimitTest do
     assert text(via_sessions) == "3"
     stop_sub(via_sessions, via_ref)
 
-    # Resume preserves the saved limit and narrows monotonically.
+    # Resume clears max_output_tokens when omitted and honors an explicit limit.
     {session, ref} = start_sub(core, dir, "test/limit", max_output_tokens: 7)
     assert {text(session), text(session)} == {"7", "7"}
     stop_sub(session, ref)
     {:ok, resumed, _} = Session.resume(core, sessions_dir: dir, cwd: dir, id: session.id)
     {:ok, _, r1} = Session.subscribe(resumed)
-    assert text(resumed) == "7"
+    assert text(resumed) == "nil"
     stop_sub(resumed, r1)
 
-    {:ok, broader, _} =
-      Session.resume(core, sessions_dir: dir, cwd: dir, id: session.id, max_output_tokens: 99)
-
-    {:ok, _, r2} = Session.subscribe(broader)
-    assert text(broader) == "7"
-    stop_sub(broader, r2)
-
-    {:ok, narrower, _} =
+    {:ok, explicit, _} =
       Session.resume(core, sessions_dir: dir, cwd: dir, id: session.id, max_output_tokens: 5)
 
-    {:ok, _, _} = Session.subscribe(narrower)
-    assert text(narrower) == "5"
+    {:ok, _, _} = Session.subscribe(explicit)
+    assert text(explicit) == "5"
   end
 
   test "rejects bad limits and unsupported providers", %{core: core, tmp_dir: dir} do

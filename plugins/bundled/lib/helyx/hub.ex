@@ -163,9 +163,9 @@ defmodule Helyx.Hub do
   end
 
   @doc "Resumes `session_id` through Core."
-  @spec resume(hub(), String.t()) :: {:ok, Helyx.Session.t()} | {:error, term()}
-  def resume(hub, session_id) when is_binary(session_id) do
-    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.resume(arg, session_id)
+  @spec resume(hub(), String.t(), keyword()) :: {:ok, Helyx.Session.t()} | {:error, term()}
+  def resume(hub, session_id, opts \\ []) when is_binary(session_id) and is_list(opts) do
+    with {:ok, arg} <- api_arg(hub), do: Helyx.Hub.Api.resume(arg, session_id, opts)
   end
 
   defp api_arg(hub) do

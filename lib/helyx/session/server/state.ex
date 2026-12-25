@@ -1,7 +1,7 @@
 defmodule Helyx.Session.Server.State do
   @moduledoc false
 
-  alias Helyx.Session.{Input, Limits, ProviderRequest, Queue, Turn}
+  alias Helyx.Session.{ProviderRequest, Queue, Turn}
   alias Helyx.Session.Server.Flow
 
   @enforce_keys [:id, :core, :model, :provider, :cwd]
@@ -42,8 +42,7 @@ defmodule Helyx.Session.Server.State do
       max_output_tokens: nil,
       permission_mode: :full_access,
       interaction_mode: :default,
-      effort: nil,
-      limits: %Limits{}
+      effort: nil
     },
     transcript: [],
     subscribers: %{},
@@ -91,8 +90,7 @@ defmodule Helyx.Session.Server.State do
             max_output_tokens: pos_integer() | nil,
             permission_mode: Helyx.Session.permission_mode(),
             interaction_mode: Helyx.Session.interaction_mode(),
-            effort: String.t() | nil,
-            limits: Limits.t()
+            effort: String.t() | nil
           },
           transcript: [Helyx.Message.t()],
           subscribers: %{
@@ -134,64 +132,20 @@ defmodule Helyx.Session.Server.State do
 
   def tool_context(state, %Turn{} = turn) do
     effective = turn.tool_modes || turn.modes
-    work = turn.work_limits
 
     %{
       session_id: state.id,
       permission_mode: effective.permission_mode,
       interaction_mode: effective.interaction_mode,
-      max_output_tokens: min_limit(state.init.max_output_tokens, work && work.max_output_tokens),
-      providers: intersect_providers(state.init.limits.providers, work && work.providers),
-      tools_restricted?: state.registry.only != nil or (work != nil and is_list(work.tools)),
-      turn_tools: work && work.tools,
-      grants: MapSet.to_list(turn.grants),
+      max_output_tokens: state.init.max_output_tokens,
+      tools_restricted?: state.registry.only != nil,
       model: Helyx.ModelRef.to_string(turn.model),
       provider_opts: state.init.provider_opts,
       model_context: state.plugins.model_context
     }
   end
 
-  defp min_limit(nil, b), do: b
-  defp min_limit(a, nil), do: a
-  defp min_limit(a, b), do: min(a, b)
-
-  defp intersect_providers(nil, b), do: b
-  defp intersect_providers(a, nil), do: a
-  defp intersect_providers(a, b), do: Enum.filter(a, &(&1 in b))
-
   def modes(state), do: Map.take(state.init, [:permission_mode, :interaction_mode, :effort])
-
-  @spec turn_specs(t(), Turn.t()) :: [Helyx.Tool.spec()]
-  def turn_specs(%__MODULE__{registry: %{specs: specs}}, %Turn{
-        work_limits: %Limits{tools: allowed}
-      })
-      when is_list(allowed),
-      do: Enum.filter(specs, &(&1.name in allowed))
-
-  def turn_specs(%__MODULE__{registry: %{specs: specs}}, _turn), do: specs
-
-  @spec live_env(t(), Turn.t() | nil) :: Limits.live_env()
-  def live_env(%__MODULE__{} = state, turn \\ nil) do
-    {turn_modes, model, provider} =
-      case turn do
-        %Turn{modes: turn_modes, model: model, provider: provider} ->
-          {turn_modes, model, provider}
-
-        nil ->
-          {modes(state), state.model, state.provider}
-      end
-
-    %{
-      tools:
-        if(state.registry.only != nil, do: Enum.map(state.registry.specs, & &1.name), else: nil),
-      sources?: state.registry.sources != [] or map_size(state.sources) > 0,
-      permission_mode: turn_modes.permission_mode,
-      interaction_mode: turn_modes.interaction_mode,
-      max_output_tokens: state.init.max_output_tokens,
-      provider_id: model.provider,
-      native_tools?: Input.native_tools?(state.core, provider)
-    }
-  end
 
   def disable_plugins(plugins, disabled) do
     Map.new(plugins, fn {key, mod} ->

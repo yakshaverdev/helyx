@@ -146,7 +146,7 @@ defmodule Helyx.Provider.Codex.ModesTest do
 
     assert %{"mode" => "plan"} = request(bin, 1, "turn/start")["params"]["collaborationMode"]
 
-    # Stop and resume with omitted/broader options: launch trust stays clamped to :supervised + :plan.
+    # Stop and resume with omitted permission_mode: resume defaults to :supervised and clamps launch trust.
     :ok = Helyx.Sessions.stop(session)
     initialize(bin, 2)
     on(bin, 2, "thread/resume", [j(%{id: "@", result: %{thread: thread(tid())}})])
@@ -157,8 +157,7 @@ defmodule Helyx.Provider.Codex.ModesTest do
         sessions_dir: sessions_dir,
         cwd: work,
         id: session.id,
-        permission_mode: :full_access,
-        interaction_mode: :default,
+        interaction_mode: :plan,
         provider_opts: [codex_sandbox: "danger-full-access", codex_approval_policy: "never"]
       )
 

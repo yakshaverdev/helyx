@@ -17,7 +17,7 @@ defmodule Helyx.Session do
   """
 
   alias Helyx.ModelRef
-  alias Helyx.Session.{Call, History, Id, Input, Limits, Server, Snapshot}
+  alias Helyx.Session.{Call, History, Id, Input, Server, Snapshot}
   alias Helyx.Session.Server.State
 
   @enforce_keys [:id, :core]
@@ -32,10 +32,8 @@ defmodule Helyx.Session do
           :text_too_large
           | :invalid_utf8
           | :invalid_origin
-          | :invalid_actor
-          | :invalid_limits
-          | :invalid_grant
-          | :limits_exceeded
+          | :invalid_mode
+          | :mode_exceeded
           | :queue_full
           | :session_not_found
 
@@ -58,7 +56,6 @@ defmodule Helyx.Session do
   @type model_error ::
           {:invalid_model_ref, String.t()}
           | {:unknown_provider, String.t()}
-          | {:provider_not_allowed, String.t()}
           | {:max_output_tokens_unsupported, String.t()}
           | {:tools_limit_unsupported, String.t()}
 
@@ -66,26 +63,23 @@ defmodule Helyx.Session do
   Starts a session under Core. `:model` is required, and the ref resolves as in
   `set_model/2`. `:cwd` is an optional working directory path (default `nil`). `:tools` names the
   tools, all if nil (a non-nil list also disables dynamic tool sources and
-  refuses providers with native tools); `:providers` restricts allowed provider
-  ids (model ref prefixes), all if nil; `:parent` links a child to a tool call
+  refuses providers with native tools); `:parent` links a child to a tool call
   (docs/features/agent-tool.md); `:model_context` names a ModelContext plugin,
   the first if nil; `:provider_opts` goes to each `init/3`; `:max_output_tokens`
   limits each assistant message. `:permission_mode` and `:interaction_mode`
   (`t:permission_mode/0`, `t:interaction_mode/0`) go to each `init/3` too, and
   `set_mode/2` changes them for later turns. `:effort`, as at `set_model/3`,
-  goes to each `init/3` too. With `:sessions_dir` the session and its
-  non-secret execution limits (`:tools`, `:permission_mode`,
-  `:interaction_mode`, `:max_output_tokens`, `:providers`) are persisted to
-  `Helyx.Store` (docs/features/server-management.md).
+  goes to each `init/3` too. With `:sessions_dir` the session and any `:tools`
+  restriction are persisted to `Helyx.Store` (docs/features/server-management.md).
 
   `:sessions_dir` is absent (in-memory only) or the folder of the Core. Errors:
   `{:error, :invalid_cwd}`, `{:error, :invalid_parent}`,
-  `{:error, :invalid_tools}`, `{:error, :invalid_providers}`,
-  `{:error, :invalid_model_context}`, `{:error, :invalid_provider_opts}`,
-  `{:error, :invalid_max_output_tokens}`, `{:error, :invalid_mode}`, the model
-  errors of `t:model_error/0`, `{:error, {:invalid_option, :sessions_dir}}`,
-  `{:error, :editing}`, `{:error, :open_timeout}`,
-  `{:error, {:create_failed, reason}}`, and `{:error, :too_many_sessions}`.
+  `{:error, :invalid_tools}`, `{:error, :invalid_model_context}`,
+  `{:error, :invalid_provider_opts}`, `{:error, :invalid_max_output_tokens}`,
+  `{:error, :invalid_mode}`, the model errors of `t:model_error/0`,
+  `{:error, {:invalid_option, :sessions_dir}}`, `{:error, :editing}`,
+  `{:error, :open_timeout}`, `{:error, {:create_failed, reason}}`, and
+  `{:error, :too_many_sessions}`.
   """
   @spec start(Helyx.Core.name(), keyword()) :: {:ok, t()} | {:error, model_error() | term()}
   def start(core \\ Helyx.Core, opts) do
@@ -94,21 +88,17 @@ defmodule Helyx.Session do
          {:ok, cwd} <- Input.cwd_option(opts),
          {:ok, provider_opts} <- Input.provider_opts(opts),
          {:ok, modes} <- Input.modes(opts),
-         {:ok, parent, only, model_context, limit, providers} <- Input.start_options(core, opts),
+         {:ok, parent, only, model_context, limit} <- Input.start_options(core, opts),
          {:ok, exclude} <- Input.exclude_tools(opts),
          {:ok, id} <- start_id(parent),
-         limits =
-           Limits.from_start(
-             only,
-             modes.permission_mode,
-             modes.interaction_mode,
-             limit,
-             providers
-           ),
          {:ok, tools, sources} <-
-           Input.tools(core, limits.tools, exclude: exclude, no_sources?: parent != nil),
+           Input.tools(core, only, exclude: exclude, no_sources?: parent != nil),
          concurrent = Helyx.Tool.concurrent(tools),
-         {:ok, {ref, provider}} <- Input.model(core, Keyword.fetch!(opts, :model), limits) do
+         {:ok, {ref, provider}} <-
+           Input.model(core, Keyword.fetch!(opts, :model),
+             max_output_tokens: limit,
+             tools_restricted?: only != nil
+           ) do
       state = %State{
         id: id,
         core: core,
@@ -119,13 +109,12 @@ defmodule Helyx.Session do
         deadline_ms: State.deadline_ms(core)
       }
 
-      init =
-        Map.merge(modes, %{provider_opts: provider_opts, max_output_tokens: limit, limits: limits})
+      init = Map.merge(modes, %{provider_opts: provider_opts, max_output_tokens: limit})
 
       Server.create(
         %{state | init: init, plugins: %{state.plugins | model_context: model_context}},
-        {tools, concurrent, sources, limits.tools, exclude},
-        Server.Open.create_spec(core, dir, id, cwd, ModelRef.to_string(ref), parent, limits)
+        {tools, concurrent, sources, only, exclude},
+        Server.Open.create_spec(core, dir, id, cwd, ModelRef.to_string(ref), parent, only)
       )
     end
   end
@@ -139,38 +128,35 @@ defmodule Helyx.Session do
   with `:id`, that session (matching `:cwd` only if explicitly passed);
   with `:cwd`, the newest top-level session for that working directory;
   with neither, the newest top-level session that has no working directory
-  (`cwd: nil`). `:cwd`,
-  the tool checks, the model ref, `:provider_opts`, the modes, `:tools`,
-  `:providers`, and `:max_output_tokens` are as in `start/2`. When starting a
-  stopped session, persisted limits and requested limits combine monotonically
-  so a restart or omitted option never broadens a restricted session. When
-  attaching to a running session, `:require_limits` (`true`) or explicit
-  `:tools`, `:max_output_tokens`, or `:providers` checks that the live session
-  satisfies those limits and returns `{:error, :limits_exceeded}` otherwise,
-  without changing the live session's modes; interactive mode attaches without
-  `:require_limits` keep the running session's modes. `:sessions_dir` is the
-  folder of the Core. The result tells whether a process ran already
-  (`:attached`) or this call started it (`:started`); other `:provider_opts`
-  to a running session give `{:error, :provider_opts_differ}`
-  (docs/features/server-management.md).
+  (`cwd: nil`). `:cwd`, the tool checks, the model ref, `:provider_opts`,
+  `:tools`, and `:max_output_tokens` are as in `start/2`. `:permission_mode`
+  defaults to `:supervised` and `:interaction_mode` defaults to `:default`
+  when starting a stopped session; attaching to a running session keeps its
+  current modes and `:max_output_tokens`. Any persisted `:tools` restriction is
+  preserved on resume; passing `:tools` narrows the started process without
+  overwriting the stored list, and on attach rejects native-tool providers
+  (`{:error, {:tools_limit_unsupported, id}}`) or broader live tool sets
+  (`{:error, :tools_exceeded}`). `:sessions_dir` is the folder of the Core.
+  The result tells whether a process ran already (`:attached`) or this call
+  started it (`:started`); other `:provider_opts` to a running session give
+  `{:error, :provider_opts_differ}` (docs/features/server-management.md).
   """
   @spec resume(Helyx.Core.name(), keyword()) ::
           {:ok, t(), :started | :attached} | {:error, model_error() | term()}
   def resume(core \\ Helyx.Core, opts) do
     _ = Keyword.fetch!(opts, :sessions_dir)
     header? = Keyword.has_key?(opts, :id) and not Keyword.has_key?(opts, :cwd)
-    effort = Keyword.get(opts, :effort)
-    persist_limits? = Keyword.get(opts, :persist_limits, true)
 
     with {:ok, dir} <- Input.sessions_dir(core, opts),
          {:ok, cwd} <- if(header?, do: {:ok, :any}, else: Input.cwd_option(opts)),
          {:ok, provider_opts} <- Input.provider_opts(opts),
-         true <- Input.effort?(effort) || {:error, :invalid_mode},
-         true <- is_boolean(persist_limits?) || {:error, :invalid_limits},
-         {:ok, requested_limits, require_limits?} <- Limits.from_resume(opts),
+         {:ok, modes} <-
+           Input.modes(opts, %{permission_mode: :supervised, interaction_mode: :default}),
+         {:ok, requested_tools} <- Input.tools_option(opts[:tools]),
+         {:ok, limit} <- Input.max_output_tokens_option(opts[:max_output_tokens]),
          store = if(dir, do: Helyx.Core.store(core)),
          {:ok, id, cwd, effective_only} <-
-           pick_with_limits(store, core, cwd, Keyword.take(opts, [:id]), requested_limits),
+           pick_with_tools(store, core, cwd, Keyword.take(opts, [:id]), requested_tools),
          {:ok, tools, sources} <- Input.tools(core, effective_only) do
       concurrent = Helyx.Tool.concurrent(tools)
 
@@ -183,50 +169,35 @@ defmodule Helyx.Session do
         deadline_ms: State.deadline_ms(core)
       }
 
-      state = %{
-        state
-        | init: %{
-            state.init
-            | provider_opts: provider_opts,
-              effort: effort,
-              limits: requested_limits
-          }
-      }
-
-      attach_limits = Limits.attach_required(requested_limits, require_limits?)
+      init = Map.merge(modes, %{provider_opts: provider_opts, max_output_tokens: limit})
+      state = %{state | init: init}
 
       Server.start(
         state,
         {tools, concurrent, sources, effective_only},
-        &Server.Open.load(
-          &1,
-          store,
-          {tools, concurrent, sources},
-          requested_limits,
-          persist_limits?
-        ),
-        attach_limits
+        &Server.Open.load(&1, store, {tools, concurrent, sources}, requested_tools),
+        requested_tools
       )
     end
   end
 
-  defp pick_with_limits(store, core, cwd, pick_opts, requested_limits) do
+  defp pick_with_tools(store, core, cwd, pick_opts, requested_tools) do
     case pick_session(store, cwd, pick_opts) do
       {:ok, id, found_cwd} ->
-        saved_only = saved_tools_limit(store, id)
-        {:ok, id, found_cwd, Limits.narrow_tools(saved_only, requested_limits.tools)}
+        saved_only = saved_tools(store, id)
+        {:ok, id, found_cwd, Input.narrow_tools(saved_only, requested_tools)}
 
       {:error, _reason} = error ->
-        with {:ok, tools, _sources} <- Input.tools(core, requested_limits.tools) do
+        with {:ok, tools, _sources} <- Input.tools(core, requested_tools) do
           _ = Helyx.Tool.concurrent(tools)
           error
         end
     end
   end
 
-  defp saved_tools_limit(store, id) do
+  defp saved_tools(store, id) do
     case Helyx.Store.find(store, id) do
-      {:ok, %{limits: %Limits{tools: tools}}} -> tools
+      {:ok, %{tools: tools}} -> tools
       _other -> nil
     end
   end
@@ -297,16 +268,13 @@ defmodule Helyx.Session do
   Gives an answer that passes `check_answer/1` to the open ask `ask_id`; the
   session emits `:ask_end`. Any other id, as of an answered ask or one whose
   call or turn ended, gets `{:error, :not_waiting}`
-  (docs/features/question-tool.md). An optional `actor: %{id: id, name: name}`
-  names the person who answered; the `:ask_end` event carries it.
+  (docs/features/question-tool.md).
   """
-  @spec answer(t(), String.t(), map(), keyword()) ::
-          :ok | {:error, :invalid_answer | :invalid_actor | :not_waiting | :session_not_found}
-  def answer(%__MODULE__{} = session, ask_id, answer, opts \\ [])
-      when is_binary(ask_id) and is_list(opts) do
+  @spec answer(t(), String.t(), map()) ::
+          :ok | {:error, :invalid_answer | :not_waiting | :session_not_found}
+  def answer(%__MODULE__{} = session, ask_id, answer) when is_binary(ask_id) do
     with :ok <- check_answer(answer),
-         {:ok, actor} <- Input.actor(opts),
-         do: call(session, {:answer, ask_id, answer, actor})
+         do: call(session, {:answer, ask_id, answer})
   end
 
   @doc """
@@ -349,11 +317,12 @@ defmodule Helyx.Session do
 
   @doc """
   Sends a prompt. Starts a turn if none is running. Errors:
-  `{:error, :text_too_large}`, `{:error, :invalid_utf8}`, and
-  `{:error, :queue_full}`. Its message has the origin `:user`; product code
-  passes `origin: %{kind: :product, id: id}`, else `{:error, :invalid_origin}`.
-  An optional `actor: %{id: id, name: name}` names the person who sent it
-  (`Helyx.Message.actor?/1`), else `{:error, :invalid_actor}`.
+  `{:error, :text_too_large}`, `{:error, :invalid_utf8}`,
+  `{:error, :invalid_origin}`, `{:error, :invalid_mode}`,
+  `{:error, :mode_exceeded}`, and `{:error, :queue_full}`. Its message has the
+  origin `:user`; product code passes `origin: %{kind: :product, id: id}`.
+  `at_most: %{permission_mode: ..., interaction_mode: ...}` refuses the send
+  with `{:error, :mode_exceeded}` if the session runs with broader modes.
   `steer/3` and `follow_up/3` take both too (docs/features/message-identity.md).
   The ModelContext plugin of the session can replace a text of the user
   origin (`Helyx.ModelContext.user_text/2`).
@@ -399,12 +368,10 @@ defmodule Helyx.Session do
     do:
       with(
         {:ok, origin} <- Input.origin(opts),
-        {:ok, actor} <- Input.actor(opts),
-        {:ok, limits} <- Input.limits(opts),
-        {:ok, grants} <- Input.grant(opts),
+        {:ok, at_most} <- Input.at_most(opts),
         :ok <- Input.text(text),
         {:ok, text} <- user_text(session, origin, text, &Call.call/3),
-        do: send_text(session, {op, text, origin, actor, limits, grants}, text)
+        do: send_text(session, {op, text, origin, at_most}, text)
       )
 
   defp user_text(_session, %{kind: :product}, text, _call), do: {:ok, text}
@@ -430,13 +397,11 @@ defmodule Helyx.Session do
   def send_text(%__MODULE__{} = session, op, text, opts)
       when op in [:prompt, :steer, :follow_up] and is_binary(text) and is_list(opts) do
     with {:ok, origin} <- Input.origin(opts),
-         {:ok, actor} <- Input.actor(opts),
-         {:ok, limits} <- Input.limits(opts),
-         {:ok, grants} <- Input.grant(opts),
+         {:ok, at_most} <- Input.at_most(opts),
          :ok <- Input.text(text),
          {:ok, text} <- user_text(session, origin, text, &Call.send/3),
          :ok <- Input.text(text) do
-      Call.send(session, {op, text, origin, actor, limits, grants}, @call_timeout_ms)
+      Call.send(session, {op, text, origin, at_most}, @call_timeout_ms)
     end
   end
 

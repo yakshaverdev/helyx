@@ -66,7 +66,7 @@ defmodule Helyx.Transport.WebSocket do
   require Logger
 
   @protocol 1
-  @schema_sha256 "1bb4f2cf40ebd098c667d15182e01ac3d162819541f90ddbdd4a8084d9ef31a0"
+  @schema_sha256 "0939c1586d970ed89ac6b6cd3e81da0fba3660c6e6571ac84e4ff68c0d1e1a46"
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_mcp_requests 64

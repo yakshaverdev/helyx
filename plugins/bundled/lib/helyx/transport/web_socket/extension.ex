@@ -27,7 +27,6 @@ defmodule Helyx.Transport.WebSocket.Extension do
           | :object
           | :session
           | :origin
-          | :actor
           | :after
           | :effort
           | :permission_mode
@@ -165,7 +164,7 @@ defmodule Helyx.Transport.WebSocket.Extension do
         {key, {need, type}} ->
           is_binary(key) and need in needs and
             (is_function(type, 1) or
-               type in ~w(string strings int bool object session origin actor after effort permission_mode interaction_mode name)a)
+               type in ~w(string strings int bool object session origin after effort permission_mode interaction_mode name)a)
 
         _ ->
           false

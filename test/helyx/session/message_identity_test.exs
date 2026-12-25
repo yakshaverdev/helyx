@@ -80,7 +80,7 @@ defmodule Helyx.Session.MessageIdentityTest do
     assert Session.Id.valid?(m.id)
   end
 
-  test "invalid origins/actors fail without queueing; 256-byte bounds pass", %{core: core} do
+  test "invalid origins fail without queueing; 256-byte bounds pass", %{core: core} do
     {session, _ref} = start_sub(core, model: "test/ok")
     bad_ids = ["", nil, String.duplicate("a", 257), String.duplicate("é", 128) <> "a", <<0xFF>>]
     bad_kinds = [user: nil, background: "run000000001", unknown: nil]
@@ -94,11 +94,6 @@ defmodule Helyx.Session.MessageIdentityTest do
     for opts <- bad, op <- [:prompt, :steer, :follow_up] do
       got = apply(Session, op, [session, "hi", opts])
       assert got == {:error, :invalid_origin}, "#{op} #{inspect(opts)} => #{inspect(got)}"
-    end
-
-    for bad_actor <- [%{id: "", name: "Ada"}, %{id: "u1"}, %{id: "u1", name: <<0xFF>>}, "u1"] do
-      got = Session.follow_up(session, "x", actor: bad_actor)
-      assert got == {:error, :invalid_actor}, "actor=#{inspect(bad_actor)} => #{inspect(got)}"
     end
 
     refute_received {:helyx_event, _}
@@ -129,12 +124,11 @@ defmodule Helyx.Session.MessageIdentityTest do
   end
 
   @tag :tmp_dir
-  test "resume reuses ids, origins, and actors", %{core: core, tmp_dir: dir} do
+  test "resume reuses ids and origins", %{core: core, tmp_dir: dir} do
     {session, ref} = start_sub(core, model: "test/loop", sessions_dir: dir)
-    actor = %{id: "u1", name: "Ada"}
     :ok = Session.prompt(session, "hello", origin: prod("p1"))
     collect_until(:turn_end)
-    :ok = Session.prompt(session, "world", actor: actor)
+    :ok = Session.prompt(session, "world")
     collect_until(:turn_end)
     live = snapshot(session)
     stop_sub(session, ref)
@@ -144,9 +138,7 @@ defmodule Helyx.Session.MessageIdentityTest do
     assert resumed_snap.messages == live.messages
     {users, others} = Enum.split_with(resumed_snap.messages, &(&1.role == :user))
 
-    assert Enum.map(users, &{&1.origin, &1.actor}) ==
-             [{prod("p1"), nil}, {%{kind: :user, id: nil}, actor}]
-
-    assert Enum.all?(others, &(&1.origin == nil and &1.actor == nil))
+    assert Enum.map(users, & &1.origin) == [prod("p1"), %{kind: :user, id: nil}]
+    assert Enum.all?(others, &(&1.origin == nil))
   end
 end

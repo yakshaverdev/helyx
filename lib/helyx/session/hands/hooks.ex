@@ -124,12 +124,12 @@ defmodule Helyx.Session.Hands.Approval do
       hooks ->
         extra = %{
           core: state.core,
-          tools: Hands.filter_tools(Map.keys(state.tools), context),
+          tools: Map.keys(state.tools),
           tool: call.name,
           call_id: call.id
         }
 
-        context = context |> Map.merge(extra) |> Map.delete(:turn_tools)
+        context = Map.merge(context, extra)
 
         {_task, state} =
           Hands.spawn_task(state, {:approval, call.id}, turn_id, nil, fn ->
@@ -160,13 +160,13 @@ defmodule Helyx.Session.Hands.Settle do
 
     extra = %{
       core: state.core,
-      tools: Hands.filter_tools(Hands.Sources.names(state), context),
+      tools: Hands.Sources.names(state),
       tool: nil,
       call_id: nil,
       source: nil
     }
 
-    context = context |> Map.merge(extra) |> Map.delete(:turn_tools)
+    context = Map.merge(context, extra)
 
     {_task, state} =
       Hands.spawn_task(state, {:settle, ref}, turn_id, nil, fn ->
