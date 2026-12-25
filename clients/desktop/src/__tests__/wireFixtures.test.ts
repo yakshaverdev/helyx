@@ -347,4 +347,34 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
       expect(feed.rows.some((r) => r.session === session), label).toBe(kept);
     }
   });
+
+  it("enforces the 65,536-byte UI block size limit on tool_execution_end", () => {
+    const wrapBlock = (block: Record<string, unknown>) => ({
+      type: "event",
+      sub: "0",
+      event: {
+        type: "tool_execution_end",
+        session_id: "s1",
+        instance_id: "i1",
+        turn_id: "t1",
+        seq: 1,
+        data: {
+          message: {
+            id: "m1",
+            role: "tool_result",
+            content: [{ type: "text", text: "ok" }],
+            ui_blocks: [block],
+          },
+        },
+      },
+    });
+    const overhead = JSON.stringify({ kind: "note", text: "" }).length;
+    const atLimit = { kind: "note", text: "a".repeat(65_536 - overhead) };
+    expect(JSON.stringify(atLimit).length).toBe(65_536);
+    expect(() => parseServerFrame(wrapBlock(atLimit), () => null)).not.toThrow();
+
+    const overLimit = { kind: "note", text: "a".repeat(65_536 - overhead + 1) };
+    expect(JSON.stringify(overLimit).length).toBe(65_537);
+    expect(() => parseServerFrame(wrapBlock(overLimit), () => null)).toThrow(ProtocolBreakError);
+  });
 });

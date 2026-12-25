@@ -46,19 +46,11 @@ CWMMEJulYXkNbh+QdirwxOYtxjuhRANCAATTXf9pYymDcZoLeMDaMLjZP4JzC/79
 xXkcGLzaS64P8KVGji+EOyYoS2LUEiv5SP8aKa5bO+/39Ts0sOMPyf+z
 -----END PRIVATE KEY-----";
 
-/// The reply of the server to `sessions.live` on a server with no Hub: one
-/// session, `s1`. The tests give it the id of the request that they answer.
-pub const LIVE: &str = r#"{"type":"res","id":"0","ok":true,"result":{"sessions":[{"id":"s1","instance_id":"i1","cwd":"/r","model":"fake/echo","status":"idle"}]}}"#;
-
 /// The next text frame of the client: a ping or a pong is passed over.
 pub fn next_text<S: Read + Write>(ws: &mut WebSocket<S>) -> String {
     loop {
-        match ws.read().unwrap() {
-            // Each welcome asks `providers.list`, which no test answers.
-            Message::Text(text) if !text.contains(r#""op":"providers.list""#) => {
-                return text.to_string();
-            }
-            _ => continue,
+        if let Message::Text(text) = ws.read().unwrap() {
+            return text.to_string();
         }
     }
 }

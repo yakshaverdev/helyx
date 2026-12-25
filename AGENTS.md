@@ -11,7 +11,7 @@ Key design principles:
 - **Keep essential complexity, remove accidental complexity.** Prefer small, cohesive modules and standard libraries over hand-rolled parsers, custom protocols, or speculative abstractions.
 - **Core stays small.** Core contains plugin registration, OTP supervision, clean session/turn/event execution, and interface dispatch. Product-specific logic belongs in plugins or apps.
 - **Extension surface:** `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook`. Event is data, not an interface.
-- **Server owns state; native clients stay thin.** One server owns sessions and durable state; desktop (Tauri v2 in `clients/desktop`) and mobile (Expo/React Native in `clients/mobile`) clients share `clients/rust/core` + `net` (+ `ffi` on mobile) over the WebSocket wire (ADR 0017, ADR 0018).
+- **Server owns state; native clients stay thin.** One server owns sessions and durable state; desktop (Tauri v2 in `clients/desktop`) and mobile (Expo/React Native in `clients/mobile`) clients share a thin Rust transport tunnel (`clients/rust/core` + `net`, plus `ffi` on mobile) and a shared TypeScript wire client (`clients/shared/wire/`) over the WebSocket wire (ADR 0017, ADR 0018, ADR 0019).
 - **Validate at real boundaries, trust inner code.** Validate network input, model tool arguments, external subprocess output, and user config at entry. Do not add defensive layers or tests against in-VM bugs or constructed adversaries — let bugs crash.
 
 ## Repository layout
@@ -28,7 +28,8 @@ lib/helyx/         Helyx core, interfaces, session, and message shapes
 test/              Core tests (mirrors lib/)
 plugins/bundled/   Bundled plugins (`helyx_plugins`, path dep on root)
 apps/<name>/       Products, one Mix project each
-clients/rust/      Shared Rust client kit (`core`, `net`, `ffi`)
+clients/rust/      Shared Rust transport tunnel (`core`, `net`, `ffi`)
+clients/shared/    Shared TypeScript wire client (`wire/`) and UI helpers
 clients/desktop/   Tauri v2 desktop app (`src/` React/TS UI, `src-tauri/` Rust bridge)
 clients/mobile/    Expo/React Native iOS + Android app (`modules/helyx-ffi/` wraps `clients/rust/ffi`)
 ```

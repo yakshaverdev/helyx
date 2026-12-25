@@ -3,9 +3,9 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use helyx_client_core::client::Client;
+use helyx_client_core::Broken;
 use helyx_client_core::handshake::{Credential, Handshake, Step, Token, proof, signature_text};
-use helyx_client_core::json::{Json, decode};
+use helyx_client_core::json::{Json, decode, object};
 use helyx_client_core::key::{Key, verify};
 use helyx_client_core::link::{Link, ParseError};
 
@@ -145,14 +145,13 @@ fn no_error_or_debug_form_holds_the_token_or_the_key() {
     let kdbg = format!("{key:?}");
     assert!(!kdbg.contains(&pk) && !kdbg.contains(&seed), "{kdbg}");
 
-    let mut client = Client::new();
-    client.connect(Credential::Pair {
+    let handshake = Handshake::new(Credential::Pair {
         token: Token::new("tok-1".into()),
         pin: PIN.into(),
         name: "phone".into(),
         key: key.clone(),
     });
-    let shown = format!("{client:?}");
+    let shown = format!("{handshake:?}");
     let seed_b64 = URL_SAFE_NO_PAD.encode(key.seed());
     for secret in ["tok-1", &pk, &seed_b64] {
         assert!(!shown.contains(secret), "{shown}");
@@ -233,4 +232,52 @@ fn the_key_signs_the_text_and_a_peer_checks_it() {
     let again = Key::from_seed(key.seed()).unwrap();
     assert_eq!(again.public_key(), key.public_key());
     assert_eq!(again.sign(&text), signature);
+}
+
+#[test]
+fn handshake_matches_wire_fixtures_and_token_proof_vector() {
+    // base64(HMAC-SHA256(SHA-256("secret"), 32 zero bytes))
+    assert_eq!(
+        proof("secret", &[0; 32]),
+        "4S4uSYUrpAhYdX9/8bK9oHO08/6IFKJIHMUaRdEiUyQ="
+    );
+    let challenge =
+        decode(r#"{"type":"challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#)
+            .unwrap();
+    let mut authed = Handshake::new(Credential::token("secret"));
+    let Ok(Step::Send(hello)) = authed.step(&challenge) else {
+        panic!("expected hello");
+    };
+    assert_eq!(
+        hello.encode(),
+        r#"{"type":"hello","protocol":1,"proof":"4S4uSYUrpAhYdX9/8bK9oHO08/6IFKJIHMUaRdEiUyQ="}"#
+    );
+    assert!(authed.step(&challenge).is_err());
+
+    let fixture = decode(include_str!(
+        "../../../../test/fixtures/wire/server_frames.json"
+    ))
+    .unwrap();
+    let cases = fixture.get("handshake").and_then(Json::as_array).unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case.get("name").and_then(Json::as_str).unwrap();
+        let frames = case.get("frames").and_then(Json::as_array).unwrap();
+        let expect = case.get("expect").unwrap();
+        let mut handshake = Handshake::new(Credential::none());
+        let mut outcome = Ok(None);
+        for sent in frames {
+            outcome = handshake.step(sent).map(Some);
+            if !matches!(outcome, Ok(Some(Step::Send(_)))) {
+                break;
+            }
+        }
+        let got = match outcome {
+            Ok(Some(Step::Welcome(_))) => Json::from("welcome"),
+            Ok(Some(Step::Refused(n))) => object([("refused", n.into())]),
+            Err(Broken(_)) => Json::from("broken"),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(&got, expect, "{name}");
+    }
 }

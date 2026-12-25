@@ -1,5 +1,7 @@
 # Client kit
 
+> **Architecture update (2026-12-25, [ADR 0019](../adr/0019-shared-typescript-wire-client.md)):** Post-welcome protocol logic (wire frame checks, operation encoding, request tracking, subscription reconciliation, transcript/records folding, usage/context estimation, and UI block decoding) moved from Rust into the shared TypeScript client in `clients/shared/wire/`. `clients/rust/` now holds the thin authenticated transport tunnel (`helyx-client-core`: handshake, Ed25519 keys, pairing links, bounded JSON; `helyx-client-net`: TLS 1.3 + SPKI pinning, route failover, reconnect, watchdog, bounded frame batching; `helyx-client-ffi`: thin UniFFI `Tunnel` wrapper for Mobile). Aside from the updated **Crates** table below, the original slice, network-layer, and Swift-bindings sections are kept as historical protocol notes.
+
 Ticket #860, part of #853. The owner's decisions are in the ticket body and its comments of 2026-11-06. Ticket #931 moved the network layer of the desktop app into a crate of its own and added the bindings for Swift ("The network layer", "Bindings for Swift").
 
 ## Goal
@@ -51,11 +53,11 @@ The ticket is built in this order. Each slice passes the gate; slices 1 and 2 ar
 
 | Crate | Folder | Holds |
 | ----- | ------ | ----- |
-| `helyx-client-core` | `core` | the wire, with no I/O: the frame checks, the handshake, the fold, the operations, and the client |
-| `helyx-client-net` | `net` | the network layer: the WebSocket thread of one server, its waits, its watchdog, its socket guards, and the state that a host reads |
-| `helyx-client-ffi` | `ffi` | the bindings of the network layer for mobile hosts, through UniFFI |
+| `helyx-client-core` | `core` | wire transport primitives with no I/O: the protocol 1 handshake, Ed25519 peer keys, pairing links, and bounded JSON |
+| `helyx-client-net` | `net` | the thin authenticated WebSocket transport tunnel: TCP/TLS 1.3 with SPKI pinning, route failover, reconnect loop, watchdog deadlines, pairing state persistence, and bounded inbound frame batching (`tunnel`) |
+| `helyx-client-ffi` | `ffi` | thin UniFFI `Tunnel` bindings of `helyx-client-net` for Mobile (`clients/mobile/modules/helyx-ffi/`), emitting ordered `TunnelEvent` JSON |
 
-(The former fourth crate, `helyx-desktop` in `clients/rust/app`, was retired on 2026-12-20 per ADR 0017 in favor of the Tauri v2 desktop app in `clients/desktop/`.)
+Post-welcome wire protocol state, request tracking, subscription reconciliation, transcript and live-records folding, and UI block decoding live in `clients/shared/wire/` (ADR 0019), shared by Desktop (`clients/desktop/`) and Mobile (`clients/mobile/`). (The former fourth crate, `helyx-desktop` in `clients/rust/app`, was retired on 2026-12-20 per ADR 0017.)
 
 The network layer is a crate of its own, not a module of the core: the core still holds no socket, thread, or file. A host that is not the desktop app drives the same layer, and the bindings are one such host.
 
