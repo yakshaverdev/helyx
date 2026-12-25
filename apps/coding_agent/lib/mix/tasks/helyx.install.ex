@@ -19,42 +19,6 @@ defmodule Mix.Tasks.Helyx.Install do
   alias CodingAgent.Lease
 
   @usage "usage: mix helyx.install [--prefix DIR] [--bin-dir DIR]"
-  @term_tries 20
-
-  # Perl signal supervisor for `helyx serve`: isolates the VM in its own process group so terminal
-  # SIGINT hits only Perl, translates termination signals into repeated SIGTERMs (the BEAM drops
-  # SIGTERM before its handler boots), and avoids single quotes because it is embedded in `'...'`.
-  @serve """
-  use Config; use POSIX (); use Time::HiRes (); my $stop = 0;
-  my %skip = map { $_ => 1 } qw(ZERO KILL STOP CHLD CLD CONT TSTP TTIN TTOU URG WINCH INFO NUM32 NUM33
-    ILL TRAP ABRT IOT BUS FPE SEGV SYS EMT);
-  @skip{qw(IO POLL)} = (1, 1) if $^O eq "darwin";
-  my $count = sub { $stop++ };
-  for my $name (split " ", $Config{sig_name}) {
-    $SIG{$name} = $count unless $skip{$name} or ($SIG{$name} // "") eq "IGNORE";
-  }
-  my $pid = fork;
-  defined $pid or die "helyx: fork: $!\\n";
-  if (!$pid) {
-    setpgrp(0, 0);
-    exec { $ARGV[0] } @ARGV or die "helyx: $ARGV[0]: $!\\n";
-  }
-  my ($sent, $ticks, $next) = (0, 0, 0);
-  while (1) {
-    if (waitpid($pid, POSIX::WNOHANG()) == $pid) {
-      exit(POSIX::WIFEXITED($?) ? POSIX::WEXITSTATUS($?) : 128 + POSIX::WTERMSIG($?));
-    }
-    my $now = Time::HiRes::time();
-    if ($stop > $sent) {
-      ($sent, $next) = ($stop, $now + 1);
-      kill "TERM", $pid;
-    } elsif ($stop && $ticks < #{@term_tries} && $now >= $next) {
-      ($ticks, $next) = ($ticks + 1, $now + 1);
-      kill "TERM", $pid;
-    }
-    Time::HiRes::sleep(0.25);
-  }
-  """
 
   @impl true
   def run(argv) do
@@ -84,14 +48,21 @@ defmodule Mix.Tasks.Helyx.Install do
 
     [_app_version, commit] = String.split(version, "+", parts: 2)
     name = free_name(releases, commit, 1)
+    copy_serve_helper!(build)
     File.rename!(build, Path.join(releases, name))
-    write_launcher(Path.join(current, "bin/helyx"), bin_dir)
 
-    # Atomically swap `current` via rename so concurrent starts see either the old or new build.
-    link = Path.join(releases, ".current-#{System.pid()}")
-    _ = File.rm(link)
-    File.ln_s!(Path.join("releases", name), link)
-    File.rename!(link, current)
+    # Atomically swap `current` before updating the launcher so `current/bin/helyx_serve`
+    # exists before the new launcher points to it; roll back `current` if launcher install fails.
+    swap_current!(releases, current, name)
+
+    try do
+      write_launcher(current, bin_dir)
+    rescue
+      error ->
+        restore_current(releases, current, previous)
+        reraise error, __STACKTRACE__
+    end
+
     Mix.shell().info("installed #{version} in #{Path.join(releases, name)}")
 
     # Prune old builds after the swap, keeping `previous` and any build leased by a running VM.
@@ -100,6 +71,21 @@ defmodule Mix.Tasks.Helyx.Install do
     end
 
     :ok
+  end
+
+  defp swap_current!(releases, current, name) do
+    link = Path.join(releases, ".current-#{System.pid()}")
+    _ = File.rm(link)
+    File.ln_s!(Path.join("releases", name), link)
+    File.rename!(link, current)
+  end
+
+  defp restore_current(_releases, current, nil), do: _ = File.rm(current)
+
+  defp restore_current(releases, current, previous) do
+    swap_current!(releases, current, previous)
+  rescue
+    _ -> :ok
   end
 
   defp delete(build, entry) do
@@ -137,17 +123,26 @@ defmodule Mix.Tasks.Helyx.Install do
     end
   end
 
-  defp write_launcher(script, bin_dir) do
+  defp copy_serve_helper!(build) do
+    src = Application.app_dir(:coding_agent, "priv/helyx_serve")
+    dst = Path.join(build, "bin/helyx_serve")
+    File.cp!(src, dst)
+    File.chmod!(dst, 0o755)
+  end
+
+  defp write_launcher(current, bin_dir) do
     File.mkdir_p!(bin_dir)
     launcher = Path.join(bin_dir, "helyx")
     tmp = Path.join(bin_dir, ".helyx-install")
 
+    script = Path.join(current, "bin/helyx")
+    serve_helper = Path.join(current, "bin/helyx_serve")
     command = "#{sh_quote(script)} eval 'System.halt(CodingAgent.CLI.main(System.argv()))' \"$@\""
 
     File.write!(tmp, """
     #!/bin/sh
     if [ "$1" = serve ]; then
-      exec perl -e '#{@serve}' -- #{command} </dev/null
+      exec #{sh_quote(serve_helper)} #{command} </dev/null
     fi
     HELYX_LAUNCHER=#{sh_quote(launcher)}
     export HELYX_LAUNCHER

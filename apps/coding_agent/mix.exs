@@ -9,6 +9,7 @@ defmodule CodingAgent.MixProject do
       version: @version,
       elixir: ">= 1.20.5 and < 2.0.0",
       elixirc_paths: elixirc_paths(Mix.env()),
+      compilers: Mix.compilers() ++ [:coding_agent_native],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       releases: [helyx: &release/0],

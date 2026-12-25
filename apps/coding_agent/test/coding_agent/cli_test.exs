@@ -212,11 +212,9 @@ defmodule CodingAgent.CLITest do
     assert Process.whereis(Helyx.Core) == nil
   end
 
-  test "--session validates id and directory, and missing perl prints the lock error",
-       %{tmp_dir: dir} do
+  test "--session validates id and directory", %{tmp_dir: dir} do
     s = use_sessions_dir(Path.join(dir, "sessions"))
     id = session(s, Path.join(dir, "gone"), 1_000, "p")
-    live_id = session(s, dir, 2_000, "ok")
     gone = String.slice(dir <> "/gone", -80, 80)
     dash = "-" <> String.slice(Id.new(), 1, 11)
     [control, nul, missing] = for _ <- 1..3, do: Id.new()
@@ -239,23 +237,6 @@ defmodule CodingAgent.CLITest do
         do: assert(error_line(argv) == expected, inspect(argv))
 
     assert error_line(["--", "--session", dash]) =~ "at most one directory"
-
-    empty = Path.join(dir, "no-perl")
-    File.mkdir_p!(empty)
-    path = System.get_env("PATH")
-    on_exit(fn -> System.put_env("PATH", path) end)
-    System.put_env("PATH", empty)
-
-    lock = error_line([dir])
-
-    assert lock ==
-             "could not test the lock of the data folder: perl is not on the PATH; " <>
-               "Helyx needs it for its file locks"
-
-    for target <- [live_id, Id.new(), "../x"] do
-      assert error_line(["--session", target]) == lock, target
-    end
-
     assert Process.whereis(Helyx.Core) == nil
   end
 

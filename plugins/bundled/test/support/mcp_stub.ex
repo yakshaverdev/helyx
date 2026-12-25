@@ -1,7 +1,7 @@
 defmodule Helyx.Test.MCPStub do
   @moduledoc false
-  # A stub MCP server for the tests of `Helyx.Tool.MCP`: a perl program
-  # (perl is a requirement of Helyx) that speaks JSON-RPC lines on stdio as
+  # A stub MCP server for the tests of `Helyx.Tool.MCP`: a perl test script
+  # that speaks JSON-RPC lines on stdio as
   # its spec says. It never reaches the network.
   #
   # The spec, a map written as JSON beside the program:
