@@ -27,7 +27,7 @@ export function FilePane({ api, arg }: InspectorDetailProps) {
           <div className="file-head still">
             <span className="p"><bdi>Uncommitted changes</bdi></span>
           </div>
-          <DiffLines path={changed.path} hunks={changed.hunks} onCite={api.cite} cited={api.cited} />
+          <DiffLines path={changed.path} hunks={changed.hunks} onCite={api.cite} cited={api.cited} cut={changed.cut} />
         </div>
       )}
       {text !== null && (

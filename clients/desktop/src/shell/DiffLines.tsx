@@ -11,13 +11,15 @@ interface DiffLinesProps {
   cited?: ReadonlySet<string>;
   /** At most this many lines are drawn; the rest is one summary line. */
   limit?: number;
+  /** True when the server or decoder truncated the diff before sending all lines. */
+  cut?: boolean;
 }
 
 const SIGN: Record<DiffLine["kind"], string> = { added: "+", removed: "−", context: "" };
 const TONE: Record<DiffLine["kind"], string> = { added: "a", removed: "d", context: "" };
 
 /** A diff with old and new line numbers. A line and a hunk can go to the composer as a cite. */
-export function DiffLines({ path, hunks, onCite, cited, limit = 400 }: DiffLinesProps) {
+export function DiffLines({ path, hunks, onCite, cited, limit = 400, cut }: DiffLinesProps) {
   let room = limit;
   let hidden = 0;
   return (
@@ -56,7 +58,13 @@ export function DiffLines({ path, hunks, onCite, cited, limit = 400 }: DiffLines
           </div>
         );
       })}
-      {hidden > 0 && <div className="hunk"><span className="num">{hidden} more lines</span></div>}
+      {(hidden > 0 || cut) && (
+        <div className="hunk">
+          <span className="num">
+            {hidden > 0 && cut ? `${hidden} more lines · [cut]` : hidden > 0 ? `${hidden} more lines` : "[cut]"}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

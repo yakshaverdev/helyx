@@ -91,7 +91,8 @@ async function withInvoke(override: (orig: InvokeImpl) => InvokeImpl, fn: () => 
 describe("mapMenuId", () => {
   it("maps native src-tauri menu ids", () => {
     const cases: [string, string | null][] = [
-      ["app.settings", "settings"], ["file.new_thread", "new_thread"], ["edit.search_threads", "command_palette"],
+      ["app.settings", "settings"], ["file.new_thread", "new_thread"], ["file.attach", "attach"],
+      ["edit.search_threads", "command_palette"],
       ["view.diff_drawer", "diff_drawer"], ["view.terminal", null], ["thread.aside", "side_chat"], ["unknown.item", null],
     ];
     for (const [id, expected] of cases) expect(mapMenuId(id), id).toBe(expected);
@@ -99,6 +100,57 @@ describe("mapMenuId", () => {
 });
 
 describe("mapSnapshot", () => {
+  it("normalizes raw wire diff ui_blocks with signed string lines in mapSnapshot", () => {
+    const state = map({
+      session: {
+        id: "s1",
+        model: "kestrel/large-4",
+        running: false,
+        asks: [],
+        partial: null,
+        queue: { steers: 0, followUps: 0 },
+        usage: { contextTokens: null, contextWindow: null },
+        messages: [
+          {
+            id: "r1",
+            role: "tool_result",
+            content: [{ type: "text", text: "ok" }],
+            toolCallId: "c1",
+            toolName: "edit",
+            uiBlocks: [
+              {
+                kind: "diff",
+                text: "--- a/f.ex\n+++ b/f.ex\n@@ -1,1 +1,2 @@\n-old\n+new1\n+new2\n",
+                path: "f.ex",
+                added: 2,
+                removed: 1,
+                hunks: [{ old_start: 1, old_lines: 1, new_start: 1, new_lines: 2, lines: ["-old", "+new1", "+new2"] }],
+              } as unknown as import("../lib/types").UiBlock,
+            ],
+          },
+        ],
+      },
+    });
+    const block = state.followed?.messages[0].ui_blocks?.[0];
+    expect(block).toMatchObject({
+      kind: "diff",
+      path: "f.ex",
+      added: 2,
+      removed: 1,
+      hunks: [
+        {
+          header: "@@ -1,1 +1,2 @@",
+          old_start: 1,
+          new_start: 1,
+          lines: [
+            { kind: "removed", text: "old", old: 1, new: null },
+            { kind: "added", text: "new1", old: null, new: 1 },
+            { kind: "added", text: "new2", old: null, new: 2 },
+          ],
+        },
+      ],
+    });
+  });
   it("maps threads, workspace facts, projects, and live/saved fallback", () => {
     const state = map({}, ["/Users/dev/notes"]);
     expect(state.server).toEqual({ kind: "connected", remote: null });

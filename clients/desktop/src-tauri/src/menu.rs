@@ -4,9 +4,8 @@
 //! window, and the webview runs the action; a native item (copy, paste, hide,
 //! quit, ...) is the item of the system and emits nothing.
 //!
-//! The Model and Open Recent lists change at run time, so their items open
-//! the pickers of the webview. Shift+Tab and Escape stay with the webview: a
-//! menu shortcut on them would take the keys from its text fields.
+//! Shift+Tab and Escape stay with the webview: a menu shortcut on them would
+//! take the keys from its text fields.
 
 use tauri::menu::{
     Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, Submenu, SubmenuBuilder,
@@ -64,7 +63,6 @@ const fn native(native: Native) -> Entry {
 
 const APP: &[Entry] = &[
     native(Native::About),
-    item("app.check_updates", "Check for Updates…"),
     Separator,
     key("app.settings", "Settings…", "CmdOrCtrl+,"),
     item("app.providers", "Manage Providers & Models…"),
@@ -87,16 +85,8 @@ const FILE: &[Entry] = &[
         "CmdOrCtrl+Shift+N",
     ),
     key("file.open_project", "Open Project Folder…", "CmdOrCtrl+O"),
-    item("file.open_recent", "Open Recent…"),
     Separator,
     key("file.attach", "Attach File to Composer…", "Alt+CmdOrCtrl+A"),
-    Sub(
-        "Export Transcript",
-        &[
-            item("file.export_markdown", "Markdown (.md)…"),
-            item("file.export_json", "JSON…"),
-        ],
-    ),
     Separator,
     native(Native::CloseWindow),
 ];
@@ -112,7 +102,6 @@ const EDIT: &[Entry] = &[
     Separator,
     key("edit.stash_draft", "Stash / Restore Draft", "CmdOrCtrl+S"),
     Separator,
-    key("edit.find", "Find in Thread…", "CmdOrCtrl+F"),
     key("edit.search_threads", "Search All Threads…", "CmdOrCtrl+K"),
 ];
 
@@ -125,7 +114,6 @@ const VIEW: &[Entry] = &[
             item("view.group_project", "By Project"),
         ],
     ),
-    item("view.show_settled", "Show Settled Threads"),
     Separator,
     key("view.diff_drawer", "Diff & Git Drawer", "CmdOrCtrl+D"),
     key("view.files_drawer", "Files Drawer", "CmdOrCtrl+E"),
@@ -143,9 +131,6 @@ const VIEW: &[Entry] = &[
             item("view.appearance_light", "Light"),
         ],
     ),
-    key("view.zoom_in", "Zoom In", "CmdOrCtrl+="),
-    key("view.zoom_out", "Zoom Out", "CmdOrCtrl+-"),
-    key("view.zoom_reset", "Actual Size", "CmdOrCtrl+0"),
     Separator,
     native(Native::Fullscreen),
 ];
@@ -158,24 +143,7 @@ const THREAD: &[Entry] = &[
         "Handoff to Fresh Thread…",
         "CmdOrCtrl+Shift+O",
     ),
-    item("thread.compact", "Compact Conversation"),
     Separator,
-    item("thread.model", "Model…"),
-    Sub(
-        "Permission Mode",
-        &[
-            item(
-                "thread.permission_supervised",
-                "Supervised (Ask before every tool)",
-            ),
-            item(
-                "thread.permission_auto_accept_edits",
-                "Auto-accept Edits (Default)",
-            ),
-            item("thread.permission_auto", "Auto"),
-            item("thread.permission_full_access", "Full Access"),
-        ],
-    ),
     Sub(
         "Interaction Mode",
         &[
@@ -185,61 +153,25 @@ const THREAD: &[Entry] = &[
     ),
     Separator,
     key("thread.pin", "Pin / Unpin Thread", "CmdOrCtrl+P"),
-    Sub(
-        "Snooze",
-        &[
-            item("thread.snooze_hour", "1 Hour"),
-            item("thread.snooze_tomorrow", "Tomorrow Morning"),
-            item("thread.snooze_week", "Next Week"),
-        ],
-    ),
     key("thread.settle", "Settle Thread", "CmdOrCtrl+Shift+E"),
     item("thread.archive", "Archive Thread"),
     item("thread.mark_read", "Mark as Read"),
 ];
 
 const GIT: &[Entry] = &[
-    key("git.refresh", "Refresh Diff", "CmdOrCtrl+R"),
-    Sub(
-        "Diff Scope",
-        &[
-            item("git.scope_uncommitted", "Uncommitted Changes"),
-            item("git.scope_branch", "Branch vs Base"),
-            item("git.scope_last_turn", "Last Turn"),
-        ],
-    ),
-    Separator,
-    key("git.commit", "Commit Changes…", "CmdOrCtrl+Shift+C"),
-    key("git.push", "Push Branch…", "CmdOrCtrl+Shift+P"),
-    item("git.pull_request", "Create Pull Request…"),
-    Separator,
-    Sub(
-        "Worktrees",
-        &[
-            item("git.worktree_new", "New Worktree for Current Project…"),
-            item("git.worktrees", "List / Clean Up Worktrees…"),
-        ],
-    ),
-    Sub(
-        "Checkpoints",
-        &[
-            // The drawer item of the View menu holds Shift+Cmd+H.
-            item("git.checkpoints", "View Turn Checkpoints"),
-            item("git.checkpoint_restore_last", "Restore Last Checkpoint…"),
-        ],
-    ),
+    // The drawer item of the View menu holds Shift+Cmd+H.
+    item("git.checkpoints", "View Turn Checkpoints"),
 ];
 
 // macOS adds Bring All to Front and the list of windows to the menu that
 // `build` marks as the Window menu.
 const WINDOW: &[Entry] = &[native(Native::Minimize), native(Native::Zoom)];
 
-const HELP: &[Entry] = &[
-    key("help.shortcuts", "Keyboard Shortcuts", "CmdOrCtrl+Shift+/"),
-    item("help.docs", "Helyx Documentation"),
-    item("help.server_logs", "View Server Logs"),
-    item("help.diagnostics", "Copy Diagnostics Info"),
-];
+const HELP: &[Entry] = &[key(
+    "help.shortcuts",
+    "Keyboard Shortcuts",
+    "CmdOrCtrl+Shift+/",
+)];
 
 /// The menus of the bar, in order.
 const MENUS: &[(&str, &[Entry])] = &[

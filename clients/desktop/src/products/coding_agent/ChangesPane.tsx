@@ -139,12 +139,14 @@ export function ChangesPane({ api, arg }: InspectorDetailProps) {
                   <Icon name="chevR" small className="chev" />
                   <span className="st">{STATUS_LETTER[f.status]}</span>
                   <span className="p"><bdi>{f.path}</bdi></span>
-                  <span className="c"><DiffCount added={f.added} removed={f.removed} /></span>
+                  {f.added !== null && f.removed !== null && (
+                    <span className="c"><DiffCount added={f.added} removed={f.removed} /></span>
+                  )}
                 </button>
               </div>
               {shown &&
                 (f.hunks.length > 0 ? (
-                  <DiffLines path={f.path} hunks={f.hunks} onCite={api.cite} cited={api.cited} />
+                  <DiffLines path={f.path} hunks={f.hunks} onCite={api.cite} cited={api.cited} cut={f.cut} />
                 ) : (
                   <div className="mp-empty">
                     {f.status === "untracked"

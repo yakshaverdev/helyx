@@ -26,6 +26,7 @@ import { Frame } from "../shell/Shell";
 import { Sidebar } from "../shell/Sidebar";
 import { ThemePreviews } from "../shell/ThemePreviews";
 import { Titlebar } from "../shell/Titlebar";
+import { UiBlockView } from "../shell/Transcript";
 import { Usage } from "../shell/Usage";
 import { keys } from "../shell/ui";
 import { NOW, state, thread, view } from "./fixtures";
@@ -581,6 +582,37 @@ describe("Usage and notices", () => {
     lacksAll(filtered, ["/btw"]);
     const closed = composer({ draft: "/ship ", commands });
     lacksAll(closed, ['role="listbox"']);
+  });
+
+  it("renders cut diff markers and falls back to block text when hunks or counts are absent", () => {
+    const cutHtml = render(
+      <UiBlockView
+        block={{
+          kind: "diff",
+          text: "--- a/a.ex\n+++ b/a.ex\n@@ -1,1 +1,1 @@\n+x\n",
+          path: "a.ex",
+          added: 80,
+          removed: 0,
+          cut: true,
+          hunks: [{ header: "@@ -1,1 +1,1 @@", old_start: 1, new_start: 1, lines: [{ kind: "added", text: "x", old: null, new: 1 }] }],
+        }}
+      />,
+    );
+    hasAll(cutHtml, ["a.ex", "+80", "[cut]"]);
+
+    const fallbackHtml = render(
+      <UiBlockView
+        block={{
+          kind: "diff",
+          text: "big.ex: 2500 lines written, the diff is not shown over 2000 lines",
+          path: "big.ex",
+          hunks: [],
+          cut: true,
+        }}
+      />,
+    );
+    hasAll(fallbackHtml, ["big.ex: 2500 lines written", "[cut]"]);
+    lacksAll(fallbackHtml, ["+undefined", "undefined"]);
   });
 });
 

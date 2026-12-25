@@ -143,7 +143,9 @@ export const codingAgent: Product = {
         if (!files) return null;
         if (files.length) {
           const shown = files.slice(0, CARD_ROWS).map((f) => ({ path: f.path, added: f.added, removed: f.removed }));
-          return { ...totals(files), card: { kind: "files", files: shown, more: files.length - shown.length, action: "Review changes" } };
+          const known = files.every((f) => f.added !== null && f.removed !== null);
+          const head = known ? totals(files) : { text: filesChanged(files.length) };
+          return { ...head, card: { kind: "files", files: shown, more: files.length - shown.length, action: "Review changes" } };
         }
         // A thread that changed files before still has a branch to look at.
         return api.turns.some((t) => turnFiles(t).length > 0) ? { text: "Clean" } : null;
