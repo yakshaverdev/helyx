@@ -10,7 +10,6 @@ use crate::frame::Subscribed;
 use crate::json::{Json, object as obj};
 use crate::message::{Ask, Block, Message, Queue, Role};
 use crate::seq::Seq;
-use crate::ui_block::Shown;
 use crate::usage::{Context, Totals, compacted, context};
 
 /// The client acks each event whose `seq` is a multiple of this, as the TUI
@@ -53,10 +52,6 @@ pub struct State {
     pub partial: Option<Message>,
     /// The notices and turn errors, for a person, oldest first.
     pub notices: Vec<String>,
-    /// The UI blocks that the session shows, in the order of the first of
-    /// each pair of call id and key; the server holds at most 72 in a turn
-    /// (`docs/features/ui-blocks.md`).
-    pub ui_blocks: Vec<Shown>,
     /// The usage totals over every message of the transcript.
     pub usage: Totals,
     /// The context estimate of the session, `None` before the first usage
@@ -110,7 +105,6 @@ impl State {
                     more: snapshot.older > 0,
                     partial: snapshot.turn.and_then(|turn| turn.partial),
                     notices: Vec::new(),
-                    ui_blocks: snapshot.ui_blocks,
                     usage: snapshot.usage,
                     context: snapshot.context,
                 };
@@ -169,15 +163,12 @@ impl State {
                 }
                 Role::User => self.record(message),
             },
-            // The result of a call drops the blocks of its call id.
             EventData::ToolExecutionEnd(message) => {
-                self.ui_blocks.retain(|b| b.call_id != message.tool_call_id);
                 self.record(message);
             }
             EventData::TurnEnd(outcome) => {
                 self.running = false;
                 self.partial = None;
-                self.ui_blocks.clear();
                 if let TurnOutcome::Error(text) = &outcome {
                     self.push_notice(text.clone());
                 }
@@ -192,14 +183,6 @@ impl State {
             // stay, as in the session.
             EventData::Compaction { tokens_after } => {
                 self.context = compacted(self.context.take(), tokens_after);
-            }
-            // A block of the same call id and key replaces it in its place.
-            EventData::UiBlock(shown) => {
-                let same = |b: &Shown| b.call_id == shown.call_id && b.key == shown.key;
-                match self.ui_blocks.iter_mut().find(|b| same(b)) {
-                    Some(old) => *old = shown,
-                    None => self.ui_blocks.push(shown),
-                }
             }
             EventData::QueueDropped(_)
             | EventData::SteerUnconfirmed(_)

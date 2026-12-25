@@ -28,8 +28,7 @@ defmodule Helyx.Session.Server.Wait do
           running:
             %{
               data: map(),
-              started_ms: integer(),
-              ui_blocks: [Helyx.Session.Server.UIBlocks.entry()]
+              started_ms: integer()
             }
             | nil,
           settle: {:due, Helyx.Hook.settle(), map()} | :revoke | reference() | nil,
@@ -76,9 +75,7 @@ defmodule Helyx.Session.Server.Wait do
 
     wait = if outcome == :aborted, do: interrupt(state, phase, provider), else: %__MODULE__{}
 
-    running =
-      if running?,
-        do: %{data: data, started_ms: turn.started_ms, ui_blocks: state.phase.turn.ui_blocks}
+    running = if running?, do: %{data: data, started_ms: turn.started_ms}
 
     wait = %{
       wait

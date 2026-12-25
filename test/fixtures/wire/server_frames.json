@@ -108,14 +108,70 @@
           "type": "welcome",
           "protocol": 1,
           "extensions": [
-            "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08",
-            "e09", "e10", "e11", "e12", "e13", "e14", "e15", "e16",
-            "e17", "e18", "e19", "e20", "e21", "e22", "e23", "e24",
-            "e25", "e26", "e27", "e28", "e29", "e30", "e31", "e32",
-            "e33", "e34", "e35", "e36", "e37", "e38", "e39", "e40",
-            "e41", "e42", "e43", "e44", "e45", "e46", "e47", "e48",
-            "e49", "e50", "e51", "e52", "e53", "e54", "e55", "e56",
-            "e57", "e58", "e59", "e60", "e61", "e62", "e63", "e64"
+            "e01",
+            "e02",
+            "e03",
+            "e04",
+            "e05",
+            "e06",
+            "e07",
+            "e08",
+            "e09",
+            "e10",
+            "e11",
+            "e12",
+            "e13",
+            "e14",
+            "e15",
+            "e16",
+            "e17",
+            "e18",
+            "e19",
+            "e20",
+            "e21",
+            "e22",
+            "e23",
+            "e24",
+            "e25",
+            "e26",
+            "e27",
+            "e28",
+            "e29",
+            "e30",
+            "e31",
+            "e32",
+            "e33",
+            "e34",
+            "e35",
+            "e36",
+            "e37",
+            "e38",
+            "e39",
+            "e40",
+            "e41",
+            "e42",
+            "e43",
+            "e44",
+            "e45",
+            "e46",
+            "e47",
+            "e48",
+            "e49",
+            "e50",
+            "e51",
+            "e52",
+            "e53",
+            "e54",
+            "e55",
+            "e56",
+            "e57",
+            "e58",
+            "e59",
+            "e60",
+            "e61",
+            "e62",
+            "e63",
+            "e64"
           ]
         }
       ],
@@ -132,14 +188,70 @@
           "type": "welcome",
           "protocol": 1,
           "extensions": [
-            "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08",
-            "e09", "e10", "e11", "e12", "e13", "e14", "e15", "e16",
-            "e17", "e18", "e19", "e20", "e21", "e22", "e23", "e24",
-            "e25", "e26", "e27", "e28", "e29", "e30", "e31", "e32",
-            "e33", "e34", "e35", "e36", "e37", "e38", "e39", "e40",
-            "e41", "e42", "e43", "e44", "e45", "e46", "e47", "e48",
-            "e49", "e50", "e51", "e52", "e53", "e54", "e55", "e56",
-            "e57", "e58", "e59", "e60", "e61", "e62", "e63", "e64",
+            "e01",
+            "e02",
+            "e03",
+            "e04",
+            "e05",
+            "e06",
+            "e07",
+            "e08",
+            "e09",
+            "e10",
+            "e11",
+            "e12",
+            "e13",
+            "e14",
+            "e15",
+            "e16",
+            "e17",
+            "e18",
+            "e19",
+            "e20",
+            "e21",
+            "e22",
+            "e23",
+            "e24",
+            "e25",
+            "e26",
+            "e27",
+            "e28",
+            "e29",
+            "e30",
+            "e31",
+            "e32",
+            "e33",
+            "e34",
+            "e35",
+            "e36",
+            "e37",
+            "e38",
+            "e39",
+            "e40",
+            "e41",
+            "e42",
+            "e43",
+            "e44",
+            "e45",
+            "e46",
+            "e47",
+            "e48",
+            "e49",
+            "e50",
+            "e51",
+            "e52",
+            "e53",
+            "e54",
+            "e55",
+            "e56",
+            "e57",
+            "e58",
+            "e59",
+            "e60",
+            "e61",
+            "e62",
+            "e63",
+            "e64",
             "e65"
           ]
         }
@@ -329,7 +441,6 @@
                 }
               }
             ],
-            "ui_blocks": [],
             "activated": [
               "fs__read"
             ]
@@ -373,7 +484,6 @@
             },
             "context": null,
             "asks": [],
-            "ui_blocks": [],
             "activated": []
           }
         }
@@ -420,105 +530,6 @@
       }
     },
     {
-      "name": "subscribe: a snapshot with the UI blocks of a call and of the turn",
-      "op": "subscribe",
-      "expect": "valid",
-      "frame": {
-        "type": "res",
-        "id": "1",
-        "ok": true,
-        "result": {
-          "sub": "0",
-          "snapshot": {
-            "older": 0,
-            "instance_id": "i1",
-            "seq": 3,
-            "model": "fake/echo",
-            "persisting": true,
-            "messages": [
-              {
-                "id": "u1",
-                "role": "user",
-                "content": [
-                  {
-                    "type": "text",
-                    "text": "hi"
-                  }
-                ],
-                "origin": {
-                  "kind": "user",
-                  "id": null
-                }
-              },
-              {
-                "id": "a1",
-                "role": "assistant",
-                "content": [
-                  {
-                    "type": "tool_call",
-                    "id": "c1",
-                    "name": "bash",
-                    "arguments": {}
-                  }
-                ],
-                "stop_reason": "tool_use"
-              }
-            ],
-            "turn": {
-              "id": "t1",
-              "partial": null,
-              "elapsed_ms": 10
-            },
-            "queue": {
-              "steers": 0,
-              "follow_ups": 0,
-              "running": 0,
-              "held": 0,
-              "waiting": 0
-            },
-            "usage": {
-              "input": 0,
-              "output": 0,
-              "cache_read": 0,
-              "cache_write": 0,
-              "cost": null,
-              "unknown": false,
-              "list": false
-            },
-            "context": null,
-            "asks": [],
-            "ui_blocks": [
-              {
-                "call_id": "c1",
-                "key": "p",
-                "block": {
-                  "kind": "progress",
-                  "text": "1 of 3",
-                  "done": 1,
-                  "of": 3
-                }
-              },
-              {
-                "call_id": null,
-                "key": "plan",
-                "block": {
-                  "kind": "future_kind",
-                  "text": "a plan",
-                  "cut": true,
-                  "x": [
-                    {
-                      "y": null
-                    }
-                  ]
-                }
-              }
-            ],
-            "activated": []
-          }
-        }
-      }
-    },
-    {
       "name": "subscribe: a snapshot with no activated",
       "op": "subscribe",
       "expect": "broken",
@@ -553,8 +564,7 @@
               "list": false
             },
             "context": null,
-            "asks": [],
-            "ui_blocks": []
+            "asks": []
           }
         }
       }
@@ -595,101 +605,9 @@
             },
             "context": null,
             "asks": [],
-            "ui_blocks": [],
             "activated": [
               7
             ]
-          }
-        }
-      }
-    },
-    {
-      "name": "subscribe: a snapshot with no ui_blocks",
-      "op": "subscribe",
-      "expect": "broken",
-      "frame": {
-        "type": "res",
-        "id": "1",
-        "ok": true,
-        "result": {
-          "sub": "0",
-          "snapshot": {
-            "older": 0,
-            "instance_id": "i1",
-            "seq": 0,
-            "model": "fake/echo",
-            "persisting": true,
-            "messages": [],
-            "turn": null,
-            "queue": {
-              "steers": 0,
-              "follow_ups": 0,
-              "running": 0,
-              "held": 0,
-              "waiting": 0
-            },
-            "usage": {
-              "input": 0,
-              "output": 0,
-              "cache_read": 0,
-              "cache_write": 0,
-              "cost": null,
-              "unknown": false,
-              "list": false
-            },
-            "context": null,
-            "asks": [],
-            "activated": []
-          }
-        }
-      }
-    },
-    {
-      "name": "subscribe: a snapshot whose UI block has no key",
-      "op": "subscribe",
-      "expect": "broken",
-      "frame": {
-        "type": "res",
-        "id": "1",
-        "ok": true,
-        "result": {
-          "sub": "0",
-          "snapshot": {
-            "older": 0,
-            "instance_id": "i1",
-            "seq": 0,
-            "model": "fake/echo",
-            "persisting": true,
-            "messages": [],
-            "turn": null,
-            "queue": {
-              "steers": 0,
-              "follow_ups": 0,
-              "running": 0,
-              "held": 0,
-              "waiting": 0
-            },
-            "usage": {
-              "input": 0,
-              "output": 0,
-              "cache_read": 0,
-              "cache_write": 0,
-              "cost": null,
-              "unknown": false,
-              "list": false
-            },
-            "context": null,
-            "asks": [],
-            "ui_blocks": [
-              {
-                "call_id": null,
-                "block": {
-                  "kind": "progress",
-                  "text": "1 of 3"
-                }
-              }
-            ],
-            "activated": []
           }
         }
       }
@@ -6457,202 +6375,6 @@
                   "of": 3
                 }
               ]
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block of a call",
-      "expect": "valid",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "call_id": "c1",
-            "key": "p",
-            "block": {
-              "kind": "progress",
-              "text": "1 of 3",
-              "done": 1,
-              "of": 3
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block of the turn, of a kind that the client does not know",
-      "expect": "valid",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "call_id": null,
-            "key": "plan",
-            "block": {
-              "kind": "future_kind",
-              "text": "a plan",
-              "nested": {
-                "a": [
-                  1,
-                  2.5,
-                  true,
-                  null,
-                  "s"
-                ]
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block: no call_id key",
-      "expect": "broken",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "key": "p",
-            "block": {
-              "kind": "progress",
-              "text": "1 of 3",
-              "done": 1,
-              "of": 3
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block: an empty key",
-      "expect": "broken",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "call_id": "c1",
-            "key": "",
-            "block": {
-              "kind": "progress",
-              "text": "1 of 3",
-              "done": 1,
-              "of": 3
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block: a block that is not an object",
-      "expect": "broken",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "call_id": "c1",
-            "key": "p",
-            "block": "1 of 3"
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block: a kind that is not a string",
-      "expect": "broken",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "call_id": "c1",
-            "key": "p",
-            "block": {
-              "kind": 1,
-              "text": "1 of 3"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block: a text that is not a string",
-      "expect": "broken",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "call_id": "c1",
-            "key": "p",
-            "block": {
-              "kind": "progress",
-              "text": null
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "ui_block: a cut that is not a boolean",
-      "expect": "broken",
-      "frame": {
-        "type": "event",
-        "sub": "0",
-        "event": {
-          "type": "ui_block",
-          "session_id": "s1",
-          "instance_id": "i1",
-          "turn_id": "t1",
-          "seq": 1,
-          "data": {
-            "call_id": "c1",
-            "key": "p",
-            "block": {
-              "kind": "progress",
-              "text": "1 of 3",
-              "cut": "yes"
             }
           }
         }

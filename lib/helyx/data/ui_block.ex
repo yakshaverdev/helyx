@@ -17,10 +17,7 @@ defmodule Helyx.UIBlock do
   @max_bytes Message.max_result_bytes()
   @max_depth 64
   @max_result_blocks 8
-  @max_keys 8
-  @max_turn_blocks 72
   @max_kind_bytes 64
-  @max_key_bytes 64
   @escaped Enum.map([?", ?\\ | Enum.to_list(0..31)], &<<&1>>)
   @short [?", ?\\, ?\b, ?\f, ?\n, ?\r, ?\t]
   @cut_marker "\n[… cut …]\n"
@@ -32,14 +29,6 @@ defmodule Helyx.UIBlock do
   @doc "The most UI blocks of one tool result."
   @spec max_result_blocks() :: pos_integer()
   def max_result_blocks, do: @max_result_blocks
-
-  @doc "The most keys of `:ui_block` events for one call id, or for nil in one turn."
-  @spec max_keys() :: pos_integer()
-  def max_keys, do: @max_keys
-
-  @doc "The most blocks of `:ui_block` events that one turn holds at once."
-  @spec max_turn_blocks() :: pos_integer()
-  def max_turn_blocks, do: @max_turn_blocks
 
   @doc """
   Checks the UI blocks of a tool result: a proper list of at most
@@ -92,11 +81,6 @@ defmodule Helyx.UIBlock do
   end
 
   def envelope?(_map), do: false
-
-  @doc "Whether `value` is a key of a `:ui_block` event: valid UTF-8 of 1 to #{@max_key_bytes} bytes."
-  @spec key?(term()) :: boolean()
-  def key?(value),
-    do: is_binary(value) and byte_size(value) in 1..@max_key_bytes and String.valid?(value)
 
   defp kind?(kind) when is_binary(kind) and byte_size(kind) in 1..@max_kind_bytes,
     do: kind |> :binary.bin_to_list() |> Enum.all?(&(&1 in ?a..?z or &1 in ?0..?9 or &1 == ?_))

@@ -1,34 +1,11 @@
 //! Typed UI block envelope checks (`docs/features/ui-blocks.md`).
 
-use crate::check::{Broken, Checked, field, object, string, string_or_null};
+use crate::check::{Broken, Checked, object, string};
 use crate::json::Json;
 
 pub const MAX_BYTES: usize = 65_536;
 pub const MAX_RESULT_BLOCKS: usize = 8;
 const MAX_NAME_BYTES: usize = 64;
-
-/// A block shown by a session, from a snapshot or a `ui_block` event.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Shown {
-    pub call_id: Option<String>,
-    pub key: String,
-    pub block: Json,
-}
-
-impl Shown {
-    pub fn parse(value: &Json) -> Checked<Shown> {
-        let map = object(value, "ui block")?;
-        let key = string(map, "key", "ui block key")?;
-        if key.is_empty() || key.len() > MAX_NAME_BYTES {
-            return Err(Broken("ui block key"));
-        }
-        Ok(Shown {
-            call_id: string_or_null(map, "call_id", "ui block")?.map(str::to_owned),
-            key: key.to_owned(),
-            block: block(field(map, "block", "ui block")?)?.clone(),
-        })
-    }
-}
 
 pub fn block(value: &Json) -> Checked<&Json> {
     envelope(value)?;

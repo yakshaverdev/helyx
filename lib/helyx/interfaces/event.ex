@@ -30,9 +30,6 @@ defmodule Helyx.Event do
     * `:ask` – `%{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map}`
     * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`, and
       `actor: Helyx.Message.actor()` when the answer named one
-    * `:ui_block` – `%{call_id: String.t() | nil, key: String.t(), block: Helyx.UIBlock.t()}`,
-      not in the transcript; a later block with the same call id and key replaces it
-      (`docs/features/ui-blocks.md`)
 
   The `error` of a failed turn is text for a person: Core writes it from the
   reason, valid UTF-8 of at most 4000 bytes, and logs the reason (ADR 0006 §2).
@@ -58,7 +55,6 @@ defmodule Helyx.Event do
           | :notice
           | :ask
           | :ask_end
-          | :ui_block
 
   @types [
     :turn_start,
@@ -76,8 +72,7 @@ defmodule Helyx.Event do
     :compaction,
     :notice,
     :ask,
-    :ask_end,
-    :ui_block
+    :ask_end
   ]
 
   @doc """

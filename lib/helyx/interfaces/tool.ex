@@ -209,42 +209,6 @@ defmodule Helyx.Tool do
   def ask(request), do: Helyx.Session.Ask.ask(:tool, request)
 
   @doc """
-  Shows a UI block during the calling tool call: the session emits it in a
-  `:ui_block` event with the call id and `key`, valid UTF-8 of 1 to 64
-  bytes. A later block with the same key replaces it; a client drops the
-  blocks of the call at its result. One block over the bound is cut. Returns
-  `:ok`; `{:error, :not_running}` when the caller is not the call's own Task
-  of a running call of the current turn, or when the call's result is
-  already in the transcript; `{:error, :too_many_blocks}` for a new block
-  when the turn holds #{Helyx.UIBlock.max_turn_blocks()} blocks. Raises on a bad key or block, on a new key
-  past #{Helyx.UIBlock.max_keys()} for the call, and outside a tool call
-  (`docs/features/ui-blocks.md`).
-  """
-  @spec show(String.t(), Helyx.UIBlock.t()) :: :ok | {:error, :not_running | :too_many_blocks}
-  def show(key, block) do
-    %{core: core, session_id: id, call_id: call_id} = context()
-
-    if not Helyx.UIBlock.key?(key),
-      do: raise(ArgumentError, "a UI block key is valid UTF-8 of 1 to 64 bytes")
-
-    block =
-      case Helyx.UIBlock.check(block) do
-        {:ok, block} -> block
-        :error -> raise ArgumentError, "show/2 needs a UI block"
-      end
-
-    request = {:ui_block, call_id, key, block}
-
-    case GenServer.call(Helyx.Session.Server.via(core, id), request, :infinity) do
-      :too_many ->
-        raise ArgumentError, "a call shows at most #{Helyx.UIBlock.max_keys()} UI blocks"
-
-      reply ->
-        reply
-    end
-  end
-
-  @doc """
   Returns the messages of the session of the calling Task of the hands as
   the session holds them: from the first message that its stored summary
   keeps (`Helyx.Summary.kept/2`), or all of them. The result of an earlier

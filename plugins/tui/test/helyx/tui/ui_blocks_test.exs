@@ -1,12 +1,11 @@
 defmodule Helyx.TUI.UIBlocksTest do
-  # UI blocks in the TUI: `:ui_block` folding, placement and result rendering,
-  # fallback text for unknown asks, and form field validation bounds.
+  # UI blocks in the TUI: tool result rendering, fallback text for unknown asks,
+  # and form field validation bounds.
   use ExUnit.Case, async: true
 
   alias ExRatatui.Layout.Rect
   alias Helyx.{Event, Message}
   alias Helyx.Message.ToolCall
-  alias Helyx.Session.{Snapshot, Totals}
   alias Helyx.TUI.{Question, ViewModel}
 
   import Helyx.Test.TUIRender, only: [texts: 1, texts: 2, view_model: 1]
@@ -39,86 +38,12 @@ defmodule Helyx.TUI.UIBlocksTest do
   defp calls(ids), do: {:message_end, %{message: %{@asst | content: Enum.map(ids, &call/1)}}}
   defp block(text, fields \\ %{}), do: Map.merge(%{"kind" => "progress", "text" => text}, fields)
 
-  defp shown(call_id, key, text, fields \\ %{}),
-    do: {:ui_block, %{call_id: call_id, key: key, block: block(text, fields)}}
-
-  defp result(id, text, blocks \\ []) do
+  defp result(id, text, blocks) do
     msg = %{Message.tool_result(call(id), {:ok, text}) | ui_blocks: blocks}
     {:tool_execution_end, %{message: msg}}
   end
 
-  defp keys(vm),
-    do: for(%{call_id: id, key: key, block: b} <- vm.ui_blocks, do: {id, key, b["text"]})
-
-  describe "ui_block fold and render" do
-    test "ui_blocks replace in place, drop on call or turn end, and load from snapshot" do
-      vm =
-        fold([
-          {:turn_start, %{}},
-          calls(["c1", "c2"]),
-          shown("c1", "a", "a 1"),
-          shown(nil, "a", "turn a"),
-          shown("c1", "b", "b 1"),
-          shown("c1", "a", "a 2"),
-          shown("c2", "a", "two")
-        ])
-
-      assert keys(vm) == [
-               {"c1", "a", "a 2"},
-               {nil, "a", "turn a"},
-               {"c1", "b", "b 1"},
-               {"c2", "a", "two"}
-             ]
-
-      vm = fold(vm, [result("c1", "done")])
-      assert keys(vm) == [{nil, "a", "turn a"}, {"c2", "a", "two"}]
-      assert fold(vm, [{:turn_end, %{outcome: :done}}]).ui_blocks == []
-
-      data = %{call_id: nil, key: "k", block: block("from the snapshot")}
-
-      snapshot = %Snapshot{
-        instance_id: "i",
-        seq: 0,
-        messages: [],
-        turn: %{id: "t", partial: nil, elapsed_ms: 0},
-        model: "fake/m",
-        queue: %{steers: 0, follow_ups: 0, running: 0, held: 0, waiting: 0},
-        persisting: true,
-        usage: %Totals{},
-        context: nil,
-        ui_blocks: [data]
-      }
-
-      vm = ViewModel.from_snapshot(snapshot)
-      assert vm.ui_blocks == [data] and texts(vm) == ["  ▪ from the snapshot"]
-    end
-
-    test "live blocks place under open cells, streaming calls, or turn end" do
-      vm =
-        fold([
-          {:turn_start, %{}},
-          calls(["c1"]),
-          shown(nil, "t", "turn line"),
-          shown("c1", "p", "50%", %{"cut" => true})
-        ])
-
-      assert texts(vm) == ["⚙ bash", "… awaiting result", "  ▪ 50%", "    [cut]", "  ▪ turn line"]
-
-      early = [{:turn_start, %{}}, shown("c1", "p", "early")]
-      assert texts(fold(early)) == ["  ▪ early"]
-      assert texts(fold(early ++ [calls(["c1"])])) == ["⚙ bash", "… awaiting result", "  ▪ early"]
-
-      streamed =
-        fold([
-          {:turn_start, %{}},
-          {:message_start, %{message: %Message{role: :assistant, content: []}}},
-          {:message_update, %{tool_call: call("c9")}},
-          shown("c9", "p", "streamed")
-        ])
-
-      assert texts(streamed) == ["⚙ bash", "… awaiting result", "  ▪ streamed"]
-    end
-
+  describe "tool result UI blocks" do
     test "result blocks truncate, expand, mark cut, sanitize escapes, and wrap" do
       long = Enum.map_join(1..6, "\n", &"line #{&1}")
       blocks = [block("short"), %{"kind" => "table", "text" => long, "cut" => true, "rows" => []}]
@@ -169,6 +94,20 @@ defmodule Helyx.TUI.UIBlocksTest do
       assert texts(vm) == ["⚙ bash", "… awaiting result", "  ▪ allow rm?"]
       vm = fold(vm, [{:ask_end, %{ask_id: "u", outcome: :ended}}])
       assert texts(vm) == ["⚙ bash", "… awaiting result"]
+
+      # Unknown ask places under a streaming call or at the end of the turn when no cell exists.
+      stream_vm =
+        fold([
+          {:turn_start, %{}},
+          {:message_start, %{message: @asst}},
+          {:message_update, %{tool_call: call("c1")}},
+          {:ask, unknown}
+        ])
+
+      assert texts(stream_vm) == ["⚙ bash", "… awaiting result", "  ▪ allow rm?"]
+
+      turn_vm = fold([{:turn_start, %{}}, {:ask, unknown}])
+      assert texts(turn_vm) == ["  ▪ allow rm?"]
     end
 
     test "out-of-bounds forms fail closed with or without kind" do

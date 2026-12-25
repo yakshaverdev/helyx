@@ -3,7 +3,7 @@ defmodule Helyx.Session.Server.Events do
 
   alias Helyx.{Event, ModelRef}
   alias Helyx.Session.{History, Queue, Ring, Snapshot, Totals, Turn}
-  alias Helyx.Session.Server.{Asks, Feed, Flow, IdleStop, State, UIBlocks, Wait}
+  alias Helyx.Session.Server.{Asks, Feed, Flow, IdleStop, State, Wait}
 
   @credits 16_384
   def credits, do: @credits
@@ -70,7 +70,6 @@ defmodule Helyx.Session.Server.Events do
       usage: usage,
       context: context,
       asks: Asks.snapshot(state),
-      ui_blocks: UIBlocks.snapshot(state),
       activated: state.registry.activated
     }
   end

@@ -124,7 +124,7 @@ Under a Hub, the `hub.*` operations and their errors are in `docs/features/hub.m
 - A `records` full list holds the rows that the live frames would send: a session of another user's in-flight start (a pending start) is in neither, and the owner learns it when the start's result names the owner.
 - `saved_session` is `{id, cwd, model, mtime, prompt}`: `mtime` in POSIX seconds, `model` from the session metadata, `prompt` the first user text (`docs/features/session-list.md`). A client cleans them before it shows them.
 - An `ask` event is a tool call that waits for a user: a client that subscribed with `answers: true` shows `request` and sends `answer` with its `ask_id`. The session makes the id, a new random id for each ask; one call can ask more than once, and each ask has its own id. The `request` and the `answer` of the bundled `question` tool are in `docs/features/question-tool.md`. A `request` with the key `kind` is an input UI block (`docs/features/ui-blocks.md`): it has the envelope of a UI block (`kind`, `text`, and `cut` when present), and one with `kind` and another envelope is a contract break. A client picks the renderer of an ask by its `kind`, and by the tool name for a request with no `kind`. A client that does not know the kind, or cannot read its fields, shows its `text` and gives no answer; the ask stays open for another client. `ask_end` ends the ask for every client: `answered` when an answer went to the call, `ended` when the call or the turn ended first. The snapshot `asks` holds the asks that wait, oldest first.
-- A UI block (ADR 0011, `docs/features/ui-blocks.md`) is a JSON object that a client shows: its `kind`, its fallback `text`, `cut` when it was cut, and the fields of its kind, each at most 65,536 bytes of JSON with integers of at most 100 digits. It comes in two carriers. A tool result `message` has `ui_blocks`, at most 8 blocks, left out when it has none; a client that joins later gets them with the message. A `ui_block` event shows a block during a running call (`call_id`) or a turn (`call_id` null): a later one with the same `call_id` and `key` replaces it in place, and the others show side by side. A client drops the blocks of a call at its `tool_execution_end` and every block at `turn_end`; they are not in the transcript. The snapshot `ui_blocks` holds the newest block of each `call_id` and `key` of the running turn, in the order of the first event of each pair, as the data of its event.
+- A UI block (ADR 0011, `docs/features/ui-blocks.md`) is a JSON object that a client shows: its `kind`, its fallback `text`, `cut` when it was cut, and the fields of its kind, each at most 65,536 bytes of JSON with integers of at most 100 digits. A tool result `message` carries `ui_blocks`, at most 8 blocks, left out when it has none; a client that joins later gets them with the message.
 - `start_failed` is any other start error of ADR 0006 §2, a lock that another OS process holds too. Its `text` is `Helyx.Reason.text/1` of the term; the log gets the term.
 - `bad_params` is a missing key, a key of the wrong type, a value out of its range, or a key that the operation does not name. The server checks every param at its entry.
 
@@ -386,9 +386,8 @@ snapshot = {instance_id: string, seq: int, messages: [message], older: int,
             turn: turn | null, model: string, queue: queue, persisting: bool,
             permission_mode?: permission_mode, interaction_mode?: interaction_mode,
             usage: totals, context: context | null, asks: [ask],
-            ui_blocks: [shown_block], activated: [string]}
+            activated: [string]}
 ask      = {ask_id: string, call_id: string, tool: string, request: object}
-shown_block = {call_id: string | null, key: string, block: ui_block}
 turn     = {id: string, partial: message | null, elapsed_ms: int}
 queue    = {steers: int, follow_ups: int, running: int, held: int, waiting: int}
 totals   = {input: int, output: int, cache_read: int, cache_write: int,
@@ -400,7 +399,7 @@ event = {type: event_type, session_id: string, instance_id: string,
 event_type = "turn_start" | "message_start" | "message_update" | "message_end"
            | "tool_execution_end" | "turn_end" | "queue_update" | "queue_dropped"
            | "model_change" | "resume_id" | "steer_unconfirmed" | "compaction"
-           | "notice" | "ask" | "ask_end" | "ui_block" | "tools_change"
+           | "notice" | "ask" | "ask_end" | "tools_change"
 data.turn_start         = {origin?: "provider" | "compaction"}
 data.message_start      = {message: message}
 data.message_update     = {text_delta: string} | {thinking_delta: string}
@@ -419,7 +418,6 @@ data.compaction         = {trigger: "manual" | "auto", tokens_before: int | null
 data.notice             = {text: string}
 data.ask                = ask
 data.ask_end            = {ask_id: string, outcome: "answered" | "ended", actor?: actor}
-data.ui_block           = shown_block
 data.tools_change       = {activated: [string]}
 
 message = {id: string, role: "user" | "assistant" | "tool_result",
@@ -593,7 +591,7 @@ What this doc does not pin down for an implementation that does not run on the B
 | `queue_dropped` | 64 messages (32 steers, 32 follow-ups, `lib/helyx/session/queue.ex`, `@limit`), each of one text of at most 4 MiB (#672). It reaches only the subscribers that are connected when the session emits it; a client that connects later gets a tail snapshot, which does not hold the texts | sent as one WebSocket text message (up to `server_frame_bytes`) | Core |
 | `answer` | a JSON object, else `bad_params`; 16,384 bytes of JSON of valid UTF-8 and at most 64 container levels, checked in the connection before the worker | `res` with `invalid_answer`; an answer whose frame is also over the decode bounds closes with `4400` | Core (`Helyx.Session.check_answer/1`) |
 | `request` of an `ask` | 65,536 bytes of JSON | the tool call fails | Core (`Helyx.Tool.ask/1`) |
-| a UI block, in `ui_blocks` of a message and in a `ui_block` event | 65,536 bytes of JSON, at most 64 container levels, and integers of at most 100 digits; at most 8 blocks in a tool result, 8 keys of `ui_block` for one call and for `call_id` null in one turn, and 72 blocks of `ui_block` events that a turn holds, so at most 72 in the snapshot `ui_blocks` (`docs/features/ui-blocks.md`) | Core cuts a block over the byte bound to `{kind, text, cut: true}` and refuses any other break at its carrier, so a client never gets one: for a client it is a contract break | Core (`Helyx.UIBlock.check/1`) |
+| a UI block, in `ui_blocks` of a tool result message | 65,536 bytes of JSON, at most 64 container levels, and integers of at most 100 digits; at most 8 blocks in a tool result (`docs/features/ui-blocks.md`) | Core cuts a block over the byte bound to `{kind, text, cut: true}` and refuses any other break at its carrier, so a client never gets one: for a client it is a contract break | Core (`Helyx.UIBlock.check/1`) |
 | request `id` | 1 to 64 bytes | `bad_params`; with no readable `id`, close `4400` | transport |
 | `sessions.saved` page | 1 to 256 items, default 50 | `bad_params` | Core (`Helyx.Sessions.list_saved/2`) |
 | `effort` of `start` and `set_model` | 1 to 32 bytes of `a`-`z`, `0`-`9`, `_`, and `-` (`effort_bytes`) | `bad_params` | transport; Core takes 1 to 32 bytes of UTF-8, else `invalid_mode` |

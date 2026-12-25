@@ -16,7 +16,7 @@ defmodule Helyx.Transport.WebSocket.WireTest do
     "count" => -7
   }
   @snapshot_schema ~w(instance_id seq messages older turn model queue persisting
-                      usage context asks ui_blocks activated)
+                      usage context asks activated)
   @snapshot %Snapshot{
     instance_id: "i1",
     seq: 3,
@@ -43,7 +43,7 @@ defmodule Helyx.Transport.WebSocket.WireTest do
     decoded
   end
 
-  test "encodes ui_blocks on tool results/events and preserves the 101-digit Core boundary" do
+  test "encodes ui_blocks on tool results and preserves the 101-digit Core boundary" do
     result = %{Message.tool_result(@call, {:ok, "ok"}) | id: "r1"}
     blocks = [@block, %{"kind" => "x", "text" => ""}]
 
@@ -55,34 +55,22 @@ defmodule Helyx.Transport.WebSocket.WireTest do
     refute Map.has_key?(Wire.value(result), "ui_blocks")
     refute Map.has_key?(Wire.value(Message.user("hi", %{kind: :user, id: nil})), "ui_blocks")
 
-    for call_id <- ["c1", nil] do
-      expected = %{"call_id" => call_id, "key" => "plan", "block" => @block}
-      encoded = Wire.event(event(:ui_block, %{call_id: call_id, key: "plan", block: @block}))
-      assert encoded["type"] == "ui_block"
-      assert encoded["data"] == expected
-      assert wire(encoded)["data"] == expected
-    end
-
     # Core refuses 101-digit integers (ADR 0011 §2); Wire writes values verbatim.
     big = Integer.pow(10, 100)
     block = %{"kind" => "progress", "text" => "t", "n" => big}
     assert UIBlock.check(block) == :error
     assert {:ok, _block} = UIBlock.check(%{block | "n" => big - 1})
-    encoded = JSON.encode!(Wire.event(event(:ui_block, %{call_id: nil, key: "k", block: block})))
+
+    encoded =
+      JSON.encode!(
+        Wire.event(event(:tool_execution_end, %{message: %{result | ui_blocks: [block]}}))
+      )
+
     assert encoded =~ ~s("n":#{big})
   end
 
-  test "encodes snapshots with exact schema keys and ordered ui_blocks" do
+  test "encodes snapshots with exact schema keys" do
     empty = Wire.snapshot(@snapshot)
     assert MapSet.new(Map.keys(empty)) == MapSet.new(@snapshot_schema)
-    assert wire(empty)["ui_blocks"] == []
-
-    p = %{"kind" => "progress", "text" => "1 of 3"}
-    shown = [%{call_id: "c1", key: "p", block: @block}, %{call_id: nil, key: "plan", block: p}]
-
-    assert wire(Wire.snapshot(%{@snapshot | ui_blocks: shown}))["ui_blocks"] == [
-             %{"call_id" => "c1", "key" => "p", "block" => @block},
-             %{"call_id" => nil, "key" => "plan", "block" => p}
-           ]
   end
 end

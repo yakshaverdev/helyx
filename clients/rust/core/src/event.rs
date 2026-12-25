@@ -9,7 +9,6 @@ use crate::check::{
 use crate::json::Json;
 use crate::message::{Ask, Block, Message, Queue, Role, parse_tool_call};
 use crate::seq::Seq;
-use crate::ui_block::Shown;
 
 /// What `message_end` says of a turn that did not end well.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +59,6 @@ pub enum EventData {
         ask_id: String,
         answered: bool,
     },
-    UiBlock(Shown),
     /// The activated deferred tool names, in drop order.
     ToolsChange(Vec<String>),
 }
@@ -191,7 +189,6 @@ fn parse_data(kind: &str, data: &Json) -> Checked<Option<EventData>> {
             ask_id: string(data, "ask_id", "ask_end")?.to_owned(),
             answered: one_of(data, "outcome", &["answered", "ended"], "ask_end")? == "answered",
         },
-        "ui_block" => EventData::UiBlock(Shown::parse(data)?),
         "tools_change" => EventData::ToolsChange(strings(data, "activated", "tools_change")?),
         _ => return Ok(None),
     }))

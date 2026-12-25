@@ -34,7 +34,7 @@ defmodule Helyx.Session.Server.Asks do
 
   def started(state, _call_id, pid), do: go(state, pid)
 
-  def caller?(%Turn{} = turn, pid, {kind_name, call_id} = kind) do
+  defp caller?(%Turn{} = turn, pid, {kind_name, call_id} = kind) do
     running? =
       is_map_key(turn.tool_queue.running, call_id) or
         (kind_name == :hook and is_map_key(turn.approval_chains.running, call_id))

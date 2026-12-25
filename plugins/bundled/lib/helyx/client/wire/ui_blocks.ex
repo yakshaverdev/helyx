@@ -11,12 +11,6 @@ defmodule Helyx.Client.Wire.UIBlocks do
 
   def message!(_role, nil), do: []
 
-  def shown!(%{"call_id" => call_id, "key" => key, "block" => block})
-      when is_binary(call_id) or is_nil(call_id) do
-    true = UIBlock.key?(key)
-    %{call_id: call_id, key: key, block: block!(block)}
-  end
-
   def request!(%{"kind" => _kind} = request) do
     true = UIBlock.envelope?(request)
     request

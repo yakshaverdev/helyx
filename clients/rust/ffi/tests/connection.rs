@@ -19,7 +19,7 @@ const LOAD_MARGIN: Duration = Duration::from_secs(10);
 
 const LIVE_RESULT: &str = r#"{"sessions":[{"id":"s1","instance_id":"i1","cwd":"/r","model":"fake/echo","status":"idle"}]}"#;
 
-const SUB_SNAPSHOT: &str = r#"{"sub":"0","snapshot":{"instance_id":"i1","seq":1,"messages":[],"older":0,"turn":null,"model":"fake/echo","queue":{"steers":0,"follow_ups":0,"running":0,"held":0,"waiting":0},"persisting":false,"usage":{"input":0,"output":0,"cache_read":0,"cache_write":0,"cost":null,"unknown":false,"list":false},"context":null,"asks":[],"ui_blocks":[],"activated":[]}}"#;
+const SUB_SNAPSHOT: &str = r#"{"sub":"0","snapshot":{"instance_id":"i1","seq":1,"messages":[],"older":0,"turn":null,"model":"fake/echo","queue":{"steers":0,"follow_ups":0,"running":0,"held":0,"waiting":0},"persisting":false,"usage":{"input":0,"output":0,"cache_read":0,"cache_write":0,"cost":null,"unknown":false,"list":false},"context":null,"asks":[],"activated":[]}}"#;
 
 struct Collect(Mutex<Sender<Snapshot>>);
 

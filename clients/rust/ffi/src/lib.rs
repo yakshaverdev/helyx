@@ -25,6 +25,6 @@ pub use types::{
     DiffScope, FormAnswerItem, FormOption, FormQuestion, GitFile, Inbox, InboxState,
     InteractionMode, LiveSession, Message, ModelInfo, NetError, NewWorktree, OrganizeAction,
     Outcome, ParentKind, PermissionMode, Provider, ProviderReason, Queue, Record, RequestLine,
-    RequestState, Role, Route, Row, SavedSession, SearchHit, SendOutcome, SessionState, Shown,
-    Snapshot, Status, TurnOutcome, Usage, WireReply, Worktree,
+    RequestState, Role, Route, Row, SavedSession, SearchHit, SendOutcome, SessionState, Snapshot,
+    Status, TurnOutcome, Usage, WireReply, Worktree,
 };

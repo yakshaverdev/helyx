@@ -9,8 +9,8 @@ defmodule Helyx.TUI.ViewModel do
   cell, a stop, a notice, or a run of information lines. `reason` and `expanded?` are
   client-local. `streaming` is the open assistant message as a reversed block list, newest first.
   `usage` and `context` are the totals and context state of footer row 2: they start from the
-  snapshot, and each live message adds to them. `asks` and `ui_blocks` reflect the snapshot and
-  live `:ask`/`:ui_block` events.
+  snapshot, and each live message adds to them. `asks` reflects the snapshot and live `:ask`
+  events.
 
   `seq` is the `seq` of the snapshot or of the last event applied: events at or below `seq` are
   ignored. `instance_id` identifies the session instance for reconnect replay.
@@ -18,7 +18,7 @@ defmodule Helyx.TUI.ViewModel do
 
   alias Helyx.{Event, Message}
   alias Helyx.Session.{Snapshot, Totals}
-  alias Helyx.TUI.{CallLine, Footer, ViewModel.Cut, ViewModel.UIBlocks}
+  alias Helyx.TUI.{CallLine, Footer, ViewModel.Cut}
 
   # Initialize `cells` at runtime; an `:array` literal in `defstruct` breaks Dialyzer's opaque type.
   defstruct model: nil,
@@ -34,7 +34,6 @@ defmodule Helyx.TUI.ViewModel do
             usage: %Totals{},
             context: nil,
             asks: [],
-            ui_blocks: [],
             seq: 0
 
   @type tool_cell :: {:tool, Message.ToolCall.t() | nil, String.t(), Message.t() | nil}
@@ -65,7 +64,6 @@ defmodule Helyx.TUI.ViewModel do
           usage: Totals.t(),
           context: Totals.context() | nil,
           asks: [Snapshot.ask()],
-          ui_blocks: [Snapshot.ui_block()],
           seq: non_neg_integer()
         }
 
@@ -87,7 +85,7 @@ defmodule Helyx.TUI.ViewModel do
   defp fold(vm, %Event{type: :turn_start}), do: %{vm | running?: true}
 
   defp fold(vm, %Event{type: :turn_end, data: data}) do
-    vm = %{vm | running?: false, ui_blocks: []}
+    vm = %{vm | running?: false}
 
     case data do
       %{outcome: :done} -> vm
@@ -123,8 +121,8 @@ defmodule Helyx.TUI.ViewModel do
   end
 
   defp fold(vm, %Event{type: :tool_execution_end, data: data}) do
-    %{message: %Message{role: :tool_result, tool_call_id: id} = result} = data
-    add_message(%{vm | ui_blocks: UIBlocks.drop_call(vm.ui_blocks, id)}, result)
+    %{message: %Message{role: :tool_result} = result} = data
+    add_message(vm, result)
   end
 
   defp fold(vm, %Event{type: :queue_update, data: data}), do: %{vm | queue: queue(data)}
@@ -174,9 +172,6 @@ defmodule Helyx.TUI.ViewModel do
     %{vm | asks: Enum.reject(vm.asks, &(&1.ask_id == id))}
   end
 
-  defp fold(vm, %Event{type: :ui_block, data: data}),
-    do: %{vm | ui_blocks: UIBlocks.put(vm.ui_blocks, data)}
-
   defp fold(vm, %Event{}), do: vm
 
   defp queue(%{steers: _, follow_ups: _, running: _, held: _, waiting: _} = counts),
@@ -205,7 +200,6 @@ defmodule Helyx.TUI.ViewModel do
       usage: snapshot.usage,
       context: snapshot.context,
       asks: snapshot.asks,
-      ui_blocks: snapshot.ui_blocks,
       seq: snapshot.seq
     }
 

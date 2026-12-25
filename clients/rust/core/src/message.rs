@@ -7,7 +7,7 @@ use crate::check::{
 };
 use crate::json::Json;
 use crate::seq::Seq;
-use crate::ui_block::{self, MAX_RESULT_BLOCKS, Shown};
+use crate::ui_block::{self, MAX_RESULT_BLOCKS};
 use crate::usage::{Context, Totals, Usage, parse_totals, parse_usage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,8 +209,6 @@ pub struct Snapshot {
     pub queue: Queue,
     pub persisting: bool,
     pub asks: Vec<Ask>,
-    /// The UI blocks that the session shows, in their order.
-    pub ui_blocks: Vec<Shown>,
     /// The activated deferred tool names, in drop order.
     pub activated: Vec<String>,
     /// The usage totals over every message of the transcript.
@@ -271,7 +269,6 @@ impl Snapshot {
             queue: Queue::parse(field(map, "queue", "snapshot queue")?)?,
             persisting: boolean(map, "persisting", "snapshot persisting")?,
             asks: list_of(map, "asks", "snapshot asks", Ask::parse)?,
-            ui_blocks: list_of(map, "ui_blocks", "snapshot ui_blocks", Shown::parse)?,
             activated: strings(map, "activated", "snapshot activated")?,
             usage,
             context,
