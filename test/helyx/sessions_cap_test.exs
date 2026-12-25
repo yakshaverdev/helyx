@@ -11,7 +11,7 @@ defmodule Helyx.SessionsCapTest do
 
   setup :start_core
 
-  defp start_prompted!(core, model, text, opts \\ []) do
+  defp start_prompted!(core, model, text, opts) do
     {:ok, session} = Session.start(core, Keyword.put(opts, :model, model))
     {:ok, _, ref} = Session.subscribe(session)
     :ok = Session.prompt(session, text)
@@ -44,22 +44,5 @@ defmodule Helyx.SessionsCapTest do
     stop_and_refill!(core, saved, ref, "test/ok")
     assert Session.resume(core, sessions_dir: dir, id: saved.id) == {:error, :too_many_sessions}
     assert Session.pid(last)
-  end
-
-  test "the cap counts sessions only: no sync worker of a Memory plugin takes a place" do
-    core = start_core([Helyx.Test.MemoryProvider, Helyx.Test.Memory])
-    Process.register(self(), Helyx.Test.Memory.controller(core))
-
-    {draining, ref} = start_prompted!(core, "mem/echo", "sync_hang")
-    assert_receive {:sync, _, _}
-
-    for _ <- 2..64, do: {:ok, _} = Session.start(core, model: "mem/echo")
-    assert Session.start(core, model: "mem/echo") == {:error, :too_many_sessions}
-
-    stop_and_refill!(core, draining, ref, "mem/echo")
-    assert length(Sessions.list_live(core)) == 64
-    assert DynamicSupervisor.count_children(Helyx.Core.sync_supervisor(core)).active == 65
-
-    ExUnit.CaptureLog.capture_log(fn -> stop_supervised!(core) end)
   end
 end

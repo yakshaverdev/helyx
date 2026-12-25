@@ -190,9 +190,6 @@ defmodule Helyx.Session.Server do
        ),
        do: {:noreply, TurnInactivity.fired(state)}
 
-  defp info({:memory_notice, pid, text}, %State{sync: pid} = state),
-    do: {:noreply, Events.emit(state, nil, :notice, %{text: text})}
-
   defp info({:unsubscribe, pid}, %State{} = state),
     do: {:noreply, Events.unsubscribe(state, pid)}
 

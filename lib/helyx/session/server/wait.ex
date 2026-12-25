@@ -58,7 +58,6 @@ defmodule Helyx.Session.Server.Wait do
         do: state |> Approvals.end_turn(turn) |> ToolRuns.end_turn(turn),
         else: state
 
-    Helyx.Session.Sync.push_turn(state)
     running? = turn.tool_queue.running != %{}
     data = end_data(outcome)
     state = if running?, do: state, else: emit(state, :turn_end, data)

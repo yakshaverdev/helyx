@@ -105,25 +105,6 @@ defmodule Helyx.Session.Hands do
   @spec taken(pid(), String.t()) :: :ok
   def taken(hands, id), do: GenServer.cast(hands, {:taken, id})
 
-  @doc """
-  Removes `disabled` plugin modules from the hands' tool and hook tables and
-  cancels any running tasks (tool calls, hooks, sources, background runs) that
-  belong to them, releasing their handles before replying with cancelled call
-  ids.
-  """
-  @spec disable_plugins(pid(), MapSet.t(module())) :: [String.t()]
-  def disable_plugins(hands, disabled),
-    do: GenServer.call(hands, {:disable_plugins, disabled}, :infinity)
-
-  @doc "Replaces the hands' cached tool and hook maps with the current active tables."
-  @spec sync_plugins(
-          pid(),
-          %{String.t() => module()},
-          %{Helyx.Hook.point() => [{module(), pos_integer()}]}
-        ) :: :ok
-  def sync_plugins(hands, tools, hooks),
-    do: GenServer.call(hands, {:sync_plugins, tools, hooks}, :infinity)
-
   @impl true
   def init(%State{} = state) do
     Process.set_label({__MODULE__, state.session_id || state.core})
@@ -220,87 +201,6 @@ defmodule Helyx.Session.Hands do
     {:stop, :shutdown, state.unconfirmed, state}
   end
 
-  defp call({:disable_plugins, disabled}, _from, state) do
-    tools = Map.reject(state.tools, fn {_name, tool} -> MapSet.member?(disabled, tool) end)
-
-    hooks =
-      for {point, list} <- state.hooks,
-          kept = Enum.reject(list, fn {mod, _ms} -> MapSet.member?(disabled, mod) end),
-          kept != [],
-          into: %{},
-          do: {point, kept}
-
-    direct_refs =
-      for {ref, %Entry{tool: tool}} <- state.tasks,
-          tool != nil and MapSet.member?(disabled, tool),
-          do: ref
-
-    cancelled_calls =
-      for ref <- direct_refs,
-          %Entry{turn_id: turn_id, kind: kind} <- [Map.fetch!(state.tasks, ref)],
-          call_id = call_id_of(kind),
-          call_id != nil,
-          into: MapSet.new(),
-          do: {turn_id, call_id}
-
-    orphan_hook_refs =
-      for {ref, %Entry{turn_id: turn_id, kind: {:hook, call_id, _run}}} <- state.tasks,
-          MapSet.member?(cancelled_calls, {turn_id, call_id}),
-          do: ref
-
-    refs = Enum.uniq(direct_refs ++ orphan_hook_refs)
-    cancelled = for ref <- refs, do: Map.fetch!(state.tasks, ref)
-
-    {_left, state} = End.finish(state, refs, :cancel, state.release_ms, true)
-
-    state =
-      Enum.reduce(cancelled, %{state | tools: tools, hooks: hooks}, fn entry, acc ->
-        notify_disabled(entry, cancelled_calls, acc)
-      end)
-
-    call_ids = for {_turn_id, call_id} <- cancelled_calls, do: call_id
-    {:reply, call_ids, state}
-  end
-
-  defp call({:sync_plugins, tools, hooks}, _from, state) do
-    {:reply, :ok, %{state | tools: tools, hooks: hooks}}
-  end
-
-  defp call_id_of({:call, call_id}), do: call_id
-  defp call_id_of({:placed, call_id, _place}), do: call_id
-  defp call_id_of(_kind), do: nil
-
-  defp notify_disabled(%Entry{kind: {:call, call_id}} = entry, _calls, state),
-    do: answer(state, entry.turn_id, call_id, "tool disabled: plugin is disabled")
-
-  defp notify_disabled(%Entry{kind: {:placed, call_id, _place}} = entry, _calls, state),
-    do: answer(state, entry.turn_id, call_id, "tool disabled: plugin is disabled")
-
-  defp notify_disabled(%Entry{kind: {:hook, call_id, run}} = entry, calls, state) do
-    if not MapSet.member?(calls, {entry.turn_id, call_id}) do
-      GenServer.reply(run.from, {:failed, "the hook plugin is disabled"})
-    end
-
-    state
-  end
-
-  defp notify_disabled(%Entry{kind: {:source, _plugin}, task: task}, _calls, state) do
-    send(state.session, {:source_down, task.pid})
-    state
-  end
-
-  defp notify_disabled(%Entry{kind: :provider} = entry, _calls, state) do
-    send(state.session, Outcome.of(entry, {:error, "the provider plugin is disabled"}))
-    state
-  end
-
-  defp notify_disabled(%Entry{kind: {:run, id}} = entry, _calls, state) do
-    send(state.session, Outcome.of(entry, {:error, "tool disabled: plugin is disabled"}))
-    %{state | background: Background.ended(state.background, {:background, id})}
-  end
-
-  defp notify_disabled(_entry, _calls, state), do: state
-
   defp placed({:call, call_id}, id), do: {:placed, call_id, id}
   defp placed({:placed, call_id, _place}, id), do: {:placed, call_id, id}
 
@@ -315,28 +215,23 @@ defmodule Helyx.Session.Hands do
 
   defp cast({:start_provider, ref, provider, fun}, state) do
     {result, state} =
-      cond do
-        state.unconfirmed != [] ->
-          {{:error, Outcome.refusal()}, state}
+      if state.unconfirmed != [] do
+        {{:error, Outcome.refusal()}, state}
+      else
+        # Arm connect kill inside the Task before running any plugin code.
+        ms = state.connect_ms
 
-        Helyx.Core.plugin_disabled?(state.core, provider) ->
-          {{:error, "the provider plugin is disabled"}, state}
+        body = fn ->
+          {:ok, tref} = :timer.kill_after(ms)
+          fun.(tref)
+        end
 
-        true ->
-          # Arm connect kill inside the Task before running any plugin code.
-          ms = state.connect_ms
+        {task, state} =
+          spawn_task(state, :provider, nil, provider, fn ->
+            Helyx.Reason.task("provider process crashed", body)
+          end)
 
-          body = fn ->
-            {:ok, tref} = :timer.kill_after(ms)
-            fun.(tref)
-          end
-
-          {task, state} =
-            spawn_task(state, :provider, nil, provider, fn ->
-              Helyx.Reason.task("provider process crashed", body)
-            end)
-
-          {{:ok, task.pid}, state}
+        {{:ok, task.pid}, state}
       end
 
     send(state.session, {:provider_start, ref, result})
@@ -384,30 +279,26 @@ defmodule Helyx.Session.Hands do
   end
 
   defp start_tool(state, turn_id, call, tool, context) do
-    if Helyx.Core.plugin_disabled?(state.core, tool) do
-      answer(state, turn_id, call.id, "tool disabled: plugin is disabled")
-    else
-      cwd = state.cwd
-      hooks = state.hooks
+    cwd = state.cwd
+    hooks = state.hooks
 
-      context =
-        Map.merge(context, %{
-          core: state.core,
-          tools: Sources.names(state),
-          source: Sources.pid(state, tool),
-          tool: call.name,
-          call_id: call.id
-        })
+    context =
+      Map.merge(context, %{
+        core: state.core,
+        tools: Sources.names(state),
+        source: Sources.pid(state, tool),
+        tool: call.name,
+        call_id: call.id
+      })
 
-      {_task, state} =
-        spawn_task(state, {:call, call.id}, turn_id, tool, fn ->
-          Process.put(:helyx_call, context)
-          Ask.await_go()
-          Chain.run(tool, call, cwd, turn_id, hooks)
-        end)
+    {_task, state} =
+      spawn_task(state, {:call, call.id}, turn_id, tool, fn ->
+        Process.put(:helyx_call, context)
+        Ask.await_go()
+        Chain.run(tool, call, cwd, turn_id, hooks)
+      end)
 
-      state
-    end
+    state
   end
 
   @doc false

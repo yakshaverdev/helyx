@@ -101,6 +101,6 @@ No new resource. The entry is one more row appended to `session_entries` in `Hel
 
 - A view of the record in the TUI or over the wire (decision 4). No ticket yet; the owner decides.
 - The tools of a call (`Helyx.Context.tools`): their specs come from the registered tools and active MCP sources.
-- Messages that a plugin adds to a call and that are not in the transcript: the recall message of the Memory plugin, and the skills that `Helyx.ModelContext.Default` carries in front of the first kept message after a summary. A reader cannot rebuild them from the store.
+- Messages that a plugin adds to a call and that are not in the transcript: for example the skills that `Helyx.ModelContext.Default` carries in front of the first kept message after a summary. A reader cannot rebuild them from the store.
 - The context of a summary call: the summary entry records its result.
 - What a harness provider does with the prompt: under ADR 0016 §3, harness providers manage their own native system prompts.

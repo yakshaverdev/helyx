@@ -6,7 +6,6 @@ defmodule Helyx.Session.Server.Open do
     Hands,
     Id,
     Input,
-    Killer,
     Queue,
     ToolRegistry,
     Transcript
@@ -15,56 +14,9 @@ defmodule Helyx.Session.Server.Open do
   alias Helyx.Session.Server.{IdleStop, Sources, State}
 
   @bg_prefix "helyx-bg-"
-  @bg_pattern ~r/\Ahelyx-bg-([1-9]\d*)-[A-Za-z0-9_-]{12}\z/
 
-  @doc false
-  def background_dir(instance_id, dir \\ tmp_dir()) do
-    Path.join(dir, @bg_prefix <> System.pid() <> "-" <> instance_id)
-  end
-
-  # Assumes Cores sharing `dir` run in the same OS PID namespace (host or single
-  # container); cross-namespace shared /tmp mounts are not supported.
-  @doc false
-  def sweep_temp_dirs(dir \\ tmp_dir()) do
-    own_pid = System.pid()
-
-    with {:ok, entries} <- File.ls(dir) do
-      entries
-      |> Enum.flat_map(&stale_entry(&1, dir, own_pid))
-      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Enum.each(&sweep_pid_group/1)
-    end
-
-    :ok
-  end
-
-  defp stale_entry(name, dir, own_pid) do
-    case Regex.run(@bg_pattern, name) do
-      [_, pid] when pid != own_pid -> [{pid, Path.join(dir, name)}]
-      _ -> []
-    end
-  end
-
-  defp sweep_pid_group({pid, paths}) do
-    if dead_pid?(pid), do: Enum.each(paths, &remove_dir/1)
-  end
-
-  defp tmp_dir, do: System.tmp_dir() || "/tmp"
-
-  defp remove_dir(path) do
-    case File.lstat(path) do
-      {:ok, %File.Stat{type: :directory}} -> File.rm_rf(path)
-      _ -> :ok
-    end
-  end
-
-  defp dead_pid?(pid) do
-    case System.cmd("kill", ["-0", pid], stderr_to_stdout: true, env: [{"LC_ALL", "C"}]) do
-      {text, status} when status != 0 -> String.contains?(text, "No such process")
-      _ -> false
-    end
-  rescue
-    ErlangError -> false
+  defp background_dir(instance_id) do
+    Path.join(System.tmp_dir() || "/tmp", @bg_prefix <> System.pid() <> "-" <> instance_id)
   end
 
   def start(%State{} = state, tools, open, requested_tools \\ nil, runs \\ 2) do
@@ -112,7 +64,6 @@ defmodule Helyx.Session.Server.Open do
            parent: resumed.parent,
            save: {:saving, resumed.handle},
            transcript: Transcript.repair(resumed.messages),
-           sync: {:replay, resumed.messages},
            summary: resumed.summary,
            resume_ids: resumed.resume_ids,
            compacted: resumed.compacted,
@@ -190,20 +141,16 @@ defmodule Helyx.Session.Server.Open do
   end
 
   defp start_child(%State{} = state, {tools, concurrent, sources}, start),
-    do: start_child(state, {tools, concurrent, sources, nil, []}, start)
+    do: start_child(state, {tools, concurrent, sources, nil}, start)
 
-  defp start_child(%State{} = state, {tools, concurrent, sources, only}, start),
-    do: start_child(state, {tools, concurrent, sources, only, []}, start)
-
-  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only, exclude}, start) do
+  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only}, start) do
     plugins = %{
       model_context:
         state.plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
-      compaction: List.first(Helyx.Core.plugins(core, Helyx.Compaction)),
-      memory: List.first(Helyx.Core.plugins(core, Helyx.Memory))
+      compaction: List.first(Helyx.Core.plugins(core, Helyx.Compaction))
     }
 
-    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only, exclude)
+    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only)
     session = %{state | plugins: plugins, registry: registry}
 
     DynamicSupervisor.start_child(
@@ -235,7 +182,7 @@ defmodule Helyx.Session.Server.Open do
         after
           0 ->
             Process.demonitor(monitor, [:flush])
-            state = state |> init_hands() |> Sources.start() |> Helyx.Session.Sync.open()
+            state = state |> init_hands() |> Sources.start()
             send(caller, {ref, :ok})
             {:noreply, IdleStop.arm(state)}
         end
@@ -249,21 +196,15 @@ defmodule Helyx.Session.Server.Open do
   defp open_store(state, nil), do: {:ok, state}
 
   defp open_store(state, fun) when is_function(fun, 1) do
-    killer = Killer.arm(state.deadline_ms.open)
+    {:ok, tref} = :timer.kill_after(state.deadline_ms.open)
     result = fun.(state)
-    Killer.cancel(killer)
+    :timer.cancel(tref)
     result
   end
 
   defp init_hands(state) do
-    disabled = Helyx.Core.disabled_plugins(state.core)
-    registry = Helyx.Session.ToolRegistry.disable(state.registry, disabled)
-    plugins = State.disable_plugins(state.plugins, disabled)
-    state = %{state | registry: registry, plugins: plugins}
-
     instance_id = Id.new()
-    # Scope temp folder to OS pid and instance_id so concurrent Cores never collide
-    # and dead VM dirs can be swept safely at Core startup.
+    # Scope temp folder to OS pid and instance_id so concurrent Cores never collide.
     background_dir = background_dir(instance_id)
 
     {:ok, hands} =

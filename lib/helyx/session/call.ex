@@ -2,42 +2,34 @@ defmodule Helyx.Session.Call do
   @moduledoc false
   # Normalizes dead-session exits to :session_not_found while letting :timeout exits propagate.
 
-  def call(session, request, timeout) do
-    case Helyx.Session.pid(session) do
-      nil -> {:error, :session_not_found}
-      pid -> call_pid(pid, request, timeout)
-    end
-  end
+  def call(session, request, timeout),
+    do: dispatch(session, request, timeout, fn _reason -> {:error, :session_not_found} end)
 
-  def call_pid(pid, request, timeout) do
-    GenServer.call(pid, with_deadline(request, timeout), timeout)
-  catch
-    :exit, {:timeout, _call} = reason ->
-      :erlang.raise(:exit, reason, __STACKTRACE__)
-
-    :exit, {_reason, _call} ->
-      {:error, :session_not_found}
-  end
+  def call_pid(pid, request, timeout),
+    do: dispatch_pid(pid, request, timeout, fn _reason -> {:error, :session_not_found} end)
 
   @doc false
   # Like call/3, but preserves {:stopped, reason} so Helyx.Send can retry on :noproc / idle stop.
   @spec send(Helyx.Session.t(), term(), timeout()) ::
           term() | {:error, {:stopped, term()}}
-  def send(session, request, timeout) do
+  def send(session, request, timeout),
+    do: dispatch(session, request, timeout, &{:error, {:stopped, &1}})
+
+  defp dispatch(session, request, timeout, on_dead) do
     case Helyx.Session.pid(session) do
-      nil -> {:error, {:stopped, :noproc}}
-      pid -> send_pid(pid, request, timeout)
+      nil -> on_dead.(:noproc)
+      pid -> dispatch_pid(pid, request, timeout, on_dead)
     end
   end
 
-  defp send_pid(pid, request, timeout) do
+  defp dispatch_pid(pid, request, timeout, on_dead) do
     GenServer.call(pid, with_deadline(request, timeout), timeout)
   catch
     :exit, {:timeout, _call} = reason ->
       :erlang.raise(:exit, reason, __STACKTRACE__)
 
     :exit, {reason, _call} ->
-      {:error, {:stopped, reason}}
+      on_dead.(reason)
   end
 
   # Monitor before calling so the real exit reason is never lost.

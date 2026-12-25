@@ -42,13 +42,13 @@ defmodule Helyx.CoreTest do
   end
 
   # A sessions Registry without meta keys mimics the #465 window and raises like a missing table.
-  test "missing PluginState or Registry meta raises ArgumentError" do
+  test "missing Registry meta raises ArgumentError" do
     name = unique_name()
     start_supervised!({Registry, keys: :unique, name: Core.sessions_registry(name)})
 
     assert_raise ArgumentError, fn -> Core.provider_ids(name) end
     assert_raise ArgumentError, fn -> Core.plugins(name, Helyx.Tool) end
-    assert_raise ArgumentError, fn -> Core.recall_ms(name) end
+    assert_raise ArgumentError, fn -> Core.fetch_plugin_config(name, :a) end
     assert_raise ArgumentError, fn -> Core.provider_ids(:"#{name}_gone") end
   end
 
@@ -104,25 +104,6 @@ defmodule Helyx.CoreTest do
     assert Helyx.Provider.find(name, "none") == {:error, {:unknown_provider, "none"}}
   end
 
-  @tag :tmp_dir
-  test "sweep_temp_dirs removes dead-pid dirs only", %{tmp_dir: dir} do
-    {dead_pid, 0} = System.cmd("sh", ["-c", "echo $$"])
-    bg = fn pid -> Path.join(dir, "helyx-bg-#{String.trim(pid)}-#{Helyx.Session.Id.new()}") end
-
-    [dead_dir, symlink_path] = [bg.(dead_pid), bg.(dead_pid)]
-    live_dir = Helyx.Session.Server.Open.background_dir(Helyx.Session.Id.new(), dir)
-    [unrelated_dir, target_dir] = [Path.join(dir, "helyx-preview"), Path.join(dir, "target")]
-
-    for path <- [dead_dir, live_dir, unrelated_dir, target_dir], do: File.mkdir_p!(path)
-    File.write!(Path.join(dead_dir, "run.out"), "stale")
-    File.ln_s!(target_dir, symlink_path)
-
-    assert :ok = Helyx.Session.Server.Open.sweep_temp_dirs(dir)
-    refute File.exists?(dead_dir)
-    assert File.dir?(live_dir) and File.dir?(unrelated_dir) and File.dir?(target_dir)
-    assert {:ok, %File.Stat{type: :symlink}} = File.lstat(symlink_path)
-  end
-
   defmodule ConfigProvider do
     @moduledoc false
     @behaviour Helyx.Provider
@@ -170,7 +151,7 @@ defmodule Helyx.CoreTest do
     start_supervised!(
       {Core,
        name: core_b,
-       plugins: [ConfigProvider],
+       plugins: [ConfigProvider, ConfigHook],
        plugin_config: %{provider_ids: ["beta"], hook_limit: 2_500}},
       id: core_b
     )
@@ -180,6 +161,7 @@ defmodule Helyx.CoreTest do
     assert Helyx.Provider.find(core_b, "beta") == {:ok, ConfigProvider}
     assert Core.provider_ids_for(core_a, ConfigProvider) == ["alpha"]
     assert Core.hooks(core_a) == %{before_tool: [{ConfigHook, 1_500}]}
+    assert Core.hooks(core_b) == %{before_tool: [{ConfigHook, 2_500}]}
 
     # Explicit nil is stored and distinguishable from unset (:error).
     assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
@@ -187,27 +169,14 @@ defmodule Helyx.CoreTest do
     assert Core.plugin_config(core_a, :missing, :fallback) == :fallback
     assert Core.plugin_config(core_a, :explicit_nil, :fallback) == nil
 
-    # enable_plugins/2 passes the Core's plugin_config to newly enabled hooks.
-    assert :ok = Core.enable_plugins(core_b, [ConfigHook])
-    assert Core.hooks(core_b) == %{before_tool: [{ConfigHook, 2_500}]}
-
-    # Survives both Sessions Registry restart and PluginState restart.
+    # Survives Sessions Registry restart; raises while Registry is down.
     registry = Core.sessions_registry(core_a)
     :ok = Supervisor.terminate_child(core_a, registry)
-    {:ok, _} = Supervisor.restart_child(core_a, registry)
-    assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
-
-    :ok = Supervisor.terminate_child(core_a, Helyx.Core.PluginState)
     assert_raise ArgumentError, fn -> Core.fetch_plugin_config(core_a, :explicit_nil) end
-    {:ok, _} = Supervisor.restart_child(core_a, Helyx.Core.PluginState)
+    {:ok, _} = Supervisor.restart_child(core_a, registry)
     assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
     assert Core.plugin_config(core_a, :hook_limit) == 1_500
 
     assert_raise ArgumentError, fn -> Core.fetch_plugin_config(:"#{core_a}_gone", :a) end
-
-    # An uninitialized ETS table (without :state) raises rather than returning :error.
-    uninit = unique_name()
-    :ets.new(Helyx.Core.PluginState.table_name(uninit), [:named_table, :public, :set])
-    assert_raise ArgumentError, fn -> Core.fetch_plugin_config(uninit, :a) end
   end
 end

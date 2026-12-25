@@ -33,8 +33,7 @@ defmodule Helyx.Session.Server.State do
     :hands,
     :background_dir,
     {:save, :never},
-    :sync,
-    plugins: %{model_context: nil, compaction: nil, memory: nil},
+    plugins: %{model_context: nil, compaction: nil},
     registry: %Helyx.Session.ToolRegistry{},
     sources: %{},
     init: %{
@@ -79,10 +78,8 @@ defmodule Helyx.Session.Server.State do
           save: :never | {:saving, Helyx.Store.t()} | {:stopped, non_neg_integer()},
           plugins: %{
             model_context: module() | nil,
-            compaction: module() | nil,
-            memory: module() | nil
+            compaction: module() | nil
           },
-          sync: pid() | {:replay, [Helyx.Message.t()]} | nil,
           registry: Helyx.Session.ToolRegistry.t(),
           sources: %{pid() => module()},
           init: %{
@@ -146,12 +143,6 @@ defmodule Helyx.Session.Server.State do
   end
 
   def modes(state), do: Map.take(state.init, [:permission_mode, :interaction_mode, :effort])
-
-  def disable_plugins(plugins, disabled) do
-    Map.new(plugins, fn {key, mod} ->
-      {key, if(mod != nil and MapSet.member?(disabled, mod), do: nil, else: mod)}
-    end)
-  end
 
   # Core options come first so user provider_opts cannot shadow them.
   def init_opts(state, model, resume_id, resume_usage, turn_modes \\ nil) do

@@ -77,7 +77,7 @@ defmodule Helyx.Session do
   `{:error, :invalid_tools}`, `{:error, :invalid_model_context}`,
   `{:error, :invalid_provider_opts}`, `{:error, :invalid_max_output_tokens}`,
   `{:error, :invalid_mode}`, the model errors of `t:model_error/0`,
-  `{:error, {:invalid_option, :sessions_dir}}`, `{:error, :editing}`,
+  `{:error, {:invalid_option, :sessions_dir}}`,
   `{:error, :open_timeout}`, `{:error, {:create_failed, reason}}`, and
   `{:error, :too_many_sessions}`.
   """
@@ -113,7 +113,7 @@ defmodule Helyx.Session do
 
       Server.create(
         %{state | init: init, plugins: %{state.plugins | model_context: model_context}},
-        {tools, concurrent, sources, only, exclude},
+        {tools, concurrent, sources, only},
         Server.Open.create_spec(core, dir, id, cwd, ModelRef.to_string(ref), parent, only)
       )
     end

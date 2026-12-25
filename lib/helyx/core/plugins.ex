@@ -40,8 +40,7 @@ defmodule Helyx.Core.Plugins do
     Helyx.Tool => :multi,
     Helyx.ModelContext => :multi,
     Helyx.Hook => :multi,
-    Helyx.Compaction => :single,
-    Helyx.Memory => :single
+    Helyx.Compaction => :single
   }
 
   defp group(plugins) do

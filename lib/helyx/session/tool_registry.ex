@@ -4,10 +4,8 @@ defmodule Helyx.Session.ToolRegistry do
 
   alias Helyx.Session.ToolSpecs
 
-  defstruct all_fixed: %{},
-            fixed: %{},
+  defstruct fixed: %{},
             only: nil,
-            exclude: [],
             groups: %{},
             announced: %{},
             sources: [],
@@ -18,10 +16,8 @@ defmodule Helyx.Session.ToolRegistry do
             tools: %{}
 
   @type t :: %__MODULE__{
-          all_fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           only: [String.t()] | nil,
-          exclude: [String.t()],
           groups: %{{module(), String.t()} => %{state: term(), entries: [map()]}},
           announced: %{module() => [String.t()]},
           sources: [module()],
@@ -41,100 +37,15 @@ defmodule Helyx.Session.ToolRegistry do
 
   def max_activated, do: @max_activated
 
-  def new(tools, concurrent, sources, only \\ nil, exclude \\ []) do
+  def new(tools, concurrent, sources, only \\ nil) do
     fixed =
       Map.new(tools, fn {tool, spec} -> {spec.name, {tool, spec, spec.name in concurrent}} end)
 
-    derive(%__MODULE__{
-      all_fixed: fixed,
-      fixed: fixed,
-      only: only,
-      exclude: exclude,
-      sources: sources
-    })
+    derive(%__MODULE__{fixed: fixed, only: only, sources: sources})
   end
 
   def modules(%__MODULE__{} = registry),
     do: Map.new(registry.tools, fn {name, {tool, _concurrent?}} -> {name, tool} end)
-
-  def disable(%__MODULE__{} = registry, disabled) do
-    fixed =
-      Map.reject(registry.all_fixed, fn {_name, {tool, _spec, _concurrent?}} ->
-        MapSet.member?(disabled, tool)
-      end)
-
-    sources = Enum.reject(registry.sources, &MapSet.member?(disabled, &1))
-
-    groups =
-      Map.reject(registry.groups, fn {{source, _group}, _value} ->
-        MapSet.member?(disabled, source)
-      end)
-
-    announced =
-      Map.reject(registry.announced, fn {source, _groups} ->
-        MapSet.member?(disabled, source)
-      end)
-
-    changed? =
-      fixed != registry.fixed or sources != registry.sources or
-        groups != registry.groups or announced != registry.announced
-
-    registry = %{registry | fixed: fixed, sources: sources, groups: groups, announced: announced}
-    if changed?, do: changed(registry), else: registry
-  end
-
-  def refresh_fixed(%__MODULE__{} = registry, core) do
-    case Helyx.Tool.specs(core, registry.only) do
-      {:ok, active_tools} ->
-        active_tools =
-          Enum.reject(active_tools, fn {_tool, spec} -> spec.name in registry.exclude end)
-
-        concurrent = Helyx.Tool.concurrent(active_tools)
-
-        fixed =
-          Map.new(active_tools, fn {tool, spec} ->
-            {spec.name, {tool, spec, spec.name in concurrent}}
-          end)
-
-        apply_fixed(registry, Map.merge(registry.all_fixed, fixed), fixed)
-
-      {:error, _reason} ->
-        disabled = Helyx.Core.disabled_plugins(core)
-
-        fixed =
-          Map.reject(registry.all_fixed, fn {_name, {tool, _spec, _concurrent?}} ->
-            MapSet.member?(disabled, tool)
-          end)
-
-        apply_fixed(registry, registry.all_fixed, fixed)
-    end
-  end
-
-  defp apply_fixed(registry, all_fixed, fixed) do
-    groups = prune_colliding_groups(registry.groups, fixed)
-    activated = Enum.reject(registry.activated, &is_map_key(fixed, &1))
-
-    if fixed != registry.fixed or all_fixed != registry.all_fixed or groups != registry.groups or
-         activated != registry.activated do
-      changed(%{
-        registry
-        | all_fixed: all_fixed,
-          fixed: fixed,
-          groups: groups,
-          activated: activated
-      })
-    else
-      registry
-    end
-  end
-
-  defp prune_colliding_groups(groups, fixed) when map_size(fixed) == 0, do: groups
-
-  defp prune_colliding_groups(groups, fixed) do
-    Map.new(groups, fn {key, %{entries: entries} = group} ->
-      {key, %{group | entries: Enum.reject(entries, &is_map_key(fixed, &1.name))}}
-    end)
-  end
 
   defp derive(registry) do
     fixed = for {_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec

@@ -1,5 +1,7 @@
 # Memory
 
+> **Superseded (#1142):** `Helyx.Memory`, `Helyx.Session.Recall`, and `Helyx.Session.Sync` have been removed from Core (see ADR 0009).
+
 Ticket #650. The interface decision is ADR 0009 (`docs/adr/0009-memory-interface.md`). Message ids and origins are #649 (`message-identity.md`); the full history in `Helyx.Store` is #490 (`summary-compaction.md`).
 
 ## Goal
