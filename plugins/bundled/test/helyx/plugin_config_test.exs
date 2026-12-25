@@ -11,13 +11,6 @@ defmodule Helyx.PluginConfigTest do
   alias Helyx.Tool.{Bash, Write}
   alias Helyx.Transport.WebSocket
 
-  defmodule FakeTranscriber do
-    @moduledoc false
-    @behaviour Helyx.Voice.Transcriber
-    @impl true
-    def transcribe(_audio, _opts), do: {:ok, "from per-core voice"}
-  end
-
   # A provider implementing only `ids/1` and no `status` callback.
   defmodule IdsOnlyProvider do
     @moduledoc false
@@ -33,7 +26,7 @@ defmodule Helyx.PluginConfigTest do
   end
 
   @tag :tmp_dir
-  test "concurrent Cores isolate approval, repo_root, sandbox, OpenAI, and voice",
+  test "concurrent Cores isolate approval, repo_root, sandbox, and OpenAI",
        %{tmp_dir: dir} do
     repo_a = Path.join(dir, "repo_a")
     repo_b = Path.join(dir, "repo_b")
@@ -50,8 +43,7 @@ defmodule Helyx.PluginConfigTest do
          approval_hook: [default: :allow, repo_root: repo_a, limit_ms: 4_000],
          bash_sandbox: :off,
          openai_endpoints: [[id: "local_a", base_url: "http://127.0.0.1:1/v1"]],
-         custom_ids: ["dyn_a"],
-         voice: [transcriber: FakeTranscriber]
+         custom_ids: ["dyn_a"]
        }},
       id: core_a
     )
@@ -64,8 +56,7 @@ defmodule Helyx.PluginConfigTest do
          approval_hook: [default: :allow, repo_root: repo_b, limit_ms: 8_000],
          bash_sandbox: [enabled: true, required: true],
          openai_endpoints: [[id: "local_b", base_url: "http://127.0.0.1:2/v1"]],
-         custom_ids: ["dyn_b"],
-         voice: nil
+         custom_ids: ["dyn_b"]
        }},
       id: core_b
     )
@@ -138,7 +129,7 @@ defmodule Helyx.PluginConfigTest do
     assert res_b["wa"].is_error and Message.text(res_b["wa"]) =~ "outside the product repository"
     refute File.exists?(Path.join(repo_a, "bad.txt"))
 
-    # WebSocket welcome.extensions, providers.list (including ids/1-only), and voice: nil stay isolated.
+    # WebSocket providers.list (including ids/1-only) stays isolated per Core.
     {:ok, ws_a} =
       start_supervised({WebSocket, core: core_a, ip: {127, 0, 0, 1}, port: 0, token: "t"},
         id: :ws_a
@@ -149,10 +140,8 @@ defmodule Helyx.PluginConfigTest do
         id: :ws_b
       )
 
-    {sock_a, welcome_a} = open_with_welcome(WebSocket.port(ws_a), "t")
-    {sock_b, welcome_b} = open_with_welcome(WebSocket.port(ws_b), "t")
-    assert welcome_a["extensions"] == ["voice"]
-    refute Map.has_key?(welcome_b, "extensions")
+    {sock_a, _welcome_a} = open_with_welcome(WebSocket.port(ws_a), "t")
+    {sock_b, _welcome_b} = open_with_welcome(WebSocket.port(ws_b), "t")
 
     assert %{"ok" => true, "result" => %{"providers" => provs_a}} =
              WireClient.request(sock_a, "p1", "providers.list", %{})
@@ -162,16 +151,6 @@ defmodule Helyx.PluginConfigTest do
 
     assert Enum.map(provs_a, & &1["id"]) == ["fake", "local_a", "dyn_a"]
     assert Enum.map(provs_b, & &1["id"]) == ["fake", "local_b", "dyn_b"]
-
-    assert %{"ok" => true, "result" => %{"text" => "from per-core voice"}} =
-             WireClient.request(sock_a, "v1", "voice.transcribe", %{"audio" => Base.encode64("x")})
-
-    # Explicit `voice: nil` cleanly reports unavailable for both voice ops (never crashes).
-    assert %{"ok" => false, "error" => %{"code" => "unavailable"}} =
-             WireClient.request(sock_b, "v2", "voice.transcribe", %{"audio" => Base.encode64("x")})
-
-    assert %{"ok" => false, "error" => %{"code" => "unavailable"}} =
-             WireClient.request(sock_b, "v3", "voice.synthesize", %{"text" => "hi"})
 
     # Fail-closed: if PluginState is down, PluginConfig raises instead of falling back to global env.
     :ok = Supervisor.terminate_child(core_b, Helyx.Core.PluginState)

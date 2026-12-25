@@ -223,34 +223,18 @@ pub enum WireReply {
         files: Vec<GitFile>,
     },
     /// A `git.commit`: the sha of the new commit.
-    GitCommit {
-        sha: String,
-    },
+    GitCommit { sha: String },
     /// A `git.push`: the end of the git output.
-    GitPush {
-        output: String,
-    },
+    GitPush { output: String },
     /// A `session.aside`: the answer to the side question.
-    Aside {
-        text: String,
-    },
+    Aside { text: String },
     /// A `session.handoff`: the draft prompt and the session it came from.
     Handoff {
         prompt: String,
         source_session: String,
     },
     /// A `sessions.search`: the hits, best match first.
-    SessionsSearch {
-        hits: Vec<SearchHit>,
-    },
-    /// A `voice.transcribe`: the transcript.
-    Transcript {
-        text: String,
-    },
-    MobileManifest {
-        send: u64,
-        json: String,
-    },
+    SessionsSearch { hits: Vec<SearchHit> },
     /// A `checkpoints.list`: the checkpoints of the session, newest first.
     /// `send` is the number of the send, so the host knows the session that
     /// it asked for.
@@ -267,16 +251,10 @@ pub enum WireReply {
     },
     /// A `checkpoints.restore`: the turn whose checkpoint the work tree has
     /// now.
-    CheckpointsRestore {
-        turn_id: String,
-    },
+    CheckpointsRestore { turn_id: String },
     /// The result of a custom op (`Connection::invoke_op`): its op, and the
     /// result object of the server as JSON text.
-    Custom {
-        send: u64,
-        op: String,
-        json: String,
-    },
+    Custom { send: u64, op: String, json: String },
 }
 
 /// A changed file of a `git.diff`.
@@ -380,17 +358,6 @@ pub struct NewWorktree {
     pub branch: String,
     pub base: Option<String>,
     pub start_from_origin: bool,
-}
-
-/// The options of a `voice.transcribe`: the MIME type of the audio (such as
-/// `audio/mp4`), a language code, the draft text around the cursor, and the
-/// model ref that cleans the transcript.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
-pub struct Transcribe {
-    pub mime: Option<String>,
-    pub language: Option<String>,
-    pub draft: Option<String>,
-    pub cleanup_model: Option<String>,
 }
 
 /// The derived status of a record: `waiting` while the session has an open

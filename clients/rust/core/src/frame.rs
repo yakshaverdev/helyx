@@ -220,8 +220,6 @@ pub enum Reply {
     CheckpointsRestore {
         turn_id: String,
     },
-    /// A `voice.transcribe`: the transcript.
-    Transcript(String),
     /// A `sessions.search`: the hits, best match first.
     SessionsSearch(Vec<SearchHit>),
     /// A `session.aside`: the answer to the side question.
@@ -262,7 +260,6 @@ pub enum Reply {
     },
     /// A `pair.revoke`: the peer is no longer paired.
     PairRevoked,
-    MobileManifest(String),
     /// The result of a custom op (`Operation::custom`): its op, and the
     /// result object as the server sent it.
     Custom {
@@ -337,15 +334,12 @@ pub const OPS: &[&str] = &[
     "checkpoints.list",
     "checkpoints.diff",
     "checkpoints.restore",
-    "voice.transcribe",
     "sessions.search",
     "session.aside",
     "session.handoff",
     "pair.create",
     "pair.list",
     "pair.revoke",
-    "mobile.manifest",
-    "mobile.health",
     "push.register",
     "push.unregister",
 ];
@@ -362,9 +356,6 @@ const EXTENSION_OPS: &[&str] = &[
     "checkpoints.list",
     "checkpoints.diff",
     "checkpoints.restore",
-    "voice.transcribe",
-    "mobile.manifest",
-    "mobile.health",
     "push.register",
     "push.unregister",
 ];
@@ -414,7 +405,7 @@ pub const ERROR_CODES: &[&str] = &[
     "no_public_listener",
     // The code of the worktrees (protocol 17, #981).
     "dirty_worktree",
-    // The code of a server with no voice transcriber (protocol 17, #983).
+    // The code of an unconfigured optional service (such as push).
     "unavailable",
 ];
 
@@ -480,68 +471,6 @@ fn custom_code(error: &Json) -> Checked<&str> {
         && code.len() <= MAX_CODE_BYTES
         && code.bytes().all(|b| b.is_ascii_graphic() && b != b':');
     if valid { Ok(code) } else { Ok("failed") }
-}
-
-// Verifies the manifest shape and Ed25519 signature over its canonical payload.
-// Pinning `publicKey` across manifests belongs to the stateful network layer
-// (`helyx_client_net`), which compares it to the paired server's pinned key.
-fn verified_manifest(map: &Json) -> Checked<String> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use ring::signature::{ED25519, UnparsedPublicKey};
-    let value = |name| string(map, name, "mobile.manifest");
-    let decode = |name| {
-        URL_SAFE_NO_PAD
-            .decode(value(name)?)
-            .map_err(|_| Broken("mobile signature"))
-    };
-    let hash = value("sha256")?;
-    if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(Broken("mobile hash"));
-    }
-    let fields = [
-        value("version")?,
-        value("runtimeVersion")?,
-        value("platform")?,
-        hash,
-    ];
-    if fields
-        .iter()
-        .any(|field| field.is_empty() || field.contains('|'))
-    {
-        return Err(Broken("mobile manifest"));
-    }
-    UnparsedPublicKey::new(&ED25519, decode("publicKey")?)
-        .verify(fields.join("|").as_bytes(), &decode("signature")?)
-        .map_err(|_| Broken("mobile signature"))?;
-    Ok(map.encode())
-}
-
-/// Extracts the base64url Ed25519 `publicKey` from a verified mobile manifest JSON.
-pub fn manifest_public_key(manifest_json: &str) -> Option<String> {
-    let value = crate::json::decode(manifest_json).ok()?;
-    value
-        .get("publicKey")
-        .and_then(Json::as_str)
-        .map(str::to_owned)
-}
-
-#[test]
-fn signed_bundle_rejects_changed_content() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    let key = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
-    let hash = "ab".repeat(32);
-    let signed = key.sign(format!("2|1|ios|{hash}").as_bytes());
-    let manifest = serde_json::json!({
-        "version": "2", "runtimeVersion": "1", "platform": "ios", "sha256": hash,
-        "publicKey": URL_SAFE_NO_PAD.encode(key.public_key()),
-        "signature": URL_SAFE_NO_PAD.encode(signed)
-    })
-    .to_string();
-    let parse = |text: &str| verified_manifest(&crate::json::decode(text).unwrap());
-    assert!(parse(&manifest).is_ok());
-    assert!(parse(&manifest.replace("ios", "android")).is_err());
-    assert!(parse(&manifest.replace(&hash, &"ff".repeat(32))).is_err());
 }
 
 fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
@@ -620,9 +549,6 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             Reply::CheckpointsRestore {
                 turn_id: string(map, "turn_id", "checkpoints.restore")?.to_owned(),
             }
-        }
-        "voice.transcribe" => {
-            Reply::Transcript(string(map, "text", "voice.transcribe")?.to_owned())
         }
         "sessions.search" => {
             Reply::SessionsSearch(list_of(map, "items", "sessions.search", |value| {
@@ -725,7 +651,6 @@ fn parse_result(op: &str, map: &Json) -> Checked<Reply> {
             })?,
         },
         "pair.revoke" => Reply::PairRevoked,
-        "mobile.manifest" => Reply::MobileManifest(verified_manifest(map)?),
         _ => Reply::Empty,
     })
 }

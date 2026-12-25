@@ -15,8 +15,8 @@ import { parseSlashCommands, type SlashCommand } from "../../../shared/commands"
 import { threadsOf, type Thread } from "./attention";
 import { startSessionFrom, type Bridge } from "./bridge";
 import { EMPTY_MODEL_MEMORY, parseModelMemory, togglePin, touchRecent, type ModelMemory } from "./models";
-import { PINNED_KEY, pinnedKeyFor, type KeyValue } from "./ota";
 import { parsePairLink } from "./pairing";
+import type { KeyValue } from "./secureStorage";
 import type { AskAnswer, Inbox, OrganizeAction, Route, SearchHit, Snapshot, StartRequest } from "./types";
 import { EMPTY_SNAPSHOT } from "./types";
 
@@ -72,8 +72,6 @@ export interface AppState {
   searchHits: SearchHit[] | null;
   modelMemory: ModelMemory;
   appearance: Appearance;
-  /** The session whose composer waits for a voice transcript. */
-  dictating: string | null;
   /** The effort that the phone last set for each session; the snapshot does not carry it. */
   efforts: { [session: string]: string | null };
   /** Discovered slash commands and skills for the active thread's folder and provider. */
@@ -137,8 +135,6 @@ export class Store {
   /** The optimistic mark of each organize send, cleared at its outcome. */
   private organizeSends = new Map<number, string>();
   private turnKey: string | null = null;
-  /** Send the draft once the voice transcript lands in it. */
-  private sendAfterTranscript = false;
   private replyListeners = new Set<(snapshot: Snapshot) => void>();
   private resets = new Set<(scope: ResetScope) => void>();
   private turnEndListeners = new Set<(session: string) => void>();
@@ -175,7 +171,6 @@ export class Store {
       searchHits: null,
       modelMemory: EMPTY_MODEL_MEMORY,
       appearance: "system",
-      dictating: null,
       efforts: {},
       commands: [],
     };
@@ -288,13 +283,8 @@ export class Store {
     const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]);
     this.set({ phase: "connecting", connectError: null });
     try {
-      const previous = this.state.server;
       const name = await this.deps.bridge.connectPair(parsed.value.link, routes.slice(1));
       const server: ServerConfig = { kind: "paired", name, routes, pairedAt: Math.floor(this.deps.now() / 1000) };
-      if (previous && (previous.kind !== server.kind || previous.name !== server.name)) {
-        await this.deps.storage.set(pinnedKeyFor(`${previous.kind}:${previous.name}`), "").catch(() => {});
-      }
-      await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
       this.set({ phase: "ready", server });
@@ -333,10 +323,6 @@ export class Store {
     }
     await this.deps.bridge.disconnect().catch(() => {});
     if (server?.kind === "paired") await this.deps.bridge.forgetPairing(server.name).catch(() => {});
-    if (server) {
-      await this.deps.storage.set(pinnedKeyFor(`${server.kind}:${server.name}`), "").catch(() => {});
-    }
-    await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
     await this.deps.storage.set(SERVER_KEY, "");
     this.reset("connection");
     this.set({
@@ -393,48 +379,6 @@ export class Store {
 
   async registerPush(device: string, token: string, platform: string): Promise<void> {
     await this.deps.bridge.pushRegister(device, token, platform);
-  }
-
-  // Subscribe before sending because a native snapshot may beat the send id.
-  async mobileRequest(platform: string, health?: { version: string; status: string }): Promise<unknown> {
-    const server = this.state.server;
-    if (!server) throw new Error("Pair with a server first.");
-    const bridge = this.deps.bridge;
-    return new Promise((resolve, reject) => {
-      let send: number | undefined;
-      const early: Snapshot[] = [];
-      const finish = (err?: string, value?: unknown) => {
-        stop();
-        this.deps.clearTimer(timer);
-        if (err) reject(new Error(err));
-        else resolve(value);
-      };
-      const check = (snapshot: Snapshot) => {
-        if (server !== this.state.server) return finish("The server changed.");
-        if (send === undefined) {
-          early.push(snapshot);
-          if (early.length > 16) early.shift();
-          return;
-        }
-        const outcome = snapshot.outcomes.find((o) => o.send === send && o.outcome.type !== "pending")?.outcome;
-        if (outcome?.type === "failed") return finish(outcome.reason);
-        if (health && outcome?.type === "ok") return finish();
-        for (const reply of snapshot.replies) {
-          if (reply.type === "mobileManifest" && reply.send === send) {
-            try { finish(undefined, JSON.parse(reply.json)); }
-            catch { finish("Invalid mobile manifest."); }
-          }
-        }
-      };
-      const stop = this.subscribe(() => check(this.state.snapshot));
-      const timer = this.deps.setTimer(() => finish("Mobile request timed out."), 12000);
-      const request = health ? bridge.mobileHealth(health.version, health.status) : bridge.mobileManifest(platform);
-      request.then((id) => {
-        send = id;
-        early.forEach(check);
-        early.length = 0;
-      }, (e) => finish(reason(e)));
-    });
   }
 
   // Snapshots.
@@ -503,20 +447,6 @@ export class Store {
         case "sessionsSearch":
           patch.searchHits = reply.hits;
           break;
-        case "transcript": {
-          const target = this.state.dictating;
-          if (target) {
-            const drafts = patch.drafts ?? this.state.drafts;
-            patch.drafts = { ...drafts, [target]: joinDraft(drafts[target] ?? "", reply.text, " ") };
-            if (this.sendAfterTranscript) {
-              const text = patch.drafts[target];
-              queueMicrotask(() => void this.send(target, text, false));
-            }
-          }
-          this.sendAfterTranscript = false;
-          patch.dictating = null;
-          break;
-        }
         case "custom":
           if (reply.op === "commands.list") {
             if (reply.send === this.commandsSend) {
@@ -726,18 +656,6 @@ export class Store {
           if (outcome.type === "failed") this.showToast(outcome.reason, false);
         }
       }
-    }
-  }
-
-  /** Sends recorded audio for a transcript; the text lands in the draft of `session`. */
-  async transcribe(session: string, audioBase64: string, mime: string, thenSend = false): Promise<void> {
-    this.sendAfterTranscript = thenSend;
-    this.set({ dictating: session });
-    try {
-      await this.deps.bridge.voiceTranscribe(audioBase64, { mime, language: null, draft: this.state.drafts[session] ?? null, cleanupModel: null });
-    } catch (error) {
-      this.set({ dictating: null });
-      this.showToast(reason(error), false);
     }
   }
 

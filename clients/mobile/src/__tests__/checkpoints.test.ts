@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_LINK, MockServer } from "../lib/mock";
-import type { KeyValue } from "../lib/ota";
+import type { KeyValue } from "../lib/secureStorage";
 import { Store } from "../lib/store";
 import type { TurnSummary } from "../lib/transcript";
 import { checkpointOf } from "../products/coding_agent/checkpoints";

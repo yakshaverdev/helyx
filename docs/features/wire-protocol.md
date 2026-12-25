@@ -54,7 +54,7 @@ The server sends a WebSocket ping every 15,000 ms, so a connection whose peer is
 
 ### Operations
 
-The coding agent registers `CodingAgent.WireOps` with `extensions: [CodingAgent.WireOps]`. This adds `worktrees.*`, `git.*`, `checkpoints.*`, `files.*`, and the `worktree` option of `start`. The default WebSocket server omits these operations and this option.
+The coding agent registers `CodingAgent.WireOps` with `extensions: [CodingAgent.WireOps]`. This adds `worktrees.*`, `git.*`, `checkpoints.*`, and the `worktree` option of `start`. The default WebSocket server omits these operations and this option.
 
 Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an error. A `session` param is a session id. A request `id` must not be the `id` of a request whose reply the server has not sent; a duplicate closes the connection with `4400`, because its reply could not be told apart. After a `timeout` reply the `id` is free, though the worker still counts against the requests in flight. A `subscribe` counts against the 16 subscriptions from its `req`, and against the requests in flight only until its reply.
 
@@ -77,14 +77,8 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `checkpoints.list` | `{session}` | `{checkpoints: [checkpoint]}`: the turn checkpoints of the session in the git repository of its folder (`Helyx.Checkpoint`, captured by `Helyx.Hook.Checkpoint` when a turn ends `done`), newest first | `session_not_found`, `failed`, with the reason as `text` (also a folder that is not in a git work tree) |
 | `checkpoints.diff` | `{session, from, to?}`: `from` and `to` are each a turn id of the session or its full ref `refs/helyx/checkpoints/<session>/<turn_id>`; a ref of another session is `bad_params`. With no `to`, the diff goes to the current work tree | `{diff, truncated}`: the unified diff, at most 524,288 bytes; `truncated` is true when it was cut | `bad_params`, `session_not_found`, `failed`, with the reason as `text` (also a checkpoint that does not exist) |
 | `checkpoints.restore` | `{session, turn_id}` | `{restored: true, turn_id}`: the work tree of the folder is as at the checkpoint; a file that is not ignored and not in the checkpoint is deleted. The index and `HEAD` do not change | `session_not_found`, `failed`, with the reason as `text`, and under a Hub `forbidden` |
-| `voice.transcribe` | `{audio, mime?, language?, draft?, cleanup_model?}`: `audio` is the base64 (RFC 4648, with padding) of at most 26,214,400 audio bytes (`Helyx.Voice.max_audio_bytes/0`), checked before the decode; the request size holds it to about 18 MiB of audio in practice. `mime` (`audio/*` or `video/*`, parameters ignored) names the format; `language` overrides detection; `draft` is the composer text around the cursor, and `cleanup_model` a model ref, for `Helyx.Voice.Cleanup` | `{text}`: the transcript of `Helyx.Voice.transcribe/2` with the transcriber options of the server (`config :helyx_plugins, :voice`); a failed cleanup keeps the raw transcript | `bad_params` (also empty audio or bad base64), `unavailable` (the server has no transcriber), `failed` |
-| `voice.synthesize` | `{text, voice?, format?}`: `text` is 1 to 4,096 bytes (`Helyx.Voice.max_speech_bytes/0`); `voice` and `format`, each 1 to 64 bytes of `A`-`Z`, `a`-`z`, `0`-`9`, `_`, `.`, and `-`, override the synthesizer options of the server | `{audio, mime_type}`: `audio` is the base64 of the speech of `Helyx.Voice.synthesize/2` with the synthesizer options of the server (`config :helyx_plugins, :voice`, `:synthesizer`) | `bad_params`, `unavailable` (the server has no synthesizer), `failed` |
-| `mobile.manifest` | `{platform}` | Signed manifest from the authenticated server for iOS or Android | `not_found`, `unavailable`, `forbidden`, `bad_params` |
-| `mobile.health` | `{version, status}` | Records the launch result with operator credentials | `not_found`, `unavailable`, `forbidden`, `bad_params` |
 | `push.register` | `{device_id, token, platform?}`: `token` is an Expo push token; `platform` is `"ios"`, `"android"`, or `"web"` | `{}`: `Helyx.Push.register/4` with the `:push` server of the transport, in place of the old token of the device | `bad_params` (also a token or platform that `Helyx.Push` refuses), `unavailable` (the transport has no `:push`), `failed` (also a full device list), and under a Hub `forbidden` for a user that is not the default owner: a device gets the alerts of every session |
 | `push.unregister` | `{device_id}` | `{}`, also for a device that is not registered | `bad_params`, `unavailable`, `failed`, and under a Hub `forbidden` as for `push.register` |
-| `files.tree` | `{cwd, prefix?, max_entries?}`: `cwd` is an absolute folder; `prefix` a folder under it to list alone; `max_entries` is clamped to 1..5,000, default 2,000 | `{entries: [file_entry], truncated}`: `CodingAgent.Files.tree/2`, sorted by path; in a git work tree `.gitignore` holds | `bad_params` (also a `prefix` that leaves `cwd` or is not a folder), `invalid_cwd`, `failed`, with the reason as `text` |
-| `files.read` | `{cwd, path, offset?, limit?}`: `path` is relative to `cwd`; `offset` is a byte offset, default 0; `limit` the most bytes, clamped to 1..4,194,304, default 262,144 | `{path, binary, size, content, truncated}`: `CodingAgent.Files.read/3`; `content` is cut at UTF-8 character boundaries, and null for a binary file | `bad_params` (also a path that leaves `cwd` by `..`, an absolute path, or a symlink), `invalid_cwd`, `not_found` (also a path that is not a regular file), `failed` |
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
@@ -151,9 +145,6 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `checkpoints.list` | 70,000 ms | two git commands of 30,000 ms each (`Helyx.Checkpoint`): the repository check and the `git for-each-ref`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `checkpoints.diff` | 160,000 ms | at most five git commands of 30,000 ms each: the repository check, the check of `from`, the snapshot of the work tree (two) with no `to`, and the diff; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `checkpoints.restore` | 220,000 ms | at most seven git commands of 30,000 ms each: the repository check, the check of the checkpoint, the snapshot of the work tree (two), the list of the files to delete, `git read-tree`, and `git checkout-index`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
-| `voice.transcribe` | 155,000 ms | the transcriber, at most 120,000 ms by default (`Helyx.Voice.Transcriber.Local`; `Cloud` takes 60,000 ms), the cleanup, at most 30,000 ms (`Helyx.UtilityModel`), and a margin of 5,000 ms |
-| `voice.synthesize` | 65,000 ms | the synthesizer, at most 60,000 ms by default (`Helyx.Voice.Synthesizer.Cloud`), and a margin of 5,000 ms |
-| `files.tree`, `files.read` | 20,000 ms | at most one git command of 15,000 ms (`CodingAgent.Files`), and a margin of 5,000 ms |
 | `session.aside`, `session.handoff` | 35,000 ms | one `Helyx.UtilityModel` call, at most 30,000 ms, and a margin of 5,000 ms |
 | `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
 | `subscribe` | the call timeout of 5,000 ms (`lib/helyx/session.ex`, `@call_timeout_ms`) | the subscription process answers the exit as `timeout` |
@@ -468,12 +459,12 @@ O6 the records.subscribe res comes before every record, records, and
 
 ### Optional extensions
 
-Optional product and server capabilities live outside the hashed core schema above, so adding or evolving an extension operation does not change `schema_sha256` or bump the global protocol number. When a server enables named `Helyx.Transport.WebSocket.Extension` modules (those implementing `id/0`) or optional server capabilities (`mobile`, `push`, `voice`), `welcome` advertises their sorted names in `extensions` (omitted when none are enabled).
+Optional product and server capabilities live outside the hashed core schema above, so adding or evolving an extension operation does not change `schema_sha256` or bump the global protocol number. When a server enables named `Helyx.Transport.WebSocket.Extension` modules (those implementing `id/0`) or optional server capabilities (`push`), `welcome` advertises their sorted names in `extensions` (omitted when none are enabled).
 
 Rules for `welcome.extensions` and extension evolution:
 
-- **Bounds and shape:** `welcome.extensions` holds at most 64 `name` items (the server reserves 3 slots for built-in `mobile`, `push`, and `voice`, allowing up to 61 named `WebSocket.Extension` modules). Clients treat an absent or `null` key as empty, tolerate duplicate names, and treat a non-array, more than 64 items, or any invalid `name` as a contract break.
-- **Additive evolution:** Because advertised extension names carry no per-extension version and are not covered by `schema_sha256`, changes to an advertised extension must be additive (new optional fields, new extension error codes matching `ext_error_code` on custom ops, or new op names). An incompatible change to an existing op's params or result requires a new op name or a new extension `id/0`. Note that older protocol 19 Rust clients built before `#1030` validate error codes on typed optional ops (`worktrees.*`, `git.*`, `checkpoints.*`, `voice.transcribe`, `mobile.*`, `push.*`) against the closed `error_code` list; introducing a new error code on one of those existing typed ops requires a new op name if compatibility with those older protocol 19 clients must be preserved.
+- **Bounds and shape:** `welcome.extensions` holds at most 64 `name` items (the server reserves 1 slot for built-in `push`, allowing up to 63 named `WebSocket.Extension` modules). Clients treat an absent or `null` key as empty, tolerate duplicate names, and treat a non-array, more than 64 items, or any invalid `name` as a contract break.
+- **Additive evolution:** Because advertised extension names carry no per-extension version and are not covered by `schema_sha256`, changes to an advertised extension must be additive (new optional fields, new extension error codes matching `ext_error_code` on custom ops, or new op names). An incompatible change to an existing op's params or result requires a new op name or a new extension `id/0`.
 - **Extension error codes:** Both custom ops (`Operation::custom`) and optional built-in extension ops may return any `ext_error_code` (1 to 64 printable non-space ASCII bytes without `:`); clients degrade malformed strings to `"failed"` rather than dropping the connection.
 
 ```text
@@ -490,8 +481,6 @@ params.git.push             = {cwd: string}
 params.checkpoints.list     = {session: string}
 params.checkpoints.diff     = {session: string, from: string, to?: string}
 params.checkpoints.restore  = {session: string, turn_id: string}
-params.files.tree           = {cwd: string, prefix?: string, max_entries?: int}
-params.files.read           = {cwd: string, path: string, offset?: int, limit?: int}
 
 result.worktrees.list       = {worktrees: [worktree]}
 result.worktrees.remove     = {}
@@ -501,9 +490,6 @@ result.git.push             = {output: string}
 result.checkpoints.list     = {checkpoints: [checkpoint]}
 result.checkpoints.diff     = {diff: string, truncated: bool}
 result.checkpoints.restore  = {restored: true, turn_id: string}
-result.files.tree           = {entries: [file_entry], truncated: bool}
-result.files.read           = {path: string, binary: bool, size: int,
-                               content: string | null, truncated: bool}
 
 worktree      = {path: string, branch: string | null, head: string | null, dirty: int,
                  ahead: int | null, behind: int | null}
@@ -511,22 +497,6 @@ git_file      = {path: string, status: "added" | "modified" | "deleted" | "untra
                  added: int | null, removed: int | null}
 # created_at in POSIX milliseconds
 checkpoint    = {turn_id: string, ref: string, sha: string, created_at: int}
-file_entry    = {path: string, type: "file" | "symlink" | "directory", size: int}
-
-# voice capability (advertised as "voice" when transcriber or synthesizer is configured)
-params.voice.transcribe     = {audio: string, mime?: string, language?: string,
-                               draft?: string, cleanup_model?: string}
-params.voice.synthesize     = {text: string, voice?: string, format?: string}
-result.voice.transcribe     = {text: string}
-result.voice.synthesize     = {audio: string, mime_type: string}
-
-# mobile OTA capability (advertised as "mobile" when :mobile_bundle is configured)
-params.mobile.manifest      = {platform: "ios" | "android"}
-params.mobile.health        = {version: string, status: "healthy" | "failed"}
-result.mobile.manifest      = {version: string, runtimeVersion: string, platform: string,
-                               notes: string | null, sha256: string, signature: string,
-                               publicKey: string, url: string, publishedAt: integer}
-result.mobile.health        = {}
 
 # push capability (advertised as "push" when :push is configured)
 params.push.register        = {device_id: string, token: string,
@@ -609,7 +579,7 @@ What this doc does not pin down for an implementation that does not run on the B
 | live sessions per server | 64 | `start` or `resume` gets `too_many_sessions`; a `resume` of a session that runs attaches | the session supervisor of Core, for every caller (`docs/features/server-management.md`, #657) |
 | auth wait | 5,000 ms from the upgrade to `hello` | close `4401` | transport |
 | challenge | one for each connection, a nonce of 32 random bytes | a second `hello`: close `4400` | transport |
-| `welcome.extensions` | at most 64 `name` items (server reserves 3 slots for `mobile`, `push`, `voice` and allows up to 61 named `WebSocket.Extension` ids) | server rejects >61 named extensions at start; clients treat non-array, >64 items, or invalid `name` as a contract break | transport, client |
+| `welcome.extensions` | at most 64 `name` items (server reserves 1 slot for `push` and allows up to 63 named `WebSocket.Extension` ids) | server rejects >63 named extensions at start; clients treat non-array, >64 items, or invalid `name` as a contract break | transport, client |
 | the wait of a client for `challenge` | 5,000 ms, the auth wait: the server sends `challenge` at the upgrade, inside the auth wait | the client closes; the conformance client fails | client |
 | a peer that is gone | a ping every 15,000 ms; 45,000 ms with no inbound frame or pong | close `4408` | transport |
 | replay ring per session | 1,024 events and 4,194,304 bytes, each event counted by `:erlang.external_size/1`. A message is in the ring twice, as its deltas and as its `message_end`, so the ring holds about 2 MiB of new text | the oldest events go; an event over 4 MiB empties the ring and marks a gap, so a replay over it gives a snapshot | session (#659) |

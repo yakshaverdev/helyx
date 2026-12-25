@@ -7,7 +7,7 @@ use crate::blocks;
 use crate::convert;
 use crate::types::{
     AskAnswer, DiffScope, InteractionMode, NetError, NewWorktree, OrganizeAction, PermissionMode,
-    Route, Snapshot, Transcribe,
+    Route, Snapshot,
 };
 use helyx_client_core::link::Link;
 use helyx_client_core::operation::{self, Invalid, Operation};
@@ -142,21 +142,6 @@ impl Connection {
         let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
         let server = Server::paired(state).with_fallbacks(routes(fallbacks)?);
         Ok(start(server, None, listener))
-    }
-
-    /// As `paired_with_fallbacks`, with `storage` so pinned keys (such as the
-    /// server's mobile bundle Ed25519 key) persist across restarts.
-    #[uniffi::constructor]
-    pub fn paired_with_storage(
-        state: Vec<u8>,
-        fallbacks: Vec<Route>,
-        storage: Arc<dyn PairingStorage>,
-        listener: Arc<dyn NetListener>,
-    ) -> Result<Arc<Connection>, NetError> {
-        let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
-        let store = Arc::new(CallbackStore(storage));
-        let server = Server::paired(state).with_fallbacks(routes(fallbacks)?);
-        Ok(start(server, Some(store), listener))
     }
 
     /// Follows `session`, and stops following the one before.
@@ -463,34 +448,6 @@ impl Connection {
 
     pub fn push_unregister(&self, device: String) -> Result<u64, NetError> {
         self.perform(Ok(Operation::push_unregister(device)))
-    }
-
-    pub fn mobile_manifest(&self, platform: String) -> Result<u64, NetError> {
-        self.perform(Ok(Operation::mobile_manifest(platform)))
-    }
-
-    pub fn mobile_health(&self, version: String, status: String) -> Result<u64, NetError> {
-        self.perform(Ok(Operation::mobile_health(version, status)))
-    }
-
-    /// Transcribes `audio_base64`, the base64 (RFC 4648, with padding) of
-    /// the audio bytes, with the transcriber of the server. The reply comes
-    /// once as `WireReply::Transcript`. Gives the number of the send, whose
-    /// outcome comes in the snapshot.
-    pub fn voice_transcribe(
-        &self,
-        audio_base64: String,
-        options: Transcribe,
-    ) -> Result<u64, NetError> {
-        self.perform(Operation::voice_transcribe(
-            &audio_base64,
-            operation::Transcribe {
-                mime: options.mime,
-                language: options.language,
-                draft: options.draft,
-                cleanup_model: options.cleanup_model,
-            },
-        ))
     }
 
     /// Sends the op `op` with `params_json`, the JSON text of an object, as

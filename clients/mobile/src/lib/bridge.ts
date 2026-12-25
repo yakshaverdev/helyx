@@ -14,7 +14,6 @@ import type {
   Route,
   Snapshot,
   StartRequest,
-  Transcribe,
 } from "./types";
 
 /**
@@ -64,9 +63,6 @@ export interface Bridge {
   checkpointsRestore(session: string, turnId: string): Promise<number>;
   pushRegister(device: string, token: string, platform: string): Promise<number>;
   pushUnregister(device: string): Promise<number>;
-  mobileManifest(platform: string): Promise<number>;
-  mobileHealth(version: string, status: string): Promise<number>;
-  voiceTranscribe(audioBase64: string, options: Transcribe): Promise<number>;
   /**
    * Sends the op `op` with `paramsJson`, the JSON text of an object, as it
    * is: an op with no method of its own, such as the op of a product

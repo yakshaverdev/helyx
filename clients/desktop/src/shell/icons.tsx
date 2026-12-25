@@ -38,7 +38,6 @@ const PATHS = {
   // The v2 set.
   chevL: <path d="M10 3.5 5.5 8l4.5 4.5" />,
   sort: <path d="M5.25 6.25 8 3.5l2.75 2.75M5.25 9.75 8 12.5l2.75-2.75" />,
-  mic: <><rect x="6" y="2" width="4" height="7.5" rx="2" /><path d="M3.75 7.5a4.25 4.25 0 0 0 8.5 0M8 11.75V14" /></>,
   server: <><rect x="2.5" y="2.5" width="11" height="4.5" rx="1.25" /><rect x="2.5" y="9" width="11" height="4.5" rx="1.25" /><path d="M5 4.75h.01M5 11.25h.01" strokeWidth="2" /></>,
   laptop: <><rect x="3" y="3" width="10" height="7.25" rx="1.25" /><path d="M1.5 12.75h13" /></>,
   star: <path d="M8 2.5 9.47 6.28 13.52 6.51 10.38 9.07 11.41 12.99 8 10.8 4.59 12.99 5.62 9.07 2.48 6.51 6.53 6.28Z" />,

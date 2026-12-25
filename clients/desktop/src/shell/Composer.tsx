@@ -43,8 +43,6 @@ interface ComposerProps {
   onSaveLargePaste: (text: string) => Promise<string>;
   /** Opens the file dialog of the system. The paths go in the draft as cites. */
   onAttach: () => void;
-  /** Starts or stops dictation. None: this build has no dictation, and the button is not there. */
-  onDictate?: () => void;
   /** The modes at an elevated value that the foot of the model popover holds. Each one shows in the bar, so it is never hidden. */
   elevated: { key: string; label: string; detail: string }[];
   /** What a product puts in the foot of the model popover. */
@@ -279,7 +277,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             />
           )}
         </div>
-        {p.onDictate && <IconButton icon="mic" label="Dictation" shortcut="⇧⌘D" onClick={p.onDictate} />}
         {p.running && !canSend ? (
           <button type="button" className="send stop" aria-label="Interrupt" title="Interrupt  esc" onClick={p.onStop}>
             <Icon name="stop" />

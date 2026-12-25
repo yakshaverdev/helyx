@@ -4,7 +4,7 @@
 //! `resume`, `sessions.saved`, `providers.list`, `worktrees.list`,
 //! `worktrees.remove`, `git.diff`, `git.commit`, `git.push`,
 //! `checkpoints.list`, `checkpoints.diff`, `checkpoints.restore`,
-//! `voice.transcribe`, `session.organize`, `sessions.search`, `session.aside`,
+//! `session.organize`, `sessions.search`, `session.aside`,
 //! `session.handoff`, `pair.create`, `pair.list`, and `pair.revoke`; and a
 //! custom op of a product (`Operation::custom`), whose name and params the
 //! product gives. A constructor checks its input, so
@@ -44,10 +44,6 @@ pub const MAX_CWD_BYTES: usize = 1_024;
 pub const MAX_BRANCH_BYTES: usize = 64;
 /// The largest base of a new worktree (`Helyx.Worktree`).
 pub const MAX_BASE_BYTES: usize = 256;
-/// The largest base64 of the audio of a `voice.transcribe`: that of
-/// 25 MiB of audio (`Helyx.Voice.max_audio_bytes/0`). The request size of
-/// the wire holds a request to less in practice.
-pub const MAX_AUDIO_BASE64_BYTES: usize = (25 * 1_048_576_usize).div_ceil(3) * 4;
 /// The largest query of a `sessions.search`, in bytes (`Helyx.Store.search/3`).
 pub const MAX_QUERY_BYTES: usize = 1_000;
 /// The largest `limit` of a `sessions.search`.
@@ -198,7 +194,6 @@ enum Request {
     /// The records feed of the user (`docs/features/live-records.md`).
     RecordsSubscribe,
     RecordsUnsubscribe,
-    /// A transcription of base64 audio with the transcriber of the server.
     PushRegister {
         device: String,
         token: String,
@@ -206,17 +201,6 @@ enum Request {
     },
     PushUnregister {
         device: String,
-    },
-    MobileManifest {
-        platform: String,
-    },
-    MobileHealth {
-        version: String,
-        status: String,
-    },
-    VoiceTranscribe {
-        audio: String,
-        options: Transcribe,
     },
     /// A full-text search of the saved sessions.
     SessionsSearch {
@@ -340,17 +324,6 @@ pub struct NewWorktree {
     pub start_from_origin: bool,
 }
 
-/// The options of a `voice.transcribe`: the `mime` of the audio (such as
-/// `audio/webm`), a `language` code, the `draft` text around the cursor, and
-/// the `cleanup_model` ref that cleans the transcript.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Transcribe {
-    pub mime: Option<String>,
-    pub language: Option<String>,
-    pub draft: Option<String>,
-    pub cleanup_model: Option<String>,
-}
-
 /// The scope of a `git.diff`: the work tree and the index against `HEAD`,
 /// or the commits of the branch since its base.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -446,8 +419,6 @@ pub enum Invalid {
     /// A list of commit paths that is empty, or a path that is empty or has
     /// a NUL byte.
     Paths,
-    /// Audio whose base64 is empty or over `MAX_AUDIO_BASE64_BYTES`.
-    Audio,
     /// A search query with no word, or over `MAX_QUERY_BYTES`.
     Query,
     /// A `limit` of a `sessions.search` outside 1 to `MAX_SEARCH_LIMIT`.
@@ -503,7 +474,6 @@ impl Invalid {
             Invalid::Base => "the base must be a commit name of at most 256 bytes",
             Invalid::Message => "the commit message is blank or too large",
             Invalid::Paths => "the paths must be a list of names that are not empty",
-            Invalid::Audio => "the audio is empty or over 25 MiB",
             Invalid::Query => "the search has no word or is over 1000 bytes",
             Invalid::SearchLimit => "the limit of a search is 1 to 100",
             Invalid::AsideTooLarge => "the text is over 64 KiB",
@@ -840,28 +810,6 @@ impl Operation {
         Self(Request::PushUnregister { device })
     }
 
-    /// Get the manifest over the paired connection, including its verification key.
-    pub fn mobile_manifest(platform: String) -> Self {
-        Self(Request::MobileManifest { platform })
-    }
-
-    /// Report a bundle launch using the existing operator credential.
-    pub fn mobile_health(version: String, status: String) -> Self {
-        Self(Request::MobileHealth { version, status })
-    }
-
-    /// A `voice.transcribe` of `audio_base64`, the base64 (RFC 4648, with
-    /// padding) of the audio bytes.
-    pub fn voice_transcribe(audio_base64: &str, options: Transcribe) -> Result<Operation, Invalid> {
-        if audio_base64.is_empty() || audio_base64.len() > MAX_AUDIO_BASE64_BYTES {
-            return Err(Invalid::Audio);
-        }
-        Ok(Operation(Request::VoiceTranscribe {
-            audio: audio_base64.to_owned(),
-            options,
-        }))
-    }
-
     /// A `sessions.search` of the text of the saved sessions: every word of
     /// `query` must appear. `cwd` keeps one folder; `limit` is 1 to
     /// `MAX_SEARCH_LIMIT`, default 20.
@@ -1024,9 +972,6 @@ impl Operation {
             Request::RecordsUnsubscribe => "records.unsubscribe",
             Request::PushRegister { .. } => "push.register",
             Request::PushUnregister { .. } => "push.unregister",
-            Request::MobileManifest { .. } => "mobile.manifest",
-            Request::MobileHealth { .. } => "mobile.health",
-            Request::VoiceTranscribe { .. } => "voice.transcribe",
             Request::SessionsSearch { .. } => "sessions.search",
             Request::Aside { .. } => "session.aside",
             Request::Handoff { .. } => "session.handoff",
@@ -1068,9 +1013,6 @@ impl Operation {
             | Request::RecordsUnsubscribe
             | Request::PushRegister { .. }
             | Request::PushUnregister { .. }
-            | Request::MobileManifest { .. }
-            | Request::MobileHealth { .. }
-            | Request::VoiceTranscribe { .. }
             | Request::SessionsSearch { .. }
             | Request::PairCreate { .. }
             | Request::PairList
@@ -1213,20 +1155,6 @@ impl Operation {
                 ("platform", platform.as_str().into()),
             ]),
             Request::PushUnregister { device } => object([("device_id", device.as_str().into())]),
-            Request::MobileManifest { platform } => {
-                object([("platform", platform.as_str().into())])
-            }
-            Request::MobileHealth { version, status } => object([
-                ("version", version.as_str().into()),
-                ("status", status.as_str().into()),
-            ]),
-            Request::VoiceTranscribe { audio, options } => Params::new()
-                .str("audio", audio)
-                .opt_str("mime", options.mime.as_deref())
-                .opt_str("language", options.language.as_deref())
-                .opt_str("draft", options.draft.as_deref())
-                .opt_str("cleanup_model", options.cleanup_model.as_deref())
-                .build(),
             Request::SessionsSearch { query, cwd, limit } => Params::new()
                 .str("query", query)
                 .opt_str("cwd", cwd.as_deref())
@@ -1284,7 +1212,6 @@ pub fn deadline(op: &str) -> Option<Duration> {
         "checkpoints.list" => 70_000,
         "checkpoints.diff" => 160_000,
         "checkpoints.restore" => 220_000,
-        "voice.transcribe" => 155_000,
         "session.aside" | "session.handoff" => 35_000,
         "subscribe" => 5_000,
         _ => 6_000,

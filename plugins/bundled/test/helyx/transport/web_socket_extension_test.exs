@@ -67,8 +67,8 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
 
   defmodule ReservedId do
     @behaviour Extension
-    def id, do: "voice"
-    def ops(_opts), do: %{"custom.voice" => %{access: :credential, params: %{}}}
+    def id, do: "push"
+    def ops(_opts), do: %{"custom.push" => %{access: :credential, params: %{}}}
     def run(_, _, _, _), do: :ok
   end
 
@@ -150,7 +150,7 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     end
 
     reserved = ~w(
-      start voice.transcribe pair.other subscribe unsubscribe
+      start push.register pair.other subscribe unsubscribe
       records.other hub.other session.organize
     )
 
@@ -174,9 +174,9 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     bounded = {Product, ops: %{"bounded" => Map.put(cred, :deadline, 300_000)}}
     assert {:ok, _} = Extension.index([bounded], nil)
 
-    # Cap registered extension ids at 61 so adding mobile/push/voice never exceeds 64 advertised names.
+    # Cap registered extension ids at 63 so adding push never exceeds 64 advertised names.
     many =
-      for i <- 1..62 do
+      for i <- 1..64 do
         mod = Module.concat(__MODULE__, :"CapExt#{i}")
         id = "ext_#{i}"
 
@@ -196,8 +196,8 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
         mod
       end
 
-    assert {:ok, %{names: names}} = Extension.index(Enum.take(many, 61), nil)
-    assert length(names) == 61
+    assert {:ok, %{names: names}} = Extension.index(Enum.take(many, 63), nil)
+    assert length(names) == 63
     assert {:error, :invalid_options} = Extension.index(many, nil)
     assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :unknown, %{})
     assert {:error, "forbidden"} = Helyx.Hub.Access.access(nil, nil, :read, %{})

@@ -18,9 +18,8 @@ defmodule CodingAgent.Hub.RefusalTest do
 
   # Ops whose params name no user object (filtered ops are checked in saved_test.exs).
   @no_object ~w(sessions.live providers.list commands.list sessions.saved start unsubscribe hub.me hub.projects.list
-                worktrees.list worktrees.remove git.diff git.commit git.push voice.transcribe
-                sessions.search voice.synthesize push.register push.unregister mobile.manifest mobile.health
-                files.tree files.read
+                worktrees.list worktrees.remove git.diff git.commit git.push
+                sessions.search push.register push.unregister
                 hub.projects.create hub.tokens.list
                 pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)
@@ -46,18 +45,11 @@ defmodule CodingAgent.Hub.RefusalTest do
     %{hub: hub, port: WebSocket.port(transport)}
   end
 
-  test "user tokens read files and own checkpoints; others see missing session", context do
+  test "user tokens list commands and own checkpoints; others see missing session", context do
     repo = Path.join(context.tmp_dir, "repo")
     File.mkdir_p!(repo)
-    File.write!(Path.join(context.tmp_dir, "a.txt"), "a")
     {_out, 0} = System.cmd("git", ["init", "--quiet", repo], stderr_to_stdout: true)
     {_ann, ann} = user(context, "ann")
-
-    assert %{"ok" => true, "result" => %{"content" => "a"}} =
-             Client.request(ann, "0", "files.read", %{
-               "cwd" => context.tmp_dir,
-               "path" => "a.txt"
-             })
 
     assert %{"ok" => true, "result" => %{"commands" => cmds}} =
              Client.request(ann, "0b", "commands.list", %{"cwd" => repo})

@@ -294,19 +294,18 @@ describe("the model popover", () => {
 });
 
 describe("the composer", () => {
-  it("renders model/effort chip, dictation toggle, elevated mode badge, hero/tray/popover, and running states", () => {
+  it("renders model/effort chip, elevated mode badge, hero/tray/popover, and running states", () => {
     const base = composer();
     const bar = between(base, 'class="cbar"');
     expect(bar).toContain('aria-label="Model: Kestrel Large 4, thinking level High"');
     expect([text(between(bar, 'class="mchip"', 'class="send"')), count(bar, /<button/g)]).toEqual(["Kestrel Large 4· High", 3]);
-    expect(base).not.toMatch(/Effort|Dictation|class="elev"/);
+    expect(base).not.toMatch(/Effort|class="elev"/);
     expect(base).toMatch(/^<div class="composer  "/);
     inOrder(base, ['aria-label="Attach or cite files"', 'class="mchip"', 'aria-label="Send"']);
 
     const noEffort = composer({ model: model("kestrel/small-4"), effort: null });
     expect(noEffort).toContain('aria-label="Model: Kestrel Small 4"');
     expect(noEffort).not.toContain('class="e"');
-    inOrder(composer({ onDictate: noop }), ['class="mchip"', 'aria-label="Dictation"', 'aria-label="Send"']);
     inOrder(composer({ elevated: [{ key: "permission", label: "Full access", detail: "Nothing asks." }] }), ['class="elev" title="Full access: Nothing asks."', "Full access", 'class="mchip"']);
 
     const hero = composer({ tray: <div className="c-target">TRAY</div>, hero: true, pickerOpen: true });

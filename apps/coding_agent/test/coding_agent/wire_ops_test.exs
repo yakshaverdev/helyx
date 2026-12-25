@@ -41,14 +41,11 @@ defmodule CodingAgent.WireOpsTest do
     %{dir: dir, repo: repo, existing_wt: existing_wt, head: git_head!(repo)}
   end
 
-  test "binding validates coding parameters and file deadlines" do
+  test "binding validates coding parameters" do
     {:ok, extensions} = Extension.index([CodingAgent.WireOps], nil)
     assert CodingAgent.WireOps.id() == "coding"
     assert extensions.names == ["coding"]
     env = %{core: :none, extensions: extensions}
-    assert Ops.deadline("files.tree", true) == 20_000
-    assert Ops.deadline("files.read", true) == 20_000
-    assert {:ok, %{deadline: 20_000, slot?: true}} = Ops.bind(env, "files.tree", %{"cwd" => "/"})
 
     bad_wt = %{"branch" => "a", "extra" => true}
 
@@ -60,7 +57,7 @@ defmodule CodingAgent.WireOpsTest do
     end
   end
 
-  test "default server rejects git, worktree, file, and checkpoint ops with zero side effects across absent, ordinary, revoked, and operator identities",
+  test "default server rejects git, worktree, and checkpoint ops with zero side effects across absent, ordinary, revoked, and operator identities",
        context do
     # 1. Absent identity (loopback open server, no authority).
     %{core: open_core, port: open_port} = serve(context.dir, tag: :open, hub: false)
@@ -130,7 +127,7 @@ defmodule CodingAgent.WireOpsTest do
     assert %{"record" => %{"cwd" => ^expected}} = ok!(ann, "hub.records.get", %{"session" => id})
   end
 
-  test "WireOps accepts git, worktree, file, and checkpoint ops", %{dir: dir, repo: repo} do
+  test "WireOps accepts git, worktree, and checkpoint ops", %{dir: dir, repo: repo} do
     %{port: port} = serve(dir, max_live_sessions: 10, extensions: [CodingAgent.WireOps])
     socket = open_hub(port, nil)
     params = %{"cwd" => repo, "model" => "fake/echo", "worktree" => %{"branch" => "enabled"}}
@@ -161,11 +158,6 @@ defmodule CodingAgent.WireOpsTest do
     assert File.dir?(path)
     %{"worktrees" => trees} = ok!(socket, "worktrees.list", cwd)
     assert Enum.any?(trees, &(&1["branch"] == "helyx/enabled"))
-
-    %{"entries" => entries} = ok!(socket, "files.tree", cwd)
-    assert Enum.any?(entries, &(&1["path"] == "a.txt"))
-    read = ok!(socket, "files.read", %{"cwd" => repo, "path" => "a.txt"})
-    assert read["content"] == "edited\n"
 
     %{"files" => files} = ok!(socket, "git.diff", cwd)
     assert Enum.any?(files, &(&1["path"] == "a.txt"))
@@ -219,8 +211,6 @@ defmodule CodingAgent.WireOpsTest do
           {"git.push", cwd},
           {"worktrees.list", cwd},
           {"worktrees.remove", %{"path" => existing_wt.path, "force" => true}},
-          {"files.tree", cwd},
-          {"files.read", %{"cwd" => repo, "path" => "a.txt"}},
           {"checkpoints.list", %{"session" => session}},
           {"checkpoints.diff", %{"session" => session, "from" => "t1"}},
           {"checkpoints.restore", %{"session" => session, "turn_id" => "t1"}}

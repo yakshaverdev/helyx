@@ -1,11 +1,8 @@
 defmodule CodingAgent.WireOps do
-  @moduledoc "Git, worktree, checkpoint and file operations for coding clients."
+  @moduledoc "Git, worktree, and checkpoint operations for coding clients."
   @behaviour Helyx.Transport.WebSocket.Extension
   alias Helyx.{Checkpoint, Git, Worktree}
   alias Helyx.Transport.WebSocket.Wire
-
-  # The git runner of `CodingAgent.Files` takes at most 15,000 ms, plus a margin.
-  @files_ms 20_000
 
   @impl true
   def id, do: "coding"
@@ -49,27 +46,6 @@ defmodule CodingAgent.WireOps do
       "checkpoints.restore" => %{
         access: :write,
         params: %{"session" => {:required, :string}, "turn_id" => {:required, :string}}
-      },
-      "files.tree" => %{
-        access: :credential,
-        params: %{
-          "cwd" => {:required, :string},
-          "prefix" => {:optional, :string},
-          "max_entries" => {:optional, :int}
-        },
-        slot?: true,
-        deadline: @files_ms
-      },
-      "files.read" => %{
-        access: :credential,
-        params: %{
-          "cwd" => {:required, :string},
-          "path" => {:required, :string},
-          "offset" => {:optional, :int},
-          "limit" => {:optional, :int}
-        },
-        slot?: true,
-        deadline: @files_ms
       }
     }
 
@@ -170,23 +146,6 @@ defmodule CodingAgent.WireOps do
   def run("checkpoints.restore", values, %{core: core}, _opts),
     do: checkpoints_restore(core, values)
 
-  def run("files.tree", values, _env, _opts) do
-    opts =
-      [prefix: values["prefix"], max_entries: values["max_entries"], hold: false]
-      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
-
-    with {:ok, cwd} <- folder(values["cwd"]), do: files(CodingAgent.Files.tree(cwd, opts))
-  end
-
-  def run("files.read", values, _env, _opts) do
-    opts =
-      [offset: values["offset"], max_bytes: values["limit"]]
-      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
-
-    with {:ok, cwd} <- folder(values["cwd"]),
-         do: files(CodingAgent.Files.read(cwd, values["path"], opts))
-  end
-
   defp checkpoints_list(core, session) do
     case session_cwd(core, session) do
       {:ok, nil} ->
@@ -266,25 +225,4 @@ defmodule CodingAgent.WireOps do
       "created_at" => DateTime.to_unix(item.created_at, :millisecond)
     }
   end
-
-  # An absolute folder that exists; `CodingAgent.Files` keeps every path under it.
-  defp folder(cwd) do
-    if Path.type(cwd) == :absolute and File.dir?(cwd),
-      do: {:ok, cwd},
-      else: {:error, :invalid_cwd}
-  end
-
-  defp files({:ok, result}), do: {:ok, Wire.value(result)}
-
-  defp files({:error, :outside_root}),
-    do: {:error, "bad_params", "the path leaves the folder"}
-
-  defp files({:error, :not_directory}),
-    do: {:error, "bad_params", "the prefix is not a folder"}
-
-  defp files({:error, reason}) when reason in [:enoent, :not_regular, :enotdir],
-    do: {:error, :not_found}
-
-  defp files({:error, text}) when is_binary(text), do: {:error, "failed", text}
-  defp files({:error, reason}), do: {:error, "failed", Helyx.Reason.text(reason)}
 end

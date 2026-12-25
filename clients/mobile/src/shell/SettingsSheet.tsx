@@ -1,15 +1,12 @@
-// Settings: General, Appearance, Providers, Server and pairing, Updates and
-// safe mode, then the group of the product. A row has one title, one
-// sentence, and one control. A `rule` line divides rows. There is no `More`
-// or `Advanced` page.
+// Settings: General, Appearance, Providers, Server and pairing, then the
+// group of the product. A row has one title, one sentence, and one control.
+// A `rule` line divides rows. There is no `More` or `Advanced` page.
 
 import Constants from "expo-constants";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { View } from "react-native";
 import pkg from "../../package.json";
 import { providerStates } from "../lib/models";
-import { useOta } from "../lib/otaRuntime";
-import type { UpdateCheck } from "../lib/ota";
 import { formatRoute, routeKind } from "../lib/pairing";
 import { useAppState, useStore, type Appearance } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
@@ -48,26 +45,10 @@ export function SettingRow({ title, sentence, control, first }: { title: string;
   );
 }
 
-function checkText(check: UpdateCheck): string {
-  switch (check.state) {
-    case "current":
-      return "This is the newest version.";
-    case "available":
-      return `Version ${check.manifest.version} is ready.`;
-    case "incompatible":
-      return `Version ${check.manifest.version} needs a new build of the app.`;
-    case "error":
-      return check.reason;
-  }
-}
-
 export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
   const store = useStore();
   const state = useAppState();
   const products = useProducts();
-  const ota = useOta();
-  const [check, setCheck] = useState<UpdateCheck | null>(null);
-  const [checking, setChecking] = useState(false);
   const ctx: ShellContext = { store, state, thread: null };
   const server = state.server;
   const providers = providerStates(state.snapshot.providers);
@@ -162,50 +143,6 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
             }}
           />
         </View>
-      </Group>
-
-      <Group title="Updates and safe mode">
-        <SettingRow first title="Version" sentence={version} />
-        <SettingRow
-          title="Safe mode"
-          sentence={ota?.boot.safeMode ? "On: the last two starts failed, so the product layer is off." : "Off. Two failed starts in a row turn it on."}
-          control={ota?.boot.safeMode ? <Button label="Leave" kind="quiet" onPress={() => void ota.controller.leaveSafeMode()} /> : null}
-        />
-        <SettingRow
-          title="Check for an update"
-          sentence={
-            !ota?.controller.enabled
-              ? "Over-the-wire updates are disabled in this build."
-              : check
-                ? checkText(check)
-                : "The server of your pairing ships the bundles."
-          }
-          control={
-            !ota?.controller.enabled ? null : check?.state === "available" ? (
-              <Button label="Update" kind="ink" disabled={checking} onPress={async () => {
-                if (!ota) return;
-                setChecking(true);
-                try {
-                  if (!(await ota.controller.applyUpdate())) setCheck({ state: "error", reason: "No matching verified update is available." });
-                } catch (error) {
-                  setCheck({ state: "error", reason: error instanceof Error ? error.message : "The update could not be downloaded." });
-                } finally { setChecking(false); }
-              }} />
-            ) : (
-              <Button
-                label={checking ? "Checking…" : "Check"}
-                kind="quiet"
-                disabled={!ota || checking}
-                onPress={async () => {
-                  if (!ota) return;
-                  setChecking(true);
-                  setCheck(await ota.controller.checkForUpdate());
-                  setChecking(false);
-                }}
-              />
-            )
-          }
-        />
       </Group>
 
       {ProductSettings ? <ProductSettings ctx={ctx} /> : null}

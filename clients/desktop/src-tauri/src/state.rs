@@ -385,9 +385,6 @@ pub enum ReplyView {
     SessionsSearch {
         hits: Vec<SearchHitView>,
     },
-    Transcript {
-        text: String,
-    },
     CheckpointsList {
         checkpoints: Vec<CheckpointView>,
     },
@@ -440,7 +437,6 @@ impl ReplyView {
             Reply::SessionsSearch(hits) => ReplyView::SessionsSearch {
                 hits: hits.into_iter().map(SearchHitView::from).collect(),
             },
-            Reply::Transcript(text) => ReplyView::Transcript { text },
             Reply::CheckpointsList(list) => ReplyView::CheckpointsList {
                 checkpoints: list.into_iter().map(CheckpointView::from).collect(),
             },
@@ -1721,7 +1717,7 @@ mod tests {
 
         shared
             .replies
-            .push((Some(1), Reply::Transcript("words".into())));
+            .push((Some(1), Reply::GitPush("pushed".into())));
         bridge.absorb(&mut shared);
         let snapshot = bridge.snapshot(&shared);
         assert_eq!(snapshot.initial_cwd.as_deref(), Some("/p"));
@@ -1865,7 +1861,6 @@ mod tests {
             pin: PIN.into(),
             name: name.into(),
             key: helyx_client_core::key::Key::generate(),
-            bundle_key: None,
         };
         servers.store().save(&state, true).unwrap();
     }

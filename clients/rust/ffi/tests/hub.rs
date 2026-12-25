@@ -6,7 +6,7 @@ use helyx_client_core::json::{Json, decode};
 use helyx_client_ffi::{
     Checkpoint, Connection, DiffScope, GitFile, Inbox, InboxState, InteractionMode, NetError,
     NetListener, NewWorktree, OrganizeAction, ParentKind, PermissionMode, Route, SearchHit,
-    SendOutcome, Snapshot, Transcribe, WireReply, Worktree,
+    SendOutcome, Snapshot, WireReply, Worktree,
 };
 use helyx_client_net::stub;
 use std::collections::HashMap;
@@ -116,7 +116,6 @@ fn result(op: &str, params: &Json) -> Result<String, &'static str> {
         "checkpoints.list" => r#"{"checkpoints":[{"turn_id":"t1","ref":"refs/helyx/checkpoints/s1/t1","sha":"abc","created_at":42}]}"#.into(),
         "checkpoints.diff" => r#"{"diff":"d","truncated":true}"#.into(),
         "checkpoints.restore" => r#"{"restored":true,"turn_id":"t1"}"#.into(),
-        "voice.transcribe" => r#"{"text":"hello"}"#.into(),
         "session.organize" => format!(r#"{{"record":{RECORD}}}"#),
         _ => "{}".into(),
     })
@@ -318,25 +317,17 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
         conn.checkpoints_diff("s1".into(), "t1".into(), None)
             .unwrap(),
         conn.checkpoints_restore("s1".into(), "t1".into()).unwrap(),
-        conn.voice_transcribe(
-            "AAAA".into(),
-            Transcribe {
-                mime: Some("audio/mp4".into()),
-                ..Transcribe::default()
-            },
-        )
-        .unwrap(),
     ];
     let failed = conn.git_push("/bad".into()).unwrap();
-    assert!(sends.iter().copied().eq(1..=14), "sends={sends:?}");
-    assert_eq!(failed, 15);
+    assert!(sends.iter().copied().eq(1..=13), "sends={sends:?}");
+    assert_eq!(failed, 14);
 
     watch.until(|snap| {
         replies.extend(snap.replies.iter().cloned());
         for o in &snap.outcomes {
             outcomes.insert(o.send, o.outcome.clone());
         }
-        (1..=15).all(|id| matches!(outcomes.get(&id), Some(o) if *o != SendOutcome::Pending))
+        (1..=14).all(|id| matches!(outcomes.get(&id), Some(o) if *o != SendOutcome::Pending))
     });
 
     for send in sends {
@@ -344,7 +335,7 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
     }
     assert!(matches!(outcomes[&failed], SendOutcome::Failed { .. }));
 
-    // The ten replies of the git and helper ops, each once; the failed push gives none.
+    // The nine replies of the git and helper ops, each once; the failed push gives none.
     let expected = [
         WireReply::GitDiff {
             send: 5,
@@ -396,9 +387,6 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
         WireReply::CheckpointsRestore {
             turn_id: "t1".into(),
         },
-        WireReply::Transcript {
-            text: "hello".into(),
-        },
     ];
     assert_eq!(replies.len(), expected.len(), "{replies:?}");
     for reply in &expected {
@@ -449,10 +437,6 @@ fn each_operation_goes_on_the_wire_and_each_reply_comes_once() {
             "checkpoints.restore",
             &[r#"{"session":"s1","turn_id":"t1"}"#],
         ),
-        (
-            "voice.transcribe",
-            &[r#"{"audio":"AAAA","mime":"audio/mp4"}"#],
-        ),
     ];
     for &(op, expected_params) in expected_wire {
         let got: Vec<Json> = wire
@@ -497,12 +481,11 @@ fn invalid_inputs_and_empty_fallback_host_are_refused() {
         effort_err.to_string(),
         "the effort must be 1 to 32 bytes of a-z, 0-9, '_', and '-'"
     );
-    let refused_ops: [Result<u64, NetError>; 6] = [
+    let refused_ops: [Result<u64, NetError>; 5] = [
         conn.git_diff("/r".into(), DiffScope::Uncommitted, Some("main".into())),
         conn.git_commit("/r".into(), " ".into(), None),
         conn.search_sessions(" ".into(), None, None),
         conn.search_sessions("q".into(), None, Some(1_000)),
-        conn.voice_transcribe(String::new(), Transcribe::default()),
         conn.checkpoints_diff("s1".into(), "refs/helyx/checkpoints/s2/t1".into(), None),
     ];
     for (i, res) in refused_ops.into_iter().enumerate() {

@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_LINK, MockServer } from "../lib/mock";
-import type { KeyValue } from "../lib/ota";
+import type { KeyValue } from "../lib/secureStorage";
 import { Store } from "../lib/store";
 import { EMPTY_SNAPSHOT, type DiffScope, type Snapshot } from "../lib/types";
 import { CODING_OP_TIMEOUT_MARGIN_MS, CODING_OP_TIMEOUT_MS, codingOf, codingState } from "../products/coding_agent/codingStore";

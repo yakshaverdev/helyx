@@ -101,8 +101,6 @@ export type WireReply =
   | { type: "aside"; text: string }
   | { type: "handoff"; prompt: string; sourceSession: string }
   | { type: "sessionsSearch"; hits: SearchHit[] }
-  | { type: "mobileManifest"; send: number; json: string }
-  | { type: "transcript"; text: string }
   | { type: "checkpointsList"; send: number; checkpoints: Checkpoint[] }
   | { type: "checkpointsDiff"; send: number; diff: string; truncated: boolean }
   | { type: "checkpointsRestore"; turnId: string }
@@ -155,13 +153,6 @@ export interface NewWorktree {
   branch: string;
   base: string | null;
   startFromOrigin: boolean;
-}
-
-export interface Transcribe {
-  mime: string | null;
-  language: string | null;
-  draft: string | null;
-  cleanupModel: string | null;
 }
 
 export type Status = "idle" | "running" | "waiting" | "stopped";

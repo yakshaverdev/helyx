@@ -1,8 +1,8 @@
 # Config of dejatest (https://github.com/yakshaverdev/dejatest), which skips a
 # test run that already passed on identical code. See "Test cache" in AGENTS.md.
 
-# HELYX_SLOW selects the test tier (test_helper.exs). The voice and OpenCode
-# code reads the other names from the environment.
+# HELYX_SLOW selects the test tier (test_helper.exs). Provider tests read the
+# other names from the environment.
 env = ["HELYX_*", "OPENAI_API_KEY", "OPENCODE_*"]
 
 # No test reads these paths. Do not add:
