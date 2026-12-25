@@ -1,6 +1,6 @@
 # Desktop Shell: Tauri v2 over Rust `core` + `net`
 
-Status: accepted on 2026-12-09. Supersedes the GPUI desktop shell choice in `docs/adr/0006-client-contract.md` and `docs/adr/0016-simplification-reset.md` §4 for desktop; SwiftUI remains the native iOS client. §2 is superseded by `docs/adr/0018-mobile-shell-expo-rn.md`: the mobile client moves to Expo/React Native in `clients/mobile/`.
+Status: accepted on 2026-12-09. Supersedes the GPUI desktop shell choice in `docs/adr/0006-client-contract.md` and `docs/adr/0016-simplification-reset.md` §4 for desktop; SwiftUI remains the native iOS client. §2 is superseded by `docs/adr/0018-mobile-shell-expo-rn.md`: the mobile client moves to Expo/React Native in `clients/mobile/`. The client-kit domain ownership in §1 (Rust `core` owning protocol state/folding) is superseded by `docs/adr/0019-shared-typescript-wire-client.md`: Tauri remains the desktop shell, with Rust owning transport/security and `clients/shared/wire/` owning protocol state.
 
 ## Context
 

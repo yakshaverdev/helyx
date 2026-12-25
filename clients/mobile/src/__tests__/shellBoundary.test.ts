@@ -69,8 +69,10 @@ describe("the shell boundary", () => {
     expect(store, "lib/store.ts").not.toMatch(/from "\.\.\/products\//);
   });
 
-  it("keeps all shared files free of product words", () => {
-    const sharedFiles = files(SHARED);
+  it("keeps all shared bare-shell files free of product words", () => {
+    // `clients/shared/wire/` implements wire protocol 1 (replacing `clients/rust/core`),
+    // whose schema includes optional extension ops (`git.*`, `worktrees.*`, `checkpoints.*`, `push.*`).
+    const sharedFiles = files(SHARED).filter((p) => !relative(SHARED, p).startsWith("wire/") && !relative(SHARED, p).startsWith("wire\\"));
     expect(sharedFiles.length).toBeGreaterThan(4);
     for (const path of sharedFiles) {
       const found = hits(readFileSync(path, "utf8"));
