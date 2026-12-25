@@ -721,9 +721,231 @@ defmodule Helyx.Provider.AntigravityTest do
 
     assert %{"sessionId" => "s1"} = sent(resume, "session/load")
     assert sent_msg(resume, "session/new") == nil
+
+    # Resuming a session stuck in plan mode with interaction_mode: :default resets to default mode.
+    leave_plan =
+      fake(tmp, "leave_plan", [
+        {"session/load",
+         [
+           %{
+             id: "@",
+             result: %{
+               modes: %{
+                 currentModeId: "plan",
+                 availableModes: [%{id: "default"}, %{id: "plan"}]
+               }
+             }
+           }
+         ]},
+        {"session/prompt", [ended("end_turn")]}
+      ])
+
+    assert [{:done, %{stop_reason: :end_turn}}] =
+             run_turn(leave_plan,
+               resume_id: HarnessIO.session_id("s1", ["acp"]),
+               interaction_mode: :default
+             )
+
+    assert %{"sessionId" => "s1", "modeId" => "default"} = sent(leave_plan, "session/set_mode")
+
+    # Resuming a session stuck in plan mode via configOptions also exits plan mode.
+    leave_plan_cfg =
+      fake(tmp, "leave_plan_cfg", [
+        {"session/load",
+         [
+           %{
+             id: "@",
+             result: %{
+               configOptions: [
+                 %{
+                   id: "mode",
+                   category: "mode",
+                   currentValue: "plan",
+                   options: [%{value: "default", name: "Default"}, %{value: "plan", name: "Plan"}]
+                 }
+               ]
+             }
+           }
+         ]},
+        {"session/set_config_option",
+         [
+           %{
+             id: "@",
+             result: %{
+               configOptions: [%{id: "model", category: "model", currentValue: "m"}]
+             }
+           }
+         ]},
+        {"session/prompt", [ended("end_turn")]}
+      ])
+
+    assert [{:done, %{stop_reason: :end_turn}}] =
+             run_turn(leave_plan_cfg,
+               resume_id: HarnessIO.session_id("s1", ["acp"]),
+               interaction_mode: :default
+             )
+
+    assert Enum.any?(
+             lines(leave_plan_cfg),
+             &match?(
+               %{
+                 "method" => "session/set_config_option",
+                 "params" => %{"configId" => "mode", "value" => "default"}
+               },
+               &1
+             )
+           )
+
+    # Failed session/set_mode fails initialization cleanly instead of continuing in the wrong mode.
+    bad_mode =
+      fake(tmp, "bad_mode", [
+        {"session/set_mode", [%{id: "@", error: %{code: -32_602, message: "mode rejected"}}]}
+      ])
+
+    assert {:error, %Helyx.ProviderError{provider: "antigravity", kind: "session/set_mode"}} =
+             connect(bad_mode, interaction_mode: :plan)
+
+    # Partial pending rawInput merges with in_progress (without repeating earlier keys);
+    # final rawOutput wins over earlier in_progress content; late update after completed does not re-open.
+    merged_prompt = [
+      update(%{
+        sessionUpdate: "tool_call",
+        toolCallId: "c2",
+        kind: "execute",
+        title: "Run",
+        status: "pending",
+        rawInput: %{cwd: "/tmp"}
+      }),
+      update(%{
+        sessionUpdate: "tool_call_update",
+        toolCallId: "c2",
+        status: "in_progress",
+        rawInput: %{command: "pwd"},
+        content: [%{type: "content", content: %{text: "Running..."}}]
+      }),
+      update(%{
+        sessionUpdate: "tool_call_update",
+        toolCallId: "c2",
+        status: "completed",
+        rawOutput: %{output: "/tmp\n"}
+      }),
+      update(%{
+        sessionUpdate: "tool_call_update",
+        toolCallId: "c2",
+        status: "in_progress",
+        rawInput: %{command: "stale"}
+      }),
+      ended("end_turn")
+    ]
+
+    merged = fake(tmp, "merged_tool", [{"session/prompt", merged_prompt}])
+
+    expected_call = %Message.ToolCall{
+      id: "c2",
+      name: "execute",
+      arguments: %{"cwd" => "/tmp", "command" => "pwd", "title" => "Run"}
+    }
+
+    assert [
+             {:resume_id, _, 0},
+             {:tool_call, ^expected_call},
+             {:tool_result, "c2", {:ok, "/tmp\n"}},
+             {:done, %{stop_reason: :end_turn}}
+           ] = run_turn(merged)
   end
 
   test "permissions: supervised allow/deny, auto-allow, interrupt, and close", %{tmp_dir: tmp} do
+    # fetch is not auto-allowed under auto_accept_edits; edit is not auto-allowed in plan mode even under full_access.
+    fetch_ask = %{
+      id: 9,
+      method: "session/request_permission",
+      params: %{
+        sessionId: "s1",
+        toolCall: %{toolCallId: "f1", title: "Fetch", kind: "fetch"},
+        options: [%{optionId: "yes", kind: "allow_once"}, %{optionId: "no", kind: "reject_once"}]
+      }
+    }
+
+    fetch_dir = fake(tmp, "fetch_ask", [{"session/prompt", [fetch_ask]}])
+    {_from, actions, state} = start_turn(fetch_dir, permission_mode: :auto_accept_edits)
+    {actions, state} = pump(Antigravity, state, actions, &approval?/1)
+    assert List.last(events(actions)) == {:approval, "9", "f1"}
+    close(state)
+
+    # Pending edit followed by id-only permission request still asks in plan mode under full_access.
+    plan_edit_pending =
+      update(%{
+        sessionUpdate: "tool_call",
+        toolCallId: "e1",
+        title: "Edit",
+        kind: "edit",
+        status: "pending",
+        rawInput: %{path: "a.ex"}
+      })
+
+    plan_edit_ask = %{
+      id: 10,
+      method: "session/request_permission",
+      params: %{
+        sessionId: "s1",
+        toolCall: %{toolCallId: "e1"},
+        options: [%{optionId: "yes", kind: "allow_once"}, %{optionId: "no", kind: "reject_once"}]
+      }
+    }
+
+    plan_edit_dir =
+      fake(tmp, "plan_edit_ask", [{"session/prompt", [plan_edit_pending, plan_edit_ask]}])
+
+    {_from, actions, state} =
+      start_turn(plan_edit_dir, permission_mode: :full_access, interaction_mode: :plan)
+
+    {actions, state} = pump(Antigravity, state, actions, &approval?/1)
+    assert List.last(events(actions)) == {:approval, "10", "e1"}
+    close(state)
+
+    # Auto-approved permission request still preserves tool call details before completion.
+    auto_perm = %{
+      id: 11,
+      method: "session/request_permission",
+      params: %{
+        sessionId: "s1",
+        toolCall: %{
+          toolCallId: "a1",
+          kind: "execute",
+          title: "Echo",
+          rawInput: %{command: "echo hi"}
+        },
+        options: [%{optionId: "yes", kind: "allow_once"}]
+      }
+    }
+
+    auto_done =
+      update(%{
+        sessionUpdate: "tool_call_update",
+        toolCallId: "a1",
+        status: "completed",
+        rawOutput: "hi\n"
+      })
+
+    auto_dir =
+      fake(tmp, "auto_details", [
+        {"session/prompt", [auto_perm]},
+        {"reply.11", [auto_done, ended("end_turn")]}
+      ])
+
+    auto_call = %Message.ToolCall{
+      id: "a1",
+      name: "execute",
+      arguments: %{"command" => "echo hi", "title" => "Echo"}
+    }
+
+    assert [
+             {:resume_id, _, 0},
+             {:tool_call, ^auto_call},
+             {:tool_result, "a1", {:ok, "hi\n"}},
+             {:done, %{stop_reason: :end_turn}}
+           ] = run_turn(auto_dir, permission_mode: :full_access)
+
     reply = [update(tool("completed", %{sessionUpdate: "tool_call_update"})), ended("end_turn")]
 
     for {label, decision, option} <- [{"allow", :allow, "yes"}, {"deny", {:deny, "no"}, "no"}] do

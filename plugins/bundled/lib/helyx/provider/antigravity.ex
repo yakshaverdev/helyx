@@ -23,7 +23,9 @@ defmodule Helyx.Provider.Antigravity do
   permission mode decides how Helyx answers `session/request_permission`:
   `:supervised` asks the session for every request, `:auto_accept_edits` allows
   reads and edits and asks for the rest, and `:auto` and `:full_access` allow
-  all. Plan mode selects the agent's `plan` session mode when it offers one. A
+  all (except `edit`, `delete`, and `move` in `:plan` interaction mode, which
+  always ask). Plan mode selects the agent's `plan` session mode when it
+  offers one. A
   running transport gives the program the `/mcp` server of the Helyx tools as
   an HTTP `mcpServers` entry with a bearer header.
   """
@@ -36,7 +38,7 @@ defmodule Helyx.Provider.Antigravity do
   @program "agy"
   @args ~w(acp)
   @cache_key :antigravity_models_cache
-  @probe_name :helyx_antigravity_probe
+  @probes_key :antigravity_active_probes
   @ok_ttl_ms 60_000
   @err_ttl_ms 5_000
   @default_wait_ms 5_000
@@ -150,64 +152,68 @@ defmodule Helyx.Provider.Antigravity do
   defp to_status({:error, _reason}),
     do: %{kind: :harness, available: true, models: [], model_info: [], reason: :unavailable}
 
-  # Deduplicate concurrent probes for the same executable via one named coordinator process.
+  # Deduplicate concurrent probes per executable via one self-terminating process.
   defp single_flight(exe, last_ok, started_at, opts) do
     wait_ms = Keyword.get(opts, :timeout_ms, @default_wait_ms) + 750
+    ref = make_ref()
 
-    case start_or_join_probe(exe, started_at, opts) do
-      {:ok, pid} -> await_probe(exe, pid, wait_ms, last_ok)
-      :retry -> single_flight(exe, last_ok, started_at, opts)
+    case join_or_start_probe(exe, started_at, opts, ref) do
+      {:hit, result} -> result
+      {:wait, pid} -> await_probe(exe, pid, ref, wait_ms, last_ok)
     end
   end
 
-  defp start_or_join_probe(exe, started_at, opts) do
-    case Process.whereis(@probe_name) do
-      pid when is_pid(pid) ->
-        {:ok, pid}
-
-      nil ->
-        parent = self()
-        ref = make_ref()
-
-        pid =
-          spawn(fn ->
-            try do
-              Process.register(self(), @probe_name)
-              send(parent, {ref, :registered})
-              run_probe_coordinator(exe, started_at, opts)
-            rescue
-              ArgumentError -> send(parent, {ref, :taken})
-            end
-          end)
-
-        receive do
-          {^ref, :registered} -> {:ok, pid}
-          {^ref, :taken} -> :retry
-        after
-          500 -> :retry
-        end
-    end
-  end
-
-  defp run_probe_coordinator(exe, started_at, opts) do
+  defp join_or_start_probe(exe, started_at, opts, ref) do
     parent = self()
-    worker = spawn_monitor(fn -> send(parent, {:probe_result, discover(opts)}) end)
-    {result, waiters} = collect_probe_waiters(worker, [])
-    effective = record_probe_result(exe, result, started_at, opts)
-    for {pid, ref} <- waiters, do: send(pid, {ref, effective})
+
+    with_cache_lock(fn ->
+      case lookup_cache(exe, System.monotonic_time(:millisecond)) do
+        {:hit, result} -> {:hit, result}
+        {:miss, _last_ok} -> join_or_start_locked(exe, started_at, opts, parent, ref)
+      end
+    end)
   end
 
-  defp collect_probe_waiters({worker_pid, worker_ref} = worker, waiters) do
-    receive do
-      {:wait, pid, ref} ->
-        collect_probe_waiters(worker, [{pid, ref} | waiters])
+  defp join_or_start_locked(exe, started_at, opts, parent, ref) do
+    probes = Application.get_env(:helyx_plugins, @probes_key, %{})
+    pid = Map.get(probes, exe)
 
-      {:probe_result, result} ->
-        Process.demonitor(worker_ref, [:flush])
-        {result, drain_waiters(waiters)}
+    if is_pid(pid) and Process.alive?(pid) do
+      send(pid, {:wait, parent, ref})
+      {:wait, pid}
+    else
+      pid = spawn(fn -> run_probe(exe, started_at, opts, [{parent, ref}]) end)
+      Application.put_env(:helyx_plugins, @probes_key, Map.put(probes, exe, pid))
+      {:wait, pid}
+    end
+  end
 
-      {:DOWN, ^worker_ref, :process, ^worker_pid, _reason} ->
-        {{:error, :unavailable}, drain_waiters(waiters)}
+  defp run_probe(exe, started_at, opts, initial_waiters) do
+    result = discover(opts)
+    effective = finish_probe(exe, result, started_at, opts)
+    for {pid, ref} <- drain_waiters(initial_waiters), do: send(pid, {ref, effective})
+  after
+    clear_probe(exe, self())
+  end
+
+  defp finish_probe(exe, result, started_at, opts) do
+    me = self()
+
+    with_cache_lock(fn ->
+      effective = record_probe_result_locked(exe, result, started_at, opts)
+      delete_probe_locked(exe, me)
+      effective
+    end)
+  end
+
+  defp clear_probe(exe, me),
+    do: with_cache_lock(fn -> delete_probe_locked(exe, me) end)
+
+  defp delete_probe_locked(exe, me) do
+    probes = Application.get_env(:helyx_plugins, @probes_key, %{})
+
+    if Map.get(probes, exe) == me do
+      Application.put_env(:helyx_plugins, @probes_key, Map.delete(probes, exe))
     end
   end
 
@@ -219,10 +225,8 @@ defmodule Helyx.Provider.Antigravity do
     end
   end
 
-  defp await_probe(exe, pid, wait_ms, last_ok) do
-    ref = make_ref()
+  defp await_probe(exe, pid, ref, wait_ms, last_ok) do
     mon = Process.monitor(pid)
-    send(pid, {:wait, self(), ref})
 
     receive do
       {^ref, result} ->
@@ -241,20 +245,18 @@ defmodule Helyx.Provider.Antigravity do
     end
   end
 
-  defp record_probe_result(exe, result, started_at, opts) do
-    with_cache_lock(fn ->
-      case current_cache(exe) do
-        {cur_result, _cur_ok, updated_at}
-        when updated_at > started_at and (elem(result, 0) == :error or elem(cur_result, 0) == :ok) ->
-          cur_result
+  defp record_probe_result_locked(exe, result, started_at, opts) do
+    case current_cache(exe) do
+      {cur_result, _cur_ok, updated_at}
+      when updated_at > started_at and (elem(result, 0) == :error or elem(cur_result, 0) == :ok) ->
+        cur_result
 
-        {_cur_result, cur_ok, _updated_at} ->
-          write_probe_result(exe, result, cur_ok, opts)
+      {_cur_result, cur_ok, _updated_at} ->
+        write_probe_result(exe, result, cur_ok, opts)
 
-        nil ->
-          write_probe_result(exe, result, nil, opts)
-      end
-    end)
+      nil ->
+        write_probe_result(exe, result, nil, opts)
+    end
   end
 
   defp write_probe_result(exe, {:ok, _} = ok, _last_ok, opts) do

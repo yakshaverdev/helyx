@@ -14,12 +14,13 @@ defmodule Helyx.HarnessIO.ACP do
 
   alias Helyx.{HarnessIO, MCPServer, Message, ModelInfo, ProviderError}
 
-  @edit_kinds ~w(read edit search fetch think)
+  @edit_kinds ~w(read edit search think)
+  @plan_deny_kinds ~w(edit delete move)
   @max_models 100
   @max_efforts 16
   @max_id_bytes 128
   @max_name_bytes 128
-  @default_handshake_ms 28_000
+  @default_handshake_ms 20_000
   @default_probe_ms 4_500
   @probe_cleanup_ms 500
   @effort_rule ~r/\A[a-z0-9_-]{1,32}\z/
@@ -42,6 +43,8 @@ defmodule Helyx.HarnessIO.ACP do
       :discovered,
       :initial_options,
       :probe_result,
+      :default_mode,
+      :auto_allow_kinds,
       permission: :full_access,
       plan?: false,
       model_confirmed?: false,
@@ -56,7 +59,7 @@ defmodule Helyx.HarnessIO.ACP do
       phase: :opening,
       due: %{},
       next_id: 1,
-      open: MapSet.new(),
+      calls: %{},
       approvals: %{},
       stream: %Helyx.HarnessIO.Stream{}
     ]
@@ -64,8 +67,9 @@ defmodule Helyx.HarnessIO.ACP do
 
   def init(id, program, args, tools, opts) do
     with {:ok, cwd} <- HarnessIO.require_cwd(opts),
+         {:ok, program_name} <- program_option(opts, program),
          {:ok, options} <- HarnessIO.options(opts),
-         {:ok, exe} <- HarnessIO.find(Keyword.get(opts, :program, program)) do
+         {:ok, exe} <- HarnessIO.find(program_name) do
       model = non_empty_string(opts[:model])
 
       state = %State{
@@ -77,6 +81,8 @@ defmodule Helyx.HarnessIO.ACP do
         effort: if(model, do: non_empty_string(opts[:effort])),
         resume: HarnessIO.resumable(opts[:resume_id], args),
         permission: Keyword.get(opts, :permission_mode, :full_access),
+        auto_allow_kinds: Keyword.get(opts, :auto_allow_kinds, @edit_kinds),
+        default_mode: non_empty_string(opts[:default_mode]),
         plan?: opts[:interaction_mode] == :plan,
         servers: MCPServer.http_servers(opts[:core], tools)
       }
@@ -130,6 +136,13 @@ defmodule Helyx.HarnessIO.ACP do
     case HarnessIO.find(program) do
       {:ok, exe} -> {:ok, exe}
       {:error, _reason} -> {:error, :not_found}
+    end
+  end
+
+  defp program_option(opts, default) do
+    case Keyword.get(opts, :program, default) do
+      program when is_binary(program) and program != "" -> {:ok, program}
+      _other -> {:error, {:invalid_option, :program}}
     end
   end
 
@@ -262,9 +275,12 @@ defmodule Helyx.HarnessIO.ACP do
         ],
         else: []
 
-    state = %{state | phase: {:running, id, rpc_id}, fresh?: false, open: MapSet.new()}
+    state = %{state | phase: {:running, id, rpc_id}, fresh?: false, calls: %{}}
     {:ok, [{:reply, from, :ok} | resume], state}
   end
+
+  def request({:turn, _id, _context}, from, state),
+    do: {:ok, [{:reply, from, {:error, :turn_running}}], state}
 
   def request({:compact, _id, _text}, from, state),
     do: {:ok, [{:reply, from, :unsupported}], state}
@@ -523,14 +539,15 @@ defmodule Helyx.HarnessIO.ACP do
          terminal: {:error, failure(state, "session/set_config_option", response)}
        )}
 
-  defp answered("session/set_mode", _response, state), do: {[], next_step(state)}
+  defp answered("session/set_mode", %{"result" => _}, state), do: {[], next_step(state)}
 
   defp answered("session/prompt", response, %State{phase: {:running, id, _rpc_id}} = state) do
     closing =
-      for call <- state.open, do: {:event, id, {:tool_result, call, {:error, "not completed"}}}
+      for {call, {:open, _info}} <- state.calls,
+          do: {:event, id, {:tool_result, call, {:error, "not completed"}}}
 
     replies = if state.interrupt, do: [{:reply, state.interrupt, :ok}], else: []
-    state = %{settle(state) | phase: :idle, interrupt: nil, open: MapSet.new()}
+    state = %{settle(state) | phase: :idle, interrupt: nil, calls: %{}}
     {closing ++ [{:event, id, terminal(state, response)}] ++ replies, state}
   end
 
@@ -579,7 +596,7 @@ defmodule Helyx.HarnessIO.ACP do
 
     case plan_model_steps(state, result) do
       {:ok, model_steps} ->
-        mode_steps = plan_mode_steps(state.plan?, result)
+        mode_steps = plan_mode_steps(state.plan?, state.default_mode, result)
         next_step(%{state | steps: model_steps ++ mode_steps})
 
       {:error, err} ->
@@ -712,25 +729,77 @@ defmodule Helyx.HarnessIO.ACP do
     %{state | steps: plan_effort_steps(effort, options) ++ steps}
   end
 
-  defp plan_mode_steps(false, _result), do: []
-
-  defp plan_mode_steps(true, %{"modes" => %{"availableModes" => modes}}) when is_list(modes) do
-    if Enum.any?(modes, &match?(%{"id" => "plan"}, &1)), do: [{:set_mode, "plan"}], else: []
+  defp plan_mode_steps(true, default_mode, result) do
+    case find_mode_step("plan", result) do
+      nil when is_binary(default_mode) -> [{:set_mode_config, "mode", "plan"}]
+      nil -> []
+      step -> [step]
+    end
   end
 
-  defp plan_mode_steps(true, result) do
-    case find_config_option(result["configOptions"], "mode") do
-      %{} = opt ->
-        config_id = option_id(opt)
-
-        case Enum.find(flatten_options(opt), &(String.downcase(&1.value) == "plan")) do
-          %{value: value} -> [{:set_mode_config, config_id, value}]
-          nil -> []
-        end
-
-      nil ->
-        []
+  defp plan_mode_steps(false, default_mode, result) when is_binary(default_mode) do
+    case find_mode_step(default_mode, result) do
+      nil -> [{:set_mode_config, "mode", default_mode}]
+      step -> [step]
     end
+  end
+
+  defp plan_mode_steps(false, nil, result) do
+    case exit_plan_step(result) do
+      nil -> []
+      step -> [step]
+    end
+  end
+
+  defp find_mode_step(target, result) do
+    wanted = String.downcase(target)
+
+    find_available_mode(result["modes"], wanted) ||
+      find_config_mode(result["configOptions"], wanted)
+  end
+
+  defp find_available_mode(%{"availableModes" => modes}, wanted) when is_list(modes) do
+    case Enum.find(modes, &(is_binary(&1["id"]) and String.downcase(&1["id"]) == wanted)) do
+      %{"id" => mode_id} -> {:set_mode, mode_id}
+      nil -> nil
+    end
+  end
+
+  defp find_available_mode(_modes, _wanted), do: nil
+
+  defp find_config_mode(options, wanted) do
+    with %{} = opt <- find_config_option(options, "mode"),
+         %{value: value} <-
+           Enum.find(flatten_options(opt), &(String.downcase(&1.value) == wanted)) do
+      {:set_mode_config, option_id(opt), value}
+    else
+      _ -> nil
+    end
+  end
+
+  defp exit_plan_step(%{"modes" => %{"currentModeId" => cur, "availableModes" => modes}})
+       when is_binary(cur) and is_list(modes) do
+    if String.downcase(cur) == "plan" do
+      ids = for %{"id" => id} when is_binary(id) and id != "" <- modes, do: id
+      if target = pick_non_plan(ids), do: {:set_mode, target}
+    end
+  end
+
+  defp exit_plan_step(result) do
+    with %{} = opt <- find_config_option(result["configOptions"], "mode"),
+         cur when is_binary(cur) <- opt["currentValue"],
+         true <- String.downcase(cur) == "plan",
+         values = Enum.map(flatten_options(opt), & &1.value),
+         target when is_binary(target) <- pick_non_plan(values) do
+      {:set_mode_config, option_id(opt), target}
+    else
+      _ -> nil
+    end
+  end
+
+  defp pick_non_plan(modes) do
+    non_plan = Enum.reject(modes, &(String.downcase(&1) == "plan"))
+    Enum.find(non_plan, &(String.downcase(&1) == "default")) || List.first(non_plan)
   end
 
   defp next_step(%State{stream: %{terminal: {:error, _}}} = state), do: state
@@ -967,49 +1036,86 @@ defmodule Helyx.HarnessIO.ACP do
        do: {[{:event, id, {:thinking_delta, text}}], state}
 
   defp update(%{"sessionUpdate" => kind, "toolCallId" => call} = update, id, state)
-       when kind in ["tool_call", "tool_call_update"] and is_binary(call) and call != "" do
-    {start, state} = start_call(update, id, state)
-    {start ++ finish_call(update, id), %{state | open: finish_open(update, state.open)}}
-  end
+       when kind in ["tool_call", "tool_call_update"] and is_binary(call) and call != "",
+       do: tool(state, update, id, false)
 
   defp update(_update, _id, state), do: {[], state}
 
-  defp start_call(%{"toolCallId" => call} = update, id, state) do
-    if MapSet.member?(state.open, call) do
-      {[], state}
-    else
-      arguments = if is_map(update["rawInput"]), do: update["rawInput"], else: %{}
-      arguments = Map.put(arguments, "title", update["title"])
-      name = if is_binary(update["kind"]), do: update["kind"], else: "other"
-      tool = %Message.ToolCall{id: call, name: name, arguments: arguments}
-      {[{:event, id, {:tool_call, tool}}], %{state | open: MapSet.put(state.open, call)}}
+  # A call opens once its input is known (past `pending`, or at a permission request) and closes once.
+  defp tool(state, %{"toolCallId" => call} = fields, id, force?)
+       when is_binary(call) and call != "" do
+    case Map.get(state.calls, call, {:pending, %{}}) do
+      :done ->
+        {[], state}
+
+      {phase, info} ->
+        info = merge_tool_info(info, fields)
+
+        {opened, phase} =
+          if phase == :pending and (force? or info["status"] != "pending"),
+            do: {[{:event, id, {:tool_call, build_call(call, info)}}], :open},
+            else: {[], phase}
+
+        {closed, entry} =
+          if phase == :open and info["status"] in ["completed", "failed"],
+            do: {[{:event, id, {:tool_result, call, build_result(fields, info)}}], :done},
+            else: {[], {phase, info}}
+
+        {opened ++ closed, %{state | calls: Map.put(state.calls, call, entry)}}
     end
   end
 
-  defp finish_call(%{"toolCallId" => call, "status" => status} = update, id)
-       when status in ["completed", "failed"] do
-    outcome = if status == "failed", do: :error, else: :ok
-    [{:event, id, {:tool_result, call, {outcome, Helyx.Text.truncate(output(update), :tail)}}}]
+  defp tool(state, _fields, _id, _force?), do: {[], state}
+
+  defp merge_tool_info(info, fields) do
+    clean = Map.reject(fields, fn {_key, value} -> is_nil(value) end)
+    merged = Map.merge(info, clean)
+
+    case {info["rawInput"], clean["rawInput"]} do
+      {%{} = prev, %{} = next} -> Map.put(merged, "rawInput", Map.merge(prev, next))
+      _other -> merged
+    end
   end
 
-  defp finish_call(_update, _id), do: []
+  defp build_call(id, info) do
+    name = Enum.find([info["kind"], info["title"]], &(is_binary(&1) and &1 != "")) || "other"
+    arguments = if is_map(info["rawInput"]), do: info["rawInput"], else: %{}
 
-  defp finish_open(%{"toolCallId" => call, "status" => status}, open)
-       when status in ["completed", "failed"],
-       do: MapSet.delete(open, call)
+    arguments =
+      if is_binary(info["title"]) and info["title"] != "",
+        do: Map.put_new(arguments, "title", info["title"]),
+        else: arguments
 
-  defp finish_open(_update, open), do: open
+    %Message.ToolCall{id: id, name: name, arguments: arguments}
+  end
 
-  defp output(update) do
+  defp build_result(final_fields, merged_info) do
+    outcome = if merged_info["status"] == "failed", do: :error, else: :ok
+    text = output(final_fields) || output(merged_info) || ""
+    {outcome, Helyx.Text.truncate(text, :tail)}
+  end
+
+  defp output(info) do
     texts =
-      for %{"type" => "content", "content" => %{"text" => text}} <- List.wrap(update["content"]),
+      for %{"content" => %{"text" => text}} <- List.wrap(info["content"]),
           is_binary(text),
           do: text
 
     cond do
-      texts != [] -> Enum.join(texts, "\n")
-      update["rawOutput"] != nil -> JSON.encode!(update["rawOutput"])
-      true -> ""
+      texts != [] ->
+        Enum.join(texts, "\n")
+
+      match?(%{"output" => out} when is_binary(out), info["rawOutput"]) ->
+        info["rawOutput"]["output"]
+
+      is_binary(info["rawOutput"]) ->
+        info["rawOutput"]
+
+      info["rawOutput"] != nil ->
+        JSON.encode!(info["rawOutput"])
+
+      true ->
+        nil
     end
   end
 
@@ -1018,17 +1124,19 @@ defmodule Helyx.HarnessIO.ACP do
          rpc_id,
          %{
            "sessionId" => sid,
-           "toolCall" => %{"toolCallId" => call} = tool,
+           "toolCall" => %{"toolCallId" => call} = tool_call,
            "options" => options
          },
-         %State{session: sid, phase: {:running, id, _}} = state
+         %State{session: sid, phase: {:running, id, _}, interrupt: nil} = state
        )
        when is_binary(call) and call != "" and is_list(options) do
-    if allowed?(state.permission, tool["kind"]) do
+    {start, state} = tool(state, tool_call, id, true)
+    kind = call_kind(state.calls, call, tool_call)
+
+    if allowed?(state.permission, kind, state.auto_allow_kinds, state.plan?) do
       answer(state, rpc_id, choose(options, :allow))
-      {[], state}
+      {start, state}
     else
-      {start, state} = start_call(tool, id, state)
       approval_id = JSON.encode!(rpc_id)
       approvals = Map.put(state.approvals, approval_id, {rpc_id, options})
       {start ++ [{:event, id, {:approval, approval_id, call}}], %{state | approvals: approvals}}
@@ -1040,9 +1148,17 @@ defmodule Helyx.HarnessIO.ACP do
     {[], state}
   end
 
-  defp allowed?(mode, _kind) when mode in [:auto, :full_access], do: true
-  defp allowed?(:auto_accept_edits, kind), do: kind in @edit_kinds
-  defp allowed?(_mode, _kind), do: false
+  defp call_kind(calls, call, tool_call) do
+    case Map.get(calls, call) do
+      {_phase, info} -> info["kind"]
+      _other -> tool_call["kind"]
+    end
+  end
+
+  defp allowed?(_mode, kind, _kinds, true) when kind in @plan_deny_kinds, do: false
+  defp allowed?(mode, _kind, _kinds, _plan?) when mode in [:auto, :full_access], do: true
+  defp allowed?(:auto_accept_edits, kind, kinds, _plan?), do: kind in kinds
+  defp allowed?(_mode, _kind, _kinds, _plan?), do: false
 
   defp choose(options, :allow), do: pick(options, ["allow_once", "allow_always"])
   defp choose(options, {:deny, _reason}), do: pick(options, ["reject_once", "reject_always"])
