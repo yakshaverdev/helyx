@@ -3,7 +3,7 @@ defmodule Helyx.Store.Sqlite do
 
   alias Exqlite.Sqlite3
 
-  @schema_version 1
+  @schema_version 2
   @core_tables ~w(sessions session_entries session_search)
   @meta_table_list [["table", 2, 0, 1]]
   @meta_table_info [["component", "TEXT", 1, 1], ["version", "INTEGER", 1, 0]]
@@ -36,7 +36,7 @@ defmodule Helyx.Store.Sqlite do
     prompt TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    limits TEXT
+    tools TEXT
   );
 
   CREATE INDEX idx_sessions_updated

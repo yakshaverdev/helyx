@@ -82,12 +82,12 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
-| `prompt`, `steer`, `follow_up` | `{session, text, origin?, actor?}`; `origin` is `{kind: "product", id}`; `actor` is `{id, name}`, each 1 to 256 bytes of UTF-8, the person of a product who sent the text, kept on the user message as metadata | `{}` | `session_not_found`, `text_too_large`, `invalid_utf8`, `invalid_origin`, `queue_full`, and for `prompt` also `turn_running`, and under a Hub `forbidden` |
+| `prompt`, `steer`, `follow_up` | `{session, text, origin?}`; `origin` is `{kind: "product", id}` | `{}` | `session_not_found`, `text_too_large`, `invalid_utf8`, `invalid_origin`, `queue_full`, and for `prompt` also `turn_running`, and under a Hub `forbidden` |
 | `abort` | `{session}` | `{}`; a failed cleanup still gives `{}`, and the `notice` event "abort cleanup failed" tells the clients. The events that the session sent before the abort still come to each subscription, then `turn_end` with `aborted`; no event of the turn follows it. The `{}` and these events have no order (O6) | `session_not_found`, and under a Hub `forbidden` |
 | `set_model` | `{session, model, effort?}`: `effort` is the reasoning effort of the model, 1 to 32 bytes of `a`-`z`, `0`-`9`, `_`, and `-`, such as one of the `effort_levels` of `providers.list`; no `effort` is the default of the provider. The session gives it to the provider as `:effort` and does not store it | `{}`; the next turn uses it, a running turn keeps its model and its effort | `session_not_found`, `invalid_model_ref`, `unknown_provider`, and under a Hub `forbidden` |
 | `set_mode` | `{session, permission_mode?, interaction_mode?}`; an absent mode stays as it is | `{}`; a harness program of other modes closes once it is idle, so a running turn keeps its modes and the next turn starts with the new ones (`docs/features/harness-modes.md`) | `session_not_found`, and under a Hub `forbidden` |
 | `compact` | `{session, text?}`: the instructions, default `""` | `{}`; a provider that keeps no history gives a `notice` event | `session_not_found`, `text_too_large`, `invalid_utf8`, `turn_running`, and under a Hub `forbidden` |
-| `answer` | `{session, ask_id, answer, actor?}`: `ask_id` is the id of an `ask` event; `actor` is as in `prompt`, and `ask_end` carries it; `answer` is a JSON object of at most 16,384 bytes; a frame over the decode bounds ("Bounds") closes with `4400` before the op is known | `{}`; the first answer to an open ask goes to its call, and every client gets `ask_end`; an id that is not open gets `not_waiting` | `session_not_found`, `invalid_answer`, `not_waiting`, and under a Hub `forbidden` |
+| `answer` | `{session, ask_id, answer}`: `ask_id` is the id of an `ask` event; `answer` is a JSON object of at most 16,384 bytes; a frame over the decode bounds ("Bounds") closes with `4400` before the op is known | `{}`; the first answer to an open ask goes to its call, and every client gets `ask_end`; an id that is not open gets `not_waiting` | `session_not_found`, `invalid_answer`, `not_waiting`, and under a Hub `forbidden` |
 | `stop` | `{session}` | `{}` after the session ended: a running turn aborts first, as at `abort`, then the session stops and every subscription of it gets `session_end` with `stopped`. A stopped session frees its place in the live-session cap and can be resumed from `Helyx.Store`. The answer is `{}` also when a handle of the session was not released: the wire does not carry the stop report of `Helyx.Sessions.stop/1` (#752) | `session_not_found`, and under a Hub `forbidden` |
 | `pair.create` | `{kind, name}`: `kind` is `"client"`, `name` a name | `{link, expires_ms}`; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `too_many_links`, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
 | `pair.revoke` | `{kind, name}`: `kind` is `"client"` | `{}`; deletes the peer and closes its connection; served only on the loopback listener, on a connection that proved the server token | `bad_params` for another kind or a kind or name that is not a string, `no_public_listener`, `forbidden` for a user token, and `unknown_op` on the public listener |
@@ -252,8 +252,7 @@ params.subscribe       = {session: string, tail?: int,
 params.unsubscribe     = {sub: string}
 params.history         = {session: string, instance_id: string,
                           before: string, limit?: int}
-params.prompt          = {session: string, text: string, origin?: product_origin,
-                          actor?: actor}
+params.prompt          = {session: string, text: string, origin?: product_origin}
 params.steer           = params.prompt
 params.follow_up       = params.prompt
 params.abort           = {session: string}
@@ -264,7 +263,7 @@ permission_mode        = "supervised" | "auto_accept_edits" | "auto" | "full_acc
 interaction_mode       = "default" | "plan"
 params.compact         = {session: string, text?: string}
 params.stop            = {session: string}
-params.answer          = {session: string, ask_id: string, answer: object, actor?: actor}
+params.answer          = {session: string, ask_id: string, answer: object}
 params.pair.create     = {kind: "client", name: name}
 params.pair.revoke     = {kind: "client", name: name}
 params.pair.list       = {}
@@ -405,11 +404,11 @@ data.compaction         = {trigger: "manual" | "auto", tokens_before: int | null
                            tokens_after: int | null}
 data.notice             = {text: string}
 data.ask                = ask
-data.ask_end            = {ask_id: string, outcome: "answered" | "ended", actor?: actor}
+data.ask_end            = {ask_id: string, outcome: "answered" | "ended"}
 data.tools_change       = {activated: [string]}
 
 message = {id: string, role: "user" | "assistant" | "tool_result",
-           content: [block], origin?: origin, actor?: actor, model?: string,
+           content: [block], origin?: origin, model?: string,
            stop_reason?: stop_reason, tool_call_id?: string, tool_name?: string,
            is_error?: bool, usage?: usage, ui_blocks?: [ui_block]}
 block     = {type: "text", text: string} | {type: "thinking", thinking: string}
@@ -417,7 +416,6 @@ block     = {type: "text", text: string} | {type: "thinking", thinking: string}
 tool_call = {type: "tool_call", id: string, name: string, arguments: object}
 origin    = {kind: "user" | "background" | "product" | "hook",
              id: string | null}
-actor     = {id: string, name: string}
 stop_reason = "end_turn" | "tool_use" | "max_tokens" | "refused" | "aborted" | "error"
 usage = {input: int, output: int, cache_read: int, cache_write: int,
          cost?: number, cost_kind?: "list" | "billed",

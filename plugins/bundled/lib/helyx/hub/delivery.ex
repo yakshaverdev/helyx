@@ -3,7 +3,7 @@ defmodule Helyx.Hub.Delivery do
 
   alias Helyx.Hub
 
-  @unattended_limits [permission_mode: :supervised]
+  @unattended_at_most %{permission_mode: :supervised, interaction_mode: :default}
 
   def run(hub, core, row) do
     session = %Helyx.Session{id: row.session_id, core: core}
@@ -22,10 +22,7 @@ defmodule Helyx.Hub.Delivery do
 
   defp resume(hub, core, session, row) do
     with :ok <- Hub.call(hub, {:wake_place, row}) do
-      case Helyx.Sessions.resume(
-             core,
-             [id: session.id, require_limits: true, persist_limits: false] ++ @unattended_limits
-           ) do
+      case Helyx.Sessions.resume(core, id: session.id, permission_mode: :supervised) do
         {:ok, _resumed, _origin} ->
           :ok
 
@@ -42,12 +39,11 @@ defmodule Helyx.Hub.Delivery do
   defp failed(:busy), do: :wake_retry
   defp failed(:timeout), do: :wake_retry
   defp failed(:failed), do: :wake_retry
-  defp failed(:limits_exceeded), do: :wake_retry
   defp failed(:not_found), do: :wake_gone
   defp failed(:session_not_found), do: :wake_gone
   defp failed(_reason), do: :wake_refused
 
-  # Only `:turn_running`, `:queue_full`, `:limits_exceeded`, and load failures prove the session
+  # Only `:turn_running`, `:queue_full`, `:mode_exceeded`, and load failures prove the session
   # took nothing; crashes or exits leave `:unconfirmed` so at-most-once delivery is preserved.
   defp send_prompt(hub, core, session, row) do
     result =
@@ -59,7 +55,7 @@ defmodule Helyx.Hub.Delivery do
 
     case result do
       :ok -> Hub.call(hub, {:wake_outcome, row, :delivered})
-      {:error, busy} when busy in [:turn_running, :queue_full, :limits_exceeded] -> back(hub, row)
+      {:error, busy} when busy in [:turn_running, :queue_full, :mode_exceeded] -> back(hub, row)
       {:error, {:load, reason}} -> abandoned(hub, row, reason)
       {:error, :session_not_found} -> unconfirmed(hub, row)
       :exit -> unconfirmed(hub, row)
@@ -74,10 +70,7 @@ defmodule Helyx.Hub.Delivery do
   end
 
   defp resume_reloaded(core, row) do
-    case Helyx.Sessions.resume(
-           core,
-           [id: row.session_id, require_limits: true, persist_limits: false] ++ @unattended_limits
-         ) do
+    case Helyx.Sessions.resume(core, id: row.session_id, permission_mode: :supervised) do
       {:ok, loaded, _origin} -> {:ok, loaded}
       {:error, reason} -> {:error, {:load, reason}}
     end
@@ -103,7 +96,7 @@ defmodule Helyx.Hub.Delivery do
   defp prompt(session, row) do
     opts = [
       origin: %{kind: :product, id: row.delivery_id},
-      limits: @unattended_limits
+      at_most: @unattended_at_most
     ]
 
     Helyx.Session.send_text(session, :prompt, row.prompt, opts)

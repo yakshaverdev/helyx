@@ -21,9 +21,8 @@ Goal: Daily-drive `apps/coding_agent` on macOS for single-repo and worktree deve
    - Bundle standard API-key providers (`OpenAI`, `Anthropic`, `OpenRouter`, custom OpenAI-compatible) alongside `ClaudeCode` and `Codex` subscriptions.
    - Expose `providers.list` over the wire returning configured providers and available models.
    - Add a small `utility_model` helper over `Helyx.Provider` for fast-model tasks (auto-titling, commit/PR messages, voice cleanup).
-2. **Inbox Session Lifecycle & Actor Attribution (`Helyx.Hub` + Wire + `clients/rust/core`)**
+2. **Inbox Session Lifecycle (`Helyx.Hub` + Wire + `clients/rust/core`)**
    - Build on `#957` with inbox metadata: Working / Active / Waiting / Unread, **Pin / Snooze / Settle / Archive**, server auto-settle, and 5-second `Mod+Z` undo.
-   - Add `actor` attribution metadata on prompts, steers, approvals, and events.
 3. **Server `/mcp` Bridge & Harness Permission / Plan Modes**
    - Per-session bearer-token HTTP `/mcp` server with deferred `tool_search` so external harnesses (`ClaudeCode`, `Codex`) can invoke Helyx tools cleanly (ADR 0016 §3).
    - Map 4 runtime permission modes (`supervised`, `auto-accept-edits`, `auto`, `full-access`) and basic `plan` interaction mode to both harnesses.

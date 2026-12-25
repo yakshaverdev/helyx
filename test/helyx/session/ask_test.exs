@@ -47,7 +47,7 @@ defmodule Helyx.Session.AskTest do
   # A JSON object whose JSON has `bytes` bytes: `{"t":"` and `"}` around the text.
   defp answer_of(bytes), do: %{"t" => String.duplicate("a", bytes - 8)}
 
-  test "answer delivery, validation, actor, abort, and idle/missing errors", %{core: core} do
+  test "answer delivery, validation, abort, and idle/missing errors", %{core: core} do
     session = start(core, "ask")
     assert %Event{data: ask, turn_id: turn_id} = List.last(collect_until(:ask))
     assert %{ask_id: id, call_id: "a1", tool: "ask", request: %{"q" => "one"}} = ask
@@ -69,7 +69,7 @@ defmodule Helyx.Session.AskTest do
     missing = %Session{id: "nosuchsessi0", core: core}
     assert Session.answer(missing, "a1", %{}) == {:error, :session_not_found}
 
-    # Session 2: invalid answers/actors are rejected; a max-size 16 KiB answer with actor succeeds.
+    # Session 2: invalid answers are rejected; a max-size 16 KiB answer succeeds.
     s2 = start(core, "ask")
     %{ask_id: id2} = next_ask()
 
@@ -86,11 +86,9 @@ defmodule Helyx.Session.AskTest do
     assert byte_size(JSON.encode!(answer_of(16_384))) == 16_384
     assert Session.check_answer(answer_of(16_385)) == {:error, :invalid_answer}
     assert Session.check_answer(answer_of(16_384)) == :ok
-    actor = %{id: "u1", name: "Ada"}
-    assert Session.answer(s2, id2, %{}, actor: %{id: ""}) == {:error, :invalid_actor}
-    assert Session.answer(s2, id2, answer_of(16_384), actor: actor) == :ok
+    assert Session.answer(s2, id2, answer_of(16_384)) == :ok
     events2 = collect_until(:turn_end)
-    assert of_type(events2, :ask_end) == [%{ask_id: id2, outcome: :answered, actor: actor}]
+    assert of_type(events2, :ask_end) == [%{ask_id: id2, outcome: :answered}]
     assert [{false, text}] = results(events2)
     assert byte_size(text) == 16_384
 

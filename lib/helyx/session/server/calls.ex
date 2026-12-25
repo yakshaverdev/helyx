@@ -2,9 +2,9 @@ defmodule Helyx.Session.Server.Calls do
   @moduledoc false
 
   alias Helyx.{Message, ModelRef}
-  alias Helyx.Session.{Hands, History, Input, Limits, Queue, Sync, ToolRegistry, Turn}
+  alias Helyx.Session.{Hands, History, Input, Sync, ToolRegistry, Turn}
   alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Prepare, Records}
-  alias Helyx.Session.Server.{Settle, Sources, State, Steering, TurnLoop, Wait}
+  alias Helyx.Session.Server.{Sources, State, TurnLoop, Wait}
 
   require Logger
 
@@ -26,16 +26,12 @@ defmodule Helyx.Session.Server.Calls do
     end
   end
 
-  def handle({op, text, origin, actor, limits, grants}, _from, %State{} = state)
+  def handle({op, text, origin, at_most}, _from, %State{} = state)
       when op in [:prompt, :steer, :follow_up] do
-    {reply, state} = TurnLoop.admit(op, Message.user(text, origin, actor), limits, grants, state)
+    {reply, state} = TurnLoop.admit(op, Message.user(text, origin), at_most, state)
     state = if reply == :ok, do: IdleStop.arm(state), else: state
     {:reply, reply, state}
   end
-
-  def handle({op, text, origin, actor, limits}, from, %State{} = state)
-      when op in [:prompt, :steer, :follow_up],
-      do: handle({op, text, origin, actor, limits, MapSet.new()}, from, state)
 
   def handle({:compact, text}, _from, %State{} = state) do
     {reply, state} = Compaction.admit(text, state)
@@ -50,8 +46,8 @@ defmodule Helyx.Session.Server.Calls do
   def handle({:ask, kind, call_id, tool, request}, from, %State{} = state),
     do: {:noreply, Asks.ask(state, from, {kind, call_id}, tool, request)}
 
-  def handle({:answer, ask_id, answer, actor}, _from, %State{} = state) do
-    {reply, state} = Asks.answer(state, ask_id, answer, actor)
+  def handle({:answer, ask_id, answer}, _from, %State{} = state) do
+    {reply, state} = Asks.answer(state, ask_id, answer)
     {:reply, reply, IdleStop.arm(state)}
   end
 
@@ -67,9 +63,8 @@ defmodule Helyx.Session.Server.Calls do
         _from,
         %State{} = state
       ) do
-    with :ok <- Limits.check_provider(state.init.limits, ref.provider),
-         :ok <- Input.limit(supported? or state.init.max_output_tokens == nil, ref.provider),
-         :ok <- Limits.check_tools_support(state.init.limits, native?, ref.provider) do
+    with :ok <- Input.limit(supported? or state.init.max_output_tokens == nil, ref.provider),
+         :ok <- Input.check_tools_support(state.registry.only != nil, native?, ref.provider) do
       state = put_in(state.init.effort, effort)
       {:reply, :ok, TurnLoop.settle(Records.set_model(state, ref, provider))}
     else
@@ -108,16 +103,17 @@ defmodule Helyx.Session.Server.Calls do
 
   # Re-arm idle stop on attach so the resuming client gets a full window to subscribe.
   def handle(
-        {:attach, opts, required_limits},
+        {:attach, opts, requested_tools},
         _from,
         %State{init: %{provider_opts: opts}} = state
       ) do
-    if attach_compatible?(state, required_limits),
-      do: {:reply, :ok, IdleStop.arm(state)},
-      else: {:reply, {:error, :limits_exceeded}, state}
+    case check_attach_tools(state, requested_tools) do
+      :ok -> {:reply, :ok, IdleStop.arm(state)}
+      error -> {:reply, error, state}
+    end
   end
 
-  def handle({:attach, _provider_opts, _required_limits}, _from, %State{} = state),
+  def handle({:attach, _provider_opts, _requested_tools}, _from, %State{} = state),
     do: {:reply, {:error, :provider_opts_differ}, state}
 
   def handle(:live, _from, %State{} = state), do: {:reply, Feed.live(state), state}
@@ -132,74 +128,29 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
-  def handle({:revoke_grants, revoked}, from, %State{} = state) do
-    state = mark_provider_close(state, revoked)
-    finish_revoke_grants(Steering.revoke_grants(state, revoked), revoked, from)
-  end
-
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
 
   defp narrow_active_turn_modes(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
-    strictest = Limits.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
+    strictest = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
     %{state | phase: %{phase | turn: %{turn | tool_modes: strictest}}}
   end
 
   defp narrow_active_turn_modes(state), do: state
 
-  defp mark_provider_close(
-         %State{phase: %{provider: %{last_work: work} = p} = phase} = state,
-         revoked
-       ) do
-    held = if work, do: elem(work, 1), else: MapSet.new()
-
-    if MapSet.disjoint?(MapSet.union(held, Queue.sent_grants(state.queue)), revoked),
-      do: state,
-      else: %{state | phase: %{phase | provider: %{p | close_on_idle: true}}}
-  end
-
-  defp mark_provider_close(state, _revoked), do: state
-
-  defp finish_revoke_grants(%State{phase: %{turn: %Turn{grants: grants}}} = state, revoked, from) do
-    if MapSet.disjoint?(grants, revoked),
-      do: {:reply, :ok, state},
-      else: {:noreply, TurnLoop.abort_turn_only(state, from)}
-  end
-
-  defp finish_revoke_grants(
-         %State{phase: %Flow.Waiting{wait: %Wait{grants: grants} = wait} = phase} = state,
-         revoked,
-         from
-       ) do
-    if MapSet.disjoint?(grants, revoked) do
-      {:reply, :ok, state}
-    else
-      wait = %{wait | callers: [from | wait.callers], work_limits: nil}
-      state = %{state | phase: %{phase | wait: wait}}
-      state = if wait.settle != nil, do: Settle.abort(state), else: state
-      {:noreply, TurnLoop.progress(state)}
-    end
-  end
-
-  defp finish_revoke_grants(
-         %State{phase: %Flow.Idle{provider: %Flow.Up{close_on_idle: true}}} = state,
-         _revoked,
-         _from
-       ),
-       do: {:reply, :ok, close_idle_provider(state)}
-
-  defp finish_revoke_grants(state, _revoked, _from), do: {:reply, :ok, state}
-
   defp caller_alive?(pid), do: node(pid) != node() or Process.alive?(pid)
 
-  defp attach_compatible?(_state, nil), do: true
+  defp check_attach_tools(_state, nil), do: :ok
 
-  defp attach_compatible?(%State{phase: %{turn: %Turn{} = turn}} = state, required) do
-    Limits.satisfies?(State.live_env(state), required) and
-      Limits.satisfies?(State.live_env(state, turn), required)
+  defp check_attach_tools(%State{} = state, requested_tools) when is_list(requested_tools) do
+    native? = state.provider in Helyx.Core.native_tool_providers(state.core)
+
+    with :ok <- Input.check_tools_support(true, native?, state.model.provider) do
+      if state.registry.only != nil and
+           Enum.all?(state.registry.specs, &(&1.name in requested_tools)),
+         do: :ok,
+         else: {:error, :tools_exceeded}
+    end
   end
-
-  defp attach_compatible?(%State{} = state, required),
-    do: Limits.satisfies?(State.live_env(state), required)
 
   defp source_call(request, {pid, _tag}, state) do
     case Sources.call(state, pid, request) do

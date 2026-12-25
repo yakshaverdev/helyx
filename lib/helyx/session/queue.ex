@@ -1,14 +1,12 @@
 defmodule Helyx.Session.Queue.Ends do
   @moduledoc false
-  defstruct items: [], running: 0, wake: :on, steer: :open, runs: %{}, revoked: MapSet.new()
+  defstruct items: [], running: 0, wake: :on, steer: :open
 
   @type t :: %__MODULE__{
           items: [Helyx.Message.t()],
           running: non_neg_integer(),
           wake: :on | :off,
-          steer: :open | :closed,
-          runs: %{String.t() => {Helyx.Session.Limits.t() | nil, MapSet.t(String.t())}},
-          revoked: MapSet.t(String.t())
+          steer: :open | :closed
         }
 end
 
@@ -20,7 +18,7 @@ defmodule Helyx.Session.Queue.Sent do
           from: reference(),
           id: String.t(),
           item: {:steer, Helyx.Message.t()} | {:end, Helyx.Message.t()},
-          status: :pending | {:ended, String.t()} | :accepted | :taken | :resolved | :revoked
+          status: :pending | {:ended, String.t()} | :accepted | :taken | :resolved
         }
 end
 
@@ -29,7 +27,6 @@ defmodule Helyx.Session.Queue do
   # Per-session queue for steers, follow-ups, sent-steer ledger, background ends, and hook continues.
 
   alias __MODULE__.{Ends, Sent}
-  alias Helyx.Session.Limits
 
   @limit 32
 
@@ -39,8 +36,7 @@ defmodule Helyx.Session.Queue do
             ends: %Ends{},
             continue: nil,
             hook_turns: 0,
-            limits: %{},
-            grants: %{}
+            at_most: %{}
 
   @type item :: Helyx.Message.t()
   @type text :: item() | {:end, item()}
@@ -51,253 +47,62 @@ defmodule Helyx.Session.Queue do
           ends: Ends.t(),
           continue: item() | nil,
           hook_turns: non_neg_integer(),
-          limits: %{String.t() => Limits.t()},
-          grants: %{String.t() => MapSet.t(String.t())}
+          at_most: %{String.t() => map()}
         }
-  @type effect ::
-          {:take, text()} | {:notice, String.t(), item()} | {:dropped, [item()]} | :abort_revoked
+  @type effect :: {:take, text()} | {:notice, String.t(), item()} | {:dropped, [item()]}
 
-  @spec push(t(), :steers | :follow_ups, item(), Limits.t() | nil, MapSet.t(String.t())) ::
+  @spec push(t(), :steers | :follow_ups, item(), map() | nil) ::
           {:ok, t()} | {:error, :queue_full}
-  def push(queue, key, text, limits \\ nil, grants \\ MapSet.new())
+  def push(queue, key, text, at_most \\ nil)
 
-  def push(%__MODULE__{} = queue, :steers, text, limits, grants) do
+  def push(%__MODULE__{} = queue, :steers, text, at_most) do
     if room?(queue),
-      do: {:ok, put_work(%{queue | steers: queue.steers ++ [text]}, text, limits, grants)},
+      do: {:ok, put_at_most(%{queue | steers: queue.steers ++ [text]}, text, at_most)},
       else: {:error, :queue_full}
   end
 
-  def push(%__MODULE__{follow_ups: follow_ups} = queue, :follow_ups, text, limits, grants) do
+  def push(%__MODULE__{follow_ups: follow_ups} = queue, :follow_ups, text, at_most) do
     if length(follow_ups) < @limit,
-      do: {:ok, put_work(%{queue | follow_ups: follow_ups ++ [text]}, text, limits, grants)},
+      do: {:ok, put_at_most(%{queue | follow_ups: follow_ups ++ [text]}, text, at_most)},
       else: {:error, :queue_full}
   end
 
-  @spec put_work(t(), item(), Limits.t() | nil, MapSet.t(String.t())) :: t()
-  def put_work(%__MODULE__{} = queue, text, limits, grants) do
-    queue |> put_limit(text, limits) |> put_grants(text, grants)
-  end
+  @spec put_at_most(t(), item(), map() | nil) :: t()
+  def put_at_most(%__MODULE__{} = queue, _text, nil), do: queue
 
-  @spec put_limit(t(), item(), Limits.t() | nil) :: t()
-  def put_limit(%__MODULE__{} = queue, _text, nil), do: queue
-
-  def put_limit(%__MODULE__{limits: limits} = queue, %Helyx.Message{id: id}, %Limits{} = req)
+  def put_at_most(%__MODULE__{at_most: map} = queue, %Helyx.Message{id: id}, %{} = cap)
       when is_binary(id),
-      do: %{queue | limits: Map.put(limits, id, req)}
+      do: %{queue | at_most: Map.put(map, id, cap)}
 
-  def put_limit(%__MODULE__{} = queue, _text, _req), do: queue
+  @spec at_most_for(t(), item()) :: map() | nil
+  def at_most_for(%__MODULE__{at_most: map}, %Helyx.Message{id: id}) when is_binary(id),
+    do: Map.get(map, id)
 
-  defp put_grants(%__MODULE__{grants: map} = queue, %Helyx.Message{id: id}, %MapSet{} = grants)
-       when is_binary(id) do
-    if MapSet.size(grants) == 0,
-      do: queue,
-      else: %{queue | grants: Map.put(map, id, grants)}
-  end
+  def at_most_for(%__MODULE__{}, _item), do: nil
 
-  defp put_grants(%__MODULE__{} = queue, _text, _grants), do: queue
+  @spec drop_at_most(t(), [item()]) :: t()
+  def drop_at_most(%__MODULE__{at_most: map} = queue, _items) when map_size(map) == 0, do: queue
 
-  @spec limit_for(t(), item()) :: Limits.t() | nil
-  def limit_for(%__MODULE__{limits: limits}, %Helyx.Message{id: id}) when is_binary(id),
-    do: Map.get(limits, id)
-
-  def limit_for(%__MODULE__{}, _item), do: nil
-
-  @spec grants_for(t(), item()) :: MapSet.t(String.t())
-  def grants_for(%__MODULE__{grants: map}, %Helyx.Message{id: id}) when is_binary(id),
-    do: Map.get(map, id, MapSet.new())
-
-  def grants_for(%__MODULE__{}, _item), do: MapSet.new()
-
-  @spec drop_limits(t(), [item()]) :: t()
-  def drop_limits(%__MODULE__{limits: limits, grants: grants} = queue, _items)
-      when map_size(limits) == 0 and map_size(grants) == 0,
-      do: queue
-
-  def drop_limits(%__MODULE__{limits: limits, grants: grants} = queue, items) do
+  def drop_at_most(%__MODULE__{at_most: map} = queue, items) do
     ids = for %Helyx.Message{id: id} <- items, is_binary(id), do: id
-    %{queue | limits: Map.drop(limits, ids), grants: Map.drop(grants, ids)}
-  end
-
-  @spec revoke_grants(t(), MapSet.t(String.t())) ::
-          {t(), [effect()], [String.t()], [String.t()]}
-  def revoke_grants(%__MODULE__{} = queue, revoked) do
-    if MapSet.size(revoked) == 0 do
-      {queue, [], [], []}
-    else
-      do_revoke_grants(queue, revoked)
-    end
-  end
-
-  defp do_revoke_grants(%__MODULE__{} = queue, revoked) do
-    match? = &(not MapSet.disjoint?(grants_for(queue, &1), revoked))
-    {drop_s, steers} = Enum.split_with(queue.steers, match?)
-    {drop_f, follow_ups} = Enum.split_with(queue.follow_ups, match?)
-
-    {drop_c, continue} =
-      if queue.continue != nil and match?.(queue.continue),
-        do: {[queue.continue], nil},
-        else: {[], queue.continue}
-
-    {drop_ends, kept_ends} = Enum.split_with(queue.ends.items, match?)
-    {revoked_runs, kept_runs} = split_runs(queue.ends.runs, revoked)
-    {queue, sent_notices, sent_dropped, sent_end_ids} = revoke_sent(queue, match?)
-
-    dropped = drop_s ++ drop_f ++ drop_c
-    effects = sent_notices ++ if(dropped == [], do: [], else: [{:dropped, dropped}])
-    dropped_end_ids = Enum.uniq(end_ids(drop_ends) ++ sent_end_ids)
-
-    ends = %{
-      queue.ends
-      | items: kept_ends,
-        runs: kept_runs,
-        running: max(queue.ends.running - length(revoked_runs), 0)
-    }
-
-    queue =
-      %{queue | steers: steers, follow_ups: follow_ups, continue: continue, ends: ends}
-      |> drop_limits(dropped ++ drop_ends ++ sent_dropped)
-
-    {queue, effects, revoked_runs, dropped_end_ids}
-  end
-
-  @spec mark_revoked_ends(t(), [String.t()]) :: t()
-  def mark_revoked_ends(%__MODULE__{} = queue, []), do: queue
-
-  def mark_revoked_ends(%__MODULE__{ends: ends} = queue, in_flight),
-    do: %{queue | ends: %{ends | revoked: MapSet.union(ends.revoked, MapSet.new(in_flight))}}
-
-  defp split_runs(runs, revoked) do
-    {gone, kept} =
-      Map.split_with(runs, fn {_id, {_lim, grants}} -> not MapSet.disjoint?(grants, revoked) end)
-
-    {Map.keys(gone), kept}
-  end
-
-  defp revoke_sent(%__MODULE__{sent: sent} = queue, match?) do
-    {sent, {notices, dropped, end_ids}} =
-      Enum.flat_map_reduce(sent, {[], [], []}, fn entry, acc ->
-        revoke_sent_entry(entry, match?, acc)
-      end)
-
-    {%{queue | sent: sent}, Enum.reverse(notices), dropped, end_ids}
-  end
-
-  defp revoke_sent_entry(%Sent{status: status} = entry, _match?, acc)
-       when status in [:taken, :resolved, :revoked],
-       do: {[entry], acc}
-
-  defp revoke_sent_entry(%Sent{item: item, status: status} = entry, match?, {ns, ds, eids}) do
-    msg = plain(text(item))
-
-    if match?.(msg),
-      do: revoke_matched_entry(entry, status, item, msg, {ns, ds, eids}),
-      else: {[entry], {ns, ds, eids}}
-  end
-
-  defp revoke_matched_entry(entry, status, item, msg, {ns, ds, eids}) do
-    eids = maybe_add_end_id(item, eids)
-    ds = [msg | ds]
-
-    case status do
-      :accepted ->
-        {[], {ns, ds, eids}}
-
-      :pending ->
-        {[%{entry | status: :revoked}], {ns, ds, eids}}
-
-      {:ended, turn_id} ->
-        ns = if match?({:steer, _}, item), do: [{:notice, turn_id, msg} | ns], else: ns
-        {[%{entry | status: :resolved}], {ns, ds, eids}}
-    end
-  end
-
-  defp maybe_add_end_id({:end, %Helyx.Message{origin: %{kind: :background, id: id}}}, eids),
-    do: [id | eids]
-
-  defp maybe_add_end_id(_item, eids), do: eids
-
-  defp end_ids(items),
-    do: for(%Helyx.Message{origin: %{kind: :background, id: id}} <- items, do: id)
-
-  @spec sent_grants(t()) :: MapSet.t(String.t())
-  def sent_grants(%__MODULE__{sent: sent} = queue) do
-    for %Sent{item: {_kind, item}} <- sent,
-        grant <- grants_for(queue, item),
-        into: MapSet.new(),
-        do: grant
-  end
-
-  @spec sent_entry(t(), reference() | String.t(), :from | :id) :: item() | nil
-  def sent_entry(%__MODULE__{sent: sent}, key, :from) do
-    case Enum.find(sent, &(&1.from == key and &1.status == :pending)) do
-      %Sent{item: item} -> plain(text(item))
-      _ -> nil
-    end
-  end
-
-  def sent_entry(%__MODULE__{sent: sent}, key, :id) do
-    case Enum.find(sent, &(&1.id == key and &1.status in [:pending, :accepted])) do
-      %Sent{item: item} -> plain(text(item))
-      _ -> nil
-    end
+    %{queue | at_most: Map.drop(map, ids)}
   end
 
   @spec room?(t()) :: boolean()
   def room?(%__MODULE__{steers: steers, sent: sent}),
     do: length(steers) + length(sent) < @limit
 
-  @spec started(t(), String.t() | nil, Limits.t() | nil, MapSet.t(String.t())) :: t()
-  def started(
-        %__MODULE__{ends: ends} = queue,
-        bg_id \\ nil,
-        limits \\ nil,
-        grants \\ MapSet.new()
-      ) do
-    runs = if is_binary(bg_id), do: Map.put(ends.runs, bg_id, {limits, grants}), else: ends.runs
-    %{queue | ends: %{ends | running: ends.running + 1, runs: runs}}
-  end
+  @spec started(t()) :: t()
+  def started(%__MODULE__{ends: ends} = queue),
+    do: %{queue | ends: %{ends | running: ends.running + 1}}
 
   @spec ended(t(), item()) :: t()
-  def ended(%__MODULE__{ends: %Ends{} = ends} = queue, text) do
-    bg_id = bg_id(text)
-
-    cond do
-      is_binary(bg_id) and MapSet.member?(ends.revoked, bg_id) ->
-        %{queue | ends: %{ends | revoked: MapSet.delete(ends.revoked, bg_id)}}
-
-      ends.running > 0 ->
-        {work, runs} = if is_binary(bg_id), do: Map.pop(ends.runs, bg_id), else: {nil, ends.runs}
-        ends = %{ends | running: ends.running - 1, runs: runs}
-        queue = push_end(%{queue | ends: ends}, text)
-
-        case work do
-          {limits, grants} -> put_work(queue, text, limits, grants)
-          nil -> queue
-        end
-
-      true ->
-        raise FunctionClauseError, module: __MODULE__, function: :ended, arity: 2
-    end
-  end
-
-  defp bg_id(%Helyx.Message{origin: %{kind: :background, id: id}}), do: id
-  defp bg_id(_other), do: nil
+  def ended(%__MODULE__{ends: %Ends{running: running} = ends} = queue, text) when running > 0,
+    do: push_end(%{queue | ends: %{ends | running: running - 1}}, text)
 
   @spec revoked(t(), [String.t()]) :: t()
-  def revoked(%__MODULE__{ends: %Ends{running: running} = ends} = queue, ids) do
-    dropped_count = Enum.count(ids, &(not MapSet.member?(ends.revoked, &1)))
-    runs = Map.drop(ends.runs, ids)
-    revoked = MapSet.difference(ends.revoked, MapSet.new(ids))
-
-    %{
-      queue
-      | ends: %{ends | running: max(running - dropped_count, 0), runs: runs, revoked: revoked}
-    }
-  end
-
-  @spec put_ends(t(), [item()]) :: t()
-  def put_ends(%__MODULE__{ends: ends} = queue, items),
-    do: %{queue | ends: %{ends | items: items}}
+  def revoked(%__MODULE__{ends: %Ends{running: running} = ends} = queue, ids),
+    do: %{queue | ends: %{ends | running: max(running - length(ids), 0)}}
 
   @spec push_end(t(), item()) :: t()
   def push_end(%__MODULE__{ends: ends} = queue, text),
@@ -379,14 +184,12 @@ defmodule Helyx.Session.Queue do
   def take(%__MODULE__{} = queue, steer_id) do
     case Enum.find(queue.sent, &(&1.id == steer_id)) do
       %Sent{from: from, status: :pending} = entry ->
-        {drop_limits(put(queue, from, %{entry | status: :taken}), [plain(text(entry.item))]),
+        {drop_at_most(put(queue, from, %{entry | status: :taken}), [plain(text(entry.item))]),
          [{:take, text(entry.item)}]}
 
       %Sent{from: from, status: :accepted} = entry ->
-        {drop_limits(delete(queue, from), [plain(text(entry.item))]), [{:take, text(entry.item)}]}
-
-      %Sent{from: from, status: :revoked} = entry ->
-        {put(queue, from, %{entry | status: :resolved}), [:abort_revoked]}
+        {drop_at_most(delete(queue, from), [plain(text(entry.item))]),
+         [{:take, text(entry.item)}]}
 
       _unknown_or_ended ->
         {queue, []}
@@ -396,12 +199,6 @@ defmodule Helyx.Session.Queue do
   @spec answer(t(), reference(), term(), boolean()) :: {t(), [effect()]}
   def answer(%__MODULE__{} = queue, from, reply, open?),
     do: answer_entry(queue, from, Enum.find(queue.sent, &(&1.from == from)), reply, open?)
-
-  defp answer_entry(queue, from, %Sent{status: :revoked}, :rejected, _open?),
-    do: {delete(queue, from), []}
-
-  defp answer_entry(queue, from, %Sent{status: :revoked}, _reply, _open?),
-    do: {delete(queue, from), [:abort_revoked]}
 
   defp answer_entry(queue, from, %Sent{status: status} = entry, :rejected, _open?)
        when status not in [:accepted, :taken, :resolved],
@@ -426,11 +223,11 @@ defmodule Helyx.Session.Queue do
          _reply,
          _open?
        ),
-       do: {drop_limits(delete(queue, from), [text]), [{:notice, turn, text}]}
+       do: {drop_at_most(delete(queue, from), [text]), [{:notice, turn, text}]}
 
   defp answer_entry(queue, from, %Sent{status: status, item: {:steer, msg}}, _reply, _open?)
        when status in [:taken, :resolved],
-       do: {drop_limits(delete(queue, from), [msg]), []}
+       do: {drop_at_most(delete(queue, from), [msg]), []}
 
   defp answer_entry(queue, from, %Sent{status: status}, _reply, _open?)
        when status in [:taken, :resolved],
@@ -447,13 +244,10 @@ defmodule Helyx.Session.Queue do
       %Sent{status: :pending} = entry ->
         {[%{entry | status: {:ended, turn_id}}], []}
 
-      %Sent{status: :revoked} = entry ->
-        {[%{entry | status: :resolved}], []}
-
       entry ->
         {[entry], []}
     end)
-    |> prune_noticed_limits()
+    |> prune_noticed()
   end
 
   def end_turn(%__MODULE__{} = queue, turn_id, false) do
@@ -462,9 +256,9 @@ defmodule Helyx.Session.Queue do
     {queue, notices ++ more}
   end
 
-  defp prune_noticed_limits({queue, effects}) do
+  defp prune_noticed({queue, effects}) do
     dropped = for {:notice, _turn, item} <- effects, do: plain(item)
-    {drop_limits(queue, dropped), effects}
+    {drop_at_most(queue, dropped), effects}
   end
 
   @spec abort(t()) :: {t(), [effect()]}
@@ -475,15 +269,14 @@ defmodule Helyx.Session.Queue do
     noticed = for {:notice, _turn, item} <- notices, do: plain(item)
     cleared = dropped ++ noticed ++ List.wrap(queue.continue)
 
-    {drop_limits(
+    {drop_at_most(
        %{queue | steers: [], follow_ups: [], ends: %{queue.ends | wake: :off}, continue: nil},
        cleared
      ), effects}
   end
 
-  @spec continue(t(), item(), Limits.t() | nil, MapSet.t(String.t())) :: t()
-  def continue(%__MODULE__{} = queue, message, limits \\ nil, grants \\ MapSet.new()),
-    do: put_work(%{queue | continue: message}, message, limits, grants)
+  @spec continue(t(), item()) :: t()
+  def continue(%__MODULE__{} = queue, message), do: %{queue | continue: message}
 
   @spec count(t(), [item()]) :: t()
   def count(queue, []), do: queue
@@ -497,7 +290,7 @@ defmodule Helyx.Session.Queue do
   def provider_down(%__MODULE__{} = queue, open?) do
     {queue, effects} = settle(return_ends(queue, :all, open?))
     sent_steers = for %Sent{item: {:steer, item}} <- queue.sent, do: item
-    {drop_limits(%{queue | sent: []}, sent_steers), effects}
+    {drop_at_most(%{queue | sent: []}, sent_steers), effects}
   end
 
   defp return_ends(%__MODULE__{} = queue, which, open?) do

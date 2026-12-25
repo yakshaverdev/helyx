@@ -14,7 +14,14 @@ defmodule Helyx.Provider.Codex.TurnsTest do
 
   defp restart_session(session, ctx) do
     Helyx.Test.SessionFile.stop(session)
-    {:ok, session, _} = Session.resume(ctx.core, sessions_dir: ctx.sessions, cwd: ctx.work)
+
+    {:ok, session, _} =
+      Session.resume(ctx.core,
+        sessions_dir: ctx.sessions,
+        cwd: ctx.work,
+        permission_mode: :full_access
+      )
+
     {:ok, _, _} = Session.subscribe(session)
     session
   end

@@ -14,7 +14,6 @@ defmodule Helyx.Message.JSON do
         "id" => message.id,
         "role" => Atom.to_string(role),
         "origin" => message.origin && origin_to_map(message.origin),
-        "actor" => message.actor && actor_to_map(message.actor),
         "content" => Enum.map(message.content, &block_to_map/1),
         "model" => message.model,
         "stop_reason" => stop_reason && Atom.to_string(stop_reason),
@@ -42,21 +41,8 @@ defmodule Helyx.Message.JSON do
     end
   end
 
-  @doc false
-  @spec actor(term()) :: {:ok, Message.actor() | nil} | :error
-  def actor(nil), do: {:ok, nil}
-
-  def actor(%{"id" => id, "name" => name} = map) when map_size(map) == 2 do
-    actor = %{id: id, name: name}
-    if Message.actor?(actor), do: {:ok, actor}, else: :error
-  end
-
-  def actor(_actor), do: :error
-
   defp origin_to_map(%{kind: kind, id: id}),
     do: %{"kind" => Atom.to_string(kind), "id" => id}
-
-  defp actor_to_map(%{id: id, name: name}), do: %{"id" => id, "name" => name}
 
   @doc false
   @spec block_to_map(Message.block()) :: map()

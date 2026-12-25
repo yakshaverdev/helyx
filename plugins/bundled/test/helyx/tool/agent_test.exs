@@ -218,7 +218,7 @@ defmodule Helyx.Tool.AgentTest do
     def stream(model, context, opts), do: Fake.stream(model, context, opts)
   end
 
-  test "child inherits parent modes and providers, and unrestricted native parents still work", %{
+  test "child inherits parent modes and tools, and unrestricted native parents still work", %{
     core: core,
     tmp_dir: dir
   } do
@@ -231,7 +231,6 @@ defmodule Helyx.Tool.AgentTest do
         provider_opts: [report: self()],
         permission_mode: :supervised,
         interaction_mode: :plan,
-        providers: ["report"],
         tools: ["agent"]
       )
 
@@ -242,10 +241,7 @@ defmodule Helyx.Tool.AgentTest do
     assert opts[:interaction_mode] == :plan
 
     {:ok, meta} = Store.find(Helyx.Core.store(core), child)
-    assert meta.limits.tools == []
-    assert meta.limits.permission_mode == :supervised
-    assert meta.limits.interaction_mode == :plan
-    assert meta.limits.providers == ["report"]
+    assert meta.tools == []
 
     {nat_core, d} =
       start_core(dir, "nat", [Fake, NativeParent, Helyx.Tool.Agent, Helyx.Tool.Read])

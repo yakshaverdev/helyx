@@ -91,7 +91,6 @@ defmodule Helyx.Coordinator do
           thread_of: env.context.session_id
         ]
         |> maybe_put(:max_output_tokens, Map.get(env.context, :max_output_tokens))
-        |> maybe_put(:providers, Map.get(env.context, :providers))
 
       {:ok, %{cwd: cwd, model: model, start_opts: start_opts, worktree: worktree}}
     end
@@ -138,24 +137,18 @@ defmodule Helyx.Coordinator do
 
   def send_opts(env, opts \\ []) do
     origin(env)
-    |> maybe_put(:limits, if(opts[:limits], do: work_limits(env)))
+    |> maybe_put(:at_most, if(opts[:at_most], do: at_most(env)))
   end
 
-  def work_limits(%{context: ctx}) do
-    [
+  def at_most(%{context: ctx}) do
+    %{
       permission_mode: Map.get(ctx, :permission_mode, :full_access),
       interaction_mode: Map.get(ctx, :interaction_mode, :default)
-    ]
-    |> maybe_put(:max_output_tokens, Map.get(ctx, :max_output_tokens))
-    |> maybe_put(:providers, Map.get(ctx, :providers))
-    |> maybe_put(
-      :tools,
-      if(Map.get(ctx, :tools_restricted?, false), do: Map.get(ctx, :tools, []))
-    )
+    }
   end
 
-  def text(:limits_exceeded),
-    do: "the target session allows more than this session may grant"
+  def text(:mode_exceeded),
+    do: "the target session allows broader modes than this session"
 
   def text(:too_many_sessions),
     do: "the server runs as many sessions as it may; wait for one to end or stop one"

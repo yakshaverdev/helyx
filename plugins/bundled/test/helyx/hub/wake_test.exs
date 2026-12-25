@@ -266,9 +266,15 @@ defmodule Helyx.Hub.WakeTest do
     assert Events.snapshot(attached).permission_mode == :supervised
     assert Events.snapshot(stopped).permission_mode == :supervised
 
-    # Temporary :supervised resumes from Hub/Delivery do not permanently downgrade stored limits.
+    # Resuming defaults to :supervised unless :full_access is explicitly requested.
     :ok = Sessions.stop(attached)
     {:ok, reopened, :started} = Sessions.resume(context.core, id: stopped.id)
-    assert Events.snapshot(reopened).permission_mode == :full_access
+    assert Events.snapshot(reopened).permission_mode == :supervised
+    :ok = Sessions.stop(reopened)
+
+    {:ok, full, :started} =
+      Sessions.resume(context.core, id: stopped.id, permission_mode: :full_access)
+
+    assert Events.snapshot(full).permission_mode == :full_access
   end
 end

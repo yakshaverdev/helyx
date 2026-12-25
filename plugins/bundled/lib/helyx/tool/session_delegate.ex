@@ -164,7 +164,7 @@ defmodule Helyx.Tool.SessionDelegate do
   defp watch(env, session, opts) do
     watch = %DelegateWatcher{
       hub: env.hub,
-      limits: Coordinator.work_limits(env),
+      at_most: Coordinator.at_most(env),
       core: env.core,
       parent_id: env.context.session_id,
       child_id: session.id,

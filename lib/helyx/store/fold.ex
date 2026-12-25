@@ -6,7 +6,7 @@ defmodule Helyx.Store.Fold do
   import Helyx.Usage, only: [wire_tokens?: 1]
 
   alias Helyx.Message
-  alias Helyx.Session.{HookEntry, Id, Limits, ToolRegistry, Transcript}
+  alias Helyx.Session.{HookEntry, Id, ToolRegistry, Transcript}
   alias Helyx.Store
   alias Helyx.Store.{Codec, Resumed}
 
@@ -41,7 +41,7 @@ defmodule Helyx.Store.Fold do
            model: acc.model,
            messages: Enum.reverse(acc.messages),
            parent: meta.parent,
-           limits: meta.limits,
+           tools: meta.tools,
            summary: acc.summary,
            compacted: acc.compacted,
            resume_ids: acc.resume_ids,
@@ -66,7 +66,7 @@ defmodule Helyx.Store.Fold do
         "ts" => DateTime.from_unix!(meta.created_at) |> DateTime.to_iso8601()
       }
       |> maybe_put_parent(meta.parent)
-      |> maybe_put_limits(meta.limits)
+      |> maybe_put_tools(meta.tools)
 
     [JSON.encode!(header) | Enum.map(entries, &encode_jsonl_entry/1)]
     |> Enum.map(&[&1, "\n"])
@@ -216,12 +216,8 @@ defmodule Helyx.Store.Fold do
   defp maybe_put_parent(header, %{session_id: sid, call_id: cid}),
     do: Map.put(header, "parent", %{"session_id" => sid, "call_id" => cid})
 
-  defp maybe_put_limits(header, limits) do
-    case Limits.to_json_map(limits) do
-      nil -> header
-      map -> Map.put(header, "limits", map)
-    end
-  end
+  defp maybe_put_tools(header, nil), do: header
+  defp maybe_put_tools(header, tools) when is_list(tools), do: Map.put(header, "tools", tools)
 
   defp encode_jsonl_entry(%{payload: payload, timestamp: ts}) do
     payload |> Map.put("ts", ts) |> JSON.encode!()

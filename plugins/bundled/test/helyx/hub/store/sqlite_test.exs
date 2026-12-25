@@ -165,7 +165,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     {:ok, db} = SQLite.open(path: path)
 
     assert Query.all(db, "SELECT component, version FROM _helyx_meta ORDER BY component", []) ==
-             {:ok, [["core", 1], ["hub", 3]]}
+             {:ok, [["core", 2], ["hub", 3]]}
 
     :ok = SQLite.close(db)
   end

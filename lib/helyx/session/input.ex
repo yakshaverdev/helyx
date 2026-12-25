@@ -2,7 +2,6 @@ defmodule Helyx.Session.Input do
   @moduledoc false
 
   alias Helyx.Message
-  alias Helyx.Session.Limits
 
   @max_text_bytes 4 * 1_048_576
 
@@ -51,6 +50,8 @@ defmodule Helyx.Session.Input do
 
   @permission_modes [:supervised, :auto_accept_edits, :auto, :full_access]
   @interaction_modes [:default, :plan]
+  @permission_order %{supervised: 0, auto_accept_edits: 1, auto: 2, full_access: 3}
+  @interaction_order %{plan: 0, default: 1}
 
   @doc false
   def permission_modes, do: @permission_modes
@@ -70,6 +71,64 @@ defmodule Helyx.Session.Input do
       else: {:error, :invalid_mode}
   end
 
+  @spec strictest_modes(map(), map()) :: map()
+  def strictest_modes(a, b) do
+    %{
+      permission_mode:
+        if(@permission_order[a.permission_mode] <= @permission_order[b.permission_mode],
+          do: a.permission_mode,
+          else: b.permission_mode
+        ),
+      interaction_mode:
+        if(@interaction_order[a.interaction_mode] <= @interaction_order[b.interaction_mode],
+          do: a.interaction_mode,
+          else: b.interaction_mode
+        ),
+      effort: Map.get(a, :effort)
+    }
+  end
+
+  @spec modes_at_most?(map(), map() | nil) :: boolean()
+  def modes_at_most?(_current, nil), do: true
+
+  def modes_at_most?(current, at_most) do
+    perm_ok? =
+      case Map.get(at_most, :permission_mode) do
+        nil -> true
+        cap -> @permission_order[current.permission_mode] <= @permission_order[cap]
+      end
+
+    inter_ok? =
+      case Map.get(at_most, :interaction_mode) do
+        nil -> true
+        cap -> @interaction_order[current.interaction_mode] <= @interaction_order[cap]
+      end
+
+    perm_ok? and inter_ok?
+  end
+
+  @spec at_most(keyword()) :: {:ok, map() | nil} | {:error, :invalid_mode}
+  def at_most(opts) do
+    case Keyword.get(opts, :at_most) do
+      nil -> {:ok, nil}
+      %{} = map when not is_struct(map) -> check_at_most(map)
+      _other -> {:error, :invalid_mode}
+    end
+  end
+
+  defp check_at_most(map) do
+    if Enum.all?(map, &valid_at_most_entry?/1) do
+      cleaned = Map.reject(map, fn {_k, v} -> is_nil(v) end)
+      {:ok, if(cleaned == %{}, do: nil, else: cleaned)}
+    else
+      {:error, :invalid_mode}
+    end
+  end
+
+  defp valid_at_most_entry?({:permission_mode, v}), do: is_nil(v) or v in @permission_modes
+  defp valid_at_most_entry?({:interaction_mode, v}), do: is_nil(v) or v in @interaction_modes
+  defp valid_at_most_entry?(_entry), do: false
+
   @max_effort_bytes 32
 
   @doc false
@@ -80,21 +139,18 @@ defmodule Helyx.Session.Input do
     do: is_binary(effort) and byte_size(effort) in 1..@max_effort_bytes and String.valid?(effort)
 
   @spec start_options(Helyx.Core.name(), keyword()) ::
-          {:ok, map() | nil, [String.t()] | nil, module() | nil, pos_integer() | nil,
-           [String.t()] | nil}
+          {:ok, map() | nil, [String.t()] | nil, module() | nil, pos_integer() | nil}
           | {:error,
              :invalid_parent
              | :invalid_tools
              | :invalid_model_context
-             | :invalid_max_output_tokens
-             | :invalid_providers}
+             | :invalid_max_output_tokens}
   def start_options(core, opts) do
     with {:ok, parent} <- parent(opts[:parent]),
-         {:ok, names} <- tools(opts[:tools]),
+         {:ok, names} <- tools_option(opts[:tools]),
          {:ok, model_context} <- model_context(core, opts[:model_context]),
          {:ok, limit} <- max_output_tokens(opts[:max_output_tokens]),
-         {:ok, providers} <- Limits.validate_providers(opts[:providers]),
-         do: {:ok, parent, names, model_context, limit, providers}
+         do: {:ok, parent, names, model_context, limit}
   end
 
   @max_call_id_bytes 256
@@ -118,15 +174,21 @@ defmodule Helyx.Session.Input do
 
   defp parent?(_session_id, _call_id), do: {:error, :invalid_parent}
 
-  defp tools(nil), do: {:ok, nil}
+  @spec tools_option(term()) :: {:ok, [String.t()] | nil} | {:error, :invalid_tools}
+  def tools_option(nil), do: {:ok, nil}
 
-  defp tools(names) when is_list(names) do
+  def tools_option(names) when is_list(names) do
     if not List.improper?(names) and Enum.all?(names, &(is_binary(&1) and String.valid?(&1))),
       do: {:ok, names},
       else: {:error, :invalid_tools}
   end
 
-  defp tools(_names), do: {:error, :invalid_tools}
+  def tools_option(_names), do: {:error, :invalid_tools}
+
+  @spec narrow_tools([String.t()] | nil, [String.t()] | nil) :: [String.t()] | nil
+  def narrow_tools(nil, requested), do: requested
+  def narrow_tools(saved, nil), do: saved
+  def narrow_tools(saved, requested), do: Enum.filter(saved, &(&1 in requested))
 
   @spec exclude_tools(keyword()) :: {:ok, [String.t()]} | {:error, :invalid_tools}
   def exclude_tools(opts) do
@@ -154,6 +216,10 @@ defmodule Helyx.Session.Input do
   @doc false
   @spec max_output_tokens() :: pos_integer()
   def max_output_tokens, do: @max_output_tokens
+
+  @spec max_output_tokens_option(term()) ::
+          {:ok, pos_integer() | nil} | {:error, :invalid_max_output_tokens}
+  def max_output_tokens_option(limit), do: max_output_tokens(limit)
 
   defp max_output_tokens(nil), do: {:ok, nil}
 
@@ -189,25 +255,22 @@ defmodule Helyx.Session.Input do
          do: {:ok, {ref, info}}
   end
 
-  @spec model(Helyx.Core.name(), String.t(), Limits.t() | pos_integer() | nil) ::
+  @spec model(Helyx.Core.name(), String.t(), keyword()) ::
           {:ok, {Helyx.ModelRef.t(), module()}} | {:error, Helyx.Session.model_error()}
-  def model(core, string, limits \\ nil)
-
-  def model(core, string, limit) when is_integer(limit),
-    do: model(core, string, %Limits{max_output_tokens: limit})
-
-  def model(core, string, limits) do
-    max_tokens = limits && limits.max_output_tokens
+  def model(core, string, opts \\ []) when is_list(opts) do
+    max_tokens = Keyword.get(opts, :max_output_tokens)
+    tools_restricted? = Keyword.get(opts, :tools_restricted?, false)
 
     with {:ok, {ref, info}} <- resolve_model(core, string),
-         :ok <- Limits.check_provider(limits, ref.provider),
          :ok <- limit(max_tokens == nil or info.max_output_tokens?, ref.provider),
-         :ok <- Limits.check_tools_support(limits, info.native_tools?, ref.provider),
+         :ok <- check_tools_support(tools_restricted?, info.native_tools?, ref.provider),
          do: {:ok, {ref, info.module}}
   end
 
-  @spec native_tools?(Helyx.Core.name(), module()) :: boolean()
-  def native_tools?(core, provider), do: provider in Helyx.Core.native_tool_providers(core)
+  @spec check_tools_support(boolean(), boolean(), String.t()) ::
+          :ok | {:error, {:tools_limit_unsupported, String.t()}}
+  def check_tools_support(true, true, id), do: {:error, {:tools_limit_unsupported, id}}
+  def check_tools_support(_restricted?, _native?, _id), do: :ok
 
   @spec limit(boolean(), String.t()) ::
           :ok | {:error, {:max_output_tokens_unsupported, String.t()}}
@@ -215,24 +278,7 @@ defmodule Helyx.Session.Input do
   def limit(false, id), do: {:error, {:max_output_tokens_unsupported, id}}
 
   @spec origin(keyword()) :: {:ok, Message.origin()} | {:error, :invalid_origin}
-  def origin(opts), do: opts |> Keyword.drop([:actor, :limits, :grant]) |> only_origin()
-
-  @spec limits(keyword()) :: {:ok, Limits.t() | nil} | {:error, :invalid_limits}
-  def limits(opts), do: Limits.parse(Keyword.get(opts, :limits))
-
-  @spec grant(keyword()) :: {:ok, MapSet.t(String.t())} | {:error, :invalid_grant}
-  def grant(opts) do
-    case Keyword.get(opts, :grant) do
-      nil ->
-        {:ok, MapSet.new()}
-
-      grant when is_binary(grant) and byte_size(grant) > 0 ->
-        if String.valid?(grant), do: {:ok, MapSet.new([grant])}, else: {:error, :invalid_grant}
-
-      _other ->
-        {:error, :invalid_grant}
-    end
-  end
+  def origin(opts), do: opts |> Keyword.drop([:at_most]) |> only_origin()
 
   defp only_origin([]), do: {:ok, %{kind: :user, id: nil}}
 
@@ -240,14 +286,6 @@ defmodule Helyx.Session.Input do
     do: if(Message.origin?(origin), do: {:ok, origin}, else: {:error, :invalid_origin})
 
   defp only_origin(_opts), do: {:error, :invalid_origin}
-
-  @spec actor(keyword()) :: {:ok, Message.actor() | nil} | {:error, :invalid_actor}
-  def actor(opts) do
-    case Keyword.get(opts, :actor) do
-      nil -> {:ok, nil}
-      actor -> if Message.actor?(actor), do: {:ok, actor}, else: {:error, :invalid_actor}
-    end
-  end
 
   # Check byte size before scanning UTF-8.
   @spec text(binary()) :: :ok | {:error, :text_too_large | :invalid_utf8}

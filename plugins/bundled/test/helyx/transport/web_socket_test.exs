@@ -430,29 +430,13 @@ defmodule Helyx.Transport.WebSocketTest do
           do: assert(%{"error" => %{"code" => "bad_params"}} = req(socket, op, params))
 
       id = start_session(socket)
-      actor = %{"id" => "u1", "name" => "Ada"}
 
-      bad_actors = [
-        %{"id" => "u1"},
-        %{"id" => "", "name" => "Ada"},
-        "u1",
-        %{"id" => 1, "name" => "a"}
-      ]
-
-      for bad <- bad_actors do
-        params = %{"session" => id, "text" => "hi", "actor" => bad}
-
-        assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
-                 req(socket, "prompt", params)
-      end
-
-      assert %{"ok" => true} =
-               req(socket, "prompt", %{"session" => id, "text" => "hi", "actor" => actor})
+      assert %{"ok" => true} = req(socket, "prompt", %{"session" => id, "text" => "hi"})
 
       assert %{"result" => %{"snapshot" => %{"messages" => [user | _]}}} =
                req(socket, "subscribe", %{"session" => id})
 
-      assert %{"role" => "user", "actor" => ^actor, "origin" => %{"kind" => "user"}} = user
+      assert %{"role" => "user", "origin" => %{"kind" => "user"}} = user
 
       assert %{
                "ok" => true,

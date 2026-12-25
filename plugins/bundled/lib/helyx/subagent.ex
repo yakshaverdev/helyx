@@ -32,7 +32,6 @@ defmodule Helyx.Subagent do
          interaction_mode: context.interaction_mode
        ] ++ tools_opt)
       |> maybe_put(:max_output_tokens, context.max_output_tokens)
-      |> maybe_put(:providers, context.providers)
 
     core = context.core
     parent = Session.pid(%Session{id: context.session_id, core: core})

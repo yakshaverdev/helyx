@@ -17,7 +17,7 @@ defmodule Helyx.Session.Server do
 
   use GenServer, restart: :temporary, shutdown: Stop.shutdown_ms()
 
-  defdelegate start(state, tools, open, attach_limits \\ nil), to: Open
+  defdelegate start(state, tools, open, requested_tools \\ nil), to: Open
   defdelegate create(state, tools, open), to: Open
 
   def start_link({%State{id: id, core: core}, _start} = args) do
@@ -150,11 +150,7 @@ defmodule Helyx.Session.Server do
     do:
       info(
         {:tool_result, turn_id, call_id, result},
-        Asks.started(
-          Steering.started(state, Helyx.Session.Background.started_id(result)),
-          call_id,
-          pid
-        )
+        Asks.started(Steering.started(state), call_id, pid)
       )
 
   defp info(

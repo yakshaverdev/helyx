@@ -31,7 +31,7 @@ defmodule Helyx.Session.LateCallTest do
   # one that has not.
   test "a call at or past its deadline does not act, a call before it acts", %{core: core} do
     {_session, pid} = start_session(core)
-    prompt = {:prompt, "hi", %{kind: :user, id: nil}, nil, nil}
+    prompt = {:prompt, "hi", %{kind: :user, id: nil}, nil}
 
     # No client cleanup follows the late subscribe, so only the drop keeps
     # `other` out.

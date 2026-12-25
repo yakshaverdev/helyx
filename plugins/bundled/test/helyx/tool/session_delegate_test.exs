@@ -316,6 +316,40 @@ defmodule Helyx.Tool.SessionDelegateTest do
     send(gate_pid, :go)
     refute_receive {:helyx_event, %Event{type: :turn_start}}, 150
 
+    # A plan-mode parent that unloads before the child ends resumes in :plan and receives the wake-up.
+    plan_child_model = scripted(context, [[gate(context)], ["Plan child done."]])
+
+    plan_model =
+      scripted(context, [
+        [delegate(%{"model" => plan_child_model, "prompt" => "plan work"})],
+        ["Delegated."],
+        ["Plan woken."]
+      ])
+
+    {:ok, plan_parent} =
+      Hub.start_session(context.hub,
+        model: plan_model,
+        cwd: context.dir,
+        permission_mode: :supervised,
+        interaction_mode: :plan
+      )
+
+    {:ok, _, plan_ref} = Session.subscribe(plan_parent)
+    :ok = Session.prompt(plan_parent, "go")
+    plan_child = launched(collect_until(:turn_end))["session_id"]
+    assert_receive {:gated, ^plan_child, plan_gate}
+    Process.demonitor(plan_ref, [:flush])
+    :ok = Helyx.Sessions.stop(plan_parent)
+
+    send(plan_gate, :go)
+    wait_until(fn -> Session.pid(plan_parent) != nil end)
+    snap_of = fn s -> Task.await(Task.async(fn -> Helyx.Test.Events.snapshot(s) end)) end
+    assert snap_of.(plan_parent).interaction_mode == :plan
+
+    wait_until(fn ->
+      Enum.any?(snap_of.(plan_parent).messages, &(Message.text(&1) =~ "Plan woken."))
+    end)
+
     # A restricted parent whose tools list includes an uninstalled tool name still wakes normally.
     p2_model =
       scripted(context, [

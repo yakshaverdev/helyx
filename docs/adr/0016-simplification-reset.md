@@ -17,7 +17,7 @@ An audit of the codebase identified three major sources of accidental complexity
 ### 1. Unified SQLite Storage (WAL mode)
 One SQLite store (WAL mode, behind a thin `Helyx.Store` boundary) is the single source of truth for sessions, transcript messages/events, Hub records/projects/schedules/webhooks, and product domain tables. JSONL/Markdown export is a simple CLI/export function, not the live database.
 
-**Current status:** Core (`Helyx.Store`) and Hub (`Helyx.Hub.Store.SQLite`) share a single SQLite WAL database (`<sessions_dir>/helyx.db`), coordinating component schema ownership through the `_helyx_meta (component, version)` table (`'core' = 1`, `'hub' = 1`), with zero JSONL session files and zero Perl-`flock` persistence daemon. Products can store their own domain tables in the same `helyx.db` under their own component key while Core stays standalone when Hub is not used.
+**Current status:** Core (`Helyx.Store`) and Hub (`Helyx.Hub.Store.SQLite`) share a single SQLite WAL database (`<sessions_dir>/helyx.db`), coordinating component schema ownership through the `_helyx_meta (component, version)` table (`'core' = 2`, `'hub' = 3`), with zero JSONL session files and zero Perl-`flock` persistence daemon. Products can store their own domain tables in the same `helyx.db` under their own component key while Core stays standalone when Hub is not used.
 
 ### 2. Device Nodes (`node.invoke`) + Linked Helyx Servers
 Drop split-session `Hands.Term` serialization.
