@@ -12,7 +12,7 @@ defmodule Helyx.Session.StreamTest do
     assert actual == expected, "#{inspect(event)}: #{inspect(actual)}"
   end
 
-  defp assert_send(event), do: assert_check(event, {:send, event, nil})
+  defp assert_send(event), do: assert_check(event, {:send, event})
   defp assert_bad(event), do: assert_check(event, bad(event))
 
   # The struct bound of `Helyx.Usage` (`docs/features/usage-and-limits.md`,
@@ -26,7 +26,7 @@ defmodule Helyx.Session.StreamTest do
     %Usage{cost: 10 ** 12 - 0.5, cost_kind: :billed, context_window: 10 ** 9}
   ]
 
-  test "tool calls/requests redact raw args (#636), reject empty ids, cap ints, count JSON" do
+  test "tool calls/requests redact raw args (#636), reject empty ids, and count JSON bytes" do
     # Non-map args are malformed (raw text redacted to %{}, #636); empty ids can never match.
     raw_call = %ToolCall{id: "c1", name: "read", arguments: ~s({"path": )}
     empty_call = %ToolCall{id: "", name: "read", arguments: %{}}
@@ -41,26 +41,9 @@ defmodule Helyx.Session.StreamTest do
         ],
         do: assert_check(input, bad(expected))
 
-    big_call = %ToolCall{id: "c1", name: "upcase", arguments: %{"n" => [%{"deep" => 10 ** 200}]}}
-
-    assert {:send, {:tool_call, %{arguments: call_args}, _},
-            "an integer in the arguments has more than 100 digits"} =
-             SessionStream.check({:tool_call, big_call})
-
-    assert call_args == %{}
-
-    assert {:send, {:tool_request, %{id: "c1", name: "upcase", arguments: req_args}, _},
-            "an integer" <> _} =
-             SessionStream.check({:tool_request, "c1", "upcase", %{"n" => 10 ** 100}})
-
-    assert req_args == %{}
-
-    at_limit = %{big_call | arguments: %{"n" => 10 ** 100 - 1}}
-    assert {:send, {:tool_call, ^at_limit, _}, nil} = SessionStream.check({:tool_call, at_limit})
-
     # Open message bound counts JSON bytes, not characters: `["c1","é",{}]` is 14 bytes.
     utf8_call = %ToolCall{id: "c1", name: "é", arguments: %{}}
-    assert_check({:tool_call, utf8_call}, {:send, {:tool_call, utf8_call, 14}, nil})
+    assert_check({:tool_call, utf8_call}, {:send, {:tool_call, utf8_call, 14}})
   end
 
   test "usage struct bounds, extra done key stripping, and cut-turn stop reason rejection" do
@@ -109,7 +92,7 @@ defmodule Helyx.Session.StreamTest do
 
     # The repair makes each invalid byte a 3-byte U+FFFD: 196,608 bytes.
     raw = {:tool_result, "c1", {:ok, :binary.copy(<<255>>, 65_536)}}
-    assert {:send, {:tool_result, "c1", {:ok, text}}, nil} = SessionStream.check(raw)
+    assert {:send, {:tool_result, "c1", {:ok, text}}} = SessionStream.check(raw)
     assert byte_size(text) <= 65_536
     assert [notice, head, "[… cut …]", tail] = String.split(text, "\n")
     assert notice =~ ~r/^\[cut to \d+ of 196608 bytes, start and end kept\]$/

@@ -1,12 +1,10 @@
 defmodule Helyx.Store.Fold do
   @moduledoc false
 
-  require Logger
-
   import Helyx.Usage, only: [wire_tokens?: 1]
 
   alias Helyx.Message
-  alias Helyx.Session.{HookEntry, Id, ToolRegistry, Transcript}
+  alias Helyx.Session.{Id, ToolRegistry, Transcript}
   alias Helyx.Store
   alias Helyx.Store.{Codec, Resumed}
 
@@ -169,12 +167,7 @@ defmodule Helyx.Store.Fold do
 
   defp fold_entry("system_prompt", _entry, acc), do: {:ok, %{acc | system_hash: :unset}}
 
-  defp fold_entry("hook", entry, acc) do
-    if not HookEntry.valid?(entry),
-      do: Logger.warning("a hook entry of the session store is not valid; it is skipped")
-
-    {:ok, acc}
-  end
+  defp fold_entry("hook", _entry, acc), do: {:ok, acc}
 
   defp fold_entry(type, _entry, _acc),
     do: {:error, {:invalid_entry, "entry the writer never produces: #{inspect(type)}"}}

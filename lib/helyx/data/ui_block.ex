@@ -11,6 +11,7 @@ defmodule Helyx.UIBlock do
   """
 
   alias Helyx.Message
+  alias Helyx.Session.Input
 
   @type t :: %{required(String.t()) => term()}
 
@@ -18,8 +19,6 @@ defmodule Helyx.UIBlock do
   @max_depth 64
   @max_result_blocks 8
   @max_kind_bytes 64
-  @escaped Enum.map([?", ?\\ | Enum.to_list(0..31)], &<<&1>>)
-  @short [?", ?\\, ?\b, ?\f, ?\n, ?\r, ?\t]
   @cut_marker "\n[… cut …]\n"
 
   @doc "The byte bound of the JSON encode of one UI block."
@@ -31,16 +30,13 @@ defmodule Helyx.UIBlock do
   def max_result_blocks, do: @max_result_blocks
 
   @doc """
-  Checks the UI blocks of a tool result: a proper list of at most
+  Checks the UI blocks of a tool result: a list of at most
   #{@max_result_blocks} blocks that `check/1` takes. `{:ok, blocks}` with
   each block over the bound cut, or `:error`.
   """
   @spec check_list(term()) :: {:ok, [t()]} | :error
-  def check_list(blocks) when is_list(blocks) do
-    if List.improper?(blocks) or length(blocks) > @max_result_blocks,
-      do: :error,
-      else: check_each(blocks, [])
-  end
+  def check_list(blocks) when is_list(blocks) and length(blocks) <= @max_result_blocks,
+    do: check_each(blocks, [])
 
   def check_list(_blocks), do: :error
 
@@ -55,13 +51,14 @@ defmodule Helyx.UIBlock do
   `{:ok, cut}` for one over it, and `:error` for a value that is not a UI
   block: not a map with string keys, an envelope that fails `envelope?/1`,
   a string that is not valid UTF-8, an integer of more than
-  `Helyx.Message.max_integer_digits/0` digits, or a term that is not JSON
+  `Helyx.JSON.max_integer_digits/0` digits, or a term that is not JSON
   (`docs/features/ui-blocks.md`).
   """
   @spec check(term()) :: {:ok, t()} | :error
   def check(value) when is_map(value) and not is_struct(value) do
     with true <- envelope?(value),
-         {:ok, bytes} <- size(value) do
+         true <- Input.json_value?(value, 0, @max_depth),
+         {:ok, bytes} <- Message.encoded_size(value) do
       if bytes <= @max_bytes, do: {:ok, value}, else: {:ok, cut(value)}
     else
       _ -> :error
@@ -87,122 +84,40 @@ defmodule Helyx.UIBlock do
 
   defp kind?(_kind), do: false
 
-  defp size(value), do: size(value, 0)
-
-  defp size(value, _depth) when is_binary(value) do
-    if String.valid?(value), do: {:ok, string_bytes(value)}, else: :error
-  end
-
-  # Reject big integers before encoding (quadratic in digit count).
-  defp size(value, _depth) when is_integer(value) do
-    if Message.big_integer?(value),
-      do: :error,
-      else: {:ok, byte_size(Integer.to_string(value))}
-  end
-
-  defp size(value, _depth) when is_float(value), do: {:ok, byte_size(JSON.encode!(value))}
-  defp size(true, _depth), do: {:ok, 4}
-  defp size(false, _depth), do: {:ok, 5}
-  defp size(nil, _depth), do: {:ok, 4}
-  defp size(_value, @max_depth), do: :error
-  defp size(value, depth) when is_list(value), do: items(value, 2, 0, depth + 1)
-  # Stream map via iterator to avoid allocating a pair list.
-  defp size(value, depth) when is_map(value) and not is_struct(value),
-    do: pairs(:maps.next(:maps.iterator(value)), 2, 0, depth + 1)
-
-  defp size(_value, _depth), do: :error
-
-  defp items([], acc, _comma, _depth), do: {:ok, acc}
-
-  defp items([value | rest], acc, comma, depth) do
-    with {:ok, bytes} <- size(value, depth), do: items(rest, acc + comma + bytes, 1, depth)
-  end
-
-  defp items(_improper_tail, _acc, _comma, _depth), do: :error
-
-  defp pairs(:none, acc, _comma, _depth), do: {:ok, acc}
-
-  defp pairs({key, value, next}, acc, comma, depth) when is_binary(key) do
-    with {:ok, key_bytes} <- size(key, depth),
-         {:ok, bytes} <- size(value, depth),
-         do: pairs(:maps.next(next), acc + comma + key_bytes + 1 + bytes, 1, depth)
-  end
-
-  defp pairs(_pairs, _acc, _comma, _depth), do: :error
-
-  defp string_bytes(string),
-    do: byte_size(string) + 2 + extra(string, :binary.matches(string, @escaped))
-
-  defp extra(string, matches),
-    do: Enum.reduce(matches, 0, fn {pos, 1}, acc -> acc + extra_of(:binary.at(string, pos)) end)
-
-  defp extra_of(char) when char in @short, do: 1
-  defp extra_of(_char), do: 5
-
   defp cut(%{"kind" => kind, "text" => text}) do
     empty = %{"kind" => kind, "text" => "", "cut" => true}
-    {:ok, overhead} = size(empty)
-    %{empty | "text" => cut_text(text, @max_bytes - overhead)}
+
+    case Message.encoded_size(%{empty | "text" => text}) do
+      {:ok, bytes} when bytes <= @max_bytes ->
+        %{empty | "text" => text}
+
+      _over ->
+        total = byte_size(text)
+        best = search_fit(empty, text, total, 0, div(min(total, @max_bytes), 2), 0)
+        %{empty | "text" => build_cut(text, total, best)}
+    end
   end
 
-  defp cut_text(text, room) do
-    if string_bytes(text) <= room, do: text, else: cut_long(text, room - 2)
+  defp search_fit(_empty, _text, _total, low, high, best) when low > high, do: best
+
+  defp search_fit(empty, text, total, low, high, best) do
+    mid = div(low + high, 2)
+
+    case Message.encoded_size(%{empty | "text" => build_cut(text, total, mid)}) do
+      {:ok, bytes} when bytes <= @max_bytes ->
+        search_fit(empty, text, total, mid + 1, high, mid)
+
+      _over ->
+        search_fit(empty, text, total, low, mid - 1, best)
+    end
   end
 
-  defp cut_long(text, room) do
-    total = byte_size(text)
-    # Sizing notice with total gives an upper bound on kept-digit width.
-    fixed = escaped(notice(total, total)) + escaped(@cut_marker)
-    head_room = div(room - fixed, 2)
-    tail_room = room - fixed - head_room
-    head = binary_part(text, 0, prefix(text, head_room)) |> String.replace_invalid("")
-    tail_len = suffix(text, tail_room)
-    tail = binary_part(text, total - tail_len, tail_len) |> String.replace_invalid("")
+  defp build_cut(text, total, half) do
+    head = text |> binary_part(0, half) |> String.replace_invalid("")
+    tail = text |> binary_part(total - half, half) |> String.replace_invalid("")
     kept = byte_size(head) + byte_size(tail)
     IO.iodata_to_binary([notice(kept, total), head, @cut_marker, tail])
   end
 
   defp notice(kept, total), do: "[cut to #{kept} of #{total} bytes, start and end kept]\n"
-
-  defp escaped(string), do: string_bytes(string) - 2
-
-  # Escaped length >= raw length, so only the first/last room bytes need scanning.
-  defp prefix(text, room) do
-    window = min(byte_size(text), room)
-    part = binary_part(text, 0, window)
-    matches = :binary.matches(part, @escaped)
-    walk_prefix(part, matches, 0, window, room)
-  end
-
-  defp walk_prefix(_part, [], extra, window, room), do: min(window, room - extra)
-
-  defp walk_prefix(part, [{pos, 1} | rest], extra, window, room) do
-    e = extra_of(:binary.at(part, pos))
-
-    cond do
-      pos + extra > room -> room - extra
-      pos + 1 + extra + e > room -> pos
-      true -> walk_prefix(part, rest, extra + e, window, room)
-    end
-  end
-
-  defp suffix(text, room) do
-    window = min(byte_size(text), room)
-    part = binary_part(text, byte_size(text) - window, window)
-    matches = part |> :binary.matches(@escaped) |> Enum.reverse()
-    walk_suffix(part, matches, 0, window, room)
-  end
-
-  defp walk_suffix(_part, [], extra, window, room), do: min(window, room - extra)
-
-  defp walk_suffix(part, [{pos, 1} | rest], extra, window, room) do
-    dist = window - pos
-    e = extra_of(:binary.at(part, pos))
-
-    cond do
-      dist - 1 + extra > room -> room - extra
-      dist + extra + e > room -> dist - 1
-      true -> walk_suffix(part, rest, extra + e, window, room)
-    end
-  end
 end

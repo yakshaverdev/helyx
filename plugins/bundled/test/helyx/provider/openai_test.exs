@@ -360,10 +360,10 @@ defmodule Helyx.Provider.OpenAITest do
              %{"role" => "tool", "tool_call_id" => "call_0", "content" => "/repo"}
            ]
 
-    # 311 digits: one over Elixir 1.20.5+'s default JSON.decode/1 integer limit.
+    # 101 digits: one over Helyx.JSON.decode/1's 100-digit integer limit.
     # Unparseable tool-call arguments pass through as raw text so Core rejects the call.
-    raw = ~s({"n":#{String.duplicate("9", 311)}})
-    {one, two} = String.split_at(raw, 160)
+    raw = ~s({"n":#{String.duplicate("9", 101)}})
+    {one, two} = String.split_at(raw, 60)
     chunks = [tc_delta(0, id: "c1", name: "bash", arguments: one), tc_delta(0, arguments: two)]
     stub(chunks ++ [delta(%{}, "tool_calls"), "[DONE]"])
 
@@ -372,8 +372,8 @@ defmodule Helyx.Provider.OpenAITest do
              {:done, %{stop_reason: :tool_use}}
            ] = stream_events(Local, "gpt-5")
 
-    # An SSE chunk containing a 311-digit integer halts cleanly with scrubbed :bad_chunk.
-    bad_chunk = ~s({"n":#{String.duplicate("9", 311)}})
+    # An SSE chunk containing a 101-digit integer halts cleanly with scrubbed :bad_chunk.
+    bad_chunk = ~s({"n":#{String.duplicate("9", 101)}})
     stub([bad_chunk])
     assert [{:error, {:bad_chunk, ""}}] = stream_events(Local, "gpt-5")
   end

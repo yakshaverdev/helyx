@@ -1,8 +1,6 @@
 defmodule Helyx.Session.HookEntry do
   @moduledoc false
 
-  @points ~w(before_tool after_tool before_settle)
-  @answers ~w(allow deny replace continue failed)
   @max_bytes 4_096
 
   defp answer({:answer, :allow}), do: {"allow", nil}
@@ -42,20 +40,4 @@ defmodule Helyx.Session.HookEntry do
         })
     end
   end
-
-  def valid?(%{"point" => point, "answer" => answer, "hook" => hook} = entry)
-      when point in @points and answer in @answers and is_binary(hook) do
-    is_binary(entry["turn_id"]) and optional_text?(entry["call_id"]) and
-      optional_text?(entry["reason"]) and bounded?(entry["reason"]) and call?(entry)
-  end
-
-  def valid?(_entry), do: false
-
-  defp call?(%{"tool" => tool, "arguments" => arguments, "arguments_cut" => cut}),
-    do: is_binary(tool) and is_binary(arguments) and bounded?(arguments) and is_boolean(cut)
-
-  defp call?(entry), do: not Enum.any?(~w(tool arguments arguments_cut), &is_map_key(entry, &1))
-
-  defp optional_text?(value), do: is_nil(value) or is_binary(value)
-  defp bounded?(value), do: is_nil(value) or byte_size(value) <= @max_bytes
 end

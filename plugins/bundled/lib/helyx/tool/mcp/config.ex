@@ -74,9 +74,8 @@ defmodule Helyx.Tool.MCP.Config do
   end
 
   defp json(text) do
-    case Helyx.JSON.decode(text, :unique_keys) do
+    case Helyx.JSON.decode(text) do
       {:ok, config} -> {:ok, config}
-      {:error, :duplicate_key} -> {:error, "repeats a key"}
       {:error, _reason} -> {:error, "is not JSON"}
     end
   end

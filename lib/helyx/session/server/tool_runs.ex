@@ -10,17 +10,12 @@ defmodule Helyx.Session.Server.ToolRuns do
   alias Helyx.Session.Server.Flow.Up
 
   # Reject call_id already owned by approval so one call never runs two chains.
-  def request(
-        %State{phase: %{turn: %Turn{} = turn}} = state,
-        %ToolCall{} = call,
-        bytes,
-        rejection
-      ) do
+  def request(%State{phase: %{turn: %Turn{} = turn}} = state, %ToolCall{} = call, bytes) do
     concurrent? = match?({_tool, true}, state.registry.tools[call.name])
 
     with false <- ApprovalChains.pending_call?(turn.approval_chains, call.id),
          false <- turn.owners[call.id] == :approval,
-         {:ok, step} <- ToolQueue.request(turn.tool_queue, call, bytes, rejection, concurrent?) do
+         {:ok, step} <- ToolQueue.request(turn.tool_queue, call, bytes, concurrent?) do
       {:ok,
        state |> UIBlocks.request(call.id) |> Approvals.own(call.id, :tool) |> apply_step(step)}
     else

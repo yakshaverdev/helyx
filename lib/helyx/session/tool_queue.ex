@@ -4,7 +4,7 @@ defmodule Helyx.Session.ToolQueue do
 
   alias Helyx.Message.ToolCall
   alias Helyx.Session
-  alias Helyx.Session.{Stream, Turn}
+  alias Helyx.Session.Turn
 
   @max_running 8
   @max_waiting 16
@@ -28,15 +28,11 @@ defmodule Helyx.Session.ToolQueue do
   @doc false
   def max_waiting, do: @max_waiting
 
-  @spec request(t(), ToolCall.t(), non_neg_integer(), String.t() | nil, boolean()) ::
-          {:ok, step()} | :open
-  def request(%__MODULE__{} = tools, %ToolCall{id: id} = call, bytes, rejection, concurrent?) do
+  @spec request(t(), ToolCall.t(), non_neg_integer(), boolean()) :: {:ok, step()} | :open
+  def request(%__MODULE__{} = tools, %ToolCall{id: id} = call, bytes, concurrent?) do
     cond do
       open?(tools, id) ->
         :open
-
-      rejection ->
-        {:ok, {tools, [{:result, id, {:error, Stream.not_run(rejection)}}]}}
 
       bytes(tools) + bytes > Turn.max_message_bytes() ->
         {:ok, {tools, [{:result, id, {:error, @too_large}}]}}

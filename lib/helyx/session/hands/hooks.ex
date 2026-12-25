@@ -201,7 +201,7 @@ defmodule Helyx.Session.Hands.Release do
   end
 
   defp still_held({:ok, left}, handles) when is_list(left) do
-    if List.improper?(left) or left -- handles != [], do: handles, else: left
+    if left -- handles != [], do: handles, else: left
   end
 
   defp still_held(_failed, handles), do: handles

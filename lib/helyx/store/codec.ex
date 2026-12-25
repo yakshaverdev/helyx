@@ -77,8 +77,7 @@ defmodule Helyx.Store.Codec do
 
   defp cut_text(block, _role), do: block
 
-  defp decode_origin(:user, {:ok, %{"kind" => kind, "id" => id} = object})
-       when map_size(object) == 2 do
+  defp decode_origin(:user, {:ok, %{"kind" => kind, "id" => id}}) do
     origin = %{kind: decode_origin_kind(kind), id: id}
     true = Message.origin?(origin)
     origin
@@ -118,8 +117,7 @@ defmodule Helyx.Store.Codec do
   defp decode_usage({:ok, %{} = object}) do
     fields = for key <- @usage_keys, do: {key, object[Atom.to_string(key)]}
 
-    with true <- map_size(object) == Enum.count(fields, fn {_key, value} -> value != nil end),
-         {:ok, kind} <- decode_kind(object["cost_kind"]),
+    with {:ok, kind} <- decode_kind(object["cost_kind"]),
          usage = struct!(Helyx.Usage, Keyword.put(fields, :cost_kind, kind)),
          true <- Helyx.Usage.valid?(usage) do
       usage
@@ -138,12 +136,11 @@ defmodule Helyx.Store.Codec do
   defp decode_block(%{"type" => "text", "text" => text}) when is_binary(text),
     do: %Message.Text{text: text}
 
-  defp decode_block(%{"type" => "thinking", "thinking" => thinking} = block)
-       when is_binary(thinking) and not is_map_key(block, "signature"),
-       do: %Message.Thinking{thinking: thinking}
+  defp decode_block(%{"type" => "thinking", "thinking" => thinking}) when is_binary(thinking),
+    do: %Message.Thinking{thinking: thinking}
 
   defp decode_block(%{"type" => "tool_call", "id" => id, "name" => name, "arguments" => args})
        when is_binary(id) and is_binary(name) and is_map(args) do
-    %Message.ToolCall{id: id, name: name, arguments: Message.cap_integers(args)}
+    %Message.ToolCall{id: id, name: name, arguments: args}
   end
 end

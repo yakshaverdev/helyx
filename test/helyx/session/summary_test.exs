@@ -195,8 +195,7 @@ defmodule Helyx.Session.SummaryTest do
     for {k, vals} <- [
           tokens_before: [-1, 1_000_000_001, nil, 1.0],
           first_kept_id: ["t1", "u2"],
-          context: [%{}, %Context{messages: [user | :tail]}, %Context{tools: [:t | :tail]}],
-          extra: [1]
+          context: [%{}]
         ],
         v <- vals do
       actual = prepare.({:summarize, Map.put(plan, k, v)}, trigger: :auto)

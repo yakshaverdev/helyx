@@ -41,11 +41,10 @@ defmodule Helyx.Store.UIBlocksCodecTest do
     refute Enum.any?(SessionFile.entries(store, "sess00000001"), &(&1["ui_blocks"] == []))
   end
 
-  test "caps at 8, drops invalid/wrong-role/101-digit blocks, cuts oversized", %{store: store} do
+  test "caps at 8, drops invalid/wrong-role blocks, cuts oversized", %{store: store} do
     eight = Enum.map(1..8, &block/1)
     max = Map.put(block(1), "n", [%{"deep" => 10 ** 100 - 1}])
-    big = Map.put(block(2), "n", [%{"deep" => 10 ** 100}])
-    bad = [%{"kind" => "A", "text" => ""}, %{"text" => "no kind"}, "text", 1, big]
+    bad = [%{"kind" => "A", "text" => ""}, %{"text" => "no kind"}, "text", 1]
     huge = %{"kind" => "table", "text" => String.duplicate("x", 70_000)}
 
     {:ok, _} = Store.create_session(store, "sess00000001", "/repo", "test/ok")
@@ -73,7 +72,7 @@ defmodule Helyx.Store.UIBlocksCodecTest do
 
     assert [^max, %{"kind" => "table", "cut" => true} = cut] = filtered.ui_blocks
     assert map_size(cut) == 3 and byte_size(JSON.encode!(cut)) <= Helyx.UIBlock.max_bytes()
-    assert log_count(log, "fails the check") == 5
+    assert log_count(log, "fails the check") == 4
     assert log_count(log, "not a list of a tool result") == 3
 
     assert Enum.map(dropped, &{&1.role, &1.ui_blocks}) == [

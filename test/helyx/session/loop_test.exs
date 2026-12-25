@@ -6,7 +6,7 @@ defmodule Helyx.Session.LoopTest do
   import Helyx.Test.Events
   import Helyx.Test.SessionCase
 
-  alias Helyx.{Core, Event, Message, Session, Store}
+  alias Helyx.{Core, Event, Message, Session}
   alias Helyx.Test.{Compaction, Gate, ModelContext, Provider, SessionFile, Tool}
 
   setup :start_core
@@ -105,36 +105,6 @@ defmodule Helyx.Session.LoopTest do
     # A tool Task that dies gives an error result and the loop continues.
     killed = run_turn(core, "test/kill")
     assert {stop_reason(killed), final_text(killed)} == {:end_turn, "tool crashed: :killed"}
-  end
-
-  # One encode of the 400,000 digits took 5.8 s alone on 2026-10-02. The
-  # right code sends each event in milliseconds, so 3 s for each event is
-  # the margin for load, and a slow encode fails the test.
-  @load_event_ms 3_000
-
-  @tag :tmp_dir
-  test "tool call integers over the digit limit are rejected", %{core: core, tmp_dir: dir} do
-    {session, _ref} = start_subscribed(core, model: "test/big_int", sessions_dir: dir)
-    :ok = Session.prompt(session, "hello")
-    events = collect_until(:turn_end, @load_event_ms)
-
-    rejected = "tool call not run: an integer in the arguments has more than 100 digits"
-    assert final_text(events) == "#{rejected}|TWO|THREE|FOUR|#{rejected}|#{rejected}"
-    assert %{input: 2, output: 3} = final_message(events).usage
-
-    [c1, _, c3, _, c5, c6] =
-      for %{message: m} <- assistant_ends(events), %Message.ToolCall{} = c <- m.content, do: c
-
-    assert {c1.arguments, c3.arguments["n"], c5.arguments, c6.arguments} ==
-             {%{}, 10 ** 100 - 1, %{}, %{}}
-
-    assert [%Message{tool_call_id: "c1", is_error: true} | _] = tool_ends(events)
-
-    # No event, and thus no later encode, holds the large integer.
-    refute Enum.any?(events, &(:erlang.external_size(&1) > 10_000))
-    {:ok, rows} = Store.list_entries(Core.store(core), session_id: session.id)
-    assert Enum.sum(Enum.map(rows, &byte_size(JSON.encode!(&1.payload)))) < 10_000
-    assert Enum.map(events, & &1.seq) == Enum.to_list(1..length(events))
   end
 
   @tag :tmp_dir

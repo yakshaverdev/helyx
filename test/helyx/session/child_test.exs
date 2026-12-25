@@ -30,7 +30,7 @@ defmodule Helyx.Session.ChildTest do
   end
 
   test "validates :tools/:parent and filters session tools", %{core: core, tmp_dir: dir} do
-    for bad <- ["upcase", [:upcase], ["upcase" | "context"], %{}] do
+    for bad <- ["upcase", [:upcase], %{}] do
       got = start(core, dir, tools: bad)
       assert got == {:error, :invalid_tools}, "tools=#{inspect(bad)}, got: #{inspect(got)}"
     end

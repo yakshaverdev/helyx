@@ -1,24 +1,28 @@
 defmodule Helyx.JSON do
   @moduledoc false
 
-  # Elixir >= 1.20.5 rejects integers over 310 digits with {:error, {:integer_too_large, n}}.
-  @spec decode(binary()) :: {:ok, term()} | {:error, term()}
-  def decode(text), do: JSON.decode(text)
+  @max_integer_digits 100
 
-  # Reject duplicate keys at any depth (JSON.decode/1 keeps first; JS keeps last).
-  # Second pass runs only after decode/1 succeeds, so oversized integers are already rejected.
-  @spec decode(binary(), :unique_keys) :: {:ok, term()} | {:error, term()}
-  def decode(text, :unique_keys) do
-    with {:ok, value} <- decode(text) do
-      JSON.decode(text, :ok, object_finish: &unique/2)
-      {:ok, value}
+  @doc "Maximum integer digit count accepted by `decode/1` (keeps JSON safe for Rust `serde_json`)."
+  @spec max_integer_digits() :: pos_integer()
+  def max_integer_digits, do: @max_integer_digits
+
+  @spec decode(binary()) :: {:ok, term()} | {:error, term()}
+  def decode(text) when is_binary(text) do
+    case JSON.decode(text, :ok, integer: &decode_integer/1) do
+      {value, :ok, ""} -> {:ok, value}
+      {_value, :ok, rest} -> {:error, {:trailing_bytes, rest}}
+      {:error, _reason} = error -> error
     end
   catch
-    :throw, :duplicate_key -> {:error, :duplicate_key}
+    :throw, {:integer_too_large, digits} -> {:error, {:integer_too_large, digits}}
   end
 
-  defp unique(pairs, acc) do
-    map = Map.new(pairs)
-    if map_size(map) == length(pairs), do: {map, acc}, else: throw(:duplicate_key)
-  end
+  defp decode_integer(<<"-", rest::binary>> = bin), do: check_digits(bin, byte_size(rest))
+  defp decode_integer(bin), do: check_digits(bin, byte_size(bin))
+
+  defp check_digits(_bin, digits) when digits > @max_integer_digits,
+    do: throw({:integer_too_large, digits})
+
+  defp check_digits(bin, _digits), do: String.to_integer(bin)
 end

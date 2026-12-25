@@ -146,7 +146,7 @@ defmodule Helyx.Session.HandsTest do
 
     assert Released.take() == []
 
-    for handle <- [:raise, :exit, :bad, :improper] do
+    for handle <- [:raise, :exit, :bad] do
       bad_hands = start_hands(core)
       assert {:error, err} = exec(bad_hands, "c1", "hold", %{"handles" => [handle]})
       assert err =~ "could not be released"
