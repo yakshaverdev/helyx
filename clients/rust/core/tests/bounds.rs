@@ -1,8 +1,7 @@
-//! The constants of the client equal `test/fixtures/wire/bounds.json`, the one
-//! file that holds the numbers of the wire; the server reads the same file.
+//! The transport bounds of the Rust client match `test/fixtures/wire/bounds.json`.
 
+use helyx_client_core::handshake;
 use helyx_client_core::json::{Json, REQUEST_BYTES, WIRE, decode};
-use helyx_client_core::{frame, handshake, operation, records};
 
 #[test]
 fn the_client_has_the_bounds_of_the_file() {
@@ -12,54 +11,4 @@ fn the_client_has_the_bounds_of_the_file() {
     assert_eq!(handshake::PROTOCOL, int(&bounds, "protocol"));
     assert_eq!(REQUEST_BYTES as u64, int(&bounds, "request_bytes"));
     assert_eq!(WIRE.frame_bytes as u64, int(&bounds, "server_frame_bytes"));
-    assert_eq!(records::MAX_ROWS as u64, int(&bounds, "record_rows"));
-    assert_eq!(
-        operation::MAX_EFFORT_BYTES as u64,
-        int(&bounds, "effort_bytes")
-    );
-
-    let deadlines = match bounds.get("deadlines_ms") {
-        Some(Json::Object(entries)) => entries,
-        other => panic!("expected deadlines_ms object, got {other:?}"),
-    };
-    assert!(!deadlines.is_empty(), "deadlines_ms must not be empty");
-    let mut saw_default = false;
-    for (key, value) in deadlines {
-        let bound_ms = value.as_u64().unwrap();
-        match key.as_str() {
-            "default" => {
-                saw_default = true;
-                let ms = operation::deadline("prompt").unwrap().as_millis() as u64;
-                assert_eq!(ms, bound_ms, "default");
-            }
-            "sessions.saved"
-            | "abort"
-            | "stop"
-            | "subscribe"
-            | "worktrees.list"
-            | "worktrees.remove"
-            | "git.diff"
-            | "git.commit"
-            | "git.push"
-            | "checkpoints.list"
-            | "checkpoints.diff"
-            | "checkpoints.restore"
-            | "session.aside"
-            | "session.handoff" => {
-                let ms = operation::deadline(key).unwrap().as_millis() as u64;
-                assert_eq!(ms, bound_ms, "{key}");
-            }
-            other => panic!("unhandled deadlines_ms key in bounds.json: {other}"),
-        }
-    }
-    assert!(saw_default, "deadlines_ms must include default");
-
-    let codes: Vec<&str> = bounds
-        .get("error_codes")
-        .and_then(Json::as_array)
-        .unwrap()
-        .iter()
-        .map(|code| code.as_str().unwrap())
-        .collect();
-    assert_eq!(frame::ERROR_CODES, codes.as_slice());
 }

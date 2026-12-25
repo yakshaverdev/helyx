@@ -12,11 +12,15 @@ use crate::json::Json;
 use crate::key::Key;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest};
+use ring::hmac;
 
 /// The protocol number of this client.
 pub const PROTOCOL: u64 = 1;
+
+/// WebSocket close code sent by the server when authentication fails or a peer
+/// is revoked.
+pub const UNAUTHORIZED: u16 = 4401;
 
 /// Maximum advertised extension names accepted in `welcome.extensions`.
 const MAX_EXTENSIONS: usize = 64;
@@ -94,7 +98,7 @@ impl std::fmt::Debug for Credential {
 }
 
 /// The state of one handshake: it waits for `challenge`, then for the answer.
-/// The connection leaves the handshake at that answer (`connection::Link`).
+/// The connection leaves the handshake at `Step::Welcome` or `Step::Refused`.
 #[derive(Debug)]
 pub struct Handshake {
     credential: Credential,
@@ -241,8 +245,8 @@ pub fn signature_text(pin: &str, kind: &str, name: &str, nonce: &[u8; 32]) -> Ve
 
 /// base64(HMAC-SHA256(SHA-256(token), nonce)), rule O1.
 pub fn proof(token: &str, nonce: &[u8; 32]) -> String {
-    let key = Sha256::digest(token.as_bytes());
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC takes a key of any length");
-    mac.update(nonce);
-    STANDARD.encode(mac.finalize().into_bytes())
+    let hashed = digest(&SHA256, token.as_bytes());
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hashed.as_ref());
+    let tag = hmac::sign(&key, nonce);
+    STANDARD.encode(tag.as_ref())
 }

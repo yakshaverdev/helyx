@@ -1,15 +1,20 @@
 //! The deadlines of a connection with short waits, against a stub server on
 //! the loopback: the silence after the welcome while sends stall, the
-//! deadline of a batch of sends, and the TCP connect.
+//! deadline of a batch of sends, slow upgrades/frames/pings during welcome,
+//! the TCP connect wait, and prompt stopping during handshake or reconnect.
 
 use helyx_client_net as net;
+use net::Server;
 use net::socket::{WAITS, Waits};
-use net::stub::{self, next_text, welcome};
-use net::{Command, Server, Shared};
+use net::stub::{self, challenge, next_text, welcome};
+use net::tunnel::{
+    TunnelCommand, TunnelEvent, TunnelHandle, TunnelStatus, run_tunnel_with, spawn_tunnel_with,
+};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
@@ -24,55 +29,71 @@ const LOAD_MARGIN: Duration = Duration::from_secs(3);
 /// far over it.
 const SEND_BUFFER: usize = 16_384;
 
-/// Runs the network thread with `waits` against a welcoming stub, sends `commands`
-/// at welcome, verifies the thread exits with `"reconnecting"`, and returns
-/// `(elapsed_from_start, elapsed_from_commands)`.
+/// Runs the tunnel thread with `waits` against a welcoming stub, sends `frames`
+/// at welcome, stops on reconnect, verifies the thread exits with `"stopped"`,
+/// and returns `(elapsed_from_start, elapsed_from_frames)`.
 #[track_caller]
 fn after_welcome(
     waits: Waits,
-    commands: Vec<Command>,
+    frames: Vec<String>,
     serve: impl FnOnce(&mut WebSocket<TcpStream>, Receiver<()>) + Send + 'static,
 ) -> (Duration, Duration) {
     let (stop, stopped) = channel();
     let (welcomed, at_welcome) = channel();
     let (server, stub) = stub::one(move |mut ws| {
         welcome(&mut ws, "tok-q4");
-        let _live = next_text(&mut ws);
         welcomed.send(()).unwrap();
         serve(&mut ws, stopped);
     });
     let started = Instant::now();
-    let (send, thread) = spawn_client(server, waits);
+    let (ev_tx, ev_rx) = channel();
+    let (handle, thread) = spawn_tunnel_with(
+        Box::new(stub::fixed(&server)),
+        None,
+        move |ev| {
+            let _ = ev_tx.send(ev);
+        },
+        waits,
+    );
     at_welcome.recv().unwrap();
+    let epoch = loop {
+        if let TunnelEvent::Status {
+            epoch,
+            status: TunnelStatus::Connected { .. },
+        } = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        {
+            break epoch;
+        }
+    };
     let sent = Instant::now();
-    for command in commands {
-        send.send(command).unwrap();
+    if !frames.is_empty() {
+        handle.send(epoch, frames);
     }
-    drop(send);
-    let line = thread.join().unwrap();
+    // Wait until the socket drops and the tunnel enters Reconnecting, then stop.
+    loop {
+        if matches!(
+            ev_rx.recv_timeout(Duration::from_secs(15)).unwrap(),
+            TunnelEvent::Status {
+                status: TunnelStatus::Reconnecting,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
     let elapsed = started.elapsed();
-    let from_commands = sent.elapsed();
-    stop.send(()).unwrap();
+    let from_frames = sent.elapsed();
+    handle.stop();
+    let line = thread.join().unwrap();
+    let _ = stop.send(());
     stub.join().unwrap();
-    assert_eq!(line, "reconnecting");
-    (elapsed, from_commands)
+    assert_eq!(line, "stopped");
+    (elapsed, from_frames)
 }
 
 #[track_caller]
-fn spawn_client(server: Server, waits: Waits) -> (Sender<Command>, JoinHandle<String>) {
-    let (commands, receive) = channel();
-    let thread = std::thread::spawn(move || {
-        let shared = Mutex::new(Shared::new());
-        net::run_with(
-            &stub::fixed(&server),
-            None,
-            &shared,
-            &receive,
-            &|| {},
-            waits,
-        )
-    });
-    (commands, thread)
+fn spawn_client(server: Server, waits: Waits) -> (TunnelHandle, JoinHandle<String>) {
+    spawn_tunnel_with(Box::new(stub::fixed(&server)), None, |_| {}, waits)
 }
 
 fn keep_alive_pings(ws: &mut WebSocket<TcpStream>, count: usize) {
@@ -108,10 +129,10 @@ fn the_silence_holds_while_sends_stall() {
         send_buffer: Some(SEND_BUFFER),
         ..WAITS
     };
-    let commands = (0..8)
-        .map(|n| Command::Follow(format!("{n}{}", "x".repeat(3_000_000))))
+    let frames = (0..8)
+        .map(|n| format!(r#"{{"n":{n},"pad":"{}"}}"#, "x".repeat(3_000_000)))
         .collect();
-    let (elapsed, _) = after_welcome(waits, commands, |_, stopped| {
+    let (elapsed, _) = after_welcome(waits, frames, |_, stopped| {
         let _ = stopped.recv();
     });
     assert!(elapsed >= waits.silence, "silence lower bound: {elapsed:?}");
@@ -132,29 +153,28 @@ fn a_batch_of_sends_has_a_deadline_of_its_own() {
             send_buffer: Some(SEND_BUFFER),
             ..WAITS
         };
-        let session = if slow {
-            "x".repeat(3_000_000)
+        let frame = if slow {
+            format!(r#"{{"pad":"{}"}}"#, "x".repeat(3_000_000))
         } else {
-            "s1".into()
+            r#"{"pad":"s1"}"#.into()
         };
-        let (_, elapsed) =
-            after_welcome(waits, vec![Command::Follow(session)], move |ws, stopped| {
-                if !slow {
-                    let _subscribe = next_text(ws);
+        let (_, elapsed) = after_welcome(waits, vec![frame], move |ws, stopped| {
+            if !slow {
+                let _got = next_text(ws);
+                let _ = stopped.recv();
+                return;
+            }
+            // 16 KiB each 20 ms: each write of the app goes on, the batch of 3 MB takes seconds.
+            let stream = ws.get_mut();
+            let mut buf = vec![0; 16_384];
+            while stopped.try_recv().is_err() {
+                if matches!(stream.read(&mut buf), Ok(0) | Err(_)) {
                     let _ = stopped.recv();
                     return;
                 }
-                // 16 KiB each 20 ms: each write of the app goes on, the batch of 3 MB takes seconds.
-                let stream = ws.get_mut();
-                let mut buf = vec![0; 16_384];
-                while stopped.try_recv().is_err() {
-                    if matches!(stream.read(&mut buf), Ok(0) | Err(_)) {
-                        let _ = stopped.recv();
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            });
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
         if slow {
             assert!(elapsed >= waits.send, "slow={slow}: {elapsed:?}");
             assert!(
@@ -181,9 +201,8 @@ fn inbound_read_progress_extends_post_welcome_silence() {
         ..WAITS
     };
     let (_, elapsed) = after_welcome(waits, vec![], move |ws, stopped| {
-        // Read `records.subscribe` (id "0") and trickle a valid error reply over ~1.2 s
-        // (longer than the 700 ms silence), then stay silent so silence ends it after ~1.9 s.
-        let _req = next_text(ws);
+        // Trickle a valid text frame over ~1.2 s (longer than the 700 ms silence),
+        // then stay silent so silence ends it after ~1.9 s.
         let body = format!(
             r#"{{"type":"res","id":"0","ok":false,"error":{{"code":"unknown_op","text":"{}"}}}}"#,
             "a".repeat(45)
@@ -208,6 +227,75 @@ fn inbound_read_progress_extends_post_welcome_silence() {
     );
 }
 
+/// Pings, a slow upgrade, or a slow trickling frame during the handshake
+/// cannot extend the fixed `welcome` deadline.
+#[test]
+fn pings_slow_upgrade_and_slow_frame_do_not_hold_welcome_open() {
+    let waits = Waits {
+        welcome: Duration::from_millis(500),
+        poll: Duration::from_millis(50),
+        pause: Duration::ZERO,
+        ..WAITS
+    };
+
+    // 1. Pings before welcome.
+    let (server, stub) = stub::one(move |mut ws| {
+        challenge(&mut ws);
+        let until = Instant::now() + waits.welcome + Duration::from_secs(1);
+        while Instant::now() < until {
+            if ws.send(Message::Ping(vec![].into())).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+    let started = Instant::now();
+    let (_tx, rx) = channel::<TunnelCommand>();
+    let line = run_tunnel_with(&stub::fixed(&server), None, &rx, &|_| {}, waits);
+    stub.join().unwrap();
+    assert_eq!(line, "no welcome within 500 ms");
+    assert!(started.elapsed() >= waits.welcome);
+
+    // 2. Slow HTTP upgrade.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stub = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        for byte in b"HTTP/1.1 101 Switching Protocols\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaa" {
+            if stream.write_all(std::slice::from_ref(byte)).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let (_tx, rx) = channel::<TunnelCommand>();
+    let line = run_tunnel_with(&stub::fixed(&stub::local(port)), None, &rx, &|_| {}, waits);
+    stub.join().unwrap();
+    assert!(line.ends_with("the upgrade took over 500 ms"), "{line}");
+
+    // 3. Trickling frame before welcome.
+    let (server, stub) = stub::one(move |mut ws| {
+        challenge(&mut ws);
+        let _hello = next_text(&mut ws);
+        let stream = ws.get_mut();
+        if stream.write_all(&[0x81, 0x7e, 0x03, 0xe8]).is_err() {
+            return;
+        }
+        for _ in 0..40 {
+            if stream.write_all(b"a").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let (_tx, rx) = channel::<TunnelCommand>();
+    let line = run_tunnel_with(&stub::fixed(&server), None, &rx, &|_| {}, waits);
+    stub.join().unwrap();
+    assert_eq!(line, "no welcome within 500 ms");
+}
+
 /// The TCP connect ends at its wait: a listener whose backlog is full takes
 /// no connection.
 #[test]
@@ -229,15 +317,13 @@ fn the_tcp_connect_ends_at_its_wait() {
         connect: Duration::from_millis(500),
         ..WAITS
     };
-    let shared = Mutex::new(Shared::new());
-    let (_commands, receive) = channel();
+    let (_commands, receive) = channel::<TunnelCommand>();
     let started = Instant::now();
-    let line = net::run_with(
+    let line = run_tunnel_with(
         &stub::fixed(&stub::local(address.port())),
         None,
-        &shared,
         &receive,
-        &|| {},
+        &|_| {},
         waits,
     );
     let elapsed = started.elapsed();
@@ -251,11 +337,11 @@ fn the_tcp_connect_ends_at_its_wait() {
 }
 
 /// Stopping the network thread during handshake or during reconnect pause
-/// (including a `BecameActive` wake-up race against a healthy peer) stops
-/// the thread promptly instead of hanging.
+/// (including a `BecameActive` wake-up race against a healthy peer or a failing
+/// server source) stops the thread promptly instead of hanging or reconnecting.
 #[test]
 fn stopping_during_handshake_or_reconnect_stops_promptly() {
-    // 1. `stop()` during handshake (before `welcome` and even before dropping `commands`).
+    // 1. `stop()` during handshake (before `welcome`).
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (accepted_tx, accepted_rx) = channel();
@@ -268,7 +354,7 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
         let _ = ws.send(Message::Text(r#"{"type":"welcome","protocol":1}"#.into()));
         keep_alive_pings(&mut ws, 20);
     });
-    let (commands, thread) = spawn_client(
+    let (handle, thread) = spawn_client(
         stub::local(port),
         Waits {
             welcome: Duration::from_secs(5),
@@ -278,10 +364,9 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
         },
     );
     accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    net::stop(&commands);
+    handle.stop();
     let _ = dropped_tx.send(());
     assert_stops_within_1s("handshake", thread);
-    drop(commands);
     let _ = peer.join();
 
     // 2. `stop()` during reconnect pause, with and without a racing `BecameActive` wake-up.
@@ -290,8 +375,11 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
         let port = listener.local_addr().unwrap().port();
         let (closed_tx, closed_rx) = channel();
         let (reconnected_tx, reconnected_rx) = channel();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = accepted.clone();
         let peer = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
             let mut ws = tungstenite::accept(stream).unwrap();
             welcome(&mut ws, "tok-q4");
             drop(ws);
@@ -299,6 +387,7 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
             listener.set_nonblocking(true).unwrap();
             for _ in 0..80 {
                 if let Ok((stream, _)) = listener.accept() {
+                    accepted_srv.fetch_add(1, Ordering::SeqCst);
                     if let Ok(mut ws) = tungstenite::accept(stream) {
                         welcome(&mut ws, "tok-q4");
                         let _ = reconnected_tx.send(());
@@ -309,7 +398,7 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
                 std::thread::sleep(Duration::from_millis(25));
             }
         });
-        let (commands, thread) = spawn_client(
+        let (handle, thread) = spawn_client(
             stub::local(port),
             Waits {
                 pause: Duration::from_secs(5),
@@ -319,15 +408,48 @@ fn stopping_during_handshake_or_reconnect_stops_promptly() {
             },
         );
         closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Let the client enter `recv_timeout(waits.pause)`.
         std::thread::sleep(Duration::from_millis(100));
         if wake_first {
-            let _ = commands.send(Command::BecameActive);
-            let _ = reconnected_rx.recv_timeout(Duration::from_secs(1));
+            handle.became_active();
+            reconnected_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("BecameActive should reconnect immediately");
         }
-        net::stop(&commands);
-        drop(commands);
+        handle.stop();
         assert_stops_within_1s(&format!("reconnect wake_first={wake_first}"), thread);
         let _ = peer.join();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            if wake_first { 2 } else { 1 },
+            "unexpected accepted connection count for wake_first={wake_first}"
+        );
     }
+
+    // 3. Stopping while the server source fails ends the pause immediately without waiting.
+    let down = "no server runs for the data folder";
+    let (ev_tx, ev_rx) = channel();
+    let (handle, thread) = spawn_tunnel_with(
+        Box::new(move || Err(down.into())),
+        None,
+        move |ev| {
+            let _ = ev_tx.send(ev);
+        },
+        Waits {
+            pause: Duration::from_secs(6),
+            ..WAITS
+        },
+    );
+    loop {
+        if matches!(
+            ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            TunnelEvent::Status {
+                status: TunnelStatus::Error { .. },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    handle.stop();
+    assert_stops_within_1s("source fail", thread);
 }

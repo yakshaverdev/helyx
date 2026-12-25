@@ -499,7 +499,7 @@ Notes on the codec:
 
 ## Conformance fixtures
 
-`test/fixtures/wire/` holds fixtures of protocol 1 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, and the Rust client kit runs `server_frames.json`, `folds.json`, and `records.json`, so the fixtures and the code cannot drift.
+`test/fixtures/wire/` holds fixtures of protocol 1 as plain JSON (#855): the frames that a client sends, each with the frames and the close code of the server; the frames that a server sends, each valid, ignored, or a contract break for a client; and folds, event sequences with the state that a client holds after them. Its `README.md` states what a conforming client or server must pass and which rules are in prose only. The transport tests run the client frames against the server, the shared TypeScript wire client (`clients/shared/wire/`, ADR 0019) runs `bounds.json`, `server_frames.json`, `folds.json`, and `records.json`, and `clients/rust/core` runs the `handshake` section and transport bounds, so the fixtures and the code cannot drift.
 
 What this doc does not pin down for an implementation that does not run on the BEAM. Each is open, not decided here:
 

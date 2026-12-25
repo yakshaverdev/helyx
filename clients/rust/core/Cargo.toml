@@ -3,13 +3,11 @@ name = "helyx-client-core"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "The client core of Helyx: the frame checks of the wire protocol, the handshake, and the event fold"
+description = "Wire transport primitives for Helyx clients: handshake, Ed25519 keys, pairing links, and bounded JSON"
 publish = false
 
 [dependencies]
 base64 = "0.22"
-hmac = "0.12"
 ring = "0.17"
 serde = "1"
 serde_json = "1"
-sha2 = "0.10"

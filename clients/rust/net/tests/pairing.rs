@@ -7,9 +7,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use helyx_client_core::key::Key;
 use helyx_client_core::link::Link;
 use helyx_client_net as net;
+use net::Server;
 use net::socket::{WAITS, Waits};
 use net::state::{State, Store};
-use net::{Server, Shared};
+use net::tunnel::{
+    TunnelCommand, TunnelEvent, TunnelStatus, run_tunnel_pair_with, run_tunnel_with,
+    spawn_tunnel_pair_with, spawn_tunnel_with,
+};
 use std::io::Read;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,10 +29,10 @@ use tungstenite::protocol::frame::coding::CloseCode;
 const LOAD_MARGIN: Duration = Duration::from_secs(3);
 
 /// A store that keeps the state in memory and records whether it saved.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Memory {
-    state: Mutex<Option<State>>,
-    saved: AtomicBool,
+    state: Arc<Mutex<Option<State>>>,
+    saved: Arc<AtomicBool>,
 }
 
 impl Store for Memory {
@@ -64,23 +68,14 @@ fn fast() -> Waits {
 
 #[track_caller]
 fn run_once(server: &Server, waits: Waits) -> String {
-    let shared = Mutex::new(Shared::new());
-    let (_commands, receive) = channel();
-    net::run_with(
-        &net::stub::fixed(server),
-        None,
-        &shared,
-        &receive,
-        &|| {},
-        waits,
-    )
+    let (_commands, receive) = channel::<TunnelCommand>();
+    run_tunnel_with(&net::stub::fixed(server), None, &receive, &|_| {}, waits)
 }
 
 #[track_caller]
 fn run_pair_once(link: &Link, store: &dyn Store) -> String {
-    let shared = Mutex::new(Shared::new());
-    let (_commands, receive) = channel();
-    net::run_pair_with(link, store, &shared, &receive, &|| {}, fast())
+    let (_commands, receive) = channel::<TunnelCommand>();
+    run_tunnel_pair_with(link, store, &receive, &|_| {}, fast())
 }
 
 /// A TLS stub that sends a challenge, reads the client hello, and closes with 4401.
@@ -157,39 +152,63 @@ fn assert_upgrade_timeout(label: &str, port: u16, stub: JoinHandle<()>, waits: W
 }
 
 #[test]
-fn pairing_saves_state_before_first_frame_and_reconnect_signs_new_nonce() {
-    // 1. Pairing saves state at welcome, before sending the first request frame.
+fn pairing_saves_state_before_connected_and_reconnect_signs_new_nonce() {
+    // 1. Pairing saves state at welcome, before Connected is delivered to the host.
     let token = "boot-1";
     let name = "phone";
     let pin = net::stub::pin();
-    let store = Arc::new(Memory::default());
-    let stub_store = store.clone();
-    let read_store = store.clone();
+    let store = Memory::default();
+    let check_store = store.clone();
     let stub_pin = pin.clone();
     let (at_public, public) = channel();
     let (port, stub) = net::stub::tls_one(move |mut ws| {
         let public = net::stub::pairing(&mut ws, token, &stub_pin, name);
-        let records = net::stub::next_text(&mut ws);
-        assert!(records.contains("records.subscribe"), "pairing: {records}");
-        assert!(
-            stub_store.saved.load(Ordering::SeqCst),
-            "pairing: state must be saved before the first request"
-        );
         at_public.send(public).unwrap();
-        let saved = net::stub::next_text(&mut ws);
-        assert!(saved.contains("sessions.saved"), "pairing: {saved}");
+        let _ = ws.read();
     });
     let link = net::stub::link(port, name, token);
-    let (commands, receive) = channel();
-    let thread = std::thread::spawn(move || {
-        let shared = Mutex::new(Shared::new());
-        net::run_pair_with(&link, store.as_ref(), &shared, &receive, &|| {}, fast())
-    });
+    let (ev_tx, ev_rx) = channel();
+    let saw_saved_before_connected = Arc::new(AtomicBool::new(false));
+    let saw_flag = saw_saved_before_connected.clone();
+    let cb_store = store.clone();
+    let (handle, thread) = spawn_tunnel_pair_with(
+        &link,
+        Box::new(store),
+        move |ev| {
+            if matches!(
+                ev,
+                TunnelEvent::Status {
+                    status: TunnelStatus::Connected { .. },
+                    ..
+                }
+            ) {
+                saw_flag.store(cb_store.saved.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            let _ = ev_tx.send(ev);
+        },
+        fast(),
+    )
+    .unwrap();
     let public = public.recv().unwrap();
-    drop(commands);
+    loop {
+        if matches!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            TunnelEvent::Status {
+                status: TunnelStatus::Connected { .. },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert!(
+        saw_saved_before_connected.load(Ordering::SeqCst),
+        "pairing: state must be saved before Connected is delivered"
+    );
+    handle.stop();
     let _ = thread.join().unwrap();
     stub.join().unwrap();
-    let state = read_store
+    let state = check_store
         .state
         .lock()
         .unwrap()
@@ -202,10 +221,6 @@ fn pairing_saves_state_before_first_frame_and_reconnect_signs_new_nonce() {
     );
     assert_eq!(state.name, name, "pairing: saved name");
     assert_eq!(state.key.public_key(), public, "pairing: saved key");
-    assert!(
-        read_store.saved.load(Ordering::SeqCst),
-        "pairing: saved flag"
-    );
 
     // 2. A paired connection signs the new nonce on reconnect.
     let key = Key::generate();
@@ -224,24 +239,14 @@ fn pairing_saves_state_before_first_frame_and_reconnect_signs_new_nonce() {
         (first, second)
     });
     let server = paired(port, name, key);
-    let (commands, receive) = channel();
-    let thread = std::thread::spawn(move || {
-        let shared = Mutex::new(Shared::new());
-        net::run_with(
-            &net::stub::fixed(&server),
-            None,
-            &shared,
-            &receive,
-            &|| {},
-            fast(),
-        )
-    });
+    let (handle, thread) =
+        spawn_tunnel_with(Box::new(net::stub::fixed(&server)), None, |_| {}, fast());
     let (first, second) = stub.join().unwrap();
     assert_ne!(
         first, second,
         "paired reconnect: signature must change with nonce"
     );
-    drop(commands);
+    handle.stop();
     let _ = thread.join().unwrap();
 }
 
@@ -314,7 +319,7 @@ fn pairing_and_revocation_refusals_preserve_state() {
         "revoked-app"
     );
 
-    // 4. A failed pairing save closes cleanly and clears advertised extensions on both client and Shared.
+    // 4. A failed pairing save closes cleanly and never emits Connected.
     struct FailingStore;
     impl net::Store for FailingStore {
         fn load(&self, _name: &str) -> Result<Option<net::State>, String> {
@@ -332,21 +337,28 @@ fn pairing_and_revocation_refusals_preserve_state() {
         let welcome = r#"{"type":"welcome","protocol":1,"extensions":["coding"]}"#;
         ws.send(Message::text(welcome)).unwrap();
     });
-    let shared = Mutex::new(Shared::new());
-    let (_commands, receive) = channel();
-    let line = net::run_pair_with(
+    let (_commands, receive) = channel::<TunnelCommand>();
+    let saw_connected = AtomicBool::new(false);
+    let line = run_tunnel_pair_with(
         &net::stub::link(port, "phone", "boot-1"),
         &FailingStore,
-        &shared,
         &receive,
-        &|| {},
+        &|ev| {
+            if matches!(
+                ev,
+                TunnelEvent::Status {
+                    status: TunnelStatus::Connected { .. },
+                    ..
+                }
+            ) {
+                saw_connected.store(true, Ordering::SeqCst);
+            }
+        },
         fast(),
     );
     stub.join().unwrap();
     assert!(line.contains("disk full"), "failed-save: {line}");
-    let guard = shared.lock().unwrap();
-    assert!(guard.extensions.is_empty());
-    assert!(guard.client.extensions().is_empty());
+    assert!(!saw_connected.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -384,12 +396,10 @@ fn no_debug_form_holds_the_token_or_the_key() {
     let link = net::stub::link(1, "phone", token);
     let server = Server::pairing(&link, key.clone());
     let state = net::stub::state(1, "phone", key.clone());
-    let shared = Shared::new();
     let seed = URL_SAFE_NO_PAD.encode(key.seed());
     for (label, shown) in [
         ("Server::pairing", format!("{server:?}")),
         ("State", format!("{state:?}")),
-        ("Shared", format!("{shared:?}")),
         ("Link", format!("{link:?}")),
     ] {
         assert!(!shown.contains(token), "{label} leaked token: {shown}");

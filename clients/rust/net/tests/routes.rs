@@ -5,12 +5,13 @@
 
 use helyx_client_core::key::Key;
 use helyx_client_net as net;
+use net::Server;
 use net::socket::{WAITS, Waits};
 use net::state::{State, Store};
-use net::{Command, Server, Shared};
+use net::tunnel::{TunnelCommand, TunnelEvent, TunnelStatus, run_tunnel_with, spawn_tunnel_with};
 use std::net::TcpListener;
+use std::sync::Mutex;
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tungstenite::accept;
 
@@ -58,39 +59,48 @@ fn a_dead_address_falls_back_to_the_next_route_and_a_wake_up_starts_again() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = net::stub::local(dead_port()).with_fallbacks([("127.0.0.1".to_owned(), port)]);
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (commands, receive) = channel();
-    let (changed, changes) = channel();
-    let thread_shared = shared.clone();
-    let thread = std::thread::spawn(move || {
-        net::run_with(
-            &net::stub::fixed(&server),
-            None,
-            &thread_shared,
-            &receive,
-            &|| {
-                let _ = changed.send(());
-            },
-            fast(),
-        )
-    });
+    let (tx, rx) = channel();
+    let (handle, thread) = spawn_tunnel_with(
+        Box::new(net::stub::fixed(&server)),
+        None,
+        move |ev| {
+            let _ = tx.send(ev);
+        },
+        fast(),
+    );
 
     let mut ws = accept(listener.accept().unwrap().0).unwrap();
     net::stub::welcome(&mut ws, "tok-q4");
-    while shared.lock().unwrap().line != "connected" {
-        changes.recv().unwrap();
+    loop {
+        if matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            TunnelEvent::Status {
+                epoch: 1,
+                status: TunnelStatus::Connected { .. },
+            }
+        ) {
+            break;
+        }
     }
 
     // A wake-up drops the socket; the next connection tries the dead
     // address again, then reaches the fallback.
-    net::became_active(&commands);
+    handle.became_active();
     let mut ws = accept(listener.accept().unwrap().0).unwrap();
     net::stub::welcome(&mut ws, "tok-q4");
-    while shared.lock().unwrap().line != "connected" {
-        changes.recv().unwrap();
+    loop {
+        if matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            TunnelEvent::Status {
+                epoch: 2,
+                status: TunnelStatus::Connected { .. },
+            }
+        ) {
+            break;
+        }
     }
 
-    drop(commands);
+    handle.stop();
     drop(ws);
     let _ = thread.join().unwrap();
 }
@@ -99,16 +109,8 @@ fn a_dead_address_falls_back_to_the_next_route_and_a_wake_up_starts_again() {
 fn when_no_route_opens_the_line_names_each_one() {
     let (first, second) = (dead_port(), dead_port());
     let server = net::stub::local(first).with_fallbacks([("127.0.0.1".to_owned(), second)]);
-    let shared = Mutex::new(Shared::new());
-    let (_commands, receive) = channel::<Command>();
-    let line = net::run_with(
-        &net::stub::fixed(&server),
-        None,
-        &shared,
-        &receive,
-        &|| {},
-        fast(),
-    );
+    let (_commands, receive) = channel::<TunnelCommand>();
+    let line = run_tunnel_with(&net::stub::fixed(&server), None, &receive, &|_| {}, fast());
     let (a, b) = line.split_once("; ").expect(&line);
     assert!(
         a.starts_with(&format!("could not connect to ws://127.0.0.1:{first}: ")),
@@ -141,29 +143,36 @@ fn a_pairing_over_a_fallback_saves_the_address_of_the_server() {
     let stub_pin = pin.clone();
     let (port, stub) = net::stub::tls_one(move |mut ws| {
         net::stub::pairing(&mut ws, token, &stub_pin, name);
-        let _ = net::stub::next_text(&mut ws);
+        let _ = ws.read();
     });
     let dead = dead_port();
     let link = net::stub::link(dead, name, token);
     let server =
         Server::pairing(&link, Key::generate()).with_fallbacks([("localhost".to_owned(), port)]);
     let store = Memory::default();
-    let shared = Mutex::new(Shared::new());
-    let (commands, receive) = channel::<Command>();
-    let (server, store_ref, shared) = (&server, &store, &shared);
+    let (commands, receive) = channel::<TunnelCommand>();
+    let (server, store_ref) = (&server, &store);
     std::thread::scope(|scope| {
         let thread = scope.spawn(move || {
-            net::run_with(
+            run_tunnel_with(
                 &net::stub::fixed(server),
                 Some(store_ref),
-                shared,
                 &receive,
-                &|| {},
+                &|ev| {
+                    if matches!(
+                        ev,
+                        TunnelEvent::Status {
+                            status: TunnelStatus::Connected { .. },
+                            ..
+                        }
+                    ) {
+                        let _ = commands.send(TunnelCommand::Stop);
+                    }
+                },
                 fast(),
             )
         });
         stub.join().unwrap();
-        drop(commands);
         let _ = thread.join().unwrap();
     });
     let state = store.0.lock().unwrap().clone().expect("the saved state");

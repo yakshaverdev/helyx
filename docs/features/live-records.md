@@ -163,7 +163,7 @@ sequence numbers.
 - Core does not change: the feed already sends `Live`, `:ask`, and `:ask_end`,
   and the session snapshot already holds the open asks.
 
-### The client core (Rust, `clients/rust/core`)
+### The client core (historical Rust design; moved to `clients/shared/wire/` per ADR 0019)
 
 - `operation`: `Operation::records_subscribe()` and
   `Operation::records_unsubscribe()`, with `{}` params and the 6,000 ms
@@ -183,8 +183,9 @@ sequence numbers.
   feed's rows for its left column, and subscribes again after a `records_end`
   and on a new connection (`docs/features/client-kit.md`, "The network
   layer").
-- `test/fixtures/wire/records.json` (new) holds the reply, the frames, and the
-  folds. `clients/rust/core/tests/records.rs` runs them.
+- `test/fixtures/wire/records.json` holds the reply, the frames, and the
+  folds. `clients/desktop/src/__tests__/wireFixtures.test.ts` runs them
+  against `clients/shared/wire/`.
 
 ## Bounds
 

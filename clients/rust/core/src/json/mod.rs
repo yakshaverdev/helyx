@@ -2,10 +2,7 @@
 
 use crate::check::{Broken, Checked};
 use serde::Serialize;
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
-use std::collections::BTreeMap;
-use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
@@ -44,151 +41,6 @@ pub fn decode_within(text: &str, limits: Limits) -> Checked<Json> {
     serde_json::from_str::<serde_json::Value>(text)
         .map(from_value)
         .map_err(|_| Broken("json"))
-}
-
-/// Streaming bounded decode for caller-supplied JSON (`Operation::custom_json`):
-/// enforces byte size, total value/key count, and container nesting depth during
-/// decode so oversized payloads never allocate an unbounded tree.
-pub(crate) fn decode_bounded(
-    text: &str,
-    frame_bytes: usize,
-    max_values: usize,
-    max_depth: usize,
-) -> Checked<Json> {
-    if text.len() > frame_bytes {
-        return Err(Broken("frame size"));
-    }
-    let mut budget = Budget {
-        values_left: max_values,
-        max_depth,
-        overflow: None,
-    };
-    let mut de = serde_json::Deserializer::from_str(text);
-    match (BoundedSeed {
-        budget: &mut budget,
-        depth: 0,
-    })
-    .deserialize(&mut de)
-    {
-        Ok(value) => {
-            de.end().map_err(|_| Broken("json"))?;
-            Ok(value)
-        }
-        Err(_) => Err(Broken(budget.overflow.unwrap_or("json"))),
-    }
-}
-
-struct Budget {
-    values_left: usize,
-    max_depth: usize,
-    overflow: Option<&'static str>,
-}
-
-impl Budget {
-    fn take_value<E: de::Error>(&mut self) -> Result<(), E> {
-        if self.values_left == 0 {
-            self.overflow = Some("values");
-            return Err(E::custom("values"));
-        }
-        self.values_left -= 1;
-        Ok(())
-    }
-
-    fn enter_container<E: de::Error>(&mut self, next_depth: usize) -> Result<(), E> {
-        if next_depth > self.max_depth {
-            self.overflow = Some("depth");
-            return Err(E::custom("depth"));
-        }
-        Ok(())
-    }
-}
-
-struct BoundedSeed<'a> {
-    budget: &'a mut Budget,
-    depth: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for BoundedSeed<'_> {
-    type Value = Json;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
-        self.budget.take_value()?;
-        deserializer.deserialize_any(BoundedVisitor {
-            budget: self.budget,
-            depth: self.depth,
-        })
-    }
-}
-
-struct BoundedVisitor<'a> {
-    budget: &'a mut Budget,
-    depth: usize,
-}
-
-impl<'de> Visitor<'de> for BoundedVisitor<'_> {
-    type Value = Json;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
-        Ok(Json::Bool(v))
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Json, E> {
-        Ok(Json::Number(v.to_string()))
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
-        Ok(Json::Number(v.to_string()))
-    }
-
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Json, E> {
-        serde_json::Number::from_f64(v)
-            .map(|n| Json::Number(n.to_string()))
-            .ok_or_else(|| E::custom("non-finite float"))
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Json, E> {
-        Ok(Json::String(v.to_owned()))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Json, E> {
-        Ok(Json::String(v))
-    }
-
-    fn visit_unit<E>(self) -> Result<Json, E> {
-        Ok(Json::Null)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
-        let next = self.depth + 1;
-        self.budget.enter_container(next)?;
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(BoundedSeed {
-            budget: self.budget,
-            depth: next,
-        })? {
-            items.push(item);
-        }
-        Ok(Json::Array(items))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-        let next = self.depth + 1;
-        self.budget.enter_container(next)?;
-        let mut pairs = BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
-            self.budget.take_value()?;
-            let value = map.next_value_seed(BoundedSeed {
-                budget: self.budget,
-                depth: next,
-            })?;
-            pairs.insert(key, value);
-        }
-        Ok(Json::Object(pairs.into_iter().collect()))
-    }
 }
 
 fn from_value(value: serde_json::Value) -> Json {
@@ -244,13 +96,6 @@ impl Json {
         }
     }
 
-    pub fn as_nonnegative_f64(&self) -> Option<f64> {
-        match self {
-            Json::Number(text) => text.parse().ok().filter(|n: &f64| *n >= 0.0),
-            _ => None,
-        }
-    }
-
     pub fn encode(&self) -> String {
         serde_json::to_string(self).expect("a Json is JSON")
     }
@@ -295,7 +140,7 @@ impl From<u64> for Json {
 }
 
 /// Digits of a JSON integer >= 0 (`-0` is `0`).
-pub(crate) fn natural(text: &str) -> Option<&str> {
+fn natural(text: &str) -> Option<&str> {
     match text {
         "-0" => Some("0"),
         _ if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => Some(text),

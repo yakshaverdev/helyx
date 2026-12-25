@@ -11,8 +11,7 @@
 use crate::server::{Route, Server};
 use crate::socket::{Transport, WAITS, Waits, Watchdog};
 use crate::state::Store;
-use helyx_client_core::client::UNAUTHORIZED;
-use helyx_client_core::handshake::{Handshake, Step};
+use helyx_client_core::handshake::{Handshake, Step, UNAUTHORIZED};
 use helyx_client_core::json::{self, Limits, REQUEST_BYTES, SERVER_FRAME_BYTES};
 use helyx_client_core::link::Link;
 use std::io::ErrorKind;
@@ -24,7 +23,7 @@ use tungstenite::error::ProtocolError;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error, Message, WebSocket};
 
-/// Maximum frame size before `welcome` (64 KiB, matching `net.rs`).
+/// Maximum frame size before `welcome` (64 KiB).
 const HANDSHAKE_FRAME_BYTES: usize = 65_536;
 /// Maximum text frames drained in one non-blocking inbound batch.
 const MAX_BATCH_FRAMES: usize = 64;

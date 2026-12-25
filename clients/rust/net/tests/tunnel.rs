@@ -1,14 +1,16 @@
 //! Unit and integration tests for `helyx_client_net::tunnel` (ADR 0019).
 
-use helyx_client_net::socket::{WAITS, Waits};
+use helyx_client_core::json::REQUEST_BYTES;
+use helyx_client_net::socket::Waits;
 use helyx_client_net::state::{State, Store};
 use helyx_client_net::tunnel::{
     TunnelEvent, TunnelStatus, spawn_tunnel_pair_with, spawn_tunnel_with,
 };
 use helyx_client_net::{Server, stub, tls};
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +25,6 @@ const FAST: Waits = Waits {
     send: Duration::from_millis(500),
     pause: Duration::from_millis(40),
     poll: Duration::from_millis(10),
-    custom_timeout: WAITS.custom_timeout,
     send_buffer: None,
 };
 
@@ -646,4 +647,176 @@ fn late_break_during_second_upgrade_source_errors_and_failed_pairing_save() {
         "must not emit Connected when Store::save fails"
     );
     tls_srv.join().unwrap();
+}
+
+#[test]
+fn wire_breaks_pre_welcome_limit_binary_utf8_and_outbound_limit() {
+    // 1. Pre-welcome frame > 64 KiB stops with a wire contract break and never reconnects.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let oversized = format!(r#"{{"type":"challenge","nonce":"{}"}}"#, "A".repeat(70_000));
+            let _ = ws.send(Message::text(oversized));
+            let _ = ws.read();
+        });
+        let server = Server::local("127.0.0.1".parse().unwrap(), port, "tok");
+        let (_h, t) = spawn_tunnel_with(Box::new(move || Ok(server.clone())), None, |_| {}, FAST);
+        assert_eq!(t.join().unwrap(), "the server broke the wire contract");
+        srv.join().unwrap();
+    }
+
+    // 2. Valid text frame immediately before a binary frame delivers the text frame,
+    // then stops with a wire contract break.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            stub::welcome(&mut ws, "tok");
+            ws.send(Message::text(r#"{"before":true}"#)).unwrap();
+            ws.send(Message::Binary(vec![0xde, 0xad].into())).unwrap();
+            let _ = ws.read();
+        });
+        let server = Server::local("127.0.0.1".parse().unwrap(), port, "tok");
+        let (tx, rx) = channel();
+        let (_h, t) = spawn_tunnel_with(
+            Box::new(move || Ok(server.clone())),
+            None,
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+            FAST,
+        );
+        assert_eq!(t.join().unwrap(), "the server broke the wire contract");
+        srv.join().unwrap();
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TunnelEvent::Frames { frames, .. } if frames.iter().any(|f| f == r#"{"before":true}"#)
+        )));
+    }
+
+    // 3. Invalid UTF-8 text frame stops with a wire contract break.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            stub::welcome(&mut ws, "tok");
+            // Raw unmasked server text frame containing invalid UTF-8 bytes 0xff, 0xfe.
+            let _ = ws.get_mut().write_all(&[0x81, 0x02, 0xff, 0xfe]);
+            let _ = ws.get_mut().flush();
+            let _ = ws.read();
+        });
+        let server = Server::local("127.0.0.1".parse().unwrap(), port, "tok");
+        let (_h, t) = spawn_tunnel_with(Box::new(move || Ok(server.clone())), None, |_| {}, FAST);
+        assert_eq!(t.join().unwrap(), "the server broke the wire contract");
+        srv.join().unwrap();
+    }
+
+    // 4. Outbound frame exceeding REQUEST_BYTES stops with an error without sending it.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            stub::welcome(&mut ws, "tok");
+            let msg = ws.read();
+            assert!(
+                !matches!(msg, Ok(Message::Text(_))),
+                "oversized outbound frame must not reach server"
+            );
+        });
+        let server = Server::local("127.0.0.1".parse().unwrap(), port, "tok");
+        let (tx, rx) = channel();
+        let (h, t) = spawn_tunnel_with(
+            Box::new(move || Ok(server.clone())),
+            None,
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+            FAST,
+        );
+        let epoch = wait_for(&rx, |ev| match ev {
+            TunnelEvent::Status {
+                epoch,
+                status: TunnelStatus::Connected { .. },
+            } => Some(epoch),
+            _ => None,
+        });
+        h.send(epoch, vec!["x".repeat(REQUEST_BYTES + 1)]);
+        assert_eq!(
+            t.join().unwrap(),
+            "outbound frame exceeds request byte limit"
+        );
+        srv.join().unwrap();
+    }
+}
+
+#[test]
+fn source_recovers_switches_port_and_token_and_stops_on_post_welcome_4401() {
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p2 = l2.local_addr().unwrap().port();
+
+    let srv = std::thread::spawn(move || {
+        // First server (port 1, tok-1): welcomes then drops to simulate restart.
+        let (s1, _) = l1.accept().unwrap();
+        let mut ws1 = tungstenite::accept(s1).unwrap();
+        stub::welcome(&mut ws1, "tok-1");
+        let _ = ws1.close(None);
+        drop(ws1);
+
+        // Second server (port 2, tok-2): welcomes on new token, sends frame, then closes 4401.
+        let (s2, _) = l2.accept().unwrap();
+        let mut ws2 = tungstenite::accept(s2).unwrap();
+        stub::welcome(&mut ws2, "tok-2");
+        ws2.send(Message::text(r#"{"server":2}"#)).unwrap();
+        ws2.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Library(4401),
+            reason: "revoked".into(),
+        })))
+        .unwrap();
+        let _ = ws2.flush();
+        let _ = ws2.read();
+    });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_src = calls.clone();
+    let (tx, rx) = channel();
+    let (_h, t) = spawn_tunnel_with(
+        Box::new(move || match calls_src.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("starting up".into()),
+            1 => Ok(Server::local("127.0.0.1".parse().unwrap(), p1, "tok-1")),
+            _ => Ok(Server::local("127.0.0.1".parse().unwrap(), p2, "tok-2")),
+        }),
+        None,
+        move |ev| {
+            let _ = tx.send(ev);
+        },
+        FAST,
+    );
+
+    let line = t.join().unwrap();
+    srv.join().unwrap();
+    assert_eq!(line, "the server refused the token");
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TunnelEvent::Status {
+            status: TunnelStatus::Error { reason },
+            ..
+        } if reason == "starting up"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TunnelEvent::Frames { frames, .. } if frames.iter().any(|f| f == r#"{"server":2}"#)
+    )));
 }
