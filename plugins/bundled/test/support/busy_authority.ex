@@ -12,14 +12,8 @@ defmodule Helyx.Test.BusyAuthority do
   def paired(_arg, _kind, _name, _connection), do: {:error, :busy}
 
   @impl true
-  def check(_arg, _auth, _op, _params), do: {:error, "failed"}
+  def check(_arg, _auth, _target, _params), do: {:error, "failed"}
 
   @impl true
   def run(_arg, _auth, _op, _params), do: {:error, "failed", "failed"}
-
-  @impl true
-  def result(_arg, _auth, _op, _params, result), do: {:ok, result}
-
-  @impl true
-  def release(_arg, _auth, _op, _params), do: :ok
 end

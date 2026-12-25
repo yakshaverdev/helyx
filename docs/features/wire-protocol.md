@@ -44,7 +44,6 @@ The same listener serves the webhook of an event subscription: `POST /hooks/<id>
 | `1011` | a crash of the connection process from a bug: the WebSocket server closes |
 | `1009` | an inbound WebSocket frame or fragmented message over 25 MiB: the WebSocket server closes with the code of RFC 6455 before it reads the payload, so the frame takes no memory |
 | `4426` | a protocol number that is not the server's, after `refused` |
-| `4403` | under a custom product authority: the caller's access was revoked (`WebSocket.close/2` or `{:close, 4403}`) |
 | `4503` | under a Hub: the authority gave no answer to the `hello` (its Hub call exited or got `busy`); also a Hub that gave no answer to a pairing on the public listener, which the connection waits for as `Helyx.Transport.WebSocket.Pairing.call_ms/0`; the client connects again later |
 | `1000` | the stop of the transport: the WebSocket server closes (see "Bounds") |
 
@@ -108,7 +107,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 - `pair.create`, `pair.revoke`, and `pair.list` answer `unknown_op` on the public listener.
 - The public listener serves no webhook: every path under `/hooks` answers 404 before any other work.
 - Without `--public`, the server has one listener, and the three operations answer `no_public_listener`.
-- Each listener has its own gate of `Helyx.Transport.WebSocket.max_connections/0` (64), so a public connection never takes a place of the loopback listener; the total is two gates. The loopback listener admits `Helyx.Transport.WebSocket.tcp_connections/0` (129: 64 WebSocket connections, 64 concurrent `/mcp` requests via `Helyx.Transport.WebSocket.max_mcp_requests/0`, and 1 extra for HTTP 503), while the public listener admits `max_connections/0 + 1` (65) TCP connections before the upgrade. `Helyx.Transport.WebSocket.TLS.handshake_ms/0` bounds the TLS handshake and the HTTP request of an upgrade (two waits of `Helyx.Transport.WebSocket.TLS.request_ms/0`); the upgraded WebSocket of the public listener keeps no read timeout of the listener; its idle rule is the ping and the lease.
+- Each listener has its own bucket of `Helyx.Transport.WebSocket.max_connections/0` (64) in the transport `Gate`, so a public connection never takes a place of the loopback listener. The loopback listener admits `Helyx.Transport.WebSocket.tcp_connections/0` (129: 64 WebSocket connections, 64 concurrent `/mcp` requests via `Helyx.Transport.WebSocket.max_mcp_requests/0`, and 1 extra for HTTP 503), while the public listener admits `max_connections/0 + 1` (65) TCP connections before the upgrade. `Helyx.Transport.WebSocket.TLS.handshake_ms/0` bounds the TLS handshake and the HTTP request of an upgrade (two waits of `Helyx.Transport.WebSocket.TLS.request_ms/0`); the upgraded WebSocket of the public listener keeps no read timeout of the listener; its idle rule is the ping and the lease.
 - The pin of the certificate is the base64url, without padding, of the SHA-256 of the DER of its SubjectPublicKeyInfo. A peer accepts only that pin.
 
 Every operation can also answer `unknown_op`, `bad_params`, `busy`, `timeout`, and `failed`.
@@ -144,11 +143,11 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `checkpoints.diff` | 160,000 ms | at most five git commands of 30,000 ms each: the repository check, the check of `from`, the snapshot of the work tree (two) with no `to`, and the diff; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `checkpoints.restore` | 220,000 ms | at most seven git commands of 30,000 ms each: the repository check, the check of the checkpoint, the snapshot of the work tree (two), the list of the files to delete, `git read-tree`, and `git checkout-index`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `session.aside`, `session.handoff` | 35,000 ms | one `Helyx.UtilityModel` call, at most 30,000 ms, and a margin of 5,000 ms |
-| `sessions.saved` | 10,000 ms; under a Hub 15,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page); under a Hub includes one Hub call of 5,000 ms (`docs/features/hub.md`, decision 7) |
+| `sessions.saved` | 10,000 ms | queries saved sessions from `Helyx.Store` (up to 256 per page) |
 | `subscribe` | the call timeout of 5,000 ms (`lib/helyx/session.ex`, `@call_timeout_ms`) | the subscription process answers the exit as `timeout` |
 | every other operation | 6,000 ms | an operation on one session is one session call with the call timeout of 5,000 ms, whose exit the worker answers as `timeout`; `sessions.live` (`Helyx.Sessions.list_live/1`, #657) answers within the same deadline; the 1,000 ms margin is for load |
 
-Under a Hub, a `hub.*` operation has the deadline of every other operation, 6,000 ms, which holds its one Hub call. The `check` before an operation and the `result` after it have their own bound beside the deadline: one Hub call of 5,000 ms each, and in `check` any `Helyx.Store` session existence check (`docs/features/hub.md`, decisions 5 and 8, and its "Bounds").
+Under a Hub, a `hub.*` operation has the deadline of every other operation, 6,000 ms, which holds its one Hub call. The `check` before an operation has its own bound beside the deadline (`docs/features/hub.md`, decision 5).
 
 ### Subscriptions
 

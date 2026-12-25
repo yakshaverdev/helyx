@@ -34,7 +34,6 @@ defmodule Helyx.Transport.WebSocket.Records do
     case answer do
       {:error, _code, _text} -> Outbound.reply(out, req_id, answer)
       {:error, code} -> Outbound.reply(out, req_id, Ops.error("records.subscribe", code))
-      {:close, 4403} -> Outbound.close(out, 4403)
       :timeout -> Outbound.reply(out, req_id, Outbound.error("timeout"))
     end
   end

@@ -17,8 +17,7 @@ defmodule Helyx.Transport.WebSocket do
   decides the credential of each `hello` and the access of each request and
   subscription; a start with both gives `{:error, :invalid_options}`, and an
   address that is not loopback needs one of the two. The authority closes a
-  connection with `4401` (no credential), `4503` (no answer at the `hello`),
-  or `4403` (its access changed, also through `close/2`). With no authority,
+  connection with `4401` (no credential) or `4503` (no answer at the `hello`). With no authority,
   an operation whose name starts with `hub.` and the records feed's
   `records.subscribe` answer `unknown_op`, and `records.unsubscribe` answers
   `unknown_sub` (no subscription exists). An authority may also export
@@ -127,7 +126,7 @@ defmodule Helyx.Transport.WebSocket do
          :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
          {:ok, extensions} <-
-           __MODULE__.Extension.index(Keyword.get(opts, :extensions, []), authority) do
+           __MODULE__.Extension.index(Keyword.get(opts, :extensions, [])) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
 
@@ -142,9 +141,7 @@ defmodule Helyx.Transport.WebSocket do
         pairing: nil,
         push: Keyword.get(opts, :push),
         extensions: extensions,
-        gate: nil,
-        webhook_gate: nil,
-        mcp_gate: nil
+        gate: nil
       }
 
       start(config, ip, Keyword.fetch!(opts, :port), public, tls, hub)
@@ -194,58 +191,27 @@ defmodule Helyx.Transport.WebSocket do
   def start_inner(config, ip, port, public, tls, hub) do
     {:ok, sup} = Supervisor.start_link([], strategy: :one_for_all, max_restarts: 0)
 
+    limits = %{
+      loopback: @max_connections,
+      public: @max_connections,
+      webhook: @max_webhooks,
+      mcp: @max_mcp_requests
+    }
+
     started =
       with {:ok, pairing} <- start_pairing(sup, config, public, tls, hub),
-           {:ok, gate} <-
-             Supervisor.start_child(sup, {Helyx.Transport.WebSocket.Gate, @max_connections}),
-           {:ok, webhook_gate} <-
-             Supervisor.start_child(
-               sup,
-               Supervisor.child_spec({Helyx.Transport.WebSocket.Gate, @max_webhooks},
-                 id: :webhook_gate
-               )
-             ),
-           {:ok, mcp_gate} <-
-             Supervisor.start_child(
-               sup,
-               Supervisor.child_spec({Helyx.Transport.WebSocket.Gate, @max_mcp_requests},
-                 id: :mcp_gate
-               )
-             ),
-           {:ok, bandit} <-
-             Supervisor.start_child(
-               sup,
-               listener(
-                 %{
-                   config
-                   | gate: gate,
-                     webhook_gate: webhook_gate,
-                     mcp_gate: mcp_gate,
-                     pairing: pairing
-                 },
-                 ip,
-                 port,
-                 :listener
-               )
-             ),
-           {:ok, public_parts} <- public_parts(sup, config, public, tls, pairing, gate) do
-        {:ok, bandit, gate, public_parts}
+           {:ok, gate} <- Supervisor.start_child(sup, {Helyx.Transport.WebSocket.Gate, limits}),
+           config = %{config | gate: gate, pairing: pairing},
+           {:ok, bandit} <- Supervisor.start_child(sup, listener(config, ip, port, :listener)),
+           {:ok, public_listeners} <- start_public(sup, config, public, tls) do
+        {:ok, gate, public_listeners ++ [{bandit, :loopback}]}
       end
 
     case started do
-      {:ok, bandit, gate, public_parts} ->
-        for {public_bandit, public_gate} <- public_parts do
-          Supervisor.start_child(
-            sup,
-            Supervisor.child_spec({Helyx.Transport.WebSocket.Drain, {public_bandit, public_gate}},
-              id: :public_drain
-            )
-          )
-        end
-
+      {:ok, gate, listeners} ->
         Supervisor.start_child(
           sup,
-          Supervisor.child_spec({Helyx.Transport.WebSocket.Drain, {bandit, gate}}, id: :drain)
+          Supervisor.child_spec({Helyx.Transport.WebSocket.Drain, {listeners, gate}}, id: :drain)
         )
 
         {:ok, sup}
@@ -296,29 +262,22 @@ defmodule Helyx.Transport.WebSocket do
     )
   end
 
-  # Separate gate so public connections never exhaust loopback slots.
-  defp public_parts(_sup, _config, nil, _tls, _pairing, _gate), do: {:ok, []}
+  # Separate gate bucket so public connections never exhaust loopback slots.
+  defp start_public(_sup, _config, nil, _tls), do: {:ok, []}
 
-  defp public_parts(sup, config, public, tls, pairing, _gate) do
-    with {:ok, gate} <-
-           Supervisor.start_child(
-             sup,
-             Supervisor.child_spec({Helyx.Transport.WebSocket.Gate, @max_connections},
-               id: :public_gate
-             )
-           ),
-         {:ok, bandit} <-
+  defp start_public(sup, config, public, tls) do
+    with {:ok, bandit} <-
            Supervisor.start_child(
              sup,
              listener(
-               %{config | listener: :public, pairing: pairing, gate: gate},
+               %{config | listener: :public},
                public[:ip],
                public[:port],
                :public,
                tls
              )
            ) do
-      {:ok, [{bandit, gate}]}
+      {:ok, [{bandit, :public}]}
     end
   end
 
@@ -453,17 +412,6 @@ defmodule Helyx.Transport.WebSocket do
 
   defp authority?(_authority), do: false
 
-  @doc """
-  Closes a connection with `code` 4403, after the frames that it took
-  before: the authority calls it when the access of the user of the
-  connection changes.
-  """
-  @spec close(pid(), 4403) :: :ok
-  def close(connection, 4403 = code) when is_pid(connection) do
-    send(connection, {:close, code})
-    :ok
-  end
-
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
   defp loopback?(_ip), do: false
@@ -492,7 +440,7 @@ defmodule Helyx.Transport.WebSocket do
   end
 
   defp mcp(conn, config) do
-    case Helyx.Transport.WebSocket.Gate.enter(config.mcp_gate) do
+    case Helyx.Transport.WebSocket.Gate.enter(config.gate, :mcp) do
       :full ->
         conn |> Plug.Conn.send_resp(503, "") |> Plug.Conn.halt()
 
@@ -500,7 +448,7 @@ defmodule Helyx.Transport.WebSocket do
         try do
           Helyx.MCPServer.call(conn, config.core)
         after
-          Helyx.Transport.WebSocket.Gate.leave(config.mcp_gate)
+          Helyx.Transport.WebSocket.Gate.leave(config.gate, :mcp)
         end
     end
   end
@@ -510,8 +458,12 @@ defmodule Helyx.Transport.WebSocket do
          ["hooks", id] <- conn.path_info,
          true <- byte_size(id) in 1..64,
          {:ok, authority} <- webhook_authority(config),
-         :ok <- Helyx.Transport.WebSocket.Gate.enter(config.webhook_gate) do
-      answer(authority, id, read_body(conn))
+         :ok <- Helyx.Transport.WebSocket.Gate.enter(config.gate, :webhook) do
+      try do
+        answer(authority, id, read_body(conn))
+      after
+        Helyx.Transport.WebSocket.Gate.leave(config.gate, :webhook)
+      end
     else
       :full ->
         conn |> Plug.Conn.send_resp(503, "") |> Plug.Conn.halt()
@@ -572,7 +524,7 @@ defmodule Helyx.Transport.WebSocket do
       not origin?(Plug.Conn.get_req_header(conn, "origin"), config.origins) ->
         conn |> Plug.Conn.send_resp(403, "") |> Plug.Conn.halt()
 
-      Helyx.Transport.WebSocket.Gate.enter(config.gate) != :ok ->
+      Helyx.Transport.WebSocket.Gate.enter(config.gate, config.listener) != :ok ->
         conn |> Plug.Conn.send_resp(503, "") |> Plug.Conn.halt()
 
       true ->

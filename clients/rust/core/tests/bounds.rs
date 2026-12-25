@@ -32,13 +32,8 @@ fn the_client_has_the_bounds_of_the_file() {
                 let ms = operation::deadline("prompt").unwrap().as_millis() as u64;
                 assert_eq!(ms, bound_ms, "default");
             }
-            // Under a Hub, `sessions.saved` runs the scan plus one Hub call (+5,000 ms),
-            // so the client knows the larger bound (`operation::deadline`).
-            "sessions.saved" => {
-                let ms = operation::deadline("sessions.saved").unwrap().as_millis() as u64;
-                assert_eq!(ms, bound_ms + 5_000, "sessions.saved");
-            }
-            "abort"
+            "sessions.saved"
+            | "abort"
             | "stop"
             | "subscribe"
             | "worktrees.list"

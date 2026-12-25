@@ -23,13 +23,9 @@ defmodule Helyx.Hub.WebhookTest do
     @impl true
     def hello(_arg, _hello), do: {:ok, nil}
     @impl true
-    def check(_arg, _auth, _op, params), do: {:ok, params}
+    def check(_arg, _auth, _target, _params), do: :ok
     @impl true
     def run(_arg, _auth, _op, _params), do: {:error, "unknown_op", "unknown operation"}
-    @impl true
-    def result(_arg, _auth, _op, _params, result), do: {:ok, result}
-    @impl true
-    def release(_arg, _auth, _op, _params), do: :ok
   end
 
   defp sign(secret, body),

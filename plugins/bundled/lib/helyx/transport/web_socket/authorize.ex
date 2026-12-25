@@ -58,128 +58,54 @@ defmodule Helyx.Transport.WebSocket.Authorize do
 
   def proof?(_key, _nonce, _given), do: false
 
-  def worker(conn, out, id, op, params, %{authority: authority, auth: auth} = state) do
+  def worker(conn, out, id, op, params, state) do
+    authority = state.authority
+    auth = state.auth
     env = Map.take(state, [:core, :push, :extensions])
 
-    if Ops.run?(op) do
-      {:ok, fn -> run(conn, out, id, op, params, authority, auth) end}
-    else
-      load = loader(env.core, op, params, authority, auth)
+    cond do
+      Ops.run?(op) and authority == nil ->
+        :unknown_op
 
-      with {:ok, bound} <- Ops.bind(env, op, params, load) do
-        {:ok, fn -> checked({conn, out, id}, op, params, bound, env, authority, auth) end}
-      end
+      Ops.run?(op) ->
+        {:ok, fn -> run_authority(conn, out, id, op, params, authority, auth) end}
+
+      true ->
+        with {:ok, bound} <- Ops.bind(env, op, params) do
+          {:ok,
+           fn -> run_bound({conn, out, id}, op, params, bound, env.core, authority, auth) end}
+        end
     end
   end
 
-  defp run(conn, out, id, op, params, {mod, arg}, auth) do
-    facts = %{slot?: Ops.slot?(op), deadline: Ops.deadline(op, true)}
+  defp run_authority(conn, out, id, op, params, {mod, arg}, auth) do
+    facts = %{slot?: Ops.slot?(op), deadline: Ops.deadline(op)}
 
     Ops.within(conn, out, id, facts, fn ->
       answer(out, id, op, call(fn -> mod.run(arg, auth, op, params) end))
     end)
   end
 
-  defp checked({conn, out, id}, op, params, bound, env, authority, auth) do
-    case authorize(op, params, bound, env, authority, auth) do
-      {:ok, checked, call} -> loaded(conn, out, id, op, checked, call, authority, auth)
+  defp run_bound({conn, out, id}, op, params, bound, core, authority, auth) do
+    with :ok <- check(authority, auth, bound.access || op, params),
+         :ok <- Ops.load(core, op, params) do
+      result = Ops.within(conn, out, id, bound, fn -> Ops.run(bound.call) end)
+      Outbound.reply(out, id, result)
+    else
       other -> answer(out, id, op, other)
     end
   end
 
-  defp authorize(op, params, %{access: nil} = bound, env, {mod, arg} = authority, auth) do
-    with {:ok, checked} <- call(fn -> mod.check(arg, auth, op, params) end) do
-      bound =
-        if checked === params do
-          bound
-        else
-          {:ok, updated} =
-            Ops.bind(env, op, checked, loader(env.core, op, checked, authority, auth))
+  def check(nil, _auth, _target, _params), do: :ok
 
-          updated
-        end
-
-      with :ok <- load(env.core, op, checked, authority, auth), do: {:ok, checked, bound}
-    end
-  end
-
-  defp authorize(_op, params, bound, _env, {mod, arg}, auth) do
-    with :ok <- call(fn -> mod.access(arg, auth, bound.access, params) end),
-         do: {:ok, params, bound}
-  end
-
-  defp load(core, op, params, {mod, arg}, auth) do
-    if function_exported?(mod, :load, 4),
-      do: call(fn -> mod.load(arg, auth, op, params) end),
-      else: Ops.load(core, op, params)
-  end
-
-  defp loader(core, op, params, authority, auth) do
-    fn session ->
-      case load(core, op, params, authority, auth) do
-        :ok -> {:ok, session}
-        {:error, code, text} -> {:error, code, text}
-        {:error, code} -> Ops.error(op, code)
-        {:close, 4403} -> Outbound.error("failed")
-      end
-    end
-  end
-
-  defp loaded(conn, out, id, op, params, bound, authority, auth) do
-    result =
-      Ops.within(conn, out, id, bound, fn ->
-        core_call(op, params, bound.call, authority, auth)
-      end)
-
-    reply(out, id, op, params, result, authority, auth)
-  end
-
-  # Release reserved slot on failure/exit; `result/5` runs outside the op deadline.
-  defp core_call(op, params, call, authority, auth) do
-    Ops.run(call)
-  catch
-    kind, reason ->
-      if Ops.release?(op), do: release(op, params, authority, auth)
-      :erlang.raise(kind, reason, __STACKTRACE__)
-  end
-
-  defp reply(out, id, "start", params, {:started, result, cwd}, authority, auth),
-    do: reply(out, id, "start", Map.put(params, "cwd", cwd), {:ok, result}, authority, auth)
-
-  defp reply(out, id, op, params, {:ok, result} = ok, {mod, arg} = authority, auth) do
-    if Ops.result?(op),
-      do: answer(out, id, op, call(fn -> mod.result(arg, auth, op, params, result) end)),
-      else: plain_reply(out, id, op, params, ok, authority, auth)
-  end
-
-  defp reply(out, id, op, params, result, authority, auth),
-    do: plain_reply(out, id, op, params, result, authority, auth)
-
-  defp plain_reply(out, id, op, params, result, authority, auth) do
-    if Ops.release?(op), do: release(op, params, authority, auth)
-    Outbound.reply(out, id, result)
-  end
-
-  defp release(op, params, {mod, arg}, auth),
-    do: call(fn -> mod.release(arg, auth, op, params) end)
-
-  def subscribe({{mod, arg}, auth}, core, params) do
-    case call(fn -> mod.check(arg, auth, "subscribe", params) end) do
-      {:ok, params} ->
-        {:ok, session, opts} = Ops.subscribe_params(core, params)
-        {:ok, session, opts}
-
-      other ->
-        other
-    end
-  end
+  def check({mod, arg}, auth, target, params),
+    do: call(fn -> mod.check(arg, auth, target, params) end)
 
   def answer(out, id, op, answer) do
     case answer do
       {:ok, _result} -> Outbound.reply(out, id, answer)
       {:error, _code, _text} -> Outbound.reply(out, id, answer)
       {:error, code} -> Outbound.reply(out, id, Ops.error(op, code))
-      {:close, 4403} -> Outbound.close(out, 4403)
       :timeout -> Outbound.reply(out, id, Outbound.error("timeout"))
     end
   end

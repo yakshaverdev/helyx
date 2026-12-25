@@ -116,7 +116,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
     with {:ok, session, opts} <- Ops.subscribe_params(state.core, params),
          true <- subs(state) < @max_subscriptions || "too_many_subscriptions" do
       sub = Integer.to_string(state.next_sub)
-      access = state.authority && {{state.authority, state.auth}, state.core, params}
+      access = state.authority && {state.authority, state.auth, params}
       pid = Subscription.start_link(state.out, sub, id, session, opts, access)
       writer = {:sub, sub, id, nil, 0, :none}
 
@@ -172,7 +172,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp request(id, "records.unsubscribe", _params, state), do: error(id, "bad_params", state)
 
   defp request(id, op, params, state) do
-    case worker(id, op, params, state) do
+    case Authorize.worker(self(), state.out, id, op, params, state) do
       {:ok, work} ->
         pid = spawn_link(work)
         {:ok, put_writer(state, pid, {:worker, id, :none})}
@@ -184,32 +184,6 @@ defmodule Helyx.Transport.WebSocket.Connection do
         error(id, "unknown_op", state)
     end
   end
-
-  # Capture only needed values so workers do not retain connection state.
-  defp worker(id, op, params, %{authority: nil} = state) do
-    {conn, out} = {self(), state.out}
-
-    with {:ok, bound} <- Ops.bind(state, op, params) do
-      {:ok, loaded(state.core, conn, out, id, op, params, bound)}
-    end
-  end
-
-  defp worker(id, op, params, state),
-    do: Authorize.worker(self(), state.out, id, op, params, state)
-
-  defp loaded(core, conn, out, id, op, params, bound) do
-    reply = fn -> Outbound.reply(out, id, wire_result(Ops.run(bound.call))) end
-
-    fn ->
-      case Ops.load(core, op, params) do
-        :ok -> Ops.within(conn, out, id, bound, reply)
-        error -> Outbound.reply(out, id, error)
-      end
-    end
-  end
-
-  defp wire_result({:started, result, _cwd}), do: {:ok, result}
-  defp wire_result(result), do: result
 
   defp ack(state, pid, seq) do
     case Map.fetch!(state.writers, pid) do

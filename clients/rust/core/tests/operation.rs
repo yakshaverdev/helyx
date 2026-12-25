@@ -350,8 +350,7 @@ fn the_deadline_is_the_table_of_the_wire() {
         ("pair.list", Some(6_000)),
         ("pair.revoke", Some(6_000)),
         ("subscribe", Some(5_000)),
-        // 10 s standalone, 15 s under a Hub: the client tracks the larger bound.
-        ("sessions.saved", Some(15_000)),
+        ("sessions.saved", Some(10_000)),
         ("worktrees.list", Some(30_000)),
         ("session.aside", Some(35_000)),
         ("session.handoff", Some(35_000)),
