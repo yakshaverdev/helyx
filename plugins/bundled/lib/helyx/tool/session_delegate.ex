@@ -3,7 +3,7 @@ defmodule Helyx.Tool.SessionDelegate do
   The coordinator tool `session_delegate`: starts a session that Hub owns,
   for the user of the calling session, sends it a task, and returns at once.
   Like `session_create`, the session is a thread of the calling session,
-  the caps of the user hold (`Helyx.Hub.start_session/3`), and `worktree`
+  Starts a detached session through `Helyx.Hub.start_session/2`, and `worktree`
   starts it in a new git worktree.
 
   Unlike `session_create`, the folder defaults to the folder of the calling
@@ -164,8 +164,6 @@ defmodule Helyx.Tool.SessionDelegate do
   defp watch(env, session, opts) do
     watch = %DelegateWatcher{
       hub: env.hub,
-      user: env.user,
-      token: env.token,
       limits: Coordinator.work_limits(env),
       core: env.core,
       parent_id: env.context.session_id,
@@ -187,12 +185,10 @@ defmodule Helyx.Tool.SessionDelegate do
   end
 
   defp prompt(env, session, watcher, text) do
-    params = %{"session" => session.id, "text" => text}
+    case Session.prompt(session, text, Coordinator.send_opts(env)) do
+      :ok ->
+        {:ok, session}
 
-    with :ok <- Helyx.Hub.authorize(env.hub, env.user, "prompt", params, token: env.token),
-         :ok <- Session.prompt(session, text, Coordinator.send_opts(env)) do
-      {:ok, session}
-    else
       {:error, reason} ->
         if watcher, do: DelegateWatcher.cancel(watcher)
         _ = Helyx.Sessions.stop(session)

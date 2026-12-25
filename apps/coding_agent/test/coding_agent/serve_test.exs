@@ -58,7 +58,7 @@ defmodule CodingAgent.ServeTest do
     refute File.exists?(file <> ".tmp")
 
     socket = WireClient.open(port, token)
-    assert %{"user" => %{"name" => "owner"}} = req!(socket, "hub.me")
+    assert %{"sessions" => []} = req!(socket, "sessions.live")
     req!(socket, "start", %{"cwd" => dir})
     assert [%{"model" => "fake/echo", "id" => id}] = req!(socket, "sessions.live")["sessions"]
 
@@ -77,7 +77,7 @@ defmodule CodingAgent.ServeTest do
     {task, %{"port" => port2, "token" => token2}} = start_serve(file)
     second_hub = Process.whereis(hub_name)
     assert is_pid(second_hub) and second_hub != first_hub
-    assert %{"user" => %{"name" => "owner"}} = req!(WireClient.open(port2, token2), "hub.me")
+    assert %{"sessions" => []} = req!(WireClient.open(port2, token2), "sessions.live")
     stop_clean(task)
   end
 

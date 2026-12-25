@@ -95,7 +95,7 @@ fn closed_port() -> u16 {
         .port()
 }
 
-const RECORD: &str = r#"{"session":"s1","owner":{"id":"u1","name":"ada"},"project":"helyx","title":"fix the build","labels":["ci","urgent"],"visibility":"hub","archived":false,"created_at":5,"updated_at":9,"cwd":"/r","model":"anthropic/opus","prompt":"the prompt","active_at":8,"parent":{"session":"p0","kind":"thread"},"status":"running","pinned":true,"snoozed_until":100,"settled_at":null,"archived_at":null,"last_read_seq":7,"inbox":"working","unread":true}"#;
+const RECORD: &str = r#"{"session":"s1","project":"helyx","title":"fix the build","labels":["ci","urgent"],"archived":false,"created_at":5,"updated_at":9,"cwd":"/r","model":"anthropic/opus","prompt":"the prompt","active_at":8,"parent":{"session":"p0","kind":"thread"},"status":"running","pinned":true,"snoozed_until":100,"settled_at":null,"archived_at":null,"last_read_seq":7,"inbox":"working","unread":true}"#;
 
 const PROVIDERS: &str = r#"{"providers":[{"id":"fake","kind":"api","available":true,"models":["echo"]},{"id":"anthropic","kind":"harness","available":true,"models":["opus"],"model_info":[{"id":"opus","display_name":"Opus","billing":"unknown","context_window":200000,"effort_levels":["low","high"],"default_effort":"high"}]}]}"#;
 
@@ -154,7 +154,6 @@ fn snapshot_inbox_providers_worktrees_and_start() {
             r.archived,
             r.created_at,
             r.updated_at,
-            r.owner.as_str(),
             r.parent.as_deref(),
             r.parent_kind,
         ),
@@ -163,7 +162,6 @@ fn snapshot_inbox_providers_worktrees_and_start() {
             false,
             5,
             9,
-            "ada",
             Some("p0"),
             Some(ParentKind::Thread),
         )

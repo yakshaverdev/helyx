@@ -27,7 +27,7 @@ defmodule Helyx.Hub.WakeTimerTest do
   test "the Hub polls by its own timer and arms it again at each poll", context do
     context = serve(context)
     {:ok, session} = Helyx.Sessions.start(context.core, cwd: File.cwd!(), model: "fake/echo")
-    id = due(context, context.owner, session.id)
+    id = due(context, session.id)
     wait_row(context.hub, id, &(&1.last_outcome == "delivered"))
     assert [{"wake up", _}] = woken(context.core, session.id)
 

@@ -1,7 +1,7 @@
 defmodule CodingAgent.Hub.RefusalTest do
-  # Access checks must answer an unreachable object identically to a missing one
-  # (docs/agents/review-checklist.md, "Boundaries"; docs/features/hub.md, "Access tests").
-  # Every wire schema op is classified below so a new op fails until it has refusal cases.
+  # Every wire schema op is classified below so a new op fails until it has
+  # missing-object coverage. Missing ids must answer cleanly without closing
+  # the connection.
   use ExUnit.Case, async: true
 
   alias Helyx.Hub
@@ -13,15 +13,12 @@ defmodule CodingAgent.Hub.RefusalTest do
 
   @doc_path Path.expand("../../../../../docs/features/wire-protocol.md", __DIR__)
   @server_token "the server token"
-  # An id with no session, no file, no project, and no token.
   @missing "AAAAAAAAAAAA"
 
-  # Ops whose params name no user object (filtered ops are checked in saved_test.exs).
-  @no_object ~w(sessions.live providers.list commands.list sessions.saved start unsubscribe hub.me hub.projects.list
-                worktrees.list worktrees.remove git.diff git.commit git.push
+  @no_object ~w(sessions.live providers.list commands.list sessions.saved start unsubscribe
+                hub.projects.list worktrees.list worktrees.remove git.diff git.commit git.push
                 sessions.search push.register push.unregister
-                hub.projects.create hub.tokens.list
-                pair.create pair.revoke pair.list
+                hub.projects.create pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe)
 
   @bare_session_ops ~w(abort stop checkpoints.list resume hub.records.get hub.records.delete
@@ -33,7 +30,7 @@ defmodule CodingAgent.Hub.RefusalTest do
     File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
-    hub_opts = [core: core, default_owner: "owner", server_token: fn -> @server_token end]
+    hub_opts = [core: core, server_token: fn -> @server_token end]
     hub = start_supervised!(Supervisor.child_spec({Hub, hub_opts}, id: :hub))
 
     transport =
@@ -45,45 +42,42 @@ defmodule CodingAgent.Hub.RefusalTest do
     %{hub: hub, port: WebSocket.port(transport)}
   end
 
-  test "user tokens list commands and own checkpoints; others see missing session", context do
+  test "owner lists commands and checkpoints; missing session returns session_not_found",
+       context do
     repo = Path.join(context.tmp_dir, "repo")
     File.mkdir_p!(repo)
     {_out, 0} = System.cmd("git", ["init", "--quiet", repo], stderr_to_stdout: true)
-    {_ann, ann} = user(context, "ann")
+    owner = Client.open(context.port, @server_token)
 
     assert %{"ok" => true, "result" => %{"commands" => cmds}} =
-             Client.request(ann, "0b", "commands.list", %{"cwd" => repo})
+             Client.request(owner, "0b", "commands.list", %{"cwd" => repo})
 
     assert is_list(cmds)
 
     start = %{"cwd" => repo, "model" => "fake/echo"}
-    %{"result" => %{"session" => session}} = Client.request(ann, "1", "start", start)
+    %{"result" => %{"session" => session}} = Client.request(owner, "1", "start", start)
     {:ok, _made} = Helyx.Checkpoint.capture(repo, session, "t1", hold: false)
 
     assert %{"result" => %{"checkpoints" => [%{"turn_id" => "t1"}]}} =
-             Client.request(ann, "2", "checkpoints.list", %{"session" => session})
+             Client.request(owner, "2", "checkpoints.list", %{"session" => session})
 
     assert %{"result" => %{"restored" => true}} =
-             Client.request(ann, "3", "checkpoints.restore", %{
+             Client.request(owner, "3", "checkpoints.restore", %{
                "session" => session,
                "turn_id" => "t1"
              })
-
-    owner = Client.open(context.port, @server_token)
 
     for {op, params} <- [
           {"checkpoints.list", %{}},
           {"checkpoints.diff", %{"from" => "t1"}},
           {"checkpoints.restore", %{"turn_id" => "t1"}}
         ] do
-      refused = Client.request(owner, "r", op, Map.put(params, "session", session))
       missing = Client.request(owner, "m", op, Map.put(params, "session", @missing))
-      assert refused["error"] == missing["error"], op
-      assert refused["error"]["code"] == "session_not_found", op
+      assert missing["error"]["code"] == "session_not_found", op
     end
   end
 
-  test "every wire schema op is either no-object or covered by refusal cases" do
+  test "every wire schema op is either no-object or covered by missing-object cases" do
     doc = File.read!(@doc_path)
     [_, rest] = String.split(doc, "<!-- wire-schema:start -->\n")
     [_, ops] = String.split(rest, "\nop = ")
@@ -113,49 +107,31 @@ defmodule CodingAgent.Hub.RefusalTest do
     assert MapSet.union(no_object, covered) == schema
   end
 
-  test "an object of another user answers as a missing one, for every op that names one",
-       context do
-    {ann_id, ann} = user(context, "ann")
+  test "missing ids answer with structured errors without closing the connection", context do
     owner = Client.open(context.port, @server_token)
-    {_bob, bob} = user(context, "bob")
+    own = start(owner)
 
-    # Private sessions of ann (running and stopped) and of the default owner (no row).
-    ann_sessions = [start(ann), stopped(ann)]
-    owner_sessions = [start(owner), stopped(owner)]
-    project = create_id(ann, "hub.projects.create", %{"name" => "theirs"}, "project")
-    {:ok, token} = Hub.create_token(context.hub, ann_id, "phone")
-    tok_id = token_id(token)
-    sched_params = Map.put(schedule_params(), "session", hd(ann_sessions))
-    schedule = create_id(ann, "hub.schedules.create", sched_params, "schedule")
-    sub_params = Map.put(subscription_params(), "session", hd(ann_sessions))
-    subscription = create_id(ann, "hub.subscriptions.create", sub_params, "subscription")
+    for {op, params} <- session_cases() do
+      got = request(owner, op, Map.put(params, session_key(op), @missing))
+      assert %{"ok" => false, "error" => %{"code" => code, "text" => _}} = got
+      refute code in ~w(failed timeout unknown_op), "#{op}: unexpected #{code}"
+    end
 
-    for {socket, refused} <- [{owner, ann_sessions}, {bob, ann_sessions ++ owner_sessions}] do
-      own = start(socket)
-      for id <- refused, do: check_cases(socket, session_cases(), &session_key/1, id)
-      cases_by_class = object_cases(own)
-
-      for {key, id} <- [
-            {"project", project},
-            {"token", tok_id},
-            {"schedule", schedule},
-            {"subscription", subscription}
-          ] do
-        check_cases(socket, cases_by_class[key], key, id)
-      end
+    for {key, cases} <- object_cases(own), {op, params} <- cases do
+      got = request(owner, op, Map.put(params, key, @missing))
+      assert %{"ok" => false, "error" => %{"code" => code, "text" => _}} = got
+      refute code in ~w(failed timeout unknown_op), "#{op}: unexpected #{code}"
     end
   end
 
   defp object_cases(own) do
     %{
       "project" => project_cases(own),
-      "token" => bare_ops(["hub.tokens.revoke"]),
       "schedule" => bare_ops(["hub.schedules.delete"]),
       "subscription" => bare_ops(["hub.subscriptions.delete"])
     }
   end
 
-  # Session op cases: valid params, pre-lookup validated params, and bad params.
   defp session_cases do
     over = String.duplicate("a", Helyx.Session.max_text_bytes() + 1)
     big_answer = %{"a" => String.duplicate("b", Helyx.Session.max_answer_bytes())}
@@ -233,23 +209,8 @@ defmodule CodingAgent.Hub.RefusalTest do
   defp schedule_params, do: %{"at" => System.os_time(:second) + 600, "prompt" => "hi"}
   defp subscription_params, do: %{"prompt" => "a payload: {{payload}}"}
 
-  defp check_cases(socket, cases, key, id) do
-    for {op, params} <- cases do
-      k = if is_function(key, 1), do: key.(op), else: key
-      same(socket, op, Map.put(params, k, id), Map.put(params, k, @missing))
-    end
-  end
-
   defp session_key("resume"), do: "id"
   defp session_key(_op), do: "session"
-
-  # Equal error replies (code + text) and the connection stays open.
-  defp same(socket, op, refused, missing) do
-    got = request(socket, op, refused)
-    want = request(socket, op, missing)
-    assert match?(%{"ok" => false, "error" => %{"code" => _, "text" => _}}, got), op
-    assert got == want, "#{op} #{inspect(Map.keys(refused))}: #{inspect([got, want])}"
-  end
 
   defp request(socket, op, params) do
     json = JSON.encode!(%{"type" => "req", "id" => "r", "op" => op, "params" => params})
@@ -257,32 +218,9 @@ defmodule CodingAgent.Hub.RefusalTest do
     Client.res(socket, "r")
   end
 
-  defp user(context, name) do
-    {:ok, %{id: id}} = Hub.add_user(context.hub, name)
-    {:ok, token} = Hub.create_token(context.hub, id, "laptop")
-    {:ok, socket} = Client.upgrade(context.port)
-    hello = Map.put(Client.hello(Client.challenge(socket), token), "token", token_id(token))
-    Client.send_frame(socket, hello)
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    {id, socket}
-  end
-
-  defp token_id(token), do: hd(String.split(token, "."))
-
-  defp create_id(socket, op, params, key) do
-    %{"result" => %{^key => %{"id" => id}}} = Client.request(socket, "c", op, params)
-    id
-  end
-
   defp start(socket) do
     start = %{"cwd" => File.cwd!(), "model" => "fake/echo"}
     %{"result" => %{"session" => id}} = Client.request(socket, "s", "start", start)
-    id
-  end
-
-  defp stopped(socket) do
-    id = start(socket)
-    %{"ok" => true} = Client.request(socket, "s", "stop", %{"session" => id})
     id
   end
 end

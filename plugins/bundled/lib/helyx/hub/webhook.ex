@@ -1,7 +1,7 @@
 defmodule Helyx.Hub.Webhook do
   @moduledoc false
 
-  alias Helyx.Hub.{Params, Rules, Schedules}
+  alias Helyx.Hub.{Params, Schedules}
 
   @pending 16
   @per_hour 60
@@ -24,22 +24,10 @@ defmodule Helyx.Hub.Webhook do
   end
 
   defp verified(row, signature, body, deadline, state) do
-    if signed(row.secret, body, signature) do
-      case grant_holds(row, state) do
-        :ok -> deliver(row, body, deadline, state)
-        :revoked -> {:ok, 404, error("not_found")}
-        {:error, _} -> {:ok, 503, error("failed")}
-      end
-    else
-      {:ok, 404, error("not_found")}
-    end
+    if signed(row.secret, body, signature),
+      do: deliver(row, body, deadline, state),
+      else: {:ok, 404, error("not_found")}
   end
-
-  defp grant_holds(%{owner: owner, token_id: ""}, state),
-    do: Rules.credential(%{user: owner, token: nil}, state)
-
-  defp grant_holds(%{owner: owner, token_id: token}, state),
-    do: Rules.credential(%{user: owner, token: token}, state)
 
   defp deliver(row, body, deadline, %{store: mod, db: db}) do
     prompt = render(row.template, body)
@@ -52,7 +40,6 @@ defmodule Helyx.Hub.Webhook do
       delivery = %{
         id: Schedules.new_id(),
         subscription_id: row.id,
-        owner: row.owner,
         session_id: row.session_id,
         prompt: prompt,
         at: now,
@@ -63,8 +50,7 @@ defmodule Helyx.Hub.Webhook do
         next_try_at: now,
         last_at: nil,
         last_outcome: nil,
-        created_at: now,
-        token_id: row.token_id
+        created_at: now
       }
 
       case mod.put_delivery(db, delivery, @pending, @per_hour, @window_s, now, deadline) do

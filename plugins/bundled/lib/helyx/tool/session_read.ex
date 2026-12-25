@@ -3,8 +3,7 @@ defmodule Helyx.Tool.SessionRead do
   The coordinator tool `session_read`: the transcript of a running session
   that the user of the calling session may read, newest messages first to
   fit, or with a `question` the answer of a child session that reads it,
-  as the agent tool runs a child (`Helyx.Subagent`). The read takes the
-  check of the wire `history` (`Helyx.Hub.authorize/4`). See
+  as the agent tool runs a child (`Helyx.Subagent`). See
   `docs/features/coordinator.md` for the bounds.
   """
 
@@ -52,7 +51,6 @@ defmodule Helyx.Tool.SessionRead do
     with {:ok, args} <- Args.check(args, parameters()),
          :ok <- checked(args["id"]),
          {:ok, env} <- Coordinator.setup(),
-         :ok <- authorized(env, args["id"]),
          {:ok, text} <- read(Coordinator.session(env, args["id"]), budget(args["question"])) do
       answer(env, text, args["question"], cwd)
     else
@@ -67,13 +65,6 @@ defmodule Helyx.Tool.SessionRead do
     if Coordinator.id?(id),
       do: :ok,
       else: {:error, "the id must be a session id"}
-  end
-
-  defp authorized(env, id) do
-    case Helyx.Hub.authorize(env.hub, env.user, "history", %{"session" => id}) do
-      :ok -> :ok
-      {:error, reason} -> {:error, Coordinator.text(reason)}
-    end
   end
 
   defp budget(""), do: Message.max_result_bytes()
@@ -98,6 +89,7 @@ defmodule Helyx.Tool.SessionRead do
          {:ok, resumed} <- Helyx.Store.load_session(Helyx.Core.store(core), id) do
       {:ok, render_body(id, resumed.messages, false, false, budget)}
     else
+      {:error, :not_found} -> {:error, Coordinator.text(:session_not_found)}
       {:error, reason} -> {:error, Coordinator.text(reason)}
       _missing -> {:error, Coordinator.text(:session_not_found)}
     end

@@ -267,7 +267,6 @@ defmodule CodingAgent.Serve do
     case Helyx.Hub.start_link(
            name: @hub_name,
            core: Helyx.Core,
-           default_owner: "owner",
            server_token: token
          ) do
       {:ok, hub} -> authorize(lock, [hub, core], dir, opts, token, tls)

@@ -137,7 +137,7 @@ A fact that a person puts on a thread and that the Hub record stores: `Pinned`, 
 _Avoid_: status, state, flag, label
 
 **Project**:
-A named group of threads in Hub. It holds an id, an owner, a name, and an icon, and no other field. It has no untyped metadata. A product that needs more facts for a project keeps them in its own record.
+A named group of threads in Hub. It holds an id, a name, and an icon, and no other field. It has no untyped metadata. A product that needs more facts for a project keeps them in its own record.
 _Avoid_: workspace, folder, repo
 
 **Workspace**:

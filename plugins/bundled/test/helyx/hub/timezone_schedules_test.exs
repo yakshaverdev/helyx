@@ -12,7 +12,7 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
 
   @moduletag :tmp_dir
   @db Tz.TimeZoneDatabase
-  @row_a %{owner: "annxxxxxxxxx", session_id: "S", prompt: "p", at: 100, every: nil, run: 0}
+  @row_a %{session_id: "S", prompt: "p", at: 100, every: nil, run: 0}
   @row_b %{due_at: 100, next_try_at: 100, last_at: nil, last_outcome: nil, created_at: 1}
 
   defp unix(iso) do
@@ -33,7 +33,7 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
   end
 
   defp schedule_row(id, extra) do
-    base = %{id: id, delivery_id: "d" <> id, subscription_id: nil, token_id: ""}
+    base = %{id: id, delivery_id: "d" <> id, subscription_id: nil}
     @row_a |> Map.merge(@row_b) |> Map.merge(base) |> Map.merge(extra)
   end
 
@@ -130,7 +130,6 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
   test "SQLite persists nullable and local-rule schedule columns", %{tmp_dir: dir} do
     path = Path.join(dir, "hub.db")
     {:ok, db} = SQLite.open(path: path)
-    :ok = SQLite.add_user(db, %{id: "annxxxxxxxxx", name: "ann", created_at: 1}, 64, :infinity)
     :ok = SQLite.put_schedule(db, schedule_row("OLD", %{}), 16, 256, :infinity)
     assert {:ok, %{timezone: nil, local_time: nil, weekdays: nil}} = SQLite.schedule(db, "OLD")
 
@@ -139,33 +138,18 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     assert {:ok, stored} = SQLite.schedule(db, "NEW")
     assert %{timezone: "Asia/Kolkata", local_time: "09:00", weekdays: [1, 5]} = stored
 
-    # Schema enforces (timezone, local_time) pair and NOT NULL token_id on schedules & subscriptions.
+    # Schema enforces (timezone, local_time) pair.
     for bad <- [
           schedule_row("HALF_TZ", %{timezone: "Asia/Kolkata", local_time: nil}),
-          schedule_row("HALF_TM", %{timezone: nil, local_time: "09:00"}),
-          schedule_row("NO_TOK", %{token_id: nil})
+          schedule_row("HALF_TM", %{timezone: nil, local_time: "09:00"})
         ] do
       assert SQLite.put_schedule(db, bad, 16, 256, :infinity) == {:error, :failed}
     end
 
-    bad_sub = %{
-      id: "SUBNO_TOKxxx",
-      owner: "annxxxxxxxxx",
-      session_id: "S",
-      template: "{{payload}}",
-      label: "",
-      secret: "s",
-      created_at: 1,
-      last_at: nil,
-      last_outcome: nil,
-      token_id: nil
-    }
-
-    assert SQLite.put_subscription(db, bad_sub, 16, 256, :infinity) == {:error, :failed}
     :ok = SQLite.close(db)
 
     {:ok, db} = SQLite.open(path: path)
-    assert {:ok, [_, _]} = SQLite.schedules(db, "annxxxxxxxxx", nil)
+    assert {:ok, [_, _]} = SQLite.schedules(db, nil)
     :ok = SQLite.close(db)
   end
 
@@ -185,14 +169,9 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     ]
 
     start_supervised!({Helyx.Core, core_opts}, id: :core)
+    hub = start_supervised!(Supervisor.child_spec({Hub, [name: hub_name, core: core]}, id: :hub))
 
-    hub_spec =
-      Supervisor.child_spec({Hub, [name: hub_name, core: core, default_owner: "owner"]}, id: :hub)
-
-    hub = start_supervised!(hub_spec)
-    {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
-
-    {:ok, target} = Hub.start_session(hub, ann, model: "fake/echo", cwd: dir)
+    {:ok, target} = Hub.start_session(hub, model: "fake/echo", cwd: dir)
     base = %{"id" => target.id, "prompt" => "standup", "local_time" => "09:30"}
     args = Map.merge(base, %{"timezone" => "Asia/Kolkata", "weekdays" => [1, 2, 3, 4, 5]})
 
@@ -203,7 +182,7 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     ]
 
     :ok = Fake.script(core, "coord", Enum.map(calls, &[&1]) ++ [["Done."]])
-    {:ok, session} = Hub.start_session(hub, ann, model: "fake/coord", cwd: dir)
+    {:ok, session} = Hub.start_session(hub, model: "fake/coord", cwd: dir)
     {:ok, _, _} = Session.subscribe(session)
     :ok = Session.prompt(session, "go")
 
@@ -217,7 +196,7 @@ defmodule Helyx.Hub.TimezoneSchedulesTest do
     assert Message.text(refused) =~ "IANA"
     assert Message.text(listed) =~ "09:30 Asia/Kolkata on weekdays 1,2,3,4,5"
 
-    {:ok, [schedule]} = Hub.schedules(hub, ann, target.id)
+    {:ok, [schedule]} = Hub.schedules(hub, target.id)
     assert schedule.timezone == "Asia/Kolkata" and schedule.weekdays == [1, 2, 3, 4, 5]
     dt = local(schedule.at, "Asia/Kolkata")
     assert {dt.hour, dt.minute} == {9, 30} and Date.day_of_week(dt) in 1..5

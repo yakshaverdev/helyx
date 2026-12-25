@@ -112,23 +112,12 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     File.chmod!(data, 0o700)
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
 
-    hub_opts = [core: core, default_owner: "owner", server_token: &token/0, max_live_sessions: 1]
+    hub_opts = [core: core, server_token: &token/0]
     hub = start_supervised!({Hub, hub_opts}, id: :hub)
     ext = [{Product, dir: dir, fail_account: "1"}]
     ws_opts = [core: core, port: 0, authority: Hub.authority(hub), extensions: ext]
     port = WebSocket.port(start_supervised!({WebSocket, ws_opts}))
     %{core: core, hub: hub, port: port, owner: Client.open(port, @token)}
-  end
-
-  defp open_user(hub, port, name) do
-    {:ok, %{id: user}} = Hub.add_user(hub, name)
-    {:ok, token} = Hub.create_token(hub, user, "phone")
-    token_id = hd(String.split(token, "."))
-    {:ok, socket} = Client.upgrade(port)
-    hello = Map.put(Client.hello(Client.challenge(socket), token), "token", token_id)
-    Client.send_frame(socket, hello)
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    {socket, token_id}
   end
 
   test "validates extension registrations, specs, reserved names, and binding facts" do
@@ -263,55 +252,53 @@ defmodule Helyx.Transport.WebSocketExtensionTest do
     deny_opts = [authority: {DenyAuthority, nil}, extensions: [{Product, notify: self()}]]
     denied = open_ws(core, deny_opts)
     assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = req(denied, "crm.ping")
+    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = req(denied, "crm.admin")
     refute_receive :ran
     :gen_tcp.close(denied)
   end
 
-  test "Hub enforces extension access, start hooks, slot release, and revocation", context do
-    %{hub: hub, port: port, owner: owner, core: core} = serve(context)
-    {ann, token_id} = open_user(hub, port, "ann")
+  test "Hub enforces extension access, start hooks, and session existence", context do
+    %{owner: owner, core: core} = serve(context)
     cwd = context.tmp_dir
 
-    assert %{"result" => %{"value" => "1"}} = req(ann, "crm.ping", %{"value" => 1})
+    assert %{"result" => %{"value" => "1"}} = req(owner, "crm.ping", %{"value" => 1})
 
     assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
-             req(ann, "crm.ping", %{"value" => 0})
+             req(owner, "crm.ping", %{"value" => 0})
 
-    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = req(ann, "crm.admin")
     assert %{"ok" => true} = req(owner, "crm.admin")
 
-    # Failing prepare_start returns start_failed and immediately frees ann's only Hub slot.
+    # Failing prepare_start returns start_failed without starting a session.
     assert %{
              "ok" => false,
              "error" => %{"code" => "start_failed", "text" => "account blocked"}
-           } = req(ann, "start", %{"cwd" => cwd, "model" => "fake/echo", "account" => 1})
+           } = req(owner, "start", %{"cwd" => cwd, "model" => "fake/echo", "account" => 1})
 
-    # Same user retries immediately (proving slot release); prepare_start rewrites cwd and reply.
+    # prepare_start rewrites cwd and merges reply fields.
     params = %{"cwd" => File.cwd!(), "model" => "fake/echo", "account" => 7}
-    assert %{"result" => %{"session" => id, "account" => "7"} = reply} = req(ann, "start", params)
+
+    assert %{"result" => %{"session" => id, "account" => "7"} = reply} =
+             req(owner, "start", params)
+
     assert map_size(reply) == 2
     assert [%{id: ^id, cwd: ^cwd}] = Helyx.Sessions.list_live(core)
 
     assert %{"result" => %{"record" => %{"cwd" => ^cwd}}} =
-             req(ann, "hub.records.get", %{"session" => id})
+             req(owner, "hub.records.get", %{"session" => id})
 
     session = %{"session" => id}
+    missing = %{"session" => "AAAAAAAAAAAA"}
 
     for op <- ~w(crm.read crm.write) do
-      assert %{"ok" => true} = req(ann, op, session)
+      assert %{"ok" => true} = req(owner, op, session)
 
       assert %{"ok" => false, "error" => %{"code" => "session_not_found"}} =
-               req(owner, op, session)
+               req(owner, op, missing)
     end
 
-    assert %{"ok" => true} = req(ann, "stop", session)
-    assert %{"ok" => true} = req(ann, "crm.write", session)
+    assert %{"ok" => true} = req(owner, "stop", session)
+    assert %{"ok" => true} = req(owner, "crm.write", session)
     assert Helyx.Sessions.list_live(core) == []
-
-    :ok = Hub.revoke_token(hub, token_id)
-    Client.send_request(ann, "revoked", "crm.ping", %{})
-    assert {:close, 4403} = Client.until_close(ann)
-    :gen_tcp.close(ann)
 
     # Starts without optional extension params also succeed.
     assert %{"result" => %{"session" => _id}} =

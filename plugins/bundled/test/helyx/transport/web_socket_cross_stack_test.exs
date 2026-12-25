@@ -8,7 +8,6 @@ defmodule Helyx.Transport.WebSocketCrossStackTest do
 
   alias Helyx.Hub
   alias Helyx.Provider.Fake
-  alias Helyx.Test.WireClient, as: Client
   alias Helyx.Transport.WebSocket
 
   @moduletag :tmp_dir
@@ -73,7 +72,7 @@ defmodule Helyx.Transport.WebSocketCrossStackTest do
 
     hub =
       start_supervised!(
-        {Hub, core: core, default_owner: "owner", server_token: fn -> @token end},
+        {Hub, core: core, server_token: fn -> @token end},
         id: :hub
       )
 
@@ -87,30 +86,6 @@ defmodule Helyx.Transport.WebSocketCrossStackTest do
       )
 
     %{hub: hub, port: WebSocket.port(ws), store: store}
-  end
-
-  defp req(socket, op, params), do: Client.request(socket, "request", op, params)
-
-  # The Rust client holds only the server token on a local listener, which
-  # makes it the operator. The Hub rule for another user is shown from here.
-  test "the Hub refuses an operator op of the extension to a user who is not the operator",
-       %{hub: hub, port: port, store: store} do
-    {:ok, %{id: user}} = Hub.add_user(hub, "ann")
-    {:ok, token} = Hub.create_token(hub, user, "phone")
-    {:ok, ann} = Client.upgrade(port)
-    hello = Client.hello(Client.challenge(ann), token)
-    Client.send_frame(ann, Map.put(hello, "token", hd(String.split(token, "."))))
-    {:frame, %{"type" => "welcome"}} = Client.recv(ann)
-
-    assert %{"result" => %{"id" => 1, "title" => "milk"}} =
-             req(ann, "todo.add", %{"title" => "milk"})
-
-    assert %{"error" => %{"code" => "forbidden"}} = req(ann, "todo.clear", %{})
-    assert [%{"id" => 1}] = Agent.get(store, & &1)
-
-    owner = Client.open(port, @token)
-    assert %{"ok" => true, "result" => %{}} = req(owner, "todo.clear", %{})
-    assert [] = Agent.get(store, & &1)
   end
 
   # The first build of the Rust crates takes minutes; a later one, seconds.

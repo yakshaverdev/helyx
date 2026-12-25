@@ -8,10 +8,7 @@ defmodule Helyx.Hub.Store.SQLite do
   alias Helyx.Store.Sqlite, as: CoreSqlite
 
   @version Schema.version()
-  @hub_tables ~w(users tokens projects records labels subscriptions peers schedules)
-
-  @users Tables.select_sql(:users)
-  @tokens Tables.select_sql(:tokens)
+  @hub_tables ~w(projects records labels subscriptions peers schedules)
 
   @busy_ms 5_000
 
@@ -131,146 +128,49 @@ defmodule Helyx.Hub.Store.SQLite do
     :ok = Sqlite3.close(db)
   end
 
-  def users(db) do
-    with {:ok, rows} <- all(db, @users <> " ORDER BY name", []) do
-      {:ok, Enum.map(rows, &Tables.row(:users, &1))}
-    end
-  end
-
-  def user(db, user_id) do
-    case one(db, @users <> " WHERE id = ?1", [user_id]) do
-      {:ok, nil} -> {:error, :not_found}
-      {:ok, row} -> {:ok, Tables.row(:users, row)}
-      {:error, _} = error -> error
-    end
-  end
-
-  def add_user(db, %{id: id, name: name, created_at: at}, max, deadline) do
-    sql = "SELECT count(*), count(*) FILTER (WHERE name = ?1) FROM users"
-
-    transaction(db, deadline, fn ->
-      with {:ok, [count, taken]} <- one(db, sql, [name]),
-           do: insert_user(db, [id, name, at], count >= max, taken > 0)
-    end)
-  end
-
-  defp insert_user(_db, _row, true = _full, _taken), do: {:error, :too_many_users}
-  defp insert_user(_db, _row, false, true = _taken), do: {:error, :name_taken}
-
-  defp insert_user(db, row, false, false), do: run(db, Tables.insert(:users), row)
-
-  def remove_user(db, user_id, default_owner, deadline),
-    do: transaction(db, deadline, fn -> do_remove_user(db, user_id, default_owner) end)
-
-  defp do_remove_user(db, user_id, default_owner) do
-    with :ok <- Records.reassign_owner(db, user_id, default_owner),
-         :ok <- run(db, "DELETE FROM users WHERE id = ?1", [user_id]),
-         {:ok, n} <- Sqlite3.changes(db.db) do
-      if n > 0, do: :ok, else: {:error, :not_found}
-    end
-  end
-
-  # Marks `default_owner_id`, installs the `sessions` insert trigger, and backfills any
-  # pre-existing sessions so `records` stays strictly 1:1 with Core's `sessions` table.
-  def sync_sessions(db, default_owner_id) do
+  # Installs the `sessions` insert trigger and backfills pre-existing sessions so `records`
+  # stays strictly 1:1 with Core's `sessions` table.
+  def sync_sessions(db) do
     transaction(db, :infinity, fn ->
-      with :ok <-
-             run(db, "UPDATE users SET is_default = 0 WHERE is_default = 1 AND id != ?1", [
-               default_owner_id
-             ]),
-           :ok <-
-             run(db, "UPDATE users SET is_default = 1 WHERE id = ?1 AND is_default != 1", [
-               default_owner_id
-             ]),
-           :ok <- exec(db, Schema.session_trigger_sql()) do
+      with :ok <- exec(db, Schema.session_trigger_sql()) do
         run(
           db,
-          "INSERT OR IGNORE INTO records (session_id, owner, updated_at) " <>
-            "SELECT s.id, ?1, s.created_at FROM sessions s " <>
+          "INSERT OR IGNORE INTO records (session_id, updated_at) " <>
+            "SELECT s.id, s.created_at FROM sessions s " <>
             "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.session_id = s.id)",
-          [default_owner_id]
+          []
         )
       end
     end)
   end
 
-  def token(db, token_id) do
-    case one(db, @tokens <> " WHERE id = ?1", [token_id]) do
-      {:ok, nil} -> {:error, :not_found}
-      {:ok, row} -> {:ok, Tables.row(:tokens, row)}
-      {:error, _} = error -> error
-    end
-  end
-
-  def tokens(db, user_id) do
-    sql = @tokens <> " WHERE user_id = ?1 ORDER BY created_at, rowid"
-
-    with {:ok, rows} <- all(db, sql, [user_id]) do
-      {:ok, Enum.map(rows, &Map.delete(Tables.row(:tokens, &1), :key))}
-    end
-  end
-
-  def add_token(db, token, max, deadline) do
-    sql =
-      "SELECT (SELECT count(*) FROM users WHERE id = ?1), " <>
-        "(SELECT count(*) FROM tokens WHERE user_id = ?1)"
-
-    transaction(db, deadline, fn ->
-      with {:ok, [user, count]} <- one(db, sql, [token.user_id]),
-           do: checked_token(db, token, user > 0, count >= max)
-    end)
-  end
-
-  defp checked_token(_db, _token, false = _user?, _full), do: {:error, :unknown_user}
-  defp checked_token(_db, _token, true, true = _full), do: {:error, :too_many_tokens}
-  defp checked_token(db, token, true, false), do: insert_token(db, token)
-
-  defp insert_token(db, t),
-    do: run(db, Tables.insert(:tokens), [t.id, t.user_id, t.name, {:blob, t.key}, t.created_at])
-
-  def revoke_token(db, :any, token_id, deadline),
-    do: delete(db, deadline, "DELETE FROM tokens WHERE id = ?1", [token_id])
-
-  def revoke_token(db, user_id, token_id, deadline),
-    do:
-      delete(db, deadline, "DELETE FROM tokens WHERE id = ?1 AND user_id = ?2", [
-        token_id,
-        user_id
-      ])
-
   defdelegate record(db, session_id), to: Records
-  defdelegate access(db, session_id), to: Records
-  defdelegate records(db, session_ids), to: Records
-  defdelegate search_scope(db, user, default_owner?), to: Records
-  defdelegate count_records(db, owner), to: Records
-  defdelegate put_record(db, session_id, owner, thread_of, max, deadline), to: Records
+  defdelegate exists?(db, session_id), to: Records
+  defdelegate set_thread_of(db, session_id, thread_of, deadline), to: Records
   defdelegate labels(db, session_ids), to: Records
   defdelegate update_record(db, session_id, changes, deadline), to: Records
   defdelegate organize_record(db, session_id, changes, deadline), to: Records
   defdelegate reset_read_seq(db, session_id, deadline), to: Records
-  defdelegate delete_record(db, session_id, default_owner, deadline), to: Records
-  defdelegate search(db, user, filters, excluded \\ []), to: Records
-  defdelegate projects(db, owner), to: Projects
-  defdelegate project(db, owner, project_id), to: Projects
+  defdelegate delete_record(db, session_id, deadline), to: Records
+  defdelegate search(db, filters), to: Records
+  defdelegate owned(db, limit), to: Records
+  defdelegate rows(db, session_ids), to: Records
+  defdelegate projects(db), to: Projects
+  defdelegate project(db, project_id), to: Projects
   defdelegate put_project(db, project, max, deadline), to: Projects
-  defdelegate update_project(db, owner, project_id, changes, deadline), to: Projects
-  defdelegate delete_project(db, owner, project_id, deadline), to: Projects
-  defdelegate saved(db, user, cwd, cursor, limit, excluded \\ []), to: Records
-  defdelegate newest(db, owner, cwd, excluded \\ []), to: Records
-  defdelegate hub_records?(db, owner), to: Records
-  defdelegate owned(db, owner, limit, excluded \\ []), to: Records
-  defdelegate rows(db, session_ids, excluded \\ []), to: Records
-  defdelegate schedules(db, owner, session_id), to: Schedules
+  defdelegate update_project(db, project_id, changes, deadline), to: Projects
+  defdelegate delete_project(db, project_id, deadline), to: Projects
+  defdelegate schedules(db, session_id), to: Schedules
   defdelegate schedule(db, id), to: Schedules
-  defdelegate put_schedule(db, schedule, per_session, per_user, deadline), to: Schedules
-  defdelegate delete_schedule(db, owner, id, deadline), to: Schedules
+  defdelegate put_schedule(db, schedule, per_session, max_total, deadline), to: Schedules
+  defdelegate delete_schedule(db, id, deadline), to: Schedules
   defdelegate due(db, now, limit), to: Schedules
   defdelegate update_schedule(db, id, expect, changes, deadline), to: Schedules
   defdelegate put_delivery(db, row, per_pending, per_hour, window_s, now, deadline), to: Schedules
-  defdelegate put_subscription(db, row, per_session, per_user, deadline), to: Subscriptions
-  defdelegate subscriptions(db, owner, session_id), to: Subscriptions
+  defdelegate put_subscription(db, row, per_session, max_total, deadline), to: Subscriptions
+  defdelegate subscriptions(db, session_id), to: Subscriptions
   defdelegate subscription(db, id), to: Subscriptions
-  defdelegate delete_subscription(db, owner, id, deadline), to: Subscriptions
+  defdelegate delete_subscription(db, id, deadline), to: Subscriptions
   defdelegate subscription_sent(db, id, at, outcome, deadline), to: Subscriptions
 
   def peers(db) do

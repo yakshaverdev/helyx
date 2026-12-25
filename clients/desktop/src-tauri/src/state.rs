@@ -144,7 +144,6 @@ impl ProviderView {
 #[serde(rename_all = "camelCase")]
 pub struct RecordView {
     pub session: String,
-    pub owner: String,
     pub project: Option<String>,
     pub title: String,
     pub labels: Vec<String>,
@@ -185,7 +184,6 @@ impl From<&Record> for RecordView {
     fn from(record: &Record) -> RecordView {
         RecordView {
             session: record.session.clone(),
-            owner: record.owner.name.clone(),
             project: record.project.clone(),
             title: record.title.clone(),
             labels: record.labels.clone(),

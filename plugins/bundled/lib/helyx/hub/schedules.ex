@@ -1,22 +1,15 @@
 defmodule Helyx.Hub.Schedules do
   @moduledoc false
 
-  alias Helyx.Hub.Rules
-
   @per_session 16
-  @per_user 256
+  @max_total 256
   @tz_db Tz.TimeZoneDatabase
   @max_timezone_bytes 64
 
-  def handle({:schedule_create, auth, session_id, fields}, deadline, state) do
-    %{store: mod, db: db} = state
-
-    with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, state),
-         :ok <- Rules.allowed(:write, access, auth.user) do
+  def handle({:schedule_create, session_id, fields}, deadline, %{store: mod, db: db}) do
+    with :ok <- session_exists(mod, db, session_id) do
       row = %{
         id: new_id(),
-        owner: auth.user,
         session_id: session_id,
         prompt: fields.prompt,
         at: fields.at,
@@ -31,33 +24,31 @@ defmodule Helyx.Hub.Schedules do
         last_at: nil,
         last_outcome: nil,
         created_at: System.os_time(:second),
-        subscription_id: nil,
-        token_id: auth.token || ""
+        subscription_id: nil
       }
 
-      with :ok <- mod.put_schedule(db, row, @per_session, @per_user, deadline), do: {:ok, row}
+      with :ok <- mod.put_schedule(db, row, @per_session, @max_total, deadline), do: {:ok, row}
     end
   end
 
-  def handle({:schedule_list, auth, nil}, _deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state), do: mod.schedules(db, auth.user, nil)
+  def handle({:schedule_list, nil}, _deadline, %{store: mod, db: db}), do: mod.schedules(db, nil)
+
+  def handle({:schedule_list, session_id}, _deadline, %{store: mod, db: db}) do
+    with :ok <- session_exists(mod, db, session_id), do: mod.schedules(db, session_id)
   end
 
-  def handle({:schedule_list, auth, session_id}, _deadline, state) do
-    %{store: mod, db: db} = state
-
-    with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, state),
-         :ok <- Rules.allowed(:read, access, auth.user),
-         do: mod.schedules(db, auth.user, session_id)
+  def handle({:schedule_delete, id}, deadline, %{store: mod, db: db}) do
+    case mod.delete_schedule(db, id, deadline) do
+      {:error, :not_found} -> {:error, :unknown_schedule}
+      other -> other
+    end
   end
 
-  def handle({:schedule_delete, auth, id}, deadline, %{store: mod, db: db} = state) do
-    with :ok <- Rules.credential(auth, state) do
-      case mod.delete_schedule(db, auth.user, id, deadline) do
-        {:error, :not_found} -> {:error, :unknown_schedule}
-        other -> other
-      end
+  defp session_exists(mod, db, session_id) do
+    case mod.exists?(db, session_id) do
+      {:ok, true} -> :ok
+      {:ok, false} -> {:error, :session_not_found}
+      error -> error
     end
   end
 

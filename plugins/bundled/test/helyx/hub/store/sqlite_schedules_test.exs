@@ -11,41 +11,36 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
     run: 0,
     last_at: nil,
     last_outcome: nil,
-    created_at: 1,
-    token_id: ""
+    created_at: 1
   }
   @sub_base %{
     session_id: "S",
     template: "{{payload}}",
     label: "",
     secret: "s",
-    created_at: 1,
-    token_id: ""
+    created_at: 1
   }
 
-  defp uid(name), do: name <> String.duplicate("x", 12 - byte_size(name))
-  defp user(name), do: %{id: uid(name), name: name, created_at: 1}
-
-  defp schedule(id, owner, session, at \\ 100, extra \\ %{}) do
-    base = %{id: id, owner: uid(owner), session_id: session, delivery_id: "d" <> id}
+  defp schedule(id, session, at \\ 100, extra \\ %{}) do
+    base = %{id: id, session_id: session, delivery_id: "d" <> id}
     times = %{at: at, due_at: at, next_try_at: at, subscription_id: nil}
     @sched_base |> Map.merge(base) |> Map.merge(times) |> Map.merge(extra)
   end
 
   defp put_sub(db, id) do
-    sub = Map.merge(@sub_base, %{id: id, owner: uid("a"), last_at: nil, last_outcome: nil})
+    sub = Map.merge(@sub_base, %{id: id, last_at: nil, last_outcome: nil})
     SQLite.put_subscription(db, sub, 16, 256, :infinity)
   end
 
-  defp put_sched(db, row, {per_session, per_user} \\ {16, 256}),
-    do: SQLite.put_schedule(db, row, per_session, per_user, :infinity)
+  defp put_sched(db, row, {per_session, max_total} \\ {16, 256}),
+    do: SQLite.put_schedule(db, row, per_session, max_total, :infinity)
 
   defp update_sched(db, id, expect, changes),
     do: SQLite.update_schedule(db, id, expect, changes, :infinity)
 
   defp put_deliv(db, id, sub, at, rate \\ 60) do
     extra = %{subscription_id: sub, delivery_id: "x" <> id, created_at: at}
-    SQLite.put_delivery(db, schedule(id, "a", "S", at, extra), 16, rate, 3_600, at, :infinity)
+    SQLite.put_delivery(db, schedule(id, "S", at, extra), 16, rate, 3_600, at, :infinity)
   end
 
   defp end_row(db, id, outcome \\ "delivered") do
@@ -63,55 +58,36 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
     {:ok, cdb, cstmts} = Helyx.Store.Sqlite.open_and_prepare(path)
     :ok = Helyx.Store.Sqlite.release_and_close(cdb, cstmts)
     {:ok, db} = SQLite.open(path: path)
-    :ok = SQLite.add_user(db, user("a"), 64, :infinity)
-    :ok = SQLite.add_user(db, user("b"), 64, :infinity)
     on_exit(fn -> SQLite.close(db) end)
     %{db: db}
   end
 
-  test "put_schedule enforces session and user caps atomically", %{db: db} do
-    :ok = put_sched(db, schedule("s1", "a", "S1"), {2, 3})
-    :ok = put_sched(db, schedule("s2", "a", "S1"), {2, 3})
-    assert put_sched(db, schedule("s3", "a", "S1"), {2, 3}) == {:error, :too_many_schedules}
+  test "put_schedule enforces per-session and total caps atomically", %{db: db} do
+    :ok = put_sched(db, schedule("s1", "S1"), {2, 3})
+    :ok = put_sched(db, schedule("s2", "S1"), {2, 3})
+    assert put_sched(db, schedule("s3", "S1"), {2, 3}) == {:error, :too_many_schedules}
 
-    :ok = put_sched(db, schedule("s3", "a", "S2"), {2, 3})
-    assert put_sched(db, schedule("s4", "a", "S3"), {2, 3}) == {:error, :too_many_schedules}
+    :ok = put_sched(db, schedule("s3", "S2"), {2, 3})
+    assert put_sched(db, schedule("s4", "S3"), {2, 3}) == {:error, :too_many_schedules}
 
-    # Another user's rows count toward the session cap, not their own user cap.
-    assert put_sched(db, schedule("s4", "b", "S1"), {2, 3}) == {:error, :too_many_schedules}
-    :ok = put_sched(db, schedule("s4", "b", "S3"), {2, 3})
-
-    assert {:ok, [%{id: "s1"}, %{id: "s2"}, %{id: "s3"}]} = SQLite.schedules(db, uid("a"), nil)
-    assert {:ok, [%{id: "s3"}]} = SQLite.schedules(db, uid("a"), "S2")
-    assert {:ok, []} = SQLite.schedules(db, uid("b"), "S1")
+    assert {:ok, [%{id: "s1"}, %{id: "s2"}, %{id: "s3"}]} = SQLite.schedules(db, nil)
+    assert {:ok, [%{id: "s3"}]} = SQLite.schedules(db, "S2")
+    assert {:ok, []} = SQLite.schedules(db, "S3")
   end
 
-  test "an ended row counts for its own owner but not another user's session cap", %{db: db} do
-    :ok = put_sched(db, schedule("s1", "a", "S1"), {1, 3})
-    assert put_sched(db, schedule("s2", "b", "S1"), {1, 3}) == {:error, :too_many_schedules}
-
-    :ok = end_row(db, "s1", "refused")
-    :ok = put_sched(db, schedule("s2", "b", "S1"), {1, 3})
-    assert put_sched(db, schedule("s3", "a", "S1"), {1, 3}) == {:error, :too_many_schedules}
-  end
-
-  test "delete_schedule is owner-scoped and remove_user cascades", %{db: db} do
-    :ok = put_sched(db, schedule("s1", "a", "S1"))
-    assert SQLite.delete_schedule(db, uid("b"), "s1", :infinity) == {:error, :not_found}
+  test "delete_schedule removes a schedule and ignores missing", %{db: db} do
+    :ok = put_sched(db, schedule("s1", "S1"))
     assert {:ok, %{id: "s1"}} = SQLite.schedule(db, "s1")
-    assert SQLite.delete_schedule(db, uid("a"), "s1", :infinity) == :ok
+    assert SQLite.delete_schedule(db, "s1", :infinity) == :ok
+    assert SQLite.delete_schedule(db, "s1", :infinity) == {:error, :not_found}
     assert SQLite.schedule(db, "s1") == {:error, :not_found}
-
-    :ok = put_sched(db, schedule("s2", "a", "S1"))
-    :ok = SQLite.remove_user(db, uid("a"), uid("b"), :infinity)
-    assert SQLite.schedule(db, "s2") == {:error, :not_found}
   end
 
   test "due returns oldest rows up to now within limit and skips nil next_try_at", %{db: db} do
     for {id, at} <- [{"s1", 30}, {"s2", 10}, {"s3", 20}, {"s4", 41}],
-        do: :ok = put_sched(db, schedule(id, "a", "S" <> id, at))
+        do: :ok = put_sched(db, schedule(id, "S" <> id, at))
 
-    :ok = put_sched(db, schedule("s5", "a", "S5", 100, %{next_try_at: nil}))
+    :ok = put_sched(db, schedule("s5", "S5", 100, %{next_try_at: nil}))
     assert {:ok, [%{id: "s2"}, %{id: "s3"}, %{id: "s1"}]} = SQLite.due(db, 40, 64)
     assert {:ok, [%{id: "s2"}, %{id: "s3"}]} = SQLite.due(db, 40, 2)
     assert {:ok, []} = SQLite.due(db, 9, 64)
@@ -119,7 +95,7 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
 
   test "update_schedule checks expected values including nil and returns stale or timeout",
        %{db: db} do
-    :ok = put_sched(db, schedule("s1", "a", "S1"))
+    :ok = put_sched(db, schedule("s1", "S1"))
     assert update_sched(db, "s1", %{run: 1}, %{next_try_at: 7}) == {:error, :stale}
     assert update_sched(db, "s1", %{run: 0, last_at: nil}, %{next_try_at: 7}) == :ok
     assert {:ok, %{next_try_at: 7}} = SQLite.schedule(db, "s1")
@@ -160,15 +136,10 @@ defmodule Helyx.Hub.Store.SQLiteSchedulesTest do
     assert count(db, "SELECT count(*) FROM schedules WHERE subscription_id = 'sub1'") == 1
 
     :ok = put_sub(db, "sub2")
-
-    for id <- ["r1", "r2"] do
-      :ok = put_deliv(db, id, "sub2", 1_000, 2)
-      :ok = end_row(db, id)
-    end
-
-    assert put_deliv(db, "r3", "sub2", 1_000, 2) == {:error, :rate_limited}
-    :ok = put_deliv(db, "r4", "sub2", 4_601, 2)
-    :ok = put_deliv(db, "r5", "sub2", 4_601, 2)
-    assert put_deliv(db, "r6", "sub2", 4_601, 2) == {:error, :rate_limited}
+    for n <- 1..3, do: :ok = put_deliv(db, "r#{n}", "sub2", 10_000, 3)
+    assert put_deliv(db, "r4", "sub2", 10_000, 3) == {:error, :rate_limited}
+    :ok = end_row(db, "r1")
+    assert put_deliv(db, "r4", "sub2", 13_599, 3) == {:error, :rate_limited}
+    :ok = put_deliv(db, "r4", "sub2", 13_600, 3)
   end
 end

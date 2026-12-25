@@ -12,13 +12,12 @@ defmodule Helyx.Hub.RecordFeed do
   @doc "The most records of one reply: the page and the live records beside it."
   def max_reply, do: page() + max_live()
 
-  def init(state),
-    do: Map.merge(state, %{records: %{}, asks: %{}, ends: %{}})
+  def init(state), do: Map.merge(state, %{records: %{}, asks: %{}, ends: %{}})
 
-  def subscribe(state, user, pid) when is_pid(pid) do
+  def subscribe(state, pid) when is_pid(pid) do
     if map_size(state.records) < max_subscribers() do
       ref = Process.monitor(pid)
-      sub = %{pid: pid, user: user, pending: %{}, dropped: false}
+      sub = %{pid: pid, pending: %{}, dropped: false}
       {:ok, %{state | records: Map.put(state.records, ref, sub)}}
     else
       {:error, :busy}
@@ -27,17 +26,11 @@ defmodule Helyx.Hub.RecordFeed do
 
   def down(state, ref), do: %{state | records: Map.delete(state.records, ref)}
 
-  # Exclude in-flight non-default starts and append any live records cut by the page limit.
-  def list(%{store: mod, db: db} = state, user) do
-    excluded = Live.pending_ids(state)
-
-    with {:ok, newest} <- mod.owned(db, user, page() + 1, excluded),
-         {:ok, live} <- mod.rows(db, Live.ids(state), excluded) do
-      live_rows =
-        live
-        |> Enum.filter(&(&1.owner == user))
-        |> Enum.uniq_by(& &1.session_id)
-
+  # Append any live records cut by the page limit.
+  def list(%{store: mod, db: db} = state) do
+    with {:ok, newest} <- mod.owned(db, page() + 1),
+         {:ok, live} <- mod.rows(db, Live.ids(state)) do
+      live_rows = Enum.uniq_by(live, & &1.session_id)
       live_ids = MapSet.new(live_rows, & &1.session_id)
 
       rows =
@@ -54,7 +47,7 @@ defmodule Helyx.Hub.RecordFeed do
             not MapSet.member?(prefix_ids, row.session_id)
         end)
 
-      with {:ok, views} <- Records.views(prefix ++ extras, user, state) do
+      with {:ok, views} <- Records.views(prefix ++ extras, state) do
         {:ok, Enum.map(views, &Records.wire/1), length(newest) > page()}
       end
     end
@@ -66,26 +59,10 @@ defmodule Helyx.Hub.RecordFeed do
     end)
   end
 
-  def owner(%{records: records}, _session_id) when map_size(records) == 0, do: nil
-
-  def owner(state, session_id) do
-    case state.store.access(state.db, session_id) do
-      {:ok, %{owner: owner}} -> owner
-      _missing_or_failed -> nil
-    end
-  end
-
-  def flush_pending(state, nil), do: state
-  def flush_pending(state, session_id), do: changed(state, session_id, "new")
-
   def changed(%{records: records} = state, _session_id, _kind) when map_size(records) == 0,
     do: state
 
   def changed(state, session_id, kind) do
-    if Live.pending?(state, session_id), do: state, else: push_changed(state, session_id, kind)
-  end
-
-  defp push_changed(state, session_id, kind) do
     case state.store.record(state.db, session_id) do
       {:ok, row} -> push_view(state, row, kind)
       {:error, :not_found} -> state
@@ -94,60 +71,31 @@ defmodule Helyx.Hub.RecordFeed do
   end
 
   defp push_view(state, row, kind) do
-    case Records.view(row, row.owner, state) do
-      {:ok, view} -> send_row(state, row.owner, change(kind, view))
+    case Records.view(row, state) do
+      {:ok, view} -> send_row(state, change(kind, view))
       _failed -> failed(state)
     end
   end
 
-  def moved(%{records: records} = state, _session_id, _prior_owner) when map_size(records) == 0,
-    do: state
+  def removed(%{records: records} = state, _session_id) when map_size(records) == 0, do: state
+  def removed(state, session_id), do: send_row(state, change("removed", session_id))
 
-  def moved(state, session_id, prior_owner) do
-    with {:ok, row} <- state.store.record(state.db, session_id),
-         {:ok, view} <- Records.view(row, row.owner, state) do
-      state = send_row(state, row.owner, change("changed", view))
+  def refresh(%{records: records} = state) when map_size(records) == 0, do: state
 
-      if prior_owner != nil and prior_owner != row.owner,
-        do: send_row(state, prior_owner, change("removed", row.session_id)),
-        else: state
-    else
-      _missing_or_failed -> failed(state)
-    end
-  end
-
-  def removed(%{records: records} = state, _session_id, _owner) when map_size(records) == 0,
-    do: state
-
-  def removed(state, _session_id, nil), do: state
-
-  def removed(state, session_id, owner),
-    do: send_row(state, owner, change("removed", session_id))
-
-  def refresh(%{records: records} = state, _user) when map_size(records) == 0, do: state
-
-  def refresh(state, user) do
-    case list(state, user) do
+  def refresh(state) do
+    case list(state) do
       {:ok, views, more} ->
-        Enum.reduce(state.records, state, fn
-          {ref, %{user: ^user}}, state -> send_full(state, ref, views, more)
-          {_ref, _other}, state -> state
+        Enum.reduce(state.records, state, fn {ref, _sub}, state ->
+          send_full(state, ref, views, more)
         end)
 
       _failed ->
-        failed_for(state, user)
+        failed(state)
     end
   end
 
   def failed(state) do
     Enum.reduce(state.records, state, fn {ref, _sub}, state -> drop(state, ref) end)
-  end
-
-  defp failed_for(state, user) do
-    Enum.reduce(state.records, state, fn
-      {ref, %{user: ^user}}, state -> drop(state, ref)
-      {_ref, _other}, state -> state
-    end)
   end
 
   def ask(state, session_id, ask_id) do
@@ -176,9 +124,7 @@ defmodule Helyx.Hub.RecordFeed do
   end
 
   defp resend_full(state, ref) do
-    sub = Map.fetch!(state.records, ref)
-
-    case list(state, sub.user) do
+    case list(state) do
       {:ok, views, more} -> send_full(state, ref, views, more)
       _failed -> state
     end
@@ -209,7 +155,7 @@ defmodule Helyx.Hub.RecordFeed do
   end
 
   defp flush_change(state, ref, sub, session_id) do
-    case current(state, session_id, sub.user) do
+    case current_row(state, session_id) do
       {:ok, change} ->
         send(sub.pid, {:record_change, change})
         state
@@ -219,23 +165,16 @@ defmodule Helyx.Hub.RecordFeed do
     end
   end
 
-  defp current(state, session_id, user) do
-    if Live.pending?(state, session_id),
-      do: {:ok, change("removed", session_id)},
-      else: current_row(state, session_id, user)
-  end
-
-  defp current_row(state, session_id, user) do
+  defp current_row(state, session_id) do
     case state.store.record(state.db, session_id) do
-      {:ok, %{owner: ^user} = row} -> current_view(row, user, state)
-      {:ok, _other} -> {:ok, change("removed", session_id)}
+      {:ok, row} -> current_view(row, state)
       {:error, :not_found} -> {:ok, change("removed", session_id)}
       _failed -> :error
     end
   end
 
-  defp current_view(row, user, state) do
-    case Records.view(row, user, state) do
+  defp current_view(row, state) do
+    case Records.view(row, state) do
       {:ok, view} -> {:ok, change("changed", view)}
       _failed -> :error
     end
@@ -244,12 +183,11 @@ defmodule Helyx.Hub.RecordFeed do
   defp change("removed", session_id), do: %{"kind" => "removed", "session" => session_id}
   defp change(kind, view), do: %{"kind" => kind, "record" => Records.wire(view)}
 
-  defp send_row(state, user, change) do
+  defp send_row(state, change) do
     id = change_id(change)
 
-    Enum.reduce(state.records, state, fn
-      {ref, %{user: ^user}}, state -> send_change(state, ref, id, change)
-      {_ref, _other}, state -> state
+    Enum.reduce(state.records, state, fn {ref, _sub}, state ->
+      send_change(state, ref, id, change)
     end)
   end
 

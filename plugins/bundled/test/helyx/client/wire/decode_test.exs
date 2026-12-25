@@ -226,10 +226,8 @@ defmodule Helyx.Client.Wire.DecodeTest do
           {"steer", :queue_full},
           {"answer", :not_waiting},
           {"steer", :forbidden},
-          {"steer", :too_many_records},
           {"steer", :too_many_projects},
           {"steer", :unknown_project},
-          {"steer", :unknown_token},
           {"steer", :too_many_schedules},
           {"steer", :unknown_schedule}
         ] do

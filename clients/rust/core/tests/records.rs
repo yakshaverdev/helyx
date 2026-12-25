@@ -158,14 +158,9 @@ fn folds() {
 fn record(session: &str, status: Status, active_at: u64) -> Record {
     Record {
         session: session.into(),
-        owner: records::User {
-            id: "u1".into(),
-            name: "ada".into(),
-        },
         project: None,
         title: String::new(),
         labels: vec![],
-        visibility: records::Visibility::Private,
         archived: false,
         created_at: 1,
         updated_at: 1,

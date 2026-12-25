@@ -2,7 +2,7 @@ defmodule Helyx.Tool.Schedule do
   @moduledoc """
   The coordinator tool `schedule`: a Hub wake-up that sends a prompt to a
   session that the user of the calling session owns, at a time, once or
-  each period (`Helyx.Hub.schedule/3`, `docs/features/hub.md`, decisions
+  each period (`Helyx.Hub.schedule/2`, `docs/features/hub.md`, decisions
   11 and 12). The Hub caps hold: 16 schedules of a session, 256 of a user.
   See `docs/features/coordinator.md`.
   """
@@ -71,7 +71,7 @@ defmodule Helyx.Tool.Schedule do
          true <- Coordinator.id?(args["id"]) || {:error, "the id must be a session id"},
          {:ok, env} <- Coordinator.setup(),
          {:ok, schedule} <-
-           made(Helyx.Hub.schedule(env.hub, env.user, params(args), token: env.token)) do
+           made(Helyx.Hub.schedule(env.hub, params(args))) do
       {:ok,
        "schedule #{schedule.id}: session #{schedule.session} at #{schedule.at}#{period(schedule)}"}
     else

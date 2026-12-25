@@ -5,7 +5,8 @@ defmodule Helyx.Tool.SessionCreate do
   mode of the product, and sends it a first prompt. The session is not a
   child: it has no parent link in Core, and its record names the calling
   session as a thread (`docs/features/coordinator.md`). It outlives the
-  call. The start goes through `Helyx.Hub.start_session/3`, so the caps of
+  call. The start goes through `Helyx.Hub.start_session/2`, so the session
+  record and thread link are written before returning. See `docs/features/coordinator.md`.
   the user hold.
 
   The optional `worktree` argument starts the session in a new git worktree
@@ -99,7 +100,7 @@ defmodule Helyx.Tool.SessionCreate do
   end
 
   defp start(env, start_opts) do
-    # Run `Hub.start_session/3` unlinked so aborting this tool call cannot leave an unrecorded session.
+    # Run `Hub.start_session/2` unlinked so aborting this tool call cannot leave an unrecorded session.
     task =
       Task.Supervisor.async_nolink(Helyx.Core.task_supervisor(env.core), fn ->
         Coordinator.start_session(env, start_opts)
@@ -123,12 +124,10 @@ defmodule Helyx.Tool.SessionCreate do
   defp sent(_env, _session, "", started, _worktree), do: {:ok, started <> "."}
 
   defp sent(env, session, prompt, started, worktree) do
-    params = %{"session" => session.id, "text" => prompt}
+    case Session.prompt(session, prompt, Coordinator.send_opts(env)) do
+      :ok ->
+        {:ok, started <> ", and it got the prompt."}
 
-    with :ok <- Helyx.Hub.authorize(env.hub, env.user, "prompt", params, token: env.token),
-         :ok <- Session.prompt(session, prompt, Coordinator.send_opts(env)) do
-      {:ok, started <> ", and it got the prompt."}
-    else
       {:error, reason} ->
         _ = Helyx.Sessions.stop(session)
 

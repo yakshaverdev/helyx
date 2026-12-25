@@ -1,6 +1,8 @@
 # Helyx.Hub
 
-Ticket #868, part of #853. The decisions of ADR 0010 (`docs/adr/0010-hub.md`) hold; this doc gives the codec, the schema, the rules, and the bounds that it leaves to the feature doc (ADR 0010, Consequences, item 1). Tickets #869 (Hub, users, records, the authority of the transport, the store) and #870 (schedules and wake-ups) build from it.
+> **Single-owner simplification (#1138):** Multi-user accounts (`users`), per-user tokens (`tokens`, `hub.tokens.*`, `hub.me`), session `visibility`, `mine`, and per-user live/record caps were removed in #1138. `Helyx.Hub` is single-owner: loopback connections authenticate with `:server_token`, paired public clients authenticate with Ed25519 keys, and `hello` frames with non-nil `token` fail closed with `4401` (multi-tenant products supply their own `Helyx.Transport.WebSocket.Authority`). Hub schema version is `_helyx_meta` `('hub', 3)`.
+
+Ticket #868, part of #853. The decisions of ADR 0010 (`docs/adr/0010-hub.md`) hold as revised by ADR 0016 and #1138; this doc gives the codec, schema, rules, and bounds.
 
 ## Goal
 
@@ -14,13 +16,11 @@ User stories:
 
 ### Decisions
 
-1. **Users.** A user is a row of the store: an id that Hub makes (12 characters, the base64url of 9 random bytes, the shape of a session id), and a name of 1 to 64 bytes of UTF-8 with no control character, unique in the Hub. A Hub holds at most 64 users. Users are made and removed with the Elixir API of Hub (`Helyx.Hub.add_user/2`, `remove_user/2`), which a product puts behind its own command; the wire has no operation that makes a user. Reason: the wire carries no secret (decision 2), and a user with no token cannot connect, so the step that makes a user is the step that shows its first token, on the terminal of the operator. One user is the **default owner** of the Hub: the option `:default_owner` names it, and Hub makes it at its start when the store does not hold it. The default owner cannot be removed. Every user of a Hub runs tools as the OS user of the server: Hub separates records and access, not folders or processes. The isolation of one user from another is executor assignment (ADR 0010 §2, after #856), out of scope here.
+1. **Single-owner model (superseded multi-user accounts in #1138).** `Helyx.Hub` is single-owner: there are no `users` or `tokens` tables, no `:default_owner` or `:max_live_sessions` options, and no `owner` or `visibility` fields on records. Multi-tenant products that need separate user accounts implement their own `Helyx.Transport.WebSocket.Authority`.
 
-2. **Credentials: tokens first.** A token is the text `<token id>.<secret>`: the token id is 12 characters, the base64url of 9 random bytes, and the secret 43 characters, the base64url of 32 random bytes, with no padding; 56 characters in all. `Helyx.Hub.create_token/3` makes one for a user and returns its text once; the store keeps the token id, the user, a name of 1 to 64 bytes of UTF-8, the time it was made, and the key, `SHA-256(token text)`, never the text. A user holds at most 16 tokens. A user lists the ids and names of its tokens and revokes one over the wire (`hub.tokens.list`, `hub.tokens.revoke`); no frame makes a token or carries its text. Reason: the rule of ADR 0008, revision of 2026-10-18, holds for every credential of a user (ADR 0010 §3). The key in the store gives the access that the token gives: the store file has mode 0600 in a folder that its group and other users cannot write (decision 9), the trust boundary of the session files. OIDC comes later, when a deployment needs it (ADR 0010, Consequences, item 5).
+2. **Authentication in `hello`.** Loopback connections authenticate with `token: nil` and the proof of `:server_token` (the base64 of HMAC-SHA256 with `SHA-256(server_token)` over the 32-byte nonce, compared in constant time), receiving the `:owner` credential. A `hello` with a non-null `token` closes with `4401` on both loopback and public listeners (`hello.token` stays in the wire frame for custom product authorities). Paired public clients authenticate with Ed25519 keys (`docs/features/pairing.md`) and receive `:owner` via `paired/4`.
 
-3. **The proof in `hello`.** The proof is the proof of protocol 3 (`docs/features/wire-protocol.md`, Connection): the base64 of HMAC-SHA256 with the key `SHA-256(token text)` over the 32 bytes of the nonce. `hello` gets the optional field `token`, the token id, so the authority finds the key without a scan. A `hello` with `token` is checked against the key of that token. A `hello` with no `token` is checked against the **server token**, the option `:server_token` of Hub, a closure that returns the token text as `child_spec/1` of the transport does, and its user is the default owner; a Hub started with no server token closes such a connection with `4401`. An unknown token id, a revoked token, a missing proof, and a wrong proof all close with `4401`, after the authority computed an HMAC with a key of 32 random bytes for an unknown id, so the answer does not tell whether the token id exists. The proof is compared in constant time, as today. **A paired client is the default owner:** the public listener has no token of a user, so the pairing of a client proves its key (`docs/features/pairing.md`), and the authority gives it the credential of the default owner, `%{user: default_owner, token: nil}`, the credential that a connection with the server token gets. Its operations are the client operations of that user, and a client link for another user is not built. Reason: `helyx serve` keeps its server file and its TUI connect (`docs/features/serve.md`, decisions 7 and 8) and gives the server token to Hub in place of the transport; a phone or a second user gets a token of its own, which a revoke ends alone.
-
-4. **Visibility.** A record has one of two values. `"private"`, the default: only the owner reaches the session. `"hub"`: every user of the Hub can read the session: list it, subscribe to it, read its history, and read its record. Only the owner writes: a prompt, a steer, a follow-up, an abort, a model change, a compaction, an answer, a stop, a resume, a record change, and a schedule. A reader can `subscribe` and read `history` only while the session runs, as for any client, and cannot resume it: a stopped session of another user shows its record and its line in `sessions.saved`, not its transcript. Reason: several humans in one session are out of scope (ADR 0010, Consequences); a team still needs to watch a session that another user runs.
+3. **Session operations under Hub.** `sessions.saved` delegates to Core's `Helyx.Sessions.list_saved/2` (prompts truncated to 1,024 UTF-8 bytes, ordered `updated_at DESC, id DESC`), `sessions.search` delegates to Core's `Helyx.Store.search/3`, and `resume` `{cwd}` picks the newest top-level message-bearing session in that folder ordered `updated_at DESC, id DESC` (matching `sessions.saved`). Live session count is bounded solely by Core's 64-session cap.
 
 5. **The authority of the transport.** The transport gets the option `:authority`, `{module, arg}`, where `module` implements the behaviour `Helyx.Transport.WebSocket.Authority` of the transport; `Helyx.Hub.authority/1` gives the value for a Hub. The transport names no Hub module. A transport with `:authority` takes no `:token`: both give `{:error, :invalid_options}`, and an address that is not loopback needs one of the two. A transport with no authority keeps the server token of ADR 0008 §6 and answers every `hub.*` operation and `records.subscribe` with `unknown_op`, and `records.unsubscribe` with `unknown_sub` (a client that never subscribed has no subscription to end).
 
@@ -80,7 +80,7 @@ User stories:
 9. **The store.** `Helyx.Hub.Store.SQLite` is Hub's SQLite store, backed by `exqlite` in standard WAL mode (`journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`). The Hub process is the only caller of the store, so cap checks and inserts run atomically in one process:
 
    - Hub requires a Core started with `:sessions_dir` and always opens `<sessions_dir>/helyx.db`, shared with Core. File stores require a regular file (or missing path, created with mode `0600`) in a non-group/world-writable directory and enforce mode `0600` on the DB file and any existing `-wal`, `-shm`, or `-journal` sidecars. Starting Hub against a Core without `:sessions_dir` fails with `{:error, {:invalid_option, :core}}`.
-   - Component schema versions are stored in `_helyx_meta` (`component = 'hub'`, `version = 2`), so Core and Hub share `helyx.db` safely in any startup order. Unknown versions or unrecognized databases stop startup with `{:error, {:store_version, n}}`.
+   - Component schema versions are stored in `_helyx_meta` (`component = 'hub'`, `version = 3`), so Core and Hub share `helyx.db` safely in any startup order. Unknown versions or unrecognized databases stop startup with `{:error, {:store_version, n}}`.
 
 10. **Routing.** A Hub serves one Core, its option `:core`, and every session id routes to that Core. A product with several Cores in one node starts one Hub and one transport for each, each Hub with its own store: two Cores can hold one id with two instances (`CONTEXT.md`, "Session instance"), and one record over two instances would give one owner to two sessions. A client reaches one Core through the transport that it connects to. The map across nodes waits for a deployment with more than one node (ADR 0010 §2).
 
@@ -102,11 +102,11 @@ User stories:
 
     Hub runs at most one delivery Task for each session and at most 4 in all; the others wait in the store, in order of their `next_try_at`. A restart of Hub needs no recovery step: a row is pending, with its `next_try_at`, or its run has an outcome.
 
-13. **Access that changes.** Hub keeps the connections of each user, from the `hello` callback and the `paired/4` callback, with a monitor: at most 64, the connection cap of the transport. A revoke of a token closes the connections that proved it, a remove of a user closes its connections, and a record change that takes read access from a user (a change to `"private"`, a delete, or a late `started` that moves ownership) closes the connections of other users that may no longer read it AND revokes any open session subscription held by a prior owner who lost ownership (leaving unsubscribed control connections open, while a connection subscribed to that session closes with `4403`). A revoke of the token of the connection that sends it closes that connection too: the close comes before the reply, so the client sees `4403` and no `res`. The client connects again; its next `subscribe` to that session gets `session_not_found`. Reason: the check runs before each `req` and `subscribe`, so an open subscription would go on streaming a session that its user may no longer read.
+13. **Access changes (superseded for Hub in #1138).** Under single-owner Hub there are no per-user tokens or visibilities to revoke; `WebSocket.close/2` and close code `4403` remain available for custom multi-tenant product authorities.
 
-14. **Caps for the coordinator** (#859). Hub keeps the **live set**: every session process of its Core, each with a monitor, from the session feed (`session-feed.md`: a `Live` at each open) and, at the start of Hub, from one `Helyx.Sessions.sync/1`, whose `Sync` each open session answers with its full state. Each entry holds the `"idle"` or `"running"` of the last `Live` of its process, which the record shows as its status; a session with no entry is `"stopped"` (`Helyx.Hub.Live.status/2`, decision 8). A poll of the wake-ups that finds the dropped counter of the feed (`Helyx.Sessions.dropped/1`) above the count that Hub last read calls `sync/1` again, so a session whose notice was dropped enters the live set and gets its row and its status within one poll (`session-feed.md`, "Bounds"). At most 64 entries, the Core cap. The live sessions of a user are the entries of the live set whose record names that user as owner; Hub reads the owners of at most 64 ids in one query at the count, so a record change moves the count with it. A `start`, or a `resume` of a session that does not run (decision 5: the `check` looks it up), of a user at the cap answers `too_many_sessions`, as the Core cap does. A `resume` of a session that runs attaches and needs no place. The cap is the option `:max_live_sessions`, 1 to 64, default 64, the Core cap: under `helyx serve`, the single user keeps the bound of today. Hub counts a `start` or `resume` that `check` passed and whose `result` has not come as a reserved place, so two starts at the same moment cannot both pass the last place; Hub frees the place at `result`, which adds the session to the live set, at `release`, at the `:DOWN` of the process that called `check` (Hub monitors it), or 60,000 ms after `check`, whichever comes first. The last bound holds for a caller of `start_session/3` that lives on and never comes back: the wire deadline of a `start` is 30,000 ms, and a start through the Elixir API that is still open after 60,000 ms adds its session at its `result`, so the count can pass the cap by such slow starts (Accepted holes). The same rule bounds the records: a `start` of a user who is not the default owner reserves a record place too. A session that the agent tool, print mode, or a product starts without Hub after the start of Hub is in the live set too, because the feed sends every session of the Core, and its row is the default owner's (decision 8): so it counts for the default owner. The other caps that #859 names are the records of a user (10,000) and the schedules of a session (16), in "Bounds".
+14. **Live set** (#859, #1138). Hub keeps the **live set**: every session process of its Core, each with a monitor, from the session feed (`session-feed.md`: a `Live` at each open) and, at the start of Hub, from one `Helyx.Sessions.sync/1`, whose `Sync` each open session answers with its full state. Each entry holds the `"idle"` or `"running"` of the last `Live` of its process, which the record shows as its status; a session with no entry is `"stopped"` (`Helyx.Hub.Live.status/2`, decision 8). A poll of the wake-ups that finds the dropped counter of the feed (`Helyx.Sessions.dropped/1`) above the count that Hub last read calls `sync/1` again, so a session whose notice was dropped enters the live set within one poll (`session-feed.md`, "Bounds"). Live sessions are bounded solely by Core's 64-session cap (per-user `:max_live_sessions` and reserved places were removed in #1138).
 
-15. **`helyx serve` starts Hub** (#869). The order in the serve process: Core, Hub with `core:`, `default_owner: "owner"`, and `server_token:` the closure of the server token, then the transport with `authority: Helyx.Hub.authority(hub)` in place of `token:`. The stop runs the other way: the transport, then Hub (decision 16), then Core. The server file, its token, and the connect of the TUI do not change (decision 3).
+15. **`helyx serve` starts Hub** (#869, #1138). The order in the serve process: Core, Hub with `core:` and `server_token:` (the closure of the server token), then the transport with `authority: Helyx.Hub.authority(hub)` in place of `token:`. The stop runs the other way: the transport, then Hub (decision 16), then Core. The server file, its token, and the connect of the TUI do not change.
 
 16. **The stop of Hub.** Hub kills its delivery Tasks (decision 12: a Task killed before its send leaves a pending row, one killed after the write of step 2 leaves `unconfirmed`), closes the store, and ends within 5,000 ms. Reason: the transport stopped first, so no request waits for Hub, and the store holds the state of every wake-up.
 
@@ -128,13 +128,12 @@ User stories:
 
 ### Hub
 
-- `Helyx.Hub` (new, `plugins/bundled/lib/helyx/hub.ex`): `child_spec/1` and `start_link/1` with the options `:core` (required, must be started with `:sessions_dir`), `:default_owner` (required, a user name), `:server_token` (a 0-arity closure, optional), `:max_live_sessions`, and `:name`. A bad option gives `{:error, {:invalid_option, key}}`.
-- The Elixir API of the operator, each a Hub call: `add_user(hub, name)`, `remove_user(hub, user_id)`, `users(hub)`, `create_token(hub, user_id, name)` (`{:ok, token_text}`, the only return of the text), `revoke_token(hub, token_id)`, `authority(hub)`. Protocol 14/15 adds the peers of the public listener: `put_peer(hub, peer, max)`, `peer(hub, kind, name)`, `peers(hub)`, and `max_peers/0`, and the internal `revoke_peer(hub, kind, name)` that deletes a row; `Helyx.Transport.WebSocket.Pairing.revoke/3` closes the connection (`docs/features/pairing.md`).
-- The Elixir API of the session for a product and for the tools of #859, in the caller as the callbacks of decision 5: `start_session(hub, user_id, opts)`, the `start` of the wire with its `check`, `Helyx.Sessions.start/2`, and `result`, giving `{:ok, %Helyx.Session{}}` or the error code; `resume(hub, user_id, session_id)`, the `resume` of the wire with its `check`, `Helyx.Sessions.resume/2`, and `result`, giving `{:ok, %Helyx.Session{}}` or the error code (#958: `session_send` and a wire text op load a stopped session so, `docs/features/idle-unload.md`); `authorize(hub, user_id, op, params)`, the `check` of a session operation with the params map of the wire (`"session"`, and `"text"` for the text operations), `:ok` or `{:error, code}`, for a caller that then calls `Helyx.Session` itself (#859: a `start_session/3` whose `result` fails stops its session, `docs/features/coordinator.md`, decision 5); `owner(hub, session_id)`, the owner of its record; `actor(hub, session_id)`, the user whose start or resume through Hub made the running process of the session while that user owns it, so a tool finds the user of its own session (#859, `docs/features/coordinator.md`, decision 3). #870 adds `schedule(hub, user_id, params)` with the rules of `hub.schedules.create`; #914 adds `schedules(hub, user_id, session_id_or_nil)` and `delete_schedule(hub, user_id, schedule_id)` with the rules of `hub.schedules.list` and `hub.schedules.delete`. #921 adds `subscribe(hub, user_id, params)` (`{:ok, %{subscription, secret, path}}`, the only return of the secret), `subscriptions(hub, user_id, session_or_nil)`, and `unsubscribe(hub, user_id, id)` with the rules of `hub.subscriptions.*` (decision 17).
-- `Helyx.Hub.Store.SQLite`: Hub's SQLite store module (decision 9, backed by `exqlite` in WAL mode), providing `open/1`, `close/1`, `sync_sessions/2`, and all user, token, record, project, schedule, subscription, delivery, and peer queries (`owned/4`, `rows/3`, `put_peer/4`, `peer/3`, `delete_peer/4`, `peers/1`, etc.).
-- `Helyx.Hub.Subscriptions` and `Helyx.Hub.Webhook` (new, internal): the event subscription operations of decision 17 and the acceptance of a webhook. `Helyx.Hub.Access` delegates them to `Helyx.Hub.Access.Subscriptions`, and its schedule operations to `Helyx.Hub.Access.Schedules`.
+- `Helyx.Hub` (`plugins/bundled/lib/helyx/hub.ex`): `child_spec/1` and `start_link/1` with the options `:core` (required, must be started with `:sessions_dir`), `:server_token` (a 0-arity closure, optional), `:store` (default `Helyx.Hub.Store.SQLite`), and `:name`. A bad option gives `{:error, {:invalid_option, key}}`.
+- Public Elixir API: `authority/1`, `start_session/2`, `resume/2`, `exists?/2`, `schedule/2`, `schedules/2`, `delete_schedule/2`, `subscribe/2`, `subscriptions/2`, `unsubscribe/2`, `put_peer/3`, `peer/3`, `peers/1`, `max_peers/0`, and internal `revoke_peer/3`.
+- `Helyx.Hub.Store.SQLite`: Hub's SQLite store module (backed by `exqlite` in WAL mode), providing `open/1`, `close/1`, `sync_sessions/2`, and record, project, schedule, subscription, delivery, and peer queries (`owned/3`, `rows/2`, `search/2`, `put_peer/4`, `peer/3`, `delete_peer/4`, `peers/1`, etc.).
+- `Helyx.Hub.Subscriptions` and `Helyx.Hub.Webhook` (internal): event subscription operations and webhook acceptance. `Helyx.Hub.Access` delegates them to `Helyx.Hub.Access.Subscriptions`, and its schedule operations to `Helyx.Hub.Access.Schedules`.
 
-### Store schema (SQLite, `_helyx_meta` component `'hub'` = 2)
+### Store schema (SQLite, `_helyx_meta` component `'hub'` = 3)
 
 ```sql
 CREATE TABLE IF NOT EXISTS _helyx_meta (
@@ -142,38 +141,17 @@ CREATE TABLE IF NOT EXISTS _helyx_meta (
   version INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE users (
-  id TEXT PRIMARY KEY,               -- 12 characters of base64url
-  name TEXT NOT NULL UNIQUE,         -- 1 to 64 bytes
-  created_at INTEGER NOT NULL,       -- POSIX seconds
-  is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))
-) STRICT;
-CREATE UNIQUE INDEX users_default ON users (is_default) WHERE is_default = 1;
-
-CREATE TABLE tokens (
-  id TEXT PRIMARY KEY,               -- the token id, 12 characters
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,                -- 1 to 64 bytes
-  key BLOB NOT NULL,                 -- SHA-256 of the token text, 32 bytes
-  created_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX tokens_user ON tokens (user_id);
-
 CREATE TABLE projects (
   id TEXT PRIMARY KEY,               -- 12 characters
-  owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,                -- 1 to 128 bytes
+  name TEXT NOT NULL UNIQUE,         -- 1 to 128 bytes
   created_at INTEGER NOT NULL,
-  icon TEXT CHECK (length(CAST(icon AS BLOB)) BETWEEN 1 AND 64),  -- null, or 1 to 64 bytes
-  UNIQUE (owner, name)
+  icon TEXT CHECK (length(CAST(icon AS BLOB)) BETWEEN 1 AND 64)  -- null, or 1 to 64 bytes
 ) STRICT;
 
 CREATE TABLE records (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  owner TEXT NOT NULL REFERENCES users(id),
   project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
   title TEXT NOT NULL DEFAULT '',    -- 0 to 256 bytes
-  visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'hub')),
   archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
   updated_at INTEGER NOT NULL,       -- metadata edit timestamp (defaults to sessions.created_at)
   thread_of TEXT,                    -- coordinator thread parent session id, or null
@@ -183,8 +161,7 @@ CREATE TABLE records (
   archived_at INTEGER,               -- POSIX seconds, or null; set with archived
   last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0)
 ) STRICT;
-CREATE INDEX records_owner ON records (owner, updated_at DESC, session_id ASC);
-CREATE INDEX records_visibility ON records (visibility, updated_at DESC, session_id ASC);
+CREATE INDEX records_updated ON records (updated_at DESC, session_id ASC);
 
 CREATE TABLE labels (
   session_id TEXT NOT NULL REFERENCES records(session_id) ON DELETE CASCADE,
@@ -192,10 +169,8 @@ CREATE TABLE labels (
   PRIMARY KEY (session_id, label)
 ) STRICT;
 
--- #870
 CREATE TABLE schedules (
   id TEXT PRIMARY KEY,               -- 12 characters
-  owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   session_id TEXT NOT NULL,          -- no foreign key: schedules outlive session delete until refused
   prompt TEXT NOT NULL,              -- 1 to 16,384 bytes
   at INTEGER NOT NULL,               -- the next time, POSIX seconds
@@ -211,31 +186,25 @@ CREATE TABLE schedules (
   timezone TEXT CHECK (length(CAST(timezone AS BLOB)) BETWEEN 1 AND 64),
   local_time TEXT CHECK (local_time GLOB '[0-2][0-9]:[0-5][0-9]'),
   weekdays TEXT CHECK (weekdays GLOB '[1-7]*'),
-  token_id TEXT NOT NULL,            -- granting user token id, or '' for owner/server grant
   CHECK ((timezone IS NULL) = (local_time IS NULL))
 ) STRICT;
 CREATE INDEX schedules_at ON schedules (at);
 CREATE INDEX schedules_next_try ON schedules (next_try_at);
 CREATE INDEX schedules_session ON schedules (session_id);
-CREATE INDEX schedules_subscription ON schedules (subscription_id); -- #921
+CREATE INDEX schedules_subscription ON schedules (subscription_id);
 
--- #921
 CREATE TABLE subscriptions (
   id TEXT PRIMARY KEY,               -- 12 characters; the path of its webhook
-  owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   session_id TEXT NOT NULL,          -- no foreign key, as for schedules
   template TEXT NOT NULL,            -- 1 to 16,384 bytes, `{{payload}}` exactly once
   label TEXT NOT NULL DEFAULT '',    -- 0 to 64 bytes
   secret TEXT NOT NULL,              -- 43 characters, the base64url of 32 random bytes; the HMAC key
   created_at INTEGER NOT NULL,
   last_at INTEGER,
-  last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed')),
-  token_id TEXT NOT NULL             -- granting user token id, or '' for owner/server grant
+  last_outcome TEXT CHECK (last_outcome IN ('delivered', 'missed', 'refused', 'unconfirmed'))
 ) STRICT;
-CREATE INDEX subscriptions_owner ON subscriptions (owner);
 CREATE INDEX subscriptions_session ON subscriptions (session_id);
 
--- protocol 14: the peers of the public listener; protocol 15 pairs a client too (docs/features/pairing.md)
 CREATE TABLE peers (
   name TEXT NOT NULL,                -- 1 to 64 bytes of a-z, 0-9, and _
   kind TEXT NOT NULL CHECK (kind IN ('hands', 'client')),
@@ -245,11 +214,11 @@ CREATE TABLE peers (
 ) STRICT;
 ```
 
-The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store registers `('hub', 2)` in `_helyx_meta` with `records` referencing `sessions(id) ON DELETE CASCADE`, `token_id TEXT NOT NULL`, and the `CHECK` constraint on `schedules` (`timezone`/`local_time`). A store of any other version stops startup with `{:error, {:store_version, n}}`.
+The one-run delivery of a webhook is a row of `schedules` with its `subscription_id` and no `every`, so the poll and the Task of decision 12 send it unchanged (decision 17). The schedule listings and caps leave those rows out. A new store registers `('hub', 3)` in `_helyx_meta` with `records` referencing `sessions(id) ON DELETE CASCADE` and the `CHECK` constraint on `schedules` (`timezone`/`local_time`). A store of any other version stops startup with `{:error, {:store_version, n}}`.
 
 Session facts (`cwd`, `model`, `prompt`, `created_at`, `active_at` from `sessions.updated_at`, and child `parent_session_id`) are read directly from Core's `sessions` table via `records JOIN sessions`; `prompt` is cut to 1,024 bytes on a UTF-8 boundary when projected. `sync_sessions/2` installs `records_after_session_insert` (`AFTER INSERT ON sessions`) and backfills any pre-existing sessions so every `sessions` row has a 1:1 `records` row.
 
-A user removed takes its tokens, projects, schedules, and subscriptions with it; its `records` rows are reset to default metadata and reassigned to the default owner in the same transaction (and their `labels` cleared). Deleting a session from Core's `sessions` table cascades its `records` and `labels` rows automatically. The status of a record is derived from the live set at each answer and is no column.
+Deleting a session from Core's `sessions` table cascades its `records` and `labels` rows automatically. The status of a record is derived from the live set at each answer and is no column.
 
 ### Transport
 
@@ -257,105 +226,82 @@ A user removed takes its tokens, projects, schedules, and subscriptions with it;
 - `Helyx.Transport.WebSocket.Authority` (new): the behaviour of decision 5, with the optional callback `webhook/3` of decision 17 (the id, the headers, the body; the HTTP status and body of the answer). The transport alone answers 404 on `/hooks` when the authority does not export it.
 - New close codes: `4403`, the access of the user changed (decision 13), also a credential that no longer holds at a `check`, `run`, or `result`; `4503`, the authority gave no answer to the `hello`: its Hub call exited (5,000 ms, or a Hub that is down) or got `busy`.
 
-### Wire schema additions (protocols 6, 7, 9, and 11)
-
-#869 put these lines in the schema of `wire-protocol.md` with protocol 6, but the lines and the alternatives marked `#870`: the three `hub.schedules.*` ops, the codes `too_many_schedules` and `unknown_schedule`, their params and results, and `schedule`. #870 added them with protocol 7, by the rule of ADR 0008 §7. #921 added the `hub.subscriptions.*` ops, the codes `too_many_event_subscriptions` and `unknown_subscription`, their params and results, and `subscription`, with protocol 9.
+### Wire schema additions (single-owner Hub, #1138)
 
 ```text
 hello = {type: "hello", protocol: int, proof?: base64, token?: id}
 
-op += "hub.me" | "hub.records.get" | "hub.records.update" | "hub.records.delete"
+op += "hub.records.get" | "hub.records.update" | "hub.records.delete"
     | "hub.records.search" | "hub.projects.list" | "hub.projects.create"
-    | "hub.projects.update" | "hub.projects.delete" | "hub.tokens.list"
-    | "hub.tokens.revoke"
-    | "hub.schedules.list" | "hub.schedules.create" | "hub.schedules.delete"   # #870
+    | "hub.projects.update" | "hub.projects.delete"
+    | "hub.schedules.list" | "hub.schedules.create" | "hub.schedules.delete"
     | "hub.subscriptions.list" | "hub.subscriptions.create"
-    | "hub.subscriptions.delete"                                              # #921
+    | "hub.subscriptions.delete"
 
-error_code += "forbidden" | "too_many_records" | "too_many_projects"
-            | "unknown_project" | "unknown_token"
-            | "too_many_schedules" | "unknown_schedule"                        # #870
-            | "too_many_event_subscriptions" | "unknown_subscription"          # #921
+error_code += "forbidden" | "too_many_projects" | "unknown_project"
+            | "too_many_schedules" | "unknown_schedule"
+            | "too_many_event_subscriptions" | "unknown_subscription"
 
-params.hub.me              = {}
 params.hub.records.get     = {session: string}
 params.hub.records.update  = {session: string, title?: string, labels?: [string],
-                              visibility?: "private" | "hub", project?: string | null,
-                              archived?: bool}
+                              project?: string | null, archived?: bool}
 params.hub.records.delete  = {session: string}
 params.hub.records.search  = {query?: string, labels?: [string], project?: string,
-                              archived?: bool, mine?: bool, after?: string, limit?: int}
+                              archived?: bool, after?: string, limit?: int}
 params.hub.projects.list   = {}
 params.hub.projects.create = {name: string, icon?: string | null}
 # at least one of name and icon; icon: null clears it
 params.hub.projects.update = {project: string, name?: string, icon?: string | null}
 params.hub.projects.delete = {project: string}
-params.hub.tokens.list     = {}
-params.hub.tokens.revoke   = {token: string}
-# the lines from here to the end of the block marked #870 come with #870
 params.hub.schedules.list   = {session?: string}
 params.hub.schedules.create = {session: string, at: int, every?: int, prompt: string}
 params.hub.schedules.delete = {schedule: string}
-# #921, protocol 9
 params.hub.subscriptions.list   = {session?: string}
 params.hub.subscriptions.create = {session: string, prompt: string, label?: string}
 params.hub.subscriptions.delete = {subscription: string}
 
-result.hub.me              = {user: user}
 result.hub.records.get, result.hub.records.update = {record: record}
 result.hub.records.search  = {items: [record], next: string | null}
 result.hub.projects.list   = {projects: [project]}
 result.hub.projects.create, result.hub.projects.update = {project: project}
-result.hub.tokens.list     = {tokens: [token]}
-result.hub.records.delete, result.hub.projects.delete, result.hub.tokens.revoke = {}
-result.hub.schedules.list   = {schedules: [schedule]}                       # #870
-result.hub.schedules.create = {schedule: schedule}                          # #870
-result.hub.schedules.delete = {}                                            # #870
-# #921
+result.hub.records.delete, result.hub.projects.delete = {}
+result.hub.schedules.list   = {schedules: [schedule]}
+result.hub.schedules.create = {schedule: schedule}
+result.hub.schedules.delete = {}
 result.hub.subscriptions.list   = {subscriptions: [subscription]}
 result.hub.subscriptions.create = {subscription: subscription, secret: string, path: string}
 result.hub.subscriptions.delete = {}
 
-user     = {id: string, name: string}
-# project: null for a user who does not own the record (the project is the owner's)
-record   = {session: string, owner: user, project: string | null, title: string,
-            labels: [string], visibility: "private" | "hub", archived: bool,
+record   = {session: string, project: string | null, title: string,
+            labels: [string], archived: bool,
             created_at: int, updated_at: int, cwd: string | null, model: string,
             prompt: string, active_at: int, parent: parent | null,
-            status: "idle" | "running" | "stopped"}
-# the link of a child to the call that started it, or of a thread to its session
+            status: "idle" | "running" | "waiting" | "stopped"}
 parent   = {session: string, kind: "child" | "thread"}
 project  = {id: string, name: string, icon: string | null, created_at: int}
-token    = {id: string, name: string, created_at: int}
 schedule = {id: string, session: string, at: int, every: int | null, prompt: string,
             pending: bool, last_at: int | null,
-            last_outcome: "delivered" | "missed" | "refused" | "unconfirmed"
-                        | null}                                              # #870
-# #921
+            last_outcome: "delivered" | "missed" | "refused" | "unconfirmed" | null}
 subscription = {id: string, session: string, label: string, template: string,
                 created_at: int, pending: bool, last_at: int | null,
-                last_outcome: "delivered" | "missed" | "refused" | "unconfirmed"
-                            | null,
+                last_outcome: "delivered" | "missed" | "refused" | "unconfirmed" | null,
                 path: string}
 ```
 
 | `op` | errors, beyond `unknown_op`, `bad_params`, `busy`, `timeout`, `failed` | notes |
 |---|---|---|
-| `hub.me` | | the user of the connection |
-| `hub.records.get` | `session_not_found` | `project` of a record is null for a user who does not own the record (a project belongs to the owner of its records), here and in `hub.records.search`, so a shared record does not show the project id of its owner; reads `records JOIN sessions` directly without writing; an id with no session gives `session_not_found`, as a private session of another user |
-| `hub.records.update` | `session_not_found`, `forbidden`, `unknown_project`, `bad_params` | at least one field; `labels` replaces the set, duplicates removed; `project: null` clears it |
-| `session.organize` | `session_not_found`, `forbidden`, `bad_params` | decision 19; `snoozed_until` goes with `snooze` only and is required there, `seq` with `mark_read` only; the reply is the record |
-| `hub.records.delete` | `session_not_found`, `forbidden` | resets Hub metadata, clears `labels`, hands ownership back to the default owner, and closes open session subscriptions of a prior non-default owner with `4403`; its schedules go at their next run (decision 11) |
-| `hub.records.search` | `unknown_project`, `bad_params` | the records that the user may read (`mine: true`: only its own), newest `updated_at` first, then by session id; `query` matches the title as a substring, ASCII case folded; `labels` must all be on the record; `project` is a project of the user, else `unknown_project`; `limit` 1 to 256, default 50. Queries `records JOIN sessions` directly over `records_owner` and `records_visibility`, filtering by access before paging, so `next` is `<updated_at>:<session id>` of the last record of the page, a readable one, null on the last page; `after` is that `next`, parsed and only compared |
-| `hub.projects.*` | `too_many_projects`, `unknown_project`, `bad_params` | the projects of the user; a project id of another user gives `unknown_project`, as a missing one, here and in `hub.records.update`; a name taken by another project of the user is `bad_params`; an update changes `name`, `icon`, or both, and `icon: null` clears it; a delete clears the project of its records |
-| `hub.tokens.list` | | the tokens of the user, never a key or a text |
-| `hub.tokens.revoke` | `unknown_token` | a token of the user; a token of another user gives `unknown_token`, as a missing one; its connections close with `4403` |
-| `hub.schedules.create` | `session_not_found`, `forbidden`, `too_many_schedules`, `text_too_large`, `bad_params` | the user owns the session; `at` from now to now + 31,622,400 s (366 days), and a past `at` is `bad_params`; `prompt` of 1 to 16,384 bytes |
-| `hub.schedules.list` | `session_not_found` | the schedules of the user, of one session or all |
-| `hub.schedules.delete` | `unknown_schedule` | a schedule of the user; one of another user gives `unknown_schedule`, as a missing one; the row and its pending wake-up go, and its Task is killed before the reply, so no send of it begins after the reply; a prompt that the session already took or queued, or whose call reached the session before the kill, still runs; `pending` of a schedule is true while it has a pending wake-up |
-| `hub.subscriptions.create` | `session_not_found`, `forbidden`, `too_many_event_subscriptions`, `text_too_large`, `bad_params` | the user owns the session; `prompt` is the template of 1 to 16,384 bytes with `{{payload}}` once; `label` 0 to 64 bytes; the reply is the only one that holds `secret` and `path` |
-| `hub.subscriptions.list` | `session_not_found` | the subscriptions of the user, of one session or all; no item holds the secret |
-| `hub.subscriptions.delete` | `unknown_subscription` | a subscription of the user; one of another user gives `unknown_subscription`, as a missing one; its pending deliveries and their Tasks go before the reply, and its webhook path answers 404 after it |
+| `hub.records.get` | `session_not_found` | reads `records JOIN sessions` directly without writing; an id with no session gives `session_not_found` |
+| `hub.records.update` | `session_not_found`, `unknown_project`, `bad_params` | at least one field; `labels` replaces the set, duplicates removed; `project: null` clears it |
+| `session.organize` | `session_not_found`, `bad_params` | decision 19; `snoozed_until` goes with `snooze` only and is required there, `seq` with `mark_read` only; the reply is the record |
+| `hub.records.delete` | `session_not_found` | resets Hub metadata and clears `labels` while preserving the 1:1 row and Core session |
+| `hub.records.search` | `unknown_project`, `bad_params` | newest `updated_at` first, then by session id ascending; `query` matches the title as a substring, ASCII case folded; `labels` must all be on the record; `project` must exist, else `unknown_project`; `limit` 1 to 256, default 50. Queries `records JOIN sessions` over `records_updated`, so `next` is `<updated_at>:<session id>` of the last record of the page, null on the last page |
+| `hub.projects.*` | `too_many_projects`, `unknown_project`, `bad_params` | a duplicate project name is `bad_params`; an update changes `name`, `icon`, or both, and `icon: null` clears it; a delete clears the project of its records |
+| `hub.schedules.create` | `session_not_found`, `too_many_schedules`, `text_too_large`, `bad_params` | `at` from now to now + 31,622,400 s (366 days), and a past `at` is `bad_params`; `prompt` of 1 to 16,384 bytes |
+| `hub.schedules.list` | `session_not_found` | schedules of one session or all |
+| `hub.schedules.delete` | `unknown_schedule` | the row and its pending wake-up go, and its Task is killed before the reply |
+| `hub.subscriptions.create` | `session_not_found`, `too_many_event_subscriptions`, `text_too_large`, `bad_params` | `prompt` is the template of 1 to 16,384 bytes with `{{payload}}` once; `label` 0 to 64 bytes; the reply is the only one that holds `secret` and `path` |
+| `hub.subscriptions.list` | `session_not_found` | subscriptions of one session or all; no item holds the secret |
+| `hub.subscriptions.delete` | `unknown_subscription` | its pending deliveries and their Tasks go before the reply, and its webhook path answers 404 after it |
 
 ## Replaced mechanism
 
@@ -372,94 +318,50 @@ The authorization of a connection, when the transport has an authority. A transp
 
 | What | Bound | Over the bound | Where enforced |
 |---|---|---|---|
-| users of a Hub | 64 | `add_user/2` gives `{:error, :too_many_users}` | Hub |
-| user name | 1 to 64 bytes of UTF-8, no control character, unique | `{:error, :invalid_name}` | Hub API |
-| tokens of a user | 16 | `create_token/3` gives `{:error, :too_many_tokens}` | Hub |
-| token name | 1 to 64 bytes of UTF-8, no control character | `{:error, :invalid_name}` | Hub API |
-| `token` of `hello` | an id, 1 to 64 bytes (the frame rule); a stored id is 12 characters | an id of another shape, unknown, or revoked: close `4401` | transport (the shape), Hub (the lookup) |
-| the `hello` callback | 5,000 ms, a Hub call | an exit or `busy`: close `4503` | transport |
-| `check`, `result`, `run` | 5,000 ms each, a call to the Hub process; the `run` of `sessions.saved` 15,000 ms (decisions 5 and 7) | `timeout` | transport |
-| the mailbox of the Hub process | the Hub calls: at most 2,628 by the admission bound of decision 5; the ends of at most 4 delivery Tasks; the poll timer and the expiry timers of at most 4,096 reserved places; the `:DOWN` of at most 64 connections, 64 live sessions, and the callers of the reserved places, at most 4,096 places, 64 users at a cap of 64, also through `start_session/3` | n/a | Hub |
-| reserved places | 64 per user, the cap of decision 14; each ends at `result`, `release`, the `:DOWN` of its caller, or 60,000 ms | a `check` over the cap gets `too_many_sessions` | Hub |
-| records of a user | 10,000 rows, with the reserved places of the starts that `check` passed (decision 14); the rows of the default owner have no cap, because the session files bound them (decision 8) | the `check` of a `start` of a user who is not the default owner gives `too_many_records`, before Core starts anything | Hub |
-| records of a Hub | 640,000: 64 users of 10,000 | as above | Hub |
+| `token` of `hello` | must be absent or `null` under single-owner Hub (`hello.token` stays in the wire schema for custom product authorities, 1 to 64 bytes) | close `4401` | transport (shape), Hub (rejects non-null) |
+| the `hello` callback | 5,000 ms | an exit or `busy`: close `4503` | transport |
+| `check`, `run` | 5,000 ms each; `sessions.saved` 15,000 ms | `timeout` | transport |
 | title | 0 to 256 bytes of UTF-8, no control character | `bad_params` | Hub |
 | labels of a session | 16 | `bad_params` | Hub |
 | label | 1 to 64 bytes of UTF-8, no control character | `bad_params` | Hub |
-| projects of a user | 256 | `too_many_projects` | Hub |
-| project name | 1 to 128 bytes of UTF-8, no control character | `bad_params` | Hub |
-| project icon | null, or 1 to 64 bytes of UTF-8 (`project_icon_bytes`), no control character: a short icon name or a glyph | `bad_params` | Hub |
+| projects of a Hub | 256 | `too_many_projects` | Hub |
+| project name | 1 to 128 bytes of UTF-8, no control character, unique | `bad_params` | Hub |
+| project icon | null, or 1 to 64 bytes of UTF-8 (`project_icon_bytes`), no control character | `bad_params` | Hub |
 | search `query` | 0 to 256 bytes | `bad_params` | Hub |
-| search page | 1 to 256 records, default 50; merges up to two indexed streams (`records_owner` and `records_visibility`) | `bad_params` | Hub |
-| the ids of one `records/2` call | at most 100 (`sessions.search`) or 64 (`sessions.live`) | n/a | Hub |
-| the page of `sessions.saved` under a Hub | `limit`, 1 to 256: one Hub call reading `sessions JOIN records` for top-level sessions with at least one message (`limit` + 1 rows), 5,000 ms | `bad_params`; `timeout` | Hub |
-| the existence check (decision 8) | direct SQLite lookup against `records` (strictly 1:1 with `sessions`) inside shared `helyx.db` | `session_not_found` (or `not_found` for `resume`) | Hub |
-| `cwd` of a record | null, or 1 to 4,096 bytes for non-default starts; Core validates UTF-8 and rejects NUL (`Helyx.Session.Input.optional_cwd/1`) | the `check` of a `start` of a user who is not the default owner: `bad_params` | Hub |
-| `model` of a record | `Helyx.Hub.Params.max_model_bytes/0`, the bound of a model ref (`Helyx.ModelRef`) | Core refuses a longer ref | Core, Hub |
+| search page | 1 to 256 records, default 50; queries `records JOIN sessions` over `records_updated` | `bad_params` | Hub |
+| `sessions.saved` page | `limit`, 1 to 256: delegates to Core `Helyx.Sessions.list_saved/2` (`updated_at DESC, id DESC`, prompt cut to 1,024 UTF-8 bytes) | `bad_params` | Core, transport |
+| `resume` `{cwd}` | delegates to Core `Helyx.Sessions.resume/2` (`updated_at DESC, id DESC`, matching `sessions.saved`) | `not_found` | Core |
 | `prompt` of a record | 1,024 bytes, cut on a UTF-8 boundary when projected from `sessions.prompt` | cut | Hub |
 | parent link of a record | `thread_of` (`"thread"`) from `records` or `parent_session_id` (`"child"`) from Core's `sessions` | derived in SQL | Hub |
-| `resume` `{cwd}` under a Hub | one Hub call reading the newest saved top-level session of the owner in `cwd` from `sessions JOIN records` | `not_found` when the user owns none in the folder | Hub |
-| live sessions of a user | `:max_live_sessions`, 1 to 64, default 64, with the reserved places of decision 14 | `too_many_sessions` | Hub |
-| connections that Hub tracks | 64, the connection cap of the transport | n/a | the transport |
-| the records feed of a user | the first reply and each full list at most `Helyx.Hub.RecordFeed.max_reply/0` (the page and the live records beside it); the changes that wait for one subscriber at most `Helyx.Hub.RecordFeed.max_pending/0`; one subscription per connection, at most `Helyx.Hub.RecordFeed.max_subscribers/0` | `too_many_subscriptions` for a second subscription; a subscriber over the bound gets the full list at the next poll, 1,000 ms | Hub (#957, `docs/features/live-records.md`) |
-| the sessions of one `sync/1` | one message for each session of the Core, at most the Core cap of 64; the Hub calls it at its start and after a drop of the feed, and takes each `Sync` as the full state of its session | a dropped `Sync` adds one to the counter of the watch, and the next poll syncs again | Hub (#957, `docs/features/session-feed.md`) |
-| the open asks of a session | one for each call that waits, which Core bounds by the concurrency of its tools; a `Sync` replaces the set, and the `:ask` and `:ask_end` notices of the feed move it after that | n/a | Core, Hub (#957) |
-| schedules of a session | 16: the rows of its owner and the pending rows of a user who owned it before a record delete (an ended row of that user counts only toward its own 256) | `too_many_schedules` | Hub (#870) |
-| schedules of a user | 256 | `too_many_schedules` | Hub (#870) |
-| pending wake-ups of a session | 16: one in each schedule row | n/a | Hub (#870) |
-| pending wake-ups of a Hub | 16,384: 64 users of 256 schedules | n/a | Hub (#870) |
-| subscriptions of a Hub | 16,384: 64 users of 256 | `too_many_event_subscriptions` at the caps above | Hub (#921) |
-| pending deliveries of a session | 272: 16 schedules and 16 subscriptions of 16 pending each | the 17th of a subscription answers 429 | Hub (#921) |
-| pending delivery rows of a Hub | 262,144: 64 users of 256 subscriptions of 16 | the 17th of a subscription answers 429 | Hub (#921) |
-| schedule `prompt` | 1 to 16,384 bytes of UTF-8 | `text_too_large`; an empty one `bad_params` | Hub (#870) |
-| schedule `at` | from now to now + 31,622,400 s (366 days) | `bad_params` | Hub (#870) |
-| schedule `every` | absent (one run), or 300 to 2,678,400 s; a key that is present is an integer, never null | `bad_params` | Hub (#870) |
-| subscriptions of a session | 16 rows of any user, so a session that changes owner keeps its cap | `too_many_event_subscriptions` | Hub (#921) |
-| subscriptions of a user | 256 | `too_many_event_subscriptions` | Hub (#921) |
-| subscription template | 1 to 16,384 bytes of UTF-8, holding `{{payload}}` exactly once | `text_too_large` over the bytes; `bad_params` for a missing or repeated placeholder | Hub (#921) |
-| subscription label | 0 to 64 bytes of UTF-8, no control character | `bad_params` | Hub (#921) |
-| subscription secret | 32 random bytes, returned once as 43 base64url characters; the store keeps it | n/a | Hub (#921) |
-| webhook path id | 1 to 64 bytes in the transport; a stored id has 12 | 404 | transport, Hub (#921) |
-| webhook body | 1,048,576 bytes of UTF-8 | 413 over the bytes, 400 for invalid UTF-8 | transport, Hub (#921) |
-| webhook requests handled at once | 16 per server; each holds one body of at most 1,048,576 bytes | 503 | transport (#921) |
-| rendered webhook prompt | 16,384 bytes of UTF-8, the schedule prompt bound (the Core bound is 4 MiB) | 413, and no delivery row | Hub (#921) |
-| pending deliveries of a subscription | 16: the rows with no final outcome or `unconfirmed`, a delivery in flight or in doubt too, not only the rows with a `delivery_id` | 429 | Hub (#921) |
-| deliveries of a subscription per rolling hour | 60, by the `created_at` of the acceptance rows | 429 | Hub (#921) |
-| ended delivery rows of a subscription | about 120: the rows of the last two hours, pruned at an acceptance | n/a | Hub (#921) |
-| webhook signature | `sha256=` and 64 lower-case hex characters of HMAC-SHA256 over the raw body with the secret | 404, with the same one HMAC as an unknown id | Hub (#921) |
-| delivery Tasks | one per session, and at most 4 in all | the others wait in the store, by `next_try_at` | Hub (#870) |
-| the poll of due wake-ups | each 1,000 ms, at most 64 rows each | the rest at the next poll | Hub (#870) |
-| the wait of a wake-up when its session is stopped | the resume from `Helyx.Store` in the delivery Task, inside its 120,000 ms; a resume that fails with an error of decision 12, step 1, tries again after 30,000 ms, within the life of the wake-up | the wake-up waits; past its life, `missed` | Hub (#870), Core |
-| the wait of a wake-up when a turn runs | a try each 30,000 ms (`next_try_at`), within its life | after 3,600 s from `due_at`: `missed` | Hub (#870) |
-| the life of a wake-up | 3,600 s from `due_at`, a wait after a restart too | a pending wake-up past it: `missed`; a recurring schedule goes on | Hub (#870) |
-| the prompt call of a delivery | the call timeout of `Helyx.Session.prompt/3`, 5,000 ms | an exit: the run stays `unconfirmed` (decision 12, step 3) | Core |
-| a delivery Task | 120,000 ms from its start (decision 12); it holds one prompt of at most 16,384 bytes and no subscription | Hub kills it: before the write of step 2 the row comes due again at its `next_try_at`, the start plus 150,000 ms; after it the run stays `unconfirmed` | Hub (#870) |
-| the admission bound of Hub calls | a caller sends only when the mailbox of Hub holds fewer than 1,024 messages (`message_queue_len`), so at most 1,024 plus one for each caller at that moment: 2,628 with the transport and the tools of #859; a product adds one for each process of its own that calls the Elixir API, and bounds them itself (Accepted holes); no stored count | `busy` at once; a `hello` closes with `4503` | the callers |
-| a Hub call that Hub takes at or past its deadline | dropped before it reads or writes | n/a: its caller already answered `timeout` | Hub |
-| the wait of the caller of a Hub call | 5,000 ms: the deadline of 4,000 ms and a margin of 1,000 ms; a write whose commit comes at or past the deadline rolls back | `timeout` | the caller, the store |
-| webhook payload | 1,048,576 bytes; the prompt that a payload becomes stays under 16,384 bytes | HTTP 413, no delivery | the webhook endpoint (#921) |
-| the stop of Hub | 5,000 ms | the supervisor of the product kills it; each wake-up keeps its row (decision 16) | Hub |
-| SQLite busy wait | 5,000 ms (`busy_timeout`) | the query fails: the operation answers `failed` | the store |
-| the store file (Hub tables) | no bound of its own: the Hub row bounds above (at most about 2 KB a record with its labels and 17 KB a schedule) give about 1.6 GB at every cap, alongside Core's transcripts and search index in the same `helyx.db` | n/a | Hub |
+| live sessions | Core cap of 64 | `too_many_sessions` | Core |
+| records feed | first reply and full list at most `Helyx.Hub.RecordFeed.max_reply/0`; pending per subscriber `max_pending/0`; 1 subscription per connection, at most `max_subscribers/0` (64) | `too_many_subscriptions` / full resend on next poll | Hub (`docs/features/live-records.md`) |
+| schedules of a session | 16 | `too_many_schedules` | Hub |
+| schedules of a Hub | 256 | `too_many_schedules` | Hub |
+| schedule `prompt` | 1 to 16,384 bytes of UTF-8 | `text_too_large`; empty `bad_params` | Hub |
+| schedule `at` | from now to now + 31,622,400 s (366 days) | `bad_params` | Hub |
+| schedule `every` | absent (one run), or 300 to 2,678,400 s | `bad_params` | Hub |
+| subscriptions of a session | 16 | `too_many_event_subscriptions` | Hub |
+| subscriptions of a Hub | 256 | `too_many_event_subscriptions` | Hub |
+| subscription template | 1 to 16,384 bytes of UTF-8, holding `{{payload}}` exactly once | `text_too_large` / `bad_params` | Hub |
+| subscription label | 0 to 64 bytes of UTF-8, no control character | `bad_params` | Hub |
+| subscription secret | 32 random bytes, returned once as 43 base64url characters | n/a | Hub |
+| webhook path id | 1 to 64 bytes in the transport; stored id has 12 | 404 | transport, Hub |
+| webhook body | 1,048,576 bytes of UTF-8 | 413 over bytes, 400 invalid UTF-8 | transport, Hub |
+| webhook requests in flight | 16 per server | 503 | transport |
+| rendered webhook prompt | 16,384 bytes of UTF-8 | 413, no delivery row | Hub |
+| pending deliveries of a subscription | 16 (no final outcome or `unconfirmed`) | 429 | Hub |
+| deliveries of a subscription per rolling hour | 60 | 429 | Hub |
+| delivery Tasks | 1 per session, at most 4 in all; 120,000 ms timeout | wait in store / killed at 120s | Hub |
+| due wake-up poll | every 1,000 ms, up to 64 rows | rest on next poll | Hub |
+| wake-up lifetime | 3,600 s from `due_at` (retry every 30,000 ms while busy/deferred) | `missed` | Hub |
+| admission bound of Hub calls | mailbox < 1,024 messages (`message_queue_len`) | `busy` (`4503` on `hello`) | callers |
+| Hub call wait / commit margin | 5,000 ms wait (4,000 ms deadline + 1,000 ms margin) | `timeout` | callers, store |
+| stop of Hub | 5,000 ms | supervisor kills it | Hub |
+| SQLite busy wait | 5,000 ms (`busy_timeout`) | `failed` | store |
 
-Every numeric limit gets tests at the limit, one under, one over, and, for the byte bounds of a text, a multibyte character at the edge.
+### Missing-object coverage (`apps/coding_agent/test/coding_agent/hub/refusal_test.exs`)
 
-### Access tests (#869)
-
-A refusal looks the same as a missing session, so the tests of #869 run each operation as two users, A and B, with private sessions of A, and check what B gets. The mechanical check (`docs/agents/review-checklist.md`, "Boundaries") is `apps/coding_agent/test/coding_agent/hub/refusal_test.exs`: it reads the ops of the wire schema and checks that its cases name every op of each class, so an op with no refusal case fails it, and runs each op that names a session, a project, or a token with an object of A and with a missing id, for B the default owner and B another user, with valid params, the params that Core checks before its lookup, and bad params, and asserts equal errors, code and text. Each test runs once with B a user who is not the default owner and once with B the default owner, but for the first item, whose equality holds for a user who is not the default owner (decision 7; for the default owner, Accepted holes):
-
-- `sessions.saved` with every `limit` from 1 to 256, following `next` to the end, with and without `cwd`: no item and no cursor holds the id or the `mtime` of a private session of A, and the pages of B are equal to the pages of B on a server without A's sessions. The same with 256 sessions of B and one newer private session of A, with A's sessions among the newest files of the data folder and of B's folder, and with more than 256 sessions of A newer than every session of B: B still sees each of its sessions. And for the default owner: no item and no cursor of a private session of A.
-- `resume` `{cwd}` of a folder where A has newer sessions than B: B resumes its own newest session of the folder.
-- `sessions.live`: no line of it.
-- `hub.records.search`, following `next`: no record and no cursor of it, also with `mine: false` and with a `project` id of A.
-- `subscribe`, `history`, `hub.records.get`, `hub.records.update`, `session.organize`, `hub.records.delete`, `hub.schedules.create`, `hub.subscriptions.create`, `hub.subscriptions.list`, and the write operations of decision 7: `session_not_found`, the same answer, code and text, as for a valid session id with no session and no file, also when B is the default owner (decision 8: the existence check before every operation on an id with no row); a check that passes its deadline answers the same;
-- For B the default owner, every operation of the session namespace (`subscribe`, `history`, `prompt`, `steer`, `follow_up`, `abort`, `set_model`, `compact`, `answer`, `stop`, `resume` `{id}`) on a missing id and on a private session of A, running and stopped, with valid params and with params that Core checks before its lookup: an invalid model ref for `set_model`, an empty product origin id and one over 256 bytes for `prompt`, `steer`, and `follow_up`, a text over `Helyx.Session.max_text_bytes/0`, and an invalid answer: the same error, code and text, for the two ids in each case; `resume` `{id}`: `not_found`, as for one that does not exist; `resume` `{cwd}` of A's folder: B resumes none of A's sessions.
-- A project, a token, and a schedule of A, named by B: `unknown_project`, `unknown_token`, `unknown_schedule`, as for missing ones. A subscription of A, named by B: `unknown_subscription`, as for a missing one.
-- A subscription of A in a `"hub"` session, read by B through `hub.subscriptions.list`: no item of A, and no item of B holds the secret of A; a webhook of a subscription of A, posted by anyone who holds its path and secret, prompts the session of A, and the event carries the delivery id, which names no subscription.
-- `forbidden` comes only for a session that B may read (`"hub"`).
-- A scheduled prompt of A in a `"hub"` session of A, read by B through `subscribe` (its events) and `history`: its origin id holds no schedule id of A and no run count, and two runs of one schedule have unrelated ids.
-- The same request with bad params, for an object of A and for a missing one: the same `bad_params`.
-- A stored record of B whose session file was deleted: `resume` `{id}` gets `not_found` and deletes the row; then `hub.records.get` of the id gets `session_not_found` for B and for the default owner.
+`refusal_test.exs` parses every operation from `docs/features/wire-protocol.md` and verifies that every operation naming a session, project, schedule, or subscription returns a structured error (never `failed`, `timeout`, or `unknown_op`) without closing the connection when given a missing id.
 
 ## Ownership
 

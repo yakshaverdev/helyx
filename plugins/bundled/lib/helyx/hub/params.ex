@@ -48,7 +48,6 @@ defmodule Helyx.Hub.Params do
         {"session", :session, :id, :required},
         {"title", :title, {:text, 0, @max_title_bytes}, :optional},
         {"labels", :labels, :labels, :optional},
-        {"visibility", :visibility, :visibility, :optional},
         {"project", :project_id, :project, :optional},
         {"archived", :archived, :boolean, :optional}
       ],
@@ -71,7 +70,6 @@ defmodule Helyx.Hub.Params do
         {"labels", :labels, :labels, :optional},
         {"project", :project_id, :project, :optional},
         {"archived", :archived, :boolean, :optional},
-        {"mine", :mine, :boolean, :optional},
         {"limit", :limit, :limit, {:default, @default_limit}},
         {"after", :after, :after, :optional}
       ],
@@ -290,8 +288,6 @@ defmodule Helyx.Hub.Params do
     do: {:ok, {session, Map.fetch!(@plain_actions, action)}}
 
   defp value(:id, value) when is_binary(value), do: {:ok, value}
-
-  defp value(:visibility, value) when value in ["private", "hub"], do: {:ok, value}
 
   defp value(:project, nil), do: {:ok, nil}
   defp value(:project, value) when is_binary(value), do: {:ok, value}

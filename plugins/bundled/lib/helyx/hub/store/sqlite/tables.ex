@@ -2,17 +2,14 @@ defmodule Helyx.Hub.Store.SQLite.Tables do
   @moduledoc false
 
   @columns %{
-    users: ~w(id name created_at)a,
-    tokens: ~w(id user_id name key created_at)a,
-    projects: ~w(id owner name created_at icon)a,
-    records: ~w(session_id owner project_id title cwd model prompt active_at visibility archived
+    projects: ~w(id name created_at icon)a,
+    records: ~w(session_id project_id title cwd model prompt active_at archived
          created_at updated_at parent_id parent_kind pinned snoozed_until settled_at archived_at
          last_read_seq)a,
     labels: ~w(session_id label)a,
-    schedules: ~w(id owner session_id prompt at every run delivery_id due_at next_try_at last_at
-         last_outcome created_at subscription_id timezone local_time weekdays token_id)a,
-    subscriptions: ~w(id owner session_id template label secret created_at last_at last_outcome
-         token_id)a,
+    schedules: ~w(id session_id prompt at every run delivery_id due_at next_try_at last_at
+         last_outcome created_at subscription_id timezone local_time weekdays)a,
+    subscriptions: ~w(id session_id template label secret created_at last_at last_outcome)a,
     peers: ~w(name kind public_key created_at)a
   }
 

@@ -48,8 +48,23 @@ defmodule Helyx.Tool.Agent do
     with {:ok, args} <- Args.check(args, parameters()) do
       context = Helyx.Tool.context()
 
-      # Subagents have no interactive user (`question`) and open no tool sources (`tool_search`).
-      excluded = [name(), "question", "tool_search"]
+      # Subagents have no interactive user (`question`), open no tool sources (`tool_search`),
+      # and cannot spawn detached sessions or persistent automations.
+      excluded = [
+        name(),
+        "question",
+        "tool_search",
+        "session_create",
+        "session_send",
+        "session_wait",
+        "session_read",
+        "session_delegate",
+        "schedule",
+        "schedule_list",
+        "schedule_delete",
+        "subscription_list",
+        "subscription_delete"
+      ]
 
       tools_spec =
         if context.tools_restricted?,

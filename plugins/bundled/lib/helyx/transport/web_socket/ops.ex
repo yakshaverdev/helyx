@@ -24,9 +24,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
     "interaction_mode" => {:optional, :interaction_mode}
   }
 
-  @hub_ops ~w(hub.me hub.records.get hub.records.update hub.records.delete
+  @hub_ops ~w(hub.records.get hub.records.update hub.records.delete
               hub.records.search hub.projects.list hub.projects.create
-              hub.projects.update hub.projects.delete hub.tokens.list hub.tokens.revoke
+              hub.projects.update hub.projects.delete
               hub.schedules.list hub.schedules.create hub.schedules.delete
               hub.subscriptions.list hub.subscriptions.create hub.subscriptions.delete
               session.organize)
@@ -262,26 +262,23 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp builtin(env, op, params, _) when op in @push_ops, do: push(env.push, op, params)
 
   defp builtin(%{core: core, extensions: extensions}, "start", params, _) do
-    {reserved_id, params} = Map.pop(params, :session_id)
-
     with {:ok, values} <- typed(core, extensions.start_params, params) do
-      {:ok, fn -> start(core, values, extensions, reserved_id) end}
+      {:ok, fn -> start(core, values, extensions) end}
     end
   end
 
-  defp builtin(env, op, params, load), do: check(env.core, op, params, load, Map.get(env, :grant))
+  defp builtin(env, op, params, load), do: check(env.core, op, params, load)
 
-  defp start(core, values, extensions, reserved_id) do
+  defp start(core, values, extensions) do
     with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
          core_values = Map.take(values, Map.keys(@start_params)),
-         {:ok, result} <- start_session(core, core_values, reserved_id) do
+         {:ok, result} <- start_session(core, core_values) do
       {:started, Map.merge(extra, result), values["cwd"]}
     end
   end
 
-  defp start_session(core, values, reserved_id) do
-    opts = if reserved_id, do: [{:id, reserved_id} | keyword(values)], else: keyword(values)
-    core |> Helyx.Sessions.start(opts) |> started()
+  defp start_session(core, values) do
+    core |> Helyx.Sessions.start(keyword(values)) |> started()
   end
 
   defp push(server, op, params) do
@@ -311,15 +308,15 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  def check(core, op, params, load \\ nil, grant \\ nil)
+  def check(core, op, params, load \\ nil)
 
-  def check(core, op, params, _, _grant) when op in ~w(sessions.live resume compact answer),
+  def check(core, op, params, _) when op in ~w(sessions.live resume compact answer),
     do: check_special(core, op, params)
 
-  def check(core, op, params, load, grant) do
+  def check(core, op, params, load) do
     with {:ok, spec} <- params_spec(op),
          {:ok, values} <- typed(core, spec, params) do
-      {:ok, call(core, op, values, load, grant)}
+      {:ok, call(core, op, values, load)}
     end
   end
 
@@ -338,7 +335,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
               |> Helyx.Sessions.resume(
                 Keyword.merge(opts, permission_mode: :supervised, persist_limits: false)
               )
-              |> started()
+              |> resumed()
             end}
   end
 
@@ -413,7 +410,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp call(core, "commands.list", values), do: fn -> commands_list(core, values) end
 
   defp call(core, op, values) when op in ~w(prompt steer follow_up),
-    do: call(core, op, values, &plain_load(core, op, &1), nil)
+    do: call(core, op, values, &plain_load(core, op, &1))
 
   defp call(_core, "history", values) do
     fn ->
@@ -443,17 +440,17 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp call(_core, "stop", values),
     do: fn -> stopped(Helyx.Sessions.stop(values["session"])) end
 
-  defp call(core, op, values, nil, grant) when op in ~w(prompt steer follow_up),
-    do: call(core, op, values, &plain_load(core, op, &1), grant)
+  defp call(core, op, values, nil) when op in ~w(prompt steer follow_up),
+    do: call(core, op, values, &plain_load(core, op, &1))
 
-  defp call(_core, op, values, load, grant) when op in ~w(prompt steer follow_up) do
+  defp call(_core, op, values, load) when op in ~w(prompt steer follow_up) do
     fn ->
       session = values["session"]
 
       Helyx.Send.text(
         session,
         fn current ->
-          opts = origin(values) ++ actor(values) ++ grant_opt(grant)
+          opts = origin(values) ++ actor(values)
           Session.send_text(current, String.to_existing_atom(op), values["text"], opts)
         end,
         fn -> load.(session) end
@@ -461,10 +458,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp call(core, op, values, _load, _grant), do: call(core, op, values)
-
-  defp grant_opt(nil), do: []
-  defp grant_opt(grant), do: [grant: grant]
+  defp call(core, op, values, _load), do: call(core, op, values)
 
   defp commands_list(core, %{"cwd" => raw} = values) do
     with {:ok, cwd} <- Helyx.Session.Input.cwd(raw),
@@ -606,6 +600,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp object(value) when is_map(value), do: {:ok, value}
   defp object(_value), do: :bad_params
 
+  defp resumed({:error, :invalid_id}), do: {:error, :not_found}
+  defp resumed(other), do: started(other)
+
   defp started({:ok, %Session{id: id}, _origin}), do: {:ok, %{"session" => id}}
   defp started({:ok, %Session{id: id}}), do: {:ok, %{"session" => id}}
   defp started({:error, reason}) when reason in @core_errors, do: {:error, reason}
@@ -679,6 +676,16 @@ defmodule Helyx.Transport.WebSocket.Ops do
       "default_effort" => info.default_effort,
       "legacy" => Map.get(info, :legacy, false)
     }
+  end
+
+  @doc false
+  def saved(core, params) do
+    with {:ok, spec} <- params_spec("sessions.saved"),
+         {:ok, values} <- typed(core, spec, params) do
+      run(fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end)
+    else
+      :bad_params -> Outbound.error("bad_params")
+    end
   end
 
   @doc false

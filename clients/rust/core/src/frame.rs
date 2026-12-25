@@ -390,10 +390,8 @@ pub const ERROR_CODES: &[&str] = &[
     "not_waiting",
     // The codes of a Hub (protocol 6, `docs/features/hub.md`).
     "forbidden",
-    "too_many_records",
     "too_many_projects",
     "unknown_project",
-    "unknown_token",
     // The codes of the schedules of a Hub (protocol 7, #870).
     "too_many_schedules",
     "unknown_schedule",

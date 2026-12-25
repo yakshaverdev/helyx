@@ -57,56 +57,36 @@ defmodule CodingAgent.WireOpsTest do
     end
   end
 
-  test "default server rejects git, worktree, and checkpoint ops with zero side effects across absent, ordinary, revoked, and operator identities",
+  test "default server rejects git, worktree, and checkpoint ops with zero side effects across absent and operator identities",
        context do
     # 1. Absent identity (loopback open server, no authority).
     %{core: open_core, port: open_port} = serve(context.dir, tag: :open, hub: false)
     assert_rejected_for(Client.open(open_port), context)
     assert_zero_side_effects(context, open_core, 1)
 
-    # 2. Hub-backed default server: operator, ordinary user, and revoked identities.
-    %{core: hub_core, hub: hub, port: port} = serve(context.dir, tag: :hub)
-    operator = open_hub(port, nil)
+    # 2. Hub-backed default server: operator identity and bad token rejected at hello.
+    %{core: hub_core, port: port} = serve(context.dir, tag: :hub)
+    operator = open_hub(port)
     assert_rejected_for(operator, context)
 
-    {:ok, %{id: ann}} = Hub.add_user(hub, "ann")
-    {:ok, ann_token} = Hub.create_token(hub, ann, "laptop")
-    ordinary = open_hub(port, ann_token)
-    assert_rejected_for(ordinary, context)
-
-    # Revoked before hello -> 4401.
-    {:ok, revoked_before} = Hub.create_token(hub, ann, "old")
-    :ok = Hub.revoke_token(hub, token_id(revoked_before))
+    # Non-nil hello.token is refused by single-owner Hub with 4401.
     {:ok, refused} = Client.upgrade(port)
-    Client.send_frame(refused, hello_hub(Client.challenge(refused), revoked_before))
+    hello = Map.put(Client.hello(Client.challenge(refused), @server_token), "token", "any-token")
+    Client.send_frame(refused, hello)
     assert {:close, 4401} = Client.recv(refused)
 
-    # Revoked while connected -> 4403 and zero side effects.
-    {:ok, revoked_live} = Hub.create_token(hub, ann, "phone")
-    live = open_hub(port, revoked_live)
-    :ok = Hub.revoke_token(hub, token_id(revoked_live))
-    commit = %{"cwd" => context.repo, "message" => "should not run"}
-    Client.send_request(live, "rev-1", "git.commit", commit)
-    assert {:close, 4403} = Client.until_close(live)
-
     # Regular session ops still work; unknown op answers unknown_op without closing.
-    for {label, socket} <- [{"ordinary", ordinary}, {"operator", operator}] do
-      reply = req(socket, "sessions.live", %{})
-      assert {reply["ok"], length(reply["result"]["sessions"])} == {true, 1}, label
-    end
-
+    reply = req(operator, "sessions.live", %{})
+    assert {reply["ok"], length(reply["result"]["sessions"])} == {true, 1}
     assert error_code(req(operator, "not.an.op", %{})) == "unknown_op"
-    assert_zero_side_effects(context, hub_core, 2)
+    assert_zero_side_effects(context, hub_core, 1)
   end
 
-  test "a failed start retains its worktree and releases the only place for a subdirectory start",
+  test "a failed start retains its worktree and allows a subsequent subdirectory start",
        context do
-    %{hub: hub, port: port, core: core} =
-      serve(context.dir, max_live_sessions: 1, extensions: [CodingAgent.WireOps])
+    %{port: port, core: core} = serve(context.dir, extensions: [CodingAgent.WireOps])
 
-    {:ok, %{id: user}} = Hub.add_user(hub, "ann")
-    {:ok, token} = Hub.create_token(hub, user, "phone")
-    ann = open_hub(port, token)
+    owner = open_hub(port)
     cwd = Path.join(context.repo, "nested")
     File.mkdir_p!(cwd)
     File.write!(Path.join(cwd, "file"), "content")
@@ -114,22 +94,24 @@ defmodule CodingAgent.WireOpsTest do
     git!(context.repo, ["commit", "-m", "nested file"])
 
     bad = %{"cwd" => cwd, "model" => "missing/echo", "worktree" => %{"branch" => "retained"}}
-    assert error_code(req(ann, "start", bad)) == "unknown_provider"
+    assert error_code(req(owner, "start", bad)) == "unknown_provider"
 
     {:ok, trees} = Worktree.list(context.repo, hold: false)
     assert Enum.any?(trees, &(&1.branch == "helyx/retained"))
 
     good = %{"cwd" => cwd, "model" => "fake/echo", "worktree" => %{"branch" => "ready"}}
-    %{"session" => id, "worktree" => %{"path" => root}} = ok!(ann, "start", good)
+    %{"session" => id, "worktree" => %{"path" => root}} = ok!(owner, "start", good)
 
     expected = Path.join(root, "nested")
     assert [%{id: ^id, cwd: ^expected}] = Helyx.Sessions.list_live(core)
-    assert %{"record" => %{"cwd" => ^expected}} = ok!(ann, "hub.records.get", %{"session" => id})
+
+    assert %{"record" => %{"cwd" => ^expected}} =
+             ok!(owner, "hub.records.get", %{"session" => id})
   end
 
   test "WireOps accepts git, worktree, and checkpoint ops", %{dir: dir, repo: repo} do
-    %{port: port} = serve(dir, max_live_sessions: 10, extensions: [CodingAgent.WireOps])
-    socket = open_hub(port, nil)
+    %{port: port} = serve(dir, extensions: [CodingAgent.WireOps])
+    socket = open_hub(port)
     params = %{"cwd" => repo, "model" => "fake/echo", "worktree" => %{"branch" => "enabled"}}
 
     assert %{"session" => id, "worktree" => %{"path" => path, "branch" => "helyx/enabled"}} =
@@ -184,9 +166,8 @@ defmodule CodingAgent.WireOpsTest do
 
     hub =
       if Keyword.get(opts, :hub, true) do
-        base = [core: core, default_owner: "owner", server_token: fn -> @server_token end]
-        spec = {Hub, base ++ Keyword.take(opts, [:max_live_sessions])}
-        start_supervised!(spec, id: {tag, :hub})
+        base = [core: core, server_token: fn -> @server_token end]
+        start_supervised!({Hub, base}, id: {tag, :hub})
       end
 
     auth = if hub, do: [authority: Hub.authority(hub)], else: []
@@ -242,17 +223,7 @@ defmodule CodingAgent.WireOpsTest do
 
   defp error_code(%{"ok" => false, "error" => %{"code" => code}}), do: code
 
-  defp open_hub(port, token) do
-    {:ok, socket} = Client.upgrade(port)
-    Client.send_frame(socket, hello_hub(Client.challenge(socket), token))
-    {:frame, %{"type" => "welcome"}} = Client.recv(socket)
-    socket
-  end
-
-  defp hello_hub(nonce, nil), do: Client.hello(nonce, @server_token)
-  defp hello_hub(nonce, token), do: Map.put(Client.hello(nonce, token), "token", token_id(token))
-
-  defp token_id(token), do: hd(String.split(token, "."))
+  defp open_hub(port), do: Client.open(port, @server_token)
 
   defp git!(dir, args) do
     opts = [cd: dir, stderr_to_stdout: true]

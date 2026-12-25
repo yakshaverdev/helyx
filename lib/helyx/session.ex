@@ -96,7 +96,7 @@ defmodule Helyx.Session do
          {:ok, modes} <- Input.modes(opts),
          {:ok, parent, only, model_context, limit, providers} <- Input.start_options(core, opts),
          {:ok, exclude} <- Input.exclude_tools(opts),
-         {:ok, id} <- start_id(opts, parent),
+         {:ok, id} <- start_id(parent),
          limits =
            Limits.from_start(
              only,
@@ -130,20 +130,9 @@ defmodule Helyx.Session do
     end
   end
 
-  defp start_id(opts, nil) do
-    case Keyword.get(opts, :id) do
-      nil -> {:ok, Id.new()}
-      id when is_binary(id) -> if Id.valid?(id), do: {:ok, id}, else: {:error, :invalid_id}
-      _other -> {:error, :invalid_id}
-    end
-  end
+  defp start_id(nil), do: {:ok, Id.new()}
 
-  defp start_id(opts, parent) do
-    case Keyword.get(opts, :id) do
-      nil -> {:ok, Id.child(parent.session_id, parent.call_id)}
-      _explicit -> {:error, :invalid_id}
-    end
-  end
+  defp start_id(parent), do: {:ok, Id.child(parent.session_id, parent.call_id)}
 
   @doc """
   Resumes from `:sessions_dir` the session `Helyx.Store.pick/3` picks:

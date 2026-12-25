@@ -3,7 +3,7 @@ defmodule Helyx.Tool.SessionWait do
   The coordinator tool `session_wait`: waits for the first turn end or
   session end among running sessions that the user of the calling session
   may read, each after the check of the wire `subscribe`
-  (`Helyx.Hub.authorize/4`). A session with no running turn counts as
+  Checks session existence through `Helyx.Hub.exists?/2`. A session with no running turn counts as
   ended at once. The `deadline` of the call, not Core, bounds the wait;
   past it the result is an error that tells the model to wait again. See
   `docs/features/coordinator.md` for the bounds.
@@ -92,19 +92,16 @@ defmodule Helyx.Tool.SessionWait do
   end
 
   defp subscribe(env, id) do
-    case Helyx.Hub.authorize(env.hub, env.user, "subscribe", %{"session" => id}) do
-      :ok -> subscribe_session(Coordinator.session(env, id), id)
-      {:error, reason} -> {:error, "session #{id}: " <> Coordinator.text(reason)}
-    end
-  end
-
-  defp subscribe_session(session, id) do
-    case Session.subscribe(session, tail: 1, attends: false) do
+    case Session.subscribe(Coordinator.session(env, id), tail: 1, attends: false) do
       {:ok, snapshot, ref} ->
         if snapshot.turn, do: {:ok, ref}, else: {:done, "session #{id}: no turn runs"}
 
       {:error, :session_not_found} ->
-        {:done, "session #{id}: no turn runs"}
+        case Helyx.Hub.exists?(env.hub, id) do
+          {:ok, true} -> {:done, "session #{id}: no turn runs"}
+          {:ok, false} -> {:error, "session #{id}: " <> Coordinator.text(:session_not_found)}
+          {:error, reason} -> {:error, "session #{id}: " <> Coordinator.text(reason)}
+        end
 
       {:error, reason} ->
         {:error, "session #{id}: " <> Coordinator.text(reason)}

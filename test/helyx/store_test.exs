@@ -250,6 +250,14 @@ defmodule Helyx.StoreTest do
 
       # Store.pick/2 with :any selects the newest session across all folders (not literal "any").
       {newest_id, _} = seed_session(store, "/other", "test/ok", "newest across folders")
+
+      :ok =
+        Store.execute(
+          store,
+          "UPDATE sessions SET updated_at = updated_at + 10 WHERE id = ?1",
+          [newest_id]
+        )
+
       assert {:ok, ^newest_id, "/other"} = Store.pick(store, :any)
     end
 

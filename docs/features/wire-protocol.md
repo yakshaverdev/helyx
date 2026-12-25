@@ -23,7 +23,7 @@ User stories:
    - **Other logs.** A stop on a bad frame or a closed socket logs no crash report, and an HTTP or WebSocket protocol error logs nothing. The server speaks only HTTP/1.1 and closes any other protocol. A refused upgrade (`403`, `503`, or a bad handshake) closes the connection at once, so the server does not read the bytes after it as the next HTTP request.
    - **Proxy.** A proxy that gives remote access to a server bound to loopback connects from loopback. Such a server has a token configured, or the proxy authenticates the remote client itself.
    - **Protocol.** A protocol number that is not the server's gets `refused` and the close `4426`. The server checks the protocol number before the proof, so a client of another protocol learns that it must update. `refused` holds only the protocol number of the server.
-   - **Authority.** A server under a Hub has an authority in place of the one token (`docs/features/hub.md`, decisions 3 and 5): the `hello` names the `token` id of a user with the proof of that token, or no `token` with the proof of the server token, and the authority checks each later request but `unsubscribe`, and each subscription. A `token` that is not an id of 1 to 64 bytes, unknown, or revoked, closes with `4401`. A server with no authority does not read `token`, and answers a `hub.*` op and `records.subscribe` with `unknown_op`, and `records.unsubscribe` with `unknown_sub` (no subscription exists).
+   - **Authority.** A server under a single-owner Hub (#1138) has an authority in place of the one token (`docs/features/hub.md`): loopback connections authenticate with no `token` and the proof of the server token; `hello` frames with a non-null `token` close with `4401` (multi-tenant products supply their own `Helyx.Transport.WebSocket.Authority` that validates `token`). A server with no authority does not read `token`, and answers a `hub.*` op and `records.subscribe` with `unknown_op`, and `records.unsubscribe` with `unknown_sub` (no subscription exists).
 3. The server sends `welcome`. From then on, the client sends `req` and `ack` frames, and the server sends `res`, `event`, and `session_end` frames.
 
 Over stdio, the same frames go one JSON object per line. The encoder escapes every LF inside a string, so a raw LF ends a frame, and stdout carries protocol frames only. Stdio has no `Origin` and no token: the process that starts the server owns it.
@@ -37,14 +37,14 @@ The same listener serves the webhook of an event subscription: `POST /hooks/<id>
 | Code | Meaning |
 |---|---|
 | `4400` | a frame that the contract does not allow: a text that the server cannot decode (bad JSON, a text that is not UTF-8, a float out of range, or an integer over Elixir's 310-digit limit), an unknown `type`, a frame before `welcome`, a `hello` whose `protocol` is not an integer of 0 or more, a request `id` whose reply was not sent, an `ack` of a `seq` that the subscription did not send |
-| `4401` | no `hello` within 5,000 ms, or a missing or wrong proof; under a Hub also a `token` that is not an id, unknown, or revoked; on the public listener a field of the `hello` of the wrong type or size, the proof of the server token, a wrong pairing proof, a link that is expired or used, a pairing whose role or name does not match the link's kind, a wrong peer signature, and a pairing over the peer cap |
+| `4401` | no `hello` within 5,000 ms, or a missing or wrong proof; under single-owner Hub also any non-null `token` (and under a custom multi-tenant authority an unknown or revoked `token`); on the public listener any non-null `token`, a field of the `hello` of the wrong type or size, the proof of the server token, a wrong pairing proof, a link that is expired or used, a pairing whose role or name does not match the link's kind, a wrong peer signature, and a pairing over the peer cap |
 | `4408` | a slow client: a subscription passed its credits (`:slow`), the outbound queue held more than 64 MiB when a frame was added, or no inbound frame or pong for 45,000 ms |
 | `4413` | an inbound frame over 25 MiB |
 | `1002` | a WebSocket frame that RFC 6455 does not allow, such as a continuation with no frame before it or a new message frame before a fragmented message ends: the WebSocket server closes |
 | `1011` | a crash of the connection process from a bug: the WebSocket server closes |
 | `1009` | an inbound WebSocket frame or fragmented message over 25 MiB: the WebSocket server closes with the code of RFC 6455 before it reads the payload, so the frame takes no memory |
 | `4426` | a protocol number that is not the server's, after `refused` |
-| `4403` | under a Hub: the access of the user changed (a revoked token, a removed user, a record change that takes read access), at once or at the next request or subscription (`docs/features/hub.md`, decision 13) |
+| `4403` | under a custom product authority: the caller's access was revoked (`WebSocket.close/2` or `{:close, 4403}`) |
 | `4503` | under a Hub: the authority gave no answer to the `hello` (its Hub call exited or got `busy`); also a Hub that gave no answer to a pairing on the public listener, which the connection waits for as `Helyx.Transport.WebSocket.Pairing.call_ms/0`; the client connects again later |
 | `1000` | the stop of the transport: the WebSocket server closes (see "Bounds") |
 
@@ -67,7 +67,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `sessions.search` | `{query, cwd?, limit?}`: `query` is 1 to 1,000 bytes with at least one word; every word must appear in the text of a user or assistant message (SQLite FTS5, `Helyx.Store.search/3`); `cwd` is a folder, or absent for every folder; `limit` from 1 to 100, default 20 | `{items: [search_hit]}`: saved top-level sessions, best match first, one per session. A Hub applies read access before the limit | `bad_params`, `invalid_cwd` |
 | `session.aside` | `{session, text, model?}`: a `/btw` side question, at most 65,536 bytes; `model` is a model ref (default: the model of the session), of a provider that is not a harness | `{text}`: the answer of one `Helyx.UtilityModel` call on the saved transcript of the session (`Helyx.Aside`). A running turn goes on, and the transcript does not change | `session_not_found`, `text_too_large`, `invalid_model_ref`, `unknown_provider`, `failed`, and under a Hub `forbidden` |
 | `session.handoff` | `{session, goal?, model?}`: `goal`, at most 65,536 bytes, is what the new session is to do; `model` as for `session.aside` | `{prompt, source_session}`: a draft of the first prompt of a fresh session, for the user to edit (`Helyx.Handoff`); the source session does not change | as for `session.aside` |
-| `start` | `{cwd?, model?, effort?, worktree?, permission_mode?, interaction_mode?}`; `cwd` is an optional folder path (`null` or absent starts a session without a working directory); no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `effort` is as in `set_model`. `worktree` is `{branch, base?, start_from_origin?}` (requires `cwd`): the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`), and under a Hub `too_many_records` |
+| `start` | `{cwd?, model?, effort?, worktree?, permission_mode?, interaction_mode?}`; `cwd` is an optional folder path (`null` or absent starts a session without a working directory); no `model` takes the default of the server, modes default to `"full_access"` and `"default"` (`docs/features/harness-modes.md`). `effort` is as in `set_model`. `worktree` is `{branch, base?, start_from_origin?}` (requires `cwd`): the session starts in a new git worktree of `cwd` on the branch `helyx/<branch>` (`docs/features/worktree-sessions.md`) | `{session}`, and `worktree: {path, branch}` with a `worktree` | `invalid_cwd`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` (also a worktree that was not made, with the reason as `text`) |
 | `resume` | `{id}`, or `{cwd}` for the newest session of the folder | `{session}`; a session that runs is attached, not started again | `invalid_cwd`, `not_found`, `invalid_model_ref`, `unknown_provider`, `too_many_sessions`, `start_failed` |
 | `worktrees.list` | `{cwd}` | `{worktrees: [worktree]}`: the worktrees of the repository of `cwd`, the main checkout first; `ahead` and `behind` count against the upstream, null with none | `failed`, with the reason as `text` |
 | `worktrees.remove` | `{path, force?}`: a worktree under the worktree root of the server | `{}`; the branch stays | `dirty_worktree` for a changed or untracked file with no `force`; `failed`, with the reason as `text` |
@@ -77,8 +77,8 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `checkpoints.list` | `{session}` | `{checkpoints: [checkpoint]}`: the turn checkpoints of the session in the git repository of its folder (`Helyx.Checkpoint`, captured by `Helyx.Hook.Checkpoint` when a turn ends `done`), newest first | `session_not_found`, `failed`, with the reason as `text` (also a folder that is not in a git work tree) |
 | `checkpoints.diff` | `{session, from, to?}`: `from` and `to` are each a turn id of the session or its full ref `refs/helyx/checkpoints/<session>/<turn_id>`; a ref of another session is `bad_params`. With no `to`, the diff goes to the current work tree | `{diff, truncated}`: the unified diff, at most 524,288 bytes; `truncated` is true when it was cut | `bad_params`, `session_not_found`, `failed`, with the reason as `text` (also a checkpoint that does not exist) |
 | `checkpoints.restore` | `{session, turn_id}` | `{restored: true, turn_id}`: the work tree of the folder is as at the checkpoint; a file that is not ignored and not in the checkpoint is deleted. The index and `HEAD` do not change | `session_not_found`, `failed`, with the reason as `text`, and under a Hub `forbidden` |
-| `push.register` | `{device_id, token, platform?}`: `token` is an Expo push token; `platform` is `"ios"`, `"android"`, or `"web"` | `{}`: `Helyx.Push.register/4` with the `:push` server of the transport, in place of the old token of the device | `bad_params` (also a token or platform that `Helyx.Push` refuses), `unavailable` (the transport has no `:push`), `failed` (also a full device list), and under a Hub `forbidden` for a user that is not the default owner: a device gets the alerts of every session |
-| `push.unregister` | `{device_id}` | `{}`, also for a device that is not registered | `bad_params`, `unavailable`, `failed`, and under a Hub `forbidden` as for `push.register` |
+| `push.register` | `{device_id, token, platform?}`: `token` is an Expo push token; `platform` is `"ios"`, `"android"`, or `"web"` | `{}`: `Helyx.Push.register/4` with the `:push` server of the transport, in place of the old token of the device | `bad_params` (also a token or platform that `Helyx.Push` refuses), `unavailable` (the transport has no `:push`), `failed` (also a full device list), and `forbidden` under a custom authority |
+| `push.unregister` | `{device_id}` | `{}`, also for a device that is not registered | `bad_params`, `unavailable`, `failed`, and `forbidden` under a custom authority |
 | `subscribe` | `{session, tail?, after?, answers?}`: `tail` from 1 to 1,000, default 200; `after` is `{instance_id, seq}`; `answers: true` says that this client answers asks (`docs/features/question-tool.md`) | `{sub, replay: [event]}` or `{sub, snapshot}` | `session_not_found`, `too_many_subscriptions` |
 | `unsubscribe` | `{sub}` | `{}` | `unknown_sub` |
 | `history` | `{session, instance_id, before, limit?}`: `before` is a message id; `limit` from 1 to 1,000, default 200 | `{messages: [message], older, next}`, oldest first, all older than `before`; `next` is the `before` of the page before it, null when `older` is 0 | `session_not_found`, `instance_changed`, `unknown_message` |
@@ -100,7 +100,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 `helyx serve --public <host>:<port>` starts a second listener of the same wire with TLS 1.3 only (`docs/features/pairing.md`). The loopback listener and `server.json` stay as they are. The host is the address that a link carries, and the listener binds every interface.
 
 - A `hello` on the public listener proves a pairing link or a paired key: `pair` with `{proof, public_key, signature}`, or `signature` alone. It never accepts the proof of the server token: such a `hello` closes with `4401`.
-- A `hello` of a client app has the role `client` and its name in `client`. A paired client acts as the default owner of the Hub (`docs/features/pairing.md`).
+- A `hello` of a client app has the role `client` and its name in `client`. A paired client acts as the Hub owner (`docs/features/pairing.md`). A public `hello` with a non-null `token` closes with `4401` before consuming any pairing link.
 - Every field of a public `hello` is checked for type and size before any other work: the role `client` with a `client` that is a name, and one handshake of parts of 32 or 64 decoded bytes. A bad field closes that connection with `4401`; the other connections keep serving.
 - The `challenge` and its nonce are the same as on the loopback listener. The proof of a pairing is rule O1 with the bootstrap token of the link in place of the server token.
 - The signature of both handshakes is Ed25519 over the signature text: the context text `helyx-handshake-v1`, the 32 bytes of the nonce, the pin of the server, the kind, and the name, in that order, each preceded by its length as a 32-bit big-endian integer (`Helyx.Transport.WebSocket.Pairing.signature_text/4`). A signature made for one server, one kind, or one name is of no use at another.
@@ -115,13 +115,11 @@ Every operation can also answer `unknown_op`, `bad_params`, `busy`, `timeout`, a
 
 A `prompt`, `steer`, or `follow_up` to a session that a stop unloaded loads it first from `Helyx.Store`, with the bound of a `resume`, before the deadline of the operation: the text goes to a session, not to an id. A missing session answers `session_not_found`, and any other load error answers `failed` (`docs/features/idle-unload.md`). A `subscribe` is no load: a session that does not run answers `session_not_found`.
 
-Under a Hub, the `hub.*` operations and their errors are in `docs/features/hub.md`, "Wire schema additions", and their bounds in its "Bounds". The session operations reach only the sessions that the user may read: a session of another user that the user may not read answers as one that does not exist, a write to a shared session that the user does not own answers `forbidden`, and a `start` over the records of the user answers `too_many_records` (`docs/features/hub.md`, decisions 6 and 7). The records feed is in `docs/features/live-records.md`.
+Under a single-owner Hub (#1138), the `hub.*` operations and their errors are in `docs/features/hub.md`, "Wire schema additions", and their bounds in its "Bounds". The records feed is in `docs/features/live-records.md`.
 
 - `live_session` is `{id, instance_id, cwd, model, status}`. `status` is `"idle"` when the session has no turn and no wait, else `"running"`.
 - `record.status` is `"waiting"` while the session has an open ask, else the status of its live session (`"idle"` or `"running"`), or `"stopped"` when no process runs it (`docs/features/live-records.md`).
 - `records_end` is the last frame of a records feed: the Hub behind it ended, the connection holds no records subscription after it, and the client subscribes again. A `record` or `records` frame after it is a contract break. An `records.unsubscribe` that is in flight when the feed ends still gets its `res`, `{}`; one that the connection reads after `records_ended` answers `unknown_sub`, as one with no subscription.
-- A `removed` change names its session only to the subscribers of the owner that the record had. The server never tells a user the id of another user's start (`docs/features/live-records.md`, "A start of another user").
-- A `records` full list holds the rows that the live frames would send: a session of another user's in-flight start (a pending start) is in neither, and the owner learns it when the start's result names the owner.
 - `saved_session` is `{id, cwd, model, mtime, prompt}`: `mtime` in POSIX seconds, `model` from the session metadata, `prompt` the first user text (`docs/features/session-list.md`). A client cleans them before it shows them.
 - An `ask` event is a tool call that waits for a user: a client that subscribed with `answers: true` shows `request` and sends `answer` with its `ask_id`. The session makes the id, a new random id for each ask; one call can ask more than once, and each ask has its own id. The `request` and the `answer` of the bundled `question` tool are in `docs/features/question-tool.md`. A `request` with the key `kind` is an input UI block (`docs/features/ui-blocks.md`): it has the envelope of a UI block (`kind`, `text`, and `cut` when present), and one with `kind` and another envelope is a contract break. A client picks the renderer of an ask by its `kind`, and by the tool name for a request with no `kind`. A client that does not know the kind, or cannot read its fields, shows its `text` and gives no answer; the ask stays open for another client. `ask_end` ends the ask for every client: `answered` when an answer went to the call, `ended` when the call or the turn ended first. The snapshot `asks` holds the asks that wait, oldest first.
 - A UI block (ADR 0011, `docs/features/ui-blocks.md`) is a JSON object that a client shows: its `kind`, its fallback `text`, `cut` when it was cut, and the fields of its kind, each at most 65,536 bytes of JSON with integers of at most 100 digits. A tool result `message` carries `ui_blocks`, at most 8 blocks, left out when it has none; a client that joins later gets them with the message.
@@ -220,8 +218,8 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "not_found" | "start_failed"
            | "invalid_utf8" | "invalid_origin" | "queue_full" | "turn_running"
            | "text_too_large" | "invalid_answer" | "not_waiting"
-           | "forbidden" | "too_many_records" | "too_many_projects"
-           | "unknown_project" | "unknown_token"
+           | "forbidden" | "too_many_projects"
+           | "unknown_project"
            | "too_many_schedules" | "unknown_schedule"
            | "too_many_event_subscriptions" | "unknown_subscription"
            | "too_many_links" | "no_public_listener" | "dirty_worktree"
@@ -231,10 +229,9 @@ op = "sessions.live" | "providers.list" | "commands.list" | "sessions.saved" | "
    | "unsubscribe" | "history" | "prompt" | "steer" | "follow_up"
    | "abort" | "set_model" | "set_mode" | "compact" | "stop" | "answer"
    | "pair.create" | "pair.revoke" | "pair.list"
-   | "hub.me" | "hub.records.get" | "hub.records.update" | "hub.records.delete"
+   | "hub.records.get" | "hub.records.update" | "hub.records.delete"
    | "hub.records.search" | "hub.projects.list" | "hub.projects.create"
-   | "hub.projects.update" | "hub.projects.delete" | "hub.tokens.list"
-   | "hub.tokens.revoke"
+   | "hub.projects.update" | "hub.projects.delete"
    | "hub.schedules.list" | "hub.schedules.create" | "hub.schedules.delete"
    | "hub.subscriptions.list" | "hub.subscriptions.create" | "hub.subscriptions.delete"
    | "session.organize"
@@ -272,21 +269,17 @@ params.pair.create     = {kind: "client", name: name}
 params.pair.revoke     = {kind: "client", name: name}
 params.pair.list       = {}
 product_origin         = {kind: "product", id: string}
-params.hub.me              = {}
 params.hub.records.get     = {session: string}
 params.hub.records.update  = {session: string, title?: string, labels?: [string],
-                              visibility?: "private" | "hub", project?: string | null,
-                              archived?: bool}
+                              project?: string | null, archived?: bool}
 params.hub.records.delete  = {session: string}
 params.hub.records.search  = {query?: string, labels?: [string], project?: string,
-                              archived?: bool, mine?: bool, after?: string, limit?: int}
+                              archived?: bool, after?: string, limit?: int}
 params.hub.projects.list   = {}
 params.hub.projects.create = {name: string, icon?: string | null}
 # at least one of name and icon; icon: null clears it
 params.hub.projects.update = {project: string, name?: string, icon?: string | null}
 params.hub.projects.delete = {project: string}
-params.hub.tokens.list     = {}
-params.hub.tokens.revoke   = {token: string}
 params.hub.schedules.list   = {session?: string}
 # at with no rule; timezone with local_time, and no every; at, with a rule, the earliest run
 params.hub.schedules.create = {session: string, at?: int, every?: int, prompt: string,
@@ -320,13 +313,11 @@ result.answer = {}
 result.pair.create         = {link: string, expires_ms: int}
 result.pair.revoke         = {}
 result.pair.list           = {peers: [peer]}
-result.hub.me              = {user: user}
 result.hub.records.get, result.hub.records.update = {record: record}
 result.hub.records.search  = {items: [record], next: string | null}
 result.hub.projects.list   = {projects: [project]}
 result.hub.projects.create, result.hub.projects.update = {project: project}
-result.hub.tokens.list     = {tokens: [token]}
-result.hub.records.delete, result.hub.projects.delete, result.hub.tokens.revoke = {}
+result.hub.records.delete, result.hub.projects.delete = {}
 result.hub.schedules.list   = {schedules: [schedule]}
 result.hub.schedules.create = {schedule: schedule}
 result.hub.schedules.delete = {}
@@ -354,10 +345,8 @@ model_info    = {id: string, display_name: string, billing: "subscription" | "ap
                  default_effort: string | null}
 peer          = {kind: "client", name: name, created_at: int, connected: bool}
 
-user     = {id: string, name: string}
-# project: null for a user who does not own the record (the project is the owner's)
-record   = {session: string, owner: user, project: string | null, title: string,
-            labels: [string], visibility: "private" | "hub", archived: bool,
+record   = {session: string, project: string | null, title: string,
+            labels: [string], archived: bool,
             created_at: int, updated_at: int, cwd: string | null, model: string,
             prompt: string, active_at: int, parent: parent | null,
             status: "idle" | "running" | "waiting" | "stopped",
@@ -370,7 +359,6 @@ parent   = {session: string, kind: "child" | "thread"}
 record_change = {kind: "new" | "changed", record: record}
               | {kind: "removed", session: string}
 project  = {id: string, name: string, icon: string | null, created_at: int}
-token    = {id: string, name: string, created_at: int}
 # timezone: an IANA name; local_time: "HH:MM"; weekdays: 1 is Monday to 7 Sunday
 schedule = {id: string, session: string, at: int, every: int | null, prompt: string,
             pending: bool, last_at: int | null,

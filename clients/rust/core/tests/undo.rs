@@ -2,7 +2,7 @@
 //! the record before it, and the window of 5 seconds.
 
 use helyx_client_core::operation::{Operation, Organize};
-use helyx_client_core::records::{Inbox, Record, Status, User, Visibility};
+use helyx_client_core::records::{Inbox, Record, Status};
 use helyx_client_core::undo::{UNDO_WINDOW, UndoStack, inverse};
 use std::time::{Duration, Instant};
 
@@ -11,14 +11,9 @@ fn record(archived: bool, edit: impl FnOnce(&mut Inbox)) -> Record {
     edit(&mut inbox);
     Record {
         session: "s1".into(),
-        owner: User {
-            id: "u1".into(),
-            name: "ada".into(),
-        },
         project: None,
         title: String::new(),
         labels: vec![],
-        visibility: Visibility::Private,
         archived,
         created_at: 1,
         updated_at: 1,
