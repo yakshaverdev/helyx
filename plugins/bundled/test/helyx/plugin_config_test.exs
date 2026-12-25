@@ -3,11 +3,9 @@ defmodule Helyx.PluginConfigTest do
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]
 
-  alias Helyx.{Context, Core, Message, ModelRef, ProductSupervisor, Sandbox, Session}
+  alias Helyx.{Core, Message, Sandbox, Session}
   alias Helyx.Hook.Approval
-  alias Helyx.Memory.Markdown
   alias Helyx.Message.ToolCall
-  alias Helyx.ModelContext.Coordinator, as: CoordinatorContext
   alias Helyx.Provider.{Fake, OpenAI}
   alias Helyx.Test.WireClient
   alias Helyx.Tool.{Bash, Write}
@@ -34,22 +32,11 @@ defmodule Helyx.PluginConfigTest do
     def info(_msg, state), do: {:ok, [], state}
   end
 
-  defmodule ConfigLimitHook do
-    @moduledoc false
-    @behaviour Helyx.Hook
-    @impl true
-    def limit(:before_tool, config), do: Map.fetch!(config, :custom_hook_limit)
-    @impl true
-    def before_tool(_call), do: :allow
-  end
-
   @tag :tmp_dir
-  test "concurrent Cores isolate approval, repo_root, sandbox, memory, OpenAI, coordinator, and voice",
+  test "concurrent Cores isolate approval, repo_root, sandbox, OpenAI, and voice",
        %{tmp_dir: dir} do
     repo_a = Path.join(dir, "repo_a")
     repo_b = Path.join(dir, "repo_b")
-    mem_a = Path.join(dir, "mem_a")
-    mem_b = Path.join(dir, "mem_b")
     for p <- [repo_a, repo_b], do: File.mkdir_p!(p)
 
     core_a = :"core_iso_a_#{System.unique_integer([:positive])}"
@@ -58,23 +45,12 @@ defmodule Helyx.PluginConfigTest do
     start_supervised!(
       {Core,
        name: core_a,
-       plugins: [
-         Fake,
-         OpenAI,
-         IdsOnlyProvider,
-         Approval,
-         Markdown,
-         Write,
-         Bash,
-         CoordinatorContext
-       ],
+       plugins: [Fake, OpenAI, IdsOnlyProvider, Approval, Write, Bash],
        plugin_config: %{
          approval_hook: [default: :allow, repo_root: repo_a, limit_ms: 4_000],
          bash_sandbox: :off,
-         memory_markdown_dir: mem_a,
          openai_endpoints: [[id: "local_a", base_url: "http://127.0.0.1:1/v1"]],
          custom_ids: ["dyn_a"],
-         coordinator_modes: %{"alpha" => [model_context: CoordinatorContext]},
          voice: [transcriber: FakeTranscriber]
        }},
       id: core_a
@@ -83,54 +59,23 @@ defmodule Helyx.PluginConfigTest do
     start_supervised!(
       {Core,
        name: core_b,
-       plugins: [
-         Fake,
-         OpenAI,
-         IdsOnlyProvider,
-         Approval,
-         Markdown,
-         Write,
-         Bash,
-         CoordinatorContext
-       ],
+       plugins: [Fake, OpenAI, IdsOnlyProvider, Approval, Write, Bash],
        plugin_config: %{
          approval_hook: [default: :allow, repo_root: repo_b, limit_ms: 8_000],
          bash_sandbox: [enabled: true, required: true],
-         memory_markdown_dir: mem_b,
          openai_endpoints: [[id: "local_b", base_url: "http://127.0.0.1:2/v1"]],
          custom_ids: ["dyn_b"],
-         coordinator_modes: %{"beta" => [model_context: CoordinatorContext]},
          voice: nil
        }},
       id: core_b
     )
 
-    # Registration-time provider IDs, hook limits, and validate_plugins/2 respect plugin_config.
+    # Registration-time provider IDs and hook limits respect plugin_config.
     assert Helyx.Provider.find(core_a, "local_a") == {:ok, OpenAI}
     assert Helyx.Provider.find(core_a, "local_b") == {:error, {:unknown_provider, "local_b"}}
     assert Helyx.Provider.find(core_b, "local_b") == {:ok, OpenAI}
     assert Core.hooks(core_a) == %{before_tool: [{Approval, 4_000}]}
     assert Core.hooks(core_b) == %{before_tool: [{Approval, 8_000}]}
-
-    assert :ok =
-             ProductSupervisor.validate_plugins([Fake, ConfigLimitHook], %{custom_hook_limit: 500})
-
-    assert {:error, {:invalid_hook_limit, ConfigLimitHook}} =
-             ProductSupervisor.validate_plugins([Fake, ConfigLimitHook], %{custom_hook_limit: 0})
-
-    # Coordinator modes resolve per Core.
-    model = %ModelRef{provider: "fake", model: "m"}
-
-    sys_a =
-      CoordinatorContext.build(%Context{}, core: core_a, model: model, session_id: "s").system
-
-    sys_b =
-      CoordinatorContext.build(%Context{}, core: core_b, model: model, session_id: "s").system
-
-    assert sys_a =~ "Modes: alpha"
-    refute sys_a =~ "beta"
-    assert sys_b =~ "Modes: beta"
-    refute sys_b =~ "alpha"
 
     # Sandbox policy resolves per Core (Core A disabled, Core B required).
     refute Sandbox.active?(core_a)
@@ -142,9 +87,8 @@ defmodule Helyx.PluginConfigTest do
       {:error, reason} -> assert reason =~ "sandbox"
     end
 
-    # repo_root edit guard + bash_sandbox containment + memory_write each stay isolated per Core.
+    # repo_root edit guard + bash_sandbox containment stay isolated per Core.
     calls_a = [
-      %ToolCall{id: "m1", name: "memory_write", arguments: %{"text" => "from A"}},
       %ToolCall{
         id: "wa",
         name: "write",
@@ -159,7 +103,6 @@ defmodule Helyx.PluginConfigTest do
     ]
 
     calls_b = [
-      %ToolCall{id: "m1", name: "memory_write", arguments: %{"text" => "from B"}},
       %ToolCall{
         id: "wb",
         name: "write",
@@ -182,21 +125,17 @@ defmodule Helyx.PluginConfigTest do
 
     :ok = Session.prompt(sa, "run A")
     res_a = tool_results(collect_until(:turn_end))
-    refute res_a["m1"].is_error
     refute res_a["wa"].is_error
     assert res_a["wb"].is_error and Message.text(res_a["wb"]) =~ "outside the product repository"
 
     # Core A has bash_sandbox: :off + repo_root + default: :allow -> falls back to :ask (no client -> denied).
     assert res_a["sh"].is_error and Message.text(res_a["sh"]) =~ "no user can approve"
-    assert File.read!(Path.join(mem_a, "notes.md")) =~ "from A"
     refute File.exists?(Path.join(repo_b, "bad.txt"))
 
     :ok = Session.prompt(sb, "run B")
     res_b = tool_results(collect_until(:turn_end))
-    refute res_b["m1"].is_error
     refute res_b["wb"].is_error
     assert res_b["wa"].is_error and Message.text(res_b["wa"]) =~ "outside the product repository"
-    assert File.read!(Path.join(mem_b, "notes.md")) =~ "from B"
     refute File.exists?(Path.join(repo_a, "bad.txt"))
 
     # WebSocket welcome.extensions, providers.list (including ids/1-only), and voice: nil stay isolated.

@@ -7,15 +7,12 @@ defmodule CodingAgentTest do
   alias Helyx.Message
   alias Helyx.Session
 
-  test "plugins boot Core, register coding and device tools, and run a tool-call turn" do
-    refute CodingAgent.Tool.DeviceList in CodingAgent.plugins()
-
+  test "plugins boot Core, register coding tools, and run a tool-call turn" do
     core = :"agent_core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins(device_nodes: true)})
+    start_supervised!({Helyx.Core, name: core, plugins: CodingAgent.plugins()})
 
-    names = ~w(device_list device_open device_screenshot node_invoke preview)
-    assert {:ok, tools} = Helyx.Tool.specs(core, names)
-    assert Enum.map(tools, fn {_tool, spec} -> spec.name end) == names
+    assert {:ok, [{CodingAgent.Tool.Preview, %{name: "preview"}}]} =
+             Helyx.Tool.specs(core, ["preview"])
 
     call = %Message.ToolCall{id: "c1", name: "bash", arguments: %{"command" => "echo hi"}}
     :ok = Helyx.Provider.Fake.script(core, "task", [["Running.", call], ["Done."]])

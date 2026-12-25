@@ -7,7 +7,6 @@ defmodule CodingAgent.CLITest do
   import ExUnit.CaptureIO
 
   alias CodingAgent.CLI
-  alias Helyx.ProductAgent
   alias Helyx.Session.Id
   alias Helyx.Test.SessionFile
 
@@ -87,10 +86,7 @@ defmodule CodingAgent.CLITest do
           {["code", "--model", "fake/echo"], "--model does not combine with --app"},
           {["--app", "code", "--list"], "--list does not combine with --app"},
           {["code", "a", "b"], "at most one directory"},
-          {["code", "/nonexistent/helyx-test-dir"], "not a directory"},
-          {["--dir", "x"], "--dir needs new"},
-          {["--platforms", "server"], "--platforms needs new"},
-          {["--plugins", "memory"], "--plugins needs new"}
+          {["code", "/nonexistent/helyx-test-dir"], "not a directory"}
         ],
         do: assert(error_line(argv) =~ expected, inspect(argv))
 
@@ -106,18 +102,14 @@ defmodule CodingAgent.CLITest do
     help = capture_io(fn -> assert CLI.main(["--help"]) == 0 end)
     assert help =~ "usage: helyx [directory]" and help =~ "exit status"
     assert help =~ "helyx --app code [directory] | helyx code [directory]"
-    assert help =~ "helyx new name [--dir path] [--platforms list] [--plugins list]"
 
-    for switch <-
-          ~w(--model --resume --new --session --list --all -p --app --dir --platforms) ++
-            ~w(--plugins --version --help),
+    for switch <- ~w(--model --resume --new --session --list --all -p --app --version --help),
         do: assert(help =~ ~r/^  #{switch} /m, switch)
 
     for argv <- [
           ["-h"],
           ["--version", "--help"],
-          ["--list", "--session", "x", "a", "b", "-h"],
-          ["new", "--help"]
+          ["--list", "--session", "x", "a", "b", "-h"]
         ] do
       assert capture_io(fn -> assert CLI.main(argv) == 0 end) == help, inspect(argv)
     end
@@ -238,55 +230,5 @@ defmodule CodingAgent.CLITest do
 
     assert error_line(["--", "--session", dash]) =~ "at most one directory"
     assert Process.whereis(Helyx.Core) == nil
-  end
-
-  test "new scaffolds a product repo with explicit options or defaults", %{tmp_dir: dir} do
-    target = Path.join(dir, "crm")
-    argv = ~w(new crm --dir #{target} --platforms server,mobile --plugins memory,skills)
-    out = capture_io(fn -> assert CLI.main(argv) == 0 end)
-
-    assert out =~ "Created the product crm in #{target}." and out =~ "mix deps.get"
-    assert File.regular?(Path.join(target, "lib/crm.ex"))
-    assert File.regular?(Path.join(target, "ui/mobile/product.ts"))
-    refute File.exists?(Path.join(target, "ui/desktop"))
-    assert File.read!(Path.join(target, "mix.exs")) =~ ~s({:helyx, "~> 0.1"})
-
-    assert {:ok, %{platforms: ["server", "mobile"], plugins: ["memory", "skills"]}} =
-             ProductAgent.read_manifest(target)
-
-    File.cd!(dir, fn ->
-      capture_io(fn -> assert CLI.main(["new", "notes", "--plugins", " memory , "]) == 0 end)
-    end)
-
-    notes = Path.join(dir, "notes")
-    assert File.regular?(Path.join(notes, "ui/desktop/product.ts"))
-
-    assert {:ok, %{platforms: ["server", "desktop", "mobile"], plugins: ["memory"]}} =
-             ProductAgent.read_manifest(notes)
-
-    assert Process.whereis(Helyx.Core) == nil
-  end
-
-  test "new rejects bad input with status 1 and writes nothing", %{tmp_dir: dir} do
-    target = Path.join(dir, "out")
-
-    for {argv, expected} <- [
-          {["new"], "new takes one product name, got: []"},
-          {["new", "a", "b"], ~s(new takes one product name, got: ["a", "b"])},
-          {["new", "Bad-Name", "--dir", target], "not a valid app name"},
-          {["new", "helyx", "--dir", target], "taken by Helyx"},
-          {["new", "crm", "--dir", target, "--platforms", "ios"], ~s(unknown platform "ios")},
-          {["new", "crm", "--dir", target, "--platforms", ","], "pick at least one platform"},
-          {["new", "crm", "--dir", target, "--plugins", "bogus"], ~s(unknown plugin "bogus")},
-          {["new", "crm", "--dir", target, "--model", "fake/echo"],
-           "--model does not combine with new"}
-        ],
-        do: assert(error_line(argv) =~ expected, inspect(argv))
-
-    refute File.exists?(target)
-    File.mkdir_p!(target)
-    File.write!(Path.join(target, "keep"), "")
-    assert error_line(["new", "crm", "--dir", target]) =~ "is not empty"
-    assert File.ls!(target) == ["keep"]
   end
 end

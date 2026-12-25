@@ -3,8 +3,7 @@ defmodule Helyx.ProjectConfig do
   The project config of a repository, `<root>/.helyx/project.json`: a list
   of named shell scripts with lifecycle flags. A script with
   `runOnWorktreeCreate` runs in a new worktree in place of
-  `.helyx/worktree-setup` (`Helyx.Worktree.create/4`), and a script with
-  `runOnSettle` runs at `run_settle_hooks/2`. See
+  `.helyx/worktree-setup` (`Helyx.Worktree.create/4`). See
   `docs/features/worktree-sessions.md`.
   """
 
@@ -16,20 +15,14 @@ defmodule Helyx.ProjectConfig do
       :id,
       :name,
       :command,
-      run_on_worktree_create: false,
-      run_on_settle: false,
-      stop_on_settle: false,
-      preview_url: nil
+      run_on_worktree_create: false
     ]
 
     @type t :: %__MODULE__{
             id: String.t(),
             name: String.t(),
             command: String.t(),
-            run_on_worktree_create: boolean(),
-            run_on_settle: boolean(),
-            stop_on_settle: boolean(),
-            preview_url: String.t() | nil
+            run_on_worktree_create: boolean()
           }
   end
 
@@ -39,12 +32,9 @@ defmodule Helyx.ProjectConfig do
 
   @max_bytes 65_536
   @max_scripts 50
-  @settle_ms 120_000
 
   @flags [
-    {"runOnWorktreeCreate", :run_on_worktree_create},
-    {"runOnSettle", :run_on_settle},
-    {"stopOnSettle", :stop_on_settle}
+    {"runOnWorktreeCreate", :run_on_worktree_create}
   ]
 
   @doc false
@@ -52,9 +42,6 @@ defmodule Helyx.ProjectConfig do
 
   @doc false
   def max_scripts, do: @max_scripts
-
-  @doc false
-  def settle_ms, do: @settle_ms
 
   @doc """
   Reads and checks `<root>/.helyx/project.json`. A missing file gives no
@@ -73,25 +60,6 @@ defmodule Helyx.ProjectConfig do
     else
       :absent -> {:ok, %__MODULE__{}}
       {:error, reason} -> {:error, "#{file}: #{reason}"}
-    end
-  end
-
-  @doc """
-  Runs, in order in the worktree at `path`, each script of its project
-  config with `runOnSettle`, with `bash -c` and no tool hands (`hold: false`,
-  ADR 0004). All the scripts share one deadline, `settle_ms/0`; the option
-  `:settle_ms` replaces it, for tests only. The first failure stops the run.
-  The result is the output tail of the scripts, `nil` when none ran.
-  """
-  @spec run_settle_hooks(Path.t(), keyword()) :: {:ok, String.t() | nil} | {:error, String.t()}
-  def run_settle_hooks(path, opts \\ []) do
-    path = Path.expand(path)
-    limit = Keyword.get(opts, :settle_ms, settle_ms())
-
-    with {:ok, config} <- load(path) do
-      config.scripts
-      |> Enum.filter(& &1.run_on_settle)
-      |> Helyx.Worktree.run_scripts(path, limit, hold: false)
     end
   end
 
@@ -147,13 +115,7 @@ defmodule Helyx.ProjectConfig do
 
   defp script(%{"id" => id, "name" => name, "command" => command} = item)
        when is_binary(id) and is_binary(name) and is_binary(command) do
-    with {:ok, script} <- flags(item, %Script{id: id, name: name, command: command}) do
-      case Map.get(item, "previewUrl") do
-        nil -> {:ok, script}
-        url when is_binary(url) -> {:ok, %{script | preview_url: url}}
-        _other -> {:error, "\"previewUrl\" must be a string"}
-      end
-    end
+    flags(item, %Script{id: id, name: name, command: command})
   end
 
   defp script(_item),

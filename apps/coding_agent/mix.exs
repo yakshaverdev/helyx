@@ -72,7 +72,6 @@ defmodule CodingAgent.MixProject do
       {:helyx, path: "../.."},
       {:helyx_plugins, path: "../../plugins/bundled"},
       {:helyx_tui, path: "../../plugins/tui"},
-      {:telemetry, "~> 1.0"},
       {:req, "~> 0.5"},
       {:plug, "~> 1.16"},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}

@@ -5,23 +5,13 @@
 The user installs the coding agent once from the repository. After that, `helyx` starts the agent in any folder from a frozen build, and edits to the source do not change that build until the next install (#506).
 
 ```sh
-for d in . plugins/* apps/*; do (cd "$d" && mix deps.get --check-locked); done
-mix helyx.audit                         # requires Hex >= 2.8.0 and network access to hex.pm
+for d in . plugins/* apps/*; do (cd "$d" && mix deps.get --check-locked && mix hex.audit) || exit 1; done
 cd apps/coding_agent && mix helyx.install
 helyx                                   # the current folder
 helyx ~/Code/x --model claude-code/sonnet
 helyx . --resume
 helyx --version                         # helyx 0.1.0+<commit>
 ```
-
-## Pre-release dependency audit
-
-Before building a release or publishing Hex packages, fetch locked dependencies across each project and run `mix helyx.audit` from the repository root (#1012):
-
-- **Requirements:** Hex `>= 2.8.0` (`mix local.hex`), locked dependencies fetched in each project (`mix deps.get --check-locked`), and network access to `hex.pm` (`HEX_OFFLINE=0` is set explicitly so saved offline Hex config cannot mask advisories). Routine local `mix test` and `mix precommit` stay offline and do not invoke the audit.
-- **Scope:** Discovers every shipped Mix project (`.`, `plugins/*`, and `apps/*`) using root `mix.exs` project discovery and runs `mix hex.audit --check-unused-ignores` against each project's locked `mix.lock` without modifying manifests or lockfiles. Every project is checked and reported even if an earlier one fails.
-- **Outcomes:** Exits 0 only when every project reports clean. Any unresolved advisory/retirement (`findings`), missing lockfile, outdated Hex, unchecked dependencies, or registry/network failure (`error`) exits non-zero.
-- **Exceptions:** Avoid blanket ignores; unapproved `mix.exs` or global Hex ignores are overridden. If a temporary exception is unavoidable, record it in `.helyx/hex-audit-exceptions.json` scoped to one `project`, one `advisory` (or pinned `package@version` `retirement`), a written `reason`, and an ISO-8601 `expires` date (`YYYY-MM-DD`, at most 90 days ahead). Expired, malformed, or unused entries fail the audit.
 
 ## Interface changes
 

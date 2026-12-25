@@ -2,7 +2,7 @@ defmodule CodingAgent.Permissions do
   @moduledoc false
   @behaviour Helyx.Hook
 
-  @reads ~w(read grep find question todo tool_search skill session_read session_wait schedule_list subscription_list device_list request_secret)
+  @reads ~w(read grep find question todo tool_search skill session_read session_wait schedule_list subscription_list request_secret)
   @edits ~w(edit write)
 
   @impl true
