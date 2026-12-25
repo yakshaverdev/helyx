@@ -2,7 +2,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
   use ExUnit.Case, async: true
 
   alias Helyx.Hub.Store.SQLite
-  alias Helyx.Hub.Store.SQLite.Query
+  alias Helyx.Hub.Store.SQLite.{Query, Records}
 
   @moduletag :tmp_dir
 
@@ -16,24 +16,38 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     %{name: name, kind: kind, public_key: key || :crypto.strong_rand_bytes(32), created_at: 1}
   end
 
-  defp rec(id, owner, extra \\ %{}) do
-    base = %{session_id: id, owner: owner, cwd: "/w", model: "fake/echo"}
-    Map.merge(base, Map.merge(%{prompt: "", active_at: 10, created_at: 10}, extra))
+  defp open_shared(dir, users \\ []) do
+    path = Path.join(dir, "shared_#{System.unique_integer([:positive])}.db")
+    {:ok, cdb, cstmts} = Helyx.Store.Sqlite.open_and_prepare(path)
+    :ok = Helyx.Store.Sqlite.release_and_close(cdb, cstmts)
+    {:ok, db} = SQLite.open(path: path)
+    for name <- users, do: :ok = SQLite.add_user(db, user(name), 64, :infinity)
+    if users != [], do: :ok = SQLite.sync_sessions(db, user(hd(users)).id)
+    db
+  end
+
+  defp insert_session(db, id, opts \\ []) do
+    cwd = Keyword.get(opts, :cwd, "/w")
+    model = Keyword.get(opts, :model, "fake/echo")
+    parent = Keyword.get(opts, :parent_session_id)
+    prompt = Keyword.get(opts, :prompt)
+    created_at = Keyword.get(opts, :created_at, 10)
+    updated_at = Keyword.get(opts, :updated_at, created_at)
+
+    sql =
+      "INSERT INTO sessions (id, cwd, model, parent_session_id, prompt, created_at, updated_at) " <>
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+
+    :ok = Query.run(db, sql, [id, cwd, model, parent, prompt, created_at, updated_at])
   end
 
   defp mode(path), do: Bitwise.band(File.stat!(path).mode, 0o777)
 
-  defp open_mem(users \\ []) do
-    {:ok, db} = SQLite.open(path: nil)
-    for name <- users, do: :ok = SQLite.add_user(db, user(name), 64, :infinity)
-    db
-  end
-
-  defp check_v1(path, fun) do
+  defp check_v2(path, fun) do
     {:ok, db} = SQLite.open(path: path)
 
     assert Query.one(db, "SELECT version FROM _helyx_meta WHERE component = 'hub'", []) ==
-             {:ok, [1]}
+             {:ok, [2]}
 
     fun.(db)
     :ok = SQLite.close(db)
@@ -68,13 +82,25 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.close(db2)
     :ok = SQLite.close(db1)
 
-    check_v1(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
+    check_v2(path, fn db -> assert {:ok, [%{name: "ann"}]} = SQLite.users(db) end)
 
-    # In-memory store ends with its connection.
-    :ok = SQLite.close(open_mem(["ann"]))
-    mem = open_mem()
-    assert SQLite.users(mem) == {:ok, []}
-    :ok = SQLite.close(mem)
+    # Old v1 mirrored Hub DBs are refused cleanly at open time.
+    v1_db = Path.join(dir, "old_v1.db")
+    {:ok, v1_raw} = Exqlite.Sqlite3.open(v1_db)
+
+    :ok =
+      Exqlite.Sqlite3.execute(
+        v1_raw,
+        "CREATE TABLE _helyx_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT;" <>
+          "INSERT INTO _helyx_meta (component, version) VALUES ('hub', 1)"
+      )
+
+    :ok = Exqlite.Sqlite3.close(v1_raw)
+    assert SQLite.open(path: v1_db) == {:error, {:store_version, 1}}
+
+    # Nil/empty path is rejected; Hub requires a file DB shared with Core.
+    assert SQLite.open(path: nil) == {:error, {:invalid_option, :path}}
+    assert SQLite.open(path: "") == {:error, {:invalid_option, :path}}
 
     # Unknown schema versions and unrecognized databases refuse to open.
     bad = Path.join(dir, "bad.db")
@@ -130,7 +156,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     {:ok, idb} = SQLite.open(path: incomplete)
     :ok = Exqlite.Sqlite3.execute(idb.db, "DROP TABLE tokens")
     :ok = SQLite.close(idb)
-    assert SQLite.open(path: incomplete) == {:error, {:store_version, 1}}
+    assert SQLite.open(path: incomplete) == {:error, {:store_version, 2}}
 
     # Non-regular sidecar (e.g. directory at `-shm`) is refused without altering its mode.
     bad_sidecar = Path.join(dir, "sidecar.db")
@@ -192,7 +218,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     {:ok, db} = SQLite.open(path: path)
 
     assert Query.all(db, "SELECT component, version FROM _helyx_meta ORDER BY component", []) ==
-             {:ok, [["core", 1], ["hub", 1]]}
+             {:ok, [["core", 1], ["hub", 2]]}
 
     :ok = SQLite.close(db)
 
@@ -210,8 +236,8 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     for {:ok, hdb} <- hub_results, do: :ok = SQLite.close(hdb)
   end
 
-  test "expired deadlines roll back writes and failed queries return :failed" do
-    db = open_mem()
+  test "expired deadlines roll back writes and failed queries return :failed", %{tmp_dir: dir} do
+    db = open_shared(dir)
     past = System.monotonic_time(:millisecond)
     ann = user("ann").id
 
@@ -224,7 +250,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     :ok = SQLite.add_token(db, token("t1", ann), 16, :infinity)
     assert SQLite.revoke_token(db, :any, "t1", past) == {:error, :timeout}
-    assert SQLite.remove_user(db, ann, past) == {:error, :timeout}
+    assert SQLite.remove_user(db, ann, ann, past) == {:error, :timeout}
     assert {:ok, %{id: "t1"}} = SQLite.token(db, "t1")
 
     :ok = Exqlite.Sqlite3.execute(db.db, "DROP TABLE tokens")
@@ -233,8 +259,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.close(db)
   end
 
-  test "users and tokens enforce caps, uniqueness, scoping, ordering, and cascade" do
-    db = open_mem()
+  test "users and tokens enforce caps, uniqueness, scoping, ordering, and cascade",
+       %{tmp_dir: dir} do
+    db = open_shared(dir)
     {a, b} = {user("a").id, user("b").id}
 
     :ok = SQLite.add_user(db, user("a"), 2, :infinity)
@@ -271,14 +298,14 @@ defmodule Helyx.Hub.Store.SQLiteTest do
 
     # Removing a user cascades its tokens.
     :ok = SQLite.add_token(db, token("t4", a), 16, :infinity)
-    assert SQLite.remove_user(db, a, :infinity) == :ok
+    assert SQLite.remove_user(db, a, b, :infinity) == :ok
     assert SQLite.token(db, "t4") == {:error, :not_found}
-    assert SQLite.remove_user(db, a, :infinity) == {:error, :not_found}
+    assert SQLite.remove_user(db, a, b, :infinity) == {:error, :not_found}
     :ok = SQLite.close(db)
   end
 
-  test "projects keep icons and enforce unique names on update" do
-    db = open_mem(["ann"])
+  test "projects keep icons and enforce unique names on update", %{tmp_dir: dir} do
+    db = open_shared(dir, ["ann"])
     owner = user("ann").id
     a = %{id: "Axxxxxxxxxxx", owner: owner, name: "a", icon: "🚀", created_at: 1}
     b = %{id: "Bxxxxxxxxxxx", owner: owner, name: "b", icon: nil, created_at: 1}
@@ -298,8 +325,9 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.close(db)
   end
 
-  test "peers enforce cap, 64-byte names, key replacement, kind isolation, and delete" do
-    db = open_mem()
+  test "peers enforce cap, 64-byte names, key replacement, kind isolation, and delete",
+       %{tmp_dir: dir} do
+    db = open_shared(dir)
     long = String.duplicate("a", 64)
     new_key = :crypto.strong_rand_bytes(32)
 
@@ -326,95 +354,98 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     :ok = SQLite.close(db)
   end
 
-  test "records upsert, organize, enforce parent pairs, and preserve ownership" do
-    db = open_mem(["ann", "bob"])
-    {ann, bob} = {user("ann").id, user("bob").id}
-    get = &SQLite.record(db, &1)
+  test "records track sessions 1:1 via trigger, cascade on session delete, reset on delete/remove_user, and organize",
+       %{tmp_dir: dir} do
+    db = open_shared(dir)
+    {own, ann} = {user("own").id, user("ann").id}
 
-    # seen_record inserts with parent link and later updates only model and active_at.
-    first = rec("SEENxxxxxxxx", ann, %{parent_id: "PARENTxxxxxx", parent_kind: "child"})
-    assert :ok = SQLite.seen_record(db, first, :infinity)
+    # Pre-existing sessions inserted before sync_sessions are backfilled atomically.
+    insert_session(db, "PRExxxxxxxxx", prompt: "pre")
+    for name <- ["own", "ann"], do: :ok = SQLite.add_user(db, user(name), 64, :infinity)
+    :ok = SQLite.sync_sessions(db, own)
+    get = &SQLite.record(db, &1)
+    assert {:ok, %{owner: ^own, prompt: "pre"}} = get.("PRExxxxxxxxx")
+
+    # New sessions automatically get a 1:1 record via the `sessions` insert trigger.
+    insert_session(db, "CHILDxxxxxxx", parent_session_id: "PARENTxxxxxx", prompt: "hi")
 
     assert {:ok,
             %{
-              owner: ^ann,
+              owner: ^own,
               model: "fake/echo",
+              prompt: "hi",
               active_at: 10,
+              created_at: 10,
+              updated_at: 10,
               parent_id: "PARENTxxxxxx",
               parent_kind: "child"
-            }} = get.("SEENxxxxxxxx")
+            }} = get.("CHILDxxxxxxx")
 
-    :ok = SQLite.update_record(db, "SEENxxxxxxxx", %{title: "mine", labels: ["l"]}, :infinity)
-    moved = rec("SEENxxxxxxxx", bob, %{model: "b/two", active_at: 20, created_at: 20})
-    assert :ok = SQLite.seen_record(db, moved, :infinity)
+    # put_record sets explicit owner & thread_of, and rejects missing session rows.
+    assert SQLite.put_record(db, "MISSINGxxxxx", ann, nil, 10_000, :infinity) ==
+             {:error, :not_found}
 
-    assert {:ok, row} = get.("SEENxxxxxxxx")
-    assert %{owner: ^ann, cwd: "/w", model: "b/two", prompt: "", active_at: 20} = row
-    assert %{title: "mine", created_at: 10, parent_id: "PARENTxxxxxx", parent_kind: "child"} = row
-    assert SQLite.labels(db, ["SEENxxxxxxxx"]) == {:ok, %{"SEENxxxxxxxx" => ["l"]}}
+    insert_session(db, "THREADxxxxxx")
+    :ok = SQLite.put_record(db, "THREADxxxxxx", ann, "SESSIONxxxxx", 10_000, :infinity)
 
-    # Thread parent, NULL cwd, label cascade, and schema CHECK refusal on half-pair.
-    thread = rec("THREADxxxxxx", ann, %{parent_id: "SESSIONxxxxx", parent_kind: "thread"})
-    :ok = SQLite.put_record(db, thread, 10_000, :infinity)
-    assert {:ok, %{parent_id: "SESSIONxxxxx", parent_kind: "thread"}} = get.("THREADxxxxxx")
-    :ok = SQLite.put_record(db, rec("NULLxxxxxxxx", ann, %{cwd: nil}), :none, :infinity)
+    assert {:ok, %{owner: ^ann, parent_id: "SESSIONxxxxx", parent_kind: "thread"}} =
+             get.("THREADxxxxxx")
+
+    # delete_record resets Hub metadata & labels and returns ownership to default owner.
+    :ok =
+      SQLite.update_record(
+        db,
+        "THREADxxxxxx",
+        %{title: "t", visibility: "hub", labels: ["l"]},
+        :infinity
+      )
+
+    assert :ok = SQLite.delete_record(db, "THREADxxxxxx", own, :infinity)
+
+    assert {:ok, %{owner: ^own, title: "", visibility: "private", parent_id: nil}} =
+             get.("THREADxxxxxx")
+
+    assert {:ok, %{}} = SQLite.labels(db, ["THREADxxxxxx"])
+
+    # Deleting a session cascades its Hub record and labels via ON DELETE CASCADE.
+    insert_session(db, "NULLxxxxxxxx", cwd: nil)
+    :ok = SQLite.put_record(db, "NULLxxxxxxxx", ann, nil, :none, :infinity)
     :ok = SQLite.update_record(db, "NULLxxxxxxxx", %{labels: ["important"]}, :infinity)
     assert {:ok, %{cwd: nil}} = get.("NULLxxxxxxxx")
     assert {:ok, %{"NULLxxxxxxxx" => ["important"]}} = SQLite.labels(db, ["NULLxxxxxxxx"])
-    :ok = SQLite.delete_record(db, "NULLxxxxxxxx", :infinity)
+    :ok = Query.run(db, "DELETE FROM sessions WHERE id = ?1", ["NULLxxxxxxxx"])
+    assert get.("NULLxxxxxxxx") == {:error, :not_found}
     assert {:ok, %{}} = SQLite.labels(db, ["NULLxxxxxxxx"])
-    :ok = SQLite.seen_record(db, rec("PLAINxxxxxxx", ann), :infinity)
-    assert {:ok, %{parent_id: nil, parent_kind: nil}} = get.("PLAINxxxxxxx")
 
-    half_sql =
-      "INSERT INTO records (session_id, owner, cwd, model, active_at, created_at, " <>
-        "updated_at, parent_id) VALUES ('HALFxxxxxxxx', '#{ann}', '/w', 'fake/echo', " <>
-        "1, 1, 1, 'PARENTxxxxxx')"
-
-    assert {:error, _} = Exqlite.Sqlite3.execute(db.db, half_sql)
-
-    # ensure_records inserts missing rows and leaves existing rows unchanged.
-    a = rec("Axxxxxxxxxxx", ann, %{cwd: "/a", prompt: "pa"})
-    b = rec("Bxxxxxxxxxxx", ann, %{cwd: "/b", prompt: "pb", active_at: 20, created_at: 20})
-    assert :ok = SQLite.ensure_records(db, [a], :infinity)
-    :ok = SQLite.update_record(db, "Axxxxxxxxxxx", %{title: "t"}, :infinity)
-    changed = %{a | prompt: "other", model: "b/two", active_at: 99}
-    assert :ok = SQLite.ensure_records(db, [changed, b], :infinity)
-    assert {:ok, a_row} = get.("Axxxxxxxxxxx")
-    assert %{prompt: "pa", model: "fake/echo", active_at: 10, title: "t"} = a_row
-    assert {:ok, %{prompt: "pb", active_at: 20, cwd: "/b"}} = get.("Bxxxxxxxxxxx")
-
-    # put_record after a feed row sets the start's owner.
-    assert :ok = SQLite.seen_record(db, rec("RACExxxxxxxx", bob), :infinity)
-    start = rec("RACExxxxxxxx", ann, %{active_at: 20, created_at: 20})
-    assert :ok = SQLite.put_record(db, start, 10_000, :infinity)
-    assert {:ok, %{owner: ^ann, cwd: "/w", model: "fake/echo"}} = get.("RACExxxxxxxx")
-
-    # organize_record sets inbox columns without touching updated_at; missing row is :not_found.
+    # organize_record updates inbox columns without touching updated_at; missing session is :not_found.
+    insert_session(db, "Bxxxxxxxxxxx", cwd: "/b", prompt: "pb", created_at: 20, updated_at: 20)
     org = &SQLite.organize_record(db, &1, &2, :infinity)
     changes = %{pinned: true, snoozed_until: 900, settled_at: 50, last_read_seq: 7}
     assert :ok = org.("Bxxxxxxxxxxx", changes)
     assert {:ok, %{updated_at: 20} = org_row} = get.("Bxxxxxxxxxxx")
     assert Map.take(org_row, Map.keys(changes)) == changes
+    assert :ok = SQLite.reset_read_seq(db, "Bxxxxxxxxxxx", :infinity)
+    assert {:ok, %{last_read_seq: 0}} = get.("Bxxxxxxxxxxx")
     assert :ok = org.("Bxxxxxxxxxxx", %{})
     assert org.("AAAAAAAAAAAA", %{pinned: true}) == {:error, :not_found}
+
+    # remove_user resets owned records & labels back to default owner before deleting the user.
+    insert_session(db, "ANN_KEEPxxxx", created_at: 30, updated_at: 30)
+    :ok = SQLite.put_record(db, "ANN_KEEPxxxx", ann, nil, :none, :infinity)
+    :ok = SQLite.update_record(db, "ANN_KEEPxxxx", %{title: "ann", labels: ["x"]}, :infinity)
+    assert :ok = SQLite.remove_user(db, ann, own, :infinity)
+    assert {:ok, %{owner: ^own, title: "", updated_at: 30}} = get.("ANN_KEEPxxxx")
+    assert {:ok, %{}} = SQLite.labels(db, ["ANN_KEEPxxxx"])
     :ok = SQLite.close(db)
   end
 
-  test "owned/3 and search_scope/3 enforce visibility and index query plans" do
-    db = open_mem(["own"])
+  test "search_scope/3 enforces visibility and index query plans", %{tmp_dir: dir} do
+    db = open_shared(dir, ["own"])
     {own, ann, bob} = {user("own").id, user("ann").id, user("bob").id}
 
-    owned_sql =
-      "SELECT * FROM records WHERE owner = ?1 ORDER BY active_at DESC, session_id ASC LIMIT ?2"
-
-    owned_details = plan_details(db, owned_sql, [own, 50])
-    assert Enum.any?(owned_details, &String.contains?(&1, "records_owner_active_all"))
-    refute Enum.any?(owned_details, &String.contains?(&1, "TEMP B-TREE"))
-
     # Single-user hub: default owner excludes nothing without enumerating its own records.
-    :ok = SQLite.put_record(db, rec("OWN_PRIVxxxx", own), :none, :infinity)
-    :ok = SQLite.put_record(db, rec("OWN_HUBxxxxx", own), :none, :infinity)
+    insert_session(db, "OWN_PRIVxxxx")
+    insert_session(db, "OWN_HUBxxxxx")
     :ok = SQLite.update_record(db, "OWN_HUBxxxxx", %{visibility: "hub"}, :infinity)
     assert SQLite.search_scope(db, own, true) == {:ok, {:except, []}}
 
@@ -422,7 +453,8 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     for name <- ["ann", "bob"], do: :ok = SQLite.add_user(db, user(name), 64, :infinity)
 
     for {id, owner} <- [{"ANN_PRIVxxxx", ann}, {"ANN_HUBxxxxx", ann}, {"BOB_PRIVxxxx", bob}] do
-      :ok = SQLite.put_record(db, rec(id, owner), :none, :infinity)
+      insert_session(db, id)
+      :ok = SQLite.put_record(db, id, owner, nil, :none, :infinity)
     end
 
     :ok = SQLite.update_record(db, "ANN_HUBxxxxx", %{visibility: "hub"}, :infinity)
@@ -443,6 +475,214 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     scope_details = plan_details(db, scope_sql, [own])
     refute Enum.any?(scope_details, &String.starts_with?(&1, "SCAN r"))
     assert Enum.any?(scope_details, &String.contains?(&1, "SEARCH r USING INDEX"))
+
+    # Search streams use `records_owner` and `records_visibility` without temp B-tree sorts.
+    own_sql =
+      "SELECT s.id FROM records r JOIN sessions s ON s.id = r.session_id " <>
+        "WHERE r.owner = ?1 ORDER BY r.updated_at DESC, r.session_id ASC LIMIT 51"
+
+    own_details = plan_details(db, own_sql, [own])
+    assert Enum.any?(own_details, &String.contains?(&1, "records_owner"))
+    refute Enum.any?(own_details, &String.contains?(&1, "TEMP B-TREE"))
+
+    hub_sql =
+      "SELECT s.id FROM records r JOIN sessions s ON s.id = r.session_id " <>
+        "WHERE r.visibility = 'hub' ORDER BY r.updated_at DESC, r.session_id ASC LIMIT 51"
+
+    hub_details = plan_details(db, hub_sql, [])
+    assert Enum.any?(hub_details, &String.contains?(&1, "records_visibility"))
+    refute Enum.any?(hub_details, &String.contains?(&1, "TEMP B-TREE"))
+
+    # Dense queries drive from `sessions` indexes without temp B-tree sorts; sparse queries drive
+    # from `records` indexes (including MULTI-INDEX OR when shared `"hub"` rows exist).
+    {owned_dense_sql, owned_dense_args} = Records.owned_query(false, own, 257)
+    owned_dense_plan = plan_details(db, owned_dense_sql, owned_dense_args)
+    assert Enum.any?(owned_dense_plan, &String.contains?(&1, "idx_sessions_updated"))
+    refute Enum.any?(owned_dense_plan, &String.contains?(&1, "TEMP B-TREE"))
+
+    {owned_tie_sql, owned_tie_args} = Records.owned_tie_query(100, own, 2)
+    owned_tie_plan = plan_details(db, owned_tie_sql, owned_tie_args)
+    assert Enum.any?(owned_tie_plan, &String.contains?(&1, "idx_sessions_updated"))
+    refute Enum.any?(owned_tie_plan, &String.contains?(&1, "TEMP B-TREE"))
+
+    {owned_sparse_sql, owned_sparse_args} = Records.owned_query(true, ann, 257)
+    owned_sparse_plan = plan_details(db, owned_sparse_sql, owned_sparse_args)
+    assert Enum.any?(owned_sparse_plan, &String.contains?(&1, "records_owner"))
+
+    {saved_dense_sql, saved_dense_args} = Records.saved_query(false, own, nil, nil, 51)
+    saved_dense_plan = plan_details(db, saved_dense_sql, saved_dense_args)
+    assert Enum.any?(saved_dense_plan, &String.contains?(&1, "idx_sessions_updated"))
+    refute Enum.any?(saved_dense_plan, &String.contains?(&1, "TEMP B-TREE"))
+
+    {saved_cwd_sql, saved_cwd_args} = Records.saved_query(false, own, "/w", nil, 51)
+    saved_cwd_plan = plan_details(db, saved_cwd_sql, saved_cwd_args)
+    assert Enum.any?(saved_cwd_plan, &String.contains?(&1, "idx_sessions_cwd_updated"))
+    refute Enum.any?(saved_cwd_plan, &String.contains?(&1, "TEMP B-TREE"))
+
+    {saved_sparse_sql, saved_sparse_args} = Records.saved_query(true, bob, nil, nil, 51)
+    saved_sparse_plan = plan_details(db, saved_sparse_sql, saved_sparse_args)
+    assert Enum.any?(saved_sparse_plan, &String.contains?(&1, "MULTI-INDEX OR"))
+    assert Enum.any?(saved_sparse_plan, &String.contains?(&1, "records_owner"))
+    assert Enum.any?(saved_sparse_plan, &String.contains?(&1, "records_visibility"))
+    refute Enum.any?(saved_sparse_plan, &String.starts_with?(&1, "SCAN s"))
+
+    {newest_dense_sql, newest_dense_args} = Records.newest_query(false, own, "/w")
+    newest_dense_plan = plan_details(db, newest_dense_sql, newest_dense_args)
+    assert Enum.any?(newest_dense_plan, &String.contains?(&1, "idx_sessions_cwd_updated"))
+    refute Enum.any?(newest_dense_plan, &String.contains?(&1, "TEMP B-TREE"))
+
+    {newest_sparse_sql, newest_sparse_args} = Records.newest_query(true, ann, "/w")
+    newest_sparse_plan = plan_details(db, newest_sparse_sql, newest_sparse_args)
+    assert Enum.any?(newest_sparse_plan, &String.contains?(&1, "records_owner"))
+
+    :ok = SQLite.close(db)
+  end
+
+  test "dense owned breaks timestamp ties ascending at page boundary and sparse ratio holds above 1,000 rows",
+       %{tmp_dir: dir} do
+    db = open_shared(dir, ["own", "ann", "bob"])
+    {own, ann, bob} = {user("own").id, user("ann").id, user("bob").id}
+
+    # Exceed `@sparse_low` (1_000) so `own` takes the dense `idx_sessions_updated` two-step path.
+    :ok =
+      Query.transaction(db, :infinity, fn ->
+        for i <- 1..1_005 do
+          id = "OLD" <> String.pad_leading(Integer.to_string(i), 9, "0")
+          insert_session(db, id, cwd: "/w", created_at: 50, updated_at: 50)
+        end
+
+        for id <- ["000000000001", "000000000002", "000000000003"] do
+          insert_session(db, id, cwd: "/w", created_at: 100, updated_at: 100)
+        end
+
+        for i <- 1..255 do
+          id = "NEW" <> String.pad_leading(Integer.to_string(i), 9, "0")
+          insert_session(db, id, cwd: "/w", created_at: 200, updated_at: 200)
+        end
+
+        :ok
+      end)
+
+    assert Records.sparse_owned?(db, own) == {:ok, false}
+    assert {:ok, owned} = SQLite.owned(db, own, 257)
+    assert length(owned) == 257
+    assert Enum.at(owned, 255).session_id == "000000000001"
+    assert Enum.at(owned, 256).session_id == "000000000002"
+
+    # Sparse non-default user with one own session and one shared `"hub"` session.
+    insert_session(db, "ANN_OWNxxxxx", cwd: "/w", created_at: 150, updated_at: 150)
+    :ok = SQLite.put_record(db, "ANN_OWNxxxxx", ann, nil, 10_000, :infinity)
+    :ok = SQLite.update_record(db, "NEW000000001", %{visibility: "hub"}, :infinity)
+
+    for id <- ["ANN_OWNxxxxx", "NEW000000001"] do
+      :ok =
+        Query.run(
+          db,
+          "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, 'message', '2026-01-01T00:00:00Z', '{}')",
+          [id]
+        )
+    end
+
+    assert {:ok, [%{session_id: "NEW000000001"}, %{session_id: "ANN_OWNxxxxx"}]} =
+             SQLite.saved(db, ann, "/w", nil, 10)
+
+    assert {:ok, %{session_id: "ANN_OWNxxxxx"}} = SQLite.newest(db, ann, "/w")
+
+    # Above `@sparse_low` (1,001 own rows or 1 own + 1,000 shared rows) still selects records-first
+    # when those rows are <= 25% of the database.
+    :ok =
+      Query.transaction(db, :infinity, fn ->
+        :ok =
+          Query.exec(db, """
+          WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3000)
+          INSERT INTO sessions (id, cwd, model, prompt, created_at, updated_at)
+          SELECT printf('OWN%09d', x), '/w', 'm', '', 300, 300 FROM cnt
+          """)
+
+        :ok =
+          Query.run(
+            db,
+            "UPDATE records SET owner = ?1 WHERE session_id LIKE 'OLD%' AND session_id <= 'OLD000001000'",
+            [ann]
+          )
+
+        :ok =
+          Query.run(
+            db,
+            "UPDATE records SET visibility = 'hub' WHERE session_id LIKE 'OWN%' AND session_id <= 'OWN000000999'",
+            []
+          )
+
+        insert_session(db, "BOB_OWNxxxxx", cwd: "/w", created_at: 10, updated_at: 10)
+
+        :ok =
+          Query.run(db, "UPDATE records SET owner = ?1 WHERE session_id = 'BOB_OWNxxxxx'", [bob])
+
+        :ok
+      end)
+
+    assert Records.sparse_owned?(db, ann) == {:ok, true}
+    assert Records.sparse_readable?(db, bob) == {:ok, true}
+    assert Records.sparse_owned?(db, own) == {:ok, false}
+
+    :ok = SQLite.close(db)
+  end
+
+  test "saved and newest exclude 0-message and child sessions and cut prompts on UTF-8 boundary",
+       %{tmp_dir: dir} do
+    db = open_shared(dir, ["own"])
+    own = user("own").id
+
+    for {id, at} <- [{"VAL1xxxxxxxx", 10}, {"VAL2xxxxxxxx", 20}] do
+      insert_session(db, id,
+        cwd: "/w",
+        prompt: String.duplicate("a", 1_021) <> "😀tail",
+        created_at: at,
+        updated_at: at
+      )
+
+      :ok =
+        Query.run(
+          db,
+          "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES (?1, 'message', '2026-01-01T00:00:00Z', '{}')",
+          [id]
+        )
+    end
+
+    insert_session(db, "EMPTYxxxxxxx", cwd: "/w", created_at: 50, updated_at: 50)
+
+    insert_session(db, "CHILDxxxxxxx",
+      cwd: "/w",
+      parent_session_id: "VAL2xxxxxxxx",
+      created_at: 60,
+      updated_at: 60
+    )
+
+    :ok =
+      Query.run(
+        db,
+        "INSERT INTO session_entries (session_id, type, timestamp, payload) VALUES ('CHILDxxxxxxx', 'message', '2026-01-01T00:00:00Z', '{}')",
+        []
+      )
+
+    expected_prompt = String.duplicate("a", 1_021)
+
+    assert {:ok,
+            [
+              %{session_id: "VAL2xxxxxxxx", prompt: ^expected_prompt},
+              %{session_id: "VAL1xxxxxxxx"}
+            ]} = SQLite.saved(db, own, "/w", nil, 2)
+
+    assert {:ok, %{session_id: "VAL2xxxxxxxx"}} = SQLite.newest(db, own, "/w")
+
+    assert {:ok, [%{session_id: "CHILDxxxxxxx"}, %{session_id: "EMPTYxxxxxxx"}]} =
+             SQLite.search(db, own, %{limit: 1})
+
+    assert {:ok, owned} = SQLite.owned(db, own, 4)
+
+    assert Enum.map(owned, & &1.session_id) ==
+             ~w(CHILDxxxxxxx EMPTYxxxxxxx VAL2xxxxxxxx VAL1xxxxxxxx)
+
     :ok = SQLite.close(db)
   end
 end

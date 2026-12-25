@@ -4,11 +4,18 @@ defmodule Helyx.Hub.RulesTest do
   alias Helyx.Hub.{Live, Rules}
   alias Helyx.Hub.Store.SQLite
 
-  setup do
-    {:ok, db} = SQLite.open(path: nil)
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    path = Path.join(dir, "helyx.db")
+    {:ok, cdb, cstmts} = Helyx.Store.Sqlite.open_and_prepare(path)
+    :ok = Helyx.Store.Sqlite.release_and_close(cdb, cstmts)
+    {:ok, db} = SQLite.open(path: path)
 
     for id <- ~w(owner ann bob),
         do: :ok = SQLite.add_user(db, %{id: id, name: id, created_at: 1}, 64, :infinity)
+
+    :ok = SQLite.sync_sessions(db, "owner")
 
     state = %{
       store: SQLite,
@@ -23,11 +30,20 @@ defmodule Helyx.Hub.RulesTest do
     %{state: state, db: db, connection: db.db}
   end
 
-  defp row(conn, session, owner, visibility) do
+  defp session(conn, id) do
     sql =
-      "INSERT INTO records (session_id, owner, cwd, model, active_at, visibility, created_at," <>
-        " updated_at) VALUES ('#{session}', '#{owner}', '/w', 'fake/echo', 1, '#{visibility}'," <>
-        " 1, 1)"
+      "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
+        "VALUES ('#{id}', '/w', 'fake/echo', 1, 1)"
+
+    :ok = Exqlite.Sqlite3.execute(conn, sql)
+  end
+
+  defp row(conn, id, owner, visibility) do
+    session(conn, id)
+
+    sql =
+      "UPDATE records SET owner = '#{owner}', visibility = '#{visibility}', updated_at = 1 " <>
+        "WHERE session_id = '#{id}'"
 
     :ok = Exqlite.Sqlite3.execute(conn, sql)
   end
@@ -46,38 +62,38 @@ defmodule Helyx.Hub.RulesTest do
   defp auth(user, token \\ nil), do: %{user: user, token: token}
   defp handle(state, req), do: Rules.handle(req, :infinity, state)
 
-  defp ask(state, user, kind, session, touch, exists? \\ true),
-    do: handle(state, {:session, auth(user), kind, session, exists?, touch})
+  defp ask(state, user, kind, session_id),
+    do: handle(state, {:session, auth(user), kind, session_id})
 
   test "record ACL matrix and readable filtering", %{state: state, connection: conn} do
-    {sh, pr, no} = {"SHAREDxxxxxx", "PRIVATExxxxx", "NOROWxxxxxxx"}
+    {sh, pr, no, missing} = {"SHAREDxxxxxx", "PRIVATExxxxx", "NOROWxxxxxxx", "MISSINGxxxxx"}
     {nf, snf} = {{:error, :not_found}, {:error, :session_not_found}}
     row(conn, sh, "ann", "hub")
     row(conn, pr, "ann", "private")
+    session(conn, no)
 
     cases =
       [
-        {"bob", :read, sh, true, :ok},
-        {"bob", :write, sh, true, {:error, :forbidden}},
-        {"bob", :resume, sh, true, nf},
-        {"ann", :write, sh, true, :ok},
-        {"owner", :write, no, true, :ok},
-        {"bob", :write, no, true, snf},
-        {"owner", :resume, no, false, nf}
+        {"bob", :read, sh, :ok},
+        {"bob", :write, sh, {:error, :forbidden}},
+        {"bob", :resume, sh, nf},
+        {"ann", :write, sh, :ok},
+        {"owner", :write, no, :ok},
+        {"bob", :write, no, snf},
+        {"owner", :resume, missing, nf}
       ] ++
         for(
           u <- ~w(bob owner),
           {k, e} <- [read: snf, write: snf, resume: nf],
-          do: {u, k, pr, true, e}
+          do: {u, k, pr, e}
         ) ++
-        for(u <- ~w(owner bob), k <- [:read, :write], do: {u, k, no, false, snf})
+        for(u <- ~w(owner bob), k <- [:read, :write], do: {u, k, missing, snf})
 
-    for {user, kind, session, exists?, expected} <- cases do
-      assert ask(state, user, kind, session, nil, exists?) == expected,
-             inspect({user, kind, session, exists?})
+    for {user, kind, id, expected} <- cases do
+      assert ask(state, user, kind, id) == expected, inspect({user, kind, id})
     end
 
-    ids = [sh, pr, no]
+    ids = [sh, pr, no, missing]
     assert handle(state, {:readable, auth("bob"), ids}) == {:ok, [sh]}
     assert handle(state, {:readable, auth("owner"), ids}) == {:ok, [sh, no]}
   end
@@ -96,9 +112,10 @@ defmodule Helyx.Hub.RulesTest do
     row(conn, "s10000xxxxxx", "ann", "private")
     assert Live.reserve(state, "ann", first, true) == {:error, :too_many_records}
 
-    start = %{session_id: "s10001xxxxxx", cwd: "/w", model: "fake/echo"}
+    session(conn, "s10001xxxxxx")
+    start = %{session_id: "s10001xxxxxx"}
     assert handle(state, {:started, auth("ann"), start}) == {:error, :too_many_records}
-    :ok = Exqlite.Sqlite3.execute(conn, "DELETE FROM records WHERE session_id = 's10000xxxxxx'")
+    :ok = Exqlite.Sqlite3.execute(conn, "DELETE FROM sessions WHERE id = 's10000xxxxxx'")
     assert handle(state, {:started, auth("ann"), start}) == :ok
     assert {:ok, %{owner: "ann", prompt: ""}} = SQLite.record(db, "s10001xxxxxx")
   end
@@ -106,45 +123,48 @@ defmodule Helyx.Hub.RulesTest do
   test "default owner derived record updates have no row cap",
        %{state: state, db: db, connection: conn} do
     insert_rows(conn, "o", "owner", 10_000)
-    found = %{cwd: "/w", model: "fake/echo"}
-    update = &handle(state, {:record_update, auth("owner"), &1, found, %{title: "t"}})
+    session(conn, "DERIVED1xxxx")
+    session(conn, "DERIVED2xxxx")
+    update = &handle(state, {:record_update, auth("owner"), &1, %{title: "t"}})
 
     assert {:ok, %{session: "DERIVED1xxxx"}} = update.("DERIVED1xxxx")
     assert {:ok, %{session: "DERIVED2xxxx"}} = update.("DERIVED2xxxx")
     assert {:ok, %{owner: "owner", cwd: "/w"}} = SQLite.record(db, "DERIVED2xxxx")
   end
 
-  test "start validates user cwd bounds and fails cleanly when Core is stopped",
-       %{state: state} do
+  test "start validates user cwd bounds, unread reset retry, and credentials revoke",
+       %{state: state, db: db, connection: conn} do
     for {user, bytes, expected} <- [
+          {"ann", nil, :ok},
           {"ann", 4_096, :ok},
           {"ann", 1, :ok},
           {"ann", 0, {:error, :bad_params}},
           {"ann", 4_097, {:error, :bad_params}},
+          {"owner", nil, :ok},
           {"owner", 4_097, :ok}
         ] do
       assert handle(state, {:start, auth(user), bytes}) == expected, "#{user}:#{bytes}"
     end
 
-    start = %{session_id: "NOMODELxxxxx", cwd: "/w", model: nil}
-    stopped = %{state | core: :core_that_does_not_run}
-    assert handle(stopped, {:started, auth("ann"), start}) == {:error, :failed}
-  end
+    # A failed reset_read_seq keeps unread true and retries on the next turn_end until cleared.
+    session(conn, "RETRYxxxxxxx")
+    :ok = SQLite.organize_record(db, "RETRYxxxxxxx", %{last_read_seq: 50}, :infinity)
+    past = System.monotonic_time(:millisecond) - 1
+    rstate = Map.put(state, :ends, %{})
+    rstate = Helyx.Hub.Records.turn_end(rstate, "RETRYxxxxxxx", "inst2", 5, past)
+    assert {:ok, %{unread: true}} = handle(rstate, {:record_get, auth("owner"), "RETRYxxxxxxx"})
 
-  test "first text sets prompt once; resume bumps active_at; credentials revoke",
-       %{state: state, db: db, connection: conn} do
-    row(conn, "MINExxxxxxxx", "ann", "private")
-    assert ask(state, "ann", :write, "MINExxxxxxxx", {:touch, "first"}) == :ok
-    assert ask(state, "ann", :write, "MINExxxxxxxx", {:touch, "second"}) == :ok
-    assert {:ok, %{prompt: "first", active_at: at}} = SQLite.record(db, "MINExxxxxxxx")
-    assert at > 1
-    assert ask(state, "owner", :write, "NOROWxxxxxxx", {:touch, "x"}) == :ok
-    assert SQLite.record(db, "NOROWxxxxxxx") == {:error, :not_found}
+    rstate = Helyx.Hub.Records.turn_end(rstate, "RETRYxxxxxxx", "inst2", 10, :infinity)
 
-    :ok = Exqlite.Sqlite3.execute(conn, "UPDATE records SET active_at = 1")
-    assert ask(state, "ann", :resume, "MINExxxxxxxx", {:touch, nil}) == :ok
-    assert {:ok, %{prompt: "first", active_at: moved}} = SQLite.record(db, "MINExxxxxxxx")
-    assert moved > 1
+    assert {:ok, %{unread: true, last_read_seq: 0}} =
+             handle(rstate, {:record_get, auth("owner"), "RETRYxxxxxxx"})
+
+    # Explicit mark_read while pending immediately clears unread.
+    :ok = SQLite.organize_record(db, "RETRYxxxxxxx", %{last_read_seq: 50}, :infinity)
+    pstate = Helyx.Hub.Records.turn_end(rstate, "RETRYxxxxxxx", "inst3", 3, past)
+
+    assert {:ok, %{unread: false, last_read_seq: 3}} =
+             handle(pstate, {:record_organize, auth("owner"), "RETRYxxxxxxx", {:mark_read, nil}})
 
     token = %{id: "TOKENxxxxxxx", user_id: "ann", name: "t", key: "k", created_at: 1}
     :ok = SQLite.add_token(db, token, 16, :infinity)

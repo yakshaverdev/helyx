@@ -15,7 +15,10 @@ defmodule Helyx.Transport.WebSocket.TLSTest do
 
   defp serve(context) do
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    data = Path.join(context.tmp_dir, "data")
+    File.mkdir_p!(data)
+    File.chmod!(data, 0o700)
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
     {:ok, tls} = TLS.ensure(context.tmp_dir)
     hub_spec = Supervisor.child_spec({Hub, core: core, default_owner: "owner"}, id: :hub)
     hub = start_supervised!(hub_spec)

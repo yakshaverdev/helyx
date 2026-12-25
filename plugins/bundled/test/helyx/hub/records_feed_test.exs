@@ -38,7 +38,8 @@ defmodule Helyx.Hub.RecordsFeedTest do
     Enum.each([dir, data], &File.chmod!(&1, 0o700))
 
     start_supervised!(
-      {Helyx.Core, name: core, plugins: [Fake, Question], sessions_dir: data},
+      {Helyx.Core,
+       name: core, plugins: [Fake, Question, Helyx.Test.Tool.Block], sessions_dir: data},
       id: :core
     )
 
@@ -55,7 +56,6 @@ defmodule Helyx.Hub.RecordsFeedTest do
     [
       core: context.core,
       default_owner: "owner",
-      path: Path.join(context.tmp_dir, "hub.db"),
       server_token: fn -> @server_token end
     ] ++ opts
   end
@@ -198,10 +198,12 @@ defmodule Helyx.Hub.RecordsFeedTest do
   defp place(context, ann_id),
     do: Hub.call(context.hub, {:start, %{user: ann_id, token: nil}, byte_size(File.cwd!())})
 
-  defp silent_child(context) do
-    child = start_core(context)
-    Events.wait_until(fn -> MapSet.member?(hub_state(context.hub).silent, child.id) end)
-    child
+  defp pending_session(context, id) do
+    {:ok, session} =
+      Helyx.Sessions.start(context.core, id: id, cwd: File.cwd!(), model: "fake/echo")
+
+    Events.wait_until(fn -> Live.running?(hub_state(context.hub), session.id) end)
+    session
   end
 
   defp reserve_place(:down, context, ann_id) do
@@ -209,34 +211,32 @@ defmodule Helyx.Hub.RecordsFeedTest do
 
     starter =
       spawn_link(fn ->
-        :ok = place(context, ann_id)
-        send(parent, :placed)
+        {:ok, id} = place(context, ann_id)
+        send(parent, {:placed, id})
 
         receive do
           :die -> :ok
         end
       end)
 
-    assert_receive :placed
-    fn -> send(starter, :die) end
+    assert_receive {:placed, id}
+    {id, fn -> send(starter, :die) end}
   end
 
   defp reserve_place(kind, context, ann_id) do
-    :ok = place(context, ann_id)
+    {:ok, id} = place(context, ann_id)
 
-    case kind do
-      :release ->
-        fn -> assert Hub.call(context.hub, :release) == :ok, "release: call failed" end
+    clear =
+      case kind do
+        :release ->
+          fn -> assert Hub.call(context.hub, :release) == :ok, "release: call failed" end
 
-      :started ->
-        s = %{session_id: "s_started", cwd: File.cwd!(), model: "fake/echo", thread_of: nil}
-        req = {:started, %{user: ann_id, token: nil}, s, nil}
-        fn -> assert Hub.call(context.hub, req) == :ok, "started: call failed" end
+        :expired ->
+          monitor = Map.fetch!(hub_state(context.hub).reserved, self()).monitor
+          fn -> send(context.hub, {:place_expired, self(), monitor}) end
+      end
 
-      :expired ->
-        monitor = Map.fetch!(hub_state(context.hub).reserved, self()).monitor
-        fn -> send(context.hub, {:place_expired, self(), monitor}) end
-    end
+    {id, clear}
   end
 
   test "initial subscribe, ordering, live updates, delete, get, project delete, and resume",
@@ -280,13 +280,15 @@ defmodule Helyx.Hub.RecordsFeedTest do
       _ = wait_record(feed, first, check)
     end
 
+    ok!(owner, "hub.records.update", %{"session" => first, "title" => "custom"})
+    poll(context.hub)
+    _ = wait_record(feed, first, &(&1["title"] == "custom"))
+
     ok!(owner, "hub.records.delete", %{"session" => first})
     poll(context.hub)
-    assert %{"kind" => "removed", "session" => ^first} = wait_record(feed, first)
 
-    assert %{"result" => %{"record" => _}} = req(owner, "hub.records.get", %{"session" => first})
-    poll(context.hub)
-    assert %{"kind" => "new", "record" => %{"session" => ^first}} = wait_record(feed, first)
+    assert %{"kind" => "changed", "record" => %{"session" => ^first, "title" => ""}} =
+             wait_record(feed, first, &(&1["title"] == ""))
 
     %{"result" => %{"project" => %{"id" => project}}} =
       req(owner, "hub.projects.create", %{"name" => "work"})
@@ -305,17 +307,10 @@ defmodule Helyx.Hub.RecordsFeedTest do
     for {id, text} <- [{a, "a"}, {b, "b"}] do
       ok!(owner, "prompt", %{"session" => id, "text" => text})
       ok!(owner, "stop", %{"session" => id})
-      ok!(owner, "hub.records.delete", %{"session" => id})
     end
 
-    scan_feed = open(context.port)
-    {before_scan, false} = subscribe(scan_feed)
-    refute a in ids(before_scan) or b in ids(before_scan)
     %{"result" => %{"session" => resumed}} = req(owner, "resume", %{"cwd" => folder})
-    poll(context.hub)
-    %{"records" => scanned} = next_full(scan_feed)
-
-    assert resumed in [a, b] and a in ids(scanned) and b in ids(scanned)
+    assert resumed in [a, b]
   end
 
   test "no-subscriber silence, subscription lifecycle, close cleanup, and token revocation",
@@ -329,13 +324,23 @@ defmodule Helyx.Hub.RecordsFeedTest do
     assert hub_state(context.hub).records == %{}
 
     {ann_id, token, ann} = user(context, "ann")
-    :ok = place(context, ann_id)
-    silent = silent_child(context)
+    {:ok, pending_id} = place(context, ann_id)
+    pending = pending_session(context, pending_id)
 
     owner = open(context.port)
     {records, false} = subscribe(owner)
     assert normal.id in ids(records)
-    refute silent.id in ids(records)
+    refute pending.id in ids(records)
+
+    # Pending non-default starts are hidden across search, get, and sessions.live too.
+    assert %{"result" => %{"items" => items}} = req(owner, "hub.records.search", %{})
+    refute Enum.any?(items, &(&1["session"] == pending.id))
+
+    assert %{"error" => %{"code" => "session_not_found"}} =
+             req(owner, "hub.records.get", %{"session" => pending.id})
+
+    assert %{"result" => %{"sessions" => live_items}} = req(owner, "sessions.live", %{})
+    refute Enum.any?(live_items, &(&1["id"] == pending.id))
 
     assert %{"error" => %{"code" => "too_many_subscriptions"}} =
              req(owner, "records.subscribe", %{})
@@ -378,22 +383,69 @@ defmodule Helyx.Hub.RecordsFeedTest do
     ok!(ann, "hub.records.delete", %{"session" => id})
     poll(context.hub)
 
-    for s <- [owner, bob], do: assert_marker(s)
-    assert {[], false} = subscribe(open(context.port))
+    # Deleting ann's record hands the session back to default owner; bob still sees nothing.
+    assert_marker(bob)
+    assert %{"kind" => "changed", "record" => %{"session" => ^id}} = wait_record(owner, id)
+
+    # Removing a user refreshes default owner's feed with that user's remaining sessions.
+    kept_id = start(ann)
+    assert :ok = Hub.remove_user(context.hub, ann_id)
+    assert %{"records" => rows} = next_full(owner)
+    assert kept_id in ids(rows)
+  end
+
+  test "feed pushes Turn 1 prompt while a tool blocks the turn", context do
+    context = serve(context)
+    holder = :"block_#{System.unique_integer([:positive])}"
+    Process.register(self(), holder)
+
+    call = %Helyx.Message.ToolCall{
+      id: "b1",
+      name: "block",
+      arguments: %{"to" => Atom.to_string(holder)}
+    }
+
+    :ok = Fake.script(context.core, "block", [[call]])
+
+    feed = open(context.port)
+    owner = open(context.port)
+    {[], false} = subscribe(feed)
+
+    %{"result" => %{"session" => id}} =
+      req(owner, "start", %{"cwd" => File.cwd!(), "model" => "fake/block"})
+
+    _ = wait_record(feed, id)
+
+    ok!(owner, "prompt", %{"session" => id, "text" => "turn one title"})
+    assert_receive {:blocked, ^id}
+    change = wait_record(feed, id, &(&1["prompt"] == "turn one title"))
+    assert get_in(change, ["record", "status"]) == "running"
+    assert get_in(change, ["record", "prompt"]) == "turn one title"
   end
 
   test "the first reply keeps a live record beside a full page", context do
     context = serve(context)
     state = hub_state(context.hub)
     session = start_core(context)
-    Events.wait_until(fn -> match?({:ok, _row}, state.store.record(state.db, session.id)) end)
-    {:ok, row} = state.store.record(state.db, session.id)
-    :ok = state.store.touch_record(state.db, session.id, 0, nil, :infinity)
+    Events.wait_until(fn -> Live.running?(hub_state(context.hub), session.id) end)
+
+    :ok =
+      Exqlite.Sqlite3.execute(
+        state.db.db,
+        "UPDATE sessions SET updated_at = 0 WHERE id = '#{session.id}'"
+      )
+
+    :ok = Exqlite.Sqlite3.execute(state.db.db, "BEGIN")
 
     for n <- 1..300 do
-      record = %{row | session_id: "r#{n}", active_at: n, created_at: n}
-      :ok = state.store.put_record(state.db, record, :none, :infinity)
+      sql =
+        "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
+          "VALUES ('r#{n}', '/w', 'fake/echo', #{n}, #{n})"
+
+      :ok = Exqlite.Sqlite3.execute(state.db.db, sql)
     end
+
+    :ok = Exqlite.Sqlite3.execute(state.db.db, "COMMIT")
 
     {records, true} = subscribe(open(context.port))
     assert session.id in ids(records)
@@ -608,25 +660,78 @@ defmodule Helyx.Hub.RecordsFeedTest do
     assert %{"type" => "res", "id" => "m"} = Client.res(owner, "m")
   end
 
-  test "clearing an in-flight start place flushes silent child records", context do
+  test "clearing an in-flight start place flushes abandoned sessions and late started removes them",
+       context do
     context = serve(context)
     {ann_id, _token, ann} = user(context, "ann")
     feed = open(context.port)
     {[], false} = subscribe(feed)
+    {[], false} = subscribe(ann)
 
-    for {kind, check_hidden?} <- [release: true, started: false, down: false, expired: false] do
-      clear = reserve_place(kind, context, ann_id)
-      child = silent_child(context)
+    for {kind, check_hidden?} <- [release: true, down: false, expired: false] do
+      {id, clear} = reserve_place(kind, context, ann_id)
+      child = pending_session(context, id)
 
       if check_hidden? do
         {records, _more} = subscribe(open(context.port))
-        refute child.id in ids(records), "#{kind}: silent child should be hidden before clear"
+        refute child.id in ids(records), "#{kind}: pending session should be hidden before clear"
       end
 
       clear.()
       change = wait_record(feed, child.id)
       assert get_in(change, ["record", "session"]) == child.id, "#{kind}: flushed record"
-      assert hub_state(context.hub).silent == MapSet.new(), "#{kind}: silent cleared"
+
+      owner_check = open(context.port)
+
+      assert %{"result" => %{"record" => %{"session" => ^id}}} =
+               req(owner_check, "hub.records.get", %{"session" => id})
+
+      # Late `started` after expiry resets prior owner metadata/labels, revokes owner + third-user
+      # subscriptions, and sends `"removed"` to default owner.
+      if kind == :expired do
+        {_bob_id, _bob_token, bob_sub} = user(context, "bob")
+
+        %{"result" => %{"project" => %{"id" => proj_id}}} =
+          req(owner_check, "hub.projects.create", %{"name" => "owner_proj"})
+
+        assert %{"ok" => true} =
+                 req(owner_check, "hub.records.update", %{
+                   "session" => id,
+                   "project" => proj_id,
+                   "title" => "owner title",
+                   "labels" => ["secret"],
+                   "visibility" => "hub"
+                 })
+
+        assert %{"kind" => "changed", "record" => %{"visibility" => "hub"}} =
+                 wait_record(feed, id)
+
+        owner_sub = open(context.port)
+        assert %{"ok" => true} = req(owner_sub, "subscribe", %{"session" => id})
+        assert %{"ok" => true} = req(bob_sub, "subscribe", %{"session" => id})
+
+        req =
+          {:started, %{user: ann_id, token: nil}, %{session_id: id, thread_of: nil},
+           Helyx.Session.pid(child)}
+
+        assert Hub.call(context.hub, req) == :ok
+        assert Client.until_close(owner_sub) == {:close, 4403}
+        assert Client.until_close(bob_sub) == {:close, 4403}
+        assert %{"kind" => "removed", "session" => ^id} = wait_record(feed, id)
+
+        assert %{
+                 "kind" => "changed",
+                 "record" => %{
+                   "session" => ^id,
+                   "project" => nil,
+                   "title" => "",
+                   "labels" => [],
+                   "visibility" => "private"
+                 }
+               } = wait_record(ann, id)
+      end
+
+      :gen_tcp.close(owner_check)
     end
 
     :gen_tcp.close(ann)

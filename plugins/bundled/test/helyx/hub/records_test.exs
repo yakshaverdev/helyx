@@ -14,17 +14,10 @@ defmodule Helyx.Hub.RecordsTest do
 
   setup %{tmp_dir: dir} = context do
     core = :"core_#{System.unique_integer([:positive])}"
-    core_opts = [name: core, plugins: [Fake, Helyx.Test.Tool.Block]]
-
-    core_opts =
-      if context[:no_data] do
-        core_opts
-      else
-        data = Path.join(dir, "data")
-        File.mkdir_p!(data)
-        File.chmod!(data, 0o700)
-        Keyword.put(core_opts, :sessions_dir, data)
-      end
+    data = Path.join(dir, "data")
+    File.mkdir_p!(data)
+    File.chmod!(data, 0o700)
+    core_opts = [name: core, plugins: [Fake, Helyx.Test.Tool.Block], sessions_dir: data]
 
     start_supervised!({Helyx.Core, core_opts}, id: :core)
 
@@ -90,30 +83,6 @@ defmodule Helyx.Hub.RecordsTest do
     %{"result" => %{"items" => items, "next" => next}} = search.(params)
     ids = Enum.map(items, & &1["session"])
     if next, do: [ids | page_all(search, next)], else: [ids]
-  end
-
-  defp sql(%{tmp_dir: dir}, query, params) do
-    {:ok, db} = Exqlite.Sqlite3.open(Helyx.Store.db_path(Path.join(dir, "data")))
-    {:ok, stmt} = Exqlite.Sqlite3.prepare(db, query)
-    :ok = Exqlite.Sqlite3.bind(stmt, params)
-    :done = Exqlite.Sqlite3.step(db, stmt)
-    :ok = Exqlite.Sqlite3.release(db, stmt)
-    :ok = Exqlite.Sqlite3.close(db)
-  end
-
-  # Fails row writes while reads still succeed, simulating busy/deadline write failures.
-  defmodule NoRowWrite do
-    @moduledoc false
-    alias Helyx.Hub.Store.SQLite
-
-    for {name, arity} <- SQLite.__info__(:functions),
-        name not in [:seen_record, :ensure_records] do
-      args = Macro.generate_arguments(arity, __MODULE__)
-      def unquote(name)(unquote_splicing(args)), do: SQLite.unquote(name)(unquote_splicing(args))
-    end
-
-    def seen_record(_db, _record, _deadline), do: {:error, :busy}
-    def ensure_records(_db, _records, _deadline), do: {:error, :busy}
   end
 
   describe "refused equals missing (decision 8, Boundaries)" do
@@ -273,19 +242,12 @@ defmodule Helyx.Hub.RecordsTest do
       assert %{"ok" => true} = req(ann, "hub.projects.delete", %{"project" => mine})
       assert %{"project" => nil} = record(ann, session)
 
-      # Deleting a record hands the session back to the default owner, repaired on get.
+      # Deleting a record hands the session back to the default owner with defaults.
       assert upd.(%{"title" => "mine"})["title"] == "mine"
       assert %{"ok" => true} = req(ann, "hub.records.delete", %{"session" => session})
       owner = open(context.port)
       assert %{"title" => "", "owner" => %{"name" => "owner"}} = record(owner, session)
       assert err_code(req(ann, "hub.records.get", %{"session" => session})) == "session_not_found"
-    end
-
-    @tag store: NoRowWrite
-    test "get answers failed when store cannot write a found session row", context do
-      owner = open(context.port)
-      session = start(owner)
-      assert err_code(req(owner, "hub.records.get", %{"session" => session})) == "failed"
     end
   end
 
@@ -368,35 +330,14 @@ defmodule Helyx.Hub.RecordsTest do
   end
 
   describe "the existence check" do
-    test "live session survives missing row; invalid stored models match missing", context do
+    test "deleted sessions cascade their record and match missing", context do
       owner = open(context.port)
       running = start(owner)
-      now = System.os_time(:second)
-      ins = "INSERT INTO sessions(id,cwd,model,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)"
 
-      for {id, model} <- [{"DAMAGEDxxxxx", ""}, {"CONTROLxxxxx", "fake/\u0007echo"}] do
-        sql(context, ins, [id, File.cwd!(), model, now])
-      end
-
-      sql(context, "DELETE FROM sessions WHERE id = ?1", [running])
-      assert record(owner, running)["session"] == running
-      assert ok_record(update(owner, running, %{"title" => "t"}))["title"] == "t"
-
-      assert_missing_eq(owner, "hub.records.update", "DAMAGEDxxxxx", %{"title" => "t"})
-      assert_missing_eq(owner, "hub.records.get", "CONTROLxxxxx")
+      assert :ok = Helyx.Store.delete_session(Helyx.Core.store(context.core), running)
+      assert_missing_eq(owner, "hub.records.get", running)
+      assert_missing_eq(owner, "hub.records.update", running, %{"title" => "t"})
       assert {:ok, [_ | _]} = Hub.users(context.hub)
-    end
-
-    @tag :no_data
-    test "Core with no data folder treats overlong cwd as missing", context do
-      owner = open(context.port)
-      params = %{"cwd" => "/" <> String.duplicate("a", 4_096), "model" => "fake/echo"}
-      %{"result" => %{"session" => id}} = req(owner, "start", params)
-
-      assert_missing_eq(owner, "hub.records.update", id, %{"title" => "t"})
-      ok = start(owner)
-      assert ok_record(update(owner, ok, %{"title" => "t"}))["title"] == "t"
-      assert {:ok, _} = Hub.users(context.hub)
     end
   end
 

@@ -13,13 +13,27 @@ defmodule Helyx.Hub.Api do
     params = %{
       "cwd" => core_opts[:cwd],
       "model" => core_opts[:model],
-      "thread_of" => core_opts[:thread_of]
+      "thread_of" => core_opts[:thread_of],
+      child_id: child_id(core_opts[:parent])
     }
 
     with :ok <- cwd(core_opts[:cwd]),
-         :ok <- answer(safe(fn -> Access.check(arg, auth, "start", params) end)),
-         do: core_start(arg, auth, params, core_opts)
+         {:ok, checked} <- check_start(safe(fn -> Access.check(arg, auth, "start", params) end)) do
+      core_opts =
+        case {is_nil(core_opts[:parent]), checked[:session_id]} do
+          {true, id} when is_binary(id) -> Keyword.put(core_opts, :id, id)
+          _other -> core_opts
+        end
+
+      core_start(arg, auth, params, core_opts)
+    end
   end
+
+  defp child_id(%{session_id: session_id, call_id: call_id})
+       when is_binary(session_id) and is_binary(call_id),
+       do: Helyx.Sessions.child_id(session_id, call_id)
+
+  defp child_id(_other), do: nil
 
   def resume(arg, user_id, session_id, token \\ nil) do
     auth = %{user: user_id, token: token}
@@ -61,8 +75,7 @@ defmodule Helyx.Hub.Api do
     do: answer(safe(fn -> Access.check(arg, %{user: user_id, token: token}, op, params) end))
 
   def owner(arg, session_id) do
-    exists? = Access.exists?(arg, session_id)
-    safe(fn -> Helyx.Hub.call(arg.hub, {:owner, session_id, exists?}) end)
+    safe(fn -> Helyx.Hub.call(arg.hub, {:owner, session_id}) end)
   end
 
   def schedules(arg, user_id, session_id) do
@@ -123,6 +136,9 @@ defmodule Helyx.Hub.Api do
   defp cwd(nil), do: :ok
   defp cwd(cwd) when is_binary(cwd), do: :ok
   defp cwd(_cwd), do: {:error, :invalid_cwd}
+
+  defp check_start({:ok, checked}), do: {:ok, checked}
+  defp check_start(other), do: answer(other)
 
   defp answer({:ok, _params_or_result}), do: :ok
   defp answer({:close, 4403}), do: {:error, :unknown_user}

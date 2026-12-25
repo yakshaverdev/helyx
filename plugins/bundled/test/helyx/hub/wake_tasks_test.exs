@@ -116,7 +116,7 @@ defmodule Helyx.Hub.WakeTasksTest do
     :ok = stop_supervised(:hub)
     assert_receive {:DOWN, ^ref, :process, _, _reason}
 
-    {:ok, db} = Exqlite.Sqlite3.open(context.hub_opts[:path])
+    {:ok, db} = Exqlite.Sqlite3.open(Helyx.Store.db_path(context.data))
     past = now() - 1
     sql = "UPDATE schedules SET at = #{past}, due_at = #{past}, next_try_at = #{past}"
     :ok = Exqlite.Sqlite3.execute(db, sql <> " WHERE id = '#{id}'")

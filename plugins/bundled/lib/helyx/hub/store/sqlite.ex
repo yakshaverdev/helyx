@@ -17,21 +17,8 @@ defmodule Helyx.Hub.Store.SQLite do
 
   def open(opts) do
     case Keyword.get(opts, :path) do
-      nil -> open_memory()
-      path -> open_file(path)
-    end
-  end
-
-  defp open_memory do
-    {:ok, db} = Sqlite3.open(":memory:")
-
-    case started(db, [
-           &exec(&1, "PRAGMA busy_timeout = #{@busy_ms}"),
-           &exec(&1, "PRAGMA foreign_keys = ON"),
-           &schema/1
-         ]) do
-      {:ok, db} -> {:ok, %{db: db}}
-      error -> error
+      path when is_binary(path) and path != "" -> open_file(path)
+      _other -> {:error, {:invalid_option, :path}}
     end
   end
 
@@ -112,34 +99,11 @@ defmodule Helyx.Hub.Store.SQLite do
     end
   end
 
-  defp started(db, steps) do
-    case Enum.reduce_while(steps, :ok, &step(&1, &2, db)) do
-      :ok ->
-        {:ok, db}
-
-      {:error, _} = error ->
-        :ok = Sqlite3.close(db)
-        error
-    end
-  end
-
-  defp step(fun, :ok, db) do
-    case fun.(db) do
-      :ok -> {:cont, :ok}
-      {:error, _} = error -> {:halt, error}
-    end
-  end
-
   defp wal(db) do
     case CoreSqlite.set_wal(db) do
       :ok -> :ok
       {:error, reason} -> {:error, sqlite_error(reason)}
     end
-  end
-
-  defp schema(db) do
-    with {:ok, status} <- check_schema(db, in_tx?: false),
-         do: ensure_schema(db, status)
   end
 
   defp ensure_schema(_db, :ready), do: :ok
@@ -195,8 +159,39 @@ defmodule Helyx.Hub.Store.SQLite do
 
   defp insert_user(db, row, false, false), do: run(db, Tables.insert(:users), row)
 
-  def remove_user(db, user_id, deadline) do
-    delete(db, deadline, "DELETE FROM users WHERE id = ?1", [user_id])
+  def remove_user(db, user_id, default_owner, deadline),
+    do: transaction(db, deadline, fn -> do_remove_user(db, user_id, default_owner) end)
+
+  defp do_remove_user(db, user_id, default_owner) do
+    with :ok <- Records.reassign_owner(db, user_id, default_owner),
+         :ok <- run(db, "DELETE FROM users WHERE id = ?1", [user_id]),
+         {:ok, n} <- Sqlite3.changes(db.db) do
+      if n > 0, do: :ok, else: {:error, :not_found}
+    end
+  end
+
+  # Marks `default_owner_id`, installs the `sessions` insert trigger, and backfills any
+  # pre-existing sessions so `records` stays strictly 1:1 with Core's `sessions` table.
+  def sync_sessions(db, default_owner_id) do
+    transaction(db, :infinity, fn ->
+      with :ok <-
+             run(db, "UPDATE users SET is_default = 0 WHERE is_default = 1 AND id != ?1", [
+               default_owner_id
+             ]),
+           :ok <-
+             run(db, "UPDATE users SET is_default = 1 WHERE id = ?1 AND is_default != 1", [
+               default_owner_id
+             ]),
+           :ok <- exec(db, Schema.session_trigger_sql()) do
+        run(
+          db,
+          "INSERT OR IGNORE INTO records (session_id, owner, updated_at) " <>
+            "SELECT s.id, ?1, s.created_at FROM sessions s " <>
+            "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.session_id = s.id)",
+          [default_owner_id]
+        )
+      end
+    end)
   end
 
   def token(db, token_id) do
@@ -244,28 +239,27 @@ defmodule Helyx.Hub.Store.SQLite do
       ])
 
   defdelegate record(db, session_id), to: Records
+  defdelegate access(db, session_id), to: Records
   defdelegate records(db, session_ids), to: Records
   defdelegate search_scope(db, user, default_owner?), to: Records
   defdelegate count_records(db, owner), to: Records
-  defdelegate put_record(db, record, max, deadline), to: Records
-  defdelegate seen_record(db, record, deadline), to: Records
-  defdelegate ensure_records(db, records, deadline), to: Records
-  defdelegate touch_record(db, session_id, at, prompt, deadline), to: Records
+  defdelegate put_record(db, session_id, owner, thread_of, max, deadline), to: Records
   defdelegate labels(db, session_ids), to: Records
   defdelegate update_record(db, session_id, changes, deadline), to: Records
   defdelegate organize_record(db, session_id, changes, deadline), to: Records
-  defdelegate delete_record(db, session_id, deadline), to: Records
-  defdelegate search(db, user, filters), to: Records
+  defdelegate reset_read_seq(db, session_id, deadline), to: Records
+  defdelegate delete_record(db, session_id, default_owner, deadline), to: Records
+  defdelegate search(db, user, filters, excluded \\ []), to: Records
   defdelegate projects(db, owner), to: Projects
   defdelegate project(db, owner, project_id), to: Projects
   defdelegate put_project(db, project, max, deadline), to: Projects
   defdelegate update_project(db, owner, project_id, changes, deadline), to: Projects
   defdelegate delete_project(db, owner, project_id, deadline), to: Projects
-  defdelegate saved(db, user, cwd, cursor, limit), to: Records
-  defdelegate newest(db, owner, cwd), to: Records
+  defdelegate saved(db, user, cwd, cursor, limit, excluded \\ []), to: Records
+  defdelegate newest(db, owner, cwd, excluded \\ []), to: Records
   defdelegate hub_records?(db, owner), to: Records
-  defdelegate owned(db, owner, limit), to: Records
-  defdelegate rows(db, session_ids), to: Records
+  defdelegate owned(db, owner, limit, excluded \\ []), to: Records
+  defdelegate rows(db, session_ids, excluded \\ []), to: Records
   defdelegate schedules(db, owner, session_id), to: Schedules
   defdelegate schedule(db, id), to: Schedules
   defdelegate put_schedule(db, schedule, per_session, per_user, deadline), to: Schedules

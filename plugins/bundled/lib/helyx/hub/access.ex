@@ -62,7 +62,7 @@ defmodule Helyx.Hub.Access do
     do: grant(Hub.call(arg.hub, {level, auth}))
 
   def access(arg, auth, level, %{"session" => id}) when level in [:read, :write],
-    do: grant(Hub.call(arg.hub, {:session, auth, level, id, exists?(arg, id), nil}))
+    do: grant(Hub.call(arg.hub, {:session, auth, level, id}))
 
   def access(_arg, _auth, _level, _params), do: {:error, "forbidden"}
 
@@ -84,12 +84,21 @@ defmodule Helyx.Hub.Access do
         nil -> nil
       end
 
-    passed(Hub.call(arg.hub, {:start, auth, cwd_bytes}), params)
+    request =
+      case Map.get(params, :child_id) do
+        nil -> {:start, auth, cwd_bytes}
+        child_id -> {:start, auth, cwd_bytes, child_id}
+      end
+
+    case Hub.call(arg.hub, request) do
+      :ok -> {:ok, params}
+      {:ok, id} -> {:ok, Map.put(params, :session_id, id)}
+      other -> refused(other)
+    end
   end
 
   def check(arg, auth, "resume", %{"id" => id} = params),
-    do:
-      passed(Hub.call(arg.hub, {:resume, auth, id, exists?(arg, id), running?(arg, id)}), params)
+    do: passed(Hub.call(arg.hub, {:resume, auth, id, running?(arg, id)}), params)
 
   def check(arg, auth, "resume", %{"cwd" => cwd}) do
     case Saved.newest(arg, auth, cwd) do
@@ -100,20 +109,11 @@ defmodule Helyx.Hub.Access do
 
   def check(arg, auth, op, %{"session" => id} = params)
       when op in @read_ops,
-      do: passed(Hub.call(arg.hub, {:session, auth, :read, id, exists?(arg, id), nil}), params)
+      do: passed(Hub.call(arg.hub, {:session, auth, :read, id}), params)
 
-  def check(arg, auth, op, %{"session" => id, "text" => text} = params) when op in @text_ops,
-    do:
-      passed(
-        Hub.call(
-          arg.hub,
-          {:session, auth, :write, id, exists?(arg, id), {:touch, Params.cut(text)}}
-        ),
-        params
-      )
-
-  def check(arg, auth, op, %{"session" => id} = params) when op in @write_ops,
-    do: passed(Hub.call(arg.hub, {:session, auth, :write, id, running?(arg, id), nil}), params)
+  def check(arg, auth, op, %{"session" => id} = params)
+      when op in @text_ops or op in @write_ops,
+      do: passed(Hub.call(arg.hub, {:session, auth, :write, id}), params)
 
   @impl true
   def load(arg, auth, op, %{"session" => id}) when op in @text_ops do
@@ -232,57 +232,7 @@ defmodule Helyx.Hub.Access do
 
   defp running?(arg, id), do: session_pid(arg, id) != nil
 
-  @doc false
-  def exists?(arg, id), do: running?(arg, id) or found(arg, id) != nil
-
-  @doc false
-  def found?(arg, id), do: found(arg, id) != nil
-
   defp session_pid(arg, id), do: Helyx.Session.pid(%Helyx.Session{id: id, core: arg.core})
-
-  defp found(%{dir: nil} = arg, id), do: checked(live(arg, id))
-  defp found(arg, id), do: checked(stored(arg.core, arg.dir, id) || running(arg, id))
-
-  defp stored(core, dir, id) do
-    result =
-      case Helyx.Core.store(core) do
-        nil ->
-          with {:ok, found} <- Helyx.Store.with_db(dir, &Helyx.Store.find(&1, id)), do: found
-
-        store ->
-          try do
-            Helyx.Store.find(store, id)
-          catch
-            :exit, _ -> {:error, :not_found}
-          end
-      end
-
-    case result do
-      {:ok, %{cwd: cwd, model: model, parent: parent}} ->
-        %{cwd: cwd, model: model, parent: parent}
-
-      _ ->
-        nil
-    end
-  end
-
-  defp running(arg, id), do: if(running?(arg, id), do: live(arg, id))
-
-  defp live(arg, id) do
-    Enum.find_value(Helyx.Sessions.list_live(arg.core), fn
-      %{id: ^id, cwd: cwd, model: model, parent: parent} ->
-        %{cwd: cwd, model: model, parent: parent}
-
-      _ ->
-        nil
-    end)
-  end
-
-  defp checked(%{cwd: cwd, model: model} = found) do
-    if Params.record_fields?(cwd, model), do: found
-  end
-
-  defp checked(nil), do: nil
 
   defp passed(:ok, params), do: {:ok, params}
   defp passed(other, _params), do: refused(other)
@@ -375,16 +325,16 @@ defmodule Helyx.Hub.Access do
   end
 
   defp hub_op(arg, auth, "hub.records.get", id),
-    do: record(Hub.call(arg.hub, {:record_get, auth, id, found(arg, id)}, arg.until))
+    do: record(Hub.call(arg.hub, {:record_get, auth, id}, arg.until))
 
   defp hub_op(arg, auth, "hub.records.update", {id, changes}),
-    do: record(Hub.call(arg.hub, {:record_update, auth, id, found(arg, id), changes}, arg.until))
+    do: record(Hub.call(arg.hub, {:record_update, auth, id, changes}, arg.until))
 
   defp hub_op(arg, auth, "session.organize", {id, action}),
-    do: record(Hub.call(arg.hub, {:record_organize, auth, id, found(arg, id), action}, arg.until))
+    do: record(Hub.call(arg.hub, {:record_organize, auth, id, action}, arg.until))
 
   defp hub_op(arg, auth, "hub.records.delete", id),
-    do: empty(Hub.call(arg.hub, {:record_delete, auth, id, found(arg, id)}, arg.until))
+    do: empty(Hub.call(arg.hub, {:record_delete, auth, id}, arg.until))
 
   defp hub_op(arg, auth, "hub.records.search", filters) do
     case Hub.call(arg.hub, {:record_search, auth, filters}, arg.until) do
@@ -480,8 +430,6 @@ defmodule Helyx.Hub.Access do
   def result(arg, auth, "start", params, %{"session" => id} = result) do
     start = %{
       session_id: id,
-      cwd: params["cwd"],
-      model: Map.get(params, "model"),
       thread_of: Map.get(params, "thread_of")
     }
 

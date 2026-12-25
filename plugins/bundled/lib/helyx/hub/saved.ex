@@ -4,22 +4,21 @@ defmodule Helyx.Hub.Saved do
   alias Helyx.Hub
   alias Helyx.Hub.Params
 
-  @scan_limit 256
-  @scan_ms 10_000
   # 15s wire deadline minus 500ms reply margin.
   @run_ms 15_000 - 500
 
   def page(arg, auth, params) do
     until = System.monotonic_time(:millisecond) + @run_ms
 
-    with {:ok, cwd, cursor, limit} <- params(params),
-         {:ok, scanned} <- scan(arg, auth, cwd, params["after"]) do
-      case Hub.call(arg.hub, {:saved, auth, cwd, cursor, limit, scanned}, until) do
-        {:ok, rows} -> {:ok, page(rows, limit)}
-        other -> other
-      end
-    else
-      early -> after_credential(arg, auth, early)
+    case params(params) do
+      {:ok, cwd, cursor, limit} ->
+        case Hub.call(arg.hub, {:saved, auth, cwd, cursor, limit}, until) do
+          {:ok, rows} -> {:ok, page(rows, limit)}
+          other -> other
+        end
+
+      early ->
+        after_credential(arg, auth, early)
     end
   end
 
@@ -72,21 +71,6 @@ defmodule Helyx.Hub.Saved do
     end
   end
 
-  # Scan Core files for the default owner only, bounded by @scan_ms.
-  defp scan(%{default_owner: user} = arg, %{user: user}, cwd, cursor) do
-    opts =
-      for {key, value} <- [limit: @scan_limit, cwd: cwd, after: cursor], value, do: {key, value}
-
-    task = Task.async(fn -> Helyx.Sessions.list_saved(arg.core, opts) end)
-
-    case Task.yield(task, @scan_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {:ok, items, _next}} -> {:ok, items}
-      nil -> {:error, :timeout}
-    end
-  end
-
-  defp scan(_arg, _auth, _cwd, _cursor), do: {:ok, []}
-
   defp page(rows, limit) do
     {page, rest} = Enum.split(rows, limit)
     next = if rest != [], do: next(List.last(page))
@@ -105,10 +89,8 @@ defmodule Helyx.Hub.Saved do
   defp next(row), do: "#{row.active_at}:#{row.session_id}"
 
   def newest(arg, auth, cwd) do
-    with :ok <- cwd(cwd),
-         {:ok, scanned} <- scan(arg, auth, cwd, nil) do
-      Hub.call(arg.hub, {:newest, auth, cwd, scanned})
-    else
+    case cwd(cwd) do
+      :ok -> Hub.call(arg.hub, {:newest, auth, cwd})
       early -> after_credential(arg, auth, early)
     end
   end

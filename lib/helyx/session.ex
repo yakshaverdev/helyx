@@ -96,6 +96,7 @@ defmodule Helyx.Session do
          {:ok, modes} <- Input.modes(opts),
          {:ok, parent, only, model_context, limit, providers} <- Input.start_options(core, opts),
          {:ok, exclude} <- Input.exclude_tools(opts),
+         {:ok, id} <- start_id(opts, parent),
          limits =
            Limits.from_start(
              only,
@@ -104,7 +105,6 @@ defmodule Helyx.Session do
              limit,
              providers
            ),
-         id = if(parent, do: Id.child(parent.session_id, parent.call_id), else: Id.new()),
          {:ok, tools, sources} <-
            Input.tools(core, limits.tools, exclude: exclude, no_sources?: parent != nil),
          concurrent = Helyx.Tool.concurrent(tools),
@@ -127,6 +127,21 @@ defmodule Helyx.Session do
         {tools, concurrent, sources, limits.tools, exclude},
         Server.Open.create_spec(core, dir, id, cwd, ModelRef.to_string(ref), parent, limits)
       )
+    end
+  end
+
+  defp start_id(opts, nil) do
+    case Keyword.get(opts, :id) do
+      nil -> {:ok, Id.new()}
+      id when is_binary(id) -> if Id.valid?(id), do: {:ok, id}, else: {:error, :invalid_id}
+      _other -> {:error, :invalid_id}
+    end
+  end
+
+  defp start_id(opts, parent) do
+    case Keyword.get(opts, :id) do
+      nil -> {:ok, Id.child(parent.session_id, parent.call_id)}
+      _explicit -> {:error, :invalid_id}
     end
   end
 

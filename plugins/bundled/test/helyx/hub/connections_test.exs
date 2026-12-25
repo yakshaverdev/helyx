@@ -13,13 +13,15 @@ defmodule Helyx.Hub.ConnectionsTest do
 
   setup %{tmp_dir: dir} = context do
     File.chmod!(dir, 0o700)
+    data = Path.join(dir, "data")
+    File.mkdir_p!(data)
+    File.chmod!(data, 0o700)
     core = :"core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
 
     opts = [
       core: core,
       default_owner: "owner",
-      path: Path.join(dir, "hub.db"),
       server_token: fn -> @server_token end,
       store: Map.get(context, :store, Helyx.Hub.Store.SQLite)
     ]
@@ -137,26 +139,37 @@ defmodule Helyx.Hub.ConnectionsTest do
     %{"ok" => true} = update(ann, id, %{"visibility" => "hub"})
     bob = open(context.port, bob_token)
     %{"ok" => true} = req(bob, "hub.records.get", %{"session" => id})
+    ann_sub = subscribe_as(context.port, ann_token, id)
     assert %{"ok" => true} = req(ann, "hub.records.delete", %{"session" => id})
     assert Client.until_close(bob) == {:close, 4403}
+    assert Client.until_close(ann_sub) == {:close, 4403}
+    assert %{"ok" => true} = req(ann, "hub.me")
+
+    # Deleting a private record also revokes the prior owner's open session subscription.
+    priv_id = start_session(ann)
+    ann_priv_sub = subscribe_as(context.port, ann_token, priv_id)
+    assert %{"ok" => true} = req(ann, "hub.records.delete", %{"session" => priv_id})
+    assert Client.until_close(ann_priv_sub) == {:close, 4403}
+    owner = open(context.port)
+    assert %{"ok" => true} = req(owner, "prompt", %{"session" => priv_id, "text" => "secret"})
     assert %{"ok" => true} = req(ann, "hub.me")
   end
 
-  # A store that fails one read of a record after the flag of the test is set.
+  # A store that fails one access read of a record after the flag of the test is set.
   defmodule FailOnce do
     alias Helyx.Hub.Store.SQLite
 
-    for {name, arity} <- SQLite.__info__(:functions), name != :record do
+    for {name, arity} <- SQLite.__info__(:functions), name != :access do
       args = Macro.generate_arguments(arity, __MODULE__)
       def unquote(name)(unquote_splicing(args)), do: SQLite.unquote(name)(unquote_splicing(args))
     end
 
-    def record(db, id) do
+    def access(db, id) do
       if :persistent_term.get({__MODULE__, db}, false) do
         :persistent_term.erase({__MODULE__, db})
         {:error, :failed}
       else
-        SQLite.record(db, id)
+        SQLite.access(db, id)
       end
     end
   end

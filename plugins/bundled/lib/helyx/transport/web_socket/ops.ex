@@ -291,22 +291,27 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp builtin(env, op, params, _) when op in @push_ops, do: push(env.push, op, params)
 
   defp builtin(%{core: core, extensions: extensions}, "start", params, _) do
+    {reserved_id, params} = Map.pop(params, :session_id)
+
     with {:ok, values} <- typed(core, extensions.start_params, params) do
-      {:ok, fn -> start(core, values, extensions) end}
+      {:ok, fn -> start(core, values, extensions, reserved_id) end}
     end
   end
 
   defp builtin(env, op, params, load), do: check(env.core, op, params, load, Map.get(env, :grant))
 
-  defp start(core, values, extensions) do
+  defp start(core, values, extensions, reserved_id) do
     with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
          core_values = Map.take(values, Map.keys(@start_params)),
-         {:ok, result} <- start_session(core, core_values) do
+         {:ok, result} <- start_session(core, core_values, reserved_id) do
       {:started, Map.merge(extra, result), values["cwd"]}
     end
   end
 
-  defp start_session(core, values), do: core |> Helyx.Sessions.start(keyword(values)) |> started()
+  defp start_session(core, values, reserved_id) do
+    opts = if reserved_id, do: [{:id, reserved_id} | keyword(values)], else: keyword(values)
+    core |> Helyx.Sessions.start(opts) |> started()
+  end
 
   defp mobile(config, op, params) do
     with {:ok, spec} <- params_spec(op),

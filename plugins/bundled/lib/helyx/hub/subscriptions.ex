@@ -6,11 +6,11 @@ defmodule Helyx.Hub.Subscriptions do
   @per_session 16
   @per_user 256
 
-  def handle({:subscription_create, auth, session_id, exists?, fields}, deadline, state) do
+  def handle({:subscription_create, auth, session_id, fields}, deadline, state) do
     %{store: mod, db: db} = state
 
     with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, exists?, state),
+         {:ok, access} <- Rules.access(session_id, state),
          :ok <- Rules.allowed(:write, access, auth.user) do
       row = %{
         id: Helyx.Hub.Schedules.new_id(),
@@ -30,15 +30,15 @@ defmodule Helyx.Hub.Subscriptions do
     end
   end
 
-  def handle({:subscription_list, auth, nil, _exists?}, _deadline, %{store: mod, db: db} = state) do
+  def handle({:subscription_list, auth, nil}, _deadline, %{store: mod, db: db} = state) do
     with :ok <- Rules.credential(auth, state), do: mod.subscriptions(db, auth.user, nil)
   end
 
-  def handle({:subscription_list, auth, session_id, exists?}, _deadline, state) do
+  def handle({:subscription_list, auth, session_id}, _deadline, state) do
     %{store: mod, db: db} = state
 
     with :ok <- Rules.credential(auth, state),
-         {:ok, access} <- Rules.access(session_id, exists?, state),
+         {:ok, access} <- Rules.access(session_id, state),
          :ok <- Rules.allowed(:read, access, auth.user),
          do: mod.subscriptions(db, auth.user, session_id)
   end

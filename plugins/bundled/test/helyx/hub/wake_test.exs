@@ -113,7 +113,10 @@ defmodule Helyx.Hub.WakeTest do
     :ok = Exqlite.Sqlite3.close(db)
     poll(context.hub)
     assert %{last_outcome: "refused"} = settled_row(context.hub, id2)
-    assert in_hub(context.hub, & &1.store.record(&1.db, gone)) == {:error, :not_found}
+
+    assert in_hub(context.hub, & &1.store.record(&1.db, gone)) ==
+             {:error, :not_found}
+
     resp = ws(socket, "hub.records.get", %{"session" => gone})
     assert %{"error" => %{"code" => "session_not_found"}} = resp
   end

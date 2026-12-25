@@ -80,9 +80,10 @@ The order rules:
 `Helyx.Event.types/0` gives every event type, the source of the check in
 `watch/2`.
 
-`Helyx.Hub` names `:ask` and `:ask_end` in its watch beside the `Live` of
-every session, so its records feed derives the `"waiting"` status of a
-session (`docs/features/live-records.md`). The feed sends those notices as
+`Helyx.Hub` names `:ask`, `:ask_end`, `:message_end`, and `:turn_end` in its
+watch beside the `Live` of every session, so its records feed derives the
+`"waiting"` status, Turn 1 prompts/activity, and unread state of a session
+(`docs/features/live-records.md`). The feed sends those notices as
 any other event of a named type; a session with no subscriber that answers
 makes no ask, so an open ask has a client already.
 
@@ -120,12 +121,11 @@ None in Core. The Core code path that lists sessions for one consumer
 (`Helyx.Sessions.list_live/1`) stays, for the callers that need it. The Hub
 uses `sync/1` (`hub.md`; `docs/features/live-records.md`).
 
-The Hub changes are in `hub.md`: the rows that Hub writes at a start and at the
-scan of `sessions.saved`, the live set that holds every session of the Core,
-and the removal of `Hub.Records.derived_view/2`, `new_row/4`, `without_row/3`,
-`Hub.Saved.merge/4`, and `Hub.Live.seed/2`. The feed itself changes neither
-the wire nor the store schema; the record shape of the wire is E.2
-(`hub.md`, `wire-protocol.md`, protocol 11).
+The Hub changes are in `hub.md`: the live set that holds every session of the
+Core, the feed-driven record updates, and the direct join of Hub `records`
+onto Core's `sessions` table. The feed itself changes neither the wire nor the
+store schema; the record shape of the wire is E.2 (`hub.md`, `wire-protocol.md`,
+protocol 11).
 
 ## Bounds
 

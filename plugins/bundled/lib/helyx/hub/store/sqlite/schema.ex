@@ -2,7 +2,7 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
   @moduledoc false
 
   @doc false
-  def version, do: 1
+  def version, do: 2
 
   @doc false
   def sql do
@@ -15,8 +15,10 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
     CREATE TABLE users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))
     ) STRICT;
+    CREATE UNIQUE INDEX users_default ON users (is_default) WHERE is_default = 1;
 
     CREATE TABLE tokens (
       id TEXT PRIMARY KEY,
@@ -37,32 +39,22 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
     ) STRICT;
 
     CREATE TABLE records (
-      session_id TEXT PRIMARY KEY,
-      owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      owner TEXT NOT NULL REFERENCES users(id),
       project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
       title TEXT NOT NULL DEFAULT '',
-      cwd TEXT,
-      model TEXT NOT NULL,
-      prompt TEXT NOT NULL DEFAULT '',
-      active_at INTEGER NOT NULL,
       visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'hub')),
       archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
-      created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
-      parent_id TEXT,
-      parent_kind TEXT CHECK (parent_kind IN ('child', 'thread')),
+      thread_of TEXT,
       pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
       snoozed_until INTEGER,
       settled_at INTEGER,
       archived_at INTEGER,
-      last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
-      CHECK ((parent_id IS NULL) = (parent_kind IS NULL))
+      last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0)
     ) STRICT;
-    CREATE INDEX records_owner ON records (owner, updated_at);
-    CREATE INDEX records_visibility ON records (visibility, updated_at);
-    CREATE INDEX records_owner_active ON records (owner, cwd, active_at);
-    CREATE INDEX records_visibility_active ON records (visibility, cwd, active_at);
-    CREATE INDEX records_owner_active_all ON records (owner, active_at DESC, session_id ASC);
+    CREATE INDEX records_owner ON records (owner, updated_at DESC, session_id ASC);
+    CREATE INDEX records_visibility ON records (visibility, updated_at DESC, session_id ASC);
 
     CREATE TABLE labels (
       session_id TEXT NOT NULL REFERENCES records(session_id) ON DELETE CASCADE,
@@ -120,6 +112,20 @@ defmodule Helyx.Hub.Store.SQLite.Schema do
     CREATE INDEX schedules_subscription ON schedules (subscription_id);
 
     INSERT INTO _helyx_meta (component, version) VALUES ('hub', #{version()});
+    """
+  end
+
+  @doc false
+  def session_trigger_sql do
+    """
+    CREATE TRIGGER IF NOT EXISTS records_after_session_insert
+    AFTER INSERT ON sessions
+    BEGIN
+      INSERT OR IGNORE INTO records (session_id, owner, updated_at)
+      SELECT NEW.id, u.id, NEW.created_at
+      FROM users u
+      WHERE u.is_default = 1;
+    END;
     """
   end
 end

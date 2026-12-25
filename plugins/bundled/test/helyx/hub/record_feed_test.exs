@@ -22,14 +22,13 @@ defmodule Helyx.Hub.RecordFeedTest do
     for path <- [dir, data], do: File.chmod!(path, 0o700)
     start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
 
-    path = Path.join(dir, "hub.db")
-    opts = [core: core, default_owner: "owner", path: path, server_token: fn -> "token" end]
+    opts = [core: core, default_owner: "owner", server_token: fn -> "token" end]
     hub = start_supervised!(Supervisor.child_spec({Hub, opts}, id: :hub))
     {:ok, session} = Helyx.Sessions.start(core, cwd: File.cwd!(), model: "fake/echo")
 
     Events.wait_until(fn ->
       s = :sys.get_state(hub)
-      match?({:ok, _}, s.store.record(s.db, session.id)) and Live.running?(s, session.id)
+      Live.running?(s, session.id)
     end)
 
     state = :sys.get_state(hub)
@@ -72,7 +71,12 @@ defmodule Helyx.Hub.RecordFeedTest do
   end
 
   test "asks replace on sync, clear when empty, and failed store read drops subscribers" do
-    state = RecordFeed.init(%{store: Helyx.Hub.RecordFeedTest.FailingStore, db: :db})
+    state =
+      RecordFeed.init(%{
+        store: Helyx.Hub.RecordFeedTest.FailingStore,
+        db: :db,
+        default_owner_id: "owner"
+      })
 
     state = state |> RecordFeed.ask("s1", "a1") |> RecordFeed.set_asks("s1", ["a2"])
     assert Map.get(state.asks, "s1") == MapSet.new(["a2"])
@@ -85,7 +89,7 @@ defmodule Helyx.Hub.RecordFeedTest do
     assert %{dropped: true} = sub_state(state)
   end
 
-  test "burst coalesces to newest row and silent rows are omitted from full lists", context do
+  test "burst coalesces to newest row and pending rows are omitted from full lists", context do
     %{state: state, user: user, session: session, slow: slow} = serve_subscribed(context)
     send(slow, :hold)
     assert_receive :held
@@ -94,7 +98,12 @@ defmodule Helyx.Hub.RecordFeedTest do
     assert map_size(sub_state(state).pending) == 1
 
     # Flushed change reads the latest row on repair, not the stale snapshot from enqueue time.
-    :ok = state.store.touch_record(state.db, session.id, 10_000, "newest prompt", :infinity)
+    :ok =
+      Exqlite.Sqlite3.execute(
+        state.db.db,
+        "UPDATE sessions SET prompt = 'newest prompt', updated_at = 10000 WHERE id = '#{session.id}'"
+      )
+
     send(slow, :go)
     assert_receive :resumed
     assert_receive {:change, %{"record" => %{"prompt" => ""}}}
@@ -104,8 +113,8 @@ defmodule Helyx.Hub.RecordFeedTest do
     assert %{pending: pending, dropped: false} = sub_state(state)
     assert map_size(pending) == 0
 
-    # A silent row is excluded from list, refresh, and repair full lists.
-    state = RecordFeed.silent(state, session.id)
+    # A pending non-default start is excluded from list, refresh, and repair full lists.
+    state = %{state | pending: Map.put(state.pending, session.id, "other")}
     assert {:ok, rows, _more} = RecordFeed.list(state, user)
     refute Enum.any?(rows, &(&1["session"] == session.id))
 
@@ -120,12 +129,18 @@ defmodule Helyx.Hub.RecordFeedTest do
 
   test "a subscriber past the pending bound gets a full list on repair", context do
     %{state: state, session: session, slow: slow} = serve_subscribed(context)
-    {:ok, base} = state.store.record(state.db, session.id)
+
+    :ok = Exqlite.Sqlite3.execute(state.db.db, "BEGIN")
 
     for n <- 1..300 do
-      row = %{base | session_id: "r#{n}", active_at: n, created_at: n}
-      :ok = state.store.put_record(state.db, row, :none, :infinity)
+      sql =
+        "INSERT INTO sessions (id, cwd, model, created_at, updated_at) " <>
+          "VALUES ('r#{n}', '/w', 'fake/echo', #{n}, #{n})"
+
+      :ok = Exqlite.Sqlite3.execute(state.db.db, sql)
     end
+
+    :ok = Exqlite.Sqlite3.execute(state.db.db, "COMMIT")
 
     send(slow, :hold)
     assert_receive :held

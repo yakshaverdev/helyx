@@ -46,8 +46,11 @@ defmodule Helyx.Transport.ExtraOpsTest do
 
   describe "push.register and push.unregister" do
     setup %{tmp_dir: dir} do
+      data = Path.join(dir, "data")
+      File.mkdir_p!(data)
+      File.chmod!(data, 0o700)
       core = :"core_#{System.unique_integer([:positive])}"
-      start_supervised!({Helyx.Core, name: core, plugins: [Fake]})
+      start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data})
       push_dir = Path.join(dir, "push")
       File.mkdir_p!(push_dir)
       %{core: core, push: start_supervised!({Helyx.Push, dir: push_dir})}

@@ -4,16 +4,17 @@ defmodule Helyx.Hub do
   A bundled module, not a plugin: a product starts it in its own tree, and
   Core never names it.
 
-  Options of `start_link/1`: `:core` (required, the name of the Core),
-  `:default_owner` (required, a user name; made at start when missing),
-  `:server_token` (a 0-arity closure returning the server token text),
-  `:path` (store file, default `<sessions_dir>/helyx.db`, or in-memory when Core
-  has no data folder), `:store` (default SQLite), `:max_live_sessions` (1 to
-  64, default 64), and `:name`. Invalid options, a `:core` that names no
-  running Core, or an invalid `:path` return `{:error, {:invalid_option, key}}`;
-  a group- or world-writable parent folder returns `{:error, :unsafe_folder}`.
-  Every user and token call returns `{:error, :busy}` immediately when the Hub
-  mailbox is full, and a timed-out caller causes no late state change.
+  Options of `start_link/1`: `:core` (required, the name of a running Core
+  started with `:sessions_dir`), `:default_owner` (required, a user name; made
+  at start when missing), `:server_token` (a 0-arity closure returning the
+  server token text), `:store` (default SQLite), `:max_live_sessions` (1 to 64,
+  default 64), and `:name`. Hub shares `<sessions_dir>/helyx.db` with Core and
+  joins its `records` metadata directly against Core's `sessions` table.
+  Invalid options or a `:core` that names no running Core with `:sessions_dir`
+  return `{:error, {:invalid_option, key}}`; a group- or world-writable data
+  folder returns `{:error, :unsafe_folder}`. Every user and token call returns
+  `{:error, :busy}` immediately when the Hub mailbox is full, and a timed-out
+  caller causes no late state change.
   """
 
   import Bitwise
@@ -61,7 +62,7 @@ defmodule Helyx.Hub do
     if name?(name), do: call(hub, {:add_user, name}), else: {:error, :invalid_name}
   end
 
-  @doc "Removes a user with its tokens and records. The default owner stays."
+  @doc "Removes a user with its tokens and resets its records back to the default owner. The default owner stays."
   @spec remove_user(hub(), String.t()) ::
           :ok | {:error, :unknown_user | :default_owner | :busy | :timeout | :failed}
   def remove_user(hub, user_id) when is_binary(user_id) do
@@ -284,9 +285,8 @@ defmodule Helyx.Hub do
   end
 
   @doc """
-  The owner of a session: its record owner, or the default owner for a session
-  with no record that is running or stored. Returns `{:error, :session_not_found}`
-  when no session exists for `session_id`.
+  The owner of the record for `session_id`, or `{:error, :session_not_found}`
+  when no persisted session exists for `session_id`.
   """
   @spec owner(hub(), String.t()) ::
           {:ok, String.t()} | {:error, :session_not_found | :busy | :timeout | :failed}
@@ -353,14 +353,15 @@ defmodule Helyx.Hub do
   end
 
   defp options(opts) do
-    with {:ok, core} <- required(opts, :core, &is_atom/1),
+    with :ok <- reject_option(opts, :path),
+         {:ok, core} <- required(opts, :core, &is_atom/1),
          {:ok, sessions_dir} <- sessions_dir(core),
          {:ok, _} <- optional(opts, :name, nil, &name_option?/1),
          {:ok, owner} <- required(opts, :default_owner, &name?/1),
          {:ok, server_token} <- optional(opts, :server_token, nil, &is_function(&1, 0)),
          {:ok, store} <- optional(opts, :store, Helyx.Hub.Store.SQLite, &store?/1),
          {:ok, max_live} <- optional(opts, :max_live_sessions, @max_live, &live_cap?/1),
-         {:ok, path} <- path(opts, sessions_dir) do
+         {:ok, path} <- safe_folder(Helyx.Store.db_path(sessions_dir)) do
       {:ok,
        %{
          core: core,
@@ -394,6 +395,10 @@ defmodule Helyx.Hub do
 
   defp loaded?(mod), do: is_atom(mod) and Code.ensure_loaded?(mod)
 
+  defp reject_option(opts, key) do
+    if Keyword.has_key?(opts, key), do: {:error, {:invalid_option, key}}, else: :ok
+  end
+
   defp required(opts, key, valid?) do
     case Keyword.fetch(opts, key) do
       {:ok, value} -> checked(key, value, valid?)
@@ -412,17 +417,11 @@ defmodule Helyx.Hub do
     if valid?.(value), do: {:ok, value}, else: {:error, {:invalid_option, key}}
   end
 
-  defp path(opts, sessions_dir) do
-    case {Keyword.fetch(opts, :path), sessions_dir} do
-      {{:ok, path}, _} when is_binary(path) and path != "" -> safe_folder(Path.expand(path))
-      {{:ok, _}, _} -> {:error, {:invalid_option, :path}}
-      {:error, nil} -> {:ok, nil}
-      {:error, dir} -> safe_folder(Helyx.Store.db_path(dir))
-    end
-  end
-
   defp sessions_dir(core) do
-    {:ok, Helyx.Core.config(core, :sessions_dir)}
+    case Helyx.Core.config(core, :sessions_dir) do
+      dir when is_binary(dir) and dir != "" -> {:ok, dir}
+      _nil_or_empty -> {:error, {:invalid_option, :core}}
+    end
   rescue
     ArgumentError -> {:error, {:invalid_option, :core}}
   end

@@ -23,7 +23,6 @@ defmodule Helyx.Hub.LiveTest do
     opts = [
       core: core,
       default_owner: "owner",
-      path: Path.join(dir, "hub.db"),
       server_token: fn -> @server_token end,
       max_live_sessions: cap
     ]
@@ -64,7 +63,7 @@ defmodule Helyx.Hub.LiveTest do
 
   defp set_active_at(hub, id, at) do
     %{db: %{db: db}} = :sys.get_state(hub)
-    sql = "UPDATE records SET active_at = #{at} WHERE session_id = '#{id}'"
+    sql = "UPDATE sessions SET updated_at = #{at} WHERE id = '#{id}'"
     :ok = Exqlite.Sqlite3.execute(db, sql)
   end
 
@@ -122,10 +121,12 @@ defmodule Helyx.Hub.LiveTest do
     cwd = File.cwd!()
     owner = open(ctx.port)
     %{"result" => %{"session" => first}} = start(owner)
+    %{"ok" => true} = req(owner, "prompt", %{"session" => first, "text" => "hi"})
     %{"ok" => true} = req(owner, "hub.records.update", %{"session" => first, "title" => "t"})
     stop_and_wait(owner, ctx.hub, first)
 
     %{"result" => %{"session" => second}} = start(owner)
+    %{"ok" => true} = req(owner, "prompt", %{"session" => second, "text" => "hi"})
     set_active_at(ctx.hub, first, 1)
     assert %{"error" => %{"code" => "too_many_sessions"}} = resume(owner, %{"id" => first})
     assert stored_active_at(owner, first) == 1
@@ -137,6 +138,7 @@ defmodule Helyx.Hub.LiveTest do
     # Folder resume refused when newest record is stopped and cap is full.
     stop_and_wait(owner, ctx.hub, second)
     %{"result" => %{"session" => third}} = start(owner)
+    %{"ok" => true} = req(owner, "prompt", %{"session" => third, "text" => "hi"})
     set_active_at(ctx.hub, second, 9_999_999_999)
     assert %{"error" => %{"code" => "too_many_sessions"}} = resume(owner, %{"cwd" => cwd})
     assert stored_active_at(owner, second) == 9_999_999_999
@@ -156,10 +158,23 @@ defmodule Helyx.Hub.LiveTest do
 
     other_id = other.id
     assert %{"result" => %{"session" => ^other_id}} = resume(owner, %{"cwd" => folder})
+
+    # Unpersisted in-memory sessions (Session.start without sessions_dir) do not consume the
+    # default owner's Hub live cap or wedge them out of starting a persisted session.
+    stop_and_wait(owner, ctx.hub, third)
+    stop_and_wait(owner, ctx.hub, other_id)
+    {:ok, mem} = Helyx.Session.start(ctx.core, model: "fake/echo")
+    Events.wait_until(fn -> live?(ctx.hub, mem.id) end)
+    assert %{"ok" => true} = start(owner)
+    :ok = Helyx.Sessions.stop(mem)
   end
 
-  test "Live tracks reservations, timer/:DOWN release, pid replacement, and starter ownership" do
-    {:ok, db} = SQLite.open(path: nil)
+  test "Live tracks reservations, timer/:DOWN release, pid replacement, and starter ownership",
+       %{tmp_dir: dir} do
+    path = Path.join(dir, "helyx.db")
+    {:ok, cdb, cstmts} = Helyx.Store.Sqlite.open_and_prepare(path)
+    :ok = Helyx.Store.Sqlite.release_and_close(cdb, cstmts)
+    {:ok, db} = SQLite.open(path: path)
     :ok = SQLite.add_user(db, %{id: "owner", name: "owner", created_at: 1}, 64, :infinity)
     on_exit(fn -> SQLite.close(db) end)
     state = Live.init(%{store: SQLite, db: db, default_owner_id: "owner", max_live: 1})
@@ -179,6 +194,17 @@ defmodule Helyx.Hub.LiveTest do
     assert_receive {:DOWN, ref, :process, ^caller, _}
     state = Live.down(state, ref, caller)
     assert {:ok, _} = Live.reserve(state, "owner", other, false)
+
+    # Duplicate pending child IDs are rejected for all callers without disturbing the holder.
+    multi = Live.init(%{store: SQLite, db: db, default_owner_id: "owner", max_live: 4})
+    {:ok, multi} = Live.reserve(multi, "ann", old, true, "CHILD1xxxxxx")
+    assert Live.reserve(multi, "bob", new, true, "CHILD1xxxxxx") == {:error, :eexist}
+    assert Live.reserve(multi, "owner", other, false, "CHILD1xxxxxx") == {:error, :eexist}
+    assert Live.pending?(multi, "CHILD1xxxxxx")
+    multi = Live.release(multi, new)
+    assert Live.pending?(multi, "CHILD1xxxxxx")
+    multi = Live.release(multi, old)
+    refute Live.pending?(multi, "CHILD1xxxxxx")
 
     state = state |> Live.watch("s1", old, "idle") |> Live.started(self(), "s1", new, "owner")
     assert Map.values(state.live) == [{"s1", new, "idle"}]

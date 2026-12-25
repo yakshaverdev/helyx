@@ -9,21 +9,24 @@ defmodule Helyx.HubTest do
 
   setup %{tmp_dir: dir} do
     File.chmod!(dir, 0o700)
+    data = mkdir_700(dir, "data")
     core = :"hub_core_#{System.unique_integer([:positive])}"
-    start_supervised!({Helyx.Core, name: core, plugins: [Fake]}, id: :core)
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: data}, id: :core)
     Process.put(:core, core)
+    Process.put(:data, data)
     :ok
   end
 
   defp core, do: Process.get(:core)
+  defp data_dir, do: Process.get(:data)
 
-  defp hub_opts(path, opts),
-    do: Keyword.merge([core: core(), default_owner: "owner", path: path], opts)
+  defp hub_opts(opts),
+    do: Keyword.merge([core: core(), default_owner: "owner"], opts)
 
-  defp start_hub(dir, opts \\ []),
-    do: start_supervised!({Hub, hub_opts(Path.join(dir, "hub.db"), opts)}, id: :hub)
+  defp start_hub(_dir, opts \\ []),
+    do: start_supervised!({Hub, hub_opts(opts)}, id: :hub)
 
-  defp start(path, opts \\ []), do: Hub.start_link(hub_opts(path, opts))
+  defp start(opts \\ []), do: Hub.start_link(hub_opts(opts))
 
   defp mkdir_700(dir, name) do
     sub = Path.join(dir, name)
@@ -43,7 +46,9 @@ defmodule Helyx.HubTest do
 
     for {cap, folder} <- [{1, "a"}, {64, "b"}] do
       sub = mkdir_700(dir, folder)
-      assert {:ok, h} = start(Path.join(sub, "hub.db"), max_live_sessions: cap)
+      c = :"core_cap_#{System.unique_integer([:positive])}"
+      start_supervised!({Helyx.Core, name: c, plugins: [Fake], sessions_dir: sub}, id: {:c, cap})
+      assert {:ok, h} = Hub.start_link(core: c, default_owner: "owner", max_live_sessions: cap)
       GenServer.stop(h)
     end
 
@@ -58,26 +63,25 @@ defmodule Helyx.HubTest do
     assert Process.info(h1, :label) == {:label, {Helyx.Hub.Server, c1}}
     assert Process.info(h1, :registered_name) == {:registered_name, []}
 
-    # Core without sessions_dir uses an in-memory store.
-    h2 = start_supervised!({Hub, core: core(), default_owner: "owner"}, id: :h2)
-    assert :proc_lib.get_label(h2) == {Helyx.Hub.Server, core()}
-    refute :proc_lib.get_label(h1) == :proc_lib.get_label(h2)
-    assert {:ok, _} = Hub.add_user(h2, "ann")
-    assert {:ok, [_, _]} = Hub.users(h2)
+    # Core without sessions_dir cannot host a Hub.
+    c_mem = :"core_mem_#{System.unique_integer([:positive])}"
+    start_supervised!({Helyx.Core, name: c_mem, plugins: [Fake]}, id: :c_mem)
+
+    assert Hub.start_link(core: c_mem, default_owner: "owner") ==
+             {:error, {:invalid_option, :core}}
   end
 
-  test "start: invalid options and unsafe folder permissions", %{tmp_dir: dir} do
-    path = Path.join(dir, "hub.db")
-    base = hub_opts(path, [])
+  test "start: invalid options and unsafe folder permissions", %{tmp_dir: _dir} do
+    base = hub_opts([])
 
     bad_opts = [
       core: ["core", :not_running],
+      path: ["/tmp/legacy.db", nil],
       name: ["hub", {:via, :no_such_module, :x}, {:global, :hub}, {:via, :global, :hub}],
       store: [:not_a_store, "store", File],
       default_owner: ["", "a\nb"],
       server_token: ["secret", fn _ -> "x" end],
-      max_live_sessions: [0, 65],
-      path: [""]
+      max_live_sessions: [0, 65]
     ]
 
     for {key, values} <- bad_opts, value <- values do
@@ -86,20 +90,19 @@ defmodule Helyx.HubTest do
     end
 
     for {key, opts} <- [
-          core: [default_owner: "o", path: path],
-          default_owner: [core: core(), path: path],
+          core: [default_owner: "o"],
+          default_owner: [core: core()],
           core: [core: :not_running, default_owner: "o"]
         ] do
       assert Hub.start_link(opts) == {:error, {:invalid_option, key}}, inspect(opts)
     end
 
     for mode <- [0o775, 0o757] do
-      File.chmod!(dir, mode)
-      assert start(path) == {:error, :unsafe_folder}, Integer.to_string(mode, 8)
+      File.chmod!(data_dir(), mode)
+      assert start() == {:error, :unsafe_folder}, Integer.to_string(mode, 8)
     end
 
-    File.chmod!(dir, 0o755)
-    refute File.exists?(path)
+    File.chmod!(data_dir(), 0o700)
   end
 
   test "users: name bounds, sorting, 64-cap, and safe removal", %{tmp_dir: dir} do
@@ -161,27 +164,28 @@ defmodule Helyx.HubTest do
     assert Hub.create_token(hub, "missing", "t") == {:error, :unknown_user}
 
     :ok = stop_supervised(:hub)
-    {:ok, db} = SQLite.open(path: Path.join(dir, "hub.db"))
+    {:ok, db} = SQLite.open(path: Helyx.Store.db_path(data_dir()))
     assert {:ok, %{key: key, user_id: ^owner, name: "laptop"}} = SQLite.token(db, id)
     assert key == :crypto.hash(:sha256, text)
     :ok = SQLite.close(db)
   end
 
   test "store file: 0600 permissions, bad paths, and DB versions", %{tmp_dir: dir} do
-    p = &Path.join(dir, &1)
-    path = p.("hub.db")
+    path = Helyx.Store.db_path(data_dir())
     start_hub(dir)
     assert mode(path) == 0o600
-    assert dir |> File.ls!() |> Enum.reject(&String.starts_with?(&1, "hub.db")) == []
+    assert data_dir() |> File.ls!() |> Enum.reject(&String.starts_with?(&1, "helyx.db")) == []
     :ok = stop_supervised(:hub)
 
     wal = path <> "-wal"
-    File.write!(wal, "")
-    for file <- [path, wal], do: File.chmod!(file, 0o644)
-    assert {:ok, hub} = start(path)
-    for file <- [path, wal], do: assert(mode(file) == 0o600, file)
+    if File.exists?(wal), do: File.chmod!(wal, 0o644)
+    File.chmod!(path, 0o644)
+    assert {:ok, hub} = start()
+    assert mode(path) == 0o600
+    if File.exists?(wal), do: assert(mode(wal) == 0o600)
     GenServer.stop(hub)
 
+    p = &Path.join(dir, &1)
     {target, link, dangling, folder} = {p.("t.db"), p.("l.db"), p.("d.db"), p.("f")}
     File.write!(target, "")
     File.chmod!(target, 0o644)
@@ -191,7 +195,7 @@ defmodule Helyx.HubTest do
     File.chmod!(folder, 0o755)
 
     for bad <- [link, dangling, folder],
-        do: assert(start(bad) == {:error, {:invalid_option, :path}}, bad)
+        do: assert(SQLite.open(path: bad) == {:error, {:invalid_option, :path}}, bad)
 
     assert mode(target) == 0o644
     assert mode(folder) == 0o755
@@ -275,7 +279,7 @@ defmodule Helyx.HubTest do
     File.chmod!(path, 0o644)
     bytes = File.read!(path)
 
-    assert start(path) == {:error, {:store_version, version}}, name
+    assert SQLite.open(path: path) == {:error, {:store_version, version}}, name
     assert mode(path) == 0o644, name
     assert File.read!(path) == bytes, name
     refute File.exists?(path <> "-wal"), name

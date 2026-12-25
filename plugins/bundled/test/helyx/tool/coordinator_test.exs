@@ -112,7 +112,7 @@ defmodule Helyx.Tool.CoordinatorTest do
     opts = [model: model, cwd: ctx.dir]
 
     {:ok, session} =
-      if user, do: Hub.start_session(ctx.hub, user, opts), else: Session.start(ctx.core, opts)
+      if user, do: Hub.start_session(ctx.hub, user, opts), else: Sessions.start(ctx.core, opts)
 
     session
   end
