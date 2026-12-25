@@ -6,12 +6,11 @@ defmodule Helyx.Checkpoint do
   `.gitignore` does not exclude. It is built in a temporary index, so the
   index of the user and `HEAD` never change.
 
-  Each git command runs on the bounded runner of `Helyx.Worktree`; every
-  function takes `:hold` (with `hold: false` each process group is released
-  at its end, ADR 0004).
+  Each git command runs on `Helyx.Git.git/4`; every function takes `:hold`
+  (with `hold: false` each process group is released at its end, ADR 0004).
   """
 
-  alias Helyx.Worktree
+  alias Helyx.Git
 
   @prefix "refs/helyx/checkpoints/"
   @git_ms 30_000
@@ -331,7 +330,7 @@ defmodule Helyx.Checkpoint do
     env = [{"GIT_TERMINAL_PROMPT", "0"} | Keyword.get(opts, :env, [])]
     git_opts = [env: env] ++ Keyword.take(opts, [:hold]) ++ Keyword.take(run_opts, [:keep])
 
-    case Worktree.git(["-C", cwd | args], cwd, @git_ms, git_opts) do
+    case Git.git(["-C", cwd | args], cwd, @git_ms, git_opts) do
       {:ok, out, 0} ->
         {:ok, out}
 

@@ -16,7 +16,6 @@ defmodule Helyx.ModelInfo.Catalog do
   @day_s 86_400
   @max_fetch_ms @day_s * 1000
   @max_id_bytes 256
-  @max_etag_bytes 256
   @max_name_bytes 256
   @price_keys %{
     "input" => :input,
@@ -37,7 +36,7 @@ defmodule Helyx.ModelInfo.Catalog do
   defp entry(nil, _model, _config), do: %Helyx.ModelInfo{}
 
   defp entry(id, model, config) do
-    data = load(config.dir).data
+    data = load(config.dir)
     refresh(config)
     get_in(data, [id, model]) || %Helyx.ModelInfo{}
   end
@@ -50,7 +49,7 @@ defmodule Helyx.ModelInfo.Catalog do
   def entries(catalog_id, core) do
     case config(core) do
       {:ok, config} ->
-        data = load(config.dir).data
+        data = load(config.dir)
         refresh(config)
         data |> Map.get(catalog_id, %{}) |> Enum.sort()
 
@@ -188,12 +187,12 @@ defmodule Helyx.ModelInfo.Catalog do
 
   defp load(dir) do
     :persistent_term.get({__MODULE__, dir}, nil) ||
-      put(dir, read(cache(dir)) || %{etag: nil, data: snapshot()})
+      put(dir, read(cache(dir)) || snapshot())
   end
 
-  defp put(dir, loaded) do
-    :persistent_term.put({__MODULE__, dir}, loaded)
-    loaded
+  defp put(dir, data) do
+    :persistent_term.put({__MODULE__, dir}, data)
+    data
   end
 
   defp read(path) do
@@ -202,7 +201,7 @@ defmodule Helyx.ModelInfo.Catalog do
            File.open(path, [:read, :binary], &IO.binread(&1, @max_bytes + 1)),
          {:ok, json} <- Helyx.JSON.decode(bytes),
          data when data != %{} <- slim(json) do
-      %{etag: etag(json["etag"]), data: data}
+      data
     else
       _bad -> nil
     end
@@ -243,42 +242,31 @@ defmodule Helyx.ModelInfo.Catalog do
     with true <- stale?(config.dir),
          :ok <- File.mkdir_p(config.dir),
          :ok <- File.touch(marker(config.dir)),
-         %{etag: etag} = load(config.dir),
-         {:ok, body, etag} <- fetch(config, etag),
+         {:ok, body} <- fetch(config),
          {:ok, json} <- Helyx.JSON.decode(body),
          data when data != %{} <- slim(json) do
-      write(config.dir, %{etag: etag, data: data})
+      write(config.dir, data)
     end
   end
 
-  defp fetch(config, etag) do
-    task = Task.async(fn -> get(config, etag) end)
+  defp fetch(config) do
+    task = Task.async(fn -> get(config) end)
     result = Task.yield(task, config.fetch_ms) || Task.shutdown(task, :brutal_kill)
 
     case result do
-      {:ok, {:ok, %{status: 200, body: body} = resp}} when is_list(body) ->
-        etag = resp |> Req.Response.get_header("etag") |> List.first() |> etag()
-        {:ok, IO.iodata_to_binary(body), etag}
+      {:ok, {:ok, %{status: 200, body: body}}} when is_list(body) ->
+        {:ok, IO.iodata_to_binary(body)}
 
-      _not_modified_or_failed ->
+      _failed ->
         :error
     end
   end
 
-  defp etag(etag) when is_binary(etag) and byte_size(etag) in 1..@max_etag_bytes do
-    if etag =~ ~r/\A[\x20-\x7e]+\z/, do: etag
-  end
-
-  defp etag(_etag), do: nil
-
-  defp get(config, etag) do
-    headers = if etag, do: [{"if-none-match", etag}], else: []
-
+  defp get(config) do
     # Put our options last so user `req_options` cannot override timeout, retry, or body cap.
     Req.get(
       config.url,
-      config.req_options ++
-        [headers: headers, receive_timeout: @chunk_ms, retry: false, into: &collect/2]
+      config.req_options ++ [receive_timeout: @chunk_ms, retry: false, into: &collect/2]
     )
   end
 
@@ -290,14 +278,14 @@ defmodule Helyx.ModelInfo.Catalog do
       else: {:cont, {req, %{resp | body: [resp.body, data]}}}
   end
 
-  defp write(dir, loaded) do
+  defp write(dir, data) do
     tmp = "#{cache(dir)}.#{System.pid()}.#{System.unique_integer([:positive])}"
-    json = JSON.encode!(Map.put(json(loaded.data), "etag", loaded.etag))
+    encoded = JSON.encode!(json(data))
 
-    with true <- byte_size(json) <= @max_bytes,
-         :ok <- File.write(tmp, json),
+    with true <- byte_size(encoded) <= @max_bytes,
+         :ok <- File.write(tmp, encoded),
          :ok <- File.rename(tmp, cache(dir)) do
-      put(dir, loaded)
+      put(dir, data)
     else
       _error -> File.rm(tmp)
     end

@@ -283,5 +283,28 @@ defmodule Helyx.SlashCommandsTest do
              Client.request(socket, "4", "commands.list", %{})
 
     assert is_list(list)
+
+    # Concurrent runtime command writes do not lose entries, and cores isolate their 64-entry caps.
+    other_core = :"cmd_core_other_#{System.unique_integer([:positive])}"
+    dirs = for i <- 1..16, do: Path.join(dir, "w#{i}")
+
+    dirs
+    |> Enum.with_index(1)
+    |> Task.async_stream(
+      fn {d, i} -> SlashCommands.record(core, "claude-code", d, ["cmd-#{i}"]) end,
+      max_concurrency: 16
+    )
+    |> Stream.run()
+
+    for {d, i} <- Enum.with_index(dirs, 1) do
+      assert [%{"name" => "cmd-" <> n}] = SlashCommands.cached(core, "claude-code", d)
+      assert n == Integer.to_string(i)
+    end
+
+    for i <- 1..70 do
+      SlashCommands.record(other_core, "claude-code", Path.join(dir, "o#{i}"), ["other-#{i}"])
+    end
+
+    assert [%{"name" => "cmd-1"}] = SlashCommands.cached(core, "claude-code", hd(dirs))
   end
 end

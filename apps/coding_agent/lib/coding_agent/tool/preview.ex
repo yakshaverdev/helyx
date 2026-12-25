@@ -18,7 +18,6 @@ defmodule CodingAgent.Tool.Preview do
   @behaviour Helyx.Tool
 
   alias Helyx.Tool.Args
-  alias Helyx.Watchdog.Group
 
   @browsers ~w(chromium google-chrome chromium-browser google-chrome-stable)
   @mac_chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -315,54 +314,21 @@ defmodule CodingAgent.Tool.Preview do
   # The browser runs in its own process group under the watchdog, with no
   # tool hands, and its group is released when it ends or times out.
   defp command(argv, timeout_ms) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    case Helyx.Watchdog.run(argv, System.tmp_dir!(), timeout_ms,
+           hold: false,
+           keep: {:tail, @output_max_bytes}
+         ) do
+      {:ok, _out, 0} ->
+        :ok
 
-    case Helyx.Watchdog.start(argv, System.tmp_dir!(), nil, deadline: deadline, hold: false) do
+      {:ok, out, status} ->
+        {:error, "the browser exited with status #{status}: #{Helyx.Text.cap(out, 2_000, :tail)}"}
+
+      {:timeout, _out} ->
+        {:error, "the browser timed out"}
+
       {:error, reason} ->
         {:error, "the browser did not start: #{reason}"}
-
-      {:started, port, pre, handles} ->
-        case read(port, pre, deadline) do
-          {:exit, _out, 0} ->
-            release(handles, :deliver)
-
-          {:exit, out, status} ->
-            release(handles, :deliver)
-
-            {:error,
-             "the browser exited with status #{status}: #{Helyx.Text.cap(out, 2_000, :tail)}"}
-
-          {:stop, reason} ->
-            release(handles, :cancel)
-            Helyx.Watchdog.close(port)
-            {:error, reason}
-        end
     end
-  end
-
-  # Check the deadline before receiving so queued port messages cannot starve the timeout.
-  defp read(port, out, deadline) do
-    case deadline - System.monotonic_time(:millisecond) do
-      left when left <= 0 ->
-        {:stop, "the browser timed out"}
-
-      left ->
-        receive do
-          {^port, {:data, data}} ->
-            read(port, Helyx.Text.cap(out <> data, @output_max_bytes, :tail), deadline)
-
-          {^port, {:exit_status, status}} ->
-            {:exit, out, status}
-        after
-          left -> {:stop, "the browser timed out"}
-        end
-    end
-  end
-
-  defp release(handles, mode) do
-    _held =
-      Group.release(handles, mode, System.monotonic_time(:millisecond) + Group.max_cancel_ms())
-
-    :ok
   end
 end

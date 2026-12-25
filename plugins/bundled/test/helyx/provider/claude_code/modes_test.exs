@@ -118,7 +118,7 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     {_from, _actions, state} = request(state, user_turn())
     state = settle(ClaudeCode, state, &(&1.turn.phase == :started))
 
-    assert Enum.map(Helyx.MCPServer.commands(core, "claude-code", work), & &1["name"]) ==
+    assert Enum.map(Helyx.SlashCommands.cached(core, "claude-code", work), & &1["name"]) ==
              ["compact", "review-pr", "ship"]
 
     ["--mcp-config=" <> config] =

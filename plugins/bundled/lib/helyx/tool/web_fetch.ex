@@ -239,176 +239,150 @@ defmodule Helyx.Tool.WebFetch do
 
   defp location(_response), do: :none
 
-  defp request(url, addresses, options, deadline) do
-    if Keyword.has_key?(options, :adapter) or Keyword.has_key?(options, :plug) do
-      req_request(url, addresses, options, deadline)
-    else
-      mint_request(url, addresses, options, deadline)
+  # Direct Mint transport entry for loopback TCP/TLS tests (bypasses `public?/1`).
+  @doc false
+  def mint_request(url, addresses, options, deadline),
+    do: request(url, addresses, options, deadline)
+
+  defp request(url, [address | rest], options, deadline) do
+    with {:ok, left} <- left(deadline) do
+      custom? = Keyword.has_key?(options, :adapter) or Keyword.has_key?(options, :plug)
+
+      mandatory =
+        [
+          method: :get,
+          url: pinned_url(url, address),
+          into: &collect/2,
+          compressed: false,
+          redirect: false,
+          retry: false,
+          http_errors: :return,
+          decode_body: false,
+          auth: nil,
+          receive_timeout: left,
+          request_timeout: left
+        ] ++ if(custom?, do: [], else: [adapter: __MODULE__.MintAdapter])
+
+      request =
+        [headers: [{"accept", @accept}, {"connection", "close"}]]
+        |> Req.new()
+        |> Req.merge(options)
+        |> Req.merge(mandatory)
+        |> Req.Request.delete_option(:follow_redirects)
+        |> Req.Request.put_header("host", host_header(url))
+        |> Req.Request.put_header("accept-encoding", "identity")
+        |> Req.Request.put_private(:web_fetch_mint, %{
+          host: url.host,
+          address: address,
+          deadline: deadline
+        })
+
+      case Req.request(request) do
+        {:ok, response} -> {:ok, response, body(response)}
+        {:error, exception} -> handle_request_error(exception, url, rest, options, deadline)
+      end
     end
   end
 
-  defp req_request(url, [address | rest], options, deadline) do
-    with {:ok, left} <- left(deadline) do
-      request =
-        Req.new(
-          [
-            method: :get,
-            url: pinned_url(url, address),
-            headers: [
-              {"host", host_header(url)},
-              {"accept", @accept},
-              {"accept-encoding", "identity"}
-            ],
-            into: &collect/2,
-            redirect: false,
-            retry: false,
-            http_errors: :return,
-            decode_body: false,
-            receive_timeout: left,
-            request_timeout: left
-          ] ++ options
-        )
-
-      case Req.request(request) do
-        {:ok, response} ->
-          {:ok, response, body(response)}
-
-        {:error, %Req.TransportError{}} when rest != [] ->
-          req_request(url, rest, options, deadline)
-
-        {:error, exception} ->
-          {:error, "the request failed: " <> Helyx.Reason.text(exception)}
-      end
+  defp handle_request_error(exception, url, rest, options, deadline) do
+    cond do
+      deadline <= now() -> {:error, @timeout_error}
+      retryable_connect?(exception) and rest != [] -> request(url, rest, options, deadline)
+      true -> {:error, "the request failed: " <> Helyx.Reason.text(exception)}
     end
+  end
+
+  defp retryable_connect?(%Req.TransportError{}), do: true
+  defp retryable_connect?(%Mint.TransportError{}), do: true
+  defp retryable_connect?(_other), do: false
+
+  defmodule MintAdapter do
+    @moduledoc false
+    def run(request), do: Helyx.Tool.WebFetch.mint_adapter(request)
   end
 
   # Connect directly to each validated IP with Mint instead of Req.Finch so
   # per-hostname TLS verification never creates permanent Finch pools or atoms.
   @doc false
-  def mint_request(url, addresses, options, deadline) do
-    scheme = if url.scheme == "https", do: :https, else: :http
-    port = url.port || URI.default_port(url.scheme)
-    extra = extra_transport_opts(options)
+  def mint_adapter(request) do
+    %{host: host, address: address, deadline: deadline} = request.private.web_fetch_mint
+    scheme = if request.url.scheme == "https", do: :https, else: :http
+    port = request.url.port || URI.default_port(request.url.scheme)
+    extra = extra_transport_opts(request.options)
 
-    with {:ok, conn} <- connect_first(addresses, scheme, url.host, port, extra, deadline) do
+    with {:ok, left} <- left(deadline),
+         {:ok, conn} <- mint_connect(scheme, address, host, port, extra, left) do
       try do
-        fetch_mint(conn, url, options, deadline)
+        fetch_mint(conn, request, deadline)
       after
         Mint.HTTP.close(conn)
       end
+    else
+      {:error, reason} -> {request, mint_error(reason)}
     end
   end
 
+  defp mint_connect(scheme, address, host, port, extra, left) do
+    ip_opts = if tuple_size(address) == 8, do: [inet6: true, inet4: false], else: []
+
+    opts = [
+      protocols: [:http1],
+      mode: :passive,
+      hostname: host,
+      transport_opts: Keyword.merge(extra, [timeout: left] ++ ip_opts)
+    ]
+
+    Mint.HTTP.connect(scheme, address, port, opts)
+  end
+
   defp extra_transport_opts(options) do
-    case Keyword.get(options, :connect_options) do
+    case Map.get(options, :connect_options) do
       opts when is_list(opts) -> Keyword.get(opts, :transport_opts, [])
       _other -> []
     end
   end
 
-  defp connect_first([address | rest], scheme, host, port, extra, deadline) do
-    with {:ok, left} <- left(deadline) do
-      ip_opts = if tuple_size(address) == 8, do: [inet6: true, inet4: false], else: []
-      transport_opts = Keyword.merge(extra, [timeout: left] ++ ip_opts)
+  defp fetch_mint(conn, request, deadline) do
+    headers = for {name, values} <- request.headers, value <- values, do: {name, value}
 
-      opts = [
-        protocols: [:http1],
-        mode: :passive,
-        hostname: host,
-        transport_opts: transport_opts
-      ]
-
-      case Mint.HTTP.connect(scheme, address, port, opts) do
-        {:ok, conn} ->
-          {:ok, conn}
-
-        {:error, _reason} when rest != [] ->
-          connect_first(rest, scheme, host, port, extra, deadline)
-
-        {:error, reason} ->
-          {:error, "the request failed: " <> Helyx.Reason.text(reason)}
-      end
-    end
-  end
-
-  defp fetch_mint(conn, url, options, deadline) do
-    headers = mint_headers(url, options)
-
-    case Mint.HTTP.request(conn, "GET", request_target(url), headers, nil) do
+    case Mint.HTTP.request(conn, "GET", request_target(request.url), headers, nil) do
       {:ok, conn, ref} ->
-        recv_mint(conn, ref, %{status: nil, headers: %{}, body: @empty}, deadline)
+        recv_mint(conn, ref, request, %{status: nil, headers: %{}, body: @empty}, deadline)
 
       {:error, _conn, reason} ->
-        {:error, "the request failed: " <> Helyx.Reason.text(reason)}
+        {request, RuntimeError.exception(Helyx.Reason.text(reason))}
     end
   end
 
-  defp mint_headers(url, options) do
-    configured =
-      options
-      |> Keyword.get(:headers, [])
-      |> normalize_headers()
-      |> Enum.reject(fn {name, _value} -> name in ["host", "accept-encoding"] end)
+  defp recv_mint(conn, ref, request, state, deadline) do
+    case left(deadline) do
+      {:ok, left} ->
+        conn |> Mint.HTTP.recv(0, left) |> handle_mint(ref, request, state, deadline)
 
-    configured_names = MapSet.new(configured, fn {name, _value} -> name end)
-
-    defaults =
-      Enum.reject(
-        [
-          {"accept", @accept},
-          {"connection", "close"}
-        ],
-        fn {name, _value} -> MapSet.member?(configured_names, name) end
-      )
-
-    [{"host", host_header(url)}, {"accept-encoding", "identity"} | defaults] ++ configured
-  end
-
-  defp normalize_headers(headers) when is_list(headers) or is_map(headers) do
-    Enum.flat_map(headers, fn
-      {name, values} when is_list(values) ->
-        normalized = normalize_header_name(name)
-        Enum.map(values, &{normalized, to_string(&1)})
-
-      {name, value} ->
-        [{normalize_header_name(name), to_string(value)}]
-    end)
-  end
-
-  defp normalize_headers(_other), do: []
-
-  defp normalize_header_name(name) when is_atom(name),
-    do: name |> Atom.to_string() |> String.replace("_", "-") |> String.downcase()
-
-  defp normalize_header_name(name),
-    do: name |> to_string() |> String.downcase()
-
-  defp recv_mint(conn, ref, state, deadline) do
-    with {:ok, left} <- left(deadline) do
-      conn |> Mint.HTTP.recv(0, left) |> handle_mint(ref, state, deadline)
+      {:error, reason} ->
+        {request, RuntimeError.exception(reason)}
     end
   end
 
-  defp handle_mint({:ok, conn, responses}, ref, state, deadline) do
+  defp handle_mint({:ok, conn, responses}, ref, request, state, deadline) do
     case apply_mint(responses, ref, state) do
-      {:cont, state} -> recv_mint(conn, ref, state, deadline)
-      {:done, state} -> mint_result(state)
-      {:error, reason} -> {:error, "the request failed: " <> Helyx.Reason.text(reason)}
+      {:cont, state} -> recv_mint(conn, ref, request, state, deadline)
+      {:done, state} -> {request, mint_response(state)}
+      {:error, reason} -> {request, RuntimeError.exception(Helyx.Reason.text(reason))}
     end
   end
 
-  defp handle_mint({:error, _conn, reason, responses}, ref, state, _deadline) do
+  defp handle_mint({:error, _conn, reason, responses}, ref, request, state, _deadline) do
     case apply_mint(responses, ref, state) do
-      {:done, state} -> mint_result(state)
-      _other -> {:error, "the request failed: " <> Helyx.Reason.text(reason)}
+      {:done, state} -> {request, mint_response(state)}
+      _other -> {request, RuntimeError.exception(Helyx.Reason.text(reason))}
     end
   end
 
   defp apply_mint([], _ref, state), do: {:cont, state}
 
-  defp apply_mint([{:status, ref, status} | rest], ref, state) do
-    apply_mint(rest, ref, %{state | status: status, headers: %{}})
-  end
+  defp apply_mint([{:status, ref, status} | rest], ref, state),
+    do: apply_mint(rest, ref, %{state | status: status, headers: %{}})
 
   defp apply_mint([{:headers, ref, headers} | rest], ref, state) do
     merged =
@@ -430,10 +404,12 @@ defmodule Helyx.Tool.WebFetch do
   defp apply_mint([{:error, ref, reason} | _rest], ref, _state), do: {:error, reason}
   defp apply_mint([_other | rest], ref, state), do: apply_mint(rest, ref, state)
 
-  defp mint_result(%{status: status, headers: headers, body: body_state}) do
-    body = body_state.chunks |> Enum.reverse() |> IO.iodata_to_binary()
-    {:ok, %{status: status, headers: headers}, {body, body_state.cut?}}
+  defp mint_response(%{status: status, headers: headers, body: body_state}) do
+    %Req.Response{status: status, headers: headers, private: %{web_fetch_body: body_state}}
   end
+
+  defp mint_error(%_{__exception__: true} = exception), do: exception
+  defp mint_error(reason), do: RuntimeError.exception(Helyx.Reason.text(reason))
 
   defp request_target(%URI{path: path, query: query}) do
     base = if path in [nil, ""], do: "/", else: path
@@ -441,7 +417,7 @@ defmodule Helyx.Tool.WebFetch do
   end
 
   defp pinned_url(url, address) do
-    %{url | host: address |> :inet.ntoa() |> List.to_string()}
+    %{url | host: address |> :inet.ntoa() |> List.to_string(), userinfo: nil}
     |> URI.to_string()
   end
 

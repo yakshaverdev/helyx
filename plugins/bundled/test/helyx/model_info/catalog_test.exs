@@ -292,33 +292,16 @@ defmodule Helyx.ModelInfo.CatalogTest do
       refute File.exists?(cache)
     end
 
-    test "handles 200/304 with ETag validation in responses and cache",
+    test "refreshes cache on 200 and ignores legacy etag fields in existing cache",
          %{tmp_dir: dir, cache: cache, marker: marker} do
-      reply_200 = &json(&1, 200, @newer, [{"etag", ~s("v2")}])
-      {_task, conn} = trigger_refresh(dir, cache, marker, reply_200)
+      {_task, conn} = trigger_refresh(dir, cache, marker, &json(&1, 200, @newer))
       assert Plug.Conn.get_req_header(conn, "accept-encoding") == []
       assert window() == 1_000
-      assert %{"etag" => ~s("v2")} = JSON.decode!(File.read!(cache))
+      assert JSON.decode!(File.read!(cache)) == @newer
 
       new_node(dir)
       File.rm!(marker)
-      written = File.read!(cache)
-      serve(dir, &Plug.Conn.send_resp(&1, 304, ""))
-      assert window() == 1_000
-      {_task, conn} = await_refresh()
-      assert Plug.Conn.get_req_header(conn, "if-none-match") == [~s("v2")]
-      assert File.read!(cache) == written
-      assert window() == 1_000
-
-      for etag <- [~s("é"), <<?", 0xFF, ?">>, String.duplicate("a", 257), ""] do
-        trigger_refresh(dir, cache, marker, &json(&1, 200, @newer, [{"etag", etag}]))
-        assert window() == 1_000
-        assert JSON.decode!(File.read!(cache))["etag"] == nil, "etag=#{inspect(etag)}"
-      end
-
-      new_node(dir)
-      File.rm!(marker)
-      File.write!(cache, JSON.encode!(Map.put(@good, "etag", "a\nb")))
+      File.write!(cache, JSON.encode!(Map.put(@good, "etag", ~s("v1"))))
       serve(dir, &json(&1, 500, %{}))
       assert window() == 400_000
       {_task, conn} = await_refresh()

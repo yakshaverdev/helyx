@@ -6,11 +6,13 @@ defmodule Helyx.SlashCommands do
   # 1. Shared `.agents/skills` (via `Helyx.Skills`, or `~/.agents/skills` when no `cwd`)
   # 2. Provider-specific disk commands and skills (Claude Code, OpenCode, Antigravity)
   # 3. Runtime commands advertised by connected harnesses (`system.init` / ACP
-  #    `available_commands_update`), cached per `{core, provider, cwd}` in `Helyx.MCPServer`.
+  #    `available_commands_update`), cached per `{core, provider, cwd}` here.
 
   alias Helyx.Skills
   alias Helyx.Skills.Frontmatter
 
+  @cache_key :slash_commands_cache
+  @max_cache_entries 64
   @max_commands 200
   @max_entries 500
   @max_depth 4
@@ -44,7 +46,8 @@ defmodule Helyx.SlashCommands do
   def record(nil, _provider, _cwd, _raw), do: :ok
 
   def record(core, provider, cwd, raw)
-      when is_binary(provider) and is_binary(cwd) and is_list(raw) do
+      when is_atom(core) and core != nil and is_binary(provider) and is_binary(cwd) and
+             is_list(raw) do
     entries =
       raw
       |> Enum.take(@max_commands * 2)
@@ -52,17 +55,41 @@ defmodule Helyx.SlashCommands do
       |> merge_commands()
       |> Enum.take(@max_commands)
 
-    Helyx.MCPServer.put_commands(core, provider, cwd, entries)
+    put_cache(core, {provider, Path.expand(cwd)}, entries)
   end
 
   def record(_core, _provider, _cwd, _raw), do: :ok
 
-  defp runtime_commands(nil, _provider, _cwd), do: []
-  defp runtime_commands(_core, nil, _cwd), do: []
-  defp runtime_commands(_core, _provider, nil), do: []
+  @doc false
+  @spec cached(Helyx.Core.name() | nil, String.t() | nil, String.t() | nil) :: [command()]
+  def cached(core, provider, cwd)
+      when is_atom(core) and core != nil and is_binary(provider) and is_binary(cwd) do
+    case Application.get_env(:helyx_plugins, @cache_key) do
+      %{^core => {_keys, map}} -> Map.get(map, {provider, Path.expand(cwd)}, [])
+      _ -> []
+    end
+  end
 
-  defp runtime_commands(core, provider, cwd),
-    do: Helyx.MCPServer.commands(core, provider, cwd)
+  def cached(_core, _provider, _cwd), do: []
+
+  defp put_cache(core, key, entries) do
+    :global.trans(
+      {{__MODULE__, :cache}, self()},
+      fn ->
+        cache = Application.get_env(:helyx_plugins, @cache_key, %{})
+        {keys, map} = Map.get(cache, core, {[], %{}})
+        keys = [key | Enum.reject(keys, &(&1 == key))]
+        {kept, dropped} = Enum.split(keys, @max_cache_entries)
+        map = map |> Map.put(key, entries) |> Map.drop(dropped)
+        Application.put_env(:helyx_plugins, @cache_key, Map.put(cache, core, {kept, map}))
+      end,
+      [node()]
+    )
+
+    :ok
+  end
+
+  defp runtime_commands(core, provider, cwd), do: cached(core, provider, cwd)
 
   defp shared_skills(cwd, home) do
     dirs = scoped_dirs(cwd, ".agents/skills", Path.join(home, ".agents/skills"))
@@ -90,7 +117,10 @@ defmodule Helyx.SlashCommands do
 
   defp provider_disk("antigravity", _cwd, home) do
     {entries, _left} =
-      scan_skill_dirs(existing_dirs([Path.join(home, ".gemini/config/skills")]), @max_entries)
+      scan_skill_dirs(
+        Skills.existing_dirs([Path.join(home, ".gemini/config/skills")]),
+        @max_entries
+      )
 
     entries
   end
@@ -103,35 +133,7 @@ defmodule Helyx.SlashCommands do
     Enum.take(cmds ++ skills, @max_commands)
   end
 
-  defp scoped_dirs(nil, _rel, user_dir), do: existing_dirs([user_dir])
-
-  defp scoped_dirs(cwd, rel, user_dir) do
-    project = for dir <- up_to_root(cwd), do: Path.join(dir, rel)
-    existing_dirs(project ++ [user_dir])
-  end
-
-  defp up_to_root(dir) do
-    parent = Path.dirname(dir)
-
-    if parent == dir or match?({:ok, _}, File.lstat(Path.join(dir, ".git"))),
-      do: [dir],
-      else: [dir | up_to_root(parent)]
-  end
-
-  defp existing_dirs(paths) do
-    paths
-    |> Enum.map(&{&1, dir_id(&1)})
-    |> Enum.reject(&is_nil(elem(&1, 1)))
-    |> Enum.uniq_by(&elem(&1, 1))
-    |> Enum.map(&elem(&1, 0))
-  end
-
-  defp dir_id(path) do
-    case File.stat(path) do
-      {:ok, %File.Stat{type: :directory} = stat} -> {stat.major_device, stat.inode}
-      _ -> nil
-    end
-  end
+  defp scoped_dirs(cwd, rel, user_dir), do: Skills.scoped_dirs(cwd, rel, user_dir)
 
   defp scan_skill_dirs(dirs, budget, reader \\ &read_skill/2)
   defp scan_skill_dirs(_dirs, left, _reader) when left <= 0, do: {[], 0}

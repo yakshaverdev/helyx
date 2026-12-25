@@ -1,11 +1,9 @@
 defmodule Helyx.Git do
   @moduledoc false
   # The git of the diff drawer: the ops `git.diff`, `git.commit`, and
-  # `git.push` (`docs/features/wire-protocol.md`). Each command runs on the
-  # bounded runner of `Helyx.Worktree`; with `hold: false` it releases its
-  # process group at its end (ADR 0004).
-
-  alias Helyx.Worktree
+  # `git.push` (`docs/features/wire-protocol.md`). Each command runs through
+  # `Helyx.Watchdog.run/4`; with `hold: false` it releases its process group
+  # at its end (ADR 0004).
 
   @git_ms 15_000
   # A commit runs its hooks, and a push its network: both get longer.
@@ -134,7 +132,7 @@ defmodule Helyx.Git do
 
   defp verified?(cwd, ref, opts) do
     args = ["-C", cwd, "rev-parse", "--verify", "--quiet", ref]
-    match?({:ok, _out, 0}, Worktree.git(args, cwd, @git_ms, Keyword.take(opts, [:hold])))
+    match?({:ok, _out, 0}, git(args, cwd, @git_ms, Keyword.take(opts, [:hold])))
   end
 
   defp untracked(cwd, "uncommitted", opts),
@@ -221,12 +219,33 @@ defmodule Helyx.Git do
       else: {:error, "a path is empty or has a NUL byte"}
   end
 
+  @doc false
+  # The bounded git runner shared with `Helyx.Worktree` and `Helyx.Checkpoint`:
+  # the output is kept by `:keep` (`{:head, bytes}` or `{:tail, bytes}`), and
+  # `hold: false` releases each group at its end (ADR 0004).
+  @spec git([String.t()], Path.t(), pos_integer(), keyword()) ::
+          {:ok, binary(), non_neg_integer()} | {:timeout, binary()} | {:error, String.t()}
+  def git(args, cwd, limit, opts) do
+    case System.find_executable("git") do
+      nil ->
+        {:error, "git is not on PATH: a worktree needs git"}
+
+      exe ->
+        Helyx.Watchdog.run(
+          [exe | args],
+          cwd,
+          limit,
+          Keyword.take(opts, [:hold, :env, :keep])
+        )
+    end
+  end
+
   defp run(cwd, [command | _] = args, opts, run_opts \\ []) do
     limit = Keyword.get(run_opts, :limit, @git_ms)
     env = [env: [{"GIT_TERMINAL_PROMPT", "0"}]]
     git_opts = Keyword.take(opts, [:hold]) ++ Keyword.take(run_opts, [:keep]) ++ env
 
-    case Worktree.git(["-C", cwd | args], cwd, limit, git_opts) do
+    case git(["-C", cwd | args], cwd, limit, git_opts) do
       {:ok, out, 0} ->
         {:ok, out}
 

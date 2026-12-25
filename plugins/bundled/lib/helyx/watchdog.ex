@@ -40,6 +40,114 @@ defmodule Helyx.Watchdog do
   end
 
   @doc false
+  def run(argv, cwd, limit_ms, opts \\ []) do
+    deadline = System.monotonic_time(:millisecond) + limit_ms
+    hold = Keyword.get(opts, :hold, true)
+    {init, push} = accumulator(opts)
+
+    start_opts =
+      [deadline: deadline] ++ Keyword.take(opts, [:hold, :env, :unset, :grace_ms, :watchdog_exe])
+
+    case start(argv, cwd, nil, start_opts) do
+      {:error, reason} ->
+        {:error, reason}
+
+      {:started, port, pre, handles} ->
+        try do
+          case collect(port, push.(init, pre), deadline, push) do
+            {:exit, acc, status} ->
+              if not hold, do: release_group(handles, :deliver)
+              {:ok, acc, status}
+
+            {:timeout, acc} ->
+              {:timeout, cancel(port, handles, acc, push)}
+          end
+        after
+          close(port)
+          flush_port(port)
+        end
+    end
+  end
+
+  # Check the deadline before receiving so queued port output cannot starve the timeout.
+  @doc false
+  def collect(port, acc, deadline, push) do
+    case deadline - System.monotonic_time(:millisecond) do
+      left when left <= 0 ->
+        {:timeout, acc}
+
+      left ->
+        receive do
+          {^port, {:data, data}} -> collect(port, push.(acc, data), deadline, push)
+          {^port, {:exit_status, status}} -> {:exit, acc, status}
+        after
+          left -> {:timeout, acc}
+        end
+    end
+  end
+
+  # Drain output concurrently with group release so TERM-trap output is bounded instead of piling up in the mailbox.
+  @doc false
+  def cancel(port, handles, acc, push) do
+    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
+    release = Task.async(fn -> Helyx.Watchdog.Group.release(handles, :cancel, deadline) end)
+
+    acc =
+      case collect(port, acc, deadline, push) do
+        {:exit, acc, _status} ->
+          acc
+
+        {:timeout, acc} ->
+          close(port)
+          acc
+      end
+
+    left = max(deadline - System.monotonic_time(:millisecond), 0)
+    _held = Task.yield(release, left) || Task.shutdown(release, :brutal_kill)
+    acc
+  end
+
+  defp accumulator(opts) do
+    case Keyword.fetch(opts, :into) do
+      {:ok, {init, push}} ->
+        {init, push}
+
+      :error ->
+        keep = Keyword.get(opts, :keep, {:tail, 8_192})
+        {"", &keep(&1, &2, keep)}
+    end
+  end
+
+  defp keep(out, data, {:tail, cap}) when byte_size(out) + byte_size(data) <= cap,
+    do: out <> data
+
+  defp keep(out, data, {:tail, cap}) do
+    all = out <> data
+    binary_part(all, byte_size(all) - cap, cap)
+  end
+
+  defp keep(out, _data, {:head, cap}) when byte_size(out) >= cap, do: out
+
+  defp keep(out, data, {:head, cap}),
+    do: binary_part(out <> data, 0, min(byte_size(out) + byte_size(data), cap))
+
+  defp release_group(handles, mode) do
+    deadline = System.monotonic_time(:millisecond) + Helyx.Watchdog.Group.max_cancel_ms()
+    _held = Helyx.Watchdog.Group.release(handles, mode, deadline)
+    :ok
+  rescue
+    ErlangError -> :ok
+  end
+
+  defp flush_port(port) do
+    receive do
+      {^port, _} -> flush_port(port)
+    after
+      0 -> :ok
+    end
+  end
+
+  @doc false
   def start(argv, cwd, input, opts \\ []) do
     with {:ok, exe} <- resolve_exe(opts) do
       nonce = random_word()
