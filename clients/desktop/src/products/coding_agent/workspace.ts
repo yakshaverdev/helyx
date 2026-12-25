@@ -27,8 +27,11 @@ export function baseBranches(state: DesktopState, project: string | undefined, f
 }
 
 /** A file of the Changes pane: its diff, and its status when Git gave one. */
-export interface ChangedFile extends DiffFile {
+export interface ChangedFile extends Omit<DiffFile, "added" | "removed"> {
+  added: number | null;
+  removed: number | null;
   status: GitFile["status"];
+  cut?: boolean;
 }
 
 export const STATUS_LETTER: Record<GitFile["status"], string> = { added: "A", modified: "M", deleted: "D", untracked: "U" };
@@ -36,7 +39,10 @@ export const STATUS_LETTER: Record<GitFile["status"], string> = { added: "A", mo
 export function filesOfGitDiff(diff: GitDiff): ChangedFile[] {
   const patches = new Map(parseUnifiedDiff(diff.diff).map((f) => [f.path, f]));
   return diff.files.map(({ path, status, added, removed }) => ({
-    ...(patches.get(path) ?? { path, hunks: [], added: added ?? 0, removed: removed ?? 0 }),
+    path,
+    hunks: patches.get(path)?.hunks ?? [],
+    added: added ?? null,
+    removed: removed ?? null,
     status,
   }));
 }
@@ -52,14 +58,21 @@ export function turnFiles(turn: TurnView): ChangedFile[] {
     if (row.kind !== "tools") continue;
     for (const call of row.calls) {
       for (const block of call.ui_blocks) {
-        if (block.kind !== "diff") continue;
+        if (block.kind !== "diff" || !block.path) continue;
         const before = files.get(block.path);
+        const known =
+          (before === undefined || (before.added !== null && before.removed !== null)) &&
+          block.added !== undefined &&
+          block.removed !== undefined;
+        const added = known ? (before?.added ?? 0) + block.added! : null;
+        const removed = known ? (before?.removed ?? 0) + block.removed! : null;
         files.set(block.path, {
           path: block.path,
           hunks: [...(before?.hunks ?? []), ...block.hunks],
-          added: (before?.added ?? 0) + block.added,
-          removed: (before?.removed ?? 0) + block.removed,
-          status: before?.status ?? (block.hunks[0]?.old_start === 0 && block.removed === 0 ? "added" : "modified"),
+          added,
+          removed,
+          status: before?.status ?? (block.hunks[0]?.old_start === 0 && removed === 0 ? "added" : "modified"),
+          ...(before?.cut || block.cut ? { cut: true } : {}),
         });
       }
     }

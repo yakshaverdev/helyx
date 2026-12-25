@@ -113,7 +113,7 @@ export type UiBlock =
   | { kind: "approval"; text: string; tool: string; provider: string | null; arguments: string }
   | { kind: "form"; text: string; questions: FormQuestion[] }
   | { kind: "secret"; text: string; label: string; hint?: string; delivery: "file" | "inline" | "env" }
-  | { kind: "diff"; text: string; path: string; added: number; removed: number; hunks: Hunk[] }
+  | { kind: "diff"; text: string; path: string; added?: number; removed?: number; hunks: Hunk[]; cut?: boolean }
   | { kind: "plan"; text: string; steps: { text: string; done: boolean }[] }
   | { kind: "todo"; text: string; items: { text: string; status: "pending" | "in_progress" | "done" }[] }
   | { kind: "diagram"; text: string; source: string }
@@ -297,6 +297,7 @@ export type MenuId =
   | "new_thread"
   | "new_worktree_thread"
   | "open_project"
+  | "attach"
   | "settings"
   | "providers"
   | "pairing"

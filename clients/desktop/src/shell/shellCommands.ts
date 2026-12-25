@@ -43,7 +43,7 @@ export function shellCommands(d: CommandDeps): CommandContribution[] {
     { id: "schedule.open", title: "Scheduled tasks", run: () => d.settings("scheduled") },
     { id: "schedule.draft", title: "Schedule a recurring task", quickLink: "Schedule a recurring task", icon: "clock", run: () => d.scheduleDraft() },
     { id: "draft.stash", title: "Stash or restore the draft", shortcut: "⌘S", menu: ["stash"], run: d.toggleStash },
-    { id: "draft.attach", title: "Attach files", shortcut: "⌥⌘A", run: () => d.attach() },
+    { id: "draft.attach", title: "Attach files", shortcut: "⌥⌘A", menu: ["attach"], run: () => d.attach() },
     { id: "thread.aside", title: "Side chat (/btw)", shortcut: "⌘/", menu: ["side_chat"], when: () => !!thread, run: () => (d.draft.startsWith("/btw ") || d.setDraft("/btw " + d.draft), d.focusComposer()) },
     { id: "thread.handoff", title: "Hand off to a new thread (/handoff)", menu: ["handoff"], when: () => !!thread, run: () => (d.setDraft("/handoff "), d.focusComposer()) },
     { id: "thread.interrupt", title: "Interrupt the turn", shortcut: "esc", menu: ["interrupt"], when: () => d.running, run: () => d.abort() },

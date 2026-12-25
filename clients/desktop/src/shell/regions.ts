@@ -165,7 +165,7 @@ export type StripContribution = StripPick | StripToggle | StripMode;
 /** The body of an Inspector card, as data. The shell draws it. */
 export type CardBody =
   | { kind: "facts"; facts: { label: string; value: string; mono?: boolean }[] }
-  | { kind: "files"; files: { path: string; added: number; removed: number }[]; more?: number; action?: string }
+  | { kind: "files"; files: { path: string; added: number | null; removed: number | null }[]; more?: number; action?: string }
   | { kind: "steps"; items: ChecklistItem[] }
   | { kind: "lines"; lines: { text: string; state?: string; live?: boolean; mono?: boolean }[] };
 

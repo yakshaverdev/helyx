@@ -314,12 +314,26 @@ const WorkGroup = memo(function WorkGroup({ calls, live, time, onCite, cited }: 
                   <span className="a">{callSummary(c)}</span>
                   <span className={`d num ${c.state === "error" ? "del" : ""}`}>
                     {running && <Ring />}
-                    {diff ? <DiffCount added={diff.added} removed={diff.removed} /> : c.state === "running" && !live ? "stopped" : CALL_STATE[c.state]}
+                    {diff && diff.added !== undefined && diff.removed !== undefined ? (
+                      <DiffCount added={diff.added} removed={diff.removed} />
+                    ) : c.state === "running" && !live ? (
+                      "stopped"
+                    ) : (
+                      CALL_STATE[c.state]
+                    )}
                   </span>
                 </button>
                 {isOpen && (
                   <div className="tool-body">
-                    {diff && <div className="file"><DiffLines path={diff.path} hunks={diff.hunks} onCite={onCite} cited={cited} limit={200} /></div>}
+                    {diff && diff.path && diff.added !== undefined && diff.removed !== undefined && diff.hunks.length > 0 && (
+                      <div className="file"><DiffLines path={diff.path} hunks={diff.hunks} onCite={onCite} cited={cited} limit={200} cut={diff.cut} /></div>
+                    )}
+                    {diff && (!diff.path || diff.added === undefined || diff.removed === undefined || diff.hunks.length === 0) && (
+                      <pre className="log">
+                        {diff.text || c.output}
+                        {diff.cut ? "\n[cut]" : ""}
+                      </pre>
+                    )}
                     {!diff && <pre className="log">{c.output || JSON.stringify(c.arguments, null, 2)}</pre>}
                   </div>
                 )}
@@ -365,13 +379,23 @@ function TurnFoot({
 export function UiBlockView({ block, onCite, cited }: { block: UiBlock; onCite?: (cite: Cite) => void; cited?: ReadonlySet<string> }) {
   switch (block.kind) {
     case "diff":
+      if (!block.path || block.added === undefined || block.removed === undefined || block.hunks.length === 0) {
+        return (
+          <pre className="log">
+            {block.text}
+            {block.cut ? "\n[cut]" : ""}
+          </pre>
+        );
+      }
       return (
         <div className="file block-file">
           <div className="file-head still">
             <span className="p"><bdi>{block.path}</bdi></span>
-            <span className="c"><DiffCount added={block.added} removed={block.removed} /></span>
+            {block.added !== undefined && block.removed !== undefined && (
+              <span className="c"><DiffCount added={block.added} removed={block.removed} /></span>
+            )}
           </div>
-          <DiffLines path={block.path} hunks={block.hunks} onCite={onCite} cited={cited} limit={200} />
+          <DiffLines path={block.path} hunks={block.hunks} onCite={onCite} cited={cited} limit={200} cut={block.cut} />
         </div>
       );
     case "plan":

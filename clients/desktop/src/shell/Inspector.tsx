@@ -100,7 +100,9 @@ function Body({ body, onOpen }: { body: CardBody; onOpen: (() => void) | null })
           {body.files.map((f) => (
             <button key={f.path} type="button" className="frow" title={f.path} disabled={!onOpen} onClick={() => onOpen?.()}>
               <span>&lrm;{f.path}</span>
-              <span className="ds"><DiffCount added={f.added} removed={f.removed} /></span>
+              {f.added !== null && f.removed !== null && (
+                <span className="ds"><DiffCount added={f.added} removed={f.removed} /></span>
+              )}
             </button>
           ))}
           {!!body.more && <p className="card-more num">and {body.more} more</p>}

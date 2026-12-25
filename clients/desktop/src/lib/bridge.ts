@@ -10,6 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invokeError } from "./invoke";
 import { createMockBridge } from "./mock";
+import { normalizeDiffBlock } from "../../../shared/diff";
 import { providerBilling } from "../../../shared/models";
 import type {
   Ask,
@@ -228,6 +229,7 @@ const MENU_MAP: Record<string, MenuId> = {
   "file.new_thread": "new_thread",
   "file.new_worktree_thread": "new_worktree_thread",
   "file.open_project": "open_project",
+  "file.attach": "attach",
   "edit.stash_draft": "stash",
   "edit.search_threads": "command_palette",
   "view.toggle_sidebar": "toggle_sidebar",
@@ -293,6 +295,13 @@ function mapConnection(line: string, dataDir: string, remote: boolean): ServerSt
   return { kind: "error", reason: line, log_path: remote ? null : `${dataDir}/server.log` };
 }
 
+function mapUiBlock(block: UiBlock): UiBlock {
+  if (block && typeof block === "object" && block.kind === "diff") {
+    return normalizeDiffBlock(block as unknown as Record<string, unknown>);
+  }
+  return block;
+}
+
 function mapMessage(m: RawMessage): Message {
   const content: ContentBlock[] = m.content.map((b) =>
     b.type === "thinking" ? { type: "thinking", thinking: b.text } : b,
@@ -304,7 +313,7 @@ function mapMessage(m: RawMessage): Message {
     tool_call_id: m.toolCallId ?? undefined,
     tool_name: m.toolName ?? undefined,
     is_error: m.isError,
-    ui_blocks: m.uiBlocks && m.uiBlocks.length > 0 ? m.uiBlocks : undefined,
+    ui_blocks: m.uiBlocks && m.uiBlocks.length > 0 ? m.uiBlocks.map(mapUiBlock) : undefined,
   };
 }
 
