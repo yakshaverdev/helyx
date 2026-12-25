@@ -48,4 +48,38 @@ fn the_watchdog_ends_with_its_connection() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    // Same invariant for the thin tunnel.
+    let (server2, stub2) = stub::one(|mut ws| {
+        stub::welcome(&mut ws, "tok-q4");
+        let _ = ws.close(None);
+        let _ = ws.flush();
+    });
+    let (tx, rx) = channel::<net::TunnelCommand>();
+    net::run_tunnel_with(
+        &stub::fixed(&server2),
+        None,
+        &rx,
+        &|ev| {
+            if matches!(
+                ev,
+                net::TunnelEvent::Status {
+                    status: net::TunnelStatus::Reconnecting,
+                    ..
+                }
+            ) {
+                let _ = tx.send(net::TunnelCommand::Stop);
+            }
+        },
+        waits,
+    );
+    let ended2 = Instant::now();
+    stub2.join().unwrap();
+    while live_watchdogs() > 0 {
+        assert!(
+            ended2.elapsed() < waits.poll + LOAD_MARGIN,
+            "a tunnel watchdog outlived its connection"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

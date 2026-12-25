@@ -213,6 +213,13 @@ impl Transport {
             progress,
         }
     }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        match &self.stream {
+            Stream::Plain(stream) => stream.set_nonblocking(nonblocking),
+            Stream::Tls(stream) => stream.sock.set_nonblocking(nonblocking),
+        }
+    }
 }
 
 impl Read for Transport {
