@@ -6,7 +6,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use helyx_client_core::Broken;
 use helyx_client_core::handshake::{Credential, Handshake, Step, Token, proof, signature_text};
 use helyx_client_core::json::{Json, decode, object};
-use helyx_client_core::key::{Key, verify};
+use helyx_client_core::key::{Key, verify, verify_url_safe};
 use helyx_client_core::link::{Link, ParseError};
 
 /// Base64url (no pad) of 32 zero bytes; nonce is 0x00..=0x1f.
@@ -232,6 +232,12 @@ fn the_key_signs_the_text_and_a_peer_checks_it() {
     let again = Key::from_seed(key.seed()).unwrap();
     assert_eq!(again.public_key(), key.public_key());
     assert_eq!(again.sign(&text), signature);
+
+    // URL-safe base64url (no padding) verification matches signed mobile OTA manifests.
+    let pk_url = URL_SAFE_NO_PAD.encode(STANDARD.decode(key.public_key()).unwrap());
+    let sig_url = URL_SAFE_NO_PAD.encode(STANDARD.decode(&signature).unwrap());
+    assert!(verify_url_safe(&pk_url, &text, &sig_url));
+    assert!(!verify_url_safe(&pk_url, &other, &sig_url));
 }
 
 #[test]

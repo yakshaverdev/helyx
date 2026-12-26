@@ -185,6 +185,13 @@ pub fn pairing_name(link: String) -> Result<String, NetError> {
     parse_link(&link).map(|link| link.name)
 }
 
+/// Verifies an Ed25519 signature over UTF-8 `message` where `public_key` and
+/// `signature` are base64url without padding (used for signed mobile OTA manifests).
+#[uniffi::export]
+pub fn verify_ed25519(public_key: String, message: String, signature: String) -> bool {
+    helyx_client_core::key::verify_url_safe(&public_key, message.as_bytes(), &signature)
+}
+
 fn start_tunnel(
     server: Server,
     store: Option<Box<dyn Store + Send>>,

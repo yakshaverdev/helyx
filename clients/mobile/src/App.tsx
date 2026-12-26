@@ -1,6 +1,6 @@
 // The root of the companion: fonts, the store over the native `HelyxFfi`
-// tunnel + `clients/shared/wire/` (`WireClient`), the theme, deep links,
-// and the stack of the shell.
+// tunnel + `clients/shared/wire/` (`WireClient`), the OTA boot and safe mode,
+// the theme, deep links, and the stack of the shell.
 
 import { HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold, useFonts } from "@expo-google-fonts/hanken-grotesk";
 import { DarkTheme, DefaultTheme, NavigationContainer, createNavigationContainerRef, type Theme as NavTheme } from "@react-navigation/native";
@@ -8,55 +8,101 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AppState, Platform, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
-import { SafeAreaProvider } from "react-native-safe-area-context";
+import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { nativeBridge } from "../modules/helyx-ffi";
+import { loadProductsSafely, type BootState, type OtaController } from "./lib/ota";
+import { createOta, OtaProvider, useOta as useOtaBoot, type OtaState } from "./lib/otaRuntime";
 import { parsePairLink } from "./lib/pairing";
 import { onThreadTap, registrationPayload, requestPushToken, threadIdOf } from "./lib/push";
 import { secureStorage } from "./lib/secureStorage";
 import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
-import { bootCodingAgent, PRODUCTS } from "./products/coding_agent";
 import { BrandMark } from "./shell/BrandMark";
-import { followTurnEnds, ProductsProvider, useProducts } from "./shell/contributions";
+import { followTurnEnds, type Product, ProductsProvider, useProducts } from "./shell/contributions";
 import type { RootStack } from "./shell/navigation";
 import { PairingScreen } from "./shell/PairingScreen";
 import { ThreadScreen } from "./shell/ThreadScreen";
 import { ThreadsScreen } from "./shell/ThreadsScreen";
-import { T } from "./shell/ui";
+import { Button, T } from "./shell/ui";
 import { ThemeProvider, useTheme } from "./theme/ThemeProvider";
 
 const Stack = createNativeStackNavigator<RootStack>();
 const navigation = createNavigationContainerRef<RootStack>();
+const NO_PRODUCTS: Product[] = [];
 
-/** Single store instance per native app process (safe under React StrictMode). */
-let appStore: Store | null = null;
-function getAppStore(): Store | null {
-  if (appStore) return appStore;
+/** Single store + OTA controller per native app process (safe under React StrictMode). */
+let appRuntime: { store: Store; ota: OtaController } | null = null;
+function getAppRuntime(): { store: Store; ota: OtaController } | null {
+  if (appRuntime) return appRuntime;
   const bridge = nativeBridge();
   if (!bridge) return null;
-  appStore = new Store({ bridge, storage: secureStorage });
-  return appStore;
+  const store = new Store({ bridge, storage: secureStorage });
+  const ota = createOta(store);
+  appRuntime = { store, ota };
+  return appRuntime;
 }
 
 export default function App() {
   const [fontsLoaded] = useFonts({ HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold });
-  const store = getAppStore();
+  const runtime = getAppRuntime();
+  const [boot, setBoot] = useState<BootState | null>(null);
+  const [products, setProducts] = useState<Product[]>(NO_PRODUCTS);
+  const bootRef = useRef<BootState | null>(null);
+  bootRef.current = boot;
 
   useEffect(() => {
-    if (!store) return;
-    bootCodingAgent(store);
-    void store.boot();
+    if (!runtime) return;
+    const { store, ota } = runtime;
+    let live = true;
+    void ota
+      .boot(true)
+      .catch(() => ({ safeMode: false, failedLaunches: 0 }))
+      .then((b) => {
+        if (!live) return;
+        // Load product modules lazily ONLY after `ota.boot(true)` persists the
+        // launch counter and decides safe mode. In release Metro builds a
+        // module-init error triggers a fatal crash on launches 1–2, after which
+        // launch 3 enters safe mode without ever evaluating the product module.
+        const loaded = loadProductsSafely<Product>(b, () => {
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const mod = require("./products/coding_agent") as
+            | { PRODUCTS?: Product[]; bootCodingAgent?: (s: Store) => void }
+            | undefined;
+          if (!mod || !Array.isArray(mod.PRODUCTS) || typeof mod.bootCodingAgent !== "function") {
+            throw new Error("coding_agent product module failed to initialize");
+          }
+          return { products: mod.PRODUCTS, boot: () => mod.bootCodingAgent!(store) };
+        });
+        setBoot(loaded.boot);
+        setProducts(loaded.products);
+        void store.boot();
+      });
     const sub = AppState.addEventListener("change", (s) => {
       store.appStateChanged(s);
+      if (s === "background" && !bootRef.current?.safeMode) {
+        void ota.markCleanBackground().catch(() => {});
+      }
     });
     return () => {
+      live = false;
       sub.remove();
     };
-  }, [store]);
+  }, [runtime]);
 
-  if (!store) {
+  // Only start the 30s healthy-boot heartbeat once the shell is actually ready
+  // (fonts loaded + boot finished + not in safe mode) so a stuck splash screen
+  // can never mark a broken bundle healthy.
+  const ready = fontsLoaded && boot !== null;
+  const safeMode = boot?.safeMode ?? true;
+  useEffect(() => {
+    if (!runtime || !ready || safeMode) return;
+    runtime.ota.startHeartbeat();
+    return () => runtime.ota.stopHeartbeat();
+  }, [runtime, ready, safeMode]);
+
+  if (!runtime) {
     return (
       <GestureHandlerRootView style={{ flex: 1 }}>
         <SafeAreaProvider>
@@ -68,13 +114,17 @@ export default function App() {
     );
   }
 
+  const otaState: OtaState | null = boot ? { controller: runtime.ota, boot } : null;
+
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>
-        <StoreProvider value={store}>
-          <ProductsProvider value={PRODUCTS}>
-            <Themed ready={fontsLoaded} />
-          </ProductsProvider>
+        <StoreProvider value={runtime.store}>
+          <OtaProvider value={otaState}>
+            <ProductsProvider value={products}>
+              <Themed ready={ready} />
+            </ProductsProvider>
+          </OtaProvider>
         </StoreProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
@@ -108,13 +158,31 @@ function Root({ ready }: { ready: boolean }) {
   const { c, dark } = useTheme();
   const store = useStore();
   const state = useAppState();
+  const ota = useOtaBoot();
   const connected = ready && state.phase === "ready" && state.snapshot.line === "connected";
+  const reported = useRef(false);
+  const reporting = useRef(false);
   const products = useProducts();
 
   useEffect(() => followTurnEnds(store, products), [store, products]);
 
   useEffect(() => {
-    if (!connected || !state.server) return;
+    if (!connected || !ota) return;
+    void ota.controller.reportPendingFailure();
+    if (!ota.boot.safeMode || reported.current || reporting.current) return;
+    reporting.current = true;
+    void ota.controller
+      .reportHealth("failed", "Repeated launch failure")
+      .then((ok) => {
+        if (ok) reported.current = true;
+      })
+      .finally(() => {
+        reporting.current = false;
+      });
+  }, [connected, ota]);
+
+  useEffect(() => {
+    if (!connected || !state.server || ota?.boot.safeMode) return;
     let live = true;
     const stop = onThreadTap((url) => {
       const id = threadIdOf(url);
@@ -125,7 +193,8 @@ function Root({ ready }: { ready: boolean }) {
     });
     async function register() {
       const extra = Constants.expoConfig?.extra as { eas?: { projectId?: string } } | undefined;
-      const projectId = extra?.eas?.projectId ?? Constants.easConfig?.projectId;
+      const projectId =
+        extra?.eas?.projectId ?? Constants.easConfig?.projectId ?? process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
       const result = await requestPushToken(undefined, projectId ? { projectId } : {});
       if (!live || result.status !== "granted") return;
       let id = await secureStorage.get("helyx.push.device");
@@ -141,7 +210,7 @@ function Root({ ready }: { ready: boolean }) {
       live = false;
       stop();
     };
-  }, [connected, store, state.server]);
+  }, [connected, store, state.server, ota?.boot.safeMode]);
 
   // A `helyx://pair?link=` link asks for confirmation before pairing; a `helyx://thread/<id>` link opens the thread.
   // Wait until `store.boot()` finishes so we know whether we are replacing an existing server.
@@ -195,6 +264,7 @@ function Root({ ready }: { ready: boolean }) {
   return (
     <View style={{ flex: 1, backgroundColor: c.shell }}>
       <StatusBar style={dark ? "light" : "dark"} />
+      <SafeModeBanner />
       {state.phase === "unpaired" ? (
         <PairingScreen />
       ) : (
@@ -205,6 +275,28 @@ function Root({ ready }: { ready: boolean }) {
           </Stack.Navigator>
         </NavigationContainer>
       )}
+    </View>
+  );
+}
+
+/** Safe mode: the bare shell after two failed starts, with one tap to roll back or to repair. */
+function SafeModeBanner() {
+  const { c } = useTheme();
+  const store = useStore();
+  const insets = useSafeAreaInsets();
+  const ota = useOtaBoot();
+  const [rollbackFailed, setRollbackFailed] = useState(false);
+  if (!ota?.boot.safeMode) return null;
+  return (
+    <View style={{ paddingTop: insets.top + 8, paddingBottom: 10, paddingHorizontal: 16, backgroundColor: c.youSoft, gap: 8 }} accessibilityRole="alert">
+      <T variant="ui" tone="ink">
+        Safe mode. The last two starts failed, so the product layer is off.
+      </T>
+      {rollbackFailed && <T variant="ui" tone="ink">Roll back failed. Check the connection and try again.</T>}
+      <View style={{ flexDirection: "row", gap: 8 }}>
+        <Button label="Roll back" kind="ink" onPress={() => void ota.controller.rollBack().then((ok) => setRollbackFailed(!ok))} style={{ flex: 1 }} />
+        <Button label="Repair chat" kind="quiet" onPress={() => store.draftNewThread("The last app update failed to start twice. Find the cause and fix it.")} style={{ flex: 1 }} />
+      </View>
     </View>
   );
 }

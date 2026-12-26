@@ -328,4 +328,85 @@ describe("replies and lifecycle", () => {
     await loading;
     expect(customStore.getState().toast?.text).toBe("unrelated failure");
   });
+
+  it("handles mobile.manifest / mobile.health via invokeOp without spurious toasts and clears pinned OTA key on forget", async () => {
+    const base = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    let emit!: (s: ReturnType<Store["getState"]>["snapshot"]) => void;
+    const orig = base.addSnapshotListener.bind(base);
+    const customBridge = Object.create(base) as typeof base;
+    customBridge.addSnapshotListener = (listener) => {
+      emit = listener;
+      return orig(listener);
+    };
+    let nextSend = 300;
+    customBridge.invokeOp = vi.fn(async () => ++nextSend);
+    const storage = memory({
+      "helyx.server": SAVED_SERVER,
+      "helyx.ota.signingKey.paired_3a_studio": "pub",
+      "helyx.ota.signingKey": "pub",
+    });
+    const store = new Store({ bridge: customBridge, storage });
+    await store.boot();
+    await settle();
+
+    const manifestJson = JSON.stringify({
+      version: "0.3.1",
+      runtimeVersion: "0.3.0",
+      platform: "ios",
+      sha256: "ab".repeat(32),
+      signature: "sig",
+      publicKey: "pub",
+    });
+    const req1 = store.mobileRequest("ios"); // send 301
+    await Promise.resolve();
+    emit({
+      ...store.getState().snapshot,
+      outcomes: [{ send: 301, outcome: { type: "ok" } }],
+      replies: [{ type: "custom", send: 301, op: "mobile.manifest", json: manifestJson }],
+    });
+    expect(await req1).toMatchObject({ version: "0.3.1", platform: "ios" });
+
+    const req2 = store.mobileRequest("ios", { version: "0.3.1", status: "healthy" }); // send 302
+    await Promise.resolve();
+    emit({
+      ...store.getState().snapshot,
+      outcomes: [{ send: 302, outcome: { type: "ok" } }],
+    });
+    await expect(req2).resolves.toBeUndefined();
+
+    const req3 = store.mobileRequest("ios"); // send 303 fails silently (no toast)
+    await Promise.resolve();
+    emit({
+      ...store.getState().snapshot,
+      outcomes: [{ send: 303, outcome: { type: "failed", reason: "no bundle for this platform" } }],
+    });
+    await expect(req3).rejects.toThrow("no bundle for this platform");
+    expect(store.getState().toast).toBeNull();
+
+    // A timed-out mobileRequest that later fails still suppresses spurious toasts.
+    const req4 = store.mobileRequest("ios"); // send 304
+    const req4Caught = req4.catch((e: Error) => e.message);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(await req4Caught).toBe("Mobile request timed out.");
+    emit({
+      ...store.getState().snapshot,
+      outcomes: [{ send: 304, outcome: { type: "failed", reason: "late mobile failure" } }],
+    });
+    expect(store.getState().toast).toBeNull();
+
+    // Pairing a replacement server clears any old pinned OTA key even with the same client name.
+    await storage.set("helyx.ota.signingKey.paired_3a_studio", "old-pub");
+    await storage.set("helyx.ota.signingKey", "old-pub");
+    const paired = store.pair(MOCK_LINK);
+    await settle();
+    await paired;
+    expect(await storage.get("helyx.ota.signingKey.paired_3a_studio")).toBe("");
+    expect(await storage.get("helyx.ota.signingKey")).toBe("");
+
+    await storage.set("helyx.ota.signingKey.paired_3a_studio", "pub");
+    await storage.set("helyx.ota.signingKey", "pub");
+    await store.forget();
+    expect(await storage.get("helyx.ota.signingKey.paired_3a_studio")).toBe("");
+    expect(await storage.get("helyx.ota.signingKey")).toBe("");
+  });
 });

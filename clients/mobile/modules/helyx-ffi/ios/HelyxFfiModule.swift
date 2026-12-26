@@ -83,6 +83,19 @@ public final class HelyxFfiModule: Module {
     AsyncFunction("becameActive") { (connId: Int) in
       self.activeTunnel(connId: connId)?.becameActive()
     }
+
+    Function("hasOtaCodeSigning") { () -> Bool in
+      guard let path = Bundle.main.path(forResource: "Expo", ofType: "plist"),
+            let dict = NSDictionary(contentsOfFile: path),
+            let cert = dict["EXUpdatesCodeSigningCertificate"] as? String else {
+        return false
+      }
+      return !cert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    Function("verifyEd25519") { (publicKey: String, message: String, signature: String) -> Bool in
+      verifyEd25519(publicKey: publicKey, message: message, signature: signature)
+    }
   }
 
   private func activeTunnel(connId: Int) -> Tunnel? {

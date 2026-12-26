@@ -42,7 +42,7 @@ defmodule CodingAgent.Wire do
 
   @type t :: %__MODULE__{}
   @type connect_error :: {:refused, non_neg_integer()} | :broken | String.t()
-  @type op_error :: atom() | {atom(), String.t()}
+  @type op_error :: atom() | {atom(), String.t()} | {:extension, String.t(), String.t()}
 
   @doc "Whether `reason` is a wire-level error code."
   defguard wire_error?(reason) when reason in @wire_errors
@@ -126,7 +126,7 @@ defmodule CodingAgent.Wire do
       deadline = request_deadline(op, opts[:timeout])
 
       case send_frame(client.socket, 1, payload) do
-        :ok -> await_reply(client, id, deadline)
+        :ok -> await_reply(client, op, id, deadline)
         {:error, _reason} -> {:error, :closed, client}
       end
     end
@@ -229,13 +229,13 @@ defmodule CodingAgent.Wire do
     end
   end
 
-  defp await_reply(client, id, deadline) do
+  defp await_reply(client, op, id, deadline) do
     case recv_json(client, deadline) do
       {:ok, %{"type" => "res", "id" => ^id} = res, client} ->
-        decode_reply(res, client)
+        decode_reply(op, res, client)
 
       {:ok, %{"type" => type} = frame, client} when type in ["event", "session_end"] ->
-        await_reply(%{client | queued: :queue.in(frame, client.queued)}, id, deadline)
+        await_reply(%{client | queued: :queue.in(frame, client.queued)}, op, id, deadline)
 
       {:ok, _other, client} ->
         {:error, :broken, client}
@@ -254,18 +254,33 @@ defmodule CodingAgent.Wire do
     end
   end
 
-  defp decode_reply(%{"ok" => true, "result" => %{} = result}, client), do: {:ok, result, client}
+  defp decode_reply(_op, %{"ok" => true, "result" => %{} = result}, client),
+    do: {:ok, result, client}
 
-  defp decode_reply(%{"ok" => false, "error" => %{"code" => code, "text" => text}}, client)
-       when is_binary(text) do
+  defp decode_reply(op, %{"ok" => false, "error" => %{"code" => code, "text" => text}}, client)
+       when is_binary(code) and is_binary(text) do
     case Map.fetch(@codes, code) do
-      {:ok, atom} when atom in @text_errors -> {:error, {atom, text}, client}
-      {:ok, atom} -> {:error, atom, client}
-      :error -> {:error, :broken, client}
+      {:ok, atom} when atom in @text_errors ->
+        {:error, {atom, text}, client}
+
+      {:ok, atom} ->
+        {:error, atom, client}
+
+      :error ->
+        if not Ops.reserved?(op) and valid_extension_code?(code) do
+          {:error, {:extension, code, text}, client}
+        else
+          {:error, :broken, client}
+        end
     end
   end
 
-  defp decode_reply(_other, client), do: {:error, :broken, client}
+  defp decode_reply(_op, _other, client), do: {:error, :broken, client}
+
+  defp valid_extension_code?(code) do
+    byte_size(code) in 1..64 and
+      Enum.all?(:binary.bin_to_list(code), &(&1 in 33..126 and &1 != ?:))
+  end
 
   defp request_deadline(_op, timeout) when is_integer(timeout),
     do: System.monotonic_time(:millisecond) + timeout

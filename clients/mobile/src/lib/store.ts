@@ -15,6 +15,7 @@ import { parseSlashCommands, type SlashCommand } from "../../../shared/commands"
 import { threadsOf, type Thread } from "./attention";
 import { startSessionFrom, type Bridge } from "./bridge";
 import { EMPTY_MODEL_MEMORY, parseModelMemory, togglePin, touchRecent, type ModelMemory } from "./models";
+import { clearOtaServerState, PINNED_KEY, pinnedKeyFor, type HealthStatus } from "./ota";
 import { parsePairLink } from "./pairing";
 import type { KeyValue } from "./secureStorage";
 import type { AskAnswer, Inbox, OrganizeAction, Route, SearchHit, Snapshot, StartRequest } from "./types";
@@ -144,6 +145,8 @@ export class Store {
   private connectionGen = 0;
   private commandsPendingIds = 0;
   private commandsSends = new Set<number>();
+  private mobilePendingIds = 0;
+  private mobileSends = new Set<number>();
   private earlyCommandReplies = new Map<number, string>();
   private earlyOutcomes = new Map<number, { type: "ok" } | { type: "failed"; reason: string }>();
 
@@ -253,6 +256,7 @@ export class Store {
     if (scope === "connection") {
       this.connectionGen += 1;
       this.commandsSends.clear();
+      this.mobileSends.clear();
       this.earlyOutcomes.clear();
     }
     if (this.state.commands.length > 0) this.state = { ...this.state, commands: [] };
@@ -283,8 +287,13 @@ export class Store {
     const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]);
     this.set({ phase: "connecting", connectError: null });
     try {
+      const prev = this.state.server;
       const name = await this.deps.bridge.connectPair(parsed.value.link, routes.slice(1));
       const server: ServerConfig = { kind: "paired", name, routes, pairedAt: Math.floor(this.deps.now() / 1000) };
+      if (prev) await this.deps.storage.set(pinnedKeyFor(`${prev.kind}:${prev.name}`), "").catch(() => {});
+      await this.deps.storage.set(pinnedKeyFor(`${server.kind}:${server.name}`), "").catch(() => {});
+      await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
+      await clearOtaServerState(this.deps.storage);
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
       this.set({ phase: "ready", server });
@@ -300,8 +309,13 @@ export class Store {
     this.listen();
     this.set({ phase: "connecting", connectError: null });
     try {
+      const prev = this.state.server;
       await this.deps.bridge.connectLocal(address.trim(), port, token.trim(), fallbacks);
       const server: ServerConfig = { kind: "local", name: address.trim(), routes: [{ host: address.trim(), port }, ...fallbacks], token: token.trim() };
+      if (prev) await this.deps.storage.set(pinnedKeyFor(`${prev.kind}:${prev.name}`), "").catch(() => {});
+      await this.deps.storage.set(pinnedKeyFor(`${server.kind}:${server.name}`), "").catch(() => {});
+      await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
+      await clearOtaServerState(this.deps.storage);
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
       this.set({ phase: "ready", server });
@@ -323,6 +337,11 @@ export class Store {
     }
     await this.deps.bridge.disconnect().catch(() => {});
     if (server?.kind === "paired") await this.deps.bridge.forgetPairing(server.name).catch(() => {});
+    if (server) {
+      await this.deps.storage.set(pinnedKeyFor(`${server.kind}:${server.name}`), "").catch(() => {});
+    }
+    await this.deps.storage.set(PINNED_KEY, "").catch(() => {});
+    await clearOtaServerState(this.deps.storage);
     await this.deps.storage.set(SERVER_KEY, "");
     this.reset("connection");
     this.set({
@@ -405,8 +424,12 @@ export class Store {
           }
           continue;
         }
+        if (this.mobileSends.has(send)) {
+          if (outcome.type !== "pending") this.mobileSends.delete(send);
+          continue;
+        }
         if (session === undefined && outcome.type !== "pending") {
-          if (this.commandsPendingIds > 0) {
+          if (this.commandsPendingIds > 0 || this.mobilePendingIds > 0) {
             this.earlyOutcomes.set(send, outcome);
             if (this.earlyOutcomes.size > 32) {
               const oldest = this.earlyOutcomes.keys().next().value;
@@ -649,12 +672,96 @@ export class Store {
       // Older server or disconnected transport: keep empty list without toasting.
     } finally {
       this.commandsPendingIds = Math.max(0, this.commandsPendingIds - 1);
-      if (this.commandsPendingIds === 0 && this.earlyOutcomes.size > 0) {
-        const leftover = [...this.earlyOutcomes.values()];
-        this.earlyOutcomes.clear();
-        for (const outcome of leftover) {
-          if (outcome.type === "failed") this.showToast(outcome.reason, false);
+      this.flushEarlyOutcomes();
+    }
+  }
+
+  /**
+   * Sends a `mobile.manifest` or `mobile.health` request over the authenticated
+   * WebSocket (`mobile_ota` extension) and resolves with the parsed manifest or
+   * void for health reports.
+   */
+  mobileRequest(
+    platform: string,
+    health?: { version: string; status: HealthStatus; reason?: string },
+  ): Promise<unknown> {
+    const server = this.state.server;
+    const conn = this.connectionGen;
+    const op = health ? "mobile.health" : "mobile.manifest";
+    const params = health
+      ? { version: health.version, status: health.status, ...(health.reason ? { reason: health.reason } : {}) }
+      : { platform };
+
+    return new Promise((resolve, reject) => {
+      let send: number | undefined;
+      let done = false;
+      const early: Snapshot[] = [];
+      const finish = (err?: string, value?: unknown) => {
+        if (done) return;
+        done = true;
+        // Keep `send` in `mobileSends` until its terminal outcome arrives (or
+        // the connection resets) so a late failure after the 12s timeout never
+        // pops a spurious toast.
+        stop();
+        this.deps.clearTimer(timer);
+        if (err) reject(new Error(err));
+        else resolve(value);
+      };
+      const check = (snapshot: Snapshot) => {
+        if (server !== this.state.server || conn !== this.connectionGen) return finish("The server changed.");
+        if (send === undefined) {
+          early.push(snapshot);
+          if (early.length > 16) early.shift();
+          return;
         }
+        const outcome = snapshot.outcomes.find((o) => o.send === send && o.outcome.type !== "pending")?.outcome;
+        if (outcome?.type === "failed") return finish(outcome.reason);
+        if (health && outcome?.type === "ok") return finish();
+        for (const reply of snapshot.replies) {
+          if (reply.type === "custom" && reply.op === "mobile.manifest" && reply.send === send) {
+            try {
+              return finish(undefined, JSON.parse(reply.json));
+            } catch {
+              return finish("Invalid mobile manifest.");
+            }
+          }
+        }
+      };
+      const stop = this.subscribe(() => check(this.state.snapshot));
+      const timer = this.deps.setTimer(() => finish("Mobile request timed out."), 12_000);
+      this.mobilePendingIds += 1;
+      this.deps.bridge
+        .invokeOp(op, JSON.stringify(params))
+        .then(
+          (id) => {
+            this.mobilePendingIds = Math.max(0, this.mobilePendingIds - 1);
+            if (!done) {
+              send = id;
+              const earlyOutcome = this.earlyOutcomes.get(id);
+              if (earlyOutcome !== undefined) this.earlyOutcomes.delete(id);
+              else this.mobileSends.add(id);
+              early.forEach(check);
+              early.length = 0;
+              if (!done && earlyOutcome?.type === "failed") finish(earlyOutcome.reason);
+              else if (!done && health && earlyOutcome?.type === "ok") finish();
+            }
+            this.flushEarlyOutcomes();
+          },
+          (e) => {
+            this.mobilePendingIds = Math.max(0, this.mobilePendingIds - 1);
+            this.flushEarlyOutcomes();
+            finish(reason(e));
+          },
+        );
+    });
+  }
+
+  private flushEarlyOutcomes() {
+    if (this.commandsPendingIds === 0 && this.mobilePendingIds === 0 && this.earlyOutcomes.size > 0) {
+      const leftover = [...this.earlyOutcomes.values()];
+      this.earlyOutcomes.clear();
+      for (const outcome of leftover) {
+        if (outcome.type === "failed") this.showToast(outcome.reason, false);
       }
     }
   }

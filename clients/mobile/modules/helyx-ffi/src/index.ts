@@ -19,6 +19,8 @@ export interface HelyxFfiNative {
   send(connId: number, epoch: number, frames: string[]): Promise<void>;
   breakConnection(connId: number, epoch: number, reason: string): Promise<void>;
   becameActive(connId: number): Promise<void>;
+  hasOtaCodeSigning(): boolean;
+  verifyEd25519(publicKey: string, message: string, signature: string): boolean;
   addListener<E extends keyof Events>(event: E, listener: Events[E]): EventSubscription;
 }
 
@@ -58,4 +60,22 @@ export function nativeTransport(): MobileTunnelTransport | null {
 export function nativeBridge(): Bridge | null {
   const transport = nativeTransport();
   return transport ? createWireMobileBridge(transport) : null;
+}
+
+/** True when the native binary embeds an Expo code-signing certificate for OTA bundles. */
+export function hasOtaCodeSigning(): boolean {
+  try {
+    return HelyxFfi?.hasOtaCodeSigning() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** Verifies an Ed25519 signature over UTF-8 `message` (base64url public key and signature) via native Rust `ring`. */
+export function verifyEd25519(publicKey: string, message: string, signature: string): boolean {
+  try {
+    return HelyxFfi?.verifyEd25519(publicKey, message, signature) ?? false;
+  } catch {
+    return false;
+  }
 }
