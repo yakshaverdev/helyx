@@ -67,13 +67,18 @@ describe("commit paths", () => {
 });
 
 describe("coding wire ops", () => {
-  it("invokes worktrees, git, and checkpoint ops with product-owned timeouts", async () => {
+  it("invokes worktrees, git, and checkpoint ops with wire-matching params and product timeouts", async () => {
     const calls: [string, Record<string, unknown> | undefined, { timeoutMs?: number } | undefined][] = [];
     const invoke = vi.fn(async (op: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number }) => {
       calls.push([op, params, opts]);
       switch (op) {
         case "worktrees.list":
-          return { worktrees: [{ path: "/repo", branch: "main", head: "a1", dirty: 1, ahead: 0, behind: 0 }] };
+          return {
+            worktrees: [
+              { path: "/repo", branch: "main", head: "a1", dirty: 1, ahead: 0, behind: 0 },
+              { path: "/unborn", branch: "main", head: null, dirty: 0, ahead: 0, behind: 0 },
+            ],
+          };
         case "git.diff":
           return { diff: "d", truncated: false, files: [{ path: "a.ex", status: "modified", added: 1, removed: 0 }] };
         case "git.commit":
@@ -94,12 +99,14 @@ describe("coding wire ops", () => {
 
     await expect(worktreesList(bridge, "/repo")).resolves.toEqual([
       { path: "/repo", branch: "main", head: "a1", dirty: 1, ahead: 0, behind: 0 },
+      { path: "/unborn", branch: "main", head: null, dirty: 0, ahead: 0, behind: 0 },
     ]);
     await expect(gitDiff(bridge, "/repo", "branch")).resolves.toEqual({
       diff: "d",
       truncated: false,
       files: [{ path: "a.ex", status: "modified", added: 1, removed: 0 }],
     });
+    await expect(gitCommit(bridge, "/repo", "feat: x", [])).rejects.toThrow(/at least one file/);
     await expect(gitCommit(bridge, "/repo", "feat: x", ["a.ex"])).resolves.toBe("4be1d07");
     await expect(gitPush(bridge, "/repo")).resolves.toBe("pushed");
     await expect(checkpointsList(bridge, "s1")).resolves.toEqual([
@@ -108,14 +115,14 @@ describe("coding wire ops", () => {
     await expect(checkpointsDiff(bridge, "s1", "t1")).resolves.toEqual({ diff: "cd", truncated: false });
     await expect(checkpointsRestore(bridge, "s1", "t1")).resolves.toBeUndefined();
 
-    expect(calls.map(([op, , opts]) => [op, opts?.timeoutMs])).toEqual([
-      ["worktrees.list", CODING_OP_TIMEOUT_MS["worktrees.list"]],
-      ["git.diff", CODING_OP_TIMEOUT_MS["git.diff"]],
-      ["git.commit", CODING_OP_TIMEOUT_MS["git.commit"]],
-      ["git.push", CODING_OP_TIMEOUT_MS["git.push"]],
-      ["checkpoints.list", CODING_OP_TIMEOUT_MS["checkpoints.list"]],
-      ["checkpoints.diff", CODING_OP_TIMEOUT_MS["checkpoints.diff"]],
-      ["checkpoints.restore", CODING_OP_TIMEOUT_MS["checkpoints.restore"]],
+    expect(calls).toEqual([
+      ["worktrees.list", { cwd: "/repo" }, { timeoutMs: CODING_OP_TIMEOUT_MS["worktrees.list"] }],
+      ["git.diff", { cwd: "/repo", scope: "branch" }, { timeoutMs: CODING_OP_TIMEOUT_MS["git.diff"] }],
+      ["git.commit", { cwd: "/repo", message: "feat: x", paths: ["a.ex"] }, { timeoutMs: CODING_OP_TIMEOUT_MS["git.commit"] }],
+      ["git.push", { cwd: "/repo" }, { timeoutMs: CODING_OP_TIMEOUT_MS["git.push"] }],
+      ["checkpoints.list", { session: "s1" }, { timeoutMs: CODING_OP_TIMEOUT_MS["checkpoints.list"] }],
+      ["checkpoints.diff", { session: "s1", from: "t1" }, { timeoutMs: CODING_OP_TIMEOUT_MS["checkpoints.diff"] }],
+      ["checkpoints.restore", { session: "s1", turn_id: "t1" }, { timeoutMs: CODING_OP_TIMEOUT_MS["checkpoints.restore"] }],
     ]);
   });
 });

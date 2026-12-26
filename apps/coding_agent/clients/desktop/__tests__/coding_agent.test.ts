@@ -105,10 +105,10 @@ describe("the contributions of Helyx Code", () => {
     expect(autoValues.base).toBe("");
 
     const stripCases: [string, Record<string, string>, typeof pref, Partial<StartRequest>][] = [
-      ["worktree + base + modes", { project: "/code/helyx", base: "release/0.9", tree: "worktree", interaction: "plan", permission: "supervised" }, pref, { cwd: "/code/helyx", extra: { worktree: { base: "release/0.9" } }, modes: { interaction: "plan", permission: "supervised" } }],
+      ["worktree + base + modes", { project: "/code/helyx", base: " release/0.9 ", tree: "worktree", interaction: "plan", permission: "supervised" }, pref, { cwd: "/code/helyx", extra: { worktree: { branch: expect.stringMatching(/^thread-\d+$/), base: "release/0.9" } }, modes: { interaction: "plan", permission: "supervised" } }],
       ["main checkout omits worktree", { project: "/code/helyx", base: "release/0.9", tree: "checkout", interaction: "plan", permission: "supervised" }, pref, { cwd: "/code/helyx", modes: { interaction: "plan", permission: "supervised" } }],
       ["missing folder starts without cwd", { project: "/gone", tree: "worktree", permission: "auto" }, pref, { modes: { permission: "auto" } }],
-      ["empty code.base defaults base to null", autoValues, autoPref, { cwd: "/code/helyx", extra: { worktree: { base: null } }, modes: { interaction: "default", permission: "auto_accept_edits" } }],
+      ["empty code.base omits base and includes branch", autoValues, autoPref, { cwd: "/code/helyx", extra: { worktree: { branch: expect.stringMatching(/^thread-\d+$/) } }, modes: { interaction: "default", permission: "auto_accept_edits" } }],
     ];
     for (const [label, values, p, expected] of stripCases) expect(applyStrip(registry, { state: STATE, values, pref: p }, REQUEST), label).toEqual({ ...REQUEST, ...expected });
   });

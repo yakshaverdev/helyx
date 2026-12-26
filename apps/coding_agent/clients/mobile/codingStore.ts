@@ -351,7 +351,7 @@ export class CodingStore {
   }
 
   listWorktrees(cwd: string): void {
-    this.bridge.invokeOp("worktrees.list", JSON.stringify({ cwd })).catch(() => {});
+    this.store.silentSend(() => this.bridge.invokeOp("worktrees.list", JSON.stringify({ cwd }))).catch(() => {});
   }
 
   async setPermission(session: string, mode: PermissionMode): Promise<void> {

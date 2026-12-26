@@ -20,7 +20,7 @@ export const CODING_OP_TIMEOUT_MS = {
 export interface Worktree {
   path: string;
   branch: string | null;
-  head: string;
+  head: string | null;
   dirty: number;
   ahead: number;
   behind: number;
@@ -66,11 +66,11 @@ export async function worktreesList(bridge: Bridge, cwd: string): Promise<Worktr
   for (const item of res.worktrees) {
     if (!item || typeof item !== "object") continue;
     const w = item as Record<string, unknown>;
-    if (typeof w.path !== "string" || typeof w.head !== "string") continue;
+    if (typeof w.path !== "string") continue;
     out.push({
       path: w.path,
       branch: typeof w.branch === "string" ? w.branch : null,
-      head: w.head,
+      head: typeof w.head === "string" ? w.head : null,
       dirty: typeof w.dirty === "number" ? w.dirty : 0,
       ahead: typeof w.ahead === "number" ? w.ahead : 0,
       behind: typeof w.behind === "number" ? w.behind : 0,
@@ -105,10 +105,11 @@ export async function gitDiff(bridge: Bridge, cwd: string, scope: "uncommitted" 
   };
 }
 
-export async function gitCommit(bridge: Bridge, cwd: string, message: string, files: string[]): Promise<string> {
+export async function gitCommit(bridge: Bridge, cwd: string, message: string, paths: string[]): Promise<string> {
+  if (paths.length === 0) throw new Error("choose at least one file to commit");
   const res = await bridge.invoke<{ sha?: unknown }>(
     "git.commit",
-    { cwd, message, files },
+    { cwd, message, paths },
     { timeoutMs: CODING_OP_TIMEOUT_MS["git.commit"] },
   );
   if (typeof res?.sha !== "string") throw new Error("unexpected git.commit reply");

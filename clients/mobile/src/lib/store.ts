@@ -642,6 +642,20 @@ export class Store {
     await this.deps.bridge.searchSessions(query, null, 20).catch(() => {});
   }
 
+  /** Runs a product's background send whose failure should not show a global error toast. */
+  async silentSend(run: () => Promise<number>): Promise<number> {
+    this.mobilePendingIds += 1;
+    try {
+      const id = await run();
+      this.earlyOutcomes.delete(id);
+      this.mobileSends.add(id);
+      return id;
+    } finally {
+      this.mobilePendingIds = Math.max(0, this.mobilePendingIds - 1);
+      this.flushEarlyOutcomes();
+    }
+  }
+
   /** Fetches slash commands and skills for `(cwd, provider)`; older servers fail silently. */
   async loadCommands(cwd: string | null, provider: string | null): Promise<void> {
     if (this.state.phase !== "ready") return;

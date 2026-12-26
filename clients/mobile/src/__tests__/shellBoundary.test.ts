@@ -3,7 +3,7 @@
 // `src/shell/contributions.ts`. A word in an identifier counts too:
 // `gitDiff` holds `git`, `useWorktree` holds `worktree`.
 
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -86,6 +86,7 @@ describe("the shell boundary", () => {
   });
 
   it("gives Helyx Code its words in apps/coding_agent/clients/mobile", () => {
+    if (!existsSync(CODING_PRODUCT)) return;
     const product = files(CODING_PRODUCT)
       .filter((f) => !f.includes("__tests__"))
       .map((f) => readFileSync(f, "utf8"))

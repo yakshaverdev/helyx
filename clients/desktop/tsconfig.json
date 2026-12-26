@@ -18,7 +18,8 @@
       "react/*": ["./node_modules/@types/react/*"],
       "react-dom": ["./node_modules/@types/react-dom"],
       "react-dom/*": ["./node_modules/@types/react-dom/*"],
-      "vitest": ["./node_modules/vitest"]
+      "vitest": ["./node_modules/vitest"],
+      "@fontsource/*": ["./node_modules/@fontsource/*"]
     },
     "types": ["vite/client", "node"]
   },

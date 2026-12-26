@@ -1,4 +1,5 @@
-// The shell with zero contributions, and with Helyx Code, drawn to markup.
+// The neutral desktop shell drawn to markup (with zero products and with a
+// tiny inline stub product), plus shell boundary checks.
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -11,12 +12,10 @@ import { modelCatalog, pickerView, providerEntries, type ModelEntry } from "../l
 import { noticesOf } from "../lib/notify";
 import type { DesktopState, Provider, Thread } from "../lib/types";
 import { contextUse, sessionUse, weekUse } from "../lib/usage";
-import { codingAgent } from "../../../../apps/coding_agent/clients/desktop";
-import { seedWorktrees } from "../../../../apps/coding_agent/clients/desktop/workspace";
 import { BrandMark } from "../shell/BrandMark";
 import { Composer } from "../shell/Composer";
-import { ModeTrigger, TargetStrip } from "../shell/ContextStrip";
-import { InspectorRail, type InspectorRow } from "../shell/Inspector";
+import { TargetStrip } from "../shell/ContextStrip";
+import { InspectorRail } from "../shell/Inspector";
 import { ModelList, ModelPicker } from "../shell/ModelPicker";
 import { ProviderIcon } from "../shell/providerIcons";
 import { createRegistry, modesAt, prefDefaults, rowFacets, threadFacts, type Product, type Registry } from "../shell/regions";
@@ -33,24 +32,42 @@ import { keys } from "../shell/ui";
 import { NOW, state, thread, view } from "./fixtures";
 
 const BARE = createRegistry([]);
-const CODE = createRegistry([codingAgent]);
-const PREFS: Record<string, unknown> = { "code.worktree": "worktree", "code.permission": "auto_accept_edits", "code.base": "" };
-const pref = <T,>(key: string) => PREFS[key] as T;
+const STUB_PRODUCT: Product = {
+  id: "crm",
+  name: "CRM",
+  contextStrip: [
+    {
+      key: "tone",
+      kind: "mode",
+      label: "Tone",
+      options: [
+        { id: "calm", label: "Calm", detail: "Slow." },
+        { id: "loud", label: "Loud", detail: "Fast.", elevated: true },
+      ],
+      initial: () => "calm",
+    },
+  ],
+  settings: [
+    {
+      id: "crm",
+      name: "CRM",
+      icon: "folder",
+      lede: "CRM preferences.",
+      rows: [{ title: "Auto-link", sentence: "Link contacts automatically.", control: { kind: "switch", key: "crm.autolink", default: true } }],
+    },
+  ],
+  commands: [{ id: "crm.sync", title: "Sync contacts", shortcut: "⌘Y", run: () => {} }],
+};
+const WITH_STUB = createRegistry([STUB_PRODUCT]);
+const pref = <T,>() => undefined as T;
 const noop = () => {};
 
 const PROJECTS = [{ id: "/code/helyx", name: "helyx" }, { id: "/code/ledger-api", name: "ledger-api" }];
 const THREADS = [
-  thread({ session: "ask", title: "Fix the race", project: "/code/helyx", cwd: "/code/helyx/.worktrees/race", status: "waiting" }),
-  thread({ session: "wt", title: "Wire checkpoints", project: "/code/helyx", cwd: "/code/helyx/.worktrees/checkpoints", status: "running" }),
-  thread({ session: "main", title: "Callback retries", project: "/code/ledger-api", cwd: "/code/ledger-api", inbox: { unread: true } }),
+  thread({ session: "ask", title: "Fix the race", project: "/code/helyx", status: "waiting" }),
+  thread({ session: "wt", title: "Review notes", project: "/code/helyx", status: "running" }),
+  thread({ session: "main", title: "Callback retries", project: "/code/ledger-api", inbox: { unread: true } }),
 ];
-const SEED_WORKTREES = [
-  { path: "/code/helyx", branch: "main", head: "a0", dirty: 0, ahead: 0, behind: 0 },
-  { path: "/code/helyx/.worktrees/race", branch: "wt/race", head: "a1", dirty: 0, ahead: 0, behind: 0 },
-  { path: "/code/helyx/.worktrees/checkpoints", branch: "wt/checkpoints", head: "a2", dirty: 2, ahead: 0, behind: 0 },
-  { path: "/code/ledger-api", branch: "main", head: "b1", dirty: 0, ahead: 0, behind: 0 },
-];
-seedWorktrees(SEED_WORKTREES);
 const STATE = state({
   projects: PROJECTS,
   folders: { "/code/helyx": "/code/helyx", "/code/ledger-api": "/code/ledger-api" },
@@ -69,7 +86,6 @@ const ENTRIES = providerEntries(PROVIDERS);
 const model = (ref: string) => CATALOG.find((m) => m.ref === ref)!;
 
 const LOCAL: ServerChoice = { active: { kind: "local" }, paired: [], status: { kind: "connected", remote: null }, onSelect: noop, onPair: noop };
-const REMOTE: ServerChoice = { ...LOCAL, active: { kind: "paired", name: "terminator-silver", address: "100.64.0.7:4000" }, paired: [{ name: "terminator-silver", address: "100.64.0.7:4000" }] };
 const TOKENS_CSS = readFileSync(join(__dirname, "..", "styles", "tokens.css"), "utf8");
 
 const text = (html: string) => html.replace(/^[^<>]*>/, "").replace(/<[^>]*$/, "").replace(/<[^>]+>/g, "");
@@ -95,7 +111,7 @@ const sidebar = (registry: Registry, over: { threads?: Thread[]; projects?: type
   <Sidebar sections={sidebarSections(over.threads ?? THREADS, over.projects ?? PROJECTS, NOW)} selected="wt" now={NOW} onSelect={noop} onMark={noop} onNew={noop} onSearch={noop} scheduled={{ count: null, open: noop }} onNewIn={noop} facetsOf={(t) => rowFacets(registry, t, { state: STATE, pref })} groupSection={registry.threadGroups} onCommand={noop} views={[]} openView={null} onView={noop} server={over.server ?? LOCAL} onSettings={noop} />,
 );
 const titlebar = (inspector: { open: boolean; toggle: () => void } | null, sidebarOpen = true) =>
-  render(<Titlebar inset={false} place="helyx" title="Wire checkpoints" signal={null} sidebarOpen={sidebarOpen} onToggleSidebar={noop} onNewThread={noop} inspector={inspector} />);
+  render(<Titlebar inset={false} place="helyx" title="Review notes" signal={null} sidebarOpen={sidebarOpen} onToggleSidebar={noop} onNewThread={noop} inspector={inspector} />);
 const strip = (registry: Registry, over: { values?: Record<string, string> | null; modes?: Record<string, string>; facts?: Thread; meter?: string; server?: ServerChoice } = {}) => {
   const values = over.values === undefined ? {} : over.values;
   return render(<TargetStrip registry={registry} server={over.server ?? LOCAL} picking={values ? { ctx: { state: STATE, values, pref }, set: noop, run: noop } : null} facts={over.facts ? threadFacts(registry, over.facts, STATE) : []} modes={over.modes ?? {}} onMode={noop} meter={over.meter} />);
@@ -116,17 +132,14 @@ const settings = (registry: Registry, page: string, prefs: Record<string, unknow
   const groups = shellSettings({ ...settingsInput, products: registry.settings, commands: registry.commands });
   const defaults = prefDefaults(groups as Parameters<typeof prefDefaults>[0]);
   const read = <T,>(key: string) => (key in prefs ? prefs[key] : defaults[key]) as T;
-  return render(<Settings name="Helyx Code" version="0.1.0" groups={groups} page={page} setPage={noop} api={{ state: STATE, pref: read, setPref: noop, run: noop }} extras={{ usage: <p>USAGE PANEL</p> }} slots={{ themePreviews: <ThemePreviews theme={read<string>("appearance.theme")} onPick={noop} /> }} onClose={noop} />);
+  return render(<Settings name="Helyx" version="0.1.0" groups={groups} page={page} setPage={noop} api={{ state: STATE, pref: read, setPref: noop, run: noop }} extras={{ usage: <p>USAGE PANEL</p> }} slots={{ themePreviews: <ThemePreviews theme={read<string>("appearance.theme")} onPick={noop} /> }} onClose={noop} />);
 };
 const frame = (products: Product[], snapshot: DesktopState, hash = "", matching: string[] = []) => {
   vi.stubGlobal("window", { matchMedia: (query: string) => ({ matches: matching.includes(query), addEventListener: noop, removeEventListener: noop }), location: { hash } });
   return render(<Frame bridge={createMockBridge()} products={products} state={snapshot} receivedAt={NOW * 1000} menu={{ current: noop }} onState={noop} />);
 };
 
-afterEach(() => {
-  vi.unstubAllGlobals();
-  seedWorktrees(SEED_WORKTREES);
-});
+afterEach(() => vi.unstubAllGlobals());
 
 describe("the bare shell", () => {
   it("omits product chrome from target strip, inspector rail, titlebar, settings, and model popover foot", () => {
@@ -136,6 +149,7 @@ describe("the bare shell", () => {
     expect(inThread).not.toContain("<button");
     expect(text(inThread)).toBe("Local");
     expect(captures(render(<InspectorRail rows={[]} server={LOCAL} context={null} onOpen={noop} onUsage={noop} />), /<section class="card" aria-label="([^"]+)"/g)).toEqual(["Server", "Usage"]);
+    expect(render(<InspectorRail rows={[]} server={LOCAL} context={null} onOpen={noop} onUsage={noop} />)).toContain("The context is not known yet");
     expect(titlebar(null)).not.toContain("Inspector");
     const groups = shellSettings(settingsInput);
     expect(groups.map((g) => g.name)).toEqual(["Workspace", "App", "Connections"]);
@@ -144,56 +158,24 @@ describe("the bare shell", () => {
     expect(between(picker(), 'class="mp-foot"')).not.toContain("<button");
   });
 
-  it("renders a flat sidebar list without product groups, empty labels, or ungrouped headers", () => {
+  it("renders a flat sidebar list, bare hero, and custom product elevated strip triggers", () => {
     const html = sidebar(BARE);
     inOrder(html, ["New thread", "Search", "Scheduled", ">Threads<", "Fix the race", 'aria-label="Settings"']);
     expect(html).not.toMatch(/Projects|Add project|add-proj|class="facet/);
+    expect(text(between(sidebar(BARE, { threads: [], projects: [] }), 'class="sb-foot"'))).toBe("LocalConnected · This computer");
     const free = sidebar(BARE, { threads: [thread({ session: "free", title: "A free thread" })], projects: [] });
     expect(free).toContain("A free thread");
     expect(free).not.toMatch(/class="grp"|No project/);
-    expect(sidebar(CODE, { threads: [thread({ session: "free" })], projects: [] })).toContain("No project");
     expect(sidebar(BARE, { threads: [], projects: [] })).not.toContain("sb-label");
-  });
-});
 
-describe("the sidebar", () => {
-  const html = sidebar(CODE);
+    const bare = frame([], state({ providers: [KESTREL] }));
+    expect(bare).toContain("<h1>What should we work on?</h1>");
+    expect(text(between(bare, 'class="quick"', "</main>"))).toBe("Pair a remote serverSchedule a recurring task");
+    expect(text(between(bare, 'class="c-target"', 'class="quick"'))).toBe("Runs onLocal");
+    expect(frame([], state({ providers: [KESTREL] }), "#open=model")).not.toContain('class="perm');
 
-  it("grounds nav, Projects controls, empty-project hint, and omits legacy chrome", () => {
-    inOrder(html, ['class="new-btn"', 'class="sb-nav"', "Search", "Scheduled", 'class="sb-list', "Projects", "helyx", "ledger-api", 'class="sb-foot"', 'class="srv"', 'aria-label="Settings"']);
-    expect(text(between(html, 'class="sb-nav"', 'class="sb-list')).replace(keys("⌘K"), "")).toBe("SearchScheduled");
-    expect(html).toContain(`title="Settings  ${keys("⌘,")}"`);
-    expect(html).not.toMatch(/plugin|skill/i);
-    expect(html).not.toMatch(/Needs you|Inbox|Welcome|Recent/);
-    hasAll(between(html, 'class="sb-label"', 'class="grp-wrap"'), ['aria-label="Activity filter"', 'aria-pressed="false"', 'aria-label="Add project"']);
-    expect(html).not.toContain("add-proj");
-    const empty = sidebar(CODE, { threads: [], projects: [] });
-    inOrder(empty, ["Projects", 'class="add-proj"', 'class="sb-hint"', "Open a folder to start a thread."]);
-    expect(text(between(empty, 'class="add-proj"', 'class="sb-hint"'))).toBe("Add project");
-    expect(sidebar(CODE, { threads: [thread({ session: "free" })], projects: [] })).toContain('class="add-proj"');
-  });
-
-  it("renders two-line rows with statuses, provider logos, product facets, and conditional Snoozed/Settled links", () => {
-    expect([count(html, /class="row[ "]/g), count(html, /class="sub"/g), count(html, /class="plogo/g)]).toEqual([3, 3, 3]);
-    hasAll(html, ['<span class="st you">Waiting</span>', '<span class="st agent">Running</span>', '<span class="st ">Done</span>', 'class="row unread"', 'aria-current="true"', "main checkout"]);
-    inOrder(between(html, "Wire checkpoints", "Callback retries"), ['class="plogo', 'class="facet mono"', "wt/checkpoints", "2 changed"]);
-    expect(sidebar(BARE)).not.toContain("wt/checkpoints");
-    expect(html).not.toContain("sb-links");
-    const marked = sidebar(CODE, {
-      threads: [...THREADS, thread({ session: "z", title: "Later", project: "/code/helyx", inbox: { snoozed_until: NOW + 3600 } }), thread({ session: "s", title: "Old", project: "/code/helyx", inbox: { state: "settled", settled_at: NOW - 5 } })],
-    });
-    inOrder(marked, ["ledger-api", 'class="sb-links"', "Snoozed", "Settled", 'class="sb-foot"']);
-    expect(marked).not.toContain("Later");
-  });
-
-  it("renders the server pill and Settings gear in the foot for local, remote, and reconnecting states", () => {
-    for (const [label, registry] of [["bare", BARE], ["code", CODE]] as const) {
-      expect(text(between(sidebar(registry, { threads: [], projects: [] }), 'class="sb-foot"')), label).toBe("LocalConnected · This computer");
-    }
-    const pill = between(sidebar(CODE, { server: REMOTE }), 'class="srv"');
-    expect(pill).toContain('<span class="sdot"></span>');
-    expect(text(pill)).toBe("terminator-silverConnected · 100.64.0.7:4000");
-    hasAll(sidebar(CODE, { server: { ...REMOTE, status: { kind: "reconnecting" } } }), ['class="sdot off"', "Reconnecting"]);
+    expect(strip(WITH_STUB, { values: null, modes: { tone: "calm" } })).toContain('class="tchip "');
+    expect(strip(WITH_STUB, { values: null, modes: { tone: "loud" } })).toContain('class="tchip elev"');
   });
 });
 
@@ -208,7 +190,7 @@ describe("chrome primitives", () => {
   it("renders Titlebar icon buttons only, toggles New thread with sidebar state, and omits Settings/provider logos", () => {
     const html = titlebar({ open: true, toggle: noop });
     expect(captures(html, /aria-label="([^"]+)"/g)).toEqual(["Sidebar", "Inspector"]);
-    expect(text(html)).toBe("helyxWire checkpoints");
+    expect(text(html)).toBe("helyxReview notes");
     lacksAll(html, ["Settings", "plogo"]);
     expect(titlebar(null, true)).not.toContain("New thread");
     expect(titlebar(null, false)).toContain('aria-label="New thread"');
@@ -239,19 +221,13 @@ describe("chrome primitives", () => {
 });
 
 describe("the model popover", () => {
-  it("renders three panes, icon-only rail, current provider tab, product foot modes, and Favorites tab/hints", () => {
+  it("renders three panes, icon-only rail, current provider tab, and Favorites tab/hints", () => {
     const html = picker();
     inOrder(html, ['role="dialog" aria-label="Model and thinking level"', 'class="mp-rail"', 'class="mp-mid"', 'class="mp-right"', 'class="mp-foot"']);
     hasAll(html, ['class="pop mp fresh"', 'role="tab" class="rb" aria-selected="true" aria-label="OpenAI"', 'aria-selected="false" aria-label="Favorites"', 'placeholder="Search models..."', '<div class="mp-head">OpenAI · Pay per token</div>']);
     const rail = between(html, 'class="mp-rail"', 'class="mp-mid"');
     expect(captures(rail, /data-tip="([^"]+)"/g)).toEqual(["Favorites", "OpenAI", "Kestrel", "Tessera", "Add a provider"]);
     expect([count(rail, /class="plogo/g), count(rail, /role="tab"/g), text(rail)]).toEqual([3, 4, ""]);
-
-    const [access] = modesAt(CODE, "foot", { permission: "auto_accept_edits" });
-    const foot = (permission: string) => between(picker({ foot: <ModeTrigger item={access} modes={{ permission }} onMode={noop} className="perm" /> }), 'class="mp-foot"');
-    inOrder(foot("auto_accept_edits"), ['class="mp-hint"', 'class="perm "', "Accept edits"]);
-    expect(foot("auto_accept_edits")).toContain('aria-label="Access: Accept edits"');
-    expect(foot("full_access")).toContain('class="perm elev"');
 
     hasAll(picker({ memory: { pinned: ["kestrel/small-4", "openai/gpt-5.1"] } }), ['aria-selected="true" aria-label="Favorites"', '<div class="mp-head">Favorites</div>', `${keys("⌘1")} to ${keys("⌘2")} pick a favorite`]);
     expect(picker({ memory: { pinned: ["openai/gpt-5.1"] } })).toContain(`${keys("⌘1")} picks the favorite`);
@@ -329,157 +305,35 @@ describe("the composer", () => {
   });
 });
 
-describe("the target strip of Helyx Code", () => {
-  const values = { project: "/code/helyx", base: "", tree: "worktree" };
-  const modes = { permission: "auto_accept_edits", interaction: "default" };
-
-  it("renders pre-thread picking chips, remote server, disabled empty-project branch chip, and excludes access", () => {
-    const html = strip(CODE, { values, modes });
-    expect([text(html), count(html, /class="tchip/g)]).toEqual(["Runs onLocalhelyxCurrent branch· New worktreeBuildPlan", 3]);
-    hasAll(html, ['aria-label="Start from: Current branch, Work in: New worktree"', '<div class="seg" role="group" aria-label="Mode"', '<button type="button" aria-pressed="true">Build</button>', '<button type="button" aria-pressed="false">Plan</button>']);
-    expect(strip(CODE, { values, modes: { ...modes, permission: "full_access" } })).not.toMatch(/Accept edits|Full access|elev/);
-    const noProj = strip(CODE, { values: { ...values, project: "" }, modes });
-    expect(noProj).toMatch(/<button type="button" class="tchip"[^>]*title="Choose a Git folder[^"]*" disabled=""/);
-    expect(noProj).toContain("No project");
-    hasAll(strip(CODE, { values, modes, server: REMOTE }), ['aria-label="Runs on: terminator-silver"', '<span class="sdot"></span>']);
-  });
-
-  it("renders in-thread facts, context meter, declared modes, and custom elevated strip triggers", () => {
-    const html = strip(CODE, { values: null, modes, facts: THREADS[1], meter: "38% of 400k" });
-    expect([text(html), count(html, /class="tfact/g), count(html, /<button/g)]).toEqual(["Localhelyxwt/checkpointsworktree38% of 400kBuildPlan", 4, 2]);
-    expect(html).not.toContain("tchip");
-    expect(html).toContain('<span class="ctx num" title="The context of this thread">38% of 400k</span>');
-    lacksAll(strip(CODE, { values: null, modes: {} }), ["<button", 'class="seg"']);
-    const registry = createRegistry([{
-      id: "crm", name: "CRM",
-      contextStrip: [{ key: "tone", kind: "mode", label: "Tone", options: [{ id: "calm", label: "Calm", detail: "Slow." }, { id: "loud", label: "Loud", detail: "Fast.", elevated: true }], initial: () => "calm" }],
-    }]);
-    expect(strip(registry, { values: null, modes: { tone: "calm" } })).toContain('class="tchip "');
-    expect(strip(registry, { values: null, modes: { tone: "loud" } })).toContain('class="tchip elev"');
-  });
-});
-
-describe("the Inspector rail", () => {
-  const card = (id: string) => CODE.inspector.find((c) => c.id === id)!;
-  const rows: InspectorRow[] = [
-    { contribution: card("workspace"), summary: { card: { kind: "facts", facts: [{ label: "Project", value: "helyx" }, { label: "Branch", value: "wt/checkpoints", mono: true }] } } },
-    { contribution: card("changes"), summary: { added: 14, removed: 3, card: { kind: "files", files: [{ path: "lib/a.ex", added: 10, removed: 3 }, { path: "lib/b.ex", added: 4, removed: 0 }], more: 2, action: "Review changes" } } },
-    { contribution: card("plan"), summary: { text: "1 of 3", card: { kind: "steps", items: [{ text: "Read", state: "done" }, { text: "Change", state: "current" }, { text: "Test", state: "open" }] } } },
-    { contribution: card("runs"), summary: { live: true, text: "2 runs", card: { kind: "lines", lines: [{ text: "mix test", mono: true, state: "Failed" }, { text: "mix format", mono: true, live: true }] } } },
-  ];
-  const html = render(<InspectorRail rows={rows} server={REMOTE} context={contextUse({ context_tokens: 152_000, context_window: 400_000 })} onOpen={noop} onUsage={noop} />);
-  const part = (label: string) => between(html, `aria-label="${label}"`, "</section>");
-
-  it("docks Server, product cards, and Usage in order with interactive headers and card bodies", () => {
-    expect(html).toMatch(/^<aside class="rail scroll" aria-label="Inspector">/);
-    expect(captures(html, /<section class="card" aria-label="([^"]+)"/g)).toEqual(["Server", "Workspace", "Changes", "Plan", "Runs", "Usage"]);
-    for (const [label, expected] of [
-      ["Server", "ServerConnectedterminator-silver100.64.0.7:4000"],
-      ["Workspace", "WorkspaceProjecthelyxBranchwt/checkpoints"],
-      ["Plan", "Plan1 of 3ReadChangeTest"],
-      ["Runs", "Runs2 runsmix testFailedmix format"],
-      ["Usage", "Usage38%Context 38% of 400kThis week"],
-    ] as const) expect(text(part(label)), label).toBe(expected);
-
-    expect(part("Server")).toContain('class="sdot"');
-    expect(part("Server")).not.toContain("<button");
-    hasAll(part("Workspace"), ['<div class="card-h">', '<dd class="mono" title="wt/checkpoints">']);
-    expect(count(part("Changes"), /class="frow"/g)).toBe(2);
-    expect(text(part("Changes"))).toContain("+14−3");
-    hasAll(part("Changes"), ['<button type="button" class="card-h">', "and 2 more", 'class="btn quiet sm">Review changes</button>']);
-    hasAll(part("Plan"), ['<button type="button" class="card-h">', 'class="step done"', 'class="step cur"']);
-    expect(part("Runs")).toContain('class="cline live"');
-    expect(part("Usage")).toContain('<i style="width:38%"></i>');
-
-    const unknown = render(<InspectorRail rows={[]} server={LOCAL} context={null} onOpen={noop} onUsage={noop} />);
-    expect(unknown).toContain("The context is not known yet");
-    expect(unknown).not.toContain('class="bar"');
-  });
-});
-
-describe("the stage", () => {
-  const EMPTY = state({ providers: [KESTREL] });
-  const OPEN = state({
-    providers: [KESTREL],
-    projects: PROJECTS,
-    folders: { "/code/helyx": "/code/helyx", "/code/ledger-api": "/code/ledger-api" },
-    threads: THREADS,
-    followed: view([], { session: "wt", usage: { context_tokens: 152_000, context_window: 400_000 }, modes: { interaction: "plan", permission: "full_access" }, effort: "High" }),
-  });
-
-  it("renders the coding-product new-thread hero, composer target strip, empty sidebar, and no inspector", () => {
-    const empty = frame([codingAgent], EMPTY);
-    const stage = between(empty, '<main class="stage">', "</main>");
-    inOrder(stage, ['<div class="hero">', '<div class="hero-in">', 'class="brandmark brand" width="40" height="40"', "<h1>What should we build?</h1>", '<div class="hero-slot">', 'class="composer  tall"', 'class="quick"']);
-    expect([text(between(stage, 'class="quick"')), count(stage, /<h1>/g)]).toEqual(["Add a project folderPair a remote serverSchedule a recurring task", 1]);
-    expect(stage).not.toContain('class="dock"');
-    expect(empty).not.toMatch(/class="rail|class="pane|aria-label="Inspector"/);
-    expect(empty).toContain('data-right="0"');
-    inOrder(empty, ['class="new-btn"', "Projects", 'class="add-proj"', "Open a folder to start a thread.", 'class="sb-foot"', '<main class="stage">']);
-
-    const card = between(frame([codingAgent], state({ providers: [KESTREL], projects: PROJECTS })), 'class="composer  tall"', 'class="quick"');
-    inOrder(card, ["<textarea", 'class="cbar"', "Kestrel Large 4", "· High", 'class="c-target"', "Runs on", "helyx", "Current branch", "New worktree", "Build", "Plan"]);
-    expect(card).not.toContain("Accept edits");
-  });
-
-  it("renders the bare-shell hero and #open=model popover with or without product foot access", () => {
-    const bare = frame([], EMPTY);
-    expect(bare).toContain("<h1>What should we work on?</h1>");
-    expect(text(between(bare, 'class="quick"', "</main>"))).toBe("Pair a remote serverSchedule a recurring task");
-    expect(text(between(bare, 'class="c-target"', 'class="quick"'))).toBe("Runs onLocal");
-    expect(bare).not.toMatch(/Projects|Add project|Build|Plan</);
-    inOrder(frame([codingAgent], EMPTY, "#open=model"), ['class="composer  tall"', 'class="pop mp fresh"', 'class="mp-foot"', 'aria-label="Access: Accept edits"', 'class="c-target"']);
-    expect(frame([], EMPTY, "#open=model")).not.toContain('class="perm');
-  });
-
-  it("docks composer and Inspector rail for an open thread, and hides the rail at 1100 px or less", () => {
-    const wide = frame([codingAgent], OPEN, "#thread=wt");
-    const stage = between(wide, '<main class="stage">', "</main>");
-    inOrder(stage, ['class="transcript scroll"', '<div class="dock">', 'class="composer  "', 'class="c-target"', "wt/checkpoints", "38% of 400k", '<button type="button" aria-pressed="true">Plan</button>']);
-    expect(stage).not.toContain('class="hero"');
-    expect(stage).toContain('class="elev" title="Full access');
-    inOrder(wide, ['aria-label="Inspector" aria-pressed="true"', "</main>", '<aside class="rail scroll" aria-label="Inspector">', 'aria-label="Server"', 'aria-label="Usage"']);
-    hasAll(wide, ['data-right="1"', "Context 38% of 400k"]);
-    const narrow = frame([codingAgent], OPEN, "#thread=wt", ["(max-width: 1100px)"]);
-    expect(narrow).not.toMatch(/class="rail|aria-label="Inspector"/);
-    expect(narrow).toContain('data-right="0"');
-  });
-});
-
 describe("Settings", () => {
   it("renders the modal dialog over scrim, nav groups, product pages, extras, fallback, and floats over #open=settings", () => {
-    const html = settings(CODE, "appearance");
+    const html = settings(WITH_STUB, "appearance");
     const nav = between(html, 'class="sm-nav"', 'class="sm-page');
     expect(html).toMatch(/^<div class="modal-scrim"><div class="dialog fresh" role="dialog" aria-modal="true" aria-label="Settings">/);
     expect(html).toContain(`aria-label="Close settings" title="Close settings  ${keys("esc")}"`);
-    expect(text(nav.slice(0, nav.indexOf('class="sm-groups')))).toBe("Helyx Code0.1.0/");
+    expect(text(nav.slice(0, nav.indexOf('class="sm-groups')))).toBe("Helyx0.1.0/");
     hasAll(nav, ['placeholder="Search settings"', "<kbd>/</kbd>"]);
     expect(captures(nav, /class="sm-g">([^<]+)</g)).toEqual(["Workspace", "App", "Products", "Connections"]);
-    expect(captures(nav, /class="sm-item"[^>]*>(?:<svg.*?<\/svg>)?([^<]+)</g)).toEqual(["Usage", "Scheduled", "Appearance", "Notifications", "Desktop app", "Code", "Providers", "Servers &amp; Devices"]);
+    expect(captures(nav, /class="sm-item"[^>]*>(?:<svg.*?<\/svg>)?([^<]+)</g)).toEqual(["Usage", "Scheduled", "Appearance", "Notifications", "Desktop app", "CRM", "Providers", "Servers &amp; Devices"]);
     expect(count(nav, /aria-current="true"/g)).toBe(1);
-    expect(nav).toMatch(/aria-current="true">(<svg.*?<\/svg>)?Appearance</);
 
-    const win = frame([codingAgent], state({ providers: [KESTREL] }), "#open=settings");
+    const win = frame([], state({ providers: [KESTREL] }), "#open=settings");
     inOrder(win, ['class="sidebar"', '<div class="hero">', "</main>", '<div class="modal-scrim">', 'role="dialog" aria-modal="true" aria-label="Settings"', "<h2>Appearance</h2>"]);
     expect(win).toContain('class="tp t-light"');
     const bare = settings(BARE, "appearance");
     expect(captures(bare, /class="sm-g">([^<]+)</g)).toEqual(["Workspace", "App", "Connections"]);
-    expect(bare).not.toMatch(/>Code</);
-    for (const page of ["usage", "scheduled", "appearance", "notifications", "desktop", "code", "providers", "servers"]) expect(settings(CODE, page), page).not.toMatch(/plugin|skill|connector/i);
-
-    inOrder(settings(CODE, "code"), ["<h2>Code</h2>", "Worktree policy", "Base branch", 'placeholder="Auto — current branch"', "Default access", "Review scope"]);
-    expect(settings(CODE, "usage")).toContain("<p>USAGE PANEL</p>");
+    expect(settings(BARE, "usage")).toContain("<p>USAGE PANEL</p>");
     expect(html).not.toContain("USAGE PANEL");
-    expect(settings(CODE, "gone")).toContain("<h2>Usage</h2>");
+    expect(settings(BARE, "gone")).toContain("<h2>Usage</h2>");
   });
 
   it("matches settings pages by name, row text, group, and handles blank or unmatched queries", () => {
-    const groups = shellSettings({ ...settingsInput, products: CODE.settings });
+    const groups = shellSettings({ ...settingsInput, products: WITH_STUB.settings });
     const found = (query: string) => matchPages(groups, query).map((g) => [g.name, g.pages.map((p) => p.id)]);
     expect(matchPages(groups, "  ")).toBe(groups);
     for (const [query, expected] of [
       ["appear", [["App", ["appearance"]]]], ["FONT", [["App", ["appearance"]]]],
-      ["worktree", [["Products", ["code"]]]], ["connections", [["Connections", ["providers", "servers"]]]], ["zzzz", []],
+      ["contacts", [["Products", ["crm"]]]], ["connections", [["Connections", ["providers", "servers"]]]], ["zzzz", []],
     ] as const) expect(found(query), query).toEqual(expected);
     expect(found("paired")[0]).toEqual(["Connections", ["servers"]]);
   });
@@ -491,12 +345,12 @@ describe("Settings", () => {
     expect(page.rows[2].control).toMatchObject({ kind: "select", key: "appearance.codeFont", default: "commit" });
     expect(page.rows[3].control).toEqual({ kind: "stepper", key: "appearance.codeSize", default: 12, min: 10, max: 16, unit: "px" });
 
-    const rendered = settings(CODE, "appearance", { "appearance.theme": "dark", "appearance.codeSize": 14 });
+    const rendered = settings(BARE, "appearance", { "appearance.theme": "dark", "appearance.codeSize": 14 });
     inOrder(rendered, ["<h2>Appearance</h2>", ">Light</button>", ">Dark</button>", ">System</button>", 'class="tp-pair"', 'class="tp t-light"', 'class="tp t-dark"', "Monospace font", "Commit Mono", "Monospace font size", 'class="stepper"', "14 px"]);
     hasAll(rendered, ['<button type="button" aria-pressed="true">Dark</button>', 'aria-label="Smaller"', 'aria-label="Larger"']);
-    expect(settings(CODE, "appearance", { "appearance.codeSize": 10 })).toMatch(/aria-label="Smaller"[^>]*disabled=""/);
-    expect(settings(CODE, "appearance", { "appearance.codeSize": 16 })).toMatch(/aria-label="Larger"[^>]*disabled=""/);
-    expect(settings(CODE, "appearance", { "appearance.codeSize": 99 })).toContain("16 px");
+    expect(settings(BARE, "appearance", { "appearance.codeSize": 10 })).toMatch(/aria-label="Smaller"[^>]*disabled=""/);
+    expect(settings(BARE, "appearance", { "appearance.codeSize": 16 })).toMatch(/aria-label="Larger"[^>]*disabled=""/);
+    expect(settings(BARE, "appearance", { "appearance.codeSize": 99 })).toContain("16 px");
 
     const previews = render(<ThemePreviews theme="light" onPick={noop} />);
     expect([...previews.matchAll(/<button type="button" class="tp-wrap" aria-pressed="(true|false)" aria-label="([^"]+)"/g)].map((m) => [m[2], m[1]])).toEqual([["Light theme", "true"], ["Dark theme", "false"]]);
@@ -515,8 +369,8 @@ describe("Settings", () => {
 
   it("configures page metadata, product group placement, preference defaults, and remaining settings pages", () => {
     const pages = (input = settingsInput) => Object.fromEntries(shellSettings(input).flatMap((g) => g.pages).map((p) => [p.id, p]));
-    const withCode = shellSettings({ ...settingsInput, products: CODE.settings });
-    expect([withCode.map((g) => g.name), withCode[2].pages.map((p) => p.id)]).toEqual([["Workspace", "App", "Products", "Connections"], ["code"]]);
+    const withStub = shellSettings({ ...settingsInput, products: WITH_STUB.settings });
+    expect([withStub.map((g) => g.name), withStub[2].pages.map((p) => p.id)]).toEqual([["Workspace", "App", "Products", "Connections"], ["crm"]]);
     expect(Object.values(pages()).map((p) => p.icon)).toEqual(["chart", "clock", "contrast", "bell", "monitor", "plug", "server"]);
     expect(prefDefaults(shellSettings(settingsInput) as Parameters<typeof prefDefaults>[0])).toMatchObject({ "appearance.theme": "system", "appearance.codeFont": "commit", "appearance.codeSize": 12, "notifications.asks": true, "keyboard.send": "enter" });
 
@@ -526,8 +380,8 @@ describe("Settings", () => {
     const bareDesktop = pages().desktop.rows;
     expect([bareDesktop.slice(0, 2).map((r) => r.title), bareDesktop[0].control, bareDesktop.find((r) => r.head)?.head]).toEqual([["Version", "Send"], { kind: "value", text: "0.1.0" }, "Keyboard shortcuts"]);
     expect(bareDesktop.map((r) => r.title)).toEqual(expect.arrayContaining(["Settings", "Inspector", "New thread"]));
-    const codeDesktop = pages({ ...settingsInput, commands: CODE.commands }).desktop.rows;
-    expect(codeDesktop.find((r) => r.title === "Add project")).toMatchObject({ sentence: "A command of Helyx Code.", control: { kind: "key", keys: "⌘O" } });
+    const stubDesktop = pages({ ...settingsInput, commands: WITH_STUB.commands }).desktop.rows;
+    expect(stubDesktop.find((r) => r.title === "Sync contacts")).toMatchObject({ sentence: "A command of CRM.", control: { kind: "key", keys: "⌘Y" } });
 
     const providerRows = pages({ ...settingsInput, state: { ...STATE, providers: PROVIDERS } }).providers.rows;
     expect(providerRows.map((r) => r.title)).toEqual(["Default model", "Default thinking level", "OpenAI", "Kestrel", "Tessera"]);
@@ -567,11 +421,11 @@ describe("Usage and notices", () => {
     expect([contextUse({ context_tokens: 500_000, context_window: 400_000 })?.percent, contextUse({ context_tokens: 10, context_window: 0 }), contextUse(null)]).toEqual([100, null, null]);
     expect(weekUse(threads, NOW)).toEqual({ threads: 3, running: 1, waiting: 1, models: [{ model: "kestrel/large-4", threads: 2 }, { model: "openai/gpt-5.1", threads: 1 }] });
     expect(weekUse([], NOW)).toEqual({ threads: 0, running: 0, waiting: 0, models: [] });
-    const open = state({ threads: [thread({ session: "s1", title: "Wire checkpoints" })], followed: view([], { usage: { context_tokens: 100_000, context_window: 200_000 } }) });
-    expect([sessionUse(open), sessionUse(state())]).toEqual([{ title: "Wire checkpoints", context: { tokens: 100_000, window: 200_000, percent: 50 } }, null]);
+    const open = state({ threads: [thread({ session: "s1", title: "Review notes" })], followed: view([], { usage: { context_tokens: 100_000, context_window: 200_000 } }) });
+    expect([sessionUse(open), sessionUse(state())]).toEqual([{ title: "Review notes", context: { tokens: 100_000, window: 200_000, percent: 50 } }, null]);
 
-    const html = render(<Usage session={{ title: "Wire checkpoints", context: contextUse({ context_tokens: 152_000, context_window: 400_000 }) }} week={weekUse(threads, NOW)} nameOf={(ref) => CATALOG.find((m) => m.ref === ref)?.name ?? ref} />);
-    inOrder(html, ["Context of this thread", "38", "Wire checkpoints", 'style="width:38%"', "152k used", "400k window", "This week", "1 running · 1 waiting for you", "Kestrel Large 4", "2 threads", "GPT-5.1", "1 thread"]);
+    const html = render(<Usage session={{ title: "Review notes", context: contextUse({ context_tokens: 152_000, context_window: 400_000 }) }} week={weekUse(threads, NOW)} nameOf={(ref) => CATALOG.find((m) => m.ref === ref)?.name ?? ref} />);
+    inOrder(html, ["Context of this thread", "38", "Review notes", 'style="width:38%"', "152k used", "400k window", "This week", "1 running · 1 waiting for you", "Kestrel Large 4", "2 threads", "GPT-5.1", "1 thread"]);
     expect(html).toContain("does not send token totals or cost");
     expect(html).not.toMatch(/\$|USD/);
     hasAll(render(<Usage session={null} week={weekUse([], NOW)} nameOf={(ref) => ref} />), ["No thread is open.", "No thread had activity in the last 7 days."]);

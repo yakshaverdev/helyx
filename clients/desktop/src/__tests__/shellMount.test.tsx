@@ -10,11 +10,29 @@ import * as bridgeMod from "../lib/bridge";
 import { createWireBridge, type Bridge, type HostAdapter } from "../lib/bridge";
 import { BUILTIN_SLASH_COMMANDS } from "../lib/commands";
 import { createMockBridge } from "../lib/mock";
-import { codingAgent } from "../../../../apps/coding_agent/clients/desktop";
 import type { DesktopState } from "../lib/types";
 import { Composer } from "../shell/Composer";
+import type { Product } from "../shell/regions";
 import { Shell } from "../shell/Shell";
 import { state, thread } from "./fixtures";
+
+const folderProduct: Product = {
+  id: "folder_test",
+  name: "Folder Test",
+  contextStrip: [
+    {
+      key: "project",
+      kind: "pick",
+      label: "Project",
+      options: (ctx) => [...ctx.state.projects.map((p) => ({ value: p.id, label: p.name })), { value: "", label: "None" }],
+      initial: (ctx) => ctx.state.initial_project ?? ctx.state.projects[0]?.id ?? "",
+      apply: (values, request, ctx) => {
+        const folder = ctx.state.folders[values.project];
+        return folder ? { ...request, cwd: folder } : request;
+      },
+    },
+  ],
+};
 
 describe("Shell onState subscription", () => {
   let host: HTMLDivElement;
@@ -185,7 +203,7 @@ describe("Shell onState subscription", () => {
     tunnel.connect(["coding"], "100.64.0.2:4443");
 
     await act(async () => {
-      root.render(<Shell bridge={bridge} products={[codingAgent]} />);
+      root.render(<Shell bridge={bridge} products={[folderProduct]} />);
     });
     await tick(100);
 
@@ -254,7 +272,7 @@ describe("Shell onState subscription", () => {
     tunnel.connect(["coding"], "100.64.0.2:4443");
 
     await act(async () => {
-      root.render(<Shell bridge={bridge} products={[codingAgent]} />);
+      root.render(<Shell bridge={bridge} products={[folderProduct]} />);
     });
     await tick(50);
 

@@ -7,7 +7,9 @@ import { MOCK_LINK, createFakeMobileBridge } from "../../../../../clients/mobile
 import type { KeyValue } from "../../../../../clients/mobile/src/lib/secureStorage";
 import { Store } from "../../../../../clients/mobile/src/lib/store";
 import { EMPTY_SNAPSHOT, type Snapshot } from "../../../../../clients/mobile/src/lib/types";
+import type { Thread } from "../../../../../clients/mobile/src/lib/attention";
 import { CODING_OP_TIMEOUT_MARGIN_MS, CODING_OP_TIMEOUT_MS, codingOf, codingState, type DiffScope } from "../codingStore";
+import { projectGrouping } from "../grouping";
 
 const NOW_MS = 1_800_000_000_000;
 const settle = (ms = 200) => vi.advanceTimersByTimeAsync(ms);
@@ -162,5 +164,25 @@ describe("the coding store", () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(await pending).toBe(false);
     expect(store.getState().toast?.text).toBe("Request timed out.");
+  });
+
+  it("keeps background worktrees.list failures silent and groups threads by project", async () => {
+    const { bridge, store, coding, emit } = await connected();
+    vi.spyOn(bridge, "invokeOp").mockResolvedValueOnce(777);
+    coding.listWorktrees("/not-a-repo");
+    await Promise.resolve();
+    emit({ ...EMPTY_SNAPSHOT, outcomes: [{ send: 777, outcome: { type: "failed", reason: "not a git repo" } }] });
+    expect(store.getState().toast).toBeNull();
+
+    const base = { title: "t", model: "m", status: "idle" as const, activeAt: 1, child: false, inbox: { pinned: false, snoozedUntil: null, settledAt: null, archivedAt: null, lastReadSeq: 0, state: "active" as const, unread: false } };
+    const grouped = projectGrouping([
+      { ...base, id: "n1", project: null, cwd: null } satisfies Thread,
+      { ...base, id: "p1", project: "helyx", cwd: null } satisfies Thread,
+      { ...base, id: "p2", project: "helyx", cwd: "/home/dev/helyx" } satisfies Thread,
+    ]);
+    expect(grouped).toMatchObject([
+      { key: "No project", cwd: null },
+      { key: "helyx", cwd: "/home/dev/helyx" },
+    ]);
   });
 });

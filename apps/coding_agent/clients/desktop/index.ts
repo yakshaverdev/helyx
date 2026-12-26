@@ -120,10 +120,13 @@ export const codingAgent: Product = {
       within: "base",
       options: () => TREE_OPTIONS,
       initial: (ctx) => ctx.pref<string>("code.worktree"),
-      apply: (values, request) =>
-        values.tree === "worktree" && request.cwd
-          ? { ...request, extra: { ...request.extra, worktree: { base: values.base || null } } }
-          : request,
+      apply: (values, request) => {
+        if (values.tree !== "worktree" || !request.cwd) return request;
+        const base = values.base?.trim();
+        const worktree: Record<string, unknown> = { branch: `thread-${Date.now()}` };
+        if (base) worktree.base = base;
+        return { ...request, extra: { ...request.extra, worktree } };
+      },
     },
     { key: "interaction", kind: "mode", label: "Mode", icon: "mode", cycle: true, show: "segmented", options: INTERACTION_MODES, initial: () => "default" },
     { key: "permission", kind: "mode", label: "Access", icon: "shield", show: "foot", options: PERMISSION_MODES, initial: (ctx) => ctx.pref<string>("code.permission") },

@@ -6,9 +6,21 @@ import react from "@vitejs/plugin-react";
 // Tauri expects a fixed port and no screen clearing (https://v2.tauri.app/start/frontend/vite/).
 // The port is the `devUrl` of `src-tauri/tauri.conf.json`.
 const host = process.env.TAURI_DEV_HOST;
+const entryOverride = process.env.HELYX_ENTRY;
+
+const helyxEntryPlugin = entryOverride
+  ? {
+      name: "helyx-entry",
+      enforce: "pre" as const,
+      resolveId(source: string) {
+        if (source === "/src/main.tsx") return resolve(import.meta.dirname, entryOverride);
+        return null;
+      },
+    }
+  : null;
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), ...(helyxEntryPlugin ? [helyxEntryPlugin] : [])],
   clearScreen: false,
   resolve: {
     // Allow product modules outside `clients/desktop` (e.g. `apps/*/clients/desktop`) to resolve desktop deps.
@@ -16,6 +28,8 @@ export default defineConfig({
       react: resolve(import.meta.dirname, "node_modules/react"),
       "react-dom": resolve(import.meta.dirname, "node_modules/react-dom"),
       vitest: resolve(import.meta.dirname, "node_modules/vitest"),
+      "@fontsource/hanken-grotesk": resolve(import.meta.dirname, "node_modules/@fontsource/hanken-grotesk"),
+      "@fontsource/commit-mono": resolve(import.meta.dirname, "node_modules/@fontsource/commit-mono"),
     },
   },
   server: {

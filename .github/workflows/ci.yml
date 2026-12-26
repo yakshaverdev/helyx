@@ -170,8 +170,10 @@ jobs:
       - run: npx tsc --noEmit
       - run: npx vitest run
       # The Tauri build script reads `frontendDist` (`../dist`), so the
-      # frontend build comes before the Rust steps.
+      # frontend build comes before the Rust steps. Also verify the Helyx Code
+      # product entry bundles cleanly.
       - run: npx vite build
+      - run: HELYX_ENTRY=../../apps/coding_agent/clients/desktop/main.tsx npx vite build --outDir dist-coding-agent
 
       - run: cargo fmt --check
         working-directory: clients/desktop/src-tauri
@@ -201,6 +203,7 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx vitest run
-      # The export runs Metro over the whole app, so a broken import fails
-      # here with no native build.
+      # The export runs Metro over both the bare shell and the Helyx Code
+      # product entry, so a broken import fails here with no native build.
       - run: npx expo export --platform android --output-dir "$RUNNER_TEMP/expo-export"
+      - run: HELYX_APP_ENTRY=../../apps/coding_agent/clients/mobile/App.tsx npx expo export --platform android --output-dir "$RUNNER_TEMP/expo-export-coding-agent"

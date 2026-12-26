@@ -3,9 +3,10 @@ defmodule CodingAgent.AppLauncher do
   `helyx --app code` and `helyx code`: opens Helyx Code, the Tauri desktop app
   of `clients/desktop` (ADR 0017), on the server of the data folder
   (`docs/features/helyx-code-design.md`, section 5). The binary is the first
-  executable `helyx-code` of `$HELYX_DESKTOP_BIN`,
+  executable `helyx-code` or `helyx-desktop` of `$HELYX_DESKTOP_BIN`,
   `/Applications/Helyx Code.app/Contents/MacOS/helyx-code`,
-  `~/.helyx/bin/helyx-code`, `clients/desktop/src-tauri/target/release` and
+  `/Applications/Helyx.app/Contents/MacOS/helyx-desktop`,
+  `~/.helyx/bin/`, `clients/desktop/src-tauri/target/release` and
   `target/debug` of the source tree, and the `PATH`.
 
   The app gets the data folder as its one argument and as `HELYX_DATA_DIR`,

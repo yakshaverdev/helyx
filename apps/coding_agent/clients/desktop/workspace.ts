@@ -76,15 +76,26 @@ export function workspaceOf(state: DesktopState, thread: Thread | null): Workspa
   };
 }
 
+function normalizeRemoteAddr(addr: string): string {
+  return addr.replace(/^\[([^\]]+)\]:(\d+)$/, "$1:$2");
+}
+
+function serverMatchesStatus(active: ActiveServer, status: DesktopState["server"]): boolean {
+  if (status.kind !== "connected") return false;
+  if (active.kind === "local") return status.remote === null;
+  return status.remote !== null && normalizeRemoteAddr(status.remote) === normalizeRemoteAddr(active.address);
+}
+
 /**
  * Product sync hook: probes `worktrees.list` with bounded concurrency for
  * known project folders and thread `cwd`s on the active server.
+ *
+ * Refreshes on every reconnect or server switch, matches the exact remote
+ * address before probing/storing, and never stalls when the folder list grows
+ * while probes are in flight.
  */
 export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () => void): void {
-  const targetMatches =
-    state.server.kind === "connected" &&
-    ((state.active_server.kind === "local" && state.server.remote === null) ||
-      (state.active_server.kind === "paired" && state.server.remote !== null));
+  const targetMatches = serverMatchesStatus(state.active_server, state.server);
   const key = serverKey(state.active_server);
   const folders = [
     ...new Set([
@@ -95,14 +106,28 @@ export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () 
   const folderSig = folders.join("\0");
 
   const ref = useRef<{
+    mounted: boolean;
     key: string;
+    connected: boolean;
+    gen: number;
+    activeServer: ActiveServer;
+    folders: string[];
+    notify: () => void;
+    bridge: Bridge;
     inFlight: Set<string>;
     done: Set<string>;
     retries: Map<string, number>;
     retryAfter: Map<string, number>;
     timers: Set<ReturnType<typeof setTimeout>>;
   }>({
+    mounted: true,
     key,
+    connected: false,
+    gen: 0,
+    activeServer: state.active_server,
+    folders,
+    notify,
+    bridge,
     inFlight: new Set(),
     done: new Set(),
     retries: new Map(),
@@ -110,36 +135,71 @@ export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () 
     timers: new Set(),
   });
 
+  ref.current.activeServer = state.active_server;
+  ref.current.folders = folders;
+  ref.current.notify = notify;
+  ref.current.bridge = bridge;
+
   useEffect(() => {
     const tracker = ref.current;
-    if (tracker.key !== key) {
+    tracker.mounted = true;
+    return () => {
+      tracker.mounted = false;
+      tracker.gen += 1;
       for (const t of tracker.timers) clearTimeout(t);
       tracker.timers.clear();
-      tracker.key = key;
+      tracker.inFlight.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const tracker = ref.current;
+    const reset = () => {
+      tracker.gen += 1;
+      for (const t of tracker.timers) clearTimeout(t);
+      tracker.timers.clear();
       tracker.inFlight.clear();
       tracker.done.clear();
       tracker.retries.clear();
       tracker.retryAfter.clear();
-    }
-    if (!targetMatches) return;
+    };
 
-    let live = true;
-    const cache = getServerCache(state.active_server);
+    if (tracker.key !== key) {
+      tracker.key = key;
+      tracker.connected = false;
+      reset();
+    }
+
+    if (!targetMatches) {
+      if (tracker.connected) {
+        tracker.connected = false;
+        reset();
+      }
+      return;
+    }
+
+    if (!tracker.connected) {
+      tracker.connected = true;
+      reset();
+    }
+
+    const runGen = tracker.gen;
+    const cache = getServerCache(tracker.activeServer);
 
     const pump = () => {
-      if (!live) return;
+      if (!tracker.mounted || tracker.gen !== runGen) return;
       const now = Date.now();
-      for (const cwd of folders) {
+      for (const cwd of tracker.folders) {
         if (tracker.inFlight.size >= MAX_CONCURRENT_PROBES) break;
         if (tracker.done.has(cwd) || tracker.inFlight.has(cwd)) continue;
         const readyAt = tracker.retryAfter.get(cwd) ?? 0;
         if (readyAt > now) continue;
 
         tracker.inFlight.add(cwd);
-        worktreesList(bridge, cwd).then(
+        worktreesList(tracker.bridge, cwd).then(
           (list) => {
+            if (!tracker.mounted || tracker.gen !== runGen) return;
             tracker.inFlight.delete(cwd);
-            if (!live || tracker.key !== key) return;
             tracker.done.add(cwd);
             tracker.retries.delete(cwd);
             tracker.retryAfter.delete(cwd);
@@ -148,12 +208,12 @@ export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () 
               cache.byPath.set(wt.path, wt);
               cache.probed.set(wt.path, true);
             }
-            notify();
+            tracker.notify();
             pump();
           },
           (err) => {
+            if (!tracker.mounted || tracker.gen !== runGen) return;
             tracker.inFlight.delete(cwd);
-            if (!live || tracker.key !== key) return;
             const code = err instanceof InvokeError ? err.code : "";
             const attempts = tracker.retries.get(cwd) ?? 0;
             if (code === "busy" && attempts < MAX_BUSY_RETRIES) {
@@ -168,9 +228,9 @@ export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () 
               tracker.timers.add(timer);
             } else {
               tracker.done.add(cwd);
-              if (code === "not_git") {
+              if (code === "failed" || code === "not_git") {
                 cache.probed.set(cwd, false);
-                notify();
+                tracker.notify();
               }
             }
             pump();
@@ -180,19 +240,7 @@ export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () 
     };
 
     pump();
-    return () => {
-      live = false;
-    };
-    // `folders` and `state.active_server` are tracked via `folderSig` and `key`.
-  }, [bridge, targetMatches, key, folderSig, notify]);
-
-  useEffect(() => {
-    const tracker = ref.current;
-    return () => {
-      for (const t of tracker.timers) clearTimeout(t);
-      tracker.timers.clear();
-    };
-  }, []);
+  }, [bridge, targetMatches, key, folderSig]);
 }
 
 export type Checkout = "worktree" | "checkout";
