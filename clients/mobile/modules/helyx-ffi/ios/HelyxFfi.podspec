@@ -8,7 +8,7 @@ Pod::Spec.new do |s|
   s.description    = 'An Expo module that bridges the UniFFI Connection of clients/rust/ffi to JS.'
   s.author         = 'Helyx'
   s.homepage       = 'https://github.com/helyx'
-  s.license        = { :type => 'Proprietary' }
+  s.license        = { :type => 'MIT' }
   s.platforms      = { :ios => '15.1' }
   s.source         = { :git => '' }
   s.static_framework = true
