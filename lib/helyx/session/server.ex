@@ -192,6 +192,9 @@ defmodule Helyx.Session.Server do
       else: {:stop, reason, state}
   end
 
+  defp info(:refresh_plugins, state),
+    do: {:noreply, TurnLoop.settle(Calls.refresh_plugins_if_stale(state))}
+
   defp info({:helyx_sync, watcher}, state), do: {:noreply, Feed.reply(state, watcher)}
 
   defp info(message, state), do: {:noreply, TurnLoop.handle(message, state)}

@@ -28,10 +28,18 @@ defmodule Helyx.Session.Stream do
 
     with {:ok, built} <- checked_context(built, :model_context) do
       if compaction,
-        do: compacted(compaction.compact(built, opts), context.messages, opts[:trigger]),
+        do: prepare_compaction(compaction, built, context.messages, opts),
         else: {:ok, built}
     end
   end
+
+  @doc false
+  @spec prepare_compaction(module(), Helyx.Context.t(), [Message.t()], keyword()) ::
+          {:ok, Helyx.Context.t()}
+          | {:summarize, Helyx.Summary.Plan.t()}
+          | {:error, {:bad_context, :compaction} | String.t()}
+  def prepare_compaction(compaction, built, original_messages, opts),
+    do: compacted(compaction.compact(built, opts), original_messages, opts[:trigger])
 
   defp compacted({:error, text} = error, _messages, _trigger) when is_binary(text), do: error
 

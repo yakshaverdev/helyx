@@ -6,18 +6,24 @@ defmodule Helyx.Session.Server.ToolRuns do
   alias Helyx.Message.ToolCall
   alias Helyx.Session
   alias Helyx.Session.{ApprovalChains, Runs, ToolQueue, Turn}
-  alias Helyx.Session.Server.{Approvals, Asks, State, UIBlocks}
+  alias Helyx.Session.Server.{Approvals, Asks, Calls, State, UIBlocks}
   alias Helyx.Session.Server.Flow.Provider
 
   # Reject call_id already owned by approval so one call never runs two chains.
   def request(%State{phase: %{turn: %Turn{} = turn}} = state, %ToolCall{} = call, bytes) do
-    concurrent? = match?({_tool, true}, state.registry.tools[call.name])
+    {state, snapshot} = Calls.sync_plugins(state)
+    concurrent_fn = fn name -> match?({_tool, true}, state.registry.tools[name]) end
+    concurrent? = concurrent_fn.(call.name)
 
     with false <- ApprovalChains.pending_call?(turn.approval_chains, call.id),
          false <- turn.owners[call.id] == :approval,
-         {:ok, step} <- ToolQueue.request(turn.tool_queue, call, bytes, concurrent?) do
+         {:ok, step} <-
+           ToolQueue.request(turn.tool_queue, call, bytes, concurrent?, concurrent_fn) do
       {:ok,
-       state |> UIBlocks.request(call.id) |> Approvals.own(call.id, :tool) |> apply_step(step)}
+       state
+       |> UIBlocks.request(call.id)
+       |> Approvals.own(call.id, :tool)
+       |> apply_step(step, snapshot)}
     else
       stop when stop in [true, :open] ->
         {:stop, {:bad_action, {:event, turn.id, {:tool_request, call}}}}
@@ -28,47 +34,51 @@ defmodule Helyx.Session.Server.ToolRuns do
     do: send_result(state, pid, turn_id, id, Session.aborted_result())
 
   def end_turn(%State{phase: %{provider: %Provider{status: :up}}} = state, %Turn{} = turn),
-    do: Enum.reduce(ToolQueue.end_turn(turn.tool_queue), state, &effect(&2, turn.id, &1))
+    do: Enum.reduce(ToolQueue.end_turn(turn.tool_queue), state, &effect(&2, turn.id, &1, nil))
 
   def end_turn(state, _turn), do: state
 
   # Hold tool UI blocks until the provider echoes the result; provider receives text only.
   def result(%State{phase: %{turn: %Turn{tool_queue: queue}}} = state, id, result) do
+    {state, snapshot} = Calls.sync_plugins(state)
     {result, blocks} = text_and_blocks(result)
+    concurrent? = fn name -> match?({_tool, true}, state.registry.tools[name]) end
 
     state
     |> UIBlocks.result(id, blocks)
     |> Asks.call_end(id)
     |> Approvals.own(id, :tool)
-    |> apply_step(ToolQueue.result(queue, id, result))
+    |> apply_step(ToolQueue.result(queue, id, result, concurrent?), snapshot)
   end
 
   defp text_and_blocks({status, text, blocks}), do: {{status, text}, blocks}
   defp text_and_blocks(result), do: {result, []}
 
-  defp apply_step(%State{phase: %{turn: turn} = phase} = state, {queue, effects}) do
+  defp apply_step(%State{phase: %{turn: turn} = phase} = state, {queue, effects}, snapshot) do
     state = %{state | phase: %{phase | turn: %{turn | tool_queue: queue}}}
-    Enum.reduce(effects, state, &effect(&2, turn.id, &1))
+    Enum.reduce(effects, state, &effect(&2, turn.id, &1, snapshot))
   end
 
   defp effect(
          %State{phase: %{turn: %Turn{} = turn, provider: %Provider{status: status}}} = state,
          turn_id,
-         {:run, call}
+         {:run, call},
+         snapshot
        )
        when status != :dying,
-       do: Runs.run_tool(state, turn_id, call, tool_context(state, turn))
+       do: Runs.run_tool(state, turn_id, call, tool_context(state, turn), snapshot)
 
-  defp effect(%State{} = state, _turn_id, {:run, _call}), do: state
+  defp effect(%State{} = state, _turn_id, {:run, _call}, _snapshot), do: state
 
   defp effect(
          %State{phase: %{provider: %Provider{status: :up, pid: pid}}} = state,
          turn_id,
-         {:result, id, result}
+         {:result, id, result},
+         _snapshot
        ),
        do: send_result(state, pid, turn_id, id, result)
 
-  defp effect(%State{} = state, _turn_id, {:result, _id, _result}), do: state
+  defp effect(%State{} = state, _turn_id, {:result, _id, _result}, _snapshot), do: state
 
   defp send_result(state, pid, turn_id, id, result) do
     ask(state, pid, {:tool_result, turn_id, id, result}, :reply)

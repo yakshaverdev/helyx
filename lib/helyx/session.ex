@@ -16,6 +16,8 @@ defmodule Helyx.Session do
   and `Helyx.Store` resumes it (`docs/features/idle-unload.md`).
   """
 
+  require Logger
+
   alias Helyx.ModelRef
   alias Helyx.Session.{Call, History, Id, Input, Server, Snapshot}
   alias Helyx.Session.Server.State
@@ -36,6 +38,7 @@ defmodule Helyx.Session do
           | :mode_exceeded
           | :queue_full
           | :session_not_found
+          | :product_context_failed
 
   @doc "The most bytes of a text to `prompt/3`, `steer/3`, `follow_up/3`, and `compact/2`: 4 MiB."
   @spec max_text_bytes() :: pos_integer()
@@ -91,6 +94,7 @@ defmodule Helyx.Session do
          {:ok, parent, only, model_context, limit} <- Input.start_options(core, opts),
          {:ok, exclude} <- Input.exclude_tools(opts),
          {:ok, id} <- start_id(parent),
+         plugin_generation = Helyx.Core.PluginState.snapshot!(core).generation,
          {:ok, tools, sources} <-
            Input.tools(core, only, exclude: exclude, no_sources?: parent != nil),
          concurrent = Helyx.Tool.concurrent(tools),
@@ -106,14 +110,23 @@ defmodule Helyx.Session do
         provider: provider,
         cwd: cwd,
         parent: parent,
+        plugin_generation: plugin_generation,
         deadline_ms: State.deadline_ms(core)
       }
 
       init = Map.merge(modes, %{provider_opts: provider_opts, max_output_tokens: limit})
 
       Server.create(
-        %{state | init: init, plugins: %{state.plugins | model_context: model_context}},
-        {tools, concurrent, sources, only},
+        %{
+          state
+          | init: init,
+            plugins: %{
+              state.plugins
+              | model_context: model_context,
+                explicit_model_context: model_context
+            }
+        },
+        {tools, concurrent, sources, only, exclude},
         Server.Open.create_spec(core, dir, id, cwd, ModelRef.to_string(ref), parent, only)
       )
     end
@@ -157,6 +170,7 @@ defmodule Helyx.Session do
          store = if(dir, do: Helyx.Core.store(core)),
          {:ok, id, cwd, effective_only} <-
            pick_with_tools(store, core, cwd, Keyword.take(opts, [:id]), requested_tools),
+         plugin_generation = Helyx.Core.PluginState.snapshot!(core).generation,
          {:ok, tools, sources} <- Input.tools(core, effective_only) do
       concurrent = Helyx.Tool.concurrent(tools)
 
@@ -166,6 +180,7 @@ defmodule Helyx.Session do
         model: nil,
         provider: nil,
         cwd: cwd,
+        plugin_generation: plugin_generation,
         deadline_ms: State.deadline_ms(core)
       }
 
@@ -174,7 +189,7 @@ defmodule Helyx.Session do
 
       Server.start(
         state,
-        {tools, concurrent, sources, effective_only},
+        {tools, concurrent, sources, effective_only, []},
         &Server.Open.load(&1, store, {tools, concurrent, sources}, requested_tools),
         requested_tools
       )
@@ -377,15 +392,57 @@ defmodule Helyx.Session do
   defp user_text(_session, %{kind: :product}, text, _call), do: {:ok, text}
 
   defp user_text(session, %{kind: :user}, text, call) do
-    with {:ok, module, cwd} <- call.(session, :user_text_context, @call_timeout_ms) do
-      if module != nil and Code.ensure_loaded?(module) and
-           function_exported?(module, :user_text, 2) do
-        {:ok, module.user_text(text, core: session.core, session_id: session.id, cwd: cwd)}
-      else
-        {:ok, text}
-      end
+    with {:ok, module, cwd, gen, product?} <- call.(session, :user_text_context, @call_timeout_ms) do
+      expand_user_text(session, module, cwd, gen, product?, text)
     end
   end
+
+  defp expand_user_text(session, module, cwd, gen, product?, text) do
+    if module != nil and Code.ensure_loaded?(module) and
+         function_exported?(module, :user_text, 2) do
+      opts = [core: session.core, session_id: session.id, cwd: cwd]
+
+      if product?,
+        do: run_product_user_text(session.core, gen, module, text, opts),
+        else: {:ok, module.user_text(text, opts)}
+    else
+      {:ok, text}
+    end
+  end
+
+  defp run_product_user_text(core, gen, module, text, opts) do
+    case module.user_text(text, opts) do
+      expanded when is_binary(expanded) ->
+        validate_product_user_text(core, gen, module, expanded)
+
+      _other ->
+        report_user_text_failure(core, gen, module, :error, {:bad_user_text, module})
+    end
+  catch
+    kind, reason ->
+      report_user_text_failure(core, gen, module, kind, reason)
+  end
+
+  defp validate_product_user_text(core, gen, module, expanded) do
+    case Input.text(expanded) do
+      :ok -> {:ok, expanded}
+      {:error, :text_too_large} -> {:error, :text_too_large}
+      {:error, reason} -> report_user_text_failure(core, gen, module, :error, reason)
+    end
+  end
+
+  defp report_user_text_failure(core, gen, module, kind, raw) do
+    Logger.warning("product plugin #{inspect(module)} failed during user_text (#{kind})")
+    safe = sanitize_user_text_reason(kind, raw)
+    Helyx.Core.PluginState.report_product_failure(core, gen, module, safe)
+    {:error, :product_context_failed}
+  end
+
+  defp sanitize_user_text_reason(:error, reason), do: reason
+  defp sanitize_user_text_reason(:exit, {tag, _detail}) when is_atom(tag), do: {:exit, tag}
+  defp sanitize_user_text_reason(:exit, tag) when is_atom(tag), do: {:exit, tag}
+  defp sanitize_user_text_reason(:exit, _other), do: :exit
+  defp sanitize_user_text_reason(:throw, _other), do: :throw
 
   defp send_text(session, request, text),
     do: with(:ok <- Input.text(text), do: call(session, request))

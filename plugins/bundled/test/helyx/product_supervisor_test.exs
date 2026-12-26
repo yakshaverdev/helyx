@@ -1,0 +1,988 @@
+defmodule Helyx.ProductSupervisorTest do
+  use ExUnit.Case, async: true
+
+  import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]
+
+  alias Helyx.{Context, Core, Message, ProductSupervisor, Session, Sessions}
+  alias Helyx.Message.ToolCall
+  alias Helyx.ModelContext.Product, as: ProductContext
+  alias Helyx.ProductSupervisor.Reloader
+  alias Helyx.Provider.Fake
+  alias Helyx.Tool.Product, as: ProductTool
+
+  @moduletag :tmp_dir
+
+  defmodule DemoTool do
+    @behaviour Helyx.Tool
+    @impl true
+    def name, do: "demo_ping"
+    @impl true
+    def description, do: "returns pong"
+    @impl true
+    def parameters, do: %{"type" => "object", "properties" => %{}}
+    @impl true
+    def run(_args, _cwd), do: {:ok, "pong"}
+  end
+
+  defmodule DemoWorker do
+    use GenServer
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: opts[:name])
+    @impl true
+    def init(opts), do: {:ok, opts}
+
+    @impl true
+    def handle_cast(:crash_with_reason, _state),
+      do: raise("the real cause: db missing (api_key=sk-secret1234567890)")
+  end
+
+  defmodule DemoProduct do
+    def plugins, do: [DemoTool]
+    def children, do: []
+  end
+
+  defp wait_until(fun, attempts \\ 40)
+  defp wait_until(fun, 0), do: assert(fun.())
+
+  defp wait_until(fun, attempts) do
+    if fun.() do
+      :ok
+    else
+      Process.sleep(25)
+      wait_until(fun, attempts - 1)
+    end
+  end
+
+  defmodule HeldResourceTool do
+    @behaviour Helyx.Tool
+    @impl true
+    def name, do: "held_resource"
+    @impl true
+    def description, do: "holds a resource handle until unblocked"
+    @impl true
+    def parameters, do: %{"type" => "object", "properties" => %{}}
+
+    @impl true
+    def run(_args, _cwd) do
+      :ok = Helyx.Tool.hold(:res_handle)
+      pid = Helyx.Core.plugin_config(Helyx.Tool.context().core, :held_notify)
+      send(pid, {:holding_resource, self()})
+
+      receive do
+        :finish_hold -> {:ok, "done"}
+      after
+        2_000 -> {:ok, "timeout"}
+      end
+    end
+
+    @impl true
+    def release(_handles, _mode, _deadline), do: []
+  end
+
+  defmodule BrokenUserTextContext do
+    @behaviour Helyx.ModelContext
+    @impl true
+    def build(context, _opts), do: context
+    @impl true
+    def user_text(_text, _opts), do: raise("broken user_text")
+  end
+
+  defmodule BrokenProductContext do
+    @behaviour Helyx.ModelContext
+
+    @impl true
+    def build(_context, _opts) do
+      raise RuntimeError, "broken product context api_key=sk-ctxsecret123456"
+    end
+  end
+
+  describe "lifecycle, safe mode, tool, and model context" do
+    test "crash-loop enters safe mode, disables product plugins, persists state_file, and exposes recovery via Tool.Product + ModelContext.Product",
+         %{tmp_dir: dir} do
+      core = :"ps_core_#{System.unique_integer([:positive])}"
+      sup_name = :"ps_sup_#{System.unique_integer([:positive])}"
+      worker_name = :"ps_worker_#{System.unique_integer([:positive])}"
+      state_file = Path.join(dir, "safe_mode.json")
+      parent = self()
+
+      start_supervised!(
+        {Core,
+         name: core,
+         plugins: [Fake, ProductTool, ProductContext],
+         plugin_config: %{product_tool: [supervisor: sup_name]}}
+      )
+
+      sup =
+        start_supervised!(
+          {ProductSupervisor,
+           name: sup_name,
+           core: core,
+           product_plugins: [DemoTool],
+           children: [{DemoWorker, name: worker_name}],
+           state_file: state_file,
+           max_restarts: 1,
+           max_seconds: 5,
+           compiler: nil,
+           on_error: fn reason -> send(parent, {:product_err, reason}) end}
+        )
+
+      assert %{mode: :full, running: true, plugins: [DemoTool]} = ProductSupervisor.status(sup)
+      assert is_pid(Process.whereis(worker_name))
+      assert DemoTool in Core.plugins(core, Helyx.Tool)
+
+      # Live session stays up through a product crash-loop and sees safe-mode status.
+      model = "ps_model_#{System.unique_integer([:positive])}"
+      {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
+      {:ok, _snap, ref} = Session.subscribe(session)
+
+      # Crash the product worker with a real exception past max_restarts (1 in 5s).
+      for _ <- 1..3 do
+        if pid = Process.whereis(worker_name), do: GenServer.cast(pid, :crash_with_reason)
+        Process.sleep(30)
+      end
+
+      assert_receive {:product_err, {:child_crashed, DemoWorker, _}}, 2_000
+
+      wait_until(fn ->
+        ProductSupervisor.status(sup).mode == :safe
+      end)
+
+      status = ProductSupervisor.status(sup)
+      assert status.mode == :safe
+      refute status.running
+      assert status.plugins == []
+      assert status.last_error =~ "the real cause: db missing"
+      refute status.last_error =~ "sk-secret1234567890"
+      assert File.exists?(state_file)
+      refute File.read!(state_file) =~ "sk-secret1234567890"
+      refute DemoTool in Core.plugins(core, Helyx.Tool)
+
+      # ModelContext.Product injects safe-mode status into both system and ephemeral user message.
+      ctx = %Context{messages: [Message.user("what broke?")], tools: []}
+
+      {:ok, model_ref} = Helyx.ModelRef.parse("fake/#{model}")
+
+      built =
+        ProductContext.build(ctx,
+          core: core,
+          cwd: dir,
+          model: model_ref,
+          session_id: "s1"
+        )
+
+      assert built.system =~ "Product runtime status"
+      assert built.system =~ "Mode: safe"
+      assert Enum.any?(built.messages, &(Message.text(&1) =~ "Product runtime status"))
+
+      # Tool.Product works from the live session: status, reload (:compiler_unavailable), restart_full.
+      tc_status = %ToolCall{id: "t1", name: "product", arguments: %{"action" => "status"}}
+      tc_reload = %ToolCall{id: "t2", name: "product", arguments: %{"action" => "reload"}}
+      tc_restart = %ToolCall{id: "t3", name: "product", arguments: %{"action" => "restart_full"}}
+      :ok = Fake.script(core, model, [[tc_status, tc_reload, tc_restart], ["Recovered."]])
+      :ok = Session.prompt(session, "recover product")
+      events = collect_until(:turn_end)
+
+      results =
+        events
+        |> of_type(:tool_execution_end)
+        |> Map.new(fn %{message: m} -> {m.tool_call_id, {m.is_error, Message.text(m)}} end)
+
+      assert {false, status_json} = results["t1"]
+      assert %{"mode" => "safe"} = JSON.decode!(status_json)
+      assert {true, reload_err} = results["t2"]
+      assert reload_err =~ "compilation unavailable"
+      assert {false, "Restarted in full mode."} = results["t3"]
+
+      assert %{mode: :full, running: true, plugins: [DemoTool]} = ProductSupervisor.status(sup)
+      refute File.exists?(state_file)
+      assert DemoTool in Core.plugins(core, Helyx.Tool)
+
+      # Manual enter_safe_mode persists state_file so a fresh supervisor boots in :safe mode.
+      assert :ok = ProductSupervisor.enter_safe_mode(sup)
+      assert File.exists?(state_file)
+      stop_supervised!(ProductSupervisor)
+
+      sup2 =
+        start_supervised!(
+          {ProductSupervisor,
+           name: :"ps_sup2_#{System.unique_integer([:positive])}",
+           core: core,
+           product_module: DemoProduct,
+           state_file: state_file}
+        )
+
+      assert %{mode: :safe, last_error: "manual", plugins: []} = ProductSupervisor.status(sup2)
+      assert :ok = ProductSupervisor.restart_full(sup2)
+      assert %{mode: :full, plugins: [DemoTool]} = ProductSupervisor.status(sup2)
+
+      # Bad child spec (module without child_spec/1) and missing product_module enter :safe cleanly.
+      bad_sup =
+        start_supervised!(
+          {ProductSupervisor,
+           name: :"ps_bad_child_#{System.unique_integer([:positive])}", children: [Enum]},
+          id: :bad_child_sup
+        )
+
+      assert %{mode: :safe, running: false} = ProductSupervisor.status(bad_sup)
+
+      missing_sup =
+        start_supervised!(
+          {ProductSupervisor,
+           name: :"ps_missing_mod_#{System.unique_integer([:positive])}",
+           product_module: Elixir.NonExistentProductMod999},
+          id: :missing_mod_sup
+        )
+
+      assert %{mode: :safe, last_error: missing_err} = ProductSupervisor.status(missing_sup)
+      assert missing_err =~ "not loaded"
+
+      # Compile error formatting preserves the tail (CompileError) and normal identifiers,
+      # exposes known Core error reasons, and omits MatchError terms carrying credentials.
+      long_out =
+        String.duplicate("warning: unused var\n", 300) <>
+          "** (CompileError) lib/skills_section.ex:3 undefined function skip_validation/1"
+
+      formatted = ProductSupervisor.format_error({:compile_failed, 1, long_out})
+      assert formatted =~ "CompileError"
+      assert formatted =~ "lib/skills_section.ex:3"
+      assert formatted =~ "skip_validation/1"
+
+      assert ProductSupervisor.format_error({:tool_unavailable, "weather", "WEATHER_KEY missing"}) =~
+               "WEATHER_KEY missing"
+
+      assert ProductSupervisor.format_error({:duplicate_tool_name, "bash"}) =~ "bash"
+
+      assert ProductSupervisor.format_error(
+               {:plugin_callback_failed, %RuntimeError{message: "boom"}}
+             ) =~ "boom"
+
+      match_err = %MatchError{term: %{access_token: "top-secret-xyz987"}}
+      match_formatted = ProductSupervisor.format_error({:children_callback_failed, match_err})
+      assert match_formatted =~ "MatchError"
+      refute match_formatted =~ "top-secret-xyz987"
+
+      # ArgumentError (e.g. Keyword.validate!/2 with raw map) omits rejected values.
+      arg_err = %ArgumentError{
+        message: ~s(expected keyword list, got: %{"access_token" => "tok-secret-999"})
+      }
+
+      arg_formatted = ProductSupervisor.format_error({:children_callback_failed, arg_err})
+      assert arg_formatted =~ "ArgumentError"
+      refute arg_formatted =~ "tok-secret-999"
+
+      # Compiler diagnostics redact Elixir map secrets, Req list headers, tuple headers,
+      # Basic/Digest auth, escaped quotes, secret_key_base, and URL userinfo (incl. empty user)
+      # while preserving syntax error tokens.
+      compile_diag =
+        ~s|** (MatchError) no match of right hand side value: %{"access_token" => "compile-secret-777", "password" => "pa\\"ss-secret-888", "authorization" => ["Basic req-secret-111"]}\n{"authorization", "Basic tuple-secret-333"}\n{"authorization", ["Basic tuple-list-secret-777"]}\nAuthorization: Basic dXNlcjpwYXNzOTk5==\nAuthorization: Digest username="alice", realm="app", nonce="n", response="digest-secret-222"\nsecret_key_base: "keybase-secret-444"\npostgres://admin:pg-secret-555@db.local/app\nredis://:redis-secret-666@127.0.0.1:6379\nunexpected token: ) (column 5)|
+
+      diag_formatted = ProductSupervisor.format_error({:compile_failed, 1, compile_diag})
+      refute diag_formatted =~ "compile-secret-777"
+      refute diag_formatted =~ "ss-secret-888"
+      refute diag_formatted =~ "req-secret-111"
+      refute diag_formatted =~ "tuple-secret-333"
+      refute diag_formatted =~ "tuple-list-secret-777"
+      refute diag_formatted =~ "dXNlcjpwYXNzOTk5"
+      refute diag_formatted =~ "digest-secret-222"
+      refute diag_formatted =~ "keybase-secret-444"
+      refute diag_formatted =~ "pg-secret-555"
+      refute diag_formatted =~ "redis-secret-666"
+      assert diag_formatted =~ "unexpected token: )"
+
+      # A raising product ModelContext enters safe mode and restores bare ModelContext for chat recovery.
+      core_mc = :"ps_mc_#{System.unique_integer([:positive])}"
+      sup_mc_name = :"ps_mc_sup_#{System.unique_integer([:positive])}"
+      mc_model = "mc_model_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Core,
+         name: core_mc,
+         plugins: [Fake, ProductContext],
+         plugin_config: %{product_tool: [supervisor: sup_mc_name]}},
+        id: :mc_core
+      )
+
+      :ok = Fake.script(core_mc, mc_model, [["recovered"]])
+
+      sup_mc =
+        start_supervised!(
+          {ProductSupervisor,
+           name: sup_mc_name, core: core_mc, product_plugins: [BrokenProductContext]},
+          id: :mc_sup
+        )
+
+      {:ok, s_mc} =
+        Session.start(core_mc, model: "fake/#{mc_model}", model_context: BrokenProductContext)
+
+      {:ok, _snap, ref_mc} = Session.subscribe(s_mc)
+
+      # First prompt fails inside BrokenProductContext.build/2 and trips safe mode without leaking secrets.
+      :ok = Session.prompt(s_mc, "first")
+      ev1 = collect_until(:turn_end)
+      mc_turn_end = Enum.find(ev1, &(&1.type == :turn_end))
+      assert mc_turn_end.data.outcome == :error
+      refute mc_turn_end.data.error =~ "sk-ctxsecret123456"
+
+      mc_status = ProductSupervisor.status(sup_mc)
+      assert mc_status.mode == :safe
+      assert mc_status.last_error =~ "BrokenProductContext"
+      refute mc_status.last_error =~ "sk-ctxsecret123456"
+      assert mc_status.plugins == []
+
+      # Stale failure report from an older generation does NOT knock a restarted product back into safe mode.
+      assert :ok = ProductSupervisor.restart_full(sup_mc)
+      assert ProductSupervisor.status(sup_mc).mode == :full
+      send(sup_mc, {:product_plugin_failed, 0, BrokenProductContext, :stale_boom})
+      assert ProductSupervisor.status(sup_mc).mode == :full
+      assert :ok = ProductSupervisor.enter_safe_mode(sup_mc)
+
+      # Second prompt succeeds immediately on the restored bare ProductContext.
+      :ok = Session.prompt(s_mc, "second")
+      ev2 = collect_until(:turn_end)
+      assert Enum.any?(ev2, &(&1.type == :turn_end and &1.data.outcome == :done))
+
+      # WebSocket Ops maps :product_context_failed from user_text/2 cleanly to "failed" without crashing.
+      assert :ok = Core.set_product_plugins(core_mc, [BrokenUserTextContext])
+
+      {:ok, s_ws} =
+        Session.start(core_mc, model: "fake/#{mc_model}", model_context: BrokenUserTextContext)
+
+      ws_state = %{
+        core: core_mc,
+        extensions: %{ops: %{}},
+        scope: nil,
+        hub: nil,
+        sessions_dir: nil,
+        push: nil
+      }
+
+      {:ok, bound} =
+        Helyx.Transport.WebSocket.Ops.bind(
+          ws_state,
+          "prompt",
+          %{"session" => s_ws.id, "text" => "hi"}
+        )
+
+      assert {:error, "failed", _} = Helyx.Transport.WebSocket.Ops.run(bound.call)
+      :ok = Sessions.stop(s_ws)
+
+      Process.demonitor(ref_mc, [:flush])
+      :ok = Sessions.stop(s_mc)
+
+      Process.demonitor(ref, [:flush])
+      :ok = Sessions.stop(session)
+    end
+
+    test "Reloader enforces namespace safety and non-destructive soft-purge check" do
+      # Bare Helyx namespace is always rejected.
+      assert {:error, {:invalid_namespace, Helyx}} = Reloader.normalize_namespace(Helyx)
+      assert {:error, {:invalid_namespace, Helyx.Core}} = Reloader.normalize_namespace(Helyx.Core)
+      assert {:ok, "Elixir.MyProduct"} = Reloader.normalize_namespace(MyProduct)
+
+      # Non-destructive soft-purge check returns {:error, {:busy, [mod]}} without killing holder.
+      mod = :"Elixir.HelyxTestBusyMod#{System.unique_integer([:positive])}"
+
+      code1 = """
+      defmodule #{inspect(mod)} do
+        def hold(parent) do
+          send(parent, :holding)
+          receive do
+            :release -> :ok
+          end
+        end
+      end
+      """
+
+      [{^mod, bin1}] = Code.compile_string(code1)
+      parent = self()
+      holder = spawn(fn -> mod.hold(parent) end)
+      assert_receive :holding, 1_000
+
+      # Load v2 so v1 becomes old code still held by `holder`.
+      :ok = :code.atomic_load([{mod, ~c"test2.beam", bin1}])
+
+      plan = %{changed: [{mod, "test3.beam", bin1, <<1>>}], removed: [], all_hashes: %{}}
+      assert {:error, {:busy, [^mod]}} = Reloader.check_soft_purge(plan)
+      assert Process.alive?(holder)
+
+      send(holder, :release)
+      wait_until(fn -> not Process.alive?(holder) end)
+      assert :ok = Reloader.check_soft_purge(plan)
+
+      :code.soft_purge(mod)
+      :code.delete(mod)
+      :code.soft_purge(mod)
+
+      # Live session holding a tool resource handle marks that tool module busy until released.
+      core_h = :"ps_hold_#{System.unique_integer([:positive])}"
+      model_h = "hold_m_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Core, name: core_h, plugins: [Fake], plugin_config: %{held_notify: self()}},
+        id: :hold_core
+      )
+
+      assert :ok = Core.set_product_plugins(core_h, [HeldResourceTool])
+      tc_h = %ToolCall{id: "th1", name: "held_resource", arguments: %{}}
+      :ok = Fake.script(core_h, model_h, [[tc_h], ["All clear."]])
+      {:ok, s_h} = Session.start(core_h, model: "fake/#{model_h}")
+      {:ok, _snap, ref_h} = Session.subscribe(s_h)
+
+      :ok = Session.prompt(s_h, "hold")
+      assert_receive {:holding_resource, tool_pid}, 1_000
+
+      hold_plan = %{changed: [], removed: [HeldResourceTool], all_hashes: %{}}
+      assert {:error, {:busy, [HeldResourceTool]}} = Reloader.check_soft_purge(hold_plan, core_h)
+
+      send(tool_pid, :finish_hold)
+      _ = collect_until(:turn_end)
+      assert :ok = Reloader.check_soft_purge(hold_plan, core_h)
+
+      Process.demonitor(ref_h, [:flush])
+      :ok = Sessions.stop(s_h)
+    end
+  end
+
+  describe "real mix compile live reload" do
+    @tag :integration
+    test "compiles into staging build, keeps running product on syntax error, adds/removes modules live, detects mix.exs changes, and blocks Helyx.* namespace",
+         %{tmp_dir: dir} do
+      uid = System.unique_integer([:positive])
+      app = :"sample_prod_#{uid}"
+      ns = "SampleProd#{uid}"
+      prod_mod = Module.concat([ns])
+      tool_a_mod = Module.concat([ns, "ToolA"])
+      tool_b_mod = Module.concat([ns, "ToolB"])
+      worker_mod = Module.concat([ns, "Worker"])
+      worker_name = :"sample_worker_#{uid}"
+      project_dir = Path.join(dir, "sample_prod")
+      build_dir = Path.join(dir, "staging_build")
+
+      on_exit(fn ->
+        _ =
+          :code.del_path(
+            String.to_charlist(
+              Path.join([build_dir, "active", "lib", Atom.to_string(app), "ebin"])
+            )
+          )
+
+        for mod <- [prod_mod, tool_a_mod, tool_b_mod, worker_mod] do
+          if :code.is_loaded(mod) != false do
+            :code.soft_purge(mod)
+            :code.delete(mod)
+            :code.soft_purge(mod)
+          end
+        end
+      end)
+
+      dep_dir = Path.join(dir, "sample_dep")
+      File.mkdir_p!(Path.join(dep_dir, "lib"))
+
+      File.write!(
+        Path.join(dep_dir, "mix.exs"),
+        """
+        defmodule SampleDep#{uid}.MixProject do
+          use Mix.Project
+          def project, do: [app: :sample_dep_#{uid}, version: "0.1.0", elixir: "~> 1.18"]
+          def application, do: []
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(dep_dir, "lib/sample_dep.ex"),
+        """
+        defmodule SampleDep#{uid} do
+          defstruct [:label]
+          defmacro tag(v), do: quote(do: "dep:" <> unquote(v))
+        end
+        """
+      )
+
+      File.mkdir_p!(Path.join(project_dir, "lib"))
+      File.mkdir_p!(Path.join(project_dir, "priv"))
+      File.write!(Path.join(project_dir, "priv/greeting.txt"), "hello-from-priv")
+
+      File.write!(
+        Path.join(project_dir, "mix.exs"),
+        """
+        defmodule #{ns}.MixProject do
+          use Mix.Project
+          def project, do: [app: #{inspect(app)}, version: "0.1.0", elixir: "~> 1.18", deps: deps()]
+          def application, do: []
+          defp deps, do: [{:sample_dep_#{uid}, path: #{inspect(dep_dir)}}]
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(project_dir, "lib/worker.ex"),
+        """
+        defmodule #{ns}.Worker do
+          use GenServer
+          def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: #{inspect(worker_name)})
+          @impl true
+          def init(_opts), do: {:ok, :v1}
+          @impl true
+          def handle_call(:version, _from, state), do: {:reply, state, state}
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(project_dir, "lib/tool_a.ex"),
+        """
+        defmodule #{ns}.ToolA do
+          require SampleDep#{uid}
+          @behaviour Helyx.Tool
+          @impl true
+          def name, do: "sample_a"
+          @impl true
+          def description, do: "sample tool A"
+          @impl true
+          def parameters, do: %{"type" => "object", "properties" => %{}}
+          @impl true
+          def run(_args, _cwd), do: {:ok, SampleDep#{uid}.tag("v1_a")}
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(project_dir, "lib/product.ex"),
+        """
+        defmodule #{ns} do
+          def plugins, do: [#{ns}.ToolA]
+          def children do
+            "hello-from-priv" = File.read!(Application.app_dir(#{inspect(app)}, "priv/greeting.txt"))
+            [#{ns}.Worker]
+          end
+        end
+        """
+      )
+
+      core = :"reload_core_#{uid}"
+      start_supervised!({Core, name: core, plugins: [Fake]})
+
+      sup =
+        start_supervised!(
+          {ProductSupervisor,
+           core: core,
+           product_module: prod_mod,
+           project_dir: project_dir,
+           app: app,
+           build_dir: build_dir,
+           namespace: ns,
+           mix_env: "dev"}
+        )
+
+      # Initially in :safe mode because product_module is not loaded yet.
+      assert %{mode: :safe} = ProductSupervisor.status(sup)
+
+      # 1. Initial reload compiles project + path dep, loads ToolA + Worker, registers ToolA on live session.
+      assert {:ok, %{loaded: loaded, unloaded: [], plugins: [^tool_a_mod]}} =
+               ProductSupervisor.reload(sup)
+
+      assert prod_mod in loaded
+      assert tool_a_mod in loaded
+      assert GenServer.call(worker_name, :version) == :v1
+
+      model = "reload_model_#{uid}"
+      {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
+      {:ok, _snap, ref} = Session.subscribe(session)
+
+      tc_a = %ToolCall{id: "a1", name: "sample_a", arguments: %{}}
+      :ok = Fake.script(core, model, [[tc_a], ["Done."]])
+      :ok = Session.prompt(session, "run a")
+      [%{message: msg_a}] = of_type(collect_until(:turn_end), :tool_execution_end)
+      assert Message.text(msg_a) == "dep:v1_a"
+
+      # 2. Syntax error leaves running worker and ToolA completely untouched.
+      File.write!(Path.join(project_dir, "lib/tool_a.ex"), "defmodule #{ns}.ToolA do broken(")
+      assert {:error, {:compile_failed, status, _out}} = ProductSupervisor.reload(sup)
+      assert status != 0
+      assert ProductSupervisor.status(sup).mode == :full
+      assert GenServer.call(worker_name, :version) == :v1
+
+      # 3. Replace ToolA with brand-new ToolB, delete lib/tool_a.ex, bump Worker to :v2.
+      File.rm!(Path.join(project_dir, "lib/tool_a.ex"))
+
+      File.write!(
+        Path.join(project_dir, "lib/worker.ex"),
+        """
+        defmodule #{ns}.Worker do
+          use GenServer
+          def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: #{inspect(worker_name)})
+          @impl true
+          def init(_opts), do: {:ok, :v2}
+          @impl true
+          def handle_call(:version, _from, state), do: {:reply, state, state}
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(project_dir, "lib/tool_b.ex"),
+        """
+        defmodule #{ns}.ToolB do
+          @behaviour Helyx.Tool
+          @impl true
+          def name, do: "sample_b"
+          @impl true
+          def description, do: "sample tool B"
+          @impl true
+          def parameters, do: %{"type" => "object", "properties" => %{}}
+          @impl true
+          def run(_args, _cwd), do: {:ok, "v2_b"}
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(project_dir, "lib/product.ex"),
+        """
+        defmodule #{ns} do
+          def plugins, do: [#{ns}.ToolB]
+          def children do
+            "hello-from-priv" = File.read!(Application.app_dir(#{inspect(app)}, "priv/greeting.txt"))
+            [#{ns}.Worker]
+          end
+        end
+        """
+      )
+
+      assert {:ok, %{loaded: loaded2, unloaded: [^tool_a_mod], plugins: [^tool_b_mod]}} =
+               ProductSupervisor.reload(sup)
+
+      assert tool_b_mod in loaded2
+      assert :code.is_loaded(tool_a_mod) == false
+      # Removed module cannot be auto-reloaded from disk on a subsequent call.
+      assert_raise UndefinedFunctionError, fn -> tool_a_mod.name() end
+      assert GenServer.call(worker_name, :version) == :v2
+
+      tc_b = %ToolCall{id: "b1", name: "sample_b", arguments: %{}}
+      :ok = Fake.script(core, model, [[tc_b], ["Done."]])
+      :ok = Session.prompt(session, "run b")
+      [%{message: msg_b}] = of_type(collect_until(:turn_end), :tool_execution_end)
+      assert Message.text(msg_b) == "v2_b"
+
+      # 4. Forbidden Helyx.* namespace module is refused before stopping running product,
+      # and remains unloadable because staging ebin is kept off the VM code path.
+      evil_mod = Module.concat(["Helyx", "Evil#{uid}"])
+      File.write!(Path.join(project_dir, "lib/evil.ex"), "defmodule Helyx.Evil#{uid}, do: :bad\n")
+      assert {:error, {:forbidden_namespace, _}} = ProductSupervisor.reload(sup)
+      assert {:error, :nofile} = Code.ensure_loaded(evil_mod)
+      assert GenServer.call(worker_name, :version) == :v2
+      File.rm!(Path.join(project_dir, "lib/evil.ex"))
+
+      # 5. Editing mix.exs triggers :deps_changed ("restart required") without touching product;
+      # after restarting the supervisor on the same staging build_dir, reload detects the new
+      # deps fingerprint and compiles the added path dependency cleanly.
+      dep2_dir = Path.join(dir, "sample_dep2")
+      File.mkdir_p!(Path.join(dep2_dir, "lib"))
+
+      File.write!(
+        Path.join(dep2_dir, "mix.exs"),
+        """
+        defmodule SampleDep2#{uid}.MixProject do
+          use Mix.Project
+          def project, do: [app: :sample_dep2_#{uid}, version: "0.1.0", elixir: "~> 1.18"]
+          def application, do: []
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(dep2_dir, "lib/sample_dep2.ex"),
+        "defmodule SampleDep2#{uid}, do: defmacro ok, do: \"dep2_ok\"\n"
+      )
+
+      File.write!(
+        Path.join(project_dir, "mix.exs"),
+        """
+        defmodule #{ns}.MixProject do
+          use Mix.Project
+          def project, do: [app: #{inspect(app)}, version: "0.1.0", elixir: "~> 1.18", deps: deps()]
+          def application, do: []
+          defp deps, do: [{:sample_dep_#{uid}, path: #{inspect(dep_dir)}}, {:sample_dep2_#{uid}, path: #{inspect(dep2_dir)}}]
+        end
+        """
+      )
+
+      assert {:error, :deps_changed} = ProductSupervisor.reload(sup)
+      assert GenServer.call(worker_name, :version) == :v2
+
+      stop_supervised!(ProductSupervisor)
+
+      File.write!(
+        Path.join(project_dir, "lib/tool_b.ex"),
+        """
+        defmodule #{ns}.ToolB do
+          require SampleDep2#{uid}
+          @behaviour Helyx.Tool
+          @impl true
+          def name, do: "sample_b"
+          @impl true
+          def description, do: "sample tool B v3"
+          @impl true
+          def parameters, do: %{"type" => "object", "properties" => %{}}
+          @impl true
+          def run(_args, _cwd), do: {:ok, SampleDep2#{uid}.ok()}
+        end
+        """
+      )
+
+      sup_restarted =
+        start_supervised!(
+          {ProductSupervisor,
+           core: core,
+           product_module: prod_mod,
+           project_dir: project_dir,
+           app: app,
+           build_dir: build_dir,
+           namespace: ns,
+           mix_env: "dev"},
+          id: :restarted_prod_sup
+        )
+
+      assert {:ok, %{loaded: loaded3, plugins: [^tool_b_mod]}} =
+               ProductSupervisor.reload(sup_restarted)
+
+      assert tool_b_mod in loaded3
+
+      # 6. Deleting a module AFTER a supervisor restart still knows its hash from active ebin
+      # and unloads it cleanly so it cannot be called.
+      File.rm!(Path.join(project_dir, "lib/tool_b.ex"))
+
+      File.write!(
+        Path.join(project_dir, "lib/product.ex"),
+        """
+        defmodule #{ns} do
+          def plugins, do: []
+          def children do
+            "hello-from-priv" = File.read!(Application.app_dir(#{inspect(app)}, "priv/greeting.txt"))
+            [#{ns}.Worker]
+          end
+        end
+        """
+      )
+
+      assert {:ok, %{unloaded: [^tool_b_mod], plugins: []}} =
+               ProductSupervisor.reload(sup_restarted)
+
+      assert {:error, :nofile} = Code.ensure_loaded(tool_b_mod)
+      assert_raise UndefinedFunctionError, fn -> tool_b_mod.name() end
+
+      # 7. A module rejected by :code.atomic_load/1 (e.g. @on_load) is NOT published into
+      # active_ebin and stays unloadable.
+      on_load_mod = Module.concat(ns, "WithOnLoad")
+
+      File.write!(
+        Path.join(project_dir, "lib/with_on_load.ex"),
+        """
+        defmodule #{ns}.WithOnLoad do
+          @on_load :init
+          def init, do: :ok
+          def ping, do: :pong
+        end
+        """
+      )
+
+      assert {:error, {:atomic_load_failed, _}} = ProductSupervisor.reload(sup_restarted)
+      assert {:error, :nofile} = Code.ensure_loaded(on_load_mod)
+      File.rm!(Path.join(project_dir, "lib/with_on_load.ex"))
+      assert {:ok, _} = ProductSupervisor.reload(sup_restarted)
+
+      # 8. Simulated VM restart booting newer code (v3) while stale active/ holds v2:
+      # reverting source to v2 and calling reload loads v2 instead of reporting a no-op.
+      worker_mod = Module.concat(ns, "Worker")
+      active_ebin = Path.join([build_dir, "active", "lib", Atom.to_string(app), "ebin"])
+      boot_app_dir = Path.join([dir, "boot_v3", "lib", Atom.to_string(app)])
+      boot_ebin = Path.join(boot_app_dir, "ebin")
+      File.mkdir_p!(boot_ebin)
+      File.ln_s!(Path.join(project_dir, "priv"), Path.join(boot_app_dir, "priv"))
+      stop_supervised!(:restarted_prod_sup)
+      _ = :code.del_path(String.to_charlist(active_ebin))
+
+      :code.delete(worker_mod)
+      :code.purge(worker_mod)
+
+      [{^worker_mod, v3_bin}] =
+        Code.compile_string("""
+        defmodule #{ns}.Worker do
+          use GenServer
+          def start_link(_), do: GenServer.start_link(__MODULE__, :ok, name: #{inspect(worker_name)})
+          def init(:ok), do: {:ok, :v3}
+          def handle_call(:version, _from, v), do: {:reply, v, v}
+        end
+        """)
+
+      v3_beam = Path.join(boot_ebin, Atom.to_string(worker_mod) <> ".beam")
+      File.write!(v3_beam, v3_bin)
+      :code.add_patha(String.to_charlist(boot_ebin))
+      :code.delete(worker_mod)
+      :code.purge(worker_mod)
+      {:module, ^worker_mod} = :code.load_binary(worker_mod, String.to_charlist(v3_beam), v3_bin)
+
+      sup_vm2 =
+        start_supervised!(
+          {ProductSupervisor,
+           core: core,
+           product_module: prod_mod,
+           project_dir: project_dir,
+           app: app,
+           build_dir: build_dir,
+           namespace: ns,
+           mix_env: "dev"},
+          id: :vm2_prod_sup
+        )
+
+      assert GenServer.call(worker_name, :version) == :v3
+      assert {:ok, %{loaded: loaded_revert}} = ProductSupervisor.reload(sup_vm2)
+      assert worker_mod in loaded_revert
+      assert GenServer.call(worker_name, :version) == :v2
+      _ = :code.del_path(String.to_charlist(boot_ebin))
+
+      # 9. During reload child startup, product plugins are disabled BEFORE new code is loaded
+      # so no live session can dispatch v2 tools without v2 hooks.
+      probe_parent = self()
+      probe_key = :"reload_probe_#{uid}"
+      :persistent_term.put(probe_key, {probe_parent, core})
+      on_exit(fn -> :persistent_term.erase(probe_key) end)
+
+      File.write!(
+        Path.join(project_dir, "lib/worker.ex"),
+        """
+        defmodule #{ns}.Worker do
+          use GenServer
+          def start_link(_), do: GenServer.start_link(__MODULE__, :ok, name: #{inspect(worker_name)})
+          def init(:ok) do
+            {parent, core_name} = :persistent_term.get(#{inspect(probe_key)})
+            send(parent, {:plugins_during_child_start, Helyx.Core.product_plugins(core_name).enabled})
+            {:ok, :v4}
+          end
+          def handle_call(:version, _from, v), do: {:reply, v, v}
+        end
+        """
+      )
+
+      assert {:ok, _} = ProductSupervisor.reload(sup_vm2)
+      assert_receive {:plugins_during_child_start, false}, 1_000
+      assert GenServer.call(worker_name, :version) == :v4
+
+      # 10. Rapid equal-size source edit & module rename within the same 1-second timestamp
+      # recompiles cleanly and unloads the renamed old module without leaving stale .beam files.
+      rename_path = Path.join(project_dir, "lib/rename_mod.ex")
+      rename_a = Module.concat(ns, "RenameA")
+      rename_b = Module.concat(ns, "RenameB")
+      rename_a_src = "defmodule #{ns}.RenameA, do: def v, do: :a\n"
+      rename_b_src = "defmodule #{ns}.RenameB, do: def v, do: :b\n"
+      assert byte_size(rename_a_src) == byte_size(rename_b_src)
+      File.write!(rename_path, rename_a_src)
+      assert {:ok, _} = ProductSupervisor.reload(sup_vm2)
+      assert rename_a.v() == :a
+
+      worker_path = Path.join(project_dir, "lib/worker.ex")
+      {:ok, %{mtime: prev_mtime}} = File.stat(worker_path, time: :posix)
+      {:ok, %{mtime: prev_rm_mtime}} = File.stat(rename_path, time: :posix)
+      v4_src = File.read!(worker_path)
+      v5_src = String.replace(v4_src, ":v4", ":v5")
+      assert byte_size(v4_src) == byte_size(v5_src)
+      File.write!(worker_path, v5_src)
+      File.touch!(worker_path, prev_mtime)
+      File.write!(rename_path, rename_b_src)
+      File.touch!(rename_path, prev_rm_mtime)
+
+      assert {:ok, %{loaded: loaded_same_sec, unloaded: unloaded_same_sec}} =
+               ProductSupervisor.reload(sup_vm2)
+
+      assert worker_mod in loaded_same_sec
+      assert rename_b in loaded_same_sec
+      assert rename_a in unloaded_same_sec
+      assert {:error, :nofile} = Code.ensure_loaded(rename_a)
+      assert rename_b.v() == :b
+      assert GenServer.call(worker_name, :version) == :v5
+      File.rm!(rename_path)
+
+      # 11. If active_ebin publication fails AFTER :code.atomic_load/1 succeeds, reload enters
+      # :safe mode and preserves pending module removals for the subsequent retry reload.
+      helper_mod = Module.concat(ns, "TempHelper")
+      helper_path = Path.join(project_dir, "lib/temp_helper.ex")
+      File.write!(helper_path, "defmodule #{ns}.TempHelper, do: def hi, do: :hi\n")
+      assert {:ok, %{loaded: loaded_helper}} = ProductSupervisor.reload(sup_vm2)
+      assert helper_mod in loaded_helper
+      assert helper_mod.hi() == :hi
+
+      File.rm!(helper_path)
+      File.write!(worker_path, String.replace(v5_src, ":v5", ":v6"))
+      active_root = Path.join(build_dir, "active")
+      File.rm_rf!(active_root)
+      File.write!(active_root, "block mkdir")
+      assert {:error, {:publish_after_load_failed, _}} = ProductSupervisor.reload(sup_vm2)
+      assert ProductSupervisor.status(sup_vm2).mode == :safe
+
+      # Retry after clearing the disk failure: TempHelper must now be unloaded cleanly!
+      File.rm!(active_root)
+      assert {:ok, %{unloaded: unloaded_retry}} = ProductSupervisor.reload(sup_vm2)
+      assert helper_mod in unloaded_retry
+      assert {:error, :nofile} = Code.ensure_loaded(helper_mod)
+      assert GenServer.call(worker_name, :version) == :v6
+
+      # 12. Cold-build retry after an equal-size source edit during compile clears stale app output.
+      stop_supervised!(:vm2_prod_sup)
+      cold_build_dir = Path.join(dir, "cold_retry_build")
+      v6_src = File.read!(worker_path)
+      v7_src = String.replace(v6_src, ":v6", ":v7")
+      assert byte_size(v6_src) == byte_size(v7_src)
+      v7_tmp = Path.join(dir, "worker_v7.ex")
+      marker = Path.join(dir, "cold_mutated.flag")
+      File.write!(v7_tmp, v7_src)
+      mix_exe = System.find_executable("mix")
+      wrapper = Path.join(dir, "mutating_mix.sh")
+
+      File.write!(
+        wrapper,
+        """
+        #!/usr/bin/env bash
+        set -e
+        #{inspect(mix_exe)} "$@"
+        if [ ! -f #{inspect(marker)} ]; then
+          touch #{inspect(marker)}
+          ref=$(mktemp)
+          touch -r #{inspect(worker_path)} "$ref"
+          cp #{inspect(v7_tmp)} #{inspect(worker_path)}
+          touch -r "$ref" #{inspect(worker_path)}
+          rm -f "$ref"
+        fi
+        """
+      )
+
+      File.chmod!(wrapper, 0o755)
+
+      sup_cold =
+        start_supervised!(
+          {ProductSupervisor,
+           core: core,
+           product_module: prod_mod,
+           project_dir: project_dir,
+           app: app,
+           build_dir: cold_build_dir,
+           namespace: ns,
+           compiler: wrapper,
+           mix_env: "dev"},
+          id: :cold_prod_sup
+        )
+
+      assert {:error, :sources_changed} = ProductSupervisor.reload(sup_cold)
+      assert GenServer.call(worker_name, :version) == :v6
+      assert {:ok, %{loaded: loaded_v7}} = ProductSupervisor.reload(sup_cold)
+      assert worker_mod in loaded_v7
+      assert GenServer.call(worker_name, :version) == :v7
+
+      # 13. Stopping ProductSupervisor disables product plugins in Core before stopping children.
+      stop_supervised!(:cold_prod_sup)
+      assert Core.product_plugins(core).enabled == false
+
+      Process.demonitor(ref, [:flush])
+      :ok = Sessions.stop(session)
+    end
+  end
+end

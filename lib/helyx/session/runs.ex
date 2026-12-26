@@ -163,11 +163,38 @@ defmodule Helyx.Session.Runs do
     end)
   end
 
-  @spec run_tool(State.t(), String.t(), ToolCall.t(), map()) :: State.t()
-  def run_tool(%State{runs: %__MODULE__{unconfirmed: [_ | _]}} = state, turn_id, call, _context),
-    do: deliver_tool_result(state, turn_id, call.id, checked({:error, refusal()}))
+  @spec active_modules(t()) :: MapSet.t(module())
+  def active_modules(%__MODULE__{tasks: tasks, releases: releases, release_queue: queue}) do
+    task_mods =
+      for {_ref, %Entry{tool: mod}} <- tasks, is_atom(mod) and not is_nil(mod), do: mod
 
-  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context) do
+    job_mods =
+      for %Job{primary: primary, orphan: orphan} <- Map.values(releases) ++ queue,
+          mod <- Map.keys(primary) ++ Map.keys(orphan),
+          is_atom(mod),
+          do: mod
+
+    MapSet.new(task_mods ++ job_mods)
+  end
+
+  @spec run_tool(State.t(), String.t(), ToolCall.t(), map(), map() | nil) :: State.t()
+  def run_tool(state, turn_id, call, context, snapshot \\ nil)
+
+  def run_tool(
+        %State{runs: %__MODULE__{unconfirmed: [_ | _]}} = state,
+        turn_id,
+        call,
+        _context,
+        _snapshot
+      ),
+      do: deliver_tool_result(state, turn_id, call.id, checked({:error, refusal()}))
+
+  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, nil) do
+    {state, snapshot} = Helyx.Session.Server.Calls.sync_plugins(state)
+    run_tool(state, turn_id, call, context, snapshot)
+  end
+
+  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, snapshot) do
     case lookup_tool(state, call.name) do
       :error ->
         deliver_tool_result(
@@ -179,11 +206,13 @@ defmodule Helyx.Session.Runs do
 
       {:ok, tool} ->
         cwd = state.cwd
-        hooks = Helyx.Core.hooks(state.core)
+        hooks = snapshot.hooks
 
         context =
           Map.merge(context, %{
             core: state.core,
+            plugin_generation: snapshot.generation,
+            tool_md5: tool_md5(tool),
             tools: live_tool_names(state),
             source: source_pid(state.runs, tool),
             tool: call.name,
@@ -223,7 +252,9 @@ defmodule Helyx.Session.Runs do
 
   @spec start_approval(State.t(), String.t(), ToolCall.t(), map(), String.t()) :: State.t()
   def start_approval(%State{} = state, turn_id, %ToolCall{} = call, context, provider) do
-    case Map.get(Helyx.Core.hooks(state.core), :before_tool, []) do
+    {state, snapshot} = Helyx.Session.Server.Calls.sync_plugins(state)
+
+    case Map.get(snapshot.hooks, :before_tool, []) do
       [] ->
         deliver_approval(state, turn_id, call.id, {:deny, "no approval hook is active"})
 
@@ -232,6 +263,7 @@ defmodule Helyx.Session.Runs do
 
         extra = %{
           core: state.core,
+          plugin_generation: snapshot.generation,
           tools: Map.keys(ToolRegistry.modules(state.registry)),
           tool: call.name,
           call_id: call.id
@@ -251,10 +283,12 @@ defmodule Helyx.Session.Runs do
 
   @spec start_settle(State.t(), reference(), String.t(), Helyx.Hook.settle(), map()) :: State.t()
   def start_settle(%State{} = state, ref, turn_id, input, context) do
-    hooks = Map.get(Helyx.Core.hooks(state.core), :before_settle, [])
+    {state, snapshot} = Helyx.Session.Server.Calls.sync_plugins(state)
+    hooks = Map.get(snapshot.hooks, :before_settle, [])
 
     extra = %{
       core: state.core,
+      plugin_generation: snapshot.generation,
       tools: live_tool_names(state),
       tool: nil,
       call_id: nil,
@@ -391,21 +425,34 @@ defmodule Helyx.Session.Runs do
   defp do_start_hook(%State{runs: runs} = state, from, request, turn_id, call_id) do
     run = Map.merge(request, %{from: from, turn_id: turn_id, call_id: call_id})
 
-    if runs.unconfirmed != [] do
-      answer_hook(state, run, {:failed, unreleased()})
-    else
-      {task, state} =
-        spawn_task(state, {:hook, call_id, run}, turn_id, request.module, fn ->
-          {:ok, _tref} = :timer.kill_after(request.ms)
-          Process.put(:helyx_call, request.context)
-          Chain.run_hook(request.module, request.point, request.input)
-        end)
+    cond do
+      runs.unconfirmed != [] ->
+        answer_hook(state, run, {:failed, unreleased()})
 
-      run = Map.put(run, :started_ms, System.monotonic_time(:millisecond))
-      entry = Map.fetch!(state.runs.tasks, task.ref)
-      put_entry(state, task.ref, %{entry | kind: {:hook, call_id, run}})
+      stale_product_hook?(state.core, request) ->
+        answer_hook(state, run, {:failed, "plugins reloaded before hook ran"})
+
+      true ->
+        {task, state} =
+          spawn_task(state, {:hook, call_id, run}, turn_id, request.module, fn ->
+            {:ok, _tref} = :timer.kill_after(request.ms)
+            Process.put(:helyx_call, request.context)
+            Chain.run_hook(request.module, request.point, request.input)
+          end)
+
+        run = Map.put(run, :started_ms, System.monotonic_time(:millisecond))
+        entry = Map.fetch!(state.runs.tasks, task.ref)
+        put_entry(state, task.ref, %{entry | kind: {:hook, call_id, run}})
     end
   end
+
+  defp stale_product_hook?(core, %{module: mod, context: %{plugin_generation: gen}})
+       when is_integer(gen) do
+    snap = Helyx.Core.PluginState.snapshot!(core)
+    snap.generation != gen and mod not in snap.base_plugins
+  end
+
+  defp stale_product_hook?(_core, _request), do: false
 
   # Keep background runs alive across normal turn cancel; only revoke kills them.
   @spec cancel(State.t(), String.t()) :: {boolean(), State.t()}
@@ -983,6 +1030,12 @@ defmodule Helyx.Session.Runs do
   end
 
   defp source_live?(runs, tool), do: not Helyx.Tool.source?(tool) or source_pid(runs, tool) != nil
+
+  defp tool_md5(tool) when is_atom(tool) do
+    tool.module_info(:md5)
+  rescue
+    _ -> nil
+  end
 
   defp source_pid(%__MODULE__{tasks: tasks}, plugin) do
     Enum.find_value(tasks, fn

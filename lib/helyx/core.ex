@@ -96,21 +96,33 @@ defmodule Helyx.Core do
          {:ok, native_tools} <- Helyx.Core.Plugins.native_tool_providers(providers),
          {:ok, hooks} <- Helyx.Core.Plugins.hooks(Map.get(table, Helyx.Hook, []), plugin_config),
          :ok <- Helyx.Core.Plugins.tools(Map.get(table, Helyx.Tool, [])) do
-      meta = [
+      initial_plugins = %{
+        base_plugins: plugins,
+        product_plugins: [],
+        product_enabled: true,
+        generation: 0,
         plugins: table,
+        fixed_tools: nil,
+        fixed_concurrent: nil,
         provider_ids: ids,
         provider_ids_by_module: ids_by_mod,
         limit_providers: limited,
         native_tool_providers: native_tools,
-        hooks: hooks,
-        plugin_config: plugin_config,
+        hooks: hooks
+      }
+
+      meta = [
         sessions_dir: opts[:sessions_dir],
         model: opts[:model],
         idle_stop_ms: idle_stop_ms,
         turn_inactivity_ms: turn_inactivity_ms
       ]
 
-      case Supervisor.start_link(__MODULE__, {name, plugins, meta}, name: name) do
+      case Supervisor.start_link(
+             __MODULE__,
+             {name, plugins, initial_plugins, plugin_config, meta},
+             name: name
+           ) do
         {:error, {:shutdown, {:failed_to_start_child, Helyx.Store, reason}}} ->
           {:error, reason}
 
@@ -159,7 +171,7 @@ defmodule Helyx.Core do
   defp providers(_table), do: {:error, {:missing_plugin, Helyx.Provider}}
 
   @impl true
-  def init({name, plugins, meta}) do
+  def init({name, plugins, initial_plugins, plugin_config, meta}) do
     plugin_children =
       for plugin <- plugins, function_exported?(plugin, :child_spec, 1) do
         plugin.child_spec(core: name)
@@ -175,6 +187,8 @@ defmodule Helyx.Core do
     children =
       store_child ++
         [
+          # Owns the atomic ETS plugin tables so Registry restarts preserve runtime product plugins.
+          {Helyx.Core.PluginState, {name, initial_plugins, plugin_config}},
           # Meta lives in the child spec so Registry restarts preserve it.
           {Registry, keys: :unique, name: sessions_registry(name), meta: meta},
           # Before session_supervisor so the feed outlives stopping sessions.
@@ -190,7 +204,7 @@ defmodule Helyx.Core do
   @doc "Fetches the per-Core plugin configuration entry for `key`, or `:error` if unset."
   @spec fetch_plugin_config(name(), atom()) :: {:ok, term()} | :error
   def fetch_plugin_config(name, key) when is_atom(name) and is_atom(key) do
-    Map.fetch(meta!(name, :plugin_config), key)
+    Helyx.Core.PluginState.fetch_plugin_config(name, key)
   end
 
   @doc "Returns the per-Core plugin configuration value for `key`, or `default` if unset."
@@ -202,39 +216,77 @@ defmodule Helyx.Core do
     end
   end
 
+  @doc """
+  Atomically registers or replaces the product plugin set on a running Core and
+  refreshes live sessions without affecting bare plugins or active connections.
+  """
+  @spec set_product_plugins(name(), [module()]) :: :ok | {:error, term()}
+  def set_product_plugins(name, modules) when is_atom(name) do
+    Helyx.Core.PluginState.set_product_plugins(name, modules)
+  end
+
+  @doc """
+  Disables the product plugin set on a running Core (bare plugins remain active)
+  and refreshes live sessions immediately.
+  """
+  @spec disable_product_plugins(name()) :: :ok | {:error, term()}
+  def disable_product_plugins(name) when is_atom(name) do
+    Helyx.Core.PluginState.disable_product_plugins(name)
+  end
+
+  @doc """
+  Re-validates and re-enables the stored product plugin set on a running Core
+  and refreshes live sessions.
+  """
+  @spec enable_product_plugins(name()) :: :ok | {:error, term()}
+  def enable_product_plugins(name) when is_atom(name) do
+    Helyx.Core.PluginState.enable_product_plugins(name)
+  end
+
+  @doc "Returns the registered product plugin modules and whether they are currently enabled."
+  @spec product_plugins(name()) :: %{plugins: [module()], enabled: boolean()}
+  def product_plugins(name) when is_atom(name) do
+    snapshot = Helyx.Core.PluginState.snapshot!(name)
+    %{plugins: snapshot.product_plugins, enabled: snapshot.product_enabled}
+  end
+
   @doc "Returns the plugins registered for an interface, in registration order."
   @spec plugins(name(), module()) :: [module()]
-  def plugins(name, interface), do: Map.get(meta!(name, :plugins), interface, [])
+  def plugins(name, interface),
+    do: Map.get(Helyx.Core.PluginState.snapshot!(name).plugins, interface, [])
 
   @doc false
   @spec provider_ids(name()) :: %{String.t() => module()}
-  def provider_ids(name), do: meta!(name, :provider_ids)
+  def provider_ids(name), do: Helyx.Core.PluginState.snapshot!(name).provider_ids
 
   @doc false
   @spec provider_ids_for(name(), module()) :: [String.t()]
   def provider_ids_for(name, module),
-    do: Map.get(meta!(name, :provider_ids_by_module), module, [])
+    do: Map.get(Helyx.Core.PluginState.snapshot!(name).provider_ids_by_module, module, [])
 
   @doc false
   @spec limit_providers(name()) :: [module()]
-  def limit_providers(name), do: meta!(name, :limit_providers)
+  def limit_providers(name), do: Helyx.Core.PluginState.snapshot!(name).limit_providers
 
   @doc false
   @spec native_tool_providers(name()) :: [module()]
-  def native_tool_providers(name), do: meta!(name, :native_tool_providers)
+  def native_tool_providers(name),
+    do: Helyx.Core.PluginState.snapshot!(name).native_tool_providers
 
   @doc false
   @spec resolve_provider(name(), String.t()) ::
           {:ok, %{module: module(), max_output_tokens?: boolean(), native_tools?: boolean()}}
           | {:error, {:unknown_provider, String.t()}}
   def resolve_provider(name, id) do
-    case Map.fetch(meta!(name, :provider_ids), id) do
+    snapshot = Helyx.Core.PluginState.snapshot!(name)
+
+    case Map.fetch(snapshot.provider_ids, id) do
       {:ok, mod} ->
         {:ok,
          %{
            module: mod,
-           max_output_tokens?: mod in meta!(name, :limit_providers),
-           native_tools?: mod in meta!(name, :native_tool_providers)
+           max_output_tokens?: mod in snapshot.limit_providers,
+           native_tools?: mod in snapshot.native_tool_providers
          }}
 
       :error ->
@@ -244,7 +296,7 @@ defmodule Helyx.Core do
 
   @doc false
   @spec hooks(name()) :: %{Helyx.Hook.point() => [{module(), pos_integer()}]}
-  def hooks(name), do: meta!(name, :hooks)
+  def hooks(name), do: Helyx.Core.PluginState.snapshot!(name).hooks
 
   @doc false
   @spec config(name(), :sessions_dir | :model | :idle_stop_ms | :turn_inactivity_ms) ::

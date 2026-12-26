@@ -141,16 +141,21 @@ defmodule Helyx.Session.Server.Open do
   end
 
   defp start_child(%State{} = state, {tools, concurrent, sources}, start),
-    do: start_child(state, {tools, concurrent, sources, nil}, start)
+    do: start_child(state, {tools, concurrent, sources, nil, []}, start)
 
-  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only}, start) do
+  defp start_child(%State{} = state, {tools, concurrent, sources, only}, start),
+    do: start_child(state, {tools, concurrent, sources, only, []}, start)
+
+  defp start_child(%State{core: core} = state, {tools, concurrent, sources, only, exclude}, start) do
+    explicit = state.plugins.explicit_model_context
+
     plugins = %{
-      model_context:
-        state.plugins.model_context || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
+      model_context: explicit || List.first(Helyx.Core.plugins(core, Helyx.ModelContext)),
+      explicit_model_context: explicit,
       compaction: List.first(Helyx.Core.plugins(core, Helyx.Compaction))
     }
 
-    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only)
+    registry = Helyx.Session.ToolRegistry.new(tools, concurrent, sources, only, exclude)
     session = %{state | plugins: plugins, registry: registry}
 
     DynamicSupervisor.start_child(
@@ -183,7 +188,13 @@ defmodule Helyx.Session.Server.Open do
         after
           0 ->
             Process.demonitor(monitor, [:flush])
-            state = state |> init_runs() |> Sources.start()
+
+            state =
+              state
+              |> Helyx.Session.Server.Calls.refresh_plugins_if_stale()
+              |> init_runs()
+              |> Sources.start()
+
             send(caller, {ref, :ok})
             {:noreply, IdleStop.arm(state)}
         end

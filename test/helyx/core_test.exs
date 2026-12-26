@@ -169,11 +169,16 @@ defmodule Helyx.CoreTest do
     assert Core.plugin_config(core_a, :missing, :fallback) == :fallback
     assert Core.plugin_config(core_a, :explicit_nil, :fallback) == nil
 
-    # Survives Sessions Registry restart; raises while Registry is down.
+    # Survives Sessions Registry restart; raises while PluginState is down.
     registry = Core.sessions_registry(core_a)
     :ok = Supervisor.terminate_child(core_a, registry)
-    assert_raise ArgumentError, fn -> Core.fetch_plugin_config(core_a, :explicit_nil) end
+    assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
     {:ok, _} = Supervisor.restart_child(core_a, registry)
+    assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
+
+    :ok = Supervisor.terminate_child(core_a, Helyx.Core.PluginState)
+    assert_raise ArgumentError, fn -> Core.fetch_plugin_config(core_a, :explicit_nil) end
+    {:ok, _} = Supervisor.restart_child(core_a, Helyx.Core.PluginState)
     assert Core.fetch_plugin_config(core_a, :explicit_nil) == {:ok, nil}
     assert Core.plugin_config(core_a, :hook_limit) == 1_500
 
