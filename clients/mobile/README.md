@@ -82,7 +82,11 @@ The mobile app supports signed JS-only OTA updates via `expo-updates` and `Helyx
 2. **Export and publish a bundle** from the server host:
 
 ```sh
+# Bare shell:
 cd clients/mobile && npx expo export --platform ios --output-dir /tmp/helyx-ios-export
+# Or with a product entry (e.g. Helyx Code):
+cd clients/mobile && HELYX_APP_ENTRY=../../apps/coding_agent/clients/mobile/App.tsx npx expo export --platform ios --output-dir /tmp/helyx-ios-export
+
 helyx mobile publish --version 0.3.1 --runtime-version 0.3.0 --platform ios --export-dir /tmp/helyx-ios-export
 ```
 

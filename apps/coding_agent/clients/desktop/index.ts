@@ -120,8 +120,8 @@ export const codingAgent: Product = {
       within: "base",
       options: () => TREE_OPTIONS,
       initial: (ctx) => ctx.pref<string>("code.worktree"),
-      apply: (values, request) => {
-        if (values.tree !== "worktree" || !request.cwd) return request;
+      apply: (values, request, ctx) => {
+        if (values.tree !== "worktree" || !request.cwd || !projectIsGit(ctx.state, values.project)) return request;
         const base = values.base?.trim();
         const worktree: Record<string, unknown> = { branch: `thread-${Date.now()}` };
         if (base) worktree.base = base;

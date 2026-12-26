@@ -10,7 +10,9 @@ import type { Bridge } from "../../../../../clients/desktop/src/lib/bridge";
 import { invokeError } from "../../../../../clients/desktop/src/lib/invoke";
 import type { DesktopState } from "../../../../../clients/desktop/src/lib/types";
 import { state, thread } from "../../../../../clients/desktop/src/__tests__/fixtures";
-import { clearWorktreeCache, useWorktreeSync, workspaceOf } from "../workspace";
+import { applyStrip, createRegistry } from "../../../../../clients/desktop/src/shell/regions";
+import { codingAgent } from "../index";
+import { clearWorktreeCache, projectIsGit, useWorktreeSync, workspaceOf } from "../workspace";
 
 function Harness({ bridge, snap, onNotify }: { bridge: Bridge; snap: DesktopState; onNotify: () => void }) {
   useWorktreeSync(bridge, snap, onNotify);
@@ -92,7 +94,7 @@ describe("useWorktreeSync", () => {
     });
     expect(workspaceOf(snap2, snap2.threads[0])).toEqual({ cwd: "/c", branch: "feat/x", worktree: false, dirty: 1 });
 
-    // Disconnect and reconnect -> refreshes worktree facts.
+    // Disconnect and reconnect -> refreshes worktree facts, and clears stale facts when a repo becomes non-Git.
     await renderSnap({ ...snap2, server: { kind: "reconnecting" } });
     calls.length = 0;
     await renderSnap({ ...snap2, server: { kind: "connected", remote: null } });
@@ -102,10 +104,19 @@ describe("useWorktreeSync", () => {
       pending.get("/b")!([]);
     });
     await act(async () => {
-      pending.get("/c")!([{ path: "/c", branch: "feat/x", head: "3", dirty: 5, ahead: 0, behind: 0 }]);
+      pending.get("/c")!([]);
       pending.get("/d")!([]);
     });
-    expect(workspaceOf(snap2, snap2.threads[0])?.dirty).toBe(5);
+    expect(workspaceOf(snap2, snap2.threads[0])).toEqual({ cwd: "/c", branch: null, worktree: false, dirty: 0 });
+    expect(projectIsGit(snap2, "/c")).toBe(false);
+    // Non-Git folder omits `worktree` even when `tree: "worktree"` is selected by default.
+    const req = applyStrip(
+      createRegistry([codingAgent]),
+      { state: snap2, values: { project: "/c", base: "", tree: "worktree", interaction: "default", permission: "auto" }, pref: () => "" as never },
+      { prompt: "Hi", model: "kestrel/large-4", effort: null },
+    );
+    expect(req.cwd).toBe("/c");
+    expect(req.extra).toBeUndefined();
   });
 
   it("requires exact paired remote address match and retries busy with bounded backoff without retrying timeout", async () => {

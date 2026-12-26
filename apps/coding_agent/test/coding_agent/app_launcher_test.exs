@@ -76,8 +76,9 @@ defmodule CodingAgent.AppLauncherTest do
 
     assert AppLauncher.run("code", tmp, tmp, server, opts) ==
              {:error,
-              "no helyx-code or helyx-desktop found; build the desktop app with: " <>
-                "cd clients/desktop && npm install && npm run tauri build"}
+              "no helyx-code or helyx-desktop found; build Helyx Code with: " <>
+                "cd clients/desktop && npm install && " <>
+                "HELYX_ENTRY=../../apps/coding_agent/clients/desktop/main.tsx npm run tauri build"}
 
     stderr =
       capture_io(:stderr, fn ->

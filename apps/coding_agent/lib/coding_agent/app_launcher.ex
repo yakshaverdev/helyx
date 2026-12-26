@@ -21,8 +21,9 @@ defmodule CodingAgent.AppLauncher do
   @bundles ["Helyx Code.app/Contents/MacOS/helyx-code", "Helyx.app/Contents/MacOS/helyx-desktop"]
   @applications "/Applications"
   @root Path.expand("../../../..", __DIR__)
-  @hint "no helyx-code or helyx-desktop found; build the desktop app with: " <>
-          "cd clients/desktop && npm install && npm run tauri build"
+  @hint "no helyx-code or helyx-desktop found; build Helyx Code with: " <>
+          "cd clients/desktop && npm install && " <>
+          "HELYX_ENTRY=../../apps/coding_agent/clients/desktop/main.tsx npm run tauri build"
 
   # Detach the app into its own session (or a nohup child without `setsid`) so it outlives `helyx`.
   @detach ~S"""

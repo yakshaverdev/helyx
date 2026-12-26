@@ -204,6 +204,7 @@ export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () 
             tracker.retries.delete(cwd);
             tracker.retryAfter.delete(cwd);
             cache.probed.set(cwd, list.length > 0);
+            if (list.length === 0) cache.byPath.delete(cwd);
             for (const wt of list) {
               cache.byPath.set(wt.path, wt);
               cache.probed.set(wt.path, true);
@@ -228,8 +229,10 @@ export function useWorktreeSync(bridge: Bridge, state: DesktopState, notify: () 
               tracker.timers.add(timer);
             } else {
               tracker.done.add(cwd);
-              if (code === "failed" || code === "not_git") {
+              const message = err instanceof Error ? err.message : "";
+              if (code === "not_git" || (code === "failed" && /not a git repository/i.test(message))) {
                 cache.probed.set(cwd, false);
+                cache.byPath.delete(cwd);
                 tracker.notify();
               }
             }
