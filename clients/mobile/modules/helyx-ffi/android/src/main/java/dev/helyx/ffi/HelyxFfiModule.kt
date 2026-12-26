@@ -2,6 +2,7 @@ package dev.helyx.ffi
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -15,6 +16,7 @@ import uniffi.helyx_client_ffi.Route
 import uniffi.helyx_client_ffi.Tunnel
 import uniffi.helyx_client_ffi.TunnelListener
 import uniffi.helyx_client_ffi.pairingName
+import uniffi.helyx_client_ffi.verifyEd25519
 
 /**
  * Thin Expo module over the UniFFI `Tunnel` of `clients/rust/ffi` (ADR 0018,
@@ -82,6 +84,21 @@ class HelyxFfiModule : Module() {
 
     AsyncFunction("becameActive") { connId: Int ->
       activeTunnel(connId)?.becameActive()
+    }
+
+    Function("hasOtaCodeSigning") {
+      try {
+        val ctx = appContext.reactContext ?: return@Function false
+        val appInfo = ctx.packageManager.getApplicationInfo(ctx.packageName, PackageManager.GET_META_DATA)
+        val cert = appInfo.metaData?.getString("expo.modules.updates.CODE_SIGNING_CERTIFICATE")
+        !cert.isNullOrBlank()
+      } catch (_: Exception) {
+        false
+      }
+    }
+
+    Function("verifyEd25519") { publicKey: String, message: String, signature: String ->
+      verifyEd25519(publicKey, message, signature)
     }
   }
 

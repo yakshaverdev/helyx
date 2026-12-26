@@ -32,6 +32,9 @@ defmodule Helyx.Transport.WebSocket do
   when full); the public listener answers 404 there.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
+  `:mobile_bundle`, a `Helyx.MobileBundle` server, mounts
+  `Helyx.MobileBundle.Plug` on `/ota/manifest` and `/mobile/*` on both
+  listeners and registers `Helyx.MobileBundle.Extension` (`"mobile_ota"`).
   `:extensions` lists `Helyx.Transport.WebSocket.Extension` modules or
   `{module, options}` pairs. The default is `[]`.
 
@@ -125,8 +128,11 @@ defmodule Helyx.Transport.WebSocket do
     with :ok <- if(Keyword.has_key?(opts, :coding), do: {:error, :invalid_options}, else: :ok),
          :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
+         {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle)),
          {:ok, extensions} <-
-           __MODULE__.Extension.index(Keyword.get(opts, :extensions, [])) do
+           __MODULE__.Extension.index(
+             with_mobile_extension(Keyword.get(opts, :extensions, []), mobile)
+           ) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
 
@@ -140,6 +146,7 @@ defmodule Helyx.Transport.WebSocket do
         listener: :loopback,
         pairing: nil,
         push: Keyword.get(opts, :push),
+        mobile: mobile,
         extensions: extensions,
         gate: nil
       }
@@ -412,6 +419,29 @@ defmodule Helyx.Transport.WebSocket do
 
   defp authority?(_authority), do: false
 
+  defp mobile_option(nil), do: {:ok, nil}
+
+  defp mobile_option(server)
+       when is_pid(server) or (is_atom(server) and not is_boolean(server)),
+       do: {:ok, %{server: server}}
+
+  defp mobile_option(_server), do: {:error, :invalid_options}
+
+  defp with_mobile_extension(extensions, nil), do: extensions
+
+  defp with_mobile_extension(extensions, %{server: server}) when is_list(extensions) do
+    already? =
+      Enum.any?(extensions, fn
+        Helyx.MobileBundle.Extension -> true
+        {Helyx.MobileBundle.Extension, _opts} -> true
+        _ -> false
+      end)
+
+    if already?, do: extensions, else: extensions ++ [{Helyx.MobileBundle.Extension, server}]
+  end
+
+  defp with_mobile_extension(extensions, _mobile), do: extensions
+
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
   defp loopback?(_ip), do: false
@@ -419,8 +449,11 @@ defmodule Helyx.Transport.WebSocket do
   @impl Plug
   def init(config), do: config
 
-  # Public listener never serves webhooks or `/mcp`.
   @impl Plug
+  def call(%Plug.Conn{path_info: ["ota", "manifest"]} = conn, config), do: mobile(conn, config)
+  def call(%Plug.Conn{path_info: ["mobile" | _]} = conn, config), do: mobile(conn, config)
+
+  # Public listener never serves webhooks or `/mcp`.
   def call(conn, %{listener: :public} = config) do
     if webhook_path?(conn) or conn.path_info == ["mcp"] do
       conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
@@ -438,6 +471,11 @@ defmodule Helyx.Transport.WebSocket do
       websocket(conn, config)
     end
   end
+
+  defp mobile(conn, %{mobile: nil}),
+    do: conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
+
+  defp mobile(conn, %{mobile: mobile}), do: Helyx.MobileBundle.Plug.call(conn, mobile)
 
   defp mcp(conn, config) do
     case Helyx.Transport.WebSocket.Gate.enter(config.gate, :mcp) do

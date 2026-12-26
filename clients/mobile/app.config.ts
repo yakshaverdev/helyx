@@ -1,7 +1,16 @@
 import type { ExpoConfig } from "expo/config";
 import pkg from "./package.json";
 
-const easProjectId = process.env.EAS_PROJECT_ID;
+// The Helyx Code companion. expo-updates marks a downloaded bundle ready in
+// SQLite before JS runs, so only enable OTA when both HELYX_UPDATES_URL (HTTPS
+// with a CA-trusted cert) and HELYX_UPDATES_CODE_SIGNING_CERT (local file path
+// to the build-pinned PEM certificate file for native pre-commit manifest
+// verification) are configured.
+const updatesUrl = process.env.HELYX_UPDATES_URL;
+const updatesCodeSigningCert = process.env.HELYX_UPDATES_CODE_SIGNING_CERT;
+const updatesCodeSigningKeyId = process.env.HELYX_UPDATES_CODE_SIGNING_KEYID ?? "main";
+const updatesEnabled = Boolean(updatesUrl && updatesCodeSigningCert);
+const easProjectId = process.env.EAS_PROJECT_ID ?? process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
 
 const config: ExpoConfig = {
   name: "Helyx Code",
@@ -12,6 +21,22 @@ const config: ExpoConfig = {
   icon: "./assets/icon.png",
   userInterfaceStyle: "automatic",
   backgroundColor: "#fdfcfc",
+  runtimeVersion: { policy: "appVersion" },
+  updates: {
+    url: updatesUrl ?? "https://helyx.local/ota/manifest",
+    enabled: updatesEnabled,
+    checkAutomatically: "NEVER",
+    fallbackToCacheTimeout: 0,
+    ...(updatesEnabled
+      ? {
+          codeSigningCertificate: updatesCodeSigningCert,
+          codeSigningMetadata: {
+            keyid: updatesCodeSigningKeyId,
+            alg: "rsa-v1_5-sha256" as const,
+          },
+        }
+      : {}),
+  },
   ...(easProjectId ? { extra: { eas: { projectId: easProjectId } } } : {}),
   ios: {
     bundleIdentifier: "dev.helyx.mobile",
@@ -39,6 +64,7 @@ const config: ExpoConfig = {
     ["expo-splash-screen", { backgroundColor: "#83e4c4", image: "./assets/adaptive-icon.png", resizeMode: "contain" }],
     "expo-secure-store",
     "expo-font",
+    "expo-updates",
     "expo-notifications",
     ["expo-camera", { cameraPermission: "Helyx Code uses the camera to scan the pairing code of your server.", microphonePermission: false, recordAudioAndroid: false }],
   ],

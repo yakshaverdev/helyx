@@ -122,6 +122,78 @@ defmodule CodingAgent.ServeTest do
                [:stop_transport, :stop_aux, :stop_hub, :stop_core, :remove, :release]
   end
 
+  test "serve runs mobile OTA bundle service and CLI publish reports conflict/size errors cleanly",
+       %{tmp_dir: dir, sessions: sessions, server_file: file} do
+    {task, %{"port" => port, "token" => token}} = start_serve(file)
+    socket = WireClient.open(port, token)
+
+    bundle_file = Path.join(dir, "app.hbc")
+    File.write!(bundle_file, "hermes-serve-test-bundle")
+
+    pub_out =
+      capture_io(fn ->
+        assert :ok ==
+                 CodingAgent.CLI.Mobile.run(
+                   [
+                     "publish",
+                     "--version",
+                     "0.3.1",
+                     "--runtime-version",
+                     "0.3.0",
+                     "--platform",
+                     "ios",
+                     "--bundle",
+                     bundle_file
+                   ],
+                   sessions
+                 )
+      end)
+
+    assert pub_out =~ "published mobile bundle 0.3.1 (ios)"
+
+    assert %{"version" => "0.3.1", "platform" => "ios"} =
+             req!(socket, "mobile.manifest", %{"platform" => "ios"})
+
+    assert {:error, "a mobile bundle with that version already exists"} ==
+             CodingAgent.CLI.Mobile.run(
+               [
+                 "publish",
+                 "--version",
+                 "0.3.1",
+                 "--runtime-version",
+                 "0.3.0",
+                 "--platform",
+                 "ios",
+                 "--bundle",
+                 bundle_file
+               ],
+               sessions
+             )
+
+    # Oversized bundle returns too_large through CodingAgent.Wire (not :broken).
+    big_file = Path.join(dir, "huge.hbc")
+    File.write!(big_file, :binary.copy(<<0>>, 16 * 1024 * 1024 + 1))
+
+    assert {:error, "the mobile bundle exceeds the server size limit"} ==
+             CodingAgent.CLI.Mobile.run(
+               [
+                 "publish",
+                 "--version",
+                 "0.3.2",
+                 "--runtime-version",
+                 "0.3.0",
+                 "--platform",
+                 "ios",
+                 "--bundle",
+                 big_file
+               ],
+               sessions
+             )
+
+    assert {0, _out, err} = stop(task)
+    assert err =~ "expo_signing.pem"
+  end
+
   test "serve runs push and notify hook without mutating :notify_hook",
        %{tmp_dir: dir, sessions: sessions, server_file: file} do
     hook_env = [url: "https://example.test/hook"]

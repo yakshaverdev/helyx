@@ -1,7 +1,9 @@
 //! Integration tests for the thin UniFFI transport tunnel (`helyx-client-ffi`).
 
 use helyx_client_core::json::{Json, decode};
-use helyx_client_ffi::{NetError, PairingStorage, Route, Tunnel, TunnelListener, pairing_name};
+use helyx_client_ffi::{
+    NetError, PairingStorage, Route, Tunnel, TunnelListener, pairing_name, verify_ed25519,
+};
 use helyx_client_net::stub;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -93,6 +95,16 @@ fn validates_inputs_and_pairing_name() {
         "phone"
     );
     assert!(pairing_name("helyx-pair:2:bad".into()).is_err());
+
+    // Ed25519 verification matches base64url (no padding) keys/signatures from Helyx.MobileBundle
+    // (vector computed via Elixir `:crypto.sign(:eddsa, :none, msg, [priv, :ed25519])` for seed `[7; 32]`).
+    let msg = "0.3.1|0.3.0|ios|".to_owned() + &"ab".repeat(32);
+    let pk_url = "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw";
+    let sig_url =
+        "iq7fwe9yglGRz0ghvGv1cwK9jTWHZxE6bJMratFF6CWIaKXBVpPsocvl1j95ABc-o1QDrcbLhxLpUC_1OFNyDQ";
+    assert!(verify_ed25519(pk_url.into(), msg.clone(), sig_url.into()));
+    assert!(!verify_ed25519(pk_url.into(), msg + "x", sig_url.into()));
+    assert!(!verify_ed25519("bad".into(), "msg".into(), "bad".into()));
 }
 
 #[test]

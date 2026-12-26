@@ -4,7 +4,7 @@
 //! no `Debug` form, log, or error text: `Key` shows no byte of them.
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use std::sync::Arc;
@@ -77,7 +77,17 @@ impl std::fmt::Debug for Key {
 /// Whether `signature` is the signature of `text` with `public_key`, both as
 /// the base64 that a `hello` carries. A peer checks a signature with it.
 pub fn verify(public_key: &str, text: &[u8], signature: &str) -> bool {
-    let (Ok(key), Ok(signature)) = (STANDARD.decode(public_key), STANDARD.decode(signature)) else {
+    verify_with(&STANDARD, public_key, text, signature)
+}
+
+/// Whether `signature` is the signature of `text` with `public_key`, both as
+/// URL-safe base64 without padding (used by signed mobile OTA manifests).
+pub fn verify_url_safe(public_key: &str, text: &[u8], signature: &str) -> bool {
+    verify_with(&URL_SAFE_NO_PAD, public_key, text, signature)
+}
+
+fn verify_with(engine: &impl Engine, public_key: &str, text: &[u8], signature: &str) -> bool {
+    let (Ok(key), Ok(signature)) = (engine.decode(public_key), engine.decode(signature)) else {
         return false;
     };
     if key.len() != PUBLIC_KEY_BYTES || signature.len() != SIGNATURE_BYTES {

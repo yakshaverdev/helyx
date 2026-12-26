@@ -8,6 +8,7 @@ defmodule CodingAgent.CLI do
   helyx --list [--all] [directory]
   helyx serve [--host ip] [--port n] [--public host:port] [--model provider/model]
   helyx pair --client name
+  helyx mobile publish --version ver --runtime-version rt --platform ios|android|all (--bundle file | --export-dir dir)
   helyx --version | --help
   """
 
@@ -33,6 +34,7 @@ defmodule CodingAgent.CLI do
   """
 
   alias CodingAgent.AppLauncher
+  alias CodingAgent.CLI.Mobile
   alias CodingAgent.CLI.Pair
   alias CodingAgent.Lease
   alias CodingAgent.Print
@@ -172,6 +174,9 @@ defmodule CodingAgent.CLI do
   end
 
   defp command_path(env), do: env["PATH"]
+
+  defp start(["mobile" | rest], _release_version, _launcher, _server_log, _halt),
+    do: Mobile.run(rest, sessions_dir())
 
   defp start(argv, release_version, launcher, server_log, halt) do
     {command, argv} = split_command(argv)

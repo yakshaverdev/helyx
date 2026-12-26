@@ -73,7 +73,21 @@ To pair, run `helyx pair --client phone` on the server. Then scan its code, past
 
 ## Push notifications
 
-The app requests notification permission after it connects. Push registration requires `EAS_PROJECT_ID` at build time plus platform credentials.
+The app requests notification permission after it connects. Push registration requires `EAS_PROJECT_ID` (and `EXPO_PUBLIC_EAS_PROJECT_ID` for OTA launches) at build time plus platform credentials.
+
+## Over-the-air (OTA) updates
+
+The mobile app supports signed JS-only OTA updates via `expo-updates` and `Helyx.MobileBundle`:
+
+1. **Generate an RSA code-signing keypair** and place the private PEM at `<sessions_dir>/mobile_bundles/expo_signing.pem` (`0600`) on the server, and pass the public certificate path at native build time via `HELYX_UPDATES_CODE_SIGNING_CERT` alongside a CA-trusted HTTPS `HELYX_UPDATES_URL` (for example `https://<host>/ota/manifest` behind `tailscale serve`).
+2. **Export and publish a bundle** from the server host:
+
+```sh
+cd clients/mobile && npx expo export --platform ios --output-dir /tmp/helyx-ios-export
+helyx mobile publish --version 0.3.1 --runtime-version 0.3.0 --platform ios --export-dir /tmp/helyx-ios-export
+```
+
+OTA bundles ship JS-only changes (new fonts, images, or native modules require a native build). Each server keeps one active OTA bundle across platforms (publishing an Android bundle replaces an active iOS bundle). After two consecutive launches that fail to stay healthy for 30 seconds, the app boots into safe mode (bare shell without product modules) with one-tap rollback and automatic server rollback.
 
 ## Limits of this slice
 
