@@ -307,40 +307,12 @@ export interface WireProvider {
   reason: ProviderReason | null;
 }
 
-export interface StartedWorktree {
-  path: string;
-  branch: string;
-}
-
 export interface SearchHit {
   id: string;
   cwd: string | null;
   model: string;
   mtime: number;
   snippet: string;
-}
-
-export interface WireWorktree {
-  path: string;
-  branch: string | null;
-  head: string | null;
-  dirty: number;
-  ahead: number | null;
-  behind: number | null;
-}
-
-export interface WireGitFile {
-  path: string;
-  status: "added" | "modified" | "deleted" | "untracked";
-  added: number | null;
-  removed: number | null;
-}
-
-export interface WireCheckpoint {
-  turn_id: string;
-  ref_name: string;
-  sha: string;
-  created_at: number;
 }
 
 export interface WirePairedPeer {
@@ -352,15 +324,7 @@ export interface WirePairedPeer {
 
 export type WireReply =
   | { kind: "subscribe"; sub: string; subscribed: Subscribed }
-  | { kind: "session"; session: string }
-  | { kind: "worktree_session"; session: string; worktree: StartedWorktree }
-  | { kind: "worktrees"; worktrees: WireWorktree[] }
-  | { kind: "git_diff"; diff: string; truncated: boolean; files: WireGitFile[] }
-  | { kind: "git_commit"; sha: string }
-  | { kind: "git_push"; output: string }
-  | { kind: "checkpoints_list"; checkpoints: WireCheckpoint[] }
-  | { kind: "checkpoints_diff"; diff: string; truncated: boolean }
-  | { kind: "checkpoints_restore"; turn_id: string }
+  | { kind: "session"; session: string; extra?: JsonObject }
   | { kind: "sessions_search"; items: SearchHit[] }
   | { kind: "aside"; text: string }
   | { kind: "handoff"; prompt: string; source_session: string }

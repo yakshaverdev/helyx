@@ -11,7 +11,8 @@ import { modelCatalog, pickerView, providerEntries, type ModelEntry } from "../l
 import { noticesOf } from "../lib/notify";
 import type { DesktopState, Provider, Thread } from "../lib/types";
 import { contextUse, sessionUse, weekUse } from "../lib/usage";
-import { codingAgent } from "../products/coding_agent";
+import { codingAgent } from "../../../../apps/coding_agent/clients/desktop";
+import { seedWorktrees } from "../../../../apps/coding_agent/clients/desktop/workspace";
 import { BrandMark } from "../shell/BrandMark";
 import { Composer } from "../shell/Composer";
 import { ModeTrigger, TargetStrip } from "../shell/ContextStrip";
@@ -39,14 +40,22 @@ const noop = () => {};
 
 const PROJECTS = [{ id: "/code/helyx", name: "helyx" }, { id: "/code/ledger-api", name: "ledger-api" }];
 const THREADS = [
-  thread({ session: "ask", title: "Fix the race", project: "/code/helyx", status: "waiting" }),
-  thread({ session: "wt", title: "Wire checkpoints", project: "/code/helyx", status: "running" }),
-  thread({ session: "main", title: "Callback retries", project: "/code/ledger-api", inbox: { unread: true } }),
+  thread({ session: "ask", title: "Fix the race", project: "/code/helyx", cwd: "/code/helyx/.worktrees/race", status: "waiting" }),
+  thread({ session: "wt", title: "Wire checkpoints", project: "/code/helyx", cwd: "/code/helyx/.worktrees/checkpoints", status: "running" }),
+  thread({ session: "main", title: "Callback retries", project: "/code/ledger-api", cwd: "/code/ledger-api", inbox: { unread: true } }),
 ];
-const STATE = state(
-  { projects: PROJECTS, threads: THREADS },
-  { ask: { worktree: true, branch: "wt/race" }, wt: { worktree: true, branch: "wt/checkpoints", dirty: 2 }, main: { worktree: false, branch: "main" } },
-);
+const SEED_WORKTREES = [
+  { path: "/code/helyx", branch: "main", head: "a0", dirty: 0, ahead: 0, behind: 0 },
+  { path: "/code/helyx/.worktrees/race", branch: "wt/race", head: "a1", dirty: 0, ahead: 0, behind: 0 },
+  { path: "/code/helyx/.worktrees/checkpoints", branch: "wt/checkpoints", head: "a2", dirty: 2, ahead: 0, behind: 0 },
+  { path: "/code/ledger-api", branch: "main", head: "b1", dirty: 0, ahead: 0, behind: 0 },
+];
+seedWorktrees(SEED_WORKTREES);
+const STATE = state({
+  projects: PROJECTS,
+  folders: { "/code/helyx": "/code/helyx", "/code/ledger-api": "/code/ledger-api" },
+  threads: THREADS,
+});
 
 const KESTREL: Provider = {
   id: "kestrel", name: "Kestrel", harness: true, available: true, billing: "Subscription", models: ["large-4", "small-4"],
@@ -114,7 +123,10 @@ const frame = (products: Product[], snapshot: DesktopState, hash = "", matching:
   return render(<Frame bridge={createMockBridge()} products={products} state={snapshot} receivedAt={NOW * 1000} menu={{ current: noop }} onState={noop} />);
 };
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  seedWorktrees(SEED_WORKTREES);
+});
 
 describe("the bare shell", () => {
   it("omits product chrome from target strip, inspector rail, titlebar, settings, and model popover foot", () => {
@@ -387,10 +399,13 @@ describe("the Inspector rail", () => {
 
 describe("the stage", () => {
   const EMPTY = state({ providers: [KESTREL] });
-  const OPEN = state(
-    { providers: [KESTREL], projects: PROJECTS, threads: THREADS, followed: view([], { session: "wt", usage: { context_tokens: 152_000, context_window: 400_000 }, modes: { interaction: "plan", permission: "full_access" }, effort: "High" }) },
-    { wt: { worktree: true, branch: "wt/checkpoints" } },
-  );
+  const OPEN = state({
+    providers: [KESTREL],
+    projects: PROJECTS,
+    folders: { "/code/helyx": "/code/helyx", "/code/ledger-api": "/code/ledger-api" },
+    threads: THREADS,
+    followed: view([], { session: "wt", usage: { context_tokens: 152_000, context_window: 400_000 }, modes: { interaction: "plan", permission: "full_access" }, effort: "High" }),
+  });
 
   it("renders the coding-product new-thread hero, composer target strip, empty sidebar, and no inspector", () => {
     const empty = frame([codingAgent], EMPTY);
@@ -471,13 +486,13 @@ describe("Settings", () => {
 
   it("configures Appearance controls, stepper bounds, ThemePreviews, font/size helpers, and theme CSS tokens", () => {
     const page = shellSettings(settingsInput).flatMap((g) => g.pages).find((p) => p.id === "appearance")!;
-    expect(page.rows.map((r) => r.title)).toEqual(["Theme", "Accent", "Code font", "Code font size", "Text size", "Motion"]);
+    expect(page.rows.map((r) => r.title)).toEqual(["Theme", "Accent", "Monospace font", "Monospace font size", "Text size", "Motion"]);
     expect(page.rows[0]).toMatchObject({ slot: "themePreviews", control: { kind: "segmented", key: "appearance.theme", default: "system", options: [{ label: "Light" }, { label: "Dark" }, { label: "System" }] } });
     expect(page.rows[2].control).toMatchObject({ kind: "select", key: "appearance.codeFont", default: "commit" });
     expect(page.rows[3].control).toEqual({ kind: "stepper", key: "appearance.codeSize", default: 12, min: 10, max: 16, unit: "px" });
 
     const rendered = settings(CODE, "appearance", { "appearance.theme": "dark", "appearance.codeSize": 14 });
-    inOrder(rendered, ["<h2>Appearance</h2>", ">Light</button>", ">Dark</button>", ">System</button>", 'class="tp-pair"', 'class="tp t-light"', 'class="tp t-dark"', "Code font", "Commit Mono", "Code font size", 'class="stepper"', "14 px"]);
+    inOrder(rendered, ["<h2>Appearance</h2>", ">Light</button>", ">Dark</button>", ">System</button>", 'class="tp-pair"', 'class="tp t-light"', 'class="tp t-dark"', "Monospace font", "Commit Mono", "Monospace font size", 'class="stepper"', "14 px"]);
     hasAll(rendered, ['<button type="button" aria-pressed="true">Dark</button>', 'aria-label="Smaller"', 'aria-label="Larger"']);
     expect(settings(CODE, "appearance", { "appearance.codeSize": 10 })).toMatch(/aria-label="Smaller"[^>]*disabled=""/);
     expect(settings(CODE, "appearance", { "appearance.codeSize": 16 })).toMatch(/aria-label="Larger"[^>]*disabled=""/);
@@ -637,7 +652,13 @@ describe("the shell sources", () => {
     }
     expect(readFileSync(join(dir, "..", "lib", "turns.ts"), "utf8"), "lib/turns.ts").not.toMatch(/checkpoint/i);
     const walk = (at: string): string[] => readdirSync(at).flatMap((f) => (statSync(join(at, f)).isDirectory() ? (f === "__tests__" ? [] : walk(join(at, f))) : [join(at, f)]));
-    for (const file of walk(join(dir, ".."))) expect(readFileSync(file, "utf8"), file).not.toMatch(/plugins?\s*(&|&amp;|and)\s*skills?/i);
+    for (const file of walk(join(dir, ".."))) {
+      const content = readFileSync(file, "utf8");
+      expect(content, file).not.toMatch(/plugins?\s*(&|&amp;|and)\s*skills?/i);
+      if (/\.(ts|tsx)$/.test(file)) {
+        expect(content, `${file} coding product leaks`).not.toMatch(/\b(worktree|worktrees|checkpoint|checkpoints|gitDiff|gitCommit|gitPush|coding_agent|Helyx Code)\b/i);
+      }
+    }
   });
 
   it("enforces version 2 CSS tokens, layout sizes, and no-blur rule", () => {

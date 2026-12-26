@@ -2,7 +2,7 @@ defmodule Helyx.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/yakshaverdev/helyx"
-  @project_order [".", "plugins/bundled", "apps/coding_agent"]
+  @project_order [".", "plugins/bundled"]
 
   def project do
     [
@@ -366,7 +366,7 @@ defmodule Helyx.MixProject do
   defp apply_file_rule("docs/features/wire-protocol.md", plan) do
     plan
     |> add_test("plugins/bundled")
-    |> add_targeted("apps/coding_agent", "test/coding_agent/hub/refusal_test.exs")
+    |> add_compile(discovered_apps())
   end
 
   defp apply_file_rule(".credo.exs", plan), do: %{plan | credo: :all}
@@ -379,22 +379,17 @@ defmodule Helyx.MixProject do
   defp apply_segments([first | _], _file, plan) when first in ["mix.exs", "mix.lock", "lib"] do
     plan
     |> add_test(".")
-    |> add_compile(["plugins/bundled", "apps/coding_agent"])
+    |> add_compile(["plugins/bundled" | discovered_apps()])
   end
 
   defp apply_segments(["test", "support", "shared" | _], _file, plan) do
     plan
     |> add_test(".")
-    |> add_compile(["plugins/bundled", "apps/coding_agent"])
+    |> add_compile(["plugins/bundled" | discovered_apps()])
   end
 
   defp apply_segments(["test", "fixtures", "wire" | _], _file, plan) do
-    plan
-    |> add_test("plugins/bundled")
-    |> add_targeted(
-      "apps/coding_agent",
-      "test/coding_agent/transport/web_socket_fixtures_test.exs"
-    )
+    add_test(plan, "plugins/bundled")
   end
 
   defp apply_segments(["test" | _], file, plan) do
@@ -407,7 +402,7 @@ defmodule Helyx.MixProject do
        when seg in ["mix.exs", "mix.lock", "lib", "priv", "c_src"] do
     plan
     |> add_test("plugins/bundled")
-    |> add_compile(["apps/coding_agent"])
+    |> add_compile(discovered_apps())
     |> maybe_add_integration_for_lib("plugins/bundled", file)
   end
 
@@ -415,7 +410,7 @@ defmodule Helyx.MixProject do
        when name in ["wire_client.ex", "wire_fixtures.ex"] do
     plan
     |> add_test("plugins/bundled")
-    |> add_compile(["apps/coding_agent"])
+    |> add_compile(discovered_apps())
   end
 
   defp apply_segments(["plugins", "bundled", "test" | rest], _file, plan) do
@@ -424,17 +419,21 @@ defmodule Helyx.MixProject do
     |> maybe_add_integration_test("plugins/bundled", Path.join(["test" | rest]))
   end
 
-  defp apply_segments(["apps", "coding_agent", seg | _], file, plan)
+  defp apply_segments(["apps", app, seg | _], file, plan)
        when seg in ["mix.exs", "mix.lock", "lib", "dev", "c_src"] do
+    dir = Path.join("apps", app)
+
     plan
-    |> add_test("apps/coding_agent")
-    |> maybe_add_integration_for_lib("apps/coding_agent", file)
+    |> add_test(dir)
+    |> maybe_add_integration_for_lib(dir, file)
   end
 
-  defp apply_segments(["apps", "coding_agent", "test" | rest], _file, plan) do
+  defp apply_segments(["apps", app, "test" | rest], _file, plan) do
+    dir = Path.join("apps", app)
+
     plan
-    |> add_test("apps/coding_agent")
-    |> maybe_add_integration_test("apps/coding_agent", Path.join(["test" | rest]))
+    |> add_test(dir)
+    |> maybe_add_integration_test(dir, Path.join(["test" | rest]))
   end
 
   defp apply_segments(_segments, _file, plan), do: plan
@@ -450,29 +449,12 @@ defmodule Helyx.MixProject do
     %{plan | compile_projects: MapSet.union(plan.compile_projects, MapSet.new(existing))}
   end
 
-  defp add_targeted(plan, dir, rel_test) do
-    if project_exists?(dir) do
-      updated =
-        Map.update(plan.targeted_tests, dir, [rel_test], fn list ->
-          Enum.uniq(list ++ [rel_test])
-        end)
-
-      %{plan | targeted_tests: updated}
-    else
-      plan
-    end
-  end
-
   # When subprocess/toolchain production code changes, include its matching
   # `:integration` test file(s) so edits to sandbox/worktree/checkpoint/MCP/
   # install code are verified locally too.
   @integration_lib_map [
     {"plugins/bundled/lib/helyx/sandbox", "plugins/bundled", ["test/helyx/sandbox_test.exs"]},
     {"plugins/bundled/lib/helyx/worktree", "plugins/bundled", ["test/helyx/worktree_test.exs"]},
-    {"plugins/bundled/lib/helyx/checkpoint", "plugins/bundled",
-     ["test/helyx/checkpoint_test.exs", "test/helyx/hook/checkpoint_test.exs"]},
-    {"plugins/bundled/lib/helyx/hook/checkpoint", "plugins/bundled",
-     ["test/helyx/hook/checkpoint_test.exs"]},
     {"plugins/bundled/lib/helyx/tool/mcp", "plugins/bundled",
      ["test/helyx/tool/mcp/call_test.exs", "test/helyx/tool/mcp/start_test.exs"]},
     {"plugins/bundled/lib/helyx/tool/bash", "plugins/bundled",
@@ -481,6 +463,10 @@ defmodule Helyx.MixProject do
      ["test/helyx/tool/vm_kill_test.exs"]},
     {"plugins/bundled/c_src/helyx_watchdog.c", "plugins/bundled",
      ["test/helyx/tool/vm_kill_test.exs"]},
+    {"apps/coding_agent/lib/coding_agent/checkpoint", "apps/coding_agent",
+     ["test/coding_agent/checkpoint_test.exs", "test/coding_agent/hook/checkpoint_test.exs"]},
+    {"apps/coding_agent/lib/coding_agent/hook/checkpoint", "apps/coding_agent",
+     ["test/coding_agent/hook/checkpoint_test.exs"]},
     {"apps/coding_agent/lib/coding_agent/wire_ops", "apps/coding_agent",
      [
        "test/coding_agent/wire_ops_test.exs",
@@ -574,6 +560,19 @@ defmodule Helyx.MixProject do
   defp project_exists?(dir), do: File.regular?(Path.join([__DIR__, dir, "mix.exs"]))
 
   defp all_projects, do: projects(__DIR__)
+
+  defp discovered_apps(root \\ __DIR__) do
+    apps_dir = Path.join(root, "apps")
+
+    if File.dir?(apps_dir) do
+      for name <- Enum.sort(File.ls!(apps_dir)),
+          dir = Path.join(apps_dir, name),
+          File.regular?(Path.join(dir, "mix.exs")),
+          do: Path.relative_to(dir, root)
+    else
+      []
+    end
+  end
 
   @doc false
   def projects(root \\ __DIR__) do

@@ -205,8 +205,8 @@ describe("WireClient", () => {
       tunnel.emitFrames([{ type: "res", id: "0", ok: true, result: { late: true } }]);
       expect(tunnel.broken).toEqual([]);
 
-      // Extension op invalid error code degrades to "failed" without breaking connection.
-      const extPromise = client.request("git.diff", { cwd: "/repo", scope: "uncommitted" });
+      // Extension/custom op invalid error code degrades to "failed" without breaking connection.
+      const extPromise = client.customRequest("acme.diff", { cwd: "/repo", scope: "uncommitted" });
       const [extReq] = tunnel.drainSentJson();
       tunnel.emitFrames([
         { type: "res", id: extReq.id, ok: false, error: { code: "bad:code with space", text: "oops" } },

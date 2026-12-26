@@ -25,7 +25,6 @@ import {
   type WireMessage,
   type WireProvider,
   type WireReply as ProtocolReply,
-  type WireWorktree,
 } from "../../../shared/wire";
 import type {
   Ask,
@@ -33,12 +32,10 @@ import type {
   Block,
   BlockView,
   DiffHunk,
-  DiffScope,
   FormOption,
   FormQuestion,
   InteractionMode,
   Message,
-  NewWorktree,
   OrganizeAction,
   Outcome,
   PermissionMode,
@@ -52,7 +49,6 @@ import type {
   Snapshot,
   StartRequest,
   WireReply,
-  Worktree,
 } from "./types";
 import { EMPTY_SNAPSHOT } from "./types";
 
@@ -109,9 +105,9 @@ export interface Bridge {
   startSessionWith(
     cwd: string | null,
     model: string | null,
-    worktree: NewWorktree | null,
     permission: PermissionMode,
     effort: string | null,
+    extra?: { [key: string]: unknown },
   ): Promise<number>;
   resumeSession(id: string): Promise<number>;
   resumeFolder(cwd: string): Promise<number>;
@@ -127,17 +123,9 @@ export interface Bridge {
   answer(session: string, askId: string, answer: AskAnswer): Promise<number>;
   organizeSession(session: string, action: OrganizeAction): Promise<number>;
   listProviders(): Promise<number>;
-  listWorktrees(cwd: string): Promise<void>;
-  removeWorktree(path: string, force: boolean): Promise<number>;
-  gitDiff(cwd: string, scope: DiffScope, base: string | null): Promise<number>;
-  gitCommit(cwd: string, message: string, paths: string[] | null): Promise<number>;
-  gitPush(cwd: string): Promise<number>;
   searchSessions(query: string, cwd: string | null, limit: number | null): Promise<number>;
   aside(session: string, text: string, model: string | null): Promise<number>;
   handoff(session: string, goal: string | null, model: string | null): Promise<number>;
-  checkpointsList(session: string): Promise<number>;
-  checkpointsDiff(session: string, from: string, to: string | null): Promise<number>;
-  checkpointsRestore(session: string, turnId: string): Promise<number>;
   pushRegister(device: string, token: string, platform: string): Promise<number>;
   pushUnregister(device: string): Promise<number>;
   /**
@@ -155,9 +143,9 @@ export function startSessionFrom(bridge: Bridge, request: StartRequest): Promise
   return bridge.startSessionWith(
     request.cwd,
     request.model,
-    request.worktree ?? null,
     request.permission ?? "supervised",
     request.effort,
+    request.extra,
   );
 }
 
@@ -483,46 +471,14 @@ function mapProvider(p: WireProvider): Provider {
   };
 }
 
-function mapWorktree(w: WireWorktree): Worktree {
-  return {
-    path: w.path,
-    branch: w.branch,
-    head: w.head,
-    dirty: w.dirty,
-    ahead: w.ahead,
-    behind: w.behind,
-  };
-}
-
 function mapProtocolReply(send: number, op: string, reply: ProtocolReply): WireReply | null {
   switch (reply.kind) {
-    case "git_diff":
-      return { type: "gitDiff", send, diff: reply.diff, truncated: reply.truncated, files: reply.files };
-    case "git_commit":
-      return { type: "gitCommit", sha: reply.sha };
-    case "git_push":
-      return { type: "gitPush", output: reply.output };
     case "aside":
       return { type: "aside", text: reply.text };
     case "handoff":
       return { type: "handoff", prompt: reply.prompt, sourceSession: reply.source_session };
     case "sessions_search":
       return { type: "sessionsSearch", hits: reply.items };
-    case "checkpoints_list":
-      return {
-        type: "checkpointsList",
-        send,
-        checkpoints: reply.checkpoints.map((c) => ({
-          turnId: c.turn_id,
-          refName: c.ref_name,
-          sha: c.sha,
-          createdAt: c.created_at,
-        })),
-      };
-    case "checkpoints_diff":
-      return { type: "checkpointsDiff", send, diff: reply.diff, truncated: reply.truncated };
-    case "checkpoints_restore":
-      return { type: "checkpointsRestore", turnId: reply.turn_id };
     case "custom":
       return { type: "custom", send, op, json: JSON.stringify(reply.result) };
     default:
@@ -555,7 +511,6 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
   let live: WireLiveSession[] = [];
   let saved: SavedSession[] = [];
   let savedNext: string | null = null;
-  const worktrees = new Map<string, Worktree>();
   let requests: RequestLine[] = [];
   let pendingOutcomes: Outcome[] = [];
   let pendingReplies: WireReply[] = [];
@@ -580,7 +535,6 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
     live = [];
     saved = [];
     savedNext = null;
-    worktrees.clear();
     requests = [];
     pendingOutcomes = [];
     pendingReplies = [];
@@ -663,7 +617,6 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
       outcomes,
       session: fold && fold.instance_id !== null ? mapSessionState(fold) : null,
       providers,
-      worktrees: [...worktrees.values()],
       replies,
     };
   }
@@ -873,12 +826,10 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
         deliver(() => {
           if (activeConnId !== connId) return;
           updateRequestLine(send, { type: "ok" });
-          if (reply.kind === "session" || reply.kind === "worktree_session") {
+          if (reply.kind === "session") {
             followInternal(reply.session);
           } else if (reply.kind === "providers") {
             providers = reply.providers.filter((p) => p.id !== HIDDEN_PROVIDER).map(mapProvider);
-          } else if (reply.kind === "worktrees") {
-            for (const wt of reply.worktrees) worktrees.set(wt.path, mapWorktree(wt));
           } else if (op === "stop" && !hasRecords && client) {
             void fetchLiveFallback(connId, client.getSnapshot().epoch);
           } else {
@@ -971,18 +922,16 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
       return dispatchKnown("start", params, cwd ?? "start");
     },
 
-    startSessionWith: async (cwd, model, worktree, permission, effort) => {
+    startSessionWith: async (cwd, model, permission, effort, extra) => {
       const params: JsonObject = { permission_mode: mapPermissionWire(permission) };
       if (cwd?.trim()) params.cwd = cwd;
       if (model) params.model = model;
-      if (worktree) {
-        if (!params.cwd) throw new Error("a worktree needs a folder");
-        const wt: JsonObject = { branch: requireNonEmpty(worktree.branch, "branch") };
-        if (worktree.base?.trim()) wt.base = worktree.base.trim();
-        if (worktree.startFromOrigin) wt.start_from_origin = true;
-        params.worktree = wt;
-      }
       if (effort) params.effort = effort;
+      if (extra) {
+        for (const [k, v] of Object.entries(extra)) {
+          if (v !== undefined && !(k in params)) params[k] = v as JsonObject[string];
+        }
+      }
       return dispatchKnown("start", params, model ?? "start");
     },
 
@@ -1056,28 +1005,6 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
       return dispatchKnown("session.organize", params, action.type);
     },
     listProviders: async () => dispatchKnown("providers.list", {}, "providers"),
-    listWorktrees: async (cwd) => {
-      const c = requireOpen();
-      const connId = activeConnId;
-      const epoch = c.getSnapshot().epoch;
-      const reply = await typedRequest("worktrees.list", { cwd: requireNonEmpty(cwd, "cwd") });
-      if (activeConnId !== connId || client?.getSnapshot().epoch !== epoch || reply.kind !== "worktrees") return;
-      for (const wt of reply.worktrees) worktrees.set(wt.path, mapWorktree(wt));
-      emit();
-    },
-    removeWorktree: async (path, force) =>
-      dispatchKnown("worktrees.remove", { path: requireNonEmpty(path, "path"), force }, path),
-    gitDiff: async (cwd, scope, base) => {
-      const params: JsonObject = { cwd: requireNonEmpty(cwd, "cwd"), scope };
-      if (base?.trim()) params.base = base.trim();
-      return dispatchKnown("git.diff", params, scope);
-    },
-    gitCommit: async (cwd, message, paths) => {
-      const params: JsonObject = { cwd: requireNonEmpty(cwd, "cwd"), message };
-      if (paths && paths.length > 0) params.paths = paths;
-      return dispatchKnown("git.commit", params, message);
-    },
-    gitPush: async (cwd) => dispatchKnown("git.push", { cwd: requireNonEmpty(cwd, "cwd") }, "push"),
     searchSessions: async (query, cwd, limit) => {
       const params: JsonObject = { query: requireNonEmpty(query, "query") };
       if (cwd?.trim()) params.cwd = cwd;
@@ -1095,19 +1022,6 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
       if (model) params.model = model;
       return dispatchKnown("session.handoff", params, "handoff");
     },
-    checkpointsList: async (session) =>
-      dispatchKnown("checkpoints.list", { session: requireNonEmpty(session, "session") }, "checkpoints"),
-    checkpointsDiff: async (session, from, to) => {
-      const params: JsonObject = { session: requireNonEmpty(session, "session"), from: requireNonEmpty(from, "from") };
-      if (to) params.to = to;
-      return dispatchKnown("checkpoints.diff", params, from);
-    },
-    checkpointsRestore: async (session, turnId) =>
-      dispatchKnown(
-        "checkpoints.restore",
-        { session: requireNonEmpty(session, "session"), turn_id: requireNonEmpty(turnId, "turn_id") },
-        turnId,
-      ),
     pushRegister: async (device, token, platform) =>
       dispatchKnown(
         "push.register",

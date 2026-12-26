@@ -4,7 +4,10 @@ import { defineConfig } from "vitest/config";
 // They import no React Native module: the native edges are injected.
 export default defineConfig({
   test: {
-    include: ["src/__tests__/**/*.test.ts"],
+    include: [
+      "src/__tests__/**/*.test.ts",
+      "../../apps/coding_agent/clients/mobile/__tests__/**/*.test.ts",
+    ],
     environment: "node",
   },
 });

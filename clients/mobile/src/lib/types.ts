@@ -17,7 +17,6 @@ export interface Snapshot {
   outcomes: Outcome[];
   session: SessionState | null;
   providers: Provider[];
-  worktrees: Worktree[];
   replies: WireReply[];
 }
 
@@ -80,34 +79,12 @@ export interface ModelInfo {
   legacy?: boolean;
 }
 
-export interface Worktree {
-  path: string;
-  branch: string | null;
-  head: string | null;
-  dirty: number;
-  ahead: number | null;
-  behind: number | null;
-}
-
 export type WireReply =
-  | { type: "gitDiff"; send: number; diff: string; truncated: boolean; files: GitFile[] }
-  | { type: "gitCommit"; sha: string }
-  | { type: "gitPush"; output: string }
   | { type: "aside"; text: string }
   | { type: "handoff"; prompt: string; sourceSession: string }
   | { type: "sessionsSearch"; hits: SearchHit[] }
-  | { type: "checkpointsList"; send: number; checkpoints: Checkpoint[] }
-  | { type: "checkpointsDiff"; send: number; diff: string; truncated: boolean }
-  | { type: "checkpointsRestore"; turnId: string }
   /** The result of `Bridge.invokeOp`: `json` is the JSON text of the result object. */
   | { type: "custom"; send: number; op: string; json: string };
-
-export interface GitFile {
-  path: string;
-  status: "added" | "modified" | "deleted" | "untracked" | string;
-  added: number | null;
-  removed: number | null;
-}
 
 export interface SearchHit {
   id: string;
@@ -115,13 +92,6 @@ export interface SearchHit {
   model: string;
   mtime: number;
   snippet: string;
-}
-
-export interface Checkpoint {
-  turnId: string;
-  refName: string;
-  sha: string;
-  createdAt: number;
 }
 
 export interface Route {
@@ -141,14 +111,6 @@ export type OrganizeAction =
   | { type: "reopen" }
   | { type: "archive" }
   | { type: "markRead"; seq: number | null };
-
-export type DiffScope = "uncommitted" | "branch";
-
-export interface NewWorktree {
-  branch: string;
-  base: string | null;
-  startFromOrigin: boolean;
-}
 
 export type Status = "idle" | "running" | "waiting" | "stopped";
 
@@ -321,7 +283,6 @@ export const EMPTY_SNAPSHOT: Snapshot = {
   outcomes: [],
   session: null,
   providers: [],
-  worktrees: [],
   replies: [],
 };
 
@@ -331,6 +292,7 @@ export interface StartRequest {
   prompt: string;
   model: string | null;
   effort: string | null;
-  worktree?: NewWorktree | null;
   permission?: PermissionMode | null;
+  /** Additional start parameters contributed by a product extension (e.g. `worktree`). */
+  extra?: { [key: string]: unknown };
 }

@@ -682,7 +682,7 @@
       }
     },
     {
-      "name": "start in a worktree",
+      "name": "start with extension fields",
       "op": "start",
       "expect": "valid",
       "frame": {
@@ -691,26 +691,8 @@
         "ok": true,
         "result": {
           "session": "AAAAAAAAAAAA",
-          "worktree": {
-            "path": "/w/repo-0123abcd/one",
-            "branch": "helyx/one"
-          }
-        }
-      }
-    },
-    {
-      "name": "start in a worktree: a branch that is not a string",
-      "op": "start",
-      "expect": "broken",
-      "frame": {
-        "type": "res",
-        "id": "1",
-        "ok": true,
-        "result": {
-          "session": "AAAAAAAAAAAA",
-          "worktree": {
-            "path": "/w/repo-0123abcd/one",
-            "branch": 1
+          "extension_data": {
+            "key": "value"
           }
         }
       }

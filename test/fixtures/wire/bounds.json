@@ -22,14 +22,6 @@
     "subscribe": 5000,
     "abort": 46000,
     "stop": 77000,
-    "worktrees.list": 30000,
-    "worktrees.remove": 95000,
-    "git.diff": 65000,
-    "git.commit": 95000,
-    "git.push": 80000,
-    "checkpoints.list": 70000,
-    "checkpoints.diff": 160000,
-    "checkpoints.restore": 220000,
     "session.aside": 35000,
     "session.handoff": 35000
   },
@@ -66,7 +58,6 @@
     "unknown_subscription",
     "too_many_links",
     "no_public_listener",
-    "dirty_worktree",
     "unavailable"
   ]
 }

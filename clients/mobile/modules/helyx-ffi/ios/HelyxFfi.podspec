@@ -4,7 +4,7 @@
 Pod::Spec.new do |s|
   s.name           = 'HelyxFfi'
   s.version        = '0.1.0'
-  s.summary        = 'The Helyx client kit for the Helyx Code companion app'
+  s.summary        = 'The Helyx client kit for the Helyx mobile companion app'
   s.description    = 'An Expo module that bridges the UniFFI Connection of clients/rust/ffi to JS.'
   s.author         = 'Helyx'
   s.homepage       = 'https://github.com/helyx'

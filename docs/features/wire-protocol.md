@@ -221,7 +221,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "unknown_project"
            | "too_many_schedules" | "unknown_schedule"
            | "too_many_event_subscriptions" | "unknown_subscription"
-           | "too_many_links" | "no_public_listener" | "dirty_worktree"
+           | "too_many_links" | "no_public_listener"
            | "unavailable"
 
 op = "sessions.live" | "providers.list" | "commands.list" | "sessions.saved" | "start" | "resume" | "subscribe"

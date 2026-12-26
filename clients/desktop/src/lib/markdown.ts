@@ -169,7 +169,7 @@ const FILE_TYPES = new Set(
 /**
  * True for inline code that names a file, as `lib/helyx/session.ex` or
  * `session.ex:21`. A name with no folder must have a known file type, so
- * `Checkpoint.restore` is not a file.
+ * `Session.start` is not a file.
  */
 export function isFilePath(text: string): boolean {
   const match = FILE_PATH.exec(text);

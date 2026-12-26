@@ -59,9 +59,7 @@ import type {
   Usage,
   UsageTotals,
   WireAsk,
-  WireCheckpoint,
   WireEvent,
-  WireGitFile,
   WireMessage,
   WireModelInfo,
   WirePairedPeer,
@@ -70,7 +68,6 @@ import type {
   WireReply,
   WireSnapshot,
   WireTurn,
-  WireWorktree,
 } from "./types";
 
 const ROLES = ["user", "assistant", "tool_result"] as const;
@@ -79,7 +76,6 @@ const ORIGIN_KINDS = ["user", "background", "product", "hook"] as const;
 const COST_KINDS = ["list", "billed"] as const;
 const PERMISSION_MODES = ["supervised", "auto_accept_edits", "auto", "full_access"] as const;
 const INTERACTION_MODES = ["default", "plan"] as const;
-const GIT_STATUSES = ["added", "modified", "deleted", "untracked"] as const;
 const BILLINGS = ["subscription", "api", "unknown"] as const;
 const PROVIDER_KINDS = ["api", "harness"] as const;
 const PROVIDER_REASONS = ["not_found", "unauthenticated", "no_models", "unavailable"] as const;
@@ -558,77 +554,17 @@ function parseReply(op: string, map: JsonObject): WireReply {
     }
     case "start": {
       const session = reqString(map, "session", "session");
-      if (hasKey(map, "worktree")) {
-        const wt = asObject(map.worktree, "worktree");
-        return {
-          kind: "worktree_session",
-          session,
-          worktree: {
-            path: reqString(wt, "path", "worktree"),
-            branch: reqString(wt, "branch", "worktree"),
-          },
-        };
+      const extra: JsonObject = {};
+      let hasExtra = false;
+      for (const [k, v] of Object.entries(map)) {
+        if (k === "session") continue;
+        extra[k] = v;
+        hasExtra = true;
       }
-      return { kind: "session", session };
+      return hasExtra ? { kind: "session", session, extra } : { kind: "session", session };
     }
     case "resume":
       return { kind: "session", session: reqString(map, "session", "session") };
-    case "worktrees.list":
-      return {
-        kind: "worktrees",
-        worktrees: reqListOf(map, "worktrees", "worktrees.list", (v): WireWorktree => {
-          const item = asObject(v, "worktree");
-          return {
-            path: reqString(item, "path", "worktree"),
-            branch: reqStringOrNull(item, "branch", "worktree"),
-            head: reqStringOrNull(item, "head", "worktree"),
-            dirty: reqInt(item, "dirty", "worktree"),
-            ahead: reqIntOrNull(item, "ahead", "worktree"),
-            behind: reqIntOrNull(item, "behind", "worktree"),
-          };
-        }),
-      };
-    case "git.diff":
-      return {
-        kind: "git_diff",
-        diff: reqString(map, "diff", "git.diff"),
-        truncated: reqBool(map, "truncated", "git.diff"),
-        files: reqListOf(map, "files", "git.diff", (v): WireGitFile => {
-          const item = asObject(v, "git file");
-          return {
-            path: reqString(item, "path", "git file"),
-            status: reqOneOf(item, "status", GIT_STATUSES, "git file"),
-            added: reqIntOrNull(item, "added", "git file"),
-            removed: reqIntOrNull(item, "removed", "git file"),
-          };
-        }),
-      };
-    case "git.commit":
-      return { kind: "git_commit", sha: reqString(map, "sha", "git.commit") };
-    case "git.push":
-      return { kind: "git_push", output: reqString(map, "output", "git.push") };
-    case "checkpoints.list":
-      return {
-        kind: "checkpoints_list",
-        checkpoints: reqListOf(map, "checkpoints", "checkpoints.list", (v): WireCheckpoint => {
-          const item = asObject(v, "checkpoint");
-          return {
-            turn_id: reqString(item, "turn_id", "checkpoint"),
-            ref_name: reqString(item, "ref", "checkpoint"),
-            sha: reqString(item, "sha", "checkpoint"),
-            created_at: reqInt(item, "created_at", "checkpoint"),
-          };
-        }),
-      };
-    case "checkpoints.diff":
-      return {
-        kind: "checkpoints_diff",
-        diff: reqString(map, "diff", "checkpoints.diff"),
-        truncated: reqBool(map, "truncated", "checkpoints.diff"),
-      };
-    case "checkpoints.restore":
-      if (!reqBool(map, "restored", "checkpoints.restore")) broken("checkpoints.restore restored");
-      return { kind: "checkpoints_restore", turn_id: reqString(map, "turn_id", "checkpoints.restore") };
     case "sessions.search":
       return {
         kind: "sessions_search",

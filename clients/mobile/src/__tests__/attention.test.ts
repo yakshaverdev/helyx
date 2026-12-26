@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { attentionGroups, filterThreads, relativeTime, sections, threadsOf, tomorrowAtNine, type Thread } from "../lib/attention";
-import { projectGrouping } from "../products/coding_agent/grouping";
+import { projectGrouping } from "../../../../apps/coding_agent/clients/mobile/grouping";
 import { EMPTY_SNAPSHOT, type Inbox } from "../lib/types";
 
 const NOW = 1_800_000_000;

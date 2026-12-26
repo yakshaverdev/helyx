@@ -165,8 +165,8 @@ export function shellSettings({ state, catalog, products, commands, preview, not
           rows: [
             { title: "Theme", sentence: "System follows the appearance of this device. A click on a preview picks its theme.", slot: "themePreviews", control: { kind: "segmented", key: "appearance.theme", default: "system", options: [{ value: "light", label: "Light" }, { value: "dark", label: "Dark" }, { value: "system", label: "System" }] } },
             { title: "Accent", sentence: "The two inks that show whose move it is: yours, then the agent's.", control: { kind: "swatches", key: "appearance.accent", default: "marigold", options: ACCENTS } },
-            { title: "Code font", sentence: "The font of code, paths, and changed lines.", control: { kind: "select", key: "appearance.codeFont", default: CODE_FONTS[0].value, options: CODE_FONTS.map((f) => ({ value: f.value, label: f.label })) } },
-            { title: "Code font size", sentence: "The size of code in the transcript and in the Inspector.", control: { kind: "stepper", key: "appearance.codeSize", default: CODE_SIZE.default, min: CODE_SIZE.min, max: CODE_SIZE.max, unit: "px" } },
+            { title: "Monospace font", sentence: "The font of code blocks and preformatted text.", control: { kind: "select", key: "appearance.codeFont", default: CODE_FONTS[0].value, options: CODE_FONTS.map((f) => ({ value: f.value, label: f.label })) } },
+            { title: "Monospace font size", sentence: "The size of monospaced text in the transcript and Inspector.", control: { kind: "stepper", key: "appearance.codeSize", default: CODE_SIZE.default, min: CODE_SIZE.min, max: CODE_SIZE.max, unit: "px" } },
             { title: "Text size", sentence: "The size of the transcript and the composer.", control: { kind: "select", key: "appearance.textSize", default: "default", options: [{ value: "small", label: "Small" }, { value: "default", label: "Default" }, { value: "large", label: "Large" }] } },
             { title: "Motion", sentence: "State changes move for 120 to 180 ms. Off removes the movement.", control: { kind: "switch", key: "appearance.motion", default: true } },
           ],

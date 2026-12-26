@@ -10,7 +10,7 @@ import * as bridgeMod from "../lib/bridge";
 import { createWireBridge, type Bridge, type HostAdapter } from "../lib/bridge";
 import { BUILTIN_SLASH_COMMANDS } from "../lib/commands";
 import { createMockBridge } from "../lib/mock";
-import { codingAgent } from "../products/coding_agent";
+import { codingAgent } from "../../../../apps/coding_agent/clients/desktop";
 import type { DesktopState } from "../lib/types";
 import { Composer } from "../shell/Composer";
 import { Shell } from "../shell/Shell";

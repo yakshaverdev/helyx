@@ -79,11 +79,11 @@ describe("threads and sends", () => {
     const start = vi.spyOn(bridge, "startSessionWith");
     const request = { cwd: "/repo", model: null, prompt: "Repair", effort: null };
     await store.startThread(request);
-    expect(start).toHaveBeenCalledWith("/repo", null, null, "supervised", null);
+    expect(start).toHaveBeenCalledWith("/repo", null, "supervised", null, undefined);
     await store.startThread({ ...request, permission: "autoAcceptEdits" });
-    expect(start).toHaveBeenLastCalledWith("/repo", null, null, "autoAcceptEdits", null);
+    expect(start).toHaveBeenLastCalledWith("/repo", null, "autoAcceptEdits", null, undefined);
     await store.startThread({ ...request, cwd: null });
-    expect(start).toHaveBeenLastCalledWith(null, null, null, "supervised", null);
+    expect(start).toHaveBeenLastCalledWith(null, null, "supervised", null, undefined);
   });
 
   it("manages drafts, pending sends, failure recovery, and steer/follow-up routing", async () => {
@@ -222,7 +222,7 @@ describe("replies and lifecycle", () => {
 
     // 1. Saturate MAX_IN_FLIGHT (16) so the next send fails immediately with `busy`:
     // deferred outcome must still settle after Store.send registers `pending`, restoring the draft.
-    for (let i = 0; i < 16; i++) void bridge.gitPush("/home/dev/helyx");
+    for (let i = 0; i < 16; i++) void bridge.invokeOp("product.ping", "{}");
     store.setDraft("s-docs", "busy draft");
     const busySend = await store.send("s-docs", "busy draft", false);
     expect(busySend).not.toBeNull();

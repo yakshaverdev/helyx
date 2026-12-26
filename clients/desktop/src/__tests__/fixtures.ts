@@ -1,4 +1,4 @@
-import type { DesktopState, Inbox, Message, SessionView, Thread, UiBlock, WorkspaceFacts } from "../lib/types";
+import type { DesktopState, Inbox, Message, SessionView, Thread, UiBlock } from "../lib/types";
 
 export const NOW = 1_800_000_000;
 
@@ -7,6 +7,7 @@ export function thread(partial: Partial<Omit<Thread, "inbox">> & { session: stri
   return {
     title: partial.session,
     project: null,
+    cwd: null,
     parent: null,
     model: "kestrel/large-4",
     status: "idle",
@@ -16,20 +17,17 @@ export function thread(partial: Partial<Omit<Thread, "inbox">> & { session: stri
   };
 }
 
-export function state(partial: Partial<DesktopState> = {}, facts: Record<string, Partial<WorkspaceFacts>> = {}): DesktopState {
+export function state(partial: Partial<DesktopState> = {}): DesktopState {
   return {
     server: { kind: "connected", remote: null },
     active_server: { kind: "local" },
     paired_servers: [],
     providers: [],
     projects: [],
+    folders: { "/code/helyx": "/code/helyx" },
+    initial_project: "/code/helyx",
     threads: [],
     followed: null,
-    workspaces: {
-      threads: Object.fromEntries(Object.entries(facts).map(([session, f]) => [session, { cwd: "/code/helyx", branch: "main", worktree: false, dirty: 0, ...f }])),
-      projects: { "/code/helyx": { path: "/code/helyx", git: true } },
-      initial: "/code/helyx",
-    },
     ...partial,
   };
 }

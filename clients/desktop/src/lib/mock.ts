@@ -225,9 +225,6 @@ export function createMockBridge(): Bridge {
         case "sessions.live":
           ok({ sessions: [] });
           break;
-        case "worktrees.list":
-          ok({ worktrees: [{ path: CWD, branch: "main", head: "abc1234", dirty: 0, ahead: 0, behind: 0 }] });
-          break;
         case "subscribe": {
           const sid = String(p.session ?? "");
           const s = sessions.get(sid);
@@ -415,29 +412,6 @@ export function createMockBridge(): Bridge {
         case "session.handoff":
           ok({ prompt: `Continue from ${String(p.session ?? "")}`, source_session: String(p.session ?? "") });
           break;
-        case "git.diff":
-          ok({ diff: "", truncated: false, files: [] });
-          break;
-        case "git.commit":
-          ok({ sha: "deadbeef" });
-          break;
-        case "git.push":
-          ok({ output: "Everything up-to-date" });
-          break;
-        case "checkpoints.list":
-          ok({
-            checkpoints:
-              p.session === "s-preview-1"
-                ? [{ turn_id: "t1", ref: "refs/helyx/checkpoints/s-preview-1/t1", sha: "9f2c41a", created_at: NOW - 60 }]
-                : [],
-          });
-          break;
-        case "checkpoints.diff":
-          ok({ diff: "", truncated: false });
-          break;
-        case "checkpoints.restore":
-          ok({ restored: true, turn_id: String(p.turn_id ?? "") });
-          break;
         case "pair.create": {
           const name = String(p.name ?? "");
           if (!validPeerName(name)) {
@@ -476,7 +450,7 @@ export function createMockBridge(): Bridge {
     }
   };
 
-  tunnel.connect(["coding"], null);
+  tunnel.connect([], null);
 
   const host: HostAdapter = {
     preview: true,
@@ -500,7 +474,7 @@ export function createMockBridge(): Bridge {
       activeServer = { kind: "paired", ...server };
       subs.clear();
       emitHost();
-      tunnel.connect(["coding"], server.address);
+      tunnel.connect([], server.address);
       return server;
     },
     selectServer: async (target: ServerTarget) => {
@@ -508,14 +482,14 @@ export function createMockBridge(): Bridge {
         activeServer = { kind: "local" };
         subs.clear();
         emitHost();
-        tunnel.connect(["coding"], null);
+        tunnel.connect([], null);
       } else {
         const found = pairedServers.find((s) => s.name === target.name);
         if (!found) throw new Error(`no paired server is named ${target.name}`);
         activeServer = { kind: "paired", ...found };
         subs.clear();
         emitHost();
-        tunnel.connect(["coding"], found.address);
+        tunnel.connect([], found.address);
       }
     },
     removePairedServer: async (name) => {
@@ -529,7 +503,7 @@ export function createMockBridge(): Bridge {
       }
       emitHost();
       if (wasActive) {
-        tunnel.connect(["coding"], null);
+        tunnel.connect([], null);
       }
     },
     saveLargePaste: async () => "/tmp/helyx-preview/paste.txt",

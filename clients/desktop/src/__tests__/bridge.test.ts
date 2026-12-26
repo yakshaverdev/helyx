@@ -139,7 +139,7 @@ function viewInput(partial: Partial<WireBridgeViewInput> = {}): WireBridgeViewIn
     rec("s1", { title: "Test Thread", prompt: "Hello", active_at: 1000 }),
     rec("s2", {
       project: "ledger",
-      cwd: "/Users/dev/code/ledger-api/.worktrees/x",
+      cwd: "/Users/dev/code/ledger-api",
       prompt: "Fix it",
       active_at: 900,
       status: "waiting",
@@ -150,8 +150,8 @@ function viewInput(partial: Partial<WireBridgeViewInput> = {}): WireBridgeViewIn
   return {
     wire: {
       epoch: 1,
-      status: { kind: "connected", extensions: ["coding"], remote: null },
-      extensions: ["coding"],
+      status: { kind: "connected", extensions: [], remote: null },
+      extensions: [],
       sessions: new Map(),
       records,
       recordsLive: true,
@@ -167,10 +167,6 @@ function viewInput(partial: Partial<WireBridgeViewInput> = {}): WireBridgeViewIn
     providers: [prov()],
     live: [],
     saved: [],
-    worktrees: [
-      { path: "/Users/dev/code/helyx", branch: "main", head: "a1", dirty: 2, ahead: 0, behind: 0 },
-      { path: "/Users/dev/code/ledger-api/.worktrees/x", branch: "wt/x", head: "b2", dirty: 0, ahead: 0, behind: 0 },
-    ],
     followedId: null,
     ...partial,
   };
@@ -243,7 +239,7 @@ function createHarness(
   };
   const h = host ?? makeFakeHost();
   const bridge = createWireBridge(tunnel, h);
-  tunnel.connect(["coding"], null);
+  tunnel.connect([], null);
   return { tunnel, bridge, sent };
 }
 
@@ -254,7 +250,7 @@ describe("mapMenuId", () => {
       ["file.new_thread", "new_thread"],
       ["file.attach", "attach"],
       ["edit.search_threads", "command_palette"],
-      ["view.diff_drawer", "diff_drawer"],
+      ["view.toggle_sidebar", "toggle_sidebar"],
       ["view.terminal", null],
       ["thread.aside", "side_chat"],
       ["unknown.item", null],
@@ -313,18 +309,23 @@ describe("mapWireState", () => {
     });
   });
 
-  it("maps threads, workspace facts, projects, and live/saved fallback", () => {
+  it("maps threads, folders, projects, and live/saved fallback", () => {
     const state = mapWireState(viewInput(), createClientMemory(["/Users/dev/notes"]));
     expect(state.server).toEqual({ kind: "connected", remote: null });
-    expect(state.threads[0]).toMatchObject({ session: "s1", title: "Test Thread", parent: null, status: "idle" });
+    expect(state.threads[0]).toMatchObject({ session: "s1", title: "Test Thread", cwd: "/Users/dev/code/helyx", parent: null, status: "idle" });
     expect(state.threads[1]).toMatchObject({
       title: "Fix it",
+      cwd: "/Users/dev/code/ledger-api",
       status: "waiting",
       parent: { session: "s1", kind: "child" },
       inbox: { pinned: true, state: "waiting" },
     });
-    expect(state.workspaces.threads.s1).toEqual({ cwd: "/Users/dev/code/helyx", branch: "main", worktree: false, dirty: 2 });
-    expect(state.workspaces.threads.s2).toMatchObject({ branch: "wt/x", worktree: true });
+    expect(state.initial_project).toBe("/Users/dev/code/helyx");
+    expect(state.folders).toEqual({
+      "/Users/dev/code/helyx": "/Users/dev/code/helyx",
+      "/Users/dev/notes": "/Users/dev/notes",
+      ledger: "/Users/dev/code/ledger-api",
+    });
     expect(state.projects).toEqual([
       { id: "/Users/dev/code/helyx", name: "helyx" },
       { id: "/Users/dev/notes", name: "notes" },
@@ -437,7 +438,7 @@ describe("mapWireState", () => {
     });
     remoteInput.wire = { ...remoteInput.wire, status: { kind: "error", reason: "offline" } };
     const remote = mapWireState(remoteInput, memory);
-    expect(remote.workspaces.initial).toBeNull();
+    expect(remote.initial_project).toBeNull();
     expect(remote.projects.map((p) => p.id)).not.toContain("/Users/dev/local-only");
     expect(remote.projects.map((p) => p.id)).not.toContain("/Users/dev/local-folder");
     expect(remote.server).toEqual({ kind: "error", reason: "offline", log_path: null });
@@ -445,7 +446,7 @@ describe("mapWireState", () => {
 });
 
 describe("createWireBridge", () => {
-  it("dispatches session, git, checkpoint, pairing, and custom ops over WireClient", async () => {
+  it("dispatches session, pairing, and custom ops over WireClient", async () => {
     const { bridge, sent } = createHarness((req, reply) => {
       const ok = (result: JsonObject = {}) => reply({ type: "res", id: req.id, ok: true, result });
       switch (req.op) {
@@ -484,9 +485,6 @@ describe("createWireBridge", () => {
         case "sessions.saved":
           ok({ items: [], next: null });
           break;
-        case "worktrees.list":
-          ok({ worktrees: [] });
-          break;
         case "subscribe":
           ok({
             sub: "sub-1",
@@ -520,18 +518,6 @@ describe("createWireBridge", () => {
         case "session.handoff":
           ok({ prompt: "Continue", source_session: "s1" });
           break;
-        case "git.diff":
-          ok({ diff: "d", truncated: false, files: [] });
-          break;
-        case "git.commit":
-          ok({ sha: "4be1d07" });
-          break;
-        case "git.push":
-          ok({ output: "pushed" });
-          break;
-        case "checkpoints.list":
-          ok({ checkpoints: [{ turn_id: "t1", ref: "refs/helyx/checkpoints/s1/t1", sha: "9f2c41a", created_at: 5 }] });
-          break;
         case "session.organize":
           ok({
             record: {
@@ -557,12 +543,6 @@ describe("createWireBridge", () => {
               unread: false,
             },
           });
-          break;
-        case "checkpoints.diff":
-          ok({ diff: "cd", truncated: false });
-          break;
-        case "checkpoints.restore":
-          ok({ restored: true, turn_id: "t1" });
           break;
         case "sessions.search":
           ok({ items: [] });
@@ -632,14 +612,6 @@ describe("createWireBridge", () => {
       snoozed_until: 99,
     });
 
-    await expect(bridge.gitDiff("/code/x", "branch")).resolves.toEqual({ diff: "d", truncated: false, files: [] });
-    await expect(bridge.gitCommit("/code/x", "feat: x", ["x"])).resolves.toBe("4be1d07");
-    await expect(bridge.gitPush("/code/x")).resolves.toBe("pushed");
-    await expect(bridge.checkpointsList("s1")).resolves.toEqual([
-      { turn_id: "t1", ref_name: "refs/helyx/checkpoints/s1/t1", sha: "9f2c41a", created_at: 5 },
-    ]);
-    await expect(bridge.checkpointsDiff("s1", "t1")).resolves.toEqual({ diff: "cd", truncated: false });
-    await expect(bridge.checkpointsRestore("s1", "t1")).resolves.toBeUndefined();
     await expect(bridge.searchSessions("race")).resolves.toEqual([]);
     await expect(bridge.pairCreate("phone")).resolves.toEqual({ link: "helyx-pair:1:abc", expires_ms: 600_000 });
     await expect(bridge.pairList()).resolves.toEqual([{ kind: "client", name: "phone", created_at: 10, connected: true }]);
@@ -655,14 +627,14 @@ describe("createWireBridge", () => {
     await expect(bridge.invokeOp("subscribe")).rejects.toThrow();
     await expect(bridge.invokeOp("todo.bad", { n: 1n })).rejects.toThrow();
 
-    // Start session with worktree, and reject worktree without cwd.
+    // Start session forwards product extension parameters via `extra`.
     const startReq: StartRequest = {
       prompt: "Go",
       model: "kestrel/large-4",
       effort: "High",
       modes: { permission: "auto", interaction: "build" },
       cwd: "/code/x",
-      worktree: { base: " main " },
+      extra: { custom_flag: true },
     };
     await expect(bridge.startSession(startReq)).resolves.toEqual({ session: "s-new" });
     expect(sent.find((r) => r.op === "start")?.params).toMatchObject({
@@ -671,11 +643,8 @@ describe("createWireBridge", () => {
       permission_mode: "auto",
       interaction_mode: "default",
       effort: "High",
-      worktree: { base: "main" },
+      custom_flag: true,
     });
-    await expect(bridge.startSession({ prompt: "Go", model: "kestrel/large-4", worktree: { base: null } })).rejects.toThrow(
-      /worktree needs a folder/,
-    );
   });
 
   it("falls back to sessions.live when records.subscribe returns unknown_op", async () => {
@@ -703,9 +672,8 @@ describe("createWireBridge", () => {
     });
   });
 
-  it("preserves threads and providers across reconnect and never leaks local paths on server switch", async () => {
+  it("preserves threads and providers across reconnect and isolates paired remote servers", async () => {
     let hostListener: ((info: HostInfo) => void) | null = null;
-    const emitHostInfo = (info: HostInfo) => hostListener?.(info);
     let activeServer: HostInfo["activeServer"] = { kind: "local" };
     const hostInfo = (): HostInfo => ({
       dataDir: "/tmp/helyx",
@@ -726,11 +694,10 @@ describe("createWireBridge", () => {
         activeServer = target.kind === "local" ? { kind: "local" } : { kind: "paired", name: "vps", address: "100.64.0.2:4443" };
         hostListener?.(hostInfo());
         tunnel.emitStatus({ kind: "starting" }, tunnel.epoch + 1);
-        tunnel.connect(["coding"], activeServer.kind === "paired" ? activeServer.address : null);
+        tunnel.connect([], activeServer.kind === "paired" ? activeServer.address : null);
       },
     };
 
-    const worktreeCallsByEpoch = new Map<number, string[]>();
     const makeWireRec = (session: string, cwd: string): JsonObject => ({
       session,
       project: null,
@@ -763,11 +730,6 @@ describe("createWireBridge", () => {
         ok({ providers: [{ id: "kestrel", kind: "api", available: true, models: ["large-4"] }] });
       } else if (req.op === "sessions.saved") {
         ok({ items: [], next: null });
-      } else if (req.op === "worktrees.list") {
-        const list = worktreeCallsByEpoch.get(epoch) ?? [];
-        list.push(String(req.params.cwd));
-        worktreeCallsByEpoch.set(epoch, list);
-        ok({ worktrees: [] });
       } else {
         ok();
       }
@@ -783,34 +745,23 @@ describe("createWireBridge", () => {
     const counts: [number, number][] = [];
     const off = await bridge.onState((s) => counts.push([s.threads.length, s.providers.length]));
     tunnel.emitStatus({ kind: "reconnecting" });
-    tunnel.connect(["coding"], null);
-    await vi.waitFor(() => expect(worktreeCallsByEpoch.get(2)?.length ?? 0).toBeGreaterThan(0));
+    tunnel.connect([], null);
+    await vi.waitFor(async () => expect((await bridge.getSnapshot()).server).toEqual({ kind: "connected", remote: null }));
     off();
     expect(counts.every(([t, p]) => t === 1 && p === 1)).toBe(true);
 
-    // Switch to paired remote server: remote epoch must never receive local paths,
-    // even when switching back to local while the old remote epoch is still connected.
+    // Switch to paired remote server: remote snapshot drops local initial_project.
     await bridge.selectServer({ kind: "paired", name: "vps" });
-    await vi.waitFor(async () => expect((await bridge.getSnapshot()).threads.map((t) => t.session)).toEqual(["remote-1"]));
-    await vi.waitFor(() => {
-      const remoteCwds = [...worktreeCallsByEpoch.entries()].filter(([ep]) => ep >= 3).flatMap(([, cwds]) => cwds);
-      expect(remoteCwds).toEqual(["/srv/remote-repo"]);
+    await vi.waitFor(async () => {
+      const s = await bridge.getSnapshot();
+      expect(s.threads.map((t) => t.session)).toEqual(["remote-1"]);
+      expect(s.initial_project).toBeNull();
     });
 
-    // Switch back from paired -> local: host info updates before the old remote epoch closes
-    // (including unsubscribing a followed session) and must not probe local initialCwd on the remote epoch.
-    const remoteEpochBeforeBack = tunnel.epoch;
-    await bridge.followSession("remote-1");
-    activeServer = { kind: "local" };
-    emitHostInfo(hostInfo());
-    expect(worktreeCallsByEpoch.get(remoteEpochBeforeBack)).toEqual(["/srv/remote-repo"]);
-
     // Delayed host refresh (with bracketed IPv6 address vs unbracketed tunnel remote)
-    // after a remote epoch already connected must not leak local paths, send the old local
-    // followed session ID on `starting`, or wipe the remote server's providers.
+    // after a remote epoch already connected must not send the old local followed
+    // session ID on `starting` or wipe the remote server's providers.
     let delayedServer: HostInfo["activeServer"] = { kind: "local" };
-    let delayedHostListener: ((info: HostInfo) => void) | null = null;
-    const emitDelayedHost = (info: HostInfo) => delayedHostListener?.(info);
     const delayedHost: HostAdapter = {
       ...makeFakeHost({ activeServer: { kind: "local" }, initialCwd: "/local/private" }),
       getHostInfo: async () => ({
@@ -819,21 +770,14 @@ describe("createWireBridge", () => {
         activeServer: delayedServer,
         pairedServers: [{ name: "vps", address: "[fd7a::1]:4443" }],
       }),
-      onHostInfo: (cb) => {
-        delayedHostListener = cb;
-        return () => {
-          delayedHostListener = null;
-        };
-      },
       selectServer: async () => {
         delayedServer = { kind: "paired", name: "vps", address: "[fd7a::1]:4443" };
         // `starting` arrives BEFORE host metadata refreshes; then remote connects with unbracketed IPv6.
         delayedTunnel.emitStatus({ kind: "starting" }, delayedTunnel.epoch + 1);
-        delayedTunnel.connect(["coding"], "fd7a::1:4443");
+        delayedTunnel.connect([], "fd7a::1:4443");
         await new Promise((r) => setTimeout(r, 15));
       },
     };
-    const delayedRemoteCwds: string[] = [];
     const delayedRemoteSubscribes: string[] = [];
     const { tunnel: delayedTunnel, bridge: delayedBridge } = createHarness((req, reply, ep) => {
       const ok = (result: JsonObject = {}) => reply({ type: "res", id: req.id, ok: true, result });
@@ -843,9 +787,6 @@ describe("createWireBridge", () => {
       else if (req.op === "subscribe") {
         if (ep >= 2) delayedRemoteSubscribes.push(String(req.params.session));
         ok({ sub: `sub-${ep}`, snapshot: makeWireSnapshot() });
-      } else if (req.op === "worktrees.list") {
-        if (ep >= 2) delayedRemoteCwds.push(String(req.params.cwd));
-        ok({ worktrees: [] });
       } else ok();
     }, delayedHost);
     await vi.waitFor(async () => expect((await delayedBridge.getSnapshot()).server).toEqual({ kind: "connected", remote: null }));
@@ -854,124 +795,7 @@ describe("createWireBridge", () => {
     // Switch with delayed host refresh: old session must not subscribe on remote, IPv6 matches, providers kept.
     await delayedBridge.selectServer({ kind: "paired", name: "vps" });
     await vi.waitFor(async () => expect((await delayedBridge.getSnapshot()).providers.map((p) => p.id)).toEqual(["remote-prov"]));
-    expect(delayedRemoteCwds).toEqual([]);
     expect(delayedRemoteSubscribes).toEqual([]);
-
-    // Host info arriving between `starting` and `connected` on the same epoch must NOT pause worktrees.
-    const nextEp = delayedTunnel.epoch + 1;
-    delayedTunnel.emitStatus({ kind: "starting" }, nextEp);
-    delayedServer = { kind: "local" };
-    emitDelayedHost({
-      dataDir: "/tmp/helyx",
-      initialCwd: "/local/private",
-      activeServer: delayedServer,
-      pairedServers: [],
-    });
-    delayedTunnel.emitStatus({ kind: "connected", extensions: ["coding"], remote: null }, nextEp);
-    await vi.waitFor(() => expect(delayedRemoteCwds).toContain("/local/private"));
-  });
-
-  it("bounds background worktree probes, reserves slots for bootstrap and user prompts, and retries busy folders", async () => {
-    let inFlightWt = 0;
-    let maxInFlightWt = 0;
-    let failFirstBusy = true;
-    const completedCwds = new Set<string>();
-    const makeWireRec = (i: number): JsonObject => ({
-      session: `s-${i}`,
-      project: null,
-      title: `T${i}`,
-      labels: [],
-      archived: false,
-      created_at: 1,
-      updated_at: 1,
-      cwd: `/repo/folder-${i}`,
-      model: "kestrel/large-4",
-      prompt: `T${i}`,
-      active_at: i,
-      parent: null,
-      status: "idle",
-      pinned: false,
-      snoozed_until: null,
-      settled_at: null,
-      archived_at: null,
-      last_read_seq: 0,
-      inbox: "active",
-      unread: false,
-    });
-
-    const { tunnel, bridge } = createHarness((req, reply, epoch) => {
-      const ok = (result: JsonObject = {}) => reply({ type: "res", id: req.id, ok: true, result });
-      if (req.op === "records.subscribe") {
-        ok({ records: Array.from({ length: 24 }, (_, i) => makeWireRec(i)), more: false });
-      } else if (req.op === "providers.list") {
-        ok({ providers: [{ id: "kestrel", kind: "api", available: true, models: ["large-4"] }] });
-      } else if (req.op === "sessions.saved") {
-        ok({ items: [], next: null });
-      } else if (req.op === "worktrees.list") {
-        const cwd = String(req.params.cwd);
-        inFlightWt++;
-        maxInFlightWt = Math.max(maxInFlightWt, inFlightWt);
-        setTimeout(() => {
-          inFlightWt--;
-          if (failFirstBusy && cwd === "/repo/folder-0") {
-            failFirstBusy = false;
-            tunnel.emitFrames([{ type: "res", id: req.id, ok: false, error: { code: "busy", text: "busy" } }], epoch);
-          } else {
-            completedCwds.add(cwd);
-            tunnel.emitFrames(
-              [{ type: "res", id: req.id, ok: true, result: { worktrees: [{ path: cwd, branch: "main", head: "a1", dirty: 0, ahead: 0, behind: 0 }] } }],
-              epoch,
-            );
-          }
-        }, 5);
-      } else {
-        ok();
-      }
-    });
-
-    await vi.waitFor(async () => expect((await bridge.getSnapshot()).providers.map((p) => p.id)).toEqual(["kestrel"]));
-    // User prompt succeeds while background worktree probes are draining.
-    await expect(bridge.sendMessage("s-0", "hello", "prompt")).resolves.toEqual({ kind: "queued" });
-    await vi.waitFor(() => expect(completedCwds.size).toBe(25), { timeout: 5_000 });
-    expect(maxInFlightWt).toBeLessThanOrEqual(2);
-
-    // Timeout errors are not retried in a loop, and persistent busy errors respect
-    // per-folder backoff even when unrelated wire events arrive immediately.
-    vi.useFakeTimers();
-    try {
-      const attempts = new Map<string, number>();
-      const { tunnel: retryTunnel } = createHarness((req, reply) => {
-        const ok = (result: JsonObject = {}) => reply({ type: "res", id: req.id, ok: true, result });
-        if (req.op === "records.subscribe") {
-          ok({ records: [makeWireRec(0), makeWireRec(1)], more: false });
-        } else if (req.op === "providers.list") ok({ providers: [] });
-        else if (req.op === "sessions.saved") ok({ items: [], next: null });
-        else if (req.op === "worktrees.list") {
-          const cwd = String(req.params.cwd);
-          attempts.set(cwd, (attempts.get(cwd) ?? 0) + 1);
-          if (cwd === "/repo/folder-0") {
-            reply({ type: "res", id: req.id, ok: false, error: { code: "timeout", text: "timed out" } });
-          } else if (cwd === "/repo/folder-1") {
-            reply({ type: "res", id: req.id, ok: false, error: { code: "busy", text: "busy" } });
-          } else {
-            ok({ worktrees: [] });
-          }
-        } else ok();
-      });
-      await vi.advanceTimersByTimeAsync(5);
-      // Unrelated wire events within 10 ms must NOT bypass the 100 ms backoff window.
-      for (let i = 0; i < 5; i++) {
-        retryTunnel.emitFrames([{ type: "record", change: { kind: "changed", record: makeWireRec(0) } }]);
-      }
-      await vi.advanceTimersByTimeAsync(50);
-      expect(attempts.get("/repo/folder-1")).toBe(1);
-
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(attempts.get("/repo/folder-0")).toBe(1);
-      expect(attempts.get("/repo/folder-1")).toBe(4); // 1 initial + 3 bounded retries
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("ignores a late resume in followSession when the user switched to another session", async () => {
@@ -1014,8 +838,6 @@ describe("createWireBridge", () => {
         ok({ providers: [] });
       } else if (req.op === "sessions.saved") {
         ok({ items: [], next: null });
-      } else if (req.op === "worktrees.list") {
-        ok({ worktrees: [] });
       } else {
         ok();
       }
@@ -1052,15 +874,14 @@ describe("createWireBridge", () => {
         if (req.op === "records.subscribe") reply({ type: "res", id: req.id, ok: true, result: { records: [], more: false } });
         else if (req.op === "providers.list") reply({ type: "res", id: req.id, ok: true, result: { providers: [] } });
         else if (req.op === "sessions.saved") reply({ type: "res", id: req.id, ok: true, result: { items: [], next: null } });
-        else if (req.op === "worktrees.list") reply({ type: "res", id: req.id, ok: true, result: { worktrees: [] } });
-        // Leave git.push and resume unanswered.
+        // Leave session.handoff and resume unanswered.
       });
       await vi.advanceTimersByTimeAsync(10);
 
-      // Bounded typed op (git.push) times out locally at OP_TIMEOUT_MS["git.push"].
-      const pushRejection = expect(bridge.gitPush("/code/x")).rejects.toThrow(/timed out locally/);
-      await vi.advanceTimersByTimeAsync(OP_TIMEOUT_MS["git.push"]);
-      await pushRejection;
+      // Bounded typed op (session.handoff) times out locally at OP_TIMEOUT_MS["session.handoff"].
+      const handoffRejection = expect(bridge.sendMessage("s1", "goal", "handoff")).rejects.toThrow(/timed out locally/);
+      await vi.advanceTimersByTimeAsync(OP_TIMEOUT_MS["session.handoff"]);
+      await handoffRejection;
 
       // Unbounded op (resume) stays pending past 120s and only fails if the connection drops.
       let resumeSettled = false;
@@ -1100,7 +921,7 @@ describe("createTauriBridge", () => {
     await vi.waitFor(() => expect(tauriCalls.some((c) => c.command === "tunnel_send")).toBe(true));
     const snap = await bridge.getSnapshot();
     expect(snap.server).toEqual({ kind: "connected", remote: null });
-    expect(snap.workspaces.initial).toBe("/Users/dev/code/helyx");
+    expect(snap.initial_project).toBe("/Users/dev/code/helyx");
 
     const menus: string[] = [];
     const offMenu = await bridge.onMenu((id) => menus.push(id));
@@ -1111,7 +932,7 @@ describe("createTauriBridge", () => {
     // Transport failure on tunnel_send rejects pending requests instead of hanging forever
     // and surfaces the IPC error on server status.
     vi.mocked(invoke).mockRejectedValueOnce(new Error("ipc send failed"));
-    await expect(bridge.gitPush("/code/x")).rejects.toThrow();
+    await expect(bridge.pairList()).rejects.toThrow();
     expect((await bridge.getSnapshot()).server).toMatchObject({ kind: "error", reason: "ipc send failed" });
 
     // If tunnel_attach fails, getHostInfo falls back to get_host_info and surfaces an error
@@ -1126,7 +947,7 @@ describe("createTauriBridge", () => {
 });
 
 describe("Browser Preview Mode", () => {
-  it("runs over FakeTunnel + WireClient, answers asks, snoozes, switches servers, and lists checkpoints", async () => {
+  it("runs over FakeTunnel + WireClient, answers asks, snoozes, and switches servers", async () => {
     const bridge = createMockBridge();
     await vi.waitFor(async () => expect((await bridge.getSnapshot()).threads.length).toBeGreaterThanOrEqual(2));
     const state = await bridge.getSnapshot();
@@ -1159,6 +980,5 @@ describe("Browser Preview Mode", () => {
         modes: { permission: "full_access", interaction: "default" },
       }),
     );
-    expect(await bridge.checkpointsList("s-preview-1")).toHaveLength(1);
   });
 });

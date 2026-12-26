@@ -1,8 +1,8 @@
-//! The native menu bar of Helyx Code (`docs/features/helyx-code-ux-scope.md`,
-//! section 2): eight menus, as a table of entries that `build` turns into a
-//! Tauri menu. A custom item emits `MENU_EVENT` with its id to the main
-//! window, and the webview runs the action; a native item (copy, paste, hide,
-//! quit, ...) is the item of the system and emits nothing.
+//! The native menu bar of Helyx Desktop: seven product-neutral menus, as a
+//! table of entries that `build` turns into a Tauri menu. A custom item emits
+//! `MENU_EVENT` with its id to the main window, and the webview runs the
+//! action; a native item (copy, paste, hide, quit, ...) is the item of the
+//! system and emits nothing.
 //!
 //! Shift+Tab and Escape stay with the webview: a menu shortcut on them would
 //! take the keys from its text fields.
@@ -79,12 +79,7 @@ const APP: &[Entry] = &[
 
 const FILE: &[Entry] = &[
     key("file.new_thread", "New Thread", "CmdOrCtrl+N"),
-    key(
-        "file.new_worktree_thread",
-        "New Worktree Thread…",
-        "CmdOrCtrl+Shift+N",
-    ),
-    key("file.open_project", "Open Project Folder…", "CmdOrCtrl+O"),
+    key("file.open_project", "Open Folder…", "CmdOrCtrl+O"),
     Separator,
     key("file.attach", "Attach File to Composer…", "Alt+CmdOrCtrl+A"),
     Separator,
@@ -113,14 +108,6 @@ const VIEW: &[Entry] = &[
             item("view.group_inbox", "By Inbox Status"),
             item("view.group_project", "By Project"),
         ],
-    ),
-    Separator,
-    key("view.diff_drawer", "Diff & Git Drawer", "CmdOrCtrl+D"),
-    key("view.files_drawer", "Files Drawer", "CmdOrCtrl+E"),
-    key(
-        "view.checkpoints_drawer",
-        "Checkpoints Drawer",
-        "CmdOrCtrl+Shift+H",
     ),
     Separator,
     Sub(
@@ -158,11 +145,6 @@ const THREAD: &[Entry] = &[
     item("thread.mark_read", "Mark as Read"),
 ];
 
-const GIT: &[Entry] = &[
-    // The drawer item of the View menu holds Shift+Cmd+H.
-    item("git.checkpoints", "View Turn Checkpoints"),
-];
-
 // macOS adds Bring All to Front and the list of windows to the menu that
 // `build` marks as the Window menu.
 const WINDOW: &[Entry] = &[native(Native::Minimize), native(Native::Zoom)];
@@ -175,12 +157,11 @@ const HELP: &[Entry] = &[key(
 
 /// The menus of the bar, in order.
 const MENUS: &[(&str, &[Entry])] = &[
-    ("Helyx Code", APP),
+    ("Helyx", APP),
     ("File", FILE),
     ("Edit", EDIT),
     ("View", VIEW),
     ("Thread", THREAD),
-    ("Git", GIT),
     ("Window", WINDOW),
     ("Help", HELP),
 ];
@@ -204,7 +185,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 /// Emits the id of a custom item to the main window.
 pub fn emit<R: Runtime>(app: &AppHandle<R>, id: &str) {
     if let Err(error) = app.emit_to(MAIN_WINDOW, MENU_EVENT, id) {
-        eprintln!("helyx-code: could not emit the menu item {id}: {error}");
+        eprintln!("helyx-desktop: could not emit the menu item {id}: {error}");
     }
 }
 
@@ -236,12 +217,12 @@ fn predefined<R: Runtime>(
     native: Native,
 ) -> tauri::Result<PredefinedMenuItem<R>> {
     match native {
-        Native::About => PredefinedMenuItem::about(app, Some("About Helyx Code"), None),
+        Native::About => PredefinedMenuItem::about(app, Some("About Helyx"), None),
         Native::Services => PredefinedMenuItem::services(app, None),
-        Native::Hide => PredefinedMenuItem::hide(app, Some("Hide Helyx Code")),
+        Native::Hide => PredefinedMenuItem::hide(app, Some("Hide Helyx")),
         Native::HideOthers => PredefinedMenuItem::hide_others(app, None),
         Native::ShowAll => PredefinedMenuItem::show_all(app, None),
-        Native::Quit => PredefinedMenuItem::quit(app, Some("Quit Helyx Code")),
+        Native::Quit => PredefinedMenuItem::quit(app, Some("Quit Helyx")),
         Native::CloseWindow => PredefinedMenuItem::close_window(app, None),
         Native::Undo => PredefinedMenuItem::undo(app, None),
         Native::Redo => PredefinedMenuItem::redo(app, None),
@@ -271,20 +252,11 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_has_the_eight_menus_of_the_scope() {
+    fn the_bar_has_the_seven_neutral_menus() {
         let titles: Vec<&str> = MENUS.iter().map(|(title, _)| *title).collect();
         assert_eq!(
             titles,
-            [
-                "Helyx Code",
-                "File",
-                "Edit",
-                "View",
-                "Thread",
-                "Git",
-                "Window",
-                "Help"
-            ]
+            ["Helyx", "File", "Edit", "View", "Thread", "Window", "Help"]
         );
     }
 

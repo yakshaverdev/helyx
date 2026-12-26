@@ -77,14 +77,6 @@ export const DEADLINES_MS: Readonly<Record<string, number>> = {
   subscribe: 5_000,
   abort: 46_000,
   stop: 77_000,
-  "worktrees.list": 30_000,
-  "worktrees.remove": 95_000,
-  "git.diff": 65_000,
-  "git.commit": 95_000,
-  "git.push": 80_000,
-  "checkpoints.list": 70_000,
-  "checkpoints.diff": 160_000,
-  "checkpoints.restore": 220_000,
   "session.aside": 35_000,
   "session.handoff": 35_000,
 };
@@ -111,14 +103,6 @@ export const OPS = [
   "session.organize",
   "records.subscribe",
   "records.unsubscribe",
-  "worktrees.list",
-  "worktrees.remove",
-  "git.diff",
-  "git.commit",
-  "git.push",
-  "checkpoints.list",
-  "checkpoints.diff",
-  "checkpoints.restore",
   "sessions.search",
   "session.aside",
   "session.handoff",
@@ -138,14 +122,6 @@ export const KNOWN_OPS_SET: ReadonlySet<string> = new Set(OPS);
  * accepting extension-specific error codes without breaking the connection.
  */
 export const EXTENSION_OPS: ReadonlySet<string> = new Set([
-  "worktrees.list",
-  "worktrees.remove",
-  "git.diff",
-  "git.commit",
-  "git.push",
-  "checkpoints.list",
-  "checkpoints.diff",
-  "checkpoints.restore",
   "push.register",
   "push.unregister",
 ]);
@@ -192,7 +168,6 @@ export const ERROR_CODES = [
   "unknown_subscription",
   "too_many_links",
   "no_public_listener",
-  "dirty_worktree",
   "unavailable",
 ] as const;
 

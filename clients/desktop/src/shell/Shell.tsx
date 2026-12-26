@@ -134,6 +134,8 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
   const [settings, setSettings] = useState<string | null>(boot.open?.startsWith("settings") ? boot.open.split(":")[1] ?? "appearance" : null);
   const [picker, setPicker] = useState(boot.open === "model");
   const [now, setNow] = useState(Date.now);
+  const [, setProductRev] = useState(0);
+  const notifyProduct = useCallback(() => setProductRev((n) => n + 1), []);
   const narrow = useMedia("(max-width: 900px)");
   /** At 1100 px or less, the window has no room for the Inspector rail. */
   const tight = useMedia("(max-width: 1100px)");
@@ -492,6 +494,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
         {showPane && <InspectorPane contribution={inspector.pane!.contribution} arg={inspector.pane!.arg} summary={inspector.pane!.summary} api={api} onClose={inspector.close} />}
         {showRail && <InspectorRail rows={inspector.rows} server={server} context={context} onOpen={(id) => openInspector(id)} onUsage={() => setSettings("usage")} />}
       </div>
+      {products.map((p) => (p.useSync ? <Guard key={p.id}><ProductSync useSync={p.useSync} bridge={bridge} state={state} notify={notifyProduct} /></Guard> : null))}
       {thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={inspector.onSummary} onTurnFoot={inspector.onTurnFoot} />}
       {settings && (
         <Settings
@@ -521,6 +524,12 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
       <Toasts toasts={toasts} onUndo={onToastUndo} />
     </div>
   );
+}
+
+/** Runs a product's background sync hook inside an error boundary. */
+function ProductSync({ useSync, bridge, state, notify }: { useSync: NonNullable<Product["useSync"]>; bridge: Bridge; state: DesktopState; notify: () => void }) {
+  useSync(bridge, state, notify);
+  return null;
 }
 
 /** The control of a product at the end of a turn. A control that fails draws nothing, and the shell goes on. */

@@ -299,6 +299,8 @@ export interface Product {
   threadGroups?: GroupSection;
   /** The heading of the new-thread stage, as a question. */
   heading?: string;
+  /** Optional background sync for product-owned extension state. Call `notify` when derived facets or strip options change. */
+  useSync?: (bridge: Bridge, state: DesktopState, notify: () => void) => void;
 }
 
 export interface SettingsGroup {

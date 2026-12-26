@@ -8,6 +8,7 @@ import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const ROOT = join(__dirname, "..");
+const CODING_PRODUCT = join(ROOT, "..", "..", "..", "apps", "coding_agent", "clients", "mobile");
 const SHELL = join(ROOT, "shell");
 /** The pure TypeScript that the desktop and the phone share (`clients/shared`). */
 const SHARED = join(ROOT, "..", "..", "shared");
@@ -69,19 +70,26 @@ describe("the shell boundary", () => {
     expect(store, "lib/store.ts").not.toMatch(/from "\.\.\/products\//);
   });
 
-  it("keeps all shared bare-shell files free of product words", () => {
-    // `clients/shared/wire/` implements wire protocol 1 (replacing `clients/rust/core`),
-    // whose schema includes optional extension ops (`git.*`, `worktrees.*`, `checkpoints.*`, `push.*`).
-    const sharedFiles = files(SHARED).filter((p) => !relative(SHARED, p).startsWith("wire/") && !relative(SHARED, p).startsWith("wire\\"));
-    expect(sharedFiles.length).toBeGreaterThan(4);
+  it("keeps all shared bare-shell and wire files free of coding-agent words", () => {
+    const sharedFiles = files(SHARED);
+    expect(sharedFiles.length).toBeGreaterThan(8);
     for (const path of sharedFiles) {
+      const rel = relative(SHARED, path);
       const found = hits(readFileSync(path, "utf8"));
-      expect(path.endsWith("diff.ts") ? found.filter((w) => !DIFF_FORMAT.has(w)) : found, relative(SHARED, path)).toEqual([]);
+      const allowed = path.endsWith("diff.ts")
+        ? DIFF_FORMAT
+        : rel.startsWith("wire/") || rel.startsWith("wire\\")
+          ? new Set(["push", "pushed", "permission"])
+          : new Set<string>();
+      expect(found.filter((w) => !allowed.has(w)), rel).toEqual([]);
     }
   });
 
-  it("gives Helyx Code its words in the product folder", () => {
-    const product = files(join(ROOT, "products", "coding_agent")).map((f) => readFileSync(f, "utf8")).join("\n");
+  it("gives Helyx Code its words in apps/coding_agent/clients/mobile", () => {
+    const product = files(CODING_PRODUCT)
+      .filter((f) => !f.includes("__tests__"))
+      .map((f) => readFileSync(f, "utf8"))
+      .join("\n");
     expect(hits(product)).toEqual(expect.arrayContaining(["worktree", "commit", "push", "branch", "permission", "checkpoint"]));
   });
 });

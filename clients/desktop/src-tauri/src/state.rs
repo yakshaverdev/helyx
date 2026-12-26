@@ -29,7 +29,7 @@ pub struct HostInfo {
 // Host paths
 // ---------------------------------------------------------------------------
 
-/// The data folder of the server: the first argument (as `helyx code` gives
+/// The data folder of the server: the first argument (as a CLI launcher gives
 /// it), else `$HELYX_DATA_DIR`, else `~/.helyx/sessions`.
 pub fn resolve_data_dir(
     arg: Option<OsString>,
@@ -44,7 +44,7 @@ pub fn resolve_data_dir(
 }
 
 /// The folder that the New Thread stage starts in: `$HELYX_INITIAL_CWD`, as
-/// `helyx code [dir]` sets it, else the current directory. A folder that is
+/// A CLI launcher sets it, else the current directory. A folder that is
 /// not a directory, and the root that Finder launches an app in, are none.
 pub fn resolve_initial_cwd() -> Option<PathBuf> {
     initial_cwd(
@@ -502,7 +502,7 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "helyx-code-test-{name}-{}-{}",
+            "helyx-desktop-test-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
