@@ -67,15 +67,21 @@ function Approval({ ask, busy, send }: { ask: Ask; busy: boolean; send: Send }) 
   const { c } = useTheme();
   if (ask.request.type !== "approval") return null;
   const { command, reason } = readArguments(ask.request.arguments);
+  const summary = ask.request.text.trim();
   return (
     <View style={{ gap: 10 }}>
       <T variant="title">{`Run ${ask.request.tool}?`}</T>
+      {summary ? (
+        <T variant="ui" tone="ink2">
+          {summary}
+        </T>
+      ) : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ backgroundColor: c.block, borderRadius: radius.block }} contentContainerStyle={{ padding: 10 }}>
         <T variant="code" selectable>
           {command}
         </T>
       </ScrollView>
-      {reason ? (
+      {reason && reason !== summary ? (
         <T variant="ui" tone="ink2">
           {reason}
         </T>
