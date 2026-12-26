@@ -23,5 +23,5 @@
     },
     "types": ["vite/client", "node"]
   },
-  "include": ["src", "../shared", "../../apps/coding_agent/clients/desktop", "vite.config.ts"]
+  "include": ["src", "../shared", "../../apps/*/clients/desktop", "vite.config.ts"]
 }

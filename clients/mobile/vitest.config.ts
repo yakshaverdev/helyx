@@ -6,7 +6,7 @@ export default defineConfig({
   test: {
     include: [
       "src/__tests__/**/*.test.ts",
-      "../../apps/coding_agent/clients/mobile/__tests__/**/*.test.ts",
+      "../../apps/*/clients/mobile/__tests__/**/*.test.ts",
     ],
     environment: "node",
   },
