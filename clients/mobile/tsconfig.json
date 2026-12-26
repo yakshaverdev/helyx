@@ -14,6 +14,6 @@
     },
     "types": ["node"]
   },
-  "include": ["**/*.ts", "**/*.tsx", "../../apps/coding_agent/clients/mobile/**/*.ts", "../../apps/coding_agent/clients/mobile/**/*.tsx"],
+  "include": ["**/*.ts", "**/*.tsx", "../../apps/*/clients/mobile/**/*.ts", "../../apps/*/clients/mobile/**/*.tsx"],
   "exclude": ["node_modules", "modules/helyx-ffi/ios", "modules/helyx-ffi/android"]
 }

@@ -50,7 +50,7 @@ export default defineConfig({
     environment: "node",
     include: [
       "src/__tests__/**/*.test.{ts,tsx}",
-      "../../apps/coding_agent/clients/desktop/__tests__/**/*.test.{ts,tsx}",
+      "../../apps/*/clients/desktop/__tests__/**/*.test.{ts,tsx}",
     ],
   },
 });
