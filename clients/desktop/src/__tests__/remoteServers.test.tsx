@@ -61,7 +61,6 @@ describe("remote servers", () => {
       providers: [],
       live: [],
       saved: [],
-      worktrees: [],
       followedId: null,
     });
     const local = mapWireState(view(), createClientMemory());

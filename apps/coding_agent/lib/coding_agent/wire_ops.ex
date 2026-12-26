@@ -1,7 +1,8 @@
 defmodule CodingAgent.WireOps do
   @moduledoc "Git, worktree, and checkpoint operations for coding clients."
   @behaviour Helyx.Transport.WebSocket.Extension
-  alias Helyx.{Checkpoint, Git, Worktree}
+  alias CodingAgent.Checkpoint
+  alias Helyx.{Git, Worktree}
   alias Helyx.Transport.WebSocket.Wire
 
   @impl true
@@ -10,13 +11,19 @@ defmodule CodingAgent.WireOps do
   @impl true
   def ops(_opts),
     do: %{
-      "worktrees.list" => %{access: :credential, params: %{"cwd" => {:required, :string}}},
+      "worktrees.list" => %{
+        access: :credential,
+        deadline: 30_000,
+        params: %{"cwd" => {:required, :string}}
+      },
       "worktrees.remove" => %{
         access: :credential,
+        deadline: 95_000,
         params: %{"path" => {:required, :string}, "force" => {:optional, :bool}}
       },
       "git.diff" => %{
         access: :credential,
+        deadline: 65_000,
         params: %{
           "cwd" => {:required, :string},
           "scope" => {:optional, &scope/1},
@@ -26,16 +33,26 @@ defmodule CodingAgent.WireOps do
       },
       "git.commit" => %{
         access: :credential,
+        deadline: 95_000,
         params: %{
           "cwd" => {:required, :string},
           "message" => {:required, :string},
           "paths" => {:optional, :strings}
         }
       },
-      "git.push" => %{access: :credential, params: %{"cwd" => {:required, :string}}},
-      "checkpoints.list" => %{access: :read, params: %{"session" => {:required, :string}}},
+      "git.push" => %{
+        access: :credential,
+        deadline: 80_000,
+        params: %{"cwd" => {:required, :string}}
+      },
+      "checkpoints.list" => %{
+        access: :read,
+        deadline: 70_000,
+        params: %{"session" => {:required, :string}}
+      },
       "checkpoints.diff" => %{
         access: :read,
+        deadline: 160_000,
         params: %{
           "session" => {:required, :string},
           "from" => {:required, :string},
@@ -45,6 +62,7 @@ defmodule CodingAgent.WireOps do
       },
       "checkpoints.restore" => %{
         access: :write,
+        deadline: 220_000,
         params: %{"session" => {:required, :string}, "turn_id" => {:required, :string}}
       }
     }

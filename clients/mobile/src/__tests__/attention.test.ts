@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { attentionGroups, filterThreads, relativeTime, sections, threadsOf, tomorrowAtNine, type Thread } from "../lib/attention";
-import { projectGrouping } from "../products/coding_agent/grouping";
+import { attentionGroups, filterThreads, relativeTime, sections, threadsOf, tomorrowAtNine, type Thread, type ThreadGroup } from "../lib/attention";
 import { EMPTY_SNAPSHOT, type Inbox } from "../lib/types";
+
+const byProject = (threads: Thread[]): ThreadGroup[] => {
+  const map = new Map<string, Thread[]>();
+  for (const t of threads) {
+    const key = t.project ?? "Unassigned";
+    map.set(key, [...(map.get(key) ?? []), t]);
+  }
+  return [...map.entries()].map(([key, items]) => ({
+    key,
+    label: key,
+    threads: items,
+    cwd: items.find((t) => t.cwd)?.cwd ?? null,
+  }));
+};
 
 const NOW = 1_800_000_000;
 const OPEN: Inbox = { pinned: false, snoozedUntil: null, settledAt: null, archivedAt: null, lastReadSeq: 0, state: "active", unread: false };
@@ -15,7 +28,7 @@ describe("sections", () => {
     const waiting = sections(
       [thread("a", { status: "waiting", activeAt: NOW - 10, project: "site" }), thread("b", { status: "waiting", activeAt: NOW - 5 }), thread("c")],
       NOW,
-      projectGrouping,
+      byProject,
     );
     expect(waiting.needs.map((t) => t.id)).toEqual(["b", "a"]);
     expect(waiting.groups.flatMap((g) => g.threads.map((t) => t.id))).toEqual(["c"]);
@@ -25,7 +38,7 @@ describe("sections", () => {
     expect(snoozed.snoozed).toHaveLength(0);
   });
 
-  it("groups open threads by project, pinned first, with the cwd for a new thread", () => {
+  it("groups open threads by a custom product grouper, pinned first, with the cwd for a new thread", () => {
     const s = sections(
       [
         thread("old", { activeAt: NOW - 500 }),
@@ -33,7 +46,7 @@ describe("sections", () => {
         thread("site-1", { project: "site", cwd: "/home/dev/site" }),
       ],
       NOW,
-      projectGrouping,
+      byProject,
     );
     expect(s.groups.map((g) => g.label)).toEqual(["helyx", "site"]);
     expect(s.groups[0].threads.map((t) => t.id)).toEqual(["pinned", "old"]);
@@ -76,15 +89,6 @@ describe("threadsOf and helpers", () => {
     });
     expect(threads[0]).toMatchObject({ id: "x", title: "proj", status: "running" });
     expect(threads[1]).toMatchObject({ id: "no-cwd", title: "no-cwd", cwd: null, status: "idle" });
-    const grouped = projectGrouping([
-      thread("n1", { project: null, cwd: null }),
-      thread("p1", { project: "helyx", cwd: null }),
-      thread("p2", { project: "helyx", cwd: "/home/dev/helyx" }),
-    ]);
-    expect(grouped).toMatchObject([
-      { key: "No project", cwd: null },
-      { key: "helyx", cwd: "/home/dev/helyx" },
-    ]);
     expect(filterThreads([thread("a", { title: "Fix the pairing race" }), thread("b", { title: "Docs" })], "pair race").map((t) => t.id)).toEqual(["a"]);
   });
 

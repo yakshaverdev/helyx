@@ -68,6 +68,8 @@ export interface Thread {
   title: string;
   /** The id of its project, or null. */
   project: string | null;
+  /** The working directory of the session, or null. */
+  cwd: string | null;
   /** `child`: a subagent. It shows inside its parent thread, never in the list. */
   parent: { session: string; kind: "thread" | "child" } | null;
   model: string;
@@ -172,24 +174,6 @@ export interface SessionView {
   durations: Record<string, number>;
 }
 
-/** What Helyx Code adds to a thread on one server. The shell does not read it. */
-export interface WorkspaceFacts {
-  cwd: string;
-  branch: string | null;
-  worktree: boolean;
-  /** The count of changed files. */
-  dirty: number;
-}
-
-/** The Workspace facts of the snapshot, for the coding product only. */
-export interface Workspaces {
-  threads: Record<string, WorkspaceFacts>;
-  /** The folder of each project, by project id. */
-  projects: Record<string, { path: string; git: boolean }>;
-  /** The project of `helyx code [dir]`. */
-  initial: string | null;
-}
-
 /** A server that the app can connect to: the local one, or a paired one by name. */
 export type ServerTarget = { kind: "local" } | { kind: "paired"; name: string };
 
@@ -211,7 +195,10 @@ export interface DesktopState {
   projects: Project[];
   threads: Thread[];
   followed: SessionView | null;
-  workspaces: Workspaces;
+  /** Local folder path of each project, by project id. */
+  folders: Record<string, string>;
+  /** Initial local folder/project when launched from a directory. */
+  initial_project: string | null;
 }
 
 /** A phone or desktop client app that is paired with the server, from `pair.list`. */
@@ -229,28 +216,6 @@ export interface PairLink {
   /** `helyx-pair:1:...`. */
   link: string;
   expires_ms: number;
-}
-
-export interface GitFile {
-  path: string;
-  status: "added" | "modified" | "deleted" | "untracked";
-  added: number | null;
-  removed: number | null;
-}
-
-export interface GitDiff {
-  diff: string;
-  truncated: boolean;
-  files: GitFile[];
-}
-
-/** The work tree of a session as it was when a turn ended. */
-export interface Checkpoint {
-  turn_id: string;
-  ref_name: string;
-  sha: string;
-  /** POSIX milliseconds. */
-  created_at: number;
 }
 
 export interface SearchHit {
@@ -288,14 +253,13 @@ export interface StartRequest {
   modes?: Record<string, string>;
   project?: string | null;
   cwd?: string | null;
-  /** Starts the session in a new worktree, from `base` or from the default branch. */
-  worktree?: { base: string | null } | null;
+  /** Additional start parameters contributed by a product extension. */
+  extra?: Record<string, unknown>;
 }
 
 /** A native menu item id, sent on `helyx:menu`. */
 export type MenuId =
   | "new_thread"
-  | "new_worktree_thread"
   | "open_project"
   | "attach"
   | "settings"
@@ -304,9 +268,6 @@ export type MenuId =
   | "toggle_sidebar"
   | "group_inbox"
   | "group_projects"
-  | "diff_drawer"
-  | "files_drawer"
-  | "checkpoints_drawer"
   | "command_palette"
   | "stash"
   | "interrupt"

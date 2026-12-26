@@ -2,7 +2,7 @@
 
 Fixtures of the wire protocol 1 (`docs/features/wire-protocol.md`) as plain JSON, for a client or a server in any language. They describe protocol 1 as it is, for a server with no authority; a server under a Hub (`docs/features/hub.md`) has no case here (see "Rules in prose only"), but the records feed of a user has its own file. Each file names its `protocol`; a protocol change fails the Elixir tests until the fixtures follow it.
 
-The Elixir code runs the server cases: `apps/coding_agent/test/coding_agent/transport/web_socket_fixtures_test.exs` runs `client_frames.json` against the server. In the shared TypeScript wire client (`clients/shared/wire/`, ADR 0019), `clients/desktop/src/__tests__/wireFixtures.test.ts` runs `bounds.json`, `server_frames.json`, `folds.json`, and `records.json`. In the Rust transport crate, `clients/rust/core/tests/pairing.rs` runs the `handshake` section of `server_frames.json` and `clients/rust/core/tests/bounds.rs` checks the transport constants against `bounds.json`.
+The Elixir code runs the server cases: `plugins/bundled/test/helyx/transport/web_socket_fixtures_test.exs` runs `client_frames.json` against the server. In the shared TypeScript wire client (`clients/shared/wire/`, ADR 0019), `clients/desktop/src/__tests__/wireFixtures.test.ts` runs `bounds.json`, `server_frames.json`, `folds.json`, and `records.json`. In the Rust transport crate, `clients/rust/core/tests/pairing.rs` runs the `handshake` section of `server_frames.json` and `clients/rust/core/tests/bounds.rs` checks the transport constants against `bounds.json`.
 
 ## The match rule
 

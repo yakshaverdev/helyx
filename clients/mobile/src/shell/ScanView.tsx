@@ -40,7 +40,7 @@ export function ScanView({ visible, onClose, onScan }: { visible: boolean; onClo
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 32 }}>
           {access.granted === false ? (
             <>
-              <Text style={[typeRoles.body, { color: WHITE, textAlign: "center" }]}>Helyx Code needs the camera to scan the code. Turn it on in Settings.</Text>
+              <Text style={[typeRoles.body, { color: WHITE, textAlign: "center" }]}>Helyx needs the camera to scan the code. Turn it on in Settings.</Text>
               <Pressable accessibilityRole="button" onPress={() => void Linking.openSettings()} style={{ marginTop: 16, minHeight: TOUCH, paddingHorizontal: 20, borderRadius: 10, backgroundColor: WHITE, justifyContent: "center" }}>
                 <Text style={[typeRoles.ui, { color: "#191817" }]}>Open Settings</Text>
               </Pressable>

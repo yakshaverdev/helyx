@@ -1,6 +1,6 @@
-# Helyx Code mobile companion
+# Helyx mobile companion
 
-The phone client of Helyx Code: React Native (New Architecture) and Expo SDK 58, in TypeScript. It draws The Quiet Board of `DESIGN.md` and `docs/features/helyx-ios-design.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the thin UniFFI transport `Tunnel` of `clients/rust/ffi`, while `clients/shared/wire/` (`WireClient`) owns protocol state and operations (ADR 0019). The server owns all thread state.
+The phone client of Helyx: React Native (New Architecture) and Expo SDK 58, in TypeScript. It draws The Quiet Board of `DESIGN.md` and `docs/features/helyx-ios-design.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the thin UniFFI transport `Tunnel` of `clients/rust/ffi`, while `clients/shared/wire/` (`WireClient`) owns protocol state and operations (ADR 0019). The server owns all thread state.
 
 ## Layout
 
@@ -18,11 +18,10 @@ src/
                            models, transcript, diff, pairing
   theme/                   The tokens of DESIGN.md and the System / Light / Dark provider
   shell/                   The product-neutral shell (no coding-agent words; a test checks it)
-  products/coding_agent/   Helyx Code: project groups, Changes sheet, context strip, start fields
   __tests__/               Vitest unit tests
 ```
 
-The shell knows regions, not products. `src/shell/contributions.ts` defines the regions: grouping, row facet, inspector pill and sheet, turn footer facts, context strip, New thread fields, block views, and a Settings group. `src/products/coding_agent/index.ts` fills them. With an empty registry (safe mode), the thread list shows `Working` and `Idle`, and a thread shows no pill, strip, or footer facts. `src/__tests__/shellBoundary.test.ts` fails when a shell file holds `git`, `worktree`, `branch`, `diff`, `checkout`, `commit`, `push`, or `permission`, also inside an identifier.
+The shell knows regions, not products. `src/shell/contributions.ts` defines the regions: grouping, row facet, inspector pill and sheet, turn footer facts, context strip, New thread fields, block views, and a Settings group. Products (such as `apps/coding_agent/clients/mobile/index.ts`) fill them. With an empty registry (safe mode), the thread list shows `Working` and `Idle`, and a thread shows no pill, strip, or footer facts. `src/__tests__/shellBoundary.test.ts` fails when a shell file holds `git`, `worktree`, `branch`, `diff`, `checkout`, `commit`, `push`, or `permission`, also inside an identifier.
 
 ## Develop
 
@@ -83,7 +82,11 @@ The mobile app supports signed JS-only OTA updates via `expo-updates` and `Helyx
 2. **Export and publish a bundle** from the server host:
 
 ```sh
+# Bare shell:
 cd clients/mobile && npx expo export --platform ios --output-dir /tmp/helyx-ios-export
+# Or with a product entry (e.g. Helyx Code):
+cd clients/mobile && HELYX_APP_ENTRY=../../apps/coding_agent/clients/mobile/App.tsx npx expo export --platform ios --output-dir /tmp/helyx-ios-export
+
 helyx mobile publish --version 0.3.1 --runtime-version 0.3.0 --platform ios --export-dir /tmp/helyx-ios-export
 ```
 

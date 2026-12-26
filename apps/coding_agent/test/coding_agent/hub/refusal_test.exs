@@ -56,7 +56,7 @@ defmodule CodingAgent.Hub.RefusalTest do
 
     start = %{"cwd" => repo, "model" => "fake/echo"}
     %{"result" => %{"session" => session}} = Client.request(owner, "1", "start", start)
-    {:ok, _made} = Helyx.Checkpoint.capture(repo, session, "t1", hold: false)
+    {:ok, _made} = CodingAgent.Checkpoint.capture(repo, session, "t1", hold: false)
 
     assert %{"result" => %{"checkpoints" => [%{"turn_id" => "t1"}]}} =
              Client.request(owner, "2", "checkpoints.list", %{"session" => session})

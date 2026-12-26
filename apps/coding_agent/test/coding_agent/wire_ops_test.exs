@@ -7,7 +7,8 @@ defmodule CodingAgent.WireOpsTest do
   @moduletag :integration
   @moduletag :tmp_dir
 
-  alias Helyx.{Checkpoint, Hub, Worktree}
+  alias CodingAgent.Checkpoint
+  alias Helyx.{Hub, Worktree}
   alias Helyx.Provider.Fake
   alias Helyx.Test.WireClient, as: Client
   alias Helyx.Transport.WebSocket

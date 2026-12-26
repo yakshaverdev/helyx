@@ -3,9 +3,10 @@ defmodule CodingAgent.AppLauncher do
   `helyx --app code` and `helyx code`: opens Helyx Code, the Tauri desktop app
   of `clients/desktop` (ADR 0017), on the server of the data folder
   (`docs/features/helyx-code-design.md`, section 5). The binary is the first
-  executable `helyx-code` of `$HELYX_DESKTOP_BIN`,
+  executable `helyx-code` or `helyx-desktop` of `$HELYX_DESKTOP_BIN`,
   `/Applications/Helyx Code.app/Contents/MacOS/helyx-code`,
-  `~/.helyx/bin/helyx-code`, `clients/desktop/src-tauri/target/release` and
+  `/Applications/Helyx.app/Contents/MacOS/helyx-desktop`,
+  `~/.helyx/bin/`, `clients/desktop/src-tauri/target/release` and
   `target/debug` of the source tree, and the `PATH`.
 
   The app gets the data folder as its one argument and as `HELYX_DATA_DIR`,
@@ -16,12 +17,13 @@ defmodule CodingAgent.AppLauncher do
   import Bitwise
 
   @apps ["code"]
-  @binary "helyx-code"
-  @bundle "Helyx Code.app/Contents/MacOS/helyx-code"
+  @binaries ["helyx-code", "helyx-desktop"]
+  @bundles ["Helyx Code.app/Contents/MacOS/helyx-code", "Helyx.app/Contents/MacOS/helyx-desktop"]
   @applications "/Applications"
   @root Path.expand("../../../..", __DIR__)
-  @hint "no #{@binary} found; build Helyx Code with: " <>
-          "cd clients/desktop && npm install && npm run tauri build"
+  @hint "no helyx-code or helyx-desktop found; build Helyx Code with: " <>
+          "cd clients/desktop && npm install && " <>
+          "HELYX_ENTRY=../../apps/coding_agent/clients/desktop/main.tsx npm run tauri build"
 
   # Detach the app into its own session (or a nohup child without `setsid`) so it outlives `helyx`.
   @detach ~S"""
@@ -74,7 +76,9 @@ defmodule CodingAgent.AppLauncher do
   def resolve(env, root, applications \\ @applications) do
     tauri = Path.join([root, "clients", "desktop", "src-tauri", "target"])
 
-    ([env["HELYX_DESKTOP_BIN"], Path.join(applications, @bundle)] ++ candidates(env, tauri))
+    ([env["HELYX_DESKTOP_BIN"]] ++
+       Enum.map(@bundles, &Path.join(applications, &1)) ++
+       candidates(env, tauri))
     |> Enum.find(&executable?/1)
     |> case do
       nil -> :error
@@ -84,13 +88,20 @@ defmodule CodingAgent.AppLauncher do
 
   # `~/.helyx/bin`, the release and debug builds of `target`, and the `PATH`.
   defp candidates(env, target) do
-    home = if env["HOME"], do: [Path.join([env["HOME"], ".helyx", "bin", @binary])], else: []
+    home =
+      if env["HOME"],
+        do: Enum.map(@binaries, &Path.join([env["HOME"], ".helyx", "bin", &1])),
+        else: []
+
+    built =
+      for dir <- ["release", "debug"], bin <- @binaries, do: Path.join([target, dir, bin])
 
     path =
-      for dir <- String.split(env["PATH"] || "", ":", trim: true), do: Path.join(dir, @binary)
+      for dir <- String.split(env["PATH"] || "", ":", trim: true),
+          bin <- @binaries,
+          do: Path.join(dir, bin)
 
-    home ++
-      [Path.join([target, "release", @binary]), Path.join([target, "debug", @binary])] ++ path
+    home ++ built ++ path
   end
 
   defp executable?(path) when path in [nil, ""], do: false

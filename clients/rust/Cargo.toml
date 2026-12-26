@@ -5,3 +5,4 @@ members = ["core", "net", "ffi"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.99"
+license = "MIT"

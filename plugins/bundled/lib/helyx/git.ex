@@ -220,7 +220,7 @@ defmodule Helyx.Git do
   end
 
   @doc false
-  # The bounded git runner shared with `Helyx.Worktree` and `Helyx.Checkpoint`:
+  # The bounded git runner shared with `Helyx.Worktree` and product git modules:
   # the output is kept by `:keep` (`{:head, bytes}` or `{:tail, bytes}`), and
   # `hold: false` releases each group at its end (ADR 0004).
   @spec git([String.t()], Path.t(), pos_integer(), keyword()) ::

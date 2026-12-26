@@ -1,16 +1,17 @@
-# The Tauri v2 shell of Helyx Code (ADR 0017). It is its own package, out of
+# The Tauri v2 desktop shell of Helyx (ADR 0017). It is its own package, out of
 # the workspace of `clients/rust`, so that workspace builds on a headless
 # Linux host with no GTK or WebKit.
 [package]
-name = "helyx-code"
+name = "helyx-desktop"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Helyx Code: the Tauri v2 desktop shell over the Helyx client kit"
+license = "MIT"
+description = "Helyx: the Tauri v2 desktop shell over the Helyx client kit"
 publish = false
 
 [[bin]]
-name = "helyx-code"
+name = "helyx-desktop"
 path = "src/main.rs"
 
 [build-dependencies]

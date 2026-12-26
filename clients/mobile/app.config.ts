@@ -1,7 +1,7 @@
 import type { ExpoConfig } from "expo/config";
 import pkg from "./package.json";
 
-// The Helyx Code companion. expo-updates marks a downloaded bundle ready in
+// The Helyx mobile shell. expo-updates marks a downloaded bundle ready in
 // SQLite before JS runs, so only enable OTA when both HELYX_UPDATES_URL (HTTPS
 // with a CA-trusted cert) and HELYX_UPDATES_CODE_SIGNING_CERT (local file path
 // to the build-pinned PEM certificate file for native pre-commit manifest
@@ -13,14 +13,15 @@ const updatesEnabled = Boolean(updatesUrl && updatesCodeSigningCert);
 const easProjectId = process.env.EAS_PROJECT_ID ?? process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
 
 const config: ExpoConfig = {
-  name: "Helyx Code",
-  slug: "helyx-code",
+  name: "Helyx",
+  slug: "helyx",
   scheme: "helyx",
   version: pkg.version,
   orientation: "portrait",
   icon: "./assets/icon.png",
   userInterfaceStyle: "automatic",
   backgroundColor: "#fdfcfc",
+  experiments: { tsconfigPaths: false },
   runtimeVersion: { policy: "appVersion" },
   updates: {
     url: updatesUrl ?? "https://helyx.local/ota/manifest",
@@ -42,8 +43,8 @@ const config: ExpoConfig = {
     bundleIdentifier: "dev.helyx.mobile",
     supportsTablet: false,
     infoPlist: {
-      NSCameraUsageDescription: "Helyx Code uses the camera to scan the pairing code of your server.",
-      NSLocalNetworkUsageDescription: "Helyx Code connects to your Helyx server on the local network.",
+      NSCameraUsageDescription: "Helyx uses the camera to scan the pairing code of your server.",
+      NSLocalNetworkUsageDescription: "Helyx connects to your Helyx server on the local network.",
       NSBonjourServices: ["_helyx._tcp"],
       ITSAppUsesNonExemptEncryption: false,
     },
@@ -66,7 +67,7 @@ const config: ExpoConfig = {
     "expo-font",
     "expo-updates",
     "expo-notifications",
-    ["expo-camera", { cameraPermission: "Helyx Code uses the camera to scan the pairing code of your server.", microphonePermission: false, recordAudioAndroid: false }],
+    ["expo-camera", { cameraPermission: "Helyx uses the camera to scan the pairing code of your server.", microphonePermission: false, recordAudioAndroid: false }],
   ],
 };
 

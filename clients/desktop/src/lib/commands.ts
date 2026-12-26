@@ -41,10 +41,10 @@ export function parseComposerCommand(input: string): ComposerCommand {
 /** Resolves the folder context from the active thread or new-thread request. */
 export function commandScopeOf(state: DesktopState, thread: Thread | null, draftRequest: StartRequest): string | null {
   if (thread) {
-    return state.workspaces.threads[thread.session]?.cwd ?? null;
+    return thread.cwd;
   }
   if (draftRequest.cwd) return draftRequest.cwd;
-  if (draftRequest.project) return state.workspaces.projects[draftRequest.project]?.path ?? null;
+  if (draftRequest.project) return state.folders[draftRequest.project] ?? null;
   return null;
 }
 

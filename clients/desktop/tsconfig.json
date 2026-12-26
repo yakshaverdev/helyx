@@ -13,7 +13,15 @@
     "resolveJsonModule": true,
     "skipLibCheck": true,
     "noEmit": true,
+    "paths": {
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "react-dom": ["./node_modules/@types/react-dom"],
+      "react-dom/*": ["./node_modules/@types/react-dom/*"],
+      "vitest": ["./node_modules/vitest"],
+      "@fontsource/*": ["./node_modules/@fontsource/*"]
+    },
     "types": ["vite/client", "node"]
   },
-  "include": ["src", "../shared", "vite.config.ts"]
+  "include": ["src", "../shared", "../../apps/coding_agent/clients/desktop", "vite.config.ts"]
 }

@@ -1,4 +1,4 @@
-//! Helyx Code, the Tauri v2 desktop shell over the thin Rust transport tunnel
+//! Helyx Desktop, the Tauri v2 desktop shell over the thin Rust transport tunnel
 //! (ADR 0017, ADR 0019). Rust owns TLS/SPKI pinning, Ed25519/token handshake,
 //! local server discovery, paired server storage, native menus, and OS file
 //! helpers; `clients/shared/wire/` owns wire protocol state and operations.
@@ -89,7 +89,7 @@ fn make_pairing_hook(
                 Ok(true) => build_host_info(&data_dir, initial_cwd.as_deref(), &guard),
                 Ok(false) => return,
                 Err(err) => {
-                    eprintln!("helyx-code: could not persist paired target: {err}");
+                    eprintln!("helyx-desktop: could not persist paired target: {err}");
                     return;
                 }
             }
@@ -252,7 +252,7 @@ fn main() {
         std::env::var_os("HELYX_DATA_DIR"),
         std::env::var_os("HOME"),
     ) else {
-        eprintln!("helyx-code: no data folder: give one, or set HELYX_DATA_DIR or HOME");
+        eprintln!("helyx-desktop: no data folder: give one, or set HELYX_DATA_DIR or HOME");
         std::process::exit(2);
     };
     let initial_cwd = state::resolve_initial_cwd();
@@ -288,5 +288,5 @@ fn main() {
             open_in_finder,
         ])
         .run(tauri::generate_context!())
-        .expect("helyx-code: the app could not run");
+        .expect("helyx-desktop: the app could not run");
 }

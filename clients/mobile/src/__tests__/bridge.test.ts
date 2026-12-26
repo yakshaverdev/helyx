@@ -272,7 +272,6 @@ describe("createWireMobileBridge", () => {
     expect(latest!.recordsFeed).toBe(false);
 
     // Input validation before sending on the wire.
-    await expect(bridge.startSessionWith(null, null, { branch: "b", base: null, startFromOrigin: false }, "supervised", null)).rejects.toThrow(/folder/);
     await expect(bridge.setMode("live-1", null, null)).rejects.toThrow(/permission mode/);
     await expect(bridge.invokeOp("bad op", "{}")).rejects.toThrow();
     await expect(bridge.invokeOp("subscribe", "{}")).rejects.toThrow();
@@ -288,7 +287,7 @@ describe("createWireMobileBridge", () => {
     sendImpl = () => Promise.reject(new Error("native send failed"));
     const outcomes: Snapshot["outcomes"] = [];
     bridge.addSnapshotListener((s) => outcomes.push(...s.outcomes));
-    const sendId = await bridge.gitPush("/r");
+    const sendId = await bridge.invokeOp("product.ping", "{}");
     await vi.waitFor(() =>
       expect(outcomes.some((o) => o.send === sendId && o.outcome.type === "failed")).toBe(true),
     );

@@ -1,7 +1,7 @@
 // Unified diff text as files, hunks, and numbered lines, and the counts that
 // a pill or a file card shows (`+42 −11`).
 
-import type { DiffLine, GitFile } from "./types";
+import type { DiffLine } from "./types";
 
 export { parseUnifiedDiff, type DiffFile } from "../../../shared/diff";
 
@@ -21,7 +21,7 @@ export interface DiffTotals {
   removed: number;
 }
 
-export function totalsOfFiles(files: Pick<GitFile, "added" | "removed">[]): DiffTotals {
+export function totalsOfFiles(files: { added: number | null; removed: number | null }[]): DiffTotals {
   return files.reduce<DiffTotals>(
     (t, f) => ({ files: t.files + 1, added: t.added + (f.added ?? 0), removed: t.removed + (f.removed ?? 0) }),
     { files: 0, added: 0, removed: 0 },

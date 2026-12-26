@@ -2,12 +2,9 @@ import { Component, useMemo, type ReactNode } from "react";
 import { bootParams } from "./lib/boot";
 import { createBridge, type Bridge } from "./lib/bridge";
 import { beginLaunch } from "./lib/safeMode";
-import { codingAgent } from "./products/coding_agent";
 import type { Product } from "./shell/regions";
 import { Shell } from "./shell/Shell";
 
-/** The products of this app. Helyx Code is the bare shell with one product. */
-const PRODUCTS: Product[] = [codingAgent];
 const NO_PRODUCTS: Product[] = [];
 
 /** Single bridge instance per webview so React StrictMode never attaches twice. */
@@ -39,7 +36,7 @@ class SafeMode extends Component<{ children: (safe: boolean) => ReactNode; safe:
   }
 }
 
-export function App({ bridge: given }: { bridge?: Bridge } = {}) {
+export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge; products?: Product[] } = {}) {
   const bridge = given ?? defaultBridge();
   const safe = useMemo(() => {
     const asked = bridge.preview && bootParams(window.location.hash).safe === "1";
@@ -49,5 +46,5 @@ export function App({ bridge: given }: { bridge?: Bridge } = {}) {
       return asked;
     }
   }, [bridge]);
-  return <SafeMode safe={safe}>{(bare) => <Shell key={bare ? "bare" : "full"} bridge={bridge} products={bare ? NO_PRODUCTS : PRODUCTS} />}</SafeMode>;
+  return <SafeMode safe={safe}>{(bare) => <Shell key={bare ? "bare" : "full"} bridge={bridge} products={bare ? NO_PRODUCTS : products} />}</SafeMode>;
 }

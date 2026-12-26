@@ -3,6 +3,7 @@ name = "helyx-client-net"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "The network layer of the Helyx client kit: the WebSocket thread, its waits, and its reconnect rules"
 publish = false
 

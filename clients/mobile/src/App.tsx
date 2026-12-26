@@ -44,7 +44,19 @@ function getAppRuntime(): { store: Store; ota: OtaController } | null {
   return appRuntime;
 }
 
+export type ProductLoader = (store: Store) => { products: Product[]; boot?: () => void };
+
+export interface AppProps {
+  loadProducts?: ProductLoader;
+}
+
+const emptyProducts: ProductLoader = () => ({ products: NO_PRODUCTS });
+
 export default function App() {
+  return <HelyxApp />;
+}
+
+export function HelyxApp({ loadProducts = emptyProducts }: AppProps = {}) {
   const [fontsLoaded] = useFonts({ HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold });
   const runtime = getAppRuntime();
   const [boot, setBoot] = useState<BootState | null>(null);
@@ -65,16 +77,7 @@ export default function App() {
         // launch counter and decides safe mode. In release Metro builds a
         // module-init error triggers a fatal crash on launches 1–2, after which
         // launch 3 enters safe mode without ever evaluating the product module.
-        const loaded = loadProductsSafely<Product>(b, () => {
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          const mod = require("./products/coding_agent") as
-            | { PRODUCTS?: Product[]; bootCodingAgent?: (s: Store) => void }
-            | undefined;
-          if (!mod || !Array.isArray(mod.PRODUCTS) || typeof mod.bootCodingAgent !== "function") {
-            throw new Error("coding_agent product module failed to initialize");
-          }
-          return { products: mod.PRODUCTS, boot: () => mod.bootCodingAgent!(store) };
-        });
+        const loaded = loadProductsSafely<Product>(b, () => loadProducts(store));
         setBoot(loaded.boot);
         setProducts(loaded.products);
         void store.boot();
@@ -89,7 +92,7 @@ export default function App() {
       live = false;
       sub.remove();
     };
-  }, [runtime]);
+  }, [runtime, loadProducts]);
 
   // Only start the 30s healthy-boot heartbeat once the shell is actually ready
   // (fonts loaded + boot finished + not in safe mode) so a stuck splash screen

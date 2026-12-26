@@ -73,7 +73,7 @@ Every `req` gets one `res`: `ok: true` with the result, or `ok: false` with an e
 | `git.diff` | `{cwd, scope?, base?}`: `scope` is `"uncommitted"` (default: the work tree and the index against `HEAD`) or `"branch"` (the commits since the merge base of `HEAD` with `base`; with no `base`, `origin/HEAD`, else the upstream, else `HEAD`); `base` needs `"branch"` | `{diff, truncated, files: [git_file]}`: the unified diff, at most 524,288 bytes, and at most 1,000 files; `"uncommitted"` lists the untracked files too, with no lines in `diff`; `added` and `removed` are null for a binary or untracked file; `truncated` is true when either was cut | `failed`, with the reason as `text` |
 | `git.commit` | `{cwd, message, paths?}`: with no `paths`, every change of the work tree, untracked files too; with `paths`, only those | `{sha}`: the new commit | `failed`, with the reason as `text` (also nothing to commit) |
 | `git.push` | `{cwd}` | `{output}`: the end of the git output, at most 4,096 bytes. A branch with no upstream pushes to `origin` with `--set-upstream` | `failed`, with the reason as `text` |
-| `checkpoints.list` | `{session}` | `{checkpoints: [checkpoint]}`: the turn checkpoints of the session in the git repository of its folder (`Helyx.Checkpoint`, captured by `Helyx.Hook.Checkpoint` when a turn ends `done`), newest first | `session_not_found`, `failed`, with the reason as `text` (also a folder that is not in a git work tree) |
+| `checkpoints.list` | `{session}` | `{checkpoints: [checkpoint]}`: the turn checkpoints of the session in the git repository of its folder (`CodingAgent.Checkpoint`, captured by `CodingAgent.Hook.Checkpoint` when a turn ends `done`), newest first | `session_not_found`, `failed`, with the reason as `text` (also a folder that is not in a git work tree) |
 | `checkpoints.diff` | `{session, from, to?}`: `from` and `to` are each a turn id of the session or its full ref `refs/helyx/checkpoints/<session>/<turn_id>`; a ref of another session is `bad_params`. With no `to`, the diff goes to the current work tree | `{diff, truncated}`: the unified diff, at most 524,288 bytes; `truncated` is true when it was cut | `bad_params`, `session_not_found`, `failed`, with the reason as `text` (also a checkpoint that does not exist) |
 | `checkpoints.restore` | `{session, turn_id}` | `{restored: true, turn_id}`: the work tree of the folder is as at the checkpoint; a file that is not ignored and not in the checkpoint is deleted. The index and `HEAD` do not change | `session_not_found`, `failed`, with the reason as `text`, and under a Hub `forbidden` |
 | `push.register` | `{device_id, token, platform?}`: `token` is an Expo push token; `platform` is `"ios"`, `"android"`, or `"web"` | `{}`: `Helyx.Push.register/4` with the `:push` server of the transport, in place of the old token of the device | `bad_params` (also a token or platform that `Helyx.Push` refuses), `unavailable` (the transport has no `:push`), `failed` (also a full device list), and `forbidden` under a custom authority |
@@ -139,7 +139,7 @@ Past its deadline, an operation answers `timeout`: the outcome is unknown. The c
 | `git.diff` | 65,000 ms | at most four git commands of 15,000 ms each (`Helyx.Git`): the base of `"branch"` (at most two) or the untracked files of `"uncommitted"`, the diff, and its file list; and a margin of 5,000 ms |
 | `git.commit` | 95,000 ms | a `git add` of 15,000 ms, a `git commit` of 60,000 ms with its hooks, and a `git rev-parse` of 15,000 ms; and a margin of 5,000 ms |
 | `git.push` | 80,000 ms | the check of the upstream, 15,000 ms, and a `git push` of 60,000 ms; and a margin of 5,000 ms |
-| `checkpoints.list` | 70,000 ms | two git commands of 30,000 ms each (`Helyx.Checkpoint`): the repository check and the `git for-each-ref`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
+| `checkpoints.list` | 70,000 ms | two git commands of 30,000 ms each (`CodingAgent.Checkpoint`): the repository check and the `git for-each-ref`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `checkpoints.diff` | 160,000 ms | at most five git commands of 30,000 ms each: the repository check, the check of `from`, the snapshot of the work tree (two) with no `to`, and the diff; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `checkpoints.restore` | 220,000 ms | at most seven git commands of 30,000 ms each: the repository check, the check of the checkpoint, the snapshot of the work tree (two), the list of the files to delete, `git read-tree`, and `git checkout-index`; 5,000 ms for the lookup of the session folder; and a margin of 5,000 ms |
 | `session.aside`, `session.handoff` | 35,000 ms | one `Helyx.UtilityModel` call, at most 30,000 ms, and a margin of 5,000 ms |
@@ -221,7 +221,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "unknown_project"
            | "too_many_schedules" | "unknown_schedule"
            | "too_many_event_subscriptions" | "unknown_subscription"
-           | "too_many_links" | "no_public_listener" | "dirty_worktree"
+           | "too_many_links" | "no_public_listener"
            | "unavailable"
 
 op = "sessions.live" | "providers.list" | "commands.list" | "sessions.saved" | "start" | "resume" | "subscribe"

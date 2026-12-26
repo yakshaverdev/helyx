@@ -43,4 +43,4 @@ Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
 
 ## License
 
-MIT
+[MIT](LICENSE)

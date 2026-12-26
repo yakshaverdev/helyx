@@ -40,8 +40,10 @@ defmodule CodingAgent.AppLauncherTest do
       for {name, rel} <- [
             env: "env/helyx-code",
             bundle: "apps/Helyx Code.app/Contents/MacOS/helyx-code",
+            desktop_bundle: "apps/Helyx.app/Contents/MacOS/helyx-desktop",
             home: "home/.helyx/bin/helyx-code",
             release: "#{tauri}/release/helyx-code",
+            release_desktop: "#{tauri}/release/helyx-desktop",
             debug: "#{tauri}/debug/helyx-code",
             path: "path/helyx-code"
           ],
@@ -74,8 +76,9 @@ defmodule CodingAgent.AppLauncherTest do
 
     assert AppLauncher.run("code", tmp, tmp, server, opts) ==
              {:error,
-              "no helyx-code found; build Helyx Code with: " <>
-                "cd clients/desktop && npm install && npm run tauri build"}
+              "no helyx-code or helyx-desktop found; build Helyx Code with: " <>
+                "cd clients/desktop && npm install && " <>
+                "HELYX_ENTRY=../../apps/coding_agent/clients/desktop/main.tsx npm run tauri build"}
 
     stderr =
       capture_io(:stderr, fn ->

@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Helyx Code",
-  "mainBinaryName": "helyx-code",
+  "productName": "Helyx",
+  "mainBinaryName": "helyx-desktop",
   "version": "0.1.0",
-  "identifier": "dev.yakshaver.helyx.code",
+  "identifier": "dev.yakshaver.helyx",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Helyx Code",
+        "title": "Helyx",
         "width": 1280,
         "height": 840,
         "minWidth": 920,

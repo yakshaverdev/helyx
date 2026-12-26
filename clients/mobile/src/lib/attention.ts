@@ -83,7 +83,7 @@ export interface ThreadGroup {
   cwd: string | null;
 }
 
-/** A product groups the open threads its own way (Helyx Code: by project). */
+/** A product groups the open threads its own way (for example, by project). */
 export type Grouping = (open: Thread[]) => ThreadGroup[];
 
 export interface Sections {

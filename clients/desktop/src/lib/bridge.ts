@@ -28,18 +28,15 @@ import {
   type WireMessage,
   type WireProvider,
   type WireReply,
-  type WireWorktree,
 } from "../../../shared/wire";
 import { invokeError } from "./invoke";
 import { createMockBridge } from "./mock";
 import type {
   ActiveServer,
   Ask,
-  Checkpoint,
   ContentBlock,
   Delivery,
   DesktopState,
-  GitDiff,
   MenuId,
   Message,
   ModelInfo,
@@ -57,7 +54,6 @@ import type {
   StartRequest,
   Thread,
   UiBlock,
-  WorkspaceFacts,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -102,13 +98,6 @@ export interface Bridge {
   setMode(session: string, modes: Record<string, string>): Promise<void>;
   organizeSession(session: string, action: OrganizeAction): Promise<void>;
   searchSessions(query: string): Promise<SearchHit[]>;
-  gitDiff(cwd: string, scope: "uncommitted" | "branch"): Promise<GitDiff>;
-  gitCommit(cwd: string, message: string, paths: string[]): Promise<string>;
-  gitPush(cwd: string): Promise<string>;
-  checkpointsList(session: string): Promise<Checkpoint[]>;
-  /** The diff from the checkpoint of `from` to that of `to`, or to the work tree. */
-  checkpointsDiff(session: string, from: string, to?: string | null): Promise<{ diff: string; truncated: boolean }>;
-  checkpointsRestore(session: string, turnId: string): Promise<void>;
   /** A link that pairs a client app named `name` (1 to 64 of a-z, 0-9, and `_`). */
   pairCreate(name: string): Promise<PairLink>;
   /** The peers paired with the server, by kind and name. */
@@ -149,7 +138,6 @@ const MENU_MAP: Record<string, MenuId> = {
   "app.providers": "providers",
   "app.pair": "pairing",
   "file.new_thread": "new_thread",
-  "file.new_worktree_thread": "new_worktree_thread",
   "file.open_project": "open_project",
   "file.attach": "attach",
   "edit.stash_draft": "stash",
@@ -157,9 +145,6 @@ const MENU_MAP: Record<string, MenuId> = {
   "view.toggle_sidebar": "toggle_sidebar",
   "view.group_inbox": "group_inbox",
   "view.group_project": "group_projects",
-  "view.diff_drawer": "diff_drawer",
-  "view.files_drawer": "files_drawer",
-  "view.checkpoints_drawer": "checkpoints_drawer",
   "view.appearance_system": "appearance_system",
   "view.appearance_dark": "appearance_dark",
   "view.appearance_light": "appearance_light",
@@ -172,7 +157,6 @@ const MENU_MAP: Record<string, MenuId> = {
   "thread.settle": "settle",
   "thread.archive": "archive",
   "thread.mark_read": "mark_read",
-  "git.checkpoints": "checkpoints_drawer",
   "help.shortcuts": "shortcuts",
 };
 
@@ -182,14 +166,6 @@ export const OP_TIMEOUT_MARGIN_MS = 15_000;
 export const OP_TIMEOUT_MS = {
   abort: DEADLINES_MS.abort + OP_TIMEOUT_MARGIN_MS,
   stop: DEADLINES_MS.stop + OP_TIMEOUT_MARGIN_MS,
-  "worktrees.list": DEADLINES_MS["worktrees.list"] + OP_TIMEOUT_MARGIN_MS,
-  "worktrees.remove": DEADLINES_MS["worktrees.remove"] + OP_TIMEOUT_MARGIN_MS,
-  "git.diff": DEADLINES_MS["git.diff"] + OP_TIMEOUT_MARGIN_MS,
-  "git.commit": DEADLINES_MS["git.commit"] + OP_TIMEOUT_MARGIN_MS,
-  "git.push": DEADLINES_MS["git.push"] + OP_TIMEOUT_MARGIN_MS,
-  "checkpoints.list": DEADLINES_MS["checkpoints.list"] + OP_TIMEOUT_MARGIN_MS,
-  "checkpoints.diff": DEADLINES_MS["checkpoints.diff"] + OP_TIMEOUT_MARGIN_MS,
-  "checkpoints.restore": DEADLINES_MS["checkpoints.restore"] + OP_TIMEOUT_MARGIN_MS,
   "session.aside": DEADLINES_MS["session.aside"] + OP_TIMEOUT_MARGIN_MS,
   "session.handoff": DEADLINES_MS["session.handoff"] + OP_TIMEOUT_MARGIN_MS,
 } as const;
@@ -197,13 +173,6 @@ export const OP_TIMEOUT_MS = {
 const NEW_THREAD_PERMISSION = "auto_accept_edits";
 const FOLDERS_KEY = "helyx:folders";
 const CUSTOM_OP_RE = /^[A-Za-z0-9._-]{1,128}$/;
-/** Max concurrent background `worktrees.list` probes (reserves request slots for user ops). */
-const MAX_WORKTREE_IN_FLIGHT = 2;
-/** Pause background worktree probes once this many requests are already in flight. */
-const MAX_OUTSTANDING_FOR_BG = 8;
-/** Maximum retry attempts per folder and epoch for transient `busy`/`not_ready` errors. */
-const MAX_WORKTREE_RETRIES = 3;
-const WORKTREE_RETRY_BASE_MS = 100;
 
 function normalizeInteractionMode(mode: string): string {
   return mode === "build" ? "default" : mode;
@@ -250,7 +219,6 @@ export interface WireBridgeViewInput {
   providers: readonly WireProvider[];
   live: readonly LiveSession[];
   saved: readonly SavedSession[];
-  worktrees: readonly WireWorktree[];
   followedId: string | null;
 }
 
@@ -363,14 +331,12 @@ export function observeWireTurn(sessionId: string | null, state: SessionFoldStat
 
 /** Pure projection from `WireClient` + host metadata into Desktop's `DesktopState`. */
 export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, now = Date.now()): DesktopState {
-  const { wire, host, hasRecords, providers, live, saved, worktrees, followedId } = input;
-  const wtByPath = new Map(worktrees.map((w) => [w.path, w]));
-  const facts: Record<string, WorkspaceFacts> = {};
-  const folders: Record<string, { path: string; git: boolean }> = {};
+  const { wire, host, hasRecords, providers, live, saved, followedId } = input;
+  const folders: Record<string, string> = {};
   const projects: Project[] = [];
   const addProject = (id: string, path: string) => {
     if (folders[id]) return;
-    folders[id] = { path, git: true };
+    folders[id] = path;
     projects.push({ id, name: folderName(id) });
   };
 
@@ -382,15 +348,8 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
     for (const path of memory.folders) addProject(path, path);
   }
 
-  const workspace = (session: string, cwd: string | null, hubProject: string | null): string | null => {
+  const projectOf = (cwd: string | null, hubProject: string | null): string | null => {
     if (!cwd) return hubProject;
-    const wt = wtByPath.get(cwd);
-    facts[session] = {
-      cwd,
-      branch: wt?.branch ?? null,
-      worktree: Boolean(wt && (/(^|\/)\.?worktrees\//.test(wt.path) || wt.branch?.startsWith("helyx/"))),
-      dirty: wt?.dirty ?? 0,
-    };
     const id = hubProject ?? cwd;
     addProject(id, cwd);
     return id;
@@ -400,7 +359,8 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
     ? wire.records.rows.map((r) => ({
         session: r.session,
         title: r.title || r.prompt || r.session,
-        project: workspace(r.session, r.cwd, r.project),
+        project: projectOf(r.cwd, r.project),
+        cwd: r.cwd,
         parent: r.parent ? { session: r.parent.session, kind: r.parent.kind } : null,
         model: r.model,
         status: r.status,
@@ -419,7 +379,8 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
           (l): Thread => ({
             session: l.id,
             title: l.id,
-            project: workspace(l.id, l.cwd, null),
+            project: projectOf(l.cwd, null),
+            cwd: l.cwd,
             parent: null,
             model: l.model,
             status: l.running ? "running" : "idle",
@@ -440,7 +401,8 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
             (s): Thread => ({
               session: s.id,
               title: s.prompt || s.id,
-              project: workspace(s.id, s.cwd, null),
+              project: projectOf(s.cwd, null),
+              cwd: s.cwd,
               parent: null,
               model: s.model,
               status: "stopped",
@@ -528,7 +490,8 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
     projects,
     threads,
     followed,
-    workspaces: { threads: facts, projects: folders, initial: isRemote ? null : host.initialCwd },
+    folders,
+    initial_project: isRemote ? null : host.initialCwd,
   };
 }
 
@@ -564,24 +527,13 @@ export function createWireBridge(
   let deferredLocalHost: HostInfo | null = null;
   let hostLoaded = false;
   let hasRecords = false;
-  let recordsEpoch = 0;
-  let liveEpoch = 0;
-  let bootstrappingEpoch = 0;
   let providers: WireProvider[] = [];
   let live: LiveSession[] = [];
   let saved: SavedSession[] = [];
-  const worktrees = new Map<string, WireWorktree>();
-  const fetchedWorktreeCwds = new Set<string>();
-  const worktreeRetries = new Map<string, number>();
-  const worktreeRetryAfter = new Map<string, number>();
-  let worktreesInFlight = 0;
-  let worktreeRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  let worktreeRetryDueAt = 0;
   let followedId: string | null = null;
   let followSeq = 0;
   let lastConnectedEpoch = 0;
   let hostSyncedEpoch = 0;
-  let pausedForSwitchEpoch = 0;
   let lastFollowedInstance: string | null = null;
   let lastPermMode: string | null = null;
   let lastInterMode: string | null = null;
@@ -591,7 +543,6 @@ export function createWireBridge(
     onReconcileFailed: (_session, op, code) => {
       if (op === "records.subscribe" && code === "unknown_op") {
         hasRecords = false;
-        recordsEpoch = 0;
         void fetchLiveFallback();
       }
     },
@@ -602,14 +553,6 @@ export function createWireBridge(
     return dl === null
       ? client.request<T>(op, params)
       : client.request<T>(op, params, { timeoutMs: dl + OP_TIMEOUT_MARGIN_MS });
-  }
-
-  function clearWorktreeRetry(): void {
-    if (worktreeRetryTimer !== null) {
-      clearTimeout(worktreeRetryTimer);
-      worktreeRetryTimer = null;
-    }
-    worktreeRetryDueAt = 0;
   }
 
   function snapshotNow(): DesktopState {
@@ -624,7 +567,6 @@ export function createWireBridge(
         providers,
         live,
         saved,
-        worktrees: [...worktrees.values()],
         followedId,
       },
       memory,
@@ -643,8 +585,6 @@ export function createWireBridge(
       const reply = await typedRequest("sessions.live");
       if (client.getSnapshot().epoch !== epoch || reply.kind !== "sessions_live") return;
       live = reply.sessions;
-      liveEpoch = epoch;
-      pumpWorktrees();
       emit();
     } catch {
       // ignore transient startup errors
@@ -652,15 +592,11 @@ export function createWireBridge(
   }
 
   async function bootstrapEpoch(epoch: number): Promise<void> {
-    bootstrappingEpoch = epoch;
-    // Send provider and saved-session requests before `subscribeRecords()` notifies
-    // synchronously, so background worktree probes never starve startup requests.
     const provP = typedRequest("providers.list");
     const savedP = typedRequest("sessions.saved", { limit: 256 });
     client.subscribeRecords();
     const [provRes, savedRes] = await Promise.allSettled([provP, savedP]);
     if (client.getSnapshot().epoch !== epoch) return;
-    if (bootstrappingEpoch === epoch) bootstrappingEpoch = 0;
     let changed = false;
     if (provRes.status === "fulfilled" && provRes.value.kind === "providers") {
       providers = provRes.value.providers;
@@ -670,119 +606,15 @@ export function createWireBridge(
       saved = savedRes.value.items;
       changed = true;
     }
-    pumpWorktrees();
     if (changed) emit();
-  }
-
-  function collectWorktreeCwds(snap: WireClientSnapshot, now: number): { ready: string[]; nextWaitMs: number | null } {
-    const cwds = new Set<string>();
-    // Require both the live tunnel transport (`remote === null`) AND host metadata
-    // to agree we are connected to the local server before probing local paths.
-    if (
-      snap.status.kind === "connected" &&
-      snap.status.remote === null &&
-      hostInfo.activeServer.kind === "local" &&
-      hostInfo.initialCwd
-    ) {
-      cwds.add(hostInfo.initialCwd);
-    }
-    // Never read stale record rows retained from a prior server/epoch.
-    if (hasRecords && recordsEpoch === snap.epoch) {
-      for (const r of snap.records.rows) if (r.cwd) cwds.add(r.cwd);
-    }
-    if (liveEpoch === snap.epoch) {
-      for (const l of live) if (l.cwd) cwds.add(l.cwd);
-    }
-    const ready: string[] = [];
-    let nextWaitMs: number | null = null;
-    for (const cwd of cwds) {
-      if (fetchedWorktreeCwds.has(cwd)) continue;
-      const retryAt = worktreeRetryAfter.get(cwd);
-      if (retryAt !== undefined && retryAt > now) {
-        const wait = retryAt - now;
-        nextWaitMs = nextWaitMs === null ? wait : Math.min(nextWaitMs, wait);
-        continue;
-      }
-      worktreeRetryAfter.delete(cwd);
-      ready.push(cwd);
-    }
-    return { ready, nextWaitMs };
-  }
-
-  function scheduleWorktreePump(delayMs: number): void {
-    const dueAt = Date.now() + delayMs;
-    if (worktreeRetryTimer !== null && worktreeRetryDueAt <= dueAt) return;
-    clearWorktreeRetry();
-    worktreeRetryDueAt = dueAt;
-    worktreeRetryTimer = setTimeout(() => {
-      worktreeRetryTimer = null;
-      worktreeRetryDueAt = 0;
-      pumpWorktrees();
-    }, delayMs);
-  }
-
-  function pumpWorktrees(): void {
-    const snap = client.getSnapshot();
-    if (snap.status.kind !== "connected") return;
-    if (snap.epoch === pausedForSwitchEpoch) return;
-    if (bootstrappingEpoch === snap.epoch) return;
-    const epoch = snap.epoch;
-    const { ready, nextWaitMs } = collectWorktreeCwds(snap, Date.now());
-    if (nextWaitMs !== null) scheduleWorktreePump(nextWaitMs);
-    for (const cwd of ready) {
-      if (worktreesInFlight >= MAX_WORKTREE_IN_FLIGHT) break;
-      if (client.getSnapshot().outstanding.length >= MAX_OUTSTANDING_FOR_BG) {
-        scheduleWorktreePump(50);
-        break;
-      }
-      fetchedWorktreeCwds.add(cwd);
-      worktreesInFlight++;
-      void typedRequest("worktrees.list", { cwd })
-        .then((reply) => {
-          if (client.getSnapshot().epoch !== epoch) return;
-          worktreesInFlight = Math.max(0, worktreesInFlight - 1);
-          worktreeRetries.delete(cwd);
-          worktreeRetryAfter.delete(cwd);
-          if (reply.kind === "worktrees") {
-            for (const wt of reply.worktrees) worktrees.set(wt.path, wt);
-            emit();
-          }
-          pumpWorktrees();
-        })
-        .catch((err: unknown) => {
-          if (client.getSnapshot().epoch !== epoch) return;
-          worktreesInFlight = Math.max(0, worktreesInFlight - 1);
-          const transient =
-            err instanceof WireError && (err.code === "busy" || err.code === "not_ready");
-          const attempt = (worktreeRetries.get(cwd) ?? 0) + 1;
-          if (transient && attempt <= MAX_WORKTREE_RETRIES) {
-            const delay = WORKTREE_RETRY_BASE_MS * 2 ** (attempt - 1);
-            worktreeRetries.set(cwd, attempt);
-            worktreeRetryAfter.set(cwd, Date.now() + delay);
-            fetchedWorktreeCwds.delete(cwd);
-            scheduleWorktreePump(delay);
-          } else {
-            pumpWorktrees();
-          }
-        });
-    }
   }
 
   /** Clears server-specific lists on server switches (`starting` / `activeServer` change). */
   function clearServerCaches(): void {
     hasRecords = false;
-    recordsEpoch = 0;
-    liveEpoch = 0;
-    bootstrappingEpoch = 0;
     providers = [];
     live = [];
     saved = [];
-    worktrees.clear();
-    fetchedWorktreeCwds.clear();
-    worktreeRetries.clear();
-    worktreeRetryAfter.clear();
-    worktreesInFlight = 0;
-    clearWorktreeRetry();
     memory.modes.clear();
   }
 
@@ -804,7 +636,6 @@ export function createWireBridge(
     }
     if (snap.recordsLive && snap.status.kind === "connected") {
       hasRecords = true;
-      recordsEpoch = snap.epoch;
     }
 
     const fold = followedId ? snap.sessions.get(followedId) ?? null : null;
@@ -821,21 +652,13 @@ export function createWireBridge(
     lastInterMode = fold?.interaction_mode ?? null;
 
     if (snap.status.kind === "starting") {
-      pausedForSwitchEpoch = 0;
       clearServerCaches();
       clearFollowedSession();
     } else if (snap.status.kind === "connected" && snap.epoch !== lastConnectedEpoch) {
-      // On reconnect to the same server, preserve threads/providers/worktrees until
+      // On reconnect to the same server, preserve threads/providers until
       // the new epoch's replies replace them (`docs/features/client-kit.md:66`).
       lastConnectedEpoch = snap.epoch;
-      fetchedWorktreeCwds.clear();
-      worktreeRetries.clear();
-      worktreeRetryAfter.clear();
-      worktreesInFlight = 0;
-      clearWorktreeRetry();
       void bootstrapEpoch(snap.epoch);
-    } else if (snap.status.kind === "connected") {
-      pumpWorktrees();
     }
     emit();
   }
@@ -860,7 +683,7 @@ export function createWireBridge(
     // If the host switched back to Local while the old remote tunnel is still
     // connected, defer exposing `active_server: local` until the remote connection
     // ends (`starting` / `connected(remote: null)`), so the UI does not remount
-    // the Local frame while the remote guard still hides `workspaces.initial`.
+    // the Local frame while the remote guard still hides `initial_project`.
     if (
       switched &&
       info.activeServer.kind === "local" &&
@@ -870,7 +693,6 @@ export function createWireBridge(
       hostLoaded = true;
       deferredLocalHost = info;
       followSeq++;
-      pausedForSwitchEpoch = snap.epoch;
       clearServerCaches();
       clearFollowedSession();
       emit();
@@ -887,9 +709,6 @@ export function createWireBridge(
     if (switched) {
       followSeq++;
       if (!alreadyOnNewEpoch) {
-        // Only suppress probes on the OLD connected epoch; if we are already on the
-        // new epoch's `starting` status, do not block probes once it reaches `connected`.
-        pausedForSwitchEpoch = snap.status.kind === "connected" ? snap.epoch : 0;
         clearServerCaches();
       }
       clearFollowedSession();
@@ -961,12 +780,10 @@ export function createWireBridge(
         const params: JsonObject = {};
         if (r.cwd?.trim()) params.cwd = r.cwd;
         if (r.model) params.model = r.model;
-        if (r.worktree) {
-          if (!params.cwd) throw new Error("a worktree needs a folder");
-          const wt: JsonObject = { branch: `thread-${Date.now()}` };
-          const base = r.worktree.base?.trim();
-          if (base) wt.base = base;
-          params.worktree = wt;
+        if (r.extra) {
+          for (const [k, v] of Object.entries(r.extra)) {
+            if (v !== undefined && !(k in params)) params[k] = v as JsonObject[string];
+          }
         }
         params.permission_mode = r.modes?.permission ?? NEW_THREAD_PERMISSION;
         if (r.modes?.interaction) {
@@ -975,7 +792,7 @@ export function createWireBridge(
         if (r.effort) params.effort = r.effort;
 
         const reply = await typedRequest("start", params);
-        if (reply.kind !== "session" && reply.kind !== "worktree_session") {
+        if (reply.kind !== "session") {
           throw new Error("unexpected start reply");
         }
         const session = reply.session;
@@ -1095,66 +912,6 @@ export function createWireBridge(
       try {
         const rep = await typedRequest("sessions.search", { query, limit: 25 });
         return rep.kind === "sessions_search" ? rep.items : [];
-      } catch (err) {
-        throw formatWireError(err);
-      }
-    },
-
-    gitDiff: async (cwd, scope) => {
-      try {
-        const rep = await typedRequest("git.diff", { cwd, scope });
-        if (rep.kind !== "git_diff") throw new Error("unexpected git.diff reply");
-        return { diff: rep.diff, truncated: rep.truncated, files: rep.files };
-      } catch (err) {
-        throw formatWireError(err);
-      }
-    },
-
-    gitCommit: async (cwd, message, paths) => {
-      if (!paths.length) throw new Error("No files selected");
-      try {
-        const rep = await typedRequest("git.commit", { cwd, message, paths });
-        if (rep.kind !== "git_commit") throw new Error("unexpected git.commit reply");
-        return rep.sha;
-      } catch (err) {
-        throw formatWireError(err);
-      }
-    },
-
-    gitPush: async (cwd) => {
-      try {
-        const rep = await typedRequest("git.push", { cwd });
-        if (rep.kind !== "git_push") throw new Error("unexpected git.push reply");
-        return rep.output;
-      } catch (err) {
-        throw formatWireError(err);
-      }
-    },
-
-    checkpointsList: async (session) => {
-      try {
-        const rep = await typedRequest("checkpoints.list", { session });
-        return rep.kind === "checkpoints_list" ? rep.checkpoints : [];
-      } catch (err) {
-        throw formatWireError(err);
-      }
-    },
-
-    checkpointsDiff: async (session, from, to) => {
-      try {
-        const params: JsonObject = { session, from };
-        if (to) params.to = to;
-        const rep = await typedRequest("checkpoints.diff", params);
-        if (rep.kind !== "checkpoints_diff") throw new Error("unexpected checkpoints.diff reply");
-        return { diff: rep.diff, truncated: rep.truncated };
-      } catch (err) {
-        throw formatWireError(err);
-      }
-    },
-
-    checkpointsRestore: async (session, turnId) => {
-      try {
-        await typedRequest("checkpoints.restore", { session, turn_id: turnId });
       } catch (err) {
         throw formatWireError(err);
       }
