@@ -14,6 +14,7 @@ defmodule Helyx.Session.Turn do
     :message_id,
     :context,
     :prepare,
+    :prepare_meta,
     :compact,
     :start,
     :started_ms,
@@ -51,6 +52,10 @@ defmodule Helyx.Session.Turn do
           message_id: String.t() | nil,
           context: Helyx.Context.t() | nil,
           prepare: {reference(), pid(), [Message.t()]} | nil,
+          prepare_meta:
+            {non_neg_integer(), module() | nil, module() | nil, [module()],
+             :atomics.atomics_ref()}
+            | nil,
           compact: String.t() | :reported | nil,
           start: non_neg_integer() | nil,
           started_ms: integer() | nil,

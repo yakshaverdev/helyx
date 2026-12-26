@@ -128,6 +128,7 @@ defmodule Helyx.Session.Server.TurnLoop do
   def handle({:stream_event, _id, :turn_start}, state), do: state
   def handle({:stream_end, _turn_id, _terminal}, state), do: state
   def handle({:provider_ready, _pid}, state), do: state
+  def handle({:provider_down, _pid, _reason}, state), do: state
   def handle({_ref, {:prepared, _result}}, state), do: state
   def handle({:need_context, _turn_id}, state), do: state
   def handle({:provider_reply, _from, _kind, _reply}, state), do: state
@@ -233,14 +234,17 @@ defmodule Helyx.Session.Server.TurnLoop do
     progress(Steering.provider_down(%{state | phase: phase}))
   end
 
-  # If a provider from an earlier turn dies during Preparing, reconnect once without failing this turn.
+  # If a provider from an earlier turn dies during Preparing, clear the dead provider
+  # before reconnecting so a subsequent Connect failure does not wait for a second :DOWN.
   defp provider_down(
-         %State{phase: %Preparing{turn: %Turn{id: id}}} = state,
+         %State{phase: %Preparing{turn: %Turn{id: id}} = phase} = state,
          %Provider{turn: started_by},
          _reason
        )
-       when started_by != id,
-       do: call_provider(Steering.provider_down(state), :restart)
+       when started_by != id do
+    state = %{Steering.provider_down(state) | phase: %{phase | provider: :none}}
+    call_provider(state, :restart)
+  end
 
   defp provider_down(%State{phase: %{turn: %Turn{}}} = state, _provider, reason),
     do: progress(Steering.provider_down(Wait.finish(state, {:error, reason}, :none)))
@@ -294,9 +298,9 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def settle(state), do: state
 
-  # A provider started with another model or other modes closes on idle.
+  # A provider started with another model, modes, provider module, or tool set closes on idle.
   defp close_switched(%State{phase: %Idle{provider: %Provider{pid: pid} = provider}} = state) do
-    if provider.model != state.model or provider.modes != State.modes(state) do
+    if provider_stale?(provider, state) do
       ask(state, pid, :close, :close)
       %{state | phase: %Waiting{wait: %Wait{}, provider: Flow.dying(provider)}}
     else
@@ -305,6 +309,19 @@ defmodule Helyx.Session.Server.TurnLoop do
   end
 
   defp close_switched(state), do: state
+
+  defp provider_stale?(provider, state) do
+    current_mod =
+      case Helyx.Core.resolve_provider(state.core, state.model.provider) do
+        {:ok, %{module: mod}} -> mod
+        {:error, _} -> nil
+      end
+
+    provider.model != state.model or
+      provider.modes != State.modes(state) or
+      provider.module != current_mod or
+      provider.fixed_tools_version != state.registry.fixed_version
+  end
 
   defp start_queued(%State{pending_compact: text} = state) when text != nil do
     turn_modes = State.modes(state)
@@ -355,26 +372,70 @@ end
 defmodule Helyx.Session.Server.Connect do
   @moduledoc false
 
-  alias Helyx.Session.{ProviderProcess, Runs, Transcript, Turn}
+  alias Helyx.Session.{Input, ProviderProcess, Runs, Transcript, Turn}
   alias Helyx.Session.Server.Flow.{Idle, Preparing, Provider}
   alias Helyx.Session.Server.{State, TurnLoop, Wait}
 
   @spec run(State.t(), :reuse | :restart) :: State.t()
   def run(state, mode \\ :reuse)
 
-  def run(
-        %State{
-          phase: %Preparing{
-            turn: %Turn{model: model, modes: modes},
-            provider: %Provider{status: status, model: model, modes: modes}
-          }
-        } = state,
-        :reuse
-      )
-      when status in [:connecting, :up],
-      do: state
+  def run(%State{phase: %Preparing{turn: turn} = phase} = state, mode) do
+    with {:ok, info} <- Helyx.Core.resolve_provider(state.core, turn.model.provider),
+         :ok <-
+           Input.limit(
+             info.max_output_tokens? or state.init.max_output_tokens == nil,
+             turn.model.provider
+           ),
+         :ok <-
+           Input.check_tools_support(
+             state.registry.only != nil,
+             info.native_tools?,
+             turn.model.provider
+           ) do
+      turn = %{turn | provider: info.module}
+      state = %{state | provider: info.module, phase: %{phase | turn: turn}}
+      connect_or_reuse(state, mode)
+    else
+      {:error, reason} ->
+        fail_provider(state, phase, reason)
+    end
+  end
 
-  def run(%State{phase: %Preparing{turn: turn} = phase} = state, _mode),
+  defp fail_provider(state, %{provider: %Provider{}}, reason),
+    do: TurnLoop.stop_provider(state, reason)
+
+  defp fail_provider(state, _phase, reason),
+    do: TurnLoop.fail_turn(reason, state)
+
+  defp connect_or_reuse(
+         %State{
+           registry: %{fixed_version: version},
+           phase: %Preparing{
+             turn: %Turn{model: model, modes: modes, provider: mod},
+             provider: %Provider{
+               status: status,
+               model: model,
+               modes: modes,
+               module: mod,
+               fixed_tools_version: version
+             }
+           }
+         } = state,
+         :reuse
+       )
+       when status in [:connecting, :up],
+       do: state
+
+  defp connect_or_reuse(
+         %State{phase: %Preparing{provider: %Provider{pid: pid}, turn: turn} = phase} = state,
+         _mode
+       ) do
+    if Process.alive?(pid), do: Process.exit(pid, {:shutdown, :provider_replaced})
+    state = Helyx.Session.Server.Steering.provider_down(state)
+    start(state, %{phase | provider: :none}, turn)
+  end
+
+  defp connect_or_reuse(%State{phase: %Preparing{turn: turn} = phase} = state, _mode),
     do: start(state, phase, turn)
 
   defp start(state, phase, turn) do
@@ -399,7 +460,9 @@ defmodule Helyx.Session.Server.Connect do
           model: turn.model,
           turn: turn.id,
           resumed: resumed,
-          modes: turn.modes
+          modes: turn.modes,
+          module: turn.provider,
+          fixed_tools_version: state.registry.fixed_version
         }
 
         %{state | phase: %{phase | provider: provider}}

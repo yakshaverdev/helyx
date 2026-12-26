@@ -33,7 +33,8 @@ defmodule Helyx.Session.Server.State do
     :runs,
     :background_dir,
     {:save, :never},
-    plugins: %{model_context: nil, compaction: nil},
+    plugins: %{model_context: nil, explicit_model_context: nil, compaction: nil},
+    plugin_generation: 0,
     registry: %Helyx.Session.ToolRegistry{},
     sources: %{},
     init: %{
@@ -78,8 +79,10 @@ defmodule Helyx.Session.Server.State do
           save: :never | {:saving, Helyx.Store.t()} | :stopped,
           plugins: %{
             model_context: module() | nil,
+            explicit_model_context: module() | nil,
             compaction: module() | nil
           },
+          plugin_generation: non_neg_integer(),
           registry: Helyx.Session.ToolRegistry.t(),
           sources: %{pid() => module()},
           init: %{

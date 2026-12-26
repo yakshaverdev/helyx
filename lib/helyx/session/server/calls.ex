@@ -2,7 +2,7 @@ defmodule Helyx.Session.Server.Calls do
   @moduledoc false
 
   alias Helyx.{Message, ModelRef}
-  alias Helyx.Session.{History, Input, Runs, Turn}
+  alias Helyx.Session.{History, Input, Runs, ToolRegistry, Turn}
   alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, IdleStop, Records}
   alias Helyx.Session.Server.{Sources, State, TurnLoop}
 
@@ -28,12 +28,14 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle({op, text, origin, at_most}, _from, %State{} = state)
       when op in [:prompt, :steer, :follow_up] do
+    state = refresh_plugins_if_stale(state)
     {reply, state} = TurnLoop.admit(op, Message.user(text, origin), at_most, state)
     state = if reply == :ok, do: IdleStop.arm(state), else: state
     {:reply, reply, state}
   end
 
   def handle({:compact, text}, _from, %State{} = state) do
+    state = refresh_plugins_if_stale(state)
     {reply, state} = Compaction.admit(text, state)
     {:reply, reply, state}
   end
@@ -119,8 +121,12 @@ defmodule Helyx.Session.Server.Calls do
   def handle(:transcript, _from, %State{} = state),
     do: {:reply, Helyx.Summary.kept(state.transcript, state.summary), state}
 
-  def handle(:user_text_context, _from, %State{} = state),
-    do: {:reply, {:ok, state.plugins.model_context, state.cwd}, state}
+  def handle(:user_text_context, _from, %State{} = state) do
+    {state, snap} = sync_plugins(state)
+    mc = state.plugins.model_context
+    product? = mc != nil and snap.product_enabled and mc in snap.product_plugins
+    {:reply, {:ok, mc, state.cwd, snap.generation, product?}, state}
+  end
 
   # Re-arm idle stop on attach so the resuming client gets a full window to subscribe.
   def handle(
@@ -128,6 +134,8 @@ defmodule Helyx.Session.Server.Calls do
         _from,
         %State{init: %{provider_opts: opts}} = state
       ) do
+    state = refresh_plugins_if_stale(state)
+
     case check_attach_tools(state, requested_tools) do
       :ok -> {:reply, :ok, IdleStop.arm(state)}
       error -> {:reply, error, state}
@@ -138,6 +146,9 @@ defmodule Helyx.Session.Server.Calls do
     do: {:reply, {:error, :provider_opts_differ}, state}
 
   def handle(:live, _from, %State{} = state), do: {:reply, Feed.live(state), state}
+
+  def handle(:active_modules, _from, %State{runs: runs} = state),
+    do: {:reply, Runs.active_modules(runs), state}
 
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
@@ -159,6 +170,7 @@ defmodule Helyx.Session.Server.Calls do
 
     with :ok <- Input.check_tools_support(true, native?, state.model.provider) do
       if state.registry.only != nil and
+           Enum.all?(state.registry.only, &(&1 in requested_tools)) and
            Enum.all?(state.registry.specs, &(&1.name in requested_tools)),
          do: :ok,
          else: {:error, :tools_exceeded}
@@ -177,6 +189,68 @@ defmodule Helyx.Session.Server.Calls do
   end
 
   defp call_turn(_state, _pid), do: nil
+
+  @doc false
+  def refresh_plugins_if_stale(%State{} = state), do: elem(sync_plugins(state), 0)
+
+  @doc false
+  def sync_plugins(%State{core: core, plugin_generation: gen} = state) do
+    snapshot = Helyx.Core.PluginState.snapshot!(core)
+
+    if snapshot.generation != gen,
+      do: {apply_plugin_snapshot(state, snapshot), snapshot},
+      else: {state, snapshot}
+  end
+
+  @doc false
+  def refresh_plugins(%State{core: core} = state) do
+    apply_plugin_snapshot(state, Helyx.Core.PluginState.snapshot!(core))
+  end
+
+  defp apply_plugin_snapshot(
+         %State{core: core, plugins: plugins, registry: registry} = state,
+         snapshot
+       ) do
+    contexts = Map.get(snapshot.plugins, Helyx.ModelContext, [])
+    explicit = plugins.explicit_model_context
+
+    model_context =
+      if explicit && explicit in contexts, do: explicit, else: List.first(contexts)
+
+    compaction = List.first(Map.get(snapshot.plugins, Helyx.Compaction, []))
+    next_plugins = %{plugins | model_context: model_context, compaction: compaction}
+    next_registry = refresh_registry(registry, snapshot, core)
+
+    %{
+      state
+      | plugins: next_plugins,
+        plugin_generation: snapshot.generation,
+        registry: next_registry
+    }
+  end
+
+  defp refresh_registry(registry, %{fixed_tools: tools, fixed_concurrent: concurrent}, _core)
+       when is_list(tools) and not is_nil(concurrent) do
+    filtered = filter_fixed_tools(tools, registry.only, registry.exclude)
+    ToolRegistry.refresh_fixed(registry, filtered, concurrent)
+  end
+
+  defp refresh_registry(registry, _snapshot, core) do
+    case Helyx.Tool.specs(core, registry.only) do
+      {:ok, tools} ->
+        filtered = filter_fixed_tools(tools, nil, registry.exclude)
+        ToolRegistry.refresh_fixed(registry, filtered, Helyx.Tool.concurrent(filtered))
+
+      {:error, _reason} ->
+        registry
+    end
+  end
+
+  defp filter_fixed_tools(tools, only, exclude) do
+    Enum.filter(tools, fn {_mod, spec} ->
+      (is_nil(only) or spec.name in only) and spec.name not in exclude
+    end)
+  end
 
   defp op(request) when is_atom(request), do: request
   defp op(request), do: elem(request, 0)

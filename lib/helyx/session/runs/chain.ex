@@ -7,16 +7,20 @@ defmodule Helyx.Session.Runs.Chain do
   @spec run(module(), ToolCall.t(), String.t() | nil, String.t(), map()) ::
           {:ok | :error, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
   def run(tool, %ToolCall{} = call, cwd, _turn_id, hooks)
-      when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool),
-      do: run_tool(tool, call, cwd)
+      when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool) do
+    case check_call_fresh(tool) do
+      :ok -> run_tool(tool, call, cwd)
+      {:error, _} = stale -> stale
+    end
+  end
 
   def run(tool, %ToolCall{} = call, cwd, turn_id, hooks) do
     input = input(call, cwd, turn_id, nil)
     Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
 
-    case before(Map.get(hooks, :before_tool, []), input, :first) do
-      :allow -> after_tool(run_tool(tool, call, cwd))
-      {:error, _text} = denied -> denied
+    with :allow <- before(Map.get(hooks, :before_tool, []), input, :first),
+         :ok <- check_call_fresh(tool) do
+      after_tool(run_tool(tool, call, cwd))
     end
   end
 
@@ -29,8 +33,10 @@ defmodule Helyx.Session.Runs.Chain do
         ) ::
           :allow | {:deny, String.t()}
   def approve(%ToolCall{} = call, cwd, turn_id, hooks, provider) do
-    case before(hooks, input(call, cwd, turn_id, provider), :first) do
-      :allow -> :allow
+    with :allow <- before(hooks, input(call, cwd, turn_id, provider), :first),
+         :ok <- check_call_fresh(nil) do
+      :allow
+    else
       {:error, text} -> {:deny, text}
     end
   end
@@ -68,6 +74,37 @@ defmodule Helyx.Session.Runs.Chain do
       caught = caught(kind, reason, __STACKTRACE__)
       Helyx.Reason.log("hook #{inspect(module)} failed", caught)
       {:failed, Helyx.Reason.text(caught)}
+  end
+
+  defp check_call_fresh(tool) do
+    case Process.get(:helyx_call) do
+      %{core: core, plugin_generation: gen} = ctx when is_atom(core) and is_integer(gen) ->
+        cond do
+          current_generation(core) != gen ->
+            {:error, "tool call aborted: plugins reloaded while awaiting approval"}
+
+          tool != nil and Map.get(ctx, :tool_md5) != nil and current_md5(tool) != ctx.tool_md5 ->
+            {:error, "tool call aborted: tool module reloaded while awaiting approval"}
+
+          true ->
+            :ok
+        end
+
+      _other ->
+        :ok
+    end
+  end
+
+  defp current_generation(core) do
+    Helyx.Core.PluginState.snapshot!(core).generation
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp current_md5(tool) do
+    tool.module_info(:md5)
+  rescue
+    _ -> nil
   end
 
   defp run_tool(tool, %ToolCall{} = call, cwd) do

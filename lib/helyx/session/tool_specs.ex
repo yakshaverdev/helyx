@@ -4,8 +4,14 @@ defmodule Helyx.Session.ToolSpecs do
   alias Helyx.Session.Input
 
   def specs(core, only) do
+    with {:ok, tools} <- validate_fixed(fixed(core)),
+         do: {:ok, Enum.sort_by(keep(tools, only), fn {_tool, spec} -> spec.name end)}
+  end
+
+  @doc false
+  def validate_fixed(tool_modules) do
     result =
-      Enum.reduce_while(fixed(core), {:ok, []}, fn tool, {:ok, acc} ->
+      Enum.reduce_while(tool_modules, {:ok, []}, fn tool, {:ok, acc} ->
         case checked_spec(tool) do
           {:ok, spec} -> {:cont, {:ok, [{tool, spec} | acc]}}
           error -> {:halt, error}
@@ -14,7 +20,7 @@ defmodule Helyx.Session.ToolSpecs do
 
     with {:ok, tools} <- result,
          :ok <- check_unique(tools),
-         do: {:ok, Enum.sort_by(keep(tools, only), fn {_tool, spec} -> spec.name end)}
+         do: {:ok, tools}
   end
 
   defp fixed(core), do: Enum.reject(Helyx.Core.plugins(core, Helyx.Tool), &Helyx.Tool.source?/1)

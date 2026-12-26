@@ -2,7 +2,7 @@
 
 Status: accepted on 2026-11-10, ticket #926. The decisions are the owner's, from a design discussion of 2026-11-10, recorded in the roadmap #925; this ADR states them with their reasons and changes no code.
 
-> Updated 2026-12-25 (#1147, #1143): The speculative malleable product scaffolding (`ProductSupervisor`, `Helyx.Tool.Product`, `.helyx/safe_mode`) and the `Helyx.Hook.Approval` `repo_root` / `bash_outside_repo` edit guard were removed as part of The Great Simplification. `Helyx.Hook.Approval` now enforces explicit `rules`, `default`, and `limit_ms`, while `Helyx.Sandbox` handles OS containment for `bash`.
+> Updated 2026-12-26 (#1169): Single-server live product reload (`Helyx.ProductSupervisor`, `Helyx.Tool.Product`, `Helyx.ModelContext.Product`, and dynamic product plugin registration on `Helyx.Core`) replaced the removed v1 single-file compiler with project-level `mix compile` staging, non-destructive soft-purge + atomic load, and in-process safe mode. `Helyx.Hook.Approval` enforces explicit `rules`, `default`, and `limit_ms`, `Helyx.Hook.PathBoundary` (#1170) provides per-session path boundaries, and `Helyx.Sandbox` handles OS containment for `bash`.
 
 User story: a developer runs `helyx new alyxa --platforms macos,ios --plugins ...` and gets a product repo. The product runs on a Linux server and in apps on the developer's Mac and iPhone. In the app, the developer asks the agent for a change: a new screen, a new tool, a new name. The agent edits the product repo and commits. A server change reloads in place. A native change is built on the Mac, and the phone installs the new build from an **Install** button. When a change breaks the app, the app still starts with the agent chat, and the developer asks for a rollback.
 

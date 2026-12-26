@@ -6,11 +6,13 @@ defmodule Helyx.Session.ToolRegistry do
 
   defstruct fixed: %{},
             only: nil,
+            exclude: [],
             groups: %{},
             announced: %{},
             sources: [],
             activated: [],
             version: 0,
+            fixed_version: 0,
             waiters: %{},
             specs: [],
             tools: %{}
@@ -18,11 +20,13 @@ defmodule Helyx.Session.ToolRegistry do
   @type t :: %__MODULE__{
           fixed: %{String.t() => {module(), Helyx.Tool.spec(), boolean()}},
           only: [String.t()] | nil,
+          exclude: [String.t()],
           groups: %{{module(), String.t()} => %{state: term(), entries: [map()]}},
           announced: %{module() => [String.t()]},
           sources: [module()],
           activated: [String.t()],
           version: non_neg_integer(),
+          fixed_version: non_neg_integer(),
           waiters: %{reference() => {GenServer.from(), reference()}},
           specs: [Helyx.Tool.spec()],
           tools: %{String.t() => {module(), boolean()}}
@@ -37,11 +41,22 @@ defmodule Helyx.Session.ToolRegistry do
 
   def max_activated, do: @max_activated
 
-  def new(tools, concurrent, sources, only \\ nil) do
+  def new(tools, concurrent, sources, only \\ nil, exclude \\ []) do
     fixed =
       Map.new(tools, fn {tool, spec} -> {spec.name, {tool, spec, spec.name in concurrent}} end)
 
-    derive(%__MODULE__{fixed: fixed, only: only, sources: sources})
+    derive(%__MODULE__{fixed: fixed, only: only, exclude: exclude, sources: sources})
+  end
+
+  def refresh_fixed(%__MODULE__{} = registry, tools, concurrent) do
+    fixed =
+      Map.new(tools, fn {tool, spec} -> {spec.name, {tool, spec, spec.name in concurrent}} end)
+
+    next = derive(%{registry | fixed: fixed})
+
+    if next.specs == registry.specs and next.tools == registry.tools,
+      do: next,
+      else: changed(%{next | fixed_version: registry.fixed_version + 1})
   end
 
   def modules(%__MODULE__{} = registry),

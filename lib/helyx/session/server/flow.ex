@@ -4,7 +4,7 @@ defmodule Helyx.Session.Server.Flow do
   defmodule Provider do
     @moduledoc false
     @enforce_keys [:status, :pid, :model, :turn]
-    defstruct [:status, :pid, :model, :turn, :resumed, :modes]
+    defstruct [:status, :pid, :model, :turn, :resumed, :modes, :module, :fixed_tools_version]
 
     @type status :: :connecting | :up | :dying
     @type t :: %__MODULE__{
@@ -13,7 +13,9 @@ defmodule Helyx.Session.Server.Flow do
             model: Helyx.ModelRef.t(),
             turn: String.t(),
             resumed: String.t() | nil,
-            modes: map() | nil
+            modes: map() | nil,
+            module: module() | nil,
+            fixed_tools_version: non_neg_integer() | nil
           }
   end
 

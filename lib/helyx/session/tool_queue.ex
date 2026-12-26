@@ -28,8 +28,20 @@ defmodule Helyx.Session.ToolQueue do
   @doc false
   def max_waiting, do: @max_waiting
 
-  @spec request(t(), ToolCall.t(), non_neg_integer(), boolean()) :: {:ok, step()} | :open
-  def request(%__MODULE__{} = tools, %ToolCall{id: id} = call, bytes, concurrent?) do
+  @spec request(
+          t(),
+          ToolCall.t(),
+          non_neg_integer(),
+          boolean(),
+          (String.t() -> boolean()) | nil
+        ) :: {:ok, step()} | :open
+  def request(
+        %__MODULE__{} = tools,
+        %ToolCall{id: id} = call,
+        bytes,
+        concurrent?,
+        concurrent_fn \\ nil
+      ) do
     cond do
       open?(tools, id) ->
         :open
@@ -38,7 +50,12 @@ defmodule Helyx.Session.ToolQueue do
         {:ok, {tools, [{:result, id, {:error, @too_large}}]}}
 
       length(tools.waiting) < @max_waiting ->
-        {:ok, start_waiting(%{tools | waiting: tools.waiting ++ [{call, bytes, concurrent?}]})}
+        {:ok,
+         start_waiting(
+           %{tools | waiting: tools.waiting ++ [{call, bytes, concurrent?}]},
+           [],
+           concurrent_fn
+         )}
 
       true ->
         {:ok, {tools, [{:result, id, {:error, @too_many}}]}}
@@ -49,10 +66,11 @@ defmodule Helyx.Session.ToolQueue do
   def open?(%__MODULE__{} = tools, id),
     do: is_map_key(tools.running, id) or Enum.any?(tools.waiting, &(id(&1) == id))
 
-  @spec result(t(), String.t(), {:ok | :error, String.t()}) :: step()
-  def result(%__MODULE__{} = tools, id, result) do
+  @spec result(t(), String.t(), {:ok | :error, String.t()}, (String.t() -> boolean()) | nil) ::
+          step()
+  def result(%__MODULE__{} = tools, id, result, concurrent_fn \\ nil) do
     {{_bytes, _concurrent?}, running} = Map.pop!(tools.running, id)
-    {tools, effects} = start_waiting(%{tools | running: running})
+    {tools, effects} = start_waiting(%{tools | running: running}, [], concurrent_fn)
     {tools, [{:result, id, result} | effects]}
   end
 
@@ -63,12 +81,24 @@ defmodule Helyx.Session.ToolQueue do
   end
 
   # Head-of-line order: serial calls run alone; concurrent calls run together up to @max_running.
-  defp start_waiting(tools, runs \\ []) do
+  # Re-evaluate `concurrent_fn` on dequeue so a tool swapped from concurrent to serial mid-turn
+  # never executes concurrently under the new serial implementation.
+  defp start_waiting(tools, runs, concurrent_fn) do
     case tools.waiting do
-      [{call, bytes, concurrent?} | waiting] ->
+      [{call, bytes, queued_concurrent?} | waiting] ->
+        concurrent? =
+          if is_function(concurrent_fn, 1),
+            do: concurrent_fn.(call.name),
+            else: queued_concurrent?
+
         if may_start?(tools.running, concurrent?) do
           running = Map.put(tools.running, call.id, {bytes, concurrent?})
-          start_waiting(%{tools | running: running, waiting: waiting}, [{:run, call} | runs])
+
+          start_waiting(
+            %{tools | running: running, waiting: waiting},
+            [{:run, call} | runs],
+            concurrent_fn
+          )
         else
           {tools, Enum.reverse(runs)}
         end

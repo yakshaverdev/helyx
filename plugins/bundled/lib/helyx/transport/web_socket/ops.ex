@@ -710,6 +710,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
        when code in [:max_output_tokens_unsupported, :tools_limit_unsupported],
        do: Outbound.error("failed")
 
+  defp result({:error, :product_context_failed}), do: Outbound.error("failed")
+
   defp result({:error, code}) when code in @core_errors,
     do: {:error, Atom.to_string(code), String.replace(Atom.to_string(code), "_", " ")}
 

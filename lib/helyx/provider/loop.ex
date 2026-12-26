@@ -75,9 +75,13 @@ defmodule Helyx.Provider.Loop do
 
   @doc "Whether `module` is a model provider of this helper."
   @spec loop?(module()) :: boolean()
-  def loop?(module),
-    do:
+  def loop?(module) when is_atom(module) do
+    Code.ensure_loaded?(module) and
       __MODULE__ in List.flatten(Keyword.get_values(module.module_info(:attributes), :behaviour))
+  rescue
+    UndefinedFunctionError -> false
+    ArgumentError -> false
+  end
 
   @doc "The state of a provider process of `provider`, from the `init/3` arguments."
   @spec new(module(), String.t(), keyword()) :: %__MODULE__{}
