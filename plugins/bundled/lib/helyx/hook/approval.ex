@@ -1,7 +1,5 @@
 defmodule Helyx.Hook.Approval do
   @default_limit_ms 600_000
-  @max_name_bytes 256
-  @max_arguments_bytes 16_384
 
   @moduledoc """
   The approval gate: a hook plugin on `before_tool` that allows, denies,
@@ -14,25 +12,24 @@ defmodule Helyx.Hook.Approval do
   that match, a deny wins over an ask, and an ask over an allow. A config of
   another shape is a failed hook: the call is denied. `:ask` asks the clients
   with `Helyx.Hook.ask/1` and an `approval` UI block
-  (`docs/features/ui-blocks.md`), its texts cut at #{@max_name_bytes} and
-  #{@max_arguments_bytes} bytes; any answer but `%{"decision" => "allow"}`
+  (`docs/features/ui-blocks.md`), its texts cut at #{Helyx.ApprovalPrompt.max_name_bytes()} and
+  #{Helyx.ApprovalPrompt.max_arguments_bytes()} bytes; any answer but `%{"decision" => "allow"}`
   denies the call, and with no client that can answer the call is denied at
   once.
   """
 
   @behaviour Helyx.Hook
 
+  alias Helyx.ApprovalPrompt
+
   # Strictest first so the highest-priority matching action wins.
   @actions [:deny, :ask, :allow]
 
-  @no_client "no user can approve the call in this run: no client that can answer is " <>
-               "attached, as in a print run or the session of a sub-agent; try another way"
+  @doc false
+  def max_name_bytes, do: ApprovalPrompt.max_name_bytes()
 
   @doc false
-  def max_name_bytes, do: @max_name_bytes
-
-  @doc false
-  def max_arguments_bytes, do: @max_arguments_bytes
+  def max_arguments_bytes, do: ApprovalPrompt.max_arguments_bytes()
 
   # Return a present `:limit_ms` raw so Core rejects invalid values at startup.
   @impl true
@@ -76,40 +73,13 @@ defmodule Helyx.Hook.Approval do
   defp rule_text(:default, call, verb),
     do: "no rule names #{name(call)}, and the default #{verb} the call"
 
-  defp name(%{tool: tool, provider: nil}), do: tool
-  defp name(%{tool: tool, provider: provider}), do: "#{tool} of #{provider}"
+  defp name(call), do: ApprovalPrompt.name(call)
 
   @doc false
-  def asked({:ok, answer}) when answer == %{"decision" => "allow"},
-    do: {:allow, "the user allowed the call"}
-
-  def asked({:ok, answer}) when answer == %{"decision" => "deny"},
-    do: {:deny, "the user denied the call"}
-
-  def asked({:ok, _other}), do: {:deny, "the answer of the client was not an allow or a deny"}
-  def asked({:error, :no_client}), do: {:deny, @no_client}
-  def asked({:error, :not_running}), do: {:deny, "the call no longer runs"}
+  def asked(result), do: ApprovalPrompt.asked(result)
 
   @doc false
-  def request(%{tool: tool, provider: provider, arguments: arguments}) do
-    {tool, tool_cut?} = cut(tool, @max_name_bytes)
-    {provider, provider_cut?} = cut(provider, @max_name_bytes)
-    {json, json_cut?} = cut(JSON.encode!(arguments), @max_arguments_bytes)
-
-    block = %{
-      "kind" => "approval",
-      "text" => "allow #{name(%{tool: tool, provider: provider})}?",
-      "tool" => tool,
-      "provider" => provider,
-      "arguments" => json
-    }
-
-    if tool_cut? or provider_cut? or json_cut?, do: Map.put(block, "cut", true), else: block
-  end
-
-  defp cut(nil, _max), do: {nil, false}
-  defp cut(text, max) when byte_size(text) <= max, do: {text, false}
-  defp cut(text, max), do: {Helyx.Text.cap(text, max, :head), true}
+  def request(call), do: ApprovalPrompt.request(call)
 
   defp action(nil, call), do: action([], call)
 
