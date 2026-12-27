@@ -364,11 +364,28 @@ defmodule HelyxCLITest do
       assert {:error, non_loop} = ControlClient.call("status", %{}, data_dir: bad_dir)
       assert non_loop =~ "non-loopback"
 
-      # Rejects conflicting --product and --data-dir selectors.
+      # Rejects conflicting or empty --product / --data-dir selectors (never falls back to env).
       assert {:error, conflict} =
                ControlClient.resolve_target(product: "fieldnotes", data_dir: fn_dir)
 
       assert conflict =~ "not both"
+
+      assert {:error, empty_prod} =
+               ControlClient.resolve_target(
+                 product: "",
+                 get_env: fn "HELYX_DATA_DIR" -> fn_dir end
+               )
+
+      assert empty_prod =~ "invalid `--product`"
+
+      {_empty_out, empty_err, empty_code} =
+        run_cli(["reload", "--product", ""],
+          get_env: fn "HELYX_DATA_DIR" -> fn_dir end,
+          http_post: fn _url, _h, _b, _t -> flunk("must not hit server on empty --product") end
+        )
+
+      assert empty_code == 1
+      assert empty_err =~ "invalid `--product`"
 
       # Normalizes wildcard 0.0.0.0 to 127.0.0.1 and supports live IPv6 ::1 via :httpc.
       wild_dir = Path.join(dir, "wild_srv")
@@ -543,7 +560,7 @@ defmodule HelyxCLITest do
           "method" => "tools/call",
           "params" => %{"name" => "helyx_status", "arguments" => %{"product" => "crm"}}
         }),
-        # Malformed params / non-map arguments must return -32602 without crashing.
+        # Malformed params / non-map arguments / invalid target args must fail without mutating startup target.
         JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => 7,
@@ -556,8 +573,26 @@ defmodule HelyxCLITest do
           "method" => "tools/call",
           "params" => %{"name" => "helyx_reload", "arguments" => false}
         }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 9,
+          "method" => "tools/call",
+          "params" => %{"name" => "helyx_reload", "arguments" => nil}
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 10,
+          "method" => "tools/call",
+          "params" => %{"name" => "helyx_reload", "arguments" => %{"product" => false}}
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 11,
+          "method" => "tools/call",
+          "params" => %{"name" => "helyx_reload", "arguments" => %{"data_dir" => ""}}
+        }),
         # JSON-RPC response frame must produce no reply.
-        JSON.encode!(%{"jsonrpc" => "2.0", "id" => 9, "result" => %{}}),
+        JSON.encode!(%{"jsonrpc" => "2.0", "id" => 12, "result" => %{}}),
         "{not json"
       ]
 
@@ -583,8 +618,8 @@ defmodule HelyxCLITest do
                )
 
       replies = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.map(&JSON.decode!/1)
-      # Notification + response frame produced no replies -> 9 replies for 11 inputs.
-      assert length(replies) == 9
+      # Notification + response frame produced no replies -> 12 replies for 14 inputs.
+      assert length(replies) == 12
       assert %{"id" => 1, "result" => %{"protocolVersion" => "2025-06-18"}} = Enum.at(replies, 0)
       assert %{"id" => 2, "result" => %{}} = Enum.at(replies, 1)
       assert %{"id" => 3, "result" => %{"tools" => tools}} = Enum.at(replies, 2)
@@ -607,7 +642,10 @@ defmodule HelyxCLITest do
       assert %{"app" => "crm"} = JSON.decode!(crm_text)
       assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 6)
       assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 7)
-      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 8)
+      assert %{"id" => 9, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
+      assert %{"id" => 10, "result" => %{"isError" => true}} = Enum.at(replies, 9)
+      assert %{"id" => 11, "result" => %{"isError" => true}} = Enum.at(replies, 10)
+      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 11)
     end
   end
 
@@ -896,6 +934,7 @@ defmodule HelyxCLITest do
               "method" => "initialize",
               "params" => %{"protocolVersion" => "2025-06-18"}
             }),
+            JSON.encode!(%{"jsonrpc" => "2.0", "id" => "ping-—é日", "method" => "ping"}),
             JSON.encode!(%{
               "jsonrpc" => "2.0",
               "id" => 2,
@@ -918,27 +957,38 @@ defmodule HelyxCLITest do
           "\n"
         ) <> "\n"
 
-      # Run under LC_ALL=C to ensure non-ASCII UTF-8 (e.g. em dashes in guides) stays valid JSON.
-      {mcp_out, 0} =
-        System.cmd(
-          "sh",
-          ["-c", ~s(printf '%s' "$MCP_IN" | "$0" mcp --data-dir "$1"), escript_path, data_dir],
-          env: [{"MCP_IN", mcp_in}, {"LC_ALL", "C"}, {"LANG", "C"}],
-          stderr_to_stdout: false
-        )
+      # Run under BOTH LC_ALL=C and LC_ALL=C.UTF-8 to ensure non-ASCII UTF-8
+      # survives in both requests (id: "ping-—é日") and responses (em dash "—").
+      for locale <- ["C", "C.UTF-8"] do
+        {help_out, 0} =
+          System.cmd(escript_path, ["--help"],
+            env: [{"LC_ALL", locale}, {"LANG", locale}],
+            stderr_to_stdout: false
+          )
 
-      mcp_replies = mcp_out |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
-      assert length(mcp_replies) == 3
+        assert help_out =~ "— create and manage Helyx products"
 
-      assert %{
-               "id" => 2,
-               "result" => %{"isError" => false, "content" => [%{"text" => guide_body}]}
-             } = Enum.at(mcp_replies, 1)
+        {mcp_out, 0} =
+          System.cmd(
+            "sh",
+            ["-c", ~s(printf '%s' "$MCP_IN" | "$0" mcp --data-dir "$1"), escript_path, data_dir],
+            env: [{"MCP_IN", mcp_in}, {"LC_ALL", locale}, {"LANG", locale}],
+            stderr_to_stdout: false
+          )
 
-      assert guide_body =~ "—"
-      assert guide_body =~ "safe"
+        mcp_replies = mcp_out |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+        assert length(mcp_replies) == 4
+        assert %{"id" => "ping-—é日", "result" => %{}} = Enum.at(mcp_replies, 1)
 
-      assert %{"id" => 3, "result" => %{"isError" => false}} = Enum.at(mcp_replies, 2)
+        assert %{
+                 "id" => 2,
+                 "result" => %{"isError" => false, "content" => [%{"text" => guide_body}]}
+               } = Enum.at(mcp_replies, 2)
+
+        assert guide_body =~ "—"
+        assert guide_body =~ "safe"
+        assert %{"id" => 3, "result" => %{"isError" => false}} = Enum.at(mcp_replies, 3)
+      end
 
       {safe_st_out, 0} =
         System.cmd(escript_path, ["status", "--data-dir", data_dir, "--json"],

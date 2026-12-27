@@ -20,17 +20,23 @@ defmodule HelyxCLI.ControlClient do
     cwd = Keyword.get_lazy(opts, :cwd, &File.cwd!/0)
     products_root = products_root(opts)
 
-    case {present?(opts[:data_dir]), present?(opts[:product])} do
-      {true, true} ->
+    case {Keyword.fetch(opts, :data_dir), Keyword.fetch(opts, :product)} do
+      {{:ok, _}, {:ok, _}} ->
         {:error, "pass either `--product` or `--data-dir`, not both"}
 
-      {true, false} ->
-        {:ok, dir_target(opts[:data_dir])}
+      {{:ok, dir}, :error} when is_binary(dir) and dir != "" ->
+        {:ok, dir_target(dir)}
 
-      {false, true} ->
-        resolve_named_product(opts[:product], products_root)
+      {{:ok, _invalid}, :error} ->
+        {:error, "invalid `--data-dir`: expected non-empty directory path"}
 
-      {false, false} ->
+      {:error, {:ok, name}} when is_binary(name) and name != "" ->
+        resolve_named_product(name, products_root)
+
+      {:error, {:ok, _invalid}} ->
+        {:error, "invalid `--product`: expected non-empty product name"}
+
+      {:error, :error} ->
         resolve_fallback_target(get_env, cwd, products_root)
     end
   end

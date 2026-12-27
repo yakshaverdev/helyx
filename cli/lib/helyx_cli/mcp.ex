@@ -18,6 +18,10 @@ defmodule HelyxCLI.MCP do
   @doc "Runs the newline-delimited JSON-RPC 2.0 loop over raw UTF-8 stdin/stdout until EOF."
   @spec serve(keyword()) :: non_neg_integer()
   def serve(opts \\ []) do
+    if not Keyword.has_key?(opts, :read_line) or not Keyword.has_key?(opts, :write_line) do
+      _ = :io.setopts(:standard_io, encoding: :latin1)
+    end
+
     read_line = Keyword.get(opts, :read_line, fn -> IO.binread(:stdio, :line) end)
 
     write_line =
@@ -87,10 +91,10 @@ defmodule HelyxCLI.MCP do
   end
 
   defp extract_arguments(params) do
-    case Map.get(params, "arguments") do
-      nil -> {:ok, %{}}
-      args when is_map(args) -> {:ok, args}
-      _invalid -> :error
+    case Map.fetch(params, "arguments") do
+      :error -> {:ok, %{}}
+      {:ok, args} when is_map(args) -> {:ok, args}
+      {:ok, _invalid} -> :error
     end
   end
 
@@ -261,28 +265,30 @@ defmodule HelyxCLI.MCP do
   end
 
   # An explicit target argument in a tool call replaces BOTH startup target options
-  # so `--data-dir A` never silently overrides `{"product": "B"}`.
+  # so `--data-dir A` never silently overrides `{"product": "B"}`, and invalid
+  # explicit values (e.g. `product: false`, `data_dir: ""`) are rejected instead of
+  # falling back to the startup target.
   defp resolve_call_target_opts(opts, args) do
-    product = non_empty_string(args["product"])
-    data_dir = non_empty_string(args["data_dir"])
-
-    cond do
-      is_binary(product) and is_binary(data_dir) ->
+    case {Map.fetch(args, "product"), Map.fetch(args, "data_dir")} do
+      {{:ok, _}, {:ok, _}} ->
         {:error, ~s|pass either "product" or "data_dir", not both|}
 
-      is_binary(product) ->
+      {{:ok, product}, :error} when is_binary(product) and product != "" ->
         {:ok, opts |> Keyword.delete(:data_dir) |> Keyword.put(:product, product)}
 
-      is_binary(data_dir) ->
+      {{:ok, _invalid}, :error} ->
+        {:error, ~s|invalid "product": expected non-empty string|}
+
+      {:error, {:ok, data_dir}} when is_binary(data_dir) and data_dir != "" ->
         {:ok, opts |> Keyword.delete(:product) |> Keyword.put(:data_dir, data_dir)}
 
-      true ->
+      {:error, {:ok, _invalid}} ->
+        {:error, ~s|invalid "data_dir": expected non-empty string|}
+
+      {:error, :error} ->
         {:ok, opts}
     end
   end
-
-  defp non_empty_string(val) when is_binary(val) and val != "", do: val
-  defp non_empty_string(_), do: nil
 
   defp tool_ok(text),
     do: %{"content" => [%{"type" => "text", "text" => text}], "isError" => false}

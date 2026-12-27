@@ -34,14 +34,16 @@ defmodule HelyxCLI.CLI do
   @doc "Escript entrypoint."
   @spec main([String.t()]) :: no_return()
   def main(argv) do
+    _ = :io.setopts(:standard_io, encoding: :unicode)
+    _ = :io.setopts(:standard_error, encoding: :unicode)
     System.halt(run(argv))
   end
 
   @doc "Runs the CLI and returns an exit code (`0` on success, `1` on error)."
   @spec run([String.t()], keyword()) :: non_neg_integer()
   def run(argv, opts \\ []) do
-    write = Keyword.get(opts, :write, fn line -> IO.binwrite(:stdio, [line, "\n"]) end)
-    write_err = Keyword.get(opts, :write_err, fn line -> IO.binwrite(:stderr, [line, "\n"]) end)
+    write = Keyword.get(opts, :write, &IO.puts/1)
+    write_err = Keyword.get(opts, :write_err, &IO.puts(:stderr, &1))
 
     if warning = CodeBridge.legacy_launcher_warning(opts) do
       write_err.(warning)
@@ -304,13 +306,18 @@ defmodule HelyxCLI.CLI do
   end
 
   defp validate_target_flags(flags) do
-    has_product = is_binary(Keyword.get(flags, :product)) and Keyword.get(flags, :product) != ""
-    has_dir = is_binary(Keyword.get(flags, :data_dir)) and Keyword.get(flags, :data_dir) != ""
+    case {Keyword.fetch(flags, :product), Keyword.fetch(flags, :data_dir)} do
+      {{:ok, _}, {:ok, _}} ->
+        {:error, "pass either `--product` or `--data-dir`, not both"}
 
-    if has_product and has_dir do
-      {:error, "pass either `--product` or `--data-dir`, not both"}
-    else
-      :ok
+      {{:ok, p}, :error} when not is_binary(p) or p == "" ->
+        {:error, "invalid `--product`: expected non-empty product name"}
+
+      {:error, {:ok, d}} when not is_binary(d) or d == "" ->
+        {:error, "invalid `--data-dir`: expected non-empty directory path"}
+
+      _ ->
+        :ok
     end
   end
 
