@@ -1,0 +1,360 @@
+name: Release CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "cli-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for dry-run artifacts (default: v<cli version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.triple }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { burrito_target: macos_arm64, triple: aarch64-apple-darwin }
+          - { burrito_target: macos_x86_64, triple: x86_64-apple-darwin }
+          - { burrito_target: linux_x86_64, triple: x86_64-unknown-linux-musl }
+          - { burrito_target: linux_arm64, triple: aarch64-unknown-linux-musl }
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        id: beam
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - name: Ensure xz is installed
+        shell: bash
+        run: |
+          if ! command -v xz >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xz-utils
+          fi
+
+      - name: Resolve and validate release version
+        id: meta
+        working-directory: cli
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          PKG_VER="$(mix run --no-start -e 'IO.write(Mix.Project.config()[:version])')"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG#cli-v}"
+            TAG_VER="${TAG_VER#v}"
+            if [ "$TAG_VER" != "$PKG_VER" ]; then
+              echo "Tag version ($TAG_VER) does not match cli/mix.exs version ($PKG_VER)" >&2
+              exit 1
+            fi
+          else
+            TAG="${INPUT_TAG:-v${PKG_VER}}"
+          fi
+
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            cli/deps_burrito
+            cli/_build_burrito
+            ~/.cache/burrito_file_cache
+          key: burrito-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.burrito_target }}-${{ hashFiles('cli/mix.exs', 'cli/mix.burrito.lock') }}
+          restore-keys: |
+            burrito-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.burrito_target }}-
+
+      - name: Fetch locked Burrito dependencies
+        working-directory: cli
+        env:
+          HELYX_BURRITO: "1"
+          MIX_ENV: prod
+        run: mix deps.get --check-locked
+
+      - name: Build Burrito binary
+        working-directory: cli
+        env:
+          HELYX_BURRITO: "1"
+          MIX_ENV: prod
+          BURRITO_TARGET: ${{ matrix.burrito_target }}
+        run: mix release helyx --overwrite
+
+      - name: Package tarball
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          BIN="cli/burrito_out/helyx_${{ matrix.burrito_target }}"
+          test -f "$BIN"
+          STAGE="helyx-${TAG}-${{ matrix.triple }}"
+          mkdir -p "$STAGE"
+          cp "$BIN" "$STAGE/helyx"
+          chmod 0755 "$STAGE/helyx"
+          cp cli/README.md LICENSE "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.triple }}
+          path: helyx-${{ steps.meta.outputs.tag }}-${{ matrix.triple }}.tar.gz
+          if-no-files-found: error
+
+  # Runs on clean native runners with NO Elixir/Erlang installed to prove
+  # every single-file binary is genuinely self-contained.
+  smoke-test:
+    name: smoke-test (${{ matrix.triple }})
+    needs: build
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { triple: aarch64-apple-darwin, os: macos-15 }
+          - { triple: x86_64-apple-darwin, os: macos-15-intel }
+          - { triple: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { triple: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ matrix.triple }}
+          path: dist
+
+      - name: Verify binary on clean runner (no Elixir/Erlang)
+        shell: bash
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          ARCHIVE="dist/helyx-${TAG}-${TRIPLE}.tar.gz"
+          test -f "$ARCHIVE"
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP"
+          BIN="${RUNNER_TEMP}/helyx-${TAG}-${TRIPLE}/helyx"
+          test -x "$BIN"
+
+          VER_OUT="$("$BIN" --version)"
+          echo "version: $VER_OUT"
+          test "$VER_OUT" = "helyx_cli ${VERSION}"
+
+          DEMO_DIR="${RUNNER_TEMP}/smoke_demo"
+          "$BIN" new demo --no-interactive --dir "$DEMO_DIR"
+          test -f "${DEMO_DIR}/mix.exs"
+          test -f "${DEMO_DIR}/.tool-versions"
+          test -f "${DEMO_DIR}/lib/demo.ex"
+
+          # Verify MCP stdio under both C and UTF-8 locales (no extra bytes or logger noise).
+          MCP_INPUT="$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+            '{"jsonrpc":"2.0","id":"ping-—é日","method":"ping"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')"
+
+          for loc in C C.UTF-8; do
+            OUT="$(printf '%s\n' "$MCP_INPUT" | LC_ALL="$loc" "$BIN" mcp)"
+            python3 - "$OUT" <<'PY'
+          import json, sys
+          lines = [l for l in sys.argv[1].splitlines() if l.strip()]
+          assert len(lines) == 3, f"expected 3 JSON-RPC replies, got {len(lines)}: {lines!r}"
+          r1, r2, r3 = [json.loads(l) for l in lines]
+          assert r1["result"]["protocolVersion"] == "2025-06-18"
+          assert r2["id"] == "ping-—é日"
+          names = [t["name"] for t in r3["result"]["tools"]]
+          assert names == ["helyx_discover", "helyx_run"], names
+          PY
+          done
+
+  publish:
+    name: publish
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives, generate SHA256SUMS.txt and Homebrew formula
+        working-directory: dist
+        shell: bash
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          EXPECTED=(
+            "helyx-${TAG}-aarch64-apple-darwin.tar.gz"
+            "helyx-${TAG}-x86_64-apple-darwin.tar.gz"
+            "helyx-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+            "helyx-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+          )
+          for archive in "${EXPECTED[@]}"; do
+            if [ ! -f "$archive" ]; then
+              echo "Missing expected release archive: $archive" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "${EXPECTED[@]}" | sort -k2 > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          python3 - "$TAG" "$VERSION" "$REPO" <<'PY' > helyx.rb
+          import sys
+
+          tag, version, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          sums = {}
+          with open("SHA256SUMS.txt") as f:
+              for line in f:
+                  sha, name = line.strip().split(None, 1)
+                  sums[name] = sha
+
+          def url(triple):
+              return f"https://github.com/{repo}/releases/download/{tag}/helyx-{tag}-{triple}.tar.gz"
+
+          def sha(triple):
+              return sums[f"helyx-{tag}-{triple}.tar.gz"]
+
+          print(f'''class Helyx < Formula
+            desc "Standalone CLI for creating and managing Helyx products"
+            homepage "https://github.com/{repo}"
+            version "{version}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "{url("aarch64-apple-darwin")}"
+                sha256 "{sha("aarch64-apple-darwin")}"
+              end
+              on_intel do
+                url "{url("x86_64-apple-darwin")}"
+                sha256 "{sha("x86_64-apple-darwin")}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "{url("aarch64-unknown-linux-musl")}"
+                sha256 "{sha("aarch64-unknown-linux-musl")}"
+              end
+              on_intel do
+                url "{url("x86_64-unknown-linux-musl")}"
+                sha256 "{sha("x86_64-unknown-linux-musl")}"
+              end
+            end
+
+            def install
+              bin.install "helyx"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/helyx --version")
+            end
+          end''')
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: |
+            dist/SHA256SUMS.txt
+            dist/helyx.rb
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          ASSETS=(
+            "dist/helyx-${TAG}-aarch64-apple-darwin.tar.gz"
+            "dist/helyx-${TAG}-x86_64-apple-darwin.tar.gz"
+            "dist/helyx-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+            "dist/helyx-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+            "dist/SHA256SUMS.txt"
+          )
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Release $TAG is already published; refusing to overwrite assets" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --draft=false
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "$REPO" \
+              --verify-tag \
+              --draft \
+              --title "Helyx CLI ${TAG}" \
+              --generate-notes \
+              "${PRERELEASE_FLAG[@]}"
+            gh release edit "$TAG" --repo "$REPO" --draft=false
+          fi
+
+      - name: Update Homebrew tap formula
+        if: github.ref_type == 'tag' && !contains(needs.build.outputs.tag, '-')
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: yakshaverdev/homebrew-tap
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping automatic update of ${TAP_REPO}. Download Formula/helyx.rb from the release-metadata artifact."
+            exit 0
+          fi
+
+          TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" "$TAP_DIR"
+          mkdir -p "${TAP_DIR}/Formula"
+          cp dist/helyx.rb "${TAP_DIR}/Formula/helyx.rb"
+
+          cd "$TAP_DIR"
+          if git diff --quiet Formula/helyx.rb; then
+            echo "Formula/helyx.rb is already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/helyx.rb
+          git commit -m "helyx ${VERSION}"
+          git push origin HEAD:main

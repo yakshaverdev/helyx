@@ -74,6 +74,8 @@ defmodule HelyxCLI.CodeBridge do
     end
   end
 
+  @max_launcher_read_bytes 8_192
+
   @doc """
   Detects a legacy Helyx Code launcher or shim named `helyx` sitting strictly
   earlier on `PATH` than the running `helyx_cli` binary so upgrading users get
@@ -82,8 +84,9 @@ defmodule HelyxCLI.CodeBridge do
   @spec legacy_launcher_warning(keyword()) :: String.t() | nil
   def legacy_launcher_warning(opts \\ []) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
-    read_file = Keyword.get(opts, :read_file, &File.read/1)
-    self_path = Keyword.get(opts, :self_path, current_escript_path())
+    read_file = Keyword.get(opts, :read_file, &read_file_head/1)
+    self_path = Keyword.get(opts, :self_path, current_binary_path(get_env))
+    self_id = file_identity(self_path)
     path_env = get_env.("PATH") || ""
 
     path_env
@@ -92,7 +95,7 @@ defmodule HelyxCLI.CodeBridge do
       candidate = Path.expand(Path.join(dir, "helyx"))
 
       cond do
-        is_binary(self_path) and candidate == self_path ->
+        same_binary?(candidate, self_path, self_id) ->
           {:halt, nil}
 
         warning = check_legacy_candidate(candidate, read_file) ->
@@ -102,6 +105,40 @@ defmodule HelyxCLI.CodeBridge do
           {:cont, nil}
       end
     end)
+  end
+
+  defp same_binary?(_candidate, nil, _self_id), do: false
+
+  defp same_binary?(candidate, self_path, self_id) do
+    candidate == self_path or
+      (not is_nil(self_id) and file_identity(candidate) == self_id)
+  end
+
+  defp file_identity(nil), do: nil
+
+  defp file_identity(path) do
+    case File.stat(path) do
+      {:ok, %File.Stat{major_device: dev, inode: inode}} -> {dev, inode}
+      _ -> nil
+    end
+  end
+
+  defp read_file_head(path) do
+    case File.open(path, [:read, :binary]) do
+      {:ok, io} ->
+        try do
+          case IO.binread(io, @max_launcher_read_bytes) do
+            data when is_binary(data) -> {:ok, data}
+            :eof -> {:ok, ""}
+            {:error, reason} -> {:error, reason}
+          end
+        after
+          File.close(io)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   defp check_legacy_candidate(candidate, read_file) do
@@ -119,10 +156,22 @@ defmodule HelyxCLI.CodeBridge do
       String.contains?(content, @code_bin)
   end
 
+  defp current_binary_path(get_env) do
+    case get_env.("__BURRITO_BIN_PATH") do
+      path when is_binary(path) and path != "" ->
+        Path.expand(path)
+
+      _ ->
+        current_escript_path()
+    end
+  end
+
   defp current_escript_path do
-    case :escript.script_name() do
-      name when is_list(name) and name != [] -> Path.expand(List.to_string(name))
-      _ -> nil
+    if HelyxCLI.Application.running_as_escript?() do
+      case :escript.script_name() do
+        name when is_list(name) and name != [] -> Path.expand(List.to_string(name))
+        _ -> nil
+      end
     end
   rescue
     _ -> nil
@@ -180,10 +229,13 @@ defmodule HelyxCLI.CodeBridge do
   defp command_label(["--app", "code" | _]), do: "`helyx --app code`"
   defp command_label(_), do: "That command"
 
+  @burrito_env_vars ~w(__BURRITO __BURRITO_BIN_PATH _IS_TTY RELEASE_ROOT RELEASE_SYS_CONFIG ROOTDIR BINDIR)
+
   defp default_run_cmd(executable, argv) do
     sh = System.find_executable("sh") || "/bin/sh"
     args = ["-c", @wrapper_script, "helyx-bridge", System.pid(), executable | argv]
-    port = Port.open({:spawn_executable, sh}, [:nouse_stdio, :exit_status, args: args])
+    port_opts = [:nouse_stdio, :exit_status, args: args] ++ burrito_clean_env_opts()
+    port = Port.open({:spawn_executable, sh}, port_opts)
     os_pid = port_os_pid(port)
     forwarder = install_signal_forwarder(os_pid)
 
@@ -193,6 +245,17 @@ defmodule HelyxCLI.CodeBridge do
       end
     after
       remove_signal_forwarder(forwarder)
+    end
+  end
+
+  # When running inside a Burrito standalone binary, scrub Burrito's ERTS/release
+  # env vars so a delegated `helyx-code-cli` BEAM process does not inherit our
+  # embedded ROOTDIR/BINDIR or `__BURRITO=1`.
+  defp burrito_clean_env_opts do
+    if System.get_env("__BURRITO") in [nil, ""] do
+      []
+    else
+      [env: Enum.map(@burrito_env_vars, &{String.to_charlist(&1), false})]
     end
   end
 

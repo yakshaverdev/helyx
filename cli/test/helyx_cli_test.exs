@@ -333,6 +333,58 @@ defmodule HelyxCLITest do
                    _ -> nil
                  end
                )
+
+      # Burrito binaries installed via symlink (e.g. Homebrew bin -> Cellar) match via
+      # `__BURRITO_BIN_PATH` file identity and stop the PATH scan without false warnings.
+      cellar_dir = Path.join(dir, "cellar_bin")
+      brew_dir = Path.join(dir, "brew_bin")
+      File.mkdir_p!(cellar_dir)
+      File.mkdir_p!(brew_dir)
+      real_burrito = Path.join(cellar_dir, "helyx")
+      File.write!(real_burrito, <<0x7F, "ELF">>)
+      File.ln_s!(real_burrito, Path.join(brew_dir, "helyx"))
+
+      assert nil ==
+               CodeBridge.legacy_launcher_warning(
+                 get_env: fn
+                   "PATH" -> "#{brew_dir}:#{legacy_dir}"
+                   "__BURRITO_BIN_PATH" -> real_burrito
+                   _ -> nil
+                 end
+               )
+
+      assert CodeBridge.legacy_launcher_warning(
+               get_env: fn
+                 "PATH" -> "#{legacy_dir}:#{brew_dir}"
+                 "__BURRITO_BIN_PATH" -> real_burrito
+                 _ -> nil
+               end
+             ) =~ "legacy Helyx Code launcher"
+
+      # Standalone Burrito mode activates only when `__BURRITO` is set outside Mix/escript.
+      assert HelyxCLI.Application.standalone_burrito?(
+               get_env: fn "__BURRITO" -> "1" end,
+               mix_loaded?: false,
+               escript?: false
+             )
+
+      refute HelyxCLI.Application.standalone_burrito?(
+               get_env: fn "__BURRITO" -> "1" end,
+               mix_loaded?: true,
+               escript?: false
+             )
+
+      refute HelyxCLI.Application.standalone_burrito?(
+               get_env: fn "__BURRITO" -> "1" end,
+               mix_loaded?: false,
+               escript?: true
+             )
+
+      refute HelyxCLI.Application.standalone_burrito?(
+               get_env: fn _ -> nil end,
+               mix_loaded?: false,
+               escript?: false
+             )
     end
 
     test "ControlClient resolves targets, signs HMAC proofs, rejects non-loopback server.json, and MCP handles stdio JSON-RPC",
