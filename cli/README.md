@@ -37,6 +37,8 @@ HELYX_BURRITO=1 MIX_ENV=prod BURRITO_TARGET=macos_arm64 mix release helyx --over
 
 Valid `BURRITO_TARGET` values: `macos_arm64`, `macos_x86_64`, `linux_x86_64`, `linux_arm64`.
 
+*(Note: on Linux, Burrito extracts its musl loader into `/tmp/libc-musl-<hash>.so`; on untrusted multi-user shared Linux hosts, prefer building the escript from source.)*
+
 ## Scaffold and run a product
 
 ```bash

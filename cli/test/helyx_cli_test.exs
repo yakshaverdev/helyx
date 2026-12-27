@@ -335,9 +335,10 @@ defmodule HelyxCLITest do
                )
 
       # Burrito binaries installed via symlink (e.g. Homebrew bin -> Cellar) match via
-      # `__BURRITO_BIN_PATH` file identity and stop the PATH scan without false warnings.
+      # `__BURRITO_BIN_PATH` file identity when running under Burrito (`RELEASE_ROOT == code_root`).
       cellar_dir = Path.join(dir, "cellar_bin")
       brew_dir = Path.join(dir, "brew_bin")
+      burrito_root = Path.join(dir, "burrito_root")
       File.mkdir_p!(cellar_dir)
       File.mkdir_p!(brew_dir)
       real_burrito = Path.join(cellar_dir, "helyx")
@@ -346,44 +347,71 @@ defmodule HelyxCLITest do
 
       assert nil ==
                CodeBridge.legacy_launcher_warning(
+                 mix_loaded?: false,
+                 code_root: burrito_root,
                  get_env: fn
                    "PATH" -> "#{brew_dir}:#{legacy_dir}"
+                   "__BURRITO" -> "1"
+                   "RELEASE_ROOT" -> burrito_root
                    "__BURRITO_BIN_PATH" -> real_burrito
                    _ -> nil
                  end
                )
 
       assert CodeBridge.legacy_launcher_warning(
+               mix_loaded?: false,
+               code_root: burrito_root,
                get_env: fn
                  "PATH" -> "#{legacy_dir}:#{brew_dir}"
+                 "__BURRITO" -> "1"
+                 "RELEASE_ROOT" -> burrito_root
                  "__BURRITO_BIN_PATH" -> real_burrito
                  _ -> nil
                end
              ) =~ "legacy Helyx Code launcher"
 
-      # Standalone Burrito mode activates only when `__BURRITO` is set outside Mix/escript.
+      # Scrubbing Burrito PATH removes embedded release/ERTS bin dirs while keeping user PATH intact.
+      assert CodeBridge.scrub_burrito_path(
+               "#{burrito_root}/erts-16.4.0.6/bin:#{burrito_root}/bin:/opt/homebrew/bin:/usr/bin",
+               burrito_root
+             ) == "/opt/homebrew/bin:/usr/bin"
+
+      # Standalone Burrito mode activates only when `__BURRITO` is set outside Mix and
+      # `RELEASE_ROOT` matches `:code.root_dir()` (ignoring leaked env vars in escripts/tests).
       assert HelyxCLI.Application.standalone_burrito?(
-               get_env: fn "__BURRITO" -> "1" end,
+               get_env: fn
+                 "__BURRITO" -> "1"
+                 "RELEASE_ROOT" -> burrito_root
+                 _ -> nil
+               end,
                mix_loaded?: false,
-               escript?: false
+               code_root: burrito_root
              )
 
       refute HelyxCLI.Application.standalone_burrito?(
-               get_env: fn "__BURRITO" -> "1" end,
+               get_env: fn
+                 "__BURRITO" -> "1"
+                 "RELEASE_ROOT" -> burrito_root
+                 _ -> nil
+               end,
                mix_loaded?: true,
-               escript?: false
+               code_root: burrito_root
              )
 
       refute HelyxCLI.Application.standalone_burrito?(
-               get_env: fn "__BURRITO" -> "1" end,
+               get_env: fn
+                 "__BURRITO" -> "1"
+                 "RELEASE_ROOT" -> burrito_root
+                 _ -> nil
+               end,
                mix_loaded?: false,
-               escript?: true
+               code_root: "/usr/local/lib/erlang"
              )
 
       refute HelyxCLI.Application.standalone_burrito?(
                get_env: fn _ -> nil end,
                mix_loaded?: false,
-               escript?: false
+               code_root: burrito_root
              )
     end
 
@@ -866,6 +894,24 @@ defmodule HelyxCLITest do
 
       {ver_out, 0} = System.cmd(escript_path, ["--version"], stderr_to_stdout: true)
       assert ver_out =~ "helyx_cli #{Catalog.generator_version()}"
+
+      # Leaked Burrito env vars must not hijack an escript, and a legacy launcher
+      # sitting AFTER the escript on PATH must not trigger a false warning.
+      late_legacy_dir = Path.join(dir, "late_legacy")
+      File.mkdir_p!(late_legacy_dir)
+      File.write!(Path.join(late_legacy_dir, "helyx"), "#!/bin/sh\nexec helyx-code-cli \"$@\"\n")
+
+      {escript_clean_out, 0} =
+        System.cmd(escript_path, ["--version"],
+          env: [
+            {"__BURRITO", "1"},
+            {"RELEASE_ROOT", Path.join(dir, "other_root")},
+            {"PATH", "#{cli_dir}:#{late_legacy_dir}:#{System.get_env("PATH")}"}
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert String.trim(escript_clean_out) == "helyx_cli #{Catalog.generator_version()}"
 
       # 1. Verify real subprocess delegation preserves piped stdin/EOF, slow SIGTERM exit status, and SIGINT cleanup.
       stub_code = Path.join(dir, "helyx-code-cli")

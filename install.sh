@@ -2,7 +2,7 @@
 set -eu
 
 REPO="${HELYX_REPO:-yakshaverdev/helyx}"
-INSTALL_DIR="${HELYX_INSTALL_DIR:-$HOME/.local/bin}"
+BIN_DIR="${HELYX_BIN_DIR:-$HOME/.local/bin}"
 VERSION="${HELYX_VERSION:-latest}"
 
 need_cmd() {
@@ -83,10 +83,16 @@ archive="helyx-${tag}-${triple}.tar.gz"
 base_url="https://github.com/${REPO}/releases/download/${tag}"
 
 tmpdir="$(mktemp -d)"
+tmp_target=""
 cleanup() {
+  if [ -n "$tmp_target" ] && [ -e "$tmp_target" ]; then
+    rm -f "$tmp_target"
+  fi
   rm -rf "$tmpdir"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 echo "Installing helyx (${tag}, ${triple})..."
 curl -fsSL --proto '=https' --tlsv1.2 -o "${tmpdir}/${archive}" "${base_url}/${archive}"
@@ -113,20 +119,23 @@ if [ ! -f "$extracted_bin" ]; then
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR"
-tmp_target="${INSTALL_DIR}/.helyx.tmp.$$"
+mkdir -p "$BIN_DIR"
+tmp_target="${BIN_DIR}/.helyx.tmp.$$"
 cp "$extracted_bin" "$tmp_target"
 chmod 0755 "$tmp_target"
-mv -f "$tmp_target" "${INSTALL_DIR}/helyx"
 
-echo "Installed: ${INSTALL_DIR}/helyx"
-"${INSTALL_DIR}/helyx" --version
+# Verify the staged binary runs cleanly before replacing an existing installation.
+ver_out="$("$tmp_target" --version)"
+mv -f "$tmp_target" "${BIN_DIR}/helyx"
+tmp_target=""
+
+echo "Installed: ${BIN_DIR}/helyx (${ver_out})"
 
 case ":${PATH:-}:" in
-  *":${INSTALL_DIR}:"*) ;;
+  *":${BIN_DIR}:"*) ;;
   *)
     echo ""
-    echo "Add ${INSTALL_DIR} to your PATH:"
-    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    echo "Add ${BIN_DIR} to your PATH:"
+    echo "  export PATH=\"${BIN_DIR}:\$PATH\""
     ;;
 esac

@@ -85,7 +85,7 @@ defmodule HelyxCLI.CodeBridge do
   def legacy_launcher_warning(opts \\ []) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
     read_file = Keyword.get(opts, :read_file, &read_file_head/1)
-    self_path = Keyword.get(opts, :self_path, current_binary_path(get_env))
+    self_path = Keyword.get(opts, :self_path, current_binary_path(opts, get_env))
     self_id = file_identity(self_path)
     path_env = get_env.("PATH") || ""
 
@@ -156,22 +156,24 @@ defmodule HelyxCLI.CodeBridge do
       String.contains?(content, @code_bin)
   end
 
-  defp current_binary_path(get_env) do
-    case get_env.("__BURRITO_BIN_PATH") do
-      path when is_binary(path) and path != "" ->
-        Path.expand(path)
+  defp current_binary_path(opts, get_env) do
+    burrito_opts =
+      [get_env: get_env] ++ Keyword.take(opts, [:mix_loaded?, :code_root])
 
-      _ ->
-        current_escript_path()
+    if HelyxCLI.Application.standalone_burrito?(burrito_opts) do
+      case get_env.("__BURRITO_BIN_PATH") do
+        path when is_binary(path) and path != "" -> Path.expand(path)
+        _ -> current_escript_path()
+      end
+    else
+      current_escript_path()
     end
   end
 
   defp current_escript_path do
-    if HelyxCLI.Application.running_as_escript?() do
-      case :escript.script_name() do
-        name when is_list(name) and name != [] -> Path.expand(List.to_string(name))
-        _ -> nil
-      end
+    case :escript.script_name() do
+      name when is_list(name) and name != [] -> Path.expand(List.to_string(name))
+      _ -> nil
     end
   rescue
     _ -> nil
@@ -249,13 +251,41 @@ defmodule HelyxCLI.CodeBridge do
   end
 
   # When running inside a Burrito standalone binary, scrub Burrito's ERTS/release
-  # env vars so a delegated `helyx-code-cli` BEAM process does not inherit our
-  # embedded ROOTDIR/BINDIR or `__BURRITO=1`.
+  # env vars and remove `<RELEASE_ROOT>/{bin,erts-*/bin}` from PATH so a delegated
+  # `helyx-code-cli` BEAM process (or shell commands it runs, like `helyx reload`)
+  # never inherits our embedded ROOTDIR/BINDIR or resolves to the release script.
+  @doc false
+  @spec scrub_burrito_path(String.t() | nil, String.t() | nil) :: String.t() | nil
+  def scrub_burrito_path(nil, _release_root), do: nil
+  def scrub_burrito_path(path_env, nil), do: path_env
+  def scrub_burrito_path(path_env, ""), do: path_env
+
+  def scrub_burrito_path(path_env, release_root) do
+    root = Path.expand(release_root)
+    prefix = root <> "/"
+
+    path_env
+    |> String.split(":", trim: true)
+    |> Enum.reject(fn dir ->
+      expanded = Path.expand(dir)
+      expanded == root or String.starts_with?(expanded, prefix)
+    end)
+    |> Enum.join(":")
+  end
+
   defp burrito_clean_env_opts do
-    if System.get_env("__BURRITO") in [nil, ""] do
-      []
+    if HelyxCLI.Application.standalone_burrito?() do
+      unset = Enum.map(@burrito_env_vars, &{String.to_charlist(&1), false})
+
+      path_entry =
+        case scrub_burrito_path(System.get_env("PATH"), System.get_env("RELEASE_ROOT")) do
+          cleaned when is_binary(cleaned) -> [{~c"PATH", String.to_charlist(cleaned)}]
+          nil -> []
+        end
+
+      [env: unset ++ path_entry]
     else
-      [env: Enum.map(@burrito_env_vars, &{String.to_charlist(&1), false})]
+      []
     end
   end
 

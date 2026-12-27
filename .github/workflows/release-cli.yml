@@ -57,10 +57,11 @@ jobs:
         working-directory: cli
         shell: bash
         env:
+          MIX_ENV: prod
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          PKG_VER="$(mix run --no-start -e 'IO.write(Mix.Project.config()[:version])')"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          PKG_VER="$(mix run --no-start --no-compile --no-deps-check -e 'IO.write(Mix.Project.config()[:version])')"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
             TAG_VER="${TAG#cli-v}"
             TAG_VER="${TAG_VER#v}"
@@ -290,15 +291,16 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
           REPO: ${{ github.repository }}
         run: |
           PRERELEASE_FLAG=()
-          if [[ "$TAG" == *-* ]]; then
+          if [[ "$VERSION" == *-* ]]; then
             PRERELEASE_FLAG+=(--prerelease)
           fi
 
@@ -329,8 +331,21 @@ jobs:
             gh release edit "$TAG" --repo "$REPO" --draft=false
           fi
 
-      - name: Update Homebrew tap formula
-        if: github.ref_type == 'tag' && !contains(needs.build.outputs.tag, '-')
+  # Separate job so a failed tap push can be retried independently without
+  # tripping the immutable-release check in `publish`.
+  update-homebrew-tap:
+    name: update-homebrew-tap
+    needs: [build, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(needs.build.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: dist
+
+      - name: Push Formula/helyx.rb to yakshaverdev/homebrew-tap
         shell: bash
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -348,13 +363,13 @@ jobs:
           cp dist/helyx.rb "${TAP_DIR}/Formula/helyx.rb"
 
           cd "$TAP_DIR"
-          if git diff --quiet Formula/helyx.rb; then
+          git add Formula/helyx.rb
+          if git diff --cached --quiet; then
             echo "Formula/helyx.rb is already up to date."
             exit 0
           fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/helyx.rb
           git commit -m "helyx ${VERSION}"
           git push origin HEAD:main
