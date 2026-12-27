@@ -364,22 +364,123 @@ defmodule HelyxCLITest do
       assert {:error, non_loop} = ControlClient.call("status", %{}, data_dir: bad_dir)
       assert non_loop =~ "non-loopback"
 
+      # Rejects conflicting --product and --data-dir selectors.
+      assert {:error, conflict} =
+               ControlClient.resolve_target(product: "fieldnotes", data_dir: fn_dir)
+
+      assert conflict =~ "not both"
+
+      # Normalizes wildcard 0.0.0.0 to 127.0.0.1 and supports live IPv6 ::1 via :httpc.
+      wild_dir = Path.join(dir, "wild_srv")
+      File.mkdir_p!(wild_dir)
+
+      File.write!(
+        Path.join(wild_dir, "server.json"),
+        JSON.encode!(%{"address" => "0.0.0.0", "port" => 41_236, "token" => token})
+      )
+
+      assert {:ok, %{"app" => "wild"}} =
+               ControlClient.call("status", %{},
+                 data_dir: wild_dir,
+                 http_post: fn url, _headers, _body, _timeout ->
+                   assert url == "http://127.0.0.1:41236/control"
+
+                   {:ok, 200,
+                    JSON.encode!(%{
+                      "ok" => true,
+                      "result" => %{"app" => "wild", "mode" => "full"}
+                    })}
+                 end
+               )
+
+      case :gen_tcp.listen(0, [:inet6, :binary, active: false, ip: {0, 0, 0, 0, 0, 0, 0, 1}]) do
+        {:ok, v6_listen} ->
+          {:ok, v6_port} = :inet.port(v6_listen)
+
+          v6_task =
+            Task.async(fn ->
+              {:ok, sock} = :gen_tcp.accept(v6_listen, 5_000)
+              {:ok, _req} = :gen_tcp.recv(sock, 0, 5_000)
+              body = JSON.encode!(%{"ok" => true, "result" => %{"app" => "v6app"}})
+
+              :gen_tcp.send(
+                sock,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n" <>
+                  body
+              )
+
+              :gen_tcp.close(sock)
+              :gen_tcp.close(v6_listen)
+            end)
+
+          v6_dir = Path.join(dir, "v6_srv")
+          File.mkdir_p!(v6_dir)
+
+          File.write!(
+            Path.join(v6_dir, "server.json"),
+            JSON.encode!(%{"address" => "::1", "port" => v6_port, "token" => token})
+          )
+
+          assert {:ok, %{"app" => "v6app"}} = ControlClient.call("status", %{}, data_dir: v6_dir)
+          Task.await(v6_task, 5_000)
+
+        {:error, _no_ipv6} ->
+          :ok
+      end
+
+      # Discovery includes explicit --data-dir and distinguishes timeout ("unknown") from econnrefused (false).
+      discovered =
+        ControlClient.discover_products(
+          products_root: products_root,
+          data_dir: wild_dir,
+          cwd: dir,
+          get_env: fn _ -> nil end,
+          http_post: fn url, _headers, _body, _timeout ->
+            cond do
+              String.contains?(url, ":41234/") ->
+                {:ok, 200,
+                 JSON.encode!(%{
+                   "ok" => true,
+                   "result" => %{"app" => "fieldnotes", "mode" => "full"}
+                 })}
+
+              String.contains?(url, ":41235/") ->
+                {:error, :timeout}
+
+              true ->
+                {:error, :econnrefused}
+            end
+          end
+        )
+
+      by_dir = Map.new(discovered, &{&1["data_dir"], &1})
+      assert by_dir[fn_dir]["running"] == true
+      assert by_dir[other_dir]["running"] == "unknown"
+      assert by_dir[other_dir]["error"] =~ "timed out"
+      assert by_dir[wild_dir]["running"] == false
+
       # Verifies HMAC-SHA256 proof headers and never sends the raw token.
       http_post = fn url, headers, body, _timeout ->
-        assert url == "http://127.0.0.1:41234/control"
+        assert url in ["http://127.0.0.1:41234/control", "http://127.0.0.1:41235/control"]
         header_map = Map.new(headers)
         nonce = header_map["x-helyx-nonce"]
         proof = header_map["x-helyx-proof"]
         refute proof == token
-        expected = Base.encode64(:crypto.mac(:hmac, :sha256, :crypto.hash(:sha256, token), nonce))
+        expected_tok = if String.contains?(url, ":41235/"), do: "tok2", else: token
+
+        expected =
+          Base.encode64(:crypto.mac(:hmac, :sha256, :crypto.hash(:sha256, expected_tok), nonce))
+
         assert proof == expected
 
         case JSON.decode!(body) do
           %{"action" => "status"} ->
+            app = if String.contains?(url, ":41235/"), do: "crm", else: "fieldnotes"
+
             {:ok, 200,
              JSON.encode!(%{
                "ok" => true,
-               "result" => %{"app" => "fieldnotes", "mode" => "full", "running" => true}
+               "result" => %{"app" => app, "mode" => "full", "running" => true}
              })}
 
           %{"action" => "guide", "topic" => "extend"} ->
@@ -435,6 +536,28 @@ defmodule HelyxCLITest do
           "method" => "tools/call",
           "params" => %{"name" => "helyx_guide", "arguments" => %{"topic" => "extend"}}
         }),
+        # Per-call `product` MUST override startup `--data-dir` (never hit fieldnotes!).
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 6,
+          "method" => "tools/call",
+          "params" => %{"name" => "helyx_status", "arguments" => %{"product" => "crm"}}
+        }),
+        # Malformed params / non-map arguments must return -32602 without crashing.
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 7,
+          "method" => "tools/call",
+          "params" => [1]
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 8,
+          "method" => "tools/call",
+          "params" => %{"name" => "helyx_reload", "arguments" => false}
+        }),
+        # JSON-RPC response frame must produce no reply.
+        JSON.encode!(%{"jsonrpc" => "2.0", "id" => 9, "result" => %{}}),
         "{not json"
       ]
 
@@ -453,14 +576,15 @@ defmodule HelyxCLITest do
       assert 0 ==
                MCP.serve(
                  data_dir: fn_dir,
+                 products_root: products_root,
                  http_post: http_post,
                  read_line: read_line,
                  write_line: fn line -> Agent.update(out_agent, &[line | &1]) end
                )
 
       replies = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.map(&JSON.decode!/1)
-      # Notification produced no reply -> 6 replies for 7 inputs.
-      assert length(replies) == 6
+      # Notification + response frame produced no replies -> 9 replies for 11 inputs.
+      assert length(replies) == 9
       assert %{"id" => 1, "result" => %{"protocolVersion" => "2025-06-18"}} = Enum.at(replies, 0)
       assert %{"id" => 2, "result" => %{}} = Enum.at(replies, 1)
       assert %{"id" => 3, "result" => %{"tools" => tools}} = Enum.at(replies, 2)
@@ -477,7 +601,13 @@ defmodule HelyxCLITest do
              } =
                Enum.at(replies, 4)
 
-      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 5)
+      assert %{"id" => 6, "result" => %{"isError" => false, "content" => [%{"text" => crm_text}]}} =
+               Enum.at(replies, 5)
+
+      assert %{"app" => "crm"} = JSON.decode!(crm_text)
+      assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 6)
+      assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 7)
+      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 8)
     end
   end
 
@@ -770,7 +900,10 @@ defmodule HelyxCLITest do
               "jsonrpc" => "2.0",
               "id" => 2,
               "method" => "tools/call",
-              "params" => %{"name" => "helyx_guide", "arguments" => %{"topic" => "extend"}}
+              "params" => %{
+                "name" => "helyx_guide",
+                "arguments" => %{"topic" => "reload_and_safety"}
+              }
             }),
             JSON.encode!(%{
               "jsonrpc" => "2.0",
@@ -785,11 +918,12 @@ defmodule HelyxCLITest do
           "\n"
         ) <> "\n"
 
+      # Run under LC_ALL=C to ensure non-ASCII UTF-8 (e.g. em dashes in guides) stays valid JSON.
       {mcp_out, 0} =
         System.cmd(
           "sh",
           ["-c", ~s(printf '%s' "$MCP_IN" | "$0" mcp --data-dir "$1"), escript_path, data_dir],
-          env: [{"MCP_IN", mcp_in}],
+          env: [{"MCP_IN", mcp_in}, {"LC_ALL", "C"}, {"LANG", "C"}],
           stderr_to_stdout: false
         )
 
@@ -801,7 +935,8 @@ defmodule HelyxCLITest do
                "result" => %{"isError" => false, "content" => [%{"text" => guide_body}]}
              } = Enum.at(mcp_replies, 1)
 
-      assert guide_body =~ "Helyx.Tool"
+      assert guide_body =~ "—"
+      assert guide_body =~ "safe"
 
       assert %{"id" => 3, "result" => %{"isError" => false}} = Enum.at(mcp_replies, 2)
 

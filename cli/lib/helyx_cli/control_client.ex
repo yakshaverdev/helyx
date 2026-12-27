@@ -20,19 +20,56 @@ defmodule HelyxCLI.ControlClient do
     cwd = Keyword.get_lazy(opts, :cwd, &File.cwd!/0)
     products_root = products_root(opts)
 
+    case {present?(opts[:data_dir]), present?(opts[:product])} do
+      {true, true} ->
+        {:error, "pass either `--product` or `--data-dir`, not both"}
+
+      {true, false} ->
+        {:ok, dir_target(opts[:data_dir])}
+
+      {false, true} ->
+        resolve_named_product(opts[:product], products_root)
+
+      {false, false} ->
+        resolve_fallback_target(get_env, cwd, products_root)
+    end
+  end
+
+  @doc "Lists products discovered under `~/.helyx/products` (plus explicit/env/checkout targets) with live status."
+  @spec discover_products(keyword()) :: [map()]
+  def discover_products(opts \\ []) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+    cwd = Keyword.get_lazy(opts, :cwd, &File.cwd!/0)
+    root = products_root(opts)
+
+    targets =
+      (explicit_targets(opts, get_env, root) ++
+         checkout_targets(cwd, root) ++
+         root_targets(root))
+      |> Enum.uniq_by(& &1.data_dir)
+
+    targets
+    |> Task.async_stream(&probe_product(&1, opts),
+      max_concurrency: 8,
+      timeout: 2_500,
+      on_timeout: :kill_task
+    )
+    |> Enum.zip(targets)
+    |> Enum.map(&collect_probe_result/1)
+  end
+
+  defp resolve_named_product(name, products_root) do
+    with {:ok, app} <- validate_product_name(name) do
+      {:ok, %{app: app, data_dir: Path.join(products_root, app)}}
+    end
+  end
+
+  defp resolve_fallback_target(get_env, cwd, products_root) do
+    env_dir = get_env.("HELYX_DATA_DIR")
+
     cond do
-      is_binary(opts[:data_dir]) and opts[:data_dir] != "" ->
-        dir = Path.expand(opts[:data_dir])
-        {:ok, %{app: Path.basename(dir), data_dir: dir}}
-
-      is_binary(opts[:product]) and opts[:product] != "" ->
-        with {:ok, app} <- validate_product_name(opts[:product]) do
-          {:ok, %{app: app, data_dir: Path.join(products_root, app)}}
-        end
-
-      is_binary(env_dir = get_env.("HELYX_DATA_DIR")) and env_dir != "" ->
-        dir = Path.expand(env_dir)
-        {:ok, %{app: Path.basename(dir), data_dir: dir}}
+      present?(env_dir) ->
+        {:ok, dir_target(env_dir)}
 
       match?({:ok, _}, find_checkout_app(cwd)) ->
         {:ok, app} = find_checkout_app(cwd)
@@ -43,27 +80,51 @@ defmodule HelyxCLI.ControlClient do
     end
   end
 
-  @doc "Lists products discovered under `~/.helyx/products` (and current checkout) with live status."
-  @spec discover_products(keyword()) :: [map()]
-  def discover_products(opts \\ []) do
-    cwd = Keyword.get_lazy(opts, :cwd, &File.cwd!/0)
-    root = products_root(opts)
-
-    from_root =
-      root
-      |> list_subdirs()
-      |> Enum.map(fn {name, dir} -> %{app: name, data_dir: dir} end)
-
-    from_checkout =
-      case find_checkout_app(cwd) do
-        {:ok, app} -> [%{app: app, data_dir: Path.join(root, app)}]
-        :none -> []
-      end
-
-    (from_checkout ++ from_root)
-    |> Enum.uniq_by(& &1.data_dir)
-    |> Enum.map(&probe_product(&1, opts))
+  defp explicit_targets(opts, get_env, root) do
+    [
+      if(present?(opts[:data_dir]), do: dir_target(opts[:data_dir])),
+      optional_named_target(opts[:product], root),
+      optional_dir_target(get_env.("HELYX_DATA_DIR"))
+    ]
+    |> Enum.reject(&is_nil/1)
   end
+
+  defp optional_named_target(name, root) do
+    if present?(name) do
+      case validate_product_name(name) do
+        {:ok, valid} -> %{app: valid, data_dir: Path.join(root, valid)}
+        _ -> nil
+      end
+    end
+  end
+
+  defp optional_dir_target(dir), do: if(present?(dir), do: dir_target(dir))
+
+  defp checkout_targets(cwd, root) do
+    case find_checkout_app(cwd) do
+      {:ok, app} -> [%{app: app, data_dir: Path.join(root, app)}]
+      :none -> []
+    end
+  end
+
+  defp root_targets(root) do
+    root
+    |> list_subdirs()
+    |> Enum.map(fn {name, dir} -> %{app: name, data_dir: dir} end)
+  end
+
+  defp collect_probe_result({{:ok, result}, _target}), do: result
+
+  defp collect_probe_result({{:exit, _reason}, target}) do
+    %{
+      "app" => target.app,
+      "data_dir" => target.data_dir,
+      "running" => "unknown",
+      "error" => "status probe timed out (product may be busy compiling)"
+    }
+  end
+
+  defp present?(val), do: is_binary(val) and val != ""
 
   @doc "Sends a control action (`status`, `guide`, `reload`, `enter_safe_mode`, `restart_full`)."
   @spec call(String.t(), map(), keyword()) :: {:ok, map()} | {:error, String.t()}
@@ -73,20 +134,13 @@ defmodule HelyxCLI.ControlClient do
     end
   end
 
-  @doc "Sends a control action to a resolved target."
-  @spec call_target(target(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, String.t()}
-  def call_target(target, action, params \\ %{}, opts \\ []) do
-    with {:ok, server} <- read_server_file(target),
-         {:ok, url} <- control_url(server),
-         headers <- auth_headers(server.token),
-         body <- JSON.encode!(Map.put(params, "action", action)),
-         timeout <- timeout_for(action, opts) do
-      post_control(target, url, headers, body, timeout, opts)
-    end
+  defp dir_target(dir) do
+    expanded = Path.expand(dir)
+    %{app: Path.basename(expanded), data_dir: expanded}
   end
 
   defp probe_product(target, opts) do
-    case call_target(target, "status", %{}, Keyword.put(opts, :timeout_ms, 2_000)) do
+    case call_target_raw(target, "status", %{}, Keyword.put(opts, :timeout_ms, 2_000)) do
       {:ok, status} ->
         %{
           "app" => status["app"] || target.app,
@@ -97,30 +151,69 @@ defmodule HelyxCLI.ControlClient do
           "source_dir" => status["source_dir"]
         }
 
-      {:error, _reason} ->
+      {:error, :not_running, _msg} ->
         %{
           "app" => target.app,
           "data_dir" => target.data_dir,
           "running" => false
         }
+
+      {:error, _kind, msg} ->
+        %{
+          "app" => target.app,
+          "data_dir" => target.data_dir,
+          "running" => "unknown",
+          "error" => msg
+        }
     end
   end
 
-  defp post_control(target, url, headers, body, timeout_ms, opts) do
-    http_post = Keyword.get(opts, :http_post, &default_http_post/4)
+  defp call_target_raw(target, action, params, opts) do
+    with {:ok, server} <- read_server_file_raw(target),
+         {:ok, url, ipv6?} <- control_url(server),
+         headers <- auth_headers(server.token),
+         body <- JSON.encode!(Map.put(params, "action", action)),
+         timeout <- timeout_for(action, opts) do
+      post_control_raw(target, url, ipv6?, headers, body, timeout, opts)
+    end
+  end
 
-    case http_post.(url, headers, body, timeout_ms) do
+  @doc "Sends a control action to a resolved target."
+  @spec call_target(target(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, String.t()}
+  def call_target(target, action, params \\ %{}, opts \\ []) do
+    case call_target_raw(target, action, params, opts) do
+      {:ok, result} -> {:ok, result}
+      {:error, _kind, msg} -> {:error, msg}
+    end
+  end
+
+  defp post_control_raw(target, url, ipv6?, headers, body, timeout_ms, opts) do
+    http_post = Keyword.get(opts, :http_post)
+
+    result =
+      if is_function(http_post, 4) do
+        http_post.(url, headers, body, timeout_ms)
+      else
+        default_http_post(url, headers, body, timeout_ms, ipv6?)
+      end
+
+    case result do
       {:ok, status, resp_body} ->
-        parse_response(status, resp_body)
+        case parse_response(status, resp_body) do
+          {:ok, res} -> {:ok, res}
+          {:error, msg} -> {:error, :server, msg}
+        end
 
       {:error, :econnrefused} ->
-        {:error, "product #{target.app} is not running (start it with `mix run --no-halt`)"}
+        {:error, :not_running,
+         "product #{target.app} is not running (start it with `mix run --no-halt`)"}
 
       {:error, :timeout} ->
-        {:error, "control request to #{target.app} timed out after #{timeout_ms}ms"}
+        {:error, :timeout,
+         "control request to #{target.app} timed out after #{timeout_ms}ms (note: an in-flight action may still complete on the server)"}
 
       {:error, reason} ->
-        {:error, "could not reach #{target.app}: #{format_transport_error(reason)}"}
+        {:error, :transport, "could not reach #{target.app}: #{format_transport_error(reason)}"}
     end
   end
 
@@ -137,7 +230,7 @@ defmodule HelyxCLI.ControlClient do
     end
   end
 
-  defp default_http_post(url, headers, body, timeout_ms) do
+  defp default_http_post(url, headers, body, timeout_ms, ipv6?) do
     _ = Application.ensure_all_started(:inets)
     _ = Application.ensure_all_started(:crypto)
 
@@ -146,8 +239,11 @@ defmodule HelyxCLI.ControlClient do
 
     request = {String.to_charlist(url), char_headers, ~c"application/json", body}
     http_opts = [timeout: timeout_ms, connect_timeout: @connect_timeout_ms, autoredirect: false]
+    opts = [body_format: :binary] ++ if(ipv6?, do: [socket_opts: [:inet6]], else: [])
 
-    case :httpc.request(:post, request, http_opts, body_format: :binary) do
+    if ipv6?, do: :httpc.set_options(ipfamily: :inet6fb4)
+
+    case :httpc.request(:post, request, http_opts, opts) do
       {:ok, {{_vsn, status, _reason}, _resp_headers, resp_body}} ->
         {:ok, status, resp_body}
 
@@ -164,14 +260,14 @@ defmodule HelyxCLI.ControlClient do
 
   defp connect_refused?(details) when is_list(details) do
     Enum.any?(details, fn
-      {:inet, _opts, :econnrefused} -> true
+      {family, _opts, :econnrefused} when family in [:inet, :inet6] -> true
       _ -> false
     end)
   end
 
   defp connect_refused?(_), do: false
 
-  defp read_server_file(%{app: app, data_dir: data_dir}) do
+  defp read_server_file_raw(%{app: app, data_dir: data_dir}) do
     path = Path.join(data_dir, "server.json")
 
     with {:ok, raw} <- File.read(path),
@@ -181,32 +277,39 @@ defmodule HelyxCLI.ControlClient do
       {:ok, %{address: addr, port: port, token: if(is_binary(token) and token != "", do: token)}}
     else
       {:error, :enoent} ->
-        {:error, "product #{app} is not running (no #{path}; start it with `mix run --no-halt`)"}
+        {:error, :not_running,
+         "product #{app} is not running (no #{path}; start it with `mix run --no-halt`)"}
 
       _ ->
-        {:error, "invalid server discovery file at #{path}"}
+        {:error, :invalid, "invalid server discovery file at #{path}"}
     end
   end
 
   defp control_url(%{address: addr, port: port}) do
-    if loopback_host?(addr) do
-      host = if String.contains?(addr, ":"), do: "[#{addr}]", else: addr
-      {:ok, "http://#{host}:#{port}/control"}
-    else
-      {:error, "refusing non-loopback server address #{inspect(addr)} in server.json"}
+    case normalize_loopback_host(addr) do
+      {:ok, host, ipv6?} ->
+        formatted = if ipv6?, do: "[#{host}]", else: host
+        {:ok, "http://#{formatted}:#{port}/control", ipv6?}
+
+      :error ->
+        {:error, :invalid, "refusing non-loopback server address #{inspect(addr)} in server.json"}
     end
   end
 
-  defp loopback_host?("localhost"), do: true
-  defp loopback_host?("::1"), do: true
+  defp normalize_loopback_host("localhost"), do: {:ok, "127.0.0.1", false}
+  defp normalize_loopback_host("0.0.0.0"), do: {:ok, "127.0.0.1", false}
+  defp normalize_loopback_host("::"), do: {:ok, "::1", true}
+  defp normalize_loopback_host("::1"), do: {:ok, "::1", true}
 
-  defp loopback_host?(addr) when is_binary(addr) do
+  defp normalize_loopback_host(addr) when is_binary(addr) do
     case :inet.parse_address(String.to_charlist(addr)) do
-      {:ok, {127, _, _, _}} -> true
-      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
-      _ -> false
+      {:ok, {127, _, _, _}} -> {:ok, addr, false}
+      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> {:ok, "::1", true}
+      _ -> :error
     end
   end
+
+  defp normalize_loopback_host(_), do: :error
 
   defp auth_headers(nil), do: []
 
@@ -218,11 +321,12 @@ defmodule HelyxCLI.ControlClient do
   end
 
   defp timeout_for(action, opts) do
-    Keyword.get(
-      opts,
-      :timeout_ms,
-      if(action == "reload", do: @reload_timeout_ms, else: @default_timeout_ms)
-    )
+    default =
+      if action in ["reload", "enter_safe_mode", "restart_full"],
+        do: @reload_timeout_ms,
+        else: @default_timeout_ms
+
+    Keyword.get(opts, :timeout_ms, default)
   end
 
   defp resolve_from_products_root(root) do

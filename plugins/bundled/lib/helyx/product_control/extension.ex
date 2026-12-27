@@ -21,8 +21,8 @@ defmodule Helyx.ProductControl.Extension do
         deadline: 5_000
       },
       "product.reload" => %{params: %{}, access: :operator, deadline: 180_000},
-      "product.enter_safe_mode" => %{params: %{}, access: :operator, deadline: 10_000},
-      "product.restart_full" => %{params: %{}, access: :operator, deadline: 15_000}
+      "product.enter_safe_mode" => %{params: %{}, access: :operator, deadline: 180_000},
+      "product.restart_full" => %{params: %{}, access: :operator, deadline: 180_000}
     }
   end
 

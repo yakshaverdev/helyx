@@ -22,7 +22,7 @@ defmodule HelyxCLI.MixProject do
   end
 
   def application do
-    [extra_applications: [:logger, :crypto, :inets]]
+    [extra_applications: [:logger, :crypto, :inets, :public_key, :ssl]]
   end
 
   defp escript do

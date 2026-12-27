@@ -28,7 +28,12 @@ defmodule Helyx.Transport.WebSocket do
   The loopback listener also serves `/mcp` (`Helyx.MCPServer`), exposing
   Helyx tools to harness provider processes authenticated by a per-process
   bearer token, capped at `max_mcp_requests/0` (64) concurrent requests
-  (HTTP 503 when full); the public listener returns 404 there.
+  (HTTP 503 when full), and `/control` (`Helyx.ProductControl.Plug`),
+  exposing HMAC-authenticated loopback product lifecycle actions (`16`
+  concurrent requests; browser `Origin` and non-loopback peer IPs get 403);
+  the public listener returns 404 for both. When `:product_tool` is
+  configured on `:core`, `Helyx.ProductControl.Extension` (`"product_control"`)
+  is registered automatically.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
   `:mobile_bundle`, a `Helyx.MobileBundle` server, mounts
@@ -40,8 +45,9 @@ defmodule Helyx.Transport.WebSocket do
   `:origins` lists the allowed values of the `Origin` header, none by default:
   an upgrade with an `Origin` outside the list gets HTTP 403, and an upgrade
   over the `max_connections/0` (64) connections of its listener gets HTTP 503.
-  The loopback listener admits `tcp_connections/0` (129) TCP connections (64
-  WebSocket connections, 64 concurrent `/mcp` requests, and 1 extra for 503);
+  The loopback listener admits `tcp_connections/0` (145) TCP connections (64
+  WebSocket connections, 64 concurrent `/mcp` requests, 16 concurrent
+  `/control` requests, and 1 extra for 503);
   the public listener admits `max_connections/0 + 1` (65).
 
   `:public` is a second listener of the same wire, with TLS on every

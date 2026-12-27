@@ -40,8 +40,8 @@ defmodule HelyxCLI.CLI do
   @doc "Runs the CLI and returns an exit code (`0` on success, `1` on error)."
   @spec run([String.t()], keyword()) :: non_neg_integer()
   def run(argv, opts \\ []) do
-    write = Keyword.get(opts, :write, &IO.puts/1)
-    write_err = Keyword.get(opts, :write_err, &IO.puts(:stderr, &1))
+    write = Keyword.get(opts, :write, fn line -> IO.binwrite(:stdio, [line, "\n"]) end)
+    write_err = Keyword.get(opts, :write_err, fn line -> IO.binwrite(:stderr, [line, "\n"]) end)
 
     if warning = CodeBridge.legacy_launcher_warning(opts) do
       write_err.(warning)
@@ -289,10 +289,10 @@ defmodule HelyxCLI.CLI do
   end
 
   defp run_mcp(argv, opts, write_err) do
-    case parse_control_args(argv, allow_json: false) do
-      {:ok, flags, []} ->
-        MCP.serve(merge_control_opts(opts, flags))
-
+    with {:ok, flags, []} <- parse_control_args(argv, allow_json: false),
+         :ok <- validate_target_flags(flags) do
+      MCP.serve(merge_control_opts(opts, flags))
+    else
       {:ok, _flags, extra} ->
         write_err.("error: unexpected arguments: #{Enum.join(extra, " ")}")
         1
@@ -300,6 +300,17 @@ defmodule HelyxCLI.CLI do
       {:error, reason} ->
         write_err.("error: #{reason}")
         1
+    end
+  end
+
+  defp validate_target_flags(flags) do
+    has_product = is_binary(Keyword.get(flags, :product)) and Keyword.get(flags, :product) != ""
+    has_dir = is_binary(Keyword.get(flags, :data_dir)) and Keyword.get(flags, :data_dir) != ""
+
+    if has_product and has_dir do
+      {:error, "pass either `--product` or `--data-dir`, not both"}
+    else
+      :ok
     end
   end
 

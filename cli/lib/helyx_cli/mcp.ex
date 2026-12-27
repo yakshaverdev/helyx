@@ -12,14 +12,17 @@ defmodule HelyxCLI.MCP do
   alias HelyxCLI.{Catalog, ControlClient}
 
   @default_protocol "2025-06-18"
-  @supported_protocols ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+  @supported_protocols ["2024-11-05", "2025-06-18", "2025-11-25"]
   @guide_topics ["extend", "ui_screens", "reload_and_safety"]
 
-  @doc "Runs the newline-delimited JSON-RPC 2.0 loop over stdin/stdout until EOF."
+  @doc "Runs the newline-delimited JSON-RPC 2.0 loop over raw UTF-8 stdin/stdout until EOF."
   @spec serve(keyword()) :: non_neg_integer()
   def serve(opts \\ []) do
-    read_line = Keyword.get(opts, :read_line, fn -> IO.read(:stdio, :line) end)
-    write_line = Keyword.get(opts, :write_line, &IO.puts/1)
+    read_line = Keyword.get(opts, :read_line, fn -> IO.binread(:stdio, :line) end)
+
+    write_line =
+      Keyword.get(opts, :write_line, fn line -> IO.binwrite(:stdio, [line, "\n"]) end)
+
     loop(read_line, write_line, opts)
     0
   end
@@ -27,18 +30,24 @@ defmodule HelyxCLI.MCP do
   @doc "Handles a single decoded JSON-RPC message. Returns `{:reply, map}` or `:noreply`."
   @spec handle_message(term(), keyword()) :: {:reply, map()} | :noreply
   def handle_message(%{"method" => "initialize", "id" => id} = req, _opts) do
-    requested = get_in(req, ["params", "protocolVersion"])
-    version = if requested in @supported_protocols, do: requested, else: @default_protocol
+    case Map.get(req, "params", %{}) do
+      params when is_map(params) ->
+        requested = Map.get(params, "protocolVersion")
+        version = if requested in @supported_protocols, do: requested, else: @default_protocol
 
-    {:reply,
-     ok_reply(id, %{
-       "protocolVersion" => version,
-       "capabilities" => %{"tools" => %{}},
-       "serverInfo" => %{
-         "name" => "helyx",
-         "version" => Catalog.generator_version()
-       }
-     })}
+        {:reply,
+         ok_reply(id, %{
+           "protocolVersion" => version,
+           "capabilities" => %{"tools" => %{}},
+           "serverInfo" => %{
+             "name" => "helyx",
+             "version" => Catalog.generator_version()
+           }
+         })}
+
+      _invalid ->
+        {:reply, error_reply(id, -32_602, "invalid params: expected object")}
+    end
   end
 
   def handle_message(%{"method" => "notifications/" <> _}, _opts), do: :noreply
@@ -49,26 +58,40 @@ defmodule HelyxCLI.MCP do
   def handle_message(%{"method" => "tools/list", "id" => id}, _opts),
     do: {:reply, ok_reply(id, %{"tools" => tool_definitions()})}
 
-  def handle_message(%{"method" => "tools/call", "id" => id} = req, opts) do
-    name = get_in(req, ["params", "name"])
-    args = get_in(req, ["params", "arguments"]) || %{}
-
-    if is_binary(name) and is_map(args) do
+  def handle_message(%{"method" => "tools/call", "id" => id, "params" => params}, opts)
+      when is_map(params) do
+    with name when is_binary(name) <- Map.get(params, "name"),
+         {:ok, args} <- extract_arguments(params) do
       {:reply, ok_reply(id, call_tool(name, args, opts))}
     else
-      {:reply, error_reply(id, -32_602, "invalid params: expected tool name and arguments map")}
+      _ ->
+        {:reply, error_reply(id, -32_602, "invalid params: expected tool name and arguments map")}
     end
+  end
+
+  def handle_message(%{"method" => "tools/call", "id" => id}, _opts) do
+    {:reply, error_reply(id, -32_602, "invalid params: expected object")}
   end
 
   def handle_message(%{"method" => method, "id" => id}, _opts) do
     {:reply, error_reply(id, -32_601, "method not found: #{inspect(method)}")}
   end
 
-  # Notifications (messages without an id) never receive a JSON-RPC reply.
+  # Notifications (messages without an id) and JSON-RPC responses never receive a reply.
   def handle_message(%{"method" => _method}, _opts), do: :noreply
+  def handle_message(%{"id" => _id, "result" => _result}, _opts), do: :noreply
+  def handle_message(%{"id" => _id, "error" => _error}, _opts), do: :noreply
 
   def handle_message(_other, _opts) do
     {:reply, error_reply(nil, -32_600, "invalid JSON-RPC request")}
+  end
+
+  defp extract_arguments(params) do
+    case Map.get(params, "arguments") do
+      nil -> {:ok, %{}}
+      args when is_map(args) -> {:ok, args}
+      _invalid -> :error
+    end
   end
 
   @doc "Returns the static MCP tool catalog exposed by `helyx mcp`."
@@ -189,31 +212,33 @@ defmodule HelyxCLI.MCP do
   end
 
   defp call_tool("helyx_status", args, opts) do
-    call_control("status", %{}, merge_target_opts(opts, args))
+    with_target_opts(opts, args, &call_control("status", %{}, &1))
   end
 
   defp call_tool("helyx_guide", %{"topic" => topic} = args, opts) when is_binary(topic) do
-    case ControlClient.call("guide", %{"topic" => topic}, merge_target_opts(opts, args)) do
-      {:ok, %{"content" => content}} -> tool_ok(content)
-      {:ok, other} -> tool_ok(JSON.encode!(other))
-      {:error, msg} -> tool_error(msg)
-    end
+    with_target_opts(opts, args, fn target_opts ->
+      case ControlClient.call("guide", %{"topic" => topic}, target_opts) do
+        {:ok, %{"content" => content}} -> tool_ok(content)
+        {:ok, other} -> tool_ok(JSON.encode!(other))
+        {:error, msg} -> tool_error(msg)
+      end
+    end)
   end
 
   defp call_tool("helyx_guide", _args, _opts),
     do:
-      tool_error("missing required argument \"topic\" (extend, ui_screens, or reload_and_safety)")
+      tool_error(~s|missing required argument "topic" (extend, ui_screens, or reload_and_safety)|)
 
   defp call_tool("helyx_reload", args, opts) do
-    call_control("reload", %{}, merge_target_opts(opts, args))
+    with_target_opts(opts, args, &call_control("reload", %{}, &1))
   end
 
   defp call_tool("helyx_safe_mode", %{"action" => "enter"} = args, opts) do
-    call_control("enter_safe_mode", %{}, merge_target_opts(opts, args))
+    with_target_opts(opts, args, &call_control("enter_safe_mode", %{}, &1))
   end
 
   defp call_tool("helyx_safe_mode", %{"action" => "exit"} = args, opts) do
-    call_control("restart_full", %{}, merge_target_opts(opts, args))
+    with_target_opts(opts, args, &call_control("restart_full", %{}, &1))
   end
 
   defp call_tool("helyx_safe_mode", _args, _opts),
@@ -228,16 +253,36 @@ defmodule HelyxCLI.MCP do
     end
   end
 
-  defp merge_target_opts(opts, args) do
-    opts
-    |> maybe_put_opt(:product, args["product"])
-    |> maybe_put_opt(:data_dir, args["data_dir"])
+  defp with_target_opts(opts, args, fun) do
+    case resolve_call_target_opts(opts, args) do
+      {:ok, target_opts} -> fun.(target_opts)
+      {:error, msg} -> tool_error(msg)
+    end
   end
 
-  defp maybe_put_opt(opts, key, val) when is_binary(val) and val != "",
-    do: Keyword.put(opts, key, val)
+  # An explicit target argument in a tool call replaces BOTH startup target options
+  # so `--data-dir A` never silently overrides `{"product": "B"}`.
+  defp resolve_call_target_opts(opts, args) do
+    product = non_empty_string(args["product"])
+    data_dir = non_empty_string(args["data_dir"])
 
-  defp maybe_put_opt(opts, _key, _val), do: opts
+    cond do
+      is_binary(product) and is_binary(data_dir) ->
+        {:error, ~s|pass either "product" or "data_dir", not both|}
+
+      is_binary(product) ->
+        {:ok, opts |> Keyword.delete(:data_dir) |> Keyword.put(:product, product)}
+
+      is_binary(data_dir) ->
+        {:ok, opts |> Keyword.delete(:product) |> Keyword.put(:data_dir, data_dir)}
+
+      true ->
+        {:ok, opts}
+    end
+  end
+
+  defp non_empty_string(val) when is_binary(val) and val != "", do: val
+  defp non_empty_string(_), do: nil
 
   defp tool_ok(text),
     do: %{"content" => [%{"type" => "text", "text" => text}], "isError" => false}
