@@ -1,0 +1,889 @@
+defmodule HelyxCLI.Scaffold do
+  @moduledoc """
+  Generates a standalone, self-contained Helyx product repository (#933).
+
+  All input validation (app name, platforms, plugins, target directory) runs
+  before any file is written. Generated products use versioned `:helyx` and
+  `:helyx_plugins` dependencies (or an explicit `--helyx-path` for local
+  development), package `priv/helyx_manifest.json` inside the OTP release,
+  resolve all runtime directories from environment/config (never embedding
+  compile-time build paths), and boot into the neutral blank-canvas bare shell.
+  """
+
+  alias HelyxCLI.Catalog
+
+  @reserved_names MapSet.new(~w(
+    helyx helyx_plugins helyx_cli coding_agent elixir erlang kernel stdlib
+    logger mix ex_unit eex iex plug req bandit exqlite
+  ))
+
+  @type spec :: %{
+          app: String.t(),
+          module: String.t(),
+          display_name: String.t(),
+          dir: Path.t(),
+          platforms: [String.t()],
+          plugins: [String.t()],
+          intent: String.t(),
+          helyx_path: Path.t() | nil,
+          model: String.t()
+        }
+
+  @type result :: %{
+          spec: spec(),
+          files: [Path.t()]
+        }
+
+  @doc "Validates options and generates the product files in `spec.dir`."
+  @spec generate(String.t(), keyword()) :: {:ok, result()} | {:error, String.t()}
+  def generate(name, opts \\ []) do
+    with {:ok, spec} <- build_spec(name, opts),
+         :ok <- check_target_dir(spec.dir),
+         files <- render_files(spec),
+         :ok <- write_files(spec.dir, files) do
+      written = Enum.map(files, fn {rel, _content} -> Path.join(spec.dir, rel) end)
+      {:ok, %{spec: spec, files: written}}
+    end
+  end
+
+  @doc "Validates `name` and options without touching the filesystem."
+  @spec build_spec(String.t(), keyword()) :: {:ok, spec()} | {:error, String.t()}
+  def build_spec(name, opts \\ []) do
+    with {:ok, app} <- validate_name(name),
+         {:ok, platforms} <- resolve_platforms(Keyword.get(opts, :platforms)),
+         {:ok, plugins} <- resolve_plugins(Keyword.get(opts, :plugins)),
+         {:ok, helyx_path} <- validate_helyx_path(Keyword.get(opts, :helyx_path)) do
+      dir =
+        case Keyword.get(opts, :dir) do
+          nil -> Path.expand(app)
+          "" -> Path.expand(app)
+          custom -> Path.expand(custom)
+        end
+
+      intent = opts |> Keyword.get(:intent, "") |> to_string() |> String.trim()
+      model = Keyword.get(opts, :model) || "fake/echo"
+
+      {:ok,
+       %{
+         app: app,
+         module: Macro.camelize(app),
+         display_name: display_name(app),
+         dir: dir,
+         platforms: platforms,
+         plugins: plugins,
+         intent: intent,
+         helyx_path: helyx_path,
+         model: model
+       }}
+    end
+  end
+
+  @doc "Validates a snake_case OTP application name."
+  @spec validate_name(String.t()) :: {:ok, String.t()} | {:error, String.t()}
+  def validate_name(raw) when is_binary(raw) do
+    name = raw |> String.trim() |> String.downcase() |> String.replace("-", "_")
+
+    cond do
+      name == "" ->
+        {:error, "app name cannot be empty"}
+
+      not Regex.match?(~r/^[a-z][a-z0-9_]*$/, name) ->
+        {:error,
+         "invalid app name #{inspect(raw)} (use lowercase letters, digits, and underscores starting with a letter)"}
+
+      String.ends_with?(name, "_") or String.contains?(name, "__") ->
+        {:error, "invalid app name #{inspect(raw)} (avoid trailing or consecutive underscores)"}
+
+      MapSet.member?(@reserved_names, name) ->
+        {:error, "app name #{inspect(name)} is reserved"}
+
+      true ->
+        {:ok, name}
+    end
+  end
+
+  def validate_name(_), do: {:error, "app name must be a string"}
+
+  defp resolve_platforms(nil), do: {:ok, Catalog.supported_platforms()}
+  defp resolve_platforms(value), do: Catalog.parse_platforms(value)
+
+  defp resolve_plugins(nil), do: {:ok, Catalog.default_plugins()}
+  defp resolve_plugins(value), do: Catalog.parse_plugins(value)
+
+  defp validate_helyx_path(nil), do: {:ok, nil}
+
+  defp validate_helyx_path(path) when is_binary(path) do
+    expanded = Path.expand(path)
+
+    if File.regular?(Path.join(expanded, "mix.exs")) and
+         File.regular?(Path.join([expanded, "plugins", "bundled", "mix.exs"])) do
+      {:ok, expanded}
+    else
+      {:error,
+       "--helyx-path #{inspect(path)} must point to a Helyx repository checkout containing mix.exs and plugins/bundled/mix.exs"}
+    end
+  end
+
+  defp check_target_dir(dir) do
+    cond do
+      File.regular?(dir) ->
+        {:error, "target path #{dir} already exists and is a file"}
+
+      File.dir?(dir) ->
+        case File.ls(dir) do
+          {:ok, []} ->
+            :ok
+
+          {:ok, _entries} ->
+            {:error, "target directory #{dir} is not empty"}
+
+          {:error, reason} ->
+            {:error, "cannot read target directory #{dir}: #{:file.format_error(reason)}"}
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp write_files(dir, files) do
+    Enum.reduce_while(files, :ok, fn {rel, content}, :ok ->
+      path = Path.join(dir, rel)
+
+      with :ok <- File.mkdir_p(Path.dirname(path)),
+           :ok <- File.write(path, content) do
+        {:cont, :ok}
+      else
+        {:error, reason} ->
+          {:halt, {:error, "could not write #{path}: #{:file.format_error(reason)}"}}
+      end
+    end)
+  end
+
+  defp display_name(app) do
+    app
+    |> String.split("_", trim: true)
+    |> Enum.map_join(" ", &String.capitalize/1)
+  end
+
+  @doc false
+  @spec render_files(spec()) :: [{String.t(), String.t()}]
+  def render_files(spec) do
+    base = [
+      {"mix.exs", render_mix_exs(spec)},
+      {".formatter.exs", render_formatter_exs()},
+      {".gitignore", render_gitignore()},
+      {"README.md", render_readme(spec)},
+      {"priv/helyx_manifest.json", render_manifest(spec)},
+      {"config/config.exs", render_config_exs(spec)},
+      {"config/test.exs", render_test_exs(spec)},
+      {"config/runtime.exs", render_runtime_exs(spec)},
+      {"lib/#{spec.app}.ex", render_product_module(spec)},
+      {"lib/#{spec.app}/application.ex", render_application(spec)},
+      {"lib/#{spec.app}/server.ex", render_server(spec)},
+      {"lib/#{spec.app}/tools/starter.ex", render_starter_tool(spec)},
+      {"test/test_helper.exs", "ExUnit.start()\n"},
+      {"test/#{spec.app}_test.exs", render_product_test(spec)}
+    ]
+
+    desktop =
+      if "desktop" in spec.platforms do
+        [
+          {"clients/desktop/index.ts", render_desktop_product(spec)},
+          {"clients/desktop/main.tsx", render_desktop_entry(spec)}
+        ]
+      else
+        []
+      end
+
+    mobile =
+      if "mobile" in spec.platforms do
+        [
+          {"clients/mobile/index.ts", render_mobile_product(spec)},
+          {"clients/mobile/App.tsx", render_mobile_entry(spec)}
+        ]
+      else
+        []
+      end
+
+    base ++ desktop ++ mobile
+  end
+
+  defp render_mix_exs(spec) do
+    deps_block =
+      case spec.helyx_path do
+        nil ->
+          req = Catalog.framework_requirement()
+
+          """
+              [
+                {:helyx, #{inspect(req)}},
+                {:helyx_plugins, #{inspect(req)}}
+              ]
+          """
+
+        helyx_path ->
+          bundled_path = Path.join([helyx_path, "plugins", "bundled"])
+
+          """
+              [
+                {:helyx, path: #{inspect(helyx_path)}, override: true},
+                {:helyx_plugins, path: #{inspect(bundled_path)}}
+              ]
+          """
+      end
+
+    """
+    defmodule #{spec.module}.MixProject do
+      use Mix.Project
+
+      @version "0.1.0"
+
+      def project do
+        [
+          app: :#{spec.app},
+          version: @version,
+          elixir: ">= 1.20.5 and < 2.0.0",
+          start_permanent: Mix.env() == :prod,
+          deps: deps(),
+          releases: [
+            #{spec.app}: [
+              include_executables_for: [:unix]
+            ]
+          ]
+        ]
+      end
+
+      def application do
+        [
+          extra_applications: [:logger, :crypto],
+          mod: {#{spec.module}.Application, []}
+        ]
+      end
+
+      defp deps do
+    #{String.trim_trailing(deps_block)}
+      end
+    end
+    """
+  end
+
+  defp render_formatter_exs do
+    """
+    [
+      inputs: ["{mix,.formatter}.exs", "{config,lib,test}/**/*.{ex,exs}"]
+    ]
+    """
+  end
+
+  defp render_gitignore do
+    """
+    /_build/
+    /deps/
+    /.elixir_ls/
+    /erl_crash.dump
+    /tmp/
+    """
+  end
+
+  defp render_manifest(spec) do
+    req = Catalog.framework_requirement()
+
+    manifest = %{
+      "schema_version" => 1,
+      "app" => spec.app,
+      "module" => spec.module,
+      "name" => spec.display_name,
+      "intent" => spec.intent,
+      "platforms" => spec.platforms,
+      "plugins" => spec.plugins,
+      "generator_version" => Catalog.generator_version(),
+      "dependency_requirements" => %{
+        "helyx" => req,
+        "helyx_plugins" => req
+      }
+    }
+
+    encode_json_pretty(manifest) <> "\n"
+  end
+
+  defp render_config_exs(spec) do
+    """
+    import Config
+
+    config :#{spec.app},
+      start_server: true,
+      model: #{inspect(spec.model)},
+      ip: {127, 0, 0, 1},
+      port: 0
+
+    if File.exists?(Path.join(__DIR__, "\#{config_env()}.exs")) do
+      import_config "\#{config_env()}.exs"
+    end
+    """
+  end
+
+  defp render_test_exs(spec) do
+    """
+    import Config
+
+    # Tests start isolated instances against temporary directories explicitly.
+    config :#{spec.app},
+      start_server: false,
+      model: "fake/echo"
+    """
+  end
+
+  defp render_runtime_exs(spec) do
+    """
+    import Config
+
+    # Resolve all paths at runtime so releases remain relocatable with zero build-tree references.
+    data_dir =
+      case System.get_env("HELYX_DATA_DIR") do
+        nil -> Path.expand("~/.helyx")
+        "" -> Path.expand("~/.helyx")
+        dir -> Path.expand(dir)
+      end
+
+    source_dir =
+      case System.get_env("HELYX_SOURCE_DIR") do
+        nil -> nil
+        "" -> nil
+        dir -> Path.expand(dir)
+      end
+
+    port =
+      case System.get_env("HELYX_PORT") do
+        nil ->
+          Application.get_env(:#{spec.app}, :port, 0)
+
+        "" ->
+          Application.get_env(:#{spec.app}, :port, 0)
+
+        raw ->
+          case Integer.parse(raw) do
+            {n, ""} when n in 0..65_535 -> n
+            _ -> raise "HELYX_PORT must be an integer between 0 and 65535, got: \#{inspect(raw)}"
+          end
+      end
+
+    model =
+      case System.get_env("HELYX_MODEL") do
+        nil -> Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)})
+        "" -> Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)})
+        value -> value
+      end
+
+    config :#{spec.app},
+      data_dir: data_dir,
+      source_dir: source_dir,
+      port: port,
+      model: model
+    """
+  end
+
+  defp render_product_module(spec) do
+    plugin_mods =
+      spec.plugins
+      |> Catalog.plugin_modules()
+      |> Enum.map_join(",\n      ", & &1)
+
+    bare_extras =
+      if plugin_mods == "" do
+        ""
+      else
+        ",\n      " <> plugin_mods
+      end
+
+    """
+    defmodule #{spec.module} do
+      @moduledoc \"\"\"
+      Product entrypoint for #{spec.display_name}.
+
+      Owns this product's dynamic plugins, supervised children, packaged manifest
+      lookup, and live framework version inspection.
+      \"\"\"
+
+      @doc "Bare server plugins always loaded in `Helyx.Core` (survive Safe Mode)."
+      @spec bare_plugins() :: [module()]
+      def bare_plugins do
+        [
+          Helyx.Provider.Fake,
+          Helyx.Provider.ClaudeCode,
+          Helyx.Provider.Codex,
+          Helyx.Provider.OpenAI,
+          Helyx.ModelContext.Product,
+          Helyx.Tool.Product#{bare_extras}
+        ]
+        |> Enum.uniq()
+      end
+
+      @doc "Product-owned plugins managed dynamically by `Helyx.ProductSupervisor`."
+      @spec plugins() :: [module()]
+      def plugins do
+        [#{spec.module}.Tools.Starter]
+      end
+
+      @doc "Product-owned OTP children supervised under `Helyx.ProductSupervisor`."
+      @spec children() :: [Supervisor.child_spec()]
+      def children, do: []
+
+      @doc "Reads the packaged `priv/helyx_manifest.json` from the OTP application directory."
+      @spec manifest() :: {:ok, map()} | {:error, term()}
+      def manifest do
+        path = Application.app_dir(:#{spec.app}, "priv/helyx_manifest.json")
+
+        with {:ok, raw} <- File.read(path) do
+          Helyx.JSON.decode(raw)
+        end
+      end
+
+      @doc "Returns the actual loaded versions of the product and Helyx framework packages."
+      @spec runtime_versions() :: %{app: String.t(), helyx: String.t(), helyx_plugins: String.t()}
+      def runtime_versions do
+        %{
+          app: app_vsn(:#{spec.app}),
+          helyx: app_vsn(:helyx),
+          helyx_plugins: app_vsn(:helyx_plugins)
+        }
+      end
+
+      defp app_vsn(app) do
+        case Application.spec(app, :vsn) do
+          vsn when is_list(vsn) -> List.to_string(vsn)
+          _ -> "unknown"
+        end
+      end
+    end
+    """
+  end
+
+  defp render_application(spec) do
+    """
+    defmodule #{spec.module}.Application do
+      @moduledoc false
+
+      use Application
+
+      @impl true
+      def start(_type, _args) do
+        if Application.get_env(:#{spec.app}, :start_server, true) do
+          start_product_tree(
+            data_dir: Application.fetch_env!(:#{spec.app}, :data_dir),
+            source_dir: Application.get_env(:#{spec.app}, :source_dir),
+            ip: Application.get_env(:#{spec.app}, :ip, {127, 0, 0, 1}),
+            port: Application.get_env(:#{spec.app}, :port, 0),
+            model: Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)})
+          )
+        else
+          Supervisor.start_link([], strategy: :one_for_one, name: #{spec.module}.Supervisor)
+        end
+      end
+
+      @doc "Starts an isolated product supervision tree confined to `opts[:data_dir]`."
+      @spec start_product_tree(keyword()) :: Supervisor.on_start()
+      def start_product_tree(opts) do
+        data_dir = opts |> Keyword.fetch!(:data_dir) |> Path.expand()
+        File.mkdir_p!(data_dir)
+        File.chmod!(data_dir, 0o700)
+
+        core_name = Keyword.get(opts, :core_name, #{spec.module}.Core)
+        hub_name = Keyword.get(opts, :hub_name, #{spec.module}.Hub)
+        product_sup_name = Keyword.get(opts, :product_supervisor_name, #{spec.module}.ProductSupervisor)
+        server_name = Keyword.get(opts, :server_name, #{spec.module}.Server)
+        sup_name = Keyword.get(opts, :supervisor_name, #{spec.module}.Supervisor)
+        model = Keyword.get(opts, :model, "fake/echo")
+        ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
+        port = Keyword.get(opts, :port, 0)
+        source_dir = Keyword.get(opts, :source_dir)
+        token = make_token()
+
+        product_sup_opts =
+          [
+            name: product_sup_name,
+            core: core_name,
+            product_module: #{spec.module},
+            app: :#{spec.app},
+            state_file: Path.join(data_dir, "safe_mode.json")
+          ] ++ if(is_binary(source_dir), do: [project_dir: source_dir], else: [])
+
+        children = [
+          {Helyx.Core,
+           name: core_name,
+           plugins: #{spec.module}.bare_plugins(),
+           plugin_config: %{
+             product_tool: [supervisor: product_sup_name],
+             coordinator_hubs: %{core_name => hub_name}
+           },
+           sessions_dir: data_dir,
+           model: model},
+          {Helyx.Hub, name: hub_name, core: core_name, server_token: token},
+          {#{spec.module}.Server,
+           name: server_name,
+           core: core_name,
+           hub: hub_name,
+           data_dir: data_dir,
+           ip: ip,
+           port: port,
+           token: token},
+          {Helyx.ProductSupervisor, product_sup_opts}
+        ]
+
+        Supervisor.start_link(children, strategy: :rest_for_one, name: sup_name)
+      end
+
+      defp make_token do
+        raw = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+        fn -> raw end
+      end
+    end
+    """
+  end
+
+  defp render_server(spec) do
+    """
+    defmodule #{spec.module}.Server do
+      @moduledoc false
+
+      use GenServer
+
+      require Logger
+
+      alias Helyx.Transport.WebSocket
+
+      @spec start_link(keyword()) :: GenServer.on_start()
+      def start_link(opts) do
+        name = Keyword.get(opts, :name, __MODULE__)
+        GenServer.start_link(__MODULE__, opts, name: name)
+      end
+
+      @doc "Returns the bound loopback port of the WebSocket listener."
+      @spec port(GenServer.server()) :: :inet.port_number()
+      def port(server \\\\ __MODULE__), do: GenServer.call(server, :port)
+
+      @impl true
+      def init(opts) do
+        Process.flag(:trap_exit, true)
+        core = Keyword.fetch!(opts, :core)
+        hub = Keyword.fetch!(opts, :hub)
+        data_dir = Keyword.fetch!(opts, :data_dir)
+        ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
+        port = Keyword.get(opts, :port, 0)
+        token = Keyword.fetch!(opts, :token)
+
+        authority = Helyx.Hub.authority(hub)
+
+        case WebSocket.start_link(core: core, ip: ip, port: port, authority: authority) do
+          {:ok, transport} ->
+            bound_port = WebSocket.port(transport)
+            server_file = Path.join(data_dir, "server.json")
+
+            case write_server_file(server_file, ip, bound_port, token) do
+              :ok ->
+                Logger.info("#{spec.app}: serving on ws://\#{:inet.ntoa(ip)}:\#{bound_port}")
+                {:ok, %{transport: transport, port: bound_port, server_file: server_file}}
+
+              {:error, reason} ->
+                Supervisor.stop(transport)
+                {:stop, reason}
+            end
+
+          {:error, reason} ->
+            {:stop, reason}
+        end
+      end
+
+      @impl true
+      def handle_call(:port, _from, state) do
+        {:reply, state.port, state}
+      end
+
+      @impl true
+      def handle_info({:EXIT, pid, reason}, %{transport: pid} = state) do
+        {:stop, reason, %{state | transport: nil}}
+      end
+
+      def handle_info(_msg, state), do: {:noreply, state}
+
+      @impl true
+      def terminate(_reason, state) do
+        _ = File.rm(state.server_file)
+
+        if is_pid(state.transport) and Process.alive?(state.transport) do
+          try do
+            Supervisor.stop(state.transport, :shutdown, 5_000)
+          catch
+            :exit, _ -> :ok
+          end
+        end
+
+        :ok
+      end
+
+      defp write_server_file(path, ip, port, token) do
+        tmp = path <> ".tmp.\#{System.pid()}"
+
+        payload =
+          JSON.encode!(%{
+            address: List.to_string(:inet.ntoa(ip)),
+            port: port,
+            token: token.(),
+            protocol: WebSocket.protocol(),
+            pid: String.to_integer(System.pid())
+          })
+
+        with :ok <- File.write(tmp, payload),
+             :ok <- File.chmod(tmp, 0o600),
+             :ok <- File.rename(tmp, path) do
+          :ok
+        else
+          {:error, _} = error ->
+            _ = File.rm(tmp)
+            error
+        end
+      end
+    end
+    """
+  end
+
+  defp render_starter_tool(spec) do
+    """
+    defmodule #{spec.module}.Tools.Starter do
+      @moduledoc \"\"\"
+      Starter domain tool owned by #{spec.display_name}.
+      \"\"\"
+
+      @behaviour Helyx.Tool
+
+      @impl true
+      def name, do: "#{spec.app}_info"
+
+      @impl true
+      def concurrent?, do: true
+
+      @impl true
+      def description do
+        "Return metadata and live framework versions for #{spec.display_name}."
+      end
+
+      @impl true
+      def parameters do
+        %{
+          "type" => "object",
+          "properties" => %{},
+          "additionalProperties" => false
+        }
+      end
+
+      @impl true
+      def run(_args, _cwd) do
+        manifest =
+          case #{spec.module}.manifest() do
+            {:ok, data} -> data
+            {:error, _} -> %{"app" => "#{spec.app}"}
+          end
+
+        payload = %{
+          "app" => manifest["app"],
+          "name" => manifest["name"],
+          "intent" => manifest["intent"],
+          "versions" => #{spec.module}.runtime_versions()
+        }
+
+        {:ok, JSON.encode!(payload)}
+      end
+    end
+    """
+  end
+
+  defp render_product_test(spec) do
+    """
+    defmodule #{spec.module}Test do
+      use ExUnit.Case, async: false
+
+      @moduletag :tmp_dir
+
+      test "loads packaged manifest and live framework versions" do
+        assert {:ok, manifest} = #{spec.module}.manifest()
+        assert manifest["app"] == "#{spec.app}"
+        assert manifest["name"] == #{inspect(spec.display_name)}
+
+        versions = #{spec.module}.runtime_versions()
+        assert versions.app != "unknown"
+        assert versions.helyx != "unknown"
+        assert versions.helyx_plugins != "unknown"
+      end
+
+      test "starter tool runs without API keys" do
+        assert {:ok, raw} = #{spec.module}.Tools.Starter.run(%{}, ".")
+        assert {:ok, decoded} = Helyx.JSON.decode(raw)
+        assert decoded["app"] == "#{spec.app}"
+      end
+
+      test "boots Core, Hub, WebSocket, and ProductSupervisor confined to data_dir", %{tmp_dir: dir} do
+        data_dir = Path.join(dir, "data")
+
+        {:ok, sup} =
+          #{spec.module}.Application.start_product_tree(
+            data_dir: data_dir,
+            model: "fake/echo",
+            supervisor_name: :"#{spec.app}_test_sup_\#{System.unique_integer([:positive])}",
+            core_name: :"#{spec.app}_test_core_\#{System.unique_integer([:positive])}",
+            hub_name: :"#{spec.app}_test_hub_\#{System.unique_integer([:positive])}",
+            server_name: server_name = :"#{spec.app}_test_srv_\#{System.unique_integer([:positive])}",
+            product_supervisor_name:
+              psup = :"#{spec.app}_test_psup_\#{System.unique_integer([:positive])}"
+          )
+
+        on_exit(fn ->
+          if Process.alive?(sup), do: Supervisor.stop(sup, :shutdown, 5_000)
+        end)
+
+        assert #{spec.module}.Server.port(server_name) > 0
+        assert File.regular?(Path.join(data_dir, "helyx.db"))
+        assert File.regular?(Path.join(data_dir, "server.json"))
+        assert %{mode: :full, running: true} = Helyx.ProductSupervisor.status(psup)
+      end
+    end
+    """
+  end
+
+  defp render_desktop_product(spec) do
+    """
+    // Desktop product contribution for #{spec.display_name}.
+    // Boots in the neutral blank-canvas bare shell (#1175); add screens to
+    // `screens` to earn progressive navigation automatically.
+
+    import type { Product } from "@helyx/desktop-shell/shell/regions";
+
+    export const product: Product = {
+      id: #{inspect(spec.app)},
+      name: #{inspect(spec.display_name)},
+      workspace: "canvas",
+      screens: [],
+    };
+    """
+  end
+
+  defp render_desktop_entry(spec) do
+    """
+    // Desktop entrypoint for #{spec.display_name}.
+    // Run via: HELYX_ENTRY=<path-to-this-file> npm run dev (in clients/desktop)
+
+    import { StrictMode } from "react";
+    import { createRoot } from "react-dom/client";
+    import "@helyx/desktop-shell/styles/tokens.css";
+    import "@helyx/desktop-shell/styles/app.css";
+    import { App } from "@helyx/desktop-shell/App";
+    import { product } from "./index";
+
+    createRoot(document.getElementById("root")!).render(
+      <StrictMode>
+        <App products={[product]} />
+      </StrictMode>,
+    );
+    """
+  end
+
+  defp render_mobile_product(spec) do
+    """
+    // Mobile product contribution for #{spec.display_name}.
+    // Boots in the neutral blank-canvas bare shell (#1175).
+
+    import type { Product } from "@helyx/mobile-shell/shell/contributions";
+
+    export const product: Product = {
+      id: #{inspect(spec.app)},
+      word: #{inspect(spec.display_name)},
+      workspace: "canvas",
+      screens: [],
+    };
+
+    export const PRODUCTS: Product[] = [product];
+    """
+  end
+
+  defp render_mobile_entry(spec) do
+    """
+    // Mobile entrypoint for #{spec.display_name}.
+    // Loads the product lazily inside ProductLoader so OTA safe mode stays intact.
+
+    import HelyxApp, { type ProductLoader } from "@helyx/mobile-shell/App";
+
+    const loadProduct: ProductLoader = () => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const mod = require("./index") as typeof import("./index");
+      if (!Array.isArray(mod.PRODUCTS)) {
+        throw new Error("#{spec.display_name} product exports are unavailable");
+      }
+      return { products: mod.PRODUCTS };
+    };
+
+    export default function App() {
+      return <HelyxApp loadProducts={loadProduct} />;
+    }
+    """
+  end
+
+  defp render_readme(spec) do
+    intent_line = if spec.intent == "", do: "", else: "\n#{spec.intent}\n"
+
+    """
+    # #{spec.display_name}
+    #{intent_line}
+    A standalone Helyx product generated by `helyx_cli` #{Catalog.generator_version()}.
+
+    ## Run locally
+
+    ```bash
+    mix deps.get
+    mix test
+    mix run --no-halt
+    ```
+
+    `mix run --no-halt` starts `Helyx.Core`, `Helyx.Hub`, `Helyx.Transport.WebSocket`, and `Helyx.ProductSupervisor`, and writes `<data_dir>/server.json` (default `~/.helyx/server.json`) so the native Desktop and Mobile shells connect automatically.
+
+    ## Configuration (runtime environment variables)
+
+    - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, and safe-mode state (default `~/.helyx`)
+    - `HELYX_PORT` — WebSocket port (default `0`, OS-assigned)
+    - `HELYX_MODEL` — default model ref (default `#{spec.model}`)
+    - `HELYX_SOURCE_DIR` — optional source checkout path for live developer reloads
+
+    ## Build a standalone release
+
+    ```bash
+    MIX_ENV=prod mix release
+    HELYX_DATA_DIR=/tmp/#{spec.app}-data _build/prod/rel/#{spec.app}/bin/#{spec.app} start
+    ```
+    """
+  end
+
+  defp encode_json_pretty(map) when is_map(map) do
+    entries =
+      map
+      |> Enum.sort_by(fn {k, _} -> k end)
+      |> Enum.map_join(",\n", fn {k, v} ->
+        "  #{JSON.encode!(k)}: #{encode_json_value(v, 2)}"
+      end)
+
+    "{\n#{entries}\n}"
+  end
+
+  defp encode_json_value(map, indent) when is_map(map) do
+    pad = String.duplicate(" ", indent + 2)
+    close = String.duplicate(" ", indent)
+
+    entries =
+      map
+      |> Enum.sort_by(fn {k, _} -> k end)
+      |> Enum.map_join(",\n", fn {k, v} ->
+        "#{pad}#{JSON.encode!(k)}: #{encode_json_value(v, indent + 2)}"
+      end)
+
+    "{\n#{entries}\n#{close}}"
+  end
+
+  defp encode_json_value(value, _indent), do: JSON.encode!(value)
+end

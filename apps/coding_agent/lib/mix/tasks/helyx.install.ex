@@ -1,16 +1,20 @@
 defmodule Mix.Tasks.Helyx.Install do
   @shortdoc "Builds the helyx release and installs it"
   @moduledoc """
-  Builds the `helyx` release of the current checkout and installs it, so
-  that `helyx` starts the coding agent in any folder.
+  Builds the `helyx` release of the current checkout and installs it under
+  `helyx-code-cli` (leaving `helyx` available for the standalone `helyx_cli`
+  framework tool, #933).
 
       mix helyx.install [--prefix DIR] [--bin-dir DIR]
 
   The build goes to `<prefix>/releases/<commit>` (default prefix
-  `~/.helyx`), `<prefix>/current` points at it, and `<bin-dir>/helyx`
-  (default `~/.local/bin`) starts it. An existing build folder is never
-  replaced, and the install keeps the build that `current` pointed at before
-  and every build that a running VM holds. The task runs in
+  `~/.helyx`), `<prefix>/current` points at it, and `<bin-dir>/helyx-code-cli`
+  (default `~/.local/bin`) starts it. When `<bin-dir>/helyx` is absent or is a
+  legacy Code launcher, a thin compatibility wrapper is also kept there so
+  existing Helyx Code invocations continue to work; when another tool such as
+  `helyx_cli` already owns `<bin-dir>/helyx`, it is left untouched. An existing
+  build folder is never replaced, and the install keeps the build that `current`
+  pointed at before and every build that a running VM holds. The task runs in
   `prod`. The design is in `docs/features/local-release.md`.
   """
 
@@ -130,9 +134,11 @@ defmodule Mix.Tasks.Helyx.Install do
     File.chmod!(dst, 0o755)
   end
 
+  @code_launcher_name "helyx-code-cli"
+
   defp write_launcher(current, bin_dir) do
     File.mkdir_p!(bin_dir)
-    launcher = Path.join(bin_dir, "helyx")
+    code_launcher = Path.join(bin_dir, @code_launcher_name)
     tmp = Path.join(bin_dir, ".helyx-install")
 
     script = Path.join(current, "bin/helyx")
@@ -144,13 +150,56 @@ defmodule Mix.Tasks.Helyx.Install do
     if [ "$1" = serve ]; then
       exec #{sh_quote(serve_helper)} #{command} </dev/null
     fi
-    HELYX_LAUNCHER=#{sh_quote(launcher)}
+    HELYX_LAUNCHER=#{sh_quote(code_launcher)}
     export HELYX_LAUNCHER
     exec #{command}
     """)
 
     File.chmod!(tmp, 0o755)
-    File.rename!(tmp, launcher)
+    File.rename!(tmp, code_launcher)
+
+    maybe_write_compat_shim(bin_dir, code_launcher)
+  end
+
+  defp maybe_write_compat_shim(bin_dir, code_launcher) do
+    compat = Path.join(bin_dir, "helyx")
+
+    if owns_compat_path?(compat) do
+      tmp = Path.join(bin_dir, ".helyx-compat-install")
+
+      File.write!(tmp, """
+      #!/bin/sh
+      # Helyx Code compatibility shim (delegates to #{@code_launcher_name})
+      exec #{sh_quote(code_launcher)} "$@"
+      """)
+
+      File.chmod!(tmp, 0o755)
+      File.rename!(tmp, compat)
+    else
+      Mix.shell().info(
+        "keeping existing #{compat} (owned by helyx_cli); Helyx Code launcher installed at #{code_launcher}"
+      )
+    end
+  end
+
+  defp owns_compat_path?(path) do
+    case File.lstat(path) do
+      {:error, :enoent} ->
+        true
+
+      {:ok, %File.Stat{type: :regular}} ->
+        case File.read(path) do
+          {:ok, content} ->
+            String.contains?(content, "CodingAgent.CLI.main") or
+              String.contains?(content, @code_launcher_name)
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end
   end
 
   defp sh_quote(text), do: "'" <> String.replace(text, "'", ~S('\'')) <> "'"

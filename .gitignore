@@ -27,6 +27,9 @@ precommit.log
 plugins/bundled/priv/helyx_watchdog
 plugins/bundled/priv/.helyx_watchdog.*
 
+# Built helyx_cli escript
+apps/helyx_cli/helyx
+
 # Cargo (clients/rust)
 target/
 # The generated Swift bindings (clients/rust/ffi/bindgen.sh)

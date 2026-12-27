@@ -18,18 +18,28 @@ config.resolver.nodeModulesPaths = [
 ];
 
 const appEntry = process.env.HELYX_APP_ENTRY;
-if (appEntry) {
-  const target = path.resolve(__dirname, appEntry);
-  const indexFile = path.resolve(__dirname, "index.ts");
-  const upstream = config.resolver.resolveRequest;
-  config.resolver.resolveRequest = (context, moduleName, platform) => {
-    if (moduleName === "./src/App" && context.originModulePath === indexFile) {
-      return { type: "sourceFile", filePath: target };
-    }
-    return upstream
-      ? upstream(context, moduleName, platform)
-      : context.resolveRequest(context, moduleName, platform);
-  };
+const target = appEntry ? path.resolve(__dirname, appEntry) : null;
+if (target) {
+  config.watchFolders = [...config.watchFolders, path.dirname(target)];
 }
+
+const indexFile = path.resolve(__dirname, "index.ts");
+const mobileShellPrefix = "@helyx/mobile-shell/";
+const mobileShellRoot = path.resolve(__dirname, "src");
+const upstream = config.resolver.resolveRequest;
+config.resolver.resolveRequest = (context, moduleName, platform) => {
+  if (target && moduleName === "./src/App" && context.originModulePath === indexFile) {
+    return { type: "sourceFile", filePath: target };
+  }
+  if (moduleName.startsWith(mobileShellPrefix)) {
+    const mapped = path.join(mobileShellRoot, moduleName.slice(mobileShellPrefix.length));
+    return upstream
+      ? upstream(context, mapped, platform)
+      : context.resolveRequest(context, mapped, platform);
+  }
+  return upstream
+    ? upstream(context, moduleName, platform)
+    : context.resolveRequest(context, moduleName, platform);
+};
 
 module.exports = config;

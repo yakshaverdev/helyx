@@ -1,0 +1,229 @@
+defmodule HelyxCLI.CLI do
+  @moduledoc """
+  Entrypoint for the standalone `helyx` escript (#933).
+
+  Supports `helyx new`, `--version`, and `--help` with zero runtime dependencies
+  on Helyx Code, while preserving Helyx Code invocations through `helyx-code-cli`
+  when installed.
+  """
+
+  alias HelyxCLI.{Catalog, CodeBridge, Scaffold, Wizard}
+
+  @usage """
+  helyx #{Catalog.generator_version()} — create and manage Helyx products
+
+  Usage:
+    helyx new [name] [options]
+    helyx --version
+    helyx --help
+
+  Options for `helyx new`:
+    --dir DIR              Target directory (default: ./<name>)
+    --platforms LIST       Comma-separated platforms: server,desktop,mobile (default: server,desktop,mobile)
+    --plugins LIST         Comma-separated starter plugins (default: starter set)
+    --intent TEXT          Optional one-sentence description of what the app is for
+    --helyx-path DIR       Use a local Helyx checkout instead of Hex dependencies
+    --no-interactive       Skip interactive wizard prompts
+  """
+
+  @doc "Escript entrypoint."
+  @spec main([String.t()]) :: no_return()
+  def main(argv) do
+    System.halt(run(argv))
+  end
+
+  @doc "Runs the CLI and returns an exit code (`0` on success, `1` on error)."
+  @spec run([String.t()], keyword()) :: non_neg_integer()
+  def run(argv, opts \\ []) do
+    write = Keyword.get(opts, :write, &IO.puts/1)
+    write_err = Keyword.get(opts, :write_err, &IO.puts(:stderr, &1))
+
+    if warning = CodeBridge.legacy_launcher_warning(opts) do
+      write_err.(warning)
+    end
+
+    dispatch(argv, opts, write, write_err)
+  end
+
+  defp dispatch(["--version"], _opts, write, _write_err) do
+    write.("helyx_cli #{Catalog.generator_version()}")
+    0
+  end
+
+  defp dispatch(["-v"], opts, write, write_err),
+    do: dispatch(["--version"], opts, write, write_err)
+
+  defp dispatch(["--help"], _opts, write, _write_err) do
+    write.(String.trim_trailing(@usage))
+    0
+  end
+
+  defp dispatch(["-h"], opts, write, write_err), do: dispatch(["--help"], opts, write, write_err)
+
+  defp dispatch(["help"], opts, write, write_err),
+    do: dispatch(["--help"], opts, write, write_err)
+
+  defp dispatch(["new" | rest], opts, write, write_err) do
+    run_new(rest, opts, write, write_err)
+  end
+
+  defp dispatch([], opts, write, _write_err) do
+    case CodeBridge.find_code_cli(opts) do
+      nil ->
+        write.(String.trim_trailing(@usage))
+        0
+
+      code_cli ->
+        CodeBridge.delegate(code_cli, [], opts)
+    end
+  end
+
+  defp dispatch(argv, opts, _write, write_err) do
+    if CodeBridge.code_invocation?(argv, opts) do
+      case CodeBridge.find_code_cli(opts) do
+        nil ->
+          write_err.(CodeBridge.install_hint(argv))
+          1
+
+        code_cli ->
+          CodeBridge.delegate(code_cli, argv, opts)
+      end
+    else
+      write_err.("Unknown command: #{Enum.join(argv, " ")}\n\n#{String.trim_trailing(@usage)}")
+      1
+    end
+  end
+
+  defp run_new(argv, opts, write, write_err) do
+    if "--help" in argv or "-h" in argv do
+      write.(String.trim_trailing(@usage))
+      0
+    else
+      case parse_new_args(argv) do
+        {:ok, parsed} ->
+          execute_new(parsed, opts, write, write_err)
+
+        {:error, reason} ->
+          write_err.("error: #{reason}")
+          1
+      end
+    end
+  end
+
+  defp execute_new(parsed, opts, write, write_err) do
+    with {:ok, answers} <- resolve_answers(parsed, opts),
+         detected <- Catalog.detect_provider(opts),
+         model <- detected_model(detected),
+         {:ok, result} <-
+           Scaffold.generate(answers.name,
+             dir: parsed.dir,
+             platforms: answers.platforms,
+             plugins: parsed.plugins,
+             intent: answers.intent,
+             helyx_path: parsed.helyx_path,
+             model: model
+           ) do
+      print_success(result, detected, write)
+      0
+    else
+      {:error, reason} ->
+        write_err.("error: #{reason}")
+        1
+    end
+  end
+
+  defp resolve_answers(parsed, opts) do
+    if use_wizard?(parsed, opts) do
+      Wizard.collect(
+        parsed.name,
+        Keyword.merge(opts, platforms: parsed.platforms, intent: parsed.intent)
+      )
+    else
+      non_interactive_answers(parsed)
+    end
+  end
+
+  defp use_wizard?(parsed, opts) do
+    interactive? =
+      Keyword.get(opts, :interactive?, interactive_tty?()) and not parsed.no_interactive
+
+    missing_inputs? =
+      is_nil(parsed.name) or
+        (is_nil(parsed.platforms) and is_nil(parsed.intent) and is_nil(parsed.plugins))
+
+    interactive? and missing_inputs?
+  end
+
+  defp non_interactive_answers(%{name: nil}),
+    do: {:error, "missing app name (usage: helyx new <name>)"}
+
+  defp non_interactive_answers(parsed),
+    do: {:ok, %{name: parsed.name, platforms: parsed.platforms, intent: parsed.intent || ""}}
+
+  defp detected_model(%{model: model}), do: model
+  defp detected_model(nil), do: "fake/echo"
+
+  defp parse_new_args(argv) do
+    strict = [
+      dir: :string,
+      platforms: :string,
+      plugins: :string,
+      intent: :string,
+      helyx_path: :string,
+      no_interactive: :boolean
+    ]
+
+    case OptionParser.parse(argv, strict: strict) do
+      {flags, [], []} ->
+        {:ok, build_parsed(nil, flags)}
+
+      {flags, [name], []} ->
+        {:ok, build_parsed(name, flags)}
+
+      {_flags, [_name | extra], []} ->
+        {:error, "unexpected extra arguments: #{Enum.join(extra, " ")}"}
+
+      {_flags, _pos, invalid} ->
+        bad = Enum.map_join(invalid, ", ", fn {k, _} -> k end)
+        {:error, "unknown or invalid option(s): #{bad}"}
+    end
+  end
+
+  defp build_parsed(name, flags) do
+    %{
+      name: name,
+      dir: Keyword.get(flags, :dir),
+      platforms: Keyword.get(flags, :platforms),
+      plugins: Keyword.get(flags, :plugins),
+      intent: Keyword.get(flags, :intent),
+      helyx_path: Keyword.get(flags, :helyx_path),
+      no_interactive: Keyword.get(flags, :no_interactive, false)
+    }
+  end
+
+  defp print_success(%{spec: spec, files: files}, detected, write) do
+    rel_dir = Path.relative_to_cwd(spec.dir)
+
+    write.("#{spec.display_name} is ready in #{rel_dir} (#{length(files)} files).")
+
+    if detected do
+      write.("Default model: #{detected.model} (#{detected.label})")
+    end
+
+    write.("""
+
+    Next steps:
+      cd #{rel_dir}
+      mix deps.get
+      mix test
+      mix run --no-halt
+    """)
+  end
+
+  defp interactive_tty? do
+    case :io.columns() do
+      {:ok, _} -> true
+      _ -> false
+    end
+  end
+end
