@@ -328,7 +328,7 @@ defmodule HelyxCLI.ControlClient do
     default =
       cond do
         action in ["reload", "enter_safe_mode", "restart_full"] -> @reload_timeout_ms
-        action == "invoke" -> 60_000
+        action == "invoke" -> 305_000
         true -> @default_timeout_ms
       end
 

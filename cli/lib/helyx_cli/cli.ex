@@ -29,7 +29,7 @@ defmodule HelyxCLI.CLI do
     --platforms LIST       Comma-separated platforms: server,desktop,mobile (default: server,desktop,mobile)
     --plugins LIST         Comma-separated starter plugins (default: starter set)
     --intent TEXT          Optional one-sentence description of what the app is for
-    --helyx-ref REF        Git branch, tag, or SHA on yakshaverdev/helyx (default: master)
+    --helyx-ref REF        Pin a git tag or commit SHA on yakshaverdev/helyx (default: branch master)
     --helyx-path DIR       Use a local Helyx checkout instead of GitHub dependencies
     --no-interactive       Skip interactive wizard prompts
   """

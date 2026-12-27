@@ -124,6 +124,10 @@ defmodule HelyxCLITest do
 
       assert conflict_src =~ "not both"
 
+      # Overlong app name (> 63 chars) is rejected cleanly without raising SystemLimitError.
+      assert {:error, too_long} = Scaffold.validate_name(String.duplicate("a", 250))
+      assert too_long =~ "too long"
+
       # Runtime config uses a product-specific default data_dir and never embeds build paths.
       runtime_exs = File.read!(Path.join(target, "config/runtime.exs"))
       assert runtime_exs =~ "HELYX_DATA_DIR"
@@ -676,6 +680,29 @@ defmodule HelyxCLITest do
             "arguments" => %{"action" => "reload", "params" => %{"data_dir" => ""}}
           }
         }),
+        # Misplaced top-level `product` or unknown param key MUST fail instead of hitting startup target.
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 15,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{
+              "action" => "safe_mode",
+              "product" => "crm",
+              "params" => %{"mode" => "enter"}
+            }
+          }
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 16,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "reload", "params" => %{"prodcut" => "crm"}}
+          }
+        }),
         # JSON-RPC response frame must produce no reply.
         JSON.encode!(%{"jsonrpc" => "2.0", "id" => 12, "result" => %{}}),
         "{not json"
@@ -703,8 +730,8 @@ defmodule HelyxCLITest do
                )
 
       replies = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.map(&JSON.decode!/1)
-      # Notification + response frame produced no replies -> 14 replies for 16 inputs.
-      assert length(replies) == 14
+      # Notification + response frame produced no replies -> 16 replies for 18 inputs.
+      assert length(replies) == 16
       assert %{"id" => 1, "result" => %{"protocolVersion" => "2025-06-18"}} = Enum.at(replies, 0)
       assert %{"id" => 2, "result" => %{}} = Enum.at(replies, 1)
       assert %{"id" => 3, "result" => %{"tools" => tools}} = Enum.at(replies, 2)
@@ -716,7 +743,8 @@ defmodule HelyxCLITest do
              } =
                Enum.at(replies, 3)
 
-      assert %{"product_ops" => [%{"name" => "items.list"}]} = JSON.decode!(disc_text)
+      assert %{"ops_target" => "fieldnotes", "product_ops" => [%{"name" => "items.list"}]} =
+               JSON.decode!(disc_text)
 
       assert %{
                "id" => 5,
@@ -748,7 +776,9 @@ defmodule HelyxCLITest do
       assert %{"id" => 9, "error" => %{"code" => -32_602}} = Enum.at(replies, 10)
       assert %{"id" => 10, "result" => %{"isError" => true}} = Enum.at(replies, 11)
       assert %{"id" => 11, "result" => %{"isError" => true}} = Enum.at(replies, 12)
-      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 13)
+      assert %{"id" => 15, "result" => %{"isError" => true}} = Enum.at(replies, 13)
+      assert %{"id" => 16, "result" => %{"isError" => true}} = Enum.at(replies, 14)
+      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 15)
     end
   end
 

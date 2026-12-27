@@ -94,6 +94,9 @@ defmodule HelyxCLI.Scaffold do
       name == "" ->
         {:error, "app name cannot be empty"}
 
+      byte_size(name) > 63 ->
+        {:error, "app name #{inspect(raw)} is too long (maximum 63 characters)"}
+
       not Regex.match?(~r/^[a-z][a-z0-9_]*$/, name) ->
         {:error,
          "invalid app name #{inspect(raw)} (use lowercase letters, digits, and underscores starting with a letter)"}
@@ -116,8 +119,10 @@ defmodule HelyxCLI.Scaffold do
   def validate_name(_), do: {:error, "app name must be a string"}
 
   defp module_collision?(name) do
-    mod = Module.concat([Macro.camelize(name)])
+    mod = String.to_existing_atom("Elixir." <> Macro.camelize(name))
     Code.ensure_loaded?(mod)
+  rescue
+    ArgumentError -> false
   end
 
   defp resolve_platforms(nil), do: {:ok, Catalog.supported_platforms()}
@@ -142,7 +147,7 @@ defmodule HelyxCLI.Scaffold do
     if ref != "" and byte_size(ref) <= 128 and Regex.match?(~r/\A[A-Za-z0-9._\/-]+\z/, ref) do
       {:ok, ref}
     else
-      {:error, "--helyx-ref #{inspect(ref)} must be a valid git ref (branch, tag, or commit SHA)"}
+      {:error, "--helyx-ref #{inspect(ref)} must be a valid git tag or commit SHA"}
     end
   end
 

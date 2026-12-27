@@ -5,7 +5,6 @@ defmodule HelyxCLI.Catalog do
   """
 
   @generator_version Mix.Project.config()[:version] || "0.1.0"
-  @framework_requirement "~> 0.1.0"
   @github_repo "yakshaverdev/helyx"
   @default_branch "master"
   @erlang_version "28.5.0.6"
@@ -144,10 +143,6 @@ defmodule HelyxCLI.Catalog do
   @doc "Version of the `helyx_cli` generator."
   @spec generator_version() :: String.t()
   def generator_version, do: @generator_version
-
-  @doc "Default Hex requirement written for `:helyx` and `:helyx_plugins`."
-  @spec framework_requirement() :: String.t()
-  def framework_requirement, do: @framework_requirement
 
   @doc "Default GitHub repository (`owner/repo`) used for framework dependencies."
   @spec github_repo() :: String.t()

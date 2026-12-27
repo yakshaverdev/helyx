@@ -13,7 +13,9 @@ defmodule HelyxCLI.MCP do
 
   @default_protocol "2025-06-18"
   @supported_protocols ["2024-11-05", "2025-06-18", "2025-11-25"]
-  @guide_topics ["extend", "ui_screens", "reload_and_safety"]
+  @discover_allowed_keys ~w(query product data_dir)
+  @run_allowed_keys ~w(action params)
+  @target_allowed_keys ~w(product data_dir)
   @new_allowed_keys ~w(name dir platforms plugins intent helyx_path helyx_ref)
 
   @doc "Runs the newline-delimited JSON-RPC 2.0 loop over raw UTF-8 stdin/stdout until EOF."
@@ -160,7 +162,7 @@ defmodule HelyxCLI.MCP do
           "platforms" => "optional string or array of server|desktop|mobile",
           "plugins" => "optional string or array of starter plugin ids",
           "intent" => "optional one-sentence app description",
-          "helyx_ref" => "optional git ref (branch/tag/SHA) on yakshaverdev/helyx",
+          "helyx_ref" => "optional git tag or commit SHA on yakshaverdev/helyx",
           "helyx_path" => "optional local Helyx checkout path (exclusive with helyx_ref)"
         }
       },
@@ -248,36 +250,43 @@ defmodule HelyxCLI.MCP do
   end
 
   defp call_tool("helyx_discover", args, opts) do
-    with {:ok, query} <- extract_optional_string(args, "query"),
+    with :ok <- check_allowed_keys(args, @discover_allowed_keys),
+         {:ok, query} <- extract_optional_string(args, "query"),
          {:ok, target_opts} <- resolve_call_target_opts(opts, args) do
       products = ControlClient.discover_products(target_opts)
-      product_ops = fetch_live_ops(args, target_opts, products)
+      {ops_target, product_ops, ops_error} = fetch_live_ops(target_opts)
       actions = filter_items(action_catalog(), query, ["name", "description"])
       filtered_ops = filter_items(product_ops, query, ["name", "access"])
 
-      tool_ok(
-        JSON.encode!(%{
+      payload =
+        %{
           "actions" => actions,
           "products" => products,
           "product_ops" => filtered_ops
-        })
-      )
+        }
+        |> maybe_put_map("ops_target", ops_target)
+        |> maybe_put_map("ops_error", ops_error)
+
+      tool_ok(JSON.encode!(payload))
     else
       {:error, msg} -> tool_error(msg)
     end
   end
 
-  defp call_tool("helyx_run", %{"action" => action} = args, opts) when is_binary(action) do
-    case extract_run_params(args) do
-      {:ok, params} -> run_action(action, params, opts)
+  defp call_tool("helyx_run", args, opts) do
+    with :ok <- check_allowed_keys(args, @run_allowed_keys),
+         {:ok, action} <- extract_required_string(args, "action"),
+         {:ok, params} <- extract_run_params(args) do
+      run_action(action, params, opts)
+    else
       {:error, msg} -> tool_error(msg)
     end
   end
 
-  defp call_tool("helyx_run", _args, _opts),
-    do: tool_error(~s|missing required string argument "action"|)
-
   defp call_tool(name, _args, _opts), do: tool_error("unknown tool #{inspect(name)}")
+
+  defp maybe_put_map(map, _key, nil), do: map
+  defp maybe_put_map(map, key, val), do: Map.put(map, key, val)
 
   defp extract_run_params(args) do
     case Map.fetch(args, "params") do
@@ -289,44 +298,48 @@ defmodule HelyxCLI.MCP do
 
   defp run_action("new", params, opts), do: run_new(params, opts)
 
-  defp run_action("products", _params, opts) do
-    tool_ok(JSON.encode!(%{"products" => ControlClient.discover_products(opts)}))
+  defp run_action("products", params, opts) do
+    case check_allowed_keys(params, []) do
+      :ok -> tool_ok(JSON.encode!(%{"products" => ControlClient.discover_products(opts)}))
+      {:error, msg} -> tool_error(msg)
+    end
   end
 
   defp run_action("status", params, opts) do
-    with_target_opts(opts, params, &call_control("status", %{}, &1))
+    case check_allowed_keys(params, @target_allowed_keys) do
+      :ok -> with_target_opts(opts, params, &call_control("status", %{}, &1))
+      {:error, msg} -> tool_error(msg)
+    end
   end
 
-  defp run_action("guide", %{"topic" => topic} = params, opts) when is_binary(topic) do
-    with_target_opts(opts, params, fn target_opts ->
-      case ControlClient.call("guide", %{"topic" => topic}, target_opts) do
-        {:ok, %{"content" => content}} -> tool_ok(content)
-        {:ok, other} -> tool_ok(JSON.encode!(other))
-        {:error, msg} -> tool_error(msg)
-      end
-    end)
-  end
-
-  defp run_action("guide", _params, _opts) do
-    tool_error(~s|missing required "topic" (#{Enum.join(@guide_topics, ", ")}) in params|)
+  defp run_action("guide", params, opts) do
+    with :ok <- check_allowed_keys(params, ["topic" | @target_allowed_keys]),
+         {:ok, topic} <- extract_required_string(params, "topic") do
+      with_target_opts(opts, params, &call_guide(topic, &1))
+    else
+      {:error, msg} -> tool_error(msg)
+    end
   end
 
   defp run_action("reload", params, opts) do
-    with_target_opts(opts, params, &call_control("reload", %{}, &1))
+    case check_allowed_keys(params, @target_allowed_keys) do
+      :ok -> with_target_opts(opts, params, &call_control("reload", %{}, &1))
+      {:error, msg} -> tool_error(msg)
+    end
   end
 
   defp run_action("safe_mode", params, opts) do
-    mode = Map.get(params, "mode") || Map.get(params, "action")
-
-    case mode do
-      "enter" -> with_target_opts(opts, params, &call_control("enter_safe_mode", %{}, &1))
-      "exit" -> with_target_opts(opts, params, &call_control("restart_full", %{}, &1))
-      _ -> tool_error(~s|missing or invalid "mode"; expected "enter" or "exit"|)
+    with :ok <- check_allowed_keys(params, ["mode", "action" | @target_allowed_keys]),
+         {:ok, control_action} <- extract_safe_mode_action(params) do
+      with_target_opts(opts, params, &call_control(control_action, %{}, &1))
+    else
+      {:error, msg} -> tool_error(msg)
     end
   end
 
   defp run_action("op", params, opts) do
-    with {:ok, op} <- extract_required_string(params, "op"),
+    with :ok <- check_allowed_keys(params, ["op", "params" | @target_allowed_keys]),
+         {:ok, op} <- extract_required_string(params, "op"),
          {:ok, op_params} <- extract_optional_map(params, "params") do
       with_target_opts(
         opts,
@@ -342,6 +355,25 @@ defmodule HelyxCLI.MCP do
     tool_error(
       "unknown action #{inspect(action)}; expected one of: new, products, status, guide, reload, safe_mode, op"
     )
+  end
+
+  defp call_guide(topic, target_opts) do
+    case ControlClient.call("guide", %{"topic" => topic}, target_opts) do
+      {:ok, %{"content" => content}} -> tool_ok(content)
+      {:ok, other} -> tool_ok(JSON.encode!(other))
+      {:error, msg} -> tool_error(msg)
+    end
+  end
+
+  defp extract_safe_mode_action(params) do
+    case {Map.fetch(params, "mode"), Map.fetch(params, "action")} do
+      {{:ok, _}, {:ok, _}} -> {:error, ~s|pass either "mode" or "action", not both|}
+      {{:ok, "enter"}, :error} -> {:ok, "enter_safe_mode"}
+      {{:ok, "exit"}, :error} -> {:ok, "restart_full"}
+      {:error, {:ok, "enter"}} -> {:ok, "enter_safe_mode"}
+      {:error, {:ok, "exit"}} -> {:ok, "restart_full"}
+      _ -> {:error, ~s|missing or invalid "mode"; expected "enter" or "exit"|}
+    end
   end
 
   defp run_new(params, opts) do
@@ -393,40 +425,19 @@ defmodule HelyxCLI.MCP do
     end
   end
 
-  defp fetch_live_ops(args, target_opts, products) do
-    case resolve_ops_target(args, target_opts, products) do
-      nil -> []
-      call_opts -> read_ops_list(call_opts)
-    end
-  end
+  defp fetch_live_ops(target_opts) do
+    case ControlClient.resolve_target(target_opts) do
+      {:ok, target} ->
+        call_opts = Keyword.put(target_opts, :timeout_ms, 2_000)
 
-  defp resolve_ops_target(args, target_opts, products) do
-    if explicit_target?(args, target_opts) do
-      Keyword.put(target_opts, :timeout_ms, 2_000)
-    else
-      single_running_target(target_opts, products)
-    end
-  end
+        case ControlClient.call_target(target, "ops", %{}, call_opts) do
+          {:ok, %{"ops" => ops}} when is_list(ops) -> {target.app, ops, nil}
+          {:ok, _other} -> {target.app, [], nil}
+          {:error, msg} -> {target.app, [], msg}
+        end
 
-  defp explicit_target?(args, target_opts) do
-    Map.has_key?(args, "product") or Map.has_key?(args, "data_dir") or
-      Keyword.has_key?(target_opts, :product) or Keyword.has_key?(target_opts, :data_dir)
-  end
-
-  defp single_running_target(target_opts, products) do
-    case Enum.filter(products, &(&1["running"] == true)) do
-      [%{"data_dir" => dir}] ->
-        target_opts |> Keyword.put(:data_dir, dir) |> Keyword.put(:timeout_ms, 2_000)
-
-      _ ->
-        nil
-    end
-  end
-
-  defp read_ops_list(call_opts) do
-    case ControlClient.call("ops", %{}, call_opts) do
-      {:ok, %{"ops" => ops}} when is_list(ops) -> ops
-      _ -> []
+      {:error, _reason} ->
+        {nil, [], nil}
     end
   end
 

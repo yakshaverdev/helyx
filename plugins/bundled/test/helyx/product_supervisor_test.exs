@@ -1431,6 +1431,12 @@ defmodule Helyx.ProductSupervisorTest do
                  retry: false
                )
 
+      # /control invoke enforces the op's declared `spec.access` via the authority callback.
+      assert {:error, :forbidden, "forbidden"} =
+               Helyx.ProductControl.invoke(core, "items.list", %{},
+                 authorize: fn :credential, _params -> {:error, :forbidden, "forbidden"} end
+               )
+
       # Browser Origin header -> 403 even with valid proof
       assert {:ok, %{status: 403}} =
                Req.post(url,

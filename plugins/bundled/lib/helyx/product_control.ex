@@ -160,24 +160,31 @@ defmodule Helyx.ProductControl do
   end
 
   @doc "Invokes a live product-owned `wire_extensions` operation with validated parameters."
-  @spec invoke(Helyx.Core.name() | nil, String.t(), map()) ::
-          {:ok, map()} | {:error, :bad_params | :failed, String.t()}
-  def invoke(core, op, params) when is_binary(op) and is_map(params) do
+  @spec invoke(Helyx.Core.name() | nil, String.t(), map(), keyword()) ::
+          {:ok, map()} | {:error, :bad_params | :forbidden | :unavailable | :failed, String.t()}
+  def invoke(core, op, params, opts \\ [])
+
+  def invoke(core, op, params, opts) when is_binary(op) and is_map(params) do
+    authorize = Keyword.get(opts, :authorize, fn _access, _params -> :ok end)
+
     with {:ok, _sup, _cfg} <- wrap_failed_check(supervisor_and_config(core)),
          {:ok, gen, spec} <- fetch_product_op(core, op),
-         {:ok, values} <- cast_product_params(core, spec.params, params) do
+         {:ok, values} <- cast_product_params(core, spec.params, params),
+         :ok <- authorize.(spec.access, params) do
       run_product_op(core, gen, op, spec, values)
     end
   end
 
-  def invoke(_core, _op, _params) do
+  def invoke(_core, _op, _params, _opts) do
     {:error, :bad_params, ~s|expected "op" string and optional "params" object|}
   end
 
   @doc ~s|Dispatches a structured control request map ("action", optional "topic"/"op"/"params").|
-  @spec dispatch(Helyx.Core.name() | nil, map()) ::
-          {:ok, map()} | {:error, :bad_params | :failed, String.t()}
-  def dispatch(_core, %{"action" => "guide"} = params) do
+  @spec dispatch(Helyx.Core.name() | nil, map(), keyword()) ::
+          {:ok, map()} | {:error, :bad_params | :forbidden | :unavailable | :failed, String.t()}
+  def dispatch(core, params, opts \\ [])
+
+  def dispatch(_core, %{"action" => "guide"} = params, _opts) do
     topic = Map.get(params, "topic")
 
     case read_guide(topic) do
@@ -186,24 +193,27 @@ defmodule Helyx.ProductControl do
     end
   end
 
-  def dispatch(core, %{"action" => "status"}), do: wrap_failed(status(core))
-  def dispatch(core, %{"action" => "reload"}), do: wrap_failed(reload(core))
-  def dispatch(core, %{"action" => "enter_safe_mode"}), do: wrap_failed(enter_safe_mode(core))
-  def dispatch(core, %{"action" => "restart_full"}), do: wrap_failed(restart_full(core))
-  def dispatch(core, %{"action" => "ops"}), do: wrap_failed(ops(core))
+  def dispatch(core, %{"action" => "status"}, _opts), do: wrap_failed(status(core))
+  def dispatch(core, %{"action" => "reload"}, _opts), do: wrap_failed(reload(core))
 
-  def dispatch(core, %{"action" => "invoke"} = req) do
+  def dispatch(core, %{"action" => "enter_safe_mode"}, _opts),
+    do: wrap_failed(enter_safe_mode(core))
+
+  def dispatch(core, %{"action" => "restart_full"}, _opts), do: wrap_failed(restart_full(core))
+  def dispatch(core, %{"action" => "ops"}, _opts), do: wrap_failed(ops(core))
+
+  def dispatch(core, %{"action" => "invoke"} = req, opts) do
     op = Map.get(req, "op")
     op_params = Map.get(req, "params", %{})
-    invoke(core, op, op_params)
+    invoke(core, op, op_params, opts)
   end
 
-  def dispatch(_core, %{"action" => action}) do
+  def dispatch(_core, %{"action" => action}, _opts) do
     {:error, :bad_params,
      "unknown action #{inspect(action)}; expected one of: status, guide, reload, enter_safe_mode, restart_full, ops, invoke"}
   end
 
-  def dispatch(_core, _params), do: {:error, :bad_params, ~s|missing required "action"|}
+  def dispatch(_core, _params, _opts), do: {:error, :bad_params, ~s|missing required "action"|}
 
   defp wrap_failed({:ok, result}), do: {:ok, result}
   defp wrap_failed({:error, reason}), do: {:error, :failed, reason}
@@ -242,23 +252,47 @@ defmodule Helyx.ProductControl do
         send(parent, {:product_op_result, self(), result})
       end)
 
-    receive do
-      {:product_op_result, ^pid, result} ->
-        Process.demonitor(ref, [:flush])
-        normalize_op_result(result)
+    # Guardian ensures the worker is killed on spec.deadline OR if the HTTP handler exits early.
+    guardian = spawn_op_guardian(parent, pid, spec.deadline)
 
-      {:DOWN, ^ref, :process, ^pid, _reason} ->
-        receive do
-          {:product_op_result, ^pid, result} -> normalize_op_result(result)
-        after
-          0 -> {:error, :failed, "product operation #{op} crashed"}
-        end
+    try do
+      receive do
+        {:product_op_result, ^pid, result} ->
+          Process.demonitor(ref, [:flush])
+          normalize_op_result(result)
+
+        {:DOWN, ^ref, :process, ^pid, _reason} ->
+          {:error, :failed, "product operation #{op} crashed"}
+      after
+        spec.deadline ->
+          Process.exit(pid, :kill)
+          Process.demonitor(ref, [:flush])
+          {:error, :failed, "product operation #{op} timed out"}
+      end
     after
-      spec.deadline ->
-        Process.exit(pid, :kill)
-        Process.demonitor(ref, [:flush])
-        {:error, :failed, "product operation #{op} timed out"}
+      send(guardian, :done)
     end
+  end
+
+  defp spawn_op_guardian(parent, worker, deadline_ms) do
+    spawn(fn ->
+      parent_ref = Process.monitor(parent)
+      worker_ref = Process.monitor(worker)
+
+      receive do
+        :done ->
+          :ok
+
+        {:DOWN, ^worker_ref, :process, ^worker, _} ->
+          :ok
+
+        {:DOWN, ^parent_ref, :process, ^parent, _} ->
+          Process.exit(worker, :kill)
+      after
+        deadline_ms ->
+          Process.exit(worker, :kill)
+      end
+    end)
   end
 
   defp normalize_op_result(:ok), do: {:ok, %{}}
@@ -272,8 +306,9 @@ defmodule Helyx.ProductControl do
 
   defp normalize_op_result(:bad_params), do: {:error, :bad_params, "invalid parameters"}
 
-  defp normalize_op_result({:error, _code, text}) when is_binary(text),
-    do: {:error, :failed, text}
+  defp normalize_op_result({:error, _code, text}) when is_binary(text) do
+    {:error, :failed, if(String.valid?(text), do: text, else: String.replace_invalid(text))}
+  end
 
   defp normalize_op_result({:error, code}) when is_atom(code),
     do: {:error, :failed, Atom.to_string(code)}
