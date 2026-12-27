@@ -6,7 +6,7 @@
       name: "default",
       strict: true,
       files: %{
-        included: ["lib/", "test/", "plugins/", "apps/"],
+        included: ["lib/", "test/", "plugins/", "cli/", "apps/"],
         excluded: [~r"/_build/", ~r"/deps/", ~r"/tmp/"]
       },
       checks: %{

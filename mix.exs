@@ -2,7 +2,7 @@ defmodule Helyx.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/yakshaverdev/helyx"
-  @project_order [".", "plugins/bundled"]
+  @project_order [".", "plugins/bundled", "cli"]
 
   def project do
     [
@@ -419,6 +419,19 @@ defmodule Helyx.MixProject do
     |> maybe_add_integration_test("plugins/bundled", Path.join(["test" | rest]))
   end
 
+  defp apply_segments(["cli", seg | _], file, plan)
+       when seg in ["mix.exs", "mix.lock", "lib"] do
+    plan
+    |> add_test("cli")
+    |> maybe_add_integration_for_lib("cli", file)
+  end
+
+  defp apply_segments(["cli", "test" | rest], _file, plan) do
+    plan
+    |> add_test("cli")
+    |> maybe_add_integration_test("cli", Path.join(["test" | rest]))
+  end
+
   defp apply_segments(["apps", app, seg | _], file, plan)
        when seg in ["mix.exs", "mix.lock", "lib", "dev", "c_src"] do
     dir = Path.join("apps", app)
@@ -585,10 +598,15 @@ defmodule Helyx.MixProject do
           File.regular?(Path.join(dir, "mix.exs")),
           do: Path.relative_to(dir, root)
 
+    cli =
+      if File.regular?(Path.join([root, "cli", "mix.exs"])),
+        do: ["cli"],
+        else: []
+
     base =
       if File.regular?(Path.join(root, "mix.exs")),
-        do: ["." | discovered],
-        else: discovered
+        do: ["." | cli ++ discovered],
+        else: cli ++ discovered
 
     ordered_projects(MapSet.new(base))
   end

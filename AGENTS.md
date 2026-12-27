@@ -27,6 +27,7 @@ docs/
 lib/helyx/         Helyx core, interfaces, session, and message shapes
 test/              Core tests (mirrors lib/)
 plugins/bundled/   Bundled plugins (`helyx_plugins`, path dep on root)
+cli/               Standalone framework CLI (`helyx_cli` escript)
 apps/<name>/       Products, one Mix project each
 clients/rust/      Shared Rust transport tunnel (`core`, `net`, `ffi`)
 clients/shared/    Shared TypeScript wire client (`wire/`) and UI helpers

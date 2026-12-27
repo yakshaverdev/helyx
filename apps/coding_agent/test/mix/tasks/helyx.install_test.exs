@@ -30,8 +30,13 @@ defmodule Mix.Tasks.Helyx.InstallTest do
     build
   end
 
-  defp install(%{prefix: prefix, bin_dir: bin_dir}, version),
-    do: capture_io(fn -> Install.install(build(prefix, version), prefix, bin_dir) end)
+  defp install(%{prefix: prefix, bin_dir: bin_dir, tmp_dir: dir}, version, opts \\ []) do
+    defaults = [mix_home: Path.join(dir, "isolated_mix_home"), path_env: bin_dir]
+
+    capture_io(fn ->
+      Install.install(build(prefix, version), prefix, bin_dir, Keyword.merge(defaults, opts))
+    end)
+  end
 
   defp serve_script(prefix, body),
     do: File.write!(Path.join(prefix, "current/bin/helyx"), "#!/bin/sh\n" <> body)
@@ -58,11 +63,56 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       work = Path.join(dir, "work dir")
       File.mkdir_p!(work)
       args = ["a b", "--resume", "$HOME", "it's"]
-      {out, 0} = System.cmd(Path.join(bin_dir, "helyx"), args, cd: work)
+      code_bin = Path.join(bin_dir, "helyx-code-cli")
 
-      assert String.split(out, "\n", trim: true) ==
-               [Path.expand(work), Path.join(bin_dir, "helyx")] ++
-                 ["eval", "System.halt(CodingAgent.CLI.main(System.argv()))"] ++ args
+      for bin <- [code_bin, Path.join(bin_dir, "helyx")] do
+        {out, 0} = System.cmd(bin, args, cd: work)
+
+        assert String.split(out, "\n", trim: true) ==
+                 [Path.expand(work), code_bin] ++
+                   ["eval", "System.halt(CodingAgent.CLI.main(System.argv()))"] ++ args
+      end
+    end
+
+    test "preserves an existing helyx_cli binary in bin_dir or escripts and forwards `new` when installed later",
+         %{bin_dir: bin_dir, tmp_dir: dir} = context do
+      # Order 1: standalone helyx_cli already in bin_dir.
+      File.mkdir_p!(bin_dir)
+      standalone = Path.join(bin_dir, "helyx")
+      File.write!(standalone, "#!/bin/sh\necho helyx_cli\n")
+      File.chmod!(standalone, 0o755)
+
+      output = install(context, "0.1.0+abc1234")
+      assert output =~ "keeping existing #{standalone}"
+      assert File.read!(standalone) == "#!/bin/sh\necho helyx_cli\n"
+      assert File.regular?(Path.join(bin_dir, "helyx-code-cli"))
+
+      # Order 2: Code installed alone writes compat shim; later escript install works for `helyx new`.
+      File.rm!(standalone)
+      install(context, "0.1.0+bcd2345")
+      assert File.regular?(standalone)
+
+      mix_home = Path.join(dir, "escript_mix_home")
+      escript_bin = Path.join([mix_home, "escripts", "helyx"])
+      File.mkdir_p!(Path.dirname(escript_bin))
+      File.write!(escript_bin, "#!/bin/sh\necho escript:$*\n")
+      File.chmod!(escript_bin, 0o755)
+
+      {out, 0} = System.cmd(standalone, ["new", "crm"], env: [{"MIX_HOME", mix_home}])
+      assert out == "escript:new crm\n"
+
+      # When MIX_HOME/escripts is NOT on PATH, `mix helyx.install` keeps the compat shim
+      # so `helyx` never disappears from PATH.
+      install(context, "0.1.0+cde3456", path_env: bin_dir)
+      assert File.regular?(standalone)
+
+      # Once MIX_HOME/escripts IS on PATH, re-running `mix helyx.install` removes the shadowing shim.
+      upgrade_out =
+        install(context, "0.1.0+def4567", path_env: "#{bin_dir}:#{Path.dirname(escript_bin)}")
+
+      assert upgrade_out =~ "helyx is provided by #{escript_bin}"
+      refute File.exists?(standalone)
+      assert File.regular?(Path.join(bin_dir, "helyx-code-cli"))
     end
 
     test "the launcher isolates serve, translates signals to SIGTERM, and keeps ignored SIGHUP",
@@ -154,13 +204,13 @@ defmodule Mix.Tasks.Helyx.InstallTest do
          %{prefix: prefix, bin_dir: bin_dir} = context do
       install(context, "0.1.0+abc1234")
       install(context, "0.1.0+bcd2345")
-      File.rm!(Path.join(bin_dir, "helyx"))
-      File.mkdir_p!(Path.join(bin_dir, "helyx/x"))
+      File.rm!(Path.join(bin_dir, "helyx-code-cli"))
+      File.mkdir_p!(Path.join(bin_dir, "helyx-code-cli/x"))
       assert_raise File.RenameError, fn -> install(context, "0.1.0+cde3456") end
       assert current(prefix) == "releases/bcd2345"
       assert builds(prefix) == ["abc1234", "bcd2345", "cde3456"]
 
-      File.rm_rf!(Path.join(bin_dir, "helyx"))
+      File.rm_rf!(Path.join(bin_dir, "helyx-code-cli"))
       locked = Path.join(prefix, "releases/abc1234")
       File.chmod!(locked, 0o500)
       on_exit(fn -> File.chmod(locked, 0o755) end)
@@ -169,7 +219,7 @@ defmodule Mix.Tasks.Helyx.InstallTest do
         capture_io(:stderr, fn -> assert install(context, "0.1.0+def4567") =~ "installed" end)
 
       assert stderr =~ "could not delete" and current(prefix) == "releases/def4567"
-      assert File.ls!(bin_dir) == ["helyx"]
+      assert Enum.sort(File.ls!(bin_dir)) == ["helyx", "helyx-code-cli"]
       assert builds(prefix) == ["abc1234", "bcd2345", "def4567"]
 
       File.chmod!(locked, 0o755)
@@ -179,15 +229,15 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       # An interrupted upgrade before swapping `current` leaves the previous launcher intact
       # even when the previous release pre-dates `bin/helyx_serve`.
       old_launcher = "#!/bin/sh\necho old-launcher\n"
-      File.write!(Path.join(bin_dir, "helyx"), old_launcher)
-      File.chmod!(Path.join(bin_dir, "helyx"), 0o755)
+      File.write!(Path.join(bin_dir, "helyx-code-cli"), old_launcher)
+      File.chmod!(Path.join(bin_dir, "helyx-code-cli"), 0o755)
       File.rm!(Path.join(prefix, "releases/efg5678/bin/helyx_serve"))
       File.chmod!(prefix, 0o500)
       on_exit(fn -> File.chmod(prefix, 0o755) end)
 
       assert_raise File.RenameError, fn -> install(context, "0.1.0+fgh6789") end
-      assert File.read!(Path.join(bin_dir, "helyx")) == old_launcher
-      assert {"old-launcher\n", 0} = System.cmd(Path.join(bin_dir, "helyx"), ["serve"])
+      assert File.read!(Path.join(bin_dir, "helyx-code-cli")) == old_launcher
+      assert {"old-launcher\n", 0} = System.cmd(Path.join(bin_dir, "helyx-code-cli"), ["serve"])
       File.chmod!(prefix, 0o755)
     end
 
