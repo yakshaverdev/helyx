@@ -120,6 +120,10 @@ if [ ! -f "$extracted_bin" ]; then
 fi
 
 mkdir -p "$BIN_DIR"
+if [ -d "${BIN_DIR}/helyx" ]; then
+  echo "error: destination path is a directory: ${BIN_DIR}/helyx" >&2
+  exit 1
+fi
 tmp_target="${BIN_DIR}/.helyx.tmp.$$"
 cp "$extracted_bin" "$tmp_target"
 chmod 0755 "$tmp_target"

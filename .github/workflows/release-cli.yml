@@ -360,6 +360,31 @@ jobs:
           TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" "$TAP_DIR"
           mkdir -p "${TAP_DIR}/Formula"
+
+          # Never downgrade Formula/helyx.rb if a newer stable version is already published.
+          if [ -f "${TAP_DIR}/Formula/helyx.rb" ]; then
+            if ! python3 - "${TAP_DIR}/Formula/helyx.rb" "$VERSION" <<'PY'
+          import re, sys
+
+          formula_path, incoming = sys.argv[1], sys.argv[2]
+          text = open(formula_path).read()
+          m = re.search(r'^\s*version\s+"([^"]+)"', text, re.MULTILINE)
+          if not m:
+              sys.exit(0)
+
+          def key(v):
+              return tuple(int(p) for p in v.split("-")[0].split("."))
+
+          current = m.group(1)
+          if key(incoming) < key(current):
+              print(f"Skipping tap update: existing formula {current} is newer than {incoming}.")
+              sys.exit(1)
+          PY
+            then
+              exit 0
+            fi
+          fi
+
           cp dist/helyx.rb "${TAP_DIR}/Formula/helyx.rb"
 
           cd "$TAP_DIR"

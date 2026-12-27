@@ -905,6 +905,7 @@ defmodule HelyxCLITest do
         System.cmd(escript_path, ["--version"],
           env: [
             {"__BURRITO", "1"},
+            {"__BURRITO_BIN_PATH", Path.join(dir, "other_bin/helyx")},
             {"RELEASE_ROOT", Path.join(dir, "other_root")},
             {"PATH", "#{cli_dir}:#{late_legacy_dir}:#{System.get_env("PATH")}"}
           ],
