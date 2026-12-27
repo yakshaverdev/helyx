@@ -33,7 +33,9 @@ defmodule Helyx.Transport.WebSocket do
   concurrent requests; browser `Origin` and non-loopback peer IPs get 403);
   the public listener returns 404 for both. When `:product_tool` is
   configured on `:core`, `Helyx.ProductControl.Extension` (`"product_control"`)
-  is registered automatically.
+  and `Helyx.Changes.Extension` (`"changes"`) are registered automatically,
+  and live-reloadable product wire extensions managed by `Helyx.ProductSupervisor`
+  are resolved dynamically per `:core`.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
   `:mobile_bundle`, a `Helyx.MobileBundle` server, mounts
@@ -455,15 +457,20 @@ defmodule Helyx.Transport.WebSocket do
   defp with_mobile_extension(extensions, _mobile), do: extensions
 
   defp with_product_control_extension(extensions, core) when is_list(extensions) do
-    if Helyx.ProductControl.configured?(core) and
-         not has_extension?(extensions, Helyx.ProductControl.Extension) do
-      extensions ++ [Helyx.ProductControl.Extension]
+    if Helyx.ProductControl.configured?(core) do
+      extensions
+      |> append_if_missing(Helyx.ProductControl.Extension)
+      |> append_if_missing(Helyx.Changes.Extension)
     else
       extensions
     end
   end
 
   defp with_product_control_extension(extensions, _core), do: extensions
+
+  defp append_if_missing(extensions, target) do
+    if has_extension?(extensions, target), do: extensions, else: extensions ++ [target]
+  end
 
   defp has_extension?(extensions, target) do
     Enum.any?(extensions, fn

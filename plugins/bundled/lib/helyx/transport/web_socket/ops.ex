@@ -217,7 +217,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   end
 
   def bind(state, op, params) do
-    case state.extensions.ops[op] do
+    case Extension.resolve_op(state, op) do
       nil ->
         with {:ok, call} <- builtin(state, op, params) do
           {:ok, %{call: call, access: nil, slot?: slot?(op), deadline: deadline(op)}}
@@ -244,7 +244,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp builtin(env, op, params) when op in @push_ops, do: push(env.push, op, params)
 
-  defp builtin(%{core: core, extensions: extensions}, "start", params) do
+  defp builtin(%{core: core} = env, "start", params) do
+    extensions = Extension.merged_start(env)
+
     with {:ok, values} <- typed(core, extensions.start_params, params) do
       {:ok, fn -> start(core, values, extensions) end}
     end
@@ -473,9 +475,11 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp cast(_core, caster, value) when is_function(caster, 1) do
     case caster.(value) do
-      :error -> :bad_params
-      ok -> ok
+      {:ok, _} = ok -> ok
+      _ -> :bad_params
     end
+  rescue
+    _ -> :bad_params
   end
 
   defp cast(_core, :string, value) when is_binary(value), do: {:ok, value}

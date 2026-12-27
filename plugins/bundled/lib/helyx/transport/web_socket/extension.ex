@@ -9,12 +9,14 @@ defmodule Helyx.Transport.WebSocket.Extension do
   Without an authority, all authenticated connections have full access.
   """
 
-  alias Helyx.Transport.WebSocket.{Bounds, Ops}
+  alias Helyx.Transport.WebSocket.{Bounds, Ops, ProductExtensions}
 
   @max_deadline_ms 300_000
   @max_advertised 64
   @name_rule ~r/\A[a-z0-9_]{1,64}\z/
   @reserved_ids ~w(push)
+  @reserved_product_ids ~w(push product_control changes mobile_ota)
+  @reserved_product_prefixes ~w(product. changes. mobile. pair. hub. push. records.)
   @max_registered @max_advertised - length(@reserved_ids)
 
   @type access :: :credential | :operator | :read | :write
@@ -66,7 +68,16 @@ defmodule Helyx.Transport.WebSocket.Extension do
   @doc false
   def index(entries) do
     if is_list(entries) do
-      initial = %{ops: %{}, start_params: Ops.start_params(), hooks: [], names: []}
+      base_start = Ops.start_params()
+
+      initial = %{
+        ops: %{},
+        start_params: base_start,
+        extra_start_params: %{},
+        hooks: [],
+        names: []
+      }
+
       indexed = Enum.reduce(entries, initial, &register/2)
       validate(length(indexed.names) <= @max_registered)
       {:ok, %{indexed | names: Enum.sort(indexed.names)}}
@@ -78,8 +89,67 @@ defmodule Helyx.Transport.WebSocket.Extension do
   end
 
   @doc false
-  def advertised(%{extensions: %{names: names}} = state) do
-    if state.push != nil, do: Enum.sort(["push" | names]), else: names
+  def index_product(entries) do
+    with {:ok, indexed} <- index(entries) do
+      bad_id? = Enum.any?(indexed.names, &(&1 in @reserved_product_ids))
+
+      bad_op? =
+        Enum.any?(Map.keys(indexed.ops), fn op ->
+          Enum.any?(@reserved_product_prefixes, &String.starts_with?(op, &1))
+        end)
+
+      if bad_id? or bad_op?, do: {:error, :reserved_extension}, else: {:ok, indexed}
+    end
+  rescue
+    e -> {:error, {:wire_extensions_callback_failed, e}}
+  catch
+    kind, reason -> {:error, {:wire_extensions_callback_failed, {kind, reason}}}
+  end
+
+  @doc false
+  def advertised(%{core: core, extensions: %{names: names}} = state) do
+    dynamic =
+      case ProductExtensions.get(core) do
+        %{names: dyn_names} -> dyn_names
+        nil -> []
+      end
+
+    base = if state.push != nil, do: ["push" | names], else: names
+
+    (base ++ dynamic)
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> Enum.take(@max_advertised)
+  end
+
+  @doc false
+  def resolve_op(%{core: core, extensions: %{ops: static_ops}}, op) do
+    case Map.get(static_ops, op) do
+      nil ->
+        case ProductExtensions.get(core) do
+          %{ops: dyn_ops} -> Map.get(dyn_ops, op)
+          nil -> nil
+        end
+
+      spec ->
+        spec
+    end
+  end
+
+  @doc false
+  def merged_start(%{core: core, extensions: static}) do
+    case ProductExtensions.get(core) do
+      nil ->
+        static
+
+      dynamic ->
+        # Static start_params win on key collisions so products cannot shadow built-in/static params.
+        %{
+          static
+          | start_params: Map.merge(dynamic.extra_start_params, static.start_params),
+            hooks: static.hooks ++ dynamic.hooks
+        }
+    end
   end
 
   defp register(mod, table) when is_atom(mod), do: register({mod, []}, table)
@@ -111,7 +181,13 @@ defmodule Helyx.Transport.WebSocket.Extension do
         Map.put(acc, name, operation(name, spec, mod, opts))
       end)
 
-    %{ops: ops, start_params: Map.merge(table.start_params, params), hooks: hooks, names: names}
+    %{
+      ops: ops,
+      start_params: Map.merge(table.start_params, params),
+      extra_start_params: Map.merge(table.extra_start_params, params),
+      hooks: hooks,
+      names: names
+    }
   end
 
   defp register(_, _), do: throw(:invalid_extension)

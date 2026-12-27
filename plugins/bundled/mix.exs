@@ -43,7 +43,10 @@ defmodule Helyx.Plugins.MixProject do
   end
 
   def application do
-    [extra_applications: [:logger]]
+    [
+      mod: {Helyx.Plugins.Application, []},
+      extra_applications: [:logger]
+    ]
   end
 
   # The root's test helpers that need only Core are shared, so that each has
