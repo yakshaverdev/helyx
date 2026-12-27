@@ -8,8 +8,8 @@ defmodule Helyx.ModelContext.HelyxDocs do
   @checkout Path.expand("../../../../..", __DIR__)
   @docs_root if Path.join(@checkout, "plugins/bundled/lib/helyx/model_context") == __DIR__,
                do: @checkout
-  @docs_rule "You run in Helyx. Read these files only when the user asks about Helyx itself: its plugins, " <>
-               "tools, providers, clients, sessions, or compaction. Use your normal tools to read them."
+  @docs_rule "You run in Helyx. Read these files only when the user asks about Helyx itself: " <>
+               "its architecture, wire protocol, pairing, Hub, hooks, or skills. Use your normal tools to read them."
   @docs_map [
     {"architecture and plugins", ["README.md", "docs/architecture.md"]},
     {"wire protocol and clients", ["docs/wire-protocol.md", "docs/pairing.md"]},

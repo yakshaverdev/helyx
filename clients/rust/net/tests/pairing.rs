@@ -1,6 +1,5 @@
-//! The pairing of a client over TLS with the pin, the paired connection, the
-//! refusals, and the deadline of a TLS connection
-//!.
+//! Client pairing over TLS with certificate pinning, paired connections,
+//! refusals, and TLS connection deadlines.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

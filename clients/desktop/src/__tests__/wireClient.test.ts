@@ -395,7 +395,7 @@ describe("WireClient", () => {
         onRecordsEnded: onEnded,
       });
 
-      // Stream ops are rejected on request so records cannot locally timeout and break the feed.
+      // Stream ops are rejected on request() so records cannot locally timeout and break the feed.
       await expect(client.request("records.subscribe")).rejects.toSatisfy(
         (e: unknown) => e instanceof WireError && e.code === "subscription_op",
       );
@@ -404,7 +404,7 @@ describe("WireClient", () => {
       tunnel.connect();
       const [req0] = tunnel.drainSentJson();
       expect(req0).toEqual({ type: "req", id: "0", op: "records.subscribe", params: {} });
-      // Internal reconciliation ops must not appear in host outstanding.
+      // Internal reconciliation ops must not appear in host outstanding().
       expect(client.outstanding()).toEqual([]);
 
       // Permanent refusal (`forbidden`) holds without retrying automatically.
@@ -434,13 +434,13 @@ describe("WireClient", () => {
       const [req3] = tunnel.drainSentJson();
       expect(req3).toEqual({ type: "req", id: "3", op: "records.subscribe", params: {} });
 
-      // Newer host intent while subscribe is in flight: unsubscribeRecords before reply -> pumps unsubscribe.
+      // Newer host intent while subscribe is in flight: unsubscribeRecords() before reply -> pumps unsubscribe.
       client.unsubscribeRecords();
       tunnel.emitFrames([{ type: "res", id: "3", ok: true, result: { records: [], more: false } }]);
       const [req4] = tunnel.drainSentJson();
       expect(req4).toEqual({ type: "req", id: "4", op: "records.unsubscribe", params: {} });
 
-      // Newer host intent while unsubscribe is in flight: subscribeRecords before reply -> pumps subscribe.
+      // Newer host intent while unsubscribe is in flight: subscribeRecords() before reply -> pumps subscribe.
       client.subscribeRecords();
       tunnel.emitFrames([{ type: "res", id: "4", ok: true, result: {} }]);
       const [req5] = tunnel.drainSentJson();
@@ -509,7 +509,7 @@ describe("WireClient", () => {
     );
     expect(DEFAULT_CUSTOM_TIMEOUT_MS).toBe(315_000);
 
-    // dispose marks client closed and rejects subsequent requests without touching the tunnel.
+    // dispose() marks client closed and rejects subsequent requests without touching the tunnel.
     tunnel.drainSentJson();
     client.dispose();
     expect(client.getSnapshot().status.kind).toBe("closed");

@@ -148,7 +148,7 @@ defmodule Helyx.Tool.AgentTest do
     session
   end
 
-  # Gate.open/0 registers self, so call block/0 at most once per test.
+  # Gate.open/0 registers self(), so call block/0 at most once per test.
   defp block,
     do: [%ToolCall{id: "b1", name: "block", arguments: %{"to" => Helyx.Test.Gate.open()}}]
 

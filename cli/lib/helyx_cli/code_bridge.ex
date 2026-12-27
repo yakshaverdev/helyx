@@ -217,7 +217,7 @@ defmodule HelyxCLI.CodeBridge do
     end)
 
     # Swap out default :erl_signal_handler so SIGTERM/SIGHUP do not trigger
-    # immediate init:stop before the child finishes shutting down.
+    # immediate init:stop() before the child finishes shutting down.
     case :gen_event.swap_handler(
            :erl_signal_server,
            {:erl_signal_handler, :swap},

@@ -984,7 +984,7 @@ defmodule HelyxCLI.Scaffold do
   defp render_desktop_product(spec) do
     """
     // Desktop product contribution for #{spec.display_name}.
-    // Boots in the neutral blank-canvas bare shell (#1175); add screens to
+    // Boots in the neutral blank-canvas bare shell; add screens to
     // `screens` to earn progressive navigation automatically.
 
     import type { Product } from "@helyx/desktop-shell/shell/regions";
@@ -1025,7 +1025,7 @@ defmodule HelyxCLI.Scaffold do
   defp render_mobile_product(spec) do
     """
     // Mobile product contribution for #{spec.display_name}.
-    // Boots in the neutral blank-canvas bare shell (#1175).
+    // Boots in the neutral blank-canvas bare shell.
 
     import type { Product } from "@helyx/mobile-shell/shell/contributions";
 

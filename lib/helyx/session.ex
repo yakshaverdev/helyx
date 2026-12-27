@@ -329,7 +329,7 @@ defmodule Helyx.Session do
   `{:error, :invalid_origin}`, `{:error, :invalid_mode}`,
   `{:error, :mode_exceeded}`, and `{:error, :queue_full}`. Its message has the
   origin `:user`; product code passes `origin: %{kind: :product, id: id}`.
-  `at_most: %{permission_mode:..., interaction_mode:...}` refuses the send
+  `at_most: %{permission_mode: ..., interaction_mode: ...}` refuses the send
   with `{:error, :mode_exceeded}` if the session runs with broader modes.
   `steer/3` and `follow_up/3` take both too.
   The ModelContext plugin of the session can replace a text of the user

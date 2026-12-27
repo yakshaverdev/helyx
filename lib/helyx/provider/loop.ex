@@ -12,8 +12,8 @@ defmodule Helyx.Provider.Loop do
   `stream/3` returns an enumerable of stream events for one model call:
 
     * `{:text_delta, binary}`, `{:thinking_delta, binary}` – text or thinking delta
-    * `{:tool_call, Helyx.Message.ToolCall.t}` – one complete tool call
-    * `{:done, %{stop_reason: stop_reason, usage: Helyx.Usage.t | nil}}` – call finished
+    * `{:tool_call, Helyx.Message.ToolCall.t()}` – one complete tool call
+    * `{:done, %{stop_reason: stop_reason, usage: Helyx.Usage.t() | nil}}` – call finished
     * `{:error, term}` – call failed
 
   `opts` carries `:core`, `:session_id`, `:turn_id`, `:cwd`, `:provider_id`,

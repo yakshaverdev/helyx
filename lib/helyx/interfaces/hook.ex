@@ -12,8 +12,9 @@ defmodule Helyx.Hook do
 
   Each hook runs in its own Task with the call context (`Helyx.Tool.context/0`),
   may hold OS resources via `Helyx.Tool.hold/1` and optional `release/3`, and
-  may ask clients via `ask/1`. For `before_settle`, `tool` and `call_id` are
-  `nil`. Every `before_tool` answer and every `after_tool`/`before_settle`
+  (for `before_tool` and `after_tool`) may ask clients via `ask/1`. For
+  `before_settle`, `tool` and `call_id` are `nil` and `ask/1` returns
+  `{:error, :not_running}`. Every `before_tool` answer and every `after_tool`/`before_settle`
   replace, continue, or failure is persisted as a `hook` entry in `Helyx.Store`;
   `:keep` and `:settle` are not written.
   """

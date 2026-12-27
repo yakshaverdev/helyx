@@ -1,9 +1,7 @@
-//! TLS 1.3 of a remote server, with the pin of its certificate
-//!. The verifier accepts exactly the
-//! certificate whose pin is the pin of the link or of the saved state, and
-//! checks nothing else of it: no name, no dates, no chain. The handshake
-//! signature of the session is still checked with the key of that
-//! certificate, so the pin proves the peer holds its key.
+//! TLS 1.3 for a remote server, verifying the certificate pin. The verifier
+//! accepts exactly the certificate whose pin matches the pairing link or saved
+//! state, and checks nothing else of it: no name, no dates, no chain. The
+//! handshake signature still proves the peer holds the certificate's private key.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

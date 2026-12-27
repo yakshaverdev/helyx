@@ -9,23 +9,23 @@ defmodule Helyx.Event do
   Types and their `data`:
 
     * `:turn_start` – `%{origin: :provider | :compaction}`, absent for a user turn
-    * `:message_start` – `%{message: Helyx.Message.t}`, may be partial
-    * `:message_update` – `%{text_delta: binary}`, `%{thinking_delta: binary}`, or `%{tool_call: Helyx.Message.ToolCall.t}`
-    * `:message_end` – `%{message: Helyx.Message.t}`, with `error: String.t | :aborted` on a failed or aborted turn
-    * `:tool_execution_end` – `%{message: Helyx.Message.t}`, the tool result message
-    * `:turn_end` – `%{outcome: :done | :aborted}`, or `%{outcome: :error, error: String.t}`; once per turn
+    * `:message_start` – `%{message: Helyx.Message.t()}`, may be partial
+    * `:message_update` – `%{text_delta: binary}`, `%{thinking_delta: binary}`, or `%{tool_call: Helyx.Message.ToolCall.t()}`
+    * `:message_end` – `%{message: Helyx.Message.t()}`, with `error: String.t() | :aborted` on a failed or aborted turn
+    * `:tool_execution_end` – `%{message: Helyx.Message.t()}`, the tool result message
+    * `:turn_end` – `%{outcome: :done | :aborted}`, or `%{outcome: :error, error: String.t()}`; once per turn
     * `:queue_update` – `%{steers: _, follow_ups: _, running: _, held: _, waiting: _}` counts;
       between turns it follows the drain, reflecting the next turn's queue
-    * `:queue_dropped` – `%{messages: [Helyx.Message.t]}`
-    * `:model_change` – `%{model: String.t}`; `turn_id` is `nil`
-    * `:tools_change` – `%{activated: [String.t]}`, activated deferred tool names in drop order
-    * `:resume_id` – `%{provider: String.t, resume_id: String.t, lost: boolean, cut: non_neg_integer}`;
+    * `:queue_dropped` – `%{messages: [Helyx.Message.t()]}`
+    * `:model_change` – `%{model: String.t()}`; `turn_id` is `nil`
+    * `:tools_change` – `%{activated: [String.t()]}`, activated deferred tool names in drop order
+    * `:resume_id` – `%{provider: String.t(), resume_id: String.t(), lost: boolean, cut: non_neg_integer}`;
       `lost` is `true` when the provider lost its own session
-    * `:steer_unconfirmed` – `%{message: Helyx.Message.t}`
+    * `:steer_unconfirmed` – `%{message: Helyx.Message.t()}`
     * `:compaction` – `%{trigger: :manual | :auto, tokens_before: non_neg_integer | nil, tokens_after: non_neg_integer | nil}`
-    * `:notice` – `%{text: String.t}`, not stored in the transcript
-    * `:ask` – `%{ask_id: String.t, call_id: String.t, tool: String.t, request: map}`
-    * `:ask_end` – `%{ask_id: String.t, outcome: :answered | :ended}`
+    * `:notice` – `%{text: String.t()}`, not stored in the transcript
+    * `:ask` – `%{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map}`
+    * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`
 
   On a failed turn, `error` is human-readable valid UTF-8 of at most 4,000
   bytes; Core logs the underlying reason.

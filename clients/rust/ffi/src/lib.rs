@@ -65,7 +65,7 @@ pub trait PairingStorage: Send + Sync {
 }
 
 /// Thin transport tunnel for one server connection. Starts on construction and
-/// stops cleanly on `close` or `Drop` (never joining self if dropped on the
+/// stops cleanly on `close()` or `Drop` (never joining self if dropped on the
 /// tunnel thread).
 #[derive(uniffi::Object)]
 pub struct Tunnel {

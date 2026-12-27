@@ -50,7 +50,7 @@ defmodule Helyx.Session.BeforeSettleTest do
     stop_session(session, &GenServer.stop/1)
   end
 
-  # A proxy gate so one test can open more than one (`Gate.open/0` names `self`).
+  # A proxy gate so one test can open more than one (`Gate.open/0` names `self()`).
   defp gate do
     gate = :"gate_#{System.unique_integer([:positive])}"
     proxy_register(gate)

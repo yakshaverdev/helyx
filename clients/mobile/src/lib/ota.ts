@@ -465,7 +465,7 @@ export function manifestSigningMessage(manifest: Manifest): string {
 }
 
 /**
- * Loads product modules only after `OtaController.boot` has persisted the
+ * Loads product modules only after `OtaController.boot()` has persisted the
  * launch counter and decided safe mode. On launch 3 (`boot.safeMode === true`),
  * `load` is never invoked at all so even a module that triggers a fatal Metro
  * error during evaluation cannot block the bare recovery shell. On launches

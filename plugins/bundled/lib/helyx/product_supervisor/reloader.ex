@@ -504,7 +504,7 @@ defmodule Helyx.ProductSupervisor.Reloader do
   end
 
   # Remove the product app's staging build dir (keeping compiled deps intact) so
-  # renamed or deleted modules never leave orphaned.beam files behind.
+  # renamed or deleted modules never leave orphaned .beam files behind.
   defp clear_stage_app_output(stage_dir, app) do
     _ = File.rm_rf(Path.join([stage_dir, "lib", Atom.to_string(app)]))
     :ok

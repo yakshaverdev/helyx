@@ -38,7 +38,7 @@ defmodule Helyx.ProductSupervisor do
   Options of `start_link/1`:
 
     * `:name` - optional GenServer name
-    * `:core` - optional `Helyx.Core.name` whose product plugins are managed
+    * `:core` - optional `Helyx.Core.name()` whose product plugins are managed
     * `:product_module` - optional product entrypoint module exposing `plugins/0`
       and/or `children/0`
     * `:product_plugins` - fallback static list of product plugin modules (default `[]`)
@@ -49,7 +49,7 @@ defmodule Helyx.ProductSupervisor do
     * `:build_dir` - optional persistent staging build directory (default
       `<project_dir>/_build/helyx_reload`)
     * `:mix_env` - Mix env string for staging compilation (defaults to
-      `Mix.env` when Mix is running, else `MIX_ENV` or `"dev"`)
+      `Mix.env()` when Mix is running, else `MIX_ENV` or `"dev"`)
     * `:namespace` - optional module prefix restricting reloaded modules
       (defaults to `:product_module` when set; `Helyx.*` is always refused)
     * `:compile_timeout_ms` - compilation timeout in ms (default `120_000`)

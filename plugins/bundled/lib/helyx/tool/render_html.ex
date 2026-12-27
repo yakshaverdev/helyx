@@ -78,7 +78,7 @@ defmodule Helyx.Tool.RenderHTML do
     end
   end
 
-  # Escapes in the JSON encode can push a block of max_html_bytes raw bytes
+  # Escapes in the JSON encode can push a block of max_html_bytes() raw bytes
   # over the bound; refuse it rather than show only the title.
   defp block(title, html, height) do
     case Helyx.UIBlock.check(Helyx.UIBlocks.html(title, html, height: height)) do

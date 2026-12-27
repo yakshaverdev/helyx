@@ -11,9 +11,9 @@
 - **`before_settle(settle)`** → `:settle | {:continue, text}`
   Runs after a turn ends normally, before queued messages are processed. Returning `{:continue, text}` starts a follow-up turn (capped at 8 consecutive continues).
 
-Hooks run inside isolated tasks and can prompt the user interactively via `Helyx.Hook.ask/1`.
+Hooks run inside isolated tasks. Tool hooks (`before_tool` / `after_tool`) can prompt clients interactively via `Helyx.Hook.ask/1`; `before_settle` hooks cannot (`{:error, :not_running}`).
 
 ## Bundled hooks
 
 - **`Helyx.Hook.Approval`** (`plugins/bundled/lib/helyx/hook/approval.ex`) — rule-based tool approval gate (`rules`, `default`, `limit_ms`).
-- **`Helyx.Hook.PathBoundary`** (`plugins/bundled/lib/helyx/hook/path_boundary.ex`) — per-session write containment (`root: :cwd | path`, `outside: :ask | :deny | :allow`, `allow_paths`, `exempt_tools`, `path_keys`), resolving `..` and symlinks via `Helyx.Realpath`. Shell `bash` containment is enforced separately by `Helyx.Sandbox`.
+- **`Helyx.Hook.PathBoundary`** (`plugins/bundled/lib/helyx/hook/path_boundary.ex`) — per-session write containment (`root: :cwd | path`, `outside: :ask | :deny | :allow`, `allow_paths`, `exempt_tools`, `path_keys`), resolving `..` and symlinks via `Helyx.ProtectedPath.realpath/1`. Shell `bash` commands are optionally wrapped by `Helyx.Sandbox` (default `:auto` falls back to unsandboxed execution when no OS sandbox is available; set `:required` to fail closed).

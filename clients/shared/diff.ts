@@ -116,7 +116,7 @@ function isNonNegInt(value: unknown): value is number {
 
 /**
  * Decodes wire `diff` UI block hunks (`Helyx.Diff` signed string lines `"+..."`,
- * `"-..."`, `"..."`, or already-decoded `DiffLine` objects with an explicit
+ * `"-..."`, `" ..."`, or already-decoded `DiffLine` objects with an explicit
  * `header`) into numbered rows with `@@` headers. Rejects malformed hunks or
  * blocks exceeding `maxLines` (default `MAX_WIRE_DIFF_LINES`, 2,000), returning
  * empty `hunks` so the caller falls back to `block.text`.

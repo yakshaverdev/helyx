@@ -37,7 +37,7 @@ pub type TunnelSource = dyn Fn() -> Result<Server, String> + Send;
 /// `clients/shared/wire/types.ts`).
 /// Note: `Error` is terminal for protocol breaks, `4401` auth refusals, failed
 /// pairing saves, and initial connect failures, but is **retryable** when
-/// emitted for a failing `source` before the first `welcome` (e.g., while a
+/// emitted for a failing `source()` before the first `welcome` (e.g., while a
 /// local server is still starting up and has not written its port file yet).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelStatus {

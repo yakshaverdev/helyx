@@ -4,17 +4,17 @@ Clients connect to `Helyx.Transport.WebSocket` over WebSocket using UTF-8 JSON t
 
 ## Handshake & auth
 
-1. Server sends `{"type": "challenge", "protocol": 1, "nonce": "<base64>"}` immediately after upgrade.
-2. Client replies within 5 s with `{"type": "hello", "protocol": 1, "proof": "<hmac>"}` (when a server token or Hub authority is configured; `proof` is omitted on unauthenticated loopback servers).
-3. Server validates protocol and proof, then sends `{"type": "welcome", ...}` with server capabilities, or closes with `4401` (auth failed), `4400` (bad frame), or `4413` (oversized pre-auth frame).
-4. Remote listeners require TLS + pairing token authentication and enforce `Origin` checks.
+1. Server sends `{"type": "challenge", "nonce": "<base64>"}` immediately after upgrade.
+2. Client replies within 5 s with `{"type": "hello", "protocol": 1, ...}` carrying `proof` (HMAC over the nonce when a server token is set) or Ed25519 pairing credentials (`pair` / `signature`).
+3. Server responds with `{"type": "welcome", "protocol": 1, "extensions": [...]}` on success, sends `{"type": "refused", "code": "protocol", "server_protocol": 1}` and closes with `4426` on protocol mismatch, or closes with `4401` (auth failed), `4400` (bad frame), `4413` (oversized pre-auth frame), or `4503` (authority unavailable).
+4. Optional `:origins` allowlists enforce browser `Origin` checks on any listener; remote listeners require authentication.
 
 ## Request / reply & streaming
 
 - **Requests:** `{"type": "req", "id": "<string>", "op": "<name>", "params": {...}}`
-- **Replies:** `{"type": "res", "id": "<string>", "ok": true, "result": ...}` or `{"type": "res", "id": "<string>", "ok": false, "code": "<error_code>", "text": "..."}`
-- **Core ops:** `sessions.live`, `sessions.list`, `start`, `subscribe`, `unsubscribe`, `ack`, `prompt`, `steer`, `follow_up`, `abort`, `answer`, `history`, `providers.list`, `models.set`, `commands.list`, `records.subscribe`, plus extension ops (`plugins.*`, `worktrees.*`, `git.*`, `checkpoints.*`, `mobile.*`).
-- **Subscriptions:** `subscribe` returns a `snapshot` (or `replay` events when resuming with `after: {instance_id, seq}`), followed by `{"type": "event", "sub": "...", "seq": N, "event": ...}` frames and `session_end`. Clients send `ack` frames for back-pressure; unacked buffers past the limit close with `4408`.
+- **Replies:** `{"type": "res", "id": "<string>", "ok": true, "result": {...}}` or `{"type": "res", "id": "<string>", "ok": false, "error": {"code": "<error_code>", "text": "..."}}`
+- **Core ops:** `sessions.live`, `sessions.saved`, `start`, `resume`, `subscribe`, `unsubscribe`, `prompt`, `steer`, `follow_up`, `abort`, `stop`, `answer`, `history`, `providers.list`, `set_model`, `set_modes`, `commands.list`, `compact`, `records.subscribe`, `records.unsubscribe`, plus Hub/pairing and optional extension ops (`worktrees.*`, `git.*`, `checkpoints.*`, `mobile.*`).
+- **Subscriptions & acks:** `subscribe` returns a `snapshot` (or `replay` events when resuming with `after: {instance_id, seq}`), followed by `{"type": "event", "sub": "...", "event": {"seq": N, ...}}` frames and `session_end`. Clients send separate `{"type": "ack", "sub": "...", "seq": N}` frames for back-pressure; unacked buffers past the limit close with `4408`.
 - **Keepalive:** Server pings every 15 s and closes idle connections after 45 s (`4408`).
 
 ## Bounds & conformance fixtures

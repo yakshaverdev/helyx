@@ -4,9 +4,7 @@
 
 ## Discovery
 
-Skills are scanned from:
-- Project-local `.agents/skills/<name>/SKILL.md` (walking up to the git root)
-- User-global `~/.agents/skills/<name>/SKILL.md` and `~/.helyx/skills/<name>/SKILL.md`
+Skills are scanned from `.agents/skills/<name>/SKILL.md`, walking up from the session working directory to the git root and falling back to `~/.agents/skills/<name>/SKILL.md` (project-local entries take precedence).
 
 Each `SKILL.md` starts with YAML frontmatter containing `name` and `description`, followed by the skill body.
 
